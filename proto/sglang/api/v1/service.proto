@@ -176,7 +176,7 @@ service SglangService {
 }
 
 // The scheduler's KV cache events (kv_events.proto), with the sequence
-// numbers of its ZMQ publisher.
+// numbers of its ZMQ publisher, and a snapshot of its cache state.
 service KvEvents {
   // Each Rust listener serves its own data-parallel rank's events.
   //
@@ -192,6 +192,21 @@ service KvEvents {
   // or its relay socket could not be set up (see the scheduler log).
   // UNAVAILABLE: the relay stopped, or the server is shutting down.
   rpc SubscribeKvEvents(SubscribeKvEventsRequest) returns (stream KvEventBatch);
+
+  // The scheduler's cache state, as the stores that recreate it: applied in
+  // order to an empty state, they give the state after every batch before
+  // `end.next_sequence_number`. The last response is `end`; a stream that ends
+  // without it is not a snapshot. The server keeps no state: it forwards the
+  // snapshot of the publisher's `snapshot_endpoint` (--kv-events-config).
+  //
+  // To follow the cache from the snapshot, subscribe before the call and drop
+  // the batches below `end.next_sequence_number`.
+  //
+  // FAILED_PRECONDITION: the scheduler publishes no KV cache events over ZMQ,
+  //   has no snapshot endpoint, or its snapshot state failed (until it restarts).
+  // UNAVAILABLE: the publisher is busy or did not answer (retry), or the
+  //   server is shutting down.
+  rpc GetKvSnapshot(GetKvSnapshotRequest) returns (stream GetKvSnapshotResponse);
 }
 
 message ListModelsRequest {}
