@@ -128,9 +128,11 @@ class HandedBackRooms:
                 rid=rid, expires_at=time.monotonic() + _room_ttl_s()
             )
 
-    def discard(self, room: int) -> None:
+    def discard(self, room: int) -> Optional[str]:
+        """Forget the room; return the failure prefill reported for it, if any."""
         with self._lock:
-            self._rooms.pop(room, None)
+            tombstone = self._rooms.pop(room, None)
+        return None if tombstone is None else tombstone.failure_reason
 
     def note_failure(self, *, room: int, reason: Optional[str]) -> bool:
         """Record a failure status for an untracked room; whether it was handed back."""
@@ -214,9 +216,11 @@ class DecodeLatePlacement:
             ),
         )
 
-    def note_placed_here(self, room: int) -> None:
-        """The room came back to this rank: its own receiver tracks it again."""
-        self.rooms.discard(room)
+    def note_placed_here(self, room: int) -> Optional[str]:
+        """The room came back to this rank: its own receiver tracks it again.
+        Return a failure prefill reported for it while it was away and that was
+        not forwarded yet, for that receiver to take."""
+        return self.rooms.discard(room)
 
     def forward_failures(self) -> None:
         for room, rid, reason in self.rooms.take_failures():

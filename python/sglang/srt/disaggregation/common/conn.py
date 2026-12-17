@@ -1603,6 +1603,17 @@ class CommonKVManager(BaseKVManager):
                 bootstrap_room, failure_reason or self.DEFAULT_PREFILL_FAILURE_REASON
             )
             self.update_status(bootstrap_room, KVPoll.Failed)
+            if (
+                self.handed_back_rooms is not None
+                and bootstrap_room not in self.request_status
+            ):
+                # The room was handed back while this status was in flight: the
+                # tombstone carries the failure, so no record stays for the room.
+                if self.handed_back_rooms.note_failure(
+                    room=bootstrap_room, reason=failure_reason
+                ):
+                    with self.failure_lock:
+                        self.failure_records.pop(bootstrap_room, None)
             return
         logger.warning(
             "Ignoring non-terminal status %s for room %s from prefill rank %s",

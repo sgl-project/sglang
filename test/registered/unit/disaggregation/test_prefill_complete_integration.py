@@ -242,6 +242,10 @@ class TestAllocationIntegration(CustomTestCase):
         mgr.handed_back_rooms.add(room=room, rid=f"rid-{room}")
         receiver.abort_notified = True
         receiver.clear()
+        with mgr.failure_lock:
+            reason = mgr.failure_records.pop(room, None)
+        if reason is not None:
+            mgr.handed_back_rooms.note_failure(room=room, reason=reason)
 
     def decode_group(self, first_port, size=4):
         """The decode managers of one DP group of attention TP `size`."""
@@ -408,6 +412,43 @@ class TestAllocationIntegration(CustomTestCase):
             [(1, "rid-1", "Prefill bootstrap failed")],
         )
         self.assertNotIn(1, self.decode.request_status)
+
+    def _assert_failure_kept_for_forwarding(self):
+        (failure,) = self.decode.handed_back_rooms.take_failures()
+        self.assertEqual(failure[:2], (1, "rid-1"))
+        self.assertTrue(failure[2])
+        self.assertNotIn(1, self.decode.failure_records)
+        self.assertNotIn(1, self.decode.request_status)
+
+    def test_failure_just_before_hand_back_is_kept_for_forwarding(self):
+        """A failure prefill reports after readiness but before the room is cleared
+        here goes with the room to its tombstone."""
+        sender, home = self.sender(), self.receiver()
+        self.flush()
+        sender.signal_decode_readiness()
+        self.flush()
+        self.prefill.update_status(1, KVPoll.Failed)
+        self.flush()
+        self.hand_back(home, 1)
+        self._assert_failure_kept_for_forwarding()
+
+    def test_failure_racing_the_clear_is_kept_for_forwarding(self):
+        """The room is live when prefill's failure arrives, and the hand-back clears
+        it before the failure is recorded."""
+        sender, home = self.sender(), self.receiver()
+        self.flush()
+        sender.signal_decode_readiness()
+        self.flush()
+        record = self.decode.record_failure
+
+        def clear_then_record(room, reason):
+            self.hand_back(home, 1)
+            record(room, reason)
+
+        with patch.object(self.decode, "record_failure", side_effect=clear_then_record):
+            self.prefill.update_status(1, KVPoll.Failed)
+            self.flush()
+        self._assert_failure_kept_for_forwarding()
 
     def test_receiver_hides_allocatable_status_until_source_finishes(self):
         sender, receiver = self.sender(), self.receiver()

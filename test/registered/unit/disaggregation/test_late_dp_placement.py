@@ -4,6 +4,7 @@ transport path (no second BOOTSTRAP, Success to the placed rank, late failures) 
 test_prefill_complete_integration.py; the controller routing in
 test/registered/unit/managers/test_data_parallel_controller.py."""
 
+import threading
 import unittest
 from array import array
 from types import SimpleNamespace
@@ -380,7 +381,7 @@ class TestHandedBackRooms(CustomTestCase):
             rooms.add(room=2, rid="r2")
             self.assertTrue(rooms.note_failure(room=1, reason="boom"))
             self.assertTrue(rooms.note_failure(room=2, reason="boom"))
-            rooms.discard(2)
+            self.assertEqual(rooms.discard(2), "boom")
             now[0] = 200.0
             self.assertEqual(rooms.take_failures(), [(1, "r1", "boom")])
             self.assertFalse(rooms.note_failure(room=1, reason="late"))
@@ -463,11 +464,20 @@ class TestDecodeReadinessHandBack(CustomTestCase):
         decode_req.req.bootstrap_room = 7
         decode_req.req.disagg_prefill_dp_rank = 1
         receiver = decode_req.kv_receiver
-        receiver.clear.side_effect = lambda: self.assertTrue(receiver.abort_notified)
         fake = SimpleNamespace(
             late_placement=MagicMock(),
             scheduler=SimpleNamespace(request_retirer=MagicMock()),
+            kv_manager=SimpleNamespace(
+                failure_lock=threading.Lock(), failure_records={}
+            ),
         )
+
+        def clear():
+            # The tombstone exists before the room is cleared here.
+            self.assertTrue(receiver.abort_notified)
+            fake.late_placement.hand_back.assert_called_once()
+
+        receiver.clear.side_effect = clear
         with (
             patch("torch.cuda.synchronize", side_effect=AssertionError("sync")),
             patch.object(torch.Tensor, "item", side_effect=AssertionError("item")),
@@ -479,6 +489,47 @@ class TestDecodeReadinessHandBack(CustomTestCase):
         fake.late_placement.hand_back.assert_called_once_with(
             rid="r", room=7, prefill_dp_rank=1
         )
+
+
+class TestHandBackFailures(CustomTestCase):
+    """A prefill failure that races the hand-back is forwarded, not dropped."""
+
+    def _late(self):
+        return DecodeLatePlacement(
+            address="tcp://127.0.0.1:1", dp_rank=0, is_sender=False
+        )
+
+    def test_failure_recorded_before_the_room_is_cleared_goes_with_it(self):
+        late = self._late()
+        decode_req = _decode_req()
+        decode_req.req.bootstrap_room = 7
+        fake = SimpleNamespace(
+            late_placement=late,
+            scheduler=SimpleNamespace(request_retirer=MagicMock()),
+            kv_manager=SimpleNamespace(
+                failure_lock=threading.Lock(), failure_records={7: "boom"}
+            ),
+        )
+        DecodePreallocQueue._hand_back(fake, decode_req)
+        self.assertEqual(late.rooms.take_failures(), [(7, "r", "boom")])
+        self.assertEqual(fake.kv_manager.failure_records, {})
+
+    def test_failure_held_while_away_fails_the_receiver_placed_here(self):
+        late = self._late()
+        late.rooms.add(room=7, rid="r")
+        self.assertTrue(late.rooms.note_failure(room=7, reason="boom"))
+        decode_req = _decode_req(late_placed=True)
+        decode_req.req.bootstrap_room = 7
+        fake = SimpleNamespace(late_placement=late, kv_manager=MagicMock())
+        with patch(
+            "sglang.srt.disaggregation.decode.defers_decode_allocation",
+            return_value=False,
+        ):
+            DecodePreallocQueue._init_receiver(fake, decode_req, 0)
+        decode_req.kv_receiver.init.assert_called_once_with(0, skip_bootstrap=True)
+        fake.kv_manager.record_failure.assert_called_once_with(7, "boom")
+        fake.kv_manager.update_status.assert_called_once_with(7, KVPoll.Failed)
+        self.assertEqual(late.rooms.take_failures(), [])
 
 
 class TestHandOff(CustomTestCase):

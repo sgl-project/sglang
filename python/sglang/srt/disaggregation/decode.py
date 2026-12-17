@@ -1506,8 +1506,13 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
         if self.late_placement is not None and self.late_placement.skips_bootstrap(
             decode_req.req, is_rebootstrap=decode_req.is_rebootstrap
         ):
-            self.late_placement.note_placed_here(decode_req.req.bootstrap_room)
+            room = decode_req.req.bootstrap_room
+            failure = self.late_placement.note_placed_here(room)
             decode_req.kv_receiver.init(prefill_dp_rank, skip_bootstrap=True)
+            if failure is not None:
+                # Prefill failed the room while it was handed back.
+                self.kv_manager.record_failure(room, failure)
+                self.kv_manager.update_status(room, KVPoll.Failed)
         else:
             decode_req.kv_receiver.init(prefill_dp_rank)
         if (
@@ -1524,15 +1529,23 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
         """Release a ready, unreserved request here and let the DP controller place
         it. Prefill keeps the room bound to this rank's endpoint, so no ABORT."""
         req = decode_req.req
+        room = req.bootstrap_room
+        # The tombstone first: a failure prefill reports once the room is cleared
+        # here goes to it.
+        self.late_placement.hand_back(
+            rid=req.rid,
+            room=room,
+            prefill_dp_rank=req.disagg_prefill_dp_rank,
+        )
         decode_req.kv_receiver.abort_notified = True
         decode_req.kv_receiver.clear()
         decode_req.kv_receiver = None
+        # A failure prefill reported before the room was cleared goes along.
+        with self.kv_manager.failure_lock:
+            reason = self.kv_manager.failure_records.pop(room, None)
+        if reason is not None:
+            self.late_placement.rooms.note_failure(room=room, reason=reason)
         self.scheduler.request_retirer.hand_off(req)
-        self.late_placement.hand_back(
-            rid=req.rid,
-            room=req.bootstrap_room,
-            prefill_dp_rank=req.disagg_prefill_dp_rank,
-        )
 
     def _submit_prefill_recompute(self, decode_req: DecodeRequest) -> None:
         # A fake transfer has no prefill; its receiver completes once metadata is sent.
