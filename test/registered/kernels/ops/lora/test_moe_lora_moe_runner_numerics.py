@@ -75,13 +75,14 @@ def _resolve_execution(
     physical_rank=_PHYSICAL_RANK,
     experts=_EXPERTS,
     quant_family="bf16",
+    activation: ActivationFn = ActivationFn.SILU,
 ):
     selected = resolve_plans(
         quant_family=quant_family,
         architecture=architecture,
         is_shared_outer=False,
         physical_rank=physical_rank,
-        activation=ActivationFn.SILU,
+        activation=activation,
         hidden_size=hidden_size,
         num_local_experts=experts,
         vendor="cutedsl",
@@ -182,6 +183,9 @@ def _reference(
     *,
     plan: MoePlan | None = None,
     fp8_base: bool = False,
+    activation: ActivationFn = ActivationFn.SILU,
+    situ_beta: float | None = None,
+    situ_linear_beta: float | None = None,
 ) -> torch.Tensor:
     """FP32 matvecs, optionally rounded at the selected plan's BF16 buffers.
 
@@ -237,10 +241,20 @@ def _reference(
                 gate = gate + gate_delta
                 up = up + up_delta
 
-            activation = boundary(F.silu(gate) * up)
-            pair_output = boundary(torch.mv(w2_weight[expert], base_input(activation)))
+            if activation is ActivationFn.SITU:
+                beta = 4.0 if situ_beta is None else float(situ_beta)
+                gate_act = beta * torch.tanh(gate / beta) * torch.sigmoid(gate)
+                up_act = (
+                    float(situ_linear_beta) * torch.tanh(up / float(situ_linear_beta))
+                    if situ_linear_beta is not None
+                    else up
+                )
+                act_out = boundary(gate_act * up_act)
+            else:
+                act_out = boundary(F.silu(gate) * up)
+            pair_output = boundary(torch.mv(w2_weight[expert], base_input(act_out)))
             if slot_is_active:
-                down_rank = boundary(torch.mv(down_lora_a[slot, expert], activation))
+                down_rank = boundary(torch.mv(down_lora_a[slot, expert], act_out))
                 down_delta = torch.mv(down_lora_b[slot, expert], down_rank)
                 if plan is not None and plan.down_b_into_base:
                     pair_output = boundary(pair_output + down_delta)
@@ -542,6 +556,124 @@ def test_fp8_base_pipeline_matches_reference_under_graph_replay(
     graph.replay()
     torch.cuda.synchronize(device)
     _check_fp8(output, cpu, mapping, choice.plan, f"{choice.name}: changed replay")
+
+
+@pytest.mark.parametrize(
+    ("mode", "num_tokens", "situ_beta", "situ_linear_beta"),
+    (
+        (Phase.DECODE, 8, 4.0, 25.0),
+        (Phase.PREFILL, 64, 4.0, 25.0),
+        (Phase.DECODE, 8, 4.0, None),
+        (Phase.PREFILL, 64, 4.0, None),
+    ),
+    ids=(
+        "decode-situ-linear",
+        "prefill-situ-linear",
+        "decode-situ-unclipped",
+        "prefill-situ-unclipped",
+    ),
+)
+def test_situ_activation_matches_reference(
+    monkeypatch: pytest.MonkeyPatch,
+    mode: Phase,
+    num_tokens: int,
+    situ_beta: float,
+    situ_linear_beta: float | None,
+) -> None:
+    """SiTU activation across both materialized (act_delta) and fused (fused_b_act) paths."""
+    device = torch.device("cuda")
+    capability = torch.cuda.get_device_capability(device)
+    if capability[0] not in (9, 10):
+        pytest.skip(f"MoE LoRA does not support SM{capability[0]}{capability[1]}")
+
+    monkeypatch.setattr(MoeLoraRunner, "_allocate_output", standalone_output_allocation)
+
+    # Larger input scale puts gate and up into tanh's non-linear regime so SiTU
+    # is clearly distinguishable from plain SiLU and unclipped up.
+    cpu = _make_cpu_tensors(num_tokens)
+    cpu["hidden_states"] = (cpu["hidden_states"].float() * 4.0).to(torch.bfloat16)
+    gpu = {name: tensor.to(device) for name, tensor in cpu.items()}
+
+    choice, launch_config = _resolve_execution(
+        architecture_for_capability(capability[0]),
+        mode,
+        num_tokens,
+        activation=ActivationFn.SITU,
+    )
+    assert choice.base_gemm_rows is not None
+    assert choice.plan is not None
+    expected_act_family = (
+        ActFamily.MATERIALIZED if mode is Phase.DECODE else ActFamily.B_ACTIVATION
+    )
+    assert choice.plan.act.family is expected_act_family
+
+    provider_cls = select_provider_cls(choice.base_gemm_rows, "bf16", "cutedsl")
+    provider = provider_cls(
+        MoeLoraBf16QuantInfo(
+            w13_weight=gpu["w13_weight"],
+            w2_weight=gpu["w2_weight"],
+            num_local_experts=_EXPERTS,
+            intermediate_size=_INTERMEDIATE,
+            hidden_size=_HIDDEN,
+        )
+    )
+    runner = MoeLoraRunner(
+        providers={"test": provider},
+        top_k=_TOP_K,
+        routed_scaling_factor=_ROUTED_SCALING,
+        activation=ActivationFn.SITU,
+        situ_beta=situ_beta,
+        situ_linear_beta=situ_linear_beta,
+    )
+    runner.validate_plan(choice.plan, base_gemm_rows="test")
+    _bind_test_menu(runner, choice.plan, launch_config)
+
+    dispatch = StandardDispatchOutput(
+        hidden_states=gpu["hidden_states"],
+        hidden_states_scale=None,
+        topk_output=StandardTopKOutput(
+            topk_weights=gpu["topk_weights"],
+            topk_ids=gpu["topk_ids"],
+            router_logits=gpu["router_logits"],
+        ),
+    )
+    references: dict[str, torch.Tensor] = {}
+    for traffic in ("active", "mixed", "base_only"):
+        cpu_slots = make_token_lora_mapping(traffic, num_tokens)
+        references[traffic] = _reference(
+            cpu,
+            cpu_slots,
+            plan=choice.plan,
+            activation=ActivationFn.SITU,
+            situ_beta=situ_beta,
+            situ_linear_beta=situ_linear_beta,
+        )
+        batch = MoeLoraBatch(
+            gate_up_lora_a=gpu["gate_up_lora_a"],
+            gate_up_lora_b=gpu["gate_up_lora_b"],
+            down_lora_a=gpu["down_lora_a"],
+            down_lora_b=gpu["down_lora_b"],
+            token_lora_mapping=cpu_slots.to(device),
+            use_cuda_graph=False,
+            is_prefill=mode is Phase.PREFILL,
+        )
+        actual = runner.run(dispatch, batch)
+        torch.testing.assert_close(
+            actual.hidden_states.detach().float().cpu(),
+            references[traffic],
+            atol=0.05,
+            rtol=0.06,
+            msg=f"{choice.name} (situ): {traffic} traffic",
+        )
+
+    assert (references["active"] - references["base_only"]).abs().max().item() > 0.05
+    silu_reference = _reference(
+        cpu,
+        make_token_lora_mapping("active", num_tokens),
+        plan=choice.plan,
+        activation=ActivationFn.SILU,
+    )
+    assert (references["active"] - silu_reference).abs().max().item() > 0.05
 
 
 if __name__ == "__main__":

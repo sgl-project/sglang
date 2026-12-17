@@ -15,7 +15,7 @@
 import json
 import logging
 import os
-from typing import Dict, Iterable, Optional, Union
+from typing import Any, Dict, Iterable, Optional, Union
 
 from huggingface_hub import snapshot_download
 
@@ -114,6 +114,7 @@ PRESERVED_LORA_TARGET_NAMES = frozenset({"self_attn.gate_proj"})
 
 def get_normalized_target_modules(
     target_modules: Union[str, Iterable[str]],
+    base_model: Optional[Any] = None,
 ) -> set[str]:
     """
     Mapping a list of target module name to names of the normalized LoRA weights.
@@ -162,6 +163,11 @@ def get_normalized_target_modules(
 
     result = set()
     for name in target_modules:
+        # Models may map checkpoint projection names differently from the common HF layout.
+        if base_model is not None and hasattr(
+            base_model, "get_lora_target_module_name"
+        ):
+            name = base_model.get_lora_target_module_name(name)
         qualified_name = ".".join(name.split(".")[-2:])
         if qualified_name in PRESERVED_LORA_TARGET_NAMES:
             result.add(qualified_name)
