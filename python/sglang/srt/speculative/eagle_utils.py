@@ -43,10 +43,12 @@ from sglang.srt.speculative.sharded_verify import (
     sharded_target_tokens,
     spec_allows_vocab_shards,
 )
+from sglang.srt.speculative.spec_info import SpecInputType
 from sglang.srt.utils import (
     is_cpu,
     is_cuda,
     is_hip,
+    is_npu,
     is_xpu,
 )
 from sglang.srt.utils.aiter import use_aiter
@@ -68,6 +70,7 @@ if TYPE_CHECKING:
 _is_cuda = is_cuda()
 _is_hip = is_hip()
 _use_aiter = use_aiter()
+_is_npu = is_npu()
 _is_xpu = is_xpu()
 _is_cpu = is_cpu()
 _COMPACT_VERIFY_SAMPLING = envs.SGLANG_OPT_SPEC_COMPACT_VERIFY_SAMPLING.get()
@@ -1047,6 +1050,8 @@ def _tree_accept(
                 retrieve_next_token=verify_input.retrieve_next_token,
                 retrieve_next_sibling=verify_input.retrieve_next_sibling,
                 target_predict=target_predict,
+                is_ngram=_is_npu
+                and verify_input.spec_input_type == SpecInputType.NGRAM_VERIFY,
             )
 
         if _is_hip:
