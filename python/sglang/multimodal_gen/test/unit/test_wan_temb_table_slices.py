@@ -201,6 +201,7 @@ class TestWanStepHostOverhead(unittest.TestCase):
             enable_sequence_shard=False,
             enable_teacache=False,
             enable_spectrum=False,
+            runtime_lora_scale=1.0,
             extra={},
         )
         with (
