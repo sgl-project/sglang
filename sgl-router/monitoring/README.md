@@ -35,6 +35,8 @@ Families the router emits. The dashboard graphs all of them except the
 | `sgl_router_stale_requests_total` | Counter | Stale-request cancellations |
 | `sgl_router_decode_affinity_total` | Counter | PD decode-affinity outcomes |
 | `sgl_router_sticky_total` | Counter | Sticky-session selection outcomes |
+| `sgl_router_admission_evaluated_total` | Counter | Per-engine admission checks evaluated in reorg routing, by `stage` (`plain`, `prefill`, `decode`) |
+| `sgl_router_admission_rejections_total` | Counter | Per-engine admission rejections in reorg routing, by `stage` and bounded cap `reason` (`max_waiting_requests`, `max_pending_prefill_tokens`, `max_inflight_requests`, `max_running_usage`, `max_kv_usage`) |
 | `sgl_router_kv_events_total` | Counter | KV-cache events the pump consumed, by `event` and storage `medium` |
 | `sgl_router_kv_event_blocks_total` | Counter | Block hashes those events carried, by `event` and `medium` |
 | `sgl_router_kv_tree_blocks` | Gauge | Blocks the tree attributes to a `worker_url` / `dp_rank`, by storage `tier` |

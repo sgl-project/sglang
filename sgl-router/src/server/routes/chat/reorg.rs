@@ -12,6 +12,7 @@ use crate::discovery::{ModelId, WorkerId};
 use crate::policies_reorg::{PickError, Stage};
 use crate::server::app_context::AppContext;
 use crate::server::error::ApiError;
+use crate::server::metrics::PolicySelectionFailureReason;
 use axum::http::HeaderMap;
 
 /// Bucket-first selection used when `AppContext::chat_routing` is reorg.
@@ -50,9 +51,10 @@ pub(super) async fn select_workers(
             ttft_ms,
             tokens_per_second,
         )
-        .map_err(|error| selection_error(error, &request.model, None))?;
+        .map_err(|error| selection_error(ctx, error, &request.model, None))?;
     if buckets.is_empty() {
         return Err(selection_error(
+            ctx,
             PickError::NoMatchingBucket,
             &request.model,
             None,
@@ -82,10 +84,15 @@ pub(super) async fn select_workers(
         excluded,
     };
     let mut rejections: Option<Vec<_>> = None;
+    let mut rejection_stage = None;
     let mut missing_stage = None;
     for bucket in buckets {
         match bucket.pick_engines(&ctx.registry, &bucket_request).await {
             Ok(picks) => {
+                ctx.metrics.record_policy_decision(
+                    &ctx.config.model.policy.to_string(),
+                    picks.prefill.reason,
+                );
                 record_prefill_route(
                     ctx,
                     prefix.local_signal().as_deref(),
@@ -103,25 +110,32 @@ pub(super) async fn select_workers(
                 match error {
                     PickError::NoCandidates => missing_stage = Some(stage),
                     PickError::NoAdmissibleEngine(reasons) => {
+                        rejection_stage = Some(stage);
                         rejections.get_or_insert_with(Vec::new).extend(reasons);
                     }
                     PickError::AdmissionRejected(reason) => {
+                        rejection_stage = Some(stage);
                         rejections.get_or_insert_with(Vec::new).push(reason);
                     }
-                    error => return Err(selection_error(error, &request.model, Some(stage))),
+                    error => return Err(selection_error(ctx, error, &request.model, Some(stage))),
                 }
             }
         }
     }
     // Preserve admission exhaustion even if a later bucket has no candidates.
-    let error = match rejections {
-        Some(reasons) => PickError::NoAdmissibleEngine(reasons),
-        None => PickError::NoCandidates,
+    let (error, stage) = match rejections {
+        Some(reasons) => (PickError::NoAdmissibleEngine(reasons), rejection_stage),
+        None => (PickError::NoCandidates, missing_stage),
     };
-    Err(selection_error(error, &request.model, missing_stage))
+    Err(selection_error(ctx, error, &request.model, stage))
 }
 
-fn selection_error(error: PickError, model: &ModelId, stage: Option<Stage>) -> ApiError {
+fn selection_error(
+    ctx: &AppContext,
+    error: PickError,
+    model: &ModelId,
+    stage: Option<Stage>,
+) -> ApiError {
     tracing::warn!(%model, ?stage, %error, "reorg selection failed");
     match error {
         PickError::NoMatchingBucket => {
@@ -139,6 +153,12 @@ fn selection_error(error: PickError, model: &ModelId, stage: Option<Stage>) -> A
             },
         },
         PickError::NoAdmissibleEngine(_) | PickError::AdmissionRejected(_) => {
+            let reason = match stage {
+                Some(Stage::Decode) => PolicySelectionFailureReason::DecodeAdmissionExhausted,
+                _ => PolicySelectionFailureReason::PrefillAdmissionExhausted,
+            };
+            ctx.metrics
+                .record_policy_selection_failure(ctx.config.model.policy, reason);
             ApiError::PolicySelectionFailed {
                 model: model.0.clone(),
             }

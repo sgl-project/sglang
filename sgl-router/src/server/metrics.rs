@@ -36,6 +36,8 @@
 //! | `sgl_router_sticky_total` | Counter | `outcome` |
 //! | `sgl_router_policy_decisions_total` | Counter | `policy`, `reason` |
 //! | `sgl_router_policy_selection_failures_total` | Counter | `policy`, `reason` |
+//! | `sgl_router_admission_evaluated_total` | Counter | `stage` |
+//! | `sgl_router_admission_rejections_total` | Counter | `stage`, `reason` |
 //! | `sgl_router_cache_admission_evaluated_total` | Counter | — |
 //! | `sgl_router_cache_admission_rejected_total` | Counter | — |
 //! | `sgl_router_cache_pressure_guard_compared_total` | Counter | — |
@@ -345,6 +347,16 @@ impl WorkerModeLabel {
     }
 }
 
+impl From<crate::discovery::WorkerMode> for WorkerModeLabel {
+    fn from(mode: crate::discovery::WorkerMode) -> Self {
+        match mode {
+            crate::discovery::WorkerMode::Plain => Self::Plain,
+            crate::discovery::WorkerMode::Prefill => Self::Prefill,
+            crate::discovery::WorkerMode::Decode => Self::Decode,
+        }
+    }
+}
+
 /// Decode-affinity outcome — see `select_decode_with_affinity` for the
 /// three reasons the affinity may not be honored.
 #[derive(Debug, Clone, Copy)]
@@ -406,6 +418,7 @@ impl StaleRequestOutcome {
 #[derive(Debug, Clone, Copy)]
 pub(crate) enum PolicySelectionFailureReason {
     PrefillAdmissionExhausted,
+    DecodeAdmissionExhausted,
     CacheCandidatesExhausted,
     ProposalEmpty,
 }
@@ -451,6 +464,7 @@ impl PolicySelectionFailureReason {
     pub(crate) fn as_str(self) -> &'static str {
         match self {
             Self::PrefillAdmissionExhausted => "prefill_admission_exhausted",
+            Self::DecodeAdmissionExhausted => "decode_admission_exhausted",
             Self::CacheCandidatesExhausted => "cache_candidates_exhausted",
             Self::ProposalEmpty => "proposal_empty",
         }
@@ -499,6 +513,8 @@ pub struct MetricsRegistry {
     sticky_total: Mutex<HashMap<&'static str, Arc<AtomicU64>>>,
     policy_decisions_total: Mutex<HashMap<PolicyDecisionKey, Arc<AtomicU64>>>,
     policy_selection_failures_total: Mutex<HashMap<PolicyDecisionKey, Arc<AtomicU64>>>,
+    admission_evaluated_total: Mutex<HashMap<&'static str, Arc<AtomicU64>>>,
+    admission_rejections_total: Mutex<HashMap<AdmissionRejectionKey, Arc<AtomicU64>>>,
     cache_admission_evaluated_total: AtomicU64,
     cache_admission_rejected_total: AtomicU64,
     cache_pressure_guard_compared_total: AtomicU64,
@@ -603,6 +619,23 @@ struct RouterInflightLoadKey {
 struct PolicyDecisionKey {
     policy: String,
     reason: String,
+}
+
+#[derive(Debug, Hash, Eq, PartialEq, Clone, Ord, PartialOrd)]
+struct AdmissionRejectionKey {
+    stage: &'static str,
+    reason: &'static str,
+}
+
+fn bounded_admission_reason(reason: &str) -> &'static str {
+    match reason {
+        "max_waiting_requests" => "max_waiting_requests",
+        "max_pending_prefill_tokens" => "max_pending_prefill_tokens",
+        "max_inflight_requests" => "max_inflight_requests",
+        "max_running_usage" => "max_running_usage",
+        "max_kv_usage" => "max_kv_usage",
+        _ => "other",
+    }
 }
 
 #[derive(Debug, Hash, Eq, PartialEq, Clone)]
@@ -905,6 +938,35 @@ impl MetricsRegistry {
             reason: reason.as_str().to_owned(),
         };
         let mut guard = self.policy_selection_failures_total.lock();
+        let counter = guard
+            .entry(key)
+            .or_insert_with(|| Arc::new(AtomicU64::new(0)))
+            .clone();
+        drop(guard);
+        counter.fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// Bump `sgl_router_admission_evaluated_total{stage}` for one per-engine
+    /// reorg admission check.
+    pub fn record_admission_evaluation(&self, stage: WorkerModeLabel) {
+        let mut guard = self.admission_evaluated_total.lock();
+        let counter = guard
+            .entry(stage.as_str())
+            .or_insert_with(|| Arc::new(AtomicU64::new(0)))
+            .clone();
+        drop(guard);
+        counter.fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// Bump `sgl_router_admission_rejections_total{stage,reason}` for one
+    /// per-engine reorg admission rejection. `reason` is mapped to the bounded
+    /// set of admission cap names (or `"other"`).
+    pub fn record_admission_rejection(&self, stage: WorkerModeLabel, reason: &str) {
+        let key = AdmissionRejectionKey {
+            stage: stage.as_str(),
+            reason: bounded_admission_reason(reason),
+        };
+        let mut guard = self.admission_rejections_total.lock();
         let counter = guard
             .entry(key)
             .or_insert_with(|| Arc::new(AtomicU64::new(0)))
@@ -1405,6 +1467,44 @@ impl MetricsRegistry {
         }
         drop(guard);
 
+        // admission_evaluated_total
+        out.push_str(
+            "# HELP sgl_router_admission_evaluated_total Per-engine admission checks evaluated in reorg routing, by stage.\n",
+        );
+        out.push_str("# TYPE sgl_router_admission_evaluated_total counter\n");
+        let guard = self.admission_evaluated_total.lock();
+        let mut entries: Vec<(&&str, u64)> = guard
+            .iter()
+            .map(|(stage, value)| (stage, value.load(Ordering::Relaxed)))
+            .collect();
+        entries.sort_by_key(|entry| *entry.0);
+        for (stage, value) in entries {
+            out.push_str(&format!(
+                "sgl_router_admission_evaluated_total{{stage=\"{}\"}} {}\n",
+                stage, value,
+            ));
+        }
+        drop(guard);
+
+        // admission_rejections_total
+        out.push_str(
+            "# HELP sgl_router_admission_rejections_total Per-engine admission rejections in reorg routing, by stage and bounded cap reason.\n",
+        );
+        out.push_str("# TYPE sgl_router_admission_rejections_total counter\n");
+        let guard = self.admission_rejections_total.lock();
+        let mut entries: Vec<(&AdmissionRejectionKey, u64)> = guard
+            .iter()
+            .map(|(key, value)| (key, value.load(Ordering::Relaxed)))
+            .collect();
+        entries.sort_by(|a, b| a.0.cmp(b.0));
+        for (key, value) in entries {
+            out.push_str(&format!(
+                "sgl_router_admission_rejections_total{{stage=\"{}\",reason=\"{}\"}} {}\n",
+                key.stage, key.reason, value,
+            ));
+        }
+        drop(guard);
+
         out.push_str(
             "# HELP sgl_router_cache_admission_evaluated_total Cache-Aware candidates evaluated by hard admission.\n",
         );
@@ -1670,6 +1770,20 @@ pub(crate) fn escape_label(s: &str) -> String {
         }
     }
     out
+}
+
+impl crate::policies_reorg::admission::AdmissionObserver for MetricsRegistry {
+    fn on_check(
+        &self,
+        stage: crate::policies_reorg::Stage,
+        decision: &crate::policies_reorg::admission::Decision,
+    ) {
+        let stage_label = WorkerModeLabel::from(stage);
+        self.record_admission_evaluation(stage_label);
+        if let crate::policies_reorg::admission::Decision::Reject(reason) = decision {
+            self.record_admission_rejection(stage_label, reason);
+        }
+    }
 }
 
 #[cfg(test)]
@@ -2306,5 +2420,80 @@ mod tests {
                 "status {status} must map to `{want}`",
             );
         }
+    }
+
+    #[test]
+    fn admission_counters_are_bounded_and_exposed() {
+        let reg = MetricsRegistry::new();
+        let out = reg.render();
+        assert!(out.contains("# TYPE sgl_router_admission_evaluated_total counter"));
+        assert!(out.contains("# TYPE sgl_router_admission_rejections_total counter"));
+        assert!(!out.contains("sgl_router_admission_evaluated_total{"));
+        assert!(!out.contains("sgl_router_admission_rejections_total{"));
+
+        reg.record_admission_evaluation(WorkerModeLabel::Plain);
+        reg.record_admission_evaluation(WorkerModeLabel::Plain);
+        reg.record_admission_evaluation(WorkerModeLabel::Prefill);
+        reg.record_admission_evaluation(WorkerModeLabel::Decode);
+        reg.record_admission_rejection(WorkerModeLabel::Plain, "max_waiting_requests");
+        reg.record_admission_rejection(WorkerModeLabel::Prefill, "max_pending_prefill_tokens");
+        reg.record_admission_rejection(WorkerModeLabel::Prefill, "max_inflight_requests");
+        reg.record_admission_rejection(WorkerModeLabel::Decode, "max_running_usage");
+        reg.record_admission_rejection(WorkerModeLabel::Decode, "max_kv_usage");
+        // Arbitrary custom strings collapse into "other" to keep cardinality bounded.
+        reg.record_admission_rejection(WorkerModeLabel::Plain, "unbounded_worker_123");
+        reg.record_policy_selection_failure(
+            PolicyKind::PowerOfTwo,
+            PolicySelectionFailureReason::DecodeAdmissionExhausted,
+        );
+
+        let out = reg.render();
+        for series in [
+            r#"sgl_router_admission_evaluated_total{stage="decode"} 1"#,
+            r#"sgl_router_admission_evaluated_total{stage="plain"} 2"#,
+            r#"sgl_router_admission_evaluated_total{stage="prefill"} 1"#,
+            r#"sgl_router_admission_rejections_total{stage="decode",reason="max_kv_usage"} 1"#,
+            r#"sgl_router_admission_rejections_total{stage="decode",reason="max_running_usage"} 1"#,
+            r#"sgl_router_admission_rejections_total{stage="plain",reason="max_waiting_requests"} 1"#,
+            r#"sgl_router_admission_rejections_total{stage="plain",reason="other"} 1"#,
+            r#"sgl_router_admission_rejections_total{stage="prefill",reason="max_inflight_requests"} 1"#,
+            r#"sgl_router_admission_rejections_total{stage="prefill",reason="max_pending_prefill_tokens"} 1"#,
+            r#"sgl_router_policy_selection_failures_total{policy="power_of_two",reason="decode_admission_exhausted"} 1"#,
+        ] {
+            assert!(out.contains(series), "missing {series}; got:\n{out}");
+        }
+        assert!(
+            !out.contains("unbounded_worker_123"),
+            "unexpected unbounded reason leaked into metrics:\n{out}"
+        );
+    }
+
+    #[test]
+    fn admission_observer_impl_records_evaluations_and_rejections() {
+        use crate::policies_reorg::admission::{AdmissionObserver, Decision};
+        use crate::policies_reorg::Stage;
+
+        let reg = MetricsRegistry::new();
+        reg.on_check(Stage::Plain, &Decision::Allow);
+        reg.on_check(Stage::Prefill, &Decision::Reject("max_kv_usage".into()));
+        reg.on_check(
+            Stage::Decode,
+            &Decision::Reject("max_inflight_requests".into()),
+        );
+
+        let out = reg.render();
+        for series in [
+            r#"sgl_router_admission_evaluated_total{stage="decode"} 1"#,
+            r#"sgl_router_admission_evaluated_total{stage="plain"} 1"#,
+            r#"sgl_router_admission_evaluated_total{stage="prefill"} 1"#,
+            r#"sgl_router_admission_rejections_total{stage="decode",reason="max_inflight_requests"} 1"#,
+            r#"sgl_router_admission_rejections_total{stage="prefill",reason="max_kv_usage"} 1"#,
+        ] {
+            assert!(out.contains(series), "missing {series}; got:\n{out}");
+        }
+        assert!(
+            !out.contains(r#"sgl_router_admission_rejections_total{stage="plain""#),
+            "plain Allow must not emit a rejection series:\n{out}"
+        );
     }
 }

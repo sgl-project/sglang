@@ -206,6 +206,13 @@ Empty membership lists and blank worker IDs are rejected at startup.
 
 Admission fields left unset or set to `null` inherit CLI defaults. To apply a
 limit only to selected groups, omit that CLI default and set it on those groups.
+Per-engine admission evaluations and rejections are exported on `/metrics` as
+`sgl_router_admission_evaluated_total{stage}` and
+`sgl_router_admission_rejections_total{stage,reason}` (`stage` is `plain`,
+`prefill`, or `decode`; `reason` is the cap name: `max_waiting_requests`,
+`max_pending_prefill_tokens`, `max_inflight_requests`, `max_running_usage`, or
+`max_kv_usage`), alongside `sgl_router_policy_decisions_total{policy,reason}`
+and `sgl_router_policy_selection_failures_total{policy,reason}`.
 
 ## Routing and reliability
 

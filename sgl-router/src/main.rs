@@ -10,11 +10,15 @@ use sgl_router::{
     },
     discovery::{spawn_discovery, ModelId},
     policies::{factory::build_registry as build_policy_registry, PolicyRegistry},
-    policies_reorg::factory::build_resolver as build_reorg_resolver,
+    policies_reorg::{
+        admission::AdmissionObserver,
+        factory::build_resolver_with_observer as build_reorg_resolver_with_observer,
+    },
     proxy::Proxy,
     server::{
         app::build_router,
         app_context::{AppContext, ChatRouting},
+        metrics::MetricsRegistry,
         shutdown::drain_for_termination,
     },
     state::{
@@ -81,6 +85,9 @@ async fn main() -> Result<()> {
     // Monitor engine-reported KV-cache events and load statistics for routing.
     let engine_state = start_engine_state_monitor(&config, external_kv_indexer_client.is_some());
 
+    // Share one metrics registry across reorg admission observers and HTTP routes.
+    let metrics = MetricsRegistry::new();
+
     // Build the policies that choose which workers receive each request.
     let (routing_policies, chat_routing, reorg_cleanup) = match routing {
         ChatRoutingKind::Legacy => {
@@ -102,10 +109,13 @@ async fn main() -> Result<()> {
             )
         }
         ChatRoutingKind::Reorg => {
-            let (resolver, cleanup) = build_reorg_resolver(
+            let admission_observer: Arc<dyn AdmissionObserver> =
+                Arc::clone(&metrics) as Arc<dyn AdmissionObserver>;
+            let (resolver, cleanup) = build_reorg_resolver_with_observer(
                 &config.model,
                 &engine_state,
                 external_kv_indexer_client.clone(),
+                Some(admission_observer),
             )
             .context("build reorg policies")?;
             (
@@ -150,6 +160,7 @@ async fn main() -> Result<()> {
         Arc::clone(&local_inflight_requests),
         &engine_state,
         external_kv_indexer_client,
+        metrics,
     )?;
     app_context.chat_routing = chat_routing;
     app_context.worker_control = Some(Arc::clone(&worker_control));
@@ -374,6 +385,7 @@ async fn start_peer_watch(config: &Config, engine_state: &Arc<KvEventIndex>) {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn build_app_context(
     config: &Config,
     tokenizers: Arc<TokenizerRegistry>,
@@ -382,6 +394,7 @@ fn build_app_context(
     local_inflight_requests: Arc<RouterInflightLoadRegistry>,
     engine_state: &Arc<KvEventIndex>,
     external_kv_indexer_client: Option<Arc<dyn PrefixIndex>>,
+    metrics: Arc<MetricsRegistry>,
 ) -> Result<AppContext> {
     let block_size_oracle = engine_state.block_size_oracle();
     let proxy = Arc::new(
@@ -390,13 +403,14 @@ fn build_app_context(
             .with_stream_idle_timeout(Duration::from_secs(config.proxy.stream_idle_timeout_secs)),
     );
 
-    let mut app_context = AppContext::with_router_inflight_load(
+    let mut app_context = AppContext::with_router_inflight_load_and_metrics(
         config.clone(),
         tokenizers,
         proxy,
         worker_registry,
         routing_policies,
         local_inflight_requests,
+        metrics,
     );
     // An external indexer leaves the local tree empty.
     app_context.dp_rank_prefix_provider = (config.model.dp_aware
@@ -685,6 +699,7 @@ mod tests {
             start_local_inflight_tracker(&config).0,
             &start_engine_state_monitor(&config, false),
             None,
+            MetricsRegistry::new(),
         )
         .unwrap();
         assert!(ctx.dp_rank_prefix_provider.is_some());

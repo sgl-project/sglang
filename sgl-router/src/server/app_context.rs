@@ -123,7 +123,30 @@ impl AppContext {
         policies: Arc<PolicyRegistry>,
         router_inflight_load: Arc<RouterInflightLoadRegistry>,
     ) -> Self {
-        let metrics = MetricsRegistry::new();
+        Self::with_router_inflight_load_and_metrics(
+            config,
+            tokenizers,
+            proxy,
+            registry,
+            policies,
+            router_inflight_load,
+            MetricsRegistry::new(),
+        )
+    }
+
+    /// Like [`Self::with_router_inflight_load`], sharing a caller-supplied
+    /// [`MetricsRegistry`] so components constructed before [`AppContext`]
+    /// (such as reorg admission observers) report into the same `/metrics`
+    /// exposition.
+    pub fn with_router_inflight_load_and_metrics(
+        config: Config,
+        tokenizers: Arc<TokenizerRegistry>,
+        proxy: Arc<Proxy>,
+        registry: Arc<WorkerRegistry>,
+        policies: Arc<PolicyRegistry>,
+        router_inflight_load: Arc<RouterInflightLoadRegistry>,
+        metrics: Arc<MetricsRegistry>,
+    ) -> Self {
         // Wire the per-worker active-load gauge so `sgl_router_active_load`
         // mirrors the live counter on every register / drop / sweep.
         // Without this, the metric is permanently 0 in production even

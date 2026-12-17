@@ -12,7 +12,7 @@ use serde::{Deserialize, Serialize};
 use crate::state::load_monitor::engine_reported_load::EngineReportedLoadSnapshot;
 use crate::workers::Worker;
 
-use super::{PickError, Rejection};
+use super::{PickError, Rejection, Stage};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Decision {
@@ -59,6 +59,43 @@ impl EngineMetrics {
 /// rejection; admission never selects replacements or reserves capacity.
 pub trait EngineAdmission: Send + Sync + Debug {
     fn check(&self, engine: &Worker, metrics: &EngineMetrics) -> Result<Decision, PickError>;
+}
+
+/// Observes per-engine admission checks without coupling `policies_reorg` to a
+/// specific metrics backend.
+pub trait AdmissionObserver: Send + Sync + Debug {
+    fn on_check(&self, stage: Stage, decision: &Decision);
+}
+
+/// Wraps an [`EngineAdmission`] and reports every check outcome for `stage` to
+/// `observer`.
+#[derive(Debug)]
+pub struct ObservedAdmission {
+    inner: Arc<dyn EngineAdmission>,
+    stage: Stage,
+    observer: Arc<dyn AdmissionObserver>,
+}
+
+impl ObservedAdmission {
+    pub fn new(
+        inner: Arc<dyn EngineAdmission>,
+        stage: Stage,
+        observer: Arc<dyn AdmissionObserver>,
+    ) -> Self {
+        Self {
+            inner,
+            stage,
+            observer,
+        }
+    }
+}
+
+impl EngineAdmission for ObservedAdmission {
+    fn check(&self, engine: &Worker, metrics: &EngineMetrics) -> Result<Decision, PickError> {
+        let decision = self.inner.check(engine, metrics)?;
+        self.observer.on_check(self.stage, &decision);
+        Ok(decision)
+    }
 }
 
 /// Splits `engines` into those `admission` admits under `load`, in order, and

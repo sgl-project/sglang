@@ -260,3 +260,172 @@ fn group_limits_override_defaults_field_by_field() {
         }
     );
 }
+
+#[tokio::test]
+async fn factory_observer_instruments_all_policies_and_stages() {
+    use sgl_router::buckets_reorg::BucketRequest;
+    use sgl_router::config::{ModelConfig, PolicyKind};
+    use sgl_router::policies_reorg::admission::AdmissionObserver;
+    use sgl_router::policies_reorg::factory::build_resolver_with_observer;
+    use sgl_router::server::metrics::MetricsRegistry;
+    use sgl_router::state::kv_events::{CacheNamespace, KvEventIndex};
+    use sgl_router::workers::WorkerRegistry;
+
+    for kind in [
+        PolicyKind::PowerOfTwo,
+        PolicyKind::LoadBased,
+        PolicyKind::CacheAware,
+        PolicyKind::SessionAware,
+    ] {
+        let state = KvEventIndex::new();
+        let metrics = MetricsRegistry::new();
+        let model = ModelConfig {
+            aliases: Vec::new(),
+            id: "m".into(),
+            tokenizer_path: (kind == PolicyKind::CacheAware)
+                .then(|| "tests/fixtures/tiny_tokenizer.json".into()),
+            disable_input_ids_forwarding: false,
+            tokenizer: Default::default(),
+            policy: kind,
+            decode_policy: Default::default(),
+            dp_aware: false,
+            dp_rank_policy: Default::default(),
+            decode_dp_rank_policy: None,
+            bucket_config: None,
+            reorg_buckets: None,
+            reorg_admission: AdmissionLimits {
+                max_waiting_requests: Some(2),
+                ..Default::default()
+            },
+            circuit_breaker: None,
+            cache_aware: None,
+            sticky: None,
+            affinity: None,
+            fused: None,
+            eligibility: None,
+            sampling_overrides: Default::default(),
+            default_chat_template_kwargs: Default::default(),
+        };
+        let observer: Arc<dyn AdmissionObserver> =
+            Arc::clone(&metrics) as Arc<dyn AdmissionObserver>;
+        let (resolver, cleanup) =
+            build_resolver_with_observer(&model, &state, None, Some(observer)).unwrap();
+
+        let workers = WorkerRegistry::default();
+        // Plain pool: w1 exceeds max_waiting_requests, w2 is admissible -> partial rejection + fallback success.
+        let w1 = WorkerSpec {
+            id: WorkerId("p1".into()),
+            url: "http://p1:30000".into(),
+            mode: Stage::Plain,
+            model_ids: vec![ModelId("m".into())],
+            ..Default::default()
+        };
+        let w2 = WorkerSpec {
+            id: WorkerId("p2".into()),
+            url: "http://p2:30000".into(),
+            mode: Stage::Plain,
+            model_ids: vec![ModelId("m".into())],
+            ..Default::default()
+        };
+        workers.add(w1).unwrap();
+        workers.add(w2).unwrap();
+        let now = Instant::now();
+        state
+            .engine_reported_load()
+            .set("http://p1:30000", 0, report(0, 5, 0, 0), now);
+        state
+            .engine_reported_load()
+            .set("http://p2:30000", 0, report(0, 0, 0, 0), now);
+
+        let model_id = ModelId("m".into());
+        let req = BucketRequest {
+            model: &model_id,
+            input_tokens: 16,
+            total_input_tokens: 16,
+            expected_peak_tokens: None,
+            prefix: None,
+            token_ids: Some(&[1, 2, 3, 4]),
+            cache_namespace: CacheNamespace::NONE,
+            session_key: Some("sess-1"),
+            routing_key: None,
+            excluded: &[],
+        };
+        let buckets = resolver.resolve(16, None, None, None).unwrap();
+        let pick = buckets[0].pick_engines(&workers, &req).await.unwrap();
+        assert_eq!(
+            pick.prefill.engine.id,
+            WorkerId("p2".into()),
+            "policy {kind:?}"
+        );
+
+        let out = metrics.render();
+        assert!(
+            out.contains(r#"sgl_router_admission_evaluated_total{stage="plain"} 2"#),
+            "policy {kind:?} missing evaluated count:\n{out}"
+        );
+        assert!(
+            out.contains(
+                r#"sgl_router_admission_rejections_total{stage="plain",reason="max_waiting_requests"} 1"#
+            ),
+            "policy {kind:?} missing rejection count:\n{out}"
+        );
+
+        // Now test PD stages (prefill + decode) on the second default bucket ("pd").
+        let pd_workers = WorkerRegistry::default();
+        pd_workers
+            .add(WorkerSpec {
+                id: WorkerId("pre1".into()),
+                url: "http://pre1:30000".into(),
+                mode: Stage::Prefill,
+                model_ids: vec![ModelId("m".into())],
+                bootstrap_port: Some(8998),
+                ..Default::default()
+            })
+            .unwrap();
+        pd_workers
+            .add(WorkerSpec {
+                id: WorkerId("dec1".into()),
+                url: "http://dec1:30000".into(),
+                mode: Stage::Decode,
+                model_ids: vec![ModelId("m".into())],
+                ..Default::default()
+            })
+            .unwrap();
+        state
+            .engine_reported_load()
+            .set("http://pre1:30000", 0, report(0, 0, 0, 0), now);
+        state
+            .engine_reported_load()
+            .set("http://dec1:30000", 0, report(0, 3, 0, 0), now);
+
+        let pd_err = buckets[1]
+            .pick_engines(&pd_workers, &req)
+            .await
+            .unwrap_err();
+        assert_eq!(pd_err.0, Stage::Decode, "policy {kind:?}");
+        assert!(
+            matches!(pd_err.1, PickError::NoAdmissibleEngine(_)),
+            "policy {kind:?}: {:?}",
+            pd_err.1
+        );
+
+        let out = metrics.render();
+        assert!(
+            out.contains(r#"sgl_router_admission_evaluated_total{stage="prefill"} 1"#),
+            "policy {kind:?} missing prefill evaluated:\n{out}"
+        );
+        assert!(
+            out.contains(r#"sgl_router_admission_evaluated_total{stage="decode"} 1"#),
+            "policy {kind:?} missing decode evaluated:\n{out}"
+        );
+        assert!(
+            out.contains(
+                r#"sgl_router_admission_rejections_total{stage="decode",reason="max_waiting_requests"} 1"#
+            ),
+            "policy {kind:?} missing decode rejection:\n{out}"
+        );
+        if let Some(cleanup) = cleanup {
+            cleanup.shutdown().await;
+        }
+    }
+}

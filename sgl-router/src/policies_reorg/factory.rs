@@ -21,7 +21,7 @@ use crate::state::{
 };
 
 use super::{
-    admission::AdmissionLimits,
+    admission::{AdmissionLimits, AdmissionObserver, EngineAdmission, ObservedAdmission},
     cache_aware::{CacheAwarePolicy, CacheSource},
     load_based::LoadBasedPolicy,
     power_of_two::PowerOfTwoPolicy,
@@ -193,10 +193,22 @@ pub fn build_resolver(
     state: &KvEventIndex,
     external_index: Option<Arc<dyn sgl_kv_indexer::PrefixIndex>>,
 ) -> Result<(BucketResolver, Option<JanitorHandle>)> {
+    build_resolver_with_observer(model, state, external_index, None)
+}
+
+/// Like [`build_resolver`], attaching an optional [`AdmissionObserver`] to every
+/// group's admission gate across plain, prefill, and decode stages.
+pub fn build_resolver_with_observer(
+    model: &ModelConfig,
+    state: &KvEventIndex,
+    external_index: Option<Arc<dyn sgl_kv_indexer::PrefixIndex>>,
+    admission_observer: Option<Arc<dyn AdmissionObserver>>,
+) -> Result<(BucketResolver, Option<JanitorHandle>)> {
     let mut groups = Groups {
         model,
         state,
         external_index,
+        admission_observer,
         affinity: model.affinity.clone().unwrap_or_default(),
         store: None,
         cleanup: None,
@@ -284,6 +296,7 @@ struct Groups<'a> {
     model: &'a ModelConfig,
     state: &'a KvEventIndex,
     external_index: Option<Arc<dyn sgl_kv_indexer::PrefixIndex>>,
+    admission_observer: Option<Arc<dyn AdmissionObserver>>,
     affinity: AffinityConfig,
     store: Option<Arc<AffinityStore>>,
     cleanup: Option<JanitorHandle>,
@@ -329,7 +342,14 @@ impl Groups<'_> {
             .as_ref()
             .map_or(defaults.clone(), |a| a.or(defaults));
         admission.validate()?;
-        let admission = Arc::new(admission);
+        let admission: Arc<dyn EngineAdmission> = match &self.admission_observer {
+            Some(observer) => Arc::new(ObservedAdmission::new(
+                Arc::new(admission),
+                stage,
+                Arc::clone(observer),
+            )),
+            None => Arc::new(admission),
+        };
         ensure!(
             spec.affinity.is_none() || kind != PolicyKind::PowerOfTwo,
             "bucket {bucket:?} {stage:?} sets affinity on a power_of_two group"

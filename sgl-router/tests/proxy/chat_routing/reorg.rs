@@ -1097,3 +1097,217 @@ async fn embeddings_fallback_batches_use_per_prompt_context_limits() {
         assert_eq!(status, expected, "{}", String::from_utf8_lossy(&body));
     }
 }
+
+#[tokio::test]
+async fn reorg_admission_and_policy_metrics_exposed_for_partial_fallback_and_full_rejection() {
+    use sgl_router::policies_reorg::admission::AdmissionObserver;
+    use sgl_router::policies_reorg::factory::build_resolver_with_observer;
+    use sgl_router::state::kv_events::KvEventIndex;
+    use sgl_router::state::load_monitor::engine_reported_load::{LoadStat, NativeCacheRankLoad};
+    use std::time::Instant;
+
+    let w1 = MockWorker::start(vec![]).await;
+    let w2 = MockWorker::start(vec![]).await;
+    let mut ctx = Arc::try_unwrap(context(
+        &[("w1", Stage::Plain, &w1), ("w2", Stage::Plain, &w2)],
+        vec![],
+    ))
+    .unwrap_or_else(|_| panic!("context is not shared yet"));
+    let state = KvEventIndex::new();
+    ctx.engine_reported_load = state.engine_reported_load();
+    ctx.config.model.policy = PolicyKind::PowerOfTwo;
+    ctx.config.model.reorg_admission.max_waiting_requests = Some(2);
+    ctx.config.model.reorg_admission.max_kv_usage = Some(0.5);
+    let observer: Arc<dyn AdmissionObserver> =
+        Arc::clone(&ctx.metrics) as Arc<dyn AdmissionObserver>;
+    let (resolver, _) =
+        build_resolver_with_observer(&ctx.config.model, &state, None, Some(observer)).unwrap();
+    ctx.chat_routing = ChatRouting::Reorg([(ModelId("tiny".into()), resolver)].into());
+    let app = build_router(Arc::new(ctx));
+
+    let load = |waiting, kv_tokens| LoadStat {
+        num_running_reqs: 0,
+        num_waiting_reqs: waiting,
+        num_tokens: kv_tokens,
+        max_total_num_tokens: 1000,
+        native_cache: Some(NativeCacheRankLoad {
+            num_waiting_uncached_tokens: 0,
+            num_total_tokens: kv_tokens,
+            max_running_requests: 10,
+            total_prefill_uncached_tokens: 0,
+            total_prefill_busy_us: 0,
+        }),
+        telemetry: None,
+    };
+
+    // 1. Partial rejection + fallback success: w1 rejected on max_waiting_requests, w2 serves 200.
+    let now = Instant::now();
+    state
+        .engine_reported_load()
+        .set(&w1.url, 0, load(3, 100), now);
+    state
+        .engine_reported_load()
+        .set(&w2.url, 0, load(0, 100), now);
+    let response = app.clone().oneshot(request(body("hi"))).await.unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    response.into_body().collect().await.unwrap();
+    assert!(w2.captured.lock().unwrap().last_body.is_some());
+    assert!(w1.captured.lock().unwrap().last_body.is_none());
+
+    let metrics_resp = app
+        .clone()
+        .oneshot(Request::get("/metrics").body(Body::empty()).unwrap())
+        .await
+        .unwrap();
+    assert_eq!(metrics_resp.status(), StatusCode::OK);
+    let metrics_text = String::from_utf8(
+        crate::common::streaming::collect_body(metrics_resp.into_body())
+            .await
+            .to_vec(),
+    )
+    .unwrap();
+    for series in [
+        r#"sgl_router_admission_evaluated_total{stage="plain"} 2"#,
+        r#"sgl_router_admission_rejections_total{stage="plain",reason="max_waiting_requests"} 1"#,
+        r#"sgl_router_policy_decisions_total{policy="power_of_two",reason="power_of_two"} 1"#,
+    ] {
+        assert!(
+            metrics_text.contains(series),
+            "missing {series}; got:\n{metrics_text}"
+        );
+    }
+    assert!(
+        !metrics_text.contains("sgl_router_policy_selection_failures_total{"),
+        "fallback success must not record a selection failure:\n{metrics_text}"
+    );
+
+    // 2. Full rejection: both workers exceed max_kv_usage -> 503 + failure metric.
+    state
+        .engine_reported_load()
+        .set(&w1.url, 0, load(0, 600), now);
+    state
+        .engine_reported_load()
+        .set(&w2.url, 0, load(0, 700), now);
+    let response = app.clone().oneshot(request(body("hi"))).await.unwrap();
+    assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+    response.into_body().collect().await.unwrap();
+
+    let metrics_resp = app
+        .clone()
+        .oneshot(Request::get("/metrics").body(Body::empty()).unwrap())
+        .await
+        .unwrap();
+    let metrics_text = String::from_utf8(
+        crate::common::streaming::collect_body(metrics_resp.into_body())
+            .await
+            .to_vec(),
+    )
+    .unwrap();
+    for series in [
+        r#"sgl_router_admission_evaluated_total{stage="plain"} 4"#,
+        r#"sgl_router_admission_rejections_total{stage="plain",reason="max_kv_usage"} 2"#,
+        r#"sgl_router_policy_selection_failures_total{policy="power_of_two",reason="prefill_admission_exhausted"} 1"#,
+    ] {
+        assert!(
+            metrics_text.contains(series),
+            "missing {series}; got:\n{metrics_text}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn reorg_pd_decode_admission_rejection_exposes_stage_and_failure_metrics() {
+    use sgl_router::policies_reorg::admission::AdmissionObserver;
+    use sgl_router::policies_reorg::factory::build_resolver_with_observer;
+    use sgl_router::state::kv_events::KvEventIndex;
+    use sgl_router::state::load_monitor::engine_reported_load::{LoadStat, NativeCacheRankLoad};
+    use std::time::Instant;
+
+    let prefill = MockWorker::start(vec![]).await;
+    let decode = MockWorker::start(vec![]).await;
+    let mut ctx = Arc::try_unwrap(context(
+        &[
+            ("p1", Stage::Prefill, &prefill),
+            ("d1", Stage::Decode, &decode),
+        ],
+        vec![],
+    ))
+    .unwrap_or_else(|_| panic!("context is not shared yet"));
+    let state = KvEventIndex::new();
+    ctx.engine_reported_load = state.engine_reported_load();
+    ctx.config.model.policy = PolicyKind::PowerOfTwo;
+    ctx.config.model.reorg_admission.max_running_usage = Some(0.5);
+    let observer: Arc<dyn AdmissionObserver> =
+        Arc::clone(&ctx.metrics) as Arc<dyn AdmissionObserver>;
+    let (resolver, _) =
+        build_resolver_with_observer(&ctx.config.model, &state, None, Some(observer)).unwrap();
+    ctx.chat_routing = ChatRouting::Reorg([(ModelId("tiny".into()), resolver)].into());
+    let app = build_router(Arc::new(ctx));
+
+    let now = Instant::now();
+    state.engine_reported_load().set(
+        &prefill.url,
+        0,
+        LoadStat {
+            num_running_reqs: 1,
+            num_waiting_reqs: 0,
+            num_tokens: 0,
+            max_total_num_tokens: 1000,
+            native_cache: Some(NativeCacheRankLoad {
+                num_waiting_uncached_tokens: 0,
+                num_total_tokens: 0,
+                max_running_requests: 10,
+                total_prefill_uncached_tokens: 0,
+                total_prefill_busy_us: 0,
+            }),
+            telemetry: None,
+        },
+        now,
+    );
+    state.engine_reported_load().set(
+        &decode.url,
+        0,
+        LoadStat {
+            num_running_reqs: 6,
+            num_waiting_reqs: 0,
+            num_tokens: 0,
+            max_total_num_tokens: 1000,
+            native_cache: Some(NativeCacheRankLoad {
+                num_waiting_uncached_tokens: 0,
+                num_total_tokens: 0,
+                max_running_requests: 10,
+                total_prefill_uncached_tokens: 0,
+                total_prefill_busy_us: 0,
+            }),
+            telemetry: None,
+        },
+        now,
+    );
+
+    let response = app.clone().oneshot(request(body("hi"))).await.unwrap();
+    assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+    response.into_body().collect().await.unwrap();
+
+    let metrics_resp = app
+        .clone()
+        .oneshot(Request::get("/metrics").body(Body::empty()).unwrap())
+        .await
+        .unwrap();
+    let metrics_text = String::from_utf8(
+        crate::common::streaming::collect_body(metrics_resp.into_body())
+            .await
+            .to_vec(),
+    )
+    .unwrap();
+    for series in [
+        r#"sgl_router_admission_evaluated_total{stage="prefill"} 1"#,
+        r#"sgl_router_admission_evaluated_total{stage="decode"} 1"#,
+        r#"sgl_router_admission_rejections_total{stage="decode",reason="max_running_usage"} 1"#,
+        r#"sgl_router_policy_selection_failures_total{policy="power_of_two",reason="decode_admission_exhausted"} 1"#,
+    ] {
+        assert!(
+            metrics_text.contains(series),
+            "missing {series}; got:\n{metrics_text}"
+        );
+    }
+}
