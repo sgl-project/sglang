@@ -249,9 +249,10 @@ class TestC128PrefetchCleanup(CustomTestCase):
         cc = HybridCacheController.__new__(HybridCacheController)
         cc.mem_pool_host = SimpleNamespace(
             page_size=128,
+            logical_page_size=128,
             entry_map={
                 name: SimpleNamespace(
-                    host_pool=SimpleNamespace(page_size=size),
+                    host_pool=SimpleNamespace(page_size=size, logical_page_size=size),
                     is_primary_index_anchor=False,
                 )
                 for name, size in (

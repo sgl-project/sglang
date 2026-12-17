@@ -776,6 +776,7 @@ class TestHiCacheStagedWriteBackDispatch(CustomTestCase):
 
             layout = "page_first"
             page_size = 4
+            logical_page_size = 4
             device = "cpu"
             size = 64
             logical_size = 64
