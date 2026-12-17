@@ -7,7 +7,8 @@ from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch
 
-from sglang.kernels.plugin_kernels.nvidia import spec as registry
+from sglang.kernels.plugin_kernels.megakernel import spec as registry
+from sglang.srt.arg_groups.overrides import declare_resolution
 from sglang.srt.environ import envs
 from sglang.srt.kernel_plugins.nvidia import binding
 from sglang.srt.kernel_plugins.nvidia.binding import (
@@ -38,6 +39,26 @@ class TestMegakernelGuards(CustomTestCase):
                 model=model, hf_config=None, capture_tail_hooks=[], is_draft=False
             )
         self.assertEqual(vars(model), {})
+
+    def test_launch_checks_use_resolved_settings_and_provider_support(self):
+        registry.register(architecture=ARCH, path="_fakes:SPEC")
+        args = server_args(enable_nvidia_megakernel=True, speculative_algorithm=None)
+        declare_resolution(
+            args, "test", pp_size=2, enable_lora=True, speculative_algorithm="DSPARK"
+        )
+        model_config = SimpleNamespace(
+            hf_config=SimpleNamespace(architectures=[ARCH]), dtype="bfloat16"
+        )
+        with (
+            patch.object(binding, "plugin_reasons", return_value=[]),
+            patch.object(binding, "get_device_target", return_value=ISA),
+            patch.object(binding, "model_config_of", return_value=model_config),
+            self.assertRaises(ValueError) as error,
+        ):
+            binding.handle_nvidia_megakernel(args)
+        self.assertIn("pp_size=2 is in use", str(error.exception))
+        self.assertIn("enable_lora=True is in use", str(error.exception))
+        self.assertNotIn("speculative_algorithm", str(error.exception))
 
     def test_an_unmet_tp_size_is_refused_and_an_empty_field_accepts_any(self):
         hf_config = SimpleNamespace(architectures=[ARCH], model_type="fake")
@@ -74,7 +95,7 @@ class TestFlagSetsEnv(CustomTestCase):
         model_config = SimpleNamespace(hf_config=hf_config, dtype="bfloat16")
         with (
             patch.object(binding, "plugin_reasons", return_value=[]),
-            patch.object(binding, "device_isa", return_value=ISA),
+            patch.object(binding, "get_device_target", return_value=ISA),
             patch.object(binding, "model_config_of", return_value=model_config),
         ):
             binding.handle_nvidia_megakernel(
@@ -114,7 +135,7 @@ class TestFlagSetsEnv(CustomTestCase):
         self.assertNotIn("SGLANG_DSA_TOPK_BROADCAST", os.environ)
 
     def test_the_flag_sets_only_variables_read_when_a_model_is_built(self):
-        self.assertEqual(registry.FLAG_SETS_ENV, {REPLICATION})
+        self.assertEqual(binding.FLAG_SETS_ENV, {REPLICATION})
 
 
 if __name__ == "__main__":
