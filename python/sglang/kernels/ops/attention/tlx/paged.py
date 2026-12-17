@@ -323,6 +323,21 @@ def _merge_splits(
     )
 
 
+def layer_unsupported_reason(
+    *, head_dim, v_head_dim, num_heads, num_kv_heads, softcap=0.0, sinks=None
+):
+    """Capability check from layer configuration alone, before any request."""
+    if head_dim not in (64, 128) or v_head_dim != head_dim:
+        return "head dimension must be 64 or 128"
+    if num_heads < 1 or num_kv_heads < 1:
+        return "empty head or cache dimensions"
+    if num_heads % num_kv_heads or num_heads // num_kv_heads not in (1, 2, 4, 8, 16):
+        return "GQA ratio must be 1, 2, 4, 8 or 16"
+    if softcap or sinks is not None:
+        return "softcap and attention sinks are unsupported"
+    return None
+
+
 def unsupported_reason(
     *,
     q,
@@ -346,13 +361,18 @@ def unsupported_reason(
     """Metadata-only capability check; never copies request data to the host."""
     if q.ndim != 3 or k.ndim != 4 or v.shape != k.shape or out.shape != q.shape:
         return "expected Q/O [tokens, heads, dim] and K/V [pages, page, heads, dim]"
-    dim = q.shape[-1]
-    if dim not in (64, 128) or k.shape[-1] != dim:
-        return "head dimension must be 64 or 128"
-    if min(k.shape) < 1 or q.shape[1] < 1:
+    reason = layer_unsupported_reason(
+        head_dim=q.shape[-1],
+        v_head_dim=k.shape[-1],
+        num_heads=q.shape[1],
+        num_kv_heads=k.shape[2],
+        softcap=softcap,
+        sinks=sinks,
+    )
+    if reason is not None:
+        return reason
+    if min(k.shape) < 1:
         return "empty head or cache dimensions"
-    if q.shape[1] % k.shape[2] or q.shape[1] // k.shape[2] not in (1, 2, 4, 8, 16):
-        return "GQA ratio must be 1, 2, 4, 8 or 16"
     if out.dtype not in (torch.bfloat16, torch.float16) or q.dtype not in (
         out.dtype,
         torch.float8_e4m3fn,
@@ -373,8 +393,6 @@ def unsupported_reason(
             return "TDM cache bases and row strides must be 16-byte aligned"
     if k.shape[0] * k.shape[1] >= 2**31:
         return "TDM row indices must fit signed int32"
-    if softcap or sinks is not None:
-        return "softcap and attention sinks are unsupported"
     if len(window_size) != 2 or window_size[0] < -1 or window_size[1] not in (-1, 0):
         return "unsupported attention window"
     if not causal and window_size[1] == 0:

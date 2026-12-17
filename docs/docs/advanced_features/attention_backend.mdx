@@ -519,9 +519,11 @@ TDM support. On ROCm 10.1, build `docker/rocm.Dockerfile` with
 `GPU_ARCH=gfx1250-rocm1010` and `BUILD_UTLX=1`.
 
 The backend uses AITER's KV cache and metadata, and enables its unified
-attention path on dense models as well as sliding-window models. Calls that
-reach unified dispatch fall back to AITER's Triton unified kernel when the
-input is unsupported or the phase is excluded. Use
+attention path on dense models as well as sliding-window models. Layers uTLX
+cannot run, such as those with attention sinks or softcapping, keep AITER's
+model-specific kernels. Calls that reach unified dispatch fall back to AITER's
+Triton unified kernel when the input is unsupported, the phase is excluded, or
+the uTLX kernel cannot be built for its launch configuration. Use
 [`SGLANG_TLX_PHASES`](/docs/references/environment_variables) to
 choose the phases eligible for uTLX. An empty value disables uTLX dispatch
 while keeping the AITER unified path enabled.

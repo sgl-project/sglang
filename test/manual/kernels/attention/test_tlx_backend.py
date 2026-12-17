@@ -5,8 +5,14 @@ import unittest
 from unittest.mock import patch
 
 import torch
+from triton.runtime.errors import OutOfResources
 
-from sglang.kernels.ops.attention.tlx.paged import unified_attention, unsupported_reason
+from sglang.kernels.ops.attention.tlx.paged import (
+    _launch_config,
+    layer_unsupported_reason,
+    unified_attention,
+    unsupported_reason,
+)
 from sglang.srt.layers.attention.aiter_backend import ForwardMetadata
 from sglang.srt.layers.attention.tlx_backend import TLX_PHASES, TlxAttnBackend
 from sglang.srt.layers.radix_attention import RadixAttention
@@ -60,7 +66,10 @@ class TestTlxBackend(CustomTestCase):
             inspect.signature(unified_attention).parameters
         )
         backend._tlx_unsupported_reason = unsupported_reason
+        backend._tlx_layer_unsupported_reason = layer_unsupported_reason
+        backend._tlx_launch_config = _launch_config
         backend._tlx_fallback_reasons = set()
+        backend._tlx_failed_configs = {}
         backend._tlx_dispatched = set()
         # Every phase on uTLX, so the cases below exercise the kernels.
         backend._tlx_phases = frozenset(TLX_PHASES)
@@ -305,6 +314,62 @@ class TestTlxBackend(CustomTestCase):
         backend._run_unified_attention(forward_mode=ForwardMode.EXTEND, **args)
         torch.testing.assert_close(args["out"], expected)
         self.assertEqual(backend._tlx_routed_phases, {"prefill_short"})
+        self.assertFalse(backend._tlx_dispatched)
+
+    def test_override_keeps_aiter_kernels_for_unsupported_layers(self):
+        backend, _, _, _, _ = self.case((1, 1), (71, 2051))
+        backend._tlx_phases = frozenset({"decode"})
+        sinks = torch.zeros(16, device="cuda", dtype=torch.float32)
+        muse_layer = dict(
+            num_heads=16, head_dim=64, scaling=0.125, num_kv_heads=2, layer_id=0
+        )
+        for name, layer_args, layer_sinks, expected in (
+            ("supported", {}, None, True),
+            ("sinks", {}, sinks, False),
+            ("softcap", {"logit_cap": 30.0}, None, False),
+            ("head_dim", {"head_dim": 256}, None, False),
+            ("gqa_ratio", {"num_kv_heads": 3}, None, False),
+        ):
+            with self.subTest(name=name):
+                layer = RadixAttention(**(muse_layer | layer_args))
+                self.assertIs(
+                    backend._prefer_unified_attention_override(
+                        ForwardMode.TARGET_VERIFY, 8, -1, layer, layer_sinks
+                    ),
+                    expected,
+                )
+        layer = RadixAttention(16, 64, 0.125, 2, 0)
+        self.assertFalse(
+            backend._prefer_unified_attention_override(
+                ForwardMode.EXTEND, 128, -1, layer, None
+            )
+        )
+
+    def test_build_failure_falls_back_once_per_config(self):
+        from aiter.ops.triton.attention.unified_attention import (
+            unified_attention as aiter_attention,
+        )
+
+        backend, _, _, args, _ = self.case((17, 129), (17, 2063))
+        args["softcap"] = 0.0
+        args["q_descale"] = None
+        expected = torch.empty_like(args["out"])
+        aiter_attention(**(args | {"out": expected}))
+        failing = patch.object(
+            backend,
+            "_tlx_attention",
+            side_effect=OutOfResources(2**20, 2**18, "shared memory"),
+        )
+        with failing as tlx_attention:
+            for _ in range(2):
+                args["out"].zero_()
+                backend._run_unified_attention(forward_mode=ForwardMode.EXTEND, **args)
+                torch.testing.assert_close(args["out"], expected)
+        tlx_attention.assert_called_once()
+        self.assertEqual(len(backend._tlx_failed_configs), 1)
+        self.assertTrue(
+            any("cannot build" in reason for reason in backend._tlx_fallback_reasons)
+        )
         self.assertFalse(backend._tlx_dispatched)
 
 

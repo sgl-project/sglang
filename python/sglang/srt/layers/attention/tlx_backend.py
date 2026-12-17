@@ -17,6 +17,8 @@ import inspect
 import logging
 
 import torch
+from triton.compiler.errors import CompilationError
+from triton.runtime.errors import OutOfResources
 
 from sglang.srt.environ import envs
 from sglang.srt.layers.attention.aiter_backend import AiterAttnBackend
@@ -43,6 +45,8 @@ class TlxAttnBackend(AiterAttnBackend):
             import utlx_plugin
 
             from sglang.kernels.ops.attention.tlx.paged import (
+                _launch_config,
+                layer_unsupported_reason,
                 unified_attention,
                 unsupported_reason,
             )
@@ -70,6 +74,8 @@ class TlxAttnBackend(AiterAttnBackend):
             inspect.signature(unified_attention).parameters
         )
         self._tlx_unsupported_reason = unsupported_reason
+        self._tlx_layer_unsupported_reason = layer_unsupported_reason
+        self._tlx_launch_config = _launch_config
         self._tlx_phases = frozenset(
             phase.strip()
             for phase in envs.SGLANG_TLX_PHASES.get().split(",")
@@ -81,6 +87,7 @@ class TlxAttnBackend(AiterAttnBackend):
                 f"SGLANG_TLX_PHASES has unknown phases {unknown}; choose from {TLX_PHASES}"
             )
         self._tlx_fallback_reasons = set()
+        self._tlx_failed_configs = {}
         self._tlx_routed_phases = set()
         self._tlx_dispatched = set()
         super().__init__(model_runner, force_unified_attention=True, **kwargs)
@@ -97,9 +104,29 @@ class TlxAttnBackend(AiterAttnBackend):
             )
 
     def _prefer_unified_attention_override(
-        self, forward_mode: ForwardMode, max_seqlen_q: int, window_left: int
+        self,
+        forward_mode: ForwardMode,
+        max_seqlen_q: int,
+        window_left: int,
+        layer,
+        sinks,
     ) -> bool:
-        return self._phase(forward_mode, max_seqlen_q, window_left) in self._tlx_phases
+        if self._phase(forward_mode, max_seqlen_q, window_left) not in self._tlx_phases:
+            return False
+        # Overriding skips AITER's Muse kernels, whose fallback would be AITER's
+        # generic Triton kernel, so keep them for layers uTLX cannot run.
+        reason = self._tlx_layer_unsupported_reason(
+            head_dim=layer.qk_head_dim,
+            v_head_dim=layer.v_head_dim,
+            num_heads=layer.tp_q_head_num,
+            num_kv_heads=layer.tp_k_head_num,
+            softcap=layer.logit_cap,
+            sinks=sinks,
+        )
+        if reason is None:
+            return True
+        self._warn_fallback(reason)
+        return False
 
     def _run_unified_attention(
         self, *, forward_mode: ForwardMode, quantize_q_for_aiter: bool = False, **kwargs
@@ -127,17 +154,46 @@ class TlxAttnBackend(AiterAttnBackend):
             if extra
             else self._tlx_unsupported_reason(**tlx_args)
         )
+        if reason is None and self._tlx_failed_configs:
+            reason = self._tlx_failed_configs.get(self._config_key(tlx_args))
         if reason is None:
-            result = self._tlx_attention(**tlx_args)
-            self._log_dispatch(forward_mode, tlx_args)
-            return result
-        if reason not in self._tlx_fallback_reasons:
-            logger.warning("uTLX attention falls back to AITER: %s", reason)
-            self._tlx_fallback_reasons.add(reason)
+            try:
+                result = self._tlx_attention(**tlx_args)
+            except (CompilationError, OutOfResources) as error:
+                # Raised before the attention output is complete; AITER rewrites it.
+                config = self._config_key(tlx_args)
+                reason = f"cannot build the uTLX kernel for {config}: {error}"
+                self._tlx_failed_configs[config] = reason
+            else:
+                self._log_dispatch(forward_mode, tlx_args)
+                return result
+        self._warn_fallback(reason)
         return super()._run_unified_attention(
             forward_mode=forward_mode,
             quantize_q_for_aiter=quantize_q_for_aiter,
             **kwargs,
+        )
+
+    def _warn_fallback(self, reason: str):
+        if reason not in self._tlx_fallback_reasons:
+            logger.warning("uTLX attention falls back to AITER: %s", reason)
+            self._tlx_fallback_reasons.add(reason)
+
+    def _config_key(self, kwargs):
+        # The kernel specializes on these, so a build failure repeats for the same key.
+        q, k = kwargs["q"], kwargs["k"]
+        block_m, block_n, splits, num_warps = self._tlx_launch_config(
+            q,
+            k,
+            kwargs["seqused_k"].numel(),
+            kwargs["max_seqlen_q"],
+            kwargs["max_seqlen_k"],
+            kwargs["window_size"][0],
+        )
+        return (
+            f"block_m={block_m} block_n={block_n} splits={splits} "
+            f"num_warps={num_warps} window={tuple(kwargs['window_size'])} "
+            f"q={q.dtype}{tuple(q.shape[1:])} kv={k.dtype}{tuple(k.shape)}"
         )
 
     @staticmethod

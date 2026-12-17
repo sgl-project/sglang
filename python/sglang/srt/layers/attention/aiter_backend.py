@@ -2041,7 +2041,12 @@ class AiterAttnBackend(AttentionBackend):
         return o.view(-1, hq * d)
 
     def _prefer_unified_attention_override(
-        self, forward_mode: ForwardMode, max_seqlen_q: int, window_left: int
+        self,
+        forward_mode: ForwardMode,
+        max_seqlen_q: int,
+        window_left: int,
+        layer: RadixAttention,
+        sinks,
     ) -> bool:
         return False
 
@@ -2132,6 +2137,8 @@ class AiterAttnBackend(AttentionBackend):
                 forward_batch.forward_mode,
                 self.forward_metadata.max_q_len,
                 uni_window[0],
+                layer,
+                sinks,
             )
             and forward_batch.forward_mode == ForwardMode.EXTEND
             and forward_batch.spec_info is None
@@ -4997,6 +5004,8 @@ class AiterAttnBackend(AttentionBackend):
                 forward_batch.forward_mode,
                 self.forward_metadata.max_q_len,
                 (layer.sliding_window_size or 0) - 1,
+                layer,
+                sinks,
             )
         ):
             o = self._muse_extend_fly(
@@ -5533,6 +5542,8 @@ class AiterAttnBackend(AttentionBackend):
                             forward_batch.forward_mode,
                             self.forward_metadata.max_q_len,
                             window_size[0],
+                            layer,
+                            sinks,
                         )
                         and _muse_verify_attention(
                             q_unified,
@@ -6180,6 +6191,8 @@ class AiterAttnBackend(AttentionBackend):
                     forward_batch.forward_mode,
                     self.forward_metadata.max_q_len,
                     window_size[0],
+                    layer,
+                    sinks,
                 )
                 # q_len==1 decode (incl. EAGLE draft decode steps) via the asm
                 # verify kernel (in-kernel tail alignment; static shapes, so
