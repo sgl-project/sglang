@@ -166,16 +166,25 @@ class TestNixlEmptyStateTransfer(CustomTestCase):
 
 
 class TestNixlDraftRingTransfer(CustomTestCase):
-    def _manager(self, paged=True):
+    def _manager(
+        self,
+        paged=True,
+        *,
+        replicated=False,
+        attn_tp_size=4,
+        attn_tp_rank=0,
+        attn_cp_size=1,
+        attn_cp_rank=0,
+    ):
         mgr = object.__new__(NixlKVManager)
         mgr.agent = StagingFakeAgent()
         mgr.is_mla_backend = False
         mgr.enable_unified_memory = False
         mgr.pp_size = 1
-        mgr.attn_tp_size = 4
-        mgr.attn_tp_rank = 0
-        mgr.attn_cp_size = 1
-        mgr.attn_cp_rank = 0
+        mgr.attn_tp_size = attn_tp_size
+        mgr.attn_tp_rank = attn_tp_rank
+        mgr.attn_cp_size = attn_cp_size
+        mgr.attn_cp_rank = attn_cp_rank
         mgr.prep_handles = {}
         mgr._prepared_state_plans = {}
         mgr._state_layout_rejections = {}
@@ -184,6 +193,7 @@ class TestNixlDraftRingTransfer(CustomTestCase):
             prefill_start_layer=0,
             kv_data_ptrs=[],
             draft_kv_ring_paged=paged,
+            draft_kv_ring_replicated=replicated,
             state_types=[StateType.DRAFT_RING, StateType.REQUEST_ROW],
             state_sub_pools=[None, None],
             state_data_ptrs=[[0x10000, 0x20000], [0x30000]],
@@ -200,7 +210,15 @@ class TestNixlDraftRingTransfer(CustomTestCase):
         )
         return mgr
 
-    def _send(self, mgr, src_rows, dst_rows, decode_tp_size=4, dst_lens=None):
+    def _send(
+        self,
+        mgr,
+        src_rows,
+        dst_rows,
+        decode_tp_size=4,
+        dst_lens=None,
+        dst_dims=None,
+    ):
         return list(
             mgr.maybe_send_extra(
                 peer_name="decode",
@@ -209,6 +227,7 @@ class TestNixlDraftRingTransfer(CustomTestCase):
                 dst_state_indices=[dst_rows, [2]],
                 decode_tp_size=decode_tp_size,
                 dst_state_item_lens=dst_lens or [[16, 16], [4]],
+                dst_state_dim_per_tensor=dst_dims,
             )
         )
 
@@ -253,6 +272,73 @@ class TestNixlDraftRingTransfer(CustomTestCase):
                 ):
                     self._send(mgr, **send_args)
                 self.assertEqual(mgr.agent.get_xfer_descs_calls, [])
+
+    def test_replicated_mqa_paged_ring_allows_heterogeneous_tp_and_elects_writer(self):
+        replicated_dims = [[0, 0], []]
+        # Aggregation (prefill TP=4 -> decode TP=2) and CP-TP group sharing
+        # (attn_tp=1, attn_cp=4 -> decode TP=2): ranks 0 and 2 write (decode
+        # ranks 0 and 1), ranks 1 and 3 skip — even if a concurrent
+        # draft_tp_context clears enable_cp_tp_group_sharing on the main thread.
+        for cp_sharing in (False, True):
+            for rank, expects_writes in (
+                (0, True),
+                (1, False),
+                (2, True),
+                (3, False),
+            ):
+                with self.subTest(cp_sharing=cp_sharing, rank=rank):
+                    mgr = self._manager(
+                        paged=True,
+                        replicated=True,
+                        attn_tp_size=1 if cp_sharing else 4,
+                        attn_tp_rank=0 if cp_sharing else rank,
+                        attn_cp_size=4 if cp_sharing else 1,
+                        attn_cp_rank=rank if cp_sharing else 0,
+                    )
+                    with get_context().override_server_args(
+                        enable_cp_tp_group_sharing=cp_sharing,
+                    ):
+                        mgr._capture_registered_topology(*mgr._registered_attn_tp_cp())
+                    self.assertIs(mgr._captured_skip_cp_replicated_state, False)
+                    # Simulate concurrent draft_tp_context clearing CP-TP sharing.
+                    with get_context().override_server_args(
+                        enable_cp_tp_group_sharing=False,
+                    ):
+                        self._send(
+                            mgr,
+                            [5, 6],
+                            [9, 10],
+                            decode_tp_size=2,
+                            dst_dims=replicated_dims,
+                        )
+                    self.assertEqual(
+                        bool(mgr.agent.get_xfer_descs_calls), expects_writes
+                    )
+
+        # Scatter (prefill TP=1 -> decode TP=2) when BOTH advertise replicated.
+        mgr = self._manager(paged=True, replicated=True, attn_tp_size=1, attn_tp_rank=0)
+        self._send(mgr, [5, 6], [9, 10], decode_tp_size=2, dst_dims=replicated_dims)
+        self.assertEqual(len(mgr.agent.get_xfer_descs_calls), 4)
+
+        # TP1 MQA prefill + TP2 decode that does NOT advertise replication
+        # (e.g. 2 global KV heads -> 1 head/rank, identical stride): reject.
+        mgr = self._manager(paged=True, replicated=True, attn_tp_size=1, attn_tp_rank=0)
+        with self.assertRaisesRegex(RuntimeError, "same attention TP size"):
+            self._send(mgr, [5, 6], [9, 10], decode_tp_size=2, dst_dims=[[], []])
+        self.assertEqual(mgr.agent.get_xfer_descs_calls, [])
+
+        # Non-elected rank still rejects layout mismatches before skipping.
+        mgr = self._manager(paged=True, replicated=True, attn_tp_size=4, attn_tp_rank=1)
+        with self.assertRaisesRegex(RuntimeError, "buffer layout mismatch"):
+            self._send(
+                mgr,
+                [5, 6],
+                [9, 10],
+                decode_tp_size=1,
+                dst_lens=[[8, 8], [4]],
+                dst_dims=replicated_dims,
+            )
+        self.assertEqual(mgr.agent.get_xfer_descs_calls, [])
 
 
 class TestNixlTransferWorker(CustomTestCase):

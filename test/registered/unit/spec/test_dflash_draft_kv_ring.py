@@ -386,6 +386,27 @@ class TestPagedDraftKVRing(CustomTestCase):
                     page_size=PAGE,
                 )
 
+    def test_replicated_kv_heads_flag_matches_mqa(self):
+        for total_kv_heads, expected in (
+            (1, True),
+            (2, False),
+            (8, False),
+            (None, False),
+        ):
+            with self.subTest(total_kv_heads=total_kv_heads):
+                ring = DFlashDraftKVRing(
+                    rows_per_req=PAGE * 3,
+                    dcp_size=1,
+                    req_to_token_rows=2,
+                    device="cpu",
+                    window_left=MHA_WINDOW_LEFT,
+                    dcp_rank=0,
+                    pool=_NO_MEM_POOL,
+                    page_size=PAGE,
+                    total_kv_heads=total_kv_heads,
+                )
+                self.assertEqual(ring.is_replicated_kv_heads, expected)
+
 
 class TestDraftKVRingPDTransfer(CustomTestCase):
     def _received(self, prefill_dcp, decode_dcp, seq_len):
