@@ -2073,6 +2073,18 @@ class TestKernelMetadataBuilders(CustomTestCase):
             self.assertEqual(kwargs["layout_q"], "TND")
             self.assertEqual(kwargs["layout_k"], "PA_BBND")
 
+    def test_qli_dispatch_preserves_explicit_verify_lengths_and_padding(self):
+        backend, _ = self._backend()
+        # The graph supplies final lengths while the batch still holds prefixes.
+        kv_lens = torch.tensor([8, 0], dtype=torch.int32)
+        recorder, calls = _metadata_recorder((1024,))
+        with patch.object(DS41, "quant_lightning_indexer_metadata_dsl", recorder):
+            backend._dsv41_index_kernel_metadata(self._batch(), kv_lens=kv_lens)
+
+        self.assertEqual(calls[0][1]["seqused_k"].tolist(), [8, 0])
+        self.assertEqual(calls[1][1]["seqused_k"].tolist(), [4, 0])
+        self.assertEqual(calls[1][1]["cmp_residual_k"].tolist(), [0, 0])
+
     def test_qli_metadata_is_skipped_until_the_query_metadata_exists(self):
         # The index builder must not depend on the compress pass having run.
         backend, fm = self._backend()
@@ -2520,6 +2532,57 @@ class TestVerifyGraphRefresh(CustomTestCase):
         self.assertEqual(metadata.positions_cmp_padding_c2.tolist(), [6, 0, 0, 0, 0])
         self.assertEqual(metadata.start_pos.tolist(), [6, 0])
         self.assertEqual(metadata.seqused.tolist(), [3, 0])
+
+    @patch.object(dsv4_backend, "is_npu_arch35", return_value=True)
+    def test_in_graph_verify_rows_refresh_live_padding_and_idle(self, _):
+        backend = _low_ratio_backend()
+        metadata = self._graph_metadata(backend, bs=2, tokens_per_req=3)
+        metadata.dsv41_verify_metadata_in_graph = True
+        positions, slots = self._WINDOW
+        ctx = self._ctx(
+            metadata, bs=2, live=[6, 5], positions=positions, out_cache_loc=slots
+        )
+        with (
+            patch.object(backend, "_refresh_graph_dsv41_verify_1d") as refresh,
+            patch.object(backend, "_refresh_graph_dsv41_index_page_tables") as pages,
+            patch.object(backend, "_dsv41_attention_kernel_metadata") as attention,
+            patch.object(backend, "_dsv41_index_kernel_metadata") as indexer,
+        ):
+            for live, idle, expected_c1, expected_c2, expected_pos in (
+                ([6, 5], False, slots, [150, 200, 201, -1, -1], [6, 4, 6, 0, 0]),
+                (
+                    [6, 0],
+                    False,
+                    slots[:3] + [-1] * 3,
+                    [150] + [-1] * 4,
+                    [6, 0, 0, 0, 0],
+                ),
+                ([6, 5], True, [-1] * 6, [-1] * 5, [0] * 5),
+            ):
+                with self.subTest(live=live, idle=idle):
+                    ctx.live_seq_lens.copy_(torch.tensor(live))
+                    final = torch.tensor(
+                        [length + 3 if length and not idle else 0 for length in live],
+                        dtype=torch.int32,
+                    )
+                    ctx.final_seq_lens_cpu.copy_(final)
+                    ctx.is_idle_replay = idle
+                    backend._refresh_graph_seq_metadata(ctx)
+                    # Padded rows can still contain previous-step positions and slots.
+                    backend._refresh_graph_verify_rows(ctx)
+                    backend.init_forward_metadata_in_graph(ctx.forward_batch)
+                    self.assertEqual(metadata.c1_loc.tolist(), expected_c1)
+                    self.assertEqual(metadata.c2_loc.tolist(), expected_c2)
+                    self.assertEqual(
+                        metadata.positions_cmp_padding_c2.tolist(), expected_pos
+                    )
+                    torch.testing.assert_close(
+                        indexer.call_args.kwargs["kv_lens"], final
+                    )
+            refresh.assert_not_called()
+            self.assertEqual(pages.call_count, 3)
+            self.assertEqual(attention.call_count, 3)
+            self.assertEqual(indexer.call_count, 3)
 
     def test_replay_refreshes_the_index_page_tables(self):
         backend = _low_ratio_backend()
