@@ -6052,7 +6052,21 @@ class DSATokenToKVPool(MLATokenToKVPool):
         self.index_head_dim = index_head_dim
         self.use_fp4_indexer = use_fp4_indexer
         if self.use_fp4_indexer and index_kpool != 1:
-            raise ValueError("FP4 indexer does not yet support pooled index keys.")
+            if get_platform().is_sail:
+                # SAIL platform selection (mirrors the 1.0.0 line): pooled
+                # index keys never take the packed FP4 layout, so a requested
+                # FP4 indexer silently falls back to the compressed index
+                # path and the server keeps running instead of refusing to
+                # start.
+                self.use_fp4_indexer = False
+                logger.warning(
+                    "FP4 indexer requested with index_kpool=%d: falling back "
+                    "to the compressed index path (int8 on SM80-class parts, "
+                    "fp8 elsewhere) on SAIL.",
+                    index_kpool,
+                )
+            else:
+                raise ValueError("FP4 indexer does not yet support pooled index keys.")
         self.index_bytes_per_token = self.index_bytes_per_token_for(
             index_head_dim, self.use_fp4_indexer, index_kpool=index_kpool
         )

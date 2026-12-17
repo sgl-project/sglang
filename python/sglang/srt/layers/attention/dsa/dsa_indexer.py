@@ -108,6 +108,7 @@ from sglang.srt.utils import (
     is_gfx1250_supported,
     is_hip,
     is_npu,
+    is_sail,
     is_xpu,
     print_info_once,
 )
@@ -1694,6 +1695,7 @@ class Indexer(DSANPUIndexerMixin, BaseFusedOp):
         use_dg_native = (
             not use_cute_dsl
             and _is_cuda
+            and not is_sail()
             and forward_batch.forward_mode.is_target_verify()
             and next_n >= 2
             and ctx_2d is not None
@@ -1716,8 +1718,35 @@ class Indexer(DSANPUIndexerMixin, BaseFusedOp):
             seqlens_32_2d = seqlens_32.contiguous().view(-1, 1)
         if _is_cuda:
             if schedule_metadata is None:
+                metadata_extra = (
+                    1,  # next_n
+                    q_fp8.shape[1],  # num_heads
+                    self.head_dim,  # logical head_dim, including packed MXFP4
+                    q_fp8.dtype,
+                )
                 schedule_metadata = resolve_paged_mqa_logits_metadata_fn()(
-                    seqlens_32_2d, blocksize, self.sm_count
+                    seqlens_32_2d,
+                    blocksize,
+                    self.sm_count,
+                    **(
+                        dict(
+                            metadata_extra=metadata_extra,
+                            **(
+                                dict(
+                                    indices=torch.arange(
+                                        seqlens_32_2d.shape[0],
+                                        device=seqlens_32_2d.device,
+                                        dtype=torch.int32,
+                                    )
+                                )
+                                if self.use_fp4
+                                else {}
+                            ),
+                        )
+                        if is_sail()
+                        and not envs.SGLANG_FP8_PAGED_MQA_LOGITS_TORCH.get()
+                        else {}
+                    ),
                 )
 
         assert len(kv_cache_fp8.shape) == 2

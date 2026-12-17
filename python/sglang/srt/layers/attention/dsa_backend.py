@@ -16,28 +16,6 @@ from typing import (
 
 import torch
 
-from sglang.srt.configs.model_config import (
-    dsa_draft_shards_under_dcp,
-    dsa_shared_kv_providers,
-    dsa_supports_dense_attention,
-    get_dsa_index_topk,
-    is_deepseek_dsa,
-    is_kimi_k31,
-    is_q8_raw_fp8_nope_layout,
-)
-from sglang.srt.constants import GPU_MEMORY_TYPE_CUDA_GRAPH
-from sglang.srt.runtime_context import (
-    get_buffer,
-    get_exec,
-    get_parallel,
-    get_platform,
-    get_schedule,
-    get_spec,
-    max_prefill_buffer_tokens,
-    max_speculative_num_draft_tokens,
-)
-
-logger = logging.getLogger(__name__)
 from sglang.kernels.ops.attention.dsa.dequant_k_cache import (
     concat_cast_kv_fp8_pad,
     dequantize_k_cache_paged_dsa,
@@ -64,8 +42,16 @@ from sglang.kernels.ops.attention.utils import (
 )
 from sglang.kernels.ops.quantization.dsa_quant_k_cache import quantize_k_cache
 from sglang.srt.configs.model_config import (
+    dsa_draft_shards_under_dcp,
+    dsa_shared_kv_providers,
+    dsa_supports_dense_attention,
     get_dsa_index_kpool,
+    get_dsa_index_topk,
+    is_deepseek_dsa,
+    is_kimi_k31,
+    is_q8_raw_fp8_nope_layout,
 )
+from sglang.srt.constants import GPU_MEMORY_TYPE_CUDA_GRAPH
 from sglang.srt.environ import envs
 from sglang.srt.layers.attention.base_attn_backend import AttentionBackend
 from sglang.srt.layers.attention.dsa.dsa_backend_kpool import (
@@ -102,6 +88,7 @@ from sglang.srt.layers.attention.dsa.dsa_topk_backend import (
 from sglang.srt.layers.attention.dsa.kpool_plan import (
     KPoolExtendPlan,
     KPoolWritePlan,
+    PoolSchedule,
 )
 from sglang.srt.layers.attention.dsa.prims_ts import (
     PrimsTSSparseMLA,
@@ -148,14 +135,27 @@ from sglang.srt.mem_cache.kv.alloc.id_space import IdSpaceKind
 from sglang.srt.mem_cache.memory_pool import KVWriteLoc
 from sglang.srt.model_executor.forward_batch_info import ForwardBatch
 from sglang.srt.model_executor.forward_mode import ForwardMode
+from sglang.srt.runtime_context import (
+    get_buffer,
+    get_exec,
+    get_parallel,
+    get_platform,
+    get_schedule,
+    get_spec,
+    max_prefill_buffer_tokens,
+    max_speculative_num_draft_tokens,
+)
 from sglang.srt.utils import (
     is_cuda,
     is_gfx95_supported,
     is_hip,
+    is_sail,
     is_xpu,
     print_warning_once,
 )
 from sglang.srt.utils.torch_memory_saver_adapter import TorchMemorySaverAdapter
+
+logger = logging.getLogger(__name__)
 
 _IS_GFX95 = is_gfx95_supported()
 if _IS_GFX95:
@@ -199,6 +199,7 @@ def prepare_kv_for_attention(
 _is_cuda = is_cuda()
 _is_hip = is_hip()
 _is_xpu = is_xpu()
+_is_sail = is_sail()
 
 if _is_hip:
     from sglang.kernels.ops.attention.dsa.triton_kernel import get_valid_kv_indices
@@ -501,7 +502,7 @@ class DSAMetadata:
     pooled_index_kpool: int = 1
     pooled_cache_seqlens_int32: Optional[torch.Tensor] = None
     pooled_real_page_table: Optional[torch.Tensor] = None
-    pooled_paged_mqa_schedule_metadata: Optional[torch.Tensor] = None
+    pooled_paged_mqa_schedule_metadata: Optional[PoolSchedule] = None
     pooled_topk_v2_plan: Optional[torch.Tensor] = None
     kpool_extend_plan: Optional[KPoolExtendPlan] = None
     kpool_write_plan: Optional[KPoolWritePlan] = None
@@ -3817,6 +3818,20 @@ class DeepseekSparseAttnBackend(
             sink_input[:num_heads].copy_(attn_sink)
 
         # indices shape must be (s_q, h_kv=1, topk), keep h_kv=1 unchanged
+        # SAIL int8: kpool tail tokens can break the 128 alignment of topk_indices,
+        # which the SAIL FlashMLA sparse kernel asserts on; -1 padding is masked
+        # by the kernel just like the existing short-context tail padding.
+        if _is_sail and page_table_1.shape[-1] % 128 != 0:
+            old_topk = page_table_1.shape[-1]
+            new_topk = ((old_topk + 127) // 128) * 128
+            padding_size = new_topk - old_topk
+            padding = torch.full(
+                (page_table_1.shape[0], padding_size),
+                -1,
+                dtype=page_table_1.dtype,
+                device=page_table_1.device,
+            )
+            page_table_1 = torch.cat([page_table_1, padding], dim=-1)
         indices_input = page_table_1.unsqueeze(1)
 
         # topk_length is the per-row count of valid indices
@@ -4399,10 +4414,23 @@ class DeepseekSparseAttnBackend(
                 # SM90 needs static top-k; -1 padding masks nonlocal keys.
                 topk_length = None
             num_splits = None
+        elif _is_sail and self.dsa_index_kpool > 1:
+            assert (
+                page_table_1.shape[-1] == self.dsa_index_topk + self.dsa_index_kpool - 1
+            )
+            padding = (-page_table_1.shape[-1]) % 64
+            if padding:
+                page_table_1 = torch.cat(
+                    (
+                        page_table_1,
+                        page_table_1.new_full((page_table_1.shape[0], padding), -1),
+                    ),
+                    dim=1,
+                )
+            topk_length = cache_seqlens[: page_table_1.shape[0]]
         indices = page_table_1.unsqueeze(1)
-        assert (
-            indices.shape[-1] == self.dsa_index_topk
-        )  # requirement of FlashMLA decode kernel
+        if not (_is_sail and self.dsa_index_kpool > 1 and not dcp_partial):
+            assert indices.shape[-1] == self.dsa_index_topk
         if dcp_partial:
             tile_scheduler_metadata = self._dcp_flashmla_sched_meta(
                 q_input, indices, topk_length
@@ -5828,6 +5856,8 @@ class DeepseekSparseAttnBackend(
         if num_heads_q is None:
             num_heads_q = self.flashmla_kv_num_q_heads
 
+        topk_length = cache_seqlens if (_is_sail and self.dsa_index_kpool > 1) else None
+
         flashmla_metadata, num_splits = self._call_get_mla_metadata(
             cache_seqlens=cache_seqlens,
             # TODO doc says `num_q_tokens_per_q_seq * num_heads_q // num_heads_k`
@@ -5837,6 +5867,7 @@ class DeepseekSparseAttnBackend(
             num_heads_q=num_heads_q,
             is_fp8_kvcache=True,
             topk=self.dsa_index_topk,
+            topk_length=topk_length,
         )
 
         return DSAFlashMLAMetadata(

@@ -6,6 +6,7 @@ from typing import TYPE_CHECKING, Optional
 import torch
 
 from sglang.srt.layers.attention.dsa.kpool_plan import (
+    PoolScheduleBuilder,
     init_kpool_extend_metadata,
     init_kpool_write_plan,
     init_kpool_write_plan_capture,
@@ -33,6 +34,8 @@ class _KPoolForwardInputs:
 
 class DeepseekSparseAttnBackendKPoolMixin:
     """KPool-specific metadata and tail handling for the DSA backend."""
+
+    _pool_schedule_builder: Optional[PoolScheduleBuilder] = None
 
     def _check_kpool_tail_backend(
         self,
@@ -123,6 +126,7 @@ class DeepseekSparseAttnBackendKPoolMixin:
             kpool=self.dsa_index_kpool,
             physical_page_size=self.physical_page_size,
             index_page_size=index_page_size,
+            schedule_builder=self._pool_schedule_builder,
             build_schedule_metadata=build_schedule_metadata,
         )
 
@@ -136,6 +140,7 @@ class DeepseekSparseAttnBackendKPoolMixin:
                 num_draft_tokens=1,
                 write_start=(forward_batch.seq_lens - 1).to(torch.int32),
                 index_page_size=index_page_size,
+                schedule_builder=self._pool_schedule_builder,
                 build_schedule_metadata=build_schedule_metadata,
             )
 
@@ -149,6 +154,7 @@ class DeepseekSparseAttnBackendKPoolMixin:
                 num_draft_tokens=self.speculative_num_draft_tokens,
                 write_start=forward_batch.seq_lens.to(torch.int32),
                 index_page_size=index_page_size,
+                schedule_builder=self._pool_schedule_builder,
                 build_schedule_metadata=build_schedule_metadata,
             )
 
@@ -171,6 +177,7 @@ class DeepseekSparseAttnBackendKPoolMixin:
                     forward_batch.seq_lens - self.speculative_num_draft_tokens
                 ).to(torch.int32),
                 index_page_size=index_page_size,
+                schedule_builder=self._pool_schedule_builder,
                 effective_n_per_batch=effective_n_per_batch,
                 build_schedule_metadata=build_schedule_metadata,
             )
@@ -192,6 +199,7 @@ class DeepseekSparseAttnBackendKPoolMixin:
             kpool=self.dsa_index_kpool,
             physical_page_size=self.physical_page_size,
             index_page_size=index_page_size,
+            schedule_builder=self._pool_schedule_builder,
             build_schedule_metadata=build_schedule_metadata,
         )
 
@@ -213,6 +221,7 @@ class DeepseekSparseAttnBackendKPoolMixin:
                 device=self.device,
                 is_verify=not is_decode,
                 index_page_size=index_page_size,
+                schedule_builder=self._pool_schedule_builder,
                 is_v2=is_v2,
                 build_schedule_metadata=build_schedule_metadata,
             )
@@ -239,6 +248,7 @@ class DeepseekSparseAttnBackendKPoolMixin:
             kpool=self.dsa_index_kpool,
             physical_page_size=self.physical_page_size,
             index_page_size=index_page_size,
+            schedule_builder=self._pool_schedule_builder,
             build_schedule_metadata=build_schedule_metadata,
         )
 
@@ -269,6 +279,7 @@ class DeepseekSparseAttnBackendKPoolMixin:
             num_draft_tokens=(1 if is_decode else self.speculative_num_draft_tokens),
             forward_mode=forward_mode,
             index_page_size=index_page_size,
+            schedule_builder=self._pool_schedule_builder,
             effective_n_per_batch=effective_n_per_batch,
         )
 
@@ -290,6 +301,7 @@ class DeepseekSparseAttnBackendKPoolMixin:
             kpool=self.dsa_index_kpool,
             physical_page_size=self.physical_page_size,
             index_page_size=index_page_size,
+            schedule_builder=self._pool_schedule_builder,
             build_schedule_metadata=build_schedule_metadata,
         )
 
@@ -313,4 +325,5 @@ class DeepseekSparseAttnBackendKPoolMixin:
             num_draft_tokens=self.speculative_num_draft_tokens if is_verify else 1,
             forward_mode=forward_mode,
             index_page_size=index_page_size,
+            schedule_builder=self._pool_schedule_builder,
         )

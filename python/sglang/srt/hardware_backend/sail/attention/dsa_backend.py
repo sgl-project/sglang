@@ -6,6 +6,7 @@ from typing import TYPE_CHECKING, Optional
 
 import torch
 
+from sglang.srt.configs.model_config import get_dsa_index_n_heads
 from sglang.srt.environ import envs
 from sglang.srt.hardware_backend.sail.attention.flash_mla import (
     flash_mla_sparse_fwd,
@@ -17,6 +18,11 @@ from sglang.srt.layers.attention.dsa.dsa_backend_mtp_precompute import (
 )
 from sglang.srt.layers.attention.dsa.dsa_indexer_metadata import DSAIndexerMetadata
 from sglang.srt.layers.attention.dsa.dsa_topk_backend import TopkTransformMethod
+from sglang.srt.layers.attention.dsa.kpool_plan import PoolSchedule
+from sglang.srt.layers.attention.dsa.utils import (
+    resolve_num_sms,
+    resolve_paged_mqa_logits_metadata_fn,
+)
 from sglang.srt.layers.attention.dsa_backend import (
     DeepseekSparseAttnBackend,
     DeepseekSparseAttnMultiStepBackend,
@@ -286,6 +292,13 @@ class SailDeepseekSparseAttnBackend(DeepseekSparseAttnBackend):
     _supports_paged_q8 = True
     _sail_q8_q_graph_buf: Optional[torch.Tensor] = None
 
+    def __init__(self, model_runner: ModelRunner, *args, **kwargs):
+        super().__init__(model_runner, *args, **kwargs)
+        if self.dsa_index_kpool > 1:
+            config = model_runner.model_config
+            self.indexer_head_dim = config.index_head_dim
+            self.num_indexer_heads = get_dsa_index_n_heads(config.hf_config)
+
     def _call_flash_attn_varlen_func(self, **kwargs):
         from sglang.srt.hardware_backend.sail.attention.flash_attention import (
             flash_attn_varlen_func,
@@ -466,6 +479,57 @@ class SailDeepseekSparseAttnBackend(DeepseekSparseAttnBackend):
         # SAIL uses weighted DeepGEMM with padded heads, bypassing the CUDA TileLang path.
         return True
 
+    def _pool_schedule_builder(
+        self, lengths: torch.Tensor, previous: Optional[PoolSchedule]
+    ) -> PoolSchedule:
+        if previous is not None:
+            from sglang.srt.hardware_backend.sail.attention import (
+                refresh_pooled_mqa_schedule,
+            )
+
+            refreshed = refresh_pooled_mqa_schedule(lengths, previous)
+            if refreshed is not None:
+                return refreshed
+        return self._build_paged_mqa_schedule_metadata(
+            lengths.contiguous().view(-1, 1).clamp(min=1)
+        )
+
+    def _paged_mqa_schedule_metadata_extra(self) -> tuple[int, int, int, torch.dtype]:
+        # Use the format resolved by SailIndexKeyCache, including through a
+        # hybrid wrapper. Pooled keys ignore the single-pool BF16 preference.
+        pool = getattr(self.token_to_kv_pool, "full_kv_pool", self.token_to_kv_pool)
+        q_dtype = getattr(pool, "index_k_dtype", None)
+        if q_dtype is None:
+            if self.dsa_index_kpool == 1 and envs.SGLANG_SAIL_BF16_INDEXER.get():
+                q_dtype = torch.bfloat16
+            elif (
+                self.device_capability < (8, 9) or self.token_to_kv_pool.use_fp4_indexer
+            ):
+                q_dtype = torch.int8
+            else:
+                q_dtype = torch.float8_e4m3fn
+        return (1, self.num_indexer_heads, self.indexer_head_dim, q_dtype)
+
+    def _build_paged_mqa_schedule_metadata(
+        self,
+        seqlens_32_2d: torch.Tensor,
+    ) -> PoolSchedule:
+        extra = {}
+        if not envs.SGLANG_FP8_PAGED_MQA_LOGITS_TORCH.get():
+            # Weighted SAIL logits use one query per row; next_n > 1 is AVG-only.
+            seqlens_32_2d = seqlens_32_2d.contiguous().view(-1, 1)
+            extra["metadata_extra"] = self._paged_mqa_schedule_metadata_extra()
+            if self.token_to_kv_pool.use_fp4_indexer:
+                # Distinct request labels disable reuse safely for expanded rows.
+                extra["indices"] = torch.arange(
+                    seqlens_32_2d.shape[0],
+                    device=seqlens_32_2d.device,
+                    dtype=torch.int32,
+                )
+        return resolve_paged_mqa_logits_metadata_fn()(
+            seqlens_32_2d, 64, resolve_num_sms(), **extra
+        )
+
     def _paged_mqa_schedule_metadata(self, context_lens):
         # The indexer owns dtype and real request owners; SAIL schedules are built at the weighted logits entry.
         return None
@@ -522,7 +586,7 @@ class SailDeepseekSparseAttnBackend(DeepseekSparseAttnBackend):
         ]
         if dst.kpool_write_plan is not None:
             dst_plan, src_plan = dst.kpool_write_plan, src.kpool_write_plan
-            # Buffer shapes fix the plan's batch size; do not restore the retired plan_bs field.
+            # The shared check compares plan_bs. Also verify physical buffer shapes.
             if (
                 dst_plan.req.shape != src_plan.req.shape
                 or dst_plan.write_loc.shape != src_plan.write_loc.shape

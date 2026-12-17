@@ -2607,6 +2607,7 @@ class Envs:
     SGLANG_DSA_MQA_LOGITS_FREE_MEM_FRACTION = EnvFloat(0.2)
     # SAIL DSA multi-format cache and weighted indexer; non-SAIL paths do not read these flags.
     SGLANG_SAIL_BF16_INDEXER = EnvBool(False)
+    SGLANG_SAIL_DSV4_USE_INT8 = EnvBool(False)
     SGLANG_OPT_USE_FP4_INDEXER_CACHE = EnvBool(True)
     SGLANG_DSA_FLASHMLA_BACKEND_DECODE_COMPUTE_FP8 = EnvBool(True)
     SGLANG_SPARSE_INDEXER_MAX_LOGITS_MB = EnvInt(4096)

@@ -7,6 +7,11 @@ def indexer_format(index_kpool=1, *, fp4_requested=False):
     fp4_requested = fp4_requested or (
         index_kpool == 1 and envs.SGLANG_OPT_USE_FP4_INDEXER_CACHE.get()
     )
+    if index_kpool != 1:
+        # Pooled index keys never take the packed FP4 layout: an FP4 request
+        # with index_kpool > 1 resolves to the compressed path (int8 on
+        # SM80-class parts, fp8 otherwise) instead of refusing to start.
+        fp4_requested = False
     if index_kpool == 1 and envs.SGLANG_SAIL_BF16_INDEXER.get():
         if fp4_requested:
             raise ValueError("BF16 indexer and FP4 indexer are mutually exclusive")
@@ -173,9 +178,12 @@ def dsa_decode_backend_defaults(view, hf_config):
 def dsa_cp_prefix_cache_supported():
     from sglang.srt.runtime_context import get_disagg, get_parallel
 
-    # Mainline enables prefill based on CP topology, not the retired enable_prefill_cp flag.
+    # PD + prefill-CP workers must bypass the radix prefix cache: CP-aware KV
+    # resharding cannot serve radix hits. Keep the topology-based check and
+    # also honor an explicit --enable-prefill-cp flag.
     return not (
-        get_disagg().disaggregation_mode != "null" and get_parallel().attn_cp_size > 1
+        get_disagg().disaggregation_mode != "null"
+        and (get_parallel().enable_prefill_cp or get_parallel().attn_cp_size > 1)
     )
 
 
@@ -247,7 +255,9 @@ def refresh_pooled_mqa_schedule(pool_seqlens, schedule):
         return None
     _, page, heads, dim, dtype, sms = schedule.config
     with configure_deep_gemm_num_sms(sms):
-        return paged_mqa_metadata(pool_seqlens, page, heads, dim, dtype)
+        return paged_mqa_metadata(
+            pool_seqlens, page, heads, dim, dtype, indices=schedule.indices
+        )
 
 
 def quantize_dsa_k_cache_separate(k_nope, k_rope, *, scale_ue8m0=False):
@@ -304,3 +314,16 @@ def dsa_fp8_cache_incompatibilities(view):
         for phase in ("dsa_prefill_backend", "dsa_decode_backend")
         if getattr(view, phase) in backends
     ]
+
+
+def dsv4_indexer_query_dtype(fp4_indexer: bool):
+    """Match the weighted indexer's query format at schedule construction."""
+    import torch
+
+    if (
+        fp4_indexer
+        or get_platform().device_sm < 89
+        or envs.SGLANG_SAIL_DSV4_USE_INT8.get()
+    ):
+        return torch.int8
+    return torch.float8_e4m3fn
