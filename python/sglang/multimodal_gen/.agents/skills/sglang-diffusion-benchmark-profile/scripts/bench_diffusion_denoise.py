@@ -2010,7 +2010,9 @@ def _run_benchmark_once_impl(
                 if (
                     isinstance(step_name, str)
                     and step.get("duration_ms") is not None
-                    and step_name.endswith(("DenoisingStage", "RefinementStage"))
+                    and step_name.endswith(
+                        ("DenoisingStage", "DenoiseStage", "RefinementStage")
+                    )
                     and "BeforeDenoisingStage" not in step_name
                 ):
                     denoise_stage_total_ms += float(step["duration_ms"])
@@ -2250,7 +2252,7 @@ def print_results_table(results: list[dict]):
     print("-" * RESULTS_TABLE_WIDTH)
     print()
     print(
-        "★ Denoise latency = sum of stages ending with DenoisingStage plus any RefinementStage."
+        "★ Denoise latency = sum of DenoisingStage, DenoiseStage and RefinementStage durations."
     )
     print(
         "  Compare two runs with python/sglang/multimodal_gen/benchmarks/compare_perf.py."
