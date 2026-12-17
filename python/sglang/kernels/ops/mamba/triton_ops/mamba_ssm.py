@@ -406,6 +406,10 @@ def selective_state_update(
             f"torch.float16, got {state.dtype}."
         )
 
+    x_shape = x.shape
+    if out is None:
+        out = torch.empty_like(x)
+
     if state.dim() == 3:
         state = state.unsqueeze(1)
     if x.dim() == 2:
@@ -481,6 +485,7 @@ def selective_state_update(
         A.stride(-1) == 0
         and A.stride(-2) == 0
         and dt.stride(-1) == 0
+        and dt_bias is not None
         and dt_bias.stride(-1) == 0
     )
 
@@ -536,7 +541,7 @@ def selective_state_update(
             dt.stride(1),
             dt.stride(2),
             dt.stride(3),
-            *(dt_bias.stride(0), dt_bias.stride(1)) if dt_bias is not None else 0,
+            *((dt_bias.stride(0), dt_bias.stride(1)) if dt_bias is not None else (0, 0)),
             A.stride(0),
             A.stride(1),
             A.stride(2),
@@ -548,7 +553,7 @@ def selective_state_update(
             C.stride(1),
             C.stride(2),
             C.stride(3),
-            *(D.stride(0), D.stride(1)) if D is not None else 0,
+            *((D.stride(0), D.stride(1)) if D is not None else (0, 0)),
             z_strides[0],
             z_strides[1],
             z_strides[2],
@@ -568,3 +573,4 @@ def selective_state_update(
             num_warps=num_warps,
             **pdl_kwargs,
         )
+    return out.reshape(x_shape)
