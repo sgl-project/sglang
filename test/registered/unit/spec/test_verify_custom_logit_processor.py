@@ -180,6 +180,7 @@ class TestFirstRowOnlyAccept(CustomTestCase):
             accept=cut,
             folded_accept=False,
             bs=3,
+            epilogue=None,
         )
         self.assertEqual(block_accept_lens.tolist(), [4, 1, 3])
         estimator = Mock()
