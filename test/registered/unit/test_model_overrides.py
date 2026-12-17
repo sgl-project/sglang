@@ -858,6 +858,41 @@ class TestGoldenModelOverrides(_IsolatedPublish):
         with self.assertRaises(ValueError):
             _deterministic_attention_backend(view)
 
+    def test_deterministic_dsa_runs_without_the_radix_cache(self):
+        """An accepted dsa setup on an absorbed-MLA model (GLM-5.3) must neither be
+        refused nor keep the radix cache: an extend from a cached prefix is not yet
+        verified to give a cold run's bits there."""
+        from sglang.srt.arg_groups import attention_hook
+
+        view = SimpleNamespace(
+            rl_on_policy_target=None,
+            enable_deterministic_inference=True,
+            enable_aiter_allreduce_fusion=False,
+            enable_mixed_chunk=False,
+            model_path="zai-org/GLM-5.3",
+            attention_backend="dsa",
+            tp_size=1,
+        )
+        declared = {}
+        hf_config = SimpleNamespace(architectures=["GlmMoeDsaForCausalLM"])
+        with (
+            patch.object(attention_hook, "resolving_view", return_value=view),
+            patch.object(attention_hook, "resolved_view", return_value=view),
+            patch.object(attention_hook, "run_post_process_pass"),
+            patch.object(
+                attention_hook,
+                "model_config_of",
+                return_value=SimpleNamespace(hf_config=hf_config),
+            ),
+            patch.object(
+                attention_hook,
+                "declare_resolution",
+                side_effect=lambda _args, _source, **fields: declared.update(fields),
+            ),
+        ):
+            attention_hook.handle_deterministic_inference(SimpleNamespace())
+        self.assertIs(declared.get("disable_radix_cache"), True)
+
     def test_deterministic_dsa_only_with_tilelang_on_gfx950(self):
         """dsa is batch-invariant only with the TileLang prefill and decode kernels on
         gfx950; every other dsa setup must still be refused."""

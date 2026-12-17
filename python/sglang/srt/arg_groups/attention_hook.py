@@ -809,14 +809,14 @@ def handle_deterministic_inference(server_args: Any):
         run_post_process_pass(server_args, _deterministic_attention_backend)
 
         attention_backend = resolved_view(server_args).attention_backend
-        # dsa reaches this point only in the configuration the check above accepted,
-        # which also keeps the radix cache deterministic.
         radix_supported = (
             attention_backend in RADIX_SUPPORTED_DETERMINISTIC_ATTENTION_BACKEND
-            or attention_backend == "dsa"
         )
         if is_deepseek_model:
-            if not radix_supported:
+            # dsa reaches this point only in the configuration the check above
+            # accepted; it runs without the radix cache (turned off below), because
+            # an extend from a cached prefix is not yet verified to match a cold one.
+            if not radix_supported and attention_backend != "dsa":
                 raise ValueError(
                     f"Currently only {RADIX_SUPPORTED_DETERMINISTIC_ATTENTION_BACKEND} attention backends are supported for deterministic inference with absorbed-MLA models. But you're using {attention_backend}."
                 )

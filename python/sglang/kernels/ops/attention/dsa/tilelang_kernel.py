@@ -1,4 +1,5 @@
 import functools
+import math
 from functools import lru_cache
 from typing import Any, Optional
 
@@ -94,13 +95,19 @@ def _pick_inner_iter(
     return it
 
 
+# Batch-invariant mode groups a row's selected key blocks by this fixed size. Measured on
+# MI350X (16K tokens, topk 2,048): 8 runs prefill as fast as the default pick; 1 held 16x
+# its transient partials and ran up to 1.8x slower.
+_BATCH_INVARIANT_INNER_ITER = 8
+
+
 def _sparse_fwd_inner_iter(
     seq: int, ni: int, cu: int, block_per_cu: int, **pick_kwargs
 ) -> int:
     # A row's selected key blocks are summed in groups of inner_iter, so in
     # batch-invariant mode the grouping must not follow the batch's token count.
     if is_batch_invariant_mode_enabled():
-        return 1
+        return math.gcd(ni, _BATCH_INVARIANT_INNER_ITER)
     return _pick_inner_iter(seq, ni, cu, block_per_cu, **pick_kwargs)
 
 

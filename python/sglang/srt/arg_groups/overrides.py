@@ -1447,9 +1447,9 @@ def _deterministic_attention_backend(view: Any) -> dict:
 
 
 def _deterministic_dsa_accepted(view: Any) -> bool:
-    # Verified on gfx950 with GLM-5.3 (DSA k-pool indexer): with the TileLang prefill
-    # and decode kernels every deterministic check passes, the radix cache included.
-    # DSA models without the pooled indexer take another top-k path, not verified.
+    # Verified on gfx950 with GLM-5.3 (DSA k-pool indexer) with the TileLang prefill
+    # and decode kernels, with the radix cache off. DSA models without the pooled
+    # indexer take another top-k path, not verified.
     return (
         is_gfx95_supported()
         and _dsa_index_kpool(view) > 1
