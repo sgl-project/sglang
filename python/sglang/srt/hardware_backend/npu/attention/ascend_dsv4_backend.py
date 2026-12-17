@@ -1736,48 +1736,35 @@ class LowRatioCompressAscendBackendMixin:
             cmp_ratio=ratio,
         )
 
-    def _dsv41_a3_candidate_plan(self, forward_batch, indexer, k, kwargs):
-        """Gate paged scoring on the forward mode and the BF16 indexer layout."""
-        fm = self.forward_metadata
-        blocks, candidate_lengths = fm.dsv41_candidate_blocks
-        mode = forward_batch.forward_mode
-        rows = blocks.shape[0]
-        if mode != ForwardMode.EXTEND and not mode.is_target_verify():
-            return None
-        # LI V3 pads unused candidate slots with -1 and reserves the lengths output.
+    def _dsv41_a3_candidate_plan(self, forward_batch, k, kwargs):
+        """Share the page mapping across ratio-1 consumers of this publication."""
         if (
-            not rows
-            or getattr(forward_batch, "attn_cp_metadata", None) is not None
-            or self._dsv4_index_topk != 512
-            or indexer.candidate_block_size != A3_CANDIDATE_BLOCK_SIZE
-            or blocks.shape != (rows, 1, 2048)
-            or blocks.dtype != torch.int32
-            or not blocks.is_contiguous()
-            or (candidate_lengths is not None and candidate_lengths.numel() != 0)
-            or k.shape[1:] != (A3_INDEX_PAGE_SIZE, 1, 128)
-            or not k.shape[0]
-            or k.dtype != torch.bfloat16
-            or not k.is_contiguous()
+            forward_batch.attn_cp_metadata is not None
+            or k.shape[1] != A3_INDEX_PAGE_SIZE
         ):
             return None
 
-        lengths = kwargs["seqused_k"]
+        fm = self.forward_metadata
+        blocks, _ = fm.dsv41_candidate_blocks
+        mode = forward_batch.forward_mode
         if mode == ForwardMode.EXTEND:
-            tails = forward_batch.extend_seq_lens_cpu
+            # Sparse retries select rows dynamically and cannot run during capture.
             if (
                 not is_short_a3_extend(
-                    forward_batch.extend_prefix_lens_cpu, tails, rows
+                    forward_batch.extend_prefix_lens_cpu,
+                    forward_batch.extend_seq_lens_cpu,
+                    blocks.shape[0],
                 )
-                or len(tails) != lengths.numel()
-                or self._dsv41_a3_query_tokens(forward_batch) != rows
                 or torch.npu.is_current_stream_capturing()
             ):
                 return None
+        elif not mode.is_target_verify():
+            return None
 
         plan = build_a3_candidate_page_plan(
             blocks,
             kwargs["cu_seqlens_q"],
-            lengths,
+            kwargs["seqused_k"],
             kwargs["block_table"],
             k.shape[0],
             cached=fm.dsv41_a3_candidate_page_plan,
@@ -1817,7 +1804,7 @@ class LowRatioCompressAscendBackendMixin:
             topk = self._dsv4_index_topk
             plan = None
             if self._dsv41_a3_paged_indexer and ratio == 1:
-                plan = self._dsv41_a3_candidate_plan(forward_batch, indexer, k, kwargs)
+                plan = self._dsv41_a3_candidate_plan(forward_batch, k, kwargs)
             if plan is None:
                 indices, _ = ops.sparse_indexer(
                     q_packed, k, w, topk, candidate_indices, **kwargs
@@ -3006,7 +2993,13 @@ class DeepseekV4AscendAttnBackend(
         )
         self._dsv41_candidate_topk_blocks = int(getattr(hf, "candidate_topk_blocks", 0))
         self._dsv41_candidate_block_size = int(getattr(hf, "candidate_block_size", 0))
-        self._dsv41_a3_paged_indexer = envs.SGLANG_NPU_DSV41_PAGED_INDEXER.get()
+        self._dsv41_a3_paged_indexer = (
+            envs.SGLANG_NPU_DSV41_PAGED_INDEXER.get()
+            and self._dsv4_index_topk == 512
+            and self._dsv4_index_head_dim == 128
+            and self._dsv41_candidate_topk_blocks == 2048
+            and self._dsv41_candidate_block_size == A3_CANDIDATE_BLOCK_SIZE
+        )
         # A candidate publisher is only useful with a later consumer layer;
         # resolved lazily because a draft worker empties the ratio list below.
         self._dsv41_index_source_layers = tuple(

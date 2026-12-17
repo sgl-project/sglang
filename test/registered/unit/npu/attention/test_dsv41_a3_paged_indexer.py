@@ -49,11 +49,6 @@ class TestCandidatePages(unittest.TestCase):
         self.assertIs(build_a3_candidate_page_plan(*args, 4, cached=plan), plan)
         smaller = build_a3_candidate_page_plan(*args, 3, cached=plan)
         self.assertEqual(smaller.used_key_rows.tolist(), [32, 16])
-        self.assertIsNone(
-            build_a3_candidate_page_plan(
-                blocks, offsets, lengths, table[:1], 4, cached=plan
-            )
-        )
 
     def test_unpaired_keys_at_topk_cutoff(self):
         plan = build_a3_candidate_page_plan(

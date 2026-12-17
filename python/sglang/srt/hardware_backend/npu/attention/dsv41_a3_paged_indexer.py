@@ -33,10 +33,10 @@ def is_short_a3_extend(
     rows: int,
 ) -> bool:
     """Check host-side geometry for the measured long-prefix, short-tail range."""
-    return bool(
-        prefix_lengths
-        and extend_lengths
-        and 1 <= len(extend_lengths) <= _MAX_REQUESTS
+    if prefix_lengths is None or extend_lengths is None:
+        return False
+    return (
+        1 <= len(extend_lengths) <= _MAX_REQUESTS
         and len(prefix_lengths) == len(extend_lengths)
         and min(prefix_lengths) >= _MIN_PREFIX_TOKENS
         and all(0 < n <= _MAX_EXTEND_TOKENS for n in extend_lengths)
@@ -46,28 +46,18 @@ def is_short_a3_extend(
 
 def build_a3_candidate_page_plan(
     candidate_blocks: torch.Tensor,
-    query_offsets: torch.Tensor | None,
+    query_offsets: torch.Tensor,
     final_kv_lengths: torch.Tensor,
     block_table: torch.Tensor,
     num_key_pages: int,
     *,
     cached: A3CandidatePagePlan | None = None,
-) -> A3CandidatePagePlan | None:
-    """Reuse a plan only within one candidate publication and K-pool capacity."""
-    requests = final_kv_lengths.numel()
-    if (
-        not requests
-        or final_kv_lengths.ndim != 1
-        or query_offsets is None
-        or query_offsets.shape != (requests + 1,)
-        or block_table.ndim != 2
-        or block_table.shape[0] != requests
-        or not block_table.shape[1]
-    ):
-        return None
+) -> A3CandidatePagePlan:
+    """The publisher clears the cache when it replaces the candidate IDs."""
     if cached is not None and cached.num_key_pages == num_key_pages:
         return cached
 
+    requests = final_kv_lengths.numel()
     rows, _, width = candidate_blocks.shape
     one_query_offsets = torch.arange(
         rows + 1, dtype=torch.int32, device=candidate_blocks.device
