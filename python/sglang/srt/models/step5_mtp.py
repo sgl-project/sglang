@@ -87,6 +87,7 @@ def missing_mtp_weights(
 
 class Step5MTP(nn.Module):
     mtp_layer_id_is_depth = True
+    consumes_mm_input_embeds = True
     own_quant_config = staticmethod(keeps_no_quant_config)
 
     def __init__(
