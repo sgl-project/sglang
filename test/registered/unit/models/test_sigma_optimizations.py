@@ -12,12 +12,13 @@ from sglang.srt.models.sigma_optimizations import (
     SigmaRMSNorm,
 )
 from sglang.test.ci.ci_register import register_cpu_ci, register_cuda_ci
+from sglang.test.test_utils import CustomTestCase
 
 register_cpu_ci(est_time=3, suite="base-a-test-cpu")
 register_cuda_ci(est_time=25, stage="base-b-kernel-unit", runner_config="1-gpu-small")
 
 
-class TestSigmaOptimizations(unittest.TestCase):
+class TestSigmaOptimizations(CustomTestCase):
     def test_norm_residual_and_autograd(self):
         norm = SigmaRMSNorm(8, eps=1e-5)
         x = torch.randn(3, 8, requires_grad=True)

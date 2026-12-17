@@ -8,11 +8,12 @@ from sglang.srt.models.nemotron_labs_sigma import (
     SigmaLatentOutputProjection,
 )
 from sglang.test.ci.ci_register import register_cpu_ci
+from sglang.test.test_utils import CustomTestCase
 
 register_cpu_ci(est_time=2, suite="base-a-test-cpu")
 
 
-class TestSigmaLatentProjection(unittest.TestCase):
+class TestSigmaLatentProjection(CustomTestCase):
     def test_noise_limits_and_midpoint_under_autocast(self):
         layer = SigmaLatentInputProjection(16, 2)
         with torch.no_grad():

@@ -18,6 +18,7 @@ from sglang.srt.mem_cache.radix_cache import RadixCache
 from sglang.srt.runtime_context import get_context
 from sglang.srt.sampling.sampling_params import SamplingParams
 from sglang.test.ci.ci_register import register_cpu_ci
+from sglang.test.test_utils import CustomTestCase
 
 register_cpu_ci(est_time=3, suite="base-a-test-cpu")
 
@@ -69,7 +70,7 @@ class SchedulerHarness(SchedulerDllmMixin):
         return self._fetch_waiting_reqs(self.running, [])
 
 
-class TestStaticAdmission(unittest.TestCase):
+class TestStaticAdmission(CustomTestCase):
     def setUp(self):
         self.scheduler = SchedulerHarness(static=True)
         self.scheduler.dllm_config = DllmConfig(
@@ -224,7 +225,7 @@ class TestStaticAdmission(unittest.TestCase):
         self.assertEqual(adder.can_run_list, self.cohort[:4])
 
 
-class TestSigmaScheduling(unittest.TestCase):
+class TestSigmaScheduling(CustomTestCase):
     def test_static_holds_membership_until_drain(self):
         for size in (1, 2, 4, 8):
             with self.subTest(size=size):

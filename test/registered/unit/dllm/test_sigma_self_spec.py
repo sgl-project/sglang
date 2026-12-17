@@ -14,11 +14,12 @@ from sglang.srt.model_executor.forward_batch_info import ForwardBatch
 from sglang.srt.model_executor.forward_mode import ForwardMode
 from sglang.srt.sampling.sampling_params import SamplingParams
 from sglang.test.ci.ci_register import register_cpu_ci
+from sglang.test.test_utils import CustomTestCase
 
 register_cpu_ci(est_time=1, suite="base-a-test-cpu")
 
 
-class TestSigmaSelfSpec(unittest.TestCase):
+class TestSigmaSelfSpec(CustomTestCase):
     def test_algorithm_config_validates_mode_and_shared_keys(self):
         SigmaSelfSpec.validate_algorithm_config(
             {

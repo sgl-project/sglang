@@ -13,11 +13,12 @@ from sglang.srt.dllm.algorithm import get_algorithm_cls
 from sglang.srt.models.nemotron_labs_sigma import NemotronLabsSigmaModel
 from sglang.srt.models.registry import ModelRegistry
 from sglang.test.ci.ci_register import register_cpu_ci
+from sglang.test.test_utils import CustomTestCase
 
 register_cpu_ci(est_time=3, suite="base-a-test-cpu")
 
 
-class TestSigmaCheckpoint(unittest.TestCase):
+class TestSigmaCheckpoint(CustomTestCase):
     def test_registration(self):
         model_cls, arch = ModelRegistry.resolve_model_cls("NemotronLabsSigmaModel")
         self.assertEqual(arch, "NemotronLabsSigmaModel")

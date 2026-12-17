@@ -12,6 +12,7 @@ from sglang.srt.dllm.algorithm.sigma import SigmaDiffusion
 from sglang.srt.dllm.config import DllmConfig
 from sglang.srt.models.nemotron_labs_sigma import SigmaAttention
 from sglang.test.ci.ci_register import register_cpu_ci
+from sglang.test.test_utils import CustomTestCase
 
 register_cpu_ci(est_time=3, suite="base-a-test-cpu")
 
@@ -38,7 +39,7 @@ class FakePagedAttention(nn.Module):
         )
 
 
-class TestSigmaCFGBatching(unittest.TestCase):
+class TestSigmaCFGBatching(CustomTestCase):
     def test_attention_parity_and_prefix_isolation(self):
         torch.manual_seed(1)
         b, n, d, h = 2, 3, 4, 2

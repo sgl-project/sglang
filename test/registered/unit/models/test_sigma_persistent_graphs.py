@@ -11,6 +11,7 @@ from sglang.srt.dllm.config import DllmConfig
 from sglang.srt.models.nemotron_labs_sigma import NemotronLabsSigmaModel, SigmaLayer
 from sglang.srt.models.sigma_optimizations import SigmaGraphSnapshot
 from sglang.test.ci.ci_register import register_cpu_ci, register_cuda_ci
+from sglang.test.test_utils import CustomTestCase
 
 register_cpu_ci(est_time=3, suite="base-a-test-cpu")
 register_cuda_ci(est_time=25, stage="base-b-kernel-unit", runner_config="1-gpu-small")
@@ -95,7 +96,7 @@ def make_graph_model(algorithm):
     return model
 
 
-class TestSigmaPersistentGraphs(unittest.TestCase):
+class TestSigmaPersistentGraphs(CustomTestCase):
     def test_self_spec_snapshot_refreshes_fused_mask_and_slot_mapping(self):
         old, batch, positions = fixture(5, 10, batch_size=4, width=33)
         new, next_batch, next_positions = fixture(7, 80, batch_size=4, width=33)

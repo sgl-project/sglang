@@ -7,11 +7,12 @@ import torch
 from sglang.srt.dllm.algorithm.sigma import SigmaDiffusion
 from sglang.srt.dllm.config import DllmConfig
 from sglang.test.ci.ci_register import register_cpu_ci
+from sglang.test.test_utils import CustomTestCase
 
 register_cpu_ci(est_time=3, suite="base-a-test-cpu")
 
 
-class TestSigmaSampler(unittest.TestCase):
+class TestSigmaSampler(CustomTestCase):
     def test_algorithm_config_preserves_shared_options(self):
         SigmaDiffusion.validate_algorithm_config(
             {"block_size": 32, "capture_input_preparation": False, "sampler": "ddpm"}

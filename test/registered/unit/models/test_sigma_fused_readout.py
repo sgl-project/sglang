@@ -9,12 +9,13 @@ from sglang.srt.dllm.algorithm.sigma import SigmaDiffusion
 from sglang.srt.dllm.config import DllmConfig
 from sglang.srt.models.nemotron_labs_sigma import SigmaLatentOutputProjection
 from sglang.test.ci.ci_register import register_cpu_ci, register_cuda_ci
+from sglang.test.test_utils import CustomTestCase
 
 register_cpu_ci(est_time=3, suite="base-a-test-cpu")
 register_cuda_ci(est_time=25, stage="base-b-kernel-unit", runner_config="1-gpu-small")
 
 
-class TestSigmaReadoutModes(unittest.TestCase):
+class TestSigmaReadoutModes(CustomTestCase):
     def test_logits_only_does_not_normalize_or_compute_mean(self):
         torch.manual_seed(42)
         head = SigmaLatentOutputProjection(
