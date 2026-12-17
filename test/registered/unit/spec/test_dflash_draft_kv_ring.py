@@ -742,7 +742,9 @@ class TestDSparkWritesItsRing(CustomTestCase):
         self.assertTrue(torch.equal(captured[0].out_cache_loc, draft_block))
         self.assertIsNone(captured[0].out_cache_loc_virtual)
 
-        executor = SimpleNamespace(kv_injector=injector, verify_num_draft_tokens=block)
+        executor = SimpleNamespace(
+            kv_injector=injector, verify_num_draft_tokens=block, _pending_commit_kv=None
+        )
         hidden = torch.zeros(bs * block, 2)
         for run_compact in (False, True):
             with self.subTest(run_compact=run_compact):
