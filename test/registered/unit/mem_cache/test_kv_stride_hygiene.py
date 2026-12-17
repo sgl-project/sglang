@@ -76,9 +76,9 @@ class TestRealKvSourceStrides(unittest.TestCase):
         )
         self.assertEqual(src.tensor.stride(0), 96)
 
-    def test_rejects_unaligned_row_stride(self):
+    def test_rejects_unaligned_page_stride(self):
         _, view = _strided_rows(8, 64, 72, torch.uint8)
-        with self.assertRaisesRegex(ValueError, "row stride must be a multiple of 16"):
+        with self.assertRaisesRegex(ValueError, "page stride must be a multiple of 16"):
             RealKvSource(
                 tensor=view,
                 page_size=1,
@@ -90,7 +90,7 @@ class TestRealKvSourceStrides(unittest.TestCase):
         # The 96-byte stride would fit 80 bytes, but only 64 belong to the row;
         # the rest is the next layer's data in a strided pool.
         _, view = _strided_rows(8, 64, 96, torch.uint8)
-        with self.assertRaisesRegex(ValueError, "row is 64 bytes wide"):
+        with self.assertRaisesRegex(ValueError, "page is 64 bytes wide"):
             RealKvSource(
                 tensor=view,
                 page_size=1,
