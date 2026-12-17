@@ -434,10 +434,13 @@ async def lifespan(fast_api_app: FastAPI):
 
         tool_server = MCPToolServer()
         await tool_server.add_tool_server(get_serving().tool_server)
-    elif envs.EXA_API_KEY.get():
-        from sglang.srt.entrypoints.openai.tool_server import NativeToolServer
+    else:
+        from sglang.srt.entrypoints.search.backend import native_web_search_enabled
 
-        tool_server = NativeToolServer()
+        if native_web_search_enabled():
+            from sglang.srt.entrypoints.openai.tool_server import NativeToolServer
+
+            tool_server = NativeToolServer()
 
     try:
         from sglang.srt.entrypoints.openai.serving_responses import (

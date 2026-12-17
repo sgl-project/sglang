@@ -50,6 +50,13 @@ pub(crate) enum CoreError {
     #[error("{0}")]
     Overloaded(String),
 
+    /// Turned away near capacity rather than at it: MM family admission keeps
+    /// the MM queue's top slots for media already in progress. HTTP answers
+    /// 429 where `Overloaded` answers 503, so a router does not count it
+    /// toward ejecting the engine.
+    #[error("{0}")]
+    Shed(String),
+
     #[error("{0}")]
     Cancelled(String),
 
@@ -113,7 +120,7 @@ impl CoreError {
             Self::InvalidArgument(_) => CoreErrorKind::InvalidArgument,
             Self::FailedPrecondition(_) => CoreErrorKind::FailedPrecondition,
             Self::Unavailable => CoreErrorKind::Unavailable,
-            Self::Overloaded(_) => CoreErrorKind::ResourceExhausted,
+            Self::Overloaded(_) | Self::Shed(_) => CoreErrorKind::ResourceExhausted,
             Self::Cancelled(_) => CoreErrorKind::Cancelled,
             Self::DeadlineExceeded(_) => CoreErrorKind::DeadlineExceeded,
             Self::Unimplemented(_) => CoreErrorKind::Unimplemented,
@@ -206,6 +213,9 @@ impl CoreError {
             return StatusCode::from_u16(*legacy_http_status)
                 .unwrap_or(StatusCode::INTERNAL_SERVER_ERROR);
         }
+        if let CoreError::Shed(_) = self {
+            return StatusCode::TOO_MANY_REQUESTS;
+        }
 
         match self.kind() {
             CoreErrorKind::InvalidArgument => StatusCode::BAD_REQUEST,
@@ -240,6 +250,10 @@ mod tests {
         assert_eq!(
             CoreError::Overloaded("full".into()).http_status(),
             StatusCode::SERVICE_UNAVAILABLE
+        );
+        assert_eq!(
+            CoreError::Shed("near full".into()).http_status(),
+            StatusCode::TOO_MANY_REQUESTS
         );
         assert_eq!(
             CoreError::Cancelled("gone".into()).http_status().as_u16(),
@@ -288,6 +302,12 @@ mod tests {
             (
                 CoreError::Overloaded("full".into()),
                 503,
+                "invalid_request_error",
+                false,
+            ),
+            (
+                CoreError::Shed("near full".into()),
+                429,
                 "invalid_request_error",
                 false,
             ),

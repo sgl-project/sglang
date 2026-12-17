@@ -48,6 +48,7 @@ from sglang.srt.managers.mm_cache_proof import (
     MediaCacheProof,
 )
 from sglang.srt.managers.mm_prefix_key import media_prefix_for_prompt
+from sglang.srt.managers.mm_schedule import release_held_video_tail
 from sglang.srt.managers.req_types import (
     FINISH_ABORT,
     FINISH_LENGTH,
@@ -1081,6 +1082,7 @@ class Req(ReqDllmMixin):
 
     def release_mm_inputs_on_abort(self) -> None:
         """Release this turn's media without invalidating session history."""
+        release_held_video_tail(self.rid)
         if self.session is None:
             if self.multimodal_inputs is not None:
                 self.multimodal_inputs.release_features()
@@ -1535,6 +1537,8 @@ class Req(ReqDllmMixin):
         # Increment retraction count before resetting other state. We should not reset this
         # since we are tracking the total number of retractions for each request.
         self.retraction_count += 1
+        # Prefill restarts; the next chunk boundaries may differ.
+        release_held_video_tail(self.rid)
 
         self.prefix_len = 0
         self.routed_experts = None
@@ -1605,6 +1609,18 @@ class Req(ReqDllmMixin):
                 if mamba_pool is not None and self.kv.holds_mamba
                 else None
             ),
+            draft_cpu_tensors=tuple(
+                pool.get_cpu_copy(
+                    token_indices,
+                    mamba_indices=self.kv.mamba_pool_idx if owns_state else None,
+                    req_pool_index=self.kv.req_pool_idx,
+                )
+                for pool, owns_state in zip(
+                    token_to_kv_pool_allocator.cpu_retraction_draft_pools,
+                    token_to_kv_pool_allocator.cpu_retraction_draft_owns_state,
+                    strict=True,
+                )
+            ),
         )
 
     def load_kv_cache(self, req_to_token_pool, token_to_kv_pool_allocator):
@@ -1624,6 +1640,18 @@ class Req(ReqDllmMixin):
             mamba_indices=self.kv.mamba_pool_idx,
             req_pool_index=self.kv.req_pool_idx,
         )
+        for pool, owns_state, cpu_tensors in zip(
+            token_to_kv_pool_allocator.cpu_retraction_draft_pools,
+            token_to_kv_pool_allocator.cpu_retraction_draft_owns_state,
+            self.kv.retraction_backup.draft_cpu_tensors,
+            strict=True,
+        ):
+            pool.load_cpu_copy(
+                cpu_tensors,
+                token_indices,
+                mamba_indices=self.kv.mamba_pool_idx if owns_state else None,
+                req_pool_index=self.kv.req_pool_idx,
+            )
         self.kv.retraction_backup = None
 
     def build_rebootstrap_payload(self) -> dict:

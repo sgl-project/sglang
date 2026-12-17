@@ -85,8 +85,8 @@ fn check_case(
     // A plain Jinja template has no SGLang request path; the server's `render_chat`
     // renders it through the template.
     let rendered = if case["with_images"] == true {
-        (formatter.render_request_with_images(request.clone(), &defaults))
-            .map(|(prompt, prefix, images)| (prompt, prefix, Some(images)))
+        (formatter.render_request_with_media(request.clone(), &defaults))
+            .map(|rendered| (rendered.prompt, rendered.prefix, Some(rendered.media)))
             .map_err(|error| error.to_string())
     } else if matches!(formatter, ChatFormatter::HuggingFace { .. }) {
         serde_json::from_value(request.clone())
@@ -119,10 +119,11 @@ fn check_case(
             "image_data",
             images.map_or_else(
                 || extract_images(messages),
-                |images| {
-                    Ok(images
+                |media| {
+                    Ok(media
                         .iter()
-                        .filter_map(|image| image["url"].as_str().map(str::to_owned))
+                        .filter(|item| item.kind == sglang_processor::MediaKind::Image)
+                        .map(|item| item.source.clone())
                         .collect())
                 },
             ),
