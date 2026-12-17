@@ -8,9 +8,11 @@
 //! `dynamo-multimodal`.
 
 pub mod generic;
+pub mod kimi_k3;
 pub mod minimax_m3;
 
 pub use generic::UNKNOWN_IMAGE_TOKENS;
+pub use kimi_k3::KimiK3VisionConfig;
 pub use minimax_m3::{EffectiveMaxPixels, MiniMaxM3VisionConfig};
 
 use serde_json::{Map, Value};
@@ -70,6 +72,7 @@ impl TokenComputation {
 /// never inspects model types or model-specific image options.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub enum VisionProfile {
+    KimiK3(KimiK3VisionConfig),
     MiniMaxM3(MiniMaxM3VisionConfig),
     #[default]
     Generic,
@@ -84,6 +87,9 @@ impl VisionProfile {
         preprocessor_config: Option<&Value>,
         mm_process_config: Option<&Value>,
     ) -> Self {
+        if let Some(k3) = KimiK3VisionConfig::from_configs(model_config, preprocessor_config) {
+            return Self::KimiK3(k3);
+        }
         if let Some(m3) = MiniMaxM3VisionConfig::from_configs(
             model_config,
             preprocessor_config,
@@ -98,13 +104,14 @@ impl VisionProfile {
     /// computation (used by callers to decide whether to parse inline image
     /// metadata even when text tokenization is disabled).
     pub const fn supports_exact_computation(&self) -> bool {
-        matches!(self, Self::MiniMaxM3(_))
+        matches!(self, Self::KimiK3(_) | Self::MiniMaxM3(_))
     }
 
     /// Apply effective runtime `mm_process_config` introspected from the
     /// Engine's `/server_info`.
     pub fn with_mm_process_config(&self, mm_process_config: Option<&Value>) -> Self {
         match self {
+            Self::KimiK3(config) => Self::KimiK3(*config),
             Self::MiniMaxM3(config) => {
                 Self::MiniMaxM3(config.with_mm_process_config(mm_process_config))
             }
@@ -121,6 +128,7 @@ impl VisionProfile {
         options: Option<&Map<String, Value>>,
     ) -> TokenComputation {
         match self {
+            Self::KimiK3(config) => kimi_k3::compute(size, options, config),
             Self::MiniMaxM3(config) => minimax_m3::compute(size, options, config),
             Self::Generic => generic::compute(size, FallbackReason::UnsupportedModel),
         }
@@ -183,6 +191,40 @@ mod tests {
                 None,
             ),
             TokenComputation::Exact(1442)
+        );
+    }
+
+    #[test]
+    fn from_configs_selects_kimi_k31_exact_path() {
+        let model_cfg = json!({
+            "architectures": ["KimiK31ForConditionalGeneration"],
+            "model_type": "kimi_k31",
+            "vision_config": {
+                "patch_size": 14,
+                "merge_kernel_size": [2, 2]
+            }
+        });
+        let official_preproc = json!({
+            "media_proc_cfg": {
+                "in_patch_limit": 65536,
+                "patch_size": 14,
+                "merge_kernel_size": 2,
+                "fixed_output_tokens": null,
+                "patch_limit_on_one_side": 512
+            }
+        });
+        let profile = VisionProfile::from_configs(Some(&model_cfg), Some(&official_preproc), None);
+        assert!(profile.supports_exact_computation());
+        assert!(matches!(profile, VisionProfile::KimiK3(_)));
+        assert_eq!(
+            profile.compute_image_tokens(
+                Some(ImageSize {
+                    width: 560,
+                    height: 280,
+                }),
+                None,
+            ),
+            TokenComputation::Exact(208)
         );
     }
 }
