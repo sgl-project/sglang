@@ -68,6 +68,9 @@ class LofRanker(BaseRanker):
 
 
 class RandomRanker(BaseRanker):
+    def __init__(self, priority_sign: Optional[int] = None):
+        self.priority_sign = priority_sign
+
     def sort(
         self,
         waiting_queue: List[Req],
@@ -77,6 +80,8 @@ class RandomRanker(BaseRanker):
         running_reqs: Optional[List[Req]] = None,
     ) -> None:
         random.shuffle(waiting_queue)
+        if self.priority_sign is not None:
+            waiting_queue.sort(key=lambda r: r.priority * self.priority_sign)
 
 
 class RoutingKeyRanker(BaseRanker):

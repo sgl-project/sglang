@@ -160,7 +160,7 @@ class SchedulePlanner:
             elif p == SchedulePolicy.LOF:
                 return LofRanker(priority_sign)
             elif p == SchedulePolicy.RANDOM:
-                return RandomRanker()
+                return RandomRanker(priority_sign)
             elif p == SchedulePolicy.ROUTING_KEY:
                 return RoutingKeyRanker()
             elif p == SchedulePolicy.LPM:

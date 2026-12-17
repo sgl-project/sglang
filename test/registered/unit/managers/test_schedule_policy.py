@@ -1,4 +1,5 @@
 import itertools
+import random
 import unittest
 from array import array
 from unittest.mock import DEFAULT, patch
@@ -101,7 +102,7 @@ class TestPolicyOrder(_ServerArgsTestCase):
             self.assertCountEqual(map(id, order), map(id, queue))
 
     def test_priority_scheduling_puts_the_chosen_priority_first(self):
-        for policy in ("fcfs", "lof", "lpm"):
+        for policy in ("fcfs", "lof", "lpm", "random"):
             for low_first in (False, True):
                 for n in (8, 200):
                     with self.subTest(policy=policy, low_first=low_first, n=n):
@@ -468,6 +469,21 @@ class TestDfsWeightWithPriority(_ServerArgsTestCase):
         )
         self.assertEqual([r.prefix_len for r in queue], [0] * len(queue))
         self.assertEqual([r.last_node for r in queue], last_nodes)
+
+
+class TestRandomWithPriority(_ServerArgsTestCase):
+    def test_shuffles_within_each_priority(self):
+        queue = _mixed_queue(32)
+        planner = _make_planner("random", priority=True)
+        with patch.object(random, "shuffle", side_effect=random.Random(0).shuffle):
+            order = planner.calc_priority(queue)
+
+        for priority in {r.priority for r in queue}:
+            with self.subTest(priority=priority):
+                arrival = [r.rid for r in queue if r.priority == priority]
+                shuffled = [r.rid for r in order if r.priority == priority]
+                self.assertCountEqual(shuffled, arrival)
+                self.assertNotEqual(shuffled, arrival)
 
 
 class TestShortestPrefillFirstWithPriority(CustomTestCase):
