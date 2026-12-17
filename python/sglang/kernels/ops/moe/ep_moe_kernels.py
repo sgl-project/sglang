@@ -2871,14 +2871,18 @@ def moe_ep_deepgemm_preprocess(
     else:
         if is_fp8:
             hidden_states, scale = per_token_group_quant_fp8(hidden_states, block_k)
+            scale_dim = scale.size(1)
             gateup_input_scale = torch.empty(
-                (gateup_input.size(0), gateup_input.size(1), scale.size(1)),
+                (gateup_input.size(0), gateup_input.size(1), scale_dim),
                 device=hidden_states.device,
                 dtype=scale.dtype,
             )
+            scale_strides = scale.stride()
         else:
             scale = None
             gateup_input_scale = None
+            scale_dim = 0
+            scale_strides = (0, 0)
 
         fill_gateup_input_triton_kernel[(hidden_states.shape[0],)](
             hidden_states,
@@ -2889,10 +2893,10 @@ def moe_ep_deepgemm_preprocess(
             topk_ids,
             top_k,
             hidden_states.size(1),
-            scale.size(1) if is_fp8 else 0,
+            scale_dim,
             m_max,
-            scale.stride(0) if is_fp8 else 0,
-            scale.stride(1) if is_fp8 else 0,
+            scale_strides[0],
+            scale_strides[1],
             BLOCK_SIZE=1024,
             IS_FP8=is_fp8,
             SCALE_MN_MAJOR=False,
