@@ -62,6 +62,17 @@ register_op(
     target="sglang.kernels.ops.layernorm.mhc_post_combine_norm_sm103:mhc_post_combine_norm_decode_sm103",
 )
 
+register_kernel(
+    KernelSpec(
+        op="layernorm.mhc_mix_sinkhorn_sm103",
+        backend=KernelBackend.JIT,
+        target="sglang.kernels.ops.layernorm.mhc_mix_sinkhorn_sm103:hc_mix_stats_sinkhorn_sm103",
+        capabilities=frozenset(
+            {CapabilityRequirement.cuda(min_sm=(10, 3), max_sm=(10, 3))}
+        ),
+    )
+)
+
 # Muse Spark and Beam fused norms. The per-layer ops are inventoried through
 # their class methods; the NVFP4 quant op through its module-level instance.
 register_cuda_fused_op(
