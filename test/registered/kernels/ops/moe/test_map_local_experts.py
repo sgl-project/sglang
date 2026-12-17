@@ -8,8 +8,11 @@ from sglang.kernels.ops.moe.map_local_experts import (
     _map_topk_ids_to_local_experts_kernel,
     map_topk_ids_to_local_experts,
 )
+from sglang.srt.layers.moe.moe_runner.base import MoeRunnerConfig
 from sglang.srt.layers.moe.token_dispatcher import standard as standard_mod
 from sglang.srt.layers.moe.topk import StandardTopKOutput
+from sglang.srt.layers.moe.utils import MoeA2ABackend, MoeRunnerBackend
+from sglang.srt.runtime_context import get_flags, get_parallel
 from sglang.test.ci.ci_register import register_cuda_ci
 from sglang.test.test_utils import CustomTestCase
 
@@ -179,19 +182,18 @@ class TestStandardDispatcherMapLocalExperts(CustomTestCase):
         # Distinct NUM_EXPERTS=96 (not used in TestMapLocalExperts) guarantees a
         # real cold Triton specialization compile even when run in the full suite.
         num_experts = 96
-        num_local_routed = 48
-        dispatcher = object.__new__(standard_mod.StandardDispatcher)
-        dispatcher.moe_ep_size = 2
-        dispatcher.moe_ep_rank = 1
-        dispatcher.num_experts = num_experts
-        dispatcher.num_local_shared_experts = 0
-        dispatcher.num_local_routed_experts = num_local_routed
-        dispatcher.num_local_experts = num_local_routed
-        dispatcher.skip_local_expert_mapping = False
-        dispatcher.use_aiter_moe_runner = False
-        dispatcher.fp4_allgather = False
-        dispatcher.local_expert_mapping = None
-        dispatcher.expert_mask_gpu = None
+        config = MoeRunnerConfig(
+            num_experts=num_experts,
+            num_local_experts=48,
+            num_fused_shared_experts=0,
+        )
+        with (
+            get_parallel().override(moe_ep_size=2, moe_ep_rank=1),
+            get_flags().moe.override(
+                runner_backend=MoeRunnerBackend.TRITON, a2a_backend=MoeA2ABackend.NONE
+            ),
+        ):
+            dispatcher = standard_mod.StandardDispatcher(config)
         dispatcher.prebuild()
 
         contig_map = dispatcher.local_expert_mapping
