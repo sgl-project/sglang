@@ -104,6 +104,38 @@ def trigger_dependents_after_wait():
         _TRIGGER_AFTER_WAIT[0] = previous
 
 
+class PendingRouterGemv:
+    """A router GEMV not launched yet (SGLANG_OPT_ERGO_ROUTER_ROUTE_FUSED): the route_warp launch whose scores are
+    ``logits`` (this very tensor) computes them in its own launch (``ergo_router_gemv.router_gemv_route``) and sets
+    ``consumed``. The caller must check ``consumed``: until then ``logits`` holds no values."""
+
+    __slots__ = ("x", "w", "logits", "max_tokens", "slices_per_cta", "stage_weights", "consumed")
+
+    def __init__(self, x, w, logits, max_tokens, slices_per_cta, stage_weights):
+        self.x, self.w, self.logits = x, w, logits
+        self.max_tokens, self.slices_per_cta, self.stage_weights = (
+            max_tokens,
+            slices_per_cta,
+            stage_weights,
+        )
+        self.consumed = False
+
+
+_PENDING_ROUTER: list = [None]
+
+
+@contextlib.contextmanager
+def router_gemv_in_route(pending: PendingRouterGemv):
+    """route_warp launches in this block whose scores are ``pending.logits`` run ``pending``'s GEMV in the same
+    launch (SGLANG_OPT_ERGO_ROUTER_ROUTE_FUSED)."""
+    previous = _PENDING_ROUTER[0]
+    _PENDING_ROUTER[0] = pending
+    try:
+        yield pending
+    finally:
+        _PENDING_ROUTER[0] = previous
+
+
 def _device_ok() -> bool:
     # redux.sync needs SM80+; the kernel is CUDA-only.
     return current_arch().is_sm_at_least(8)
@@ -186,6 +218,55 @@ def moe_route_warp(
     if routed_scaling_factor is None:
         routed_scaling_factor = 1.0
     grouped = num_expert_group > 1
+    pending = _PENDING_ROUTER[0]
+    if (
+        pending is not None
+        and scores is pending.logits
+        and not pending.consumed
+        and scores.dtype == torch.float32
+    ):
+        # SGLANG_OPT_ERGO_ROUTER_ROUTE_FUSED: the GEMV that produces these scores runs in this launch.
+        from sglang.kernels.ops.moe.ergo_router_gemv import router_gemv_route
+
+        out_w = torch.empty((num_tokens, topk), dtype=torch.float32, device=scores.device)
+        out_i = torch.empty((num_tokens, topk), dtype=torch.int32, device=scores.device)
+        router_gemv_route(
+            pending.x,
+            pending.w,
+            scores,
+            max_tokens=pending.max_tokens,
+            slices_per_cta=pending.slices_per_cta,
+            stage_weights=pending.stage_weights,
+            route_build=(
+                num_experts,
+                topk - num_fused_shared_experts,
+                num_expert_group if grouped else 1,
+                topk_group if grouped else 1,
+                scoring_func,
+                torch.float32 if bias is None else bias.dtype,
+                bias is not None,
+                input_ids is not None,
+                _TRIGGER_AFTER_WAIT[0],
+            ),
+            route_args=(
+                bias,
+                out_w,
+                out_i,
+                packed_out,
+                num_token_non_padded,
+                num_fused_shared_experts,
+                float(routed_scaling_factor),
+                float(renormalize_epsilon),
+                bool(renormalize),
+                bool(apply_routed_scaling_factor_on_output),
+                input_ids,
+                bias_alt,
+                0 if bias_alt_token_id is None else int(bias_alt_token_id),
+                dp_real_rows,
+            ),
+        )
+        pending.consumed = True
+        return out_w, out_i
     module = _jit_route_warp_module(
         num_experts,
         topk - num_fused_shared_experts,

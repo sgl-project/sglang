@@ -24,6 +24,7 @@ buffer: there is no non-mega fallback.
 
 from __future__ import annotations
 
+import contextlib
 import logging
 import os
 import time
@@ -56,6 +57,7 @@ _GCMOE_LL = bool(_SMALL_M_FLAGS & 128) and _GCMOE_FENCE_MODE == 2
 _SMALL_M_MAX_ROWS = envs.SGLANG_OPT_ERGO_MEGA_MOE_SMALL_M_MAX_ROWS.get()
 _ROUTE_SIDE_PRIORITY = envs.SGLANG_OPT_ERGO_MEGA_MOE_ROUTE_SIDE_PRIORITY.get()
 _PRE_DISPATCH_OVERLAP = envs.SGLANG_OPT_ERGO_MEGA_MOE_PRE_DISPATCH_OVERLAP.get()
+_ROUTER_ROUTE_FUSED = envs.SGLANG_OPT_ERGO_ROUTER_ROUTE_FUSED.get()
 _small_m_configured = False
 # DeepGEMM patch 0003 (small-M bit 16, "mailbox_dispatch"): each rank pushes its
 # rows into the other ranks' mailboxes and builds its expert lists locally (no
@@ -446,18 +448,39 @@ def _route_into_buffer(
 
     # The router of ErgoMoEFeedForward._run_routed_experts (bf16 x bf16 -> fp32
     # GEMM, or the JIT GEMV at decode sizes with SGLANG_OPT_ERGO_ROUTER_GEMV).
-    logits = module.compute_router_logits(rows)
-    if _PRE_DISPATCH_OVERLAP:
-        # SGLANG_OPT_ERGO_MEGA_MOE_PRE_DISPATCH_OVERLAP: the pre-dispatch's x
-        # quantization runs beside the top-k (rows were written before the router).
-        from sglang.kernels.ops.moe.moe_route_warp import (
-            trigger_dependents_after_wait,
-        )
-
-        with trigger_dependents_after_wait():
-            topk_output = module.topk_router(rows, logits)
+    plan = module.router_gemv_plan(rows) if _ROUTER_ROUTE_FUSED else None
+    pending = None
+    if plan is None:
+        logits = module.compute_router_logits(rows)
     else:
+        # SGLANG_OPT_ERGO_ROUTER_ROUTE_FUSED: the GEMV runs in the top-k's launch.
+        from sglang.kernels.ops.moe.moe_route_warp import PendingRouterGemv
+
+        logits = torch.empty(
+            (rows.shape[0], module.gate_kernel.shape[0]),
+            dtype=torch.float32,
+            device=rows.device,
+        )
+        pending = PendingRouterGemv(rows.contiguous(), module.gate_kernel, logits, *plan)
+    with contextlib.ExitStack() as stack:
+        if _PRE_DISPATCH_OVERLAP:
+            # SGLANG_OPT_ERGO_MEGA_MOE_PRE_DISPATCH_OVERLAP: the pre-dispatch's x
+            # quantization runs beside the top-k (rows were written before the router).
+            from sglang.kernels.ops.moe.moe_route_warp import (
+                trigger_dependents_after_wait,
+            )
+
+            stack.enter_context(trigger_dependents_after_wait())
+        if pending is not None:
+            from sglang.kernels.ops.moe.moe_route_warp import router_gemv_in_route
+
+            stack.enter_context(router_gemv_in_route(pending))
         topk_output = module.topk_router(rows, logits)
+    if pending is not None and not pending.consumed:
+        raise RuntimeError(
+            "SGLANG_OPT_ERGO_ROUTER_ROUTE_FUSED: the top-k did not take the route_warp "
+            "kernel on the router logits; unset the knob for this router config"
+        )
     mega_moe_pre_dispatch(
         rows,
         topk_output.topk_ids.to(torch.int32),
