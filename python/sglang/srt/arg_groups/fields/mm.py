@@ -119,6 +119,17 @@ class Mm(msgspec.Struct):
             action=argparse.BooleanOptionalAction,
         ),
     ] = False
+    allowed_local_media_paths: A[
+        Optional[List[str]],
+        Arg(
+            help=(
+                "Python frontend only. Restrict client-supplied local media files and file:// URIs to these "
+                "allowed directories or files. When unset and allowed_media_domains is set, "
+                "local media access is disabled. Paths are resolved to their canonical real paths."
+            ),
+            nargs="*",
+        ),
+    ] = None
     media_url_max_file_size_mb: A[
         int,
         "Maximum size in MiB for one client-supplied remote media download. "
@@ -172,6 +183,16 @@ class Mm(msgspec.Struct):
         Literal["auto", "torchvision", "pil"],
         "Image processor backend. 'auto' lets Transformers select the best "
         "available backend.",
+    ] = "auto"
+    mm_preprocessing_device: A[
+        Literal["auto", "cpu", "cuda"],
+        "Device for fast visual (image and video) preprocessing, which runs in "
+        "the tokenizer process. 'auto' preserves platform defaults. 'cpu' runs "
+        "shared HF preprocessing and JPEG and video decode on CPU without "
+        "changing the image processor backend. 'cuda' selects the serving GPU "
+        "and cannot be combined with --rl-on-policy-target. Model-specific "
+        "video placement still takes precedence. Custom processors and GPU "
+        "feature transports may still use CUDA; this is not a VRAM limit.",
     ] = "auto"
     mm_global_cache_backend: A[
         str,

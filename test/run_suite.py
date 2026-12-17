@@ -72,6 +72,7 @@ PER_COMMIT_SUITES = {
         "extra-a-test-2-gpu-large-amd",
         # extra-b: 4-GPU tests that CUDA runs in extra-b (4-gpu-h100/b200).
         "extra-b-test-4-gpu-amd",
+        "extra-b-test-large-8-gpu-amd-mi35x",
     ],
     HWBackend.MUSA: [],
     HWBackend.CUDA: [
@@ -187,6 +188,9 @@ NIGHTLY_SUITES = {
     ],
     HWBackend.MUSA: [
         "nightly-test-1-gpu-musa",
+    ],
+    HWBackend.MLU: [
+        "nightly-test-1-mlu",
     ],
     HWBackend.CPU: [
         "nightly-test-cpu-intel",
@@ -464,7 +468,7 @@ def main():
         "--nightly",
         action="store_true",
         help=(
-            "Include tests registered with nightly=True (AMD/NPU/XPU/MUSA). "
+            "Include tests registered with nightly=True (AMD/NPU/XPU/MUSA/MLU). "
             "CUDA/CPU scheduled suites are selected by name and take no flag."
         ),
     )
