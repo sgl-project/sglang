@@ -8,6 +8,7 @@ import pytest
 import torch
 
 from sglang.srt.speculative import token_frequency
+from sglang.srt.speculative.spec_utils import load_token_map
 from sglang.srt.speculative.token_frequency import (
     blend_prior,
     build_token_map,
@@ -21,6 +22,7 @@ from sglang.srt.speculative.token_frequency import (
     merge_records,
     output_token_ids,
     request_beam_width,
+    save_token_map,
     token_map_from_record,
     tokenizer_fingerprint,
     tokenizer_special_ids,
@@ -300,6 +302,31 @@ def test_cli_writes_a_plain_token_map_and_its_counts(tmp_path):
     assert record["counts"].tolist() == [2, 1, 2, 7, 1, 0]
     assert record["special_ids"].tolist() == [5]
     assert counts_path(out) == str(tmp_path / "token_map.counts.pt")
+
+
+def test_the_written_list_loads_through_the_serving_reader(tmp_path):
+    """`save_token_map` and `load_token_map` are the two halves of the file this
+    feature exists to produce, and nothing else couples them.
+
+    Every other format assertion here inspects the file directly, so the writer
+    and the serving-side reader could drift apart -- the reader tightening what
+    it accepts, or the writer changing container or dtype -- with this file still
+    green and every serving run broken. The stored dtype is asserted too because
+    the reader casts whole-number floats to int64 behind a warning, so a
+    round-trip alone would not notice a writer that stopped emitting ids. The
+    counts file sits beside the list under a name one `.pt` apart, so pointing
+    the flag at it must fail loudly rather than load counts as ids.
+    """
+    counts = torch.tensor([0, 5, 0, 9, 1, 0], dtype=torch.int64)
+    token_map = build_token_map(counts, size=4, special_ids=[5])
+    out = str(tmp_path / "token_map.pt")
+    save_token_map(out, token_map, make_record(counts, [5], "tok"))
+
+    assert torch.load(out, weights_only=True).dtype == torch.int64
+    assert torch.as_tensor(load_token_map(out)).tolist() == token_map.tolist()
+
+    with pytest.raises(ValueError, match="must be integers"):
+        load_token_map(counts_path(out))
 
 
 def test_profiling_run_writes_a_token_map_from_only_its_own_dumps(tmp_path):
