@@ -2284,10 +2284,14 @@ class _FakeLayerwiseManager:
         layers_attr_str: str = "layers",
         event_log: list[str] | None = None,
         event_name: str = "manager",
+        pin_budget: HostPinBudget | None = None,
     ):
         self.enabled = True
         self._configured = True
         self._tensors = tensors
+        self.pin_budget = pin_budget or HostPinBudget(
+            available_bytes=GIB_BYTES, reserve_bytes=0
+        )
         self.layers_attr_str = layers_attr_str
         self.num_layers = max(1, len(tensors))
         self.resident_layers = resident_layers
@@ -2353,14 +2357,28 @@ class _FakeLayerwiseManager:
     def pinned_layer_indices(self):
         return self._pinned_layers
 
-    def set_pinned_layers(self, pinned_layers):
+    def _validated_pin_target(self, pinned_layers):
+        target = {int(idx) for idx in pinned_layers}
+        pinnable = set(self.pinnable_layer_indices())
+        if not target <= pinnable:
+            raise ValueError(
+                f"pinned layer selection contains non-pinnable layers: "
+                f"{sorted(target - pinnable)}"
+            )
+        return target
+
+    def _apply_pin_target(self, target):
         previous = self._pinned_layers
-        target = tuple(sorted(pinned_layers))
-        if target != previous and self._event_log is not None:
-            action = "pin" if target else "unpin"
+        resolved = tuple(sorted(target))
+        if resolved != previous and self._event_log is not None:
+            action = "pin" if resolved else "unpin"
             self._event_log.append(f"{self._event_name}:{action}")
-        self._pinned_layers = target
+        self._pinned_layers = resolved
         return previous
+
+    def set_pinned_layers(self, pinned_layers):
+        with self.pin_budget.transaction():
+            return self._apply_pin_target(self._validated_pin_target(pinned_layers))
 
     def set_resident_layers(self, resident_layers):
         previous, _ = self.set_residency_layout(resident_layers, self.residency_policy)
@@ -3431,8 +3449,11 @@ def _handoff_managers(monkeypatch):
         "auto_residency.release_unused_pinned_memory",
         lambda: events.append("flush"),
     )
+    # One worker, one pinned-host ledger: the two components share it.
+    budget = HostPinBudget(available_bytes=GIB_BYTES, reserve_bytes=0)
     source, target = (
-        _manager(1, event_log=events, event_name=name) for name in ("source", "target")
+        _manager(1, event_log=events, event_name=name, pin_budget=budget)
+        for name in ("source", "target")
     )
     return events, source, target
 
