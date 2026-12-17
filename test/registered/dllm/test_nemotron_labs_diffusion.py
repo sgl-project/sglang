@@ -18,7 +18,7 @@ from sglang.test.test_utils import (
     popen_launch_server,
 )
 
-register_cuda_ci(est_time=240, stage="base-b", runner_config="1-gpu-large")
+register_cuda_ci(est_time=360, stage="base-b", runner_config="1-gpu-large")
 
 
 class TestNemotronLabsDiffusion(CustomTestCase):
@@ -333,7 +333,8 @@ class TestNemotronLabsDiffusion(CustomTestCase):
             ("Translate to French: The cat is sleeping.", "chat"),
             ("Explain in one short sentence why ice floats on water.", "less dense"),
         ]
-        for algorithm in (None, "NemotronFastDiffuser"):
+        ar_output_ids = {}
+        for algorithm in (None, "NemotronFastDiffuser", "NemotronLinearSpec"):
             args = [
                 "--context-length",
                 "4096",
@@ -393,6 +394,14 @@ class TestNemotronLabsDiffusion(CustomTestCase):
                         data = response.json()
                         self.assertEqual(data["meta_info"]["completion_tokens"], limit)
                         self.assertNotIn(100, data["output_ids"])
+                        if algorithm is None:
+                            ar_output_ids[limit] = data["output_ids"]
+                        elif algorithm == "NemotronLinearSpec":
+                            self.assertEqual(
+                                data["output_ids"],
+                                ar_output_ids[limit],
+                                f"Self-speculation differs from AR at limit {limit}",
+                            )
                     if algorithm is not None:
                         for unsupported in (
                             {"temperature": 1},
@@ -415,7 +424,7 @@ class TestNemotronLabsDiffusion(CustomTestCase):
                                 )
                                 self.assertEqual(response.status_code, 400)
                                 self.assertIn(
-                                    "NemotronFastDiffuser supports greedy decoding",
+                                    f"{algorithm} supports greedy decoding",
                                     response.text,
                                 )
                         readout = requests.post(
@@ -432,7 +441,7 @@ class TestNemotronLabsDiffusion(CustomTestCase):
                         )
                         self.assertEqual(readout.status_code, 400)
                         self.assertIn(
-                            "NemotronFastDiffuser supports greedy decoding",
+                            f"{algorithm} supports greedy decoding",
                             readout.text,
                         )
                         generate(cases[0])
@@ -533,7 +542,7 @@ class TestNemotronLabsDiffusion(CustomTestCase):
                                             "max_new_tokens": 4,
                                         }
                                     },
-                                    "NemotronFastDiffuser supports greedy decoding",
+                                    f"{algorithm} supports greedy decoding",
                                 ),
                                 (
                                     "logprob",
@@ -544,7 +553,7 @@ class TestNemotronLabsDiffusion(CustomTestCase):
                                             "max_new_tokens": 4,
                                         },
                                     },
-                                    "NemotronFastDiffuser supports greedy decoding",
+                                    f"{algorithm} supports greedy decoding",
                                 ),
                                 (
                                     "routed_experts",

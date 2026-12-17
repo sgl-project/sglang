@@ -167,7 +167,7 @@ class NemotronFastDiffuser(DllmAlgorithm):
     def validate_worker_device(cls, server_args, gpu_id: int):
         platform = get_platform()
         if not platform.is_cuda or platform.is_hip or platform.is_sail:
-            raise ValueError("NemotronFastDiffuser requires an NVIDIA CUDA GPU")
+            raise ValueError(f"{cls.__name__} requires an NVIDIA CUDA GPU")
         cfg = resolving_view(server_args)
         effective_backend = cfg.prefill_attention_backend or cfg.attention_backend
         if effective_backend == "fa4":
@@ -180,7 +180,7 @@ class NemotronFastDiffuser(DllmAlgorithm):
             )
             if get_device_sm(check_id) < 90:
                 raise ValueError(
-                    "NemotronFastDiffuser with FA4 requires Hopper (SM90) or newer GPUs. "
+                    f"{cls.__name__} with FA4 requires Hopper (SM90) or newer GPUs. "
                     "Use --attention-backend flashinfer on older CUDA GPUs"
                 )
 
@@ -194,30 +194,30 @@ class NemotronFastDiffuser(DllmAlgorithm):
             or platform.is_sail
             or (not platform.is_cuda and not cfg.use_ray)
         ):
-            raise ValueError("NemotronFastDiffuser requires an NVIDIA CUDA GPU")
+            raise ValueError(f"{cls.__name__} requires an NVIDIA CUDA GPU")
         if not cfg.dllm_fdfo:
-            raise ValueError("NemotronFastDiffuser requires FDFO scheduling")
+            raise ValueError(f"{cls.__name__} requires FDFO scheduling")
         if cfg.pp_size > 1 or cfg.dcp_size > 1 or cfg.attn_cp_size > 1:
-            raise ValueError("NemotronFastDiffuser does not support PP or CP")
+            raise ValueError(f"{cls.__name__} does not support PP or CP")
         if attn_dp_enabled_of(cfg):
-            raise ValueError("NemotronFastDiffuser does not support attention DP")
+            raise ValueError(f"{cls.__name__} does not support attention DP")
         if cfg.enable_lora or model_config_of(server_args).quantization is not None:
             raise ValueError(
-                "NemotronFastDiffuser does not support LoRA or quantized weights"
+                f"{cls.__name__} does not support LoRA or quantized weights"
             )
         if cfg.speculative_algorithm is not None or cfg.enable_two_batch_overlap:
             raise ValueError(
-                "NemotronFastDiffuser does not support speculative or two-batch overlap decoding"
+                f"{cls.__name__} does not support speculative or two-batch overlap decoding"
             )
         if cfg.enable_strict_thinking:
             raise ValueError(
-                "NemotronFastDiffuser does not support --enable-strict-thinking "
+                f"{cls.__name__} does not support --enable-strict-thinking "
                 "because it does not support grammar decoding"
             )
         effective_backend = cfg.prefill_attention_backend or cfg.attention_backend
         if cfg.decode_attention_backend not in (None, effective_backend):
             raise ValueError(
-                "NemotronFastDiffuser denoises with the prefill attention backend. "
+                f"{cls.__name__} denoises with the prefill attention backend. "
                 "Use --attention-backend or --prefill-attention-backend to choose it"
             )
         if effective_backend == "fa4" and not cfg.use_ray:
@@ -226,7 +226,7 @@ class NemotronFastDiffuser(DllmAlgorithm):
             ]
             if any(sm < 90 for sm in device_sms):
                 raise ValueError(
-                    "NemotronFastDiffuser with FA4 requires Hopper (SM90) or newer GPUs. "
+                    f"{cls.__name__} with FA4 requires Hopper (SM90) or newer GPUs. "
                     "Use --attention-backend flashinfer on older CUDA GPUs"
                 )
         declare_resolution(
@@ -261,17 +261,17 @@ class NemotronFastDiffuser(DllmAlgorithm):
             or req.token_indices_to_pool is not None
             or req.multi_item_delimiter_indices is not None
         ):
-            return "NemotronFastDiffuser supports greedy decoding without penalties, grammars, custom processors, logprobs, prompt readouts or hidden states. Use temperature=0"
+            return f"{cls.__name__} supports greedy decoding without penalties, grammars, custom processors, logprobs, prompt readouts or hidden states. Use temperature=0"
         return None
 
-    @staticmethod
-    def validate_algorithm_config(options):
+    @classmethod
+    def validate_algorithm_config(cls, options):
         if not isinstance(options, dict):
             raise ValueError("The dLLM algorithm config must be a YAML mapping")
         unknown = options.keys() - {"block_size", "threshold"}
         if unknown:
             raise ValueError(
-                f"Unknown NemotronFastDiffuser options: {sorted(str(k) for k in unknown)}"
+                f"Unknown {cls.__name__} options: {sorted(str(k) for k in unknown)}"
             )
         threshold = options.get("threshold", 0.9)
         if (
@@ -291,13 +291,15 @@ class NemotronFastDiffuser(DllmAlgorithm):
             or not isinstance(self.mask_id, int)
             or self.mask_id < 0
         ):
-            raise ValueError("NemotronFastDiffuser mask_id must be an integer >= 0")
+            raise ValueError(f"{type(self).__name__} mask_id must be an integer >= 0")
         if (
             isinstance(self.block_size, bool)
             or not isinstance(self.block_size, int)
             or self.block_size < 2
         ):
-            raise ValueError("NemotronFastDiffuser block_size must be an integer >= 2")
+            raise ValueError(
+                f"{type(self).__name__} block_size must be an integer >= 2"
+            )
 
     def run(self, model_runner, forward_batch, algo_states=None):
         if not forward_batch.forward_mode.is_dllm_extend():
@@ -305,14 +307,14 @@ class NemotronFastDiffuser(DllmAlgorithm):
             next_logits = out.logits_output.next_token_logits
             if next_logits is None:
                 raise RuntimeError(
-                    "NemotronFastDiffuser context pass did not return next_token_logits"
+                    f"{type(self).__name__} context pass did not return next_token_logits"
                 )
             seeds = next_logits.argmax(dim=-1)
             states = [{"seed": seed, "started": False} for seed in seeds]
             return out.logits_output, [], None, states, out.can_run_graph
         if algo_states is None or any(state is None for state in algo_states):
             raise RuntimeError(
-                "NemotronFastDiffuser is missing its causal context seed"
+                f"{type(self).__name__} is missing its causal context seed"
             )
         return super().run(model_runner, forward_batch, algo_states)
 

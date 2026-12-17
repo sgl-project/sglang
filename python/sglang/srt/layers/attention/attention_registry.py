@@ -141,6 +141,18 @@ def create_flashinfer_backend(runner):
             FlashInferAttnBackend,
         )
 
+        if (
+            "NemotronLabsDiffusionModel" in runner.model_config.hf_config.architectures
+            and get_exec().dllm.dllm_algorithm == "NemotronLinearSpec"
+        ):
+            from sglang.srt.layers.attention.nemotron_linear_spec_backend import (
+                NemotronLinearSpecFlashInferBackend,
+            )
+
+            # The beam backend would replace the draft and verify graph variants.
+            return NemotronLinearSpecFlashInferBackend(
+                runner, init_new_workspace=runner.init_new_workspace
+            )
         return flashinfer_backend_cls(FlashInferAttnBackend)(
             runner, init_new_workspace=runner.init_new_workspace
         )

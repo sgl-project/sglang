@@ -59,6 +59,17 @@ def _filter(batch: ForwardBatch, *, lo: int, hi: int) -> ForwardBatch:
 
 
 class TestTboFilterBatchMarker(CustomTestCase):
+    def test_filter_batch_keeps_causal_dllm_verification(self):
+        """Resetting this flag would run the draft attention path in the child."""
+        parent = _make_target_verify_batch(4)
+        parent.forward_mode = ForwardMode.DLLM_EXTEND
+        parent.extend_num_tokens = 4
+        parent.dllm_is_causal = True
+
+        child = _filter(parent, lo=2, hi=4)
+
+        self.assertTrue(child.dllm_is_causal)
+
     def test_filter_batch_slices_extend_completion_per_request(self):
         parent = _make_target_verify_batch(4)
         parent.forward_mode = ForwardMode.EXTEND
