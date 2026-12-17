@@ -1,4 +1,4 @@
-"""Unit tests for server_traffic streaming with reasoning chunks.
+"""Unit tests for server_traffic with reasoning and tool call chunks.
 
 Reasoning models (DeepSeek-R1, MiMo, Qwen3 reasoning, Kimi-K2, ...) stream
 chain-of-thought in fields such as OpenAI's `delta.reasoning_content` and vLLM
@@ -76,7 +76,11 @@ class _JSONHandler(BaseHTTPRequestHandler):
 
 
 def _make_chunk(
-    content=None, reasoning_content=None, reasoning=None, completion_tokens=None
+    content=None,
+    reasoning_content=None,
+    reasoning=None,
+    completion_tokens=None,
+    tool_calls=None,
 ):
     delta = {}
     if content is not None:
@@ -85,6 +89,8 @@ def _make_chunk(
         delta["reasoning_content"] = reasoning_content
     if reasoning is not None:
         delta["reasoning"] = reasoning
+    if tool_calls is not None:
+        delta["tool_calls"] = tool_calls
     chunk = {"choices": [{"index": 0, "delta": delta}]}
     if completion_tokens is not None:
         chunk["usage"] = {"completion_tokens": completion_tokens}
@@ -182,6 +188,58 @@ class TestServerTrafficReasoningStream(CustomTestCase):
         self.assertEqual(out.generated_text, "thought answer")
         self.assertGreater(out.ttft, 0.0)
         self.assertEqual(out.output_len, 2)
+
+    def test_tool_only_stream_times_name_and_arguments(self):
+        """Tool-only replies used to report zero TTFT and no intervals."""
+        chunks = [
+            {"choices": [{"delta": {"role": "assistant"}}]},
+            _make_chunk(tool_calls=[{"index": 0, "id": "call_1", "type": "function"}]),
+            _make_chunk(
+                tool_calls=[
+                    {"index": 0, "function": {"name": "lookup", "arguments": ""}}
+                ]
+            ),
+            _make_chunk(
+                tool_calls=[{"index": 0, "function": {"arguments": '{"city":'}}]
+            ),
+            _make_chunk(tool_calls=[{"index": 0, "function": {"arguments": ""}}]),
+            _make_chunk(
+                tool_calls=[{"index": 0, "function": {"arguments": '"Paris"}'}}]
+            ),
+            {"choices": [{"delta": {}, "finish_reason": "tool_calls"}]},
+            {"choices": [], "usage": {"completion_tokens": 12}},
+        ]
+        out = self._run(chunks)
+
+        self.assertTrue(out.success, out.error)
+        self.assertGreater(out.ttft, 0)
+        self.assertEqual(len(out.itl), 2)
+        self.assertEqual(out.text_chunks, ['{"city":', '"Paris"}'])
+        self.assertEqual(out.output_len, 12)
+        self.assertEqual(out.generated_text, "")
+
+    def test_parallel_tool_calls_share_one_interval_with_content(self):
+        """One delta has one arrival time, even when it carries multiple calls."""
+        out = self._run(
+            [
+                _make_chunk(reasoning_content="thinking "),
+                _make_chunk(
+                    content="calling ",
+                    tool_calls=[
+                        {"index": 0, "function": {"name": "first", "arguments": "{}"}},
+                        {
+                            "index": 1,
+                            "function": {"name": "second", "arguments": {"n": 2}},
+                        },
+                    ],
+                ),
+            ]
+        )
+
+        self.assertTrue(out.success, out.error)
+        self.assertEqual(len(out.itl), 1)
+        self.assertEqual(out.text_chunks, ['calling first{}second{"n":2}'])
+        self.assertEqual(out.generated_text, "thinking calling ")
 
     def test_usage_only_stream_chunk_does_not_break(self):
         chunks = [

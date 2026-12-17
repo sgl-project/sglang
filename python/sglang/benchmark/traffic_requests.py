@@ -164,6 +164,21 @@ def _combine_openai_chat_content(message: Dict[str, Any]) -> str:
     return reasoning + (message.get("content") or "")
 
 
+def _tool_call_delta_text(tool_calls: List[Dict[str, Any]]) -> str:
+    """Only function names and arguments carry output, not IDs or indices."""
+    parts = []
+    for call in tool_calls:
+        function = call.get("function") or {}
+        if name := function.get("name"):
+            parts.append(name)
+        arguments = function.get("arguments")
+        if isinstance(arguments, dict):
+            arguments = json.dumps(arguments, ensure_ascii=False, separators=(",", ":"))
+        if arguments:
+            parts.append(arguments)
+    return "".join(parts)
+
+
 def wait_for_endpoint(url: str, timeout_sec: int = 60) -> bool:
     """Wait for the server to become ready by polling the given URL."""
     print(f"Waiting up to {timeout_sec}s for {url} to become ready...")
@@ -563,14 +578,16 @@ async def async_request_openai_chat_completions(
                             if not choices:
                                 continue
 
-                            # Reasoning models stream thoughts via
-                            # `reasoning_content`; count them like content.
                             delta = choices[0].get("delta") or {}
                             content = _combine_openai_chat_content(delta)
-
-                            if content:
-                                timer.record(text_chunk=content)
-                                generated_text += content
+                            # Time each delta once. Multi-turn replay uses generated_text
+                            # as assistant content, so keep tool payloads out of it.
+                            timed_text = content
+                            if tool_calls := delta.get("tool_calls"):
+                                timed_text += _tool_call_delta_text(tool_calls)
+                            if timed_text:
+                                timer.record(text_chunk=timed_text)
+                            generated_text += content
 
                         output.generated_text = generated_text
                         output.success = True
