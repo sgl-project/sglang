@@ -1111,7 +1111,13 @@ class MMEncoder:
             if key in _mm_feature_attrs.get(modality, []):
                 continue
             value = _convert(value)
-            if key in _mm_grid_attrs.get(modality, []):
+            # Audio masks and output lengths follow the same batch rows as
+            # input_features, both for per-clip cache keys and miss-only forwards.
+            if key in _mm_grid_attrs.get(modality, ()) or (
+                modality == Modality.AUDIO
+                and key in ("feature_attention_mask", "audio_feature_lens")
+                and value is not None
+            ):
                 if split_kimi_k3_images:
                     for mm_item, idx in zip(mm_items, indices):
                         mm_item.set(key, value[idx : idx + 1])

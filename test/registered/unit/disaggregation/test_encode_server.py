@@ -381,6 +381,68 @@ class TestEncoderPrefixCache(CustomTestCase):
         self.metrics.record_cache_tokens.assert_called_with(0, 6, modality="image")
         self.metrics.record_cache_files.assert_called_with(0, 4, modality="image")
 
+    def _check_audio_batch(self, frame_counts, expected_forward_indices):
+        self.encoder.model_type = "qwen3_omni_moe"
+        self.encoder.preprocessor.model_type = self.encoder.model_type
+        raw = torch.tensor(frame_counts)
+        lengths = self.encoder.preprocessor._get_feat_extract_output_lengths(raw)
+        # Fixed padding keeps a clip's features identical across different batches.
+        mask = torch.arange(24)[None, :] < raw[:, None]
+        features = (raw[:, None, None] * mask[:, None, :]).float()
+
+        def forward(items):
+            (item,) = items
+            # Qwen3-Omni indexes [batch, frames, channels] with the frame mask.
+            frames = item.feature.transpose(1, 2)[item.feature_attention_mask.bool()]
+            expected = expected_forward_indices
+            torch.testing.assert_close(item.feature, features[expected])
+            torch.testing.assert_close(item.feature_attention_mask, mask[expected])
+            torch.testing.assert_close(item.audio_feature_lens_raw, raw[expected])
+            torch.testing.assert_close(item.audio_feature_lens, lengths[expected])
+            clips = frames.split(item.audio_feature_lens_raw.tolist())
+            counts = item.audio_feature_lens.tolist()
+            return torch.cat([clip[:n] for clip, n in zip(clips, counts, strict=True)])
+
+        ctx = EncodeContext(
+            req_id="audio-prefix-cache-test",
+            modality=Modality.AUDIO,
+            preprocess_result=EncoderPreprocessResult(
+                mm_inputs={
+                    "input_features": features,
+                    "feature_attention_mask": mask,
+                    "audio_feature_lens_raw": raw,
+                    "audio_feature_lens": lengths,
+                },
+                grid_thw=raw,
+                token_counts=lengths.tolist(),
+            ),
+            get_feature_fn=Mock(side_effect=forward),
+            mm_feature=features,
+            num_items=len(frame_counts),
+            items_per_req=[1] * len(frame_counts),
+            aux_data={},
+            str_mm_hashes=None,
+            use_global_cache=False,
+            is_health_check=False,
+        )
+        actual = asyncio.run(
+            self.encoder._compute_direct_embedding(ctx, keep_on_gpu=False)
+        )
+        ctx.get_feature_fn.assert_called_once()
+        torch.testing.assert_close(
+            actual, raw.float().repeat_interleave(lengths).unsqueeze(1)
+        )
+
+    def test_audio_partial_hit_slices_metadata_for_noncontiguous_misses(self):
+        self._check_audio_batch([9], [0])
+        self._check_audio_batch([17, 9, 5], [0, 2])
+        self.metrics.record_cache_files.assert_called_with(1, 3, modality="audio")
+
+    def test_cold_batch_deduplicates_audio_and_restores_order(self):
+        self._check_audio_batch([9, 9, 5, 9], [0, 2])
+        self.assertEqual(len(self.encoder.mm_cache), 2)
+        self.metrics.record_cache_files.assert_called_with(0, 4, modality="audio")
+
     def test_changing_image_combinations_reuses_unchanged_images(self):
         self._compute(_make_prefix_cache_context([1, 2]))
         changed = _make_prefix_cache_context([1, 3])
