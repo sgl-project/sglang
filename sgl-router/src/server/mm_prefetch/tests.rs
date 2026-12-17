@@ -662,40 +662,40 @@ fn cache_honours_ttl_and_lru() {
     let t0 = Instant::now();
     let ttl = Duration::from_secs(10);
     let mut c = MediaCache::new(1 << 20, ttl);
-    c.insert("k", ("data:x".into(), 3), t0, ttl);
+    c.insert("k", ("data:x".into(), 3, None), t0, ttl);
     assert!(c.get("k", t0 + Duration::from_secs(9)).is_some());
     assert!(c.get("k", t0 + ttl).is_none());
     assert!(c.get("k", t0).is_none());
     assert_eq!(c.used, 0);
 
     let mut c = MediaCache::new(22, ttl);
-    c.insert("a", ("0123456789".into(), 1), t0, ttl);
-    c.insert("b", ("0123456789".into(), 1), t0, ttl);
+    c.insert("a", ("0123456789".into(), 1, None), t0, ttl);
+    c.insert("b", ("0123456789".into(), 1, None), t0, ttl);
     assert!(c.get("a", t0).is_some());
-    c.insert("c", ("0123456789".into(), 1), t0, ttl);
+    c.insert("c", ("0123456789".into(), 1, None), t0, ttl);
     assert!(c.get("b", t0).is_none());
     assert!(c.get("a", t0).is_some() && c.get("c", t0).is_some());
     assert_eq!(c.used, 22);
 
     let mut c = MediaCache::new(22, ttl);
-    c.insert("a", ("0123456789".into(), 1), t0, ttl);
+    c.insert("a", ("0123456789".into(), 1, None), t0, ttl);
     c.insert(
         "b",
-        ("0123456789".into(), 1),
+        ("0123456789".into(), 1, None),
         t0 + Duration::from_secs(5),
         ttl,
     );
-    c.insert("c", ("0123456789".into(), 1), t0 + ttl, ttl);
+    c.insert("c", ("0123456789".into(), 1, None), t0 + ttl, ttl);
     assert!(!c.entries.contains_key("a"));
     assert_eq!(c.stats().evicted_expired, 1);
     assert_eq!(c.stats().evicted_capacity, 0);
     assert_eq!(c.stats().entries, 2);
-    c.insert("d", ("0123456789".into(), 1), t0 + ttl, ttl);
+    c.insert("d", ("0123456789".into(), 1, None), t0 + ttl, ttl);
     assert_eq!(c.stats().evicted_capacity, 1);
     assert_eq!(c.stats().bytes, 22);
 
     let mut off = MediaCache::new(0, ttl);
-    off.insert("a", ("x".into(), 1), t0, ttl);
+    off.insert("a", ("x".into(), 1, None), t0, ttl);
     assert!(off.get("a", t0).is_none());
 }
 
@@ -1133,7 +1133,7 @@ async fn cache_gauges_track_size_and_hits_share_one_allocation() {
         (want.len() + key.len()) as u64
     );
     assert_eq!(labeled(&metrics, "sgl_router_mm_prefetch_cache_entries"), 1);
-    let (first, _) = p.cache.lock().get(&key, Instant::now()).unwrap();
+    let (first, _, _) = p.cache.lock().get(&key, Instant::now()).unwrap();
     let media = p
         .prefetch(&image_request(&[&a]), "tiny")
         .await

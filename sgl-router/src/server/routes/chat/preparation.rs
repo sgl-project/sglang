@@ -12,7 +12,10 @@ pub(super) use crate::proxy::grpc::BootstrapFields;
 use crate::proxy::grpc::{sampling_value, RoutingView};
 use crate::server::error::ApiError;
 use crate::server::metrics::{InputIdsForwarding, MediaCounts, MetricsRegistry};
-use crate::server::mm_prefetch::{may_carry_http_image, shared_media_url_policy};
+use crate::server::mm_prefetch::image_meta::{
+    estimate_request_image_tokens, RequestImageTokenEstimate, UNKNOWN_IMAGE_TOKENS,
+};
+use crate::server::mm_prefetch::{may_carry_http_image, shared_media_url_policy, PrefetchedMedia};
 use crate::state::kv_events::CacheNamespace;
 use crate::tokenizer::chat_formatter::ChatTemplateKwargs;
 use crate::tokenizer::prompt::{
@@ -283,6 +286,9 @@ pub(super) struct PreparedRequest {
     pub(super) cache_namespace: CacheNamespace,
     /// Token count for routing/load accounting; estimated from body size when unavailable.
     pub(super) input_token_count: usize,
+    /// Unexpanded base input token count before visual-token estimation, kept
+    /// so `prefetch_media` can refine the estimate without double-counting.
+    base_input_tokens: usize,
     /// The longest prompt, for bucket and context checks.
     pub(super) sequence_token_count: usize,
     /// The longest prompt plus its own output budget.
@@ -299,6 +305,7 @@ pub(super) struct PreparedRequest {
     forwarding_booked: bool,
     parsed_body: Option<Value>,
     engine_body: Option<EngineBody>,
+    prefetched_media: Option<PrefetchedMedia>,
     sampling_defaults: Vec<(SamplingField, Number)>,
     /// Turns the engine's `/generate` response back into the OpenAI one.
     pub(super) responder: Option<Responder>,
@@ -397,12 +404,13 @@ impl Preprocessor {
             && !fields.routed_experts_start_unusable
             && !streaming
             && !fans_out;
-        Ok(PreparedRequest {
+        let mut prepared = PreparedRequest {
             path,
             model,
             streaming,
             output_tokens,
             input_token_count: input_tokens,
+            base_input_tokens: input_tokens,
             sequence_token_count: input_tokens,
             expected_peak_sequence_tokens: output_tokens
                 .map(|output| (input_tokens as u64).saturating_add(output)),
@@ -418,6 +426,7 @@ impl Preprocessor {
             input_ids_forwarding: forwarding,
             forwarding_booked: false,
             engine_body: None,
+            prefetched_media: None,
             parsed_body,
             sampling_defaults,
             responder: None,
@@ -431,7 +440,22 @@ impl Preprocessor {
                 },
                 ..PrefillMetadata::default()
             },
-        })
+        };
+        if path == CHAT_PATH && prepared.media.images > 0 {
+            let est = if let Some(value) = prepared.parsed_body.as_ref() {
+                crate::off_worker::run_for_body(prepared.body.len(), || {
+                    estimate_request_image_tokens(value, None)
+                })
+            } else {
+                RequestImageTokenEstimate {
+                    image_count: prepared.media.images as usize,
+                    estimated_tokens: (prepared.media.images as usize)
+                        .saturating_mul(UNKNOWN_IMAGE_TOKENS),
+                }
+            };
+            prepared.apply_image_token_estimate(est);
+        }
+        Ok(prepared)
     }
 
     /// The engine's `GenerateReqInput`. With a tokenizer loaded, `text` becomes
@@ -520,6 +544,11 @@ impl Preprocessor {
                 .sum::<usize>()
                 .max(1)
                 .saturating_mul(samples as usize),
+            base_input_tokens: lengths
+                .iter()
+                .sum::<usize>()
+                .max(1)
+                .saturating_mul(samples as usize),
             sequence_token_count: sequence_tokens,
             expected_peak_sequence_tokens: outputs.map(|outputs| {
                 let peaks = lengths.iter().zip(outputs);
@@ -535,6 +564,7 @@ impl Preprocessor {
             input_ids_forwarding: None,
             forwarding_booked: false,
             engine_body: None,
+            prefetched_media: None,
             parsed_body: Some(value),
             sampling_defaults: Vec::new(),
             responder: None,
@@ -656,6 +686,7 @@ impl Preprocessor {
             body: Bytes::new(),
             tokens,
             input_token_count: input.saturating_mul(samples as usize),
+            base_input_tokens: input.saturating_mul(samples as usize),
             sequence_token_count: input,
             expected_peak_sequence_tokens: output
                 .map(|output| (input as u64).saturating_add(output)),
@@ -665,6 +696,7 @@ impl Preprocessor {
             input_ids_forwarding: None,
             forwarding_booked: false,
             engine_body: None,
+            prefetched_media: None,
             responder: None,
             prefill_metadata: PrefillMetadata::default(),
             parsed_body: None,
@@ -710,6 +742,7 @@ impl PreparedRequest {
             streaming: false,
             output_tokens: Some(0),
             input_token_count: lengths.iter().sum::<usize>().max(1),
+            base_input_tokens: lengths.iter().sum::<usize>().max(1),
             sequence_token_count: sequence_tokens,
             expected_peak_sequence_tokens: Some(sequence_tokens as u64),
             body,
@@ -721,6 +754,7 @@ impl PreparedRequest {
             input_ids_forwarding: None,
             forwarding_booked: false,
             engine_body: None,
+            prefetched_media: None,
             parsed_body: None,
             sampling_defaults: Vec::new(),
             responder: None,
@@ -741,6 +775,30 @@ impl PreparedRequest {
             return None;
         }
         Some(uuid::Uuid::new_v4().simple().to_string())
+    }
+
+    /// Update routing/bucket token counts from a visual-token estimate.
+    ///
+    /// Idempotent against `base_input_tokens`: calling it once in `prepare()`
+    /// and again after `prefetch_media()` resolves exact image dimensions never
+    /// double-counts visual tokens.
+    pub(super) fn apply_image_token_estimate(&mut self, est: RequestImageTokenEstimate) {
+        if est.image_count == 0 {
+            return;
+        }
+        let updated = if self.tokens.is_some() {
+            self.base_input_tokens
+                .saturating_sub(est.image_count)
+                .saturating_add(est.estimated_tokens)
+                .max(1)
+        } else {
+            self.base_input_tokens.max(est.estimated_tokens)
+        };
+        self.input_token_count = updated;
+        self.sequence_token_count = updated;
+        self.expected_peak_sequence_tokens = self
+            .output_tokens
+            .map(|output| (updated as u64).saturating_add(output));
     }
 
     pub(super) async fn prefetch_media(
@@ -773,15 +831,18 @@ impl PreparedRequest {
             self.parsed_body = Some(value);
             return Ok(());
         };
-        let (bytes, value) = crate::off_worker::run(|| {
+        let (bytes, value, image_est) = crate::off_worker::run(|| {
             let mut value = value;
+            let image_est = estimate_request_image_tokens(&value, Some(&media));
             media.apply(&mut value);
-            serde_json::to_vec(&value).map(|bytes| (Bytes::from(bytes), value))
+            serde_json::to_vec(&value).map(|bytes| (Bytes::from(bytes), value, image_est))
         })
         .map_err(|e| {
             ApiError::Internal(anyhow::Error::new(e).context("serialize the prefetched body"))
         })?;
+        self.apply_image_token_estimate(image_est);
         self.engine_body = Some(EngineBody { bytes, policy });
+        self.prefetched_media = Some(media);
         self.parsed_body = Some(value);
         Ok(())
     }
@@ -3258,5 +3319,37 @@ mod tests {
         assert_eq!(ns(GENERATE_PATH, uniform), (some("t"), some("a"), false));
         let mixed = json!({"lora_path": ["a", "b"]});
         assert_eq!(ns(GENERATE_PATH, mixed), (None, None, true));
+    }
+
+    #[test]
+    fn image_token_estimate_updates_routing_counts_idempotently() {
+        let mut req =
+            PreparedRequest::no_output(CHAT_PATH, ModelId("m".into()), Bytes::new(), &[20]);
+        req.output_tokens = Some(100);
+        req.tokens = Some(RequestTokens {
+            ids: vec![1; 20],
+            rendered_from_chat: true,
+        });
+
+        // Initial estimate before prefetch (2 images, unknown dimensions -> 2 * 1024).
+        req.apply_image_token_estimate(RequestImageTokenEstimate {
+            image_count: 2,
+            estimated_tokens: 2 * UNKNOWN_IMAGE_TOKENS,
+        });
+        assert_eq!(req.input_token_count, 20 - 2 + 2 * UNKNOWN_IMAGE_TOKENS);
+        assert_eq!(req.sequence_token_count, 20 - 2 + 2 * UNKNOWN_IMAGE_TOKENS);
+        assert_eq!(
+            req.expected_peak_sequence_tokens,
+            Some((20 - 2 + 2 * UNKNOWN_IMAGE_TOKENS + 100) as u64)
+        );
+
+        // Refined estimate after prefetch resolves exact dimensions (200 + 800 = 1000).
+        req.apply_image_token_estimate(RequestImageTokenEstimate {
+            image_count: 2,
+            estimated_tokens: 1000,
+        });
+        assert_eq!(req.input_token_count, 20 - 2 + 1000);
+        assert_eq!(req.sequence_token_count, 20 - 2 + 1000);
+        assert_eq!(req.expected_peak_sequence_tokens, Some(1118));
     }
 }
