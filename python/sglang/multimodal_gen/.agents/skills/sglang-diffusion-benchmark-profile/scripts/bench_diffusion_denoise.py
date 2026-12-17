@@ -1814,6 +1814,67 @@ def build_sglang_cmd(
     return cmd
 
 
+DENOISE_STAGE_SUFFIXES = ("DenoisingStage", "DenoiseStage", "RefinementStage")
+DENOISE_SETUP_STAGE_MARKERS = ("BeforeDenoisingStage", "BeforeDenoiseStage")
+
+
+def _is_denoise_stage_name(step_name: object) -> bool:
+    return (
+        isinstance(step_name, str)
+        and step_name.endswith(DENOISE_STAGE_SUFFIXES)
+        and not any(marker in step_name for marker in DENOISE_SETUP_STAGE_MARKERS)
+    )
+
+
+def _parse_perf_dump(perf_path: Path) -> dict[str, float | None]:
+    with open(perf_path) as f:
+        perf = json.load(f)
+
+    # e2e latency: total_duration_ms (set by PerformanceLogger.dump_benchmark_report)
+    total_ms = perf.get("total_duration_ms")
+    e2e_latency_s = float(total_ms) / 1000.0 if total_ms is not None else None
+
+    # denoise latency: sum all true denoise/refinement stages.
+    # This accepts variants such as "MOVADenoisingStage",
+    # "HeliosChunkedDenoisingStage", "Flux3ImageDenoiseStage", and the LTX-2
+    # two-stage pair "LTX2AVDenoisingStage" + "LTX2RefinementStage", while
+    # excluding setup stages like "QwenImageLayeredBeforeDenoisingStage".
+    denoise_latency_s = None
+    denoise_stage_total_ms = 0.0
+    for step in perf.get("steps", []):
+        step_name = step.get("name")
+        if _is_denoise_stage_name(step_name) and step.get("duration_ms") is not None:
+            denoise_stage_total_ms += float(step["duration_ms"])
+
+    if denoise_stage_total_ms > 0.0:
+        denoise_latency_s = denoise_stage_total_ms / 1000.0
+
+    # fallback: sum all per-step durations from denoise_steps_ms
+    # denoise_steps_ms = [{"step": 0, "duration_ms": 100.5}, ...]
+    if denoise_latency_s is None:
+        denoise_steps = perf.get("denoise_steps_ms", [])
+        if denoise_steps:
+            denoise_latency_s = (
+                sum(s.get("duration_ms", 0.0) for s in denoise_steps) / 1000.0
+            )
+
+    # peak memory: max peak_reserved_mb across all memory checkpoints (→ GB)
+    # memory_checkpoints = {"after_DenoisingStage": {"peak_reserved_mb": 12288.0, ...}}
+    peak_memory_gb = None
+    for snapshot in perf.get("memory_checkpoints", {}).values():
+        peak_mb = snapshot.get("peak_reserved_mb")
+        if peak_mb is not None:
+            candidate = float(peak_mb) / 1024.0
+            if peak_memory_gb is None or candidate > peak_memory_gb:
+                peak_memory_gb = candidate
+
+    return {
+        "e2e_latency_s": e2e_latency_s,
+        "denoise_latency_s": denoise_latency_s,
+        "peak_memory_gb": peak_memory_gb,
+    }
+
+
 def _run_benchmark_once_impl(
     model_key: str,
     label: str,
@@ -1989,58 +2050,7 @@ def _run_benchmark_once_impl(
     }
     if perf_path.exists():
         try:
-            with open(perf_path) as f:
-                perf = json.load(f)
-
-            # e2e latency: total_duration_ms (set by PerformanceLogger.dump_benchmark_report)
-            total_ms = perf.get("total_duration_ms")
-            metrics["e2e_latency_s"] = (
-                float(total_ms) / 1000.0 if total_ms is not None else None
-            )
-
-            # denoise latency: sum all true denoise/refinement stages.
-            # This accepts variants such as "MOVADenoisingStage",
-            # "HeliosChunkedDenoisingStage", and the LTX-2 two-stage pair
-            # "LTX2AVDenoisingStage" + "LTX2RefinementStage", while excluding
-            # setup stages like "QwenImageLayeredBeforeDenoisingStage".
-            denoise_latency_s = None
-            denoise_stage_total_ms = 0.0
-            for step in perf.get("steps", []):
-                step_name = step.get("name")
-                if (
-                    isinstance(step_name, str)
-                    and step.get("duration_ms") is not None
-                    and step_name.endswith(
-                        ("DenoisingStage", "DenoiseStage", "RefinementStage")
-                    )
-                    and "BeforeDenoisingStage" not in step_name
-                ):
-                    denoise_stage_total_ms += float(step["duration_ms"])
-
-            if denoise_stage_total_ms > 0.0:
-                denoise_latency_s = denoise_stage_total_ms / 1000.0
-
-            # fallback: sum all per-step durations from denoise_steps_ms
-            # denoise_steps_ms = [{"step": 0, "duration_ms": 100.5}, ...]
-            if denoise_latency_s is None:
-                denoise_steps = perf.get("denoise_steps_ms", [])
-                if denoise_steps:
-                    denoise_latency_s = (
-                        sum(s.get("duration_ms", 0.0) for s in denoise_steps) / 1000.0
-                    )
-            metrics["denoise_latency_s"] = denoise_latency_s
-
-            # peak memory: max peak_reserved_mb across all memory checkpoints (→ GB)
-            # memory_checkpoints = {"after_DenoisingStage": {"peak_reserved_mb": 12288.0, ...}}
-            peak_memory_gb = None
-            for snapshot in perf.get("memory_checkpoints", {}).values():
-                peak_mb = snapshot.get("peak_reserved_mb")
-                if peak_mb is not None:
-                    candidate = float(peak_mb) / 1024.0
-                    if peak_memory_gb is None or candidate > peak_memory_gb:
-                        peak_memory_gb = candidate
-            metrics["peak_memory_gb"] = peak_memory_gb
-
+            metrics.update(_parse_perf_dump(perf_path))
         except (AttributeError, OSError, TypeError, ValueError) as e:
             print(f"  Warning: could not parse perf dump: {e}")
 
