@@ -18,6 +18,7 @@ from sglang.test.test_utils import (
 
 
 class MockModelPerturbE2EBase(CapturedServerE2EBase):
+    model_path: ClassVar[str] = MOCK_MODEL_PATH
     extra_env: ClassVar[dict[str, str]] = {}
     extra_server_args: ClassVar[tuple[str, ...]] = ()
 
@@ -31,7 +32,7 @@ class MockModelPerturbE2EBase(CapturedServerE2EBase):
         cls._stderr_buf = io.StringIO()
 
         cls.process = popen_launch_server(
-            MOCK_MODEL_PATH,
+            cls.model_path,
             cls.base_url,
             timeout=DEFAULT_TIMEOUT_FOR_SERVER_LAUNCH,
             other_args=mock_model_server_args(

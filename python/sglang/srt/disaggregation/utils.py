@@ -508,6 +508,16 @@ def state_wire(kv_args: KVArgs) -> Optional[List[List[Optional[str]]]]:
     ]
 
 
+def canary_label_entries(
+    wire: Optional[List[List[Optional[str]]]],
+) -> List[List[Optional[str]]]:
+    """The KV canary label entries of a state wire, as [state type, wire key];
+    none for a peer without a wire."""
+    from sglang.srt.disaggregation.base.conn import KV_CANARY_STATE_TYPES
+
+    return [entry[:2] for entry in wire or [] if entry[0] in KV_CANARY_STATE_TYPES]
+
+
 def check_state_wire(
     prefill_wire: Optional[List[List[Optional[str]]]],
     decode_wire: Optional[List[List[Optional[str]]]],
@@ -545,6 +555,15 @@ def check_state_wire(
             )
     from sglang.srt.disaggregation.base.conn import StateType
 
+    prefill_labels = canary_label_entries(prefill_wire)
+    decode_labels = canary_label_entries(decode_wire)
+    if prefill_labels != decode_labels:
+        raise RuntimeError(
+            "PD state entry mismatch: the prefill server registers KV canary "
+            f"labels {prefill_labels}, the decode server {decode_labels} (state "
+            "type, label format). Run both servers with --kv-canary, the same "
+            "--kv-canary-real-data and the same SGLANG_KV_CANARY_ENABLE_MHA_V."
+        )
     ring_entries = [StateType.DRAFT_RING.value, StateType.REQUEST_ROW.value]
     for role, wire, other in (
         ("prefill", prefill_wire, decode_wire),

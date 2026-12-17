@@ -2,6 +2,7 @@ from __future__ import annotations
 
 from typing import TYPE_CHECKING, Optional
 
+import msgspec
 import torch
 
 from sglang.kernels.ops.kv_canary.verify import VerifyPlan
@@ -72,3 +73,34 @@ def _swa_translate(
     safe = torch.where(anchor_mask, torch.zeros_like(indices), indices).to(torch.int64)
     looked_up = lut_dev[safe]
     return torch.where(anchor_mask, indices.to(torch.int64), looked_up)
+
+
+class SweepWorkspace(msgspec.Struct, frozen=True, kw_only=True):
+    """One chunk of a sweep: the tree's ids, positions and predecessor ids in
+    walk order, and each band's verify plan of them."""
+
+    ids: torch.Tensor
+    positions: torch.Tensor
+    prev_ids: torch.Tensor
+    plans: tuple[VerifyPlan, ...]
+
+    @classmethod
+    def allocate(
+        cls, *, num_bands: int, chunk_rows: int, device: torch.device
+    ) -> SweepWorkspace:
+        return cls(
+            ids=torch.empty(chunk_rows, dtype=torch.int64, device=device),
+            positions=torch.empty(chunk_rows, dtype=torch.int64, device=device),
+            prev_ids=torch.empty(chunk_rows, dtype=torch.int64, device=device),
+            plans=tuple(
+                VerifyPlan.allocate(verify_capacity=chunk_rows, device=device)
+                for _ in range(num_bands)
+            ),
+        )
+
+    @staticmethod
+    def allocation_bytes(*, num_bands: int, chunk_rows: int) -> int:
+        """What ``allocate`` takes with these arguments."""
+        return 3 * chunk_rows * torch.int64.itemsize + num_bands * (
+            VerifyPlan.allocation_bytes(chunk_rows)
+        )

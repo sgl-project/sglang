@@ -15,6 +15,10 @@ constexpr uint64_t kU64Mask = 0xFFFFFFFFFFFFFFFFULL;
 constexpr int64_t kTokenToKvSlotPadding = 0;
 constexpr int64_t kReqPoolIdxPadding = 0;
 
+// A required row the plan could not resolve to a label row: an id outside its band's table, a table
+// entry <= 0, or a row outside the band. Kernels report it and never dereference it.
+constexpr int64_t kUnboundRow = -2;
+
 constexpr int kCanaryFieldsPerSlot = 4;
 constexpr int kCanaryFieldToken = 0;
 constexpr int kCanaryFieldPosition = 1;
@@ -40,6 +44,8 @@ enum class FailReason : int64_t {
   kWriteTokenMismatch = 1LL << 3,
   kWritePositionMismatch = 1LL << 4,
   kVerifyTokenMismatch = 1LL << 5,
+  kVerifyRowUnbound = 1LL << 6,
+  kWriteRowUnbound = 1LL << 7,
 };
 
 constexpr FailReason operator|(FailReason a, FailReason b) {
@@ -59,10 +65,12 @@ enum class RealKvHashMode : int32_t {
 
 constexpr int kMaxRealKvSources = 4;
 
-constexpr int kRealKvSourceFieldsPerEntry = 3;
+constexpr int kRealKvSourceFieldsPerEntry = 5;
 constexpr int kRealKvSourceFieldPageSize = 0;
 constexpr int kRealKvSourceFieldNumBytesPerToken = 1;
 constexpr int kRealKvSourceFieldReadBytes = 2;
+constexpr int kRealKvSourceFieldNumSegments = 3;
+constexpr int kRealKvSourceFieldSegmentStrideBytes = 4;
 
 }  // namespace canary
 
