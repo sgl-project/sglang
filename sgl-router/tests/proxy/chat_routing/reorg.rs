@@ -1097,3 +1097,153 @@ async fn embeddings_fallback_batches_use_per_prompt_context_limits() {
         assert_eq!(status, expected, "{}", String::from_utf8_lossy(&body));
     }
 }
+
+#[tokio::test]
+async fn reorg_cache_aware_decisions_metric_records_miss_hit_and_affinity_load() {
+    use sgl_router::config::{AffinityConfig, AffinityMode, BalancedBy};
+    use sgl_router::policies_reorg::factory::build_resolver;
+    use sgl_router::state::kv_events::{compute_block_hashes, KvEventIndex, KvWorkerId};
+    use sgl_router::state::load_monitor::engine_reported_load::{LoadStat, NativeCacheRankLoad};
+    use std::time::Instant;
+
+    let w1 = MockWorker::start(vec![]).await;
+    let w2 = MockWorker::start(vec![]).await;
+    let mut ctx = Arc::try_unwrap(context(
+        &[("w1", Stage::Plain, &w1), ("w2", Stage::Plain, &w2)],
+        vec![],
+    ))
+    .unwrap_or_else(|_| panic!("context is not shared yet"));
+    let state = KvEventIndex::new();
+    state.block_size_oracle().try_set(1).unwrap();
+    ctx.engine_reported_load = state.engine_reported_load();
+    ctx.config.model.policy = PolicyKind::CacheAware;
+    ctx.config.model.affinity = Some(AffinityConfig {
+        mode: AffinityMode::Balanced,
+        balanced_by: BalancedBy::RunningRequests,
+        load_factor: 1.5,
+        load_gap: Some(1),
+        cache_affinity_min_matched_tokens: Some(1),
+        cache_switch_margin_tokens: 0,
+        ..Default::default()
+    });
+    let (resolver, _) = build_resolver(&ctx.config.model, &state, None).unwrap();
+    ctx.chat_routing = ChatRouting::Reorg([(ModelId("tiny".into()), resolver)].into());
+    let ctx = Arc::new(ctx);
+    let app = build_router(Arc::clone(&ctx));
+
+    let load = |running| LoadStat {
+        num_running_reqs: running,
+        num_waiting_reqs: 0,
+        num_tokens: 0,
+        max_total_num_tokens: 1000,
+        native_cache: Some(NativeCacheRankLoad {
+            num_waiting_uncached_tokens: 0,
+            num_total_tokens: 0,
+            max_running_requests: 100,
+            total_prefill_uncached_tokens: 0,
+            total_prefill_busy_us: 0,
+        }),
+        telemetry: None,
+    };
+
+    // 1. Cold tree -> cache_miss.
+    let resp = app
+        .clone()
+        .oneshot(request(body("hello world")))
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    resp.into_body().collect().await.unwrap();
+
+    // Seed w1 with the exact tokenized prompt prefix for subsequent requests.
+    let prompt_tokens = ctx
+        .preprocessor
+        .tokenizers()
+        .encode_prompt("tiny", "hello world")
+        .expect("tiny tokenizer encodes prompt");
+    let hashes = compute_block_hashes(&prompt_tokens, 1);
+    state
+        .tree()
+        .insert(&KvWorkerId::new(w1.url.clone(), 0), None, &hashes);
+
+    // 2. Warm tree with balanced load -> cache_hit on w1.
+    let now = Instant::now();
+    state.engine_reported_load().set(&w1.url, 0, load(0), now);
+    state.engine_reported_load().set(&w2.url, 0, load(0), now);
+    let resp = app
+        .clone()
+        .oneshot(request(body("hello world")))
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    resp.into_body().collect().await.unwrap();
+
+    // 3. Warm tree with overloaded owner w1 vs idle w2 -> affinity_load diversion to w2.
+    state.engine_reported_load().set(&w1.url, 0, load(20), now);
+    state.engine_reported_load().set(&w2.url, 0, load(0), now);
+    let resp = app
+        .clone()
+        .oneshot(request(body("hello world")))
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    resp.into_body().collect().await.unwrap();
+
+    let metrics_resp = app
+        .clone()
+        .oneshot(Request::get("/metrics").body(Body::empty()).unwrap())
+        .await
+        .unwrap();
+    assert_eq!(metrics_resp.status(), StatusCode::OK);
+    let metrics_text = String::from_utf8(
+        crate::common::streaming::collect_body(metrics_resp.into_body())
+            .await
+            .to_vec(),
+    )
+    .unwrap();
+    for series in [
+        r#"sgl_router_cache_aware_decisions_total{model_id="tiny",decision="cache_miss"} 1"#,
+        r#"sgl_router_cache_aware_decisions_total{model_id="tiny",decision="cache_hit"} 1"#,
+        r#"sgl_router_cache_aware_decisions_total{model_id="tiny",decision="affinity_load"} 1"#,
+    ] {
+        assert!(
+            metrics_text.contains(series),
+            "missing {series}; got:\n{metrics_text}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn reorg_non_cache_aware_policy_omits_cache_aware_decisions_metric() {
+    use sgl_router::policies_reorg::factory::build_resolver;
+    use sgl_router::state::kv_events::KvEventIndex;
+
+    let w1 = MockWorker::start(vec![]).await;
+    let mut ctx = Arc::try_unwrap(context(&[("w1", Stage::Plain, &w1)], vec![]))
+        .unwrap_or_else(|_| panic!("context is not shared yet"));
+    let state = KvEventIndex::new();
+    ctx.config.model.policy = PolicyKind::PowerOfTwo;
+    let (resolver, _) = build_resolver(&ctx.config.model, &state, None).unwrap();
+    ctx.chat_routing = ChatRouting::Reorg([(ModelId("tiny".into()), resolver)].into());
+    let app = build_router(Arc::new(ctx));
+
+    let resp = app.clone().oneshot(request(body("hello"))).await.unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    resp.into_body().collect().await.unwrap();
+
+    let metrics_resp = app
+        .clone()
+        .oneshot(Request::get("/metrics").body(Body::empty()).unwrap())
+        .await
+        .unwrap();
+    let metrics_text = String::from_utf8(
+        crate::common::streaming::collect_body(metrics_resp.into_body())
+            .await
+            .to_vec(),
+    )
+    .unwrap();
+    assert!(
+        !metrics_text.contains("sgl_router_cache_aware_decisions_total{"),
+        "power_of_two must not emit cache_aware_decisions_total series:\n{metrics_text}"
+    );
+}

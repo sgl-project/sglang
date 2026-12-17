@@ -12,6 +12,7 @@ use crate::discovery::{ModelId, WorkerId};
 use crate::policies_reorg::{PickError, Stage};
 use crate::server::app_context::AppContext;
 use crate::server::error::ApiError;
+use crate::server::metrics::CacheAwareDecision;
 use axum::http::HeaderMap;
 
 /// Bucket-first selection used when `AppContext::chat_routing` is reorg.
@@ -86,6 +87,10 @@ pub(super) async fn select_workers(
     for bucket in buckets {
         match bucket.pick_engines(&ctx.registry, &bucket_request).await {
             Ok(picks) => {
+                if let Some(decision) = cache_aware_decision(picks.prefill.reason) {
+                    ctx.metrics
+                        .record_cache_aware_decision(&request.model.0, decision);
+                }
                 record_prefill_route(
                     ctx,
                     prefix.local_signal().as_deref(),
@@ -144,5 +149,14 @@ fn selection_error(error: PickError, model: &ModelId, stage: Option<Stage>) -> A
             }
         }
         error => ApiError::Internal(error.into()),
+    }
+}
+
+fn cache_aware_decision(reason: &str) -> Option<CacheAwareDecision> {
+    match reason {
+        "cache_candidate" => Some(CacheAwareDecision::CacheHit),
+        "no_cache_candidate" => Some(CacheAwareDecision::CacheMiss),
+        "affinity_load" => Some(CacheAwareDecision::AffinityLoad),
+        _ => None,
     }
 }
