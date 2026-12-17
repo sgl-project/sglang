@@ -4,11 +4,13 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+import importlib.util
 import os
 import socket
 import subprocess
 import sys
 import tempfile
+import types
 import unittest
 from contextlib import contextmanager
 from types import SimpleNamespace
@@ -1195,6 +1197,32 @@ class TestMetricsPortReservation(unittest.TestCase):
         """ray.http_server.launch_server forwards reserved_metrics_socket and closes it in finally."""
         from sglang.srt.entrypoints import http_server as http_server_mod
         from sglang.srt.entrypoints.engine import SchedulerInitResult
+
+        # The CPU runner has no ray; sglang.srt.ray only needs these names at
+        # import time, and launch_server itself never calls into ray.
+        ray_stubs = {}
+        if importlib.util.find_spec("ray") is None:
+            fake_ray = types.ModuleType("ray")
+            fake_ray.remote = lambda obj: obj
+            fake_util = types.ModuleType("ray.util")
+            fake_pg = types.ModuleType("ray.util.placement_group")
+            fake_pg.PlacementGroup = object
+            fake_sched = types.ModuleType("ray.util.scheduling_strategies")
+            fake_sched.PlacementGroupSchedulingStrategy = object
+            ray_stubs = {
+                "ray": fake_ray,
+                "ray.util": fake_util,
+                "ray.util.placement_group": fake_pg,
+                "ray.util.scheduling_strategies": fake_sched,
+            }
+        with patch.dict(sys.modules, ray_stubs):
+            self._check_ray_launch_server_forwards_and_closes_reserved_metrics_socket(
+                http_server_mod, SchedulerInitResult
+            )
+
+    def _check_ray_launch_server_forwards_and_closes_reserved_metrics_socket(
+        self, http_server_mod, SchedulerInitResult
+    ):
         from sglang.srt.ray import engine as ray_engine_mod
         from sglang.srt.ray import http_server as ray_http_server_mod
 
