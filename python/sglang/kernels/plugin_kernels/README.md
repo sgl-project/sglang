@@ -27,17 +27,24 @@ srt/kernel_plugins/          # SGLang's integration
 | --- | --- | --- |
 | `nvidia/` | `--enable-nvidia-megakernel` | [sgl-nvidia-mega](https://github.com/sgl-project/sgl-nvidia-mega) |
 | `amd/` | `--enable-amd-monokernel` | [sgl-amd-mono](https://github.com/sgl-project/sgl-amd-mono) |
+| `npu/` | `--enable-npu-megakernel` | [sgl-npu-mega](https://github.com/sgl-project/sgl-npu-mega) |
 
 ## How a plugin runs
 
 A library registers its specs through the `sglang.srt.plugins` entry point.
-With its server flag set, `srt/kernel_plugins/<hardware>/binding.py`:
+On NVIDIA and AMD, enabling the server flag runs the following steps in
+`srt/kernel_plugins/<hardware>/binding.py`:
 - checks the spec against the resolved configuration at argument resolution,
   before the weights load, and stops the server listing every reason it cannot
   serve;
 - builds the spec once the model is prepared;
 - replaces that model's forward for the steps the spec covers; every other step
   runs the model's own forward.
+
+On Ascend NPU, SGLang binds the enabled provider after processing weights,
+allocating the KV pool, and initializing attention. The provider can supply
+a backend for the existing decode graph runner. Prefill, draft extend, and
+unsupported batches use native SGLang execution.
 
 The kernels stay in their libraries, which import the contract from
 `sglang.kernels.plugin_kernels.<hardware>` and, in their tests, the integration

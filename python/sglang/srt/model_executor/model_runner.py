@@ -112,6 +112,7 @@ from sglang.srt.eplb.expert_location_updater import ExpertLocationUpdater
 from sglang.srt.kernel_plugins.amd.binding import (
     install_monokernel_forward,
 )
+from sglang.srt.kernel_plugins.npu import install_npu_megakernel
 from sglang.srt.kernel_plugins.nvidia.binding import (
     install_megakernel,
     megakernel_state,
@@ -1426,6 +1427,7 @@ class ModelRunner:
         self.attn_backend = backends.attn_backend
         self.runner_ids.bind_and_verify_backends([self.attn_backend])
         check_verify_scratch_writers(self)
+        install_npu_megakernel(self)
 
         if get_parallel().dcp_enabled and get_parallel().dcp_replicate_q_proj:
             self._prepare_replicated_q_proj()
