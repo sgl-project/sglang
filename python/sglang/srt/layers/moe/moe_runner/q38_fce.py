@@ -1,0 +1,100 @@
+"""MOEC5 (SGLANG_Q38_FCE=1, q38_ab key; default off): the TEP4 verify MoE's routed FC1 + FC2 and this rank's shared
+expert (gate_up, SiLU-mul, down) in one FC engine launch behind the served MoeDecodeFront.
+
+qwen4_decode_moe arms the call (shared weights, FC2 input scale) and keeps only the shared gate on the side stream;
+decode_front.run launches the engine (q38fce_front.FceFront) right after the front instead of the trtllm-gen FC1 / FC2
+body and leaves the engine's shared partial here for the finalize all-reduce. Rows 4-6 (k3-k5 verify), tile 8,
+NVFP4 experts; anything else (eager calls before the first compile, other rows or tiles) keeps the served path."""
+from __future__ import annotations
+
+import logging
+import os
+
+import torch
+
+logger = logging.getLogger(__name__)
+
+_FCE = os.environ.get("SGLANG_Q38_FCE", "0") == "1"
+ROWS = (4, 5, 6)
+_arm = None  # (wgu, wd, norm) for the next decode_front.run
+_out = None  # the engine's shared partial for the call that armed it
+_R: dict = {}
+_seen: set = set()
+
+
+def wants(hidden: torch.Tensor, mlp) -> bool:
+    if not _FCE or hidden.shape[0] not in ROWS or torch.compiler.is_compiling():
+        return False
+    se = getattr(mlp, "shared_expert", None)
+    ex = getattr(mlp, "experts", None)
+    if se is None or ex is None or getattr(mlp, "_mrg_gu", None) is not None:
+        return False
+    gu, dn = se.gate_up_proj.weight, se.down_proj.weight
+    w2q = getattr(ex, "w2_input_scale_quant", None)
+    return (gu.dtype == torch.bfloat16 and tuple(gu.shape) == (320, 2560) and gu.is_contiguous()
+            and dn.dtype == torch.bfloat16 and tuple(dn.shape) == (2560, 160) and dn.is_contiguous()
+            and w2q is not None and w2q.numel() == 1 and w2q.dtype == torch.float32
+            and getattr(ex, "w13_weight", None) is not None and ex.w13_weight.dtype == torch.uint8)
+
+
+def arm(mlp) -> None:
+    global _arm, _out
+    se = mlp.shared_expert
+    _arm = (se.gate_up_proj.weight.data, se.down_proj.weight.data, mlp.experts.w2_input_scale_quant.data)
+    _out = None
+
+
+def disarm():
+    """The engine's shared partial for the armed call (None: the call kept the served path)."""
+    global _arm, _out
+    out, _arm, _out = _out, None, None
+    return out
+
+
+def _runner(dev, rows, maxt):
+    key = (dev.index, rows, maxt)
+    if key not in _R:
+        from sglang.kernels.ops.moe.q38fce_front import FceFrontRunner
+
+        _R[key] = FceFrontRunner(dev, rows, maxt)
+    return _R[key]
+
+
+def run(*, rows, tile, maxt, p2t, cte, ctl, nct, quant_info, moe_kwargs, hidden_states):
+    """Called by decode_front.run after the front launch: the engine's g2 (FC2 rows at the front's e2p) or None."""
+    global _arm, _out
+    a, _arm = _arm, None
+    if a is None or rows not in ROWS or tile != 8 or quant_info.local_num_experts != 128:
+        return None
+    x = hidden_states
+    if x.dtype != torch.bfloat16 or x.stride(1) != 1 or x.stride(0) % 8 or x.shape[1] != 2560:
+        return None
+    xq, xsf = moe_kwargs["hidden_states"], moe_kwargs["hidden_states_scale"]
+    if xq.numel() != rows * 1280 or xsf.numel() != rows * 160 or not xq.is_contiguous() or not xsf.is_contiguous():
+        return None
+    r = _R.get((x.device.index, rows, maxt))
+    if (r is None or not r.ready(quant_info.w13_weight)) and torch.cuda.is_current_stream_capturing():
+        return None  # buffers, compile and tensor maps outside any capture (the capture's warmup runs eagerly first)
+    r = _runner(x.device, rows, maxt)
+    wgu, wd, norm = a
+    g2, sh = r(quant_info.w13_weight, quant_info.w13_weight_scale, quant_info.w2_weight, quant_info.w2_weight_scale,
+               quant_info.g1_alphas, quant_info.g2_alphas, norm, x, wgu, wd, p2t, cte, ctl, nct, xq, xsf)
+    _out = sh
+    if rows not in _seen and torch.cuda.is_current_stream_capturing():
+        _seen.add(rows)
+        rank = torch.distributed.get_rank() if torch.distributed.is_initialized() else 0
+        logger.info("Q38_FCE_ENGAGED rank=%d rows=%d tile=%d maxt=%d %s", rank, rows, tile, maxt, r.info())
+    return g2
+
+
+def q38_preflight():
+    """ovlpre compile hook: compile the engine for 4 rows (pointer arguments only; nothing is launched)."""
+    import cuda.bindings.driver as cuda
+    import cutlass.cute as cute
+    from cutlass import Int32, Int64
+
+    from sglang.kernels.ops.moe.q38fce_front import FceFront
+
+    k = FceFront(torch.cuda.get_device_properties(0).multi_processor_count, 4, 40)
+    cute.compile(k, *([Int64(0)] * 22), Int32(2560), cuda.CUstream(torch.cuda.current_stream().cuda_stream))
+    return k.L.smem

@@ -170,6 +170,15 @@ def run(pending, *, hidden_states, topk_output, quant_info, moe_kwargs):
        from_dlpack(logits, assumed_align=16), P(quant_info.w13_input_scale_quant), P(moe_kwargs["hidden_states"]),
        P(moe_kwargs["hidden_states_scale"]), P(tids), P(tw), P(tab), P(stage), cutlass.Int32(off),
        cuda.CUstream(torch.cuda.current_stream().cuda_stream))
+    from sglang.srt.layers.moe.moe_runner import q38_fce
+
+    if q38_fce._arm is not None:  # MOEC5: FC engine (+ shared expert) on the front's tables instead of FC1 / FC2
+        g2 = q38_fce.run(rows=rows, tile=tile, maxt=_table_sizes(rows, nl, tile)[2],
+                         p2t=md.permuted_idx_to_token_idx, cte=md.cta_idx_xy_to_batch_idx,
+                         ctl=md.cta_idx_xy_to_mn_limit, nct=md.num_non_exiting_ctas, quant_info=quant_info,
+                         moe_kwargs=moe_kwargs, hidden_states=hidden_states)
+        if g2 is not None:
+            return [g2, tw, e2p], moe_kwargs
     flat = inputs.to_list()
     mdl = list(md.tensors())
     ws = runner.forward(flat, tactic=tactic, do_preparation=True, da_routing_metadata=mdl, **rkw)
