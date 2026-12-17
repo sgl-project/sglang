@@ -107,10 +107,13 @@ class TestCudaFusedStoreGate(CustomTestCase):
     def test_bf16_kvarn_owns_its_store_even_in_a_hybrid_pool(self):
         from sglang.srt.mem_cache.kvarn_pool import KVarNPool
 
-        packed = KVarNPool.__new__(KVarNPool)
-        packed.dtype = torch.bfloat16
         router = SimpleNamespace(sub_pool=lambda name: None)
         dense = SimpleNamespace(dtype=torch.bfloat16, layer_router=router)
+        packed = SimpleNamespace(
+            dtype=torch.bfloat16,
+            layer_router=router,
+            supports_fused_kv_store=KVarNPool.supports_fused_kv_store,
+        )
         hybrid = SimpleNamespace(
             dtype=torch.bfloat16, layer_router=router, full_kv_pool=packed
         )

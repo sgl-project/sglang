@@ -3,6 +3,7 @@ import unittest
 from types import SimpleNamespace as NS
 
 import torch
+
 from sglang.srt.layers.attention.kvarn_backend import (
     KVarNAttnBackend,
     KVarNMultiStepDraftBackend,

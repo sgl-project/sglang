@@ -5,6 +5,7 @@ import unittest
 from typing import ClassVar
 
 import requests
+
 from sglang.test.ci.ci_register import register_cuda_ci
 from sglang.test.server_fixtures.default_fixture import DefaultServerBase
 

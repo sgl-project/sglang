@@ -4,6 +4,7 @@ from types import SimpleNamespace
 from unittest.mock import patch
 
 import torch
+
 from sglang.srt.arg_groups.kv_cache_hook import _check_kvarn
 from sglang.srt.environ import envs
 from sglang.test.ci.ci_register import register_cpu_ci
@@ -74,11 +75,35 @@ class TestKVarNConfig(CustomTestCase):
     def test_hybrid_swa(self):
         from sglang.srt.mem_cache.kv_cache_configurator import KVCacheConfigurator
 
-        cfg = KVCacheConfigurator.__new__(KVCacheConfigurator)
-        cfg.kv_cache_dtype_str = "kvarn_k4v2_g128"
-        cfg.is_hybrid_swa = True
         with self.assertRaisesRegex(ValueError, "disable-hybrid-swa-memory"):
-            cfg.__post_init__()
+            KVCacheConfigurator(
+                device="cuda",
+                gpu_id=0,
+                attn_dp_size=1,
+                pp_size=1,
+                pp_group=None,
+                model=None,
+                model_config=None,
+                server_args=None,
+                kv_cache_dtype=torch.float16,
+                kv_cache_dtype_str="kvarn_k4v2_g128",
+                model_dtype=torch.float16,
+                page_size=128,
+                sliding_window_size=4096,
+                spec_algorithm=None,
+                is_draft_worker=False,
+                post_capture_kv_active=False,
+                spec_aux_config=None,
+                is_hybrid_swa=True,
+                is_hybrid_swa_compress=False,
+                use_mla_backend=False,
+                layer_info=None,
+                forward_stream=None,
+                req_to_token_pool=None,
+                sampling_params_pool=None,
+                token_to_kv_pool_allocator=None,
+                memory_pool_config=None,
+            )
 
     def test_mamba_conv_dtype(self):
         from sglang.srt.configs.mamba_utils import mamba2_state_dtype
