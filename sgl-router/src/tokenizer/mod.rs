@@ -192,6 +192,10 @@ impl OpenAiTokenizer for OpenAiTokens {
     fn byte_level_bytes(&self, id: u32) -> Option<Vec<u8>> {
         self.pieces.byte_level_bytes(id)
     }
+
+    fn token_id(&self, token: &str) -> Option<u32> {
+        self.tokenizer.token_to_id(token).ok().flatten()
+    }
 }
 
 impl std::fmt::Debug for TokenizerRegistry {

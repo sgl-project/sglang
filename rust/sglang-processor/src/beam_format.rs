@@ -9,8 +9,7 @@ use crate::py::{python_float, python_json, python_json_reencode};
 
 pub(crate) const START_ANCHOR: &str = "<|start|>assistant";
 
-#[cfg(feature = "tokenizer")]
-const BEAM_TOOL_CLOSE_TOKEN: &str = "<|call|>";
+pub const BEAM_TOOL_CLOSE_TOKEN: &str = "<|call|>";
 pub(crate) const THINK_OPEN: &str = "<|channel|>analysis<|message|>";
 pub(crate) const THINK_CLOSES: &[&str] = &["<|end|><|start|>assistant"];
 #[cfg(feature = "openai")]
@@ -1442,6 +1441,8 @@ enum RawRegionState {
 struct RawRegionScan {
     state: RawRegionState,
     tail: String,
+    content_opened: bool,
+    reasoning_closed: bool,
 }
 
 /// Where a constrained JSON-schema grammar begins in a Beam response
@@ -1511,18 +1512,28 @@ fn scan_beam_regions(
     text.push_str(output);
     let mut pos = 0usize;
     let mut state = RawRegionState::Outside;
+    let mut content_opened = false;
+    let mut reasoning_closed = false;
     while pos < text.len() {
         let Some((advance, next_state)) =
             advance_region_state(&state, &text[pos..], json_keys, constrained)
         else {
             break;
         };
+        if matches!(next_state, RawRegionState::InContent) {
+            content_opened = true;
+        }
+        if matches!(state, RawRegionState::InThinking) {
+            reasoning_closed = true;
+        }
         pos += advance;
         state = next_state;
     }
     RawRegionScan {
         state,
         tail: text[pos..].to_owned(),
+        content_opened,
+        reasoning_closed,
     }
 }
 
@@ -1555,5 +1566,157 @@ pub(crate) fn beam_prefix_region_state_with_keys(
             body: scan.tail,
         },
         RawRegionState::Outside => BeamPrefixState::Outside,
+    }
+}
+
+fn beam_json_output_started(
+    prefix: &str,
+    output: &str,
+    tools: &[Value],
+    constrained: bool,
+) -> bool {
+    let json_keys = if constrained {
+        beam_json_param_keys(tools)
+    } else {
+        HashMap::new()
+    };
+    scan_beam_regions(prefix, output, &json_keys, constrained).content_opened
+}
+
+fn beam_reasoning_closed(prefix: &str, output: &str) -> bool {
+    let empty = HashMap::new();
+    scan_beam_regions(prefix, output, &empty, false).reasoning_closed
+}
+
+fn beam_raw_open_tool_call_closer(
+    prefix: &str,
+    output: &str,
+    tools: &[Value],
+) -> Option<&'static str> {
+    let json_keys = beam_json_param_keys(tools);
+    let scan = scan_beam_regions(prefix, output, &json_keys, true);
+    match scan.state {
+        RawRegionState::InToolCall { .. }
+            if closer_prefix_at_eof(&scan.tail, TOOL_CLOSES).is_none() =>
+        {
+            Some(BEAM_TOOL_CLOSE_TOKEN)
+        }
+        _ => None,
+    }
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct BeamStopSettlementConfig {
+    pub tool_grammar: bool,
+    pub grammar_start: Option<BeamGrammarStart>,
+    pub no_stop_trim: bool,
+    pub call_token_id: Option<i64>,
+    pub caller_stop_token_ids: Vec<i64>,
+    pub prompt_prefix: String,
+}
+
+impl BeamStopSettlementConfig {
+    pub fn active(&self) -> bool {
+        self.tool_grammar || self.grammar_start.is_some()
+    }
+
+    pub fn holds_calls(&self) -> bool {
+        self.tool_grammar || self.grammar_start == Some(BeamGrammarStart::AtAnswer)
+    }
+
+    pub fn needs_full_output(&self) -> bool {
+        self.tool_grammar
+            || (!self.no_stop_trim
+                && matches!(
+                    self.grammar_start,
+                    Some(BeamGrammarStart::AtAnswer | BeamGrammarStart::AfterReasoning)
+                ))
+    }
+}
+
+fn settle_tool_grammar_stop(
+    config: &BeamStopSettlementConfig,
+    text: &mut String,
+    full_raw_output: &str,
+    finish_type: Option<&str>,
+    matched_stop_token_id: Option<i64>,
+    is_call_closer: bool,
+    tools: &[Value],
+) -> Option<bool> {
+    let matched_id = matched_stop_token_id?;
+    if finish_type != Some("stop") || config.caller_stop_token_ids.contains(&matched_id) {
+        return None;
+    }
+    if !is_call_closer {
+        if let Some(closer) =
+            beam_raw_open_tool_call_closer(&config.prompt_prefix, full_raw_output, tools)
+        {
+            text.push_str(closer);
+        }
+        return None;
+    }
+    Some(
+        full_raw_output
+            .strip_suffix(BEAM_TOOL_CLOSE_TOKEN)
+            .is_some_and(|without| {
+                beam_raw_open_tool_call_closer(&config.prompt_prefix, without, tools).is_none()
+            }),
+    )
+}
+
+fn should_trim_non_tool_stop(
+    config: &BeamStopSettlementConfig,
+    grammar_start: BeamGrammarStart,
+    full_raw_output: &str,
+    tools: &[Value],
+) -> bool {
+    match grammar_start {
+        BeamGrammarStart::AtAnswer => beam_json_output_started(
+            &config.prompt_prefix,
+            full_raw_output,
+            tools,
+            config.holds_calls(),
+        ),
+        BeamGrammarStart::AfterReasoning => {
+            beam_reasoning_closed(&config.prompt_prefix, full_raw_output)
+        }
+        BeamGrammarStart::FromStart => true,
+    }
+}
+
+pub fn settle_beam_stop(
+    config: &BeamStopSettlementConfig,
+    text: &mut String,
+    full_raw_output: &str,
+    finish_type: Option<&str>,
+    matched_stop_token_id: Option<i64>,
+    tools: &[Value],
+) {
+    if !config.active() {
+        return;
+    }
+    let is_call_closer = matched_stop_token_id
+        .is_some_and(|id| config.call_token_id.is_some_and(|call_id| call_id == id));
+    let can_trim = is_call_closer && !config.no_stop_trim && text.ends_with(BEAM_TOOL_CLOSE_TOKEN);
+    let should_trim = if config.tool_grammar {
+        let Some(trim) = settle_tool_grammar_stop(
+            config,
+            text,
+            full_raw_output,
+            finish_type,
+            matched_stop_token_id,
+            is_call_closer,
+            tools,
+        ) else {
+            return;
+        };
+        can_trim && trim
+    } else if can_trim && let Some(grammar_start) = config.grammar_start {
+        should_trim_non_tool_stop(config, grammar_start, full_raw_output, tools)
+    } else {
+        false
+    };
+    if should_trim {
+        text.truncate(text.len() - BEAM_TOOL_CLOSE_TOKEN.len());
     }
 }
