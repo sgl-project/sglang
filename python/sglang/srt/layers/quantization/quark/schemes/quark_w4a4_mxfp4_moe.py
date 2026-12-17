@@ -994,6 +994,8 @@ class QuarkW4A4MXFp4MoE(QuarkMoEScheme):
         # and aiter's fused_moe selects the preshuffle_on kernel family.
         layer.w13_weight.is_shuffled = True
         layer.w2_weight.is_shuffled = True
+        # apply_weights then passes INTERLEAVE, so AITER reads w13 in this layout.
+        layer.situ_gate_up_interleaved = gate_up
 
         layer.w13_weight_scale = torch.nn.Parameter(
             w13_weight_scale, requires_grad=False
@@ -1186,8 +1188,14 @@ class QuarkW4A4MXFp4MoE(QuarkMoEScheme):
             from aiter.ops.flydsl.moe_common import GateMode
 
             # Quark checkpoints store gate and up projections as separate
-            # contiguous row ranges. Keep that ordering for correctness.
-            _fused_moe_kwargs = {"gate_mode": GateMode.SEPARATED.value}
+            # contiguous row ranges; only the A8W4 SiTU preshuffle interleaves them.
+            _fused_moe_kwargs = {
+                "gate_mode": (
+                    GateMode.INTERLEAVE.value
+                    if getattr(layer, "situ_gate_up_interleaved", False)
+                    else GateMode.SEPARATED.value
+                )
+            }
         else:
             _fused_moe_kwargs = None
 
