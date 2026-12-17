@@ -104,6 +104,8 @@ pub fn extract_videos(messages: &Value) -> Result<Vec<String>, String> {
         .collect()
 }
 
+pub(crate) use crate::chat_protocol::is_media_part_type;
+
 /// `image_url` is an object with `url`, or (the flat form) the URL itself.
 fn image_url(part: &Value) -> Option<&str> {
     match &part["image_url"] {
