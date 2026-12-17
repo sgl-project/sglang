@@ -148,8 +148,8 @@ class DynamicChunkSizer:
         """Return a probe request's KV row, recurrent state and tree lock."""
         if req.kv.holds_kv and req.kv.is_kv_released:
             # alloc_for_extend bound the row but failed before recording its length,
-            # which release_kv_cache asserts on: no KV of the row is recorded to free,
-            # so only the request's other state and the row itself go back.
+            # which release_kv_cache asserts on. It gave back the token slots it
+            # took, so the request's other state and the row itself go back here.
             self.tree_cache.on_release(req, checkpointed=False)
             kv_storage_of(
                 self.req_to_token_pool, self.token_to_kv_pool_allocator
