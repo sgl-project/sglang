@@ -354,27 +354,41 @@ if [[ -n "$CACHE_VOLUME" ]]; then
   fi
 fi
 
-# [test-only] egress probe for the multimodal input image that times out on MI325
-PROBE_URL="https://is1-ssl.mzstatic.com/image/thumb/Music114/v4/5f/fa/56/5ffa56c2-ea1f-7a17-6bad-192ff9b6476d/825646124206.jpg/600x600bb.jpg"
-CURL_FMT='code=%{http_code} ip=%{remote_ip} dns=%{time_namelookup} connect=%{time_connect} tls=%{time_appconnect} total=%{time_total} size=%{size_download}\n'
-echo "=== egress probe: runner side ==="
-env | grep -i _proxy || echo "no proxy env"
-getent ahosts is1-ssl.mzstatic.com | head -6 || true
-for f in -4 -6; do echo -n "runner curl $f: "; curl $f -sS -o /dev/null -w "$CURL_FMT" --max-time 30 "$PROBE_URL" 2>&1 || true; done
-echo "=== egress probe: ci_sglang container ==="
-docker exec "$CI_CONTAINER_NAME" sh -c "env | grep -i _proxy || echo 'no proxy env'; cat /etc/resolv.conf | grep -v '^#'; getent ahosts is1-ssl.mzstatic.com | head -6; ip -br addr 2>/dev/null; cat /sys/class/net/eth0/mtu 2>/dev/null" || true
-for f in -4 -6; do echo -n "container curl $f: "; docker exec "$CI_CONTAINER_NAME" curl $f -sS -o /dev/null -w "$CURL_FMT" --max-time 30 "$PROBE_URL" 2>&1 || true; done
-docker exec -i "$CI_CONTAINER_NAME" python3 - "$PROBE_URL" <<'PY' || true
-import sys, time, asyncio, httpx
-url = sys.argv[1]
-async def main():
-    for i in range(3):
-        t = time.time()
-        try:
-            async with httpx.AsyncClient(trust_env=False, follow_redirects=False) as c:
-                r = await c.get(url, timeout=30)
-            print(f"container httpx try{i}: {r.status_code} {len(r.content)}B {time.time()-t:.2f}s")
-        except Exception as e:
-            print(f"container httpx try{i}: {type(e).__name__} {e!r} after {time.time()-t:.2f}s")
-asyncio.run(main())
+# [test-only] egress probe: why does Python time out where curl succeeds?
+PROBE_HOST=is1-ssl.mzstatic.com
+cat > /tmp/tls_probe.py <<'PY'
+import socket, ssl, sys, time
+host = sys.argv[1]
+print("python", sys.version.split()[0], "|", ssl.OPENSSL_VERSION)
+ip = socket.getaddrinfo(host, 443, socket.AF_INET, socket.SOCK_STREAM)[0][4][0]
+print("resolved", ip)
+def tls(label, curve=None, pad=None):
+    t = time.time()
+    try:
+        s = socket.create_connection((ip, 443), timeout=10)
+        tcp = time.time() - t
+        ctx = ssl.create_default_context()
+        if curve:
+            ctx.set_ecdh_curve(curve)
+        ss = ctx.wrap_socket(s, server_hostname=host)
+        print(f"{label}: tcp={tcp:.3f}s tls_ok={time.time()-t:.3f}s {ss.version()} {ss.cipher()[0]}")
+        ss.close()
+    except Exception as e:
+        print(f"{label}: {type(e).__name__} {e} after {time.time()-t:.2f}s")
+tls("default groups")
+tls("X25519 only", curve="X25519")
+tls("prime256v1 only", curve="prime256v1")
 PY
+for where in runner container; do
+  echo "=== tls probe: $where ==="
+  if [[ $where == runner ]]; then
+    command -v python3 >/dev/null && python3 /tmp/tls_probe.py "$PROBE_HOST" || echo "no python3 on runner"
+    cat /sys/class/net/eth0/mtu 2>/dev/null; ip -br addr 2>/dev/null | head -5
+  else
+    docker cp /tmp/tls_probe.py "$CI_CONTAINER_NAME":/tmp/tls_probe.py && docker exec "$CI_CONTAINER_NAME" python3 /tmp/tls_probe.py "$PROBE_HOST" || true
+    docker exec "$CI_CONTAINER_NAME" sh -c 'curl -V | head -1; openssl version' || true
+  fi
+done
+echo "=== dind MTU ==="
+docker network inspect bridge --format '{{json .Options}}' 2>/dev/null || true
+[[ "${GITHUB_JOB:-}" == base-a-test-1-gpu-small-amd ]] && { echo "probe-only run, stopping"; exit 1; }
