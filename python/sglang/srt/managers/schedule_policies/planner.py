@@ -3,6 +3,7 @@ from __future__ import annotations
 import logging
 import math
 import os
+import random
 from typing import TYPE_CHECKING, Callable, Iterable, List, Optional, Set
 
 import torch
@@ -67,6 +68,27 @@ WAITING_QUEUE_PREFIX_MATCH_MAX = 128
 
 # Bound the walk cost using scheduling passes, which agree across TP ranks.
 WAITING_PREFIX_REFRESH_INTERVAL = 32
+
+# A chunked request forced to skip this many passes in a row runs in the next.
+FORCED_SKIP_MAX_IN_A_ROW = 4
+
+
+class ForcedChunkSkip:
+    def __init__(self, prob: float):
+        self._prob = prob
+        # Seeded, so the TP and PP ranks of one attention-DP group skip alike.
+        self._rng = random.Random(0)
+        self._in_a_row = 0
+
+    def skips(self) -> bool:
+        if (
+            self._in_a_row < FORCED_SKIP_MAX_IN_A_ROW
+            and self._rng.random() < self._prob
+        ):
+            self._in_a_row += 1
+            return True
+        self._in_a_row = 0
+        return False
 
 
 class SchedulePlanner:
@@ -157,6 +179,7 @@ class SchedulePlanner:
                     uniboost_gamma,
                     self.uniboost_gamma_ada,
                     uniboost_rank_invariant,
+                    priority_sign,
                 )
             raise ValueError(f"No ranker for schedule_policy: {p}")
 
@@ -191,6 +214,9 @@ class SchedulePlanner:
         self._fcfs_fallback = FcfsRanker()
         self._priority_fcfs = FcfsRanker(priority_sign)
         self._waiting_prefix_refresh_calls = 0
+        self._forced_skip = ForcedChunkSkip(
+            envs.SGLANG_TEST_FORCE_SKIP_CHUNK_PROB.get()
+        )
 
         self._in_batch_prefix_tree = RadixCache.create_simulated()
 
@@ -485,6 +511,10 @@ class SchedulePlanner:
             + waiting_queue[plan.window :]
             + [r for r in window if r.rid in temporary_deprioritized]
         )
+        if self._priority_fcfs.priority_sign is not None:
+            # Shared-prefix followers wait at the end of their own priority.
+            priority_sign = self._priority_fcfs.priority_sign
+            waiting_queue.sort(key=lambda r: r.priority * priority_sign)
 
     def poll_storage_prefetches(self, waiting_queue: Iterable[Req]) -> None:
         """Observe finished storage prefetches before ranking. Completion is
@@ -499,7 +529,7 @@ class SchedulePlanner:
             [req.cache_request_handle for req in waiting_queue]
         )
 
-    def chunked_req_limit(
+    def next_chunk_tokens(
         self,
         chunked_req: Req,
         waiting_queue: List[Req],
@@ -507,11 +537,13 @@ class SchedulePlanner:
         page_size: int,
         *,
         processed_tokens: int,
-    ) -> Optional[int]:
-        """Cap the active prefill chunk to reserve tokens for waiting requests
-        that rank ahead of it under shortest-prefill-first or UniBoost."""
+    ) -> int:
+        """The most tokens the chunked request may take this pass out of
+        ``budget``; 0 skips it."""
+        if self._forced_skip.skips():
+            return 0
         if not self.ranker.ranks_by_prefill_work or budget < 2 * page_size:
-            return None
+            return budget
         remaining = len(chunked_req.full_untruncated_fill_ids) - chunked_req.prefix_len
         chunked_rank = self.ranker.prefill_rank(
             chunked_req, remaining, processed_tokens
@@ -532,6 +564,6 @@ class SchedulePlanner:
                 break
             reserved += charge
         if not reserved:
-            return None
+            return budget
         # Page alignment keeps continuation boundaries allocator-compatible.
         return (budget - reserved) // page_size * page_size
