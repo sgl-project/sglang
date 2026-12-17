@@ -3,6 +3,7 @@ import unittest
 from types import SimpleNamespace
 
 from sglang.srt.utils import kill_process_tree
+from sglang.test.ascend.npu_eval_accuracy_kit import _is_pr_pipeline, run_npu_pr_smoke
 from sglang.test.ascend.test_ascend_utils import (
     FR_SPEC_TOKEN_MAP_PATH,
     LLAMA_3_8B_EAGLE_WEIGHTS_PATH,
@@ -19,8 +20,7 @@ from sglang.test.test_utils import (
     popen_launch_server,
 )
 
-register_npu_ci(est_time=300, suite="stage-b-test-4-npu-a3", nightly=False)
-register_npu_ci(est_time=300, suite="nightly-4-npu-a3", nightly=True)
+register_npu_ci(est_time=300, suite="full-test-4-npu-a3", nightly=True)
 
 
 class TestNpuSpeculativeTokenMap(CustomTestCase):
@@ -58,7 +58,8 @@ class TestNpuSpeculativeTokenMap(CustomTestCase):
             "4",
             "--mem-fraction-static",
             "0.7",
-            "--disable-cuda-graph",
+            "--disable-decode-cuda-graph",
+            "--disable-prefill-cuda-graph",
             "--dtype",
             "bfloat16",
         ]
@@ -66,7 +67,6 @@ class TestNpuSpeculativeTokenMap(CustomTestCase):
         env.update(
             {
                 "SGLANG_ENABLE_OVERLAP_PLAN_STREAM": "1",
-                "SGLANG_ENABLE_SPEC_V2": "1",
             }
         )
         process = popen_launch_server(
@@ -77,24 +77,26 @@ class TestNpuSpeculativeTokenMap(CustomTestCase):
             env=env,
         )
         try:
-            eval_args = SimpleNamespace(
-                base_url=DEFAULT_URL_FOR_TEST,
-                eval_name="gsm8k",
-                api="completion",
-                num_examples=1319,
-                num_threads=128,
-                max_tokens=512,
-                num_shots=5,
-                temperature=0.0,
-            )
-            metrics = run_eval(eval_args)
-            self.assertGreaterEqual(metrics["score"], 0.83)
+            if _is_pr_pipeline:
+                run_npu_pr_smoke(DEFAULT_URL_FOR_TEST)
+            else:
+                eval_args = SimpleNamespace(
+                    base_url=DEFAULT_URL_FOR_TEST,
+                    eval_name="gsm8k",
+                    api="completion",
+                    num_examples=1319,
+                    num_threads=128,
+                    max_tokens=512,
+                    num_shots=5,
+                    temperature=0.0,
+                )
+                metrics = run_eval(eval_args)
+                self.assertGreaterEqual(metrics["score"], 0.83)
         finally:
             kill_process_tree(process.pid)
 
     def test_eagle_with_valid_token_map_gsm8k(self):
         """EAGLE (EAGLE-2) with valid token map; GSM8K accuracy should meet threshold."""
-
         args = [
             "--trust-remote-code",
             "--attention-backend",
@@ -116,7 +118,8 @@ class TestNpuSpeculativeTokenMap(CustomTestCase):
             "4",
             "--mem-fraction-static",
             "0.7",
-            "--disable-cuda-graph",
+            "--disable-decode-cuda-graph",
+            "--disable-prefill-cuda-graph",
             "--dtype",
             "float16",
         ]
@@ -124,7 +127,6 @@ class TestNpuSpeculativeTokenMap(CustomTestCase):
         env.update(
             {
                 "SGLANG_ENABLE_OVERLAP_PLAN_STREAM": "1",
-                "SGLANG_ENABLE_SPEC_V2": "1",
             }
         )
         process = popen_launch_server(
@@ -135,20 +137,23 @@ class TestNpuSpeculativeTokenMap(CustomTestCase):
             env=env,
         )
         try:
-            eval_args = SimpleNamespace(
-                base_url=DEFAULT_URL_FOR_TEST,
-                eval_name="gsm8k",
-                api="completion",
-                num_examples=1319,
-                num_threads=128,
-                max_tokens=512,
-                num_shots=5,
-                temperature=0.0,
-            )
-            metrics = run_eval(eval_args)
-            self.assertGreaterEqual(
-                metrics["score"], 0.75
-            )  # adjust threshold as needed
+            if _is_pr_pipeline:
+                run_npu_pr_smoke(DEFAULT_URL_FOR_TEST)
+            else:
+                eval_args = SimpleNamespace(
+                    base_url=DEFAULT_URL_FOR_TEST,
+                    eval_name="gsm8k",
+                    api="completion",
+                    num_examples=1319,
+                    num_threads=128,
+                    max_tokens=512,
+                    num_shots=5,
+                    temperature=0.0,
+                )
+                metrics = run_eval(eval_args)
+                self.assertGreaterEqual(
+                    metrics["score"], 0.75
+                )  # adjust threshold as needed
         finally:
             kill_process_tree(process.pid)
 

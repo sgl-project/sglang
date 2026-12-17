@@ -1,35 +1,31 @@
 from __future__ import annotations
 
+import functools
 import logging
-from copy import deepcopy
-from typing import TYPE_CHECKING, Optional
+from typing import TYPE_CHECKING, Optional, Protocol
 
 import msgspec
 import torch
 
+from sglang.srt.arg_groups.choices import (
+    DFLASH_MLA_ONLY_DRAFT_BACKENDS,
+    DRAFT_ATTENTION_BACKEND_CHOICES,
+)
+from sglang.srt.configs.load_config import _DEFAULT_LOAD_GROUP, LoadGroup
 from sglang.srt.layers.logits_processor import LogitsProcessorOutput
 from sglang.srt.managers.tp_worker import TpModelWorker
-from sglang.srt.model_executor.forward_batch_info import CaptureHiddenMode
-from sglang.srt.runtime_context import get_context, get_schedule, get_spec
+from sglang.srt.model_executor.forward_mode import CaptureHiddenMode
+from sglang.srt.runtime_context import attention_backends, get_platform, get_spec
 from sglang.srt.server_args import ServerArgs
 from sglang.srt.speculative.dflash_info import DFlashVerifyInput
 from sglang.srt.speculative.dflash_info_v2 import DFlashDraftInputV2
 
 if TYPE_CHECKING:
     from sglang.srt.configs.model_config import ModelConfig
-    from sglang.srt.distributed.parallel_state_wrapper import ParallelState
     from sglang.srt.model_executor.model_runner import ModelRunner
+    from sglang.srt.sampling.sampling_batch_info import SamplingBatchInfo
 
 logger = logging.getLogger(__name__)
-
-_SUPPORTED_DRAFT_BACKENDS = (
-    "flashinfer",
-    "fa3",
-    "fa4",
-    "triton",
-    "trtllm_mha",
-    "ascend",
-)
 
 
 class DraftWorkerBundle(msgspec.Struct, frozen=True):
@@ -39,131 +35,101 @@ class DraftWorkerBundle(msgspec.Struct, frozen=True):
     resolved_attention_backend: str
 
 
-def _resolve_draft_attention_backend_fallback(
-    *, draft_server_args: ServerArgs, algo_label: str
-) -> str:
-    draft_backend = draft_server_args.speculative_draft_attention_backend
+def resolve_draft_worker_attention_backend(*, algo_label: Optional[str] = None) -> str:
+    """The attention backend `build_draft_tp_worker` gives a draft worker when
+    the caller names none, from the published leaves.
+
+    `spec.speculative_draft_attention_backend` when the operator named one,
+    otherwise the process's prefill backend. Both are resolution's answers, so
+    they come from the bags. A backend the draft worker does not support falls
+    back to the platform default, with a warning when ``algo_label`` names the
+    caller.
+    """
+    # FlashInfer is CUDA-only; fall back to triton on XPU and ROCm.
+    platform_fallback = (
+        "triton" if (get_platform().is_xpu or torch.version.hip) else "flashinfer"
+    )
+    draft_backend = get_spec().speculative_draft_attention_backend
     if draft_backend is None:
-        draft_backend, _ = draft_server_args.get_attention_backends()
+        draft_backend, _ = attention_backends()
     if draft_backend is None:
-        return "triton" if torch.version.hip else "flashinfer"
-    if draft_backend not in _SUPPORTED_DRAFT_BACKENDS:
-        fallback = "triton" if torch.version.hip else "flashinfer"
-        logger.warning(
-            "%s draft worker only supports attention_backend in %s for now, "
-            "but got %r. Falling back to '%s'.",
-            algo_label,
-            _SUPPORTED_DRAFT_BACKENDS,
-            draft_backend,
-            fallback,
-        )
+        return platform_fallback
+    if algo_label == "DFLASH" and draft_backend in DFLASH_MLA_ONLY_DRAFT_BACKENDS:
+        return draft_backend
+    if draft_backend not in DRAFT_ATTENTION_BACKEND_CHOICES:
+        fallback = platform_fallback
+        if algo_label is not None:
+            logger.warning(
+                "%s draft worker only supports attention_backend in %s for now, "
+                "but got %r. Falling back to '%s'.",
+                algo_label,
+                DRAFT_ATTENTION_BACKEND_CHOICES,
+                draft_backend,
+                fallback,
+            )
         return fallback
     return draft_backend
-
-
-def _draft_load_format_fields() -> dict:
-    draft_load_format = get_spec().speculative_draft_load_format
-    if draft_load_format is None:
-        return {}
-    return dict(load_format=draft_load_format)
-
-
-def draft_server_args_overrides(target_model_config, draft_backend) -> dict:
-    """Pre-publish field adjustments for a draft ``ServerArgs`` copy.
-
-    Downstream draft-worker logic keys on ``speculative_draft_attention_backend``
-    (backend selection in ``_get_attention_backend``, the fa4-draft KV dtype
-    override in ``configure_kv_cache_dtype``); ``context_length`` keeps the
-    draft aligned with the target; ``disable_chunked_prefix_cache`` is the
-    target's resolved gate (bag-only, absent from the pristine copy).
-    """
-    return dict(
-        skip_tokenizer_init=True,
-        speculative_draft_attention_backend=draft_backend,
-        prefill_attention_backend=None,
-        decode_attention_backend=None,
-        attention_backend=draft_backend,
-        context_length=target_model_config.context_len,
-        disable_chunked_prefix_cache=get_schedule().disable_chunked_prefix_cache,
-        **_draft_load_format_fields(),
-    )
-
-
-def draft_server_args_copy(server_args: ServerArgs, target_model_config) -> ServerArgs:
-    """A draft-only ``ServerArgs`` for the workers that build their own draft.
-
-    Starts from the config the process resolved, not from the pristine seed:
-    the copy is published while the draft builds, and load-time overrides made
-    before this point (the chunked-prefix gate, the SM100 GDN prefill default)
-    are part of what the draft's layers must see. On top of that,
-    ``context_length`` follows the target (the draft reads target KV) and
-    ``load_format`` follows ``--speculative-draft-load-format``. The target's
-    own instance is untouched.
-    """
-    draft_load_format = get_spec().speculative_draft_load_format
-    if draft_load_format is not None:
-        logger.info(f"Using draft model load_format: '{draft_load_format}'")
-
-    resolved = {}
-    for _source, fields in get_context().overrides_log():
-        resolved.update(fields)
-
-    draft_server_args = deepcopy(server_args)
-    draft_server_args.override(
-        "draft_worker.copy",
-        **{
-            **resolved,
-            "context_length": target_model_config.context_len,
-            **_draft_load_format_fields(),
-        },
-    )
-    return draft_server_args
 
 
 def build_draft_tp_worker(
     *,
     server_args: ServerArgs,
     gpu_id: int,
-    ps: ParallelState,
     nccl_port: int,
     target_model_config: ModelConfig,
     algo_label: str,
     attention_backend_override: Optional[str] = None,
+    draft_worker_cls: type[TpModelWorker] = TpModelWorker,
+    random_seed: Optional[int] = None,
+    load_group: LoadGroup = _DEFAULT_LOAD_GROUP,
 ) -> DraftWorkerBundle:
-    draft_server_args = deepcopy(server_args)
     # An override names a draft-specific backend the caller has already
     # validated (e.g. a self-drafting architecture); it skips the generic
     # supported-backend fallback below.
     draft_backend = attention_backend_override or (
-        _resolve_draft_attention_backend_fallback(
-            draft_server_args=draft_server_args, algo_label=algo_label
-        )
+        resolve_draft_worker_attention_backend(algo_label=algo_label)
     )
-    # Post-resolution ServerArgs rejects bare assignment; route the draft-copy
-    # adjustments through the audited mutation point.
-    draft_server_args.override(
-        "draft_worker.build",
-        **draft_server_args_overrides(target_model_config, draft_backend),
-    )
+    from sglang.srt.configs.model_execution import draft_model_scope
 
-    # The draft's layers must resolve config from the draft's own bags.
-    with get_context().preserve_config():
-        get_context().set_server_args(draft_server_args)
-        draft_worker = TpModelWorker(
-            server_args=draft_server_args,
+    # These workers' drafts keep the target's MoE runner and all-to-all
+    # backend, which their forwards run with too.
+    with draft_model_scope():
+        draft_worker = draft_worker_cls(
+            server_args=server_args,
             gpu_id=gpu_id,
-            ps=ps,
             nccl_port=nccl_port,
             is_draft_worker=True,
+            random_seed=random_seed,
+            load_group=load_group,
+            # The draft runs at absolute target positions.
+            context_length=target_model_config.context_len,
+            draft_attention_backend=draft_backend,
         )
 
     draft_model_runner = draft_worker.model_runner
     draft_worker.draft_runner = draft_model_runner
+
+    # DFlash drafts have no vocab; borrow the target's.
+    if draft_model_runner.model_config.vocab_size is None:
+        draft_model_runner.model_config.vocab_size = target_model_config.vocab_size
     return DraftWorkerBundle(
         draft_worker=draft_worker,
         draft_model_runner=draft_model_runner,
         draft_model=draft_model_runner.model,
         resolved_attention_backend=draft_backend,
+    )
+
+
+@functools.lru_cache(maxsize=64)
+def _zero_width_relay_fields(
+    bs: int, device: torch.device
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    # Zero-width (no elements): nothing can be written into them, so one set per
+    # (bs, device) serves every step's draft input.
+    return (
+        torch.empty((bs, 0), device=device, dtype=torch.float32),
+        torch.empty((bs, 0), device=device, dtype=torch.int64),
+        torch.empty((bs, 0), device=device, dtype=torch.float16),
     )
 
 
@@ -173,13 +139,15 @@ def make_draft_input_v2(
     new_seq_lens: torch.Tensor,
 ) -> DFlashDraftInputV2:
     bs = int(new_seq_lens.numel())
-    device = bonus_tokens.device
+    topk_p, topk_index, hidden_states = _zero_width_relay_fields(
+        bs, bonus_tokens.device
+    )
     return DFlashDraftInputV2(
-        topk_p=torch.empty((bs, 0), device=device, dtype=torch.float32),
-        topk_index=torch.empty((bs, 0), device=device, dtype=torch.int64),
+        topk_p=topk_p,
+        topk_index=topk_index,
         bonus_tokens=bonus_tokens.to(dtype=torch.int64),
         new_seq_lens=new_seq_lens.to(dtype=torch.int64),
-        hidden_states=torch.empty((bs, 0), device=device, dtype=torch.float16),
+        hidden_states=hidden_states,
     )
 
 
@@ -197,7 +165,24 @@ def make_draft_block_spec_info(
     )
 
 
-def make_draft_sampler_capture_hook(draft_sampler):
+class DraftSampler(Protocol):
+    """A draft sampler run as the draft cuda graph's tail."""
+
+    def prepare_step(self, *, bs: int, sampling_info: SamplingBatchInfo) -> None:
+        """Called before each draft forward, graph or eager: sets what the replay
+        reads from outside the batch's slots."""
+
+    def __call__(
+        self,
+        hidden_states: torch.Tensor,
+        input_ids: torch.Tensor,
+        req_pool_indices: torch.Tensor,
+    ) -> None:
+        """The graph's tail. At capture, ``req_pool_indices`` is the graph's
+        buffer, which each replay fills."""
+
+
+def make_draft_sampler_capture_hook(draft_sampler: DraftSampler):
 
     def capture_hook(runner, out, forward_batch, num_tokens):
         del runner, num_tokens
@@ -206,7 +191,9 @@ def make_draft_sampler_capture_hook(draft_sampler):
                 "draft sampler set but the draft forward has no "
                 "hidden_states to capture into the graph."
             )
-        draft_sampler(out.hidden_states, forward_batch.input_ids)
+        draft_sampler(
+            out.hidden_states, forward_batch.input_ids, forward_batch.req_pool_indices
+        )
 
     return capture_hook
 

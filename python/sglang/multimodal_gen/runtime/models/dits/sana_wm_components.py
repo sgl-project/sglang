@@ -13,10 +13,31 @@ import torch.nn as nn
 import torch.nn.functional as F
 from diffusers.models.embeddings import get_1d_rotary_pos_embed
 
+from sglang.kernels.ops import diffusion as diffusion_ops
+from sglang.kernels.ops.diffusion import BitExactFusionGate, tensors_equal
 from sglang.multimodal_gen.runtime.layers.attention import LocalAttention
 from sglang.multimodal_gen.runtime.utils.logging_utils import init_logger
+from sglang.srt.model_executor.runner_backend_utils.breakable_cuda_graph import (
+    is_in_breakable_cuda_graph,
+)
 
 logger = init_logger(__name__)
+
+_SANA_WM_CONV_POST = BitExactFusionGate(
+    "SANA-WM conv post-processing", per_signature=True
+)
+
+_SANA_WM_RMS_WEIGHT = BitExactFusionGate(
+    "SANA-WM FP32 RMSNorm weight", per_signature=True
+)
+
+_SANA_WM_GDN_REVERSE = BitExactFusionGate(
+    "SANA-WM reverse GDN scan", per_signature=True
+)
+
+_SANA_WM_TEMPORAL_K = BitExactFusionGate(
+    "SANA-WM dense temporal K filter", per_signature=True
+)
 
 _SANA_WM_TRITON_GDN_DISABLED_REASON: Optional[str] = None
 _SANA_WM_TRITON_GDN_FALLBACK_LOGGED = False
@@ -104,10 +125,33 @@ class _RMSNorm(nn.Module):
     def forward(self, x: torch.Tensor) -> torch.Tensor:
         # Upstream Sana RMSNorm does both normalization and weight multiply in
         # fp32 before casting back to the input dtype.
-        x_in = x
         x32 = x.float()
-        rms = x32.pow(2).mean(dim=-1, keepdim=True).add(self.eps).rsqrt()
-        return (x32 * rms * self.weight.to(dtype=x32.dtype)).type_as(x_in)
+        rstd = x32.pow(2).mean(dim=-1, keepdim=True).add(self.eps).rsqrt()
+
+        def reference():
+            return (x32 * rstd * self.weight.float()).to(x.dtype)
+
+        if (
+            x.dtype == torch.bfloat16
+            and x.is_cuda
+            and torch.version.hip is None
+            and x.ndim == 3
+            and x.shape[-1] == 2240
+            and x.numel() > 0
+            and x32.is_contiguous()
+            and self.weight.is_contiguous()
+            and self.weight.dtype in (torch.bfloat16, torch.float32)
+            and self.weight.device == x.device
+            and not torch.is_grad_enabled()
+            and not torch.compiler.is_compiling()
+        ):
+            return _SANA_WM_RMS_WEIGHT.run(
+                lambda: diffusion_ops.apply_rms_weight_bf16(x32, rstd, self.weight),
+                reference,
+                sig=(x.device, x.shape, x.stride(), self.weight.dtype, self.eps),
+                logger=logger,
+            )
+        return reference()
 
 
 class _ShortConvolution(nn.Module):
@@ -708,11 +752,10 @@ def process_camera_conditions_ucpe(
     raymats[..., :3, :3] = R_w_to_ray
     raymats[..., :3, 3] = t_w_to_ray
     raymats[..., 3, 3] = 1.0
+    # torch.where, not `if invalid.any(): raymats[invalid] = eye`: both sync the host
     invalid = torch.isnan(d_world).any(dim=-1)
-    if bool(invalid.any()):
-        eye = torch.eye(4, device=device, dtype=dtype)
-        raymats[invalid] = eye
-    return raymats
+    eye = torch.eye(4, device=device, dtype=dtype)
+    return torch.where(invalid[..., None, None], eye, raymats)
 
 
 def compute_chunk_plucker(
@@ -768,21 +811,15 @@ def compute_chunk_plucker(
     moment = torch.cross(o_exp, d_world, dim=-1)
     plucker = torch.cat([d_world, moment], dim=-1)  # (B, F_orig, H, W, 6)
 
-    time_indices = torch.arange(
-        0, F_orig, vae_temporal_stride, device=device, dtype=torch.long
-    )
-    if time_indices.numel() < T:
-        pad = T - int(time_indices.numel())
-        last = (
-            time_indices[-1:]
-            if time_indices.numel()
-            else torch.zeros(1, device=device, dtype=torch.long)
-        )
-        time_indices = torch.cat([time_indices, last.repeat(pad)], dim=0)
+    # host indices: only Python slicing reads them, a device copy needs a sync
+    time_indices = list(range(0, F_orig, vae_temporal_stride))
+    if len(time_indices) < T:
+        last = time_indices[-1] if time_indices else 0
+        time_indices += [last] * (T - len(time_indices))
     time_indices = time_indices[:T]
 
     chunks = []
-    for time_index in time_indices.tolist():
+    for time_index in time_indices:
         start = max(0, int(time_index) - vae_temporal_stride + 1)
         end = min(start + vae_temporal_stride, F_orig)
         chunk = plucker[:, start:end]
@@ -968,6 +1005,9 @@ class TimestepEmbedder(nn.Module):
 # ---------------------------------------------------------------------------
 
 _INT32_SAFE_CONV_ELEMENTS = 1 << 30
+_SANA_WM_SPATIAL_GLU = BitExactFusionGate(
+    "SANA-WM NCHW depthwise GLU", per_signature=True
+)
 
 
 class _ConvLayer(nn.Module):
@@ -1032,11 +1072,123 @@ class GLUMBConvTemp(nn.Module):
         )
         nn.init.zeros_(self.t_conv.weight)
 
-    def _apply_spatial(self, x: torch.Tensor) -> torch.Tensor:
+    def _spatial_glu_reference(self, x: torch.Tensor) -> torch.Tensor:
         x = self.inverted_conv(x)
         x = self.depth_conv(x)
         a, g = x.chunk(2, dim=1)
-        return self.point_conv(a * self.glu_act(g))
+        return a * self.glu_act(g)
+
+    def _depthwise_glu(self, hidden: torch.Tensor, sig: tuple) -> torch.Tensor:
+        """Preserve Conv2d hooks and overrides when bypassing its forward would change behavior."""
+        layer = self.depth_conv
+
+        def reference():
+            return diffusion_ops.fused_bias_glu(layer(hidden), None)
+
+        if (
+            _SANA_WM_SPATIAL_GLU.disabled
+            or not 2**24 <= hidden.numel() < 2**31
+            or type(layer) is not _ConvLayer
+            or type(layer.conv) is not nn.Conv2d
+            or layer.act is not None
+            or torch.version.hip is not None
+            or torch.cuda.get_device_capability(hidden.device) != (10, 0)
+        ):
+            return reference()
+        conv = layer.conv
+        if (
+            conv.groups != hidden.shape[1]
+            or conv.kernel_size != (3, 3)
+            or conv.stride != (1, 1)
+            or conv.padding != (1, 1)
+            or conv.dilation != (1, 1)
+            or conv.padding_mode != "zeros"
+            or conv.bias is None
+            or conv.weight.shape != (hidden.shape[1], 1, 3, 3)
+            or conv.bias.shape != (hidden.shape[1],)
+            or not hidden.is_contiguous()
+            or conv.bias.device != hidden.device
+            or conv.weight.device != hidden.device
+            or not (conv.weight.dtype == conv.bias.dtype == hidden.dtype)
+            or not conv.bias.is_contiguous()
+            or not conv.weight.is_contiguous()
+            or "_conv_forward" in conv.__dict__
+            or nn.modules.module._global_forward_hooks
+            or nn.modules.module._global_forward_pre_hooks
+            or any(
+                m._forward_hooks
+                or m._forward_pre_hooks
+                or m._compiled_call_impl is not None
+                or "forward" in m.__dict__
+                for m in (layer, conv)
+            )
+        ):
+            return reference()
+        return _SANA_WM_SPATIAL_GLU.run(
+            lambda: diffusion_ops.sana_wm_spatial_glu(hidden, conv.weight, conv.bias),
+            reference,
+            sig=(
+                sig,
+                hidden.shape,
+                hidden.stride(),
+                torch.are_deterministic_algorithms_enabled(),
+            ),
+            logger=logger,
+        )
+
+    def _spatial_glu(self, x: torch.Tensor) -> torch.Tensor:
+        if (
+            not _SANA_WM_CONV_POST.disabled
+            and x.is_cuda
+            and x.dtype is torch.bfloat16
+            and x.is_contiguous()
+            and x.numel() > 0
+            and not torch.is_grad_enabled()
+            and not torch.compiler.is_compiling()
+        ):
+            conv = self.inverted_conv.conv
+            sig = (
+                x.shape,
+                x.stride(),
+                x.device,
+                x.dtype,
+                conv.weight.shape,
+                conv.weight.stride(),
+                self.depth_conv.conv.weight.stride(),
+                torch.backends.cudnn.enabled,
+                torch.backends.cudnn.benchmark,
+                torch.backends.cudnn.deterministic,
+                torch.backends.cudnn.allow_tf32,
+            )
+            verified = _SANA_WM_CONV_POST.is_verified(sig)
+            if verified or not torch.cuda.is_current_stream_capturing():
+                try:
+                    raw = F.conv2d(
+                        x,
+                        conv.weight,
+                        None,
+                        conv.stride,
+                        conv.padding,
+                        conv.dilation,
+                        conv.groups,
+                    )
+                    hidden = diffusion_ops.fused_bias_silu(raw, conv.bias)
+                    out = self._depthwise_glu(hidden, sig)
+                except Exception as exc:
+                    _SANA_WM_CONV_POST.on_exception(exc, logger=logger)
+                else:
+                    if verified:
+                        return out
+                    return _SANA_WM_CONV_POST.accept_or_fallback(
+                        out,
+                        self._spatial_glu_reference(x),
+                        sig=sig,
+                        logger=logger,
+                    )
+        return self._spatial_glu_reference(x)
+
+    def _apply_spatial(self, x: torch.Tensor) -> torch.Tensor:
+        return self.point_conv(self._spatial_glu(x))
 
     def _apply_spatial_autochunked(self, x: torch.Tensor) -> torch.Tensor:
         """Avoid oversized Conv2d calls on long videos while keeping short path fused."""
@@ -1698,40 +1850,7 @@ def _single_path_delta_scan_bidirectional(
 # ---------------------------------------------------------------------------
 
 
-def _gdn_scan_cached(
-    q: torch.Tensor,
-    k: torch.Tensor,
-    v: torch.Tensor,
-    q_rot: torch.Tensor,
-    k_rot: torch.Tensor,
-    beta: torch.Tensor,
-    decay: torch.Tensor,
-    *,
-    init_state_kv: Optional[torch.Tensor] = None,
-    init_state_z: Optional[torch.Tensor] = None,
-    eps: float = 1e-6,
-) -> tuple[torch.Tensor, tuple[torch.Tensor, torch.Tensor]]:
-    """Chunk-causal main-branch GDN scan for streaming `forward_long`.
-
-    The forward pass seeds/returns ``(state_kv, state_z)`` so chunks stay
-    continuous; the backward pass is intra-chunk and stateless. Returns
-    ``(out, (state_kv, state_z))``.
-    """
-    (num_fwd, den_fwd), (state_kv, state_z) = _gdn_scan_forward_stateful(
-        q,
-        k,
-        v,
-        q_rot,
-        k_rot,
-        beta,
-        decay,
-        init_state_kv=init_state_kv,
-        init_state_z=init_state_z,
-        eps=eps,
-        return_components=True,
-        return_state=True,
-    )
-
+def _gdn_scan_backward_reference(q, k, v, q_rot, k_rot, beta, decay, eps):
     B, H, D, N = q.shape
     T = beta.shape[2]
     S = N // T
@@ -1767,6 +1886,167 @@ def _gdn_scan_cached(
 
     num_bwd = flip_back(num_bwd_flipped, D)
     den_bwd = flip_back(den_bwd_flipped, 1)
+    return num_bwd, den_bwd
+
+
+def _single_path_delta_scan_backward_reference(q_rot, k_rot, v, beta, decay):
+    B, H, D, N = q_rot.shape
+    T = beta.shape[2]
+    S = N // T
+
+    def to_time(x):
+        return x.view(B, H, D, T, S).permute(0, 1, 3, 2, 4)
+
+    def from_time(x):
+        return x.permute(0, 1, 3, 2, 4).reshape(B, H, D, N)
+
+    q_rot_bwd = from_time(torch.flip(to_time(q_rot), dims=[2]))
+    k_rot_bwd = from_time(_flip_and_shift(to_time(k_rot), dim=2, shift_val=0.0))
+    v_bwd = from_time(_flip_and_shift(to_time(v), dim=2, shift_val=0.0))
+    beta_bwd = _flip_and_shift(beta, dim=2, shift_val=0.0)
+    decay_bwd = _flip_and_shift(decay, dim=2, shift_val=1.0)
+
+    out_bwd_flipped = _single_path_delta_scan_forward(
+        q_rot_bwd,
+        k_rot_bwd,
+        v_bwd,
+        beta_bwd,
+        decay_bwd,
+    )
+    out_bwd = torch.flip(out_bwd_flipped.view(B, H, D, T, S), dims=[3]).reshape(
+        B, H, D, N
+    )
+    return out_bwd
+
+
+def _sana_wm_reverse_scan_impl(q_rot, k_rot, v, beta, decay, q=None, k=None):
+    """Traverse the exclusive backward recurrence without flipped full videos.
+
+    The old flip/shift cat followed by reshape materializes contiguous K/V.
+    Keep that layout so cuBLAS sees the same leading dimensions. Queries can
+    be selected directly from their original layout. The synthetic first
+    update has zero K/V/beta and unit decay, leaving the zero state unchanged.
+    Its query matmuls are retained, including their nonfinite-input behavior.
+    """
+    B, H, D, N = q_rot.shape
+    T = beta.shape[2]
+    S = N // T
+    k_rot = k_rot.contiguous().view(B, H, D, T, S)
+    v = v.contiguous().view(B, H, D, T, S)
+    q_rot = q_rot.view(B, H, D, T, S)
+    main_branch = q is not None
+    if main_branch:
+        q = q.view(B, H, D, T, S)
+        k = k.contiguous().view(B, H, D, T, S)
+    beta = beta.unsqueeze(3) if beta.ndim == 4 else beta.view(B, H, T, 1, 1)
+    decay = decay.view(B, H, T, 1, 1)
+    state_kv = torch.zeros(B, H, D, D, device=q_rot.device, dtype=q_rot.dtype)
+    state_z = (
+        torch.zeros(B, H, D, 1, device=q_rot.device, dtype=q_rot.dtype)
+        if main_branch
+        else None
+    )
+    nums, dens = [None] * T, [None] * T
+    for i in range(T - 1, -1, -1):
+        if i + 1 < T:
+            j = i + 1
+            kt, vt = k_rot[:, :, :, j], v[:, :, :, j]
+            bt, gt = beta[:, :, j], decay[:, :, j]
+            state_kv = state_kv * gt
+            if main_branch:
+                state_z = state_z * gt
+            delta_v = (vt - torch.matmul(state_kv, kt)) * bt
+            state_kv = state_kv + torch.matmul(delta_v, kt.transpose(-1, -2))
+            if main_branch:
+                key = k[:, :, :, j]
+                delta_z = (1.0 - torch.matmul(state_z.transpose(-1, -2), key)) * bt
+                state_z = state_z + torch.matmul(key, delta_z.transpose(-1, -2))
+        nums[i] = torch.matmul(state_kv, q_rot[:, :, :, i])
+        if main_branch:
+            dens[i] = torch.matmul(state_z.transpose(-1, -2), q[:, :, :, i])
+    num = torch.stack(nums, dim=2).permute(0, 1, 3, 2, 4).reshape(B, H, D, N)
+    if not main_branch:
+        return num
+    den = torch.stack(dens, dim=2).permute(0, 1, 3, 2, 4).reshape(B, H, 1, N)
+    return num, den
+
+
+def _sana_wm_reverse_scan(q_rot, k_rot, v, beta, decay, *, reference, q=None, k=None):
+    inputs = (q_rot, k_rot, v, beta, decay) + (() if q is None else (q, k))
+    if (
+        not _SANA_WM_GDN_REVERSE.disabled
+        and not torch.is_grad_enabled()
+        and not torch.compiler.is_compiling()
+        and all(
+            x.is_cuda and x.dtype is torch.float32 and x.numel() > 0 for x in inputs
+        )
+    ):
+        sig = (
+            q is not None,
+            tuple((x.shape, x.stride(), x.device, x.dtype) for x in inputs),
+            torch.get_float32_matmul_precision(),
+        )
+        verified = _SANA_WM_GDN_REVERSE.is_verified(sig)
+        if verified or not torch.cuda.is_current_stream_capturing():
+            try:
+                out = _sana_wm_reverse_scan_impl(q_rot, k_rot, v, beta, decay, q, k)
+            except Exception as exc:
+                _SANA_WM_GDN_REVERSE.on_exception(exc, logger=logger)
+            else:
+                if verified:
+                    return out
+                return _SANA_WM_GDN_REVERSE.accept_or_fallback(
+                    out, reference(), sig=sig, equal=tensors_equal, logger=logger
+                )
+    return reference()
+
+
+def _gdn_scan_cached(
+    q: torch.Tensor,
+    k: torch.Tensor,
+    v: torch.Tensor,
+    q_rot: torch.Tensor,
+    k_rot: torch.Tensor,
+    beta: torch.Tensor,
+    decay: torch.Tensor,
+    *,
+    init_state_kv: Optional[torch.Tensor] = None,
+    init_state_z: Optional[torch.Tensor] = None,
+    eps: float = 1e-6,
+) -> tuple[torch.Tensor, tuple[torch.Tensor, torch.Tensor]]:
+    """Chunk-causal main-branch GDN scan for streaming `forward_long`.
+
+    The forward pass seeds/returns ``(state_kv, state_z)`` so chunks stay
+    continuous; the backward pass is intra-chunk and stateless. Returns
+    ``(out, (state_kv, state_z))``.
+    """
+    (num_fwd, den_fwd), (state_kv, state_z) = _gdn_scan_forward_stateful(
+        q,
+        k,
+        v,
+        q_rot,
+        k_rot,
+        beta,
+        decay,
+        init_state_kv=init_state_kv,
+        init_state_z=init_state_z,
+        eps=eps,
+        return_components=True,
+        return_state=True,
+    )
+
+    num_bwd, den_bwd = _sana_wm_reverse_scan(
+        q_rot,
+        k_rot,
+        v,
+        beta,
+        decay,
+        q=q,
+        k=k,
+        reference=lambda: _gdn_scan_backward_reference(
+            q, k, v, q_rot, k_rot, beta, decay, eps
+        ),
+    )
     out = (num_fwd + num_bwd) / (den_fwd + den_bwd + eps)
     return out, (state_kv, state_z)
 
@@ -1795,31 +2075,15 @@ def _single_path_delta_scan_cached(
         return_state=True,
     )
 
-    B, H, D, N = q_rot.shape
-    T = beta.shape[2]
-    S = N // T
-
-    def to_time(x):
-        return x.view(B, H, D, T, S).permute(0, 1, 3, 2, 4)
-
-    def from_time(x):
-        return x.permute(0, 1, 3, 2, 4).reshape(B, H, D, N)
-
-    q_rot_bwd = from_time(torch.flip(to_time(q_rot), dims=[2]))
-    k_rot_bwd = from_time(_flip_and_shift(to_time(k_rot), dim=2, shift_val=0.0))
-    v_bwd = from_time(_flip_and_shift(to_time(v), dim=2, shift_val=0.0))
-    beta_bwd = _flip_and_shift(beta, dim=2, shift_val=0.0)
-    decay_bwd = _flip_and_shift(decay, dim=2, shift_val=1.0)
-
-    out_bwd_flipped = _single_path_delta_scan_forward(
-        q_rot_bwd,
-        k_rot_bwd,
-        v_bwd,
-        beta_bwd,
-        decay_bwd,
-    )
-    out_bwd = torch.flip(out_bwd_flipped.view(B, H, D, T, S), dims=[3]).reshape(
-        B, H, D, N
+    out_bwd = _sana_wm_reverse_scan(
+        q_rot,
+        k_rot,
+        v,
+        beta,
+        decay,
+        reference=lambda: _single_path_delta_scan_backward_reference(
+            q_rot, k_rot, v, beta, decay
+        ),
     )
     return out_fwd + out_bwd, state_kv
 
@@ -1871,9 +2135,9 @@ class BidirectionalGDNUCPESinglePathLiteLA(nn.Module):
     ) -> None:
         super().__init__()
         out_dim = heads * head_dim
-        assert (
-            out_dim == in_dim
-        ), f"in_dim ({in_dim}) must equal heads*head_dim ({out_dim})"
+        assert out_dim == in_dim, (
+            f"in_dim ({in_dim}) must equal heads*head_dim ({out_dim})"
+        )
         self.in_dim = in_dim
         self.out_dim = out_dim
         self.heads = heads
@@ -1966,6 +2230,7 @@ class BidirectionalGDNUCPESinglePathLiteLA(nn.Module):
             self.softmax_attn = LocalAttention(
                 num_heads=heads,
                 head_size=head_dim,
+                capture_dense_attention=True,
             )
         self._triton_rope_tables_cache: Optional[
             Tuple[Tuple, Tuple[torch.Tensor, torch.Tensor]]
@@ -1999,6 +2264,48 @@ class BidirectionalGDNUCPESinglePathLiteLA(nn.Module):
         return y.reshape(B, S, T, C).permute(0, 2, 1, 3).reshape(B, N, C)
 
     # ------------------------------------------------------------------ #
+
+    def _dense_temporal_k(
+        self, x: torch.Tensor, conv: _ShortConvolution, HW: Tuple[int, int, int]
+    ) -> torch.Tensor:
+        def reference():
+            return self._temporal_short_conv(x, conv, HW, bidirectional=True)
+
+        if (
+            not x.is_cuda
+            or x.dtype != torch.bfloat16
+            or x.stride(-1) != 1
+            or x.numel() == 0
+            or type(conv) is not _ShortConvolution
+            or conv.kernel_size != 4
+            or conv.weight.dtype != x.dtype
+            or not conv.weight.is_contiguous()
+            or "forward" in vars(conv)
+            or conv._compiled_call_impl is not None
+            or conv._forward_pre_hooks
+            or conv._forward_hooks
+            or nn.modules.module._global_forward_pre_hooks
+            or nn.modules.module._global_forward_hooks
+            or torch.is_grad_enabled()
+            or torch.compiler.is_compiling()
+            or torch.cuda.get_device_capability(x.device)[0] != 10
+        ):
+            return reference()
+        return _SANA_WM_TEMPORAL_K.run(
+            lambda: diffusion_ops.sana_wm_bidirectional_short_conv(x, conv.weight, HW),
+            reference,
+            sig=(
+                x.shape,
+                x.stride(),
+                x.device,
+                tuple(HW),
+                torch.backends.cudnn.enabled,
+                torch.backends.cudnn.deterministic,
+                torch.backends.cudnn.benchmark,
+                torch.backends.cudnn.allow_tf32,
+            ),
+            logger=logger,
+        )
 
     def _get_cam_qkv_params(self) -> Tuple[torch.Tensor, torch.Tensor]:
         weights = (
@@ -2105,6 +2412,11 @@ class BidirectionalGDNUCPESinglePathLiteLA(nn.Module):
         head_dim: int,
         device: torch.device,
     ) -> Tuple[torch.Tensor, torch.Tensor]:
+        # The eager cache only owns the last grid's tables. Record their
+        # construction in the graph so another resolution cannot free them.
+        if is_in_breakable_cuda_graph():
+            return prepare_rope_tables(rotary_emb, N, head_dim, device)
+
         key = (
             "triton_rope_tables",
             N,
@@ -2137,7 +2449,7 @@ class BidirectionalGDNUCPESinglePathLiteLA(nn.Module):
             return None
 
         try:
-            from sglang.kernels.ops.diffusion.triton.sana_wm_gdn import (
+            from sglang.kernels.ops.diffusion import (
                 fused_bigdn_func,
                 fused_qk_inv_rms,
                 prepare_rope_tables,
@@ -2219,9 +2531,7 @@ class BidirectionalGDNUCPESinglePathLiteLA(nn.Module):
         if beta.ndim == 3 and beta.shape != (B, heads, T):
             return f"requires beta shape {(B, heads, T)}, got {tuple(beta.shape)}"
         if beta.ndim == 4 and beta.shape != (B, heads, T, S):
-            return (
-                f"requires beta shape {(B, heads, T, S)}, " f"got {tuple(beta.shape)}"
-            )
+            return f"requires beta shape {(B, heads, T, S)}, got {tuple(beta.shape)}"
         if decay.shape != (B, heads, T):
             return f"requires decay shape {(B, heads, T)}, got {tuple(decay.shape)}"
         if head_dim > 128:
@@ -2252,8 +2562,7 @@ class BidirectionalGDNUCPESinglePathLiteLA(nn.Module):
         if precheck_reason is not None:
             if self.gdn_backend == "triton":
                 raise RuntimeError(
-                    "SANA-WM Triton camera GDN backend unavailable: "
-                    f"{precheck_reason}"
+                    f"SANA-WM Triton camera GDN backend unavailable: {precheck_reason}"
                 )
             return None
 
@@ -2269,9 +2578,7 @@ class BidirectionalGDNUCPESinglePathLiteLA(nn.Module):
             return None
 
         try:
-            from sglang.kernels.ops.diffusion.triton.sana_wm_gdn_chunkwise import (
-                cam_scan_bidi_chunkwise,
-            )
+            from sglang.kernels.ops.diffusion import cam_scan_bidi_chunkwise
 
             B, heads, _, _ = q.shape
             T, H_sp, W_sp = HW
@@ -2314,9 +2621,7 @@ class BidirectionalGDNUCPESinglePathLiteLA(nn.Module):
         q, k, v = qkv.unbind(2)
 
         if self.conv_k is not None:
-            k = self._temporal_short_conv(
-                k.reshape(B, N, C), self.conv_k, HW, bidirectional=True
-            )
+            k = self._dense_temporal_k(k.reshape(B, N, C), self.conv_k, HW)
             k = k.reshape(B, N, self.heads, self.dim)
             qkv = torch.stack((q, k, v), dim=2).contiguous()
 
@@ -2469,9 +2774,7 @@ class BidirectionalGDNUCPESinglePathLiteLA(nn.Module):
         v = v.reshape(B, N, self.heads, self.dim)
 
         if self.conv_k_cam is not None:
-            k = self._temporal_short_conv(
-                k.reshape(B, N, C), self.conv_k_cam, HW, bidirectional=True
-            )
+            k = self._dense_temporal_k(k.reshape(B, N, C), self.conv_k_cam, HW)
             k = k.reshape(B, N, self.heads, self.dim)
 
         q = self.q_norm_cam(q.reshape(B, N, C)).reshape(B, N, self.heads, self.dim)
@@ -2730,9 +3033,8 @@ class BidirectionalGDNUCPESinglePathLiteLA(nn.Module):
         if save_kv_cache:
             kv_cache[_SLOT_K] = state_kv.detach().clone()
             kv_cache[_SLOT_V] = state_z.detach().clone()
-            kv_cache[_SLOT_TYPE_FLAG] = torch.tensor(
-                [_CACHE_TYPE_STATE], device=x.device
-            )
+            # a host flag: it only steers Python control flow
+            kv_cache[_SLOT_TYPE_FLAG] = torch.tensor([_CACHE_TYPE_STATE])
 
         out = out.permute(0, 3, 1, 2).reshape(B, N, C)
         return out, beta, decay
@@ -2780,9 +3082,7 @@ class BidirectionalGDNUCPESinglePathLiteLA(nn.Module):
         if save_kv_cache:
             kv_cache[_SLOT_K] = k_in.detach().clone()
             kv_cache[_SLOT_V] = v_in.detach().clone()
-            kv_cache[_SLOT_TYPE_FLAG] = torch.tensor(
-                [_CACHE_TYPE_CONCAT], device=x.device
-            )
+            kv_cache[_SLOT_TYPE_FLAG] = torch.tensor([_CACHE_TYPE_CONCAT])
         if cached_k is not None:
             k_in = torch.cat([cached_k.to(k_in.dtype), k_in], dim=1)
             v_in = torch.cat([cached_v.to(v_in.dtype), v_in], dim=1)
@@ -2839,14 +3139,19 @@ class BidirectionalGDNUCPESinglePathLiteLA(nn.Module):
         kv_proj = apply_kv(torch.cat([k_bhnd, v_bhnd], dim=1))
         k_proj, v_proj = torch.chunk(kv_proj, chunks=2, dim=1)
 
+        q_pre_dn = q_bhnd.permute(0, 1, 3, 2)
         q_dn = q_proj.permute(0, 1, 3, 2)
         k_pre_dn = k_bhnd.permute(0, 1, 3, 2)
         k_dn = k_proj.permute(0, 1, 3, 2)
+        v_pre_dn = v_bhnd.permute(0, 1, 3, 2)
         v_dn = v_proj.permute(0, 1, 3, 2)
 
-        # No RMS downscale here: full post-UCPE q/k/v feed the scan; inflation
-        # is computed from full post-UCPE K vs pre-UCPE K and absorbed only into
-        # beta.
+        # Same per-token RMS downscale as _cam_branch, so a single chunk with
+        # no carried state reduces exactly to the dense scan.
+        q_dn = _downscale_to_reference_rms(q_pre_dn, q_dn)
+        k_dn = _downscale_to_reference_rms(k_pre_dn, k_dn)
+        v_dn = _downscale_to_reference_rms(v_pre_dn, v_dn)
+
         pre_ucpe_k_norm = torch.linalg.vector_norm(
             k_pre_dn.float(), dim=2, keepdim=True
         ).clamp_min(1e-6)
@@ -2912,10 +3217,17 @@ class BidirectionalGDNUCPESinglePathLiteLA(nn.Module):
         kv_proj = apply_kv(torch.cat([k_bhnd, v_bhnd], dim=1))
         k_proj, v_proj = torch.chunk(kv_proj, chunks=2, dim=1)
 
-        # No RMS downscale here: full post-UCPE q/k/v feed SDPA directly.
-        q_dn = q_proj.permute(0, 1, 3, 2)
-        k_dn = k_proj.permute(0, 1, 3, 2)
-        v_dn = v_proj.permute(0, 1, 3, 2)
+        # Same per-token RMS downscale as _cam_branch_softmax, so cached
+        # chunks stay on the dense path's numerics.
+        q_dn = _downscale_to_reference_rms(
+            q_bhnd.permute(0, 1, 3, 2), q_proj.permute(0, 1, 3, 2)
+        )
+        k_dn = _downscale_to_reference_rms(
+            k_bhnd.permute(0, 1, 3, 2), k_proj.permute(0, 1, 3, 2)
+        )
+        v_dn = _downscale_to_reference_rms(
+            v_bhnd.permute(0, 1, 3, 2), v_proj.permute(0, 1, 3, 2)
+        )
 
         q_in = q_dn.permute(0, 3, 1, 2).contiguous()  # (B, N_cur, H, D)
         k_in = k_dn.permute(0, 3, 1, 2).contiguous()
@@ -3011,6 +3323,8 @@ class MultiHeadCrossAttention(nn.Module):
         self.attn = LocalAttention(
             num_heads=num_heads,
             head_size=self.head_dim,
+            is_cross_attention=True,
+            capture_dense_attention=True,
         )
 
     def forward(

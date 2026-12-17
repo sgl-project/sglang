@@ -20,6 +20,7 @@
 
 import copy
 import logging
+from array import array
 from typing import Any, Dict, Iterable, List, Optional, Tuple
 
 import torch
@@ -33,6 +34,15 @@ from sglang.srt.layers.attention.vision import (
     prepare_vision_attention_metadata,
 )
 from sglang.srt.layers.dp_attention import is_dp_attention_enabled
+from sglang.srt.layers.layer_boundary import (
+    append_stages,
+    declare_attn,
+    declare_ffn,
+    layer_stack,
+)
+from sglang.srt.layers.layer_boundary.output import OutputTransform
+from sglang.srt.layers.layer_boundary.residual import batch as residual_batch
+from sglang.srt.layers.layer_boundary.residual.add_norm import UNFUSED_NORM_READOUT
 from sglang.srt.layers.layernorm import RMSNorm
 from sglang.srt.layers.linear import (
     QKVParallelLinear,
@@ -42,15 +52,16 @@ from sglang.srt.layers.logits_processor import LogitsProcessor
 from sglang.srt.layers.quantization.base_config import QuantizationConfig
 from sglang.srt.layers.radix_attention import RadixAttention
 from sglang.srt.layers.rotary_embedding.utils import apply_rotary_pos_emb
+from sglang.srt.layers.utils.common import add_prefix
 from sglang.srt.layers.vocab_parallel_embedding import (
     ParallelLMHead,
     VocabParallelEmbedding,
 )
 from sglang.srt.managers.mm_utils import (
-    MultiModalityDataPaddingPatternMultimodalTokens,
     general_mm_embed_routine,
+    pad_mm_tokens,
 )
-from sglang.srt.managers.schedule_batch import MultimodalDataItem, MultimodalInputs
+from sglang.srt.managers.req_types import MultimodalDataItem, MultimodalInputs
 from sglang.srt.model_executor.forward_batch_info import ForwardBatch
 from sglang.srt.model_loader.weight_utils import default_weight_loader
 from sglang.srt.models.qwen2 import Qwen2MLP as GlmImageTextMLP
@@ -58,7 +69,7 @@ from sglang.srt.models.qwen3_vl import Qwen3_VisionMLP as GlmImageVisionMLP
 from sglang.srt.models.utils import compute_cu_seqlens_from_grid_numpy
 from sglang.srt.multimodal.mm_utils import run_dp_sharded_mrope_vision_model
 from sglang.srt.runtime_context import get_mm, get_parallel
-from sglang.srt.utils import add_prefix, is_npu
+from sglang.srt.utils import is_npu
 
 logger = logging.getLogger(__name__)
 
@@ -603,7 +614,6 @@ class GlmImageTextAttention(nn.Module):
         rope_scaling: Optional[Dict[str, Any]] = None,
         max_position_embeddings: int = 131072,
         quant_config: QuantizationConfig | None = None,
-        dual_chunk_attention_config: Optional[dict[str, Any]] = None,
         partial_rotary_factor: float = 0.5,
         prefix: str = "",
     ):
@@ -646,6 +656,7 @@ class GlmImageTextAttention(nn.Module):
             output_size=hidden_size,
             bias=None,
             quant_config=quant_config,
+            reduce_results=False,
             prefix=f"{prefix}.o_proj",
         )
 
@@ -693,171 +704,6 @@ class GlmImageTextAttention(nn.Module):
         return attn_output
 
 
-class GlmImageTextRotaryEmbedding(nn.Module):
-    def __init__(self, config, device=None):
-        super().__init__()
-        self.config = config
-        self.rope_type = self.config.rope_parameters["rope_type"]
-        inv_freq, self.attention_scaling = self.compute_default_rope_parameters(
-            self.config, device
-        )
-        self.register_buffer("inv_freq", inv_freq, persistent=False)
-        self.register_buffer("original_inv_freq", inv_freq.clone(), persistent=False)
-        self.mrope_section = config.rope_parameters.get("mrope_section", [8, 12, 12])
-
-    @staticmethod
-    def compute_default_rope_parameters(
-        config=None,
-        device: Optional["torch.device"] = None,
-        seq_len: int | None = None,
-    ) -> tuple["torch.Tensor", float]:
-        """
-        Computes the inverse frequencies according to the original RoPE implementation
-        Args:
-            config ([`~transformers.PreTrainedConfig`]):
-                The model configuration.
-            device (`torch.device`):
-                The device to use for initialization of the inverse frequencies.
-            seq_len (`int`, *optional*):
-                The current sequence length. Unused for this type of RoPE.
-        Returns:
-            Tuple of (`torch.Tensor`, `float`), containing the inverse frequencies for the RoPE embeddings and the
-            post-processing scaling factor applied to the computed cos/sin (unused in this type of RoPE).
-        """
-        base = config.rope_parameters["rope_theta"]
-        partial_rotary_factor = config.rope_parameters.get("partial_rotary_factor", 1.0)
-        head_dim = (
-            getattr(config, "head_dim", None)
-            or config.hidden_size // config.num_attention_heads
-        )
-        dim = int(head_dim * partial_rotary_factor)
-
-        attention_factor = 1.0  # Unused in this type of RoPE
-
-        # Compute the inverse frequencies
-        inv_freq = 1.0 / (
-            base
-            ** (
-                torch.arange(0, dim, 2, dtype=torch.int64).to(
-                    device=device, dtype=torch.float
-                )
-                / dim
-            )
-        )
-        return inv_freq, attention_factor
-
-    def forward(self, x, position_ids):
-        # In contrast to other models, GLM-V has different position ids for the grids
-        # So we expand the inv_freq to shape (3, ...)
-        inv_freq_expanded = (
-            self.inv_freq[None, None, :, None]
-            .float()
-            .expand(3, position_ids.shape[1], -1, 1)
-        )
-        position_ids_expanded = position_ids[
-            :, :, None, :
-        ].float()  # shape (3, bs, 1, positions)
-
-        freqs = (inv_freq_expanded.float() @ position_ids_expanded.float()).transpose(
-            2, 3
-        )
-        freqs = self.apply_mrope(freqs, self.mrope_section)
-        emb = torch.cat((freqs, freqs), dim=-1)
-        cos = emb.cos() * self.attention_scaling
-        sin = emb.sin() * self.attention_scaling
-
-        return cos.to(dtype=x.dtype), sin.to(dtype=x.dtype)
-
-    def apply_mrope(self, freqs, mrope_section):
-        section = mrope_section
-        chunks = freqs.split(section, dim=-1)
-        result = torch.cat([chunk[i % 3] for i, chunk in enumerate(chunks)], dim=-1)
-        return result
-
-    def load_weights(self, weights: Any) -> set[str]:
-        # Copied from LlamaModel.load_weights but adapted
-        params_dict = dict(self.named_parameters())
-        loaded_params: set[str] = set()
-
-        def _load_with_shard_id(
-            weight_loader, param, loaded_weight: torch.Tensor, shard_id
-        ) -> None:
-
-            try:
-                weight_loader(param, loaded_weight, shard_id)
-                return
-            except (AssertionError, TypeError):
-                pass
-
-            # Fall back between common representations.
-            if isinstance(shard_id, str):
-                mapping = {"q": 0, "k": 1, "v": 2}
-                if shard_id in mapping:
-                    weight_loader(param, loaded_weight, mapping[shard_id])
-                    return
-                if shard_id.isdigit():
-                    weight_loader(param, loaded_weight, int(shard_id))
-                    return
-            elif isinstance(shard_id, int):
-                mapping = {0: "q", 1: "k", 2: "v"}
-                if shard_id in mapping:
-                    weight_loader(param, loaded_weight, mapping[shard_id])
-                    return
-
-            # Re-raise with a clearer message.
-            raise TypeError(
-                f"Unsupported shard_id={shard_id!r} for weight_loader={weight_loader} "
-                f"(param={getattr(param, 'name', '<param>')})."
-            )
-
-        stacked_params_mapping = getattr(
-            getattr(self.config, "arch_config", object()),
-            "stacked_params_mapping",
-            None,
-        )
-        if stacked_params_mapping is None:
-            stacked_params_mapping = [
-                # Fused QKV shards; downstream loaders may want "q/k/v" or 0/1/2.
-                (".qkv_proj", ".q_proj", "q"),
-                (".qkv_proj", ".k_proj", "k"),
-                (".qkv_proj", ".v_proj", "v"),
-                (".gate_up_proj", ".gate_proj", 0),
-                (".gate_up_proj", ".up_proj", 1),
-            ]
-
-        for name, loaded_weight in weights:
-            if "rotary_emb.inv_freq" in name:
-                continue
-
-            # The config has stacked_params_mapping
-            for (
-                param_name,
-                weight_name,
-                shard_id,
-            ) in stacked_params_mapping:
-                if weight_name not in name:
-                    continue
-                name = name.replace(weight_name, param_name)
-
-                if name not in params_dict:
-                    continue
-
-                param = params_dict[name]
-                weight_loader = param.weight_loader
-                _load_with_shard_id(weight_loader, param, loaded_weight, shard_id)
-                break
-            else:
-                if name not in params_dict:
-                    continue
-
-                param = params_dict[name]
-                weight_loader = getattr(param, "weight_loader", default_weight_loader)
-                weight_loader(param, loaded_weight)
-
-            loaded_params.add(name)
-        return loaded_params
-
-
 class GlmImageTextDecoderLayer(nn.Module):
     def __init__(
         self,
@@ -887,6 +733,7 @@ class GlmImageTextDecoderLayer(nn.Module):
             hidden_act=config.hidden_act,
             quant_config=quant_config,
             prefix=f"{prefix}.mlp",
+            reduce_results=False,
         )
         self.input_layernorm = RMSNorm(config.hidden_size, eps=config.rms_norm_eps)
         self.post_attention_layernorm = RMSNorm(
@@ -896,23 +743,34 @@ class GlmImageTextDecoderLayer(nn.Module):
             config.hidden_size, eps=config.rms_norm_eps
         )
         self.post_mlp_layernorm = RMSNorm(config.hidden_size, eps=config.rms_norm_eps)
+        self.attn_boundary, self.ffn_boundary = append_stages(
+            (
+                declare_attn(
+                    read=UNFUSED_NORM_READOUT,
+                    output_transform=OutputTransform(self.post_self_attn_layernorm),
+                ),
+                self.input_layernorm,
+            ),
+            (
+                declare_ffn(
+                    sparse=False,
+                    next_layer_sparse=False,
+                    read=UNFUSED_NORM_READOUT,
+                    output_transform=OutputTransform(self.post_mlp_layernorm),
+                ),
+                self.post_attention_layernorm,
+            ),
+        )
 
     def forward(
         self,
         positions: torch.Tensor,
         hidden_states: torch.Tensor,
         forward_batch: ForwardBatch,
-        residual: Optional[torch.Tensor],
         **kwargs,
-    ) -> tuple[torch.FloatTensor, tuple[torch.FloatTensor, torch.FloatTensor] | None]:
-
-        if residual is None:
-            residual = hidden_states
-            hidden_states = self.input_layernorm(hidden_states)
-        else:
-            hidden_states, residual = self.input_layernorm(hidden_states, residual)
-
+    ) -> torch.Tensor:
         # Self Attention
+        hidden_states = self.attn_boundary.prepare(hidden_states, forward_batch)
         hidden_states, _ = self.self_attn(
             positions=positions,
             hidden_states=hidden_states,
@@ -920,17 +778,11 @@ class GlmImageTextDecoderLayer(nn.Module):
             **kwargs,
         )
 
-        hidden_states = self.post_self_attn_layernorm(hidden_states)
-        hidden_states = residual + hidden_states
-
         # Fully Connected
-        residual = hidden_states
-        hidden_states = self.post_attention_layernorm(hidden_states)
+        hidden_states = self.attn_boundary.finish(hidden_states, forward_batch)
+        hidden_states = self.ffn_boundary.prepare(hidden_states, forward_batch)
         hidden_states = self.mlp(hidden_states)
-        hidden_states = self.post_mlp_layernorm(hidden_states)
-        hidden_states = residual + hidden_states
-
-        return hidden_states, None
+        return self.ffn_boundary.finish(hidden_states, forward_batch)
 
 
 class GlmImageTextModel(nn.Module):
@@ -953,17 +805,18 @@ class GlmImageTextModel(nn.Module):
             prefix=add_prefix("embed_tokens", prefix),
         )
 
-        self.layers = nn.ModuleList(
-            [
-                GlmImageTextDecoderLayer(
-                    layer_id=i,
-                    config=config,
-                    quant_config=self.quant_config,
-                    prefix=add_prefix(f"layers.{i}", getattr(config, "prefix", "")),
-                )
-                for i in range(config.num_hidden_layers)
-            ]
-        )
+        with layer_stack():
+            self.layers = nn.ModuleList(
+                [
+                    GlmImageTextDecoderLayer(
+                        layer_id=i,
+                        config=config,
+                        quant_config=self.quant_config,
+                        prefix=add_prefix(f"layers.{i}", getattr(config, "prefix", "")),
+                    )
+                    for i in range(config.num_hidden_layers)
+                ]
+            )
         self.norm = RMSNorm(config.hidden_size, eps=config.rms_norm_eps)
 
     def forward(
@@ -984,18 +837,12 @@ class GlmImageTextModel(nn.Module):
 
         hidden_states = input_embeds
 
-        residual = None
+        residual_batch.start(forward_batch)
         for layer in self.layers:
-            hidden_states, residual = layer(
-                positions,
-                hidden_states,
-                forward_batch,
-                residual,
-            )
+            hidden_states = layer(positions, hidden_states, forward_batch)
 
-        hidden_states = self.norm(hidden_states)
-
-        return hidden_states
+        hidden_states = residual_batch.fold(hidden_states, forward_batch)
+        return self.norm(residual_batch.take_output(hidden_states, forward_batch))
 
     def get_input_embeddings(self):
         return self.embed_tokens
@@ -1068,9 +915,8 @@ class GlmImageForConditionalGeneration(nn.Module):
 
         self.logits_processor = LogitsProcessor(logits_config)
 
-    def pad_input_ids(self, input_ids: List[int], mm_inputs: MultimodalInputs):
-        pattern = MultiModalityDataPaddingPatternMultimodalTokens()
-        return pattern.pad_input_tokens(input_ids, mm_inputs)
+    def pad_input_ids(self, input_ids: array, mm_inputs: MultimodalInputs) -> array:
+        return pad_mm_tokens(input_ids, mm_inputs)
 
     def get_image_feature(self, items: List[MultimodalDataItem]) -> torch.Tensor:
         """Run vision encoder -> VQ-VAE encode -> embed_tokens on discrete indices."""

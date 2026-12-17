@@ -1,16 +1,9 @@
-import sys
 import unittest
-from pathlib import Path
 
 import torch
 
-from sglang.srt.model_executor.forward_batch_info import ForwardMode
-from sglang.test.test_utils import CustomTestCase
-
-sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-
+from sglang.test.kits.attention_unittest import mla_cases
 from sglang.test.kits.attention_unittest.attention_methods.mla_attention import (
-    MLAAttentionCase,
     make_mla_cases,
     run_mla_attention_case,
 )
@@ -27,6 +20,7 @@ from sglang.test.kits.attention_unittest.runner_modes.speculative_target_verify_
 from sglang.test.kits.attention_unittest.runner_modes.split_op_runner import (
     run_mla_split_op_extend_case,
 )
+from sglang.test.test_utils import CustomTestCase
 
 MLA_SHAPE_KWARGS = dict(
     kv_lora_rank=512,
@@ -37,31 +31,25 @@ MLA_SHAPE_KWARGS = dict(
 
 from sglang.test.ci.ci_register import register_cuda_ci
 
-register_cuda_ci(est_time=25, stage="base-b", runner_config="4-gpu-b200")
-register_cuda_ci(est_time=25, stage="base-b", runner_config="1-gpu-large")
+register_cuda_ci(est_time=28, stage="base-b", runner_config="4-gpu-b200")
+register_cuda_ci(est_time=21, stage="base-b", runner_config="1-gpu-large")
 
 
 @unittest.skipIf(not torch.cuda.is_available(), "CUDA is required")
 class TestFlashInferMLAAttentionBackendCorrectness(CustomTestCase):
     CASES = make_mla_cases("flashinfer")
     CUDA_GRAPH_CASES = (
-        MLAAttentionCase(
-            name="runner_cuda_graph_decode_page_boundary",
-            backend="flashinfer",
-            forward_mode=ForwardMode.DECODE,
-            num_heads=4,
-            page_size=16,
+        mla_cases.decode(
+            "flashinfer",
+            "runner_cuda_graph_decode_page_boundary",
             prefix_lens=(14, 15, 16),
         ),
     )
     SPLIT_OP_CASES = (
         (
-            MLAAttentionCase(
-                name="runner_split_op_mla_extend_ragged_page_boundary",
-                backend="flashinfer",
-                forward_mode=ForwardMode.EXTEND,
-                num_heads=4,
-                page_size=16,
+            mla_cases.extend(
+                "flashinfer",
+                "runner_split_op_mla_extend_ragged_page_boundary",
                 prefix_lens=(0, 8, 16),
                 extend_lens=(15, 8, 1),
             ),
@@ -69,41 +57,16 @@ class TestFlashInferMLAAttentionBackendCorrectness(CustomTestCase):
         ),
     )
     EAGLE_VERIFY_CASES = (
-        (
-            MLAAttentionCase(
-                name="runner_eagle_verify_mla_chain",
-                backend="flashinfer",
-                forward_mode=ForwardMode.TARGET_VERIFY,
-                num_heads=4,
-                page_size=16,
-                prefix_lens=(4, 7),
-                extend_lens=(3, 3),
-            ),
-            1,
-        ),
+        (mla_cases.verify("flashinfer", "runner_eagle_verify_mla_chain"), 1),
     )
     EAGLE_VERIFY_CUDA_GRAPH_CASES = (
-        (
-            MLAAttentionCase(
-                name="runner_cuda_graph_eagle_verify_mla_chain",
-                backend="flashinfer",
-                forward_mode=ForwardMode.TARGET_VERIFY,
-                num_heads=4,
-                page_size=16,
-                prefix_lens=(4, 7),
-                extend_lens=(3, 3),
-            ),
-            1,
-        ),
+        (mla_cases.verify("flashinfer", "runner_cuda_graph_eagle_verify_mla_chain"), 1),
     )
     EAGLE_DRAFT_RUNNER_CASES = (
         (
-            MLAAttentionCase(
-                name="runner_eagle_draft_decode_mla_cuda_graph_chain",
-                backend="flashinfer",
-                forward_mode=ForwardMode.DECODE,
-                num_heads=4,
-                page_size=16,
+            mla_cases.decode(
+                "flashinfer",
+                "runner_eagle_draft_decode_mla_cuda_graph_chain",
                 prefix_lens=(4, 7),
             ),
             1,
@@ -126,25 +89,7 @@ class TestFlashInferMLAAttentionBackendCorrectness(CustomTestCase):
     # tidy page-table layout that the non-tidy variants violate.
     # Documented as LAYOUT_KNOWN_FAILURES so the test method records
     # the production-side cause for future readers.
-    LAYOUT_ROBUSTNESS_CASES = (
-        MLAAttentionCase(
-            name="layout_mla_extend_prefix_exact_page",
-            backend="flashinfer",
-            forward_mode=ForwardMode.EXTEND,
-            num_heads=4,
-            page_size=16,
-            prefix_lens=(16,),
-            extend_lens=(2,),
-        ),
-        MLAAttentionCase(
-            name="layout_mla_decode_page_boundary",
-            backend="flashinfer",
-            forward_mode=ForwardMode.DECODE,
-            num_heads=4,
-            page_size=16,
-            prefix_lens=(14, 15, 16),
-        ),
-    )
+    LAYOUT_ROBUSTNESS_CASES = mla_cases.layout_cases("flashinfer")
     LAYOUT_KNOWN_FAILURES = {
         ("layout_mla_extend_prefix_exact_page", "interleaved_pages"): (
             "FlashInfer MLA paged-prefill metadata assumes a tidy "

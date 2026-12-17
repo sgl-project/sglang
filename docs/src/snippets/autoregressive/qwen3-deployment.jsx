@@ -23,7 +23,8 @@ export const Qwen3Deployment = () => {
       mi300x: { tp: 1, ep: 0, bf16: true, fp8: true },
       mi325x: { tp: 1, ep: 0, bf16: true, fp8: true },
       mi355x: { tp: 1, ep: 0, bf16: true, fp8: true },
-      xeon: { tp: 3, ep: 0, bf16: true, fp8: true }
+      xeon:   { tp: 3, ep: 0, bf16: true, fp8: true },
+      arc_b:  { tp: 4, ep: 0, bf16: true, fp8: false },
     },
     '32b': {
       baseName: '32B',
@@ -35,7 +36,8 @@ export const Qwen3Deployment = () => {
       mi300x: { tp: 1, ep: 0, bf16: true, fp8: true },
       mi325x: { tp: 1, ep: 0, bf16: true, fp8: true },
       mi355x: { tp: 1, ep: 0, bf16: true, fp8: true },
-      xeon: { tp: 6, ep: 0, bf16: true, fp8: true }
+      xeon:   { tp: 6, ep: 0, bf16: true, fp8: true },
+      arc_b:  { tp: 4, ep: 0, bf16: true, fp8: false }
     },
     '14b': {
       baseName: '14B',
@@ -47,7 +49,8 @@ export const Qwen3Deployment = () => {
       mi300x: { tp: 1, ep: 0, bf16: true, fp8: true },
       mi325x: { tp: 1, ep: 0, bf16: true, fp8: true },
       mi355x: { tp: 1, ep: 0, bf16: true, fp8: true },
-      xeon: { tp: 3, ep: 0, bf16: true, fp8: true }
+      xeon: { tp: 3, ep: 0, bf16: true, fp8: true },
+      arc_b: { tp: 1, ep: 0, bf16: false, fp8: true }
     },
     '8b': {
       baseName: '8B',
@@ -71,7 +74,8 @@ export const Qwen3Deployment = () => {
       mi300x: { tp: 1, ep: 0, bf16: true, fp8: true },
       mi325x: { tp: 1, ep: 0, bf16: true, fp8: true },
       mi355x: { tp: 1, ep: 0, bf16: true, fp8: true },
-      xeon: { tp: 3, ep: 0, bf16: true, fp8: true }
+      xeon: { tp: 3, ep: 0, bf16: true, fp8: true },
+      arc_b: { tp: 1, ep: 0, bf16: true, fp8: true }
     },
     '1.7b': {
       baseName: '1.7B',
@@ -83,7 +87,8 @@ export const Qwen3Deployment = () => {
       mi300x: { tp: 1, ep: 0, bf16: true, fp8: true },
       mi325x: { tp: 1, ep: 0, bf16: true, fp8: true },
       mi355x: { tp: 1, ep: 0, bf16: true, fp8: true },
-      xeon: { tp: 3, ep: 0, bf16: true, fp8: true }
+      xeon: { tp: 3, ep: 0, bf16: true, fp8: true },
+      arc_b: { tp: 1, ep: 0, bf16: true, fp8: true }
     },
     '0.6b': {
       baseName: '0.6B',
@@ -95,7 +100,8 @@ export const Qwen3Deployment = () => {
       mi300x: { tp: 1, ep: 0, bf16: true, fp8: true },
       mi325x: { tp: 1, ep: 0, bf16: true, fp8: true },
       mi355x: { tp: 1, ep: 0, bf16: true, fp8: true },
-      xeon: { tp: 3, ep: 0, bf16: true, fp8: true }
+      xeon: { tp: 3, ep: 0, bf16: true, fp8: true },
+      arc_b: { tp: 1, ep: 0, bf16: true, fp8: true }
     }
   };
 
@@ -112,7 +118,8 @@ export const Qwen3Deployment = () => {
         { id: 'mi300x', label: 'MI300X', default: false },
         { id: 'mi325x', label: 'MI325X', default: false },
         { id: 'mi355x', label: 'MI355X', default: false },
-        { id: 'xeon', label: 'XEON', default: false }
+        { id: 'xeon', label: 'XEON', default: false },
+        { id: 'arc_b', label: 'BMG', default: false },
       ]
     },
     modelsize: {
@@ -169,8 +176,27 @@ export const Qwen3Deployment = () => {
     const options = { ...baseOptions };
     const currentModelConfig = modelConfigs[values.modelsize];
 
+    if (values.hardware === 'arc_b') {
+      const arcBConfig = currentModelConfig && currentModelConfig.arc_b;
+      options.quantization = {
+        ...baseOptions.quantization,
+        items: baseOptions.quantization.items.map(item => ({
+          ...item,
+          disabled: !arcBConfig || !arcBConfig[item.id]
+        }))
+      };
+
+      options.modelsize = {
+        ...baseOptions.modelsize,
+        items: baseOptions.modelsize.items.map(item => ({
+          ...item,
+          disabled: !modelConfigs[item.id].arc_b
+        }))
+      };
+    }
+
     // If model doesn't have thinking variants, disable non-base category options
-    if (currentModelConfig && !currentModelConfig.hasThinkingVariants) {
+    if (values.hardware === 'arc_b' || (currentModelConfig && !currentModelConfig.hasThinkingVariants)) {
       options.category = {
         ...baseOptions.category,
         items: baseOptions.category.items.map(item => ({
@@ -220,6 +246,28 @@ export const Qwen3Deployment = () => {
     setValues(prev => {
       const newValues = { ...prev, [optionName]: value };
 
+      if (optionName === 'hardware' && value === 'arc_b') {
+        if (!modelConfigs[newValues.modelsize].arc_b) {
+          newValues.modelsize = '32b';
+        }
+        const arcBConfig = modelConfigs[newValues.modelsize].arc_b;
+        if (!arcBConfig[newValues.quantization]) {
+          newValues.quantization = arcBConfig.bf16 ? 'bf16' : 'fp8';
+        }
+        newValues.category = 'base';
+      }
+
+      if (newValues.hardware === 'arc_b' && optionName === 'modelsize') {
+        const arcBConfig = modelConfigs[value].arc_b;
+        if (!arcBConfig[newValues.quantization]) {
+          newValues.quantization = arcBConfig.bf16 ? 'bf16' : 'fp8';
+        }
+      }
+
+      if (newValues.hardware === 'arc_b' && ['14b', '4b', '1.7b', '0.6b'].includes(newValues.modelsize)) {
+        newValues.category = 'base';
+      }
+
       // Auto-switch to 'base' category for models without thinking variants
       if (optionName === 'modelsize') {
         const modelConfig = modelConfigs[value];
@@ -242,10 +290,11 @@ export const Qwen3Deployment = () => {
   // Generate command
   const generateCommand = () => {
     const { hardware, modelsize, quantization, category, reasoningParser, toolcall } = values;
-    const displayOptions = getDisplayOptions(values);
+    const isArcBNewModel = hardware === 'arc_b' && ['14b', '4b', '1.7b', '0.6b'].includes(modelsize);
+    const effectiveQuantization = hardware === 'arc_b' && !isArcBNewModel ? 'bf16' : quantization;
 
     // Special error handling
-    const commandKey = `${hardware}-${modelsize}-${quantization}-${category}`;
+    const commandKey = `${hardware}-${modelsize}-${effectiveQuantization}-${category}`;
     if (commandKey === 'h100-235b-bf16-instruct' || commandKey === 'h100-235b-bf16-thinking') {
       return '# Error: Model is too large, cannot fit into 8*H100\n# Please use H200 (141GB) or select FP8 quantization';
     }
@@ -260,7 +309,7 @@ export const Qwen3Deployment = () => {
       return `# Error: Unknown hardware platform: ${hardware}`;
     }
 
-    const quantSuffix = quantization === 'fp8' ? '-FP8' : '';
+    const quantSuffix = effectiveQuantization === 'fp8' ? '-FP8' : '';
 
     // Build model name based on model category
     let modelName;
@@ -281,6 +330,8 @@ export const Qwen3Deployment = () => {
 
     if (hardware === 'xeon') {
       cmd += ` \\\n  --device cpu \\\n  --disable-overlap-schedule`;
+    } else if (hardware === 'arc_b') {
+      cmd += ` \\\n  --device xpu`;
     }
 
     if (hwConfig.tp > 1) {
@@ -288,7 +339,7 @@ export const Qwen3Deployment = () => {
     }
 
     let ep = hwConfig.ep;
-    if (quantization === 'fp8' && hwConfig.tp === 8) {
+    if (effectiveQuantization === 'fp8' && hwConfig.tp === 8) {
       ep = 2;
     }
 
@@ -303,12 +354,20 @@ export const Qwen3Deployment = () => {
 
     // Add tool call parser
     if (toolcall === 'enabled') {
-      cmd += ' \\\n  --tool-call-parser qwen25';
+      cmd += ' \\\n  --tool-call-parser qwen';
+    }
+
+    if (modelsize === '32b' && hardware === 'h200') {
+      cmd += ' \\\n  --enable-mixed-chunk';
     }
 
     if (hardware === 'b300') {
-      cmd += ' \\\n  --attention-backend flashinfer';
       cmd += ' \\\n  --enforce-disable-flashinfer-allreduce-fusion';
+    }
+
+    if (hardware === 'arc_b') {
+      cmd += ' \\\n  --attention-backend intel_xpu \\\n  --page-size 64';
+      cmd += ' \\\n  --cuda-graph-backend-decode full \\\n  --cuda-graph-backend-prefill breakable';
     }
 
     return cmd;
@@ -319,17 +378,17 @@ export const Qwen3Deployment = () => {
 
   // Styles - with dark mode support
   const containerStyle = { maxWidth: '900px', margin: '0 auto', display: 'flex', flexDirection: 'column', gap: '4px' };
-  const cardStyle = { padding: '8px 12px', border: `1px solid ${isDark ? '#374151' : '#e5e7eb'}`, borderLeft: `3px solid ${isDark ? '#E85D4D' : '#D45D44'}`, borderRadius: '4px', display: 'flex', alignItems: 'center', gap: '12px', background: isDark ? '#1f2937' : '#fff' };
-  const titleStyle = { fontSize: '13px', fontWeight: '600', minWidth: '140px', flexShrink: 0, color: isDark ? '#e5e7eb' : 'inherit' };
+  const cardStyle = { padding: '8px 12px', border: `1px solid ${isDark ? '#323232' : '#e5e5e5'}`, borderLeft: '3px solid #D45D44', borderRadius: '4px', display: 'flex', alignItems: 'center', gap: '12px', background: isDark ? '#242424' : '#ffffff' };
+  const titleStyle = { fontSize: '13px', fontWeight: '600', minWidth: '140px', flexShrink: 0, color: isDark ? '#ededed' : 'inherit' };
   const itemsStyle = { display: 'flex', rowGap: '2px', columnGap: '6px', flexWrap: 'wrap', alignItems: 'center', flex: 1 };
-  const labelBaseStyle = { padding: '4px 10px', border: `1px solid ${isDark ? '#9ca3af' : '#d1d5db'}`, borderRadius: '3px', cursor: 'pointer', display: 'inline-flex', flexDirection: 'column', alignItems: 'center', justifyContent: 'center', fontWeight: '500', fontSize: '13px', transition: 'all 0.2s', userSelect: 'none', minWidth: '45px', textAlign: 'center', flex: 1, background: isDark ? '#374151' : '#fff', color: isDark ? '#e5e7eb' : 'inherit' };
+  const labelBaseStyle = { padding: '4px 10px', border: `1px solid ${isDark ? '#3f3f3f' : '#d4d4d4'}`, borderRadius: '3px', cursor: 'pointer', display: 'inline-flex', flexDirection: 'column', alignItems: 'center', justifyContent: 'center', fontWeight: '500', fontSize: '13px', transition: 'all 0.2s', userSelect: 'none', minWidth: '45px', textAlign: 'center', flex: 1, background: isDark ? '#181818' : '#ffffff', color: isDark ? '#ededed' : 'inherit' };
   const checkedStyle = { background: '#D45D44', color: 'white', borderColor: '#D45D44' };
   const disabledStyle = { cursor: 'not-allowed', opacity: 0.5 };
   const subtitleStyle = { display: 'block', fontSize: '9px', marginTop: '1px', lineHeight: '1.1', opacity: 0.7 };
-  const commandDisplayStyle = { flex: 1, padding: '12px 16px', background: isDark ? '#111827' : '#f5f5f5', borderRadius: '6px', fontFamily: "'Menlo', 'Monaco', 'Courier New', monospace", fontSize: '12px', lineHeight: '1.5', color: isDark ? '#e5e7eb' : '#374151', whiteSpace: 'pre-wrap', overflowX: 'auto', margin: 0, border: `1px solid ${isDark ? '#374151' : '#e5e7eb'}` };
+  const commandDisplayStyle = { flex: 1, padding: '12px 16px', background: isDark ? '#141415' : '#f5f5f5', borderRadius: '6px', fontFamily: "'Menlo', 'Monaco', 'Courier New', monospace", fontSize: '12px', lineHeight: '1.5', color: isDark ? '#ededed' : '#171717', whiteSpace: 'pre-wrap', overflowX: 'auto', margin: 0, border: `1px solid ${isDark ? '#323232' : '#e5e5e5'}` };
 
   return (
-    <div style={containerStyle} className="not-prose">
+    <div style={containerStyle} className="not-prose sg-command-visualizer sg-legacy-plate">
       {Object.entries(displayOptions).map(([key, option]) => (
         <div key={key} style={cardStyle}>
           <div style={titleStyle}>{option.title}</div>

@@ -9,21 +9,20 @@ degrades output instead of failing.
 """
 
 import unittest
-from types import SimpleNamespace
 
-from sglang.srt.utils import kill_process_tree
 from sglang.test.ci.ci_register import register_cuda_ci
-from sglang.test.run_eval import run_eval
+from sglang.test.run_eval import gsm8k_completion_args, run_eval
 from sglang.test.test_utils import (
     DEFAULT_MODEL_NAME_FOR_TEST_MLA,
     DEFAULT_TIMEOUT_FOR_SERVER_LAUNCH,
     DEFAULT_URL_FOR_TEST,
     CustomTestCase,
     popen_launch_server,
+    terminate_and_kill_process_tree,
     try_cached_model,
 )
 
-register_cuda_ci(est_time=420, suite="nightly-eval-text-2-gpu", nightly=True)
+register_cuda_ci(est_time=200, stage="nightly", runner_config="2-gpu-large")
 
 # 72 routed experts + 48 replicas = 120 physical, 60 per rank, so two thirds of
 # the routed (token, expert) pairs get double-counted when ranks disagree. At 24
@@ -72,18 +71,10 @@ class TestEPLBNoA2A(CustomTestCase):
     @classmethod
     def tearDownClass(cls):
         if hasattr(cls, "process") and cls.process:
-            kill_process_tree(cls.process.pid)
+            terminate_and_kill_process_tree(cls.process)
 
     def test_gsm8k(self):
-        args = SimpleNamespace(
-            base_url=self.base_url,
-            model=self.model,
-            eval_name="gsm8k",
-            api="completion",
-            max_tokens=512,
-            num_examples=200,
-            num_threads=128,
-        )
+        args = gsm8k_completion_args(self.base_url, self.model)
         metrics = run_eval(args)
         print(metrics)
 
@@ -99,8 +90,7 @@ class TestEPLBNoA2ADPAttention(TestEPLBNoA2A):
     the expert-weight migration."""
 
     extra_args = [
-        "--enable-dp-attention",
-        "--dp",
+        "--attn-dp-size",
         "2",
     ]
     rebalance_num_iterations = "50"

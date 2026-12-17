@@ -1,4 +1,4 @@
-"""ModelSlim MXFP8 scheme for pre-quantized weight inference on Ascend NPU.
+"""ModelSlim MXFP8 scheme for pre-quantized weight inference on NPU.
 
 Loads weights pre-quantized by msmodelslim (float8_e4m3fn weights,
 uint8 scales) and runs MXFP8 matmul at inference.
@@ -14,6 +14,8 @@ _is_npu = current_platform.is_npu()
 
 if _is_npu:
     import torch_npu
+    from sgl_kernel_npu.operators import matmul as npu_matmul_ops
+    from sgl_kernel_npu.operators import quant as npu_quant_ops
 
 from sglang.multimodal_gen.runtime.models.parameter import (
     GroupQuantScaleParameter,
@@ -25,7 +27,6 @@ MXFP8_BLOCK_SIZE = 32
 
 
 class ModelSlimMXFP8Scheme(ModelSlimLinearScheme):
-
     def create_weights(
         self,
         layer: torch.nn.Module,
@@ -53,7 +54,8 @@ class ModelSlimMXFP8Scheme(ModelSlimLinearScheme):
 
         # msmodelslim exports weight_scale as uint8, shape [out, in/32].
         # NOTE: This parameter is intentionally named "weight_scale" (not
-        # "weight_scale_inv" as used in mxfp8_npu.py) because the weight loader
+        # "weight_scale_inv" as used by SRT's NPUMXFP8LinearMethod) because the
+        # weight loader
         # matches parameter names to checkpoint keys, and msmodelslim checkpoints
         # store this tensor under the key "<layer>.weight_scale".
         scale_dim = input_size_per_partition // MXFP8_BLOCK_SIZE
@@ -100,12 +102,12 @@ class ModelSlimMXFP8Scheme(ModelSlimLinearScheme):
         x_2d = x.reshape(-1, x.shape[-1])
 
         # Dynamic MXFP8 activation quantisation
-        qx, input_scale = torch_npu.npu_dynamic_mx_quant(
+        qx, input_scale = npu_quant_ops.dynamic_mx_quant(
             x_2d, dst_type=torch_npu.float8_e4m3fn
         )
 
         # MXFP8 matmul
-        output = torch_npu.npu_quant_matmul(
+        output = npu_matmul_ops.quant_matmul(
             qx,
             layer.weight.transpose(0, 1),
             layer.weight_scale.transpose(0, 1),
