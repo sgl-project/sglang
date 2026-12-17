@@ -8,12 +8,14 @@ graph would capture.
 """
 
 import contextlib
+import gc
 import hashlib
 import json
 import os
 import sys
 import tomllib
 import unittest
+import weakref
 from importlib.metadata import EntryPoint
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -194,7 +196,10 @@ def _draft_capture_rollback(rank: int, directory: str) -> None:
         patch("torch.cuda.is_available", return_value=True),
         patch("torch.cuda.current_stream", return_value=SimpleNamespace(cuda_stream=0)),
         patch("torch.cuda.is_current_stream_capturing", return_value=False),
+        contextlib.ExitStack() as cleanup,
     ):
+        cleanup.callback(gc.unfreeze)
+        captured_forwards = []
         scheduler.tp_worker.model_runner.decode_cuda_graph_runner = target
         worker = scheduler.draft_worker = create_autospec(
             dspark.DSparkWorkerV2, instance=True
@@ -213,6 +218,9 @@ def _draft_capture_rollback(rank: int, directory: str) -> None:
         )
 
         def capture():
+            # Recapture can refreeze the heap while the old forward is still live.
+            captured_forwards.append(weakref.ref(draft.model.forward))
+            gc.freeze()
             # ModelRunner releases the old graph before attempting capture.
             draft.decode_cuda_graph_runner = None
             graph.capture()
@@ -225,15 +233,28 @@ def _draft_capture_rollback(rank: int, directory: str) -> None:
         out = _rpc(scheduler, "plugin_forward_hot_reload", **candidate)
         assert not out.success and "capture rejected" in out.message, out.message
         assert target.replay() == draft.decode_cuda_graph_runner.replay() == 6
+        gc.collect()
+        assert captured_forwards[0]() is None
 
         out = _rpc(scheduler, "plugin_forward_hot_reload", **candidate)
         assert out.success, out.message
+        active = captured_forwards[-1]
+        assert target.replay() == 7
+        assert draft.decode_cuda_graph_runner.replay() == 8
+
+        # A rejected restore must keep the active candidate alive for retry.
+        graph.reject_next_capture = rank == 1
+        out = _rpc(scheduler, "plugin_restore_forward")
+        assert not out.success and "capture rejected" in out.message, out.message
+        assert active() is draft.model.forward
         assert target.replay() == 7
         assert draft.decode_cuda_graph_runner.replay() == 8
 
         out = _rpc(scheduler, "plugin_restore_forward")
         assert out.success, out.message
         assert target.replay() == draft.decode_cuda_graph_runner.replay() == 6
+        gc.collect()
+        assert active() is None
 
 
 class TestForwardHotReloadPlugin(CustomTestCase):

@@ -112,7 +112,7 @@ def _no_calls() -> dict:
     return {"capture": 0, "eager": 0, "eager_fallback": 0}
 
 
-def _counted(candidate, slot: ForwardSlot, eager_fallback: bool):
+def _counted(candidate, original, calls: dict, eager_fallback: bool):
     """The served forward: ``candidate``, with this rank's calls counted.
 
     With ``eager_fallback`` an eager call the candidate raises on runs the
@@ -120,25 +120,26 @@ def _counted(candidate, slot: ForwardSlot, eager_fallback: bool):
     back on different calls issue different collectives and can wait on each
     other until the watchdog fires.
     """
-    original = slot.original
+    # The draft owns this wrapper. Capturing the draft itself would leave a
+    # cycle that a frozen heap cannot collect after restore or rejection.
     has_cuda = torch.cuda.is_available()
 
     @functools.wraps(original)
     def forward(*args, **kwargs):
         if has_cuda and torch.cuda.is_current_stream_capturing():
-            slot.calls["capture"] += 1
+            calls["capture"] += 1
             return candidate(*args, **kwargs)
-        slot.calls["eager"] += 1
+        calls["eager"] += 1
         if not eager_fallback:
             return candidate(*args, **kwargs)
         try:
             return candidate(*args, **kwargs)
         except Exception:
-            if not slot.calls["eager_fallback"]:
+            if not calls["eager_fallback"]:
                 logger.exception(
                     "candidate forward failed eagerly; serving the original"
                 )
-            slot.calls["eager_fallback"] += 1
+            calls["eager_fallback"] += 1
             return original(*args, **kwargs)
 
     return forward
@@ -489,6 +490,7 @@ def hot_reload_forward(
 
     _all_ranks(scheduler, preflight)
     forward = draft = None
+    target_calls = _no_calls()
 
     def build():
         nonlocal forward, draft
@@ -506,11 +508,11 @@ def hot_reload_forward(
                 fn = module.make_draft_forward(draft.original)
                 if not callable(fn):
                     raise TypeError("make_draft_forward must return a callable")
-                draft.forward = _counted(fn, draft, False)
+                draft.forward = _counted(fn, draft.original, draft.calls, False)
             candidate = factory(slot.original)
         if not callable(candidate):
             raise TypeError("make_forward must return a callable")
-        forward = _counted(candidate, slot, eager_fallback)
+        forward = _counted(candidate, slot.original, target_calls, eager_fallback)
         return draft is not None
 
     def check_weights():
@@ -536,8 +538,8 @@ def hot_reload_forward(
         except RuntimeError as exc:
             slot.broken = True
             raise SystemExit(f"make_forward changed the weights: {exc}") from exc
-    slot.calls = _no_calls()
     capture_s = _swap(scheduler, runner, slot, forward, sha256, draft=draft)
+    slot.calls = target_calls
     calls = _every_rank(scheduler, dict(slot.calls))
     return _report(
         scheduler,
