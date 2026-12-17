@@ -590,10 +590,10 @@ class OpenAIServingResponses(OpenAIServingChat):
         ):
             if not self.supports_browsing:
                 return self.create_error_response(
-                    "web_search requires a browser backend. Select a native "
-                    "provider with SGLANG_WEB_SEARCH_PROVIDER (epochal or exa, "
-                    "with that provider's API key) on the SGLang server, or "
-                    "configure a browser MCP tool server.",
+                    "web_search requires a browser backend. Configure a native "
+                    "provider on the SGLang server with "
+                    "SGLANG_WEB_SEARCH_PROVIDER=epochal (optional EPOCHAL_API_KEY) "
+                    "or EXA_API_KEY, or configure a browser MCP tool server.",
                     param="tools",
                 )
             if self._has_web_search_filters(request):
