@@ -22,6 +22,7 @@ from sglang.srt.kv_canary.storage.api import (
     IdTranslation,
     PoolKind,
 )
+from sglang.srt.layers.attention.dsa.utils import aiter_can_use_preshuffle_paged_mqa
 from sglang.srt.mem_cache.deepseek_v4_memory_pool import DeepSeekV4TokenToKVPool
 from sglang.srt.mem_cache.kv.alloc.id_space import IdSpaceKind
 from sglang.srt.mem_cache.kv.memory.views import MHAKVView, MLAKVView
@@ -198,10 +199,10 @@ def _slots_and_sources(
         )
     # The pool's slots: an HND or vectorized_5d buffer's leading dim counts pages.
     num_slots = view.size + view.page_size
-    if read_bytes == 0:
-        return num_slots, ()
     if isinstance(view, MHAKVView):
         return num_slots, _mha_sources(view, read_bytes=read_bytes, fold_v=fold_v)
+    if read_bytes == 0:
+        return num_slots, ()
     sources = make_row_source(
         layer_buffer=_first_kept_layer(view.kv_buffer), read_bytes=read_bytes
     )
@@ -217,6 +218,12 @@ def _mha_sources(
     per slot (NHD), one segment per head (HND), or a 16-byte segment per head
     and chunk (vectorized_5d; K only)."""
     layout = view.kv_cache_layout
+    if layout not in ("nhd", "hnd", "vectorized_5d"):
+        raise NotImplementedError(
+            f"kv-canary: no label sources for the {layout} layout"
+        )
+    if read_bytes == 0:
+        return ()
     k_buffer, v_buffer = view.k_buffer[0], view.v_buffer[0]
     if layout == "nhd":
         sources = make_row_source(layer_buffer=k_buffer, read_bytes=read_bytes)
@@ -232,16 +239,13 @@ def _mha_sources(
                 v_buffer, page_size=view.page_size, read_bytes=read_bytes
             )
         return sources
-    if layout == "vectorized_5d":
-        if fold_v:
-            # Each 16-byte V chunk holds elements of several tokens.
-            raise NotImplementedError(
-                "kv-canary: the vectorized_5d layout's V rows cannot be fingerprinted"
-            )
-        return _chunk_segments(
-            k_buffer, page_size=view.page_size, read_bytes=read_bytes
+
+    # Each 16-byte vectorized V chunk holds elements of several tokens.
+    if fold_v:
+        raise NotImplementedError(
+            "kv-canary: the vectorized_5d layout's V rows cannot be fingerprinted"
         )
-    raise NotImplementedError(f"kv-canary: no label sources for the {layout} layout")
+    return _chunk_segments(k_buffer, page_size=view.page_size, read_bytes=read_bytes)
 
 
 def _head_segments(
@@ -298,11 +302,18 @@ def _index_key_source(
     pool: DSATokenToKVPool, *, read_bytes: int
 ) -> tuple[RealKvSource, ...]:
     """Read one index key per slot, excluding the scales at the end of each page."""
-    if pool.index_kpool != 1 or pool.index_k_fp4:
-        # Pooled keys span multiple tokens. The HIP FP4 cache has a separate layout.
+    # Pooled keys span tokens. Replicated DCP packs several [keys][scales]
+    # pages into a single buffer row, so a token stride would cross scales.
+    if pool.index_page_size != pool.page_size:
         raise NotImplementedError(
-            f"kv-canary: DSA index keys with index_kpool={pool.index_kpool}, "
-            f"index_k_fp4={pool.index_k_fp4}"
+            "kv-canary: DSA index keys require one key per slot and one index "
+            f"page per KV page (index_kpool={pool.index_kpool}, "
+            f"index_page_size={pool.index_page_size}, page_size={pool.page_size})"
+        )
+    if pool.index_k_fp4 or aiter_can_use_preshuffle_paged_mqa():
+        raise NotImplementedError(
+            "kv-canary: DSA index keys must be token-major, not HIP FP4 or "
+            "AITER preshuffled"
         )
     # Layers reusing top-k keep no local index keys. Their latent KV still
     # contributes to the fingerprint when the entire sub-pool reuses top-k.
