@@ -50,8 +50,8 @@ from sglang.srt.disaggregation.common.utils import (
     FastQueue,
     TransferKVChunk,
     build_dcp_token_transfer_plan,
+    contiguous_units,
     dcp_pack_windows,
-    group_concurrent_contiguous,
     run_on_device,
 )
 from sglang.srt.disaggregation.mode import DisaggregationMode
@@ -61,7 +61,6 @@ from sglang.srt.disaggregation.nixl.buffers import (
     BufferKind,
     NixlBufferKey,
     copy_ranges,
-    group_units,
 )
 from sglang.srt.disaggregation.nixl.peer_info import (
     KVArgsRegisterInfo,
@@ -166,19 +165,24 @@ def _dcp_entry_copies(
     dst_token_indices: npt.NDArray[np.int64],
 ) -> List[Copy]:
     """Each (key, offset) source copied token by token over shared token groups."""
-    units = group_units(
-        *group_concurrent_contiguous(src_token_indices, dst_token_indices)
-    )
-    return [
-        Copy(
-            src=src,
-            dst=dst,
-            ranges=units * np.uint64(width)
-            + np.array([src_offset, 0, 0], dtype=np.uint64),
-        )
-        for (src, src_offset), dst, width in zip(sources, dst_keys, token_bytes)
-        if width
-    ]
+    units = contiguous_units(src_token_indices, dst_token_indices)
+    scaled_by_width: Dict[int, npt.NDArray[np.uint64]] = {}
+    copies: List[Copy] = []
+    for (src, src_offset), dst, width in zip(sources, dst_keys, token_bytes):
+        if not width:
+            continue
+        scaled = scaled_by_width.get(width)
+        if scaled is None:
+            scaled = units * np.uint64(width)
+            scaled.flags.writeable = False
+            scaled_by_width[width] = scaled
+        if src_offset:
+            ranges = scaled.copy()
+            ranges[:, 0] += np.uint64(src_offset)
+        else:
+            ranges = scaled
+        copies.append(Copy(src=src, dst=dst, ranges=ranges))
+    return copies
 
 
 def _buffer_devices(
@@ -2075,7 +2079,9 @@ class NixlKVManager(StagingManagerMixin, CommonKVManager):
             )
             return
         if decode_kv_args.requires_dcp_relayout:
-            self._init_dcp_pack_buffers_once(decode_kv_args.dst_dcp_size)
+            self._init_dcp_pack_buffers_once(
+                decode_kv_args.dst_dcp_size, include_draft=True
+            )
         self._peers[agent_name] = self._import_peer(decode_kv_args)
         if self.disaggregation_mode == DisaggregationMode.PREFILL:
             try:
@@ -2244,17 +2250,22 @@ class NixlKVManager(StagingManagerMixin, CommonKVManager):
         if not layers_params:
             return []
 
-        units = group_units(
-            *group_concurrent_contiguous(prefill_data_indices, dst_data_indices)
-        )
-        copies = [
-            Copy(
-                src=src_keys[src_entry],
-                dst=dst_keys[dst_entry],
-                ranges=units * np.uint64(item_len),
+        units = contiguous_units(prefill_data_indices, dst_data_indices)
+        scaled_by_len: Dict[int, npt.NDArray[np.uint64]] = {}
+        copies: List[Copy] = []
+        for src_entry, dst_entry, item_len in layers_params:
+            scaled = scaled_by_len.get(item_len)
+            if scaled is None:
+                scaled = units * np.uint64(item_len)
+                scaled.flags.writeable = False
+                scaled_by_len[item_len] = scaled
+            copies.append(
+                Copy(
+                    src=src_keys[src_entry],
+                    dst=dst_keys[dst_entry],
+                    ranges=scaled,
+                )
             )
-            for src_entry, dst_entry, item_len in layers_params
-        ]
         return _require_posted(
             self._transfer_copies(peer_name, copies),
             create_msg="KVSender failed to create transfer",
@@ -2421,17 +2432,33 @@ class NixlKVManager(StagingManagerMixin, CommonKVManager):
 
         token_item_lens = dst_info.dcp_token_item_lens
         assert token_item_lens is not None
-        num_target = len(self.kv_args.kv_data_ptrs) - self.kv_args.num_draft_entries
-        rank_stride = pack_buffer.get_size() // dst_info.dst_dcp_size
-        packed_source_by_dcp_rank[rank] = try_pack_dcp_src(
-            pack_buffer=pack_buffer,
-            kv_data_ptrs=self.kv_args.kv_data_ptrs[:num_target],
-            src_token_indices=src_token_indices,
-            token_item_lens=token_item_lens[:num_target],
-            pack_offset_bytes=rank * rank_stride,
-            pack_capacity_bytes=rank_stride,
+        num_total = len(self.kv_args.kv_data_ptrs)
+        num_target = num_total - self.kv_args.num_draft_entries
+        pack_draft = self.kv_args.num_draft_entries > 0 and bool(
+            getattr(dst_info, "dst_draft_rows_dcp_collapsed", False)
         )
-        return packed_source_by_dcp_rank[rank]
+        rank_stride = pack_buffer.get_size() // dst_info.dst_dcp_size
+        packed = None
+        if pack_draft:
+            packed = try_pack_dcp_src(
+                pack_buffer=pack_buffer,
+                kv_data_ptrs=self.kv_args.kv_data_ptrs[:num_total],
+                src_token_indices=src_token_indices,
+                token_item_lens=token_item_lens[:num_total],
+                pack_offset_bytes=rank * rank_stride,
+                pack_capacity_bytes=rank_stride,
+            )
+        if packed is None:
+            packed = try_pack_dcp_src(
+                pack_buffer=pack_buffer,
+                kv_data_ptrs=self.kv_args.kv_data_ptrs[:num_target],
+                src_token_indices=src_token_indices,
+                token_item_lens=token_item_lens[:num_target],
+                pack_offset_bytes=rank * rank_stride,
+                pack_capacity_bytes=rank_stride,
+            )
+        packed_source_by_dcp_rank[rank] = packed
+        return packed
 
     def send_kvcache_dcp(
         self,
@@ -2455,20 +2482,32 @@ class NixlKVManager(StagingManagerMixin, CommonKVManager):
         peer_kv_keys = self._peers[peer_name].keys.kv
         dst_keys = [peer_kv_keys[j] for j in dst_info.dcp_dst_region_indices]
 
+        draft_packed = (
+            packed_src is not None
+            and num_draft > 0
+            and len(packed_src[0]) == num_target + num_draft
+            and bool(getattr(dst_info, "dst_draft_rows_dcp_collapsed", False))
+        )
+        packed_entries = num_target + num_draft if draft_packed else num_target
+
         handles = []
         if plan.target_src_token_indices.size:
-            sources = [(key, 0) for key in src_keys[:num_target]]
-            src_token_indices = plan.target_src_token_indices
             if packed_src is not None:
                 packed_ptrs, src_token_indices = packed_src
-                sources = self._dcp_pack_sources(pack_buffer, packed_ptrs)
+                sources = self._dcp_pack_sources(
+                    pack_buffer, packed_ptrs[:packed_entries]
+                )
+            else:
+                packed_entries = num_target
+                sources = [(key, 0) for key in src_keys[:num_target]]
+                src_token_indices = plan.target_src_token_indices
             handles += _require_posted(
                 self._transfer_copies(
                     peer_name,
                     _dcp_entry_copies(
                         sources=sources,
-                        dst_keys=dst_keys[:num_target],
-                        token_bytes=token_item_lens[:num_target],
+                        dst_keys=dst_keys[:packed_entries],
+                        token_bytes=token_item_lens[:packed_entries],
                         src_token_indices=src_token_indices,
                         dst_token_indices=plan.target_dst_token_indices,
                     ),
@@ -2476,7 +2515,7 @@ class NixlKVManager(StagingManagerMixin, CommonKVManager):
                 create_msg="KVSender failed to create transfer",
                 post_msg="KVSender failed to post transfer",
             )
-        if num_draft > 0 and plan.draft_src_token_indices.size:
+        if not draft_packed and num_draft > 0 and plan.draft_src_token_indices.size:
             handles += _require_posted(
                 self._transfer_copies(
                     peer_name,

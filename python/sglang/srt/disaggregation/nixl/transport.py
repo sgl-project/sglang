@@ -359,15 +359,52 @@ class NixlTransport(Transport):
     def _post_copies(
         self, *, remote: NixlRemoteBuffers, kinds: Tuple[str, str], copies: List[Copy]
     ) -> NixlHandle:
-        src_reqs = np.vstack(
-            [self._descs(*self._locate(None, c.src), c.ranges[:, 0], c) for c in copies]
-        )
-        dst_reqs = np.vstack(
-            [
-                self._descs(*self._locate(remote, c.dst), c.ranges[:, 1], c)
-                for c in copies
-            ]
-        )
+        if (
+            copies
+            and len(copies[0].ranges) > 0
+            and all(c.ranges is copies[0].ranges for c in copies)
+        ):
+            r = np.asarray(copies[0].ranges, dtype=np.uint64)
+            m, n0 = len(copies), len(r)
+            s_locs = [self._locate(None, c.src) for c in copies]
+            d_locs = [self._locate(remote, c.dst) for c in copies]
+            s_bases = np.array([b for b, _ in s_locs], dtype=np.uint64)
+            s_devs = np.array([_nixl_device_id(d) for _, d in s_locs], dtype=np.uint64)
+            d_bases = np.array([b for b, _ in d_locs], dtype=np.uint64)
+            d_devs = np.array([_nixl_device_id(d) for _, d in d_locs], dtype=np.uint64)
+
+            src_3d = np.empty((m, n0, 3), dtype=np.uint64)
+            dst_3d = np.empty((m, n0, 3), dtype=np.uint64)
+            np.add(s_bases[:, None], r[None, :, 0], out=src_3d[:, :, 0])
+            src_3d[:, :, 1] = r[None, :, 2]
+            src_3d[:, :, 2] = s_devs[:, None]
+
+            np.add(d_bases[:, None], r[None, :, 1], out=dst_3d[:, :, 0])
+            dst_3d[:, :, 1] = r[None, :, 2]
+            dst_3d[:, :, 2] = d_devs[:, None]
+            src_reqs = src_3d.reshape(m * n0, 3)
+            dst_reqs = dst_3d.reshape(m * n0, 3)
+        else:
+            total = sum(len(c.ranges) for c in copies)
+            src_reqs = np.empty((total, 3), dtype=np.uint64)
+            dst_reqs = np.empty((total, 3), dtype=np.uint64)
+            pos = 0
+            for c in copies:
+                s_base, s_dev = self._locate(None, c.src)
+                d_base, d_dev = self._locate(remote, c.dst)
+                n = len(c.ranges)
+                if not n:
+                    continue
+                end = pos + n
+                r = np.asarray(c.ranges, dtype=np.uint64)
+                np.add(np.uint64(s_base), r[:, 0], out=src_reqs[pos:end, 0])
+                src_reqs[pos:end, 1] = r[:, 2]
+                src_reqs[pos:end, 2] = _nixl_device_id(s_dev)
+
+                np.add(np.uint64(d_base), r[:, 1], out=dst_reqs[pos:end, 0])
+                dst_reqs[pos:end, 1] = r[:, 2]
+                dst_reqs[pos:end, 2] = _nixl_device_id(d_dev)
+                pos = end
         try:
             xfer = self._agent.initialize_xfer(
                 "WRITE",

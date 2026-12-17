@@ -1862,5 +1862,189 @@ class TestNixlPrefillComplete(CustomTestCase):
         self.assertEqual(mgr.send_counts(2), (1, 0))
 
 
+class TestNixlVectorizedDescsAndCollapsedDraftPack(CustomTestCase):
+    def test_collapsed_draft_packs_with_target_in_single_xfer_and_peer_isolation(self):
+        from sglang.srt.disaggregation.common.utils import DCPTokenTransferPlan
+        from sglang.srt.disaggregation.nixl.conn import _dcp_entry_copies
+        from sglang.srt.environ import envs
+
+        kv_args = SimpleNamespace(
+            kv_data_ptrs=[0x1000, 0x2000, 0x3000],
+            kv_data_lens=[64, 64, 64],
+            kv_item_lens=[8, 8, 8],
+            aux_data_ptrs=[],
+            aux_item_lens=[],
+            state_types=[],
+            state_data_ptrs=[],
+            state_item_lens=[],
+            kv_cache_dtype_str="auto",
+            kv_layout=None,
+            kv_packable=False,
+            num_draft_entries=1,
+            page_size=4,
+            system_dp_rank=0,
+            pp_rank=0,
+        )
+        with (
+            get_context().override_server_args(
+                disaggregation_transfer_backend="nixl"
+            ) as server_args,
+            get_context().parallel.override(
+                attn_tp_rank=0,
+                attn_cp_rank=0,
+                attn_dcp_rank=0,
+                attn_dp_rank=0,
+                pp_rank=0,
+                pp_group=None,
+            ),
+            envs.SGLANG_DISAGGREGATION_QUEUE_SIZE.override(0),
+            patch(
+                "sglang.srt.disaggregation.common.conn.get_zmq_socket_on_host",
+                return_value=(0, None),
+            ),
+            patch.object(NixlKVManager, "register_to_bootstrap"),
+            patch.object(NixlKVManager, "init_engine"),
+            patch.object(NixlKVManager, "register_buffer_to_engine"),
+            patch.object(NixlKVManager, "_start_bootstrap_thread"),
+        ):
+            mgr = NixlKVManager(kv_args, DisaggregationMode.PREFILL, server_args)
+            self.addCleanup(mgr._zmq_ctx.term)
+        mgr._staging_keys[0x9000] = "pack"
+        mgr._peers["peer0"] = SimpleNamespace(
+            keys=SimpleNamespace(kv=["d0", "d1", "d2"])
+        )
+
+        buf = SimpleNamespace(get_size=lambda: 64, get_ptr=lambda: 0x9000)
+        src_t, dst_t = (
+            np.array([1, 3, 5, 7], dtype=np.int64),
+            np.arange(4, dtype=np.int64),
+        )
+        plan = DCPTokenTransferPlan(src_t, dst_t, src_t, dst_t)
+        dst_base = SimpleNamespace(
+            dst_dcp_rank=0,
+            dst_dcp_size=2,
+            dcp_token_item_lens=[8, 8, 8],
+            dst_homogeneous_mem_kind="VRAM",
+            dcp_dst_region_indices=[0, 1, 2],
+            dst_draft_rows_dcp_collapsed=True,
+        )
+
+        pack_calls, xfers, cache = [], [], {}
+        dcp_mod = types.ModuleType("sglang.srt.disaggregation.common.dcp_pack")
+
+        def fake_pack(**kw):
+            pack_calls.append(len(kw["kv_data_ptrs"]))
+            return [0x9000, 0x9020, 0x9040], dst_t
+
+        dcp_mod.try_pack_dcp_src = fake_pack
+        handle = SimpleNamespace(xfer="x-0", result=None, error=None)
+        mgr._transfer_copies = lambda peer, copies: xfers.append(copies) or [handle]
+
+        with patch.dict(
+            sys.modules, {"sglang.srt.disaggregation.common.dcp_pack": dcp_mod}
+        ):
+            p1 = mgr._pack_dcp_rank_once(buf, dst_base, src_t, cache)
+            p2 = mgr._pack_dcp_rank_once(
+                buf,
+                SimpleNamespace(
+                    **{**dst_base.__dict__, "dst_draft_rows_dcp_collapsed": False}
+                ),
+                src_t,
+                cache,
+            )
+            self.assertTrue(p1 is p2 and list(cache) == [0] and pack_calls == [3])
+            mgr.send_kvcache_dcp("peer0", dst_base, plan, p1, pack_buffer=buf)
+            self.assertEqual([[c.dst for c in x] for x in xfers], [["d0", "d1", "d2"]])
+            self.assertFalse(xfers[0][0].ranges.flags.writeable)
+
+            xfers.clear()
+            cache.clear()
+            dcp_mod.try_pack_dcp_src = lambda **kw: (
+                None if len(kw["kv_data_ptrs"]) == 3 else ([0x9000, 0x9020], dst_t)
+            )
+            p_fb = mgr._pack_dcp_rank_once(buf, dst_base, src_t, cache)
+            mgr.send_kvcache_dcp("peer0", dst_base, plan, p_fb, pack_buffer=buf)
+            self.assertEqual(
+                [[c.dst for c in x] for x in xfers], [["d0", "d1"], ["d2"]]
+            )
+
+        copies = _dcp_entry_copies(
+            sources=[("k0", 0), ("k1", 16)],
+            dst_keys=["d0", "d1"],
+            token_bytes=[8, 8],
+            src_token_indices=np.array([1, 2, 5], dtype=np.int64),
+            dst_token_indices=np.array([0, 1, 2], dtype=np.int64),
+        )
+        self.assertFalse(copies[0].ranges.flags.writeable)
+        np.testing.assert_array_equal(
+            copies[1].ranges[:, 0], np.array([24, 56], dtype=np.uint64)
+        )
+
+    def test_post_copies_handles_shared_int64_empty_and_high_uint64_ptrs(self):
+        from sglang.srt.disaggregation.common.utils import (
+            contiguous_units,
+            group_concurrent_contiguous,
+        )
+        from sglang.srt.disaggregation.nixl.buffers import group_units
+        from sglang.srt.disaggregation.transport.base import Copy
+
+        agent = StagingFakeAgent()
+        transport = NixlTransport(agent=agent)
+        transport._registrations = {
+            "s0": (0x8000_0000_0000_1000, 4096, 0),
+            "s1": (0x2000, 4096, -1),
+        }
+        remote = SimpleNamespace(
+            agent_name="decode",
+            bases={"d0": 0x8000_0000_0001_2000, "d1": 0x4000},
+            devices={"d0": 1, "d1": -1},
+        )
+        shared_i64 = np.array([[0, 64, 32], [128, 256, 64]], dtype=np.int64)
+        copies = [Copy("s0", "d0", shared_i64), Copy("s1", "d1", shared_i64)]
+        transport._post_copies(remote=remote, kinds=("VRAM", "VRAM"), copies=copies)
+        src_reqs, dst_reqs = (
+            agent.get_xfer_descs_calls[0][0],
+            agent.get_xfer_descs_calls[1][0],
+        )
+        exp_src = np.vstack(
+            [
+                transport._descs(*transport._locate(None, c.src), c.ranges[:, 0], c)
+                for c in copies
+            ]
+        )
+        exp_dst = np.vstack(
+            [
+                transport._descs(*transport._locate(remote, c.dst), c.ranges[:, 1], c)
+                for c in copies
+            ]
+        )
+        np.testing.assert_array_equal(src_reqs, exp_src)
+        np.testing.assert_array_equal(dst_reqs, exp_dst)
+        self.assertEqual((src_reqs.dtype, dst_reqs.dtype), (np.uint64, np.uint64))
+
+        agent.get_xfer_descs_calls.clear()
+        transport._post_copies(
+            remote=remote,
+            kinds=("VRAM", "DRAM"),
+            copies=[Copy("s0", "d1", np.empty((0, 3), dtype=np.uint64))],
+        )
+        self.assertEqual(
+            (
+                agent.get_xfer_descs_calls[0][0].shape,
+                agent.get_xfer_descs_calls[1][0].shape,
+            ),
+            ((0, 3), (0, 3)),
+        )
+
+        s_idx, d_idx = (
+            np.array([1, 2, 3, 7, 8], dtype=np.int32),
+            np.array([10, 11, 12, 20, 21], dtype=np.int32),
+        )
+        np.testing.assert_array_equal(
+            contiguous_units(s_idx, d_idx),
+            group_units(*group_concurrent_contiguous(s_idx, d_idx)),
+        )
+
+
 if __name__ == "__main__":
     unittest.main()
