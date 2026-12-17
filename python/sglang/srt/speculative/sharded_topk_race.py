@@ -226,7 +226,95 @@ def new_state(device, max_rows=0, max_chunks=64):
         "ticket": torch.zeros(max(1024, max_rows), dtype=torch.int32, device=device),
         "seed": torch.zeros(1, dtype=torch.int64, device=device),
         "fticket": torch.zeros(1, dtype=torch.int32, device=device),
+        # TAIL1 top20: bucket-max keys, candidate keys (per row)
+        "t1_bk": torch.empty(max(max_rows, 1) * _T1_NBP, dtype=torch.int64, device=device),
+        "t1_ck": torch.empty(max(max_rows, 1) * _T1_CAP, dtype=torch.int64, device=device),
     }
+
+
+# TAIL1 SGLANG_TAIL1_TOP20 (read per call; q38_ab key): shard_top20's output bits in two short passes.
+# Pass 1 ([rows, S / SPAN] CTAs): the max key of every BK-column bucket. Pass 2 (one CTA a row): the K buckets with
+# the largest maxima (found through the K largest group maxima), keys >= the K-th bucket max, sort <= CAP of them.
+_T1_SPAN = 2048
+_T1_BK = 64
+_T1_G = 8
+_T1_NBP = 1024  # bucket slots a row (S <= _T1_NBP * _T1_BK = 65536)
+_T1_CAP = 128
+_T1_W1, _T1_W2 = (int(v) for v in os.environ.get("SGLANG_TAIL1_TOP20_WARPS", "8,8").split(","))
+
+
+@triton.jit
+def _t1_bucket_kernel(x_ptr, stride, S, start, bk_ptr, NBP: tl.constexpr, SPAN: tl.constexpr, BK: tl.constexpr,
+                      FLOOR: tl.constexpr):
+    row = tl.program_id(0).to(tl.int64)
+    c = tl.program_id(1)
+    cols = c * SPAN + tl.arange(0, SPAN)
+    valid = cols < S
+    x = tl.load(x_ptr + row * stride + cols, mask=valid, other=float("-inf")).to(tl.float32)
+    # NaN never wins, as in shard_top20's candidate pass
+    k = tl.where(valid & (x == x), _key(x, start + cols), FLOOR)
+    bm = tl.max(tl.reshape(k, [SPAN // BK, BK]), axis=1)
+    tl.store(bk_ptr + row * NBP + c * (SPAN // BK) + tl.arange(0, SPAN // BK), bm)
+
+
+@triton.jit
+def _t1_select_kernel(x_ptr, stride, S, start, bk_ptr, nbr, ck_ptr, out_ptr,
+                      NBP: tl.constexpr, G: tl.constexpr, BK: tl.constexpr, K: tl.constexpr, KP: tl.constexpr,
+                      CAP: tl.constexpr, FLOOR: tl.constexpr):
+    # Keys are unique and carry their column, so the K largest group maxima name K groups, the K largest bucket maxima
+    # inside them name K buckets (T = the K-th of those, <= the row's K-th key), and every top-K key sits in one of
+    # those K buckets: one re-read of K * BK columns, whatever the logits look like.
+    row = tl.program_id(0).to(tl.int64)
+    NG: tl.constexpr = NBP // G
+    b = tl.arange(0, NG)[:, None] * G + tl.arange(0, G)[None, :]
+    bk = tl.load(bk_ptr + row * NBP + b, mask=b < nbr, other=FLOOR)
+    gs = _first(tl.sort(tl.max(bk, axis=1), descending=True), NG, KP)
+    j = tl.arange(0, KP)
+    gok = (j < K) & (gs > FLOOR)
+    g = tl.where(gok, (4294967295 - (gs & 4294967295) - start) // (G * BK), 0)
+    bk2 = tl.load(bk_ptr + row * NBP + g[:, None] * G + tl.arange(0, G)[None, :], mask=gok[:, None], other=FLOOR)
+    bs = _first(tl.sort(tl.reshape(bk2, [KP * G]), descending=True), KP * G, KP)
+    T = tl.max(tl.where(j == K - 1, bs, FLOOR), axis=0)
+    bok = (j < K) & (bs > FLOOR)
+    bid = tl.where(bok, (4294967295 - (bs & 4294967295) - start) // BK, 0)
+    cols = bid[:, None] * BK + tl.arange(0, BK)[None, :]
+    m2 = bok[:, None] & (cols < S)
+    x = tl.load(x_ptr + row * stride + cols, mask=m2, other=float("-inf")).to(tl.float32)
+    k = _key(x, start + cols)
+    cm = tl.reshape(m2 & (x == x) & (k >= T), [KP * BK])
+    kf = tl.reshape(k, [KP * BK])
+    cnt = tl.sum(cm.to(tl.int32), axis=0)
+    if cnt <= CAP:
+        ci = tl.arange(0, CAP)
+        tl.store(ck_ptr + row * CAP + tl.cumsum(cm.to(tl.int32), axis=0) - 1, kf, mask=cm)
+        tl.debug_barrier()
+        ck = tl.load(ck_ptr + row * CAP + ci, mask=ci < cnt, other=FLOOR)
+        top = _first(tl.sort(ck, descending=True), CAP, KP)
+    else:
+        # many keys >= T (ties or a dense top): sort the K buckets' keys
+        top = _first(tl.sort(tl.where(cm, kf, FLOOR), descending=True), KP * BK, KP)
+    tl.store(out_ptr + row * KP + j, tl.where(j < K, top, FLOOR))
+
+
+def tail1_top20(x, start, state):
+    """shard_top20(x, start, state) bits (keys [rows, KP], top 20 sorted then floor) in two short passes; None when
+    the shard is wider than the state's bucket slots."""
+    rows, S = x.shape
+    chunks = triton.cdiv(S, _T1_SPAN)
+    nbr = chunks * (_T1_SPAN // _T1_BK)
+    if nbr > _T1_NBP or state["t1_bk"].numel() < rows * _T1_NBP or x.stride(-1) != 1:
+        return None
+    out = torch.empty((rows, KP), dtype=torch.int64, device=x.device)
+    _t1_bucket_kernel[(rows, chunks)](
+        x, x.stride(0), S, start, state["t1_bk"], NBP=_T1_NBP, SPAN=_T1_SPAN, BK=_T1_BK, FLOOR=FLOOR,
+        num_warps=_T1_W1,
+    )
+    _t1_select_kernel[(rows,)](
+        x, x.stride(0), S, start, state["t1_bk"], nbr, state["t1_ck"], out,
+        NBP=_T1_NBP, G=_T1_G, BK=_T1_BK, K=20, KP=KP, CAP=_T1_CAP, FLOOR=FLOOR,
+        num_warps=_T1_W2,
+    )
+    return out
 
 
 @triton.jit
@@ -399,6 +487,8 @@ def final(rows, temps, topks, topps, state, keys=None, cval=None, cid=None, G=4,
 # ---- server glue ----
 MAX_ROWS = 64
 _gather = None  # KeyGather; False when unavailable
+_t1_logged: set = set()
+_t1_check = [0, 0]  # SGLANG_TAIL1_TOP20_CHECK: calls, mismatches
 _state = None
 
 
@@ -429,7 +519,46 @@ def race_target_tokens(logits, shard, sampling_info, width, tp_group, amax=None)
             _gather = False
     if _gather is False:
         return None
-    top20 = shard_top20_v2 if os.environ.get("SGLANG_Q38_TOP20_V2", "0") == "1" else shard_top20
-    keys = top20(logits[:, : shard.valid], shard.start, _state)
+    keys = None
+    if os.environ.get("SGLANG_TAIL1_TOP20", "0") == "1":
+        keys = tail1_top20(logits[:, : shard.valid], shard.start, _state)
+        if (rows, keys is not None) not in _t1_logged:
+            import logging
+
+            _t1_logged.add((rows, keys is not None))
+            logging.getLogger(__name__).info(
+                "TAIL1_TOP20 %s rows=%d S=%d", "ENGAGED" if keys is not None else "SKIP", rows, shard.valid
+            )
+        if (
+            keys is not None
+            and os.environ.get("SGLANG_TAIL1_TOP20_CHECK", "0") == "1"
+            and not torch.cuda.is_current_stream_capturing()
+        ):
+            # eager check runs only: bitwise vs shard_top20 on the served logits (host sync every call)
+            ref = shard_top20(logits[:, : shard.valid], shard.start, _state)
+            _t1_check[0] += 1
+            bad = not torch.equal(keys, ref)
+            _t1_check[1] += bad
+            if bad or _t1_check[0] % 256 == 1:
+                import logging
+
+                logging.getLogger(__name__).info(
+                    "TAIL1_TOP20_CHECK calls=%d bad=%d rows=%d start=%d", _t1_check[0], _t1_check[1], rows, shard.start
+                )
+    if keys is None:
+        top20 = shard_top20_v2 if os.environ.get("SGLANG_Q38_TOP20_V2", "0") == "1" else shard_top20
+        keys = top20(logits[:, : shard.valid], shard.start, _state)
     return final(rows, sampling_info.temperatures.view(-1), sampling_info.top_ks, sampling_info.top_ps,
                  _state, keys=_gather(keys), G=tp_group.world_size, W=width, amax=amax)
+
+
+def q38_preflight():
+    """ovlpre compile hook (TAIL1): tail1_top20 compiles and equals shard_top20 bit for bit at the served shape."""
+    dev = torch.device("cuda", torch.cuda.current_device())
+    st = new_state(dev, MAX_ROWS)
+    g = torch.Generator(device=dev).manual_seed(7)
+    for rows, S, dt in ((4, 62080, torch.bfloat16), (1, 62080, torch.bfloat16), (4, 62080, torch.float32)):
+        x = torch.randn(rows, S + 64, device=dev, generator=g).to(dt)[:, :S]
+        a, b = shard_top20(x, 124160, st), tail1_top20(x, 124160, st)
+        assert b is not None and torch.equal(a, b), ("TAIL1 top20 differs from shard_top20", rows, S, dt)
+    torch.cuda.synchronize(dev)
