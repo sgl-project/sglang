@@ -71,19 +71,45 @@ class TensorMeta:
     dtype: torch.dtype
     device_index: int
 
+    def layout_key(self) -> tuple:
+        """Tensor layout without its recorded address."""
+        return self.shape, self.stride, self.dtype, self.device_index
+
+    def storage_numel(self) -> int:
+        """Elements spanned from the first address, including gaps between rows."""
+        if 0 in self.shape:
+            return 0
+        return 1 + sum((n - 1) * st for n, st in zip(self.shape, self.stride))
+
+    def make_scratch(self) -> torch.Tensor:
+        """Warm up on independent storage, even for in-place launchers."""
+        device = f"cuda:{self.device_index}"
+        if 0 in self.shape:
+            return torch.empty(self.shape, dtype=self.dtype, device=device)
+        buf = torch.zeros(self.storage_numel(), dtype=self.dtype, device=device)
+        return buf.as_strided(self.shape, self.stride)
+
     def materialize(self) -> torch.Tensor:
         device = f"cuda:{self.device_index}"
         if self.ptr == 0 or 0 in self.shape:
             return torch.empty(self.shape, dtype=self.dtype, device=device)
-        max_elem = sum((s - 1) * st for s, st in zip(self.shape, self.stride) if s > 0)
-        nbytes = (max_elem + 1) * self.dtype.itemsize
+        nbytes = self.storage_numel() * self.dtype.itemsize
 
         # Zero-copy non-owning uint8 view at ``self.ptr`` -> reinterpreted as ``self.dtype`` with exact strides.
         raw = torch.as_tensor(_CudaBuf(self.ptr, nbytes), device=device)
         return raw.view(self.dtype).as_strided(self.shape, self.stride)
 
 
-def _freeze_value(v: Any) -> Any:
+def _map_argument(v: Any, leaf: Callable[[Any], Any]) -> Any:
+    """Transform argument leaves without changing the launcher's tuple/list structure."""
+    if isinstance(v, tuple):
+        return tuple(_map_argument(x, leaf) for x in v)
+    if isinstance(v, list):
+        return [_map_argument(x, leaf) for x in v]
+    return leaf(v)
+
+
+def _freeze_leaf(v: Any) -> Any:
     if v is None or isinstance(v, (bool, int, float, str, torch.dtype)):
         return v
     if isinstance(v, torch.Tensor):
@@ -96,20 +122,31 @@ def _freeze_value(v: Any) -> Any:
             dtype=v.dtype,
             device_index=v.device.index if v.device.index is not None else 0,
         )
-    if isinstance(v, tuple):
-        return tuple(_freeze_value(x) for x in v)
-    if isinstance(v, list):
-        return [_freeze_value(x) for x in v]
     raise _Unfreezable
 
 
+def _freeze_value(v: Any) -> Any:
+    return _map_argument(v, _freeze_leaf)
+
+
 def materialize_value(v: Any) -> Any:
+    return _map_argument(
+        v, lambda x: x.materialize() if isinstance(x, TensorMeta) else x
+    )
+
+
+def scratch_value(v: Any) -> Any:
+    return _map_argument(
+        v, lambda x: x.make_scratch() if isinstance(x, TensorMeta) else x
+    )
+
+
+def _argument_signature(v: Any) -> Any:
+    """Hashable layout and scalar values of a frozen argument, ignoring pointers."""
     if isinstance(v, TensorMeta):
-        return v.materialize()
-    if isinstance(v, tuple):
-        return tuple(materialize_value(x) for x in v)
-    if isinstance(v, list):
-        return [materialize_value(x) for x in v]
+        return v.layout_key()
+    if isinstance(v, (tuple, list)):
+        return tuple(_argument_signature(x) for x in v)
     return v
 
 
@@ -198,9 +235,7 @@ def stage_signature(
                 raise ValueError("null or aliased stage tensor")
             spans.append((start, end))
             slots[start] = i
-            layout.append(
-                (start % 16, arg.shape, arg.stride, arg.dtype, arg.device_index)
-            )
+            layout.append((start % 16, *arg.layout_key()))
         elif isinstance(arg, (tuple, list)):
             raise ValueError("stage requires flat arguments")
         else:
@@ -226,7 +261,8 @@ def region_signature(
         if any(start < hi and end > lo for lo, hi in spans):
             raise ValueError("aliasing region inputs or outputs")
         spans.append((start, end))
-        layout.append((t.device_index, str(t.dtype), t.shape, t.stride, start % 16))
+        shape, stride, dtype, device = t.layout_key()
+        layout.append((device, str(dtype), shape, stride, start % 16))
     return repr((len(args), layout))
 
 

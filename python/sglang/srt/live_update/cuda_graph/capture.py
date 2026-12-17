@@ -3,16 +3,17 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
-from typing import Any, Callable, Optional, Sequence
+from typing import Callable, Optional, Sequence
 
 import torch
 
 from sglang.srt.live_update.cuda_graph import arguments, driver, rank, topology
 from sglang.srt.live_update.cuda_graph.registry import (
     OpSite,
-    TensorMeta,
+    _argument_signature,
     get_registry,
     materialize_value,
+    scratch_value,
 )
 from sglang.srt.live_update.cuda_graph.spec import (
     GraphUpdateRefused,
@@ -86,29 +87,12 @@ def probe_collective(
     return launches
 
 
-def _dummy_like(v: Any) -> Any:
-    """Fresh scratch CUDA tensors matching ``TensorMeta`` shapes/dtypes, for eager warmup without touching live buffers."""
-    if isinstance(v, TensorMeta):
-        device = f"cuda:{v.device_index}"
-        if 0 in v.shape:
-            return torch.empty(v.shape, dtype=v.dtype, device=device)
-        max_elem = sum((s - 1) * st for s, st in zip(v.shape, v.stride) if s > 0)
-        buf = torch.zeros(max_elem + 1, dtype=v.dtype, device=device)
-        return buf.as_strided(v.shape, v.stride)
-    if isinstance(v, tuple):
-        return tuple(_dummy_like(x) for x in v)
-    if isinstance(v, list):
-        return [_dummy_like(x) for x in v]
-    return v
-
-
-def _shape_sig(v: Any) -> Any:
-    """Signature ignoring GPU pointers so warmup runs once per distinct (shape, stride, dtype, scalar) combination."""
-    if isinstance(v, TensorMeta):
-        return (v.shape, v.stride, v.dtype, v.device_index)
-    if isinstance(v, (tuple, list)):
-        return tuple(_shape_sig(x) for x in v)
-    return v
+def _warmup_key(site: OpSite) -> tuple:
+    """Deduplicate calls to the same launcher regardless of keyword order."""
+    return (
+        _argument_signature(site.args),
+        tuple((k, _argument_signature(v)) for k, v in sorted(site.kwargs.items())),
+    )
 
 
 @dataclass
@@ -195,17 +179,14 @@ def capture_op_params(
     if warmup:
         # Warm up once per distinct shape/dtype/scalar signature on scratch tensors so lazy JIT builds,
         # cuFuncSetAttribute (e.g. >48 KB dynamic smem), and static tables all happen outside capture.
-        seen_sigs: set = set()
+        seen_keys: set = set()
         for site in sites:
-            sig = (
-                _shape_sig(site.args),
-                tuple((k, _shape_sig(v)) for k, v in sorted(site.kwargs.items())),
-            )
-            if sig in seen_sigs:
+            key = _warmup_key(site)
+            if key in seen_keys:
                 continue
-            seen_sigs.add(sig)
-            w_args = _dummy_like(site.args)
-            w_kwargs = {k: _dummy_like(v) for k, v in site.kwargs.items()}
+            seen_keys.add(key)
+            w_args = scratch_value(site.args)
+            w_kwargs = {k: scratch_value(v) for k, v in site.kwargs.items()}
             new_fn(*w_args, **w_kwargs)
         torch.cuda.synchronize()
 

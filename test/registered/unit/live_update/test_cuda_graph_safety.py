@@ -2,6 +2,7 @@
 
 import os
 import unittest
+from dataclasses import replace
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
@@ -15,6 +16,7 @@ from sglang.kernels.ops.activation.activation import (  # noqa: E402
     silu_and_mul,
 )
 from sglang.srt.live_update.cuda_graph import driver, rank, rpc  # noqa: E402
+from sglang.srt.live_update.cuda_graph.capture import _warmup_key  # noqa: E402
 from sglang.srt.live_update.cuda_graph.probe import (  # noqa: E402
     ReplayCheck,
     probe,
@@ -26,7 +28,14 @@ from sglang.srt.live_update.cuda_graph.probe import (  # noqa: E402
     verify_swap,
 )
 from sglang.srt.live_update.cuda_graph.rank import graph_swaps  # noqa: E402
-from sglang.srt.live_update.cuda_graph.registry import get_registry  # noqa: E402
+from sglang.srt.live_update.cuda_graph.registry import (  # noqa: E402
+    OpSite,
+    TensorMeta,
+    _freeze_value,
+    get_registry,
+    materialize_value,
+    scratch_value,
+)
 from sglang.srt.live_update.cuda_graph.spec import (  # noqa: E402
     GraphAction,
     GraphPlan,
@@ -52,6 +61,31 @@ PLAN = rpc._kernel_plan(PARAMS)
 
 
 class TestGraphCoordination(CustomTestCase):
+    def test_warmup_key_ignores_addresses_and_keyword_order(self):
+        meta = TensorMeta(1024, (2, 3), (8, 1), torch.float32, 0)
+        site = OpSite("op", (), ([meta],), {"out": meta, "scale": 2})
+        other = replace(meta, ptr=2048)
+        same = OpSite("op", (), ([other],), {"scale": 2, "out": other})
+        keys = {_warmup_key(site)}
+        self.assertIn(_warmup_key(same), keys)
+        for change in (
+            dict(shape=(3, 3)),
+            dict(stride=(3, 1)),
+            dict(dtype=torch.float16),
+            dict(device_index=1),
+        ):
+            different = replace(site, args=([replace(meta, **change)],))
+            self.assertNotIn(_warmup_key(different), keys)
+        scaled = replace(site, kwargs={"out": meta, "scale": 3})
+        self.assertNotIn(_warmup_key(scaled), keys)
+
+    def test_storage_span_counts_padding_but_not_broadcast_repeats(self):
+        meta = TensorMeta(1024, (2, 3), (8, 1), torch.float32, 0)
+        self.assertEqual(meta.storage_numel(), 11)
+        self.assertEqual(replace(meta, stride=(0, 1)).storage_numel(), 3)
+        self.assertEqual(replace(meta, shape=(0, 3)).storage_numel(), 0)
+        self.assertEqual(replace(meta, shape=(), stride=()).storage_numel(), 1)
+
     def test_bench_details_cover_only_sampled_graphs(self):
         step = GraphStep(Mock())
         step.updater.registry.entries.return_value = [
@@ -214,6 +248,22 @@ class TestGraphSafety(CustomTestCase):
             pdl_safe=True,
             communication=KernelCommunication.LOCAL,
         )
+
+    def test_scratch_is_independent_but_materialize_reuses_storage(self):
+        live = torch.ones((2, 8), device="cuda")[:, 1:4]
+        frozen = _freeze_value(([live], 3))
+        scratch = scratch_value(frozen)
+        self.assertIsInstance(scratch, tuple)
+        self.assertIsInstance(scratch[0], list)
+        self.assertEqual(scratch[1], 3)
+        buf = scratch[0][0]
+        self.assertEqual(buf.stride(), live.stride())
+        self.assertTrue(torch.equal(buf, torch.zeros_like(live)))
+        buf.fill_(5)
+        view = materialize_value(frozen)[0][0]
+        self.assertEqual(view.data_ptr(), live.data_ptr())
+        self.assertEqual(view.stride(), live.stride())
+        self.assertTrue(torch.equal(view, torch.ones_like(live)))
 
     def capture(self, rows, fn=silu_and_mul):
         x = torch.randn(rows, 128, dtype=torch.bfloat16, device="cuda")

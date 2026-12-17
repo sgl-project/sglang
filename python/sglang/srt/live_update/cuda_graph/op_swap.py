@@ -18,6 +18,7 @@ from sglang.srt.live_update.cuda_graph.capture import (
 from sglang.srt.live_update.cuda_graph.registry import (
     OpSite,
     _freeze_value,
+    _map_argument,
     _Unfreezable,
     get_registry,
     stage_signature,
@@ -30,13 +31,7 @@ from sglang.srt.live_update.cuda_graph.spec import (
 
 
 def _clone_value(v: Any) -> Any:
-    if isinstance(v, torch.Tensor):
-        return v.clone()
-    if isinstance(v, tuple):
-        return tuple(_clone_value(x) for x in v)
-    if isinstance(v, list):
-        return [_clone_value(x) for x in v]
-    return v
+    return _map_argument(v, lambda x: x.clone() if isinstance(x, torch.Tensor) else x)
 
 
 def _copy_back(dst: Any, src: Any) -> None:
