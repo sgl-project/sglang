@@ -9,7 +9,6 @@ from sglang.srt.hardware_backend.npu.attention import dsa_index_k
 from sglang.srt.layers.dcp import layout as dcp_layout
 from sglang.srt.mem_cache import kv_cache_configurator
 from sglang.srt.runtime_context import get_parallel
-from sglang.srt.speculative.spec_info import SpeculativeAlgorithm
 from sglang.test.ci.ci_register import register_cpu_ci
 
 register_cpu_ci(est_time=2, suite="base-a-test-cpu")
@@ -17,24 +16,13 @@ register_cpu_ci(est_time=2, suite="base-a-test-cpu")
 
 class TestNpuDcpIndexK(unittest.TestCase):
     @patch.object(kv_cache_configurator, "_is_npu", True)
-    @patch.object(
-        kv_cache_configurator.KVCacheConfigurator,
-        "_resolve_kv_shard",
-        lambda self: None,
-    )
     def test_kimi_k31_target_pool_follows_mla_kv_layout(self):
         hf_config = SimpleNamespace(
             architectures=["KimiK31ForConditionalGeneration"], index_topk=2048
         )
-        hf_config.get_text_config = lambda: hf_config
         kvc = object.__new__(kv_cache_configurator.KVCacheConfigurator)
-        kvc.model_config = SimpleNamespace(
-            hf_config=hf_config, linear_attn_registry_result=None
-        )
-        kvc.model = kvc.spec_aux_config = None
+        kvc.model_config = SimpleNamespace(hf_config=hf_config)
         kvc.use_mla_backend = True
-        kvc.spec_algorithm = SpeculativeAlgorithm.NONE
-        kvc.layer_info = SimpleNamespace(draft_owns_its_depth=False)
 
         pool_types = dict(
             mha_pool_class=object, mla_pool_class=object, dsa_pool_class=object
@@ -48,11 +36,9 @@ class TestNpuDcpIndexK(unittest.TestCase):
                     attn_dcp_size=dcp_size, enable_dsa_cache_layer_split=False
                 ),
                 # The draft may share the process after the target enabled sharding.
-                patch.object(dcp_layout, "_dsa_shards_index_k", is_draft),
+                patch.object(dcp_layout, "_dsa_shards_index_k", dcp_size > 1),
                 patch.object(memory_pool_npu, "NPUDSATokenToKVPool") as pool,
             ):
-                kvc.__post_init__()
-                self.assertEqual(dcp_layout.dsa_shards_index_k(), dcp_size > 1)
                 kvc._hybrid_full_attention_pool_class(**pool_types)()
                 pool.assert_called_once_with(**kwargs)
 

@@ -515,14 +515,6 @@ class KVCacheConfigurator:
     _unified_sized: Any = field(init=False, default=None)
 
     @property
-    def _npu_kimi_k31_target(self) -> bool:
-        return (
-            _is_npu
-            and not self.is_draft_worker
-            and is_kimi_k31(self.model_config.hf_config)
-        )
-
-    @property
     def use_combined_kv_buffer(self) -> bool:
         return (
             get_bool_env_var("SGLANG_NPU_USE_FLASH_MLA", "False")
@@ -582,10 +574,6 @@ class KVCacheConfigurator:
                 self.model,
                 use_mla_backend=self.use_mla_backend,
             )
-        if self._npu_kimi_k31_target and get_parallel().attn_dcp_size > 1:
-            from sglang.srt.layers.dcp.layout import set_dsa_shards_index_k
-
-            set_dsa_shards_index_k()
 
     def hybrid_swa_token_capacity(
         self,
@@ -3417,9 +3405,10 @@ class KVCacheConfigurator:
                     NPUDSATokenToKVPool,
                 )
 
-                if self._npu_kimi_k31_target:
-                    # Both PD peers register target Index-K with the MLA KV,
-                    # including a Prefill peer that runs without DCP.
+                # Both peers need the same KV layout even when Prefill uses DCP=1.
+                if not self.is_draft_worker and is_kimi_k31(
+                    self.model_config.hf_config
+                ):
                     return partial(NPUDSATokenToKVPool, index_k_follows_kv=True)
                 return NPUDSATokenToKVPool
             return dsa_pool_class
