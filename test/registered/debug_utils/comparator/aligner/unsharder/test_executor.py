@@ -40,6 +40,13 @@ def _name_tensors(
     return [apply_dim_names(t, names) for t in tensors]
 
 
+def _cp_tp_rank(cp_rank: int, tp_rank: int, *, tp_size: int):
+    return {
+        ParallelAxis.CP: AxisInfo(axis_rank=cp_rank, axis_size=2),
+        ParallelAxis.TP: AxisInfo(axis_rank=tp_rank, axis_size=tp_size),
+    }
+
+
 class TestExecuteUnsharderPlan:
     def test_tp4_concat(self) -> None:
         full_tensor = torch.randn(2, 8, 16)
@@ -106,12 +113,7 @@ class TestExecuteUnsharderPlan:
         parallel_infos = []
         for cp_rank in range(2):
             for tp_rank in range(4):
-                parallel_infos.append(
-                    {
-                        ParallelAxis.CP: AxisInfo(axis_rank=cp_rank, axis_size=2),
-                        ParallelAxis.TP: AxisInfo(axis_rank=tp_rank, axis_size=4),
-                    }
-                )
+                parallel_infos.append(_cp_tp_rank(cp_rank, tp_rank, tp_size=4))
 
         plans = compute_unsharder_plan(dim_specs, parallel_infos)
         assert len(plans) == 2
@@ -145,12 +147,7 @@ class TestExecuteUnsharderPlan:
             tp_chunks = list(cp_chunks[cp_rank].chunk(2, dim=2))
             for tp_rank in range(2):
                 tensors.append(tp_chunks[tp_rank])
-                parallel_infos.append(
-                    {
-                        ParallelAxis.CP: AxisInfo(axis_rank=cp_rank, axis_size=2),
-                        ParallelAxis.TP: AxisInfo(axis_rank=tp_rank, axis_size=2),
-                    }
-                )
+                parallel_infos.append(_cp_tp_rank(cp_rank, tp_rank, tp_size=2))
 
         dim_specs = parse_dims("b s[cp] h[tp]").dims
         plans = compute_unsharder_plan(dim_specs, parallel_infos)
@@ -187,12 +184,7 @@ class TestExecuteUnsharderPlan:
         parallel_infos = []
         for cp_rank, tp_rank in scrambled_assignment:
             tensors.append(shard_map[(cp_rank, tp_rank)])
-            parallel_infos.append(
-                {
-                    ParallelAxis.CP: AxisInfo(axis_rank=cp_rank, axis_size=2),
-                    ParallelAxis.TP: AxisInfo(axis_rank=tp_rank, axis_size=2),
-                }
-            )
+            parallel_infos.append(_cp_tp_rank(cp_rank, tp_rank, tp_size=2))
 
         dim_specs = parse_dims("b s[cp] h[tp]").dims
         plans = compute_unsharder_plan(dim_specs, parallel_infos)
@@ -339,22 +331,10 @@ class TestPickOperation:
         dim_specs = parse_dims("h[tp] # cp:replicated").dims
         replicated = frozenset({ParallelAxis.CP})
         parallel_infos: list[dict[ParallelAxis, AxisInfo]] = [
-            {
-                ParallelAxis.CP: AxisInfo(axis_rank=0, axis_size=2),
-                ParallelAxis.TP: AxisInfo(axis_rank=0, axis_size=2),
-            },
-            {
-                ParallelAxis.CP: AxisInfo(axis_rank=1, axis_size=2),
-                ParallelAxis.TP: AxisInfo(axis_rank=0, axis_size=2),
-            },
-            {
-                ParallelAxis.CP: AxisInfo(axis_rank=0, axis_size=2),
-                ParallelAxis.TP: AxisInfo(axis_rank=1, axis_size=2),
-            },
-            {
-                ParallelAxis.CP: AxisInfo(axis_rank=1, axis_size=2),
-                ParallelAxis.TP: AxisInfo(axis_rank=1, axis_size=2),
-            },
+            _cp_tp_rank(0, 0, tp_size=2),
+            _cp_tp_rank(1, 0, tp_size=2),
+            _cp_tp_rank(0, 1, tp_size=2),
+            _cp_tp_rank(1, 1, tp_size=2),
         ]
 
         plans = compute_unsharder_plan(
@@ -384,12 +364,7 @@ class TestPickOperation:
         for cp_rank in range(2):
             for tp_rank in range(2):
                 tensors.append(cp_chunks[cp_rank].clone())
-                parallel_infos.append(
-                    {
-                        ParallelAxis.CP: AxisInfo(axis_rank=cp_rank, axis_size=2),
-                        ParallelAxis.TP: AxisInfo(axis_rank=tp_rank, axis_size=2),
-                    }
-                )
+                parallel_infos.append(_cp_tp_rank(cp_rank, tp_rank, tp_size=2))
 
         dim_specs = parse_dims("b s[cp] d # tp:replicated").dims
         replicated = frozenset({ParallelAxis.TP})
@@ -416,12 +391,7 @@ class TestPickOperation:
         for cp_rank in range(2):
             for tp_rank in range(2):
                 tensors.append(full_tensor.clone())
-                parallel_infos.append(
-                    {
-                        ParallelAxis.CP: AxisInfo(axis_rank=cp_rank, axis_size=2),
-                        ParallelAxis.TP: AxisInfo(axis_rank=tp_rank, axis_size=2),
-                    }
-                )
+                parallel_infos.append(_cp_tp_rank(cp_rank, tp_rank, tp_size=2))
 
         dim_specs = parse_dims("b h d # cp:replicated tp:replicated").dims
         replicated = frozenset({ParallelAxis.CP, ParallelAxis.TP})
@@ -729,12 +699,7 @@ class TestReduceSum:
         for cp_rank in range(2):
             for tp_rank in range(2):
                 tensors.append(cp_chunks[cp_rank] * 0.5)
-                parallel_infos.append(
-                    {
-                        ParallelAxis.CP: AxisInfo(axis_rank=cp_rank, axis_size=2),
-                        ParallelAxis.TP: AxisInfo(axis_rank=tp_rank, axis_size=2),
-                    }
-                )
+                parallel_infos.append(_cp_tp_rank(cp_rank, tp_rank, tp_size=2))
 
         dim_specs = parse_dims("b s[cp] h[tp:partial]").dims
         plans = compute_unsharder_plan(dim_specs, parallel_infos)
