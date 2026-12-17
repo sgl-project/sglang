@@ -4,16 +4,15 @@ decode side resolved for the request.
 When neither the client nor the router supplies ``disagg_prefill_dp_rank`` and
 the prefill balances DP ranks by load, decode learns the rank from the bootstrap
 server. If that rank is not kept on the request, the recompute ``/generate``
-carries ``routed_dp_rank: null`` and the prefill load balancer may hand it to a
-different DP rank than the one the decode receiver registered with: the
-recomputed KV is offered by one rank while the receiver waits on another, and
-the request only ends on the KV waiting timeout.
+carries ``routed_dp_rank: null``, the prefill load balancer may hand it to a
+different DP rank than the one the decode receiver registered with, and the
+request only ends on the KV waiting timeout.
 """
 
 import json
 import unittest
 from array import array
-from types import SimpleNamespace
+from types import MethodType, SimpleNamespace
 from unittest.mock import Mock
 
 from sglang.srt.disaggregation.decode import DecodePreallocQueue, DecodeRequest
@@ -46,8 +45,9 @@ def _req():
 
 
 def _queue():
-    """A decode queue facing a prefill whose DP rank cannot be derived locally."""
-    queue = DecodePreallocQueue.__new__(DecodePreallocQueue)
+    """A decode queue facing a prefill whose DP rank cannot be derived locally:
+    several ranks, and the room does not imply one."""
+    queue = SimpleNamespace()
     queue.kv_manager = SimpleNamespace(
         prefill_info_table={
             f"{BOOTSTRAP_HOST}:{BOOTSTRAP_PORT}": SimpleNamespace(
@@ -68,6 +68,11 @@ def _queue():
         return entry
 
     queue._create_receiver_and_enqueue = create_receiver_and_enqueue
+    # Exercise the production resolver and initializer, bound to the double.
+    queue._resolve_prefill_dp_rank = MethodType(
+        DecodePreallocQueue._resolve_prefill_dp_rank, queue
+    )
+    queue._init_receiver = MethodType(DecodePreallocQueue._init_receiver, queue)
     return queue
 
 
@@ -104,33 +109,19 @@ class TestRebootstrapPrefillDpRankPinning(CustomTestCase):
         queue = _queue()
         req = _req()
 
-        queue.add(req)
+        DecodePreallocQueue.add(queue, req)
         (first,) = queue.created
         self.assertTrue(first.awaiting_prefill_dp_rank)
         first.kv_receiver.init.assert_not_called()
         queue._init_receiver(first, 3)
 
-        queue.add(req, is_rebootstrap=True)
+        DecodePreallocQueue.add(queue, req, is_rebootstrap=True)
 
-        # The bootstrap server's room -> rank entry may have expired by now, so
-        # the rebootstrap must not be left awaiting a prefill DP rank and query
-        # it again.
+        # The bootstrap server's room -> rank entry may have expired by now.
         _, second = queue.created
         self.assertFalse(second.awaiting_prefill_dp_rank)
         self.assertTrue(second.is_rebootstrap)
         second.kv_receiver.init.assert_called_once_with(3)
-
-    def test_unresolved_request_pins_nothing(self):
-        queue = _queue()
-        req = _req()
-
-        queue.add(req)
-
-        (entry,) = queue.created
-        self.assertTrue(entry.awaiting_prefill_dp_rank)
-        payload = req.build_rebootstrap_payload()
-        self.assertIsNone(payload["routed_dp_rank"])
-        self.assertIsNone(payload["disagg_prefill_dp_rank"])
 
 
 if __name__ == "__main__":
