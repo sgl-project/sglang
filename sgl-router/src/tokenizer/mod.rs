@@ -141,6 +141,29 @@ fn media_tag(source: &str) -> [u32; MEDIA_TAG_LEN] {
     tag
 }
 
+/// Resolve a single-token media placeholder string to its token ID across all
+/// tokenizer backends (including backends such as tiktoken-rs that do not
+/// implement `token_to_id`).
+pub(crate) fn resolve_media_token_id(tokenizer: &Tokenizer, placeholder: &str) -> Option<u32> {
+    if let Ok(Some(id)) = tokenizer.token_to_id(placeholder) {
+        return Some(id);
+    }
+    let encoding = tokenizer
+        .encode_segments(&[EncodeSegment::control(placeholder)])
+        .ok()?;
+    let [id] = encoding.token_ids() else {
+        return None;
+    };
+    let is_special = match tokenizer.special_token_ids() {
+        Ok(specials) => specials.contains(id),
+        Err(_) => tokenizer
+            .encode_segments(&[EncodeSegment::ordinary(placeholder)])
+            .ok()
+            .is_some_and(|plain| plain.token_ids() != [*id]),
+    };
+    is_special.then_some(*id)
+}
+
 /// Ids of [`MEDIA_TOKENS`] declared by a `tokenizer.json`.
 fn media_token_ids(tokenizer_json: &serde_json::Value) -> Vec<u32> {
     tokenizer_json["added_tokens"]
@@ -283,7 +306,7 @@ impl TokenizerRegistry {
                     me.chat_model.deepseek = model.deepseek;
                     if let Some(token) = processor.media_placeholders().image {
                         if let Some(tokenizer) = me.get(&m.id) {
-                            if let Ok(Some(id)) = tokenizer.token_to_id(token) {
+                            if let Some(id) = resolve_media_token_id(&tokenizer, token) {
                                 if !me.media_token_ids.contains(&id) {
                                     me.media_token_ids.push(id);
                                 }

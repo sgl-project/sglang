@@ -618,7 +618,7 @@ impl ChatFormatter {
         let mut placeholders = media_placeholders(tokenizer);
         if let Some(processor) = self.processor.as_ref() {
             if let Some(token) = processor.media_placeholders().image {
-                if let Ok(Some(id)) = tokenizer.token_to_id(token) {
+                if let Some(id) = super::resolve_media_token_id(tokenizer, token) {
                     if !placeholders.contains(&id) {
                         placeholders.push(id);
                     }
