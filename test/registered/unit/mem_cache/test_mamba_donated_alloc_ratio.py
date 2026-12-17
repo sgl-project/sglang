@@ -670,6 +670,26 @@ class TestExtraMambaCacheSizing(CustomTestCase):
             )
         self.assertEqual(self._size(0, max_running_requests=2), (9, 80 << 20))
 
+    def test_kvarn_speculative_auto_cap(self):
+        options = {
+            "kv_dtype": "kvarn_k4v4_g128",
+            "max_running_requests": 2,
+            "draft_tokens": 2,
+        }
+        # Two requests: 4 state slots plus padding, 2 scratch rows plus
+        # padding. Each state is 4 MiB and each snapshot row is 8 MiB.
+        self.assertEqual(self._size(0, total_mib=360, **options), (4, 316 << 20))
+        self.assertEqual(
+            self._size(0, total_mib=360, tuple_bytes_per_req=1 << 20, **options),
+            (4, 337 << 20),
+        )
+        # Preserve both a tighter joint budget and an explicit override.
+        self.assertEqual(self._size(0, **options), (3, 88 << 20))
+        self.assertEqual(
+            self._size(0, total_mib=360, max_mamba_cache_size=7, **options),
+            (7, 304 << 20),
+        )
+
     def test_auto_capacity_reserves_backend_state(self):
         self.assertEqual(self._size(0), (9, 80 << 20))
         self.assertEqual(self._size(4 << 20), (4, 80 << 20))

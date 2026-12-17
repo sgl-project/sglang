@@ -45,16 +45,20 @@ def profile(
     draft_ring,
     dtype="auto",
     chunk=8192,
+    hidden_size=4096,
+    model_dtype=torch.float16,
     draft=False,
 ):
     configurator = kcc.KVCacheConfigurator.__new__(kcc.KVCacheConfigurator)
     configurator.device = "cpu"
     configurator.kv_cache_dtype_str = dtype
-    configurator.model_dtype = torch.float16
+    configurator.model_dtype = model_dtype
     configurator.is_draft_worker = draft
     configurator.gpu_id = 0
     configurator.mambaish_config = None
-    configurator.model_config = SimpleNamespace(is_multimodal=True, hidden_size=4096)
+    configurator.model_config = SimpleNamespace(
+        is_multimodal=True, hidden_size=hidden_size
+    )
     schedule = SimpleNamespace(
         mem_fraction_static=mem_fraction_static,
         prefill_max_requests=None,
@@ -111,6 +115,14 @@ class TestBudgetHint(CustomTestCase):
         self.assertEqual(profile(0.99, **budget), (3328 - 192) << 20)
         self.assertEqual(profile(0.99, chunk=-1, **budget), (3328 - 384) << 20)
         self.assertEqual(profile(1.0, draft=True, **budget), 3328 << 20)
+        self.assertEqual(profile(1.0, chunk=4096, **budget), (3328 - 96) << 20)
+        self.assertEqual(
+            profile(1.0, hidden_size=8192, model_dtype=torch.bfloat16, **budget),
+            (3328 - 384) << 20,
+        )
+        self.assertEqual(
+            profile(1.0, model_dtype=torch.float32, **budget), (3328 - 384) << 20
+        )
         budget["available"] = 0.9
         with self.assertRaisesRegex(ValueError, "chunked-prefill-size"):
             profile(0.99, **budget)

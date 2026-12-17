@@ -4477,6 +4477,18 @@ class KVCacheConfigurator:
             )
             mamba_budget_bytes = mamba_budget * (1 << 30)
 
+            # Bound automatic KVarN allocations by live requests. Apply the
+            # cap after the budget solve so verify scratch is still priced.
+            kvarn_cap = None
+            requested = get_schedule().max_running_requests
+            if (
+                getattr(self, "kv_cache_dtype_str", None) in KVARN_PRESETS
+                and requested is not None
+                and not is_pd_decode
+            ):
+                live = max(1, requested // self.attn_dp_size)
+                kvarn_cap = live * self._calculate_mamba_ratio()
+
             if reserves_spec_state:
                 ratio = self._calculate_mamba_ratio()
                 D = max_speculative_num_draft_tokens()
@@ -4519,6 +4531,8 @@ class KVCacheConfigurator:
                     max_mamba_cache_size = max(
                         max_mamba_cache_size, ratio * (capped_reqs + extra_reqs)
                     )
+                if kvarn_cap is not None:
+                    max_mamba_cache_size = min(max_mamba_cache_size, kvarn_cap)
                 get_context().override(
                     "mamba_pool.memory_budget_spec",
                     max_mamba_cache_size=max_mamba_cache_size,
@@ -4539,17 +4553,8 @@ class KVCacheConfigurator:
                 slots = int(
                     (mamba_budget_bytes - fixed_state_bytes - per_slot) // per_slot
                 )
-                # Adapt PR #31967's hybrid cap only to automatic sizing. Keep
-                # the tighter budget bound and honor explicit slot overrides.
-                requested = get_schedule().max_running_requests
-                if (
-                    getattr(self, "kv_cache_dtype_str", None) in KVARN_PRESETS
-                    and requested is not None
-                    and not has_spec_dec
-                    and not is_pd_decode
-                ):
-                    live = max(1, requested // self.attn_dp_size)
-                    slots = min(slots, live * self._calculate_mamba_ratio())
+                if kvarn_cap is not None:
+                    slots = min(slots, kvarn_cap)
                 get_context().override(
                     "mamba_pool.memory_budget", max_mamba_cache_size=slots
                 )

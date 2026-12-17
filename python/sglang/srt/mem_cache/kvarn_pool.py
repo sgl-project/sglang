@@ -191,6 +191,9 @@ class KVarNPool(KVCache):
     prefix length modulo group. Completed pages are written before sharing.
     """
 
+    # The attention backend rotates and packs K/V before publishing pages.
+    supports_fused_kv_store = False
+
     def __init__(
         self,
         size: int,

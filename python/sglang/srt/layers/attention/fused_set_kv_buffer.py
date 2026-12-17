@@ -38,6 +38,11 @@ def enable_fused_set_kv_buffer(forward_batch: ForwardBatch):
     if get_parallel().dcp_enabled:
         return False
     pool = get_token_to_kv_pool()
+    # Hybrid models wrap the full-attention pool. A packed pool must
+    # handle its own KV writes even when the model computes in BF16.
+    full_pool = getattr(pool, "full_kv_pool", pool)
+    if not getattr(full_pool, "supports_fused_kv_store", True):
+        return False
     return (
         _is_cuda
         and pool.dtype == torch.bfloat16
