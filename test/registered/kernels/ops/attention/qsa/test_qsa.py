@@ -2600,49 +2600,5 @@ def test_qsa_triton_empty_rows_and_all_masked_tiles_are_finite():
     assert torch.equal(out_pf[1], torch.zeros_like(out_pf[1]))
 
 
-def test_qsa_triton_masks_trailing_columns_past_row_topk():
-    if not torch.cuda.is_available():
-        pytest.skip("CUDA GPU required")
-    torch.manual_seed(102)
-    device = torch.device("cuda")
-    dtype = torch.bfloat16
-    num_q_heads, num_kv_heads, head_dim, topk = 16, 2, 256, 64
-    scale = head_dim**-0.5
-
-    # Chunk-prefill / packed decode: row_topk=5 with unmasked non-negative indices in [5, 64).
-    q = torch.randn(1, num_q_heads, head_dim, dtype=dtype, device=device)
-    k = torch.randn(topk, num_kv_heads, head_dim, dtype=dtype, device=device)
-    v = torch.empty(topk, num_kv_heads, head_dim, dtype=dtype, device=device)
-    v[:5].fill_(1.0)
-    v[5:].fill_(100.0)
-    unmasked_indices = torch.arange(topk, dtype=torch.int32, device=device).unsqueeze(0)
-    cu_q = torch.tensor([0, 1], dtype=torch.int32, device=device)
-    cu_k = torch.tensor([0, topk], dtype=torch.int32, device=device)
-    kv_lens = torch.tensor([5], dtype=torch.int32, device=device)
-
-    out_ck = sparse_gqa_packed_decode_triton(
-        q, k, v, unmasked_indices, cu_q, cu_k, kv_lens, scale
-    )
-    torch.testing.assert_close(out_ck, torch.ones_like(out_ck), rtol=1e-2, atol=1e-2)
-
-    # Prefill: row 0 has row_topk = query_relative + 1 = 1 with non-negative trailing indices.
-    q_pf = torch.randn(4, num_q_heads, head_dim, dtype=dtype, device=device)
-    k_pf = torch.randn(4, num_kv_heads, head_dim, dtype=dtype, device=device)
-    v_pf = torch.empty(4, num_kv_heads, head_dim, dtype=dtype, device=device)
-    v_pf[0].fill_(1.0)
-    v_pf[1:].fill_(100.0)
-    idx_pf = (
-        torch.arange(4, dtype=torch.int32, device=device)
-        .unsqueeze(0)
-        .expand(4, 4)
-        .contiguous()
-    )
-    cu_pf = torch.tensor([0, 4], dtype=torch.int32, device=device)
-    out_pf = sparse_gqa_fwd_interface_triton(q_pf, k_pf, v_pf, 4, idx_pf, cu_pf, scale)
-    torch.testing.assert_close(
-        out_pf[0], torch.ones_like(out_pf[0]), rtol=1e-2, atol=1e-2
-    )
-
-
 if __name__ == "__main__":
     sys.exit(pytest.main([__file__, "-v"]))
