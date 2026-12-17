@@ -23,9 +23,10 @@ from torch import nn
 from torch.nn import functional as F
 from transformers import ModernBertConfig
 
+from sglang.srt.hf_transformers.common import get_context_length
 from sglang.srt.layers.activation import get_act_fn
 from sglang.srt.layers.linear import (
-    ColumnParallelLinear,
+    MergedColumnParallelLinear,
     QKVParallelLinear,
     RowParallelLinear,
 )
@@ -87,15 +88,9 @@ class ModernBertSelfAttention(nn.Module):
             )
 
         self.layer_id = layer_id
-        global_attn_every_n_layers = getattr(config, "global_attn_every_n_layers", 0)
-        self.global_attn_interval = max(
-            global_attn_every_n_layers,
-            1,
-        )
+        layer_type = config.layer_types[layer_id]
+        self.is_global_layer = layer_type == "full_attention"
         self.local_attention = getattr(config, "local_attention", -1)
-        self.is_global_layer = (
-            global_attn_every_n_layers <= 0 or layer_id % self.global_attn_interval == 0
-        )
 
         tp_world_size = get_parallel().tp_size
         self.total_num_heads = config.num_attention_heads
@@ -125,31 +120,58 @@ class ModernBertSelfAttention(nn.Module):
             prefix=add_prefix("out_proj", prefix),
         )
 
-        rope_parameters = getattr(config, "rope_parameters", {}) or {}
-        full_rope_parameters = rope_parameters.get("full_attention", {}) or {}
-        sliding_rope_parameters = rope_parameters.get("sliding_attention", {}) or {}
-        global_rope_theta = getattr(config, "global_rope_theta", None)
-        if global_rope_theta is None:
-            global_rope_theta = full_rope_parameters.get(
-                "rope_theta", getattr(config, "rope_theta", 10000.0)
+        # A local layer's window limits which keys a token attends to, not the
+        # angles it is rotated by: both layer kinds rotate the true token
+        # positions and only the theta differs, as in HF's per-layer-type rope.
+        # --json-model-override-args replaces a kind's whole dict, so a partial
+        # override can leave out rope_type or rope_theta. The scalar keys take
+        # precedence.
+        rope_parameters = (config.rope_parameters or {}).get(layer_type) or {}
+        rope_types = {
+            value
+            for value in (rope_parameters.get("rope_type"), rope_parameters.get("type"))
+            if value is not None
+        }
+        if not rope_types:
+            raise ValueError(
+                f"ModernBERT {layer_type} layers have no rope_type: add "
+                f'"rope_type": "default" to rope_parameters[{layer_type!r}] '
+                "(or the type the checkpoint really uses)."
             )
-        local_rope_theta = getattr(config, "local_rope_theta", None)
-        if local_rope_theta is None:
-            local_rope_theta = sliding_rope_parameters.get(
-                "rope_theta", global_rope_theta
+        unsupported = sorted(rope_types - {"default"})
+        if unsupported:
+            raise ValueError(
+                f"ModernBERT {layer_type} layers do not support "
+                f"rope_type={unsupported[0]!r}, only 'default'."
             )
-
-        if self.is_global_layer:
-            rope_theta = global_rope_theta
-            max_position_embeddings = config.max_position_embeddings
-        else:
-            rope_theta = local_rope_theta
-            max_position_embeddings = config.local_attention
+        # rope_scaling=None below: only the type and the theta reach the table,
+        # so a scaling field left in the dict would be silently dropped.
+        unused = sorted(set(rope_parameters) - {"rope_type", "type", "rope_theta"})
+        if unused:
+            raise ValueError(
+                f"ModernBERT {layer_type} layers do not apply "
+                f"rope_parameters[{layer_type!r}][{unused[0]!r}]: only 'default' "
+                "RoPE is applied, so a scaling field is refused."
+            )
+        scalar_theta = getattr(
+            config,
+            "global_rope_theta" if self.is_global_layer else "local_rope_theta",
+            None,
+        )
+        rope_theta = rope_parameters.get("rope_theta")
+        if scalar_theta is not None:
+            rope_theta = scalar_theta
+        if rope_theta is None:
+            raise ValueError(
+                f"ModernBERT {layer_type} layers have no rope_theta: set "
+                f"rope_parameters['{layer_type}']['rope_theta']."
+            )
 
         self.rotary_emb = get_rope(
             head_size=self.head_dim,
             rotary_dim=self.head_dim,
-            max_position=max_position_embeddings,
+            max_position=getattr(config, "context_len", None)
+            or get_context_length(config),
             base=rope_theta,
             rope_scaling=None,
             is_neox_style=True,
@@ -206,10 +228,12 @@ class ModernBertSelfAttention(nn.Module):
                 break
 
             cur_len = end - start
-            token_positions = torch.arange(cur_len, device=q.device)
-            local_mask = (
-                token_positions[:, None] - token_positions[None, :]
-            ).abs() <= self.local_attention_window
+            # Built in place: an int64 position difference costs 17 bytes per
+            # pair, which is GiBs of transient memory at a long prompt.
+            local_mask = torch.ones(cur_len, cur_len, dtype=torch.bool, device=q.device)
+            local_mask.tril_(self.local_attention_window).triu_(
+                -self.local_attention_window
+            )
 
             q_seq = q[start:end].transpose(0, 1).unsqueeze(0)
             k_seq = k[start:end].transpose(0, 1).unsqueeze(0)
@@ -258,8 +282,6 @@ class ModernBertSelfAttention(nn.Module):
 
         # Apply rotary embeddings
         positions = forward_batch.positions
-        max_pos = self.rotary_emb.max_position_embeddings - 1
-        positions = torch.clamp(positions, 0, max_pos)
         if q.dtype == torch.float32:
             # For float32, use forward_native to avoid precision loss
             q, k = self.rotary_emb.forward_native(positions, q, k)
@@ -286,9 +308,12 @@ class ModernBertMLP(nn.Module):
         super().__init__()
         self.intermediate_size = config.intermediate_size
         self.hidden_size = config.hidden_size
-        self.gate_up_proj = ColumnParallelLinear(
+        # The checkpoint's Wi is [input; gate], so the two halves must be
+        # sharded as separate outputs: a single ColumnParallelLinear shard of
+        # the concatenated rows would give each rank one half, not both.
+        self.gate_up_proj = MergedColumnParallelLinear(
             input_size=config.hidden_size,
-            output_size=config.intermediate_size * 2,
+            output_sizes=[config.intermediate_size, config.intermediate_size],
             bias=config.mlp_bias,
             quant_config=quant_config,
             prefix=add_prefix("gate_up_proj", prefix),
@@ -458,6 +483,9 @@ class ModernBertModel(nn.Module):
         )
 
         for name, loaded_weight in weights:
+            # A bare-encoder checkpoint has no `model.` prefix; the rules below need it.
+            if name.startswith(("layers.", "final_norm.")):
+                name = f"model.{name}"
             for src, dst in replace_rules:
                 if src in name:
                     name = name.replace(src, dst)

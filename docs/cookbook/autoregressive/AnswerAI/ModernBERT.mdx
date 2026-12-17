@@ -12,15 +12,13 @@ use_cases: [embeddings]
 
 ## Start the server
 
-Use an [SGLang installation](/docs/get-started/install) that includes ModernBERT support on a Linux machine with one NVIDIA CUDA GPU. The checkpoint is public. This command uses FP16 and the Triton attention backend. It disables prefix caching and chunked prefill so that each token can attend to the full input in the global attention layers.
+Use an [SGLang installation](/docs/get-started/install) that includes ModernBERT support on a Linux machine with one NVIDIA CUDA GPU. The checkpoint is public. This command uses FP16 and the Triton attention backend. The model turns off prefix caching and chunked prefill by itself, because its local attention layers only see tokens in the current batch.
 
 ```bash
 sglang serve \
   --model-path answerdotai/ModernBERT-base \
   --dtype float16 \
-  --attention-backend triton \
-  --disable-radix-cache \
-  --chunked-prefill-size -1
+  --attention-backend triton
 ```
 
 ## Embed a batch of texts
