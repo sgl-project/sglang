@@ -101,6 +101,32 @@ def _pad_intermediate_size(layer: Module) -> None:
     )
 
 
+def _swap_w1w3_in_place(tensor: torch.Tensor) -> None:
+    """Swap [w1; w3] -> [w3; w1] per expert in place to avoid a full-layer copy."""
+    half = tensor.shape[1] // 2
+    for i in range(tensor.shape[0]):
+        tmp = tensor[i, :half].clone()
+        tensor[i, :half].copy_(tensor[i, half:])
+        tensor[i, half:].copy_(tmp)
+
+
+def _interleave_scales(
+    scale: torch.Tensor, perm: torch.Tensor, out_rows: int
+) -> torch.Tensor:
+    """Permute and interleave per-expert E8M0 scales into one preallocated buffer."""
+    num_experts = scale.shape[0]
+    first = block_scale_interleave(scale[0].view(torch.uint8)[perm].contiguous())
+    out = torch.empty(
+        (num_experts, *first.shape), dtype=first.dtype, device=first.device
+    )
+    out[0].copy_(first)
+    for i in range(1, num_experts):
+        out[i].copy_(
+            block_scale_interleave(scale[i].view(torch.uint8)[perm].contiguous())
+        )
+    return out.view(torch.float8_e4m3fn).reshape(num_experts, out_rows, -1)
+
+
 def routed_hidden_size(layer: Module) -> int:
     """Hidden size the routed GEMM1 expects (uint8 weights hold two fp4/row)."""
     w13 = layer.w13_weight
@@ -213,7 +239,7 @@ class Mxfp4FlashinferTrtllmMoEMethod:
                 num_experts,
                 2 * intermediate_size_per_partition,
                 hidden_size // fp4_block_k,
-                dtype=torch.float32,
+                dtype=torch.float8_e8m0fnu,
             ),
             requires_grad=False,
         )
@@ -222,7 +248,7 @@ class Mxfp4FlashinferTrtllmMoEMethod:
                 num_experts,
                 hidden_size,
                 intermediate_size_per_partition // fp4_block_k,
-                dtype=torch.float32,
+                dtype=torch.float8_e8m0fnu,
             ),
             requires_grad=False,
         )
@@ -236,8 +262,6 @@ class Mxfp4FlashinferTrtllmMoEMethod:
         set_weight_attrs(w2_weight_scale, scale_attrs)
 
     def process_weights_after_loading(self, layer: Module) -> None:
-        from sglang.srt.layers.quantization.utils import reorder_w1w3_to_w3w1
-
         self._fp8.process_weights_after_loading(layer)
         layer.use_cuda_mxfp4_decode_moe = False
 
@@ -246,11 +270,40 @@ class Mxfp4FlashinferTrtllmMoEMethod:
 
         _pad_intermediate_size(layer)
 
-        w13_w, w13_s = reorder_w1w3_to_w3w1(
-            layer.w13_weight.data, layer.w13_weight_scale_inv.data
-        )
-        layer.w13_weight = Parameter(w13_w, requires_grad=False)
-        layer.w13_weight_scale_inv = Parameter(w13_s, requires_grad=False)
+        w13 = layer.w13_weight.data
+        w2 = layer.w2_weight.data
+        w13_scale = layer.w13_weight_scale_inv.data
+        w2_scale = layer.w2_weight_scale_inv.data
+        num_experts, w13_m, w2_m = w13.shape[0], w13.shape[1], w2.shape[1]
+
+        if w13_scale.dtype != torch.float8_e8m0fnu:
+            w13_scale = w13_scale.to(torch.float8_e8m0fnu)
+        if w2_scale.dtype != torch.float8_e8m0fnu:
+            w2_scale = w2_scale.to(torch.float8_e8m0fnu)
+
+        if num_experts == 0:
+            layer.w13_weight = Parameter(
+                w13.contiguous().view(torch.uint8), requires_grad=False
+            )
+            layer.w2_weight = Parameter(
+                w2.contiguous().view(torch.uint8), requires_grad=False
+            )
+            layer.w13_weight_scale_inv = Parameter(
+                w13_scale.contiguous().view(torch.float8_e4m3fn), requires_grad=False
+            )
+            layer.w2_weight_scale_inv = Parameter(
+                w2_scale.contiguous().view(torch.float8_e4m3fn), requires_grad=False
+            )
+            self._register_static_scale_ones(layer)
+            return
+
+        if not w13.is_contiguous():
+            w13 = w13.contiguous()
+        if not w2.is_contiguous():
+            w2 = w2.contiguous()
+
+        _swap_w1w3_in_place(w13)
+        _swap_w1w3_in_place(w13_scale)
 
         log_info_on_rank0(
             logger,
@@ -258,62 +311,47 @@ class Mxfp4FlashinferTrtllmMoEMethod:
             f"(layer: {self.prefix})...",
         )
 
-        w13 = layer.w13_weight.data
-        w2 = layer.w2_weight.data
-        w13_scale = layer.w13_weight_scale_inv.data
-        w2_scale = layer.w2_weight_scale_inv.data
-        num_experts = w13.shape[0]
-
-        if w13_scale.dtype == torch.float32:
-            w13_scale = w13_scale.to(torch.float8_e8m0fnu)
-            w2_scale = w2_scale.to(torch.float8_e8m0fnu)
-
         epilogue_tile_m = 128
-        g1_w, g1_s, g2_w, g2_s = [], [], [], []
         if _USE_OFFICIAL_SHUFFLE:
-            cache: dict = {}
+            perm_w13 = _maybe_get_cached_w3_w1_permute_indices(
+                {}, w13[0].view(torch.uint8), epilogue_tile_m
+            ).to(w13.device)
             for i in range(num_experts):
                 w13_u8 = w13[i].view(torch.uint8)
-                w13_s_u8 = w13_scale[i].view(torch.uint8)
+                w13_u8.copy_(w13_u8[perm_w13])
+            layer.w13_weight = Parameter(w13.view(torch.uint8), requires_grad=False)
+
+            perm_w2 = get_w2_permute_indices_with_cache(
+                {}, w2[0].view(torch.uint8), epilogue_tile_m
+            ).to(w2.device)
+            for i in range(num_experts):
                 w2_u8 = w2[i].view(torch.uint8)
-                w2_s_u8 = w2_scale[i].view(torch.uint8)
+                w2_u8.copy_(w2_u8[perm_w2])
+            layer.w2_weight = Parameter(w2.view(torch.uint8), requires_grad=False)
 
-                perm = _maybe_get_cached_w3_w1_permute_indices(
-                    cache,
-                    w13_u8,
-                    epilogue_tile_m,
-                )
-                g1_w.append(w13_u8[perm.to(w13_u8.device)].contiguous())
-                perm_sf = _maybe_get_cached_w3_w1_permute_indices(
-                    cache,
-                    w13_s_u8,
-                    epilogue_tile_m,
-                    num_elts_per_sf=16,
-                )
-                g1_s.append(
-                    block_scale_interleave(
-                        w13_s_u8[perm_sf.to(w13_s_u8.device)].contiguous()
-                    )
-                )
+            perm_w13_sf = _maybe_get_cached_w3_w1_permute_indices(
+                {},
+                w13_scale[0].view(torch.uint8),
+                epilogue_tile_m,
+                num_elts_per_sf=16,
+            ).to(w13_scale.device)
+            layer.w13_weight_scale_inv = Parameter(
+                _interleave_scales(w13_scale, perm_w13_sf, w13_m), requires_grad=False
+            )
+            del w13_scale
 
-                perm = get_w2_permute_indices_with_cache(
-                    cache,
-                    w2_u8,
-                    epilogue_tile_m,
-                )
-                g2_w.append(w2_u8[perm.to(w2_u8.device)].contiguous())
-                perm_sf = get_w2_permute_indices_with_cache(
-                    cache,
-                    w2_s_u8,
-                    epilogue_tile_m,
-                    num_elts_per_sf=16,
-                )
-                g2_s.append(
-                    block_scale_interleave(
-                        w2_s_u8[perm_sf.to(w2_s_u8.device)].contiguous()
-                    )
-                )
+            perm_w2_sf = get_w2_permute_indices_with_cache(
+                {},
+                w2_scale[0].view(torch.uint8),
+                epilogue_tile_m,
+                num_elts_per_sf=16,
+            ).to(w2_scale.device)
+            layer.w2_weight_scale_inv = Parameter(
+                _interleave_scales(w2_scale, perm_w2_sf, w2_m), requires_grad=False
+            )
+            del w2_scale
         else:
+            g1_w, g1_s, g2_w, g2_s = [], [], [], []
             for i in range(num_experts):
                 g1_w.append(shuffle_matrix_a(w13[i].view(torch.uint8), epilogue_tile_m))
                 g1_s.append(
@@ -323,21 +361,20 @@ class Mxfp4FlashinferTrtllmMoEMethod:
                 g2_s.append(
                     shuffle_matrix_sf_a(w2_scale[i].view(torch.uint8), epilogue_tile_m)
                 )
-
-        layer.w13_weight = Parameter(torch.stack(g1_w), requires_grad=False)
-        layer.w13_weight_scale_inv = Parameter(
-            torch.stack(g1_s)
-            .view(torch.float8_e4m3fn)
-            .reshape(num_experts, w13.shape[1], -1),
-            requires_grad=False,
-        )
-        layer.w2_weight = Parameter(torch.stack(g2_w), requires_grad=False)
-        layer.w2_weight_scale_inv = Parameter(
-            torch.stack(g2_s)
-            .view(torch.float8_e4m3fn)
-            .reshape(num_experts, w2.shape[1], -1),
-            requires_grad=False,
-        )
+            layer.w13_weight = Parameter(torch.stack(g1_w), requires_grad=False)
+            layer.w13_weight_scale_inv = Parameter(
+                torch.stack(g1_s)
+                .view(torch.float8_e4m3fn)
+                .reshape(num_experts, w13_m, -1),
+                requires_grad=False,
+            )
+            layer.w2_weight = Parameter(torch.stack(g2_w), requires_grad=False)
+            layer.w2_weight_scale_inv = Parameter(
+                torch.stack(g2_s)
+                .view(torch.float8_e4m3fn)
+                .reshape(num_experts, w2_m, -1),
+                requires_grad=False,
+            )
 
         self._register_static_scale_ones(layer)
         torch.cuda.empty_cache()
