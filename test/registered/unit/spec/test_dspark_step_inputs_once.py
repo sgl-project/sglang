@@ -1,6 +1,7 @@
 import os
 import unittest
 from types import SimpleNamespace
+from unittest.mock import patch
 
 import torch
 
@@ -111,6 +112,52 @@ class TestUniformVerifyWindowExtras(unittest.TestCase):
 class TestDraftSamplerVerifyIds(unittest.TestCase):
     """The folded draft tail writes [anchor | draft tokens], as the eager concat."""
 
+    def test_verify_ids_buffer_selection(self):
+        from sglang.srt.speculative.dspark_components import (
+            dspark_draft_sampler as sampler,
+        )
+
+        slot = torch.empty((2, 4), dtype=torch.int64)
+        for mid_fold, ring, supplied in (
+            (False, False, None),
+            (False, True, None),
+            (True, False, slot),
+            (True, True, slot),
+            (True, True, None),
+        ):
+            with (
+                self.subTest(
+                    mid_fold=mid_fold, ring=ring, private=supplied is not None
+                ),
+                patch.object(
+                    sampler.envs.SGLANG_OPT_DSV41_DSPARK_MID_FOLD,
+                    "get",
+                    return_value=mid_fold,
+                ),
+                patch.object(sampler, "bind_dspark_draft_strategy"),
+            ):
+                draft = sampler.DsparkDraftSampler(
+                    model=SimpleNamespace(
+                        markov_head=None, sample_from_anchor=True, confidence_head=None
+                    ),
+                    gamma=3,
+                    max_bs=2,
+                    device="cpu",
+                    noise=None,
+                    tp_sync=None,
+                    greedy_draft=True,
+                    sampling_params_table=None,
+                    fold_verify_ids=ring,
+                    verify_ids_out=supplied,
+                )
+                if supplied is not None:
+                    self.assertIs(draft.verify_ids, slot)
+                elif ring or mid_fold:
+                    self.assertEqual(draft.verify_ids.shape, slot.shape)
+                    self.assertEqual(draft.verify_ids.dtype, slot.dtype)
+                else:
+                    self.assertIsNone(draft.verify_ids)
+
     def test_tail_writes_verify_ids(self):
         from sglang.srt.speculative.dspark_components.dspark_draft import DraftParams
         from sglang.srt.speculative.dspark_components.dspark_draft_sampler import (
@@ -156,6 +203,59 @@ class TestDraftSamplerVerifyIds(unittest.TestCase):
             torch.equal(s.verify_ids[:bs], torch.cat([anchor, draft], dim=1))
         )
         self.assertTrue(bool((s.verify_ids[bs:] == -1).all()))
+
+
+class TestFusedRelayBonusGather(unittest.TestCase):
+    """_bonus_before_publish and _take_bonus_tokens gate when the bonus gather can
+    fuse into the schedule-stream seq_lens gather behind publish_ready."""
+
+    def test_bonus_before_publish_and_take_bonus_tokens(self):
+        from sglang.srt.managers import overlap_utils
+        from sglang.srt.runtime_context import get_context
+        from sglang.srt.speculative.spec_info import SpeculativeAlgorithm
+
+        device = torch.device(_device())
+        pool = SimpleNamespace(req_to_token=torch.zeros(10, 1, device=device))
+        relay = overlap_utils.FutureRelayBuffers(req_pool_size=10, device=device)
+        with patch.object(overlap_utils, "_offered_relay", relay):
+            fm = overlap_utils.FutureMap(
+                device=device,
+                spec_algo=SpeculativeAlgorithm.NONE,
+                req_to_token_pool=pool,
+            )
+        fm.publish_ready = object()
+        batch = SimpleNamespace(prefill_input_ids_cpu=None)
+        idx = torch.tensor([3, 7], device=device)
+        marked_bonus = torch.tensor([-1, -1], device=device)
+
+        relay.published_bonus = marked_bonus
+        fm.stash(idx, overlap_utils.RelayPayload(bonus_tokens=marked_bonus))
+        self.assertTrue(fm._bonus_before_publish)
+        with get_context().override_server_args(disable_overlap_schedule=False):
+            self.assertTrue(fm._gathers_bonus_with_seq_lens(batch))
+        with get_context().override_server_args(disable_overlap_schedule=True):
+            self.assertFalse(fm._gathers_bonus_with_seq_lens(batch))
+
+        eager_bonus = torch.tensor([501, 601], device=device)
+        fm.stash(idx, overlap_utils.RelayPayload(bonus_tokens=eager_bonus))
+        self.assertFalse(fm._bonus_before_publish)
+
+        relay.published_bonus = marked_bonus
+        fm.stash(idx, overlap_utils.RelayPayload(bonus_tokens=marked_bonus))
+        self.assertTrue(fm._bonus_before_publish)
+        fm.stash_bonus_tokens(idx, torch.tensor([502, 602], device=device))
+        self.assertFalse(fm._bonus_before_publish)
+
+        pregathered = torch.tensor([999, 888], device=device)
+        fm._pregathered_bonus = (idx, pregathered)
+        self.assertIs(fm._take_bonus_tokens(idx), pregathered)
+        self.assertIsNone(fm._pregathered_bonus)
+
+        fm._pregathered_bonus = (idx, pregathered)
+        taken = fm._take_bonus_tokens(idx.clone())
+        self.assertIsNot(taken, pregathered)
+        self.assertEqual(taken.tolist(), [502, 602])
+        self.assertIsNone(fm._pregathered_bonus)
 
 
 if __name__ == "__main__":
