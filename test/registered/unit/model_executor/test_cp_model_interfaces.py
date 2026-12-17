@@ -21,7 +21,7 @@ from sglang.srt.models.deepseek_v4 import DeepseekV4ForCausalLM
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase
 
-register_cpu_ci(est_time=5, suite="base-a-test-cpu")
+register_cpu_ci(est_time=3, suite="base-a-test-cpu")
 
 MODEL = "sglang.srt.models.deepseek_v4"
 BCG = "sglang.srt.layers.cp.bcg.bcg"
@@ -72,6 +72,7 @@ class TestCPModelInterfaces(CustomTestCase):
 
     def _make_capture_runner(self, cp):
         runner = prefill.PrefillCudaGraphRunner.__new__(prefill.PrefillCudaGraphRunner)
+        runner._is_full_backend = False
         runner.enable_cp_bcg_capture = cp
         runner.prefill_cp_bcg_input = DSV4CPBCGInput(
             input_embeds=torch.empty(0), positions=torch.empty(0)

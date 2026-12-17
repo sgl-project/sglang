@@ -59,35 +59,48 @@ export const Llama31Deployment = () => {
     }
   };
 
+  const normalizeSelection = (selection) => {
+    const next = { ...selection };
+    if (next.hardware === 'xeon' || next.hardware === 'arc_b') {
+      next.quantization = 'bf16';
+      next.optimization = 'basic';
+    }
+    if (next.hardware === 'arc_b' && next.modelsize === '405b') {
+      next.modelsize = '70b';
+    }
+    return next;
+  };
+
   const getDisplayOptions = (values) => {
+    const isArcB = values.hardware === 'arc_b';
     const displayOptions = {
       ...options,
       modelsize: {
         ...options.modelsize,
         items: options.modelsize.items.map(item => ({
           ...item,
-          disabled: (values.hardware === 'xeon' || values.hardware === 'arc_b') && item.id !== '8b'
+          disabled: isArcB && item.id === '405b'
         }))
       },
       category: {
         ...options.category,
         items: options.category.items.map(item => ({
           ...item,
-          disabled: values.hardware === 'arc_b' && item.id !== 'instruct'
+          disabled: false
         }))
       },
       quantization: {
         ...options.quantization,
         items: options.quantization.items.map(item => ({
           ...item,
-          disabled: (values.hardware === 'xeon' && item.id === 'fp8') || (values.hardware === 'arc_b' && item.id !== 'bf16')
+          disabled: (values.hardware === 'xeon' || isArcB) && item.id === 'fp8'
         }))
       },
       optimization: {
         ...options.optimization,
         items: options.optimization.items.map(item => ({
           ...item,
-          disabled: (values.hardware === 'xeon' || values.hardware === 'arc_b') && item.id !== 'basic'
+          disabled: (values.hardware === 'xeon' || isArcB) && item.id !== 'basic'
         }))
       }
     };
@@ -123,31 +136,17 @@ export const Llama31Deployment = () => {
   }, []);
 
   const handleRadioChange = (optionName, value) => {
-    setValues(prev => {
-      const next = { ...prev, [optionName]: value };
-      if (optionName === 'hardware' && value === 'xeon') {
-        next.modelsize = '8b';
-        next.quantization = 'bf16';
-        next.optimization = 'basic';
-      }
-      if (optionName === 'hardware' && value === 'arc_b') {
-        next.modelsize = '8b';
-        next.category = 'instruct';
-        next.quantization = 'bf16';
-        next.optimization = 'basic';
-      }
-      return next;
-    });
+    setValues(prev => normalizeSelection({ ...prev, [optionName]: value }));
   };
 
   // Generate command
   const generateCommand = () => {
-    const { hardware, optimization, modelsize, category, toolcall, quantization } = values;
+    const { hardware, optimization, modelsize, category, toolcall, quantization } = normalizeSelection(values);
 
     const isAMD = hardware === 'mi300x' || hardware === 'mi325x' || hardware === 'mi355x';
 
     const isXeon = hardware === 'xeon';
-    const effectiveModelSize = isXeon ? '8b' : modelsize;
+    const effectiveModelSize = modelsize;
 
     // Model size mapping
     const sizeMap = {
@@ -160,7 +159,7 @@ export const Llama31Deployment = () => {
 
     // Determine model path
     let modelPath;
-    if (quantization === 'fp8' && category === 'instruct' && !isXeon && hardware !== 'arc_b') {
+    if (quantization === 'fp8' && category === 'instruct' && !isXeon) {
       if (effectiveModelSize === '405b') {
         // Meta official FP8 for 405B
         modelPath = `meta-llama/Llama-3.1-${sizeToken}${categorySuffix}-FP8`;
@@ -200,9 +199,9 @@ export const Llama31Deployment = () => {
         : amdTpConfig[hardware][effectiveModelSize].bf16;
     } else if (isXeon) {
       // Intel Xeon CPU TP configuration
-      tpSize = 3;
+      tpSize = effectiveModelSize === '8b' ? 3 : 6;
     } else if (hardware === 'arc_b') {
-      tpSize = 1;
+      tpSize = effectiveModelSize === '70b' ? 8 : 1;
     } else {
       // NVIDIA GPU TP configuration
       if (effectiveModelSize === '405b') {
@@ -226,6 +225,10 @@ export const Llama31Deployment = () => {
 
     if (tpSize) {
       args.push(`--tp ${tpSize}`);
+    }
+
+    if (hardware === 'arc_b' && effectiveModelSize === '70b' && quantization === 'bf16') {
+      args.push(`--mem-fraction-static 0.85`);
     }
 
     // Add quantization flag only if not using FP8 variant model
@@ -267,17 +270,17 @@ export const Llama31Deployment = () => {
 
   // Styles - with dark mode support
   const containerStyle = { maxWidth: '900px', margin: '0 auto', display: 'flex', flexDirection: 'column', gap: '4px' };
-  const cardStyle = { padding: '8px 12px', border: `1px solid ${isDark ? '#374151' : '#e5e7eb'}`, borderLeft: `3px solid ${isDark ? '#E85D4D' : '#D45D44'}`, borderRadius: '4px', display: 'flex', alignItems: 'center', gap: '12px', background: isDark ? '#1f2937' : '#fff' };
-  const titleStyle = { fontSize: '13px', fontWeight: '600', minWidth: '140px', flexShrink: 0, color: isDark ? '#e5e7eb' : 'inherit' };
+  const cardStyle = { padding: '8px 12px', border: `1px solid ${isDark ? '#323232' : '#e5e5e5'}`, borderLeft: '3px solid #D45D44', borderRadius: '4px', display: 'flex', alignItems: 'center', gap: '12px', background: isDark ? '#242424' : '#ffffff' };
+  const titleStyle = { fontSize: '13px', fontWeight: '600', minWidth: '140px', flexShrink: 0, color: isDark ? '#ededed' : 'inherit' };
   const itemsStyle = { display: 'flex', rowGap: '2px', columnGap: '6px', flexWrap: 'wrap', alignItems: 'center', flex: 1 };
-  const labelBaseStyle = { padding: '4px 10px', border: `1px solid ${isDark ? '#9ca3af' : '#d1d5db'}`, borderRadius: '3px', cursor: 'pointer', display: 'inline-flex', flexDirection: 'column', alignItems: 'center', justifyContent: 'center', fontWeight: '500', fontSize: '13px', transition: 'all 0.2s', userSelect: 'none', minWidth: '45px', textAlign: 'center', flex: 1, background: isDark ? '#374151' : '#fff', color: isDark ? '#e5e7eb' : 'inherit' };
+  const labelBaseStyle = { padding: '4px 10px', border: `1px solid ${isDark ? '#3f3f3f' : '#d4d4d4'}`, borderRadius: '3px', cursor: 'pointer', display: 'inline-flex', flexDirection: 'column', alignItems: 'center', justifyContent: 'center', fontWeight: '500', fontSize: '13px', transition: 'all 0.2s', userSelect: 'none', minWidth: '45px', textAlign: 'center', flex: 1, background: isDark ? '#181818' : '#ffffff', color: isDark ? '#ededed' : 'inherit' };
   const checkedStyle = { background: '#D45D44', color: 'white', borderColor: '#D45D44' };
   const disabledStyle = { cursor: 'not-allowed', opacity: 0.5 };
   const subtitleStyle = { display: 'block', fontSize: '9px', marginTop: '1px', lineHeight: '1.1', opacity: 0.7 };
-  const commandDisplayStyle = { flex: 1, padding: '12px 16px', background: isDark ? '#111827' : '#f5f5f5', borderRadius: '6px', fontFamily: "'Menlo', 'Monaco', 'Courier New', monospace", fontSize: '12px', lineHeight: '1.5', color: isDark ? '#e5e7eb' : '#374151', whiteSpace: 'pre-wrap', overflowX: 'auto', margin: 0, border: `1px solid ${isDark ? '#374151' : '#e5e7eb'}` };
+  const commandDisplayStyle = { flex: 1, padding: '12px 16px', background: isDark ? '#141415' : '#f5f5f5', borderRadius: '6px', fontFamily: "'Menlo', 'Monaco', 'Courier New', monospace", fontSize: '12px', lineHeight: '1.5', color: isDark ? '#ededed' : '#171717', whiteSpace: 'pre-wrap', overflowX: 'auto', margin: 0, border: `1px solid ${isDark ? '#323232' : '#e5e5e5'}` };
 
   return (
-    <div style={containerStyle} className="not-prose">
+    <div style={containerStyle} className="not-prose sg-command-visualizer sg-legacy-plate">
       {Object.entries(getDisplayOptions(values)).map(([key, option]) => (
         <div key={key} style={cardStyle}>
           <div style={titleStyle}>{option.title}</div>

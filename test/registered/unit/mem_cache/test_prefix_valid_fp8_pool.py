@@ -7,13 +7,16 @@ from unittest.mock import patch
 import torch
 
 from sglang.kernels.ops.quantization.fp8_kernel import fp8_dtype, is_fp8_fnuz
+from sglang.srt.mem_cache.kv.decl import MHAGeometry
 from sglang.srt.mem_cache.kv.layout.mha import DraftMHAView, MHASubPoolSpec
 from sglang.srt.mem_cache.layout.fused_draft import (
-    DenseDraftRegion,
     FusedDraftPlacement,
 )
-from sglang.srt.mem_cache.memory_pool import MHATokenToKVPool, _resolve_fused_scale
-from sglang.srt.utils.device import is_hip
+from sglang.srt.mem_cache.memory_pool import (
+    MHATokenToKVPool,
+    _fp8_no_scale_fused,
+    _resolve_fused_scale,
+)
 from sglang.test.ci.ci_register import register_amd_ci, register_cuda_ci
 from sglang.test.kernels.prefix_valid import (
     assert_bytes_equal,
@@ -21,7 +24,7 @@ from sglang.test.kernels.prefix_valid import (
     make_kv_cache,
 )
 from sglang.test.test_utils import CustomTestCase
-from sglang.test.unified_allocator_fixtures import arena_of
+from sglang.test.unified_allocator_fixtures import arena_of, draft_part
 
 # Preserve the original GPU lanes; the kernel file retains the other 25 seconds.
 register_cuda_ci(est_time=15, stage="base-b-kernel-unit", runner_config="1-gpu-small")
@@ -29,7 +32,6 @@ register_cuda_ci(est_time=15, stage="base-b-kernel-unit", runner_config="1-gpu-s
 register_amd_ci(est_time=15, stage="base-a-jit-kernel-unit", runner_config="amd")
 
 DEVICE = "cuda"
-_is_hip = is_hip()
 
 
 def _make_pool(row_dim, total_slots, dtype=fp8_dtype):
@@ -38,6 +40,7 @@ def _make_pool(row_dim, total_slots, dtype=fp8_dtype):
     pool.dtype = dtype
     pool.store_dtype = torch.uint8 if dtype == fp8_dtype else dtype
     pool.start_layer = 0
+    pool.use_hnd = False
     pool.row_dim = pool.v_row_dim = pool.head_dim = pool.v_head_dim = row_dim
     k, v = make_kv_cache(total_slots, row_dim, dtype)
     pool.k_buffer, pool.v_buffer = (
@@ -89,12 +92,11 @@ class TestPrefixValidFp8Pool(CustomTestCase):
         host rows, other draft lanes and rejected rows must stay byte-identical."""
         for dtype in (torch.bfloat16, fp8_dtype):
             with self.subTest(dtype=dtype):
-                region = DenseDraftRegion(
-                    lane_num=2,
-                    head_num=1,
-                    head_dim=64,
-                    store_dtype=torch.uint8 if dtype == fp8_dtype else dtype,
-                    kv_dtype=dtype,
+                part = draft_part(
+                    MHAGeometry(
+                        head_num=1, head_dim=64, v_head_dim=64, kv_cache_dtype=dtype
+                    ),
+                    lanes=2,
                 )
                 host = MHASubPoolSpec(
                     name="full",
@@ -103,7 +105,7 @@ class TestPrefixValidFp8Pool(CustomTestCase):
                     head_dim=8,
                     store_dtype=torch.bfloat16,
                     grow_direction="down",
-                    draft_region=region,
+                    draft_part=part,
                 )
                 peer = MHASubPoolSpec(
                     name="swa",
@@ -118,10 +120,7 @@ class TestPrefixValidFp8Pool(CustomTestCase):
                     total_bytes=16 * (host.entry_bytes() + peer.entry_bytes()),
                     device=DEVICE,
                     page_size=4,
-                    fused_draft=FusedDraftPlacement.from_counts(
-                        counts={"full": [2]},
-                        regions={"full": region},
-                    ),
+                    fused_draft=FusedDraftPlacement.from_parts({"full": part}),
                 )
                 pool = DraftMHAView(
                     arena=arena,
@@ -249,8 +248,8 @@ class TestPrefixValidFp8Pool(CustomTestCase):
                     )
 
     def test_eager_fallbacks(self):
-        """Unresolved GPU scales and non-FP8 storage retain the old writer; on ROCm a missing
-        scale fuses at 1.0, elsewhere it keeps the eager writer too."""
+        """Unresolved GPU scales and non-FP8 storage retain the old writer; a missing
+        scale fuses at 1.0 where the fused kernel can store FP8 (ROCm, CUDA SM89+)."""
         unresolved = SimpleNamespace(
             layer_id=0,
             k_scale=torch.tensor(0.625, device=DEVICE),
@@ -258,6 +257,7 @@ class TestPrefixValidFp8Pool(CustomTestCase):
             k_scale_float=None,
             v_scale_float=None,
         )
+        eager = not _fp8_no_scale_fused()
         missing = SimpleNamespace(
             layer_id=0,
             k_scale=None,
@@ -274,16 +274,16 @@ class TestPrefixValidFp8Pool(CustomTestCase):
                 unresolved.v_scale,
                 True,
             ),
-            # ROCm: no K scale is the eager path's plain saturating cast, which the fused kernel
-            # does at 1.0; other platforms keep the eager writer.
-            ("missing_k_scale", fp8_dtype, missing, None, missing.v_scale, not _is_hip),
+            # No K scale is the eager path's plain saturating cast, which the fused kernel
+            # does at 1.0.
+            ("missing_k_scale", fp8_dtype, missing, None, missing.v_scale, eager),
             (
                 "no_scales",
                 fp8_dtype,
                 SimpleNamespace(layer_id=0),
                 None,
                 None,
-                not _is_hip,
+                eager,
             ),
             (
                 "non_fp8_cache",
