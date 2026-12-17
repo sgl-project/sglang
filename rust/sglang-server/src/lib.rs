@@ -20,11 +20,14 @@ mod utils;
 pub use api_server::core::GenerateValidator;
 pub use api_server::core::{AbortHook, ExtensionCounter, ExtensionHistogram};
 pub use api_server::handlers::{AbortEnding, Aborted};
-pub use api_server::http::generate_body_hook::{GenerateBodyHook, RecordServedBody};
+pub use api_server::http::generate_body_hook::{
+    DeferredRefusal, GenerateBodyHook, MmRequestContext, RecordServedBody,
+};
 pub use api_server::http::generate_hook::{
     GenerateFrameHook, GenerateFrameInfo, GenerateFrameKeys, GenerateHook, GenerateMetaInfo,
     GenerateTerminal,
 };
+pub use api_server::http::native_api::RejectedAbort;
 pub use api_server::http::pre_generate::abortable_before_generate;
 /// What a model package's tests serve its extensions from.
 #[cfg(feature = "test-support")]
@@ -38,20 +41,24 @@ pub use message::config::{
     MmResample, MmSpec, MmVideoSpec, ModelConfig, RequestLogConfig, RustServerServerArgs,
     ServerArgs,
 };
+pub use message::finish_reason::AbortReason;
 pub use message::multimodal::{MediaHints, MmItem};
 pub use message::request::{
     DispatchFinishTime, FlatTopLogprobs, GenerateRequest, MediaAdmission, MmCancellation, MmData,
-    ProcessorFetch,
+    MmIngress, ProcessorFetch, ReceivedBody, RequestEndToken,
 };
 pub use message::sampling::SamplingParams;
 pub use message::types::TokenIds;
 pub use multi_modality::encoded::{
-    MRope, MmEncodedEntry, MmEncodedItem, MmMetaValue, MmModality, MmTokenIds, feature_digest,
+    DescriptorIdentity, FeatureDtype, MRope, MmEncodedEntry, MmEncodedItem, MmMetaValue,
+    MmModality, MmTokenIds, feature_digest,
 };
 pub use multi_modality::payload::{
     ResolvedMediaWork, resolve_media_work, resolve_media_work_with_budget,
 };
-pub use multi_modality::worker::{MediaError, MmProcessOutput, MmProcessor, MmRequestInfo};
+pub use multi_modality::worker::{
+    MediaError, MmProcessOutput, MmProcessor, MmRequestInfo, OffloadFuture, OffloadRequest,
+};
 pub use sglang_mm::common::fetch::ByteBudget as MediaByteBudget;
 pub use sglang_mm::pipeline::{Tensor, TensorData};
 pub use tokenizer_manager::channel::PushedCounters;
@@ -246,6 +253,7 @@ impl MmProcessor for PythonMmProcessor {
             },
             hash: 0,
             identity: None,
+            descriptor_identity: None,
             offsets: Vec::new(),
             model_specific_data: Default::default(),
             auxiliary_tensors: Default::default(),
@@ -308,6 +316,7 @@ impl Server {
             None,
             Vec::new(),
             std::collections::HashMap::new(),
+            false,
         )
     }
 
@@ -524,6 +533,9 @@ impl Server {
     /// auth level, by the route's path: a declared level wins over the
     /// route's entry in `auth_levels.json`, as a level that the package
     /// writes to Python's `AUTH_LEVELS` at install does on the Python server.
+    /// `keep_received_body` has native `/generate` keep the bodies the MM
+    /// processor asks for (see [`MmProcessor::keeps_received_body`]); off, it
+    /// costs nothing.
     #[allow(clippy::too_many_arguments)]
     pub fn start_with_extensions(
         mut server_args: ServerArgs,
@@ -539,6 +551,7 @@ impl Server {
         abort_hook: Option<Arc<dyn AbortHook>>,
         server_info_state_keys: Vec<String>,
         auth_levels: std::collections::HashMap<String, AuthLevel>,
+        keep_received_body: bool,
     ) -> PyResult<Self> {
         server_args.api_keys.declared_levels = auth_levels;
         // `server_args` already arrived typed (pyo3 rejected any missing/extra/
@@ -572,6 +585,7 @@ impl Server {
             generate_validator,
             abort_hook,
             server_info_state_keys,
+            keep_received_body,
         };
         let rt =
             runtime::start(cfg, http_layer).map_err(|e| value_error("runtime start failed", e))?;
