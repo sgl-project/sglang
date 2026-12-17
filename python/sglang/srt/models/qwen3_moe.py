@@ -280,6 +280,7 @@ class Qwen3MoeSparseMoeBlock(nn.Module):
             quant_config=gate_quant_config,
             prefix=add_prefix("gate", prefix),
         )
+        self.gate.is_moe_router = True
         self.topk = self._make_topk(config, layer_id, norm_topk_prob)
         self.topk.bind_runner_backend(
             self.experts.runner_backend,
@@ -980,6 +981,17 @@ class Qwen3MoeModel(Qwen2MoeModel):
             setattr(self.layers[layer_id], "_is_layer_to_capture", True)
 
 
+
+def _prepend_to_weights(
+    weights: Iterable[Tuple[str, torch.Tensor]],
+    name: str,
+    tensor: torch.Tensor,
+) -> Iterable[Tuple[str, torch.Tensor]]:
+    """Return an iterator that yields (name, tensor) first, then the rest."""
+    yield name, tensor
+    yield from weights
+
+
 class Qwen3MoeForCausalLM(nn.Module):
     fall_back_to_pt_during_load = False
 
@@ -1104,6 +1116,13 @@ class Qwen3MoeForCausalLM(nn.Module):
         self.capture_aux_hidden_states = True
         self.model.set_dflash_layers_to_capture([val + 1 for val in layer_ids])
 
+    @staticmethod
+    def _is_unused_checkpoint_weight(name: str, is_mtp: bool) -> bool:
+        return "rotary_emb.inv_freq" in name or (("mtp" in name) != is_mtp)
+
+    def is_unused_checkpoint_weight(self, name: str) -> bool:
+        return self._is_unused_checkpoint_weight(name, is_mtp=False)
+
     def load_weights(
         self, weights: Iterable[Tuple[str, torch.Tensor]], is_mtp: bool = False
     ):
@@ -1127,10 +1146,44 @@ class Qwen3MoeForCausalLM(nn.Module):
         params_dict = dict(self.named_parameters())
 
         for name, loaded_weight in weights:
+            # Support fused expert checkpoint layout from transformers 5
+            # (save_original_format=False): split gate_up_proj into per-expert
+            # gate_proj and up_proj, and dispatch down_proj per expert (#55479).
+            if "mlp.experts.gate_up_proj" in name:
+                moe_intermediate_size = self.config.moe_intermediate_size
+                num_experts = self.config.num_experts
+                gate_weight, up_weight = loaded_weight.chunk(2, dim=1)
+                for expert_id in range(num_experts):
+                    expert_name = name.replace(
+                        "experts.gate_up_proj",
+                        f"experts.{expert_id}.gate_proj",
+                    )
+                    expert_up_name = name.replace(
+                        "experts.gate_up_proj",
+                        f"experts.{expert_id}.up_proj",
+                    )
+                    # Insert per-expert gate and up weights into the iteration.
+                    weights = _prepend_to_weights(
+                        weights, expert_name, gate_weight[expert_id]
+                    )
+                    weights = _prepend_to_weights(
+                        weights, expert_up_name, up_weight[expert_id]
+                    )
+                continue
+            if "mlp.experts.down_proj" in name and "experts.down_proj" in name:
+                num_experts = self.config.num_experts
+                for expert_id in range(num_experts):
+                    expert_name = name.replace(
+                        "experts.down_proj",
+                        f"experts.{expert_id}.down_proj",
+                    )
+                    weights = _prepend_to_weights(
+                        weights, expert_name, loaded_weight[expert_id]
+                    )
+                continue
+            if self._is_unused_checkpoint_weight(name, is_mtp):
+                continue
             if is_mtp:
-                if "mtp" not in name:
-                    continue
-
                 if name in [
                     "mtp.fc.weight",
                     "mtp.pre_fc_norm_embedding.weight",
@@ -1139,8 +1192,6 @@ class Qwen3MoeForCausalLM(nn.Module):
                     name = name.replace("mtp.", "")
                 else:
                     name = name.replace("mtp", "model")
-            elif "mtp" in name:
-                continue
 
             layer_id = get_layer_id(name)
             if (
@@ -1153,8 +1204,6 @@ class Qwen3MoeForCausalLM(nn.Module):
             ):
                 continue
 
-            if "rotary_emb.inv_freq" in name:
-                continue
             if _is_npu and ".fa_" in name:
                 name = maybe_remap_kv_scale_name(name, params_dict)
                 if name is None:
