@@ -110,3 +110,14 @@ for _fn in (
         target=f"sglang.kernels.ops.layernorm.inkling2_norm_ctrl_sm120:{_fn}",
     )
 del _fn
+
+register_kernel(
+    KernelSpec(
+        op="layernorm.inkling2_attn_res_norm_sm90",
+        backend=KernelBackend.JIT,
+        target="sglang.kernels.ops.layernorm.inkling2_attn_res_norm_sm90:attn_res_norm_sm90",
+        capabilities=frozenset(
+            {CapabilityRequirement.cuda(min_sm=(9, 0), max_sm=(9, 0))}
+        ),
+    )
+)
