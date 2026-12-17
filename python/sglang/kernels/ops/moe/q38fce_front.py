@@ -142,6 +142,7 @@ class FceFront(fe.FceTep):
         self.aux_off = ((maxt + 1) * TILE + 2 * maxt + 2 + 64) * 4
         self.nq = -(-(M * (H // 16)) // 640)
         assert not self.ll or (M <= 6 and maxt <= LL_QF - LL_TILE and self.nq <= LL_WORDS - LL_QF)
+        self.esh = 7  # LL word: token m's (k + 1) nibble at bit esh + 4 m
         self.pub = "pub" in self.opts
         if self.pub:  # smem: the LL tile words (k of each row) and the pub table
             assert self.ll and not self.np and M <= RING_MAXR
@@ -529,7 +530,8 @@ class FceFront(fe.FceTep):
             kw = _smem(base + self.L.kw, NLOC)[v]
             for m in cutlass.range_constexpr(self.M):
                 if ((mk >> m) & 1) != 0:
-                    off = (Int64(((kw >> (7 + 4 * m)) & Int32(0xF)) - 1) * RING_MAXR + m) * (H * 2) + Int64(hh) * 2
+                    k = Int64(((kw >> (self.esh + 4 * m)) & Int32(0xF)) - 1)
+                    off = (k * RING_MAXR + m) * (H * 2) + Int64(hh) * 2
                     pub_u16x4(pt[0] + off, pt[1] + off, pt[2] + off, pt[3] + off,
                               d3.bf16_bits_from_f32(fe.mul_f32(al, fe.as_f32(vv[m]))))
         else:
