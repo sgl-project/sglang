@@ -174,7 +174,13 @@ def bootstrap_scheduler_process(spec: SchedulerProcessSpec) -> None:
         apply_plugin_hooks()
 
         server_args = spec.server_args.materialize()
-        _preload_mindiesd(server_args)
+
+        from sglang.multimodal_gen.runtime.platforms import current_platform
+
+        # Importing gpu_worker can initialize the NPU via Triton autotuning.
+        # CANN 9.2 must see MindIE-SD's custom operators before that happens.
+        if current_platform.is_npu():
+            _preload_mindiesd(server_args)
 
         # Resolve the function from its module after hook application. A ``from``
         # binding created earlier would retain the unpatched callable.
@@ -189,13 +195,6 @@ def bootstrap_scheduler_process(spec: SchedulerProcessSpec) -> None:
 
 
 def _preload_mindiesd(server_args: ServerArgs) -> None:
-    # Importing gpu_worker can initialize the NPU via Triton autotuning.
-    # CANN 9.2 must see MindIE-SD's custom operators before that happens.
-    from sglang.multimodal_gen.runtime.platforms import current_platform
-
-    if not current_platform.is_npu():
-        return
-
     backends = set(server_args.component_attention_backends.values())
     backends.add((server_args.attention_backend or "").lower())
     for roles in server_args.component_attention_backend_roles.values():
