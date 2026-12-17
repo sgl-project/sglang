@@ -7,6 +7,7 @@ from typing import TYPE_CHECKING, Callable, NamedTuple, Optional
 import msgspec
 import torch
 
+from sglang.kernels.ops.speculative.dispatch import inputs_on_triton_device
 from sglang.kernels.ops.speculative.dspark.draft_params import (
     resolve_draft_params_by_slot_triton,
 )
@@ -163,7 +164,7 @@ def resolve_greedy_rows_by_slot(
     row greedy at temperature 1. It is set for an all-greedy info: a greedy
     stand-in's rows are not in the table, and nothing reads a greedy row's
     temperature."""
-    if not _is_npu and table.values.is_cuda:
+    if not _is_npu and inputs_on_triton_device(table.values):
         resolve_draft_params_by_slot_triton(
             table.values,
             slots,
@@ -192,7 +193,7 @@ def resolve_draft_params_by_slot(
     temperatures, greedy_mask, step_temperatures = (
         buf[: slots.shape[0]] for buf in out
     )
-    if not _is_npu and table.values.is_cuda:
+    if not _is_npu and inputs_on_triton_device(table.values):
         resolve_draft_params_by_slot_triton(
             table.values,
             slots,
