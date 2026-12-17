@@ -8,8 +8,8 @@ use serde_json::Value;
 
 use super::pydantic_dump::{normalize_tools, pydantic_bool};
 use crate::py::py_truthy;
+use crate::reasoning::{normalized_request_effort, requested_thinking};
 use crate::render::RenderError;
-use crate::render::reasoning::{requested_effort, requested_thinking};
 
 /// `apply_chat_template` arguments SGLang passes itself.
 const RESERVED_KWARGS: &[&str] = &[
@@ -139,11 +139,12 @@ pub(super) fn prepare_model_jinja_args(
             .entry("enable_thinking".into())
             .or_insert(thinking.into());
     }
+    let request_effort = normalized_request_effort(request)?;
     // `_convert_to_internal_request`: the kwargs effort replaces the request's.
     let mut effort = kwargs
         .remove("reasoning_effort")
         .filter(|effort| !effort.is_null())
-        .or_else(|| requested_effort(request).cloned());
+        .or(request_effort);
     if let Some(normalize) = normalize_kwargs {
         normalize(&mut kwargs, &mut effort, &request["thinking"]);
     }
