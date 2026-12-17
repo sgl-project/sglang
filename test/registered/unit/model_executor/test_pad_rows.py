@@ -1,25 +1,49 @@
-"""Unit tests for reusable per-stream padding rows in ``sglang.srt.utils.pad_rows``."""
+"""Unit tests for ``sglang.srt.utils.pad_rows``."""
 
 import contextlib
+import threading
 import unittest
 from types import SimpleNamespace
 from unittest import mock
 
 import torch
 from torch._subclasses.fake_tensor import FakeTensorMode
+from torch.overrides import TorchFunctionMode
+from torch.utils._device import DeviceContext
+from torch.utils._python_dispatch import TorchDispatchMode
 
+from sglang.srt.managers.io_struct import ReleaseMemoryOccupationReqInput
+from sglang.srt.managers.scheduler_components.weight_updater import (
+    SchedulerWeightUpdaterManager,
+)
 from sglang.srt.model_executor.forward_batch_info import ForwardBatch
+from sglang.srt.model_executor.forward_mode import ForwardMode
+from sglang.srt.runtime_context import get_parallel
 from sglang.srt.utils import pad_rows as pad_rows_module
 from sglang.srt.utils.pad_rows import (
-    PadRows,
-    _stream_is_capturing,
-    admit,
+    _active_stream_key,
+    _is_eager_plain_tensor,
     clear_pad_rows_cache,
+    pad_tensor_to_size,
 )
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase
 
 register_cpu_ci(est_time=3, suite="base-a-test-cpu")
+
+
+class _NoopFunctionMode(TorchFunctionMode):
+    def __torch_function__(self, func, types, args=(), kwargs=None):
+        return func(*args, **(kwargs or {}))
+
+
+class _NoopDispatchMode(TorchDispatchMode):
+    def __torch_dispatch__(self, func, types, args=(), kwargs=None):
+        return func(*args, **(kwargs or {}))
+
+
+class _SubTensor(torch.Tensor):
+    pass
 
 
 class TestPadRows(CustomTestCase):
@@ -28,175 +52,340 @@ class TestPadRows(CustomTestCase):
         clear_pad_rows_cache()
         self.addCleanup(clear_pad_rows_cache)
 
-    def test_pads_with_value_and_reuses_single_buffer(self) -> None:
-        cache = PadRows()
+    def _cpu_patch(self, stream=("test", 0, 1)):
+        stack = contextlib.ExitStack()
+        stack.enter_context(
+            mock.patch.object(pad_rows_module, "_UNCACHED_DEVICES", ("meta",))
+        )
+        stack.enter_context(
+            mock.patch.object(
+                pad_rows_module, "_active_stream_key", return_value=stream
+            )
+        )
+        return stack
+
+    def test_reuses_flat_buffer_across_shapes_and_values(self) -> None:
         ids = torch.tensor([3, 4], dtype=torch.int64)
-        self.assertEqual(cache.pad(ids, 5, 7).tolist(), [3, 4, 7, 7, 7])
-        self.assertEqual(cache.pad(ids, 3, 7).tolist(), [3, 4, 7])
-        self.assertEqual(cache.pad(ids, 4, 0).tolist(), [3, 4, 0, 0])
-        self.assertEqual(
-            cache.rows(ids, 1, 7).data_ptr(), cache.rows(ids, 3, 7).data_ptr()
-        )
+        ids_2d = torch.tensor([[3, 4]], dtype=torch.int64)
+        with self._cpu_patch():
+            self.assertEqual(
+                pad_tensor_to_size(ids, 5, value=7).tolist(), [3, 4, 7, 7, 7]
+            )
+            self.assertEqual(pad_tensor_to_size(ids, 3, value=7).tolist(), [3, 4, 7])
+            self.assertEqual(
+                pad_tensor_to_size(ids_2d, 2, value=7).tolist(), [[3, 4], [7, 7]]
+            )
+            self.assertEqual(len(pad_rows_module._CACHE), 1)
+            self.assertEqual(pad_tensor_to_size(ids, 4, value=0).tolist(), [3, 4, 0, 0])
+            self.assertEqual(len(pad_rows_module._CACHE), 2)
 
-        temps = torch.full((1, 1), 0.7)
-        torch.testing.assert_close(
-            cache.pad(temps, 3, 1.0), torch.tensor([[0.7], [1.0], [1.0]])
-        )
+            out = pad_tensor_to_size(ids, 4, value=7)
+            out[2] = 99
+            self.assertEqual(pad_tensor_to_size(ids, 4, value=7).tolist(), [3, 4, 7, 7])
 
-        flags = torch.tensor([True])
-        self.assertEqual(cache.pad(flags, 3, False).tolist(), [True, False, False])
+    def test_separates_bool_int_float_signed_zeros_and_complex(self) -> None:
+        floats = torch.ones(1)
+        with self._cpu_patch():
+            pos = pad_tensor_to_size(floats, 3, value=0.0)
+            neg = pad_tensor_to_size(floats, 3, value=-0.0)
+            self.assertEqual(torch.signbit(pos[1:]).tolist(), [False, False])
+            self.assertEqual(torch.signbit(neg[1:]).tolist(), [True, True])
+            self.assertEqual(len(pad_rows_module._CACHE), 2)
 
-    def test_keeps_signed_zeros_distinct(self) -> None:
-        cache = PadRows()
-        temps = torch.ones(1)
-        positive = cache.rows(temps, 2, 0.0)
-        negative = cache.rows(temps, 2, -0.0)
-        self.assertNotEqual(positive.data_ptr(), negative.data_ptr())
-        self.assertEqual(torch.signbit(negative).tolist(), [True, True])
+            ints = torch.tensor([5], dtype=torch.int64)
+            pad_tensor_to_size(ints, 2, value=1)
+            pad_tensor_to_size(ints, 2, value=True)
+            pad_tensor_to_size(ints, 2, value=1.0)
+            self.assertEqual(len(pad_rows_module._CACHE), 5)
 
-    def test_grows_for_larger_pads_and_stays_bounded(self) -> None:
-        cache = PadRows()
+            nan_out = pad_tensor_to_size(floats, 3, value=float("nan"))
+            self.assertTrue(torch.isnan(nan_out[1:]).all())
+            self.assertEqual(len(pad_rows_module._CACHE), 5)
+
+            # Complex values bypass cache/new_zeros, keeping signed zero and
+            # new_full errors.
+            c = torch.ones(1, dtype=torch.complex64)
+            c_out = pad_tensor_to_size(c, 3, value=complex(0.0, -0.0))
+            self.assertEqual(torch.signbit(c_out[1:].imag).tolist(), [True, True])
+            with self.assertRaises(RuntimeError):
+                pad_tensor_to_size(floats, 3, value=1j)
+            self.assertEqual(len(pad_rows_module._CACHE), 5)
+
+    def test_zero_trailing_dim_and_byte_entry_caps(self) -> None:
         ids = torch.tensor([3], dtype=torch.int64)
-        small = cache.rows(ids, 2, 7)
-        self.assertEqual(cache.pad(ids, 6, 7).tolist(), [3, 7, 7, 7, 7, 7])
-        self.assertEqual(small.tolist(), [7, 7])
+        empty_cols = torch.empty((2, 0), dtype=torch.float32)
+        with self._cpu_patch():
+            padded_empty = pad_tensor_to_size(empty_cols, 5, value=1.0)
+            self.assertEqual(tuple(padded_empty.shape), (5, 0))
+            self.assertEqual(len(pad_rows_module._CACHE), 0)
 
-        with mock.patch.object(pad_rows_module, "_MAX_CACHED_PAD_ROWS", 4):
-            big = cache.rows(ids, 5, 7)
-            self.assertEqual(big.tolist(), [7] * 5)
-            self.assertFalse(any(f.shape[0] > 6 for f in cache._fills.values()))
+            self.assertEqual(pad_tensor_to_size(ids, 3, value=7).tolist(), [3, 7, 7])
+            # Geometric growth (2 -> 4) clamps at _MAX_CACHED_BYTES // elem_size (3).
+            with mock.patch.object(pad_rows_module, "_MAX_CACHED_BYTES", 24):
+                self.assertEqual(
+                    pad_tensor_to_size(ids, 4, value=7).tolist(), [3, 7, 7, 7]
+                )
+                key7 = next(iter(pad_rows_module._CACHE))
+                self.assertEqual(pad_rows_module._CACHE[key7].numel(), 3)
+                big = pad_tensor_to_size(ids, 6, value=9)
+                self.assertEqual(big.tolist(), [3, 9, 9, 9, 9, 9])
+                self.assertEqual(len(pad_rows_module._CACHE), 1)
+            clear_pad_rows_cache()
+            with mock.patch.object(pad_rows_module, "_MAX_ENTRIES", 3):
+                for val in (0, 1, 2):
+                    pad_tensor_to_size(ids, 2, value=val)
+                # Touch 0 so 1 becomes least-recently-used and is evicted by 3.
+                pad_tensor_to_size(ids, 2, value=0)
+                pad_tensor_to_size(ids, 2, value=3)
+                cached_vals = {k[2][1] for k in pad_rows_module._CACHE}
+                self.assertEqual(cached_vals, {0, 2, 3})
+        self.assertEqual(clear_pad_rows_cache(), 3)
+        self.assertEqual(clear_pad_rows_cache(), 0)
 
-        with mock.patch.object(pad_rows_module, "_MAX_FILLS", 3):
-            for value in range(10):
-                cache.rows(ids, 1, value)
-            self.assertEqual(len(cache._fills), 3)
-
-        cache.clear()
-        self.assertEqual(len(cache._fills), 0)
-
-    def test_rejects_negative_pads_and_returns_full_tensors(self) -> None:
-        cache = PadRows()
+    def test_equal_empty_negative_and_dtypes(self) -> None:
         ids = torch.tensor([3, 4], dtype=torch.int64)
-        self.assertIs(cache.pad(ids, 2, 7), ids)
+        self.assertIs(pad_tensor_to_size(ids, 2, value=7), ids)
+        self.assertEqual(len(pad_rows_module._CACHE), 0)
         with self.assertRaises(ValueError):
-            cache.pad(ids, 1, 7)
-        with self.assertRaises(ValueError):
-            cache.rows(ids, -1, 7)
-        self.assertEqual(cache.pad(ids[:0], 2, 7).tolist(), [7, 7])
+            pad_tensor_to_size(ids, 1, value=7)
+        with self._cpu_patch():
+            self.assertEqual(pad_tensor_to_size(ids[:0], 2, value=7).tolist(), [7, 7])
+            for dtype in (torch.uint8, torch.bfloat16, torch.complex64):
+                t = torch.ones((2, 2), dtype=dtype)[:, :1]  # non-contiguous
+                out = pad_tensor_to_size(t, 4, value=0)
+                self.assertEqual(tuple(out.shape), (4, 1))
+                self.assertEqual(out.dtype, dtype)
 
-    def test_keeps_one_buffer_per_stream(self) -> None:
-        cache = PadRows()
-        ids = torch.tensor([3], dtype=torch.int64)
-        first = cache.rows(ids, 2, 7, stream="stream_a")
-        second = cache.rows(ids, 2, 7, stream="stream_b")
-        self.assertNotEqual(first.data_ptr(), second.data_ptr())
-        self.assertEqual(
-            cache.rows(ids, 2, 7, stream="stream_a").data_ptr(), first.data_ptr()
-        )
-
-    def test_admits_only_plain_eager_device_rows(self) -> None:
+    def test_guards_modes_functorch_and_pre_213_fake_tensor(self) -> None:
         ids = torch.zeros(4, dtype=torch.int64)
-        self.assertIsNone(admit(ids))
-        self.assertIsNone(admit(torch.zeros(4, device="meta")))
+        self.assertFalse(_is_eager_plain_tensor(ids))
+        self.assertFalse(_is_eager_plain_tensor(torch.zeros(4, device="meta")))
 
-        with (
-            mock.patch.object(pad_rows_module, "_UNCACHED_DEVICE_TYPES", ("meta",)),
-            mock.patch.object(pad_rows_module, "current_stream_key", return_value="s"),
-        ):
-            self.assertEqual(admit(ids), "s")
-            self.assertEqual(admit(ids, False), "s")
-            self.assertTrue(PadRows.cacheable(ids))
-            self.assertIsNone(admit(ids, float("nan")))
-            self.assertIsNone(admit(ids, "1"))
-            self.assertIsNone(admit(torch.tensor(3)))
-            self.assertIsNone(admit(torch.zeros(4, 64)))
-            self.assertIsNone(admit(ids.to_sparse()))
+        with mock.patch.object(pad_rows_module, "_UNCACHED_DEVICES", ("meta",)):
+            self.assertTrue(_is_eager_plain_tensor(ids))
+            self.assertFalse(_is_eager_plain_tensor(torch.tensor(3)))
+            self.assertFalse(_is_eager_plain_tensor(ids.to_sparse()))
+            q = torch.quantize_per_tensor(torch.ones(4), 0.1, 0, torch.quint8)
+            self.assertFalse(_is_eager_plain_tensor(q))
             with mock.patch("torch.compiler.is_compiling", return_value=True):
-                self.assertIsNone(admit(ids))
+                self.assertFalse(_is_eager_plain_tensor(ids))
             with mock.patch("torch.jit.is_tracing", return_value=True):
-                self.assertIsNone(admit(ids))
-            with mock.patch.object(
-                pad_rows_module, "_get_current_dispatch_mode", return_value=object()
-            ):
-                self.assertIsNone(admit(ids))
-            with mock.patch.object(
-                pad_rows_module, "_stream_is_capturing", return_value=True
-            ):
-                self.assertIsNone(admit(ids))
+                self.assertFalse(_is_eager_plain_tensor(ids))
+            with _NoopFunctionMode():
+                self.assertFalse(_is_eager_plain_tensor(ids))
+            with _NoopDispatchMode():
+                self.assertFalse(_is_eager_plain_tensor(ids))
+            with DeviceContext("cpu"):
+                self.assertTrue(_is_eager_plain_tensor(ids))
             with FakeTensorMode() as mode:
                 fake = mode.from_tensor(ids)
-            self.assertIsNone(admit(fake))
+                self.assertFalse(_is_eager_plain_tensor(fake))
+            # Out-of-mode check isolates _IS_FAKE_TENSOR (and Python subclass fallback).
+            self.assertFalse(_is_eager_plain_tensor(fake))
+            # Pre-PyTorch-2.13 compatibility: subclass & active mode still rejected.
+            with mock.patch.object(pad_rows_module, "_IS_FAKE_TENSOR", None):
+                self.assertTrue(_is_eager_plain_tensor(ids))
+                self.assertFalse(_is_eager_plain_tensor(ids.as_subclass(_SubTensor)))
+                with FakeTensorMode():
+                    self.assertFalse(_is_eager_plain_tensor(ids))
 
-        with (
-            mock.patch.object(pad_rows_module, "_UNCACHED_DEVICE_TYPES", ("meta",)),
-            mock.patch.object(
-                pad_rows_module, "current_stream_key", return_value=None
-            ),
-        ):
-            self.assertIsNone(admit(ids))
+        # Functorch vmap / grad / functionalize never enter cache even with a stream.
+        with self._cpu_patch():
 
-    def test_device_queries_run_under_target_device_scope(self) -> None:
+            def _vmap_fn(row: torch.Tensor) -> torch.Tensor:
+                self.assertFalse(_is_eager_plain_tensor(row))
+                return pad_tensor_to_size(row, 4, value=1)
+
+            out_vmap = torch.vmap(_vmap_fn)(torch.ones(2, 2))
+            self.assertEqual(tuple(out_vmap.shape), (2, 4))
+            self.assertEqual(len(pad_rows_module._CACHE), 0)
+
+            def _grad_fn(x: torch.Tensor) -> torch.Tensor:
+                self.assertFalse(_is_eager_plain_tensor(x))
+                return pad_tensor_to_size(x, 4, value=1.0).sum()
+
+            grad_val = torch.func.grad(_grad_fn)(torch.ones(2))
+            self.assertEqual(grad_val.tolist(), [1.0, 1.0])
+            self.assertEqual(len(pad_rows_module._CACHE), 0)
+
+            def _func_fn(x: torch.Tensor) -> torch.Tensor:
+                self.assertFalse(_is_eager_plain_tensor(x))
+                return pad_tensor_to_size(x, 4, value=1.0)
+
+            func_out = torch.func.functionalize(_func_fn)(torch.ones(2))
+            self.assertEqual(func_out.tolist(), [1.0, 1.0, 1.0, 1.0])
+            self.assertEqual(len(pad_rows_module._CACHE), 0)
+
+    def test_active_stream_key_device_scope_mps_and_errors(self) -> None:
         entered = []
 
         @contextlib.contextmanager
-        def device_scope(device):
-            entered.append(device)
+        def device_scope(dev):
+            entered.append(dev)
             yield
 
-        fake_module = SimpleNamespace(
+        mod = SimpleNamespace(
             device=device_scope,
-            current_stream=lambda device: SimpleNamespace(stream_id=11),
-            is_current_stream_capturing=mock.Mock(side_effect=RuntimeError("off")),
+            current_stream=lambda d: SimpleNamespace(stream_id=11, device_index=2),
+            is_current_stream_capturing=lambda: False,
         )
-        with mock.patch.object(torch, "cpu", fake_module):
-            device = torch.device("cpu")
-            self.assertEqual(
-                pad_rows_module.current_stream_key(device), ("cpu", None, 11)
-            )
-            self.assertTrue(_stream_is_capturing(device))
-        self.assertEqual(entered, [torch.device("cpu"), torch.device("cpu")])
+        with mock.patch.object(torch, "cpu", mod):
+            self.assertEqual(_active_stream_key(torch.device("cpu")), ("cpu", 2, 11))
+        self.assertEqual(entered, [torch.device("cpu")])
 
-    def test_fills_created_under_inference_mode_are_normal_tensors(self) -> None:
-        cache = PadRows()
-        ids = torch.tensor([3], dtype=torch.int64)
-        with torch.inference_mode():
-            inside = cache.rows(ids, 2, 7)
-        self.assertFalse(cache.rows(ids, 2, 7).is_inference())
-        self.assertEqual(inside.tolist(), [7, 7])
-        self.assertEqual(cache.pad(ids, 3, 7).tolist(), [3, 7, 7])
+        # 0-arg current_stream without device scope (Apple MPS).
+        mps_like = SimpleNamespace(
+            current_stream=lambda: SimpleNamespace(stream_id=5, device_index=0)
+        )
+        with mock.patch.object(torch, "cpu", mps_like):
+            self.assertEqual(_active_stream_key(torch.device("cpu")), ("cpu", 0, 5))
+            # Reject stream/device index mismatch.
+            self.assertIsNone(_active_stream_key(torch.device("cpu", 1)))
 
-    def test_forward_batch_pad_tensor_to_size_uses_shared_rows_when_admitted(
-        self,
-    ) -> None:
-        fb = object.__new__(ForwardBatch)
+        # Reject 0-arg fallback when device index is known but stream lacks device_index.
+        no_idx_mps = SimpleNamespace(
+            current_stream=lambda: SimpleNamespace(stream_id=5)
+        )
+        with mock.patch.object(torch, "cpu", no_idx_mps):
+            self.assertIsNone(_active_stream_key(torch.device("cpu", 1)))
+
+        for bad_mod in (
+            SimpleNamespace(
+                current_stream=lambda d: SimpleNamespace(stream_id=True),
+                is_current_stream_capturing=lambda: False,
+            ),
+            SimpleNamespace(
+                current_stream=lambda d: SimpleNamespace(stream_id=11),
+                is_current_stream_capturing=lambda: True,
+            ),
+            SimpleNamespace(
+                current_stream=mock.Mock(side_effect=AssertionError("no cuda"))
+            ),
+            SimpleNamespace(
+                device=device_scope,
+                current_stream=mock.Mock(side_effect=TypeError("bad sig")),
+            ),
+        ):
+            with mock.patch.object(torch, "cpu", bad_mod):
+                self.assertIsNone(_active_stream_key(torch.device("cpu")))
+
+    def test_inference_mode_and_thread_safety(self) -> None:
+        x = torch.tensor([1.0], requires_grad=True)
+        with self._cpu_patch():
+            with torch.inference_mode():
+                pad_tensor_to_size(torch.tensor([1.0]), 4, value=2.0)
+            out = pad_tensor_to_size(x, 3, value=2.0)
+        self.assertEqual(out.tolist(), [1.0, 2.0, 2.0])
+        out.sum().backward()
+        self.assertEqual(x.grad.tolist(), [1.0])
+
+        errors = []
+
+        def worker(tid: int) -> None:
+            try:
+                base = torch.tensor([tid], dtype=torch.int64)
+                for step in range(40):
+                    val = (tid + step) % 8
+                    res = pad_tensor_to_size(base, 2 + (step % 6), value=val)
+                    self.assertEqual(res[0].item(), tid)
+                    self.assertTrue((res[1:] == val).all())
+                    if step % 13 == 0:
+                        clear_pad_rows_cache()
+            except Exception as exc:
+                errors.append(exc)
+
+        with (
+            self._cpu_patch(),
+            mock.patch.object(pad_rows_module, "_MAX_ENTRIES", 4),
+        ):
+            threads = [threading.Thread(target=worker, args=(i,)) for i in range(6)]
+            for t in threads:
+                t.start()
+            for t in threads:
+                t.join()
+        self.assertEqual(errors, [])
+
+    def test_forward_batch_and_release_memory_occupation(self) -> None:
         ids = torch.tensor([3, 4], dtype=torch.int64)
-
-        # Equal-size tensor returns input without copying.
+        fb = ForwardBatch(
+            forward_mode=ForwardMode.DECODE,
+            batch_size=2,
+            input_ids=ids,
+            req_pool_indices=torch.arange(2),
+            seq_lens=torch.ones(2, dtype=torch.int64),
+            out_cache_loc=torch.arange(2),
+            seq_lens_sum=2,
+        )
         self.assertIs(fb._pad_tensor_to_size(ids, 2, value=7), ids)
+        self.assertEqual(len(pad_rows_module._CACHE), 0)
 
-        # CPU fallback produces independent padded tensor without populating cache.
-        cpu_padded = fb._pad_tensor_to_size(ids, 4, value=7)
-        self.assertEqual(cpu_padded.tolist(), [3, 4, 7, 7])
-        self.assertEqual(len(pad_rows_module.pad_rows()._fills), 0)
+        with self._cpu_patch():
+            self.assertEqual(
+                fb._pad_tensor_to_size(ids, 5, value=7).tolist(), [3, 4, 7, 7, 7]
+            )
+            self.assertEqual(len(pad_rows_module._CACHE), 1)
 
-        # Admitted device tensors reuse one cached buffer across calls.
-        with mock.patch(
-            "sglang.srt.model_executor.forward_batch_info.admit_pad_rows",
-            return_value=("test", 0, 1),
+        order = []
+        with get_parallel().override(tp_group=SimpleNamespace(cpu_group=None)):
+            mgr = SchedulerWeightUpdaterManager(
+                tp_worker=None,
+                draft_worker=None,
+                memory_saver_adapter=mock.Mock(),
+                flush_cache=mock.Mock(),
+                is_fully_idle=mock.Mock(return_value=True),
+            )
+
+        def fake_sync():
+            order.append(("sync", len(pad_rows_module._CACHE)))
+
+        def fake_empty():
+            order.append(("empty_cache", len(pad_rows_module._CACHE)))
+
+        dev_mod = SimpleNamespace(synchronize=fake_sync)
+        with (
+            mock.patch(
+                "sglang.srt.managers.scheduler_components.weight_updater.control_request_all_gather_object",
+                side_effect=lambda idle: [idle],
+            ),
+            mock.patch(
+                "sglang.srt.managers.scheduler_components.weight_updater.control_request_barrier"
+            ),
+            mock.patch(
+                "sglang.srt.managers.scheduler_components.weight_updater.current_platform.empty_cache",
+                side_effect=fake_empty,
+            ),
+            mock.patch("torch.get_device_module", return_value=dev_mod),
         ):
-            first = fb._pad_tensor_to_size(ids, 5, value=7)
-            second = fb._pad_tensor_to_size(ids, 3, value=7)
-        self.assertEqual(first.tolist(), [3, 4, 7, 7, 7])
-        self.assertEqual(second.tolist(), [3, 4, 7])
-        self.assertEqual(len(pad_rows_module.pad_rows()._fills), 1)
-        # Padded output owns independent storage from the shared buffer.
-        first[2] = 99
-        with mock.patch(
-            "sglang.srt.model_executor.forward_batch_info.admit_pad_rows",
-            return_value=("test", 0, 1),
-        ):
-            third = fb._pad_tensor_to_size(ids, 4, value=7)
-        self.assertEqual(third.tolist(), [3, 4, 7, 7])
+            req = ReleaseMemoryOccupationReqInput(tags=["cuda_graph"])
+            self.assertTrue(mgr.release_memory_occupation(req).success)
+            self.assertTrue(mgr.release_memory_occupation(req).success)
+        self.assertEqual(order, [("sync", 1), ("empty_cache", 0), ("sync", 0)])
+
+    @unittest.skipUnless(torch.cuda.is_available(), "requires CUDA")
+    def test_cuda_stream_isolation_and_graph_capture_guard(self) -> None:
+        t = torch.tensor([1, 2], device="cuda", dtype=torch.int64)
+        default = torch.cuda.current_stream()
+        s1 = torch.cuda.Stream()
+        s2 = torch.cuda.Stream()
+        s1.wait_stream(default)
+        s2.wait_stream(default)
+        with torch.cuda.stream(s1):
+            out1 = pad_tensor_to_size(t, 4, value=7)
+        with torch.cuda.stream(s2):
+            out2 = pad_tensor_to_size(t, 4, value=7)
+        torch.cuda.synchronize()
+        self.assertEqual(out1.tolist(), [1, 2, 7, 7])
+        self.assertEqual(out2.tolist(), [1, 2, 7, 7])
+        self.assertEqual(len(pad_rows_module._CACHE), 2)
+
+        g = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(g):
+            self.assertIsNone(_active_stream_key(t.device))
+            out_g = pad_tensor_to_size(t, 5, value=9)
+        self.assertEqual(len(pad_rows_module._CACHE), 2)
+        g.replay()
+        torch.cuda.synchronize()
+        self.assertEqual(out_g.tolist(), [1, 2, 9, 9, 9])
 
 
 if __name__ == "__main__":
