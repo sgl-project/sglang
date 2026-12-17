@@ -674,6 +674,7 @@ class Resources(_FlagGroupBase):
     # backends (created lazily by model_executor.runner_utils.pool).
     graph_memory_pool: Any = None
     graph_pool_borrow: GraphPoolBorrowState | None = None
+    graph_tms_slot: Optional[int] = None
     # EPLB: per-process recorder and the publish-once location metadata
     # (owning accessors live in sglang.srt.eplb).
     expert_distribution_recorder: Any = None

@@ -52,6 +52,7 @@ from sglang.srt.runtime_context import (
     get_model,
     get_observability,
     get_parallel,
+    get_resources,
     get_schedule,
     get_serving,
     get_spec,
@@ -200,6 +201,7 @@ from sglang.srt.managers.io_struct import (
     InitWeightsUpdateGroupReqInput,
     ListExternalCorporaReqInput,
     ListExternalCorporaReqOutput,
+    LiveUpdateWorkerReqInput,
     LoadLoRAAdapterFromTensorsReqInput,
     LoadLoRAAdapterFromTensorsReqOutput,
     LoadLoRAAdapterReqInput,
@@ -841,6 +843,7 @@ class Scheduler(
         self.init_weight_updater()
         self.init_checkpoint_manager()
         self.maybe_init_kv_release_gate()
+        self.maybe_init_live_update()
 
         # Init request dispatcher
         self.init_request_dispatcher()
@@ -1348,6 +1351,12 @@ class Scheduler(
             # before graph capture and KV sizing account for its memory.
             self.tp_worker.model_runner.token_to_kv_pool_allocator.prewarm_compaction()
 
+        if (
+            get_exec().features.enable_live_update
+            and get_exec().features.enable_memory_saver
+            and envs.SGLANG_MEMORY_SAVER_CUDA_GRAPH.get()
+        ):
+            get_resources().graph_tms_slot = 0
         self.init_all_attention_backends()
         self.init_all_cuda_graphs()
 
@@ -2296,6 +2305,7 @@ class Scheduler(
                 ),
                 (SlowDownReqInput, self.slow_down),
                 (PdRoleSwitchReqInput, self.handle_pd_role_switch),
+                (LiveUpdateWorkerReqInput, self.handle_live_update_step),
                 (
                     ProfileReq,
                     lambda req: self.profiler_manager._profile(req),
@@ -2458,6 +2468,10 @@ class Scheduler(
         while True:
             if self.gracefully_exit:
                 break
+            lu_adapter = getattr(self, "live_update_adapter", None)
+            if lu_adapter is not None and lu_adapter.closed:
+                self.ingest_requests()
+                continue
             self.increment_scheduler_iterations()
 
             self.tick_elastic_scale()
@@ -2466,6 +2480,8 @@ class Scheduler(
             self.ingest_requests()
             if self.pause_state.paused:
                 self._record_scheduler_state_for_paused_engine()
+                continue
+            if lu_adapter is not None and lu_adapter.closed:
                 continue
 
             # Get the next batch to run
@@ -2502,6 +2518,10 @@ class Scheduler(
         while True:
             if self.gracefully_exit:
                 break
+            lu_adapter = getattr(self, "live_update_adapter", None)
+            if lu_adapter is not None and lu_adapter.closed:
+                self.ingest_requests()
+                continue
             self.increment_scheduler_iterations()
 
             self.tick_elastic_scale()
@@ -2510,6 +2530,8 @@ class Scheduler(
             self.ingest_requests()
             if self.pause_state.paused:
                 self._record_scheduler_state_for_paused_engine()
+                continue
+            if lu_adapter is not None and lu_adapter.closed:
                 continue
 
             process_last_batch_early = self.should_process_last_batch_early(
@@ -2647,9 +2669,11 @@ class Scheduler(
             for req in list(released):
                 self._add_request_to_queue(req)
         local_reqs = []
-        # Avoid re-enqueuing timeout aborts while dispatch is stopped at a pause.
+        # Avoid re-enqueuing timeout aborts while dispatch is stopped at a pause or live update.
+        lu_adapter = getattr(self, "live_update_adapter", None)
         if (
             not self.pause_state.holds_inputs()
+            and not (lu_adapter is not None and lu_adapter.closed)
             and get_parallel().pp_rank == 0
             and get_parallel().attn_tp_rank == 0
             and get_parallel().attn_cp_rank == 0
@@ -2661,10 +2685,22 @@ class Scheduler(
             received_reqs, stop_at_pause=stop_at_pause
         )
 
+        adapter = getattr(self, "live_update_adapter", None)
+        if adapter is not None and not adapter.closed and adapter.held:
+            recv_reqs = adapter.held + list(recv_reqs)
+            adapter.held = []
+
         if recv_reqs:
             # Count successful receive/broadcast time as active; empty polls stay idle.
             self.metrics_reporter.record_scheduler_active(recv_start_ns)
+        if adapter is not None and recv_reqs:
+            recv_reqs = adapter.filter_requests(recv_reqs)
         self.process_input_requests(recv_reqs)
+        if adapter is not None and adapter.reenter:
+            from sglang.srt.live_update.scheduler import LiveUpdateLoopReentry
+
+            adapter.reenter = False
+            raise LiveUpdateLoopReentry()
         return received_reqs
 
     def _process_input_request(self, recv_req) -> None:
@@ -2971,6 +3007,16 @@ class Scheduler(
         self.kv_release_gate = KVReleaseGate(
             offload_tags=self.weight_updater.offload_tags
         )
+
+    def maybe_init_live_update(self) -> None:
+        self.live_update_updater = None
+        self.live_update_adapter = None
+        if get_exec().features.enable_live_update:
+            from sglang.srt.live_update.worker import init_rank
+
+            self.live_update_adapter, self.live_update_updater = init_rank(
+                self, get_parallel().tp_rank
+            )
 
     def init_lora_drainer(self) -> None:
         if get_lora().lora_drain_wait_threshold > 0.0:
@@ -7942,6 +7988,19 @@ class Scheduler(
     def handle_pd_role_switch(self, recv_req: PdRoleSwitchReqInput):
         return role_switch.handle_pd_role_switch(self, recv_req)
 
+    def handle_live_update_step(self, recv_req: LiveUpdateWorkerReqInput):
+        from sglang.srt.live_update.manager import handle_scheduler_live_update_step
+
+        if recv_req.step == "detokenizer_snapshot":
+            self.ipc_channels.send_to_detokenizer.send_output(recv_req, recv_req)
+            return None
+        return handle_scheduler_live_update_step(
+            self.live_update_updater,
+            recv_req,
+            tp_rank=get_parallel().tp_rank,
+            all_gather=control_request_all_gather_object,
+        )
+
     def expert_distribution_handle(self, recv_req: ExpertDistributionReq):
         action = recv_req.action
         if action == ExpertDistributionReqType.START_RECORD:
@@ -8061,6 +8120,10 @@ def dispatch_event_loop(scheduler: Scheduler):
             scheduler,
             _dispatch_event_loop_once,
         )
+    if getattr(scheduler, "live_update_adapter", None) is not None:
+        from sglang.srt.live_update.worker import run_loop
+
+        return run_loop(scheduler, _dispatch_event_loop_once)
     return _dispatch_event_loop_once(scheduler)
 
 

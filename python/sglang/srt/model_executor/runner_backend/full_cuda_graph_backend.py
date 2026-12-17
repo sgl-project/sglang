@@ -24,7 +24,6 @@ from typing import TYPE_CHECKING, Any, Callable, Dict, Optional
 
 import torch
 
-from sglang.srt.constants import GPU_MEMORY_TYPE_CUDA_GRAPH
 from sglang.srt.distributed.device_communicators.pynccl_allocator import (
     set_graph_pool_id,
 )
@@ -42,6 +41,7 @@ from sglang.srt.model_executor.runner_backend_utils.replay_hooks import (
 )
 from sglang.srt.model_executor.runner_utils.pool import (
     GraphPoolPrecarve,
+    get_graph_memory_saver_tag,
     get_or_create_global_graph_memory_pool,
     graph_pool_capture_scope,
     graph_pool_replay_scope,
@@ -246,7 +246,7 @@ class FullCudaGraphBackend(BaseGraphBackend):
         ):
             graph_ctx = partial(
                 self._memory_saver_adapter.cuda_graph,
-                tag=GPU_MEMORY_TYPE_CUDA_GRAPH,
+                tag=get_graph_memory_saver_tag(),
                 # replays read capture-time state from the pool, so a pause must back it up
                 enable_cpu_backup=True,
             )

@@ -208,6 +208,7 @@ class SchedulerInitResult:
     # started (not a data parallel controller), and those hosting a Rust
     # listener.
     scheduler_procs: List[Any] = dataclasses.field(default_factory=list)
+    detokenizer_procs: list[Any] = dataclasses.field(default_factory=list)
     rust_listener_procs: List[Any] = dataclasses.field(default_factory=list)
 
 
@@ -734,7 +735,9 @@ class Engine(EngineScoreMixin, EngineBase):
         return ret
 
     @classmethod
-    def _launch_weight_cache_daemons(cls, server_args: ServerArgs):
+    def _launch_weight_cache_daemons(
+        cls, server_args: ServerArgs, timeout_s: Optional[float] = None
+    ):
         """Launch weight cache daemon processes for this node's PP×TP ranks.
 
         All daemon processes join the same NCCL distributed group so that
@@ -824,6 +827,8 @@ class Engine(EngineScoreMixin, EngineBase):
         # we already spawned before propagating, so a partial launch does not
         # leak GPU-resident daemons.
         timeout = get_model().weight_cache_timeout
+        if timeout_s is not None:
+            timeout = min(timeout, max(0.0, timeout_s))
         check_interval = 2
         start_time = time.time()
         try:
@@ -1019,8 +1024,10 @@ class Engine(EngineScoreMixin, EngineBase):
         all_child_pids = [proc.pid for proc in scheduler_procs]
         scheduler_infos = []
 
-        def wait_for_ready():
-            infos = _wait_for_scheduler_ready(scheduler_pipe_readers, scheduler_procs)
+        def wait_for_ready(deadline: Optional[float] = None):
+            infos = _wait_for_scheduler_ready(
+                scheduler_pipe_readers, scheduler_procs, deadline=deadline
+            )
             # Each PP stage reports only its own L3 pools; give every info the merged layout.
             merge_scheduler_info_layouts(infos)
             scheduler_infos.extend(infos)
@@ -1385,6 +1392,7 @@ class Engine(EngineScoreMixin, EngineBase):
             port_args=port_args,
             run_detokenizer_process_func=run_detokenizer_process_func,
         )
+        scheduler_init_result.detokenizer_procs = list(detoken_procs)
         for p in detoken_procs:
             scheduler_init_result.all_child_pids.append(p.pid)
 
@@ -2087,6 +2095,7 @@ def _send_scheduler_args(scheduler_inits: List, scheduler_procs: List) -> None:
 def _wait_for_scheduler_ready(
     scheduler_pipe_readers: List,
     scheduler_procs: List,
+    deadline: Optional[float] = None,
 ) -> List[Dict]:
     """Wait for the model to finish loading and return scheduler infos.
 
@@ -2096,7 +2105,15 @@ def _wait_for_scheduler_ready(
     scheduler_infos = []
     for i in range(len(scheduler_pipe_readers)):
         while True:
-            if scheduler_pipe_readers[i].poll(timeout=5.0):
+            poll_timeout = 5.0
+            if deadline is not None:
+                rem = deadline - time.monotonic()
+                if rem <= 0:
+                    raise TimeoutError(
+                        "Timed out waiting for scheduler processes to become ready"
+                    )
+                poll_timeout = min(poll_timeout, rem)
+            if scheduler_pipe_readers[i].poll(timeout=poll_timeout):
                 try:
                     data = scheduler_pipe_readers[i].recv()
                 except EOFError:

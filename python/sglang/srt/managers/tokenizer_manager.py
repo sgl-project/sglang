@@ -5801,6 +5801,11 @@ class SignalHandler:
         self.tokenizer_manager.gracefully_exit = True
 
     def running_phase_sigquit_handler(self, signum=None, frame=None):
+        if getattr(self.tokenizer_manager, "_live_update_teardown_active", False):
+            logger.info(
+                "Ignoring SIGQUIT from retiring worker during live-update warm restart teardown"
+            )
+            return
         logger.error(
             f"SIGQUIT received. {signum=}, {frame=}. It usually means one child failed."
         )
