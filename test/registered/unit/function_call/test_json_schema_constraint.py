@@ -14,6 +14,7 @@ from sglang.srt.function_call.utils import (
     _get_tool_schema_defs,
     get_json_schema_constraint,
     hoist_json_schema_defs,
+    localize_root_refs,
 )
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.function_call_fixtures import function_tool
@@ -143,6 +144,23 @@ class TestJsonSchemaConstraint(unittest.TestCase):
                 jsonschema.Draft202012Validator(schema).validate(
                     [{"name": "noop", "parameters": {"any": 1}}]
                 )
+
+    def test_localize_only_schema_refs(self):
+        ref = {"$ref": "#/properties/source"}
+        root = {"properties": {"source": {"type": "string"}}}
+        schema = {
+            "properties": {"enum": ref},
+            "default": ref,
+            "examples": [ref],
+            "$defs": {"const": {"anyOf": [ref, {"const": ref}]}},
+        }
+        result = localize_root_refs(schema, root)
+        localized = {"$ref": "#/$defs/root_ref_0"}
+        self.assertEqual(result["properties"]["enum"], localized)
+        self.assertEqual(result["$defs"]["root_ref_0"], {"type": "string"})
+        self.assertEqual(result["default"], ref)
+        self.assertEqual(result["examples"], [ref])
+        self.assertEqual(result["$defs"]["const"]["anyOf"], [localized, {"const": ref}])
 
     def test_required_tool_choice_after_hoisting_nested_defs(self):
         """Nested definitions no live schema reaches (unused, or referenced only by

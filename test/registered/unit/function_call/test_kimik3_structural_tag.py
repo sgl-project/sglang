@@ -421,6 +421,15 @@ def test_strict_schema_resolves_refs_into_the_root_structure():
     assert not _accepts_value(chained, '{"c":"two"}')
 
 
+@pytest.mark.parametrize(
+    "schema", [{"const": {"$ref": "#"}}, {"enum": [{"$ref": "#"}]}]
+)
+def test_strict_schema_keeps_literal_ref_values(schema):
+    grammar = _grammar([_value_tool(schema)], tool_choice="required")
+    assert _accepts_value(grammar, '{"$ref":"#"}')
+    assert not _accepts_value(grammar, '{"$ref":"#/$defs/root_ref_0"}')
+
+
 def test_strict_schema_resolves_recursive_root_structure_refs():
     tree = {
         "type": "object",
