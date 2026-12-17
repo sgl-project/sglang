@@ -148,6 +148,124 @@ def test_auto_text_encoder_residency_follows_free_memory(
         assert args.dit_cpu_offload is dit_cpu_offload
 
 
+@pytest.mark.parametrize(
+    ("num_gpus", "available_gb", "overrides", "text_encoder"),
+    [
+        (1, 20, {}, "resident"),
+        (2, 94, {}, "resident"),
+        (2, 38, {}, "resident"),
+        (2, 37, {}, "component-offload"),
+        (2, 31, {}, "component-offload"),
+        (2, 94, {"text_encoder_cpu_offload": True}, "component-offload"),
+        (2, 31, {"text_encoder_cpu_offload": False}, "resident"),
+        (
+            2,
+            31,
+            {"layerwise_offload_components": ["text_encoder"]},
+            "layerwise-offload",
+        ),
+        (4, 35, {}, "resident"),
+        (4, 33, {}, "component-offload"),
+    ],
+)
+def test_memory_text_encoder_residency_follows_free_memory(
+    tmp_path, num_gpus, available_gb, overrides, text_encoder
+):
+    from sglang.multimodal_gen.runtime.server_args import ServerArgs
+    from sglang.multimodal_gen.test.unit.conftest import mock_cuda_platform
+
+    (tmp_path / "model_index.json").write_text(
+        json.dumps({"_library": "vidu-s3", "_class_name": "ViduS3Pipeline"})
+    )
+    with mock_cuda_platform(memory_gb=96, available_memory_gb=available_gb):
+        args = ServerArgs.from_dict(
+            dict(
+                model_path=str(tmp_path),
+                model_variant="editing-mini",
+                num_gpus=num_gpus,
+                performance_mode="memory",
+                **overrides,
+            )
+        )
+        assert args.residency_mode("text_encoder") == text_encoder
+        assert args.dit_cpu_offload is True
+
+
+@pytest.mark.parametrize(
+    ("num_gpus", "sized", "queried"),
+    [(2, False, False), (1, True, False), (2, True, True)],
+)
+def test_memory_mode_reads_free_memory_only_for_a_sized_encoder(
+    tmp_path, num_gpus, sized, queried
+):
+    """Memory mode asks for free memory only to place a sized encoder, and then
+    without a CUDA context, so models that size nothing launch as before."""
+    from unittest.mock import patch
+
+    from sglang.multimodal_gen.configs.pipeline_configs.base import PipelineConfig
+    from sglang.multimodal_gen.runtime.platforms import current_platform
+    from sglang.multimodal_gen.runtime.server_args import ServerArgs
+    from sglang.multimodal_gen.test.unit.conftest import mock_cuda_platform
+
+    (tmp_path / "model_index.json").write_text(
+        json.dumps({"_library": "vidu-s3", "_class_name": "ViduS3Pipeline"})
+    )
+    resident_component_gb = (
+        ViduS3PipelineConfig.resident_component_gb
+        if sized
+        else PipelineConfig.resident_component_gb
+    )
+    with mock_cuda_platform(memory_gb=96, available_memory_gb=31):
+        with (
+            patch.object(
+                ViduS3PipelineConfig, "resident_component_gb", resident_component_gb
+            ),
+            patch.object(
+                current_platform,
+                "get_available_gpu_memory",
+                side_effect=AssertionError("memory mode created a CUDA context"),
+            ),
+            patch.object(
+                current_platform,
+                "get_available_gpu_memory_without_context",
+                return_value=31,
+            ) as without_context,
+        ):
+            args = ServerArgs.from_dict(
+                dict(
+                    model_path=str(tmp_path),
+                    model_variant="editing-mini",
+                    num_gpus=num_gpus,
+                    performance_mode="memory",
+                )
+            )
+        assert without_context.called is queried
+        assert args.text_encoder_cpu_offload is queried
+
+
+@pytest.mark.parametrize("performance_mode", ["auto", "memory"])
+def test_text_encoder_placement_reads_the_workers_gpus(tmp_path, performance_mode):
+    """A monolithic server puts its workers on GPUs 0..num_gpus-1 whatever
+    base_gpu_id says, so a busy GPU outside them must not offload the encoder."""
+    from sglang.multimodal_gen.runtime.server_args import ServerArgs
+    from sglang.multimodal_gen.test.unit.conftest import mock_cuda_platform
+
+    (tmp_path / "model_index.json").write_text(
+        json.dumps({"_library": "vidu-s3", "_class_name": "ViduS3Pipeline"})
+    )
+    with mock_cuda_platform(memory_gb=96, available_memory_gb={0: 94, 1: 94, 2: 20}):
+        args = ServerArgs.from_dict(
+            dict(
+                model_path=str(tmp_path),
+                model_variant="editing-mini",
+                num_gpus=2,
+                base_gpu_id=1,
+                performance_mode=performance_mode,
+            )
+        )
+        assert args.residency_mode("text_encoder") == "resident"
+
+
 @pytest.mark.parametrize("variant", ["editing-mini", "avatar-mini"])
 @pytest.mark.parametrize("num_gpus", [1, 2, 3, 4])
 def test_mini_gpu_counts(variant, num_gpus):
