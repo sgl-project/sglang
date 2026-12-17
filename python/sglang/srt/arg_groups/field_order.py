@@ -611,5 +611,7 @@ POSITIONAL_FIELD_ORDER = (
     "shared_experts_dwdp_size",
     "max_running_requests_cap",
     "mm_preprocessing_device",
+    "mscclpp_mode",
+    "mscclpp_ep_layout",
 )
 # fmt: on

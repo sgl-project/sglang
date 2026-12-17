@@ -965,6 +965,7 @@ class XllmSparseMoeBlock(nn.Module):
                     or get_moe_a2a_backend().is_ascend_ops()
                     or get_moe_a2a_backend().is_mori()
                     or get_moe_a2a_backend().is_flashinfer()
+                    or get_moe_a2a_backend().is_mscclpp()
                 )
                 else "tp",
             )

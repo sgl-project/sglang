@@ -1597,13 +1597,14 @@ def require_mlp_tp_gather(*, moe_a2a_backend=None):
             return True
 
         # These paths use DP token counts for a uniform decode graph bucket,
-        # even when expert inputs stay local (#30242, #30432). FlashInfer and
-        # MORI EPv2 require fixed buffer geometry, MegaMoE shares capacity
-        # profiles, and bounded MORI sizes its receive buffer for peer fan-in.
-        # The LM head's captured row exchange also needs matching buckets.
+        # even when expert inputs stay local (#30242, #30432). FlashInfer,
+        # MORI EPv2 and MSCCL++ require fixed buffer geometry, MegaMoE shares
+        # capacity profiles, and bounded MORI sizes its receive buffer for peer
+        # fan-in. The LM head's captured row exchange also needs matching buckets.
         if (
             moe_a2a_backend.is_flashinfer()
             or moe_a2a_backend.is_mori_epv2()
+            or moe_a2a_backend.is_mscclpp()
             or moe_a2a_backend.is_flashinfer_megamoe()
             or (moe_a2a_backend.is_mori() and envs.SGLANG_MORI_RECV_BOUND.get())
             or lm_head_vp_spans_replicas()
