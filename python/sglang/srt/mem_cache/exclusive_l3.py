@@ -41,7 +41,7 @@ rank cross-check).
 
 from __future__ import annotations
 
-from collections import Counter, OrderedDict
+from collections import Counter, OrderedDict, deque
 from typing import Callable, Optional
 
 import msgspec
@@ -88,11 +88,16 @@ class ExclusiveL3Counters(msgspec.Struct):
     verdict_mismatches: int = 0
     verdict_mismatch_tokens: int = 0
     # Move on reload: tokens reloaded from L3 whose L3 copy this stage removed,
-    # those whose removal was dropped (the pages left host or were written
-    # again first), and stored objects the removals could not drop.
+    # those whose removal was dropped (the node left the tree, or a page of it
+    # was written again first), and stored objects the removals could not drop.
     moved_tokens: int = 0
     move_cancelled_tokens: int = 0
     remove_misses: int = 0
+    # The dropped removals by reason: the node left the tree (the L3 copy is
+    # then the only one), or a storage write sent a key of the span after the
+    # reload or still had it in flight (the removal would delete that write).
+    move_cancelled_left_tree_tokens: int = 0
+    move_cancelled_written_tokens: int = 0
 
     def summary(self, *, stage: int, moves: bool = False) -> str:
         line = (
@@ -106,8 +111,86 @@ class ExclusiveL3Counters(msgspec.Struct):
             line += (
                 f", reload moves {self.moved_tokens} (cancelled "
                 f"{self.move_cancelled_tokens}, remove misses {self.remove_misses})"
+                f", cancelled moves: left tree {self.move_cancelled_left_tree_tokens}, "
+                f"written again {self.move_cancelled_written_tokens}"
             )
         return line
+
+
+class StorageWriteLog:
+    """The L3 keys this stage's storage writes sent, for move on reload. A
+    write's issue and its ack each take the next sequence number; every key
+    keeps the number of its last such event and how many of its writes are in
+    flight.
+
+    A parked move takes ``seq`` at its reload. Its removal would delete a write
+    of one of its keys exactly when that write was issued or landed after the
+    reload, or is still in flight (``written_since``). Keys are content hashes,
+    so this holds whichever host slots or nodes the pages went through
+    meanwhile. A key is forgotten once no parked move can be cancelled by it
+    (``forget``)."""
+
+    def __init__(self):
+        self.seq = 0
+        # key -> [sequence of its last issue or ack, its writes in flight]
+        self._keys: dict[str, list[int]] = {}
+        # operation id -> its keys, until its ack
+        self._ops: dict[int, list[str]] = {}
+        # (sequence, keys) of every issue and ack, oldest first, until forgotten
+        self._events: deque[tuple[int, list[str]]] = deque()
+
+    def __len__(self) -> int:
+        return len(self._keys)
+
+    def _touch(self, keys: list[str], in_flight: int) -> None:
+        self.seq += 1
+        for key in keys:
+            entry = self._keys.get(key)
+            if entry is None:
+                entry = self._keys[key] = [0, 0]
+            entry[0] = self.seq
+            entry[1] += in_flight
+        self._events.append((self.seq, keys))
+
+    def on_issue(self, operation_id: int, keys: list[str]) -> None:
+        self._ops[operation_id] = keys
+        self._touch(keys, 1)
+
+    def on_ack(self, operation_id: int, *, oldest_parked: Optional[int]) -> None:
+        """A write landed (or failed): its keys are written now and no longer
+        in flight. ``oldest_parked``: the oldest parked move's ``seq``, or None."""
+        keys = self._ops.pop(operation_id, None)
+        if keys is not None:
+            self._touch(keys, -1)
+        self.forget(oldest_parked)
+
+    def written_since(self, keys: list[str], seq: int) -> bool:
+        """Whether a write of any of ``keys`` was issued or landed after
+        sequence ``seq``, or is still in flight."""
+        for key in keys:
+            entry = self._keys.get(key)
+            if entry is not None and (entry[0] > seq or entry[1] > 0):
+                return True
+        return False
+
+    def forget(self, oldest_parked: Optional[int]) -> None:
+        """Forget what no parked move can be cancelled by: the keys whose writes
+        all landed at or before the oldest parked move's ``seq`` (every key
+        whose writes landed, when none is parked)."""
+        horizon = self.seq if oldest_parked is None else oldest_parked
+        events, entries = self._events, self._keys
+        while events and events[0][0] <= horizon:
+            _, keys = events.popleft()
+            for key in keys:
+                entry = entries.get(key)
+                if entry is not None and entry[0] <= horizon and entry[1] <= 0:
+                    del entries[key]
+
+    def reset(self) -> None:
+        # The sequence stays monotonic; operation ids restart with the controller.
+        self._keys.clear()
+        self._ops.clear()
+        self._events.clear()
 
 
 class ExclusiveL3Tracker:
@@ -130,10 +213,6 @@ class ExclusiveL3Tracker:
         self._page_state = torch.full(
             (host_tokens // page_size + 1,), _UNTRACKED, dtype=torch.int64
         )
-        # Per host page, the number of host frees up to its last free; a holder
-        # of host slots compares it with ``frees`` taken when it got them.
-        self._freed_at = torch.zeros_like(self._page_state)
-        self.frees = 0
         # Host-only nodes in demote order: children before their parents, the
         # oldest first.
         self._queue: OrderedDict[NodeId, None] = OrderedDict()
@@ -202,8 +281,6 @@ class ExclusiveL3Tracker:
         state = self._page_state[pages]
         self._release_written(state)
         self._page_state[pages] = _UNTRACKED
-        self.frees += 1
-        self._freed_at[pages] = self.frees
         owned = state[state >= 0]
         if owned.numel() == 0:
             return {}
@@ -244,23 +321,6 @@ class ExclusiveL3Tracker:
 
     def is_stored(self, host_value: torch.Tensor) -> bool:
         return bool((self._page_state[self._pages(host_value)] < _UNTRACKED).all())
-
-    def freed_since(self, host_value: torch.Tensor, frees: int) -> bool:
-        """Whether any page of ``host_value`` was freed after ``frees`` host
-        frees (it may hold another node's page now)."""
-        return bool((self._freed_at[self._pages(host_value)] > frees).any())
-
-    def any_stored_or_writing(self, host_value: torch.Tensor) -> bool:
-        """Whether any page of ``host_value`` is believed stored or is in a
-        write in flight, whichever node holds it now."""
-        pages = self._pages(host_value)
-        state = self._page_state[pages]
-        if bool((state < _UNTRACKED).any()):
-            return True
-        return any(
-            bool(torch.isin(self._pages(written), pages).any())
-            for _, written in self._inflight.values()
-        )
 
     def wants_write(self, *, used_tokens: int) -> bool:
         return (

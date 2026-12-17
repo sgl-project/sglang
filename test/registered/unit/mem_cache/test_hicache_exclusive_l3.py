@@ -1463,7 +1463,8 @@ class _ExclusiveL3Suite:
         self.cache._report_exclusive_l3_summary()
         self.assertTrue(
             self.tracker.counters.summary(stage=0, moves=True).endswith(
-                f", reload moves {_SEQ} (cancelled 0, remove misses 2)"
+                f", reload moves {_SEQ} (cancelled 0, remove misses 2), cancelled "
+                "moves: left tree 0, written again 0"
             )
         )
         self.assertEqual(self.cc.dead_storage_workers(), [])
@@ -1515,6 +1516,8 @@ class _ExclusiveL3Suite:
         self._make_parked_moves_due()
         self.assertEqual(spy.removed, [])
         self.assertEqual(self.tracker.counters.move_cancelled_tokens, _SEQ)
+        self.assertEqual(self.tracker.counters.move_cancelled_left_tree_tokens, _SEQ)
+        self.assertEqual(self.tracker.counters.move_cancelled_written_tokens, 0)
         self.assertEqual(self.tracker.counters.moved_tokens, 0)
         self.assertEqual(self._stored_pages(chain), 2)
         self._prefetch(self.cache.root_node_handle(), _seq(0))
@@ -1532,6 +1535,7 @@ class _ExclusiveL3Suite:
         self._make_parked_moves_due()
         self.assertEqual(spy.removed, [])
         self.assertEqual(self.tracker.counters.move_cancelled_tokens, _SEQ)
+        self.assertEqual(self.tracker.counters.move_cancelled_written_tokens, _SEQ)
         self.assertEqual(self._stored_pages(chain), 2)
 
     def test_a_reload_partly_written_again_first_keeps_its_l3_copy(self):
@@ -1556,6 +1560,7 @@ class _ExclusiveL3Suite:
         self._make_parked_moves_due()
         self.assertEqual(spy.removed, [])
         self.assertEqual(self.tracker.counters.move_cancelled_tokens, _SEQ)
+        self.assertEqual(self.tracker.counters.move_cancelled_written_tokens, _SEQ)
         self.assertEqual(self._stored_pages(chain), 2)
 
     def test_a_split_reload_whose_prefix_is_written_again_keeps_its_l3_copy(self):
@@ -1591,6 +1596,9 @@ class _ExclusiveL3Suite:
         self._make_parked_moves_due()
         self.assertEqual(spy.removed, [])
         self.assertEqual(self.tracker.counters.move_cancelled_tokens, len(tokens))
+        self.assertEqual(
+            self.tracker.counters.move_cancelled_written_tokens, len(tokens)
+        )
         self.assertEqual(self._stored_pages(chain), 4)
 
     def test_a_reload_moved_to_new_host_slots_keeps_its_l3_copy(self):
@@ -1602,7 +1610,9 @@ class _ExclusiveL3Suite:
         spy = self.cc.storage_backend = _RemoveSpy(self.cc.storage_backend)
         self._pause_writes()
         self._prefetch(self.cache.root_node_handle(), _seq(0))
-        (move,) = self.cache._l3_pending_moves
+        reloaded = self.cache.tree_core.build_storage_backup_spec(
+            _match(self.cache, _seq(0)).last_host_node, False
+        ).host_value
         self._load_back_for_a_batch(_seq(0))
         self.engine.finish_loads()
         self.cache.loading_check()
@@ -1614,13 +1624,46 @@ class _ExclusiveL3Suite:
         spec = self.cache.tree_core.build_storage_backup_spec(
             match.last_host_node, False
         )
-        self.assertFalse(bool(torch.isin(spec.host_value, move.host_value).any()))
+        self.assertFalse(bool(torch.isin(spec.host_value, reloaded).any()))
         self._pause_writes(False)
         _tick_until(self.cache, lambda: self._host_pages_stored(_seq(0)))
         self._settle_writes()
         self._make_parked_moves_due()
         self.assertEqual(spy.removed, [])
         self.assertEqual(self.tracker.counters.move_cancelled_tokens, _SEQ)
+        self.assertEqual(self.tracker.counters.move_cancelled_written_tokens, _SEQ)
+        self.assertEqual(self._stored_pages(chain), 2)
+        self.cache.evict_host(self.cc.mem_pool_host.size)
+        self.assertEqual(_match(self.cache, _seq(0)).host_hit_length, 0)
+        self.assertEqual(self._lost_tokens(), 0)
+        self._prefetch(self.cache.root_node_handle(), _seq(0))
+        self.assertEqual(_match(self.cache, _seq(0)).host_hit_length, _SEQ)
+
+    def test_a_reload_whose_host_copy_was_reclaimed_is_moved(self):
+        """The reload is loaded back and host eviction reclaims its host copy (a
+        device duplicate). Nothing writes its pages again before the removal
+        falls due, so the L3 copy is removed; a device eviction then demotes the
+        page to host, it is written again from there, and host eviction leaves
+        it in L3."""
+        chain = self._store_seq0_in_l3_only(move_on_reload=True, read_lease_s=3600.0)
+        spy = self.cc.storage_backend = _RemoveSpy(self.cc.storage_backend)
+        self._pause_writes()
+        self._prefetch(self.cache.root_node_handle(), _seq(0))
+        self._load_back_for_a_batch(_seq(0))
+        self.engine.finish_loads()
+        self.cache.loading_check()
+        self.cache.evict_host(_SEQ)
+        self._make_parked_moves_due()
+        _tick_until(self.cache, spy.removed_event.is_set)
+        self.assertEqual(spy.removed, [chain])
+        counters = self.tracker.counters
+        self.assertEqual(counters.moved_tokens, _SEQ)
+        self.assertEqual(counters.move_cancelled_tokens, 0)
+        self.cache.evict(EvictParams(num_tokens=_DEVICE_SEQS * _SEQ))
+        self.assertEqual(_match(self.cache, _seq(0)).host_hit_length, _SEQ)
+        self._pause_writes(False)
+        _tick_until(self.cache, lambda: self._host_pages_stored(_seq(0)))
+        self._settle_writes()
         self.assertEqual(self._stored_pages(chain), 2)
         self.cache.evict_host(self.cc.mem_pool_host.size)
         self.assertEqual(_match(self.cache, _seq(0)).host_hit_length, 0)
@@ -2088,6 +2131,59 @@ class TestMooncakeRemoveMisses(CustomTestCase):
             [("p1_k", has_lease)],
         )
 
+
+
+class TestStorageWriteLog(CustomTestCase):
+    """The key log move on reload checks a parked removal against."""
+
+    def test_a_write_after_the_reload_cancels_and_one_before_does_not(self):
+        log = exclusive_l3.StorageWriteLog()
+        log.on_issue(1, ["a", "b"])
+        log.on_ack(1, oldest_parked=None)
+        parked = log.seq
+        self.assertFalse(log.written_since(["a", "b"], parked))
+        log.on_issue(2, ["b", "c"])
+        self.assertTrue(log.written_since(["a", "b"], parked))
+        self.assertFalse(log.written_since(["a"], parked))
+
+    def test_a_write_in_flight_at_the_reload_cancels_while_and_after_it_lands(self):
+        """Issued before the reload: in flight at the due time, or landed after
+        the reload, the removal would delete it."""
+        log = exclusive_l3.StorageWriteLog()
+        log.on_issue(1, ["a"])
+        parked = log.seq
+        self.assertTrue(log.written_since(["a"], parked))
+        log.on_ack(1, oldest_parked=parked)
+        self.assertTrue(log.written_since(["a"], parked))
+
+    def test_keys_no_parked_move_can_be_cancelled_by_are_forgotten(self):
+        log = exclusive_l3.StorageWriteLog()
+        log.on_issue(1, ["a"])
+        log.on_issue(2, ["b"])
+        parked = log.seq
+        log.on_ack(1, oldest_parked=parked)
+        log.on_ack(2, oldest_parked=parked)
+        # Both landed after the parked move: kept while it is parked.
+        self.assertEqual(len(log), 2)
+        log.forget(None)
+        self.assertEqual(len(log), 0)
+        # A key still in flight survives a forget, and goes at its ack.
+        log.on_issue(3, ["c"])
+        log.forget(None)
+        self.assertEqual(len(log), 1)
+        log.on_ack(3, oldest_parked=None)
+        self.assertEqual(len(log), 0)
+
+    def test_a_reset_forgets_the_keys_and_ignores_older_acks(self):
+        log = exclusive_l3.StorageWriteLog()
+        log.on_issue(1, ["a"])
+        seq = log.seq
+        log.reset()
+        self.assertEqual(len(log), 0)
+        log.on_ack(1, oldest_parked=None)
+        self.assertEqual(len(log), 0)
+        self.assertEqual(log.seq, seq)
+        self.assertFalse(log.written_since(["a"], seq))
 
 if __name__ == "__main__":
     unittest.main()

@@ -286,11 +286,9 @@ class _PendingL3Move(NamedTuple):
 
     due: float
     node_id: NodeId
-    # The reloaded span's host slots; a split may move some to another node.
-    host_value: torch.Tensor
-    # ExclusiveL3Tracker.frees at the reload: a slot freed since may now hold
-    # the node's (or another node's) page in new slots.
-    frees: int
+    # StorageWriteLog.seq at the reload: a write of the span's keys after it, or
+    # one still in flight, cancels the removal.
+    write_seq: int
     keys: list[str]
     pool_transfers: Optional[list[PoolTransfer]]
     extra_info: HiCacheStorageExtraInfo
@@ -365,6 +363,8 @@ class UnifiedRadixCache(BasePrefixCache):
     _l3_moves_on_reload: bool = False
     _l3_pending_moves: Optional[deque] = None
     _l3_move_delay_s: float = 0.0
+    # The keys this stage's storage writes sent, while move on reload is on.
+    _l3_write_log: Optional[exclusive_l3.StorageWriteLog] = None
     # PP0 miss settling (--enable-hicache-l3-settle-miss-at-pp0), on every rank.
     _settle: Optional[SettleWindow] = None
     # Whether this rank logs the settle summary (TP rank 0 of its stage).
@@ -708,9 +708,10 @@ class UnifiedRadixCache(BasePrefixCache):
         if self._exclusive_l3 is not None:
             self._exclusive_l3.reset()
         if self._l3_pending_moves is not None:
-            # Their nodes and host slots are gone; a slot's next owner is not
-            # the reload's.
+            # Their nodes are gone, and the controller restarts its operation
+            # ids below.
             self._l3_pending_moves.clear()
+            self._l3_write_log.reset()
         if self._settle is not None:
             # The controller restarts its issue numbering in the reset below.
             self._settle.reset()
@@ -1000,13 +1001,15 @@ class UnifiedRadixCache(BasePrefixCache):
             return
         self._l3_moves_on_reload = True
         self._l3_pending_moves = deque()
+        self._l3_write_log = exclusive_l3.StorageWriteLog()
         self._l3_move_delay_s = backend.read_lease_s() + _L3_MOVE_LEASE_MARGIN_S
         log_info_on_rank0(
             logger,
             "--enable-hicache-exclusive-l3-move-on-reload: engaged (a page "
             "reloaded from L3 is host-only, written again ahead of host eviction, "
             f"and its L3 copy is removed {self._l3_move_delay_s:g} s after the "
-            "reload unless the page left the tree or was written again)",
+            "reload unless the node left the tree or a page of it was written "
+            "again)",
         )
 
     def _disengage_exclusive_l3(self, reason: str) -> None:
@@ -1018,6 +1021,7 @@ class UnifiedRadixCache(BasePrefixCache):
         self._exclusive_l3 = None
         self._l3_moves_on_reload = False
         self._l3_pending_moves = None
+        self._l3_write_log = None
         logger.warning(
             "HiCache exclusive L3 off: %s; host inserts write to L3 again.", reason
         )
@@ -1638,8 +1642,7 @@ class UnifiedRadixCache(BasePrefixCache):
             _PendingL3Move(
                 due=time.monotonic() + self._l3_move_delay_s,
                 node_id=node_id,
-                host_value=reloaded,
-                frees=self._exclusive_l3.frees,
+                write_seq=self._l3_write_log.seq,
                 keys=list(operation.hash_value[first:last]),
                 pool_transfers=(
                     operation.pool_transfers
@@ -1654,28 +1657,45 @@ class UnifiedRadixCache(BasePrefixCache):
     def _remove_due_l3_copies(self) -> None:
         """Queue the removal of each due reload's L3 copy behind this stage's
         pending writes, unless the node left the tree (the copy is then the only
-        one), any slot of the reloaded span was freed (e.g. a host duplicate
-        reclaimed, then the node backed up to new slots and written again), or
-        any page of the span was written again or is being written meanwhile
-        (the removal would delete that write)."""
-        pending, tracker = self._l3_pending_moves, self._exclusive_l3
+        one) or a storage write sent one of the span's keys after the reload or
+        still has it in flight (the removal would delete that write).
+
+        Keys are content hashes, so the check holds whichever host slots or
+        nodes the pages went through meanwhile: a host duplicate reclaimed and
+        the node backed up to new slots, a split, a write that stored only a
+        prefix. A reload whose pages were not written again keeps none of its
+        L3 copy, also when host reclaimed its copy as a device duplicate; the
+        page is written again from host when it is next demoted. The outputs do
+        not depend on this: pages are exact copies, so a copy wrongly kept only
+        costs L3 capacity and one wrongly removed only a recompute."""
+        pending, tracker, log = (
+            self._l3_pending_moves,
+            self._exclusive_l3,
+            self._l3_write_log,
+        )
+        counters = tracker.counters
         now = time.monotonic()
         while pending and pending[0].due <= now:
             move = pending.popleft()
-            left_tree = not self._tree_has_node(move.node_id)
-            if (
-                left_tree
-                or tracker.freed_since(move.host_value, move.frees)
-                or tracker.any_stored_or_writing(move.host_value)
-            ):
-                tracker.counters.move_cancelled_tokens += move.tokens
+            if not self._tree_has_node(move.node_id):
+                counters.move_cancelled_tokens += move.tokens
+                counters.move_cancelled_left_tree_tokens += move.tokens
+                continue
+            if log.written_since(move.keys, move.write_seq):
+                counters.move_cancelled_tokens += move.tokens
+                counters.move_cancelled_written_tokens += move.tokens
                 continue
             self.cache_controller.remove_storage_pages(
                 move.keys,
                 pool_transfers=move.pool_transfers,
                 extra_info=move.extra_info,
             )
-            tracker.counters.moved_tokens += move.tokens
+            counters.moved_tokens += move.tokens
+        log.forget(self._l3_oldest_parked_seq())
+
+    def _l3_oldest_parked_seq(self) -> Optional[int]:
+        pending = self._l3_pending_moves
+        return pending[0].write_seq if pending else None
 
     def _drop_subtree_no_host(
         self, node_id: NodeId, tracker: dict[ComponentType, int]
@@ -3499,6 +3519,9 @@ class UnifiedRadixCache(BasePrefixCache):
             extra_pools=aux_xfers or None,
             **event_kwargs,
         )
+        if self._l3_write_log is not None:
+            # A parked move whose keys this write sends must not delete it.
+            self._l3_write_log.on_issue(operation_id, list(spec.hash_value))
         self.ongoing_backup[operation_id] = (
             node_id,
             self.inc_host_lock_ref(node_id).to_dec_params(),
@@ -5147,6 +5170,10 @@ class UnifiedRadixCache(BasePrefixCache):
         else:
             self._backup_requested_tokens.pop(operation.id, None)
             entry = self.ongoing_backup.pop(operation.id, None)
+            if self._l3_write_log is not None:
+                self._l3_write_log.on_ack(
+                    operation.id, oldest_parked=self._l3_oldest_parked_seq()
+                )
             if self._exclusive_l3 is not None and requested_tokens is not None:
                 self._settle_exclusive_l3_write(
                     operation,
