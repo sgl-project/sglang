@@ -28,6 +28,7 @@ use axum::http::HeaderMap;
 use bytes::Bytes;
 use serde::de::IgnoredAny;
 use serde::Deserialize;
+use serde_json::value::RawValue;
 use serde_json::{json, Number, Value};
 use sglang_processor::openai::{
     has_reasoning_alias, lower_chat, lower_completion, GenerateRequest, OpenAiHeaders,
@@ -291,6 +292,10 @@ pub(super) struct PreparedRequest {
     /// Unexpanded base input token count before visual-token estimation, kept
     /// so `prefetch_media` can refine the estimate without double-counting.
     base_input_tokens: usize,
+    /// Raw JSON byte length occupied by `image_url` string literals in `body`
+    /// (including JSON escapes such as `\/` or `\u002b`), subtracted before
+    /// estimating text tokens from `body.len()` when untokenized.
+    raw_image_url_bytes: usize,
     /// Sequence token count with explicit `[lower_bound, upper_bound]`
     /// uncertainty bounds for bucket selection.
     sequence_tokens: TokenCount,
@@ -416,6 +421,7 @@ impl Preprocessor {
             output_tokens,
             input_token_count: input_tokens,
             base_input_tokens: input_tokens,
+            raw_image_url_bytes: fields.image_url_bytes,
             sequence_tokens: TokenCount::exact(input_tokens as u64),
             sequence_token_count: input_tokens,
             expected_peak_sequence_tokens: output_tokens
@@ -463,7 +469,6 @@ impl Preprocessor {
                 RequestImageTokenEstimate {
                     image_count: prepared.media.images as usize,
                     tokens,
-                    image_url_bytes: Some(fields.image_url_bytes),
                 }
             };
             prepared.apply_image_token_estimate(est);
@@ -562,6 +567,7 @@ impl Preprocessor {
                 .sum::<usize>()
                 .max(1)
                 .saturating_mul(samples as usize),
+            raw_image_url_bytes: 0,
             sequence_tokens: TokenCount::exact(sequence_tokens as u64),
             sequence_token_count: sequence_tokens,
             expected_peak_sequence_tokens: outputs.map(|outputs| {
@@ -701,6 +707,7 @@ impl Preprocessor {
             tokens,
             input_token_count: input.saturating_mul(samples as usize),
             base_input_tokens: input.saturating_mul(samples as usize),
+            raw_image_url_bytes: 0,
             sequence_tokens: TokenCount::exact(input as u64),
             sequence_token_count: input,
             expected_peak_sequence_tokens: output
@@ -758,6 +765,7 @@ impl PreparedRequest {
             output_tokens: Some(0),
             input_token_count: lengths.iter().sum::<usize>().max(1),
             base_input_tokens: lengths.iter().sum::<usize>().max(1),
+            raw_image_url_bytes: 0,
             sequence_tokens: TokenCount::exact(sequence_tokens as u64),
             sequence_token_count: sequence_tokens,
             expected_peak_sequence_tokens: Some(TokenCount::exact(sequence_tokens as u64)),
@@ -799,17 +807,10 @@ impl PreparedRequest {
         self.sequence_tokens
     }
 
-    /// Token span actually hashed by prefix lookup (`tokens.ids.len()`) when
-    /// `sequence_tokens` also includes unhashed heuristic visual tokens; `None`
-    /// when the full `input_token_count` participates in prefix matching.
+    /// Token span actually hashed by prefix lookup (`tokens.ids.len()`),
+    /// independent of whether `sequence_tokens` is exact or multiplied by `n`.
     pub(super) fn prefix_query_tokens(&self) -> Option<u64> {
-        (!self.sequence_tokens.is_exact()).then(|| {
-            self.tokens
-                .as_ref()
-                .map_or(self.sequence_tokens.lower_bound, |tokens| {
-                    (tokens.ids.len() as u64).min(self.sequence_tokens.estimated)
-                })
-        })
+        self.tokens.as_ref().map(|tokens| tokens.ids.len() as u64)
     }
 
     /// Update routing/bucket token counts from a visual-token estimate.
@@ -833,18 +834,13 @@ impl PreparedRequest {
             // Text-only fallback tokenization (or caller `input_ids`) does not
             // contain router-rendered image placeholders; do not subtract them.
             Some(_) => TokenCount::exact(self.base_input_tokens as u64),
-            // Untokenized request: strip image URL payload bytes (e.g. inline
-            // Base64) before estimating text tokens from body length so image
-            // compression ratio does not distort routing. Raw JSON byte length
-            // is never a verified lower bound (whitespace/escaping varies).
+            // Untokenized request: strip raw JSON `image_url` string bytes
+            // (including any JSON escapes like `\/` or `\u002b`) before
+            // estimating text tokens from `body.len()`. Raw JSON byte length is
+            // never a verified lower bound (whitespace/formatting varies).
             None => {
-                let est_text = match est.image_url_bytes {
-                    Some(url_bytes) => {
-                        let text_bytes = self.body.len().saturating_sub(url_bytes);
-                        (text_bytes / BYTES_PER_TOKEN_ESTIMATE) as u64
-                    }
-                    None => self.base_input_tokens as u64,
-                };
+                let text_bytes = self.body.len().saturating_sub(self.raw_image_url_bytes);
+                let est_text = (text_bytes / BYTES_PER_TOKEN_ESTIMATE) as u64;
                 TokenCount::heuristic(est_text, 0)
             }
         };
@@ -1990,38 +1986,22 @@ impl<'de> Deserialize<'de> for PartMedia {
 
 impl<'de> Deserialize<'de> for ImageUrlLen {
     fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
-        struct V;
-        impl<'de> serde::de::Visitor<'de> for V {
-            type Value = ImageUrlLen;
+        let raw = <&RawValue>::deserialize(d)?;
+        let slice = raw.get();
+        if slice.starts_with('"') {
+            return Ok(ImageUrlLen(slice.len()));
+        }
+        if !slice.starts_with('{') {
+            return Ok(ImageUrlLen(0));
+        }
+        struct UrlObjVisitor;
+        impl<'de> serde::de::Visitor<'de> for UrlObjVisitor {
+            type Value = usize;
 
             fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
-                f.write_str("an image_url string or object")
+                f.write_str("an image_url object")
             }
 
-            fn visit_bool<E: serde::de::Error>(self, _: bool) -> Result<Self::Value, E> {
-                Ok(Self::Value::default())
-            }
-            fn visit_i64<E: serde::de::Error>(self, _: i64) -> Result<Self::Value, E> {
-                Ok(Self::Value::default())
-            }
-            fn visit_u64<E: serde::de::Error>(self, _: u64) -> Result<Self::Value, E> {
-                Ok(Self::Value::default())
-            }
-            fn visit_f64<E: serde::de::Error>(self, _: f64) -> Result<Self::Value, E> {
-                Ok(Self::Value::default())
-            }
-            fn visit_unit<E: serde::de::Error>(self) -> Result<Self::Value, E> {
-                Ok(Self::Value::default())
-            }
-            fn visit_str<E: serde::de::Error>(self, v: &str) -> Result<Self::Value, E> {
-                Ok(ImageUrlLen(v.len()))
-            }
-            fn visit_seq<A: serde::de::SeqAccess<'de>>(
-                self,
-                seq: A,
-            ) -> Result<Self::Value, A::Error> {
-                serde::de::Visitor::visit_seq(IgnoredAny, seq).map(|_| Self::Value::default())
-            }
             fn visit_map<A: serde::de::MapAccess<'de>>(
                 self,
                 mut map: A,
@@ -2029,64 +2009,21 @@ impl<'de> Deserialize<'de> for ImageUrlLen {
                 let mut len = 0usize;
                 while let Some(key) = map.next_key::<String>()? {
                     if key == "url" {
-                        len = map.next_value::<StrLen>()?.0;
+                        let url_raw = map.next_value::<&RawValue>()?;
+                        if url_raw.get().starts_with('"') {
+                            len = url_raw.get().len();
+                        }
                     } else {
                         map.next_value::<IgnoredAny>()?;
                     }
                 }
-                Ok(ImageUrlLen(len))
+                Ok(len)
             }
         }
-        d.deserialize_any(V)
-    }
-}
-
-/// Lenient byte length of a JSON string; non-string values yield `0`.
-#[derive(Default)]
-struct StrLen(usize);
-
-impl<'de> Deserialize<'de> for StrLen {
-    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
-        struct V;
-        impl<'de> serde::de::Visitor<'de> for V {
-            type Value = StrLen;
-
-            fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
-                f.write_str("a JSON string")
-            }
-
-            fn visit_bool<E: serde::de::Error>(self, _: bool) -> Result<Self::Value, E> {
-                Ok(Self::Value::default())
-            }
-            fn visit_i64<E: serde::de::Error>(self, _: i64) -> Result<Self::Value, E> {
-                Ok(Self::Value::default())
-            }
-            fn visit_u64<E: serde::de::Error>(self, _: u64) -> Result<Self::Value, E> {
-                Ok(Self::Value::default())
-            }
-            fn visit_f64<E: serde::de::Error>(self, _: f64) -> Result<Self::Value, E> {
-                Ok(Self::Value::default())
-            }
-            fn visit_unit<E: serde::de::Error>(self) -> Result<Self::Value, E> {
-                Ok(Self::Value::default())
-            }
-            fn visit_str<E: serde::de::Error>(self, v: &str) -> Result<Self::Value, E> {
-                Ok(StrLen(v.len()))
-            }
-            fn visit_seq<A: serde::de::SeqAccess<'de>>(
-                self,
-                seq: A,
-            ) -> Result<Self::Value, A::Error> {
-                serde::de::Visitor::visit_seq(IgnoredAny, seq).map(|_| Self::Value::default())
-            }
-            fn visit_map<A: serde::de::MapAccess<'de>>(
-                self,
-                map: A,
-            ) -> Result<Self::Value, A::Error> {
-                serde::de::Visitor::visit_map(IgnoredAny, map).map(|_| Self::Value::default())
-            }
-        }
-        d.deserialize_any(V)
+        let mut de = serde_json::Deserializer::from_str(slice);
+        let len = serde::Deserializer::deserialize_map(&mut de, UrlObjVisitor)
+            .map_err(serde::de::Error::custom)?;
+        Ok(ImageUrlLen(len))
     }
 }
 
@@ -3529,7 +3466,6 @@ mod tests {
         req.apply_image_token_estimate(RequestImageTokenEstimate {
             image_count: 2,
             tokens: TokenCount::heuristic(2 * unknown, 0),
-            image_url_bytes: Some(40),
         });
         assert_eq!(
             req.sequence_token_bounds(),
@@ -3541,12 +3477,12 @@ mod tests {
         );
         assert_eq!(req.input_token_count, (18 + 2 * unknown) as usize);
         assert_eq!(req.sequence_token_count, (18 + 2 * unknown) as usize);
+        assert_eq!(req.prefix_query_tokens(), Some(20));
 
         // Refined estimate after prefetch resolves dimensions (200 + 800 = 1000).
         req.apply_image_token_estimate(RequestImageTokenEstimate {
             image_count: 2,
             tokens: TokenCount::heuristic(1000, 0),
-            image_url_bytes: Some(40),
         });
         assert_eq!(req.sequence_token_bounds(), TokenCount::heuristic(1018, 18));
         assert_eq!(req.input_token_count, 1018);
@@ -3570,7 +3506,6 @@ mod tests {
         text_only.apply_image_token_estimate(RequestImageTokenEstimate {
             image_count: 3,
             tokens: TokenCount::heuristic(48, 0),
-            image_url_bytes: Some(90),
         });
         assert_eq!(text_only.input_token_count, 5 + 48);
         assert_eq!(
@@ -3578,55 +3513,51 @@ mod tests {
             TokenCount::heuristic(53, 5)
         );
 
-        // Case 2: untokenized (`tokens == None`) strips inline Base64 bytes for
-        // estimation AND never treats raw JSON byte length (including whitespace
-        // or escaping) as a verified `lower_bound`.
-        let small_url = "data:image/png;base64,AAAA";
-        let large_url = format!("data:image/png;base64,{}", "A".repeat(50_000));
-        let small_body = Bytes::from(format!(r#"{{"messages":[{{"url":"{small_url}"}}]}}"#));
-        let large_body = Bytes::from(format!(r#"{{"messages":[{{"url":"{large_url}"}}]}}"#));
+        // Case 2: untokenized (`tokens == None`) strips raw JSON `image_url`
+        // bytes (including JSON escapes like `\/` and `\u002b`) AND never
+        // treats raw JSON byte length as a verified `lower_bound`.
+        let small_body = Bytes::from(
+            r#"{"model":"m","messages":[{"role":"user","content":[{"type":"image_url","image_url":{"url":"data:image/png;base64,abc+/def"}}]}]}"#,
+        );
+        let escaped_body = Bytes::from(
+            r#"{"model":"m","messages":[{"role":"user","content":[{"type":"image_url","image_url":{"url":"data:image\/png;base64,abc\u002b\/def"}}]}]}"#,
+        );
+        let large_body = Bytes::from(format!(
+            r#"{{"model":"m","messages":[{{"role":"user","content":[{{"type":"image_url","image_url":{{"url":"data:image/png;base64,{}"}}}}]}}]}}"#,
+            "A".repeat(50_000)
+        ));
         let padded_body = Bytes::from(format!(
             "{}{}",
             " ".repeat(4096),
             String::from_utf8_lossy(&small_body)
         ));
-        let mut req_small = PreparedRequest::no_output(
-            CHAT_PATH,
-            ModelId("m".into()),
-            small_body.clone(),
-            &[estimate_prefill_tokens(small_body.len())],
-        );
-        let mut req_large = PreparedRequest::no_output(
-            CHAT_PATH,
-            ModelId("m".into()),
-            large_body.clone(),
-            &[estimate_prefill_tokens(large_body.len())],
-        );
-        let mut req_padded = PreparedRequest::no_output(
-            CHAT_PATH,
-            ModelId("m".into()),
-            padded_body.clone(),
-            &[estimate_prefill_tokens(padded_body.len())],
-        );
-        for (req, url_len) in [
-            (&mut req_small, small_url.len()),
-            (&mut req_large, large_url.len()),
-            (&mut req_padded, small_url.len()),
-        ] {
+        let mut results = Vec::new();
+        for body in [&small_body, &escaped_body, &large_body, &padded_body] {
+            let fields = parse_routing_fields(body).unwrap();
+            let mut req = PreparedRequest::no_output(
+                CHAT_PATH,
+                ModelId("m".into()),
+                body.clone(),
+                &[estimate_prefill_tokens(body.len())],
+            );
+            req.raw_image_url_bytes = fields.image_url_bytes;
             req.apply_image_token_estimate(RequestImageTokenEstimate {
                 image_count: 1,
                 tokens: TokenCount::heuristic(16, 0),
-                image_url_bytes: Some(url_len),
             });
             assert_eq!(req.sequence_token_bounds().lower_bound, 0);
             assert_eq!(req.sequence_token_bounds().upper_bound, None);
+            results.push(req);
         }
-        assert_eq!(req_small.input_token_count, req_large.input_token_count);
-        assert!(req_large.input_token_count < 100);
+        // Compact, JSON-escaped (`\/` + `\u002b`), and 50KB Base64 bodies all
+        // yield the exact same input token estimate!
+        assert_eq!(results[0].input_token_count, results[1].input_token_count);
+        assert_eq!(results[0].input_token_count, results[2].input_token_count);
+        assert!(results[2].input_token_count < 100);
         // Even with 4096 leading spaces, `lower_bound` is 0 so a 192-token bucket
         // remains `Possible` instead of hard-rejecting.
         assert_eq!(
-            req_padded
+            results[3]
                 .sequence_token_bounds()
                 .match_range(None, Some(192)),
             crate::token_count::BucketMatch::Possible

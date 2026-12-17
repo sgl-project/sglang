@@ -51,11 +51,6 @@ impl ImageMetadata {
 pub struct RequestImageTokenEstimate {
     pub image_count: usize,
     pub tokens: TokenCount,
-    /// Total byte length of `image_url` URL strings scanned from the parsed
-    /// request body, or `None` if the body was not parsed. Used to strip inline
-    /// Base64 image data from body-length text token estimates when
-    /// tokenization is unavailable.
-    pub image_url_bytes: Option<usize>,
 }
 
 impl Default for RequestImageTokenEstimate {
@@ -63,7 +58,6 @@ impl Default for RequestImageTokenEstimate {
         Self {
             image_count: 0,
             tokens: TokenCount::ZERO,
-            image_url_bytes: None,
         }
     }
 }
@@ -98,7 +92,6 @@ pub fn estimate_request_image_tokens(
     };
     let mut image_count = 0usize;
     let mut total = TokenCount::ZERO;
-    let mut url_bytes = 0usize;
     for message in messages {
         let Some(parts) = message.get("content").and_then(Value::as_array) else {
             continue;
@@ -112,9 +105,6 @@ pub fn estimate_request_image_tokens(
                 Some(Value::Object(map)) => (map.get("url").and_then(Value::as_str), Some(map)),
                 _ => (None, None),
             };
-            if let Some(u) = url {
-                url_bytes = url_bytes.saturating_add(u.len());
-            }
             let size = url.and_then(|u| {
                 prefetched
                     .and_then(|p| p.metadata_for(u))
@@ -132,7 +122,6 @@ pub fn estimate_request_image_tokens(
     RequestImageTokenEstimate {
         image_count,
         tokens: total,
-        image_url_bytes: Some(url_bytes),
     }
 }
 
