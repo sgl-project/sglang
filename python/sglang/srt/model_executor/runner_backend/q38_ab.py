@@ -221,6 +221,13 @@ KEYS = {
     "SGLANG_TAIL1_TOP20": [],
     # HCK2 ARD: q38_hcpf.tp_sum (SR fold sites) skips the TP-sum fold; the next down' polls the slot (read per call)
     "SGLANG_Q38_HC_ARD": [],
+    # HCK5/HCK6 ARD v2 variants (hcpf_ard.run_splitk_dense_silu_ard reads them per call, compile-cache key): leaf push
+    # during the fold, bank-spread tree layout, gate dots before the rstd barrier (all bitwise); k TMEM accumulators (Q2)
+    "SGLANG_HCK5_LEAF": [],
+    "SGLANG_HCK6_TSW": [],
+    "SGLANG_HCK6_GE": [],
+    "SGLANG_HCK5_ACC": [],
+    "SGLANG_HCK6_PW": [],
     # DRAFTS1: the MTP layer's HC fold (B+C), its first read (A), the target's terminal-mix fold (read per call)
     "SGLANG_Q38_DRAFT_HCPF": [],
     "SGLANG_Q38_DRAFT_HCPF_A": [],
