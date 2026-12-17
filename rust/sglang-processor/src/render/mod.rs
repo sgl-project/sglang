@@ -239,9 +239,9 @@ impl ChatFormatter {
                     .map_err(RenderError::Failed)
             }
             ChatFormatter::Glm53(formatter) => {
-                render_glm53(formatter, request, default_kwargs).map(text)
+                render_glm53(formatter, request, default_kwargs, None).map(text)
             }
-            ChatFormatter::KimiK3 => render_kimi_k3(request, default_kwargs),
+            ChatFormatter::KimiK3 => render_kimi_k3(request, default_kwargs, None),
             ChatFormatter::MiniMaxM3 {
                 formatter,
                 xml_arguments,
@@ -261,7 +261,7 @@ impl ChatFormatter {
                 formatter,
                 content_parts,
                 ..
-            } => render_qwen38(formatter, *content_parts, request, default_kwargs).map(text),
+            } => render_qwen38(formatter, *content_parts, request, default_kwargs, None).map(text),
             ChatFormatter::Step3p5 {
                 formatter,
                 content_parts,
@@ -285,29 +285,56 @@ impl ChatFormatter {
         request: Value,
         default_kwargs: &HashMap<String, Value>,
     ) -> Result<(RenderedPrompt, String, Vec<Value>), TemplateError> {
-        let ChatFormatter::MiniMaxM3 {
-            formatter,
-            xml_arguments,
-            content_parts,
-            message_context,
-        } = self
-        else {
-            return Err(template_error(RenderError::Declined(
-                "this formatter's images".into(),
-            )));
-        };
         let mut images = Vec::new();
-        let (prompt, prefix) = render_minimax_m3(
-            formatter,
-            *xml_arguments,
-            *content_parts,
-            message_context,
-            request,
-            default_kwargs,
-            Some(&mut images),
-        )
-        .map_err(template_error)?;
-        Ok((RenderedPrompt::text(prompt), prefix, images))
+        match self {
+            ChatFormatter::MiniMaxM3 {
+                formatter,
+                xml_arguments,
+                content_parts,
+                message_context,
+            } => {
+                let (prompt, prefix) = render_minimax_m3(
+                    formatter,
+                    *xml_arguments,
+                    *content_parts,
+                    message_context,
+                    request,
+                    default_kwargs,
+                    Some(&mut images),
+                )
+                .map_err(template_error)?;
+                Ok((RenderedPrompt::text(prompt), prefix, images))
+            }
+            ChatFormatter::Glm53(formatter) => {
+                let (prompt, prefix) =
+                    render_glm53(formatter, request, default_kwargs, Some(&mut images))
+                        .map_err(template_error)?;
+                Ok((RenderedPrompt::text(prompt), prefix, images))
+            }
+            ChatFormatter::Qwen38 {
+                formatter,
+                content_parts,
+                ..
+            } => {
+                let (prompt, prefix) = render_qwen38(
+                    formatter,
+                    *content_parts,
+                    request,
+                    default_kwargs,
+                    Some(&mut images),
+                )
+                .map_err(template_error)?;
+                Ok((RenderedPrompt::text(prompt), prefix, images))
+            }
+            ChatFormatter::KimiK3 => {
+                let (prompt, prefix) = render_kimi_k3(request, default_kwargs, Some(&mut images))
+                    .map_err(template_error)?;
+                Ok((prompt, prefix, images))
+            }
+            _ => Err(template_error(RenderError::Declined(
+                "this formatter's images".into(),
+            ))),
+        }
     }
 
     /// DeepSeek-V4 or V4.1 through deepseek-recipe; `tokenizer_json`, the

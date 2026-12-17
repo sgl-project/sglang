@@ -86,8 +86,13 @@ pub struct TokenizerRegistry {
 }
 
 /// Image placeholder tokens the chat renderers emit, by their spelling in
-/// `tokenizer.json`'s added tokens (DeepSeek-V4 family).
-pub(crate) const MEDIA_TOKENS: &[&str] = &["<｜deepseek_image｜>"];
+/// the model tokenizer (DeepSeek-V4, Qwen3.8, GLM-5.3, Kimi-K3).
+pub(crate) const MEDIA_TOKENS: &[&str] = &[
+    "<｜deepseek_image｜>",
+    "<|image_pad|>",
+    "<|image|>",
+    "<|media_pad|>",
+];
 
 /// Ids that follow each image placeholder in a chat's routing ids (see
 /// [`tag_images`]): [`MEDIA_TAG_MARK`], then two from the image's identity.
@@ -215,8 +220,22 @@ impl TokenizerRegistry {
             l1 = stats.l1_state().as_str(), l1_cache_mb = m.tokenizer.l1_cache_mb,
             "tokenizer loaded");
         let files = adapter::ModelFiles::open(tokenizer_path);
+        // Resolve media placeholder token IDs through the loaded tokenizer so
+        // both HuggingFace (`tokenizer.json`) and tiktoken (e.g. Kimi K3) models
+        // activate `--cache-media-affinity-ttl-ms`.
+        for token in MEDIA_TOKENS {
+            if let Ok(Some(id)) = t.token_to_id(token) {
+                if !me.media_token_ids.contains(&id) {
+                    me.media_token_ids.push(id);
+                }
+            }
+        }
         if let Ok(Some(json)) = files.json("tokenizer.json") {
-            me.media_token_ids = media_token_ids(&json);
+            for id in media_token_ids(&json) {
+                if !me.media_token_ids.contains(&id) {
+                    me.media_token_ids.push(id);
+                }
+            }
             me.openai = Some(Arc::new(OpenAiTokens {
                 tokenizer: Arc::clone(&t),
                 pieces: TokenPieces::from_tokenizer_json(&json),
@@ -799,9 +818,12 @@ mod tests {
     fn media_token_ids_come_from_added_tokens() {
         let json = serde_json::json!({"added_tokens": [
             {"id": 7, "content": "<｜begin▁of▁sentence｜>"},
-            {"id": 128_815, "content": "<｜deepseek_image｜>"}
+            {"id": 128_815, "content": "<｜deepseek_image｜>"},
+            {"id": 248_056, "content": "<|image_pad|>"},
+            {"id": 154_854, "content": "<|image|>"},
+            {"id": 329, "content": "<|media_pad|>"}
         ]});
-        assert_eq!(media_token_ids(&json), [128_815]);
+        assert_eq!(media_token_ids(&json), [128_815, 248_056, 154_854, 329]);
         assert!(media_token_ids(&serde_json::json!({})).is_empty());
     }
 

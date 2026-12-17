@@ -585,7 +585,7 @@ impl ChatFormatter {
         routing: bool,
         mistral_common: bool,
     ) -> Result<Vec<u32>> {
-        let (ids, images) = self.encode_rendered(tokenizer, request, mistral_common)?;
+        let (ids, images) = self.encode_rendered(tokenizer, request, routing, mistral_common)?;
         if !routing || images.is_empty() {
             return Ok(ids);
         }
@@ -601,6 +601,7 @@ impl ChatFormatter {
         &self,
         tokenizer: &Tokenizer,
         request: &JsonValue,
+        routing: bool,
         mistral_common: bool,
     ) -> Result<(Vec<u32>, Vec<String>)> {
         if let Some(formatter) = self.processor.as_ref() {
@@ -627,7 +628,35 @@ impl ChatFormatter {
                 return encoded.context("render chat");
             }
         }
-        let (prompt, prefix) = self.render_parts(request, mistral_common)?;
+        let (prompt, prefix, images) = if routing && !text_only_chat(request) {
+            if let Some(formatter) = self.processor.as_ref() {
+                match formatter.render_request_with_images(request.clone(), &self.worker_defaults) {
+                    Ok((prompt, prefix, raw_images)) => {
+                        let urls = raw_images
+                            .into_iter()
+                            .filter_map(|v| match v {
+                                JsonValue::String(s) => Some(s),
+                                obj => obj["url"]
+                                    .as_str()
+                                    .or_else(|| obj["image_url"]["url"].as_str())
+                                    .map(str::to_owned),
+                            })
+                            .collect();
+                        (prompt, prefix, urls)
+                    }
+                    Err(_) => {
+                        let (prompt, prefix) = self.render_parts(request, mistral_common)?;
+                        (prompt, prefix, Vec::new())
+                    }
+                }
+            } else {
+                let (prompt, prefix) = self.render_parts(request, mistral_common)?;
+                (prompt, prefix, Vec::new())
+            }
+        } else {
+            let (prompt, prefix) = self.render_parts(request, mistral_common)?;
+            (prompt, prefix, Vec::new())
+        };
         let mut ids = match prompt.encode_segments() {
             Some(segments) if self.is_kimi_k3() => super::kimi::encode(tokenizer, &segments)?,
             Some(segments) => tokenizer.encode_segments(&segments)?.token_ids().to_vec(),
@@ -653,7 +682,7 @@ impl ChatFormatter {
             }
             ids.extend(suffix);
         }
-        Ok((ids, Vec::new()))
+        Ok((ids, images))
     }
 
     /// Use `encode` for token ids to preserve continuation boundaries.

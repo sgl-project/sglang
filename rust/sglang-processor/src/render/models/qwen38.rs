@@ -62,6 +62,7 @@ pub(crate) fn render(
     content_parts: bool,
     mut request: Value,
     defaults: &HashMap<String, Value>,
+    mut images: Option<&mut Vec<Value>>,
 ) -> Result<(String, String), RenderError> {
     let args = template_args(&request, defaults)?;
     let tools = template_tools(&request)?;
@@ -70,7 +71,7 @@ pub(crate) fn render(
     };
     let mut messages = messages
         .into_iter()
-        .map(|message| template_message(message, content_parts))
+        .map(|message| template_message(message, content_parts, images.as_deref_mut()))
         .collect::<Result<Vec<_>, _>>()?;
     let prefix = split_continuation(&mut messages, continues_final_message(&request)?);
     // The template raises on a later system turn, which Dynamo would demote to a user turn.
@@ -196,7 +197,19 @@ pub(super) fn template_tools(request: &Value) -> Result<Option<Vec<Value>>, Stri
 /// The message SGLang's Jinja path hands the template: the pydantic dump without
 /// null fields, tool calls dumped, and content as
 /// `process_content_for_template_format` and `normalize_tool_content` leave it.
-fn template_message(message: Value, content_parts: bool) -> Result<Value, RenderError> {
+fn image_source(part: &Value) -> Option<&str> {
+    part["image_url"]["url"]
+        .as_str()
+        .or_else(|| part["image_url"].as_str())
+        .or_else(|| part["image"].as_str())
+        .or_else(|| part["url"].as_str())
+}
+
+fn template_message(
+    message: Value,
+    content_parts: bool,
+    mut images: Option<&mut Vec<Value>>,
+) -> Result<Value, RenderError> {
     let mut message = engine_message(message);
     if let Some(fields) = message.as_object_mut() {
         // Only request tools reach the template; Dynamo rejects message-level ones.
@@ -208,34 +221,42 @@ fn template_message(message: Value, content_parts: bool) -> Result<Value, Render
     let Some(parts) = message["content"].as_array() else {
         return Ok(message);
     };
-    if parts
-        .iter()
-        .any(|part| MEDIA_PARTS.contains(&part["type"].as_str().unwrap_or_default()))
-    {
-        return Err(RenderError::Declined("Qwen3.8 media".into()));
-    }
-    // Strings keep only text parts, parts lists also tool references; strings and a
-    // tool result's text parts join with spaces.
-    let kept: Vec<_> = parts
-        .iter()
-        .filter_map(|part| match part["type"].as_str() {
-            Some("text") => Some(json!({"type": "text", "text": part["text"]})),
+    let mut kept = Vec::with_capacity(parts.len());
+    let mut has_images = false;
+    for part in parts {
+        match part["type"].as_str() {
+            Some("text") => kept.push(json!({"type": "text", "text": part["text"]})),
             Some("tool_reference") if content_parts => {
-                Some(json!({"type": "tool_reference", "name": part["name"]}))
+                kept.push(json!({"type": "tool_reference", "name": part["name"]}))
             }
-            _ => None,
-        })
-        .collect();
+            Some("image_url" | "image" | "input_image") => {
+                let Some(out) = images.as_deref_mut() else {
+                    return Err(RenderError::Declined("Qwen3.8 media".into()));
+                };
+                let Some(url) = image_source(part) else {
+                    return Err(RenderError::Declined("Qwen3.8 media".into()));
+                };
+                out.push(Value::String(url.to_owned()));
+                kept.push(json!({"type": "image_url", "image_url": {"url": url}}));
+                has_images = true;
+            }
+            Some(kind) if MEDIA_PARTS.contains(&kind) => {
+                return Err(RenderError::Declined("Qwen3.8 media".into()));
+            }
+            _ => {}
+        }
+    }
     let all_text = kept.iter().all(|part| part["type"] == "text");
-    message["content"] = if !content_parts || (message["role"] == "tool" && all_text) {
-        let texts: Vec<_> = kept
-            .iter()
-            .filter_map(|part| part["text"].as_str())
-            .collect();
-        texts.join(" ").into()
-    } else {
-        kept.into()
-    };
+    message["content"] =
+        if (!content_parts && !has_images) || (message["role"] == "tool" && all_text) {
+            let texts: Vec<_> = kept
+                .iter()
+                .filter_map(|part| part["text"].as_str())
+                .collect();
+            texts.join(" ").into()
+        } else {
+            kept.into()
+        };
     Ok(message)
 }
 
@@ -402,5 +423,44 @@ mod tests {
             }
             other => panic!("{:?}", other.map(|(prompt, _)| prompt.into_text())),
         }
+    }
+
+    #[test]
+    fn render_with_images_emits_qwen_image_pad_and_collects_urls() {
+        let tpl = concat!(
+            "{# <|im_start|> <function= <parameter= preserve_thinking Reasoning effort is set to #}",
+            "{%- for m in messages %}",
+            "{%- for part in m.content %}",
+            "{%- if part.type in ['image', 'image_url'] %}<|vision_start|><|image_pad|><|vision_end|>",
+            "{%- else %}{{ part.text }}{%- endif %}",
+            "{%- endfor %}{%- endfor %}"
+        );
+        let fmt = crate::render::ChatFormatter::from_tokenizer_config_with_type(
+            &json!({"chat_template": tpl}),
+            Some("qwen3_5_moe"),
+        )
+        .unwrap();
+        let req = json!({
+            "messages": [{
+                "role": "user",
+                "content": [
+                    {"type": "image_url", "image_url": {"url": "data:image/png;base64,CCCC"}},
+                    {"type": "text", "text": "describe"}
+                ]
+            }]
+        });
+        assert!(fmt.render_request(req.clone(), &HashMap::new()).is_err());
+        let (prompt, prefix, images) = fmt
+            .render_request_with_images(req, &HashMap::new())
+            .unwrap();
+        assert!(prefix.is_empty());
+        assert_eq!(images, vec![json!("data:image/png;base64,CCCC")]);
+        assert!(
+            prompt
+                .as_str()
+                .contains("<|vision_start|><|image_pad|><|vision_end|>"),
+            "missing <|image_pad|> in: {}",
+            prompt.as_str()
+        );
     }
 }

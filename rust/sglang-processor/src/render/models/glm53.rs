@@ -47,6 +47,7 @@ pub(crate) fn render(
     formatter: &PromptFormatter,
     mut request: Value,
     defaults: &HashMap<String, Value>,
+    mut images: Option<&mut Vec<Value>>,
 ) -> Result<(String, String), RenderError> {
     let args = template_args(&request, defaults)?;
     let tools = template_tools(&request)?;
@@ -55,7 +56,7 @@ pub(crate) fn render(
     };
     let mut messages = messages
         .into_iter()
-        .map(template_message)
+        .map(|message| template_message(message, images.as_deref_mut()))
         .collect::<Result<Vec<_>, _>>()?;
     let prefix = split_continuation(&mut messages, continues_final_message(&request)?);
     // `apply_chat_template` fails on an empty conversation.
@@ -166,7 +167,18 @@ fn template_tools(request: &Value) -> Result<Option<Vec<Value>>, String> {
 /// The message SGLang's Jinja path hands the template: the pydantic dump without
 /// null fields, string tool arguments parsed, and the content parts
 /// `process_content_for_template_format` keeps.
-fn template_message(message: Value) -> Result<Value, RenderError> {
+fn image_source(part: &Value) -> Option<&str> {
+    part["image_url"]["url"]
+        .as_str()
+        .or_else(|| part["image_url"].as_str())
+        .or_else(|| part["image"].as_str())
+        .or_else(|| part["url"].as_str())
+}
+
+fn template_message(
+    message: Value,
+    mut images: Option<&mut Vec<Value>>,
+) -> Result<Value, RenderError> {
     let mut message = engine_message(message);
     if let Some(fields) = message.as_object_mut() {
         // Only request tools reach the template; Dynamo rejects message-level ones.
@@ -176,17 +188,30 @@ fn template_message(message: Value) -> Result<Value, RenderError> {
         parse_tool_arguments(&mut message)?;
     }
     if let Some(parts) = message["content"].as_array() {
-        let parts = parts
+        let mut rendered = Vec::with_capacity(parts.len());
+        for part in parts
             .iter()
             .filter(|part| !matches!(part["type"].as_str(), Some("thinking" | "reasoning")))
-            .map(|part| match part["type"].as_str() {
-                Some("text") => Ok(json!({"type": "text", "text": part["text"]})),
+        {
+            match part["type"].as_str() {
+                Some("text") => rendered.push(json!({"type": "text", "text": part["text"]})),
                 Some("tool_reference") => {
-                    Ok(json!({"type": "tool_reference", "name": part["name"]}))
+                    rendered.push(json!({"type": "tool_reference", "name": part["name"]}))
                 }
-                _ => Err(RenderError::Declined("GLM-5.3 media".into())),
-            })
-            .collect::<Result<Vec<_>, _>>()?;
+                Some("image_url" | "image" | "input_image") => {
+                    let Some(out) = images.as_deref_mut() else {
+                        return Err(RenderError::Declined("GLM-5.3 media".into()));
+                    };
+                    let Some(url) = image_source(part) else {
+                        return Err(RenderError::Declined("GLM-5.3 media".into()));
+                    };
+                    out.push(Value::String(url.to_owned()));
+                    rendered.push(json!({"type": "image_url"}));
+                }
+                _ => return Err(RenderError::Declined("GLM-5.3 media".into())),
+            }
+        }
+        let parts = rendered;
         // `normalize_tool_content`: a tool result's text parts join with spaces.
         message["content"] =
             if message["role"] == "tool" && parts.iter().all(|p| p["type"] == "text") {
@@ -322,5 +347,50 @@ mod tests {
             formatter.unwrap(),
             ChatFormatter::HuggingFace { .. }
         ));
+    }
+
+    #[test]
+    fn render_with_images_emits_glm_image_placeholder_and_collects_urls() {
+        let tpl = concat!(
+            "{# [gMASK]<sop> Reasoning Effort: <tool_call> <arg_key> <arg_value> #}",
+            "{%- for m in messages %}",
+            "{%- if m.content is iterable and m.content is not string %}",
+            "{%- for item in m.content %}",
+            "{%- if item.type == 'text' %}{{ item.text }}",
+            "{%- elif item.type in ['image', 'image_url'] %}<|begin_of_image|><|image|><|end_of_image|>",
+            "{%- endif %}{%- endfor %}",
+            "{%- else %}{{ m.content }}{%- endif %}",
+            "{%- endfor %}"
+        );
+        let fmt = crate::render::ChatFormatter::from_tokenizer_config_with_type(
+            &json!({"chat_template": tpl}),
+            Some("glm5_next"),
+        )
+        .unwrap();
+        let req = json!({
+            "messages": [{
+                "role": "user",
+                "content": [
+                    {"type": "image_url", "image_url": {"url": "data:image/png;base64,BBBB"}},
+                    {"type": "text", "text": "what is this?"}
+                ]
+            }]
+        });
+        assert!(
+            fmt.render_request(req.clone(), &std::collections::HashMap::new())
+                .is_err()
+        );
+        let (prompt, prefix, images) = fmt
+            .render_request_with_images(req, &std::collections::HashMap::new())
+            .unwrap();
+        assert!(prefix.is_empty());
+        assert_eq!(images, vec![json!("data:image/png;base64,BBBB")]);
+        assert!(
+            prompt
+                .as_str()
+                .contains("<|begin_of_image|><|image|><|end_of_image|>"),
+            "missing <|image|> in: {}",
+            prompt.as_str()
+        );
     }
 }

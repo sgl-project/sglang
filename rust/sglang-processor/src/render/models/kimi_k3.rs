@@ -30,13 +30,14 @@ const TOKENIZER_ARGS: [&str; 8] = [
 pub(crate) fn render(
     mut request: Value,
     defaults: &HashMap<String, Value>,
+    mut images: Option<&mut Vec<Value>>,
 ) -> Result<(RenderedPrompt, String), RenderError> {
     let Some(Value::Array(messages)) = request.get_mut("messages").map(Value::take) else {
         return Err("messages must be an array".into());
     };
     let mut messages = messages
         .into_iter()
-        .map(|message| prepare_message(engine_message(message)))
+        .map(|message| prepare_message(engine_message(message), images.as_deref_mut()))
         .collect::<Result<Vec<_>, _>>()?;
     let request = &request;
     // `_handle_last_assistant_message`, which K3 runs only to continue the turn.
@@ -177,18 +178,40 @@ pub(crate) fn render(
 
 /// `_prepare_kimi_k3_messages` on one dumped message, after
 /// `normalize_assistant_tool_call_arguments(strict=False)`.
-fn prepare_message(mut message: Value) -> Result<Value, RenderError> {
+fn image_source(part: &Value) -> Option<&str> {
+    part["image_url"]["url"]
+        .as_str()
+        .or_else(|| part["image_url"].as_str())
+        .or_else(|| part["image"].as_str())
+        .or_else(|| part["url"].as_str())
+}
+
+fn prepare_message(
+    mut message: Value,
+    mut images: Option<&mut Vec<Value>>,
+) -> Result<Value, RenderError> {
     if let Some(parts) = message["content"].as_array_mut() {
-        // Media expands into image tokens only on the engine.
-        if parts.iter().any(|part| {
-            matches!(
-                part["type"].as_str(),
-                Some("image_url" | "video_url" | "audio_url" | "input_audio")
-            )
-        }) {
-            return Err(RenderError::Declined("Kimi K3 media".into()));
+        let mut kept = Vec::with_capacity(parts.len());
+        for part in parts.iter() {
+            match part["type"].as_str() {
+                Some("text") => kept.push(part.clone()),
+                Some("image_url" | "image" | "input_image") => {
+                    let Some(out) = images.as_deref_mut() else {
+                        return Err(RenderError::Declined("Kimi K3 media".into()));
+                    };
+                    let Some(url) = image_source(part) else {
+                        return Err(RenderError::Declined("Kimi K3 media".into()));
+                    };
+                    out.push(Value::String(url.to_owned()));
+                    kept.push(json!({"type": "image_url", "image_url": {"url": url}}));
+                }
+                Some("video_url" | "audio_url" | "input_audio") => {
+                    return Err(RenderError::Declined("Kimi K3 media".into()));
+                }
+                _ => {}
+            }
         }
-        parts.retain(|part| part["type"] == "text");
+        *parts = kept;
     }
     neutralize(&mut message["content"]);
     if let Some(reasoning) = message.get_mut("reasoning_content") {
@@ -357,5 +380,33 @@ impl OAIChatLikeRequest for KimiRequest {
 
     fn chat_template_args(&self) -> Option<&HashMap<String, Value>> {
         Some(&self.args)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn render_with_images_emits_media_pad_and_collects_urls() {
+        let req = json!({
+            "messages": [{
+                "role": "user",
+                "content": [
+                    {"type": "image_url", "image_url": {"url": "data:image/png;base64,AAAA"}},
+                    {"type": "text", "text": "describe"}
+                ]
+            }]
+        });
+        assert!(render(req.clone(), &HashMap::new(), None).is_err());
+        let mut images = Vec::new();
+        let (prompt, prefix) = render(req, &HashMap::new(), Some(&mut images)).unwrap();
+        assert!(prefix.is_empty());
+        assert_eq!(images, vec![json!("data:image/png;base64,AAAA")]);
+        assert!(
+            prompt.as_str().contains("<|media_pad|>"),
+            "missing <|media_pad|> in: {}",
+            prompt.as_str()
+        );
     }
 }
