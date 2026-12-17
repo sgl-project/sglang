@@ -16,7 +16,7 @@ def _validate_features(cfg: Any, *, page_size: int) -> None:
                 "Step5 FP8 KV cache does not support --quantization-param-path yet"
             )
         draft_kv = getattr(cfg, "speculative_draft_kv_cache_dtype", None)
-        if draft_kv not in (None, "auto", "fp8_e4m3"):
+        if draft_kv not in (None, "fp8_e4m3"):
             raise ValueError(
                 "Step5 FP8 KV cache requires matching --speculative-draft-kv-cache-dtype"
             )

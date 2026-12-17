@@ -2009,10 +2009,14 @@ class TestStep5Overrides(CustomTestCase):
             self._overrides(
                 kv_cache_dtype="fp8_e4m3", quantization_param_path="/tmp/scales.json"
             )
-        with self.assertRaisesRegex(ValueError, "--speculative-draft-kv-cache-dtype"):
-            self._overrides(
-                kv_cache_dtype="fp8_e4m3", speculative_draft_kv_cache_dtype="bf16"
-            )
+        for draft_kv in ("bf16", "auto"):
+            with self.assertRaisesRegex(
+                ValueError, "--speculative-draft-kv-cache-dtype"
+            ):
+                self._overrides(
+                    kv_cache_dtype="fp8_e4m3",
+                    speculative_draft_kv_cache_dtype=draft_kv,
+                )
 
     def test_eplb_is_rejected_at_startup(self):
         with self.assertRaisesRegex(ValueError, "--enable-eplb"):
