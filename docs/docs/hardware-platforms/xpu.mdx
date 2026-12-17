@@ -47,8 +47,8 @@ cd sglang
 # Earlier tags need changes here: v0.5.3.post1 ships no python/pyproject_xpu.toml
 # for the `cp` below, and v0.5.10.post1 has no `diffusion` extra and pins
 # torch==2.10.0+xpu. If SGLang-Omni is going to run on top of this build, use
-# v0.5.23: Omni's XPU port targets that release's APIs and carries no
-# compatibility shims for later ones.
+# the tag set by SGLANG_XPU_BRANCH in Omni's docker/xpu.Dockerfile (v1.0.0 today):
+# Omni's XPU port targets that release's APIs.
 git checkout <YOUR-DESIRED-VERSION>
 
 # Use dedicated toml file
@@ -58,9 +58,9 @@ cp pyproject_xpu.toml pyproject.toml
 uv pip install -v ".[dev,diffusion]"
 ```
 
-> **Note**: the uv command above resolves `torch==2.14.0+xpu` through the `[[tool.uv.index]]`
-> and `[tool.uv.sources]` sections of `pyproject_xpu.toml`. The two tags that pin that torch —
-> `v0.5.22` and `v0.5.23` — carry neither section, so on them it stops with
+> **Note**: the uv command above resolves `torch==2.15.0+xpu` through the `[[tool.uv.index]]`
+> and `[tool.uv.sources]` sections of `pyproject_xpu.toml`. Tags `v0.5.22` and `v0.5.23`,
+> which pin `torch==2.14.0+xpu`, carry neither section, so on them it stops with
 > `Because there is no version of torch==2.14.0+xpu and you require torch==2.14.0+xpu, we can
 > conclude that your requirements are unsatisfiable`. On those tags pass the indexes
 > explicitly (`uv pip install -v ".[dev,diffusion]" --extra-index-url
