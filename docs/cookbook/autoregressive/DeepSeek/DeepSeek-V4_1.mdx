@@ -66,15 +66,38 @@ docker run \
 
 </Accordion>
 
+<Accordion title="Install and prepare Ascend NPUs">
+
+Use a Linux host with the Ascend driver and a compatible CANN / TorchNPU environment.
+Follow the [Ascend installation guide](/docs/hardware-platforms/ascend-npus/getting-started/installation)
+to start a container with the NPU devices, driver mounts, and checkpoint directory.
+Run the generated **Python** command inside it, using the image for the hardware you
+selected (A3: `cann9.2.0-a3-20261214`; 950PR/DT: `cann9.2.0-950-20261214`).
+
+```bash Command
+docker pull quay.io/ascend/sglang:cann9.2.0-a3-20261214
+docker pull quay.io/ascend/sglang:cann9.2.0-950-20261214
+```
+
+Source the CANN and ATB environments before launching. Apply host CPU/NUMA tuning if needed.
+
+```bash Command
+source /usr/local/Ascend/ascend-toolkit/latest/set_env.sh
+source /usr/local/Ascend/nnal/atb/set_env.sh
+```
+
+For Flash-1214, the A3 row uses the ModelSlim W4A8 checkpoint
+`x0ken0/DeepSeek-V4.1-Flash-1214-w4a8-Ascend`.
+The 950PR/DT (A5) row uses the official FP4 checkpoint
+`deepseek-ai/DeepSeek-V4.1-Flash-1214`.
+
+</Accordion>
+
 Pick your hardware + recipe to generate the launch command:
 
 - **Low-Latency** — fastest reply for a single user. Pick for chat.
+- **Balanced** — good speed with several users at once. Use for typical multi-user serving.
 - **High-Throughput** — most tokens per second across many users. Best for batch jobs.
-
-For **Flash-1214** on Ascend, select **Balanced** and **Single Node**. The recipes were tested with CANN 9.2.0 B067 on A3 and 950DT. Both use static DSpark and serve `dsv41` on port `8001`.
-
-- **A3 Series (W4A8)** uses TP16 and attention DP16. Point the model path at a prepared ModelSlim checkpoint. The INT8 Engram tables need E8M0 scales and `optional.embedding_storage` in `quant_model_description.json`. Place the indexed shards in the model directory and exclude duplicate Engram tensors from auxiliary shards.
-- **950PR/DT Series (A5)** uses TP8 and attention DP8. Set the model path to the local `deepseek-ai/DeepSeek-V4.1-Flash-1214` checkpoint.
 
 import { Deployment } from "/src/snippets/_deployment.jsx";
 import { config }     from "/src/snippets/configs/deepseek-ai/deepseek-v4_1.jsx";
