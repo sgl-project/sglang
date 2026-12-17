@@ -397,6 +397,36 @@ class TestMistralLarge4LoRA(unittest.TestCase):
                 mgr.load_lora_weights_from_tensors(ref, {})
         self.assertNotIn("dyn", mgr.configs)
 
+    def test_failed_adapter_initialization_drops_config_on_retry(self):
+        mgr = LoRAManager.__new__(LoRAManager)
+        mgr.base_hf_config = SimpleNamespace(vocab_size=128)
+        mgr.load_config = mgr.lora_backend = mgr.base_model = None
+        mgr.configs = {"loaded": object()}
+        mgr.loras = {}
+        mgr.lora_refs = {}
+        with (
+            patch("sglang.srt.lora.lora_manager.LoRAConfig"),
+            patch.object(mgr, "validate_new_adapter"),
+            patch("sglang.srt.lora.lora_manager.LoRAAdapter") as adapter,
+        ):
+            adapter.return_value.initialize_weights.side_effect = ValueError("bad pair")
+            adapter.return_value.initialize_weights_from_tensors.side_effect = (
+                ValueError("bad pair")
+            )
+            for i in range(4):
+                ref = SimpleNamespace(lora_id=str(i), lora_path="path", lora_name="bad")
+                with self.subTest(attempt=i):
+                    result = (
+                        mgr.load_lora_adapter_from_tensors(ref, {}, {})
+                        if i % 2
+                        else mgr._load_lora_adapter(ref)
+                    )
+                    self.assertFalse(result.success)
+                    self.assertEqual(result.error_message, "bad pair")
+                    self.assertEqual(set(mgr.configs), {"loaded"})
+                    self.assertFalse(mgr.loras)
+                    self.assertFalse(mgr.lora_refs)
+
     def _init_state(self, *, loras, cli_targets, resolved_targets) -> LoRAManager:
         mgr = LoRAManager.__new__(LoRAManager)
         mgr.base_model = None
