@@ -11,8 +11,6 @@ from sglang.srt.utils import is_hip
 from sglang.test.ci.ci_register import register_amd_ci, register_cuda_ci
 from sglang.test.kv_canary.violation_log_utils import assert_no_violation_in_log
 from sglang.test.mock_model.utils import (
-    MOCK_MLA_MODEL_ARGS,
-    MOCK_MLA_MODEL_PATH,
     MOCK_MODEL_PATH,
     mock_model_server_args,
     mock_model_server_env,
@@ -130,20 +128,6 @@ class TestPdTransferCanaryClean(_MockModelPDBase, unittest.TestCase):
         self.assertIsNone(self.process_prefill.poll(), "Prefill server died")
         self.assertIsNone(self.process_decode.poll(), "Decode server died")
         self.assert_no_canary_violation()
-
-
-class TestPdTransferCanaryCleanMla(TestPdTransferCanaryClean):
-    """An MLA pool's label band rides PD as its own state component."""
-
-    model: ClassVar[str] = MOCK_MLA_MODEL_PATH
-    extra_prefill_args: ClassVar[List[str]] = mock_model_server_args(
-        "--skip-server-warmup", *MOCK_MLA_MODEL_ARGS
-    )
-    # At its default memory fraction a PD decode leaves this two-layer model too
-    # little room for its own warmup, with the canary off as well.
-    extra_decode_args: ClassVar[List[str]] = mock_model_server_args(
-        "--skip-server-warmup", *MOCK_MLA_MODEL_ARGS, "--mem-fraction-static", "0.8"
-    )
 
 
 @unittest.skipIf(

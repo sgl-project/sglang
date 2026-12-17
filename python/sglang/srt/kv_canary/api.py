@@ -17,7 +17,10 @@ from sglang.srt.kv_canary.perturb.config import PerturbConfig
 from sglang.srt.kv_canary.pool_patcher.utils import wrap_method
 from sglang.srt.kv_canary.runner.canary_manager import CanaryManager
 from sglang.srt.kv_canary.storage.static import StaticCanaryStorage
+from sglang.srt.mem_cache.deepseek_v4_memory_pool import DeepSeekV4TokenToKVPool
+from sglang.srt.mem_cache.memory_pool import MHATokenToKVPool, MHATokenToKVPoolFP4
 from sglang.srt.mem_cache.static_kv_storage import kv_storage_of
+from sglang.srt.mem_cache.swa_memory_pool import SWAKVPool
 from sglang.srt.model_executor.cuda_graph_config import (
     Backend,
     Phase,
@@ -62,6 +65,19 @@ def install_canary(
     if config.mode is CanaryMode.NONE:
         return None
 
+    # Preserve the original top-level pool types until configuration validation
+    # covers the other storage layouts. MXFP8 inherits from MHA, so match exactly.
+    pool = model_runner.token_to_kv_pool
+    if type(pool) not in (
+        MHATokenToKVPool,
+        MHATokenToKVPoolFP4,
+        SWAKVPool,
+        DeepSeekV4TokenToKVPool,
+    ):
+        raise NotImplementedError(
+            f"kv-canary does not support {type(pool).__name__}. Run without --kv-canary."
+        )
+
     assert not check_cuda_graph_backend(Phase.PREFILL, Backend.TC_PIECEWISE), (
         "kv-canary: piecewise cuda graph is not supported by the current "
         "SingleForwardManager design; set --cuda-graph-backend-prefill=disabled "
@@ -80,7 +96,7 @@ def install_canary(
     # target pools have no such shift. Threaded into the plan-side expected-token gather kernel.
     kv_token_id_vs_position_offset = 1 if model_runner.is_draft_worker else 0
     storage = StaticCanaryStorage.attach(
-        pool=model_runner.token_to_kv_pool,
+        pool=pool,
         config=config,
         device=device,
         kv_token_id_vs_position_offset=kv_token_id_vs_position_offset,

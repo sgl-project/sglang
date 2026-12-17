@@ -17,9 +17,7 @@ _SHORT_PROMPT_BODY = ("The quick brown fox jumps over the lazy dog. " * 8).strip
 class CanaryPDFixture(CanaryViolationAssertMixin, PDDisaggregationServerBase):
     capture_per_side_logs = True
 
-    model_mode: ClassVar[
-        Literal["mha", "swa", "dsv4", "hybrid_linear", "mla_mock", "eagle_mock"]
-    ]
+    model_mode: ClassVar[Literal["mha", "swa", "dsv4", "eagle_mock"]]
     kv_canary_mode: ClassVar[CanaryMode] = CanaryMode.LOG
     # The servers warm up: a decode's warmup request arrives over a fake
     # transfer, and its rows must check clean.
@@ -82,7 +80,7 @@ class CanaryPDFixture(CanaryViolationAssertMixin, PDDisaggregationServerBase):
             timeout=timeout,
             # Greedy gemma-4-E2B-it, like a dummy-weight mock, can stop at its
             # first token, leaving D no decode forward to verify the KV on.
-            ignore_eos=self.model_mode in ("swa", "mla_mock", "eagle_mock"),
+            ignore_eos=self.model_mode in ("swa", "eagle_mock"),
         )
         if assert_all_success:
             for result in results:
