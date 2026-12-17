@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, NamedTuple
 
 import torch
 import torch.nn.functional as F
@@ -93,15 +93,77 @@ def destroy_mega_moe_buffers() -> None:
             del buffers[key]
 
 
-def prepare_mega_moe_arch22_weights(
-    layer, prefix, weight, *, packed_int4=False
-) -> bool:
-    """Build per-expert NZ tensors for arch22.
+class _Arch22ExpertWeights(NamedTuple):
+    # The independent expert descriptors borrow this tensor's allocation.
+    stacked: torch.Tensor
+    experts: list[torch.Tensor]
 
-    Returns True when the per-expert list is the canonical storage, i.e. the
-    caller must release the stacked grouped-matmul weight. Returns False when
-    the fused op is inactive (or on arch35), so the stacked weight stays.
-    """
+
+def _transpose_expert_weights(weight: torch.Tensor) -> torch.Tensor:
+    """Materialize [E, K, N] with a matching NPU storage descriptor."""
+    # A contiguous view may retain the original [E, N, K] descriptor. Copy
+    # matrices separately: arch22 handles 2D transposes faster than a 3D one.
+    source = weight.transpose(1, 2)
+    result = weight.new_empty(source.shape)
+    for dst, src in zip(result.unbind(), source.unbind(), strict=True):
+        dst.copy_(src)
+    return result
+
+
+def _arch22_expert_views(
+    stacked: torch.Tensor, *, packed_int4: bool
+) -> list[torch.Tensor]:
+    """Give each expert an NZ descriptor over a packed, contiguous allocation."""
+    import torch_npu
+
+    num_experts, k, n = stacked.shape
+    storage_bytes = torch_npu.get_storage_size(stacked) * stacked.element_size()
+    if (
+        not stacked.numel()
+        or stacked.storage_offset()
+        or storage_bytes < stacked.nbytes
+        or storage_bytes > stacked.untyped_storage().nbytes()
+        or storage_bytes % num_experts
+    ):
+        raise ValueError("Invalid batched NZ storage for arch22 MegaMoE experts")
+    expert_bytes = storage_bytes // num_experts
+    base_ptr = stacked.data_ptr()
+    metadata = {
+        "dtype": stacked.dtype,
+        "size": (k, n),
+        "stride": (n, 1),
+        "storage_offset": 0,
+        "npu_format": torch.ops.npu.get_npu_format(stacked),
+    }
+
+    # The logical stride excludes NZ padding. Offset each view by its full
+    # physical size, using a borrowed storage so CANN sees a standalone matrix.
+    experts = []
+    for offset in range(0, storage_bytes, expert_bytes):
+        storage = torch_npu._C._construct_storage_from_data_pointer(
+            base_ptr + offset, stacked.device, expert_bytes
+        )
+        expert = torch_npu._C._construct_NPU_Tensor_From_Storage_And_Metadata(
+            metadata, storage
+        )
+        if offset == 0 and (
+            torch_npu.get_storage_size(expert) * expert.element_size() != expert_bytes
+        ):
+            raise ValueError(
+                "Batched and per-expert arch22 MegaMoE NZ capacities differ"
+            )
+        experts.append(expert.view(torch.int32) if packed_int4 else expert)
+    return experts
+
+
+def prepare_mega_moe_arch22_weights(
+    layer: torch.nn.Module,
+    prefix: str,
+    *,
+    transpose_for_gmm: bool = False,
+    packed_int4: bool = False,
+) -> bool:
+    """Pack once for both MegaMoE and grouped matmul, including EPLB updates."""
     config = getattr(getattr(layer, "dispatcher", None), "moe_ascend_ops_config", None)
     if config is None or not config.uses_fused_op:
         return False
@@ -111,42 +173,38 @@ def prepare_mega_moe_arch22_weights(
     if is_npu_arch35():
         return False
 
-    # Slice the original ND tensor before the grouped matmul path casts the
-    # entire stack to NZ. Each expert needs its own NZ storage descriptor.
+    weight = getattr(layer, f"{prefix}_weight")
+    weight.data = _transpose_expert_weights(weight.data)
+    stacked = format_cast(weight.data, int(NPUACLFormat.ACL_FORMAT_FRACTAL_NZ))
     name = f"_mega_moe_{prefix}_weights"
-    previous = getattr(layer, name, None)
-    experts = []
-    for source_expert in weight.unbind(0):
-        # A contiguous expert view can still share the full stack's storage.
-        # Give format_cast an expert-sized base for its NZ allocation.
-        expert = weight.new_empty(source_expert.shape)
-        expert.copy_(source_expert)
-        expert = format_cast(expert, int(NPUACLFormat.ACL_FORMAT_FRACTAL_NZ))
-        if packed_int4:
-            expert = expert.view(torch.int32)
-        experts.append(expert)
-    if previous is None:
-        setattr(layer, name, experts)
+    prepared = getattr(layer, name, None)
+    if prepared is None:
+        prepared = _Arch22ExpertWeights(
+            stacked, _arch22_expert_views(stacked, packed_int4=packed_int4)
+        )
+        setattr(layer, name, prepared)
     else:
-        for dest, source in zip(previous, experts, strict=True):
-            dest.copy_(source)
+        # Repacking can allocate a temporary; captured graphs still read the
+        # existing expert views, so copy into their backing storage in place.
+        if (
+            prepared.stacked.shape != stacked.shape
+            or prepared.stacked.dtype != stacked.dtype
+            or prepared.stacked.device != stacked.device
+        ):
+            raise ValueError(f"Incompatible arch22 MegaMoE reload for {prefix}")
+        prepared.stacked.copy_(stacked)
+
+    # Keep the weights visible to the existing EPLB parameter collector.
+    # BF16 grouped matmul transposes its parameter at dispatch.
+    stacked = prepared.stacked
+    if packed_int4:
+        stacked = stacked.view(torch.int32)
+    weight.data = stacked.transpose(1, 2) if transpose_for_gmm else stacked
     return True
 
 
-def release_mega_moe_stacked_weight(layer, prefix) -> None:
-    """Free the stacked weight once the fused op owns the per-expert list.
-
-    The fused op consumes ``_mega_moe_{prefix}_weights`` directly, so the
-    grouped-matmul copy is dead when ``fused_op`` is enabled.
-    """
-    weight = getattr(layer, f"{prefix}_weight", None)
-    if weight is None:
-        return
-    weight.data = torch.empty(0, dtype=weight.dtype, device=weight.device)
-
-
 def _arch22_expert_args(layer, prefix, int4, quantized):
-    weights = getattr(layer, f"_mega_moe_{prefix}_weights")
+    weights = getattr(layer, f"_mega_moe_{prefix}_weights").experts
     scale = getattr(layer, f"{prefix}_weight_scale", None)
     bias = getattr(layer, f"{prefix}_scale_bias", None)
     if bias is None:
