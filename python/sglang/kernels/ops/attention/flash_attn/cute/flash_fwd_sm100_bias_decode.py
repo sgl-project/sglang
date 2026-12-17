@@ -3597,7 +3597,6 @@ def paged_rel_bias_decode(
     (splits, tokens, 1, heads_q[, d]); out is then unused. With num_sms, the
     split count is the largest power of two up to 16 whose CTAs fit one wave of
     num_sms SMs, instead of a 64-CTA budget."""
-    from sglang.kernels.jit.utils import is_arch_support_pdl
     from sglang.kernels.ops.attention.flash_attn.cute.cute_dsl_utils import (
         to_cute_tensor,
     )
@@ -3641,7 +3640,6 @@ def paged_rel_bias_decode(
     m_partial = torch.empty(splits, batch, qlen, heads_q, dtype=torch.float32, device=device)
     l_partial = torch.empty_like(m_partial)
     lse_bsh = torch.empty(batch, qlen, heads_q, dtype=torch.float32, device=device)
-    use_pdl = is_arch_support_pdl()
     key = (
         head_dim,
         grouped_head_tile,
@@ -3652,10 +3650,12 @@ def paged_rel_bias_decode(
         bias_smem_extent,
         out.dtype,
         reduce,
-        use_pdl,
     )
     compiled = _PAGED_DECODE_CACHE.get(key)
     if compiled is None:
+        from sglang.kernels.jit.utils import is_arch_support_pdl
+
+        use_pdl = is_arch_support_pdl()
         aot_cache = _get_paged_decode_aot_cache()
         disk_key = (
             head_dim,
