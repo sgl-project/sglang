@@ -11,8 +11,9 @@ from sglang.srt.managers.req import ReqKvInfo
 from sglang.srt.managers.scheduler_components import dynamic_chunk_sizer as module
 from sglang.srt.mem_cache.memory_pool import ReqToTokenPool
 from sglang.srt.mem_cache.static_kv_storage import kv_storage_of
+from sglang.srt.runtime_context import get_parallel
 from sglang.test.ci.ci_register import register_cpu_ci
-from sglang.test.test_utils import CustomTestCase
+from sglang.test.test_utils import CustomTestCase, published_topology
 
 register_cpu_ci(est_time=3, suite="base-a-test-cpu")
 
@@ -33,6 +34,13 @@ class TestDynamicChunkSizerProfiling(CustomTestCase):
         prepared = []
         live = set()
         reqs = []
+        locks = []
+
+        def lock(_node):
+            locks.append(object())
+            return locks[-1]
+
+        tree_cache = Mock(lock=Mock(side_effect=lock))
         available_capacity = (
             kv_capacity if swa_capacity is None else min(kv_capacity, swa_capacity)
         )
@@ -76,11 +84,12 @@ class TestDynamicChunkSizerProfiling(CustomTestCase):
                 forward_mode=SimpleNamespace(is_extend=lambda: True),
             )
 
-        def release(req, _cache, *, checkpoint):
+        def release(req, cache, *, checkpoint):
             self.assertFalse(checkpoint)
             live.remove(req.rid)
             req.kv.req_pool_idx = None
             req.kv.mark_kv_released()
+            cache.unlock(req.lock)
             req.lock = None
 
         runner.forward = Mock(
@@ -89,9 +98,7 @@ class TestDynamicChunkSizerProfiling(CustomTestCase):
             else None
         )
         with (
-            patch.object(
-                module, "get_parallel", return_value=SimpleNamespace(pp_rank=0)
-            ),
+            published_topology(pp_size=2),
             patch.object(module, "Req", side_effect=make_req),
             patch.object(module.ScheduleBatch, "init_new", side_effect=make_batch),
             patch.object(
@@ -106,7 +113,7 @@ class TestDynamicChunkSizerProfiling(CustomTestCase):
             sizer = module.DynamicChunkSizer(
                 model_runner=runner,
                 model_config=runner.model_config,
-                tree_cache=Mock(),
+                tree_cache=tree_cache,
                 req_to_token_pool=SimpleNamespace(row_width=mapping),
                 token_to_kv_pool_allocator=Mock(
                     owner_available_size=Mock(return_value=kv_capacity),
@@ -141,6 +148,11 @@ class TestDynamicChunkSizerProfiling(CustomTestCase):
                 [req.rid for req in reqs if req.lock is not None],
                 [],
                 "profiling left a request holding its tree lock",
+            )
+            self.assertEqual(
+                [c.args[0] for c in tree_cache.unlock.call_args_list],
+                locks,
+                "profiling did not return every tree lock it took",
             )
             return prepared
 
@@ -238,9 +250,7 @@ class TestDynamicChunkSizerUnrecordedRow(CustomTestCase):
             return SimpleNamespace(prepare_for_extend=prepare)
 
         with (
-            patch.object(
-                module, "get_parallel", return_value=SimpleNamespace(pp_rank=0)
-            ),
+            published_topology(pp_size=2),
             patch.object(module, "Req", side_effect=make_req),
             patch.object(module.ScheduleBatch, "init_new", side_effect=make_batch),
             patch.object(module, "is_dp_attention_enabled", return_value=False),
@@ -293,13 +303,12 @@ class TestDynamicChunkSizerCacheRelease(CustomTestCase):
         def empty_cache():
             probe_freed_at_release.append(probe_refs[0]() is None)
 
-        parallel = SimpleNamespace(
-            pp_rank=0,
-            pp_group=SimpleNamespace(is_first_rank=True),
-            world_group=SimpleNamespace(rank=0, cpu_group=None),
-        )
         with (
-            patch.object(module, "get_parallel", return_value=parallel),
+            published_topology(pp_size=2),
+            get_parallel().override(
+                pp_group=SimpleNamespace(is_first_rank=True),
+                world_group=SimpleNamespace(rank=0, cpu_group=None),
+            ),
             patch.object(
                 module, "broadcast_pyobj", side_effect=lambda data, *_a, **_k: data
             ),
