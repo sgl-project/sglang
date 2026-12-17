@@ -48,6 +48,7 @@ ARG PYTORCH_VERSION="2.13.0"
 ARG TORCHVISION_VERSION="0.28.0"
 ARG TORCHAUDIO_VERSION="2.11.0"
 ARG TORCH_NPU_VERSION="2.13.0"
+ARG MINDIESD_VERSION="3.3.3"
 ARG TORCH_NPU_INDEX_URL="https://ascend.devcloud.huaweicloud.com/pypi/simple/"
 
 ARG SGLANG_TAG=main
@@ -157,6 +158,8 @@ RUN set -eux; \
 
 RUN ${PIP_INSTALL} https://github.com/kvcache-ai/Mooncake/releases/download/v0.3.14/mooncake_transfer_engine_memfabric-0.3.14-cp312-cp312-manylinux_2_35_$(arch).whl --force --no-deps
 
+### Install MindIE-SD without replacing the pinned Torch/TorchNPU stack.
+RUN ${PIP_INSTALL} --no-deps "mindiesd==${MINDIESD_VERSION}"
 ## Install triton-ascend
 RUN ${PIP_INSTALL} triton-ascend==3.6.0.post3
 
