@@ -17,6 +17,7 @@ from __future__ import annotations
 import enum
 import hashlib
 import json
+import logging
 import math
 import os
 import sys
@@ -39,7 +40,7 @@ from sglang.srt.live_update.kernels import (
     validate_kernel_builds,
 )
 from sglang.srt.live_update.plan import FileChange, Level, Plan
-from sglang.srt.live_update.recorder import ProcessRole, StageRecord
+from sglang.srt.live_update.recorder import ProcessRole, Stage, StageRecord
 from sglang.srt.live_update.scheduler import LiveUpdateLoopReentry, RankScheduler
 from sglang.srt.live_update.source_tree import (
     SourceTree,
@@ -48,7 +49,25 @@ from sglang.srt.live_update.source_tree import (
     validate_rel_path,
 )
 from sglang.srt.live_update.stages import ResetRegistry, WeightCorruptedError
+from sglang.srt.live_update.state_guard import (
+    ResourceReport,
+    Snapshot,
+    StateGuard,
+    agree,
+    coverage_gaps,
+)
 from sglang.srt.live_update.swap import SwapReport
+
+logger = logging.getLogger(__name__)
+
+_UNRECOVERABLE_ERROR_TOKENS = (
+    "illegal memory access",
+    "illegal address",
+    "device-side assert",
+    "cudaerrorillegaladdress",
+    "nccl",
+    "communicator",
+)
 
 
 # Reserve space for the launch tree and the current head in addition to
@@ -81,6 +100,8 @@ class RankStep(str, enum.Enum):
     ABORT = "abort"
     SWAP_AND_FLUSH = "swap_and_flush"
     REBUILD_AND_VERIFY = "rebuild_and_verify"
+    REFRESH_BUDGET = "refresh_budget"
+    FAST_UNDO = "fast_undo"
     FINALIZE = "finalize"
     UNDO = "undo"
 
@@ -97,6 +118,12 @@ class RankStepReply(msgspec.Struct, frozen=True, kw_only=True):
     error: str = ""
     record: Optional[StageRecord] = None
     previous_kernels: tuple[KernelBuild, ...] = ()
+    can_stash_graph: bool = False
+    stashed_graph_epoch: str = ""
+    graph_stash_ready: bool = True
+    resources: Optional[ResourceReport] = None
+    free_after_swap: Optional[int] = None
+    stash_intact: bool = False
 
 
 class PreparedUpdate(msgspec.Struct, frozen=True, kw_only=True):
@@ -221,6 +248,8 @@ class _RankTx:
         self.kernel_undos: list[tuple[KernelAdapter, list[KernelBuild]]] = []
         self.unloaded_edited_modules: list[str] = []
         self.reenter_event_loop: bool = False
+        self.before: Optional[Snapshot] = None
+        self.pending_budget: Optional[int] = None
 
 
 class RankUpdater:
@@ -241,6 +270,7 @@ class RankUpdater:
         swap_rollback_fn: Callable[[SwapReport], None] = _swap_mod.rollback,
         teardown_fn: Callable[..., bytes] = _stages_mod.teardown_before_swap,
         rebuild_fn: Callable[..., None] = _stages_mod.rebuild,
+        state_guard: Optional[StateGuard] = None,
     ):
         self._rank = rank
         self._scheduler = scheduler
@@ -259,6 +289,7 @@ class RankUpdater:
         self._swap_rollback_fn = swap_rollback_fn
         self._teardown_fn = teardown_fn
         self._rebuild_fn = rebuild_fn
+        self._state_guard = state_guard
         self._tx: Optional[_RankTx] = None
         self._last_finalized_tx: str = ""
 
@@ -277,6 +308,12 @@ class RankUpdater:
         error: str = "",
         record: Optional[StageRecord] = None,
         previous_kernels: tuple[KernelBuild, ...] = (),
+        can_stash_graph: bool = False,
+        stashed_graph_epoch: str = "",
+        graph_stash_ready: bool = True,
+        resources: Optional[ResourceReport] = None,
+        free_after_swap: Optional[int] = None,
+        stash_intact: bool = False,
     ) -> RankStepReply:
         return RankStepReply(
             rank=self._rank,
@@ -290,6 +327,12 @@ class RankUpdater:
             error=error,
             record=record,
             previous_kernels=previous_kernels,
+            can_stash_graph=can_stash_graph,
+            stashed_graph_epoch=stashed_graph_epoch,
+            graph_stash_ready=graph_stash_ready,
+            resources=resources,
+            free_after_swap=free_after_swap,
+            stash_intact=stash_intact,
         )
 
     def _require_tx(self, tx_id: str, expected_state: str) -> _RankTx:
@@ -329,6 +372,10 @@ class RankUpdater:
                 )
             if step == RankStep.REBUILD_AND_VERIFY:
                 return self._step_rebuild_and_verify(tx_id=tx_id, plan=plan)
+            if step == RankStep.REFRESH_BUDGET:
+                return self._step_refresh_budget(tx_id=tx_id, plan=plan)
+            if step == RankStep.FAST_UNDO:
+                return self._step_fast_undo(tx_id=tx_id, plan=plan)
             if step == RankStep.FINALIZE:
                 return self._step_finalize(tx_id)
             if step == RankStep.UNDO:
@@ -343,8 +390,13 @@ class RankUpdater:
                 tx_id, step, ok=False, weights_corrupted=True, error=str(exc)
             )
         except Exception as exc:
+            intact = bool(getattr(self._scheduler, "stashed_graph_epoch", ""))
             return self._reply(
-                tx_id, step, ok=False, error=f"{type(exc).__name__}: {exc}"
+                tx_id,
+                step,
+                ok=False,
+                error=f"{type(exc).__name__}: {exc}",
+                stash_intact=intact,
             )
 
     def _step_quiesce(self, tx_id: str) -> RankStepReply:
@@ -368,7 +420,21 @@ class RankUpdater:
                     coverage_complete=False,
                 )
             self._tx = _RankTx(tx_id)
-            return self._reply(tx_id, RankStep.QUIESCE, record=rec)
+            if self._state_guard is not None:
+                self._tx.before = self._state_guard.snapshot()
+            can_stash_fn = getattr(self._scheduler, "can_stash_cuda_graphs", None)
+            can_stash = bool(can_stash_fn()) if callable(can_stash_fn) else False
+            stashed_ep = str(getattr(self._scheduler, "stashed_graph_epoch", "") or "")
+            return self._reply(
+                tx_id,
+                RankStep.QUIESCE,
+                record=rec,
+                can_stash_graph=can_stash,
+                stashed_graph_epoch=stashed_ep,
+                resources=(
+                    self._tx.before.report if self._tx.before is not None else None
+                ),
+            )
         except Exception:
             self._scheduler.set_live_update_gate(False)
             self._tx = None
@@ -379,8 +445,10 @@ class RankUpdater:
             raise RuntimeError(
                 f"Cannot abort tx_id={tx_id!r}; rank holds {self._tx.tx_id!r}"
             )
-        if self._tx is not None and self._tx.state != "quiesced":
+        if self._tx is not None and self._tx.state not in ("quiesced", "fast_undone"):
             raise RuntimeError(f"Cannot abort pre-release in state={self._tx.state!r}")
+        if self._tx is not None and self._tx.pending_budget is not None:
+            raise RuntimeError("DeepGEMM budget refresh still pending after fast undo")
         self._tx = None
         self._scheduler.set_live_update_gate(False)
         return self._reply(tx_id, RankStep.ABORT)
@@ -430,12 +498,34 @@ class RankUpdater:
         ctx.state = "swapping"
         ctx.reenter_event_loop = bool(plan.reenter_event_loop)
 
+        graph_stash_ready = True
         if plan.level == Level.MODEL_FORWARD:
-            ctx.baseline_sig = self._teardown_fn(
-                scheduler=self._scheduler,
-                invalidate_archive=plan.invalidate_graph_archive,
-                release_graphs=True,
-            )
+            stash_op = plan.graph_stash_op
+            if stash_op.startswith("stash|") and callable(
+                getattr(self._scheduler, "stash_cuda_graphs", None)
+            ):
+                _, prev_ep, _ = stash_op.split("|", 2)
+                ctx.baseline_sig = self._scheduler.capture_model_signature()
+                if plan.invalidate_graph_archive:
+                    self._scheduler.invalidate_cuda_graph_archive()
+                # Stash BEFORE clearing LRU caches so stash_cuda_graphs pins any
+                # graph-referenced @lru_cache CUDA tensors before eviction.
+                self._scheduler.stash_cuda_graphs(prev_ep, ctx.baseline_sig)
+                _stages_mod.clear_sglang_lru_caches()
+            elif stash_op.startswith("restore|") and callable(
+                getattr(self._scheduler, "restore_stashed_cuda_graphs", None)
+            ):
+                ctx.baseline_sig = self._scheduler.capture_model_signature()
+                _stages_mod.clear_sglang_lru_caches()
+                if plan.invalidate_graph_archive:
+                    self._scheduler.invalidate_cuda_graph_archive()
+                self._scheduler.release_cuda_graphs(evict_stash=False)
+            else:
+                ctx.baseline_sig = self._teardown_fn(
+                    scheduler=self._scheduler,
+                    invalidate_archive=plan.invalidate_graph_archive,
+                    release_graphs=True,
+                )
         else:
             # Active CUDA graphs remain live on RUNTIME/SWAP_ONLY; leave any
             # @lru_cache holding CUDA tensors intact instead of reallocating/leaking.
@@ -468,9 +558,24 @@ class RankUpdater:
             if not self._scheduler.flush_cache():
                 raise RuntimeError("Scheduler.flush_cache() refused while gated")
 
+        if plan.level == Level.MODEL_FORWARD and plan.graph_stash_op:
+            ready_fn = getattr(self._scheduler, "check_graph_stash_ready", None)
+            if callable(ready_fn):
+                graph_stash_ready = bool(ready_fn(plan.graph_stash_op))
+
         ctx.state = "swapped"
+        stash_intact = bool(getattr(self._scheduler, "stashed_graph_epoch", ""))
         return self._reply(
-            tx_id, RankStep.SWAP_AND_FLUSH, previous_kernels=tuple(prev_kernels)
+            tx_id,
+            RankStep.SWAP_AND_FLUSH,
+            previous_kernels=tuple(prev_kernels),
+            graph_stash_ready=graph_stash_ready,
+            free_after_swap=(
+                self._state_guard.available_bytes()
+                if self._state_guard is not None and plan.level == Level.MODEL_FORWARD
+                else None
+            ),
+            stash_intact=stash_intact,
         )
 
     def _step_rebuild_and_verify(
@@ -481,12 +586,45 @@ class RankUpdater:
         ctx = self._require_tx(tx_id, "swapped")
         ctx.state = "rebuilding"
         if plan.level == Level.MODEL_FORWARD:
-            self._rebuild_fn(
-                scheduler=self._scheduler,
-                rerun=plan.rerun,
-                baseline_signature=ctx.baseline_sig,
-                resets=self._resets,
-            )
+            stash_op = plan.graph_stash_op
+            if stash_op.startswith("restore|") and callable(
+                getattr(self._scheduler, "restore_stashed_cuda_graphs", None)
+            ):
+                _, target_ep = stash_op.split("|", 1)
+                _stages_mod.clear_sglang_lru_caches()
+                orig_sig = self._scheduler.restore_stashed_cuda_graphs(target_ep)
+                self._scheduler.verify_model_signature(orig_sig)
+                self._scheduler.verify_model_signature(ctx.baseline_sig)
+            elif stash_op.startswith("stash|") and callable(
+                getattr(self._scheduler, "stash_cuda_graphs", None)
+            ):
+                _, _, new_ep = stash_op.split("|", 2)
+                # Always build a fresh AttentionBackend so B's graph metadata
+                # never overwrites the stashed A backend's device buffers.
+                # Keep the stash intact on failure so parent can coordinate FAST_UNDO.
+                self._rebuild_fn(
+                    scheduler=self._scheduler,
+                    rerun=(Stage.BACKENDS, Stage.GRAPHS),
+                    baseline_signature=ctx.baseline_sig,
+                    resets=self._resets,
+                )
+                self._scheduler.current_graph_epoch = new_ep
+            else:
+                evict_fn = getattr(
+                    self._scheduler, "evict_stashed_cuda_graphs", None
+                )
+                if callable(evict_fn):
+                    evict_fn()
+                self._rebuild_fn(
+                    scheduler=self._scheduler,
+                    rerun=plan.rerun,
+                    baseline_signature=ctx.baseline_sig,
+                    resets=self._resets,
+                )
+                if hasattr(self._scheduler, "current_graph_epoch"):
+                    self._scheduler.current_graph_epoch = f"tx_{tx_id}"
+            # Re-run resets after recapture/restore so warmup-populated caches (e.g. DSA budget) stay fresh.
+            self._resets.run_resets()
         else:
             self._scheduler.verify_model_signature(ctx.baseline_sig)
 
@@ -501,13 +639,107 @@ class RankUpdater:
             raise RuntimeError(
                 f"Rebuild dynamically imported pre-write module(s) {stale_imported}; warm restart required"
             )
+        resources = None
+        if self._state_guard is not None:
+            if ctx.before is None:
+                raise RuntimeError("missing pre-update resource snapshot")
+            changed = plan.level == Level.MODEL_FORWARD
+            restoring = changed and plan.graph_stash_op.startswith("restore|")
+            resources = self._state_guard.after_rebuild(
+                ctx.before,
+                graph_changed=changed,
+                restoring_prior_graph=restoring,
+            )
+            if changed and resources.refresh_budget:
+                ctx.pending_budget = resources.free_bytes
         ctx.state = "rebuilt"
-        return self._reply(tx_id, RankStep.REBUILD_AND_VERIFY)
+        stash_intact = bool(getattr(self._scheduler, "stashed_graph_epoch", ""))
+        return self._reply(
+            tx_id,
+            RankStep.REBUILD_AND_VERIFY,
+            resources=resources,
+            stash_intact=stash_intact,
+        )
+
+    def _step_refresh_budget(
+        self, *, tx_id: str, plan: Optional[Plan]
+    ) -> RankStepReply:
+        ctx = self._tx
+        if ctx is None or ctx.tx_id != tx_id:
+            raise RuntimeError(f"No active rank transaction for tx_id={tx_id!r}")
+        if ctx.state not in ("rebuilt", "fast_undone"):
+            raise RuntimeError(
+                f"Invalid step order for tx_id={tx_id!r}: state={ctx.state!r}"
+            )
+        amount = plan.group_free_bytes if plan is not None else None
+        if (
+            self._state_guard is None
+            or ctx.pending_budget is None
+            or amount is None
+            or not 0 <= amount <= ctx.pending_budget
+        ):
+            raise RuntimeError("unexpected group memory budget")
+        self._state_guard.refresh(amount)
+        ctx.pending_budget = None
+        return self._reply(tx_id, RankStep.REFRESH_BUDGET)
+
+    def _step_fast_undo(self, *, tx_id: str, plan: Optional[Plan]) -> RankStepReply:
+        """Restore the 1-slot stashed previous version in-process without evicting it."""
+        if plan is None or not plan.graph_stash_op.startswith("stash|"):
+            raise RuntimeError("FAST_UNDO requires an active stash|<prev>|<new> plan")
+        ctx = self._tx
+        if ctx is None or ctx.tx_id != tx_id:
+            raise RuntimeError(f"No active rank transaction for tx_id={tx_id!r}")
+        if ctx.state not in ("swapped", "rebuilding", "rebuilt"):
+            raise RuntimeError(
+                f"Cannot fast-undo tx_id={tx_id!r} from state={ctx.state!r}"
+            )
+        _, prev_ep, _ = plan.graph_stash_op.split("|", 2)
+        restore_fn = getattr(self._scheduler, "restore_stashed_cuda_graphs", None)
+        if not callable(restore_fn):
+            raise RuntimeError("Scheduler does not support stashed graph restoration")
+        if str(getattr(self._scheduler, "stashed_graph_epoch", "") or "") != prev_ep:
+            raise RuntimeError(
+                f"Stashed graph epoch missing or mismatched for FAST_UNDO (expected {prev_ep!r})"
+            )
+
+        ctx.pending_budget = None
+        self._scheduler.release_cuda_graphs(evict_stash=False)
+        for adapter, prev in reversed(ctx.kernel_undos):
+            adapter.activate(prev)
+        ctx.kernel_undos.clear()
+        for rep in reversed(ctx.swap_reports):
+            _stages_mod.clear_sglang_lru_caches()
+            self._swap_rollback_fn(rep)
+        ctx.swap_reports.clear()
+
+        _stages_mod.clear_sglang_lru_caches()
+        orig_sig = restore_fn(prev_ep)
+        self._scheduler.verify_model_signature(orig_sig)
+        self._scheduler.verify_model_signature(ctx.baseline_sig)
+        self._resets.run_resets()
+        drifted = self._resets.verify_derived()
+        if drifted:
+            raise RuntimeError("Derived value mismatch after FAST_UNDO: " + "; ".join(drifted))
+
+        resources = None
+        if self._state_guard is not None:
+            if ctx.before is None:
+                raise RuntimeError("missing pre-update resource snapshot for FAST_UNDO")
+            resources = self._state_guard.after_rebuild(
+                ctx.before, graph_changed=True, restoring_prior_graph=True
+            )
+            if resources.refresh_budget:
+                ctx.pending_budget = resources.free_bytes
+        ctx.state = "fast_undone"
+        return self._reply(tx_id, RankStep.FAST_UNDO, resources=resources)
 
     def _step_finalize(self, tx_id: str) -> RankStepReply:
         if self._tx is None and self._last_finalized_tx == tx_id:
             return self._reply(tx_id, RankStep.FINALIZE)
         ctx = self._require_tx(tx_id, "rebuilt")
+        if ctx.pending_budget is not None:
+            raise RuntimeError("DeepGEMM budget refresh still pending")
         need_reentry = bool(getattr(ctx, "reenter_event_loop", False))
         self._tx = None
         self._last_finalized_tx = tx_id
@@ -532,6 +764,12 @@ class RankUpdater:
                 except Exception as exc:
                     errs.append(f"swap_undo: {exc}")
             self._tx = None
+        evict_fn = getattr(self._scheduler, "evict_stashed_cuda_graphs", None)
+        if callable(evict_fn):
+            try:
+                evict_fn()
+            except Exception as exc:
+                errs.append(f"graph_stash_evict: {exc}")
         return self._reply(tx_id, RankStep.UNDO, ok=not errs, error="; ".join(errs))
 
 
@@ -552,6 +790,8 @@ class _CommittedEntry(msgspec.Struct, frozen=True, kw_only=True):
     activated_names: tuple[str, ...] = ()
     loaded_kernels: tuple[str, ...] = ()
     worker_generation: Optional[int] = None
+    prev_graph_epoch: str = ""
+    new_graph_epoch: str = ""
 
 
 class LiveUpdateManager:
@@ -565,6 +805,7 @@ class LiveUpdateManager:
         plan_fn: Callable[..., Plan] = _plan_mod.plan,
         backend_certified: bool = False,
         allow_live_runtime: bool = False,
+        require_state_guard: bool = False,
     ):
         self._source_tree = source_tree
         self._supervisor = supervisor
@@ -572,6 +813,8 @@ class LiveUpdateManager:
         self._plan_fn = plan_fn
         self._backend_certified = backend_certified
         self._allow_live_runtime = allow_live_runtime
+        self._require_state_guard = require_state_guard
+        self._last_gaps: tuple[str, ...] = ()
 
         self._lock = threading.Lock()
         self._state = EngineState.SERVING
@@ -586,6 +829,9 @@ class LiveUpdateManager:
         self._pending: Optional[_PendingBundle] = None
         self._history: deque[_CommittedEntry] = deque(maxlen=_ROLLBACK_LIMIT)
         self._active_kernels: dict[str, KernelBuild] = {}
+        self._graph_epoch: str = "boot"
+        self._last_quiesce_replies: list[RankStepReply] = []
+        self._last_swap_stash_ready: bool = True
         self._updates = 0
         self._last_error = ""
         self._published_status = self._build_status()
@@ -1249,6 +1495,7 @@ class LiveUpdateManager:
         if tree_ok and sup_ok:
             if reload_w:
                 self._weights_tainted = False
+            self._graph_epoch = "boot"
             self._publish_state(EngineState.SERVING)
             msg = f"failed after release; recovered on {target}: {error}"
         else:
@@ -1329,6 +1576,7 @@ class LiveUpdateManager:
         on_fail_cleanup: Callable[[bool], None],
     ) -> Optional[LiveUpdateReply]:
         tq = time.monotonic()
+        self._last_quiesce_replies = []
         q_ok, q_replies, q_err = self._call_rank_quorum(
             expected_ranks=expected_ranks,
             tx_id=tx_id,
@@ -1336,6 +1584,8 @@ class LiveUpdateManager:
             budget=budget,
         )
         timings["quiesce"] = round(time.monotonic() - tq, 4)
+        if q_ok:
+            self._last_quiesce_replies = list(q_replies)
         if not q_ok:
             failed = [r for r in q_replies if not r.ok]
             only_busy = (
@@ -1354,6 +1604,21 @@ class LiveUpdateManager:
             )
 
         try:
+            checked = agree(
+                [r.resources for r in q_replies], required=self._require_state_guard
+            )
+            if (
+                checked is not None
+                and expected_plan.level == Level.MODEL_FORWARD
+                and checked.capture_min_bytes > 0
+                and checked.free_bytes < checked.capture_min_bytes
+            ):
+                logger.warning(
+                    "Live update pre-teardown notice: min free=%d < capture_min=%d bytes; "
+                    "will verify actual headroom after graph stash/release.",
+                    checked.free_bytes,
+                    checked.capture_min_bytes,
+                )
             if self._sorted_roster() != tuple(roster):
                 raise RuntimeError("process roster changed during quiesce")
             rank_records = [r.record for r in q_replies if r.record is not None]
@@ -1414,6 +1679,104 @@ class LiveUpdateManager:
         validate_kernel_builds(first, allow_baseline=True)
         return first
 
+    @staticmethod
+    def _is_recoverable_error(error: str) -> bool:
+        low = error.lower()
+        return not any(tok in low for tok in _UNRECOVERABLE_ERROR_TOKENS)
+
+    def _fast_undo_or_recover(
+        self,
+        *,
+        expected_ranks: Sequence[tuple[int, int, int]],
+        tx_id: str,
+        plan: Plan,
+        timings: dict[str, float],
+        error: str,
+        budget: _Deadline,
+        replies: Sequence[RankStepReply] = (),
+    ) -> LiveUpdateReply:
+        """Restore the 1-slot stashed version in-process on recoverable rejection;
+        fall back to warm restart when the stash is unavailable or restoration fails."""
+        can_try = (
+            plan.level == Level.MODEL_FORWARD
+            and plan.graph_stash_op.startswith("stash|")
+            and not self._weights_tainted
+            and self._is_recoverable_error(error)
+            and len(replies) == len(expected_ranks)
+            and all(
+                r.stash_intact and not r.weights_corrupted for r in replies
+            )
+        )
+        if not can_try:
+            return self._recover_to_last_good(
+                tx_id=tx_id, plan=plan, timings=timings, error=error, budget=budget
+            )
+
+        t_undo = time.monotonic()
+        u_ok, u_replies, u_err = self._call_rank_quorum(
+            expected_ranks=expected_ranks,
+            tx_id=tx_id,
+            step=RankStep.FAST_UNDO,
+            plan=plan,
+            budget=budget,
+            destructive=True,
+        )
+        timings["fast_undo"] = round(time.monotonic() - t_undo, 4)
+        if not u_ok:
+            return self._recover_to_last_good(
+                tx_id=tx_id,
+                plan=plan,
+                timings=timings,
+                error=f"{error}; fast_undo failed ({u_err})",
+                budget=budget,
+            )
+
+        try:
+            checked = agree(
+                [r.resources for r in u_replies],
+                required=self._require_state_guard
+                or any(q.resources is not None for q in self._last_quiesce_replies),
+            )
+            if checked is not None and checked.refresh_budget:
+                rb_ok, _, rb_err = self._call_rank_quorum(
+                    expected_ranks=expected_ranks,
+                    tx_id=tx_id,
+                    step=RankStep.REFRESH_BUDGET,
+                    plan=msgspec.structs.replace(
+                        plan, group_free_bytes=checked.free_bytes
+                    ),
+                    budget=budget,
+                    destructive=True,
+                )
+                if not rb_ok:
+                    raise RuntimeError(f"refresh_budget after fast_undo failed: {rb_err}")
+            a_ok, _, a_err = self._call_rank_quorum(
+                expected_ranks=expected_ranks,
+                tx_id=tx_id,
+                step=RankStep.ABORT,
+                budget=budget,
+                floor_s=5.0,
+            )
+            if not a_ok:
+                raise RuntimeError(f"abort after fast_undo failed: {a_err}")
+        except Exception as exc:
+            return self._recover_to_last_good(
+                tx_id=tx_id,
+                plan=plan,
+                timings=timings,
+                error=f"{error}; fast_undo finalize failed ({exc})",
+                budget=budget,
+            )
+
+        self._discard_pending()
+        self._publish_state(EngineState.SERVING)
+        return self._fail(
+            f"rejected and fast-restored previous version: {error}",
+            tx_id=tx_id,
+            plan=plan,
+            seconds=timings,
+        )
+
     def _run_four_step_barriers(
         self,
         *,
@@ -1455,8 +1818,76 @@ class LiveUpdateManager:
                 tx_id=tx_id, plan=plan, timings=timings, error=str(exc), budget=budget
             )
 
+        orig_stash_op = plan.graph_stash_op
+        self._last_swap_stash_ready = all(r.graph_stash_ready for r in s_replies)
+        if (
+            plan.level == Level.MODEL_FORWARD
+            and plan.graph_stash_op
+            and not self._last_swap_stash_ready
+        ):
+            fallback_rerun = (
+                (Stage.BACKENDS, Stage.GRAPHS)
+                if Stage.BACKENDS not in plan.rerun
+                else plan.rerun
+            )
+            plan = msgspec.structs.replace(
+                plan, graph_stash_op="", rerun=fallback_rerun
+            )
+
+        # Verify actual post-stash/release headroom Fs before any rank starts capture.
+        if plan.level == Level.MODEL_FORWARD and not plan.graph_stash_op.startswith(
+            "restore|"
+        ):
+            try:
+                before_by_rank = {
+                    r.rank: r.resources for r in self._last_quiesce_replies
+                }
+                pressure_ranks: list[int] = []
+                min_fs: Optional[int] = None
+                for r in s_replies:
+                    info = before_by_rank.get(r.rank)
+                    if info is None:
+                        continue
+                    free = r.free_after_swap
+                    if free is None or free < max(
+                        info.capture_min_bytes, info.reserve_bytes
+                    ):
+                        raise RuntimeError(
+                            f"rank {r.rank} insufficient headroom before graph capture "
+                            f"(free={free}, required={max(info.capture_min_bytes, info.reserve_bytes)})"
+                        )
+                    min_fs = free if min_fs is None else min(min_fs, free)
+                    if free < info.graph_bytes + info.reserve_bytes:
+                        pressure_ranks.append(r.rank)
+                if pressure_ranks and min_fs is not None:
+                    sample = before_by_rank[pressure_ranks[0]]
+                    assert sample is not None
+                    logger.warning(
+                        "Live update capture pressure on %d rank(s) (min free=%.2f GiB, "
+                        "prev graph=%.2f GiB, reserve=%.2f GiB); capture peak unknown.",
+                        len(pressure_ranks),
+                        min_fs / (1 << 30),
+                        sample.graph_bytes / (1 << 30),
+                        sample.reserve_bytes / (1 << 30),
+                    )
+            except Exception as exc:
+                undo_plan = (
+                    msgspec.structs.replace(plan, graph_stash_op=orig_stash_op)
+                    if orig_stash_op.startswith("stash|")
+                    else plan
+                )
+                return self._fast_undo_or_recover(
+                    expected_ranks=expected_ranks,
+                    tx_id=tx_id,
+                    plan=undo_plan,
+                    timings=timings,
+                    error=str(exc),
+                    budget=budget,
+                    replies=s_replies,
+                )
+
         tr = time.monotonic()
-        r_ok, _, r_err = self._call_rank_quorum(
+        r_ok, r_replies, r_err = self._call_rank_quorum(
             expected_ranks=expected_ranks,
             tx_id=tx_id,
             step=RankStep.REBUILD_AND_VERIFY,
@@ -1466,8 +1897,54 @@ class LiveUpdateManager:
         )
         timings["rebuild"] = round(time.monotonic() - tr, 4)
         if not r_ok:
-            return self._recover_to_last_good(
-                tx_id=tx_id, plan=plan, timings=timings, error=r_err, budget=budget
+            return self._fast_undo_or_recover(
+                expected_ranks=expected_ranks,
+                tx_id=tx_id,
+                plan=plan,
+                timings=timings,
+                error=r_err,
+                budget=budget,
+                replies=r_replies,
+            )
+
+        checked: Optional[ResourceReport] = None
+        gaps: tuple[str, ...] = ()
+        try:
+            reports = [r.resources for r in r_replies]
+            checked = agree(
+                reports,
+                required=self._require_state_guard
+                or any(q.resources is not None for q in self._last_quiesce_replies),
+            )
+            gaps = coverage_gaps(checked) if checked is not None else ()
+            if (
+                checked is not None
+                and plan.level == Level.MODEL_FORWARD
+                and checked.refresh_budget
+            ):
+                t_refresh = time.monotonic()
+                ok, _, error = self._call_rank_quorum(
+                    expected_ranks=expected_ranks,
+                    tx_id=tx_id,
+                    step=RankStep.REFRESH_BUDGET,
+                    plan=msgspec.structs.replace(
+                        plan, group_free_bytes=checked.free_bytes
+                    ),
+                    budget=budget,
+                    destructive=True,
+                )
+                timings["refresh_budget"] = round(time.monotonic() - t_refresh, 4)
+                if not ok:
+                    raise RuntimeError(error)
+        except Exception as exc:
+            return self._fast_undo_or_recover(
+                expected_ranks=expected_ranks,
+                tx_id=tx_id,
+                plan=plan,
+                timings=timings,
+                error=str(exc),
+                budget=budget,
+                replies=r_replies,
             )
 
         # Write candidate files before opening ingress, keeping _last_good_digest
@@ -1492,6 +1969,32 @@ class LiveUpdateManager:
             )
 
         finalize_state_fn(undo_bytes, written_digest, prev_kernels)
+        if checked is not None:
+            q_reports = [
+                q.resources
+                for q in self._last_quiesce_replies
+                if q.resources is not None
+            ]
+            if q_reports:
+                f0 = min(r.free_bytes for r in q_reports)
+                g0 = max(r.graph_bytes for r in q_reports)
+                logger.info(
+                    "Live update memory summary: min_free %.2f -> %.2f GiB (delta %+.2f GiB), "
+                    "graph %.2f -> %.2f GiB (delta %+.2f GiB)",
+                    f0 / (1 << 30),
+                    checked.free_bytes / (1 << 30),
+                    (checked.free_bytes - f0) / (1 << 30),
+                    g0 / (1 << 30),
+                    checked.graph_bytes / (1 << 30),
+                    (checked.graph_bytes - g0) / (1 << 30),
+                )
+        if gaps and gaps != self._last_gaps:
+            logger.warning(
+                "Live update: %s. Some batches may run eagerly. The peak memory "
+                "for those batches has not been tested.",
+                ", ".join(gaps),
+            )
+        self._last_gaps = gaps
         return None
 
     def commit(
@@ -1647,6 +2150,22 @@ class LiveUpdateManager:
                 raise RuntimeError("Committed tree digest mismatch")
             return undo_b, new_d
 
+        prev_ep = self._graph_epoch
+        new_ep = (
+            f"tx_{prep.tx_id}"
+            if prep.plan.level == Level.MODEL_FORWARD
+            else prev_ep
+        )
+        exec_plan = prep.plan
+        if (
+            prep.plan.level == Level.MODEL_FORWARD
+            and self._last_quiesce_replies
+            and all(r.can_stash_graph for r in self._last_quiesce_replies)
+        ):
+            exec_plan = msgspec.structs.replace(
+                prep.plan, graph_stash_op=f"stash|{prev_ep}|{new_ep}"
+            )
+
         def _finalize_commit(
             undo_b: dict[str, Optional[bytes]],
             new_d: str,
@@ -1656,6 +2175,7 @@ class LiveUpdateManager:
                 self._active_kernels[kb.name] = kb
             self._last_good_w = prep.weight_digest
             self._last_good_f = prep.forward_digest
+            self._graph_epoch = new_ep
             self._updates += 1
             self._history.append(
                 _CommittedEntry(
@@ -1666,6 +2186,8 @@ class LiveUpdateManager:
                     activated_names=tuple(kb.name for kb in prep.kernel_builds),
                     loaded_kernels=prep.loaded_kernels,
                     worker_generation=expected_ranks[0][2] if expected_ranks else None,
+                    prev_graph_epoch=prev_ep,
+                    new_graph_epoch=new_ep,
                 )
             )
             self._remember_tree(new_d, prep.base_digest, bundle.raw_patch)
@@ -1676,7 +2198,7 @@ class LiveUpdateManager:
                 tx_id=prep.tx_id,
                 old_files=bundle.old_files,
                 files=bundle.files,
-                plan=prep.plan,
+                plan=exec_plan,
                 kernel_builds=prep.kernel_builds,
                 write_tree_fn=_write_tree,
                 finalize_state_fn=_finalize_commit,
@@ -1859,6 +2381,21 @@ class LiveUpdateManager:
                 raise RuntimeError("Restored tree digest did not match previous commit")
             return undo_b, restored
 
+        target_ep = entry.prev_graph_epoch
+        can_fast_restore = (
+            rb_plan.level == Level.MODEL_FORWARD
+            and bool(target_ep)
+            and bool(self._last_quiesce_replies)
+            and all(
+                r.stashed_graph_epoch == target_ep for r in self._last_quiesce_replies
+            )
+        )
+        rb_exec_plan = (
+            msgspec.structs.replace(rb_plan, graph_stash_op=f"restore|{target_ep}")
+            if can_fast_restore
+            else rb_plan
+        )
+
         def _finalize_rb(
             _undo_b: dict[str, Optional[bytes]],
             restored: str,
@@ -1873,6 +2410,14 @@ class LiveUpdateManager:
             self._remember_tree(restored, active, norm_raw)
             self._last_good_w = cand_w
             self._last_good_f = cand_f
+            if rb_plan.level == Level.MODEL_FORWARD:
+                self._graph_epoch = (
+                    target_ep
+                    if (can_fast_restore and self._last_swap_stash_ready)
+                    else f"tx_{rb_tx}"
+                )
+            elif target_ep:
+                self._graph_epoch = target_ep
             self._updates = max(0, self._updates - 1)
 
         b_err = self._run_four_step_barriers(
@@ -1880,7 +2425,7 @@ class LiveUpdateManager:
             tx_id=rb_tx,
             old_files=old_files,
             files=norm_text,
-            plan=rb_plan,
+            plan=rb_exec_plan,
             kernel_builds=entry.previous_kernels,
             write_tree_fn=_write_rb_tree,
             finalize_state_fn=_finalize_rb,
@@ -1966,6 +2511,7 @@ class LiveUpdateManager:
             deadline_s=budget.remaining(floor_s=15.0),
         )
         self._weights_tainted = False
+        self._graph_epoch = "boot"
         self._last_good_w = self._source_tree.weight_digest()
         self._last_good_f = self._source_tree.forward_digest()
         st = self._publish_state(EngineState.SERVING, last_error="")
@@ -2088,6 +2634,7 @@ class LiveUpdateManager:
             self._weights_tainted = False
         self._last_good_w = cand_w
         self._last_good_f = cand_f
+        self._graph_epoch = "boot"
         if not same_head:
             self._active_kernels.clear()
             self._history.clear()
@@ -2149,6 +2696,18 @@ def _decode_one_rank_payload(payload: Mapping[str, Any]) -> RankStepReply:
         error=str(payload.get("error", "")),
         record=rec,
         previous_kernels=prev_k,
+        can_stash_graph=bool(payload.get("can_stash_graph", False)),
+        stashed_graph_epoch=str(payload.get("stashed_graph_epoch", "") or ""),
+        graph_stash_ready=bool(payload.get("graph_stash_ready", True)),
+        resources=(
+            msgspec.convert(payload["resources"], ResourceReport)
+            if payload.get("resources") is not None
+            else None
+        ),
+        free_after_swap=msgspec.convert(
+            payload.get("free_after_swap"), Optional[int]
+        ),
+        stash_intact=bool(payload.get("stash_intact", False)),
     )
 
 

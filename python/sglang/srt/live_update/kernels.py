@@ -215,6 +215,46 @@ def _clear_triton_runtime_caches(jit_obj: Any) -> None:
             node.hash = None
 
 
+def snapshot_triton_compiled_kernels() -> list[Any]:
+    """Pin currently compiled Triton kernel handles so Python GC cannot unload
+    ``CUmodule``s referenced by a stashed CUDA Graph after cache clear."""
+    pinned: list[Any] = []
+    seen: set[int] = set()
+    candidates: list[Any] = []
+    try:
+        from triton.runtime.jit import _triton_jit_function_registry
+
+        candidates.extend(_triton_jit_function_registry.values())
+    except Exception:
+        pass
+    for mname, mod in list(sys.modules.items()):
+        if not mname.startswith("sglang.") or type(mod) is not types.ModuleType:
+            continue
+        candidates.extend(list(mod.__dict__.values()))
+    for val in candidates:
+        if not _is_triton_jit_obj(val) or id(val) in seen:
+            continue
+        seen.add(id(val))
+        for node in _collect_triton_chain(val):
+            for cname in ("cache", "kernel_cache"):
+                c = getattr(node, cname, None)
+                if isinstance(c, dict) and c:
+                    pinned.append(dict(c))
+            dc = getattr(node, "device_caches", None)
+            if isinstance(dc, dict) and dc:
+                pinned.append(
+                    {
+                        k: (
+                            tuple(dict(x) if isinstance(x, dict) else x for x in v)
+                            if isinstance(v, tuple)
+                            else v
+                        )
+                        for k, v in dc.items()
+                    }
+                )
+    return pinned
+
+
 def _clear_all_sglang_triton_caches() -> int:
     """Clear compiled Triton specializations across all loaded ``sglang.*`` modules so
     unchanged caller kernels (e.g. ``mla_buffer.py`` calling ``paged_rows.py``) recompile

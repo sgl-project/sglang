@@ -27,6 +27,7 @@ from typing import Any, Iterator, Optional, Protocol
 
 import torch
 
+from sglang.srt.constants import GPU_MEMORY_TYPE_CUDA_GRAPH
 from sglang.srt.environ import envs
 from sglang.srt.runtime_context import get_resources, get_stream
 from sglang.srt.utils import is_cuda
@@ -148,6 +149,22 @@ def get_global_graph_memory_pool() -> Optional[Any]:
 
 def set_global_graph_memory_pool(val: Any) -> None:
     get_resources().graph_memory_pool = val
+
+
+def get_graph_memory_saver_tag() -> str:
+    slot = get_resources().graph_tms_slot
+    if slot is None:
+        return GPU_MEMORY_TYPE_CUDA_GRAPH
+    return f"cuda_graph_slot_{slot}"
+
+
+def estimate_graph_pool_bytes(pool_id: Any) -> int:
+    if pool_id is None:
+        return 0
+    return sum(
+        int(segment.get("total_size", 0))
+        for segment in torch.cuda.memory_snapshot(pool_id, include_traces=False)
+    )
 
 
 def get_or_create_global_graph_memory_pool(device_module: Any) -> Any:

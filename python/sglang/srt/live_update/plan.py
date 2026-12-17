@@ -24,6 +24,7 @@ from sglang.srt.live_update.differ import FileDiff, diff_source
 from sglang.srt.live_update.kernels import KernelAdapter
 from sglang.srt.live_update.recorder import ProcessRole, Stage, StageRecord
 from sglang.srt.live_update.source_tree import SourceTree, StaleTreeError, _PlanView
+from sglang.srt.live_update.state_guard import changed_capacity_writes
 
 
 class Level(str, enum.Enum):
@@ -82,6 +83,9 @@ class Plan(msgspec.Struct, frozen=True, kw_only=True):
     reenter_event_loop: bool = False
     refused: tuple[str, ...] = ()
     stale: tuple[str, ...] = ()
+    graph_stash_op: str = ""
+    # Internal REFRESH_BUDGET payload, populated only after all ranks verify.
+    group_free_bytes: Optional[int] = None
 
 
 # Subsystem ownership boundaries relative to python/sglang/
@@ -1744,6 +1748,14 @@ def plan(
                 refused_reasons.append(f"{p}: unscoped_import ({imp.bound_name})")
                 level = _max_level(level, Level.WARM_RESTART)
 
+        capacity_writes = changed_capacity_writes(p, ch.old or "", ch.new or "")
+        if capacity_writes:
+            level = _max_level(level, Level.WARM_RESTART)
+            refused_reasons.append(
+                f"{p}: changed persistent capacity setting(s) {', '.join(capacity_writes)}; "
+                "warm restart required"
+            )
+
         # Classify each changed & added swappable function via Observed ∪ Static Consumer Union
         added_by_qual = {a.qualname: a for a in fdiff.added}
         eval_quals = list(fdiff.changed) + [a.qualname for a in fdiff.added]
@@ -1851,6 +1863,8 @@ def plan(
 
             if touches_weight:
                 flvl = Level.WEIGHT
+            elif capacity_writes:
+                flvl = Level.WARM_RESTART
             elif has_fwd_obs:
                 flvl = Level.MODEL_FORWARD
                 invalidate_archive = True

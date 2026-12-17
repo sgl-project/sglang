@@ -1087,6 +1087,8 @@ class Envs:
     # Live code update (#55337)
     # ===================================================================
     SGLANG_LIVE_UPDATE_RECORD_DIR = EnvStr(None)
+    SGLANG_LIVE_UPDATE_MIN_FREE_MIB = EnvInt(0)
+    SGLANG_LIVE_UPDATE_CAPTURE_MIB = EnvInt(0)
     MOONCAKE_TE_META_DATA_SERVER = EnvStr("P2PHANDSHAKE")
     MOONCAKE_GLOBAL_SEGMENT_SIZE = EnvStr("4gb")
     MOONCAKE_PROTOCOL = EnvStr("rdma")

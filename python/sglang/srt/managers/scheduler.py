@@ -52,6 +52,7 @@ from sglang.srt.runtime_context import (
     get_model,
     get_observability,
     get_parallel,
+    get_resources,
     get_schedule,
     get_serving,
     get_spec,
@@ -1350,6 +1351,12 @@ class Scheduler(
             # before graph capture and KV sizing account for its memory.
             self.tp_worker.model_runner.token_to_kv_pool_allocator.prewarm_compaction()
 
+        if (
+            get_exec().features.enable_live_update
+            and get_exec().features.enable_memory_saver
+            and envs.SGLANG_MEMORY_SAVER_CUDA_GRAPH.get()
+        ):
+            get_resources().graph_tms_slot = 0
         self.init_all_attention_backends()
         self.init_all_cuda_graphs()
 
