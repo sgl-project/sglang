@@ -1,5 +1,6 @@
 import importlib.util
 import sys
+from collections import namedtuple
 from concurrent.futures import Future
 from types import ModuleType, SimpleNamespace
 from unittest import mock
@@ -46,7 +47,9 @@ def cache_class():
     # Exercise the real cache module without installing the optional MP service.
     metadata = ModuleType("lmcache.integration.sglang.lmcache_mp_metadata")
     metadata.LMCacheExternalFlow = mock.Mock()
-    metadata.LMCachePendingStore = mock.Mock()
+    metadata.LMCachePendingStore = namedtuple(
+        "LMCachePendingStore", "operation node_id lock_params"
+    )
     connector = ModuleType("lmcache.integration.sglang.unified_lmcache_mp_connector")
     connector.UnifiedLMCacheMPConnector = mock.Mock()
     with mock.patch.dict(
@@ -152,10 +155,11 @@ def test_mamba_publication_snapshots_component_cursors(cache_class, swa_enabled)
 )
 def test_deferred_pp_load_admission(cache_class, outcome):
     cache = cache_class.__new__(cache_class)
-    cache._defer_pp_load = True
+    cache._defer_pp = True
     cache._mamba_component = None
     cache._forward_stream = None
     cache._pending_stores = []
+    cache._store_votes = []
     cache.prefetch_loaded_tokens_by_reqid = {}
     cache.prefetch_loaded_storage_start_by_reqid = {}
     cache.token_to_kv_pool_allocator = mock.Mock()
@@ -236,6 +240,83 @@ def test_deferred_pp_load_admission(cache_class, outcome):
     if not outcome.startswith("cancel"):
         assert req.storage_hit_length == req.host_hit_length == 0
         assert cache.check_prefetch_progress(req.cache_request_handle)
+
+
+@pytest.mark.parametrize(
+    "common,missing",
+    [(11, None), (0, None), (11, "peer"), (11, "indices"), (11, "mamba")],
+)
+def test_pp_store_common_prefix(cache_class, common, missing):
+    cache = cache_class.__new__(cache_class)
+    cache._defer_pp = True
+
+    cache.tree_core = SimpleNamespace(is_eagle=False, page_size=1)
+    cache._external_flows = {}
+    cache._pending_stores = []
+    cache._store_votes = []
+    cache._pending_store_counts = {}
+    cache._session_finish_requested = set()
+    cache._mamba_component = object() if missing == "mamba" else None
+    cache.tree_core.get_component_device_value = lambda *_: None
+    cache.inc_lock_ref = lambda node: IncLockRefResult(node_id=node)
+    cache.dec_lock_ref = mock.Mock()
+    cache.path_device_indices = lambda node: torch.arange(
+        node - int(missing == "indices")
+    )
+    boundary, available = Future(), Future()
+    connector = cache.lmcache_connector = mock.Mock(chunk_size=8)
+    connector.defer_pp_min.side_effect = [boundary, available]
+    connector.get_store_start.return_value = 0
+    connector.ready_prefix_count.return_value = 0
+    connector.device_indices_by_group.side_effect = lambda ids, **kwargs: ids
+    connector.submit_store.return_value = SimpleNamespace(request_id="r")
+    req = SimpleNamespace(
+        rid="r",
+        cache_salt="salt",
+        extra_key=None,
+        _user_cache_salt="salt",
+        media_prefix_identity=None,
+    )
+    with mock.patch.object(
+        UnifiedRadixCache,
+        "match_prefix",
+        side_effect=lambda params: MatchResult(len(params.key), len(params.key), 0, 0),
+    ):
+        cache._submit_store(req, list(range(16)))
+        cache._request_session_finish(req.rid)
+        connector.defer_pp_min.assert_called_once_with(16)
+        connector.submit_store.assert_not_called()
+        connector.finish_request.assert_not_called()
+        assert cache.has_pending_cache_operations()
+        boundary.set_result(common)
+        cache.check_hicache_events()
+        if common:
+            connector.submit_store.assert_not_called()
+            connector.finish_request.assert_not_called()
+            connector.defer_pp_min.assert_called_with(
+                int(missing not in ("indices", "mamba"))
+            )
+            available.set_result(int(missing is None))
+            cache.check_hicache_events()
+
+    if common and missing is None:
+        connector.build_cache_salt.assert_called_once_with("salt", None)
+        connector.submit_store.assert_called_once()
+        _, tokens, indices = connector.submit_store.call_args.args
+        assert list(tokens) == indices.tolist() == list(range(8))
+        assert cache._pending_stores[0].node_id == 8
+        connector.finish_request.assert_not_called()
+        connector.ready_prefix_count.side_effect = len
+        cache.check_hicache_events()
+        connector.complete_store.assert_called_once()
+    else:
+        connector.submit_store.assert_not_called()
+    assert not cache.has_pending_cache_operations()
+    assert not cache._pending_store_counts
+    connector.finish_request.assert_called_once_with("r")
+    assert [call.args[0] for call in cache.dec_lock_ref.call_args_list] == (
+        [16, 8] if common else [16]
+    )
 
 
 if __name__ == "__main__":

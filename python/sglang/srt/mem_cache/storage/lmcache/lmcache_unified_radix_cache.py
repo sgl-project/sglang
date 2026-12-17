@@ -9,7 +9,8 @@ import atexit
 import dataclasses
 import logging
 from array import array
-from typing import TYPE_CHECKING, Any, Optional
+from concurrent.futures import Future
+from typing import TYPE_CHECKING, Any, NamedTuple, Optional
 
 import msgspec
 import torch
@@ -24,6 +25,7 @@ from lmcache.integration.sglang.unified_lmcache_mp_connector import (
 from sglang.srt.disaggregation.kv_events import _unescape_causal_extra_key
 from sglang.srt.mem_cache.base_prefix_cache import (
     CacheRequestHandle,
+    DecLockRefParams,
     EvictParams,
     InitLoadBackParams,
     InsertParams,
@@ -46,6 +48,18 @@ if TYPE_CHECKING:
     from sglang.srt.mem_cache.cache_init_params import CacheInitParams
 
 logger = logging.getLogger(__name__)
+
+
+class _StoreVote(NamedTuple):
+    """Pin the local source through prefix agreement, then source validation."""
+
+    rid: str
+    key: RadixKey
+    node_id: NodeId
+    lock_params: DecLockRefParams
+    decision: Future[int]
+    indices: Optional[torch.Tensor] = None
+    mamba_value: Optional[torch.Tensor] = None
 
 
 class LMCacheUnifiedRadixCache(UnifiedRadixCache):
@@ -84,11 +98,12 @@ class LMCacheUnifiedRadixCache(UnifiedRadixCache):
             sliding_window_size=self.sliding_window_size,
         )
         enable_pp = getattr(self.lmcache_connector, "enable_pp_progress", None)
-        self._defer_pp_load = params.pp_size > 1 and enable_pp is not None
-        if self._defer_pp_load:
+        self._defer_pp = params.pp_size > 1 and enable_pp is not None
+        if self._defer_pp:
             enable_pp(self.pp_sync_window)
         self._external_flows: dict[str, LMCacheExternalFlow] = {}
         self._forward_stream = forward_stream
+        self._store_votes: list[_StoreVote] = []
         self._pending_stores: list[LMCachePendingStore] = []
         self._pending_store_counts: dict[str, int] = {}
         self._session_finish_requested: set[str] = set()
@@ -119,7 +134,7 @@ class LMCacheUnifiedRadixCache(UnifiedRadixCache):
         flow = self._external_flows.get(req.rid) if req is not None else None
         if (
             flow is not None
-            and self._defer_pp_load
+            and self._defer_pp
             and flow.load_req is not None
             and not flow.load_completed
         ):
@@ -254,7 +269,7 @@ class LMCacheUnifiedRadixCache(UnifiedRadixCache):
             if total_hit is None:
                 return False
             total_hit = min(total_hit, len(flow.key))
-            if self._defer_pp_load:
+            if self._defer_pp:
                 if not total_hit:
                     self._external_flows.pop(req_id)
                     return True
@@ -299,9 +314,7 @@ class LMCacheUnifiedRadixCache(UnifiedRadixCache):
             self.prefetch_loaded_storage_start_by_reqid[handle] = local_hit_tokens
 
         return not (
-            self._defer_pp_load
-            and flow.load_req is not None
-            and not flow.load_completed
+            self._defer_pp and flow.load_req is not None and not flow.load_completed
         )
 
     def on_release(self, req: Req, *, checkpointed: bool) -> None:
@@ -357,14 +370,10 @@ class LMCacheUnifiedRadixCache(UnifiedRadixCache):
             finally:
                 # Always unlock the source node after store completion.
                 self.dec_lock_ref(pending.node_id, pending.lock_params)
-                remaining = self._pending_store_counts[rid] - 1
-                if remaining > 0:
-                    self._pending_store_counts[rid] = remaining
-                else:
-                    self._pending_store_counts.pop(rid)
-                self._finish_session_if_store_idle(rid)
+                self._store_done(rid)
 
-        if self._defer_pp_load:
+        if self._defer_pp:
+            self._advance_store_votes()
             for flow in list(self._external_flows.values()):
                 if (
                     flow.load_req is not None
@@ -402,7 +411,7 @@ class LMCacheUnifiedRadixCache(UnifiedRadixCache):
         self._release_flow_anchor(flow)
 
     def has_pending_cache_operations(self) -> bool:
-        return bool(self._external_flows or self._pending_stores)
+        return bool(self._external_flows or self._pending_stores or self._store_votes)
 
     def _abandon_attempt(self, handle: CacheRequestHandle) -> None:
         rid = handle.rid
@@ -453,10 +462,10 @@ class LMCacheUnifiedRadixCache(UnifiedRadixCache):
         if flow is None or flow.total_hit is None or flow.load is not None:
             return 0, params.best_match_node
 
-        if self._defer_pp_load and flow.pp_vote is not None:
+        if self._defer_pp and flow.pp_vote is not None:
             return None
         loaded_len = self._start_external_load(flow, req)
-        if self._defer_pp_load and flow.pp_vote is not None:
+        if self._defer_pp and flow.pp_vote is not None:
             return None
         if loaded_len is None:
             self._clear_load_hit(req)
@@ -480,11 +489,7 @@ class LMCacheUnifiedRadixCache(UnifiedRadixCache):
         connector = self.lmcache_connector
         if connector is not None:
             for flow in list(self._external_flows.values()):
-                if (
-                    self._defer_pp_load
-                    and flow.load is None
-                    and flow.load_req is not None
-                ):
+                if self._defer_pp and flow.load is None and flow.load_req is not None:
                     self._release_pending_allocation(flow)
                 if flow.load is not None:
                     try:
@@ -506,6 +511,9 @@ class LMCacheUnifiedRadixCache(UnifiedRadixCache):
                         )
                         flow.mamba_value = None
                     self._release_flow_anchor(flow)
+            for vote in self._store_votes:
+                self.dec_lock_ref(vote.node_id, vote.lock_params)
+            self._store_votes.clear()
             for pending in list(self._pending_stores):
                 try:
                     pending.operation.future.result(timeout=connector.operation_timeout)
@@ -668,7 +676,7 @@ class LMCacheUnifiedRadixCache(UnifiedRadixCache):
             # Keep the immutable checkpoint separate from mutable request state.
             mamba_value = self._allocate_external_mamba_slot()
             allocated_mamba_for_load = mamba_value is not None
-            if self._defer_pp_load:
+            if self._defer_pp:
                 # Admission retries bind the mutable request slot, not this pass.
                 request_mamba_value = mamba_value
             elif req.kv.mamba_pool_idx is None:
@@ -689,7 +697,7 @@ class LMCacheUnifiedRadixCache(UnifiedRadixCache):
             dtype=torch.int32,
             device="cpu",
         )
-        if self._defer_pp_load:
+        if self._defer_pp:
             flow.load_req = req
             flow.pending_indices = device_indices
             flow.mamba_value = mamba_value
@@ -805,7 +813,7 @@ class LMCacheUnifiedRadixCache(UnifiedRadixCache):
 
     def _finish_failed_load(self, flow: LMCacheExternalFlow) -> None:
         assert flow.load is not None
-        if self._defer_pp_load and not flow.cancelled and flow.load_req is not None:
+        if self._defer_pp and not flow.cancelled and flow.load_req is not None:
             self._clear_load_hit(flow.load_req)
         handle = (
             flow.load_req.cache_request_handle if flow.load_req is not None else None
@@ -882,7 +890,7 @@ class LMCacheUnifiedRadixCache(UnifiedRadixCache):
         if flow.load is None:
             if flow.total_hit is None:
                 return
-            if self._defer_pp_load and flow.load_req is not None:
+            if self._defer_pp and flow.load_req is not None:
                 self._release_pending_allocation(flow)
             self.lmcache_connector.free_lookup_locks(
                 rid,
@@ -1011,105 +1019,154 @@ class LMCacheUnifiedRadixCache(UnifiedRadixCache):
         if len(key) == 0:
             return
         matched = super().match_prefix(MatchPrefixParams(key=key))
-        # Store the currently resident SWA prefix; later callbacks may extend it.
-        resident_len = torch.tensor(
-            [min(matched.device_prefix_len, len(key))],
-            dtype=torch.int64,
-            device="cpu",
-        )
-        self.lmcache_connector.parallel_all_reduce(
-            resident_len, torch.distributed.ReduceOp.MIN
-        )
-        resident_len = (
-            int(resident_len.item())
-            // self.lmcache_connector.chunk_size
-            * self.lmcache_connector.chunk_size
-        )
-        store_start = self.lmcache_connector.get_store_start(req.rid, len(key))
-        if resident_len <= store_start:
-            logger.debug(
-                "LMCache store skipped for %s: no new resident chunk "
-                "after token %d (%d/%d tokens)",
-                req.rid,
-                store_start,
-                resident_len,
-                len(key),
+        connector = self.lmcache_connector
+        local_end = min(matched.device_prefix_len, len(key))
+        if self._defer_pp:
+            # Even a stage with no complete chunk must vote. Keep the source
+            # pinned across eviction and keep END_SESSION behind this decision.
+            node = matched.last_device_node
+            lock = self.inc_lock_ref(node).to_dec_params()
+            self._pending_store_counts[req.rid] = (
+                self._pending_store_counts.get(req.rid, 0) + 1
+            )
+            self._store_votes.append(
+                _StoreVote(req.rid, key, node, lock, connector.defer_pp_min(local_end))
             )
             return
-        if resident_len < len(key):
-            logger.debug(
-                "LMCache store for %s is limited to the common resident prefix: "
-                "%d/%d tokens",
-                req.rid,
-                resident_len,
-                len(key),
-            )
-            key = key[:resident_len]
-            # Re-match so the lock and Mamba state use the shortened boundary.
+
+        resident = torch.tensor([local_end], dtype=torch.int64, device="cpu")
+        connector.parallel_all_reduce(resident, torch.distributed.ReduceOp.MIN)
+        end = int(resident.item()) // connector.chunk_size * connector.chunk_size
+        start = connector.get_store_start(req.rid, len(key))
+        if end <= start:
+            return
+        if end < len(key):
+            key = key[:end]
             matched = super().match_prefix(MatchPrefixParams(key=key))
-        store_indices = self.path_device_indices(matched.last_device_node)[
-            store_start : len(key)
-        ]
-        if len(store_indices) != len(key) - store_start:
-            logger.debug(
-                "LMCache store skipped for %s: store indices length: %d, "
-                "store start: %d, key length: %d",
-                req.rid,
-                len(store_indices),
-                store_start,
-                len(key),
-            )
-            return
-        lock_params = self.inc_lock_ref(matched.last_device_node).to_dec_params()
-        mamba_value = (
-            self.tree_core.get_component_device_value(
-                matched.best_match_node, ComponentType.MAMBA
-            )
-            if self._mamba_component is not None
-            else None
-        )
-        mamba_is_resident = torch.tensor(
-            [int(self._mamba_component is None or mamba_value is not None)],
+        node = matched.last_device_node
+        indices = self.path_device_indices(node)[:end]
+        lock = self.inc_lock_ref(node).to_dec_params()
+        mamba = self._store_mamba(matched)
+        ready = torch.tensor(
+            [
+                int(
+                    len(indices) == end
+                    and (self._mamba_component is None or mamba is not None)
+                )
+            ],
             dtype=torch.int32,
             device="cpu",
         )
-        self.lmcache_connector.parallel_all_reduce(
-            mamba_is_resident, torch.distributed.ReduceOp.MIN
-        )
-        if not mamba_is_resident.item():
-            self.dec_lock_ref(matched.last_device_node, lock_params)
-            logger.debug(
-                "LMCache store skipped for %s: no Mamba checkpoint at token %d",
-                req.rid,
-                len(key),
-            )
+        connector.parallel_all_reduce(ready, torch.distributed.ReduceOp.MIN)
+        if not ready.item():
+            self.dec_lock_ref(node, lock)
             return
-        try:
-            operation = self.lmcache_connector.submit_store(
-                req.rid,
-                key.raw_token_ids()[: len(key)],
-                self.lmcache_connector.device_indices_by_group(
-                    store_indices,
-                    mamba_value=mamba_value,
-                ),
-                device_indices_start=store_start,
-                cache_salt=self.lmcache_connector.build_cache_salt(
-                    req.cache_salt, _unescape_causal_extra_key(req.extra_key)
-                ),
-            )
-        except Exception:
-            self.dec_lock_ref(matched.last_device_node, lock_params)
-            logger.exception("LMCache store submission failed for %s", req.rid)
-            return
-        if operation is None:
-            self.dec_lock_ref(matched.last_device_node, lock_params)
-            return
-        self._pending_stores.append(
-            LMCachePendingStore(operation, matched.last_device_node, lock_params)
-        )
         self._pending_store_counts[req.rid] = (
             self._pending_store_counts.get(req.rid, 0) + 1
         )
+        self._issue_store(req.rid, key, node, lock, indices, mamba)
+
+    def _store_mamba(self, matched: MatchResult) -> Optional[torch.Tensor]:
+        if self._mamba_component is None:
+            return None
+        return self.tree_core.get_component_device_value(
+            matched.best_match_node, ComponentType.MAMBA
+        )
+
+    def _advance_store_votes(self) -> None:
+        if not self._store_votes:
+            return
+        connector = self.lmcache_connector
+        votes, self._store_votes = self._store_votes, []
+        for vote in votes:
+            if not vote.decision.done():
+                self._store_votes.append(vote)
+                continue
+            result = vote.decision.result()
+            if vote.indices is not None:
+                if result:
+                    self._issue_store(
+                        vote.rid,
+                        vote.key,
+                        vote.node_id,
+                        vote.lock_params,
+                        vote.indices,
+                        vote.mamba_value,
+                    )
+                    continue
+            else:
+                end = result // connector.chunk_size * connector.chunk_size
+                if end > connector.get_store_start(vote.rid, len(vote.key)):
+                    # Re-match the agreed checkpoint while the original path
+                    # is still pinned. A shorter prefix can have different state.
+                    key = vote.key[:end]
+                    matched = super().match_prefix(MatchPrefixParams(key=key))
+                    node = matched.last_device_node
+                    lock = self.inc_lock_ref(node).to_dec_params()
+                    indices = self.path_device_indices(node)[:end]
+                    mamba = self._store_mamba(matched)
+                    valid = (
+                        matched.device_prefix_len >= end
+                        and len(indices) == end
+                        and (self._mamba_component is None or mamba is not None)
+                    )
+                    self._store_votes.append(
+                        _StoreVote(
+                            vote.rid,
+                            key,
+                            node,
+                            lock,
+                            connector.defer_pp_min(int(valid)),
+                            indices,
+                            mamba,
+                        )
+                    )
+                    self.dec_lock_ref(vote.node_id, vote.lock_params)
+                    continue
+            self.dec_lock_ref(vote.node_id, vote.lock_params)
+            self._store_done(vote.rid)
+
+    def _issue_store(
+        self,
+        rid: str,
+        key: RadixKey,
+        node: NodeId,
+        lock: DecLockRefParams,
+        indices: torch.Tensor,
+        mamba: Optional[torch.Tensor],
+    ) -> None:
+        connector = self.lmcache_connector
+        # Earlier checkpoints may have advanced or rolled back while voting.
+        start = connector.get_store_start(rid, len(key))
+        operation = None
+        if start < len(key):
+            try:
+                operation = connector.submit_store(
+                    rid,
+                    key.raw_token_ids()[: len(key)],
+                    connector.device_indices_by_group(
+                        indices[start:], mamba_value=mamba
+                    ),
+                    device_indices_start=start,
+                    cache_salt=connector.build_cache_salt(
+                        key.cache_salt, _unescape_causal_extra_key(key.extra_key)
+                    ),
+                )
+            except Exception:
+                logger.exception("LMCache store submission failed for %s", rid)
+                if self._defer_pp:
+                    operation = connector.failed_pp_store(rid, start, len(key))
+        if operation is None:
+            self.dec_lock_ref(node, lock)
+            self._store_done(rid)
+            return
+        self._pending_stores.append(LMCachePendingStore(operation, node, lock))
+
+    def _store_done(self, rid: str) -> None:
+        self._pending_store_counts[rid] -= 1
+        if not self._pending_store_counts[rid]:
+            del self._pending_store_counts[rid]
+            self._finish_session_if_store_idle(rid)
 
     def _request_session_finish(self, rid: str) -> None:
         """End the LMCache session after this request's stores have completed."""
