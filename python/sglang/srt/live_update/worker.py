@@ -527,6 +527,7 @@ class SchedulerAdapter:
             runner.eager_runner = None
         set_global_graph_memory_pool(None)
         set_graph_pool_id(None)
+        stages._clear_activation_rounding_tables()
         if evict_stash and self._stashed_graph is not None:
             self.evict_stashed_cuda_graphs()
         else:
