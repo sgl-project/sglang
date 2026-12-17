@@ -958,7 +958,7 @@ sgl-router \
     --port 6688
 ```
 
-### HiCache with Mooncake storage
+## HiCache with Mooncake storage
 
 This example configures HiCache with Mooncake storage as an L3 tier. Set `HICACHE_RATIO` for your workload, replace the IP placeholders and backend tag, and use a Mooncake-compatible SGLang/Ascend environment.
 
@@ -974,7 +974,7 @@ This example configures HiCache with Mooncake storage as an L3 tier. Set `HICACH
   --hicache-storage-prefetch-policy timeout
 ```
 
-### Engram host offload
+## Engram host offload
 
 Engram is a model component that retrieves embeddings for token sequences from hash tables.
 During inference, the model uses token-derived hash IDs to select rows from each Engram layer's
@@ -987,7 +987,7 @@ the rows needed for each lookup and perform the subsequent computation on the de
 reduces the HBM used by the tables and leaves more space for the KV cache. Host offload can
 be enabled independently of HiCache and Mooncake.
 
-#### Prerequisites
+### Prerequisites
 
 Before you start, install a version of `memfabric-hybrid` that supports `Offload.join` and
 `Offload.synchronize` with matching `acc_offload` kernels. On A3, also install an
@@ -999,18 +999,28 @@ for model loading. MXFP4 Engram tables do not support host offload.
 `memfabric-hybrid` version `1.5.0.dev20261113` was validated for Engram host offload.
 Ensure the installed build provides matching `acc_offload` kernels.
 
-#### Enable host offload
+### Enable host offload
 
-For a single-node deployment, make sure the default MemFabric store port (`8500`) is available.
-Add `--engram-config` to the unified launch script for your NPU as shown below. Keep the other
-hardware and serving arguments from that script.
+For a single-node A3 deployment, prepare the Ascend and MemFabric environment as in the
+unified A3 script above. Make sure the default MemFabric store port (`8500`) is available.
+Set `MODEL_PATH` to the local DeepSeek-V4.1-Flash checkpoint and launch with
 
 ```bash
-python3 -m sglang.launch_server \
-  --model-path "$MODEL_PATH" \
-  --engram-config '{"placement":"cpu"}'
+export MODEL_PATH=/path/to/DeepSeek-V4.1-Flash-1017-w4a8
+sglang serve --model-path "$MODEL_PATH" --device npu --tp-size 16 \
+  --engram-config '{"placement":"cpu","replication":"per_node"}'
 ```
 
+This example uses 16 local NPU workers. `replication="per_node"` keeps a full copy of the
+Engram tables on each node. To use the full hardware and serving settings from the unified
+A3 script above, first configure `NODE_IPS`, `NODE_RANK`, `HCCL_IF`, and
+`GLOO_SOCKET_IFNAME` in that script for your node. Then run
+
+```bash
+MODEL_PATH=/path/to/DeepSeek-V4.1-Flash-1017-w4a8 \
+  bash launch_dsv41_a3.sh \
+  --engram-config '{"placement":"cpu","replication":"per_node"}'
+```
 The `placement` value `cpu` selects host storage for the tables. After starting the server,
 check the startup logs for `[engram_offload]` messages containing `OFFLOAD mode engaged`
 and `pool chunk ready`. These messages indicate that the offload backend is active and
@@ -1018,7 +1028,7 @@ the corresponding pool chunk is ready.
 
 To store the tables in HBM again, remove the `--engram-config` line and restart the server.
 
-### Prefill context parallelism
+## Prefill context parallelism
 
 Prefill context parallelism (CP) distributes prompt tokens across NPU ranks to share the
 prefill workload. The `interleave` strategy assigns newly extended tokens by their flattened
@@ -1027,7 +1037,7 @@ index in the batch. With CP=2, rank 0 receives even indices and rank 1 receives 
 For DeepSeek-V4.1, SGLang automatically sets the attention CP size to
 `TP_SIZE / ATTN_DP_SIZE` when prefill CP is enabled.
 
-#### Usage
+### Usage
 
 Add these two options to the DeepSeek-V4.1 launch command to enable prefill CP with the
 `interleave` strategy:
@@ -1047,8 +1057,8 @@ Add `--enable-prefill-cp --cp-strategy interleave` and `--cuda-graph-backend-pre
 to the launch command. The breakable prefill graph is incompatible with CP on A5; decode graphs
 can remain enabled.
 
-For Mooncake PD disaggregation, apply the CP options and disable the prefill graph on the
-**Prefill** worker only. In the A5 example, use `--tp-size 8 --attn-dp-size 4` on Prefill and
+For Mooncake PD disaggregation, apply the CP options on the **Prefill** worker only.
+On A5, also disable the prefill graph on that worker. In the A5 example, use `--tp-size 8 --attn-dp-size 4` on Prefill and
 keep `--tp-size 8 --attn-dp-size 8` on **Decode** (CP=1). When using DSpark with PD, set
 `SGLANG_RAGGED_VERIFY_MODE=static` and keep `--dcp-size 1` on both workers.
 
