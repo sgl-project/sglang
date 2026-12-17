@@ -154,6 +154,33 @@ def test_no_extra_replica_tables(algorithm):
 
 
 @requires_evenmoe
+def test_tile_waterfill_keeps_dynamic_replica_locality(monkeypatch):
+    from evenmoe.adapters.sglang import to_placement_snapshot
+
+    # Rank 3 owns slot 9, the local replica of logical expert 1.
+    monkeypatch.setenv("EVENMOE_WATERFILL_TILE_ROWS", "64")
+    p2l = _trivial_p2l(8, 4)
+    with get_context().override_server_args(
+        ep_size=4,
+        nnodes=1,
+        moe_a2a_backend="deepep",
+        moe_load_balancer_algorithm="dynamic+waterfill",
+        ep_num_redundant_experts=4,
+    ):
+        metadata = ExpertLocationMetadata._init_raw(
+            ep_size=4,
+            physical_to_logical_map=p2l,
+            logical_to_all_physical_map=_compute_logical_to_all_physical_map(
+                p2l, 8, 4, 3
+            ),
+            moe_ep_rank=3,
+        )
+    snapshot = to_placement_snapshot(metadata, 0)
+    assert snapshot.logical_to_physical_count[1].item() == 1
+    assert snapshot.logical_to_physical_candidates[1, 0].item() == 9
+
+
+@requires_evenmoe
 @pytest.mark.parametrize("algorithm", ["dynamic", "dynamic_random"])
 def test_dynamic_routing_uses_live_slots_after_failure_and_shrink(algorithm):
     from evenmoe.adapters.sglang import to_placement_snapshot

@@ -366,12 +366,13 @@ class ExpertLocationMetadata:
         )
 
         pipeline = get_configured_moe_load_balancer_pipeline()
-        # Stateless routers use the live maps that exclude inactive EP slots
-        # and update in place on resize. Coupled plans supply their own tables.
+        # Only stateful physical routers need the complete replica tables.
+        # Shared routing can require a placement callback (e.g. Tile Waterfill
+        # sets up P2P) without changing the physical router's local candidates.
         if (
             pipeline is not None
-            and pipeline.capabilities.requires_placement_state
             and not uses_coupled_placement(pipeline)
+            and _needs_replica_tables(pipeline)
         ):
             mlb_routing_metadata = _with_replica_tables(
                 mlb_routing_metadata,
@@ -763,6 +764,16 @@ def compute_replica_tables(
     candidates = order.gather(1, index.flatten(1)).view(index.shape)
     candidates = torch.where(slot < count.unsqueeze(-1), candidates, -1)
     return candidates, count
+
+
+def _needs_replica_tables(pipeline) -> bool:
+    from evenmoe import RoutingPhase
+
+    return any(
+        step.spec.phase is RoutingPhase.PHYSICAL_ROUTING
+        and step.spec.requires_placement_state
+        for step in pipeline.steps
+    )
 
 
 def _with_replica_tables(
