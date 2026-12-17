@@ -135,24 +135,23 @@ def try_write_dcp_verify_page_tables(
     if dcp_size <= 1 or (page_size, query_len) != (128, 4):
         return False
     op = getattr(torch.ops.npu, "sgl_dcp_verify_page_tables", None)
+    if op is None or local is None or slots.device.type != "npu":
+        return False
+    if not (
+        slots.device == requests.device == ordinary.device == local.device
+        and slots.dtype == ordinary.dtype == local.dtype == torch.int32
+        and requests.dtype in (torch.int32, torch.int64)
+        and all(t.is_contiguous() for t in (slots, requests, ordinary, local))
+    ):
+        return False
+
+    max_pages = (slots.size(1) + page_size - 1) // page_size
+    local_pages = (active_pages + dcp_size - 1) // dcp_size
     if (
-        op is None
-        or local is None
-        or slots.device.type != "npu"
-        or slots.device != requests.device
-        or slots.device != ordinary.device
-        or slots.device != local.device
-        or slots.dtype != torch.int32
-        or ordinary.dtype != torch.int32
-        or local.dtype != torch.int32
-        or requests.dtype not in (torch.int32, torch.int64)
-        or not all(t.is_contiguous() for t in (slots, requests, ordinary, local))
-        or ordinary.size(0) != requests.numel()
+        ordinary.size(0) != requests.numel()
         or local.size(0) != requests.numel() * query_len
-        or not 0
-        <= active_pages
-        <= min(ordinary.size(1), (slots.size(1) + page_size - 1) // page_size)
-        or (active_pages + dcp_size - 1) // dcp_size > local.size(1)
+        or not 0 <= active_pages <= min(ordinary.size(1), max_pages)
+        or local_pages > local.size(1)
     ):
         return False
     op(slots, requests, ordinary, local, active_pages, query_len, page_size, dcp_size)

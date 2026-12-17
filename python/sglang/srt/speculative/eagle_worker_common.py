@@ -711,7 +711,8 @@ def run_eagle_verify(
             target_worker,
         )
         runner = target_worker.model_runner
-        reuse_verify_inputs = (
+        graph_runner = None
+        if (
             _is_npu
             and plan_stream is not None
             and can_run_cuda_graph
@@ -720,8 +721,8 @@ def run_eagle_verify(
             and getattr(runner.attn_backend, "dsa_dcp_target", False)
             and not runner.model_config.model_is_mrope
             and not batch.has_grammar
-        )
-        if reuse_verify_inputs:
+        ):
+            graph_runner = runner.decode_cuda_graph_runner
             prefilled_inputs = (
                 verify_forward_batch.input_ids,
                 verify_forward_batch.positions,
@@ -774,8 +775,7 @@ def run_eagle_verify(
     # eagle_prepare_for_verify marked the batch in exactly that case; the
     # non-cuda-graph path stays unmarked and gets forward_extend's init
     # (post-pad).
-    graph_runner = runner.decode_cuda_graph_runner
-    if reuse_verify_inputs:
+    if graph_runner is not None:
         # The main stream has waited for the plan stream above. The runner
         # re-copies either input if its source tensor changed since staging.
         graph_runner._prefilled_inputs = prefilled_inputs
@@ -787,7 +787,7 @@ def run_eagle_verify(
             pp_proxy_tensors=pp_proxy_tensors,
         )
     finally:
-        if reuse_verify_inputs:
+        if graph_runner is not None:
             graph_runner._prefilled_inputs = None
     logits_output = forward_batch_output.logits_output
 

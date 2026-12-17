@@ -12,11 +12,10 @@ from sglang.srt.layers.dcp.comm import (
     cp_lse_ag_out_rs_mla_npu,
     dcp_a2a_lse_reduce,
 )
+from sglang.srt.layers.dcp.layout import remap_dcp_sparse_indices
 from sglang.srt.runtime_context import get_parallel, get_server_args
 
 _aiv_context = None
-_aiv_gather_q = None
-_aiv_output_reduce = None
 
 
 @lru_cache(maxsize=1)
@@ -27,38 +26,28 @@ def _same_host(cpu_group):
 
 
 def initialize_dcp_aiv(max_query_rows, local_heads):
-    """Initialize stable HCCL windows outside graph capture."""
-    global _aiv_context, _aiv_gather_q, _aiv_output_reduce
-    if not (
-        envs.SGLANG_NPU_DSA_DCP_AIV_Q.get() or envs.SGLANG_NPU_DSA_DCP_AIV_OUTPUT.get()
-    ):
-        return None
+    """Allocate one private window before capture, shared by Q and output."""
+    global _aiv_context
+    if _aiv_context is not None:
+        return _aiv_context
     group = get_parallel().dcp_group
-    if group.world_size < 2:
+    if group.world_size < 2 or not _same_host(group.cpu_group):
         return None
-    if _aiv_context is None:
-        from sgl_kernel_npu.operators.attention import (
-            DcpAivContext,
-            dcp_aiv_gather_q,
-            dcp_aiv_output_reduce,
-        )
 
-        if not _same_host(group.cpu_group):
-            return None
-        cfg = get_server_args()
-        width = cfg.speculative_num_draft_tokens or 1
-        graph_bs = max(cfg.cuda_graph_bs_decode or [1])
-        requests = (
-            (cfg.max_running_requests + cfg.attn_dp_size - 1) // cfg.attn_dp_size
-            if cfg.max_running_requests is not None
-            else graph_bs
+    from sgl_kernel_npu.operators.attention import DcpAivContext
+
+    cfg = get_server_args()
+    width = cfg.speculative_num_draft_tokens or 1
+    batch = max(cfg.cuda_graph_bs_decode or [1])
+    if cfg.max_running_requests is not None:
+        batch = max(
+            batch, (cfg.max_running_requests + cfg.attn_dp_size - 1) // cfg.attn_dp_size
         )
-        capacity = max(max_query_rows, graph_bs * width, requests * width)
-        _aiv_context = DcpAivContext(
-            group.device_group, capacity=capacity, heads_per_rank=local_heads
-        ).initialize()
-        _aiv_gather_q = dcp_aiv_gather_q
-        _aiv_output_reduce = dcp_aiv_output_reduce
+    _aiv_context = DcpAivContext(
+        group.device_group,
+        capacity=max(max_query_rows, batch * width),
+        heads_per_rank=local_heads,
+    ).initialize()
     return _aiv_context
 
 
@@ -78,12 +67,33 @@ def can_use_dcp_aiv_q(q_nope, q_rope, *, is_target_verify):
     )
 
 
-def gather_mla_dsa_q_npu(q_nope, q_rope, *, fuse_layout, is_target_verify):
-    if can_use_dcp_aiv_q(q_nope, q_rope, is_target_verify=is_target_verify):
+def gather_mla_dsa_q_npu(q_nope, q_rope, *, fuse_layout, use_aiv):
+    if use_aiv:
         context = initialize_dcp_aiv(q_nope.shape[0], q_nope.shape[1])
         if context is not None:
-            return _aiv_gather_q(q_nope, q_rope, context)
+            from sgl_kernel_npu.operators.attention import dcp_aiv_gather_q
+
+            return dcp_aiv_gather_q(q_nope, q_rope, context)
     return all_gather_q_for_mla_decode(q_nope, q_rope, fuse_layout=fuse_layout)
+
+
+def remap_dcp_sparse_indices_npu(
+    topk_indices: torch.Tensor, dcp_size: int, dcp_rank: int, *, fused: bool
+) -> torch.Tensor:
+    op = getattr(torch.ops.npu, "sgl_dcp_sparse_index_remap", None) if fused else None
+    if (
+        op is not None
+        and topk_indices.device.type == "npu"
+        and topk_indices.dtype == torch.int32
+        and topk_indices.ndim == 2
+        and topk_indices.shape[1] == 2048
+        and topk_indices.is_contiguous()
+        and dcp_size > 1
+        and 0 <= dcp_rank < dcp_size
+    ):
+        # The operator takes the ownership granularity, not the KV page size.
+        return op(topk_indices, dcp_size, dcp_rank, 1)
+    return remap_dcp_sparse_indices(topk_indices, dcp_size, dcp_rank)
 
 
 def _dcp_stats_to_lse(softmax_max, softmax_sum):
@@ -92,18 +102,57 @@ def _dcp_stats_to_lse(softmax_max, softmax_sum):
 
 
 def _merge_padded_dcp_output(output, lse, group):
-    # SFA statistics cover real rows, while DP may pad the outer output tensor.
-    padded_rows, real_rows = output.shape[0], lse.shape[0]
-    if not real_rows:
-        return output.new_zeros(
-            (padded_rows, output.shape[1] // group.world_size, output.shape[2])
-        )
-    merged = cp_lse_ag_out_rs_mla_npu(output[:real_rows], lse, group)
-    if real_rows != padded_rows:
-        padded = merged.new_zeros((padded_rows, *merged.shape[1:]))
-        padded[:real_rows].copy_(merged)
-        return padded
-    return merged
+    # SFA statistics exclude DP padding. Only real rows participate in the merge.
+    rows, heads, width = output.shape
+    valid = lse.shape[0]
+    if not valid:
+        return output.new_zeros((rows, heads // group.world_size, width))
+    merged = cp_lse_ag_out_rs_mla_npu(output[:valid], lse, group)
+    if valid == rows:
+        return merged
+    padded = merged.new_zeros((rows, *merged.shape[1:]))
+    padded[:valid].copy_(merged)
+    return padded
+
+
+def _merge_dsa_output(output, stats, group, mode, local_heads):
+    maxima, sums = stats
+    rows, heads, width = output.shape
+    use_aiv = (
+        mode.is_target_verify()
+        and envs.SGLANG_NPU_DSA_DCP_AIV_OUTPUT.get()
+        and group.world_size > 1
+        and heads == local_heads * group.world_size
+    )
+    if not (
+        (use_aiv or envs.SGLANG_NPU_DSA_DCP_FUSED_A2A.get())
+        and (mode.is_decode() or mode.is_target_verify())
+        and output.dtype == torch.bfloat16
+        and output.is_contiguous()
+        and width == 512
+        and maxima.dtype == sums.dtype == torch.float32
+        and rows > 0
+        and maxima.shape[1] == sums.shape[1] == rows
+    ):
+        return _merge_padded_dcp_output(output, _dcp_stats_to_lse(*stats), group)
+
+    # Both fused paths consume the two FP32 statistics in query-major order.
+    maxima = maxima.permute(1, 0, 2).reshape(rows, heads)
+    sums = sums.permute(1, 0, 2).reshape(rows, heads)
+    if use_aiv and maxima.is_contiguous() and sums.is_contiguous():
+        context = initialize_dcp_aiv(rows, local_heads)
+        if context is not None:
+            from sgl_kernel_npu.operators.attention import dcp_aiv_output_reduce
+
+            return dcp_aiv_output_reduce(output, maxima, sums, context)
+    return dcp_a2a_lse_reduce(
+        output,
+        maxima,
+        group,
+        is_lse_base_on_e=True,
+        comm_backend="a2a",
+        softmax_sum=sums,
+    )
 
 
 def get_mla_dcp_backend(backend):
@@ -121,10 +170,7 @@ def forward_mla_attention_npu(
     k_pe,
     **attn_kwargs,
 ):
-    """Run local attention, merge DCP partials, and restore this TP rank's heads.
-
-    DSA folds its softmax-stat conversion into the compact Triton A2A pack.
-    """
+    """Run local attention and restore the heads owned by this TP rank."""
     use_dcp = backend.uses_dcp_partial_attention(forward_batch)
     attn = module.attn_mqa_for_dcp_decode if use_dcp else module.attn_mqa
     if use_dcp:
@@ -139,59 +185,21 @@ def forward_mla_attention_npu(
         **attn_kwargs,
     )
     if use_dcp:
-        attn_output, attn_stats = attn_output
+        attn_output, stats = attn_output
         attn_output = attn_output.view(
-            -1,
-            module.num_local_heads * backend.dcp_size,
-            module.kv_lora_rank,
+            -1, module.num_local_heads * backend.dcp_size, module.kv_lora_rank
         )
         group = get_parallel().dcp_group
         if backend.use_dsa:
-            softmax_max, softmax_sum = attn_stats
-            mode = forward_batch.forward_mode
-            use_aiv_output = (
-                envs.SGLANG_NPU_DSA_DCP_AIV_OUTPUT.get()
-                and mode.is_target_verify()
-                and group.world_size > 1
-                and attn_output.shape[1:]
-                == (module.num_local_heads * group.world_size, 512)
+            attn_output = _merge_dsa_output(
+                attn_output,
+                stats,
+                group,
+                forward_batch.forward_mode,
+                module.num_local_heads,
             )
-            fuse_stats = (
-                (envs.SGLANG_NPU_DSA_DCP_FUSED_A2A.get() or use_aiv_output)
-                and (mode.is_decode() or mode.is_target_verify())
-                and attn_output.dtype == torch.bfloat16
-                and attn_output.is_contiguous()
-                and attn_output.shape[-1] == 512
-                and softmax_max.dtype == softmax_sum.dtype == torch.float32
-                and softmax_max.shape[1] == softmax_sum.shape[1] == attn_output.shape[0]
-                and attn_output.shape[0] > 0
-            )
-            if not fuse_stats:
-                lse = _dcp_stats_to_lse(softmax_max, softmax_sum)
-                attn_output = _merge_padded_dcp_output(attn_output, lse, group)
-                return attn_output.view(-1, module.num_local_heads, module.kv_lora_rank)
-            lse_or_max = softmax_max.permute(1, 0, 2).reshape(attn_output.shape[:2])
-            softmax_sum = softmax_sum.permute(1, 0, 2).reshape(attn_output.shape[:2])
-            if (
-                use_aiv_output
-                and lse_or_max.is_contiguous()
-                and softmax_sum.is_contiguous()
-            ):
-                context = initialize_dcp_aiv(
-                    attn_output.shape[0], module.num_local_heads
-                )
-                if context is not None:
-                    return _aiv_output_reduce(
-                        attn_output, lse_or_max, softmax_sum, context
-                    )
         else:
-            lse_or_max, softmax_sum = attn_stats, None
-        attn_output = dcp_a2a_lse_reduce(
-            attn_output,
-            lse_or_max,
-            group,
-            is_lse_base_on_e=True,
-            comm_backend="a2a",
-            softmax_sum=softmax_sum,
-        )
+            attn_output = dcp_a2a_lse_reduce(
+                attn_output, stats, group, is_lse_base_on_e=True, comm_backend="a2a"
+            )
     return attn_output.view(-1, module.num_local_heads, module.kv_lora_rank)

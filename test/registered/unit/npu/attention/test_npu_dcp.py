@@ -39,9 +39,6 @@ try:
         forward_dcp_sparse_attention,
         pinned_dcp_verify_lens,
     )
-    from sglang.srt.hardware_backend.npu.attention.dsa_dcp_remap import (
-        remap_dcp_sparse_indices_npu,
-    )
     from sglang.srt.hardware_backend.npu.memory_pool_npu import NPUMLATokenToKVPool
     from sglang.srt.layers.dcp.comm import cp_lse_ag_out_rs_mla_npu
     from sglang.srt.layers.dcp.layout import (
@@ -167,7 +164,7 @@ class TestNpuDcpSparseIndexRemap(CustomTestCase):
 
     def test_npu_remap_uses_token_ownership_across_page_boundaries(self):
         topk = torch.tensor([[513, 128, 1, -1, 129, 513, 511]], dtype=torch.int32)
-        got = remap_dcp_sparse_indices_npu(topk, 4, 1)
+        got = npu_dcp.remap_dcp_sparse_indices_npu(topk, 4, 1, fused=True)
         self.assertEqual(got.tolist(), [[128, 0, 32, 128, -1, -1, -1]])
 
         # The fused path must use the same ownership as the fallback.
@@ -179,7 +176,9 @@ class TestNpuDcpSparseIndexRemap(CustomTestCase):
         ) as op:
             for peers in (3, 4, 8, 16):
                 op.reset_mock()
-                remap_dcp_sparse_indices_npu(indices, peers, peers - 1)
+                npu_dcp.remap_dcp_sparse_indices_npu(
+                    indices, peers, peers - 1, fused=True
+                )
                 op.assert_called_once_with(indices, peers, peers - 1, 1)
 
     def test_rank_zero_compacts_valid_entries_stably(self):
@@ -552,7 +551,7 @@ class TestNpuDcpBufferAndLseHelpers(CustomTestCase):
         self.assertEqual(got.dtype, out.dtype)
 
 
-class TestNpuDcpAivRouting(unittest.TestCase):
+class TestNpuDcpHcclOptions(unittest.TestCase):
     def test_dcp_hccl_options_write_back_the_complete_config(self):
         from sglang.srt.distributed import parallel_state
 
@@ -568,21 +567,14 @@ class TestNpuDcpAivRouting(unittest.TestCase):
             def hccl_config(self, value):
                 self._config = dict(value)
 
-        fake_npu = SimpleNamespace(
-            _C=SimpleNamespace(
-                _distributed_c10d=SimpleNamespace(
-                    ProcessGroupHCCL=SimpleNamespace(Options=CopyingOptions)
-                )
-            )
+        fake_npu = MagicMock()
+        fake_npu._C._distributed_c10d.ProcessGroupHCCL.Options.side_effect = (
+            CopyingOptions
         )
         with (
             patch.dict(sys.modules, {"torch_npu": fake_npu}),
             patch.object(parallel_state, "_is_npu", True),
-            patch.object(
-                parallel_state.envs.SGLANG_NPU_DSA_DCP_HCCL_AIV,
-                "get",
-                return_value=True,
-            ),
+            parallel_state.envs.SGLANG_NPU_DSA_DCP_HCCL_AIV.override(True),
             patch.dict("os.environ", {"DEEPEP_HCCL_BUFFSIZE": "720"}),
         ):
             options = parallel_state.get_torch_distributed_pg_options("dcp")
@@ -596,183 +588,142 @@ class TestNpuDcpAivRouting(unittest.TestCase):
                 {"hccl_buffer_size": 720},
             )
 
+
+class TestNpuDcpAivRouting(unittest.TestCase):
+    SHARDS = ((2, 16), (3, 5), (4, 16), (8, 8), (16, 4))
+
+    def setUp(self):
+        self.ops = MagicMock()
+        self.enterContext(
+            patch.dict(sys.modules, {"sgl_kernel_npu.operators.attention": self.ops})
+        )
+        parallel = self.enterContext(patch.object(npu_dcp, "get_parallel"))
+        self.group = parallel.return_value.dcp_group
+        self.init = self.enterContext(patch.object(npu_dcp, "initialize_dcp_aiv"))
+        self.gather = self.enterContext(
+            patch.object(npu_dcp, "all_gather_q_for_mla_decode")
+        )
+
+    def _check_q(self, peers, heads, rows, enabled, verify):
+        self.group.world_size = peers
+        q, rope = torch.zeros(rows, heads, 576, dtype=torch.bfloat16).split(
+            (512, 64), -1
+        )
+        native = self.ops.dcp_aiv_gather_q
+        for fn in (native, self.gather, self.init):
+            fn.reset_mock()
+        with npu_dcp.envs.SGLANG_NPU_DSA_DCP_AIV_Q.override(enabled):
+            use_aiv = npu_dcp.can_use_dcp_aiv_q(q, rope, is_target_verify=verify)
+            got = npu_dcp.gather_mla_dsa_q_npu(
+                q, rope, fuse_layout=True, use_aiv=use_aiv
+            )
+        self.assertEqual(self.init.call_count, int(enabled and verify))
+        if enabled and verify and self.init.return_value is not None:
+            self.init.assert_called_once_with(rows, heads)
+            native.assert_called_once_with(q, rope, self.init.return_value)
+            self.gather.assert_not_called()
+            self.assertIs(got, native.return_value)
+        else:
+            self.gather.assert_called_once_with(q, rope, fuse_layout=True)
+            native.assert_not_called()
+            self.assertIs(got, self.gather.return_value)
+
     def test_q_dynamic_shapes_use_native_and_legacy_routes(self):
-        for peers, local_heads in ((2, 16), (3, 5), (4, 16), (8, 8), (16, 4)):
+        for peers, heads in self.SHARDS:
             for rows in (0, 1, 3, 4, 16, 33, 129):
-                combined = torch.zeros(rows, local_heads, 576, dtype=torch.bfloat16)
-                q, rope = combined[..., :512], combined[..., 512:]
                 for enabled, verify in ((True, True), (True, False), (False, True)):
                     with self.subTest(
                         peers=peers, rows=rows, enabled=enabled, verify=verify
                     ):
-                        context = object()
-                        expected = object()
-                        with (
-                            patch.object(
-                                npu_dcp,
-                                "get_parallel",
-                                return_value=SimpleNamespace(
-                                    dcp_group=SimpleNamespace(world_size=peers)
-                                ),
-                            ),
-                            patch.object(
-                                npu_dcp.envs.SGLANG_NPU_DSA_DCP_AIV_Q,
-                                "get",
-                                return_value=enabled,
-                            ),
-                            patch.object(
-                                npu_dcp, "initialize_dcp_aiv", return_value=context
-                            ) as initialize,
-                            patch.object(
-                                npu_dcp, "_aiv_gather_q", return_value=expected
-                            ) as native,
-                            patch.object(
-                                npu_dcp,
-                                "all_gather_q_for_mla_decode",
-                                return_value=expected,
-                            ) as legacy,
-                        ):
-                            got = npu_dcp.gather_mla_dsa_q_npu(
-                                q, rope, fuse_layout=True, is_target_verify=verify
-                            )
-                            self.assertIs(got, expected)
-                            if enabled and verify:
-                                initialize.assert_called_once_with(rows, local_heads)
-                                native.assert_called_once_with(q, rope, context)
-                                legacy.assert_not_called()
-                            else:
-                                initialize.assert_not_called()
-                                native.assert_not_called()
-                                legacy.assert_called_once_with(
-                                    q, rope, fuse_layout=True
-                                )
+                        self._check_q(peers, heads, rows, enabled, verify)
 
     def test_q_without_local_windows_uses_collective(self):
-        q = torch.zeros(4, 8, 512, dtype=torch.bfloat16)
-        rope = torch.zeros(4, 8, 64, dtype=torch.bfloat16)
+        self.init.return_value = None
+        self._check_q(8, 8, 4, enabled=True, verify=True)
+
+    def _check_output(
+        self, peers, local_heads, valid, padded, *, aiv=False, fused=False, verify=True
+    ):
+        heads = local_heads * peers
+        self.group.world_size = peers
+        self.init.reset_mock()
+        output = torch.ones(padded, heads, 512, dtype=torch.bfloat16)
+        # SFA returns [H,N,1] stats over query-major storage.
+        maxima = torch.zeros(valid, heads).t().unsqueeze(-1)
+        sums = torch.full_like(maxima, 2.0)
+        module = SimpleNamespace(
+            attn_mqa_for_dcp_decode=lambda *args, **kwargs: (output, (maxima, sums)),
+            num_local_heads=local_heads,
+            kv_lora_rank=512,
+        )
+        backend = SimpleNamespace(
+            uses_dcp_partial_attention=lambda _: True, use_dsa=True, dcp_size=peers
+        )
+        mode = SimpleNamespace(is_target_verify=lambda: verify, is_decode=lambda: False)
+        batch = SimpleNamespace(forward_mode=mode)
+
+        def shard(out, *args, **kwargs):
+            return out[:, :local_heads].contiguous()
+
+        native = self.ops.dcp_aiv_output_reduce
+        native.reset_mock()
+        native.side_effect = shard
         with (
-            patch.object(npu_dcp, "can_use_dcp_aiv_q", return_value=True),
-            patch.object(npu_dcp, "initialize_dcp_aiv", return_value=None),
-            patch.object(npu_dcp, "all_gather_q_for_mla_decode") as gather,
+            npu_dcp.envs.SGLANG_NPU_DSA_DCP_AIV_OUTPUT.override(aiv),
+            npu_dcp.envs.SGLANG_NPU_DSA_DCP_FUSED_A2A.override(fused),
+            patch.object(
+                npu_dcp, "cp_lse_ag_out_rs_mla_npu", side_effect=shard
+            ) as hccl,
+            patch.object(npu_dcp, "dcp_a2a_lse_reduce", side_effect=shard) as a2a,
         ):
-            npu_dcp.gather_mla_dsa_q_npu(
-                q, rope, fuse_layout=True, is_target_verify=True
+            got = npu_dcp.forward_mla_attention_npu(
+                module, backend, batch, None, None, None, None
             )
-            gather.assert_called_once_with(q, rope, fuse_layout=True)
+        self.assertEqual(got.shape, (padded, local_heads, 512))
+        self.assertTrue(torch.all(got[:valid] == 1))
+        self.assertTrue(torch.all(got[valid:] == 0))
+
+        fast = verify and valid == padded and valid > 0
+        use_aiv = fast and aiv and self.init.return_value is not None
+        use_a2a = fast and (aiv or fused) and not use_aiv
+        self.assertEqual(self.init.call_count, int(fast and aiv))
+        self.assertEqual(native.call_count, int(use_aiv))
+        self.assertEqual(a2a.call_count, int(use_a2a))
+        self.assertEqual(hccl.call_count, int(valid > 0 and not (use_aiv or use_a2a)))
+        if use_aiv or use_a2a:
+            args, kwargs = (native if use_aiv else a2a).call_args
+            if use_aiv:
+                self.init.assert_called_once_with(valid, local_heads)
+                self.assertIs(args[3], self.init.return_value)
+            torch.testing.assert_close(args[1], torch.zeros(valid, heads))
+            torch.testing.assert_close(
+                args[2] if use_aiv else kwargs["softmax_sum"],
+                torch.full((valid, heads), 2.0),
+            )
+        elif valid:
+            self.assertEqual(hccl.call_args.args[0].shape[0], valid)
+            torch.testing.assert_close(
+                hccl.call_args.args[1], torch.full((valid, heads), 2.0).log()
+            )
 
     def test_output_native_route_preserves_dp_padding_contract(self):
-        for peers, local_heads in ((2, 16), (3, 5), (4, 16), (8, 8), (16, 4)):
-            for real_rows, padded_rows in ((1, 1), (4, 4), (33, 33), (3, 4), (0, 4)):
-                with self.subTest(
-                    peers=peers, real_rows=real_rows, padded_rows=padded_rows
-                ):
-                    heads = local_heads * peers
-                    output = torch.ones(padded_rows, heads, 512, dtype=torch.bfloat16)
-                    maxima = torch.zeros(real_rows, heads).t().unsqueeze(-1)
-                    sums = torch.full_like(maxima, 2)
-                    module = SimpleNamespace(
-                        attn_mqa_for_dcp_decode=MagicMock(
-                            return_value=(output, (maxima, sums))
-                        ),
-                        num_local_heads=local_heads,
-                        kv_lora_rank=512,
-                    )
-                    backend = SimpleNamespace(
-                        uses_dcp_partial_attention=lambda _: True,
-                        use_dsa=True,
-                        dcp_size=peers,
-                    )
-                    batch = SimpleNamespace(
-                        forward_mode=SimpleNamespace(
-                            is_target_verify=lambda: True, is_decode=lambda: False
-                        )
-                    )
-                    context = object()
-                    with (
-                        patch.object(
-                            npu_dcp,
-                            "get_parallel",
-                            return_value=SimpleNamespace(
-                                dcp_group=SimpleNamespace(world_size=peers)
-                            ),
-                        ),
-                        patch.object(
-                            npu_dcp.envs.SGLANG_NPU_DSA_DCP_AIV_OUTPUT,
-                            "get",
-                            return_value=True,
-                        ),
-                        patch.object(
-                            npu_dcp.envs.SGLANG_NPU_DSA_DCP_FUSED_A2A,
-                            "get",
-                            return_value=False,
-                        ),
-                        patch.object(
-                            npu_dcp, "initialize_dcp_aiv", return_value=context
-                        ) as initialize,
-                        patch.object(
-                            npu_dcp,
-                            "_aiv_output_reduce",
-                            side_effect=lambda out, *args: out[
-                                :, :local_heads
-                            ].contiguous(),
-                        ) as native,
-                        patch.object(
-                            npu_dcp,
-                            "cp_lse_ag_out_rs_mla_npu",
-                            side_effect=lambda out, *args: out[
-                                :, :local_heads
-                            ].contiguous(),
-                        ) as legacy,
-                    ):
-                        got = npu_dcp.forward_mla_attention_npu(
-                            module, backend, batch, None, None, None, None
-                        )
-                        self.assertEqual(got.shape, (padded_rows, local_heads, 512))
-                        self.assertTrue(torch.all(got[:real_rows] == 1))
-                        self.assertTrue(torch.all(got[real_rows:] == 0))
-                        if real_rows == padded_rows:
-                            initialize.assert_called_once_with(real_rows, local_heads)
-                            native.assert_called_once()
-                            self.assertIs(native.call_args.args[3], context)
-                            torch.testing.assert_close(
-                                native.call_args.args[1], torch.zeros(real_rows, heads)
-                            )
-                            torch.testing.assert_close(
-                                native.call_args.args[2],
-                                torch.full((real_rows, heads), 2.0),
-                            )
-                            legacy.assert_not_called()
-                        else:
-                            initialize.assert_not_called()
-                            native.assert_not_called()
-                            self.assertEqual(legacy.call_count, int(real_rows > 0))
+        for peers, heads in self.SHARDS:
+            for valid, padded in ((1, 1), (4, 4), (33, 33), (3, 4), (0, 4)):
+                with self.subTest(peers=peers, valid=valid, padded=padded):
+                    self._check_output(peers, heads, valid, padded, aiv=True)
 
+    def test_output_without_local_windows_uses_fused_collective(self):
+        self.init.return_value = None
+        self._check_output(8, 8, 4, 4, aiv=True)
 
-class TestNpuDcpOutputPadding(unittest.TestCase):
     def test_prefill_merge_excludes_dp_padding_and_restores_rows(self):
-        group = SimpleNamespace(world_size=4)
-        output = torch.ones(160, 64, 512, dtype=torch.bfloat16)
         for real_rows in (0, 157, 160):
-            with patch.object(
-                npu_dcp,
-                "cp_lse_ag_out_rs_mla_npu",
-                side_effect=lambda out, lse, group: out[:, :16].contiguous(),
-            ) as merge:
-                result = npu_dcp._merge_padded_dcp_output(
-                    output, torch.zeros(real_rows, 64), group
-                )
-                self.assertEqual(result.shape, (160, 16, 512))
-                self.assertTrue(torch.all(result[:real_rows] == 1))
-                self.assertTrue(torch.all(result[real_rows:] == 0))
-                if real_rows:
-                    self.assertEqual(merge.call_args.args[0].shape[0], real_rows)
-                else:
-                    merge.assert_not_called()
+            with self.subTest(real_rows=real_rows):
+                self._check_output(4, 16, real_rows, 160, verify=False)
 
     def test_hccl_output_routing_preserves_stats_and_dp_padding(self):
         for peers in (2, 4):
-            heads = 16 * peers
-            for verify, enabled, real_rows, padded_rows in (
+            for verify, fused, valid, padded in (
                 (True, True, 4, 4),
                 (True, False, 4, 4),
                 (False, True, 4, 4),
@@ -781,96 +732,11 @@ class TestNpuDcpOutputPadding(unittest.TestCase):
                 (True, True, 0, 4),
             ):
                 with self.subTest(
-                    peers=peers,
-                    verify=verify,
-                    enabled=enabled,
-                    real_rows=real_rows,
-                    padded_rows=padded_rows,
+                    peers=peers, verify=verify, fused=fused, valid=valid, padded=padded
                 ):
-                    output = torch.ones(padded_rows, heads, 512, dtype=torch.bfloat16)
-                    # Exercise [H,N,1] statistics over query-major storage.
-                    maxima = torch.zeros(real_rows, heads).t().unsqueeze(-1)
-                    sums = torch.full_like(maxima, 2.0)
-                    attention = MagicMock(return_value=(output, (maxima, sums)))
-                    module = SimpleNamespace(
-                        attn_mqa_for_dcp_decode=attention,
-                        num_local_heads=16,
-                        kv_lora_rank=512,
+                    self._check_output(
+                        peers, 16, valid, padded, fused=fused, verify=verify
                     )
-                    backend = SimpleNamespace(
-                        uses_dcp_partial_attention=lambda batch: True,
-                        use_dsa=True,
-                        dcp_size=peers,
-                    )
-                    group = SimpleNamespace(world_size=peers)
-                    with (
-                        patch.object(
-                            npu_dcp,
-                            "get_parallel",
-                            return_value=SimpleNamespace(dcp_group=group),
-                        ),
-                        patch.object(
-                            npu_dcp.envs.SGLANG_NPU_DSA_DCP_FUSED_A2A,
-                            "get",
-                            return_value=enabled,
-                        ),
-                        patch.object(
-                            npu_dcp,
-                            "dcp_a2a_lse_reduce",
-                            side_effect=lambda out, *args, **kwargs: out[
-                                :, :16
-                            ].contiguous(),
-                        ) as native,
-                        patch.object(
-                            npu_dcp,
-                            "cp_lse_ag_out_rs_mla_npu",
-                            side_effect=lambda out, *args, **kwargs: out[
-                                :, :16
-                            ].contiguous(),
-                        ) as hccl,
-                    ):
-                        result = npu_dcp.forward_mla_attention_npu(
-                            module,
-                            backend,
-                            SimpleNamespace(
-                                forward_mode=SimpleNamespace(
-                                    is_target_verify=lambda: verify,
-                                    is_decode=lambda: False,
-                                )
-                            ),
-                            None,
-                            None,
-                            None,
-                            None,
-                        )
-                        self.assertEqual(result.shape, (padded_rows, 16, 512))
-                        self.assertTrue(torch.all(result[:real_rows] == 1))
-                        self.assertTrue(torch.all(result[real_rows:] == 0))
-                        use_native = (
-                            enabled
-                            and verify
-                            and real_rows == padded_rows
-                            and real_rows > 0
-                        )
-                        self.assertEqual(native.call_count, int(use_native))
-                        self.assertEqual(
-                            hccl.call_count, int(not use_native and real_rows > 0)
-                        )
-                        if use_native:
-                            torch.testing.assert_close(
-                                native.call_args.args[1], torch.zeros(real_rows, heads)
-                            )
-                            torch.testing.assert_close(
-                                native.call_args.kwargs["softmax_sum"],
-                                torch.full((real_rows, heads), 2.0),
-                            )
-                        elif real_rows:
-                            torch.testing.assert_close(
-                                hccl.call_args.args[1],
-                                torch.full(
-                                    (real_rows, heads), torch.log(torch.tensor(2.0))
-                                ),
-                            )
 
 
 if __name__ == "__main__":

@@ -9,7 +9,6 @@ from sgl_kernel_npu.operators.norm import fused_split_qk_norm
 from sgl_kernel_npu.operators.rope import interleave_rope
 
 import sglang.srt.layers.dcp.comm as dcp_comm
-import sglang.srt.layers.dcp.layout as dcp_layout
 import sglang.srt.model_executor.forward_context as forward_context
 import sglang.srt.runtime_context as runtime_context
 from sglang.srt.environ import envs
@@ -18,6 +17,7 @@ from sglang.srt.hardware_backend.npu.attention.dcp import (
     forward_mla_attention_npu,
     gather_mla_dsa_q_npu,
     get_mla_dcp_backend,
+    remap_dcp_sparse_indices_npu,
 )
 from sglang.srt.hardware_backend.npu.attention.mla_preprocess import (
     NPUFusedMLAPreprocess,
@@ -548,25 +548,24 @@ def forward_dsa_prepare_npu(
     run_indexer = not m.skip_topk or (m.is_nextn and prev_topk_indices is None)
     save_kv_cache = not mla_preprocess_used
     mode = forward_batch.forward_mode
-    decode_or_verify = mode.is_decode() or mode.is_target_verify()
-    fuse_q_layout = decode_or_verify and envs.SGLANG_NPU_DSA_DCP_FUSED_Q_LAYOUT.get()
-    use_aiv_q = use_dcp and can_use_dcp_aiv_q(
-        q_nope_out, q_pe, is_target_verify=mode.is_target_verify()
+    verify = mode.is_target_verify()
+    dcp_decode_or_verify = use_dcp and (mode.is_decode() or verify)
+    fuse_q_layout = (
+        dcp_decode_or_verify and envs.SGLANG_NPU_DSA_DCP_FUSED_Q_LAYOUT.get()
     )
-    overlap_indexer = (
-        run_indexer
-        and (envs.SGLANG_NPU_DSA_DCP_Q_GATHER_INDEXER_OVERLAP.get() or use_aiv_q)
-        # The scattered indexer can issue its own attention-TP collectives.
-        and not (_use_ag_after_qlora and input_on_attn_tp_slices)
-    )
-    overlap_kv = (
-        not run_indexer
-        and save_kv_cache
-        and (envs.SGLANG_NPU_DSA_DCP_Q_GATHER_KV_OVERLAP.get() or use_aiv_q)
-    )
+    use_aiv_q = use_dcp and can_use_dcp_aiv_q(q_nope_out, q_pe, is_target_verify=verify)
+    if run_indexer:
+        # A scattered indexer can issue its own attention-TP collectives.
+        overlap = not (_use_ag_after_qlora and input_on_attn_tp_slices) and (
+            use_aiv_q or envs.SGLANG_NPU_DSA_DCP_Q_GATHER_INDEXER_OVERLAP.get()
+        )
+    else:
+        overlap = save_kv_cache and (
+            use_aiv_q or envs.SGLANG_NPU_DSA_DCP_Q_GATHER_KV_OVERLAP.get()
+        )
 
     gather_done = None
-    if use_dcp and decode_or_verify and (overlap_indexer or overlap_kv):
+    if dcp_decode_or_verify and overlap:
         compute_stream = torch.npu.current_stream(q_pe.device)
         gather_stream = _dsa_dcp_q_gather_stream(q_pe.device)
         gather_stream.wait_event(compute_stream.record_event())
@@ -577,7 +576,7 @@ def forward_dsa_prepare_npu(
                 q_nope_out,
                 q_pe,
                 fuse_layout=fuse_q_layout,
-                is_target_verify=mode.is_target_verify(),
+                use_aiv=use_aiv_q,
             )
             # Wait for the collective and Q layout work on the auxiliary stream.
             gather_done = gather_stream.record_event()
@@ -597,23 +596,18 @@ def forward_dsa_prepare_npu(
         # not repeat the same DCP partitioning work.
         if use_dcp:
             parallel = runtime_context.get_parallel()
-            remap = dcp_layout.remap_dcp_sparse_indices
-            if decode_or_verify and envs.SGLANG_NPU_DSA_DCP_FUSED_REMAP.get():
-                from sglang.srt.hardware_backend.npu.attention.dsa_dcp_remap import (
-                    remap_dcp_sparse_indices_npu,
-                )
-
-                remap = remap_dcp_sparse_indices_npu
-            topk_indices = remap(
+            topk_indices = remap_dcp_sparse_indices_npu(
                 topk_indices,
                 parallel.attn_dcp_size,
                 parallel.attn_dcp_rank,
+                fused=dcp_decode_or_verify
+                and envs.SGLANG_NPU_DSA_DCP_FUSED_REMAP.get(),
             )
     else:
         topk_indices = prev_topk_indices
 
     if gather_done is not None:
-        if overlap_kv:
+        if not run_indexer:
             k_nope = k_nope.contiguous()
             k_pe = k_pe.contiguous()
             backend.write_sparse_attention_kv(
@@ -628,7 +622,7 @@ def forward_dsa_prepare_npu(
             q_nope_out,
             q_pe,
             fuse_layout=fuse_q_layout,
-            is_target_verify=mode.is_target_verify(),
+            use_aiv=use_aiv_q,
         )
 
     topk_indices = maybe_capture_indexer_topk(m.layer_id, topk_indices)
