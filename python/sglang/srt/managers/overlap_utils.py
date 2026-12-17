@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import logging
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, Optional, Sequence
 
@@ -22,6 +23,8 @@ if TYPE_CHECKING:
     from sglang.srt.speculative.eagle_info import EagleDraftInput
     from sglang.srt.speculative.ngram_info import NgramVerifyInput
     from sglang.srt.speculative.spec_info import SpeculativeAlgorithm
+
+logger = logging.getLogger(__name__)
 
 
 def decide_needs_cpu_seq_lens(
@@ -119,6 +122,22 @@ class FutureRelayBuffers:
 
 
 _offered_relay: Optional[FutureRelayBuffers] = None
+
+
+class SeqLensRelay(msgspec.Struct, frozen=True):
+    """A decode step's ``batch.seq_lens`` (``out``) left for the DSpark step-input
+    launch to gather from ``source`` (the verify's published lengths) at ``index`` on
+    the forward stream; ``written`` is recorded after that write."""
+
+    source: torch.Tensor
+    index: torch.Tensor
+    out: torch.Tensor
+    written: Any
+
+    def materialize(self) -> None:
+        """The gather on the current stream, for a step that does not run it."""
+        torch.index_select(self.source, 0, self.index, out=self.out)
+        self.written.record()
 
 
 def offer_future_relay_buffers(relay: FutureRelayBuffers) -> None:
@@ -317,6 +336,10 @@ class FutureMap:
     """
 
     _relay = None
+    fused_step_inputs = False
+    _seq_lens_written = None
+    _pending_seq_lens: Optional[tuple] = None
+    _warned_unconsumed_seq_lens = False
 
     def __init__(
         self,
@@ -334,6 +357,15 @@ class FutureMap:
         # full decision (per-backend flag + TBO / piecewise CG overrides).
         self.needs_cpu_seq_lens = needs_cpu_seq_lens
         self.needs_confidence_relay = needs_confidence_relay
+        # The DSpark decode worker's step-input launch reads the bonus and the seq_lens
+        # straight from an adopted verify relay instead of this map's gathers; see
+        # _worker_reads_bonus_from_relay / _worker_gathers_seq_lens.
+        self.fused_step_inputs = (
+            spec_algo.is_dspark()
+            and envs.SGLANG_OPT_DSV41_DSPARK_PREPARE_INPUTS_ONCE.get()
+        )
+        self._seq_lens_written = None  # lazy device Event; see fence_seq_lens
+        self._pending_seq_lens = None
         self.req_pool_size = req_to_token_pool.req_to_token.shape[0]
         # Kept for the mixed-tail late binding (reserved-slot gather).
         self.req_to_token = req_to_token_pool.req_to_token
@@ -629,6 +661,14 @@ class FutureMap:
             # checking the empty draft_input would silently drop them.
             if self.draft_probs_buf is not None:
                 draft_input.draft_probs = self.draft_probs_buf[indices]
+        elif self._worker_reads_bonus_from_relay(batch):
+            # Filled by the DSpark worker's step-input launch from the same relay rows.
+            draft_input.bonus_tokens = torch.empty(
+                indices.shape[0],
+                dtype=self.output_tokens_buf.dtype,
+                device=self.output_tokens_buf.device,
+            )
+            draft_input.bonus_relay = self.output_tokens_buf
         else:
             draft_input.bonus_tokens = self.output_tokens_buf[indices]
         if self.need_hidden_states and not self.need_topk:
@@ -696,6 +736,74 @@ class FutureMap:
             int(x) for x in fresh_cpu.tolist()
         ]
 
+    def fence_seq_lens(self, stream) -> None:
+        """After the forward is launched: ``stream`` (the schedule stream) waits for the
+        step-input launch's seq_lens before it reads them; a no-op for any other
+        step."""
+        pending, self._pending_seq_lens = self._pending_seq_lens, None
+        if pending is None:
+            return
+        draft_input, relay = pending
+        if draft_input.seq_lens_relay is relay:
+            # The forward neither ran the step-input launch nor gathered them.
+            draft_input.seq_lens_relay = None
+            relay.materialize()
+            if not self._warned_unconsumed_seq_lens:
+                self._warned_unconsumed_seq_lens = True
+                logger.warning(
+                    "A decode step's deferred seq_lens were not gathered by its "
+                    "forward; gathered after the launch instead."
+                )
+        stream.wait_event(relay.written)
+
+    def _worker_gathers_seq_lens(self, batch: ScheduleBatch) -> bool:
+        """The DSpark decode worker gathers seq_lens from the adopted verify relay on
+        the forward stream; no host mirror is needed."""
+        return (
+            not self.needs_cpu_seq_lens
+            and not self.needs_confidence_relay
+            and not _is_hip
+            and not batch.is_extend_in_batch
+            and self._worker_reads_bonus_from_relay(batch)
+        )
+
+    def _worker_reads_bonus_from_relay(self, batch: ScheduleBatch) -> bool:
+        """The DSpark decode worker reads the bonus tokens straight from the adopted
+        verify relay. Not under the debug consume check, which poisons the rows that
+        launch reads."""
+        return (
+            self.fused_step_inputs
+            and not self.need_topk
+            and not self.need_hidden_states
+            and self._relay is not None
+            and not _DEBUG_ASSERT
+            and batch.forward_mode.is_decode()
+        )
+
+    def _defer_seq_lens(self, batch: ScheduleBatch, fi: torch.Tensor) -> None:
+        # The forward stream published them, so the step-input launch gathers them
+        # there without a cross-stream wait; fence_seq_lens orders this stream's
+        # later reads behind that launch.
+        draft_input = batch.spec_info
+        if self._seq_lens_written is None:
+            self._seq_lens_written = torch.get_device_module(self.device).Event()
+        relay = SeqLensRelay(
+            source=self.new_seq_lens_buf,
+            index=fi,
+            out=torch.empty(
+                fi.shape[0],
+                dtype=self.new_seq_lens_buf.dtype,
+                device=self.new_seq_lens_buf.device,
+            ),
+            written=self._seq_lens_written,
+        )
+        draft_input.seq_lens_relay = relay
+        self._pending_seq_lens = (draft_input, relay)
+        self._publish_fresh = False
+        batch.seq_lens = relay.out
+        batch.seq_lens_cpu = None
+        batch.seq_lens_sum = None
+
     def resolve_seq_lens_cpu(
         self, batch: ScheduleBatch, stream_ordered: bool = False
     ) -> None:
@@ -708,6 +816,9 @@ class FutureMap:
 
         fi = draft_input.future_indices
         if fi is None:
+            return
+        if not stream_ordered and self._worker_gathers_seq_lens(batch):
+            self._defer_seq_lens(batch, fi)
             return
         if self.publish_ready is not None and stream_ordered:
             self._publish_fresh = False

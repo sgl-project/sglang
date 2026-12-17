@@ -33,23 +33,41 @@ struct PushParams {
   uint32_t rank;
 };
 
+// The rows up to which a `kTriggerAfterPoll` 1-shot launch (the DeepSeek V4 mHC hop,
+// `fused_all_reduce/push/mhc_post.cuh`) releases its dependent grid after the poll; above it, after the epilogue.
+// Uncapped (`0xFFFFFFFFu`): every launch releases after the poll.
+inline constexpr uint32_t kMhcEarlyTriggerRows = 0xFFFFFFFFu;
+
+// Whether a `rows`-row launch is within the cap `kRows`; uncapped (`0xFFFFFFFFu`), always, with no compare compiled.
+template <uint32_t kRows>
+SGL_DEVICE bool within_rows(uint32_t rows) {
+  if constexpr (kRows == 0xFFFFFFFFu) {
+    return true;
+  } else {
+    return rows <= kRows;
+  }
+}
+
 #define AR_PUSH                                   \
   __global__ __cluster_dims__(1, kClusterSize, 1) \
       __launch_bounds__(RowTile<kHiddenSize, kClusterSize>::kNumThreads, kOccupancy)
 
 // Grid `(rows, kClusterSize)`, cluster `(1, kClusterSize)`: `blockIdx.x` is the row, `blockIdx.y` the CTA's rank in
-// the row's cluster.
+// the row's cluster. The dependent grid is released after the push (`kTriggerAfterPush`), after the poll
+// (`kTriggerAfterPoll`, at up to `kMhcEarlyTriggerRows` rows) or else after the epilogue.
 template <
     uint32_t kWorldSize,
     uint32_t kHiddenSize,
     uint32_t kClusterSize,
     bool kUsePDL,
     bool kTriggerAfterPush,
+    bool kTriggerAfterPoll,
     bool kMulticast,
     uint32_t kOccupancy,
     Prologue PrologueT,
     Epilogue EpilogueT>
 AR_PUSH void fused_all_reduce_1shot(const __grid_constant__ PushParams<kWorldSize, PrologueT, EpilogueT> p) {
+  static_assert(!(kTriggerAfterPush && kTriggerAfterPoll), "one trigger point");
   using Tile = RowTile<kHiddenSize, kClusterSize>;
   __shared__ typename EpilogueT::template Smem<kClusterSize, Tile::kNumWarps> smem;
   smem.init();
@@ -77,9 +95,20 @@ AR_PUSH void fused_all_reduce_1shot(const __grid_constant__ PushParams<kWorldSiz
   const auto poll = PollPort<bf16_t, kWorldSize>{p.ws.workspaces[p.rank] + epoch.slot_offset(), p.ws.slot_bytes};
   const auto x = poll.wait_reduce(vid);
 
+  if constexpr (kTriggerAfterPoll) {
+    // Every rank's partial has landed: the dependents' launch and prologue overlap the epilogue. They read this
+    // kernel's outputs only after their own grid-dependency wait, which returns once this grid has completed. The row
+    // count is the grid's, so every CTA picks the same point.
+    if (within_rows<kMhcEarlyTriggerRows>(gridDim.x)) PDLTriggerSecondary<kUsePDL>();
+  }
+
   epilogue.store(x, smem);
 
-  if constexpr (!kTriggerAfterPush) PDLTriggerSecondary<kUsePDL>();
+  if constexpr (kTriggerAfterPoll) {
+    if (!within_rows<kMhcEarlyTriggerRows>(gridDim.x)) PDLTriggerSecondary<kUsePDL>();
+  } else if constexpr (!kTriggerAfterPush) {
+    PDLTriggerSecondary<kUsePDL>();
+  }
 
   // restore the empty markers; every thread has read the epoch before the CTA counts itself in
   poll.reset(vid);

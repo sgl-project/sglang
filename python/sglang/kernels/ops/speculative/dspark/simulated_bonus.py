@@ -86,6 +86,14 @@ def simulated_bonus_sample_graph(
     return out
 
 
+SIMULATED_BONUS_PARTIAL_BLOCK = 4096
+
+
+def simulated_bonus_partials_width(vocab: int) -> int:
+    """The partials' columns (NSPLIT) for ``vocab``."""
+    return triton.next_power_of_2(triton.cdiv(vocab, SIMULATED_BONUS_PARTIAL_BLOCK))
+
+
 def simulated_bonus_partials_graph(
     *,
     target_logits: torch.Tensor,
@@ -94,17 +102,28 @@ def simulated_bonus_partials_graph(
     seed: torch.Tensor,
     bs: int,
     rows_per_request: int,
+    out: tuple[torch.Tensor, torch.Tensor] | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """simulated_bonus_sample_graph's per-split (value, index) maxima, [bs, NSPLIT],
-    reduced by ``simulated_bonus_select_partials``. ``correct_len`` may be stride-0."""
+    reduced by ``simulated_bonus_select_partials``. ``correct_len`` may be stride-0.
+    ``out`` (optional): caller-owned (values fp32, indices int32) buffers of
+    ``simulated_bonus_partials_width(vocab)`` columns and at least ``bs`` rows. The
+    partials go into their first ``bs`` rows, for a launch that must not allocate,
+    such as one on a side stream inside a graph capture."""
     assert target_logits.stride(1) == 1
     assert correct_len.dim() == 1 and correct_len.shape[0] == bs
     device = target_logits.device
     vocab = target_logits.shape[1]
-    block = 4096
-    nsplit = triton.next_power_of_2(triton.cdiv(vocab, block))
-    part_val = torch.empty((bs, nsplit), dtype=torch.float32, device=device)
-    part_idx = torch.empty((bs, nsplit), dtype=torch.int32, device=device)
+    block = SIMULATED_BONUS_PARTIAL_BLOCK
+    nsplit = simulated_bonus_partials_width(vocab)
+    if out is None:
+        part_val = torch.empty((bs, nsplit), dtype=torch.float32, device=device)
+        part_idx = torch.empty((bs, nsplit), dtype=torch.int32, device=device)
+    else:
+        part_val, part_idx = out[0][:bs], out[1][:bs]
+        assert part_val.shape == (bs, nsplit) and part_val.dtype == torch.float32
+        assert part_idx.shape == (bs, nsplit) and part_idx.dtype == torch.int32
+        assert part_val.is_contiguous() and part_idx.is_contiguous()
     _simulated_bonus_row_partial_kernel[(bs, nsplit)](
         target_logits,
         target_logits.stride(0),

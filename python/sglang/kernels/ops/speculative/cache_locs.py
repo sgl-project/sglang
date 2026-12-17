@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 from collections.abc import Callable
-from typing import Optional
+from typing import NamedTuple, Optional
 
 import torch
 import triton
@@ -29,6 +29,18 @@ if _is_cpu:
         assign_draft_cache_locs_contiguous_cpu,
         assign_extend_cache_locs_cpu,
     )
+
+
+class DraftSlots(NamedTuple):
+    """The draft graph's input slots a speculative step-input launch fills in place
+    of the replay's copy: ``[bs * draft_len]`` input ids, positions and write ids,
+    and ``[bs]`` request pool indices and lengths."""
+
+    input_ids: torch.Tensor
+    positions: torch.Tensor
+    out_cache_loc: torch.Tensor
+    req_pool_indices: torch.Tensor
+    seq_lens: torch.Tensor
 
 
 def _get_oot_speculative_cache_locs_fn() -> Callable[..., torch.Tensor] | None:
@@ -561,18 +573,76 @@ def assign_extend_cache_locs_uniform(
     anchor_src=None,
     anchor_out=None,
     anchor_stride=0,
+    relay_index=None,
+    relay_seq_lens=None,
+    relay_output_tokens=None,
+    draft_ids_out=None,
+    draft_pos_out=None,
+    draft_loc_out=None,
+    draft_req_out=None,
+    draft_seq_out=None,
+    DRAFT_LEN: tl.constexpr = 0,
+    DRAFT_BLOCK: tl.constexpr = 1,
 ):
     """Uniform-length variant of assign_extend_cache_locs: every row extends
     exactly draft_token_num tokens, so the end offset is start +
     draft_token_num (computed here, no end_offset tensor) and the output
-    offset is pid * draft_token_num (no cross-row prefix-sum loads)."""
+    offset is pid * draft_token_num (no cross-row prefix-sum loads).
+    With ``relay_seq_lens`` (``relay_output_tokens``), ``start_offset``
+    (``anchor_src``) is an output: row pid reads the relay at
+    ``relay_index[pid]`` and stores it there, the gather the overlap FutureMap
+    left to this launch.
+    With ``draft_ids_out`` (``DRAFT_LEN`` > 0), it also writes what the draft
+    graph's replay would copy into its input slots: the anchor row's first
+    ``DRAFT_LEN`` ids (the anchor in column 0), the first ``DRAFT_LEN`` positions
+    and write ids of the window, and the row's pool index and length."""
     BLOCK_SIZE: tl.constexpr = 64
     pid = tl.program_id(axis=0)
-    kv_start = tl.load(start_offset + pid)
-    token_pool = req_to_token + tl.load(req_pool_indices + pid) * pool_len
+    if relay_seq_lens is not None:
+        kv_start = tl.load(relay_seq_lens + tl.load(relay_index + pid).to(tl.int64))
+        tl.store(start_offset + pid, kv_start.to(start_offset.dtype.element_ty))
+    else:
+        kv_start = tl.load(start_offset + pid)
+    req = tl.load(req_pool_indices + pid)
+    token_pool = req_to_token + req * pool_len
     out_cache_ptr = out_cache_loc + pid * draft_token_num
     if anchor_out is not None:
-        tl.store(anchor_out + pid * anchor_stride, tl.load(anchor_src + pid))
+        if relay_output_tokens is not None:
+            anchor = tl.load(
+                relay_output_tokens + tl.load(relay_index + pid).to(tl.int64)
+            )
+            tl.store(anchor_src + pid, anchor.to(anchor_src.dtype.element_ty))
+        else:
+            anchor = tl.load(anchor_src + pid)
+        tl.store(anchor_out + pid * anchor_stride, anchor)
+        if DRAFT_LEN > 0:
+            # The values the replay's copy would take: the step's lengths as
+            # start_offset holds them, the window's virtual write ids as
+            # out_cache_loc (int64) holds them.
+            tl.store(draft_req_out + pid, req.to(draft_req_out.dtype.element_ty))
+            seq = kv_start.to(start_offset.dtype.element_ty)
+            tl.store(draft_seq_out + pid, seq.to(draft_seq_out.dtype.element_ty))
+            dcol = tl.arange(0, DRAFT_BLOCK)
+            dmask = dcol < DRAFT_LEN
+            ids = tl.load(
+                anchor_out + pid * anchor_stride + dcol,
+                mask=dmask & (dcol > 0),
+                other=0,
+            )
+            ids = tl.where(dcol == 0, anchor.to(ids.dtype), ids)
+            dst = pid * DRAFT_LEN + dcol
+            tl.store(
+                draft_ids_out + dst, ids.to(draft_ids_out.dtype.element_ty), mask=dmask
+            )
+            tl.store(
+                draft_pos_out + dst,
+                (kv_start.to(tl.int64) + dcol).to(draft_pos_out.dtype.element_ty),
+                mask=dmask,
+            )
+            loc = tl.load(token_pool + kv_start + dcol, mask=dmask).to(tl.int64)
+            tl.store(
+                draft_loc_out + dst, loc.to(draft_loc_out.dtype.element_ty), mask=dmask
+            )
 
     offs = tl.arange(0, BLOCK_SIZE)
     num_loop = tl.cdiv(draft_token_num, BLOCK_SIZE)
@@ -620,6 +690,10 @@ def assign_extend_cache_locs_uniform_func(
     positions_out: Optional[torch.Tensor] = None,
     anchor_src: Optional[torch.Tensor] = None,
     anchor_out: Optional[torch.Tensor] = None,
+    relay_index: Optional[torch.Tensor] = None,
+    relay_seq_lens: Optional[torch.Tensor] = None,
+    relay_output_tokens: Optional[torch.Tensor] = None,
+    draft_slots: Optional[DraftSlots] = None,
 ) -> torch.Tensor:
     """assign_extend_cache_locs for the uniform case (all rows extend exactly
     draft_token_num tokens, e.g. spec target-verify prep). Computes end
@@ -630,7 +704,27 @@ def assign_extend_cache_locs_uniform_func(
     per gathered token. Translation is rank-local (no DCP widening).
     ``positions_out`` ([batch, draft_token_num] int64) gets start + column and
     ``anchor_out[:, 0]`` gets ``anchor_src``, in the same launch.
+    ``relay_seq_lens`` / ``relay_output_tokens`` (slot-indexed relay buffers, read
+    at ``relay_index``): the same launch gathers the step's lengths into
+    ``start_offset`` and its anchors into ``anchor_src`` (both then outputs) before
+    using them.
+    ``draft_slots``: the same launch also fills the draft graph's input slots with
+    the anchor rows (``anchor_out``, ``draft_len`` = its width) and the window's
+    first ``draft_len`` columns, in virtual write ids (no translation).
     """
+    draft_len = 0
+    if draft_slots is not None:
+        assert anchor_out is not None and full_v2p is None
+        draft_len = anchor_out.shape[1]
+        assert 0 < draft_len <= draft_token_num
+        n = batch_size * draft_len
+        for name, slot in draft_slots._asdict().items():
+            rows = batch_size if name in ("req_pool_indices", "seq_lens") else n
+            assert slot.shape == (rows,) and slot.is_contiguous(), name
+    assert (relay_seq_lens is None and relay_output_tokens is None) or (
+        relay_index is not None and relay_index.numel() == batch_size
+    )
+    assert relay_output_tokens is None or anchor_out is not None
     if full_v2p is not None:
         assert full_out is not None and full_out.numel() == batch_size * draft_token_num
         assert full_v2p.is_contiguous() and full_out.is_contiguous()
@@ -664,11 +758,35 @@ def assign_extend_cache_locs_uniform_func(
             anchor_src=anchor_src,
             anchor_out=anchor_out,
             anchor_stride=0 if anchor_out is None else anchor_out.stride(0),
+            relay_index=(
+                relay_index
+                if relay_seq_lens is not None or relay_output_tokens is not None
+                else None
+            ),
+            relay_seq_lens=relay_seq_lens,
+            relay_output_tokens=relay_output_tokens,
+            **(
+                {}
+                if draft_slots is None
+                else dict(
+                    draft_ids_out=draft_slots.input_ids,
+                    draft_pos_out=draft_slots.positions,
+                    draft_loc_out=draft_slots.out_cache_loc,
+                    draft_req_out=draft_slots.req_pool_indices,
+                    draft_seq_out=draft_slots.seq_lens,
+                    DRAFT_LEN=draft_len,
+                    DRAFT_BLOCK=next_power_of_2(draft_len),
+                )
+            ),
         )
         return out_cache_loc
 
     # NPU / CPU platforms: fall back to the end_offset-tensor path.
     assert full_v2p is None, "fused write translation requires a Triton device"
+    if relay_seq_lens is not None:
+        torch.index_select(relay_seq_lens, 0, relay_index, out=start_offset)
+    if relay_output_tokens is not None:
+        torch.index_select(relay_output_tokens, 0, relay_index, out=anchor_src)
     if positions_out is not None:
         positions_out.copy_(
             start_offset.to(torch.int64).view(-1, 1)
@@ -676,7 +794,7 @@ def assign_extend_cache_locs_uniform_func(
         )
     if anchor_out is not None:
         anchor_out[:, 0].copy_(anchor_src.view(-1))
-    return assign_extend_cache_locs_func(
+    out_cache_loc = assign_extend_cache_locs_func(
         req_pool_indices=req_pool_indices,
         req_to_token=req_to_token,
         start_offset=start_offset,
@@ -685,6 +803,20 @@ def assign_extend_cache_locs_uniform_func(
         draft_token_num=draft_token_num,
         device=device,
     )
+    if draft_slots is not None:
+        draft_slots.input_ids.copy_(anchor_out.reshape(-1))
+        draft_slots.positions.copy_(
+            (
+                start_offset.to(torch.int64).view(-1, 1)
+                + torch.arange(draft_len, device=start_offset.device)
+            ).view(-1)
+        )
+        draft_slots.out_cache_loc.copy_(
+            out_cache_loc.view(batch_size, draft_token_num)[:, :draft_len].reshape(-1)
+        )
+        draft_slots.req_pool_indices.copy_(req_pool_indices)
+        draft_slots.seq_lens.copy_(start_offset)
+    return out_cache_loc
 
 
 def assign_extend_cache_locs_func(

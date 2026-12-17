@@ -131,6 +131,9 @@ class SamplingParamsTable:
         # Slot 0 is the padding slot: a graph's padded rows read it and no request
         # is written to it; top_k 1 makes those discarded rows draft by argmax.
         self.values[self.TOP_K, 0] = 1
+        # Bumped by each write: a reader that keeps values resolved from the table
+        # resolves them again when it changes.
+        self.version = 0
 
     def temperatures(self, slots: torch.Tensor) -> torch.Tensor:
         """[n] fp32, capturable."""
@@ -222,6 +225,7 @@ class SamplingParamsPool:
             torch.from_numpy(host_values), self.table.values.device
         )
         self.table.values.index_copy_(1, values[-1].long(), values[:-1])
+        self.table.version += 1
 
     def gather(
         self, req_pool_indices: torch.Tensor, req_pool_indices_cpu: torch.Tensor

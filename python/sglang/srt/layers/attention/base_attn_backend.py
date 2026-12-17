@@ -191,6 +191,12 @@ class AttentionBackend(ABC):
         inputs constant per replay key), else the reason it may not."""
         return "the attention backend declares no host-free draft prep"
 
+    def dspark_draft_replay_skips_prep(self, bs: int) -> bool:
+        """Whether a DSpark draft graph replay at ``bs`` skips the out-of-graph
+        metadata prep because its graph rebuilds what it reads (the backend then
+        installs the capture's metadata)."""
+        return False
+
     def init_forward_metadata_out_graph(
         self,
         forward_batch: ForwardBatch,

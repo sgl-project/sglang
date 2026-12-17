@@ -693,9 +693,22 @@ class TestDSparkBinding(CustomTestCase):
         self.assertEqual(sorted(attrs - assigned - defined), [])
 
 
+def _runtime(bindings=frozenset(), **members):
+    """A bound DSPARK runtime: its class declares ``bindings`` (and any phase given
+    as a function in ``members``), the instance carries the rest."""
+    phases = {k: v for k, v in members.items() if k == "flush_before_slot_reuse"}
+    cls = type("Runtime", (), {"bindings": frozenset(bindings), **phases})
+    runtime = cls()
+    for name, value in members.items():
+        if name not in phases:
+            setattr(runtime, name, value)
+    return runtime
+
+
 class TestDSparkWorkerRuntime(CustomTestCase):
     """What DSparkWorkerV2 hands a bound runtime: its graph runners, the decode
-    round and the cache reset."""
+    round, the per-step phases it declares, the cache reset and the slot-reuse
+    flush."""
 
     def _worker(self, runtime=None):
         from sglang.srt.speculative.dspark_components.dspark_worker_v2 import (
@@ -730,7 +743,7 @@ class TestDSparkWorkerRuntime(CustomTestCase):
         class Draft:
             pass
 
-        runtime = SimpleNamespace(target_graph_runner=Target, draft_graph_runner=Draft)
+        runtime = _runtime(target_graph_runner=Target, draft_graph_runner=Draft)
         worker = self._bound(runtime)
         self.assertIs(worker._runtime, runtime)
         self.assertIs(worker.model_runner.decode_graph_runner_cls, Target)
@@ -740,7 +753,7 @@ class TestDSparkWorkerRuntime(CustomTestCase):
 
         # a runtime that hands over no runner, or no runtime: SGLang's graphs
         for runtime in (
-            SimpleNamespace(target_graph_runner=None, draft_graph_runner=None),
+            _runtime(target_graph_runner=None, draft_graph_runner=None),
             None,
         ):
             worker = self._bound(runtime)
@@ -765,7 +778,10 @@ class TestDSparkWorkerRuntime(CustomTestCase):
 
         def batch(mode, served=None):
             return SimpleNamespace(
-                forward_mode=mode, is_extend_in_batch=False, served=served
+                forward_mode=mode,
+                is_extend_in_batch=False,
+                served=served,
+                spec_info=None,
             )
 
         served = batch(ForwardMode.DECODE, served="round")
@@ -779,6 +795,56 @@ class TestDSparkWorkerRuntime(CustomTestCase):
             worker.forward_batch_generation(batch(ForwardMode.EXTEND)), "prefill"
         )
         self.assertEqual(len(rounds), 2)
+
+    def test_declared_per_step_phases_are_left_to_the_runtime(self):
+        from sglang.srt.model_executor.forward_mode import ForwardMode
+
+        for declared in (
+            frozenset(),
+            frozenset({"wait_result_readback"}),
+            frozenset({"take_step_input_relay"}),
+            frozenset({"wait_result_readback", "take_step_input_relay"}),
+        ):
+            with self.subTest(declared=sorted(declared)):
+                calls = []
+                runtime = _runtime(
+                    declared,
+                    target_graph_runner=None,
+                    draft_graph_runner=None,
+                    decode_round=lambda batch, *, on_publish: (
+                        calls.append("round") or "round"
+                    ),
+                )
+                worker = self._bound(runtime)
+                worker._wait_result_readback = lambda: calls.append("wait")
+                worker._gather_step_inputs_now = lambda batch: calls.append("gather")
+                batch = SimpleNamespace(
+                    forward_mode=ForwardMode.DECODE, is_extend_in_batch=False
+                )
+                self.assertEqual(worker.forward_batch_generation(batch), "round")
+                want = [
+                    *(() if "take_step_input_relay" in declared else ("gather",)),
+                    *(() if "wait_result_readback" in declared else ("wait",)),
+                    "round",
+                ]
+                self.assertEqual(calls, want)
+
+    def test_the_slot_reuse_flush_reaches_a_runtime_that_defines_it(self):
+        flushed = []
+        runtime = _runtime(
+            target_graph_runner=None,
+            draft_graph_runner=None,
+            flush_before_slot_reuse=lambda self: flushed.append(self),
+        )
+        worker = self._bound(runtime)
+        worker.flush_deferred_draft_kv_before_slot_reuse()
+        self.assertEqual(flushed, [runtime])
+        # a runtime without the phase, or none: nothing to write
+        self._bound(
+            _runtime(target_graph_runner=None, draft_graph_runner=None)
+        ).flush_deferred_draft_kv_before_slot_reuse()
+        self._bound(None).flush_deferred_draft_kv_before_slot_reuse()
+        self.assertEqual(len(flushed), 1)
 
     def test_clearing_the_cache_resets_the_runtime(self):
         resets = []

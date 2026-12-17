@@ -249,7 +249,9 @@ class TestLateReadsUseTheForwardSlots(CustomTestCase):
                     enable_two_batch_overlap=False,
                     require_mlp_tp_gather=False,
                     require_attn_tp_gather=False,
-                    model_runner=SimpleNamespace(lora_manager=None),
+                    model_runner=SimpleNamespace(
+                        lora_manager=None, is_draft_worker=False
+                    ),
                     attn_backend=backend,
                     seq_len_fill_value=1,
                     capture_forward_mode=ForwardMode.TARGET_VERIFY,

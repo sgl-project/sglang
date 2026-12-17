@@ -4,6 +4,7 @@ from typing import TYPE_CHECKING, Callable, Optional, Protocol, runtime_checkabl
 
 import torch
 
+from sglang.kernels.ops.speculative.cache_locs import DraftSlots
 from sglang.kernels.ops.speculative.dspark.blockwise_rejection import (
     make_rejection_noise,
 )
@@ -11,7 +12,10 @@ from sglang.srt.configs.draft_parallel import DraftParallelSpec, DraftTPExecutio
 from sglang.srt.configs.hybrid_arch import mambaish_config
 from sglang.srt.configs.model_execution import draft_model_scope
 from sglang.srt.environ import envs
-from sglang.srt.kernel_plugins.nvidia.dspark_runtime_binding import bind_dspark_runtime
+from sglang.srt.kernel_plugins.nvidia.dspark_runtime_binding import (
+    SupportsSlotReuseFlush,
+    bind_dspark_runtime,
+)
 from sglang.srt.layers.dp_attention import get_dp_tp_group
 from sglang.srt.layers.moe.utils import get_moe_a2a_backend
 from sglang.srt.lora.layers import unwrap_lora_layer
@@ -72,6 +76,7 @@ from sglang.srt.speculative.dspark_components.dspark_observability import (
 )
 from sglang.srt.speculative.dspark_components.dspark_planner import (
     DSparkVerifyPlanner,
+    StepInputRelay,
     alloc_verify_window,
     dp_global_verify_tier_num_tokens,
     idle_ragged_layout,
@@ -181,7 +186,32 @@ class DSparkWorkerV2(BaseSpecWorker):
     num_folded_verify_ids_steps = 0
     num_relayed_in_graph_steps = 0
     _draft_weight_update_error = None
+    num_relay_bonus_steps = 0
+    num_relay_seq_lens_steps = 0
+    num_draft_slot_steps = 0
+    num_eager_step_input_gathers = 0
     _runtime = None
+    _runtime_gathers_step_inputs = False
+    _runtime_waits_for_readback = False
+    _runtime_flushes = False
+    _result_readback = None
+
+    def note_result_readback(self, copy_done) -> None:
+        """The scheduler's readback of this step's result, on a stream that does
+        not order with the forward. The next round's verify rewrites the buffers
+        that readback reads, so it waits for it (_wait_result_readback)."""
+        self._result_readback = copy_done
+
+    def _wait_result_readback(self) -> bool:
+        """Have the current stream wait for the pending readback, if any; returns
+        whether one was pending. A round calls it right before its verify: nothing
+        earlier in the round writes the buffers the readback reads, so the copies
+        run beside the step-input launch and the draft."""
+        readback, self._result_readback = self._result_readback, None
+        if readback is None:
+            return False
+        torch.get_device_module(self.device).current_stream().wait_event(readback)
+        return True
 
     def weight_update_runners(self) -> list[tuple[str, "ModelRunner"]]:
         return [("draft", self.draft_model_runner)] if self._hosts_draft else []
@@ -611,6 +641,14 @@ class DSparkWorkerV2(BaseSpecWorker):
         SGLang's, and its target runner records its own epilogue."""
         self._runtime = bind_dspark_runtime(self, self.model_runner.model)
         if self._runtime is not None:
+            runtime_cls = type(self._runtime)
+            self._runtime_gathers_step_inputs = (
+                "take_step_input_relay" in runtime_cls.bindings
+            )
+            self._runtime_waits_for_readback = (
+                "wait_result_readback" in runtime_cls.bindings
+            )
+            self._runtime_flushes = isinstance(self._runtime, SupportsSlotReuseFlush)
             self.model_runner.decode_graph_runner_cls = (
                 self._runtime.target_graph_runner
             )
@@ -815,6 +853,13 @@ class DSparkWorkerV2(BaseSpecWorker):
             base_logits_layout=self._proposer.base_logits_layout,
         )
 
+    def flush_deferred_draft_kv_before_slot_reuse(self) -> None:
+        """PD decode, before the prealloc queue hands KV slots to an incoming transfer
+        or a retracted request's restore: a bound runtime that deferred a draft KV
+        store past its last verify writes it now, on the current stream."""
+        if self._runtime_flushes:
+            self._runtime.flush_before_slot_reuse()
+
     def clear_cache_pool(self):
         if not self._hosts_draft:
             return
@@ -846,6 +891,84 @@ class DSparkWorkerV2(BaseSpecWorker):
             return
         self._observers.note_request_finished(rid=rid, natural_stop=natural_stop)
 
+    def _gather_step_inputs_now(self, batch: ScheduleBatch) -> None:
+        """The FutureMap's gathers it left for a decode step's input launch, on a path
+        that does not run that launch."""
+        draft_input = batch.spec_info
+        if not isinstance(draft_input, DFlashDraftInputV2):
+            return
+        seq_lens_relay = draft_input.seq_lens_relay
+        bonus_relay = draft_input.bonus_relay
+        if seq_lens_relay is None and bonus_relay is None:
+            return
+        draft_input.seq_lens_relay = draft_input.bonus_relay = None
+        if seq_lens_relay is not None:
+            seq_lens_relay.materialize()
+        if bonus_relay is not None:
+            torch.index_select(
+                bonus_relay,
+                0,
+                draft_input.future_indices,
+                out=draft_input.bonus_tokens,
+            )
+        self.num_eager_step_input_gathers += 1
+        if self.num_eager_step_input_gathers == 1:
+            logger.info(
+                "Relayed step inputs gathered eagerly: the step did not run the "
+                "step-input launch (first time)."
+            )
+
+    def _take_step_input_relay(
+        self, batch: ScheduleBatch, *, launches: bool
+    ) -> Optional[StepInputRelay]:
+        """The step's inputs the FutureMap left on the verify relay (the bonus, and
+        seq_lens), for the round's step-input launch: alloc_verify_window(relay=). A
+        round that does not run that launch (``launches`` False), or whose
+        batch.seq_lens are not the relay's output, gets them gathered here and None.
+        Either way the draft input no longer holds them. After the launch, the round
+        calls _note_relay_step_inputs with the relay."""
+        draft_input = batch.spec_info
+        seq_lens_relay = draft_input.seq_lens_relay
+        if not launches or (
+            seq_lens_relay is not None and seq_lens_relay.out is not batch.seq_lens
+        ):
+            self._gather_step_inputs_now(batch)
+            return None
+        bonus_relay = draft_input.bonus_relay
+        draft_input.seq_lens_relay = draft_input.bonus_relay = None
+        if seq_lens_relay is None and bonus_relay is None:
+            return None
+        return StepInputRelay(
+            index=draft_input.future_indices, seq_lens=seq_lens_relay, bonus=bonus_relay
+        )
+
+    def _fused_input_slots(
+        self, *, bs: int, req_pool_indices: torch.Tensor, seq_lens: torch.Tensor
+    ) -> Optional[DraftSlots]:
+        """The proposer's draft graph input slots (the ``fused_input_slots`` binding)."""
+        return self._proposer.fused_input_slots(
+            bs=bs, req_pool_indices=req_pool_indices, seq_lens=seq_lens
+        )
+
+    def _note_relay_step_inputs(self, relay: StepInputRelay) -> None:
+        """After the step-input launch that read the verify relay."""
+        if relay.bonus is not None:
+            self.num_relay_bonus_steps += 1
+            if self.num_relay_bonus_steps == 1:
+                logger.info(
+                    "Bonus read from the verify relay by the step-input launch "
+                    "(first step)."
+                )
+        if relay.seq_lens is not None:
+            # The schedule stream's later reads of batch.seq_lens wait for this.
+            relay.seq_lens.written.record()
+            self.num_relay_seq_lens_steps += 1
+            if self.num_relay_seq_lens_steps == 1:
+                logger.info(
+                    "Seq lens gathered from the verify relay by the step-input "
+                    "launch (first step)."
+                )
+
     def forward_batch_generation(
         self,
         batch: ScheduleBatch,
@@ -853,6 +976,12 @@ class DSparkWorkerV2(BaseSpecWorker):
         *,
         pp_proxy_tensors: Optional[PPProxyTensors] = None,
     ) -> GenerationBatchResult:
+        if (
+            not self._hosts_draft
+            or batch.forward_mode.is_extend()
+            or batch.is_extend_in_batch
+        ):
+            self._gather_step_inputs_now(batch)
         if not self._hosts_draft:
             batch_output = self.target_worker.forward_batch_generation(
                 batch,
@@ -879,6 +1008,15 @@ class DSparkWorkerV2(BaseSpecWorker):
             return self._forward_prefill(batch, on_publish, pp_proxy_tensors)
 
         if self._runtime is not None:
+            # A runtime that does not consume the deferred step inputs reads
+            # batch.seq_lens and the bonus as given.
+            if not self._runtime_gathers_step_inputs:
+                self._gather_step_inputs_now(batch)
+            # A runtime that does not wait for the previous step's result readback
+            # itself, right before it rewrites the buffers that readback reads, waits
+            # for it here.
+            if not self._runtime_waits_for_readback:
+                self._wait_result_readback()
             # The bound runtime runs the whole round, or returns None for the stock one.
             result = self._runtime.decode_round(batch, on_publish=on_publish)
             if result is not None:
@@ -1058,6 +1196,15 @@ class DSparkWorkerV2(BaseSpecWorker):
             raise RuntimeError(
                 "DSpark spec-v2 expected DFlashDraftInputV2 state on the running batch."
             )
+        # The FutureMap left this step's bonus (and seq_lens) for the step-input launch
+        # below to read from the verify relay; a step that does not run it gathers
+        # them here first.
+        relay = self._take_step_input_relay(
+            batch,
+            launches=self._prepare_inputs_once
+            and coordination_plan is None
+            and not batch.forward_mode.is_idle(),
+        )
 
         global_num_reqs = (
             max(batch.global_num_tokens)
@@ -1077,6 +1224,8 @@ class DSparkWorkerV2(BaseSpecWorker):
             )
 
         if batch.forward_mode.is_idle():
+            # An idle DP rank's dummy verify rewrites the accept buffers too.
+            self._wait_result_readback()
             self._observers.note_idle_decode_step()
             if get_parallel().attn_dp_enabled:
                 if self._draft_requires_dp_sync:
@@ -1110,6 +1259,15 @@ class DSparkWorkerV2(BaseSpecWorker):
             if batch.seq_lens_cpu is not None
             else draft_input.nxt_kv_lens_cpu
         )
+        # The step-input launch also writes the draft graph's input slots, so the
+        # draft replay's load finds every input already in its slot.
+        draft_slots = (
+            self._proposer.fused_input_slots(
+                bs=bs, req_pool_indices=batch.req_pool_indices, seq_lens=batch.seq_lens
+            )
+            if anchor_ids is not None and coordination_plan is None
+            else None
+        )
         verify_window = alloc_verify_window(
             batch=batch,
             bs=bs,
@@ -1120,7 +1278,18 @@ class DSparkWorkerV2(BaseSpecWorker):
             seq_lens_cpu=window_seq_lens_cpu,
             bonus=draft_input.bonus_tokens.view(-1) if anchor_ids is not None else None,
             anchor_ids=anchor_ids,
+            relay=relay,
+            draft_slots=draft_slots,
         )
+        if draft_slots is not None:
+            self.num_draft_slot_steps += 1
+            if self.num_draft_slot_steps == 1:
+                logger.info(
+                    "The step-input launch writes the draft graph's input slots "
+                    "(first step)."
+                )
+        if relay is not None:
+            self._note_relay_step_inputs(relay)
 
         sampling_info = batch.sampling_info
         facts = batch.sampling_info.facts
@@ -1223,6 +1392,9 @@ class DSparkWorkerV2(BaseSpecWorker):
                     else simulate_bonus_sampling_info.temperatures[:bs]
                 ),
             )
+        # The previous step's result readback reads the accept buffers this verify
+        # rewrites.
+        self._wait_result_readback()
         with self._observers.segment(InfoSegment.TARGET_VERIFY):
             if run_compact:
                 target_verify, hidden_strided = self._verify_executor.run_compact(
