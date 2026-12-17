@@ -19,7 +19,7 @@ from sglang.srt.distributed.device_communicators.custom_all_reduce_v2 import (
     CustomAllReduceV2,
 )
 from sglang.srt.layers.dp_attention import is_enable_moe_cp_allgather, is_sm103_tep
-from sglang.srt.layers.moe.moe_runner import q38_fce
+from sglang.srt.layers.moe.moe_runner import q38_fce, q38_fin_f
 from sglang.srt.model_executor.runner import get_is_capture_mode
 from sglang.srt.runtime_context import get_exec, get_lora, get_parallel, get_spec
 
@@ -113,6 +113,8 @@ def qwen4_decode_moe(
         _WIDE_LOGGED.add(-rows)  # AR1 D6: the draft's FP8 experts on the fused finalize all-reduce
         logger.info("Q38_D6_ENGAGED rows=%d", rows)
     hcpf = sys.modules.get("sglang.srt.layers.q38_hcpf")
+    if (fin := q38_fin_f.take()) is not None:  # MOEC8: the engine published into the finalize rings
+        return hcpf.finalize_f(fin, deferred.expert_weights, gate)
     if hcpf is not None:  # LLHC2: the FFN write-back folded into the finalize all-reduce
         if hcpf.wants("ffn", rows):
             return hcpf.finalize(deferred.gemm2_out, deferred.expanded_idx_to_permuted_idx, deferred.expert_weights,

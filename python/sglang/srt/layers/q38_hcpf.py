@@ -263,6 +263,19 @@ def finalize(gemm2_out, idx, weights, shared, gate, comm):
     return y
 
 
+def finalize_f(fin, weights, gate):
+    """MOEC8 F form: the engine published its rows into the rings (q38_fin_f); the folded finalize is reduce-only."""
+    global _arm, _out
+    from sglang.kernels.ops.gemm import hcpf_finred as FR
+
+    (_, rows, R, part, nxt), _arm = _arm, None
+    ring, slot, tids = fin
+    y, comb, yw, ss = FR.finred(ring.buffer, slot, tids, weights, gate, R, part, nxt.hc_norm.weight.data)
+    _out = (y, comb, yw, ss, nxt)
+    _say("ffn-f", rows)
+    return y
+
+
 def combine(block):
     """(combined, y_w) when `block` is the folded all-reduce's output; None otherwise (any arm is dropped)."""
     global _arm, _out, _pend
