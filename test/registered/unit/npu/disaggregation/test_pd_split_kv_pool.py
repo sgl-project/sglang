@@ -391,6 +391,7 @@ class TestPDSplitKVPool(CustomTestCase):
             Scene=SimpleNamespace(SHARED=object()),
             initialize=lambda config: 0,
             empty=allocate,
+            get_dva=lambda address: address,
             sparse_copy=sparse_copy,
         )
         package = ModuleType("memfabric_hybrid")
@@ -433,7 +434,7 @@ class TestPDSplitKVPool(CustomTestCase):
                 )
                 owner = HostKVPool(group=Group(0), **kwargs)
                 peer = HostKVPool(group=Group(1), **kwargs)
-                self.assertEqual(len(allocations), len(widths))
+                self.assertEqual(len(allocations), 1)
                 self.assertEqual(
                     [c[0].data_ptr() for c in owner.buffers],
                     [c[0].data_ptr() for c in peer.buffers],
@@ -466,6 +467,55 @@ class TestPDSplitKVPool(CustomTestCase):
                 self.assertEqual(events, [(0, 0), (1, 0)])
                 for tensor in result:
                     self.assertTrue(torch.all(tensor == 17))
+
+            messages.clear()
+            with patch.object(offload, "get_dva", side_effect=lambda p: p + 4096):
+                owner = HostKVPool(group=Group(0), **kwargs)
+            with (
+                patch.object(offload, "get_dva", side_effect=lambda p: p + 8192),
+                patch(
+                    f"{HostKVPool.__module__}._local_host_address",
+                    side_effect=lambda p: p + 128,
+                ),
+            ):
+                peer = HostKVPool(group=Group(1), **kwargs)
+            for pool, offset in ((owner, 4096), (peer, 8192 - 128)):
+                views = [component[0][1:] for component in pool.buffers]
+                for view in views:
+                    self.assertEqual(
+                        pool.device_address(view), view.data_ptr() + offset
+                    )
+                rows = torch.tensor([0, 1])
+                valid = torch.ones_like(rows, dtype=torch.bool)
+                host_ptrs = torch.cat(
+                    [
+                        view.data_ptr() + rows * view.stride(-2) * view.element_size()
+                        for view in views
+                    ]
+                )
+                other = [torch.empty_like(view) for view in views]
+                for upload in (True, False):
+                    src = host_ptrs.clone() if upload else torch.zeros_like(host_ptrs)
+                    dst = torch.zeros_like(host_ptrs) if upload else host_ptrs.clone()
+                    with (
+                        patch.object(
+                            row_module,
+                            "copy_rows_metadata",
+                            return_value=(src, dst, rows, valid),
+                        ),
+                        patch.object(offload, "sparse_copy", return_value=0),
+                    ):
+                        pool.copy_rows(
+                            views if upload else other,
+                            other if upload else views,
+                            rows,
+                            rows,
+                            valid,
+                        )
+                    self.assertTrue(
+                        torch.equal(src if upload else dst, host_ptrs + offset)
+                    )
+                    self.assertTrue(torch.all((dst if upload else src) == 0))
 
 
 if __name__ == "__main__":

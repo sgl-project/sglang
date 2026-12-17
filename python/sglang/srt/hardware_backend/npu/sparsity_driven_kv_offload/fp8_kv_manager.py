@@ -25,7 +25,9 @@ from sglang.srt.hardware_backend.npu.sparsity_driven_kv_offload.prefill_kv_plan 
 from sglang.srt.runtime_context import get_parallel
 
 
-def copy_fp8_kv_rows(source, destination, src, dst, valid):
+def copy_fp8_kv_rows(
+    source, destination, src, dst, valid, *, src_ptr=None, dst_ptr=None
+):
     """Copy packed FP8 KV rows without interpreting their fields."""
     unidex_copy_inplace(
         source.view(-1, source.shape[-1]),
@@ -36,8 +38,8 @@ def copy_fp8_kv_rows(source, destination, src, dst, valid):
         1,
         1,
         block_dim=48,
-        src_ptr=source.data_ptr() if source.is_cpu else None,
-        dst_ptr=destination.data_ptr() if destination.is_cpu else None,
+        src_ptr=src_ptr,
+        dst_ptr=dst_ptr,
     )
 
 
@@ -97,7 +99,9 @@ class FP8SparseKVCacheManager(FusedSparseKVCacheManager):
             group=get_parallel().attn_tp_group,
         )
         (self.host_kv_buffer,) = self.host_pool.buffers
-        self.dev_ptr_list = [buffer.data_ptr() for buffer in self.host_kv_buffer]
+        self.dev_ptr_list = [
+            self.host_pool.device_address(buf) for buf in self.host_kv_buffer
+        ]
 
     def offload_v2(self, k, k_rope, layer, forward_batch, *, offload_rows=None):
         from sglang.srt.hardware_backend.npu.kv_capability import (
@@ -121,7 +125,14 @@ class FP8SparseKVCacheManager(FusedSparseKVCacheManager):
             offload_rows = self.prepare_offload_rows(k.shape[0], forward_batch)
         src, dst, positions, valid = offload_rows
         if self.host_pool.rank == 0:
-            copy_fp8_kv_rows(current, self.host_kv_buffer[layer_index], src, dst, valid)
+            copy_fp8_kv_rows(
+                current,
+                self.host_kv_buffer[layer_index],
+                src,
+                dst,
+                valid,
+                dst_ptr=self.dev_ptr_list[layer_index],
+            )
         self.host_pool.publish()
 
         if forward_batch.forward_mode.is_extend_without_speculative():
@@ -155,7 +166,14 @@ class FP8SparseKVCacheManager(FusedSparseKVCacheManager):
                 device=self.device,
             )
         if plan.total_pages:
-            copy_fp8_kv_rows(host_kv, packed, plan.source, plan.destination, plan.valid)
+            copy_fp8_kv_rows(
+                host_kv,
+                packed,
+                plan.source,
+                plan.destination,
+                plan.valid,
+                src_ptr=self.dev_ptr_list[layer_id - self.start_layer],
+            )
         return packed.view(torch.float8_e4m3fn)
 
     def _run_copy_sfa(

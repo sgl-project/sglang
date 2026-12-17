@@ -1,3 +1,4 @@
+from functools import lru_cache
 from typing import TYPE_CHECKING, Optional
 
 import torch
@@ -8,6 +9,7 @@ from sglang.srt.eplb.expert_location_dispatch import (
     solve_lplb_prob,
     topk_ids_logical_to_physical,
 )
+from sglang.srt.hardware_backend.npu.utils import is_ascend_910b
 from sglang.srt.layers.moe.topk import (
     StandardTopKOutput,
     _zero_topk_weights_padded_region,
@@ -24,6 +26,14 @@ from sglang.srt.layers.moe.utils import has_per_rank_fused_shared_slots
 if TYPE_CHECKING:
     from sglang.srt.eplb.expert_location_dispatch import ExpertLocationDispatchInfo
     from sglang.srt.layers.moe.topk import TopKConfig, TopKOutput
+
+
+@lru_cache(maxsize=1)
+def _grouped_gating_op():
+    # A2's CANN operator supports grouped softmax/sigmoid routing directly.
+    if is_ascend_910b():
+        return torch.ops.npu.npu_moe_gating_top_k
+    return moe_gating_top_k
 
 
 def fused_topk_npu(
@@ -89,7 +99,8 @@ def fused_topk_npu(
         or topk_config.scoring_func == "sigmoid"
         or num_token_non_padded is not None
     ):
-        topk_weights, topk_ids, _ = moe_gating_top_k(
+        gating_op = _grouped_gating_op()
+        topk_weights, topk_ids, _ = gating_op(
             x=router_logits.to(torch.float32),
             k=k_routed,
             bias=(

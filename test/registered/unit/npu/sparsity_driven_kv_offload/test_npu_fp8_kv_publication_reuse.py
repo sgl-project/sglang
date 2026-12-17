@@ -117,7 +117,7 @@ def test_publication_rows_are_built_once_per_target_forward():
 @pytest.fixture
 def fp8_prefill():
     def copy_fp8_kv_rows_impl(
-        source, destination, source_rows, destination_rows, valid
+        source, destination, source_rows, destination_rows, valid, **kwargs
     ):
         source = source.reshape(-1, PACKED_ROW_BYTES)
         destination = destination.reshape(-1, PACKED_ROW_BYTES)

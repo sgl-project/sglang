@@ -38,7 +38,8 @@ class _FakeEngine:
     def get_rpc_port(self):
         return self._ports.pop(0) if len(self._ports) > 1 else self._ports[0]
 
-    def initialize(self, store_url, session_id, role, npu_id, op_type):
+    def initialize(self, store_url, session_id, role, npu_id, op_type, *, nic=None):
+        self.nic = nic
         self.init_calls.append((store_url, session_id, role, npu_id, op_type))
         return self.init_ret
 
@@ -91,6 +92,12 @@ class TestConstruction(CustomTestCase):
             fake.init_calls,
             [("1.2.3.4:9000", "10.0.0.7:12345", "Prefill", 3, _OpType.SDMA)],
         )
+
+    def test_explicit_transfer_nic(self):
+        nic = "tcp://10.0.0.7:19780"
+        with patch.dict(os.environ, {"MF_TRANS_NIC": nic}):
+            _, fake = _build(DisaggregationMode.PREFILL)
+        self.assertEqual(fake.nic, nic)
 
     def test_decode_role(self):
         engine, fake = _build(DisaggregationMode.DECODE)

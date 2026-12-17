@@ -152,10 +152,9 @@ class TestFusedTopkFastPath(CustomTestCase):
 class TestFusedTopkGroupedPath(CustomTestCase):
     def _run(self, cfg, **kwargs):
         weights, ids, aux = _softmax_result()
+        gating = MagicMock(return_value=(weights, ids, aux))
         with (
-            patch.object(
-                npu_topk, "moe_gating_top_k", return_value=(weights, ids, aux)
-            ) as gating,
+            patch.object(npu_topk, "_grouped_gating_op", return_value=gating),
             patch.object(npu_topk, "_finalize_topk_npu", return_value="final"),
         ):
             npu_topk.fused_topk_npu(None, torch.zeros(1, 2), cfg, **kwargs)

@@ -63,7 +63,9 @@ def fp8_kv_manager(*, page_size=4, resident_rows=4, query_heads=1):
         torch.zeros((budget.host_token_capacity, PACKED_ROW_BYTES), dtype=torch.int8)
         for _ in range(budget.num_layers)
     ]
-    host_pool = SimpleNamespace(buffers=(layers,), rank=1, publish=Mock())
+    host_pool = SimpleNamespace(
+        buffers=(layers,), rank=1, publish=Mock(), device_address=torch.Tensor.data_ptr
+    )
     kernels = {
         "sgl_kernel_npu.sparsity_driven_kv_offload": SimpleNamespace(
             unidex_copy_inplace=Mock()
