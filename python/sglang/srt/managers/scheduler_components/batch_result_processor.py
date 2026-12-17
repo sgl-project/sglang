@@ -589,6 +589,30 @@ class SchedulerBatchResultProcessor:
                     discard_finish_reason = self.get_sampling_mask_finish_reason(
                         status=status
                     )
+                # Advance the grammar FSM before hidden-state capture, output
+                # commit, finish check, and KV release/checkpoint decisions.
+                grammar_rejected = False
+                if (
+                    should_commit_output
+                    and discard_finish_reason is None
+                    and req.grammar is not None
+                    and req.beam_group is None
+                    and not batch.is_prefill_only
+                    and not (
+                        self.uocr_runtime is not None
+                        and self.uocr_runtime.splices_prefill(req)
+                    )
+                ):
+                    if result.output_ids is not None:
+                        grammar_rejected = bool(
+                            result.grammar_rejected_rows is not None
+                            and result.grammar_rejected_rows[i]
+                        )
+                    else:
+                        _, grammar_rejected = self._accept_grammar_tokens(
+                            req, next_token_id
+                        )
+                discard_output = discard_finish_reason is not None or grammar_rejected
                 if (
                     batch.return_hidden_states
                     and logits_output.hidden_states is not None
@@ -600,7 +624,7 @@ class SchedulerBatchResultProcessor:
                         hidden_state_offset=hidden_state_offset,
                         capture_hidden_mode=prefill_hidden_capture_mode,
                         extend_input_len=extend_input_len_per_req[i],
-                        store=(should_commit_output and discard_finish_reason is None),
+                        store=(should_commit_output and not discard_output),
                     )
 
                 if not still_in_batch_rows[i]:
@@ -628,6 +652,8 @@ class SchedulerBatchResultProcessor:
                     if discard_finish_reason is not None:
                         req.request_finish(discard_finish_reason)
                         req.update_finish_state(0)
+                    elif grammar_rejected:
+                        req.update_finish_state(0)
                     elif req.beam_group is not None:
                         # The relay point already replaced the sampled-token
                         # append; the group owns all finish semantics.
@@ -647,6 +673,8 @@ class SchedulerBatchResultProcessor:
                         self._maybe_update_reasoning_tokens(req, next_token_id)
 
                         req.update_finish_state()
+                    if req.grammar is not None:
+                        req.grammar.finished = req.finished()
                     # A mixed spec tail committed its pending bonus token; advance
                     # so the next spec prepare_for_decode reserves from the right base.
                     if (
@@ -657,7 +685,7 @@ class SchedulerBatchResultProcessor:
                     ):
                         req.kv.commit_decode(1)
                     if req.finished():
-                        if discard_finish_reason is None:
+                        if not discard_output:
                             self._maybe_collect_routed_experts(req)
                             self._maybe_collect_indexer_topk(req)
                         if batch.decoding_reqs and req in batch.decoding_reqs:
@@ -666,7 +694,7 @@ class SchedulerBatchResultProcessor:
                             partial(
                                 self.request_retirer.release,
                                 req,
-                                checkpoint=discard_finish_reason is None,
+                                checkpoint=not discard_output,
                             )
                         )
                         req.time_stats.set_completion_time()
@@ -685,7 +713,7 @@ class SchedulerBatchResultProcessor:
                     elif batch.forward_mode.is_mixed():
                         self._mamba_mixed_decode_update(req, batch, i)
 
-                    if discard_finish_reason is None:
+                    if not discard_output:
                         self._maybe_collect_customized_info(i, req, logits_output)
 
                     if batch.return_logprob:
@@ -697,25 +725,15 @@ class SchedulerBatchResultProcessor:
                             extend_logprob_start_len_per_req=extend_logprob_start_len_per_req,
                             next_token_ids=next_token_ids,
                             logprob_pt=logprob_pt,
-                            store=discard_finish_reason is None,
+                            store=not discard_output,
                             prefix_len=batch.prefix_lens[i],
                         )
 
-                    if discard_finish_reason is not None:
+                    if discard_output:
                         continue
 
                     if req.return_sampling_mask:
                         self.add_sampling_mask_return_values(i, req, logits_output)
-
-                    if req.grammar is not None:
-                        self._apply_prefill_grammar(
-                            req=req,
-                            next_token_id=next_token_id,
-                            # The sampling barrier may have advanced the FSM over
-                            # this token; a prefill-only batch sampled no token.
-                            advance=result.output_ids is None
-                            and not batch.is_prefill_only,
-                        )
 
                 else:
                     # being chunked reqs' prefill is not finished
@@ -1052,29 +1070,6 @@ class SchedulerBatchResultProcessor:
             batch.spec_info,
         )
 
-    def _apply_prefill_grammar(
-        self, *, req: Req, next_token_id: int, advance: bool
-    ) -> None:
-        if advance:
-            # FIXME: this try-except block is for handling unexpected xgrammar issue.
-            try:
-                req.grammar.accept_token(next_token_id)
-            except ValueError as e:
-                # Grammar accept_token can raise ValueError if the token is not in the
-                # grammar. This can happen if the grammar is not set correctly or the
-                # token is invalid.
-                logger.error(
-                    f"Grammar accept_token failed for req {req.rid} with token {next_token_id}: {e}"
-                )
-                req.request_finish(
-                    FINISH_ABORT(
-                        f"Grammar accept_token failed: {e}",
-                        HTTPStatus.INTERNAL_SERVER_ERROR,
-                        "InternalServerError",
-                    )
-                )
-        req.grammar.finished = req.finished()
-
     def _apply_chunked_prefill_logprobs(
         self,
         *,
@@ -1237,16 +1232,26 @@ class SchedulerBatchResultProcessor:
                     )
                 output_ids.append(run)
         else:
+            is_prefill_only = getattr(batch, "is_prefill_only", False)
             for i, req in enumerate(batch.reqs):
                 if req is batch.chunked_req:
                     output_ids.append([])
                     continue
-                if req.grammar is not None and still_in_batch_rows[i]:
-                    self._accept_grammar_tokens(req, next_token_ids[i])
                 if self.uocr_runtime is not None and self.uocr_runtime.splices_prefill(
                     req
                 ):
                     output_ids.append([])
+                    continue
+                if (
+                    req.grammar is not None
+                    and still_in_batch_rows[i]
+                    and req.beam_group is None
+                    and not is_prefill_only
+                ):
+                    retained, grammar_rejected_rows[i] = self._accept_grammar_tokens(
+                        req, next_token_ids[i]
+                    )
+                    output_ids.append(retained)
                 else:
                     output_ids.append([next_token_ids[i]])
         result.output_ids = output_ids
