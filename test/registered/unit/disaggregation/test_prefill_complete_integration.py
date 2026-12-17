@@ -133,6 +133,8 @@ class TestAllocationIntegration(CustomTestCase):
         mgr.required_prefill_response_num_table = {}
         mgr.prefill_response_tracker = defaultdict(set)
         mgr.addr_to_rooms_tracker = defaultdict(set)
+        # Guards the room tracker, as on a real decode.
+        mgr.connection_lock = threading.Lock()
         mgr.defer_decode_allocation = True
         mgr.deferred_bootstrap = DeferredBootstrap(8) if ip == "prefill" else None
         mgr.enable_trace = False
