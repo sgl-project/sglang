@@ -2021,17 +2021,41 @@ def _mask_topk_ids_padded_region(
         topk_ids[_padded_row_mask(topk_ids, num_token_non_padded), :] = fill_value
 
 
-def _resolve_dp_real_rows() -> Optional[torch.Tensor]:
-    """Real rows per DP rank when the MoE input is a MAX_LEN DP gather."""
+def supports_ragged_moe_padding(config: TopKConfig) -> bool:
+    # Only standard ID/weight pairs with a runner that accepts dropped routes.
+    return (
+        config.runner_backend is not None
+        and (
+            config.runner_backend.is_triton()
+            # EP already handles non-local IDs as -1. Some non-EP DeepGEMM
+            # paths assume every ID is valid.
+            or (config.runner_backend.is_deep_gemm() and get_parallel().moe_ep_size > 1)
+        )
+        and config.output_format == TopKOutputFormat.STANDARD
+        and config.use_grouped_topk
+        and config.correction_bias is not None
+        and config.custom_routing_function is None
+        and not config.shared_experts.use_waterfill
+    )
+
+
+def _resolve_dp_real_rows(config: TopKConfig, num_rows: int) -> Optional[torch.Tensor]:
+    """Live prefixes of a DP gather or a single compact verify tier."""
     if not has_forward_context():
         return None
-    get_rows = get_forward_context().moe_dp_real_rows
+    ctx = get_forward_context()
+    # A model may mix runners or route a local slice of the graph input.
+    if ctx.ragged_moe_num_tokens is not None and (
+        num_rows != ctx.ragged_moe_num_tokens or not supports_ragged_moe_padding(config)
+    ):
+        return None
+    get_rows = ctx.moe_dp_real_rows
     return get_rows() if get_rows is not None else None
 
 
 @dataclass
 class _DpPadRows:
-    """The padding rows of a MAX_LEN DP gather, to route to no expert.
+    """The padding rows of equal-sized MoE input slots, to route to no expert.
 
     ``masked`` is set once a router call has done it, so select_experts skips its
     own mask launch.
@@ -3105,10 +3129,22 @@ def select_experts(
     packed_topk = None
     # True when the router itself masked rows >= num_token_non_padded.
     padded_rows_masked = False
-    # The padding rows of a MAX_LEN DP gather (CUDA), routed to no expert by the
+    # The padding rows of equal-sized MoE input slots (CUDA), routed to no expert by the
     # router where it can and by one mask launch after post-processing otherwise.
-    dp_real_rows = _resolve_dp_real_rows() if _is_cuda else None
-    dp_pad_rows = _DpPadRows(dp_real_rows) if dp_real_rows is not None else None
+    dp_real_rows = (
+        _resolve_dp_real_rows(topk_config, hidden_states.shape[0]) if _is_cuda else None
+    )
+    # EPLB indexes the logical expert table. Let the final mask run after
+    # remapping instead of feeding a negative index into the table or LP solver.
+    dp_pad_rows = (
+        _DpPadRows(dp_real_rows)
+        if dp_real_rows is not None
+        and (
+            expert_location_dispatch_info is None
+            or get_forward_context().ragged_moe_num_tokens is None
+        )
+        else None
+    )
 
     simulate_uniform_experts = envs.SGLANG_SIMULATE_UNIFORM_EXPERTS.get()
     simulate_round_robin_experts = envs.SGLANG_SIMULATE_ROUND_ROBIN_EXPERTS.get()
