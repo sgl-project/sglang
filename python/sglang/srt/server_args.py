@@ -341,6 +341,9 @@ class ServerArgs:
                     attention_backend=cfg.attention_backend,
                     prefill_attention_backend=cfg.prefill_attention_backend,
                     decode_attention_backend=cfg.decode_attention_backend,
+                    load_format=cfg.load_format,
+                    kv_cache_dtype=cfg.kv_cache_dtype,
+                    enable_fp32_lm_head=cfg.enable_fp32_lm_head,
                 )
         except BaseException:
             self._resolution_failed = True

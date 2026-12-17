@@ -1,7 +1,10 @@
 """Tests for the standard Torch-owned MPS runtime contract."""
 
+import json
+import tempfile
 import types
 import unittest
+from pathlib import Path
 from unittest import mock
 
 import torch
@@ -115,6 +118,68 @@ class TestMpsRuntime(CustomTestCase):
                     ),
                 )
             )
+
+    @unittest.skipUnless(torch.backends.mps.is_available(), "Requires Torch MPS")
+    def test_packed_qwen3_checkpoint_resolution(self):
+        from sglang.srt.arg_groups.model_override_base import model_config_of
+        from sglang.srt.configs.load_config import LoadConfig
+        from sglang.srt.layers.quantization.mlx_affine import MlxAffineInt4Config
+        from sglang.srt.model_loader.weight_utils import get_quant_config
+        from sglang.srt.server_args import ServerArgs
+
+        def resolve(metadata, *, device="mps", **options):
+            with tempfile.TemporaryDirectory() as directory:
+                config = {
+                    "architectures": ["Qwen3ForCausalLM"],
+                    "model_type": "qwen3",
+                    "torch_dtype": "bfloat16",
+                    "tie_word_embeddings": True,
+                    **metadata,
+                }
+                Path(directory, "config.json").write_text(json.dumps(config))
+                args = ServerArgs(model_path=directory, device=device, **options)
+                args.resolve_once()
+                model = model_config_of(args)
+                return get_quant_config(model, LoadConfig(), {})
+
+        q4 = {"bits": 4, "group_size": 64}
+        for fields in (
+            {"quantization": q4},
+            {"quantization_config": q4},
+            {"quantization": q4, "quantization_config": q4},
+        ):
+            with self.subTest(fields=fields):
+                self.assertIsInstance(resolve(fields), MlxAffineInt4Config)
+
+        # The CPU memory probe uses Linux lscpu, unavailable on macOS.
+        with (
+            mock.patch(
+                "sglang.srt.arg_groups.memory_hook.get_device_memory_capacity",
+                return_value=16384,
+            ),
+            self.assertRaisesRegex(ValueError, "device mps"),
+        ):
+            resolve(
+                {"quantization_config": q4},
+                device="cpu",
+                attention_backend="torch_native",
+            )
+        with self.assertRaisesRegex(ValueError, "unquant"):
+            resolve({"quantization_config": q4}, quantization="unquant")
+        with self.assertRaisesRegex(ValueError, "dictionary"):
+            resolve({"quantization_config": q4, "quantization": "invalid"})
+        with self.assertRaisesRegex(ValueError, "prepacked"):
+            resolve({}, quantization="mlx_q4")
+        with self.assertRaisesRegex(ValueError, "group_size=64"):
+            resolve(
+                {"quantization": dict(q4, group_size=128), "quantization_config": q4}
+            )
+        with self.assertRaisesRegex(ValueError, "tied embeddings"):
+            resolve({"quantization_config": q4, "tie_word_embeddings": False})
+        with self.assertRaisesRegex(ValueError, "BF16"):
+            resolve({"quantization_config": q4}, dtype="float16")
+        with self.assertRaisesRegex(ValueError, "load-format"):
+            resolve({"quantization_config": q4}, load_format="dummy")
 
     def test_unlimited_ocr_v2_has_an_mps_contract(self):
         def config(arch, quantization=None):

@@ -175,6 +175,14 @@ def handle_model_specific_adjustments(server_args: Any):
 
     model_config = model_config_of(server_args)
     hf_config = model_config.hf_config
+    if getattr(model_config, "quantization", None) == "mlx_q4" and not use_mlx():
+        if cfg.device != "mps":
+            raise ValueError("Packed mlx_q4 weights require --device mps")
+        if server_args._quantization_explicitly_unset:
+            raise ValueError(
+                "Cannot load a packed mlx_q4 checkpoint with --quantization unquant"
+            )
+
     nemotron_decision = is_nemotron_decision(hf_config)
     model_arch = (
         "NemotronForDecision" if nemotron_decision else hf_config.architectures[0]
