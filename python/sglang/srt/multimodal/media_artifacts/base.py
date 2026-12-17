@@ -61,7 +61,6 @@ from sglang.srt.multimodal.modality import Modality, MultimodalInputFormat
 # Arbitrary; each retry needs a new owner whose other input fails too. After
 # these, a request computes what is left itself.
 _MISS_CLAIM_ATTEMPTS = 3
-_UNSET = object()
 
 
 @runtime_checkable
@@ -257,11 +256,9 @@ class MediaArtifactCacheMixin:
         feature: Any,
         metadata: Optional[Mapping[str, Any]] = None,
         modality: Modality = Modality.IMAGE,
-        existing_hash: Optional[int] = None,
     ) -> int:
         """Compute the canonical 256-bit media identity matching uncached items."""
         identity = resolve_multimodal_item_identity(
-            existing_hash=existing_hash,
             feature=feature,
             precomputed_embeddings=None,
             modality=modality.name,
@@ -273,22 +270,19 @@ class MediaArtifactCacheMixin:
 
     def build_mm_item(
         self,
-        artifact: MediaArtifact,
+        artifact: TensorMediaArtifact,
         *,
         offsets: list[tuple[int, int]],
         modality: Modality = Modality.IMAGE,
-        feature: Any = _UNSET,
     ) -> MultimodalDataItem:
         """Materialize a request-owned MultimodalDataItem from a cached artifact."""
-        item_feature = artifact.feature if feature is _UNSET else feature
-        metadata = getattr(artifact, "model_specific_data", None)
         item = MultimodalDataItem(
             modality=modality,
-            feature=item_feature,
+            feature=artifact.feature,
             offsets=offsets,
-            model_specific_data=deepcopy(metadata) if metadata is not None else {},
+            model_specific_data=deepcopy(artifact.model_specific_data),
+            processor_fingerprint=self.processor_fingerprint,
         )
-        item.processor_fingerprint = self.processor_fingerprint
         item.set_identity(artifact.feature_hash.to_bytes(32, "big"))
         return item
 
@@ -564,9 +558,6 @@ class MediaArtifactCacheMixin:
         resolved_by_key: dict[str, MediaArtifact] = {}
         pending_keys = list(first_index_by_key)
         abandoned_generation: Optional[int] = None
-        preprocess_kwargs_by_key: dict[str, Mapping[str, Any]] = {
-            key: item_kwargs[index] for key, index in first_index_by_key.items()
-        }
         for attempt in range(_MISS_CLAIM_ATTEMPTS + 1):
             pending_keys, abandoned_generation = await self._claim_and_resolve_misses(
                 pending_keys,
@@ -578,7 +569,7 @@ class MediaArtifactCacheMixin:
                 previous_metadata=previous_metadata,
                 resolved_by_key=resolved_by_key,
                 modality=modality,
-                preprocess_kwargs_by_key=preprocess_kwargs_by_key,
+                item_kwargs=item_kwargs,
             )
             if not pending_keys:
                 break
@@ -605,7 +596,7 @@ class MediaArtifactCacheMixin:
         previous_metadata: Mapping[str, MediaArtifact],
         resolved_by_key: dict[str, MediaArtifact],
         modality: Modality,
-        preprocess_kwargs_by_key: Mapping[str, Mapping[str, Any]],
+        item_kwargs: Sequence[Mapping[str, Any]],
     ) -> tuple[list[str], Optional[int]]:
         """Compute the misses this request claims and wait for the others.
 
@@ -638,7 +629,7 @@ class MediaArtifactCacheMixin:
                     previous_metadata,
                     resolved_by_key,
                     modality,
-                    preprocess_kwargs_by_key,
+                    item_kwargs,
                 )
             )
             # shared work outlives cancellation of this request
@@ -691,17 +682,19 @@ class MediaArtifactCacheMixin:
         entries = []
         for source, future in zip(media_data, load_futures):
             snapshot, media = await worker_result(future, load_futures)
+            preprocess_kwargs = dict(self.artifact_preprocess_kwargs(source, modality))
             entries.append(
                 MediaArtifactInput(
                     content_digest=snapshot.content_digest,
                     artifact_key=self._artifact_key(
-                        snapshot.content_digest, source, modality=modality
+                        snapshot.content_digest,
+                        source,
+                        modality=modality,
+                        preprocess_kwargs=preprocess_kwargs,
                     ),
                     modality=modality,
                     media=media,
-                    preprocess_kwargs=dict(
-                        self.artifact_preprocess_kwargs(source, modality)
-                    ),
+                    preprocess_kwargs=preprocess_kwargs,
                 )
             )
 
@@ -740,7 +733,7 @@ class MediaArtifactCacheMixin:
         previous_metadata: Mapping[str, MediaArtifact],
         resolved_by_key: dict[str, MediaArtifact],
         modality: Modality,
-        preprocess_kwargs_by_key: Optional[Mapping[str, Mapping[str, Any]]] = None,
+        item_kwargs: Sequence[Mapping[str, Any]],
     ) -> None:
         """Decode and preprocess claimed misses, then wake concurrent waiters.
 
@@ -765,20 +758,20 @@ class MediaArtifactCacheMixin:
                 for snapshot in missed_snapshots
             ]
             await wait_for_all(decodes)
-            kwargs_by_key = preprocess_kwargs_by_key or {}
             missed_media = []
             for missed, snapshot, future in zip(
                 misses_to_compute, missed_snapshots, decodes
             ):
                 failing_key = missed.key
                 media = await worker_result(future, decodes)
+                index = first_index_by_key[missed.key]
                 missed_media.append(
                     MediaArtifactInput(
                         content_digest=snapshot.content_digest,
                         artifact_key=missed.key,
                         modality=modality,
                         media=media,
-                        preprocess_kwargs=dict(kwargs_by_key.get(missed.key, {})),
+                        preprocess_kwargs=dict(item_kwargs[index]),
                     )
                 )
 

@@ -99,15 +99,56 @@ class Inkling2MultimodalProcessor(MediaArtifactCacheMixin, BaseMultimodalProcess
         )
         return payload
 
-    def decode_media_snapshot(
-        self, snapshot: MediaSnapshot, modality: Modality
-    ) -> Any:
+    def decode_media_snapshot(self, snapshot: MediaSnapshot, modality: Modality) -> Any:
         if modality != Modality.IMAGE:
             raise ValueError("Inkling2 supports text and images only")
         # Pass raw bytes or PIL.Image directly to Inkling2ImageProcessor so its
         # RGBA checkerboard overlay, truncated-JPEG handling, and non-EXIF
         # decoding remain identical to assemble().
         return snapshot.data
+
+    def _split_preprocessed_images(
+        self, images: Sequence[Any]
+    ) -> list[tuple[torch.Tensor, dict[str, torch.Tensor], int]]:
+        features = self.image_processor.preprocess(list(images))
+        results: list[tuple[torch.Tensor, dict[str, torch.Tensor], int]] = []
+        patch_offset = 0
+        for index, num_tokens_raw in enumerate(features["num_tokens"]):
+            num_tokens = int(num_tokens_raw)
+            patches = features["vision_patches_bthwc"][
+                patch_offset : patch_offset + num_tokens
+            ].clone()
+            metadata = {
+                "vision_grid_thw": features["vision_grid_thw"][
+                    index : index + 1
+                ].clone(),
+                "vision_original_thw": features["vision_original_thw"][
+                    index : index + 1
+                ].clone(),
+            }
+            patch_offset += num_tokens
+            results.append((patches, metadata, num_tokens))
+        return results
+
+    def _expand_image_placeholders(
+        self, input_ids: Sequence[int], token_counts: Sequence[int]
+    ) -> tuple[list[int], list[tuple[int, int]]]:
+        count = sum(1 for token in input_ids if token == self.IMAGE_TOKEN_ID)
+        if count != len(token_counts):
+            raise ValueError(
+                f"Image placeholder count {count} does not match image count {len(token_counts)}"
+            )
+        output: list[int] = []
+        offsets: list[tuple[int, int]] = []
+        for token in input_ids:
+            if token != self.IMAGE_TOKEN_ID:
+                output.append(token)
+                continue
+            num_tokens = token_counts[len(offsets)]
+            start = len(output)
+            output.extend([self.IMAGE_TOKEN_ID] * num_tokens)
+            offsets.append((start, len(output) - 1))
+        return output, offsets
 
     def prepare_artifact_batch(
         self,
@@ -117,41 +158,30 @@ class Inkling2MultimodalProcessor(MediaArtifactCacheMixin, BaseMultimodalProcess
     ) -> list[TensorMediaArtifact]:
         if not entries:
             return []
-        features = self.image_processor.preprocess([entry.media for entry in entries])
+        preprocessed = self._split_preprocessed_images(
+            [entry.media for entry in entries]
+        )
         artifacts: list[TensorMediaArtifact] = []
-        patch_offset = 0
-        for index, entry in enumerate(entries):
-            num_tokens = int(features["num_tokens"][index])
-            patches = features["vision_patches_bthwc"][
-                patch_offset : patch_offset + num_tokens
-            ].clone()
-            grid = features["vision_grid_thw"][index : index + 1].clone()
-            original = features["vision_original_thw"][index : index + 1].clone()
-            patch_offset += num_tokens
-            model_specific_data = {
-                "vision_grid_thw": grid,
-                "vision_original_thw": original,
-            }
+        for entry, (patches, metadata, num_tokens) in zip(entries, preprocessed):
             # Match assemble() + finalize_cache_identities(): MultimodalDataItem.__post_init__
             # derives the unbound identity from the 256-bit hash, then bind_processor_fingerprint()
             # scopes it to self.processor_fingerprint.
             unbound_item = MultimodalDataItem(
                 modality=Modality.IMAGE,
                 feature=patches,
-                hash=resolve_multimodal_item_hash(feature=[patches, grid]),
-                model_specific_data=model_specific_data,
+                hash=resolve_multimodal_item_hash(
+                    feature=[patches, metadata["vision_grid_thw"]]
+                ),
+                model_specific_data=metadata,
             )
-            if self.processor_fingerprint is not None:
-                unbound_item.bind_processor_fingerprint(self.processor_fingerprint)
-            else:
-                unbound_item.set_pad_value()
+            unbound_item.bind_processor_fingerprint(self.processor_fingerprint)
             artifacts.append(
                 TensorMediaArtifact(
                     content_digest=entry.content_digest,
                     artifact_key=entry.artifact_key,
                     feature_hash=int.from_bytes(unbound_item.identity, "big"),
                     feature=patches,
-                    model_specific_data=model_specific_data,
+                    model_specific_data=metadata,
                     num_tokens=num_tokens,
                 )
             )
@@ -159,27 +189,15 @@ class Inkling2MultimodalProcessor(MediaArtifactCacheMixin, BaseMultimodalProcess
 
     def compose_image_artifacts(
         self,
-        input_ids: list[int],
+        input_ids: Sequence[int],
         artifacts: Sequence[TensorMediaArtifact],
     ) -> MultimodalProcessorOutput:
-        count = input_ids.count(self.IMAGE_TOKEN_ID)
-        if count != len(artifacts):
-            raise ValueError(
-                f"Image placeholder count {count} does not match image count {len(artifacts)}"
-            )
-        items: list[MultimodalDataItem] = []
-        output: list[int] = []
-        for token in input_ids:
-            if token != self.IMAGE_TOKEN_ID:
-                output.append(token)
-                continue
-            artifact = artifacts[len(items)]
-            assert artifact.num_tokens is not None
-            start = len(output)
-            output.extend([self.IMAGE_TOKEN_ID] * artifact.num_tokens)
-            items.append(
-                self.build_mm_item(artifact, offsets=[(start, len(output) - 1)])
-            )
+        token_counts = [int(artifact.num_tokens) for artifact in artifacts]
+        output, offsets = self._expand_image_placeholders(input_ids, token_counts)
+        items = [
+            self.build_mm_item(artifact, offsets=[offset])
+            for artifact, offset in zip(artifacts, offsets)
+        ]
         return MultimodalProcessorOutput(
             input_ids=output, mm_items=items, im_token_id=self.IMAGE_TOKEN_ID
         )
@@ -191,39 +209,24 @@ class Inkling2MultimodalProcessor(MediaArtifactCacheMixin, BaseMultimodalProcess
             raise ValueError(
                 f"Image placeholder count {count} does not match image count {len(images)}"
             )
-        features = self.image_processor.preprocess(
+        preprocessed = self._split_preprocessed_images(
             [_resolve_image(image) for image in images]
         )
-        items = []
-        output = []
-        patch_offset = 0
-        for token in input_ids:
-            if token != self.IMAGE_TOKEN_ID:
-                output.append(token)
-                continue
-            index = len(items)
-            num_tokens = features["num_tokens"][index]
-            start = len(output)
-            output.extend([self.IMAGE_TOKEN_ID] * num_tokens)
-            patches = features["vision_patches_bthwc"][
-                patch_offset : patch_offset + num_tokens
-            ]
-            grid = features["vision_grid_thw"][index : index + 1]
-            items.append(
-                MultimodalDataItem(
-                    modality=Modality.IMAGE,
-                    feature=patches,
-                    hash=resolve_multimodal_item_hash(feature=[patches, grid]),
-                    offsets=[(start, len(output) - 1)],
-                    model_specific_data={
-                        "vision_grid_thw": grid,
-                        "vision_original_thw": features["vision_original_thw"][
-                            index : index + 1
-                        ],
-                    },
-                )
+        output, offsets = self._expand_image_placeholders(
+            input_ids, [num_tokens for _, _, num_tokens in preprocessed]
+        )
+        items = [
+            MultimodalDataItem(
+                modality=Modality.IMAGE,
+                feature=patches,
+                hash=resolve_multimodal_item_hash(
+                    feature=[patches, metadata["vision_grid_thw"]]
+                ),
+                offsets=[offset],
+                model_specific_data=metadata,
             )
-            patch_offset += num_tokens
+            for (patches, metadata, _), offset in zip(preprocessed, offsets)
+        ]
         return MultimodalProcessorOutput(
             input_ids=output, mm_items=items, im_token_id=self.IMAGE_TOKEN_ID
         )
@@ -299,7 +302,6 @@ class Inkling2MultimodalProcessor(MediaArtifactCacheMixin, BaseMultimodalProcess
             artifacts = await self.prepare_media_artifacts(
                 images,
                 content_hashes=getattr(request_obj, "mm_content_hashes", None),
-                modality=Modality.IMAGE,
             )
             return self.compose_image_artifacts(input_ids_list, artifacts)
         return await asyncio.get_running_loop().run_in_executor(

@@ -16,7 +16,7 @@ from urllib.parse import unquote, urlparse
 import numpy as np
 import torch
 import transformers
-from PIL import Image
+from PIL import ExifTags, Image
 
 from sglang.srt.environ import envs
 from sglang.srt.multimodal.cache.digest import dataclass_items, structured_digest
@@ -94,10 +94,16 @@ def _snapshot_pil(image: Image.Image) -> MediaSnapshot:
         transparency_payload = (
             f"{type(transparency).__name__}:{transparency!r}".encode()
         )
+    try:
+        raw_orientation = snapshot.getexif().get(ExifTags.Base.Orientation, 1)
+        orientation = raw_orientation if raw_orientation in (2, 3, 4, 5, 6, 7, 8) else 1
+    except Exception:
+        orientation = 1
     digest = _hash_parts(
         b"pil",
         snapshot.mode.encode(),
         json.dumps(snapshot.size).encode(),
+        f"orientation:{orientation}".encode(),
         palette_mode,
         palette,
         transparency_payload,

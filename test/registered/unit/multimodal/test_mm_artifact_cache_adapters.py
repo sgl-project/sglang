@@ -8,9 +8,11 @@ from unittest.mock import patch
 
 import pytest
 import torch
-from PIL import Image
+from PIL import ExifTags, Image
+from transformers.feature_extraction_utils import BatchFeature
 
 from sglang.srt.managers.req_types import MultimodalProcessorOutput
+from sglang.srt.multimodal.cache import snapshot_media
 from sglang.srt.multimodal.inkling2.image_processing import Inkling2ImageProcessor
 from sglang.srt.multimodal.inkling2.processor import Inkling2MultimodalProcessor
 from sglang.srt.multimodal.media_artifacts import TensorMediaArtifact
@@ -32,6 +34,14 @@ def _png_data_url(
     buf = io.BytesIO()
     Image.new(mode, (width, height), color).save(buf, format="PNG")
     return "data:image/png;base64," + base64.b64encode(buf.getvalue()).decode("ascii")
+
+
+def _pil_with_exif_orientation(width: int, height: int, orientation: int) -> Image.Image:
+    img = Image.new("RGB", (width, height), (30, 90, 150))
+    exif = Image.Exif()
+    exif[ExifTags.Base.Orientation] = orientation
+    img.info["exif"] = exif.tobytes()
+    return img
 
 
 class _StubTokenizer:
@@ -80,16 +90,14 @@ class _StubImageProcessor:
     def __init__(self, patch_size: int = 14, merge_size: int = 2):
         self.patch_size = patch_size
         self.merge_size = merge_size
-        self.calls: list[list[tuple[int, int]]] = []
 
     def __call__(self, images, return_tensors="pt", **kwargs):
         if not isinstance(images, list):
             images = [images]
-        sizes = [img.size for img in images]
-        self.calls.append(sizes)
         grids = []
         chunks = []
-        for w, h in sizes:
+        for img in images:
+            w, h = img.size
             gh = max(
                 self.merge_size,
                 (h // self.patch_size) // self.merge_size * self.merge_size,
@@ -146,17 +154,7 @@ class _StubHfProcessor:
             out["input_ids"] = self.tokenizer(prompt, return_tensors=return_tensors)[
                 "input_ids"
             ]
-        return out
-
-
-class _CountingInkling2ImageProcessor(Inkling2ImageProcessor):
-    def __init__(self):
-        super().__init__()
-        self.calls: list[int] = []
-
-    def preprocess(self, images, *args, **kwargs):
-        self.calls.append(len(images))
-        return super().preprocess(images, *args, **kwargs)
+        return BatchFeature(out)
 
 
 class _DummyConfig(SimpleNamespace):
@@ -236,14 +234,18 @@ def _make_processor(model: str, *, cache_mb: int, mm_process_config=None):
                     video_start_token_id=2005,
                     video_end_token_id=2006,
                     vision_config=_DummyConfig(spatial_merge_size=2),
-                    text_config=_DummyConfig(rope_scaling=None, rope_parameters=None),
+                    text_config=_DummyConfig(
+                        rope_scaling={"mrope_section": [8, 12, 12]},
+                        rope_parameters=None,
+                    ),
                 )
                 proc = Glm4vImageProcessor(hf_cfg, server_args, hf_proc, "default")
                 proc.bind_model_dtype(torch.bfloat16)
             elif model == "inkling2":
                 tok = _StubTokenizer({"<img/>": INKLING_IMAGE_TOKEN_ID})
-                ip = _CountingInkling2ImageProcessor()
-                hf_proc = SimpleNamespace(tokenizer=tok, image_processor=ip)
+                hf_proc = SimpleNamespace(
+                    tokenizer=tok, image_processor=Inkling2ImageProcessor()
+                )
                 hf_cfg = _DummyConfig(
                     model_type="inkling2",
                     architectures=["Inkling2ForConditionalGeneration"],
@@ -270,14 +272,11 @@ def _make_processor(model: str, *, cache_mb: int, mm_process_config=None):
             yield proc
         finally:
             if proc is not None:
-                for attr in ("io_executor", "cpu_executor", "hash_executor"):
-                    ex = getattr(proc, attr, None)
-                    if ex is not None and hasattr(ex, "shutdown"):
-                        ex.shutdown()
+                proc.shutdown()
             reset_context()
 
 
-def _run_model(proc, model: str, images: list[ImageData]) -> MultimodalProcessorOutput:
+def _run_model(proc, model: str, images: list) -> MultimodalProcessorOutput:
     if model == "m3":
         prompt = " ".join("]<]image[>[" for _ in images)
         out = asyncio.run(
@@ -326,6 +325,25 @@ def _run_model(proc, model: str, images: list[ImageData]) -> MultimodalProcessor
     return out
 
 
+def _assert_metadata_equal(expected: dict, actual: dict) -> None:
+    assert expected.keys() == actual.keys()
+    for key in expected:
+        ev, av = expected[key], actual[key]
+        if isinstance(ev, torch.Tensor):
+            assert isinstance(av, torch.Tensor)
+            assert torch.equal(ev, av)
+        else:
+            assert ev == av
+
+
+def _assert_optional_tensor_equal(expected, actual) -> None:
+    if expected is None:
+        assert actual is None
+    else:
+        assert actual is not None
+        assert torch.equal(expected, actual)
+
+
 def _assert_outputs_equal(
     expected: MultimodalProcessorOutput, actual: MultimodalProcessorOutput
 ) -> None:
@@ -339,6 +357,11 @@ def _assert_outputs_equal(
         assert exp_item.identity == act_item.identity
         assert exp_item.hash == act_item.hash
         assert exp_item.pad_values == act_item.pad_values
+        _assert_metadata_equal(exp_item.model_specific_data, act_item.model_specific_data)
+    _assert_optional_tensor_equal(expected.mrope_positions, actual.mrope_positions)
+    _assert_optional_tensor_equal(
+        expected.mrope_position_delta, actual.mrope_position_delta
+    )
     assert MultimodalProcessorOutput.build_padded_input_ids(
         expected.input_ids, expected.mm_items
     ) == MultimodalProcessorOutput.build_padded_input_ids(
@@ -359,16 +382,17 @@ def test_cache_off_on_full_parity(model: str):
         )
 
     with _make_processor(model, cache_mb=64, mm_process_config=mm_cfg) as cached:
+        cache = cached.mm_preprocess_cache
         cold = _run_model(cached, model, [ImageData(url=img_a)])
-        assert len(cached.mm_preprocess_cache) == 1
+        assert cache.hits == 0
 
         hit = _run_model(cached, model, [ImageData(url=img_a)])
-        assert len(cached.mm_preprocess_cache) == 1
+        assert cache.hits == 1
 
         partial = _run_model(
             cached, model, [ImageData(url=img_a), ImageData(url=img_b)]
         )
-        assert len(cached.mm_preprocess_cache) == 2
+        assert cache.hits == 2
 
     _assert_outputs_equal(off_single, cold)
     _assert_outputs_equal(off_single, hit)
@@ -382,6 +406,7 @@ def test_m3_max_long_side_pixel_isolates_cache_keys():
         out_small = _run_model(
             proc, "m3", [ImageData(url=img, max_long_side_pixel=280)]
         )
+        assert proc.mm_preprocess_cache.hits == 0
         assert len(proc.mm_preprocess_cache) == 2
         assert out_default.input_ids != out_small.input_ids
         assert out_default.mm_items[0].identity != out_small.mm_items[0].identity
@@ -394,9 +419,27 @@ def test_inkling2_rgba_checkerboard_parity():
     with _make_processor("inkling2", cache_mb=64) as cached:
         cold = _run_model(cached, "inkling2", [ImageData(url=img_rgba)])
         hit = _run_model(cached, "inkling2", [ImageData(url=img_rgba)])
-        assert len(cached.mm_preprocess_cache) == 1
+        assert cached.mm_preprocess_cache.hits == 1
     _assert_outputs_equal(off_out, cold)
     _assert_outputs_equal(off_out, hit)
+
+
+def test_pil_exif_orientation_isolates_cache_identity():
+    img_normal = _pil_with_exif_orientation(168, 84, 1)
+    img_rotated = _pil_with_exif_orientation(168, 84, 6)
+    assert (
+        snapshot_media(img_normal).content_digest
+        != snapshot_media(img_rotated).content_digest
+    )
+
+    with _make_processor("glm4v", cache_mb=64) as proc:
+        out_normal = _run_model(proc, "glm4v", [img_normal])
+        out_rotated = _run_model(proc, "glm4v", [img_rotated])
+        assert proc.mm_preprocess_cache.hits == 0
+        assert not torch.equal(
+            out_normal.mm_items[0].model_specific_data["image_grid_thw"],
+            out_rotated.mm_items[0].model_specific_data["image_grid_thw"],
+        )
 
 
 def test_is_preprocessed_input_inherits_base_format_check():

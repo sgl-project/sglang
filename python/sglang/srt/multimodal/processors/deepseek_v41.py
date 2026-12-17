@@ -136,30 +136,28 @@ class DeepseekV41ImageProcessor(MediaArtifactCacheMixin, BaseMultimodalProcessor
 
     def compose_image_artifacts(
         self,
-        ids: Sequence[int],
+        input_ids: Sequence[int],
         artifacts: Sequence[TensorMediaArtifact],
     ) -> MultimodalProcessorOutput:
         tokens: list[int] = []
         items: list[MultimodalDataItem] = []
         artifact_iter = iter(artifacts)
-        for token in ids:
+        for token in input_ids:
             if token != self.image_token_id:
                 tokens.append(token)
                 continue
             artifact = next(artifact_iter)
             assert artifact.num_tokens is not None
-            feature = artifact.feature
-            if feature is not None and self.keep_mm_features_on_device:
-                feature = feature.to(torch.device("cuda", self.server_args.base_gpu_id))
             start = len(tokens)
             tokens.extend([self.image_token_id] * artifact.num_tokens)
-            items.append(
-                self.build_mm_item(
-                    artifact,
-                    offsets=[(start, start + artifact.num_tokens - 1)],
-                    feature=feature,
-                )
+            item = self.build_mm_item(
+                artifact, offsets=[(start, start + artifact.num_tokens - 1)]
             )
+            if item.feature is not None and self.keep_mm_features_on_device:
+                item.feature = item.feature.to(
+                    torch.device("cuda", self.server_args.base_gpu_id)
+                )
+            items.append(item)
         return MultimodalProcessorOutput(
             input_ids=tokens,
             mm_items=self._prepare_mm_items_for_transport(items),
@@ -180,6 +178,8 @@ class DeepseekV41ImageProcessor(MediaArtifactCacheMixin, BaseMultimodalProcessor
                 f"Prompt has {num_placeholders} image placeholders "
                 f"but {num_images} image inputs were provided"
             )
+        if is_tokenized:
+            self.validate_mm_data(image_data)
         cache = getattr(self, "mm_preprocess_cache", None)
         if (
             cache is not None
@@ -187,16 +187,12 @@ class DeepseekV41ImageProcessor(MediaArtifactCacheMixin, BaseMultimodalProcessor
             and image_data
             and not any(self._is_preprocessed_input(item) for item in image_data)
         ):
-            if is_tokenized:
-                self.validate_mm_data(image_data)
             artifacts = await self.prepare_media_artifacts(
                 image_data,
                 content_hashes=getattr(request_obj, "mm_content_hashes", None),
-                modality=Modality.IMAGE,
             )
             return self.compose_image_artifacts(ids, artifacts)
         if is_tokenized:
-            self.validate_mm_data(image_data)
             base = await self.fast_load_mm_data(
                 input_text,
                 image_data=image_data,

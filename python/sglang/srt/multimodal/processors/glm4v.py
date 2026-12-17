@@ -1,14 +1,15 @@
 import asyncio
 import json
 import math
-from typing import Any, List, Optional, Tuple, Union
+from collections.abc import Sequence
+from typing import List, Optional, Tuple, Union
 
 import numpy as np
 import torch
 from transformers import ProcessorMixin
 
 from sglang.srt.layers.rotary_embedding import MRotaryEmbedding
-from sglang.srt.managers.req_types import MultimodalDataItem, MultimodalProcessorOutput
+from sglang.srt.managers.req_types import MultimodalProcessorOutput
 from sglang.srt.models.glm4v import Glm4vForConditionalGeneration
 from sglang.srt.models.glm4v_moe import Glm4vMoeForConditionalGeneration
 from sglang.srt.multimodal.exact_gpu_image_preprocess import (
@@ -608,16 +609,12 @@ class Glm4vImageProcessor(MediaArtifactCacheMixin, SGLangBaseProcessor):
         if not _glm4v_uses_mrope(self.hf_config):
             return None, None
 
-        image_grid_thw = None
-        video_grid_thw = None
-        for item in mm_items:
-            if "image_grid_thw" in item.model_specific_data:
-                image_grid_thw = item.model_specific_data["image_grid_thw"]
-            if "video_grid_thw" in item.model_specific_data:
-                video_grid_thw = item.model_specific_data["video_grid_thw"]
-
-        import torch
-
+        image_grid_thw = Glm4vImageProcessor._concat_mm_item_grid(
+            mm_items, "image_grid_thw", Modality.IMAGE
+        )
+        video_grid_thw = Glm4vImageProcessor._concat_mm_item_grid(
+            mm_items, "video_grid_thw", Modality.VIDEO
+        )
         input_ids_tensor = torch.tensor(input_ids, dtype=torch.long).unsqueeze(0)
         attention_mask = torch.ones_like(input_ids_tensor)
         mrope_positions, mrope_position_delta = MRotaryEmbedding.get_rope_index_glm4v(
@@ -629,8 +626,8 @@ class Glm4vImageProcessor(MediaArtifactCacheMixin, SGLangBaseProcessor):
         )
         return mrope_positions.squeeze(1), mrope_position_delta
 
-    def _image_merge_size(self, processor=None) -> int:
-        proc = processor or getattr(self, "_processor", None)
+    def _image_merge_size(self) -> int:
+        proc = getattr(self, "_processor", None)
         ip = getattr(proc, "image_processor", None)
         merge_size = getattr(ip, "merge_size", None)
         if merge_size is not None:
@@ -640,7 +637,7 @@ class Glm4vImageProcessor(MediaArtifactCacheMixin, SGLangBaseProcessor):
 
     def prepare_artifact_batch(
         self,
-        entries: list[MediaArtifactInput],
+        entries: Sequence[MediaArtifactInput],
         *,
         processor=None,
     ) -> list[TensorMediaArtifact]:
@@ -659,15 +656,12 @@ class Glm4vImageProcessor(MediaArtifactCacheMixin, SGLangBaseProcessor):
 
     def compose_image_artifacts(
         self,
-        input_text: str | list[int],
-        artifacts: list[TensorMediaArtifact],
+        input_ids: Sequence[int],
+        artifacts: Sequence[TensorMediaArtifact],
     ) -> Optional[MultimodalProcessorOutput]:
-        ids = (
-            list(input_text)
-            if isinstance(input_text, list)
-            else self._tokenizer.encode(input_text, add_special_tokens=False)
+        placeholder_count = sum(
+            1 for token_id in input_ids if token_id == self.IM_TOKEN_ID
         )
-        placeholder_count = sum(1 for token_id in ids if token_id == self.IM_TOKEN_ID)
         if placeholder_count == 0:
             raise ValueError(
                 f"Received {len(artifacts)} image(s), but the prompt has no "
@@ -683,12 +677,14 @@ class Glm4vImageProcessor(MediaArtifactCacheMixin, SGLangBaseProcessor):
             artifact.model_specific_data["image_grid_thw"].reshape(-1)
             for artifact in artifacts
         ]
-        token_counts = [int(grid[0] * grid[1] * grid[2]) // merge_area for grid in grids]
+        token_counts = [
+            int(grid[0] * grid[1] * grid[2]) // merge_area for grid in grids
+        ]
 
         expanded_ids: list[int] = []
         offsets: list[tuple[int, int]] = []
         image_index = 0
-        for token_id in ids:
+        for token_id in input_ids:
             if token_id != self.IM_TOKEN_ID:
                 expanded_ids.append(int(token_id))
                 continue
@@ -741,7 +737,12 @@ class Glm4vImageProcessor(MediaArtifactCacheMixin, SGLangBaseProcessor):
                 image_data,
                 content_hashes=getattr(request_obj, "mm_content_hashes", None),
             )
-            composed = self.compose_image_artifacts(input_text, artifacts)
+            input_ids = (
+                input_text
+                if isinstance(input_text, list)
+                else self._tokenizer.encode(input_text, add_special_tokens=False)
+            )
+            composed = self.compose_image_artifacts(input_ids, artifacts)
             if composed is not None:
                 return composed
         # Bare base64 video must use SGLang's decoder because HF treats it as a path-like string.

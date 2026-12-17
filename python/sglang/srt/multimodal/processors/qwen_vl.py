@@ -460,15 +460,6 @@ class QwenVLImageProcessor(MediaArtifactCacheMixin, SGLangBaseProcessor):
             mrope_position_delta = mrope_position_delta.reshape(-1, 1)
         return mrope_positions, mrope_position_delta
 
-    @staticmethod
-    def _as_grid_batch(value):
-        if value is None:
-            return None
-        if isinstance(value, torch.Tensor):
-            return value.unsqueeze(0) if value.ndim == 1 else value
-        tensor = torch.as_tensor(value, dtype=torch.long)
-        return tensor.unsqueeze(0) if tensor.ndim == 1 else tensor
-
     def _compute_image_only_mrope_positions_from_offsets(
         self,
         input_len: int,
@@ -559,21 +550,6 @@ class QwenVLImageProcessor(MediaArtifactCacheMixin, SGLangBaseProcessor):
             [[int(positions.max()) + 1 - input_len]], dtype=dtype, device=device
         )
         return mrope_positions, mrope_position_delta
-
-    @classmethod
-    def _concat_mm_item_grid(cls, mm_items: list[MultimodalDataItem], key, modality):
-        grids = []
-        for item in mm_items:
-            if not item.is_modality(modality):
-                continue
-            grid = cls._as_grid_batch(item.model_specific_data.get(key))
-            if grid is not None:
-                grids.append(grid)
-        if not grids:
-            return None
-        if len(grids) == 1:
-            return grids[0]
-        return torch.cat(grids, dim=0)
 
     @classmethod
     def _get_grid_from_output_or_items(

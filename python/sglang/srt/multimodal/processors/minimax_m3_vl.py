@@ -4,6 +4,7 @@
 
 import itertools
 import math
+from collections.abc import Sequence
 from functools import cached_property
 from typing import Any, Dict, List, Optional, Tuple
 
@@ -544,14 +545,23 @@ class MiniMaxM3VLProcessor(MediaArtifactCacheMixin, BaseMultimodalProcessor):
         return model_config_of(self.server_args).dtype
 
     def preprocess_fingerprint_payload(self) -> dict[str, Any]:
-        return {
-            "image_config": dict(self.image_config or {}),
-            "feature_dtype": str(self.feature_dtype),
-        }
+        payload = super().preprocess_fingerprint_payload()
+        payload.update(
+            {
+                "image_config": dict(self.image_config or {}),
+                "video_config": {
+                    k: v
+                    for k, v in (self.video_config or {}).items()
+                    if k not in {"fps", "frame_max_size", "max_frames"}
+                },
+                "feature_dtype": str(self.feature_dtype),
+            }
+        )
+        return payload
 
     def prepare_artifact_batch(
         self,
-        entries: list[MediaArtifactInput],
+        entries: Sequence[MediaArtifactInput],
         *,
         processor=None,
     ) -> list[TensorMediaArtifact]:
@@ -578,14 +588,9 @@ class MiniMaxM3VLProcessor(MediaArtifactCacheMixin, BaseMultimodalProcessor):
 
     def compose_image_artifacts(
         self,
-        input_text: str | list[int],
-        artifacts: list[TensorMediaArtifact],
+        input_ids: Sequence[int],
+        artifacts: Sequence[TensorMediaArtifact],
     ) -> MultimodalProcessorOutput:
-        ids = (
-            list(input_text)
-            if isinstance(input_text, list)
-            else self._tokenizer.encode(input_text, add_special_tokens=False)
-        )
         grids = [
             artifact.model_specific_data["image_grid_thw"].reshape(-1)
             for artifact in artifacts
@@ -597,7 +602,7 @@ class MiniMaxM3VLProcessor(MediaArtifactCacheMixin, BaseMultimodalProcessor):
             ]
         }
         expanded_ids = expand_media_tokens(
-            ids, replacements, im_start_id=self.IM_START_TOKEN_ID
+            list(input_ids), replacements, im_start_id=self.IM_START_TOKEN_ID
         )
         offsets = _media_token_runs(expanded_ids, self.IM_TOKEN_ID)
         if len(offsets) != len(artifacts):
@@ -752,7 +757,12 @@ class MiniMaxM3VLProcessor(MediaArtifactCacheMixin, BaseMultimodalProcessor):
                 image_data,
                 content_hashes=getattr(request_obj, "mm_content_hashes", None),
             )
-            return self.compose_image_artifacts(input_text, artifacts)
+            input_ids = (
+                input_text
+                if isinstance(input_text, list)
+                else self._tokenizer.encode(input_text, add_special_tokens=False)
+            )
+            return self.compose_image_artifacts(input_ids, artifacts)
         return await self._process_mm_data_uncached(
             image_data, audio_data, input_text, request_obj, **kwargs
         )
