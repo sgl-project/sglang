@@ -130,8 +130,8 @@ The number of dies a deployment occupies depends on its parallelism flags:
   not add any; together with context parallelism (`--attn-cp-size`), the TP group splits as
   `tp_size = attn_tp_size × attn_dp_size × attn_cp_size`.
 - **`--ep-size`**: expert parallelism for MoE weights. It distributes experts within the TP group
-  and does not add dies. With backends such as DeepEP and `ascend_fuseep`, it must equal
-  `--tp-size`; with the `none` backend it must divide `--tp-size`.
+  and does not add dies. When `--ep-size` is greater than `1`, set `--moe-a2a-backend` to a valid
+  value such as `deepep` or `ascend_fuseep`; with these backends it must equal `--tp-size`.
 
 On the Best Practice pages, whenever a card count is mentioned (in the **Cards** column or
 section headings), it refers to physical cards:

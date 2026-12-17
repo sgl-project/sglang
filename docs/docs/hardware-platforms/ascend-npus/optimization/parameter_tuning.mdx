@@ -162,7 +162,7 @@ model, hardware series, or build: the `ZBAL_*` / `ZBCCL_*` KV-transfer switches,
   </thead>
   <tbody>
     <tr>
-      <td>`--tp-size` (`--tp` in published scripts)</td>
+      <td>`--tp-size`</td>
       <td>Shards the model's weights across devices, which communicate via HCCL all-reduce. The primary way to fit
       models larger than a single device.</td>
       <td><strong>Discrete.</strong> Up: less weight per device, at more all-reduce per step. Down: less
