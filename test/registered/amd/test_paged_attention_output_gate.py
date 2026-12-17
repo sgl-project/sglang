@@ -11,17 +11,17 @@ Three things are checked, and they fail for different reasons:
    the attention result is exact.
 
 2. **The in-tree caller writes the KV cache, then attends over it.** The caller
-   runs against an ``AiterAttnBackend`` holding a real KV cache and the real
-   write path. The current token's slot is preloaded with a sentinel, so a
-   missing, misplaced or late write changes the output. The cases where the
-   caller must stay out of the way are checked the same way: the cache is left
-   untouched.
+   runs against a real FP8 cache, written by the kernel the backend's FP8
+   decode write launches. The current token's slot is preloaded with a
+   sentinel, so a missing, misplaced or late write changes the output. The
+   cases where the caller must stay out of the way are checked the same way:
+   no write, and the cache left untouched.
 
 3. **The in-tree caller declines instead of raising.** Every ineligible case
    (prefill, no gate, a non-aiter backend, an aiter build without the op) must
    return ``None`` so ``Qwen3HybridAttentionDecoderLayer.self_attention`` runs
    its existing path. A crash here would take down any non-gfx950 deployment,
-   so it is tested with stubs and runs on any machine, GPU or not.
+   so it runs on any machine, GPU or not.
 
 Requires one gfx950 GPU for (1) and (2); skipped elsewhere. Both also skip on
 Triton older than 3.9, where the aiter op declines by design and decode stays
@@ -39,6 +39,7 @@ import torch
 from sglang.srt.layers.attention.aiter_paged_attention_output_gate import (
     _SHORT_CONTEXT_MAX,
     fused_gated_decode_attention,
+    fused_gated_decode_on_backend,
 )
 from sglang.test.ci.ci_register import register_amd_ci
 from sglang.test.mem_cache_utils import routed
@@ -115,6 +116,64 @@ class _ForwardBatch:
     def __init__(self, decode: bool = True, out_cache_loc=None):
         self.forward_mode = _ForwardMode(decode)
         self.out_cache_loc = out_cache_loc
+
+
+class _Pool:
+    def __init__(self, key_cache, value_cache):
+        self._kv = (key_cache, value_cache)
+
+    def get_kv_buffer(self, layer_id):
+        return self._kv
+
+
+class _DecodeBackend:
+    """The decode interface the caller uses of ``AiterAttnBackend``.
+
+    ``save_kv_cache`` launches the kernel the backend's FP8 decode write
+    launches, into a cache the test owns, and counts its calls. Without a cache
+    there is no ``kv_layers``, so a caller that reaches for it raises.
+    """
+
+    page_size = 1
+    use_mla = False
+
+    def __init__(
+        self,
+        kv_indptr,
+        kv_indices,
+        max_kv_len,
+        cache=None,
+        k_scale=None,
+        v_scale=None,
+        page_table=False,
+    ):
+        self.forward_metadata = SimpleNamespace(
+            kv_indptr=kv_indptr, kv_indices=kv_indices
+        )
+        self.max_kv_len = max_kv_len
+        self.decode_uses_page_table = page_table
+        self.k_scale = k_scale
+        self.v_scale = v_scale
+        self.writes = 0
+        if cache is not None:
+            self.kv_layers = routed(_Pool(*cache)).layer_router
+
+    def save_kv_cache(self, layer, forward_batch, k, v):
+        from sglang.kernels.ops.kvcache.cache_ops import (
+            launch_reshape_and_cache_flash,
+        )
+
+        self.writes += 1
+        key_cache, value_cache = self.kv_layers.read(layer.layer_id).kv()
+        launch_reshape_and_cache_flash(
+            k,
+            v,
+            key_cache.view(-1, 1, layer.tp_k_head_num, layer.qk_head_dim),
+            value_cache.view(-1, 1, layer.tp_v_head_num, layer.v_head_dim),
+            forward_batch.out_cache_loc,
+            k_scale=self.k_scale,
+            v_scale=self.v_scale,
+        )
 
 
 class TestPagedAttentionOutputGateKernel(CustomTestCase):
@@ -326,7 +385,7 @@ class TestPagedAttentionOutputGateKernel(CustomTestCase):
     _is_gfx950() and _have_op(), "needs a gfx950 GPU and a recent aiter"
 )
 class TestPagedAttentionOutputGateCaller(CustomTestCase):
-    """The caller against a real KV cache and the backend's real KV write."""
+    """The caller against a real FP8 cache and the backend's FP8 write kernel."""
 
     def _case(self, max_kv_len: int):
         """A decode step whose current token is the last slot of each row.
@@ -337,7 +396,6 @@ class TestPagedAttentionOutputGateCaller(CustomTestCase):
         cache exact too.
         """
         from sglang.kernels.ops.quantization.fp8_kernel import fp8_dtype
-        from sglang.srt.layers.attention.aiter_backend import AiterAttnBackend
 
         torch.manual_seed(4321)
         device = torch.device("cuda", 0)
@@ -373,25 +431,14 @@ class TestPagedAttentionOutputGateCaller(CustomTestCase):
         expected_key[out_cache_loc, 0] = (k.float() / k_scale).to(fp8_dtype)
         expected_value[out_cache_loc, 0] = (v.float() / v_scale).to(fp8_dtype)
 
-        class _Pool:
-            def get_kv_buffer(self, layer_id):
-                return key_cache, value_cache
-
-        backend = AiterAttnBackend.__new__(AiterAttnBackend)
-        backend.kv_cache_dtype = fp8_dtype
-        backend.k_scale = k_scale
-        backend.v_scale = v_scale
-        backend.kv_cache_is_vectorized_5d = False
-        backend.use_triton_unified_attention = False
-        backend.use_sliding_window_kv_pool = False
-        backend.use_mla = False
-        backend.page_size = 1
-        backend.decode_uses_page_table = False
-        backend.max_kv_len = max_kv_len
-        backend.forward_metadata = SimpleNamespace(
-            kv_indptr=kv_indptr, kv_indices=kv_indices, swa_out_cache_loc=None
+        backend = _DecodeBackend(
+            kv_indptr,
+            kv_indices,
+            max_kv_len,
+            cache=(key_cache, value_cache),
+            k_scale=k_scale,
+            v_scale=v_scale,
         )
-        backend.token_to_kv_pool = routed(_Pool())
         layer = SimpleNamespace(
             layer_id=0,
             tp_q_head_num=heads,
@@ -430,20 +477,29 @@ class TestPagedAttentionOutputGateCaller(CustomTestCase):
         )
 
     def _call(self, case, gate):
-        from sglang.srt.model_executor.forward_context import (
-            ForwardContext,
-            forward_context,
+        from aiter.ops.triton.attention.paged_attention_output_gate import (
+            paged_attention_output_gate_group_fp8_quant,
+            paged_attention_output_gate_supported,
         )
 
-        with forward_context(ForwardContext(attn_backend=case.backend)):
-            return fused_gated_decode_attention(
-                case.layer,
-                case.query.reshape(case.query.shape[0], -1),
-                case.k,
-                case.v,
-                gate,
-                case.batch,
-            )
+        return fused_gated_decode_on_backend(
+            case.backend,
+            (
+                paged_attention_output_gate_group_fp8_quant,
+                paged_attention_output_gate_supported,
+            ),
+            case.layer,
+            case.query.reshape(case.query.shape[0], -1),
+            case.k,
+            case.v,
+            gate,
+            case.batch,
+        )
+
+    def _assert_declined(self, case, out):
+        self.assertIsNone(out)
+        self.assertEqual(case.backend.writes, 0)
+        self._assert_cache(case, case.before)
 
     def _assert_cache(self, case, expected):
         for name, got, want in (
@@ -459,7 +515,8 @@ class TestPagedAttentionOutputGateCaller(CustomTestCase):
         if out is None and _OLD_TRITON:
             self.skipTest("op unsupported on this Triton")
         self.assertIsNotNone(out, "the fused path declined")
-        # Exactly the current-token slots changed, to exactly the new K/V.
+        # One write: exactly the current-token slots changed, to the new K/V.
+        self.assertEqual(case.backend.writes, 1)
         self._assert_cache(case, case.expected)
         ref = _reference(
             case.query,
@@ -498,8 +555,7 @@ class TestPagedAttentionOutputGateCaller(CustomTestCase):
         size while the request waits. The caller declines and writes nothing:
         the stock path owns the KV write then."""
         case = self._case(max_kv_len=8193)
-        self.assertIsNone(self._call(case, case.gate))
-        self._assert_cache(case, case.before)
+        self._assert_declined(case, self._call(case, case.gate))
 
     def test_strided_gate_declines_without_copying(self):
         """The native prologue's gate is a strided view into ``[Q || gate]``.
@@ -510,11 +566,11 @@ class TestPagedAttentionOutputGateCaller(CustomTestCase):
         # Once before measuring, so one-time imports are out of the count.
         self.assertIsNone(self._call(case, case.gate_view))
         allocations = torch.cuda.memory_stats(0)["allocation.all.allocated"]
-        self.assertIsNone(self._call(case, case.gate_view))
+        out = self._call(case, case.gate_view)
         self.assertEqual(
             torch.cuda.memory_stats(0)["allocation.all.allocated"], allocations
         )
-        self._assert_cache(case, case.before)
+        self._assert_declined(case, out)
 
 
 class TestPagedAttentionOutputGateFallback(CustomTestCase):
@@ -567,60 +623,44 @@ class TestPagedAttentionOutputGateFallback(CustomTestCase):
                 )
             )
 
-    def _aiter_backend_stub(self, *, page_table: bool, kv_indices_dim: int):
-        """An AiterAttnBackend that reaches the metadata checks.
+    def _decline_on(self, *, page_table: bool, kv_indices_dim: int):
+        """The caller on a backend that reaches the metadata checks.
 
-        Built without __init__, which needs a live ModelRunner. Only the fields
-        the caller reads before it touches the KV cache are set; anything later
-        would raise, so a test that passes proves the caller declined first.
+        The backend has no KV cache and the op raises, so a test that passes
+        proves the caller declined before it reached either.
         """
-        from sglang.srt.layers.attention.aiter_backend import AiterAttnBackend
 
-        backend = AiterAttnBackend.__new__(AiterAttnBackend)
-        backend.page_size = 1
-        backend.use_mla = False
-        backend.decode_uses_page_table = page_table
-        backend.max_kv_len = 8193
+        def op(*args, **kwargs):
+            raise AssertionError("the caller reached the aiter op")
+
         shape = (4,) if kv_indices_dim == 1 else (2, 4)
-        backend.forward_metadata = SimpleNamespace(
-            kv_indptr=torch.zeros(3, dtype=torch.int32),
-            kv_indices=torch.zeros(shape, dtype=torch.int32),
+        backend = _DecodeBackend(
+            torch.zeros(3, dtype=torch.int32),
+            torch.zeros(shape, dtype=torch.int32),
+            max_kv_len=8193,
+            page_table=page_table,
         )
-        return backend
-
-    def _decline_with(self, backend):
-        from sglang.srt.model_executor.forward_context import (
-            ForwardContext,
-            forward_context,
+        out = fused_gated_decode_on_backend(
+            backend, (op, op), None, None, None, None, torch.zeros(1, 1024), None
         )
+        self.assertEqual(backend.writes, 0)
+        return out
 
-        with forward_context(ForwardContext(attn_backend=backend)):
-            return fused_gated_decode_attention(
-                None, None, None, None, torch.zeros(1, 1024), _ForwardBatch()
-            )
-
-    @unittest.skipUnless(_have_op(), "needs the aiter op and the ROCm backend")
     def test_page_table_decode(self):
         """Unified attention and the 5D pool fill kv_indptr but hand decode a
         2-D (bs, max_kv_len) page table. Reading that as a flat slot list gives
         wrong attention for every row after the first, so the op must decline
         and leave those modes on their own decode kernel."""
-        backend = self._aiter_backend_stub(page_table=True, kv_indices_dim=2)
-        self.assertIsNone(self._decline_with(backend))
+        self.assertIsNone(self._decline_on(page_table=True, kv_indices_dim=2))
 
-    @unittest.skipUnless(_have_op(), "needs the aiter op and the ROCm backend")
     def test_non_flat_kv_indices(self):
         """Second line of defence: a 2-D kv_indices declines even if a future
         mode builds one without setting decode_uses_page_table."""
-        backend = self._aiter_backend_stub(page_table=False, kv_indices_dim=2)
-        self.assertIsNone(self._decline_with(backend))
+        self.assertIsNone(self._decline_on(page_table=False, kv_indices_dim=2))
 
-    @unittest.skipUnless(_have_op(), "needs the aiter op and the ROCm backend")
     def test_short_context_outside_capture(self):
-        """Eager short-context decode declines before it reads the KV cache:
-        the stub has no pool, so reaching it would raise."""
-        backend = self._aiter_backend_stub(page_table=False, kv_indices_dim=1)
-        self.assertIsNone(self._decline_with(backend))
+        """Eager short-context decode declines before it reads the KV cache."""
+        self.assertIsNone(self._decline_on(page_table=False, kv_indices_dim=1))
 
 
 if __name__ == "__main__":

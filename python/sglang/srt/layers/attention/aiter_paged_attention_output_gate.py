@@ -163,14 +163,9 @@ def fused_gated_decode_attention(
     if not forward_batch.forward_mode.is_decode():
         return None
 
-    from sglang.srt.model_executor.runner_utils.capture_mode import (
-        get_is_capture_mode,
-    )
-
     ops = _load_ops()
     if ops is None:
         return None
-    fused_op, supported = ops
 
     backend = _aiter_backend()
     if backend is None:
@@ -182,6 +177,38 @@ def fused_gated_decode_attention(
             "forward; keeping the unfused decode path",
         )
         return None
+    return fused_gated_decode_on_backend(
+        backend, ops, layer, q, k, v, gate, forward_batch
+    )
+
+
+def fused_gated_decode_on_backend(
+    backend,
+    ops: Tuple[Callable, Callable],
+    layer,
+    q: torch.Tensor,
+    k: torch.Tensor,
+    v: torch.Tensor,
+    gate: torch.Tensor,
+    forward_batch,
+) -> Optional[torch.Tensor]:
+    """:func:`fused_gated_decode_attention` once the backend and op are known.
+
+    Everything it needs from the backend is passed in rather than looked up, so
+    it runs against any object with the decode interface it uses: the forward
+    metadata, the KV layout flags, ``max_kv_len``, ``kv_layers``, the cache
+    scales and ``save_kv_cache``.
+
+    Args:
+        backend: the :class:`AiterAttnBackend` serving this decode step.
+        ops: the aiter op and its support predicate, as :func:`_load_ops`
+            returns them.
+    """
+    from sglang.srt.model_executor.runner_utils.capture_mode import (
+        get_is_capture_mode,
+    )
+
+    fused_op, supported = ops
     if backend.forward_metadata is None:
         return None
     # The op indexes a CSR slot list, which is what the aiter backend builds at
