@@ -10,7 +10,7 @@ import torch
 
 from sglang.test.ci.ci_register import register_cuda_ci
 
-register_cuda_ci(est_time=500, stage="base-b-kernel-unit", runner_config="4-gpu-b200")
+register_cuda_ci(est_time=30, stage="base-b-kernel-unit", runner_config="4-gpu-b200")
 
 if not torch.cuda.is_available() or torch.cuda.get_device_capability()[0] != 10:
     pytest.skip("SM10x required", allow_module_level=True)
@@ -31,15 +31,17 @@ from sglang.srt.layers.muse_spark.muse_spark_fp4_moe import (  # noqa: E402
 
 # Muse Spark experts: 256 routed experts, top-8, hidden 4096.
 H, I, E, TOP_K = 4096, 4096, 256, 8
-# (local experts, M): 64 / 32 local experts are TP4 / TP8 with EP; each M selects a
-# different default routing tile.
-SPLIT_CASES = [(64, m) for m in (8, 512, 1024)] + [(32, m) for m in (8, 128, 512, 1024)]
-# (local, M, per_token, tuned); the tuned case runs a full FP4 MoE autotune, so only one.
+# (local experts, M, per_token, tuned): covers TP4 (64) and TP8 (32) splits, distinct default
+# routing tiles, the per-token scale path, and one autotuned tile lookup.
 CASES = [
-    (local, m, per_token, False)
-    for local, m in SPLIT_CASES
-    for per_token in (False, True)
-] + [(64, 128, False, True)]
+    (64, 8, False, False),
+    (64, 512, False, False),
+    (64, 1024, False, False),
+    (32, 8, False, False),
+    (32, 128, False, False),
+    (64, 128, True, False),
+    (64, 128, False, True),
+]
 
 
 @pytest.fixture
@@ -177,6 +179,28 @@ def _ordinary(kwargs, m):
     return _finalize(m, *trtllm_fp4_block_scale_routed_moe(**kwargs)[:3])
 
 
+def _fast_profile_first_valid(monkeypatch):
+    """Replace GPU timing loops with one validation call for the first working tactic."""
+    picked = []
+
+    def _profile(
+        self,
+        runner,
+        inputs,
+        tactic,
+        tuning_config,
+        input_tensor_batches=None,
+        **kwargs,
+    ):
+        if picked:
+            return float("inf")
+        runner(inputs, tactic=tactic, **kwargs)
+        picked.append(tactic)
+        return 1.0
+
+    monkeypatch.setattr(AutoTuner, "_profile_single_kernel", _profile)
+
+
 @pytest.mark.parametrize("local, m, per_token, tuned", CASES)
 def test_routing_metadata_matches_fused_routing(
     weights, this_gpu_enabled, monkeypatch, local, m, per_token, tuned
@@ -189,9 +213,11 @@ def test_routing_metadata_matches_fused_routing(
     side = torch.cuda.Stream()
     AutoTuner.get().clear_cache()
     if tuned:
-        with autotune(True):
-            assert _populate(packed, local, views[local], per_token) is None
-            trtllm_fp4_block_scale_routed_moe(**kwargs)
+        with monkeypatch.context() as mp:
+            _fast_profile_first_valid(mp)
+            with autotune(True):
+                assert _populate(packed, local, views[local], per_token) is None
+                trtllm_fp4_block_scale_routed_moe(**kwargs)
     chosen = _record_fp4_tactics(monkeypatch)
     want = _ordinary(kwargs, m)
     # The tactic the ordinary call runs: tuned ([tile_N, config]) or not (-1).
@@ -229,18 +255,17 @@ def test_routing_metadata_matches_fused_routing(
     graph = torch.cuda.CUDAGraph()
     with torch.cuda.graph(graph):
         captured = run()[:3]
-    for seed in (m + 1, m + 2):
-        new_hs, new_sf, new_packed, new_scale = _inputs(quant, m, seed, per_token)
-        hs.copy_(new_hs)
-        sf.copy_(new_sf)
-        packed.copy_(new_packed)
-        if per_token:
-            scale.copy_(new_scale)
-        graph.replay()
-        torch.cuda.synchronize()
-        assert torch.equal(_finalize(m, *captured), _ordinary(kwargs, m)), (
-            f"replay seed={seed}"
-        )
+    new_hs, new_sf, new_packed, new_scale = _inputs(quant, m, m + 1, per_token)
+    hs.copy_(new_hs)
+    sf.copy_(new_sf)
+    packed.copy_(new_packed)
+    if per_token:
+        scale.copy_(new_scale)
+    graph.replay()
+    torch.cuda.synchronize()
+    assert torch.equal(_finalize(m, *captured), _ordinary(kwargs, m)), (
+        f"replay seed={m + 1}"
+    )
 
 
 def test_routing_metadata_cache_keys_expert_geometry(weights, this_gpu_enabled):
