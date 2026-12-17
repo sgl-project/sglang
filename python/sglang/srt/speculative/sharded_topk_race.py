@@ -15,6 +15,8 @@ from triton.language.extra import libdevice
 from triton.language.standard import _bitonic_merge_hypercube
 from triton.language.standard import _log2 as _ilog2
 
+from sglang.srt.environ import envs
+
 KP = 32  # key slots per row list (top-20 + floor padding)
 FLOOR = -(2**63)
 
@@ -661,6 +663,117 @@ def _s1_k1_kernel(
 
 
 @triton.jit
+def _s1_k1_slim_kernel(
+    gk_ptr, state_ptr, pv_ptr, rank, M, rows, temp_ptr, topk_ptr, topp_ptr, seed_ptr, target_ptr, predict,
+    accept_index, num_correct_drafts, candidates, retrieve_index, retrieve_next_token, retrieve_next_sibling,
+    NRANKS: tl.constexpr, WORDS: tl.constexpr, BLOCK_M: tl.constexpr, NK: tl.constexpr, K: tl.constexpr,
+    W: tl.constexpr, WB: tl.constexpr, BR: tl.constexpr, FLOOR: tl.constexpr, NOGK: tl.constexpr,
+    ACCREG: tl.constexpr,
+):
+    # K1 slim (SGLANG_TSEL4_K1SLIM): _s1_k1_kernel (MERGE, no AMAX) with _final_kernel's body inlined on a BR-row
+    # tile (BR 4: no FLOOR padding rows). Every float op and the layout of every float reduce / scan stay the served
+    # ones, so the outputs are bitwise. NOGK 2: the gathered keys stay
+    # in registers (no gk store / CTA barrier / reload); the never-reading gk load anchors the served math layout.
+    # ACCREG (BR == WB): chain_linear's target comes from registers.
+    acols = tl.arange(0, WB)
+    abase = tl.program_id(0).to(tl.int64) * W
+    canon = _chain_is_canonical(retrieve_index, retrieve_next_token, retrieve_next_sibling, abase, acols, W)
+    if ACCREG:
+        drf = tl.load(candidates + abase + acols + 1, mask=acols < W - 1, other=0)
+    pv = tl.load(pv_ptr + tl.arange(0, NRANKS))
+    epoch = tl.load(state_ptr, volatile=True)
+    slot = (epoch & 1).to(tl.int64) * (NRANKS * WORDS)
+    want = epoch
+    words = tl.arange(0, BLOCK_M)
+    ok = words < M
+    lo_mask = tl.full([BLOCK_M], 0xFFFFFFFF, tl.int64)
+    ar = tl.arange(0, NRANKS)
+    mine = tl.sum(tl.where(ar == rank, pv, 0)).to(tl.uint64).to(tl.pointer_type(tl.int64))
+    offs = slot + ar[:, None] * WORDS + 2 * words[None, :]
+    mask = (ar[:, None] < NRANKS) & ok[None, :]
+    g_lo = tl.load(mine + offs, mask=mask, other=0, volatile=True)
+    g_hi = tl.load(mine + offs + 1, mask=mask, other=0, volatile=True)
+    stale = ((g_lo >> 32).to(tl.int32) != want) | ((g_hi >> 32).to(tl.int32) != want)
+    waiting = tl.sum((stale & mask).to(tl.int32))
+    it = waiting * 0
+    while waiting > 0:
+        g_lo = tl.load(mine + offs, mask=mask, other=0, volatile=True)
+        g_hi = tl.load(mine + offs + 1, mask=mask, other=0, volatile=True)
+        stale = ((g_lo >> 32).to(tl.int32) != want) | ((g_hi >> 32).to(tl.int32) != want)
+        waiting = tl.sum((stale & mask).to(tl.int32))
+        it += 1
+        if it > 268435456:  # bounded: a lost exchange traps (seconds) instead of hanging the graph
+            tl.inline_asm_elementwise("trap;", "=r,r", [it], dtype=tl.int32, is_pure=False, pack=1)
+    keys = ((g_hi & lo_mask[None, :]) << 32) | (g_lo & lo_mask[None, :])
+    if NOGK == 0:
+        rw = words // 32
+        kw = words % 32
+        tl.store(gk_ptr + rw[None, :] * (NRANKS * 32) + ar[:, None] * 32 + kw[None, :], keys, mask=mask)
+    nxt = epoch + 1
+    nxt = tl.where(nxt == 0, 2, nxt)
+    tl.store(state_ptr, nxt)
+    if NOGK == 2:
+        # [rank, row * 32 + k] -> [row, rank * 32 + k]: the gathered layout without the gk round trip
+        k3 = tl.permute(tl.reshape(keys, [NRANKS, BLOCK_M // 32, 32]), (1, 0, 2))
+        kk = tl.reshape(k3, [BLOCK_M // 32, NRANKS * 32])
+        seed = tl.load(seed_ptr)
+        pos = tl.arange(0, NK)
+        r = tl.program_id(0) * BR + tl.arange(0, BR)
+        rm = r < rows
+        anchor = tl.load(gk_ptr + r[:, None] * NK + pos[None, :], mask=rm[:, None] & (rows < 0), other=FLOOR)
+        kk = tl.where(rm[:, None], kk, anchor)
+    else:
+        tl.debug_barrier()
+        seed = tl.load(seed_ptr)
+        pos = tl.arange(0, NK)
+        r = tl.program_id(0) * BR + tl.arange(0, BR)
+        rm = r < rows
+        kk = tl.load(gk_ptr + r[:, None] * NK + pos[None, :], mask=rm[:, None], other=FLOOR)
+    ks = _s1_merge(kk, BR, NK, 5)
+    v = _key_val(ks)
+    tid = 4294967295 - (ks & 4294967295)
+    t = tl.load(temp_ptr + r // W, mask=rm, other=1.0)
+    tk = tl.minimum(tl.load(topk_ptr + r // W, mask=rm, other=K), K)
+    tp = tl.load(topp_ptr + r // W, mask=rm, other=1.0)
+    valid = pos[None, :] < tk[:, None]
+    sx = tl.where(valid, v / tl.maximum(t, 1e-20)[:, None], float("-inf"))
+    mx = tl.max(sx, axis=1)
+    e = tl.where(valid, tl.exp(sx - mx[:, None]), 0.0)
+    p = e / tl.sum(e, axis=1)[:, None]
+    cdf = tl.cumsum(p, axis=1)
+    keep = valid & ((cdf - p) <= tp[:, None])
+    u = tl.rand(seed, (r[:, None] * NK + pos[None, :]).to(tl.int32))
+    gs = tl.where(keep, sx - tl.log(-libdevice.log1p(-tl.maximum(u, 1e-10))), float("-inf"))
+    gs = tl.where((t > 0.0)[:, None], gs, tl.where(pos[None, :] == 0, 0.0, float("-inf")))
+    gm = tl.max(gs, axis=1)
+    pick = tl.min(tl.where(gs == gm[:, None], pos[None, :], NK), axis=1)
+    tgt = tl.sum(tl.where(pos[None, :] == pick[:, None], tid, 0), axis=1)
+    tl.store(target_ptr + r, tgt, mask=rm)
+    tl.store(seed_ptr, seed + 1)
+    tl.debug_barrier()
+    in_row = acols < W
+    if ACCREG:
+        if canon:
+            tg = tl.where(in_row, tgt, 0)
+            hit = (acols < W - 1) & (drf.to(tl.int64) == tg)
+            num = tl.min(tl.where(hit, W - 1, acols), axis=0).to(tl.int64)
+            acc = tl.where(acols <= num, abase + acols, -1)
+            pred = tl.where(acols <= num, tg, 0)
+        else:
+            first, acc, pred, num = _chain_walk(retrieve_index, retrieve_next_token, retrieve_next_sibling,
+                                                candidates, target_ptr, abase, acols, W, WB)
+    else:
+        if canon:
+            first, acc, pred, num = _chain_linear(candidates, target_ptr, abase, acols, W)
+        else:
+            first, acc, pred, num = _chain_walk(retrieve_index, retrieve_next_token, retrieve_next_sibling,
+                                                candidates, target_ptr, abase, acols, W, WB)
+    tl.store(accept_index + acols, acc.to(tl.int32), mask=in_row)
+    tl.store(predict + acols, pred.to(tl.int32), mask=in_row)
+    tl.store(num_correct_drafts, num.to(tl.int32))
+
+
+@triton.jit
 def _s1_k2_kernel(
     predict, accept_index, num_correct_drafts, accept_lens, sim_accept_index, candidates, bonus_target,
     simulated_acc_len,
@@ -947,6 +1060,22 @@ def samp1_on():
     return _on_rubin_tep()
 
 
+_k1slim_logged: set = set()
+
+
+def k1slim_form(rows, width, world, nk, amax):
+    """SGLANG_TSEL4_K1SLIM (Rubin TEP default NGLA): B4 | NGL | NGLA, or "" (served K1). B4 needs rows <= 4; NGL / NGLA
+    need the 4-row gathered tile (rows 3-4) and NGLA a 4-wide accept."""
+    form = envs.SGLANG_TSEL4_K1SLIM.get()
+    if not form or amax is not None or world * KP != nk or nk != 128:
+        return ""
+    if form not in ("B4", "NGL", "NGLA"):
+        raise ValueError(f"SGLANG_TSEL4_K1SLIM={form!r}: B4, NGL or NGLA")
+    if rows > 4 or (form != "B4" and rows < 3) or (form == "NGLA" and triton.next_power_of_2(width) != 4):
+        return ""
+    return form
+
+
 def race_target_tokens_s1(logits, shard, sampling_info, width, tp_group, accept, amax=None):
     """Fused verify sampling (Rubin TEP): race_target_tokens for one request whose select kernels push the keys and whose
     K1 polls them, runs final's body and chain_accept(verify) into accept = (predict, accept_index,
@@ -973,6 +1102,23 @@ def race_target_tokens_s1(logits, shard, sampling_info, width, tp_group, accept,
     gk = torch.empty((rows, world * KP), dtype=torch.int64, device=logits.device)
     target = torch.empty(rows, dtype=torch.int64, device=logits.device)
     predict, accept_index, num, candidates, ri, rnt, rns = accept
+    slim = k1slim_form(rows, width, world, nk, amax)
+    if slim:
+        _s1_k1_slim_kernel[(1,)](
+            gk, pk.state, pk.peers, pk.rank, rows * KP, rows, sampling_info.temperatures.view(-1),
+            sampling_info.top_ks, sampling_info.top_ps, st["seed"], target, predict, accept_index, num, candidates,
+            ri, rnt, rns, NRANKS=world, WORDS=pk.words, BLOCK_M=triton.next_power_of_2(rows * KP), NK=nk, K=20,
+            W=width, WB=triton.next_power_of_2(width), BR=4, FLOOR=FLOOR, NOGK=0 if slim == "B4" else 2,
+            ACCREG=slim == "NGLA", num_warps=4,
+        )
+        cap = torch.cuda.is_current_stream_capturing()
+        if (slim, rows, cap) not in _k1slim_logged:
+            import logging
+
+            _k1slim_logged.add((slim, rows, cap))
+            logging.getLogger(__name__).info("Fused verify K1 slim form in use: form=%s rows=%d capturing=%d",
+                                             slim, rows, int(cap))
+        return target, True
     _s1_k1_kernel[(1,)](
         gk, pk.state, pk.peers, pk.rank, rows * KP, rows, sampling_info.temperatures.view(-1),
         sampling_info.top_ks, sampling_info.top_ps, st["seed"], target, st["fticket"],
