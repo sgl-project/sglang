@@ -343,3 +343,8 @@ def joint_router_pooler_topk_fused(
         matrix_instr_nonkdim=16,
     )
     return scores, ids, expert_input
+
+
+def joint_router_pooler_topk_fused_tlx(*args, **kwargs):
+    """``joint_router_pooler_topk_fused`` on the TLX split-K main loop (needs uTLX or fbtriton)."""
+    return joint_router_pooler_topk_fused(*args, use_tlx=True, **kwargs)
