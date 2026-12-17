@@ -173,13 +173,14 @@ class WeightCacheModelLoader(BaseModelLoader):
                 device=getattr(device_config, "device", None),
             )
             if collective:
-                spec = self._build_spec(model_config, device_config)
-                publication, backend = self._query_publication(spec, device_config)
+                spec, publication, backend = self._query_publication(
+                    model_config, device_config
+                )
                 if publication is None and self.weight_cache_mode == "daemon":
                     raise RuntimeError(f"Required daemon missing at {self.socket_path}")
                 agree = msgspec.msgpack.encode(
                     (
-                        spec.digest(include_rank=False),
+                        spec.digest(include_rank=False) if spec is not None else None,
                         publication,
                         backend,
                         self.weight_cache_mode,
@@ -214,10 +215,10 @@ class WeightCacheModelLoader(BaseModelLoader):
                 self._transport_backend.close()
             raise
 
-    def _query_publication(self, spec, device_config):
+    def _query_publication(self, model_config, device_config):
         sock = self._connect_to_daemon(device_config)
         if sock is None:
-            return None, None
+            return None, None, None
         # Each daemon serves one connection at a time. Holding the socket
         # across a collective could deadlock two engines loading concurrently.
         with sock:
@@ -233,12 +234,15 @@ class WeightCacheModelLoader(BaseModelLoader):
             raise RuntimeError(
                 "Multi-rank loading requires a daemon with a publication ID"
             )
+        # Only fingerprint a hit. The disk loader can support checkpoint
+        # layouts that the IPC fingerprint cannot describe.
+        spec = self._build_spec(model_config, device_config)
         mismatches = load_spec_mismatches(reply["config"], msgspec.to_builtins(spec))
         if mismatches:
             raise RuntimeError(f"Daemon config mismatch: {mismatches}")
         check_served_transport(self.weight_cache_transport, backend)
         check_hip_vmm_support(backend, spec.quant_method)
-        return publication, backend
+        return spec, publication, backend
 
     def _prepare_install(self, model_config, cache_data):
         from sglang.srt.model_loader.loader import _get_quantization_config

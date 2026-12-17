@@ -42,11 +42,11 @@ from sglang.srt.runtime_context import (
     get_observability,
     get_parallel,
     get_spec,
+    requested_model_path,
 )
 from sglang.srt.utils.device import is_npu
 from sglang.srt.utils.network import NetworkAddress
 from sglang.srt.weight_cache.coordinator import RankMessage, sync_ranks, sync_result
-from sglang.srt.weight_cache.protocol import compute_env_stamp
 from sglang.srt.weight_cache.utils import load_format_identity, resolve_load_group
 
 if TYPE_CHECKING:
@@ -153,13 +153,10 @@ def sync_before_load(*, model_config: ModelConfig, load_config: LoadConfig) -> N
     if group is None or group.world_size == 1:
         return
 
-    # Even a raw load can enter collectives. Use the requested checkpoint,
-    # since remote loaders stage their config in a process-local directory.
+    # A raw load can span different cache roots and GPU capabilities.
+    # Snapshot readers check their environment separately in LoadSpec.
     try:
         draft = model_config.is_draft_model
-        path = (
-            get_spec().speculative_draft_model_path if draft else get_model().model_path
-        )
         identity = (
             load_format_identity(load_config.load_format),
             load_format_identity(load_config.fallback_load_format),
@@ -168,11 +165,10 @@ def sync_before_load(*, model_config: ModelConfig, load_config: LoadConfig) -> N
             get_model().is_startup_weight_load_overlap,
             draft,
             load_config.draft_model_idx,
-            path,
+            requested_model_path(is_draft_model=draft),
             model_config.revision,
             str(model_config.dtype),
             model_config.quantization,
-            compute_env_stamp(),
         )
         # Keep paths and remote URLs out of the gathered report.
         digest = hashlib.sha256(msgspec.msgpack.encode(identity)).hexdigest()
@@ -536,11 +532,11 @@ def sync_after_load(
         # Overlap syncs at commit. A joiner's peers are already serving.
         return nullcontext()
 
-    # Keep the runner's TP barrier group even for independent checkpoint reads.
-    # PP drafts supply the stage group captured before changing the TP topology.
+    # Match preflight across PP stages or within a draft's captured stage.
+    # Independent checkpoint reads still use the runner's TP barrier.
     group = (
         get_parallel().tp_group
-        if load_group is _DEFAULT_LOAD_GROUP or load_group is None
-        else load_group
+        if load_group is None
+        else resolve_load_group(load_group)
     )
     return sync_result(group=group)

@@ -866,14 +866,21 @@ class TestDaemonProtocolVersion(CustomTestCase):
         self.daemon.transport_backend.send_fetch_state_response.assert_not_called()
 
     def test_only_client_mode_falls_back_on_a_unanimous_miss(self):
+        """A miss must allow disk loading of Cosmos3 weights under transformer/."""
         with (
+            tempfile.TemporaryDirectory() as folder,
             self._collective_client() as (loader, group, device),
             mock.patch.object(loader, "_connect_to_daemon", return_value=None),
             mock.patch.object(
                 DefaultModelLoader, "load_model", return_value="raw"
             ) as raw,
         ):
-            args = dict(model_config=_model_config(), device_config=device)
+            shard = Path(folder, "transformer", "model.safetensors")
+            shard.parent.mkdir()
+            shard.touch()
+            args = dict(
+                model_config=_model_config(model_path=folder), device_config=device
+            )
             self.assertEqual(loader.load_model(**args), "raw")
             loader.weight_cache_mode = "daemon"
             with self.assertRaisesRegex(RuntimeError, "Required daemon missing"):
