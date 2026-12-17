@@ -388,7 +388,8 @@ def _fs_kernel(
             st64(tsa + 48, I64(smid()), tidx >= 0)
     if cutlass.const_expr(PDL):
         cute.arch.griddepcontrol_launch_dependents()
-    warp = tidx // 32
+    # KAUD1 (MOEC7 finding): warp-uniform hints, so ptxas issues the TMEM ld/st/alloc and MMAs without a waterfall
+    warp = cute.arch.make_warp_uniform(tidx // 32)
     lane = tidx % 32
     smem = cutlass.utils.SmemAllocator()
     sB = smem.allocate_tensor(cutlass.Uint8, cute.make_layout((2048,)), byte_alignment=1024)
@@ -469,7 +470,7 @@ def _fs_kernel(
             if tidx == 0:
                 mbar_init(bM)
         cta_patch = bar_or(anyp)
-        taddr = lds32(bW)
+        taddr = cute.arch.make_warp_uniform(lds32(bW))
         toff = (warp // 4) * TW + (warp % 4) * (32 << 16)  # tile 0 / 1 columns and TMEM lanes; row k at + 2k TW
         npair = (glen + BNC - 1) // BNC
         # the compressed rows are needed where a key is patched (later passes: not known here) and by CTA 0
