@@ -524,8 +524,6 @@ class GraphPlan(msgspec.Struct, frozen=True, kw_only=True):
     op_swaps: tuple[OpSwap, ...] = ()
     region_swaps: tuple[RegionSwap, ...] = ()
     edits: tuple[TopologyEdit, ...] = ()
-    # Instantiate patched graphs again, which removes the per-node cost of in-place updates.
-    compact: bool = False
     # Retain even on KEEP: a new graph may have appeared since the inventory.
     source_modules: tuple[int, ...] = ()
 

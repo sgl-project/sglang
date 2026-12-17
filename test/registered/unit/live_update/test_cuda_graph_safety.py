@@ -122,43 +122,65 @@ class TestGraphCoordination(CustomTestCase):
         self.assertEqual(step.pending, 1)
         self.assertIs(step.undo(), previous)
 
-    def test_compact_failure_preserves_swap_on_both_ranks(self):
+    def test_removed_rpc_options_cannot_publish_a_swap(self):
+        step = GraphStep(Mock())
+        with (
+            patch.object(rpc, "_STEP", step),
+            patch.object(rpc.registry, "enabled", return_value=True),
+        ):
+            with self.assertRaisesRegex(ValueError, "unknown graph operation"):
+                rpc.handle({"op": "compact"})
+            with self.assertRaisesRegex(ValueError, "no longer supported"):
+                rpc.handle({"op": "swap", "compact": True, **PARAMS})
+        step.updater.apply.assert_not_called()
+
+    def test_second_swap_failure_preserves_first_on_both_ranks(self):
         for local_failure in (False, True):
             step = GraphStep(Mock())
             step.graph_plan = GraphPlan(action=GraphAction.PATCH)
-            previous = step.rebuild()
-            if local_failure:
-                step.updater.compact.side_effect = RuntimeError("install failed")
-            peer = iter([None if local_failure else "peer install failed", None, None])
+            previous, retry = Mock(), Mock()
+            failed = RuntimeError("install failed") if local_failure else Mock()
+            step.updater.apply.side_effect = [previous, failed, retry]
+            bindings = SimpleNamespace(active="original", a="first", b="second")
+            peer = iter(
+                [None, None if local_failure else "peer install failed", None, None]
+            )
             with (
-                patch.object(rpc, "_SITES", [None]),
+                patch.object(rpc, "_SITES", []),
+                patch.object(rpc, "_resolve", side_effect=lambda key: (bindings, key)),
                 patch.object(
                     rpc, "_gather", side_effect=lambda x: [x, next(peer)]
                 ) as vote,
             ):
+                rpc._commit(step, step.graph_plan, {}, site=("active", "a"))
+                step.graph_plan = GraphPlan(action=GraphAction.REINSTANTIATE)
                 with self.assertRaisesRegex(RuntimeError, "commit undone"):
-                    rpc._compact(step, {})
-                self.assertEqual(vote.call_count, 2)
+                    rpc._commit(step, step.graph_plan, {}, site=("active", "b"))
+                self.assertEqual(vote.call_count, 3)
                 self.assertEqual((step.pending, len(rpc._SITES)), (1, 1))
+                self.assertEqual(bindings.active, "first")
                 self.assertEqual(step.updater.undo.call_count, int(not local_failure))
-                step.updater.compact.side_effect = None
-                rpc._compact(step, {})
+                rpc._commit(step, step.graph_plan, {}, site=("active", "b"))
                 self.assertEqual((step.pending, len(rpc._SITES)), (2, 2))
+                self.assertEqual(bindings.active, "second")
                 rpc._undo(step, {})
-                step.updater.undo.assert_called_with(step.updater.compact.return_value)
+                step.updater.undo.assert_called_with(retry)
+                self.assertEqual(bindings.active, "first")
                 rpc._undo(step, {})
                 step.updater.undo.assert_called_with(previous)
+                self.assertEqual(bindings.active, "original")
                 self.assertEqual((step.pending, len(rpc._SITES)), (0, 0))
 
-    def test_compact_cleanup_failure_requires_recapture_everywhere(self):
+    def test_swap_cleanup_failure_requires_recapture_everywhere(self):
         for failure in ("internal", "peer", "undo"):
             step = GraphStep(Mock())
+            step.graph_plan = GraphPlan(action=GraphAction.REINSTANTIATE)
             if failure == "internal":
-                step.updater.compact.side_effect = GraphRollbackError("restore failed")
+                step.updater.apply.side_effect = GraphRollbackError("restore failed")
             elif failure == "undo":
                 step.updater.undo.side_effect = RuntimeError("restore failed")
             else:
-                step.updater.compact.side_effect = RuntimeError("install failed")
+                step.updater.apply.side_effect = RuntimeError("install failed")
             with (
                 patch.object(rpc, "_STEP", step),
                 patch.object(rpc, "_SITES", []),
@@ -173,7 +195,7 @@ class TestGraphCoordination(CustomTestCase):
                 )
                 vote.side_effect = lambda x: [x, next(peer)]
                 with self.assertRaisesRegex(GraphRollbackError, "restore failed"):
-                    rpc.handle({"op": "compact"})
+                    rpc._commit(step, step.graph_plan, {})
                 self.assertTrue(step.graph_plan.release_graphs)
                 self.assertFalse(rpc._SITES)
                 with self.assertRaisesRegex(GraphRollbackError, "recapture required"):

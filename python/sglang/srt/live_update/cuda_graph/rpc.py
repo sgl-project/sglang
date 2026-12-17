@@ -10,12 +10,12 @@ is one commit on an idle engine, and switching a Python call site stands in for 
         call_site="sglang.srt.layers.activation:silu_and_mul",
         shapes=[[8, 6144], [256, 6144]], pdl_safe=True, out="/tmp/swap.json")
 
-Ops: inventory, plan, swap, edit, compact, undo, bench, retire, references, release, call.
+Ops: inventory, plan, swap, edit, undo, bench, retire, references, release, call.
 
 With tensor parallelism every rank runs each op. ``swap`` and ``edit`` keep the ranks consistent: after each rank
 decides, the ranks agree (all recapture if any must, since a recapture runs collectives), and after each rank
 applies, a failure on any rank makes the others undo, so no rank keeps a change the others do not have.
-``compact`` uses the same commit vote. If rollback fails, restart the engine before issuing further RPCs.
+If rollback fails, restart the engine before issuing further RPCs.
 ``mismatch_on_rank``, ``fail_decide_on_rank`` and ``fail_apply_on_rank`` inject a canary mismatch, a failure before
 deciding, or an apply failure on one rank, for tests. The KV cache is flushed after every op that changes what
 the graphs compute, as the Model Forward level does.
@@ -267,7 +267,7 @@ def _swap(step: GraphStep, p: dict) -> dict:
                     swap,
                     mismatches=swap.mismatches + ("forced (mismatch_on_rank)",),
                 )
-        return dict(swaps=[swap], compact=p.get("compact", False))
+        return dict(swaps=[swap])
 
     gp = _decide(step, p, inputs)
     return _commit(step, gp, p, site=(p.get("call_site"), p["new"]))
@@ -305,12 +305,6 @@ def _plan(step: GraphStep, p: dict) -> dict:
         plan=Plan(level=Level.MODEL_FORWARD, rerun=(Stage.GRAPHS,), functions=(fn,))
     )
     return dict(plan=msgspec.to_builtins(gp))
-
-
-def _compact(step: GraphStep, p: dict) -> dict:
-    receipt = rank.agree_apply_results(step, step.compact, gather=_gather)
-    _SITES.append(None)
-    return dict(receipt=receipt.summary())
 
 
 def _undo(step: GraphStep, p: dict) -> dict:
@@ -408,7 +402,6 @@ _OPS = dict(
     plan=_plan,
     swap=_swap,
     edit=_edit,
-    compact=_compact,
     undo=_undo,
     bench=_bench,
     retire=_retire,
@@ -437,8 +430,13 @@ def handle(
         # A new plan must not overwrite a failed rollback. This development
         # endpoint cannot perform the coordinated recapture itself.
         raise GraphRollbackError(_STEP.rollback_error)
-    result = _OPS[params["op"]](_STEP, params)
-    if params["op"] not in _READ_ONLY and flush_cache is not None:
+    op = params["op"]
+    if op not in _OPS:
+        raise ValueError(f"unknown graph operation: {op}")
+    if "compact" in params:
+        raise ValueError("the compact option is no longer supported")
+    result = _OPS[op](_STEP, params)
+    if op not in _READ_ONLY and flush_cache is not None:
         flush_cache()
     if params.get("out") and _rank() == 0:
         with open(params["out"], "w") as f:

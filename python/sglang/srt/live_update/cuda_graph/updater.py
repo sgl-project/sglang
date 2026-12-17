@@ -2,8 +2,7 @@
 
 PATCH edits the nodes of each template copy in place and pushes the copy into the executable the runner already
 replays; a graph whose update is refused is restored and the whole apply is undone. REINSTANTIATE edits a fresh
-clone of each affected template, instantiates it, and installs the new executable. Compaction instantiates
-patched templates again, because every node updated in place costs about 84 ns per launch (B300) until then.
+clone of each affected template, instantiates it, and installs the new executable.
 
 Run on the thread that launches graphs, between two forwards, on an idle engine.
 """
@@ -14,7 +13,6 @@ import collections
 import itertools
 import logging
 import time
-import weakref
 from dataclasses import dataclass, field, replace
 from typing import Callable, Mapping, Optional, Sequence
 
@@ -107,26 +105,20 @@ class _Patched:
 @dataclass
 class _Installed:
     entry: GraphEntry
-    old_template: object  # None for compaction: the live template never changed owners.
+    old_template: object
     old_exec: int  # 0: torch's executable
     new_exec: int
-    old_updated: bool  # The displaced executable had been updated in place.
-    # Displacing torch's executable with one made from the live template (compaction): a copy of what torch's
-    # executable was made from, since later in-place patches of the live template do not reach it.
-    torch_copy: object = None
-    old_sites: list = field(default_factory=list)
-    old_scratch: dict[str, torch.Tensor] = field(default_factory=dict, repr=False)
+    old_sites: list[OpSite]
+    old_scratch: dict[str, torch.Tensor] = field(repr=False)
 
     def release_previous(self):
         """Release only displaced resources, not the registry's current generation."""
-        previous = self.torch_copy or self.old_template
         if self.old_exec:
             driver.destroy_exec(self.old_exec)
         elif self.entry.graph() is not None and self.entry.dormant is None:
-            self.entry.dormant = previous
+            self.entry.dormant = self.old_template
             return
-        if previous is not None:
-            driver.destroy_graph(previous)
+        driver.destroy_graph(self.old_template)
 
 
 @dataclass
@@ -309,8 +301,6 @@ class CudaGraphUpdater:
     ):
         self.registry = registry or get_registry()
         self._splicer = native.load_splicer() if native_splice else None
-        # Entries whose executable was updated in place since it was instantiated.
-        self._updated: weakref.WeakSet = weakref.WeakSet()
         # Argument buffers of retired receipts: nodes were set from them, so they outlive the receipt.
         self._retired_args: list = []
 
@@ -345,7 +335,6 @@ class CudaGraphUpdater:
         plan: Plan,
         swaps: Optional[Sequence[GraphSwap]] = None,
         edits: Sequence[TopologyEdit] = (),
-        compact: bool = False,
     ) -> GraphPlan:
         inventory = self.inventory(swaps or (), edits=edits)
         gp = plan_graph_update(
@@ -353,7 +342,6 @@ class CudaGraphUpdater:
             inventory=inventory,
             swaps=swaps,
             edits=edits,
-            compact=compact,
         )
         try:
             if gp.op_swaps:
@@ -668,10 +656,6 @@ class CudaGraphUpdater:
                         except Exception:
                             driver.destroy_graph(work)
                             raise
-                    else:
-                        self._updated.add(e)
-                        if gp.compact:
-                            self._install(e, e.template, receipt)
                 else:
                     work = driver.clone(e.template)
                     site_overrides: dict[int, tuple] = {}
@@ -800,24 +784,6 @@ class CudaGraphUpdater:
         logger.info("live update CUDA graphs: %s", receipt.summary())
         return receipt
 
-    def compact(self) -> GraphReceipt:
-        """Reinstantiate graphs updated in place, skipping stale templates that need recapture."""
-        receipt = GraphReceipt(action=GraphAction.REINSTANTIATE)
-        torch.cuda.synchronize()
-        t1 = time.perf_counter()
-        try:
-            for e in self.registry.entries():
-                if e not in self._updated or e.stale:
-                    continue
-                self._install(e, e.template, receipt)
-                receipt.graphs += 1
-        except Exception:
-            self._rollback_failed_update(receipt)
-            raise
-        self._updated.clear()
-        receipt.apply_ms = (time.perf_counter() - t1) * 1e3
-        return receipt
-
     def _rollback_failed_update(self, receipt: GraphReceipt) -> None:
         # The caller never receives this receipt. Distinguish a failed local
         # rollback from a clean refusal when peers vote on the transaction.
@@ -840,18 +806,11 @@ class CudaGraphUpdater:
                 self.registry.install(e, rec.old_exec)
             else:
                 self.registry.uninstall(e)
-            if rec.old_updated:
-                self._updated.add(e)
-            else:
-                self._updated.discard(e)
             driver.destroy_exec(rec.new_exec)
-            if rec.torch_copy is not None:
-                driver.destroy_graph(rec.torch_copy)
-            if rec.old_template is not None:
-                driver.destroy_graph(e.template)
-                e.template = rec.old_template
-                e.sites = rec.old_sites
-                e.scratch = rec.old_scratch
+            driver.destroy_graph(e.template)
+            e.template = rec.old_template
+            e.sites = rec.old_sites
+            e.scratch = rec.old_scratch
         failed = []
         for rec in reversed(receipt._patched):
             e = rec.entry
@@ -862,9 +821,6 @@ class CudaGraphUpdater:
                 rec.restore()
             except Exception:
                 failed.append(e.tag)
-            else:
-                if rec.published:
-                    self._updated.add(e)
         receipt._installs.clear()
         receipt._patched.clear()
         if failed:
@@ -916,10 +872,7 @@ class CudaGraphUpdater:
             for rec in receipt._installs:
                 if rec.entry.graph() is None:
                     continue
-                if rec.torch_copy is not None:
-                    count(rec.torch_copy)
-                if rec.old_template is not None:
-                    count(rec.old_template)
+                count(rec.old_template)
             for rec in receipt._patched:
                 if rec.entry.graph() is not None:
                     refs.update(int(params.func) for _, params in rec.undo)
@@ -1063,7 +1016,7 @@ class CudaGraphUpdater:
         # Resolve all handles before publishing. A failed remap must not leave a partially installed graph.
         old_sites = e.sites
         sites = old_sites
-        if template is not e.template and old_sites:
+        if old_sites:
             overrides = site_overrides or {}
             sites = [
                 replace(
@@ -1076,30 +1029,21 @@ class CudaGraphUpdater:
                 )
                 for s in old_sites
             ]
-        displaced = e.template if template is not e.template else None
         new_exec = driver.instantiate(template)
-        torch_copy = None
         try:
-            if not e.installed and displaced is None:
-                torch_copy = driver.clone(template)
             previous = self.registry.install(e, new_exec)
         except Exception:
             driver.destroy_exec(new_exec)
-            if torch_copy is not None:
-                driver.destroy_graph(torch_copy)
             raise
         receipt._installs.append(
             _Installed(
                 e,
-                displaced,
+                e.template,
                 previous,
                 new_exec,
-                old_updated=e in self._updated,
-                torch_copy=torch_copy,
                 old_sites=old_sites,
                 old_scratch=e.scratch,
             )
         )
-        self._updated.discard(e)
         e.template, e.sites = template, sites
         receipt.installed += 1

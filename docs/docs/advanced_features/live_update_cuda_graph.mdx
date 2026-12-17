@@ -46,9 +46,11 @@ executables with the requested tag. Each `details` item reports the zero-based
 `index` within that tag's current registry order, median `us` and `replaced`
 status. Indices are not stable across recaptures.
 
-Compaction commits only when all ranks succeed. A failed attempt rolls back
-that compaction, not the previous swap. If rollback itself fails, stop using
-the engine and restart it: the development RPC cannot recapture the graphs.
+Each swap or edit commits only when all participating ranks succeed. If swap A
+committed and swap B fails during apply, the failing rank rolls back its partial
+work and successful peers undo only B. After a clean rollback you can retry B
+or undo A. If rollback itself fails, stop using the engine and restart it:
+the development RPC cannot recapture the graphs.
 
 The dense activation RPC checks distinct captured input sizes in addition to the
 explicit probe shapes. It reads `ActivationParams` from the old launch, not just
@@ -133,7 +135,7 @@ result = step.finalize(
 )
 ```
 
-`keep` counts the newest undo receipts, including compactions. Retiring older
+`keep` counts the newest undo receipts to retain. Retiring older
 receipts is irreversible. The adapter must identify all modules of each build
 and unload only the build requested. Do not include staged builds still needed
 by another transaction as release candidates: pin them in `active`. Report

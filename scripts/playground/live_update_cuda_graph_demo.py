@@ -5,7 +5,6 @@
 Each step is one commit through live_update.cuda_graph.rpc on an idle engine, followed by 24 greedy prompts:
 
     patch       SiLU act_and_mul swapped for GELU-tanh in every graph (same arguments and launcher)
-    compact     the patched graphs instantiated again and installed, removing the in-place update cost
     override    SiLU kept, launched with another block size
     serialize   GELU-tanh declared not PDL-safe: its programmatic in-edges become full ones (new executables)
     duplicate   every SiLU node followed by a copy of itself (new executables; SiLU is idempotent)
@@ -97,10 +96,6 @@ def run_demo(llm, args):
     patched = generate()
     patched_again = generate()
     rpc("bench_patched", op="bench")
-    rpc("compact", op="compact")
-    compacted = generate()
-    rpc("bench_compacted", op="bench")
-    rpc("undo_compact", op="undo")
     rpc("undo_patch", op="undo")
     back = generate()
 
@@ -110,6 +105,7 @@ def run_demo(llm, args):
 
     rpc("serialize", op="swap", old=SILU, new=GELU, call_site=SITE, pdl_safe=False)
     serialized = generate()
+    rpc("bench_serialized", op="bench")
     rpc("undo_serialize", op="undo")
 
     rpc("duplicate", op="edit", kind="duplicate", kernel_of=SILU)
@@ -135,7 +131,6 @@ def run_demo(llm, args):
     checks = {
         "patch changed outputs": (n - same(base, patched), n),
         "patch repeated equals patch": (same(patched, patched_again), n),
-        "compact equals patch": (same(patched, compacted), n),
         "undo equals base": (same(base, back), n),
         "override equals base": (same(base, override), n),
         "serialize equals patch": (same(patched, serialized), n),
@@ -147,16 +142,20 @@ def run_demo(llm, args):
         base=base,
         patched=patched,
         patched_again=patched_again,
-        compacted=compacted,
         serialized=serialized,
     )
     with open(os.path.join(args.out_dir, "summary.json"), "w") as f:
         json.dump(log, f, indent=1)
     for k, v in log["checks"].items():
         print(f"{k}: {v}")
-    for k in ("patch", "compact", "override", "serialize", "duplicate"):
+    for k in ("patch", "override", "serialize", "duplicate"):
         print(k, log[k].get("plan", {}).get("action", ""), log[k].get("receipt"))
-    for k in ("bench_captured", "bench_patched", "bench_compacted", "bench_duplicated"):
+    for k in (
+        "bench_captured",
+        "bench_patched",
+        "bench_serialized",
+        "bench_duplicated",
+    ):
         print(k, log[k]["us"])
     for k in ("plan_captured_python", "plan_eager_python"):
         print(k, log[k]["plan"]["action"], log[k]["plan"]["reasons"])

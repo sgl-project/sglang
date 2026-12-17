@@ -24,6 +24,9 @@ import sglang as sgl  # noqa: E402
 ACT = "sglang.kernels.ops.activation.activation"
 SILU, GELU = f"{ACT}:silu_and_mul", f"{ACT}:gelu_tanh_and_mul"
 SITE = "sglang.srt.layers.activation:silu_and_mul"
+SECOND_SWAP = dict(
+    op="swap", old=GELU, new=f"{ACT}:gelu_and_mul", call_site=SITE, pdl_safe=False
+)
 PROMPTS = [f"Question {i}: why is the sky blue? Answer briefly." for i in range(16)]
 ARGS = argparse.Namespace()
 
@@ -35,25 +38,27 @@ def _counts(nodes: dict) -> dict:
     )
 
 
-def _compact_with_failure(failed_rank):
-    from sglang.srt.live_update.cuda_graph import driver, rpc
+def _swap_with_failure(failed_rank):
+    from sglang.srt.live_update.cuda_graph import rpc
 
-    instantiate = driver.instantiate
+    # Count edits of serving graphs only, not the probes during preparation.
+    updater = rpc._STEP.updater
+    edit = updater._edit
     calls = 0
 
-    def fail_second(template):
+    def fail_second(*args, **kwargs):
         nonlocal calls
         calls += 1
         if calls == 2 and rpc._rank() == failed_rank:
-            raise RuntimeError("injected second install failure")
-        return instantiate(template)
+            raise RuntimeError("injected second graph failure")
+        return edit(*args, **kwargs)
 
-    with patch.object(driver, "instantiate", fail_second):
-        return rpc.handle({"op": "compact"})
+    with patch.object(updater, "_edit", fail_second):
+        return rpc.handle(SECOND_SWAP)
 
 
-_fail_rank_0 = partial(_compact_with_failure, 0)
-_fail_rank_1 = partial(_compact_with_failure, 1)
+_fail_rank_0 = partial(_swap_with_failure, 0)
+_fail_rank_1 = partial(_swap_with_failure, 1)
 
 
 def _rollback_state():
@@ -127,7 +132,7 @@ class TestCudaGraphTensorParallel(unittest.TestCase):
         self.assertIn("forced apply failure", str(ctx.exception))
         self._assert_untouched()
 
-    def test_compact_failure_preserves_previous_swap(self):
+    def test_second_swap_failure_preserves_previous_swap(self):
         def check(pending, installed, activation):
             states = self._rpc(op="call", fn="test_cuda_graph_tp:_rollback_state")[
                 "value"
@@ -141,20 +146,20 @@ class TestCudaGraphTensorParallel(unittest.TestCase):
             self.assertTrue(swap["applied"], swap["plan"]["reasons"])
             graphs = swap["receipt"]["graphs"]
             self.assertGreaterEqual(graphs, 2)
-            with self.assertRaisesRegex(
-                RuntimeError, "injected second install failure"
-            ):
+            installed = swap["receipt"]["installed"]
+            before = self._per_rank()
+            with self.assertRaisesRegex(RuntimeError, "injected second graph failure"):
                 self._rpc(op="call", fn=f"test_cuda_graph_tp:_fail_rank_{rank}")
 
-            # The failed attempt must leave only the swap on every worker.
-            check(1, 0, "gelu_tanh_and_mul")
-            self.assertEqual(
-                self._per_rank(), [dict(silu=n, gelu=n) for n in self.silu_nodes]
-            )
-            self._rpc(op="compact")
-            check(2, graphs, "gelu_tanh_and_mul")
+            check(1, installed, "gelu_tanh_and_mul")
+            self.assertEqual(self._per_rank(), before)
+            retry = self._rpc(**SECOND_SWAP)
+            self.assertTrue(retry["applied"], retry["plan"]["reasons"])
+            self.assertEqual(retry["receipt"]["graphs"], graphs)
+            check(2, max(installed, retry["receipt"]["installed"]), "gelu_and_mul")
             self._rpc(op="undo")
-            check(1, 0, "gelu_tanh_and_mul")
+            check(1, installed, "gelu_tanh_and_mul")
+            self.assertEqual(self._per_rank(), before)
             self._rpc(op="undo")
             check(0, 0, "silu_and_mul")
             self._assert_untouched()

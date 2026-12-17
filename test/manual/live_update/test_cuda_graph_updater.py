@@ -1,4 +1,4 @@
-"""GPU checks of live_update.cuda_graph on small graphs: patch, launch override, reinstantiate, compact, undo.
+"""GPU checks of live_update.cuda_graph on small graphs: patch, launch override, reinstantiate, undo.
 
 SGLANG_LIVE_UPDATE_CUDA_GRAPH=1 python test/manual/live_update/test_cuda_graph_updater.py
 """
@@ -9,6 +9,7 @@ from unittest.mock import patch
 
 os.environ.setdefault("SGLANG_LIVE_UPDATE_CUDA_GRAPH", "1")
 
+import msgspec  # noqa: E402
 import torch  # noqa: E402
 
 from sglang.kernels.ops.activation.activation import (  # noqa: E402
@@ -319,13 +320,17 @@ class TestCudaGraphUpdater(unittest.TestCase):
         self.assertNotIn(self.gelu.new.name, names)
         self.assertTrue(torch.equal(self._run(), self.base))
 
-    def test_unpublished_patch_does_not_need_compaction(self):
+    def test_unpublished_patch_leaves_executable_unchanged(self):
         updater = CudaGraphUpdater(self.reg)
         gp = updater.plan(plan=PLAN, swaps=[self.gelu])
-        with patch.object(driver, "exec_update", return_value=(False, "forced")):
+        original = self._entry().exec()
+        with patch.object(
+            driver, "exec_update", return_value=(False, "forced")
+        ) as update:
             with self.assertRaisesRegex(GraphUpdateRefused, "cuGraphExecUpdate forced"):
                 updater.apply(gp)
-        self.assertEqual(updater.compact().installed, 0)
+        update.assert_called_once()
+        self.assertEqual(self._entry().exec(), original)
         self.assertTrue(torch.equal(self._run(), self.base))
 
     def test_failed_undo_marks_the_graph_stale(self):
@@ -354,41 +359,11 @@ class TestCudaGraphUpdater(unittest.TestCase):
             self.assertTrue(
                 torch.equal(self._run(), self.base)
             )  # the other graph undid normally
-            stale_exec = entry.exec()
-            compacted = self.upd.compact()
-            try:
-                self.assertEqual(compacted.installed, 1)
-                self.assertEqual(entry.exec(), stale_exec)
-            finally:
-                self.upd.undo(compacted)
         finally:
             g.reset()
         self.assertFalse(any("stale" in r for r in self.reg.unpatchable()))
 
-    def test_compaction_can_be_retried_after_undo(self):
-        updater = CudaGraphUpdater(self.reg)
-        entry = self._entry()
-        original_exec = entry.exec()
-        patched = updater.apply(updater.plan(plan=PLAN, swaps=[self.gelu]))
-        try:
-            self.assertEqual(entry.exec(), original_exec)
-            self.assertTrue(torch.equal(self._run(), self.gelu_ref))
-            for _ in range(2):
-                compacted = updater.compact()
-                try:
-                    self.assertEqual(compacted.installed, patched.graphs)
-                    self.assertNotEqual(entry.exec(), original_exec)
-                    self.assertEqual(updater.compact().installed, 0)
-                    self.assertTrue(torch.equal(self._run(), self.gelu_ref))
-                finally:
-                    updater.undo(compacted)
-                self.assertEqual(entry.exec(), original_exec)
-                self.assertTrue(torch.equal(self._run(), self.gelu_ref))
-        finally:
-            updater.undo(patched)
-        self.assertTrue(torch.equal(self._run(), self.base))
-
-    def test_compaction_install_failure_preserves_pending_updates(self):
+    def test_failed_reinstantiate_preserves_previous_patch_and_allows_retry(self):
         updater = CudaGraphUpdater(self.reg)
         x = torch.randn(8, 2 * H, device="cuda", dtype=torch.bfloat16)
         out = torch.empty(8, H, device="cuda", dtype=torch.bfloat16)
@@ -402,32 +377,45 @@ class TestCudaGraphUpdater(unittest.TestCase):
         patched = updater.apply(updater.plan(plan=PLAN, swaps=[self.gelu]))
         try:
             original_handles = tuple(entry.exec() for entry in entries)
+            edit = TopologyEdit(
+                kind=EditKind.DUPLICATE,
+                kernel=self.gelu.new,
+                communication=KernelCommunication.LOCAL,
+            )
+            gp = updater.plan(plan=PLAN, swaps=[], edits=[edit])
+            self.assertIs(gp.action, GraphAction.REINSTANTIATE)
             instantiate = driver.instantiate
+            calls = 0
 
             def fail_on_second(template):
-                if template is other_entry.template:
-                    raise RuntimeError("forced second compaction failure")
+                nonlocal calls
+                calls += 1
+                if calls == 2:
+                    raise RuntimeError("forced second install failure")
                 return instantiate(template)
 
             with patch.object(driver, "instantiate", side_effect=fail_on_second):
-                with self.assertRaisesRegex(RuntimeError, "forced second compaction"):
-                    updater.compact()
+                with self.assertRaisesRegex(RuntimeError, "forced second install"):
+                    updater.apply(gp)
 
             self.assertEqual(tuple(entry.exec() for entry in entries), original_handles)
-            compacted = updater.compact()
+            self.assertTrue(torch.equal(self._run(), self.gelu_ref))
+            retry = updater.apply(gp)
             try:
-                self.assertEqual(compacted.installed, patched.graphs)
+                self.assertEqual(retry.installed, patched.graphs)
                 self.assertTrue(torch.equal(self._run(), self.gelu_ref))
                 other_graph.replay()
                 torch.cuda.synchronize()
                 self.assertTrue(torch.equal(out, expected))
             finally:
-                updater.undo(compacted)
+                updater.undo(retry)
+            self.assertEqual(tuple(entry.exec() for entry in entries), original_handles)
+            self.assertTrue(torch.equal(self._run(), self.gelu_ref))
         finally:
             updater.undo(patched)
         self.assertTrue(torch.equal(self._run(), self.base))
 
-    def test_compaction_removes_in_place_update_cost(self):
+    def test_patch_and_reinstantiate_same_kernel_chain(self):
         a = torch.randn(1, 2 * 128, device="cuda", dtype=torch.bfloat16)
         b = torch.empty(1, 128, device="cuda", dtype=torch.bfloat16)
         chain = torch.cuda.CUDAGraph()
@@ -436,24 +424,24 @@ class TestCudaGraphUpdater(unittest.TestCase):
             for _ in range(1000):
                 silu_and_mul(a, b)
         base_us = _replay_us(chain)
-        receipt = self.upd.apply(self.upd.plan(plan=PLAN, swaps=[self.gelu]))
-        try:
-            patched_us = _replay_us(chain)
-            compacted = self.upd.compact()
+        gp = self.upd.plan(plan=PLAN, swaps=[self.gelu])
+        self.assertIs(gp.action, GraphAction.PATCH)
+        for action in (GraphAction.PATCH, GraphAction.REINSTANTIATE):
+            receipt = self.upd.apply(msgspec.structs.replace(gp, action=action))
             try:
-                compact_us = _replay_us(chain)
-                self.assertEqual(self._entry().installed, self._entry().exec())
+                replay_us = _replay_us(chain)
+                self.assertEqual(
+                    receipt.installed,
+                    0 if action is GraphAction.PATCH else receipt.graphs,
+                )
                 self.assertTrue(torch.equal(self._run(), self.gelu_ref))
                 print(
-                    f"1000-kernel chain replay: captured {base_us:.1f} us, patched in place {patched_us:.1f} us, "
-                    f"compacted {compact_us:.1f} us ({compacted.installed} graphs installed)"
+                    f"1000-kernel chain: captured {base_us:.1f} us, {action.value} replay "
+                    f"{replay_us:.1f} us, apply {receipt.apply_ms:.1f} ms"
                 )
-                self.assertLess(compact_us, patched_us)
             finally:
-                self.upd.undo(compacted)
-        finally:
-            self.upd.undo(receipt)
-        self.assertTrue(torch.equal(self._run(), self.base))
+                self.upd.undo(receipt)
+            self.assertTrue(torch.equal(self._run(), self.base))
 
     def test_op_record_failure_invalidates_partial_and_stale_plans(self):
         op = OpSwap(
@@ -605,7 +593,7 @@ class TestCudaGraphUpdater(unittest.TestCase):
             ):
                 upd.apply(gp, op_impls={"act": gelu_tanh_and_mul})
             self.assertTrue(entry.stale)
-            self.assertEqual(upd.compact().installed, 0)
+            self.assertFalse(entry.installed)
             self.assertEqual(entry.exec(), original_exec)
         finally:
             g.reset()

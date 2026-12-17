@@ -248,13 +248,12 @@ class TestCudaGraphRelease(unittest.TestCase):
         self.assertNotEqual(self.step.release_blockers([swap.old]), ())
         self.assertTrue(torch.equal(self._run(), self.base))
 
-    def test_compaction_records_what_torch_executable_launches(self):
+    def test_reinstantiate_after_patch_keeps_torch_build_referenced(self):
         swap = self._swap(pdl_safe=True)
         self._commit(swap, GraphAction.PATCH)
-        self.step.compact()
-        self._commit(self._swap(pdl_safe=True, back=True), GraphAction.PATCH)
+        self._commit(self._swap(pdl_safe=False, back=True), GraphAction.REINSTANTIATE)
         self.step.retire()
-        # The live executable launches SiLU again; torch's, shadowed since compaction, still launches the build.
+        # The live executable launches SiLU again; torch's still launches the build.
         self.assertEqual(self.step.references()[swap.new.func], 1)
         with self.assertRaises(GraphUpdateRefused):
             self.step.release([swap.new], self.build.unload)

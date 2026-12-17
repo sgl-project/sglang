@@ -208,8 +208,25 @@ def _worker(rank: int, world_size: int, port: int) -> None:
             want = torch.full_like(o, expected_sum)
             assert torch.equal(o, want), f"rank {rank}: mismatch after PATCH"
 
+        # Reuse the verified two-shot launcher as both sides of a second swap.
+        # Exercise fresh installs without changing the collective protocol.
+        second = swap_from_probes(
+            new_probes,
+            new_probes,
+            pdl_safe=True,
+            communication=KernelCommunication.COLLECTIVE,
+        )
+        second = verify_collective_swap(second, new_calls, new_calls)
+        agreed = agree_graph_plans(
+            step, lambda: step.decide(plan=plan, swaps=[second]), gather=gather
+        )
+        assert agreed.action is GraphAction.PATCH, agreed
+        step.graph_plan = msgspec.structs.replace(
+            agreed, action=GraphAction.REINSTANTIATE
+        )
+
         # Fail after publishing the first graph on one rank. Both the local
-        # partial install and successful peers must roll back to the swap.
+        # partial install and successful peers must roll back to the first swap.
         instantiate = driver.instantiate
         handles = [e.exec() for e in reg.entries()]
         for failed_rank in (0, 1):
@@ -219,22 +236,23 @@ def _worker(rank: int, world_size: int, port: int) -> None:
                 nonlocal calls
                 calls += 1
                 if rank == failed_rank and calls == 2:
-                    raise RuntimeError("injected compact failure")
+                    raise RuntimeError("injected install failure")
                 return instantiate(template)
 
             with patch.object(driver, "instantiate", side_effect=fail_second):
                 try:
-                    agree_apply_results(step, step.compact, gather=gather)
+                    agree_apply_results(step, step.rebuild, gather=gather)
                 except RuntimeError as exc:
-                    assert "injected compact failure" in str(exc), exc
+                    assert "injected install failure" in str(exc), exc
                 else:
-                    raise AssertionError("missed a peer's compaction failure")
+                    raise AssertionError("missed a peer's install failure")
             assert step.pending == 1
             assert [e.exec() for e in reg.entries()] == handles
-            compacted = agree_apply_results(step, step.compact, gather=gather)
-            assert compacted.installed == len(graphs)
+            retry = agree_apply_results(step, step.rebuild, gather=gather)
+            assert retry.installed == len(graphs)
             undone = step.undo()
-            assert undone is compacted
+            assert undone is retry
+            assert [e.exec() for e in reg.entries()] == handles
 
         # Undo on all ranks and verify replay still matches bit-identically.
         step.undo()

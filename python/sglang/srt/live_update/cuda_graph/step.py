@@ -192,15 +192,9 @@ class GraphStep:
         plan: Plan,
         swaps: Optional[Sequence[GraphSwap]] = None,
         edits: Sequence[TopologyEdit] = (),
-        compact: bool = False,
     ) -> GraphPlan:
         """This rank's graph action for ``plan``, before anything changes."""
-        self.graph_plan = self.updater.plan(
-            plan=plan,
-            swaps=swaps,
-            edits=edits,
-            compact=compact,
-        )
+        self.graph_plan = self.updater.plan(plan=plan, swaps=swaps, edits=edits)
         return self.graph_plan
 
     def agree(self, plans: Sequence[GraphPlan]) -> GraphPlan:
@@ -245,12 +239,6 @@ class GraphStep:
         receipt.previous_builds = previous
         if scheduler is not None and self.graph_plan.action is not GraphAction.KEEP:
             scheduler.invalidate_cuda_graph_archive()
-        self._receipts.append(receipt)
-        return receipt
-
-    def compact(self) -> GraphReceipt:
-        """Instantiate the graphs patched in place again, on an idle engine after the commit."""
-        receipt = self.updater.compact()
         self._receipts.append(receipt)
         return receipt
 

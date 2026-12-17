@@ -65,7 +65,6 @@ def plan_graph_update(
     inventory: GraphInventory,
     swaps: Optional[Sequence[GraphSwap]] = None,
     edits: Sequence[TopologyEdit] = (),
-    compact: bool = False,
 ) -> GraphPlan:
     """The graph action for ``plan`` on one rank; the commit runs it on every rank in the same step."""
     if plan.level is not Level.MODEL_FORWARD:
@@ -276,6 +275,5 @@ def plan_graph_update(
         op_swaps=tuple(kept_op_swaps),
         region_swaps=tuple(region_swaps),
         edits=tuple(kept_edits),
-        compact=compact and action is GraphAction.PATCH,
         source_modules=modules,
     )

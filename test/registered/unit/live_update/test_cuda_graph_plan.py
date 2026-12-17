@@ -549,11 +549,10 @@ class TestCudaGraphPlan(CustomTestCase):
 
     def test_same_launcher_patches(self):
         gp = plan_graph_update(
-            plan=_kernel_plan(), inventory=INVENTORY, swaps=[_swap()], compact=True
+            plan=_kernel_plan(), inventory=INVENTORY, swaps=[_swap()]
         )
         self.assertIs(gp.action, GraphAction.PATCH)
         self.assertEqual(gp.swaps, (_swap(),))
-        self.assertTrue(gp.compact)
 
     def test_changed_launcher_needs_an_override(self):
         gp = plan_graph_update(
@@ -590,7 +589,6 @@ class TestCudaGraphPlan(CustomTestCase):
                 ),
             ),
         )
-        self.assertFalse(gp.compact)
 
     def test_collective_kernel_swap_recaptures(self):
         ar = KernelRef(name="ncclDevKernel_AllReduce_Sum_bf16_RING_LL", func=3)
