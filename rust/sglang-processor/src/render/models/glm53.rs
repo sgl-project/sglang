@@ -45,7 +45,7 @@ pub(crate) fn render(
     defaults: &HashMap<String, Value>,
 ) -> Result<(String, String), RenderError> {
     let args = prepare_model_jinja_args(&request, defaults, KWARGS_POLICY, None)?;
-    let tools = template_tools(&request, false)?;
+    let tools = template_tools(&request)?;
     let Some(Value::Array(messages)) = request.get_mut("messages").map(Value::take) else {
         return Err("messages must be an array".into());
     };
@@ -84,7 +84,7 @@ pub(crate) fn render(
 /// null fields, string tool arguments parsed, and the content parts
 /// `process_content_for_template_format` keeps.
 fn template_message(message: Value) -> Result<Value, RenderError> {
-    let mut message = engine_message(message);
+    let mut message = engine_message(&message);
     if let Some(fields) = message.as_object_mut() {
         // Only request tools reach the template; Dynamo rejects message-level ones.
         fields.remove("tools");
@@ -188,9 +188,7 @@ mod tests {
             "messages": [{"role": "user", "content": "Hi"}],
             "reasoning_effort": "off",
         });
-        let (prompt, _) = formatter
-            .render_request(request, &HashMap::new())
-            .unwrap();
+        let (prompt, _) = formatter.render_request(request, &HashMap::new()).unwrap();
         assert_eq!(
             prompt.into_text(),
             "[gMASK]<sop>Reasoning Effort: <tool_call><arg_key><arg_value>none|False"

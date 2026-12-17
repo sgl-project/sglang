@@ -29,7 +29,6 @@ pub fn has_media_parts(messages: &Value) -> bool {
 }
 
 /// `ChatCompletionMessageParam`, allowing the content parts the caller supports.
-#[cfg(feature = "openai")]
 pub(crate) fn valid_message(message: &Value, valid_part: fn(&Value) -> bool) -> bool {
     let Some(message) = message.as_object() else {
         return false;
@@ -70,7 +69,6 @@ pub(crate) fn valid_message(message: &Value, valid_part: fn(&Value) -> bool) -> 
 }
 
 /// A text or `tool_reference` content part.
-#[cfg(feature = "openai")]
 pub(crate) fn text_part(part: &Value) -> bool {
     match part["type"].as_str() {
         Some("text") => part["text"].is_string(),
@@ -81,7 +79,6 @@ pub(crate) fn text_part(part: &Value) -> bool {
 
 /// An assistant `thinking` or `reasoning` content part
 /// (`protocol.py::ChatCompletionMessageContentThinkingPart`).
-#[cfg(feature = "openai")]
 pub(crate) fn thinking_part(part: &Value) -> bool {
     matches!(part["type"].as_str(), Some("thinking" | "reasoning"))
         && matches!(
@@ -92,7 +89,6 @@ pub(crate) fn thinking_part(part: &Value) -> bool {
 }
 
 /// `ToolCall` and the assistant history validator in `ChatCompletionMessageGenericParam`.
-#[cfg(feature = "openai")]
 fn valid_tool_call(call: &Value, assistant: bool) -> bool {
     let Some(call) = call.as_object() else {
         return false;

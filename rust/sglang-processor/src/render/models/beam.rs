@@ -38,7 +38,7 @@ pub(crate) fn render(
     }
     let continuing = continues_final_message(&request)?;
     let args = prepare_model_jinja_args(&request, defaults, KWARGS_POLICY, None)?;
-    let tools = template_tools(&request, true)?;
+    let tools = template_tools(&request)?;
     let mut messages = prepare_messages(messages)?;
     let prefix = split_continuation(&mut messages, continuing);
     if messages.is_empty() {
@@ -56,7 +56,7 @@ pub(crate) fn render(
 }
 
 fn prepare_messages(messages: Vec<Value>) -> Result<Vec<Value>, RenderError> {
-    let mut messages: Vec<Value> = messages.into_iter().map(engine_message).collect();
+    let mut messages: Vec<Value> = messages.iter().map(engine_message).collect();
     for message in &mut messages {
         parse_tool_arguments(message)?;
     }
