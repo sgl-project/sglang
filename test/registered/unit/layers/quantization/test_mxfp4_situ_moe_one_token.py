@@ -1,5 +1,8 @@
-"""MXFP4 SiTU MoE on gfx950, native and Quark: one token through AITER against a
-dequantized reference, for each AITER activation route whose w13 layout differs."""
+"""MXFP4 SiTU MoE, native and Quark: one token through AITER against a dequantized
+reference, for each AITER activation route whose w13 layout differs.
+
+gfx950 runs every route on both paths. gfx942 runs native A16W4 only: Quark refuses
+SiTU there, and its A8W4 requires a relayout that SGLang doesn't apply."""
 
 import functools
 import sys
@@ -17,13 +20,15 @@ from sglang.srt.layers.quantization.quark.schemes.quark_w4a4_mxfp4_moe import (
     QuarkW4A4MXFp4MoE,
 )
 from sglang.srt.runtime_context import get_context, get_flags
-from sglang.srt.utils import is_gfx95_supported
+from sglang.srt.utils import is_gfx95_supported, is_gfx942_supported
 from sglang.test.ci.ci_register import register_amd_ci
 
+register_amd_ci(est_time=30, suite="base-b-test-1-gpu-small-amd")
 register_amd_ci(est_time=90, suite="base-b-test-1-gpu-small-amd-mi35x")
 
 pytestmark = pytest.mark.skipif(
-    not is_gfx95_supported(), reason="AITER's A8W4 SiTU route is gfx950's"
+    not (is_gfx95_supported() or is_gfx942_supported()),
+    reason="MXFP4 SiTU MoE runs through AITER on gfx950 and gfx942",
 )
 
 # The shape of AITER's tuned Kimi-K3 SiTU configs (kimik3_a8w4_tuned_fmoe.csv).
@@ -161,6 +166,9 @@ def test_one_token_matches_dequantized_reference(
     monkeypatch, weights, path, a8w4, a4w4, interleaved
 ):
     from aiter.ops.flydsl.moe_common import GateMode
+
+    if not is_gfx95_supported() and (path, a8w4, a4w4) != ("native", None, None):
+        pytest.skip("gfx942 serves SiTU MoE as native A16W4 only")
 
     for name, value in (("AITER_SITUV2_A8W4", a8w4), ("AITER_SITUV2_A4W4", a4w4)):
         if value is None:
