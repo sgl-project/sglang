@@ -20,6 +20,39 @@ def _tool(name: str, properties: dict) -> Tool:
 
 
 class TestDotsToolDetector(unittest.TestCase):
+    def test_xml_enum_types_without_explicit_type(self):
+        tools = [
+            _tool(
+                "search",
+                {
+                    "page": {"enum": [1, 2]},
+                    "enabled": {"$ref": "#/$defs/flag"},
+                    "code": {"enum": ["1", "2"]},
+                    "mixed": {"enum": [1, "1"]},
+                },
+            )
+        ]
+        tools[0].function.parameters["$defs"] = {"flag": {"enum": [True, False]}}
+        body = (
+            '<dots_function_call><invoke name="search">'
+            '<parameter name="page">2</parameter>'
+            '<parameter name="enabled">false</parameter>'
+            '<parameter name="code">2</parameter>'
+            '<parameter name="mixed">1</parameter>'
+            "</invoke>"
+        )
+        end = "</dots_function_call>"
+        expected = {"page": 2, "enabled": False, "code": "2", "mixed": "1"}
+        detector = DotsToolDetector()
+        complete = detector.detect_and_parse(body + end, tools)
+        stream = DotsToolDetector()
+        self.assertFalse(stream.parse_streaming_increment(body, tools).calls)
+        streamed = stream.parse_streaming_increment(end, tools)
+        for mode, result in [("complete", complete), ("stream", streamed)]:
+            with self.subTest(mode=mode):
+                self.assertEqual(len(result.calls), 1)
+                self.assertEqual(json.loads(result.calls[0].parameters), expected)
+
     def test_streaming_buffers_partial_marker_and_emits_all_complete_calls(self):
         tools = [_tool("search", {"query": {"type": "string"}})]
         detector = DotsToolDetector()
