@@ -98,6 +98,47 @@ A batch uses the smallest captured size that fits. For example, 73 requests norm
 
 Check that both graph capture logs show 54 sizes and that memory use leaves room for prefill and KV. Compare with the original 96-session launch using the same tokenization mode and cache settings. Report padded rows, peak memory, capture time, and the full AgentX metrics. Extra shapes can increase initialization cost and memory use. Fewer padded rows do not guarantee faster kernels.
 
+## Compare prefill graph sizes at a fixed prefix length
+
+Use a fresh TP4 server with room for 64 distinct 98,304-token prefixes. For this test use the `common` array above, leave HiCache off, and vary `CAP`. The following reproduces the standard verifier comparison. Speed measurements use the InferenceX acceptance controls below. Remove those three controls before checking answers.
+
+```bash
+CAP=4096
+export SGLANG_MINIMAX_M3_INDEXER_CP=1 TORCH_BLAS_PREFER_HIPBLASLT=0 RAYON_NUM_THREADS=8
+export SGLANG_SIMULATE_ACC_LEN=2.88 SGLANG_SIMULATE_ACC_METHOD=match-expected
+export SGLANG_SIMULATE_ACC_TOKEN_MODE=real-draft-token
+unset SGLANG_ROCM_DSPARK_BATCH_SHARDED_VERIFY SGLANG_ROCM_VERIFY_SPLIT_SOFTMAX
+python -m sglang.launch_server "${common[@]}" \
+    --mem-fraction-static 0.89 --cuda-graph-max-bs-prefill "$CAP" \
+    --speculative-dspark-block-size 3 --speculative-draft-kv-cache-dtype fp8_e4m3 \
+    --cuda-graph-max-bs-decode 192 --max-running-requests 192 \
+    --language-model-only --tokenizer-worker-num 8 \
+    --schedule-policy shortest-prefill-first --prefill-decode-interval 1 \
+    --cuda-graph-bs-decode {1..8} {10..16..2} {17..24} {26..32..2} {36..112..4} {120..192..8}
+```
+
+In another shell, run the [prefix sweep](prefix_sweep.py) once per server. It uses synthetic token IDs, logs timings as JSON lines and stops on a partial prefix hit or incomplete response.
+
+```bash
+python benchmark/minimax_m31_agentx/prefix_sweep.py --port 30000 > sweep.jsonl
+```
+
+Discard trial zero for each measurement. For prefill, group `ttft_ms` by the number of new tokens (`extra`). For decode, group `mid_itl_ms` by active requests (`rows`). The client times the middle half of each 384-token completion using cumulative token counts, then takes the median across streams.
+
+In one paired MI355X screen with separate TP4 groups on a shared host, raising the cap from 2,048 to 8,192 increased graph memory from 6.60 to 11.02 GB per GPU. The larger graphs helped most just above the original cutoff. The table shows five-trial median TTFTs in milliseconds at selected lengths.
+
+| New tokens | Cap 2,048 | Cap 8,192 |
+| ---: | ---: | ---: |
+| 2,112 | 120.54 | 84.45 |
+| 2,634 | 120.48 | 94.17 |
+| 3,182 | 119.19 | 104.41 |
+| 3,930 | 119.94 | 115.05 |
+| 4,490 | 124.07 | 125.76 |
+| 5,206 | 136.93 | 124.15 |
+| 7,928 | 155.08 | 159.33 |
+
+Try 4,096 as an intermediate setting when memory is tight. Confirm the result with the mixed AgentX trace.
+
 ## Split sampled verification across TP4 ranks
 
 For MiniMax M3.1 Flash on ROCm, enable this experiment on each rank with the same environment. The launcher already enables the required split softmax.
@@ -196,6 +237,16 @@ python benchmark/minimax_m31_agentx/schedule_burst.py --port 30000 --trials 3 --
 ```
 
 `--flush-cache` clears the server cache before each trial. Without this flag the client varies the seed between trials. Discard warmup trial zero. Compare the per-group p90 first-token time, p90 maximum inter-message gap and p90 elapsed time in seconds. The long group contains one observation per trial. Check for delayed long prompts and validate the chosen policy separately with AgentX.
+
+On MI355X with shortest-prefill-first and 32,768-token chunks, six decode rounds gave the following ranges over two measured trials. Keeping the rounds active for small batches protected the late arrivals. A threshold of 24 allowed consecutive chunks once earlier requests finished.
+
+| Decode rounds | Minimum batch | Early p90 elapsed, s | Late p90 max gap, s | Long TTFT, s |
+| ---: | ---: | ---: | ---: | ---: |
+| 1 | 0 | 14.41–14.46 | 0.80 | 13.41 |
+| 6 | 24 | 6.24–6.35 | 8.04–8.53 | 14.15–14.53 |
+| 6 | 0 | 6.36–6.39 | 0.56 | 14.36–14.39 |
+
+Use `--prefill-decode-interval 6` with the default minimum batch of zero to test the last row. Compare TTFT tails as well as streaming gaps. The extra rounds can delay the start of a new prompt.
 
 ## Stream text when no tools are declared
 
