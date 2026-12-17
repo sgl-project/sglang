@@ -125,6 +125,29 @@ class TestDecodeAdmitCap(CustomTestCase):
             1,
         )
 
+    def test_stats_stay_bounded_on_ranks_that_do_not_log(self):
+        clock = _Clock()
+        cap = _cap(k=1, max_wait_s=1.0, clock=clock)
+        running = [_req("r0")]
+        for i in range(100):
+            waiting = [_req(f"q{i}")]
+            self.assertEqual(
+                cap.allowance(
+                    waiting_queue=waiting, running_reqs=running, free_slots=6
+                ),
+                0,
+            )
+            clock.now += 1.5
+            self.assertEqual(
+                cap.allowance(
+                    waiting_queue=waiting, running_reqs=running, free_slots=6
+                ),
+                1,
+            )
+            cap.on_admitted(waiting)
+        # 150 s of held requests; only the current 30 s stats window is kept.
+        self.assertLessEqual(len(cap._stats.waits_s), 21)
+
     def test_expired_count_follows_the_slowest_rank(self):
         """Ranks see different clocks; all must admit as many as the rank that
         sees the most expired requests, or their batches diverge."""
@@ -223,6 +246,13 @@ class TestDecodeAdmissionCapServerArgs(CustomTestCase):
                 )
         with self.assertRaisesRegex(ValueError, "pipeline parallelism"):
             self._validate(disaggregation_decode_admission_cap=1, pp_size=2)
+
+    def test_rejects_cap_with_decode_host_receive(self):
+        with self.assertRaisesRegex(ValueError, "decode host receive"):
+            self._validate(
+                disaggregation_decode_admission_cap=1,
+                disaggregation_decode_host_receive_threshold=0.5,
+            )
 
 
 class TestPrebuiltBatchHonoursCap(CustomTestCase):

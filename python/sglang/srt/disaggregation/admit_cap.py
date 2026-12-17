@@ -22,7 +22,10 @@ the running set are the same on all ranks, but the guard's clock is not, so the
 number of expired head requests is MAX-reduced over the attention TP and
 attention CP CPU groups. That reduction runs only while the cap holds a request
 back and a guard is set. Server-arg validation refuses the cap under pipeline
-parallelism, where a collective at batch selection could deadlock.
+parallelism, where a collective at batch selection could deadlock. It also
+refuses decode host receive: there the admission loop skips requests still
+restoring from host memory, so the number of queue positions the cap allows
+would not match the requests admitted.
 """
 
 from __future__ import annotations
@@ -75,11 +78,13 @@ class _AdmitCapStats:
         self.reductions = 0
         self.waits_s: List[float] = []
 
-    def maybe_log(self, *, now: float, k: int, max_wait_s: float) -> None:
+    def maybe_log(self, *, now: float, k: int, max_wait_s: float, emit: bool) -> None:
+        """Every interval, log the stats when ``emit`` is set, then reset them.
+        Ranks that do not log still reset, so ``waits_s`` stays bounded."""
         if now - self.last_log < _STATS_LOG_INTERVAL_S:
             return
         self.last_log = now
-        if self.admitted or self.held_iters:
+        if emit and (self.admitted or self.held_iters):
             waits = sorted(self.waits_s)
             logger.info(
                 "PD decode admit cap: k=%d max_wait_ms=%s admitted=%d held=%d "
@@ -191,8 +196,9 @@ class DecodeAdmitCap:
                 self._stats.held_admitted += 1
                 self._stats.waits_s.append(now - since)
         self._stats.guard_admitted += guarded
-        if self._log_stats:
-            self._stats.maybe_log(now=now, k=self.k, max_wait_s=self.max_wait_s)
+        self._stats.maybe_log(
+            now=now, k=self.k, max_wait_s=self.max_wait_s, emit=self._log_stats
+        )
 
 
 def maybe_create_decode_admit_cap(

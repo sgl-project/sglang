@@ -265,6 +265,12 @@ def _validate_decode_admission_cap(server_args: ServerArgs) -> None:
             "--disaggregation-decode-admission-cap does not support pipeline "
             f"parallelism (--pp-size {cfg.pp_size})"
         )
+    if cfg.disaggregation_decode_host_receive_threshold < 1:
+        raise ValueError(
+            "--disaggregation-decode-admission-cap does not support decode host "
+            "receive (--disaggregation-decode-host-receive-threshold "
+            f"{cfg.disaggregation_decode_host_receive_threshold})"
+        )
 
 
 def _validate_prefill_complete(server_args: ServerArgs) -> None:

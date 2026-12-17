@@ -154,7 +154,8 @@ class Disagg(msgspec.Struct):
         "step, at the cost of a longer TTFT for the held requests. Health checks "
         "at the head of the queue and requests resumed after a retraction are "
         "never held. 0 (default) admits as usual. Not supported with pipeline "
-        "parallelism.",
+        "parallelism or with --disaggregation-decode-host-receive-threshold "
+        "below 1.",
     ] = 0
     disaggregation_decode_admission_max_wait_ms: A[
         Optional[float],
