@@ -74,11 +74,7 @@ pub struct MediaPrompt {
 /// "openai" content format), which builds `image_data` from the same walk and
 /// fails on an image part without a URL.
 pub fn extract_images(messages: &Value) -> Result<Vec<String>, String> {
-    let parts = (messages.as_array().into_iter().flatten())
-        .filter_map(|message| message.get("content")?.as_array())
-        .flatten()
-        .filter(|part| matches!(part["type"].as_str(), Some("image_url" | "input_image")));
-    parts
+    image_parts(messages)
         .map(|part| {
             image_url(part)
                 .map(str::to_owned)
@@ -104,6 +100,17 @@ pub fn extract_videos(messages: &Value) -> Result<Vec<String>, String> {
         .collect()
 }
 
+/// Whether any message in `messages` contains an `image_url` or `input_image` content part.
+pub fn has_image_parts(messages: &Value) -> bool {
+    image_parts(messages).next().is_some()
+}
+
+fn image_parts(messages: &Value) -> impl Iterator<Item = &Value> {
+    (messages.as_array().into_iter().flatten())
+        .filter_map(|message| message.get("content")?.as_array())
+        .flatten()
+        .filter(|part| matches!(part["type"].as_str(), Some("image_url" | "input_image")))
+}
 /// `image_url` is an object with `url`, or (the flat form) the URL itself.
 fn image_url(part: &Value) -> Option<&str> {
     match &part["image_url"] {
@@ -150,6 +157,34 @@ mod tests {
         ] {
             let messages = json!([{"role": "user", "content": [part]}]);
             assert!(extract_images(&messages).is_err(), "{messages}");
+        }
+    }
+
+    #[test]
+    fn has_image_parts_matches_only_image_part_types() {
+        for messages in [
+            json!([{"role": "user", "content": [{"type": "image_url", "image_url": {"url": "a"}}]}]),
+            json!([{"role": "system", "content": [{"type": "input_image", "image_url": "b"}]}]),
+            json!([
+                {"role": "user", "content": "hi"},
+                {"role": "tool", "content": [{"type": "text", "text": "x"}, {"type": "image_url"}]},
+            ]),
+        ] {
+            assert!(has_image_parts(&messages), "{messages}");
+        }
+        for messages in [
+            json!("not-an-array"),
+            json!([]),
+            json!([{"role": "user", "content": "plain text"}]),
+            json!([{"role": "user", "content": [
+                {"type": "text", "text": "hi"},
+                {"type": "video_url", "video_url": {"url": "v"}},
+                {"type": "audio_url", "audio_url": {"url": "a"}},
+                {"type": "input_audio", "input_audio": {"data": "AA==", "format": "wav"}},
+                {"type": "file", "file": {"file_id": "f"}},
+            ]}]),
+        ] {
+            assert!(!has_image_parts(&messages), "{messages}");
         }
     }
 }
