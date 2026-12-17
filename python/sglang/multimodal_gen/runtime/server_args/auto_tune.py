@@ -332,11 +332,8 @@ class ServerArgsAutoTuner:
             )
             components.update(
                 component
-                for component, device_gb in (
-                    args.pipeline_config.resident_component_gb(args).items()
-                )
-                if min_available_gb is not None
-                and min_available_gb >= disable_threshold_gb + device_gb
+                for component in args.pipeline_config.resident_component_gb(args)
+                if self._resident_component_fits(component)
             )
             if args.pipeline_config.task_type.is_image_gen():
                 components.add(LAYERWISE_OFFLOAD_DIT_GROUP)
@@ -876,9 +873,32 @@ class ServerArgsAutoTuner:
         if args.dit_cpu_offload is None:
             args.dit_cpu_offload = True
         if args.text_encoder_cpu_offload is None:
-            args.text_encoder_cpu_offload = False
+            # Memory mode creates no CUDA context here otherwise; asking torch
+            # would leave one (about 0.5 GiB) on every GPU for the server's life.
+            args.text_encoder_cpu_offload = not self._resident_component_fits(
+                "text_encoder", without_context=True
+            )
         if args.image_encoder_cpu_offload is None:
             args.image_encoder_cpu_offload = False
+
+    def _resident_component_fits(
+        self, component: str, *, without_context: bool = False
+    ) -> bool:
+        """Whether a component sized by resident_component_gb fits on the GPU
+        next to the rest; an unsized one is assumed to fit."""
+        args = self.server_args
+        device_gb = args.pipeline_config.resident_component_gb(args).get(component)
+        if not device_gb:
+            return True
+        min_available_gb = self._get_min_available_device_memory_gb(
+            without_context=without_context
+        )
+        if min_available_gb is None:
+            return True
+        threshold_gb = self._resolve_keep_resident_min_available_gb(
+            self._deployment_config()
+        )
+        return min_available_gb >= threshold_gb + device_gb
 
     def _can_apply_default_layerwise_offload_policy(self) -> bool:
         return current_platform.is_cuda()
@@ -1176,17 +1196,28 @@ class ServerArgsAutoTuner:
 
     def _local_device_ids(self) -> range:
         args = self.server_args
-        # num_gpus is the total across nodes; probe only this node's GPUs.
-        return range(
-            args.base_gpu_id,
-            args.base_gpu_id + max(1, args.num_gpus // max(1, args.nnodes)),
+        # The GPUs launch_server gives this node's workers: a monolithic server
+        # starts at GPU 0, a stage or disaggregated role at base_gpu_id.
+        first = (
+            args.base_gpu_id
+            if args.stage_role or args.disagg_role != RoleType.MONOLITHIC
+            else 0
         )
+        # num_gpus is the total across nodes; probe only this node's GPUs.
+        return range(first, first + max(1, args.num_gpus // max(1, args.nnodes)))
 
-    def _get_min_available_device_memory_gb(self) -> float | None:
+    def _get_min_available_device_memory_gb(
+        self, *, without_context: bool = False
+    ) -> float | None:
         if current_platform.is_cpu():
             return None
 
         # Multi-GPU defaults are limited by the least-free selected GPU.
+        if without_context:
+            return min(
+                current_platform.get_available_gpu_memory_without_context(device_id)
+                for device_id in self._local_device_ids()
+            )
         return min(
             current_platform.get_available_gpu_memory(
                 device_id=device_id,
