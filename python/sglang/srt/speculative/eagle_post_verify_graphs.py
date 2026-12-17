@@ -39,6 +39,11 @@ _SIM_PREDRAW = envs.SGLANG_PERFLL_HOST_SIM_PREDRAW.get()
 _BONUS_DTYPE = torch.int64 if envs.SGLANG_PERFLL_STEP5A_BONUS_I64.get() else torch.int32
 # SGLANG_PERFLL_STEP5A_SEQ_LENS: a batch's lengths may be a slot's new_seq_lens output
 _STAGED_SEQ_LENS = envs.SGLANG_PERFLL_STEP5A_SEQ_LENS.get()
+# TSEL2 S0 (SGLANG_TSEL2_PRESTAGE, Rubin TEP default): a replayable round's staging copy is enqueued before the
+# verify forward on a staging stream, so it runs during the verify instead of between the verify and post-verify graphs
+_PRESTAGE = envs.SGLANG_TSEL2_PRESTAGE.get()
+# SGLANG_TSEL2_PRESTAGE_CHECK: device compare of the staged copies against their sources at run() (TSEL2_PRESTAGE_CHECK log)
+_PRESTAGE_CHECK = envs.SGLANG_TSEL2_PRESTAGE_CHECK.get()
 
 
 def simulated_acc_len_generator(seed: int) -> torch.Generator:
@@ -72,6 +77,8 @@ class EaglePostVerifyGraphs:
         # Greedy draft fast path (enable_rs_d1): the graph also writes the draft extend runner's
         # inputs, which then ride at the end of the draft-extend outputs
         self._rs_d1: Optional[SimpleNamespace] = None
+        # TSEL2 S0: partial key (no verify output pointers) -> the full key of the last run() with it
+        self._full_keys: dict = {}
         # GLUE5 (worker-set): (batch, slot, main_done) -> composed launch for this round, or None
         self.g5_hook: Optional[Callable] = None
         if _BONUS_DTYPE is torch.int64:
@@ -123,6 +130,29 @@ class EaglePostVerifyGraphs:
             hidden_stream=None,
         )
 
+    def prestage(
+        self,
+        *,
+        batch: ScheduleBatch,
+        verify_input: Any,
+        can_run_cuda_graph: bool,
+        max_top_k: Optional[int] = None,
+    ) -> None:
+        """TSEL2 S0: called just before the verify forward is enqueued. For a key whose next slot already replays,
+        stage this round's inputs now (see _PostVerifyGraphs.prestage); run() then only waits for the copy. The key
+        reads logits_output for a logprob batch on vocab shards (old path) and for the verify output pointers: those
+        come from the last run() with the same partial key; run() drops a prestage whose key turns out different."""
+        if not _PRESTAGE or (_SHARDED_VERIFY and batch.return_logprob):
+            return
+        part = self._key(batch, verify_input, None, can_run_cuda_graph, max_top_k)
+        key = None if part is None else self._full_keys.get(part)
+        if key is not None:
+            self._graphs.prestage(
+                key=key,
+                inputs=_post_verify_inputs(batch, verify_input),
+                sim_max_len=verify_input.max_tree_depth,
+            )
+
     def run(
         self,
         *,
@@ -143,6 +173,8 @@ class EaglePostVerifyGraphs:
         )
         if key is None:
             return None
+        if _PRESTAGE:
+            self._full_keys[_partial_key(key)] = key
         outputs = self._graphs.run(
             key=key,
             inputs=_post_verify_inputs(batch, verify_input),
@@ -223,17 +255,24 @@ class EaglePostVerifyGraphs:
             # path without that input (or vice versa).
             verify_input.prepared_out_cache_loc is not None,
             # the graphs read the verify logits in place; a runner may own several
-            logits_output.next_token_logits.data_ptr(),
-            (
-                0
-                if logits_output.next_token_topk_ids is None
-                else logits_output.next_token_topk_ids.data_ptr()
-            ),
-            # and with the staged draft extend inputs its hidden rows
-            (
-                logits_output.hidden_states.data_ptr()
-                if self._rs_d1 is not None and logits_output.hidden_states is not None
-                else 0
+            # (TSEL2 S0: None x3 before the verify forward = the partial key, see _partial_key)
+            *(
+                (None, None, None)
+                if logits_output is None
+                else (
+                    logits_output.next_token_logits.data_ptr(),
+                    (
+                        0
+                        if logits_output.next_token_topk_ids is None
+                        else logits_output.next_token_topk_ids.data_ptr()
+                    ),
+                    # and with the staged draft extend inputs its hidden rows
+                    (
+                        logits_output.hidden_states.data_ptr()
+                        if self._rs_d1 is not None and logits_output.hidden_states is not None
+                        else 0
+                    ),
+                )
             ),
         )
 
@@ -526,10 +565,71 @@ class _PostVerifyGraphs:
         self._sim_turn = 0
         # the slot of the last run that returned outputs
         self.last_slot: Optional[SimpleNamespace] = None
+        # TSEL2 S0: (key, state, slot, staged event, inputs) of this round's prestage; inputs keep the sources alive
+        # until run() has ordered the current stream after the copy
+        self._pre: Optional[tuple] = None
+        self._stage_stream = None
+        self._stage_events: list = []
+        self._pre_logged: set = set()
+
+    def prestage(self, *, key: tuple, inputs: dict, sim_max_len: int) -> None:
+        """TSEL2 S0: run()'s turn flip, forced-length draw and _load for a key whose next slot is captured, on a
+        staging stream ordered after everything enqueued so far (the producers of the inputs, the slot's last replay
+        two rounds ago and its joined commit). The copy then overlaps the verify forward."""
+        self._drop_pre("stale")
+        state = self._states.get(key)
+        if state is None:
+            return
+        turn = state.turn
+        slot = state.slots[turn]
+        if slot is None or slot.graph is None:
+            return
+        if _STAGED_SEQ_LENS:
+            _check_lengths_outlive(slot, inputs["seq_lens"])
+        if self._stage_stream is None:
+            self._stage_stream = torch.cuda.Stream()
+            self._stage_events = [torch.cuda.Event(), torch.cuda.Event()]
+        undo = (state, turn, self._sim_turn, None if self._sim_rng is None else self._sim_rng.get_state())
+        state.turn = turn ^ 1
+        sim_len, sim_turn = self._draw_sim_len(sim_max_len)
+        stage = self._stage_stream
+        stage.wait_stream(torch.cuda.current_stream())
+        with torch.cuda.stream(stage):
+            self._load(slot, inputs, sim_len)
+            if sim_len is not None:
+                self._record_sim_done(sim_turn)
+            done = self._stage_events[turn]
+            done.record(stage)
+        self._pre = (key, undo, slot, done, inputs)
+        if ("pre", key) not in self._pre_logged:
+            self._pre_logged.add(("pre", key))
+            print(f"TSEL2_PRESTAGE ENGAGED key={key} turn={turn} sim={int(sim_len is not None)} "
+                  f"check={int(_PRESTAGE_CHECK)}", flush=True)
+
+    def _drop_pre(self, why: str) -> Optional[tuple]:
+        """Order the current stream after a pending prestage's copy and clear it; returns it."""
+        pre, self._pre = self._pre, None
+        if pre is not None:
+            torch.cuda.current_stream().wait_event(pre[3])
+            if why != "take":
+                # back to the state run() expects: the slot turn, the pinned-draw turn and the forced-length stream
+                state, turn, sim_turn, rng = pre[1]
+                state.turn, self._sim_turn = turn, sim_turn
+                if rng is not None:
+                    self._sim_rng.set_state(rng)
+                if why not in self._pre_logged:
+                    self._pre_logged.add(why)
+                    logger.warning("TSEL2_PRESTAGE %s: prestage for key %s undone", why, pre[0])
+        return pre
 
     def run(
         self, *, key: tuple, inputs: dict, make_slot: Callable, sim_max_len: int, g5=None
     ) -> Optional[tuple]:
+        pre = self._pre
+        if pre is not None:
+            pre = self._drop_pre("take" if pre[0] == key else "mismatch")
+            if pre[0] == key:
+                return self._replay_prestaged(pre[2], pre[4], g5)
         state = self._states.get(key)
         if state is None:
             if len(self._states) >= _MAX_POST_VERIFY_STATES:
@@ -572,6 +672,31 @@ class _PostVerifyGraphs:
                     self._commit(slot, outputs)
                 return outputs[:6]
             self._capture(slot)
+        return self._replay(slot, g5)
+
+    def _replay_prestaged(self, slot: SimpleNamespace, inputs: dict, g5) -> tuple:
+        """run() for a prestaged round: the current stream already waits on the staging copy."""
+        if host_trace.ENABLED:
+            host_trace.mark(host_trace.PVA)
+            host_trace.mark(host_trace.PVB)
+            host_trace.mark(host_trace.PVC)
+        if _PRESTAGE_CHECK:
+            if not hasattr(self, "_pre_chk"):
+                self._pre_chk = torch.zeros(2, dtype=torch.int64, device=slot.staged["seq_lens"].device)
+                self._pre_n = 0
+            bad = None
+            for name, src in inputs.items():
+                b = (slot.staged[name] != src).any()
+                bad = b if bad is None else bad | b
+            self._pre_chk[0] += 1
+            self._pre_chk[1] += bad.to(torch.int64)
+            self._pre_n += 1
+            if self._pre_n % 256 == 1:
+                logger.info("TSEL2_PRESTAGE_CHECK replays=%d staged=%s", self._pre_n, self._pre_chk.tolist())
+        self.last_slot = slot
+        return self._replay(slot, g5)
+
+    def _replay(self, slot: SimpleNamespace, g5) -> tuple:
         if not getattr(slot, "replay_attested", False):
             logger.info(
                 "Q38_MTP_GRAPH_REPLAY bs=%d width=%d track=%s one_launch_load=%s",
@@ -709,6 +834,12 @@ class _PostVerifyGraphs:
             "Captured the EAGLE post-verify graphs for batch size %d",
             slot.num_requests,
         )
+
+
+def _partial_key(key: tuple) -> tuple:
+    """TSEL2 S0: the key without its 3 verify output pointers (fields 10-12 of _key), as _key gives it with no
+    logits_output."""
+    return key[:10] + (None, None, None) + key[13:]
 
 
 def _check_lengths_outlive(slot: SimpleNamespace, seq_lens: torch.Tensor) -> None:

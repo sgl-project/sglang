@@ -723,6 +723,16 @@ def run_eagle_verify(
     # eagle_prepare_for_verify marked the batch in exactly that case; the
     # non-cuda-graph path stays unmarked and gets forward_extend's init
     # (post-pad).
+    if post_verify_graphs is not None and not isinstance(
+        token_to_kv_pool_allocator.get_kvcache(), DeepSeekV4TokenToKVPool
+    ):
+        # TSEL2 S0 (SGLANG_TSEL2_PRESTAGE): the post-verify staging copy overlaps the verify forward
+        post_verify_graphs.prestage(
+            batch=batch,
+            verify_input=verify_input,
+            can_run_cuda_graph=can_run_cuda_graph,
+            max_top_k=uno_target_max_top_k,
+        )
     forward_batch_output = target_worker.forward_batch_generation(
         batch=None,
         forward_batch=verify_forward_batch,
