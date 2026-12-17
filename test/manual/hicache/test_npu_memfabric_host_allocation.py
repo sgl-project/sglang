@@ -8,10 +8,6 @@ from unittest.mock import Mock, patch
 
 import torch
 
-from sglang.srt.mem_cache.hicache_storage import PoolName
-from sglang.srt.mem_cache.hybrid_cache.hybrid_pool_assembler import (
-    _dsv4_host_mapping_lengths,
-)
 from sglang.srt.mem_cache.pool_host import base, mla, npu_host_memory
 
 
@@ -78,6 +74,7 @@ class TestMemfabricHostAllocation(unittest.TestCase):
         host.kv_cache_dim, host.storage_page_align = 6, 1
         host.device, host.pin_memory, host.allocator = "cpu", False, None
         host._transfer_device = SimpleNamespace(type="npu")
+        host._draft_index_layers = 1
         host._native_buffers = SimpleNamespace(
             k=torch.empty(0, dtype=torch.bfloat16),
             v=torch.empty(0, dtype=torch.bfloat16),
@@ -121,9 +118,9 @@ class TestMemfabricHostAllocation(unittest.TestCase):
                         self.assertEqual(host.get_mapping_lengths(), lengths)
                         self.assertEqual(
                             host.index_k_buffer.shape,
-                            (2, 8, 32, 1, 4)
+                            (3, 8, 32, 1, 4)
                             if layout.startswith("layer_first")
-                            else (8, 2, 32, 1, 4),
+                            else (8, 3, 32, 1, 4),
                         )
                         self.assertEqual(host.v_buffer.shape[-1], 0 if packed else 2)
                         if use_mf:
@@ -135,40 +132,6 @@ class TestMemfabricHostAllocation(unittest.TestCase):
                             )
                         else:
                             create.assert_not_called()
-
-    def test_dsv4_paged_and_state_mappings(self):
-        def paged(layers, width):
-            return SimpleNamespace(
-                layer_ids=tuple(range(layers)),
-                buffer_info=SimpleNamespace(
-                    buffers=(object(),) * layers, page_bytes=width
-                ),
-            )
-
-        def checkpoint(layers, width):
-            state = SimpleNamespace(pages=SimpleNamespace(shape=(1, width)))
-            return SimpleNamespace(
-                buffer_info=SimpleNamespace(states=(state,) * layers)
-            )
-
-        infos = {
-            PoolName.SWA: paged(2, 6),
-            PoolName.DEEPSEEK_V4_C4: paged(2, 4),
-            PoolName.DEEPSEEK_V4_C4_INDEXER: paged(1, 3),
-            PoolName.DEEPSEEK_V4_C4_ROPE: paged(2, 2),
-            PoolName.DEEPSEEK_V4_C4_STATE: checkpoint(2, 8),
-            PoolName.DEEPSEEK_V4_C4_INDEXER_STATE: checkpoint(2, 16),
-            PoolName.DEEPSEEK_V4_C128: paged(1, 5),
-            PoolName.DEEPSEEK_V4_C128_ROPE: paged(1, 7),
-        }
-        for layout, expected in {
-            "layer_first": [18, 18, 18, 16, 16, 12, 8, 8, 24, 24, 48, 48, 10, 14],
-            "page_first": [54, 32, 12, 16, 48, 96, 10, 14],
-            "page_first_direct": [54, 32, 12, 16, 48, 96, 10, 14],
-        }.items():
-            with self.subTest(layout=layout):
-                lengths = _dsv4_host_mapping_lengths(infos, (4, 3, 2), 1, layout)
-                self.assertEqual(lengths, expected)
 
     def test_zero_capacity_and_acl_skip_reservation(self):
         with patch.object(npu_host_memory, "get_host_memory_backend") as get_backend:

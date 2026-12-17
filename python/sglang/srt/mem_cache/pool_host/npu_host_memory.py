@@ -167,11 +167,8 @@ class MemfabricHostMemoryBackend(NpuHostMemoryBackend):
     def ensure_capacity(self, total_bytes: int, device_id: int) -> None:
         """Initialize the host pool, sized by total_bytes.
 
-        total_bytes is the combined byte size of all buffers the calling
-        host pool is about to allocate (ultimately derived from
-        --hicache-size / --hicache-ratio). The entity is sized by the first
-        declaration; later host pools in the same process must fit into
-        what is left.
+        The first call fixes the capacity of this instance. All pools that
+        share it must include their buffers in that initial reservation.
         """
         if not self._initialized:
             try:
@@ -221,10 +218,8 @@ class MemfabricHostMemoryBackend(NpuHostMemoryBackend):
                 f"memfabric host memory exhausted: need "
                 f"{total_bytes / _MEMFABRIC_GB:.2f}GB, "
                 f"only {remaining / _MEMFABRIC_GB:.2f}GB left of the "
-                f"{self._reserved_bytes / _MEMFABRIC_GB:.2f}GB reserve "
-                "(sized automatically from the first L2 host pool, i.e. from "
-                "--hicache-size / --hicache-ratio). All host pools of the "
-                "process share this reserve."
+                f"{self._reserved_bytes / _MEMFABRIC_GB:.2f}GB reserved "
+                "for this MemFabric instance."
             )
 
     def alloc(
@@ -335,14 +330,9 @@ def create_memfabric_host_backend(
     mapping_lengths: list[int], *, allocator, device
 ) -> MemfabricHostMemoryBackend | None:
     """Initialize an instance for one HiCache Host pool."""
-    try:
-        from sgl_kernel_npu.operators.mem_cache.memfabric.host_memory import (
-            register_host_memory_for_pool,
-        )
-    except ImportError:
-        # Older kernel wheels use the published process-wide instance.
-        ensure_memfabric_host_capacity(sum(mapping_lengths))
-        return None
+    from sgl_kernel_npu.operators.mem_cache.memfabric.host_memory import (
+        register_host_memory_for_pool,
+    )
 
     total_bytes = sum((length + 15) // 16 * 16 for length in mapping_lengths)
     if not total_bytes:

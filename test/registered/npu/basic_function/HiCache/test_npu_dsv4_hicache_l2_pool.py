@@ -97,11 +97,6 @@ class TestDSV4PoolAssembly(CustomTestCase):
             patch.object(assembler, "memfabric_host_memory_enabled") as mf_enabled,
             patch.object(
                 assembler,
-                "_dsv4_host_mapping_lengths",
-                wraps=assembler._dsv4_host_mapping_lengths,
-            ) as get_lengths,
-            patch.object(
-                assembler,
                 "ensure_memfabric_host_capacity",
                 side_effect=lambda size: events.append(("reserve", size)),
             ),
@@ -115,7 +110,6 @@ class TestDSV4PoolAssembly(CustomTestCase):
             for npu, memfabric in ((True, True), (True, False), (False, True)):
                 with self.subTest(npu=npu, memfabric=memfabric):
                     events = []
-                    get_lengths.reset_mock()
                     is_npu.return_value = npu
                     mf_enabled.return_value = memfabric
                     group, built_controller = assembler.build_deepseek_v4_hicache_stack(
@@ -127,9 +121,6 @@ class TestDSV4PoolAssembly(CustomTestCase):
                     expected = [("alloc", length) for length in expected_lengths]
                     if npu and memfabric:
                         expected.insert(0, ("reserve", sum(expected_lengths)))
-                        get_lengths.assert_called_once()
-                    else:
-                        get_lengths.assert_not_called()
                     self.assertEqual(events, expected)
                     self.assertIs(built_controller, controller)
 

@@ -1,7 +1,6 @@
 from __future__ import annotations
 
 import logging
-from collections.abc import Iterable, Sequence
 from dataclasses import dataclass, field
 from functools import partial
 from typing import TYPE_CHECKING, Any, Callable, Optional
@@ -898,7 +897,7 @@ def _dsv4_low_ratio_regions(
     """(name, device_pool, buffers, layer_mapping) per shared source KV and
     indexer buffer group, in FULL-page units."""
     regions = []
-    for ratio, names in (
+    for ratio, (kv_name, key_name, scale_name) in (
         (
             1,
             (
@@ -916,30 +915,33 @@ def _dsv4_low_ratio_regions(
             ),
         ),
     ):
-        kv = infos.get(names[0])
+        kv = infos.get(kv_name)
         if kv is None:
             continue
-        key = infos[names[1]].buffer_info
         assert page_size % ratio == 0
         slots_per_page = page_size // ratio
-        assert slots_per_page % key.page_slots == 0
-        index_pages_per_full_page = slots_per_page // key.page_slots
         layer_mapping = _dsv4_transfer_layer_mapping(kv.layer_ids, kvcache.start_layer)
         regions.append(
             (
-                names[0],
+                kv_name,
                 kvcache.kv_pools[ratio],
                 list(kv.buffer_info.buffers),
                 layer_mapping,
             )
         )
-        for name in names[1:]:
-            index = infos.get(name)
-            if index is None:
+        for name in (key_name, scale_name):
+            if name == scale_name and name not in infos:
                 continue
+            index = infos[name].buffer_info
+            if index.page_slots <= 0 or slots_per_page % index.page_slots:
+                raise ValueError(
+                    f"{name}: {slots_per_page} slots per full page is not "
+                    f"tiled by native pages of {index.page_slots} slots"
+                )
+            index_pages_per_full_page = slots_per_page // index.page_slots
             # Drop only the padding rows past the FULL page address space.
             rows = []
-            for buffer in index.buffer_info.buffers:
+            for buffer in index.buffers:
                 full_pages = buffer.shape[0] // index_pages_per_full_page
                 rows.append(
                     _dsv4_full_page_index_row(
@@ -960,13 +962,13 @@ def _dsv4_low_ratio_entries(
     num_host_pages: int,
     transfer_layer_id_max: int,
     *,
-    regions: list[tuple[PoolName, Any, list, dict[int, int]]] | None = None,
+    defer_allocation: bool = False,
 ):
     """Mirror shared KV; ratio-2 request state is rebuilt at page boundaries."""
-    if regions is None:
-        regions = _dsv4_low_ratio_regions(kvcache, infos, page_size)
     entries = []
-    for name, device_pool, buffers, layer_mapping in regions:
+    for name, device_pool, buffers, layer_mapping in _dsv4_low_ratio_regions(
+        kvcache, infos, page_size
+    ):
         entries.append(
             build_pool_entry(
                 name=name,
@@ -978,6 +980,7 @@ def _dsv4_low_ratio_entries(
                     slot_page_size=page_size,
                     layout=get_memory().hicache_mem_layout,
                     allocator_type=_get_allocator_type(),
+                    defer_allocation=defer_allocation,
                     page_aligned_only=True,
                 ),
                 device_pool=device_pool,
@@ -994,6 +997,8 @@ def _extra_host_region_entries(
     num_host_pages: int,
     transfer_layer_id_max: int,
     draft_device_pools: tuple[Any, ...],
+    *,
+    defer_allocation: bool = False,
 ) -> list[PoolEntry]:
     """FULL-page HiCache entries for the regions a pool keeps beside the
     compressed-KV layout (``extra_host_regions``); packed draft buffers follow
@@ -1036,6 +1041,7 @@ def _extra_host_region_entries(
                     slot_page_size=page_size,
                     layout=get_memory().hicache_mem_layout,
                     allocator_type=_get_allocator_type(),
+                    defer_allocation=defer_allocation,
                     page_aligned_only=True,
                 ),
                 device_pool=region.device_pool,
@@ -1060,6 +1066,7 @@ def _build_dsv4_rope_entry(
     num_host_pages: int,
     slot_page_size: int,
     transfer_layer_id_max: int,
+    defer_allocation: bool = False,
 ) -> Optional[PoolEntry]:
     if info is None:
         return None
@@ -1075,99 +1082,13 @@ def _build_dsv4_rope_entry(
             slot_page_size=slot_page_size,
             layout=get_memory().hicache_mem_layout,
             allocator_type=_get_allocator_type(),
+            defer_allocation=defer_allocation,
             page_aligned_only=True,
         ),
         device_pool=device_pool,
         layer_mapping=layer_mapping,
         transfer_layer_id_max=transfer_layer_id_max,
     )
-
-
-def _dsv4_host_mapping_lengths(
-    pool_infos: dict[PoolName, DevicePoolInfo],
-    host_pages: tuple[int, int, int],
-    num_draft_swa_layers: int,
-    layout: str,
-    *,
-    low_ratio_buffers: Iterable[list[torch.Tensor]] = (),
-    sidecar_draft_swa_layer_bytes: Sequence[int] = (),
-) -> list[int]:
-    """Collect the allocation lengths for DSV4 Host pools before they are built."""
-    full_pages, swa_pages, c128_pages = host_pages
-    lengths = []
-
-    def add_paged(name: PoolName, pages: int, draft_layers: int = 0) -> None:
-        info = pool_infos.get(name)
-        if info is not None:
-            region = info.buffer_info
-            layer_num = len(region.buffers) + draft_layers
-            if layer_num:
-                lengths.extend(
-                    DeepSeekV4PagedHostPool.mapping_lengths_for(
-                        pages, layer_num, region.page_bytes, layout
-                    )
-                )
-
-    add_paged(PoolName.SWA, swa_pages, num_draft_swa_layers)
-    c4 = pool_infos.get(PoolName.DEEPSEEK_V4_C4)
-    if c4 is not None and c4.layer_ids:
-        for name in (
-            PoolName.DEEPSEEK_V4_C4,
-            PoolName.DEEPSEEK_V4_C4_INDEXER,
-            PoolName.DEEPSEEK_V4_C4_INDEXER_SCALE,
-            PoolName.DEEPSEEK_V4_C4_ROPE,
-        ):
-            add_paged(name, full_pages)
-        for name in (
-            PoolName.DEEPSEEK_V4_C4_STATE,
-            PoolName.DEEPSEEK_V4_C4_INDEXER_STATE,
-        ):
-            checkpoint = pool_infos.get(name)
-            if checkpoint is not None and checkpoint.buffer_info.states:
-                lengths.extend(
-                    DeepSeekV4StateHostPool.mapping_lengths_for(
-                        swa_pages, checkpoint.buffer_info.states, layout
-                    )
-                )
-    c128 = pool_infos.get(PoolName.DEEPSEEK_V4_C128)
-    if c128 is not None and c128.layer_ids:
-        add_paged(PoolName.DEEPSEEK_V4_C128, c128_pages)
-        add_paged(PoolName.DEEPSEEK_V4_C128_ROPE, c128_pages)
-
-    for buffers in low_ratio_buffers:
-        lengths.extend(
-            DeepSeekV4PagedHostPool.mapping_lengths_for(
-                full_pages, len(buffers), _dsv4_full_page_bytes(buffers), layout
-            )
-        )
-
-    # The late DRAFT_SWA pool uses its own row width.
-    if sidecar_draft_swa_layer_bytes:
-        if layout == "layer_first":
-            lengths.extend(sidecar_draft_swa_layer_bytes)
-        else:
-            lengths.append(sum(sidecar_draft_swa_layer_bytes))
-    return lengths
-
-
-def _sidecar_draft_swa_layer_bytes(
-    params: CacheInitParams, *, swa_num_host_pages: int
-) -> list[int]:
-    """Host bytes of each sidecar DSpark SWA layer, matching build_swa_draft_pools."""
-    from sglang.srt.mem_cache.deepseek_v4_memory_pool import DeepSeekV4TokenToKVPool
-
-    layer_bytes = []
-    for pool in params.sidecar_draft_device_pools:
-        if not isinstance(pool, DeepSeekV4TokenToKVPool):
-            continue
-        draft_swa = _dsv4_pool_infos(pool).get(PoolName.SWA)
-        if draft_swa is None or not draft_swa.layer_ids:
-            continue
-        layer_bytes.extend(
-            [swa_num_host_pages * draft_swa.buffer_info.page_bytes]
-            * len(draft_swa.buffer_info.buffers)
-        )
-    return layer_bytes
 
 
 def build_deepseek_v4_hicache_stack(
@@ -1247,30 +1168,8 @@ def build_deepseek_v4_hicache_stack(
         c128_attn_allocator=c128_attn_allocator,
     )
 
-    low_ratio_regions = None
-    if is_npu() and memfabric_host_memory_enabled():
-        low_ratio_regions = _dsv4_low_ratio_regions(kvcache, infos, page_size)
-        ensure_memfabric_host_capacity(
-            sum(
-                _dsv4_host_mapping_lengths(
-                    infos,
-                    (num_host_pages, swa_num_host_pages, c128_num_host_pages),
-                    len(mtp_swa_device_buffers),
-                    get_memory().hicache_mem_layout,
-                    low_ratio_buffers=(
-                        buffers for _, _, buffers, _ in low_ratio_regions
-                    ),
-                    sidecar_draft_swa_layer_bytes=(
-                        _sidecar_draft_swa_layer_bytes(
-                            params, swa_num_host_pages=swa_num_host_pages
-                        )
-                        if swa_info is not None
-                        else ()
-                    ),
-                )
-            )
-        )
-
+    # The shared MemFabric instance needs every block size before the first alloc.
+    defer_allocation = is_npu() and memfabric_host_memory_enabled()
     logical_host_pool = LogicalHostPool(
         num_host_pages * page_size, page_size, layout=get_memory().hicache_mem_layout
     )
@@ -1297,6 +1196,7 @@ def build_deepseek_v4_hicache_stack(
             slot_page_size=kvcache.swa_page_size,
             layout=get_memory().hicache_mem_layout,
             allocator_type=_get_allocator_type(),
+            defer_allocation=defer_allocation,
             page_aligned_only=_dsv4_region_page_aligned_only(swa_info),
         )
         swa_attn_allocator = params.token_to_kv_pool_allocator.swa_attn_allocator
@@ -1329,6 +1229,7 @@ def build_deepseek_v4_hicache_stack(
             slot_page_size=page_size,
             layout=get_memory().hicache_mem_layout,
             allocator_type=_get_allocator_type(),
+            defer_allocation=defer_allocation,
             page_aligned_only=_dsv4_region_page_aligned_only(c4_info),
         )
         entries.append(
@@ -1362,6 +1263,7 @@ def build_deepseek_v4_hicache_stack(
                         slot_page_size=page_size,
                         layout=get_memory().hicache_mem_layout,
                         allocator_type=_get_allocator_type(),
+                        defer_allocation=defer_allocation,
                         page_aligned_only=_dsv4_region_page_aligned_only(region),
                     ),
                     device_pool=kvcache.c4_indexer_kv_pool,
@@ -1378,6 +1280,7 @@ def build_deepseek_v4_hicache_stack(
             num_host_pages=num_host_pages,
             slot_page_size=page_size,
             transfer_layer_id_max=transfer_layer_id_max,
+            defer_allocation=defer_allocation,
         )
         if c4_rope_entry is not None:
             entries.append(c4_rope_entry)
@@ -1392,6 +1295,7 @@ def build_deepseek_v4_hicache_stack(
                 swa_page_size=kvcache.swa_page_size,
                 layout=get_memory().hicache_mem_layout,
                 allocator_type=_get_allocator_type(),
+                defer_allocation=defer_allocation,
             )
             c4_indexer_state_host_pool = DeepSeekV4StateHostPool(
                 pool_name=str(PoolName.DEEPSEEK_V4_C4_INDEXER_STATE),
@@ -1400,6 +1304,7 @@ def build_deepseek_v4_hicache_stack(
                 swa_page_size=kvcache.swa_page_size,
                 layout=get_memory().hicache_mem_layout,
                 allocator_type=_get_allocator_type(),
+                defer_allocation=defer_allocation,
             )
             entries.extend(
                 [
@@ -1435,6 +1340,7 @@ def build_deepseek_v4_hicache_stack(
             slot_page_size=c128_slot_page_size,
             layout=get_memory().hicache_mem_layout,
             allocator_type=_get_allocator_type(),
+            defer_allocation=defer_allocation,
             page_aligned_only=_dsv4_region_page_aligned_only(c128_info),
         )
         # C128 state pool is intentionally not registered with hicache.
@@ -1472,6 +1378,7 @@ def build_deepseek_v4_hicache_stack(
             num_host_pages=c128_num_host_pages,
             slot_page_size=c128_slot_page_size,
             transfer_layer_id_max=transfer_layer_id_max,
+            defer_allocation=defer_allocation,
         )
         if c128_rope_entry is not None:
             entries.append(c128_rope_entry)
@@ -1483,7 +1390,7 @@ def build_deepseek_v4_hicache_stack(
             page_size,
             num_host_pages,
             transfer_layer_id_max,
-            regions=low_ratio_regions,
+            defer_allocation=defer_allocation,
         )
     )
     entries.extend(
@@ -1493,8 +1400,17 @@ def build_deepseek_v4_hicache_stack(
             num_host_pages,
             transfer_layer_id_max,
             draft_device_pools=params.mtp_draft_device_pools,
+            defer_allocation=defer_allocation,
         )
     )
+
+    if defer_allocation:
+        # The logical FULL anchor has no backing buffer.
+        pools = [e.host_pool for e in entries if not e.is_primary_index_anchor]
+        total_bytes = sum(sum(pool.get_mapping_lengths()) for pool in pools)
+        ensure_memfabric_host_capacity(total_bytes)
+        for pool in pools:
+            pool.init_kv_buffer()
 
     host_pool_group = HostPoolGroup(entries)
     cache_controller = _build_cache_controller(

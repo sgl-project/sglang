@@ -1,5 +1,5 @@
 import unittest
-from functools import partial, partialmethod
+from functools import partial
 from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
@@ -510,7 +510,7 @@ class TestV41KVPoolLayouts(CustomTestCase):
         ):
             self.assertIs(actual, expected)
 
-    def test_sidecar_draft_swa_is_in_initial_reservation(self):
+    def test_sidecar_draft_swa_is_excluded_from_target_reservation(self):
         from sglang.srt.mem_cache.hybrid_cache import hybrid_pool_assembler as assembler
         from sglang.srt.mem_cache.memory_pool_host import DeepSeekV4PagedHostPool
 
@@ -537,9 +537,7 @@ class TestV41KVPoolLayouts(CustomTestCase):
             hicache_host_memory_mode="cache",
         )
         expected_bytes = 2 * sum(
-            layer[0].nbytes
-            for kv_pool in (pool, draft)
-            for layer in kv_pool.swa_kv_pool.kv_buffer
+            layer[0].nbytes for layer in pool.swa_kv_pool.kv_buffer
         )
         with (
             patch.object(assembler, "get_memory", return_value=memory),
@@ -550,9 +548,9 @@ class TestV41KVPoolLayouts(CustomTestCase):
             ),
             patch.object(assembler, "_get_allocator_type", return_value="default"),
             patch.object(
-                DeepSeekV4PagedHostPool,
-                "__init__",
-                partialmethod(DeepSeekV4PagedHostPool.__init__, pin_memory=False),
+                assembler,
+                "DeepSeekV4PagedHostPool",
+                partial(DeepSeekV4PagedHostPool, pin_memory=False),
             ),
             patch.object(assembler, "HybridCacheController"),
             patch.object(assembler, "ensure_memfabric_host_capacity") as reserve,

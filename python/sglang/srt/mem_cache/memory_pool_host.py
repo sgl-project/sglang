@@ -2,7 +2,6 @@ from __future__ import annotations
 
 import logging
 import threading
-from collections.abc import Sequence
 from typing import Optional
 
 import torch
@@ -74,6 +73,7 @@ logger = logging.getLogger(__name__)
 
 
 from sglang.srt.mem_cache.deepseek_v4_buffer_info import DSV4StateBufferInfo
+from sglang.srt.mem_cache.hicache_storage import PoolName
 from sglang.srt.mem_cache.pool_host import HostKVCache
 from sglang.srt.mem_cache.pool_host.base import (
     _WRITE_BACK_STAGING_PAGE_CHUNK,
@@ -86,6 +86,10 @@ from sglang.srt.mem_cache.pool_host.common import (
     make_kernel_ptr_table,
 )
 from sglang.srt.mem_cache.pool_host.hisparse import HiSparseHostPoolMixin
+from sglang.srt.mem_cache.pool_host.npu_host_memory import (
+    create_memfabric_host_backend,
+    memfabric_host_memory_enabled,
+)
 
 # ---- V4 Compressed KV Host Pools ----
 
@@ -256,6 +260,8 @@ class DeepSeekV4PagedHostPool(HiSparseHostPoolMixin, HostKVCache):
         pin_memory: bool = True,
         allocator_type: str = "default",
         page_aligned_only: bool = False,
+        *,
+        defer_allocation: bool = False,
     ):
         if _is_xpu:
             require_kvcacheio_ops(
@@ -294,14 +300,30 @@ class DeepSeekV4PagedHostPool(HiSparseHostPoolMixin, HostKVCache):
         self.device_buffers = device_buffers
         self.gpu_device = device_buffers[0].device if device_buffers else device
 
+        self.kv_buffer = None
+        if not defer_allocation:
+            self.init_kv_buffer()
+
+    def get_mapping_lengths(self) -> list[int]:
+        layer_bytes = self.num_host_pages * self.item_bytes
+        if self.layout == "layer_first":
+            return [layer_bytes] * self.layer_num
+        return [layer_bytes * self.layer_num]
+
+    def init_kv_buffer(self):
+        if self.kv_buffer is not None:
+            return self.kv_buffer
+
+        num_host_pages = self.num_host_pages
+        mapping_lengths = self.get_mapping_lengths()
         allocation_bytes, available_bytes = host_memory_preflight(
-            self.get_mapping_lengths(),
+            mapping_lengths,
             allocator=self.allocator,
             device=self.gpu_device,
         )
         if allocation_bytes > available_bytes:
             raise ValueError(
-                f"Not enough host memory for V4 paged pool {pool_name}. "
+                f"Not enough host memory for V4 paged pool {self.pool_name}. "
                 f"Requesting {allocation_bytes / 1e9:.2f} GB but only have "
                 f"{available_bytes / 1e9:.2f} GB free."
             )
@@ -315,6 +337,20 @@ class DeepSeekV4PagedHostPool(HiSparseHostPoolMixin, HostKVCache):
             else str(self.gpu_device)
         )
         alloc_func = ALLOC_MEMORY_FUNCS[_alloc_key]
+        # The draft sidecar is built after the target's reservation is fixed.
+        if (
+            _alloc_key == "npu"
+            and self.pool_name == PoolName.DRAFT_SWA
+            and memfabric_host_memory_enabled()
+        ):
+            backend = create_memfabric_host_backend(
+                mapping_lengths,
+                allocator=self.allocator,
+                device=self.gpu_device,
+            )
+            if backend is not None:
+                alloc_func = backend.alloc
+
         self.data_refs = []
         if self.layout == "layer_first":
             self.kv_buffer = [
@@ -378,21 +414,7 @@ class DeepSeekV4PagedHostPool(HiSparseHostPoolMixin, HostKVCache):
         self.can_use_write_back_jit = False
         self._init_write_back_staging_buffers()
         self.clear()
-
-    @staticmethod
-    def mapping_lengths_for(
-        num_host_pages: int, layer_num: int, item_bytes: int, layout: str
-    ) -> list[int]:
-        """Calculate a paged Host pool's blocks before construction."""
-        layer_bytes = num_host_pages * item_bytes
-        if layout == "layer_first":
-            return [layer_bytes] * layer_num
-        return [layer_bytes * layer_num]
-
-    def get_mapping_lengths(self) -> list[int]:
-        return self.mapping_lengths_for(
-            self.num_host_pages, self.layer_num, self.item_bytes, self.layout
-        )
+        return self.kv_buffer
 
     def _init_write_back_staging_buffers(self):
         self.staging_buffer = None
@@ -474,9 +496,6 @@ class DeepSeekV4PagedHostPool(HiSparseHostPoolMixin, HostKVCache):
 
     def get_ksize_per_token(self):
         return self.item_bytes
-
-    def init_kv_buffer(self):
-        return self.kv_buffer
 
     def get_hybrid_pool_buffer(self):
         return self.kv_buffer if isinstance(self.kv_buffer, list) else [self.kv_buffer]
@@ -821,6 +840,8 @@ class DeepSeekV4StateHostPool(HostKVCache):
         device: str = "cpu",
         pin_memory: bool = True,
         allocator_type: str = "default",
+        *,
+        defer_allocation: bool = False,
     ):
         if _is_xpu:
             require_kvcacheio_ops(
@@ -850,6 +871,21 @@ class DeepSeekV4StateHostPool(HostKVCache):
         self._bind_state_buffers()
         self.size_per_token = self.state_page_bytes
 
+        self.kv_buffer = None
+        if not defer_allocation:
+            self.init_kv_buffer()
+
+    def get_mapping_lengths(self) -> list[int]:
+        layer_bytes = self.num_host_pages * self.state_page_bytes
+        if self.layout == "layer_first":
+            return [layer_bytes] * self.layer_num
+        return [layer_bytes * self.layer_num]
+
+    def init_kv_buffer(self):
+        if self.kv_buffer is not None:
+            return self.kv_buffer
+
+        num_host_pages = self.num_host_pages
         allocation_bytes, available_bytes = host_memory_preflight(
             self.get_mapping_lengths(),
             allocator=self.allocator,
@@ -857,7 +893,7 @@ class DeepSeekV4StateHostPool(HostKVCache):
         )
         if allocation_bytes > available_bytes:
             raise ValueError(
-                f"Not enough host memory for V4 state pool {pool_name}. "
+                f"Not enough host memory for V4 state pool {self.pool_name}. "
                 f"Requesting {allocation_bytes / 1e9:.2f} GB but only have "
                 f"{available_bytes / 1e9:.2f} GB free."
             )
@@ -930,6 +966,7 @@ class DeepSeekV4StateHostPool(HostKVCache):
         self.can_use_jit = False
         self.can_use_write_back_jit = False
         self._init_write_back_staging_buffers()
+        return self.kv_buffer
 
     def _bind_state_buffers(self) -> None:
         expected_ring_size = None
@@ -953,23 +990,6 @@ class DeepSeekV4StateHostPool(HostKVCache):
 
         self.ring_size = expected_ring_size or 0
         self.state_page_bytes = expected_state_page_bytes or 0
-
-    @staticmethod
-    def mapping_lengths_for(
-        num_host_pages: int, state_infos: Sequence[DSV4StateBufferInfo], layout: str
-    ) -> list[int]:
-        """Calculate a checkpoint Host pool's blocks before construction."""
-        # The constructor requires all layers of this checkpoint pool to have
-        # the same row width.
-        item_bytes = state_infos[0].pages.shape[1] if state_infos else 0
-        return DeepSeekV4PagedHostPool.mapping_lengths_for(
-            num_host_pages, len(state_infos), item_bytes, layout
-        )
-
-    def get_mapping_lengths(self) -> list[int]:
-        return self.mapping_lengths_for(
-            self.num_host_pages, self.state_infos, self.layout
-        )
 
     def _init_write_back_staging_buffers(self):
         self.staging_buffer = None
@@ -1027,9 +1047,6 @@ class DeepSeekV4StateHostPool(HostKVCache):
 
     def get_ksize_per_token(self):
         return self.state_page_bytes
-
-    def init_kv_buffer(self):
-        return self.kv_buffer
 
     def get_hybrid_pool_buffer(self):
         return self.kv_buffer if isinstance(self.kv_buffer, list) else [self.kv_buffer]
