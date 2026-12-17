@@ -457,6 +457,17 @@ class EagleDraftWorker(EagleDraftWorkerBase):
             maybe_share_target_lm_head()
             self._maybe_quantize_draft_lm_head()
 
+        from sglang.srt.speculative.draft_worker_common import (
+            prewarm_draft_model_lm_head,
+        )
+
+        prewarm_draft_model_lm_head(
+            self.draft_runner.model,
+            memory_saver_adapter=getattr(
+                self.draft_runner, "memory_saver_adapter", None
+            ),
+        )
+
     def _maybe_quantize_draft_lm_head(self):
         """Give the draft a private NVFP4 lm_head on SM120 Qwen; the target verifies in BF16."""
         from sglang.srt.speculative.draft_lm_head_nvfp4 import (
@@ -485,17 +496,6 @@ class EagleDraftWorker(EagleDraftWorkerBase):
             head=self.draft_runner.model.lm_head,
             target_model=self.target_worker.model_runner.model,
             hot_token_id=self.hot_token_id,
-        )
-
-        from sglang.srt.speculative.draft_worker_common import (
-            prewarm_draft_model_lm_head,
-        )
-
-        prewarm_draft_model_lm_head(
-            self.draft_runner.model,
-            memory_saver_adapter=getattr(
-                self.draft_runner, "memory_saver_adapter", None
-            ),
         )
 
     def _resolve_shared_embed_and_head(self):

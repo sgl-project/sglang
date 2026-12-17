@@ -15,6 +15,7 @@ if TYPE_CHECKING:
 
 from sglang.srt.environ import envs
 from sglang.srt.hardware_backend.npu.quantization.dtype_utils import (
+    _dequant_e4m3fn_to_float32,
     _get_float4_e2m1fn_x2_dtype,
     _get_float8_e8m0fnu_dtype,
 )
@@ -222,7 +223,9 @@ def _dequantize_npu_mxfp8_weight_into(
         for r0 in range(0, out_dim, chunk_rows):
             r1 = min(r0 + chunk_rows, out_dim)
             n_rows = r1 - r0
-            q_f32 = w_rows[r0:r1].to(torch.float32)
+            q_f32 = _dequant_e4m3fn_to_float32(
+                w_rows[r0:r1].contiguous().view(torch.uint8)
+            )
             s_u8 = (
                 s_rows[r0:r1]
                 .contiguous()

@@ -315,10 +315,21 @@ class TestNpuMxfp8LmHeadModeParsing(unittest.TestCase):
             updated_b_ptr = updated_layer.bias_fp32.data_ptr()
 
             # Begin partial weight update: restore both layers (and verify
-            # idempotency when restore is invoked twice on rollback retry).
-            untouched_layer.quant_method.restore_weights_before_loading(untouched_layer)
-            untouched_layer.quant_method.restore_weights_before_loading(untouched_layer)
-            updated_layer.quant_method.restore_weights_before_loading(updated_layer)
+            # idempotency when restore is invoked twice on rollback retry)
+            # while confirming the NPU-safe FP8 decoder helper is used.
+            with mock.patch.object(
+                lm_mod,
+                "_dequant_e4m3fn_to_float32",
+                wraps=lm_mod._dequant_e4m3fn_to_float32,
+            ) as dequant_spy:
+                untouched_layer.quant_method.restore_weights_before_loading(
+                    untouched_layer
+                )
+                untouched_layer.quant_method.restore_weights_before_loading(
+                    untouched_layer
+                )
+                updated_layer.quant_method.restore_weights_before_loading(updated_layer)
+                self.assertEqual(dequant_spy.call_count, 2)
 
             self.assertEqual(tuple(untouched_layer.weight.shape), (128, 64))
             self.assertEqual(untouched_layer.weight.dtype, torch.bfloat16)
@@ -725,6 +736,63 @@ class TestNpuMxfp8LmHeadModeParsing(unittest.TestCase):
                 [
                     ("enter", GPU_MEMORY_TYPE_WEIGHTS, True),
                     ("prewarm", shared_head, False),
+                    ("exit", GPU_MEMORY_TYPE_WEIGHTS),
+                ],
+            )
+
+            # EagleDraftWorker.init_lm_head must prewarm the shared head directly
+            # on the NPU attachment path (without depending on SM120 NVFP4).
+            from sglang.srt.speculative.eagle_worker_v2 import EagleDraftWorker
+
+            events.clear()
+            order = []
+            target_head = SimpleNamespace(tag="target_head")
+
+            class _FakeDraftModel:
+                hot_token_id = None
+                lm_head = None
+
+                def set_embed_and_head(self, embed, head):
+                    order.append(("set_embed_and_head", embed, head))
+
+                def set_lm_head_from_target(self, lm_head):
+                    self.lm_head = lm_head
+                    order.append(("set_lm_head_from_target", lm_head))
+
+            fake_draft_model = _FakeDraftModel()
+            fake_adapter = _FakeAdapter()
+            fake_worker = SimpleNamespace(
+                _resolve_shared_embed_and_head=lambda: ("emb", "head_w"),
+                target_worker=SimpleNamespace(
+                    model_runner=SimpleNamespace(
+                        model=SimpleNamespace(lm_head=target_head)
+                    )
+                ),
+                draft_runner=SimpleNamespace(
+                    model=fake_draft_model,
+                    memory_saver_adapter=fake_adapter,
+                ),
+                hot_token_id=None,
+                draft_lm_head_nvfp4=False,
+                speculative_algorithm=SimpleNamespace(is_eagle3=lambda: False),
+                _maybe_quantize_draft_lm_head=lambda: order.append(
+                    ("maybe_quantize", fake_draft_model.lm_head)
+                ),
+            )
+            EagleDraftWorker.init_lm_head(fake_worker)
+            self.assertEqual(
+                order,
+                [
+                    ("set_embed_and_head", "emb", "head_w"),
+                    ("set_lm_head_from_target", target_head),
+                    ("maybe_quantize", target_head),
+                ],
+            )
+            self.assertEqual(
+                events,
+                [
+                    ("enter", GPU_MEMORY_TYPE_WEIGHTS, True),
+                    ("prewarm", target_head, False),
                     ("exit", GPU_MEMORY_TYPE_WEIGHTS),
                 ],
             )
