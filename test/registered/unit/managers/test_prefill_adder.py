@@ -169,6 +169,7 @@ class TestPrefillAdder(CustomTestCase):
         req.arrival_processed_tokens = 0
         req.retracted_stain = False
         req.host_hit_length = 0
+        req.selective_kv_restore = None
         req.window_host_hit_lengths = {}
         req.mamba_host_hit_length = 0
         req.storage_hit_length = 0
