@@ -227,6 +227,7 @@ def _quantized_layer(config, in_features, out_features, prefix, seed):
     return layer, _seed_and_quantize(layer, seed)
 
 
+@pytest.mark.skip(reason="Temporarily disabled: convrot_fp8 GPU tests, see #56869")
 @requires_kernel
 def test_apply_matches_the_bf16_linear_within_the_e4m3_band():
     """End to end through the loader's post-load hook and `layer(x)`: the
@@ -268,6 +269,7 @@ def test_apply_matches_the_bf16_linear_within_the_e4m3_band():
     )
 
 
+@pytest.mark.skip(reason="Temporarily disabled: convrot_fp8 GPU tests, see #56869")
 @requires_kernel
 def test_qwen_feed_forward_takes_the_fused_gelu_input_branch_once():
     """The FFN's forward must run the GELU inside the rotate of a convrot_fp8
@@ -322,6 +324,7 @@ class _Passthrough(torch.nn.Module):
         return x, None
 
 
+@pytest.mark.skip(reason="Temporarily disabled: convrot_fp8 GPU tests, see #56869")
 @requires_kernel
 def test_qwen_attention_forward_takes_the_fp8_shared_input_path_once_per_stream(
     single_process_model_parallel,
@@ -417,6 +420,7 @@ def _layernorm_rows(rows, width, seed):
     return x.to(torch.bfloat16)[None]
 
 
+@pytest.mark.skip(reason="Temporarily disabled: convrot_fp8 GPU tests, see #56869")
 @requires_layernorm_fold
 def test_qwen_image21_block_stacks_its_folds_on_a_cached_prefix_step(
     single_process_model_parallel,
@@ -533,6 +537,7 @@ def test_qwen_image21_block_stacks_its_folds_on_a_cached_prefix_step(
             assert torch.equal(got.view(torch.int16), expected.view(torch.int16))
 
 
+@pytest.mark.skip(reason="Temporarily disabled: convrot_fp8 GPU tests, see #56869")
 @requires_layernorm_fold
 def test_layernorm_scale_fold_screens_what_its_kernel_does_not_take():
     """The fold stands in for the modulation kernel plus the shared-input

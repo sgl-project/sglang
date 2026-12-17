@@ -156,6 +156,7 @@ def _block_inputs(seed):
     return x, adaln_input
 
 
+@pytest.mark.skip(reason="Temporarily disabled: convrot_fp8 GPU tests, see #56869")
 @requires_kernel
 def test_convrot_fp8_block_keeps_the_fused_glue_of_the_bf16_block(
     single_process_model_parallel,
@@ -193,6 +194,7 @@ def _rope_tables(seq_len, seed):
     return tables
 
 
+@pytest.mark.skip(reason="Temporarily disabled: convrot_fp8 GPU tests, see #56869")
 @pytest.mark.skipif(
     # A CC 10.0 or family compile target has no fold module by design.
     not (

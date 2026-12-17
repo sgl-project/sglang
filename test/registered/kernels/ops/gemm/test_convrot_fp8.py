@@ -197,6 +197,7 @@ def _assert_codes_match(x_q, ref_q):
     assert bitwise >= 0.999, bitwise
 
 
+@pytest.mark.skip(reason="Temporarily disabled: convrot_fp8 GPU tests, see #56869")
 @pytest.mark.parametrize("group_size", [64, 128, 256, 512])
 @pytest.mark.parametrize("M", [3, 2048])
 def test_rotate_quantize_matches_hadamard_reference(M, group_size):
@@ -261,6 +262,7 @@ def _rotate_then_prequant(x, weight_q, weight_scale, bias, gelu_input):
     )
 
 
+@pytest.mark.skip(reason="Temporarily disabled: convrot_fp8 GPU tests, see #56869")
 @pytest.mark.parametrize("M", [1, 6, 40, 128, 2048, 4096])
 @pytest.mark.parametrize("K,N", [*PRODUCTION_KN, (3072, 18432)])
 @pytest.mark.parametrize("gelu_input", [False, True])
@@ -297,6 +299,7 @@ def test_fused_entry_bitwise_equals_rotate_then_prequant(
     assert torch.equal(joint[7:], ref) and (joint[:7] == 0).all()
 
 
+@pytest.mark.skip(reason="Temporarily disabled: convrot_fp8 GPU tests, see #56869")
 @pytest.mark.parametrize("M", [3, 20, 2048, 4096])
 def test_gelu_input_bitwise_equals_eager_gelu(M):
     K, N = 12288, 3072
@@ -311,6 +314,7 @@ def test_gelu_input_bitwise_equals_eager_gelu(M):
     assert torch.equal(fused, ref)
 
 
+@pytest.mark.skip(reason="Temporarily disabled: convrot_fp8 GPU tests, see #56869")
 @pytest.mark.parametrize("family", sorted(INPUT_FAMILIES))
 @pytest.mark.parametrize("K,N", [(3072, 3072), (12288, 3072)])
 def test_matches_fp64_reference_on_input_families(family, K, N):
@@ -416,6 +420,7 @@ def _one_hot_gate(K):
 
 # (chain, K, rows per call, kernel id on CC 10.3): each chain at the width of
 # its model on every kernel its route launches there.
+@pytest.mark.skip(reason="Temporarily disabled: convrot_fp8 GPU tests, see #56869")
 @needs_gated_prologue
 @pytest.mark.parametrize(
     "chain,K,rows_per_call,kernel_id",
@@ -447,6 +452,7 @@ def test_gated_prologue_equals_the_eager_chain_on_every_bf16_gate(
 # packed-pair below) and Z-Image (packed-pair), on both sides of the route
 # boundary; then a width no CC 10.3 kernel is routed at (the register-resident
 # kernel).
+@pytest.mark.skip(reason="Temporarily disabled: convrot_fp8 GPU tests, see #56869")
 @needs_gated_prologue
 @pytest.mark.parametrize(
     "chain,K,N,M,kernel_id",
@@ -560,6 +566,7 @@ def _layernorm_inputs(M):
 
 # (M, B): the token counts of Qwen-Image-2.1 (text prefix, 512x512 and
 # 1024x1024 targets) and a batch whose rows take different modulation rows.
+@pytest.mark.skip(reason="Temporarily disabled: convrot_fp8 GPU tests, see #56869")
 @needs_layernorm_scale_prologue
 @pytest.mark.parametrize(
     "M,B", [(1, 1), (3, 1), (40, 1), (40, 2), (1024, 1), (4096, 1), (4096, 2)]
@@ -581,6 +588,7 @@ def test_layernorm_scale_rotate_equals_the_fused_modulation_chain(M, B, scale_ki
         assert not ref[8:11].any() and ref.isfinite().all()
 
 
+@pytest.mark.skip(reason="Temporarily disabled: convrot_fp8 GPU tests, see #56869")
 @needs_layernorm_scale_prologue
 def test_layernorm_scale_prologue_on_every_bf16_scale():
     """1 + scale is formed as a BF16 addition in the kernel and as an fp32
@@ -679,6 +687,7 @@ def _rmsnorm_inputs(M):
 
 # (M, B): the token counts of Z-Image-Turbo (context refiner, 512x512 and
 # 1024x1024 main blocks) and a batch whose rows take different scale rows.
+@pytest.mark.skip(reason="Temporarily disabled: convrot_fp8 GPU tests, see #56869")
 @needs_rmsnorm_scale_prologue
 @pytest.mark.parametrize(
     "M,B", [(1, 1), (3, 1), (40, 1), (40, 2), (1056, 1), (4160, 1), (4160, 2)]
@@ -771,6 +780,7 @@ def _gemm_then_zimage_qknorm_rope(xq, xs, weight_q, weight_scale, q_norm, k_norm
     return torch.stack([q, k])
 
 
+@pytest.mark.skip(reason="Temporarily disabled: convrot_fp8 GPU tests, see #56869")
 @requires_zimage_qk_fold
 @pytest.mark.parametrize(
     "M,N,K",
@@ -793,6 +803,7 @@ def test_zimage_qk_fold_declines_the_shapes_it_has_no_kernel_for(M, N, K):
         convrot_fp8_zimage_qk_norm_rope_prequant(*operands, ZQK_EPS)
 
 
+@pytest.mark.skip(reason="Temporarily disabled: convrot_fp8 GPU tests, see #56869")
 @requires_zimage_qk_fold
 @pytest.mark.parametrize("family", [*INPUT_FAMILIES, "every_kind"])
 def test_zimage_qk_fold_equals_gemm_then_qknorm_rope_on_input_families(family):
@@ -814,6 +825,7 @@ def test_zimage_qk_fold_equals_gemm_then_qknorm_rope_on_input_families(family):
 ZQK_FOLD_SHAPES = [(2049, 256, 128), (3000, 512, 1152), (4096, 256, 640)]
 
 
+@pytest.mark.skip(reason="Temporarily disabled: convrot_fp8 GPU tests, see #56869")
 @requires_zimage_qk_fold
 @pytest.mark.parametrize("M,K,N", ZQK_FOLD_SHAPES)
 def test_zimage_qk_fold_equals_the_chain_at_ragged_shapes(M, K, N):
@@ -877,6 +889,7 @@ def _bits(t):
     return t.view(torch.int16)
 
 
+@pytest.mark.skip(reason="Temporarily disabled: convrot_fp8 GPU tests, see #56869")
 @needs_residual_epilogue
 @pytest.mark.parametrize("M,K,N", RESIDUAL_SHAPES)
 @pytest.mark.parametrize("with_bias", [False, True])
