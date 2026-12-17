@@ -25,17 +25,43 @@ class GaaDWorker(NGRAMWorker):
     def _stage_draft_tokens(self, batch, flat_tokens, dst):
         prev = batch.spec_info
         if not isinstance(prev, NgramVerifyInput) or prev.future_indices is None:
-            super()._stage_draft_tokens(batch, flat_tokens, dst)
-            return
+            return super()._stage_draft_tokens(batch, flat_tokens, dst)
 
         # Under overlap req.output_ids may lag. The relay is in current batch order.
-        bs = len(batch.reqs)
-        rows = dst.view(bs, -1)
+        rows = dst.view(len(batch.reqs), -1)
         if rows.shape[1] > 1:
             super()._stage_draft_tokens(batch, flat_tokens, dst)
-        last = prev.accept_lens.long().view(bs, 1) - 1
-        roots = prev.accept_tokens.view(bs, self.draft_token_num).gather(1, last)
-        rows[:, :1].copy_(roots)
+        accepted = prev.accept_tokens.view(-1, self.draft_token_num)
+        last = prev.accept_lens.long().view(-1, 1) - 1
+        rows[:, :1].copy_(accepted.gather(1, last))
+
+    def _init_preallocated_tensors(self):
+        super()._init_preallocated_tensors()
+        # Only the row lengths vary across decode steps.
+        self._rows = np.arange(self.draft_token_num)
+        self._causal = np.tri(self.draft_token_num, k=-1, dtype=bool)
+
+    def _prepare_for_speculative_decoding(self, batch: ScheduleBatch):
+        if not batch.forward_mode.is_decode():
+            return
+        planned = self._prepare_draft_tokens(batch)
+        tokens, mask = planned
+        if mask is not None:
+            return self._prepare_verify(batch, planned)
+
+        # One token in the reserved root slot. No verify buffers or prefix masks.
+        self.staged_tree_parts = None
+        batch.input_ids = self.draft_tokens[: len(batch.reqs)]
+        self._stage_draft_tokens(batch, tokens, batch.input_ids)
+        batch.spec_info = None
+        batch.out_cache_loc = batch.req_to_token_pool.req_to_token[
+            batch.req_pool_indices, batch.seq_lens
+        ].long()
+        batch.seq_lens = batch.seq_lens + 1
+        if batch.seq_lens_cpu is not None:
+            batch.seq_lens_cpu = batch.seq_lens_cpu + 1
+        batch.orig_seq_lens = batch.seq_lens.int()
+        batch.seq_lens_sum = None
 
     def _prepare_draft_tokens(
         self, batch: ScheduleBatch
@@ -73,9 +99,7 @@ class GaaDWorker(NGRAMWorker):
             return roots, None
 
         # Padding sees only itself, so token zero cannot match a padded node.
-        rows = np.arange(width)
-        mask = (rows[None, :, None] < lengths[:, None, None]) & np.tri(
-            width, k=-1, dtype=bool
-        )
+        rows = self._rows
+        mask = (rows[None, :, None] < lengths[:, None, None]) & self._causal
         mask[:, rows, rows] = True
         return tokens.ravel(), mask.ravel()

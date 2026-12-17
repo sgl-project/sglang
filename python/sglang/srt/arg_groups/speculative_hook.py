@@ -1756,22 +1756,16 @@ def _handle_gaad(server_args: ServerArgs) -> None:
     if cfg.speculative_use_rejection_sampling:
         raise ValueError("GAAD does not support --speculative-use-rejection-sampling.")
     if cfg.speculative_eagle_topk not in (None, 1):
-        raise ValueError(
-            "GAAD supports only a linear draft (--speculative-eagle-topk=1)."
-        )
+        raise ValueError("GAAD requires --speculative-eagle-topk=1.")
 
     width = cfg.speculative_num_draft_tokens
     if width is None:
         width = 8
     # Grammar mask traversal recurses once per token in a linear draft.
     if not 2 <= width <= 64:
-        raise ValueError(
-            "GAAD requires --speculative-num-draft-tokens in [2, 64], including the root."
-        )
+        raise ValueError("GAAD requires --speculative-num-draft-tokens in [2, 64].")
     if cfg.speculative_num_steps not in (None, width - 1):
-        raise ValueError(
-            "GAAD requires --speculative-num-steps to equal --speculative-num-draft-tokens minus one."
-        )
+        raise ValueError(f"GAAD requires --speculative-num-steps={width - 1}.")
 
     # Grammar batches already retire early via ScheduleBatch.grammar_needs_sync.
     # Leave ordinary CUDA batches on the overlapping scheduler.
@@ -1784,8 +1778,7 @@ def _handle_gaad(server_args: ServerArgs) -> None:
             and cfg.device == "cuda"
             and (cfg.tp_size, cfg.pp_size) == (1, 1)
             and not cfg.disable_overlap_schedule
-            and attention_backends_of(resolved_view(server_args))
-            == ("triton", "triton")
+            and attention_backends_of(cfg) == ("triton", "triton")
         ),
         speculative_eagle_topk=1,
         speculative_num_draft_tokens=width,

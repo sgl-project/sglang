@@ -16,19 +16,11 @@
 import json
 import logging
 import time
+import typing
 from collections import OrderedDict
 from concurrent.futures import Future, ThreadPoolExecutor
 from dataclasses import dataclass, field
-from typing import (
-    TYPE_CHECKING,
-    Callable,
-    Dict,
-    List,
-    NamedTuple,
-    Optional,
-    Sequence,
-    Tuple,
-)
+from typing import Callable, Dict, List, NamedTuple, Optional, Sequence, Tuple
 
 import torch
 
@@ -40,7 +32,7 @@ from sglang.srt.runtime_context import (
 )
 from sglang.srt.server_args import ServerArgs
 
-if TYPE_CHECKING:
+if typing.TYPE_CHECKING:
     from sglang.srt.speculative.gaad_planner import GrammarDraft
 
 logger = logging.getLogger(__name__)
@@ -107,10 +99,9 @@ class BaseGrammarObject:
         remaining_tokens: int,
         draft_tokens: Sequence[int] = (),
     ) -> Optional["GrammarDraft"]:
-        """Plan from target token IDs without advancing the committed grammar.
+        """Propose target IDs without committing them. The target verifies each ID.
 
-        None leaves the caller's draft alone. An empty draft discards all
-        proposals for this row. The target must verify every proposed token.
+        None keeps the supplied draft. An empty draft discards it.
         """
         return None
 

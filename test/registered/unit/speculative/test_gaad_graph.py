@@ -5,6 +5,7 @@ from types import SimpleNamespace as NS
 from unittest.mock import MagicMock, patch
 
 import torch
+from transformers import Qwen3Config
 
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import (
@@ -18,39 +19,45 @@ maybe_stub_sgl_kernel()
 
 from sglang.srt.model_executor.forward_mode import ForwardMode
 from sglang.srt.model_executor.runner import decode_cuda_graph_runner as graphs
-from sglang.srt.model_executor.runner import gaad_cuda_graph_runner as gaad
+from sglang.srt.model_executor.runner.gaad_cuda_graph_runner import GaaDCudaGraphRunner
+from sglang.srt.model_executor.runner_backend.full_cuda_graph_backend import (
+    FullCudaGraphBackend,
+)
 from sglang.srt.speculative.ngram_info import NgramVerifyInput
 from sglang.srt.speculative.spec_info import SpeculativeAlgorithm
 
 
 def make_batch(width, bs):
+    info = None
+    if width != 1:
+        info = NgramVerifyInput(draft_token_num=width, custom_mask=torch.ones(2))
     return NS(
         batch_size=bs,
         forward_mode=ForwardMode.DECODE if width == 1 else ForwardMode.TARGET_VERIFY,
         input_ids=torch.zeros(bs * width, dtype=torch.int64),
-        spec_info=(
-            None
-            if width == 1
-            else NgramVerifyInput(draft_token_num=width, custom_mask=torch.ones(2))
-        ),
+        spec_info=info,
         replace_embeds=None,
         beam=None,
     )
 
 
 class TestGaaDGraphs(CustomTestCase):
-    def setUp(self):
+    def capture(self, tp_size=1):
         args = self.enterContext(
             published_topology(
-                device="cpu", attention_backend="triton", speculative_algorithm="GAAD"
+                device="cpu",
+                tp_size=tp_size,
+                attention_backend="triton",
+                speculative_algorithm="GAAD",
             )
         )
-        hf_config = NS(architectures=["Qwen3ForCausalLM"], model_type="qwen3")
+        hf_config = Qwen3Config(architectures=["Qwen3ForCausalLM"])
         model = MagicMock(
             model=torch.nn.Identity(),
             model_config=NS(
                 hf_config=hf_config,
                 hf_text_config=hf_config,
+                linear_attn_registry_result=None,
                 is_encoder_decoder=False,
                 hidden_size=128,
                 vocab_size=256,
@@ -71,85 +78,59 @@ class TestGaaDGraphs(CustomTestCase):
         model.attn_backend.get_decode_graph_variants.return_value = None
         model.ngram_embedding_manager.enabled = False
         model.decode_num_tokens_per_req.return_value = 8
-        # Use the production constructor with CPU buffers and a capture recorder.
+        # Construct the real runner, recording graph metadata without a GPU.
+        sizes = [1, 2, 3, 4, 8, 16, 32, 64]
+        backend = MagicMock(spec=FullCudaGraphBackend)
         with (
-            patch.object(
+            patch.multiple(
                 graphs,
-                "get_batch_sizes_to_capture",
-                return_value=([1, 2, 3, 4, 8, 16, 32, 64], []),
-            ),
-            patch.object(
-                graphs,
-                "resolve_decode_backend",
-                return_value=MagicMock(spec=gaad.FullCudaGraphBackend),
+                get_batch_sizes_to_capture=MagicMock(return_value=(sizes, [])),
+                resolve_decode_backend=MagicMock(return_value=backend),
+                build_decode_registry=MagicMock(),
             ),
             patch.object(graphs.DecodeInputBuffers, "create") as buffers,
-            patch.object(graphs, "build_decode_registry"),
             patch.object(graphs.DecodeCudaGraphRunner, "capture"),
         ):
             buffers.return_value.custom_mask = torch.ones(64, dtype=torch.bool)
-            self.runner = gaad.GaaDCudaGraphRunner(
+            runner = GaaDCudaGraphRunner(
                 model, speculative_num_steps=7, speculative_num_draft_tokens=8
             )
-        self.parallel = NS(tp_size=1)
-        self.deterministic = NS(enable_deterministic_inference=False)
-        self.enterContext(
-            patch.object(
-                gaad, "get_exec", return_value=NS(deterministic=self.deterministic)
-            )
-        )
-        self.enterContext(
-            patch.object(gaad, "get_parallel", return_value=self.parallel)
-        )
-        self.enterContext(patch.object(gaad, "mambaish_config", return_value=None))
-        self.enterContext(
-            patch.object(graphs, "megakernel_can_run_graph", return_value=True)
-        )
         self.captured = {}
 
         def record(view):
             for bs in view.capture_bs:
                 key = view._make_graph_key(bs)
                 self.assertNotIn(key, self.captured)
-                self.captured[key] = (
-                    view.capture_forward_mode,
-                    view.get_spec_info(bs * view.captured_req_width),
-                )
+                info = view.get_spec_info(bs * view.captured_req_width)
+                self.captured[key] = (view.capture_forward_mode, info)
 
-        self.enterContext(
-            patch.object(graphs.DecodeCudaGraphRunner, "_capture_one_stream", record)
-        )
+        with patch.object(graphs.DecodeCudaGraphRunner, "_capture_one_stream", record):
+            runner._capture_one_stream()
+        return runner
 
     def test_only_gaad_selects_this_runner(self):
         from sglang.srt.model_executor.model_runner import ModelRunner
 
-        model = self.runner.model_runner
-        model.decode_graph_runner_cls = None
-        self.assertIs(
-            ModelRunner._decode_cuda_graph_runner_cls(model), gaad.GaaDCudaGraphRunner
-        )
-        model.spec_algorithm = SpeculativeAlgorithm.NGRAM
-        self.assertIs(
-            ModelRunner._decode_cuda_graph_runner_cls(model),
-            graphs.DecodeCudaGraphRunner,
-        )
+        def select(algo):
+            model = NS(decode_graph_runner_cls=None, spec_algorithm=algo)
+            return ModelRunner._decode_cuda_graph_runner_cls(model)
+
+        self.assertIs(select(SpeculativeAlgorithm.GAAD), GaaDCudaGraphRunner)
+        self.assertIs(select(SpeculativeAlgorithm.NGRAM), graphs.DecodeCudaGraphRunner)
 
     def test_graphs_share_storage_and_keep_width_specific_metadata(self):
-        r = self.runner
-        r._capture_one_stream()
+        r = self.capture()
         self.assertEqual(len(self.captured), 2 * len(r.capture_bs))
 
         def replay(view, batch, pp):
             self.assertIs(view.buffers, r.buffers)
             self.assertIs(view.backend, r.backend)
-            key = view._make_graph_key(
-                view._pad_to_bucket(batch.batch_size, view.capture_bs)
-            )
-            return self.captured[key]
+            bs = view._pad_to_bucket(batch.batch_size, view.capture_bs)
+            return self.captured[view._make_graph_key(bs)]
 
         with patch.object(graphs.DecodeCudaGraphRunner, "execute", replay):
-            for width in (1, 8, 1, 8):
-                for bs in (1, 2, 3, 7, 16, 31, 32, 39, 64):
+            for bs in (1, 2, 3, 7, 16, 31, 32, 39, 64):
+                for width in (1, 8):
                     batch = make_batch(width, bs)
                     self.assertTrue(r.can_run_graph(batch))
                     mode, info = r.execute(batch)
@@ -160,8 +141,7 @@ class TestGaaDGraphs(CustomTestCase):
                         self.assertEqual(info.num_tokens_per_req, 8)
 
     def test_reject_incompatible_shapes_and_modes(self):
-        r = self.runner
-        r._capture_one_stream()
+        r = self.capture()
         self.assertFalse(r.can_run_graph(make_batch(1, 65)))
         self.assertTrue(r.can_run_graph(make_batch(8, 64)))
         self.assertFalse(r.can_run_graph(make_batch(4, 4)))
@@ -176,9 +156,7 @@ class TestGaaDGraphs(CustomTestCase):
         self.assertTrue(r.has_decode_bucket(8))
 
     def test_unsupported_configuration_keeps_verify_only(self):
-        self.parallel.tp_size = 2
-        r = self.runner
-        r._capture_one_stream()
+        r = self.capture(tp_size=2)
         self.assertFalse(r.can_run_graph(make_batch(1, 4)))
         self.assertTrue(r.can_run_graph(make_batch(8, 4)))
         self.assertEqual(len(self.captured), len(r.capture_bs))

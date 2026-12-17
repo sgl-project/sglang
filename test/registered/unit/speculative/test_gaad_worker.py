@@ -8,7 +8,11 @@ import torch
 import xgrammar as xg
 
 from sglang.test.ci.ci_register import register_cpu_ci
-from sglang.test.test_utils import CustomTestCase, maybe_stub_sgl_kernel
+from sglang.test.test_utils import (
+    CustomTestCase,
+    maybe_stub_sgl_kernel,
+    published_topology,
+)
 
 register_cpu_ci(est_time=4, suite="base-a-test-cpu")
 maybe_stub_sgl_kernel()
@@ -17,13 +21,15 @@ from sglang.srt.constrained.base_grammar_backend import BaseGrammarObject
 from sglang.srt.constrained.xgrammar_backend import XGrammarGrammar
 from sglang.srt.layers.attention.torch_native_backend import TorchNativeAttnBackend
 from sglang.srt.layers.logits_processor import LogitsProcessorOutput
-from sglang.srt.layers.radix_attention import AttentionType
+from sglang.srt.layers.radix_attention import RadixAttention
+from sglang.srt.managers import overlap_utils
+from sglang.srt.managers.schedule_batch import ScheduleBatch
 from sglang.srt.model_executor.forward_mode import ForwardMode
 from sglang.srt.sampling.sampling_batch_info import SamplingBatchInfo, SamplingFacts
 from sglang.srt.sampling.sampling_pipeline import SamplingPipeline
-from sglang.srt.server_args import ServerArgs
 from sglang.srt.speculative import gaad_planner, ngram_worker, spec_utils
 from sglang.srt.speculative.gaad_worker import GaaDWorker
+from sglang.srt.speculative.ngram_info import NgramVerifyInput
 from sglang.srt.speculative.spec_info import SpeculativeAlgorithm
 
 AB = 256
@@ -46,26 +52,15 @@ class TestGaaDWorker(CustomTestCase):
         runner.max_running_requests = 4
         runner.sampling_pipeline = SamplingPipeline(sampler=MagicMock(), watermark=None)
         self.target.get_memory_pool.return_value = (None, None, None)
-        args = ServerArgs(
-            model_path="dummy",
-            device="cpu",
-            speculative_algorithm="GAAD",
-            speculative_num_steps=WIDTH - 1,
-            speculative_eagle_topk=1,
-            speculative_num_draft_tokens=WIDTH,
-        )
-        self.enterContext(
-            patch.multiple(
-                ngram_worker,
-                get_schedule=lambda: NS(page_size=1),
-                get_device=lambda: NS(device="cpu"),
-                get_spec=lambda: args,
-                set_time_batch=MagicMock(),
-                prepare_mamba_track_for_verify=MagicMock(),
+        args = self.enterContext(
+            published_topology(
+                device="cpu",
+                page_size=1,
+                speculative_algorithm="GAAD",
+                speculative_num_steps=WIDTH - 1,
+                speculative_eagle_topk=1,
+                speculative_num_draft_tokens=WIDTH,
             )
-        )
-        self.enterContext(
-            patch("sglang.srt.speculative.eagle_utils.get_spec", return_value=args)
         )
         self.enterContext(patch.object(spec_utils, "mambaish_config", return_value={}))
         pool = runner.token_to_kv_pool.layer_router.part_view.return_value
@@ -90,38 +85,50 @@ class TestGaaDWorker(CustomTestCase):
     def batch(self, grammars, mode=ForwardMode.DECODE):
         bs = len(grammars)
         info = SamplingBatchInfo.greedy(bs, vocab_size=len(VOCAB), device="cpu")
-        info.grammars = grammars if any(grammars) else None
+        has_grammar = any(grammars)
+        info.grammars = grammars if has_grammar else None
         info.facts = SamplingFacts(
-            all_greedy=True, any_greedy=True, grammar=any(grammars)
+            all_greedy=True, any_greedy=True, grammar=has_grammar
         )
         seq = torch.arange(9, 9 - bs, -1)
-        return NS(
+        slots = torch.arange(128, dtype=torch.int32).reshape(4, 32)
+        return ScheduleBatch(
+            spec_algorithm=SpeculativeAlgorithm.GAAD,
+            has_grammar=has_grammar,
             reqs=[
                 NS(
                     output_ids=[ord("z")] if mode.is_decode() else [],
+                    grammar=grammar,
                     origin_input_ids_unpadded=[55, 66],
                     sampling_params=NS(max_new_tokens=32),
                 )
-                for _ in grammars
+                for grammar in grammars
             ],
             req_pool_indices=torch.arange(bs - 1, -1, -1),
             seq_lens=seq,
             seq_lens_cpu=seq,
-            req_to_token_pool=NS(
-                req_to_token=torch.arange(128, dtype=torch.int32).reshape(4, 32)
-            ),
+            req_to_token_pool=NS(req_to_token=slots),
             forward_mode=mode,
-            chunked_req=None,
             device="cpu",
             sampling_info=info,
-            gaad_decode_only=False,
-            return_logprob=False,
-            return_hidden_states=False,
-            spec_info=None,
-            out_cache_loc=None,
-            input_ids=None,
-            mamba_track_indices=None,
         )
+
+    def relay(self, batch):
+        return overlap_utils.FutureMap(
+            torch.device("cpu"), batch.spec_algorithm, batch.req_to_token_pool
+        )
+
+    def stash(self, relay, slots, rows):
+        # Accepted tokens occupy the leftmost columns of each fixed-width row.
+        tokens = [row + [0] * (WIDTH - len(row)) for row in rows]
+        prev = NgramVerifyInput(
+            draft_token_num=WIDTH,
+            new_seq_lens=torch.zeros(len(rows), dtype=torch.long),
+            accept_tokens=torch.tensor(tokens, dtype=torch.int32).flatten(),
+            accept_lens=torch.tensor([len(row) for row in rows], dtype=torch.int32),
+        )
+        relay.stash(torch.tensor(slots), overlap_utils.RelayPayload.from_ngram(prev))
+        return prev
 
     def test_inactive_grammar_and_rejected_model_draft(self):
         args = dict(
@@ -134,8 +141,7 @@ class TestGaaDWorker(CustomTestCase):
         grammar = self.grammar("z[xy]")
         self.assertTrue(grammar.can_plan_draft())
         draft = grammar.plan_draft(**args, draft_tokens=b"!")
-        self.assertEqual(draft.tokens, ())
-        self.assertEqual(draft.num_model_tokens, 0)
+        self.assertEqual(draft, gaad_planner.GrammarDraft((), 0))
         self.assertEqual(grammar.accepted_tokens, [ord("z")])
 
     @requires_jumps
@@ -156,96 +162,67 @@ class TestGaaDWorker(CustomTestCase):
 
     @requires_jumps
     def test_mixed_decode_does_not_disable_later_grammar_drafts(self):
+        def plan(batch, *, pending=False):
+            batch.gaad_decode_only = self.worker.decode_only(
+                batch, pending_grammar=pending
+            )
+            return self.worker._prepare_draft_tokens(batch)
+
         grammar = self.grammar()
         batch = self.batch([None, grammar])
         runner = self.worker.model_runner.decode_cuda_graph_runner
         runner.has_decode_bucket.return_value = True
-        batch.gaad_decode_only = self.worker.decode_only(batch, pending_grammar=False)
+        roots, mask = plan(batch)
         self.assertTrue(batch.gaad_decode_only)
-        roots, mask = self.worker._prepare_draft_tokens(batch)
         self.assertIsNone(mask)
         self.assertEqual(roots.tolist(), [122, 122])
         self.assertEqual(grammar.accepted_tokens, [122])
         runner.has_decode_bucket.return_value = False
-        batch.gaad_decode_only = self.worker.decode_only(batch, pending_grammar=False)
-        self.assertIsNotNone(self.worker._prepare_draft_tokens(batch)[1])
+        self.assertIsNotNone(plan(batch)[1])
         batch = self.batch([grammar])
-        batch.gaad_decode_only = self.worker.decode_only(batch, pending_grammar=True)
-        self.assertIsNone(self.worker._prepare_draft_tokens(batch)[1])
-        batch.gaad_decode_only = self.worker.decode_only(batch, pending_grammar=False)
-        self.assertIsNotNone(self.worker._prepare_draft_tokens(batch)[1])
+        self.assertIsNone(plan(batch, pending=True)[1])
+        self.assertIsNotNone(plan(batch)[1])
 
     def test_defer_only_mixed_decode_until_sampling(self):
-        from sglang.srt.managers.schedule_batch import ScheduleBatch
         from sglang.srt.managers.tp_worker import TpModelWorker
 
         batch = self.batch([None, self.grammar()])
-        batch.spec_algorithm = SpeculativeAlgorithm.GAAD
-        batch.has_grammar = True
-        batch.num_prefill_rows = lambda: 0
-        for req, grammar in zip(batch.reqs, batch.sampling_info.grammars):
-            req.grammar = grammar
         worker = NS(enable_spec=True, sampling_barrier=MagicMock())
-        self.assertTrue(ScheduleBatch.grammar_needs_sync(batch))
+        self.assertTrue(batch.grammar_needs_sync())
         self.assertFalse(TpModelWorker._samples_behind_barrier(worker, batch, batch))
         batch.gaad_decode_only = True
-        self.assertFalse(ScheduleBatch.grammar_needs_sync(batch))
+        self.assertFalse(batch.grammar_needs_sync())
         self.assertTrue(TpModelWorker._samples_behind_barrier(worker, batch, batch))
         batch.reqs.pop(0)
-        self.assertTrue(ScheduleBatch.grammar_needs_sync(batch))
+        self.assertTrue(batch.grammar_needs_sync())
 
     def test_cpu_lengths_return_when_verification_resumes(self):
-        from sglang.srt.managers.overlap_utils import FutureMap
-
         batch = self.batch([None, self.grammar()])
         batch.spec_info = NS(future_indices=torch.tensor([1, 0]))
-        relay = NS(
-            publish_ready=None,
-            fwd_prepare_d2h_stream=None,
-            needs_cpu_seq_lens=True,
-            new_seq_lens_buf=torch.tensor([8, 9]),
-        )
+        relay = self.relay(batch)
+        relay.new_seq_lens_buf[:2] = torch.tensor([8, 9])
         batch.gaad_decode_only = True
-        FutureMap.resolve_seq_lens_cpu(relay, batch)
+        relay.resolve_seq_lens_cpu(batch)
         self.assertEqual(batch.seq_lens.tolist(), [9, 8])
         self.assertIsNone(batch.seq_lens_cpu)
         self.assertIsNone(batch.seq_lens_sum)
-        relay.new_seq_lens_buf = torch.tensor([9, 10])
+        relay.new_seq_lens_buf[:2] = torch.tensor([9, 10])
         batch.gaad_decode_only = False
-        FutureMap.resolve_seq_lens_cpu(relay, batch)
+        relay.resolve_seq_lens_cpu(batch)
         self.assertEqual(batch.seq_lens_cpu.tolist(), [10, 9])
         self.assertEqual(batch.seq_lens_sum, 19)
 
     def test_mixed_prefill_uses_last_accepted_tokens_and_matching_kv_slots(self):
-        from sglang.srt.managers import overlap_utils
-
         batch = self.batch([None, None, self.grammar()], ForwardMode.MIXED)
-        relay = overlap_utils.FutureMap(
-            device=torch.device("cpu"),
-            spec_algo=SpeculativeAlgorithm.GAAD,
-            req_to_token_pool=batch.req_to_token_pool,
-        )
-        batch.spec_algorithm = SpeculativeAlgorithm.GAAD
+        relay = self.relay(batch)
         batch.prefill_input_ids_cpu = torch.tensor([18, 19])
         batch.mix_running_indices = torch.tensor([3, 1])
         batch.prefix_lens = [0, 6, 5]
         batch.out_cache_loc = torch.tensor([11, 12, 0, 0])
         relay.new_seq_lens_buf[batch.mix_running_indices] = torch.tensor([10, 7])
-        relay.stash(
-            torch.tensor([1, 3]),
-            overlap_utils.RelayPayload(
-                bonus_tokens=None,
-                accept_tokens=torch.tensor(
-                    [[21, 0, 0], [31, 32, 33]], dtype=torch.int32
-                ),
-                accept_lens=torch.tensor([1, 3], dtype=torch.int32),
-            ),
-        )
+        self.stash(relay, [1, 3], [[21], [31, 32, 33]])
         relay.output_tokens_buf.fill_(-1)
-        with patch.object(
-            overlap_utils, "get_schedule", return_value=NS(launches_before_result=True)
-        ):
-            overlap_utils.resolve_forward_inputs(batch, relay)
+        overlap_utils.resolve_forward_inputs(batch, relay)
         self.assertEqual(batch.input_ids.tolist(), [18, 19, 33, 21])
         self.assertEqual(batch.seq_lens.tolist(), [9, 11, 8])
         self.assertEqual(batch.prefix_lens, [0, 10, 7])
@@ -253,71 +230,35 @@ class TestGaaDWorker(CustomTestCase):
 
     def test_overlap_gathers_last_accepted_root_after_reorder_and_reuse(self):
         """Read the last accepted token from the current relay slot."""
-        from sglang.srt.managers.overlap_utils import FutureMap, RelayPayload
-        from sglang.srt.speculative.ngram_info import NgramVerifyInput
-
         batch = self.batch([None, None])
-        relay = FutureMap(
-            device=torch.device("cpu"),
-            spec_algo=SpeculativeAlgorithm.GAAD,
-            req_to_token_pool=batch.req_to_token_pool,
-        )
-        prev = NgramVerifyInput(
-            draft_token_num=WIDTH,
-            future_indices=torch.tensor([3, 1]),
-            new_seq_lens=batch.seq_lens,
-            accept_tokens=torch.tensor(
-                [11, 12, 0, 0, 0, 0, 21, 22, 23, 0, 0, 0], dtype=torch.int32
-            ),
-            accept_lens=torch.tensor([2, 3], dtype=torch.int32),
-        )
-        relay.stash(prev.future_indices, RelayPayload.from_ngram(prev))
-        batch.spec_info = prev
-        prev.future_indices = torch.tensor([1, 3])
-        relay._resolve_spec_extras(batch)
+        relay = self.relay(batch)
+        batch.spec_info = self.stash(relay, [3, 1], [[11, 12], [21, 22, 23]])
+        batch.spec_info.future_indices = torch.tensor([1, 3])
         tokens, _ = self.worker._prepare_draft_tokens(batch)
         dst = torch.empty(2, dtype=torch.long)
-        self.worker._stage_draft_tokens(batch, tokens, dst)
-        self.assertEqual(dst.tolist(), [23, 12])
 
-        # Reuse the first request slot after a one-token prefill result.
-        fresh = NgramVerifyInput(
-            new_seq_lens=batch.seq_lens[:1],
-            draft_token_num=WIDTH,
-            accept_tokens=torch.tensor([87, 0, 0, 0, 0, 0], dtype=torch.int32),
-            accept_lens=torch.ones(1, dtype=torch.int32),
-        )
-        relay.stash(torch.tensor([1]), RelayPayload.from_ngram(fresh))
-        relay._resolve_spec_extras(batch)
-        self.worker._stage_draft_tokens(batch, tokens, dst)
-        self.assertEqual(dst.tolist(), [87, 12])
+        def roots():
+            relay._resolve_spec_extras(batch)
+            self.worker._stage_draft_tokens(batch, tokens, dst)
+            return dst.tolist()
+
+        self.assertEqual(roots(), [23, 12])
+        self.stash(relay, [1], [[87]])
+        self.assertEqual(roots(), [87, 12])
 
     def test_torch_native_verify_attention(self):
         """Each position attends to its own prefix and the preceding draft tokens."""
-        batch = self.batch([self.grammar(), None])
-        batch.forward_mode = ForwardMode.TARGET_VERIFY
-        batch.spec_algorithm = SpeculativeAlgorithm.GAAD
-        batch.encoder_lens = None
+        batch = self.batch([self.grammar(), None], ForwardMode.TARGET_VERIFY)
         runner = self.target.model_runner
         runner.req_to_token_pool = batch.req_to_token_pool
         router = runner.token_to_kv_pool.layer_router
         router.routes_to.return_value = False
         cache = router.read.return_value
         cache.key.return_value = torch.zeros(128, 1, 2)
-        cache.value.return_value = (
-            torch.arange(128).float()[:, None, None].expand(-1, 1, 2)
-        )
+        cache.value.return_value = torch.arange(128.0).view(-1, 1, 1).expand(-1, 1, 2)
         backend = TorchNativeAttnBackend(runner)
-        layer = NS(
-            tp_q_head_num=1,
-            tp_k_head_num=1,
-            qk_head_dim=2,
-            v_head_dim=2,
-            layer_id=0,
-            scaling=1.0,
-            is_cross_attention=False,
-            sliding_window_size=None,
-            attn_type=AttentionType.DECODER,
+        layer = RadixAttention(
+            num_heads=1, head_dim=2, scaling=1.0, num_kv_heads=1, layer_id=0
         )
         batch.spec_info = NS(draft_token_num=WIDTH)
         backend.init_forward_metadata(batch)
@@ -343,7 +284,7 @@ class TestGaaDWorker(CustomTestCase):
         prefill = self.worker.forward_batch_generation(batch)
         self.assertIsNone(prefill.speculative_output_stride)
         batch.spec_info = prefill.next_draft_input
-        for req, token in zip(batch.reqs, prefill.next_token_ids.tolist()):
+        for req, token in zip(batch.reqs, prefill.next_token_ids.tolist(), strict=True):
             req.output_ids.append(token)
         grammar.accept_token(batch.reqs[1].output_ids[-1])
         batch.forward_mode = ForwardMode.DECODE
@@ -392,15 +333,11 @@ class TestGaaDWorker(CustomTestCase):
         result = self.worker.forward_batch_generation(batch)
         self.assertEqual(result.accept_lens.tolist(), [6, 1, 1, 2])
         self.assertEqual(result.new_seq_lens.tolist(), [15, 9, 8, 8])
-        self.assertEqual(
-            self.update.call_args.kwargs["last_correct_step_indices"].tolist(),
-            [5, 0, 0, 1],
-        )
-        self.assertEqual(
-            batch.out_cache_loc.view(4, WIDTH)[:, 0].tolist(), [105, 72, 39, 6]
-        )
-        for grammar in grammars:
-            self.assertEqual(grammar.accepted_tokens, [122])
+        last = self.update.call_args.kwargs["last_correct_step_indices"]
+        self.assertEqual(last.tolist(), [5, 0, 0, 1])
+        slots = batch.out_cache_loc.view(4, WIDTH)
+        self.assertEqual(slots[:, 0].tolist(), [105, 72, 39, 6])
+        self.assertEqual([g.accepted_tokens for g in grammars], [[122]] * 4)
         predictions = result.next_token_ids.view(4, WIDTH)
         self.assertEqual(predictions[0].tolist(), [AB, *b"cdefx"])
         self.assertEqual(predictions[1:3, 0].tolist(), [97, 0])

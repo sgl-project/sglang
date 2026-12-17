@@ -114,8 +114,9 @@ class NGRAMWorker(BaseSpecWorker):
         if not self._uses_ngram_corpus:
             return
 
-        self.max_trie_depth = get_spec().speculative_ngram_max_trie_depth
-        # Track departures so the corpus can release per-request match state.
+        self.max_trie_depth: int = get_spec().speculative_ngram_max_trie_depth
+        # rids of the last decode batch; used to erase corpus match state for
+        # requests that left the batch (see forward_batch_generation).
         self._prev_decode_rids: set = set()
 
         self.ngram_corpus = NgramCorpus(
@@ -123,7 +124,7 @@ class NGRAMWorker(BaseSpecWorker):
             max_bfs_breadth=get_spec().speculative_ngram_max_bfs_breadth,
             match_type=get_spec().speculative_ngram_match_type,
             capacity=get_spec().speculative_ngram_capacity,
-            max_trie_depth=get_spec().speculative_ngram_max_trie_depth,
+            max_trie_depth=self.max_trie_depth,
             draft_token_num=get_spec().speculative_num_draft_tokens,
             external_sam_budget=get_spec().speculative_ngram_external_sam_budget,
             external_corpus_max_tokens=get_spec().speculative_ngram_external_corpus_max_tokens,
@@ -151,6 +152,7 @@ class NGRAMWorker(BaseSpecWorker):
 
     @property
     def draft_worker(self) -> Optional[EagleDraftWorkerBase]:
+        # NGRAM has no draft model; drafts come from the CPU-side corpus.
         return None
 
     def clear_cache_pool(self):
@@ -318,7 +320,10 @@ class NGRAMWorker(BaseSpecWorker):
         # TARGET_VERIFY below (relevant once DP attention support lands).
         if not batch.forward_mode.is_decode():
             return
+        self._prepare_verify(batch)
 
+    def _prepare_verify(self, batch: ScheduleBatch, planned=None):
+        """Stage a host tree, using the supplied (tokens, mask) if already planned."""
         bs = len(batch.reqs)
 
         retrieve_index = self.retrieve_indexes_batch[bs]
@@ -327,24 +332,6 @@ class NGRAMWorker(BaseSpecWorker):
         positions = self.positions_batch[bs]
         tree_mask = self.tree_mask_batch[bs]
         draft_tokens = self.draft_tokens_batch[bs]
-
-        # Host grammar planning can skip verification before allocating prefix masks.
-        planned = None if self._uses_ngram_corpus else self._prepare_draft_tokens(batch)
-        if planned is not None and planned[1] is None:
-            # No candidates. Decode the root in its reserved KV slot.
-            self.staged_tree_parts = None
-            batch.input_ids = draft_tokens[:bs]
-            self._stage_draft_tokens(batch, planned[0], batch.input_ids)
-            batch.spec_info = None
-            batch.out_cache_loc = batch.req_to_token_pool.req_to_token[
-                batch.req_pool_indices, batch.seq_lens
-            ].long()
-            batch.seq_lens = batch.seq_lens + 1
-            if batch.seq_lens_cpu is not None:
-                batch.seq_lens_cpu = batch.seq_lens_cpu + 1
-            batch.orig_seq_lens = batch.seq_lens.to(torch.int32)
-            batch.seq_lens_sum = None
-            return
 
         # Pre-sync: only needs seq_lens_cpu, so build before the blocking
         # accept sync inside _prepare_draft_tokens.
@@ -358,8 +345,8 @@ class NGRAMWorker(BaseSpecWorker):
             ]
 
         req_drafts, mask = planned or self._prepare_draft_tokens(batch)
-        self._stage_draft_tokens(batch, req_drafts, draft_tokens)
         tree_mask.copy_(torch.from_numpy(mask), non_blocking=True)
+        self._stage_draft_tokens(batch, req_drafts, draft_tokens)
 
         # Staged for the grammar bitmask and the uncommitted output ids, derived
         # after the verify launch below.
@@ -457,15 +444,6 @@ class NGRAMWorker(BaseSpecWorker):
             i += 1
         self.ngram_corpus.batch_put(batch_tokens)
 
-    def _finish_corpus_step(self, batch: ScheduleBatch):
-        self._update_ngram_corpus(batch)
-        # Under overlap, req.finished() lags batch departures by one step.
-        cur_rids = {req.rid for req in batch.reqs}
-        departed_rids = self._prev_decode_rids - cur_rids
-        if departed_rids:
-            self.ngram_corpus.erase_match_state(list(departed_rids))
-        self._prev_decode_rids = cur_rids
-
     def forward_batch_generation(
         self, batch: ScheduleBatch, on_publish=None, pp_proxy_tensors=None
     ) -> GenerationBatchResult:
@@ -552,7 +530,13 @@ class NGRAMWorker(BaseSpecWorker):
                 on_publish(new_seq_lens)
 
             if self._uses_ngram_corpus:
-                self._finish_corpus_step(batch)
+                self._update_ngram_corpus(batch)
+                # Under overlap, req.finished() lags departures by one step.
+                cur_rids = {req.rid for req in batch.reqs}
+                departed_rids = self._prev_decode_rids - cur_rids
+                if departed_rids:
+                    self.ngram_corpus.erase_match_state(list(departed_rids))
+                self._prev_decode_rids = cur_rids
             batch.forward_mode = ForwardMode.DECODE
 
         else:
@@ -570,9 +554,8 @@ class NGRAMWorker(BaseSpecWorker):
             if batch.forward_mode.is_decode():
                 output_stride = 1
                 if batch.return_logprob:
-                    logits_output.next_token_logprobs = (
-                        logits_output.next_token_logprobs.view(bs, 1)
-                    )
+                    logprobs = logits_output.next_token_logprobs
+                    logits_output.next_token_logprobs = logprobs.view(bs, 1)
 
             accept_tokens = torch.zeros(
                 bs, self.draft_token_num, dtype=torch.int32, device=self.device
