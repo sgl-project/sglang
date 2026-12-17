@@ -350,6 +350,20 @@ class TestErgoExpertLocation(CustomTestCase):
                                 )
                             )
 
+    def test_noncontiguous_slots_write_host_backed_stack(self):
+        """Host-backed experts must not write into the device parameter placeholder."""
+        _, ff = _stand_in_ergo_model(layer_id=0, n_loc=3, ep_rank=0)
+        param = ff.experts.w13_weight
+        host = torch.full_like(param, -2.0)
+        ff.host_expert_weights = {"up_proj": host}
+        weights = torch.arange(64, dtype=param.dtype).reshape(2, 8, 4)
+        slots = ergo_mod._load_experts(ff, "up_proj", weights, [(0, 1), (2, 0)])
+        self.assertEqual(slots, [0, 2])
+        self.assertTrue(torch.equal(host[0], weights[1].t()))
+        self.assertTrue(torch.equal(host[2], weights[0].t()))
+        self.assertTrue((host[1] == -2).all())
+        self.assertTrue((param == -1).all())
+
     def test_load_weights_quantized_and_online_paths(self):
         # Rank 1 holds logical experts [3, 3, 0] (non-contiguous + same-rank replica).
         meta = _make_metadata(SAME_RANK_REPLICAS, ep_size=2, nnodes=1, moe_ep_rank=1)

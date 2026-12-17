@@ -5,7 +5,7 @@ metatags:
 ---
 
 This page covers the hardware concepts, communication libraries, deployment terminology, and common abbreviations
-you will encounter throughout the Ascend NPU documentation. Refer back here when you run into unfamiliar terms.
+you will encounter throughout the Ascend NPU documentation. Refer back to this page when you run into unfamiliar terms.
 
 ## Hardware
 
@@ -51,7 +51,7 @@ to install it.
 | -------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | **HCCL** (Huawei Collective Communication Library) | The primary communication backend for multi-card data transfer on Ascend NPUs. Equivalent to NVIDIA NCCL. Used in `--nnodes`, `--tp-size`, and all distributed scenarios. |
 | **GLOO**                                           | Meta's collective communications library. Used alongside HCCL for distributed initialization and coordination.                                                            |
-| **DeepEP** (Deep Expert Parallelism)               | A communication library optimized for Mixture-of-Experts (MoE) all-to-all dispatch and combine operations. Used with `--moe-a2a-backend deepep`.                          |
+| **DeepEP** (Deep Expert Parallelism)               | A communication library optimized for Mixture of Experts (MoE) all-to-all dispatch and combine operations. Used with `--moe-a2a-backend deepep`.                          |
 | **RDMA** (Remote Direct Memory Access)             | Enables direct memory access between nodes over InfiniBand or RoCE networks. Required for multi-node PD disaggregation.                                                   |
 
 ## Quantization and precision
