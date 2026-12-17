@@ -14,7 +14,7 @@ from sglang.srt.arg_groups.lora_hook import (
 )
 from sglang.srt.arg_groups.model_override_base import ResolvedView
 from sglang.srt.configs.nemotron_h import NemotronHConfig
-from sglang.srt.lora.lora_registry import LoRARef
+from sglang.srt.lora.lora_ref import LoRARef
 from sglang.srt.lora.moe.families import family_of_config
 from sglang.srt.server_args import ServerArgs
 from sglang.test.ci.ci_register import register_cpu_ci

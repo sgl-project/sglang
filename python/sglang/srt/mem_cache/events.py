@@ -45,7 +45,7 @@ from sglang.srt.mem_cache.utils import (
 )
 
 if TYPE_CHECKING:
-    from sglang.srt.lora.lora_registry import LoRARef
+    from sglang.srt.lora.lora_ref import LoRARef
     from sglang.srt.mem_cache.radix_cache import RadixKey
     from sglang.srt.multimodal.cache.prefix_identity import MediaPrefixIdentity
 

@@ -39,6 +39,7 @@ def _handle_pd_request(mode, req):
     scheduler.metrics_reporter = SimpleNamespace(enable_metrics=False)
     scheduler.tokenizer = None
     scheduler.dllm_config = None
+    scheduler.lora_catalog = None
     scheduler._maybe_namespace_elastic_radix_cache = MagicMock()
     scheduler._record_kv_event_lora_name = MagicMock()
     scheduler.spec_algorithm = SimpleNamespace(
@@ -135,6 +136,7 @@ class TestSchedulerSamplingMaskValidation(CustomTestCase):
                 scheduler.metrics_reporter = SimpleNamespace(enable_metrics=False)
                 scheduler.tokenizer = None
                 scheduler.dllm_config = None
+                scheduler.lora_catalog = None
                 scheduler.validate_dllm_request = lambda req: (
                     "dllm rejection" if name == "dllm" else None
                 )

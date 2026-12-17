@@ -33,7 +33,7 @@ from sglang.srt.arg_groups.validation_hook import check_load_publish_args
 from sglang.srt.configs.embedding_model_spec import resolve_embedding_model_spec
 from sglang.srt.entrypoints import http_server
 from sglang.srt.environ import envs
-from sglang.srt.lora.lora_registry import LoRARef
+from sglang.srt.lora.lora_ref import LoRARef
 from sglang.srt.managers.tokenizer_manager import TokenizerManager
 from sglang.srt.runtime_context import get_parallel, publish, reset_context
 from sglang.srt.rust_server import config as rust_config

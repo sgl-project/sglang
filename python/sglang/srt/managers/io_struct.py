@@ -54,7 +54,7 @@ from pydantic import Discriminator, PlainValidator, StrictInt, Tag
 
 from sglang.srt.beam_search.types import BeamSearchSequence
 from sglang.srt.environ import envs
-from sglang.srt.lora.lora_registry import LoRARef
+from sglang.srt.lora.lora_ref import LoRARef
 from sglang.srt.managers.embed_types import PositionalEmbeds
 from sglang.srt.managers.incremental_detokenize import DetokenizeHeader
 from sglang.srt.managers.kv_hints import KvHintsEnvelope, decode_kv_hints_envelope
@@ -355,8 +355,6 @@ class GenerateReqInput:
 
     # The path to the LoRA adaptors
     lora_path: Optional[Union[List[Optional[str]], str]] = None
-    # The uid of LoRA adaptors, should be initialized by tokenizer manager
-    lora_id: Optional[Union[List[Optional[str]], str]] = None
 
     # Custom logit processor for advanced sampling control. Must be a serialized instance
     # of `CustomLogitProcessor` in python/sglang/srt/sampling/custom_logit_processor.py
@@ -1209,7 +1207,6 @@ class GenerateReqInput:
             modalities=self.modalities[i] if self.modalities else None,
             session_params=self.session_params,
             lora_path=self.lora_path[i] if self.lora_path is not None else None,
-            lora_id=self.lora_id[i] if self.lora_id is not None else None,
             custom_logit_processor=(
                 self.custom_logit_processor[i]
                 if self.custom_logit_processor is not None
@@ -1314,8 +1311,8 @@ class TokenizedGenerateReqInput(BaseReq, kw_only=True):
     session_id: Optional[str] = None
     session_params: Optional[SessionParams] = None
 
-    # LoRA related
-    lora_id: Optional[str] = None  # None means just use the base model
+    # Set by the scheduler from lora_name on receipt; None means the base model.
+    lora_id: Optional[str] = None
 
     # Custom logit processor for advanced sampling control. Must be a serialized instance
     # of `CustomLogitProcessor` in python/sglang/srt/sampling/custom_logit_processor.py
@@ -1479,8 +1476,6 @@ class EmbeddingReqInput:
     is_cross_encoder_request: bool = False
     # The path to the LoRA adaptors
     lora_path: Optional[Union[List[Optional[str]], str]] = None
-    # The uid of LoRA adaptors, should be initialized by tokenizer manager
-    lora_id: Optional[Union[List[Optional[str]], str]] = None
     # Resolved embedding overrides with positions (set by tokenizer manager or score mixin).
     # Runtime type: Optional[Union[PositionalEmbeds, List[Optional[PositionalEmbeds]]]]
     positional_embed_overrides: Any = None
@@ -1708,7 +1703,6 @@ class EmbeddingReqInput:
                 sampling_params=self.sampling_params[i],
                 is_cross_encoder_request=True,
                 lora_path=self.lora_path[i] if self.lora_path is not None else None,
-                lora_id=self.lora_id[i] if self.lora_id is not None else None,
                 positional_embed_overrides=self._get_positional_embed_overrides_item(i),
                 http_worker_ipc=self.http_worker_ipc,
                 priority=self.priority,
@@ -1745,7 +1739,6 @@ class EmbeddingReqInput:
                 ),
                 sampling_params=self.sampling_params[i],
                 lora_path=self.lora_path[i] if self.lora_path is not None else None,
-                lora_id=self.lora_id[i] if self.lora_id is not None else None,
                 positional_embed_overrides=self._get_positional_embed_overrides_item(i),
                 http_worker_ipc=self.http_worker_ipc,
                 priority=self.priority,
@@ -1788,8 +1781,8 @@ class TokenizedEmbeddingReqInput(BaseReq, kw_only=True):
     token_type_ids: Optional[List[int]]
     # Dummy sampling params for compatibility
     sampling_params: SamplingParams
-    # LoRA related
-    lora_id: Optional[str] = None  # None means just use the base model
+    # Set by the scheduler from lora_name on receipt; None means the base model.
+    lora_id: Optional[str] = None
     # Embedding overrides to place at specific token positions.
     positional_embed_overrides: Optional[PositionalEmbeds] = None
     # For DP routing
@@ -2999,7 +2992,7 @@ class LoadLoRAAdapterReqInput(BaseReq, kw_only=True):
     lora_path: str
     # Whether to pin the LoRA adapter in memory.
     pinned: bool = False
-    # The unique identifier for the LoRA adapter, which automatically generated in the `TokenizerManager`.
+    # Minted by the front end that takes the load call; replaces a client value.
     lora_id: Optional[str] = None
 
     def to_ref(self) -> LoRARef:
@@ -3014,7 +3007,8 @@ class LoadLoRAAdapterReqInput(BaseReq, kw_only=True):
 class UnloadLoRAAdapterReqInput(BaseReq, kw_only=True):
     # The name of lora module to unload.
     lora_name: str
-    # The unique identifier for the LoRA adapter, which automatically generated in the `TokenizerManager`.
+    # Set only on the request the scheduler builds to free one adapter; a client
+    # value is ignored.
     lora_id: Optional[str] = None
 
     def to_ref(self) -> LoRARef:
@@ -3061,6 +3055,15 @@ class LoRAUpdateOutput(BaseReq, kw_only=True):
 LoadLoRAAdapterReqOutput = UnloadLoRAAdapterReqOutput = (
     LoadLoRAAdapterFromTensorsReqOutput
 ) = LoRAUpdateOutput
+
+
+class ListLoRAAdaptersReqInput(BaseReq, kw_only=True):
+    pass
+
+
+class ListLoRAAdaptersReqOutput(BaseReq, kw_only=True):
+    # The adapters a request may name, by name.
+    adapters: Dict[str, LoRARef]
 
 
 class BlockReqType(Enum):

@@ -44,6 +44,7 @@ def _scheduler(rust_server):
     scheduler.checkpoint_manager = SimpleNamespace(check_pending=MagicMock())
     scheduler.kv_release_gate = None
     scheduler.external_corpus_manager = None
+    scheduler.lora_catalog = None
     scheduler.enable_unified_cache_external_linker = False
     scheduler.rust_server = rust_server
     scheduler.ipc_channels = MagicMock()

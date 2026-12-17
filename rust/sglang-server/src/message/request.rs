@@ -852,8 +852,8 @@ pub struct GenerateRequest {
     /// The prefix cache's second namespace key.
     pub cache_salt: Option<String>,
     /// Scheduler/orchestrator controls forwarded by the native API. `lora_id`
-    /// accepts the preloaded adapter identifier; dynamic LoRA loading remains
-    /// owned by the Python registry and is intentionally not implied here.
+    /// accepts the preloaded adapter identifier; dynamic LoRA loading is the
+    /// Python scheduler's job and is intentionally not implied here.
     pub lora_id: Option<String>,
     /// Python's top-level `session_id`: a radix-native session
     /// (`--enable-session-radix-cache`).

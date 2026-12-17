@@ -13,7 +13,7 @@ from sglang.srt.lora.lora_config import (
     get_normalized_target_modules,
     load_adapter_config,
 )
-from sglang.srt.lora.lora_registry import LoRARef
+from sglang.srt.lora.lora_ref import LoRARef
 from sglang.srt.lora.moe.families import (
     CONFIG_QUANTIZATIONS,
     default_vendor,

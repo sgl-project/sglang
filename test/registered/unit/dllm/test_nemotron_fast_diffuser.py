@@ -674,6 +674,7 @@ class TestNemotronFastDiffuser(CustomTestCase):
                         _bind_pp_arrival_prefetch=noop,
                         _can_batch_linker_ingress_request=lambda _r: False,
                         _flush_linker_ingress_batch=noop,
+                        _resolve_lora=lambda _r: None,
                         _uses_pp_linker_boundary=lambda: False,
                         invariant_checker=SimpleNamespace(expect_output=noop),
                         grammar_manager=SimpleNamespace(

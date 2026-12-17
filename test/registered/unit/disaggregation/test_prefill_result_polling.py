@@ -142,6 +142,7 @@ def _sending(reqs=()):
 class _Scheduler(SchedulerDisaggregationPrefillMixin):
     """Run real scheduling and result handling with controlled intake and GPU events."""
 
+    lora_catalog = None
     chunked_req = Scheduler.chunked_req
     pause_generation = Scheduler.pause_generation
     _retract_batches = Scheduler._retract_batches

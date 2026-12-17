@@ -60,7 +60,6 @@ def _serving(
             get_default_sampling_params=lambda: {},
         ),
         config_value=lambda name: getattr(args, name),
-        lora_registry=None,
         generate_request=engine,
         create_abort_task=lambda request: None,
     )

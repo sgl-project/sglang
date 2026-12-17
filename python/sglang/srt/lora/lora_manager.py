@@ -35,7 +35,7 @@ from sglang.srt.lora.backend.lora_registry import get_backend_from_name
 from sglang.srt.lora.layers import BaseLayerWithLoRA, FusedMoEWithLoRA, get_lora_layer
 from sglang.srt.lora.lora import LoRAAdapter
 from sglang.srt.lora.lora_config import LoRAConfig, get_normalized_target_modules
-from sglang.srt.lora.lora_registry import LoRARef
+from sglang.srt.lora.lora_ref import LoRARef
 from sglang.srt.lora.mem_pool import LoRAMemoryPool
 from sglang.srt.lora.utils import (
     DSA_INDEXER_LORA_NAMES,
@@ -389,12 +389,9 @@ class LoRAManager:
                 f"Failed to load {lora_ref.lora_name} because LoRA serving currently doesn't support DoRA adapters"
             )
 
+        # A name may stay loaded under its old id while that copy waits to be
+        # freed; the scheduler's catalog refuses a second live copy of a name.
         for existing_lora_ref in self.lora_refs.values():
-            if lora_ref.lora_name == existing_lora_ref.lora_name:
-                raise ValueError(
-                    f"Failed to load LoRA adapter {lora_ref.lora_name} because it is already loaded"
-                )
-
             if lora_ref.lora_path == existing_lora_ref.lora_path:
                 logger.warning(
                     f"{lora_ref.lora_path} is already loaded with name: {existing_lora_ref.lora_name}, "
