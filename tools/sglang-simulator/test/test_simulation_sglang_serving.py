@@ -9,10 +9,11 @@ from pathlib import Path
 import psutil
 import pytest
 import requests
+from sglang_simulator.compat import serving_benchmark_module_name
 
 ASSETS = Path(__file__).parent / "assets"
 SGLANG_ROOT = Path(__file__).parents[3]
-BENCH_SERVING = SGLANG_ROOT / "benchmark" / "simulator" / "bench_serving.py"
+SERVER_TRAFFIC_ADAPTER = SGLANG_ROOT / "benchmark" / "simulator" / "server_traffic.py"
 EXAMPLES = Path(__file__).parent.parent / "examples"
 ADMIN_API_KEY = "sk-admin-for-test"
 
@@ -123,17 +124,18 @@ class SGLangServingRunner:
         workload: str = "sharegpt",
         request_rate=None,
         seed=42,
+        base_url=None,
     ) -> dict:
         client = (
-            ["-m", "sglang.benchmark.serving"]
+            ["-m", serving_benchmark_module_name()]
             if self.mode == "blocking"
-            else [str(BENCH_SERVING), "--simulator-mode=offline"]
+            else [str(SERVER_TRAFFIC_ADAPTER), "--simulator-mode=offline"]
         )
         cmd = [
             sys.executable,
             *client,
             "--backend=sglang",
-            f"--base-url={self.base_url}",
+            f"--base-url={base_url or self.base_url}",
             f"--model={ASSETS / 'qwen3-8b'}",
             f"--tokenizer={EXAMPLES / 'assets' / 'tokenizer'}",
             "--num-prompts=3",
@@ -352,10 +354,10 @@ def test_launch_server_and_usercustomize_autodetect_sglang_cpu(
             id="multinode-tp",
         ),
         pytest.param(
-            {"tp_size": 4, "dcp_size": 2},
+            {"tp_size": 4, "attn_cp_size": 2, "moe_dp_size": 2},
             NotImplementedError,
-            "--dcp-size=2",
-            id="tp4-dcp",
+            "--moe-dp-size=2",
+            id="tp4-moe-dp",
         ),
     ],
 )

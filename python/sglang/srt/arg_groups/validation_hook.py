@@ -84,10 +84,24 @@ def check_watermark_server_args(server_args: Any) -> None:
     if cfg.disaggregation_mode != "null":
         raise ValueError("--enable-watermark is not supported with PD disaggregation")
     if cfg.speculative_algorithm not in {None, "NGRAM", "EAGLE", "EAGLE3", "DSPARK"}:
-        raise ValueError(
-            "--enable-watermark supports speculative algorithms NGRAM, EAGLE, "
-            f"EAGLE3, and DSPARK, got {cfg.speculative_algorithm!r}"
-        )
+        from sglang.srt.speculative.spec_info import SpeculativeAlgorithm
+
+        algorithm = SpeculativeAlgorithm.from_string(cfg.speculative_algorithm)
+        if not algorithm.supports_watermark_block_verify():
+            raise ValueError(
+                f"--enable-watermark does not support speculative algorithm {algorithm.name}"
+            )
+        if envs.SGLANG_SIMULATE_ACC_LEN.get() > 0:
+            raise ValueError(
+                f"{algorithm.name} watermarking requires real draft acceptance"
+            )
+        if (
+            cfg.speculative_accept_threshold_single != 1.0
+            or cfg.speculative_accept_threshold_acc != 1.0
+        ):
+            raise ValueError(
+                f"{algorithm.name} watermarking requires acceptance thresholds of 1"
+            )
     if cfg.pp_size > 1 and cfg.speculative_algorithm is not None:
         raise ValueError(
             "--enable-watermark is not supported with pipeline-parallel "
@@ -141,7 +155,6 @@ RUST_SERVER_UNSUPPORTED_ARGS = (
     "enable_lora",
     "lora_paths",
     "tokenizer_mode",
-    "tokenizer_backend",
     "tokenizer_metrics_allowed_custom_labels",
     # The Rust multimodal pipelines keep no preprocessing-artifact cache, and
     # Python's changes the pad values of the items it serves. A model package
@@ -391,6 +404,15 @@ def check_server_args(server_args: Any):
         "pp_max_micro_batch_size must be a positive integer or None (for auto-compute). "
         f"Got: {cfg.pp_max_micro_batch_size}"
     )
+    if cfg.max_running_requests_cap is not None:
+        assert cfg.max_running_requests_cap >= 1, (
+            "max_running_requests_cap must be a positive integer or None. "
+            f"Got: {cfg.max_running_requests_cap}"
+        )
+        assert cfg.pp_size == 1, (
+            "max_running_requests_cap does not support pipeline parallelism; "
+            "use --pp-max-micro-batch-size instead."
+        )
 
     if cfg.device == "npu":
         from sglang.srt.hardware_backend.npu.compile_backend import (
@@ -511,6 +533,7 @@ def check_server_args(server_args: Any):
     assert cfg.detokenizer_worker_num > 0, "Detokenizer worker num must >= 1"
     assert cfg.mm_processor_worker_num >= 0, "Multimodal processor worker num must >= 0"
     assert cfg.mm_io_worker_num >= 0, "Multimodal I/O worker num must >= 0"
+    validate_mm_preprocessing_device(cfg)
     validate_buckets_rule("--prompt-tokens-buckets", cfg.prompt_tokens_buckets)
     validate_buckets_rule("--generation-tokens-buckets", cfg.generation_tokens_buckets)
 
@@ -528,9 +551,16 @@ def check_server_args(server_args: Any):
             "fcfs",
             "lof",
             "lpm",
+            "shortest-prefill-first",
+            "uniboost",
         ], (
-            f"To use priority scheduling, schedule_policy must be 'fcfs', 'lof' or 'lpm'. '{cfg.schedule_policy}' is not supported."
+            f"To use priority scheduling, schedule_policy must be 'fcfs', 'lof', 'lpm', 'shortest-prefill-first' or 'uniboost'. "
+            f"'{cfg.schedule_policy}' is not supported."
         )
+        if cfg.enable_uniboost_gamma_ada:
+            raise ValueError(
+                "--enable-uniboost-gamma-ada is incompatible with --enable-priority-scheduling"
+            )
         if cfg.enable_unified_memory and not cfg.disable_priority_preemption:
             logger.warning(
                 "--enable-unified-memory turns priority preemption off: a "
@@ -649,6 +679,26 @@ def check_server_args(server_args: Any):
 
     check_load_publish_args(server_args)
     warn_multi_node_kv_events(server_args)
+
+
+def validate_mm_preprocessing_device(cfg: Any) -> None:
+    # The CLI restricts the value through its choices; programmatic
+    # construction reaches this check directly.
+    if cfg.mm_preprocessing_device not in ("auto", "cpu", "cuda"):
+        raise ValueError(
+            "--mm-preprocessing-device must be one of auto, cpu, cuda; got "
+            f"{cfg.mm_preprocessing_device!r}."
+        )
+    if cfg.mm_preprocessing_device == "cuda" and cfg.device != "cuda":
+        raise ValueError(
+            "--mm-preprocessing-device=cuda requires --device=cuda; "
+            f"the server device is {cfg.device!r}."
+        )
+    if cfg.mm_preprocessing_device == "cuda" and cfg.rl_on_policy_target is not None:
+        raise ValueError(
+            "--mm-preprocessing-device=cuda conflicts with --rl-on-policy-target, "
+            "which preprocesses on CPU to match the trainer."
+        )
 
 
 def validate_buckets_rule(arg_name: str, buckets_rule: List[str]):

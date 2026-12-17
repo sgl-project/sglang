@@ -143,6 +143,7 @@ class TestSamplingParamsTruncation(CustomTestCase):
         manager.allow_auto_truncate = True
         manager.validate_total_tokens = True
         manager.is_generation = False
+        manager.is_single_token_read = False
         manager.tokenizer = object()
         manager.mm_processor = None
         manager.model_config = SimpleNamespace(
@@ -582,6 +583,20 @@ class TestRidToStateCleanupOnAbort(CustomTestCase):
             self.assertNotIn(obj.rid, tm.rid_to_state)
             self.assertEqual(tm.lora_registry._counters["adapter"].value(), 0)
 
+            tm.lora_ref_cache = {}
+            missing = GenerateReqInput(
+                text="prompt", rid="missing_lora_rid", lora_path="missing-adapter"
+            )
+            missing.normalize_batch_and_arguments()
+            tm._init_req_state(missing)
+            with self.assertRaisesRegex(ValueError, "missing-adapter"):
+                await tm._validate_and_resolve_lora(missing)
+            state = tm.rid_to_state[missing.rid]
+            self.assertIsNone(tm._release_lora_once(state))
+            tm._handle_abort_req(_make_abort_req(missing.rid))
+            self.assertNotIn(missing.rid, tm.rid_to_state)
+            self.assertFalse(tm._lora_release_tasks)
+
         asyncio.run(drive())
 
     def test_abort_sets_finished_and_notifies(self):
@@ -834,6 +849,52 @@ class TestStoredRequestStats(CustomTestCase):
         asyncio.run(tm._handle_batch_output(batch_output))
         self.assertEqual(reused.out_list, [])
         self.assertIs(tm.rid_to_state[rid], reused)
+
+    def test_terminal_meta_info_carries_queue_time_without_metrics(self):
+        """With metrics off, a generation request's terminal meta_info
+        carries the scheduler queue_time, as the Rust frontend's terminal
+        response does; a row with no time stats (embedding) carries none."""
+        for time_stats, expected in (
+            (
+                SchedulerReqTimeStats(queue_duration_s=0.125).to_output_time_stats(),
+                0.125,
+            ),
+            (None, None),
+        ):
+            tm = _make_tokenizer_manager(self)
+            self.assertFalse(tm.enable_metrics)
+            rid = "queue_time_rid"
+            state = _make_req_state(rid)
+            tm.rid_to_state[rid] = state
+            batch_output = _make_batch_str_output(rid)
+            batch_output.request_stats = [_request_stats(time_stats=time_stats)]
+            asyncio.run(tm._handle_batch_output(batch_output))
+            meta_info = state.out_list[-1]["meta_info"]
+            if expected is None:
+                self.assertNotIn("queue_time", meta_info)
+            else:
+                self.assertEqual(meta_info["queue_time"], expected)
+
+    def test_streamed_meta_info_omits_queue_time_without_metrics(self):
+        """With metrics off, a non-terminal streamed row does not carry
+        the scheduler timings; they are merged only on the terminal row,
+        so the cached snapshot is not rebuilt and resent on every row."""
+        tm = _make_tokenizer_manager(self)
+        self.assertFalse(tm.enable_metrics)
+        rid = "queue_time_stream_rid"
+        state = _make_req_state(rid)
+        state.obj.stream = True
+        tm.rid_to_state[rid] = state
+        batch_output = _make_batch_str_output(rid, _NOT_FINISHED)
+        batch_output.request_stats = [
+            _request_stats(
+                time_stats=SchedulerReqTimeStats(
+                    queue_duration_s=0.125
+                ).to_output_time_stats()
+            )
+        ]
+        asyncio.run(tm._handle_batch_output(batch_output))
+        self.assertNotIn("queue_time", state.out_list[-1]["meta_info"])
 
 
 class TestRequestTpotGating(CustomTestCase):
@@ -1207,7 +1268,7 @@ def _make_tm_for_generate(case, enable_lora=False) -> TokenizerManager:
     tm._lora_release_tasks = set()
     if enable_lora:
         tm.enable_lora = True
-        tm.server_args.max_loaded_loras = None
+        tm.server_args.max_host_loras = None
         tm.lora_registry = LoRARegistry(
             [LoRARef(lora_id="adapter", lora_name="adapter")]
         )
