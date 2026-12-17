@@ -146,7 +146,7 @@ done
 
 #### Benchmark
 
-We tested it based on the `generated-shared-prefix` dataset with 90% cache hit (`repeat_rate = 0.9`):
+We tested it based on the `generated-shared-prefix` dataset with 90% cache hit:
 `--gsp-system-prompt-len 117964` = `int(131072 * 0.9)` is the shared prefix portion.
 `--gsp-question-len 13107` = `int(131072 * (1 - 0.9))` is the unique per-request suffix.
 `--gsp-num-groups 1` keeps all requests in one prefix group for maximum cache reuse.
