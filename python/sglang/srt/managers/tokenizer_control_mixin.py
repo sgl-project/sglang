@@ -233,6 +233,8 @@ class TokenizerControlMixin:
     """
 
     live_update_manager: Optional[Any] = None
+    live_update_admission: Any | None = None
+    live_update_startup_error = ""
 
     def init_communicators(self: TokenizerManager):
         dispatch_pairs = []
@@ -1091,7 +1093,12 @@ class TokenizerControlMixin:
         if self.live_update_manager is not None:
             return msgspec_to_builtins(self.live_update_manager.status())
         return msgspec_to_builtins(
-            LiveUpdateStatus(tree_digest="", enabled=True, ready=False)
+            LiveUpdateStatus(
+                tree_digest="",
+                enabled=True,
+                ready=False,
+                last_error=self.live_update_startup_error,
+            )
         )
 
     async def live_update(
@@ -1128,17 +1135,24 @@ class TokenizerControlMixin:
             )
         from sglang.srt.live_update.manager import Phase, format_live_update_reply
 
-        reply = await asyncio.to_thread(
-            self.live_update_manager.execute,
-            phase=Phase(obj.phase),
-            base_digest=obj.base_digest,
-            target_digest=obj.target_digest,
-            tx_id=obj.tx_id,
-            files=obj.files,
-            deadline_s=obj.deadline_s,
-            force_reload_weights=obj.force_reload_weights,
-        )
-        return format_live_update_reply(reply)
+        phase = Phase(obj.phase)
+
+        async def execute():
+            reply = await asyncio.to_thread(
+                self.live_update_manager.execute,
+                phase=phase,
+                base_digest=obj.base_digest,
+                target_digest=obj.target_digest,
+                tx_id=obj.tx_id,
+                files=obj.files,
+                deadline_s=obj.deadline_s,
+                force_reload_weights=obj.force_reload_weights,
+            )
+            return format_live_update_reply(reply)
+
+        if self.live_update_admission is None:
+            return await execute()
+        return await self.live_update_admission.execute(phase, execute)
 
     async def get_internal_state(self: TokenizerManager) -> List[Dict[Any, Any]]:
         self.auto_create_handle_loop()

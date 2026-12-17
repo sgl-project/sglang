@@ -350,6 +350,12 @@ async def lifespan(fast_api_app: FastAPI):
         warmup_thread_kwargs = _multi_tokenizer_warmup_kwargs(server_args, worker_id)
         thread_label = f"MultiTokenizer-{worker_id}"
 
+    if (
+        getattr(_global_state.tokenizer_manager, "live_update_admission", None)
+        is not None
+    ):
+        _global_state.tokenizer_manager.auto_create_handle_loop()
+
     # Add prometheus middleware
     if get_observability().enable_metrics:
         metrics_renderer = add_prometheus_middleware(app)
@@ -3579,6 +3585,14 @@ def launch_server(
     reserved_socket = _reserve_http_socket(server_args)
     _limit_tokenizer_intra_op_threads()
     try:
+        if server_args.enable_live_update:
+            from sglang.srt.live_update.host import (
+                prepare_source_tree,
+                wire_http_server,
+            )
+
+            source_tree = prepare_source_tree()
+
         # Launch subprocesses
         (
             tokenizer_manager,
@@ -3629,6 +3643,24 @@ def launch_server(
                 else:
                     scheduler_init_result.block_until_scheduler_exits()
         else:
+            if server_args.enable_live_update:
+                launch_callback = wire_http_server(
+                    tree=source_tree.result(),
+                    app=app,
+                    server_args=server_args,
+                    tokenizer=tokenizer_manager,
+                    template=template_manager,
+                    ports=port_args,
+                    group=scheduler_init_result,
+                    watchdog=subprocess_watchdog,
+                    daemons=_weight_cache_daemon_procs,
+                    scheduler_target=run_scheduler_process_func,
+                    detokenizer_target=run_detokenizer_process_func,
+                    publish_info=lambda info: setattr(
+                        get_global_state(), "scheduler_info", info
+                    ),
+                    launch_callback=launch_callback,
+                )
             _setup_and_run_http_server(
                 server_args,
                 tokenizer_manager,

@@ -208,6 +208,7 @@ class SchedulerInitResult:
     # started (not a data parallel controller), and those hosting a Rust
     # listener.
     scheduler_procs: List[Any] = dataclasses.field(default_factory=list)
+    detokenizer_procs: list[Any] = dataclasses.field(default_factory=list)
     rust_listener_procs: List[Any] = dataclasses.field(default_factory=list)
 
 
@@ -1385,6 +1386,7 @@ class Engine(EngineScoreMixin, EngineBase):
             port_args=port_args,
             run_detokenizer_process_func=run_detokenizer_process_func,
         )
+        scheduler_init_result.detokenizer_procs = list(detoken_procs)
         for p in detoken_procs:
             scheduler_init_result.all_child_pids.append(p.pid)
 
