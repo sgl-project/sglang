@@ -63,6 +63,12 @@ class DFlashVerifyInput(SpecInput):
             self.num_tokens_per_req = int(self.draft_token_num)
         self.num_tokens_for_logprob_per_req = int(self.draft_token_num)
 
+    @property
+    def tree_topk(self) -> int:
+        """Branching factor passed to the tree-verify kernels; a DFLASH block
+        is a chain."""
+        return self.topk
+
     def prepare_for_verify(
         self,
         batch: ScheduleBatch,
