@@ -10,6 +10,15 @@ selects native pools and [`_init_scala_runtime`](../model_executor/model_runner.
 returns without installing hooks. Native admission and graph replay must not
 require a SCALA ledger, pinned SCALA buffers or JIT compilation of transfer ops.
 
+## Dependency notices
+
+SCALA uses existing dependencies without vendoring code. Retain the
+[repository license](../../../../LICENSE) and per-file SGLang, vLLM and
+NVIDIA notices. When redistributing builds, preserve the applicable notices
+for PyTorch, NumPy and msgspec (BSD-style), TVM FFI and DLPack (Apache-2.0),
+libnuma (LGPL-2.1), pytest (MIT), and any bundled components. CUDA and
+optional NIXL remain subject to their own terms.
+
 ## Follow one forward pass
 
 Paths below are relative to this directory unless marked as repo-root paths.
@@ -199,7 +208,7 @@ If the link is saturated, test residency instead. `--scala-resident-layers`
 takes zero-based global layer IDs at launch on Kimi Linear 48B-A3B and K3.
 KDA and MLA IDs can be mixed; leave at least one family streaming. Omit the
 flag for all-streamed operation (required for disaggregated serving). See
-`scala/RESIDENT_LAYERS.md` at the repo root.
+[resident layers](../../../../docs/docs/advanced_features/scala.mdx#resident-layers).
 
 There is no automatic placement. For an offline sweep at fixed workload
 and pool capacities, compare **transfer time saved per extra GB of HBM**:
@@ -248,7 +257,7 @@ CPU tests check the expected graph structure, not actual CUDA ordering.
 On GPU, `test_engine_cuda.py` exercises prefill followed by two decode
 replays; `test_qwen38_engine_cuda.py` stresses reuse across 128 queued
 replays. Neither proves model output parity. For a serving smoke test,
-start from [the launch example](../../../../scala/README.md#serving).
+start from [the launch example](../../../../docs/docs/advanced_features/scala.mdx#serving).
 
 For hot-path changes, compare against the prior SCALA revision on the same
 GPU and workload. Include a dense and a hybrid model when changing shared
