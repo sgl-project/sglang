@@ -540,6 +540,9 @@ class DecodeCudaGraphRunner(BaseCudaGraphRunner):
             max_bs=self.max_bs,
             max_num_token=self.max_num_token,
             hidden_size=self.model_runner.model_config.hidden_size,
+            # A DFlash draft uses the target's embeddings, so this buffer needs the
+            # target's hidden size, which is larger than a narrow draft's.
+            input_embeds_hidden_size=self._dflash_input_embeds_hidden_size(),
             next_token_logits_buffer=self.model_runner.graph_shared_output.get_logits_buffer(
                 self.model_runner.model_config.vocab_size, rows=logits_buffer_rows
             ),
@@ -666,6 +669,20 @@ class DecodeCudaGraphRunner(BaseCudaGraphRunner):
     def _private_input_slots(self) -> frozenset:
         """Input slots kept out of the process-wide shared buffer pool."""
         return frozenset()
+
+    def _dflash_input_embeds_hidden_size(self) -> Optional[int]:
+        """Input-embedding width of a DFlash draft; None keeps the model's hidden_size."""
+        if not (
+            self.model_runner.spec_algorithm.is_dflash_family()
+            and self.model_runner.is_draft_worker
+        ):
+            return None
+        from sglang.srt.models.dflash import DFlashDraftModel
+
+        model = self.model_runner.model
+        if isinstance(model, DFlashDraftModel):
+            return model.input_embeds_hidden_size
+        return None
 
     def _next_token_logits_buffer_capacity_rows(self, max_num_tokens: int) -> int:
         """Rows reserved for the largest shared logits output."""
