@@ -1427,15 +1427,13 @@ def get_xpu_arch() -> Optional[str]:
         return None
     try:
         from sgl_kernel import is_xe2_arch, is_xe3_arch
-    except RuntimeError:
-        # sgl_kernel's backend selection refuses an architecture it has no build for.
-        return None
 
-    if is_xe2_arch():
-        return "xe2"
-    if is_xe3_arch():
-        return "xe3p"
-    return None
+        if is_xe2_arch():
+            return "xe2"
+        return "xe3p" if is_xe3_arch() else None
+    except (ImportError, RuntimeError):
+        # sgl_kernel has no build for this architecture, or predates these probes.
+        return None
 
 
 def get_compiler_backend(mode=None) -> str:
