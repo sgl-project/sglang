@@ -2725,8 +2725,8 @@ class DFlashWorkerV2(BaseSpecWorker):
         """Whether a draft layer writes a window sub-pool, at write ids the
         attention backend bundles per batch rather than the request's token ids."""
         router = self.draft_model_runner.token_to_kv_pool.layer_router
-        for layer in self.draft_model.layers:
-            kv_layer = router.layer(layer.self_attn.attn.layer_id)
+        for layer_id in router.layer_ids():
+            kv_layer = router.layer(layer_id)
             if not kv_layer.plain and not kv_layer.owner:
                 return True
         return False
