@@ -20,7 +20,9 @@ ROW = gl.constexpr(_D + _DR)
 # Lazy rescale: a row's reference max only moves once the tile max outgrows it by 2^LAZY,
 # so P <= 2^LAZY and alpha is exactly 1 on almost every tile.
 LAZY = gl.constexpr(2.0)
-LOG2_P_SCALE = gl.constexpr(6.807354922057604)  # log2(448 / 2^LAZY): P lands in fp8 range
+LOG2_P_SCALE = gl.constexpr(
+    6.807354922057604
+)  # log2(448 / 2^LAZY): P lands in fp8 range
 LN2 = gl.constexpr(0.6931471805599453)
 _LOG2E = 1.4426950408889634
 
@@ -28,10 +30,37 @@ _LOG2E = 1.4426950408889634
 # dims, then keys 1..4, dims 32/64, dims 128/256, keys 16/8/32, with a 32 B pad after
 # each 1 KB block, so K reads (ds_read_b128) and V^T reads (ds_read_b64_tr_b8) spread
 # over the banks.
-_KV_BASES = [[0, 1], [0, 2], [0, 4], [0, 8], [0, 16], [1, 0], [2, 0], [4, 0], [0, 32],
-             [0, 64], [0, 128], [0, 256], [16, 0], [8, 0], [32, 0]]
-_ROPE_BASES = [[0, 1], [0, 2], [0, 4], [0, 8], [1, 0], [2, 0], [4, 0], [8, 0], [0, 16],
-               [0, 32], [16, 0], [32, 0]]
+_KV_BASES = [
+    [0, 1],
+    [0, 2],
+    [0, 4],
+    [0, 8],
+    [0, 16],
+    [1, 0],
+    [2, 0],
+    [4, 0],
+    [0, 32],
+    [0, 64],
+    [0, 128],
+    [0, 256],
+    [16, 0],
+    [8, 0],
+    [32, 0],
+]
+_ROPE_BASES = [
+    [0, 1],
+    [0, 2],
+    [0, 4],
+    [0, 8],
+    [1, 0],
+    [2, 0],
+    [4, 0],
+    [8, 0],
+    [0, 16],
+    [0, 32],
+    [16, 0],
+    [32, 0],
+]
 
 
 def _layouts():
@@ -42,12 +71,18 @@ def _layouts():
     return dict(
         K_SH=gl.PaddedSharedLayout([[1024, 32]], kv, [], [_BN, _D]),
         GATHER_L=gl.DistributedLinearLayout(
-            reg_bases=kv[:4] + block[:3], lane_bases=kv[4:10], warp_bases=block[3:],
-            block_bases=[], shape=[_BN, _D],
+            reg_bases=kv[:4] + block[:3],
+            lane_bases=kv[4:10],
+            warp_bases=block[3:],
+            block_bases=[],
+            shape=[_BN, _D],
         ),
         ROPE_SH=gl.PaddedSharedLayout([[1024, 16]], rb, [], [_BN, _DR]),
         GATHER_ROPE_L=gl.DistributedLinearLayout(
-            reg_bases=rb[:4], lane_bases=rb[4:10], warp_bases=rb[10:], block_bases=[],
+            reg_bases=rb[:4],
+            lane_bases=rb[4:10],
+            warp_bases=rb[10:],
+            block_bases=[],
             shape=[_BN, _DR],
         ),
         QK=gl.amd.AMDMFMALayout(4, [32, 32, 64], True, [2, 2]),
@@ -60,8 +95,14 @@ def _layouts():
 
 
 @gluon.jit
-def _gather(kv_dst, rope_dst, kv_ptr, ids_smem, GATHER_L: gl.constexpr,
-            GATHER_ROPE_L: gl.constexpr):
+def _gather(
+    kv_dst,
+    rope_dst,
+    kv_ptr,
+    ids_smem,
+    GATHER_L: gl.constexpr,
+    GATHER_ROPE_L: gl.constexpr,
+):
     """The tile whose key ids are ids_smem ([64] in LDS; -1 reads row 0) into kv_dst /
     rope_dst, as one commit group."""
     slot = ids_smem.load(gl.SliceLayout(1, GATHER_L))
@@ -71,7 +112,9 @@ def _gather(kv_dst, rope_dst, kv_ptr, ids_smem, GATHER_L: gl.constexpr,
     slot_r = ids_smem.load(gl.SliceLayout(1, GATHER_ROPE_L))
     rp_r = kv_ptr + gl.maximum(slot_r, 0).to(gl.int64) * ROW
     cols_r = gl.arange(0, DR, layout=gl.SliceLayout(0, GATHER_ROPE_L))
-    gl.amd.cdna4.async_copy.global_load_to_shared(rope_dst, rp_r[:, None] + D + cols_r[None, :])
+    gl.amd.cdna4.async_copy.global_load_to_shared(
+        rope_dst, rp_r[:, None] + D + cols_r[None, :]
+    )
     gl.amd.cdna4.async_copy.commit_group()
 
 
@@ -110,18 +153,46 @@ def _softmax(S, ids_smem, m_i, l2, qk_scale, QK: gl.constexpr):
 
 
 @gluon.jit
-def _step(j, kbuf, rbuf, ids, kv_ptr, p_cur, a_cur, p_nxt, a_nxt, q0, q1, q2, q3, qr,
-          m_i, l2, acc, qk_scale, TILES: gl.constexpr, STAGES: gl.constexpr,
-          GATHER_L: gl.constexpr, GATHER_ROPE_L: gl.constexpr, QK: gl.constexpr,
-          PV: gl.constexpr):
+def _step(
+    j,
+    kbuf,
+    rbuf,
+    ids,
+    kv_ptr,
+    p_cur,
+    a_cur,
+    p_nxt,
+    a_nxt,
+    q0,
+    q1,
+    q2,
+    q3,
+    qr,
+    m_i,
+    l2,
+    acc,
+    qk_scale,
+    TILES: gl.constexpr,
+    STAGES: gl.constexpr,
+    GATHER_L: gl.constexpr,
+    GATHER_ROPE_L: gl.constexpr,
+    QK: gl.constexpr,
+    PV: gl.constexpr,
+):
     """PV of tile j (P_j / alpha_j already in p_cur / a_cur) next to QK of tile j + 1, then
     tile j + 1's softmax into p_nxt / a_nxt. Needs j + 1 < TILES."""
     # tile j + 2 reuses the slot tile j - 1 left, whose last reads were before the
     # previous step's softmax barrier
     nxt = j + STAGES - 1
     if nxt < TILES:
-        _gather(kbuf.index(nxt % STAGES), rbuf.index(nxt % STAGES), kv_ptr, ids.index(nxt),
-                GATHER_L, GATHER_ROPE_L)
+        _gather(
+            kbuf.index(nxt % STAGES),
+            rbuf.index(nxt % STAGES),
+            kv_ptr,
+            ids.index(nxt),
+            GATHER_L,
+            GATHER_ROPE_L,
+        )
         gl.amd.cdna4.async_copy.wait_group(STAGES - 2)
     else:
         gl.amd.cdna4.async_copy.wait_group(0)
@@ -142,12 +213,29 @@ def _step(j, kbuf, rbuf, ids, kv_ptr, p_cur, a_cur, p_nxt, a_nxt, q0, q1, q2, q3
 
 @gluon.jit
 def _sparse_mla_prefill_kernel(
-    qn_ptr, qr_ptr, kv_ptr, idx_ptr, out_ptr, lse_ptr, qk_scale,
-    qn_s0, qn_s1, qr_s0, qr_s1,
-    TILES: gl.constexpr, STAGES: gl.constexpr, STORE_LSE: gl.constexpr,
-    K_SH: gl.constexpr, GATHER_L: gl.constexpr, ROPE_SH: gl.constexpr,
-    GATHER_ROPE_L: gl.constexpr, QK: gl.constexpr, PV: gl.constexpr, P_SH: gl.constexpr,
-    IDX_CP: gl.constexpr, VEC_SH: gl.constexpr,
+    qn_ptr,
+    qr_ptr,
+    kv_ptr,
+    idx_ptr,
+    out_ptr,
+    lse_ptr,
+    qk_scale,
+    qn_s0,
+    qn_s1,
+    qr_s0,
+    qr_s1,
+    TILES: gl.constexpr,
+    STAGES: gl.constexpr,
+    STORE_LSE: gl.constexpr,
+    K_SH: gl.constexpr,
+    GATHER_L: gl.constexpr,
+    ROPE_SH: gl.constexpr,
+    GATHER_ROPE_L: gl.constexpr,
+    QK: gl.constexpr,
+    PV: gl.constexpr,
+    P_SH: gl.constexpr,
+    IDX_CP: gl.constexpr,
+    VEC_SH: gl.constexpr,
 ):
     t = gl.program_id(0).to(gl.int64)
     fp8: gl.constexpr = gl.float8e4nv
@@ -156,7 +244,9 @@ def _sparse_mla_prefill_kernel(
     # vmcnt wait on an id load stalls behind the gathers in flight
     ids_flat = gl.allocate_shared_memory(gl.int32, [TILES * BN], VEC_SH)
     ii = gl.arange(0, TILES * BN, layout=IDX_CP)
-    gl.amd.cdna4.async_copy.global_load_to_shared(ids_flat, idx_ptr + t * (TILES * BN) + ii)
+    gl.amd.cdna4.async_copy.global_load_to_shared(
+        ids_flat, idx_ptr + t * (TILES * BN) + ii
+    )
     gl.amd.cdna4.async_copy.commit_group()
     ids = ids_flat._reinterpret(gl.int32, [TILES, BN], VEC_SH)
 
@@ -183,7 +273,9 @@ def _sparse_mla_prefill_kernel(
 
     gl.amd.cdna4.async_copy.wait_group(0)
     for s in gl.static_range(STAGES - 1):
-        _gather(kbuf.index(s), rbuf.index(s), kv_ptr, ids.index(s), GATHER_L, GATHER_ROPE_L)
+        _gather(
+            kbuf.index(s), rbuf.index(s), kv_ptr, ids.index(s), GATHER_L, GATHER_ROPE_L
+        )
     gl.amd.cdna4.async_copy.wait_group(STAGES - 2)
 
     # finite, so an all-masked tile (row max -inf) leaves alpha at 1, not NaN
@@ -196,14 +288,84 @@ def _sparse_mla_prefill_kernel(
     a0.store(alpha)
 
     for j in range(0, TILES - 2, 2):
-        m_i, l2, acc = _step(j, kbuf, rbuf, ids, kv_ptr, p0, a0, p1, a1, q0, q1, q2, q3, qr,
-                             m_i, l2, acc, qk_scale, TILES, STAGES, GATHER_L, GATHER_ROPE_L,
-                             QK, PV)
-        m_i, l2, acc = _step(j + 1, kbuf, rbuf, ids, kv_ptr, p1, a1, p0, a0, q0, q1, q2, q3,
-                             qr, m_i, l2, acc, qk_scale, TILES, STAGES, GATHER_L,
-                             GATHER_ROPE_L, QK, PV)
-    m_i, l2, acc = _step(TILES - 2, kbuf, rbuf, ids, kv_ptr, p0, a0, p1, a1, q0, q1, q2, q3, qr,
-                         m_i, l2, acc, qk_scale, TILES, STAGES, GATHER_L, GATHER_ROPE_L, QK, PV)
+        m_i, l2, acc = _step(
+            j,
+            kbuf,
+            rbuf,
+            ids,
+            kv_ptr,
+            p0,
+            a0,
+            p1,
+            a1,
+            q0,
+            q1,
+            q2,
+            q3,
+            qr,
+            m_i,
+            l2,
+            acc,
+            qk_scale,
+            TILES,
+            STAGES,
+            GATHER_L,
+            GATHER_ROPE_L,
+            QK,
+            PV,
+        )
+        m_i, l2, acc = _step(
+            j + 1,
+            kbuf,
+            rbuf,
+            ids,
+            kv_ptr,
+            p1,
+            a1,
+            p0,
+            a0,
+            q0,
+            q1,
+            q2,
+            q3,
+            qr,
+            m_i,
+            l2,
+            acc,
+            qk_scale,
+            TILES,
+            STAGES,
+            GATHER_L,
+            GATHER_ROPE_L,
+            QK,
+            PV,
+        )
+    m_i, l2, acc = _step(
+        TILES - 2,
+        kbuf,
+        rbuf,
+        ids,
+        kv_ptr,
+        p0,
+        a0,
+        p1,
+        a1,
+        q0,
+        q1,
+        q2,
+        q3,
+        qr,
+        m_i,
+        l2,
+        acc,
+        qk_scale,
+        TILES,
+        STAGES,
+        GATHER_L,
+        GATHER_ROPE_L,
+        QK,
+        PV,
+    )
     acc = acc * a1.load(gl.SliceLayout(1, PV))[:, None]
     pa = p1.load(gl.DotOperandLayout(0, PV, 16))
     v = kbuf.index((TILES - 1) % STAGES).load(gl.DotOperandLayout(1, PV, 16))
@@ -278,10 +440,23 @@ def gluon_sparse_mla_prefill(
     if seq == 0:
         return (out, lse) if return_lse else out
     _sparse_mla_prefill_kernel[(seq,)](
-        q_nope, q_rope, kv, idx, out, lse, float(sm_scale) * _LOG2E,
-        q_nope.stride(0), q_nope.stride(1), q_rope.stride(0), q_rope.stride(1),
-        TILES=topk // _BN, STAGES=_STAGES, STORE_LSE=return_lse, **_LAYOUTS,
-        num_warps=4, waves_per_eu=1,
+        q_nope,
+        q_rope,
+        kv,
+        idx,
+        out,
+        lse,
+        float(sm_scale) * _LOG2E,
+        q_nope.stride(0),
+        q_nope.stride(1),
+        q_rope.stride(0),
+        q_rope.stride(1),
+        TILES=topk // _BN,
+        STAGES=_STAGES,
+        STORE_LSE=return_lse,
+        **_LAYOUTS,
+        num_warps=4,
+        waves_per_eu=1,
         # iterative-ILP machine scheduling: interleaves the LDS reads into the MFMA chains
         schedule_hint="memory-bound-attention",
     )
