@@ -12,7 +12,7 @@ from typing import TYPE_CHECKING, Optional, Sequence
 import numpy as np
 import torch
 
-from sglang.srt.runtime_context import get_exec
+from sglang.srt.runtime_context import get_exec, get_spec
 from sglang.srt.sampling.watermarking.gumbel import adapter as gumbel_adapter
 from sglang.srt.sampling.watermarking.synthid import adapter as synthid_adapter
 
@@ -91,6 +91,17 @@ def watermark_request_enabled(sampling_params: SamplingParams) -> bool:
     features = get_exec().features
     return _ADAPTERS[features.watermark_algorithm].request_enabled(
         sampling_params, features=features
+    )
+
+
+def watermark_requires_exact_acceptance(algorithm) -> bool:
+    features = get_exec().features
+    if not features.enable_watermark:
+        return False
+    return algorithm.supports_watermark_block_verify() or (
+        algorithm.is_eagle()
+        and features.watermark_algorithm == "synthid"
+        and not get_spec().speculative_use_rejection_sampling
     )
 
 
