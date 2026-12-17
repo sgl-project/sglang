@@ -1,7 +1,9 @@
+use std::collections::{HashMap, HashSet};
+
 use crate::beam_format::{
-    CONTENT_CLOSES, CONTENT_OPEN, THINK_CLOSES, THINK_OPEN, TOOL_CLOSES, beam_assistant_tail,
-    closer_prefix_at_eof, find_earliest_literal, find_tool_opener, longest_literal_prefix_hold,
-    partial_tool_opener_len,
+    BeamGrammarStart, CONTENT_CLOSES, CONTENT_OPEN, THINK_CLOSES, THINK_OPEN, TOOL_CLOSES,
+    beam_assistant_tail, closer_prefix_at_eof, find_beam_tool_closer, find_earliest_literal,
+    find_tool_opener, longest_literal_prefix_hold, partial_tool_opener_len,
 };
 use crate::think::ReasoningOptions;
 
@@ -10,7 +12,8 @@ enum State {
     Outside,
     InThinking,
     InContent,
-    InToolCall,
+    InToolCall { tool_name: String },
+    Verbatim,
 }
 
 #[derive(Debug, Clone)]
@@ -20,21 +23,43 @@ pub(crate) struct BeamThinkDetector {
     prefix_tail: usize,
     stream_reasoning: bool,
     force_nonempty_content: bool,
+    constrained: bool,
+    json_keys: HashMap<String, HashSet<String>>,
+    grammar_start: Option<BeamGrammarStart>,
+    #[cfg(feature = "openai")]
+    answer_opened: bool,
     buffered_reasoning: String,
     open_reasoning: String,
 }
 
 impl BeamThinkDetector {
     pub(crate) fn new(options: &ReasoningOptions) -> Self {
+        let initial_state = if options.beam.grammar_start == Some(BeamGrammarStart::FromStart) {
+            State::Verbatim
+        } else {
+            State::Outside
+        };
         let mut detector = Self {
-            state: State::Outside,
+            state: initial_state,
             buf: String::new(),
             prefix_tail: 0,
             stream_reasoning: options.stream_reasoning,
             force_nonempty_content: options.force_nonempty_content,
+            constrained: options.beam.constrained,
+            json_keys: options.beam.json_keys.clone(),
+            grammar_start: options.beam.grammar_start,
+            #[cfg(feature = "openai")]
+            answer_opened: false,
             buffered_reasoning: String::new(),
             open_reasoning: String::new(),
         };
+        if options.beam.grammar_start != Some(BeamGrammarStart::FromStart) {
+            detector.prime_from_options(options);
+        }
+        detector
+    }
+
+    fn prime_from_options(&mut self, options: &ReasoningOptions) {
         let primed = match options.rendered_prefix.as_deref() {
             Some(prefix) => {
                 let tail = beam_assistant_tail(prefix);
@@ -47,12 +72,17 @@ impl BeamThinkDetector {
                 .map(|prev| format!("{CONTENT_OPEN}{prev}")),
         };
         if let Some(primed) = primed {
-            let _ = detector.push(&primed);
-            detector.prefix_tail = detector.buf.len();
-            detector.buffered_reasoning.clear();
-            detector.open_reasoning.clear();
+            let _ = self.push(&primed);
+            self.prefix_tail = self.buf.len();
+            self.buffered_reasoning.clear();
+            self.open_reasoning.clear();
         }
-        detector
+    }
+
+    #[cfg(feature = "openai")]
+    pub(crate) fn answer_opened(&self) -> bool {
+        (self.constrained || self.grammar_start == Some(BeamGrammarStart::AtAnswer))
+            && self.answer_opened
     }
 
     fn generated_slice(&self, start: usize, end: usize) -> &str {
@@ -87,11 +117,12 @@ impl BeamThinkDetector {
         let mut reasoning = String::new();
         let mut normal = String::new();
         loop {
-            let progressed = match self.state {
+            let progressed = match &self.state {
                 State::Outside => self.step_outside(&mut normal),
                 State::InThinking => self.step_thinking(&mut reasoning),
+                State::Verbatim => self.step_verbatim(&mut normal),
                 State::InContent => self.step_content(&mut normal),
-                State::InToolCall => self.step_tool_call(&mut normal),
+                State::InToolCall { .. } => self.step_tool_call(&mut normal),
             };
             if !progressed {
                 break;
@@ -100,7 +131,43 @@ impl BeamThinkDetector {
         (reasoning, normal)
     }
 
+    fn step_outside_after_reasoning(&mut self) -> bool {
+        if let Some(pos) = self.buf.find(THINK_OPEN) {
+            self.drain_buf(pos + THINK_OPEN.len());
+            self.state = State::InThinking;
+            return true;
+        }
+        let keep = longest_literal_prefix_hold(&self.buf, &[THINK_OPEN]);
+        let drop_len = self.buf.len() - keep;
+        if drop_len > 0 {
+            self.drain_buf(drop_len);
+        }
+        false
+    }
+
+    fn enter_outside_tool_call(
+        &mut self,
+        pos: usize,
+        name: String,
+        end: usize,
+        normal: &mut String,
+    ) -> bool {
+        if end == self.buf.len() {
+            if pos > 0 {
+                self.drain_buf(pos);
+            }
+            return false;
+        }
+        normal.push_str(self.generated_slice(pos, end));
+        self.drain_buf(end);
+        self.state = State::InToolCall { tool_name: name };
+        true
+    }
+
     fn step_outside(&mut self, normal: &mut String) -> bool {
+        if self.grammar_start == Some(BeamGrammarStart::AfterReasoning) {
+            return self.step_outside_after_reasoning();
+        }
         let tool_match = find_tool_opener(&self.buf);
         let earliest = [
             self.buf.find(THINK_OPEN).map(|p| (p, 0u8)),
@@ -118,21 +185,21 @@ impl BeamThinkDetector {
             }
             Some((pos, 1)) => {
                 self.drain_buf(pos + CONTENT_OPEN.len());
-                self.state = State::InContent;
+                #[cfg(feature = "openai")]
+                {
+                    self.answer_opened = true;
+                }
+                self.state = if self.grammar_start == Some(BeamGrammarStart::AtAnswer) {
+                    State::Verbatim
+                } else {
+                    State::InContent
+                };
                 true
             }
             Some((pos, 2)) => {
-                let (_, _, end) = tool_match.expect("matched tool opener");
-                if end == self.buf.len() {
-                    if pos > 0 {
-                        self.drain_buf(pos);
-                    }
-                    return false;
-                }
-                normal.push_str(self.generated_slice(pos, end));
-                self.drain_buf(end);
-                self.state = State::InToolCall;
-                true
+                let (_, name, end) = tool_match.expect("matched tool opener");
+                let name = name.to_owned();
+                self.enter_outside_tool_call(pos, name, end, normal)
             }
             _ => {
                 let keep = longest_literal_prefix_hold(&self.buf, &[THINK_OPEN, CONTENT_OPEN])
@@ -157,7 +224,11 @@ impl BeamThinkDetector {
                 self.open_reasoning.clear();
             }
             self.drain_buf(pos + len);
-            self.state = State::Outside;
+            self.state = if self.grammar_start == Some(BeamGrammarStart::AfterReasoning) {
+                State::Verbatim
+            } else {
+                State::Outside
+            };
             return true;
         }
         let keep = longest_literal_prefix_hold(&self.buf, THINK_CLOSES);
@@ -165,6 +236,15 @@ impl BeamThinkDetector {
         if emit_len > 0 {
             let chunk = self.generated_slice(0, emit_len).to_owned();
             self.emit_thinking(&chunk, reasoning);
+            self.drain_buf(emit_len);
+        }
+        false
+    }
+
+    fn step_verbatim(&mut self, normal: &mut String) -> bool {
+        let emit_len = self.buf.len();
+        if emit_len > 0 {
+            normal.push_str(self.generated_slice(0, emit_len));
             self.drain_buf(emit_len);
         }
         false
@@ -187,6 +267,19 @@ impl BeamThinkDetector {
     }
 
     fn step_tool_call(&mut self, normal: &mut String) -> bool {
+        if self.constrained {
+            let State::InToolCall { tool_name } = &self.state else {
+                return false;
+            };
+            let json_keys = self.json_keys.get(tool_name);
+            if let Some((pos, len)) = find_beam_tool_closer(&self.buf, true, json_keys) {
+                normal.push_str(self.generated_slice(0, pos + len));
+                self.drain_buf(pos + len);
+                self.state = State::Outside;
+                return true;
+            }
+            return false;
+        }
         if let Some((pos, len)) = find_earliest_literal(&self.buf, TOOL_CLOSES) {
             normal.push_str(self.generated_slice(0, pos + len));
             self.drain_buf(pos + len);
@@ -229,7 +322,7 @@ impl BeamThinkDetector {
                     reasoning.clear();
                 }
             }
-            State::InContent | State::InToolCall => {
+            State::InContent | State::InToolCall { .. } | State::Verbatim => {
                 let start = prefix_tail.min(tail.len());
                 normal.push_str(&tail[start..]);
             }
