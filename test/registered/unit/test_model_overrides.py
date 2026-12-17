@@ -1812,14 +1812,20 @@ class TestGoldenModelOverrides(_IsolatedPublish):
 
     def test_exaone4_backend_rules_follow_the_sliding_layers(self):
         """Sliding-window layers restrict the EXAONE 4.0 attention backend. A
-        checkpoint without them accepts any backend, and its default backend
-        is the same as for a checkpoint with them."""
+        checkpoint without them accepts any backend and keeps its default
+        backend. A pattern overridden to None resolves as it does without the
+        EXAONE override."""
         full_only = {
             "sliding_window": None,
-            "sliding_window_pattern": None,
+            "sliding_window_pattern": 0,
             "layer_types": ["full_attention", "full_attention"],
         }
-        mixed = dict(full_only, layer_types=["sliding_attention", "full_attention"])
+        mixed = {
+            "sliding_window": 4096,
+            "sliding_window_pattern": 4,
+            "layer_types": ["sliding_attention", "full_attention"],
+        }
+        no_pattern = '{"sliding_window_pattern": null}'
         for device_sm, default_backend in (
             (80, "fa3"),
             (90, "fa3"),
@@ -1859,6 +1865,29 @@ class TestGoldenModelOverrides(_IsolatedPublish):
                             config_extra=mixed,
                             attention_backend="flashinfer",
                         )
+                for deterministic in (False, True):
+                    with self.subTest(
+                        device_sm=device_sm,
+                        pattern=None,
+                        deterministic=deterministic,
+                    ):
+                        resolved = [
+                            self._resolved(
+                                self._construct(
+                                    arch,
+                                    model_type,
+                                    config_extra=config,
+                                    json_model_override_args=no_pattern,
+                                    enable_deterministic_inference=deterministic,
+                                ),
+                                "attention_backend",
+                            )
+                            for arch, model_type, config in (
+                                ("Exaone4ForCausalLM", "exaone4", full_only),
+                                ("LlamaForCausalLM", "llama", None),
+                            )
+                        ]
+                        self.assertEqual(resolved[0], resolved[1])
 
 
 class TestDeclarationValidation(CustomTestCase):
