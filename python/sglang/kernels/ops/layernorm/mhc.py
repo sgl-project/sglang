@@ -1593,6 +1593,177 @@ def mhc_fused_post_pre_fma_tilelang(
             T.pdl_trigger()
 
 
+_MHC_FUSED_FMA_TOKEN_THRESHOLD = 32
+_MHC_LARGE_M_SPLIT_H = 16
+_MHC_LARGE_M_BLOCK_M = 32
+_MHC_LARGE_M_BLOCK_H = 32
+
+
+def can_use_large_m_fused_triton(
+    num_tokens: int,
+    hc_mult: int,
+    hidden_size: int,
+    device: torch.device,
+) -> bool:
+    """Return True when the large-M single-pass Triton post+pre kernel applies."""
+    return (
+        envs.SGLANG_OPT_MHC_LARGE_M_FUSED.get()
+        and not _is_hip
+        and not is_npu()
+        and device.type == "cuda"
+        and not is_batch_invariant_mode_enabled()
+        and num_tokens > _MHC_FUSED_FMA_TOKEN_THRESHOLD
+        and hc_mult == 4
+        and hidden_size > 0
+        and hidden_size % (_MHC_LARGE_M_SPLIT_H * _MHC_LARGE_M_BLOCK_H) == 0
+    )
+
+
+@triton.jit
+def _mhc_post_pre_large_m_triton(
+    x_ptr,
+    res_ptr,
+    h_post_ptr,
+    h_res_ptr,
+    fn_ptr,
+    cur_res_ptr,
+    mix_part_ptr,
+    sqr_part_ptr,
+    M,
+    H: tl.constexpr,
+    SPLIT_H: tl.constexpr,
+    BLOCK_M: tl.constexpr,
+    BLOCK_H: tl.constexpr,
+    MIX_COLS: tl.constexpr,
+    MIX_PAD: tl.constexpr,
+):
+    """Fuse mhc_post residual update with mhc_pre projection and sqrsum partials.
+
+    Each program processes a (BLOCK_M, H // SPLIT_H) tile across all 4 streams
+    in one pass over the residual tensor, writing the BF16 post-mapped residual
+    while accumulating compensated BF16x2 tensor-core projection partials and
+    FP32 square-sum partials directly in the (SPLIT_H, M, MIX_COLS) / (SPLIT_H, M)
+    layout expected by mhc_pre_big_fuse*.
+    """
+    pid_m = tl.program_id(0)
+    pid_s = tl.program_id(1)
+    rm = pid_m * BLOCK_M + tl.arange(0, BLOCK_M)
+    mask_m = rm < M
+    rm_i64 = rm.to(tl.int64)
+    rn = tl.arange(0, MIX_PAD)
+    mask_n = rn < MIX_COLS
+
+    p0 = tl.load(h_post_ptr + rm_i64 * 4 + 0, mask=mask_m, other=0.0)[:, None]
+    p1 = tl.load(h_post_ptr + rm_i64 * 4 + 1, mask=mask_m, other=0.0)[:, None]
+    p2 = tl.load(h_post_ptr + rm_i64 * 4 + 2, mask=mask_m, other=0.0)[:, None]
+    p3 = tl.load(h_post_ptr + rm_i64 * 4 + 3, mask=mask_m, other=0.0)[:, None]
+
+    c00 = tl.load(h_res_ptr + rm_i64 * 16 + 0, mask=mask_m, other=0.0)[:, None]
+    c01 = tl.load(h_res_ptr + rm_i64 * 16 + 1, mask=mask_m, other=0.0)[:, None]
+    c02 = tl.load(h_res_ptr + rm_i64 * 16 + 2, mask=mask_m, other=0.0)[:, None]
+    c03 = tl.load(h_res_ptr + rm_i64 * 16 + 3, mask=mask_m, other=0.0)[:, None]
+    c10 = tl.load(h_res_ptr + rm_i64 * 16 + 4, mask=mask_m, other=0.0)[:, None]
+    c11 = tl.load(h_res_ptr + rm_i64 * 16 + 5, mask=mask_m, other=0.0)[:, None]
+    c12 = tl.load(h_res_ptr + rm_i64 * 16 + 6, mask=mask_m, other=0.0)[:, None]
+    c13 = tl.load(h_res_ptr + rm_i64 * 16 + 7, mask=mask_m, other=0.0)[:, None]
+    c20 = tl.load(h_res_ptr + rm_i64 * 16 + 8, mask=mask_m, other=0.0)[:, None]
+    c21 = tl.load(h_res_ptr + rm_i64 * 16 + 9, mask=mask_m, other=0.0)[:, None]
+    c22 = tl.load(h_res_ptr + rm_i64 * 16 + 10, mask=mask_m, other=0.0)[:, None]
+    c23 = tl.load(h_res_ptr + rm_i64 * 16 + 11, mask=mask_m, other=0.0)[:, None]
+    c30 = tl.load(h_res_ptr + rm_i64 * 16 + 12, mask=mask_m, other=0.0)[:, None]
+    c31 = tl.load(h_res_ptr + rm_i64 * 16 + 13, mask=mask_m, other=0.0)[:, None]
+    c32 = tl.load(h_res_ptr + rm_i64 * 16 + 14, mask=mask_m, other=0.0)[:, None]
+    c33 = tl.load(h_res_ptr + rm_i64 * 16 + 15, mask=mask_m, other=0.0)[:, None]
+
+    mix_hi = tl.zeros((BLOCK_M, MIX_PAD), dtype=tl.float32)
+    mix_lo = tl.zeros((BLOCK_M, MIX_PAD), dtype=tl.float32)
+    sqr_acc = tl.zeros((BLOCK_M,), dtype=tl.float32)
+
+    H_PER_SPLIT: tl.constexpr = H // SPLIT_H
+    N_STEPS: tl.constexpr = H_PER_SPLIT // BLOCK_H
+    K_TOTAL: tl.constexpr = 4 * H
+    h_start = pid_s * H_PER_SPLIT
+    rh = tl.arange(0, BLOCK_H)
+
+    for step in range(N_STEPS):
+        h_off = h_start + step * BLOCK_H + rh
+        x_val = tl.load(
+            x_ptr + rm_i64[:, None] * H + h_off[None, :],
+            mask=mask_m[:, None],
+            other=0.0,
+        ).to(tl.float32)
+        base_r = res_ptr + rm_i64[:, None] * K_TOTAL + h_off[None, :]
+        r0 = tl.load(base_r + 0 * H, mask=mask_m[:, None], other=0.0).to(tl.float32)
+        r1 = tl.load(base_r + 1 * H, mask=mask_m[:, None], other=0.0).to(tl.float32)
+        r2 = tl.load(base_r + 2 * H, mask=mask_m[:, None], other=0.0).to(tl.float32)
+        r3 = tl.load(base_r + 3 * H, mask=mask_m[:, None], other=0.0).to(tl.float32)
+        base_o = cur_res_ptr + rm_i64[:, None] * K_TOTAL + h_off[None, :]
+
+        y = (p0 * x_val + c00 * r0 + c10 * r1 + c20 * r2 + c30 * r3).to(tl.bfloat16)
+        tl.store(base_o + 0 * H, y, mask=mask_m[:, None])
+        yf = y.to(tl.float32)
+        sqr_acc += tl.sum(yf * yf, axis=1)
+        w_f32 = tl.load(
+            fn_ptr + rn[None, :] * K_TOTAL + (0 * H + h_off)[:, None],
+            mask=mask_n[None, :],
+            other=0.0,
+        )
+        w_hi = w_f32.to(tl.bfloat16)
+        w_lo = (w_f32 - w_hi.to(tl.float32)).to(tl.bfloat16)
+        mix_hi = tl.dot(y, w_hi, acc=mix_hi)
+        mix_lo = tl.dot(y, w_lo, acc=mix_lo)
+
+        y = (p1 * x_val + c01 * r0 + c11 * r1 + c21 * r2 + c31 * r3).to(tl.bfloat16)
+        tl.store(base_o + 1 * H, y, mask=mask_m[:, None])
+        yf = y.to(tl.float32)
+        sqr_acc += tl.sum(yf * yf, axis=1)
+        w_f32 = tl.load(
+            fn_ptr + rn[None, :] * K_TOTAL + (1 * H + h_off)[:, None],
+            mask=mask_n[None, :],
+            other=0.0,
+        )
+        w_hi = w_f32.to(tl.bfloat16)
+        w_lo = (w_f32 - w_hi.to(tl.float32)).to(tl.bfloat16)
+        mix_hi = tl.dot(y, w_hi, acc=mix_hi)
+        mix_lo = tl.dot(y, w_lo, acc=mix_lo)
+
+        y = (p2 * x_val + c02 * r0 + c12 * r1 + c22 * r2 + c32 * r3).to(tl.bfloat16)
+        tl.store(base_o + 2 * H, y, mask=mask_m[:, None])
+        yf = y.to(tl.float32)
+        sqr_acc += tl.sum(yf * yf, axis=1)
+        w_f32 = tl.load(
+            fn_ptr + rn[None, :] * K_TOTAL + (2 * H + h_off)[:, None],
+            mask=mask_n[None, :],
+            other=0.0,
+        )
+        w_hi = w_f32.to(tl.bfloat16)
+        w_lo = (w_f32 - w_hi.to(tl.float32)).to(tl.bfloat16)
+        mix_hi = tl.dot(y, w_hi, acc=mix_hi)
+        mix_lo = tl.dot(y, w_lo, acc=mix_lo)
+
+        y = (p3 * x_val + c03 * r0 + c13 * r1 + c23 * r2 + c33 * r3).to(tl.bfloat16)
+        tl.store(base_o + 3 * H, y, mask=mask_m[:, None])
+        yf = y.to(tl.float32)
+        sqr_acc += tl.sum(yf * yf, axis=1)
+        w_f32 = tl.load(
+            fn_ptr + rn[None, :] * K_TOTAL + (3 * H + h_off)[:, None],
+            mask=mask_n[None, :],
+            other=0.0,
+        )
+        w_hi = w_f32.to(tl.bfloat16)
+        w_lo = (w_f32 - w_hi.to(tl.float32)).to(tl.bfloat16)
+        mix_hi = tl.dot(y, w_hi, acc=mix_hi)
+        mix_lo = tl.dot(y, w_lo, acc=mix_lo)
+
+    pid_s_m = pid_s.to(tl.int64) * M
+    tl.store(sqr_part_ptr + pid_s_m + rm_i64, sqr_acc, mask=mask_m)
+    tl.store(
+        mix_part_ptr + (pid_s_m + rm_i64)[:, None] * MIX_COLS + rn[None, :],
+        mix_hi + mix_lo,
+        mask=mask_m[:, None] & mask_n[None, :],
+    )
+
+
 def mhc_fused_post_pre(
     x: torch.Tensor,
     residual: torch.Tensor,
@@ -1675,11 +1846,17 @@ def mhc_fused_post_pre(
     x_flat = x.view(num_tokens, hidden_size)
 
     # The scalar-FMA kernel wins only for small batches where launch
-    # overhead dominates; beyond the threshold DeepGEMM's tensor-core path wins.
-    fma_token_threshold = 32
+    # overhead dominates; beyond the threshold either the opt-in fused Triton
+    # kernel or DeepGEMM's tensor-core path runs.
+    fma_token_threshold = _MHC_FUSED_FMA_TOKEN_THRESHOLD
+    use_large_m_triton = can_use_large_m_fused_triton(
+        num_tokens, hc_mult, hidden_size, residual.device
+    )
     if num_tokens <= fma_token_threshold:
         tile_n = 2 if num_tokens < 8 else 3
         n_splits = 8 if (num_tokens < 8 and hidden_size <= 4096) else 4
+    elif use_large_m_triton:
+        n_splits = _MHC_LARGE_M_SPLIT_H
     else:
         n_splits = _compute_num_split_for_mhc_pre(num_tokens, hc_hidden_size)
 
@@ -1715,6 +1892,30 @@ def mhc_fused_post_pre(
             hc_mult3,
             tile_mix_outputs=tile_n,
             split_k=n_splits,
+        )
+    elif use_large_m_triton:
+        # Large-batch fused path: one Triton launch writes residual_cur while
+        # producing split-H projection and sqrsum partials directly for big_fuse.
+        _mhc_post_pre_large_m_triton[
+            (triton.cdiv(num_tokens, _MHC_LARGE_M_BLOCK_M), n_splits)
+        ](
+            x_flat.contiguous(),
+            residual_flat.contiguous(),
+            post_layer_mix.reshape(num_tokens, hc_mult).contiguous(),
+            comb_res_mix.reshape(num_tokens, hc_mult2).contiguous(),
+            fn.contiguous(),
+            residual_cur,
+            gemm_out_mul,
+            gemm_out_sqrsum,
+            num_tokens,
+            H=hidden_size,
+            SPLIT_H=n_splits,
+            BLOCK_M=_MHC_LARGE_M_BLOCK_M,
+            BLOCK_H=_MHC_LARGE_M_BLOCK_H,
+            MIX_COLS=hc_mult3,
+            MIX_PAD=triton.next_power_of_2(hc_mult3),
+            num_warps=4,
+            num_stages=2,
         )
     else:
         # Large-batch path: keep the existing high-throughput TileLang hc_post +

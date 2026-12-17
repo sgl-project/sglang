@@ -142,6 +142,98 @@ def test_mhc_fused_post_pre_matches_unfused(
     torch.testing.assert_close(layer_out, layer_ref, atol=layer_atol, rtol=layer_rtol)
 
 
+@pytest.mark.parametrize("hidden_size", [4096, 5120, 7168])
+@pytest.mark.parametrize("num_tokens", [33, 64, 1024])
+@pytest.mark.parametrize("use_norm", [False, True])
+def test_mhc_fused_post_pre_large_m_triton_matches_unfused(
+    monkeypatch, hidden_size, num_tokens, use_norm, stated_tp_group
+):
+    from sglang.srt.environ import envs
+
+    if not torch.cuda.is_available() or torch.version.cuda is None:
+        pytest.skip("CUDA is required for large-M fused Triton mHC kernel")
+
+    monkeypatch.setattr(mhc, "is_dsa_prefill_cp_interleave", lambda: False)
+    monkeypatch.setattr(mhc, "use_symmetric_memory", lambda *a, **kw: nullcontext())
+    monkeypatch.setattr(mhc, "is_allocation_symmetric", lambda: False)
+    torch.manual_seed(0)
+    device = torch.device("cuda")
+    hc_mult = 4
+    hc_mult3 = hc_mult * 2 + hc_mult * hc_mult
+    hc_hidden_size = hc_mult * hidden_size
+
+    x = torch.randn(num_tokens, hidden_size, device=device, dtype=torch.bfloat16) * 0.1
+    residual = (
+        torch.randn(
+            num_tokens, hc_mult, hidden_size, device=device, dtype=torch.bfloat16
+        )
+        * 0.1
+    )
+    post_prev = torch.rand(num_tokens, hc_mult, 1, device=device, dtype=torch.float32)
+    comb_prev = (
+        torch.rand(num_tokens, hc_mult, hc_mult, device=device, dtype=torch.float32)
+        * 0.25
+    )
+    fn = (
+        torch.randn(hc_mult3, hc_hidden_size, device=device, dtype=torch.float32) * 0.01
+    )
+    hc_scale = torch.tensor([0.5, 0.25, 0.25], device=device, dtype=torch.float32)
+    hc_base = torch.zeros(hc_mult3, device=device, dtype=torch.float32)
+    norm_weight = (
+        torch.ones(hidden_size, device=device, dtype=torch.bfloat16)
+        if use_norm
+        else None
+    )
+    norm_eps = 1e-6 if use_norm else None
+
+    rms_eps = 1e-6
+    hc_eps = 1e-6
+    sinkhorn_repeat = 20
+
+    residual_ref = mhc_post(x, residual, post_prev, comb_prev)
+    post_ref, comb_ref, layer_ref = mhc_pre(
+        residual_ref,
+        fn,
+        hc_scale,
+        hc_base,
+        rms_eps,
+        hc_eps,
+        hc_eps,
+        2.0,
+        sinkhorn_repeat,
+        norm_weight=norm_weight,
+        norm_eps=norm_eps,
+    )
+    with envs.SGLANG_OPT_MHC_LARGE_M_FUSED.override(True):
+        assert mhc.can_use_large_m_fused_triton(
+            num_tokens, hc_mult, hidden_size, device
+        )
+        residual_out, post_out, comb_out, layer_out = mhc_fused_post_pre(
+            x,
+            residual,
+            post_prev,
+            comb_prev,
+            fn,
+            hc_scale,
+            hc_base,
+            rms_eps,
+            hc_eps,
+            hc_eps,
+            2.0,
+            sinkhorn_repeat,
+            norm_weight=norm_weight,
+            norm_eps=norm_eps,
+        )
+
+    torch.cuda.synchronize()
+    torch.testing.assert_close(residual_out, residual_ref, atol=0, rtol=0)
+    torch.testing.assert_close(post_out, post_ref, atol=1e-3, rtol=1e-3)
+    torch.testing.assert_close(comb_out, comb_ref, atol=1e-3, rtol=1e-3)
+    layer_atol = 2e-2 if use_norm else 2e-3
+    layer_rtol = 2e-2 if use_norm else 2e-3
+    torch.testing.assert_close(layer_out, layer_ref, atol=layer_atol, rtol=layer_rtol)
+
+
 def _check_glm_boundary(x, residual, post, comb, fn, scale, base, *, use_norm):
     from sglang.srt.environ import envs
     from sglang.srt.layers.layer_boundary import MHCState

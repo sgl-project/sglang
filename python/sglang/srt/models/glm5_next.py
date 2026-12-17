@@ -17,7 +17,10 @@ from sglang.kernels.ops.gemm.fp8_kernel import (
     get_w8a8_channelwise_fp8_config,
     triton_scaled_mm,
 )
-from sglang.kernels.ops.layernorm.mhc import hc_contract
+from sglang.kernels.ops.layernorm.mhc import (
+    can_use_large_m_fused_triton,
+    hc_contract,
+)
 from sglang.kernels.ops.layernorm.mhc import hc_post as _hc_post_fn
 from sglang.kernels.ops.layernorm.mhc import hc_pre as _hc_pre_fn
 from sglang.kernels.ops.quantization.fp8_kernel import sglang_per_token_quant_fp8
@@ -1250,14 +1253,17 @@ class Glm5NextDecoderLayer(nn.Module):
         # still launches separately, so this is two launches instead of three.
         assert self.config.mhc, "hc_ffn_post_pre is only valid when config.mhc=True"
         num_tokens, hidden_size = hidden_states.shape
-        # The fused boundary is used only up to a token count, so in batch-invariant
-        # mode a token's kernels would follow its batch size.
-        if (
+        hc_mult = self.config.hc_mult
+        # The fused boundary is used only up to a token count (unless the opt-in
+        # large-M fused Triton kernel applies), so in batch-invariant mode a
+        # token's kernels would follow its batch size.
+        if is_batch_invariant_mode_enabled() or (
             num_tokens > _MHC_FUSED_BOUNDARY_MAX_TOKENS
-            or is_batch_invariant_mode_enabled()
+            and not can_use_large_m_fused_triton(
+                num_tokens, hc_mult, hidden_size, hidden_states.device
+            )
         ):
             return None
-        hc_mult = self.config.hc_mult
         fused = apply_mhc_post_pre_boundary(
             layer_input=hidden_states,
             residual=residual.view(num_tokens, hc_mult, hidden_size),
