@@ -64,11 +64,27 @@ class RecordingTokenizer:
             self.texts.append(text)
         return self.tokenizer.apply_chat_template(*args, **kwargs)
 
+    @property
+    def chat_template(self):
+        return self.tokenizer.chat_template
+
+    @chat_template.setter
+    def chat_template(self, value):
+        self.tokenizer.chat_template = value
+
     def __getattr__(self, name):
         return getattr(self.tokenizer, name)
 
 
-def serving_chat(model, path, config, tokenizer, server_args, is_multimodal):
+def serving_chat(
+    model,
+    path,
+    config,
+    tokenizer,
+    server_args,
+    is_multimodal,
+    chat_template_name=None,
+):
     """`OpenAIServingChat` as the server builds it for this checkpoint, without a
     reasoning parser."""
     tokenizer_manager = SimpleNamespace(
@@ -85,7 +101,8 @@ def serving_chat(model, path, config, tokenizer, server_args, is_multimodal):
             ),
             # `_validate_request` bounds `top_logprobs` by it.
             vocab_size=config.get("vocab_size")
-            or config.get("text_config", {}).get("vocab_size"),
+            or config.get("text_config", {}).get("vocab_size")
+            or tokenizer.vocab_size,
             get_default_sampling_params=lambda: {},
         ),
         config_value=lambda name: getattr(server_args, name),
@@ -93,7 +110,7 @@ def serving_chat(model, path, config, tokenizer, server_args, is_multimodal):
         create_abort_task=lambda obj: None,
     )
     template_manager = TemplateManager()
-    template_manager.load_chat_template(tokenizer_manager, None, model)
+    template_manager.load_chat_template(tokenizer_manager, chat_template_name, model)
     return OpenAIServingChat(tokenizer_manager, template_manager)
 
 
@@ -104,11 +121,16 @@ def media_urls(items):
 
 def generate(fixture_path):
     fixture = json.loads(fixture_path.read_text())
-    path = snapshot_download(
-        fixture["model"],
-        revision=fixture["revision"],
-        local_files_only=True,
-        allow_patterns=["*.json", "*.jinja", "*.py", "*.model", "*.tiktoken"],
+    source = fixture.get("tokenizer_fixture")
+    path = (
+        str(FIXTURES.parent / source)
+        if source
+        else snapshot_download(
+            fixture["model"],
+            revision=fixture["revision"],
+            local_files_only=True,
+            allow_patterns=["*.json", "*.jinja", "*.py", "*.model", "*.tiktoken"],
+        )
     )
     config = json.loads(Path(path, "config.json").read_text())
     # The server args `_validate_request` reads.
@@ -128,6 +150,7 @@ def generate(fixture_path):
         tok,
         server_args,
         fixture.get("multimodal", False),
+        chat_template_name=fixture.get("chat_template_name"),
     )
     # What the processor reads from config.json.
     fixture["config"] = {
@@ -167,25 +190,14 @@ def generate(fixture_path):
             server.template_manager._jinja_template_content_format = (
                 detect_jinja_template_content_format(template)
             )
-        server.default_chat_template_kwargs = case.get("default_chat_template_kwargs")
+        server.default_chat_template_kwargs = (
+            case.get("default_chat_template_kwargs") or {}
+        )
         server.tokenizer_manager.model_config.is_multimodal = fixture.get(
             "multimodal", False
         ) or case.get("with_images", False)
         try:
-            request = ChatCompletionRequest(**copy.deepcopy(case["request"]))
-            # Validation also rewrites tool schemas the prompt shows.
-            invalid = server._validate_request(request)
-            if invalid:
-                raise ValueError(invalid)
-            # _convert_to_internal_request: kwargs effort replaces the request effort.
-            if request.chat_template_kwargs:
-                effort = request.chat_template_kwargs.pop("reasoning_effort", None)
-                if effort is not None:
-                    request.reasoning_effort = effort
-            result = server._process_messages(
-                request,
-                is_multimodal=server.tokenizer_manager.model_config.is_multimodal,
-            )
+            result = generate_chat_result(server, case["request"])
             ids = result.prompt_ids
         except AttributeError:
             raise  # The stand-in tokenizer manager lacks what this path reads; extend it.
@@ -199,6 +211,7 @@ def generate(fixture_path):
                 if server._encoding_adapter is not None
                 else "".join(tok.texts)
             ),
+            **({"token_ids": list(ids)} if source else {}),
             token_count=len(ids),
             token_sha256=hashlib.sha256(
                 b"".join(i.to_bytes(4, "little") for i in ids)
@@ -214,6 +227,8 @@ def generate(fixture_path):
     keys = (
         "model",
         "revision",
+        "tokenizer_fixture",
+        "chat_template_name",
         "tool_call_parser",
         "multimodal",
         "config",
@@ -232,6 +247,31 @@ def generate(fixture_path):
         + "\n]}\n"
     )
     print(f"{fixture_path.name}: {len(fixture['cases'])} cases")
+
+
+def generate_chat_result(server, body):
+    request = ChatCompletionRequest(**copy.deepcopy(body))
+    invalid = server._validate_request(request)
+    if invalid:
+        raise ValueError(invalid)
+    process_messages = server._process_messages
+
+    class PromptReady(Exception):
+        pass
+
+    def capture_prompt(*args, **kwargs):
+        raise PromptReady(process_messages(*args, **kwargs))
+
+    # Run the real chat conversion, including model-specific effort rules.
+    # Stop before sampling or generation, after the prompt is fully prepared.
+    server._process_messages = capture_prompt
+    try:
+        server._convert_to_internal_request(request)
+    except PromptReady as result:
+        return result.args[0]
+    finally:
+        server._process_messages = process_messages
+    raise RuntimeError("Chat conversion did not process messages")
 
 
 if __name__ == "__main__":
