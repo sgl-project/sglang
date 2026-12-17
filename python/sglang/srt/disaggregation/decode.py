@@ -1491,8 +1491,6 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
     def _init_receiver(self, decode_req: DecodeRequest, prefill_dp_rank: int) -> None:
         decode_req.awaiting_prefill_dp_rank = False
         decode_req.kv_receiver.init(prefill_dp_rank)
-        # Remember the bound rank: a rebootstrap must rebind to it and route its
-        # recompute there, whatever the prefill load balancer would pick.
         decode_req.req.disagg_prefill_dp_rank = prefill_dp_rank
         if (
             get_disagg().disaggregation_decode_allocation_policy == "prefill_complete"
