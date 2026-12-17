@@ -7,7 +7,9 @@ register_cpu_ci(est_time=12, suite="base-a-test-cpu")
 import json
 import os
 import re
+import sys
 import tempfile
+import types
 import unittest
 from pathlib import Path
 from types import SimpleNamespace
@@ -16,6 +18,7 @@ from unittest.mock import patch
 import torch
 from transformers import PretrainedConfig
 
+from sglang.srt.arg_groups import attention_hook
 from sglang.srt.arg_groups import model_override_base as base_module
 from sglang.srt.arg_groups.model_overrides import gemma4 as gemma4_module
 from sglang.srt.arg_groups.overrides import _attention_backend_default
@@ -25,6 +28,7 @@ from sglang.srt.model_executor.cuda_graph_config import (
     PhaseConfig,
 )
 from sglang.srt.runtime_context import override_platform
+from sglang.srt.utils import device as device_module
 from sglang.test.test_utils import CustomTestCase
 
 
@@ -992,6 +996,85 @@ class TestDefaultAttentionBackendOnXpu(CustomTestCase):
             ),
             "aiter",
         )
+
+
+class TestXpuArchProbe(CustomTestCase):
+    def _arch(self, **probes):
+        kernel = types.ModuleType("sgl_kernel")
+        for name, probe in probes.items():
+            setattr(kernel, name, probe)
+        with (
+            patch.object(device_module, "is_xpu", return_value=True),
+            patch.dict(sys.modules, {"sgl_kernel": kernel}),
+        ):
+            return device_module.get_xpu_arch.__wrapped__()
+
+    def test_known_architectures_map_to_their_limits_keys(self):
+        for xe2, xe3, expected in (
+            (True, False, "xe2"),
+            (False, True, "xe3p"),
+            (False, False, None),
+        ):
+            with self.subTest(xe2=xe2, xe3=xe3):
+                self.assertEqual(
+                    self._arch(is_xe2_arch=lambda: xe2, is_xe3_arch=lambda: xe3),
+                    expected,
+                )
+
+    def test_unsupported_architecture_returns_none(self):
+        def unsupported():
+            raise RuntimeError("Unsupported XPU architecture.")
+
+        self.assertIsNone(self._arch(is_xe2_arch=unsupported, is_xe3_arch=unsupported))
+
+    def test_kernel_without_the_probes_returns_none(self):
+        self.assertIsNone(self._arch(is_xe2_arch=lambda: True))
+        self.assertIsNone(self._arch())
+
+    def test_unrelated_errors_propagate(self):
+        def broken():
+            raise ValueError("not an architecture failure")
+
+        with self.assertRaises(ValueError):
+            self._arch(is_xe2_arch=broken, is_xe3_arch=lambda: False)
+
+
+class TestXpuDcpGqaGroup(CustomTestCase):
+    def _check(self, *, attn_dp_size=1, attn_cp_size=1):
+        view = SimpleNamespace(
+            tp_size=8,
+            dcp_size=2,
+            attn_dp_size=attn_dp_size,
+            attn_cp_size=attn_cp_size,
+            attention_backend="intel_xpu",
+            prefill_attention_backend=None,
+            decode_attention_backend=None,
+            speculative_algorithm=None,
+        )
+        model_config = SimpleNamespace(
+            hf_config=PretrainedConfig(architectures=["LlamaForCausalLM"]),
+            head_dim=128,
+            v_head_dim=128,
+            attention_chunk_size=None,
+            is_encoder_decoder=False,
+            get_max_num_attention_heads=lambda: 64,
+            get_num_kv_heads=lambda tp, dcp=1: max(1, 2 // (tp // dcp)),
+        )
+        with (
+            patch.object(attention_hook, "resolved_view", return_value=view),
+            patch.object(attention_hook, "use_mla_backend", return_value=False),
+        ):
+            attention_hook._check_xpu_dcp(None, model_config)
+
+    def test_gqa_group_shards_over_the_attention_tp_width(self):
+        self._check()
+        for name, parallel in {
+            "attention DP": dict(attn_dp_size=2),
+            "attention CP": dict(attn_cp_size=2),
+        }.items():
+            with self.subTest(name):
+                with self.assertRaisesRegex(ValueError, "GQA group of 32"):
+                    self._check(**parallel)
 
 
 if __name__ == "__main__":
