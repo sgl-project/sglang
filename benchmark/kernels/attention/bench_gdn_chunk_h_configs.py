@@ -125,7 +125,8 @@ def run_kernel(inputs, config):
     if "NT_BUCKET" not in kernel.arg_names:
         launch_args.pop("NT_BUCKET")
     num_seqs = inputs["cu_seqlens"].numel() - 1
-    return kernel[(triton.cdiv(inputs["V"], bv), num_seqs * inputs["H"])](
+    # Sequence-heads on grid axis 0: axis 1 stops at 65535.
+    return kernel[(num_seqs * inputs["H"], triton.cdiv(inputs["V"], bv))](
         **launch_args, BV=bv, num_warps=warps, num_stages=stages
     )
 
