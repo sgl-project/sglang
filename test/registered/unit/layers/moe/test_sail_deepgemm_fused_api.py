@@ -1689,7 +1689,9 @@ class TestSailDeepGemmFusedApi(CustomTestCase):
 
         limit = 10.0
         cases = self._int8_activation_cases(
-            3, plain_kw={"activation": "silu"}, swiglu_limit=limit
+            3,
+            plain_kw={"activation": "silu", "swiglu_limit": limit},
+            swiglu_limit=limit,
         )
 
         for h, cfg_kw, expect_fused, ref, gate_up in cases:
@@ -1701,9 +1703,6 @@ class TestSailDeepGemmFusedApi(CustomTestCase):
                 use_int8=True,
             )
             with self.subTest(h=h, cfg_kw=cfg_kw), ExitStack() as stack:
-                runner = object.__new__(ep_mod.SailDeepGemmEpRunnerCore)
-                runner.config = MoeRunnerConfig(**cfg_kw)
-                runner.swiglu_limit = limit
                 (
                     int8_mod,
                     real_quant,
@@ -1720,6 +1719,11 @@ class TestSailDeepGemmFusedApi(CustomTestCase):
                         out.copy_((lhs[0].float() * lhs[1])[:, : out.shape[-1]])
 
                 for target, name, fn in (
+                    (
+                        runner_mod,
+                        "get_moe_a2a_backend",
+                        lambda: SimpleNamespace(is_megamoe=lambda: False),
+                    ),
                     (ep_mod, "dispose_tensor", lambda x: None),
                     (ep_mod, "_legacy_silu_and_mul", act_ops.silu_and_mul),
                     (
@@ -1736,6 +1740,8 @@ class TestSailDeepGemmFusedApi(CustomTestCase):
                     (int8_mod, "per_token_quant_int8", wrapped_quant),
                 ):
                     stack.enter_context(patch.object(target, name, fn))
+
+                runner = ep_mod.SailDeepGemmEpRunnerCore(MoeRunnerConfig(**cfg_kw))
 
                 out = runner._run_int8_contiguous_gemm(
                     runner_mod.DeepGemmRunnerInput(
