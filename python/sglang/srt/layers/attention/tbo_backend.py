@@ -7,6 +7,7 @@ from sglang.srt.batch_overlap import two_batch_overlap
 from sglang.srt.layers.attention.base_attn_backend import (
     AttentionBackend,
     SharedReadEnds,
+    graph_buffer_group,
 )
 
 if TYPE_CHECKING:
@@ -50,10 +51,16 @@ class TboAttnBackend(AttentionBackend):
 
     @classmethod
     def init_new(cls, creator: Callable[[], AttentionBackend]):
-        return cls(
-            primary=creator(),
-            children=[creator() for _ in range(2)],
-        )
+        # Both children fill their metadata before the single graph replay, so a
+        # buffer either of them shares with the other (or with the primary) is read
+        # back holding the other micro-batch's rows. Keep each on its own group.
+        with graph_buffer_group(0):
+            primary = creator()
+        children = []
+        for child in range(2):
+            with graph_buffer_group(child + 1):
+                children.append(creator())
+        return cls(primary=primary, children=children)
 
     def _children_use_cuda_graph(self) -> bool:
         """Whether the TBO child backends participate in CUDA-graph capture/replay.
