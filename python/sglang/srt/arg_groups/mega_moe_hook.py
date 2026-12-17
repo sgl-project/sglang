@@ -11,13 +11,14 @@ from sglang.srt.arg_groups.overrides import declare_resolution
 from sglang.srt.configs.ernie55 import ERNIE5_5_MOE_ARCH
 from sglang.srt.connector import ConnectorType
 from sglang.srt.environ import envs
+from sglang.srt.model_executor.cuda_graph_config import Backend
 from sglang.srt.runtime_context import (
     attn_dp_enabled_of,
     attn_tp_size_of,
     get_platform,
     num_dp_ranks_of,
 )
-from sglang.srt.utils.common import ceil_align, parse_connector_type
+from sglang.srt.utils.common import ceil_align, ceil_div, parse_connector_type
 
 logger = logging.getLogger(__name__)
 
@@ -175,6 +176,38 @@ def validate_flydsl_decode_capacity(server_args: ServerArgs) -> None:
         )
 
 
+def validate_flydsl_prefill_capacity(server_args: ServerArgs) -> None:
+    cfg = resolving_view(server_args)
+    prefill_tokens = 0
+    if cfg.disaggregation_mode != "decode":
+        if cfg.chunked_prefill_size is None or cfg.chunked_prefill_size <= 0:
+            raise ValueError(
+                "MegaMoE on ROCm requires chunked prefill to be enabled. Set "
+                "--chunked-prefill-size to a positive value."
+            )
+        prefill_tokens = cfg.chunked_prefill_size
+        if cfg.enable_prefill_cp:
+            # The gate counts the rows of one CP rank's interleave shard, which
+            # is padded to a multiple of the CP size.
+            cp_size = cfg.attn_cp_size
+            prefill_tokens = ceil_align(ceil_div(prefill_tokens, cp_size), cp_size)
+    graph = cfg.cuda_graph_config.prefill if cfg.cuda_graph_config else None
+    if graph is not None and graph.backend != Backend.DISABLED:
+        # Prefill graph capture and replay skip the per-batch MegaMoE gate.
+        prefill_tokens = max(prefill_tokens, graph.max_bs or 0, max(graph.bs or [0]))
+    mtpr = envs.SGLANG_AMD_FLYDSL_MEGA_MOE_MTPR.get()
+    attn_tp_size = attn_tp_size_of(cfg)
+    if prefill_tokens > mtpr * attn_tp_size:
+        raise ValueError(
+            "MegaMoE on ROCm cannot run a prefill forward larger than "
+            "SGLANG_AMD_FLYDSL_MEGA_MOE_MTPR x attention TP size = "
+            f"{mtpr} x {attn_tp_size} = {mtpr * attn_tp_size} tokens, but "
+            "--chunked-prefill-size (per CP rank under prefill CP) or a prefill "
+            f"CUDA graph size allows {prefill_tokens}. Lower them or raise the "
+            "env var."
+        )
+
+
 def _gathered_buffer_required_of(cfg) -> bool:
     """dp_attention.require_gathered_buffer under the megamoe backend, read from
     the resolving config."""
@@ -253,6 +286,7 @@ def validate_mega_moe_token_budget(server_args: ServerArgs, model_label: str) ->
     if cfg.moe_a2a_backend != "megamoe":
         return
     if get_platform().is_hip:
+        validate_flydsl_prefill_capacity(server_args)
         return
 
     max_tokens_per_rank = (
