@@ -1917,7 +1917,7 @@ class OpenAIServingChat(OpenAIServingBase):
         # never pays for the key.
         if not template_parser and (
             request.tool_choice != "auto"
-            or parser.constrains_auto_tool_choice()
+            or parser.constrains_auto_tool_choice(request.parallel_tool_calls)
             or full_assistant_constraint
         ):
             key = tool_call_constraint_key(
@@ -1944,6 +1944,8 @@ class OpenAIServingChat(OpenAIServingBase):
             constraint is not None
             and constraint[0] == "structural_tag"
             and stripped_excludes is not None
+            # Hydra always prefills reasoning. Its suffix must reject a second closer.
+            and self.tool_call_parser != "hydra"
         ):
             strip_structural_tag_excludes(constraint[1], stripped_excludes)
         if key is None:
@@ -2385,6 +2387,7 @@ class OpenAIServingChat(OpenAIServingBase):
                     effective_tools,
                     self.tool_call_parser,
                     tokenizer=self.tokenizer_manager.tokenizer,
+                    reasoning_handled=self.reasoning_parser is not None,
                 )
                 if parser.uses_full_assistant_constraint():
                     enable_thinking = (request.chat_template_kwargs or {}).get(

@@ -949,3 +949,74 @@ class Glm47MoeDetector(BaseFormatDetector):
 
     def get_structural_tag_name(self) -> str:
         return "glm_4_7"
+
+
+class HydraDetector(Glm47MoeDetector):
+    """Hydra always prefills <think>, including for an empty reasoning block."""
+
+    reasoning_handled = False
+
+    def get_structural_tag_name(self) -> str:
+        from xgrammar import builtin_structural_tag
+
+        if not self.reasoning_handled and hasattr(
+            builtin_structural_tag, "get_hydra_1_flash_structural_tag"
+        ):
+            return "hydra_1_flash"
+        return super().get_structural_tag_name()
+
+    def get_structural_tag(
+        self,
+        tools: Optional[List[Tool]] = None,
+        tool_choice: Union[ToolChoice, Literal["auto", "required"]] = "auto",
+        thinking_mode: bool = False,
+        parallel_tool_calls: bool = True,
+    ) -> Optional[StructuralTag]:
+        tag = super().get_structural_tag(
+            tools, tool_choice, not self.reasoning_handled, parallel_tool_calls
+        )
+        if tag is None or tool_choice == "auto":
+            return tag
+
+        from xgrammar.structural_tag import (
+            AnyTextFormat,
+            OrFormat,
+            SequenceFormat,
+            TagFormat,
+            TagsWithSeparatorFormat,
+        )
+
+        body = tag.format if self.reasoning_handled else tag.format.elements[-1]
+        # The template emits assistant content before the first required call.
+        # Consume the opening marker once, then dispatch on the tool name.
+        tags = [body] if isinstance(body, TagFormat) else body.tags
+        marker = "<tool_call>"
+        preamble = TagFormat(
+            begin="",
+            content=AnyTextFormat(
+                excludes=[
+                    "<think>",
+                    "</think>",
+                    "</tool_call>",
+                    "<arg_key>",
+                    "</arg_key>",
+                    "<arg_value>",
+                    "</arg_value>",
+                ]
+            ),
+            end=marker,
+        )
+        first = OrFormat(
+            elements=[
+                t.model_copy(update={"begin": t.begin.removeprefix(marker)})
+                for t in tags
+            ]
+        )
+        elements = [preamble, first]
+        if parallel_tool_calls and tool_choice == "required":
+            elements.append(
+                TagsWithSeparatorFormat(tags=tags, separator="", at_least_one=False)
+            )
+        if not self.reasoning_handled:
+            elements.insert(0, tag.format.elements[0])
+        return StructuralTag(format=SequenceFormat(elements=elements))

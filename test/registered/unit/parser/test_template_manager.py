@@ -856,6 +856,20 @@ class TestResolveAutoParsers(CustomTestCase):
             chat_template=chat_template,
         )
 
+    def test_hydra_defaults(self):
+        for mode in (None, "auto"):
+            args = self._make_server_args(mode, mode)
+            args.model_path = "perplexity-ai/hydra-1-flash"
+            resolve_auto_parsers(args)
+            self.assertEqual(_declared(args, "reasoning_parser"), "glm45")
+            self.assertEqual(_declared(args, "tool_call_parser"), "hydra")
+
+        args = self._make_server_args(tool_call_parser="glm47")
+        args.model_path = "perplexity-ai/hydra-1-flash"
+        resolve_auto_parsers(args)
+        self.assertEqual(_declared(args, "reasoning_parser"), "glm45")
+        self.assertEqual(args.tool_call_parser, "glm47")
+
     def test_resolves_both_parsers_with_tokenizer_template(self):
         args = self._make_server_args(reasoning_parser="auto", tool_call_parser="auto")
         tokenizer = _DummyTokenizer([], chat_template=self.qwen3_template)
