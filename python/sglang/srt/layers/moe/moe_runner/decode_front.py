@@ -13,6 +13,8 @@ import torch
 
 import os
 
+from sglang.kernels.ops.q38_engaged import log_captured
+
 # SGLANG_Q38_TEP_WIDE_ROWS above 16 adds the verify shapes up to the kernel's 32-token mask.
 ROWS = tuple(r for r in range(4, 33, 4) if r <= max(16, int(os.environ.get("SGLANG_Q38_TEP_WIDE_ROWS", "16"))))
 _WIDE_LOGGED: set = set()
@@ -141,15 +143,21 @@ def run(pending, *, hidden_states, topk_output, quant_info, moe_kwargs):
     maxt = _table_sizes(rows, nl, tile)[2]
     plan = q38_fce.prepare(rows=rows, tile=tile, maxt=maxt, quant_info=quant_info, moe_kwargs=moe_kwargs,
                            hidden_states=hidden_states) if q38_fce._arm is not None else None
-    fn = _compile(rows, hidden_states.stride(0), nl, tile, early=q38_fce.front_early(plan),
+    early = q38_fce.front_early(plan)
+    fn = _compile(rows, hidden_states.stride(0), nl, tile, early=early,
                   ll=bool(q38_fce.front_ctrl(plan)), tk=q38_fce.front_tk(plan),
                   tkr=q38_fce.TK_REPS if q38_fce.front_tk(plan) else 1)
     if fn is None:
+        log_captured("Q38_DECODE_FRONT_FALLBACK", ("compile", rows, tile), "why=compile rows=%d tile=%d", rows, tile)
         return fallback()
+    early = _EARLY if early is None else early
+    if early:
+        log_captured("SGLANG_Q38_FRONT_EARLY", (rows, tile, early), "early=%d rows=%d tile=%d", early, rows, tile)
     # Per layer (keyed by its expert weights): tables, ids, weights, staging buffer; the deferred finalize reads them later.
     tkey = ("tab", quant_info.w13_weight.data_ptr(), rows, tile)
     if tkey not in _STATE:
         if torch.cuda.is_current_stream_capturing():
+            log_captured("Q38_DECODE_FRONT_FALLBACK", ("table", rows, tile), "why=table rows=%d tile=%d", rows, tile)
             return fallback()
         sizes = _table_sizes(rows, nl, tile)
         tab = torch.zeros(sum(sizes) + AUX_PAD, dtype=torch.int32, device=dev)

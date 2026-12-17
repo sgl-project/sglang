@@ -2982,6 +2982,29 @@ class Qwen4ExpAttentionDecoderLayer(
             return 0
         return rows
 
+    def _qsa12_prepare(self, positions, hidden_states, kv_fold):
+        """QSA12 QKF: the QKV projection only; q / k / gate are placeholders the backend fills (materialize) unless
+        its split-K folds the norm-rope in. qkf None: the stock launch ran (a shape the fold does not take)."""
+        from sglang.srt.layers.attention.qsa import pool_decode_e4m3_qkf as qkf_mod
+
+        qkv, _ = self.qkv_proj(hidden_states)
+        q_gate, k, v = qkv.split([self.q_size * 2, self.kv_size, self.kv_size], dim=-1)
+        kc, vc, loc = kv_fold
+        axis_map = self.rotary_emb.axis_map if positions.dim() == 2 else None
+        q_w, k_w = self.q_norm.weight.data, self.k_norm.weight.data
+        if not qkf_mod.admits(q_gate, k, v, q_w, k_w, self.rotary_emb.cos_sin_cache, positions, axis_map,
+                              self.num_heads, self.num_kv_heads, self.head_dim, self.rotary_emb.rotary_dim, kc, loc):
+            q, k, v, gate = self.forward_prepare_cuda_fused(positions, hidden_states, kv_fold=kv_fold, qkv=qkv)
+            return q, k, v, gate, None
+        rows = q_gate.shape[0]
+        q = q_gate.new_empty(rows, self.q_size)
+        k_out = k.new_empty(rows, self.kv_size)
+        gate = q_gate.new_empty(rows, self.q_size)
+        qkf = qkf_mod.QkfArgs(q_gate, k, v, q_w, k_w, self.rotary_emb.cos_sin_cache, positions, axis_map,
+                              self.q_norm.variance_epsilon, self.num_heads, self.num_kv_heads, kc, vc, loc, q, k_out,
+                              gate)
+        return q, k_out, v, gate, qkf
+
     def self_attention(
         self,
         positions: torch.Tensor,
@@ -3084,7 +3107,18 @@ class Qwen4ExpAttentionDecoderLayer(
             )
             if kv_fold is not None:
                 attention_kwargs["q38_kv_prestored"] = True
-        if l38_pro is not None:
+        qkf = None
+        qkf_mode = os.environ.get("SGLANG_QSA12_QKF", "0")
+        if (kv_fold is not None and not _Q38_QSA_KV_PRESTORE
+                and (qkf_mode == "all" or (qkf_mode == "1" and forward_batch.forward_mode.is_decode()))):
+            # QSA12 QKF: the attention's split-K does the q/k norm-rope and the new-K/V store (no separate launch).
+            # "1" = MTP draft decode only (rows 1; verify / draft extend at rows 4 are slower folded, CLOSED.md).
+            q, k, v, gate, qkf = self._qsa12_prepare(positions, hidden_states, kv_fold)
+            if qkf is not None:
+                attention_kwargs["q38_qkf"] = qkf
+        if qkf is not None:
+            pass
+        elif l38_pro is not None:
             # L57 (DEP8, from the TEP4 port): L38's one-launch TRT-style prologue. Main stream: the QKV GEMM only; side stream:
             # q/k norm+rope, gate copy, index fold and (target verify) the FP8 K/V append, then the indexer.
             from sglang.srt.layers.attention.qsa.attn_prologue import trt_attn_prologue
@@ -3227,6 +3261,8 @@ class Qwen4ExpAttentionDecoderLayer(
               and forward_batch.forward_mode.is_draft_extend_v2()):
             attention_kwargs["q38_output_gate"] = gate
         attn_output = self.attn(q, k, v, forward_batch, **attention_kwargs)
+        if qkf is not None and not qkf.used:
+            raise RuntimeError("SGLANG_QSA12_QKF: the attention path neither folded nor materialized q/k")
         gate_applied = False
         if isinstance(attn_output, tuple):
             attn_output, gate_applied = attn_output

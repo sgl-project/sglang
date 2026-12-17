@@ -1031,6 +1031,8 @@ class SplitKDenseGemmKernel:
 
 import torch as _torch
 
+from sglang.kernels.ops.q38_engaged import log_captured
+
 _SUPPORTED_TORCH_DTYPES = (_torch.bfloat16, _torch.float16)
 
 
@@ -1230,6 +1232,10 @@ def _get_compiled_splitk_kernel(
         epilogue_group,
         *leading_dims,
     )
+    if real_smem:
+        log_captured("SGLANG_Q38_HC_REAL_SMEM", key, "fold=none epi=%s dims=%d/%d/%d", epilogue_mode, *leading_dims)
+    if early_trigger:
+        log_captured("SGLANG_Q38_SPLITK_EARLY_TRIGGER", key, "epi=%s dims=%d/%d/%d", epilogue_mode, *leading_dims)
     cached = _SPLITK_COMPILE_CACHE.get(key)
     if cached is not None:
         return cached

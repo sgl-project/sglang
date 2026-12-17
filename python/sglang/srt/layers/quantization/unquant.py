@@ -12,6 +12,7 @@ import torch.nn.functional as F
 from torch.nn.parameter import Parameter
 
 from sglang.kernels.fused_op import BaseFusedOp
+from sglang.kernels.ops.q38_engaged import log_captured
 from sglang.srt.batch_invariant_ops import is_batch_invariant_mode_enabled
 from sglang.srt.environ import envs
 from sglang.srt.layers.amx_utils import (
@@ -446,14 +447,18 @@ def _bf16_splitk_gemm_out(
     else:
         tactic = _splitk_tactic(*_BF16_SPLITK_TUNED_TACTICS[(m, n, k)])
         # GDN3 (read per call, q38_ab key): another split-K tactic for the GDN out_proj "mma_m,mma_n,split_k,stages"
-        ov = os.environ.get("SGLANG_GDN3_OUT_TACTIC") if (n, k) == (2560, 1536) and m <= 8 else None
-        if ov:
-            tactic = _splitk_tactic(*(int(v) for v in ov.split(",")))
+        ov3 = os.environ.get("SGLANG_GDN3_OUT_TACTIC") if (n, k) == (2560, 1536) and m <= 8 else None
+        if ov3:
+            tactic = _splitk_tactic(*(int(v) for v in ov3.split(",")))
         # KAUD1 (read per call, q38_ab key): split-K tactic overrides "m,n,k=mma_m,mma_n,split_k,stages;..."
         ov = os.environ.get("SGLANG_KAUD1_SK_TACTIC")
-        if ov:
-            tactic = _kaud1_tactic(ov, (m, n, k), tactic)
-        views = _tep_pub_peers(x_2d, weight, bias, out, tactic, (m, n, k))
+        tac_k = _kaud1_tactic(ov, (m, n, k), tactic) if ov else tactic
+        views = _tep_pub_peers(x_2d, weight, bias, out, tac_k, (m, n, k))
+        if ov3 or tac_k is not tactic:
+            name = "SGLANG_KAUD1_SK_TACTIC" if tac_k is not tactic else "SGLANG_GDN3_OUT_TACTIC"
+            log_captured(name, (m, n, k, tac_k), "tactic=%d/%d/%d/%d m=%d n=%d k=%d pub=%d", tac_k.mma_m, tac_k.mma_n,
+                         tac_k.split_k, tac_k.ab_stages, m, n, k, views is not None)
+        tactic = tac_k
         if views is not None:
             from sglang.kernels.ops.gemm.dense_bf16_gemm_sm100_splitk_pub import run_splitk_dense_pub
 
@@ -505,6 +510,7 @@ def _tep_pub_peers(x_2d, weight, bias, out, tactic, key):
             _TEP_PUB_READY.add(rkey)
         return None
     if rkey not in _TEP_PUB_READY:
+        log_captured("Q38_TEP_PUB_FALLBACK", rkey, "why=not_compiled m=%d n=%d k=%d mode=%s", *key, mode)
         return None
     from sglang.srt.distributed.device_communicators import tep_tp_sum
 

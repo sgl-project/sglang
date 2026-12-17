@@ -28,7 +28,8 @@ from . import q38fce_tcg_moe as d3
 from . import q38fce_tep as fe
 from .q38fce_isl_tep import C_S, DCH_T, IS, NLOC, NPT, PMAX_T
 from . import q38fce_island as isl
-from .q38fce_island import CPL, _RT_BAR, _TAB_BAR, bar_arrive, bar_sync, ld_global_v4
+from .q38fce_island import (CPL, _RT_BAR, _TAB_BAR, bar_arrive, bar_sync, ld_global_v4, sel_eq, shfl_bfly,
+                            st_global_u16, st_global_v2)
 from .q38fce_tcg_moe import (E, EPI_WARPS, H, MMA_WARP, PROD_WARP, STG_WARP, THREADS, TMEM_COLS, TS_SLOTS,
                              _fence_after, _fence_before, _ldg, _smem, _smid, gptr, sptr)
 from .q38fce_tep import (BAC1, BAC2, BB2, J1E, J2E, NBAR, NBLK, TS_FC2W, prefetch_tmap)
@@ -54,6 +55,14 @@ def pub_u16x4(a0, a1, a2, a3, v, *, loc=None, ip=None):
          "{ .reg .b32 w; .reg .b16 t; .reg .pred p;\n and.b32 w, $4, 0xffff;\n setp.eq.u32 p, w, 0x8000;\n"
          " selp.b32 w, 0, w, p;\n cvt.u16.u32 t, w;\n st.global.u16 [$0], t;\n st.global.u16 [$1], t;\n"
          " st.global.u16 [$2], t;\n st.global.u16 [$3], t; }", "l,l,l,l,r,~{memory}", loc, ip)
+
+
+@dsl_user_op
+def san16(v, *, loc=None, ip=None):
+    """The bf16 bits v (low 16), -0.0 (0x8000) as +0.0 (the rings' not-ready marker)."""
+    return Int32(_asm(T.i32(), [Int32(v).ir_value(loc=loc, ip=ip)],
+                      "{ .reg .b32 w; .reg .pred p;\n and.b32 w, $1, 0xffff;\n setp.eq.u32 p, w, 0x8000;\n"
+                      " selp.b32 $0, 0, w, p; }", "=r,r", loc, ip, side=False))
 
 
 @dsl_user_op
@@ -197,7 +206,7 @@ NPC = NPT // EPI_WARPS        # CTAs holding the shared gate_up pairs (40)
 TILE = 8                      # the front's tile (trtllm-gen t128x8: one tile per present local expert at M <= 8)
 OPTS = ("tmpf", "w2mid", "xu")
 XOPTS = ("pl", "np", "ph", "pq", "ll", "llw", "wu",
-         "pub", "tk", "tkb", "tkc", "tq", "tr", "g1")                # ll: MOEC7 2a-LL hand-off (poll the front's LL words, PDL wait
+         "pub", "tk", "tkb", "tkc", "tq", "tr", "g1", "vp", "vs")                # ll: MOEC7 2a-LL hand-off (poll the front's LL words, PDL wait
                               # at exit; implies wu); rig probes: llw = ll + the entry PDL wait kept, wu = warp-uniform
                               # role index without ll; pl: pairs after this CTA's FC1 epilogues; np: no shared expert (timing probe);
                               # ph: pairs on the last NPC CTAs; pq: one pair per CTA (0..159), K split over its 4
@@ -237,6 +246,15 @@ class FceFront(fe.FceTep):
             self.L.kw = self.L.smem
             self.L.pubt = d3._round_up(self.L.kw + NLOC * 4, 8)
             self.L.smem = d3._round_up(self.L.pubt + 5 * 8, 16)
+            assert self.L.smem <= 232448, self.L.smem
+        # TEP8H vectorized pub (same ring bits): vp = FC2 rows by a 4x4 lane-group transpose, one 8 B store per lane
+        # per ring; vs = shared-down values staged in smem, then coalesced 2 B stores (one warp per ring)
+        self.vp, self.vs = "vp" in self.opts, "vs" in self.opts
+        assert self.pub or not (self.vp or self.vs)
+        if self.vs:  # stage [RING_MAXR][16] int32: a CTA's shared-down columns (h1 - h0 <= 16) per row
+            assert -(-H // grid) <= 16
+            self.L.shst = self.L.smem
+            self.L.smem = d3._round_up(self.L.shst + RING_MAXR * 16 * 4, 16)
             assert self.L.smem <= 232448, self.L.smem
         self.kw_off = self.L.kw if self.pub else self.L.vinfo  # _front_tables_ll's kws tensor (unused without pub)
         self.tk = "tk" in self.opts
@@ -778,6 +796,9 @@ class FceFront(fe.FceTep):
             q += EPI_WARPS * 32
         cute.arch.barrier(barrier_id=d3._EPI_BAR, number_of_threads=EPI_WARPS * 32)
         ch = cutlass.min(lane, Int32(DCH_T - 1))
+        stg = None
+        if cutlass.const_expr(self.vs):
+            stg = _smem(base + L.shst, RING_MAXR * 16)
         for i in cutlass.range_constexpr(4):
             hr = h0 + warp + 4 * i
             if hr < h1:
@@ -793,7 +814,21 @@ class FceFront(fe.FceTep):
                     sel = fe.sel_eq(lane, Int32(m), fe.f32_bits(self._wsum(acc[m])), sel)
                 sel = fe.as_f32(sel)
                 if lane < self.M:
-                    self._pub_sh(base, lane, hr, fe.bf16_bits_from_f32(sel), sh)
+                    if cutlass.const_expr(self.vs):
+                        stg[lane * 16 + (hr - h0)] = san16(fe.bf16_bits_from_f32(sel))
+                    else:
+                        self._pub_sh(base, lane, hr, fe.bf16_bits_from_f32(sel), sh)
+        if cutlass.const_expr(self.vs):
+            # row m's columns h0 .. h1 - 1 are contiguous in each ring: warp w stores ring w, two rows of 16 columns
+            # per store instruction
+            cute.arch.barrier(barrier_id=d3._EPI_BAR, number_of_threads=EPI_WARPS * 32)
+            pt = _smem(base + L.pubt, 5, Int64, 8)
+            for j in cutlass.range_constexpr((self.M * 16 + 31) // 32):
+                ix = lane + 32 * j
+                if (ix >> 4) < self.M:
+                    if (ix & 15) < h1 - h0:
+                        off = pt[4] + (Int64(ix >> 4) * H + Int64(h0 + (ix & 15))) * 2
+                        st_global_u16(pt[warp] + off, stg[ix])
         if cutlass.const_expr(self.ts):
             if tidx == 0:
                 self._tsv(tsb, TS_SLOTS + 15, fe._gtimer())
@@ -821,14 +856,50 @@ class FceFront(fe.FceTep):
             base = self._pbase  # the kernel's smem base (trace-time handle; _fc2_g2 has no base argument)
             pt = _smem(base + self.L.pubt, 5, Int64, 8)
             kw = _smem(base + self.L.kw, NLOC)[v]
-            for m in cutlass.range_constexpr(self.M):
-                if ((mk >> m) & 1) != 0:
-                    k = Int64(((kw >> (self.esh + 4 * m)) & Int32(0xF)) - 1)
-                    off = (k * RING_MAXR + m) * (H * 2) + Int64(hh) * 2
-                    pub_u16x4(pt[0] + off, pt[1] + off, pt[2] + off, pt[3] + off,
-                              d3.bf16_bits_from_f32(fe.mul_f32(al, fe.as_f32(vv[m]))))
+            if cutlass.const_expr(self.vp):
+                self._pub_rows_v(pt, kw, al, vv, mk, (4 * u + warp) * 32 + 4 * (lane % 8), lane)
+            else:
+                for m in cutlass.range_constexpr(self.M):
+                    if ((mk >> m) & 1) != 0:
+                        k = Int64(((kw >> (self.esh + 4 * m)) & Int32(0xF)) - 1)
+                        off = (k * RING_MAXR + m) * (H * 2) + Int64(hh) * 2
+                        pub_u16x4(pt[0] + off, pt[1] + off, pt[2] + off, pt[3] + off,
+                                  d3.bf16_bits_from_f32(fe.mul_f32(al, fe.as_f32(vv[m]))))
         else:
             fe.FceTep._fc2_g2(self, ta, u, al, v, mk, g2)
+
+    @cute.jit
+    def _pub_rows_v(self, pt, kw, al, vv, mk, cb, lane):
+        """vp: lane group g = lane / 8 holds column cb + g of rows 0-3 (4 p .. 4 p + 3); a 4x4 transpose over the
+        groups (lane xor 16, then xor 8) leaves group g with row 4 p + g at columns cb .. cb + 3: one 8 B store per
+        ring (bits as the 2 B path)."""
+        g = lane >> 3
+        g1 = (lane >> 4) & 1
+        g0 = g & 1
+        one = Int32(1)
+        for p in cutlass.range_constexpr((self.M + 3) // 4):
+            a = [Int32(0)] * 4
+            for j in cutlass.range_constexpr(4):
+                if cutlass.const_expr(4 * p + j < self.M):
+                    a[j] = san16(d3.bf16_bits_from_f32(fe.mul_f32(al, fe.as_f32(vv[4 * p + j]))))
+            r0 = shfl_bfly(sel_eq(g1, one, a[0], a[2]), 16)
+            r1 = shfl_bfly(sel_eq(g1, one, a[1], a[3]), 16)
+            x00 = sel_eq(g1, one, r0, a[0])
+            x01 = sel_eq(g1, one, r1, a[1])
+            x10 = sel_eq(g1, one, a[2], r0)
+            x11 = sel_eq(g1, one, a[3], r1)
+            q0 = shfl_bfly(sel_eq(g0, one, x00, x01), 8)
+            q1 = shfl_bfly(sel_eq(g0, one, x10, x11), 8)
+            k0 = sel_eq(g0, one, x01, x00)
+            k1 = sel_eq(g0, one, x11, x10)
+            lo = sel_eq(g0, one, q0, k0) | (sel_eq(g0, one, k0, q0) << 16)
+            hi = sel_eq(g0, one, q1, k1) | (sel_eq(g0, one, k1, q1) << 16)
+            mm = g + 4 * p
+            if ((mk >> mm) & 1) != 0:
+                k = Int64(((kw >> (self.esh + 4 * mm)) & Int32(0xF)) - 1)
+                off = (k * RING_MAXR + Int64(mm)) * (H * 2) + Int64(cb) * 2
+                for r in cutlass.range_constexpr(4):
+                    st_global_v2(pt[r] + off, lo, hi)
 
     @cute.jit
     def _e_epi_f(self, a1, a2, norm, lines, g2, base, nv, tag, dv, wv, item, xbar, act, sh, ctrl, tsb):

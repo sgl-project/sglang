@@ -148,6 +148,14 @@ _QSA_POOL_MERGE_GATE = os.environ.get("SGLANG_ENABLE_QSA_POOL_MERGE_GATE", "0") 
 _QSA_MTP_BATCHED_LOGGED = set()
 
 
+def _qkf_materialize(qkf):
+    """QSA12 QKF fallback: the stock q/k norm-rope launch into the model's placeholders."""
+    from sglang.srt.layers.attention.qsa import pool_decode_e4m3_qkf
+
+    _log_qsa_mtp_batched_once("QSA12 QKF materialize (stock launch)", qkf.q_gate.shape[0])
+    pool_decode_e4m3_qkf.materialize(qkf)
+
+
 def _log_qsa_mtp_batched_once(what: str, rows: int) -> None:
     if what not in _QSA_MTP_BATCHED_LOGGED:
         _QSA_MTP_BATCHED_LOGGED.add(what)
@@ -2037,7 +2045,7 @@ class QwenSparseAttnBackend(AttentionBackend):
 
     def _pool_e4m3_verify(
         self, q, k, v, layer, forward_batch, metadata, indexer, indices, kc, vc, loc, rows, width,
-        output_gate, kv_prestored, tok_in=False, q_post=False,
+        output_gate, kv_prestored, tok_in=False, q_post=False, qkf=None,
     ):
         """GB300 TEP target verify over an E4M3 pool: the selected K/V are read in place (split-K,
         then a merge that applies the output gate) instead of pack + trtllm decode + sigmoid_mul."""
@@ -2070,6 +2078,20 @@ class QwenSparseAttnBackend(AttentionBackend):
 
             indices = draft_extend_union.block_indices_of(indices, ratio=self.compress_ratio, block_topk=ib)
             tok_in = False
+        if qkf is not None:
+            from sglang.srt.layers.attention.qsa import pool_decode_e4m3_qkf
+
+            if (kv_prestored and merge_gate is not None and rows <= pool_decode_e4m3_qkf.MAX_ROWS
+                    and pool_decode_e4m3.supports(q3, kc, rows, self.compress_ratio, ib)):
+                output = pool_decode_e4m3_qkf.sparse_decode_e4m3_qkf(
+                    qkf, kc, vc, self.req_to_token_pool.req_to_token, row_requests.to(torch.int32),
+                    indices if tok_in else indices.to(torch.int32).contiguous(), metadata.sequence_lengths,
+                    indexer.decode_logical_positions, loc.to(torch.int64), layer.scaling,
+                    ratio=self.compress_ratio, token_indices=tok_in, map_pf=_QSA5_MAPPF,
+                )
+                _log_qsa_mtp_batched_once("QSA12 QKF fold %s tok_in=%s" % (forward_batch.forward_mode, tok_in), rows)
+                return output, True
+            _qkf_materialize(qkf)
         if pool_decode_e4m3.supports(q3, kc, rows, self.compress_ratio, ib):
             if write_new:
                 k3 = k.reshape(rows, -1)
@@ -2097,7 +2119,8 @@ class QwenSparseAttnBackend(AttentionBackend):
             return output, True
         return output
 
-    def _try_fused_kv_attention(self, q, k, v, layer, forward_batch, indices, output_gate=None, kv_prestored=False):
+    def _try_fused_kv_attention(self, q, k, v, layer, forward_batch, indices, output_gate=None, kv_prestored=False,
+                                qkf=None):
         prefix = self._fused_kv_prefix(
             q, k, v, layer, forward_batch, indices,
             defer_fp8_cast=(
@@ -2226,7 +2249,7 @@ class QwenSparseAttnBackend(AttentionBackend):
         ):
             return self._pool_e4m3_verify(
                 q, k, v, layer, forward_batch, metadata, indexer, indices, kc, vc, loc, rows, width,
-                output_gate, kv_prestored,
+                output_gate, kv_prestored, qkf=qkf,
             )
         if (
             get_parallel().tp_size == 1
@@ -2322,7 +2345,7 @@ class QwenSparseAttnBackend(AttentionBackend):
             and (not kv_prestored or _QSA5_DDXF)
         ):
             ddx_out = self._qsa4_ddx(q, k, v, kc, vc, loc, layer, forward_batch, metadata, indices, rows,
-                                     output_gate, kv_prestored)
+                                     output_gate, kv_prestored, qkf=qkf)
             if ddx_out is not None:
                 return ddx_out
         k14 = (
@@ -2387,7 +2410,7 @@ class QwenSparseAttnBackend(AttentionBackend):
         )
 
     def _qsa4_ddx(self, q, k, v, kc, vc, loc, layer, forward_batch, metadata, indices, rows, output_gate,
-                  prestored=False):
+                  prestored=False, qkf=None):
         """QSA4 DDX (SGLANG_QSA4_DDX): a TEP MTP draft decode pass over the E4M3 pool in place: one cast write of the
         new K/V, then pool_decode_e4m3's lookup split-K (the stock packer's attended set) and the merge with the
         output gate. None (stock path) when the kernel does not serve the shape."""
@@ -2407,6 +2430,8 @@ class QwenSparseAttnBackend(AttentionBackend):
                 _QSA_MTP_BATCHED_LOGGED.add(("ddx-fallback", rows))
                 logger.warning("QSA4_DDX fallback rows=%d: stock pack + trtllm (kc %s k %s seqlens %s loc %s)", rows,
                                kc.dtype, k.dtype, metadata.sequence_lengths.dtype, loc.dtype)
+            if qkf is not None:
+                _qkf_materialize(qkf)
             return None
         row_requests = metadata.row_req_pool_indices
         if row_requests is None:
@@ -2420,6 +2445,17 @@ class QwenSparseAttnBackend(AttentionBackend):
             and output_gate.numel() == rows * layer.tp_q_head_num * layer.head_dim
         ):
             merge_gate = output_gate.view(rows, layer.tp_q_head_num, layer.head_dim)
+        if qkf is not None:
+            from sglang.srt.layers.attention.qsa import pool_decode_e4m3_qkf
+
+            if prestored and merge_gate is not None and rows <= pool_decode_e4m3_qkf.MAX_ROWS:
+                output = pool_decode_e4m3_qkf.sparse_decode_e4m3_lookup_qkf(
+                    qkf, kc, vc, self.req_to_token_pool.req_to_token, row_requests, indices,
+                    metadata.sequence_lengths, loc, layer.scaling, map_pf=_QSA5_MAPPF,
+                )
+                _log_qsa_mtp_batched_once("QSA12 QKF fold draft decode", rows)
+                return output, True
+            _qkf_materialize(qkf)
         k2, v2 = k.reshape(rows, -1), v.reshape(rows, -1)
         if prestored:  # QSA5 DDXF: the rope launch stored the new K/V
             pass
@@ -2558,9 +2594,12 @@ class QwenSparseAttnBackend(AttentionBackend):
     ) -> torch.Tensor:
         if topk_indices is None:
             raise ValueError("QSA sparse attention requires topk_indices")
+        qkf = kwargs.get("q38_qkf")  # QSA12 QKF: q / k / gate still to be produced (fold or materialize)
         if getattr(
             forward_batch, "attn_cp_metadata", None
         ) is not None and is_cp_active(forward_batch):
+            if qkf is not None:
+                _qkf_materialize(qkf)
             return self._forward_extend_cp(
                 q, k, v, layer, forward_batch, topk_indices, save_kv_cache
             )
@@ -2569,15 +2608,19 @@ class QwenSparseAttnBackend(AttentionBackend):
                 q, k, v, layer, forward_batch, topk_indices,
                 output_gate=kwargs.get("q38_output_gate"),
                 kv_prestored=bool(kwargs.get("q38_kv_prestored", False)),
+                qkf=qkf,
             )
             if fused_output is not None:
                 return fused_output
             prestored = bool(kwargs.get("q38_kv_prestored", False))
             if _QSA4_DEX and (not prestored or _QSA5_DEXF):
                 dex_output = self._qsa4_dex(q, k, v, layer, forward_batch, topk_indices,
-                                            kwargs.get("q38_output_gate"), prestored=prestored)
+                                            kwargs.get("q38_output_gate"), prestored=prestored, qkf=qkf)
                 if dex_output is not None:
                     return dex_output
+        if qkf is not None and not qkf.used:
+            _qkf_materialize(qkf)
+        if save_kv_cache:
             if _QSA_DRAFT_EXTEND_UNION and not kwargs.get("q38_kv_prestored", False):
                 union_output = self._qsa_draft_extend_union(q, k, v, layer, forward_batch, topk_indices)
                 if union_output is not None:
@@ -2848,7 +2891,7 @@ class QwenSparseAttnBackend(AttentionBackend):
         forward_batch._k14_attn_selected = True
         return output
 
-    def _qsa4_dex(self, q, k, v, layer, forward_batch, indices, output_gate, prestored=False):
+    def _qsa4_dex(self, q, k, v, layer, forward_batch, indices, output_gate, prestored=False, qkf=None):
         """QSA4 DEX (SGLANG_QSA4_DEX): a TEP CUDA-graph spec-v2 draft extend (four rows per request in position order,
         as target verify) attends on the verify's E4M3 pool path (_pool_e4m3_verify: write the new K/V, split-K over
         the block selection + the uncompressed tail, merge with the output gate) instead of store +
@@ -2934,7 +2977,7 @@ class QwenSparseAttnBackend(AttentionBackend):
         # is read after the wait.
         return self._pool_e4m3_verify(
             q, k, v, layer, forward_batch, metadata, indexer, blocks, kc, vc, loc, rows,
-            width, output_gate, prestored, tok_in=tok_in, q_post=prestored,
+            width, output_gate, prestored, tok_in=tok_in, q_post=prestored, qkf=qkf,
         )
 
     def _qsa_draft_extend_union(self, q, k, v, layer, forward_batch, indices):
@@ -3823,8 +3866,11 @@ class QwenSparseAttnBackend(AttentionBackend):
     ) -> torch.Tensor:
         if topk_indices is None:
             raise ValueError("QSA sparse attention requires topk_indices")
+        qkf = kwargs.get("q38_qkf")  # QSA12 QKF: q / k / gate still to be produced (fold or materialize)
         prepared = kwargs.get("q38_mtp_prepared")
         if prepared is not None:
+            if qkf is not None:
+                _qkf_materialize(qkf)
             # The fused front already persisted current KV and packed selection.
             # Keep native FMHA, workspace, counters and ordinary completion.
             return self._forward_trtllm_sparse(
@@ -3839,9 +3885,12 @@ class QwenSparseAttnBackend(AttentionBackend):
                 q, k, v, layer, forward_batch, topk_indices,
                 output_gate=kwargs.get("q38_output_gate") if (_QSA4_K14F or _QSA4_DDX) else None,
                 kv_prestored=bool(kwargs.get("q38_kv_prestored", False)),
+                qkf=qkf,
             )
             if fused_output is not None:
                 return fused_output
+            if qkf is not None and not qkf.used:
+                _qkf_materialize(qkf)
             self.kv_layers.layer(layer.layer_id).store(
                 layer, forward_batch.out_cache_loc, k, v
             )

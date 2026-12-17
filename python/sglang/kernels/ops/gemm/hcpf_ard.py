@@ -1573,6 +1573,8 @@ class SplitKDenseGemmKernel:
 
 import torch as _torch
 
+from sglang.kernels.ops.q38_engaged import log_captured
+
 _SUPPORTED_TORCH_DTYPES = (_torch.bfloat16, _torch.float16)
 
 
@@ -1867,6 +1869,8 @@ def _get_compiled_splitk_kernel(
         fold_rows,
         *leading_dims,
     )
+    if real_smem:
+        log_captured("SGLANG_Q38_HC_REAL_SMEM", key, "fold=%s epi=%s dims=%d/%d/%d", fold, epilogue_mode, *leading_dims)
     cached = _SPLITK_COMPILE_CACHE.get(key)
     if cached is not None:
         return cached
@@ -3392,6 +3396,8 @@ def run_splitk_dense_silu_ard(x, slot_buf, res, pprev, normw, b, out, tactic: Sp
                int(os.environ.get("SGLANG_HCK6_PW", "0")))
     key = (ver, nw, pr, rs, sgf, int(rank), npin, fr, x.dtype, tactic, float(scale), float(eps), cute_tensors[4],
            HK_RING if ver != 1 else 0, v2x)
+    if v2x != (0, 0, 0, 1, 0):
+        log_captured("SGLANG_HCK6_ARD2", key, "v2x=%d/%d/%d/%d/%d rows=%d warps=%d", *v2x, rows, nw)
     compiled = _ARD_COMPILE_CACHE.get(key)
     if compiled is None:
         kw = dict(rank=int(rank), npin=npin, tactic=tactic, use_pdl=True, has_bias=False, epilogue_mode="silu",

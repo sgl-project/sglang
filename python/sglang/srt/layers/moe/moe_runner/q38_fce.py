@@ -12,6 +12,7 @@ import os
 
 import torch
 
+from sglang.kernels.ops.q38_engaged import log_captured
 from sglang.srt.layers.moe.moe_runner import q38_fin_f
 
 logger = logging.getLogger(__name__)
@@ -37,6 +38,9 @@ TK_ROWS = (4,)
 # writes them: decode_front passes tkr = TK_REPS)
 TK_OPTS = ("tk", "tq", "tr")   # g1 (grid SMs - 1) killed in rig r4b: +0.063 us/layer vs tq.tr
 TK_REPS = 8
+# TEP8H vectorized pub (SGLANG_Q38_FCE_VPUB=1, q38_ab key, read per call): with pub, the engine stores FC2 rows 8 B per
+# lane per ring and the shared-down rows from an smem stage (q38fce_front opts vp, vs); the ring bits are the same.
+_VP = os.environ.get("SGLANG_Q38_FCE_VPUB", "0") == "1"
 _arm = None  # (wgu, wd, norm) for the next decode_front.run
 _out = None  # the engine's shared partial for the call that armed it
 _R: dict = {}
@@ -85,16 +89,21 @@ def disarm():
     return out
 
 
-def _opts(ll, pub=False, tk=False):
-    return ENGINE_OPTS + (("ll",) if ll else ()) + (("pub",) if pub else ()) + (TK_OPTS if tk else ())
+def _opts(ll, pub=False, tk=False, vp=False):
+    return (ENGINE_OPTS + (("ll",) if ll else ()) + (("pub",) if pub else ()) + (TK_OPTS if tk else ())
+            + (("vp", "vs") if pub and vp else ()))
+
+
+def _key(idx, rows, maxt, ll, pub, tk=False):
+    return (idx, rows, maxt, ll, pub) + (("tk",) if tk else ()) + (("vp",) if pub and _VP else ())
 
 
 def _runner(dev, rows, maxt, ll, pub=False, tk=False):
-    key = (dev.index, rows, maxt, ll, pub) + (("tk",) if tk else ())
+    key = _key(dev.index, rows, maxt, ll, pub, tk)
     if key not in _R:
         from sglang.kernels.ops.moe.q38fce_front import FceFrontRunner
 
-        _R[key] = FceFrontRunner(dev, rows, maxt, opts=_opts(ll, pub, tk))
+        _R[key] = FceFrontRunner(dev, rows, maxt, opts=_opts(ll, pub, tk, "vp" in key))
     return _R[key]
 
 
@@ -117,7 +126,7 @@ def prepare(*, rows, tile, maxt, quant_info, moe_kwargs, hidden_states):
     # MOEC13: the gate runner is the non-pub runner of the family this call launches (under tk the warmup never builds
     # the plain one, so gating on it sent every tk capture to the served FC1 / FC2)
     tkf = _TK and ll and rows in TK_ROWS
-    r = _R.get((x.device.index, rows, maxt, ll, False) + (("tk",) if tkf else ()))
+    r = _R.get(_key(x.device.index, rows, maxt, ll, False, tkf))
     if (r is None or not r.ready(quant_info.w13_weight)) and capturing:
         _miss(rows, ll, tkf)
         return None  # buffers, compile and tensor maps outside any capture (the capture's warmup runs eagerly first)
@@ -125,7 +134,7 @@ def prepare(*, rows, tile, maxt, quant_info, moe_kwargs, hidden_states):
     if ll and q38_fin_f._F and not capturing:  # the publishing engine compiles in the warmup too
         _runner(x.device, rows, maxt, ll, True).precompile(quant_info.w13_weight, quant_info.w2_weight, x.stride(0))
     if pub:
-        rp = _R.get((x.device.index, rows, maxt, ll, True))
+        rp = _R.get(_key(x.device.index, rows, maxt, ll, True))
         pub = rp is not None and rp.ready(quant_info.w13_weight)
     tk = ll and rows in TK_ROWS
     if tk and _TK and not capturing:  # both tk engines (pub or not) compile in the warmup
@@ -133,9 +142,9 @@ def prepare(*, rows, tile, maxt, quant_info, moe_kwargs, hidden_states):
             _runner(x.device, rows, maxt, ll, p_, True).precompile(quant_info.w13_weight, quant_info.w2_weight,
                                                                    x.stride(0))
     if tk:
-        rt = _R.get((x.device.index, rows, maxt, ll, pub, "tk"))
+        rt = _R.get(_key(x.device.index, rows, maxt, ll, pub, True))
         tk = _TK and rt is not None and rt.ready(quant_info.w13_weight)
-    rs = _R.get((x.device.index, rows, maxt, ll, pub) + (("tk",) if tk else ()))
+    rs = _R.get(_key(x.device.index, rows, maxt, ll, pub, tk))
     if (rs is None or not rs.ready(quant_info.w13_weight)) and capturing:
         _miss(rows, ll, tk)
         return None  # the selected runner too: never built or compiled inside a capture
@@ -185,6 +194,8 @@ def run(plan, *, rows, tile, maxt, p2t, cte, ctl, nct, quant_info, moe_kwargs, h
         rank = torch.distributed.get_rank() if torch.distributed.is_initialized() else 0
         logger.info("Q38_FCE_ENGAGED rank=%d rows=%d tile=%d maxt=%d ll=%d tk=%d %s", rank, rows, tile, maxt, ll, tk,
                     r.info())
+    if pub and _VP:
+        log_captured("SGLANG_Q38_FCE_VPUB", (rows, ll, tk), "rows=%d tk=%d opts=%s", rows, tk, ",".join(sorted(r.k.opts)))
     return g2
 
 
