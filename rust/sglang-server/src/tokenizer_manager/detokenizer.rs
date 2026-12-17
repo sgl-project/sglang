@@ -284,6 +284,7 @@ pub struct DetokenizerWorker {
     /// Unbounded abort lane, used to abort a request the shard had to drop
     /// (client backpressure) so the scheduler stops generating for it.
     abort: flume::Sender<AbortSource>,
+    preserved_stop_token_ids: Vec<i64>,
 }
 
 impl DetokenizerWorker {
@@ -298,7 +299,14 @@ impl DetokenizerWorker {
             rx,
             backend,
             abort,
+            preserved_stop_token_ids: Vec::new(),
         }
+    }
+
+    /// Keep matched stop token IDs in decoded text (`detokenizer_manager.py:tool_close_token_ids`).
+    pub fn with_preserved_stop_token_ids(mut self, ids: Vec<i64>) -> Self {
+        self.preserved_stop_token_ids = ids;
+        self
     }
 }
 
@@ -335,7 +343,13 @@ impl Runnable for DetokenizerWorker {
                 // One decode step's chunks for this shard, batched by from-scheduler.
                 DetokMsg::Chunks(evs) => {
                     for ev in evs {
-                        handle_chunk(&mut table, ev, &self.backend, &self.abort);
+                        handle_chunk_with_preserved(
+                            &mut table,
+                            ev,
+                            &self.backend,
+                            &self.abort,
+                            &self.preserved_stop_token_ids,
+                        );
                     }
                 }
                 DetokMsg::Decode {
@@ -417,11 +431,22 @@ fn handle_fail(
     }
 }
 
+#[cfg(test)]
 fn handle_chunk(
+    table: &mut HashMap<Rid, DetokState>,
+    ev: ChunkEvent,
+    backend: &DetokenizerBackend,
+    abort: &flume::Sender<AbortSource>,
+) {
+    handle_chunk_with_preserved(table, ev, backend, abort, &[]);
+}
+
+fn handle_chunk_with_preserved(
     table: &mut HashMap<Rid, DetokState>,
     mut ev: ChunkEvent,
     backend: &DetokenizerBackend,
     abort: &flume::Sender<AbortSource>,
+    preserved_stop_token_ids: &[i64],
 ) {
     // Copied once: `ev` is moved into the sink below, but the rid is still
     // needed to look the request up and to remove it.
@@ -449,9 +474,14 @@ fn handle_chunk(
         .cloned();
     // Count generated tokens (incl. a matched stop token) *before* trimming.
     let n_tok = ev.token_ids.len() as u64;
-    // Stop TOKEN: omit it from decoded text while preserving the scheduler's
-    // exact output IDs for downstream protocol consumers.
-    let decode_ids = trim_matched_stop_token(&ev.token_ids, &matched, no_stop_trim);
+    // Stop TOKEN: omit it from decoded text unless preserved, while keeping
+    // the scheduler's exact output IDs for downstream protocol consumers.
+    let decode_ids = trim_matched_stop_token(
+        &ev.token_ids,
+        &matched,
+        no_stop_trim,
+        preserved_stop_token_ids,
+    );
     let stop_token_trimmed = decode_ids.len() != ev.token_ids.len();
 
     // Fully incremental: decode just this chunk's delta. `token_ids` stays in the
@@ -545,14 +575,14 @@ fn handle_chunk(
     }
 }
 
-/// Exclude a matched stop TOKEN while decoding text (Python
-/// `trim_matched_stop`, token branch) without changing surfaced `output_ids`.
 fn trim_matched_stop_token<'a>(
     token_ids: &'a TokenIds,
     matched: &Option<Matched>,
     no_stop_trim: bool,
+    preserved: &[i64],
 ) -> &'a [i64] {
-    let trim = !no_stop_trim && matches!(matched, Some(Matched::Token(_)));
+    let trim =
+        !no_stop_trim && matches!(matched, Some(Matched::Token(id)) if !preserved.contains(id));
     &token_ids[..token_ids.len().saturating_sub(usize::from(trim))]
 }
 
