@@ -16,8 +16,9 @@ use super::models::{
     split_jinja_continuation, tool_model_dump, validate_jinja_kwargs,
 };
 use super::{
-    ChatFormatter, RenderError, TemplateArgsRequest, TemplateError, reject_input_ids_for_render,
-    render_oai, requested_effort, requested_thinking, validate_parser_continuation,
+    ChatFormatter, PreparedChat, RenderError, TemplateArgsRequest, TemplateError,
+    reject_input_ids_for_render, render_oai, requested_effort, requested_thinking,
+    validate_parser_continuation,
 };
 use crate::reasoning::normalized_request_effort;
 
@@ -38,15 +39,22 @@ pub struct TemplateArgs {
 #[derive(Clone, Copy)]
 pub(in crate::render) enum ChatInput {
     Chat,
+    Tokenize(Option<bool>),
+    ValidatedTokenize,
 }
 
 impl ChatInput {
     pub(in crate::render) fn normalize_schema(self, parameters: &mut Value) {
-        super::models::normalize_json_schema_types(parameters);
+        if !matches!(self, Self::ValidatedTokenize) {
+            super::models::normalize_json_schema_types(parameters);
+        }
     }
 
     pub(in crate::render) fn format(self) -> Option<bool> {
-        None
+        match self {
+            Self::Chat | Self::ValidatedTokenize => None,
+            Self::Tokenize(format) => format,
+        }
     }
 }
 
@@ -596,6 +604,57 @@ impl ChatFormatter {
     ) -> Result<TemplateArgs, TemplateError> {
         reject_input_ids_for_render(body)?;
         TemplateArgs::from_request(body, defaults, input, self.effective_hooks())
+    }
+
+    /// Prepare a typed compatibility render, with the same encoding mode as
+    /// the request path.
+    pub fn prepare_chat_compat(
+        &self,
+        request: &CreateChatCompletionRequest,
+        body: &Value,
+        defaults: &HashMap<String, Value>,
+    ) -> Result<PreparedChat, TemplateError> {
+        self.prepare_typed(request, body, defaults, ChatInput::Chat, false)
+    }
+
+    /// Prepare a typed compatibility render for `/v1/tokenize` with explicit
+    /// `add_generation_prompt` and `add_special_tokens`.
+    pub fn prepare_chat_format_compat(
+        &self,
+        request: &CreateChatCompletionRequest,
+        body: &Value,
+        defaults: &HashMap<String, Value>,
+        add_generation_prompt: bool,
+        add_special_tokens: bool,
+    ) -> Result<PreparedChat, TemplateError> {
+        self.validate_chat_format_mode(body, add_generation_prompt, true)?;
+        let mut prepared = self.prepare_typed(
+            request,
+            body,
+            defaults,
+            ChatInput::Tokenize(Some(add_generation_prompt)),
+            false,
+        )?;
+        prepared.add_special_tokens = add_special_tokens;
+        Ok(prepared)
+    }
+
+    pub(super) fn prepare_typed(
+        &self,
+        request: &CreateChatCompletionRequest,
+        body: &Value,
+        defaults: &HashMap<String, Value>,
+        input: ChatInput,
+        is_multimodal: bool,
+    ) -> Result<PreparedChat, TemplateError> {
+        self.effective_hooks()
+            .validate_chat_request(body)
+            .map_err(RenderError::Failed)?;
+        let args = self.prepare_template_args(body, defaults, input)?;
+        let (prompt, continuation) = self.render_template_owned(request, args, input.format())?;
+        let mut prepared = PreparedChat::new(prompt, continuation);
+        prepared.add_special_tokens = matches!(self, Self::Legacy(_)) && !is_multimodal;
+        Ok(prepared)
     }
 
     fn text_part_flattening(&self) -> (bool, bool) {
@@ -1653,5 +1712,90 @@ mod tests {
             .0
             .into_text();
         assert_eq!(via_new_disabled, expected_disabled);
+    }
+
+    #[test]
+    fn kimi_k25_explicit_format_declines_after_validation() {
+        let req = json!({"messages": [{"role": "user", "content": "Hi"}]});
+        let ChatFormatter::HuggingFace {
+            formatter: inner,
+            thinking,
+            ..
+        } = jinja("{{ messages[0].content }}")
+        else {
+            panic!("expected HuggingFace formatter");
+        };
+        let kimi_k25 = ChatFormatter::KimiK25 {
+            formatter: inner,
+            thinking,
+            response_template_parser: false,
+        };
+        assert!(matches!(
+            kimi_k25.validate_chat_format(&req, true, Default::default()),
+            Err(TemplateError::NeedsRenderFallback { message })
+                if message.contains("explicit formatting")
+        ));
+        assert!(matches!(
+            kimi_k25.prepare_chat_format(&req, &HashMap::new(), true, false, Default::default()),
+            Err(TemplateError::NeedsRenderFallback { message })
+                if message.contains("explicit formatting")
+        ));
+    }
+
+    #[test]
+    fn prepare_chat_format_compat_honors_generation_prompt_and_guards_mode() {
+        let formatter = jinja(
+            "{% for m in messages %}<{{ m.role }}>{{ m.content }}{% endfor %}\
+             {% if add_generation_prompt %}<assistant>{% endif %}",
+        );
+        let body = json!({"model": "m", "messages": trailing("Hel".into())});
+        let request: CreateChatCompletionRequest = serde_json::from_value(body.clone()).unwrap();
+        let no_gen = formatter
+            .prepare_chat_format_compat(&request, &body, &HashMap::new(), false, true)
+            .unwrap();
+        assert!(no_gen.add_special_tokens);
+        assert_eq!(no_gen.into_text(), "<user>Hi<assistant>Hel");
+
+        let with_gen = formatter
+            .prepare_chat_format_compat(&request, &body, &HashMap::new(), true, false)
+            .unwrap();
+        assert!(!with_gen.add_special_tokens);
+        assert_eq!(with_gen.into_text(), "<user>Hi<assistant>Hel<assistant>");
+
+        // Explicit `add_generation_prompt=false` conflicts with `continue_final_message=true`.
+        let conflict = json!({
+            "model": "m",
+            "messages": trailing("Hel".into()),
+            "continue_final_message": true,
+        });
+        let conflict_req: CreateChatCompletionRequest =
+            serde_json::from_value(conflict.clone()).unwrap();
+        assert!(matches!(
+            formatter.prepare_chat_format_compat(
+                &conflict_req,
+                &conflict,
+                &HashMap::new(),
+                false,
+                false,
+            ),
+            Err(TemplateError::Renderer { message })
+                if message.contains("continue_final_message needs add_generation_prompt")
+        ));
+
+        // Legacy and native formatters reject explicit `add_generation_prompt` even on compat.
+        let legacy = crate::load_chat_formatter(None, None, None, Some("chatml")).unwrap();
+        for unsupported in [legacy, ChatFormatter::KimiK3] {
+            assert!(matches!(
+                unsupported.prepare_chat_format_compat(
+                    &request,
+                    &body,
+                    &HashMap::new(),
+                    false,
+                    false,
+                ),
+                Err(TemplateError::Renderer { message })
+                    if message.contains("add_generation_prompt is supported only with a Jinja")
+            ));
+        }
     }
 }

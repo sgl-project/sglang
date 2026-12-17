@@ -292,6 +292,46 @@ fn tool_schema_validator() -> &'static jsonschema::Validator {
     &VALIDATOR
 }
 
+/// Normalize only an effective declaration's parameters, preserving its position,
+/// wrapper fields and the distinction between omitted and explicit null fields.
+pub(in crate::render) fn validate_tokenize_tools(
+    request: &mut Value,
+    allow_unverified_schema_regex: bool,
+) -> Result<(), RenderError> {
+    let messages = request["messages"].as_array().expect("validated messages");
+    if checked_declarations(request, messages)
+        .map_err(RenderError::Failed)?
+        .is_empty()
+    {
+        return Ok(());
+    }
+
+    let mut index = 0;
+    let mut first_regex_tool = None;
+    let mut normalize = |tools: Option<&mut Value>| -> Result<(), RenderError> {
+        for tool in tools.and_then(Value::as_array_mut).into_iter().flatten() {
+            if let Some(schema) = tool
+                .get_mut("function")
+                .and_then(|f| f.get_mut("parameters"))
+            {
+                normalize_json_schema_types(schema);
+                if validate_schema_structure(index, schema)? {
+                    first_regex_tool.get_or_insert(index);
+                }
+            }
+            index += 1;
+        }
+        Ok(())
+    };
+    normalize(request.get_mut("tools"))?;
+    for message in request["messages"].as_array_mut().unwrap() {
+        if message.get("tools").is_some() && allows_tool_declarations(message) {
+            normalize(message.get_mut("tools"))?;
+        }
+    }
+    decline_unverified_schema_regex(allow_unverified_schema_regex, first_regex_tool)
+}
+
 fn has_schema_identifiers(value: &Value) -> bool {
     match value {
         Value::Object(fields) => {
@@ -657,7 +697,6 @@ mod tests {
             ));
         }
     }
-
     #[test]
     fn engine_message_preserves_phase_prefix_and_tool_call_index() {
         let dumped = engine_message(&json!({
