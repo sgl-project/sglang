@@ -344,7 +344,16 @@ void topk_sqrtsoftplus_kernel_impl(
         const float score = use_correction_bias ? scores[e] + correction_bias[e] : scores[e];
         queue[e] = {score, static_cast<int32_t>(e)};
       }
+      // TODO: support DeepSeek-V4 (sqrtsoftplus_log1p=False) NaN-last ordering (-1e30) to match moe_fused_gate.
       std::partial_sort(queue, queue + topk, queue + num_experts, [](const elem_t& x, const elem_t& y) -> bool {
+        const bool x_nan = std::isnan(x.first);
+        const bool y_nan = std::isnan(y.first);
+        if (x_nan != y_nan) {
+          return x_nan;
+        }
+        if (x_nan) {
+          return x.second < y.second;
+        }
         return x.first != y.first ? (x.first > y.first) : (x.second < y.second);
       });
       float sum = 0.0f;
