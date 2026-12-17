@@ -99,6 +99,9 @@ class HarmonyContext(ConversationContext):
 
         else:
             output_msgs = output
+            # The next turn is a new request whose output starts inside a fresh
+            # assistant header; the finished turn's messages are already kept.
+            self.parser = get_streamable_parser_for_assistant()
 
         self._messages.extend(output_msgs)
 
