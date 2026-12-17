@@ -1709,6 +1709,55 @@ def test_only_components_whose_uses_disagree_keep_load_dtype():
     assert use_dtype_copies_dtype(t2v_vae) is None
 
 
+@pytest.mark.parametrize("before_first_request", [False, True])
+def test_reports_components_with_mixed_use_dtypes(before_first_request):
+    stages = [
+        _Stage(_ENCODE_FP32),
+        _Stage(ComponentUse("denoise", "transformer", target_dtype=torch.bfloat16)),
+        _Stage(_DECODE_BF16),
+    ]
+    manager = _dtype_manager(stages[0], {})
+
+    if before_first_request:
+        assert manager.components_with_mixed_use_dtypes(stages) == {"vae"}
+        assert manager._ordered_uses == ()
+    else:
+        manager.begin_request(
+            stages, SimpleNamespace(is_warmup=False), manager.server_args
+        )
+        assert manager.components_with_mixed_use_dtypes() == {"vae"}
+
+
+def test_placement_modules_include_lazy_request_components():
+    pipeline_module, stale_module, lazy_module = (
+        torch.nn.Linear(2, 2) for _ in range(3)
+    )
+    manager = _dtype_manager(_Stage(), {"transformer": pipeline_module})
+    manager._modules_seen = {
+        "transformer": stale_module,
+        "condition_image_encoder": lazy_module,
+    }
+
+    assert manager.placement_modules() == {
+        "transformer": pipeline_module,
+        "condition_image_encoder": lazy_module,
+    }
+
+
+def test_invalidate_component_strategies_rebuilds_only_named_components():
+    modules = {name: torch.nn.Linear(2, 2) for name in ("vae", "text_encoder")}
+    manager = _dtype_manager(_Stage(), modules)
+    cached = {name: manager.strategy_for(name, m) for name, m in modules.items()}
+
+    manager.invalidate_component_strategies(["vae"])
+
+    assert manager.strategy_for("vae", modules["vae"]) is not cached["vae"]
+    assert (
+        manager.strategy_for("text_encoder", modules["text_encoder"])
+        is (cached["text_encoder"])
+    )
+
+
 @pytest.mark.parametrize(
     "originals_device",
     [
