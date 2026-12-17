@@ -26,6 +26,7 @@ from sglang.srt.utils import get_bool_env_var, is_gfx95_supported
 
 _SMALLM_MOE_ON = envs.SGLANG_ROCM_SMALLM_MOE.get()
 _MOE_DOWN_PREFILL_ON = envs.SGLANG_ROCM_MOE_DOWN_PREFILL.get()
+_MOE_GATE_UP_ON = envs.SGLANG_ROCM_MOE_GATE_UP.get()
 
 if TYPE_CHECKING:
     from sglang.srt.layers.moe.token_dispatcher.base import CombineInput
@@ -177,6 +178,13 @@ class AiterRunnerCore(MoeRunnerCore):
         )
 
         apply_aiter_small_moe_sort_patch()
+        # gfx950 FP8 block-scale gate/up GEMM for decode batches (on by default,
+        # SGLANG_ROCM_MOE_GATE_UP=0 disables): takes aiter's CK gate/up stage for
+        # the GLM-5.3-Flash FP8 TP4 shape, every other call stays on aiter.
+        if _MOE_GATE_UP_ON:
+            from sglang.kernels.ops.moe import gate_up_gfx950
+
+            gate_up_gfx950.install()
 
     def run(
         self,

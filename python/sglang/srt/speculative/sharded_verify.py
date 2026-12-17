@@ -17,6 +17,7 @@ import triton
 import triton.language as tl
 
 from sglang.kernels.plugin_kernels.nvidia.spec import VocabShardView
+from sglang.srt.utils.device import is_hip
 
 if TYPE_CHECKING:
     from sglang.srt.sampling.sampling_batch_info import SamplingFacts
@@ -647,6 +648,20 @@ def reduce_sharded_token_keys(
             f"keys shape {tuple(keys.shape)} is incompatible with splits={splits}"
         )
     world = tp_group.world_size
+    if is_hip():
+        # No multimem here. aiter's custom all-gather takes float dtypes and whole
+        # 16 B units (a gather copies bits); other shapes go to RCCL as int64.
+        flat = keys.view(-1)
+        gathered = torch.empty(
+            world * flat.numel(), dtype=torch.int64, device=keys.device
+        )
+        if flat.numel() % 2 == 0:
+            tp_group.all_gather_into_tensor(
+                gathered.view(torch.float32), flat.view(torch.float32)
+            )
+        else:
+            tp_group.all_gather_into_tensor(gathered, flat)
+        return keys_to_tokens(gathered, world, splits)
     power_of_two_world = world > 0 and (world & (world - 1)) == 0
     if 0 < keys.shape[0] <= _LL_MAX_ROWS and world <= 16 and power_of_two_world:
         tokens = _ll_keys(keys, tp_group)
