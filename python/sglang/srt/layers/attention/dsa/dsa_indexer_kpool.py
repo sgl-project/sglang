@@ -164,6 +164,8 @@ class IndexerKPool(MultiPlatformOp):
         config: Optional[PretrainedConfig] = None,
     ):
         super().__init__()
+        if getattr(config, "indexer_ssmax_scaling", False):
+            raise NotImplementedError("IndexerKPool does not support SSMax.")
         self.hidden_size = hidden_size
         self.n_heads = index_n_heads
         self.head_dim = index_head_dim

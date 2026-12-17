@@ -11,7 +11,9 @@ from unittest.mock import patch
 
 import torch
 
+from sglang.srt.layers.attention.dsa import dsa_indexer
 from sglang.srt.layers.attention.dsa.dsa_indexer import Indexer
+from sglang.srt.layers.attention.dsa.dsa_indexer_kpool import IndexerKPool
 from sglang.srt.layers.quantization.quark.quark import QuarkConfig
 from sglang.srt.model_executor.forward_batch_info import ForwardBatch
 from sglang.srt.models.mistral_large_4 import (
@@ -194,6 +196,31 @@ class TestMistralLarge4IndexerRoPE(CustomTestCase):
 
 
 class TestMistralLarge4SSMax(CustomTestCase):
+    def test_unsupported_indexers_reject_ssmax(self):
+        kwargs = dict(
+            hidden_size=128,
+            index_n_heads=32,
+            index_head_dim=128,
+            rope_head_dim=64,
+            index_topk=2048,
+            q_lora_rank=128,
+            max_position_embeddings=4096,
+            rope_theta=10000.0,
+            layer_id=0,
+            scale_fmt="ue8m0",
+            config=SimpleNamespace(indexer_ssmax_scaling=True),
+        )
+        with patch.object(dsa_indexer, "_is_npu", True):
+            with self.assertRaisesRegex(NotImplementedError, "NPU.*SSMax"):
+                Indexer(**kwargs)
+        with self.assertRaisesRegex(NotImplementedError, "IndexerKPool.*SSMax"):
+            IndexerKPool(**kwargs)
+        kwargs["config"].index_bf16_head_gate = True
+        kwargs["config"].index_rope_dim = 0
+        with patch.object(dsa_indexer, "_use_aiter_gfx95", True):
+            with self.assertRaisesRegex(NotImplementedError, "NoPE.*SSMax"):
+                Indexer(**kwargs)
+
     def test_raw_and_scaled_gates(self):
         indexer = SimpleNamespace(
             ssmax_scaling_s=torch.tensor([0.3, 0.6]),
@@ -210,9 +237,10 @@ class TestMistralLarge4SSMax(CustomTestCase):
             + indexer.ssmax_scaling_b
         )
         weights = torch.arange(6, dtype=torch.float32).view(3, 2)
+        q_scale = torch.tensor([[0.5, 2.0], [1.5, 0.25], [2.0, 0.75]])
         for gates, expected in (
             (weights, weights * factor),
-            (weights[..., None], (weights * factor)[..., None]),
+            ((weights * q_scale)[..., None], (weights * factor * q_scale)[..., None]),
         ):
             actual = Indexer._apply_ssmax_to_head_gates(
                 indexer, gates, positions, forward_batch

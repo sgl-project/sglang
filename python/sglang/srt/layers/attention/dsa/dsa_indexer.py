@@ -376,6 +376,20 @@ class Indexer(DSANPUIndexerMixin, BaseFusedOp):
         self.skip_rope = rope_head_dim == 0
         self.apply_hadamard = getattr(config, "index_apply_hadamard", True)
         self.bf16_head_gate = getattr(config, "index_bf16_head_gate", False)
+        use_ssmax = getattr(config, "indexer_ssmax_scaling", False)
+        if use_ssmax and _is_npu:
+            raise NotImplementedError("The NPU indexer does not support SSMax.")
+        # The fused NoPE kernels compute the gate without the SSMax factor.
+        if (
+            use_ssmax
+            and self.skip_rope
+            and self.bf16_head_gate
+            and index_head_dim == block_size == 128
+            and (_is_cuda or _use_aiter_gfx95)
+        ):
+            raise NotImplementedError(
+                "The fused BF16 NoPE gate does not support SSMax."
+            )
         k_norm_eps = getattr(config, "index_k_norm_eps", None)
         self.hidden_size = hidden_size
         self.n_heads = index_n_heads
@@ -514,7 +528,7 @@ class Indexer(DSANPUIndexerMixin, BaseFusedOp):
         self.softmax_scale = self.head_dim**-0.5
         self.ssmax_scaling_s: Optional[nn.Parameter] = None
         self.ssmax_scaling_b: Optional[nn.Parameter] = None
-        if config is not None and getattr(config, "indexer_ssmax_scaling", False):
+        if use_ssmax:
             self.ssmax_scaling_s = nn.Parameter(
                 torch.empty(self.n_heads, dtype=torch.float32), requires_grad=False
             )

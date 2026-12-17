@@ -65,7 +65,6 @@ from sglang.srt.model_executor.runner_backend_utils.tc_piecewise_cuda_graph impo
     is_in_tc_piecewise_cuda_graph,
 )
 from sglang.srt.models.deepseek_common.attention_forward_methods.forward_mla import (
-    DeepseekMLAForwardMixin,
     _select_local_dcp_heads_for_autotune,
 )
 from sglang.srt.models.deepseek_common.utils import (
@@ -652,6 +651,8 @@ class DeepseekMLARocmForwardMixin:
     """
 
     save_kv_cache: bool = True
+    # Opt in when the model owns query, latent KV, and top-k preparation.
+    use_rocm_q_latent_hook: bool = False
 
     def _dcp_asm_mla_eligible(self: DeepseekV2AttentionMLA, q_nope) -> bool:
         from sglang.kernels.ops.attention.dsa.asm_sparse_mla_dcp import (
@@ -866,12 +867,7 @@ class DeepseekMLARocmForwardMixin:
                             self.layer_id, prev_topk_indices
                         )
         else:
-            if type(self).prepare_q_latent_without_q_lora is not (
-                DeepseekMLAForwardMixin.prepare_q_latent_without_q_lora
-            ):
-                # Models without a Q LoRA that own the Q/latent/top-k prep
-                # (e.g. Mistral Large 4 runs its indexer straight off the
-                # hidden states).
+            if self.use_rocm_q_latent_hook:
                 q, latent_cache, k_nope, topk_indices = (
                     self.prepare_q_latent_without_q_lora(
                         positions,

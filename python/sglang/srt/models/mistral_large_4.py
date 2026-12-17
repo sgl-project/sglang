@@ -75,6 +75,8 @@ class IdentityRotaryEmbedding(nn.Module):
 
 
 class MistralLarge4AttentionMLA(DeepseekV2AttentionMLA):
+    use_rocm_q_latent_hook = True
+
     def __init__(
         self,
         config: PretrainedConfig,

@@ -1,6 +1,7 @@
-"""Kimi-K3.1 ROCm DSA indexer hooks (dsa_indexer_hip) against their plain paths."""
+"""ROCm DSA indexer tests for Kimi-K3.1 and Mistral Large 4."""
 
 import contextlib
+import math
 import sys
 import unittest
 from types import SimpleNamespace
@@ -22,6 +23,7 @@ from sglang.kernels.ops.attention.dsa.head_gate import indexer_q_quant_head_gate
 from sglang.srt.layers.attention.dsa.dsa_indexer import Indexer
 from sglang.srt.layers.dcp import layout as dcp_layout
 from sglang.srt.mem_cache.memory_pool import DSATokenToKVPool
+from sglang.srt.model_executor.forward_batch_info import ForwardBatch
 from sglang.srt.model_executor.forward_context import ForwardContext, forward_context
 from sglang.srt.model_executor.forward_mode import ForwardMode
 from sglang.srt.runtime_context import get_parallel
@@ -69,6 +71,97 @@ def _store(pool, loc, key) -> torch.Tensor:
     dsa_indexer._use_aiter_preshuffle, "needs SGLANG_USE_AITER=1 and preshuffle"
 )
 class TestDSAIndexerHip(CustomTestCase):
+    @torch.no_grad()
+    def test_unfused_ssmax_topk_matches_eager(self):
+        from sglang.srt.layers.attention.dsa.dsa_indexer_metadata import (
+            DSAIndexerMetadata,
+        )
+        from sglang.srt.layers.attention.dsa.dsa_topk_backend import (
+            DSATopKBackend,
+            TopkTransformMethod,
+        )
+
+        with published_topology():
+            indexer = Indexer(
+                hidden_size=HEAD_DIM,
+                index_n_heads=HEADS,
+                index_head_dim=HEAD_DIM,
+                rope_head_dim=0,
+                index_topk=ROWS // 2,
+                q_lora_rank=HEAD_DIM,
+                max_position_embeddings=ROWS,
+                rope_theta=10000.0,
+                layer_id=0,
+                scale_fmt="ue8m0",
+                config=SimpleNamespace(indexer_ssmax_scaling=True),
+            ).cuda()
+            self.assertFalse(indexer.use_dsa_indexer_fusion)
+            # Four key groups score 8, 4, 1, 0.5 before SSMax. The last two
+            # groups receive a factor of six. Zero, one and two applications
+            # therefore select three different pairs of groups.
+            basis = torch.eye(4, HEAD_DIM, dtype=torch.bfloat16, device="cuda")
+            keys = basis.repeat_interleave(ROWS // 4, dim=0)
+            amplitudes = basis.new_tensor([8, 4, 1, 0.5])
+            query = (basis * amplitudes[:, None]).repeat_interleave(HEADS // 4, dim=0)[
+                None
+            ]
+            x = torch.ones(1, HEAD_DIM, dtype=torch.bfloat16, device="cuda")
+            indexer.weights_proj.weight.fill_(1 / HEAD_DIM)
+            indexer.ssmax_scaling_s.zero_()
+            indexer.ssmax_scaling_s[HEADS // 2 :] = 5 / math.log(ROWS)
+            indexer.ssmax_scaling_b.fill_(1)
+
+            pool = _make_pool()
+            slots = torch.arange(ROWS, device="cuda")
+            _store(pool, slots, keys)
+            positions = slots[-1:]
+            batch = object.__new__(ForwardBatch)
+            batch.forward_mode = ForwardMode.DECODE
+            batch.out_cache_loc = positions
+            batch.seq_lens = torch.tensor([ROWS], device="cuda", dtype=torch.int32)
+            batch.seq_lens_cpu = batch.seq_lens.cpu()
+            batch.attn_cp_metadata = None
+            batch.ssmax_log1p_positions = (positions, torch.log1p(positions.float()))
+            metadata = DSAIndexerMetadata(
+                attn_metadata=SimpleNamespace(
+                    cache_seqlens_int32=batch.seq_lens,
+                    dsa_seqlens_expanded=batch.seq_lens,
+                    real_page_table=torch.arange(
+                        ROWS // PAGE, device="cuda", dtype=torch.int32
+                    )[None],
+                    dsa_extend_seq_lens_list=[1],
+                    cu_seqlens_q=None,
+                    topk_indices_offset=None,
+                ),
+                topk_transform_method=TopkTransformMethod.PAGED,
+                topk_backend=DSATopKBackend.TORCH,
+                force_unfused_topk=True,
+            )
+            backend = SimpleNamespace(
+                token_to_kv_pool=pool, get_indexer_metadata=lambda *_: metadata
+            )
+            with (
+                forward_context(ForwardContext(attn_backend=backend)),
+                patch.object(
+                    indexer, "_get_q_k_bf16", return_value=(query, keys[-1:], None)
+                ),
+            ):
+                actual = indexer.forward_cuda(x, x, positions, batch, 0)
+
+            # The eager reference scales Q before the dot product. The indexer
+            # instead applies the same factor to the gates after FP8 quantization.
+            factor = (
+                torch.log1p(positions.float())[:, None] * indexer.ssmax_scaling_s
+                + indexer.ssmax_scaling_b
+            )
+            scores = torch.relu(
+                (query.float() * factor[..., None]) @ keys.float().T
+            ).sum(dim=1)
+            expected = scores.topk(indexer.index_topk).indices
+            torch.testing.assert_close(
+                actual.long().sort().values, expected.sort().values
+            )
+
     def test_dcp_store_keeps_this_ranks_tokens(self):
         """A rank's index-K equals a DCP1 store of only the tokens it owns
         (slot % N == rank) at row slot // N."""
