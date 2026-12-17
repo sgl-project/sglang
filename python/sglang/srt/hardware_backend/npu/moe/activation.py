@@ -5,7 +5,6 @@ import torch
 import torch.nn.functional as F
 
 from sglang.srt.distributed.communication_op import tensor_model_parallel_all_gather
-from sglang.srt.hardware_backend.npu.quantization.moe_utils import reshape_mx_scale
 from sglang.srt.runtime_context import get_parallel
 from sglang.srt.utils.device import is_npu
 
@@ -17,21 +16,6 @@ if is_npu():
 # Abstract base for all activation variants
 # =============================================================================
 class BaseActivation(ABC):
-    requires_group_list = False
-
-    def apply(
-        self,
-        hidden_states: torch.Tensor,
-        *,
-        group_list: torch.Tensor,
-        group_list_type: int,
-    ) -> Tuple[torch.Tensor, Optional[torch.Tensor]]:
-        if self.requires_group_list:
-            return self._apply_activation(
-                hidden_states, group_list=group_list, group_list_type=group_list_type
-            )
-        return self._apply_activation(hidden_states)
-
     @abstractmethod
     def _apply_activation(
         self, *args, **kwargs
@@ -59,16 +43,6 @@ class NPUSwigluWithLimit(BaseActivation):
         return (F.silu(gate) * up).to(hidden_states.dtype), None
 
 
-def _expert_counts(group_list: torch.Tensor, group_list_type: int) -> torch.Tensor:
-    if group_list_type == 1:
-        return group_list
-    if group_list_type == 0:
-        return torch.diff(group_list, prepend=group_list.new_zeros(1))
-    raise ValueError(
-        f"group_list_type must be cumulative (0) or counts (1), got {group_list_type}"
-    )
-
-
 def _clipped_swiglu_quant(
     hidden_states: torch.Tensor,
     limit: float,
@@ -77,7 +51,11 @@ def _clipped_swiglu_quant(
 ):
     """A3 DSV4 W8A8: clip before SiLU, then quantize each row for GMM2."""
     if group_list is not None:
-        counts = _expert_counts(group_list, group_list_type)
+        if group_list_type not in (0, 1):
+            raise ValueError("group_list_type must be cumulative (0) or counts (1)")
+        counts = group_list
+        if group_list_type == 0:
+            counts = torch.diff(group_list, prepend=group_list.new_zeros(1))
         if hidden_states.ndim == 3:
             # Expert-major fixed-capacity buffers used by low-latency dispatch.
             rows = torch.arange(hidden_states.shape[1], device=hidden_states.device)
@@ -116,8 +94,6 @@ class NPUSwigluDeepEPKernel(BaseActivation):
     SwiGLU-OAI variant (``swiglu_oai_quant``: ``gate*sigmoid(gate*alpha)*(up+1)`` w/ clamping)
     based on whether ``alpha``/``limit`` are given. The runner must forward
     ``gemm1_alpha``/``gemm1_clamp_limit`` here or experts fall back to wrong SwiGLU."""
-
-    requires_group_list = True
 
     def __init__(
         self,
@@ -208,8 +184,6 @@ class NPUSwigluDeepEPKernel(BaseActivation):
 class NPUSitu(BaseActivation):
     """SiTU activation and optional INT8 requantization for grouped rows."""
 
-    requires_group_list = True
-
     def __init__(
         self,
         *,
@@ -242,8 +216,6 @@ class NPUSitu(BaseActivation):
 
 class NPUSituMXFP8Quant(BaseActivation):
     """Ascend 950 AscendC grouped SiTU with valid-row MXFP8 quantization."""
-
-    requires_group_list = True
 
     def __init__(self, *, beta: float = 4.0, linear_beta: float = 25.0):
         from sgl_kernel_npu.operators.activation import situ_mxfp8_quant
@@ -325,8 +297,6 @@ class NPUSwigluStepAndMul(BaseActivation):
 class NPUSwigluMxfp8Quant(BaseActivation):
     """DeepSeek-V4 grouped SwiGLU with MXFP8 requantization for GMM2."""
 
-    requires_group_list = True
-
     def __init__(self, limit: float):
         self._limit = float(limit)
 
@@ -358,8 +328,6 @@ class NPUSwigluMxfp8Quant(BaseActivation):
 class NPUSwigluOAIMxfp8Quant(BaseActivation):
     """Non-interleaved SwiGLU-OAI with grouped MXFP8 requantization."""
 
-    requires_group_list = True
-
     def __init__(self, *, alpha: float, beta: float, limit: float):
         import torch_npu
 
@@ -368,13 +336,26 @@ class NPUSwigluOAIMxfp8Quant(BaseActivation):
         self.beta = float(beta)
         self.limit = float(limit)
 
+    @staticmethod
+    def _as_counts(group_list: torch.Tensor, group_list_type: int) -> torch.Tensor:
+        if group_list_type == 1:
+            counts = group_list
+        elif group_list_type == 0:
+            counts = torch.diff(group_list, prepend=group_list.new_zeros(1))
+        else:
+            raise ValueError(
+                "npu_swiglu_mx_quant requires a cumulative (0) or counts (1) "
+                f"group list, got group_list_type={group_list_type}"
+            )
+        return counts.contiguous()
+
     def _apply_activation(
         self,
         hidden_states: torch.Tensor,
         group_list: torch.Tensor,
         group_list_type: int,
     ):
-        counts = _expert_counts(group_list, group_list_type).contiguous()
+        counts = self._as_counts(group_list, group_list_type)
         out, scale = self._kernel(
             hidden_states,
             group_index=counts,
@@ -386,7 +367,18 @@ class NPUSwigluOAIMxfp8Quant(BaseActivation):
             glu_bias=self.beta,
             dst_type=torch.float8_e4m3fn,
         )
-        return out, reshape_mx_scale(scale)
+        if scale.ndim == 2:
+            if scale.shape[-1] % 2:
+                raise RuntimeError(
+                    "npu_swiglu_mx_quant returned an odd number of MXFP8 scales: "
+                    f"{tuple(scale.shape)}"
+                )
+            scale = scale.reshape(scale.shape[0], scale.shape[1] // 2, 2)
+        elif scale.ndim != 3 or scale.shape[-1] != 2:
+            raise RuntimeError(
+                f"unexpected npu_swiglu_mx_quant scale shape: {tuple(scale.shape)}"
+            )
+        return out, scale
 
 
 # =============================================================================
@@ -402,7 +394,6 @@ class AllGatherActivationWrapper(BaseActivation):
 
     def __init__(self, inner: BaseActivation, dim: int = -1):
         self.inner = inner
-        self.requires_group_list = inner.requires_group_list
         self.dim = dim
 
     def _apply_activation(self, *args, **kwargs):

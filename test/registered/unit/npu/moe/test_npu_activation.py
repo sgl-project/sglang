@@ -267,9 +267,7 @@ class TestSwigluOAIMxfp8Quant(CustomTestCase):
         hidden_states = torch.zeros(5, 128)
         counts = torch.tensor([1, 2])
 
-        out, scale = activation.apply(
-            hidden_states, group_list=counts, group_list_type=1
-        )
+        out, scale = activation._apply_activation(hidden_states, counts, 1)
 
         self.assertEqual(out.shape, (5, 64))
         self.assertEqual(scale.shape, (5, 1, 2))
@@ -303,27 +301,6 @@ class TestSwigluOAIMxfp8Quant(CustomTestCase):
 
 
 class TestAllGatherWrapper(CustomTestCase):
-    def test_wrapper_preserves_grouped_activation_contract(self):
-        x, counts = torch.zeros(2, 128), torch.tensor([1, 1])
-        for inner, grouped in ((NPUSwiglu(), False), (NPUSwigluMxfp8Quant(7), True)):
-            with (
-                patch.object(
-                    act_mod, "get_parallel", return_value=SimpleNamespace(tp_size=1)
-                ),
-                patch.object(
-                    inner, "_apply_activation", return_value=(x, None)
-                ) as apply,
-            ):
-                AllGatherActivationWrapper(inner).apply(
-                    x, group_list=counts, group_list_type=1
-                )
-                if grouped:
-                    apply.assert_called_once_with(
-                        x, group_list=counts, group_list_type=1
-                    )
-                else:
-                    apply.assert_called_once_with(x)
-
     def test_single_tp_skips_gather(self):
         inner = MagicMock()
         inner._apply_activation.return_value = ("out", "scale")
