@@ -17,11 +17,23 @@ def make_kv_cache(total_slots, row_dim, dtype=fp8_dtype, device="cuda"):
     )
 
 
+def _comparable_bytes(tensor, e4m3fn):
+    data = tensor.contiguous().view(torch.uint8)
+    if not e4m3fn:
+        return data
+    # float8_e4m3fn has two NaNs, 0x7F and 0xFF. The sign of a NaN carries no
+    # value and casts disagree on it (eager keeps it, Triton on gfx950 writes
+    # 0xFF for every NaN), so either byte passes, on every GPU.
+    return data.masked_fill(data == 0xFF, 0x7F)
+
+
 def assert_bytes_equal(actual, expected, label):
-    # Integer comparison preserves NaN encodings and the sign of zero.
+    # Integer comparison preserves the sign of zero and which values are NaN.
+    # Either side may be a raw uint8 view of the cache, so both are normalized.
+    e4m3fn = torch.float8_e4m3fn in (actual.dtype, expected.dtype)
     torch.testing.assert_close(
-        actual.contiguous().view(torch.uint8),
-        expected.contiguous().view(torch.uint8),
+        _comparable_bytes(actual, e4m3fn),
+        _comparable_bytes(expected, e4m3fn),
         rtol=0,
         atol=0,
         msg=lambda message: f"{label}: {message}",
