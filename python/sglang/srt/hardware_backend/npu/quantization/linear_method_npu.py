@@ -393,9 +393,9 @@ class NPUSerializedMXFP8LinearMethod(_NPULinearMethodBase):
         weight_loader = extra_weight_attrs["weight_loader"]
 
         def load_param(param, loaded_weight, *args, **kwargs):
-            if param.dtype == torch.uint8:
+            if getattr(param, "format_ue8m0", False):
                 # Copy E8M0 exponent bytes before TP sharding can cast them.
-                if loaded_weight.dtype == torch.float8_e8m0fnu:
+                if loaded_weight.dtype == _get_float8_e8m0fnu_dtype():
                     loaded_weight = loaded_weight.view(torch.uint8)
                 elif loaded_weight.dtype != torch.uint8:
                     raise ValueError("Expected MXFP8 scales in uint8 or E8M0 format")
