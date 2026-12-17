@@ -2378,6 +2378,7 @@ class OpenAIServingChat(OpenAIServingBase):
         glm_constraint = (
             FunctionCallParser.ToolCallParserEnum.get(self.tool_call_parser)
             is Glm47MoeDetector
+            and envs.SGLANG_ENABLE_GLM47_FULL_ASSISTANT_CONSTRAINT.get()
             and bool(effective_tools)
             and request.tool_choice != "none"
             and not any(tool.function.strict for tool in effective_tools)
