@@ -201,6 +201,7 @@ def _run_both_verify(
     assert_equal: bool = True,
     check_verify_expected_token: bool = True,
     check_fingerprint: bool = True,
+    skip_unknown_stored_token: bool = False,
 ) -> None:
     launch_canary_verify_kernel(
         context=VerifyOrWriteContext(
@@ -217,6 +218,7 @@ def _run_both_verify(
         plan=plan_cuda,
         check_verify_expected_token=check_verify_expected_token,
         check_fingerprint=check_fingerprint,
+        skip_unknown_stored_token=skip_unknown_stored_token,
     )
     launch_canary_verify_kernel_torch_reference(
         context=VerifyOrWriteContext(
@@ -233,6 +235,7 @@ def _run_both_verify(
         plan=plan_ref,
         check_verify_expected_token=check_verify_expected_token,
         check_fingerprint=check_fingerprint,
+        skip_unknown_stored_token=skip_unknown_stored_token,
     )
     torch.cuda.synchronize()
 
@@ -451,6 +454,7 @@ def run_verify_diff(
     assert_equal: bool = True,
     check_verify_expected_token: bool = True,
     check_fingerprint: bool = True,
+    skip_unknown_stored_token: bool = False,
 ) -> tuple[FakeViolationLog, FakeViolationLog]:
     """Thin wrapper around ``_run_both_verify`` that creates a fresh log pair and packs (cuda, ref)
     buf/plan/source arguments into 2-tuples to drop ~8 lines of boilerplate per call site.
@@ -470,6 +474,7 @@ def run_verify_diff(
         assert_equal=assert_equal,
         check_verify_expected_token=check_verify_expected_token,
         check_fingerprint=check_fingerprint,
+        skip_unknown_stored_token=skip_unknown_stored_token,
     )
     return cuda_log, ref_log
 
