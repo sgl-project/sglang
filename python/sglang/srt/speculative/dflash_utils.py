@@ -39,7 +39,7 @@ from sglang.srt.runtime_context import (
 )
 from sglang.srt.sampling.penalties import uses_penalty
 from sglang.srt.speculative.spec_utils import sample_simulated_acc_len
-from sglang.srt.utils import is_cuda, is_npu
+from sglang.srt.utils import is_cuda, is_npu, use_intel_amx_backend
 
 _is_cuda = is_cuda()
 _is_npu = is_npu()
@@ -1027,6 +1027,8 @@ def can_dflash_slice_qkv_weight(qkv_proj: Any) -> Tuple[bool, str]:
         )
     if not hasattr(qkv_proj, "weight"):
         return False, "qkv weight tensor is missing"
+    if use_intel_amx_backend(qkv_proj):
+        return False, "AMX-packed qkv weight keeps its shape but not its row layout"
     return True, ""
 
 

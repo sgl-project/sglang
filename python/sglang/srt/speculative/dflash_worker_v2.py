@@ -185,6 +185,7 @@ from sglang.srt.utils import (
     is_hip,
     is_npu,
     is_xpu,
+    use_intel_amx_backend,
 )
 
 _is_npu = is_npu()
@@ -2503,11 +2504,25 @@ class DFlashWorkerV2(BaseSpecWorker):
         def _cast_hs(x: torch.Tensor) -> torch.Tensor:
             return x if x.dtype == weight_dtype else x.to(weight_dtype)
 
+        amx_packed = use_intel_amx_backend(lm_head)
+
+        def _row_logits(hs: torch.Tensor, rows: slice) -> torch.Tensor:
+            if amx_packed:
+                # Packed rows are interleaved - select them from the logits
+                logits = torch.ops.sgl_kernel.weight_packed_linear(
+                    hs,
+                    weight,
+                    None,  # bias
+                    True,  # is_vnni
+                )
+                return logits[:, rows]
+            return torch.matmul(hs, weight[rows].T)
+
         if not hasattr(lm_head, "shard_indices"):
             for start in range(0, num_tokens, int(chunk_size)):
                 end = min(num_tokens, start + int(chunk_size))
                 hs = _cast_hs(hidden_states[start:end])
-                logits = torch.matmul(hs, weight.T)
+                logits = _row_logits(hs, slice(None))
                 out_tokens[start:end] = torch.argmax(logits, dim=-1).to(torch.long)
             return out_tokens
 
@@ -2562,7 +2577,7 @@ class DFlashWorkerV2(BaseSpecWorker):
                 end = min(num_tokens, start + fast_chunk_size)
                 hs = _cast_hs(hidden_states[start:end])
                 if num_org > 0:
-                    base_logits = torch.matmul(hs, weight[:num_org].T)
+                    base_logits = _row_logits(hs, slice(num_org))
                     local_max, local_arg = _ensure_local_reduce_buffers(
                         end - start, base_logits.dtype, hs.device
                     )
@@ -2580,7 +2595,7 @@ class DFlashWorkerV2(BaseSpecWorker):
 
             # Base vocab logits.
             if num_org > 0:
-                base_logits = torch.matmul(hs, weight[:num_org].T)
+                base_logits = _row_logits(hs, slice(num_org))
                 local_max, local_arg = _ensure_local_reduce_buffers(
                     chunk_len, base_logits.dtype, hs.device
                 )
@@ -2600,8 +2615,8 @@ class DFlashWorkerV2(BaseSpecWorker):
             if num_added > 0:
                 added_slice_start = num_org_padded
                 added_slice_end = num_org_padded + num_added
-                added_logits = torch.matmul(
-                    hs, weight[added_slice_start:added_slice_end].T
+                added_logits = _row_logits(
+                    hs, slice(added_slice_start, added_slice_end)
                 )
                 added_max, added_arg = torch.max(added_logits, dim=-1)
                 use_added = added_max > local_max
