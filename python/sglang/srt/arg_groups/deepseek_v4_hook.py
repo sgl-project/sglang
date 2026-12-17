@@ -50,6 +50,20 @@ def _attention_is_tensor_parallel(cfg) -> bool:
     return attn_tp_size > 1
 
 
+def _warn_dp_breakable_prefill_on_hip(cfg) -> None:
+    if (
+        get_platform().is_hip
+        and attn_dp_enabled_of(cfg)
+        and cfg.cuda_graph_config.prefill.backend == Backend.BREAKABLE
+    ):
+        logger.warning(
+            "DP attention with --cuda-graph-backend-prefill breakable pads every "
+            "DP rank to one shared prefill graph bucket; on ROCm this can be "
+            "slower than eager prefill for long inputs. Use "
+            "--cuda-graph-backend-prefill disabled if prefill throughput matters."
+        )
+
+
 def _default_dsv4_attention_backend(server_args: ServerArgs) -> str:
     from sglang.srt.utils.device import is_sm100_supported
 
@@ -469,6 +483,7 @@ def validate_deepseek_v41_features(server_args: ServerArgs) -> None:
                 "both servers use the same block size and target/draft KV layout."
             )
 
+    _warn_dp_breakable_prefill_on_hip(cfg)
     incompatible = (
         (
             "LoRA without --lora-backend triton_v2",

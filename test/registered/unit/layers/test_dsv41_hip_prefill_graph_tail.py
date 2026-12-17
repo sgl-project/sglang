@@ -13,9 +13,11 @@ from sglang.srt.layers.attention.deepseek_v4_backend_hip_radix import (
     DeepseekV4HipRadixBackend,
     DSV4Metadata,
 )
+from sglang.srt.model_executor.cuda_graph_config import Backend
 from sglang.srt.model_executor.forward_mode import CaptureHiddenMode, ForwardMode
 from sglang.srt.models import deepseek_v4_replay_tail as replay_tail
 from sglang.srt.models.deepseek_v4_mhc import HcPending, HcState
+from sglang.srt.runtime_context import override_platform
 from sglang.srt.speculative.spec_info import SpeculativeAlgorithm
 from sglang.test.ci.ci_register import register_amd_ci
 from sglang.test.test_utils import CustomTestCase
@@ -205,7 +207,7 @@ class TestHipPrefillGraphLiveWidth(CustomTestCase):
     """The full rows' metadata spans the live context at any length, and a replay
     leaves the graph bucket's capture-time metadata in place."""
 
-    def _replay(self, *, seq_len, with_tail=False):
+    def _replay(self, *, seq_len, with_tail=False, dp_padded=False):
         backend = _backend()
         backend.low_ratios = (1, 2)
         backend._opus_prefill_state = None
@@ -215,7 +217,9 @@ class TestHipPrefillGraphLiveWidth(CustomTestCase):
         def build(forward_batch, *, max_seq_len_override):
             widths.append(max_seq_len_override)
             return DSV4Metadata(
-                core_attn_metadata=SimpleNamespace(swa_out_cache_loc=None),
+                core_attn_metadata=SimpleNamespace(
+                    swa_out_cache_loc=None, raw_out_loc=forward_batch.out_cache_loc
+                ),
                 indexer_metadata=None,
             )
 
@@ -241,7 +245,7 @@ class TestHipPrefillGraphLiveWidth(CustomTestCase):
         # A user-set --cuda-graph-prefill-max-context no longer pins the width.
         live.max_seq_len_override = static.max_seq_len_override = 16384
         backend.prepare_forward_metadata_for_breakable_cuda_graph_replay(
-            capture, live, static_forward_batch=static
+            capture, static if dp_padded else live, static_forward_batch=static
         )
         return backend, capture, captured_core, captured_loc, widths, static
 
@@ -264,8 +268,71 @@ class TestHipPrefillGraphLiveWidth(CustomTestCase):
         self.assertEqual(backend.built[-1]["max_seq_len"], 200_000)
         self.assertEqual(backend._bcg_tail_metadata, {})
 
+    def test_dp_padded_replay_builds_only_the_live_rows(self):
+        """Attention DP pads the live batch to the graph bucket, but the breaks cut
+        their inputs to the live rows; the break-time metadata covers only those."""
+        backend, _, _, _, _, static = self._replay(seq_len=1300, dp_padded=True)
+        raw_out_loc = backend.forward_metadata.core_attn_metadata.raw_out_loc
+        self.assertEqual(raw_out_loc.shape[0], 300)
+        self.assertTrue(torch.equal(raw_out_loc, static.out_cache_loc[:300]))
+
     def test_no_default_replay_limit(self):
         self.assertIsNone(_backend().prefill_cuda_graph_default_max_seq_len)
+
+
+class TestHipDpPrefillGraphWarning(CustomTestCase):
+    """Only HIP with DP attention and breakable prefill graphs warns."""
+
+    _HOOK = "sglang.srt.arg_groups.deepseek_v4_hook"
+
+    def _validate(
+        self, *, is_hip=True, attn_dp_size=4, prefill_backend=Backend.BREAKABLE
+    ):
+        from sglang.srt.arg_groups.deepseek_v4_hook import (
+            validate_deepseek_v41_features,
+        )
+
+        cfg = SimpleNamespace(
+            dsv4_attn_backend="flashmla",
+            cuda_graph_config=SimpleNamespace(
+                prefill=SimpleNamespace(backend=prefill_backend)
+            ),
+            enable_encoder_swa_bounded_replay=False,
+            speculative_algorithm=None,
+            enable_hisparse=False,
+            enable_two_batch_overlap=False,
+            pp_size=1,
+            disaggregation_mode="null",
+            attn_dp_size=attn_dp_size,
+            ep_join_mode=None,
+            tp_size=4,
+            attn_cp_size=1,
+            enable_prefill_cp=False,
+            moe_a2a_backend="none",
+            enable_decoder_swa_bounded_replay=False,
+        )
+        model_config = SimpleNamespace(
+            hf_config=SimpleNamespace(model_type="deepseek_v41")
+        )
+        with (
+            override_platform(is_hip=is_hip, is_cuda=not is_hip),
+            patch(f"{self._HOOK}.resolving_view", return_value=cfg),
+            patch(f"{self._HOOK}.model_config_of", return_value=model_config),
+        ):
+            validate_deepseek_v41_features(None)
+
+    def test_warns_only_for_dp_attention_with_breakable_prefill_on_hip(self):
+        with self.assertLogs(self._HOOK, level="WARNING") as logs:
+            self._validate()
+        self.assertEqual(len(logs.records), 1)
+        self.assertIn("--cuda-graph-backend-prefill disabled", logs.output[0])
+        for case in (
+            dict(attn_dp_size=1),
+            dict(prefill_backend=Backend.DISABLED),
+            dict(is_hip=False),
+        ):
+            with self.subTest(**case), self.assertNoLogs(self._HOOK, level="WARNING"):
+                self._validate(**case)
 
 
 class TestHipPrefillGraphTailSwitch(CustomTestCase):

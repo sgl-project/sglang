@@ -93,6 +93,7 @@ from sglang.srt.layers.attention.dsv4.metadata import (
     PagedIndexerMetadata,
     copy_metadata,
     maybe_copy_inplace,
+    unpadded_batch,
 )
 from sglang.srt.layers.attention.dsv4.sparse_prefill_utils import (
     SparsePrefillChunkCache,
@@ -2673,8 +2674,9 @@ class DeepseekV4HipRadixBackend(
         # rebind would pin one live-width build per bucket): only the target, which
         # the captured stores read by address, is refreshed in place.
         max_seq_len = self._graph_metadata_max_seq_len(forward_batch)
+        # DP attention pads the live batch; the breaks read only its live rows.
         live = self._prefill_metadata_for_batch(
-            forward_batch, max_seq_len_override=max_seq_len
+            unpadded_batch(forward_batch), max_seq_len_override=max_seq_len
         )
         self.prefill_graph_replay_batch = forward_batch
         self.forward_metadata = live
