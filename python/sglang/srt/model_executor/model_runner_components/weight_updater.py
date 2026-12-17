@@ -101,6 +101,16 @@ def _unsupported_derived_weight_cache_error(
     return None
 
 
+def derived_weight_copy_names(model: torch.nn.Module) -> frozenset:
+    """Parameters a draft derives from the target; a direct update rewrites them
+    from the target instead of writing them."""
+    return frozenset(
+        name
+        for name, param in model.named_parameters()
+        if getattr(param, "derived_weight_copy", False)
+    )
+
+
 def _direct_weight_update_error(model: torch.nn.Module) -> Optional[str]:
     """Direct updates skip the model's ``load_weights`` and ``post_load_weights``,
     so buffers those hooks rebuild in place would keep serving the old weights."""
@@ -674,6 +684,11 @@ def _model_load_weights_direct(model, named_tensors: List[Tuple[str, torch.Tenso
     resolved: List[Tuple[torch.nn.Parameter, torch.Tensor]] = []
     for name, tensor in named_tensors:
         param = params_dict[name]
+        # A draft's copy of a target weight (packed differently) is re-derived from
+        # the target after the update, not written here. Writing the draft alone
+        # would be lost to that refresh, so the caller screens it out first.
+        if getattr(param, "derived_weight_copy", False):
+            continue
         if not (param.numel() == 1 and tensor.numel() == 1):
             assert param.size() == tensor.size(), (
                 f"Attempted to load weight ({tensor.size()}) "
