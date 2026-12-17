@@ -2,11 +2,11 @@
 
 import functools
 import logging
-from collections.abc import Iterator
-from contextlib import contextmanager
+from collections.abc import Hashable, Iterator, Mapping, Sequence
+from contextlib import AbstractContextManager, contextmanager, nullcontext
 from contextvars import ContextVar
 from dataclasses import dataclass
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, TypeVar
 
 import msgspec
 import torch
@@ -220,6 +220,43 @@ def replay_prefill_attention_breaks(
     finally:
         _replay.reset(reset_token)
     replay.check_complete()
+
+
+_GraphKey = TypeVar("_GraphKey", bound=Hashable)
+
+
+def restoring_prefill_attention_breaks(
+    captured: Mapping[_GraphKey, PrefillAttentionBreaks],
+) -> dict[_GraphKey, PrefillAttentionBreaks]:
+    """The captured graphs whose replay must restore attention state. A graph
+    whose breaks all saw the defaults replays without the restore."""
+    return {key: breaks for key, breaks in captured.items() if breaks.needs_restore()}
+
+
+def captured_mha_companion_layers(
+    captured: Mapping[_GraphKey, PrefillAttentionBreaks],
+    mha_companion_layers: Sequence[object | None],
+) -> list[object]:
+    """The MHA companion layers that any captured graph registered a break for."""
+    return [
+        layer
+        for layer in mha_companion_layers
+        if layer is not None
+        and any(layer in breaks.states for breaks in captured.values())
+    ]
+
+
+def prefill_attention_replay_scope(
+    restoring: Mapping[_GraphKey, PrefillAttentionBreaks], graph: _GraphKey
+) -> AbstractContextManager[None]:
+    """The scope one replay of ``graph`` runs in: restoring its captured
+    attention state at each break if ``graph`` is among the ``restoring``
+    graphs, and nothing otherwise. Full graphs record no breaks, so they
+    always replay without the restore."""
+    breaks = restoring.get(graph) if restoring else None
+    if breaks is None:
+        return nullcontext()
+    return replay_prefill_attention_breaks(breaks, graph)
 
 
 @functools.cache

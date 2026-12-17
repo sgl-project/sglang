@@ -172,9 +172,11 @@ from sglang.srt.model_executor.runner_utils.pool import (
 )
 from sglang.srt.model_executor.runner_utils.prefill_graph import (
     PrefillAttentionBreaks,
+    captured_mha_companion_layers,
+    prefill_attention_replay_scope,
     prefill_graph_scope,
     record_prefill_attention_breaks,
-    replay_prefill_attention_breaks,
+    restoring_prefill_attention_breaks,
 )
 from sglang.srt.model_executor.runner_utils.shared_read_event import (
     maybe_publish_prefill_shared_read_done,
@@ -1991,18 +1993,11 @@ class PrefillCudaGraphRunner(BaseCudaGraphRunner):
 
     def _publish_attention_breaks(self) -> None:
         captured = self._attention_breaks
-        restoring = {
-            shape_key: breaks
-            for shape_key, breaks in captured.items()
-            if breaks.needs_restore()
-        }
+        restoring = restoring_prefill_attention_breaks(captured)
         self._attention_breaks = MappingProxyType(restoring)
-        companion_layers = [
-            layer
-            for layer in self.mha_companion_layers
-            if layer is not None
-            and any(layer in breaks.states for breaks in captured.values())
-        ]
+        companion_layers = captured_mha_companion_layers(
+            captured, self.mha_companion_layers
+        )
         self._captured_mha_companion = bool(companion_layers)
         if restoring:
             logger.info(
@@ -2629,18 +2624,8 @@ class PrefillCudaGraphRunner(BaseCudaGraphRunner):
                     ).slice_for(1, static_num_tokens),
                     deepstack_embeds=layer_kwargs.get("input_deepstack_embeds"),
                 )
-            # Full graphs record no breaks, and neither need graphs whose breaks
-            # all saw the default state; both replay without the restore.
-            attention_breaks = (
-                self._attention_breaks.get(shape_key)
-                if self._attention_breaks
-                else None
-            )
-            if attention_breaks is None:
+            with prefill_attention_replay_scope(self._attention_breaks, shape_key):
                 hs = self.backend.replay(shape_key, static_forward_batch, **kwargs)
-            else:
-                with replay_prefill_attention_breaks(attention_breaks, shape_key):
-                    hs = self.backend.replay(shape_key, static_forward_batch, **kwargs)
             hs = self._restore_qwen_bcg_hc_output(hs)
             return _slice_output_rows(hs, raw_num_tokens) if full_path else hs
 
