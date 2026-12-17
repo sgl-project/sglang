@@ -57,6 +57,7 @@ PYTHON_ONLY_REQUEST_FIELDS = frozenset(
         "http_worker_ipc",
         "image_max_dynamic_patch",
         "input_embeds",
+        "is_chat_prompt",
         "log_metrics",
         "lora_id",
         "max_dynamic_patch",

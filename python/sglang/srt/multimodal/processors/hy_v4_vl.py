@@ -155,7 +155,7 @@ class HYV4VLMultimodalProcessor(SGLangBaseProcessor):
                 f"{re.escape(self.video_placeholder)}|{re.escape(VIDEO_MARKER)}"
             ),
         ).build(_processor)
-        # Chat templates emit full image placeholders. Bare <image> in message text is literal.
+        # The native Hy4 template wraps images and leaves literal <image> text intact.
         self.chat_mm_tokens = MultimodalSpecialTokens(
             image_token=self.image_placeholder,
             image_token_id=hf_config.image_token_id,
@@ -245,10 +245,25 @@ class HYV4VLMultimodalProcessor(SGLangBaseProcessor):
             token_ids, skip_special_tokens=False, clean_up_tokenization_spaces=False
         )
 
+    def _uses_full_image_placeholder(self, prompt) -> bool:
+        # Conversation templates such as ChatML emit only bare <image> markers.
+        if isinstance(prompt, list):
+            return self.mm_tokens.image_token_id in prompt
+        return isinstance(prompt, str) and self.image_placeholder in prompt
+
     def _canonicalize_prompt(
         self, input_text, num_images: int, num_videos: int, rid, is_chat_prompt=False
     ) -> tuple[str, Optional[List[int]]]:
         canonical_ids = None
+        if (
+            is_chat_prompt
+            and num_images
+            and not self._uses_full_image_placeholder(input_text)
+        ):
+            # In ChatML the closing ">" can share a token with the following newline.
+            if isinstance(input_text, list):
+                input_text = self._decode_text_run(input_text)
+            is_chat_prompt = False
         if isinstance(input_text, list):
             text, canonical_ids, counts = self._normalize_id_prompt(
                 input_ids=input_text,
@@ -375,6 +390,12 @@ class HYV4VLMultimodalProcessor(SGLangBaseProcessor):
                 rid=request_obj.rid,
                 is_chat_prompt=is_chat_prompt,
             )
+        elif (
+            is_chat_prompt
+            and image_data
+            and not self._uses_full_image_placeholder(input_text)
+        ):
+            mm_tokens = self.mm_tokens
         base_output = await self.load_mm_data(
             prompt=input_text,
             image_data=image_data,
