@@ -165,7 +165,8 @@ logger = logging.getLogger(__name__)
 
 @contextmanager
 def device_loading_context(module: torch.nn.Module, target_device: torch.device):
-    if target_device.type == "cpu":
+    # The NPU pager owns per-projection staging and retains its device slots.
+    if target_device.type == "cpu" or hasattr(module, "npu_expert_pages"):
         yield module
         return
 
@@ -833,6 +834,28 @@ class DefaultModelLoader(BaseModelLoader):
                 weights_iterator = fastsafetensors_weights_iterator(
                     hf_weights_files,
                     enable_gds=enable_gds,
+                    drop_cache_after_load=weight_loader_drop_cache_after_load,
+                )
+            elif (
+                _is_npu
+                and get_exec().moe.enable_paged_experts
+                and not weight_loader_disable_mmap
+                and not use_multithread
+                and source.model_config is not None
+                and not source.model_config.is_draft_model
+                and any(
+                    arch
+                    in ("KimiK3ForConditionalGeneration", "KimiK3LinearForCausalLM")
+                    for arch in source.model_config.hf_config.architectures or ()
+                )
+            ):
+                from sglang.srt.hardware_backend.npu.moe.paged_loader import (
+                    paged_k3_weights,
+                )
+
+                weights_iterator = paged_k3_weights(
+                    hf_weights_files,
+                    source.model_config.hf_text_config.num_experts,
                     drop_cache_after_load=weight_loader_drop_cache_after_load,
                 )
             elif use_multithread:

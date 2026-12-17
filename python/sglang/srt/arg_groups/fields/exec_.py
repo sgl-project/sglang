@@ -1195,7 +1195,9 @@ class ExecMoe(msgspec.Struct):
     # -------------------------------------------------------------------------
     enable_paged_experts: A[
         bool,
-        "Keep only --paged-experts-num-resident (K) routed experts per MoE layer on the GPU and "
+        "On Ascend with ModelSlim W4A8 and DeepEP, page active local experts into a "
+        "single set of buffers shared across layers. Use automatic slots and MoE TP=1. "
+        "On CUDA, keep only --paged-experts-num-resident (K) routed experts per MoE layer and "
         "page the rest from pinned host memory on demand. Single GPU; the experts must run on the "
         "triton or Marlin MoE runner (supported quantizations: see the Paged Experts docs). "
         "Decode CUDA graphs (full backend) are captured up to K // top_k requests; prefill "

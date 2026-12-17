@@ -81,7 +81,13 @@ class ModelSlimW4A8Int8MoE(ModelSlimMoEScheme):
 
         # ---- weight ----
         weight = torch.nn.Parameter(
-            torch.empty(num_experts, out_features, in_features, dtype=torch.int8),
+            torch.empty(
+                num_experts,
+                out_features,
+                in_features,
+                dtype=torch.int8,
+                device="cpu" if hasattr(layer, "npu_expert_pages") else None,
+            ),
             requires_grad=False,
         )
         layer.register_parameter(f"{prefix}_weight", weight)

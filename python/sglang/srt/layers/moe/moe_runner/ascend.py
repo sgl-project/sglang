@@ -343,6 +343,9 @@ class AscendRunnerCore(MoeRunnerCore):
         original_dtype = torch.float16 if x.dtype == torch.float16 else torch.bfloat16
         expert_tokens = runner_input.expert_tokens
         group_list_type = runner_input.group_list_type
+        pages = getattr(self.config.layer, "npu_expert_pages", None)
+        if pages is not None:
+            pages.page_in(quant_info, expert_tokens, group_list_type)
 
         w13_kernel = self.config.layer.w13_kernel
 

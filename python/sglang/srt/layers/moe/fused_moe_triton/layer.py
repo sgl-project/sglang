@@ -609,7 +609,16 @@ class FusedMoE(torch.nn.Module):
                     self.use_flashinfer_trtllm_moe,
                     self.use_deep_gemm,
                 )
-            if get_exec().moe.enable_paged_experts:
+            if _is_npu and get_exec().moe.enable_paged_experts:
+                # DSpark drafts keep their own resident weights. Only the target
+                # shares staging slots across sequential MoE layers.
+                if not self.is_draft:
+                    from sglang.srt.hardware_backend.npu.moe.paged_experts import (
+                        PagedW4A8,
+                    )
+
+                    self.npu_expert_pages = PagedW4A8(self)
+            elif get_exec().moe.enable_paged_experts:
                 from sglang.srt.layers.moe.paged_experts import make_for_layer
 
                 self.quant_method = make_for_layer(
