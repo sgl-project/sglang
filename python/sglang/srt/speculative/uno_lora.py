@@ -43,6 +43,19 @@ def init_uno_lora_manager(
             "are not implemented."
         )
 
+    lora_backend = uno_lora_backend_for_device(model_runner.device)
+    if lora_backend == "uno_ascend":
+        if model_runner.model_config.is_hybrid_swa:
+            raise ValueError(
+                "UNO on Ascend does not support hybrid sliding-window attention. "
+                "Its decode graph replay requires a compatible KV-length binding."
+            )
+        if model_runner.model_config.model_is_mrope:
+            raise ValueError(
+                "UNO on Ascend does not support models with MRoPE. "
+                "Its draft and verification batches do not carry MRoPE positions."
+            )
+
     lora_path = get_spec().uno_lora_path
 
     uno_ref = LoRARef(
@@ -62,7 +75,7 @@ def init_uno_lora_manager(
         load_config=model_runner.load_config,
         dtype=model_runner.dtype,
         server_args=model_runner.server_args,
-        lora_backend=uno_lora_backend_for_device(model_runner.device),
+        lora_backend=lora_backend,
         # Infer these from the one trained adapter.
         max_lora_rank=None,
         target_modules=None,

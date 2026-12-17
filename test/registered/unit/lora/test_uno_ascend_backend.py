@@ -20,9 +20,9 @@ register_npu_ci(est_time=15, suite="nightly-test-1-npu-a3", nightly=True)
 
 class TestUnoAscendLoRA(CustomTestCase):
     def setUp(self):
-        self.backend = UnoAscendLoRABackend.__new__(UnoAscendLoRABackend)
-        self.backend.device = torch.device("cpu")
-        self.backend.max_loras_per_batch = 2
+        self.backend = UnoAscendLoRABackend(
+            max_device_loras=2, device=torch.device("cpu")
+        )
 
     def prepare(self, bs, rank, *, reverse=False):
         base, adapter = (1, 0) if reverse else (0, 1)

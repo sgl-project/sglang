@@ -45,9 +45,37 @@ class TestUnoInactiveLoRABatch(CustomTestCase):
         hybrid.assert_called_once_with(runner.model_config)
         manager.assert_not_called()
 
+    def test_ascend_rejects_unsupported_attention_before_loading_adapter(self):
+        module = "sglang.srt.speculative.uno_lora"
+        for is_hybrid_swa, model_is_mrope, message in (
+            (True, False, "hybrid sliding-window attention"),
+            (False, True, "MRoPE"),
+        ):
+            runner = SimpleNamespace(
+                device="npu:0",
+                model_config=SimpleNamespace(
+                    is_hybrid_swa=is_hybrid_swa, model_is_mrope=model_is_mrope
+                ),
+            )
+            with (
+                self.subTest(message=message),
+                patch(module + ".mambaish_config", return_value=None),
+                patch(
+                    module + ".get_spec",
+                    side_effect=AssertionError("adapter configuration read"),
+                ) as spec,
+                patch(module + ".LoRAManager") as manager,
+                self.assertRaisesRegex(ValueError, message),
+            ):
+                init_uno_lora_manager(runner)
+            spec.assert_not_called()
+            manager.assert_not_called()
+
     def test_full_attention_model_loads_the_internal_npu_adapter(self):
         runner = SimpleNamespace(
-            model_config=SimpleNamespace(hf_config=object()),
+            model_config=SimpleNamespace(
+                hf_config=object(), is_hybrid_swa=False, model_is_mrope=False
+            ),
             model=object(),
             load_config=None,
             dtype=torch.bfloat16,
@@ -78,7 +106,7 @@ class TestUnoInactiveLoRABatch(CustomTestCase):
         self.assertEqual(uno_lora_backend_for_device("cuda"), "uno_cublas")
 
     def test_ascend_explicit_segments_preserve_uno_row_order(self):
-        backend = AscendLoRABackend(max_loras_per_batch=2, device=torch.device("cpu"))
+        backend = AscendLoRABackend(max_device_loras=2, device=torch.device("cpu"))
         backend.prepare_lora_token_segments(
             segment_lens=[1, 3, 1, 3],
             weight_indices=[0, 1, 0, 1],

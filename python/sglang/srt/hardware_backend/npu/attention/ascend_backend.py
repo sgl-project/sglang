@@ -118,7 +118,6 @@ def _is_ngram_verify(spec_info: Optional[SpecInput]) -> bool:
     )
 
 
-
 def _is_uno_forward(spec_info: Optional[SpecInput]) -> bool:
     return spec_info is not None and spec_info.spec_input_type in {
         SpecInputType.UNO_DRAFT,
