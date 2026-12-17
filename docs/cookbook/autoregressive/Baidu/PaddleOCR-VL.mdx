@@ -65,7 +65,7 @@ import { Playground } from "/src/snippets/_playground.jsx";
 
 SGLang serves **this model**, which is the recognition stage of PaddleOCR's document-parsing pipeline — not the pipeline itself. Layout and region detection, cropping, reading order and the assembly of markdown or JSON stay in PaddleOCR, which calls a model endpoint once per region. That split is why the model is prompt-conditioned rather than instruction-following: the caller decides whether a crop is a table, a formula or a chart (§3.1), and SGLang is the backend that answers.
 
-All three releases share an identical `config.json` (same `PaddleOCRVLForConditionalGeneration` architecture, same tower and backbone dimensions), so one SGLang recipe serves every variant and only the model path changes.
+All four releases share the same recognition architecture (same `PaddleOCRVLForConditionalGeneration` architecture, same tower and backbone dimensions), so one SGLang recipe serves every variant and only the model path changes.
 
 <table style={{width: "100%", borderCollapse: "collapse", tableLayout: "fixed"}}>
   <thead>
@@ -77,11 +77,16 @@ All three releases share an identical `config.json` (same `PaddleOCRVLForConditi
   </thead>
   <tbody>
     <tr>
-      <td style={{padding: "9px 12px"}}><strong><a href="https://huggingface.co/PaddlePaddle/PaddleOCR-VL-1.6">PaddleOCR-VL-1.6</a></strong></td>
+      <td style={{padding: "9px 12px"}}><strong><a href="https://huggingface.co/PaddlePaddle/PaddleOCR-VL-1.8">PaddleOCR-VL-1.8</a></strong></td>
       <td style={{padding: "9px 12px", textAlign: "right"}}>0.9B</td>
-      <td style={{padding: "9px 12px"}}>Latest. Best tables, Chinese characters and seals; drop-in for 1.5.</td>
+      <td style={{padding: "9px 12px"}}>Latest. Same recognition architecture as 1.5/1.6 with updated weights; drop-in for 1.6.</td>
     </tr>
     <tr style={{backgroundColor: "rgba(255,255,255,0.02)"}}>
+      <td style={{padding: "9px 12px"}}><strong><a href="https://huggingface.co/PaddlePaddle/PaddleOCR-VL-1.6">PaddleOCR-VL-1.6</a></strong></td>
+      <td style={{padding: "9px 12px", textAlign: "right"}}>0.9B</td>
+      <td style={{padding: "9px 12px"}}>Previous generation. Best tables, Chinese characters and seals; pin it if you have calibrated against its output.</td>
+    </tr>
+    <tr>
       <td style={{padding: "9px 12px"}}><strong><a href="https://huggingface.co/PaddlePaddle/PaddleOCR-VL-1.5">PaddleOCR-VL-1.5</a></strong></td>
       <td style={{padding: "9px 12px", textAlign: "right"}}>0.9B</td>
       <td style={{padding: "9px 12px"}}>Previous generation; pin it if you have calibrated against its output.</td>
@@ -96,7 +101,7 @@ All three releases share an identical `config.json` (same `PaddleOCRVLForConditi
 
 **Recommended generation:** greedy decoding (`temperature=0`) with a per-page `max_tokens` budget — the model card uses 512 for a single region and the reference server allows more for a full page. These are informational; do not hardcode them in library code.
 
-**Resources:** [Hugging Face](https://huggingface.co/PaddlePaddle/PaddleOCR-VL-1.6) · [PaddleOCR on GitHub](https://github.com/PaddlePaddle/PaddleOCR)
+**Resources:** [Hugging Face](https://huggingface.co/PaddlePaddle/PaddleOCR-VL-1.8) · [PaddleOCR on GitHub](https://github.com/PaddlePaddle/PaddleOCR)
 
 ## 2. Configuration Tips
 
@@ -200,7 +205,7 @@ from openai import OpenAI
 client = OpenAI(base_url="http://localhost:30000/v1", api_key="EMPTY")
 
 response = client.chat.completions.create(
-    model="PaddlePaddle/PaddleOCR-VL-1.6",
+    model="PaddlePaddle/PaddleOCR-VL-1.8",
     messages=[
         {
             "role": "user",
@@ -259,7 +264,7 @@ def render(page, dpi=200):
 
 def parse(page_png_b64):
     response = client.chat.completions.create(
-        model="PaddlePaddle/PaddleOCR-VL-1.6",
+        model="PaddlePaddle/PaddleOCR-VL-1.8",
         messages=[
             {
                 "role": "user",

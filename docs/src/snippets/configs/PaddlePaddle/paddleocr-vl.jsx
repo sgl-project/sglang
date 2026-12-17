@@ -1,9 +1,9 @@
 // PaddleOCR-VL cookbook config. Consumed by _deployment.jsx + _playground.jsx.
 //
-// All three releases (0.9B / 1.5 / 1.6) ship an identical `config.json` — same
-// PaddleOCRVLForConditionalGeneration architecture, same SigLIP tower and
-// ERNIE-4.5-0.3B backbone — so one recipe serves every variant and only the HF
-// slug changes.
+// All four releases (0.9B / 1.5 / 1.6 / 1.8) ship the same recognition
+// architecture — same PaddleOCRVLForConditionalGeneration architecture, same
+// SigLIP tower and ERNIE-4.5-0.3B backbone — so one recipe serves every
+// variant and only the HF slug changes.
 
 export const config = {
   modelName: "PaddleOCR-VL",
@@ -11,7 +11,8 @@ export const config = {
   supportedHardware: ["h100", "h200", "b200"],
 
   variants: [
-    { id: "v16", label: "1.6", subtitle: "Latest" },
+    { id: "v18", label: "1.8", subtitle: "Latest" },
+    { id: "v16", label: "1.6" },
     { id: "v15", label: "1.5" },
     { id: "v09", label: "0.9B", subtitle: "Original" },
   ],
@@ -20,6 +21,7 @@ export const config = {
   nodesOptions: [{ id: "single", label: "Single Node" }],
 
   modelNames: {
+    "v18|bf16": "PaddlePaddle/PaddleOCR-VL-1.8",
     "v16|bf16": "PaddlePaddle/PaddleOCR-VL-1.6",
     "v15|bf16": "PaddlePaddle/PaddleOCR-VL-1.5",
     "v09|bf16": "PaddlePaddle/PaddleOCR-VL",
@@ -98,6 +100,67 @@ export const config = {
   },
 
   cells: [
+    // ==== 1.8 ====
+    {
+      match: {
+        hw: "h100",
+        variant: "v18",
+        quant: "bf16",
+        strategy: "balanced",
+        nodes: "single",
+      },
+      env: [],
+      flags: [
+        "--model-path {{MODEL_NAME}}",
+        "--context-length 16384",
+        "--mem-fraction-static 0.8",
+        "--chunked-prefill-size 16384",
+        "--max-prefill-tokens 32768",
+        "--enable-mixed-chunk",
+        "--host {{HOST_IP}}",
+        "--port {{PORT}}",
+      ],
+    },
+    {
+      match: {
+        hw: "h200",
+        variant: "v18",
+        quant: "bf16",
+        strategy: "balanced",
+        nodes: "single",
+      },
+      env: [],
+      flags: [
+        "--model-path {{MODEL_NAME}}",
+        "--context-length 16384",
+        "--mem-fraction-static 0.8",
+        "--chunked-prefill-size 16384",
+        "--max-prefill-tokens 32768",
+        "--enable-mixed-chunk",
+        "--host {{HOST_IP}}",
+        "--port {{PORT}}",
+      ],
+    },
+    {
+      match: {
+        hw: "b200",
+        variant: "v18",
+        quant: "bf16",
+        strategy: "balanced",
+        nodes: "single",
+      },
+      env: [],
+      flags: [
+        "--model-path {{MODEL_NAME}}",
+        "--context-length 16384",
+        "--mem-fraction-static 0.8",
+        "--chunked-prefill-size 16384",
+        "--max-prefill-tokens 32768",
+        "--enable-mixed-chunk",
+        "--host {{HOST_IP}}",
+        "--port {{PORT}}",
+      ],
+    },
     // ==== 1.6 ====
     {
       match: {
