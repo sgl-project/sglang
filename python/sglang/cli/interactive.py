@@ -12,7 +12,9 @@ from importlib import resources
 from pathlib import Path
 from typing import NoReturn
 
+from sglang.cli.main import COOKBOOK_URL
 from sglang.srt.utils.device import get_device_count, get_device_name, is_hip
+from sglang.version import __version__
 
 # The Guide launches the first of these the Cookbook has for the machine.
 MODES = ("balanced", "low-latency", "high-throughput")
@@ -21,8 +23,10 @@ NO_MODE_MESSAGE = (
     "using the recommended default configuration."
 )
 NO_RECIPE_MESSAGE = (
-    "The Cookbook has no command for {model} yet; launching it with the default flags."
+    "No recipe for {model} in SGLang {version}. Using default flags. "
+    f"See {COOKBOOK_URL} for day-0 builds."
 )
+LOCAL_PATH_MESSAGE = "{model} is a local path. Using default flags."
 NO_MATCH_MESSAGE = (
     "The Cookbook has no command for {model} on {machine} (it has {available}); "
     "launching it with the default flags. To pick fewer GPUs, set {devices_env}."
@@ -61,7 +65,8 @@ def recipes_for_this_machine(model: str) -> list[dict]:
     """Cookbook commands for `model` on the visible GPUs; says so when there are none."""
     recipes = _load_recipes(model)
     if not recipes:
-        _log(NO_RECIPE_MESSAGE.format(model=model))
+        message = LOCAL_PATH_MESSAGE if os.path.exists(model) else NO_RECIPE_MESSAGE
+        _log(message.format(model=model, version=__version__))
         return []
     device_name, gpus = _detect_gpus()
     hardware = _hardware_ids(device_name)
