@@ -333,7 +333,7 @@ model-weights or cache mounts from the original command, and drop `-e ASCEND_VIS
 NAME=sglang
 IMAGE=swr.cn-southwest-2.myhuaweicloud.com/base_image/dockerhub/lmsysorg/sglang:cann9.2.0-a3-B060
 
-# A full A3 Series node exposes /dev/davinci0 through /dev/davinci15 (ids are DIE-level)
+# A full A3 Series node exposes /dev/davinci0 through /dev/davinci15 (one id per die)
 docker run -itd --shm-size=16g --name "$NAME" \
 --privileged=true --net=host \
 -v /var/queue_schedule:/var/queue_schedule \
