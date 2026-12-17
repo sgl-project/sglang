@@ -131,6 +131,7 @@ from sglang.srt.runtime_context import (
     get_spec,
 )
 from sglang.srt.server_args import ServerArgs
+from sglang.srt.utils.device import is_npu
 from sglang.srt.utils.network import NetworkAddress
 
 logger = logging.getLogger(__name__)
@@ -1693,9 +1694,15 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
             ]
         return copies
 
+    @property
+    def _dsa_index_k_relayout(self) -> bool:
+        return not self.kv_args.dsa_index_k_replicated_on_decode
+
     def dsa_index_k_dcp_entries(
         self, registration_info: KVArgsRegisterInfo
     ) -> Optional[_DcpIndexK]:
+        if not self._dsa_index_k_relayout:
+            return None
         state_types = self.kv_args.state_types
         if StateType.DSA not in state_types:
             return None
@@ -2521,12 +2528,11 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
         self._send_multipart_locked(na.to_tcp(), frames, is_ipv6=na.is_ipv6)
 
     def _on_aux_data(self, aux: AuxData) -> None:
-        AuxDataCodec.deserialize_data_to_buffer(
-            self.kv_args, aux.buffer_index, aux.aux_index, aux.data
-        )
-        logger.debug(
-            f"Received AUX_DATA for bootstrap_room {aux.room} "
-            f"with length:{len(aux.data)}"
+        self._store_aux_row(
+            room=aux.room,
+            buffer_index=aux.buffer_index,
+            aux_index=aux.aux_index,
+            data=aux.data,
         )
 
     def _get_dsa_cache_transfer_skip_flags(
@@ -2612,6 +2618,7 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
                 st == StateType.DSA
                 and target_rank_registration_info is not None
                 and target_rank_registration_info.requires_dcp_relayout
+                and self._dsa_index_k_relayout
             ):
                 continue
             src_keys = self._local_keys.state[i]
@@ -3849,6 +3856,20 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
             dst_item_lens: List[Optional[int]] = [decode_kv_args.dst_kv_item_len] * (
                 num_entries - num_draft
             ) + [None] * num_draft
+            if is_npu() and decode_kv_args.dst_kv_item_lens:
+                dst_item_lens = decode_kv_args.dst_kv_item_lens
+                if self.kv_args.kv_layer_ids or decode_kv_args.dst_kv_layer_ids:
+                    dst_indices = resolve_dcp_dst_entry_indices(
+                        self.kv_args.kv_layer_ids,
+                        decode_kv_args.dst_kv_layer_ids,
+                        num_entries,
+                        len(dst_item_lens),
+                    )
+                    dst_item_lens = [dst_item_lens[j] for j in dst_indices]
+                else:
+                    _, dst_item_lens, _ = self.get_mla_kv_ptrs_with_pp(
+                        self.kv_args.kv_item_lens, dst_item_lens
+                    )
             decode_kv_args.dcp_token_item_lens = self.prepare_dcp_token_item_lens(
                 dst_item_lens,
                 decode_kv_args.dst_dcp_size,
@@ -4047,9 +4068,19 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
         self.note_send_enqueued(bootstrap_room)
 
     def _queue_transfer_chunk(self, kv_chunk: TransferKVChunk) -> None:
-        # DP attention routes a room to rank bootstrap_room % dp_size,
-        # so rooms on one rank share a residue; mix all bits first.
-        shard_idx = _mix_room_id(kv_chunk.room) % len(self.transfer_queues)
+        if envs.SGLANG_MOONCAKE_ENABLE_ROOM_QUEUE_SHARDING.get():
+            # DP attention routes a room to rank bootstrap_room % dp_size,
+            # so rooms on one rank share a residue; mix all bits first.
+            shard_idx = _mix_room_id(kv_chunk.room) % len(self.transfer_queues)
+        else:
+            # NOTE(shangming): sharding according to the dst_infos to make sure
+            # requests with the same dst_sessions will be added into the same
+            # queue, which enables early abort with failed sessions.
+            dst_infos = self.transfer_infos[kv_chunk.room].keys()
+            session_port_sum = sum(
+                int(session.rsplit(":", 1)[1]) for session in dst_infos
+            )
+            shard_idx = session_port_sum % len(self.transfer_queues)
         self.transfer_queues[shard_idx].put(kv_chunk)
 
     def get_session_id(self):
