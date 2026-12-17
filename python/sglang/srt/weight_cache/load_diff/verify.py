@@ -21,6 +21,7 @@ from .format import (
     decode_key,
     decode_path,
     decode_value,
+    is_named_tuple,
     items_of,
     leaf_key,
     parse_dtype,
@@ -29,7 +30,7 @@ from .format import (
     storage_digests,
     walk_model,
 )
-from .memory import _localize
+from .memory import _local_key, _localize
 
 
 def _verify_install(
@@ -126,6 +127,14 @@ def _holds(want: Any, value: Any, ctx: DecodeContext) -> bool:
             return value is resolve_path(ctx.modules, decode_path(args[0]))
         except (KeyError, IndexError, TypeError):
             return False
+    if tag == "ntuple":
+        cls = type(value)
+        return (
+            is_named_tuple(cls)
+            and (cls.__module__, cls.__qualname__) == (args[0], args[1])
+            and len(value) == len(args[2])
+            and all(_holds(w, v, ctx) for w, v in zip(args[2], value))
+        )
     if tag in ("tuple", "list"):
         kind = tuple if tag == "tuple" else list
         return (
@@ -159,6 +168,8 @@ def _local_problems(
     }
     sent = {whole.untyped_storage().data_ptr() for _, _, whole in table.storages}
     held: Dict[int, int] = {}
+    entry_of_id: Dict[int, int] = {}
+    storage_of: Dict[int, tuple] = {}
     problems = []
     for path in walk.local.keys() | expected.keys():
         i, tensor = expected.get(path), walk.local.get(path)
@@ -177,11 +188,19 @@ def _local_problems(
             and list(tensor.shape) == e.shape
             and tensor.device == on
             and held.setdefault(i, id(tensor)) == id(tensor)
+            and entry_of_id.setdefault(id(tensor), i) == i
             and (tensor.numel() == 0 or tensor.untyped_storage().data_ptr() not in sent)
         ):
             problems.append(
                 f"{path_str(path)}: not the reader's own process-local tensor"
             )
+        else:
+            storage_of[i] = _local_key(tensor)
+    owners: Dict[tuple, int] = {}
+    for i, key in storage_of.items():
+        root = i if m.local[i].same_as is None else m.local[i].same_as
+        if storage_of.get(root) != key or owners.setdefault(key, root) != root:
+            problems.append(f"local[{i}]: not on the storage the owner's shares")
     return problems
 
 
