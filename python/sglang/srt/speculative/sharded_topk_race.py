@@ -501,6 +501,7 @@ def final(rows, temps, topks, topps, state, keys=None, cval=None, cid=None, G=4,
 # ---- server glue ----
 MAX_ROWS = 64
 _gather = None  # KeyGather; False when unavailable
+_t1_logged: set = set()
 _state = None
 
 
@@ -534,6 +535,13 @@ def race_target_tokens(logits, shard, sampling_info, width, tp_group, amax=None)
     keys = None
     if os.environ.get("SGLANG_TAIL1_TOP20", "0") == "1":
         keys = tail1_top20(logits[:, : shard.valid], shard.start, _state)
+        if (rows, keys is not None) not in _t1_logged:
+            import logging
+
+            _t1_logged.add((rows, keys is not None))
+            logging.getLogger(__name__).info(
+                "TAIL1_TOP20 %s rows=%d S=%d", "ENGAGED" if keys is not None else "SKIP", rows, shard.valid
+            )
     if keys is None:
         top20 = shard_top20_v2 if os.environ.get("SGLANG_Q38_TOP20_V2", "0") == "1" else shard_top20
         keys = top20(logits[:, : shard.valid], shard.start, _state)
