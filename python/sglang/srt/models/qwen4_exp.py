@@ -1429,6 +1429,8 @@ class Qwen4ExpPLELayer(nn.Module):
         )
         padded_seq[batch.req_indices, batch.token_offsets] = x
         conv_input = torch.cat([state, padded_seq.transpose(1, 2)], dim=-1)
+        # conv_input holds a copy; free the padded batch before the conv runs.
+        del padded_seq
         # Decode/verify use the graph-capturable NPU kernel. Its output is
         # already [B, W, C]; ordinary prefill uses the chunked native convolution.
         if _is_npu and (batch.mode.is_target_verify() or batch.mode.is_decode()):
