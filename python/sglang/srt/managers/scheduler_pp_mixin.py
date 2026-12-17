@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import logging
+import math
 import time
 from collections import defaultdict, deque
 from contextlib import nullcontext
@@ -34,6 +35,10 @@ from sglang.srt.managers.overlap_utils import RelayPayload
 from sglang.srt.managers.req import Req
 from sglang.srt.managers.req_types import FINISH_ABORT
 from sglang.srt.managers.schedule_batch import ScheduleBatch
+from sglang.srt.managers.scheduler_components.pp_chunk_budget import (
+    PPChunkBudget,
+    PPChunkRelay,
+)
 from sglang.srt.managers.scheduler_components.state_check import CheckPhase
 from sglang.srt.managers.utils import (
     GenerationBatchResult,
@@ -189,9 +194,12 @@ class PPBatchMetadata:
     unified_forward_done: Optional[torch.cuda.Event] = None
     # Rank-local: recorded on the forward stream after this forward, any pool.
     forward_done: Optional[torch.cuda.Event] = None
+    chunk_start: Optional[torch.cuda.Event] = None
 
 
 class SchedulerPPMixin:
+    _pp_chunk_model: Optional[PPChunkBudget] = None
+    _pp_chunk_limit: Optional[int] = None
     _pp_flush_probe = False
     _pp_checkpoint_step: Optional[CheckpointReqType] = None
 
@@ -473,6 +481,61 @@ class SchedulerPPMixin:
             stats["deferred"],
         )
 
+    def _pp_init_prefill_options(self: Scheduler) -> bool:
+        # Reuse the early-send vote. Different budgets across stages would
+        # produce incompatible activation shapes.
+        parallel = get_parallel()
+        config = None
+        if envs.SGLANG_ENABLE_PP_ADAPTIVE_CHUNKING.get():
+            alignment = math.lcm(self.page_size, self.truncation_align_size or 1)
+            ceiling = self.chunked_prefill_size
+            supported = (
+                self.device_module is torch.cuda
+                and parallel.tp_size == parallel.dp_size == 1
+                and not self.is_mixed_chunk
+                and not self.enable_staging
+                and not self.enable_unified_cache_external_linker
+                and self.dllm_config is None
+                and ceiling is not None
+                and 0 < ceiling <= self.max_prefill_tokens
+                and ceiling % alignment == 0
+            )
+            config = (
+                ceiling,
+                self.max_prefill_tokens,
+                self.page_size,
+                self.truncation_align_size,
+                supported,
+            )
+        early_send = self._pp_pd_early_send_enabled()
+        votes = [None] * parallel.pp_size
+        torch.distributed.all_gather_object(
+            votes,
+            early_send if config is None else (early_send, config),
+            group=self.pp_group.cpu_group,
+        )
+        settings = [v if isinstance(v, tuple) else (v, None) for v in votes]
+        if any(other != config for _, other in settings):
+            raise ValueError("Adaptive chunk settings must agree across PP stages")
+        if config is not None:
+            if not supported:
+                raise ValueError(
+                    "Adaptive PP prefill requires CUDA, TP=DP=1, aligned chunks "
+                    "within max_prefill_tokens and no mixed chunks, staging, "
+                    "external cache linker or dLLM"
+                )
+            self._pp_chunk_limit = ceiling
+            if self.pp_group.is_first_rank:
+                self._pp_chunk_model = PPChunkBudget(
+                    parallel.pp_size, ceiling, alignment
+                )
+                logger.info(
+                    "Adaptive PP prefill enabled (ceiling=%d, alignment=%d)",
+                    ceiling,
+                    alignment,
+                )
+        return all(enabled for enabled, _ in settings)
+
     @DynamicGradMode()
     def event_loop_pp_disagg_prefill(self: Scheduler):
         """
@@ -503,11 +566,8 @@ class SchedulerPPMixin:
 
         # All stages or none: results hold their checkpoint frees alike, even
         # when stages have different settings or unsupported layouts.
-        votes = [None] * get_parallel().pp_size
-        torch.distributed.all_gather_object(
-            votes, self._pp_pd_early_send_enabled(), group=self.pp_group.cpu_group
-        )
-        early_send = all(votes)
+        early_send = self._pp_init_prefill_options()
+        model = self._pp_chunk_model
         if early_send:
             self.disagg_prefill_early_send_on = True
             self.disagg_prefill_early_sent_rids = set()
@@ -558,9 +618,26 @@ class SchedulerPPMixin:
                 )
                 self._process_hicache_events()
                 batch = None
+                if self._pp_chunk_limit is not None:
+                    self._pp_chunk_limit = (
+                        self.request_receiver.pp_chunk_inbox.take()
+                        or self.chunked_prefill_size
+                    )
                 if self.pause_state.may_launch():
+                    if model is not None:
+                        self._pp_chunk_limit = model.choose(
+                            self.mbs,
+                            mb_id,
+                            len(self.waiting_queue),
+                            self.chunked_req,
+                            self.dynamic_chunk_sizer,
+                        )
                     prefill_plan = self.get_new_batch_prefill(self.running_batch)
                     batch = prefill_plan.batch_to_run
+                    if model is not None:
+                        model.retry_full = (
+                            batch is None and self._pp_chunk_limit < model.ceiling
+                        )
                     self.running_batch = prefill_plan.running_batch
                     batch = self.dp_attn_adapter.maybe_prepare_mlp_sync_batch(batch)
                 self.mbs[mb_id] = batch
@@ -607,6 +684,13 @@ class SchedulerPPMixin:
                 # post-process the coming microbatch
                 if self.mbs[next_mb_id] is not None:
                     d2h_event.synchronize()
+                    if model is not None:
+                        meta = self.mb_metadata[next_mb_id]
+                        if meta.chunk_start is not None and meta.forward_done.query():
+                            model.observe(
+                                self.mbs[next_mb_id].extend_num_tokens,
+                                meta.chunk_start.elapsed_time(meta.forward_done),
+                            )
                     if early_send:
                         # Its early sends must be made first; the queue is in
                         # launch order, so later forwards stay queued on the GPU.
@@ -1193,9 +1277,13 @@ class SchedulerPPMixin:
         return next_pp_outputs, next_batch_result, d2h_event
 
     def _pp_send_reqs_to_next_stage(self: Scheduler, recv_reqs: List) -> List[P2PWork]:
-        work = self._pp_send_pyobj_to_next_stage(
-            strip_mm_features_for_pp_relay(recv_reqs), async_send=True
-        )
+        data = strip_mm_features_for_pp_relay(recv_reqs)
+        if (
+            self._pp_chunk_limit is not None
+            and self._pp_chunk_limit < self.chunked_prefill_size
+        ):
+            data = PPChunkRelay(data, self._pp_chunk_limit)
+        work = self._pp_send_pyobj_to_next_stage(data, async_send=True)
         # The next stage receives a verdict only once it has these requests.
         work += self._pp_verdict_send_work
         self._pp_verdict_send_work = []
@@ -2262,6 +2350,14 @@ class SchedulerPPMixin:
                     for tensor in pp_proxy_tensors.tensors.values():
                         if isinstance(tensor, torch.Tensor) and not tensor.is_cpu:
                             tensor.record_stream(self.forward_stream)
+                chunk_start = None
+                if (
+                    self._pp_chunk_model is not None
+                    and len(cur_batch.reqs) == 1
+                    and cur_batch.extend_num_tokens > 0
+                ):
+                    chunk_start = self.device_module.Event(enable_timing=True)
+                    chunk_start.record(self.forward_stream)
                 result = self.run_batch(cur_batch, pp_proxy_tensors)
                 if verdict_chunked_req is not None:
                     # After run_batch, so this forward's own early send still runs.
@@ -2277,9 +2373,14 @@ class SchedulerPPMixin:
                     trace_only=True,
                     attrs={"pp_mb_id": mb_id},
                 )
-                event = self.device_module.Event()
+                event = (
+                    self.device_module.Event(enable_timing=True)
+                    if chunk_start is not None
+                    else self.device_module.Event()
+                )
                 event.record(self.device_module.current_stream())
                 mb_metadata[mb_id] = PPBatchMetadata(
+                    chunk_start=chunk_start,
                     can_run_cuda_graph=result.can_run_cuda_graph,
                     linker_load_reqs=(
                         tuple(cur_batch.reqs) if cur_batch.pp_linker_load else None

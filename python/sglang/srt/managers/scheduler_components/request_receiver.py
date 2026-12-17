@@ -41,6 +41,10 @@ from sglang.srt.managers.mm_utils import (
     unwrap_shm_features,
 )
 from sglang.srt.managers.req_types import MultimodalInputs, MultimodalProcessorOutput
+from sglang.srt.managers.scheduler_components.pp_chunk_budget import (
+    PPChunkInbox,
+    PPChunkRelay,
+)
 from sglang.srt.managers.scheduler_components.shm_tag_exchange import (
     ShmTagExchange,
     get_shm_exchange,
@@ -108,6 +112,7 @@ class SchedulerRequestReceiver:
     # The generation requests taken in from a TokenizerManager, for the load
     # snapshot; in rust_server_mode the ``RustServer`` counts them instead.
     received: IntakeCounter = field(default_factory=IntakeCounter)
+    pp_chunk_inbox: PPChunkInbox = field(default_factory=PPChunkInbox)
 
     def recv_limit_reached(self, num_recv_reqs: int) -> bool:
         return self.max_recv_per_poll >= 0 and num_recv_reqs >= self.max_recv_per_poll
@@ -207,6 +212,8 @@ class SchedulerRequestReceiver:
                     (get_parallel().pp_rank - 1) * get_parallel().tp_size + dp_offset,
                     get_parallel().pp_rank * get_parallel().tp_size + dp_offset,
                 )
+                if isinstance(recv_reqs, PPChunkRelay):
+                    recv_reqs, self.pp_chunk_inbox.limit = recv_reqs
             else:
                 recv_reqs = None
         return recv_reqs
