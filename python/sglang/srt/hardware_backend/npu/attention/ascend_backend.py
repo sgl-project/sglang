@@ -1243,7 +1243,6 @@ class AscendAttnBackend(AttentionBackend):
             )
             and self.dsa_dcp_target
             and self.use_mla
-            and self.dcp_local_heads == 16
             and self.model_dtype == torch.bfloat16
             and self.kv_lora_rank == 512
             and self.qk_rope_head_dim == 64
@@ -1251,7 +1250,7 @@ class AscendAttnBackend(AttentionBackend):
         ):
             from sglang.srt.hardware_backend.npu.attention.dcp import initialize_dcp_aiv
 
-            initialize_dcp_aiv(max_num_tokens)
+            initialize_dcp_aiv(max_num_tokens, self.dcp_local_heads)
         if self.use_fused_sparse_kv:
             self.sparse_kv_manager.budget.validate_batch_size(max_bs, "graph")
         total_context_len = self.max_kv_len + self.page_size - 1

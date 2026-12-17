@@ -936,9 +936,18 @@ class DeepseekV2WeightLoaderMixin:
                 )
 
             if not use_deep_gemm_bmm:
-                self_attn.w_kc = bind_or_assign(
-                    self_attn.w_kc, w_kc.transpose(1, 2).contiguous().transpose(1, 2)
-                )
+                # Keep the local BMM operand in [heads, nope, latent] order.
+                # This avoids a device transpose at every NPU DSA layer.
+                if (
+                    _is_npu
+                    and envs.SGLANG_NPU_DSA_CONTIGUOUS_W_KC.get()
+                    and self_attn.use_dsa
+                    and w_kc.dtype == torch.bfloat16
+                ):
+                    w_kc = w_kc.contiguous()
+                else:
+                    w_kc = w_kc.transpose(1, 2).contiguous().transpose(1, 2)
+                self_attn.w_kc = bind_or_assign(self_attn.w_kc, w_kc)
                 w_vc = w_vc.contiguous().transpose(1, 2)
                 if _is_npu:
                     w_vc = w_vc.contiguous()

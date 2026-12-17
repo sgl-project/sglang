@@ -288,6 +288,47 @@ class TestMlaBranchPaths(CustomTestCase):
     def setUp(self):
         self.pool = _branches_make_mla()
 
+    def test_small_dsa_store_routes_only_separate_contiguous_bf16(self):
+        with (
+            patch.object(
+                pool_mod.envs.SGLANG_NPU_DSA_FUSED_KV_STORE, "get", return_value=True
+            ),
+            patch.object(pool_mod, "is_npu_arch35", return_value=False),
+        ):
+            pool = _branches_make_mla(kv_lora_rank=512, qk_rope_head_dim=64)
+        layer = _layer(1)
+        loc = torch.tensor([5, -1, 7, -1], dtype=torch.int32)
+        k = torch.zeros(4, 1, 512, dtype=torch.bfloat16)
+        rope = torch.zeros(4, 1, 64, dtype=k.dtype)
+        store = MagicMock()
+        with (
+            patch.dict(
+                sys.modules,
+                {
+                    "sglang.srt.hardware_backend.npu.dsa_kv_store": SimpleNamespace(
+                        store_dsa_kv=store
+                    )
+                },
+            ),
+            patch.object(pool, "_scatter_cache") as scatter,
+        ):
+            pool.set_kv_buffer(layer, loc, k, rope)
+            store.assert_called_once()
+            latent, rotary, slots, *_ = store.call_args.args
+            self.assertEqual(latent.data_ptr(), pool.k_buffer[1].data_ptr())
+            self.assertEqual(rotary.data_ptr(), pool.v_buffer[1].data_ptr())
+            self.assertTrue(torch.equal(slots, loc))
+            scatter.assert_not_called()
+
+            # Packed input slices and large prefill batches keep the original path.
+            packed = torch.zeros(4, 1, 576, dtype=k.dtype)
+            pool.set_kv_buffer(layer, loc, packed, None)
+            pool.set_kv_buffer(
+                layer, loc.repeat(9), k.repeat(9, 1, 1), rope.repeat(9, 1, 1)
+            )
+            self.assertEqual(scatter.call_count, 4)
+            store.assert_called_once()
+
     def test_mla_kv_buffer_layer_override(self):
         knope, _ = self.pool.get_mla_kv_buffer(
             _layer(0), torch.tensor([0]), layer_id_override=1

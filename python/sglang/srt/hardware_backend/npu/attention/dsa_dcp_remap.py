@@ -14,7 +14,7 @@ def remap_dcp_sparse_indices_npu(
         and topk_indices.ndim == 2
         and topk_indices.shape[1] == 2048
         and topk_indices.is_contiguous()
-        and dcp_size in (2, 4)
+        and dcp_size > 1
         and 0 <= dcp_rank < dcp_size
     ):
         # The operator takes the ownership granularity, not the KV page size.

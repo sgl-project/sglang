@@ -177,8 +177,10 @@ class TestNpuDcpSparseIndexRemap(CustomTestCase):
         with patch.object(
             torch.ops.npu, "sgl_dcp_sparse_index_remap", create=True
         ) as op:
-            remap_dcp_sparse_indices_npu(indices, 4, 1)
-            op.assert_called_once_with(indices, 4, 1, 1)
+            for peers in (3, 4, 8, 16):
+                op.reset_mock()
+                remap_dcp_sparse_indices_npu(indices, peers, peers - 1)
+                op.assert_called_once_with(indices, peers, peers - 1, 1)
 
     def test_rank_zero_compacts_valid_entries_stably(self):
         topk = torch.tensor([[7, 4, 2, -1, 8, 0], [3, 1, -1, 6, 5, -1]])
@@ -595,9 +597,9 @@ class TestNpuDcpAivRouting(unittest.TestCase):
             )
 
     def test_q_dynamic_shapes_use_native_and_legacy_routes(self):
-        for peers in (2, 4):
+        for peers, local_heads in ((2, 16), (3, 5), (4, 16), (8, 8), (16, 4)):
             for rows in (0, 1, 3, 4, 16, 33, 129):
-                combined = torch.zeros(rows, 16, 576, dtype=torch.bfloat16)
+                combined = torch.zeros(rows, local_heads, 576, dtype=torch.bfloat16)
                 q, rope = combined[..., :512], combined[..., 512:]
                 for enabled, verify in ((True, True), (True, False), (False, True)):
                     with self.subTest(
@@ -635,7 +637,7 @@ class TestNpuDcpAivRouting(unittest.TestCase):
                             )
                             self.assertIs(got, expected)
                             if enabled and verify:
-                                initialize.assert_called_once_with(rows)
+                                initialize.assert_called_once_with(rows, local_heads)
                                 native.assert_called_once_with(q, rope, context)
                                 legacy.assert_not_called()
                             else:
@@ -645,13 +647,26 @@ class TestNpuDcpAivRouting(unittest.TestCase):
                                     q, rope, fuse_layout=True
                                 )
 
+    def test_q_without_local_windows_uses_collective(self):
+        q = torch.zeros(4, 8, 512, dtype=torch.bfloat16)
+        rope = torch.zeros(4, 8, 64, dtype=torch.bfloat16)
+        with (
+            patch.object(npu_dcp, "can_use_dcp_aiv_q", return_value=True),
+            patch.object(npu_dcp, "initialize_dcp_aiv", return_value=None),
+            patch.object(npu_dcp, "all_gather_q_for_mla_decode") as gather,
+        ):
+            npu_dcp.gather_mla_dsa_q_npu(
+                q, rope, fuse_layout=True, is_target_verify=True
+            )
+            gather.assert_called_once_with(q, rope, fuse_layout=True)
+
     def test_output_native_route_preserves_dp_padding_contract(self):
-        for peers in (2, 4):
+        for peers, local_heads in ((2, 16), (3, 5), (4, 16), (8, 8), (16, 4)):
             for real_rows, padded_rows in ((1, 1), (4, 4), (33, 33), (3, 4), (0, 4)):
                 with self.subTest(
                     peers=peers, real_rows=real_rows, padded_rows=padded_rows
                 ):
-                    heads = 16 * peers
+                    heads = local_heads * peers
                     output = torch.ones(padded_rows, heads, 512, dtype=torch.bfloat16)
                     maxima = torch.zeros(real_rows, heads).t().unsqueeze(-1)
                     sums = torch.full_like(maxima, 2)
@@ -659,7 +674,7 @@ class TestNpuDcpAivRouting(unittest.TestCase):
                         attn_mqa_for_dcp_decode=MagicMock(
                             return_value=(output, (maxima, sums))
                         ),
-                        num_local_heads=16,
+                        num_local_heads=local_heads,
                         kv_lora_rank=512,
                     )
                     backend = SimpleNamespace(
@@ -697,22 +712,26 @@ class TestNpuDcpAivRouting(unittest.TestCase):
                         patch.object(
                             npu_dcp,
                             "_aiv_output_reduce",
-                            side_effect=lambda out, *args: out[:, :16].contiguous(),
+                            side_effect=lambda out, *args: out[
+                                :, :local_heads
+                            ].contiguous(),
                         ) as native,
                         patch.object(
                             npu_dcp,
                             "cp_lse_ag_out_rs_mla_npu",
-                            side_effect=lambda out, *args: out[:, :16].contiguous(),
+                            side_effect=lambda out, *args: out[
+                                :, :local_heads
+                            ].contiguous(),
                         ) as legacy,
                     ):
                         got = npu_dcp.forward_mla_attention_npu(
                             module, backend, batch, None, None, None, None
                         )
-                        self.assertEqual(got.shape, (padded_rows, 16, 512))
+                        self.assertEqual(got.shape, (padded_rows, local_heads, 512))
                         self.assertTrue(torch.all(got[:real_rows] == 1))
                         self.assertTrue(torch.all(got[real_rows:] == 0))
                         if real_rows == padded_rows:
-                            initialize.assert_called_once_with(real_rows)
+                            initialize.assert_called_once_with(real_rows, local_heads)
                             native.assert_called_once()
                             self.assertIs(native.call_args.args[3], context)
                             torch.testing.assert_close(

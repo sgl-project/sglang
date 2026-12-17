@@ -132,8 +132,7 @@ def try_write_dcp_verify_page_tables(
     dcp_size: int,
 ) -> bool:
     """Fill both captured page tables when the native kernel is available."""
-    # Enable the validated GLM-5.2 Verify shape first.
-    if (dcp_size, page_size, query_len) != (4, 128, 4):
+    if dcp_size <= 1 or (page_size, query_len) != (128, 4):
         return False
     op = getattr(torch.ops.npu, "sgl_dcp_verify_page_tables", None)
     if (

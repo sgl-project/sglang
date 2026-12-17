@@ -1399,6 +1399,8 @@ class Envs:
     # explicitly for performance after validating workload accuracy.
     SGLANG_NPU_ARCH35_REQUANT_BLOCK_FP8 = EnvBool(False)
     SGLANG_NPU_USE_MULTI_STREAM = EnvBool(False)
+    SGLANG_NPU_DSA_CONTIGUOUS_W_KC = EnvBool(False)
+    SGLANG_NPU_DSA_FUSED_KV_STORE = EnvBool(False)
     SGLANG_NPU_DSA_DCP_HCCL_AIV = EnvBool(False)
     SGLANG_NPU_DSA_DCP_AIV_Q = EnvBool(False)
     SGLANG_NPU_DSA_DCP_AIV_OUTPUT = EnvBool(False)

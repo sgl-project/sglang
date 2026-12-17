@@ -92,6 +92,31 @@ def _make_decode_runner(raw_bs=2, bs=2):
 
 
 class TestNPUCudaGraphBackend(CustomTestCase):
+    def test_preplanned_verify_reuses_only_unchanged_input_sources(self):
+        backend, runner = _make_backend(_make_decode_runner())
+        runner.raw_num_token = 2
+        batch = SimpleNamespace(
+            needs_forward_metadata_init=lambda: False,
+            input_ids=torch.tensor([4, 5]),
+            positions=torch.tensor([8, 9]),
+            mrope_positions=None,
+        )
+        runner.buffers = SimpleNamespace(
+            input_ids=batch.input_ids.clone(), positions=batch.positions.clone()
+        )
+        runner._prefilled_inputs = (batch.input_ids, batch.positions)
+        ids_version = runner.buffers.input_ids._version
+        batch.positions = torch.tensor([10, 11])
+        self.assertTrue(backend.prepare_replay(batch))
+        self.assertEqual(runner.buffers.input_ids._version, ids_version)
+        torch.testing.assert_close(runner.buffers.positions, batch.positions)
+        self.assertIsNone(runner._prefilled_inputs)
+
+        # The reuse marker belongs to one replay only.
+        batch.input_ids.add_(1)
+        self.assertTrue(backend.prepare_replay(batch))
+        torch.testing.assert_close(runner.buffers.input_ids, batch.input_ids)
+
     def test_replay_update_converts_legacy_sequence_lengths_to_int32_tensor(self):
         backend, runner = _make_backend()
         graph = mock.Mock()
