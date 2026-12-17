@@ -12,17 +12,6 @@ from sglang.srt.runtime_context import get_platform
 register_dspark_dp_a2a_backends("ErgoForCausalLM", ("none", "deepep_v2"))
 
 
-def _has_routed_moe_layers(hf_config: Any) -> bool:
-    if hf_config is None:
-        return False
-    num_experts = getattr(hf_config, "num_experts", 0) or 0
-    if num_experts <= 0:
-        return False
-    num_hidden_layers = getattr(hf_config, "num_hidden_layers", None)
-    num_dense_blocks = getattr(hf_config, "num_dense_blocks", 0) or 0
-    return num_hidden_layers is None or num_dense_blocks < num_hidden_layers
-
-
 def _require_bfloat16(cfg: Any, hf_config: Any) -> None:
     """Raise unless --dtype resolved against the checkpoint is bfloat16 (ROCm)."""
     # lazy: arg_groups stays torch/model_config-free at import time
@@ -99,14 +88,26 @@ def _ergo_overrides(server_args: Any, hf_config: Any) -> dict:
             overrides["moe_runner_backend"] = "aiter"
     elif cfg.moe_runner_backend == "auto":
         overrides["moe_runner_backend"] = "deep_gemm"
-    elif cfg.moe_runner_backend == "flashinfer_mxfp4" and _has_routed_moe_layers(
-        hf_config
-    ):
-        raise ValueError(
-            "Ergo non-gated relu2 experts with per-expert RMSNorm are not "
-            "supported with --moe-runner-backend flashinfer_mxfp4; use "
-            "--moe-runner-backend deep_gemm (default)."
-        )
+    elif cfg.moe_runner_backend == "flashinfer_mxfp4":
+        if quant != "mxfp4":
+            raise ValueError(
+                "Ergo with --moe-runner-backend flashinfer_mxfp4 requires "
+                f"MXFP4 quantization; got {quant!r}."
+            )
+        if not platform.is_sm100:
+            raise ValueError("Ergo with --quantization mxfp4 requires a Blackwell GPU.")
+        if cfg.flashinfer_mxfp4_moe_precision not in ("default", "bf16"):
+            raise ValueError(
+                "Ergo with --moe-runner-backend flashinfer_mxfp4 requires "
+                "--flashinfer-mxfp4-moe-precision 'default' or 'bf16'; "
+                f"got {cfg.flashinfer_mxfp4_moe_precision!r}."
+            )
+        a2a_backend = cfg.moe_a2a_backend or "none"
+        if a2a_backend != "none":
+            raise ValueError(
+                "Ergo with --moe-runner-backend flashinfer_mxfp4 requires "
+                f"--moe-a2a-backend none (all-reduce EP); got {a2a_backend!r}."
+            )
     if not on_rocm and quant == "mxfp4" and not platform.is_sm100:
         raise ValueError("Ergo with --quantization mxfp4 requires a Blackwell GPU.")
     a2a_backend = cfg.moe_a2a_backend or "none"
@@ -166,7 +167,10 @@ def _ergo_overrides(server_args: Any, hf_config: Any) -> dict:
             f"(--moe-a2a-backend none); got {a2a_backend!r}."
         )
     if cfg.ep_size > 1 and not on_rocm:
-        if a2a_backend == "none":
+        if cfg.moe_runner_backend == "flashinfer_mxfp4":
+            if not a2a_explicit:
+                overrides["moe_a2a_backend"] = "none"
+        elif a2a_backend == "none":
             if not a2a_explicit:
                 overrides["moe_a2a_backend"] = "deepep_v2"
         elif a2a_backend not in ("deepep_v2", "megamoe"):
@@ -181,4 +185,29 @@ def _ergo_overrides(server_args: Any, hf_config: Any) -> dict:
     alg = (cfg.speculative_algorithm or "").upper()
     if alg == "DSPARK" and cfg.speculative_draft_kv_cache_dtype in (None, "auto"):
         overrides["speculative_draft_kv_cache_dtype"] = "bf16"
+    if not on_rocm and cfg.moe_runner_backend == "flashinfer_prims_ts":
+        _apply_flashinfer_prims_ts_overrides(server_args, cfg, hf_config, overrides)
     return overrides
+
+
+def _apply_flashinfer_prims_ts_overrides(
+    server_args: Any, cfg: Any, hf_config: Any, overrides: dict
+) -> None:
+    checkpoint_quant = get_quantization_config(hf_config)
+    quant = cfg.quantization or checkpoint_quant
+    if quant != "mxfp8" and not (quant == "mxfp4" and checkpoint_quant == "mxfp4"):
+        raise ValueError(
+            "flashinfer_prims_ts requires MXFP8 or a static MXFP4 checkpoint."
+        )
+    if not get_platform().is_sm100:
+        raise ValueError("flashinfer_prims_ts requires SM100-family GPUs.")
+    if cfg.ep_size <= 1:
+        raise ValueError("flashinfer_prims_ts requires --ep-size > 1.")
+    a2a_backend = cfg.moe_a2a_backend or "none"
+    if a2a_backend != "none":
+        raise ValueError(
+            "flashinfer_prims_ts requires --moe-a2a-backend none "
+            f"(all-reduce EP); got {a2a_backend!r}."
+        )
+    if server_args.moe_a2a_backend is None:
+        overrides["moe_a2a_backend"] = "none"

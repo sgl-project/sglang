@@ -261,6 +261,9 @@ class _MoeRunnerBackendPredicates:
     def is_flashinfer_megamoe(self):
         return self.value == MoeRunnerBackend.FLASHINFER_MEGAMOE.value
 
+    def is_flashinfer_prims_ts(self):
+        return self.value == MoeRunnerBackend.FLASHINFER_PRIMS_TS.value
+
     def is_flashinfer_mxfp4(self):
         return self.value == MoeRunnerBackend.FLASHINFER_MXFP4.value
 
@@ -315,6 +318,7 @@ class MoeRunnerBackend(_MoeRunnerBackendPredicates, Enum):
     FLASHINFER_CUTEDSL = "flashinfer_cutedsl"
     FLASHINFER_BATCH_INVARIANT = "flashinfer_batch_invariant"
     FLASHINFER_MEGAMOE = "flashinfer_megamoe"
+    FLASHINFER_PRIMS_TS = "flashinfer_prims_ts"
     CUTLASS = "cutlass"
     MARLIN = "marlin"
     HUMMING = "humming"

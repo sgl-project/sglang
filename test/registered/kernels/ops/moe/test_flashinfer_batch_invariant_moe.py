@@ -466,6 +466,26 @@ class TestFlashInferBatchInvariantMoE(CustomTestCase):
         g.replay()
         self.assertTrue(torch.equal(static_out, expected_after_2))
 
+        # torch.compile (patch_model) at both bs=1 and bs>1 must keep the
+        # batch-invariant CUDA runner rather than swapping in fused_moe_forward_native.
+        from sglang.srt.compilation.torch_compile_decoration import patch_model
+        from sglang.srt.runtime_context import get_parallel
+
+        for bs in (1, 4):
+            sub_x = x[:bs].contiguous()
+            sub_topk = StandardTopKOutput(
+                topk_weights[:bs].contiguous(), topk_ids[:bs].contiguous(), None
+            )
+            eager_sub = layer(sub_x, sub_topk)
+            with patch_model(
+                layer,
+                enable_compile=True,
+                num_tokens=bs,
+                tp_group=get_parallel().tp_group,
+            ) as compiled_fn:
+                compiled_sub = compiled_fn(sub_x, sub_topk)
+            self.assertTrue(torch.equal(compiled_sub, eager_sub))
+
     def test_per_layer_auto_fallback_vs_explicit_error(self):
         # Unsupported layer (with_bias=True): auto-selected backend falls back to TRITON,
         # while explicit --moe-runner-backend flashinfer_batch_invariant raises ValueError.

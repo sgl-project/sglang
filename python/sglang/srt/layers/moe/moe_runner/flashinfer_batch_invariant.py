@@ -311,6 +311,7 @@ class FlashInferBatchInvariantRunnerCore(DispatchMoeRunnerCore):
             self._weights_key, self._weights = key, pack
         return self._weights
 
+    @torch.compiler.disable
     def run_from_dispatch(
         self,
         dispatch_output: DispatchOutput,
