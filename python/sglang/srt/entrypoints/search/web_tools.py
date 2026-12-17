@@ -7,7 +7,7 @@ import asyncio
 import ipaddress
 import logging
 import uuid
-from typing import TYPE_CHECKING, Any, Literal
+from typing import TYPE_CHECKING, Any, Callable, Literal
 from urllib.parse import urlparse
 
 import meteorjson
@@ -107,13 +107,12 @@ class WebToolSession(msgspec.Struct, frozen=True, kw_only=True):
     config: WebToolConfig
     user_tools: list[Tool]
     builtin_tools: list[Tool]
+    # Every tool the caller can answer, message-scoped ones included, while
+    # ``user_tools`` holds only the top-level ones the prompt renders itself.
+    client_tool_names: set[str]
     # internal turns always ask for usage; the caller may not have
     client_include_usage: bool
     continuous_usage_stats: bool = False
-
-    @property
-    def client_tool_names(self) -> set[str]:
-        return {tool.function.name for tool in self.user_tools}
 
 
 def _pick_non_colliding_name(preferred: str, taken_names: set[str]) -> str:
@@ -267,11 +266,21 @@ class WebToolCallStreamFilter:
     accumulates can no longer grow into a built-in one. Frames are released in
     source order, and the caller's own calls are renumbered from 0 over the
     built-in ones removed between them.
+
+    ``visible_call_id(position, name)`` renames a released call whose id counts
+    the hidden ones, as the Kimi-K2 ``functions.<name>:<idx>`` ids do.
     """
 
-    def __init__(self, config: WebToolConfig, client_tool_names: set[str]):
+    def __init__(
+        self,
+        config: WebToolConfig,
+        client_tool_names: set[str],
+        *,
+        visible_call_id: Callable[[int, str], str] | None = None,
+    ):
         self._config = config
         self._client_tool_names = client_tool_names
+        self._visible_call_id = visible_call_id
         self._calls: dict[int, dict[str, Any]] = {}
         self._held_frames: dict[int, list[dict[str, Any]]] = {}
         self._is_builtin: dict[int, bool] = {}
@@ -349,7 +358,27 @@ class WebToolCallStreamFilter:
     def _renumber(self, index: int, delta: dict[str, Any]) -> dict[str, Any]:
         if index not in self._client_indices:
             self._client_indices[index] = len(self._client_indices)
-        return {**delta, "index": self._client_indices[index]}
+        position = self._client_indices[index]
+        renumbered = {**delta, "index": position}
+        if delta.get("id") and self._visible_call_id is not None:
+            renumbered["id"] = self._visible_call_id(
+                position, self._calls[index]["name"]
+            )
+        return renumbered
+
+
+def _replayable_arguments(raw_arguments: str) -> str:
+    """``raw_arguments`` if a chat template can render it, else an empty object.
+
+    A model may emit arguments that are not a JSON object, and the template
+    renderers reject those; replaying them would fail the next turn instead of
+    letting the model recover from the tool error it is about to read.
+    """
+    try:
+        _parse_tool_arguments(raw_arguments)
+    except Exception:
+        return "{}"
+    return raw_arguments or "{}"
 
 
 def append_web_tool_turn(
@@ -360,17 +389,24 @@ def append_web_tool_turn(
     builtin_calls: list[tuple[str, str, str]],
     executions: list[WebToolExecution],
 ) -> None:
-    """Append the assistant + tool messages the next turn renders."""
+    """Append the assistant + tool messages the next turn renders.
+
+    ``reasoning_content`` is replayed as given: an empty string is what a
+    preserved-reasoning template (Kimi-K2) requires, and None is what every
+    other parser reports.
+    """
     messages.append(
         ChatCompletionMessageGenericParam(
             role="assistant",
             content=content or None,
-            reasoning_content=reasoning_content or None,
+            reasoning_content=reasoning_content,
             tool_calls=[
                 ToolCall(
                     id=call_id,
                     type="function",
-                    function=FunctionResponse(name=name, arguments=arguments),
+                    function=FunctionResponse(
+                        name=name, arguments=_replayable_arguments(arguments)
+                    ),
                 )
                 for call_id, name, arguments in builtin_calls
             ],
@@ -587,22 +623,34 @@ async def execute_web_tool_calls(
     return [execution for execution in results if execution is not None]
 
 
-def build_url_citations(executions: list[WebToolExecution]) -> list[dict[str, Any]]:
-    """Build OpenAI Chat Completions ``url_citation`` annotations from executions."""
-    seen: set[str] = set()
-    citations: list[dict[str, Any]] = []
+def build_url_citations(
+    executions: list[WebToolExecution], answer: str
+) -> list[dict[str, Any]]:
+    """``url_citation`` annotations for the sources ``answer`` quotes by URL.
+
+    An annotation names the span of the answer it belongs to, so a source the
+    answer never spells out cannot become one: every result a search returned
+    would otherwise be reported as a citation of text that never cites it.
+    """
+    titles: dict[str, str] = {}
     for execution in executions:
         if execution.error:
             continue
         for item in execution.results:
             url = item.get("final_url") or item.get("url")
-            if not url or url in seen:
-                continue
-            seen.add(url)
-            citations.append(
-                {
-                    "type": "url_citation",
-                    "url_citation": {"url": url, "title": item.get("title") or url},
-                }
-            )
-    return citations
+            if url and url not in titles:
+                titles[url] = item.get("title") or url
+    citations = [
+        {
+            "type": "url_citation",
+            "url_citation": {
+                "url": url,
+                "title": title,
+                "start_index": start,
+                "end_index": start + len(url),
+            },
+        }
+        for url, title in titles.items()
+        if (start := answer.find(url)) >= 0
+    ]
+    return sorted(citations, key=lambda c: c["url_citation"]["start_index"])

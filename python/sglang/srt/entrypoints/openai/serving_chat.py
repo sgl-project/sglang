@@ -207,15 +207,6 @@ _QWEN4_THINK_START_TOKEN = "<think>"
 _QWEN4_THINK_END_TOKEN = "</think>"
 
 
-def _web_turn_asked_for_tools(finish_reason: str | None) -> bool:
-    """Whether a turn ended by asking for the tool calls it emitted.
-
-    An aborted or truncated turn can carry a complete-looking call the model
-    never committed to, so its built-in calls are suppressed instead of run.
-    """
-    return finish_reason in ("tool_calls", "stop")
-
-
 class _WebSearchUsage(msgspec.Struct):
     """Token totals summed over the turns one web-search request took.
 
@@ -790,7 +781,35 @@ class OpenAIServingChat(OpenAIServingBase):
                 err_type="invalid_request_error",
                 param="input_ids",
             )
+        if self.template_manager.chat_template_name is not None:
+            return self.create_error_response(
+                "web_search_options needs a chat template that renders tool "
+                "results; the server's --chat-template conversation template "
+                'cannot render a role="tool" message.'
+            )
+        token_level_field = self._web_search_token_level_field(request)
+        if token_level_field is not None:
+            return self.create_error_response(
+                f"web_search_options cannot be combined with {token_level_field}: "
+                "the server's own web tool calls have no visible text to align "
+                "their tokens to, so reporting them would expose the calls the "
+                "caller never sees.",
+                err_type="invalid_request_error",
+                param=token_level_field,
+            )
         return None
+
+    @staticmethod
+    def _web_search_token_level_field(request: ChatCompletionRequest) -> str | None:
+        """The requested token-level echo the hidden web turns cannot serve."""
+        asked = {
+            "logprobs": bool(request.logprobs),
+            "return_input_ids_in_sglext": request.return_input_ids_in_sglext,
+            "return_output_ids_in_sglext": request.return_output_ids_in_sglext,
+            "return_token_ids": request.return_token_ids,
+            "return_prompt_token_ids": request.return_prompt_token_ids,
+        }
+        return next((name for name, wanted in asked.items() if wanted), None)
 
     def _merge_builtin_web_tools(
         self, request: ChatCompletionRequest
@@ -800,8 +819,9 @@ class OpenAIServingChat(OpenAIServingBase):
         Merging before the base validates keeps tool_choice="required" (or a
         named web_search choice) valid when the caller declared no tools.
         """
+        client_tool_names = collect_existing_tool_names(request)
         config = extract_chat_web_tool_config(
-            request.web_search_options, collect_existing_tool_names(request)
+            request.web_search_options, client_tool_names
         )
         user_tools = list(request.tools or [])
         builtin_tools = build_builtin_chat_tools(config)
@@ -818,6 +838,10 @@ class OpenAIServingChat(OpenAIServingBase):
                 "stream_options": StreamOptions(
                     include_usage=True,
                     continuous_usage_stats=continuous_usage_stats,
+                    include_internal_content=bool(
+                        request.stream_options
+                        and request.stream_options.include_internal_content
+                    ),
                 ),
             }
         )
@@ -825,6 +849,7 @@ class OpenAIServingChat(OpenAIServingBase):
             config=config,
             user_tools=user_tools,
             builtin_tools=builtin_tools,
+            client_tool_names=client_tool_names,
             client_include_usage=client_include_usage,
             continuous_usage_stats=continuous_usage_stats,
         )
@@ -837,6 +862,8 @@ class OpenAIServingChat(OpenAIServingBase):
         messages: list[Any],
         allow_builtins: bool,
         remaining_tokens: int | None,
+        remaining_min_tokens: int,
+        rid: str | None,
     ) -> ChatCompletionRequest:
         """Build the chat request for a continuation turn of the web tool loop."""
         session = request._web_tools
@@ -846,11 +873,19 @@ class OpenAIServingChat(OpenAIServingBase):
         updates: dict[str, Any] = {
             "messages": list(messages),
             "tools": session.user_tools + session.builtin_tools,
-            "tool_choice": "auto" if allow_builtins or session.user_tools else "none",
+            "tool_choice": (
+                "auto" if allow_builtins or session.client_tool_names else "none"
+            ),
+            # Every turn answers the one public request, so cancelling it by
+            # the id the caller holds reaches whichever turn is generating.
+            "rid": rid,
         }
         if remaining_tokens is not None:
             updates["max_completion_tokens"] = remaining_tokens
             updates["max_tokens"] = None
+            # The floor is on the whole answer: a turn cannot be asked for more
+            # than its ceiling, which SamplingParams.verify rejects outright.
+            updates["min_tokens"] = remaining_min_tokens
         turn_request = request.model_copy(update=updates)
         if not allow_builtins:
             # With no caller tools, tool_choice="none" already renders no tool
@@ -878,6 +913,7 @@ class OpenAIServingChat(OpenAIServingBase):
         adapted_request: GenerateReqInput,
         request: ChatCompletionRequest,
         raw_request: Request,
+        wire: chat_encoding_adapters.ChatWireResponse,
     ) -> ChatCompletionResponse | ErrorResponse | ORJSONResponse:
         """Answer a non-streaming request, running web tools between turns."""
         session = request._web_tools
@@ -888,6 +924,7 @@ class OpenAIServingChat(OpenAIServingBase):
         all_executions: list[WebToolExecution] = []
         usage = _WebSearchUsage()
         remaining_tokens = request.effective_max_tokens
+        remaining_min_tokens = request.min_tokens
         last_response: ChatCompletionResponse | None = None
 
         for turn in range(max_turns + 1):
@@ -901,11 +938,13 @@ class OpenAIServingChat(OpenAIServingBase):
                         messages=working_messages,
                         allow_builtins=allow_builtins,
                         remaining_tokens=remaining_tokens,
+                        remaining_min_tokens=remaining_min_tokens,
+                        rid=adapted_request.rid,
                     ),
                     raw_request,
                 )
             response = await self._chat_completion_response(
-                turn_adapted, turn_request, raw_request
+                turn_adapted, turn_request, raw_request, wire=wire
             )
             if not isinstance(response, ChatCompletionResponse):
                 return response
@@ -914,6 +953,7 @@ class OpenAIServingChat(OpenAIServingBase):
             turn_completion_tokens = usage.add_response(response.usage)
             if remaining_tokens is not None:
                 remaining_tokens -= turn_completion_tokens
+            remaining_min_tokens = max(0, remaining_min_tokens - turn_completion_tokens)
             out_of_tokens = remaining_tokens is not None and remaining_tokens <= 0
 
             if not response.choices:
@@ -922,11 +962,12 @@ class OpenAIServingChat(OpenAIServingBase):
             builtin_calls, client_calls = split_web_tool_calls(
                 config, list(choice.message.tool_calls or [])
             )
-            if not builtin_calls:
-                break
+            # Only the parser's own verdict runs a call: a turn cut short, or
+            # one whose markup it could not close, reports its own reason.
             if (
                 allow_builtins
-                and _web_turn_asked_for_tools(choice.finish_reason)
+                and builtin_calls
+                and choice.finish_reason == "tool_calls"
                 and not out_of_tokens
                 and not client_calls
             ):
@@ -949,9 +990,14 @@ class OpenAIServingChat(OpenAIServingBase):
             # The caller cannot answer a server-side call, so it never sees
             # one, and the calls it keeps are renumbered over the gap.
             choice.message.tool_calls = client_calls or None
+            visible_call_id = self._visible_web_tool_call_id(request)
             for position, client_call in enumerate(client_calls):
                 if client_call.index is not None:
                     client_call.index = position
+                if visible_call_id is not None:
+                    client_call.id = visible_call_id(
+                        position, client_call.function.name or ""
+                    )
             # A turn left with no client call did not really stop on tool_calls;
             # a turn the engine cut short keeps the reason it was cut short for.
             if not client_calls and choice.finish_reason == "tool_calls":
@@ -962,12 +1008,37 @@ class OpenAIServingChat(OpenAIServingBase):
             raise RuntimeError(
                 f"web_search_options produced no response, {adapted_request.rid=}"
             )
-        last_response.usage = usage.to_usage_info()
+        last_response.usage = wire.finalize_usage(
+            usage.to_usage_info(), cached_tokens=usage.cached_tokens or 0
+        )
         if last_response.choices and all_executions:
-            citations = build_url_citations(all_executions)
+            citations = build_url_citations(
+                all_executions, last_response.choices[0].message.content or ""
+            )
             if citations:
                 last_response.choices[0].message.annotations = citations
         return last_response
+
+    def _visible_web_tool_call_id(
+        self, request: ChatCompletionRequest
+    ) -> Callable[[int, str], str] | None:
+        """Renames a client call whose id numbers the hidden web calls too.
+
+        Kimi-K2 ids carry the call's ordinal in the conversation, which the
+        caller replays without the turns it never saw; None for every other
+        parser, whose ids are opaque.
+        """
+        if self.tool_call_parser != "kimi_k2":
+            return None
+        history_count = self._get_history_tool_calls_cnt(request)
+
+        def visible_call_id(position: int, name: str) -> str:
+            return self._process_tool_call_id(
+                ToolCallItem(tool_index=position, name=name, parameters=""),
+                history_count,
+            )
+
+        return visible_call_id
 
     async def _stream_chat_with_web_search(
         self,
@@ -975,8 +1046,12 @@ class OpenAIServingChat(OpenAIServingBase):
         request: ChatCompletionRequest,
         raw_request: Request,
     ) -> StreamingResponse:
+        created = int(time.time())
+        # The first turn's wire frames the outer response too: its id, finish
+        # reasons and usage shape are the ones the caller sees.
+        wire = self.chat_wire.new_response(request, created=created)
         generator = self._generate_web_search_stream(
-            adapted_request, request, raw_request
+            adapted_request, request, raw_request, wire=wire, created=created
         )
         # Kick-start the generator so a failure with nothing streamed yet (a
         # prompt over max_model_len) is an HTTP error, not an SSE error body.
@@ -991,7 +1066,11 @@ class OpenAIServingChat(OpenAIServingBase):
                 await generator.aclose()
 
         return _ClosingStreamingResponse(
-            prepend_first_chunk(), media_type="text/event-stream"
+            prepend_first_chunk(),
+            media_type="text/event-stream",
+            # The first chunk is out, so the wire has seen the first engine event.
+            headers=wire.headers() or None,
+            background=self.tokenizer_manager.create_abort_task(adapted_request),
         )
 
     async def _generate_web_search_stream(
@@ -999,6 +1078,8 @@ class OpenAIServingChat(OpenAIServingBase):
         adapted_request: GenerateReqInput,
         request: ChatCompletionRequest,
         raw_request: Request,
+        wire: chat_encoding_adapters.ChatWireResponse,
+        created: int,
     ) -> AsyncGenerator[str, None]:
         """Stream one answer, running web tools between the turns it takes."""
         session = request._web_tools
@@ -1008,57 +1089,49 @@ class OpenAIServingChat(OpenAIServingBase):
         working_messages = list(request.messages)
         usage = _WebSearchUsage()
         remaining_tokens = request.effective_max_tokens
-        stream_id = f"chatcmpl-{uuid.uuid4().hex}"
-        created = int(time.time())
+        remaining_min_tokens = request.min_tokens
+        stream_id = wire.response_id(adapted_request.rid)
+        continuous_usage_stats = (
+            session.continuous_usage_stats and wire.continuous_usage
+        )
+        visible_call_id = self._visible_web_tool_call_id(request)
         role_sent = False
         streamed_any = False
         final_finish_reason = "stop"
+        final_matched_stop: None | int | str = None
 
-        def sse_chunk(**fields: Any) -> str:
-            chunk = {
-                "id": stream_id,
-                "object": "chat.completion.chunk",
-                "created": created,
-                "model": request.model,
-                **fields,
-            }
-            return f"data: {meteorjson.dumps(chunk).decode()}\n\n"
+        frame_fields = dict(
+            omit_null_reasoning=wire.omit_null_delta,
+            chunk_id=stream_id,
+            created=created,
+            model=request.model,
+            index=0,
+        )
 
-        def sse_frame(
-            delta: dict[str, Any],
-            *,
-            finish_reason: str | None = None,
-            logprobs: Any = None,
-            turn_usage: dict[str, Any] | None = None,
-        ) -> str:
-            choice = {
-                "index": 0,
-                "delta": delta,
-                "logprobs": logprobs,
-                "finish_reason": finish_reason,
-            }
-            if not session.continuous_usage_stats:
-                return sse_chunk(choices=[choice])
-            # The totals this frame sees: the turns already closed plus
-            # whatever the running turn has reported so far.
-            running = msgspec.structs.replace(usage)
-            running.add_stream_chunk(turn_usage)
-            return sse_chunk(
-                choices=[choice],
-                usage=running.to_usage_info().model_dump(exclude_none=True),
-            )
+        def sse_frame(*, turn_usage: dict[str, Any] | None = None, **delta: Any) -> str:
+            running_usage = None
+            if continuous_usage_stats:
+                # The totals this frame sees: the turns already closed plus
+                # whatever the running turn has reported so far.
+                running = msgspec.structs.replace(usage)
+                running.add_stream_chunk(turn_usage)
+                running_usage = running.to_usage_info().model_dump(exclude_none=True)
+            return build_sse_content(**frame_fields, usage=running_usage, **delta)
 
         for turn in range(max_turns + 1):
             allow_builtins = turn < max_turns and not budget.exhausted(config)
-            tool_calls = WebToolCallStreamFilter(config, session.client_tool_names)
+            tool_calls = WebToolCallStreamFilter(
+                config, session.client_tool_names, visible_call_id=visible_call_id
+            )
             content_parts: list[str] = []
             reasoning_parts: list[str] = []
+            saw_reasoning = False
             turn_finish_reason = "stop"
             turn_usage: dict[str, Any] | None = None
-            logprobs_owed_to_visible_text = False
             try:
                 if turn == 0:
                     turn_adapted, turn_request = adapted_request, request
+                    turn_wire = wire
                 else:
                     turn_adapted, turn_request = await self._convert_web_turn(
                         self._web_turn_request(
@@ -1066,11 +1139,20 @@ class OpenAIServingChat(OpenAIServingBase):
                             messages=working_messages,
                             allow_builtins=allow_builtins,
                             remaining_tokens=remaining_tokens,
+                            remaining_min_tokens=remaining_min_tokens,
+                            rid=adapted_request.rid,
                         ),
                         raw_request,
                     )
+                    # A wire response tracks one generation: reusing the first
+                    # turn's would replay its reasoning boundary and provenance.
+                    turn_wire = self.chat_wire.new_response(
+                        turn_request, created=created
+                    )
                 async with aclosing(
-                    self._generate_chat_stream(turn_adapted, turn_request, raw_request)
+                    self._generate_chat_stream(
+                        turn_adapted, turn_request, raw_request, wire=turn_wire
+                    )
                 ) as child_stream:
                     async for raw_chunk in child_stream:
                         if not raw_chunk.startswith("data: "):
@@ -1106,71 +1188,62 @@ class OpenAIServingChat(OpenAIServingBase):
                         choice = choices[0]
                         if choice.get("finish_reason") is not None:
                             turn_finish_reason = choice["finish_reason"]
+                            final_matched_stop = choice.get("matched_stop")
 
                         delta = choice.get("delta") or {}
-                        chunk_logprobs = choice.get("logprobs")
                         # StreamDelta always serializes reasoning_content, so a
                         # delta carrying nothing reaches us as
                         # {"reasoning_content": null} on every wire but K3.
                         if not any(value is not None for value in delta.values()):
-                            # The child flushes logprobs it could not attach to
-                            # a content chunk as a frame of its own; forward it
-                            # only behind text the caller actually saw, never
-                            # behind a suppressed built-in call.
-                            if (
-                                chunk_logprobs is not None
-                                and logprobs_owed_to_visible_text
-                            ):
-                                logprobs_owed_to_visible_text = False
-                                yield sse_frame(
-                                    {}, logprobs=chunk_logprobs, turn_usage=turn_usage
-                                )
                             continue
 
                         visible: dict[str, Any] = {}
                         if delta.get("role") and not role_sent:
                             visible["role"] = delta["role"]
                             role_sent = True
-                        if delta.get("reasoning_content"):
-                            reasoning_parts.append(delta["reasoning_content"])
-                            visible["reasoning_content"] = delta["reasoning_content"]
+                        reasoning_delta = delta.get("reasoning_content")
+                        if reasoning_delta is not None:
+                            # An empty one is the K2 thinking frame, which the
+                            # next turn's template needs replayed as a string.
+                            saw_reasoning = True
+                            reasoning_parts.append(reasoning_delta)
+                            visible["reasoning_content"] = reasoning_delta
                         if delta.get("content"):
                             content_parts.append(delta["content"])
                             visible["content"] = delta["content"]
                         visible_calls = tool_calls.feed(delta.get("tool_calls") or [])
                         if visible_calls:
                             visible["tool_calls"] = visible_calls
-                        logprobs_owed_to_visible_text = bool(visible)
                         if visible:
                             streamed_any = True
                             yield sse_frame(
-                                visible,
-                                logprobs=chunk_logprobs,
+                                **visible,
                                 turn_usage=turn_usage,
+                                internal_content=choice.get("internal_content"),
                             )
 
                 held_back = tool_calls.flush()
                 if held_back:
                     streamed_any = True
-                    yield sse_frame({"tool_calls": held_back}, turn_usage=turn_usage)
+                    yield sse_frame(tool_calls=held_back, turn_usage=turn_usage)
 
                 turn_completion_tokens = usage.add_stream_chunk(turn_usage)
                 if remaining_tokens is not None:
                     remaining_tokens -= turn_completion_tokens
+                remaining_min_tokens = max(
+                    0, remaining_min_tokens - turn_completion_tokens
+                )
                 out_of_tokens = remaining_tokens is not None and remaining_tokens <= 0
 
                 final_finish_reason = turn_finish_reason
                 builtin_calls = tool_calls.builtin_calls()
                 has_client_calls = tool_calls.has_client_calls()
-                if not builtin_calls:
-                    if not has_client_calls and turn_finish_reason == "tool_calls":
-                        # Every call the turn made was suppressed or unusable,
-                        # so the caller is not waiting on a tool result.
-                        final_finish_reason = "stop"
-                    break
+                # Only the parser's own verdict runs a call: a turn cut short,
+                # or one whose markup it could not close, keeps its own reason.
                 if (
                     allow_builtins
-                    and _web_turn_asked_for_tools(turn_finish_reason)
+                    and builtin_calls
+                    and turn_finish_reason == "tool_calls"
                     and not out_of_tokens
                     and not has_client_calls
                 ):
@@ -1180,19 +1253,18 @@ class OpenAIServingChat(OpenAIServingBase):
                     append_web_tool_turn(
                         working_messages,
                         content="".join(content_parts) or None,
-                        reasoning_content="".join(reasoning_parts) or None,
+                        reasoning_content=(
+                            "".join(reasoning_parts) if saw_reasoning else None
+                        ),
                         builtin_calls=builtin_calls,
                         executions=executions,
                     )
                     continue
-                # A turn the engine cut short keeps the reason it was cut
-                # short for; only a turn that asked for its calls reports them.
-                if _web_turn_asked_for_tools(turn_finish_reason):
-                    if has_client_calls:
-                        final_finish_reason = "tool_calls"
-                    elif turn_finish_reason == "tool_calls":
-                        # Every call this turn was internal and was suppressed.
-                        final_finish_reason = "length" if out_of_tokens else "stop"
+                if turn_finish_reason == "tool_calls" and not has_client_calls:
+                    # Every call this turn was internal and was suppressed, so
+                    # the caller is not waiting on a tool result.
+                    final_finish_reason = "length" if out_of_tokens else "stop"
+                    final_matched_stop = None
                 break
             except Exception as e:
                 if not streamed_any:
@@ -1205,11 +1277,29 @@ class OpenAIServingChat(OpenAIServingBase):
                 yield "data: [DONE]\n\n"
                 return
 
-        yield sse_frame({}, finish_reason=final_finish_reason)
+        final_usage = wire.finalize_usage(
+            usage.to_usage_info(), cached_tokens=usage.cached_tokens or 0
+        )
+        yield build_sse_content(
+            **frame_fields,
+            finish_reason=wire.finish_reason(final_finish_reason),
+            matched_stop=final_matched_stop,
+            choice_usage=wire.choice_usage(
+                prompt_tokens=usage.prompt_tokens,
+                completion_tokens=usage.completion_tokens,
+                reasoning_tokens=usage.reasoning_tokens,
+                cached_tokens=usage.cached_tokens or 0,
+            ),
+        )
         if session.client_include_usage:
-            yield sse_chunk(
-                choices=[], usage=usage.to_usage_info().model_dump(exclude_none=True)
+            usage_chunk = ChatCompletionStreamResponse(
+                id=stream_id,
+                created=created,
+                choices=[],  # Empty choices array as per OpenAI spec
+                model=request.model,
+                usage=final_usage,
             )
+            yield f"data: {usage_chunk.model_dump_json(context=wire.serialization_context)}\n\n"
         yield "data: [DONE]\n\n"
 
     def __init__(
@@ -4160,14 +4250,15 @@ class OpenAIServingChat(OpenAIServingBase):
         raw_request: Request,
     ) -> ChatCompletionResponse | ErrorResponse | Response:
         """Handle non-streaming chat completion request"""
-        if request._web_tools is not None:
-            return await self._chat_with_web_search(
-                adapted_request, request, raw_request
-            )
         wire = self.chat_wire.new_response(request, created=int(time.time()))
-        response = await self._chat_completion_response(
-            adapted_request, request, raw_request, wire=wire
-        )
+        if request._web_tools is not None:
+            response = await self._chat_with_web_search(
+                adapted_request, request, raw_request, wire=wire
+            )
+        else:
+            response = await self._chat_completion_response(
+                adapted_request, request, raw_request, wire=wire
+            )
         headers = wire.headers()
         if headers and isinstance(response, ChatCompletionResponse):
             # The body the route sends when there are no headers.

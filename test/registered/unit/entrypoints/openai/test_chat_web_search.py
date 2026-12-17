@@ -22,8 +22,10 @@ from sglang.srt.entrypoints.openai.protocol import (
     UsageInfo,
     WebSearchOptions,
 )
-from sglang.srt.entrypoints.openai.serving_chat import OpenAIServingChat
-from sglang.srt.entrypoints.openai.sse_utils import build_sse_content
+from sglang.srt.entrypoints.openai.serving_chat import (
+    OpenAIServingChat,
+    normalize_assistant_tool_call_arguments,
+)
 from sglang.srt.entrypoints.search.base import SearchClientError
 from sglang.srt.entrypoints.search.epochal_client import EpochalClient
 from sglang.srt.entrypoints.search.web_tools import (
@@ -37,6 +39,7 @@ from sglang.srt.entrypoints.search.web_tools import (
 )
 from sglang.srt.environ import envs
 from sglang.srt.function_call.function_call_parser import FunctionCallParser
+from sglang.srt.sampling.sampling_params import SamplingParams
 from sglang.test.ci.ci_register import register_cpu_ci
 
 register_cpu_ci(est_time=10, suite="base-a-test-cpu")
@@ -280,6 +283,24 @@ def _streamed_content(payloads: list[dict]) -> str:
     )
 
 
+def _converting_turn():
+    """A _convert_to_internal_request stub that still renders the history.
+
+    It runs the step _apply_jinja_template runs before the template sees the
+    messages, so a turn the loop appends has to be one a template can render.
+    """
+    seen: list[ChatCompletionRequest] = []
+
+    def convert(req, raw):
+        for message in req.messages:
+            normalize_assistant_tool_call_arguments(message.model_dump())
+        seen.append(req)
+        return SimpleNamespace(rid=req.rid or "rid-web-tools"), req
+
+    convert.seen = seen
+    return convert
+
+
 def _last_usage(payloads: list[dict]) -> dict | None:
     usage = None
     for payload in payloads:
@@ -392,7 +413,7 @@ class TestWebToolPolicyAndExecution(unittest.IsolatedAsyncioTestCase):
         )
         self.assertIn("web_fetch failed", blank.error)
         self.assertEqual(blank.results, [])
-        self.assertEqual(build_url_citations([reported, blank]), [])
+        self.assertEqual(build_url_citations([reported, blank], "any answer"), [])
 
     async def test_failure_log_carries_no_vendor_detail(self):
         """A vendor error body quotes the URL, signed query and all."""
@@ -457,12 +478,12 @@ class TestChatCompletionsWebSearch(unittest.IsolatedAsyncioTestCase):
     def _make_chat_serving(self, backend):
         serving = make_serving(model_type="qwen2")
         chat = OpenAIServingChat(serving.tokenizer_manager, serving.template_manager)
+        # Web search needs the model's own chat template: a named conversation
+        # template cannot render the tool results it replays.
+        chat.template_manager.chat_template_name = None
         chat.web_search_backend = backend
         chat.tool_call_parser = "qwen"
-        chat._convert_to_internal_request = lambda req, raw: (
-            SimpleNamespace(rid="rid-web-tools"),
-            req,
-        )
+        chat._convert_to_internal_request = _converting_turn()
         return chat
 
     def _web_request(self, **overrides) -> ChatCompletionRequest:
@@ -546,7 +567,10 @@ class TestChatCompletionsWebSearch(unittest.IsolatedAsyncioTestCase):
                                 index=0,
                                 message=ChatMessage(
                                     role="assistant",
-                                    content="SGLang supports built-in web search.",
+                                    content=(
+                                        "Web search works: "
+                                        "https://docs.sglang.io/web-search"
+                                    ),
                                 ),
                                 finish_reason="stop",
                             )
@@ -584,13 +608,23 @@ class TestChatCompletionsWebSearch(unittest.IsolatedAsyncioTestCase):
                 ),
                 None,
             )
-            self.assertEqual(
-                resp.choices[0].message.content, "SGLang supports built-in web search."
-            )
+            answer = "Web search works: https://docs.sglang.io/web-search"
+            self.assertEqual(resp.choices[0].message.content, answer)
             self.assertIsNone(resp.choices[0].message.tool_calls)
+            url = "https://docs.sglang.io/web-search"
             self.assertEqual(
-                resp.choices[0].message.annotations[0]["url_citation"]["url"],
-                "https://docs.sglang.io/web-search",
+                resp.choices[0].message.annotations,
+                [
+                    {
+                        "type": "url_citation",
+                        "url_citation": {
+                            "url": url,
+                            "title": "SGLang Docs",
+                            "start_index": answer.index(url),
+                            "end_index": len(answer),
+                        },
+                    }
+                ],
             )
             self.assertEqual(resp.usage.prompt_tokens, 60)
             self.assertEqual(resp.usage.completion_tokens, 19)
@@ -631,53 +665,261 @@ class TestChatCompletionsWebSearch(unittest.IsolatedAsyncioTestCase):
         self.assertIsNone(resp.choices[0].message.tool_calls)
         self.assertEqual(resp.choices[0].finish_reason, "length")
 
+    @staticmethod
+    def _mixed_call_response(search_id: str, client_id: str) -> ChatCompletionResponse:
+        """One turn calling a built-in web tool and one of the caller's."""
+        return ChatCompletionResponse(
+            id="chatcmpl-1",
+            model="x",
+            choices=[
+                ChatCompletionResponseChoice(
+                    index=0,
+                    message=ChatMessage(
+                        role="assistant",
+                        tool_calls=[
+                            ToolCall(
+                                id=search_id,
+                                index=0,
+                                function=FunctionResponse(
+                                    name="web_search", arguments='{"query":"x"}'
+                                ),
+                            ),
+                            ToolCall(
+                                id=client_id,
+                                index=1,
+                                function=FunctionResponse(
+                                    name="get_weather", arguments='{"city":"SF"}'
+                                ),
+                            ),
+                        ],
+                    ),
+                    finish_reason="tool_calls",
+                )
+            ],
+            usage=UsageInfo(prompt_tokens=5, completion_tokens=4, total_tokens=9),
+        )
+
     async def test_non_streaming_renumbers_surviving_client_calls(self):
         """The caller's call must not keep the index a dropped call left behind."""
         chat = self._make_chat_serving(Mock())
         self._replay_responses(
-            chat,
-            [
-                ChatCompletionResponse(
-                    id="chatcmpl-1",
-                    model="x",
-                    choices=[
-                        ChatCompletionResponseChoice(
-                            index=0,
-                            message=ChatMessage(
-                                role="assistant",
-                                tool_calls=[
-                                    ToolCall(
-                                        id="call_ws",
-                                        index=0,
-                                        function=FunctionResponse(
-                                            name="web_search",
-                                            arguments='{"query":"x"}',
-                                        ),
-                                    ),
-                                    ToolCall(
-                                        id="call_user",
-                                        index=1,
-                                        function=FunctionResponse(
-                                            name="get_weather",
-                                            arguments='{"city":"SF"}',
-                                        ),
-                                    ),
-                                ],
-                            ),
-                            finish_reason="tool_calls",
-                        )
-                    ],
-                    usage=UsageInfo(
-                        prompt_tokens=5, completion_tokens=4, total_tokens=9
-                    ),
-                )
-            ],
+            chat, [self._mixed_call_response("call_ws", "call_user")]
         )
         result = await chat.handle_request(self._web_request(tools=[CLIENT_TOOL]), None)
         surviving = result.choices[0].message.tool_calls
         self.assertEqual([call.function.name for call in surviving], ["get_weather"])
         self.assertEqual([call.index for call in surviving], [0])
         self.assertEqual(result.choices[0].finish_reason, "tool_calls")
+
+    async def test_empty_reasoning_survives_both_web_loops(self):
+        """A K2 tool-only turn reports reasoning_content="", not None.
+
+        Its preserved-reasoning template raises "Assistant thinking fields must
+        be strings" on the replay, so the empty string has to reach the next
+        turn as one; see test_serving_chat.test_empty_reasoning_response_replays.
+        """
+        for stream in (False, True):
+            with self.subTest(stream=stream):
+                async with mock_search_backend() as (client, _):
+                    chat = self._make_chat_serving(client)
+                    if stream:
+                        chat._generate_chat_stream = _child_stream(
+                            [
+                                [
+                                    {"delta": {"reasoning_content": ""}},
+                                    _search_call_frame(),
+                                    _end_frame("tool_calls"),
+                                ],
+                                [{"delta": {"content": "done"}}, _end_frame("stop")],
+                            ]
+                        )
+                        await _collect(
+                            await chat.handle_request(
+                                self._web_request(stream=True), None
+                            )
+                        )
+                    else:
+                        search = self._tool_call_response(
+                            "1",
+                            "web_search",
+                            '{"query": "sglang"}',
+                            UsageInfo(
+                                prompt_tokens=5, completion_tokens=4, total_tokens=9
+                            ),
+                        )
+                        search.choices[0].message.reasoning_content = ""
+                        self._replay_responses(
+                            chat,
+                            [
+                                search,
+                                ChatCompletionResponse(
+                                    id="chatcmpl-2",
+                                    model="x",
+                                    choices=[
+                                        ChatCompletionResponseChoice(
+                                            index=0,
+                                            message=ChatMessage(
+                                                role="assistant", content="done"
+                                            ),
+                                            finish_reason="stop",
+                                        )
+                                    ],
+                                    usage=UsageInfo(
+                                        prompt_tokens=6,
+                                        completion_tokens=2,
+                                        total_tokens=8,
+                                    ),
+                                ),
+                            ],
+                        )
+                        await chat.handle_request(self._web_request(), None)
+                replayed = chat._convert_to_internal_request.seen[-1].messages
+                self.assertEqual(replayed[-2].reasoning_content, "")
+
+    async def test_non_streaming_replays_arguments_a_template_can_render(self):
+        """The model can name a built-in tool with arguments that are no object.
+
+        Replaying them verbatim made the next turn's render raise "Assistant
+        tool call function.arguments must be a JSON object", losing the whole
+        request after the search had already run.
+        """
+        async with mock_search_backend() as (client, seen):
+            chat = self._make_chat_serving(client)
+            self._replay_responses(
+                chat,
+                [
+                    self._tool_call_response(
+                        "1",
+                        "web_search",
+                        '["sglang"]',
+                        UsageInfo(prompt_tokens=5, completion_tokens=4, total_tokens=9),
+                    ),
+                    ChatCompletionResponse(
+                        id="chatcmpl-2",
+                        model="x",
+                        choices=[
+                            ChatCompletionResponseChoice(
+                                index=0,
+                                message=ChatMessage(role="assistant", content="sorry"),
+                                finish_reason="stop",
+                            )
+                        ],
+                        usage=UsageInfo(
+                            prompt_tokens=6, completion_tokens=2, total_tokens=8
+                        ),
+                    ),
+                ],
+            )
+            result = await chat.handle_request(self._web_request(), None)
+        self.assertEqual(result.choices[0].message.content, "sorry")
+        self.assertEqual(seen, [])
+        replayed = chat._convert_to_internal_request.seen[-1].messages
+        self.assertEqual(replayed[-2].tool_calls[0].function.arguments, "{}")
+        self.assertIn("Invalid tool arguments", replayed[-1].content)
+
+    async def test_wrap_up_turn_debits_the_floor_and_sees_message_tools(self):
+        """The wrap-up turn is still one request: its budget and tools carry over.
+
+        A floor the first turns already met would exceed the ceiling left for
+        this one, which SamplingParams.verify rejects, and a client tool the
+        caller declared in a system message is still one the model may call.
+        """
+        chat = self._make_chat_serving(Mock())
+        merged = chat._merge_builtin_web_tools(
+            ChatCompletionRequest(
+                model="x",
+                messages=[
+                    {"role": "system", "content": "sys", "tools": [CLIENT_TOOL]},
+                    {"role": "user", "content": "hi"},
+                ],
+                web_search_options={},
+                min_tokens=32,
+                max_completion_tokens=64,
+            )
+        )
+        turn = chat._web_turn_request(
+            merged,
+            messages=merged.messages,
+            allow_builtins=False,
+            remaining_tokens=24,
+            remaining_min_tokens=0,
+            rid="rid-web-tools",
+        )
+        self.assertEqual(turn.rid, "rid-web-tools")
+        self.assertEqual(turn.tool_choice, "auto")
+        params = turn.to_sampling_params(stop=[], model_generation_config={})
+        SamplingParams(**params).verify(vocab_size=10_000)
+        self.assertEqual((params["min_new_tokens"], params["max_new_tokens"]), (0, 24))
+
+    async def test_streaming_keeps_the_parsers_completion_verdict(self):
+        """A turn whose call the parser never closed reports "stop", not a call.
+
+        Running it anyway spends a search on truncated arguments and buys
+        another generation the model never asked for.
+        """
+        async with mock_search_backend() as (client, seen):
+            chat = self._make_chat_serving(client)
+            chat._generate_chat_stream = _child_stream(
+                [[_search_call_frame(), _end_frame("stop")]]
+            )
+            frames = await _collect(
+                await chat.handle_request(self._web_request(stream=True), None)
+            )
+        payloads = _deltas(frames)
+        self.assertEqual(seen, [])
+        self.assertEqual(_streamed_calls(payloads), [])
+        self.assertEqual(_finish_reasons(payloads), ["stop"])
+
+    async def test_kimi_k2_ids_number_only_the_calls_the_caller_sees(self):
+        """K2 ids carry the call's ordinal, and the caller replays no hidden one.
+
+        Counting the hidden search gave the first visible call ":1", which the
+        caller's one-call history then hands to the next call as well.
+        """
+        for stream in (False, True):
+            with self.subTest(stream=stream):
+                chat = self._make_chat_serving(Mock())
+                chat.tool_call_parser = "kimi_k2"
+                if stream:
+                    chat._generate_chat_stream = _child_stream(
+                        [
+                            [
+                                _search_call_frame(),
+                                _call_delta(
+                                    1,
+                                    "get_weather",
+                                    call_id="functions.get_weather:1",
+                                    arguments='{"city":"SF"}',
+                                ),
+                                _end_frame("tool_calls"),
+                            ]
+                        ]
+                    )
+                    payloads = _deltas(
+                        await _collect(
+                            await chat.handle_request(
+                                self._web_request(tools=[CLIENT_TOOL], stream=True),
+                                None,
+                            )
+                        )
+                    )
+                    ids = [
+                        call["id"] for call in _streamed_calls(payloads) if "id" in call
+                    ]
+                else:
+                    self._replay_responses(
+                        chat,
+                        [
+                            self._mixed_call_response(
+                                "functions.web_search:0", "functions.get_weather:1"
+                            )
+                        ],
+                    )
+                    result = await chat.handle_request(
+                        self._web_request(tools=[CLIENT_TOOL]), None
+                    )
+                    ids = [call.id for call in result.choices[0].message.tool_calls]
+                self.assertEqual(ids, ["functions.get_weather:0"])
 
     async def test_non_streaming_abort_runs_no_search(self):
         """A turn the engine cut short never asked for the call it was parsed with."""
@@ -804,6 +1046,14 @@ class TestChatCompletionsWebSearch(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(usage["prompt_tokens"], 35)
             self.assertEqual(usage["completion_tokens"], 12)
             self.assertEqual([path for path, _ in seen], ["/v1/search"])
+            # The streamed id is the engine rid of every turn, so posting it
+            # to /abort_request reaches whichever one is generating.
+            self.assertEqual({payload["id"] for payload in payloads}, {"rid-web-tools"})
+            self.assertEqual(
+                [req.rid for req in chat._convert_to_internal_request.seen[1:]],
+                ["rid-web-tools"],
+            )
+            self.assertIsNotNone(response.background)
 
     async def test_streaming_token_budget_holds_without_include_usage(self):
         """Internal turns report usage even when the caller asked for none."""
@@ -879,15 +1129,13 @@ class TestChatCompletionsWebSearch(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(_streamed_calls(payloads), [])
         self.assertEqual(_finish_reasons(payloads), ["stop"])
 
-    async def test_streaming_preserves_logprobs_and_continuous_usage(self):
+    async def test_streaming_continuous_usage_counts_the_running_turn(self):
         chat = self._make_chat_serving(Mock())
-        logprobs_payload = {"content": [{"token": "hi", "logprob": -0.5}]}
         chat._generate_chat_stream = _child_stream(
             [
                 [
                     {
                         "delta": {"role": "assistant", "content": "hi"},
-                        "logprobs": logprobs_payload,
                         "usage": {"prompt_tokens": 4, "completion_tokens": 1},
                     },
                     _end_frame("stop", prompt=4, completion=2),
@@ -897,70 +1145,27 @@ class TestChatCompletionsWebSearch(unittest.IsolatedAsyncioTestCase):
         response = await chat.handle_request(
             self._web_request(
                 stream=True,
-                logprobs=True,
                 stream_options={"include_usage": True, "continuous_usage_stats": True},
             ),
             None,
         )
+        payloads = _deltas(await _collect(response))
         content_frames = [
             payload
-            for payload in _deltas(await _collect(response))
+            for payload in payloads
             if any(
                 choice["delta"].get("content")
                 for choice in payload.get("choices") or []
             )
         ]
         self.assertEqual(len(content_frames), 1)
-        self.assertEqual(content_frames[0]["choices"][0]["logprobs"], logprobs_payload)
         self.assertEqual(content_frames[0]["usage"]["completion_tokens"], 1)
-
-    async def test_streaming_forwards_a_standalone_logprobs_frame(self):
-        """With a parser on, the child flushes logprobs in a frame of its own.
-
-        That flush carries no text, but StreamDelta still serializes
-        reasoning_content, so the frame reaches the loop with a non-empty
-        delta of nothing but nulls and used to be dropped as a text frame.
-        """
-        chat = self._make_chat_serving(Mock())
-        text_logprobs = {"content": [{"token": "hi", "logprob": -0.5}]}
-        hidden_logprobs = {"content": [{"token": "web_search", "logprob": -0.1}]}
-        # Pin the stub to the shape the production encoder really emits.
-        self.assertEqual(
-            json.loads(_sse({"logprobs": text_logprobs})[6:])["choices"][0]["delta"],
-            json.loads(
-                build_sse_content(
-                    omit_null_reasoning=False,
-                    chunk_id="child",
-                    created=0,
-                    model="x",
-                    index=0,
-                    logprobs=text_logprobs,
-                )[6:]
-            )["choices"][0]["delta"],
-        )
-        chat._generate_chat_stream = _child_stream(
-            [
-                [
-                    {"delta": {"role": "assistant", "content": "hi"}},
-                    {"logprobs": text_logprobs},
-                    _search_call_frame(),
-                    {"logprobs": hidden_logprobs},
-                    _end_frame("stop", prompt=4, completion=2),
-                ]
-            ]
-        )
-        response = await chat.handle_request(
-            self._web_request(stream=True, logprobs=True), None
-        )
-        # The flush behind visible text is forwarded; the one behind the
-        # suppressed built-in call is not.
-        self.assertEqual(
-            [
-                choice["logprobs"]
-                for choice in _choices(_deltas(await _collect(response)))
-                if choice["logprobs"] is not None
-            ],
-            [text_logprobs],
+        # Every delta keeps the key the documented reasoning SDK loop reads.
+        self.assertTrue(
+            all(
+                "reasoning_content" in choice["delta"] for choice in _choices(payloads)
+            ),
+            payloads,
         )
 
     async def test_streaming_first_event_failure_keeps_its_http_status(self):
@@ -1028,6 +1233,26 @@ class TestChatCompletionsWebSearch(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(with_input_ids.status_code, 400)
         self.assertEqual(json.loads(bytes(with_input_ids.body))["param"], "input_ids")
 
+        # A conversation template raises "Unknown role: tool" on the render
+        # that replays the results, after the search has already run.
+        conversation_template = self._make_chat_serving(Mock())
+        conversation_template.template_manager.chat_template_name = "chatml"
+        rejected = await conversation_template.handle_request(self._web_request(), None)
+        self.assertEqual(rejected.status_code, 400)
+
+        # Token-level echoes would carry the suppressed calls' own tokens.
+        for field, value in (
+            ("logprobs", True),
+            ("return_output_ids_in_sglext", True),
+            ("return_prompt_token_ids", True),
+        ):
+            with self.subTest(field):
+                response = await self._make_chat_serving(Mock()).handle_request(
+                    self._web_request(**{field: value}), None
+                )
+                self.assertEqual(response.status_code, 400)
+                self.assertEqual(json.loads(bytes(response.body))["param"], field)
+
     def _wrap_up_turn_request(self, chat, user_tools):
         merged = chat._merge_builtin_web_tools(
             ChatCompletionRequest(
@@ -1042,6 +1267,8 @@ class TestChatCompletionsWebSearch(unittest.IsolatedAsyncioTestCase):
             messages=merged.messages,
             allow_builtins=False,
             remaining_tokens=None,
+            remaining_min_tokens=0,
+            rid="rid-web-tools",
         )
 
     def test_wrap_up_turn_keeps_the_qwen_parser_on(self):

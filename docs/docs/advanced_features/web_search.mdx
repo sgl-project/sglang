@@ -27,7 +27,7 @@ When a request enables web search, SGLang adds `web_search` and `web_fetch` tool
 
 ## Chat Completions (`/v1/chat/completions`)
 
-Pass `web_search_options` in the request body (via `extra_body` in the OpenAI Python SDK). Non-streaming responses carry `url_citation` entries in `message.annotations`; streaming responses forward text and reasoning deltas while suppressing the server's own search and fetch calls.
+Pass `web_search_options` in the request body (via `extra_body` in the OpenAI Python SDK). A non-streaming response carries a `url_citation` entry in `message.annotations` for every source URL the answer spells out, with the `start_index` / `end_index` of that URL in `message.content`; a source the answer never names has no span to point at and is not reported. Streaming responses forward text and reasoning deltas while suppressing the server's own search and fetch calls.
 
 ```python
 from openai import OpenAI
@@ -74,3 +74,5 @@ print(response.choices[0].message.annotations)
 
 - Built-in web search and fetch are not supported under prefill-decode disaggregation (`--disaggregation-mode=prefill|decode`) or with `n > 1`.
 - The server must run with `--tool-call-parser`; `web_search_options` is rejected without it.
+- The model's prompt must come from its own chat template. A server started with a named `--chat-template` conversation template is rejected, because those templates cannot render the `role="tool"` messages the search results are replayed as.
+- Token-level echoes of the answer are rejected: `logprobs`, `return_token_ids`, `return_prompt_token_ids`, and the `return_input_ids_in_sglext` / `return_output_ids_in_sglext` extensions. The hidden search and fetch calls have no visible text to align their tokens to, so reporting them would expose the calls the caller never sees.

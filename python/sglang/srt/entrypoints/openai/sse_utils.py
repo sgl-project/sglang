@@ -23,6 +23,7 @@ class StreamDelta(msgspec.Struct, omit_defaults=True):
     reasoning_content: Union[Optional[str], msgspec.UnsetType]
     role: Optional[str] = None
     content: Optional[str] = None
+    tool_calls: Optional[List[dict]] = None
 
 
 class StreamChoice(msgspec.Struct):
@@ -60,6 +61,7 @@ def build_sse_content(
     role: Optional[str] = None,
     content: Optional[str] = None,
     reasoning_content: Optional[str] = None,
+    tool_calls: Optional[List[dict]] = None,
     finish_reason: Optional[str] = None,
     logprobs: Optional[dict] = None,
     matched_stop: Union[None, int, str] = None,
@@ -78,6 +80,7 @@ def build_sse_content(
         role: Message role (usually "assistant")
         content: Text content delta
         reasoning_content: Reasoning/thinking content delta
+        tool_calls: Raw tool-call delta entries
         finish_reason: Finish reason if done
         logprobs: Log probabilities if requested
         matched_stop: Stop token/string that was matched
@@ -92,6 +95,7 @@ def build_sse_content(
         role=role,
         content=content,
         reasoning_content=reasoning_content,
+        tool_calls=tool_calls,
     )
     choice = StreamChoice(
         index=index,
