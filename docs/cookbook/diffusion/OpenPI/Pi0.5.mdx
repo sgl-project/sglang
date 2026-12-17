@@ -114,6 +114,7 @@ Requests that arrive while the GPU is busy share one prefix pass and one action 
 | `parameters.num_inference_steps` | integer, optional | Flow-matching denoise steps. Defaults to `10`. |
 | `parameters.action_horizon` | integer, optional | Output action horizon. Defaults to the checkpoint config. |
 | `parameters.action_dim` | integer, optional | Internal padded action dimension. Defaults to the checkpoint config. |
+| `parameters.rtc_guidance` | object, optional | Guide the next action chunk with the unexecuted part of the previous chunk. |
 | `runtime.return_timing` | boolean, optional | Return stage timing fields. Defaults to `true`. |
 | `runtime.prefix_cache` | boolean or `"auto"`, optional | Enable exact full-prefix lookup for this request when the server has `enable_global_prefix_cache=true`. Defaults to `"auto"`. |
 | `runtime.cuda_graph` | boolean or `"auto"`, optional | Enable the available prefix and action-denoise CUDA graph paths for this request. Defaults to `"auto"`. |
@@ -164,6 +165,18 @@ actions = data["data"][0]["action"]["values"]
 print(len(actions), len(actions[0]))
 print(data.get("timings"))
 ```
+
+**Real-time chunking (RTC)** lets the controller keep executing actions while it waits for the next chunk. For example, if you have executed four rows, have at least two left and expect to execute two more during inference, refresh the observation and add this to the next request:
+
+```python
+payload["parameters"] = {
+    "rtc_guidance": {"actions": actions[4:], "inference_delay": 2}
+}
+```
+
+Pass only these two fields. Use 1 to `action_horizon` finite rows in the space and width returned by the API, without padding to `action_dim`. The integer `inference_delay` counts rows, not milliseconds, and must be between zero and the number of supplied rows, inclusive.
+
+RTC requires non-segmented execution. Omit `runtime.deadline_ms` and leave `runtime.allow_dynamic_batching` unset or set it to `false`.
 
 The same `/v1/actions/generations` endpoint also accepts `Content-Type: application/msgpack` and can return msgpack when `Accept: application/msgpack` is set. For msgpack clients, send numpy arrays directly using the `pack_numpy_payload` helper from the websocket example below. Msgpack requests default to numpy action output on the server side; set `runtime.output_format` to `"list"` only when a client explicitly needs nested Python lists.
 
