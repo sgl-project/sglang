@@ -1798,7 +1798,9 @@ class _RoutedSwapGemm:
             sm_version=sm_version,
         )
         self.max_active_clusters = (
-            utils.HardwareInfo().get_max_active_clusters(1)
+            torch.cuda.get_device_properties(
+                torch.cuda.current_device()
+            ).multi_processor_count
             if max_active_clusters is None
             else max_active_clusters
         )
@@ -1862,8 +1864,9 @@ def _get_grouped_nvfp4_aot_cache():
 
 @functools.cache
 def _compile(experts: int, n: int, k: int, token_tile: int = 128):
-    major, minor = torch.cuda.get_device_capability()
-    max_active_clusters = utils.HardwareInfo().get_max_active_clusters(1)
+    device = torch.cuda.current_device()
+    major, minor = torch.cuda.get_device_capability(device)
+    max_active_clusters = torch.cuda.get_device_properties(device).multi_processor_count
     aot_cache = _get_grouped_nvfp4_aot_cache()
     disk_key = (experts, n, k, token_tile, major, minor, max_active_clusters)
     if disk_key in aot_cache:

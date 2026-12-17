@@ -158,11 +158,16 @@ class TestInkling2CuteAotCache(CustomTestCase):
         mig_compiled = MagicMock(name="mig")
         full_compiled = MagicMock(name="full")
         fake_cache[(64, 1536, 2048, 128, 10, 0, 20)] = mig_compiled
-        hw_info = MagicMock()
-        hw_info.get_max_active_clusters.side_effect = [20, 148]
+        mig_props = MagicMock(multi_processor_count=20)
+        full_props = MagicMock(multi_processor_count=148)
         with (
+            patch.object(mod.torch.cuda, "current_device", return_value=0),
             patch.object(mod.torch.cuda, "get_device_capability", return_value=(10, 0)),
-            patch.object(mod.utils, "HardwareInfo", return_value=hw_info),
+            patch.object(
+                mod.torch.cuda,
+                "get_device_properties",
+                side_effect=[mig_props, full_props],
+            ),
             patch.object(mod, "_get_grouped_nvfp4_aot_cache", return_value=fake_cache),
             patch.object(mod, "_RoutedSwapGemm") as mock_gemm,
             patch.object(mod.cute, "compile", return_value=full_compiled) as mock_comp,
