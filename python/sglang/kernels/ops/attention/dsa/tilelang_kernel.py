@@ -716,6 +716,8 @@ def sparse_mla_fwd_decode_partial(
     inner_iter=1,
     num_stages=1,
     threads=256,
+    shared_q=False,
+    fp32_partial=False,
 ):
     """
     grid: (seq_len * REPLICATE_H, top_k / block_I / inner_iter)
@@ -759,14 +761,15 @@ def sparse_mla_fwd_decode_partial(
     dtype = T.bfloat16
     accum_dtype = T.float32
 
-    _q_in_shared = inner_iter == 1
+    _q_in_shared = inner_iter == 1 or shared_q
+    partial_dtype = accum_dtype if fp32_partial else dtype
 
     @T.prim_func
     def main(
         Q: T.Tensor(q_shape, dtype),
         KV: T.Tensor(kv_shape, dtype),
         Indices: T.Tensor(indices_shape, indices_dtype),
-        Partial_O: T.Tensor(partial_o_shape, dtype),
+        Partial_O: T.Tensor(partial_o_shape, partial_dtype),
         Partial_Lse: T.Tensor(partial_lse_shape, accum_dtype),
     ):
         with T.Kernel(seq_len * REPLICATE_H, N_GROUPS, threads=threads) as (bx, by):
@@ -896,6 +899,7 @@ def sparse_mla_fwd_decode_combine(
     *,
     block_I=64,
     threads=256,
+    fp32_partial=False,
 ):
     """
     grid: (seq_len * REPLICATE_H). batch=1, kv_group=1.
@@ -916,10 +920,11 @@ def sparse_mla_fwd_decode_combine(
     o_shape = [batch, seq_len, heads, dim]
     dtype = T.bfloat16
     accum_dtype = T.float32
+    partial_dtype = accum_dtype if fp32_partial else dtype
 
     @T.prim_func
     def main(
-        Partial_O: T.Tensor(partial_o_shape, dtype),
+        Partial_O: T.Tensor(partial_o_shape, partial_dtype),
         Partial_Lse: T.Tensor(partial_lse_shape, accum_dtype),
         Output: T.Tensor(o_shape, dtype),
     ):
@@ -1250,7 +1255,7 @@ _CUDA_BF16_SPLIT_MAX_TOKEN_HEADS = 1024
 
 
 def _use_cuda_bf16_split(*, num_tokens: int, num_heads: int) -> bool:
-    # Only swept on SM90; Blackwell keeps the single-pass kernel until measured.
+    # The token-head cutoff was measured only on SM90.
     if num_heads % 4 != 0 or not _is_sm90:
         return False
     padded_heads = max(1 << (num_heads - 1).bit_length(), 16)
@@ -1263,6 +1268,8 @@ def tilelang_sparse_fwd(
     indices: torch.Tensor,
     sm_scale: float,
     d_v: int = 512,
+    *,
+    split_decode: bool = False,
 ) -> torch.Tensor:
     assert q.dim() == 3 and kv.dim() == 3 and indices.dim() == 3
     num_heads = q.shape[1]
@@ -1272,8 +1279,17 @@ def tilelang_sparse_fwd(
     assert topk % 64 == 0, "topk must be padded to a multiple of 64"
 
     is_fp8_kv = kv.dtype in (torch.float8_e4m3fn, torch.float8_e4m3fnuz)
-    use_cuda_bf16_split = not (_is_hip or is_fp8_kv) and _use_cuda_bf16_split(
-        num_tokens=q.shape[0], num_heads=num_heads
+    use_hisparse_split = (
+        split_decode
+        and kv.dtype == q.dtype == torch.bfloat16
+        and num_heads == 64
+        and d_v == dim == 512
+        and topk == 2112
+        and q.shape[0] <= 128
+    )
+    use_cuda_bf16_split = not (_is_hip or is_fp8_kv) and (
+        use_hisparse_split
+        or _use_cuda_bf16_split(num_tokens=q.shape[0], num_heads=num_heads)
     )
     if _is_hip or is_fp8_kv or use_cuda_bf16_split:
         if is_fp8_kv:
@@ -1309,10 +1325,16 @@ def tilelang_sparse_fwd(
             )
         else:
             if use_cuda_bf16_split:
-                # One KV tile per CTA: the batch is too small to fill the GPU.
                 block_I, threads = 64, 256
                 ni = topk // block_I
                 inner_iter = 1
+                if use_hisparse_split:
+                    # B300 PD decode uses 33, 11 or 3 CTAs per row.
+                    # Group more of the 33 tiles as the batch grows to limit FP32 scratch.
+                    if q.shape[0] > 48:
+                        inner_iter = 11
+                    elif q.shape[0] > 8:
+                        inner_iter = 3
             else:
                 if _is_gfx95_supported:
                     block_I, threads, block_per_cu, cu = 64, 256, 2, 256
@@ -1329,6 +1351,8 @@ def tilelang_sparse_fwd(
                 block_I=block_I,
                 inner_iter=inner_iter,
                 threads=threads,
+                shared_q=use_hisparse_split,
+                fp32_partial=use_hisparse_split,
             )
         partial_o_batched, partial_lse_batched = kernel_partial(
             q.unsqueeze(0), kv.unsqueeze(0), indices.unsqueeze(0)
@@ -1339,6 +1363,7 @@ def tilelang_sparse_fwd(
             d_v,
             n_groups * block_I,
             head_per_block=4,
+            fp32_partial=use_hisparse_split,
             block_I=block_I,
             threads=threads,
         )

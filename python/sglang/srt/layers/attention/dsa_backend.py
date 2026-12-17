@@ -28,6 +28,7 @@ from sglang.srt.configs.model_config import (
 from sglang.srt.constants import GPU_MEMORY_TYPE_CUDA_GRAPH
 from sglang.srt.runtime_context import (
     get_buffer,
+    get_disagg,
     get_exec,
     get_parallel,
     get_platform,
@@ -956,6 +957,15 @@ class DeepseekSparseAttnBackend(
         self.token_to_kv_pool = model_runner.token_to_kv_pool
         self._kv_shard_pool = get_kv_shard_pool(self.token_to_kv_pool)
         self.hisparse_coordinator = model_runner.hisparse_coordinator
+        self._split_hisparse_decode = (
+            self.hisparse_coordinator is not None
+            and self.dsa_index_kpool > 1
+            and _is_cuda
+            and get_platform().is_sm100
+            and get_disagg().disaggregation_mode == "decode"
+            and not get_disagg().enable_pd_role_switch
+            and get_spec().speculative_algorithm is None
+        )
         self.req_to_token = model_runner.req_to_token_pool.req_to_token
         # Zero never gathers; init_dcp_prefill_crossover prices the route once
         # the model runner knows which owned route the model takes.
@@ -3565,6 +3575,7 @@ class DeepseekSparseAttnBackend(
                 kv_cache=kv_cache,
                 page_table_1=page_table_1,
                 sm_scale=layer.scaling,
+                split_decode=self._split_hisparse_decode,
                 v_head_dim=layer.v_head_dim,
             )
         elif dsa_impl == "triton":
@@ -4526,6 +4537,8 @@ class DeepseekSparseAttnBackend(
         v_head_dim: int,
         page_table_1: torch.Tensor,
         sm_scale: float,
+        *,
+        split_decode: bool = False,
     ) -> torch.Tensor:
         from sglang.kernels.ops.attention.dsa.tilelang_kernel import tilelang_sparse_fwd
 
@@ -4549,6 +4562,7 @@ class DeepseekSparseAttnBackend(
             kv=kv_cache,
             indices=page_table_1.unsqueeze(1),
             sm_scale=sm_scale,
+            split_decode=split_decode,
             d_v=v_head_dim,
         ).squeeze(0)
 
