@@ -19,6 +19,7 @@ import torch
 
 from sglang.kernels.ops.attention.fla.chunk_delta_h import CHUNK_SIZE as FLA_CHUNK_SIZE
 from sglang.srt.environ import envs
+from sglang.srt.managers.schedule_batch import split_cached_prefix_by_tier
 from sglang.srt.mem_cache.base_prefix_cache import (
     CacheRequestHandle,
     CacheRequestOutcome,
@@ -211,20 +212,26 @@ class TestBufferModeStreamedRestore(
         self._buffer_backup_and_wait(prod, m.last_device_node)
         return expected_full, expected_swa, expected_mamba
 
-    def _consume_staged(self, cons, req_id: CacheRequestHandle, seq: list[int]):
-        held = cons.buffer_pipeline.staged_prefetches[req_id]
+    def _prepare_prefetch(self, cons, req_id: CacheRequestHandle, seq: list[int]):
         req = self._make_req(cons.req_to_token_pool)
         req.rid = req_id.rid
         req.cache_request_handle = req_id
         req.extra_key = None
         req.cache_salt = None
-        m = match_prefix(cons, seq)
-        req.last_node = m.last_device_node
-        req.prefix_len = m.device_prefix_len
+        req.storage_hit_length, req.storage_hit_start = cons.pop_prefetch_loaded_span(
+            req_id
+        )
+        self._apply_match_to_req(req, match_prefix(cons, seq))
         self.assertTrue(cons.buffer_pipeline.prepare_staged_prefetch(req))
+        return req
+
+    def _consume_staged(self, cons, req_id: CacheRequestHandle, seq: list[int]):
+        req = self._prepare_prefetch(cons, req_id, seq)
+        if not req.needs_host_load_back():
+            return req, 0, req.last_node
         spliced_len, spliced_node = cons.init_load_back(
             InitLoadBackParams(
-                best_match_node=None, host_hit_length=held.num_tokens, req=req
+                best_match_node=None, host_hit_length=req.host_hit_length, req=req
             )
         )
         cons.ready_to_load_host_cache()
@@ -305,13 +312,22 @@ class TestBufferModeStreamedRestore(
         self._assert_clean_idle(cons, avail0)
 
     def test_full_streamed_restore_with_device_prefix_and_sibling_overlap(self):
-        """Streaming above a resident device prefix reports accurate storage
-        offsets and handles a sibling concurrently inserting a mid-stream span."""
+        """A sibling used to inflate storage hits on partial overlap and erase
+        earlier storage hits when it covered the entire final chunk."""
         cfg = CacheConfig(page_size=4, components=(ComponentType.FULL,), kv_size=256)
         storage_dir = self._make_storage_dir()
         seq = self._make_seq(100, 14)  # 56 tokens (14 pages)
         expected_full, _, _ = self._produce_l3(cfg, storage_dir, seq, full_base=30.0)
 
+        for device_match, storage_hits in ((40, 40), (48, 32), (56, 24)):
+            with self.subTest(device_match=device_match):
+                self._check_sibling_overlap(
+                    cfg, storage_dir, seq, expected_full, device_match, storage_hits
+                )
+
+    def _check_sibling_overlap(
+        self, cfg, storage_dir, seq, expected_full, device_match, storage_hits
+    ):
         cons, cons_alloc, cons_rtp = self._build_cache(
             cfg, storage_dir, hicache_ratio=0.0625
         )
@@ -359,10 +375,48 @@ class TestBufferModeStreamedRestore(
             "streamed restore with sibling overlap did not finish",
         )
         self.assertEqual(cons._prefetch_outcome_stats["declined_host_oversize"], 0)
+        # The first two chunks restored 24 tokens, with 8 supplied by the
+        # sibling. Extend the device match only after the final 16 are staged.
+        held = cons.buffer_pipeline.staged_prefetches[req_id]
+        self.assertEqual((held.stream_loaded_tokens, held.num_tokens), (24, 16))
+        if device_match > held.matched_len:
+            self._insert(cons, cons_alloc, cons_rtp, seq[:device_match])
+            sibling = match_prefix(cons, seq[:device_match])
+            indices = cons.path_device_indices(sibling.last_device_node)
+            self._fill_distinct_full_kv(
+                cons_alloc, indices[held.matched_len :], base=30.0 + held.matched_len
+            )
+
         req, spliced_len, _ = self._consume_staged(cons, req_id, seq)
-        self.assertEqual(req.prefix_len + spliced_len, len(seq))
+        self.assertEqual(req.prefix_len, device_match)
+        self.assertEqual(spliced_len, len(seq) - device_match)
+        self.assertEqual(req.storage_hit_length, storage_hits)
         self.assertEqual(req.storage_hit_start, prefix_len)
-        self.assertEqual(req.storage_hit_length, len(seq) - prefix_len)
+        self.assertTrue(req.host_hit_is_storage)
+        if not spliced_len:
+            self.assertFalse(req.needs_host_load_back())
+            # A later admission pass has no staged hold or final H2D.
+            self.assertTrue(cons.buffer_pipeline.prepare_staged_prefetch(req))
+            self.assertEqual(req.storage_hit_length, storage_hits)
+
+        req.host_loaded_length = spliced_len
+        req.prefix_len += spliced_len
+        self.assertEqual(req.fulfilled_storage_hit_len(req.prefix_len), storage_hits)
+        self.assertEqual(
+            split_cached_prefix_by_tier(
+                req.prefix_len,
+                req.materialized_host_hit_len(),
+                req.storage_hit_length,
+                req.storage_hit_start,
+                req.host_hit_is_storage,
+            ),
+            (len(seq) - storage_hits, 0, storage_hits),
+        )
+        metrics = cons.storage_metrics_collector
+        metrics.log_storage_prefetch_hit_tokens.assert_called_once_with(48)
+        dropped = metrics.log_storage_prefetch_unfulfilled_tokens.call_args_list
+        self.assertEqual(sum(call.args[0] for call in dropped), 48 - storage_hits)
+        self.assertEqual({call.args[1] for call in dropped}, {"device_covered"})
 
         m = match_prefix(cons, seq)
         self.assertEqual(m.device_prefix_len, len(seq))
@@ -371,6 +425,42 @@ class TestBufferModeStreamedRestore(
         )
         self.assertTrue(torch.equal(got_k, expected_full[0]))
         self.assertTrue(torch.equal(got_v, expected_full[1]))
+        self._assert_clean_idle(cons, avail0)
+
+    def test_sibling_covers_remaining_stream_before_final_read(self):
+        """Cancelling the remaining reads lost credit for the first FULL
+        chunk even when a sibling supplied the missing SWA window."""
+        cfg = CacheConfig(
+            page_size=4,
+            components=(ComponentType.FULL, ComponentType.SWA),
+            sliding_window_size=16,
+        )
+        storage_dir = self._make_storage_dir()
+        seq = self._make_seq(150, 24)
+        self._produce_l3(cfg, storage_dir, seq)
+        cons, alloc, rtp = self._build_cache(cfg, storage_dir, hicache_ratio=0.125)
+        avail0 = self._host_avail_sizes(cons)
+        req_id = CacheRequestHandle("stream-covered-before-read", 0)
+        cons.prefetch_from_storage(
+            req_id, cons.root_node_handle(), array("q", seq), None, None
+        )
+        self._pump_hicache_until(
+            cons,
+            lambda: cons.buffer_pipeline.stream_materialized_tokens(req_id) > 0,
+            "first chunk did not materialize",
+        )
+        loaded = cons.buffer_pipeline.stream_materialized_tokens(req_id)
+        self._insert(cons, alloc, rtp, seq)
+        self._pump_hicache_until(
+            cons,
+            lambda: cons.check_prefetch_progress(req_id),
+            "sibling-covered stream did not finish",
+        )
+        self.assertEqual(cons._prefetch_outcome_stats["declined_device_covered"], 1)
+        req = self._prepare_prefetch(cons, req_id, seq)
+        self.assertEqual(req.storage_hit_length, loaded)
+        self.assertEqual(req.storage_hit_start, 0)
+        self.assertFalse(req.needs_host_load_back())
         self._assert_clean_idle(cons, avail0)
 
     def test_full_swa_streamed_restore_window_spans_final_chunk_boundary(self):
@@ -919,8 +1009,10 @@ class TestBufferModeStreamedRestore(
             ),
             "best_effort post-chunk1 cancel did not return to idle and release staging",
         )
-        loaded = cons.pop_prefetch_loaded_tokens(req2)
-        self.assertGreaterEqual(loaded, committed)
+        req = self._prepare_prefetch(cons, req2, seq)
+        self.assertEqual(req.storage_hit_length, committed)
+        self.assertEqual(req.storage_hit_start, 0)
+        self.assertTrue(req.host_hit_is_storage)
         m = match_prefix(cons, seq)
         self.assertGreaterEqual(m.device_prefix_len, committed)
         got_k, got_v = self._snapshot_full_kv(

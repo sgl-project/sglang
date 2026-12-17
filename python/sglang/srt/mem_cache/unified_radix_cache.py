@@ -4079,10 +4079,14 @@ class UnifiedRadixCache(BasePrefixCache):
         # storage hit there, not device_covered.
         return info, hit_tokens - trim_tokens, original_hit_tokens
 
-    def revoke_pending_prefetch(self, request: CacheRequestHandle) -> None:
+    def revoke_pending_prefetch(
+        self, request: CacheRequestHandle, *, reason: Optional[str] = None
+    ) -> None:
         if self.buffer_pipeline is not None:
-            self.buffer_pipeline.cancel_stream(request)
-        self._finish_storage_prefetch(request, fulfilled_tokens=0, reason="dropped")
+            self.buffer_pipeline.cancel_stream(request, reason=reason)
+        self._finish_storage_prefetch(
+            request, fulfilled_tokens=0, reason=reason or "dropped"
+        )
         info = self.ongoing_prefetch.get(request)
         if info is None:
             return
@@ -4187,10 +4191,8 @@ class UnifiedRadixCache(BasePrefixCache):
                     # Live tree already covers the span: nothing left to
                     # splice, so skip the storage read.
                     self._prefetch_outcome_stats["declined_device_covered"] += 1
-                    self._finish_storage_prefetch(
-                        request, fulfilled_tokens=0, reason="device_covered"
-                    )
-                    self.revoke_pending_prefetch(request)
+                    # A stream may already have published earlier chunks.
+                    self.revoke_pending_prefetch(request, reason="device_covered")
                     return True
                 info, hit_tokens, aux_hit_tokens = self._trim_buffer_prefetch_full_head(
                     request, info, operation, full_match_len, hit_tokens

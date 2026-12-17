@@ -184,13 +184,15 @@ class BufferStreamRestore:
         self,
         request: CacheRequestHandle,
         stream: Optional[StreamPrefetchState],
+        *,
+        device_covered: bool = False,
     ) -> None:
-        """Report already-materialized FULL-only prefix tokens on termination."""
+        """A hybrid prefix is usable only if a joint match covers its sidecars."""
         cache = self._pipeline._cache
         if (
             stream is not None
-            and not self.has_trailing_sidecars(stream)
             and stream.materialized_tokens > 0
+            and (device_covered or not self.has_trailing_sidecars(stream))
         ):
             cache.prefetch_loaded_tokens_by_reqid[request] = stream.materialized_tokens
             cache.prefetch_loaded_storage_start_by_reqid[request] = (
@@ -757,7 +759,6 @@ class BufferStreamRestore:
         event has synchronized, or free its private device rows if cancelled."""
         pipeline = self._pipeline
         cache = pipeline._cache
-        cc = cache.cache_controller
         meta = f.stream_meta
         assert meta is not None
 
@@ -968,5 +969,7 @@ class BufferStreamRestore:
             self._pipeline._cache._finish_storage_prefetch(
                 request, fulfilled_tokens=0, reason=reason
             )
-            self.report_materialized_prefix(request, stream)
+            self.report_materialized_prefix(
+                request, stream, device_covered=reason == "device_covered"
+            )
         return found

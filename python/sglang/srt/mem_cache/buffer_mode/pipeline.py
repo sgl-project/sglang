@@ -1656,14 +1656,21 @@ class BufferModePipeline:
         req.staged_prefetch_plan = None
         f = self.staged_prefetches.get(req.cache_request_handle)
         if f is None:
-            if not (req.host_hit_is_storage and req.host_loaded_length > 0):
+            # A stopped FULL stream can report a materialized prefix without
+            # a final load-back. Keep that credit across admission retries.
+            if req.storage_hit_start is not None and req.storage_hit_length > 0:
+                req.host_hit_is_storage = True
+            elif not (req.host_hit_is_storage and req.host_loaded_length > 0):
                 self._clear_storage_hit(req)
             return True
+        # Discard provisional credit from the fetched span or a previous plan
+        # before a failed rematch can send this request back for a refetch.
+        self._clear_storage_hit(req)
         joint_len = req.prefix_len
         if joint_len >= f.matched_len + f.num_tokens:
             # The joint match already covers the staged span; a shorter FULL-only
             # prefix would strand the slots recomputed below cache_protected_len.
-            self._resolve_device_covered(req)
+            self._resolve_device_covered(req, f)
             return True
         key = RadixKey(
             f.key_tokens,
@@ -1718,24 +1725,22 @@ class BufferModePipeline:
         self._set_request_device_prefix(req, key, matched_len, node_id)
         plan = self._build_staged_prefetch_plan(f, key, matched_len)
         if plan is None:
-            self._resolve_device_covered(req)
+            self._resolve_device_covered(req, f)
             return True
         # Each window's host hit is read off the plan (`window_host_hit_lengths`).
         req.host_hit_length = plan.full_tokens
         req.mamba_host_hit_length = plan.mamba_slots
-        # The device alone serves only this pass's joint match; the rest of the
-        # span, fetched FULL or resident FULL the aux tail unlocks, is storage's.
-        # For a streamed restore, prior intermediate chunks are already on
-        # device (and resolved in accounting); report the full streamed hit on
-        # the request while settling only this final chunk's credit.
-        effective_joint_len = (
-            min(joint_len, f.stream_storage_start)
-            if f.stream_storage_start is not None
-            else joint_len
-        )
-        req.storage_hit_length = f.matched_len + f.num_tokens - effective_joint_len
-        req.storage_hit_start = effective_joint_len
-        f.final_credited_tokens = f.matched_len + f.num_tokens - joint_len
+        # A trailing sidecar can leave the joint match behind earlier FULL
+        # chunks. Their acks already settled both loaded and sibling-covered
+        # rows, so only the final chunk can earn new storage credit.
+        final_credited = f.matched_len + f.num_tokens - joint_len
+        if f.stream_storage_start is not None:
+            final_credited = min(final_credited, f.num_tokens)
+            req.storage_hit_start = f.stream_storage_start
+        else:
+            req.storage_hit_start = joint_len
+        f.final_credited_tokens = final_credited
+        req.storage_hit_length = f.stream_loaded_tokens + final_credited
         req.host_hit_is_storage = True
         req.staged_prefetch_plan = plan
         return True
@@ -1832,11 +1837,14 @@ class BufferModePipeline:
             },
         )
 
-    def _resolve_device_covered(self, req: Req) -> None:
+    def _resolve_device_covered(self, req: Req, f: _StagedPrefetch) -> None:
         req.host_hit_length = 0
         req.matched_window_host_hit_lengths = {}
         req.mamba_host_hit_length = 0
-        self._clear_storage_hit(req)
+        if f.stream_storage_start is not None and f.stream_loaded_tokens > 0:
+            req.storage_hit_length = f.stream_loaded_tokens
+            req.storage_hit_start = f.stream_storage_start
+            req.host_hit_is_storage = True
         self.release_staged_hold(req.cache_request_handle, reason="device_covered")
 
     @staticmethod
@@ -2029,6 +2037,7 @@ class BufferModePipeline:
         )
         self.release_staged_hold(request, reason="device_capacity")
         req.staged_prefetch_plan = None
+        self._clear_storage_hit(req)
 
     def init_load_back(
         self, params: InitLoadBackParams
