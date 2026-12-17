@@ -532,15 +532,14 @@ class LoRAPipeline(ComposedPipelineBase):
         current_platform.empty_cache()
 
         offload_disabled_modules = []
-        for module_name in module_names:
-            module = self._lora_module(module_name)
-            if isinstance(module, torch.nn.Module):
-                restore_weight_snapshot(module)
-            if module is not None and is_layerwise_offloaded_module(module):
-                module.disable_offload()
-                offload_disabled_modules.append(module)
-
         try:
+            for module_name in module_names:
+                module = self._lora_module(module_name)
+                if isinstance(module, torch.nn.Module):
+                    restore_weight_snapshot(module)
+                if module is not None and is_layerwise_offloaded_module(module):
+                    module.disable_offload()
+                    offload_disabled_modules.append(module)
             yield offload_disabled_modules
         finally:
             # Re-enable layerwise offload: sync weights to CPU and restore hooks

@@ -270,9 +270,6 @@ def uses_flashinfer_managed_autotune_cache() -> bool:
     """Whether the parallel layout in scope keeps its tactics in the managed store.
     Runners ask through ``_process_managed_cache_root``, where the target's answer
     holds for its draft too."""
-    # Disabled reuse writes a fresh per-run JSON file instead.
-    if not envs.SGLANG_FLASHINFER_AUTOTUNE_CACHE.get():
-        return False
     # Multi-rank only on the layouts validated so far; elastic EP capacity counts as ranks.
     if get_parallel().max_world_size > 1 and not _managed_cache_covers_multi_rank():
         return False
@@ -330,11 +327,24 @@ def flashinfer_managed_autotune_cache_root() -> Path:
         / "managed"
         / cache_key
     )
+    if not envs.SGLANG_FLASHINFER_AUTOTUNE_CACHE.get():
+        # Reuse off tunes into a store no earlier run wrote, kept beside the
+        # canonical one (which it leaves untouched) for inspection.
+        return root / "runs" / f"{_rank_key()}.{_autotune_run_id()}"
     # One writer per store, as with the per-rank JSON files: the ranks agree on
     # every winner while tuning, and no other rank overwrites it afterwards.
     if get_parallel().max_world_size > 1:
         root /= _rank_key()
     return root
+
+
+def _autotune_run_id() -> str:
+    """This process's run, drawn once: every root it computes must name one store."""
+    resources = get_resources()
+    if resources.flashinfer_autotune_run_id is None:
+        timestamp = datetime.datetime.now().strftime("%Y%m%d_%H%M%S")
+        resources.flashinfer_autotune_run_id = f"{timestamp}.{uuid.uuid4().hex}"
+    return resources.flashinfer_autotune_run_id
 
 
 def _process_managed_cache_root(model_runner: ModelRunner) -> Optional[Path]:
@@ -627,7 +637,14 @@ def _managed_cache_autotune(root: Path):
     the group agreed on.
     """
     sync_group = _autotune_tactic_sync_group(get_parallel().tp_group)
-    logger.info("Running FlashInfer autotune with managed cache: %s", root)
+    if envs.SGLANG_FLASHINFER_AUTOTUNE_CACHE.get():
+        logger.info("Running FlashInfer autotune with managed cache: %s", root)
+    else:
+        logger.info(
+            "Running FlashInfer autotune (cache reuse DISABLED via "
+            "SGLANG_FLASHINFER_AUTOTUNE_CACHE=0) with a fresh managed cache: %s",
+            root,
+        )
     with (
         _autotune_process_group(sync_group),
         _managed_autotune_v2(
