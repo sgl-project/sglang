@@ -241,8 +241,7 @@ class TestAdmissionAbortNotEnqueued(CustomTestCase):
         """Only a native MLA pool can resume from a per-request CPU snapshot."""
         from sglang.srt.hardware_backend.npu.memory_pool_npu import NPUMLATokenToKVPool
 
-        pool = object.__new__(NPUMLATokenToKVPool)
-        pool.device = "cpu"
+        pool = MagicMock(spec=NPUMLATokenToKVPool, device="cpu")
         req_table = DecodeReqToTokenPool(
             size=1,
             row_width=32,
