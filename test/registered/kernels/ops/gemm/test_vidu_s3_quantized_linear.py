@@ -322,6 +322,7 @@ class TestViduS3QuantizedLinear(CustomTestCase):
 
         from sglang.multimodal_gen.runtime.models.dits.vidu_s3.layers import (
             _INT8_SWIGLU,
+            _SWIGLU,
             GatedMLP,
             dequantize_int8_linears,
             prepare_int8_weights,
@@ -366,10 +367,19 @@ class TestViduS3QuantizedLinear(CustomTestCase):
             _INT8_SWIGLU.is_verified((x.device, fc1.weight.shape[0], torch.float32))
         )
 
+        ref_w1 = (w1.float() * s1.repeat_interleave(128, dim=1)).bfloat16()
+        ref_w2 = (w2.float() * s2.repeat_interleave(64, dim=1)).bfloat16()
+        ref_g, ref_u = F.linear(x, ref_w1).chunk(2, dim=-1)
+        ref_bf16 = F.linear((F.silu(ref_g.float()) * ref_u.float()).bfloat16(), ref_w2)
+
         dequantize_int8_linears(mlp, torch.bfloat16)
+        self.assertFalse(mlp.fc1_interleaved)
+        self.assertTrue(torch.equal(mlp.linear_fc1.weight, ref_w1))
         out_bf16 = mlp(x)
         self.assertEqual(partials[-1].dtype, torch.bfloat16)
         self.assertTrue(torch.equal(out_bf16, partials[-1]))
+        self.assertTrue(torch.equal(out_bf16, ref_bf16))
+        self.assertTrue(_SWIGLU.is_verified((x.device, fc1.weight.shape[0])))
 
 
 if __name__ == "__main__":
