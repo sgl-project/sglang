@@ -1834,6 +1834,7 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
 
         uses_swa_tail_prealloc = self._uses_swa_tail_prealloc()
         uses_swa_reservation = self._uses_swa_reservation()
+        full_allocatable_tokens = 0
         window_allocatable_tokens = retractable_window_tokens = budget = None
         if uses_swa_reservation:
             retractable_window_tokens = self._running_window_retractable_tokens()

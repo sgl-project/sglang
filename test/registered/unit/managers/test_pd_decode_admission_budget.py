@@ -48,18 +48,15 @@ from sglang.test import frozen_pd_decode_admission as main_admission
 
 
 def _bind_main(queue):
-    """A view of ``queue`` whose budget methods are main's, frozen verbatim
-    (`_frozen_main_admission`). Binding is non-destructive to the A1-only
-    methods the budget is built from, so the test builds the A1 budget first,
-    then this view, on one queue and one pool state."""
+    """Bind the frozen scalar methods to the same queue so both budgets see
+    the same requests and pool state. The shared budget uses separate methods."""
     for name in (
         "_window_aware_allocatable_token_budgets",
         "_allocatable_token_budgets",
         "_window_allocatable_token_budgets",
     ):
         setattr(queue, name, types.MethodType(getattr(main_admission, name), queue))
-    # Main reads `_budgets_count_from_zero`; A1 renamed it. The shared-memory
-    # branch (the only one A1 changed) is the one under test.
+    # Select the shared-memory branch under the original method name.
     queue._budgets_count_from_zero = queue._admits_on_prefill_budget
     return queue
 
@@ -288,11 +285,9 @@ class TestAdmissionBudgetHoldsTheScalarReservations(CustomTestCase):
         )
 
     def test_the_move_preallocated_recompute_points_stay_equal(self):
-        """Through a `move_preallocated` pass -- admit, take, a match that locks
-        evictable pages, recompute at the next active count and restore total --
-        A1's rebuilt budget keeps equalling main's frozen budgets. The full and
-        window offsets read no pool state, so locking pages under the pass (which
-        A1 does not rebuild for without tail preallocation) never moves them."""
+        """Compare the budgets at the start of a pass and after each take.
+        The full offset depends only on pending work. Window growth also
+        depends on held and evictable rows, so compare at the same pool state."""
         verdicts = set()
         for seed in range(80):
             q, reqs = self._state(random.Random(seed))
@@ -332,10 +327,8 @@ class TestAdmissionBudgetHoldsTheScalarReservations(CustomTestCase):
                     )
                     if allocator.alloc(page) is None:
                         break
-                    # The admission's match locks evictable pages (pool state) and
-                    # reserves one more HiCache restore; the next recompute at
-                    # extra+1 must still equal main's, because the shared budget
-                    # reads request counts and lengths, never the pool's free size.
+                    # Model a locked full page and one more pending restore
+                    # before comparing the next pair of budgets.
                     q.tree_cache.full_evictable_size.return_value = max(
                         0, q.tree_cache.full_evictable_size() - page
                     )

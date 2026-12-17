@@ -1,17 +1,11 @@
-"""Main's PD-decode shared-memory admission, frozen verbatim at sglang
-`f3b5548998` (the commit A1 is built on). A1 deleted these count-from-zero
-branches and `ChainAllocator.prealloc_fits`; the equivalence test
-(`test_pd_decode_admission_budget.py`) binds the copies here onto a decode
-queue and checks that A1's `ChainPrefillBudget` gives the same offsets and the
-same admission verdicts in every state.
+"""PD decode admission for shared memory at sglang `f3b5548998`.
 
-Pasted from main and left otherwise untouched; only the `prealloc_fits` receiver
-is renamed `self` -> `allocator`. The repo's ruff hook normalizes whitespace and
-one redundant paren pair on commit, so the match is token- not byte-exact, but no
-expression is changed (verified against `f3b5548998` when this was written).
-`_budgets_count_from_zero` is bound to A1's `_admits_on_prefill_budget` by the
-test, so the shared-memory branch is taken. Do not edit the logic here: drift in
-this copy would hide drift in A1.
+The equivalence test binds the original scalar budget methods to a decode
+queue and compares their offsets and admission verdicts with ChainPrefillBudget.
+Keep the baseline logic frozen so the comparison catches changes in pricing.
+
+The test maps `_budgets_count_from_zero` to `_admits_on_prefill_budget`.
+The receiver of `ChainAllocator.prealloc_fits` is renamed to `allocator`.
 """
 
 from typing import Dict, Optional, Tuple

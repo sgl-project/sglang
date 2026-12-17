@@ -436,9 +436,7 @@ def _deferring_queue(decode_reqs):
     queue._update_handshake_waiters = MagicMock()
     queue._uses_swa_tail_prealloc = MagicMock(return_value=False)
     queue._uses_swa_reservation = MagicMock(return_value=False)
-    queue._admits_on_prefill_budget = MagicMock(return_value=False)
     queue._allocatable_token_budgets = MagicMock(return_value=1000)
-    queue._prealloc_reservation_fits = MagicMock(return_value=True)
     queue.req_to_token_pool = MagicMock()
     queue.req_to_token_pool.available_size.return_value = 4
     queue.req_to_token_pool.holds_state_slots = False
@@ -453,6 +451,9 @@ def _deferring_queue(decode_reqs):
     queue.req_to_metadata_buffer_idx_allocator = ReqToMetadataIdxAllocator(4)
     queue.token_to_kv_pool_allocator = SimpleNamespace(
         page_size=1,
+        pools_share_memory=False,
+        sub_pool_roles=lambda: ("full", (), None),
+        prealloc_fits=MagicMock(return_value=True),
         state=None,
         translate_kv_indices_for_transfer=lambda indices: indices,
         window_pool_names=lambda: (),
@@ -505,6 +506,32 @@ class TestDeferredDestinationPublish(CustomTestCase):
             total_prefix_len=0,
             fill_len=4,
         )
+
+    def test_shared_preallocation_waits_for_capacity_then_transfers(self):
+        """The first ready request used to crash before the shared budget could
+        decide whether the request should wait or enter the transfer queue."""
+        decode_req = _decode_req(_PollingReceiver())
+        queue = _deferring_queue([decode_req])
+        dst = queue.transfer_queue.queue
+        allocator = queue.token_to_kv_pool_allocator
+        allocator.pools_share_memory = True
+        allocator.mamba_allocator = None
+        allocator.has_window_pool = False
+        allocator.pricing_key = lambda: capacity
+        allocator.admits = lambda demand, **kwargs: demand.full_tokens <= capacity
+
+        # Five input tokens and four requested output tokens.
+        capacity = 8
+        self.assertEqual(queue.move_preallocated(dst), ([], []))
+        self.assertEqual(list(queue.queue.items()), [decode_req])
+        self.assertEqual(list(dst.items()), [])
+        self.assertIsNone(decode_req.req.kv.req_pool_idx)
+
+        capacity = 9
+        self.assertEqual(queue.move_preallocated(dst), ([decode_req], []))
+        self.assertEqual(list(queue.queue.items()), [])
+        self.assertEqual(list(dst.items()), [decode_req])
+        self.assertTrue(decode_req.awaiting_publish)
 
     def test_deferred_destination_keeps_its_metadata_slot_until_published(self):
         # The transfer queue frees the metadata slot of any request it fails, so
