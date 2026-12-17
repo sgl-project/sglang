@@ -214,6 +214,15 @@ _Q38_PLE_VERIFY_PREPARE_BATCHED = get_bool_env_var(
 )
 # Opt-in, read once: pass the attention output gate to the QSA pool-decode merge.
 _QSA_POOL_MERGE_GATE = get_bool_env_var("SGLANG_ENABLE_QSA_POOL_MERGE_GATE", "False")
+# QSA4 K14F (q38_ab key): MTP draft decode hands the output gate to the K14 merge (the backend says if it applied it).
+_QSA4_K14F = get_bool_env_var("SGLANG_QSA4_K14F", "False")
+# QSA4 DEX (q38_ab key): the TEP draft extend hands the output gate to the pool path's merge.
+_QSA4_DEX = get_bool_env_var("SGLANG_QSA4_DEX", "False")
+# QSA4 DDX (q38_ab key): MTP draft decode hands the output gate to pool_decode_e4m3's merge (the backend says if it did).
+_QSA4_DDX = get_bool_env_var("SGLANG_QSA4_DDX", "False")
+# QSA5 DCAP (default off, q38_ab key; with DEX): the draft extend's MTP seed capture runs on the indexer stream after
+# the attention join (off the attention's critical path), joined back after o_proj.
+_QSA5_DCAP = get_bool_env_var("SGLANG_QSA5_DCAP", "False")
 
 
 def _mask_state_indices(
@@ -2423,6 +2432,8 @@ class Qwen4ExpLayerExtensionMixin:
         l47 = _packed_moe.take() if _L47_PACK else None
         if (
             self._decode_moe_comm is not None
+            # AR1 D6: a draft layer takes the fused route only while its key is on (q38_ab may toggle it per arm).
+            and (not self.mlp._q38_d6 or os.environ.get("SGLANG_Q38_DRAFT_FP8_DEFER", "0") == "1")
             and (
                 hidden_states.shape[0] == 1
                 or (is_sm103_tep() and 1 <= hidden_states.shape[0] <= _TEP_DECODE_MOE_MAX_ROWS)
@@ -2647,9 +2658,19 @@ class Qwen4ExpAttentionDecoderLayer(
             sparse_backend, "should_capture_mtp_sparse_indices", None
         )
         if should_capture is not None and should_capture(forward_batch):
-            sparse_backend.capture_mtp_sparse_indices(
-                topk_indices, forward_batch, self.layer_id, metadata=indexer_metadata
-            )
+            if (
+                _QSA5_DCAP
+                and _QSA4_DEX
+                and forward_batch.forward_mode.is_draft_extend_v2()
+                and self.alt_stream is not None
+                and get_is_capture_mode()
+                and torch.cuda.current_stream().cuda_stream == self.alt_stream.cuda_stream
+            ):
+                self._qsa5_dcap = (sparse_backend, topk_indices, indexer_metadata)
+            else:
+                sparse_backend.capture_mtp_sparse_indices(
+                    topk_indices, forward_batch, self.layer_id, metadata=indexer_metadata
+                )
         return topk_indices
 
     def _l38_prologue_inputs(self, positions, hidden_states, forward_batch):
@@ -2866,6 +2887,7 @@ class Qwen4ExpAttentionDecoderLayer(
         projected_qk = None
         projection_nodes = None
         l38_pro = None
+        dcap = None
         if _QSA_TRT_PROLOGUE and overlap_indexer and not early_indexer:
             l38_pro = self._l38_prologue_inputs(positions, hidden_states, forward_batch)
         if overlap_indexer:
@@ -3040,6 +3062,10 @@ class Qwen4ExpAttentionDecoderLayer(
             # stream; tell the caching allocator before alt_stream is reused.
             topk_indices.record_stream(current_stream)
             attention_kwargs["topk_indices"] = topk_indices
+            dcap = self.__dict__.pop("_qsa5_dcap", None)
+            if dcap is not None:
+                with torch.cuda.stream(self.alt_stream):
+                    dcap[0].capture_mtp_sparse_indices(dcap[1], forward_batch, self.layer_id, metadata=dcap[2])
         elif self.is_qsa:
             if _shards_rows_over_cp(forward_batch) and not get_is_capture_mode():
                 from sglang.srt.layers.attention.qsa.glue import (
@@ -3066,6 +3092,14 @@ class Qwen4ExpAttentionDecoderLayer(
               and forward_batch.forward_mode.is_target_verify()):
             # Only the pool-decode merge consumes it (and says so); others leave it to us.
             attention_kwargs["q38_output_gate"] = gate
+        elif ((_QSA4_K14F or _QSA4_DDX) and gate is not None and self.is_qsa
+              and q.is_cuda and q.dtype == torch.bfloat16
+              and forward_batch.forward_mode.is_decode()):
+            attention_kwargs["q38_output_gate"] = gate
+        elif (_QSA4_DEX and gate is not None and self.is_qsa
+              and q.is_cuda and q.dtype == torch.bfloat16
+              and forward_batch.forward_mode.is_draft_extend_v2()):
+            attention_kwargs["q38_output_gate"] = gate
         attn_output = self.attn(q, k, v, forward_batch, **attention_kwargs)
         gate_applied = False
         if isinstance(attn_output, tuple):
@@ -3086,6 +3120,8 @@ class Qwen4ExpAttentionDecoderLayer(
                 gate = gate.reshape(gate.shape[0], -1) if gate.ndim == 3 else gate
                 attn_output = attn_output * torch.sigmoid(gate)
         output, _ = self.o_proj(attn_output)
+        if dcap is not None:
+            current_stream.wait_stream(self.alt_stream)
         return output
 
     def forward(

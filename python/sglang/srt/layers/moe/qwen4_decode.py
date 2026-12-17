@@ -98,6 +98,9 @@ def qwen4_decode_moe(
     if rows > 16 and rows not in _WIDE_LOGGED and torch.cuda.is_current_stream_capturing():
         _WIDE_LOGGED.add(rows)
         logger.info("Q38_TEP_WIDE_ENGAGED site=decode_moe rows=%d", rows)
+    if mlp._q38_d6 and -rows not in _WIDE_LOGGED and torch.cuda.is_current_stream_capturing():
+        _WIDE_LOGGED.add(-rows)  # AR1 D6: the draft's FP8 experts on the fused finalize all-reduce
+        logger.info("Q38_D6_ENGAGED rows=%d", rows)
     hcpf = sys.modules.get("sglang.srt.layers.q38_hcpf")
     if hcpf is not None:  # LLHC2: the FFN write-back folded into the finalize all-reduce
         if hcpf.wants("ffn", rows):

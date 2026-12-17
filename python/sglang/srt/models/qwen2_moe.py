@@ -447,6 +447,13 @@ class Qwen2MoeSparseMoeBlock(nn.Module):
             and not self.enable_shared_expert_fusion
         )
         experts_quant_config = quant_config
+        # AR1 D6: the Qwen4 MTP draft's FP8 block-scale experts return the unfinalized triple, so the
+        # draft's decode MoE runs the fused finalize + shared gate + TP all-reduce (qwen4_decode_moe).
+        self._q38_d6 = (
+            is_nextn
+            and config.model_type == "qwen4_exp_text"
+            and os.environ.get("SGLANG_Q38_DRAFT_FP8_DEFER", "0") == "1"
+        )
         if (
             is_nextn
             and quant_config is None
@@ -481,7 +488,8 @@ class Qwen2MoeSparseMoeBlock(nn.Module):
             inplace=not _needs_hidden_after_experts,
             enable_qwen35_fp8_deferred_finalize=(
                 config.model_type == "qwen3_5_moe_text" and uses_cutedsl_ar_fusion()
-            ),
+            )
+            or self._q38_d6,
         )
         self.topk.bind_runner_backend(
             self.experts.runner_backend,

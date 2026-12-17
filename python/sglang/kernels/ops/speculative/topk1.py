@@ -68,6 +68,7 @@ def _draft_topk1_finalize_kernel(
     BLOCK: tl.constexpr,
     PDL_SMALL: tl.constexpr = False,
     EARLY: tl.constexpr = False,
+    POS_DELTA: tl.constexpr = 1,
 ):
     # Protect dynamic reads and reused-buffer writes before relaxing this edge.
     if PDL_SMALL:
@@ -91,7 +92,8 @@ def _draft_topk1_finalize_kernel(
         tl.store(draft_tokens + row * draft_tokens_stride + draft_token_column, index)
 
     position = tl.load(positions + row)
-    tl.store(positions + row, position + 1)
+    # GLUE3 SGLANG_Q38_G3_FIN_FOLD: the last draft pass adds 1 - (steps - 1), folding the runner's positions.sub_
+    tl.store(positions + row, position + POS_DELTA)
     if WRITE_MROPE:
         for axis in tl.static_range(3):
             ptr = mrope + axis * mrope_axis_stride + row * mrope_row_stride
@@ -197,9 +199,11 @@ def draft_topk1_from_ids(
     draft_tokens: torch.Tensor | None = None,
     draft_token_column: int = 0,
     mrope_positions: torch.Tensor | None = None,
+    pos_delta: int = 1,
 ):
     """draft_topk1_postprocess for an argmax already reduced to token ids [bs, 1]
-    (SGLANG_Q38_HEAD_SHARD): only the finalize kernel runs, over one split."""
+    (SGLANG_Q38_HEAD_SHARD): only the finalize kernel runs, over one split. pos_delta: what the
+    finalize adds to positions (GLUE3 SGLANG_Q38_G3_FIN_FOLD; default 1)."""
     bs = topk_ids.shape[0]
     write_draft_token = draft_tokens is not None
     topk_vals = topk_vals[:bs, :1].contiguous()
@@ -228,6 +232,7 @@ def draft_topk1_from_ids(
         launch_pdl=_PDL_SMALL,
         PDL_SMALL=_PDL_SMALL,
         EARLY=_PDL_SMALL and _PDL_EARLY,
+        POS_DELTA=pos_delta,
     )
     return topk_p, topk_index
 

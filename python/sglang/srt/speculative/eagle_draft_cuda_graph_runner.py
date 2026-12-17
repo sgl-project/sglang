@@ -619,12 +619,17 @@ class EAGLEDraftCudaGraphRunner(DecodeCudaGraphRunner):
             hidden_states_backup = forward_batch.spec_info.hidden_states
             dsa_topk_indices_backup = forward_batch.spec_info.dsa_topk_indices
 
+            # GLUE3 SGLANG_Q38_G3_FIN_FOLD: the last draft finalize may restore the positions itself
+            forward_batch._g3_restore_ok, forward_batch._g3_pos_restored = True, False
             ret = self.eagle_worker.draft_forward(forward_batch)
+            restored = forward_batch._g3_pos_restored
+            forward_batch._g3_restore_ok = forward_batch._g3_pos_restored = False
 
             forward_batch.out_cache_loc = output_cache_loc_backup
             forward_batch.spec_info.hidden_states = hidden_states_backup
             forward_batch.spec_info.dsa_topk_indices = dsa_topk_indices_backup
-            forward_batch.positions.sub_(self.eagle_worker.speculative_num_steps - 1)
+            if not restored:
+                forward_batch.positions.sub_(self.eagle_worker.speculative_num_steps - 1)
             return ret
 
         with forward_context(

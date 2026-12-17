@@ -87,6 +87,18 @@ KEYS = {
                                     lambda v: int(("0" if v is None else v) or 0))],
     "SGLANG_Q38_QSAF_STAGE1": [(_QI, "_QSAF_STAGE1", _b()), (_S1, "ENABLED", _b())],
     "SGLANG_QSA4_FS": [(_QI, "_QSA4_FS", _b())],  # QSA4: fold + rows4 score in one launch (TEP verify)
+    # QSA4: K14 MTP draft decode at TEP, and its fused cast + gate form
+    "SGLANG_K14_MTP_POOL_DECODE": [("sglang.srt.layers.attention.qwen_sparse_attn_backend", "_K14_MTP_POOL_DECODE", _b())],
+    "SGLANG_QSA4_K14_TEP": [("sglang.srt.layers.attention.qwen_sparse_attn_backend", "_QSA4_K14_TEP", _b())],
+    "SGLANG_QSA4_K14F": [("sglang.srt.layers.attention.qwen_sparse_attn_backend", "_QSA4_K14F", _b()),
+                         ("sglang.srt.models.qwen4_exp", "_QSA4_K14F", _b())],
+    "SGLANG_QSA4_DEX": [("sglang.srt.layers.attention.qwen_sparse_attn_backend", "_QSA4_DEX", _b()),
+                        ("sglang.srt.models.qwen4_exp", "_QSA4_DEX", _b())],
+    "SGLANG_QSA4_DDX": [("sglang.srt.layers.attention.qwen_sparse_attn_backend", "_QSA4_DDX", _b()),
+                        ("sglang.srt.models.qwen4_exp", "_QSA4_DDX", _b())],
+    "SGLANG_QSA5_DEXT": [("sglang.srt.layers.attention.qwen_sparse_attn_backend", "_QSA5_DEXT", _b())],
+    "SGLANG_QSA5_DDXF": [("sglang.srt.layers.attention.qwen_sparse_attn_backend", "_QSA5_DDXF", _b())],
+    "SGLANG_QSA5_DCAP": [("sglang.srt.models.qwen4_exp", "_QSA5_DCAP", _b())],
     "SGLANG_Q38_QSAF_STAGE1_REQ": [(_QI, "_QSAF_STAGE1_REQ", lambda v: tuple(
         int(x) for x in ((v if v is not None else "") or "0-1048576").split("-")))],
     "SGLANG_Q38_QSAF_STAGE1_KC_MULT": [(_S1, "KC_MULT", lambda v: float(("3" if v is None else v) or 3))],
@@ -150,6 +162,13 @@ KEYS = {
     "SGLANG_PERFLL_VERIFY_KEY_SPLIT": [("sglang.srt.speculative.sharded_verify", "_SPLIT", _b())],
     # TOPX1 E1: on a replicated embedding (boot SGLANG_ENABLE_EMBED_REPLICATION=1), "1" redoes the sharded lookup + AR
     "SGLANG_Q38_EMBED_SHARD_EMU": [("sglang.srt.layers.vocab_parallel_embedding", "_Q38_EMBED_SHARD_EMU", _b())],
+    # AR1 PUB1 split-K GEMM publish + reduce-only TP sum (linear.py / unquant.py / tep_tp_sum.py read it per call;
+    # compile happens at eager calls with the key on, so boot it at 1)
+    "SGLANG_Q38_TEP_PUB": [],
+    # HCK2: hcpf_kern P' fold gate before the cluster poll (finalize) / branch-free after it (TP sum); bitwise
+    "SGLANG_Q38_HC_GE": [],
+    # AR1 D6: Qwen4 MTP draft FP8 block-scale experts on the fused finalize all-reduce (read per call)
+    "SGLANG_Q38_DRAFT_FP8_DEFER": [],
     # LLK2 TP1 small-M route pack (fork a179ecd41a6): route_for reads TP1_SERVE per call, _mtp_fc reads _MTP_FC_ROUTE
     "SGLANG_Q38_TP1_LOWM_ROUTES": [("sglang.srt.layers.quantization.sm107_bf16_smallm", "TP1_SERVE", _b())],
     "SGLANG_Q38_MTP_FC_ROUTE": [("sglang.srt.models.qwen4_exp_mtp", "_MTP_FC_ROUTE", _b())],
@@ -185,6 +204,8 @@ KEYS = {
     # reduce-scatter (2), and the interleaved exact sigmoid of the down' silu and up' gate (SGF); bitwise
     "SGLANG_Q38_HC_RS": [],
     "SGLANG_Q38_HC_SGF": [],
+    # HCK2 SKS: branch-free exact sigmoid in the split-K silu / gate epilogues (read per call); bitwise
+    "SGLANG_Q38_SK_SGF": [],
     # HANG1: the QSA sparse decode FMHA PDL launch (0 = fix, launched without PDL; 1 = old PDL launch, A/B only)
     "SGLANG_Q38_QSA_FMHA_PDL": [("sglang.srt.layers.attention.qwen_sparse_attn_backend", "_QSA_FMHA_PDL", _b())],
     # GLUE1 (q38fn-rubin-glue1): read per call through os.environ (the post-verify graph key carries both)
@@ -210,6 +231,11 @@ KEYS = {
     "SGLANG_Q38_RS_D1_OFF": [("sglang.srt.speculative.eagle_worker_v2", "_RS_D1_OFF", _b())],
     # GLUE2: N3B's verify track-index reuse under the lazy spec track plan (prepare_mamba_track_for_verify, per call)
     "SGLANG_Q38_N3B_LAZY": [("sglang.srt.speculative.spec_utils", "_N3B_LAZY", _b())],
+    # GLUE3 (q38fn-rubin-glue3): read per call through os.environ inside the captured draft / draft-extend forwards
+    "SGLANG_Q38_G3_FIN_FOLD": [],
+    "SGLANG_Q38_G3_LLFUSE": [],
+    "SGLANG_Q38_G3_SEL": [],
+    "SGLANG_Q38_G3_ROOTK": [],  # read at capture (FullCudaGraphBackend._capture_one), per arm
 }
 # Boot-time state the arms cannot change: the boot value must already allow every arm (checked in prepare()).
 _BOOT_ON = {_EPI: "xsave rows and the backend's support check are made at boot",

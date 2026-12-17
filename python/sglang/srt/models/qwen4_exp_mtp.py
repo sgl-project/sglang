@@ -13,7 +13,11 @@ from transformers import PretrainedConfig
 from sglang.srt.environ import envs
 from sglang.srt.eplb.expert_distribution import get_global_expert_distribution_recorder
 from sglang.srt.layers.layernorm import GemmaRMSNorm
-from sglang.srt.layers.logits_processor import LogitsMetadata, LogitsProcessor
+from sglang.srt.layers.logits_processor import (
+    LogitsMetadata,
+    LogitsProcessor,
+    g3_select_rows,
+)
 from sglang.srt.layers.quantization.base_config import QuantizationConfig
 from sglang.srt.layers.vocab_parallel_embedding import ParallelLMHead
 from sglang.srt.model_executor.forward_batch_info import ForwardBatch
@@ -285,7 +289,7 @@ class Qwen4ExpForCausalLMMTP(Qwen3_5ForCausalLMMTP):
                 and not getattr(forward_batch, "_q38_full_tail", False)
                 and not getattr(forward_batch, "_k14_pruned", False)
             ):
-                hc_hidden_states = hc_hidden_states[select_index]
+                hc_hidden_states = g3_select_rows(hc_hidden_states, select_index)
         elif (
             forward_batch.extend_seq_lens is not None
             and hc_hidden_states.shape[0] != forward_batch.extend_seq_lens.shape[0]

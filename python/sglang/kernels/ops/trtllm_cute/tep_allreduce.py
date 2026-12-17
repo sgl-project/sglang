@@ -182,6 +182,38 @@ def _poll3(a0: Int64, a1: Int64, a2: Int64, *, loc=None, ip=None):
 
 
 @dsl_user_op
+def _poll3_lanes(a0: Int64, a1: Int64, a2: Int64, *, loc=None, ip=None):
+    """`_poll3` for vectors written in 16-bit units (AR1 PUB1: the split-K GEMM epilogue publishes bf16 lanes):
+    both lanes of every word are checked (16-bit stores are single-copy atomic, a written lane is never -0.0)."""
+    loads = "".join(
+        f"ld.volatile.global.v4.b32 {{${4 * i}, ${4 * i + 1}, ${4 * i + 2}, ${4 * i + 3}}}, "
+        f"[${12 + i}];\n"
+        for i in range(3)
+    )
+    checks = "".join(
+        f"and.b32 t, ${w}, 0xFFFF0000;\nsetp.eq.u32 p, t, 0x80000000;\n"
+        "selp.b32 t, 1, 0, p;\nor.b32 d, d, t;\n"
+        f"and.b32 t, ${w}, 0xFFFF;\nsetp.eq.u32 p, t, 0x8000;\n"
+        "selp.b32 t, 1, 0, p;\nor.b32 d, d, t;\n"
+        for w in range(12)
+    )
+    text = (
+        "{\n.reg .pred p;\n.reg .b32 t, d;\n"
+        "TEPPUB_POLL:\nmov.b32 d, 0;\n" + loads + checks + "setp.ne.u32 p, d, 0;\n"
+        "@p bra TEPPUB_POLL;\n}\n"
+    )
+    res = _asm(
+        _struct(12, T.i32()),
+        [_v(a0, loc, ip), _v(a1, loc, ip), _v(a2, loc, ip)],
+        text,
+        ",".join(["=r"] * 12 + ["l"] * 3),
+        loc,
+        ip,
+    )
+    return _unpack(res, 12, Int32, T.i32(), loc, ip)
+
+
+@dsl_user_op
 def _unpack_bf16x2(word: Int32, *, loc=None, ip=None):
     res = _asm(
         _struct(2, T.f32()),
@@ -376,7 +408,7 @@ def _reduce_store_clean(k, local, bufs, slot, row, col, out):
     own = bufs[k.rank]
     peers = [p for p in range(k.world) if p != k.rank]
     addrs = [own + _offset(k, slot, p, row, col) for p in peers]
-    got = _poll3(addrs[0], addrs[1], addrs[2])
+    got = (_poll3_lanes if k.pub else _poll3)(addrs[0], addrs[1], addrs[2])
     words = {k.rank: list(local)}
     for i, p in enumerate(peers):
         words[p] = [got[4 * i + j] for j in range(4)]
@@ -406,9 +438,11 @@ class _Kernel:
         has_shared: bool,
         plain: bool = False,
         max_rows: int = MAX_ROWS,
+        pub: bool = False,
     ):
         assert HIDDEN % chunk == 0 and chunk % 8 == 0
         assert not (plain and has_shared), "the plain sum takes no shared addend"
+        assert plain or not pub, "AR1 PUB1: only the plain sum is reduce-only"
         self.rank = int(rank)
         self.world = WORLD
         self.hidden = HIDDEN
@@ -422,6 +456,9 @@ class _Kernel:
         self.use_pdl = bool(use_pdl)
         self.early = bool(use_pdl) and bool(early)
         self.has_shared = bool(has_shared)
+        # AR1 PUB1: the producer (split-K GEMM epilogue) already pushed this rank's partial to the peers' slot;
+        # the launch skips its publish and polls 16-bit lanes.
+        self.pub = bool(pub)
 
     @cute.jit
     def __call__(
@@ -513,7 +550,8 @@ class _Kernel:
                 row,
                 col,
             )
-        _publish(self, local, bufs, slot, row, col)
+        if cutlass.const_expr(not self.pub):
+            _publish(self, local, bufs, slot, row, col)
         if cutlass.const_expr(self.use_pdl and not self.early):
             cute.arch.griddepcontrol_launch_dependents()
         _reduce_store_clean(self, local, bufs, slot, row, col, out)
@@ -534,6 +572,7 @@ def _compile(
     has_shared: bool = False,
     plain: bool = False,
     max_rows: int = MAX_ROWS,
+    pub: bool = False,
 ):
     """The compiled launch of one shape, once a process."""
     key = (
@@ -544,12 +583,12 @@ def _compile(
         bool(has_shared),
         bool(plain),
         int(max_rows),
-    )
+    ) + ((True,) if pub else ())
     fn = _COMPILED.get(key)
     if fn is None:
         from cutlass.cute import runtime as cute_runtime
 
-        kern = _Kernel(rank, chunk, use_pdl, early, has_shared, plain, max_rows)
+        kern = _Kernel(rank, chunk, use_pdl, early, has_shared, plain, max_rows, pub)
         z64, z32 = Int64(0), Int32(0)
         state_fake = cute_runtime.make_fake_compact_tensor(
             Int32, (4,), stride_order=(0,), assumed_align=16
@@ -733,10 +772,34 @@ class TepTpSum:
     peers: tuple
     state: torch.Tensor
     fn: object
+    fn_pub: object = None
 
     @property
     def workspace_bytes(self) -> int:
         return self.buffer.numel() * self.buffer.element_size()
+
+    def compile_pub(self):
+        """AR1 PUB1: the reduce-only launch (the producer already published this rank's partial); compile outside
+        graph capture."""
+        if self.fn_pub is None:
+            self.fn_pub = _compile(
+                self.rank, TP_SUM_CHUNK, self.use_pdl, self.early, plain=True, max_rows=TP_SUM_MAX_ROWS, pub=True
+            )
+        return self.fn_pub
+
+    def pub_views(self, slot: int, rows: int) -> list:
+        """AR1 PUB1: this rank's `[rows, HIDDEN]` rows of slot `slot` in the three peers' buffers, in rank order."""
+        assert 0 <= slot < SLOTS and 1 <= rows <= TP_SUM_MAX_ROWS
+        return [
+            self.peer_buffers[p][slot, self.rank, : rows * HIDDEN].view(rows, HIDDEN)
+            for p in range(WORLD)
+            if p != self.rank
+        ]
+
+    def own_views(self, slot: int, rows: int) -> list:
+        """AR1 F: the three peers' `[rows, HIDDEN]` rows of slot `slot` in this rank's own buffer, in rank order."""
+        assert 0 <= slot < SLOTS and 1 <= rows <= TP_SUM_MAX_ROWS
+        return [self.buffer[slot, p, : rows * HIDDEN].view(rows, HIDDEN) for p in range(WORLD) if p != self.rank]
 
     @staticmethod
     def takes(x: torch.Tensor) -> bool:
@@ -751,7 +814,10 @@ class TepTpSum:
             and x.data_ptr() % 16 == 0
         )
 
-    def __call__(self, x: torch.Tensor, slot: int) -> torch.Tensor:
+    def __call__(self, x: torch.Tensor, slot: int, pub: bool = False) -> torch.Tensor:
+        fn = self.fn_pub if pub else self.fn
+        if fn is None:
+            raise RuntimeError("tep tp_sum: PUB1 reduce-only launch not compiled (compile_pub outside capture)")
         if not (self.takes(x) and 0 <= slot < SLOTS):
             raise RuntimeError(
                 f"tep tp_sum: operand outside the compiled layout: {x.dtype} {tuple(x.shape)} "
@@ -759,7 +825,7 @@ class TepTpSum:
             )
         rows = x.shape[0]
         out = torch.empty((rows, HIDDEN), dtype=torch.bfloat16, device=x.device)
-        self.fn(
+        fn(
             x.data_ptr(),
             x.stride(0) * 2,
             rows,

@@ -167,6 +167,7 @@ _is_xpu = is_xpu()
 
 
 logger = logging.getLogger(__name__)
+_G3_LOGGED: set = set()
 _Q38C_LOOP_GLUE = os.environ.get("SGLANG_Q38C_LOOP_GLUE", "0") == "1"
 _Q38C_DRAFT_BF16_TOP1 = os.environ.get("SGLANG_Q38C_DRAFT_BF16_TOP1", "0") == "1"
 # SGLANG_Q38_DRAFT_BF16_TOP1_ANYBS (default off): the BF16 draft top-1 above at every batch size
@@ -955,6 +956,20 @@ class EagleDraftWorker(EagleDraftWorkerBase):
             # Preserve the original sequential updates when the operands alias.
             mrope = None
 
+        # GLUE3 SGLANG_Q38_G3_FIN_FOLD (read per call, q38_ab key): see the draft_topk1_from_ids branch below
+        g3_fold = os.environ.get("SGLANG_Q38_G3_FIN_FOLD", "0") == "1" and not needs_draft_probs
+        g3_mrope = None
+        g3_restore = g3_fold and getattr(forward_batch, "_g3_restore_ok", False)
+        if g3_fold and mrope is None and self.draft_runner.model_config.model_is_mrope:
+            g3_mrope = forward_batch.mrope_positions
+            if g3_mrope is not None and (
+                g3_mrope.shape != (3, forward_batch.positions.numel())
+                or g3_mrope.dtype != forward_batch.positions.dtype
+                or g3_mrope.untyped_storage().data_ptr()
+                == forward_batch.positions.untyped_storage().data_ptr()
+            ):
+                g3_mrope = None
+
         # Forward multiple steps
         scores = None
         with IndexTopKShareState.mtp_iteration(
@@ -1049,6 +1064,18 @@ class EagleDraftWorker(EagleDraftWorkerBase):
                     forward_batch._q38_step_fold_embedding = slot.embedding
                 elif self.topk == 1 and logits_output.next_token_topk_ids is not None:
                     # SGLANG_Q38_HEAD_SHARD: the argmax is already reduced to ids
+                    pos_delta = 1
+                    if g3_fold:
+                        # GLUE3 SGLANG_Q38_G3_FIN_FOLD: the finalize also advances mrope (no add_ launch), and on
+                        # the last pass it adds 1 - (steps - 1), so the graph runner skips its positions.sub_
+                        if mrope is None:
+                            mrope = g3_mrope
+                        if g3_restore and i == self.speculative_num_steps - 2:
+                            pos_delta = 2 - self.speculative_num_steps
+                            forward_batch._g3_pos_restored = True
+                        if (i, mrope is not None, g3_restore) not in _G3_LOGGED:
+                            _G3_LOGGED.add((i, mrope is not None, g3_restore))
+                            logger.info("GLUE3_FIN_FOLD engaged pass=%d mrope=%s restore=%s", i, mrope is not None, g3_restore)
                     topk_p, topk_index = draft_topk1_from_ids(
                         logits_output.next_token_logits,
                         logits_output.next_token_topk_ids,
@@ -1056,6 +1083,7 @@ class EagleDraftWorker(EagleDraftWorkerBase):
                         draft_tokens_topk1,
                         i + 1,
                         mrope_positions=mrope,
+                        pos_delta=pos_delta,
                     )
                 elif self.topk == 1:
                     if _is_cuda or _is_hip:

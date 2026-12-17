@@ -119,13 +119,15 @@ def wants(kind, rows) -> bool:
 
 def warm_finalize(comm, top_k, wdtype):
     for npin in {K.NPIN, SLOTS}:
-        K._finalize_module(comm.world_size, top_k, wdtype, npin)
+        for ge in K.ge_variants():
+            K._finalize_module(comm.world_size, top_k, wdtype, npin, ge)
 
 
-def tp_sum(op, x, slot):
+def tp_sum(op, x, slot, pub=False):
+    """pub (AR1 SR): the split-K GEMM already published x to the peers' slot; the folded TP sum runs reduce-only."""
     global _arm, _out
     (_, rows, R, part, nxt), _arm = _arm, None
-    y, comb, yw, ss = K.tp_sum_fold(op, x, slot, R, part, nxt.hc_norm.weight.data)
+    y, comb, yw, ss = K.tp_sum_fold(op, x, slot, R, part, nxt.hc_norm.weight.data, pub)
     _out = (y, comb, yw, ss, nxt)
     _say("attn", rows)
     return y

@@ -17,6 +17,8 @@ torch.cuda.CUDAGraph per shape.
 
 from __future__ import annotations
 
+import os
+import re
 from contextlib import AbstractContextManager, contextmanager
 from functools import partial
 from typing import TYPE_CHECKING, Any, Callable, Dict, Optional
@@ -128,6 +130,7 @@ class FullCudaGraphBackend(BaseCudaGraphBackend):
         self._precarve = GraphPoolPrecarve()
         self._reuse_output_buffer = reuse_output_buffer
         self._output_buffer: Optional[Any] = None
+        self._g3_root: Optional[torch.Tensor] = None
         self._memory_saver_adapter: Optional[Any] = TorchMemorySaverAdapter.create(
             enable=enable_memory_saver
             and get_bool_env_var("SGLANG_MEMORY_SAVER_CUDA_GRAPH")
@@ -206,6 +209,10 @@ class FullCudaGraphBackend(BaseCudaGraphBackend):
         del warmup_output
 
         graph = torch.cuda.CUDAGraph(keep_graph=True) if lowm else torch.cuda.CUDAGraph()
+        # GLUE3 probe SGLANG_Q38_G3_GDUMP=<dir>: TP0 writes each captured graph as a verbose DOT file
+        gdump = os.environ.get("SGLANG_Q38_G3_GDUMP", "") if get_parallel().tp_rank == 0 else ""
+        if gdump:
+            graph.enable_debug_mode()
 
         graph_ctx: Callable[..., AbstractContextManager]
         if (
@@ -221,10 +228,17 @@ class FullCudaGraphBackend(BaseCudaGraphBackend):
         else:
             graph_ctx = self._device_module.graph
 
+        # GLUE3 SGLANG_Q38_G3_ROOTK=1 (read at capture): a 1-element add kernel as the graph's root, ahead of a
+        # captured memcpy or event-record root (draft / verify graphs enter 9.6 / 6.0 us after the last eager op)
+        rootk = os.environ.get("SGLANG_Q38_G3_ROOTK", "0") == "1"
+        if rootk and self._g3_root is None:
+            self._g3_root = torch.zeros(1, dtype=torch.int32, device=self._device_module.current_device())
         with (
             graph_pool_capture_scope(),
             graph_ctx(cuda_graph=graph, pool=self._pool, stream=self._capture_stream),
         ):
+            if rootk:
+                self._g3_root.add_(1)
             self._precarve.mint()
             out = forward_fn()
             if self._reuse_output_buffer:
@@ -235,6 +249,10 @@ class FullCudaGraphBackend(BaseCudaGraphBackend):
                 if shared_output is not None:
                     out = shared_output
 
+        if gdump:
+            os.makedirs(gdump, exist_ok=True)
+            tag = re.sub(r"[^A-Za-z0-9_.=-]+", "_", f"{type(runner).__name__}-{shape_key}")
+            graph.debug_dump(os.path.join(gdump, tag + ".dot"))
         if lowm:
             _l44_fi().lowm_fc2_end(graph, shape_key)
         if profiler is not None:
