@@ -3,16 +3,18 @@ backend and KV pool, and a source replaced after capture is caught."""
 
 import unittest
 from types import SimpleNamespace
-from unittest.mock import patch
+from unittest.mock import MagicMock, patch
 
 import torch
 
 from sglang.kernels.ops.attention.dsv4.kv_layout import KVLayout
+from sglang.kernels.plugin_kernels.nvidia.spec import MegakernelSlots, Step
 from sglang.srt.kernel_plugins.nvidia import binding as mb
+from sglang.srt.runtime_context import get_forward
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase
 
-register_cpu_ci(est_time=2, stage="base-a", runner_config="cpu")
+register_cpu_ci(est_time=6, stage="base-a", runner_config="cpu")
 
 
 class Pool:
@@ -435,6 +437,62 @@ class TestWeightRelayout(CustomTestCase):
             mb.MegakernelBinding(model=model).relayout_weights(
                 [mb.WeightRelayout(params=("wk.weight",))]
             )
+
+
+class TestMegakernelSlots(CustomTestCase):
+    """A covered step's slots are what SGLang's slot sites see during its forward, and
+    no other forward sees them: a leaked table would run the megakernel's code on
+    SGLang's own steps."""
+
+    def _dispatch(self, step, forward):
+        original = MagicMock(side_effect=lambda *a, **k: get_forward().megakernel_slots)
+        views = SimpleNamespace(forward_view=lambda fb: "view", prefill_view=None)
+        built = SimpleNamespace(plan=lambda *a, **k: step(), forward=forward)
+        wrapped = mb._Dispatch(built=built, original=original, binding=views).wrapped()
+        args = (torch.zeros(4), None, SimpleNamespace(batch_size=4))
+        return wrapped, args
+
+    def test_slots_are_active_only_while_the_covered_step_runs(self):
+        slots = MegakernelSlots()
+        steps = iter([Step(mode="target_verify", rows=4, slots=slots), None])
+        wrapped, args = self._dispatch(
+            lambda: next(steps),
+            lambda step, original, *a, **k: (get_forward().megakernel_slots, step),
+        )
+        with patch.object(torch.cuda, "is_current_stream_capturing", return_value=True):
+            seen, step = wrapped(*args)
+            self.assertIs(seen, slots)
+            self.assertIs(step.slots, slots)  # the view replacement keeps them
+            self.assertIsNone(get_forward().megakernel_slots)
+            self.assertIsNone(wrapped(*args))  # an uncovered step: SGLang's forward
+
+    def test_slots_are_dropped_when_the_step_raises(self):
+        def forward(step, original, *a, **k):
+            raise RuntimeError("step failed")
+
+        wrapped, args = self._dispatch(
+            lambda: Step(mode="target_verify", rows=4, slots=MegakernelSlots()),
+            forward,
+        )
+        with patch.object(
+            torch.cuda, "is_current_stream_capturing", return_value=False
+        ):
+            with self.assertRaisesRegex(RuntimeError, "step failed"):
+                wrapped(*args)
+        self.assertIsNone(get_forward().megakernel_slots)
+
+    def test_slot_sites_trace_under_torch_compile(self):
+        # Slot sites sit in model code that piecewise prefill compiles; dynamo cannot
+        # trace a ContextVar read, so the flag must stay plain-slot backed.
+        @torch.compile(fullgraph=True, backend="eager", dynamic=False)
+        def site(x):
+            if get_forward().megakernel_slots is not None:
+                return x + 1
+            return x
+
+        self.assertEqual(site(torch.zeros(())).item(), 0)
+        with get_forward().scoped(megakernel_slots=MegakernelSlots()):
+            self.assertEqual(site(torch.zeros(())).item(), 1)
 
 
 if __name__ == "__main__":

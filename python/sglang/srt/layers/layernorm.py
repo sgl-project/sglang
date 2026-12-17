@@ -33,7 +33,7 @@ from sglang.srt.model_executor.cuda_graph_config import (
     Phase,
     check_cuda_graph_backend,
 )
-from sglang.srt.runtime_context import get_exec, get_parallel
+from sglang.srt.runtime_context import get_exec, get_forward, get_parallel
 from sglang.srt.utils import (
     cpu_has_amx_support,
     is_cuda,
@@ -396,6 +396,15 @@ def _forward_with_allreduce_fusion_quant_per_group(
     return (bf16_out, fp8_out, scale_out), residual_out
 
 
+def _megakernel_pdl_trigger_at_start(norm: "RMSNorm") -> bool:
+    """Whether a covered megakernel step lets the kernel after this fused add +
+    RMSNorm launch when the norm starts."""
+    slots = get_forward().megakernel_slots
+    if slots is None or slots.rmsnorm_pdl_trigger_at_start is None:
+        return False
+    return slots.rmsnorm_pdl_trigger_at_start(norm)
+
+
 def _fp8_static_input_scale(linear) -> Optional[torch.Tensor]:
     """Return the per-tensor static FP8 activation scale of ``linear`` if it is
     an FP8 linear using static per-tensor activation scaling that can consume a
@@ -663,7 +672,11 @@ class RMSNorm(BaseFusedOp):
                     and x.dtype == self.weight.dtype
                 ):
                     _jit_fused_add_rmsnorm(
-                        x, residual, self.weight.data, self.variance_epsilon
+                        x,
+                        residual,
+                        self.weight.data,
+                        self.variance_epsilon,
+                        pdl_trigger_at_start=_megakernel_pdl_trigger_at_start(self),
                     )
                 else:
                     fused_add_rmsnorm(
