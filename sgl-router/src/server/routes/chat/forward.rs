@@ -69,16 +69,27 @@ pub(super) async fn forward_request(
     request_started_at: Instant,
     duration: &Arc<RequestDurationGuard>,
 ) -> Result<HttpDispatched, ApiError> {
-    let dispatched = dispatch(
-        Http,
-        ctx,
-        request,
-        workers,
-        headers,
-        request_started_at,
-        duration,
-    )
-    .await?;
+    let start = request_started_at;
+    let dispatched = match lowered_rpc(ctx, request)? {
+        Some(rpc) => {
+            let streaming = request.streaming;
+            let dispatched = dispatch(rpc, ctx, request, workers, headers, start, duration);
+            let dispatched = dispatched.await?;
+            let result = match dispatched.result {
+                Ok(reply) => {
+                    Ok(super::openai::respond_grpc(&mut request.responder, reply, streaming).await)
+                }
+                Err(error) => Err(error),
+            };
+            Dispatched {
+                result,
+                log_context: dispatched.log_context,
+                decode_url_header: dispatched.decode_url_header,
+                retry_excluding: dispatched.retry_excluding,
+            }
+        }
+        None => dispatch(Http, ctx, request, workers, headers, start, duration).await?,
+    };
     let mut response = match dispatched.result {
         Ok(mut response) => {
             if let Some(hint) = dispatched.decode_url_header {
@@ -93,6 +104,20 @@ pub(super) async fn forward_request(
         response,
         retry_excluding: dispatched.retry_excluding,
     })
+}
+
+/// The request the router lowered, as the engines' gRPC `Generate` with
+/// `stream` set, under `--lower-openai-over-grpc`. Its body is the request:
+/// what a leg adds to the body, [`Additions`] add to the call.
+fn lowered_rpc(ctx: &AppContext, request: &PreparedRequest) -> Result<Option<Grpc>, ApiError> {
+    if !ctx.config.server.lower_openai_over_grpc || request.responder.is_none() {
+        return Ok(None);
+    }
+    let body = &request.body;
+    let rpc = crate::off_worker::run_for_body(body.len(), || serde_json::from_slice(body));
+    let mut rpc: GenerateRequest = rpc.map_err(|error| ApiError::Internal(error.into()))?;
+    rpc.stream = Some(true);
+    Ok(Some(Grpc(Arc::new(rpc))))
 }
 
 /// [`forward_request`] for a gRPC client: the engines are called with `rpc`.
