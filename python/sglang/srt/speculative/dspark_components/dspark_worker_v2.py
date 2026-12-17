@@ -81,7 +81,7 @@ from sglang.srt.speculative.dspark_components.dspark_verify import (
     DsparkVerifyEpilogue,
     TargetVerifyExecutor,
     draft_folds_static_commit,
-    target_model_type,
+    is_dsv41_target_model_type,
 )
 from sglang.srt.speculative.online_acceptance_estimator import (
     OnlineAcceptanceEstimator,
@@ -480,7 +480,7 @@ class DSparkWorkerV2(BaseSpecWorker):
             if is_cuda() and envs.SGLANG_OPT_DSV41_BLOCKWISE_REJECTION.get()
             else None
         )
-        target_is_dsv41 = target_model_type(self.target_worker) == "deepseek_v41"
+        target_is_dsv41 = is_dsv41_target_model_type(self.target_worker)
         static_mode = (
             self._verify_planner.mode_value == "static"
             and not get_parallel().attn_dp_enabled
