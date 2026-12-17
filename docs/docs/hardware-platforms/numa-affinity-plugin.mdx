@@ -21,8 +21,12 @@ untouched.
 
 ## Enable
 
+The plugin is installed but inert until `KUNPENG_AFFINITY_MODE` is set to
+`auto` or `strict`:
+
 ```bash
-export SGLANG_AUTO_NUMA_BIND=1        # required: without it the plugin is inert
+export KUNPENG_AFFINITY_MODE=auto     # required: the default off leaves the plugin inert
+export SGLANG_AUTO_NUMA_BIND=1        # SGLang's own switch; without it the plugin is inert
 export SGLANG_PLUGINS=kpaffinity      # select the plugin if other plugins are installed
 sglang serve --model-path <model>
 ```
@@ -36,7 +40,7 @@ complete mapping.
 
 | Environment variable | Values | Default | Effect |
 | --- | --- | --- | --- |
-| `KUNPENG_AFFINITY_MODE` | `off`, `auto`, `strict` | `auto` | `off` disables the hook; `auto` warns and falls back; `strict` raises on discovery failure |
+| `KUNPENG_AFFINITY_MODE` | `off`, `auto`, `strict` | `off` | `off` disables the hook; `auto` warns and falls back; `strict` raises on discovery failure |
 | `KUNPENG_AFFINITY_PROVIDER` | `auto`, `sglang-runtime-pci`, `ascend-sysfs-pci` | `auto` | Selects the identity provider |
 | `KUNPENG_AFFINITY_CPU_POLICY` | `node` | `node` | `exact` is rejected; the plugin does not select CPU subsets |
 | `KUNPENG_AFFINITY_CONFIG` | path | unset | JSON configuration file; environment variables take precedence |
@@ -49,6 +53,8 @@ complete mapping.
   are not covered: the plugin skips them in `auto` and fails in `strict` rather
   than overriding another affinity policy.
 - A stale or partial mapping is reported as unavailable instead of guessed.
+- Memory-policy permission is not checked by the plugin; SGLang's binding path
+  already falls back to CPU-only binding when it is unavailable.
 
 ## Diagnostics
 

@@ -35,7 +35,7 @@ class DiagnosticLevel(str, Enum):
 
 @dataclass(frozen=True)
 class PluginConfig:
-    mode: PluginMode = PluginMode.AUTO
+    mode: PluginMode = PluginMode.OFF
     provider: str = "auto"
     cpu_policy: CpuPolicy = CpuPolicy.NODE
     diagnostic_level: DiagnosticLevel = DiagnosticLevel.SUMMARY
@@ -154,7 +154,7 @@ def load_plugin_mode(environ: Mapping[str, str] | None = None) -> PluginMode:
         return _mode_value(source[_ENV_FIELDS["mode"]])
     data = _read_config_file(_config_path(source))
     _reject_unknown_fields(data)
-    return _mode_value(data.get("mode", PluginMode.AUTO.value))
+    return _mode_value(data.get("mode", PluginMode.OFF.value))
 
 
 def load_plugin_config(environ: Mapping[str, str] | None = None) -> PluginConfig:
@@ -165,7 +165,7 @@ def load_plugin_config(environ: Mapping[str, str] | None = None) -> PluginConfig
     _reject_unknown_fields(data)
 
     values: dict[str, Any] = {
-        "mode": PluginMode.AUTO.value,
+        "mode": PluginMode.OFF.value,
         "provider": "auto",
         "cpu_policy": CpuPolicy.NODE.value,
         "diagnostic_level": DiagnosticLevel.SUMMARY.value,

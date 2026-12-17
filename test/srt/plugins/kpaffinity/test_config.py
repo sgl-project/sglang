@@ -43,7 +43,7 @@ class PluginConfigTest(unittest.TestCase):
     def test_defaults_are_immutable(self) -> None:
         config = load_plugin_config({})
 
-        self.assertEqual(config.mode, PluginMode.AUTO)
+        self.assertEqual(config.mode, PluginMode.OFF)
         self.assertEqual(config.provider, "auto")
         self.assertEqual(config.cpu_policy, CpuPolicy.NODE)
         self.assertEqual(config.diagnostic_level, DiagnosticLevel.SUMMARY)

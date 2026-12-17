@@ -86,7 +86,11 @@ def _generic_node(gpu_id: int, provider: str) -> int:
 
 
 def _check_generic_binding_prerequisites() -> None:
-    """Check only Linux binding capabilities before using generic topology."""
+    """Check only Linux binding capabilities before using generic topology.
+
+    Memory-policy permission is deliberately not checked here: the SGLang
+    binding path downgrades to CPU-only binding when it is unavailable.
+    """
     node_root = Path("/sys") / "devices/system/node"
     numa_nodes = tuple(path for path in node_root.glob("node[0-9]*") if path.is_dir())
     if len(numa_nodes) < 2:
@@ -98,19 +102,6 @@ def _check_generic_binding_prerequisites() -> None:
         raise DeviceMappingError(
             "numactl is not available on PATH",
             code="BIND_EXECUTOR_MISSING",
-        )
-    try:
-        from sglang.srt.utils import numa_utils
-    except ImportError as exc:
-        raise DeviceMappingError(
-            "SGLang NUMA utility module is unavailable",
-            code="BIND_EXECUTOR_MISSING",
-        ) from exc
-    can_set_mempolicy = getattr(numa_utils, "_can_set_mempolicy", None)
-    if not callable(can_set_mempolicy) or not can_set_mempolicy():
-        raise DeviceMappingError(
-            "NUMA memory policy is unavailable in the current process",
-            code="MEMPOLICY_UNAVAILABLE",
         )
 
 

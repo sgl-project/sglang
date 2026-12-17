@@ -236,55 +236,6 @@ class SglangRuntimeProviderTest(unittest.TestCase):
 
         self.assertEqual(captured.exception.code, "BIND_EXECUTOR_MISSING")
 
-    def test_generic_prerequisites_require_sglang_numa_utility(self) -> None:
-        nodes = [MagicMock(), MagicMock()]
-        for node in nodes:
-            node.is_dir.return_value = True
-        with (
-            patch(
-                "sglang.srt.plugins.kpaffinity.sglang_plugin.Path.glob",
-                return_value=nodes,
-            ),
-            patch(
-                "sglang.srt.plugins.kpaffinity.sglang_plugin.shutil.which",
-                return_value="/usr/bin/numactl",
-            ),
-            patch.dict("sys.modules", {"sglang.srt.utils": None}),
-            self.assertRaises(DeviceMappingError) as captured,
-        ):
-            _check_generic_binding_prerequisites()
-
-        self.assertEqual(captured.exception.code, "BIND_EXECUTOR_MISSING")
-
-    def test_generic_prerequisites_require_mempolicy(self) -> None:
-        nodes = [MagicMock(), MagicMock()]
-        for node in nodes:
-            node.is_dir.return_value = True
-        utils = types.ModuleType("sglang.srt.utils")
-        utils.numa_utils = types.SimpleNamespace()
-        with (
-            patch(
-                "sglang.srt.plugins.kpaffinity.sglang_plugin.Path.glob",
-                return_value=nodes,
-            ),
-            patch(
-                "sglang.srt.plugins.kpaffinity.sglang_plugin.shutil.which",
-                return_value="/usr/bin/numactl",
-            ),
-            patch.dict(
-                sys.modules,
-                {
-                    "sglang": types.ModuleType("sglang"),
-                    "sglang.srt": types.ModuleType("sglang.srt"),
-                    "sglang.srt.utils": utils,
-                },
-            ),
-            self.assertRaises(DeviceMappingError) as captured,
-        ):
-            _check_generic_binding_prerequisites()
-
-        self.assertEqual(captured.exception.code, "MEMPOLICY_UNAVAILABLE")
-
 
 class SglangGenericBranchTest(unittest.TestCase):
     def _run(self, batches, *, gpu_id: int = 0) -> int:
@@ -723,6 +674,10 @@ class SglangHookDecisionTest(unittest.TestCase):
 
     def test_exact_cpu_policy_is_rejected_before_framework_import(self) -> None:
         with (
+            patch(
+                "sglang.srt.plugins.kpaffinity.sglang_plugin.load_plugin_mode",
+                return_value=PluginMode.AUTO,
+            ),
             patch(
                 "sglang.srt.plugins.kpaffinity.sglang_plugin.load_plugin_config",
                 return_value=PluginConfig(cpu_policy=CpuPolicy.EXACT),
