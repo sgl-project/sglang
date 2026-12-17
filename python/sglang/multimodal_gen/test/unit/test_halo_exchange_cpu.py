@@ -1,3 +1,4 @@
+import itertools
 import tempfile
 import unittest
 from datetime import timedelta
@@ -14,6 +15,7 @@ from sglang.multimodal_gen.runtime.layers.parallel_conv import (
     SpatialParallelConv2d,
     SpatialParallelConv3d,
     _ensure_recv_buf,
+    _halo_memory_format,
     _halo_p2p_memory_format,
     fill_halo_rows_,
     halo_exchange,
@@ -38,6 +40,72 @@ def _check_p2p_buffers(ops):
 _REAL_BATCH_ISEND_IRECV = dist.batch_isend_irecv
 
 
+def _make_full(shape, dtype):
+    numel = torch.tensor(shape).prod().item()
+    return torch.arange(numel, dtype=torch.float32).reshape(shape).remainder(23).to(dtype)
+
+
+def _expected_padded(full, halo, mode, ndim, start, end):
+    padding = (0, 0, halo, halo) + ((0, 0) if ndim == 5 else ())
+    padded = F.pad(full, padding) if mode == "zeros" else F.pad(full, padding, mode=mode)
+    return padded[..., start : end + 2 * halo, :]
+
+
+def _stale_cache(shape, halo, dtype):
+    cache_shape = list(shape)
+    cache_shape[-2] = halo
+    top = _with_layout(torch.empty(cache_shape, dtype=dtype), "channels_last")
+    return top, torch.empty_like(top)
+
+
+def _check_halo_exchange(x, full, halo, mode, group, bounds):
+    start, end = bounds
+    expected = _expected_padded(full, halo, mode, x.ndim, start, end)
+    top, bottom = _stale_cache(full.shape, halo, x.dtype)
+    for iteration in range(2):
+        old_top, old_bottom = top, bottom
+        actual, top, bottom = halo_exchange(
+            x, halo, top, bottom, height_pad_mode=mode, parallel_group=group
+        )
+        torch.testing.assert_close(actual, expected, rtol=0, atol=0)
+        assert top.is_contiguous() and bottom.is_contiguous()
+        # The concat must keep x's layout so the following conv avoids a reorder.
+        assert actual.is_contiguous(
+            memory_format=_halo_memory_format(x)
+        ) or not x.is_contiguous(memory_format=_halo_memory_format(x))
+        if iteration:
+            assert top is old_top and bottom is old_bottom
+
+
+def _check_fill_halo_rows(x, full, halo, layout, group, bounds):
+    start, end = bounds
+    padded_shape = list(x.shape)
+    padded_shape[-2] += 2 * halo
+    padded = _with_layout(torch.zeros(padded_shape, dtype=x.dtype), layout)
+    padded[..., halo:-halo, :].copy_(x)
+    top, bottom = _stale_cache(full.shape, halo, x.dtype)
+    expected = _expected_padded(full, halo, "zeros", x.ndim, start, end)
+    for iteration in range(2):
+        old_top, old_bottom = top, bottom
+        top, bottom = fill_halo_rows_(padded, halo, top, bottom, parallel_group=group)
+        torch.testing.assert_close(padded, expected, rtol=0, atol=0)
+        if iteration:
+            assert top is old_top and bottom is old_bottom
+
+
+def _check_conv(shape, layout, group, bounds):
+    start, end = bounds
+    ndim = len(shape)
+    torch.manual_seed(42)
+    full = torch.randn(shape)
+    x = _with_layout(full[..., start:end, :], layout)
+    conv_type = SpatialParallelConv3d if ndim == 5 else SpatialParallelConv2d
+    conv = conv_type(3, 4, 3, padding=1, parallel_group=group)
+    conv_op = F.conv3d if ndim == 5 else F.conv2d
+    expected = conv_op(full, conv.weight, conv.bias, padding=1)[..., start:end, :]
+    torch.testing.assert_close(conv(x), expected, rtol=1e-5, atol=1e-5)
+
+
 def _check_cpu_halos(rank: int, rendezvous: str, world_size: int) -> None:
     dist.init_process_group(
         "gloo",
@@ -57,99 +125,23 @@ def _check_cpu_halos(rank: int, rendezvous: str, world_size: int) -> None:
         )
         heights = [3 + i % 2 for i in range(world_size)]
         start = sum(heights[:rank])
-        end = start + heights[rank]
+        bounds = (start, start + heights[rank])
+        layouts = ("contiguous", "channels_last", "permuted")
         with patch.object(dist, "batch_isend_irecv", side_effect=_check_p2p_buffers):
             for ndim in (4, 5):
                 shape = (2, 3, sum(heights), 5)
                 if ndim == 5:
                     shape = (2, 3, 2, sum(heights), 5)
-                for dtype in (torch.float32, torch.bfloat16):
-                    full = (
-                        torch.arange(
-                            torch.tensor(shape).prod().item(), dtype=torch.float32
-                        )
-                        .reshape(shape)
-                        .remainder(23)
-                        .to(dtype)
-                    )
-                    for layout in ("contiguous", "channels_last", "permuted"):
-                        x = _with_layout(full[..., start:end, :], layout)
-                        for halo in (1, 2):
-                            for mode in ("zeros", "replicate", "reflect"):
-                                padding = (0, 0, halo, halo)
-                                if ndim == 5:
-                                    padding += (0, 0)
-                                expected = (
-                                    F.pad(full, padding)
-                                    if mode == "zeros"
-                                    else F.pad(full, padding, mode=mode)
-                                )[..., start : end + 2 * halo, :]
-                                # Supply stale channels-last caches as well as
-                                # exercising reuse of the returned CPU buffers.
-                                cache_shape = list(shape)
-                                cache_shape[-2] = halo
-                                top = _with_layout(
-                                    torch.empty(cache_shape, dtype=dtype),
-                                    "channels_last",
-                                )
-                                bottom = torch.empty_like(top)
-                                for iteration in range(2):
-                                    old_top, old_bottom = top, bottom
-                                    actual, top, bottom = halo_exchange(
-                                        x,
-                                        halo,
-                                        top,
-                                        bottom,
-                                        height_pad_mode=mode,
-                                        parallel_group=group,
-                                    )
-                                    torch.testing.assert_close(
-                                        actual, expected, rtol=0, atol=0
-                                    )
-                                    assert top.is_contiguous()
-                                    assert bottom.is_contiguous()
-                                    if iteration:
-                                        assert top is old_top
-                                        assert bottom is old_bottom
-                            padded_shape = list(x.shape)
-                            padded_shape[-2] += 2 * halo
-                            padded = _with_layout(
-                                torch.zeros(padded_shape, dtype=dtype), layout
-                            )
-                            padded[..., halo:-halo, :].copy_(x)
-                            top = _with_layout(
-                                torch.empty(cache_shape, dtype=dtype),
-                                "channels_last",
-                            )
-                            bottom = torch.empty_like(top)
-                            expected = F.pad(full, padding)[
-                                ..., start : end + 2 * halo, :
-                            ]
-                            for iteration in range(2):
-                                old_top, old_bottom = top, bottom
-                                top, bottom = fill_halo_rows_(
-                                    padded, halo, top, bottom, parallel_group=group
-                                )
-                                torch.testing.assert_close(
-                                    padded, expected, rtol=0, atol=0
-                                )
-                                if iteration:
-                                    assert top is old_top
-                                    assert bottom is old_bottom
-
-                for layout in ("contiguous", "channels_last", "permuted"):
-                    torch.manual_seed(42)
-                    full = torch.randn(shape)
-                    x = _with_layout(full[..., start:end, :], layout)
-                    conv_type = (
-                        SpatialParallelConv3d if ndim == 5 else SpatialParallelConv2d
-                    )
-                    conv = conv_type(3, 4, 3, padding=1, parallel_group=group)
-                    conv_op = F.conv3d if ndim == 5 else F.conv2d
-                    expected = conv_op(full, conv.weight, conv.bias, padding=1)[
-                        ..., start:end, :
-                    ]
-                    torch.testing.assert_close(conv(x), expected, rtol=1e-5, atol=1e-5)
+                for dtype, layout, halo in itertools.product(
+                    (torch.float32, torch.bfloat16), layouts, (1, 2)
+                ):
+                    full = _make_full(shape, dtype)
+                    x = _with_layout(full[..., bounds[0] : bounds[1], :], layout)
+                    for mode in ("zeros", "replicate", "reflect"):
+                        _check_halo_exchange(x, full, halo, mode, group, bounds)
+                    _check_fill_halo_rows(x, full, halo, layout, group, bounds)
+                for layout in layouts:
+                    _check_conv(shape, layout, group, bounds)
     finally:
         dist.destroy_process_group()
 

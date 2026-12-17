@@ -407,8 +407,13 @@ def halo_exchange(
             )
         )
 
+    # Restore x's layout on the small halo slices so the concat (and the following
+    # conv) keeps x's memory format instead of reordering the whole tensor.
+    x_format = _halo_memory_format(x)
+    top_halo = recv_top_buf.contiguous(memory_format=x_format)
+    bottom_halo = recv_bottom_buf.contiguous(memory_format=x_format)
     return (
-        torch.concat([recv_top_buf, x, recv_bottom_buf], dim=-2),
+        torch.concat([top_halo, x, bottom_halo], dim=-2),
         recv_top_buf,
         recv_bottom_buf,
     )
