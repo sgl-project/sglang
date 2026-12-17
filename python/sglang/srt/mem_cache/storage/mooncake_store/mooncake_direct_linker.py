@@ -346,20 +346,22 @@ class MooncakeDirectLinker(UnifiedCacheLinker):
 
         seen = set()
         total_bytes = 0
+        backed_spans: dict[KVCache, dict[int, int]] = {}
         for pool in self.pools.values():
-            backed_spans: dict[int, int] = {}
-            device_pool = pool.device_pool
-            if isinstance(device_pool, KVCache) and device_pool.post_capture_active:
-                # Post-capture VMM tensors leave the tail beyond final_span_bytes unmapped;
-                # register only the physically backed span.
-                ptrs, lens, _ = device_pool.get_contiguous_buf_infos()
-                backed_spans = {
-                    int(ptr): int(length) for ptr, length in zip(ptrs, lens)
-                }
-            for buffer in pool.get_hybrid_pool_buffer():
-                ptr = int(buffer.data_ptr())
-                if ptr in backed_spans:
-                    allocation = (ptr, backed_spans[ptr])
+            for buffer, owner in zip(
+                pool.get_hybrid_pool_buffer(), pool.buffer_owners, strict=True
+            ):
+                if isinstance(owner, KVCache) and owner.post_capture_active:
+                    if owner not in backed_spans:
+                        backed_spans[owner] = owner.get_post_capture_buffer_spans()
+                    ptr = buffer.data_ptr()
+                    span = backed_spans[owner].get(ptr)
+                    if span is None:
+                        raise RuntimeError(
+                            f"Missing post-capture buffer span for {pool.name} "
+                            f"owned by {type(owner).__name__}."
+                        )
+                    allocation = (ptr, span)
                 else:
                     storage = buffer.untyped_storage()
                     allocation = (int(storage.data_ptr()), int(storage.nbytes()))
