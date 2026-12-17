@@ -72,30 +72,69 @@ class TestRealKvSourceStrides(unittest.TestCase):
     def test_accepts_strided_rows(self):
         _, view = _strided_rows(8, 64, 96, torch.uint8)
         src = RealKvSource(
-            tensor=view, page_size=1, num_bytes_per_token=64, read_bytes=16
+            tensor=view, page_size=1, token_stride_bytes=64, read_bytes_per_segment=16
         )
         self.assertEqual(src.tensor.stride(0), 96)
 
-    def test_rejects_unaligned_row_stride(self):
+    def test_rejects_unaligned_page_stride(self):
         _, view = _strided_rows(8, 64, 72, torch.uint8)
-        with self.assertRaisesRegex(ValueError, "row stride must be a multiple of 16"):
+        with self.assertRaisesRegex(ValueError, "page stride must be a multiple of 16"):
             RealKvSource(
-                tensor=view, page_size=1, num_bytes_per_token=64, read_bytes=16
+                tensor=view,
+                page_size=1,
+                token_stride_bytes=64,
+                read_bytes_per_segment=16,
             )
 
     def test_rejects_row_narrower_than_page_despite_wide_stride(self):
         # The 96-byte stride would fit 80 bytes, but only 64 belong to the row;
         # the rest is the next layer's data in a strided pool.
         _, view = _strided_rows(8, 64, 96, torch.uint8)
-        with self.assertRaisesRegex(ValueError, "row is 64 bytes wide"):
+        with self.assertRaisesRegex(ValueError, "page is 64 bytes wide"):
             RealKvSource(
-                tensor=view, page_size=1, num_bytes_per_token=80, read_bytes=16
+                tensor=view,
+                page_size=1,
+                token_stride_bytes=80,
+                read_bytes_per_segment=16,
+            )
+
+    def test_rejects_unflattened_page_at_construction(self):
+        """A head dimension must not be mistaken for the byte width of a page."""
+        with self.assertRaisesRegex(ValueError, "must be 2-D"):
+            RealKvSource(
+                tensor=torch.zeros((2, 16, 16), dtype=torch.uint8),
+                page_size=1,
+                token_stride_bytes=16,
+                read_bytes_per_segment=16,
+            )
+
+    def test_rejects_unpacked_bytes_at_construction(self):
+        """The fold advances by bytes and cannot skip interleaved columns."""
+        with self.assertRaisesRegex(ValueError, "rows must be packed"):
+            RealKvSource(
+                tensor=torch.zeros((2, 32), dtype=torch.uint8)[:, ::2],
+                page_size=1,
+                token_stride_bytes=16,
+                read_bytes_per_segment=16,
+            )
+
+    def test_rejects_overlapping_kv_pages(self):
+        """The second head of page 0 would also be the first head of page 1."""
+        pages = torch.zeros(192, dtype=torch.uint8).unfold(0, 128, 64)
+        with self.assertRaisesRegex(ValueError, "pages overlap"):
+            RealKvSource(
+                tensor=pages,
+                page_size=4,
+                token_stride_bytes=16,
+                read_bytes_per_segment=16,
+                num_segments=2,
+                segment_stride_bytes=64,
             )
 
     def test_launch_abi_aliases_strided_rows(self):
         _, view = _strided_rows(8, 64, 96, torch.uint8)
         src = RealKvSource(
-            tensor=view, page_size=1, num_bytes_per_token=64, read_bytes=16
+            tensor=view, page_size=1, token_stride_bytes=64, read_bytes_per_segment=16
         )
         bufs, _ = _build_real_kv_source_abi(real_kv_sources=(src,), device="cpu")
         self.assertEqual(bufs[0].data_ptr(), view.data_ptr())
