@@ -495,6 +495,7 @@ def supports_mamba_cache_extra_buffer(view: Any, hf_config: Any) -> bool:
     """Whether the model of ``hf_config`` supports the extra_buffer strategy on
     the configured linear-attention backend (pure read)."""
     from sglang.srt.configs.linear_attn_model_registry import get_linear_attn_spec
+    from sglang.srt.platforms import current_platform
 
     if hf_config.architectures[0] == "Lfm3ForCausalLM" and get_platform().is_hip:
         # HIP has no extra-buffer hand-off for LFM3 conv-state checkpointing.
@@ -504,12 +505,8 @@ def supports_mamba_cache_extra_buffer(view: Any, hf_config: Any) -> bool:
     if model_arch in _MAMBA_EXTRA_BUFFER_ARCHS or (
         spec is not None and spec.support_mamba_cache_extra_buffer
     ):
-        return view.linear_attn_backend == "triton" or (
-            # SAIL's Kimi-K3 FlashKDA prefill writes tracked states through
-            # Triton, so its ping-pong snapshots stay valid there.
-            get_platform().is_sail
-            and model_arch == "KimiK3ForConditionalGeneration"
-            and view.linear_attn_backend == "flashkda"
+        return current_platform.supports_linear_attn_extra_buffer(
+            view.linear_attn_backend, hf_config
         )
     return False
 

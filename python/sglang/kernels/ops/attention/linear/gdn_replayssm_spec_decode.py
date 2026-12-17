@@ -48,7 +48,6 @@ import triton.language as tl
 from sglang.kernels.numerics import mul_rn_f32
 from sglang.kernels.ops.attention.fla.utils import is_tf32_supported
 from sglang.srt.utils import is_gfx95_supported
-from sglang.srt.utils.device import is_sail
 
 _IS_GFX95 = is_gfx95_supported()
 
@@ -1429,11 +1428,18 @@ def _launch_gdn_exact_fold(
     )
 
 
-def _try_sail_replayssm(entry: str, args: dict) -> bool:
-    """Dispatch after the public wrapper has checked the platform."""
-    from sglang.srt.hardware_backend.sail.kernels.gdn_replayssm import try_dispatch
-
-    return try_dispatch(entry, args)
+def prepare_gdn_replayssm_verify(
+    scale, checkpoint_state, is_flush, launch_mode, rawv_cache, rawk_cache, beta_cache
+):
+    """Normalize the public verify contract before either backend executes."""
+    if scale is None:
+        scale = checkpoint_state.shape[-1] ** -0.5
+    if is_flush.dtype != torch.int8:
+        is_flush = is_flush.to(torch.int8)
+    if launch_mode in ("both", "flush"):
+        if rawv_cache is None or rawk_cache is None or beta_cache is None:
+            raise ValueError("raw replay buffers are required for exact-fold launch")
+    return scale, is_flush
 
 
 def gdn_replayssm_spec_decode(
@@ -1489,16 +1495,15 @@ def gdn_replayssm_spec_decode(
     The circular history and cursors are request-keyed by ``replay_indices``;
     the checkpoint remains keyed by physical ``ssm_state_indices``.
     """
-    if scale is None:
-        scale = checkpoint_state.shape[-1] ** -0.5
-    if is_flush.dtype != torch.int8:
-        is_flush = is_flush.to(torch.int8)
-    if launch_mode in ("both", "flush"):
-        if rawv_cache is None or rawk_cache is None or beta_cache is None:
-            raise ValueError("raw replay buffers are required for exact-fold launch")
-
-    if is_sail() and _try_sail_replayssm("gdn_replayssm_spec_decode", locals()):
-        return out
+    scale, is_flush = prepare_gdn_replayssm_verify(
+        scale,
+        checkpoint_state,
+        is_flush,
+        launch_mode,
+        rawv_cache,
+        rawk_cache,
+        beta_cache,
+    )
 
     batch_size = query_start_loc.shape[0] - 1
     # At the Qwen3.5 MTP shape, one wide V tile avoids duplicating q/k and gate
@@ -1627,8 +1632,6 @@ def commit_gdn_replayssm_spec(
     """
     if max_spec_len is None and not fold_every_commit:
         raise ValueError("the lazy fold needs max_spec_len for its early flush")
-    if is_sail() and _try_sail_replayssm("commit_gdn_replayssm_spec", locals()):
-        return
     if cache_buf_len is None:
         cache_buf_len = max_cache_len
     n_rows = replay_indices.shape[0]
@@ -1681,8 +1684,6 @@ def commit_gdn_replayssm_circular(
     the exact state at the requested accepted step without disturbing the active
     checkpoint.
     """
-    if is_sail() and _try_sail_replayssm("commit_gdn_replayssm_circular", locals()):
-        return
     num_layers, _, HV, V, K = checkpoint_state.shape
     H = k_cache.shape[2]
     max_cache_len = d_cache.shape[-2]
@@ -1813,8 +1814,6 @@ def commit_gdn_replayssm_after_verify(
     ``temporal``, and rolls back the conv state. Rejected drafts are never
     read: the next verify overwrites them.
     """
-    if is_sail() and _try_sail_replayssm("commit_gdn_replayssm_after_verify", locals()):
-        return
     from sglang.kernels.ops.mamba.mamba_state_scatter_triton import (
         fused_conv_window_scatter_with_mask,
     )
@@ -1869,3 +1868,12 @@ def commit_gdn_replayssm_after_verify(
                 mamba_steps_to_track,
                 src_indices_raw,
             )
+
+
+class GDNReplaySSMDispatcher:
+    """Backend-owned ReplaySSM entries; the shared implementation is the default."""
+
+    verify = staticmethod(gdn_replayssm_spec_decode)
+    commit_spec = staticmethod(commit_gdn_replayssm_spec)
+    commit_circular = staticmethod(commit_gdn_replayssm_circular)
+    commit_after_verify = staticmethod(commit_gdn_replayssm_after_verify)

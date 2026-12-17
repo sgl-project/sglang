@@ -97,7 +97,7 @@ def test_import_stays_metadata_only():
         "'sglang.kernels.ops.activation.softcap', "
         "'sglang.kernels.ops.activation.kimi_k3_situ_and_mul', "
         "'sglang.kernels.ops.quantization.sail_mxfp4', "
-        "'sglang.kernels.ops.mamba.mamba_state_scatter_sail', "
+        "'sglang.kernels.ops.mamba.mamba_state_scatter_triton', "
         "'sglang.srt.hardware_backend.sail.kernels.kda', 'pla', "
         "'sglang.srt.platforms', "
         "'sglang.kernels.ops.attention.dllm_kv_pack', "

@@ -13,10 +13,6 @@ from types import SimpleNamespace
 
 import torch
 
-from sglang.kernels.ops.attention.linear.gdn_replayssm_spec_decode import (
-    commit_gdn_replayssm_after_verify,
-    gdn_replayssm_spec_decode,
-)
 from sglang.srt.environ import envs
 from sglang.srt.hardware_backend.sail.kernels import gdn_replayssm as sail_mod
 from sglang.srt.utils.device import is_sail
@@ -24,6 +20,11 @@ from sglang.test.ci.ci_register import register_ppu_ci
 from sglang.test.test_utils import CustomTestCase
 
 register_ppu_ci(est_time=60, suite="extra-test-1-gpu-ppu")
+
+gdn_replayssm_spec_decode = sail_mod.SailGDNReplaySSMDispatcher.verify
+commit_gdn_replayssm_after_verify = (
+    sail_mod.SailGDNReplaySSMDispatcher.commit_after_verify
+)
 
 
 @contextmanager

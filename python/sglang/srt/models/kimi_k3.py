@@ -2708,16 +2708,23 @@ class KimiK3DeltaAttention(nn.Module):
         # The kernel is JIT-compiled CUDA, and covered() only checks shapes.
         if not get_platform().is_cuda:
             return
-        if is_sail():
-            from sglang.srt.hardware_backend.sail.kernels.kda import (
-                prepare_kimi_fused_decode,
-            )
+        from sglang.srt.layers.attention.attention_registry import (
+            linear_attention_backend_factory,
+        )
+        from sglang.srt.layers.attention.linear.kda_backend import KDAAttnBackend
 
-            prepare_kimi_fused_decode(self)
-            return
-        from sglang.kernels.ops.attention import kda_fused_decode
-
-        self._prepare_fused_decode_cuda(kda_fused_decode.SUPPORTED_HEADS)
+        backend = linear_attention_backend_factory(KDAAttnBackend)
+        supported_heads = getattr(
+            backend,
+            "fused_decode_supported_heads",
+            KDAAttnBackend.fused_decode_supported_heads,
+        )()
+        if self._prepare_fused_decode_cuda(supported_heads):
+            getattr(
+                backend,
+                "prepare_fused_decode_weights",
+                KDAAttnBackend.prepare_fused_decode_weights,
+            )(self.attn)
 
     def _prepare_fused_decode_cuda(self, supported_heads) -> bool:
         """Build graph-stable shared inputs for the selected kernel's head set."""

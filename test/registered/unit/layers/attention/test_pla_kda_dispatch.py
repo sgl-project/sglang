@@ -12,6 +12,7 @@ import unittest
 from types import MethodType, ModuleType, SimpleNamespace
 from unittest.mock import Mock, PropertyMock, patch, sentinel
 
+import msgspec
 import torch
 
 from sglang.kernels.ops.attention import kda_fused_decode
@@ -460,7 +461,10 @@ class TestPLAKDADispatch(CustomTestCase):
                 kimi_k3, "get_platform", return_value=SimpleNamespace(is_cuda=True)
             ),
             patch.object(kimi_k3, "_is_sail", True),
-            patch.object(kimi_k3, "is_sail", return_value=True),
+            patch(
+                "sglang.srt.layers.attention.attention_registry.linear_attention_backend_factory",
+                return_value=sail_kda_backend.SailKDAAttnBackend,
+            ),
             patch.object(kimi_k3, "_is_hip", False),
             patch.object(kimi_k3, "_is_npu", False),
             envs.SGLANG_SAIL_PLA.override(True),
@@ -486,7 +490,10 @@ class TestPLAKDADispatch(CustomTestCase):
                 kimi_k3, "get_platform", return_value=SimpleNamespace(is_cuda=True)
             ),
             patch.object(kimi_k3, "_is_sail", False),
-            patch.object(kimi_k3, "is_sail", return_value=False),
+            patch(
+                "sglang.srt.layers.attention.attention_registry.linear_attention_backend_factory",
+                return_value=sail_kda_backend.KDAAttnBackend,
+            ),
             patch.object(kimi_k3, "_is_hip", False),
             patch.object(kimi_k3, "_is_npu", False),
             patch.object(kimi_k3, "rank0_log"),
@@ -571,9 +578,9 @@ class TestPLAKDADispatch(CustomTestCase):
             LinearAttnPlatformFacts,
         )
 
-        # Even CUDA-shaped platform facts must not leak Blackwell defaults to PPU.
+        # The selector reads platform capabilities, not global platform state.
         platform = LinearAttnPlatformFacts(
-            is_cuda=True,
+            is_cuda=False,
             is_npu=False,
             device_capability=(10, 0),
             cuda_version="13.0",
@@ -617,7 +624,10 @@ class TestPLAKDADispatch(CustomTestCase):
                             model_config,
                             state_config=model_config,
                             launch=launch,
-                            platform=platform,
+                            platform=msgspec.structs.replace(
+                                platform,
+                                kda_prefill_backend="flashkda" if enabled else None,
+                            ),
                         )
                     default = "flashkda" if enabled and kda else "triton"
                     self.assertEqual(
@@ -626,6 +636,58 @@ class TestPLAKDADispatch(CustomTestCase):
                     self.assertIs(entry.linear_attn_facts, facts)
                     self.assertIsNone(launch.decode_backend)
                     self.assertEqual(launch.prefill_backend, explicit)
+
+    def test_sail_platform_probe_does_not_advertise_nvidia_kernels(self):
+        from sglang.srt.layers.attention.linear.selection import LinearAttnPlatformFacts
+        from sglang.srt.platforms.sail import SailSRTPlatform
+
+        for enabled in (False, True):
+            with (
+                envs.SGLANG_SAIL_PLA.override(enabled),
+                patch("sglang.srt.platforms.current_platform", SailSRTPlatform()),
+                patch("sglang.srt.utils.is_sail", return_value=True),
+                patch("sglang.srt.utils.is_cuda", return_value=True),
+                patch("sglang.srt.utils.is_npu", return_value=False),
+                patch.object(
+                    torch.cuda,
+                    "get_device_capability",
+                    side_effect=AssertionError("NVIDIA probe"),
+                ),
+            ):
+                platform = LinearAttnPlatformFacts.probe()
+            self.assertFalse(platform.is_cuda)
+            self.assertIsNone(platform.device_capability)
+            self.assertEqual(
+                platform.kda_prefill_backend, "flashkda" if enabled else None
+            )
+
+    def test_extra_buffer_support_comes_from_platform_capabilities(self):
+        from sglang.srt.arg_groups import overrides
+        from sglang.srt.platforms.sail import SailSRTPlatform
+
+        config = SimpleNamespace(architectures=["KimiK31ForConditionalGeneration"])
+        for platform in (SRTPlatform(), SailSRTPlatform()):
+            for is_kda in (False, True):
+                for backend in ("triton", "flashkda", "flashinfer"):
+                    with (
+                        patch("sglang.srt.platforms.current_platform", platform),
+                        patch(
+                            "sglang.srt.configs.model_config.uses_kda_attention",
+                            return_value=is_kda,
+                        ),
+                    ):
+                        supported = overrides.supports_mamba_cache_extra_buffer(
+                            SimpleNamespace(linear_attn_backend=backend), config
+                        )
+                    self.assertEqual(
+                        supported,
+                        backend == "triton"
+                        or (
+                            isinstance(platform, SailSRTPlatform)
+                            and is_kda
+                            and backend == "flashkda"
+                        ),
+                    )
 
     def test_sail_pla_configuration_respects_opt_out_and_missing_wheel(self):
         with (
@@ -644,67 +706,35 @@ class TestPLAKDADispatch(CustomTestCase):
             sail_kda.configure_pla()
             self.assertFalse(envs.SGLANG_SAIL_PLA.get())
 
-    def test_sail_scatter_imports_the_current_layout_validator(self):
-        from sglang.kernels.ops.mamba import mamba_state_scatter_sail
-
-        self.assertIs(
-            mamba_state_scatter_sail._require_entry_contiguous,
-            scatter._require_entry_contiguous,
-        )
-        for name in (
-            "fused_mamba_state_scatter_with_mask",
-            "fused_conv_window_scatter_with_mask",
-        ):
-            getattr(mamba_state_scatter_sail, name)(
-                None,
-                None,
-                torch.empty(0, dtype=torch.int32),
-                torch.empty(0, dtype=torch.int32),
-            )
-
-    def test_scatter_dispatch_preserves_imported_consumers(self):
+    def test_scatter_uses_shared_validation_without_vendor_dispatch(self):
         for name in (
             "fused_mamba_state_scatter_with_mask",
             "fused_conv_window_scatter_with_mask",
         ):
             consumer = getattr(scatter, name)
-            vendor = Mock(return_value=sentinel.vendor)
-            fake_module = ModuleType(
-                "sglang.kernels.ops.mamba.mamba_state_scatter_sail"
+            self.assertNotIn("sail", inspect.getsource(consumer))
+            consumer(
+                None,
+                None,
+                torch.empty(0, dtype=torch.int32),
+                torch.empty(0, dtype=torch.int32),
             )
-            setattr(fake_module, name, vendor)
-            with (
-                patch.object(scatter, "is_sail_runtime", return_value=False),
-                patch.dict(sys.modules, {fake_module.__name__: None}),
-            ):
+            with self.assertRaisesRegex(ValueError, "CUDA/XPU"):
                 consumer(
-                    sentinel.dst,
-                    sentinel.src,
-                    sentinel.dst_indices,
-                    torch.empty(0, dtype=torch.int32),
+                    torch.empty(1, 2, 3, 4),
+                    torch.empty(1, 2, 1, 3, 4),
+                    torch.tensor([1]),
+                    torch.tensor([0]),
                 )
-                vendor.assert_not_called()
-            with (
-                patch.object(scatter, "is_sail_runtime", return_value=True),
-                patch.dict(sys.modules, {fake_module.__name__: fake_module}),
-            ):
-                self.assertIs(
-                    consumer(
-                        sentinel.dst,
-                        sentinel.src,
-                        sentinel.dst_indices,
-                        sentinel.steps,
-                        sentinel.src_indices,
-                    ),
-                    sentinel.vendor,
-                )
-            vendor.assert_called_once_with(
-                sentinel.dst,
-                sentinel.src,
-                sentinel.dst_indices,
-                sentinel.steps,
-                sentinel.src_indices,
-            )
+
+    def test_scatter_kernels_have_separate_bounds_and_mask_defaults(self):
+        for kernel in (
+            scatter._fused_mamba_state_scatter_with_mask_kernel,
+            scatter._fused_conv_window_scatter_with_mask_kernel,
+        ):
+            self.assertIn("if dst_idx < 0 or dst_idx >= dst_req_size", kernel.src)
+            self.assertIn("if src_idx < 0 or src_idx >= src_req_size", kernel.src)
+            self.assertIn("other=0.0", kernel.src)
 
     def test_sail_backend_selection_needs_no_registration(self):
         from sglang.srt.layers.attention import attention_registry
@@ -806,7 +836,9 @@ class TestPLAKDADispatch(CustomTestCase):
                     scatter, "fused_conv_window_scatter_with_mask"
                 ) as conv_scatter,
             ):
-                sail_kda.commit_after_verify_or_fallback(**kwargs)
+                sail_kda_backend.SailKDAAttnBackend.commit_replayssm_after_verify(
+                    **kwargs
+                )
             pla.assert_called_once_with(**kwargs)
             if covered:
                 fold.assert_not_called()
@@ -870,8 +902,6 @@ class TestPLAKDADispatch(CustomTestCase):
             for direct in (False, True):
                 with (
                     self.subTest(sail=sail, direct=direct),
-                    patch.object(hybrid, "is_sail", return_value=sail),
-                    patch.object(spec_utils, "is_sail", return_value=sail),
                     patch.object(
                         linear_utils, "pp_spec_stable_rows_enabled", return_value=True
                     ),
@@ -880,8 +910,20 @@ class TestPLAKDADispatch(CustomTestCase):
                     patch.object(
                         replayssm, "commit_kda_replayssm_after_verify"
                     ) as native,
-                    patch.object(sail_kda, "commit_after_verify_or_fallback") as pla,
+                    patch.object(
+                        sail_kda_backend.SailKDAAttnBackend,
+                        "commit_replayssm_after_verify",
+                    ) as pla,
                 ):
+                    backend_cls = (
+                        sail_kda_backend.SailKDAAttnBackend
+                        if sail
+                        else sail_kda_backend.KDAAttnBackend
+                    )
+                    linear_backend = object.__new__(backend_cls)
+                    linear_backend.state_pool = pool
+                    backend.linear_attn_backend = linear_backend
+                    target_worker.model_runner.attn_backend = backend
                     if direct:
                         backend.update_mamba_state_after_mtp_verify(
                             steps,

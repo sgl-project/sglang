@@ -1,8 +1,7 @@
-"""PLA capability checks and dispatch for the public GDN ReplaySSM entries.
+"""Backend-owned PLA dispatch for GDN ReplaySSM with explicit public arguments.
 
-Return whether PLA executed the entry. The common wrappers retain validation,
-return values and the original Triton fallback; no Triton implementation is
-imported here, so lazy platform dispatch cannot create an import cycle.
+The SAIL attention backend selects this dispatcher once. Unsupported entries
+retain the shared validation, return values and Triton implementations.
 """
 
 import functools
@@ -12,6 +11,7 @@ import inspect
 import torch
 import triton
 
+from sglang.kernels.ops.attention.linear import gdn_replayssm_spec_decode as shared
 from sglang.srt.environ import envs
 from sglang.srt.utils.device import is_sail
 from sglang.srt.utils.log_utils import print_info_once
@@ -153,9 +153,8 @@ def _commit_supported(args: dict, *, after_verify: bool) -> bool:
 def try_dispatch(entry: str, args: dict) -> bool:
     """Execute an eligible PLA entry, else leave its inputs for Triton.
 
-    The argument mapping is a snapshot of the public wrapper's parameters,
-    taken before fallback-local variables are introduced. A handled commit
-    returns True even though the underlying vendor function returns None.
+    The backend dispatcher supplies an explicit mapping of the public parameters.
+    A handled commit returns True even though the vendor function returns None.
     """
     mod = _pla_gdn_replayssm_module()
     if mod is None:
@@ -183,3 +182,207 @@ def try_dispatch(entry: str, args: dict) -> bool:
     print_info_once(f"USE PPU SAIL CUDA PLA kernel: {entry}")
     getattr(mod, entry)(**args)
     return True
+
+
+class SailGDNReplaySSMDispatcher(shared.GDNReplaySSMDispatcher):
+    """Explicit PLA calls and shared fallbacks selected by the SAIL backend."""
+
+    @staticmethod
+    def verify(
+        q,
+        k,
+        v,
+        a,
+        b,
+        A_log,
+        dt_bias,
+        checkpoint_state,
+        d_cache,
+        k_cache,
+        g_cache,
+        rawv_cache,
+        rawk_cache,
+        beta_cache,
+        out,
+        query_start_loc,
+        ssm_state_indices,
+        replay_indices,
+        write_pos,
+        cache_base,
+        is_flush,
+        max_cache_len,
+        max_spec_len,
+        scale=None,
+        use_qk_l2norm_in_kernel=True,
+        null_block_id=0,
+        block_v=64,
+        num_warps=1,
+        num_stages=2,
+        nk=2,
+        bs_min=4,
+        block_v_flush=64,
+        num_warps_flush=1,
+        num_stages_flush=2,
+        nk_flush=2,
+        launch_mode="both",
+        dot_precision="tf32" if shared.is_tf32_supported else "ieee",
+    ):
+        scale, is_flush = shared.prepare_gdn_replayssm_verify(
+            scale,
+            checkpoint_state,
+            is_flush,
+            launch_mode,
+            rawv_cache,
+            rawk_cache,
+            beta_cache,
+        )
+        args = dict(
+            q=q,
+            k=k,
+            v=v,
+            a=a,
+            b=b,
+            A_log=A_log,
+            dt_bias=dt_bias,
+            checkpoint_state=checkpoint_state,
+            d_cache=d_cache,
+            k_cache=k_cache,
+            g_cache=g_cache,
+            rawv_cache=rawv_cache,
+            rawk_cache=rawk_cache,
+            beta_cache=beta_cache,
+            out=out,
+            query_start_loc=query_start_loc,
+            ssm_state_indices=ssm_state_indices,
+            replay_indices=replay_indices,
+            write_pos=write_pos,
+            cache_base=cache_base,
+            is_flush=is_flush,
+            max_cache_len=max_cache_len,
+            max_spec_len=max_spec_len,
+            scale=scale,
+            use_qk_l2norm_in_kernel=use_qk_l2norm_in_kernel,
+            null_block_id=null_block_id,
+            block_v=block_v,
+            num_warps=num_warps,
+            num_stages=num_stages,
+            nk=nk,
+            bs_min=bs_min,
+            block_v_flush=block_v_flush,
+            num_warps_flush=num_warps_flush,
+            num_stages_flush=num_stages_flush,
+            nk_flush=nk_flush,
+            launch_mode=launch_mode,
+            dot_precision=dot_precision,
+        )
+        if try_dispatch("gdn_replayssm_spec_decode", args):
+            return out
+        return shared.gdn_replayssm_spec_decode(**args)
+
+    @staticmethod
+    def commit_spec(
+        write_pos,
+        cache_base,
+        is_flush,
+        num_accepted,
+        replay_indices,
+        state_batch_indices,
+        max_cache_len,
+        max_spec_len,
+        fold_every_commit=False,
+        cache_buf_len=None,
+        null_block_id=0,
+    ):
+        if max_spec_len is None and not fold_every_commit:
+            raise ValueError("the lazy fold needs max_spec_len for its early flush")
+        args = dict(
+            write_pos=write_pos,
+            cache_base=cache_base,
+            is_flush=is_flush,
+            num_accepted=num_accepted,
+            replay_indices=replay_indices,
+            state_batch_indices=state_batch_indices,
+            max_cache_len=max_cache_len,
+            max_spec_len=max_spec_len,
+            fold_every_commit=fold_every_commit,
+            cache_buf_len=cache_buf_len,
+            null_block_id=null_block_id,
+        )
+        if not try_dispatch("commit_gdn_replayssm_spec", args):
+            shared.commit_gdn_replayssm_spec(**args)
+
+    @staticmethod
+    def commit_circular(
+        *,
+        checkpoint_state,
+        d_cache,
+        k_cache,
+        g_cache,
+        d_residual_cache,
+        k_residual_cache,
+        state_batch_indices,
+        replay_indices,
+        write_pos,
+        cache_base,
+        is_flush,
+        accept_lens,
+        mamba_track_indices=None,
+        mamba_steps_to_track=None,
+        null_block_id=-1,
+    ):
+        args = dict(
+            checkpoint_state=checkpoint_state,
+            d_cache=d_cache,
+            k_cache=k_cache,
+            g_cache=g_cache,
+            d_residual_cache=d_residual_cache,
+            k_residual_cache=k_residual_cache,
+            state_batch_indices=state_batch_indices,
+            replay_indices=replay_indices,
+            write_pos=write_pos,
+            cache_base=cache_base,
+            is_flush=is_flush,
+            accept_lens=accept_lens,
+            mamba_track_indices=mamba_track_indices,
+            mamba_steps_to_track=mamba_steps_to_track,
+            null_block_id=null_block_id,
+        )
+        if not try_dispatch("commit_gdn_replayssm_circular", args):
+            shared.commit_gdn_replayssm_circular(**args)
+
+    @staticmethod
+    def commit_after_verify(
+        *,
+        spec_state,
+        write_pos,
+        cache_base,
+        is_flush,
+        state_batch_indices,
+        replay_indices,
+        accept_lens,
+        last_correct_step_indices,
+        fold_every_commit,
+        max_spec_len=None,
+        mamba_track_indices=None,
+        mamba_steps_to_track=None,
+        src_indices_raw=None,
+        null_block_id=-1,
+    ):
+        args = dict(
+            spec_state=spec_state,
+            write_pos=write_pos,
+            cache_base=cache_base,
+            is_flush=is_flush,
+            state_batch_indices=state_batch_indices,
+            replay_indices=replay_indices,
+            accept_lens=accept_lens,
+            last_correct_step_indices=last_correct_step_indices,
+            fold_every_commit=fold_every_commit,
+            max_spec_len=max_spec_len,
+            mamba_track_indices=mamba_track_indices,
+            mamba_steps_to_track=mamba_steps_to_track,
+            src_indices_raw=src_indices_raw,
+            null_block_id=null_block_id,
+        )
+        if not try_dispatch("commit_gdn_replayssm_after_verify", args):
+            shared.commit_gdn_replayssm_after_verify(**args)

@@ -400,16 +400,6 @@ def supported_fused_decode_heads(community_heads: set) -> set:
     return community_heads | SUPPORTED_FUSED_DECODE_HEADS
 
 
-def prepare_kimi_fused_decode(attention) -> None:
-    """Apply PLA head coverage and publish its weights after shared preparation."""
-    from sglang.kernels.ops.attention.kda_fused_decode import SUPPORTED_HEADS
-
-    if attention._prepare_fused_decode_cuda(
-        supported_fused_decode_heads(SUPPORTED_HEADS)
-    ):
-        bind_fused_decode_weight(attention.attn)
-
-
 def bind_fused_decode_weight(layer) -> None:
     """Publish the fused-decode conv weights the PLA operator consumes.
 
@@ -481,13 +471,3 @@ def commit_after_verify(
         conv_state_layout="width_dim",
     )
     return True
-
-
-def commit_after_verify_or_fallback(**kwargs) -> None:
-    """Commit once through PLA, or use the unchanged community implementation."""
-    if not commit_after_verify(**kwargs):
-        from sglang.kernels.ops.attention.linear.kda_replayssm_spec_decode import (
-            commit_kda_replayssm_after_verify,
-        )
-
-        commit_kda_replayssm_after_verify(**kwargs)

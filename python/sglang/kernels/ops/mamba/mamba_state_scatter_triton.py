@@ -12,7 +12,6 @@ import torch
 import triton
 import triton.language as tl
 
-from sglang.kernels.jit.utils.common import is_sail_runtime
 from sglang.kernels.ops.memory.ptr_table import make_ptr_table
 from sglang.srt.utils.device import get_device_core_count
 
@@ -272,14 +271,12 @@ def _fused_mamba_state_scatter_with_mask_kernel(
 
     src_idx = tl.load(src_indices_raw_ptr + pid_req).to(tl.int64)
 
-    # Bounds check to avoid illegal memory access
-    if not (
-        (dst_idx >= 0)
-        & (dst_idx < dst_req_size)
-        & (src_idx >= 0)
-        & (src_idx < src_req_size)
-        & (step_idx < src_step_size)
-    ):
+    # Separate bounds checks also lower safely on the HGGC Triton backend.
+    if dst_idx < 0 or dst_idx >= dst_req_size:
+        return
+    if src_idx < 0 or src_idx >= src_req_size:
+        return
+    if step_idx >= src_step_size:
         return
 
     # Compute base offsets
@@ -296,7 +293,7 @@ def _fused_mamba_state_scatter_with_mask_kernel(
     mask = offsets < elem_per_entry
 
     # Load from source and store to destination
-    data = tl.load(src_ptr + src_offset + offsets, mask=mask)
+    data = tl.load(src_ptr + src_offset + offsets, mask=mask, other=0.0)
     tl.store(dst_ptr + dst_offset + offsets, data, mask=mask)
 
 
@@ -333,15 +330,6 @@ def fused_mamba_state_scatter_with_mask(
         dst_indices_raw: Raw destination indices for all requests [total_requests]
         step_indices_raw: Raw step indices; entry >= 0 means valid [total_requests]
     """
-    if is_sail_runtime():
-        from sglang.kernels.ops.mamba.mamba_state_scatter_sail import (
-            fused_mamba_state_scatter_with_mask as _sail_scatter,
-        )
-
-        return _sail_scatter(
-            dst, src, dst_indices_raw, step_indices_raw, src_indices_raw
-        )
-
     total_requests = step_indices_raw.shape[0]
     if total_requests == 0:
         return
@@ -463,13 +451,11 @@ def _fused_conv_window_scatter_with_mask_kernel(
     dst_idx = tl.load(dst_indices_raw_ptr + pid_req).to(tl.int64)
     src_idx = tl.load(src_indices_raw_ptr + pid_req).to(tl.int64)
 
-    if not (
-        (dst_idx >= 0)
-        & (dst_idx < dst_req_size)
-        & (src_idx >= 0)
-        & (src_idx < src_req_size)
-        & (step_idx < src_step_size)
-    ):
+    if dst_idx < 0 or dst_idx >= dst_req_size:
+        return
+    if src_idx < 0 or src_idx >= src_req_size:
+        return
+    if step_idx >= src_step_size:
         return
 
     start = pid_block * BLOCK_SIZE
@@ -510,15 +496,6 @@ def fused_conv_window_scatter_with_mask(
     ``dst`` (the real conv-state pool) is the usual contiguous
     ``[layers, cache, dim, K-1]``.
     """
-    if is_sail_runtime():
-        from sglang.kernels.ops.mamba.mamba_state_scatter_sail import (
-            fused_conv_window_scatter_with_mask as _sail_scatter,
-        )
-
-        return _sail_scatter(
-            dst, src, dst_indices_raw, step_indices_raw, src_indices_raw
-        )
-
     total_requests = step_indices_raw.shape[0]
     if total_requests == 0 or dst.numel() == 0:
         return

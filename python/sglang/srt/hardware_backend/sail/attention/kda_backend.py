@@ -28,17 +28,6 @@ from sglang.srt.layers.attention.linear.utils import (
 from sglang.srt.layers.radix_linear_attention import RadixLinearAttention
 
 
-def sail_pla_prefill_default(model_config) -> Optional[str]:
-    """Select PLA for a KDA runner without changing explicit backend flags."""
-    if not sail_kda.pla_enabled():
-        return None
-    from sglang.srt.configs.model_config import uses_kda_attention
-
-    if not uses_kda_attention(model_config.hf_config):
-        return None
-    return "flashkda"
-
-
 def get_linear_attention_backend(backend):
     """Select only the built-in KDA/GDN classes; leave external subclasses alone."""
     if backend is KDAAttnBackend:
@@ -92,6 +81,43 @@ class SailKDAKernelDispatcher(KDAKernelDispatcher):
 
 class SailKDAAttnBackend(KDAAttnBackend):
     """KDAAttnBackend whose fused slots run on the PLA operators."""
+
+    @staticmethod
+    def fused_decode_supported_heads():
+        return sail_kda.supported_fused_decode_heads(
+            KDAAttnBackend.fused_decode_supported_heads()
+        )
+
+    @staticmethod
+    def prepare_fused_decode_weights(layer) -> None:
+        sail_kda.bind_fused_decode_weight(layer)
+
+    @staticmethod
+    def commit_replayssm_after_verify(
+        *,
+        spec_state,
+        state_batch_indices,
+        accept_lens,
+        last_correct_step_indices,
+        mamba_track_indices=None,
+        mamba_steps_to_track=None,
+        src_indices_raw=None,
+        null_block_id=-1,
+        ring_indices=None,
+    ) -> None:
+        args = dict(
+            spec_state=spec_state,
+            state_batch_indices=state_batch_indices,
+            accept_lens=accept_lens,
+            last_correct_step_indices=last_correct_step_indices,
+            mamba_track_indices=mamba_track_indices,
+            mamba_steps_to_track=mamba_steps_to_track,
+            src_indices_raw=src_indices_raw,
+            null_block_id=null_block_id,
+            ring_indices=ring_indices,
+        )
+        if not sail_kda.commit_after_verify(**args):
+            KDAAttnBackend.commit_replayssm_after_verify(**args)
 
     @staticmethod
     def _effective_backends(backends: LinearAttnBackends) -> LinearAttnBackends:

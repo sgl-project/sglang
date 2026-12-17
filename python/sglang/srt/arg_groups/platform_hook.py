@@ -336,13 +336,6 @@ def handle_sail_backends(server_args: Any):
     if not envs.SGLANG_SAIL_DEEPGEMM_MOE.is_set():
         envs.SGLANG_SAIL_DEEPGEMM_MOE.set(True)
 
-    _disable_sail_unsupported_mhc_paths()
-
-    if not envs.SGLANG_SAIL_DEEPGEMM_DENSE.is_set():
-        envs.SGLANG_SAIL_DEEPGEMM_DENSE.set(True)
-    if not envs.SGLANG_SAIL_DEEPGEMM_MOE.is_set():
-        envs.SGLANG_SAIL_DEEPGEMM_MOE.set(True)
-
     cfg = resolving_view(server_args)
     if cfg.moe_a2a_backend == "megamoe":
         raise ValueError(

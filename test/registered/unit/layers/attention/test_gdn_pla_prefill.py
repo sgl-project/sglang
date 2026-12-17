@@ -364,10 +364,7 @@ class TestPLAPrefillContract(CustomTestCase):
             self.assertEqual(q.stride()[1:], (packed.stride(0), 128, 1))
 
     def test_srt_routes_post_conv_buffer_before_split_and_gating(self):
-        from sglang.srt.layers.attention.linear.gdn_backend import (
-            GDNAttnBackend,
-            GDNKernelDispatcher,
-        )
+        from sglang.srt.layers.attention.linear.gdn_backend import GDNKernelDispatcher
         from sglang.srt.layers.attention.mamba.mamba2_metadata import ForwardMetadata
         from sglang.srt.model_executor.forward_mode import ForwardMode
 
@@ -394,7 +391,11 @@ class TestPLAPrefillContract(CustomTestCase):
             extend_prefix_lens=torch.tensor([0]),
         )
         pool = torch.zeros(3, hv, 128, 128)
-        backend = object.__new__(GDNAttnBackend)
+        from sglang.srt.hardware_backend.sail.attention.gdn_backend import (
+            SailGDNAttnBackend,
+        )
+
+        backend = object.__new__(SailGDNAttnBackend)
         backend.forward_metadata = ForwardMetadata(
             query_start_loc=torch.tensor([0, tokens]),
             mamba_cache_indices=torch.tensor([1]),
@@ -568,8 +569,12 @@ class TestPLAPrefillContract(CustomTestCase):
                 return_value=Mock(),
             ) as lookup:
                 dispatcher = backend._create_kernel_dispatcher(backends)
-                self.assertIs(backend._packed_prefill, lookup.return_value)
-                lookup.assert_called_once_with()
+                if backend_cls is SailGDNAttnBackend:
+                    self.assertIs(backend._packed_prefill, lookup.return_value)
+                    lookup.assert_called_once_with()
+                else:
+                    self.assertFalse(hasattr(backend, "_packed_prefill"))
+                    lookup.assert_not_called()
             if backend_cls is SailGDNAttnBackend:
                 self.assertEqual(
                     dispatcher.packed_prefill, dispatcher.extend_kernel.packed_prefill

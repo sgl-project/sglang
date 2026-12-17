@@ -335,6 +335,9 @@ class TestSailBackendFallbacks(CustomTestCase):
                     "sglang.srt.arg_groups.mamba_hook.validate_mamba_no_buffer"
                 ) as no_buffer,
             ):
+                overrides.run_post_process_pass(
+                    args, platform_hook._sail_fa3_qv_fallbacks
+                )
                 model_hook.handle_mamba_radix_cache(args, model.hf_config)
                 view = resolving_view(args)
                 self.assertEqual(

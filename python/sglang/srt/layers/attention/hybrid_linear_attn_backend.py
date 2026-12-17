@@ -61,7 +61,7 @@ from sglang.srt.runtime_context import (
 )
 from sglang.srt.speculative.eagle_info import EagleDraftInput, EagleVerifyInput
 from sglang.srt.speculative.spec_info import SpecInput
-from sglang.srt.utils import is_pin_memory_available, is_sail
+from sglang.srt.utils import is_pin_memory_available
 
 if TYPE_CHECKING:
     from sglang.srt.layers.attention.graph_variants import AttentionGraphVariants
@@ -2193,15 +2193,6 @@ class HybridLinearAttnBackend(AttentionBackend):
         # only hit by the direct callers. Chain layout only (topk <= 1), so
         # accept_lens == last_correct_step_indices + 1.
         if mamba_pool.replayssm_is_kda:
-            from sglang.kernels.ops.attention.linear.kda_replayssm_spec_decode import (
-                commit_kda_replayssm_after_verify,
-            )
-
-            if is_sail():
-                from sglang.srt.hardware_backend.sail.kernels.kda import (
-                    commit_after_verify_or_fallback as commit_kda_replayssm_after_verify,
-                )
-
             ring_indices = None
             if mamba_pool.replayssm_request_ring:
                 assert state_slots.request_units is not None, (
@@ -2219,7 +2210,7 @@ class HybridLinearAttnBackend(AttentionBackend):
                 null_block_id=-1,
                 ring_indices=ring_indices,
             )
-            commit_kda_replayssm_after_verify(**commit_kwargs)
+            self.linear_attn_backend.commit_replayssm_after_verify(**commit_kwargs)
             return
 
         # ReplaySSM-GDN (the request cursors exist only there): the verify
@@ -2233,11 +2224,7 @@ class HybridLinearAttnBackend(AttentionBackend):
             assert state_slots.request_units is not None, (
                 "the GDN ReplaySSM commit needs the ring rows its verify resolved"
             )
-            from sglang.kernels.ops.attention.linear.gdn_replayssm_spec_decode import (
-                commit_gdn_replayssm_after_verify,
-            )
-
-            commit_gdn_replayssm_after_verify(
+            self.linear_attn_backend.replayssm_dispatcher.commit_after_verify(
                 spec_state=mamba_caches,
                 write_pos=mamba_pool.replayssm_spec_write_pos,
                 cache_base=mamba_pool.replayssm_cache_base,

@@ -557,6 +557,45 @@ class KDAAttnBackend(MambaAttnBackendBase):
 
     supports_request_scratch: bool = True
 
+    @staticmethod
+    def fused_decode_supported_heads():
+        from sglang.kernels.ops.attention.kda_fused_decode import SUPPORTED_HEADS
+
+        return SUPPORTED_HEADS
+
+    @staticmethod
+    def prepare_fused_decode_weights(layer) -> None:
+        """Shared static inputs are prepared by the model; no extra buffer needed."""
+
+    @staticmethod
+    def commit_replayssm_after_verify(
+        *,
+        spec_state,
+        state_batch_indices,
+        accept_lens,
+        last_correct_step_indices,
+        mamba_track_indices=None,
+        mamba_steps_to_track=None,
+        src_indices_raw=None,
+        null_block_id=-1,
+        ring_indices=None,
+    ) -> None:
+        from sglang.kernels.ops.attention.linear.kda_replayssm_spec_decode import (
+            commit_kda_replayssm_after_verify,
+        )
+
+        commit_kda_replayssm_after_verify(
+            spec_state=spec_state,
+            state_batch_indices=state_batch_indices,
+            accept_lens=accept_lens,
+            last_correct_step_indices=last_correct_step_indices,
+            mamba_track_indices=mamba_track_indices,
+            mamba_steps_to_track=mamba_steps_to_track,
+            src_indices_raw=src_indices_raw,
+            null_block_id=null_block_id,
+            ring_indices=ring_indices,
+        )
+
     def request_scratch_verify_kernels(self) -> dict:
         return {"verify": self.kernel_dispatcher.verify_kernel}
 
