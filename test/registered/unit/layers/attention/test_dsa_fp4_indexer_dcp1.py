@@ -382,9 +382,10 @@ class TestDsaFp4IndexerDcp1(CustomTestCase):
     ):
         observed = {}
 
-        def fake_store_fp4(key, pay, sc, loc):
+        def fake_store_fp4(key, pay, sc, loc, skip_reserved=False):
             observed["stored_key"] = key.clone()
             observed["stored_loc"] = loc.clone()
+            observed["skip_reserved"] = skip_reserved
 
         def fake_q_fp4(q, gate, scale):
             observed["q_fp4_input_shape"] = tuple(q.shape)
@@ -483,6 +484,7 @@ class TestDsaFp4IndexerDcp1(CustomTestCase):
         self.assertTrue(torch.all(out == 11))
         self.assertEqual(tuple(observed["stored_key"].shape), (rows, 128))
         self.assertTrue(torch.equal(observed["stored_loc"], out_cache_loc))
+        self.assertTrue(observed["skip_reserved"])
         self.assertEqual(observed["q_fp4_input_shape"], (rows, 32, 128))
         self.assertEqual(observed["logits_query_type"], "Fp4IndexQuery")
         self.assertEqual(observed["logits_row_ends"], [253, 254, 255, 256])
