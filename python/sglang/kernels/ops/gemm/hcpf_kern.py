@@ -657,3 +657,13 @@ def finalize_fold(gemm2_out, idx, weights, shared, gate, comm, res, part, normw)
                      os.environ.get("SGLANG_Q38_HC_GE", "0") == "1").run(
         comm, y, gemm2_out, idx, weights, shared, gate, res, part, normw, comb, yw, ss)
     return y, comb, yw, ss
+
+
+def q38_preflight():
+    """ovlpre hook (DRAFTS1): compile yw_ss; y_w bitwise and ss against torch on two rows."""
+    c = torch.randn(2, HC * H, device="cuda").to(torch.bfloat16)
+    w = (torch.randn(HC * H, device="cuda") * 0.1).to(torch.bfloat16)
+    yw, ss = yw_ss(c, w)
+    assert torch.equal(yw, (c.float() * (w.float() + 1.0)).to(torch.bfloat16)), "yw_ss: y_w not bitwise"
+    ref = c.float().view(2, HC, H).pow(2).sum(-1)
+    assert torch.allclose(ss.view(2, NPP, HC).sum(1), ref, rtol=1e-4), "yw_ss: ss"

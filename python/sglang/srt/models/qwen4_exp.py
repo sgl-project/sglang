@@ -2179,9 +2179,9 @@ class Qwen4ExpLayerExtensionMixin:
                 out = entry[0], (residual, entry[1], entry[2])
             else:
                 out = self._attn_mix_served(residual, prepared)
-                hc, part = self.attn_hyper_connection, out[1][2]
-                if (hcpf is not None and nextn and part is not None and hc._gate_stream is not None
-                        and not hc._macro_rows(residual.shape[0])):
+                hc, part, rows = self.attn_hyper_connection, out[1][2], residual.shape[0]
+                if (hcpf is not None and nextn and part is not None and part.dim() == 3 and hc._gate_stream is not None
+                        and not hc._macro_rows(rows) and (rows <= hc._gate_max_rows or hc._fused_combine_rows(rows))):
                     # DRAFTS1: the side-stream gate's partials go to the folded TP sum (the served combine joins it)
                     current = torch.cuda.current_stream()
                     current.wait_stream(hc._gate_stream)
