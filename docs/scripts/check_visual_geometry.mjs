@@ -41,8 +41,8 @@ const loadPlaywright = async () => {
   );
 };
 
-// ---- Pure-Node PNG RGBA decoder (8-bit RGB/RGBA, all 5 PNG scanline filters) ----
-const paeth = (a, b, c) => {
+// ---- Pure-Node PNG RGBA decoder (8-bit RGB/RGBA, PNG scanline filters 0-4) ----
+const pngFilter4 = (a, b, c) => {
   const p = a + b - c;
   const pa = Math.abs(p - a);
   const pb = Math.abs(p - b);
@@ -96,7 +96,7 @@ const decodePng = (buf) => {
       if (filter === 1) val = (x + a) & 0xff;
       else if (filter === 2) val = (x + b) & 0xff;
       else if (filter === 3) val = (x + ((a + b) >> 1)) & 0xff;
-      else if (filter === 4) val = (x + paeth(a, b, c)) & 0xff;
+      else if (filter === 4) val = (x + pngFilter4(a, b, c)) & 0xff;
       curr[i] = val;
     }
     for (let x = 0; x < width; x += 1) {
