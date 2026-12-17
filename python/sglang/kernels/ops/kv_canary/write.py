@@ -5,9 +5,10 @@ from typing import TYPE_CHECKING
 
 import torch
 
-from sglang.kernels.jit.utils import cache_once, load_jit
+from sglang.kernels.jit.utils import cache_once, load_jit, make_cpp_args
 from sglang.kernels.ops.kv_canary import consts
 from sglang.kernels.ops.kv_canary._dispatch import use_torch_reference
+from sglang.kernels.ops.kv_canary.label_rows import as_label_rows, is_paged
 from sglang.kernels.ops.kv_canary.verify import (
     VerifyOrWriteContext,
     _assert_contiguous,
@@ -220,7 +221,7 @@ def launch_canary_write_kernel(
         )
         return
 
-    _assert_contiguous(canary_buf, "canary_buf")
+    label_rows = as_label_rows(canary_buf)
     _assert_contiguous(plan.write_offsets, "plan.write_offsets")
     _assert_contiguous(plan.write_seed_slot_indices, "plan.write_seed_slot_indices")
     _assert_contiguous(plan.write_num_valid_reqs, "plan.write_num_valid_reqs")
@@ -251,9 +252,9 @@ def launch_canary_write_kernel(
         real_kv_sources=real_kv_sources, device=canary_buf.device
     )
 
-    module = _jit_canary_write_module()
+    module = _jit_canary_write_module(is_paged(label_rows))
     module.canary_write_step_cuda(
-        canary_buf,
+        label_rows,
         plan.write_offsets,
         plan.write_seed_slot_indices,
         plan.write_num_valid_reqs,
@@ -280,11 +281,13 @@ def launch_canary_write_kernel(
 
 
 @cache_once
-def _jit_canary_write_module() -> Module:
+def _jit_canary_write_module(paged: bool) -> Module:
+    args = make_cpp_args(paged)
     return load_jit(
         "kv_canary_write",
+        *args,
         cuda_files=["kv_canary/canary_write.cuh"],
         cuda_wrappers=[
-            ("canary_write_step_cuda", "canary::canary_write_step_cuda"),
+            ("canary_write_step_cuda", f"canary::canary_write_step_cuda<{args}>"),
         ],
     )
