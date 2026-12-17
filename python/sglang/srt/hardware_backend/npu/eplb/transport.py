@@ -9,6 +9,8 @@ import numpy as np
 import torch
 import torch.distributed as dist
 
+from sglang.srt.environ import envs
+
 # Per-peer warmup payload in bytes, independent of HCCL buffer capacity.
 _EPLB_WARMUP_BYTES_PER_PEER = 4 << 20
 
@@ -99,14 +101,26 @@ def _make_comm_rank_lookup(old_layout, new_layout, local_experts):
     return lookup
 
 
-def _hccl_expert_order(old_layout, new_layout, num_logical, world_size, batch_size):
-    """Spread busy rank pairs across HCCL batches without changing the transfers."""
-    block_size = 4
-    if batch_size % block_size or num_logical <= batch_size:
-        return None
+def _hccl_batch_size(
+    world_size: int, ranks_per_node: int, physical_experts: int
+) -> int:
+    chunk = envs.SGLANG_EPLB_P2P_BATCH_CHUNK_SIZE
+    if chunk.is_set():
+        size = chunk.get()
+        if size <= 0:
+            raise ValueError("Async EPLB requires a positive P2P batch chunk size")
+        return size
 
-    num_batches = (num_logical + batch_size - 1) // batch_size
-    padded = num_batches * batch_size
+    # On Ascend 950 EP8, avoid serial HCCL submissions when the layer fits.
+    if world_size == ranks_per_node == 8:
+        from sglang.srt.hardware_backend.npu.utils import is_ascend_950
+
+        if is_ascend_950():
+            return physical_experts
+    return chunk.get()
+
+
+def _hccl_endpoint_rows(old_layout, new_layout, world_size, padded):
     ranks = np.arange(world_size)[:, None]
     owners = np.zeros((world_size, padded), dtype=bool)
     receivers = np.zeros_like(owners)
@@ -120,11 +134,50 @@ def _hccl_expert_order(old_layout, new_layout, num_logical, world_size, batch_si
         receivers.sum(axis=0), owners.sum(axis=0).clip(min=1)
     )
     sends = owners * (quotient + (owners.cumsum(axis=0) <= remainder))
-    endpoint_rows = np.concatenate((sends, receivers), axis=0)
+    return sends, receivers
+
+
+# Ascend 950 AIV batch send/recv has a 64 KiB kernel argument limit.
+# Leave headroom for fixed arguments in addition to the 32-byte operations.
+_HCCL_BATCH_OP_LIMIT = 1536
+
+
+def _hccl_batch_plan(
+    old_layout, new_layout, num_logical, world_size, batch_size, num_fields
+):
+    """Derive identical batch boundaries on every rank without a collective."""
+    local = len(old_layout) // world_size
+    redundant = len(old_layout) - num_logical
+    # A rank receives at most local rows. Each of its old experts can send
+    # one row plus one for every extra replica in the target layout.
+    max_rows = min(2 * local, batch_size) + redundant
+    if max_rows * num_fields > _HCCL_BATCH_OP_LIMIT:
+        sends, receives = _hccl_endpoint_rows(
+            old_layout, new_layout, world_size, num_logical
+        )
+        ops = (sends + receives) * num_fields
+        # Split on global expert IDs, never on the local P2P list. A sparse
+        # move can still fit in one batch even with many quantization fields.
+        while True:
+            starts = np.arange(0, num_logical, batch_size)
+            if np.add.reduceat(ops, starts, axis=1).max() <= _HCCL_BATCH_OP_LIMIT:
+                return None, batch_size
+            if batch_size == 1:
+                raise ValueError("A single expert exceeds the HCCL batch limit")
+            batch_size = (batch_size + 1) // 2
+
+    block_size = 4
+    if batch_size % block_size or num_logical <= batch_size:
+        return None, batch_size
+    num_batches = (num_logical + batch_size - 1) // batch_size
+    padded = num_batches * batch_size
+    endpoint_rows = np.concatenate(
+        _hccl_endpoint_rows(old_layout, new_layout, world_size, padded), axis=0
+    )
     contiguous = endpoint_rows.reshape(-1, num_batches, batch_size).sum(axis=2)
     contiguous_cost = contiguous.max(axis=0).sum()
     if contiguous_cost == 0:
-        return None
+        return None, batch_size
     interleaved = endpoint_rows.reshape(
         -1, batch_size // block_size, num_batches, block_size
     ).sum(axis=(1, 3))
@@ -132,14 +185,15 @@ def _hccl_expert_order(old_layout, new_layout, num_logical, world_size, batch_si
     # Require a substantial drop in busiest-endpoint rows to offset extra
     # submissions on lightly loaded ranks.
     if interleaved.max(axis=0).sum() * 3 > contiguous_cost * 2:
-        return None
-    return (
+        return None, batch_size
+    order = (
         np.arange(padded)
         .reshape(-1, num_batches, block_size)
         .transpose(1, 0, 2)
         .flatten()
         .tolist()
     )
+    return order, batch_size
 
 
 def _submit_hccl_batches(p2p_op_infos, expert_order, batch_size, work_handles):

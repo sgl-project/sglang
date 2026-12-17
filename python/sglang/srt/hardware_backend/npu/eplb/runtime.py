@@ -32,7 +32,8 @@ from sglang.srt.hardware_backend.npu.eplb.plan_exchange import (
 )
 from sglang.srt.hardware_backend.npu.eplb.transport import (
     _allocate_migration_warmup_buffers,
-    _hccl_expert_order,
+    _hccl_batch_plan,
+    _hccl_batch_size,
     _make_comm_rank_lookup,
     _submit_hccl_batches,
     _warm_migration_group,
@@ -137,9 +138,9 @@ class NpuEplbRuntime:
         use_prefill_admission: bool = False,
     ):
         # Peer batches must use the size checked across ranks at startup.
-        self.p2p_batch_size = envs.SGLANG_EPLB_P2P_BATCH_CHUNK_SIZE.get()
-        if self.p2p_batch_size <= 0:
-            raise ValueError("Async EPLB requires a positive P2P batch chunk size")
+        self.p2p_batch_size = _hccl_batch_size(
+            world_size, ranks_per_node, spec.physical_experts
+        )
         self.metadata = metadata
         self.spec = spec
         self.rank = rank
@@ -387,18 +388,6 @@ class NpuEplbRuntime:
         get_comm_ranks = _make_comm_rank_lookup(
             old_layout, new_layout, self.spec.local_experts
         )
-        p2p_expert_order = None
-        if self.world_size == self.ranks_per_node:
-            p2p_expert_order = _hccl_expert_order(
-                old_layout,
-                new_layout,
-                self.metadata.num_logical_experts,
-                self.world_size,
-                self.p2p_batch_size,
-            )
-        self.interleaved_layers += p2p_expert_order is not None
-        expert_order = p2p_expert_order or range(len(old_layout))
-
         weights, staging = self.weights[layer], self._weight_staging
         send_fields, receive_buffers = weights, staging
         packed = self._packed_fields
@@ -414,6 +403,20 @@ class NpuEplbRuntime:
             ]
             receive_buffers = packed.receive_buffers
 
+        batch_size = self.p2p_batch_size
+        order = None
+        if self.world_size == self.ranks_per_node:
+            order, batch_size = _hccl_batch_plan(
+                old_layout,
+                new_layout,
+                self.metadata.num_logical_experts,
+                self.world_size,
+                batch_size,
+                len(send_fields),
+            )
+        self.interleaved_layers += order is not None
+        expert_order = order or range(len(old_layout))
+
         def stage_transfers(p2p_op_infos, rows):
             writeback_rows.extend(rows)
             # A sender that had no local copies can defer packing until it has an isend.
@@ -423,9 +426,7 @@ class NpuEplbRuntime:
                 and any(op.op == dist.isend for _, ops in p2p_op_infos for op in ops)
             ):
                 packed.pack(weights)
-            _submit_hccl_batches(
-                p2p_op_infos, expert_order, self.p2p_batch_size, work_handles
-            )
+            _submit_hccl_batches(p2p_op_infos, expert_order, batch_size, work_handles)
 
         update_expert_weights_single_layer(
             routed_experts_weights=send_fields,

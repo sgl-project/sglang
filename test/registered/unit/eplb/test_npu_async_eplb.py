@@ -429,6 +429,53 @@ class TestBoundedEplbStaging(unittest.TestCase):
 
 
 class TestAsyncEplbTransport(unittest.TestCase):
+    def test_single_batch_respects_topology_device_and_override(self):
+        chunk = transport.envs.SGLANG_EPLB_P2P_BATCH_CHUNK_SIZE
+        with (
+            patch.dict(os.environ),
+            patch(
+                "sglang.srt.hardware_backend.npu.utils.is_ascend_950", return_value=True
+            ) as a5,
+        ):
+            os.environ.pop(chunk.name, None)
+            self.assertEqual(transport._hccl_batch_size(8, 8, 400), 400)
+            self.assertEqual(transport._hccl_batch_size(8, 4, 400), 32)
+            self.assertEqual(transport._hccl_batch_size(8, 8, 912), 912)
+            self.assertEqual(transport._hccl_batch_size(4, 4, 200), 32)
+            with chunk.override(32):
+                self.assertEqual(transport._hccl_batch_size(8, 8, 400), 32)
+            with chunk.override(0), self.assertRaisesRegex(ValueError, "positive"):
+                transport._hccl_batch_size(8, 8, 400)
+            a5.return_value = False
+            self.assertEqual(transport._hccl_batch_size(8, 8, 400), 32)
+
+    def test_batch_budget_counts_sends_and_receives_per_rank(self):
+        # A dense rotation sends and receives all 114 local rows per rank.
+        # A single swap uses the same weights, but only two rows per peer.
+        old = [i % 896 for i in range(912)]
+        dense = old[114:] + old[:114]
+        sparse = old.copy()
+        sparse[0], sparse[114] = sparse[114], sparse[0]
+        plan = transport._hccl_batch_plan
+        self.assertEqual(plan(old, sparse, 896, 8, 912, 12), (None, 912))
+        self.assertEqual(plan(old, dense, 896, 8, 912, 4), (None, 912))
+        order, size = plan(old, dense, 896, 8, 912, 12)
+        self.assertIsNone(order)
+        self.assertLess(size, 912)
+        for start in range(0, 896, size):
+            for rank in range(8):
+                slots = slice(rank * 114, (rank + 1) * 114)
+                moved = set(old[slots]) ^ set(dense[slots])
+                rows = sum(start <= e < start + size for e in moved)
+                self.assertLessEqual(rows * 12, transport._HCCL_BATCH_OP_LIMIT)
+
+    def test_batch_budget_counts_fanout_to_new_replica_owners(self):
+        old = [0, 1, 1, 2, 1, 3, 1, 4, 1, 5, 1, 6, 1, 7, 1, 8]
+        new = [0, 1, 0, 2, 0, 3, 0, 4, 0, 5, 0, 6, 0, 7, 0, 8]
+        sends, receives = transport._hccl_endpoint_rows(old, new, 8, 9)
+        self.assertEqual(sends[0, 0], 7)
+        self.assertEqual(receives[:, 0].sum(), 7)
+
     def test_only_cap_single_host_migration_buffers(self):
         from sglang.srt.hardware_backend.npu.eplb.startup import _migration_buffer_mib
 
