@@ -208,23 +208,14 @@ fn check_case(
             .as_str()
             .is_some_and(|error| error.contains("only supports text input"))
             && sglang_processor::has_media_parts(&body["messages"]);
-        let stale_kimi_add_gen_error = case["error"].as_str().is_some_and(|error| {
-            error.contains("RecordingTokenizer.apply_chat_template()")
-                && error.contains("'add_generation_prompt'")
-        });
         return match prepared {
             Err(TemplateError::Renderer { .. }) => Ok(()),
             // The fixture generator serves checkpoints text-only (so media is
             // recorded as an error), while the parity renderer declines media
-            // so multimodal hosts can route to their MM pipeline. Legacy
-            // Kimi K3 fixtures also recorded `add_generation_prompt` as an
-            // error before `serving_kimi_k3.py` popped it; declining avoids
-            // returning a bogus 400.
+            // so multimodal hosts can route to their MM pipeline.
             Err(TemplateError::NeedsRenderFallback { message })
-                if (text_only_media_error
-                    && (message.contains("media") || message.contains("non-text")))
-                    || (stale_kimi_add_gen_error
-                        && message.contains("Kimi K3 tokenizer arguments")) =>
+                if text_only_media_error
+                    && (message.contains("media") || message.contains("non-text")) =>
             {
                 Ok(())
             }

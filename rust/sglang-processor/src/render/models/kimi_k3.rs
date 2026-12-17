@@ -17,21 +17,18 @@ use crate::render::{PreparedChat, RenderError};
 
 const IMAGE_PLACEHOLDER: &str = "<|kimi_image_placeholder|>";
 const THINKING_EFFORTS: [&str; 3] = ["low", "high", "max"];
+const THINKING_EFFORTS_K31: [&str; 4] = ["low", "medium", "high", "max"];
 const DUPLICATE_TEMPLATE_ARGS: [&str; 3] = ["conversation", "messages", "tools"];
-const UNSUPPORTED_TOKENIZER_ARGS: [&str; 5] = [
-    "add_generation_prompt",
-    "padding",
-    "truncation",
-    "max_length",
-    "return_tensors",
-];
+const UNSUPPORTED_TOKENIZER_ARGS: [&str; 2] = ["padding", "return_tensors"];
 
 /// Prepare a segmented K3 prompt and its separately encoded assistant prefix.
 pub(crate) fn render(
+    is_k31: bool,
     request: &Value,
     defaults: &HashMap<String, Value>,
     input: ChatInput,
 ) -> Result<PreparedChat, RenderError> {
+    validate_request(request)?;
     let Some(messages) = request["messages"].as_array() else {
         return Err("messages must be an array".into());
     };
@@ -52,6 +49,7 @@ pub(crate) fn render(
     }
 
     let (mut kwargs, effort) = template_reasoning_args(request, defaults, Default::default())?;
+    let truncate_prompt_to = truncation(&kwargs)?;
     if let Some(arg) = DUPLICATE_TEMPLATE_ARGS
         .iter()
         .find(|arg| kwargs.contains_key(**arg))
@@ -73,8 +71,8 @@ pub(crate) fn render(
             "chat_template_kwargs.chat_template".into(),
         ));
     }
-    // The remaining tokenizer options require Python's handling of padding,
-    // truncation, or output tensor types.
+    // The remaining tokenizer options require Python's handling of padding or
+    // output tensor types.
     if UNSUPPORTED_TOKENIZER_ARGS
         .iter()
         .any(|arg| kwargs.contains_key(*arg))
@@ -84,7 +82,7 @@ pub(crate) fn render(
         ));
     }
     let thinking = kwargs.get("thinking").is_none_or(py_truthy);
-    let thinking_effort = resolve_effort(&kwargs, effort.as_ref(), thinking)?;
+    let thinking_effort = resolve_effort(is_k31, &kwargs, effort.as_ref(), thinking)?;
     let tools = match request["tools"].as_array() {
         Some(tools) if !tools.is_empty() => Some(
             tools
@@ -141,7 +139,7 @@ pub(crate) fn render(
         response_format,
         args: HashMap::from([
             ("thinking".into(), thinking.into()),
-            ("thinking_effort".into(), thinking_effort),
+            ("thinking_effort".into(), thinking_effort.into()),
         ]),
     };
     if (encoder_input.messages.iter())
@@ -154,20 +152,24 @@ pub(crate) fn render(
         ));
     }
     // SGLang renders every declared tool, whatever the tool_choice.
-    let prompt = KimiK3Formatter::new(false)
-        .render_prompt(&encoder_input)
-        .map_err(|error| {
-            let msg = error.to_string();
-            // Definite Python request validation errors fail with 400 rather
-            // than declining to fallback.
-            if msg.contains("does not support message role") || msg.contains("tool messages need") {
-                RenderError::Failed(msg)
-            } else {
-                RenderError::Declined(format!("Kimi K3 formatter: {msg}"))
-            }
-        })?;
+    let formatter = if is_k31 {
+        KimiK3Formatter::new_k31(false)
+    } else {
+        KimiK3Formatter::new(false)
+    };
+    let prompt = formatter.render_prompt(&encoder_input).map_err(|error| {
+        let msg = error.to_string();
+        // Definite Python request validation errors fail with 400 rather
+        // than declining to fallback.
+        if msg.contains("does not support message role") || msg.contains("tool messages need") {
+            RenderError::Failed(msg)
+        } else {
+            RenderError::Declined(format!("Kimi K3 formatter: {msg}"))
+        }
+    })?;
     let mut prepared = PreparedChat::new(prompt, prefix);
     prepared.chunking = crate::render::PromptChunking::KimiK3;
+    prepared.truncate_prompt_to = truncate_prompt_to;
     Ok(prepared)
 }
 
@@ -204,33 +206,61 @@ pub(crate) fn kimi_k3_chunks<'a>(
     chunks
 }
 
+/// K3's `_truncate` slices IDs with `ids[:max_length]` when truncation is truthy.
+fn truncation(kwargs: &HashMap<String, Value>) -> Result<Option<i64>, RenderError> {
+    if !kwargs.get("truncation").is_some_and(py_truthy) {
+        return Ok(None);
+    }
+    match kwargs.get("max_length") {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::Bool(length)) => Ok(Some(i64::from(*length))),
+        Some(Value::Number(length)) if length.is_i64() => Ok(length.as_i64()),
+        // A positive integer larger than i64 cannot truncate an in-memory prompt.
+        Some(Value::Number(length)) if length.is_u64() => Ok(Some(i64::MAX)),
+        Some(_) => Err("Kimi K3 max_length must be an integer when truncation is enabled".into()),
+    }
+}
+
 /// `KimiK3ChatEncodingAdapter.encode_messages`: explicit tokenizer levels
 /// take precedence over OpenAI tiers mapped from the effective request effort.
 fn resolve_effort(
+    is_k31: bool,
     kwargs: &HashMap<String, Value>,
     effort: Option<&Value>,
     thinking: bool,
-) -> Result<Value, RenderError> {
-    let supported = |effort: &Value| {
-        effort
-            .as_str()
-            .is_some_and(|effort| THINKING_EFFORTS.contains(&effort))
+) -> Result<&'static str, RenderError> {
+    let levels: &[&'static str] = if is_k31 {
+        &THINKING_EFFORTS_K31
+    } else {
+        &THINKING_EFFORTS
     };
-    let thinking_effort = match kwargs.get("thinking_effort") {
-        Some(thinking_effort) => thinking_effort.clone(),
-        None => effort
-            .filter(|effort| supported(effort))
-            .cloned()
-            .unwrap_or_else(|| "max".into()),
-    };
-    // `build_chat_segments` rejects other efforts; Dynamo cannot leave out a null one.
-    if thinking && !supported(&thinking_effort) {
-        if thinking_effort.is_null() {
-            return Err(RenderError::Declined("Kimi K3 null thinking_effort".into()));
-        }
-        return Err(format!("unsupported thinking_effort {thinking_effort}").into());
+    if let Some(explicit) = kwargs.get("thinking_effort") {
+        return match explicit {
+            // Dynamo always renders an effort message when thinking is on.
+            Value::Null if !thinking => Ok("max"),
+            Value::Null => Err(RenderError::Declined("Kimi K3 null thinking_effort".into())),
+            value => levels
+                .iter()
+                .copied()
+                .find(|level| value == *level)
+                .ok_or_else(|| {
+                    format!("invalid chat_template_kwargs.thinking_effort {value}").into()
+                }),
+        };
     }
-    Ok(thinking_effort)
+    if kwargs.get("thinking") == Some(&Value::Bool(false)) {
+        return Ok("max");
+    }
+    match effort {
+        None => Ok("max"),
+        Some(value) => match value.as_str() {
+            Some("minimal" | "low") => Ok("low"),
+            Some("medium") if is_k31 => Ok("medium"),
+            Some("medium" | "high") => Ok("high"),
+            Some("none" | "xhigh" | "ultra" | "max") => Ok("max"),
+            _ => Err(format!("unsupported Kimi K3 reasoning_effort {value}").into()),
+        },
+    }
 }
 
 /// `KimiK3ChatEncodingAdapter.validate_request` checks declarations before encoding.
@@ -316,18 +346,15 @@ fn prepare_message(mut message: Value, input: ChatInput) -> Result<Value, Render
         neutralize(reasoning);
     }
     for arguments in tool_arguments(&mut message) {
-        if let Some(object) = arguments
-            .as_str()
-            .and_then(|text| serde_json::from_str::<Value>(text).ok())
-            .filter(Value::is_object)
-        {
-            *arguments = object;
-        }
-        // SGLang's encoder and Dynamo parse other text differently.
-        if arguments.as_str().is_some_and(|text| !text.is_empty()) {
-            return Err(RenderError::Declined("non-object tool arguments".into()));
-        }
+        // Neutralize raw JSON text before parsing, matching Python's `as_sent` order.
         neutralize(arguments);
+        if let Some(text) = arguments.as_str().filter(|text| !text.is_empty()) {
+            // Python uses `history_tool_call_arguments = "as_sent"` (`serving_kimi_k3.py`),
+            // preserving raw JSON literal bytes for non-string values and keeping
+            // duplicate keys in `_parse_arguments_object`. Only flatten unique-key
+            // string-valued objects for Dynamo, preserving insertion order.
+            *arguments = Value::Object(parse_string_arguments_object(text)?);
+        }
     }
     if message["role"] == "developer" {
         message["role"] = "system".into();
@@ -345,6 +372,53 @@ fn prepare_message(mut message: Value, input: ChatInput) -> Result<Value, Render
         message["content"] = "".into();
     }
     Ok(message)
+}
+
+fn parse_string_arguments_object(text: &str) -> Result<Map<String, Value>, RenderError> {
+    use serde::Deserializer as _;
+
+    struct StringObjectVisitor<'a> {
+        duplicate_key: &'a mut bool,
+    }
+
+    impl<'de> serde::de::Visitor<'de> for StringObjectVisitor<'_> {
+        type Value = Map<String, Value>;
+
+        fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            formatter.write_str("a JSON object with string values and unique keys")
+        }
+
+        fn visit_map<A>(self, mut access: A) -> Result<Self::Value, A::Error>
+        where
+            A: serde::de::MapAccess<'de>,
+        {
+            let mut map = Map::new();
+            while let Some(key) = access.next_key::<String>()? {
+                if map.contains_key(&key) {
+                    *self.duplicate_key = true;
+                    return Err(serde::de::Error::custom("duplicate key"));
+                }
+                let value = access.next_value::<String>()?;
+                map.insert(key, Value::String(value));
+            }
+            Ok(map)
+        }
+    }
+
+    let mut duplicate_key = false;
+    let mut deserializer = serde_json::Deserializer::from_str(text);
+    let result = deserializer
+        .deserialize_map(StringObjectVisitor {
+            duplicate_key: &mut duplicate_key,
+        })
+        .and_then(|map| deserializer.end().map(|()| map));
+    result.map_err(|_| {
+        if duplicate_key {
+            RenderError::Declined("Kimi K3 duplicate tool argument keys".into())
+        } else {
+            RenderError::Declined("Kimi K3 raw tool arguments".into())
+        }
+    })
 }
 
 /// `neutralize_kimi_k3_image_placeholder_value`: text cannot spell the image placeholder.
@@ -515,10 +589,7 @@ mod chunk_tests {
 
 #[cfg(test)]
 mod tests {
-    use std::collections::HashMap;
-
-    use serde_json::json;
-
+    use super::*;
     use crate::render::{ChatFormatter, TemplateError};
 
     #[test]
@@ -644,41 +715,430 @@ mod tests {
     }
 
     #[test]
-    fn add_generation_prompt_kwarg_declines_instead_of_returning_400() {
-        let formatter = ChatFormatter::KimiK3;
+    fn add_generation_prompt_kwarg_is_ignored_while_duplicate_args_return_400() {
         let defaults = HashMap::new();
-        // Python `serving_kimi_k3.py` pops `add_generation_prompt` instead of raising 400;
-        // decline to fallback rather than returning a bogus client error.
-        let req = json!({
+        let base = json!({
+            "messages": [{"role": "user", "content": "Hi"}],
+        });
+        // Python `serving_kimi_k3.py` pops `add_generation_prompt` and ignores it.
+        let with_add_gen = json!({
             "messages": [{"role": "user", "content": "Hi"}],
             "chat_template_kwargs": {"add_generation_prompt": false},
         });
-        match formatter.prepare_chat(&req, &defaults) {
-            Err(TemplateError::NeedsRenderFallback { message }) => {
-                assert!(
-                    message.contains("Kimi K3 tokenizer arguments"),
-                    "unexpected decline message: {message}"
-                );
+        for formatter in [ChatFormatter::KimiK3, ChatFormatter::KimiK31] {
+            let expected = formatter
+                .prepare_chat(&base, &defaults)
+                .unwrap()
+                .into_text();
+            let actual = formatter
+                .prepare_chat(&with_add_gen, &defaults)
+                .unwrap()
+                .into_text();
+            assert_eq!(actual, expected);
+
+            // Duplicate template arguments (`conversation`, `messages`, `tools`) fail with 400.
+            for key in ["conversation", "messages", "tools"] {
+                let dup = json!({
+                    "messages": [{"role": "user", "content": "Hi"}],
+                    "chat_template_kwargs": {key: []},
+                });
+                match formatter.prepare_chat(&dup, &defaults) {
+                    Err(TemplateError::Renderer { message }) => {
+                        assert!(
+                            message
+                                .contains(&format!("duplicates Kimi K3 template argument {key}")),
+                            "unexpected error for {key}: {message}"
+                        );
+                    }
+                    other => panic!("expected Renderer 400 for {key}, got {other:?}"),
+                }
             }
-            other => {
-                panic!("expected NeedsRenderFallback for add_generation_prompt, got {other:?}")
+
+            // Unsupported tokenizer arguments (`padding`, `return_tensors`) decline to fallback.
+            for key in ["padding", "return_tensors"] {
+                let req = json!({
+                    "messages": [{"role": "user", "content": "Hi"}],
+                    "chat_template_kwargs": {key: true},
+                });
+                match formatter.prepare_chat(&req, &defaults) {
+                    Err(TemplateError::NeedsRenderFallback { message }) => {
+                        assert!(
+                            message.contains("Kimi K3 tokenizer arguments"),
+                            "unexpected decline message for {key}: {message}"
+                        );
+                    }
+                    other => panic!("expected NeedsRenderFallback for {key}, got {other:?}"),
+                }
+            }
+        }
+    }
+
+    fn tool_call_request(arguments: &str) -> Value {
+        json!({
+            "messages": [
+                {"role": "user", "content": "hi"},
+                {
+                    "role": "assistant",
+                    "content": null,
+                    "tool_calls": [{
+                        "id": "call_1",
+                        "type": "function",
+                        "function": {"name": "lookup", "arguments": arguments}
+                    }]
+                },
+                {"role": "tool", "tool_call_id": "call_1", "content": "ok"},
+                {"role": "user", "content": "next"}
+            ]
+        })
+    }
+
+    #[test]
+    fn tool_argument_visitor_accepts_colons_and_declines_non_strings_or_duplicates() {
+        let accepted = [
+            ("empty_object", "{}", vec![]),
+            (
+                "url_and_timestamp",
+                r#"{"url":"https://a.b:8443/x?t=12:34:56","ts":"12:34:56"}"#,
+                vec![("url", "https://a.b:8443/x?t=12:34:56"), ("ts", "12:34:56")],
+            ),
+            (
+                "escaped_quotes_and_colons",
+                r#"{"expr":"a\"b:c\\d:e","empty":""}"#,
+                vec![("expr", r#"a"b:c\d:e"#), ("empty", "")],
+            ),
+            (
+                "unicode_and_order_preserved",
+                r#"{"z:clé":"αβγ:🚀","a:1":"é:2"}"#,
+                vec![("z:clé", "αβγ:🚀"), ("a:1", "é:2")],
+            ),
+            ("empty_key", r#"{"":"v:1"}"#, vec![("", "v:1")]),
+            ("trailing_ws", r#"{"a":"1:2"}   "#, vec![("a", "1:2")]),
+        ];
+        for (name, raw, expected_entries) in accepted {
+            let map = parse_string_arguments_object(raw)
+                .unwrap_or_else(|e| panic!("{name}: unexpected decline/error: {e:?}"));
+            let actual: Vec<(&str, &str)> = map
+                .iter()
+                .map(|(k, v)| (k.as_str(), v.as_str().unwrap()))
+                .collect();
+            assert_eq!(actual, expected_entries, "{name}");
+
+            let prepared = render(
+                false,
+                &tool_call_request(raw),
+                &HashMap::new(),
+                ChatInput::Chat,
+            )
+            .unwrap_or_else(|e| panic!("{name}: render failed: {e:?}"));
+            let prompt = prepared.prompt.as_str();
+            for (k, v) in expected_entries {
+                assert!(
+                    prompt.contains(&format!(
+                        "<|open|>argument key=\"{k}\" type=\"string\"<|sep|>{v}<|close|>argument<|sep|>"
+                    )),
+                    "{name}: missing rendered argument {k}={v} in {prompt}"
+                );
             }
         }
 
-        // Duplicate template arguments (`conversation`, `messages`, `tools`) still fail with 400.
-        for key in ["conversation", "messages", "tools"] {
-            let dup = json!({
-                "messages": [{"role": "user", "content": "Hi"}],
-                "chat_template_kwargs": {key: []},
-            });
-            match formatter.prepare_chat(&dup, &defaults) {
-                Err(TemplateError::Renderer { message }) => {
-                    assert!(
-                        message.contains(&format!("duplicates Kimi K3 template argument {key}")),
-                        "unexpected error for {key}: {message}"
-                    );
-                }
-                other => panic!("expected Renderer 400 for {key}, got {other:?}"),
+        for (name, raw) in [
+            ("duplicate_keys", r#"{"a":"1","a":"2"}"#),
+            ("duplicate_colon_keys", r#"{"a:b":"1","a:b":"2"}"#),
+            ("duplicate_escaped_keys", r#"{"a":"1","\u0061":"2"}"#),
+        ] {
+            assert!(
+                matches!(
+                    parse_string_arguments_object(raw),
+                    Err(RenderError::Declined(ref msg)) if msg.contains("duplicate")
+                ),
+                "{name}"
+            );
+            assert!(
+                matches!(
+                    render(false, &tool_call_request(raw), &HashMap::new(), ChatInput::Chat),
+                    Err(RenderError::Declined(ref msg)) if msg.contains("duplicate")
+                ),
+                "{name} render"
+            );
+        }
+
+        let declined = [
+            ("nested_object", r#"{"a":{"b":"c"}}"#),
+            ("array", r#"{"a":["1","2"]}"#),
+            ("int", r#"{"a":42}"#),
+            ("float", r#"{"a":1.5}"#),
+            ("bool_true", r#"{"a":true}"#),
+            ("bool_false", r#"{"a":false}"#),
+            ("null_val", r#"{"a":null}"#),
+            (
+                "mixed_string_and_int",
+                r#"{"url":"https://a.b:8443","n":1}"#,
+            ),
+            ("json_array_root", r#"["a","b"]"#),
+            ("json_string_root", r#""hello""#),
+            ("json_number_root", "123"),
+            ("json_bool_root", "true"),
+            ("json_null_root", "null"),
+            ("malformed_not_json", "not json"),
+            ("malformed_unclosed", r#"{"a":"1""#),
+            ("malformed_trailing_comma", r#"{"a":"1",}"#),
+            ("malformed_trailing_garbage", r#"{"a":"1"} extra"#),
+            ("whitespace_only", "   \n\t "),
+        ];
+        for (name, raw) in declined {
+            assert!(
+                matches!(
+                    parse_string_arguments_object(raw),
+                    Err(RenderError::Declined(ref msg)) if msg.contains("raw tool arguments")
+                ),
+                "{name}"
+            );
+            assert!(
+                matches!(
+                    render(
+                        false,
+                        &tool_call_request(raw),
+                        &HashMap::new(),
+                        ChatInput::Chat
+                    ),
+                    Err(RenderError::Declined(ref msg)) if msg.contains("raw tool arguments")
+                ),
+                "{name} render"
+            );
+        }
+    }
+
+    #[test]
+    fn kimi_k31_supports_medium_effort() {
+        assert_eq!(
+            resolve_effort(false, &HashMap::new(), Some(&json!("medium")), true).unwrap(),
+            "high"
+        );
+        assert_eq!(
+            resolve_effort(true, &HashMap::new(), Some(&json!("medium")), true).unwrap(),
+            "medium"
+        );
+
+        let req = json!({
+            "messages": [{"role": "user", "content": "hi"}],
+            "reasoning_effort": "medium"
+        });
+        let k3 = render(false, &req, &HashMap::new(), ChatInput::Chat).unwrap();
+        assert!(k3.prompt.as_str().contains("thinking_effort=high"));
+        // K3.1 maps OpenAI "medium" to "medium" (declined cleanly until Dynamo supports it).
+        assert!(matches!(
+            render(true, &req, &HashMap::new(), ChatInput::Chat),
+            Err(RenderError::Declined(ref msg)) if msg.contains("medium")
+        ));
+
+        let explicit = json!({
+            "messages": [{"role": "user", "content": "hi"}],
+            "chat_template_kwargs": {"thinking_effort": "medium"}
+        });
+        assert!(matches!(
+            render(false, &explicit, &HashMap::new(), ChatInput::Chat),
+            Err(RenderError::Failed(ref msg))
+                if msg.contains("thinking_effort") && msg.contains("medium")
+        ));
+        assert!(matches!(
+            render(true, &explicit, &HashMap::new(), ChatInput::Chat),
+            Err(RenderError::Declined(ref msg)) if msg.contains("medium")
+        ));
+
+        let k31_low = json!({
+            "messages": [{"role": "user", "content": "hi"}],
+            "reasoning_effort": "low"
+        });
+        let prepared = render(true, &k31_low, &HashMap::new(), ChatInput::Chat).unwrap();
+        assert!(prepared.prompt.as_str().contains("thinking_effort=low"));
+
+        // Exercise ChatFormatter::KimiK31 across public formatter entry points.
+        let k31 = crate::render::ChatFormatter::KimiK31;
+        let typed_body = json!({"model": "m", "messages": [{"role": "user", "content": "hi"}]});
+        let typed_req: dynamo_protocols::types::CreateChatCompletionRequest =
+            serde_json::from_value(typed_body.clone()).unwrap();
+        assert!(
+            k31.render_prompt(&typed_req)
+                .unwrap()
+                .as_str()
+                .contains("hi")
+        );
+        let args = crate::render::TemplateArgs::try_new(&typed_body, &HashMap::new()).unwrap();
+        assert!(
+            k31.render_template(&typed_req, &args)
+                .unwrap()
+                .0
+                .as_str()
+                .contains("hi")
+        );
+        assert!(matches!(
+            k31.prepare_chat_format(&typed_body, &HashMap::new(), true, false, Default::default()),
+            Err(crate::render::TemplateError::Renderer { message })
+                if message.contains("add_generation_prompt is supported only with a Jinja")
+        ));
+        crate::render::ChatFormatter::validate_pretokenized_chat(
+            Some(&k31),
+            &typed_body,
+            Some("kimi_k31"),
+            &HashMap::new(),
+        )
+        .unwrap();
+    }
+
+    #[test]
+    fn neutralize_runs_before_parsing_string_tool_arguments() {
+        // 1. Placeholder in key is neutralized in the raw JSON string before parsing.
+        let key_ph = r#"{"<|kimi_image_placeholder|>":"v"}"#;
+        let prepared = render(
+            false,
+            &tool_call_request(key_ph),
+            &HashMap::new(),
+            ChatInput::Chat,
+        )
+        .unwrap();
+        assert!(
+            prepared
+                .prompt
+                .as_str()
+                .contains(r#"argument key="<| kimi_image_placeholder |>""#),
+            "{}",
+            prepared.prompt.as_str()
+        );
+
+        // 2. JSON-escaped placeholder (\u003c) is NOT matched by pre-parse neutralization.
+        let escaped_ph = r#"{"k":"\u003c|kimi_image_placeholder|>"}"#;
+        let prepared = render(
+            false,
+            &tool_call_request(escaped_ph),
+            &HashMap::new(),
+            ChatInput::Chat,
+        )
+        .unwrap();
+        assert!(
+            prepared
+                .prompt
+                .as_str()
+                .contains("<|sep|><|kimi_image_placeholder|><|close|>argument"),
+            "{}",
+            prepared.prompt.as_str()
+        );
+
+        // 3. Raw + already-spaced placeholder keys collide into duplicate keys after neutralization.
+        let colliding = r#"{"<|kimi_image_placeholder|>":"1","<| kimi_image_placeholder |>":"2"}"#;
+        assert!(matches!(
+            render(
+                false,
+                &tool_call_request(colliding),
+                &HashMap::new(),
+                ChatInput::Chat,
+            ),
+            Err(RenderError::Declined(ref msg)) if msg.contains("duplicate")
+        ));
+    }
+
+    #[test]
+    fn tool_argument_visitor_deterministic_property_matrix() {
+        let corpus_values = [
+            "https://a.b:8443/x?t=12:34:56",
+            "12:34:56",
+            "a\"b:c\\d:e",
+            "αβγ:🚀:é",
+            "",
+            ":::",
+        ];
+        let corpus_keys = ["url", "ts:1", "clé:2", "q\"k", "plain"];
+        let non_strings = [
+            "1.5",
+            "1e-6",
+            "-0.0",
+            "0",
+            "true",
+            "false",
+            "null",
+            "[1,2]",
+            r#"{"nested":"v"}"#,
+        ];
+
+        // Deterministic PRNG over multi-key string objects, order preservation,
+        // duplicate-key rejection, non-string rejection, and arbitrary truncations.
+        let mut state: u64 = 0x5EED_6C00_4B33;
+        let mut next_u64 = || {
+            state = state.wrapping_mul(6364136223846793005).wrapping_add(1);
+            state
+        };
+
+        for case_idx in 0..48 {
+            let count = (next_u64() as usize % corpus_keys.len()) + 1;
+            let mut entries: Vec<(String, String)> = Vec::with_capacity(count);
+            for i in 0..count {
+                let k = format!(
+                    "{}:{case_idx}:{i}",
+                    corpus_keys[(next_u64() as usize) % corpus_keys.len()]
+                );
+                let v = corpus_values[(next_u64() as usize) % corpus_values.len()].to_owned();
+                entries.push((k, v));
+            }
+            let json_fields: Vec<String> = entries
+                .iter()
+                .map(|(k, v)| {
+                    format!(
+                        "{}:{}",
+                        serde_json::to_string(k).unwrap(),
+                        serde_json::to_string(v).unwrap()
+                    )
+                })
+                .collect();
+            let valid_json = format!("{{{}}}", json_fields.join(","));
+
+            let map = parse_string_arguments_object(&valid_json)
+                .unwrap_or_else(|e| panic!("case {case_idx} failed on {valid_json}: {e:?}"));
+            let actual: Vec<(String, String)> = map
+                .into_iter()
+                .map(|(k, v)| (k, v.as_str().unwrap().to_owned()))
+                .collect();
+            assert_eq!(actual, entries, "case {case_idx} order/value mismatch");
+
+            // Injecting a duplicate key at any slot must decline as duplicate.
+            let dup_idx = (next_u64() as usize) % entries.len();
+            let dup_field = format!(
+                "{}:{}",
+                serde_json::to_string(&entries[dup_idx].0).unwrap(),
+                serde_json::to_string("dup:value").unwrap()
+            );
+            let dup_json = format!("{{{},{dup_field}}}", json_fields.join(","));
+            assert!(
+                matches!(
+                    parse_string_arguments_object(&dup_json),
+                    Err(RenderError::Declined(ref msg)) if msg.contains("duplicate")
+                ),
+                "case {case_idx} dup_json={dup_json}"
+            );
+
+            // Injecting any non-string literal must decline without panicking.
+            let non_str = non_strings[(next_u64() as usize) % non_strings.len()];
+            let non_str_json = format!(
+                "{{{},{}:{non_str}}}",
+                json_fields.join(","),
+                serde_json::to_string("extra").unwrap()
+            );
+            assert!(
+                matches!(
+                    parse_string_arguments_object(&non_str_json),
+                    Err(RenderError::Declined(ref msg)) if msg.contains("raw tool arguments")
+                ),
+                "case {case_idx} non_str_json={non_str_json}"
+            );
+
+            // Every proper prefix of a valid JSON object must decline cleanly, zero panics.
+            for (byte_idx, _) in valid_json.char_indices().skip(1) {
+                let prefix = &valid_json[..byte_idx];
+                assert!(
+                    matches!(
+                        parse_string_arguments_object(prefix),
+                        Err(RenderError::Declined(ref msg)) if msg.contains("raw tool arguments")
+                    ),
+                    "prefix {prefix:?} must decline"
+                );
             }
         }
     }
