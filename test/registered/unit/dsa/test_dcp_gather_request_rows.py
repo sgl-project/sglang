@@ -8,6 +8,7 @@ import torch
 
 from sglang.srt.layers.attention.dsa import dsa_dcp_sharded_hip as sharded
 from sglang.srt.layers.dcp.layout import get_dcp_lens
+from sglang.srt.runtime_context import get_parallel
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase
 
@@ -82,6 +83,41 @@ class TestDCPGatherRequestRows(CustomTestCase):
         # DCP8 KV rows (656 bytes, page 64); requests shorter than the group leave
         # some ranks with no rows at all
         self._check([1, 3, 7, 8, 9, 16, 37], size=8, width=656, page_size=64)
+
+    def test_dcp_gather_kv_cache_preserves_trailing_shape(self):
+        from sglang.srt.layers.attention.dsa import dsa_backend_hip
+
+        lens = torch.tensor([3])
+        for shape, width, dtype in (
+            ((4, 1, 400), 400, torch.uint8),
+            ((4, 1, 656), 656, torch.float8_e4m3fn),
+            ((4, 656), 656, torch.float8_e4m3fn),
+        ):
+            rows = torch.randint(0, 256, (3, width), dtype=torch.uint8)
+            shares = _shares(rows, lens, 2)
+            plans = [
+                sharded.request_rows_plan(lens, 2, r, torch.device("cpu"))
+                for r in range(2)
+            ]
+            sends = [s[p[0]] for s, p in zip(shares, plans)]
+            pool = torch.zeros(shape, dtype=torch.uint8)
+            pool[: shares[0].shape[0]] = shares[0].view(-1, *shape[1:])
+            backend = SimpleNamespace(kv_cache_dim=width, physical_page_size=4)
+            fb = SimpleNamespace(seq_lens_cpu=lens)
+            meta = SimpleNamespace(dcp_local_kv_rows=torch.arange(shares[0].shape[0]))
+            with get_parallel().override(
+                dcp_size=2, dcp_rank=0, dcp_group=_Group(sends, 0)
+            ):
+                got = dsa_backend_hip.dcp_gather_kv_cache(
+                    backend, pool.view(dtype), fb, meta
+                )
+            self.assertEqual(got.dtype, dtype)
+            self.assertEqual(got.shape, (4, *shape[1:]))
+            got_bytes = got.view(torch.uint8)
+            torch.testing.assert_close(
+                got_bytes[:3].view(3, width), rows, rtol=0, atol=0
+            )
+            self.assertTrue(torch.all(got_bytes[3] == 0))
 
 
 if __name__ == "__main__":

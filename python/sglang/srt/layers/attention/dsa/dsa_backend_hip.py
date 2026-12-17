@@ -1,4 +1,4 @@
-"""Kimi-K3.1 ROCm DSA partials over this rank's fp8_ds_mla shard."""
+"""Kimi-K3.1 ROCm DSA partials over this rank's latent KV shard."""
 
 from __future__ import annotations
 
@@ -9,6 +9,10 @@ import torch
 from sglang.kernels.ops.attention.dsa.sparse_mla_decode_gfx950 import (
     sparse_mla_decode_gfx950,
     supports_sparse_mla_decode_gfx950,
+)
+from sglang.kernels.ops.attention.dsa.sparse_mla_decode_mxfp4_gfx950 import (
+    sparse_mla_decode_mxfp4_gfx950,
+    supports_sparse_mla_decode_mxfp4_gfx950,
 )
 from sglang.srt.utils import is_gfx95_supported
 
@@ -61,20 +65,29 @@ def forward_triton_dcp_partial(
         topk_length = torch.nn.functional.pad(topk_length, (0, pad))
     # Each rank holds about 1/N of the global top-k; bound rows by their share.
     expected_topk = -(-page_table_1.shape[-1] // backend.attn_dcp_size)
-    # gfx950: the MXFP8 opus port instead of Triton split-K for fp8_ds_mla decode
-    if _is_gfx95 and supports_sparse_mla_decode_gfx950(
-        q_nope, kv_cache, layer.v_head_dim
-    ):
-        o, lse = sparse_mla_decode_gfx950(
-            q_nope=q_nope,
-            q_rope=q_rope,
-            kv=kv_cache,
-            indices=page_table_1.unsqueeze(1),
-            sm_scale=layer.scaling,
-            topk_length=topk_length,
-            expected_topk=expected_topk,
-        )
-        return o.squeeze(0), lse
+    # gfx950: native HIP decode kernels for mxfp4 and fp8_ds_mla before Triton split-K
+    if _is_gfx95:
+        if backend.dsa_kv_cache_store_mxfp4 and supports_sparse_mla_decode_mxfp4_gfx950(
+            q_nope, q_rope, kv_cache, layer.v_head_dim
+        ):
+            decode_fn = sparse_mla_decode_mxfp4_gfx950
+        elif not backend.dsa_kv_cache_store_mxfp4 and supports_sparse_mla_decode_gfx950(
+            q_nope, kv_cache, layer.v_head_dim
+        ):
+            decode_fn = sparse_mla_decode_gfx950
+        else:
+            decode_fn = None
+        if decode_fn is not None:
+            o, lse = decode_fn(
+                q_nope=q_nope,
+                q_rope=q_rope,
+                kv=kv_cache,
+                indices=page_table_1.unsqueeze(1),
+                sm_scale=layer.scaling,
+                topk_length=topk_length,
+                expected_topk=expected_topk,
+            )
+            return o.squeeze(0), lse
 
     from sglang.kernels.ops.attention.dsa.triton_sparse_mla_decode import (
         triton_sparse_mla_decode_splitk,
@@ -94,6 +107,7 @@ def forward_triton_dcp_partial(
         lengths=topk_length,
         expected_topk=expected_topk,
         natural_lse=True,
+        kv_format="mxfp4" if backend.dsa_kv_cache_store_mxfp4 else "auto",
     )
     return o.squeeze(0), lse
 
@@ -118,4 +132,4 @@ def dcp_gather_kv_cache(
         row_ids=metadata.dcp_local_kv_rows,
         page_size=backend.physical_page_size,
     )
-    return gathered.view(kv_cache.dtype)
+    return gathered.view(kv_cache.dtype).view(-1, *kv_cache.shape[1:])

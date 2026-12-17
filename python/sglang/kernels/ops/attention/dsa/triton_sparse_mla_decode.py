@@ -33,6 +33,7 @@ from sglang.kernels.ops.attention.dsa.triton_sparse_mla import (
     _sparse_mla_fused_kernel,
     _sparse_mla_reduce_kernel,
     _sparse_mla_split_k_kernel,
+    triton_sparse_mla_fwd,
 )
 from sglang.srt.utils import is_gfx95_supported
 
@@ -147,6 +148,35 @@ def triton_sparse_mla_decode_splitk(
     d_tail = q_rope.shape[-1]
     kv_dim = kv.shape[-1]
     topk = indices.shape[-1]
+    if (
+        kv_mxfp4
+        and mxfp4_hw_unpack
+        and 1 <= bs <= 64
+        and H == 12
+        and topk == 2048
+        and lengths is None
+        and expected_topk is None
+        and kv_splits is None
+        and not return_lse
+        and indices.shape == (bs, 1, topk)
+        and indices.device == q_nope.device
+        and indices.dtype == torch.int32
+    ):
+        from sglang.kernels.ops.attention.dsa.sparse_mla_prefill_mxfp4_gfx950 import (
+            supports_sparse_mla_prefill_mxfp4_gfx950,
+        )
+
+        if supports_sparse_mla_prefill_mxfp4_gfx950(q_nope, q_rope, kv, d_v):
+            return triton_sparse_mla_fwd(
+                q_nope=q_nope,
+                q_rope=q_rope,
+                kv=kv,
+                indices=indices,
+                sm_scale=sm_scale,
+                d_v=d_v,
+                return_lse=False,
+                kv_format="mxfp4",
+            )
     if lengths is not None:
         assert lengths.numel() >= bs and lengths.dtype == torch.int32, (
             f"lengths must be [>= bs={bs}] int32, got {tuple(lengths.shape)} "

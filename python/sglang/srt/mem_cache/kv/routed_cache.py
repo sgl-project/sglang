@@ -252,6 +252,10 @@ class RoutedKVCache(KVCache):
         return bool(getattr(self._owner_view, "dsa_kv_cache_store_fp8", False))
 
     @property
+    def dsa_kv_cache_store_mxfp4(self) -> bool:
+        return bool(getattr(self._owner_view, "dsa_kv_cache_store_mxfp4", False))
+
+    @property
     def kv_scale_ue8m0(self) -> bool:
         return bool(getattr(self._owner_view, "kv_scale_ue8m0", False))
 
