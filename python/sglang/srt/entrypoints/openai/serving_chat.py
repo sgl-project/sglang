@@ -665,6 +665,7 @@ class OpenAIServingChat(OpenAIServingBase):
                     model_type=self.reasoning_parser,
                     stream_reasoning=True,
                     tokenizer=self.tokenizer_manager.tokenizer,
+                    prefer_reasoning_text=get_serving().prefer_reasoning_text,
                 )
                 self._reasoning_detector = rp.detector
             except ValueError as e:
@@ -3723,6 +3724,7 @@ class OpenAIServingChat(OpenAIServingBase):
                         request=request,
                         tokenizer=self.tokenizer_manager.tokenizer,
                         tool_call_parser_active=self._tool_call_parsing_active(request),
+                        prefer_reasoning_text=get_serving().prefer_reasoning_text,
                     )
                     reasoning_text, text = parser.parse_non_stream(text)
                     answer_started = self._answer_started(parser)
@@ -4157,6 +4159,7 @@ class OpenAIServingChat(OpenAIServingBase):
                 request,
                 tokenizer=self.tokenizer_manager.tokenizer,
                 tool_call_parser_active=self._tool_call_parsing_active(request),
+                prefer_reasoning_text=get_serving().prefer_reasoning_text,
             )
         reasoning_parser = reasoning_parser_dict[index]
         reasoning_text, normal_text = reasoning_parser.parse_stream_chunk(delta)

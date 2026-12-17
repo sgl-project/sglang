@@ -32,6 +32,7 @@ class AnswerFrame:
     """
 
     framed_key_types: Tuple[str, ...] = ()
+    thinking_openers: Tuple[str, ...] = ()
     # The frame constrains only the answer, so the model learns the requested
     # format from the chat template, which must read ``response_format``. The
     # serving layer passes it to the template, and leaves a request unframed when
@@ -92,6 +93,7 @@ def _structural_tag(elements: list) -> dict:
 
 class InklingAnswerFrame(AnswerFrame):
     framed_key_types = ("json", "regex", "ebnf")
+    thinking_openers = (MESSAGE_MODEL + CONTENT_THINKING,)
 
     def framing_token_ids(self) -> List[int]:
         # Inkling's control tokens decode to their literal spellings, so text

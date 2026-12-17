@@ -227,6 +227,29 @@ class TestLocalKvHintSources(CustomTestCase):
             "block_size": block_size,
         }
 
+    def test_controller_preserves_reasoning_preference_fallback(self):
+        preference = {
+            "requested": True,
+            "effective": False,
+            "reason": "empty_reasoning_end_token_ids",
+            "parser": "response_template",
+        }
+        controller = DataParallelController.__new__(DataParallelController)
+        controller._scheduler_init_info_lock = threading.Lock()
+        controller._scheduler_init_infos = [
+            {"reasoning_text_preference": preference},
+            {"reasoning_text_preference": preference},
+        ]
+        controller.max_total_num_tokens = 64
+        controller.max_req_len = 38
+        controller.max_req_input_len = 32
+        controller.startup_time = {}
+
+        init_info = controller.get_init_info()
+
+        self.assertFalse(init_info["prefer_reasoning_text"])
+        self.assertEqual(init_info["reasoning_text_preference"], preference)
+
     def test_controller_collects_all_scheduler_sources(self):
         from sglang.srt.managers import data_parallel_controller as module
 

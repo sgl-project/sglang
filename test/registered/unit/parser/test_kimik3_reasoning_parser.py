@@ -11,8 +11,9 @@ from sglang.srt.function_call.kimik3_format import (
     TOOLS_CLOSE,
     TOOLS_OPEN,
 )
-from sglang.srt.parser.reasoning_parser import KimiK3Detector
+from sglang.srt.parser.reasoning_parser import KimiK3Detector, ReasoningParser
 from sglang.test.ci.ci_register import register_cpu_ci
+from sglang.test.test_utils import CustomTestCase
 
 register_cpu_ci(est_time=7, suite="base-a-test-cpu")
 
@@ -29,6 +30,21 @@ def _stream(detector: KimiK3Detector, chunks: list[str]) -> tuple[str, str]:
 
 def _chunks(text: str, size: int) -> list[str]:
     return [text[index : index + size] for index in range(0, len(text), size)]
+
+
+class TestKimiK3ReasoningExit(CustomTestCase):
+    def test_hard_budget_end_drops_interrupted_tool_opener(self):
+        partial_tool = TOOLS_OPEN.removesuffix("<|sep|>")
+        text = f"{partial_tool}{THINK_CLOSE}{RESPONSE_OPEN}42{RESPONSE_CLOSE}"
+        for enabled in (False, True):
+            expected = ("" if enabled else partial_tool, "42")
+            with self.subTest(enabled=enabled):
+                parser = ReasoningParser("kimi_k3", prefer_reasoning_text=enabled)
+                self.assertEqual(parser.parse_non_stream(text), expected)
+            for size in (1, 7, len(text)):
+                with self.subTest(enabled=enabled, size=size):
+                    detector = KimiK3Detector(prefer_reasoning_text=enabled)
+                    self.assertEqual(_stream(detector, _chunks(text, size)), expected)
 
 
 @pytest.mark.parametrize(
