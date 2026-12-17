@@ -351,9 +351,14 @@ class PrefillBudget:
             return (
                 total_tokens + state_slots * self.state_slot_cost < self.remaining_total
             )
+        # ``<=``: the price already over-counts (the last token is never
+        # stored, plus the reserve token and the overhead page in
+        # ``paged_input``), so an exact fit is admissible. A strict ``<``
+        # refuses the largest request the door clip keeps on an idle pool,
+        # on every pass, forever.
         return (
             decode_projection.paged_input + decode_projection.peak_tokens()
-            < self.remaining_current
+            <= self.remaining_current
         )
 
     def can_allocate_prefill(

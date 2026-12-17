@@ -849,16 +849,25 @@ class TestDecodeProjection(unittest.TestCase):
             )
         )
 
+    def test_exact_fit_is_admitted(self):
+        # The largest request the door clip keeps prices at exactly the
+        # pool capacity (paged prompt + overhead page + tokens left +
+        # reserve); refusing equality leaves it queued forever on an
+        # idle server. One row less still refuses.
+        request = DecodingRequest(99, 0)
+        self.assertTrue(self._fits(100, request))
+        self.assertFalse(self._fits(99, request))
+
     def test_shared_prefix_is_counted_once_and_freed_at_its_last_user(self):
         node = ("prefix", 100)
         # The prefix stays held until the later of its users finishes.
         first, last = DecodingRequest(1, 5, (node,)), DecodingRequest(50, 5, (node,))
-        self.assertTrue(self._fits(47, first, last))
-        self.assertFalse(self._fits(46, first, last))
+        self.assertTrue(self._fits(46, first, last))
+        self.assertFalse(self._fits(45, first, last))
         # It comes back once, not once per user.
         users = DecodingRequest(1, 5, (node,)), DecodingRequest(2, 5, (node,))
-        self.assertTrue(self._fits(192, *users, DecodingRequest(300, 5)))
-        self.assertFalse(self._fits(191, *users, DecodingRequest(300, 5)))
+        self.assertTrue(self._fits(191, *users, DecodingRequest(300, 5)))
+        self.assertFalse(self._fits(190, *users, DecodingRequest(300, 5)))
 
     def test_the_at_once_bound_admits_only_what_the_projection_admits(self):
         rng = random.Random(1)
