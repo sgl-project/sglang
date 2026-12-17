@@ -106,6 +106,7 @@ def encode_register(info: KVArgsRegisterInfo) -> List[bytes]:
         b"1" if info.dst_draft_rows_dcp_collapsed else b"0",
         b"" if info.num_draft_entries is None else _ascii(info.num_draft_entries),
         b"1" if info.dst_needs_full_draft_kv else b"0",
+        b"1" if info.refresh_rkeys else b"0",
     ]
 
 
@@ -153,6 +154,7 @@ def parse_register(msg: List[bytes]) -> KVArgsRegisterInfo:
         dst_draft_rows_dcp_collapsed=len(msg) > 21 and msg[21] == b"1",
         num_draft_entries=_int_or(msg, 22, None),
         dst_needs_full_draft_kv=len(msg) <= 23 or msg[23] != b"0",
+        refresh_rkeys=len(msg) > 24 and msg[24] == b"1",
         staging=staging,
     )
 

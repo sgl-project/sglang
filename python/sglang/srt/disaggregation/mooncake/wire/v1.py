@@ -28,10 +28,18 @@ from sglang.srt.disaggregation.mooncake.wire.legacy import AuxData
 
 TRANSPORT_VER = 1
 
+
+class WireRegisterV2(WireRegister):
+    refresh_rkeys: bool = False
+
+
 BODIES = {
     **common_v1.shared_bodies(TRANSPORT_VER),
     (MsgType.AUX_DATA, TRANSPORT_VER): WireAuxData,
 }
+# Only REGISTER changes in tv2. Keep every tv1 decoder and its pinned bytes.
+BODIES.update({(kind, 2): body for (kind, _), body in BODIES.items()})
+BODIES[(MsgType.REGISTER, 2)] = WireRegisterV2
 
 
 class MooncakeExport(
@@ -67,7 +75,9 @@ def decode_export(buf: bytes) -> MooncakeExport:
 # ======== REGISTER ========
 
 
-def encode_register(info: KVArgsRegisterInfo) -> Tuple[WireRegister, List[bytes]]:
+def encode_register(
+    info: KVArgsRegisterInfo, *, transport_ver: int = 1
+) -> Tuple[WireRegister, List[bytes]]:
     """The decode rank's own registration: the body and its export blob."""
     has_staging = info.staging_total_size > 0
     bases = [*info.dst_kv_ptrs, *info.dst_aux_ptrs]
@@ -76,7 +86,8 @@ def encode_register(info: KVArgsRegisterInfo) -> Tuple[WireRegister, List[bytes]
     if has_staging:
         bases.append(info.staging_base_ptr)
     export = MooncakeExport(session_id=info.mooncake_session_id, bases=bases)
-    register = WireRegister(
+    register_type = WireRegisterV2 if transport_ver == 2 else WireRegister
+    register = register_type(
         host=info.endpoint,
         port=info.dst_port,
         export=0,
@@ -103,6 +114,7 @@ def encode_register(info: KVArgsRegisterInfo) -> Tuple[WireRegister, List[bytes]
         staging_slot_layer_ids=(
             list(info.staging.slot_layer_ids) if info.staging is not None else []
         ),
+        **({"refresh_rkeys": info.refresh_rkeys} if transport_ver == 2 else {}),
     )
     return register, [encode_export(export)]
 
@@ -145,6 +157,7 @@ def parse_register(inbound: Inbound) -> KVArgsRegisterInfo:
         dst_draft_rows_dcp_collapsed=register.draft_rows_dcp_collapsed,
         num_draft_entries=register.num_draft_entries,
         dst_needs_full_draft_kv=register.needs_full_draft_kv,
+        refresh_rkeys=isinstance(register, WireRegisterV2) and register.refresh_rkeys,
         staging=staging,
     )
 
