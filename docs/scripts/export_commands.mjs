@@ -133,8 +133,28 @@ const exportConfig = async ({ name, url }) => {
       if (!byRecipe.has(key)) byRecipe.set(key, recipe);
     }
   }
-  console.log(`${name}: ${byRecipe.size} commands, ${skipped} not-offered, local-path, undetected-hardware, multi-node, PD, docker-only or placeholder cells skipped`);
-  return [...byRecipe.values()];
+  const exported = [...byRecipe.values()];
+  const models = new Set(exported.map((r) => r.model));
+  let defaults = null;
+  if (models.size > 1) {
+    const initSel = engine.validateSelection(config.cells, config.cells[0].match);
+    const pageDefault = engine.resolveModelName(initSel);
+    defaults = { default: models.has(pageDefault) ? pageDefault : exported[0].model };
+    for (const recipe of exported) {
+      const machine = `${recipe.gpus}x ${recipe.hw}`;
+      if (machine in defaults) continue;
+      const hwModel = engine.resolveModelName(
+        engine.validateSelection(config.cells, { ...initSel, hw: recipe.hw }),
+      );
+      const preferred = exported.find(
+        (r) => r.hw === recipe.hw && r.gpus === recipe.gpus && r.model === hwModel,
+      );
+      const pick = (preferred ?? recipe).model;
+      if (pick !== defaults.default) defaults[machine] = pick;
+    }
+  }
+  console.log(`${name}: ${exported.length} commands, ${skipped} not-offered, local-path, undetected-hardware, multi-node, PD, docker-only or placeholder cells skipped`);
+  return { recipes: exported, defaults };
 };
 
 // "Qwen/Qwen3-8B" -> "Qwen--Qwen3-8B.json"; Hugging Face names never contain "--".
@@ -144,8 +164,11 @@ const fileName = (model) => {
 };
 
 const byModel = {};
+const defaultsByPage = {};
 for (const exported of exportedConfigs) {
-  for (const { model, ...entry } of await exportConfig(exported)) (byModel[model] ||= []).push(entry);
+  const { recipes, defaults } = await exportConfig(exported);
+  for (const { model, ...entry } of recipes) (byModel[model] ||= []).push(entry);
+  if (defaults) defaultsByPage[exported.url] = defaults;
 }
 // The CLI Guide picks by hardware, GPU count and mode, so a second match would never run.
 for (const [model, entries] of Object.entries(byModel)) {
@@ -159,6 +182,9 @@ const files = Object.fromEntries(
     `[\n${entries.map((e) => `  ${JSON.stringify(e)}`).join(",\n")}\n]\n`,
   ]),
 );
+files["_defaults.json"] = `{\n${Object.entries(defaultsByPage)
+  .map(([page, picks]) => `  ${JSON.stringify(page)}: ${JSON.stringify(picks)}`)
+  .join(",\n")}\n}\n`;
 mkdirSync(outputDir, { recursive: true });
 const changed = [];
 for (const name of readdirSync(outputDir)) {

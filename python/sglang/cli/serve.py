@@ -5,7 +5,11 @@ import logging
 import os
 import shlex
 
-from sglang.cli.interactive import recipes_for_this_machine, run_guide
+from sglang.cli.interactive import (
+    recipes_for_this_machine,
+    resolve_model,
+    run_guide,
+)
 from sglang.cli.main import COOKBOOK_EPILOG
 from sglang.cli.serve_backends import (
     SERVE_BACKEND_API_VERSION,
@@ -199,6 +203,8 @@ def serve(args, extra_argv):
 
     dry_run = "--dry-run" in extra_argv
     extra_argv = [arg for arg in extra_argv if arg != "--dry-run"]
+    if len(extra_argv) == 1 and not extra_argv[0].startswith("-"):
+        extra_argv = [resolve_model(extra_argv[0])]
     backend_name, dispatch_argv = _extract_model_type_override(extra_argv)
     dispatch_argv, positional_model_path = _normalize_positional_model_path(
         dispatch_argv

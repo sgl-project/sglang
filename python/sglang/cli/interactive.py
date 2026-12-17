@@ -12,6 +12,7 @@ from importlib import resources
 from pathlib import Path
 from typing import NoReturn
 
+from sglang.cli import catalog
 from sglang.cli.main import COOKBOOK_URL
 from sglang.srt.utils.device import get_device_count, get_device_name, is_hip
 
@@ -28,6 +29,14 @@ NO_RECIPE_MESSAGE = (
 NO_MATCH_MESSAGE = (
     "The Cookbook has no command for {model} on {machine} (it has {available}); "
     "launching it with the default flags. To pick fewer GPUs, set {devices_env}."
+)
+NO_MODEL_MESSAGE = (
+    'The Cookbook has no model named {name}.{hint} "sglang list" shows the ones '
+    "it has; to launch another, pass its Hugging Face path (org/name)."
+)
+NO_QUANT_MESSAGE = (
+    "The Cookbook has no {quant} checkpoint matching {name} "
+    "(quantizations: {available})."
 )
 EDIT_PROMPT = (
     'Change a flag ("--port 8000"), remove one ("!--port"), '
@@ -81,6 +90,56 @@ def recipes_for_this_machine(model: str) -> list[dict]:
             )
         )
     return matching
+
+
+def resolve_model(name: str) -> str:
+    if "/" in name or os.path.exists(name):
+        return name
+    models = catalog.load_models()
+    named, quant = catalog.find(name=name, models=models)
+    if not named:
+        close = catalog.suggest(name=name, models=models)
+        hint = f" Did you mean {', '.join(close)}?" if close else ""
+        _log(NO_MODEL_MESSAGE.format(name=name, hint=hint))
+        raise SystemExit(1)
+    hits = [m for m in named if quant is None or quant in m.quants]
+    if not hits:
+        available = ", ".join(sorted({q for m in named for q in m.quants}))
+        _log(
+            NO_QUANT_MESSAGE.format(
+                quant=quant, name=name, available=available or "none listed"
+            )
+        )
+        raise SystemExit(1)
+
+    device_name, gpus = _detect_gpus()
+    hardware = _hardware_ids(device_name)
+    model, *others = catalog.pick(name=name, models=hits, hardware=hardware, gpus=gpus)
+    also = f" Also matching: {', '.join(m.path for m in others)}." if others else ""
+    _log(f"Model: {model.label}.{also}")
+    if quant is None and model.quant is not None:
+        has_recipe = any(
+            r["hw"] in hardware and r["gpus"] == gpus for r in model.recipes
+        )
+        machine = f" for {gpus}x {device_name}" if gpus and has_recipe else ""
+        other_quants = sorted(
+            {m.quant for m in others if m.quant and m.quant != model.quant}
+        )
+        if other_quants:
+            hint = (
+                f" (also available: {', '.join(other_quants)}; "
+                f'run "sglang list {name}" to view all options, '
+                f'or pass "{name}:<quant>" to specify)'
+            )
+        elif others:
+            hint = f' (run "sglang list {name}" to view all options)'
+        else:
+            hint = ""
+        _log(
+            f"Auto-selected Cookbook default quantization: "
+            f"{model.quant}{machine}{hint}."
+        )
+    return model.path
 
 
 def run_guide(model: str, recipes: list[dict], dry_run: bool) -> None:

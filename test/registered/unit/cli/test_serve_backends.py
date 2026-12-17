@@ -5,12 +5,13 @@ import io
 import json
 import shlex
 import sys
+import tempfile
 import unittest
 from importlib import resources
 from pathlib import Path
 from unittest.mock import MagicMock, patch
 
-from sglang.cli import interactive
+from sglang.cli import catalog, interactive
 from sglang.cli.interactive import (
     EDITOR_HEADER,
     command_argv,
@@ -19,6 +20,7 @@ from sglang.cli.interactive import (
     recipes_for_this_machine,
     run_guide,
 )
+from sglang.cli.main import main
 from sglang.cli.serve import serve
 from sglang.cli.serve_backends import (
     SERVE_BACKEND_API_VERSION,
@@ -294,6 +296,7 @@ GUIDE_CASES = {
     "bare model": ([QWEN], (QWEN, False)),
     "--dry-run after the model": ([QWEN, "--dry-run"], (QWEN, True)),
     "--dry-run before the model": (["--dry-run", QWEN], (QWEN, True)),
+    "short name": (["qwen3.8-flash-next:fp8"], ("Qwen/Qwen3.8-Flash-Next-FP8", False)),
 }
 
 
@@ -374,7 +377,7 @@ def _exported():
     return {
         path.name.removesuffix(".json").replace("--", "/"): json.loads(path.read_text())
         for path in (resources.files("sglang.cli") / "_commands").iterdir()
-        if path.name.endswith(".json")
+        if path.name.endswith(".json") and not path.name.startswith("_")
     }
 
 
@@ -684,6 +687,180 @@ class TestCliGuide(CustomTestCase):
             execvpe.assert_not_called()
             self.assertEqual(exit.code, 130)
             self.assertIn("Cancelled", stderr)
+
+
+def _checkpoint(path, quant, machines, page="Qwen/Qwen3.8-27B", defaults=None):
+    return catalog.Model(
+        path=path,
+        page=f"https://docs.sglang.io/cookbook/autoregressive/{page}",
+        quant=quant,
+        recipes=[{"hw": hw, "gpus": gpus} for hw, gpus in machines],
+        defaults=defaults,
+    )
+
+
+NEMOTRON = "nvidia/NVIDIA-Nemotron-3.5-Lightning-30B-A3B-BF16"
+DEEPSEEK = "deepseek-ai/DeepSeek-V4.1-Flash"
+HY4_FP8, HY4_FLASH_FP8 = "tencent/Hy4-FP8", "tencent/Hy4-flash-FP8"
+QWEN38_27B_DEFAULTS = {
+    "default": "Qwen/Qwen3.8-27B-FP8",
+    "1x rtx5090": "nvidia/Qwen3.8-27B-NVFP4",
+}
+CATALOG = [
+    _checkpoint(DEEPSEEK, "fp4", [("b200", 8)], "DeepSeek/DeepSeek-V4_1"),
+    _checkpoint(HY4_FP8, "fp8", [("h200", 8)], "Tencent/Hy4"),
+    _checkpoint(HY4_FLASH_FP8, "fp8", [("h200", 8)], "Tencent/Hy4-flash"),
+    _checkpoint(NEMOTRON, "bf16", [("h200", 1)], "NVIDIA/Nemotron3.5-Lightning"),
+    _checkpoint(
+        "Qwen/Qwen3.8-2.4T-A95B-FP8-MXFP4", "mxfp4", [("mi355x", 8)], "Qwen/Qwen3.8"
+    ),
+    _checkpoint(
+        "Qwen/Qwen3.8-27B", "bf16", [("h200", 1)], defaults=QWEN38_27B_DEFAULTS
+    ),
+    _checkpoint(
+        "Qwen/Qwen3.8-27B-FP8", "fp8", [("h200", 1)], defaults=QWEN38_27B_DEFAULTS
+    ),
+    _checkpoint(
+        "RadixArk/Qwen3.8-27B-NVFP4",
+        "nvfp4",
+        [("rtx5090", 1)],
+        defaults=QWEN38_27B_DEFAULTS,
+    ),
+    _checkpoint(
+        "nvidia/Qwen3.8-27B-NVFP4",
+        "nvfp4",
+        [("rtx5090", 1)],
+        defaults=QWEN38_27B_DEFAULTS,
+    ),
+]
+QWEN38 = [m.path for m in CATALOG if "Qwen3.8" in m.path]
+QWEN38_27B = [m.path for m in CATALOG if "Qwen3.8-27B" in m.path]
+
+
+class TestShortNames(CustomTestCase):
+    def _resolve(self, name, *, device=None, gpus=0):
+        stderr = io.StringIO()
+        with (
+            patch.object(catalog, "load_models", return_value=CATALOG),
+            patch.object(interactive, "_detect_gpus", return_value=(device, gpus)),
+            contextlib.redirect_stderr(stderr),
+        ):
+            try:
+                return interactive.resolve_model(name), stderr.getvalue()
+            except SystemExit as e:
+                return e.code, stderr.getvalue()
+
+    def test_names_match_whole_words_in_order(self):
+        cases = {
+            "qwen3.8": (QWEN38, None),
+            "Qwen3.8-27B": (QWEN38_27B, None),
+            "qwen3.8:fp8": (QWEN38, "fp8"),
+            "qwen3.8-27b:nvfp4": (QWEN38_27B, "nvfp4"),
+            "Qwen3.8-27B-NVFP4": (QWEN38_27B[2:], "nvfp4"),
+            "nemotron3.5": ([NEMOTRON], None),
+            "deepseek-v4.1": ([DEEPSEEK], None),
+            "hy4:fp8": ([HY4_FP8, HY4_FLASH_FP8], "fp8"),
+            "Hy4-FP8": ([HY4_FP8], "fp8"),
+            "qwen3": ([], None),
+            "deepseek-v4": ([], None),
+        }
+        for name, (expected, quant) in cases.items():
+            with self.subTest(name):
+                named, asked = catalog.find(name=name, models=CATALOG)
+                self.assertEqual(([m.path for m in named], asked), (expected, quant))
+
+    def test_missing_quantization_is_refused(self):
+        result, stderr = self._resolve("qwen3.8-27b:int4", device=H200, gpus=1)
+        self.assertEqual(result, 1)
+        self.assertIn("no int4 checkpoint matching qwen3.8-27b:int4", stderr)
+        self.assertIn("(quantizations: bf16, fp8, nvfp4)", stderr)
+
+    def test_several_matches_pick_cookbook_default_and_honor_explicit_filter(self):
+        cases = (
+            ("qwen3.8", H200, 1, "Qwen/Qwen3.8-27B-FP8", ["Qwen/Qwen3.8-27B"]),
+            ("qwen3.8:bf16", H200, 1, "Qwen/Qwen3.8-27B", []),
+            ("qwen3.8:fp8", H200, 1, "Qwen/Qwen3.8-27B-FP8", []),
+            ("hy4", H200, 8, HY4_FP8, [HY4_FLASH_FP8]),
+            (
+                "Qwen3.8-27B-NVFP4",
+                "NVIDIA GeForce RTX 5090",
+                1,
+                "nvidia/Qwen3.8-27B-NVFP4",
+                ["RadixArk/Qwen3.8-27B-NVFP4"],
+            ),
+            ("qwen3.8:fp8", None, 0, QWEN38[0], ["Qwen/Qwen3.8-27B-FP8"]),
+            (
+                "qwen3.8-27b",
+                None,
+                0,
+                "Qwen/Qwen3.8-27B-FP8",
+                ["Qwen/Qwen3.8-27B", "RadixArk/Qwen3.8-27B-NVFP4"],
+            ),
+        )
+        for name, device, gpus, picked, others in cases:
+            with self.subTest(name=name, device=device, gpus=gpus):
+                result, stderr = self._resolve(name, device=device, gpus=gpus)
+                self.assertEqual(result, picked)
+                self.assertIn(f"Model: {picked} (", stderr)
+                if others:
+                    for path in others:
+                        self.assertIn(path, stderr.split("Also matching:")[1])
+                else:
+                    self.assertNotIn("Also matching:", stderr)
+        _, stderr = self._resolve("qwen3.8", device=H200, gpus=1)
+        self.assertIn(
+            "Auto-selected Cookbook default quantization: fp8 for 1x NVIDIA H200 "
+            '(also available: bf16; run "sglang list qwen3.8" to view all options, '
+            'or pass "qwen3.8:<quant>" to specify).',
+            stderr,
+        )
+        _, stderr = self._resolve("qwen3.8:bf16", device=H200, gpus=1)
+        self.assertNotIn("Auto-selected Cookbook default quantization", stderr)
+
+    def test_real_catalog_follows_per_hardware_cookbook_defaults(self):
+        cases = (
+            ("qwen3.8", H200, 1, "Qwen/Qwen3.8-27B-FP8"),
+            ("qwen3.8:bf16", H200, 1, "Qwen/Qwen3.8-27B"),
+            ("qwen3.8", H200, 4, "Qwen/Qwen3.8-Flash-Next"),
+            ("qwen3.8:fp8", H200, 4, "Qwen/Qwen3.8-Flash-Next-FP8"),
+            ("beam-1.0", "NVIDIA B300", 4, "reflection/Beam-1.0-501B-A23B-NVFP4"),
+            ("beam-1.0", H200, 8, "reflection/Beam-1.0-501B-A23B-FP8"),
+            ("paddleocr-vl", H200, 1, "PaddlePaddle/PaddleOCR-VL-1.6"),
+        )
+        for name, device, gpus, expected in cases:
+            with (
+                self.subTest(name=name, device=device, gpus=gpus),
+                patch.object(interactive, "_detect_gpus", return_value=(device, gpus)),
+                contextlib.redirect_stderr(io.StringIO()),
+            ):
+                self.assertEqual(interactive.resolve_model(name), expected)
+
+    def test_unknown_name_stops_unless_it_is_a_local_directory(self):
+        result, stderr = self._resolve("qwen3")
+        self.assertEqual(result, 1)
+        self.assertIn("Did you mean qwen3.8", stderr)
+        self.assertIn("pass its Hugging Face path (org/name)", stderr)
+        with tempfile.TemporaryDirectory() as tmp, contextlib.chdir(tmp):
+            Path("qwen3").mkdir()
+            self.assertEqual(self._resolve("qwen3"), ("qwen3", ""))
+
+    def test_every_series_and_quantization_can_be_asked_for(self):
+        models = catalog.load_models()
+        self.assertLessEqual({m.quant for m in models} - {None}, catalog.QUANTS)
+        for model in models:
+            with self.subTest(model.path):
+                named, _ = catalog.find(name=model.series, models=models)
+                self.assertIn(model, named)
+
+    def test_list_filters_by_keyword(self):
+        stdout = io.StringIO()
+        with (
+            patch.object(sys, "argv", ["sglang", "list", "qwen3.8-27b"]),
+            contextlib.redirect_stdout(stdout),
+        ):
+            main()
+        self.assertIn("Qwen/Qwen3.8-27B-FP8", stdout.getvalue())
+        self.assertNotIn("Flash-Next", stdout.getvalue())
 
 
 class TestFlagEdits(unittest.TestCase):
