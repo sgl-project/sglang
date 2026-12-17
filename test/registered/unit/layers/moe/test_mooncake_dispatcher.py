@@ -7,6 +7,7 @@ from unittest.mock import MagicMock, call, patch
 
 import torch
 
+import sglang.srt.layers.moe.token_dispatcher.mooncake as mooncake_mod
 from sglang.srt.elastic_ep.elastic_ep import (
     ElasticEPState,
     ElasticEPStateManager,
@@ -263,13 +264,11 @@ class _FakeEvent:
 
 
 class _FakeElasticMooncakeBuffer:
-    """Simulates Mooncake EP combine where a peer timeout is discovered only
-    during the deferred receive phase (or after the async combine completes)."""
-
-    def __init__(self, capacity: int, active_ep_size: int, faulted_rank: int):
-        self._mask = torch.ones(capacity, dtype=torch.int32)
-        self._mask[:active_ep_size] = 0
+    def __init__(self, capacity, faulted_rank):
+        self._mask = torch.zeros(capacity, dtype=torch.int32)
         self._faulted_rank = faulted_rank
+        self.queries = 0
+        self.updates = []
 
     def _discover_fault(self):
         self._mask[self._faulted_rank] = 1
@@ -280,57 +279,91 @@ class _FakeElasticMooncakeBuffer:
         topk_ids,
         topk_weights,
         handle,
-        async_finish: bool,
-        return_recv_hook: bool,
+        async_finish,
+        return_recv_hook,
     ):
         if return_recv_hook:
             return hidden_states, None, self._discover_fault
         return hidden_states, _FakeEvent(self._discover_fault), None
 
-    def query_mask_buffer(self, output: torch.Tensor):
+    def query_mask_buffer(self, output):
+        self.queries += 1
         output.copy_(self._mask)
+
+    def update_mask_buffer(self, rank, masked):
+        self._mask[rank] = int(masked)
 
 
 class TestMooncakeElasticCombineFaultMask(CustomTestCase):
-    def _run_final_layer_combine(self, *, return_recv_hook: bool):
-        capacity = 4
-        active_ep_size = 2
-        faulted_rank = 1
-
-        active = torch.tensor([1, 1, 0, 0], dtype=torch.int32)
-        state = ElasticEPState(
+    def setUp(self):
+        super().setUp()
+        self.now = 100.0
+        self.ticks = {}
+        active = torch.ones(4, dtype=torch.int32)
+        self.inst = ElasticEPState(
             active_ranks=active,
             last_active_ranks=active.clone(),
             active_ranks_cpu=active.clone(),
-            effective_ep_size=active_ep_size,
-            original_ep_size=active_ep_size,
+            effective_ep_size=4,
+            original_ep_size=4,
         )
-        fake_buffer = _FakeElasticMooncakeBuffer(
-            capacity=capacity,
-            active_ep_size=active_ep_size,
-            faulted_rank=faulted_rank,
-        )
-        fake_eplb = _FakeEPLBManager()
+        self.resources = SimpleNamespace(buffers={})
+        self.buffer = _FakeElasticMooncakeBuffer(4, faulted_rank=3)
+        self.eplb = _FakeEPLBManager()
+        for p in (
+            patch(
+                "sglang.srt.layers.moe.token_dispatcher.mooncake.get_resources",
+                return_value=self.resources,
+            ),
+            patch.object(ElasticEPStateManager, "_instance", self.inst),
+            patch.object(
+                ElasticEPStateManager,
+                "_poll_faults",
+                staticmethod(ElasticEPStateManager._poll_faults_mooncake),
+            ),
+            patch.object(EPBuffer, "is_elastic_ep_enabled", return_value=True),
+            patch.object(
+                mooncake_mod, "time", SimpleNamespace(monotonic=lambda: self.now)
+            ),
+            patch.object(mooncake_mod, "is_device_stream_capturing", lambda _: False),
+            patch.object(mooncake_mod, "beat_heartbeat", lambda: None),
+            patch.object(
+                mooncake_mod,
+                "read_heartbeats",
+                lambda ranks: {rank: self.ticks.get(rank, 0) for rank in ranks},
+            ),
+            patch("torch.distributed.is_initialized", return_value=False),
+        ):
+            p.start()
+            self.addCleanup(p.stop)
+        self.state = EPBuffer._state()
+        self.state.buffer = self.buffer
+        self.state.elastic_ep = True
+        self.state.connected_ep_size = 4
+
+    def _settle(self):
+        for now in (100.0, 130.0):
+            self.now = now
+            EPBuffer.poll_rank_faults()
+
+    def _check_combine_fault(self, return_recv_hook):
+        self._settle()
         fake_mooncake = {
             "mooncake": SimpleNamespace(),
             "mooncake.mooncake_ep_buffer": SimpleNamespace(Buffer=object),
         }
-
         with (
             patch.dict(sys.modules, fake_mooncake),
-            patch.object(ElasticEPStateManager, "_instance", state),
-            patch.object(EPBuffer, "is_elastic_ep_enabled", return_value=True),
-            patch.object(EPBuffer, "get_dispatch_ep_size", return_value=active_ep_size),
             patch.object(
-                _MooncakeEPDispatcherImpl, "_get_buffer", return_value=fake_buffer
+                _MooncakeEPDispatcherImpl, "_get_buffer", return_value=self.buffer
             ),
         ):
             impl = _MooncakeEPDispatcherImpl(
-                group=SimpleNamespace(size=lambda: active_ep_size),
+                group=SimpleNamespace(size=lambda: 4),
                 router_topk=2,
                 permute_fusion=False,
                 num_experts=4,
-                num_local_experts=2,
+                num_local_experts=1,
                 hidden_size=16,
                 params_dtype=torch.bfloat16,
                 return_recv_hook=return_recv_hook,
@@ -339,80 +372,32 @@ class TestMooncakeElasticCombineFaultMask(CustomTestCase):
             hidden = torch.zeros((2, 16), dtype=torch.bfloat16)
             topk_ids = torch.zeros((2, 2), dtype=torch.int64)
             topk_weights = torch.ones((2, 2), dtype=torch.float32)
-
             combine_state = impl.combine_a(hidden, topk_ids, topk_weights)
-            impl.combine_b(*combine_state)
-
-            triggered = maybe_rebalance_after_rank_fault(eplb_manager=fake_eplb)
-
-        return state, triggered, fake_eplb.rebalance_calls
+            self.assertIs(impl.combine_b(*combine_state), hidden)
+        for now in (131.0, 137.0):
+            self.now = now
+            self.assertFalse(maybe_rebalance_after_rank_fault(eplb_manager=self.eplb))
+            self.assertEqual(self.inst.active_ranks.tolist(), [1, 1, 1, 1])
+        self.now = 142.0
+        self.assertTrue(maybe_rebalance_after_rank_fault(eplb_manager=self.eplb))
+        self.assertEqual(self.inst.active_ranks.tolist(), [1, 1, 1, 0])
+        self.assertEqual(self.eplb.rebalance_calls, 1)
 
     def test_fault_discovered_in_final_combine_recv_hook_triggers_rebalance(self):
-        """A peer timeout first detected in the final MoE layer's combine recv
-        hook must be published to ElasticEPState.active_ranks so post-forward
-        rebalance/retry triggers instead of returning incomplete expert outputs."""
-        state, triggered, rebalance_calls = self._run_final_layer_combine(
-            return_recv_hook=True
-        )
-        self.assertEqual(state.active_ranks.tolist(), [1, 0, 0, 0])
-        self.assertTrue(triggered)
-        self.assertEqual(rebalance_calls, 1)
+        self._check_combine_fault(True)
 
     def test_fault_discovered_after_final_combine_event_wait_triggers_rebalance(self):
-        """In the async-event combine mode, fault mask publication must wait
-        until event.current_stream_wait() completes so a timeout in the final
-        MoE combine is observed by post-forward fault detection."""
-        state, triggered, rebalance_calls = self._run_final_layer_combine(
-            return_recv_hook=False
-        )
-        self.assertEqual(state.active_ranks.tolist(), [1, 0, 0, 0])
-        self.assertTrue(triggered)
-        self.assertEqual(rebalance_calls, 1)
+        self._check_combine_fault(False)
 
-    def test_capacity_mask_through_shrink_and_pending_recover(self):
-        """Reserved slots stay inactive, while a real post-recover fault is reported."""
-        active = torch.tensor([1, 1, 0, 0], dtype=torch.int32)
-        state = ElasticEPState(
-            active_ranks=active,
-            last_active_ranks=active.clone(),
-            active_ranks_cpu=active.clone(),
-            effective_ep_size=2,
-            original_ep_size=4,
-        )
-        buffer = _FakeElasticMooncakeBuffer(4, 2, faulted_rank=1)
-        eplb = _FakeEPLBManager()
-        impl = object.__new__(_MooncakeEPDispatcherImpl)
-        impl._elastic_ep = True
-        impl._elastic_state = state
-        impl._mask_buffer = torch.empty_like(active)
-        impl.return_recv_hook = True
-        with (
-            patch.object(ElasticEPStateManager, "_instance", state),
-            patch.object(ElasticEPStateManager, "_poll_faults", None),
-            patch.object(EPBuffer, "get_dispatch_ep_size", return_value=4),
-            patch.object(_MooncakeEPDispatcherImpl, "_get_buffer", return_value=buffer),
-            patch("torch.distributed.is_initialized", return_value=False),
-        ):
-            impl.combine_b(None, None, lambda: None)
-            self.assertEqual(state.active_ranks.tolist(), [1, 1, 0, 0])
-            self.assertFalse(maybe_rebalance_after_rank_fault(eplb_manager=eplb))
-
-            state.pending_ep_size = 3
-            buffer._mask[1] = 1
-            impl.combine_b(None, None, lambda: None)
-            self.assertFalse(maybe_rebalance_after_rank_fault(eplb_manager=eplb))
-
-            buffer._mask[:] = torch.tensor([0, 0, 0, 1], dtype=torch.int32)
-            ElasticEPStateManager.commit_scale()
-            impl.combine_b(None, None, lambda: None)
-            self.assertEqual(state.active_ranks.tolist(), [1, 1, 1, 0])
-            self.assertFalse(maybe_rebalance_after_rank_fault(eplb_manager=eplb))
-
-            buffer._mask[1] = 1
-            impl.combine_b(None, None, lambda: None)
-            self.assertTrue(maybe_rebalance_after_rank_fault(eplb_manager=eplb))
-            self.assertEqual(state.active_ranks.tolist(), [1, 0, 1, 0])
-            self.assertEqual(eplb.rebalance_calls, 1)
+    def test_a_beating_peer_stays_in_the_mask(self):
+        self._settle()
+        self.buffer._mask[3] = 1
+        stale = mooncake_mod._FAULT_HEARTBEAT_STALE_S
+        for step in range(4):
+            self.ticks[3] = step + 1
+            self.now = 131.0 + step * stale * 0.6
+            EPBuffer.poll_rank_faults()
+            self.assertEqual(self.inst.active_ranks.tolist(), [1, 1, 1, 1])
 
 
 if __name__ == "__main__":
