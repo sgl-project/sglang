@@ -1,5 +1,6 @@
 import importlib.util
 import sys
+from concurrent.futures import Future
 from types import ModuleType, SimpleNamespace
 from unittest import mock
 
@@ -9,6 +10,8 @@ import torch
 from sglang.srt.managers.req import ReqKvInfo
 from sglang.srt.mem_cache.base_prefix_cache import (
     IncLockRefResult,
+    InitLoadBackParams,
+    MatchPrefixParams,
     InsertResult,
     MatchResult,
 )
@@ -142,6 +145,97 @@ def test_mamba_publication_snapshots_component_cursors(cache_class, swa_enabled)
     assert req.lock.receipt.node_id == 42
     assert flow.prefix_published
     assert flow.mamba_value is None
+
+
+@pytest.mark.parametrize(
+    "outcome", ["no_slots", "retrieve_error", "success", "cancel", "cancel_inflight"]
+)
+def test_deferred_pp_load_admission(cache_class, outcome):
+    cache = cache_class.__new__(cache_class)
+    cache._defer_pp_load = True
+    cache._mamba_component = None
+    cache._forward_stream = None
+    cache._pending_stores = []
+    cache.prefetch_loaded_tokens_by_reqid = {}
+    cache.prefetch_loaded_storage_start_by_reqid = {}
+    cache.token_to_kv_pool_allocator = mock.Mock()
+    cache.inc_lock_ref = lambda node: IncLockRefResult(node_id=node)
+    cache.dec_lock_ref = mock.Mock()
+    cache._request_session_finish = mock.Mock()
+    slots = torch.arange(4, 12)
+    cache._allocate_external_slots = mock.Mock(return_value=slots)
+    prefix, vote = Future(), Future()
+    connector = cache.lmcache_connector = mock.Mock(chunk_size=8)
+    connector.poll_lookup.return_value = 8
+    connector.defer_pp_min.side_effect = [prefix, vote]
+    connector.ready_prefix_count.return_value = 0
+    load = SimpleNamespace(device_indices=slots, local_hit_tokens=0, result=None)
+    connector.submit_load.return_value = load
+    req = SimpleNamespace(rid="r", storage_hit_length=8, host_hit_length=8)
+    req.cache_request_handle = mock.Mock(rid=req.rid)
+    flow = SimpleNamespace(
+        lookup=SimpleNamespace(request_id=req.rid, lock_start=0),
+        key=RadixKey(list(range(8))),
+        total_hit=None,
+        local_hit_tokens=None,
+        load=None,
+        load_req=None,
+        pp_vote=None,
+        load_completed=False,
+        cancelled=False,
+        prefix_published=False,
+        retire_requested=False,
+        released_skip_tokens=0,
+        loaded_skip_tokens=0,
+        allocated_request_mamba_for_load=False,
+    )
+    cache._external_flows = {req.rid: flow}
+    params = InitLoadBackParams(best_match_node=1, host_hit_length=8, req=req)
+    with mock.patch.object(
+        UnifiedRadixCache, "match_prefix", return_value=MatchResult(0, 1, 1, 1)
+    ):
+        assert not cache.check_prefetch_progress(req.cache_request_handle)
+        assert not cache.check_prefetch_progress(req.cache_request_handle)
+        prefix.set_result(0)
+        assert cache.check_prefetch_progress(req.cache_request_handle)
+        assert cache.init_load_back(params) is None
+        assert cache.init_load_back(params) is None
+        cache._allocate_external_slots.assert_called_once_with(8)
+        assert not cache.check_prefetch_progress(req.cache_request_handle)
+        cache.check_hicache_events()
+        connector.submit_load.assert_not_called()
+        if outcome == "cancel":
+            cache._abandon_attempt(req.cache_request_handle)
+        vote.set_result(int(outcome != "no_slots"))
+        cache.check_hicache_events()
+        if outcome in ("no_slots", "cancel"):
+            connector.submit_load.assert_not_called()
+            connector.free_lookup_locks.assert_called_once_with("r", start=0, end=8)
+        else:
+            connector.submit_load.assert_called_once()
+            assert not cache.check_prefetch_progress(req.cache_request_handle)
+            match = MatchPrefixParams(key=flow.key, req=req)
+            assert cache.match_prefix(match).device_prefix_len == 0
+            cache.token_to_kv_pool_allocator.free.assert_not_called()
+            if outcome == "cancel_inflight":
+                cache._abandon_attempt(req.cache_request_handle)
+                cache.token_to_kv_pool_allocator.free.assert_not_called()
+            load.result = outcome in ("success", "cancel_inflight")
+            connector.ready_prefix_count.side_effect = len
+            connector.complete_load.return_value = load.result
+            cache.check_hicache_events()
+            if outcome == "success":
+                assert cache.check_prefetch_progress(req.cache_request_handle)
+                assert cache.match_prefix(match).device_prefix_len == 8
+                cache.token_to_kv_pool_allocator.free.assert_not_called()
+                return
+    assert req.rid not in cache._external_flows
+    cache.dec_lock_ref.assert_called_once()
+    cache.token_to_kv_pool_allocator.free.assert_called_once()
+    assert torch.equal(cache.token_to_kv_pool_allocator.free.call_args.args[0], slots)
+    if not outcome.startswith("cancel"):
+        assert req.storage_hit_length == req.host_hit_length == 0
+        assert cache.check_prefetch_progress(req.cache_request_handle)
 
 
 if __name__ == "__main__":

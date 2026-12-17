@@ -83,6 +83,10 @@ class LMCacheUnifiedRadixCache(UnifiedRadixCache):
             mamba_component=self._mamba_component,
             sliding_window_size=self.sliding_window_size,
         )
+        enable_pp = getattr(self.lmcache_connector, "enable_pp_progress", None)
+        self._defer_pp_load = params.pp_size > 1 and enable_pp is not None
+        if self._defer_pp_load:
+            enable_pp(self.pp_sync_window)
         self._external_flows: dict[str, LMCacheExternalFlow] = {}
         self._forward_stream = forward_stream
         self._pending_stores: list[LMCachePendingStore] = []
@@ -113,6 +117,14 @@ class LMCacheUnifiedRadixCache(UnifiedRadixCache):
         requested_key_len = len(params.key)
         req = params.req
         flow = self._external_flows.get(req.rid) if req is not None else None
+        if (
+            flow is not None
+            and self._defer_pp_load
+            and flow.load_req is not None
+            and not flow.load_completed
+        ):
+            # A retry must not observe private slots until every stage is ready.
+            return super().match_prefix(params)
         if (
             flow is not None
             and flow.total_hit is not None
@@ -241,15 +253,30 @@ class LMCacheUnifiedRadixCache(UnifiedRadixCache):
             total_hit = self.lmcache_connector.poll_lookup(flow.lookup)
             if total_hit is None:
                 return False
-            latest = super().match_prefix(MatchPrefixParams(key=flow.key))
-            local_hit = torch.tensor(
-                [latest.device_prefix_len], dtype=torch.int64, device="cpu"
-            )
-            self.lmcache_connector.parallel_all_reduce(
-                local_hit, torch.distributed.ReduceOp.MIN
-            )
             total_hit = min(total_hit, len(flow.key))
-            local_hit_tokens = int(local_hit.item())
+            if self._defer_pp_load:
+                if not total_hit:
+                    self._external_flows.pop(req_id)
+                    return True
+                if flow.pp_vote is None:
+                    latest = super().match_prefix(MatchPrefixParams(key=flow.key))
+                    flow.pp_vote = self.lmcache_connector.defer_pp_min(
+                        latest.device_prefix_len
+                    )
+                    return False
+                if not flow.pp_vote.done():
+                    return False
+                local_hit_tokens = flow.pp_vote.result()
+                flow.pp_vote = None
+            else:
+                latest = super().match_prefix(MatchPrefixParams(key=flow.key))
+                local_hit = torch.tensor(
+                    [latest.device_prefix_len], dtype=torch.int64, device="cpu"
+                )
+                self.lmcache_connector.parallel_all_reduce(
+                    local_hit, torch.distributed.ReduceOp.MIN
+                )
+                local_hit_tokens = int(local_hit.item())
             release_end = min(
                 total_hit,
                 local_hit_tokens
@@ -271,7 +298,11 @@ class LMCacheUnifiedRadixCache(UnifiedRadixCache):
             self.prefetch_loaded_tokens_by_reqid[handle] = total_hit - local_hit_tokens
             self.prefetch_loaded_storage_start_by_reqid[handle] = local_hit_tokens
 
-        return True
+        return not (
+            self._defer_pp_load
+            and flow.load_req is not None
+            and not flow.load_completed
+        )
 
     def on_release(self, req: Req, *, checkpointed: bool) -> None:
         super().on_release(req, checkpointed=checkpointed)
@@ -307,7 +338,7 @@ class LMCacheUnifiedRadixCache(UnifiedRadixCache):
                 self._finish_failed_load(flow)
                 if not cancelled:
                     logger.warning(
-                        "LMCache retrieve failed after admission for request %s",
+                        "LMCache retrieve failed for request %s",
                         flow.lookup.request_id,
                     )
             elif flow.retire_requested:
@@ -332,6 +363,43 @@ class LMCacheUnifiedRadixCache(UnifiedRadixCache):
                 else:
                     self._pending_store_counts.pop(rid)
                 self._finish_session_if_store_idle(rid)
+
+        if self._defer_pp_load:
+            for flow in list(self._external_flows.values()):
+                if (
+                    flow.load_req is not None
+                    and flow.pp_vote is not None
+                    and flow.pp_vote.done()
+                ):
+                    self._resolve_pp_allocation(flow)
+
+    def _resolve_pp_allocation(self, flow: LMCacheExternalFlow) -> None:
+        """Submit on all ranks or release every reservation before fallback."""
+        assert flow.pp_vote is not None and flow.load_req is not None
+        ok = flow.pp_vote.result()
+        flow.pp_vote = None
+        if not ok:
+            self._clear_load_hit(flow.load_req)
+            self._retire_loaded_flow(flow.lookup.request_id)
+            return
+        indices = flow.pending_indices
+        assert indices is not None
+        flow.pending_indices = None
+        try:
+            self._submit_external_load(flow, indices)
+        except Exception:
+            # Keep a matching queue entry even on a local submission failure.
+            logger.exception("LMCache PP retrieve submission failed")
+            flow.load = self.lmcache_connector.failed_pp_load(flow.lookup, indices)
+
+    def _release_pending_allocation(self, flow: LMCacheExternalFlow) -> None:
+        if flow.pending_indices is not None:
+            self.token_to_kv_pool_allocator.free(flow.pending_indices)
+            flow.pending_indices = None
+        if flow.free_mamba_after_load and flow.mamba_value is not None:
+            self.token_to_kv_pool_allocator.state_slots.free(flow.mamba_value)
+            flow.mamba_value = None
+        self._release_flow_anchor(flow)
 
     def has_pending_cache_operations(self) -> bool:
         return bool(self._external_flows or self._pending_stores)
@@ -367,7 +435,17 @@ class LMCacheUnifiedRadixCache(UnifiedRadixCache):
             flow.retire_requested = True
         self._request_session_finish(rid)
 
-    def init_load_back(self, params: InitLoadBackParams) -> tuple[int, NodeId]:
+    def _clear_load_hit(self, req: Req) -> None:
+        req.storage_hit_length = 0
+        req.host_hit_length = 0
+        req.matched_window_host_hit_lengths = {}
+        req.mamba_host_hit_length = 0
+        self.prefetch_loaded_tokens_by_reqid.pop(req.cache_request_handle, None)
+        self.prefetch_loaded_storage_start_by_reqid.pop(req.cache_request_handle, None)
+
+    def init_load_back(
+        self, params: InitLoadBackParams
+    ) -> Optional[tuple[int, NodeId]]:
         req = params.req
         if req is None:
             return 0, params.best_match_node
@@ -375,16 +453,13 @@ class LMCacheUnifiedRadixCache(UnifiedRadixCache):
         if flow is None or flow.total_hit is None or flow.load is not None:
             return 0, params.best_match_node
 
+        if self._defer_pp_load and flow.pp_vote is not None:
+            return None
         loaded_len = self._start_external_load(flow, req)
+        if self._defer_pp_load and flow.pp_vote is not None:
+            return None
         if loaded_len is None:
-            req.storage_hit_length = 0
-            req.host_hit_length = 0
-            req.matched_window_host_hit_lengths = {}
-            req.mamba_host_hit_length = 0
-            self.prefetch_loaded_tokens_by_reqid.pop(req.cache_request_handle, None)
-            self.prefetch_loaded_storage_start_by_reqid.pop(
-                req.cache_request_handle, None
-            )
+            self._clear_load_hit(req)
             # Retire the unloaded flow to release its lookup locks.
             self._retire_loaded_flow(req.rid)
             return 0, params.best_match_node
@@ -405,6 +480,12 @@ class LMCacheUnifiedRadixCache(UnifiedRadixCache):
         connector = self.lmcache_connector
         if connector is not None:
             for flow in list(self._external_flows.values()):
+                if (
+                    self._defer_pp_load
+                    and flow.load is None
+                    and flow.load_req is not None
+                ):
+                    self._release_pending_allocation(flow)
                 if flow.load is not None:
                     try:
                         flow.load.future.result(timeout=connector.operation_timeout)
@@ -587,7 +668,10 @@ class LMCacheUnifiedRadixCache(UnifiedRadixCache):
             # Keep the immutable checkpoint separate from mutable request state.
             mamba_value = self._allocate_external_mamba_slot()
             allocated_mamba_for_load = mamba_value is not None
-            if req.kv.mamba_pool_idx is None:
+            if self._defer_pp_load:
+                # Admission retries bind the mutable request slot, not this pass.
+                request_mamba_value = mamba_value
+            elif req.kv.mamba_pool_idx is None:
                 request_mamba_value = self._allocate_external_mamba_slot()
                 allocated_request_mamba_for_load = request_mamba_value is not None
             else:
@@ -605,6 +689,17 @@ class LMCacheUnifiedRadixCache(UnifiedRadixCache):
             dtype=torch.int32,
             device="cpu",
         )
+        if self._defer_pp_load:
+            flow.load_req = req
+            flow.pending_indices = device_indices
+            flow.mamba_value = mamba_value
+            flow.free_mamba_after_load = allocated_mamba_for_load
+            flow.pp_vote = self.lmcache_connector.defer_pp_min(
+                int(
+                    bool(allocation_ok.item()) and latest.device_prefix_len >= local_hit
+                )
+            )
+            return None
         self.lmcache_connector.parallel_all_reduce(
             allocation_ok, torch.distributed.ReduceOp.MIN
         )
@@ -636,20 +731,7 @@ class LMCacheUnifiedRadixCache(UnifiedRadixCache):
             req.kv.mamba_needs_clear = False
 
         try:
-            load_start = local_hit // self.lmcache_connector.chunk_size
-            load_start *= self.lmcache_connector.chunk_size
-            # Submit asynchronously while admission can still fall back to prefill.
-            flow.load = self.lmcache_connector.submit_load(
-                flow.lookup,
-                self.lmcache_connector.device_indices_by_group(
-                    device_indices,
-                    mamba_value=mamba_value,
-                    mamba_transfer_tokens=total_hit - load_start,
-                ),
-                local_hit_tokens=local_hit,
-                owned_device_indices=device_indices,
-                producer_stream=self._forward_stream,
-            )
+            self._submit_external_load(flow, device_indices)
             if not self.lmcache_connector.prepare_load_on_stream(
                 flow.load, self._forward_stream
             ):
@@ -679,6 +761,27 @@ class LMCacheUnifiedRadixCache(UnifiedRadixCache):
             return None
         return len(device_indices) - flow.loaded_skip_tokens
 
+    def _submit_external_load(
+        self, flow: LMCacheExternalFlow, device_indices: torch.Tensor
+    ) -> None:
+        local_hit = flow.local_hit_tokens
+        total_hit = flow.total_hit
+        assert local_hit is not None and total_hit is not None
+        load_start = local_hit // self.lmcache_connector.chunk_size
+        load_start *= self.lmcache_connector.chunk_size
+        # Submit asynchronously while admission can still fall back to prefill.
+        flow.load = self.lmcache_connector.submit_load(
+            flow.lookup,
+            self.lmcache_connector.device_indices_by_group(
+                device_indices,
+                mamba_value=flow.mamba_value,
+                mamba_transfer_tokens=total_hit - load_start,
+            ),
+            local_hit_tokens=local_hit,
+            owned_device_indices=device_indices,
+            producer_stream=self._forward_stream,
+        )
+
     def _release_flow_anchor(self, flow: LMCacheExternalFlow) -> None:
         assert (flow.anchor_node is None) == (flow.anchor_lock is None), (
             "LMCache flow anchor node and lock must be set together"
@@ -702,6 +805,8 @@ class LMCacheUnifiedRadixCache(UnifiedRadixCache):
 
     def _finish_failed_load(self, flow: LMCacheExternalFlow) -> None:
         assert flow.load is not None
+        if self._defer_pp_load and not flow.cancelled and flow.load_req is not None:
+            self._clear_load_hit(flow.load_req)
         handle = (
             flow.load_req.cache_request_handle if flow.load_req is not None else None
         )
@@ -777,6 +882,8 @@ class LMCacheUnifiedRadixCache(UnifiedRadixCache):
         if flow.load is None:
             if flow.total_hit is None:
                 return
+            if self._defer_pp_load and flow.load_req is not None:
+                self._release_pending_allocation(flow)
             self.lmcache_connector.free_lookup_locks(
                 rid,
                 start=flow.lookup.lock_start,
