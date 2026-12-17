@@ -76,6 +76,8 @@ from sglang.srt.runtime_context import (
     mamba_cache_chunk_size,
 )
 from sglang.srt.speculative.spec_info import SpecInputType
+from sglang.srt.utils.pad_rows import admit as admit_pad_rows
+from sglang.srt.utils.pad_rows import pad_rows
 from sglang.srt.utils import (
     is_cpu,
     is_hip,
@@ -1869,6 +1871,13 @@ class ForwardBatch(ForwardBatchDeepSeekMHAMixin):
         return positions.to(torch.int64).unsqueeze(0).repeat(3, 1)
 
     def _pad_tensor_to_size(self, tensor: torch.Tensor, size: int, *, value: int = 0):
+        if tensor.shape[0] == size:
+            return tensor
+        if (
+            tensor.shape[0] < size
+            and (stream := admit_pad_rows(tensor, value)) is not None
+        ):
+            return pad_rows().pad(tensor, size, value, stream)
         if value == 0:
             return torch.cat(
                 [tensor, tensor.new_zeros(size - tensor.shape[0], *tensor.shape[1:])],
