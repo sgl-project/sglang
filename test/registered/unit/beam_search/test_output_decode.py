@@ -98,19 +98,32 @@ def _mixed_group(*, stop_wins: bool) -> BeamGroup:
     return group
 
 
-def _decode(group, *, disable_batch_decode):
+def _pack_response(group):
     packed = pack_beam_search_output(SimpleNamespace(beam_group=group))
     recv_obj = SimpleNamespace(
         beam_search_output=[packed],
         # The leader's reason, which the trim must not consult.
         finished_reasons=[{"type": "stop", "matched": STOP_ID}],
     )
-    decode_beam_search_output(
+    return packed, recv_obj
+
+
+def _decode_output(recv_obj, headers, *, disable_batch_decode):
+    return decode_beam_search_output(
         recv_obj,
-        [_header(no_stop_trim=False)],
+        headers,
         tokenizer=_IdTokenizer(),
         disable_batch_decode=disable_batch_decode,
         trim_matched_stop=_trim,
+    )
+
+
+def _decode(group, *, disable_batch_decode):
+    packed, recv_obj = _pack_response(group)
+    _decode_output(
+        recv_obj,
+        [_header(no_stop_trim=False)],
+        disable_batch_decode=disable_batch_decode,
     )
     return {tuple(s.tokens): s.text for s in packed.sequences}
 
@@ -148,17 +161,9 @@ class TestDecodeBeamSearchOutput(CustomTestCase):
 
     def test_no_stop_trim_keeps_the_stop_token(self):
         group = _mixed_group(stop_wins=True)
-        packed = pack_beam_search_output(SimpleNamespace(beam_group=group))
-        recv_obj = SimpleNamespace(
-            beam_search_output=[packed],
-            finished_reasons=[{"type": "stop", "matched": STOP_ID}],
-        )
-        decode_beam_search_output(
-            recv_obj,
-            [_header(no_stop_trim=True)],
-            tokenizer=_IdTokenizer(),
-            disable_batch_decode=True,
-            trim_matched_stop=_trim,
+        packed, recv_obj = _pack_response(group)
+        _decode_output(
+            recv_obj, [_header(no_stop_trim=True)], disable_batch_decode=True
         )
         for seq in packed.sequences:
             self.assertEqual(seq.text, ",".join(map(str, seq.tokens)))
@@ -170,12 +175,10 @@ class TestDecodeBeamSearchOutput(CustomTestCase):
             beam_search_output=[None, packed],
             finished_reasons=[None, {"type": "stop", "matched": STOP_ID}],
         )
-        decode_beam_search_output(
+        _decode_output(
             recv_obj,
             [_header(no_stop_trim=False), _header(no_stop_trim=False)],
-            tokenizer=_IdTokenizer(),
             disable_batch_decode=False,
-            trim_matched_stop=_trim,
         )
         self.assertTrue(all(s.text is not None for s in packed.sequences))
 
@@ -184,17 +187,9 @@ class TestDecodeBeamSearchOutput(CustomTestCase):
         for disable_batch_decode in (True, False):
             with self.subTest(disable_batch_decode=disable_batch_decode):
                 group = _mixed_group(stop_wins=True)
-                packed = pack_beam_search_output(SimpleNamespace(beam_group=group))
-                recv_obj = SimpleNamespace(
-                    beam_search_output=[packed],
-                    finished_reasons=[{"type": "stop", "matched": STOP_ID}],
-                )
-                decode_beam_search_output(
-                    recv_obj,
-                    [None],
-                    tokenizer=_IdTokenizer(),
-                    disable_batch_decode=disable_batch_decode,
-                    trim_matched_stop=_trim,
+                packed, recv_obj = _pack_response(group)
+                _decode_output(
+                    recv_obj, [None], disable_batch_decode=disable_batch_decode
                 )
                 self.assertTrue(all(s.text is None for s in packed.sequences))
 
