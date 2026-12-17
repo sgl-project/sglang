@@ -12,7 +12,7 @@ TORCHVISION_VERSION="${TORCHVISION_VERSION:-0.28.0}"
 TORCHAUDIO_VERSION="${TORCHAUDIO_VERSION:-2.11.0}"
 TORCH_NPU_VERSION="${TORCH_NPU_VERSION:-2.13.0}"
 TORCH_NPU_INDEX_URL="${TORCH_NPU_INDEX_URL:-https://ascend.devcloud.huaweicloud.com/pypi/simple/}"
-SGLANG_KERNEL_NPU_TAG="${SGLANG_KERNEL_NPU_TAG:-2026.12.0.post4}"
+SGLANG_KERNEL_NPU_TAG="${SGLANG_KERNEL_NPU_TAG:-2026.12.0.post6}"
 PYARROW_VERSION="${PYARROW_VERSION:-23.0.1}"
 
 ASCEND_HOME_PATH="${ASCEND_HOME_PATH:-/usr/local/Ascend/cann-${CANN_VERSION}}"
@@ -69,6 +69,10 @@ ${UV_PIP_INSTALL} pybind11 decorator attrs evalscope
 
 ${PIP_INSTALL} cannbot-dsl==0.8.0
 
+${UV_PIP_INSTALL} torch==${PYTORCH_VERSION} torchvision==${TORCHVISION_VERSION} torchaudio==${TORCHAUDIO_VERSION} --index-url ${TORCH_CACHE_URL:="https://download.pytorch.org/whl/cpu"} --extra-index-url ${PYPI_CACHE_URL:="https://pypi.org/simple/"}
+${PIP_INSTALL} "torch-npu==${TORCH_NPU_VERSION}" \
+    --index-url "${TORCH_NPU_INDEX_URL}"
+
 case "${DEVICE_TYPE}" in
     950)
         MF_SOC_VERSION="A5"
@@ -82,7 +86,7 @@ case "${DEVICE_TYPE}" in
         ;;
 esac
 
-${PIP_INSTALL} "memfabric-hybrid==1.5.0.dev20261127" \
+${PIP_INSTALL} "memfabric-hybrid==1.5.0.dev20261214" \
     --index-url https://mirrors.huaweicloud.com/ascend/repos/pypi/nightly/
 
 command -v mfcli
@@ -91,9 +95,6 @@ mfcli kernel install --soc-version "${MF_SOC_VERSION}"
 ${PIP_INSTALL} "https://github.com/kvcache-ai/Mooncake/releases/download/v0.3.14/mooncake_transfer_engine_memfabric-0.3.14-cp312-cp312-manylinux_2_35_${DEVICE_ARCH}.whl" \
     --force --no-deps
 
-${UV_PIP_INSTALL} torch==${PYTORCH_VERSION} torchvision==${TORCHVISION_VERSION} torchaudio==${TORCHAUDIO_VERSION} --index-url ${TORCH_CACHE_URL:="https://download.pytorch.org/whl/cpu"} --extra-index-url ${PYPI_CACHE_URL:="https://pypi.org/simple/"}
-${PIP_INSTALL} "torch-npu==${TORCH_NPU_VERSION}" \
-    --index-url "${TORCH_NPU_INDEX_URL}"
 ${PIP_INSTALL} --no-deps "mindiesd==${MINDIESD_VERSION}" \
     --index-url https://pypi.org/simple/
 ${PIP_INSTALL} "${TRITON_WHEEL_URL}"
