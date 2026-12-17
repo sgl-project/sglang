@@ -218,3 +218,21 @@ def test_model_discovery_preserves_nested_declarations(tmp_path, monkeypatch, en
     discovered = model_registry._discover_and_register_models.__wrapped__()
     assert discovered == {"Model": ("dits", "example", "Model")}
     assert aliases == {"external.Model": "Model"}
+
+
+@pytest.mark.parametrize(
+    "index_class, expected",
+    [
+        ("CogVideoXPipeline", "T2V"),
+        ("AnimateDiffPipeline", "T2V"),
+        ("CogVideoXImageToVideoPipeline", "I2V"),
+        ("StableVideoDiffusionPipeline", "I2V"),
+        ("SomeImagePipeline", "T2I"),
+    ],
+)
+def test_diffusers_fallback_infers_video_task_from_pipeline_class(
+    tmp_path, index_class, expected
+):
+    ckpt = _checkpoint_dir(tmp_path, index_class=index_class)
+    info = registry.get_model_info(ckpt, backend="diffusers")
+    assert info.pipeline_config_cls.task_type.name == expected
