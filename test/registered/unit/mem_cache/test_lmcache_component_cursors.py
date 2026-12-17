@@ -12,8 +12,8 @@ from sglang.srt.managers.req import ReqKvInfo
 from sglang.srt.mem_cache.base_prefix_cache import (
     IncLockRefResult,
     InitLoadBackParams,
-    MatchPrefixParams,
     InsertResult,
+    MatchPrefixParams,
     MatchResult,
 )
 from sglang.srt.mem_cache.kv.plan import (
@@ -150,29 +150,51 @@ def test_mamba_publication_snapshots_component_cursors(cache_class, swa_enabled)
     assert flow.mamba_value is None
 
 
+@pytest.fixture
+def pp_cache(cache_class):
+    def init_tree(cache, params):
+        cache.tree_core = SimpleNamespace(is_eagle=False, page_size=1)
+        cache._components_tuple = cache._window_slots = cache.tree_components = ()
+        cache.token_to_kv_pool_allocator = mock.Mock()
+        cache.req_to_token_pool = None
+        cache.pp_sync_window = params.pp_size
+
+    params = SimpleNamespace(
+        tp_cache_group=None, pp_cache_group=None, pp_size=2, pp_rank=0
+    )
+    with (
+        mock.patch.object(UnifiedRadixCache, "__init__", init_tree),
+        mock.patch("atexit.register"),
+    ):
+        cache = cache_class(
+            params,
+            model_config=None,
+            tp_size=1,
+            tp_rank=0,
+            lmcache_config_file=None,
+            forward_stream=None,
+        )
+    cache.inc_lock_ref = lambda node: IncLockRefResult(node_id=node)
+    cache.dec_lock_ref = mock.Mock()
+    cache.lmcache_connector.chunk_size = 8
+    cache.lmcache_connector.ready_prefix_count.return_value = 0
+    return cache
+
+
 @pytest.mark.parametrize(
     "outcome", ["no_slots", "retrieve_error", "success", "cancel", "cancel_inflight"]
 )
-def test_deferred_pp_load_admission(cache_class, outcome):
-    cache = cache_class.__new__(cache_class)
-    cache._defer_pp = True
-    cache._mamba_component = None
-    cache._forward_stream = None
-    cache._pending_stores = []
-    cache._store_votes = []
+def test_deferred_pp_load_admission(pp_cache, outcome):
+    cache = pp_cache
     cache.prefetch_loaded_tokens_by_reqid = {}
     cache.prefetch_loaded_storage_start_by_reqid = {}
-    cache.token_to_kv_pool_allocator = mock.Mock()
-    cache.inc_lock_ref = lambda node: IncLockRefResult(node_id=node)
-    cache.dec_lock_ref = mock.Mock()
     cache._request_session_finish = mock.Mock()
     slots = torch.arange(4, 12)
     cache._allocate_external_slots = mock.Mock(return_value=slots)
     prefix, vote = Future(), Future()
-    connector = cache.lmcache_connector = mock.Mock(chunk_size=8)
+    connector = cache.lmcache_connector
     connector.poll_lookup.return_value = 8
     connector.defer_pp_min.side_effect = [prefix, vote]
-    connector.ready_prefix_count.return_value = 0
     load = SimpleNamespace(device_indices=slots, local_hit_tokens=0, result=None)
     connector.submit_load.return_value = load
     req = SimpleNamespace(rid="r", storage_hit_length=8, host_hit_length=8)
@@ -246,28 +268,17 @@ def test_deferred_pp_load_admission(cache_class, outcome):
     "common,missing",
     [(11, None), (0, None), (11, "peer"), (11, "indices"), (11, "mamba")],
 )
-def test_pp_store_common_prefix(cache_class, common, missing):
-    cache = cache_class.__new__(cache_class)
-    cache._defer_pp = True
-
-    cache.tree_core = SimpleNamespace(is_eagle=False, page_size=1)
-    cache._external_flows = {}
-    cache._pending_stores = []
-    cache._store_votes = []
-    cache._pending_store_counts = {}
-    cache._session_finish_requested = set()
+def test_pp_store_common_prefix(pp_cache, common, missing):
+    cache = pp_cache
     cache._mamba_component = object() if missing == "mamba" else None
     cache.tree_core.get_component_device_value = lambda *_: None
-    cache.inc_lock_ref = lambda node: IncLockRefResult(node_id=node)
-    cache.dec_lock_ref = mock.Mock()
     cache.path_device_indices = lambda node: torch.arange(
         node - int(missing == "indices")
     )
     boundary, available = Future(), Future()
-    connector = cache.lmcache_connector = mock.Mock(chunk_size=8)
+    connector = cache.lmcache_connector
     connector.defer_pp_min.side_effect = [boundary, available]
     connector.get_store_start.return_value = 0
-    connector.ready_prefix_count.return_value = 0
     connector.device_indices_by_group.side_effect = lambda ids, **kwargs: ids
     connector.submit_store.return_value = SimpleNamespace(request_id="r")
     req = SimpleNamespace(
