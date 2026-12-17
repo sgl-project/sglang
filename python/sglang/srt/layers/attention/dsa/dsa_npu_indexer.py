@@ -1280,7 +1280,13 @@ class DSANPUIndexerMixin:
                         pool.indexer_hadamard_128,
                         pool.index_k_store_dtype,
                         pool.index_k_scale_dtype,
+                        quant_mode=quant_mode,
                     )
+                    if quant_mode == QUANT_MODE_TOKEN_FP8:
+                        # The fused-LIM kernel (like the v2 op, see below)
+                        # takes the query descale per-(token, head) without
+                        # the trailing k_n dim.
+                        query_scale = query_scale.squeeze(-1)
                     scales = {
                         "query_scale": query_scale,
                         "key_scale": pool.get_index_k_scale_buffer(layer_id),
