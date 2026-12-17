@@ -137,22 +137,27 @@ def decode_beam_search_output(
 
         # A group's returned beams mix stop-finished and length-finished
         # ones, so the leader's reason would trim the wrong ones.
-        trimmed_tokens = [
-            trim_matched_stop(
-                beam.tokens,
-                beam.finish_reason,
-                header.no_stop_trim,
-            )
-            for beam in beam_output.sequences
-        ]
         if disable_batch_decode:
-            for beam, tokens in zip(beam_output.sequences, trimmed_tokens):
+            for beam in beam_output.sequences:
+                trimmed_tokens = trim_matched_stop(
+                    beam.tokens,
+                    beam.finish_reason,
+                    header.no_stop_trim,
+                )
                 beam.text = tokenizer.decode(
-                    tokens,
+                    trimmed_tokens,
                     skip_special_tokens=header.skip_special_tokens,
                     spaces_between_special_tokens=header.spaces_between_special_tokens,
                 )
         else:
+            trimmed_tokens = [
+                trim_matched_stop(
+                    beam.tokens,
+                    beam.finish_reason,
+                    header.no_stop_trim,
+                )
+                for beam in beam_output.sequences
+            ]
             beam_texts = tokenizer.batch_decode(
                 trimmed_tokens,
                 skip_special_tokens=header.skip_special_tokens,
@@ -249,42 +254,37 @@ def _build_beam_search_out_dict(
         first_meta["finish_reason"] = copy_fr()
         first_meta["sequence_score"] = scores[0]
         if include_text:
-            texts = (
-                beam_search_output.texts
-                if beam_search_output.texts is not None
-                else [""] * k
-            )
+            texts = beam_search_output.texts or ()
+            num_texts = len(texts)
             beam_results = [
                 {
-                    "output_ids": tokens[0],
-                    "text": texts[0] or "",
-                    "meta_info": first_meta,
-                },
-                *(
-                    {
-                        "output_ids": toks,
-                        "text": txt or "",
-                        "meta_info": {
+                    "output_ids": tokens[idx],
+                    "text": (texts[idx] or "") if idx < num_texts else "",
+                    "meta_info": (
+                        first_meta
+                        if idx == 0
+                        else {
                             "finish_reason": copy_fr(),
-                            "sequence_score": sc,
-                        },
-                    }
-                    for toks, txt, sc in zip(tokens[1:], texts[1:], scores[1:])
-                ),
+                            "sequence_score": scores[idx],
+                        }
+                    ),
+                }
+                for idx in range(k)
             ]
         else:
             beam_results = [
-                {"output_ids": tokens[0], "meta_info": first_meta},
-                *(
-                    {
-                        "output_ids": toks,
-                        "meta_info": {
+                {
+                    "output_ids": tokens[idx],
+                    "meta_info": (
+                        first_meta
+                        if idx == 0
+                        else {
                             "finish_reason": copy_fr(),
-                            "sequence_score": sc,
-                        },
-                    }
-                    for toks, sc in zip(tokens[1:], scores[1:])
-                ),
+                            "sequence_score": scores[idx],
+                        }
+                    ),
+                }
+                for idx in range(k)
             ]
         return {"beam_results": beam_results}
 
