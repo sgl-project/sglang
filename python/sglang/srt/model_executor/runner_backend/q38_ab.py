@@ -225,6 +225,7 @@ KEYS = {
     # MOEC2: shared act + down kernel, MoE decode front early trigger mode, shared gate early launch (read at capture)
     "SGLANG_Q38_SHARED_DOWN_ACT": [("sglang.srt.models.qwen2_moe", "_Q38_SHARED_DOWN", _b())],
     "SGLANG_Q38_FRONT_EARLY": [("sglang.srt.layers.moe.moe_runner.decode_front", "_EARLY", lambda v: int(v or 0))],
+    "SGLANG_Q38_FCE": [("sglang.srt.layers.moe.moe_runner.q38_fce", "_FCE", lambda v: v == "1")],
     "SGLANG_Q38_SHARED_GATE_EARLY": [("sglang.kernels.ops.moe.shared_expert_gate", "_EARLY", _b())],
     # GLUE2: L44 scalar cache (forward_batch_info imports scalar_cache only when booted at 1; both read per call)
     "SGLANG_Q38_SPEC_SCALAR_CACHE": [("sglang.srt.model_executor.forward_batch_info", "_L44_SC", _b()),
