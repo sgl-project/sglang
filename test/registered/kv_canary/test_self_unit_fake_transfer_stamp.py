@@ -194,6 +194,7 @@ class _FakeTransferStampCases:
                 per_forward_verify_capacity=64,
                 per_forward_write_req_capacity=2,
                 per_forward_write_entry_capacity=64,
+                sweep_chunk_rows=16,
             ),
             swa_window_size=self.prompt.window,
         )
