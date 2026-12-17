@@ -401,9 +401,8 @@ export const MiniMaxM25Deployment = () => {
       setCopyState({ command, failed: true });
     }
   };
-  const copyLabel = copyState.command !== command
-    ? 'Copy command'
-    : copyState.failed ? 'Select text to copy' : 'Copied!';
+  const isCopied = copyState.command === command && !copyState.failed;
+  const isCopyFailed = copyState.command === command && copyState.failed;
 
   const containerStyle = {
     maxWidth: '900px',
@@ -450,7 +449,6 @@ export const MiniMaxM25Deployment = () => {
     justifyContent: 'center',
     fontWeight: '500',
     fontSize: '13px',
-    transition: 'all 0.2s',
     userSelect: 'none',
     minWidth: '45px',
     textAlign: 'center',
@@ -639,11 +637,43 @@ export const MiniMaxM25Deployment = () => {
           <div style={titleStyle}>Run this Command:</div>
           <button
             type="button"
+            className="sg-command-action-btn"
+            data-copied={isCopied ? 'true' : undefined}
+            data-copy-failed={isCopyFailed ? 'true' : undefined}
             onClick={handleCopyCommand}
             aria-live="polite"
-            style={{ ...labelBaseStyle, flex: 'none' }}
+            style={{
+              ...labelBaseStyle,
+              flex: 'none',
+              display: 'inline-grid',
+              placeItems: 'center',
+              flexDirection: 'row',
+              borderRadius: '6px',
+              fontSize: '12px',
+              padding: '4px 10px',
+            }}
           >
-            {copyLabel}
+            <span style={{ gridArea: '1 / 1', display: 'inline-flex', alignItems: 'center', gap: '5px', visibility: !isCopied && !isCopyFailed ? 'visible' : 'hidden' }} aria-hidden={isCopied || isCopyFailed || undefined}>
+              <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.85" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true" style={{ display: 'block', flexShrink: 0 }}>
+                <rect x="9" y="9" width="12" height="12" rx="2.5" />
+                <path d="M15 5v-.25A2.75 2.75 0 0 0 12.25 2h-7.5A2.75 2.75 0 0 0 2 4.75v7.5A2.75 2.75 0 0 0 4.75 15H5" />
+              </svg>
+              <span>Copy</span>
+            </span>
+            <span style={{ gridArea: '1 / 1', display: 'inline-flex', alignItems: 'center', gap: '5px', visibility: isCopied ? 'visible' : 'hidden' }} aria-hidden={!isCopied || undefined}>
+              <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.1" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true" style={{ display: 'block', flexShrink: 0 }}>
+                <path d="M20 6 9 17l-5-5" />
+              </svg>
+              <span>Copied</span>
+            </span>
+            <span style={{ gridArea: '1 / 1', display: 'inline-flex', alignItems: 'center', gap: '5px', visibility: isCopyFailed ? 'visible' : 'hidden' }} aria-hidden={!isCopyFailed || undefined}>
+              <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.85" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true" style={{ display: 'block', flexShrink: 0 }}>
+                <path d="m21.73 18-8-14a2 2 0 0 0-3.48 0l-8 14A2 2 0 0 0 4 21h16a2 2 0 0 0 1.73-3Z" />
+                <path d="M12 9v4" />
+                <path d="M12 17h.01" />
+              </svg>
+              <span>Failed</span>
+            </span>
           </button>
         </div>
         <pre style={commandDisplayStyle}>{command}</pre>
