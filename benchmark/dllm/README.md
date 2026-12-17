@@ -8,14 +8,14 @@ First-done-first-out (FDFO) decoding returns to the scheduler after each denoisi
 2. **Assemble the next inputs.** B moves from the second row to the first. [`DllmBlock`](../../python/sglang/srt/dllm/overlap.py) keeps B’s tokens and state with its request. The forward stream runs N’s update before gathering B and initializing C in fresh buffers. The copy stream can still read N’s buffers.
 3. **Process N in its original order.** The [CPU result handler](../../python/sglang/srt/dllm/mixin/scheduler.py) waits for `copy_done` and checks each block’s identity. It ignores stale results and retains unfinished blocks’ KV reservations.
 
-The current CUDA path uses one `block_size` per row for both prompt and denoising blocks. Batch size and membership can change. Algorithms with separate context encoding use a different path.
+LowConfidence and JointThreshold use one `block_size` for both prompt and denoising rows. [Gemma4Renoise](../../python/sglang/srt/dllm/algorithm/gemma4_renoise.py) encodes variable-length context separately and denoises a fixed-width canvas. All three allow batch membership to change.
 
 ### Check scheduling on CPU
 
 Run from the repository root with SGLang installed.
 
 ```sh
-PYTHONPATH=python python -m pytest -q test/registered/unit/dllm/test_fdfo_overlap.py
+PYTHONPATH=python python -m pytest -q test/registered/unit/dllm/test_fdfo_overlap.py test/registered/unit/dllm/test_gemma4_renoise.py
 ```
 
 ### Benchmark overlap
@@ -39,17 +39,32 @@ python benchmark/dllm/bench_fdfo_overlap.py --run --dataset "$SHAREGPT_JSON" \
 
 `--repeats` controls repetitions in any mode. Each launch uses a fresh server and a distinct loopback port starting at `--port`. Paired runs alternate the order. The benchmark verifies the algorithm and effective overlap setting via `/server_info` before sending traffic.
 
-Pass `--dllm-algorithm-config path/to/config.yaml` to use your own settings. By default, JointThreshold uses [joint_threshold.yaml](joint_threshold.yaml) to keep vectorized decoding enabled in both modes. Other algorithms use their server defaults. All runs use FDFO, FlashInfer, full decode graphs and no radix cache.
+Pass `--dllm-algorithm-config path/to/config.yaml` to use your own settings. By default, JointThreshold uses [joint_threshold.yaml](joint_threshold.yaml) to keep vectorized decoding enabled in both modes. Other algorithms use their server defaults. All runs use CUDA FDFO, full decode graphs and no radix cache. The benchmark selects Triton attention for Gemma4Renoise and FlashInfer otherwise. Set `--tp-size` to change tensor parallelism (default 1).
+
+For a paired DiffusionGemma run on four GPUs, set the algorithm seed too. Otherwise Gemma4Renoise derives its random stream from each request ID.
+
+```sh
+config=$(mktemp)
+printf 'seed: 42\n' > "$config"
+python benchmark/dllm/bench_fdfo_overlap.py --run --dataset "$SHAREGPT_JSON" \
+  --model google/diffusiongemma-26B-A4B-it --dllm-algorithm Gemma4Renoise \
+  --dllm-algorithm-config "$config" --tp-size 4 \
+  --concurrency 32 --length 256 --repeats 1
+```
 
 The default fixes output length. Use `--respect-eos` for normal stopping. This ShareGPT workload measures serving performance and does not grade answers.
 
 ### Algorithm interface
 
-Implement [`DeviceStepAlgorithm`](../../python/sglang/srt/dllm/algorithm/base.py) once for synchronous and overlapped execution. The runtime handles row reordering, stream synchronization and KV lifetime.
+For masked blocks, implement [`DeviceStepAlgorithm`](../../python/sglang/srt/dllm/algorithm/base.py) once for synchronous and overlapped execution. The runtime handles row reordering, stream synchronization and KV lifetime.
 
 - `step_device` updates tokens on the GPU and returns a boolean per row. Report completion only after a forward has written KV for the final tokens.
 - `init_device_state` optionally returns tensors with a leading batch dimension. [LowConfidence](../../python/sglang/srt/dllm/algorithm/low_confidence.py) needs only token IDs. [JointThreshold](../../python/sglang/srt/dllm/algorithm/joint_threshold.py) also keeps the original prompt mask, edit count and completion flag.
 - `can_lookahead` defaults to false. Use `while_masked` only when a mutable mask guarantees another forward.
+
+For a separate causal context pass, implement [`CanvasStepAlgorithm.run_canvas`](../../python/sglang/srt/dllm/algorithm/base.py). Restore each row’s device state before the forward. Return per-row state, CPU `may_finish` bounds, GPU stop bits and the IDs to commit. If a row might finish, the scheduler reads the decision before the next admission to avoid splitting the batch.
+
+Gemma4Renoise queues the next step while the stability history is too short to stop, or when adaptive stopping is disabled and the step budget allows it. On other steps the copy stream can read the stop bits and argmax IDs as soon as `output_ready` fires. The forward stream independently samples the next noisy canvas and prepares self-conditioning. Only completed rows emit argmax IDs. The next causal pass encodes those IDs into context KV.
 
 ## DiffusionGemma serving measurements
 

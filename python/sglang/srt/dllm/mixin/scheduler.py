@@ -146,8 +146,13 @@ class SchedulerDllmMixin:
             block_size = self.dllm_config.block_size
             algo_states = result.dllm_algo_state
             rows = result.next_token_ids
+            canvas = (
+                blocks is not None
+                and self.dllm_config.requires_separate_context_encoding
+            )
             if blocks is not None:
-                rows = rows.tolist()
+                if not canvas:
+                    rows = rows.tolist()
                 block_done = result.dllm_block_done.tolist()
 
             self.token_to_kv_pool_allocator.free_group_begin()
@@ -172,7 +177,11 @@ class SchedulerDllmMixin:
                     self._finish_dllm_request_if_needed(req, release_ops)
                     continue
 
-                next_token_ids = rows[idx]
+                if canvas and not block_done[idx]:
+                    # A pending canvas lives on its block. Its argmax IDs are
+                    # only valid for commit, never as the next noisy input.
+                    continue
+                next_token_ids = rows[idx].tolist() if canvas else rows[idx]
                 assert len(next_token_ids) == block_size
 
                 if blocks is not None:
@@ -359,6 +368,8 @@ class SchedulerDllmMixin:
                     if req.dllm_block is not None
                 ]
                 self.process_dllm_staging_reqs(adder, retained)
+                if adder.can_run_list:
+                    return ForwardMode.DLLM_EXTEND
             return (
                 ForwardMode.EXTEND
                 if self.dllm_config.requires_separate_context_encoding
@@ -480,7 +491,10 @@ class SchedulerDllmMixin:
         self: Scheduler, adder: PrefillAdder, reqs: List[Req]
     ) -> AddReqResult:
         """Process staging DLLM requests with resource allocation."""
-        if get_schedule().launches_before_result:
+        if (
+            get_schedule().launches_before_result
+            and not self.dllm_config.requires_separate_context_encoding
+        ):
             # Admit retained rows before a new allocation can exhaust the budget.
             reqs.sort(key=lambda req: req.dllm_block is None)
         for req in reqs:

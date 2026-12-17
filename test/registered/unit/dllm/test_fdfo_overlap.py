@@ -10,11 +10,12 @@ import torch
 from sglang.srt.arg_groups.model_override_base import resolved_view
 from sglang.srt.arg_groups.overrides import _dllm_overlap_disable
 from sglang.srt.dllm.algorithm.base import DeviceStepAlgorithm
+from sglang.srt.dllm.algorithm.gemma4_renoise import Gemma4Renoise
 from sglang.srt.dllm.algorithm.joint_threshold import JointThreshold
 from sglang.srt.dllm.algorithm.low_confidence import LowConfidence
 from sglang.srt.dllm.config import DllmConfig
 from sglang.srt.dllm.mixin.scheduler import DllmManager, SchedulerDllmMixin
-from sglang.srt.dllm.overlap import resolve_dllm_inputs
+from sglang.srt.dllm.overlap import needs_batch_result, resolve_dllm_inputs
 from sglang.srt.layers.logits_processor import LogitsProcessorOutput
 from sglang.srt.managers.req import Req
 from sglang.srt.managers.schedule_batch import ScheduleBatch
@@ -99,7 +100,12 @@ class TestFdfoOverlap(CustomTestCase):
                 [[i + r.prefix_len < r.seqlen for i in range(4)] for r in reqs]
             )
         forward = SimpleNamespace(
-            batch_size=len(reqs), input_ids=batch.input_ids, dllm_prompt_mask=mask
+            batch_size=len(reqs),
+            input_ids=batch.input_ids,
+            dllm_prompt_mask=mask,
+            forward_mode=batch.forward_mode,
+            dllm_input_preparation_state=None,
+            rids=[req.rid for req in reqs],
         )
         logits = torch.zeros(len(reqs) * 4, 16)
         logits[:, prediction] = 1 if one_token else 20
@@ -134,6 +140,49 @@ class TestFdfoOverlap(CustomTestCase):
         req.prefix_len = req.extend_end
         req.init_next_round_input()
 
+    def test_canvas_handoff_and_late_stop_copy(self):
+        self.config.algorithm = "Gemma4Renoise"
+        self.config.requires_separate_context_encoding = True
+        self.config.algorithm_config = {"max_denoising_steps": 2}
+        self.worker.dllm_algorithm = Gemma4Renoise(self.config)
+        runner = self.worker.model_runner
+        runner.model_config.hf_config.text_config.vocab_size = 16
+        runner.model.get_input_embeddings.return_value = SimpleNamespace(
+            weight=torch.ones(16, 3), embed_scale=1.0
+        )
+        req = self.req([3, 5], limit=4)
+        req.extend_end = 2
+        batch = ScheduleBatch(reqs=[req], device="cpu", dllm_config=self.config)
+        batch.forward_mode = ForwardMode.EXTEND
+        batch.prefill_input_ids_cpu = torch.tensor([3, 5])
+        resolve_dllm_inputs(batch)
+        forward = SimpleNamespace(
+            input_ids=batch.input_ids, forward_mode=batch.forward_mode
+        )
+        context = TpModelWorker._forward_batch_generation_dllm(
+            self.worker, forward, batch
+        )
+        self.assertEqual(context.next_token_ids.numel(), 0)
+        self.assertEqual(self.manager.staged_reqs(batch), [req])
+        self.assertFalse(needs_batch_result(batch))
+        self.handoff(req)
+
+        first = self.launch([req], 6)
+        self.assertFalse(needs_batch_result(first[0]))
+        self.assertEqual(self.manager.get_decode_requests(), [req])
+        second = self.launch([req], 7)
+        self.assertTrue(needs_batch_result(second[0]))
+        self.assertFalse(self.manager.get_decode_requests())
+        self.consume(first)
+        self.assertFalse(req.output_ids)
+        self.assertTrue(needs_batch_result(second[0]))
+        self.consume(second)
+        self.assertEqual(list(req.output_ids), [7] * 4)
+        self.assertIsNone(req.dllm_block.canvas)
+        self.scheduler.request_retirer.release.assert_called_once_with(
+            req, checkpoint=False
+        )
+
     def test_overlap_gate(self):
         args = dict(
             dllm_algorithm="LowConfidence",
@@ -151,10 +200,13 @@ class TestFdfoOverlap(CustomTestCase):
         with override_platform(is_cuda=True):
             self.assertEqual(resolve(), {})
             self.assertEqual(resolve(dllm_algorithm="JointThreshold"), {})
+            for tp in (1, 4, 8):
+                self.assertEqual(
+                    resolve(dllm_algorithm="Gemma4Renoise", tp_size=tp), {}
+                )
             self.assertEqual(resolve(disable_overlap_schedule=True), {})
             for changed in (
                 dict(dllm_algorithm="JointThresholdInDel"),
-                dict(dllm_algorithm="Gemma4Renoise"),
                 dict(dllm_fdfo=False),
                 dict(device="cpu"),
                 dict(attn_dp_size=2, tp_size=2),

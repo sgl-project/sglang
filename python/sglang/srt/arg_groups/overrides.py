@@ -2194,12 +2194,16 @@ def _dllm_overlap_disable(view: Any) -> dict:
     if view.disable_overlap_schedule:
         return {}
     from sglang.srt.dllm.algorithm import get_algorithm_cls
-    from sglang.srt.dllm.algorithm.base import DeviceStepAlgorithm
+    from sglang.srt.dllm.algorithm.base import CanvasStepAlgorithm, DeviceStepAlgorithm
 
     algorithm = get_algorithm_cls(view.dllm_algorithm)
+    supports_overlap = (
+        issubclass(algorithm, CanvasStepAlgorithm)
+        if algorithm.requires_separate_context_encoding
+        else issubclass(algorithm, DeviceStepAlgorithm)
+    )
     if (
-        issubclass(algorithm, DeviceStepAlgorithm)
-        and not algorithm.requires_separate_context_encoding
+        supports_overlap
         and view.dllm_fdfo
         and view.device == "cuda"
         and get_platform().is_cuda

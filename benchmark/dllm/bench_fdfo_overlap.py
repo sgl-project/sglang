@@ -31,11 +31,11 @@ def commands(a, directory, tag, overlap):
         str(a.port),
         "--trust-remote-code",
         "--tp-size",
-        "1",
+        str(a.tp_size),
         "--random-seed",
         str(a.seed),
         "--attention-backend",
-        "flashinfer",
+        a.attention_backend,
         "--disable-radix-cache",
         "--dllm-fdfo",
         "--dllm-algorithm",
@@ -122,7 +122,8 @@ def run_trial(a, directory, tag, overlap):
                 "dllm_fdfo": True,
                 "dllm_algorithm": a.dllm_algorithm,
                 "disable_radix_cache": True,
-                "attention_backend": "flashinfer",
+                "attention_backend": a.attention_backend,
+                "tp_size": a.tp_size,
                 "max_running_requests": a.concurrency,
             }
             for key, val in expected.items():
@@ -254,6 +255,7 @@ def main():
         help="local ShareGPT JSON, otherwise use the benchmark's default HF dataset",
     )
     ap.add_argument("--seed", type=int, default=42)
+    ap.add_argument("--tp-size", type=int, default=1)
     ap.add_argument("--dllm-algorithm", default="JointThreshold")
     ap.add_argument("--dllm-algorithm-config", help="Path to the algorithm YAML")
     ap.add_argument(
@@ -277,6 +279,11 @@ def main():
     )
     ap.add_argument("--out", default=time.strftime("dllm-overlap-%Y%m%d-%H%M%S"))
     a = ap.parse_args()
+    a.attention_backend = (
+        "triton" if a.dllm_algorithm == "Gemma4Renoise" else "flashinfer"
+    )
+    if a.tp_size < 1:
+        ap.error("--tp-size must be positive")
     paired = a.overlap == "both"
     if a.repeats is None:
         a.repeats = 6 if paired else 1
@@ -307,6 +314,8 @@ def main():
 
     if not torch.cuda.is_available():
         ap.error("CUDA required for --run")
+    if a.tp_size > torch.cuda.device_count():
+        ap.error("--tp-size exceeds the number of visible GPUs")
     directory.mkdir(parents=True, exist_ok=False)
     if a.dllm_algorithm_config:
         # Freeze one copy for all launches and retain it with the results.

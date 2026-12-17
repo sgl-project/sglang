@@ -131,6 +131,8 @@ class GenerationBatchResult:
     # independently, so the next forward can consume its device rows.
     dllm_blocks: Optional[tuple[DllmBlock, ...]] = None
     dllm_block_done: Optional[torch.Tensor] = None
+    # The canvas decision can precede sampling and self-conditioning.
+    dllm_output_ready: Optional[torch.cuda.Event] = None
     can_run_cuda_graph: bool = False
 
     # PP skip output comm: True when output send/recv was skipped and
