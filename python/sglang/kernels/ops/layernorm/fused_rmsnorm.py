@@ -92,6 +92,7 @@ def fused_rmsnorm_kernel(
     eps: tl.constexpr,
     hidden_dim: tl.constexpr,
     BLOCK_SIZE: tl.constexpr,
+    post_add_ptr=None,
 ):
     pid = tl.program_id(axis=0).to(tl.int64)
     input_start = pid * hidden_dim
@@ -107,6 +108,10 @@ def fused_rmsnorm_kernel(
     w1 = w1_.to(tl.float32)
 
     a_rms = a / rms * w1
+    if post_add_ptr is not None:
+        r = tl.load(post_add_ptr + input_start + offsets, mask=mask, other=0.0)
+        # Match a separate RMSNorm store followed by an FP32 sum.
+        a_rms = r.to(tl.float32) + a_rms.to(a_.dtype).to(tl.float32)
 
     tl.store(
         output_ptr + input_start + offsets,
@@ -115,8 +120,12 @@ def fused_rmsnorm_kernel(
     )
 
 
-def fused_rmsnorm(x, weight, eps, inplace=False):
+def fused_rmsnorm(x, weight, eps, inplace=False, *, post_add=None):
     assert len(x.shape) == 2
+    if post_add is not None:
+        assert post_add.shape == x.shape and post_add.dtype == x.dtype
+        assert post_add.device == x.device and post_add.is_contiguous()
+        assert x.is_contiguous()
     if inplace:
         output = x
     else:
@@ -131,6 +140,12 @@ def fused_rmsnorm(x, weight, eps, inplace=False):
     }
 
     fused_rmsnorm_kernel[(bs,)](
-        output, x, weight, eps=eps, hidden_dim=hidden_dim, **config
+        output,
+        x,
+        weight,
+        eps=eps,
+        hidden_dim=hidden_dim,
+        post_add_ptr=post_add,
+        **config,
     )
     return output
