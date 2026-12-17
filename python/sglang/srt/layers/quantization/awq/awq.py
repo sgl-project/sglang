@@ -16,9 +16,9 @@ from sglang.srt.layers.quantization.base_config import (
     QuantizeMethodBase,
 )
 from sglang.srt.layers.quantization.marlin_utils import (
+    check_awq_moe_marlin_supports_layer,
     check_marlin_supported,
     check_marlin_supports_layer,
-    check_moe_marlin_supports_layer,
     verify_marlin_supported,
 )
 from sglang.srt.layers.quantization.unquant import UnquantizedLinearMethod
@@ -508,9 +508,7 @@ class AWQMarlinConfig(QuantizationConfig):
                 return None
             from sglang.srt.layers.quantization.moe_wna16 import MoeWNA16Config
 
-            if not check_moe_marlin_supports_layer(
-                layer, self.group_size, auto_only=True
-            ):
+            if not check_awq_moe_marlin_supports_layer(layer, self.group_size):
                 logger.warning_once(
                     f"Layer '{prefix}' is not supported by AWQMoeMarlin. "
                     "Falling back to Moe WNA16 kernels."

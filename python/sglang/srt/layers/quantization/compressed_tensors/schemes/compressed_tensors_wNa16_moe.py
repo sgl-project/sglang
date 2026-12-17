@@ -371,10 +371,11 @@ class CompressedTensorsWNA16MoE(CompressedTensorsMoEScheme):
                 requires_grad=False,
             )
 
+        w13_size_k = layer.w13_weight_packed.shape[1] * self.packed_factor
         marlin_w13_qweight = gptq_marlin_moe_repack(
             layer.w13_weight_packed,
             layer.w13_g_idx_sort_indices,
-            layer.w13_weight_packed.shape[1] * self.packed_factor,
+            w13_size_k,
             layer.w13_weight_packed.shape[2],
             self.num_bits,
         )
@@ -390,7 +391,7 @@ class CompressedTensorsWNA16MoE(CompressedTensorsMoEScheme):
         # Repack scales
         marlin_w13_scales = marlin_moe_permute_scales(
             layer.w13_weight_scale,
-            layer.w13_weight_packed.shape[2],
+            w13_size_k,
             layer.w13_weight_scale.shape[2],
             self.group_size,
         )

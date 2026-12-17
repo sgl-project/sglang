@@ -162,6 +162,76 @@ class TestFusedMarlinMoe(CustomTestCase):
             raise unittest.SkipTest("This test requires a CUDA device.")
         torch.set_default_device("cuda")
 
+    def test_awq_checkpoint_with_narrow_experts(self):
+        from sglang.srt.layers.moe.fused_moe_triton import FusedMoE
+        from sglang.srt.layers.moe.moe_runner import MoeRunnerConfig
+        from sglang.srt.layers.quantization.auto_round import AutoRoundConfig
+        from sglang.srt.layers.quantization.awq import AWQMarlinConfig, AWQMoEMethod
+        from sglang.srt.layers.quantization.utils import quantize_weights
+        from sglang.test.test_marlin_utils import awq_pack
+
+        def awq_config(group):
+            return AWQMarlinConfig.from_config(
+                dict(quant_method="awq", bits=4, group_size=group, zero_point=True)
+            )
+
+        hidden = 256
+        rng = torch.Generator(device="cuda").manual_seed(17)
+        for intermediate, config in (
+            (128, awq_config(128)),
+            (32, awq_config(32)),
+            (
+                160,
+                AutoRoundConfig(4, 32, sym=False, packing_format="auto_round:auto_awq"),
+            ),
+        ):
+            group = config.group_size
+            with self.subTest(intermediate=intermediate, group=group):
+                layer = FusedMoE.__new__(FusedMoE)
+                torch.nn.Module.__init__(layer)
+                layer.hidden_size = hidden
+                layer.intermediate_size_per_partition = intermediate
+                layer.moe_runner_config = MoeRunnerConfig()
+                method = config.get_quant_method(layer, "experts")
+                self.assertIsInstance(method, AWQMoEMethod)
+                method.create_weights(layer, 1, hidden, intermediate, torch.half)
+                refs = []
+                for name, k, n in (
+                    ("w13", hidden, 2 * intermediate),
+                    ("w2", intermediate, hidden),
+                ):
+                    w = torch.randn(k, n, generator=rng, dtype=torch.half) / k**0.5
+                    ref, q, scales, zeros = quantize_weights(
+                        w, scalar_types.uint4, group, zero_points=True
+                    )
+                    refs.append(ref.float())
+                    getattr(layer, name + "_qweight")[0].copy_(awq_pack(q, 4, k, n))
+                    getattr(layer, name + "_scales")[0].copy_(scales)
+                    getattr(layer, name + "_qzeros")[0].copy_(
+                        awq_pack(zeros, 4, k // group, n)
+                    )
+                method.process_weights_after_loading(layer)
+                x = torch.randn(8, hidden, generator=rng, dtype=torch.half)
+                gate, up = (x.float() @ refs[0]).chunk(2, dim=-1)
+                expected = (torch.nn.functional.silu(gate) * up) @ refs[1]
+                routing = torch.ones(8, 1)
+                actual = fused_marlin_moe(
+                    x,
+                    layer.w13_qweight,
+                    layer.w2_qweight,
+                    layer.w13_scales,
+                    layer.w2_scales,
+                    routing,
+                    routing,
+                    torch.zeros_like(routing, dtype=torch.int32),
+                    w1_zeros=layer.w13_qzeros,
+                    w2_zeros=layer.w2_qzeros,
+                    num_bits=4,
+                )
+                torch.testing.assert_close(
+                    actual.float(), expected, atol=0.01, rtol=0.01
+                )
+
     def test_fp8_w8a16_moe(self):
         from types import SimpleNamespace
 
