@@ -6,68 +6,58 @@ use std::collections::HashMap;
 use dynamo_renderer::{OAIChatLikeRequest, PromptFormatter};
 use serde_json::Value;
 
+use super::ModelReasoningHooks;
 use super::pydantic_dump::normalize_tools;
 use crate::py::py_truthy;
-use crate::reasoning::{normalized_request_effort, requested_thinking};
 use crate::render::RenderError;
+use crate::render::template::{
+    ChatInput, explicit_jinja_continuation, finish_jinja_continuation, template_reasoning_args,
+};
 
-/// `apply_chat_template` arguments SGLang passes itself.
+/// `apply_chat_template` arguments SGLang passes itself: as kwargs they fail the
+/// render with 400 (Python `ValueError` / `TypeError`).
 const RESERVED_KWARGS: &[&str] = &[
     "add_generation_prompt",
-    "chat_template",
-    "continue_final_message",
     "conversation",
     "messages",
-    "return_assistant_tokens_mask",
     "return_dict",
     "tokenize",
     "tools",
 ];
 
-/// `apply_chat_template` flags that default to `False`.
-const DEFAULT_FALSE_KWARGS: &[&str] = &["continue_final_message", "return_assistant_tokens_mask"];
+/// `apply_chat_template` args that trigger Python tokenization/template overrides
+/// or require Python fallback when present in `kwargs`.
+const TOKENIZATION_KWARGS: &[&str] = &[
+    "truncation",
+    "max_length",
+    "padding",
+    "return_tensors",
+    "tokenizer_kwargs",
+];
 
 /// Dynamo's own template context, which `chat_template_kwargs` cannot override
 /// as they override `apply_chat_template`'s special tokens in Python.
 const CONTEXT_TOKENS: &[&str] = &["bos_token", "eos_token", "unk_token"];
 
-#[derive(Clone, Copy)]
-pub(super) enum ChatTemplateKwargMode {
-    /// Request-supplied `chat_template` fails; server-default `chat_template` declines.
-    RejectRequestDeclineDefault,
-    /// Any `chat_template` kwarg declines.
-    DeclineAny,
-    /// Any `chat_template` kwarg fails.
-    FailAny,
+/// How `validate_jinja_kwargs` handles `TOKENIZATION_KWARGS`.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(in crate::render) enum TokenizationKwargMode {
+    /// Known non-lossy Jinja checkpoints call `apply_chat_template(tokenize=False)`,
+    /// which consumes these parameters without exposing them to Jinja.
+    Strip,
 }
 
-#[derive(Clone, Copy)]
-pub(super) enum DefaultFalseKwargMode {
-    /// Falsy values are stripped; truthy values follow `fail_reserved`.
-    StripFalsy,
-    /// Truthy values fail; falsy values decline.
-    FailTruthyDeclineFalsy,
-    /// Falsy and truthy values both follow `fail_reserved`.
-    AsReserved,
-}
-
-#[derive(Clone, Copy)]
-pub(super) struct KwargsPolicy {
-    pub chat_template: ChatTemplateKwargMode,
-    pub default_false: DefaultFalseKwargMode,
-    pub fail_reserved: bool,
-    pub reject_context_tokens: bool,
-}
-
-fn validate_jinja_kwargs(
+/// Validate `chat_template_kwargs` against `apply_chat_template`'s reserved kwargs,
+/// continuation/mask flags, `documents`, template overrides, and tokenization args.
+/// Returns whether `continue_final_message` was truthy in `kwargs`.
+pub(in crate::render) fn validate_jinja_kwargs(
     request: &Value,
     kwargs: &mut HashMap<String, Value>,
-    policy: KwargsPolicy,
-) -> Result<(), RenderError> {
-    if matches!(
-        policy.chat_template,
-        ChatTemplateKwargMode::RejectRequestDeclineDefault
-    ) && request["chat_template_kwargs"]
+    add_generation_prompt: bool,
+    tokenization_kwargs: TokenizationKwargMode,
+    reject_context_tokens: bool,
+) -> Result<bool, RenderError> {
+    if request["chat_template_kwargs"]
         .as_object()
         .is_some_and(|own| own.contains_key("chat_template"))
     {
@@ -75,108 +65,85 @@ fn validate_jinja_kwargs(
             "Request-supplied chat_template is not allowed.".into(),
         ));
     }
-    if matches!(policy.default_false, DefaultFalseKwargMode::StripFalsy) {
-        for key in DEFAULT_FALSE_KWARGS {
-            if kwargs.get(*key).is_some_and(|value| !py_truthy(value)) {
+    if let Some(key) = RESERVED_KWARGS
+        .iter()
+        .find(|key| kwargs.contains_key(**key))
+    {
+        return Err(RenderError::Failed(format!("chat_template_kwargs.{key}")));
+    }
+    let continuation = kwargs
+        .remove("continue_final_message")
+        .is_some_and(|value| py_truthy(&value));
+    let mask = kwargs
+        .remove("return_assistant_tokens_mask")
+        .is_some_and(|value| py_truthy(&value));
+    if continuation && (add_generation_prompt || mask) {
+        return Err(RenderError::Failed(
+            "continue_final_message is incompatible with add_generation_prompt or an assistant mask"
+                .into(),
+        ));
+    }
+    if mask {
+        return Err(RenderError::Failed(
+            "return_assistant_tokens_mask requires return_dict=True".into(),
+        ));
+    }
+    // `render_jinja_template` raises unless `documents` iterates as dicts.
+    if !valid_documents(kwargs.get("documents").unwrap_or(&Value::Null)) {
+        return Err(RenderError::Failed(
+            "chat_template_kwargs.documents must iterate as objects".into(),
+        ));
+    }
+    if kwargs.contains_key("chat_template") {
+        return Err(RenderError::Declined(
+            "chat_template_kwargs.chat_template".into(),
+        ));
+    }
+    match tokenization_kwargs {
+        TokenizationKwargMode::Strip => {
+            for key in TOKENIZATION_KWARGS {
                 kwargs.remove(*key);
             }
         }
     }
-    let mut first_declined: Option<&str> = None;
-    for key in RESERVED_KWARGS {
-        let Some(value) = kwargs.get(*key) else {
-            continue;
-        };
-        let fail = match *key {
-            "chat_template" => matches!(policy.chat_template, ChatTemplateKwargMode::FailAny),
-            k if DEFAULT_FALSE_KWARGS.contains(&k) => match policy.default_false {
-                DefaultFalseKwargMode::FailTruthyDeclineFalsy => py_truthy(value),
-                DefaultFalseKwargMode::StripFalsy | DefaultFalseKwargMode::AsReserved => {
-                    policy.fail_reserved
-                }
-            },
-            _ => policy.fail_reserved,
-        };
-        if fail {
-            return Err(RenderError::Failed(format!("chat_template_kwargs.{key}")));
-        }
-        first_declined.get_or_insert(key);
-    }
-    if let Some(key) = first_declined {
-        return Err(RenderError::Declined(format!("chat_template_kwargs.{key}")));
-    }
-    // `render_jinja_template` raises unless `documents` iterates as dicts.
-    if !valid_documents(kwargs.get("documents").unwrap_or(&Value::Null)) {
-        return Err("chat_template_kwargs.documents must iterate as objects".into());
-    }
-    if policy.reject_context_tokens
+    if reject_context_tokens
         && let Some(key) = CONTEXT_TOKENS.iter().find(|key| kwargs.contains_key(**key))
     {
         return Err(RenderError::Declined(format!("chat_template_kwargs.{key}")));
     }
-    Ok(())
+    Ok(continuation)
 }
 
-pub(super) type NormalizeKwargsFn = fn(&mut HashMap<String, Value>, &mut Option<Value>, &Value);
-
-/// The kwargs SGLang's Jinja models render with: the request's, over its
-/// effort, filled in by the server's defaults.
+/// The kwargs SGLang's Jinja models render with: request kwargs over request
+/// effort, filled in by server defaults, validated via `validate_jinja_kwargs`.
+/// Returns `(args, kwargs_continue_final_message)`.
 pub(super) fn prepare_model_jinja_args(
     request: &Value,
     defaults: &HashMap<String, Value>,
-    policy: KwargsPolicy,
-    normalize_kwargs: Option<NormalizeKwargsFn>,
-) -> Result<HashMap<String, Value>, RenderError> {
-    let mut kwargs: HashMap<String, Value> = match &request["chat_template_kwargs"] {
-        Value::Null => HashMap::new(),
-        Value::Object(kwargs) => kwargs.clone().into_iter().collect(),
-        _ => return Err("chat_template_kwargs must be an object".into()),
-    };
-    // `normalize_reasoning_inputs`.
-    if let Some(thinking) = requested_thinking(request) {
-        kwargs.entry("thinking".into()).or_insert(thinking.into());
-        kwargs
-            .entry("enable_thinking".into())
-            .or_insert(thinking.into());
+    input: ChatInput,
+    hooks: ModelReasoningHooks,
+    reject_context_tokens: bool,
+) -> Result<(HashMap<String, Value>, bool), RenderError> {
+    let (mut kwargs, effort) = template_reasoning_args(request, defaults, hooks)?;
+    let continuation = validate_jinja_kwargs(
+        request,
+        &mut kwargs,
+        input.format().unwrap_or(true),
+        TokenizationKwargMode::Strip,
+        reject_context_tokens,
+    )?;
+    if let Some(effort) = effort {
+        kwargs.entry("reasoning_effort".into()).or_insert(effort);
     }
-    let request_effort = normalized_request_effort(request)?;
-    // `_convert_to_internal_request`: the kwargs effort replaces the request's.
-    let mut effort = kwargs
-        .remove("reasoning_effort")
-        .filter(|effort| !effort.is_null())
-        .or(request_effort);
-    if let Some(normalize) = normalize_kwargs {
-        normalize(&mut kwargs, &mut effort, &request["thinking"]);
-    }
-    // `_process_messages`: the defaults fill in the kwargs, and a default effort
-    // stands in for a missing one.
-    for (key, value) in defaults {
-        kwargs.entry(key.clone()).or_insert_with(|| value.clone());
-    }
-    if (normalize_kwargs.is_none() || !defaults.is_empty()) && effort.is_none() {
-        effort = kwargs
-            .get("reasoning_effort")
-            .filter(|effort| !effort.is_null())
-            .cloned();
-    }
-    if let Some(normalize) = normalize_kwargs
-        && !defaults.is_empty()
-    {
-        normalize(&mut kwargs, &mut effort, &request["thinking"]);
-    }
-    validate_jinja_kwargs(request, &mut kwargs, policy)?;
-    // `_apply_jinja_template`: the kwargs override the effort, a default one included.
-    let mut args: HashMap<String, Value> = effort
-        .map(|effort| ("reasoning_effort".to_owned(), effort))
-        .into_iter()
-        .collect();
-    args.extend(kwargs);
-    Ok(args)
+    Ok((kwargs, continuation))
 }
 
 /// `_process_messages`: the request tools as `Tool.model_dump()` gives them; only
 /// the named tool for a named `tool_choice`, and none for `"none"`.
-pub(super) fn template_tools(request: &Value) -> Result<Option<Vec<Value>>, String> {
+pub(super) fn template_tools(
+    request: &Value,
+    input: ChatInput,
+) -> Result<Option<Vec<Value>>, String> {
     let choice = &request["tool_choice"];
     let Some(raw_tools) = request["tools"]
         .as_array()
@@ -187,7 +154,7 @@ pub(super) fn template_tools(request: &Value) -> Result<Option<Vec<Value>>, Stri
     if choice == "none" {
         return Ok(None);
     }
-    let mut tools = normalize_tools(raw_tools)?;
+    let mut tools = normalize_tools(raw_tools, input)?;
     if choice.is_object() {
         tools.retain(|tool| tool["function"]["name"] == choice["function"]["name"]);
     }
@@ -210,7 +177,7 @@ pub(super) fn join_text_parts(message: &mut Value) {
 
 /// `render_jinja_template`: Python iterates `documents` and requires each item
 /// to be a dict, so only an empty string or object passes besides a list of objects.
-fn valid_documents(documents: &Value) -> bool {
+pub(in crate::render) fn valid_documents(documents: &Value) -> bool {
     match documents {
         Value::Null => true,
         Value::Array(items) => items.iter().all(Value::is_object),
@@ -222,7 +189,7 @@ fn valid_documents(documents: &Value) -> bool {
 
 /// Whether `value` holds a negative zero: serde_json reads JSON `-0` as `-0.0`,
 /// where the engine's orjson reads the integer `0`.
-pub(super) fn has_negative_zero(value: &Value) -> bool {
+pub(in crate::render) fn has_negative_zero(value: &Value) -> bool {
     match value {
         Value::Number(number) => number
             .as_f64()
@@ -236,7 +203,7 @@ pub(super) fn has_negative_zero(value: &Value) -> bool {
 /// Whether `value` holds a number Dynamo's serde_json prints unlike Python's
 /// `json.dumps`: floats in exponent notation (`1e-06`, `1e+16`), integers
 /// beyond 64 bits, and negative zero, which serde_json also reads from `-0`.
-pub(super) fn prints_unlike_python(value: &Value) -> bool {
+pub(in crate::render) fn prints_unlike_python(value: &Value) -> bool {
     match value {
         Value::Number(number) => number.as_f64().is_some_and(|f| {
             let positive_zero = f == 0.0 && f.is_sign_positive();
@@ -248,59 +215,62 @@ pub(super) fn prints_unlike_python(value: &Value) -> bool {
     }
 }
 
-pub(super) fn render_model_jinja(
-    formatter: &PromptFormatter,
-    message_context: Option<&str>,
-    messages: Vec<Value>,
-    tools: Option<Vec<Value>>,
-    mut args: HashMap<String, Value>,
-) -> Result<String, RenderError> {
-    let PromptFormatter::OAI(formatter) = formatter;
-    let messages = match message_context {
-        Some(context) => {
-            args.insert(context.into(), Value::Array(messages));
-            Vec::new()
-        }
-        None => messages,
-    };
-    formatter
-        .render(&TemplateRequest {
-            messages,
-            tools,
-            args,
-        })
-        .map_err(|error| RenderError::Failed(format!("{error:#}")))
-}
-
 /// Dynamo's HF formatter rewrites message contents (joining text parts or
 /// wrapping strings in lists). SGLang has already normalized them, so restore
 /// that context immediately before evaluating the template. Generic callers
 /// without this private context keep Dynamo's normal rendering path. Returns the
 /// context key: `name`, lengthened until the template does not mention it.
 pub(crate) fn preserve_messages(config: &mut Value, name: &str) -> String {
-    let source = config["chat_template"].to_string();
+    wrap_context(config, name, |key| format!("{{% set messages = {key} %}}"))
+}
+
+fn wrap_context(config: &mut Value, name: &str, bindings: impl FnOnce(&str) -> String) -> String {
+    let source = config["chat_template"].as_str().unwrap_or_default();
     let mut context = name.to_owned();
     while source.contains(&context) {
         context.push('_');
     }
-    let wrap = |template: &mut Value| {
-        if let Some(source) = template.as_str() {
-            *template = format!(
-                "{{% if {context} is defined %}}{{% set messages = {context} %}}{{% endif +%}}{source}"
-            )
-            .into();
-        }
-    };
-    match &mut config["chat_template"] {
-        template @ Value::String(_) => wrap(template),
-        Value::Array(templates) => {
-            for templates in templates.iter_mut().filter_map(Value::as_object_mut) {
-                templates.values_mut().for_each(wrap);
-            }
-        }
-        _ => {}
+    let bindings = bindings(&context);
+    if let Some(source) = config["chat_template"].as_str() {
+        config["chat_template"] =
+            format!("{{% if {context} is defined %}}{bindings}{{% endif +%}}{source}").into();
     }
     context
+}
+
+/// Render a model-specific Jinja prompt with optional preserved message context
+/// and Transformers `continue_final_message` handling.
+pub(super) fn render_model_jinja(
+    formatter: &PromptFormatter,
+    message_context: Option<&str>,
+    mut messages: Vec<Value>,
+    tools: Option<Vec<Value>>,
+    mut args: HashMap<String, Value>,
+    format: Option<bool>,
+    kwargs_continuation: bool,
+) -> Result<String, RenderError> {
+    let final_text = explicit_jinja_continuation(format, kwargs_continuation, &mut messages)?;
+    let add_generation_prompt = format.unwrap_or(true);
+    let PromptFormatter::OAI(formatter) = formatter;
+    let mut prompt = match message_context {
+        Some(context) => {
+            args.insert(context.into(), Value::Array(messages));
+            formatter.render(&PreservedRefRequest {
+                tools: tools.as_deref(),
+                args: &args,
+                add_generation_prompt,
+            })
+        }
+        None => formatter.render(&TemplateRequest {
+            messages,
+            tools,
+            args,
+            add_generation_prompt,
+        }),
+    }
+    .map_err(|error| format!("{error:#}"))?;
+    finish_jinja_continuation(&mut prompt, final_text)?;
+    Ok(prompt)
 }
 
 /// The template context SGLang builds, as the request Dynamo renders.
@@ -308,6 +278,7 @@ struct TemplateRequest {
     messages: Vec<Value>,
     tools: Option<Vec<Value>>,
     args: HashMap<String, Value>,
+    add_generation_prompt: bool,
 }
 
 impl OAIChatLikeRequest for TemplateRequest {
@@ -324,10 +295,40 @@ impl OAIChatLikeRequest for TemplateRequest {
     }
 
     fn should_add_generation_prompt(&self) -> bool {
-        true
+        self.add_generation_prompt
     }
 
     fn chat_template_args(&self) -> Option<&HashMap<String, Value>> {
         Some(&self.args)
+    }
+}
+
+/// Borrowed preserved-context request where messages travel in `args` under the
+/// [`preserve_messages`] key.
+pub(in crate::render) struct PreservedRefRequest<'a> {
+    pub tools: Option<&'a [Value]>,
+    pub args: &'a HashMap<String, Value>,
+    pub add_generation_prompt: bool,
+}
+
+impl OAIChatLikeRequest for PreservedRefRequest<'_> {
+    fn model(&self) -> String {
+        String::new()
+    }
+
+    fn messages(&self) -> minijinja::Value {
+        minijinja::Value::from(Vec::<minijinja::Value>::new())
+    }
+
+    fn tools(&self) -> Option<minijinja::Value> {
+        self.tools.map(minijinja::Value::from_serialize)
+    }
+
+    fn should_add_generation_prompt(&self) -> bool {
+        self.add_generation_prompt
+    }
+
+    fn chat_template_args(&self) -> Option<&HashMap<String, Value>> {
+        Some(self.args)
     }
 }

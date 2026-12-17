@@ -13,8 +13,8 @@ use serde_json::Value;
 use sglang_processor::dynamo_renderer::RenderedPrompt;
 use sglang_processor::dynamo_tokenizers::EncodeSegment;
 use sglang_processor::{
-    ChatFormatter, ChatFormatterOptions, DynamoTokenizer, TemplateArgs, TextTokenizer,
-    extract_images, extract_videos, resolve_tokenizer_file, select_chat_formatter,
+    ChatFormatter, ChatFormatterOptions, DynamoTokenizer, TemplateArgs, TemplateError,
+    TextTokenizer, extract_images, extract_videos, resolve_tokenizer_file, select_chat_formatter,
 };
 
 #[test]
@@ -85,6 +85,7 @@ fn check(fixture: &Value) {
             override_formatter.as_ref().unwrap_or(&default_formatter),
             tokenizer.as_ref(),
             encoder.as_ref(),
+            fixture["multimodal"] == true,
             case,
         );
         // `known_gap` marks a divergence the processor cannot fix itself, such as one
@@ -102,38 +103,74 @@ fn check_case(
     formatter: &ChatFormatter,
     tokenizer: Option<&DynamoTokenizer>,
     encoder: Option<&ChatFormatter>,
+    multimodal: bool,
     case: &Value,
 ) -> Result<(), String> {
     let defaults: HashMap<String, Value> = (case["default_chat_template_kwargs"].as_object())
         .map(|defaults| defaults.clone().into_iter().collect())
         .unwrap_or_default();
     let request = &case["request"];
-    // A plain Jinja template has no SGLang request path; the server's `render_chat`
-    // renders it through the template.
-    let rendered = if case["with_images"] == true {
-        (formatter.render_request_with_media(request.clone(), &defaults))
-            .map(|rendered| (rendered.prompt, rendered.prefix, Some(rendered.media)))
-            .map_err(|error| error.to_string())
-    } else if matches!(formatter, ChatFormatter::HuggingFace { .. }) {
+    enum CaseError {
+        Rejected(String),
+        Declined(String),
+    }
+
+    impl CaseError {
+        fn into_string(self) -> String {
+            match self {
+                Self::Rejected(msg) => msg,
+                Self::Declined(msg) => format!("the parity renderer declines {msg}"),
+            }
+        }
+    }
+
+    let classify = |error: TemplateError| match error {
+        TemplateError::NeedsRenderFallback { message } => CaseError::Declined(message),
+        other => CaseError::Rejected(other.to_string()),
+    };
+
+    let typed_fallback = || {
         serde_json::from_value(request.clone())
-            .map_err(|error| error.to_string())
+            .map_err(|error| CaseError::Rejected(error.to_string()))
             .and_then(|typed| {
                 (formatter.render_template(&typed, &TemplateArgs::new(request, &defaults)))
                     .map(|(prompt, prefix)| (prompt, prefix, None))
-                    .map_err(|error| error.to_string())
+                    .map_err(classify)
             })
-    } else {
-        (formatter.render_request(request.clone(), &defaults))
-            .map(|(prompt, prefix)| (prompt, prefix, None))
-            .map_err(|error| error.to_string())
     };
-    if !case["error"].is_null() {
+    let rendered = if case["with_images"] == true {
+        (formatter.render_request_with_media(request.clone(), &defaults))
+            .map(|rendered| (rendered.prompt, rendered.prefix, Some(rendered.media)))
+            .map_err(classify)
+    } else if matches!(formatter, ChatFormatter::HuggingFace { .. }) {
+        typed_fallback()
+    } else {
+        match formatter.render_request(request.clone(), &defaults) {
+            Ok((prompt, prefix)) => Ok((prompt, prefix, None)),
+            Err(TemplateError::NeedsRenderFallback { .. }) if multimodal => typed_fallback(),
+            Err(error) => Err(classify(error)),
+        }
+    };
+    if let Some(expected_error) = case["error"].as_str() {
         return match rendered {
-            Ok(_) => Err("SGLang rejects this request".into()),
-            Err(_) => Ok(()),
+            Ok(_) => Err(format!("SGLang rejects this request ({expected_error})")),
+            Err(CaseError::Rejected(msg)) if !msg.is_empty() => Ok(()),
+            Err(CaseError::Rejected(_)) => Err(format!(
+                "expected non-empty rejection message for `{expected_error}`"
+            )),
+            Err(CaseError::Declined(reason))
+                if (expected_error.contains("Model only supports text input")
+                    && (reason.contains("media") || reason.contains("non-text")))
+                    || reason.starts_with("Kimi K3") =>
+            {
+                Ok(())
+            }
+            Err(CaseError::Declined(reason)) => Err(format!(
+                "expected rejection matching `{expected_error}`, got fallback decline `{reason}`"
+            )),
         };
     }
-    let (prompt, prefix, images) = rendered?;
+    let (prompt, prefix, images) = rendered.map_err(CaseError::into_string)?;
     let text = prompt.as_str().to_owned() + &prefix;
     if text != case["prompt"] {
         return Err(format!("prompt differs: {text}"));
@@ -217,6 +254,7 @@ fn formatter_options(fixture: &Value, source: &str) -> ChatFormatterOptions {
         tokenizer_path: source.into(),
         revision: fixture["revision"].as_str().map(str::to_owned),
         tool_call_parser: fixture["tool_call_parser"].as_str().map(str::to_owned),
+        reasoning_parser: fixture["reasoning_parser"].as_str().map(str::to_owned),
         chat_template: fixture["chat_template_name"].as_str().map(str::to_owned),
         ..Default::default()
     }

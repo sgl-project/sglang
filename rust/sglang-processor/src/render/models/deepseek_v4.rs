@@ -20,6 +20,7 @@ use super::pydantic_dump::{continues_final_message, function_dump};
 use crate::chat_protocol::pydantic_bool;
 use crate::py::python_json_compact;
 use crate::reasoning::{normalized_request_effort, requested_thinking};
+use crate::render::template::ChatInput;
 
 /// The checkpoint tokenizer's image token; recipe's bundled tokenizer spells it `<｜image｜>`.
 const IMAGE_TOKEN: &str = "<｜deepseek_image｜>";
@@ -440,7 +441,7 @@ fn handler_tools(request: &Value) -> Result<Option<Vec<Value>>, String> {
 
 /// `Tool.model_dump()`, with the null fields `serving_deepseek_recipe` strips left out.
 fn tool_dump(tool: &Value) -> Result<Value, String> {
-    let mut function = function_dump(tool)?;
+    let mut function = function_dump(tool, ChatInput::Chat)?;
     function.retain(|_, value| !value.is_null());
     let mut dump = Map::new();
     dump.insert(

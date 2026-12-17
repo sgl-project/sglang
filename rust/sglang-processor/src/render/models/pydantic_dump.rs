@@ -7,6 +7,7 @@ use super::schema_types::{needs_type_normalization, normalize_json_schema_types}
 pub(crate) use crate::chat_protocol::pydantic_bool;
 use crate::chat_protocol::pydantic_int;
 use crate::render::RenderError;
+use crate::render::template::ChatInput;
 
 /// The request's `continue_final_message`, coerced as pydantic's `bool`.
 pub fn continues_final_message(request: &Value) -> Result<bool, String> {
@@ -111,7 +112,7 @@ pub(in crate::render) fn validated_tools(
     let mut prepared = Vec::with_capacity(declarations.len());
     let mut first_regex_tool = None;
     for (index, (tool, fields)) in declarations.into_iter().enumerate() {
-        let function = dump_function(tool, fields);
+        let function = dump_function(tool, fields, ChatInput::Chat);
         if validate_schema_structure(index, &function["parameters"])? {
             first_regex_tool.get_or_insert(index);
         }
@@ -338,6 +339,20 @@ pub(crate) fn split_continuation(messages: &mut Vec<Value>, continuing: bool) ->
     String::new()
 }
 
+/// Explicit /tokenize keeps the original turns unless a top-level continuation
+/// was requested, as in Python's _apply_jinja_template.
+pub(in crate::render) fn split_jinja_continuation(
+    messages: &mut Vec<Value>,
+    continuing: bool,
+    format: Option<bool>,
+) -> String {
+    if format.is_none() || continuing {
+        split_continuation(messages, continuing)
+    } else {
+        String::new()
+    }
+}
+
 /// Lowercase roles, promote assistant `reasoning` (`_reasoning_alias`), drop
 /// unknown/null fields, and blank null content.
 pub(in crate::render) fn engine_message(message: &Value) -> Value {
@@ -414,8 +429,8 @@ pub(super) fn tool_arguments(message: &mut Value) -> impl Iterator<Item = &mut V
 }
 
 /// `Tool.model_dump()`, preserving `type` and optional `defer_loading`.
-pub(in crate::render) fn tool_model_dump(tool: &Value) -> Result<Value, String> {
-    let function = function_dump(tool)?;
+pub(in crate::render) fn tool_model_dump(tool: &Value, input: ChatInput) -> Result<Value, String> {
+    let function = function_dump(tool, input)?;
     build_tool_dump(tool, function)
 }
 
@@ -433,8 +448,14 @@ fn build_tool_dump(tool: &Value, function: Map<String, Value>) -> Result<Value, 
 }
 
 /// `Tool.model_dump()` for each request tool; the encoder serializes it verbatim.
-pub(in crate::render) fn normalize_tools(tools: &[Value]) -> Result<Vec<Value>, String> {
-    tools.iter().map(tool_model_dump).collect()
+pub(in crate::render) fn normalize_tools(
+    tools: &[Value],
+    input: ChatInput,
+) -> Result<Vec<Value>, String> {
+    tools
+        .iter()
+        .map(|tool| tool_model_dump(tool, input))
+        .collect()
 }
 
 /// `protocol.py::validate_assistant_tool_call_names`: every assistant tool call
@@ -494,14 +515,14 @@ pub(in crate::render) fn parse_tool_arguments(message: &mut Value) -> Result<(),
 /// and `_validate_request`'s schema-type normalization. `Function._serialize`
 /// keeps the keys in the order the client sent them, then the rest as declared,
 /// and leaves out an unset `strict` or `defer_loading`.
-pub(super) fn function_dump(tool: &Value) -> Result<Map<String, Value>, String> {
-    Ok(dump_function(tool, function_fields(tool)?))
+pub(crate) fn function_dump(tool: &Value, input: ChatInput) -> Result<Map<String, Value>, String> {
+    Ok(dump_function(tool, function_fields(tool)?, input))
 }
 
-fn dump_function(tool: &Value, fields: FunctionFields<'_>) -> Map<String, Value> {
+fn dump_function(tool: &Value, fields: FunctionFields<'_>, input: ChatInput) -> Map<String, Value> {
     let f = &tool["function"];
     let mut parameters = f["parameters"].clone();
-    normalize_json_schema_types(&mut parameters);
+    input.normalize_schema(&mut parameters);
     let declared = [
         ("description", Some(f["description"].clone())),
         ("name", Some(fields.name.into())),

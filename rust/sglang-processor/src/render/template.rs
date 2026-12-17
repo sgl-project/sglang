@@ -1,6 +1,6 @@
-//! The kwargs SGLang's `_process_messages` hands a template without an SGLang
-//! request path (Jinja, Dynamo's encoders, legacy conversations), and its
-//! `_handle_last_assistant_message`.
+//! Shared request-to-template argument resolution (`TemplateArgs`,
+//! `template_reasoning_args`), `continue_final_message` handling, and legacy
+//! reasoning request rendering.
 
 use std::collections::HashMap;
 
@@ -8,9 +8,12 @@ use dynamo_protocols::types::{ChatCompletionRequestMessage, CreateChatCompletion
 use dynamo_renderer::RenderedPrompt;
 use serde_json::Value;
 
-use super::models::{continues_final_message, split_continuation, tool_model_dump};
+use super::models::{
+    ModelReasoningHooks, continues_final_message, split_jinja_continuation, tool_model_dump,
+};
 use super::{
-    ChatFormatter, TemplateArgsRequest, TemplateError, requested_effort, requested_thinking,
+    ChatFormatter, RenderError, TemplateArgsRequest, TemplateError, reject_input_ids_for_render,
+    requested_effort, requested_thinking, validate_parser_continuation,
 };
 use crate::reasoning::normalized_request_effort;
 
@@ -18,46 +21,350 @@ use crate::reasoning::normalized_request_effort;
 #[derive(Debug, Clone)]
 pub struct TemplateArgs {
     kwargs: HashMap<String, Value>,
+    effort: Option<Value>,
+    thinking: Option<Value>,
+    explicit_thinking_mode: bool,
+    own_kwargs_effort: Option<Value>,
+    default_effort: Option<Value>,
+    hooks_applied: bool,
     continuing: Result<bool, String>,
     tools: Option<Value>,
 }
 
-impl TemplateArgs {
-    /// The server `defaults`, under the request effort's thinking toggle, under its own
-    /// `chat_template_kwargs`; a default effort wins (`_convert_to_internal_request`).
-    pub fn new(body: &Value, defaults: &HashMap<String, Value>) -> Self {
-        let mut kwargs = defaults.clone();
-        if let Some(thinking) = requested_thinking(body) {
-            kwargs.insert("thinking".into(), thinking.into());
-            kwargs.insert("enable_thinking".into(), thinking.into());
-        }
-        let mut own = body["chat_template_kwargs"]
-            .as_object()
-            .cloned()
-            .unwrap_or_default();
-        // `pop("reasoning_effort", None)`: a null keeps the request's effort.
-        let effort = own
-            .remove("reasoning_effort")
-            .filter(|effort| !effort.is_null())
-            .or_else(|| {
-                normalized_request_effort(body)
-                    .ok()
-                    .flatten()
-                    .or_else(|| requested_effort(body).cloned())
-            });
-        kwargs.extend(own);
-        if let Some(effort) = effort {
-            kwargs.entry("reasoning_effort".into()).or_insert(effort);
-        }
-        Self {
-            kwargs,
-            continuing: continues_final_message(body),
-            tools: jinja_tools(body),
-        }
+#[derive(Clone, Copy)]
+pub(in crate::render) enum ChatInput {
+    Chat,
+}
+
+impl ChatInput {
+    pub(in crate::render) fn normalize_schema(self, parameters: &mut Value) {
+        super::models::normalize_json_schema_types(parameters);
+    }
+
+    pub(in crate::render) fn format(self) -> Option<bool> {
+        None
     }
 }
 
+impl TemplateArgs {
+    /// Resolve `chat_template_kwargs`, thinking toggles, and `reasoning_effort`
+    /// matching `_prepare_reasoning_effort` + `_apply_request_defaults`:
+    /// explicit non-null `chat_template_kwargs.reasoning_effort` beats server
+    /// defaults, while server defaults override top-level `reasoning_effort` and
+    /// backfill an unset effort.
+    /// Retained for hosts expecting an infallible constructor; strict callers
+    /// should use [`Self::try_new`].
+    pub fn new(body: &Value, defaults: &HashMap<String, Value>) -> Self {
+        let (kwargs, effort) =
+            resolve_template_reasoning_args(body, defaults, ModelReasoningHooks::default(), false)
+                .expect("non-strict template_reasoning_args is infallible");
+        Self::build(body, defaults, kwargs, effort, ChatInput::Chat, false)
+    }
+
+    /// Validated template argument preparation for a template without model overrides.
+    pub fn try_new(body: &Value, defaults: &HashMap<String, Value>) -> Result<Self, TemplateError> {
+        reject_input_ids_for_render(body)?;
+        let (kwargs, effort) =
+            template_reasoning_args(body, defaults, ModelReasoningHooks::default())?;
+        Ok(Self::build(
+            body,
+            defaults,
+            kwargs,
+            effort,
+            ChatInput::Chat,
+            false,
+        ))
+    }
+
+    pub(super) fn from_request(
+        body: &Value,
+        defaults: &HashMap<String, Value>,
+        input: ChatInput,
+        hooks: ModelReasoningHooks,
+    ) -> Result<Self, TemplateError> {
+        let (kwargs, effort) = template_reasoning_args(body, defaults, hooks)?;
+        Ok(Self::build(body, defaults, kwargs, effort, input, true))
+    }
+
+    fn build(
+        body: &Value,
+        defaults: &HashMap<String, Value>,
+        kwargs: HashMap<String, Value>,
+        effort: Option<Value>,
+        input: ChatInput,
+        hooks_applied: bool,
+    ) -> Self {
+        let thinking = body.get("thinking").filter(|v| !v.is_null()).cloned();
+        let own_kwargs = body["chat_template_kwargs"].as_object();
+        let explicit_thinking_mode = own_kwargs.is_some_and(|m| m.contains_key("thinking_mode"));
+        let own_kwargs_effort = own_kwargs
+            .and_then(|m| m.get("reasoning_effort"))
+            .filter(|v| !v.is_null())
+            .cloned();
+        let default_effort = defaults.get("reasoning_effort").cloned();
+        Self {
+            kwargs,
+            effort,
+            thinking,
+            explicit_thinking_mode,
+            own_kwargs_effort,
+            default_effort,
+            hooks_applied,
+            continuing: continues_final_message(body),
+            tools: jinja_tools(body, input),
+        }
+    }
+
+    fn apply_hooks(&mut self, hooks: ModelReasoningHooks) -> Result<(), TemplateError> {
+        if self.hooks_applied || hooks == ModelReasoningHooks::default() {
+            return Ok(());
+        }
+        hooks
+            .validate_kwargs_effort(self.own_kwargs_effort.as_ref())
+            .map_err(|message| TemplateError::Renderer { message })?;
+        if hooks.minimax_m3 {
+            if !self.explicit_thinking_mode
+                && let Some(thinking) = &self.thinking
+            {
+                self.kwargs
+                    .insert("thinking_mode".into(), thinking["type"].clone());
+            }
+            let thinking = self.thinking.as_ref().unwrap_or(&Value::Null);
+            super::models::minimax_m3::normalize(&mut self.kwargs, &mut self.effort, thinking);
+            if self.effort.is_none()
+                && !self.kwargs.contains_key("reasoning_effort")
+                && let Some(default_effort) = &self.default_effort
+            {
+                self.kwargs
+                    .insert("reasoning_effort".into(), default_effort.clone());
+                if !default_effort.is_null() {
+                    self.effort = Some(default_effort.clone());
+                }
+            }
+            super::models::minimax_m3::normalize(&mut self.kwargs, &mut self.effort, thinking);
+        }
+        self.hooks_applied = true;
+        Ok(())
+    }
+
+    pub(super) fn into_kwargs(self) -> HashMap<String, Value> {
+        let mut kwargs = self.kwargs;
+        if let Some(effort) = self.effort {
+            kwargs.entry("reasoning_effort".into()).or_insert(effort);
+        }
+        kwargs
+    }
+}
+
+/// `_convert_to_internal_request` followed by the normalization at the start
+/// of `_process_messages`. The request effort and template kwargs stay distinct.
+pub(in crate::render) fn template_reasoning_args(
+    body: &Value,
+    defaults: &HashMap<String, Value>,
+    hooks: ModelReasoningHooks,
+) -> Result<(HashMap<String, Value>, Option<Value>), RenderError> {
+    resolve_template_reasoning_args(body, defaults, hooks, true)
+}
+
+fn resolve_template_reasoning_args(
+    body: &Value,
+    defaults: &HashMap<String, Value>,
+    hooks: ModelReasoningHooks,
+    strict: bool,
+) -> Result<(HashMap<String, Value>, Option<Value>), RenderError> {
+    let mut effort = if strict {
+        normalized_request_effort(body)?
+    } else {
+        normalized_request_effort(body)
+            .ok()
+            .flatten()
+            .or_else(|| requested_effort(body).cloned())
+    };
+    let mut kwargs: HashMap<_, _> = match &body["chat_template_kwargs"] {
+        Value::Null => HashMap::new(),
+        Value::Object(kwargs) => kwargs.clone().into_iter().collect(),
+        _ if !strict => HashMap::new(),
+        _ => return Err("chat_template_kwargs must be an object".into()),
+    };
+    if let Some(thinking) = requested_thinking(body) {
+        for key in ["thinking", "enable_thinking"] {
+            kwargs.entry(key.into()).or_insert(thinking.into());
+        }
+    }
+    // `_prepare_reasoning_effort`: keep explicit non-null kwargs effort so
+    // server `defaults` do not overwrite it; pop explicit null.
+    let kwargs_effort = match kwargs.get("reasoning_effort") {
+        Some(value) if !value.is_null() => Some(value.clone()),
+        Some(_) => {
+            kwargs.remove("reasoning_effort");
+            None
+        }
+        None => None,
+    };
+    if strict {
+        hooks.validate_kwargs_effort(kwargs_effort.as_ref())?;
+    }
+    if let Some(value) = kwargs_effort {
+        effort = Some(value);
+    }
+    hooks.before_defaults(&mut kwargs, &mut effort, body);
+    if !defaults.is_empty() {
+        for (key, value) in defaults {
+            kwargs.entry(key.clone()).or_insert_with(|| value.clone());
+        }
+        if effort.is_none() {
+            effort = kwargs
+                .get("reasoning_effort")
+                .filter(|value| !value.is_null())
+                .cloned();
+        }
+    }
+    hooks.after_defaults(&mut kwargs, &mut effort, body);
+    Ok((kwargs, effort))
+}
+
+fn mark_final_content(content: &mut Value, marker: &str) -> Result<String, TemplateError> {
+    let text = if let Some(parts) = content.as_array_mut() {
+        parts.iter_mut().rev().find_map(|part| part.get_mut("text"))
+    } else {
+        Some(content)
+    };
+    let text = text
+        .filter(|text| text.is_string())
+        .ok_or_else(|| TemplateError::Renderer {
+            message: "continue_final_message requires text in the last message".into(),
+        })?;
+    let original = text.as_str().unwrap_or_default().to_owned();
+    *text = format!("{original}{marker}").into();
+    Ok(original)
+}
+
+const END_MARKER: &str = "CONTINUE_FINAL_MESSAGE_TAG ";
+
+fn mark_jinja_continuation(
+    messages: &mut [Value],
+    continuing: bool,
+) -> Result<Option<String>, TemplateError> {
+    let last = messages.last_mut().ok_or_else(|| TemplateError::Renderer {
+        message: "no messages to render".into(),
+    })?;
+    continuing
+        .then(|| mark_final_content(&mut last["content"], END_MARKER))
+        .transpose()
+}
+
+/// Apply the Transformers `continue_final_message` marker in explicit Jinja mode
+/// after `validate_jinja_kwargs` checked kwarg compatibility.
+pub(in crate::render) fn explicit_jinja_continuation(
+    format: Option<bool>,
+    continuing: bool,
+    messages: &mut [Value],
+) -> Result<Option<String>, RenderError> {
+    if format.is_none() {
+        return Ok(None);
+    }
+    mark_jinja_continuation(messages, continuing).map_err(RenderError::from)
+}
+
+pub(in crate::render) fn finish_jinja_continuation(
+    prompt: &mut String,
+    final_text: Option<String>,
+) -> Result<(), RenderError> {
+    let Some(final_text) = final_text else {
+        return Ok(());
+    };
+    // Transformers' render_jinja_template removes the suffix after the marker.
+    let pos = prompt
+        .rfind(END_MARKER.trim_end())
+        .filter(|&pos| prompt[..pos].contains(final_text.trim()))
+        .ok_or("final message does not appear in the rendered chat")?;
+    let end = if prompt[pos..].starts_with(END_MARKER) {
+        pos
+    } else {
+        prompt[..pos].trim_end().len()
+    };
+    prompt.truncate(end);
+    Ok(())
+}
+
 impl ChatFormatter {
+    pub(super) fn render_legacy_request(
+        &self,
+        body: &Value,
+        defaults: &HashMap<String, Value>,
+        input: ChatInput,
+    ) -> Result<(RenderedPrompt, String), TemplateError> {
+        let Self::Legacy(legacy) = self else {
+            return Err(TemplateError::NeedsRenderFallback {
+                message: "not a legacy formatter".into(),
+            });
+        };
+        legacy
+            .model_hooks
+            .validate_chat_request(body)
+            .map_err(RenderError::Failed)?;
+        let args = self.prepare_template_args(body, defaults, input)?;
+        let continuing = args
+            .continuing
+            .clone()
+            .map_err(|message| TemplateError::Renderer { message })?;
+        let last_is_assistant = body["messages"]
+            .as_array()
+            .and_then(|messages| messages.last())
+            .and_then(|message| message["role"].as_str())
+            .is_some_and(|role| role.eq_ignore_ascii_case("assistant"));
+        let continuing_assistant = continuing && last_is_assistant;
+        if !continuing_assistant
+            && legacy.may_append_reasoning_prefix(&args.kwargs, args.effort.as_ref())
+        {
+            return Err(TemplateError::NeedsRenderFallback {
+                message: "the Python legacy reasoning prefix".into(),
+            });
+        }
+        let add_generation_prompt = input.format().unwrap_or(true);
+        legacy
+            .render_raw_with_continuation(body, defaults, continuing, add_generation_prompt)
+            .map(|prompt| (RenderedPrompt::text(prompt), String::new()))
+    }
+
+    fn effective_hooks(&self) -> ModelReasoningHooks {
+        match self {
+            Self::Legacy(legacy) => legacy.effective_hooks(),
+            Self::MiniMaxM3 { .. } => ModelReasoningHooks::from_model_type(Some("minimax_m3_vl")),
+            _ => ModelReasoningHooks::default(),
+        }
+    }
+
+    fn prepare_template_args(
+        &self,
+        body: &Value,
+        defaults: &HashMap<String, Value>,
+        input: ChatInput,
+    ) -> Result<TemplateArgs, TemplateError> {
+        reject_input_ids_for_render(body)?;
+        TemplateArgs::from_request(body, defaults, input, self.effective_hooks())
+    }
+
+    fn text_part_flattening(&self) -> (bool, bool) {
+        match self {
+            Self::HuggingFace {
+                compat_content_parts,
+                compat_flatten_tool_content,
+                ..
+            } => (
+                *compat_content_parts == Some(false),
+                *compat_flatten_tool_content,
+            ),
+            Self::Beam { .. } => (true, true),
+            Self::Glm53(_, _, content_parts)
+            | Self::Step3p5 { content_parts, .. }
+            | Self::MiniMaxM3 { content_parts, .. } => (*content_parts == Some(false), true),
+            Self::Qwen38 { content_parts, .. } => (!*content_parts, true),
+            Self::KimiK25 { .. } => (false, true),
+            _ => (false, false),
+        }
+    }
+
     /// Render `request` through the formatter's own template as SGLang's chat
     /// layer does, returning the prompt and the `continue_final_message` text.
     pub fn render_template(
@@ -65,34 +372,71 @@ impl ChatFormatter {
         request: &CreateChatCompletionRequest,
         args: &TemplateArgs,
     ) -> Result<(RenderedPrompt, String), TemplateError> {
+        self.render_template_owned(request, args.clone(), None)
+    }
+
+    fn render_template_owned(
+        &self,
+        request: &CreateChatCompletionRequest,
+        mut args: TemplateArgs,
+        format: Option<bool>,
+    ) -> Result<(RenderedPrompt, String), TemplateError> {
+        args.apply_hooks(self.effective_hooks())?;
         let continuing = args
             .continuing
-            .clone()
-            .map_err(|message| TemplateError::Renderer { message })?;
-        if let ChatFormatter::Legacy(legacy) = self {
-            return legacy
-                .render_with_continuation(request, continuing, args.kwargs.get("enable_thinking"))
+            .as_ref()
+            .map_err(|message| TemplateError::Renderer {
+                message: message.clone(),
+            })
+            .copied()?;
+        if let ChatFormatter::Legacy(formatter) = self {
+            let continuing_assistant = continuing
+                && matches!(
+                    request.messages.last(),
+                    Some(ChatCompletionRequestMessage::Assistant(_))
+                );
+            if !continuing_assistant
+                && formatter.may_append_reasoning_prefix(&args.kwargs, args.effort.as_ref())
+            {
+                return Err(TemplateError::NeedsRenderFallback {
+                    message: "the Python legacy reasoning prefix".into(),
+                });
+            }
+            return formatter
+                .render_with_continuation(request, continuing, None)
                 .map(|prompt| (RenderedPrompt::text(prompt), String::new()));
         }
+        let response_template_parser = self.has_response_template_parser();
+        let (flatten_text_parts, flatten_tool_text_parts) = self.text_part_flattening();
         let (messages, continuation) = match self {
             // SGLang's K3 encoder splits a trailing assistant turn off only to continue it.
             ChatFormatter::KimiK3 if !continuing => None,
-            _ => last_assistant_message(request, continuing)?,
+            _ => prepare_typed_messages(
+                request,
+                continuing,
+                format,
+                response_template_parser,
+                flatten_text_parts,
+                flatten_tool_text_parts,
+            )?,
         }
         .unzip();
         let jinja = matches!(
             self,
             ChatFormatter::HuggingFace { .. }
-                | ChatFormatter::Glm53(_)
+                | ChatFormatter::Beam { .. }
+                | ChatFormatter::Glm53(..)
                 | ChatFormatter::MiniMaxM3 { .. }
                 | ChatFormatter::Qwen38 { .. }
                 | ChatFormatter::Step3p5 { .. }
         );
+        let tools = jinja.then(|| args.tools.take());
         let request = TemplateArgsRequest {
             request,
-            args: args.kwargs.clone(),
+            args: args.into_kwargs(),
             messages,
-            tools: jinja.then(|| args.tools.clone()),
+            tools,
+            add_generation_prompt: format,
         };
         let prompt = self.render_prompt(&request)?;
         Ok((prompt, continuation.unwrap_or_default()))
@@ -101,7 +445,7 @@ impl ChatFormatter {
 
 /// The tools Python's Jinja path hands the template: the request's (only the
 /// named one under a named `tool_choice`, none under `"none"`), as `Tool.model_dump()`.
-fn jinja_tools(body: &Value) -> Option<Value> {
+fn jinja_tools(body: &Value, input: ChatInput) -> Option<Value> {
     let tools = body["tools"].as_array()?;
     let named = match &body["tool_choice"] {
         Value::String(choice) if choice == "none" => return None,
@@ -111,32 +455,76 @@ fn jinja_tools(body: &Value) -> Option<Value> {
         .iter()
         .filter(|tool| named.is_none_or(|name| tool["function"]["name"] == name))
         // A tool Python's validation rejects never reaches its template.
-        .filter_map(|tool| tool_model_dump(tool).ok())
+        .filter_map(|tool| tool_model_dump(tool, input).ok())
         .collect();
     (!tools.is_empty()).then_some(Value::Array(tools))
 }
 
-/// [`split_continuation`] over the request's messages when the last is an
-/// assistant turn, its null content first set to "" as `_process_messages` does.
-fn last_assistant_message(
+/// Normalize text part lists as `jinja_template_utils.py` does, and apply
+/// [`split_jinja_continuation`] on a trailing assistant turn.
+fn prepare_typed_messages(
     request: &CreateChatCompletionRequest,
     continuing: bool,
+    format: Option<bool>,
+    response_template_parser: bool,
+    flatten_text_parts: bool,
+    flatten_tool_text_parts: bool,
 ) -> Result<Option<(minijinja::Value, String)>, TemplateError> {
-    if !matches!(
+    let trailing_assistant = matches!(
         request.messages.last(),
         Some(ChatCompletionRequestMessage::Assistant(_))
-    ) {
+    );
+    if !trailing_assistant && !flatten_text_parts && !flatten_tool_text_parts {
         return Ok(None);
     }
     let Ok(Value::Array(mut messages)) = serde_json::to_value(&request.messages) else {
         return Ok(None);
     };
+    let mut modified = false;
+    if flatten_text_parts || flatten_tool_text_parts {
+        for message in &mut messages {
+            let flatten = flatten_text_parts
+                || (flatten_tool_text_parts
+                    && message["role"]
+                        .as_str()
+                        .is_some_and(|role| role.eq_ignore_ascii_case("tool")));
+            if flatten
+                && let Some(parts) = message["content"].as_array()
+                && parts
+                    .iter()
+                    .all(|part| matches!(part["type"].as_str(), Some("text" | "input_text")))
+                && parts.iter().all(|part| part["text"].is_string())
+            {
+                let joined = parts
+                    .iter()
+                    .filter_map(|part| part["text"].as_str())
+                    .collect::<Vec<_>>()
+                    .join(" ");
+                message["content"] = joined.into();
+                modified = true;
+            }
+        }
+    }
+    if !trailing_assistant {
+        return Ok(modified.then(|| (minijinja::Value::from_serialize(&messages), String::new())));
+    }
+    if continuing && response_template_parser {
+        let content = &messages
+            .last()
+            .expect("checked the final assistant message")["content"];
+        // A text Jinja template may flatten parts to a prefix even when the
+        // compatibility renderer would keep the final message as a list.
+        validate_parser_continuation(
+            content.as_str().is_some_and(|text| !text.is_empty())
+                || content.as_array().is_some_and(|parts| !parts.is_empty()),
+        )?;
+    }
     if let Some(content) = messages.last_mut().map(|last| &mut last["content"])
         && content.is_null()
     {
         *content = "".into();
     }
-    let prefix = split_continuation(&mut messages, continuing);
+    let prefix = split_jinja_continuation(&mut messages, continuing, format);
     // `apply_chat_template` fails on an empty conversation.
     if messages.is_empty() {
         return Err(TemplateError::Renderer {
@@ -164,7 +552,7 @@ mod tests {
         body["model"] = "m".into();
         let request = serde_json::from_value(body.clone()).unwrap();
         let (prompt, continuation) = formatter
-            .render_template(&request, &TemplateArgs::new(&body, defaults))
+            .render_template(&request, &TemplateArgs::try_new(&body, defaults).unwrap())
             .unwrap();
         (prompt.into_text(), continuation)
     }
@@ -206,8 +594,11 @@ mod tests {
             "continue_final_message": true,
         });
         let request = serde_json::from_value(body.clone()).unwrap();
-        let args = TemplateArgs::new(&body, &none);
-        assert!(formatter.render_template(&request, &args).is_err());
+        let args = TemplateArgs::try_new(&body, &none).unwrap();
+        assert!(matches!(
+            formatter.render_template(&request, &args),
+            Err(TemplateError::Renderer { ref message }) if message == "no messages to render"
+        ));
     }
 
     /// A Jinja template sees the tools as Python's `Tool.model_dump()`, not as sent.
@@ -306,9 +697,9 @@ mod tests {
             "reasoning_effort": "none",
             "chat_template_kwargs": {"thinking": true},
         });
-        let args = TemplateArgs::new(&body, &defaults);
+        let args = TemplateArgs::try_new(&body, &defaults).unwrap();
         assert_eq!(
-            args.kwargs,
+            args.into_kwargs(),
             HashMap::from([
                 ("reasoning_effort".to_owned(), json!("none")),
                 ("thinking".to_owned(), json!(true)),
@@ -393,5 +784,321 @@ mod tests {
                 .unwrap();
             assert_eq!(prompt.into_text(), "none|False|False", "{body}");
         }
+    }
+
+    #[test]
+    fn explicit_kwargs_reasoning_effort_beats_server_defaults() {
+        let formatter = jinja("{{ reasoning_effort }}|{{ thinking }}|{{ enable_thinking }}");
+        let defaults = HashMap::from([("reasoning_effort".to_owned(), json!("low"))]);
+        let request: CreateChatCompletionRequest = serde_json::from_value(json!({
+            "model": "m",
+            "messages": [{"role": "user", "content": "Hi"}],
+        }))
+        .unwrap();
+
+        // Explicit non-null `chat_template_kwargs.reasoning_effort` must survive
+        // server `defaults["reasoning_effort"]` across `TemplateArgs` entry points.
+        let explicit = json!({
+            "messages": [{"role": "user", "content": "Hi"}],
+            "chat_template_kwargs": {"reasoning_effort": "high"},
+        });
+        assert_eq!(
+            formatter
+                .render_template(
+                    &request,
+                    &TemplateArgs::try_new(&explicit, &defaults).unwrap()
+                )
+                .unwrap()
+                .0
+                .into_text(),
+            "high||"
+        );
+        assert_eq!(
+            formatter
+                .render_template(&request, &TemplateArgs::new(&explicit, &defaults))
+                .unwrap()
+                .0
+                .into_text(),
+            "high||"
+        );
+
+        // Explicit non-null kwargs effort also wins over defaults when top-level effort is set.
+        let both = json!({
+            "messages": [{"role": "user", "content": "Hi"}],
+            "reasoning_effort": "minimal",
+            "chat_template_kwargs": {"reasoning_effort": "high"},
+        });
+        assert_eq!(
+            formatter
+                .render_template(&request, &TemplateArgs::new(&both, &defaults))
+                .unwrap()
+                .0
+                .into_text(),
+            "high|True|True"
+        );
+
+        // Explicit null kwargs effort is popped, so server defaults still fill in.
+        let explicit_null = json!({
+            "messages": [{"role": "user", "content": "Hi"}],
+            "reasoning_effort": "high",
+            "chat_template_kwargs": {"reasoning_effort": null},
+        });
+        assert_eq!(
+            formatter
+                .render_template(&request, &TemplateArgs::new(&explicit_null, &defaults))
+                .unwrap()
+                .0
+                .into_text(),
+            "low|True|True"
+        );
+    }
+
+    #[test]
+    fn legacy_template_args_matches_render_request_for_effort_and_minimax_hooks() {
+        let dir =
+            std::env::temp_dir().join(format!("sglang-legacy-hooks-parity-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("tokenizer_config.json"), "{}").unwrap();
+        let src = dir.to_str().unwrap().to_owned();
+
+        // 1. `PrefixPolicy::Effort` (`mistral`): default `reasoning_effort` backfills `effort`.
+        let mistral_legacy =
+            super::super::select_chat_formatter(&super::super::ChatFormatterOptions {
+                tokenizer_path: src.clone(),
+                chat_template: Some("chatml".into()),
+                reasoning_parser: Some("mistral".into()),
+                ..Default::default()
+            })
+            .0
+            .unwrap();
+        let defaults = HashMap::from([("reasoning_effort".to_owned(), json!("low"))]);
+        let body = json!({
+            "model": "m",
+            "messages": [{"role": "user", "content": "Hi"}],
+        });
+        let request: CreateChatCompletionRequest = serde_json::from_value(body.clone()).unwrap();
+        for (label, res) in [
+            (
+                "render_request",
+                mistral_legacy.render_request(body.clone(), &defaults),
+            ),
+            (
+                "render_template(try_new)",
+                mistral_legacy
+                    .render_template(&request, &TemplateArgs::try_new(&body, &defaults).unwrap()),
+            ),
+            (
+                "render_template(new)",
+                mistral_legacy.render_template(&request, &TemplateArgs::new(&body, &defaults)),
+            ),
+        ] {
+            assert!(
+                matches!(
+                    res,
+                    Err(TemplateError::NeedsRenderFallback { ref message })
+                        if message.contains("legacy reasoning prefix")
+                ),
+                "{label}: expected legacy reasoning prefix fallback, got {res:?}"
+            );
+        }
+
+        // 2. `PrefixPolicy::MiniMax` (`minimax_m3_vl` + `minimax-m3`): `thinking.type`
+        //    normalizes into `thinking_mode` before defaults on both paths.
+        std::fs::write(dir.join("config.json"), r#"{"model_type":"minimax_m3_vl"}"#).unwrap();
+        let m3_legacy = super::super::select_chat_formatter(&super::super::ChatFormatterOptions {
+            tokenizer_path: src,
+            chat_template: Some("chatml".into()),
+            reasoning_parser: Some("minimax-m3".into()),
+            ..Default::default()
+        })
+        .0
+        .unwrap();
+        let disabled_default = HashMap::from([("thinking_mode".to_owned(), json!("disabled"))]);
+        let enabled_body = json!({
+            "model": "m",
+            "messages": [{"role": "user", "content": "Hi"}],
+            "thinking": {"type": "enabled"},
+        });
+        let enabled_req: CreateChatCompletionRequest =
+            serde_json::from_value(enabled_body.clone()).unwrap();
+        for (label, res) in [
+            (
+                "render_request",
+                m3_legacy.render_request(enabled_body.clone(), &disabled_default),
+            ),
+            (
+                "render_template(try_new)",
+                m3_legacy.render_template(
+                    &enabled_req,
+                    &TemplateArgs::try_new(&enabled_body, &disabled_default).unwrap(),
+                ),
+            ),
+            (
+                "render_template(new)",
+                m3_legacy.render_template(
+                    &enabled_req,
+                    &TemplateArgs::new(&enabled_body, &disabled_default),
+                ),
+            ),
+        ] {
+            assert!(
+                matches!(
+                    res,
+                    Err(TemplateError::NeedsRenderFallback { ref message })
+                        if message.contains("legacy reasoning prefix")
+                ),
+                "{label}: expected MiniMax legacy reasoning prefix fallback, got {res:?}"
+            );
+        }
+
+        let enabled_default = HashMap::from([("thinking_mode".to_owned(), json!("enabled"))]);
+        let disabled_body = json!({
+            "model": "m",
+            "messages": [{"role": "user", "content": "Hi"}],
+            "thinking": {"type": "disabled"},
+        });
+        let disabled_req: CreateChatCompletionRequest =
+            serde_json::from_value(disabled_body.clone()).unwrap();
+        let expected_prompt = m3_legacy
+            .render_request(disabled_body.clone(), &enabled_default)
+            .unwrap()
+            .0
+            .into_text();
+        assert_eq!(
+            m3_legacy
+                .render_template(
+                    &disabled_req,
+                    &TemplateArgs::new(&disabled_body, &enabled_default)
+                )
+                .unwrap()
+                .0
+                .into_text(),
+            expected_prompt
+        );
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn beam_render_template_flattens_text_parts_like_render_request() {
+        let template = concat!(
+            "{#- <|channel|> <rfl:parameter -#}",
+            "{% for m in messages %}[{{ m.role }}|{{ m.content is string }}|{{ m.content }}]{% endfor %}"
+        );
+        let formatter =
+            ChatFormatter::from_tokenizer_config(&json!({"chat_template": template})).unwrap();
+        assert!(matches!(formatter, ChatFormatter::Beam { .. }));
+        let body = json!({
+            "model": "m",
+            "messages": [
+                {"role": "user", "content": [{"type": "text", "text": "A"}, {"type": "text", "text": "B"}]},
+            ]
+        });
+        let none = HashMap::new();
+        let req_prompt = formatter
+            .render_request(body.clone(), &none)
+            .unwrap()
+            .0
+            .into_text();
+        let typed: CreateChatCompletionRequest = serde_json::from_value(body.clone()).unwrap();
+        let tpl_prompt = formatter
+            .render_template(&typed, &TemplateArgs::try_new(&body, &none).unwrap())
+            .unwrap()
+            .0
+            .into_text();
+        assert_eq!(req_prompt, "[user|True|A B]");
+        assert_eq!(tpl_prompt, req_prompt);
+    }
+
+    #[test]
+    fn minimax_m3_render_template_backfills_default_effort_when_request_effort_dropped() {
+        let formatter = ChatFormatter::from_tokenizer_config_with_type(
+            &json!({
+                "chat_template": "<mm:think>effort={{ reasoning_effort | default('unset') }}|mode={{ thinking_mode | default('unset') }}|{{ messages[0].content }}"
+            }),
+            Some("minimax_m3_vl"),
+        )
+        .unwrap();
+        assert!(matches!(formatter, ChatFormatter::MiniMaxM3 { .. }));
+        let defaults = HashMap::from([("reasoning_effort".into(), json!("low"))]);
+
+        // Valid top-level effort paired with out-of-enum kwargs effort passes M3
+        // validation, drops `"none"` before defaults, and backfills `defaults["reasoning_effort"]`.
+        let req_kwarg_none = json!({
+            "model": "m",
+            "messages": [{"role": "user", "content": "Hi"}],
+            "reasoning_effort": "high",
+            "chat_template_kwargs": {"reasoning_effort": "none"},
+        });
+        let expected = formatter
+            .render_request(req_kwarg_none.clone(), &defaults)
+            .unwrap()
+            .0
+            .into_text();
+        assert_eq!(expected, "<mm:think>effort=low|mode=unset|Hi");
+
+        let typed: CreateChatCompletionRequest =
+            serde_json::from_value(req_kwarg_none.clone()).unwrap();
+        let via_new = formatter
+            .render_template(&typed, &TemplateArgs::new(&req_kwarg_none, &defaults))
+            .unwrap()
+            .0
+            .into_text();
+        assert_eq!(via_new, expected);
+
+        // Top-level out-of-enum `"none"` passed through `TemplateArgs::new` + `render_template`
+        // also drops `"none"` before defaults and backfills `"low"`, matching `from_request`.
+        let req_none = json!({
+            "model": "m",
+            "messages": [{"role": "user", "content": "Hi"}],
+            "reasoning_effort": "none",
+        });
+        let from_req_args = TemplateArgs::from_request(
+            &req_none,
+            &defaults,
+            ChatInput::Chat,
+            formatter.effective_hooks(),
+        )
+        .unwrap();
+        let typed_none: CreateChatCompletionRequest =
+            serde_json::from_value(req_none.clone()).unwrap();
+        let expected_none = formatter
+            .render_template(&typed_none, &from_req_args)
+            .unwrap()
+            .0
+            .into_text();
+        assert_eq!(expected_none, "<mm:think>effort=low|mode=unset|Hi");
+        let via_new_none = formatter
+            .render_template(&typed_none, &TemplateArgs::new(&req_none, &defaults))
+            .unwrap()
+            .0
+            .into_text();
+        assert_eq!(via_new_none, expected_none);
+
+        // Disabled thinking still clears the backfilled default effort.
+        let req_disabled = json!({
+            "model": "m",
+            "messages": [{"role": "user", "content": "Hi"}],
+            "reasoning_effort": "high",
+            "chat_template_kwargs": {"reasoning_effort": "none"},
+            "thinking": {"type": "disabled"},
+        });
+        let expected_disabled = formatter
+            .render_request(req_disabled.clone(), &defaults)
+            .unwrap()
+            .0
+            .into_text();
+        assert_eq!(expected_disabled, "<mm:think>effort=unset|mode=disabled|Hi");
+        let typed_disabled: CreateChatCompletionRequest =
+            serde_json::from_value(req_disabled.clone()).unwrap();
+        let via_new_disabled = formatter
+            .render_template(
+                &typed_disabled,
+                &TemplateArgs::new(&req_disabled, &defaults),
+            )
+            .unwrap()
+            .0
+            .into_text();
+        assert_eq!(via_new_disabled, expected_disabled);
     }
 }

@@ -4,21 +4,14 @@ use dynamo_renderer::PromptFormatter;
 use serde_json::Value;
 
 use super::pydantic_dump::{
-    continues_final_message, engine_message, parse_tool_arguments, split_continuation,
+    continues_final_message, engine_message, parse_tool_arguments, split_jinja_continuation,
 };
 use super::template_context::{
-    ChatTemplateKwargMode, DefaultFalseKwargMode, KwargsPolicy, has_negative_zero,
-    prepare_model_jinja_args, render_model_jinja, template_tools,
+    has_negative_zero, prepare_model_jinja_args, render_model_jinja, template_tools,
 };
 use crate::render::RenderError;
 use crate::render::media::is_media_part_type;
-
-const KWARGS_POLICY: KwargsPolicy = KwargsPolicy {
-    chat_template: ChatTemplateKwargMode::RejectRequestDeclineDefault,
-    default_false: DefaultFalseKwargMode::AsReserved,
-    fail_reserved: false,
-    reject_context_tokens: true,
-};
+use crate::render::template::ChatInput;
 
 pub(crate) fn is_beam(template: &str) -> bool {
     template.contains("<|channel|>") && template.contains("<rfl:parameter")
@@ -27,20 +20,23 @@ pub(crate) fn is_beam(template: &str) -> bool {
 pub(crate) fn render(
     formatter: &PromptFormatter,
     message_context: &str,
-    mut request: Value,
+    request: &Value,
     defaults: &HashMap<String, Value>,
+    input: ChatInput,
 ) -> Result<(String, String), RenderError> {
-    let Some(Value::Array(messages)) = request.get_mut("messages").map(Value::take) else {
+    let format = input.format();
+    let Some(messages) = request["messages"].as_array() else {
         return Err("messages must be an array".into());
     };
     if messages.is_empty() {
         return Err("Messages cannot be empty.".into());
     }
-    let continuing = continues_final_message(&request)?;
-    let args = prepare_model_jinja_args(&request, defaults, KWARGS_POLICY, None)?;
-    let tools = template_tools(&request)?;
+    let continuing = continues_final_message(request)?;
+    let (args, kwargs_continuation) =
+        prepare_model_jinja_args(request, defaults, input, Default::default(), true)?;
+    let tools = template_tools(request, input)?;
     let mut messages = prepare_messages(messages)?;
-    let prefix = split_continuation(&mut messages, continuing);
+    let prefix = split_jinja_continuation(&mut messages, continuing, format);
     if messages.is_empty() {
         return Err("no messages to render".into());
     }
@@ -51,11 +47,19 @@ pub(crate) fn render(
     {
         return Err(RenderError::Declined("-0".into()));
     }
-    let prompt = render_model_jinja(formatter, Some(message_context), messages, tools, args)?;
+    let prompt = render_model_jinja(
+        formatter,
+        Some(message_context),
+        messages,
+        tools,
+        args,
+        format,
+        kwargs_continuation,
+    )?;
     Ok((prompt, prefix))
 }
 
-fn prepare_messages(messages: Vec<Value>) -> Result<Vec<Value>, RenderError> {
+fn prepare_messages(messages: &[Value]) -> Result<Vec<Value>, RenderError> {
     let mut messages: Vec<Value> = messages.iter().map(engine_message).collect();
     for message in &mut messages {
         parse_tool_arguments(message)?;

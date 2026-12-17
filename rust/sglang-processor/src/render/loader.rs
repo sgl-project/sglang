@@ -60,7 +60,10 @@ pub(super) fn load_chat_formatter_with_files(
         && let Some(spec) = builtin_template(argument)
     {
         return Ok((
-            ChatFormatter::Legacy(Box::new(LegacyFormatter { spec })),
+            ChatFormatter::Legacy(Box::new(LegacyFormatter::with_model_type(
+                spec,
+                options.model_type,
+            ))),
             Some(argument.to_owned()),
         ));
     }
@@ -78,7 +81,10 @@ pub(super) fn load_chat_formatter_with_files(
     {
         tracing::info!(%model_path, "inferred legacy chat template from model path");
         return Ok((
-            ChatFormatter::Legacy(Box::new(LegacyFormatter { spec })),
+            ChatFormatter::Legacy(Box::new(LegacyFormatter::with_model_type(
+                spec,
+                options.model_type,
+            ))),
             None,
         ));
     }
@@ -107,7 +113,10 @@ pub(super) fn load_chat_formatter_with_files(
                 JsonChatTemplate::Hf(template) => Some(template),
                 JsonChatTemplate::Legacy(spec) => {
                     return Ok((
-                        ChatFormatter::Legacy(Box::new(LegacyFormatter { spec: *spec })),
+                        ChatFormatter::Legacy(Box::new(LegacyFormatter::with_model_type(
+                            *spec,
+                            options.model_type,
+                        ))),
                         Some(argument.to_owned()),
                     ));
                 }
@@ -152,7 +161,10 @@ pub(super) fn load_chat_formatter_with_files(
     )?;
     if let Some(spec) = legacy_spec {
         return Ok((
-            ChatFormatter::Legacy(Box::new(LegacyFormatter { spec })),
+            ChatFormatter::Legacy(Box::new(LegacyFormatter::with_model_type(
+                spec,
+                options.model_type,
+            ))),
             template_source,
         ));
     }
@@ -295,7 +307,7 @@ fn embedded_named_templates(value: &Value) -> Option<Vec<(&str, &str)>> {
 /// Resolve an embedded named `chat_template` map or list, honoring
 /// `--hf-chat-template-name` when set and failing loudly if absent.
 /// Single unnamed `Value::String` templates are left unchanged.
-pub(super) fn select_checkpoint_chat_template_named(
+fn select_checkpoint_chat_template_named(
     config: &mut Value,
     name: Option<&str>,
 ) -> Result<(), TemplateError> {
@@ -460,23 +472,28 @@ impl ChatFormatter {
         })?;
         let formatter = PromptFormatter::OAI(Arc::new(WholePrompt(formatter)));
         Ok(if glm53 {
-            Self::Glm53(formatter)
+            Self::Glm53(
+                formatter,
+                false,
+                config["chat_template"]
+                    .as_str()
+                    .and_then(super::content_format::takes_content_parts),
+            )
         } else if minimax_m3 {
+            let source = config["chat_template"].as_str();
             Self::MiniMaxM3 {
                 formatter,
                 message_context,
-                xml_arguments: config["chat_template"]
-                    .as_str()
-                    .is_some_and(prints_arguments_as_xml),
-                content_parts: config["chat_template"]
-                    .as_str()
-                    .and_then(super::content_format::takes_content_parts),
+                xml_arguments: source.is_some_and(prints_arguments_as_xml),
+                content_parts: source.and_then(super::content_format::takes_content_parts),
+                response_template_parser: false,
             }
         } else if let Some(template) = qwen38 {
             Self::Qwen38 {
                 formatter,
                 thinking,
                 content_parts: takes_content_parts(template),
+                response_template_parser: false,
             }
         } else if step3p5 {
             Self::Step3p5 {
@@ -486,18 +503,27 @@ impl ChatFormatter {
                 content_parts: config["chat_template"]
                     .as_str()
                     .and_then(super::content_format::takes_content_parts),
+                response_template_parser: false,
             }
         } else if beam {
             Self::Beam {
                 formatter,
                 message_context,
+                response_template_parser: false,
             }
         } else {
             let developer_errors = DeveloperErrors::probe(config, &formatter);
+            let hooks = super::models::ModelReasoningHooks::from_model_type(model_type);
+            let content_parts = config["chat_template"]
+                .as_str()
+                .and_then(super::content_format::takes_content_parts);
             Self::HuggingFace {
                 formatter,
                 thinking,
                 developer_errors,
+                compat_content_parts: content_parts,
+                compat_flatten_tool_content: hooks.flattens_tool_content(),
+                compat_response_template_parser: false,
             }
         })
     }
@@ -1303,5 +1329,38 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn load_chat_formatter_applies_model_reasoning_hooks_to_legacy_formatter() {
+        let none = std::collections::HashMap::new();
+        for model_type in ["gpt_oss", "GPT_OSS"] {
+            let fmt =
+                super::load_chat_formatter(None, None, Some(model_type), Some("chatml")).unwrap();
+            let body = serde_json::json!({
+                "messages": [{"role": "user", "content": "Hi"}],
+                "chat_template_kwargs": {"reasoning_effort": "none"},
+            });
+            assert!(
+                matches!(
+                    fmt.render_request(body, &none),
+                    Err(TemplateError::Renderer { ref message })
+                        if message.contains("Harmony does not support reasoning effort none")
+                ),
+                "{model_type}: expected gpt_oss reasoning_effort=none rejection"
+            );
+        }
+
+        let m3 =
+            super::load_chat_formatter(None, None, Some("minimax_m3_vl"), Some("chatml")).unwrap();
+        let bad_thinking = serde_json::json!({
+            "messages": [{"role": "user", "content": "Hi"}],
+            "thinking": {"type": "bogus"},
+        });
+        assert!(matches!(
+            m3.render_request(bad_thinking, &none),
+            Err(TemplateError::Renderer { ref message })
+                if message.contains("thinking.type must be 'adaptive', 'enabled' or 'disabled'")
+        ));
     }
 }

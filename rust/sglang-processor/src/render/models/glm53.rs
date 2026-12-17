@@ -7,20 +7,14 @@ use dynamo_renderer::PromptFormatter;
 use serde_json::{Value, json};
 
 use super::pydantic_dump::{
-    continues_final_message, engine_message, parse_tool_arguments, split_continuation,
+    continues_final_message, engine_message, parse_tool_arguments, split_jinja_continuation,
 };
 use super::template_context::{
-    ChatTemplateKwargMode, DefaultFalseKwargMode, KwargsPolicy, has_negative_zero, join_text_parts,
-    prepare_model_jinja_args, render_model_jinja, template_tools,
+    has_negative_zero, join_text_parts, prepare_model_jinja_args, render_model_jinja,
+    template_tools,
 };
 use crate::render::RenderError;
-
-const KWARGS_POLICY: KwargsPolicy = KwargsPolicy {
-    chat_template: ChatTemplateKwargMode::DeclineAny,
-    default_false: DefaultFalseKwargMode::AsReserved,
-    fail_reserved: false,
-    reject_context_tokens: false,
-};
+use crate::render::template::ChatInput;
 
 /// `template_detection._is_glm53`: GLM-4.5's prompt and tool-call format, with a
 /// `Reasoning Effort:` header in place of the `enable_thinking` toggle.
@@ -41,19 +35,23 @@ pub(crate) fn is_glm53(template: &str) -> bool {
 /// `continue_final_message` prefix, which SGLang tokenizes separately.
 pub(crate) fn render(
     formatter: &PromptFormatter,
-    mut request: Value,
+    request: &Value,
     defaults: &HashMap<String, Value>,
+    input: ChatInput,
 ) -> Result<(String, String), RenderError> {
-    let args = prepare_model_jinja_args(&request, defaults, KWARGS_POLICY, None)?;
-    let tools = template_tools(&request)?;
-    let Some(Value::Array(messages)) = request.get_mut("messages").map(Value::take) else {
+    let format = input.format();
+    let (args, kwargs_continuation) =
+        prepare_model_jinja_args(request, defaults, input, Default::default(), false)?;
+    let tools = template_tools(request, input)?;
+    let Some(messages) = request["messages"].as_array() else {
         return Err("messages must be an array".into());
     };
     let mut messages = messages
-        .into_iter()
+        .iter()
         .map(template_message)
         .collect::<Result<Vec<_>, _>>()?;
-    let prefix = split_continuation(&mut messages, continues_final_message(&request)?);
+    let continuing = continues_final_message(request)?;
+    let prefix = split_jinja_continuation(&mut messages, continuing, format);
     // `apply_chat_template` fails on an empty conversation.
     if messages.is_empty() {
         return Err("no messages to render".into());
@@ -76,15 +74,23 @@ pub(crate) fn render(
             "U+001C..U+001F in assistant content".into(),
         ));
     }
-    let prompt = render_model_jinja(formatter, None, messages, tools, args)?;
+    let prompt = render_model_jinja(
+        formatter,
+        None,
+        messages,
+        tools,
+        args,
+        format,
+        kwargs_continuation,
+    )?;
     Ok((prompt, prefix))
 }
 
 /// The message SGLang's Jinja path hands the template: the pydantic dump without
 /// null fields, string tool arguments parsed, and the content parts
 /// `process_content_for_template_format` keeps.
-fn template_message(message: Value) -> Result<Value, RenderError> {
-    let mut message = engine_message(&message);
+fn template_message(message: &Value) -> Result<Value, RenderError> {
+    let mut message = engine_message(message);
     if let Some(fields) = message.as_object_mut() {
         // Only request tools reach the template; Dynamo rejects message-level ones.
         fields.remove("tools");
@@ -143,7 +149,7 @@ mod tests {
         let template = "[gMASK]<sop>Reasoning Effort: <tool_call><arg_key><arg_value>";
         let formatter = ChatFormatter::from_tokenizer_config(&json!({"chat_template": template}));
         let formatter = formatter.unwrap();
-        assert!(matches!(formatter, ChatFormatter::Glm53(_)));
+        assert!(matches!(formatter, ChatFormatter::Glm53(..)));
         assert_eq!(
             formatter.resolve_thinking(&mut None, false, false),
             Some(true)
