@@ -226,3 +226,33 @@ The benchmark results will be saved as plots and data files in the specified out
 - `benchmark_torch_compile_fused_moe.py`: A tool for benchmarking the performance of the fused MoE kernel with `torch.compile` and original fused MoE kernel.
 
 Usage is similar to `benchmark_vllm_vs_sglang_fused_moe_triton.py`, note that `torch.compile` does not support `fp8_w8a8` and `int8_w8a8` fused_moe_kernel. Both tools now support EP mode with `--ep-size` parameter.
+
+### Check expert-parallel combine across EP sizes
+
+Run from the repository root on a single CUDA node with PyTorch and NCCL.
+No model weights or running server are needed.
+
+```bash
+for ep in 1 2 4 8; do
+    torchrun --standalone --nproc-per-node="$ep" \
+        benchmark/kernels/fused_moe_triton/benchmark_ep_invariant_combine.py
+done
+```
+
+The reference uses the [Megatron-Core EP-invariant combine](https://github.com/NVIDIA/Megatron-LM/blob/e8c6d3529b139f8c3ea3135e0ab5c825ccd90dd4/megatron/core/transformer/moe/ep_invariant_combine.py)
+reduction order. For this benchmark both the expert count and EP size must be
+powers of two. Each rank owns a contiguous range of expert IDs. The inputs
+are already weighted BF16 outputs in top-k order. Each rank forms its FP32
+subtree, then exchanges slices of its root. The receiver adds adjacent sibling
+subtrees in rank order and rounds once to BF16 before gathering the output.
+
+Every rank checks the output bits against the full single-rank tree. The
+`rounded_mismatches` control rounds each local root to BF16 before all-reduce.
+It can differ even when routing and expert GEMMs are identical.
+
+The timings report median microseconds over the slowest rank per iteration.
+`slots_us` measures all-reduce on one BF16 slot per route, leaving the final
+local sum to the caller. `tree_us` includes the FP32 all-to-all, upper tree
+levels and BF16 all-gather. Both exclude input preparation, routing, GEMMs
+and local subtree construction. The chunked dense reference is for checking
+correctness. Use a sparse implementation to measure end-to-end serving speed.
