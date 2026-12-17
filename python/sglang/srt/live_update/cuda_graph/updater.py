@@ -519,6 +519,7 @@ class CudaGraphUpdater:
                     communication=swap.communication,
                     strict_stage=stage,
                     preserve_internal_pdl=region and swap.preserve_internal_pdl,
+                    canonicalize_aten=region and swap.canonicalize_aten,
                 )
             keep_graphs.extend(tmp_gs)
             for index, ((e, site), bound, chain) in enumerate(
@@ -536,7 +537,14 @@ class CudaGraphUpdater:
                 if region and not templated:
                     launch = region_launch(bound, chain, swap.private_modules)
                     if not swap.accepts_launch(site.region_signature, launch):
-                        raise GraphDispatchRefused(
+                        # Plain out launchers can retry the original implementation
+                        # against this plan. A variant miss needs another rank vote.
+                        refusal = (
+                            GraphDispatchRefused
+                            if swap.verified_variants
+                            else GraphUpdateRefused
+                        )
+                        raise refusal(
                             f"region {name}: launch differs from verified canary at site {index}"
                         )
                 per_entry.setdefault(id(e), []).append(

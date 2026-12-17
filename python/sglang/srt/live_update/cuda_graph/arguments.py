@@ -65,19 +65,73 @@ def _bind_field(value, pointers, scratch):
     return b"".join(_bind_field(v, pointers, scratch) for v in value)
 
 
+def _canonical_aten_buffers(name: str, bufs: tuple[bytes, ...]) -> tuple[bytes, ...]:
+    """ATen 2.15 CUDA ABI only. Unknown specializations remain byte-exact.
+
+    Canonicalize the launch itself, not just its digest: the canary must
+    execute the very same argument bytes that will be installed.
+    """
+    copy_bf16_to_float = (
+        "_ZN2at6native29vectorized_elementwise_kernelILi4EZNS0_27converting_copy_kernel_cuda"
+        "IN3c108BFloat16EfEEvRNS_18TensorIteratorBaseEEUlS4_E_St5arrayIPcLm2EELb0EEEviT0_T1_"
+    )
+    if name == copy_bf16_to_float and tuple(map(len, bufs)) == (4, 1, 16):
+        # The stateless BF16 -> float conversion lambda is an empty C++ class.
+        return bufs[0], b"\0", bufs[2]
+
+    prefix = "_ZN2at6native13reduce_kernelILi128ELi4ENS0_8ReduceOpIfNS0_"
+    suffix = "jfLi4ELi4EEEEEvT1_"
+    norm = name == prefix + "10NormTwoOpsIfffLb1EEE" + suffix
+    if not norm and name != prefix + "7MeanOpsIffffEE" + suffix:
+        return bufs
+    if len(bufs) != 1 or len(bufs[0]) != 1048:
+        return bufs
+    raw = bytearray(bufs[0])
+
+    def word(offset):
+        return int.from_bytes(raw[offset : offset + 4], "little")
+
+    # ATen/native/cuda/Reduce.cuh: ops, identity, ReduceConfig, input
+    # and output calculators, src, dst[2], workspaces, base, flags, noutputs.
+    if word(8) != 4 or word(1044) != 1 or raw[64] > 1:
+        return bufs
+    if norm:
+        raw[:4] = bytes(4)  # empty NormTwoOps + alignment; MeanOps has a live factor
+    raw[65:68] = bytes(3)
+    # ATen/cuda/detail/OffsetCalculator.cuh: only the first dims of
+    # sizes_[25] (three uint32s per divider) and strides_[25][arity] are read.
+    for base, arity in ((72, 1), (476, 2)):
+        dims = word(base)
+        if not 0 < dims <= 25:
+            return bufs
+        sizes = base + 4
+        strides = sizes + 25 * 12
+        raw[sizes + dims * 12 : strides] = bytes((25 - dims) * 12)
+        raw[strides + dims * arity * 4 : strides + 25 * arity * 4] = bytes(
+            (25 - dims) * arity * 4
+        )
+    raw[980:984] = bytes(4)  # pointer alignment
+    raw[1000:1008] = bytes(8)  # second destination unused for noutputs == 1
+    raw[1042:1044] = bytes(2)  # alignment before noutputs
+    return (bytes(raw),)
+
+
 class OwnedArgs:
     """A kernelParams array that owns copies of a node's argument bytes."""
 
     __slots__ = ("_bufs", "_ptrs")
 
-    def __init__(self, k: driver.KernelNode):
+    def __init__(self, k: driver.KernelNode, *, canonicalize_aten: bool = False):
         layout = driver.param_layout(k.func)
         kp = int(k.params.kernelParams)
         if not kp or not layout:
             raise ValueError(f"{k.name}: only kernelParams-form nodes are supported")
         ptrs = (ctypes.c_void_p * len(layout)).from_address(kp)
+        bufs = tuple(
+            ctypes.string_at(ptrs[i], size) for i, (_, size) in enumerate(layout)
+        )
         self._init_bytes(
-            tuple(ctypes.string_at(ptrs[i], size) for i, (_, size) in enumerate(layout))
+            _canonical_aten_buffers(k.name, bufs) if canonicalize_aten else bufs
         )
 
     def _init_bytes(self, bufs: tuple[bytes, ...]) -> None:

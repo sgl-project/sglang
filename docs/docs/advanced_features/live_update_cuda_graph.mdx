@@ -92,6 +92,14 @@ per I/O signature. The updater checks the actual launch at every site against
 that signature's verified set before editing any graphs. An unseen launch
 requests recapture; static templates cannot select variants.
 
+On PyTorch `2.15.0+cu134`, scratch regions may opt into
+`RegionSwap(..., canonicalize_aten=True)` for the reviewed FP32 Mean/NormTwo
+reductions and BF16-to-FP32 conversion. These ATen kernels can carry different
+bytes in unused fields on every capture. The canary and live graph both
+launch with those fields zeroed. Active dimensions, strides, scalars and
+pointers remain checked. Unrecognized kernels retain their original bytes;
+other PyTorch builds must leave this option disabled.
+
 ## Verify a complete graph
 
 For a deterministic single-rank test, supply a `ReplayCheck` for **each affected

@@ -182,7 +182,11 @@ def verify_schedule_swap(
             old, raw, got, (source, target, waits) = capture(old_fn, args)
             new, fresh, want, (actual, _, remaining) = capture(new_fn, args)
             if not waits or remaining or actual != target:
-                raise ValueError("not a wait-only change to the same kernel chain")
+                raise ValueError(
+                    "not a wait-only change to the same kernel chain: "
+                    f"extra edges {len(waits)} -> {len(remaining)}, "
+                    f"matching launches and edges={actual == target}"
+                )
             replay(fresh)
             if not all(_same_bytes(a, b) for a, b in zip(args, sample)):
                 raise ValueError("new schedule modified inputs")
@@ -576,6 +580,7 @@ def _verify_region_launcher(
                 communication=swap.communication,
                 warmup=False,
                 preserve_internal_pdl=swap.preserve_internal_pdl,
+                canonicalize_aten=swap.canonicalize_aten,
             )
             if private_target is not None:
                 _check_private_target(private_target, args, site, chain)

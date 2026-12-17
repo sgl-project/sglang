@@ -780,21 +780,42 @@ class TestRegionSwap(unittest.TestCase):
     def test_wait_only_swap_requires_the_original_launches_and_edges(self):
         alt = torch.cuda.Stream()
 
+        def unary(x, negate):
+            # Schedule verification compares every argument byte. Avoid
+            # unspecified empty-functor bytes in ATen's elementwise kernels.
+            dst = torch.empty_like(x)
+            _unary[(1,)](x, dst, negate)
+            return dst
+
         def fork(x, parallel=False):
-            a = x.neg()
+            a = unary(x, True)
             main = torch.cuda.current_stream()
             alt.wait_stream(main)
             with torch.cuda.stream(alt):
-                b = a.abs()
+                b = unary(a, False)
             if parallel:
-                c = a.neg()
+                c = unary(a, True)
             main.wait_stream(alt)
-            return a, b, b + c if parallel else b.neg()
+            if parallel:
+                return a, b, b + c
+            y = unary(b, True)
+            if torch.cuda.is_current_stream_capturing():
+                # Some CUDA releases elide the redundant a -> y wait. The
+                # fixture needs this edge to exercise removal and restoration.
+                raw = driver.capturing_graph(main.cuda_stream)
+                edges = driver.edges(raw)
+                if len(edges) == 2:
+                    src = {int(f): f for f, _, _ in edges}
+                    dst = {int(t): t for _, t, _ in edges}
+                    (first,) = src.keys() - dst.keys()
+                    (last,) = dst.keys() - src.keys()
+                    driver.add_edge(raw, src[first], dst[last])
+            return a, b, y
 
         def inline(x, use_input=False):
-            a = x.neg()
-            b = (x if use_input else a).abs()
-            return a, b, b.neg()
+            a = unary(x, True)
+            b = unary(x if use_input else a, False)
+            return a, b, unary(b, True)
 
         def verify(old, new):
             return verify_schedule_swap(

@@ -109,7 +109,13 @@ class CapturedNode:
 
 
 def _build_captured_chain(
-    op: str, graph, added: list, *, allow_collective: bool = False, incident=None
+    op: str,
+    graph,
+    added: list,
+    *,
+    allow_collective: bool = False,
+    incident=None,
+    canonicalize_aten=False,
 ) -> list[CapturedNode]:
     if not added:
         raise GraphUpdateRefused(f"op {op}: new host launcher emitted no nodes")
@@ -130,7 +136,7 @@ def _build_captured_chain(
                 raise GraphUpdateRefused(
                     f"op {op}: {k.name} is a collective kernel: every rank must verify and change it together"
                 )
-            args_buf = arguments.OwnedArgs(k)
+            args_buf = arguments.OwnedArgs(k, canonicalize_aten=canonicalize_aten)
             chain.append(
                 CapturedNode(
                     kind="kernel",
@@ -159,6 +165,7 @@ def capture_op_params(
     communication=KernelCommunication.UNKNOWN,
     strict_stage: bool = False,
     preserve_internal_pdl: bool = False,
+    canonicalize_aten: bool = False,
 ) -> tuple[list[torch.cuda.CUDAGraph], list[list[CapturedNode]]]:
     """Re-run ``new_fn``'s host launcher on every recorded ``OpSite`` inside throwaway stream captures.
 
@@ -175,6 +182,15 @@ def capture_op_params(
         raise GraphUpdateRefused("unsupported collective launcher")
     if not sites:
         return [], []
+    if canonicalize_aten and (
+        torch.__version__ != "2.15.0+cu134"
+        or collective
+        or strict_stage
+        or any(
+            not site.region_signature or "scratch" not in site.kwargs for site in sites
+        )
+    ):
+        raise GraphUpdateRefused("expected a local PyTorch 2.15.0+cu134 scratch region")
     op = sites[0].op
     if warmup:
         # Warm up once per distinct shape/dtype/scalar signature on scratch tensors so lazy JIT builds,
@@ -229,7 +245,12 @@ def capture_op_params(
         incident = topology.chain_edges(raw, chunk_added)
         for added, links in zip(chunk_added, incident, strict=True):
             chain = _build_captured_chain(
-                op, raw, added, allow_collective=collective, incident=links
+                op,
+                raw,
+                added,
+                allow_collective=collective,
+                incident=links,
+                canonicalize_aten=canonicalize_aten,
             )
             if preserve_internal_pdl and len(chain) > 1:
                 internal = {

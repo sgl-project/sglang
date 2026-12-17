@@ -67,6 +67,50 @@ def _swap(**kw) -> KernelSwap:
 
 
 class TestTemplateArgs(CustomTestCase):
+    def test_aten_reduction_only_canonicalizes_inactive_bytes(self):
+        name = "_ZN2at6native13reduce_kernelILi128ELi4ENS0_8ReduceOpIfNS0_7MeanOpsIffffEEjfLi4ELi4EEEEEvT1_"
+        norm = name.replace("7MeanOpsIffffEE", "10NormTwoOpsIfffLb1EEE")
+        raw = bytearray(1048)
+        for pos, value in ((8, 4), (72, 1), (476, 2), (1044, 1)):
+            raw[pos] = value
+
+        def canonical(buf, symbol=name):
+            return arguments._canonical_aten_buffers(symbol, (bytes(buf),))[0]
+
+        for pos in (65, 67, 88, 375, 380, 504, 796, 980, 1000, 1043):
+            changed = raw.copy()
+            changed[pos] = 9
+            self.assertEqual(canonical(changed), raw, pos)
+            self.assertEqual(canonical(changed, name + "_other"), changed)
+        for pos in (
+            0,
+            4,
+            12,
+            68,
+            76,
+            87,
+            376,
+            480,
+            503,
+            780,
+            795,
+            984,
+            992,
+            1008,
+            1040,
+        ):
+            changed = raw.copy()
+            changed[pos] = 9
+            self.assertEqual(canonical(changed), changed, pos)
+            if not pos:
+                self.assertEqual(canonical(changed, norm), raw)
+        for pos in (8, 72, 476, 1044):
+            changed = raw.copy()
+            changed[65] = 7
+            changed[pos] = 30
+            self.assertEqual(canonical(changed), changed)
+        self.assertEqual(canonical(raw[:-1]), raw[:-1])
+
     def test_variants_are_scoped_to_the_verified_signature_and_mode(self):
         swap = RegionSwap(
             region="abs",

@@ -349,6 +349,8 @@ class RegionSwap(msgspec.Struct, frozen=True, kw_only=True):
     # Alternative implementations that passed the same samples as the primary
     # launcher. Never use this to learn an unseen fingerprint during apply.
     verified_variants: dict[str, tuple[str, ...]] = {}
+    # Opt into the reviewed ATen 2.15 scratch reduction ABI only.
+    canonicalize_aten: bool = False
 
     def accepts_launch(self, signature: str, launch: str) -> bool:
         return signature in self.verified and (
@@ -361,6 +363,8 @@ class RegionSwap(msgspec.Struct, frozen=True, kw_only=True):
         return bool(self.template_args or self.template_chain)
 
     def scratch_error(self) -> Optional[str]:
+        if self.canonicalize_aten and (not self.scratch_bytes or self.templated):
+            return "ATen canonicalization requires a non-template scratch region"
         if self.template_chain and (
             self.template_args or self.schedule_only or self.private_modules is not None
         ):
