@@ -11,15 +11,20 @@ export const config = (() => {
       instant: "fal/ideogram-v4-instant",
     })[s.checkpoint || "nf4"];
   const plan = (s) => {
+    const isTwoGpu5090 = s.hw === "rtx5090" && ["dev46", "dev46fp8"].includes(s.checkpoint) && Number(s.gpus_per_node) === 2;
     const flags = [
       "--model-path " + modelOf(s),
-      ...(s.hw === "xeon" ? ["--port {{PORT}}"] : ["--num-gpus 1", "--performance-mode auto", "--port {{PORT}}"]),
+      ...(s.hw === "xeon"
+        ? ["--port {{PORT}}"]
+        : isTwoGpu5090
+          ? ["--num-gpus 2", "--tp-size 2", "--performance-mode auto", "--port {{PORT}}"]
+          : ["--num-gpus 1", "--performance-mode auto", "--port {{PORT}}"]),
     ];
     if (s.hw === "arc_b" && ["fast", "instant"].includes(s.checkpoint)) {
       flags.splice(flags.length - 1, 0, "--dit-layerwise-offload");
     }
-    let gpus = 1;
-    let t = { tp_size: 1, ulysses_degree: 1, ring_degree: 1 };
+    let gpus = isTwoGpu5090 ? 2 : 1;
+    let t = { tp_size: isTwoGpu5090 ? 2 : 1, ulysses_degree: 1, ring_degree: 1 };
     const env = [];
     const warnings = [];
     const errors = [];
@@ -35,7 +40,10 @@ export const config = (() => {
       }
     }
     if (s.hw === "rtx5090" && ["dev46", "dev46fp8", "dev46nf4"].includes(s.checkpoint)) {
-      if (s.checkpoint === "dev46") {
+      if (isTwoGpu5090) {
+        if (s.checkpoint === "dev46fp8") env.push("SGLANG_DIFFUSION_FP8_WEIGHT_DEQUANT_CACHE=0");
+        flags.push("--component-residency all=resident");
+      } else if (s.checkpoint === "dev46") {
         flags.push("--component-residency dit=resident text_encoder=layerwise-offload vae=resident");
       } else if (s.checkpoint === "dev46fp8") {
         env.push("SGLANG_DIFFUSION_FP8_WEIGHT_DEQUANT_CACHE=0");
@@ -114,7 +122,15 @@ export const config = (() => {
     commandBuilder: {
       defaultSelection: defaults,
       resource: {
-        limits: { nodes: { min: 1, max: 1 }, gpus_per_node: { min: 1, max: 1 } },
+        limits: {
+          nodes: { min: 1, max: 1 },
+          gpus_per_node: {
+            min: 1,
+            max: 2,
+            disabledWhen: (s) => !(s.hw === "rtx5090" && ["dev46", "dev46fp8"].includes(s.checkpoint)),
+            disabledValue: 1,
+          },
+        },
         verifiedRecipes: [
           ...["cuda", "b200", "xeon", "arc_b"].map((hw) => ({
             ...defaults, hw, id: hw + "-documented", default: true, unverified: true,
@@ -129,6 +145,12 @@ export const config = (() => {
               default: false,
             })),
           ),
+          ...["dev46", "dev46fp8"].flatMap((checkpoint) =>
+            ["t2i", "edit"].map((mode) => ({
+              ...defaults, hw: "rtx5090", gpus_per_node: 2, tp_size: 2, checkpoint, mode,
+              id: "rtx5090-2gpu-" + checkpoint + "-" + mode, default: false,
+            })),
+          ),
         ],
         autoTopology: (s) => plan(s).topology,
         validateTopology: (s, t) => {
@@ -137,9 +159,9 @@ export const config = (() => {
           if (!config.supportedHardware.includes(s.hw)) errors.push("Choose a listed hardware platform.");
           if (Number(s.nodes) !== 1) errors.push("This recipe covers one node.");
           const count = Number(s.gpus_per_node);
-          if (!Number.isInteger(count) || count < 1 || count > 1)
+          if (!Number.isInteger(count) || count < 1 || count > 2)
             errors.push("Choose an integer GPU count within the documented limits.");
-          if (Number(s.gpus_per_node) !== p.gpus) errors.push("This recipe requires " + p.gpus + " GPUs / node.");
+          if (count !== p.gpus) errors.push("This recipe requires " + p.gpus + (p.gpus === 1 ? " GPU / node." : " GPUs / node."));
           if (["tp_size", "ulysses_degree", "ring_degree"].some((key) => Number(t[key]) !== p.topology[key]))
             errors.push("This topology is not a documented recipe for the selected model and hardware.");
           return errors;
