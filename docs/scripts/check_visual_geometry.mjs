@@ -608,7 +608,9 @@ const run = async () => {
                 sglangVersion: "0.5.16",
                 createdAt: "2026-12-15T10:00:00Z",
                 status: "approved",
-                votes: { up: 4, down: 0, mine: null },
+                up: 4,
+                down: 0,
+                mine: null,
                 author: { login: "very-long-community-contributor-handle", avatarUrl: "" },
               },
             ],
@@ -715,6 +717,35 @@ const run = async () => {
         cbInkDeltaCss <= 0.75,
         cbInkDetail,
       );
+      // Verify Community Notes vote buttons ([thumbs-up 4] [thumbs-down 0]) are X and Y centered at 2x Retina
+      for (const [label, sel] of [["up", 'button[aria-label^="Helpful"]'], ["down", 'button[aria-label^="Not helpful"]']]) {
+        const vBtn = page.locator(`.sg-community-notes ${sel}`).first();
+        if ((await vBtn.count()) > 0) {
+          await vBtn.scrollIntoViewIfNeeded();
+          const vBuf = await vBtn.screenshot();
+          if (SCREENSHOT_DIR) writeFileSync(join(SCREENSHOT_DIR, `community-vote-${label}-2x.png`), vBuf);
+          const vp = decodePng(vBuf);
+          let minX = vp.width, maxX = -1, minY = vp.height, maxY = -1;
+          for (let y = 6; y < vp.height - 6; y += 1) {
+            for (let x = 6; x < vp.width - 6; x += 1) {
+              const i = (y * vp.width + x) * 4;
+              if (Math.max(255 - vp.data[i], 255 - vp.data[i + 1], 255 - vp.data[i + 2]) > 45) {
+                if (x < minX) minX = x;
+                if (x > maxX) maxX = x;
+                if (y < minY) minY = y;
+                if (y > maxY) maxY = y;
+              }
+            }
+          }
+          const dxCss = maxX >= minX ? Math.abs(((minX + maxX) / 2) - ((vp.width - 1) / 2)) / 2 : 99;
+          const dyCss = maxY >= minY ? Math.abs(((minY + maxY) / 2) - ((vp.height - 1) / 2)) / 2 : 99;
+          record(
+            `Community Notes ${label} vote button: 2x Retina X and Y centered`,
+            dxCss <= 1.0 && dyCss <= 1.25,
+            `dx=${dxCss.toFixed(2)}px CSS dy=${dyCss.toFixed(2)}px CSS`,
+          );
+        }
+      }
       if (SCREENSHOT_DIR && commCheck.hasNotProse) {
         const commEl = page.locator(".sg-community-notes").first();
         await saveShot(commEl, "community-notes-light-1440.png");

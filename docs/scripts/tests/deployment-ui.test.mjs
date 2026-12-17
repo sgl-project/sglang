@@ -1107,6 +1107,8 @@ test("Cross-component universal visual regression gate enforces container querie
   assert.match(communitySrc, /<pre[\s\S]{0,200}color:\s*text/);
   assert.match(communitySrc, /className="sg-community-list"/);
   assert.match(communitySrc, /className="sg-checkbox-row"/);
+  assert.match(communitySrc, /justifyContent:\s*"center"/);
+  assert.match(communitySrc, /typeof n\[v\] === "number" \? n\[v\] : 0/);
   assert.doesNotMatch(communitySrc, /type="checkbox" style=\{\{ marginTop:/);
   assert.match(cssSource, /\.sg-checkbox-row > input\[type="checkbox"\]\s*\{[^}]*font:\s*inherit;[^}]*margin:\s*0\.1667em 0 0 !important;/);
   assert.doesNotMatch(popularSrc, /aria-label="Previous model"[^>]*>\s*\u2039/);

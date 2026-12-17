@@ -200,7 +200,7 @@ export const CommunityNotes = () => {
     background: isDark ? "#1f2937" : "#fff", color: text, fontSize: "12px", fontWeight: 500,
     lineHeight: "1",
     fontVariantNumeric: "tabular-nums",
-    cursor: "pointer", display: "inline-flex", alignItems: "center", gap: "4px",
+    cursor: "pointer", display: "inline-flex", alignItems: "center", justifyContent: "center", gap: "4px",
     transition: "background-color 160ms cubic-bezier(0.22, 1, 0.36, 1), border-color 160ms cubic-bezier(0.22, 1, 0.36, 1), color 160ms cubic-bezier(0.22, 1, 0.36, 1)",
   };
   const active = {
@@ -359,14 +359,17 @@ export const CommunityNotes = () => {
         </div>
         <div>{renderBody(n.body, long && !open)}</div>
         <div style={{ display: "flex", alignItems: "center", gap: "6px", marginTop: "8px", flexWrap: "wrap" }}>
-          {n.status === "approved" && ["up", "down"].map((v) => (
-            <button key={v} type="button" aria-pressed={n.mine === v} onClick={() => vote(n, v)}
-              aria-label={v === "up" ? `Helpful (${n[v]})` : `Not helpful (${n[v]})`}
-              style={{ ...button, ...(n.mine === v ? active : {}) }}>
-              {renderIcon(v)}
-              <span>{n[v]}</span>
-            </button>
-          ))}
+          {n.status === "approved" && ["up", "down"].map((v) => {
+            const count = typeof n[v] === "number" ? n[v] : 0;
+            return (
+              <button key={v} type="button" aria-pressed={n.mine === v} onClick={() => vote(n, v)}
+                aria-label={v === "up" ? `Helpful (${count})` : `Not helpful (${count})`}
+                style={{ ...button, ...(n.mine === v ? active : {}) }}>
+                {renderIcon(v)}
+                <span>{count}</span>
+              </button>
+            );
+          })}
           {long && (
             <button type="button" style={button} aria-expanded={open} onClick={() => setExpanded({ ...expanded, [n.id]: !open })}>
               <span>{open ? "Show less" : "Read more"}</span>
