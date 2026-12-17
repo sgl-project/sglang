@@ -8,6 +8,7 @@ from typing import TYPE_CHECKING, Callable, Optional
 import torch
 
 from sglang.srt.compilation.torch_compile_decoration import set_torch_compile_config
+from sglang.srt.constants import GPU_MEMORY_TYPE_CUDA_GRAPH
 from sglang.srt.environ import envs
 from sglang.srt.kernel_plugins.nvidia.binding import megakernel_entry
 from sglang.srt.layers.dp_attention import (
@@ -53,6 +54,7 @@ from sglang.srt.speculative.eagle_utils import get_draft_recurrent_hidden_state_
 from sglang.srt.speculative.spec_utils import resolve_num_tokens_per_req
 from sglang.srt.utils.async_probe import maybe_detect_nan, maybe_detect_oob
 from sglang.srt.utils.device_timer import device_timer_ctx
+from sglang.srt.utils.torch_memory_saver_adapter import TorchMemorySaverAdapter
 
 if TYPE_CHECKING:
     from sglang.srt.speculative.eagle_worker_v2 import EagleDraftWorker
@@ -213,23 +215,29 @@ class EAGLEDraftCudaGraphRunner(DecodeCudaGraphRunner):
             extend_seq_lens = torch.ones((self.max_bs,), dtype=torch.int32)
             topk_p = torch.zeros((self.max_bs, self.topk), dtype=torch.float32)
             topk_index = torch.zeros((self.max_bs, self.topk), dtype=torch.int64)
-            draft_probs = (
-                torch.zeros(
-                    # Replay copies draft probabilities into this buffer, so its
-                    # width must match the worker's pre-verification q.
-                    (
-                        self.max_bs,
-                        getattr(
-                            self.eagle_worker,
-                            "draft_probs_vocab_size",
-                            self.model_runner.model_config.vocab_size,
-                        ),
-                    ),
-                    dtype=torch.float32,
-                )
-                if get_spec().speculative_use_rejection_sampling
-                else None
+            # Rewritten before every replay; safe to pause without CPU backup.
+            cuda_graph_memory_saver = TorchMemorySaverAdapter.create(
+                enable=get_exec().features.enable_memory_saver
+                and envs.SGLANG_MEMORY_SAVER_CUDA_GRAPH.get()
             )
+            with cuda_graph_memory_saver.region(tag=GPU_MEMORY_TYPE_CUDA_GRAPH):
+                draft_probs = (
+                    torch.zeros(
+                        # Replay copies draft probabilities into this buffer, so its
+                        # width must match the worker's pre-verification q.
+                        (
+                            self.max_bs,
+                            getattr(
+                                self.eagle_worker,
+                                "draft_probs_vocab_size",
+                                self.model_runner.model_config.vocab_size,
+                            ),
+                        ),
+                        dtype=torch.float32,
+                    )
+                    if get_spec().speculative_use_rejection_sampling
+                    else None
+                )
             sampling_seeds = (
                 torch.zeros((self.max_bs,), dtype=torch.int64)
                 if get_exec().deterministic.enable_deterministic_inference
@@ -239,14 +247,15 @@ class EAGLEDraftCudaGraphRunner(DecodeCudaGraphRunner):
             _hidden_size, _hidden_dtype = get_draft_recurrent_hidden_state_spec(
                 model_runner
             )
-            hidden_states = (
-                torch.zeros(
-                    (self.max_bs, _hidden_size),
-                    dtype=_hidden_dtype,
+            with cuda_graph_memory_saver.region(tag=GPU_MEMORY_TYPE_CUDA_GRAPH):
+                hidden_states = (
+                    torch.zeros(
+                        (self.max_bs, _hidden_size),
+                        dtype=_hidden_dtype,
+                    )
+                    if _hidden_size is not None
+                    else None
                 )
-                if _hidden_size is not None
-                else None
-            )
 
             # Written in the graph by `_read_sampling_params`.
             self.temperatures = torch.ones((self.max_bs, 1), dtype=torch.float)

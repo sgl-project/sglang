@@ -26,6 +26,7 @@ import torch
 
 from sglang.kernels.ops.attention.utils import assert_buffer_fits
 from sglang.kernels.ops.speculative.cache_locs import generate_draft_decode_kv_indices
+from sglang.srt.constants import GPU_MEMORY_TYPE_KV_CACHE
 from sglang.srt.environ import envs
 from sglang.srt.layers.attention.base_attn_backend import (
     AttentionBackend,
@@ -267,15 +268,19 @@ class FlashInferMLAAttnBackend(AttentionBackend):
         )
         self.page_size = model_runner.page_size
 
+        def _alloc_workspace():
+            with model_runner.memory_saver_adapter.region(GPU_MEMORY_TYPE_KV_CACHE):
+                return torch.empty(
+                    envs.SGLANG_FLASHINFER_WORKSPACE_SIZE.get(),
+                    dtype=torch.uint8,
+                    device=model_runner.device,
+                )
+
         # Allocate buffers
         # different from flashinfer zero_init_global_workspace_buffer
         self.workspace_buffer = get_buffer(
             "flashinfer_mla_workspace",
-            lambda: torch.empty(
-                envs.SGLANG_FLASHINFER_WORKSPACE_SIZE.get(),
-                dtype=torch.uint8,
-                device=model_runner.device,
-            ),
+            _alloc_workspace,
         )
 
         # The eager / cuda-graph runners pad the request count to the

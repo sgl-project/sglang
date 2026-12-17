@@ -23,6 +23,9 @@ from sglang.kernels.ops.attention.trtllm_mha_page_table import (
 )
 from sglang.kernels.ops.attention.utils import assert_buffer_fits
 from sglang.srt.configs.model_config import AttentionArch
+from sglang.srt.constants import GPU_MEMORY_TYPE_CUDA_GRAPH
+from sglang.srt.environ import envs
+from sglang.srt.utils.torch_memory_saver_adapter import TorchMemorySaverAdapter
 from sglang.srt.layers.attention.base_attn_backend import (
     AttentionBackend,
 )
@@ -3183,6 +3186,18 @@ class FlashAttentionBackend(AttentionBackend):
         This creates fixed-size tensors that will be reused during CUDA graph replay
         to avoid memory allocations.
         """
+        # Rewritten in full before every replay; safe to pause without CPU backup.
+        cuda_graph_memory_saver = TorchMemorySaverAdapter.create(
+            enable=get_exec().features.enable_memory_saver
+            and envs.SGLANG_MEMORY_SAVER_CUDA_GRAPH.get()
+        )
+        with cuda_graph_memory_saver.region(tag=GPU_MEMORY_TYPE_CUDA_GRAPH):
+            page_table = torch.zeros(
+                max_bs,
+                self.max_num_pages,
+                dtype=torch.int32,
+                device=self.device,
+            )
         # This is being used by normal decode and draft decode when topk == 1
         self.decode_cuda_graph_metadata = {
             "cache_seqlens": torch.zeros(max_bs, dtype=torch.int32, device=self.device),
@@ -3192,12 +3207,7 @@ class FlashAttentionBackend(AttentionBackend):
             "cu_seqlens_k": torch.zeros(
                 max_bs + 1, dtype=torch.int32, device=self.device
             ),
-            "page_table": torch.zeros(
-                max_bs,
-                self.max_num_pages,
-                dtype=torch.int32,
-                device=self.device,
-            ),
+            "page_table": page_table,
             "strided_indices": torch.arange(
                 0, self.max_kv_len, self.page_size, device=self.device
             ),

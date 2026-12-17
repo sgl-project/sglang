@@ -18,7 +18,12 @@ import torch.nn.functional as F
 
 from sglang.kernels.ops.elementwise.elementwise import fused_sigmoid_mul
 from sglang.srt.batch_invariant_ops import is_batch_invariant_mode_enabled
+from sglang.srt.constants import (
+    GPU_MEMORY_TYPE_CUDA_GRAPH,
+    GPU_MEMORY_TYPE_KV_CACHE,
+)
 from sglang.srt.environ import envs
+from sglang.srt.utils.torch_memory_saver_adapter import TorchMemorySaverAdapter
 from sglang.srt.layers.attention.base_attn_backend import AttentionBackend
 from sglang.srt.layers.attention.kv_shard_hooks import (
     get_kv_shard_pool,
@@ -66,7 +71,7 @@ from sglang.srt.mem_cache.memory_pool import HybridLinearKVPool, MHATokenToKVPoo
 from sglang.srt.mem_cache.page_interleave_pool import PageInterleaveKVPoolMixin
 from sglang.srt.mem_cache.qsa_kv_pool import QSATokenToKVPool
 from sglang.srt.model_executor.forward_mode import ForwardMode
-from sglang.srt.runtime_context import get_parallel, get_spec, get_stream
+from sglang.srt.runtime_context import get_exec, get_parallel, get_spec, get_stream
 from sglang.srt.utils import (
     is_gfx95_supported,
     is_hip,
@@ -1126,9 +1131,20 @@ class QwenSparseAttnBackend(AttentionBackend):
         self._graph_write_locs = torch.zeros(
             max_num_tokens, dtype=torch.int32, device=self.device
         )
-        self._graph_compressed_page_table = torch.zeros(
-            (max_num_tokens, max_pages), dtype=torch.int32, device=self.device
+        # Rewritten in full before every replay; safe to pause without CPU backup.
+        cuda_graph_memory_saver = TorchMemorySaverAdapter.create(
+            enable=get_exec().features.enable_memory_saver
+            and envs.SGLANG_MEMORY_SAVER_CUDA_GRAPH.get()
         )
+        with cuda_graph_memory_saver.region(tag=GPU_MEMORY_TYPE_CUDA_GRAPH):
+            self._graph_compressed_page_table = torch.zeros(
+                (max_num_tokens, max_pages), dtype=torch.int32, device=self.device
+            )
+            self._graph_ring_group_locs = torch.zeros(
+                (max_num_tokens, self.compress_ratio),
+                dtype=torch.int32,
+                device=self.device,
+            )
         self._graph_compressed_lengths = torch.zeros(
             max_num_tokens, dtype=torch.int32, device=self.device
         )
@@ -1149,11 +1165,6 @@ class QwenSparseAttnBackend(AttentionBackend):
         )
         self._graph_state_slots = torch.zeros(
             max_num_tokens, dtype=torch.int64, device=self.device
-        )
-        self._graph_ring_group_locs = torch.zeros(
-            (max_num_tokens, self.compress_ratio),
-            dtype=torch.int32,
-            device=self.device,
         )
         # Two pinned halves: when a replay refills the pinned buffer,
         # the previous async HtoD copy from it may still be queued.
@@ -2242,12 +2253,26 @@ class QwenSparseAttnBackend(AttentionBackend):
         buffers = self._fa2_scratch.get(key)
         if buffers is None or buffers[0].shape[0] < capacity:
             shape = (capacity, num_kv_heads, head_dim)
+            if in_graph:
+                mem_saver = TorchMemorySaverAdapter.create(
+                    enable=get_exec().features.enable_memory_saver
+                    and envs.SGLANG_MEMORY_SAVER_CUDA_GRAPH.get()
+                )
+                mem_tag = GPU_MEMORY_TYPE_CUDA_GRAPH
+            else:
+                mem_saver = TorchMemorySaverAdapter.create(
+                    enable=get_exec().features.enable_memory_saver
+                )
+                mem_tag = GPU_MEMORY_TYPE_KV_CACHE
             # Zeroed once: a row is packed only up to its last visible page, so
             # bytes past it are never written and must not be NaN garbage.
-            buffers = (
-                torch.zeros(shape, dtype=dtype, device=device),
-                torch.zeros(shape, dtype=dtype, device=device),
-            )
+            # On resume, CUDA VMM (cuMemCreate) backs resumed mappings with
+            # zero-initialized physical pages, so enable_cpu_backup=False is safe.
+            with mem_saver.region(tag=mem_tag):
+                buffers = (
+                    torch.zeros(shape, dtype=dtype, device=device),
+                    torch.zeros(shape, dtype=dtype, device=device),
+                )
             self._fa2_scratch[key] = buffers
         if in_graph:
             self._fa2_graph_scratch[buffers[0].data_ptr()] = buffers

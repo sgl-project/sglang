@@ -30,6 +30,7 @@ from sglang.kernels.ops.attention.utils import (
 from sglang.kernels.ops.speculative.cache_locs import generate_draft_decode_kv_indices
 from sglang.srt.configs.model_config import AttentionArch
 from sglang.srt.dllm.config import DllmConfig
+from sglang.srt.constants import GPU_MEMORY_TYPE_KV_CACHE
 from sglang.srt.environ import envs
 from sglang.srt.layers.attention.base_attn_backend import (
     AttentionBackend,
@@ -495,22 +496,22 @@ class FlashInferAttnBackend(AttentionBackend):
         # Read by prefill_cp_unsupported_reason; the CP strategy owns the check.
         self._model_config = model_runner.model_config
 
+        def _alloc_workspace():
+            with model_runner.memory_saver_adapter.region(GPU_MEMORY_TYPE_KV_CACHE):
+                return torch.empty(
+                    envs.SGLANG_FLASHINFER_WORKSPACE_SIZE.get(),
+                    dtype=torch.uint8,
+                    device=model_runner.device,
+                )
+
         # Allocate buffers
         # different from flashinfer zero_init_global_workspace_buffer
         global_workspace_buffer = get_buffer(
             "flashinfer_workspace",
-            lambda: torch.empty(
-                envs.SGLANG_FLASHINFER_WORKSPACE_SIZE.get(),
-                dtype=torch.uint8,
-                device=model_runner.device,
-            ),
+            _alloc_workspace,
         )
         if init_new_workspace:
-            self.workspace_buffer = torch.empty(
-                envs.SGLANG_FLASHINFER_WORKSPACE_SIZE.get(),
-                dtype=torch.uint8,
-                device=model_runner.device,
-            )
+            self.workspace_buffer = _alloc_workspace()
         else:
             self.workspace_buffer = global_workspace_buffer
         max_bs = get_cuda_graph_max_batch_size(model_runner.req_to_token_pool.size)
