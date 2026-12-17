@@ -3,7 +3,7 @@
 use super::*;
 use crate::message::buffers::{Buffer, BufferData, find};
 use crate::message::config::{HiddenStatesMode, ServerArgs};
-use crate::message::request::{GenerateRequest, TokenizeInput};
+use crate::message::request::{GenerateRequest, GenerationPolicy, TokenizeInput, into_requests};
 use crate::message::response::ResponseSink;
 use crate::message::sampling::SamplingParams;
 use crate::multi_modality::worker::MediaError;
@@ -34,7 +34,7 @@ fn make_intake_with_abort(
     flume::Sender<TmEvent>,
     flume::Receiver<Request>,
 ) {
-    make_intake_inner(test_limits(), abort_rx)
+    make_intake_inner(test_limits(), abort_rx, None)
 }
 
 fn make_intake_with(
@@ -48,12 +48,29 @@ fn make_intake_with(
 ) {
     let (abort_tx, abort_rx) = flume::unbounded::<AbortSource>();
     std::mem::forget(abort_tx); // keep the lane open; tests end by dropping tm_tx
-    make_intake_inner(limits, abort_rx)
+    make_intake_inner(limits, abort_rx, None)
+}
+
+/// [`make_intake`] with an mm queue that has room for `capacity` requests
+/// and no worker draining it.
+fn make_intake_with_mm_capacity(
+    capacity: usize,
+) -> (
+    Intake,
+    flume::Receiver<DetokMsg>,
+    ToSchedulerRx,
+    flume::Sender<TmEvent>,
+    flume::Receiver<Request>,
+) {
+    let (abort_tx, abort_rx) = flume::unbounded::<AbortSource>();
+    std::mem::forget(abort_tx);
+    make_intake_inner(test_limits(), abort_rx, Some(capacity))
 }
 
 fn make_intake_inner(
     limits: Limits,
     abort_rx: flume::Receiver<AbortSource>,
+    mm_capacity: Option<usize>,
 ) -> (
     Intake,
     flume::Receiver<DetokMsg>,
@@ -71,7 +88,7 @@ fn make_intake_inner(
     };
     let (to_scheduler_tx, consumer) = to_scheduler(16);
     let (tm_tx, tm_rx) = flume::unbounded();
-    let (mm_tx, mm_rx) = flume::unbounded();
+    let (mm_tx, mm_rx) = mm_capacity.map_or_else(flume::unbounded, flume::bounded);
     // Keep the shutdown sender alive (leak) so its branch never fires — tests
     // end `run` by dropping `tm_tx`, not by shutdown.
     let (sd_tx, sd_rx) = flume::unbounded::<()>();
@@ -843,7 +860,7 @@ fn oversized_rid_is_rejected() {
 
 #[test]
 fn namespaced_rids_are_accepted_without_rewriting() {
-    for byte_len in [32, 128, 129, 200, MAX_RID_LEN] {
+    for byte_len in [32, 128, 129, 200, 257, 279, MAX_RID_LEN] {
         let public_id = format!("caller_namespace_{}", "x".repeat(byte_len - 17));
         assert_eq!(public_id.len(), byte_len);
         let mut req = generate_req(53, SamplingParams::default());
@@ -1030,6 +1047,103 @@ fn negative_and_logprob_token_ids_rejected() {
         Err(_) | Ok(DetokMsg::Deregister { .. }) => {}
         Ok(_) => panic!("out-of-vocab token_ids_logprob must not be admitted"),
     }
+}
+
+fn into_intake(g: GenerateRequest) -> Request {
+    let (tx, _rx) = mpsc::channel(8);
+    Request {
+        rid: g.rid.clone(),
+        state: RequestState::Received,
+        sink: ResponseSink::Local(tx),
+        kind: RequestKind::Generate(Box::new(g)),
+    }
+}
+
+fn logprob_req(id: u64, return_logprob: bool, top_logprobs_num: i64) -> Request {
+    let mut req = generate_req(id, SamplingParams::default());
+    let RequestKind::Generate(g) = &mut req.kind else {
+        unreachable!()
+    };
+    g.return_logprob = return_logprob;
+    g.top_logprobs_num = top_logprobs_num;
+    req
+}
+
+fn top_logprobs_num(req: &Request) -> i64 {
+    let RequestKind::Generate(g) = &req.kind else {
+        unreachable!()
+    };
+    g.top_logprobs_num
+}
+
+/// A logprob request's `top_logprobs_num` must lie in `[0, vocab_size]`: a
+/// negative count corrupts the scheduler's logprob batch, and one past the
+/// vocab fails `torch.topk` (Python `_validate_top_logprobs_num`).
+#[test]
+fn top_logprobs_num_outside_vocab_is_rejected() {
+    let limits = test_limits();
+    let vocab = limits.vocab_size as i64;
+    for k in [-1, i64::MIN, vocab + 1, i64::MAX] {
+        let err = validate(&mut logprob_req(41, true, k), &limits).unwrap_err();
+        assert!(matches!(err, Error::Validation(_)), "{k}: {err}");
+        assert!(
+            err.to_string().contains(&format!(
+                "top_logprobs must be an integer in [0, {vocab}], got {k}."
+            )),
+            "{err}"
+        );
+    }
+    for k in [0, vocab] {
+        let mut req = logprob_req(42, true, k);
+        assert!(validate(&mut req, &limits).is_ok(), "{k}");
+        assert_eq!(top_logprobs_num(&req), k, "an accepted count is sent as is");
+    }
+}
+
+/// Without `return_logprob` the count is not checked, and the scheduler gets 0:
+/// its logprob batch gathers every request's count, disabled ones included.
+#[test]
+fn disabled_logprobs_send_zero_top_logprobs_num() {
+    let (mut intake, _detok_rx, consumer, _tm_tx, _mm_rx) = make_intake();
+    intake.drive(logprob_req(43, false, -1));
+    intake.drive(logprob_req(44, false, 1001));
+    let pushed = consumer.drain(16);
+    assert_eq!(pushed.len(), 2, "must reach the scheduler");
+    for req in &pushed {
+        let header = rmpv::decode::read_value(&mut &req.header[..]).unwrap();
+        let header = header.as_array().unwrap();
+        assert_eq!(header[9].as_bool(), Some(false), "return_logprob");
+        assert_eq!(header[11].as_i64(), Some(0), "top_logprobs_num");
+    }
+}
+
+/// A batch is checked item by item, after a list splits or a scalar
+/// broadcasts: only the items that request logprobs are bounded.
+#[test]
+fn batch_top_logprobs_num_is_checked_per_item() {
+    let items = |body: &str| -> Vec<Request> {
+        let body = serde_json::from_str(body).unwrap();
+        let (requests, is_batch) = into_requests(body, &GenerationPolicy::default()).unwrap();
+        assert!(is_batch);
+        requests.into_iter().map(into_intake).collect()
+    };
+    let limits = test_limits();
+
+    let mut split = items(
+        r#"{"text": ["a", "b", "c"], "return_logprob": [true, false, true],
+            "top_logprobs_num": [1000, 1001, 1001]}"#,
+    );
+    assert!(validate(&mut split[0], &limits).is_ok());
+    assert_eq!(top_logprobs_num(&split[0]), 1000);
+    assert!(validate(&mut split[1], &limits).is_ok());
+    assert_eq!(top_logprobs_num(&split[1]), 0);
+    assert!(validate(&mut split[2], &limits).is_err());
+
+    let mut broadcast =
+        items(r#"{"text": ["a", "b"], "return_logprob": [false, true], "top_logprobs_num": -1}"#);
+    assert!(validate(&mut broadcast[0], &limits).is_ok());
+    assert_eq!(top_logprobs_num(&broadcast[0]), 0);
+    assert!(validate(&mut broadcast[1], &limits).is_err());
 }
 
 #[test]
@@ -1313,26 +1427,96 @@ fn full_mm_pool_and_request_ring_name_their_stage() {
         test_mm(mm_tx, true),
         sd_rx,
     );
-    let refused_at = |intake: &mut Intake, mut req: Request| {
-        let (tx, mut rx) = mpsc::channel(8);
-        req.sink = ResponseSink::Local(tx);
-        intake.drive(req);
-        match rx.try_recv() {
-            Ok(ResponseItem::Error(Error::QueueFull(stage))) => Some(stage),
-            _ => None,
-        }
-    };
     let generate = |id| generate_req(id, SamplingParams::default());
     assert_eq!(
-        refused_at(&mut intake, mm_pretokenized_req("mm")),
+        queue_refusal(&mut intake, mm_pretokenized_req("mm")),
         Some(QueueStage::Mm)
     );
-    assert_eq!(refused_at(&mut intake, generate(1)), None);
+    assert_eq!(queue_refusal(&mut intake, generate(1)), None);
     assert_eq!(
-        refused_at(&mut intake, generate(2)),
+        queue_refusal(&mut intake, generate(2)),
         Some(QueueStage::Scheduler)
     );
     assert_eq!(consumer.drain(4).len(), 1, "only the first fit the ring");
+}
+
+/// A pre-tokenized request for the image at `source`; intake hands it
+/// straight to the mm pool.
+fn mm_image_req(rid: &str, source: &str) -> Request {
+    let mut req = mm_pretokenized_req(rid);
+    if let RequestKind::Generate(g) = &mut req.kind {
+        g.mm.as_mut().expect("mm").image_data =
+            vec![crate::message::multimodal::MmItem::Source(source.into())];
+    }
+    req
+}
+
+/// The stage whose full queue refused `req` (`MmFamily`: family admission
+/// turned it away above the mm queue's high-water mark), or `None` when
+/// intake took it.
+fn queue_refusal(intake: &mut Intake, mut req: Request) -> Option<QueueStage> {
+    let (tx, mut rx) = mpsc::channel(8);
+    req.sink = ResponseSink::Local(tx);
+    intake.drive(req);
+    match rx.try_recv() {
+        Ok(ResponseItem::Error(Error::QueueFull(stage))) => Some(stage),
+        Ok(ResponseItem::Error(Error::MmFamilyShed)) => Some(QueueStage::MmFamily),
+        _ => None,
+    }
+}
+
+/// Family admission keeps the top of the mm queue for media already in
+/// progress: below the high-water mark the queue takes any request; from the
+/// mark up it takes only siblings of admitted media and turns new media away
+/// with its own error (a 429); a full queue refuses as before (`QueueFull`).
+#[test]
+fn family_admission_keeps_the_top_of_the_mm_queue_for_siblings() {
+    let (intake, _detok_rx, _consumer, _tm_tx, mm_rx) = make_intake_with_mm_capacity(4);
+    let mut intake = intake.with_family_admission(0.5); // the mark: 2 of 4
+    let (a, b, c) = (
+        "https://cdn/a.jpg",
+        "https://cdn/b.jpg",
+        "https://cdn/c.jpg",
+    );
+    let mut refusal =
+        |rid: &str, source: &str| queue_refusal(&mut intake, mm_image_req(rid, source));
+    assert_eq!(refusal("a1", a), None); // below the mark
+    assert_eq!(refusal("b1", b), None); // below the mark
+    assert_eq!(refusal("c1", c), Some(QueueStage::MmFamily)); // new media at the mark
+    assert_eq!(refusal("a2", a), None); // a sibling
+    assert_eq!(refusal("b2", b), None); // a sibling, in the last slot
+    assert_eq!(refusal("a3", a), Some(QueueStage::Mm)); // full: the queue's refusal
+    assert_eq!(refusal("c2", c), Some(QueueStage::Mm));
+    let queued: Vec<String> = mm_rx
+        .drain()
+        .map(|req| req.rid.client_facing().to_string())
+        .collect();
+    assert_eq!(queued, ["a1", "b1", "a2", "b2"]);
+    // Drained, the queue takes new media again: c was never admitted.
+    assert_eq!(refusal("c3", c), None);
+    assert_eq!(mm_rx.len(), 1);
+}
+
+/// Off by default, and with a zero mark: the queue takes new media until it
+/// is full.
+#[test]
+fn family_admission_is_off_by_default() {
+    for family in [None, Some(0.0)] {
+        let (mut intake, _detok_rx, _consumer, _tm_tx, mm_rx) = make_intake_with_mm_capacity(2);
+        if let Some(high_water) = family {
+            intake = intake.with_family_admission(high_water);
+        }
+        assert!(intake.family.is_none(), "{family:?}");
+        for (rid, refused) in [("a", None), ("b", None), ("c", Some(QueueStage::Mm))] {
+            let source = format!("https://cdn/{rid}.jpg");
+            assert_eq!(
+                queue_refusal(&mut intake, mm_image_req(rid, &source)),
+                refused,
+                "{family:?} {rid}"
+            );
+        }
+        assert_eq!(mm_rx.len(), 2);
+    }
 }
 
 /// Build a generate request carrying an image and a text prompt.
@@ -1520,20 +1704,25 @@ fn abort_while_in_mm_pool_then_server_fault_is_not_logged() {
 }
 
 /// The same for the tokenizer stage: an abort while the request is in the
-/// tokenizer pool drops it on return, before any scheduler submission.
+/// tokenizer pool drops it on return, before any scheduler submission, and
+/// `/v1/loads`, which counted it from its acceptance, counts it no more.
 #[test]
 fn abort_while_in_tokenizer_pool_drops_on_return() {
     let (mut intake, tok_rx, _mm_rx, consumer, detok_rx) = make_intake_with_tokenizer(true);
+    let pushed = intake.to_scheduler_tx.pushed();
     let (tx, mut rx) = mpsc::channel(8);
     let mut req = generate_req(77, SamplingParams::default());
     req.sink = ResponseSink::Local(tx);
     if let RequestKind::Generate(g) = &mut req.kind {
         g.input_ids = None;
         g.text = Some("hi".into());
+        // A text request has no ids to count before it is tokenized.
+        g.unpushed = Some(pushed.accept(0));
     }
     intake.drive(req);
     let mut req = tok_rx.try_recv().expect("sent to the tokenizer pool");
     assert!(matches!(detok_rx.try_recv(), Ok(DetokMsg::Register { .. })));
+    assert_eq!(pushed.get(), (1, 0), "accepted: a request, no tokens yet");
 
     intake.on_abort(AbortSource::Guard("77".to_string().into()));
     assert!(matches!(
@@ -1553,24 +1742,41 @@ fn abort_while_in_tokenizer_pool_drops_on_return() {
     intake.drive(req);
     assert!(consumer.drain(16).is_empty(), "cancelled: never submitted");
     assert!(rx.try_recv().is_err(), "no frame for a client that left");
+    assert_eq!(pushed.get(), (0, 0), "cancelled: no longer counted");
 
     // The entry left with the return: a later request is unaffected.
-    intake.drive(generate_req(78, SamplingParams::default()));
+    let mut req = generate_req(78, SamplingParams::default());
+    if let RequestKind::Generate(g) = &mut req.kind {
+        g.unpushed = Some(pushed.accept(3));
+    }
+    intake.drive(req);
     assert_eq!(
         consumer.drain(16).len(),
         1,
         "an uncancelled request still queues"
     );
+    assert_eq!(
+        pushed.get(),
+        (1, 3),
+        "counted once, with its three input ids"
+    );
 }
 
 /// A pre-tokenized multimodal request goes to the mm worker pool in `Encoding`
 /// (not the tokenizer pool, not the channel) and is pushed when it returns
-/// `Encoded`.
+/// `Encoded`. `/v1/loads` counts it with the client's ids while it is in the
+/// pool, and with exactly the expanded ids the scheduler receives once
+/// pushed.
 #[test]
 fn mm_request_goes_to_pool_then_encoded_pushes_to_channel() {
     let (mut intake, _detok_rx, consumer, _tm_tx, mm_rx) = make_intake();
+    let pushed = intake.to_scheduler_tx.pushed();
     let queued_after = std::time::Instant::now();
-    intake.drive(mm_pretokenized_req("mm-1"));
+    let mut req = mm_pretokenized_req("mm-1");
+    if let RequestKind::Generate(g) = &mut req.kind {
+        g.unpushed = Some(pushed.accept(3));
+    }
+    intake.drive(req);
 
     // The whole request is in the pool, in `Encoding`; nothing on the channel yet.
     let mut req = mm_rx.try_recv().expect("mm pool must receive the request");
@@ -1596,6 +1802,7 @@ fn mm_request_goes_to_pool_then_encoded_pushes_to_channel() {
     // The processor learns when the request queued for a worker.
     assert!(mm.admission.queued_at.is_some_and(|at| at >= queued_after));
     assert!(consumer.drain(16).is_empty(), "in the pool, not queued");
+    assert_eq!(pushed.get(), (1, 3), "held: the client's ids");
 
     // The worker returns the final expanded ids -> pushed to the channel.
     encode_like_worker(&mut req, vec![5, 6, 7, 8], Vec::new());
@@ -1606,6 +1813,11 @@ fn mm_request_goes_to_pool_then_encoded_pushes_to_channel() {
         ids_len(&batch[0]),
         4,
         "expanded ids ride the input_ids buffer"
+    );
+    assert_eq!(
+        pushed.get(),
+        (1, 4),
+        "pushed: the ids the scheduler receives"
     );
 }
 

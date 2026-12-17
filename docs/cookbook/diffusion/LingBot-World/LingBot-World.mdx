@@ -4,11 +4,13 @@ description: "Serve LingBot World realtime camera-controlled video world models 
 metatags:
     description: "Serve LingBot World realtime camera-controlled video world models with SGLang-diffusion."
 tag: REALTIME
+modalities: [video]
+use_cases: [robotics]
+capabilities: [world-model, i2v]
+highlights: ["realtime", "continuous video", "camera control", "causal KV cache"]
 ---
 
-import { DiffusionModelTags } from '/src/snippets/diffusion/model-tags.jsx';
-
-<DiffusionModelTags tags={["realtime", "world model", "continuous video", "camera control", "causal KV cache"]} />
+<div className="not-prose sgc-recipe-tags"><a href="/cookbook/browse/by-modality#video">Video</a><a href="/cookbook/browse/by-modality?tag=i2v">I2V</a><a href="/cookbook/browse/by-modality?tag=world-model">World Model</a><span>realtime</span><span>continuous video</span><span>camera control</span><span>causal KV cache</span></div>
 
 import { Deployment } from '/src/snippets/_deployment.jsx';
 import { config } from '/src/snippets/configs/LingBot/lingbot-world.jsx';
@@ -30,6 +32,9 @@ Use the [Realtime WebUI](#3-realtime-webui) to start a camera-controlled session
 Choose it for interactive exploration and continuous control, not one-shot cinematic generation. The causal window makes long sessions practical but gives up the global bidirectional context available to offline Wan or LTX pipelines; session state and cache policy are therefore part of the serving contract.
 
 <a id="2-deployment" />
+
+The registry also recognizes `IPostYellow/lingbot-world-fast-diffusers`.
+The commands below use `robbyant/lingbot-world-fast-diffusers`.
 
 ## 3. Deployment
 
