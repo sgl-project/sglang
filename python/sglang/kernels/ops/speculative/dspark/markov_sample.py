@@ -304,8 +304,9 @@ def _draft_params_by_slot_kernel(
     slot = tl.load(SLOTS + offs, mask=mask, other=0)
     force = tl.load(FORCE)
     temp = tl.load(TEMP_ROW + slot, mask=mask, other=1.0)
-    # torch.clamp(min=1e-5) in fp32: NaN stays NaN (the compare is false).
-    temp = tl.where(temp < 1e-5, 1e-5, temp)
+    # torch.clamp(min=1e-5) in fp32, as CUDA torch computes it (max.NaN: a NaN input
+    # gives the canonical NaN, not its own payload).
+    temp = tl.maximum(temp, 1e-5, propagate_nan=tl.PropagateNan.ALL)
     temp = tl.where(force, 1.0, temp)
     greedy = (tl.load(TOPK_ROW + slot, mask=mask, other=0) <= 1) | force
     tl.store(TEMP_OUT + offs, temp, mask=mask)
