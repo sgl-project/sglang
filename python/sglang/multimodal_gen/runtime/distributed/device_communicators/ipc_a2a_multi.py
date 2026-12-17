@@ -186,11 +186,15 @@ class _PipelinePlan:
 
 
 def _auto_pipeline_groups(
-    plan: _PipelinePlan, min_waves: int = _MIN_GROUP_WAVES
+    plan: _PipelinePlan,
+    min_waves: int = _MIN_GROUP_WAVES,
+    sm_count: int | None = None,
 ) -> int:
     """The most head groups whose calls still fill the GPU, or 0 for none."""
     tiles = plan.batch * -(-plan.rows(0) // 128)
-    floor = min_waves * _sm_count(torch.cuda.current_device())
+    floor = min_waves * (
+        _sm_count(torch.cuda.current_device()) if sm_count is None else sm_count
+    )
     for n in _AUTO_PIPELINE_GROUPS:
         split = plan.world * n
         if (
@@ -438,7 +442,9 @@ class IpcA2AMultiState:
         self.group = None
         self.failed = False
         self.inited = False
+        # group-agreed wave floor and max SM count so _plan() matches across ranks
         self.min_waves = _MIN_GROUP_WAVES
+        self.sm_count = None
         self.memops = None
         self.pipe_in = None
         self.pipe_group_streams = []
@@ -578,6 +584,8 @@ class IpcA2AMultiState:
             raise RuntimeError(
                 f"sharing the signal flags over CUDA IPC failed: {e}"
             ) from e
+        # lower only when NVML confirms a non-NVLink pair (None is unknown);
+        # topology lookup failures keep the verified transport at 2 waves
         try:
             physical_devices = sorted(
                 device_id_to_physical_device_id(d) for d in devices
@@ -1189,7 +1197,10 @@ class IpcA2AMultiState:
         self._prebuild_group_copies(plan, q.dtype)
         if groups < 0:
             plan = dataclasses.replace(
-                plan, groups=_auto_pipeline_groups(plan, min_waves=self.min_waves)
+                plan,
+                groups=_auto_pipeline_groups(
+                    plan, min_waves=self.min_waves, sm_count=self.sm_count
+                ),
             )
         if not plan.groups or any(h % (world * plan.groups) for h in plan.heads):
             return None
@@ -1324,8 +1335,10 @@ def ipc_a2a_multi_ready(group, enabled: bool) -> bool:
     if not current_platform.is_cuda() or torch.cuda.is_current_stream_capturing():
         return False
     ok = True
+    sm_count = 0
     try:
         IPC_A2A_MULTI.init(group)
+        sm_count = _sm_count(torch.cuda.current_device())
     except _Unsupported as e:
         logger.info("IPC all-to-all (multi-rank) unavailable (%s); using NCCL", e)
         ok = False
@@ -1333,20 +1346,21 @@ def ipc_a2a_multi_ready(group, enabled: bool) -> bool:
         logger.debug("IPC all-to-all (multi-rank) initialization failed", exc_info=True)
         logger.warning("IPC all-to-all (multi-rank) unavailable (%s); using NCCL", e)
         ok = False
-    # every member must take the same path and wave floor; lower to PCIe only
-    # when every rank confirmed non-NVLink
+    # every member must take the same path, wave floor, and max SM count;
+    # lower to PCIe only when every rank confirmed non-NVLink
     agreed = torch.tensor(
-        [int(ok), int(IPC_A2A_MULTI.min_waves == _PCIE_MIN_GROUP_WAVES)],
+        [int(ok), int(IPC_A2A_MULTI.min_waves == _PCIE_MIN_GROUP_WAVES), -sm_count],
         dtype=torch.int32,
         device="cuda",
     )
     dist.all_reduce(agreed, op=dist.ReduceOp.MIN, group=group)
-    all_ok, all_pcie = agreed.tolist()
+    all_ok, all_pcie, neg_max_sm = agreed.tolist()
     if not all_ok:
         IPC_A2A_MULTI.reset()
         IPC_A2A_MULTI.failed = True
         return False
     IPC_A2A_MULTI.min_waves = _PCIE_MIN_GROUP_WAVES if all_pcie else _MIN_GROUP_WAVES
+    IPC_A2A_MULTI.sm_count = -neg_max_sm
     return True
 
 
