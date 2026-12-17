@@ -68,7 +68,7 @@ pub use render::{
     requested_effort, requested_thinking, select_chat_formatter,
 };
 #[cfg(any(feature = "parser", feature = "openai"))]
-pub use think::ReasoningOptions;
+pub use think::{ReasoningOptions, prompt_starts_in_reasoning};
 #[cfg(feature = "tokenizer")]
 pub use tokenizer::{DynamoTokenizer, TextTokenizer, TokenizerBackend, load_tokenizer};
 #[cfg(any(feature = "parser", feature = "openai"))]
