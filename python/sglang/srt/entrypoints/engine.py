@@ -1020,8 +1020,10 @@ class Engine(EngineScoreMixin, EngineBase):
         all_child_pids = [proc.pid for proc in scheduler_procs]
         scheduler_infos = []
 
-        def wait_for_ready():
-            infos = _wait_for_scheduler_ready(scheduler_pipe_readers, scheduler_procs)
+        def wait_for_ready(deadline: Optional[float] = None):
+            infos = _wait_for_scheduler_ready(
+                scheduler_pipe_readers, scheduler_procs, deadline=deadline
+            )
             # Each PP stage reports only its own L3 pools; give every info the merged layout.
             merge_scheduler_info_layouts(infos)
             scheduler_infos.extend(infos)
@@ -2089,6 +2091,7 @@ def _send_scheduler_args(scheduler_inits: List, scheduler_procs: List) -> None:
 def _wait_for_scheduler_ready(
     scheduler_pipe_readers: List,
     scheduler_procs: List,
+    deadline: Optional[float] = None,
 ) -> List[Dict]:
     """Wait for the model to finish loading and return scheduler infos.
 
@@ -2098,7 +2101,15 @@ def _wait_for_scheduler_ready(
     scheduler_infos = []
     for i in range(len(scheduler_pipe_readers)):
         while True:
-            if scheduler_pipe_readers[i].poll(timeout=5.0):
+            poll_timeout = 5.0
+            if deadline is not None:
+                rem = deadline - time.monotonic()
+                if rem <= 0:
+                    raise TimeoutError(
+                        "Timed out waiting for scheduler processes to become ready"
+                    )
+                poll_timeout = min(poll_timeout, rem)
+            if scheduler_pipe_readers[i].poll(timeout=poll_timeout):
                 try:
                     data = scheduler_pipe_readers[i].recv()
                 except EOFError:

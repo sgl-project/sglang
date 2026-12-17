@@ -397,6 +397,39 @@ def test_bootstrap_avoids_network_tmpdir_for_isolated_copy(tmp_path, monkeypatch
     monkeypatch.setattr(bootstrap.tempfile, "tempdir", None)
     assert bootstrap._select_work_parent(mounts_path=str(mounts)) == local_dir.resolve()
 
+    # noexec fallback must be rejected so CUDA JIT .so artifacts can be loaded.
+    st_noexec = getattr(os, "ST_NOEXEC", 0)
+    if st_noexec:
+        monkeypatch.setenv("TMPDIR", str(nfs_dir))
+        monkeypatch.setattr(bootstrap.tempfile, "tempdir", None)
+        monkeypatch.setattr(
+            bootstrap.os, "statvfs", lambda _p: SimpleNamespace(f_flag=st_noexec)
+        )
+        assert bootstrap._select_work_parent(mounts_path=str(mounts)) == nfs_dir.resolve()
+
+
+def test_validate_isolated_env_stays_stable_when_disk_space_drops(tmp_path, monkeypatch):
+    nfs_dir = tmp_path / "nfs_tmp"
+    local_dir = tmp_path / "local_tmp"
+    nfs_dir.mkdir()
+    local_dir.mkdir()
+    work = local_dir / "sglang-live-test"
+    work.mkdir(mode=0o700)
+    root = work / "sglang"
+    root.mkdir()
+    records = work / "records"
+    records.mkdir()
+    monkeypatch.setenv("TMPDIR", str(nfs_dir))
+    monkeypatch.setattr(bootstrap.tempfile, "tempdir", None)
+    monkeypatch.setattr(bootstrap, "_LOCAL_FALLBACKS", (str(local_dir),))
+    monkeypatch.setenv(bootstrap._ROOT, str(root.resolve()))
+    monkeypatch.setenv(bootstrap._RECORDS, str(records.resolve()))
+    # Even if free space drops to 0 after copying sglang, validation must still succeed.
+    monkeypatch.setattr(
+        bootstrap.shutil, "disk_usage", lambda _p: SimpleNamespace(free=0)
+    )
+    assert bootstrap._validate_isolated_env(root.resolve()) == work.resolve()
+
 
 def test_sigquit_ignored_only_during_live_update_teardown(monkeypatch):
     from sglang.srt.managers import tokenizer_manager as tm_mod
@@ -415,6 +448,47 @@ def test_sigquit_ignored_only_during_live_update_teardown(monkeypatch):
     fake_tm._live_update_teardown_active = False
     handler.running_phase_sigquit_handler()
     assert len(killed) == 1 and dumped == [True]
+
+
+def test_sigquit_queued_on_event_loop_drained_before_clearing_guard(monkeypatch):
+    import signal
+    import threading
+    from sglang.srt.managers import tokenizer_manager as tm_mod
+
+    killed: list[int] = []
+    dumped: list[bool] = []
+    monkeypatch.setattr(tm_mod, "kill_process_tree", lambda pid: killed.append(pid))
+
+    async def _run():
+        loop = asyncio.get_running_loop()
+        fake_tm = SimpleNamespace(
+            event_loop=loop,
+            _live_update_teardown_active=False,
+            _subprocess_watchdog=None,
+            dump_requests_before_crash=lambda: dumped.append(True),
+        )
+        handler = tm_mod.SignalHandler(fake_tm)
+        loop.add_signal_handler(signal.SIGQUIT, handler.running_phase_sigquit_handler)
+        try:
+            def _worker_teardown():
+                fake_tm._live_update_teardown_active = True
+                os.kill(os.getpid(), signal.SIGQUIT)
+                async def _drain():
+                    await asyncio.sleep(0)
+                    await asyncio.sleep(0)
+                asyncio.run_coroutine_threadsafe(_drain(), loop).result(timeout=2.0)
+                fake_tm._live_update_teardown_active = False
+
+            t = threading.Thread(target=_worker_teardown)
+            t.start()
+            await asyncio.to_thread(t.join)
+            await asyncio.sleep(0)
+            assert not killed and not dumped
+            assert fake_tm._live_update_teardown_active is False
+        finally:
+            loop.remove_signal_handler(signal.SIGQUIT)
+
+    asyncio.run(_run())
 
 
 if __name__ == "__main__":

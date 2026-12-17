@@ -235,6 +235,7 @@ class HttpWorkerSupervisor:
                 forward_digest=forward_digest,
                 reload_weights=reload_weights,
                 invalidate_graph_archive=invalidate_graph_archive,
+                deadline=end,
             )
             rem = end - time.monotonic()
             if rem <= 0:
@@ -356,6 +357,29 @@ def wire_http_server(
                 f"Old worker pid={pid} remained alive after teardown; cannot reuse IPC endpoints"
             )
 
+    def set_teardown_state(active: bool) -> None:
+        if active:
+            tokenizer._live_update_teardown_active = True
+            return
+        # All old workers have been SIGKILLed and reaped; drain any SIGQUIT
+        # already queued on the HTTP asyncio loop before clearing the guard.
+        loop = getattr(tokenizer, "event_loop", None)
+        if loop is not None and loop.is_running():
+            async def _drain_pending_signals() -> None:
+                await asyncio.sleep(0)
+                await asyncio.sleep(0)
+
+            try:
+                asyncio.run_coroutine_threadsafe(
+                    _drain_pending_signals(), loop
+                ).result(timeout=2.0)
+            except Exception:
+                logger.warning(
+                    "Timed out draining HTTP loop after worker teardown",
+                    exc_info=True,
+                )
+        tokenizer._live_update_teardown_active = False
+
     coordinator = WarmRestartCoordinator(
         handles,
         port_args_factory=lambda _: ports,
@@ -369,9 +393,7 @@ def wire_http_server(
         refresh_weight_daemon_fn=refresh_daemons if mode == "daemon" else None,
         kill_fn=stop_worker,
         reap_fn=reap_worker,
-        on_teardown_state_fn=lambda active: setattr(
-            tokenizer, "_live_update_teardown_active", active
-        ),
+        on_teardown_state_fn=set_teardown_state,
     )
     supervisor = HttpWorkerSupervisor(tokenizer, handles, daemons, coordinator)
     graph = get_exec().graph.cuda_graph_config

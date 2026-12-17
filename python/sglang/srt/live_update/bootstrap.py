@@ -45,6 +45,15 @@ _NETWORK_FS_TYPES = frozenset(
 )
 
 
+def _unescape_mount_path(raw: str) -> str:
+    return (
+        raw.replace("\\040", " ")
+        .replace("\\011", "\t")
+        .replace("\\012", "\n")
+        .replace("\\134", "\\")
+    )
+
+
 def _fs_type_for_path(path: Path, mounts_path: str = "/proc/mounts") -> Optional[str]:
     """Return the mounted filesystem type covering ``path``, or None if unavailable."""
     try:
@@ -56,12 +65,12 @@ def _fs_type_for_path(path: Path, mounts_path: str = "/proc/mounts") -> Optional
                 parts = line.split()
                 if len(parts) < 3:
                     continue
-                mp = parts[1].replace("\\040", " ")
+                mp = _unescape_mount_path(parts[1])
                 fstype = parts[2].lower()
                 if target == mp or (
                     mp == "/" or target.startswith(mp.rstrip("/") + "/")
                 ):
-                    if len(mp) > best_len:
+                    if len(mp) >= best_len:
                         best_len = len(mp)
                         best_fstype = fstype
             return best_fstype
@@ -75,6 +84,13 @@ def _is_usable_local_dir(path: Path, *, mounts_path: str = "/proc/mounts") -> bo
     fstype = _fs_type_for_path(path, mounts_path=mounts_path)
     if fstype in _NETWORK_FS_TYPES:
         return False
+    st_noexec = getattr(os, "ST_NOEXEC", 0)
+    if st_noexec:
+        try:
+            if os.statvfs(path).f_flag & st_noexec:
+                return False
+        except OSError:
+            return False
     try:
         return shutil.disk_usage(path).free >= _MIN_LOCAL_FREE_BYTES
     except OSError:
@@ -122,9 +138,12 @@ def _select_work_parent(
 
 def _validate_isolated_env(root: Path) -> Path:
     work = root.parent
+    # Use the static set of permitted parents rather than re-running space/mount
+    # heuristics: copying ~100 MiB of sglang or later disk activity must not make
+    # exec'd/spawned workers reject a legitimately created isolated workdir.
     allowed_parents = {
         Path(tempfile.gettempdir()).resolve(),
-        _select_work_parent(),
+        *(Path(p).resolve() for p in _LOCAL_FALLBACKS),
     }
     if (
         str(root) != os.environ.get(_ROOT)
@@ -166,6 +185,16 @@ def launch_from_copy(argv: list[str]) -> None:
         env[_RECORDS] = str(work / "records")
         env["SGLANG_LIVE_UPDATE_GEN"] = "0"
         env.pop("SGLANG_LIVE_UPDATE_RANK", None)
+        if env.get("SGLANG_KILLPG_ON_SCHEDULER_EXCEPTION", "").strip().lower() in (
+            "1",
+            "true",
+            "yes",
+        ):
+            logger.warning(
+                "Live update: disabling SGLANG_KILLPG_ON_SCHEDULER_EXCEPTION so "
+                "retiring worker teardown cannot SIGKILL the surviving HTTP process"
+            )
+            env["SGLANG_KILLPG_ON_SCHEDULER_EXCEPTION"] = "0"
         env["PYTHONPATH"] = os.pathsep.join(
             [str(work), *filter(None, env.get("PYTHONPATH", "").split(os.pathsep))]
         )
