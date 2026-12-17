@@ -454,7 +454,9 @@ class DSANPUIndexerMixin:
         hadamard: Optional[torch.Tensor] = None,
         hadamard_is_prepared: bool = False,
     ) -> tuple[torch.Tensor, Optional[torch.Tensor]]:
-        _, is_rms, norm_bias, norm_eps = self._get_fused_prep_static_meta()
+        _, is_rms, norm_bias, norm_eps = (
+            DSANPUIndexerMixin._get_fused_prep_static_meta(self)
+        )
         cos_sin = (
             self.rotary_emb.cos_sin_cache
             if (self.rotary_emb is not None and positions is not None)
@@ -506,7 +508,7 @@ class DSANPUIndexerMixin:
             _HAS_TRITON_FUSED_INDEXER_PREP and envs.SGLANG_NPU_FUSED_INDEXER_PREP.get()
         ):
             return None
-        static_ok, _, _, _ = self._get_fused_prep_static_meta()
+        static_ok, _, _, _ = DSANPUIndexerMixin._get_fused_prep_static_meta(self)
         if not static_ok:
             return None
 
@@ -552,8 +554,8 @@ class DSANPUIndexerMixin:
         # Prepare any pool-bound interleaved Hadamard matrix on the main stream
         # before fanning out side streams to avoid first-call cross-stream hazards.
         hadamard, hadamard_prepared = (
-            self._resolve_pool_hadamard(
-                inner_pool, is_neox_style=is_neox, apply_rope=has_rope
+            DSANPUIndexerMixin._resolve_pool_hadamard(
+                self, inner_pool, is_neox_style=is_neox, apply_rope=has_rope
             )
             if use_quant
             else (None, False)
@@ -583,7 +585,9 @@ class DSANPUIndexerMixin:
                 else:
                     sin, cos = forward_batch.npu_indexer_sin_cos_cache
 
-            weights, weights_event = self._project_indexer_weights(x_2d)
+            weights, weights_event = DSANPUIndexerMixin._project_indexer_weights(
+                self, x_2d
+            )
 
             use_q_stream = has_rope and (self.alt_stream is not None)
             if use_q_stream:
@@ -609,7 +613,8 @@ class DSANPUIndexerMixin:
                         if has_rope
                         else None
                     )
-                    q, q_quant, q_scale = self._fuse_q_prep(
+                    q, q_quant, q_scale = DSANPUIndexerMixin._fuse_q_prep(
+                        self,
                         q_raw,
                         q_pos,
                         is_neox_style=is_neox,
@@ -640,7 +645,8 @@ class DSANPUIndexerMixin:
                 if use_q_stream:
                     q_rope_event = self.alt_stream.record_event()
 
-        k, k_scale = self._fuse_k_prep(
+        k, k_scale = DSANPUIndexerMixin._fuse_k_prep(
+            self,
             self.wk(x_2d)[0],
             positions if has_rope else None,
             is_neox_style=is_neox,
@@ -765,7 +771,8 @@ class DSANPUIndexerMixin:
             or (is_prefill and uses_prefill_cp)
         )
         fused = (
-            self._try_fused_prep_qwk(
+            DSANPUIndexerMixin._try_fused_prep_qwk(
+                self,
                 x,
                 q_lora,
                 positions,
