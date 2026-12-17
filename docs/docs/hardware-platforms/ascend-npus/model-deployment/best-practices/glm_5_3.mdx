@@ -208,7 +208,7 @@ sgl-router \
 
 #### Benchmark
 
-The measured run used AISBench's prefix-cache mode (`--dp 32` client parallelism); the command below is the equivalent `server_traffic` `generated-shared-prefix` reproduction with a 90% shared prefix:
+The measured run used AISBench's prefix-cache mode; the command below is the equivalent `server_traffic` `generated-shared-prefix` reproduction with a 90% shared prefix:
 
 -`--gsp-system-prompt-len 117964` = `int(131072 * 0.9)` is the shared prefix portion.
 -`--gsp-question-len 13107` = `int(131072 * (1 - 0.9))` is the unique per-request suffix.
