@@ -113,17 +113,12 @@ class TestModelOptFp8MoEIntermediatePadding(CustomTestCase):
         expected_w13 = torch.zeros(2, (2 if is_gated else 1) * padded_size, 16)
         expected_w2 = torch.zeros(2, 16, padded_size)
         # Place the original projections explicitly, independently of F.pad.
-        if is_gated and expect_swapped:
-            expected_w13[:, :intermediate] = w13[:, intermediate:].float()
-            expected_w13[:, padded_size : padded_size + intermediate] = w13[
-                :, :intermediate
-            ].float()
-        else:
-            expected_w13[:, :intermediate] = w13[:, :intermediate].float()
-            if is_gated:
-                expected_w13[:, padded_size : padded_size + intermediate] = w13[
-                    :, intermediate:
-                ].float()
+        parts = w13.split(intermediate, dim=1)
+        if expect_swapped:
+            parts = parts[::-1]
+        for idx, part in enumerate(parts):
+            start = idx * padded_size
+            expected_w13[:, start : start + intermediate] = part.float()
         expected_w2[:, :, :intermediate] = w2.float()
 
         for result, source, expected in zip(
@@ -190,217 +185,169 @@ class TestModelOptFp8MoEIntermediatePadding(CustomTestCase):
                 self.assertIs(repeated[1], padded[1])
 
     @staticmethod
-    def _make_layer_and_method(backend, is_gated, intermediate, w13, w2, scales):
-        from sglang.srt.layers.quantization.modelopt_quant import ModelOptFp8MoEMethod
+    def _make_layer(backend, is_gated, intermediate):
+        from sglang.srt.layers.moe import MoeA2ABackend
+        from sglang.srt.layers.moe.fused_moe_triton.layer import FusedMoE
+        from sglang.srt.layers.quantization.modelopt_quant import ModelOptFp8Config
+        from sglang.srt.runtime_context import get_flags, get_parallel
 
-        layer = torch.nn.Module()
-        layer.moe_runner_config = MoeRunnerConfig(
-            is_gated=is_gated, activation="silu" if is_gated else "relu2"
-        )
-        layer.intermediate_size_per_partition = intermediate
-        layer.num_local_experts = 2
-        layer.w13_weight = w13
-        layer.w2_weight = w2
-        layer._w13_cutlass_swapped = False
-        for name, value in scales.items():
-            layer.register_parameter(
-                name, torch.nn.Parameter(value.clone(), requires_grad=False)
-            )
-        method = ModelOptFp8MoEMethod.__new__(ModelOptFp8MoEMethod)
-        method._moe_runner_backend = backend
-        return layer, method
-
-    def test_post_load_layouts_and_pads_both_backends(self):
-        """Post-load pads both backends and swaps gated CUTLASS to [Up, Gate]."""
-        from sglang.srt.layers.moe import MoeRunnerBackend
-
-        scales = {
-            "w13_weight_scale": torch.tensor([0.25, 0.5]),
-            "w2_weight_scale": torch.tensor([0.125, 0.25]),
-            "w13_input_scale": torch.tensor([0.5, 0.5]),
-            "w2_input_scale": torch.tensor([0.25, 0.25]),
-        }
-        for backend in (
-            MoeRunnerBackend.TRITON,
-            MoeRunnerBackend.FLASHINFER_CUTLASS,
+        with (
+            get_flags().moe.override(
+                runner_backend=backend, a2a_backend=MoeA2ABackend.NONE
+            ),
+            get_parallel().override(
+                moe_tp_size=1, moe_tp_rank=0, moe_ep_size=1, moe_ep_rank=0
+            ),
         ):
-            for is_gated in (False, True):
-                with self.subTest(backend=backend, is_gated=is_gated):
-                    original = self._weights(is_gated, 232)
-                    # Already per-expert scales avoid GPU-only requantization;
-                    # this test exercises the real post-load layout handling.
-                    layer, method = self._make_layer_and_method(
-                        backend, is_gated, 232, original[0], original[1], scales
-                    )
-                    method.process_weights_after_loading(layer)
+            return FusedMoE(
+                num_experts=2,
+                top_k=1,
+                hidden_size=16,
+                intermediate_size=intermediate,
+                layer_id=0,
+                quant_config=ModelOptFp8Config(is_checkpoint_fp8_serialized=True),
+                gemm1_clamp_limit=7.0 if is_gated else None,
+                is_gated=is_gated,
+                activation="silu" if is_gated else "relu2",
+            )
 
-                    expect_swapped = is_gated and backend.is_flashinfer_cutlass()
-                    self._assert_padded(
-                        (layer.w13_weight, layer.w2_weight),
-                        original,
-                        is_gated,
-                        240,
-                        expect_swapped=expect_swapped,
-                    )
-                    self.assertEqual(layer.intermediate_size_per_partition, 232)
-                    for name, value in scales.items():
-                        expected = value.max() if "input" in name else value
-                        torch.testing.assert_close(
-                            layer.get_parameter(name), expected, rtol=0, atol=0
-                        )
+    @staticmethod
+    def _load_checkpoint(layer, w13, w2, step, *, fused=False):
+        """Return the expected requantized rows and scales in checkpoint order."""
 
-    def test_post_load_flashinfer_cutlass_swaps_gated_w13_after_requant(self):
-        """Gated FlashInfer CUTLASS MoE must swap [Gate, Up] -> [Up, Gate] after
-        per-shard requantization, while Triton and non-gated layers keep order.
-        Unaligned swap+padding is covered by
-        test_post_load_layouts_and_pads_both_backends."""
+        def load(name, data, shard):
+            layer.load_stacked_expert_weights(
+                layer.get_parameter(name), data, name, shard
+            )
+
+        size = layer.intermediate_size_per_partition
+        gated = layer.moe_runner_config.is_gated
+        gate_up = (w13.float() * step).to(w13.dtype)
+        down = (w2.float() * step).to(w2.dtype)
+        gate_scale = torch.tensor([0.25, 1.0]) * step
+        up_scale = torch.tensor([0.5, 0.5]) * step
+        down_scale = torch.tensor([0.125, 0.25]) * step
+        input_scale = torch.tensor([0.5, 0.25]) * step
+        activation_scale = torch.tensor([0.125, 0.25]) * step
+
+        if fused:
+            layer.weight_loader_fused(layer.w13_weight, gate_up, "w13_weight", "w13")
+        else:
+            load("w13_weight", gate_up[:, :size], "w1")
+            if gated:
+                load("w13_weight", gate_up[:, size:], "w3")
+        load("w2_weight", down, "w2")
+        load("w13_weight_scale", gate_scale, "w1")
+        if gated:
+            load("w13_weight_scale", up_scale, "w3")
+        load("w2_weight_scale", down_scale, "w2")
+        load("w13_input_scale", input_scale, "w1")
+        load("w2_input_scale", activation_scale, "w2")
+
+        # Different shards set the maximum for each expert. Swapping before
+        # requantization would halve the wrong rows in both.
+        expected = gate_up.float()
+        if gated:
+            expected[0, :size] *= 0.5
+            expected[1, size:] *= 0.5
+        combined = torch.tensor([0.5, 1.0]) * step if gated else gate_scale
+        scales = {
+            "w13_weight_scale": combined,
+            "w2_weight_scale": down_scale,
+            "w13_input_scale": input_scale.max(),
+            "w2_input_scale": activation_scale.max(),
+        }
+        if layer.runner_backend.is_flashinfer_cutlass():
+            scales.update(
+                fc1_dequant=combined * input_scale.max(),
+                fc2_quant=activation_scale.max().reciprocal(),
+                fc2_dequant=activation_scale.max() * down_scale,
+                fc1_input_dequant=input_scale.max(),
+            )
+        return (expected.to(w13.dtype), down), scales
+
+    def test_post_load_and_reload_layouts(self):
+        """Only gated CUTLASS swaps halves, exactly once after requantization."""
         from sglang.srt.layers.moe import MoeRunnerBackend
         from sglang.srt.layers.quantization import modelopt_quant
+        from sglang.srt.runtime_context import get_context
 
-        fp8_max = torch.finfo(torch.float8_e4m3fn).max
+        def cpu_quant(tensor, scale):
+            return (tensor.float() / scale).to(torch.float8_e4m3fn), scale
 
-        def _cpu_scaled_fp8_quant(tensor, scale):
-            q = (tensor.float() / scale.float()).clamp(-fp8_max, fp8_max)
-            return q.to(torch.float8_e4m3fn), scale
+        self.enterContext(
+            get_context().override_server_args(model_path="dummy", device="cpu")
+        )
+        self.enterContext(patch.object(modelopt_quant, "scaled_fp8_quant", cpu_quant))
+        for backend in (MoeRunnerBackend.TRITON, MoeRunnerBackend.FLASHINFER_CUTLASS):
+            for gated in (False, True):
+                for size, padded in ((16, 16), (232, 240)):
+                    with self.subTest(backend=backend, gated=gated, size=size):
+                        layer = self._make_layer(backend, gated, size)
+                        self.assertEqual(layer.runner_backend, backend)
+                        self._check_reload(layer, gated, size, padded)
 
-        for backend in (
-            MoeRunnerBackend.TRITON,
-            MoeRunnerBackend.FLASHINFER_CUTLASS,
-        ):
-            for is_gated in (False, True):
-                with self.subTest(backend=backend, is_gated=is_gated):
-                    intermediate = 16
-                    # Distinct gate vs up values and distinct w1 vs w3 scales
-                    # catch both missing swap and pre-requant swap bugs.
-                    w1 = torch.full(
-                        (2, intermediate, 16), 2.0, dtype=torch.float8_e4m3fn
-                    )
-                    w3 = torch.full(
-                        (2, intermediate, 16), -4.0, dtype=torch.float8_e4m3fn
-                    )
-                    w13_init = torch.cat([w1, w3], dim=1) if is_gated else w1.clone()
-                    w2_init = torch.ones(
-                        (2, 16, intermediate), dtype=torch.float8_e4m3fn
-                    )
+    def _check_reload(self, layer, gated, size, padded):
+        method = layer.quant_method
+        swapped = gated and layer.runner_backend.is_flashinfer_cutlass()
+        weights = self._weights(gated, size)
+        params = dict(layer.named_parameters())
 
-                    # w1_scale = 0.25 -> dequant w1 = 0.5;
-                    # w3_scale = 0.5 -> dequant w3 = -2.0.
-                    # Requantized with max_scale = 0.5: w1_rq = 1.0, w3_rq = -4.0.
-                    w13_scale = (
-                        torch.tensor([[0.25, 0.5], [0.25, 0.5]], dtype=torch.float32)
-                        if is_gated
-                        else torch.tensor([[0.25], [0.25]], dtype=torch.float32)
-                    )
-                    scales = {
-                        "w13_weight_scale": w13_scale,
-                        "w2_weight_scale": torch.tensor([0.5, 0.5]),
-                        "w13_input_scale": torch.tensor([0.5, 0.5]),
-                        "w2_input_scale": torch.tensor([0.25, 0.25]),
-                    }
-                    layer, method = self._make_layer_and_method(
-                        backend,
-                        is_gated,
-                        intermediate,
-                        torch.nn.Parameter(w13_init, requires_grad=False),
-                        torch.nn.Parameter(w2_init, requires_grad=False),
-                        scales,
-                    )
-                    with patch.object(
-                        modelopt_quant,
-                        "scaled_fp8_quant",
-                        side_effect=_cpu_scaled_fp8_quant,
-                    ):
-                        method.process_weights_after_loading(layer)
+        def pointers():
+            result = {
+                name: param.data_ptr() for name, param in layer.named_parameters()
+            }
+            for i, tensor in enumerate(getattr(layer, "_cutlass_swiglu_params", ())):
+                if tensor is not None:
+                    result[f"swiglu_{i}"] = tensor.data_ptr()
+            return result
 
-                    self.assertTrue(layer.w13_weight.is_contiguous())
-                    if is_gated:
-                        first = layer.w13_weight[:, :intermediate].float()
-                        second = layer.w13_weight[:, intermediate:].float()
-                        if backend.is_flashinfer_cutlass():
-                            # Expect [Up (-4.0), Gate (1.0)]
-                            torch.testing.assert_close(
-                                first, torch.full_like(first, -4.0), rtol=0, atol=0
-                            )
-                            torch.testing.assert_close(
-                                second, torch.full_like(second, 1.0), rtol=0, atol=0
-                            )
-                        else:
-                            # Triton keeps [Gate (1.0), Up (-4.0)]
-                            torch.testing.assert_close(
-                                first, torch.full_like(first, 1.0), rtol=0, atol=0
-                            )
-                            torch.testing.assert_close(
-                                second, torch.full_like(second, -4.0), rtol=0, atol=0
-                            )
-                    else:
-                        actual = layer.w13_weight.float()
-                        torch.testing.assert_close(
-                            actual, torch.full_like(actual, 2.0), rtol=0, atol=0
-                        )
-
-    def test_post_load_flashinfer_cutlass_swap_is_idempotent_and_restorable(self):
-        """Repeated postprocess must not double-swap, and restore flips back."""
-        from sglang.srt.layers.moe import MoeRunnerBackend
-
-        scales = {
-            "w13_weight_scale": torch.tensor([0.25, 0.5]),
-            "w2_weight_scale": torch.tensor([0.125, 0.25]),
-            "w13_input_scale": torch.tensor([0.5, 0.5]),
-            "w2_input_scale": torch.tensor([0.25, 0.25]),
-        }
-        for intermediate, padded_size in ((16, 16), (232, 240)):
-            with self.subTest(intermediate=intermediate):
-                original = self._weights(is_gated=True, intermediate=intermediate)
-                layer, method = self._make_layer_and_method(
-                    MoeRunnerBackend.FLASHINFER_CUTLASS,
-                    True,
-                    intermediate,
-                    original[0],
-                    original[1],
-                    scales,
-                )
-                # 1) Initial post-load swaps to [Up, Gate] (and pads if unaligned).
+        initial = pointers()
+        captured = None
+        # Exercise split and fused reloads. A fused copy into a still-padded
+        # W13 would start the up projection at row 232 instead of row 240.
+        for step, fused in enumerate((False, False, True), start=1):
+            original, scales = self._load_checkpoint(layer, *weights, step, fused=fused)
+            for _ in range(2):
                 method.process_weights_after_loading(layer)
+                self.assertEqual(layer._w13_cutlass_swapped, swapped)
+                self.assertEqual(layer.intermediate_size_per_partition, size)
                 self._assert_padded(
                     (layer.w13_weight, layer.w2_weight),
                     original,
-                    is_gated=True,
-                    padded_size=padded_size,
-                    expect_swapped=True,
+                    gated,
+                    padded,
+                    expect_swapped=swapped,
                 )
+                for name, value in scales.items():
+                    torch.testing.assert_close(
+                        layer.get_parameter(name), value, rtol=0, atol=0
+                    )
+                if captured is None:
+                    captured = pointers()
+                    if size == padded:
+                        for name, ptr in initial.items():
+                            self.assertEqual(captured[name], ptr, name)
+                else:
+                    self.assertEqual(pointers(), captured)
 
-                # 2) Repeated post-load without restore must not double-swap.
-                method.process_weights_after_loading(layer)
-                self._assert_padded(
-                    (layer.w13_weight, layer.w2_weight),
-                    original,
-                    is_gated=True,
-                    padded_size=padded_size,
-                    expect_swapped=True,
-                )
-
-                # 3) restore_weights_before_loading flips back to [Gate, Up] in-place
-                # on the Parameter object (and is itself idempotent), and a subsequent
-                # post-load swaps back to [Up, Gate].
-                param_before_restore = layer.w13_weight
+            for _ in range(2):
                 method.restore_weights_before_loading(layer)
-                method.restore_weights_before_loading(layer)
-                self.assertIs(layer.w13_weight, param_before_restore)
+                self.assertFalse(layer._w13_cutlass_swapped)
+                self.assertEqual(pointers(), captured)
+                for name, param in params.items():
+                    self.assertIs(layer.get_parameter(name), param)
                 self._assert_padded(
-                    (layer.w13_weight, layer.w2_weight),
-                    original,
-                    is_gated=True,
-                    padded_size=padded_size,
-                    expect_swapped=False,
+                    (layer.w13_weight, layer.w2_weight), original, gated, size
                 )
-                method.process_weights_after_loading(layer)
-                self._assert_padded(
-                    (layer.w13_weight, layer.w2_weight),
-                    original,
-                    is_gated=True,
-                    padded_size=padded_size,
-                    expect_swapped=True,
+                torch.testing.assert_close(
+                    layer.w13_weight_scale,
+                    scales["w13_weight_scale"][:, None].expand(-1, 2 if gated else 1),
                 )
+                for name in ("w13_input_scale", "w2_input_scale"):
+                    torch.testing.assert_close(
+                        layer.get_parameter(name), scales[name].expand(2)
+                    )
 
 
 class TestFallbackWeightPadding(CustomTestCase):

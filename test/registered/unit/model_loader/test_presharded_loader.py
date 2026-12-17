@@ -553,8 +553,10 @@ class TestStructuralSignature(unittest.TestCase):
 
 class TestModelOptFp8ShardConfig(CustomTestCase):
     def test_padding_layout_invalidates_only_modelopt_fp8_caches(self):
-        """Pre-post-load shapes cannot distinguish old and padded FP8 caches."""
-        loader = object.__new__(PreshardedModelLoader)
+        """The pre-load shapes miss both padding and CUTLASS's gated W13 swap."""
+        from sglang.srt.configs.load_config import LoadConfig
+
+        loader = PreshardedModelLoader(LoadConfig())
         with (
             get_context().override_server_args(model_path="dummy"),
             mock.patch.object(
@@ -588,6 +590,12 @@ class TestModelOptFp8ShardConfig(CustomTestCase):
                         quantization=quantization, dtype=torch.bfloat16
                     )
                     current = loader._collect_shard_config(model_config)
+                    if backend.is_flashinfer_cutlass():
+                        gate_first = dict(current, modelopt_fp8_moe_layout_version=1)
+                        self.assertNotEqual(
+                            loader._build_subfolder_name(gate_first),
+                            loader._build_subfolder_name(current),
+                        )
                     legacy = dict(current)
                     legacy.pop("modelopt_fp8_moe_layout_version", None)
                     affected = quantization in (
