@@ -242,8 +242,9 @@ def node_kind(node) -> str:
         return "memset"
     if t == cu.CUgraphNodeType.CU_GRAPH_NODE_TYPE_MEMCPY:
         return "memcpy"
+    if t == cu.CUgraphNodeType.CU_GRAPH_NODE_TYPE_EMPTY:
+        return "empty"
     if t in (
-        cu.CUgraphNodeType.CU_GRAPH_NODE_TYPE_EMPTY,
         cu.CUgraphNodeType.CU_GRAPH_NODE_TYPE_WAIT_EVENT,
         cu.CUgraphNodeType.CU_GRAPH_NODE_TYPE_EVENT_RECORD,
     ):
@@ -268,6 +269,50 @@ def memset_params(node):
     return ok(cu.cuGraphMemsetNodeGetParams(node), "cuGraphMemsetNodeGetParams")
 
 
+def memcpy_params(node):
+    return ok(cu.cuGraphMemcpyNodeGetParams(node), "cuGraphMemcpyNodeGetParams")
+
+
+def linear_device_copy(p) -> tuple[int, int, int]:
+    """Return candidate addresses; the caller must bind both to known GPU buffers."""
+    device = cu.CUmemorytype.CU_MEMORYTYPE_DEVICE
+    if p.srcMemoryType != device or p.dstMemoryType != device:
+        raise ValueError("region memcpy requires device-to-device memory")
+    if (
+        p.Height != 1
+        or p.Depth != 1
+        or not p.WidthInBytes
+        or p.srcXInBytes
+        or p.dstXInBytes
+        or p.srcY
+        or p.dstY
+        or p.srcZ
+        or p.dstZ
+        or p.srcLOD
+        or p.dstLOD
+    ):
+        raise ValueError("region memcpy requires a nonempty linear copy")
+    return int(p.srcDevice), int(p.dstDevice), int(p.WidthInBytes)
+
+
+def check_local_allocation(ptr: int, size: int) -> None:
+    """Check a transient read from the old graph. Never use this to bind a new copy."""
+    addr = cu.CUdeviceptr(ptr)
+    try:
+        owner = ok(
+            cu.cuPointerGetAttribute(
+                cu.CUpointer_attribute.CU_POINTER_ATTRIBUTE_CONTEXT, addr
+            ),
+            "cuPointerGetAttribute",
+        )
+        ctx = ok(cu.cuCtxGetCurrent(), "cuCtxGetCurrent")
+        base, length = ok(cu.cuMemGetAddressRange(addr), "cuMemGetAddressRange")
+    except RuntimeError as exc:
+        raise ValueError(f"unverified region memcpy source: {exc}") from exc
+    if int(owner) != int(ctx) or not 0 <= ptr - int(base) <= length - size:
+        raise ValueError("old region memcpy outside local allocation")
+
+
 def set_memset_params(node, params) -> None:
     ok(cu.cuGraphMemsetNodeSetParams(node, params), "cuGraphMemsetNodeSetParams")
 
@@ -285,6 +330,18 @@ def add_memset_node(graph, deps: list, params):
         cu.cuGraphAddMemsetNode(graph, deps, len(deps), params, ctx),
         "cuGraphAddMemsetNode",
     )
+
+
+def add_memcpy_node(graph, deps: list, params):
+    ctx = ok(cu.cuCtxGetCurrent(), "cuCtxGetCurrent")
+    return ok(
+        cu.cuGraphAddMemcpyNode(graph, deps, len(deps), params, ctx),
+        "cuGraphAddMemcpyNode",
+    )
+
+
+def add_empty_node(graph, deps: list):
+    return ok(cu.cuGraphAddEmptyNode(graph, deps, len(deps)), "cuGraphAddEmptyNode")
 
 
 def destroy_node(node) -> None:

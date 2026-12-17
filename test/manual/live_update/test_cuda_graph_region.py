@@ -875,6 +875,48 @@ class TestRegionSwap(unittest.TestCase):
         )
         self.assertEqual(e.installed, 0)
 
+    def test_device_copy_rebinds_and_survives_a_second_swap_and_undo(self):
+        def copy(x, *, out):
+            out[0].copy_(x)
+            out[0].abs_()
+
+        def external(x, *, out):
+            copy(self.x, out=out)
+
+        def verify(fn):
+            return verify_region_swap(
+                RegionSwap(region="abs", communication=KernelCommunication.LOCAL),
+                _reference,
+                fn,
+                [(self.x,)],
+            )
+
+        copy(self.x, out=(torch.empty_like(self.x),))
+        self.assertIn("outside allowed buffers", str(verify(external).mismatches))
+        swap = verify(copy)
+        self.assertFalse(swap.mismatches, swap.mismatches)
+        g, _, z = _graph(self.x)
+        self.step.decide(plan=PLAN, swaps=[swap])
+        self.step.rebuild(op_impls={"abs": copy})
+        entry = next(e for e in self.reg.entries() if e.graph() is g)
+        self.assertEqual(
+            [driver.node_kind(n) for n in entry.sites[0].nodes], ["memcpy", "kernel"]
+        )
+
+        def check():
+            self.x.normal_()
+            g.replay()
+            self.assertTrue(torch.equal(z, (self.x + 1).abs() + 2))
+
+        check()
+        self.step.decide(plan=PLAN, swaps=[verify(_fused)])
+        self.step.rebuild(op_impls={"abs": _fused})
+        check()
+        self.step.undo()
+        check()
+        self.step.undo()
+        check()
+
     def test_output_tolerance_is_per_slot_and_cannot_hide_missing_stores(self):
         def pair(x):
             return x.abs(), x.neg()

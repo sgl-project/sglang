@@ -293,13 +293,50 @@ def region_site(name: str, nodes: tuple, args: tuple, result: Any) -> OpSite:
     )
 
 
-def region_nodes(graph, nodes: tuple, *, incident=None) -> tuple:
+def region_copy_binding(site: OpSite, params, *, removing=False) -> tuple:
+    """Bind a linear D2D copy to non-overlapping spans in this site's boundary."""
+    src, dst, size = driver.linear_device_copy(params)
+    if abs(src - dst) < size:
+        raise ValueError("overlapping region memcpy")
+    tensors = (*site.args, *site.kwargs["out"])
+    if "scratch" in site.kwargs:
+        tensors += (site.kwargs["scratch"],)
+
+    def resolve(ptr, first):
+        for slot in range(first, len(tensors)):
+            t = tensors[slot]
+            offset = ptr - t.ptr
+            length = math.prod(t.shape) * t.dtype.itemsize
+            if 0 <= offset and offset + size <= length:
+                if t.device_index != torch.cuda.current_device():
+                    raise ValueError("region memcpy must use the current CUDA device")
+                return slot, offset
+            if offset < length and offset + size > 0:
+                raise ValueError("region memcpy crosses a buffer boundary")
+        if removing and first == 0:
+            # A removed copy may read a graph-pool intermediate, e.g. clone
+            # before masked_fill. Its source is never imported by the new graph.
+            driver.check_local_allocation(ptr, size)
+            return None
+        raise ValueError("region memcpy outside allowed buffers")
+
+    # Inputs are never copy destinations, even for stateful regions.
+    target = resolve(dst, len(site.args))
+    return resolve(src, 0), target, size
+
+
+def region_nodes(graph, nodes: tuple, *, incident=None, site=None) -> tuple:
     """Validate against the *finished* graph: later launches can add outgoing dependencies."""
-    ordered = topology.ordered_subgraph_nodes(graph, nodes, incident=incident)
+    ordered = topology.ordered_subgraph_nodes(
+        graph, nodes, incident=incident, region=site is not None
+    )
     if not ordered:
         raise ValueError("empty region")
     for node in ordered:
-        if driver.is_kernel_node(node):
+        kind = driver.node_kind(node)
+        if kind == "memcpy":
+            region_copy_binding(site, driver.memcpy_params(node), removing=True)
+        elif kind == "kernel":
             name = driver.kernel_node_at(node).name
             if is_collective(name) or is_random(name):
                 raise ValueError("region contains a collective or RNG kernel")
@@ -435,7 +472,7 @@ class GraphRegistry:
 
     def record_op(self, op_id: str, fn: Callable, *args: Any, **kwargs: Any) -> Any:
         """Run ``fn(*args, **kwargs)`` and, if currently capturing inside a registered scope, record the linear
-        chain of kernel/memset nodes it added along with non-owning metadata of its arguments."""
+        chain of kernel/memset/empty nodes it added along with non-owning metadata of its arguments."""
         return self._record(op_id, fn, args, kwargs, region=False)
 
     def record_region(self, name: str, fn: Callable, *args, **kwargs) -> Any:
@@ -516,7 +553,7 @@ class GraphRegistry:
                     if site.schedule_only:
                         nodes, _, _ = topology.ordered_schedule(raw, nodes)
                     else:
-                        nodes = region_nodes(raw, nodes)
+                        nodes = region_nodes(raw, nodes, site=site)
                 except ValueError as exc:
                     errors[site.op] = str(exc)
                     continue

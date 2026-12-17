@@ -108,19 +108,22 @@ def chain_edges(graph, chains: Sequence) -> list:
     return groups
 
 
-def ordered_subgraph_nodes(graph, subset, *, incident=None) -> list:
-    """Order ``subset`` of nodes in ``graph`` as a single-entry, single-exit linear chain of kernel/memset nodes.
+def ordered_subgraph_nodes(graph, subset, *, incident=None, region=False) -> list:
+    """Order a single-entry, single-exit linear chain.
 
-    Raises ``ValueError`` if any node is neither kernel nor memset, if internal edges are not a single chain,
-    or if any external edge enters/exits an interior node of the chain.
+    Only regions check memcpy bindings. Empty nodes have no side effects,
+    unlike event record/wait nodes. Never drop edges into or out of the interior.
     """
     subset = list(subset)
     if not subset:
         return []
     by_id = {}
     for n in subset:
-        if driver.node_kind(n) not in ("kernel", "memset"):
-            raise ValueError("op recorded a node that is neither kernel nor memset")
+        kind = driver.node_kind(n)
+        if kind not in ("kernel", "memset", "empty") and not (
+            region and kind == "memcpy"
+        ):
+            raise ValueError(f"unsupported node in recorded chain: {kind}")
         by_id[int(n)] = n
     if len(subset) == 1:
         return [subset[0]]
@@ -166,7 +169,7 @@ def splice_chain(
 ) -> list:
     """Replace a single-entry, single-exit linear chain ``old_nodes`` in ``graph`` with ``new_specs`` (N -> M).
 
-    Each item in ``new_specs`` must expose ``.kind`` (``"kernel"`` or ``"memset"``), ``.params``, and (for
+    Each item in ``new_specs`` must expose ``.kind``, ``.params``, and (for
     kernels) ``.src_node``. Returns the newly created ``CUgraphNode`` handles in launch order.
     """
     return splice_chains(
@@ -242,6 +245,10 @@ def _add_chain(graph, new_specs: Sequence) -> list:
                 driver.add_edge(graph, created[-1], n, pdl)
         elif spec.kind == "memset":
             n = driver.add_memset_node(graph, deps, spec.params)
+        elif spec.kind == "memcpy":
+            n = driver.add_memcpy_node(graph, deps, spec.params)
+        elif spec.kind == "empty":
+            n = driver.add_empty_node(graph, deps)
         else:
             raise ValueError(f"unsupported spliced node kind: {spec.kind}")
         created.append(n)

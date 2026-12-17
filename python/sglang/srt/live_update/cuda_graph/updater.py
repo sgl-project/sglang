@@ -220,7 +220,7 @@ def _check_source_coverage(entries: Sequence[GraphEntry], gp: GraphPlan) -> None
             kind = driver.node_kind(node)
             # Events and host callbacks have no CUfunction (CUDA forbids making
             # CUDA calls from a host node). Never skip child or conditional graphs.
-            if kind in ("memset", "memcpy", "sync", "host"):
+            if kind in ("memset", "memcpy", "empty", "sync", "host"):
                 continue
             if kind != "kernel":
                 raise GraphUpdateRefused(f"cannot check source coverage of {kind} node")
@@ -286,7 +286,7 @@ def _check_private_coverage(
         for node in driver.nodes(entry.template):
             kind = driver.node_kind(node)
             inside = int(node) in owned
-            if not inside and kind in ("memset", "memcpy"):
+            if not inside and kind in ("memset", "memcpy", "empty"):
                 continue
             if kind != "kernel":
                 raise GraphUpdateRefused(f"unsupported node in private switch: {kind}")
@@ -481,11 +481,20 @@ class CudaGraphUpdater:
                     )
                     raise refusal(f"region {name}: {reason or 'invalid site'}")
                 for entry, group in itertools.groupby(pairs, key=lambda pair: pair[0]):
-                    chains = [site.nodes for _, site in group]
+                    recorded = [site for _, site in group]
+                    old_scratch = entry.scratch.get(name)
                     try:
-                        incident = topology.chain_edges(entry.template, chains)
-                        for nodes, links in zip(chains, incident, strict=True):
-                            region_nodes(entry.template, nodes, incident=links)
+                        incident = topology.chain_edges(
+                            entry.template, [s.nodes for s in recorded]
+                        )
+                        for i, (site, links) in enumerate(
+                            zip(recorded, incident, strict=True)
+                        ):
+                            if old_scratch is not None:
+                                site = site.with_scratch(old_scratch[i])
+                            region_nodes(
+                                entry.template, site.nodes, incident=links, site=site
+                            )
                     except ValueError as exc:
                         raise GraphUpdateRefused(f"region {name}: {exc}") from exc
             if stage:
@@ -560,7 +569,8 @@ class CudaGraphUpdater:
             if len(site.nodes) != len(chain):
                 return False
             if any(
-                driver.node_kind(old_n) != spec.kind
+                spec.kind not in ("kernel", "memset")
+                or driver.node_kind(old_n) != spec.kind
                 for old_n, spec in zip(site.nodes, chain)
             ):
                 return False
@@ -708,7 +718,8 @@ class CudaGraphUpdater:
                                 driver.find_in_clone(n, work) for n in site.nodes
                             ]
                             if len(work_old) == len(chain) and all(
-                                driver.node_kind(o) == s.kind
+                                s.kind in ("kernel", "memset")
+                                and driver.node_kind(o) == s.kind
                                 for o, s in zip(work_old, chain)
                             ):
                                 for old_n, spec in zip(work_old, chain):
@@ -865,7 +876,7 @@ class CudaGraphUpdater:
                 kind = driver.node_kind(node)
                 if kind == "kernel":
                     refs[driver.kernel_node_at(node).func] += 1
-                elif kind not in ("memset", "memcpy", "sync", "host"):
+                elif kind not in ("memset", "memcpy", "empty", "sync", "host"):
                     # A top-level kernel scan would miss nested/conditional launches.
                     raise GraphUpdateRefused(f"cannot check references of {kind} node")
 

@@ -16,7 +16,7 @@ from sglang.kernels.ops.activation.activation import (  # noqa: E402
     silu_and_mul,
 )
 from sglang.srt.live_update.cuda_graph import driver, rank, rpc  # noqa: E402
-from sglang.srt.live_update.cuda_graph.capture import _warmup_key  # noqa: E402
+from sglang.srt.live_update.cuda_graph.capture import CapturedNode, _warmup_key  # noqa: E402
 from sglang.srt.live_update.cuda_graph.probe import (  # noqa: E402
     ReplayCheck,
     probe,
@@ -28,13 +28,17 @@ from sglang.srt.live_update.cuda_graph.probe import (  # noqa: E402
     verify_swap,
 )
 from sglang.srt.live_update.cuda_graph.rank import graph_swaps  # noqa: E402
-from sglang.srt.live_update.cuda_graph.region_swap import _check_region_tensor  # noqa: E402
+from sglang.srt.live_update.cuda_graph.region_swap import (  # noqa: E402
+    _check_region_tensor,
+    region_launch,
+)
 from sglang.srt.live_update.cuda_graph.registry import (  # noqa: E402
     OpSite,
     TensorMeta,
     _freeze_value,
     get_registry,
     materialize_value,
+    region_copy_binding,
     scratch_value,
 )
 from sglang.srt.live_update.cuda_graph.spec import (  # noqa: E402
@@ -62,6 +66,72 @@ PLAN = rpc._kernel_plan(PARAMS)
 
 
 class TestGraphCoordination(CustomTestCase):
+    def test_removed_copy_may_read_but_not_import_an_old_intermediate(self):
+        src = TensorMeta(100, (16,), (1,), torch.float32, 0)
+        site = OpSite("copy", (), (src,), {"out": (replace(src, ptr=200),)})
+        with (
+            patch.object(torch.cuda, "current_device", return_value=0),
+            patch.object(
+                driver, "linear_device_copy", return_value=(500, 200, 64)
+            ) as desc,
+            patch.object(driver, "check_local_allocation") as check,
+        ):
+            region_copy_binding(site, None, removing=True)
+            check.assert_called_once_with(500, 64)
+            with self.assertRaisesRegex(ValueError, "outside allowed"):
+                region_copy_binding(site, None)
+            for start, end in ((140, 200), (500, 100), (500, 800)):
+                desc.return_value = start, end, 48
+                with self.assertRaises(ValueError):
+                    region_copy_binding(site, None, removing=True)
+            check.assert_called_once()
+
+    def test_region_copy_binds_slots_offsets_size_and_scratch(self):
+        def launch(src, dst, size, base=0, device=0):
+            def tensor(ptr):
+                return TensorMeta(base + ptr, (16,), (1,), torch.float32, device)
+
+            site = OpSite(
+                "copy",
+                (),
+                (tensor(100),),
+                {"out": (tensor(200),), "scratch": tensor(300)},
+            )
+            node = CapturedNode("memcpy", None)
+            with (
+                patch.object(torch.cuda, "current_device", return_value=0),
+                patch.object(
+                    driver,
+                    "linear_device_copy",
+                    return_value=(base + src, base + dst, size),
+                ),
+            ):
+                return region_launch(site, [node])
+
+        key = launch(100, 200, 32)
+        self.assertEqual(key, launch(100, 200, 32, base=4096))
+        for copy in (
+            (104, 200, 32),
+            (100, 204, 32),
+            (100, 200, 16),
+            (100, 300, 32),
+            (300, 200, 32),
+        ):
+            self.assertNotEqual(key, launch(*copy))
+        for copy in (
+            (100, 100, 4),
+            (200, 100, 32),
+            (132, 200, 33),
+            (100, 240, 25),
+            (50, 200, 16),
+            (100, 900, 16),
+            (300, 316, 32),
+        ):
+            with self.subTest(copy=copy), self.assertRaises(GraphUpdateRefused):
+                launch(*copy)
+        with self.assertRaisesRegex(GraphUpdateRefused, "current CUDA device"):
+            launch(100, 200, 32, device=1)
+
     def test_region_output_tolerance_only_accepts_bounded_finite_error(self):
         want = torch.tensor([0.0, 100.0])
         got = torch.tensor([0.001, 100.5])

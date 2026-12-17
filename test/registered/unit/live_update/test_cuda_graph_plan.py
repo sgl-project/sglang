@@ -292,6 +292,66 @@ class TestTemplateArgs(CustomTestCase):
 
 
 class TestGraphSplice(CustomTestCase):
+    def test_copy_and_empty_are_not_event_nodes(self):
+        kinds = {1: "memcpy", 2: "empty", 3: "sync", 4: "host"}
+        links = [(1, 2, None)]
+        with patch.object(driver, "node_kind", side_effect=kinds.__getitem__):
+            ordered = topology.ordered_subgraph_nodes(
+                None, [2, 1], incident=links, region=True
+            )
+            self.assertEqual(ordered, [1, 2])
+            with self.assertRaisesRegex(ValueError, "memcpy"):
+                topology.ordered_subgraph_nodes(None, [1])
+            for n in (3, 4):
+                with self.assertRaisesRegex(ValueError, kinds[n]):
+                    topology.ordered_subgraph_nodes(None, [n], region=True)
+        specs = [
+            SimpleNamespace(kind="memcpy", params="copy"),
+            SimpleNamespace(kind="empty", params=None),
+        ]
+        with (
+            patch.object(driver, "add_memcpy_node", return_value=10) as copy,
+            patch.object(driver, "add_empty_node", return_value=11) as empty,
+        ):
+            self.assertEqual(topology._add_chain(None, specs), [10, 11])
+            copy.assert_called_once_with(None, [], "copy")
+            empty.assert_called_once_with(None, [10])
+
+    def test_copy_descriptor_requires_linear_device_memory(self):
+        cu = SimpleNamespace(CUmemorytype=SimpleNamespace(CU_MEMORYTYPE_DEVICE=2))
+        params = dict(
+            srcDevice=100,
+            dstDevice=200,
+            srcMemoryType=2,
+            dstMemoryType=2,
+            WidthInBytes=16,
+            Height=1,
+            Depth=1,
+            srcXInBytes=0,
+            dstXInBytes=0,
+            srcY=0,
+            dstY=0,
+            srcZ=0,
+            dstZ=0,
+            srcLOD=0,
+            dstLOD=0,
+        )
+        with patch.object(driver, "cu", cu):
+            self.assertEqual(
+                driver.linear_device_copy(SimpleNamespace(**params)), (100, 200, 16)
+            )
+            for change in (
+                dict(srcMemoryType=1),
+                dict(dstMemoryType=1),
+                dict(Height=2),
+                dict(Depth=2),
+                dict(srcXInBytes=1),
+                dict(dstZ=1),
+                dict(WidthInBytes=0),
+            ):
+                with self.subTest(change=change), self.assertRaises(ValueError):
+                    driver.linear_device_copy(SimpleNamespace(**(params | change)))
+
     def test_batch_reconnects_both_ends_once(self):
         pdl = SimpleNamespace(type=1)
         spec = SimpleNamespace(kind="kernel")

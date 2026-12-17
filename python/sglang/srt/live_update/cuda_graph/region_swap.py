@@ -20,6 +20,7 @@ from sglang.srt.live_update.cuda_graph.capture import (
 from sglang.srt.live_update.cuda_graph.registry import (
     OpSite,
     get_registry,
+    region_copy_binding,
     region_dispatch,
     region_nodes,
     region_signature,
@@ -120,7 +121,14 @@ def region_launch(
                     else None,
                 )
             )
-        else:
+        elif node.kind == "empty":
+            launch.append(("empty",))
+        elif node.kind == "memcpy":
+            try:
+                launch.append(("memcpy", *region_copy_binding(site, p)))
+            except ValueError as exc:
+                raise GraphUpdateRefused(f"region {site.op}: {exc}") from exc
+        elif node.kind == "memset":
             dst = slots.get(int(p.dst))
             if scratch is not None and start <= int(p.dst) < end:
                 if p.height != 1 or int(p.dst) + p.width * p.elementSize > end:
@@ -131,6 +139,8 @@ def region_launch(
             launch.append(
                 ("memset", dst, p.elementSize, p.width, p.height, p.pitch, p.value)
             )
+        else:
+            raise GraphUpdateRefused(f"unsupported region node: {node.kind}")
     if scratch is None:
         return repr(launch)
     digest = hashlib.sha256(repr(launch).encode()).hexdigest()
@@ -549,8 +559,8 @@ def _verify_region_launcher(
             with get_registry().suspended(), torch.cuda.graph(g):
                 result = reference(*args)
             raw = driver.as_graph(g.raw_cuda_graph())
-            nodes = region_nodes(raw, tuple(driver.nodes(raw)))
-            site = region_site(swap.region, nodes, args, result)
+            site = region_site(swap.region, tuple(driver.nodes(raw)), args, result)
+            nodes = site.nodes = region_nodes(raw, site.nodes, site=site)
             outputs = result if isinstance(result, tuple) else (result,)
             ref_args = tuple(
                 t.clone() if j in mutable_inputs else t for j, t in enumerate(args)

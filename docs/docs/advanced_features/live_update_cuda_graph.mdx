@@ -100,6 +100,22 @@ launch with those fields zeroed. Active dimensions, strides, scalars and
 pointers remain checked. Unrecognized kernels retain their original bytes;
 other PyTorch builds must leave this option disabled.
 
+### Supported nodes in a replacement chain
+
+`OpSwap` and `RegionSwap` support kernels, memsets and empty dependency nodes
+in a linear chain. A verified `RegionSwap` can also replace a one-dimensional
+device-to-device memcpy on the current GPU. Both spans of a new copy must fit
+entirely in the site's declared input, output or scratch buffers. The destination must be
+an output or scratch, and the spans must not overlap. Verification binds the
+buffer slots, byte offsets and copy length, not the canary's addresses.
+An old copy being removed may also read a local graph-pool intermediate
+after checking its CUDA context and allocation bounds. Its address never
+enters the replacement.
+
+Host transfers, events, callbacks and nested graphs inside the chain still
+require recapture. An empty node is not an event. Template-based and private
+operator launchers still require kernels only.
+
 ## Verify a complete graph
 
 For a deterministic single-rank test, supply a `ReplayCheck` for **each affected
