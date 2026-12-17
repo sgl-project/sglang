@@ -5716,7 +5716,6 @@ class DeepseekSparseAttnBackend(
                 and self.use_fused_topk
                 and not self.forward_metadata.dcp_gathered_prefill
                 and _is_cuda
-                and envs.SGLANG_OPT_HISPARSE_RAW_TOPK_V2.get()
             ),
             dcp_size=1 if self.dsa_shards_index_k else self.attn_dcp_size,
         )
