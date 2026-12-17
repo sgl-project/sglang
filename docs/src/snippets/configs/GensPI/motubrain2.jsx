@@ -179,6 +179,9 @@ export const config = {
       autoTopology: () => ({ tp_size: 1, ulysses_degree: 1, ring_degree: 1 }),
       validateTopology: (s, t) => {
         const errors = [];
+        if (!config.supportedHardware.includes(s.hw)) {
+          errors.push("Select a supported GPU for Motubrain 2.0.");
+        }
         if (
           Number(s.nodes) !== 1 ||
           Number(s.gpus_per_node) !== 1 ||

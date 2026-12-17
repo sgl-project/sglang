@@ -10,10 +10,11 @@ from json.decoder import WHITESPACE
 from typing import Any, Dict, Iterable, List, Literal, Optional, Tuple, Union
 from urllib.parse import unquote
 
-import orjson
+import meteorjson
 import partial_json_parser
 from jsonschema import Draft202012Validator
 from partial_json_parser.core.options import Allow
+from pydantic import BaseModel
 from referencing import Registry
 
 from sglang.srt.entrypoints.openai.protocol import Tool, ToolChoice
@@ -138,6 +139,103 @@ def without_schema_identifiers(schema: Any) -> Any:
     if isinstance(schema, list):
         return [without_schema_identifiers(item) for item in schema]
     return schema
+
+
+def resolve_local_ref(
+    ref: str, root_schema: Dict[str, Any]
+) -> Optional[Union[bool, Dict[str, Any]]]:
+    """Resolve a local JSON Pointer ``#/...`` against ``root_schema``."""
+    if not ref.startswith("#/"):
+        return None
+    value: Any = root_schema
+    for part in ref[2:].split("/"):
+        key = part.replace("~1", "/").replace("~0", "~")
+        if not isinstance(value, dict) or key not in value:
+            return None
+        value = value[key]
+    if isinstance(value, (bool, dict)):
+        return value
+    return None
+
+
+def is_root_structure_ref(ref: Any) -> bool:
+    """Return True when ``ref`` targets the root schema structure rather than
+    a ``$defs`` or ``definitions`` pool."""
+    return (
+        isinstance(ref, str)
+        and (ref == "#" or ref.startswith("#/"))
+        and not ref.startswith(("#/$defs/", "#/definitions/"))
+    )
+
+
+def localize_root_refs(
+    schema: Union[bool, Dict[str, Any]], root_schema: Dict[str, Any]
+) -> Union[bool, Dict[str, Any]]:
+    """Hoist root-structure ``$ref`` targets under ``schema["$defs"]`` and
+    rewrite those refs to ``#/$defs/root_ref_<n>``.
+
+    Keeps nested values compiled as standard JSON schemas both when a
+    sub-schema is extracted per argument (e.g. Kimi K3 XTML) and when an
+    XML-styled XGrammar tag compiles the root object as XML parameter tags
+    while compiling ``$defs`` entries as JSON (e.g. DeepSeek V4.1 DSML).
+    """
+    if not isinstance(schema, dict):
+        return schema
+    pools = [
+        source.get(key)
+        for source in (schema, root_schema)
+        if isinstance(source, dict)
+        for key in ("$defs", "definitions")
+    ]
+    taken = {name for pool in pools if isinstance(pool, dict) for name in pool}
+    names: Dict[str, str] = {}
+    pending: List[str] = []
+
+    def rewrite(node: Any) -> Any:
+        if isinstance(node, list):
+            return [rewrite(item) for item in node]
+        if not isinstance(node, dict):
+            return node
+        result = {key: rewrite(value) for key, value in node.items()}
+        ref = node.get("$ref")
+        if is_root_structure_ref(ref) and (
+            ref == "#" or resolve_local_ref(ref, root_schema) is not None
+        ):
+            if ref not in names:
+                index = len(names)
+                while f"root_ref_{index}" in taken:
+                    index += 1
+                names[ref] = f"root_ref_{index}"
+                taken.add(names[ref])
+                pending.append(ref)
+            result["$ref"] = f"#/$defs/{names[ref]}"
+        return result
+
+    result = rewrite(schema)
+    if not pending:
+        return schema
+    for pool_key in ("$defs", "definitions"):
+        if (
+            isinstance(root_schema, dict)
+            and pool_key in root_schema
+            and pool_key not in result
+        ):
+            result[pool_key] = rewrite(root_schema[pool_key])
+    hoisted: Dict[str, Any] = {}
+    while pending:
+        ref = pending.pop()
+        if ref == "#":
+            target: Any = {
+                key: value
+                for key, value in root_schema.items()
+                if key not in ("$defs", "definitions")
+            }
+        else:
+            target = resolve_local_ref(ref, root_schema)
+        hoisted[names[ref]] = rewrite(target)
+    defs = result.get("$defs")
+    result["$defs"] = {**(defs if isinstance(defs, dict) else {}), **hoisted}
+    return result
 
 
 def normalize_json_schema_types(schema: Any) -> None:
@@ -375,7 +473,7 @@ def _partial_json_loads(input_str: str, flags: Allow) -> Tuple[Any, int]:
 
 def _is_complete_json(input_str: str) -> bool:
     try:
-        orjson.loads(input_str)
+        meteorjson.loads(input_str)
         return True
     except JSONDecodeError:
         return False
@@ -714,13 +812,16 @@ def strip_structural_tag_excludes(structural_tag: Any, tokens: Iterable[str]) ->
                 if key in node:
                     visit(node[key])
             return
-        if not hasattr(node, "__dict__"):
+        if not isinstance(node, BaseModel):
             return
-        excludes = getattr(node, "excludes", None)
+        # Read fields from __dict__: hasattr on an absent pydantic field raises
+        # and catches an AttributeError, which made this walk slow.
+        fields = node.__dict__
+        excludes = fields.get("excludes")
         if isinstance(excludes, list):
             node.excludes = [s for s in excludes if s not in tokens]
         for key in ("format", "content", "tags", "elements"):
-            if hasattr(node, key):
-                visit(getattr(node, key))
+            if key in fields:
+                visit(fields[key])
 
     visit(structural_tag)

@@ -2,7 +2,11 @@
 title: Devstral 2 (Mistral)
 metatags:
     description: "Deploy Devstral 2 agentic coding models with SGLang - optimized for tool use, codebase exploration, and multi-file edits with 256K context."
+modalities: [text]
+capabilities: [vlm, mllm, vqa, tool-calling]
 ---
+
+<div className="not-prose sgc-recipe-tags"><a href="/cookbook/browse/by-modality#text">Text</a><a href="/cookbook/browse/by-modality?tag=vlm">VLM</a><a href="/cookbook/browse/by-modality?tag=mllm">MLLM</a><a href="/cookbook/browse/by-modality?tag=vqa">VQA</a><a href="/cookbook/browse/by-modality?tag=tool-calling">Tool Calling</a></div>
 
 ## 1. Model Introduction
 
@@ -307,7 +311,7 @@ python3 -m sglang.launch_server \
 - Low Concurrency (Latency-Optimized)
 
 ```bash Command
-python3 -m sglang.benchmark.serving \
+python3 -m sglang.benchmark.server_traffic \
   --backend sglang \
   --model mistralai/Devstral-2-123B-Instruct-2512 \
   --dataset-name random \
@@ -361,7 +365,7 @@ Max ITL (ms):                            12.90
 - Medium Concurrency (Balanced)
 
 ```bash Command
-python -m sglang.benchmark.serving \
+python -m sglang.benchmark.server_traffic \
   --backend sglang \
   --model mistralai/Devstral-2-123B-Instruct-2512 \
   --dataset-name random \
@@ -415,7 +419,7 @@ Max ITL (ms):                            1224.45
 - High Concurrency (Throughput-Optimized)
 
 ```bash Command
-python -m sglang.benchmark.serving \
+python -m sglang.benchmark.server_traffic \
   --backend sglang \
   --model mistralai/Devstral-2-123B-Instruct-2512 \
   --dataset-name random \

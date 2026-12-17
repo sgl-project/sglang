@@ -31,7 +31,7 @@ class Spec(msgspec.Struct):
     # -------------------------------------------------------------------------
     speculative_algorithm: A[
         Optional[str],
-        "Speculative algorithm. Builtins: EAGLE, EAGLE3, NEXTN, STANDALONE, NGRAM, DFLASH, DSPARK, UNO. Or any name registered via `SpeculativeAlgorithm.register`.",
+        "Speculative algorithm. Builtins: EAGLE, EAGLE3, NEXTN, STANDALONE, NGRAM, DFLASH, DSPARK, UNO. DSPINE uses the DFLASH runtime. Or any name registered via `SpeculativeAlgorithm.register`.",
     ] = None
     uno_lora_path: A[Optional[str], "Path to the UNO draft LoRA checkpoint."] = None
     speculative_draft_model_path: A[
@@ -189,11 +189,10 @@ class Spec(msgspec.Struct):
         bool,
         Arg(
             help="(Resolved) A DFLASH draft keeps its KV in a per-request ring of "
-            "window + verify-block rows. Off unless "
-            "SGLANG_ENABLE_DFLASH_DRAFT_KV_RING=1; then on for an "
-            "all-sliding-window MLA draft on trtllm_mla / cutedsl_mla, and for an "
-            "all-sliding-window MHA draft on trtllm_mha / fa4. Under PD, set it on "
-            "both roles.",
+            "window + verify-block rows. On for an all-sliding-window MLA draft on "
+            "trtllm_mla / cutedsl_mla, and for an all-sliding-window MHA draft on "
+            "trtllm_mha / fa3 / fa4, unless SGLANG_ENABLE_DFLASH_DRAFT_KV_RING=0. "
+            "Under PD, both roles must resolve it the same way.",
             no_cli=True,
             resolvable=True,
         ),
@@ -219,7 +218,7 @@ class Spec(msgspec.Struct):
     speculative_moe_a2a_backend: A[
         Optional[str],
         Arg(
-            help="Choose the backend for MoE A2A in speculative decoding. Defaults to --moe-a2a-backend, except flashinfer_megamoe defaults the draft to none (draft layers are typically unquantized, which flashinfer_megamoe's global-expert-id dispatch doesn't support). ascend_ops is supported on NPU and inherits --moe-ascend-ops-config unless overridden by --speculative-moe-ascend-ops-config.",
+            help="Choose the backend for MoE A2A in speculative decoding. Defaults to --moe-a2a-backend, except flashinfer_megamoe defaults the draft to none (draft layers are typically unquantized, which flashinfer_megamoe's global-expert-id dispatch doesn't support). On NPU, ascend_ops shares the target backend and accepts phase overrides via --speculative-moe-ascend-ops-config.",
             type_parser=reject_removed_choice("speculative_moe_a2a_backend"),
             choices=[
                 "none",
@@ -268,6 +267,8 @@ class Spec(msgspec.Struct):
         Optional[bool],
         Arg(no_cli=True),
     ] = None
+    # Preserve DSPINE checkpoint selection after resolving it to the DFLASH runtime.
+    _allow_legacy_dspine: A[bool, Arg(no_cli=True, resolvable=True)] = False
     enable_multi_layer_eagle: A[
         bool,
         Arg(
