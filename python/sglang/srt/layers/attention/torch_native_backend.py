@@ -10,6 +10,7 @@ from sglang.srt.layers.radix_attention import AttentionType
 from sglang.srt.mem_cache.kv.alloc.id_space import IdSpaceKind
 from sglang.srt.mem_cache.memory_pool import KVWriteLoc, window_write_locs
 from sglang.srt.model_executor.forward_batch_info import ForwardBatch
+from sglang.srt.speculative.spec_info import SpeculativeAlgorithm
 
 if TYPE_CHECKING:
     from sglang.srt.layers.radix_attention import RadixAttention
@@ -315,6 +316,21 @@ class TorchNativeAttnBackend(AttentionBackend):
         if layer.is_cross_attention or layer.attn_type == AttentionType.ENCODER_ONLY:
             causal = False
 
+        if (
+            forward_batch.forward_mode.is_target_verify()
+            and forward_batch.spec_algorithm == SpeculativeAlgorithm.GAAD
+        ):
+            # Verify supplies prefix lengths. Each GaaD chain is causal and
+            # any padding follows the last reachable token.
+            prefix_lens = forward_batch.seq_lens
+            width = forward_batch.spec_info.draft_token_num
+            seq_lens = prefix_lens + width
+            extend_lens = torch.full_like(prefix_lens, width)
+        else:
+            seq_lens = forward_batch.seq_lens
+            prefix_lens = forward_batch.extend_prefix_lens
+            extend_lens = forward_batch.extend_seq_lens
+
         self._run_sdpa_forward_extend(
             q_,
             o_,
@@ -322,9 +338,9 @@ class TorchNativeAttnBackend(AttentionBackend):
             self.kv_layers.read(layer.layer_id).value(),
             self.req_to_token_pool.req_to_token,
             forward_batch.req_pool_indices,
-            forward_batch.seq_lens,
-            forward_batch.extend_prefix_lens,
-            forward_batch.extend_seq_lens,
+            seq_lens,
+            prefix_lens,
+            extend_lens,
             forward_batch.encoder_lens,
             scaling=layer.scaling,
             enable_gqa=use_gqa,

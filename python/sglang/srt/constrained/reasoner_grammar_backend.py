@@ -324,6 +324,19 @@ class ReasonerGrammarObject(BaseGrammarObject):
             self._generated += 1
         self.transfer_state(token)
 
+    def can_plan_draft(self) -> bool:
+        # A framed grammar can be active during reasoning, before answer generation.
+        return (
+            self._is_generation()
+            and self.grammar is not None
+            and self.grammar.can_plan_draft()
+        )
+
+    def plan_draft(self, **kwargs):
+        if not self.can_plan_draft():
+            return None
+        return self.grammar.plan_draft(**kwargs)
+
     def is_terminated(self):
         if self._grammar_active():
             return self.grammar.is_terminated()

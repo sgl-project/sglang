@@ -900,7 +900,7 @@ class TestSpecRelayBypass(CustomTestCase):
         future_map = overlap_utils.FutureMap.__new__(overlap_utils.FutureMap)
         future_map._deferred_relay = None
         future_map.output_tokens_buf = torch.empty(8, dtype=torch.int64)
-        future_map.spec_algo = SimpleNamespace(is_ngram=lambda: False)
+        future_map.spec_algo = SimpleNamespace(uses_ngram_verify=lambda: False)
         return future_map
 
     @staticmethod
