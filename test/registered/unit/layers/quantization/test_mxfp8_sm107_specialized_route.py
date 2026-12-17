@@ -24,12 +24,14 @@ from sglang.srt.runtime_context import override_platform  # noqa: E402
 LISTED_MNK = min(fp8_utils._SM107_SPECIALIZED_MXFP8_MNK)
 
 
-def _fake_flashinfer(refusal):
+def _fake_flashinfer(refusal, tuning=False):
     """`flashinfer.gemm.mxfp8_smallm_sm107` with a probe that answers `refusal`."""
     probe = types.ModuleType("flashinfer.gemm.mxfp8_smallm_sm107")
     probe.specialized_mm_mxfp8_eligible = mock.Mock(return_value=refusal)
     autotuner = types.ModuleType("flashinfer.autotuner")
     autotuner.autotune = mock.MagicMock()
+    autotuner.AutoTuner = mock.Mock()
+    autotuner.AutoTuner.get.return_value.is_tuning_mode = tuning
     return {
         "flashinfer": types.ModuleType("flashinfer"),
         "flashinfer.autotuner": autotuner,
@@ -48,6 +50,7 @@ class TestSm107SpecializedMxfp8Route(CustomTestCase):
         device_sm=107,
         deterministic=False,
         pin_tactic=False,
+        tuning=False,
     ):
         """The backend the linear hands to FlashInfer's mm_mxfp8 for one call."""
         m, n, k = mnk
@@ -66,7 +69,7 @@ class TestSm107SpecializedMxfp8Route(CustomTestCase):
             mock.patch.object(
                 fp8_utils, "load_sm107_specialized_mxfp8", return_value=loaded
             ),
-            mock.patch.dict(sys.modules, _fake_flashinfer(refusal)),
+            mock.patch.dict(sys.modules, _fake_flashinfer(refusal, tuning)),
             mock.patch.object(
                 bi, "batch_invariant_or_deterministic", return_value=deterministic
             ),
@@ -100,6 +103,11 @@ class TestSm107SpecializedMxfp8Route(CustomTestCase):
         """A pinned tactic must not switch kernels by M, also outside the
         deterministic mode."""
         self.assertEqual(self._backend(pin_tactic=True), "cute-dsl")
+
+    def test_autotune_call_keeps_cute_dsl(self):
+        """A routed FlashInfer autotune call would leave CuTe-DSL untuned for the
+        unrouted M of the same (N, K)."""
+        self.assertEqual(self._backend(tuning=True), "cute-dsl")
 
     def test_unloaded_kernel_keeps_cute_dsl(self):
         self.assertEqual(self._backend(loaded=False), "cute-dsl")

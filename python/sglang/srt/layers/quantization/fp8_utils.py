@@ -2683,7 +2683,13 @@ def _sm107_specialized_mxfp8(
     # A CUDA graph capture cannot build the kernel; this was run at weight load.
     if not load_sm107_specialized_mxfp8():
         return False
+    from flashinfer.autotuner import AutoTuner
     from flashinfer.gemm.mxfp8_smallm_sm107 import specialized_mm_mxfp8_eligible
+
+    # A tuning call must reach CuTe-DSL: FlashInfer tunes every M bucket of this
+    # (N, K) from it, and the specialized kernel returns before the tuner.
+    if AutoTuner.get().is_tuning_mode:
+        return False
 
     # FlashInfer raises on an explicit "specialized" call it cannot serve, so ask
     # first; this also reads FLASHINFER_SPECIALIZED_KERNEL_DISABLE at call time.
