@@ -987,12 +987,17 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
 
     def init_shm_feature_writer(self):
         """Write multimodal features to /dev/shm off the event loop, under a byte budget."""
+        use_shm = (
+            self.mm_processor is not None
+            and not get_serving().skip_tokenizer_init
+            and determine_tensor_transport_mode() != "default"
+        )
         self.shm_feature_writer = (
             ShmFeatureWriter.from_config(
                 requested_mb=get_mm().mm_feature_shm_budget_mb,
                 tokenizer_worker_num=get_serving().tokenizer_worker_num,
             )
-            if self.mm_processor is not None
+            if use_shm
             else None
         )
 
@@ -1454,7 +1459,9 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
 
     def finish_health_check(self, rid: str) -> None:
         self._health_check_rids.finish(rid)
-        self.rid_to_state.pop(rid, None)
+        state = self.rid_to_state.pop(rid, None)
+        if state is not None:
+            state.release_shm_feature_lease()
 
     def _count_unsent(self, states: Iterable[ReqState]) -> None:
         """Count the newly accepted requests ``states`` in ``unsent_to_ranks``
@@ -2951,6 +2958,7 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
         prepared_embeds = []
         pending_handles = []
         shm_lease = None
+        lease_attached = False
         dispatched = False
         state = self.rid_to_state.get(tokenized_obj.rid)
         dispatch_ready = self.encoder_dispatch_ready.get(tokenized_obj.rid)
@@ -2966,11 +2974,16 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
                     (tokenized_obj.mm_inputs,)
                 )
             )
+            if self._skip_dispatch_if_aborted(tokenized_obj.rid):
+                return
             if self.shm_feature_writer is None:
                 wrap_shm_features(tokenized_obj, pending_handles=pending_handles)
             else:
                 shm_lease = await self.shm_feature_writer.write(
-                    tokenized_obj, pending_handles=pending_handles
+                    tokenized_obj,
+                    pending_handles=pending_handles,
+                    rid=tokenized_obj.rid,
+                    is_aborted=lambda: state is not None and state.abort_sent,
                 )
             if self._skip_dispatch_if_aborted(tokenized_obj.rid):
                 return
@@ -2990,6 +3003,7 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
                 # Released with the request's terminal output, after every
                 # scheduler rank drops its mapping of the segments.
                 state.shm_feature_lease = shm_lease
+                lease_attached = True
             send_future = self._dispatch_to_scheduler(tokenized_obj)
             try:
                 tokenized_obj.time_stats = time_stats
@@ -3008,6 +3022,8 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
                     pointer.close_and_unlink()
                 if shm_lease is not None:
                     shm_lease.release()
+                    if lease_attached:
+                        state.shm_feature_lease = None
                 self.cuda_vmm_feature_transport.cancel_for_dispatch(prepared_mm_items)
                 self.positional_embeds_transport.cancel_for_dispatch(prepared_embeds)
                 self._cancel_cuda_ipc_features((tokenized_obj,))
@@ -3293,6 +3309,7 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
             del self.rid_to_state[state.obj.rid]
 
         release_task = self._release_lora_once(state)
+        state.release_shm_feature_lease()
         if release_task is not None:
             await release_task
         if not is_stream:
@@ -3721,9 +3738,19 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
         if abort_all:
             # The scheduler aborts only the requests it has received. Mark the
             # rest, except those a pause holds, so they are not dispatched.
-            for pending in self.rid_to_state.values():
+            aborted_rids = set()
+            for pending_rid, pending in self.rid_to_state.items():
                 if not pending.dispatched and not pending.waiting_at_pause_gate:
                     pending.abort_sent = True
+                    aborted_rids.add(pending_rid)
+            if self.shm_feature_writer is not None and aborted_rids:
+                self.shm_feature_writer.budget.cancel_waiters(aborted_rids)
+        elif (
+            state is not None
+            and not state.dispatched
+            and self.shm_feature_writer is not None
+        ):
+            self.shm_feature_writer.budget.cancel_waiters({rid})
         if self.enable_metrics:
             # TODO: also use custom_labels from the request
             self.metrics_collector.observe_one_aborted_request(
@@ -5636,6 +5663,7 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
                 else:
                     del self.rid_to_state[rid]
                     self._release_lora_once(state)
+                    state.release_shm_feature_lease()
             dispatch_ready = self.encoder_dispatch_ready.pop(rid, None)
             if dispatch_ready is not None:
                 dispatch_ready.set()

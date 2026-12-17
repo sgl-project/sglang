@@ -3,6 +3,7 @@ Multi-modality utils
 """
 
 import copy
+import errno
 import hashlib
 import logging
 import mmap
@@ -1487,10 +1488,13 @@ class ShmPointerMMData:
         try:
             resource_tracker.register(name, "shared_memory")
             registered = True
-            source = memoryview(tensor.view(torch.uint8).reshape(-1).numpy())
+            source = memoryview(tensor.detach().reshape(-1).view(torch.uint8).numpy())
             offset = 0
             while offset < nbytes:
-                offset += os.pwrite(fd, source[offset:], offset)
+                written = os.pwrite(fd, source[offset:], offset)
+                if written <= 0:
+                    raise OSError(errno.EIO, "Short pwrite to shared memory segment")
+                offset += written
         except BaseException:
             try:
                 shared_memory._posixshmem.shm_unlink(name)
@@ -1824,7 +1828,14 @@ def shm_feature_writes(obj) -> List[Tuple[torch.Tensor, Optional[int]]]:
         writes.append((tensor, precomputed_hash))
 
     wrap_model_data = _wraps_model_specific_data(obj.mm_inputs)
+    # wrap_shm_features mutates each item in place, so a duplicated item object
+    # is only wrapped on its first visit; skip repeats here to match its count.
+    seen_items = set()
     for item in obj.mm_inputs.mm_items:
+        item_id = id(item)
+        if item_id in seen_items:
+            continue
+        seen_items.add(item_id)
         for value in (item.feature, item.precomputed_embeddings):
             if value is not None:
                 _wrap_tensor_or_list(value, record, item.hash)

@@ -1426,6 +1426,8 @@ class Engine(EngineScoreMixin, EngineBase):
         finally:
             if not startup_complete and isinstance(tokenizer_manager, TokenizerManager):
                 tokenizer_manager.cuda_vmm_feature_transport.shutdown()
+                if tokenizer_manager.shm_feature_writer is not None:
+                    tokenizer_manager.shm_feature_writer.shutdown()
 
         return (
             tokenizer_manager,
@@ -1513,6 +1515,8 @@ class Engine(EngineScoreMixin, EngineBase):
                 if mm_processor is not None:
                     mm_processor.shutdown()
                 self.tokenizer_manager.cuda_vmm_feature_transport.shutdown()
+                if self.tokenizer_manager.shm_feature_writer is not None:
+                    self.tokenizer_manager.shm_feature_writer.shutdown()
             return
         shm = getattr(self, "_multi_tokenizer_shm", None)
         if shm is not None:
@@ -1544,6 +1548,8 @@ class Engine(EngineScoreMixin, EngineBase):
                 if mm_processor is not None:
                     mm_processor.shutdown()
                 self.tokenizer_manager.cuda_vmm_feature_transport.shutdown()
+                if self.tokenizer_manager.shm_feature_writer is not None:
+                    self.tokenizer_manager.shm_feature_writer.shutdown()
 
     def __enter__(self):
         return self

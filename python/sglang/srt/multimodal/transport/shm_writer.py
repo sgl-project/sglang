@@ -14,7 +14,7 @@ import os
 import time
 from collections import deque
 from concurrent.futures import Future, ThreadPoolExecutor
-from typing import Optional
+from typing import Callable, Optional
 
 from sglang.srt.managers.mm_utils import (
     shm_feature_writes,
@@ -96,32 +96,61 @@ class ShmByteBudget:
     def __init__(self, capacity_bytes: int) -> None:
         self.capacity_bytes = capacity_bytes
         self.held_bytes = 0
-        self._waiters: deque[tuple[int, asyncio.Future]] = deque()
+        self._waiters: deque[tuple[Optional[str], int, asyncio.Future[bool]]] = deque()
         self._loop: Optional[asyncio.AbstractEventLoop] = None
         self._last_wait_log = float("-inf")
 
-    async def acquire(self, nbytes: int) -> ShmBudgetLease:
+    async def acquire(
+        self, nbytes: int, *, rid: Optional[str] = None
+    ) -> Optional[ShmBudgetLease]:
         self._loop = asyncio.get_running_loop()
         if not self._waiters and self._fits(nbytes):
             self.held_bytes += nbytes
             return ShmBudgetLease(self, nbytes)
         self._log_wait(nbytes)
-        waiter = self._loop.create_future()
-        entry = (nbytes, waiter)
+        waiter: asyncio.Future[bool] = self._loop.create_future()
+        entry = (rid, nbytes, waiter)
         self._waiters.append(entry)
         try:
-            await waiter
+            admitted = await waiter
         except BaseException:
-            if waiter.done() and not waiter.cancelled():
+            if (
+                waiter.done()
+                and not waiter.cancelled()
+                and waiter.exception() is None
+                and waiter.result() is True
+            ):
                 # Admitted, then cancelled before resuming.
                 self._release(nbytes)
             else:
-                # A release may already have dropped the cancelled entry.
+                # A release or abort may already have dropped the entry.
                 if entry in self._waiters:
                     self._waiters.remove(entry)
                 self._admit_waiters()
             raise
+        if not admitted:
+            return None
         return ShmBudgetLease(self, nbytes)
+
+    def cancel_waiters(self, rids: set[str]) -> int:
+        """Wake queued waiters in ``rids`` without admitting them, then admit peers."""
+        if not self._waiters or not rids:
+            return 0
+        cancelled = 0
+        remaining: deque[tuple[Optional[str], int, asyncio.Future[bool]]] = deque()
+        while self._waiters:
+            entry = self._waiters.popleft()
+            entry_rid, _nbytes, waiter = entry
+            if entry_rid in rids:
+                if not waiter.done():
+                    waiter.set_result(False)
+                cancelled += 1
+            else:
+                remaining.append(entry)
+        self._waiters = remaining
+        if cancelled:
+            self._admit_waiters()
+        return cancelled
 
     def _fits(self, nbytes: int) -> bool:
         return self.held_bytes == 0 or self.held_bytes + nbytes <= self.capacity_bytes
@@ -140,7 +169,7 @@ class ShmByteBudget:
 
     def _admit_waiters(self) -> None:
         while self._waiters:
-            nbytes, waiter = self._waiters[0]
+            _rid, nbytes, waiter = self._waiters[0]
             if waiter.done():
                 self._waiters.popleft()
                 continue
@@ -148,7 +177,7 @@ class ShmByteBudget:
                 return
             self._waiters.popleft()
             self.held_bytes += nbytes
-            waiter.set_result(None)
+            waiter.set_result(True)
 
     def _log_wait(self, nbytes: int) -> None:
         now = time.monotonic()
@@ -202,7 +231,17 @@ class ShmFeatureWriter:
             thread_name_prefix="sglang-mm-shm",
         )
 
-    async def write(self, obj, *, pending_handles: list) -> Optional[ShmBudgetLease]:
+    def shutdown(self) -> None:
+        self._executor.shutdown(wait=False)
+
+    async def write(
+        self,
+        obj,
+        *,
+        pending_handles: list,
+        rid: Optional[str] = None,
+        is_aborted: Optional[Callable[[], bool]] = None,
+    ) -> Optional[ShmBudgetLease]:
         """Wrap ``obj``'s features; the caller owns the returned lease.
 
         Segments created here are in ``pending_handles``, also on failure.
@@ -212,9 +251,15 @@ class ShmFeatureWriter:
             wrap_shm_features(obj, pending_handles=pending_handles)
             return None
         lease = await self.budget.acquire(
-            sum(t.numel() * t.element_size() for t, _ in writes)
+            sum(t.numel() * t.element_size() for t, _ in writes),
+            rid=rid,
         )
+        if lease is None:
+            return None
         try:
+            if is_aborted is not None and is_aborted():
+                lease.release()
+                return None
             if len(writes) == 1:
                 # Measured on Qwen3-VL-8B: one image per request at c32 served
                 # 7% fewer requests per second with the segment on a thread.
@@ -229,16 +274,34 @@ class ShmFeatureWriter:
 
     async def _write_on_threads(self, writes, pending_handles: list) -> list:
         # Torch work stays on this thread: on another, it starts an OpenMP pool.
-        jobs: list[Future] = [
-            self._executor.submit(
-                try_wrap_shm,
-                tensor.contiguous(),
-                precomputed_hash=precomputed_hash,
-                pending_handles=pending_handles,
-                use_pwrite=True,
-            )
+        # Materialize all contiguous views before submitting so an error on a
+        # later tensor cannot leave earlier threads creating segments after the
+        # caller's cleanup runs.
+        contiguous = [
+            (tensor.contiguous(), precomputed_hash)
             for tensor, precomputed_hash in writes
         ]
+        jobs: list[Future] = []
+        submit_error: Optional[BaseException] = None
+        try:
+            for tensor, precomputed_hash in contiguous:
+                jobs.append(
+                    self._executor.submit(
+                        try_wrap_shm,
+                        tensor,
+                        precomputed_hash=precomputed_hash,
+                        pending_handles=pending_handles,
+                        use_pwrite=True,
+                    )
+                )
+        except BaseException as exc:
+            submit_error = exc
+            for job in jobs:
+                job.cancel()
+        if not jobs:
+            if submit_error is not None:
+                raise submit_error
+            return []
         done = asyncio.gather(
             *(asyncio.wrap_future(job) for job in jobs), return_exceptions=True
         )
@@ -253,6 +316,8 @@ class ShmFeatureWriter:
                 for job in jobs:
                     job.cancel()
         results = done.result()
+        if submit_error is not None:
+            raise submit_error
         if cancelled:
             raise asyncio.CancelledError
         for result in results:

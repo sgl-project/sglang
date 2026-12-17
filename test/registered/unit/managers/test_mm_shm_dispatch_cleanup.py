@@ -17,7 +17,7 @@ import torch
 import zmq
 import zmq.asyncio
 
-from sglang.srt.managers import io_struct, mm_utils
+from sglang.srt.managers import io_struct, mm_utils, tokenizer_manager
 from sglang.srt.managers.io_struct import (
     GenerateReqInput,
     TokenizedEmbeddingReqInput,
@@ -44,6 +44,7 @@ from sglang.srt.multimodal.transport.shm_writer import (
     resolve_shm_budget_bytes,
 )
 from sglang.srt.observability.req_time_stats import APIServerReqTimeStats
+from sglang.srt.rust_server import parity as rust_parity
 from sglang.srt.sampling.sampling_params import SamplingParams
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import maybe_stub_sgl_kernel
@@ -1148,6 +1149,7 @@ def test_threaded_shm_write_matches_the_loop_write(full):
     finally:
         for pointer in [*loop_handles, *handles]:
             pointer.close_and_unlink()
+        writer.shutdown()
     lease.release()
     assert writer.budget.held_bytes == 0
 
@@ -1195,6 +1197,7 @@ def test_threaded_shm_write_failure_frees_segments_and_budget(failure):
         finally:
             for pointer in created:
                 pointer.close_and_unlink()
+            writer.shutdown()
 
     asyncio.run(run())
 
@@ -1224,10 +1227,283 @@ def test_dispatched_shm_features_hold_the_budget_until_released():
             assert writer.budget.held_bytes == state.shm_feature_lease.nbytes == 1024
         finally:
             mm_utils.discard_shm_features(request)
+            writer.shutdown()
         state.shm_feature_lease.release()
         assert writer.budget.held_bytes == 0
 
     asyncio.run(run())
+
+
+@pytest.mark.parametrize("abort_all", [False, True])
+def test_abort_wakes_shm_budget_waiter_without_writing_and_admits_peer(abort_all):
+    """Aborting a request waiting on the SHM budget releases its waiter without
+    writing segments and immediately admits FIFO peers queued behind it."""
+
+    async def run():
+        manager = _manager()
+        manager.enable_metrics = False
+        manager.pending_aborts = PendingAbortTable()
+        writer = manager.shm_feature_writer = ShmFeatureWriter(budget_bytes=256)
+        manager._dispatch_to_scheduler = Mock(return_value=None)
+        manager.rid_to_state = {
+            "aborted": SimpleNamespace(
+                dispatched=False, abort_sent=False, waiting_at_pause_gate=False
+            ),
+            "peer": SimpleNamespace(
+                dispatched=False, abort_sent=False, waiting_at_pause_gate=False
+            ),
+        }
+        held = await writer.budget.acquire(200)
+        aborted_req = _request(torch.ones(64, dtype=torch.float32), rid="aborted")
+        peer_req = _request(torch.ones(14, dtype=torch.float32), rid="peer")
+        created = []
+
+        def fake_pointer(tensor, precomputed_hash=None, *, use_pwrite=False):
+            ptr = SimpleNamespace(
+                shm_name=f"fake_{len(created)}",
+                precomputed_hash=precomputed_hash,
+                close_and_unlink=Mock(),
+            )
+            created.append(ptr)
+            return ptr
+
+        try:
+            with patch.object(mm_utils, "ShmPointerMMData", side_effect=fake_pointer):
+                aborted_task = asyncio.create_task(
+                    manager._send_one_request(aborted_req)
+                )
+                peer_task = asyncio.create_task(manager._send_one_request(peer_req))
+                await asyncio.sleep(0)
+                assert not aborted_task.done() and not peer_task.done()
+                if abort_all:
+                    # Keep the peer behind the pause gate so abort_all drops only
+                    # the aborted waiter and lets the peer proceed when unblocked.
+                    manager.rid_to_state["peer"].waiting_at_pause_gate = True
+                    manager.abort_request(abort_all=True)
+                else:
+                    manager.abort_request(rid="aborted")
+                await asyncio.wait_for(aborted_task, 1)
+                await asyncio.wait_for(peer_task, 1)
+            assert not manager.rid_to_state["aborted"].dispatched
+            assert manager.rid_to_state["peer"].dispatched
+            # Only the peer wrote a segment; the aborted waiter skipped /dev/shm.
+            assert len(created) == 1
+            assert writer.budget.held_bytes == 200 + 56
+            manager.rid_to_state["peer"].shm_feature_lease.release()
+        finally:
+            held.release()
+            writer.shutdown()
+        assert writer.budget.held_bytes == 0
+
+    asyncio.run(run())
+
+
+def test_pre_aborted_request_skips_shm_budget_and_writes():
+    async def run():
+        manager = _manager()
+        writer = manager.shm_feature_writer = ShmFeatureWriter(budget_bytes=64)
+        manager.rid_to_state["request"].abort_sent = True
+        held = await writer.budget.acquire(64)
+        request = _request([torch.ones(16), torch.ones(16)])
+        try:
+            with patch.object(mm_utils, "ShmPointerMMData") as allocate:
+                await asyncio.wait_for(manager._send_one_request(request), 1)
+            allocate.assert_not_called()
+            assert not manager.rid_to_state["request"].dispatched
+            assert writer.budget.held_bytes == 64
+        finally:
+            held.release()
+            writer.shutdown()
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize("failure", ["contiguous", "submit"])
+def test_threaded_shm_write_partial_setup_failure_leaks_nothing(failure):
+    """Errors during contiguous preparation or mid-loop executor submission
+    must not leave running threads creating segments after cleanup."""
+
+    async def run():
+        manager = _manager()
+        writer = manager.shm_feature_writer = ShmFeatureWriter(budget_bytes=64 * _MiB)
+        first = torch.ones(16)
+        second = torch.ones(16)
+        request = _request([first, second])
+        started = threading.Event()
+        proceed = threading.Event()
+        unlinked = []
+
+        def fake_pointer(tensor, precomputed_hash=None, *, use_pwrite=False):
+            started.set()
+            assert proceed.wait(5)
+            ptr = SimpleNamespace(shm_name="fake", precomputed_hash=precomputed_hash)
+            ptr.close_and_unlink = lambda p=ptr: unlinked.append(p)
+            return ptr
+
+        try:
+            if failure == "contiguous":
+                real_contiguous = torch.Tensor.contiguous
+
+                def fail_second(self, *args, **kwargs):
+                    if self is second:
+                        raise RuntimeError("contiguous failed")
+                    return real_contiguous(self, *args, **kwargs)
+
+                with (
+                    patch.object(torch.Tensor, "contiguous", fail_second),
+                    patch.object(writer._executor, "submit") as submit,
+                    pytest.raises(RuntimeError, match="contiguous failed"),
+                ):
+                    await manager._send_one_request(request)
+                submit.assert_not_called()
+                assert writer.budget.held_bytes == 0
+            else:
+                real_submit = writer._executor.submit
+                calls = 0
+
+                def fail_second_submit(*args, **kwargs):
+                    nonlocal calls
+                    calls += 1
+                    if calls == 2:
+                        assert started.wait(5)
+                        proceed.set()
+                        raise RuntimeError("executor shutdown")
+                    return real_submit(*args, **kwargs)
+
+                with (
+                    patch.object(
+                        mm_utils, "ShmPointerMMData", side_effect=fake_pointer
+                    ),
+                    patch.object(
+                        writer._executor, "submit", side_effect=fail_second_submit
+                    ),
+                    pytest.raises(RuntimeError, match="executor shutdown"),
+                ):
+                    await manager._send_one_request(request)
+                # The first thread finished before cleanup ran, so its segment
+                # was recorded in pending_handles and unlinked.
+                assert len(unlinked) == 1
+                assert writer.budget.held_bytes == 0
+        finally:
+            proceed.set()
+            writer.shutdown()
+
+    asyncio.run(run())
+
+
+def test_duplicate_mm_item_wraps_once_without_leaking():
+    """A duplicated MultimodalDataItem object in mm_items is mutated once by
+    wrap_shm_features, so shm_feature_writes must list it only once."""
+    item = MultimodalDataItem(modality=Modality.IMAGE, feature=torch.ones(16))
+    request = _request(None)
+    request.mm_inputs = MultimodalProcessorOutput(mm_items=[item, item])
+    writes = mm_utils.shm_feature_writes(request)
+    assert len(writes) == 1
+
+
+def test_pwrite_posix_segment_handles_scalar_bf16_and_short_write():
+    """The pwrite path handles 0-dim tensors, bfloat16, requires_grad, chunked
+    pwrite, and turns a zero-byte pwrite into an OSError with cleanup."""
+    buffers = {}
+    unlinked = []
+    unregistered = []
+    closed = []
+
+    def fake_shm_open(name, flags, mode=0o600):
+        fd = 100 + len(buffers)
+        buffers[fd] = bytearray()
+        return fd
+
+    def fake_shm_unlink(name):
+        unlinked.append(name)
+
+    def fake_close(fd):
+        closed.append(fd)
+
+    with (
+        patch.object(mm_utils.sys, "platform", "linux"),
+        patch.object(mm_utils.shared_memory, "_USE_POSIX", True),
+        patch.object(mm_utils.shared_memory._posixshmem, "shm_open", fake_shm_open),
+        patch.object(mm_utils.shared_memory._posixshmem, "shm_unlink", fake_shm_unlink),
+        patch.object(mm_utils.resource_tracker, "ensure_running"),
+        patch.object(mm_utils.resource_tracker, "register"),
+        patch.object(
+            mm_utils.resource_tracker,
+            "unregister",
+            side_effect=lambda name, rtype: unregistered.append(name),
+        ),
+        patch.object(mm_utils.os, "close", fake_close),
+    ):
+        # 0-dim scalar tensor + chunked pwrite (2 bytes per call).
+        def chunked_pwrite(fd, data, offset):
+            chunk = bytes(data[:2])
+            assert offset == len(buffers[fd])
+            buffers[fd].extend(chunk)
+            return len(chunk)
+
+        with patch.object(mm_utils.os, "pwrite", chunked_pwrite):
+            scalar = torch.tensor(3.5, dtype=torch.float32)
+            ptr_scalar = ShmPointerMMData(scalar, use_pwrite=True)
+            assert (
+                bytes(buffers[100])
+                == scalar.reshape(-1).view(torch.uint8).numpy().tobytes()
+            )
+            assert ptr_scalar.shape == ()
+
+            bf16 = torch.tensor(
+                [1.0, -2.5, 3.25], dtype=torch.bfloat16, requires_grad=True
+            )
+            ShmPointerMMData(bf16, use_pwrite=True)
+            assert (
+                bytes(buffers[101]) == bf16.detach().view(torch.uint8).numpy().tobytes()
+            )
+
+        # Zero-byte pwrite must fail instead of looping forever, and unlink.
+        with (
+            patch.object(mm_utils.os, "pwrite", return_value=0),
+            pytest.raises(OSError) as err,
+        ):
+            ShmPointerMMData(torch.ones(4), use_pwrite=True)
+        assert err.value.errno == errno.EIO
+        assert len(unlinked) == 1
+        assert unregistered == unlinked
+        assert closed == [100, 101, 102]
+
+
+def test_init_shm_feature_writer_skips_inactive_transport():
+    manager = _manager()
+    manager.mm_processor = object()
+    for skip_tokenizer_init, transport in (
+        (True, "cuda_ipc"),
+        (False, "default"),
+    ):
+        with (
+            patch.object(
+                tokenizer_manager,
+                "get_serving",
+                return_value=SimpleNamespace(
+                    skip_tokenizer_init=skip_tokenizer_init, tokenizer_worker_num=1
+                ),
+            ),
+            patch.object(
+                tokenizer_manager,
+                "get_mm",
+                return_value=SimpleNamespace(mm_feature_shm_budget_mb=256),
+            ),
+            patch.object(
+                tokenizer_manager,
+                "determine_tensor_transport_mode",
+                return_value=transport,
+            ),
+        ):
+            manager.init_shm_feature_writer()
+            assert manager.shm_feature_writer is None
+
+
+def test_rust_server_parity_classifies_mm_feature_shm_budget_mb():
+    reads = rust_parity.frontend_reads(rust_parity.PYTHON_FRONTEND_SOURCES, ())
+    assert "mm_feature_shm_budget_mb" in reads
+    assert "mm_feature_shm_budget_mb" in rust_parity.RUST_SERVER_IGNORED_BY_DESIGN
 
 
 if __name__ == "__main__":
