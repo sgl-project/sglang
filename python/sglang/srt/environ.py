@@ -3617,6 +3617,14 @@ class Envs:
     # per-rank wqkv (16 q + 2 k + 2 v heads of 128, hidden 8192: n 2560) at m <= 8.
     # Off keeps the table TP8-only.
     SGLANG_OPT_ERGO_QKV_GEMM_EPILOGUE_TP4 = EnvBool(False)
+    # With SGLANG_OPT_ERGO_QKV_GEMM_EPILOGUE on VR (sm_107): the last m (verify rows) that
+    # take the fused QKV epilogue at TP8. 16 (default) keeps the table (m 8 and 16:
+    # DSpark block 7, 1-2 requests). 17..32 also run m 17..max (3-4 requests) through it
+    # with the m-16 tactic (same compiled kernel, more token tiles) instead of the plain
+    # GEMM + the separate q/k norm / RoPE / K/V kernel. Not the plain path's bits at
+    # those m (other GEMM tactic): BF16-class Q / K / V, gate before use. Capped at 32,
+    # the warp split-K kernel's largest m.
+    SGLANG_OPT_ERGO_QKV_GEMM_EPILOGUE_MAX_M = EnvInt(16)
 
     # ===================================================================
     # Weight Cache Daemon

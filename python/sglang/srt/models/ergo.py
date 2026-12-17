@@ -1991,12 +1991,25 @@ _QKV_EPILOGUE_TACTICS_SM107_TP4 = {
 }
 
 
+# SGLANG_OPT_ERGO_QKV_GEMM_EPILOGUE_MAX_M: m 17..max (<= 32) of the TP8 wqkv also take
+# the fused epilogue, with the m-16 tactic (one compiled kernel, more token tiles).
+_QKV_GEMM_EPILOGUE_MAX_M = min(32, envs.SGLANG_OPT_ERGO_QKV_GEMM_EPILOGUE_MAX_M.get())
+
+
+def _qkv_epilogue_tactics_sm107() -> dict:
+    if _QKV_GEMM_EPILOGUE_MAX_M <= 16:
+        return _QKV_EPILOGUE_TACTICS_SM107
+    rows = _QKV_EPILOGUE_TACTICS_SM107[(1280, 8192)]
+    wide = (17, _QKV_GEMM_EPILOGUE_MAX_M, rows[-1][2])
+    return {**_QKV_EPILOGUE_TACTICS_SM107, (1280, 8192): rows + (wide,)}
+
+
 def _qkv_epilogue_table() -> dict:
     if not (_QKV_GEMM_EPILOGUE and _FUSE_QK_NORM_ROPE_KV and _vr_gemm_table_on()):
         return {}
     if _QKV_GEMM_EPILOGUE_TP4:
-        return {**_QKV_EPILOGUE_TACTICS_SM107, **_QKV_EPILOGUE_TACTICS_SM107_TP4}
-    return _QKV_EPILOGUE_TACTICS_SM107
+        return {**_qkv_epilogue_tactics_sm107(), **_QKV_EPILOGUE_TACTICS_SM107_TP4}
+    return _qkv_epilogue_tactics_sm107()
 
 
 def _qkv_epilogue_tactic(m: int, n: int, k: int):
