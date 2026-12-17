@@ -224,6 +224,9 @@ class MooncakeDirectLinker(UnifiedCacheLinker):
                 staging_mb << 20, dtype=torch.uint8, device=self.device
             )
             self.load_stream = device_module.Stream(device=self.device)
+        elif self.load_mode == "prefetch":
+            for pool in self.pools.values():
+                pool.init_prefetch_buffer_meta()
         self.storage.mem_pool_host = self.pool_group
         self.storage.registered_pools = self.pools
         # A page-interleaved page has one owner rank, and a load may place it
@@ -569,7 +572,7 @@ class MooncakeDirectLinker(UnifiedCacheLinker):
         )
         keys = self.storage._tag_keys(keys)
         pool = self.pools[transfer.name]
-        if pool.packed and multiplier == 1 and len(pool.kv_buffer) > 1:
+        if pool.prefetch_ptrs is not None and multiplier == 1:
             ptrs, sizes = pool.get_prefetch_buffer_meta(
                 transfer.host_indices, len(keys)
             )

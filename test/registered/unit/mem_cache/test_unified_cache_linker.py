@@ -286,6 +286,7 @@ class TestMooncakePrefetch(CustomTestCase):
             page_size=2,
             rows_are_pages=False,
         )
+        pool.init_prefetch_buffer_meta()
         linker.pools = {PoolName.KV: pool}
         linker.pool_group = DevicePoolGroup([pool], 2, page_size=2)
         # Keep real pointer packing and byte-count validation; fake only transport.
@@ -324,11 +325,14 @@ class TestMooncakePrefetch(CustomTestCase):
                 name=PoolName.KV,
                 indices_from_pool=PoolName.KV,
                 device_pool=None,
-                components=[[torch.zeros(8, 2)], [torch.zeros(8, 3)]],
+                components=[[torch.zeros(9, 2)], [torch.zeros(9, 3)]],
                 layer_mapping={0: 0},
                 page_size=2,
                 rows_are_pages=rows_are_pages,
             )
+            pool.init_prefetch_buffer_meta()
+            assert len(pool.prefetch_ptrs) == (9 if rows_are_pages else 4)
+            page_two = pool.prefetch_ptrs[2]
             linker.pools[PoolName.KV] = pool
             transfer = PoolTransfer(
                 name=PoolName.KV,
@@ -339,7 +343,7 @@ class TestMooncakePrefetch(CustomTestCase):
             assert (ptrs, sizes) == linker.storage._build_pool_buffer_meta(
                 pool, transfer.host_indices, keys, 1, None
             )
-            assert ptrs[0] is ptrs[2]
+            assert ptrs[0] is ptrs[2] is page_two
             transfer.host_indices = torch.tensor([0, 1, 4, 5, 0, 1])
             _, reordered, _ = linker._prepare_pool_get(transfer)
             assert reordered[0] is ptrs[1]
