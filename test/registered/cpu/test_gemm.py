@@ -684,6 +684,16 @@ class TestFp8LinearAutoSelect(CustomTestCase):
         self.assertEqual(layer.weight.dim(), 4)
         self.assertLess(err, 0.05)
 
+    def test_static_zero_weight_scales(self):
+        """Zero-scale FP8 shards must stay zero rather than becoming NaNs."""
+        for widths in ([256], [128, 128]):
+            with self.subTest(widths=widths):
+                weight = torch.zeros(sum(widths), 128, dtype=torch.float8_e4m3fn)
+                _, result = fp8_module.requantize_with_max_scale_cpu(
+                    weight, torch.zeros(len(widths)), widths
+                )
+                self.assertEqual(result.float().count_nonzero().item(), 0)
+
     def test_static_per_tensor_weight_only_and_w8a8(self):
         config = Fp8Config(
             is_checkpoint_fp8_serialized=True, activation_scheme="static"
