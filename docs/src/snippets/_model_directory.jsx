@@ -28,7 +28,7 @@ export const ModelDirectory = ({ index, mode = "modalities", section }) => {
   const [showAllText, setShowAllText] = useState(false);
   const [expandedCards, setExpandedCards] = useState({});
   const [popoverState, setPopoverState] = useState({ open: null, dismissed: [], guard: null });
-  const [tagRowMetrics, setTagRowMetrics] = useState({ width: 204, font: "" });
+  const [tagRowMetrics, setTagRowMetrics] = useState({ width: 260, font: "" });
   const [mobileSelectOpen, setMobileSelectOpen] = useState(false);
   const [mobileSelectIdx, setMobileSelectIdx] = useState(0);
   const dirRef = useRef(null);
@@ -62,6 +62,14 @@ export const ModelDirectory = ({ index, mode = "modalities", section }) => {
       window.removeEventListener("keydown", onKeyDown);
     };
   }, [mobileSelectOpen]);
+
+  useEffect(() => {
+    if (!mobileSelectOpen) return;
+    const optEl = document.getElementById(`sgc-dir-mobile-opt-${mobileSelectIdx}`);
+    if (optEl && typeof optEl.scrollIntoView === "function") {
+      optEl.scrollIntoView({ block: "nearest" });
+    }
+  }, [mobileSelectOpen, mobileSelectIdx]);
 
   const openPopover = popoverState.open;
   const dismissedPopovers = popoverState.dismissed;
@@ -574,8 +582,8 @@ export const ModelDirectory = ({ index, mode = "modalities", section }) => {
                       strokeLinejoin="round"
                       aria-hidden="true"
                     >
-                      <path d="M7 17 17 7" />
-                      <path d="M7 7h10v10" />
+                      <path d="M5 12h14" />
+                      <path d="m12 5 7 7-7 7" />
                     </svg>
                   </span>
                   <span className="sgc-model-card-title">{m.title}</span>
@@ -839,7 +847,11 @@ export const ModelDirectory = ({ index, mode = "modalities", section }) => {
         <div className="sgc-dir-empty">
           <div className="sgc-dir-empty-title">No matching models</div>
           <button type="button" className="sgc-dir-btn" onClick={resetAll}>
-            Reset filters
+            <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true" style={{ display: "block", flexShrink: 0 }}>
+              <path d="M3 12a9 9 0 1 0 9-9 9.75 9.75 0 0 0-6.74 2.74L3 8" />
+              <path d="M3 3v5h5" />
+            </svg>
+            <span>Reset filters</span>
           </button>
         </div>
       );
@@ -925,7 +937,26 @@ export const ModelDirectory = ({ index, mode = "modalities", section }) => {
                     aria-expanded={showAllText ? "true" : "false"}
                     onClick={() => setShowAllText((v) => !v)}
                   >
-                    {showAllText ? "Show fewer Text models" : `Show all ${list.length} Text models (${remaining} more)`}
+                    <span>{showAllText ? "Show fewer Text models" : `Show all ${list.length} Text models (${remaining} more)`}</span>
+                    <svg
+                      width="12"
+                      height="12"
+                      viewBox="0 0 24 24"
+                      fill="none"
+                      stroke="currentColor"
+                      strokeWidth="2"
+                      strokeLinecap="round"
+                      strokeLinejoin="round"
+                      aria-hidden="true"
+                      style={{
+                        display: "block",
+                        flexShrink: 0,
+                        transform: showAllText ? "rotate(180deg)" : "none",
+                        transition: "transform 150ms ease",
+                      }}
+                    >
+                      <path d="m6 9 6 6 6-6" />
+                    </svg>
                   </button>
                 </div>
               ) : null}
@@ -1152,6 +1183,7 @@ export const ModelDirectory = ({ index, mode = "modalities", section }) => {
                           id={`sgc-dir-mobile-opt-${idx}`}
                           type="button"
                           role="option"
+                          tabIndex={-1}
                           aria-selected={active}
                           data-highlighted={highlighted ? "true" : "false"}
                           className="sgc-dir-mobile-select-option"
@@ -1218,7 +1250,11 @@ export const ModelDirectory = ({ index, mode = "modalities", section }) => {
         </div>
         {hasFilters ? (
           <button type="button" className="sgc-dir-link" onClick={resetAll}>
-            Reset filters
+            <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true" style={{ display: "block", flexShrink: 0 }}>
+              <path d="M3 12a9 9 0 1 0 9-9 9.75 9.75 0 0 0-6.74 2.74L3 8" />
+              <path d="M3 3v5h5" />
+            </svg>
+            <span>Reset filters</span>
           </button>
         ) : null}
       </div>
