@@ -84,6 +84,10 @@ class MatchPrefixParams:
     req: Optional[Req] = None
     # Whether a match with a req also probes the external KV store (linker).
     probe_external: bool = True
+    # (last_visited_node_id, tree_full_kv_hit_length) of an earlier match of a
+    # key that this key extends. A cache may then skip comparing that prefix
+    # again; the result is the same. Caches that cannot use it do a full match.
+    resume_from: Optional[Tuple[int, int]] = None
 
 
 @dataclasses.dataclass
@@ -398,6 +402,10 @@ class MatchResult(NamedTuple):
     cache_actions: Sequence[CacheAction | ComponentAction] = ()
     # Deepest non-root node visited, including nodes rejected by validators.
     last_visited_node_id: Optional[int] = None
+    # Length of the path to `last_visited_node_id`, set by caches that can resume
+    # a match there (`MatchPrefixParams.resume_from`); 0 otherwise. Unlike
+    # `full_kv_hit_length`, an external store's hit never extends it.
+    tree_full_kv_hit_length: int = 0
     # Reusable prefix length in FULL's device-value scan, before node-boundary
     # or auxiliary constraints. None means no shorter prefix was reported.
     full_device_match_len: Optional[int] = None
