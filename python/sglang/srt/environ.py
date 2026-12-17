@@ -694,6 +694,11 @@ class Envs:
     # 4096-token blocks (2048: -2..-4 us at 32..64 rows on GB300). Same stores.
     # 0 = the persistent launch.
     SGLANG_OPT_GRAMMAR_BITMASK_BLOCK = EnvInt(0)
+    # Speculative verify: the grammar bitmask's pinned H2D copy runs on a side stream joined to the
+    # sampling stream, so it lands while the target verify forward runs instead of queueing behind
+    # it (GB300 TP8 Ergo: 1 MiB at 32 rows, ~11 us + ~20 us of waits before the first sampling kernel).
+    # Same bytes, same apply. Default off.
+    SGLANG_OPT_GRAMMAR_MASK_SIDE_COPY = EnvBool(False)
     SGLANG_DSPARK_EMBED_IN_GRAPH = EnvBool(True)
     SGLANG_DSPARK_OPT_MARKOV_W2_BF16 = EnvBool(True)
     SGLANG_DSPARK_OPT_MARKOV_W2_TP_SHARD = EnvBool(True)

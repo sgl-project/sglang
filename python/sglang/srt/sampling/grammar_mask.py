@@ -28,12 +28,32 @@ from sglang.srt.constrained.base_grammar_backend import (
     GrammarMask,
     GrammarRow,
 )
+from sglang.srt.environ import envs
 
 if TYPE_CHECKING:
     from sglang.srt.sampling.host_verify_tree import HostVerifyTree
     from sglang.srt.sampling.sampling_batch_info import SamplingBatchInfo
 
 logger = logging.getLogger(__name__)
+
+# SGLANG_OPT_GRAMMAR_MASK_SIDE_COPY: the stream that carries the verify bitmask's H2D copy.
+_mask_copy_streams: dict = {}
+
+
+def _copy_mask_beside(vocab_mask: torch.Tensor, device) -> torch.Tensor:
+    """The pinned verify bitmask's H2D copy on a side stream, joined to the current
+    stream. On the current stream the copy queues behind the target verify forward
+    (the host builds the mask while that forward runs), so the first sampling kernel
+    waits for it; beside, it lands during the forward. Same bytes."""
+    main = torch.cuda.current_stream(device)
+    side = _mask_copy_streams.get(main.device)
+    if side is None:
+        side = _mask_copy_streams[main.device] = torch.cuda.Stream(device=main.device)
+    with torch.cuda.stream(side):
+        out = vocab_mask.to(device, non_blocking=True)
+    main.wait_stream(side)
+    out.record_stream(main)
+    return out
 
 TREE_TRAVERSE_TIME_THRESHOLD = 1  # TODO: set this properly
 
@@ -248,5 +268,13 @@ def build_verify_grammar_mask(
         return None
 
     # non_blocking is safe: the bitmask is pinned and stream order precedes apply_vocab_mask.
-    vocab_mask = vocab_mask.to(device, non_blocking=True)
+    if (
+        envs.SGLANG_OPT_GRAMMAR_MASK_SIDE_COPY.get()
+        and vocab_mask.is_pinned()
+        and torch.device(device).type == "cuda"
+        and not torch.cuda.is_current_stream_capturing()
+    ):
+        vocab_mask = _copy_mask_beside(vocab_mask, device)
+    else:
+        vocab_mask = vocab_mask.to(device, non_blocking=True)
     return GrammarMask(grammar, vocab_mask)
