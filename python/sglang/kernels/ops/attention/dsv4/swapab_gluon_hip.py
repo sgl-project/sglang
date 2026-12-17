@@ -16,6 +16,31 @@ MAX_BATCH = 16
 PV_TILE = gl.constexpr(64)
 
 
+def can_route_swapab(configured_backend, backend, rows, forward_mode):
+    return (
+        configured_backend == "auto"
+        and backend == "aiter_sparse"
+        and 0 < rows <= MAX_BATCH
+        and (
+            forward_mode.is_decode()
+            or forward_mode.is_target_verify()
+            or forward_mode.is_draft_extend_v2()
+        )
+    )
+
+
+@gluon.jit
+def _software_scaled_upcast(src, exponent, dtype: gl.constexpr):
+    exponent = exponent.to(gl.int32)
+    scale = gl.where(exponent == 0, 0x00400000, exponent << 23).to(
+        gl.float32, bitcast=True
+    )
+    return (src.to(gl.float32) * scale).to(dtype)
+
+
+_scaled_upcast = getattr(gl.amd.cdna4, "scaled_upcast", _software_scaled_upcast)
+
+
 @gluon.jit
 def _load_v4_hip(
     CACHE,
@@ -38,9 +63,7 @@ def _load_v4_hip(
         mask,
         0,
     )
-    nope = gl.amd.cdna4.scaled_upcast(
-        bits.to(gl.float8e4nv, bitcast=True), exponent, gl.bfloat16
-    )
+    nope = _scaled_upcast(bits.to(gl.float8e4nv, bitcast=True), exponent, gl.bfloat16)
     # a uint8 pointer splits the rope into 2-byte masked loads; bf16-typed it
     # stays one 16-byte load per thread
     rope_ptr = (CACHE + base + slot * DATA_BYTES + 448).to(
@@ -77,9 +100,7 @@ def _load_v4_buffer(
     bits = gl.amd.cdna4.buffer_load(CACHE, row + d[None, :])
     scales = gl.where(valid, page + PAGE * DATA_BYTES + slot * SCALE_BYTES, -(2**31))
     exponent = gl.amd.cdna4.buffer_load(CACHE, scales[:, None] + d[None, :] // TILE)
-    nope = gl.amd.cdna4.scaled_upcast(
-        bits.to(gl.float8e4nv, bitcast=True), exponent, gl.bfloat16
-    )
+    nope = _scaled_upcast(bits.to(gl.float8e4nv, bitcast=True), exponent, gl.bfloat16)
     # a masked-off vector also reads 0: with `other` unset Triton adds no select
     rope = gl.amd.cdna4.buffer_load(
         CACHE.to(gl.pointer_type(gl.bfloat16)),
@@ -103,7 +124,11 @@ def _load_kv(
     TILE: gl.constexpr,
 ):
     # the rope offsets count bf16 elements, so a row must start on an even byte
-    if TOKENS // PAGE * STRIDE <= BUFFER_BYTES and STRIDE % 2 == 0:
+    if (
+        ids.dtype == gl.int32
+        and TOKENS // PAGE * STRIDE <= BUFFER_BYTES
+        and STRIDE % 2 == 0
+    ):
         return _load_v4_buffer(
             CACHE, ids, valid, PAGE, STRIDE, KV_LAYOUT, DATA_BYTES, SCALE_BYTES, TILE
         )
@@ -166,12 +191,22 @@ def partial_gluon(
     n = gl.arange(0, BT, gl.SliceLayout(1, kv_layout))
     side_k = t < KT
     at = gl.where(side_k, t, t - KT) * BT + n
-    row = gl.where(side_k, IDX, EI) + b * gl.where(side_k, IS, EIS)
-    if NK % BT == 0 and NE % BT == 0:
-        ids = gl.amd.cdna4.buffer_load(row, at)
+    if IDX.dtype == EI.dtype:
+        row = gl.where(side_k, IDX, EI) + b * gl.where(side_k, IS, EIS)
+        if NK % BT == 0 and NE % BT == 0:
+            ids = gl.amd.cdna4.buffer_load(row, at)
+        else:
+            ids = gl.amd.cdna4.buffer_load(row, at, at < gl.where(side_k, NK, NE))
+    elif side_k:
+        ids = gl.load(IDX + b * IS + at, at < NK, -1).to(gl.int64)
     else:
-        ids = gl.amd.cdna4.buffer_load(row, at, at < gl.where(side_k, NK, NE))
-    length = gl.load(gl.where(side_k, L, EL) + b)
+        ids = gl.load(EI + b * EIS + at, at < NE, -1).to(gl.int64)
+    if L.dtype == EL.dtype:
+        length = gl.load(gl.where(side_k, L, EL) + b)
+    elif side_k:
+        length = gl.load(L + b).to(gl.int64)
+    else:
+        length = gl.load(EL + b).to(gl.int64)
     # opaque copy of t: stops the scheduler from hoisting the K/E side constants
     # above the ids and length loads
     tk = gl.inline_asm_elementwise(

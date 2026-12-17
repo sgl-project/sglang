@@ -5,7 +5,8 @@ import pytest
 import torch
 
 from sglang.srt.sampling.sampling_batch_info import SamplingFacts
-from sglang.srt.sampling.verify_accept import VerifyAccept
+from sglang.srt.sampling.verify_accept import BlockAccept, TreeAccept
+from sglang.srt.sampling.verify_rows import VerifyRows
 from sglang.srt.sampling.watermarking.config import (
     normalize_watermark_request,
     parse_watermark_key,
@@ -418,15 +419,20 @@ def test_speculative_tree_paths_match_tensor_reference():
         enabled=watermark_enabled,
         candidates_host=[True, True],
     )
-    verify = GumbelEngine(states[2]).bind_verify(rows, full_mask=True)
+    verify = GumbelEngine(states[2]).bind_verify(rows)
     verify_logits = verify.apply(
         logits,
         sampling_info=sampling_info,
         req_pool_indices=req_pool_indices,
-        draft_tokens=draft_tokens,
-        positions=positions,
-        draft_token_num=draft_token_num,
-        custom_mask=custom_mask,
+        verify_rows=VerifyRows(
+            draft_tokens=draft_tokens.view(2, draft_token_num),
+            positions=positions,
+            # The tree of `tree_rows`: 0 -> 1 -> 3 and 0 -> 2.
+            next_child=torch.tensor([[1, 3, -1, -1]] * 2, device="cuda"),
+            next_sibling=torch.tensor([[-1, 2, -1, -1]] * 2, device="cuda"),
+            custom_mask=custom_mask,
+            full_mask=True,
+        ),
         keep_logits=True,
     )
     assert torch.equal(verify_logits, reference_logits)
@@ -438,7 +444,7 @@ def test_speculative_tree_paths_match_tensor_reference():
     )
     accept_lens = torch.tensor([3, 2], dtype=torch.int32, device="cuda")
     verify.commit(
-        VerifyAccept(
+        TreeAccept(
             tokens=draft_tokens, accept_lens=accept_lens, accept_index=accept_index
         )
     )
@@ -461,9 +467,8 @@ def test_speculative_tree_paths_match_tensor_reference():
         )
 
 
-@pytest.mark.parametrize("block_verification", [False, True])
-def test_dspark_chain_commits_non_speculative_contexts(block_verification):
-    from sglang.kernels.ops.speculative.dspark.dspark_accept import AcceptSampling
+@pytest.mark.parametrize("algorithm", ["dflash", "dspark", "dspark_block"])
+def test_chain_commits_non_speculative_contexts(algorithm):
 
     vocab_size = 64
     req_pool_indices = torch.tensor([0], dtype=torch.int32, device="cuda")
@@ -507,45 +512,62 @@ def test_dspark_chain_commits_non_speculative_contexts(block_verification):
         device="cuda",
     )
     engine = GumbelEngine(state)
-    verify = engine.bind_verify(rows, full_mask=False)
+    verify = engine.bind_verify(rows)
     target_logits = verify.apply(
         logits.clone(),
         sampling_info=sampling_info,
         req_pool_indices=req_pool_indices,
-        draft_tokens=chain_tokens,
-        positions=torch.arange(4, device="cuda").view(1, 4),
-        draft_token_num=4,
-        custom_mask=None,
+        verify_rows=VerifyRows.block(
+            chain_tokens, positions=torch.arange(4, device="cuda").view(1, 4)
+        ),
         keep_logits=False,
     )
-    draft_probs = torch.softmax(
-        torch.randn(
-            (1, 3, vocab_size),
-            generator=torch.Generator("cuda").manual_seed(5),
-            device="cuda",
-        ),
-        dim=-1,
-    )
-    correct_len, bonus, _ = AcceptSampling.execute(
-        candidates=chain_tokens,
-        target_logits=target_logits,
-        draft_probs=draft_probs,
-        sampling_info=sampling_info,
-        draft_input=SimpleNamespace(max_top_k=None, uniform_top_k_value=None),
-        gamma=3,
-        verify_num_draft_tokens=4,
-        block_verification=block_verification,
-    )
+    if algorithm == "dflash":
+        from sglang.srt.speculative.dflash_utils import (
+            compute_dflash_sampling_correct_drafts_and_bonus,
+        )
+
+        correct_len, bonus = compute_dflash_sampling_correct_drafts_and_bonus(
+            candidates=chain_tokens,
+            next_token_logits=target_logits,
+            sampling_info=sampling_info,
+            threshold_single=1.0,
+            threshold_acc=1.0,
+        )
+    else:
+        from sglang.kernels.ops.speculative.dspark.dspark_accept import AcceptSampling
+
+        draft_probs = torch.softmax(
+            torch.randn(
+                (1, 3, vocab_size),
+                generator=torch.Generator("cuda").manual_seed(5),
+                device="cuda",
+            ),
+            dim=-1,
+        )
+        correct_len, bonus, _ = AcceptSampling.execute(
+            candidates=chain_tokens,
+            target_logits=target_logits,
+            draft_probs=draft_probs,
+            sampling_info=sampling_info,
+            draft_input=SimpleNamespace(max_top_k=None, uniform_top_k_value=None),
+            gamma=3,
+            verify_num_draft_tokens=4,
+            block_verification=algorithm == "dspark_block",
+        )
     assert correct_len.tolist() == [1]
     assert bonus.tolist() == [forced[1]]
 
     accept_lens = torch.tensor([2], dtype=torch.int32, device="cuda")
     verify.commit(
-        VerifyAccept(
+        BlockAccept(
+            num_correct_drafts=correct_len,
+            bonus_tokens=bonus,
+            accept_lens=accept_lens,
             tokens=torch.tensor(
                 [[forced[0], forced[1], 0, 0]], dtype=torch.int64, device="cuda"
             ),
-            accept_lens=accept_lens,
+            new_seq_lens=2 + accept_lens,
         )
     )
     assert torch.equal(
@@ -557,6 +579,91 @@ def test_dspark_chain_commits_non_speculative_contexts(block_verification):
         state.watermarked_context_hashes[0, :2],
         reference.watermarked_context_hashes[0, :2],
     )
+
+
+@pytest.mark.parametrize("top_k", [8, 64])
+@pytest.mark.parametrize("max_probability", [1.0, 0.8])
+def test_chain_crossing_context_budget_matches_ordinary_steps(top_k, max_probability):
+    width, vocab = 4, 64
+    slots = torch.tensor([0, 1], dtype=torch.int32, device="cuda")
+    rows = _server_rows(2, 1)
+    rows.enabled[1] = False
+    info = SimpleNamespace(
+        temperatures=torch.ones(2, 1, device="cuda"),
+        top_ks=torch.full((2,), top_k, dtype=torch.int32, device="cuda"),
+        top_ps=torch.full((2,), 0.9, device="cuda"),
+        min_ps=torch.zeros(2, device="cuda"),
+        facts=SamplingFacts(max_top_k=top_k),
+    )
+    reference, state = (
+        WatermarkState(
+            max_num_reqs=2,
+            context_window=1,
+            max_contexts_per_req=1,
+            max_probability=max_probability,
+            device="cuda",
+        )
+        for _ in range(2)
+    )
+    for each in (reference, state):
+        each.init_from_prompt(slots, [[5], [7]])
+
+    backing = torch.randn(
+        2,
+        width,
+        vocab + 3,
+        device="cuda",
+        generator=torch.Generator("cuda").manual_seed(17),
+    )
+    logits = backing[:, :, :vocab]
+    logits[0, 0].fill_(-torch.inf)
+    logits[0, 0, 5] = 0
+    original = backing.clone()
+    expected = logits.clone()
+    emitted = []
+    for position in range(width):
+        step = expected[:, position].contiguous()
+        _force(reference, step, slots, info, rows)
+        expected[:, position].copy_(step)
+        tokens = step.argmax(dim=-1)
+        reference.append(slots, tokens)
+        emitted.append(tokens)
+
+    emitted = torch.stack(emitted, dim=1)
+    candidates = torch.cat(
+        (torch.tensor([[5], [7]], device="cuda"), emitted[:, :-1]), dim=1
+    )
+    verify = GumbelEngine(state).bind_verify(rows)
+    result = verify.apply(
+        logits.view(-1, vocab),
+        sampling_info=info,
+        req_pool_indices=slots,
+        verify_rows=VerifyRows.block(
+            candidates, torch.arange(width, device="cuda").expand(2, -1)
+        ),
+        keep_logits=False,
+    )
+    assert torch.equal(result.view_as(expected), expected)
+    assert torch.equal(backing[:, :, vocab:], original[:, :, vocab:])
+
+    lengths = torch.tensor([width, 1], device="cuda", dtype=torch.int32)
+    verify.commit(
+        BlockAccept(
+            tokens=emitted,
+            accept_lens=lengths,
+            num_correct_drafts=lengths - 1,
+            bonus_tokens=emitted.gather(1, lengths.long()[:, None] - 1).flatten(),
+            new_seq_lens=1 + lengths,
+        )
+    )
+    assert state.num_watermarked_contexts.tolist() == [1, 0]
+    assert torch.equal(
+        state.watermarked_context_hashes[0], reference.watermarked_context_hashes[0]
+    )
+    assert state.contexts_tail(slots)[0].flatten().tolist() == [
+        emitted[0, -1].item(),
+        emitted[1, 0].item(),
+    ]
 
 
 def test_chain_commit_matches_explicit_accept_index():
@@ -589,24 +696,32 @@ def test_chain_commit_matches_explicit_accept_index():
             max_num_reqs=3, context_window=2, max_contexts_per_req=8, device="cuda"
         )
         state.init_from_prompt(req_pool_indices, [[10, 11], [20, 21]])
-        verify = GumbelEngine(state).bind_verify(rows, full_mask=False)
+        verify = GumbelEngine(state).bind_verify(rows)
         verify.apply(
             logits.clone(),
             sampling_info=sampling_info,
             req_pool_indices=req_pool_indices,
-            draft_tokens=draft_tokens,
-            positions=torch.arange(2, 6, device="cuda").repeat(2, 1),
-            draft_token_num=draft_token_num,
-            custom_mask=None,
+            verify_rows=VerifyRows.block(
+                draft_tokens, positions=torch.arange(2, 6, device="cuda").repeat(2, 1)
+            ),
             keep_logits=False,
         )
-        verify.commit(
-            VerifyAccept(
-                tokens=draft_tokens if accept_index is None else draft_tokens.view(-1),
-                accept_lens=torch.tensor([3, 2], dtype=torch.int32, device="cuda"),
+        accept_lens = torch.tensor([3, 2], dtype=torch.int32, device="cuda")
+        if accept_index is None:
+            accept = BlockAccept(
+                num_correct_drafts=accept_lens - 1,
+                bonus_tokens=torch.tensor([32, 41], device="cuda"),
+                accept_lens=accept_lens,
+                tokens=draft_tokens,
+                new_seq_lens=2 + accept_lens,
+            )
+        else:
+            accept = TreeAccept(
+                tokens=draft_tokens.view(-1),
+                accept_lens=accept_lens,
                 accept_index=accept_index,
             )
-        )
+        verify.commit(accept)
         states.append(state)
 
     for chain, indexed in zip(

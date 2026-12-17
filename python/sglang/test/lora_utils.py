@@ -56,15 +56,15 @@ class LoRAModelCase:
     prefill_tolerance: float = 1e-1
     decode_tolerance: float = 1e-1
     rouge_l_tolerance: float = 1.0
-    max_loras_per_batch: int = 1
-    max_loaded_loras: Optional[int] = None
+    max_device_loras: int = 1
+    max_host_loras: Optional[int] = None
     skip_long_prompt: bool = False
 
     def __post_init__(self):
-        if len(self.adaptors) > self.max_loras_per_batch:
+        if len(self.adaptors) > self.max_device_loras:
             raise ValueError(
                 f"For base '{self.base}', number of adaptors ({len(self.adaptors)}) "
-                f"must be <= max_loras_per_batch ({self.max_loras_per_batch})"
+                f"must be <= max_device_loras ({self.max_device_loras})"
             )
 
 
@@ -370,7 +370,7 @@ def run_moe_lora_tp_generation(
         model_type="generation",
         tp_size=tp_size,
         lora_paths=[MOE_LORA_PATH],
-        max_loras_per_batch=1,
+        max_device_loras=1,
         trust_remote_code=True,
         disable_radix_cache=True,
         port=port,
@@ -481,7 +481,7 @@ CI_LORA_MODELS = [
                 name="algoprog/fact-generation-llama-3.1-8b-instruct-lora",
             ),
         ],
-        max_loras_per_batch=1,
+        max_device_loras=1,
     ),
 ]
 
@@ -494,12 +494,12 @@ ALL_OTHER_LORA_MODELS = [
                 prefill_tolerance=1e-1,
             ),
         ],
-        max_loras_per_batch=1,
+        max_device_loras=1,
     ),
     LoRAModelCase(
         base="meta-llama/Llama-2-7b-hf",
         adaptors=[LoRAAdaptor(name="winddude/wizardLM-LlaMA-LoRA-7B")],
-        max_loras_per_batch=2,
+        max_device_loras=2,
     ),
 ]
 
@@ -525,8 +525,8 @@ CI_MULTI_LORA_MODELS = [
             ),
         ],
         rouge_l_tolerance=0.9 if is_in_amd_ci() else 1.0,
-        max_loras_per_batch=2,
-        max_loaded_loras=4,
+        max_device_loras=2,
+        max_host_loras=4,
     ),
 ]
 
@@ -543,7 +543,7 @@ LORA_MODELS_QWEN3 = [
                 prefill_tolerance=3e-1,
             ),
         ],
-        max_loras_per_batch=2,
+        max_device_loras=2,
     ),
 ]
 
@@ -812,8 +812,8 @@ def run_lora_test_one_by_one(
             adaptor.name for adaptor in model_case.adaptors if adaptor.name is not None
         ],
         enable_lora_overlap_loading=enable_lora_overlap_loading,
-        max_loras_per_batch=model_case.max_loras_per_batch,
-        max_loaded_loras=model_case.max_loaded_loras,
+        max_device_loras=model_case.max_device_loras,
+        max_host_loras=model_case.max_host_loras,
         lora_backend=backend,
         disable_cuda_graph=disable_cuda_graph,
         disable_radix_cache=disable_radix_cache,
@@ -939,8 +939,8 @@ def run_lora_test_by_batch(
         lora_paths=[
             adaptor.name for adaptor in model_case.adaptors if adaptor.name is not None
         ],
-        max_loras_per_batch=model_case.max_loras_per_batch,
-        max_loaded_loras=model_case.max_loaded_loras,
+        max_device_loras=model_case.max_device_loras,
+        max_host_loras=model_case.max_host_loras,
         lora_backend=backend,
         disable_cuda_graph=disable_cuda_graph,
         disable_radix_cache=disable_radix_cache,
@@ -1129,8 +1129,8 @@ def run_lora_multiple_batch_on_model_cases(
                 model_type="generation",
                 lora_paths=[lora_adapter_paths[0], lora_adapter_paths[1]],
                 enable_lora_overlap_loading=enable_lora_overlap_loading,
-                max_loras_per_batch=len(lora_adapter_paths) + 1,
-                max_loaded_loras=model_case.max_loaded_loras,
+                max_device_loras=len(lora_adapter_paths) + 1,
+                max_host_loras=model_case.max_host_loras,
                 sleep_on_idle=True,  # Eliminate non-determinism by forcing all requests to be processed in one batch.
                 attention_backend=attention_backend,
                 enable_deterministic_inference=enable_deterministic_inference,
@@ -1221,8 +1221,8 @@ def assert_lora_routes_match_hf(
         model_type="generation",
         lora_paths=[a, b],
         # The base model holds a slot too.
-        max_loras_per_batch=2,
-        max_loaded_loras=model_case.max_loaded_loras,
+        max_device_loras=2,
+        max_host_loras=model_case.max_host_loras,
         sleep_on_idle=True,  # schedule each request batch as one batch
         attention_backend="torch_native",
         disable_cuda_graph=True,

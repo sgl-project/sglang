@@ -1,6 +1,10 @@
 """V4 packed-page addressing, softmax/sink and dynamic graph replay checks, plus the
 gfx950 kernel's buffer gather, dequant and combine RoPE-tile checks."""
 
+import os
+import subprocess
+import sys
+import tempfile
 import unittest
 
 import torch
@@ -19,6 +23,7 @@ register_amd_ci(est_time=30, stage="base-b", runner_config="1-gpu-small-amd-mi35
 if is_hip():
     from sglang.kernels.ops.attention.dsv4.swapab_gluon_hip import (
         MAX_BATCH,
+        can_route_swapab,
         combine_gfx950,
         swapab_attention,
     )
@@ -291,6 +296,21 @@ class TestSwapABAttention(CustomTestCase):
         self.check_case(MAX_BATCH, 64, 192, 512)
         self.check_case(MAX_BATCH, 64, 192, 512, graph=True)
 
+    @unittest.skipUnless(is_gfx95_supported(), "requires gfx950")
+    def test_explicit_aiter_does_not_dispatch_swapab(self):
+        from sglang.srt.model_executor.forward_mode import ForwardMode
+
+        for mode in (ForwardMode.DECODE, ForwardMode.TARGET_VERIFY):
+            for rows in (8, 9, 16, 17):
+                with self.subTest(mode=mode, rows=rows):
+                    self.assertEqual(
+                        can_route_swapab("auto", "aiter_sparse", rows, mode), rows <= 16
+                    )
+                    self.assertFalse(
+                        can_route_swapab("aiter_sparse", "aiter_sparse", rows, mode)
+                    )
+        self.assertFalse(can_route_swapab("auto", "tilelang", 8, ForwardMode.DECODE))
+
     @unittest.skipIf(is_hip(), "the gfx950 router has its own cap")
     def test_rows_up_to_cap(self):
         """SM100 admits up to 40 rows: DSpark verify at TP4 bs <= 8."""
@@ -324,6 +344,30 @@ def cache_at_top(raw, page, pages_total):
     torch.cuda.is_available() and is_hip() and is_gfx95_supported(), "requires gfx950"
 )
 class TestSwapABBufferGather(CustomTestCase):
+    def test_wide_ids_and_mixed_lengths(self):
+        torch.manual_seed(3)
+        _, kv, values = make_cache(64)
+        q = torch.randn((2, 1, 16, 512), device="cuda", dtype=torch.bfloat16) * 0.25
+        ids = torch.arange(64, device="cuda", dtype=torch.int32).repeat(2, 1, 1)
+        wide = ids.long()
+        wide[..., 0] = 2**32 + 3
+        wide[..., 1] = -(2**32) + 5
+        lengths = torch.full((2,), 63, device="cuda", dtype=torch.int32)
+        sink = torch.zeros(16, device="cuda", dtype=torch.float32)
+
+        for swa, extra in ((ids, ids), (wide, wide), (wide, ids), (ids, wide)):
+            with self.subTest(swa=swa.dtype, extra=extra.dtype):
+                extra_lengths = lengths.long()
+                out = swapab_attention(
+                    q, kv, swa, lengths, sink, kv, extra, extra_lengths
+                )
+                expected = reference(
+                    q, values, swa, lengths, sink, (values, extra, extra_lengths)
+                )
+                torch.testing.assert_close(
+                    out.float(), expected.float(), atol=2e-5, rtol=0.004
+                )
+
     def test_poisoned_invalid_rows(self):
         torch.manual_seed(7)
         b, nk, ne = 4, 200, 100
@@ -388,6 +432,33 @@ class TestSwapABBufferGather(CustomTestCase):
 
 @unittest.skipUnless(is_gfx95_supported(), "requires AMD gfx950")
 class TestSwapABDequantHip(CustomTestCase):
+    def test_without_scaled_upcast(self):
+        code = """
+import runpy
+import sys
+import unittest
+from triton.experimental.gluon import language as gl
+
+if hasattr(gl.amd.cdna4, "scaled_upcast"):
+    del gl.amd.cdna4.scaled_upcast
+tests = runpy.run_path(sys.argv[1])
+gather = tests["TestSwapABBufferGather"]
+dequant = tests["TestSwapABDequantHip"]
+suite = unittest.TestSuite([
+    gather("test_poisoned_invalid_rows"),
+    gather("test_odd_page_stride"),
+    dequant("test_zero_exponent"),
+])
+sys.exit(not unittest.TextTestRunner().run(suite).wasSuccessful())
+"""
+        with tempfile.TemporaryDirectory() as cache:
+            subprocess.run(
+                [sys.executable, "-c", code, __file__],
+                env={**os.environ, "TRITON_CACHE_DIR": cache},
+                check=True,
+                timeout=120,
+            )
+
     def check(self, lo, hi, seed):
         page, pages, bt = 64, 9, 64
         stride = page * 584 + 256

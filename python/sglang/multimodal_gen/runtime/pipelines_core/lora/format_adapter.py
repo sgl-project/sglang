@@ -240,19 +240,31 @@ def _looks_like_qwen_image(state_dict: Mapping[str, torch.Tensor]) -> bool:
 def _looks_like_ai_toolkit_flux_lora(state_dict: Mapping[str, torch.Tensor]) -> bool:
     """Detect ai-toolkit/ComfyUI trained Flux LoRA with double_blocks/single_blocks naming.
 
-    Key patterns: double_blocks.{N}.img_attn.proj.lora_A.weight
+    Key patterns: double_blocks.{N}.img_attn.proj.lora_A.weight, optionally under
+    a `base_model.model.` or ComfyUI `diffusion_model.` prefix.
     """
     keys = list(state_dict.keys())
     if not keys:
         return False
 
     has_double_blocks = any(
-        k.startswith("double_blocks.")
-        or k.startswith("base_model.model.double_blocks.")
+        k.startswith(
+            (
+                "double_blocks.",
+                "base_model.model.double_blocks.",
+                "diffusion_model.double_blocks.",
+            )
+        )
         for k in keys
     )
     has_single_blocks = any(
-        k.startswith(("single_blocks.", "base_model.model.single_blocks."))
+        k.startswith(
+            (
+                "single_blocks.",
+                "base_model.model.single_blocks.",
+                "diffusion_model.single_blocks.",
+            )
+        )
         and (".linear1." in k or ".linear2." in k)
         for k in keys
     )
@@ -261,6 +273,33 @@ def _looks_like_ai_toolkit_flux_lora(state_dict: Mapping[str, torch.Tensor]) -> 
     )
 
     return (has_double_blocks or has_single_blocks) and has_lora_ab
+
+
+# FLUX BFL-layout attention keys (`double_blocks.N.img_attn.qkv`); HunyuanVideo's
+# `img_attn_qkv` also lives under `double_blocks.` but uses underscores.
+_BFL_FLUX_ATTN_KEY = re.compile(
+    r"(?:^|\.)double_blocks\.\d+\.(?:img|txt)_attn\.(?:qkv|proj)\."
+)
+_DOWN_UP_SUFFIX = re.compile(r"\.lora_(down|up)(?:\.weight)?$")
+
+
+def _bfl_flux_down_up_as_a_b(
+    state_dict: Mapping[str, torch.Tensor],
+) -> Mapping[str, torch.Tensor]:
+    """Rename `lora_down`/`lora_up` (with or without `.weight`) to
+    `lora_A.weight`/`lora_B.weight` in a BFL-layout FLUX LoRA, so it is detected
+    and converted, alpha included, like its `lora_A`/`lora_B` twin."""
+    if not any(
+        _BFL_FLUX_ATTN_KEY.search(k) and _DOWN_UP_SUFFIX.search(k) for k in state_dict
+    ):
+        return state_dict
+    return {
+        _DOWN_UP_SUFFIX.sub(
+            lambda m: ".lora_A.weight" if m.group(1) == "down" else ".lora_B.weight",
+            k,
+        ): v
+        for k, v in state_dict.items()
+    }
 
 
 def _is_qwen_image_dit(dit_class_name: str | None) -> bool:
@@ -1053,7 +1092,7 @@ def normalize_lora_state_dict(
     """
     log = logger or globals()["logger"]
 
-    state_dict = normalize_peft_keys(state_dict)
+    state_dict = _bfl_flux_down_up_as_a_b(normalize_peft_keys(state_dict))
     keys = list(state_dict.keys())
     log.info(
         "[LoRAFormatAdapter] normalize_lora_state_dict called, #keys=%d",
@@ -1082,7 +1121,12 @@ def normalize_lora_state_dict(
     )
     peft_config = dict(adapter_config or {})
     alpha_patterns = None
-    if fmt in (LoRAFormat.KOHYA_QWEN_IMAGE, LoRAFormat.KOHYA_Z_IMAGE):
+    if fmt == LoRAFormat.AI_TOOLKIT_FLUX:
+        # alpha_pattern names the checkpoint's modules, which the conversion
+        # renames; resolve it first, and the conversion carries each `.alpha`.
+        state_dict = apply_peft_config(dict(state_dict), peft_config)
+        peft_config = {}
+    elif fmt in (LoRAFormat.KOHYA_QWEN_IMAGE, LoRAFormat.KOHYA_Z_IMAGE):
         # Conversion folds alpha into A/B, so resolve the patterns against the
         # original alphas there instead of the converted `alpha = rank`.
         alpha_patterns = compile_peft_alpha_patterns(peft_config)
