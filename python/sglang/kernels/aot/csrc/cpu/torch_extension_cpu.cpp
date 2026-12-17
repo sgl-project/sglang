@@ -728,8 +728,6 @@ TORCH_LIBRARY_FRAGMENT(sgl_kernel, m) {
 #if !defined(SGLANG_CPU_ARM64_SKIP_X86_ONLY_OPS)
   m.def("quantize_fp8e4m3(Tensor input, bool channelwise, Tensor? scale_opt) -> (Tensor,Tensor)");
   m.impl("quantize_fp8e4m3", torch::kCPU, &_quantize_fp8e4m3_vec);
-  m.def("_quantize_fp8e4m3_vec(Tensor input, bool channelwise, Tensor? scale_opt) -> (Tensor,Tensor)");
-  m.impl("_quantize_fp8e4m3_vec", torch::kCPU, &_quantize_fp8e4m3_vec);
 #endif
   // activation
   m.def("silu_and_mul_cpu(Tensor input) -> Tensor");

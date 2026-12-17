@@ -7,6 +7,7 @@ import torch
 import torch.nn as nn
 
 import sglang.srt.layers.quantization.fp8 as fp8_module
+from sglang.kernels.ops.quantization import quantize_fp8e4m3_cpu
 from sglang.srt.layers.amx_utils import cpu_fp8_w8a8_available
 from sglang.srt.layers.quantization.fp8 import Fp8Config, Fp8LinearMethod
 from sglang.srt.utils import cpu_has_amx_support
@@ -289,7 +290,7 @@ class TestGemm(CustomTestCase):
         input = torch.randn(rows, columns, generator=generator).bfloat16()
         input[0].zero_()
         expected, expected_scales = torch.ops.sgl_kernel.per_token_quant_fp8_cpu(input)
-        output, scales = torch.ops.sgl_kernel._quantize_fp8e4m3_vec(input, True, None)
+        output, scales = quantize_fp8e4m3_cpu(input, channelwise=True)
         torch.testing.assert_close(scales, expected_scales, atol=0, rtol=0)
         torch.testing.assert_close(
             output.view(torch.uint8), expected.view(torch.uint8), atol=0, rtol=0
@@ -304,9 +305,7 @@ class TestGemm(CustomTestCase):
         scales = fp32.abs().amax(1) / 448
         rscales = torch.where(scales == 0, torch.zeros_like(scales), 1 / scales)
         expected = (fp32 * rscales[:, None]).clamp(-448, 448).to(torch.float8_e4m3fn)
-        output, out_scales = torch.ops.sgl_kernel._quantize_fp8e4m3_vec(
-            input, True, None
-        )
+        output, out_scales = quantize_fp8e4m3_cpu(input, channelwise=True)
         torch.testing.assert_close(out_scales, scales, atol=0, rtol=0)
         torch.testing.assert_close(
             output.view(torch.uint8), expected.view(torch.uint8), atol=0, rtol=0
@@ -315,8 +314,8 @@ class TestGemm(CustomTestCase):
     def test_fp8_quant_nd_and_prepack_inputs(self):
         # 3D input is quantized per row over the last dim
         x = torch.randn(2, 5, 64, dtype=torch.bfloat16)
-        q3, s3 = torch.ops.sgl_kernel._quantize_fp8e4m3_vec(x, True, None)
-        q2, s2 = torch.ops.sgl_kernel._quantize_fp8e4m3_vec(x.view(-1, 64), True, None)
+        q3, s3 = quantize_fp8e4m3_cpu(x, channelwise=True)
+        q2, s2 = quantize_fp8e4m3_cpu(x.view(-1, 64), channelwise=True)
         self.assertEqual(q3.shape, x.shape)
         torch.testing.assert_close(s3, s2, atol=0, rtol=0)
         torch.testing.assert_close(
@@ -611,6 +610,48 @@ class TestFp8LinearAutoSelect(CustomTestCase):
         self.assertEqual(cpu_fp8_w8a8_available(), supported)
         if supported:
             self.assertTrue(cpu_has_amx_support())
+
+    def test_w8a8_checkpoint_reload(self):
+        """A second checkpoint must load into the original shards, not packed tiles."""
+        for block in ([128, 128], None):
+            with self.subTest(block=block):
+                method = Fp8LinearMethod(
+                    Fp8Config(
+                        is_checkpoint_fp8_serialized=True,
+                        activation_scheme="dynamic" if block else "static",
+                        weight_block_size=block,
+                    )
+                )
+                layer = nn.Module()
+                layer.tp_group = None
+                method.create_weights(
+                    layer,
+                    self.K,
+                    [128, 128],
+                    self.K,
+                    self.N,
+                    torch.bfloat16,
+                    weight_loader=lambda param, value: param.data.copy_(value),
+                )
+                checkpoint = {
+                    name: torch.ones_like(param)
+                    for name, param in layer.named_parameters()
+                }
+                x = torch.ones(self.M, self.K, dtype=torch.bfloat16)
+                with mock.patch.object(
+                    fp8_module, "cpu_fp8_w8a8_available", return_value=True
+                ):
+                    for value in (1, 2):
+                        method.restore_weights_before_loading(layer)
+                        checkpoint["weight"].fill_(value)
+                        for name, param in layer.named_parameters():
+                            self.assertEqual(param.shape, checkpoint[name].shape)
+                            param.weight_loader(param, checkpoint[name])
+                        method.process_weights_after_loading(layer)
+                        out = method.apply(layer, x)
+                        torch.testing.assert_close(
+                            out, torch.full_like(out, value * self.K)
+                        )
 
     def test_block_quant_weight_only_and_w8a8(self):
         config = Fp8Config(

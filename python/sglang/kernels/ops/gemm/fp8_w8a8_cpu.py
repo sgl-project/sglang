@@ -7,7 +7,12 @@ def fp8_w8a8_supported_cpu() -> bool:
     """Whether this build and CPU can run the native AMX-FP8 W8A8 GEMM."""
     import sgl_kernel  # noqa: F401
 
-    return torch.ops.sgl_kernel.fp8_w8a8_supported_cpu()
+    try:
+        supported = torch.ops.sgl_kernel.fp8_w8a8_supported_cpu
+    except AttributeError:
+        # Older CPU wheels provide W8A16 but not the W8A8 probe.
+        return False
+    return supported()
 
 
 def fp8_scaled_mm_with_quant_cpu(

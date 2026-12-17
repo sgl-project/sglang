@@ -1051,8 +1051,6 @@ def register_fake_ops(tp_size: int):
         # CPU conv3d is a patch-embedding GEMM whose D/H/W output is one.
         return x.new_empty((x.shape[0], c_out))
 
-    _CPU_COMPILE_FAKE_OPS_REGISTERED = True
-
     @register_cpu_compile_fake("float8_linear_cpu")
     def _(
         input,
@@ -1086,7 +1084,6 @@ def register_fake_ops(tp_size: int):
             N = weight.size(0)
         return input.new_empty(*in_shape[:-1], N, dtype=output_dtype)
 
-    @register_cpu_compile_fake("_quantize_fp8e4m3_vec")
     @register_cpu_compile_fake("quantize_fp8e4m3")
     def _(
         input,

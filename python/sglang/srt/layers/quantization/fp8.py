@@ -16,7 +16,6 @@ from torch.nn.parameter import Parameter
 # Import the implementations directly: the registry wrappers resolve lazily,
 # which torch.compile cannot trace.
 from sglang.kernels.ops.gemm.fp8_w8a8_cpu import fp8_scaled_mm_with_quant_cpu
-from sglang.kernels.ops.quantization.fp8_w8a8_cpu import float8_linear_prepack_cpu
 from sglang.kernels.ops.gemm.fused_a_gemm import (
     fp8_small_m_eligible,
     fp8_small_m_linear,
@@ -27,6 +26,7 @@ from sglang.kernels.ops.quantization.fp8_kernel import (
     per_token_group_quant_fp8,
     scaled_fp8_quant,
 )
+from sglang.kernels.ops.quantization.fp8_w8a8_cpu import float8_linear_prepack_cpu
 from sglang.srt.configs.load_config import LoadFormat
 from sglang.srt.distributed.device_communicators.pynccl_allocator import (
     use_symmetric_memory,
@@ -583,7 +583,9 @@ def requantize_with_max_scale_cpu(
         start = 0
         for idx, logical_width in enumerate(logical_widths):
             end = start + logical_width
-            weight_dq = weight[start:end, :].to(torch.float32) * weight_scale[idx].float()
+            weight_dq = (
+                weight[start:end, :].to(torch.float32) * weight_scale[idx].float()
+            )
             # weight[start:end, :], _ = ops.scaled_fp8_quant(
             #     weight_dq, max_w_scale)
             weight[start:end, :] = torch.clamp(
@@ -986,10 +988,8 @@ class Fp8LinearMethod(LinearMethodBase):
                 qweight, weight_scale_inv = float8_linear_prepack_cpu(
                     layer.weight, weight_scale_inv
                 )
-                layer.weight = torch.nn.Parameter(qweight, requires_grad=False)
-                layer.weight_scale_inv = torch.nn.Parameter(
-                    weight_scale_inv, requires_grad=False
-                )
+                layer.weight.data = qweight
+                layer.weight_scale_inv.data = weight_scale_inv
             else:
                 _amx_process_weight_after_loading(layer, ["weight"])
                 layer.weight_scale_inv = torch.nn.Parameter(
@@ -1419,6 +1419,26 @@ class Fp8LinearMethod(LinearMethodBase):
         self._process_mxfp8_linear_weight_scale(layer)
         layer.input_scale = None
 
+    def restore_weights_before_loading(self, layer: Module) -> None:
+        if not _is_cpu or layer.weight.ndim != 4:
+            return
+
+        # Reuse packed storage for the incoming checkpoint, keeping shard loaders.
+        nc, kc, block_k, block_n = layer.weight.shape
+        n, k = nc * block_n, kc * block_k
+        layer.weight.data = layer.weight.data.view(n, k)
+        unset = torch.finfo(torch.float32).min
+        if self.block_quant:
+            group_n, group_k = self.weight_block_size
+            shape = ((n + group_n - 1) // group_n, k // group_k)
+            layer.weight_scale_inv.data = layer.weight_scale_inv.new_full(shape, unset)
+            layer.use_f8f8 = False
+        else:
+            shape = (len(layer.logical_widths),)
+            layer.weight_scale.data = layer.weight_scale.new_full(shape, unset)
+            layer.input_scale.data = layer.input_scale.new_full(shape, unset)
+            layer.cpu_static_w8a8 = False
+
     def _use_cpu_static_w8a8(self, layer: Module) -> bool:
         return (
             _is_cpu
@@ -1444,43 +1464,18 @@ class Fp8LinearMethod(LinearMethodBase):
             assert _is_cpu_amx_available, (
                 "Fp8LinearMethod on CPU requires that CPU has AMX support"
             )
-            layer.weight_scale = torch.nn.Parameter(
-                layer.weight_scale.data, requires_grad=False
-            )
-            layer.input_scale = torch.nn.Parameter(
-                layer.input_scale.data, requires_grad=False
-            )
             # Dequant -> Quant with max scale so we can run per tensor.
-            weight = layer.weight
-            weight_scale = layer.weight_scale
             weight_scale, weight = requantize_with_max_scale_cpu(
-                weight=weight,
-                weight_scale=weight_scale,
+                weight=layer.weight.data,
+                weight_scale=layer.weight_scale.data,
                 logical_widths=layer.logical_widths,
             )
-
-            # Update layer with new values.
-            layer.weight = torch.nn.Parameter(weight.detach(), requires_grad=False)
-            layer.weight_scale = Parameter(weight_scale, requires_grad=False)
-            layer.input_scale = Parameter(layer.input_scale.max(), requires_grad=False)
-            if layer.weight_scale.numel() == 1:
-                weight_scale_inv = layer.weight_scale.repeat(layer.weight.size(0))
-            elif layer.weight_scale.size(0) != layer.weight.size(0):
-                weight_scale_inv = torch.repeat_interleave(
-                    layer.weight_scale,
-                    layer.weight.size(0) // layer.weight_scale.size(0),
-                    0,
-                )
-                weight_scale_inv = weight_scale_inv.unsqueeze(1).contiguous()
-            else:
-                weight_scale_inv = layer.weight_scale
-            q_weight, weight_scale_inv = float8_linear_prepack_cpu(
-                layer.weight, weight_scale_inv
+            q_weight, packed_scale = float8_linear_prepack_cpu(
+                weight, weight_scale.repeat(weight.size(0))
             )
-            layer.weight = torch.nn.Parameter(q_weight, requires_grad=False)
-            layer.weight_scale = torch.nn.Parameter(
-                weight_scale_inv, requires_grad=False
-            )
+            layer.weight.data = q_weight
+            layer.weight_scale.data = packed_scale
+            layer.input_scale.data = layer.input_scale.max()
             return
         else:
             layer.weight = Parameter(layer.weight.data, requires_grad=False)
