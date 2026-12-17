@@ -28,7 +28,8 @@ const pgMakeStyles = extractFn(
   "  const makeStyles = (isDark) => ({",
   "\n  // ==========================================================================\n  // 9.",
   "makeStyles",
-)();
+  ["verifyStatusOf"],
+)((v) => (v === true ? "verified" : v || "unverified"));
 
 const depCurlHelpers = extractFn(
   deploymentSource,
@@ -151,6 +152,7 @@ test("Deployment and Playground makeStyles enforce neutral dark palette, aligned
     assert.equal(pg.baseStripLabel.minHeight, "24px");
     assert.equal(pg.baseStripSummary.display, "inline-flex");
     assert.equal(pg.baseStripSummary.alignItems, "center");
+    assert.equal(pg.baseStripSummary.padding, "4px 8px 2px");
     assert.equal(pg.baseStripTokens.display, "inline-flex");
     assert.equal(pg.primaryBtn.background, s.primaryBtn.background);
 
@@ -301,7 +303,7 @@ test("Deployment and Playground parse cURL endpoints and port sources accurately
   assert.match(selBlock, /s\.fixedChoiceDot/);
   assert.doesNotMatch(selBlock, /fixedChoicePill[^>]*role="radio"/);
 
-  const footerStart = deploymentSource.indexOf("{recipeId && rating && (");
+  const footerStart = deploymentSource.indexOf("{recipeId && ratingAvailable && (");
   const footerEnd = deploymentSource.indexOf("</div>\n            )}", footerStart);
   assert.ok(footerStart >= 0 && footerEnd > footerStart, "Could not locate rating footer JSX");
   const footerBlock = deploymentSource.slice(footerStart, footerEnd);
@@ -310,6 +312,21 @@ test("Deployment and Playground parse cURL endpoints and port sources accurately
   assert.match(footerBlock, /renderUiIcon\("up"\)/);
   assert.match(footerBlock, /renderUiIcon\("down"\)/);
   assert.doesNotMatch(footerBlock, /👍|👎/);
+  assert.match(deploymentSource, /const \[ratings, setRatings\] = useState\(\{/);
+  assert.match(deploymentSource, /const ratingRevRef = useRef\(\{\}\);/);
+  assert.match(deploymentSource, /window\.addEventListener\("sglang-deploy-request-selection"/);
+  assert.match(deploymentSource, /className="sg-bench-table"/);
+  assert.match(deploymentSource, /fixedChoicePill:\s*\{[\s\S]*?padding:\s*"5px 10px"/);
+  assert.match(deploymentSource, /"in-progress":\s*"Verifying"/);
+  assert.match(deploymentSource, /trigger\.focus\(\{\s*preventScroll:\s*true\s*\}\)/);
+  assert.match(playgroundSource, /trigger\.focus\(\{\s*preventScroll:\s*true\s*\}\)/);
+  assert.match(playgroundSource, /className="sg-pg-cmd-footer"/);
+  assert.match(playgroundSource, /sglang-deploy-request-selection/);
+  assert.match(playgroundSource, /const verifiedSibling = matchedStatus === "verified"/);
+  assert.doesNotMatch(playgroundSource, /window\.location\.hash\s*=/);
+  assert.match(cssSource, /\.sgc-dir-status-bar\s*\{[^}]*min-height:\s*28px;/);
+  assert.match(cssSource, /\.sg-legacy-plate label\s*\{[^}]*transition:\s*none !important;/);
+  assert.doesNotMatch(cssSource, /\.sgd-builder-choice\[data-soft="true"\]\[data-selected="true"\]::after/);
 
   for (const src of [deploymentSource, playgroundSource]) {
     assert.match(src, /curlFooterInfo\.kind === "host-fixed"/);
@@ -326,7 +343,7 @@ test("Deployment and Playground parse cURL endpoints and port sources accurately
   assert.equal((playgroundSource.match(/htmlFor=\{\x60sg-pg-env-/g) || []).length, 2);
   assert.match(deploymentSource, /initialTarget\.focus\(\)/);
   assert.match(deploymentSource, /\.sg-modal-close-btn/);
-  assert.match(deploymentSource, /className="sg-sel-choices" data-stacked=\{stackRow && !isSingle \? "true" : undefined\}/);
+  assert.match(deploymentSource, /className="sg-sel-choices"[\s\S]{0,160}role=\{isSingle \? undefined : "radiogroup"\}[\s\S]{0,160}data-stacked=\{stackRow && !isSingle \? "true" : undefined\}/);
   assert.match(deploymentSource, /className="sg-bench-head"/);
   assert.match(deploymentSource, /className="sg-modal-backdrop"/);
   assert.match(deploymentSource, /className="sg-modal-body"/);
@@ -500,7 +517,7 @@ test("custom.css enforces tonal hover, single-ring search, full-width popover co
   assert.match(cssSource, /@media \(max-width: 640px\) and \(pointer: coarse\)\s*\{\s*\.sgc-dir-mobile-select\s*\{\s*min-height:\s*44px;\s*\}\s*\}/);
   assert.match(cssSource, /\.sgc-dir-options\s*\{[^}]*top:\s*calc\(100% \+ 4px\);[^}]*width:\s*100%;/);
   assert.match(cssSource, /\.sgd-builder-recipe\s*\{[^}]*align-items:\s*flex-start;/);
-  assert.match(cssSource, /\.sgd-builder-select-menu\s*\{[^}]*top:\s*calc\(100% \+ 4px\);[^}]*width:\s*100%;/);
+  assert.match(cssSource, /\.sgd-builder-select-menu\s*\{[^}]*top:\s*calc\(100% \+ 4px\);[^}]*min-width:\s*100%;[^}]*width:\s*max-content;/);
   assert.match(cssSource, /\.sgd-builder-messages\s*\{[^}]*display:\s*flex;[^}]*align-items:\s*flex-start;/);
   assert.match(cssSource, /\.sg-command-visualizer:not\(\.sgd-command-builder\) :not\(pre\) > code\s*\{[^}]*padding:\s*1px 4px;/);
   assert.match(cssSource, /\.sg-command-visualizer:not\(\.sgd-command-builder\) input\[type="checkbox"\]\s*\{[^}]*margin-top:\s*0 !important;/);
@@ -531,8 +548,30 @@ test("custom.css enforces tonal hover, single-ring search, full-width popover co
   assert.match(cssSource, /\.sgc-recipe-tags > a:hover\s*\{[^}]*border-color:\s*rgba\(55,\s*48,\s*163,\s*0\.30\);[^}]*text-decoration:\s*none;/);
   assert.doesNotMatch(cssSource, /\.sgc-recipe-tags > a[^{]*\{[^}]*text-decoration:\s*underline/);
   assert.match(darkDirCss, /:is\(html\.dark, \[data-theme="dark"\]\) \.sgc-recipe-tags > a:hover\s*\{[^}]*border-color:\s*rgba\(165,\s*180,\s*252,\s*0\.50\);[^}]*text-decoration:\s*none;/);
-  assert.match(cssSource, /\.sg-command-visualizer \.sg-command-select-menu\s*\{[^}]*top:\s*calc\(100% \+ 4px\);[^}]*width:\s*100%;/);
-  assert.match(cssSource, /@media \(min-width: 641px\)\s*\{\s*\.sg-command-visualizer \.sg-command-select-value\s*\{\s*text-overflow:\s*clip;\s*\}\s*\}/);
+  assert.match(cssSource, /\.sg-command-visualizer \.sg-command-select-sizer\s*\{[^}]*font-weight:\s*600;[^}]*padding-right:\s*6px;/);
+  assert.match(cssSource, /\.sg-command-visualizer \.sg-command-select-menu\s*\{[^}]*top:\s*calc\(100% \+ 4px\);[^}]*min-width:\s*100%;[^}]*width:\s*max-content;/);
+  assert.match(cssSource, /\.sg-command-visualizer \.sg-command-select-menu\[data-align="end"\]\s*\{[^}]*left:\s*auto;[^}]*right:\s*0;/);
+  assert.match(cssSource, /@media \(min-width: 641px\)\s*\{[\s\S]*\.sg-command-visualizer \.sg-pg-row\s*\{[^}]*grid-template-columns:\s*130px minmax\(0, 1fr\);[^}]*align-items:\s*center;/);
+  assert.match(cssSource, /\.sg-command-visualizer \.sg-pg-axes > \* \+ \*\s*\{[^}]*border-top:\s*1px solid rgba\(0, 0, 0, 0\.06\);/);
+  assert.doesNotMatch(cssSource, /\.sg-command-visualizer \.sg-pg-controls \.sg-pg-base,\s*\.sg-command-visualizer \.sg-pg-controls \.sg-pg-axis\s*\{\s*border:\s*0 !important;/);
+  assert.match(cssSource, /\.sg-command-visualizer \.sg-pg-field \.sg-command-select\s*\{[^}]*min-height:\s*40px;/);
+  assert.match(cssSource, /:is\(html\.dark, \[data-theme="dark"\]\) \.sg-command-visualizer \.sg-command-select\[aria-expanded="true"\],\s*:is\(html\.dark, \[data-theme="dark"\]\) \.sg-command-visualizer \.sg-command-select:focus-visible\s*\{[^}]*border-color:\s*#E06D53 !important;/);
+  assert.match(cssSource, /html\.dark \.sg-command-visualizer \.sg-command-select-menu,\s*\[data-theme="dark"\] \.sg-command-visualizer \.sg-command-select-menu\s*\{[^}]*background-color:\s*#2c2c2f;/);
+  assert.match(cssSource, /#page-context-menu > button:hover\s*\{[^}]*background-color:\s*#f3f3f3 !important;/);
+  assert.match(cssSource, /#page-context-menu > #page-context-menu-button\.text-gray-600,\s*#page-context-menu > #page-context-menu-button\.text-gray-600:hover\s*\{[^}]*background-color:\s*#ecfdf5 !important;[^}]*color:\s*#047857 !important;/);
+  assert.match(cssSource, /@keyframes sg-feedback-confetti-dots\s*\{[\s\S]*@keyframes sg-feedback-confetti-ribbons\s*\{/);
+  assert.doesNotMatch(cssSource, /@keyframes sg-feedback-yes-pop/);
+  assert.match(cssSource, /#feedback-thumbs-up\.border-gray-500 > svg\s*\{[^}]*fill:\s*currentColor;[^}]*animation:\s*sg-feedback-thumb-pop 300ms/);
+  assert.match(cssSource, /@media \(prefers-reduced-motion: reduce\)\s*\{[\s\S]*#feedback-thumbs-up\.border-gray-500::before,\s*#feedback-thumbs-up\.border-gray-500::after\s*\{[^}]*display:\s*none !important;/);
+  assert.match(cssSource, /\.sg-command-visualizer \.sg-command-input:focus,\s*\.sg-command-visualizer \.sg-command-input:focus-visible\s*\{[^}]*border-color:\s*#C54E36 !important;/);
+  assert.match(cssSource, /:is\(html\.dark, \[data-theme="dark"\]\) \.sg-command-visualizer \.sg-command-input:focus,\s*:is\(html\.dark, \[data-theme="dark"\]\) \.sg-command-visualizer \.sg-command-input:focus-visible\s*\{[^}]*border-color:\s*#E06D53 !important;/);
+  assert.match(cssSource, /\.sg-command-visualizer \.sg-modal-body \.sg-command-input\s*\{[^}]*padding:\s*10px 12px 6px !important;/);
+  assert.match(cssSource, /\.sg-command-visualizer \.sg-bench-table\s*\{[^}]*font-variant-numeric:\s*tabular-nums;/);
+  assert.match(cssSource, /:is\(html\.dark, \[data-theme="dark"\]\) :where\(\.sg-command-visualizer, \.sgc-dir\) :not\(pre\) > code\s*\{[^}]*color:\s*#ededed;/);
+  assert.match(cssSource, /\.sg-legacy-plate label:has\(> input\[type="checkbox"\]:checked\)::before/);
+  assert.match(deploymentSource, /formInput:\s*\{\s*padding:\s*"9px 10px 5px",/);
+  assert.match(playgroundSource, /formInput:\s*\{\s*padding:\s*"9px 10px 5px",/);
+  assert.doesNotMatch(cssSource, /\.sg-command-visualizer-choice\[aria-disabled="false"\]:active|\.sgd-command-builder button:not\(:disabled\):not\(\[data-blocked="true"\]\):active/);
   assert.doesNotMatch(deploymentSource, /<select\b/);
   assert.doesNotMatch(playgroundSource, /<select\b/);
   assert.doesNotMatch(directorySource, /<select\b/);
@@ -567,6 +606,45 @@ test("custom.css enforces tonal hover, single-ring search, full-width popover co
   const specbundleSource = readFileSync(new URL("src/snippets/specbundle/specbundle-deployment.jsx", root), "utf8");
   assert.doesNotMatch(specbundleSource, /#1f2937|#111827|#374151|#4b5563|#9ca3af/i);
   assert.match(specbundleSource, /sg-command-visualizer sg-specbundle/);
+  assert.match(specbundleSource, /htmlFor=\{inputId\}/);
+  assert.match(specbundleSource, /Model &amp; Connection/);
+  assert.match(specbundleSource, /Server Options/);
+
+  const dsR1Source = readFileSync(new URL("src/snippets/autoregressive/deepseek-r1-basic-deployment.jsx", root), "utf8");
+  const dsR1Gen = extractFn(
+    dsR1Source,
+    "  const generateCommand = (values) => {",
+    "\n  const getUpdatedValues =",
+    "generateCommand",
+    ["generateAscendA3Command"],
+  )(() => "");
+  for (const combo of [
+    { hardware: "b200", quantization: "fp8", strategy: ["tp"], thinking: "enabled", toolcall: "enabled" },
+    { hardware: "b300", quantization: "fp4", strategy: ["tp", "mtp"], thinking: "disabled", toolcall: "disabled" },
+    { hardware: "mi355x", quantization: "fp8", strategy: ["tp", "ep"], thinking: "enabled", toolcall: "disabled" },
+    { hardware: "h200", quantization: "fp8", strategy: ["tp", "dp"], thinking: "enabled", toolcall: "enabled" },
+  ]) {
+    const out = dsR1Gen(combo);
+    for (const line of out.split("\n")) {
+      if (line.trimStart().startsWith("#")) continue;
+      assert.doesNotMatch(line, /#.*\\$/, `Broken Bash continuation comment in ${JSON.stringify(combo)}: ${line}`);
+      assert.doesNotMatch(line, /# Optional:/, `Inline comment inside command body in ${JSON.stringify(combo)}: ${line}`);
+    }
+  }
+
+  const qwenCalcSource = readFileSync(new URL("src/snippets/_qwen38_mamba_ratio_calculator.jsx", root), "utf8");
+  const parsePosInt = extractFn(
+    qwenCalcSource,
+    "  const parsePositiveInt = (raw) => {",
+    "\n  const L =",
+    "parsePositiveInt",
+  )();
+  assert.equal(parsePosInt("5120"), 5120);
+  assert.equal(parsePosInt(" 64 "), 64);
+  assert.ok(Number.isNaN(parsePosInt("5120abc")));
+  assert.ok(Number.isNaN(parsePosInt("12.5")));
+  assert.ok(Number.isNaN(parsePosInt("0")));
+  assert.ok(Number.isNaN(parsePosInt("-10")));
 
   for (const calcFile of [
     "src/snippets/_kimi_k3_mamba_ratio_calculator.jsx",
@@ -584,4 +662,307 @@ test("custom.css enforces tonal hover, single-ring search, full-width popover co
   assert.match(darkDirCss, /body:has\(#chat-assistant-sheet\[aria-hidden="false"\]\) #content-side-layout\s*\{[^}]*display:\s*none;/);
   assert.match(darkDirCss, /body:has\(#chat-assistant-sheet\[aria-hidden="false"\]\) #content-area\s*\{[^}]*width:\s*100%;/);
   assert.match(darkDirCss, /:has\(> #chat-assistant-sheet\[aria-hidden="false"\]\)\s*\{[^}]*clamp\(27\.5rem,\s*100vw - 62\.5rem,\s*36rem\)/);
+});
+
+test("Round 2 rating stability, Playground Inherited base layout, AgentX badges, and icon parity invariants hold", () => {
+  // Rating bar: zero dash fallback, zero disabled flicker during GET, fixed count slot, prefetch & POST-only rev guard
+  const ratingBlock = deploymentSource.slice(deploymentSource.indexOf("const RATINGS_ENDPOINT"), deploymentSource.indexOf("const renderUiIcon"));
+  assert.match(ratingBlock, /ratingInflightRef = useRef\(new Map\(\)\)/);
+  assert.match(ratingBlock, /ratingPostInFlightRef = useRef\(\{\}\)/);
+  const ratingJsx = deploymentSource.slice(deploymentSource.indexOf("sg-recipe-rating-bar"), deploymentSource.indexOf("sg-recipe-rating-bar") + 2200);
+  assert.doesNotMatch(ratingJsx, /\\u2013/);
+  assert.doesNotMatch(ratingJsx, /opacity:\s*rating \? 1 : 0\.45/);
+  assert.doesNotMatch(ratingJsx, /disabled=\{ratingBusy \|\| !rating\}/);
+  assert.match(ratingJsx, /disabled=\{ratingBusy\}/);
+  assert.match(ratingJsx, /minWidth:\s*"15px"/);
+  assert.match(deploymentSource, /if \(name === "down"\)[\s\S]{0,160}translateY\(0\.5px\)/);
+
+  // Reproduce icon uses Wonder-adapted play path (no lightning polygon)
+  const benchIconBlock = deploymentSource.slice(deploymentSource.indexOf('if (name === "bench")'), deploymentSource.indexOf('if (name === "close")'));
+  assert.doesNotMatch(benchIconBlock, /<polygon/);
+  assert.match(benchIconBlock, /M6\.5 6\.2Q6\.5 4 8\.4 5\.1/);
+
+  // Playground Copy Failed layer uses 13px warning (not 16px), Submit uses upload, GitHub CTA uses external
+  assert.match(playgroundSource, /renderUiIcon\("warning",\s*13\)/);
+  assert.match(playgroundSource, /renderUiIcon\("upload"\)/);
+  assert.match(playgroundSource, /Open submission on GitHub<\/span>\s*\{renderUiIcon\("external",\s*13\)\}/);
+  assert.match(playgroundSource, /<span>Switch base<\/span>\s*\{renderUiIcon\("arrow-right",\s*13\)\}/);
+
+  // Diffusion Builder unified icons
+  assert.match(deploymentSource, /sgd-builder-copy-fail/);
+  assert.match(deploymentSource, /renderUiIcon\("env",\s*12\)\}\s*<span>Variables<\/span>/);
+  assert.match(deploymentSource, /renderUiIcon\(expanded \? "chevrons-down-up" : "chevrons-up-down",\s*12\)/);
+
+  // AgentX step badges centered at translateY(1px) and stroke parity
+  const agentxSrc = readFileSync(new URL("src/snippets/_agentx.jsx", root), "utf8");
+  assert.match(agentxSrc, /transform:\s*"translateY\(1px\)"\s*\}\}>\{i \+ 1\}/);
+  assert.match(agentxSrc, /strokeWidth:\s*kind === "check" \? 2\.1 : 1\.85/);
+
+  // Community Notes uses monochrome SVGs instead of colored emojis or raw Unicode toggle glyphs
+  const commSrc = readFileSync(new URL("src/snippets/_community.jsx", root), "utf8");
+  assert.doesNotMatch(commSrc, /👍|👎|▾|▸/);
+  assert.match(commSrc, /renderIcon\("github",\s*13\)/);
+
+  // Playground Inherited base adaptive single-line / col-2 wrap with content-sized compact actions on desktop and mobile
+  assert.match(cssSource, /@media \(min-width: 641px\)\s*\{[\s\S]*\.sg-command-visualizer \.sg-pg-base\s*\{[^}]*grid-template-columns:\s*130px minmax\(0, 1fr\);/);
+  assert.match(cssSource, /@media \(min-width: 641px\)\s*\{[\s\S]*\.sg-command-visualizer \.sg-pg-base-body\s*\{[^}]*grid-column:\s*2;[^}]*flex-wrap:\s*wrap;[^}]*justify-content:\s*space-between;/);
+  assert.match(cssSource, /@media \(min-width: 641px\)\s*\{[\s\S]*\.sg-command-visualizer \.sg-pg-base-info\s*\{[^}]*flex:\s*0 0 auto !important;/);
+  assert.match(cssSource, /@media \(min-width: 641px\)\s*\{[\s\S]*\.sg-command-visualizer \.sg-pg-base-actions\s*\{[^}]*display:\s*inline-flex !important;[^}]*width:\s*auto;/);
+  assert.match(cssSource, /@media \(max-width: 640px\)\s*\{[\s\S]*\.sg-command-visualizer \.sg-pg-base-actions\s*\{[^}]*display:\s*inline-flex !important;[^}]*width:\s*auto;/);
+  assert.match(cssSource, /@media \(max-width: 640px\)\s*\{[\s\S]*\.sg-command-visualizer \.sg-pg-base-actions \.sg-command-action-btn\s*\{[^}]*width:\s*auto;[^}]*min-height:\s*30px;/);
+  assert.match(cssSource, /\.sg-agentx \.sg-agentx-win-actions \.sg-command-action-btn\s*\{[^}]*min-height:\s*32px !important;/);
+
+  // Smooth slider thumb/fill glide with zero-shift value sizer and smooth toggle/tab transitions across Cookbook
+  assert.match(playgroundSource, /className="sg-pg-slider-wrap"[\s\S]{0,1200}className="sg-pg-slider-thumb"[\s\S]{0,1200}className="sg-pg-slider-val-sizer"/);
+  assert.match(cssSource, /\.sg-command-visualizer \.sg-pg-slider-fill\s*\{[^}]*transition:\s*width 200ms cubic-bezier\(0\.22, 1, 0\.36, 1\);/);
+  assert.match(cssSource, /\.sg-command-visualizer \.sg-pg-slider-thumb\s*\{[^}]*left 200ms cubic-bezier\(0\.22, 1, 0\.36, 1\)/);
+  assert.match(cssSource, /\.sg-command-visualizer \.sg-pg-slider-val\s*\{[^}]*display:\s*inline-grid !important;/);
+  assert.match(cssSource, /\.sg-command-visualizer \.sg-pg-slider-track\s*\{[^}]*width:\s*calc\(100% - 10px\);[^}]*margin:\s*0 5px;[^}]*height:\s*6px;/);
+  assert.match(cssSource, /\.sg-command-visualizer \.sg-pg-slider-tick\s*\{[^}]*top:\s*2px;[^}]*width:\s*2px;[^}]*height:\s*2px;/);
+  assert.match(cssSource, /\.sg-command-visualizer \.sg-pg-slider-val-live\s*\{[^}]*transform:\s*translateY\(0\.5px\);/);
+  assert.match(cssSource, /\.sgd-builder-scope-tabs::before\s*\{[^}]*transition:\s*transform 200ms cubic-bezier\(0\.22, 1, 0\.36, 1\);/);
+  assert.match(cssSource, /\.sg-command-visualizer-choice,[\s\S]{0,500}background-color 160ms cubic-bezier\(0\.22, 1, 0\.36, 1\)/);
+
+  // Auto-detect parenthetical wrapping prevents mid-flag line breaks like "(--skip-" / "launch-server)"
+  assert.match(deploymentSource, /const renderAutoParenthetical =/);
+  assert.match(playgroundSource, /const renderAutoParenthetical =/);
+  const specParentheticalSrc = readFileSync(new URL("src/snippets/specbundle/specbundle-deployment.jsx", root), "utf8");
+  assert.match(specParentheticalSrc, /const renderAutoParenthetical =/);
+  assert.match(specParentheticalSrc, /renderAutoParenthetical\(item\.subtitle\)/);
+
+  // Round 3 micro-polishes: red selected No feedback, tightened prose inline code, Diffusion badge/stepper centering, SpecBundle checkbox alignment, Benchmark version tag alignment
+  assert.match(cssSource, /#feedback-thumbs-down\.border-gray-500,[\s\S]{0,180}background-color:\s*#fef2f2 !important;[\s\S]{0,120}color:\s*#b91c1c !important;/);
+  assert.match(cssSource, /:is\(html\.dark, \[data-theme="dark"\]\) #feedback-thumbs-down\.border-gray-500,[\s\S]{0,180}background-color:\s*#2d1616 !important;[\s\S]{0,120}color:\s*#fca5a5 !important;/);
+  assert.match(cssSource, /\.prose :not\(pre\) > code:not\(\[class\*="language-"\]\)\s*\{[^}]*padding:\s*1\.5px 4px;[^}]*border-radius:\s*5px;/);
+  assert.match(cssSource, /\.sgd-builder-output-index > span\s*\{[^}]*transform:\s*translateY\(1px\);/);
+  assert.match(cssSource, /\.sgd-builder-stepper input\s*\{[^}]*padding:\s*0;/);
+  assert.match(cssSource, /\.sg-command-visualizer \.sg-bench-ver code\s*\{[^}]*display:\s*inline-flex;[^}]*align-items:\s*center;/);
+  const specSrc = readFileSync(new URL("src/snippets/specbundle/specbundle-deployment.jsx", root), "utf8");
+  assert.match(specSrc, /paddingTop:\s*'6\.5px'/);
+  assert.match(specSrc, /transform:\s*'translateY\(1px\)'[\s\S]{0,60}Enable \{item\.label\}/);
+});
+
+test("Deployment rating GET/POST race recovers real counts on failed vote and preserves saved votes over stale GETs", async () => {
+  const createRatingActions = extractFn(
+    deploymentSource,
+    "  const createRatingActions =",
+    "\n  const ratingActions =",
+    "createRatingActions",
+    ["AbortController"],
+  )(AbortController);
+
+  const deferred = () => {
+    let resolve;
+    let reject;
+    const promise = new Promise((res, rej) => {
+      resolve = res;
+      reject = rej;
+    });
+    return { promise, resolve, reject };
+  };
+
+  const jsonRes = (ok, payload) => ({
+    ok,
+    json: async () => payload,
+  });
+
+  const makeHarness = () => {
+    const requests = [];
+    const fetchImpl = (url, init = {}) => {
+      const d = deferred();
+      requests.push({ url, method: init.method || "GET", body: init.body ? JSON.parse(init.body) : null, ...d });
+      return d.promise;
+    };
+    let state = { cache: {}, available: true, hasSucceeded: false, busyById: {}, errorById: {} };
+    const setRatings = (updater) => {
+      state = typeof updater === "function" ? updater(state) : updater;
+    };
+    const refs = {
+      rev: { current: {} },
+      inflight: { current: new Map() },
+      postInFlight: { current: {} },
+      pendingGet: { current: {} },
+    };
+    const actions = createRatingActions({
+      endpoint: "https://ratings.example/",
+      fetchImpl,
+      refs,
+      setRatings,
+    });
+    return { actions, requests, refs, getState: () => state };
+  };
+
+  // 1. Start GET -> vote before GET resolves -> fail POST -> resolve GET -> real counts and prior vote restored.
+  {
+    const { actions, requests, getState } = makeHarness();
+    const id = "/cookbook/test|h200-fp8";
+    const getP = actions.fetchRecipeRating(id, true);
+    const postP = actions.castVote(id, "up", getState().cache[id] || null, !!getState().busyById[id], "fp1");
+    assert.equal(requests.length, 2);
+    assert.equal(requests[0].method, "GET");
+    assert.equal(requests[1].method, "POST");
+
+    requests[1].resolve(jsonRes(false, null));
+    await postP;
+    assert.equal(getState().busyById[id], false);
+    assert.equal(getState().errorById[id], "Could not save vote.");
+    assert.equal(getState().cache[id], undefined);
+    // Original GET is still in flight, so no duplicate refetch should start yet.
+    assert.equal(requests.length, 2);
+
+    requests[0].resolve(jsonRes(true, { up: 7, down: 1, mine: "up" }));
+    await getP;
+    assert.deepEqual(getState().cache[id], { up: 7, down: 1, mine: "up" });
+  }
+
+  // 2. Start GET -> vote before GET resolves -> GET resolves during POST -> POST rejects -> preserved GET restores counts.
+  {
+    const { actions, requests, getState } = makeHarness();
+    const id = "/cookbook/test|b200-fp4";
+    const getP = actions.fetchRecipeRating(id, true);
+    const postP = actions.castVote(id, "up", null, false, "fp2");
+
+    requests[0].resolve(jsonRes(true, { up: 7, down: 1, mine: "down" }));
+    await getP;
+    assert.equal(getState().cache[id], undefined);
+
+    requests[1].reject(new Error("network down"));
+    await postP;
+    assert.deepEqual(getState().cache[id], { up: 7, down: 1, mine: "down" });
+    assert.equal(getState().errorById[id], "Could not save vote.");
+    assert.equal(getState().busyById[id], false);
+  }
+
+  // 3. Failed POST with no cached value and no pending GET triggers a recovery GET once POST guards clear.
+  {
+    const { actions, requests, getState } = makeHarness();
+    const id = "/cookbook/test|gb300-fp4";
+    const postP = actions.castVote(id, "up", null, false, "fp3");
+    assert.equal(requests.length, 1);
+    requests[0].resolve(jsonRes(false, null));
+    await postP;
+    assert.equal(requests.length, 2);
+    assert.equal(requests[1].method, "GET");
+
+    requests[1].resolve(jsonRes(true, { up: 4, down: 2, mine: "none" }));
+    await new Promise((r) => setTimeout(r, 0));
+    assert.deepEqual(getState().cache[id], { up: 4, down: 2, mine: "none" });
+  }
+
+  // 4. Successful POST followed by a stale GET keeps the saved POST vote visible.
+  {
+    const { actions, requests, getState } = makeHarness();
+    const id = "/cookbook/test|h100-bf16";
+    const getP = actions.fetchRecipeRating(id, true);
+    const postP = actions.castVote(id, "up", null, false, "fp4");
+
+    requests[1].resolve(jsonRes(true, { up: 8, down: 1, mine: "up" }));
+    await postP;
+    assert.deepEqual(getState().cache[id], { up: 8, down: 1, mine: "up" });
+
+    requests[0].resolve(jsonRes(true, { up: 7, down: 1, mine: "none" }));
+    await getP;
+    assert.deepEqual(getState().cache[id], { up: 8, down: 1, mine: "up" });
+  }
+
+  // 5. Stale GET resolves while POST is in flight, then POST succeeds -> saved POST vote wins and pending GET clears.
+  {
+    const { actions, requests, refs, getState } = makeHarness();
+    const id = "/cookbook/test|h200-bf16";
+    const getP = actions.fetchRecipeRating(id, true);
+    const postP = actions.castVote(id, "up", null, false, "fp5");
+
+    requests[0].resolve(jsonRes(true, { up: 7, down: 1, mine: "none" }));
+    await getP;
+    requests[1].resolve(jsonRes(true, { up: 9, down: 1, mine: "up" }));
+    await postP;
+    assert.deepEqual(getState().cache[id], { up: 9, down: 1, mine: "up" });
+    assert.equal(refs.pendingGet.current[id], undefined);
+  }
+});
+
+test("Playground writeClipboard fallback mounts textarea inside active modal dialog and cleans up in finally", async () => {
+  const makeFakeContainer = (name, props = {}) => {
+    const children = [];
+    const container = {
+      name,
+      children,
+      ...props,
+      appendChild(el) {
+        children.push(el);
+        el.parentNode = container;
+        return el;
+      },
+      removeChild(el) {
+        const idx = children.indexOf(el);
+        if (idx >= 0) children.splice(idx, 1);
+        el.parentNode = null;
+        return el;
+      },
+    };
+    return container;
+  };
+
+  const runCopy = async ({ dialogOpen, execImpl }) => {
+    const body = makeFakeContainer("body");
+    const dialog = makeFakeContainer("dialog", { open: dialogOpen, isConnected: dialogOpen });
+    const mountedTargets = [];
+    let selected = false;
+    const prevFocus = { isConnected: true, focused: false, focus() { this.focused = true; } };
+    const fakeDoc = {
+      body,
+      activeElement: prevFocus,
+      querySelector: (sel) => (sel === "dialog[open]" && dialogOpen ? dialog : null),
+      createElement: (tag) => ({
+        tag,
+        value: "",
+        style: {},
+        parentNode: null,
+        setAttribute() {},
+        focus() {},
+        select() {
+          selected = true;
+          mountedTargets.push(this.parentNode && this.parentNode.name);
+        },
+        setSelectionRange() {},
+      }),
+      execCommand: execImpl,
+    };
+    const fakeNav = {
+      clipboard: {
+        writeText: async () => { throw new Error("blocked"); },
+      },
+    };
+    const activeDialogRef = { current: dialogOpen ? dialog : null };
+    const writeClipboard = extractFn(
+      playgroundSource,
+      "  const writeClipboard = async (text) => {",
+      "\n  useEffect(() => {\n    if (copyTimerRef.current)",
+      "writeClipboard",
+      ["navigator", "document", "activeDialogRef"],
+    )(fakeNav, fakeDoc, activeDialogRef);
+    const ok = await writeClipboard("curl http://localhost:30000");
+    return { ok, selected, mountedTargets, dialogChildren: dialog.children.length, bodyChildren: body.children.length, prevFocused: prevFocus.focused };
+  };
+
+  // Active modal dialog: mounts inside dialog, selects, copies, removes in finally, restores focus.
+  const modalRes = await runCopy({ dialogOpen: true, execImpl: () => true });
+  assert.equal(modalRes.ok, true);
+  assert.equal(modalRes.selected, true);
+  assert.deepEqual(modalRes.mountedTargets, ["dialog"]);
+  assert.equal(modalRes.dialogChildren, 0);
+  assert.equal(modalRes.bodyChildren, 0);
+  assert.equal(modalRes.prevFocused, true);
+
+  // Exception during execCommand: returns false and still cleans up textarea in finally.
+  const errRes = await runCopy({ dialogOpen: true, execImpl: () => { throw new Error("copy failed"); } });
+  assert.equal(errRes.ok, false);
+  assert.equal(errRes.dialogChildren, 0);
+  assert.equal(errRes.bodyChildren, 0);
+
+  // No open dialog: falls back to document.body and removes textarea in finally.
+  const bodyRes = await runCopy({ dialogOpen: false, execImpl: () => true });
+  assert.equal(bodyRes.ok, true);
+  assert.deepEqual(bodyRes.mountedTargets, ["body"]);
+  assert.equal(bodyRes.bodyChildren, 0);
 });
