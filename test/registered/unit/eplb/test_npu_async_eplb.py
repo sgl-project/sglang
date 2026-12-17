@@ -429,6 +429,17 @@ class TestBoundedEplbStaging(unittest.TestCase):
 
 
 class TestAsyncEplbTransport(unittest.TestCase):
+    def test_only_index_experts_gaining_remote_owners(self):
+        # Expert 0 leaves rank 0, stays on rank 2, and gains ranks 1 and 3.
+        # Duplicate slots on rank 1 must share a single receive.
+        old = [0, 1, 2, 3, 4, 3, 0, 5, 6, 7, 7, 8]
+        new = [2, 1, 4, 0, 3, 0, 5, 0, 6, 7, 0, 8]
+        self.assertEqual(
+            transport._make_comm_rank_lookup(old, new, 3),
+            {0: ([0, 2], [1, 3]), 4: ([1], [0])},
+        )
+        self.assertEqual(transport._make_comm_rank_lookup([0, 1], [1, 0], 2), {})
+
     def test_single_batch_respects_topology_device_and_override(self):
         chunk = transport.envs.SGLANG_EPLB_P2P_BATCH_CHUNK_SIZE
         with (
@@ -457,7 +468,11 @@ class TestAsyncEplbTransport(unittest.TestCase):
         sparse = old.copy()
         sparse[0], sparse[114] = sparse[114], sparse[0]
         plan = transport._hccl_batch_plan
-        self.assertEqual(plan(old, sparse, 896, 8, 912, 12), (None, 912))
+        with patch.object(transport, "_hccl_endpoint_rows") as count_rows:
+            self.assertEqual(
+                plan(old, sparse, 896, 8, 912, 12, num_moving=2), (None, 912)
+            )
+            count_rows.assert_not_called()
         self.assertEqual(plan(old, dense, 896, 8, 912, 4), (None, 912))
         order, size = plan(old, dense, 896, 8, 912, 12)
         self.assertIsNone(order)

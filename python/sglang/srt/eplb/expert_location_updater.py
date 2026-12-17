@@ -259,7 +259,7 @@ def update_expert_weights_single_layer(
     log_metrics: bool = False,
     group: Optional[torch.distributed.ProcessGroup] = None,
     *,
-    get_comm_ranks: Optional[Callable[[int], Tuple[List[int], List[int]]]] = None,
+    comm_ranks: Optional[Dict[int, Tuple[List[int], List[int]]]] = None,
     stage_transfers: Optional[
         Callable[[List[Tuple[int, List[P2POp]]], List[Tuple[int, int]]], None]
     ] = None,
@@ -267,8 +267,9 @@ def update_expert_weights_single_layer(
     """Move expert weights using the shared source and destination selection.
 
     A backend can supply the ordered source ranks and remote destination ranks
-    for each expert. If it supplies `stage_transfers`, it owns submission and
-    writeback, receiving the P2P operations and local (buffer, weight) row pairs.
+    for experts that need remote copies. If it supplies `stage_transfers`, it
+    owns submission and writeback, receiving the P2P operations and local
+    (buffer, weight) row pairs.
     """
     assert all(
         tensor.shape[0] == num_local_physical_experts
@@ -487,6 +488,8 @@ def update_expert_weights_single_layer(
         for src_expert_location in range(*local_expert_location_range):
             logical_expert_id = old_physical_to_logical_map[src_expert_location]
 
+            if comm_ranks is not None and logical_expert_id not in comm_ranks:
+                continue
             if logical_expert_id in handled_logical_expert_ids:
                 continue
             handled_logical_expert_ids.add(logical_expert_id)
@@ -534,7 +537,7 @@ def update_expert_weights_single_layer(
         )
 
     def _compute_comm_info(logical_expert_id: int):
-        if get_comm_ranks is None:
+        if comm_ranks is None:
             all_src_ranks = _deduplicate_ordered(
                 [
                     x // num_local_physical_experts
@@ -551,7 +554,7 @@ def update_expert_weights_single_layer(
                 ]
             )
         else:
-            all_src_ranks, need_comm_dst_ranks = get_comm_ranks(logical_expert_id)
+            all_src_ranks, need_comm_dst_ranks = comm_ranks[logical_expert_id]
         all_src_nodes = [x // num_gpu_per_node for x in all_src_ranks]
         self_node_src_ranks = [
             x for x in all_src_ranks if x // num_gpu_per_node == self_node_id

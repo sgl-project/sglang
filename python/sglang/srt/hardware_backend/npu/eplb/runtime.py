@@ -385,7 +385,7 @@ class NpuEplbRuntime:
             return lambda: None
 
         writeback_rows = []
-        get_comm_ranks = _make_comm_rank_lookup(
+        comm_ranks = _make_comm_rank_lookup(
             old_layout, new_layout, self.spec.local_experts
         )
         weights, staging = self.weights[layer], self._weight_staging
@@ -413,6 +413,7 @@ class NpuEplbRuntime:
                 self.world_size,
                 batch_size,
                 len(send_fields),
+                num_moving=len(comm_ranks),
             )
         self.interleaved_layers += order is not None
         expert_order = order or range(len(old_layout))
@@ -439,7 +440,7 @@ class NpuEplbRuntime:
             world_size=self.world_size,
             log_metrics=self.log_metrics,
             group=self.p2p_group,
-            get_comm_ranks=get_comm_ranks,
+            comm_ranks=comm_ranks,
             stage_transfers=stage_transfers,
         )
         return _make_weight_writeback(weights, staging, writeback_rows)

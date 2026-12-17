@@ -80,25 +80,22 @@ class EplbControl:
 
 
 def _make_comm_rank_lookup(old_layout, new_layout, local_experts):
-    def index_ranks(layout):
-        by_expert = defaultdict(list)
-        for slot, expert in enumerate(layout):
-            rank = slot // local_experts
-            ranks = by_expert[expert]
-            # Preserve rank order for the shared source assignment.
-            if not ranks or ranks[-1] != rank:
-                ranks.append(rank)
-        return by_expert
+    """Index only experts gaining an owner. Local permutations need no P2P."""
+    transfers = defaultdict(lambda: ([], []))
+    residents = []
+    for start in range(0, len(old_layout), local_experts):
+        slots = slice(start, start + local_experts)
+        old = set(old_layout[slots])
+        residents.append(old)
+        for expert in set(new_layout[slots]) - old:
+            transfers[expert][1].append(start // local_experts)
 
-    old_ranks = index_ranks(old_layout)
-    new_ranks = index_ranks(new_layout)
-
-    def lookup(expert):
-        sources = old_ranks[expert]
-        source_ranks = set(sources)
-        return sources, [rank for rank in new_ranks[expert] if rank not in source_ranks]
-
-    return lookup
+    # The updater assigns destinations by rank order, including old owners
+    # that lose their last replica in the new layout.
+    for rank, old in enumerate(residents):
+        for expert in old & transfers.keys():
+            transfers[expert][0].append(rank)
+    return transfers
 
 
 def _hccl_batch_size(
@@ -143,14 +140,23 @@ _HCCL_BATCH_OP_LIMIT = 1536
 
 
 def _hccl_batch_plan(
-    old_layout, new_layout, num_logical, world_size, batch_size, num_fields
+    old_layout,
+    new_layout,
+    num_logical,
+    world_size,
+    batch_size,
+    num_fields,
+    *,
+    num_moving=None,
 ):
     """Derive identical batch boundaries on every rank without a collective."""
     local = len(old_layout) // world_size
     redundant = len(old_layout) - num_logical
     # A rank receives at most local rows. Each of its old experts can send
     # one row plus one for every extra replica in the target layout.
-    max_rows = min(2 * local, batch_size) + redundant
+    if num_moving is None:
+        num_moving = num_logical
+    max_rows = min(2 * local, batch_size, num_moving) + redundant
     if max_rows * num_fields > _HCCL_BATCH_OP_LIMIT:
         sends, receives = _hccl_endpoint_rows(
             old_layout, new_layout, world_size, num_logical
@@ -200,6 +206,9 @@ def _submit_hccl_batches(p2p_op_infos, expert_order, batch_size, work_handles):
     ops_by_expert = dict(p2p_op_infos)
     if not any(ops_by_expert.values()):
         return
+    if batch_size >= len(expert_order):
+        # In a single batch only the common per-peer order matters.
+        expert_order = sorted(ops_by_expert)
     for start in range(0, len(expert_order), batch_size):
         batch_ops = [
             op
