@@ -22,7 +22,7 @@ import cutlass.cute as cute
 import cutlass.cute.math as cute_math
 import cutlass.utils as utils
 import cutlass.utils.blackwell_helpers as sm100_utils
-from cutlass import Int32
+from cutlass import Float32, Int32
 from cutlass._mlir.dialects import llvm
 from cutlass.cute import experimental as cute_ext
 from cutlass.cute.nvgpu import tcgen05
@@ -340,6 +340,21 @@ def _sigmoid_f32(v):
     return cute_math.rcp(cute_math.exp(v * -1.0) + 1.0)
 
 
+#: HCK2 SKS (SGLANG_Q38_SK_SGF): d = exp(-v) + 1 below this takes the branch-free reciprocal (normal result).
+SIG_FAST_LIM = 8.507059173023462e37  # 2^126
+
+
+@dsl_user_op
+def _rcp_nr(d: Float32, *, loc=None, ip=None) -> Float32:
+    """rcp.rn.f32's fast path without its range branch (MUFU.RCP, e = 1 - d * r0, r0 + r0 * e); equal to rcp.rn on
+    [1, 2^126) (HCK2 sgx exhaustive check). rcp.rn's own range branch serializes each sigmoid."""
+    return Float32(llvm.inline_asm(
+        T.f32(), [d.ir_value(loc=loc, ip=ip)],
+        "{\n.reg .f32 hk2r, hk2n, hk2e;\nrcp.approx.ftz.f32 hk2r, $1;\nneg.f32 hk2n, $1;\n"
+        "fma.rn.f32 hk2e, hk2n, hk2r, 0f3F800000;\nfma.rn.f32 $0, hk2r, hk2e, hk2r;\n}\n",
+        "=f,f", has_side_effects=False, is_align_stack=False, asm_dialect=llvm.AsmDialect.AD_ATT, loc=loc, ip=ip))
+
+
 #: Epilogue modes; "none" preserves the vendored store path byte-for-byte.
 _EPILOGUE_MODES = ("none", "silu", "silu_mask", "gate")
 
@@ -367,10 +382,12 @@ class SplitKDenseGemmKernel:
         epilogue_group: int = 1,
         early_trigger: bool = False,
         upf: bool = False,
+        sgf: bool = False,
     ) -> None:
         self.acc_dtype = cutlass.Float32
         self.early_trigger = early_trigger
         self.upf = upf
+        self.sgf = sgf
         self.cta_m = tactic.mma_m
         self.cta_n = tactic.mma_n
         self.cta_k = _CTA_K
@@ -934,8 +951,22 @@ class SplitKDenseGemmKernel:
                 rAcc.store(rAcc.load() + rBiasAcc.load())
 
             if cutlass.const_expr(self.epilogue_mode == "silu"):
-                scaled = rAcc.load() * self.epilogue_scale
-                rAcc.store(scaled * _sigmoid_f32(scaled))
+                if cutlass.const_expr(self.sgf):
+                    # HCK2 SKS: interleaved branch-free sigmoids; a d outside [1, 2^126) redoes the served form.
+                    rSx = cute_ext.allocate(self.acc_dtype, cute.AddressSpace.rmem, rmem_layout, alignment=32)
+                    nbad = Int32(0)
+                    for si in cutlass.range_constexpr(cute.size(rmem_layout)):
+                        sx = rAcc[si] * self.epilogue_scale
+                        sd = cute_math.exp(sx * -1.0) + 1.0
+                        rSx[si] = sx * _rcp_nr(sd)
+                        nbad = nbad + Int32(cutlass.select_(sd < SIG_FAST_LIM, Int32(0), Int32(1)))
+                    if nbad != Int32(0):
+                        scaled = rAcc.load() * self.epilogue_scale
+                        rSx.store(scaled * _sigmoid_f32(scaled))
+                    rAcc.store(rSx.load())
+                else:
+                    scaled = rAcc.load() * self.epilogue_scale
+                    rAcc.store(scaled * _sigmoid_f32(scaled))
 
             # silu_mask: the "bias" operand is a per-N 0/1 mask; masked-off columns keep scale * acc (no silu).
             if cutlass.const_expr(self.epilogue_mode == "silu_mask"):
@@ -951,7 +982,16 @@ class SplitKDenseGemmKernel:
                     rmem_layout,
                     alignment=32,
                 )
-                rSig.store(_sigmoid_f32(rAcc.load()))
+                if cutlass.const_expr(self.sgf):
+                    nbad = Int32(0)
+                    for si in cutlass.range_constexpr(cute.size(rmem_layout)):
+                        sd = cute_math.exp(rAcc[si] * -1.0) + 1.0
+                        rSig[si] = _rcp_nr(sd)
+                        nbad = nbad + Int32(cutlass.select_(sd < SIG_FAST_LIM, Int32(0), Int32(1)))
+                    if nbad != Int32(0):
+                        rSig.store(_sigmoid_f32(rAcc.load()))
+                else:
+                    rSig.store(_sigmoid_f32(rAcc.load()))
                 sGate_epi = cute.flat_divide(gate_tile, epi_tile)
                 cute_ext.partition_and_copy(thr_t2r, rSig, sGate_epi[None, None, 0, 0])
                 cute.arch.barrier(
@@ -1174,10 +1214,13 @@ def _get_compiled_splitk_kernel(
     early_trigger = splitk_early_trigger()
     # HCK1: gate-epilogue operand prefetch, read per call (q38_ab key); same bits.
     upf = os.environ.get("SGLANG_Q38_HC_UPF", "0") == "1"
+    # HCK2 SKS: branch-free exact sigmoid in the silu / gate epilogues, read per call (q38_ab key); same bits.
+    sgf = os.environ.get("SGLANG_Q38_SK_SGF", "0") == "1"
     key = (
         real_smem,
         early_trigger,
         upf,
+        sgf,
         dtype,
         tactic,
         use_pdl,
@@ -1205,6 +1248,7 @@ def _get_compiled_splitk_kernel(
         epilogue_group=epilogue_group,
         early_trigger=early_trigger,
         upf=upf,
+        sgf=sgf,
     )
     if real_smem:
         need = _smem_bytes(tactic, tactic.ab_stages)
