@@ -14,6 +14,7 @@ from sglang.test.ci.ci_register import register_cpu_ci
 
 register_cpu_ci(est_time=2, suite="base-a-test-cpu")
 
+import hashlib
 import shutil
 import tempfile
 import unittest
@@ -28,6 +29,7 @@ from sglang.srt.mem_cache.hicache_storage import HiCacheFile, HiCacheStorageConf
 from sglang.srt.mem_cache.memory_pool_host import LogicalHostPool
 from sglang.srt.mem_cache.pool_host.base import HostKVCache
 from sglang.srt.mem_cache.pool_host.unified import UnifiedPageEnvelopeHostPool
+from sglang.srt.mem_cache.storage.fast_file.fast_file_store import HiCacheFastFile
 from sglang.test.test_utils import CustomTestCase
 
 
@@ -71,13 +73,10 @@ class TestStorageModelName(CustomTestCase):
 
     def test_revision_namespaces_the_model_name(self):
         pool = LogicalHostPool(size=4, page_size=2)
-        self.assertEqual(
-            storage_model_name("org/model", pool, torch.bfloat16, revision="abc123"),
-            "org/model-rev_abc123-dtype_bfloat16",
-        )
+        digest = hashlib.sha256(b"refs/pr/1").hexdigest()[:24]
         self.assertEqual(
             storage_model_name("org/model", pool, torch.bfloat16, revision="refs/pr/1"),
-            "org/model-rev_refs%2Fpr%2F1-dtype_bfloat16",
+            f"org/model-rev_{digest}-dtype_bfloat16",
         )
         # Distinct revision names must stay distinct after encoding.
         self.assertNotEqual(
@@ -89,6 +88,29 @@ class TestStorageModelName(CustomTestCase):
             storage_model_name("org/model", pool, torch.bfloat16, revision=None),
             "org/model-dtype_bfloat16",
         )
+
+    def test_long_revisions_round_trip_on_fast_file(self):
+        """Ref names can be long; keys must stay within filename limits and
+        refs that differ only at the end must not share pages."""
+        root = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, root, ignore_errors=True)
+        prefix = "release/" + "x" * 100
+        backends = [
+            HiCacheFastFile(
+                _config(
+                    storage_model_name(
+                        "org/model", HostKVCache, torch.bfloat16, revision=prefix + end
+                    )
+                ),
+                file_path=root,
+            )
+            for end in ("a", "b")
+        ]
+        key = hashlib.sha256(b"page-0").hexdigest()  # page keys are hashes
+        page = torch.full((64,), 7, dtype=torch.uint8)
+        self.assertTrue(backends[0].set(key, page))
+        self.assertTrue(torch.equal(backends[0].get(key, torch.empty_like(page)), page))
+        self.assertFalse(backends[1].exists(key))
 
     def test_file_pages_are_isolated_by_revision(self):
         """Two checkpoints of one model ID share shapes and dtype; their KV

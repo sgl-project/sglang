@@ -14,6 +14,7 @@ limitations under the License.
 """
 
 
+import hashlib
 import logging
 import threading
 import time
@@ -21,7 +22,6 @@ from dataclasses import dataclass
 from functools import partial
 from queue import Empty, Queue
 from typing import TYPE_CHECKING, Any, Callable, List, NamedTuple, Optional
-from urllib.parse import quote
 
 import torch
 
@@ -92,7 +92,8 @@ def storage_model_name(
 
     Two revisions of one model ID usually share every shape and dtype, so
     without the revision a server started from a new checkpoint would load KV
-    pages computed by the old weights.
+    pages computed by the old weights. The revision is hashed so any ref name
+    yields a short, filesystem-safe and distinct key part.
     """
     if not isinstance(kv_cache_dtype, torch.dtype):
         raise ValueError(
@@ -101,7 +102,9 @@ def storage_model_name(
         )
     parts = [
         model_name,
-        f"rev_{quote(revision, safe='')}" if revision else None,
+        f"rev_{hashlib.sha256(revision.encode()).hexdigest()[:24]}"
+        if revision
+        else None,
         host_pool.storage_format_tag,
         f"dtype_{normalize_dtype(kv_cache_dtype)}",
     ]
