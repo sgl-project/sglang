@@ -27,12 +27,16 @@ def merge_state_kernel(
     s_lse = float("-inf") if s_lse == float("inf") else s_lse
 
     max_lse = tl.maximum(p_lse, s_lse)
-    p_lse = p_lse - max_lse
-    s_lse = s_lse - max_lse
+    # Both splits empty (p_lse == s_lse == -inf): use 0 as the shift so we
+    # never compute (-inf) - (-inf) = NaN. The merged state is then empty:
+    # out_lse = -inf and out = 0.
+    safe_max = tl.where(max_lse == float("-inf"), 0.0, max_lse)
+    p_lse = p_lse - safe_max
+    s_lse = s_lse - safe_max
     out_se = tl.exp(p_lse) + tl.exp(s_lse)
 
     if OUTPUT_LSE:
-        out_lse = tl.log(out_se) + max_lse
+        out_lse = tl.log(out_se) + safe_max
         tl.store(output_lse + token_idx * num_heads + head_idx, out_lse)
 
     head_arange = tl.arange(0, PADDED_HEAD_SIZE)
@@ -43,6 +47,7 @@ def merge_state_kernel(
         + head_idx * HEAD_SIZE
         + head_arange,
         mask=head_mask,
+        other=0.0,
     )
     s_out = tl.load(
         suffix_output
@@ -50,10 +55,13 @@ def merge_state_kernel(
         + head_idx * HEAD_SIZE
         + head_arange,
         mask=head_mask,
+        other=0.0,
     )
 
-    p_scale = tl.exp(p_lse) / out_se
-    s_scale = tl.exp(s_lse) / out_se
+    # out_se is 0 only when both splits are empty; give both scales 0 then.
+    empty = out_se == 0.0
+    p_scale = tl.where(empty, 0.0, tl.exp(p_lse) / out_se)
+    s_scale = tl.where(empty, 0.0, tl.exp(s_lse) / out_se)
     out = p_out * p_scale + s_out * s_scale
     tl.store(
         output + token_idx * num_heads * HEAD_SIZE + head_idx * HEAD_SIZE + head_arange,
