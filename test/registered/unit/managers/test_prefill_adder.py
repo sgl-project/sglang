@@ -2073,6 +2073,38 @@ class TestPrefillAdder(CustomTestCase):
                     never_fits,
                 )
 
+    def test_hicache_extra_loaded_full_clamps_extend_within_chunk_budget(self):
+        self.mock_tree_cache.load_back_is_cache_owned.return_value = False
+        for exact in (False, True):
+            with self.subTest(exact_chunk_fill=exact):
+                self.mock_tree_cache.reset_mock()
+                adder = self._create_delayer_adder(
+                    available_tokens=100_000,
+                    delayer=None,
+                    page_size=64,
+                    rem_chunk_tokens=512,
+                )
+                adder.exact_chunk_fill = exact
+                # Replay grows from 64 (at promised 64) to 128 (at loaded 128).
+                adder._replay_len = lambda _req, p: min(p, 128)
+                req = self._create_host_hit_req(
+                    prefix_len=0,
+                    host_hit=128,
+                    tail=896,
+                )
+                req.host_hit_length = 64
+                restored_node = object()
+                self.mock_tree_cache.init_load_back.return_value = (128, restored_node)
+
+                adder.add_one_req(
+                    req,
+                    has_chunked_req=False,
+                    truncation_align_size=16 if exact else None,
+                )
+                self.assertIn(req, adder.can_run_list)
+                self.assertGreaterEqual(adder.rem_chunk_tokens, 0)
+                self.assertLessEqual((req.extend_end - req.prefix_len) + 128, 512)
+
 
 if __name__ == "__main__":
     unittest.main()

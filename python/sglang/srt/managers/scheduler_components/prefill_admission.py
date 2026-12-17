@@ -1402,15 +1402,49 @@ class PrefillAdder:
                     # A load can expose resident FULL behind host-only aux state; its
                     # H2D is queued, so keep the approved budget and shrink the work.
                     prefix_len = req.prefix_len + req.host_loaded_length
+                    replay_len = self._replay_len(req, prefix_len)
                     extend_len = admission.extend_len
                     if self.dllm_config is None:
                         extend_len = min(
                             extend_len, len(req.full_untruncated_fill_ids) - prefix_len
                         )
-                    is_chunked = admission.is_chunked and (
+                        if (
+                            self.rem_chunk_tokens is not None
+                            and extend_len + replay_len > self.rem_chunk_tokens
+                        ):
+                            chunk_budget = max(0, self.rem_chunk_tokens - replay_len)
+                            if self.exact_chunk_fill:
+                                clamped = chunk_budget
+                                if truncation_align_size is not None:
+                                    clamped = (
+                                        clamped
+                                        // truncation_align_size
+                                        * truncation_align_size
+                                    )
+                            else:
+                                clamped = (
+                                    chunk_budget // self.page_size * self.page_size
+                                )
+                                if truncation_align_size is not None:
+                                    clamped = (
+                                        clamped
+                                        // truncation_align_size
+                                        * truncation_align_size
+                                    )
+                                end = (
+                                    (prefix_len + clamped)
+                                    // self.page_size
+                                    * self.page_size
+                                )
+                                clamped = end - prefix_len
+                            if clamped > 0:
+                                extend_len = min(extend_len, clamped)
+                    is_chunked = (
                         prefix_len + extend_len < len(req.full_untruncated_fill_ids)
+                        if self.dllm_config is None
+                        else admission.is_chunked
                     )
-                    max_new_tokens = admission.max_new_tokens
+                    max_new_tokens = 0 if is_chunked else admission.max_new_tokens
                     if admission.is_chunked and not is_chunked:
                         max_new_tokens = min(
                             req.sampling_params.max_new_tokens, CLIP_MAX_NEW_TOKENS
@@ -1420,7 +1454,7 @@ class PrefillAdder:
                         extend_len,
                         max_new_tokens,
                         is_chunked,
-                        self._replay_len(req, prefix_len),
+                        replay_len,
                         admission.chunk_limit,
                         admission.branch_cut,
                     )
