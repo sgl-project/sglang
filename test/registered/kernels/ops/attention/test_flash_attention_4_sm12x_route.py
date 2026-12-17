@@ -249,3 +249,7 @@ def test_direct_interface_callers_use_the_frozen_copy_on_sm12x(
 
     expected = "legacy-interface" if capability[0] == 12 else "synced-interface"
     assert [taken for taken, _ in seen] == [expected]
+
+
+if __name__ == "__main__":
+    sys.exit(pytest.main([__file__, "-v"]))
