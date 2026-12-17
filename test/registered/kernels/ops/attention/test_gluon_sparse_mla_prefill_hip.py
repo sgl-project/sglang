@@ -165,3 +165,7 @@ def test_h64_gates_reject_a_strided_kv_pool():
     assert not gluon_mod.supports_gluon_sparse_mla_prefill(
         q_nope, q_rope, strided, idx.unsqueeze(1)
     )
+
+
+if __name__ == "__main__":
+    raise SystemExit(pytest.main([__file__, "-v"]))
