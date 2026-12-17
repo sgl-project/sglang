@@ -186,6 +186,15 @@ def clear_sglang_lru_caches(
     return cleared
 
 
+def _clear_activation_rounding_tables() -> None:
+    act_mod = sys.modules.get("sglang.kernels.ops.activation.activation")
+    if act_mod is None:
+        return
+    tables = getattr(act_mod, "_silu_rounding_tables", None)
+    if isinstance(tables, dict):
+        tables.clear()
+
+
 def teardown_before_swap(
     scheduler: RankScheduler,
     invalidate_archive: bool = False,
@@ -198,6 +207,7 @@ def teardown_before_swap(
         scheduler.invalidate_cuda_graph_archive()
     if release_graphs:
         scheduler.release_cuda_graphs()
+        _clear_activation_rounding_tables()
     return sig
 
 

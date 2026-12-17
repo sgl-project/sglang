@@ -654,6 +654,7 @@ class CudaJitKernelAdapter(KernelAdapter):
             env["MAX_JOBS"] = str(per_child_jobs)
             cmd = [
                 sys.executable,
+                "-P",
                 "-m",
                 "sglang.srt.live_update.cuda_jit_adapter",
                 "--manifest",
