@@ -558,9 +558,7 @@ class DraftBlockProposer:
             self.draft_model.embed_tokens
             if (
                 not self.sample_from_anchor
-                or getattr(self.draft_model, "draft_has_local_vocab", False)
-                or getattr(self.draft_model, "_glm_dspark_quarot_config", None)
-                is not None
+                or getattr(self.draft_model, "use_draft_embedding_for_anchor", False)
             )
             else target_model.get_input_embeddings()
         )

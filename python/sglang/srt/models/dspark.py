@@ -565,7 +565,6 @@ def _has_mla_layers(layers) -> bool:
 
 
 class DSparkDraftMixin:
-    draft_has_local_vocab = False
     supports_pre_gather_target_hidden_projection = True
     # project_target_hidden may run before the target's SP gather on rank-local
     # rows, where the split fc's TP all-reduce does not apply.
@@ -595,25 +594,15 @@ class DSparkDraftMixin:
             self.markov_head = build_markov_head(config)
         self.confidence_head = build_confidence_head(config)
         self.lm_head: Optional[nn.Module] = None
-        self._glm_dspark_quarot_config = None
-        if (
-            is_npu()
-            and not self.is_nemotron_35_draft
-            and envs.SGLANG_NPU_GLM_DSPARK_APPLY_QUAROT_TO_DRAFT.get()
-        ):
+        self._dspark_quarot_config = None
+        if is_npu() and not self.is_nemotron_35_draft:
             from sglang.srt.hardware_backend.npu.dspark_quarot import (
-                get_glm_dspark_quarot_config,
+                get_dspark_quarot_config,
             )
 
-            self._glm_dspark_quarot_config = get_glm_dspark_quarot_config()
-        if self._glm_dspark_quarot_config is not None:
-            if quant_config is not None:
-                raise ValueError(
-                    "GLM DSpark QuaRot correction requires an unquantized draft."
-                )
-            if int(config.hidden_size) != self._glm_dspark_quarot_config.hidden_size:
-                raise ValueError("GLM DSpark QuaRot target/draft hidden sizes differ.")
-        if self._glm_dspark_quarot_config is not None or self.draft_has_local_vocab:
+            self._dspark_quarot_config = get_dspark_quarot_config()
+        if self._dspark_quarot_config is not None:
+            self._dspark_quarot_config.validate_draft(config.hidden_size, quant_config)
             from sglang.srt.layers.vocab_parallel_embedding import (
                 ParallelLMHead,
                 VocabParallelEmbedding,
@@ -634,7 +623,7 @@ class DSparkDraftMixin:
                 prefix=f"{prefix}.lm_head" if prefix else "lm_head",
             )
             self.uses_own_vocab_modules = True
-            self._glm_dspark_quarot_weights_loaded = False
+            self._dspark_quarot_weights_loaded = False
         # Expose the draft's own layer count so the draft ModelRunner sizes the
         # draft KV pool correctly. Some DSpark draft checkpoints inherit the
         # target's ``num_nextn_predict_layers`` (>0) on the config; without this
@@ -644,6 +633,11 @@ class DSparkDraftMixin:
         # out of range. DSv4 (MoE) drafts expose this via ``num_stages``; mirror
         # that convention for dense DSpark drafts.
         self.num_stages = int(config.num_hidden_layers)
+
+    @property
+    def use_draft_embedding_for_anchor(self) -> bool:
+        # The target embedding is in the rotated basis.
+        return self._dspark_quarot_config is not None
 
     def attach_shared_modules(
         self, *, embed_tokens: nn.Module, lm_head: nn.Module
@@ -730,7 +724,7 @@ class DSparkDraftMixin:
         confidence_weights = []
         backbone_weights = []
         params_dict = dict(self.named_parameters())
-        quarot_config = self._glm_dspark_quarot_config
+        quarot_config = self._dspark_quarot_config
         quarot_loaded = set()
         for name, loaded_weight in weights:
             normalized_name = name.removeprefix("model.")
@@ -745,12 +739,12 @@ class DSparkDraftMixin:
                     continue
                 if normalized_name in ("fc.weight", "encoder.fc.weight"):
                     from sglang.srt.hardware_backend.npu.dspark_quarot import (
-                        fold_glm_dspark_fc,
+                        fold_dspark_fc,
                     )
 
                     # Always convert the newly received original weight, never
                     # the already converted Parameter (including on reload).
-                    loaded_weight = fold_glm_dspark_fc(loaded_weight, quarot_config)
+                    loaded_weight = fold_dspark_fc(loaded_weight, quarot_config)
                     name = "fc.weight"
                     quarot_loaded.add(name)
             if any(
@@ -770,7 +764,7 @@ class DSparkDraftMixin:
             else:
                 backbone_weights.append((name, loaded_weight))
 
-        if quarot_config is not None and not self._glm_dspark_quarot_weights_loaded:
+        if quarot_config is not None and not self._dspark_quarot_weights_loaded:
             missing = {
                 "embed_tokens.weight",
                 "lm_head.weight",
@@ -798,7 +792,7 @@ class DSparkDraftMixin:
             confidence_weights=confidence_weights, params_dict=params_dict
         )
         if quarot_config is not None:
-            self._glm_dspark_quarot_weights_loaded = True
+            self._dspark_quarot_weights_loaded = True
 
     def _load_confidence_weights(
         self,

@@ -136,15 +136,13 @@ def test_dense_worker_constructor_to_draft_sampler_warmup(
         draft_model=draft,
         resolved_attention_backend="ascend",
     )
-    plan = (
-        dspark_quarot.GlmDSparkQuaRotConfig("unused", 8, "unused") if quarot else None
-    )
+    plan = dspark_quarot.DSparkQuaRotConfig("unused", 8, "unused") if quarot else None
 
     def build(**kwargs):
         # Real eligibility and loading arithmetic have separate loader tests.
         # Check that worker startup keeps the plan scoped to draft building.
-        assert dspark_quarot.get_glm_dspark_quarot_config() is plan
-        draft._glm_dspark_quarot_config = plan
+        assert dspark_quarot.get_dspark_quarot_config() is plan
+        draft._dspark_quarot_config = plan
         return bundle
 
     config = CudaGraphConfig(
@@ -193,13 +191,11 @@ def test_dense_worker_constructor_to_draft_sampler_warmup(
         ),
         patch.object(dspark_worker_v2, "get_dp_tp_group", return_value=group),
         patch.object(dspark_worker_v2, "build_draft_tp_worker", side_effect=build),
-        patch.object(
-            dspark_quarot, "build_glm_dspark_quarot_config", return_value=plan
-        ),
+        patch.object(dspark_quarot, "build_dspark_quarot_config", return_value=plan),
         patch.object(SpecTpSync, "available_memory_gb", return_value=8.0),
     ):
         worker = dspark_worker_v2.DSparkWorkerV2(args, 0, 0, target)
-        assert dspark_quarot.get_glm_dspark_quarot_config() is None
+        assert dspark_quarot.get_dspark_quarot_config() is None
         assert worker.gamma == 3 and worker.verify_num_draft_tokens == 4
         assert not hasattr(target_runner, "attn_backend")
         assert not worker._compact_attention_dp
