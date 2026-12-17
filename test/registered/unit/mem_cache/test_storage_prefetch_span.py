@@ -56,7 +56,7 @@ class TestStoragePrefetchEnd(unittest.TestCase):
 
 
 class TestStoragePrefetchStart(unittest.TestCase):
-    def _prefetch(self, *, policy="write_back", window=True, buffer=False):
+    def _prefetch(self, *, policy="write_back", window=True, buffer=False, mamba=False):
         from sglang.srt.managers import scheduler
 
         memory = SimpleNamespace(
@@ -75,10 +75,12 @@ class TestStoragePrefetchStart(unittest.TestCase):
         req.storage_prefetch_retry_attempts = 0
         req.matched_window_host_hit_lengths = {"swa": 64} if window else {}
         req.prefix_len = 192 if buffer else 0
-        req.host_hit_length = 0 if buffer else 128
+        host_len = 64 if mamba else 128
+        req.host_hit_length = 0 if buffer else host_len
         req.last_node = 1 if buffer else 0
         req.last_host_node = 0 if buffer else 2
         cache = SimpleNamespace(
+            is_mamba_enabled=mamba,
             is_root=lambda node: node == 0,
             is_backuped=lambda node: not buffer,
             buffer_pipeline=None,
@@ -89,7 +91,7 @@ class TestStoragePrefetchStart(unittest.TestCase):
             prefetch_from_storage=Mock(),
         )
         cache.tree_core.collect_path_info.return_value = (
-            (SimpleNamespace(path_end=192), SimpleNamespace(path_end=320)),
+            (SimpleNamespace(path_end=192), SimpleNamespace(path_end=192 + host_len)),
         )
         sched = SimpleNamespace(
             enable_unified_cache_external_linker=False,
@@ -109,6 +111,15 @@ class TestStoragePrefetchStart(unittest.TestCase):
         self.assertEqual(call.kwargs["matched_prefix_tokens"], array("q", range(320)))
         self.assertEqual(req.storage_prefetch_last_match_len, 320)
         self.assertEqual(req.host_hit_length, 128)
+
+    def test_mamba_hit_without_sliding_window(self):
+        # A Mamba checkpoint can also end beyond device-only FULL pages.
+        sched, req = self._prefetch(window=False, mamba=True)
+        call = sched.tree_cache.prefetch_from_storage.call_args
+        self.assertEqual(call.args[1:4], (2, array("q", range(256, 832)), "hash-2"))
+        self.assertEqual(call.kwargs["matched_prefix_tokens"], array("q", range(256)))
+        self.assertEqual(req.storage_prefetch_last_match_len, 256)
+        self.assertEqual(req.host_hit_length, 64)
 
     def test_retry_compares_anchor_depths(self):
         from sglang.srt.managers.scheduler import Scheduler

@@ -501,12 +501,12 @@ _MAX_LOGGED_RIDS = 16
 
 
 def _storage_prefetch_start(tree_cache: UnifiedRadixCache, req: Req) -> int:
-    # With write-back, device-only FULL pages may precede a host SWA hit.
-    # They count toward the hash anchor but neither the joint device prefix
-    # nor the FULL load-back budget. Only walk the path for mixed window hits.
+    # With write-back, device-only FULL pages can precede a host window
+    # or Mamba hit. They count toward the hash anchor but neither the
+    # joint device prefix nor the FULL load-back budget.
     if (
-        req.matched_window_host_hit_lengths
-        and req.last_host_node != req.last_node
+        req.last_host_node != req.last_node
+        and (req.matched_window_host_hit_lengths or tree_cache.is_mamba_enabled)
         and get_memory().hicache_write_policy == "write_back"
         and get_memory().hicache_host_memory_mode != "buffer_only"
         and not tree_cache.is_root(req.last_host_node)
