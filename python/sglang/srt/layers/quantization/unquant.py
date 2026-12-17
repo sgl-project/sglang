@@ -445,6 +445,10 @@ def _bf16_splitk_gemm_out(
         _run_direct_dense(x_2d, weight.T, out, True, tactic)
     else:
         tactic = _splitk_tactic(*_BF16_SPLITK_TUNED_TACTICS[(m, n, k)])
+        # GDN3 (read per call, q38_ab key): another split-K tactic for the GDN out_proj "mma_m,mma_n,split_k,stages"
+        ov = os.environ.get("SGLANG_GDN3_OUT_TACTIC") if (n, k) == (2560, 1536) and m <= 8 else None
+        if ov:
+            tactic = _splitk_tactic(*(int(v) for v in ov.split(",")))
         views = _tep_pub_peers(x_2d, weight, bias, out, tactic, (m, n, k))
         if views is not None:
             from sglang.kernels.ops.gemm.dense_bf16_gemm_sm100_splitk_pub import run_splitk_dense_pub
@@ -477,7 +481,7 @@ def _tep_pub_peers(x_2d, weight, bias, out, tactic, key):
     mode = os.environ.get("SGLANG_Q38_TEP_PUB", "0")
     if bias is not None or key[1] != 2560 or key[0] > 16 or mode not in ("1", "2"):
         return None
-    rkey = key + (mode,)
+    rkey = key + (mode, tactic)
     if not torch.cuda.is_current_stream_capturing():
         if rkey not in _TEP_PUB_READY:
             from sglang.kernels.ops.gemm.dense_bf16_gemm_sm100_splitk_pub import compile_pub
