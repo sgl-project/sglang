@@ -1395,10 +1395,9 @@ def _effective_moe_quantization(view: Any) -> Optional[str]:
     if parse_connector_type(view.model_path) == ConnectorType.INSTANCE:
         return None
     try:
-        model_config = model_config_of(view)
+        return model_config_of(view).quantization
     except Exception:
         return None
-    return model_config.quantization
 
 
 def _is_unquantized_bf16_moe_model(view: Any) -> bool:
