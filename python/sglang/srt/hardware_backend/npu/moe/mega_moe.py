@@ -101,9 +101,12 @@ class _Arch22ExpertWeights(NamedTuple):
 
 def _transpose_expert_weights(weight: torch.Tensor) -> torch.Tensor:
     """Materialize [E, K, N] with a matching NPU storage descriptor."""
-    # A contiguous view may retain the original [E, N, K] descriptor. Copy
-    # matrices separately: arch22 handles 2D transposes faster than a 3D one.
     source = weight.transpose(1, 2)
+    if source.is_contiguous():
+        # contiguous() can retain the old [E, N, K] storage descriptor.
+        return source.clone(memory_format=torch.contiguous_format)
+
+    # On arch22 a batch of 2D transposes is faster than one 3D transpose.
     result = weight.new_empty(source.shape)
     for dst, src in zip(result.unbind(), source.unbind(), strict=True):
         dst.copy_(src)
@@ -113,40 +116,34 @@ def _transpose_expert_weights(weight: torch.Tensor) -> torch.Tensor:
 def _arch22_expert_views(
     stacked: torch.Tensor, *, packed_int4: bool
 ) -> list[torch.Tensor]:
-    """Give each expert an NZ descriptor over a packed, contiguous allocation."""
+    """Expose the same physical rows that EPLB migrates as 2D NZ matrices."""
     import torch_npu
 
-    num_experts, k, n = stacked.shape
-    storage_bytes = torch_npu.get_storage_size(stacked) * stacked.element_size()
-    if (
-        not stacked.numel()
-        or stacked.storage_offset()
-        or storage_bytes < stacked.nbytes
-        or storage_bytes > stacked.untyped_storage().nbytes()
-        or storage_bytes % num_experts
-    ):
-        raise ValueError("Invalid batched NZ storage for arch22 MegaMoE experts")
-    expert_bytes = storage_bytes // num_experts
+    from sglang.srt.hardware_backend.npu.eplb import _expert_storage_layout
+
+    # The logical stride excludes NZ padding. Use EPLB's validated row size.
+    layout = _expert_storage_layout(stacked)
+    num_experts, expert_bytes = layout.expert_byte_shape
+    _, k, n = stacked.shape
     base_ptr = stacked.data_ptr()
     metadata = {
         "dtype": stacked.dtype,
         "size": (k, n),
         "stride": (n, 1),
         "storage_offset": 0,
-        "npu_format": torch.ops.npu.get_npu_format(stacked),
+        "npu_format": layout.npu_format,
     }
 
-    # The logical stride excludes NZ padding. Offset each view by its full
-    # physical size, using a borrowed storage so CANN sees a standalone matrix.
+    # Each matrix needs its own descriptor, with offset zero for CANN.
     experts = []
-    for offset in range(0, storage_bytes, expert_bytes):
+    for index in range(num_experts):
         storage = torch_npu._C._construct_storage_from_data_pointer(
-            base_ptr + offset, stacked.device, expert_bytes
+            base_ptr + index * expert_bytes, stacked.device, expert_bytes
         )
         expert = torch_npu._C._construct_NPU_Tensor_From_Storage_And_Metadata(
             metadata, storage
         )
-        if offset == 0 and (
+        if index == 0 and (
             torch_npu.get_storage_size(expert) * expert.element_size() != expert_bytes
         ):
             raise ValueError(
@@ -160,10 +157,9 @@ def prepare_mega_moe_arch22_weights(
     layer: torch.nn.Module,
     prefix: str,
     *,
-    transpose_for_gmm: bool = False,
     packed_int4: bool = False,
 ) -> bool:
-    """Pack once for both MegaMoE and grouped matmul, including EPLB updates."""
+    """Return True if the registered weight now shares storage with MegaMoE."""
     config = getattr(getattr(layer, "dispatcher", None), "moe_ascend_ops_config", None)
     if config is None or not config.uses_fused_op:
         return False
@@ -184,8 +180,7 @@ def prepare_mega_moe_arch22_weights(
         )
         setattr(layer, name, prepared)
     else:
-        # Repacking can allocate a temporary; captured graphs still read the
-        # existing expert views, so copy into their backing storage in place.
+        # Captured graphs still read the original expert addresses.
         if (
             prepared.stacked.shape != stacked.shape
             or prepared.stacked.dtype != stacked.dtype
@@ -194,12 +189,14 @@ def prepare_mega_moe_arch22_weights(
             raise ValueError(f"Incompatible arch22 MegaMoE reload for {prefix}")
         prepared.stacked.copy_(stacked)
 
-    # Keep the weights visible to the existing EPLB parameter collector.
-    # BF16 grouped matmul transposes its parameter at dispatch.
+    # GMM transposes unquantized weights at dispatch. Quantized weights
+    # already have the required orientation, with W4 packed into INT32.
     stacked = prepared.stacked
     if packed_int4:
         stacked = stacked.view(torch.int32)
-    weight.data = stacked.transpose(1, 2) if transpose_for_gmm else stacked
+    elif stacked.is_floating_point():
+        stacked = stacked.transpose(1, 2)
+    weight.data = stacked
     return True
 
 

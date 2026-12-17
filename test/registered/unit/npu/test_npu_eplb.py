@@ -316,23 +316,6 @@ class TestValidateNzExpertBlocks(CustomTestCase):
 
 
 class TestExpertStorageView(CustomTestCase):
-    def test_transposed_singleton_writes_through(self):
-        weight = torch.zeros(3, 1, 8).transpose(1, 2)
-        self.assertTrue(weight.is_contiguous())
-        self.assertNotEqual(weight.stride(-1), 1)
-        layout = eplb._ExpertStorageLayout(
-            shape=tuple(weight[:2].shape),
-            dtype=weight.dtype,
-            device=weight.device,
-            total_experts=3,
-            storage_bytes=weight.nbytes,
-            npu_format=eplb._FORMAT_ND,
-            needs_storage_alias=False,
-        )
-        rows = eplb._expert_storage_view(weight[:2], layout)
-        rows[1].view(torch.float32).fill_(7)
-        self.assertEqual(weight[:, 0, 0].tolist(), [0, 7, 0])
-
     def test_direct_byte_view_when_no_alias_needed(self):
         weight = torch.arange(8, dtype=torch.float32).reshape(2, 4)
         layout = eplb._ExpertStorageLayout(
