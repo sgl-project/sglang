@@ -79,10 +79,95 @@ def _serves_block_fp8_as_mxfp8_on_flashinfer(model_runner: ModelRunner) -> bool:
     return False
 
 
+def is_solo_elastic_ep_joiner_warmup(model_runner: ModelRunner) -> bool:
+    """Whether an elastic-EP offset joiner warms up outside cohort recapture.
+
+    When ``ModelRunner._joiner_ready_is_deferred()`` is true, a target joiner
+    defers warmup until ``_recapture_elastic_cuda_graphs``, where primary and
+    joiner ranks run the autotune dummy forward together. Otherwise the joiner
+    runs ``EagerRunner.warmup`` alone while the primary is not calling NIXL
+    ``connect_ranks``, so an autotune dummy forward would deadlock the NIXL
+    rendezvous.
+    """
+    return bool(
+        get_exec().moe.is_ep_offset_joiner
+        and not model_runner._joiner_ready_is_deferred()
+    )
+
+
+def maybe_load_flashinfer_autotune_cache(model_runner: ModelRunner) -> bool:
+    """Serve persisted per-rank FlashInfer tactics without running a warmup forward.
+
+    Used when a solo elastic-EP joiner skips the autotune dummy forward to avoid
+    an unmatched NIXL rendezvous. A process with a managed store attached it
+    before warmup and serves its entries; otherwise a matching per-rank cache
+    file on disk (for example in a shared cache directory) is loaded into
+    ``AutoTuner`` before serving.
+    """
+    mr = model_runner
+    if (
+        not envs.SGLANG_FLASHINFER_AUTOTUNE_CACHE.get()
+        or not _supports_flashinfer_autotune(
+            mr, for_speculative_draft=getattr(mr, "is_draft_worker", False)
+        )
+    ):
+        return False
+
+    root = _process_managed_cache_root(mr)
+    if root is not None:
+        logger.info(
+            "Skipping FlashInfer autotune warmup forward on elastic-EP joiner (%s): "
+            "serving the attached managed store.",
+            root,
+        )
+        return True
+
+    # Skip TP agreement: tactics affect only numerics, and deterministic inference is excluded above.
+    cache_path = flashinfer_autotune_cache_path(mr, create_dir=False)
+    loaded = False
+    level = logging.INFO
+    if cache_path.is_file():
+        from flashinfer.autotuner import AutoTuner
+
+        try:
+            loaded = AutoTuner.get().load_configs(str(cache_path)) is not False
+            reason = (
+                "loaded cached tactics"
+                if loaded
+                else "cached tactics did not match; serving with defaults"
+            )
+        except (OSError, ValueError) as exc:
+            level = logging.WARNING
+            reason = f"failed to load cached tactics ({exc}); serving with defaults"
+    else:
+        reason = "no cached tactics; serving with defaults"
+
+    logger.log(
+        level,
+        "Skipping FlashInfer autotune warmup forward on elastic-EP joiner (%s): %s.",
+        cache_path,
+        reason,
+    )
+    return loaded
+
+
 def should_run_flashinfer_autotune(
     model_runner: ModelRunner, *, for_speculative_draft: bool = False
 ) -> bool:
     """Check if flashinfer autotune should be run."""
+    if is_solo_elastic_ep_joiner_warmup(model_runner):
+        # An offset joiner without deferred decode-graph recapture runs warmup
+        # alone; a dummy forward would dispatch through NIXL before the primary
+        # enters connect_ranks and deadlock the rendezvous.
+        return False
+    return _supports_flashinfer_autotune(
+        model_runner, for_speculative_draft=for_speculative_draft
+    )
+
+
+def _supports_flashinfer_autotune(
+    model_runner: ModelRunner, *, for_speculative_draft: bool
+) -> bool:
     mr = model_runner
     if mr.device != "cuda":
         return False
@@ -200,7 +285,9 @@ def flashinfer_tactics_cache_for_persistence(
     return str(flashinfer_autotune_cache_path(mr) if root is None else root)
 
 
-def flashinfer_autotune_cache_path(model_runner: ModelRunner) -> Path:
+def flashinfer_autotune_cache_path(
+    model_runner: ModelRunner, *, create_dir: bool = True
+) -> Path:
     import flashinfer
 
     mr = model_runner
@@ -238,7 +325,8 @@ def flashinfer_autotune_cache_path(model_runner: ModelRunner) -> Path:
         / arch
         / cache_key
     )
-    cache_dir.mkdir(parents=True, exist_ok=True)
+    if create_dir:
+        cache_dir.mkdir(parents=True, exist_ok=True)
     rank_key = _rank_key()
     if (
         get_exec().moe.moe_runner_backend == "flashinfer_megamoe"
@@ -273,9 +361,6 @@ def uses_flashinfer_managed_autotune_cache() -> bool:
     # Disabled reuse writes a fresh per-run JSON file instead.
     if not envs.SGLANG_FLASHINFER_AUTOTUNE_CACHE.get():
         return False
-    # Multi-rank only on the layouts validated so far; elastic EP capacity counts as ranks.
-    if get_parallel().max_world_size > 1 and not _managed_cache_covers_multi_rank():
-        return False
     platform = get_platform()
     return (
         platform.has_flashinfer
@@ -283,26 +368,17 @@ def uses_flashinfer_managed_autotune_cache() -> bool:
     )
 
 
-def _managed_cache_covers_multi_rank() -> bool:
-    """Fixed TP / EP on one node or several, with or without DP replicas, DP
-    attention or pipeline stages. Elastic EP keeps the per-rank JSON cache.
-
-    Across nodes each rank still keeps its own store, named by its global rank, and
-    no rank reads another's, so a node-local ``SGLANG_CACHE_DIR`` works. Each
-    pipeline stage tunes its own layers over its own TP group, into per-rank stores
-    named by its pp rank; a draft on the last stage tunes into that stage's store."""
-    parallel = get_parallel()
-    return (
-        not parallel.max_ep_size
-        and not parallel.ep_join_rank_offset
-        and get_exec().moe.elastic_ep_backend is None
-    )
-
-
 def flashinfer_managed_autotune_cache_root() -> Path:
     """This rank's store in the parallel layout in scope. Runners attach and tune
     through ``_process_managed_cache_root``, which a draft's narrower scope can't
-    change."""
+    change.
+
+    Across nodes each rank keeps its own store, named by its global rank, and no
+    rank reads another's, so a node-local ``SGLANG_CACHE_DIR`` works. Each pipeline
+    stage tunes its own layers over its own TP group, into per-rank stores named by
+    its pp rank; a draft on the last stage tunes into that stage's store. Elastic
+    EP joiners name theirs by their local ranks, so a joiner rank can open the
+    store of the primary rank it mirrors, as with the per-rank JSON files."""
     skip_ops = get_flashinfer_autotune_skip_ops()
     model_key = "|".join(
         [
@@ -330,8 +406,10 @@ def flashinfer_managed_autotune_cache_root() -> Path:
         / "managed"
         / cache_key
     )
-    # One writer per store, as with the per-rank JSON files: the ranks agree on
-    # every winner while tuning, and no other rank overwrites it afterwards.
+    # One store per rank, as with the per-rank JSON files: the ranks agree on
+    # every winner while tuning. A rank sharing a store (an elastic EP joiner)
+    # replaces entries whole, since FlashInfer writes each atomically, and a TP
+    # group whose ranks then disagree on an entry re-profiles it together.
     if get_parallel().max_world_size > 1:
         root /= _rank_key()
     return root
@@ -367,9 +445,10 @@ def attach_flashinfer_managed_autotune_cache(model_runner: ModelRunner) -> None:
     if root is None:
         return
     # Else the store would serve tuned tactics to a process that declines them.
+    # A solo elastic EP joiner declines only the tuning forward, not the tactics.
     if not (
-        should_run_flashinfer_autotune(mr)
-        or should_run_flashinfer_autotune(mr, for_speculative_draft=True)
+        _supports_flashinfer_autotune(mr, for_speculative_draft=False)
+        or _supports_flashinfer_autotune(mr, for_speculative_draft=True)
     ):
         return
     from flashinfer import autotune_v2
@@ -791,7 +870,7 @@ def maybe_flashinfer_autotune_extend(
     The decode-shaped autotune only covers token counts up to
     ``decode_num_tokens`` (decode or speculative verify rows), so larger
     prefill/extend batches fall outside the tuned buckets and run flashinfer's
-    default heuristic — which can be far slower than the tuned tactic (e.g.
+    default heuristic, which can be far slower than the tuned tactic (e.g.
     trtllm-gen fp4 MoE is ~30% slower untuned at >=8k tokens on sm100). One
     extra forward at the largest per-rank extend token count tunes all buckets
     up to it. A model-owned ``autotune_prefill_kernels`` hook instead receives

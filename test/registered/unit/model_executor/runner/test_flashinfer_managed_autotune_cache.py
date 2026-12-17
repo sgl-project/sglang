@@ -104,7 +104,7 @@ class TestManagedAutotuneCache(_PublishedConfig):
                 (torch.cuda.get_device_capability()[0],),
             ),
             # These runners stand in for ones whose warmup tunes.
-            patch.object(autotune, "should_run_flashinfer_autotune", return_value=True),
+            patch.object(autotune, "_supports_flashinfer_autotune", return_value=True),
             patch.object(AutoTuner, "_profile_single_kernel", self._profile),
         ):
             self.enter(context)
@@ -175,6 +175,35 @@ class TestManagedAutotuneCache(_PublishedConfig):
             self.assertEqual(self._tune(), [1])
             self.assertEqual(self._choose(), 1)
             self.assertEqual(self.profiled, [])
+
+    def test_a_solo_elastic_ep_joiner_serves_the_store_without_tuning(self):
+        elastic = (
+            get_parallel().override(max_world_size=4, max_ep_size=4),
+            get_exec().moe.override(elastic_ep_backend="mooncake"),
+        )
+        for context in elastic:
+            self.enter(context)
+        # A rank of the primary tunes and publishes its winner.
+        autotune.attach_flashinfer_managed_autotune_cache(self.target)
+        self.assertEqual(self._tune(), [1])
+        # A new process: a scale joiner with the same local ranks and layout, whose
+        # warmup runs alone (no deferred decode-graph recapture).
+        self.tuner.clear_cache()
+        self.reload()
+        self.profiled.clear()
+        self.times = dict(SHIFTED_TIMES)
+        joiner = _model_runner()
+        joiner._joiner_ready_is_deferred = lambda: False
+        with (
+            get_parallel().override(ep_join_rank_offset=2),
+            get_exec().moe.override(is_ep_offset_joiner=True),
+        ):
+            # What BaseRunner._warmup runs for it.
+            autotune.attach_flashinfer_managed_autotune_cache(joiner)
+            self.assertFalse(autotune.should_run_flashinfer_autotune(joiner))
+            self.assertTrue(autotune.maybe_load_flashinfer_autotune_cache(joiner))
+            self.assertEqual(self._choose(), 1)
+        self.assertEqual(self.profiled, [])
 
     def test_partial_store_tunes_only_the_missing_entry(self):
         self._tune(OP, OTHER_OP)
@@ -272,7 +301,7 @@ class TestManagedAutotuneCache(_PublishedConfig):
     def test_a_draft_tunes_into_the_store_of_a_target_that_tunes_nothing(self):
         with self._dp_attention_rank():
             with patch.object(
-                autotune, "should_run_flashinfer_autotune", return_value=False
+                autotune, "_supports_flashinfer_autotune", return_value=False
             ):
                 autotune.attach_flashinfer_managed_autotune_cache(self.target)
             with self._narrowed_draft():
@@ -282,15 +311,14 @@ class TestManagedAutotuneCache(_PublishedConfig):
             self.assertEqual(self._entries(), [self._entry_for(OTHER_OP)])
 
     def test_a_draft_follows_a_target_that_keeps_the_json_cache(self):
-        # Elastic EP capacity, a layout that keeps the JSON cache.
-        with get_parallel().override(max_world_size=2, max_ep_size=4):
+        # A GPU the managed store doesn't cover keeps the JSON cache.
+        with patch.object(autotune, "_MANAGED_AUTOTUNE_CACHE_SM_MAJORS", ()):
             autotune.attach_flashinfer_managed_autotune_cache(self.target)
-            # Stands in for a draft whose narrower layout the managed store covers.
-            with get_parallel().override(max_ep_size=None):
-                self.assertTrue(autotune.uses_flashinfer_managed_autotune_cache())
-                autotune.attach_flashinfer_managed_autotune_cache(self.draft)
-                self.assertEqual(self._tune(OTHER_OP, runner=self.draft), [1])
-                self.assertEqual(self._entries(), [])
+        # Stands in for a draft whose own check would pick the managed store.
+        self.assertTrue(autotune.uses_flashinfer_managed_autotune_cache())
+        autotune.attach_flashinfer_managed_autotune_cache(self.draft)
+        self.assertEqual(self._tune(OTHER_OP, runner=self.draft), [1])
+        self.assertEqual(self._entries(), [])
         self.assertIsNone(self.tuner._managed_cache)
 
     def test_a_draft_on_the_last_pipeline_stage_tunes_into_that_stages_store(self):
@@ -320,7 +348,7 @@ class TestManagedAutotuneCache(_PublishedConfig):
             autotune.envs.SGLANG_CACHE_DIR.override(str(self.cache_dir / "next"))
         )
         with patch.object(
-            autotune, "should_run_flashinfer_autotune", return_value=False
+            autotune, "_supports_flashinfer_autotune", return_value=False
         ):
             autotune.attach_flashinfer_managed_autotune_cache(self.target)
         autotune.attach_flashinfer_managed_autotune_cache(self.draft)
@@ -446,7 +474,7 @@ class TestManagedAutotuneCacheEligibility(_PublishedConfig):
     def assert_managed(self, expected):
         self.assertEqual(autotune.uses_flashinfer_managed_autotune_cache(), expected)
 
-    def test_fixed_multi_rank_layouts(self):
+    def test_multi_rank_layouts(self):
         # Tensor and expert parallelism, data-parallel replicas of them, and
         # pipeline stages, on one node or across several.
         for nnodes in (1, 2):
@@ -462,21 +490,19 @@ class TestManagedAutotuneCacheEligibility(_PublishedConfig):
                 ):
                     self.assert_managed(True)
 
-    def test_multi_rank_layouts_not_yet_validated_keep_the_per_rank_cache(self):
-        for name, fields in (
-            ("elastic EP capacity", dict(max_ep_size=4)),
-            ("elastic EP joiner", dict(ep_join_rank_offset=2)),
-        ):
-            with (
-                self.subTest(name),
-                get_parallel().override(max_world_size=2, **fields),
-            ):
-                self.assert_managed(False)
+        # Elastic EP: the primary with its capacity, and an offset joiner.
         with (
-            self.subTest("elastic EP backend"),
-            get_parallel().override(max_world_size=2),
+            get_parallel().override(max_world_size=4, max_ep_size=4),
             get_exec().moe.override(elastic_ep_backend="mooncake"),
         ):
+            self.assert_managed(True)
+            with get_parallel().override(ep_join_rank_offset=2):
+                self.assert_managed(True)
+
+    def test_reuse_off_and_other_gpus_keep_the_json_cache(self):
+        with autotune.envs.SGLANG_FLASHINFER_AUTOTUNE_CACHE.override(False):
+            self.assert_managed(False)
+        with override_platform(has_flashinfer=True, device_capability=(12, 0)):
             self.assert_managed(False)
 
 
