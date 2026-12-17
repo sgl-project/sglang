@@ -60,25 +60,32 @@ def _get_symm_buffer(layer, x, config, state, quant_mode, quant_dtype):
     buffers = get_buffer(_BUFFER_NAME, dict)
     topk = state.topk_ids.shape[1]
     capacity = state.buffer_capacity
-    buffer = buffers.get(state.group)
-    if buffer is None:
+    geometry = dict(
+        num_experts=config.num_experts,
+        num_max_tokens_per_rank=capacity,
+        num_topk=topk,
+        hidden=config.hidden_size,
+        intermediate_hidden=config.intermediate_size_per_partition,
+        max_recv_token_num=0,
+        dispatch_quant_mode=quant_mode,
+        dispatch_quant_out_dtype=quant_dtype,
+    )
+    entry = buffers.get(state.group)
+    if entry is None:
         # The CANN provider looks up an initialized HCCL communicator.
         backend = state.group._get_backend(x.device)
         rank = torch.distributed.get_rank(state.group)
         if not backend.get_hccl_comm_name(rank, init_comm=True):
             raise RuntimeError("Failed to initialize the MegaMoE EP communicator")
-        buffer = get_symm_buffer_for_mega_moe(
-            state.group,
-            num_experts=config.num_experts,
-            num_max_tokens_per_rank=capacity,
-            num_topk=topk,
-            hidden=config.hidden_size,
-            intermediate_hidden=config.intermediate_size_per_partition,
-            max_recv_token_num=0,
-            dispatch_quant_mode=quant_mode,
-            dispatch_quant_out_dtype=quant_dtype,
-        )
-        buffers[state.group] = buffer
+        buffer = get_symm_buffer_for_mega_moe(state.group, **geometry)
+        buffers[state.group] = (geometry, buffer)
+    else:
+        registered_geometry, buffer = entry
+        if geometry != registered_geometry:
+            raise ValueError(
+                "MegaMoE layers sharing an EP group require identical symmetric "
+                f"buffer parameters. Registered {registered_geometry}, got {geometry}."
+            )
     if dispatcher is not None:
         dispatcher._mega_moe_symm_buffer = buffer
     return buffer
@@ -89,7 +96,8 @@ def destroy_mega_moe_buffers() -> None:
     if buffers:
         torch.npu.synchronize()
         for key in list(buffers):
-            buffers[key].destroy()
+            _, buffer = buffers[key]
+            buffer.destroy()
             del buffers[key]
 
 
@@ -257,6 +265,7 @@ def run_mega_moe(
     from sglang.srt.hardware_backend.npu.quantization.moe_methods import (
         NPUMXFP8MoEMethod,
         NPUUnquantMoEMethod,
+        NPUW4A4MXFP4MoEMethod,
         NPUW4A8Int8MoEMethod,
         NPUW4A8MXFP4MoEMethod,
         NPUW8A8Int8MoEMethod,
@@ -268,15 +277,21 @@ def run_mega_moe(
     is_arch35 = is_npu_arch35()
     rows = x.shape[0]
     weight_types = {}
-    if is_arch35 and isinstance(kernel, (NPUMXFP8MoEMethod, NPUW4A8MXFP4MoEMethod)):
+    if is_arch35 and isinstance(
+        kernel, (NPUMXFP8MoEMethod, NPUW4A8MXFP4MoEMethod, NPUW4A4MXFP4MoEMethod)
+    ):
+        if type(layer.w13_kernel) is not type(kernel):
+            raise ValueError("arch35 MegaMoE requires homogeneous W13/W2 MXFP formats")
         quant_mode, quant_dtype = 4, torch.float8_e4m3fn
         w13, s13, b13 = _arch35_expert_args(layer, "w13")
         w2, s2, b2 = _arch35_expert_args(layer, "w2")
-        if isinstance(kernel, NPUW4A8MXFP4MoEMethod):
+        if isinstance(kernel, (NPUW4A8MXFP4MoEMethod, NPUW4A4MXFP4MoEMethod)):
             fp4 = _get_float4_e2m1fn_x2_dtype()
             if type(fp4) is not int:
-                raise RuntimeError("MegaMoE W4A8 requires the torch_npu FP4 enum")
+                raise RuntimeError("MegaMoE MXFP4 requires the torch_npu FP4 enum")
             weight_types = {"weight1_type": fp4, "weight2_type": fp4}
+            if isinstance(kernel, NPUW4A4MXFP4MoEMethod):
+                quant_dtype = fp4
     elif not is_arch35 and isinstance(
         kernel, (NPUUnquantMoEMethod, NPUW4A8Int8MoEMethod, NPUW8A8Int8MoEMethod)
     ):
