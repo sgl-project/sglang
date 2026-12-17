@@ -110,7 +110,6 @@ from sglang.srt.entrypoints.request_headers import apply_header_overrides
 from sglang.srt.environ import envs
 from sglang.srt.function_call.core_types import ToolCallItem, ToolCallParseError
 from sglang.srt.function_call.function_call_parser import FunctionCallParser
-from sglang.srt.function_call.glm47_moe_detector import Glm47MoeDetector
 from sglang.srt.function_call.json_array_parser import JsonArrayParser
 from sglang.srt.function_call.kimik3_detector import KimiK3Detector
 from sglang.srt.function_call.utils import (
@@ -1912,11 +1911,14 @@ class OpenAIServingChat(OpenAIServingBase):
                 self._reasoning_detector.think_end_token,
             )
         )
+        full_assistant_constraint = parser.uses_full_assistant_constraint()
         key = None
         # Unconstrained automatic choice, the common case, stays unkeyed so it
         # never pays for the key.
         if not template_parser and (
-            request.tool_choice != "auto" or parser.constrains_auto_tool_choice()
+            request.tool_choice != "auto"
+            or parser.constrains_auto_tool_choice()
+            or full_assistant_constraint
         ):
             key = tool_call_constraint_key(
                 tool_call_parser=self.tool_call_parser,
@@ -1926,6 +1928,7 @@ class OpenAIServingChat(OpenAIServingBase):
                 parallel_tool_calls=request.parallel_tool_calls,
                 thinking_mode=thinking_mode,
                 stripped_excludes=stripped_excludes,
+                full_assistant_constraint=full_assistant_constraint,
             )
         if key is not None:
             cached = self._tool_call_constraint_cache.get(key)
@@ -2372,45 +2375,30 @@ class OpenAIServingChat(OpenAIServingBase):
         tool_call_constraint = None
         template_tool_parser = None
         tool_call_stop = None
-
-        # A grammar reaching its terminal state ends generation regardless of
-        # `ignore_eos`, so only install it when the request allows tool calls.
-        glm_constraint = (
-            FunctionCallParser.ToolCallParserEnum.get(self.tool_call_parser)
-            is Glm47MoeDetector
-            and envs.SGLANG_ENABLE_GLM47_FULL_ASSISTANT_CONSTRAINT.get()
-            and bool(effective_tools)
-            and request.tool_choice != "none"
-            and not any(tool.function.strict for tool in effective_tools)
-        )
-        if glm_constraint:
-            enable_thinking = (request.chat_template_kwargs or {}).get(
-                "enable_thinking"
-            )
-            parser = FunctionCallParser(effective_tools, self.tool_call_parser)
-            tool_call_constraint = parser.get_structure_constraint(
-                request.tool_choice,
-                parallel_tool_calls=request.parallel_tool_calls,
-                thinking_mode=(
-                    True if enable_thinking is None else bool(enable_thinking)
-                ),
-            )
-
-        required_parsed_natively = glm_constraint
+        required_parsed_natively = False
         kimi_k3_tool_grammar = (
             self.chat_encoding_spec == "kimi_k3" and self.tool_call_parser == "kimi_k3"
         )
         if effective_tools and request.tool_choice != "none":
-            if self.tool_call_parser and not glm_constraint:
+            if self.tool_call_parser:
                 parser = FunctionCallParser(
                     effective_tools,
                     self.tool_call_parser,
                     tokenizer=self.tokenizer_manager.tokenizer,
                 )
+                if parser.uses_full_assistant_constraint():
+                    enable_thinking = (request.chat_template_kwargs or {}).get(
+                        "enable_thinking"
+                    )
+                    constraint_thinking_mode = (
+                        True if enable_thinking is None else bool(enable_thinking)
+                    )
+                else:
+                    constraint_thinking_mode = xgrammar_reasoning
                 tool_call_constraint = self._tool_call_constraint(
                     request,
                     parser,
-                    thinking_mode=xgrammar_reasoning,
+                    thinking_mode=constraint_thinking_mode,
                     allow_auto_structural_tag=(
                         self.tokenizer_manager.config_value("grammar_backend")
                         == "xgrammar"
