@@ -292,6 +292,20 @@ class TestShortestPrefillFirst(_ServerArgsTestCase):
             queue = [self.make_req("duplicate", 1), self.make_req("other", 1024)]
             self.assertEqual(self.rank(queue, {"duplicate"}), ["other", "duplicate"])
 
+    def test_ranking_reuses_prompt_and_rematches_after_output(self):
+        req = self.make_req("r", 64)
+        cache = self.planner.tree_cache
+        with patch.object(cache, "match_prefix", wraps=cache.match_prefix) as match:
+            self.planner.calc_priority([req])
+            self.assertIs(match.call_args.args[0].key.token_ids, req.origin_input_ids)
+
+        # A retracted request can hit a prefix that extends into its output.
+        req.output_ids.extend([64, 65])
+        cache.insert(InsertParams(key=RadixKey(token_ids=array("q", range(65)))))
+        self.planner.calc_priority([req])
+        self.assertEqual(req.num_matched_prefix_tokens, 65)
+        self.assertEqual(req.origin_input_ids, array("q", range(64)))
+
     def test_a_shared_prefix_is_led_by_its_shorter_request(self):
         # long and short share 32 tokens, the dedupe threshold.
         shared = list(range(32))

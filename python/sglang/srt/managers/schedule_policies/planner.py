@@ -423,8 +423,13 @@ class SchedulePlanner:
         # In-batch prefix caching: of the requests with almost nothing cached that
         # share a prefix, only one runs, so the shared prefix is computed once.
         candidates = []
+        is_spf = isinstance(self.ranker, ShortestPrefillFirstRanker)
         for r in waiting_queue:
-            prefix_ids = r.origin_input_ids + r.output_ids
+            # Ranking only reads the IDs. Adding an empty output copies the prompt.
+            if is_spf and not r.output_ids and r.multimodal_inputs is None:
+                prefix_ids = r.origin_input_ids
+            else:
+                prefix_ids = r.origin_input_ids + r.output_ids
             self._match_for_ranking(r, prefix_ids)
             if r.prefix_len <= IN_BATCH_PREFIX_CACHING_CHECK_THRESHOLD:
                 threshold = IN_BATCH_PREFIX_CACHING_DEPRIORITIZE_THRESHOLD
