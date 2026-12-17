@@ -64,6 +64,7 @@ from sglang.multimodal_gen.runtime.managers.memory_managers.layerwise_offload_co
     RESIDENCY_POLICY_LEADING,
     RESIDENCY_POLICY_STRIDED,
 )
+from sglang.multimodal_gen.runtime.pipelines_core.lora.pipeline import LoRAPipeline
 from sglang.multimodal_gen.runtime.server_args import ServerArgs
 
 
@@ -84,6 +85,14 @@ class _FakeEvent:
 
 
 class _FakeDeviceModule:
+    @staticmethod
+    def synchronize():
+        pass
+
+    @staticmethod
+    def empty_cache():
+        pass
+
     Stream = _FakeStream
     Event = _FakeEvent
 
@@ -2267,6 +2276,145 @@ def test_layerwise_mixed_dtype_uses_run_each_use_in_its_dtype(monkeypatch):
             assert torch.equal(param, originals[name].to(use.target_dtype)), name
             assert param.dtype == use.target_dtype, name
         strategy.finish_use(comp, use, SimpleNamespace())
+
+
+class _TwoGroupLinearStack(torch.nn.Module, LayerwiseOffloadableModuleMixin):
+    layer_names = ["first", "second"]
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.first = torch.nn.ModuleList([torch.nn.Linear(4, 4) for _ in range(2)])
+        self.second = torch.nn.ModuleList([torch.nn.Linear(4, 4) for _ in range(3)])
+
+    def forward(self, x):
+        for block in [*self.first, *self.second]:
+            x = block(x)
+        return x
+
+
+@pytest.mark.parametrize("failing_group", [0, 1])
+def test_failed_disable_offload_keeps_the_module_streaming(monkeypatch, failing_group):
+    """A layer load that fails while disabling offload (e.g. a CUDA OOM) must
+    leave every layer group streaming, so later forwards still produce outputs."""
+    _patch_fake_device(monkeypatch)
+    model = _TwoGroupLinearStack()
+    x = torch.randn(2, 4)
+    expected = model(x)
+    model.configure_layerwise_offload(_server_args())
+    manager = model.layerwise_offload_managers[failing_group]
+
+    def _oom():
+        raise RuntimeError("CUDA out of memory")
+
+    monkeypatch.setattr(manager, "load_all_layers", _oom)
+    with pytest.raises(RuntimeError, match="out of memory"):
+        model.disable_offload()
+
+    assert torch.equal(model(x), expected)
+    assert all(manager.enabled for manager in model.layerwise_offload_managers)
+
+
+def test_failed_disable_releases_partially_bound_layer(monkeypatch):
+    _patch_fake_device(monkeypatch)
+    model = _TwoGroupLinearStack()
+    block = model.first[1]
+    block.weight = torch.nn.Parameter(block.weight.detach().t())
+    block.other = torch.nn.Parameter(torch.ones(4, 4).t())
+    x = torch.randn(2, 4)
+    expected = model(x)
+    model.configure_layerwise_offload(_server_args())
+    manager = model.layerwise_offload_managers[0]
+    manager.release_all()
+    original = torch.empty_strided
+    allocations = 0
+
+    def fail_second_allocation(*args, **kwargs):
+        nonlocal allocations
+        allocations += 1
+        if allocations == 2:
+            assert block.weight.numel() == 16
+            raise RuntimeError("second strided allocation")
+        return original(*args, **kwargs)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(torch, "empty_strided", fail_second_allocation)
+        with pytest.raises(RuntimeError, match="second strided allocation"):
+            model.disable_offload()
+
+    assert block.weight.numel() == block.other.numel() == 1
+    assert not manager._gpu_layers
+    assert torch.equal(model(x), expected)
+
+
+def test_failed_disable_does_not_retry_failed_courier(monkeypatch):
+    _patch_fake_device(monkeypatch)
+    model = _TwoGroupLinearStack()
+    x = torch.randn(2, 4)
+    expected = model(x)
+    model.configure_layerwise_offload(_server_args())
+    manager = model.layerwise_offload_managers[1]
+    collected = []
+
+    def collect(index):
+        collected.append(index)
+        raise RuntimeError("courier failed")
+
+    def fail_load():
+        manager._mapped_courier = SimpleNamespace(
+            pending=lambda index: True,
+            collect=collect,
+            close=lambda: None,
+            stats={
+                "layers": 0,
+                "direct_read_bytes": 0,
+                "cached_layers": 0,
+                "probes": 0,
+                "probe_fraction_sum": 0.0,
+            },
+        )
+        manager._courier_inflight.add(1)
+        raise RuntimeError("original allocation failure")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(manager, "load_all_layers", fail_load)
+        patch.setattr(
+            manager, "prefetch_layer", lambda *a, **kw: pytest.fail("retried transfer")
+        )
+        with pytest.raises(RuntimeError, match="original allocation failure"):
+            model.disable_offload()
+
+    assert collected == [1]
+    assert not manager._courier_inflight
+    assert manager._mapped_courier is None
+    assert torch.equal(model(x), expected)
+
+
+def test_lora_context_re_enables_targets_disabled_before_a_failure(monkeypatch):
+    """When disabling offload fails on one LoRA target, the targets already
+    disabled must be re-armed rather than left resident with offload off."""
+    _patch_fake_device(monkeypatch)
+    modules = {
+        name: _TwoGroupLinearStack() for name in ("transformer", "transformer_2")
+    }
+    for module in modules.values():
+        module.configure_layerwise_offload(_server_args())
+    pipeline = SimpleNamespace(modules=modules)
+    pipeline._lora_module = LoRAPipeline._lora_module.__get__(pipeline)
+
+    def _oom():
+        raise RuntimeError("CUDA out of memory")
+
+    failing = modules["transformer_2"].layerwise_offload_managers[0]
+    monkeypatch.setattr(failing, "load_all_layers", _oom)
+    with pytest.raises(RuntimeError, match="out of memory"):
+        with LoRAPipeline._temporarily_disable_offload(
+            pipeline, target="all", use_module_names_only=True
+        ):
+            pass
+
+    first = modules["transformer"]
+    assert all(manager.enabled for manager in first.layerwise_offload_managers)
+    assert all(manager._forward_hooks for manager in first.layerwise_offload_managers)
 
 
 def test_enable_offload_rearms_after_disable(monkeypatch):
