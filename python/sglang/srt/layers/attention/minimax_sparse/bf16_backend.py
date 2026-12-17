@@ -169,6 +169,14 @@ class MiniMaxBF16SparseAttnBackend(MiniMaxSparseBaseBackend):
             and self.local_blocks == 1
             and not self.fp8_attn_gemm
             and self.hisparse_coordinator is None
+            # FlashInfer scores one index head; a rank holds several when the
+            # model's index heads outnumber the attention TP ranks.
+            and max(
+                self._sparse_cfg["sparse_num_index_heads"]
+                // get_parallel().attn_tp_size,
+                1,
+            )
+            == 1
         ):
             return False
         # FlashInfer is optional (the ROCm backend inherits this constructor), so
@@ -186,8 +194,7 @@ class MiniMaxBF16SparseAttnBackend(MiniMaxSparseBaseBackend):
             if batch_invariant_prefill() or not index_topk_available(device):
                 return False
             # FlashInfer keeps its unguarded score workspace for the first stream
-            # that calls it. Every scheduler loop runs forwards on the runner's
-            # forward stream (without overlap the schedule stream is that stream).
+            # that calls it; every scheduler loop runs forwards on the forward stream.
             with torch.get_device_module(device).stream(runner.forward_stream):
                 warmup_index_topk(device)
         except Exception as err:

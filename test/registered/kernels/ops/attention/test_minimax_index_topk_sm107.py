@@ -314,13 +314,23 @@ def _routable_backend():
         local_blocks=1,
         fp8_attn_gemm=False,
         hisparse_coordinator=None,
+        _sparse_cfg={"sparse_num_index_heads": 4},
     )
 
 
+def _set_attn_tp_size(monkeypatch, attn_tp_size):
+    from sglang.srt.layers.attention.minimax_sparse import bf16_backend
+
+    parallel = types.SimpleNamespace(attn_tp_size=attn_tp_size)
+    monkeypatch.setattr(bf16_backend, "get_parallel", lambda: parallel)
+    return parallel
+
+
 def test_backend_keeps_the_triton_indexer_without_a_usable_flashinfer(
-    unusable_flashinfer,
+    unusable_flashinfer, monkeypatch
 ):
     backend_cls = _backend_cls()
+    _set_attn_tp_size(monkeypatch, 8)
     runner = types.SimpleNamespace(forward_stream=None)
     assert backend_cls._init_flashinfer_index_topk(_routable_backend(), runner) is False
 
@@ -342,8 +352,9 @@ class _FakeDeviceModule:
 
 @pytest.fixture
 def routable(monkeypatch):
-    """A backend whose FlashInfer probe passes; returns (init, warm-up streams)."""
+    """A backend whose FlashInfer probe passes: (init, warm-up streams, parallel)."""
     backend_cls = _backend_cls()  # skips where the server stack is missing
+    parallel = _set_attn_tp_size(monkeypatch, 8)
     from sglang.kernels.ops.attention.minimax_sparse.common import utils
 
     device_module = _FakeDeviceModule()
@@ -361,20 +372,23 @@ def routable(monkeypatch):
     def init():
         return backend_cls._init_flashinfer_index_topk(_routable_backend(), runner)
 
-    return init, streams
+    return init, streams, parallel
 
 
 def test_backend_warms_up_on_the_forward_stream(routable):
-    """Regression: served calls ran slower than the same calls in a benchmark.
-
-    FlashInfer gives its unguarded score workspace to the first stream that calls
-    it. The warm-up is that first call, and forwards run on the runner's forward
-    stream under every scheduler loop, so a warm-up on any other stream leaves all
-    served calls on the guarded workspace.
-    """
-    init, streams = routable
+    """Regression: a warm-up on any stream but the forward stream leaves every
+    served call on FlashInfer's slower guarded workspace."""
+    init, streams, _ = routable
     assert init() is True
     assert streams == ["forward"]
+
+
+def test_backend_keeps_the_triton_indexer_with_several_index_heads_per_rank(routable):
+    """FlashInfer scores one index head; 4 heads over 2 attention TP ranks leave 2."""
+    init, streams, parallel = routable
+    parallel.attn_tp_size = 2
+    assert init() is False
+    assert streams == []
 
 
 def test_backend_keeps_the_triton_indexer_under_deterministic_inference(
@@ -382,7 +396,7 @@ def test_backend_keeps_the_triton_indexer_under_deterministic_inference(
 ):
     from sglang.kernels.ops.attention.minimax_sparse.common import utils
 
-    init, streams = routable
+    init, streams, _ = routable
     monkeypatch.setattr(utils, "batch_invariant_prefill", lambda: True)
     assert init() is False
     assert streams == []
@@ -390,7 +404,7 @@ def test_backend_keeps_the_triton_indexer_under_deterministic_inference(
 
 def test_backend_turns_the_route_off_when_the_warmup_fails(routable, monkeypatch):
     """A build or launch failure at start-up must not reach a forward."""
-    init, _ = routable
+    init, _, _ = routable
     attempts = []
 
     def failed_warmup(device):

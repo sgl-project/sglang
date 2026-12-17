@@ -58,10 +58,8 @@ class IndexTopkPlan(msgspec.Struct, frozen=True):
 
 @lru_cache(maxsize=None)
 def _device_supported(device_index: int) -> bool:
-    # This runs in the backend constructor, which the ROCm backend inherits, and
-    # FlashInfer is an optional dependency there. No FlashInfer, a FlashInfer
-    # without msa_ops or without the indexer, and a probe that fails must all
-    # mean "not available", never an exception.
+    # FlashInfer is optional where the ROCm backend inherits the constructor that
+    # calls this, so a missing or older FlashInfer must mean False, never an exception.
     try:
         # find_spec on a dotted name imports the parents and raises
         # ModuleNotFoundError when one of them does not exist.
@@ -164,10 +162,7 @@ def _split_calls(
 
 
 def _to_device(values: list[int], device: torch.device) -> torch.Tensor:
-    """int32 values on ``device``; on a GPU, without waiting for its stream.
-
-    A copy from pageable memory makes the host wait until the stream drains.
-    """
+    # A copy from pageable memory makes the host wait until the stream drains.
     if device.type != "cuda":
         return torch.tensor(values, dtype=torch.int32, device=device)
     host = torch.tensor(values, dtype=torch.int32, pin_memory=True)
@@ -183,23 +178,14 @@ def build_index_topk_plan(
     q_lens_cpu: list[int],
     seq_lens_cpu: list[int],
 ) -> Optional[IndexTopkPlan]:
-    """Plan the FlashInfer calls of one forward from host lengths.
-
-    Nothing here waits for the GPU: the one-call path derives its metadata on the
-    device, and the split path sends its metadata in one non-blocking copy.
-
-    None keeps the Triton indexer for the whole forward: the batch is outside what
-    was measured faster on FlashInfer, or the route would make a request's
-    selection depend on its batch (deterministic inference).
-    """
+    """Plan the FlashInfer calls of one forward from host lengths, without waiting
+    for the GPU. None keeps the Triton indexer for the whole forward."""
     # Whether a request is routed follows the rest of its batch (row count, call
     # count), and the two indexers can rank fp32 near-ties differently.
     if batch_invariant_prefill():
         return None
-    # A one-token extend is a decode row (DP attention under MAX_LEN padding,
-    # mixed chunk) or a fully cached prompt. Routing it would gather the whole
-    # context of every request for one row each; that case is not measured.
-    # FlashInfer's tiled descriptors also need at least two query rows per call.
+    # One-token extends (decode rows, fully cached prompts) are not measured, and
+    # FlashInfer's tiled descriptors need at least two query rows per call.
     if min(q_lens_cpu) < 2:
         return None
     total_q = sum(q_lens_cpu)
@@ -267,11 +253,8 @@ def flashinfer_index_topk(
     k_cache: torch.Tensor,  # [max_slots, 1, 128] bf16, paged
     plan: IndexTopkPlan,
 ) -> torch.Tensor:
-    """Top-k block ids per query, [1, total_q, 16] int32.
-
-    The ids ascend with a -1 tail, like ``_topk_index_kernel`` with ``block_size_q == 1``.
-    Raises NotImplementedError when FlashInfer cannot serve the call.
-    """
+    """Top-k block ids per query, [1, total_q, 16] int32, ascending with a -1 tail
+    like ``_topk_index_kernel``. Raises when FlashInfer cannot serve the call."""
     from flashinfer.msa_ops import msa_blockscore_topk_indexer
 
     # The model's index Q is a column slice of the fused QKV projection output.
@@ -300,12 +283,8 @@ def flashinfer_index_topk(
 
 
 def warmup_index_topk(device: torch.device) -> None:
-    """Build FlashInfer's JIT module and launch its kernels once, at start-up.
-
-    Call it on the stream that serves forwards: FlashInfer gives the first stream
-    that calls it the unguarded score workspace. Raises when the build or a launch
-    fails, so the caller can keep the Triton indexer.
-    """
+    """Build FlashInfer's JIT module and launch its kernels once; raises when
+    either fails. The calling stream becomes FlashInfer's unguarded one."""
     from flashinfer.msa_ops import msa_blockscore_topk_indexer
 
     seq_len = _WARMUP_BLOCKS * _BLOCK

@@ -822,7 +822,6 @@ def flash_prefill_with_topk_index(
 
         # NotImplementedError: FlashInfer declines the call. RuntimeError: a
         # launch FlashInfer could not submit, or out of memory in the key gather.
-        # Either way this call is served by the Triton kernels below.
         try:
             return None, flashinfer_index_topk(q, k_cache, index_topk_plan)
         except (NotImplementedError, RuntimeError) as err:
