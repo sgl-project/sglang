@@ -32,11 +32,8 @@ impl MediaRef {
         if self.options.is_empty() {
             return self.source.clone();
         }
-        let sorted: std::collections::BTreeMap<&str, &Value> = self
-            .options
-            .iter()
-            .map(|(k, v)| (k.as_str(), v))
-            .collect();
+        let sorted: std::collections::BTreeMap<&str, &Value> =
+            self.options.iter().map(|(k, v)| (k.as_str(), v)).collect();
         let opts = serde_json::to_string(&sorted).unwrap_or_default();
         format!("{}\0{opts}", self.source)
     }
