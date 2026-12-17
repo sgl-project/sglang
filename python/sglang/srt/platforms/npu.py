@@ -82,6 +82,11 @@ class NPUSRTPlatform(NPUDeviceMixin, SRTPlatform):
     def get_default_speculative_draft_attention_backend(self, algorithm: str) -> str:
         return "ascend"
 
+    def get_dsv4_model_ops(self):
+        from sglang.srt.hardware_backend.npu.dsv4 import model_ops
+
+        return model_ops
+
     def get_dispatch_key_name(self) -> str:
         return "npu"
 

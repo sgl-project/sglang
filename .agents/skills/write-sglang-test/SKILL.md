@@ -26,7 +26,7 @@ This skill covers how to write and register a test. Related pages, each the home
 
 ## Core Rules
 
-1. **Always use `CustomTestCase`**, never raw `unittest.TestCase`. It runs `tearDownClass` even when `setUpClass` fails, and retries a failed test method once in CI.
+1. **For unittest, use `CustomTestCase` directly or through a fixture base.** It runs `tearDownClass` even when `setUpClass` fails, and retries a failed test method once in CI.
 2. **`tearDownClass` shuts the server down gracefully**: `terminate_and_kill_process_tree(cls.process)`, never a bare `kill_process_tree`. SIGKILL alone skips the server's userspace cleanup and leaves its GPU memory charged to the dead process; the next class then OOMs while loading weights. Guard with `hasattr`/null checks for resources `setUpClass` may not have allocated.
 3. **Reuse server fixtures**: inherit from `DefaultServerBase`, or write `setUpClass`/`tearDownClass` around `popen_launch_server`.
 4. **Mock boundaries, not SGLang behavior**: mock a slow or external dependency only when the assertion still checks an observable result, state transition, or error. A test whose only evidence is `assert_called*` mirrors its mock. Launch a real server only when inference results or lifecycle behavior are the contract under test.
@@ -156,9 +156,14 @@ if __name__ == "__main__":
     unittest.main(verbosity=3)
 ```
 
-Copy the `tearDownClass` above verbatim. For an 8B performance test, use `DEFAULT_MODEL_NAME_FOR_TEST` and `runner_config="1-gpu-large"`; `run_bench_serving` in `test_utils.py` launches a server and benchmarks it.
+Copy the `tearDownClass` above verbatim. For an 8B performance test, use `DEFAULT_MODEL_NAME_FOR_TEST` and `runner_config="1-gpu-large"`; `run_bench_server_traffic` in `test_utils.py` launches a server and benchmarks it.
 
 ### Server fixtures
+
+When extracting a shared fixture, follow the
+[coverage checks](../ci-test-audit/SKILL.md#preserve-coverage-during-refactoring).
+Keep each file's CI registration, entry point, test IDs and per-model overrides.
+Check launch arguments and teardown after both success and failed setup.
 
 For a standard server, inherit a fixture from `python/sglang/test/server_fixtures/` and override class attributes:
 
@@ -219,7 +224,7 @@ register_npu_ci(est_time=400, suite="nightly-test-8-npu-a3", nightly=True)
 
 # Temporarily disabled
 register_cuda_ci(
-    est_time=80, stage="base-b", runner_config="1-gpu-small", disabled="flaky - see #12345"
+    est_time=80, stage="base-b", runner_config="1-gpu-small", disabled="flaky - see #12345 until YYYY-MM-DD"
 )
 
 # Kernel correctness (test/registered/kernels/ops/<group>/) and benchmarks
@@ -239,7 +244,7 @@ register_cuda_ci(est_time=60, stage="base-b-diffusion-unit", runner_config="1-gp
 ## Test Placement
 
 - **Unit tests** (CPU only; no server, weights, or accelerator): `test/registered/unit/`, mirroring `python/sglang/srt/`.
-- **Kernel correctness and benchmarks**: `test/registered/kernels/{ops,benchmark}/<group>/` ([kernel-organization](../kernel-organization/SKILL.md#place-and-preserve-tests)). Helpers stay under `python/sglang/kernels/jit/`.
+- **Kernel correctness and benchmarks**: `test/registered/kernels/{ops,benchmark}/<group>/` ([kernel-organization](../kernel-organization/SKILL.md#place-and-preserve-tests)). Shared test helpers and oracles live in `sglang.test.kernels`. JIT benchmark infrastructure such as `marker` lives under `sglang.kernels.jit.benchmark`.
 - **Everything else**: a topic directory under `test/registered/`; follow where similar tests live. Hardware is a registration, never a new top-level directory.
 - **Local debugging, not CI**: `test/manual/`.
 
@@ -250,17 +255,22 @@ register_cuda_ci(est_time=60, stage="base-b-diffusion-unit", runner_config="1-gp
 ## Checklist
 
 - [ ] Every case answers "what future diff turns this red?" ([unit-test-admission](../../../.claude/rules/unit-test-admission.md))
-- [ ] Inherits from `CustomTestCase`
+- [ ] Unittest classes inherit `CustomTestCase`. Enabled files invoke `unittest.main()` or propagate the exit status of `pytest.main([__file__])` under the main guard.
 - [ ] `register_*_ci(...)` at module level, on only the backends the test needs, with the smallest model that covers it
 - [ ] Placed as in [Test Placement](#test-placement); logic that needs no server is a unit test
-- [ ] `tearDownClass` is defensive and uses `terminate_and_kill_process_tree`
+- [ ] Server fixtures handle partial setup and use `terminate_and_kill_process_tree`
 - [ ] `est_time` measured locally
 
-Run these against the new file and paste the output rather than self-attesting:
+From the repo root, set `f` to the test path. Validate the literal registrations
+and run the enabled file on its intended runner. Check the reported cases and
+skips even when the process exits successfully.
 
 ```bash
-f=<your new test file>
-grep -n "kill_process_tree" $f          # every hit must be terminate_and_kill_process_tree
-grep -n "register_.*_ci(" $f            # CUDA: stage= + runner_config=, never suite=
-grep -n "CustomTestCase\|unittest.main" $f   # both must appear
+python3 - "$f" <<'PYTHON'
+import sys
+from sglang.test.ci.ci_register import collect_tests
+
+print(collect_tests(sys.argv[1:]))
+PYTHON
+python3 "$f" -f
 ```

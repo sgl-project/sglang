@@ -58,9 +58,9 @@ class InternS1ProTextAttention(Qwen3MoeAttention):
             base=rope_theta,
             rope_scaling=rope_scaling,
         )
-        self.compatible_with_fused_kv_buffer = False
         self.use_fused_qk_norm_rope = False
-        self._used_fused_qk_norm_rope_last_call = False
+        # The parent built self.attn with its own RoPE; this model never fused the K/V store.
+        self.attn.set_rope(self.rotary_emb, allow_fused_kv_store=False)
 
     def forward_prepare_npu(
         self,

@@ -397,6 +397,28 @@ class TestMultimodalPreprocessCache(unittest.TestCase):
 
         asyncio.run(run())
 
+    def test_reclaims_past_a_flush_or_without_joining_are_private(self):
+        cache = MultimodalPreprocessCache[str, bytes](max_size_bytes=1024)
+        (owner,) = cache.lookup_or_claim_many(["key"])
+        (waiter,) = cache.lookup_or_claim_many(["key"], join=False)
+        self.assertTrue(waiter.should_compute)
+        self.assertIsNot(waiter.future, owner.future)
+        cache.complete_miss(waiter, b"private")
+        self.assertEqual(cache.get("key"), b"private")
+
+        old_generation = owner.generation
+        cache.clear()
+        (reclaim,) = cache.lookup_or_claim_many(
+            ["key"], abandoned_generation=old_generation
+        )
+        self.assertTrue(reclaim.should_compute)
+        self.assertEqual(reclaim.generation, old_generation)
+        cache.complete_miss(reclaim, b"pre-flush")
+        self.assertNotIn("key", cache)
+        (fresh,) = cache.lookup_or_claim_many(["key"])
+        self.assertTrue(fresh.should_compute)
+        self.assertNotEqual(fresh.generation, old_generation)
+
     def test_clear_starts_a_new_singleflight_generation(self):
         async def run():
             cache = MultimodalPreprocessCache[str, bytes](max_size_bytes=1024)
