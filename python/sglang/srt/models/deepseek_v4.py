@@ -5018,7 +5018,7 @@ class DeepseekV4ForCausalLM(
     # the indexer, compressor and engram reuse the leaves wq_b/wkv and are not adapted
     _lora_module_pattern = re.compile(
         r"^model\.layers\.\d+\.(?:self_attn\.(?:wq_a|wq_b|wkv|wo_a|wo_b)"
-        r"|mlp\.shared_experts\.(?:gate_up_proj|down_proj))$"
+        r"|mlp\.shared_experts\.(?:gate_up_proj|down_proj)|mlp\.experts)$"
     )
 
     def should_apply_lora(self, module_name: str) -> bool:
@@ -5027,7 +5027,12 @@ class DeepseekV4ForCausalLM(
     @staticmethod
     def get_lora_target_module_name(name: str) -> str:
         parent, _, leaf = name.rpartition(".")
-        if parent.endswith("shared_experts"):
+        parents = [
+            part
+            for part in parent.split(".")
+            if part and part != "*" and not part.isdigit()
+        ]
+        if parents and parents[-1] in ("shared_experts", "experts"):
             return {"w1": "gate_proj", "w2": "down_proj", "w3": "up_proj"}.get(
                 leaf, name
             )
@@ -5048,6 +5053,8 @@ class DeepseekV4ForCausalLM(
             "wo_b": (config.o_groups * config.o_lora_rank, config.hidden_size),
             "gate_up_proj": (config.hidden_size, 2 * shared_inter),
             "down_proj": (shared_inter, config.hidden_size),
+            "gate_up_proj_moe": (config.hidden_size, 2 * config.moe_intermediate_size),
+            "down_proj_moe": (config.moe_intermediate_size, config.hidden_size),
         }[module_name]
 
     @property
@@ -5403,6 +5410,11 @@ class DeepseekV4ForCausalLM(
         for i, layer in enumerate(layers):
             if isinstance(layer, DeepseekV4PlatformDecoderLayer):
                 layer.bind_next(layers[i + 1] if i + 1 < len(layers) else None)
+
+        # Dummy loads also need to map Engram shards before the first forward.
+        for i, layer in enumerate(layers):
+            if getattr(layer, "engram", None) is not None:
+                layer.engram.embed.finish_load(label=f"layer {i}")
 
     def precompile_kernels_after_loading(self) -> None:
         from sglang.srt.layers.moe.mega_moe import (
@@ -5956,9 +5968,6 @@ class DeepseekV4ForCausalLM(
         self.post_load_weights(is_nextn=is_nextn, weight_names=weight_names)
 
         if not is_nextn:
-            for i, layer in enumerate(self.model.layers):
-                if getattr(layer, "engram", None) is not None:
-                    layer.engram.embed.finish_load(label=f"layer {i}")
             self._prewarm_mhc_kernels()
 
     def get_embed_and_head(self):

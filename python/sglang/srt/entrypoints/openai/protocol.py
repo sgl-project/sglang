@@ -413,6 +413,7 @@ class CompletionRequest(PDRoutingFields):
     return_hidden_states: Union[bool, Literal["last"]] = False
     return_routed_experts: bool = False
     routed_experts_start_len: int = 0
+    routed_experts_session_key: Optional[str] = None
     return_cached_tokens_details: bool = False
     return_spec_tokens_details: bool = False
     return_token_ids: bool = False
@@ -1031,10 +1032,12 @@ class ChatCompletionRequest(PDRoutingFields):
     # Indices of the messages the client sent a non-empty `tools` on, including
     # user messages, whose model drops the field.
     _message_tools_indices: List[int] = PrivateAttr(default_factory=list)
+    _joined_assistant_indices: frozenset[int] = PrivateAttr(default=frozenset())
     parallel_tool_calls: bool = True
     return_hidden_states: Union[bool, Literal["last"]] = False
     return_routed_experts: bool = False
     routed_experts_start_len: int = 0
+    routed_experts_session_key: Optional[str] = None
     return_indexer_topk: bool = False
     return_outputs_via_store: bool = False
     replay_layer_splits: Optional[List[int]] = None

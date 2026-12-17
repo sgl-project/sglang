@@ -55,7 +55,7 @@ class TestStartupValidation(CustomTestCase):
             ),
             "fused MoE": (
                 [("model.layers.0.mlp", FusedMoE.__new__(FusedMoE))],
-                {"gate_up_proj", "down_proj"},
+                {"gate_up_proj_moe", "down_proj_moe"},
                 "FusedMoE",
             ),
         }
@@ -101,7 +101,7 @@ class TestStartupValidation(CustomTestCase):
             ),
         )
         manager.base_hf_config = SimpleNamespace(num_hidden_layers=1)
-        manager.target_modules = {"gate_up_proj", "down_proj"}
+        manager.target_modules = {"gate_up_proj_moe", "down_proj_moe"}
         with patch.object(manager, "set_lora_module", side_effect=lambda name, _: name):
             with self.assertRaisesRegex(ValueError, "meta_mlp routed banks"):
                 manager.init_lora_modules()

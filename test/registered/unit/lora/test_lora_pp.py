@@ -351,7 +351,12 @@ class TestStagePool(CustomTestCase):
                     max_loras_per_batch=1,
                     dtype=torch.float32,
                     max_lora_rank=2,
-                    target_modules={"gate_up_proj", "down_proj"},
+                    target_modules={
+                        "gate_up_proj",
+                        "down_proj",
+                        "gate_up_proj_moe",
+                        "down_proj_moe",
+                    },
                     base_model=model,
                     eviction_policy="lru",
                     lora_added_tokens_size=0,

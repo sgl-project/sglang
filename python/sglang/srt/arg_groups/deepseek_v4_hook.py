@@ -50,7 +50,10 @@ def _attention_is_tensor_parallel(cfg) -> bool:
 
 def _lora_requested(cfg) -> bool:
     # --lora-paths becomes enable_lora only later, in check_lora_server_args
-    return bool(cfg.enable_lora) or (cfg.enable_lora is None and bool(cfg.lora_paths))
+    enable_lora = getattr(cfg, "enable_lora", False)
+    return bool(enable_lora) or (
+        enable_lora is None and bool(getattr(cfg, "lora_paths", None))
+    )
 
 
 def _default_dsv4_attention_backend(server_args: ServerArgs) -> str:
@@ -87,6 +90,11 @@ def _resolve_engram_config(server_args: ServerArgs) -> None:
     config = EngramConfig() if raw is None else EngramConfig.from_dict(raw)
     if config.lookup == EngramLookup.PEER_READ and not get_platform().is_cuda:
         raise ValueError("--engram-config: lookup 'peer_read' needs CUDA.")
+    if config.lookup == EngramLookup.PEER_READ and cfg.enable_memory_saver:
+        raise ValueError(
+            "--engram-config: lookup 'peer_read' is incompatible with "
+            "--enable-memory-saver (CUDA VMM peer shards cannot be paused)."
+        )
     if config.lookup in (EngramLookup.REDUCE_SCATTER, EngramLookup.ALL_TO_ALL) and (
         cfg.attn_dp_size <= 1 or not get_platform().is_cuda
     ):
@@ -443,6 +451,8 @@ def validate_deepseek_v41_features(server_args: ServerArgs) -> None:
             )
 
     incompatible = (
+        # LoRA's segments cover every row of the extend; the late layers run its tail.
+        ("LoRA", _lora_requested(cfg)),
         (
             "prefill CP with the prefill CUDA graph",
             (cfg.enable_prefill_cp or cfg.attn_cp_size != 1)

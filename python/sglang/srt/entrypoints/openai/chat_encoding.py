@@ -46,6 +46,8 @@ def resolve_chat_encoding_spec(
         return "dsv4"
     if "KimiK3" in arch:
         return "kimi_k3"
+    if "ErgoForCausalLM" in arch:
+        return "ergo"
 
     # Inkling has no Jinja chat_template and uses a tiktoken base + a special-token
     # overlay + negative MM placeholders, so it can't go through apply_chat_template;
@@ -61,8 +63,8 @@ def resolve_chat_encoding_spec(
 
 def spec_supports_inline_system(spec: Optional[str]) -> bool:
     """Native encoders verified to render mid-conversation system messages in place."""
-    # K3's tokenizer renders in Python, so there is no Jinja source to probe.
-    return spec == "kimi_k3"
+    # K3's and Ergo's tokenizers render in Python, so there is no Jinja source to probe.
+    return spec in ("kimi_k3", "ergo")
 
 
 def spec_owns_reasoning_history(spec: Optional[str]) -> bool:
@@ -85,7 +87,13 @@ def spec_renders_prompt_ids(spec: Optional[str]) -> bool:
     Token-first encoders leave the text prompt empty; the MM processor
     expands their single placeholder ids rather than re-tokenizing text.
     """
-    return spec in ("inkling", "kimi_k3", "dsv41")
+    return spec in ("inkling", "kimi_k3", "dsv41", "ergo")
+
+
+def continues_final_assistant(
+    *, last_role: Optional[str], continue_final_message: bool
+) -> bool:
+    return continue_final_message and last_role == "assistant"
 
 
 def encode_simple_chat(
@@ -113,6 +121,13 @@ def encode_simple_chat(
         deepseek_recipe = DeepSeekRecipe.from_hf_tokenizer(spec, tokenizer)
         return deepseek_recipe.encode(
             {"messages": list(messages), "thinking": thinking_mode == "thinking"}
+        )
+
+    if spec == "ergo":
+        from sglang.srt.entrypoints.openai import serving_ergo
+
+        return serving_ergo.encode_messages(
+            messages, tokenizer=tokenizer, thinking=thinking_mode == "thinking"
         )
 
     if spec == "dsv32":

@@ -10,6 +10,7 @@ import triton
 import triton.language as tl
 
 from sglang.kernels.arch import current_arch
+from sglang.kernels.ops.activation.activation import relu2
 from sglang.kernels.ops.activation.silu_and_mul_clamp import silu_and_mul_clamp
 from sglang.kernels.ops.moe.dsv4 import silu_and_mul_masked_post_quant
 from sglang.kernels.ops.moe.triton_pad_expert_counts import pad_expert_counts
@@ -68,6 +69,7 @@ if TYPE_CHECKING:
         StandardCombineInput,
         StandardDispatchOutput,
     )
+    from sglang.srt.lora.lora_moe_runners import LoRAHooks
 
 _is_hip = is_hip()
 _is_npu = is_npu()
@@ -151,7 +153,8 @@ def _estimate_masked_standard_layout_peak_bytes(
     gateup_row_bytes = gateup_size * torch.bfloat16.itemsize
     down_output_row_bytes = quant_info.w2_weight.shape[1] * torch.bfloat16.itemsize
     input_row_bytes = hidden_size * activation_dtype.itemsize
-    down_input_row_bytes = gateup_size // 2 * activation_dtype.itemsize
+    down_input_size = gateup_size // 2 if runner_config.is_gated else gateup_size
+    down_input_row_bytes = down_input_size * activation_dtype.itemsize
 
     if activation_dtype == torch.bfloat16:
         input_scale_row_bytes = 0
@@ -163,7 +166,7 @@ def _estimate_masked_standard_layout_peak_bytes(
             torch.uint8.itemsize if packed_scales else torch.float32.itemsize
         )
         input_scale_row_bytes = ceil_div(hidden_size, block_k) * scale_item_bytes
-        down_scale_row_bytes = ceil_div(gateup_size // 2, block_k) * scale_item_bytes
+        down_scale_row_bytes = ceil_div(down_input_size, block_k) * scale_item_bytes
 
     # Graph capture skips dispose_tensor, so the runner input remains live
     # through activation and the down GEMM. Use the same bound during warmup
@@ -270,6 +273,56 @@ def _get_compact_all_tokens(
     )
 
 
+def _lora_route_rows(running_state: dict) -> torch.Tensor:
+    """The runner row of each route (t, k), flattened to [T * K]. A dropped
+    route (-1 expert id) maps to row 0; its LoRA delta is zero."""
+    topk_ids = running_state["topk_ids"].view(-1)
+    src2dst = running_state["src2dst"].view(-1)
+    return torch.where(topk_ids < 0, 0, src2dst).to(torch.int64)
+
+
+def _add_gate_up_lora(
+    hooks: LoRAHooks,
+    running_state: dict,
+    gateup_rows: torch.Tensor,
+    route_rows: torch.Tensor,
+) -> torch.Tensor:
+    """Add the up-projection LoRA delta to the GEMM1 rows [R, I] before the
+    activation; return the activated routes [T * K, I] the down LoRA reads."""
+    topk_ids = running_state["topk_ids"]
+    num_cols = gateup_rows.shape[-1]
+    # The hooks work in the token-major [T, K, *] layout of the Triton runner.
+    delta = gateup_rows.new_zeros((*topk_ids.shape, num_cols))
+    hooks.after_gate_up(
+        running_state["lora_hidden_states"],
+        delta,
+        running_state["topk_weights"],
+        topk_ids,
+    )
+    gateup_rows.index_add_(0, route_rows, delta.view(-1, num_cols))
+    del delta
+    routed_act = gateup_rows.index_select(0, route_rows)
+    return relu2(routed_act, routed_act, fast_math=False)
+
+
+def _add_down_lora(
+    hooks: LoRAHooks,
+    running_state: dict,
+    down_rows: torch.Tensor,
+    route_rows: torch.Tensor,
+    routed_act: torch.Tensor,
+) -> None:
+    """Add the down-projection LoRA delta to the GEMM2 rows [R, H]."""
+    topk_weights = running_state["topk_weights"]
+    topk_ids = running_state["topk_ids"]
+    hidden_size = down_rows.shape[-1]
+    delta = down_rows.new_zeros((*topk_ids.shape, hidden_size))
+    # Runner rows are unweighted (the combine or the model's route finalizer
+    # weights them), so the hook's routed weight is one.
+    hooks.after_down(routed_act, delta, torch.ones_like(topk_weights), topk_ids)
+    down_rows.index_add_(0, route_rows, delta.view(-1, hidden_size))
+
+
 @dataclass
 class DeepGemmRunnerInput(RunnerInput):
     hidden_states: torch.Tensor
@@ -364,8 +417,10 @@ class DeepGemmRunnerCore(MoeRunnerCore):
             )
         # SiTU (Kimi K3) is applied outside the GEMMs in python, so it only
         # needs the masked-gemm activation site to branch (see _run_masked_gemm).
-        assert self.config.activation in ("silu", "situ")
-        assert self.config.is_gated
+        if self.config.is_gated:
+            assert self.config.activation in ("silu", "situ")
+        else:
+            assert self.config.activation == "relu2"
         self.swiglu_limit = self.config.swiglu_limit
         # SM120's contiguous GEMM only consumes standard-layout activations, so
         # it opts out of swizzle regardless of the a2a backend.
@@ -388,6 +443,12 @@ class DeepGemmRunnerCore(MoeRunnerCore):
             if not runner_input.use_masked_gemm
             else None
         )
+        # build_lora_hooks returns empty hooks for a batch with no active adapter.
+        if hooks is not None and hooks.after_gate_up is None:
+            assert hooks.after_down is None
+            hooks = None
+        if hooks is not None:
+            self._check_lora_hooks_supported(running_state)
         with deep_gemm_wrapper.contiguous_layout_alignment_scope(alignment):
             if not runner_input.use_masked_gemm:
                 if weight_dtype == torch.bfloat16:
@@ -396,7 +457,7 @@ class DeepGemmRunnerCore(MoeRunnerCore):
                     )
                 else:
                     hidden_states = self._run_contiguous_gemm(
-                        runner_input, quant_info, running_state
+                        runner_input, quant_info, running_state, hooks
                     )
             else:
                 if weight_dtype == torch.bfloat16:
@@ -405,15 +466,44 @@ class DeepGemmRunnerCore(MoeRunnerCore):
                     )
                 else:
                     hidden_states = self._run_masked_gemm(
-                        runner_input, quant_info, running_state
+                        runner_input, quant_info, running_state, hooks
                     )
         return DeepGemmRunnerOutput(hidden_states=hidden_states)
+
+    @staticmethod
+    def check_lora_supported(
+        config: MoeRunnerConfig, weight_dtype: torch.dtype
+    ) -> None:
+        """Called when the LoRA wrapper is built, so these setups fail at startup."""
+        if config.is_gated or weight_dtype == torch.bfloat16:
+            raise NotImplementedError(
+                "DeepGEMM MoE LoRA supports non-gated ReLU2 experts with FP8 "
+                "weights only"
+            )
+        if config.inplace:
+            raise NotImplementedError(
+                "DeepGEMM MoE LoRA reads the BF16 input rows, which an inplace "
+                "MoE disposes during pre-permute"
+            )
+
+    @staticmethod
+    def _check_lora_hooks_supported(running_state: dict) -> None:
+        if "src2dst" not in running_state:
+            raise NotImplementedError(
+                "DeepGEMM MoE LoRA requires the Standard dispatcher's route map"
+            )
+        if running_state.get("down_gemm_overlap_args") is not None:
+            raise NotImplementedError(
+                "DeepGEMM MoE LoRA adds to the down rows after the GEMM, "
+                "which down-GEMM/combine overlap would already have sent"
+            )
 
     def _run_contiguous_gemm(
         self,
         runner_input: DeepGemmRunnerInput,
         quant_info: DeepGemmMoeQuantInfo,
         running_state: dict,
+        hooks: Optional[LoRAHooks] = None,
     ) -> torch.Tensor:
         from sglang.kernels.ops.activation.silu_and_mul_clamp import (
             silu_and_mul_contig_post_quant,
@@ -485,7 +575,22 @@ class DeepGemmRunnerCore(MoeRunnerCore):
         dispose_tensor(hidden_states)
         dispose_tensor(hidden_states_scale)
 
-        if self.config.activation == "situ":
+        if not self.config.is_gated:
+            from sglang.kernels.ops.quantization import fp8_kernel as _fk
+
+            if hooks is not None:
+                route_rows = _lora_route_rows(running_state)
+                routed_act = _add_gate_up_lora(
+                    hooks, running_state, gateup_output, route_rows
+                )
+            relu2(gateup_output, gateup_output, fast_math=False)
+            u = deep_gemm_wrapper.DEEPGEMM_SCALE_UE8M0
+            kw = dict(column_major_scales=u, scale_tma_aligned=u, scale_ue8m0=u)
+            down_input_fp8, down_input_scale = _fk.sglang_per_token_group_quant_fp8(
+                gateup_output, scale_block_size, **kw
+            )
+            del gateup_output
+        elif self.config.activation == "situ":
             situ_beta = self.config.gemm1_alpha
             situ_linear_beta = self.config.gemm1_clamp_limit
             assert situ_beta is not None and situ_linear_beta is not None
@@ -654,6 +759,8 @@ class DeepGemmRunnerCore(MoeRunnerCore):
             recipe_a=recipe_a_down,
             recipe_b=recipe_b_down,
         )
+        if hooks is not None:
+            _add_down_lora(hooks, running_state, down_output, route_rows, routed_act)
         if trace_deepep_v2_contig:
             torch.cuda.synchronize()
             logger.warning("DeepEP v2 expanded contig down GEMM returned")
@@ -694,8 +801,10 @@ class DeepGemmRunnerCore(MoeRunnerCore):
 
         dispose_tensor(hidden_states)
 
-        # Act: (M, N) -> (M, N/2)
-        if not _is_musa:
+        # Act: (M, N) -> (M, N/2), or in place for non-gated experts.
+        if not self.config.is_gated:
+            down_input = relu2(gateup_output, gateup_output, fast_math=False)
+        elif not _is_musa:
             down_input = torch.empty(
                 (
                     all_tokens,
@@ -732,6 +841,7 @@ class DeepGemmRunnerCore(MoeRunnerCore):
         runner_input: DeepGemmRunnerInput,
         quant_info: DeepGemmMoeQuantInfo,
         running_state: dict,
+        hooks: Optional[LoRAHooks] = None,
     ) -> torch.Tensor:
         from sglang.srt.layers import deep_gemm_wrapper
 
@@ -825,7 +935,20 @@ class DeepGemmRunnerCore(MoeRunnerCore):
             swiglu_limit_arg = self.swiglu_limit
 
         # Act.
-        if self.config.activation == "situ":
+        if not self.config.is_gated:
+            from sglang.kernels.ops.moe.ep_moe_kernels import relu2_masked_post_quant
+
+            if hooks is not None:
+                route_rows = _lora_route_rows(running_state)
+                routed_act = _add_gate_up_lora(
+                    hooks, running_state, gateup_output.view(-1, n), route_rows
+                )
+            tma = deep_gemm_wrapper.ENABLE_JIT_DEEPGEMM
+            u = deep_gemm_wrapper.DEEPGEMM_SCALE_UE8M0
+            kw = dict(masked_m=masked_m, group_size=scale_block_size)
+            kw |= dict(scale_tma_aligned=tma, scale_ue8m0=u)
+            down_input, down_input_scale = relu2_masked_post_quant(gateup_output, **kw)
+        elif self.config.activation == "situ":
             scale_block_size = 128
             down_input, down_input_scale = _varlen_deep_gemm_situ_mul_quant(
                 gateup_output,
@@ -918,6 +1041,14 @@ class DeepGemmRunnerCore(MoeRunnerCore):
             recipe_b=recipe_b_down,
             **gemm_overlap_args_dict,
         )
+        if hooks is not None:
+            _add_down_lora(
+                hooks,
+                running_state,
+                down_output.view(-1, down_output.shape[-1]),
+                route_rows,
+                routed_act,
+            )
         if trace_deepep_v2_masked:
             torch.cuda.synchronize()
             logger.warning("DeepEP v2 masked runner down GEMM returned")
@@ -964,18 +1095,18 @@ class DeepGemmRunnerCore(MoeRunnerCore):
         )
         dispose_tensor(hidden_states)
 
-        down_input = torch.empty(
-            (
-                gateup_output.shape[0],
-                gateup_output.shape[1],
-                gateup_output.shape[2] // 2,
-            ),
-            device=hidden_states_device,
-            dtype=torch.bfloat16,
-        )
-
         # Act
-        silu_and_mul_masked_fwd(gateup_output, down_input, masked_m)
+        if self.config.is_gated:
+            down_input = torch.empty(
+                (num_groups, m, n // 2),
+                device=hidden_states_device,
+                dtype=torch.bfloat16,
+            )
+            silu_and_mul_masked_fwd(gateup_output, down_input, masked_m)
+        else:
+            from sglang.kernels.ops.moe.ep_moe_kernels import relu2_masked_fwd_
+
+            down_input = relu2_masked_fwd_(gateup_output, masked_m)
         del gateup_output
 
         # GroupGemm-1
@@ -1292,6 +1423,19 @@ def post_permute_deep_gemm_to_standard(
     topk_weights = running_state["topk_weights"]
 
     src2dst = running_state["src2dst"]
+
+    if runner_config.no_combine:
+        # Unweighted [tokens, top_k, hidden] routes; remote (-1) slots stay 0.
+        rows = runner_output.hidden_states.view(-1, hidden_states_shape[1])
+        if runner_config.no_combine_rows:
+            return StandardCombineInput(
+                hidden_states=rows, route_index=src2dst.view_as(topk_ids)
+            )
+        route_out = rows[src2dst.view(-1).clamp_min(0).to(torch.int64)].view(
+            *topk_ids.shape, hidden_states_shape[1]
+        )
+        route_out.masked_fill_((topk_ids < 0).unsqueeze(-1), 0)
+        return StandardCombineInput(hidden_states=route_out)
 
     with use_symmetric_memory(
         get_parallel().tp_group, disabled=not is_allocation_symmetric()
@@ -1767,7 +1911,7 @@ def pre_permute_deepep_v2_to_deep_gemm(
             "activation scales or BF16 dispatch output, but the dispatch "
             f"output carried {hidden_states.dtype} without scales."
         )
-    assert runner_config.activation == "silu"
+    assert runner_config.activation in ("silu", "relu2")
 
     if is_expanded:
         if psum_num_recv_tokens_per_expert is None:

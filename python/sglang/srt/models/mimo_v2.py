@@ -107,6 +107,7 @@ from sglang.srt.runtime_context import (
     get_exec,
     get_flags,
     get_forward,
+    get_lora,
     get_parallel,
 )
 from sglang.srt.utils import LazyValue, ceil_align
@@ -1614,6 +1615,7 @@ class MiMoV2ForCausalLM(nn.Module, AudioEncoderMixin):
         params_dict = dict(self.named_parameters())
         skipped_mtp_weights = False
         deferred_qkv_scale_inv: Dict[str, torch.Tensor] = {}
+        loaded_o_proj_layer_ids = set()
 
         for name, loaded_weight in weights:
             is_vision_weight = name.startswith(self._VISION_WEIGHT_PREFIXES)
@@ -1744,6 +1746,9 @@ class MiMoV2ForCausalLM(nn.Module, AudioEncoderMixin):
                 elif name.endswith(".weight"):
                     loaded_weight = loaded_weight.view(torch.int8)
 
+            if name.endswith("self_attn.o_proj.weight"):
+                loaded_o_proj_layer_ids.add(layer_id)
+
             # Support fused qkv_proj checkpoint (Pro format)
             if "qkv_proj" in name:
                 if name in params_dict:
@@ -1839,9 +1844,9 @@ class MiMoV2ForCausalLM(nn.Module, AudioEncoderMixin):
                 model=self,
             )
 
-        self._fold_attention_value_scale_into_o_proj()
+        self._fold_attention_value_scale_into_o_proj(loaded_o_proj_layer_ids)
 
-    def _fold_attention_value_scale_into_o_proj(self) -> None:
+    def _fold_attention_value_scale_into_o_proj(self, layer_ids) -> None:
         """Fold ``attention_value_scale`` into the o_proj weights.
 
         Attention is linear in V: ``softmax(qk) @ (s*V) == s * (softmax(qk) @ V)``,
@@ -1851,13 +1856,21 @@ class MiMoV2ForCausalLM(nn.Module, AudioEncoderMixin):
         o_proj weights; quantized ones keep the runtime multiply. KV caches
         then hold unscaled V, which stays self-consistent because every
         consumer of V goes through this layer's (folded) o_proj.
+
+        Only the o_proj weights loaded by this call are scaled: an online
+        weight update calls load_weights once per bucket, and rescaling every
+        layer on each call would compound the scale on already-folded weights.
         """
         v_scale = getattr(self.config, "attention_value_scale", None)
         if v_scale is None:
             return
+        # An o_proj LoRA delta reads the unscaled attention output, so a folded o_proj would
+        # leave the adapter 1/v_scale too strong.
+        if get_lora().enable_lora or get_lora().lora_paths:
+            return
         folded = skipped = 0
-        for layer in self.model.layers:
-            attn = layer.self_attn
+        for layer_id in layer_ids:
+            attn = self.model.layers[layer_id].self_attn
             weight = attn.o_proj.weight
             if weight.dtype in (torch.float16, torch.bfloat16, torch.float32):
                 weight.data.mul_(v_scale)
