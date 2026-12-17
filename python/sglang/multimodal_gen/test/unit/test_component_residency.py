@@ -1324,7 +1324,7 @@ class _Stage:
         return self.uses
 
 
-def test_reports_components_with_mixed_use_dtypes():
+def test_reports_components_with_mixed_use_dtypes_during_warmup():
     encode = _Stage(ComponentUse("encode", "vae", target_dtype=torch.float32))
     decode = _Stage(ComponentUse("decode", "vae", target_dtype=torch.bfloat16))
     denoise = _Stage(
@@ -2173,7 +2173,7 @@ def test_component_offload_restores_cpu_after_failed_device_transfer():
     move.assert_called_once_with("cpu", non_blocking=False)
 
 
-def test_placement_modules_include_lazy_request_components():
+def test_placement_modules_include_lazy_request_components_with_minimal_args():
     pipeline_module = torch.nn.Linear(2, 2)
     stale_seen_module = torch.nn.Linear(2, 2)
     lazy_module = torch.nn.Linear(2, 2)
