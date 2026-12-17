@@ -3,6 +3,7 @@ import triton
 import triton.language as tl
 
 from sglang.kernels.jit.utils import cache_once, is_arch_support_pdl, load_jit
+from sglang.kernels.ops.mamba.inkling2_sconv_rb import rowblock_verify
 from sglang.srt.utils import is_hip
 
 _is_hip = is_hip()
@@ -454,6 +455,7 @@ def short_convolution(
     track_indices: torch.Tensor | None = None,
     window: torch.Tensor | None = None,
     window_rows: torch.Tensor | None = None,
+    uniform_verify_width: int | None = None,
 ) -> torch.Tensor:
     """With window (MTP verify, [batch, tokens, W - 1, D]), also saves each row's
     conv window like save_intermediate_conv_windows: at window[window_rows[seq]]
@@ -468,6 +470,19 @@ def short_convolution(
         assert x.is_cuda and x.stride(-1) == 1
         assert cache.ndim == 3 and cache.shape[1:] == (width - 1, x.shape[1])
         assert (track_mask is None) == (track_indices is None)
+        if (
+            uniform_verify_width is not None
+            and not decode
+            and not dynamic
+            and use_residual
+            and track_mask is None
+            and rowblock_verify(
+                x, weight, cache, metadata, window, output,
+                uniform_verify_width=uniform_verify_width,
+                window_rows=window_rows,
+            )
+        ):  # fmt: skip
+            return output
         if not decode and window is None and x.shape[0] >= PREFILL_MIN_ROWS:
             _sconv_prefill_kernel[
                 (triton.cdiv(x.shape[0], 16), triton.cdiv(x.shape[1], 128))
