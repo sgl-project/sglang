@@ -227,6 +227,8 @@ def _local_stage(is_last_rank):
     stage.copy_stream = copy_stream
     stage.copy_stream_ctx = stage.device_module.stream(copy_stream)
     stage.schedule_stream = _Stream("schedule")
+    # SGLANG_PP_COMM_OVERLAP off: PP comm runs on the current stream.
+    stage.pp_comm_stream, stage.pp_comm_stream_ctx = None, contextlib.nullcontext()
     stage._pp_local_outputs = {}
     # A receive no send matches, or a send no stage receives, hangs the ring.
     stage._pp_recv_dict_from_prev_stage = mock.Mock(side_effect=AssertionError)
@@ -285,6 +287,7 @@ def _run_loop(is_last_rank, kv_writes, hf_config=None):
     copy_stream.wait_stream = lambda stream: None
     stage.forward_stream_ctx = device.stream(forward_stream)
     stage.copy_stream, stage.copy_stream_ctx = copy_stream, device.stream(copy_stream)
+    stage.pp_comm_stream_ctx = contextlib.nullcontext()
     stage.pp_group = SimpleNamespace(is_last_rank=is_last_rank, cpu_group=None)
     stage.pp_loop_size = 2
     stage.mbs, stage.mb_metadata = [None, None], [None, None]
@@ -402,6 +405,37 @@ class TestLocalResult(CustomTestCase):
         # Behind the copy out of the forward's buffers and the forward itself.
         self.assertIs(completion.stream, stage.copy_stream)
         self.assertEqual(completion.after, [ready, forward_done])
+
+    def test_next_proxy_receive_waits_for_the_forward_like_the_ring(self):
+        """The output send made the comm stream wait for the micro-batch's forward,
+        so the next proxy receive and its TP all-gather never ran beside that
+        forward's TP all-reduces. A kept result must keep that wait."""
+        for local in (True, False):
+            with self.subTest(local=local):
+                stage = _local_stage(is_last_rank=True)
+                stage._pp_send_dict_to_next_stage = functools.partial(
+                    SchedulerPPMixin._pp_send_dict_to_next_stage, stage
+                )
+                stage._pp_tensor_dict_inbox, stage.attn_tp_group = {}, None
+                waited_at_recv = []
+
+                def recv_tensor_dict(all_gather_group):
+                    waited_at_recv.append(list(stage.device_module.current.waited))
+                    return {"__msg_type__": "proxy"}
+
+                stage.pp_group = SimpleNamespace(
+                    is_first_rank=False,
+                    is_last_rank=True,
+                    send_tensor_dict=lambda **kwargs: [],
+                    recv_tensor_dict=recv_tensor_dict,
+                )
+                ready = object()
+                meta = PPBatchMetadata(can_run_cuda_graph=False, pd_local_result=local)
+                kept = PPProxyTensors({"next_token_ids": torch.tensor([7])})
+                queue = deque([(ready, kept)])
+                _exchange(stage, 1, 0, 1, [_local_batch(), None], [meta, None], queue)
+                stage._pp_recv_proxy_tensors()
+                self.assertEqual(waited_at_recv, [[ready]])
 
     def test_last_stage_copies_the_outputs_it_keeps(self):
         """Kept for pp_loop_size - 1 iterations, they must not alias buffers a
