@@ -8,10 +8,8 @@ An oversized proxy must fall back to NCCL send/recv on both sides without
 consuming a slot.
 
 Three stages then cover a middle stage, which updates the proxy it received in
-place and sends that same tensor on, with the copy out of the received slot
-held back on its tx stream: a credit posted when the forward ends, rather than
-when the proxy leaves the slot, lets the first stage overwrite the slot and the
-last stage sees a payload mixed from two micro-batches.
+place. Delayed puts exercise local slot reuse. An oversized relay must snapshot
+aliases before the incoming slot is reused and leave the RMA sequence intact.
 
 Run directly with:
     CUDA_VISIBLE_DEVICES=0,1,2 python3 \
@@ -76,21 +74,23 @@ def _send_all(
 ) -> None:
     for index, num_tokens in enumerate(_TOKENS):
         source = _proxy(index, num_tokens, device)
-        ready = torch.cuda.Event()
-        ready.record()
-        sent = transport.send(source, ready_event=ready)
-        assert not sent.fell_back
-        for work in sent.works:
+        transport.prepare_proxy_on_forward_stream(source)
+        ready = torch.cuda.current_stream().record_event()
+        works, fallback = transport.submit_staged_send(ready_event=ready)
+        assert fallback is None
+        for work in works:
             work.wait()
-        torch.cuda.current_stream().wait_event(sent.sources_read)
         for value in source.values():
             if isinstance(value, torch.Tensor):
                 value.fill_(-7)
     if oversized_tail:
         oversized = {"hidden_states": torch.zeros(_SLOT_BYTES, device=device)}
-        sent = transport.send(oversized, ready_event=None)
-        assert sent.fell_back and sent.sources_read is None
-        for work in sent.works:
+        transport.prepare_proxy_on_forward_stream(oversized)
+        works, fallback = transport.submit_staged_send(
+            ready_event=torch.cuda.current_stream().record_event()
+        )
+        assert fallback is not None
+        for work in works:
             work.wait()
     torch.cuda.synchronize()
 
@@ -128,33 +128,43 @@ def _relay_all(
     """Middle stage: update each received proxy in place, as a forward's fused
     residual update does, and send that same tensor on."""
     forward_stream = torch.cuda.Stream(device=device)
-    for _ in _TOKENS:
+    for index in range(len(_TOKENS)):
         received = transport.recv()
         assert received is not None
         tensors, ready = received
         forward_stream.wait_event(ready)
         with torch.cuda.stream(forward_stream):
             _relay_update(tensors)
-            consumed = torch.cuda.Event()
-            consumed.record(forward_stream)
+            if index == 1:
+                tensors["oversized"] = torch.zeros(_SLOT_BYTES, device=device)
+            transport.prepare_proxy_on_forward_stream(tensors)
+            consumed = forward_stream.record_event()
         transport.release_recv_slot(consumed_event=consumed)
-        # Keep the copy out of the received slot behind a long wait: a credit
-        # posted for the forward alone lets the first stage overwrite the slot
-        # while this proxy is still in it.
+        # Delay the put past the next forward to exercise local slot reuse.
         with torch.cuda.stream(tx_stream):
             torch.cuda._sleep(_READ_DELAY_CYCLES)
-        sent = transport.send(tensors, ready_event=consumed)
-        assert not sent.fell_back
-        for work in sent.works:
+        works, fallback = transport.submit_staged_send(ready_event=consumed)
+        if index == 1:
+            assert fallback is not None
+            snapshot = fallback["hidden_states"]
+        else:
+            assert fallback is None
+        for work in works:
             work.wait()
     torch.cuda.synchronize()
+    expected = _proxy(1, _TOKENS[1], device)
+    _relay_update(expected)
+    torch.testing.assert_close(snapshot, expected["hidden_states"])
 
 
 def _recv_relayed(transport: PPProxyRmaTransport, device: torch.device) -> None:
     forward_stream = torch.cuda.Stream(device=device)
     copies = []
-    for _ in _TOKENS:
+    for index in range(len(_TOKENS)):
         received = transport.recv()
+        if index == 1:
+            assert received is None
+            continue
         assert received is not None
         tensors, ready = received
         forward_stream.wait_event(ready)
@@ -169,8 +179,9 @@ def _recv_relayed(transport: PPProxyRmaTransport, device: torch.device) -> None:
             consumed.record(forward_stream)
         transport.release_recv_slot(consumed_event=consumed)
     forward_stream.synchronize()
-    for index, (num_tokens, copy) in enumerate(zip(_TOKENS, copies)):
-        expected = _proxy(index, num_tokens, device)
+    indices = [i for i in range(len(_TOKENS)) if i != 1]
+    for index, copy in zip(indices, copies, strict=True):
+        expected = _proxy(index, _TOKENS[index], device)
         _relay_update(expected)
         _assert_proxy_equal(copy, expected)
 

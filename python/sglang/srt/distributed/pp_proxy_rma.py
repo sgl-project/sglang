@@ -1,7 +1,7 @@
 """Pipeline-parallel proxy transport over NCCL one-sided RMA.
 
-The sender copies a stage's proxy tensors into one slot of a symmetric NCCL
-window and writes the slot into the same slot of the next stage's window with
+The forward packs a stage's proxy tensors into one slot of a symmetric NCCL
+window. A separate TX stream writes the slot into the next stage's window with
 ``ncclPutSignal``. The receiver's stream waits for the signal and the next
 forward reads the tensors in place; ``ncclSignal`` returns the slot once that
 forward is done and, on a middle stage, once the proxy the forward exports out
@@ -92,15 +92,10 @@ class _ProxyLayout(msgspec.Struct, frozen=True):
     entries: Dict[str, Any] = {}
 
 
-class RmaProxySend(msgspec.Struct, frozen=True):
-    """One proxy send: the CPU works to commit, the tx-stream event after which
-    the source tensors may be overwritten, whether the caller must still send
-    the tensors over NCCL send/recv, and the tensors to send in that case."""
-
-    works: List[P2PWork]
-    sources_read: Optional[torch.cuda.Event]
-    fell_back: bool
-    tensors: Dict[str, Any]
+class _StagedProxy(msgspec.Struct, frozen=True):
+    layout: _ProxyLayout
+    nbytes: int
+    fallback: Optional[Dict[str, Any]] = None
 
 
 def _plan_layout(
@@ -138,7 +133,7 @@ class PPProxyRmaTransport:
 
     Every rank of the PP group constructs it (window registration is
     collective). Sends and receives must pair up in order, as for the NCCL
-    send/recv path: one ``recv`` and one ``release_recv_slot`` per ``send``.
+    send/recv path: one receive and release per submitted proxy.
     """
 
     def __init__(
@@ -184,9 +179,8 @@ class PPProxyRmaTransport:
         self._connect_ring()
         self._tx_seq = 0
         self._holds_recv_slot = False
-        # Credit for the received slot, posted once nothing reads the slot.
-        self._pending_credit: Optional[torch.cuda.Event] = None
-        self._fallback_sources: Optional[Dict[str, Any]] = None
+        self._slot_free: List[Optional[torch.cuda.Event]] = [None] * num_slots
+        self._staged: Optional[_StagedProxy] = None
         logger.info(
             f"PP proxy NCCL RMA transport on pp rank {pp_group.rank_in_group}: "
             f"{num_slots} slots of {self._slot_bytes / (1 << 20):.1f} MiB, "
@@ -256,13 +250,9 @@ class PPProxyRmaTransport:
     def slot_bytes(self) -> int:
         return self._slot_bytes
 
-    def send(
-        self,
-        tensors: Dict[str, Any],
-        *,
-        ready_event: Optional[torch.cuda.Event],
-    ) -> RmaProxySend:
-        """Send ``tensors`` to the next stage once ``ready_event`` fires."""
+    def prepare_proxy_on_forward_stream(self, tensors: Dict[str, Any]) -> None:
+        """Snapshot the proxy before the forward releases its inputs or replays."""
+        assert self._staged is None, "previous proxy was not submitted"
         entries, copies, nbytes = _plan_layout(tensors, self._device)
         if nbytes > self._slot_bytes:
             logger.warning_once(
@@ -270,40 +260,58 @@ class PPProxyRmaTransport:
                 f"{self._slot_bytes / (1 << 20):.1f} MiB RMA slot and falls back "
                 "to NCCL send/recv; raise --pp-rma-proxy-slot-mb to avoid it"
             )
-            works = self._send_layout(_ProxyLayout(slot=None))
-            # The caller's NCCL send reads the sources on a stream this
-            # transport cannot observe, so a proxy exported out of the received
-            # slot has to leave it before the slot's credit goes back.
-            tensors, sources_read = self._copy_out_recv_slot(tensors, ready_event)
-            self._post_recv_credit(sources_read)
-            return RmaProxySend(
-                works=works,
-                sources_read=sources_read,
-                fell_back=True,
-                tensors=tensors,
+            # NCCL may still be reading an in-place residual when the upstream
+            # stage reuses its slot. Copy aliases before returning the credit.
+            window_ptr = self._buffer.untyped_storage().data_ptr()
+            fallback = {
+                key: (
+                    value.clone()
+                    if isinstance(value, torch.Tensor)
+                    and value.untyped_storage().data_ptr() == window_ptr
+                    else value
+                )
+                for key, value in tensors.items()
+            }
+            self._staged = _StagedProxy(_ProxyLayout(slot=None), 0, fallback)
+            return
+
+        slot = self._tx_seq % self._num_slots
+        if copies:
+            from sglang.srt.model_executor.runner_utils.buffers import (
+                _grouped_foreach_copy_,
             )
 
-        seq = self._tx_seq
-        self._tx_seq += 1
-        slot = seq % self._num_slots
-        works = self._send_layout(_ProxyLayout(slot=slot, entries=entries))
+            # Local reuse waits only for the previous put from this slot.
+            # Remote reuse is fenced separately on the TX stream.
+            free = self._slot_free[slot]
+            if free is not None:
+                torch.cuda.current_stream(self._device).wait_event(free)
+            _grouped_foreach_copy_(
+                [_slot_view(self._send_slots[slot], entry) for _, entry in copies],
+                [source for source, _ in copies],
+            )
+        self._staged = _StagedProxy(_ProxyLayout(slot, entries), nbytes)
+
+    def submit_staged_send(
+        self, *, ready_event: torch.cuda.Event
+    ) -> Tuple[List[P2PWork], Optional[Dict[str, Any]]]:
+        """Send the layout and enqueue RMA, or return tensors for NCCL send/recv."""
+        staged = self._staged
+        assert staged is not None, "proxy was not prepared"
+        self._staged = None
+        works = self._send_layout(staged.layout)
+        slot = staged.layout.slot
+        if slot is None:
+            return works, staged.fallback
+
         stream = self._tx_stream
-        send_slot = self._send_slots[slot]
         with torch.cuda.stream(stream):
-            if ready_event is not None:
-                stream.wait_event(ready_event)
-            # Stream order already frees the local slot: its previous put ran here.
-            for source, entry in copies:
-                _slot_view(send_slot, entry).copy_(source)
-                source.record_stream(stream)
-            sources_read = torch.cuda.Event()
-            sources_read.record(stream)
-            if seq >= self._num_slots:
-                # Credit: the next stage has finished reading this slot's last use.
+            stream.wait_event(ready_event)
+            if self._tx_seq >= self._num_slots:
                 self._comm.wait_signal(peer=self._next_rank, stream=stream)
-            if nbytes > 0:
+            if staged.nbytes:
                 self._comm.put_signal(
-                    send_slot[:nbytes],
+                    self._send_slots[slot][: staged.nbytes],
                     peer=self._next_rank,
                     peer_window=self._window,
                     peer_offset=self._recv_base + slot * self._slot_bytes,
@@ -311,21 +319,14 @@ class PPProxyRmaTransport:
                 )
             else:
                 self._comm.signal(peer=self._next_rank, stream=stream)
-        # A middle stage's forward updates the received proxy in place and
-        # exports it again, so the copies above can read the received slot.
-        self._post_recv_credit(sources_read)
-        return RmaProxySend(
-            works=works, sources_read=sources_read, fell_back=False, tensors=tensors
-        )
+            self._slot_free[slot] = stream.record_event()
+        self._tx_seq += 1
+        return works, None
 
     def recv(self) -> Optional[Tuple[Dict[str, Any], torch.cuda.Event]]:
         """Receive the next proxy: tensors viewing the slot and the rx-stream
         event they are ready after; None when they come over NCCL send/recv."""
         assert not self._holds_recv_slot, "release_recv_slot was not called"
-        # Nothing forwarded the last proxy out of its slot, so the forward was
-        # its last reader. The credit precedes this receive's wait: the previous
-        # stage may need it to send the proxy awaited here.
-        self._post_recv_credit(None)
         layout: _ProxyLayout = self._pp_group.recv_object(
             src=self._prev_rank, tag=P2PTag.PP_PROXY_RMA
         )
@@ -345,57 +346,14 @@ class PPProxyRmaTransport:
         return tensors, ready
 
     def release_recv_slot(self, *, consumed_event: torch.cuda.Event) -> None:
-        """Hand the received slot back once ``consumed_event`` fires; a no-op
-        when the last proxy came over NCCL send/recv. A stage that forwards a
-        proxy keeps the credit until its next ``send`` has copied the proxy out
-        of the slot, which ``recv`` returned views into."""
+        """Return credit after forward and any packing out of the received slot."""
         if not self._holds_recv_slot:
             return
         self._holds_recv_slot = False
-        self._pending_credit = consumed_event
-        if self._tx_stream is None:
-            # The last stage forwards nothing out of the slot.
-            self._post_recv_credit(None)
-
-    def _post_recv_credit(self, read_event: Optional[torch.cuda.Event]) -> None:
-        """Post the credit ``release_recv_slot`` deferred, after the forward
-        consumed the slot and after ``read_event``, the copy that took the
-        forwarded proxy out of it."""
-        consumed_event = self._pending_credit
-        if consumed_event is None:
-            return
-        self._pending_credit = None
         stream = self._rx_stream
         with torch.cuda.stream(stream):
             stream.wait_event(consumed_event)
-            if read_event is not None:
-                stream.wait_event(read_event)
             self._comm.signal(peer=self._prev_rank, stream=stream)
-
-    def _copy_out_recv_slot(
-        self, tensors: Dict[str, Any], ready_event: Optional[torch.cuda.Event]
-    ) -> Tuple[Dict[str, Any], Optional[torch.cuda.Event]]:
-        """Replace the tensors living in the received slot with copies on the tx
-        stream, returning them and the event they are ready after; the copies
-        stay alive here until the next fallback send."""
-        window_ptr = self._buffer.untyped_storage().data_ptr()
-        copies = {
-            key: value
-            for key, value in tensors.items()
-            if isinstance(value, torch.Tensor)
-            and value.untyped_storage().data_ptr() == window_ptr
-        }
-        if not copies:
-            return tensors, None
-        stream = self._tx_stream
-        with torch.cuda.stream(stream):
-            if ready_event is not None:
-                stream.wait_event(ready_event)
-            copies = {key: value.clone() for key, value in copies.items()}
-            copied = torch.cuda.Event()
-            copied.record(stream)
-        self._fallback_sources = {**tensors, **copies}
-        return self._fallback_sources, copied
 
     def _send_layout(self, layout: _ProxyLayout) -> List[P2PWork]:
         return self._pp_group.send_object(

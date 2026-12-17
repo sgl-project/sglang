@@ -1429,19 +1429,14 @@ class SchedulerPPMixin:
             tensors = result.pp_hidden_states_proxy_tensors.tensors
             ready_event = self.launch_event
             if self.pp_proxy_rma is not None:
-                sent = self.pp_proxy_rma.send(tensors, ready_event=ready_event)
-                self.send_proxy_work = sent.works
-                if not sent.fell_back:
-                    # The tensors are copied out on the tx stream; a graph replay
-                    # rewriting its outputs only has to wait for that copy.
-                    if result.can_run_cuda_graph:
-                        self.pp_send_done_event = sent.sources_read
+                self.send_proxy_work, fallback = self.pp_proxy_rma.submit_staged_send(
+                    ready_event=ready_event
+                )
+                if fallback is None:
+                    # Packing precedes the next graph replay on the same stream.
                     self.send_proxy_requires_forward_fence = False
                     return
-                # A proxy taken out of a received slot is sent as copies.
-                tensors = sent.tensors
-                if sent.sources_read is not None:
-                    ready_event = sent.sources_read
+                tensors = fallback
             self.send_proxy_work += self._pp_send_dict_to_next_stage(
                 tensors,
                 async_send=True,
@@ -2326,6 +2321,15 @@ class SchedulerPPMixin:
                         dict.fromkeys((*earlier_failures, *result.pp_failed_load_rids))
                     )
                 self._pp_attach_proxy_metadata(result, layout)
+                if (
+                    self.pp_proxy_rma is not None
+                    and not self.pp_group.is_last_rank
+                    and not cur_batch.forward_mode.is_prebuilt()
+                    and result.pp_hidden_states_proxy_tensors is not None
+                ):
+                    self.pp_proxy_rma.prepare_proxy_on_forward_stream(
+                        result.pp_hidden_states_proxy_tensors.tensors
+                    )
                 set_time_batch(
                     cur_batch.reqs,
                     "set_run_batch_cpu_end_time",
