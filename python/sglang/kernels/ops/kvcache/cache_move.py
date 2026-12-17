@@ -41,6 +41,7 @@ def set_kv_buffer_prefix_valid_tiled(
     tl.multiple_of(byte_off, 16)
 
     src_row = bid.to(tl.int64) * block_size + row
+    # int64 slot offsets: an int32 loc overflows past 2 GiB of the per-layer pool.
     loc = tl.load(loc_2d_ptr + src_row).to(tl.int64)
     if loc < 0:
         return
@@ -126,6 +127,7 @@ def set_kv_buffer_prefix_valid_tiled_fp8(
     mask_elem = elem_off < ROW_ELEMS
 
     src_row = bid.to(tl.int64) * block_size + row
+    # int64 slot offsets: an int32 loc overflows past 2 GiB of the per-layer pool.
     loc = tl.load(loc_2d_ptr + src_row).to(tl.int64)
     if loc < 0:
         return
@@ -197,6 +199,7 @@ def copy_all_layer_kv_cache_tiled(
     loc_idx = tl.arange(0, num_locs_upper)
     mask_loc = loc_idx < num_locs
 
+    # int64 offsets: a per-layer pool past 2 GiB overflows int32 slot offsets.
     src = tl.load(src_loc_ptr + loc_idx, mask=mask_loc, other=0).to(tl.int64)
     tgt = tl.load(tgt_loc_ptr + loc_idx, mask=mask_loc, other=0).to(tl.int64)
 

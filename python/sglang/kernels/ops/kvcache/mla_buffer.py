@@ -272,7 +272,9 @@ def _set_mla_kv_buffer_impl(
         )
         return
 
-    from sglang.kernels.ops.kvcache.set_mla_kv_buffer import can_use_set_mla_kv_buffer
+    from sglang.kernels.ops.kvcache.set_mla_kv_buffer import (
+        can_use_set_mla_kv_buffer,
+    )
     from sglang.kernels.ops.kvcache.set_mla_kv_buffer import (
         set_mla_kv_buffer as jit_set_mla_kv_buffer,
     )
