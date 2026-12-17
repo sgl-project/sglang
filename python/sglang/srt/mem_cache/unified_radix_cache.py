@@ -5337,6 +5337,8 @@ class UnifiedRadixCache(BasePrefixCache):
                         if ack_id in self.ongoing_write_through:
                             self._finish_write_through_ack(ack_id)
                     self._log_write_ack_metrics(ack)
+                    if ack.host_backup is not None:
+                        ack.host_backup.acknowledge()
                 cc.ack_write_queue.clear()
                 assert len(self.ongoing_write_through) == 0
             return
@@ -5360,6 +5362,8 @@ class UnifiedRadixCache(BasePrefixCache):
             for ack_id in ack.node_ids:
                 self._finish_write_through_ack(ack_id)
             self._log_write_ack_metrics(ack)
+            if ack.host_backup is not None:
+                ack.host_backup.acknowledge()
             finish_count -= 1
 
     def _log_write_ack_metrics(self, ack: HiCacheAck) -> None:
