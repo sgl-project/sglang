@@ -97,7 +97,7 @@ sgl-eval run gsm8k \\
     // CP is unsupported/unvalidated for the xLLM path. DP-attention and
     // alternate MoE backends are also intentionally omitted until validated.
     attention: {
-      showWhen: (base) => base.hw !== "xeon",
+      showWhen: (base) => base.hw !== "xeon" && base.hw !== "arc_b",
       knobs: [
         {
           id: "tp",
@@ -119,7 +119,7 @@ sgl-eval run gsm8k \\
     // K2 Horizon MoVA-36B-A4B and 375B-A23B contain sparse MoE feed-forward layers. Keep
     // expert parallelism disabled on the dense variants.
     moe: {
-      showWhen: (base) => base.hw !== "xeon",
+      showWhen: (base) => base.hw !== "xeon" && base.hw !== "arc_b",
       ep: {
         label: "EP",
         values: [
@@ -162,7 +162,7 @@ sgl-eval run gsm8k \\
     },
 
     speculative: {
-      showWhen: (base) => base.hw !== "xeon",
+      showWhen: (base) => base.hw !== "xeon" && base.hw !== "arc_b",
       options: [
         { id: "current", label: "Inherited from base" },
         { id: "off", label: "Off" },
@@ -174,7 +174,7 @@ sgl-eval run gsm8k \\
     },
 
     pdDisagg: {
-      showWhen: (base) => base.hw !== "xeon",
+      showWhen: (base) => base.hw !== "xeon" && base.hw !== "arc_b",
       modes: [
         { id: "off", label: "Off" },
         { id: "prefill", label: "Prefill role" },
@@ -198,7 +198,7 @@ sgl-eval run gsm8k \\
     },
 
     hicache: {
-      showWhen: (base) => base.hw !== "xeon",
+      showWhen: (base) => base.hw !== "xeon" && base.hw !== "arc_b",
       backends: [
         { id: null, label: "Auto" },
         { id: "file", label: "File" },
@@ -218,13 +218,29 @@ sgl-eval run gsm8k \\
   cells: [
     {
       match: { hw: "arc_b", variant: "0.9b", quant: "bf16", strategy: "balanced", nodes: "single" },
-      verified: false,
+      verified: true,
       env: [],
       flags: [
         "--model {{MODEL_NAME}}",
         "--device xpu",
         "--attention-backend intel_xpu",
         "--dtype bfloat16",
+        "--reasoning-parser k2_horizon",
+        "--host {{HOST_IP}}",
+        "--port {{PORT}}",
+      ],
+    },
+    {
+      match: { hw: "arc_b", variant: "32b", quant: "bf16", strategy: "balanced", nodes: "single" },
+      verified: true,
+      env: [],
+      flags: [
+        "--model-path {{MODEL_NAME}}",
+        "--device xpu",
+        "--attention-backend intel_xpu",
+        "--tp 4",
+        "--dtype bfloat16",
+        "--reasoning-parser k2_horizon",
         "--host {{HOST_IP}}",
         "--port {{PORT}}",
       ],

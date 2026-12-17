@@ -28,7 +28,13 @@ SUPPORTED_LORA_TARGET_MODULES = [
     "kv_a_proj_with_mqa",
     "q_b_proj",
     "kv_b_proj",
+    "wq_a",
+    "wkv",
+    "compressor.wkv",
+    "compressor.wgate",
     "wq_b",
+    "wo_a",
+    "wo_b",
     "wk",
     "weights_proj",
     "gate_proj",
@@ -75,6 +81,7 @@ class Lora(msgspec.Struct):
             choices=SUPPORTED_LORA_TARGET_MODULES + [LORA_TARGET_ALL_MODULES],
         ),
     ] = None
+    dsv41_lora_can_fuse_wqa_wkv: A[bool, Arg(no_cli=True, resolvable=True)] = False
     lora_paths: A[
         Optional[Union[dict[str, str], List[dict[str, str]], List[str], List[LoRARef]]],
         Arg(
@@ -115,7 +122,7 @@ class Lora(msgspec.Struct):
     experts_shared_outer_loras: A[
         Optional[bool],
         Arg(
-            help="Force shared outer LoRA mode for MoE models. When set, w1/w3 lora_A and w2 lora_B are shared across experts (expert_dim=1). Use --no-experts-shared-outer-loras to force disable. By default this is auto-detected from adapter weights.",
+            help="Require shared MoE outer factors (expert_dim=1 for w1/w3 lora_A and w2 lora_B). Use --no-experts-shared-outer-loras to require per-expert factors. By default, infer the layout from preloaded adapters or fall back to per-expert factors. Hot-loaded adapters must match the selected layout.",
             action=argparse.BooleanOptionalAction,
         ),
     ] = None
