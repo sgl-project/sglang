@@ -68,6 +68,39 @@ const SCHEMA_VALUES: &[&str] = &[
     "unevaluatedProperties",
 ];
 
+pub(super) fn needs_type_normalization(schema: &Value) -> bool {
+    match schema {
+        Value::Array(items) => items.iter().any(needs_type_normalization),
+        Value::Object(schema) => {
+            match schema.get("type") {
+                Some(Value::String(t)) if normalize_type(t).is_some() => return true,
+                Some(Value::Array(types)) => {
+                    if types.iter().enumerate().any(|(i, t)| {
+                        t.as_str().and_then(normalize_type).is_some() || types[..i].contains(t)
+                    }) {
+                        return true;
+                    }
+                }
+                _ => {}
+            }
+            SCHEMA_MAPS.iter().any(|key| {
+                schema
+                    .get(*key)
+                    .and_then(Value::as_object)
+                    .is_some_and(|nested| nested.values().any(needs_type_normalization))
+            }) || SCHEMA_LISTS.iter().any(|key| {
+                schema
+                    .get(*key)
+                    .and_then(Value::as_array)
+                    .is_some_and(|nested| nested.iter().any(needs_type_normalization))
+            }) || SCHEMA_VALUES
+                .iter()
+                .any(|key| schema.get(*key).is_some_and(needs_type_normalization))
+        }
+        _ => false,
+    }
+}
+
 pub(crate) fn normalize_json_schema_types(schema: &mut Value) {
     match schema {
         Value::Array(items) => items.iter_mut().for_each(normalize_json_schema_types),

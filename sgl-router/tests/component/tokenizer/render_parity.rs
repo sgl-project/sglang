@@ -296,10 +296,13 @@ fn processor_fixture_parity() {
         let fixture: serde_json::Value =
             serde_json::from_str(&std::fs::read_to_string(entry.path()).unwrap()).unwrap();
         let model = fixture["model"].as_str().unwrap();
+        let Some(revision) = fixture["revision"].as_str() else {
+            continue;
+        };
         let snapshot = hub_cache().map(|hub| {
             hub.join(format!("models--{}", model.replace('/', "--")))
                 .join("snapshots")
-                .join(fixture["revision"].as_str().unwrap())
+                .join(revision)
         });
         let Some(tokenizer_path) = ["tokenizer.json", "tiktoken.model"]
             .iter()
@@ -309,11 +312,32 @@ fn processor_fixture_parity() {
             eprintln!("skip {model}: pinned snapshot not cached");
             continue;
         };
+        // Generic HuggingFace Jinja checkpoints do not route through
+        // `sglang_processor` in `sgl-router`'s adapter; `sglang-processor`'s
+        // `parity` suite verifies their strict Jinja parity.
+        let (selected, _) =
+            sglang_processor::select_chat_formatter(&sglang_processor::ChatFormatterOptions {
+                tokenizer_path: snapshot.as_ref().unwrap().to_string_lossy().into_owned(),
+                tool_call_parser: fixture["tool_call_parser"].as_str().map(str::to_owned),
+                reasoning_parser: fixture["reasoning_parser"].as_str().map(str::to_owned),
+                chat_template: fixture["chat_template_name"].as_str().map(str::to_owned),
+                ..Default::default()
+            });
+        if matches!(
+            selected,
+            Some(sglang_processor::ChatFormatter::HuggingFace { .. })
+        ) {
+            continue;
+        }
         // One registry per server `--default-chat-template-kwargs`.
         let mut registries: HashMap<String, TokenizerRegistry> = HashMap::new();
         for case in fixture["cases"].as_array().unwrap() {
-            // A server-side template override, or a render with images, is the processor's to check.
-            if case.get("chat_template").is_some() || case["with_images"] == true {
+            // A server-side template override, /v1/tokenize-only case, or a
+            // render with images is the processor's to check.
+            if case.get("chat_template").is_some()
+                || case.get("tokenize").is_some()
+                || case["with_images"] == true
+            {
                 continue;
             }
             let defaults = case["default_chat_template_kwargs"].clone();
@@ -326,6 +350,10 @@ fn processor_fixture_parity() {
             });
             let name = format!("{model} {}", case["name"]);
             let ids = reg.encode_chat(model, &case["request"]);
+            if case.get("render_fallback").is_some() || case["encode_only"] == true {
+                assert!(ids.is_none(), "{name}: router must decline to worker");
+                continue;
+            }
             if !case["error"].is_null() {
                 if refuses_images_as_text_only(case) && !reg.media_token_ids().is_empty() {
                     check_image_chat(reg, model, &name, &case["request"], ids);
