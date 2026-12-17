@@ -210,13 +210,23 @@ class DequantizedLinear(nn.Module):
 
 
 def dequantize_int8_linears(model: nn.Module, dtype: torch.dtype) -> int:
-    """Replace every Int8Linear in model with a DequantizedLinear; return the count."""
+    """Replace every Int8Linear with a DequantizedLinear and restore interleaved FC1 rows."""
     replaced = 0
     for module in list(model.modules()):
         for name, child in list(module.named_children()):
             if isinstance(child, Int8Linear):
                 setattr(module, name, DequantizedLinear(child, dtype))
                 replaced += 1
+        if isinstance(module, GatedMLP) and module.fc1_interleaved:
+            fc1 = module.linear_fc1
+            fc1.weight = nn.Parameter(
+                fc1.weight.unflatten(0, (-1, 2, 64))
+                .transpose(0, 1)
+                .flatten(0, 2)
+                .contiguous(),
+                requires_grad=False,
+            )
+            module.fc1_interleaved = False
     return replaced
 
 
@@ -701,8 +711,7 @@ class GatedMLP(nn.Module):
         )
 
         fc1, fc2 = self.linear_fc1, self.linear_fc2
-        is_int8 = isinstance(fc2, Int8Linear)
-        out_dtype = torch.float32 if self.tp_group is not None and is_int8 else x.dtype
+        out_dtype = torch.float32 if self.tp_group is not None else x.dtype
 
         def fused() -> Tensor:
             quantized, scales = int8_swiglu_quantize(x, fc1.weight, fc1.weight_scale)
@@ -719,7 +728,7 @@ class GatedMLP(nn.Module):
             hidden = (F.silu(gate.float()) * up.float()).to(x.dtype)
             return fc2(hidden.to(out_dtype))
 
-        if is_int8 and x.is_cuda and x.dtype == torch.bfloat16 and x.numel():
+        if x.is_cuda and x.dtype == torch.bfloat16 and x.numel():
             out = _INT8_SWIGLU.run(
                 fused,
                 reference,
