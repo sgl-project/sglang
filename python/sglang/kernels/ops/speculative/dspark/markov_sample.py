@@ -284,6 +284,73 @@ def _markov_fold_partial_kernel(
         )
 
 
+_PARAMS_BLOCK = 256
+
+
+@triton.jit
+def _draft_params_by_slot_kernel(
+    TEMP_ROW,
+    TOPK_ROW,
+    SLOTS,
+    FORCE,
+    TEMP_OUT,
+    GREEDY_OUT,
+    STEP_OUT,
+    N,
+    BLOCK: tl.constexpr,
+):
+    offs = tl.program_id(0) * BLOCK + tl.arange(0, BLOCK)
+    mask = offs < N
+    slot = tl.load(SLOTS + offs, mask=mask, other=0)
+    force = tl.load(FORCE)
+    temp = tl.load(TEMP_ROW + slot, mask=mask, other=1.0)
+    # torch.clamp(min=1e-5) in fp32: NaN stays NaN (the compare is false).
+    temp = tl.where(temp < 1e-5, 1e-5, temp)
+    temp = tl.where(force, 1.0, temp)
+    greedy = (tl.load(TOPK_ROW + slot, mask=mask, other=0) <= 1) | force
+    tl.store(TEMP_OUT + offs, temp, mask=mask)
+    tl.store(GREEDY_OUT + offs, greedy, mask=mask)
+    tl.store(STEP_OUT + offs, tl.where(greedy, 0.0, temp), mask=mask)
+
+
+def draft_params_by_slot(
+    temperature_row: torch.Tensor,
+    top_k_row: torch.Tensor,
+    slots: torch.Tensor,
+    force_greedy: torch.Tensor,
+    temperatures: torch.Tensor,
+    greedy_mask: torch.Tensor,
+    step_temperatures: torch.Tensor,
+) -> None:
+    """SGLANG_OPT_DSPARK_DRAFT_PARAMS_FUSED: one launch for the draft's per-row
+    parameters by slot. temperature_row [rows] fp32 / top_k_row [rows] int32 are the
+    sampling table's rows; force_greedy [1] bool; outputs [n] = slots' length:
+    temperatures = 1 if force_greedy else clamp(temperature_row[slots], min=1e-5),
+    greedy_mask = top_k_row[slots] <= 1 or force_greedy, step_temperatures = 0 on
+    greedy rows else temperatures. Capturable."""
+    n = slots.shape[0]
+    assert temperature_row.dtype == torch.float32 and temperature_row.is_contiguous()
+    assert top_k_row.is_contiguous() and force_greedy.dtype == torch.bool
+    assert all(
+        t.shape[0] == n and t.is_contiguous()
+        for t in (slots, temperatures, greedy_mask, step_temperatures)
+    )
+    if n == 0:
+        return
+    _draft_params_by_slot_kernel[(triton.cdiv(n, _PARAMS_BLOCK),)](
+        temperature_row,
+        top_k_row,
+        slots,
+        force_greedy,
+        temperatures,
+        greedy_mask,
+        step_temperatures,
+        n,
+        BLOCK=_PARAMS_BLOCK,
+        num_warps=4,
+    )
+
+
 def _mul32(a: torch.Tensor, b: int) -> tuple[torch.Tensor, torch.Tensor]:
     # (high, low) 32-bit words of a * b; b splits in halves so int64 never overflows.
     product_lo = a * (b & 0xFFFF)

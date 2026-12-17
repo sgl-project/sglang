@@ -734,6 +734,12 @@ class Envs:
     # 1024 columns) instead of nn.Embedding's index_select, whose small-index CUDA
     # kernel runs on 2 CTAs at decode batch sizes. Same values (a row copy).
     SGLANG_OPT_DSPARK_MARKOV_W1_GATHER = EnvBool(False)
+    # The DSpark draft sampler's per-step parameters read from the sampling table by
+    # slot (clamped temperature, greedy rows, step temperature) in one Triton kernel
+    # instead of seven one-CTA torch kernels (two index gathers, clamp, masked_fill,
+    # le, logical_or, where) that run serially before the draft LM head in the draft
+    # graph. Same values (selects and compares only).
+    SGLANG_OPT_DSPARK_DRAFT_PARAMS_FUSED = EnvBool(False)
     # With SGLANG_OPT_DSPARK_VOCAB_PARALLEL_DRAFT on a vanilla markov head: each
     # draft step is one kernel (resolve the previous token from the exchanged
     # candidates, its w1 row, the w2-shard bias GEMV, add, round, keep and select)

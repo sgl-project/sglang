@@ -14,6 +14,7 @@ from sglang.kernels.ops.speculative.dspark.markov_sample import (
     FOLD_STREAMED_MAX_ROWS,
     MarkovFold,
     MarkovSampleStep,
+    draft_params_by_slot,
     markov_fold_step,
     use_fold,
 )
@@ -175,6 +176,18 @@ def resolve_draft_params_by_slot(
     temperatures, greedy_mask, step_temperatures = (
         buf[: slots.shape[0]] for buf in out
     )
+    if envs.SGLANG_OPT_DSPARK_DRAFT_PARAMS_FUSED.get() and slots.is_cuda:
+        # One launch instead of seven one-CTA kernels; same values.
+        draft_params_by_slot(
+            table.values[table.TEMPERATURE].view(torch.float32),
+            table.values[table.TOP_K],
+            slots,
+            force_greedy,
+            temperatures,
+            greedy_mask,
+            step_temperatures,
+        )
+        return
     resolve_greedy_rows_by_slot(
         table,
         slots,
