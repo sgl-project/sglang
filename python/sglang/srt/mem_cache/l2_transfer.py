@@ -151,6 +151,7 @@ def register_l2_transfer_side_stream_sms() -> None:
     from sglang.srt.runtime_context import (
         get_disagg,
         get_memory,
+        get_schedule,
         reserve_side_stream_sms,
     )
 
@@ -169,6 +170,10 @@ def register_l2_transfer_side_stream_sms() -> None:
     except ValueError:
         has_decode_offload = False
         has_host_pool_retraction = False
+    try:
+        runs_ahead = get_schedule().runs_ahead_of_forwards
+    except ValueError:
+        runs_ahead = True
 
     if memory.enable_hierarchical_cache:
         reserve_side_stream_sms(
@@ -177,10 +182,10 @@ def register_l2_transfer_side_stream_sms() -> None:
                 io_backend, enable_load=True, enable_backup=True
             ),
         )
-    elif has_host_pool_retraction:
-        # Backup-only host-pool retraction shares tree_cache.cache_controller
-        # and submits earlier pages to D2H without waiting for the forward
-        # stream (host-receive H2D runs on the forward stream).
+    elif has_host_pool_retraction and runs_ahead:
+        # Backup-only host-pool retraction shares tree_cache.cache_controller;
+        # when the scheduler runs ahead of forwards (overlap or PP), earlier
+        # pages submit to D2H without waiting for the in-flight forward stream.
         reserve_side_stream_sms(
             "l2_transfer",
             l2_transfer_side_stream_sms(

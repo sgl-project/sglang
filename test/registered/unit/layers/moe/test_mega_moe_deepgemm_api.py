@@ -187,7 +187,7 @@ class TestDeepGemmMegaMoeApi(CustomTestCase):
                 group = object()
                 with patch.object(env_field, "get", return_value=2):
                     buf1 = self._get_test_buffer(group)
-                    self.assertFalse(get_resources().side_stream_sm_frozen)
+                    self.assertIsNone(get_resources().side_stream_sm_total)
                     self.assertEqual(
                         deep_gemm.set_num_sms.call_args_list[-2:],
                         [call(146), call(148)],
@@ -197,7 +197,7 @@ class TestDeepGemmMegaMoeApi(CustomTestCase):
                     with mega_moe._configure_mega_moe_deep_gemm_num_sms(deep_gemm):
                         self.assertEqual(deep_gemm.get_num_sms(), 138)
                     self.assertEqual(deep_gemm.get_num_sms(), 148)
-                    self.assertTrue(get_resources().side_stream_sm_frozen)
+                    self.assertEqual(get_resources().side_stream_sm_total, 8)
                     with self.assertRaises(RuntimeError):
                         reserve_side_stream_sms("too_late", 4)
 
@@ -235,7 +235,8 @@ class TestDeepGemmMegaMoeApi(CustomTestCase):
                             self.assertEqual(deep_gemm.get_num_sms(), expected_sms)
                         self.assertEqual(deep_gemm.get_num_sms(), 148)
 
-                # 3) Repeated eager-forward calls hit the LRU cache.
+                # 3) Repeated eager-forward calls hit the LRU cache and query
+                # the budget once per launch without re-summing the registry.
                 reset_context()
                 mega_moe._mega_moe_max_num_sms.cache_clear()
                 reserve_side_stream_sms("io", 4)
@@ -244,12 +245,18 @@ class TestDeepGemmMegaMoeApi(CustomTestCase):
                     patch.object(
                         torch.cuda, "get_device_properties", return_value=props
                     ) as mock_props,
+                    patch.object(
+                        mega_moe,
+                        "_mega_moe_max_num_sms",
+                        wraps=mega_moe._mega_moe_max_num_sms,
+                    ) as mock_max_sms,
                 ):
                     for _ in range(10):
                         with mega_moe._configure_mega_moe_deep_gemm_num_sms(deep_gemm):
                             self.assertEqual(deep_gemm.get_num_sms(), 142)
                     self.assertEqual(mock_get.call_count, 1)
                     self.assertEqual(mock_props.call_count, 1)
+                    self.assertEqual(mock_max_sms.call_count, 10)
 
                 # 4) Ergo buffer allocation also avoids freezing the registry.
                 from sglang.srt.layers.moe import ergo_mega_moe
@@ -291,7 +298,7 @@ class TestDeepGemmMegaMoeApi(CustomTestCase):
                     patch.object(ergo_mega_moe, "_warm_up_kernels"),
                 ):
                     ergo_mega_moe.get_ergo_mega_moe_buffer(fake_ergo_module)
-                    self.assertFalse(get_resources().side_stream_sm_frozen)
+                    self.assertIsNone(get_resources().side_stream_sm_total)
 
             # 5) SM90 returns None and leaves the side-stream registry unfrozen.
             reset_context()
@@ -299,7 +306,7 @@ class TestDeepGemmMegaMoeApi(CustomTestCase):
             reserve_side_stream_sms("io", 8)
             with patch.object(mega_moe, "_device_sm", 90):
                 self.assertIsNone(mega_moe._mega_moe_max_num_sms())
-                self.assertFalse(get_resources().side_stream_sm_frozen)
+                self.assertIsNone(get_resources().side_stream_sm_total)
         finally:
             mega_moe._mega_moe_max_num_sms.cache_clear()
             restore_context(saved)

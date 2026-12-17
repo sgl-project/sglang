@@ -162,6 +162,13 @@ def _mega_moe_max_num_sms(
 _mega_moe_max_num_sms.cache_clear = _mega_moe_max_num_sms_cached.cache_clear
 
 
+def _clamp_mega_moe_num_sms(current_num_sms: int, max_num_sms: int) -> int:
+    # Stay under an outer context's budget instead of claiming SMs back from it.
+    target_num_sms = min(max_num_sms, current_num_sms)
+    # Round down: the clustered launch needs an even CTA count.
+    return target_num_sms - (target_num_sms % 2)
+
+
 def _mega_moe_target_num_sms(
     current_num_sms: int,
     min_reserved_num_sms: int = 0,
@@ -174,10 +181,7 @@ def _mega_moe_target_num_sms(
     )
     if max_num_sms is None:
         return current_num_sms
-    # Stay under an outer context's budget instead of claiming SMs back from it.
-    target_num_sms = min(max_num_sms, current_num_sms)
-    # Round down: the clustered launch needs an even CTA count.
-    return target_num_sms - (target_num_sms % 2)
+    return _clamp_mega_moe_num_sms(current_num_sms, max_num_sms)
 
 
 @contextmanager
@@ -187,22 +191,16 @@ def _configure_mega_moe_deep_gemm_num_sms(
     *,
     include_side_streams: bool = True,
 ):
-    if (
-        _mega_moe_max_num_sms(
-            min_reserved_num_sms,
-            include_side_streams=include_side_streams,
-        )
-        is None
-    ):
+    max_num_sms = _mega_moe_max_num_sms(
+        min_reserved_num_sms,
+        include_side_streams=include_side_streams,
+    )
+    if max_num_sms is None:
         yield
         return
 
     current_num_sms = deep_gemm.get_num_sms()
-    target_num_sms = _mega_moe_target_num_sms(
-        current_num_sms,
-        min_reserved_num_sms,
-        include_side_streams=include_side_streams,
-    )
+    target_num_sms = _clamp_mega_moe_num_sms(current_num_sms, max_num_sms)
     if target_num_sms == current_num_sms:
         yield
         return

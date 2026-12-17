@@ -704,10 +704,10 @@ class Resources(_FlagGroupBase):
     attn_tp_push_comm: Any = None
     # Persistent-kernel side-stream SM reservations: name -> SM count.
     # Subsystems register before CUDA graph capture via reserve_side_stream_sms();
-    # side_stream_reserved_sms() freezes the registry on first read so a late
-    # registration cannot silently drift from captured persistent-kernel grids.
+    # side_stream_reserved_sms() caches the sum in side_stream_sm_total on first
+    # read, freezing the registry so late registrations fail loudly.
     side_stream_sm_reservations: dict[str, int] = msgspec.field(default_factory=dict)
-    side_stream_sm_frozen: bool = False
+    side_stream_sm_total: int | None = None
 
 
 class LoRABatchLayout(Enum):
@@ -1095,7 +1095,7 @@ class RuntimeContext:
                 f"side-stream SM reservation for {name!r} must be a non-negative "
                 f"int, got {num_sms!r}"
             )
-        if self.resources.side_stream_sm_frozen:
+        if self.resources.side_stream_sm_total is not None:
             raise RuntimeError(
                 f"cannot reserve {num_sms} side-stream SMs for {name!r}: "
                 "side-stream SM reservations are already frozen"
@@ -1107,8 +1107,12 @@ class RuntimeContext:
 
     def side_stream_reserved_sms(self) -> int:
         """Freeze and return the total SMs reserved by concurrent side streams."""
-        self.resources.side_stream_sm_frozen = True
-        return sum(self.resources.side_stream_sm_reservations.values())
+        resources = self.resources
+        if resources.side_stream_sm_total is None:
+            resources.side_stream_sm_total = sum(
+                resources.side_stream_sm_reservations.values()
+            )
+        return resources.side_stream_sm_total
 
     @property
     def server_args(self) -> ServerArgs:

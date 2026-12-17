@@ -1115,7 +1115,7 @@ class TestResources(_IsolatedServerArgs):
     def test_side_stream_sm_reservations_lifecycle(self):
         reset_context()
         self.assertEqual(get_context().resources.side_stream_sm_reservations, {})
-        self.assertFalse(get_context().resources.side_stream_sm_frozen)
+        self.assertIsNone(get_context().resources.side_stream_sm_total)
 
         reserve_side_stream_sms("l2_transfer", 4)
         reserve_side_stream_sms("hisparse_prefetch", 4)
@@ -1130,8 +1130,12 @@ class TestResources(_IsolatedServerArgs):
                 reserve_side_stream_sms("bad", bad)
 
         snap = snapshot_context()
-        self.assertEqual(side_stream_reserved_sms(), 6)
-        self.assertTrue(get_context().resources.side_stream_sm_frozen)
+        with patch("builtins.sum", wraps=sum) as mock_sum:
+            self.assertEqual(side_stream_reserved_sms(), 6)
+            self.assertEqual(side_stream_reserved_sms(), 6)
+            self.assertEqual(side_stream_reserved_sms(), 6)
+            self.assertEqual(mock_sum.call_count, 1)
+        self.assertEqual(get_context().resources.side_stream_sm_total, 6)
         with self.assertRaises(RuntimeError):
             reserve_side_stream_sms("late", 2)
         with self.assertRaises(RuntimeError):
@@ -1139,12 +1143,12 @@ class TestResources(_IsolatedServerArgs):
 
         # snapshot/restore preserves unfrozen state; reset_context clears & unfreezes.
         restore_context(snap)
-        self.assertFalse(get_context().resources.side_stream_sm_frozen)
+        self.assertIsNone(get_context().resources.side_stream_sm_total)
         reserve_side_stream_sms("hisparse_staging", 4)
         self.assertEqual(side_stream_reserved_sms(), 10)
 
         reset_context()
-        self.assertFalse(get_context().resources.side_stream_sm_frozen)
+        self.assertIsNone(get_context().resources.side_stream_sm_total)
         self.assertEqual(side_stream_reserved_sms(), 0)
 
 

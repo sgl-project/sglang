@@ -150,12 +150,33 @@ class TestSideStreamSmRegistration(CustomTestCase):
                     },
                     0,
                 ),
-                # Backup-only PD decode host-pool retraction reserves D2H SMs.
+                # Backup-only PD decode host-pool retraction reserves D2H SMs
+                # when the scheduler runs ahead of forwards (overlap or PP),
+                # and skips when PP=1 with --disable-overlap-schedule.
                 (
                     {
                         "disaggregation_mode": "decode",
                         "disaggregation_decode_retraction_backup": "host_pool",
                         "hicache_io_backend": "kernel",
+                    },
+                    TMA_BLOCK_QUOTA,
+                ),
+                (
+                    {
+                        "disaggregation_mode": "decode",
+                        "disaggregation_decode_retraction_backup": "host_pool",
+                        "hicache_io_backend": "kernel",
+                        "disable_overlap_schedule": True,
+                    },
+                    0,
+                ),
+                (
+                    {
+                        "disaggregation_mode": "decode",
+                        "disaggregation_decode_retraction_backup": "host_pool",
+                        "hicache_io_backend": "kernel",
+                        "disable_overlap_schedule": True,
+                        "pp_size": 2,
                     },
                     TMA_BLOCK_QUOTA,
                 ),
