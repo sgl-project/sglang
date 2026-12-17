@@ -628,6 +628,43 @@ class TestPythonicDetector(unittest.TestCase):
             [str(w.message) for w in caught],
         )
 
+    def test_parse_streaming_brackets_inside_string_arguments(self):
+        """Brackets inside quoted arguments must not count as nesting."""
+        for text in (
+            '[search(query="a[b")]',
+            '[search(query="a]b")]',
+            '[search(query="a[b]c")]',
+        ):
+            detector = PythonicDetector()
+            result = detector.parse_streaming_increment(text, self.tools)
+            self.assertEqual(len(result.calls), 1, text)
+            self.assertEqual(result.calls[0].name, "search")
+            self.assertEqual(
+                json.loads(result.calls[0].parameters),
+                {"query": text.split('"')[1]},
+            )
+            self.assertEqual(result.normal_text, "")
+            self.assertEqual(detector._buffer, "")
+
+    def test_parse_streaming_bracket_in_string_split_across_chunks(self):
+        detector = PythonicDetector()
+        first = detector.parse_streaming_increment('[search(query="a[b', self.tools)
+        self.assertEqual(first.calls, [])
+        self.assertEqual(detector._buffer, '[search(query="a[b')
+        second = detector.parse_streaming_increment('")]', self.tools)
+        self.assertEqual(len(second.calls), 1)
+        self.assertEqual(json.loads(second.calls[0].parameters), {"query": "a[b"})
+        self.assertEqual(detector._buffer, "")
+
+    def test_parse_streaming_escaped_quote_in_string_argument(self):
+        detector = PythonicDetector()
+        result = detector.parse_streaming_increment(
+            '[search(query="a\\"b]c")]', self.tools
+        )
+        self.assertEqual(len(result.calls), 1)
+        self.assertEqual(json.loads(result.calls[0].parameters), {"query": 'a"b]c'})
+        self.assertEqual(detector._buffer, "")
+
     def test_parse_streaming_no_brackets(self):
         """Test parsing text with no brackets (no tool calls)."""
         text = "This is just normal text without any tool calls."
