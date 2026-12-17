@@ -481,18 +481,130 @@ def _g3_key_ll_kernel(
         tl.store(count_ptr, 0)
 
 
+@triton.jit
+def _g3_key_ll1_kernel(
+    logits_ptr,
+    stride_row,
+    start,
+    valid,
+    vocab_size,
+    rows,
+    mc_addr,
+    uc_addr,
+    epoch_ptr,
+    tokens_ptr,
+    KEY_FLOOR: tl.constexpr,
+    BLOCK: tl.constexpr,
+    NAN_MODE: tl.constexpr,
+    RANK: tl.constexpr,
+    WORLD: tl.constexpr,
+    MAXR: tl.constexpr,
+    BLOCK_R: tl.constexpr,
+    SPIN_LIMIT: tl.constexpr,
+):
+    # GLUE3 SGLANG_Q38_G3_LLFUSE=2: one CTA makes every row's shard key (the _shard_key_kernel math over the
+    # whole shard, kept in registers: no per-part keys, no counter) and runs the _ll_keys_kernel exchange
+    r = tl.arange(0, BLOCK_R)
+    rmask = r < rows
+    keys = tl.full([BLOCK_R], KEY_FLOOR, tl.int64)
+    for row in range(0, rows):
+        best = tl.full([BLOCK], KEY_FLOOR, tl.int64)
+        for off in range(0, valid, BLOCK):
+            cols = off + tl.arange(0, BLOCK)
+            gid = start + cols
+            mask = (cols < valid) & (gid < vocab_size)
+            x = tl.load(
+                logits_ptr + row.to(tl.int64) * stride_row + cols, mask=mask, other=float("-inf")
+            )
+            x = x.to(tl.float32)
+            if NAN_MODE == 2:
+                nan = x != x
+            if NAN_MODE == 1:
+                x = tl.where(x == x, x, -1e30) + 0.0
+            else:
+                x = tl.where(x == x, x, float("-inf")) + 0.0
+            bits = x.to(tl.int32, bitcast=True)
+            ordered = tl.where(bits < 0, bits ^ 0x7FFFFFFF, bits).to(tl.int64)
+            if NAN_MODE == 2:
+                ordered = tl.where(nan, 2147483647, ordered)
+            key = (ordered << 32) | (4294967295 - gid.to(tl.int64))
+            key = tl.where(mask, key, KEY_FLOOR)
+            best = tl.maximum(best, key)
+        keys = tl.where(r == row, tl.max(best, axis=0), keys)
+    tag = (tl.load(epoch_ptr) + 1).to(tl.uint64)
+    slot = (tag % 3).to(tl.int64)
+    key = keys.to(tl.uint64, bitcast=True)
+    tagw = tag << 32
+    mc = mc_addr.to(tl.pointer_type(tl.uint64))
+    word = ((slot * WORLD + RANK) * MAXR + r) * 2
+    _ll_st_b64(mc + word, (key & 0xFFFFFFFF) | tagw, rmask)
+    _ll_st_b64(mc + word + 1, (key >> 32) | tagw, rmask)
+    s = tl.arange(0, WORLD)
+    m2 = rmask[None, :] & (s[:, None] < WORLD)
+    uc = uc_addr.to(tl.pointer_type(tl.uint64))
+    words = ((slot * WORLD + s[:, None]) * MAXR + r[None, :]) * 2
+    tl.debug_barrier()
+    lo = _ll_ld_b64(uc + words, m2)
+    hi = _ll_ld_b64(uc + words + 1, m2)
+    ok = (((lo >> 32) == tag) & ((hi >> 32) == tag)) | (~m2)
+    pending = tl.sum(1 - ok.to(tl.int32))
+    spins = 0
+    while pending > 0:
+        tl.debug_barrier()
+        lo = _ll_ld_b64(uc + words, m2)
+        hi = _ll_ld_b64(uc + words + 1, m2)
+        ok = (((lo >> 32) == tag) & ((hi >> 32) == tag)) | (~m2)
+        pending = tl.sum(1 - ok.to(tl.int32))
+        spins += 1
+        if spins > SPIN_LIMIT:
+            _ll_trap()
+    got = (((hi & 0xFFFFFFFF) << 32) | (lo & 0xFFFFFFFF)).to(tl.int64, bitcast=True)
+    best2 = tl.max(tl.where(m2, got, KEY_FLOOR), axis=0)
+    tl.store(tokens_ptr + r, 4294967295 - (best2 & 4294967295), mask=rmask)
+    tl.store(epoch_ptr, tag.to(tl.int32))
+
+
 _g3_count = None
+_G3_LL1_BLOCK = int(os.environ.get("SGLANG_Q38_G3_LL1_BLOCK", "32768"))
+_G3_LL1_WARPS = int(os.environ.get("SGLANG_Q38_G3_LL1_WARPS", "16"))
 
 
-def _g3_key_ll(logits: torch.Tensor, shard: VocabShard, tp_group, nan_mode: int) -> Optional[torch.Tensor]:
+def _g3_key_ll(
+    logits: torch.Tensor, shard: VocabShard, tp_group, nan_mode: int, single: bool = False
+) -> Optional[torch.Tensor]:
     """GLUE3 SGLANG_Q38_G3_LLFUSE: sharded_top1_tokens' shard_keys + _ll_keys as one launch (same keys, same
-    exchange words and epoch), or None when the LL exchange is unavailable."""
+    exchange words and epoch), or None when the LL exchange is unavailable. single (=2): one CTA, rows <= 4."""
     global _ll_state, _g3_count
     if _ll_state is None:
         _ll_state = _ll_build(tp_group, logits.device)
     if _ll_state is False:
         return None
     buf, hdl, epoch = _ll_state
+    rows = logits.shape[0]
+    if single and rows <= 4:
+        tokens = torch.empty(rows, dtype=torch.int64, device=logits.device)
+        _g3_key_ll1_kernel[(1,)](
+            logits,
+            logits.stride(0),
+            shard.start,
+            shard.valid,
+            shard.vocab_size,
+            rows,
+            hdl.multicast_ptr,
+            hdl.buffer_ptrs[hdl.rank],
+            epoch,
+            tokens,
+            KEY_FLOOR=_KEY_FLOOR,
+            BLOCK=_G3_LL1_BLOCK,
+            NAN_MODE=nan_mode,
+            RANK=hdl.rank,
+            WORLD=tp_group.world_size,
+            MAXR=_LL_MAX_ROWS,
+            BLOCK_R=16,
+            SPIN_LIMIT=_LL_SPIN_LIMIT,
+            num_warps=_G3_LL1_WARPS,
+        )
+        return tokens
     if _g3_count is None:
         if torch.cuda.is_current_stream_capturing():
             return None  # made by the eager warmups that precede every capture
@@ -631,13 +743,14 @@ def sharded_top1_tokens(
     vocabulary from every rank's lm-head shard, equal to the argmax of the gathered FP32 logits: ties take the
     smaller token id, -0.0 ties +0.0; nan_mode 1 reads NaN as -1e30 (draft_topk1_postprocess), 2 lets the first
     NaN win (torch.argmax). Up to 64 rows exchange through the LL keys, more through an NCCL key gather."""
+    fuse = os.environ.get("SGLANG_Q38_G3_LLFUSE", "0")
     if (
-        os.environ.get("SGLANG_Q38_G3_LLFUSE", "0") == "1"
+        fuse in ("1", "2")
         and 0 < logits.shape[0] <= _LL_MAX_ROWS
         and tp_group.world_size <= 16
         and logits.stride(-1) == 1
     ):
-        tokens = _g3_key_ll(logits, shard, tp_group, nan_mode)
+        tokens = _g3_key_ll(logits, shard, tp_group, nan_mode, single=fuse == "2")
         if tokens is not None:
             return tokens
     splits = key_splits(logits.shape[-1])  # the shard width: the same part count on every rank
@@ -688,3 +801,9 @@ def q38_preflight():
             BLOCK_R=16, BLOCK_P=max(2, triton.next_power_of_2(splits)), SPIN_LIMIT=_LL_SPIN_LIMIT,
             num_warps=8, grid=(1, splits),
         )
+        for dt in (torch.float32, torch.bfloat16):
+            _g3_key_ll1_kernel.warmup(
+                logits.to(dt), logits.stride(0), 0, 62080, 248320, 1, keys.data_ptr(), keys.data_ptr(), i32, tokens,
+                KEY_FLOOR=_KEY_FLOOR, BLOCK=_G3_LL1_BLOCK, NAN_MODE=nan_mode, RANK=0, WORLD=4, MAXR=_LL_MAX_ROWS,
+                BLOCK_R=16, SPIN_LIMIT=_LL_SPIN_LIMIT, num_warps=_G3_LL1_WARPS, grid=(1,),
+            )
