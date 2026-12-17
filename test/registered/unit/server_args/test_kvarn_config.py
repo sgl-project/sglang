@@ -13,6 +13,17 @@ register_cpu_ci(est_time=3, suite="base-a-test-cpu")
 
 
 class TestKVarNConfig(CustomTestCase):
+    def test_blackwell_hybrid_gdn_backends(self):
+        from sglang.srt.layers.attention.attention_registry import (
+            HYBRID_GDN_SM100_BACKENDS,
+            HYBRID_GDN_SM120_BACKENDS,
+        )
+
+        self.assertIn("kvarn", HYBRID_GDN_SM120_BACKENDS)
+        self.assertIn("kvarn", HYBRID_GDN_SM100_BACKENDS)
+        self.assertNotIn("fa4", HYBRID_GDN_SM120_BACKENDS)
+        self.assertIn("fa4", HYBRID_GDN_SM100_BACKENDS)
+
     def test_preset_defaults(self):
         from sglang.srt.arg_groups.choices import KVARN_PRESETS
         from sglang.srt.arg_groups.overrides import (
