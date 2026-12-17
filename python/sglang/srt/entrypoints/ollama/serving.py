@@ -29,6 +29,20 @@ from sglang.srt.entrypoints.ollama.protocol import (
 from sglang.srt.managers.io_struct import GenerateReqInput
 
 
+def _serialize_stream_chunk(
+    response: Union[OllamaChatStreamResponse, OllamaGenerateStreamResponse],
+    meta_info: dict,
+) -> bytes:
+    payload = response.model_dump()
+    if response.done:
+        # The final counters are cumulative, not per-chunk deltas.
+        if meta_info.get("prompt_tokens") is not None:
+            payload["prompt_eval_count"] = meta_info["prompt_tokens"]
+        if meta_info.get("completion_tokens") is not None:
+            payload["eval_count"] = meta_info["completion_tokens"]
+    return meteorjson.dumps(payload) + b"\n"
+
+
 class OllamaServing:
     """Handler for Ollama-compatible API endpoints."""
 
@@ -152,7 +166,8 @@ class OllamaServing:
                 gen_request, raw_request
             ):
                 text = chunk.get("text", "")
-                is_done = chunk.get("meta_info", {}).get("finish_reason") is not None
+                meta_info = chunk.get("meta_info", {})
+                is_done = meta_info.get("finish_reason") is not None
 
                 # Calculate delta (new text since last chunk)
                 delta = text[len(previous_text) :]
@@ -175,7 +190,7 @@ class OllamaServing:
                         done=False,
                     )
 
-                yield meteorjson.dumps(response.model_dump()) + b"\n"
+                yield _serialize_stream_chunk(response, meta_info)
 
         return StreamingResponse(
             generate_stream(),
@@ -269,7 +284,8 @@ class OllamaServing:
                 gen_request, raw_request
             ):
                 text = chunk.get("text", "")
-                is_done = chunk.get("meta_info", {}).get("finish_reason") is not None
+                meta_info = chunk.get("meta_info", {})
+                is_done = meta_info.get("finish_reason") is not None
 
                 # Calculate delta (new text since last chunk)
                 delta = text[len(previous_text) :]
@@ -291,7 +307,7 @@ class OllamaServing:
                         done=False,
                     )
 
-                yield meteorjson.dumps(response.model_dump()) + b"\n"
+                yield _serialize_stream_chunk(response, meta_info)
 
         return StreamingResponse(
             generate_stream(),
