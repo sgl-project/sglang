@@ -150,7 +150,7 @@ pub struct Proxy {
 fn build_client(protocol: WireProtocol) -> Result<Client, anyhow::Error> {
     let builder = Client::builder()
         .pool_max_idle_per_host(64)
-        // Under SGLang's default 5 s keep-alive, so idle connections close here first.
+        // Under the engine's SGLANG_TIMEOUT_KEEP_ALIVE, so idle connections close here first.
         .pool_idle_timeout(Duration::from_secs(3))
         .connect_timeout(Duration::from_secs(5));
     // reqwest sets TCP_USER_TIMEOUT to 30 s by default, so a forwarded request is aborted
