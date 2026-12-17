@@ -131,6 +131,9 @@ class RoutedExpertsCapturer(BaseTopkCapturer):
             max_running_requests * get_parallel().num_dp_ranks,
         )
 
+        keeps_rows = (
+            is_scheduler_io_rank() or get_exec().features.enable_routed_experts_forcing
+        )
         super().__init__(
             num_tokens=num_tokens,
             max_batch_size=max_batch_size,
@@ -140,10 +143,12 @@ class RoutedExpertsCapturer(BaseTopkCapturer):
             name="routed_experts",
             device_topk_size=topk_size + num_fused_shared_experts,
             # Other ranks compute the same ids (or join the gather below) and
-            # send nothing, so they keep no rows. Under PP every rank sends its
-            # slice of the rows to the next stage, so all keep a device cache.
-            allocate_host_cache=is_scheduler_io_rank(),
-            allocate_device_cache=is_scheduler_io_rank() or self.is_pipelined,
+            # send nothing, so they keep no rows, except under routed-experts
+            # forcing, where every rank admits, snapshots and commits the same
+            # session rows. Under PP every rank sends its slice of the rows to
+            # the next stage, so all keep a device cache.
+            allocate_host_cache=keeps_rows,
+            allocate_device_cache=keeps_rows or self.is_pipelined,
             host_dtype=self.host_dtype,
         )
 

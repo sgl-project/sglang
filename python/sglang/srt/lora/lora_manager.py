@@ -38,13 +38,14 @@ from sglang.srt.lora.lora_config import LoRAConfig
 from sglang.srt.lora.lora_registry import LoRARef
 from sglang.srt.lora.mem_pool import LoRAMemoryPool
 from sglang.srt.lora.utils import (
-    _KNOWN_LORA_TARGET_MODULES,
     DSA_INDEXER_LORA_NAMES,
     EMBEDDING_NAMES,
     LoRAType,
     auto_detect_lora_target_modules,
+    get_known_lora_target_modules,
     get_normalized_target_modules,
     get_target_module_name,
+    is_routed_only_fused_moe,
     kv_b_lora_prefix_cache_error,
     replace_submodule,
     warn_if_adapter_targets_embeddings,
@@ -113,12 +114,19 @@ class LoRAManager:
                 "across DP ranks or disable overlap loading"
             )
         # LoRA routing knows only DP-local and TP-global token layouts. A wider
-        # attention TP/CP group can scatter one DP rank's tokens across ranks.
+        # attention TP/CP group can scatter one DP rank's tokens across ranks,
+        # unless the model declares its LoRA inputs stay whole under attention TP.
+        inputs_whole = getattr(base_model, "lora_inputs_whole_under_attn_tp", None)
         if self.attn_dp_enabled and (
-            self.attn_tp_size != 1 or get_parallel().attn_cp_size != 1
+            get_parallel().attn_cp_size != 1
+            or (
+                self.attn_tp_size != 1
+                and not (inputs_whole is not None and inputs_whole())
+            )
         ):
             raise ValueError(
-                "LoRA with DP attention requires --attn-dp-size equal to --tp-size "
+                "LoRA with DP attention requires --attn-dp-size equal to --tp-size, "
+                "or a model whose LoRA inputs stay whole under attention TP "
                 f"(got attention TP size {self.attn_tp_size} and attention CP "
                 f"size {get_parallel().attn_cp_size})"
             )
@@ -933,7 +941,9 @@ class LoRAManager:
                 # Otherwise, infer target_modules from adapter configs.
                 self.target_modules.update(adapter_target_modules)
 
-        unsupported_targets = self.target_modules - _KNOWN_LORA_TARGET_MODULES
+        unsupported_targets = self.target_modules - get_known_lora_target_modules(
+            self.base_model
+        )
         if unsupported_targets:
             raise ValueError(
                 f"Unsupported normalized LoRA targets: {sorted(unsupported_targets)}"
@@ -1347,7 +1357,10 @@ class LoRAManager:
             if (
                 module_name.startswith("model.meta_mlp.")
                 and isinstance(module, (FusedMoE, InklingBatchDenseMLP))
-                and all(x in self.target_modules for x in ["gate_up_proj", "down_proj"])
+                and all(
+                    x in self.target_modules
+                    for x in ["gate_up_proj_moe", "down_proj_moe"]
+                )
                 and get_layer_id(module_name) is None
             ):
                 raise ValueError(
@@ -1403,7 +1416,13 @@ class LoRAManager:
                 continue
 
             if isinstance(module, (FusedMoE, InklingBatchDenseMLP)):
-                expert_projections = ("gate_up_proj", "down_proj")
+                # A shared-expert sink or routed experts with fused shared experts
+                # also serve the shared expert's targets.
+                expert_projections = (
+                    ("gate_up_proj_moe", "down_proj_moe")
+                    if is_routed_only_fused_moe(module)
+                    else ("gate_up_proj", "down_proj")
+                )
                 missing = [
                     x for x in expert_projections if x not in self.target_modules
                 ]
@@ -1467,7 +1486,7 @@ class LoRAManager:
             ):
                 raise ValueError(
                     f"--moe-runner-backend {backend.value} requires "
-                    "the LoRA target modules to include gate_up_proj and down_proj; "
+                    "the LoRA target modules to include the routed experts' gate_up_proj and down_proj; "
                     "this adapter leaves the MoE experts without a runner"
                 )
 

@@ -375,8 +375,10 @@ def get_normalized_target_modules(
         "weights_proj": "indexer.weights_proj",
     }
 
+    has_moe = _model_has_moe(base_model)
     result = set()
     for name in target_modules:
+        routed = _matches_routed_experts(name)
         # Models may fuse adapter projections differently from the common HF layout.
         if base_model is not None and hasattr(
             base_model, "get_lora_target_module_name"
@@ -398,7 +400,38 @@ def get_normalized_target_modules(
             continue
         normalized_name = params_mapping.get(base_name, base_name)
         result.add(normalized_name)
+        if normalized_name in ("gate_up_proj_moe", "down_proj_moe"):
+            result.add(normalized_name.removesuffix("_moe"))
+        elif routed and has_moe and normalized_name in ("gate_up_proj", "down_proj"):
+            # Routed experts carry their own target modules,
+            # so shared-expert or dense MLP targets do not wrap them.
+            result.add(f"{normalized_name}_moe")
     return result
+
+
+def _model_has_moe(base_model: Optional[torch.nn.Module]) -> bool:
+    if base_model is None or not hasattr(base_model, "named_modules"):
+        return True
+    from sglang.srt.layers.moe.fused_moe_triton.layer import FusedMoE
+
+    return any(isinstance(module, FusedMoE) for _, module in base_model.named_modules())
+
+
+def is_routed_only_fused_moe(module: torch.nn.Module) -> bool:
+    from sglang.srt.layers.moe.fused_moe_triton.layer import FusedMoE
+
+    return (
+        isinstance(module, FusedMoE)
+        and not getattr(module, "is_shared_fused_moe", False)
+        and not getattr(module, "num_fused_shared_experts", 0)
+    )
+
+
+def _matches_routed_experts(name: str) -> bool:
+    parents = [
+        part for part in name.split(".")[:-1] if part != "*" and not part.isdigit()
+    ]
+    return not parents or parents[-1] == "experts"
 
 
 def get_stacked_multiply(
@@ -452,6 +485,8 @@ ROW_PARALLELISM_LINEAR_LORA_NAMES = [
     "down_proj_shared_moe",
     "wo_ud",
     "wo_b",
+    "wo",
+    "shared_down_proj",
 ]
 DSA_INDEXER_LORA_NAMES = frozenset(
     {"indexer.wq_b", "indexer.wk", "indexer.weights_proj"}
@@ -491,6 +526,8 @@ ATTN_TP_LORA_MODULE_NAMES = frozenset(
         "wq_b",
         "wo_a",
         "wo_b",
+        "wqkv",
+        "wo",
     }
 )
 
@@ -514,6 +551,8 @@ _KNOWN_LORA_TARGET_MODULES = frozenset(
         "up_proj",
         "gate_up_proj",
         "down_proj",
+        "gate_up_proj_moe",
+        "down_proj_moe",
         "fc1_latent_proj",
         "fc2_latent_proj",
         "embed_tokens",
@@ -530,6 +569,16 @@ _KNOWN_LORA_TARGET_MODULES = frozenset(
     | DSA_INDEXER_LORA_NAMES
     | PRESERVED_LORA_TARGET_NAMES
 )
+
+
+def get_known_lora_target_modules(
+    base_model: Optional[torch.nn.Module],
+) -> frozenset:
+    """Shared known targets plus ``base_model``'s own; a leaf name such as ``wqkv``
+    packs differently across models, so only the model LoRA implements declares it."""
+    if base_model is not None and hasattr(base_model, "model_lora_target_modules"):
+        return _KNOWN_LORA_TARGET_MODULES | base_model.model_lora_target_modules
+    return _KNOWN_LORA_TARGET_MODULES
 
 
 def auto_detect_lora_target_modules(model: "torch.nn.Module") -> set:
@@ -576,13 +625,14 @@ def auto_detect_lora_target_modules(model: "torch.nn.Module") -> set:
                 raw_names.add(leaf_name)
 
     normalized = get_normalized_target_modules(raw_names, base_model=model)
-    result = normalized & _KNOWN_LORA_TARGET_MODULES
+    known = get_known_lora_target_modules(model)
+    result = normalized & known
 
     # Allow models to declare additional LoRA-compatible modules that
     # cannot be auto-discovered or need to bypass normalization
     # (e.g. Mamba in_proj, non-gated up_proj).
     if hasattr(model, "supported_lora_modules"):
-        result.update(set(model.supported_lora_modules) & _KNOWN_LORA_TARGET_MODULES)
+        result.update(set(model.supported_lora_modules) & known)
 
     return result
 

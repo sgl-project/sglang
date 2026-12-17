@@ -149,11 +149,6 @@ def fused_experts_none_to_marlin(
             f"Unsupported Marlin MoE activation: {runner_config.activation}"
         )
 
-    # Marlin always applies the router weight inside its down GEMM.
-    assert (
-        not runner_config.no_combine or runner_config.no_combine_keep_router_weight
-    ), "Marlin MoE supports no_combine only with no_combine_keep_router_weight"
-
     # Use a per-call workspace so captured graphs cannot alias Marlin's
     # inter-block reduction locks and deadlock during capture.
     workspace = marlin_make_workspace(hidden_states.device, max_blocks_per_sm=4)
@@ -211,6 +206,7 @@ def fused_experts_none_to_marlin(
         activation=runner_config.activation,
         is_gated=runner_config.is_gated,
         no_combine=runner_config.no_combine,
+        no_combine_keep_router_weight=runner_config.no_combine_keep_router_weight,
     ).to(hidden_states.dtype)
 
     return StandardCombineInput(

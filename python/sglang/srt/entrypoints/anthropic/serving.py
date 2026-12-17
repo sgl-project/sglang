@@ -190,6 +190,7 @@ def convert_to_chat_completion_request(
     apply_reasoning_enabled: Optional[
         Callable[[ChatCompletionRequest, bool], None]
     ] = None,
+    joined_assistant_indices_fn: Optional[Callable[[list[dict]], Any]] = None,
 ) -> ChatCompletionRequest:
     """Convert an Anthropic Messages request to an OpenAI ChatCompletion request."""
     openai_messages = []
@@ -424,8 +425,25 @@ def convert_to_chat_completion_request(
         openai_msg = {"role": msg.role}
         content_parts: list[dict] = []
         tool_calls: list[dict] = []
+        use_join = msg.role == "assistant" and joined_assistant_indices_fn is not None
+        if use_join:
 
-        if msg.role == "assistant":
+            def _flush_asst() -> None:
+                nonlocal openai_msg, content_parts, tool_calls
+                if content_parts:
+                    c0 = content_parts[0]
+                    t1 = len(content_parts) == 1 and c0["type"] == "text"
+                    openai_msg["content"] = c0["text"] if t1 else content_parts
+                if tool_calls:
+                    openai_msg["tool_calls"] = tool_calls
+                openai_messages.append(openai_msg)
+                openai_msg, content_parts, tool_calls = (
+                    {"role": "assistant"},
+                    [],
+                    [],
+                )
+
+        if msg.role == "assistant" and not use_join:
             reasoning_content, reasoning_history = _convert_assistant_thinking_blocks(
                 msg.content
             )
@@ -439,6 +457,18 @@ def convert_to_chat_completion_request(
             # the reasoning-history reconstruction above; skip them here
             # to avoid double-injecting their text into the prompt.
             if block.type in ("thinking", "redacted_thinking"):
+                if use_join:
+                    rc, rh = _convert_assistant_thinking_blocks([block])
+                    if rc is not None:
+                        if content_parts or tool_calls:
+                            _flush_asst()
+                        prev = openai_msg.get("reasoning_content")
+                        val = f"{prev}\n{rc}" if prev else rc
+                        openai_msg["reasoning_content"] = val
+                    if rh is not None:
+                        if tool_calls:
+                            _flush_asst()
+                        content_parts.append({"type": "text", "text": rh})
                 continue
 
             # ``is not None`` (not truthy) so an empty-string text block
@@ -446,6 +476,8 @@ def convert_to_chat_completion_request(
             # assistant turn whose only content is "" vanishes and
             # subsequent user→user pairs trip strict chat templates.
             if block.type == "text" and block.text is not None:
+                if use_join and tool_calls:
+                    _flush_asst()
                 content_parts.append({"type": "text", "text": block.text})
 
             elif block.type == "image" and block.source:
@@ -550,6 +582,10 @@ def convert_to_chat_completion_request(
         )
 
     chat_request = ChatCompletionRequest(**request_data)
+    if joined_assistant_indices_fn is not None:
+        chat_request._joined_assistant_indices = joined_assistant_indices_fn(
+            openai_messages
+        )
 
     if anthropic_request.thinking is not None:
         if anthropic_request.thinking.budget_tokens is not None:
@@ -824,6 +860,11 @@ class AnthropicServing:
             ),
             apply_reasoning_enabled=lambda request, enabled: (
                 self.openai_serving_chat.apply_reasoning_enabled(request, enabled)
+            ),
+            joined_assistant_indices_fn=getattr(
+                getattr(self.openai_serving_chat, "encoding_adapter", None),
+                "joined_assistant_indices",
+                None,
             ),
         )
 

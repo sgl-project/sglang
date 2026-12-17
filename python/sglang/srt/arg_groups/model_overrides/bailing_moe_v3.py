@@ -22,7 +22,7 @@ def _bailing_moe_v3_overrides(server_args: Any, hf_config: Any) -> dict:
     if (
         cfg.moe_runner_backend != "auto"
         or cfg.device != "cuda"
-        or cfg.moe_a2a_backend != "none"
+        or cfg.moe_a2a_backend not in (None, "none")
         or get_platform().is_hip
     ):
         return {}

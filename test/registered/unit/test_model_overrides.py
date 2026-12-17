@@ -219,6 +219,11 @@ class TestModelOverridableWhitelist(CustomTestCase):
                     "speculative_moe_a2a_backend",
                     "disable_shared_experts_fusion",
                     "kv_cache_dtype",
+                    "reasoning_parser",
+                    "tool_call_parser",
+                    "default_chat_template_kwargs",
+                    "enable_strict_thinking",
+                    "grammar_backend",
                     "dsa_prefill_backend",
                     "dsa_decode_backend",
                     "dsv4_attn_backend",
@@ -2980,6 +2985,73 @@ class TestGoldenModelOverrides(_IsolatedPublish):
             {},
         )
 
+    def test_kimi_k31_bf16_kv_takes_generic_dsa_backends(self):
+        """RL rollouts pass --kv-cache-dtype bfloat16; the fp8_ds_mla default stays."""
+        from sglang.srt.arg_groups.model_override_base import ResolvedView
+        from sglang.srt.arg_groups.overrides import (
+            _dsa_kv_cache_dtype_default,
+            _dsa_split_backend_resolution,
+        )
+
+        def _view(**kw):
+            hf = SimpleNamespace(architectures=["KimiK31ForConditionalGeneration"])
+            defaults = dict(
+                kv_cache_dtype="auto",
+                dsa_prefill_backend=None,
+                dsa_decode_backend=None,
+                enable_hisparse=False,
+            )
+            defaults.update(kw)
+            return ResolvedView(
+                SimpleNamespace(_model_config=SimpleNamespace(hf_config=hf), **defaults)
+            )
+
+        with (
+            patch("sglang.srt.configs.model_config.is_deepseek_dsa", return_value=True),
+            patch("sglang.srt.configs.model_config.is_kimi_k31", return_value=True),
+            override_platform(is_npu=False),
+            override_platform(is_xpu=False),
+            override_platform(is_hip=False, is_cuda=True),
+            patch("torch.cuda.get_device_capability", return_value=(9, 0)),
+        ):
+            self.assertEqual(
+                _dsa_kv_cache_dtype_default(_view()), {"kv_cache_dtype": "fp8_e4m3"}
+            )
+            self.assertEqual(
+                _dsa_kv_cache_dtype_default(_view(kv_cache_dtype="bf16")),
+                {"kv_cache_dtype": "bfloat16"},
+            )
+            with self.assertRaisesRegex(ValueError, "bfloat16"):
+                _dsa_kv_cache_dtype_default(_view(kv_cache_dtype="fp8_e5m2"))
+            self.assertEqual(
+                _dsa_split_backend_resolution(_view(kv_cache_dtype="fp8_e4m3")),
+                {
+                    "dsa_prefill_backend": "flashmla_kv",
+                    "dsa_decode_backend": "flashmla_kv",
+                },
+            )
+            self.assertEqual(
+                _dsa_split_backend_resolution(_view(kv_cache_dtype="bfloat16")),
+                {
+                    "dsa_prefill_backend": "flashmla_sparse",
+                    "dsa_decode_backend": "fa3",
+                },
+            )
+            with self.assertRaisesRegex(ValueError, "hisparse"):
+                _dsa_split_backend_resolution(
+                    _view(kv_cache_dtype="bfloat16", enable_hisparse=True)
+                )
+
+            with self.assertRaisesRegex(ValueError, "flashmla_kv"):
+                _dsa_split_backend_resolution(
+                    _view(kv_cache_dtype="bfloat16", dsa_prefill_backend="flashmla_kv")
+                )
+
+            with self.assertRaisesRegex(ValueError, "DCP"):
+                _dsa_split_backend_resolution(
+                    _view(kv_cache_dtype="bfloat16", dcp_size=2)
+                )
+
     def test_dsa_split_backend_resolution_pass(self):
         from sglang.srt.arg_groups.model_override_base import ResolvedView
         from sglang.srt.arg_groups.overrides import _dsa_split_backend_resolution
@@ -4942,6 +5014,38 @@ class TestGlm5NextAgenticMambaPool(CustomTestCase):
                 self.assertEqual(
                     self._declared(**fields), {"mamba_full_memory_ratio": 0.25}
                 )
+
+
+class TestErgoServingBundle(CustomTestCase):
+    def test_defaults_and_explicit_overrides(self):
+        from sglang.srt.server_args import ServerArgs
+
+        cases = [(True, None, None, True), (False, None, None, False)]
+        cases += [(True, "none", None, False), (True, "outlines", None, False)]
+        cases += [(True, "none", True, True), (True, None, False, False)]
+        target = "sglang.srt.arg_groups.model_overrides.ergo.get_tokenizer"
+        ks = "reasoning_parser tool_call_parser default_chat_template_kwargs "
+        ks += "grammar_backend enable_strict_thinking moe_runner_backend "
+        ks += "moe_a2a_backend speculative_draft_kv_cache_dtype"
+        for control, gb, strict, expected_strict in cases:
+            ex = strict is not None
+            tok = SimpleNamespace(control_protocol=object() if control else None)
+            with (
+                self.subTest(c=control, g=gb, s=strict),
+                patch(target, return_value=tok),
+            ):
+                dkv = "fp8_e4m3" if ex else None
+                kw = {"enable_strict_thinking": strict} if ex else {}
+                kw |= {"ep_size": 4, "speculative_algorithm": "DSPARK"}
+                kw |= {"grammar_backend": gb, "speculative_draft_kv_cache_dtype": dkv}
+                sa = ServerArgs(model_path="dummy", **kw)
+                sa.resolve_once()
+                decls = collect_model_override_declarations("ErgoForCausalLM", sa, None)
+                validate_declarations(sa, decls)
+                sa._resolved_overrides.extend(decls)
+                vals = ["ergo", "ergo", {"thinking": True}, gb or "xgrammar"]
+                vals += [expected_strict, "deep_gemm", "deepep_v2", dkv or "bf16"]
+                self.assertEqual([resolution_result(sa, k) for k in ks.split()], vals)
 
 
 if __name__ == "__main__":
