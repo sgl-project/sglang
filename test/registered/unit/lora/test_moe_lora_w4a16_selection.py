@@ -1,4 +1,4 @@
-"""How lora_cutedsl picks its W4A16 NVFP4 provider, and what that provider admits."""
+"""Opt-in W4A16 selection and weight formats for lora_cutedsl."""
 
 from __future__ import annotations
 
@@ -11,6 +11,8 @@ from sglang.srt.environ import envs
 from sglang.srt.layers.moe.utils import MoeRunnerBackend
 from sglang.srt.lora.moe.families import default_vendor, resolve_vendor
 from sglang.srt.lora.moe.quant_info import (
+    MoeLoraMxfp4A16QuantInfo,
+    MoeLoraMxfp4QuantInfo,
     MoeLoraNvFp4A16QuantInfo,
     MoeLoraNvFp4QuantInfo,
     bind_swizzled_blockscales_on_receiver,
@@ -56,22 +58,89 @@ def _layer(*, is_w4a16=False, w13_global=None, inter=_I, gated=True):
 
 
 def test_w4a16_is_opt_in_under_lora_cutedsl_only():
+    from sglang.srt.lora.moe.base_gemm_provider import select_provider_cls
+
     w4a4, w4a16 = _layer(), _layer(is_w4a16=True)
-    assert default_vendor("nvfp4") == "marlin"
-    assert envs.SGLANG_FLASHINFER_CUTEDSL_NVFP4_W4A16.default is False
-    with envs.SGLANG_FLASHINFER_CUTEDSL_NVFP4_W4A16.override(False):
+    assert default_vendor("nvfp4") == default_vendor("mxfp4") == "marlin"
+    nv = envs.SGLANG_FLASHINFER_CUTEDSL_NVFP4_W4A16
+    moe = envs.SGLANG_LORA_MOE_W4A16
+    assert nv.default is moe.default is False
+    with nv.override(False), moe.override(False):
+        assert resolve_vendor("mxfp4", "cutedsl", w4a4) == "cutedsl"
         assert resolve_vendor("nvfp4", "cutedsl", w4a4) == "cutedsl"
         assert resolve_vendor("nvfp4", "cutedsl", w4a16) == "cutedsl_w4a16"
         assert resolve_vendor("nvfp4", "marlin", w4a16) == "marlin"
         assert resolve_vendor("bf16", "marlin", w4a4) == "cutedsl"
         with pytest.raises(NotImplementedError, match="lora_marlin or lora_cutedsl"):
             resolve_vendor("nvfp4", "triton", w4a16)
-    with envs.SGLANG_FLASHINFER_CUTEDSL_NVFP4_W4A16.override(True):
+    with nv.override(True), moe.override(False):
         assert resolve_vendor("nvfp4", "cutedsl", w4a4) == "cutedsl_w4a16"
-        assert resolve_vendor("nvfp4", "marlin", w4a4) == "marlin"
         assert resolve_vendor("mxfp4", "cutedsl", w4a4) == "cutedsl"
+    with nv.override(False), moe.override(True):
         assert resolve_vendor("mxfp8", "cutedsl", w4a4) == "cutedsl"
         assert resolve_vendor("bf16", "cutedsl", w4a4) == "cutedsl"
+        for family, info in (
+            ("mxfp4", MoeLoraMxfp4A16QuantInfo),
+            ("nvfp4", MoeLoraNvFp4A16QuantInfo),
+        ):
+            assert resolve_vendor(family, "marlin", w4a4) == "marlin"
+            vendor = resolve_vendor(family, "cutedsl", w4a4)
+            for rows in ("route_major", "expert_major"):
+                provider = select_provider_cls(rows, family, vendor)
+                assert provider.contract.quant_info_cls is info
+
+
+def test_mxfp4_group_alignment_is_specific_to_w4a16():
+    layer = _layer(inter=576)
+    layer.w13_weight_scale_inv = torch.full((_E, 1152, 4), 127, dtype=torch.uint8)
+    layer.w2_weight_scale_inv = torch.full((_E, _H, 18), 127, dtype=torch.uint8)
+    assert MoeLoraMxfp4A16QuantInfo.from_layer(layer).intermediate_size == 576
+    with pytest.raises(NotImplementedError, match="intermediate_size % 128"):
+        MoeLoraMxfp4QuantInfo.from_layer(layer)
+    layer.intermediate_size_per_partition = 560
+    with pytest.raises(NotImplementedError, match="intermediate_size % 32"):
+        MoeLoraMxfp4A16QuantInfo.from_layer(layer)
+
+
+def test_mxfp4_w4a16_exact_conversion():
+    from sglang.kernels.ops.lora.moe.quant_blockscaled import pack_scale_atoms
+
+    layer = _layer(inter=128)
+    convert = MoeLoraMxfp4A16QuantInfo.from_layer
+    w13 = torch.full((_E, 256, 4), 127, dtype=torch.uint8)
+    # Gate and up span all 17 exponent steps. Vary K to check the split order.
+    w13[0, 0, 0], w13[0, -1, 0] = 117, 134
+    w2 = torch.full((_E, 128, 4), 119, dtype=torch.uint8)
+    layer.w13_weight_scale_inv = w13.view(torch.float8_e8m0fnu)
+    layer.w2_weight_scale_inv = w2.view(torch.float8_e8m0fnu)
+    layer.w13_weight.fill_(0x55)
+    info = convert(layer)
+    assert info.w13_weight is layer.w13_weight and info.w2_weight is layer.w2_weight
+    for packed, raw, alpha in zip(
+        info.packed_scales, (w13, w2), (info.w13_global_scale, info.w2_global_scale)
+    ):
+        expected = pack_scale_atoms(raw.repeat_interleave(2, -1))
+        local = packed.view(torch.float8_e4m3fn).float().view(_E, -1)
+        assert torch.equal(
+            local * alpha[:, None], torch.exp2(expected.float() - 127).view(_E, -1)
+        )
+
+    w13[0, -1, -1] = 135  # Out of range unless the entire block is zero.
+    block = layer.w13_weight[0, -1, -16:]
+    block.fill_(-120)  # signed zeros, 0x88
+    convert(layer)
+    assert w13[0, -1, -1] == 135
+    for byte in (1, 0x10):
+        block[-1] = byte
+        with pytest.raises(ValueError, match="w13.*lora_marlin"):
+            convert(layer)
+    for value, error in ((254, "non-finite BF16"), (255, "invalid E8M0")):
+        w13.fill_(value)
+        with pytest.raises(ValueError, match=error):
+            convert(layer)
+    layer.w2_blockscale_swizzled = w2
+    with pytest.raises(ValueError, match="raw E8M0"):
+        convert(layer)
 
 
 def test_model_overrides_accept_lora_runners_for_mixed_w4a16_checkpoints():

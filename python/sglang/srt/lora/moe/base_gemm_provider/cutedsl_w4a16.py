@@ -1,5 +1,5 @@
-"""NVFP4 weights with BF16 activations (W4A16) on FlashInfer's SM100 CuTe DSL grouped
-GEMM: one launch per stage, with its fused activation and finalize switched off."""
+"""FP4 weights and BF16 activations on FlashInfer's SM100 CuTe DSL grouped GEMM.
+Each stage runs separately, with fused activation and finalize disabled."""
 
 from __future__ import annotations
 
@@ -15,7 +15,10 @@ from sglang.srt.lora.moe.base_gemm_provider.base import (
     expected_rows_per_expert,
     prepare_buffer,
 )
-from sglang.srt.lora.moe.quant_info import MoeLoraNvFp4A16QuantInfo
+from sglang.srt.lora.moe.quant_info import (
+    MoeLoraMxfp4A16QuantInfo,
+    MoeLoraNvFp4A16QuantInfo,
+)
 
 if TYPE_CHECKING:
     from sglang.srt.lora.workspace import LoraWorkspace
@@ -361,3 +364,9 @@ class CuteDslNvFp4W4A16Provider(MoeBaseProvider):
 
     def down_out_shape(self, row_state: W4A16RowState) -> tuple[int, ...]:
         return (row_state.rows, self.hidden_size)
+
+
+class CuteDslMxfp4W4A16Provider(CuteDslNvFp4W4A16Provider):
+    contract = MoeBaseProviderContract(
+        key="cutedsl_w4a16_mxfp4", quant_info_cls=MoeLoraMxfp4A16QuantInfo
+    )

@@ -375,14 +375,6 @@ class MoeLoraNvFp4QuantInfo(MoeLoraBlockScaledQuantInfo):
         )
 
 
-def nvfp4_keeps_bf16_activations(quant_config) -> bool:
-    """Whether lora_cutedsl serves an NVFP4 layer with BF16 activations (W4A16)."""
-    return bool(
-        getattr(quant_config, "is_w4a16", False)
-        or envs.SGLANG_FLASHINFER_CUTEDSL_NVFP4_W4A16.get()
-    )
-
-
 class MoeLoraNvFp4A16QuantInfo(MoeLoraBlockScaledQuantInfo):
     """ModelOpt NVFP4 experts read with BF16 activations: no activation scale, and one
     FP32 global weight scale per expert that the gate and up halves share."""
@@ -414,6 +406,98 @@ class MoeLoraNvFp4A16QuantInfo(MoeLoraBlockScaledQuantInfo):
             k_multiple=16,
             w13_global_scale=w13_global[:, 0].contiguous(),
             w2_global_scale=base_layer.w2_weight_scale_2.float().reshape(-1),
+            top_k=int(base_layer.moe_runner_config.top_k),
+        )
+
+
+class MoeLoraMxfp4A16QuantInfo(MoeLoraNvFp4A16QuantInfo):
+    """Convert only scales at layer binding. The NVFP4 W4A16 launch is unchanged."""
+
+    @staticmethod
+    def _convert_scales(weight, scale, name):
+        """Keep E2M1 bytes and split each E8M0 group into two E4M3 groups."""
+        from sglang.kernels.ops.lora.moe.quant_blockscaled import pack_scale_atoms
+
+        expected = (*scale.shape[:-1], scale.shape[-1] * 16)
+        if weight.dtype not in (torch.int8, torch.uint8) or weight.shape != expected:
+            raise ValueError(
+                f"{name}: expected packed MXFP4 weights with group-32 scales"
+            )
+
+        def encode(s):
+            lo = s.amin((-2, -1)).int()
+            hi = s.amax((-2, -1)).int()
+            # One gain across gate and up. Prefer normal E4M3 powers [-6, 8],
+            # using subnormals down to 2**-9 only when needed.
+            shift = torch.maximum(hi - 127 - 8, (lo - 127 + 6).clamp_max(0))
+            alpha = torch.exp2(shift.float())
+            local = torch.exp2(s.float() - (127 + shift[..., None, None])).to(
+                torch.float8_e4m3fn
+            )
+            exact = (
+                local.float() * alpha[..., None, None]
+                == s.view(torch.float8_e8m0fnu).float()
+            ).all((-2, -1))
+            return local, alpha, hi, (hi - lo <= 17) & exact
+
+        # One host decision per projection. Read weights only for exceptions.
+        raw = scale.view(torch.uint8)
+        local, alpha, hi, exact = encode(raw)
+        valid = (hi <= 252) & exact
+        if not valid.all():
+            for i in (~valid).nonzero().flatten().tolist():
+                if hi[i] == 255:
+                    raise ValueError(f"{name}: expert {i} has invalid E8M0 scale 255")
+                blocks = weight[i].view(torch.uint8).view(*raw[i].shape, 16)
+                if hi[i] > 252:
+                    # E8M0 exponents 126 and 127 overflow BF16 starting at
+                    # E2M1 magnitudes 4 and 2 respectively (codes 6 and 4).
+                    high = raw[i] > 252
+                    pairs = blocks[high]
+                    max_code = torch.maximum(pairs & 7, (pairs >> 4) & 7).amax(-1)
+                    if (max_code >= torch.where(raw[i][high] == 253, 6, 4)).any():
+                        raise ValueError(
+                            f"{name}: expert {i} has non-finite BF16 weights"
+                        )
+                if exact[i]:
+                    continue
+                # Retry only this expert. Both signs of E2M1 zero are inactive.
+                active = (blocks & 0x77).any(-1).bool()
+                values = raw[i][active]
+                adjusted = raw[i].masked_fill(
+                    ~active, values.amin() if values.numel() else 127
+                )
+                local[i], alpha[i], _, ok = encode(adjusted)
+                if not ok:
+                    raise ValueError(
+                        f"{name}: expert {i} needs --moe-runner-backend lora_marlin for lossless scales"
+                    )
+        packed = pack_scale_atoms(local.view(torch.uint8).repeat_interleave(2, dim=-1))
+        return packed, alpha
+
+    @classmethod
+    def from_layer(cls, base_layer: FusedMoE) -> MoeLoraMxfp4A16QuantInfo:
+        for name in ("w13", "w2"):
+            scale = getattr(base_layer, f"{name}_weight_scale_inv")
+            if (
+                scale.dtype not in (torch.float8_e8m0fnu, torch.uint8)
+                or getattr(base_layer, f"{name}_blockscale_swizzled", None) is not None
+            ):
+                raise ValueError(f"{name}: MXFP4 W4A16 requires raw E8M0 scales")
+        # One E8M0 group per 32 weights. The W4A16 provider checks all GEMM tiles.
+        src = MoeLoraMxfp4QuantInfo._from_layer(
+            base_layer, scheme="MXFP4", elements_per_byte=2, k_multiple=32
+        )
+        # Only replace the scale fields of this local descriptor, never layer storage.
+        src.w13_scale, alpha13 = cls._convert_scales(
+            src.w13_weight, src.w13_scale, "w13"
+        )
+        src.w2_scale, alpha2 = cls._convert_scales(src.w2_weight, src.w2_scale, "w2")
+        src.scales_packed = True
+        return cls(
+            **msgspec.structs.asdict(src),
+            w13_global_scale=alpha13,
+            w2_global_scale=alpha2,
             top_k=int(base_layer.moe_runner_config.top_k),
         )
 
