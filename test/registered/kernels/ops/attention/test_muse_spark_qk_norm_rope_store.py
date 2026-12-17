@@ -68,7 +68,9 @@ def test_qk_norm_matches_native(num_tokens, rope, cache_dtype):
                 _assert_close(out, ref)
 
 
-def test_qk_norm_non_contiguous_cache_loc_with_indices_ready():
+def test_qk_norm_non_contiguous_cache_loc_with_indices_ready(monkeypatch):
+    import sglang.kernels.ops.attention.muse_spark_qk_norm_rope_store as qk_mod
+
     torch.manual_seed(0)
     num_tokens = 17
     op = FusedQKNorm(
@@ -85,6 +87,21 @@ def test_qk_norm_non_contiguous_cache_loc_with_indices_ready():
     cache_loc = torch.randperm(_SLOTS, device="cuda")[: num_tokens * 2 : 2]
     assert not cache_loc.is_contiguous()
 
+    recorded = []
+    real_kernel = qk_mod._qk_rms_norm_fwd_kernel
+
+    class _KernelSpy:
+        def __getitem__(self, grid):
+            launcher = real_kernel[grid]
+
+            def _launch(*args, **kwargs):
+                recorded.append(kwargs.get("INDICES_READY"))
+                return launcher(*args, **kwargs)
+
+            return _launch
+
+    monkeypatch.setattr(qk_mod, "_qk_rms_norm_fwd_kernel", _KernelSpy())
+
     ref_store = (base_k.clone(), base_v.clone(), cache_loc.clone())
     store = (base_k.clone(), base_v.clone(), cache_loc)
     ref_q, ref_k = op.forward_native(qkv, positions, cos_sin, kv_store=ref_store)
@@ -96,6 +113,7 @@ def test_qk_norm_non_contiguous_cache_loc_with_indices_ready():
         indices_ready=True,
         backend=KernelBackend.TRITON,
     )
+    assert recorded == [False]
     _assert_close(q, ref_q)
     _assert_close(k, ref_k)
     for out, ref in zip(store[:2], ref_store[:2]):
