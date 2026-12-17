@@ -19,6 +19,10 @@ from sglang.kernels.ops.attention.verify_reduce_norm_gate import (
 )
 from sglang.srt.rocm_muse_spark import fused_op_tuning
 from sglang.srt.rocm_muse_spark.base_fused_op import BaseFusedOp, FusedOpBackend
+from sglang.srt.utils.device import is_gfx95_supported
+
+_is_gfx95 = is_gfx95_supported()
+_RMS_NORM_GATE_DEFAULT_LAUNCH = {"block_m": 8, "num_warps": 4}
 
 
 def _as_grouped_gate_view(
@@ -43,6 +47,19 @@ def _as_grouped_gate_view(
 
 
 @triton.jit
+def _lane_tree_row_sum(v, BLOCK_M: tl.constexpr):
+    """Row sums of ``v`` [BLOCK_M, 64] in the order _rms_norm_gate_fwd_kernel's default launch on wave64 reduces
+    16-byte-aligned rows (2 values per thread, 32 lanes per row): adjacent pairs, then lane partners t ^ 16, 8, 4, 2,
+    1. Every step adds exactly two values, so the order does not depend on this kernel's own launch config."""
+    s = tl.sum(tl.reshape(v, (BLOCK_M, 32, 2)), axis=2)
+    s = tl.sum(tl.reshape(s, (BLOCK_M, 2, 16)), axis=1)
+    s = tl.sum(tl.reshape(s, (BLOCK_M, 2, 8)), axis=1)
+    s = tl.sum(tl.reshape(s, (BLOCK_M, 2, 4)), axis=1)
+    s = tl.sum(tl.reshape(s, (BLOCK_M, 2, 2)), axis=1)
+    return tl.sum(s, axis=1)
+
+
+@triton.jit
 def _rms_norm_gate_fwd_kernel(
     X,  # [N, D] input (contiguous, row-stride = D)
     G,  # [T, groups, heads_per_group*D] gate values
@@ -53,6 +70,7 @@ def _rms_norm_gate_fwd_kernel(
     H,  # number of heads (for mapping kernel row to g indices)
     stride_g0,  # stride between gate tokens
     stride_g1,  # stride between gate groups
+    SRC_ROWS,  # with SRC_WORLD: rows per source block of X
     HEADS_PER_GROUP: tl.constexpr,
     D: tl.constexpr,
     BD: tl.constexpr,
@@ -60,8 +78,11 @@ def _rms_norm_gate_fwd_kernel(
     HAS_WEIGHT: tl.constexpr,
     HAS_NORM: tl.constexpr,
     HAS_GATE: tl.constexpr,
+    SRC_WORLD: tl.constexpr,
 ):
     # BLOCK_M (token, head) rows per program; fp32 RMS reduction over head_dim.
+    # SRC_WORLD > 0: X is [SRC_WORLD, SRC_ROWS] token blocks and output token t = r * SRC_WORLD + w reads X token
+    # w * SRC_ROWS + r (the Ulysses head-major result written token-major).
     pid = tl.program_id(0)
     rows = pid * BLOCK_M + tl.arange(0, BLOCK_M)
     row_mask = rows < N
@@ -69,7 +90,11 @@ def _rms_norm_gate_fwd_kernel(
     col_mask = cols < D
     mask = row_mask[:, None] & col_mask[None, :]
 
-    x = tl.load(X + rows[:, None] * D + cols[None, :], mask=mask, other=0.0).to(
+    x_rows = rows
+    if SRC_WORLD > 0:
+        token = rows // H
+        x_rows = ((token % SRC_WORLD) * SRC_ROWS + token // SRC_WORLD) * H + rows % H
+    x = tl.load(X + x_rows[:, None] * D + cols[None, :], mask=mask, other=0.0).to(
         tl.float32
     )
 
@@ -98,6 +123,55 @@ def _rms_norm_gate_fwd_kernel(
     tl.store(Y + rows[:, None] * D + cols[None, :], x, mask=mask)
 
 
+@triton.jit
+def _rms_norm_gate_quant_fp8_kernel(
+    X,  # [W, M, HPW * D] Ulysses output all-to-all result (contiguous)
+    G,  # [W, M, HPW * D] kept gate, contiguous rows
+    XQ,  # [M, W * HPW * D] FP8 e4m3
+    XS,  # [M] FP32
+    eps,
+    M,
+    stride_gw,
+    stride_gm,
+    WB: tl.constexpr,
+    HPW: tl.constexpr,
+    D: tl.constexpr,
+):
+    # One token row: its W * HPW heads, each normed and gated exactly as _rms_norm_gate_fwd_kernel's default launch
+    # (_lane_tree_row_sum), rounded to BF16, then quantized per row as fp8_prefill_gemm._quantize_rows_kernel does.
+    r = tl.program_id(0)
+    j = tl.arange(0, WB * HPW)
+    c = tl.arange(0, D)
+    w = (j // HPW).to(tl.int64)
+    h = j % HPW
+    live = (r < M) & (j < WB * HPW)
+    x = tl.load(
+        X
+        + w[:, None] * M * HPW * D
+        + r.to(tl.int64) * HPW * D
+        + h[:, None] * D
+        + c[None, :]
+    ).to(tl.float32)
+    squares = tl.where(live[:, None], x * x, 0.0)
+    var = _lane_tree_row_sum(squares, WB * HPW) / D
+    rstd = 1.0 / tl.sqrt(var + eps)
+    x = x * rstd[:, None]
+    g = tl.load(
+        G
+        + w[:, None] * stride_gw
+        + r.to(tl.int64) * stride_gm
+        + h[:, None] * D
+        + c[None, :]
+    ).to(tl.float32)
+    x = (x * tl.sigmoid(g)).to(tl.bfloat16).to(tl.float32)
+    amax = tl.maximum(tl.max(tl.max(tl.abs(x), axis=1), axis=0), 1e-20)
+    scale = tl.div_rn(amax, 448.0)
+    inv = tl.div_rn(448.0, amax)
+    xq = (x * inv).to(tl.float8e4nv)
+    tl.store(XQ + r.to(tl.int64) * WB * HPW * D + j[:, None] * D + c[None, :], xq)
+    tl.store(XS + r, scale)
+
+
 def _rms_norm_gate_config(
     n_rows: int,
     num_heads: int,
@@ -114,7 +188,7 @@ def _rms_norm_gate_config(
     """Resolve launch parameters for the exact norm-gate input layout."""
     cfg = fused_op_tuning.resolve(
         op_name,
-        {"block_m": 8, "num_warps": 4},
+        _RMS_NORM_GATE_DEFAULT_LAUNCH,
         device_index=device_index,
         n_rows=n_rows,
         num_heads=num_heads,
@@ -187,6 +261,56 @@ class FusedRMSNormGate(BaseFusedOp):
             self._eps, self._effective_weight,
         )  # fmt: skip
 
+    def quant_fp8_heads_applies(self, heads: torch.Tensor, gate: torch.Tensor) -> bool:
+        """Whether ``forward_quant_fp8_heads`` serves these inputs: norm and gate on, no weight, head dim 64,
+        16-byte-aligned contiguous BF16 heads on the Triton backend, and the norm-gate resolving to its default launch on
+        gfx950 (wave64): the layout whose row-sum order _lane_tree_row_sum replays."""
+        if not (
+            _is_gfx95
+            and self._use_o_norm
+            and self._use_o_gate
+            and self._effective_weight is None
+            and self._head_dim == 64
+            and heads.dim() == 3
+            and heads.dtype == torch.bfloat16
+            and heads.is_contiguous()
+            and heads.data_ptr() % 16 == 0
+            and gate.shape == heads.shape
+            and gate.dtype == torch.bfloat16
+            and gate.stride(-1) == 1
+        ):
+            return False
+        # The tile is one token row's heads: a power-of-two count (128 at TP4 and TP8).
+        heads_per_row = heads.shape[0] * heads.shape[2] // 64
+        if heads_per_row & (heads_per_row - 1):
+            return False
+        # _gated_heads passes a flat gate, which every backend accepts.
+        flat = heads.view(-1, heads.shape[-1])
+        if self._resolve_backend(flat, None) != FusedOpBackend.TRITON:
+            return False
+        world, rows, width = heads.shape
+        launch = _rms_norm_gate_config(
+            world * rows * width // 64, width // 64, 64, gate.stride(1), heads.dtype,
+            True, True, False, heads.device.index,
+        )  # fmt: skip
+        default = _RMS_NORM_GATE_DEFAULT_LAUNCH
+        return launch == (default["block_m"], default["num_warps"], {})
+
+    def forward_quant_fp8_heads(
+        self, heads: torch.Tensor, gate: torch.Tensor
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        """``quantize_head_rows_fp8`` of the norm-gate of ``heads`` [W, M, HW] with ``gate`` [W, M, HW], in one pass
+        (bitwise the two launches; call only when ``quant_fp8_heads_applies``)."""
+        w, m, hw = heads.shape
+        xq = torch.empty((m, w * hw), device=heads.device, dtype=torch.float8_e4m3fn)
+        xs = torch.empty((m,), device=heads.device, dtype=torch.float32)
+        if m:
+            _rms_norm_gate_quant_fp8_kernel[(m,)](
+                heads, gate, xq, xs, self._eps, m, gate.stride(0), gate.stride(1),
+                WB=w, HPW=hw // 64, D=64, num_warps=8,
+            )  # fmt: skip
+        return xq, xs
+
     def forward_native(
         self,
         x: torch.Tensor,
@@ -211,10 +335,22 @@ class FusedRMSNormGate(BaseFusedOp):
             x = g.sigmoid() * x
         return x.reshape(output_shape)
 
+    def forward_token_major(self, heads: torch.Tensor, g: torch.Tensor) -> torch.Tensor:
+        """Norm-gate of the Ulysses output all-to-all result ``heads`` [world, rows, H * D] with its gate ``g``
+        [rows, world, H * D] (may be strided over tokens), written token-major as [rows, world * H * D]."""
+        world, rows = heads.shape[0], heads.shape[1]
+        y = self.forward_triton(
+            heads.view(world * rows, -1),
+            g.reshape(world * rows, 1, -1),
+            src_world=world,
+        )
+        return y.view(rows, -1)
+
     def forward_triton(
         self,
         x: torch.Tensor,
         g: torch.Tensor = None,
+        src_world: int = 0,
     ) -> torch.Tensor:
         """Triton kernel: fused RMS norm + sigmoid gate in a single pass.
 
@@ -278,6 +414,8 @@ class FusedRMSNormGate(BaseFusedOp):
             HAS_WEIGHT=has_weight,
             HAS_NORM=self._use_o_norm,
             HAS_GATE=self._use_o_gate,
+            SRC_ROWS=N // H // src_world if src_world else 0,
+            SRC_WORLD=src_world,
             num_warps=num_warps,
             **extra,
         )
