@@ -228,17 +228,27 @@ def sparse_attention_fwd_kernel_v1(
                     mask[bi_i] = Indices[b_i, s_i, g_i, i_i * BI + bi_i] >= 0
 
                 for bi_i, d_i in T.Parallel(BI, D):
-                    KV_shared[bi_i, d_i] = KV[
-                        b_i, Indices[b_i, s_i, g_i, i_i * BI + bi_i], g_i, d_i
-                    ]
+                    idx = Indices[b_i, s_i, g_i, i_i * BI + bi_i]
+                    # Graph-padded columns have index -1.  Mask before QK/PV
+                    # GEMMs because score masking cannot contain 0 * NaN.
+                    KV_shared[bi_i, d_i] = T.if_then_else(
+                        idx >= 0,
+                        KV[b_i, T.if_then_else(idx >= 0, idx, 0), g_i, d_i],
+                        T.cast(0, dtype),
+                    )
                 if has_tail:
                     for bi_i, d_i in T.Parallel(BI, D_tail):
-                        K_tail_shared[bi_i, d_i] = KV[
-                            b_i,
-                            Indices[b_i, s_i, g_i, i_i * BI + bi_i],
-                            g_i,
-                            D + d_i,
-                        ]
+                        idx = Indices[b_i, s_i, g_i, i_i * BI + bi_i]
+                        K_tail_shared[bi_i, d_i] = T.if_then_else(
+                            idx >= 0,
+                            KV[
+                                b_i,
+                                T.if_then_else(idx >= 0, idx, 0),
+                                g_i,
+                                D + d_i,
+                            ],
+                            T.cast(0, dtype),
+                        )
 
                 for h_i, bi_i in T.Parallel(H_per_block, BI):
                     acc_s[h_i, bi_i] = T.if_then_else(
@@ -597,7 +607,6 @@ def sparse_attention_fwd_kernel_v2(
             elif tx >= 256:
                 # producer
                 T.set_max_nreg(80, 0)
-                indices_local[0] = 0
                 for i_i in T.serial(T.ceildiv(NI, 2)):
                     # Buffer 0
                     T.barrier_wait(bar_k_0_free[0], ((i_i & 1) ^ 1))
@@ -609,8 +618,11 @@ def sparse_attention_fwd_kernel_v2(
                             b_i, s_i, g_i, (i_i * 2) * BI + r * 16 + (tx - 256) // 8
                         ]
                         is_kv_valid_0[r * 16 + (tx - 256) // 8] = indices_tmp[0] >= 0
-                        if is_kv_valid_0[r * 16 + (tx - 256) // 8]:
-                            indices_local[0] = indices_tmp[0]
+                        indices_local[0] = T.if_then_else(
+                            is_kv_valid_0[r * 16 + (tx - 256) // 8],
+                            indices_tmp[0],
+                            0,
+                        )
 
                         with T.attr("default", "async_scope", 1):  # type: ignore
                             for u in T.serial(4):
@@ -618,31 +630,43 @@ def sparse_attention_fwd_kernel_v2(
                                     KV_shared_0_l[
                                         r * 16 + (tx - 256) // 8,
                                         64 * u + (tx - 256) % 8 * 8 + v,
-                                    ] = KV[
-                                        b_i,
-                                        indices_local[0],
-                                        g_i,
-                                        64 * u + (tx - 256) % 8 * 8 + v,
-                                    ]
+                                    ] = T.if_then_else(
+                                        is_kv_valid_0[r * 16 + (tx - 256) // 8],
+                                        KV[
+                                            b_i,
+                                            indices_local[0],
+                                            g_i,
+                                            64 * u + (tx - 256) % 8 * 8 + v,
+                                        ],
+                                        T.cast(0, dtype),
+                                    )
                                     KV_shared_0_r[
                                         r * 16 + (tx - 256) // 8,
                                         64 * u + (tx - 256) % 8 * 8 + v,
-                                    ] = KV[
-                                        b_i,
-                                        indices_local[0],
-                                        g_i,
-                                        D // 2 + 64 * u + (tx - 256) % 8 * 8 + v,
-                                    ]
+                                    ] = T.if_then_else(
+                                        is_kv_valid_0[r * 16 + (tx - 256) // 8],
+                                        KV[
+                                            b_i,
+                                            indices_local[0],
+                                            g_i,
+                                            D // 2 + 64 * u + (tx - 256) % 8 * 8 + v,
+                                        ],
+                                        T.cast(0, dtype),
+                                    )
                         with T.attr("default", "async_scope", 1):  # type: ignore
                             for v in T.vectorized(8):
                                 K_tail_shared_0[
                                     r * 16 + (tx - 256) // 8, (tx - 256) % 8 * 8 + v
-                                ] = KV[
-                                    b_i,
-                                    indices_local[0],
-                                    g_i,
-                                    D + (tx - 256) % 8 * 8 + v,
-                                ]
+                                ] = T.if_then_else(
+                                    is_kv_valid_0[r * 16 + (tx - 256) // 8],
+                                    KV[
+                                        b_i,
+                                        indices_local[0],
+                                        g_i,
+                                        D + (tx - 256) % 8 * 8 + v,
+                                    ],
+                                    T.cast(0, dtype),
+                                )
 
                     T.cp_async_barrier_noinc(bar_k_0_ready[0])
 
@@ -656,8 +680,11 @@ def sparse_attention_fwd_kernel_v2(
                             b_i, s_i, g_i, (i_i * 2 + 1) * BI + r * 16 + (tx - 256) // 8
                         ]
                         is_kv_valid_1[r * 16 + (tx - 256) // 8] = indices_tmp[0] >= 0
-                        if is_kv_valid_1[r * 16 + (tx - 256) // 8]:
-                            indices_local[0] = indices_tmp[0]
+                        indices_local[0] = T.if_then_else(
+                            is_kv_valid_1[r * 16 + (tx - 256) // 8],
+                            indices_tmp[0],
+                            0,
+                        )
 
                         with T.attr("default", "async_scope", 1):  # type: ignore
                             for u in T.serial(4):
@@ -665,31 +692,43 @@ def sparse_attention_fwd_kernel_v2(
                                     KV_shared_1_l[
                                         r * 16 + (tx - 256) // 8,
                                         64 * u + (tx - 256) % 8 * 8 + v,
-                                    ] = KV[
-                                        b_i,
-                                        indices_local[0],
-                                        g_i,
-                                        64 * u + (tx - 256) % 8 * 8 + v,
-                                    ]
+                                    ] = T.if_then_else(
+                                        is_kv_valid_1[r * 16 + (tx - 256) // 8],
+                                        KV[
+                                            b_i,
+                                            indices_local[0],
+                                            g_i,
+                                            64 * u + (tx - 256) % 8 * 8 + v,
+                                        ],
+                                        T.cast(0, dtype),
+                                    )
                                     KV_shared_1_r[
                                         r * 16 + (tx - 256) // 8,
                                         64 * u + (tx - 256) % 8 * 8 + v,
-                                    ] = KV[
-                                        b_i,
-                                        indices_local[0],
-                                        g_i,
-                                        D // 2 + 64 * u + (tx - 256) % 8 * 8 + v,
-                                    ]
+                                    ] = T.if_then_else(
+                                        is_kv_valid_1[r * 16 + (tx - 256) // 8],
+                                        KV[
+                                            b_i,
+                                            indices_local[0],
+                                            g_i,
+                                            D // 2 + 64 * u + (tx - 256) % 8 * 8 + v,
+                                        ],
+                                        T.cast(0, dtype),
+                                    )
                         with T.attr("default", "async_scope", 1):  # type: ignore
                             for v in T.vectorized(8):
                                 K_tail_shared_1[
                                     r * 16 + (tx - 256) // 8, (tx - 256) % 8 * 8 + v
-                                ] = KV[
-                                    b_i,
-                                    indices_local[0],
-                                    g_i,
-                                    D + (tx - 256) % 8 * 8 + v,
-                                ]
+                                ] = T.if_then_else(
+                                    is_kv_valid_1[r * 16 + (tx - 256) // 8],
+                                    KV[
+                                        b_i,
+                                        indices_local[0],
+                                        g_i,
+                                        D + (tx - 256) % 8 * 8 + v,
+                                    ],
+                                    T.cast(0, dtype),
+                                )
 
                     T.cp_async_barrier_noinc(bar_k_1_ready[0])
 
