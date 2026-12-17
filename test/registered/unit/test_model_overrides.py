@@ -138,6 +138,7 @@ class TestV4BoundaryReduction(CustomTestCase):
             speculative_draft_model_revision=None,
             json_model_override_args="{}",
             boundary_reduction="auto",
+            _allow_legacy_dspine=False,
         )
         for fixed_rs in (False, True):
             v4_default = "rs+rsv" if fixed_rs else "rsv"
@@ -245,6 +246,7 @@ class TestModelOverridableWhitelist(CustomTestCase):
                     "dsa_prefill_backend",
                     "dsa_decode_backend",
                     "dsv4_attn_backend",
+                    "dsv41_lora_can_fuse_wqa_wkv",
                     "enable_decoder_swa_bounded_replay",
                     "dsa_topk_backend",
                     "enable_dsa_fused_indexer",
@@ -268,6 +270,7 @@ class TestModelOverridableWhitelist(CustomTestCase):
                     "speculative_draft_model_quantization",
                     "speculative_dspark_lm_head_dtype",
                     "speculative_dflash_draft_kv_ring",
+                    "_allow_legacy_dspine",
                     "aux_hidden_state_capture",
                     "watermark_context_window",
                     "watermark_default_enabled",

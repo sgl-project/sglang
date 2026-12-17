@@ -441,16 +441,35 @@ export const AgentX = ({ data: input }) => {
   const kvSelectable = (c, p, t) => c.kv.available.includes(t) || t === p.kv;
   const [tab, setTab] = useState(null);
   const [copied, setCopied] = useState(null);
+  const copyTimerRef = useRef(null);
+  const tabsRef = useRef(null);
+  const [tabFade, setTabFade] = useState({ left: false, right: false });
   const [urlRead, setUrlRead] = useState(false);
   const [linked, setLinked] = useState(false); // write ax_* to the URL only once the reader uses the explorer
+  const scrollBehavior = () =>
+    typeof window !== "undefined" &&
+    window.matchMedia &&
+    window.matchMedia("(prefers-reduced-motion: reduce)").matches
+      ? "instant"
+      : "smooth";
+  useEffect(() => () => {
+    if (copyTimerRef.current) clearTimeout(copyTimerRef.current);
+  }, []);
 
   const resetCell = (ci) => { setCellIdx(ci); setPointIdx(0); setRouter(data.cells[ci].submitted); setKvChoice(null); };
   const pickHw = (h) => {
+    if (h === hw) return;
     const k = ckptsFor(h)[0];
     setHw(h); setCkpt(k); resetCell(cellsFor(h, k)[0][1]); setLinked(true);
   };
-  const pickCkpt = (k) => { setCkpt(k); resetCell(cellsFor(hw, k)[0][1]); setLinked(true); };
-  const pickCell = (ci) => { resetCell(ci); setLinked(true); };
+  const pickCkpt = (k) => {
+    if (k === ckpt) return;
+    setCkpt(k); resetCell(cellsFor(hw, k)[0][1]); setLinked(true);
+  };
+  const pickCell = (ci) => {
+    if (ci === cellIdx) return;
+    resetCell(ci); setLinked(true);
+  };
   const pick = (set) => (v) => { set(v); setLinked(true); };
 
   // Open a shared link: restore the selection from ax_* and bring the explorer into view.
@@ -477,7 +496,7 @@ export const AgentX = ({ data: input }) => {
       // After the Deployment panel's own hash scroll, if any.
       setTimeout(() => {
         const el = document.querySelector(".sg-agentx");
-        if (el) el.scrollIntoView({ behavior: "smooth", block: "start" });
+        if (el) el.scrollIntoView({ behavior: scrollBehavior(), block: "start" });
       }, 700);
     }
     setUrlRead(true);
@@ -538,6 +557,31 @@ export const AgentX = ({ data: input }) => {
   const active = (!single && tabs.find((t) => t.slug === tab)) || tabs[0];
   const activeTab = active.id;
 
+  useEffect(() => {
+    if (copyTimerRef.current) clearTimeout(copyTimerRef.current);
+    setCopied(null);
+  }, [hw, ckpt, cellIdx, pi, router, kv, activeTab]);
+
+  useEffect(() => {
+    const el = tabsRef.current;
+    if (!el || single) {
+      setTabFade({ left: false, right: false });
+      return undefined;
+    }
+    const update = () => {
+      const left = el.scrollLeft > 4;
+      const right = el.scrollLeft + el.clientWidth < el.scrollWidth - 4;
+      setTabFade((prev) => (prev.left === left && prev.right === right ? prev : { left, right }));
+    };
+    update();
+    el.addEventListener("scroll", update, { passive: true });
+    window.addEventListener("resize", update);
+    return () => {
+      el.removeEventListener("scroll", update);
+      window.removeEventListener("resize", update);
+    };
+  }, [single, tabs.length, cellIdx, router, kv]);
+
   const query = new URLSearchParams([
     ["ax_hw", hw], ["ax_ckpt", ckptSlug(ckpt)], ["ax_cfg", cellSlugs[cellIdx]], ["ax_c", point.concs.join("-")],
     ["ax_kv", kv], ["ax_router", router],
@@ -557,7 +601,11 @@ export const AgentX = ({ data: input }) => {
   // Clipboard API first; it only exists on HTTPS / localhost, so fall back to a hidden textarea +
   // execCommand("copy") (plain-HTTP previews, older browsers). Report what actually happened.
   const copy = (text, id) => {
-    const show = (state) => { setCopied(state); setTimeout(() => setCopied(null), 1500); };
+    const show = (state) => {
+      if (copyTimerRef.current) clearTimeout(copyTimerRef.current);
+      setCopied(state);
+      copyTimerRef.current = setTimeout(() => setCopied(null), 1500);
+    };
     const fallback = () => {
       const ta = document.createElement("textarea");
       ta.value = text;
@@ -575,7 +623,6 @@ export const AgentX = ({ data: input }) => {
     if (navigator.clipboard && window.isSecureContext) navigator.clipboard.writeText(text).then(() => show(id), fallback);
     else fallback();
   };
-  const copyLabel = (id, label) => (copied === id ? "Copied" : copied === `failed:${id}` ? "Copy failed" : label);
 
   // ==== 5. Styles ====
   const accent = "#D45D44";
@@ -586,10 +633,11 @@ export const AgentX = ({ data: input }) => {
   const mono = "'Menlo', 'Monaco', 'Courier New', monospace";
   const cleanAgentxText = (text) => (typeof text === "string" ? text.replace(/\s*\u00b7\s*/g, ", ") : text);
   const renderAgentxIcon = (kind) => {
-    const props = { width: 13, height: 13, viewBox: "0 0 24 24", fill: "none", stroke: "currentColor", strokeWidth: 2, strokeLinecap: "round", strokeLinejoin: "round", "aria-hidden": "true", style: { flexShrink: 0, display: "block" } };
-    if (kind === "check") return <svg {...props} width={12} height={12} style={{ flexShrink: 0, display: "block", transform: "translateY(0.5px)" }}><polyline points="20 6 9 17 4 12" /></svg>;
-    if (kind === "copy") return <svg {...props}><rect x="9" y="9" width="13" height="13" rx="2" /><path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1" /></svg>;
-    if (kind === "copyAll") return <svg {...props}><rect x="8" y="8" width="13" height="13" rx="2" /><path d="M4 14V4a2 2 0 0 1 2-2h10" /><line x1="12" y1="12" x2="17" y2="12" /><line x1="12" y1="16" x2="17" y2="16" /></svg>;
+    const props = { width: 13, height: 13, viewBox: "0 0 24 24", fill: "none", stroke: "currentColor", strokeWidth: kind === "check" ? 2.1 : 1.85, strokeLinecap: "round", strokeLinejoin: "round", "aria-hidden": "true", style: { flexShrink: 0, display: "block" } };
+    if (kind === "check") return <svg {...props}><path d="M20 6 9 17l-5-5" /></svg>;
+    if (kind === "warning") return <svg {...props}><path d="m21.73 18-8-14a2 2 0 0 0-3.48 0l-8 14A2 2 0 0 0 4 21h16a2 2 0 0 0 1.73-3Z" /><path d="M12 9v4" /><path d="M12 17h.01" /></svg>;
+    if (kind === "copy") return <svg {...props}><rect x="9" y="9" width="12" height="12" rx="2.5" /><path d="M15 5v-.25A2.75 2.75 0 0 0 12.25 2h-7.5A2.75 2.75 0 0 0 2 4.75v7.5A2.75 2.75 0 0 0 4.75 15H5" /></svg>;
+    if (kind === "copyAll") return <svg {...props}><rect x="8" y="8" width="13" height="13" rx="2.5" /><path d="M4 14V4.5A2.5 2.5 0 0 1 6.5 2H16" /><line x1="12" y1="12.5" x2="17" y2="12.5" /><line x1="12" y1="16.5" x2="17" y2="16.5" /></svg>;
     return <svg {...props}><path d="M10 13a5 5 0 0 0 7.54.54l3-3a5 5 0 0 0-7.07-7.07l-1.72 1.71" /><path d="M14 11a5 5 0 0 0-7.54-.54l-3 3a5 5 0 0 0 7.07 7.07l1.71-1.71" /></svg>;
   };
   const S = {
@@ -624,7 +672,7 @@ export const AgentX = ({ data: input }) => {
     staticDot: { width: "6px", height: "6px", borderRadius: "999px", background: accent, flexShrink: 0 },
     sub: (on) => ({
       display: "block", fontSize: "11px", fontWeight: 400, lineHeight: 1.35,
-      color: on ? "rgba(255, 255, 255, 0.95)" : muted,
+      color: on ? "#ffffff" : muted,
     }),
     badge: (kind) => {
       const palette = {
@@ -733,8 +781,29 @@ export const AgentX = ({ data: input }) => {
   const concLabel = (p) => `c${p.concs.join(" / c")}`;
   const link = (href, text) => (href ? <a style={S.a} href={href} target="_blank" rel="noopener noreferrer">{text}</a> : null);
   const ckptOptions = ckptsFor(hw);
+  const singleHw = data.hardware.length === 1;
   const singleCkpt = ckptOptions.length === 1;
   const singleConc = cell.points.length === 1;
+  const renderCopyStack = (id, iconKind, idleLabel, gap = "5px") => {
+    const isCopied = copied === id;
+    const isFailed = copied === `failed:${id}`;
+    return (
+      <span style={S.copyStack}>
+        <span style={{ ...S.copyLayer, gap, visibility: !isCopied && !isFailed ? "visible" : "hidden" }} aria-hidden={isCopied || isFailed || undefined}>
+          {renderAgentxIcon(iconKind)}
+          <span>{idleLabel}</span>
+        </span>
+        <span style={{ ...S.copyLayer, gap, visibility: isCopied ? "visible" : "hidden" }} aria-hidden={!isCopied || undefined}>
+          {renderAgentxIcon("check")}
+          <span>Copied</span>
+        </span>
+        <span style={{ ...S.copyLayer, gap, visibility: isFailed ? "visible" : "hidden" }} aria-hidden={!isFailed || undefined}>
+          {renderAgentxIcon("warning")}
+          <span>Failed</span>
+        </span>
+      </span>
+    );
+  };
 
   // ==== 6. Render ====
   return (
@@ -742,37 +811,45 @@ export const AgentX = ({ data: input }) => {
       <div style={S.card} className="sg-agentx-card">
         <span style={S.title} className="sg-agentx-row sg-agentx-row-hw">Hardware</span>
         <div style={S.chips}>
-          {data.hardware.map((h) => (
+          {data.hardware.map((h) => (singleHw ? (
+            <span key={h.id} style={S.chip(true, true)}>
+              <span style={S.staticDot} aria-hidden="true" />
+              <span>{h.label}</span>
+            </span>
+          ) : (
             <button
               key={h.id}
               type="button"
               className="sg-command-visualizer-choice"
               aria-pressed={hw === h.id}
-              style={S.chip(hw === h.id, data.hardware.length === 1)}
+              style={S.chip(hw === h.id, false)}
               onClick={() => pickHw(h.id)}
             >
-              {data.hardware.length === 1 && <span style={S.staticDot} aria-hidden="true" />}
               <span>{h.label}</span>
             </button>
-          ))}
+          )))}
         </div>
       </div>
       <div style={S.card} className="sg-agentx-card">
         <span style={S.title} className="sg-agentx-row sg-agentx-row-ckpt">Checkpoint</span>
         <div style={S.chips}>
-          {ckptOptions.map((k) => (
+          {ckptOptions.map((k) => (singleCkpt ? (
+            <span key={k} style={S.chip(true, true)}>
+              <span style={S.staticDot} aria-hidden="true" />
+              <span>{k}</span>
+            </span>
+          ) : (
             <button
               key={k}
               type="button"
-              className={singleCkpt ? undefined : "sg-command-visualizer-choice"}
+              className="sg-command-visualizer-choice"
               aria-pressed={ckpt === k}
-              style={S.chip(ckpt === k, singleCkpt)}
+              style={S.chip(ckpt === k, false)}
               onClick={() => pickCkpt(k)}
             >
-              {singleCkpt && <span style={S.staticDot} aria-hidden="true" />}
               <span>{k}</span>
             </button>
-          ))}
+          )))}
         </div>
       </div>
       <div style={S.card} className="sg-agentx-card">
@@ -801,20 +878,24 @@ export const AgentX = ({ data: input }) => {
       <div style={S.card} className="sg-agentx-card">
         <span style={S.title} className="sg-agentx-row sg-agentx-row-conc">Concurrency</span>
         <div style={S.chips}>
-          {cell.points.map((p, i) => (
+          {cell.points.map((p, i) => (singleConc ? (
+            <span key={i} style={S.chip(true, true)}>
+              <span style={S.staticDot} aria-hidden="true" />
+              <span>{concLabel(p)}</span>
+            </span>
+          ) : (
             <button
               key={i}
               type="button"
-              className={singleConc ? undefined : "sg-command-visualizer-choice"}
+              className="sg-command-visualizer-choice"
               aria-pressed={pointIdx === i}
               value={p.concs.join(",")}
-              style={S.chip(pointIdx === i, singleConc)}
+              style={S.chip(pointIdx === i, false)}
               onClick={() => pick(setPointIdx)(i)}
             >
-              {singleConc && <span style={S.staticDot} aria-hidden="true" />}
               <span>{concLabel(p)}</span>
             </button>
-          ))}
+          )))}
         </div>
       </div>
       <div style={S.card} className="sg-agentx-card">
@@ -837,7 +918,6 @@ export const AgentX = ({ data: input }) => {
               >
                 <span style={S.chipLabel}>
                   <span>{KV_LABEL[t]}</span>
-                  {t === point.kv && renderAgentxIcon("check")}
                 </span>
                 <span style={S.sub(on)}>{t === point.kv ? "as measured" : ok ? "derived" : "not available"}</span>
               </button>
@@ -862,7 +942,6 @@ export const AgentX = ({ data: input }) => {
               >
                 <span style={S.chipLabel}>
                   <span>{routerLabel[r]}</span>
-                  {r === cell.submitted && renderAgentxIcon("check")}
                 </span>
                 <span style={S.sub(on)}>{r === cell.submitted ? T.submitted || "as submitted to SA" : "derived"}</span>
               </button>
@@ -947,78 +1026,99 @@ export const AgentX = ({ data: input }) => {
               type="button"
               className="sg-command-action-btn"
               data-copied={copied === "tab" ? "true" : undefined}
+              data-copy-failed={copied === "failed:tab" ? "true" : undefined}
               style={S.winButton}
               onClick={() => copy(single ? blockText[0] : tabText(tabs.find((t) => t.id === activeTab)), "tab")}
             >
-              <span style={S.copyStack}>
-                <span style={{ ...S.copyLayer, visibility: copied === "tab" ? "hidden" : "visible" }} aria-hidden={copied === "tab" || undefined}>
-                  {renderAgentxIcon("copy")}
-                  <span>Copy</span>
-                </span>
-                <span style={{ ...S.copyLayer, visibility: copied === "tab" ? "visible" : "hidden" }} aria-hidden={copied !== "tab" || undefined}>
-                  {renderAgentxIcon("check")}
-                  <span>Copied</span>
-                </span>
-              </span>
+              {renderCopyStack("tab", "copy", "Copy")}
             </button>
             <button
               type="button"
               className="sg-command-action-btn"
               data-copied={copied === "all" ? "true" : undefined}
+              data-copy-failed={copied === "failed:all" ? "true" : undefined}
               style={S.winButton}
               onClick={() => copy(copyAllText, "all")}
             >
-              <span style={S.copyStack}>
-                <span style={{ ...S.copyLayer, visibility: copied === "all" ? "hidden" : "visible" }} aria-hidden={copied === "all" || undefined}>
-                  {renderAgentxIcon("copyAll")}
-                  <span>Copy all</span>
-                </span>
-                <span style={{ ...S.copyLayer, visibility: copied === "all" ? "visible" : "hidden" }} aria-hidden={copied !== "all" || undefined}>
-                  {renderAgentxIcon("check")}
-                  <span>Copied</span>
-                </span>
-              </span>
+              {renderCopyStack("all", "copyAll", "Copy all")}
             </button>
             <button
               type="button"
               className="sg-command-action-btn sg-agentx-link"
               data-copied={copied === "link" ? "true" : undefined}
+              data-copy-failed={copied === "failed:link" ? "true" : undefined}
               style={S.winButton}
               title="Copy a link that opens this page with this selection"
               onClick={() => { setLinked(true); copy(`${window.location.origin}${window.location.pathname}?${query}`, "link"); }}
             >
-              <span style={S.copyStack}>
-                <span style={{ ...S.copyLayer, visibility: copied === "link" ? "hidden" : "visible" }} aria-hidden={copied === "link" || undefined}>
-                  {renderAgentxIcon("link")}
-                  <span>Copy link</span>
-                </span>
-                <span style={{ ...S.copyLayer, visibility: copied === "link" ? "visible" : "hidden" }} aria-hidden={copied !== "link" || undefined}>
-                  {renderAgentxIcon("check")}
-                  <span>Copied</span>
-                </span>
-              </span>
+              {renderCopyStack("link", "link", "Copy link")}
             </button>
           </div>
         </div>
         {!single && (
-          <div role="tablist" aria-label="Processes" style={S.seg} className="sg-agentx-tabs">
-            {tabs.map((t, i) => (
-              <button
-                key={t.id}
-                type="button"
-                className="sg-command-visualizer-tab"
-                value={t.id}
-                role="tab"
-                aria-selected={activeTab === t.id}
-                style={S.segTab(activeTab === t.id)}
-                onClick={() => pick(setTab)(t.slug)}
-              >
-                <span style={S.segNum(activeTab === t.id)}>
-                  <span style={{ display: "block", lineHeight: 1, fontWeight: 700, transform: "translateY(0.5px)" }}>{i + 1}</span>
-                </span>
-                <span style={{ transform: "translateY(0.5px)" }}>{t.label}</span>
-              </button>
-            ))}
+          <div
+            ref={tabsRef}
+            role="tablist"
+            aria-label="Processes"
+            style={S.seg}
+            className="sg-agentx-tabs"
+            data-fade-left={tabFade.left ? "true" : undefined}
+            data-fade-right={tabFade.right ? "true" : undefined}
+          >
+            {tabs.map((t, i) => {
+              const tabDomId = `sg-agentx-tab-${t.slug}`;
+              const panelDomId = `sg-agentx-panel-${t.slug}`;
+              const isSelected = activeTab === t.id;
+              return (
+                <button
+                  key={t.id}
+                  id={tabDomId}
+                  type="button"
+                  className="sg-command-visualizer-tab"
+                  value={t.id}
+                  role="tab"
+                  tabIndex={isSelected ? 0 : -1}
+                  aria-selected={isSelected}
+                  aria-controls={panelDomId}
+                  style={S.segTab(isSelected)}
+                  onClick={(e) => {
+                    pick(setTab)(t.slug);
+                    if (typeof e.currentTarget.scrollIntoView === "function") {
+                      e.currentTarget.scrollIntoView({ behavior: scrollBehavior(), inline: "nearest", block: "nearest" });
+                    }
+                  }}
+                  onKeyDown={(e) => {
+                    if (tabs.length < 2) return;
+                    let nextIdx = -1;
+                    if (e.key === "ArrowRight" || e.key === "ArrowDown") {
+                      nextIdx = (i + 1) % tabs.length;
+                    } else if (e.key === "ArrowLeft" || e.key === "ArrowUp") {
+                      nextIdx = (i - 1 + tabs.length) % tabs.length;
+                    } else if (e.key === "Home") {
+                      nextIdx = 0;
+                    } else if (e.key === "End") {
+                      nextIdx = tabs.length - 1;
+                    }
+                    if (nextIdx === -1) return;
+                    e.preventDefault();
+                    const nextTab = tabs[nextIdx];
+                    pick(setTab)(nextTab.slug);
+                    const nextEl = tabsRef.current && tabsRef.current.querySelectorAll('[role="tab"]')[nextIdx];
+                    if (nextEl) {
+                      nextEl.focus();
+                      if (typeof nextEl.scrollIntoView === "function") {
+                        nextEl.scrollIntoView({ behavior: scrollBehavior(), inline: "nearest", block: "nearest" });
+                      }
+                    }
+                  }}
+                >
+                  <span style={S.segNum(isSelected)}>
+                    <span style={{ display: "block", lineHeight: 1, fontWeight: 700, transform: "translateY(1px)" }}>{i + 1}</span>
+                  </span>
+                  <span style={{ transform: "translateY(0.5px)" }}>{t.label}</span>
+                </button>
+              );
+            })}
           </div>
         )}
         {(single ? tabs.filter((t) => t.block) : tabs).map((t) => {
@@ -1031,19 +1131,11 @@ export const AgentX = ({ data: input }) => {
                   type="button"
                   className="sg-command-action-btn"
                   data-copied={copied === id ? "true" : undefined}
+                  data-copy-failed={copied === `failed:${id}` ? "true" : undefined}
                   style={S.miniButton}
                   onClick={() => copy(text, id)}
                 >
-                  <span style={S.copyStack}>
-                    <span style={{ ...S.copyLayer, gap: "4px", visibility: copied === id ? "hidden" : "visible" }} aria-hidden={copied === id || undefined}>
-                      {renderAgentxIcon("copy")}
-                      <span>Copy</span>
-                    </span>
-                    <span style={{ ...S.copyLayer, gap: "4px", visibility: copied === id ? "visible" : "hidden" }} aria-hidden={copied !== id || undefined}>
-                      {renderAgentxIcon("check")}
-                      <span>Copied</span>
-                    </span>
-                  </span>
+                  {renderCopyStack(id, "copy", "Copy", "4px")}
                 </button>
               </div>
               <pre style={S.pre} className={className}>{text}</pre>
@@ -1077,7 +1169,14 @@ export const AgentX = ({ data: input }) => {
             );
           }
           return (
-            <div key={`${cellIdx}-${pi}-${router}-${kv}-${t.id}`} style={{ display: visible ? "block" : "none" }} className="sg-agentx-panel">
+            <div
+              key={`${cellIdx}-${pi}-${router}-${kv}-${t.id}`}
+              id={!single ? `sg-agentx-panel-${t.slug}` : undefined}
+              role={!single ? "tabpanel" : undefined}
+              aria-labelledby={!single ? `sg-agentx-tab-${t.slug}` : undefined}
+              style={{ display: visible ? "block" : "none" }}
+              className="sg-agentx-panel"
+            >
               {body}
             </div>
           );
