@@ -2261,7 +2261,7 @@ class Envs:
     SGLANG_PATCH_TOKENIZER = EnvBool(True)
     # Kimi K3 tokenizer: per-process LRU budget, in characters, of the exact
     # chat segment-encoding cache (utils/kimi_encode_fast.py); 0 disables it.
-    SGLANG_KIMI_ENCODE_CACHE = EnvInt(0)
+    SGLANG_KIMI_ENCODE_CACHE_MAX_CHARS = EnvInt(0)
     # Group replies by tokenizer worker; disable for per-request delivery.
     SGLANG_BATCH_TOKENIZER_OUTPUTS = EnvBool(True)
     # Encode long rendered chat prompts as chunks on the tokenizers thread pool.

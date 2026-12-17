@@ -16,9 +16,9 @@ independently with ``_encode_text_piece``. That function is a pure function of
    the patch checks the run lengths at C speed and falls back to the reference
    generator whenever a long run exists, so its output is identical.
 
-Nothing changes unless ``SGLANG_KIMI_ENCODE_CACHE`` is set to a positive
-character budget (per process). The cache evicts least recently used segments
-to stay within it. ``0`` or unset keeps the reference behaviour.
+Nothing changes unless ``SGLANG_KIMI_ENCODE_CACHE_MAX_CHARS`` is set to a
+positive character budget (per process). The cache evicts least recently used
+segments to stay within it. ``0`` or unset keeps the reference behaviour.
 """
 
 from __future__ import annotations
@@ -28,8 +28,9 @@ import re
 import threading
 from array import array
 from collections import OrderedDict
-from dataclasses import dataclass
 from typing import Any
+
+import msgspec
 
 from sglang.srt.environ import envs
 
@@ -94,8 +95,7 @@ class _SegmentCache:
         )
 
 
-@dataclass
-class _PatchState:
+class _PatchState(msgspec.Struct, frozen=True):
     # The class's own attributes before the patch, restored as they were.
     split_attr: Any
     encode_chat_segments_attr: Any
@@ -117,7 +117,7 @@ class KimiEncodeFastPatcher:
     def patch(cls, tokenizer, max_chars: int | None = None):
         tokenizer_cls = type(tokenizer)
         if max_chars is None:
-            max_chars = envs.SGLANG_KIMI_ENCODE_CACHE.get()
+            max_chars = envs.SGLANG_KIMI_ENCODE_CACHE_MAX_CHARS.get()
         if max_chars <= 0 or tokenizer_cls in _PATCHED:
             return tokenizer
         class_attrs = vars(tokenizer_cls)

@@ -314,7 +314,7 @@ class TestKimiEncodeFastPatcherUnitTest(unittest.TestCase):
         cls = type(tokenizer)
         original = cls._encode_chat_segments
 
-        with envs.SGLANG_KIMI_ENCODE_CACHE.override(0):
+        with envs.SGLANG_KIMI_ENCODE_CACHE_MAX_CHARS.override(0):
             KimiEncodeFastPatcher.patch(tokenizer)
 
         self.assertIs(cls._encode_chat_segments, original)

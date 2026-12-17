@@ -16,7 +16,7 @@ def patch_tokenizer(tokenizer):
         )
         tokenizer = _SpecialTokensCachePatcher.patch(tokenizer)
         # Exact segment-encoding memo + linear-time run check; no-op unless
-        # SGLANG_KIMI_ENCODE_CACHE is set (see kimi_encode_fast.py).
+        # SGLANG_KIMI_ENCODE_CACHE_MAX_CHARS is set (see kimi_encode_fast.py).
         from sglang.srt.utils.kimi_encode_fast import KimiEncodeFastPatcher
 
         return KimiEncodeFastPatcher.patch(tokenizer)
