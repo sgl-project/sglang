@@ -46,6 +46,7 @@ class TestDsv4PrefillMaxContext(unittest.TestCase):
         backend.use_paged_mtp = False
         backend.dense_mla_dcp_target = False
         backend.dsa_dcp_target = False
+        backend._dsv4_is_v41_model = False
         backend._dsv4_has_c4 = backend._dsv4_has_c128 = True
         backend._dsv4_unique_compress_ratios = [4, 128]
         backend._dsv4_compress_ratios = [4, 128]

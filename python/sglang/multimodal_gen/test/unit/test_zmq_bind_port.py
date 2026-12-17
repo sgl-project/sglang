@@ -1,8 +1,15 @@
+from types import SimpleNamespace
+from unittest.mock import Mock
+
 import pytest
 import zmq
 
 from sglang.multimodal_gen.runtime.disaggregation import orchestrator
+from sglang.multimodal_gen.runtime.disaggregation.scheduler_mixin import (
+    SchedulerDisaggMixin,
+)
 from sglang.multimodal_gen.runtime.utils.common import get_zmq_socket
+from sglang.srt.utils import network
 
 
 def _bind_any(context: zmq.Context) -> tuple[zmq.Socket, str]:
@@ -41,8 +48,6 @@ def test_same_port_bind_succeeds_once_port_is_free():
 
 
 def test_scheduler_ingress_binds_configured_port_only(monkeypatch):
-    from types import SimpleNamespace
-
     from sglang.multimodal_gen.runtime.managers import scheduler as scheduler_module
 
     class _Stop(Exception):
@@ -109,10 +114,53 @@ def test_orchestrator_fixed_endpoints_and_startup_failure(monkeypatch, occupied)
             assert exc.value.__cause__.errno == zmq.EADDRINUSE
             assert calls[-1][0] == endpoint
             assert server._context.closed
-        assert all(kwargs == {"same_port": True} for _, kwargs in calls)
+        assert calls[0][1] == {"same_port": True}
+        assert all(
+            kwargs == {"same_port": True, "use_peer_policy": True}
+            for _, kwargs in calls[1:]
+        )
     finally:
         server.stop()
         holder.close(linger=0)
         context.destroy(linger=0)
     assert not thread.is_alive()
     assert server._context.closed
+
+
+@pytest.mark.parametrize("host", ["0.0.0.0", "[::]", "[::ffff:0.0.0.0]", "*"])
+def test_pool_work_rejects_wildcard_before_opening_socket(host):
+    worker = SchedulerDisaggMixin()
+    worker.gpu_id = 0
+    worker.context = Mock()
+    worker.server_args = SimpleNamespace(pool_work_endpoint=f"tcp://{host}:1234")
+    with pytest.raises(ValueError, match="concrete address"):
+        worker._init_disagg_sockets()
+    worker.context.socket.assert_not_called()
+
+
+def test_pool_reapplies_peer_policy_on_bind_retry(monkeypatch):
+    context = Mock()
+    first, retry, outbound = Mock(), Mock(), Mock()
+    context.socket.side_effect = [first, retry, outbound]
+    first.bind.side_effect = zmq.ZMQError(zmq.EADDRINUSE)
+    events = []
+    monkeypatch.setattr("time.sleep", lambda _: None)
+    monkeypatch.setattr(
+        network, "restrict_zmq_peers", lambda ctx, sock: events.append(sock)
+    )
+    monkeypatch.setattr(network, "zmq_connect", Mock())
+    retry.bind.side_effect = lambda _: events.append("bound")
+    worker = SchedulerDisaggMixin()
+    worker.gpu_id = 0
+    worker.context = context
+    worker._disagg_role = SimpleNamespace(value="encoder")
+    worker.server_args = SimpleNamespace(
+        pool_work_endpoint="tcp://127.0.0.1:1234",
+        pool_result_endpoint="tcp://127.0.0.1:1235",
+    )
+    worker._init_disagg_sockets()
+    assert events == [first, retry, "bound"]
+    retry.bind.assert_called_once_with(worker.server_args.pool_work_endpoint)
+    network.zmq_connect.assert_called_once_with(
+        outbound, worker.server_args.pool_result_endpoint
+    )
