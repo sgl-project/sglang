@@ -182,6 +182,7 @@ class TestReceiverControlMessages(CustomTestCase):
             gpu_id=0,
             draft_rows_dcp_collapsed=True,
             num_draft_entries=0,
+            dsa_index_k_replicated=False,
         )
         # The mori package imports conn.py, so this needs the stub of setUpClass.
         from sglang.srt.disaggregation.mori.buffers import BufferKeys, BufferKind
@@ -373,6 +374,7 @@ class TestReceiverControlMessages(CustomTestCase):
                 b"1",
                 b"0",
                 b"0",
+                b"0",
             ],
             "nixl": [
                 b"NixlMsgGuard",
@@ -465,7 +467,8 @@ class TestReceiverControlMessages(CustomTestCase):
                 if backend == "mooncake":
                     self.assertEqual(info.num_draft_entries, 0)
                     # A peer that predates the draft-count field parses None.
-                    legacy_info = parse_register(frames[:-2])
+                    # Cut at the field itself: frames are appended over time.
+                    legacy_info = parse_register(frames[:22])
                     self.assertIsNone(legacy_info.num_draft_entries)
                     self.assertEqual(legacy_info.dst_kv_item_lens, [16])
                     with_draft = parse_register(frames[:-2] + [b"1"])

@@ -850,7 +850,11 @@ class TestDcpPackLifetime(CustomTestCase):
             enable_custom_mem_pool=True
         )
         manager.kv_args = SimpleNamespace(
-            page_size=1, kv_layer_ids=[], kv_data_ptrs=[1000, 2000], num_draft_entries=0
+            page_size=1,
+            kv_layer_ids=[],
+            kv_data_ptrs=[1000, 2000],
+            num_draft_entries=0,
+            dsa_index_k_replicated=False,
         )
         source = np.array([11], dtype=np.uint8)
         observed = []
@@ -1107,6 +1111,7 @@ class TestMooncakeDcpPackWindows(CustomTestCase):
             dst_dcp_rank=0,
             dst_kv_item_lens=None,
             dst_draft_rows_dcp_collapsed=False,
+            dst_dsa_index_k_replicated=False,
             dst_tp_rank=0,
         )
         manager.kv_args.page_size = 4

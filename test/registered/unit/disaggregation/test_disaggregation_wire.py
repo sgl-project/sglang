@@ -454,6 +454,7 @@ class TestDisaggregationWire(unittest.TestCase):
                 manager.kv_args = SimpleNamespace(
                     state_types=[],
                     num_draft_entries=0,
+                    dsa_index_k_replicated=False,
                     kv_layer_ids=[],
                     kv_item_lens=[],
                 )
@@ -492,6 +493,7 @@ class TestDisaggregationWire(unittest.TestCase):
             state_item_lens=[[576], [4]],
             state_layer_ids=[[], []],
             num_draft_entries=0,
+            dsa_index_k_replicated=False,
             kv_layer_ids=[],
             kv_item_lens=[],
             draft_kv_ring_paged=False,
@@ -533,6 +535,7 @@ class TestDisaggregationWire(unittest.TestCase):
                     state_item_lens=[[256, 256], [4]],
                     state_layer_ids=[[], []],
                     num_draft_entries=0,
+                    dsa_index_k_replicated=False,
                     kv_layer_ids=[],
                     kv_item_lens=[],
                     draft_kv_ring_paged=paged,
@@ -600,6 +603,7 @@ class TestDisaggregationWire(unittest.TestCase):
                     kv_layer_ids=layer_ids,
                     page_size=64,
                     num_draft_entries=0,
+                    dsa_index_k_replicated=False,
                     prefill_start_layer=start,
                     state_types=[],
                     aux_data_ptrs=[],
@@ -679,6 +683,7 @@ class TestDisaggregationWire(unittest.TestCase):
                     kv_layer_ids=[],
                     page_size=64,
                     num_draft_entries=0,
+                    dsa_index_k_replicated=False,
                     prefill_start_layer=start,
                     hidden_kv_layers=len(k_lens),
                     hidden_full_kv_layers=None,
@@ -2674,6 +2679,7 @@ class TestMooncakeHiSparseSpecIndices(CustomTestCase):
                     kv_item_lens=[100, 100, 100],
                     kv_layer_ids=[],
                     num_draft_entries=1,
+                    dsa_index_k_replicated=False,
                 )
                 manager.is_mla_backend = True
                 manager.is_hybrid_mla_backend = False
@@ -2732,6 +2738,7 @@ class TestMooncakeHiSparseSpecIndices(CustomTestCase):
             kv_item_lens=[100, 100],
             kv_layer_ids=[],
             num_draft_entries=0,
+            dsa_index_k_replicated=False,
         )
         manager.is_mla_backend = True
         manager.is_hybrid_mla_backend = False
@@ -2779,6 +2786,7 @@ class TestMooncakeHiSparseSpecIndices(CustomTestCase):
             kv_item_lens=[100, 100],
             kv_layer_ids=[],
             num_draft_entries=0,
+            dsa_index_k_replicated=False,
         )
         manager.is_mla_backend = True
         manager.is_hybrid_mla_backend = False
@@ -3013,6 +3021,7 @@ class TestMooncakeWireHv1Tv1(CustomTestCase):
             engine_rank=1,
             kv_item_lens=[64, 64],
             num_draft_entries=0,
+            dsa_index_k_replicated=False,
             draft_rows_dcp_collapsed=False,
         )
         manager.attn_tp_size = 2
