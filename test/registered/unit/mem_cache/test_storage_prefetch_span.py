@@ -64,9 +64,10 @@ class TestStoragePrefetchStart(unittest.TestCase):
             hicache_write_policy=policy,
             hicache_storage_prefetch_retry_max_attempts=1,
         )
-        patcher = patch.object(scheduler, "get_memory", return_value=memory)
-        patcher.start()
-        self.addCleanup(patcher.stop)
+        for module in ("managers.scheduler", "mem_cache.common"):
+            patcher = patch(f"sglang.srt.{module}.get_memory", return_value=memory)
+            patcher.start()
+            self.addCleanup(patcher.stop)
         req = _req(833)
         req.init_next_round_input = Mock()
         req._compute_max_prefix_len = lambda n: n - 1

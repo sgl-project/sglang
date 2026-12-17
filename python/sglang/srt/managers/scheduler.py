@@ -391,7 +391,11 @@ from sglang.srt.managers.utils import (
 from sglang.srt.mem_cache import kv_cache_builder
 from sglang.srt.mem_cache.allocator.page_interleave import page_interleave_shard_size
 from sglang.srt.mem_cache.capacity import shares_memory
-from sglang.srt.mem_cache.common import checkpoint_kv_cache, storage_prefetch_end
+from sglang.srt.mem_cache.common import (
+    checkpoint_kv_cache,
+    storage_prefetch_end,
+    storage_prefetch_start,
+)
 from sglang.srt.mem_cache.events import KvEventLoraNames
 from sglang.srt.mem_cache.kv.alloc.demand import window_retirement
 from sglang.srt.mem_cache.kv.alloc.forward_steps import (
@@ -498,22 +502,6 @@ logger = logging.getLogger(__name__)
 
 # Cap on rids printed per --log-schedule-decisions line.
 _MAX_LOGGED_RIDS = 16
-
-
-def _storage_prefetch_start(tree_cache: UnifiedRadixCache, req: Req) -> int:
-    # With write-back, device-only FULL pages can precede a host window
-    # or Mamba hit. They count toward the hash anchor but neither the
-    # joint device prefix nor the FULL load-back budget.
-    if (
-        req.last_host_node != req.last_node
-        and (req.matched_window_host_hit_lengths or tree_cache.is_mamba_enabled)
-        and get_memory().hicache_write_policy == "write_back"
-        and get_memory().hicache_host_memory_mode != "buffer_only"
-        and not tree_cache.is_root(req.last_host_node)
-    ):
-        path = tree_cache.tree_core.collect_path_info([req.last_host_node])[0]
-        return path[-1].path_end
-    return req.prefix_len + req.host_hit_length
 
 
 def _prewarm_hccl_group(device, group, device_module):
@@ -4478,7 +4466,9 @@ class Scheduler(
             ):
                 last_host_node = req.last_node
 
-            matched_len = _storage_prefetch_start(self.tree_cache, req)
+            matched_len = storage_prefetch_start(
+                self.tree_cache, req, req.prefix_len + req.host_hit_length
+            )
             req.storage_prefetch_last_match_len = matched_len
 
             if (
@@ -4557,7 +4547,9 @@ class Scheduler(
             and buffer_pipeline.has_staged(req.cache_request_handle)
         ):
             return False
-        current_match_len = _storage_prefetch_start(self.tree_cache, req)
+        current_match_len = storage_prefetch_start(
+            self.tree_cache, req, req.prefix_len + req.host_hit_length
+        )
         if current_match_len >= previous_match_len:
             return False
         if (
