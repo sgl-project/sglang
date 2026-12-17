@@ -20,6 +20,7 @@ _arm = None  # (wgu, wd, norm) for the next decode_front.run
 _out = None  # the engine's shared partial for the call that armed it
 _R: dict = {}
 _seen: set = set()
+_S2: dict = {}  # id(experts) -> one FC1 scale for both halves (g1_scale_c == norm * g1_alphas), as the engine assumes
 
 
 def wants(hidden: torch.Tensor, mlp) -> bool:
@@ -31,10 +32,22 @@ def wants(hidden: torch.Tensor, mlp) -> bool:
         return False
     gu, dn = se.gate_up_proj.weight, se.down_proj.weight
     w2q = getattr(ex, "w2_input_scale_quant", None)
-    return (gu.dtype == torch.bfloat16 and tuple(gu.shape) == (320, 2560) and gu.is_contiguous()
+    if not (gu.dtype == torch.bfloat16 and tuple(gu.shape) == (320, 2560) and gu.is_contiguous()
             and dn.dtype == torch.bfloat16 and tuple(dn.shape) == (2560, 160) and dn.is_contiguous()
             and w2q is not None and w2q.numel() == 1 and w2q.dtype == torch.float32
-            and getattr(ex, "w13_weight", None) is not None and ex.w13_weight.dtype == torch.uint8)
+            and getattr(ex, "w13_weight", None) is not None and ex.w13_weight.dtype == torch.uint8):
+        return False
+    k = id(ex)
+    if k not in _S2:
+        if torch.cuda.is_current_stream_capturing():
+            return False
+        a1, sc = getattr(ex, "g1_alphas", None), getattr(ex, "g1_scale_c", None)
+        _S2[k] = (a1 is not None and sc is not None and a1.dtype == torch.float32
+                  and torch.equal(sc, (w2q * a1).to(torch.float32)))
+        if not _S2[k]:
+            logger.warning("Q38_FCE off for experts %s: FC1 gate / up scales differ (served path kept)",
+                           getattr(ex, "layer_id", "?"))
+    return _S2[k]
 
 
 def arm(mlp) -> None:
