@@ -12,7 +12,7 @@ namespace sglang {
 // CUDA 13.0 removed failIdx from cudaMemcpyBatchAsync. Dispatch by the runtime
 // version of the libcudart that exports the dlsym'd symbol, not compile-time CUDA_VERSION.
 using CudaMemcpyBatchAsyncFnV13 = cudaError_t (*)(
-    const void**, const void**, const size_t*, size_t, cudaMemcpyAttributes*, size_t*, size_t, cudaStream_t);
+    void* const*, const void* const*, const size_t*, size_t, cudaMemcpyAttributes*, size_t*, size_t, cudaStream_t);
 using CudaMemcpyBatchAsyncFnV12 =
     cudaError_t (*)(void**, void**, size_t*, size_t, cudaMemcpyAttributes*, size_t*, size_t, size_t*, cudaStream_t);
 
@@ -62,16 +62,7 @@ inline auto call_cuda_memcpy_batch_async(
     cudaStream_t stream) -> cudaError_t {
   if (entry.runtime_version >= 13000) {
     auto fn = reinterpret_cast<CudaMemcpyBatchAsyncFnV13>(entry.symbol);
-    // CUDA 13 takes both input pointer lists as const void**.
-    return fn(
-        const_cast<const void**>(dsts),
-        const_cast<const void**>(srcs),
-        sizes,
-        count,
-        attrs,
-        attrs_idxs,
-        num_attrs,
-        stream);
+    return fn(dsts, srcs, sizes, count, attrs, attrs_idxs, num_attrs, stream);
   }
   auto fn = reinterpret_cast<CudaMemcpyBatchAsyncFnV12>(entry.symbol);
   size_t fail_idx = std::numeric_limits<size_t>::max();
