@@ -113,7 +113,7 @@ class BaseReasoningFormatDetector:
         self.think_start_self_label = ""
 
         self._force_nonempty_content = force_nonempty_content
-        self._accumulated_reasoning = ""
+        self._accumulated_reasoning: list[str] = []
         self._finished_on_eos = False
 
         self.continue_final_message = continue_final_message
@@ -130,9 +130,7 @@ class BaseReasoningFormatDetector:
             self._in_reasoning = False
 
         self._eos_content_eligible = (
-            eos_implies_content
-            and force_reasoning
-            and self.think_start_token not in self.previous_content
+            eos_implies_content and force_reasoning and not self.previous_content
         )
 
     @property
@@ -276,9 +274,9 @@ class BaseReasoningFormatDetector:
         ret = self._parse_streaming_increment_impl(new_text)
         if self._force_nonempty_content or self._eos_content_eligible:
             if self._in_reasoning:
-                self._accumulated_reasoning += ret.reasoning_text
+                self._accumulated_reasoning.append(ret.reasoning_text)
             else:
-                self._accumulated_reasoning = ""
+                self._accumulated_reasoning = []
         return ret
 
     def _parse_streaming_increment_impl(self, new_text: str) -> StreamingParseResult:
@@ -416,15 +414,15 @@ class BaseReasoningFormatDetector:
         self._buffer = ""
 
         if self._force_nonempty_content:
-            normal_text = self._accumulated_reasoning + buffer
-            self._accumulated_reasoning = ""
+            normal_text = "".join(self._accumulated_reasoning) + buffer
+            self._accumulated_reasoning = []
             if normal_text:
                 return StreamingParseResult(normal_text=normal_text)
             return StreamingParseResult()
 
         if self._eos_content_eligible and self._finished_on_eos:
-            normal_text = self._accumulated_reasoning + buffer
-            self._accumulated_reasoning = ""
+            normal_text = "".join(self._accumulated_reasoning) + buffer
+            self._accumulated_reasoning = []
             return StreamingParseResult(
                 normal_text=normal_text,
                 reasoning_text=buffer if self.stream_reasoning else "",
@@ -2772,9 +2770,9 @@ class MuseGlimmerDetector(BaseReasoningFormatDetector):
             # Kept so finish() can promote it to content if the turn produces
             # none. Dropped on real content, NOT when the channel closes --
             # <|eom|> lands in the same chunk as the last reasoning text.
-            self._accumulated_reasoning += reasoning
+            self._accumulated_reasoning.append(reasoning)
             if normal:
-                self._accumulated_reasoning = ""
+                self._accumulated_reasoning = []
         return StreamingParseResult(normal_text=normal, reasoning_text=reasoning)
 
     def finish(self) -> StreamingParseResult:
@@ -2785,11 +2783,25 @@ class MuseGlimmerDetector(BaseReasoningFormatDetector):
             reasoning = self._pending_reasoning + reasoning
             self._pending_reasoning = ""
         if self._force_nonempty_content:
-            promoted = self._accumulated_reasoning + reasoning
-            self._accumulated_reasoning = ""
+            promoted = "".join(self._accumulated_reasoning) + reasoning
+            self._accumulated_reasoning = []
             if not normal and promoted:
                 return StreamingParseResult(normal_text=promoted)
         return StreamingParseResult(normal_text=normal, reasoning_text=reasoning)
+
+
+class ErgoReasoningDetector(BaseReasoningFormatDetector):
+    def __init__(self, **kwargs):
+        kw = {"thinks_internally": True, "reasoning_default": "explicit_thinking"}
+        super().__init__("<ctrl1>", "<ctrl2>", **kw, **kwargs)
+
+    def get_think_end_token_ids(self, tokenizer: PreTrainedTokenizerBase) -> List[int]:
+        p = getattr(tokenizer, "control_protocol", None)
+        return [] if p is None else [p.reasoning_close_id]
+
+    def get_think_excluded_token_ids(self, tokenizer) -> List[int]:
+        close_ids = self.get_think_end_token_ids(tokenizer)
+        return [tid for tid in tokenizer.all_special_ids if tid not in close_ids]
 
 
 class ReasoningParser:
@@ -2847,6 +2859,7 @@ class ReasoningParser:
         "inkling": InklingDetector,
         "iquest_q1": IQuestQ1ReasoningDetector,
         "flint": _FlintDetector,
+        "ergo": ErgoReasoningDetector,
         "cohere_command4": CohereCommand4Detector,
         "response_template": ResponseTemplateReasoningDetector,
         "xing4_0": Xing4_0Detector,
@@ -2946,7 +2959,7 @@ class ReasoningParser:
             sig = inspect.signature(detector_class)
             if "tool_call_parser_active" in sig.parameters:
                 kwargs["tool_call_parser_active"] = True
-        if (
+        constrained = (
             isinstance(request, ChatCompletionRequest)
             and (
                 request.regex is not None
@@ -2959,7 +2972,8 @@ class ReasoningParser:
         ) or (
             isinstance(request, ResponsesRequest)
             and request.has_json_schema_constraint()
-        ):
+        )
+        if constrained:
             sig = inspect.signature(detector_class)
             if "commentary_is_reasoning" in sig.parameters:
                 kwargs["commentary_is_reasoning"] = True
@@ -2978,9 +2992,18 @@ class ReasoningParser:
                 )
 
         self.detector = detector_class(**kwargs)
+        if constrained and isinstance(self.detector, BaseReasoningFormatDetector):
+            # Reasoning was generated before the answer grammar became active.
+            self.detector._eos_content_eligible = False
         self._eos_token_ids = eos_token_ids
-        self._tokenizer_eos_token_id = getattr(tokenizer, "eos_token_id", None)
-        self._stop_token_ids = getattr(request, "stop_token_ids", None) or ()
+        self._tokenizer_eos_token_id = (
+            tokenizer.eos_token_id if tokenizer is not None else None
+        )
+        self._stop_token_ids = (
+            request.stop_token_ids or ()
+            if isinstance(request, ChatCompletionRequest)
+            else ()
+        )
 
     def _set_finish_reason(self, finish_reason: Optional[dict]) -> None:
         # Framed parsers outside this hierarchy own their termination semantics.

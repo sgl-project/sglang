@@ -24,8 +24,8 @@ from array import array
 from types import ModuleType
 from typing import TYPE_CHECKING, Any, Dict, List, Optional, Tuple
 
+import meteorjson
 import msgspec
-import orjson
 import psutil
 
 from sglang.srt.disaggregation.kv_events import select_kv_publisher_dp_rank
@@ -520,6 +520,9 @@ class RustServer:
 
         # Force turn off HF tokenizers rayon's unpinned global thread pool.
         os.environ.setdefault("TOKENIZERS_PARALLELISM", "false")
+        if get_serving().tokenizer_backend == "fastokens":
+            # The frontend already parallelizes across tokenizer workers.
+            os.environ.setdefault("FASTOKENS_BPE_THREADS", "1")
         warmup_names = rust_server_warmup_names(get_serving().warmups)
         check_rust_server_warmups(warmup_names)
 
@@ -1025,8 +1028,8 @@ class RustServer:
     def _admit_ext(self, obj, ext: bytes):
         """The request to admit for one with an ``ext`` buffer, once its other
         buffers are attached: the msgpack map an embedding package's HTTP
-        layer set (``sglang-server`` ``GenerateExt``), which only that
-        package's subclass reads. Here nothing set it to be read, so the
+        layer or body hook set (``sglang-server`` ``GenerateExt``), which only
+        that package's subclass reads. Here nothing set it to be read, so the
         request fails."""
         raise RuntimeError(
             "the request carries an ext buffer this server does not read"
@@ -1214,9 +1217,10 @@ class RustServer:
             tiers than the device), for the whole frame, the attached
             ``storage_backend``, ``request_stats`` (by row: a finished
             request's ``meta_info`` keys from scheduler state, which the
-            frontend reports as they are), and the element counts of the
+            frontend reports as they are), the element counts of the
             requests' input candidate weights (``None`` for a request without
-            a selector).
+            a selector), and each request's ``spec_verify_ct`` so far (empty
+            without speculative decoding).
           - ``data``: the raw little-endian numeric buffer: the token ids
             first, as the 8-byte ``array("q")`` bytes the scheduler already
             holds, then every logprob / hidden column as 4-byte elements
@@ -1358,8 +1362,8 @@ class RustServer:
             assert len(header_cols) - extras_start == _EXTRAS_HEADER_COLS, (
                 "_EXTRAS_HEADER_COLS no longer matches the extras families"
             )
-            # An input candidate selector's weights: their header column comes
-            # last (below), their bytes after the extras'.
+            # An input candidate selector's weights: their header column is a
+            # trailing one (below), their bytes after the extras'.
             weights = OptionalArrayColumn(
                 "input_top_logprobs_weights", payload.input_top_logprobs_weights
             )
@@ -1399,6 +1403,7 @@ class RustServer:
             storage_backend,
             stats,
             weights_lens,
+            payload.spec_verify_ct or [],
         ]
         while trailing and not trailing[-1]:
             trailing.pop()
@@ -1418,17 +1423,17 @@ class RustServer:
 
     def _customized_info_json(self, customized_info: Optional[dict]) -> bytes:
         """The batch's customized_info as the JSON text Python's responses
-        carry it in (orjson, with `dumps_json`'s options), a value orjson has
+        carry it in (meteorjson, with `dumps_json`'s options), a value it has
         no form for as its `str`; empty when there is none. A batch even that
         cannot encode (say, an int past 64 bits) goes without it, logged, so a
         model's values never fail the scheduler step."""
         if not customized_info:
             return b""
         try:
-            return orjson.dumps(
+            return meteorjson.dumps(
                 customized_info, option=ORJSON_RESPONSE_OPTIONS, default=str
             )
-        except orjson.JSONEncodeError as error:
+        except meteorjson.JSONEncodeError as error:
             self._dropped_customized_info += 1
             count = self._dropped_customized_info
             if count & (count - 1) == 0:
