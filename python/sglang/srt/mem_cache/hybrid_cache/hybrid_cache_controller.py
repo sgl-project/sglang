@@ -27,6 +27,7 @@ from sglang.srt.managers.cache_controller import (
     StorageOperation as BaseStorageOperation,
 )
 from sglang.srt.managers.cache_controller import (
+    StorageRemoveOperation,
     check_dcp_l3_extra_pool,
 )
 from sglang.srt.mem_cache.allocator.page_interleave import PageInterleavePoolAllocator
@@ -486,6 +487,11 @@ class HybridCacheController(BaseHiCacheController):
         """Run the inherited storage query loop with hybrid caller attribution."""
         self._register_thread_trace_info("Prefetch")
         super().prefetch_thread_func()
+
+    def prefetch_query_ahead_func(self) -> None:
+        """Run the inherited query-ahead loop with hybrid caller attribution."""
+        self._register_thread_trace_info("Prefetch")
+        super().prefetch_query_ahead_func()
 
     def prefetch_io_aux_func(self) -> None:
         """Run the inherited transfer loop with hybrid caller attribution."""
@@ -1397,6 +1403,7 @@ class HybridCacheController(BaseHiCacheController):
             storage_read_metadata=storage_read_metadata,
             kv_event_metadata_builder=kv_event_metadata_builder,
         )
+        operation.prefetch_seq = self.take_prefetch_seq()
         self.prefetch_queue.put(operation)
         return operation
 
@@ -2248,6 +2255,9 @@ class HybridCacheController(BaseHiCacheController):
             try:
                 operation = self.backup_queue.get(block=True, timeout=1)
                 if operation is None:
+                    continue
+                if isinstance(operation, StorageRemoveOperation):
+                    self._remove_storage_pages_or_log(operation)
                     continue
                 self._page_backup_or_log(operation)
                 self.ack_backup_queue.put(operation)
