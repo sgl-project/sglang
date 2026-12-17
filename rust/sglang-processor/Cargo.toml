@@ -8,7 +8,8 @@ publish = false
 
 [features]
 default = ["mm", "parser", "render", "tokenizer"]
-mm = ["dep:dynamo-multimodal"]
+mm-estimate = []
+mm = ["mm-estimate", "dep:dynamo-multimodal"]
 parser = ["dep:dynamo-parsers", "dep:dynamo-protocols", "dep:regex", "dep:uuid"]
 render = [
     "dep:anyhow",

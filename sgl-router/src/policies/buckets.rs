@@ -6,6 +6,7 @@
 use crate::config::{BucketConfig, BucketSpec, BucketStage, SloBucketPolicy};
 use crate::policies::admission::CandidateDomain;
 use crate::policies::CacheCandidate;
+use crate::token_count::{BucketMatch, TokenCount};
 use crate::workers::Worker;
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
@@ -88,14 +89,37 @@ impl BucketSelector {
         request: BucketRequest,
         extend_tokens: Option<u64>,
     ) -> Vec<CandidateDomain> {
+        self.prefill_domains_for_tokens(
+            workers,
+            TokenCount::exact(request.input_tokens),
+            extend_tokens.map(TokenCount::exact),
+            request.ttft_slo_ms,
+        )
+    }
+
+    /// Prefill domains for a [`TokenCount`] that may carry uncertainty
+    /// (`Preferred` buckets first, then `Possible` buckets; each group keeps
+    /// the configured `SloBucketPolicy` ordering).
+    pub fn prefill_domains_for_tokens(
+        &self,
+        workers: &[Arc<Worker>],
+        input_tokens: TokenCount,
+        extend_tokens: Option<TokenCount>,
+        ttft_slo_ms: Option<u64>,
+    ) -> Vec<CandidateDomain> {
         let Some(config) = &self.config else {
             return vec![CandidateDomain::global_prefill(workers)];
         };
-        self.ordered_specs(
+        self.ordered_specs_by_match(
             BucketStage::Prefill,
             config.ttft_slo_policy,
-            |spec| prefill_compatible(spec, extend_tokens, request.input_tokens),
-            |spec| ttft_eligible(spec, request.ttft_slo_ms),
+            |spec| prefill_match(spec, extend_tokens, input_tokens),
+            |spec| ttft_eligible(spec, ttft_slo_ms),
+            |spec| {
+                spec.max_extend_tokens
+                    .unwrap_or(u64::MAX)
+                    .min(spec.max_context_tokens.unwrap_or(u64::MAX))
+            },
         )
         .into_iter()
         .filter_map(|spec| {
@@ -111,65 +135,29 @@ impl BucketSelector {
         .collect()
     }
 
-    /// Fallback prefill domains when a heuristic visual-token estimate matched
-    /// no bucket: checks only upper bounds (`max_extend_tokens` and
-    /// `max_context_tokens`) against the non-heuristic text-only count, so an
-    /// overestimate never hard-rejects a valid request (including buckets with
-    /// `min_extend_tokens` configured).
-    pub fn prefill_domains_upper_bound_fallback(
-        &self,
-        workers: &[Arc<Worker>],
-        hard_input_tokens: u64,
-        ttft_slo_ms: Option<u64>,
-    ) -> Vec<CandidateDomain> {
-        let Some(config) = &self.config else {
-            return vec![CandidateDomain::global_prefill(workers)];
-        };
-        let mut specs = self.ordered_specs(
-            BucketStage::Prefill,
-            config.ttft_slo_policy,
-            |spec| {
-                spec.max_extend_tokens
-                    .is_none_or(|max| hard_input_tokens <= max)
-                    && spec
-                        .max_context_tokens
-                        .is_none_or(|max| hard_input_tokens <= max)
-            },
-            |spec| ttft_eligible(spec, ttft_slo_ms),
-        );
-        // Prefer larger upper bounds when falling back from a heuristic overestimate.
-        specs.sort_by_key(|spec| {
-            let cap = spec
-                .max_extend_tokens
-                .unwrap_or(u64::MAX)
-                .min(spec.max_context_tokens.unwrap_or(u64::MAX));
-            (
-                config.ttft_slo_policy != SloBucketPolicy::Disabled
-                    && !ttft_eligible(spec, ttft_slo_ms),
-                std::cmp::Reverse(cap),
-                spec.rank,
-                spec.id.as_str(),
-            )
-        });
-        specs
-            .into_iter()
-            .filter_map(|spec| {
-                let members = self.members(workers, spec);
-                (!members.is_empty()).then(|| {
-                    CandidateDomain::bucket_prefill(
-                        spec.id.clone(),
-                        members,
-                        spec.max_pending_prefill_tokens,
-                    )
-                })
-            })
-            .collect()
-    }
-
     pub fn decode_domains(
         &self,
         workers: &[Arc<Worker>],
         request: BucketRequest,
+    ) -> Vec<CandidateDomain> {
+        self.decode_domains_for_tokens(
+            workers,
+            TokenCount::exact(request.input_tokens),
+            request.expected_peak_sequence_tokens.map(TokenCount::exact),
+            request.tps_slo,
+        )
+    }
+
+    /// Decode domains for a [`TokenCount`] that may carry uncertainty
+    /// (`Preferred` buckets first, then `Possible` buckets; each group keeps
+    /// the configured `SloBucketPolicy` ordering and preserves the catch-all
+    /// requirement when `expected_peak_sequence_tokens` is `None`).
+    pub fn decode_domains_for_tokens(
+        &self,
+        workers: &[Arc<Worker>],
+        input_tokens: TokenCount,
+        expected_peak_sequence_tokens: Option<TokenCount>,
+        tps_slo: Option<f64>,
     ) -> Vec<CandidateDomain> {
         let Some(config) = &self.config else {
             return vec![CandidateDomain::global_decode(workers)];
@@ -182,17 +170,16 @@ impl BucketSelector {
         {
             return vec![CandidateDomain::global_decode(workers)];
         }
-        self.ordered_specs(
+        self.ordered_specs_by_match(
             BucketStage::Decode,
             config.tps_slo_policy,
+            |spec| decode_match(spec, input_tokens, expected_peak_sequence_tokens),
+            |spec| tps_eligible(spec, tps_slo),
             |spec| {
-                decode_compatible(
-                    spec,
-                    request.input_tokens,
-                    request.expected_peak_sequence_tokens,
-                )
+                spec.max_sequence_tokens
+                    .unwrap_or(u64::MAX)
+                    .min(spec.max_context_tokens.unwrap_or(u64::MAX))
             },
-            |spec| tps_eligible(spec, request.tps_slo),
         )
         .into_iter()
         .filter_map(|spec| {
@@ -200,61 +187,6 @@ impl BucketSelector {
             (!members.is_empty()).then(|| CandidateDomain::bucket_decode(spec.id.clone(), members))
         })
         .collect()
-    }
-
-    /// Fallback decode domains when a heuristic visual-token estimate matched
-    /// no bucket: checks only upper bounds (`max_sequence_tokens` and
-    /// `max_context_tokens`) against the non-heuristic text-only count.
-    pub fn decode_domains_upper_bound_fallback(
-        &self,
-        workers: &[Arc<Worker>],
-        hard_input_tokens: u64,
-        hard_peak_tokens: Option<u64>,
-        tps_slo: Option<f64>,
-    ) -> Vec<CandidateDomain> {
-        let Some(config) = &self.config else {
-            return vec![CandidateDomain::global_decode(workers)];
-        };
-        if !config
-            .buckets
-            .iter()
-            .any(|spec| spec.stage == BucketStage::Decode)
-        {
-            return vec![CandidateDomain::global_decode(workers)];
-        }
-        let check_tokens = hard_peak_tokens.unwrap_or(hard_input_tokens);
-        let mut specs = self.ordered_specs(
-            BucketStage::Decode,
-            config.tps_slo_policy,
-            |spec| {
-                spec.max_sequence_tokens
-                    .is_none_or(|max| check_tokens <= max)
-                    && spec
-                        .max_context_tokens
-                        .is_none_or(|max| check_tokens <= max)
-            },
-            |spec| tps_eligible(spec, tps_slo),
-        );
-        specs.sort_by_key(|spec| {
-            let cap = spec
-                .max_sequence_tokens
-                .unwrap_or(u64::MAX)
-                .min(spec.max_context_tokens.unwrap_or(u64::MAX));
-            (
-                config.tps_slo_policy != SloBucketPolicy::Disabled && !tps_eligible(spec, tps_slo),
-                std::cmp::Reverse(cap),
-                spec.rank,
-                spec.id.as_str(),
-            )
-        });
-        specs
-            .into_iter()
-            .filter_map(|spec| {
-                let members = self.members(workers, spec);
-                (!members.is_empty())
-                    .then(|| CandidateDomain::bucket_decode(spec.id.clone(), members))
-            })
-            .collect()
     }
 
     /// Finds the prefill bucket containing a global session primary.
@@ -344,86 +276,103 @@ impl BucketSelector {
             .collect()
     }
 
-    fn ordered_specs(
+    fn ordered_specs_by_match(
         &self,
         stage: BucketStage,
         slo_policy: SloBucketPolicy,
-        compatible: impl Fn(&BucketSpec) -> bool,
+        classify: impl Fn(&BucketSpec) -> BucketMatch,
         slo_eligible: impl Fn(&BucketSpec) -> bool,
+        capacity: impl Fn(&BucketSpec) -> u64,
     ) -> Vec<&BucketSpec> {
         let Some(config) = &self.config else {
             return Vec::new();
         };
-        let mut compatible_specs: Vec<&BucketSpec> = config
-            .buckets
-            .iter()
-            .filter(|spec| spec.stage == stage && compatible(spec))
-            .collect();
-        compatible_specs.sort_by(|left, right| {
+        let mut preferred = Vec::new();
+        let mut possible = Vec::new();
+        for spec in config.buckets.iter().filter(|spec| spec.stage == stage) {
+            match classify(spec) {
+                BucketMatch::Preferred => preferred.push(spec),
+                BucketMatch::Possible => possible.push(spec),
+                BucketMatch::Incompatible => {}
+            }
+        }
+        preferred.sort_by(|left, right| {
             left.rank
                 .cmp(&right.rank)
                 .then_with(|| left.id.cmp(&right.id))
         });
-        if slo_policy == SloBucketPolicy::Disabled {
-            return compatible_specs;
-        }
+        possible.sort_by(|left, right| {
+            capacity(right)
+                .cmp(&capacity(left))
+                .then_with(|| left.rank.cmp(&right.rank))
+                .then_with(|| left.id.cmp(&right.id))
+        });
+        let mut ordered = partition_by_slo(preferred, slo_policy, &slo_eligible);
+        ordered.extend(partition_by_slo(possible, slo_policy, &slo_eligible));
+        ordered
+    }
+}
 
-        let mut eligible = Vec::new();
-        let mut degraded = Vec::new();
-        for spec in compatible_specs {
-            if slo_eligible(spec) {
-                eligible.push(spec);
-            } else {
-                degraded.push(spec);
-            }
+fn partition_by_slo<'a>(
+    specs: Vec<&'a BucketSpec>,
+    slo_policy: SloBucketPolicy,
+    slo_eligible: &impl Fn(&BucketSpec) -> bool,
+) -> Vec<&'a BucketSpec> {
+    if slo_policy == SloBucketPolicy::Disabled {
+        return specs;
+    }
+    let mut eligible = Vec::new();
+    let mut degraded = Vec::new();
+    for spec in specs {
+        if slo_eligible(spec) {
+            eligible.push(spec);
+        } else {
+            degraded.push(spec);
         }
-        match slo_policy {
-            SloBucketPolicy::Disabled => unreachable!("handled before SLO partitioning"),
-            SloBucketPolicy::SloFirst => {
-                eligible.extend(degraded);
-                eligible
-            }
-            SloBucketPolicy::BestEffort => {
-                // Best effort prefers a bucket without an SLO tier.
-                degraded.extend(eligible);
-                degraded
-            }
+    }
+    match slo_policy {
+        SloBucketPolicy::Disabled => unreachable!("handled before SLO partitioning"),
+        SloBucketPolicy::SloFirst => {
+            eligible.extend(degraded);
+            eligible
+        }
+        SloBucketPolicy::BestEffort => {
+            // Best effort prefers a bucket without an SLO tier.
+            degraded.extend(eligible);
+            degraded
         }
     }
 }
 
-fn prefill_compatible(spec: &BucketSpec, extend_tokens: Option<u64>, input_tokens: u64) -> bool {
-    extend_tokens
-        .is_none_or(|extend| within(extend, spec.min_extend_tokens, spec.max_extend_tokens))
-        && spec
-            .max_context_tokens
-            .is_none_or(|max_context| input_tokens <= max_context)
-}
-
-fn decode_compatible(
+fn prefill_match(
     spec: &BucketSpec,
-    input_tokens: u64,
-    expected_peak_sequence_tokens: Option<u64>,
-) -> bool {
-    let Some(expected_peak_sequence_tokens) = expected_peak_sequence_tokens else {
-        // Unknown output length can only use a catch-all decode bucket.
-        return spec.min_sequence_tokens.is_none()
-            && spec.max_sequence_tokens.is_none()
-            && spec
-                .max_context_tokens
-                .is_none_or(|max_context| input_tokens <= max_context);
-    };
-    within(
-        expected_peak_sequence_tokens,
-        spec.min_sequence_tokens,
-        spec.max_sequence_tokens,
-    ) && spec
-        .max_context_tokens
-        .is_none_or(|max_context| expected_peak_sequence_tokens <= max_context)
+    extend_tokens: Option<TokenCount>,
+    input_tokens: TokenCount,
+) -> BucketMatch {
+    let extend_match = extend_tokens.map_or(BucketMatch::Preferred, |extend| {
+        extend.match_range(spec.min_extend_tokens, spec.max_extend_tokens)
+    });
+    let context_match = input_tokens.match_range(None, spec.max_context_tokens);
+    TokenCount::combine_match(extend_match, context_match)
 }
 
-fn within(value: u64, min: Option<u64>, max: Option<u64>) -> bool {
-    min.is_none_or(|min| value >= min) && max.is_none_or(|max| value <= max)
+fn decode_match(
+    spec: &BucketSpec,
+    input_tokens: TokenCount,
+    expected_peak_sequence_tokens: Option<TokenCount>,
+) -> BucketMatch {
+    let Some(peak) = expected_peak_sequence_tokens else {
+        // Unknown output length can only use a catch-all decode bucket;
+        // heuristic visual tokens never relax this output-budget constraint.
+        if spec.min_sequence_tokens.is_some() || spec.max_sequence_tokens.is_some() {
+            return BucketMatch::Incompatible;
+        }
+        return input_tokens.match_range(None, spec.max_context_tokens);
+    };
+    TokenCount::combine_match(
+        peak.match_range(spec.min_sequence_tokens, spec.max_sequence_tokens),
+        peak.match_range(None, spec.max_context_tokens),
+    )
 }
 
 fn ttft_eligible(spec: &BucketSpec, request_ttft_slo_ms: Option<u64>) -> bool {
@@ -440,4 +389,116 @@ fn tps_eligible(spec: &BucketSpec, request_tps_slo: Option<f64>) -> bool {
     };
     spec.tps_p05_at_capacity
         .is_some_and(|p05| p05 >= request_tps_slo)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::discovery::{ModelId, WorkerId, WorkerMode, WorkerSpec};
+
+    fn worker(id: &str, mode: WorkerMode) -> Arc<Worker> {
+        Arc::new(Worker::new(WorkerSpec {
+            id: WorkerId(id.to_string()),
+            url: format!("http://{id}:30000"),
+            mode,
+            model_ids: vec![ModelId("model".into())],
+            ..Default::default()
+        }))
+    }
+
+    fn spec(id: &str, stage: BucketStage, worker_id: &str) -> BucketSpec {
+        BucketSpec {
+            id: id.to_string(),
+            stage,
+            rank: 0,
+            worker_ids: vec![worker_id.to_string()],
+            min_extend_tokens: None,
+            max_extend_tokens: None,
+            min_sequence_tokens: None,
+            max_sequence_tokens: None,
+            max_context_tokens: None,
+            max_pending_prefill_tokens: None,
+            ttft_p95_at_capacity_ms: None,
+            tps_p05_at_capacity: None,
+        }
+    }
+
+    #[test]
+    fn decode_unknown_output_budget_never_bypasses_catch_all_for_heuristic_images() {
+        let mut bounded = spec("d-1k", BucketStage::Decode, "d1");
+        bounded.max_sequence_tokens = Some(1024);
+        let selector = BucketSelector::new(Some(BucketConfig {
+            ttft_slo_policy: SloBucketPolicy::Disabled,
+            tps_slo_policy: SloBucketPolicy::Disabled,
+            buckets: vec![bounded],
+        }));
+        let workers = vec![worker("d1", WorkerMode::Decode)];
+        let img_input = TokenCount::heuristic(3200, 16);
+
+        // Unknown output budget (`None`) must still reject bounded decode buckets.
+        assert!(selector
+            .decode_domains_for_tokens(&workers, img_input, None, None)
+            .is_empty());
+
+        // Known output budget (`Some`) keeps the bounded bucket as `Possible`.
+        let domains = selector.decode_domains_for_tokens(
+            &workers,
+            img_input,
+            Some(img_input.saturating_add_exact(16)),
+            None,
+        );
+        assert_eq!(domains.len(), 1);
+        assert_eq!(domains[0].id, "d-1k");
+    }
+
+    #[test]
+    fn best_effort_slo_priority_is_preserved_on_possible_fallback() {
+        let mut fast_p = spec("fast-p", BucketStage::Prefill, "p-fast");
+        fast_p.max_context_tokens = Some(2048);
+        fast_p.ttft_p95_at_capacity_ms = Some(100);
+        let mut cheap_p = spec("cheap-p", BucketStage::Prefill, "p-cheap");
+        cheap_p.max_context_tokens = Some(2048);
+        cheap_p.ttft_p95_at_capacity_ms = Some(500);
+
+        let mut fast_d = spec("fast-d", BucketStage::Decode, "d-fast");
+        fast_d.max_context_tokens = Some(2048);
+        fast_d.tps_p05_at_capacity = Some(50.0);
+        let mut cheap_d = spec("cheap-d", BucketStage::Decode, "d-cheap");
+        cheap_d.max_context_tokens = Some(2048);
+        cheap_d.tps_p05_at_capacity = Some(10.0);
+
+        let selector = BucketSelector::new(Some(BucketConfig {
+            ttft_slo_policy: SloBucketPolicy::BestEffort,
+            tps_slo_policy: SloBucketPolicy::BestEffort,
+            buckets: vec![fast_p, cheap_p, fast_d, cheap_d],
+        }));
+        let p_workers = vec![
+            worker("p-fast", WorkerMode::Prefill),
+            worker("p-cheap", WorkerMode::Prefill),
+        ];
+        let d_workers = vec![
+            worker("d-fast", WorkerMode::Decode),
+            worker("d-cheap", WorkerMode::Decode),
+        ];
+        let img_input = TokenCount::heuristic(4096, 16);
+
+        let prefill_ids: Vec<_> = selector
+            .prefill_domains_for_tokens(&p_workers, img_input, Some(img_input), Some(200))
+            .into_iter()
+            .map(|d| d.id)
+            .collect();
+        assert_eq!(prefill_ids, vec!["cheap-p", "fast-p"]);
+
+        let decode_ids: Vec<_> = selector
+            .decode_domains_for_tokens(
+                &d_workers,
+                img_input,
+                Some(img_input.saturating_add_exact(16)),
+                Some(30.0),
+            )
+            .into_iter()
+            .map(|d| d.id)
+            .collect();
+        assert_eq!(decode_ids, vec!["cheap-d", "fast-d"]);
+    }
 }

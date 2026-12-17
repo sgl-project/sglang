@@ -1,28 +1,20 @@
 // SPDX-FileCopyrightText: Copyright (c) 2026 The SGLang Authors
 // SPDX-License-Identifier: Apache-2.0
 
-//! Image header metadata parsing and model-agnostic visual token estimation.
+//! Image header metadata parsing and request-level media token aggregation.
 //!
 //! Used by `mm_prefetch` to record post-EXIF `(width, height)` and `sha256`
 //! while raw image bytes are already in memory, and by chat preparation to
-//! estimate visual tokens for bucket/context routing and load accounting
-//! without coupling to any specific VLM's processor code.
+//! aggregate visual token estimates via [`sglang_processor::VisionProfile`]
+//! without embedding model-specific resize or token rules in `sgl-router`.
 
 use base64::Engine as _;
 use serde_json::Value;
+use sglang_processor::{ImageSize, VisionProfile};
 use sha2::{Digest, Sha256};
 
 use super::PrefetchedMedia;
-
-/// Default spatial stride (`patch_size * merge_size`, e.g. `14 * 2 = 28`)
-/// shared across mainstream ViT+spatial-merge VLMs (MiniMax-M3, GLM-4V/5.3,
-/// Qwen2/3-VL).
-const DEFAULT_VISION_STRIDE: usize = 28;
-const MIN_IMAGE_TOKENS: usize = 16;
-const MAX_IMAGE_TOKENS: usize = 4096;
-/// Conservative fallback when an image's dimensions are unavailable (e.g. an
-/// un-prefetched HTTP URL or an image whose orientation relies on XMP).
-pub const UNKNOWN_IMAGE_TOKENS: usize = 1024;
+use crate::token_count::TokenCount;
 
 /// Parsed image header dimensions (post-EXIF transpose) and content digest.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -33,6 +25,14 @@ pub struct ImageMetadata {
 }
 
 impl ImageMetadata {
+    /// Post-EXIF dimensions in `sglang_processor`'s shared [`ImageSize`] type.
+    pub const fn size(&self) -> ImageSize {
+        ImageSize {
+            width: self.width,
+            height: self.height,
+        }
+    }
+
     /// Format `sha256` as 64 lowercase hex characters.
     pub fn sha256_hex(&self) -> String {
         const HEX: &[u8; 16] = b"0123456789abcdef";
@@ -45,40 +45,12 @@ impl ImageMetadata {
     }
 }
 
-/// Reliability of a visual-token estimate.
-///
-/// `Exact` comes from a model-matched processor rule; `Heuristic` is a
-/// model-agnostic approximation that steers routing and load accounting
-/// without hard-rejecting valid requests.
+/// Summary of image references and aggregated visual [`TokenCount`] in a chat
+/// request.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum TokenEstimate {
-    Exact(usize),
-    Heuristic(usize),
-}
-
-impl TokenEstimate {
-    pub fn tokens(self) -> usize {
-        match self {
-            Self::Exact(n) | Self::Heuristic(n) => n,
-        }
-    }
-
-    pub fn is_heuristic(self) -> bool {
-        matches!(self, Self::Heuristic(_))
-    }
-}
-
-impl Default for TokenEstimate {
-    fn default() -> Self {
-        Self::Exact(0)
-    }
-}
-
-/// Summary of image references and estimated visual tokens in a chat request.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct RequestImageTokenEstimate {
     pub image_count: usize,
-    pub estimate: TokenEstimate,
+    pub tokens: TokenCount,
     /// Total byte length of `image_url` URL strings scanned from the parsed
     /// request body, or `None` if the body was not parsed. Used to strip inline
     /// Base64 image data from body-length text token estimates when
@@ -86,9 +58,13 @@ pub struct RequestImageTokenEstimate {
     pub image_url_bytes: Option<usize>,
 }
 
-impl RequestImageTokenEstimate {
-    pub fn estimated_tokens(&self) -> usize {
-        self.estimate.tokens()
+impl Default for RequestImageTokenEstimate {
+    fn default() -> Self {
+        Self {
+            image_count: 0,
+            tokens: TokenCount::ZERO,
+            image_url_bytes: None,
+        }
     }
 }
 
@@ -106,62 +82,8 @@ pub fn parse_image_metadata(bytes: &[u8]) -> Option<ImageMetadata> {
     })
 }
 
-/// Estimate the visual token count for a single image from its `(width, height)`.
-///
-/// Model-agnostic approximation: `ceil(W / 28) * ceil(H / 28)` clamped to
-/// `[16, 4096]`, falling back to [`UNKNOWN_IMAGE_TOKENS`] when dimensions are
-/// unknown.
-pub fn estimate_image_tokens(dims: Option<(u32, u32)>) -> usize {
-    match dims {
-        Some((w, h)) if w > 0 && h > 0 => {
-            let gw = (w as usize).div_ceil(DEFAULT_VISION_STRIDE);
-            let gh = (h as usize).div_ceil(DEFAULT_VISION_STRIDE);
-            gw.saturating_mul(gh)
-                .clamp(MIN_IMAGE_TOKENS, MAX_IMAGE_TOKENS)
-        }
-        _ => UNKNOWN_IMAGE_TOKENS,
-    }
-}
-
-/// Apply optional per-image resize hints from the `image_url` JSON object
-/// (currently `max_long_side_pixel`) as a heuristic pre-scaling step.
-///
-/// Model-specific exact resize rules (grid alignment, min short side, server
-/// pixel budgets) belong in a future `sglang-processor` vision profile rather
-/// than the generic router layer.
-fn apply_resize_hints(
-    (w, h): (u32, u32),
-    options: Option<&serde_json::Map<String, Value>>,
-) -> (u32, u32) {
-    let Some(limit) = options
-        .and_then(|map| map.get("max_long_side_pixel"))
-        .and_then(Value::as_u64)
-        .and_then(|v| u32::try_from(v).ok())
-        .filter(|&v| v > 0)
-    else {
-        return (w, h);
-    };
-    let long_side = w.max(h);
-    if long_side <= limit {
-        return (w, h);
-    }
-    let scale = f64::from(limit) / f64::from(long_side);
-    let sw = ((f64::from(w) * scale).round() as u32).max(1);
-    let sh = ((f64::from(h) * scale).round() as u32).max(1);
-    (sw, sh)
-}
-
-/// Estimate visual tokens for a single image from its model-agnostic
-/// `(width, height)` metadata and per-image request options.
-pub fn estimate_image_tokens_with_options(
-    dims: Option<(u32, u32)>,
-    options: Option<&serde_json::Map<String, Value>>,
-) -> TokenEstimate {
-    let adjusted = dims.map(|d| apply_resize_hints(d, options));
-    TokenEstimate::Heuristic(estimate_image_tokens(adjusted))
-}
-
-/// Estimate total visual tokens across all `image_url` parts in `value`.
+/// Estimate total visual tokens across all `image_url` parts in `value` by
+/// delegating per-image calculation to `profile`.
 ///
 /// Prefers cached `(width, height)` from `prefetched` (O(1), zero base64
 /// decoding); for inline `data:` URLs not present in `prefetched`, decodes
@@ -169,13 +91,13 @@ pub fn estimate_image_tokens_with_options(
 pub fn estimate_request_image_tokens(
     value: &Value,
     prefetched: Option<&PrefetchedMedia>,
+    profile: &VisionProfile,
 ) -> RequestImageTokenEstimate {
     let Some(messages) = value.get("messages").and_then(Value::as_array) else {
         return RequestImageTokenEstimate::default();
     };
     let mut image_count = 0usize;
-    let mut total_tokens = 0usize;
-    let mut any_heuristic = false;
+    let mut total = TokenCount::ZERO;
     let mut url_bytes = 0usize;
     for message in messages {
         let Some(parts) = message.get("content").and_then(Value::as_array) else {
@@ -193,26 +115,23 @@ pub fn estimate_request_image_tokens(
             if let Some(u) = url {
                 url_bytes = url_bytes.saturating_add(u.len());
             }
-            let dims = url.and_then(|u| {
+            let size = url.and_then(|u| {
                 prefetched
                     .and_then(|p| p.metadata_for(u))
-                    .map(|m| (m.width, m.height))
-                    .or_else(|| parse_data_url_dimensions(u))
+                    .map(|m| m.size())
+                    .or_else(|| {
+                        parse_data_url_dimensions(u)
+                            .map(|(width, height)| ImageSize { width, height })
+                    })
             });
-            let est = estimate_image_tokens_with_options(dims, options);
+            let estimate = profile.estimate_image_tokens(size, options);
             image_count += 1;
-            total_tokens = total_tokens.saturating_add(est.tokens());
-            any_heuristic |= est.is_heuristic();
+            total = total.saturating_add(TokenCount::from(estimate));
         }
     }
-    let estimate = if image_count > 0 && any_heuristic {
-        TokenEstimate::Heuristic(total_tokens)
-    } else {
-        TokenEstimate::Exact(total_tokens)
-    };
     RequestImageTokenEstimate {
         image_count,
-        estimate,
+        tokens: total,
         image_url_bytes: Some(url_bytes),
     }
 }
@@ -525,15 +444,6 @@ mod tests {
     }
 
     #[test]
-    fn estimates_tokens_from_dimensions_and_clamps() {
-        assert_eq!(estimate_image_tokens(Some((560, 280))), 200);
-        assert_eq!(estimate_image_tokens(Some((1120, 560))), 800);
-        assert_eq!(estimate_image_tokens(Some((10, 10))), MIN_IMAGE_TOKENS);
-        assert_eq!(estimate_image_tokens(Some((4096, 4096))), MAX_IMAGE_TOKENS);
-        assert_eq!(estimate_image_tokens(None), UNKNOWN_IMAGE_TOKENS);
-    }
-
-    #[test]
     fn estimates_request_images_from_data_url_and_unknown_http() {
         let b64 = base64::engine::general_purpose::STANDARD.encode(make_png(560, 280));
         let req = json!({
@@ -547,10 +457,12 @@ mod tests {
                 ]
             }]
         });
-        let est = estimate_request_image_tokens(&req, None);
+        let est = estimate_request_image_tokens(&req, None, &VisionProfile::Generic);
         assert_eq!(est.image_count, 2);
-        assert_eq!(est.estimated_tokens(), 200 + UNKNOWN_IMAGE_TOKENS);
-        assert!(est.estimate.is_heuristic());
+        assert_eq!(
+            est.tokens,
+            TokenCount::heuristic((200 + sglang_processor::UNKNOWN_IMAGE_TOKENS) as u64, 0)
+        );
     }
 
     fn make_png_with_chunk(w: u32, h: u32, chunk_type: &[u8; 4], chunk_data: &[u8]) -> Vec<u8> {
@@ -736,29 +648,5 @@ mod tests {
             parse_image_dimensions(&make_bmp(640, -480)),
             Some((640, 480))
         );
-    }
-
-    #[test]
-    fn respects_max_long_side_pixel_in_request_estimate() {
-        let b64 = base64::engine::general_purpose::STANDARD.encode(make_png(2240, 1120));
-        let req = json!({
-            "model": "m",
-            "messages": [{
-                "role": "user",
-                "content": [{
-                    "type": "image_url",
-                    "image_url": {
-                        "url": format!("data:image/png;base64,{b64}"),
-                        "max_long_side_pixel": 560
-                    }
-                }]
-            }]
-        });
-        let est = estimate_request_image_tokens(&req, None);
-        assert_eq!(est.image_count, 1);
-        // 2240x1120 scaled to long side 560 -> 560x280 -> 20 * 10 = 200 tokens.
-        assert_eq!(est.estimated_tokens(), 200);
-        assert!(est.estimate.is_heuristic());
-        assert!(est.image_url_bytes.unwrap() > 0);
     }
 }
