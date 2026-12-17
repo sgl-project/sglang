@@ -4,8 +4,9 @@ from typing import TYPE_CHECKING, Optional
 
 import torch
 
-from sglang.kernels.jit.utils import cache_once, load_jit
+from sglang.kernels.jit.utils import cache_once, load_jit, make_cpp_args
 from sglang.kernels.ops.kv_canary._dispatch import use_torch_reference
+from sglang.kernels.ops.kv_canary.label_rows import as_label_rows, is_paged
 
 if TYPE_CHECKING:
     from tvm_ffi.module import Module
@@ -68,8 +69,9 @@ def launch_canary_info_kernel(
         )
         return
 
-    _jit_canary_info_module().canary_info_cuda(
-        canary_buf,
+    label_rows = as_label_rows(canary_buf)
+    _jit_canary_info_module(is_paged(label_rows)).canary_info_cuda(
+        label_rows,
         out_cache_loc,
         next_token_ids,
         accept_lens if accept_lens is not None else next_token_ids,
@@ -83,9 +85,11 @@ def launch_canary_info_kernel(
 
 
 @cache_once
-def _jit_canary_info_module() -> Module:
+def _jit_canary_info_module(paged: bool) -> Module:
+    args = make_cpp_args(paged)
     return load_jit(
         "kv_canary_info",
+        *args,
         cuda_files=["kv_canary/canary_info.cuh"],
-        cuda_wrappers=[("canary_info_cuda", "canary::canary_info_cuda")],
+        cuda_wrappers=[("canary_info_cuda", f"canary::canary_info_cuda<{args}>")],
     )

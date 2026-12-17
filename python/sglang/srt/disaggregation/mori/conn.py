@@ -1505,6 +1505,8 @@ class MoriKVManager(CommonKVManager):
                 "c128_state",
                 "minimax_index_k",
                 "minimax_dense_kv",
+                "kv_canary",
+                "kv_canary_swa",
             ):
                 statuses.extend(
                     self._send_swa_dsa_state(
@@ -1702,6 +1704,8 @@ class MoriKVManager(CommonKVManager):
                 "swa_ring",
                 "c128_state",
                 "minimax_dense_kv",
+                # The KV canary's full-band labels ride the KV suffix pages.
+                "kv_canary",
             ):
                 raise RuntimeError(
                     f"{state_type.upper()} state index length mismatch: "
