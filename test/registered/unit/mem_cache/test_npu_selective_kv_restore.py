@@ -359,6 +359,7 @@ class TestSelectiveKVRestore(CustomTestCase):
         state = self.state([100, 101, 102, 103], "req")
         req = SimpleNamespace(
             selective_kv_restore=state,
+            finished_len=None,
             finished=lambda: False,
             skip_radix_cache_insert=False,
             extend_end=8,
@@ -378,6 +379,8 @@ class TestSelectiveKVRestore(CustomTestCase):
             mark_kv_released=lambda: self.events.append("released"),
         )
         tree = SimpleNamespace(
+            supports_mamba=lambda: False,
+            fences_loads_behind_forward=True,
             logical_page_size=2,
             checkpoint=lambda *a, **k: self.events.append("publish"),
             claim_kv_row=lambda req: False,
