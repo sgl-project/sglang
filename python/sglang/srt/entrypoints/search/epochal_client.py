@@ -46,14 +46,16 @@ def _country_code(value: Any) -> str | None:
     return code if len(code) == 2 and code.isalpha() else None
 
 
-def _coordinate(value: Any) -> float | None:
-    # NaN, infinity and 10**400 are not JSON numbers, so junk from the client
-    # has to drop out here rather than fail the request at encoding time.
+def _coordinate(value: Any, *, limit: float) -> float | None:
+    # Booleans, NaN, infinity, 10**400 and out-of-range coordinates drop out
+    # here rather than failing JSON encoding or sending invalid geography.
+    if isinstance(value, bool):
+        return None
     try:
         number = float(value)
     except (TypeError, ValueError, OverflowError):
         return None
-    return number if math.isfinite(number) else None
+    return number if math.isfinite(number) and -limit <= number <= limit else None
 
 
 def _epochal_location(location: str | dict[str, Any] | None) -> Any:
@@ -63,8 +65,8 @@ def _epochal_location(location: str | dict[str, Any] | None) -> Any:
     if not isinstance(location, dict):
         return None
     country = _country_code(location.get("country"))
-    latitude = _coordinate(location.get("latitude"))
-    longitude = _coordinate(location.get("longitude"))
+    latitude = _coordinate(location.get("latitude"), limit=90.0)
+    longitude = _coordinate(location.get("longitude"), limit=180.0)
     if latitude is None or longitude is None:
         return country
     place: dict[str, Any] = {"latitude": latitude, "longitude": longitude}
@@ -208,6 +210,8 @@ class EpochalClient(SearchClient):
         results = []
         for url, page in zip(urls, pages):
             if isinstance(page, BaseException):
+                if not isinstance(page, Exception):
+                    raise page
                 kind = type(page).__name__
                 logged = kind
                 if isinstance(page, SearchClientError) and page.status_code:
@@ -225,9 +229,16 @@ class EpochalClient(SearchClient):
         error = super()._format_error(status, response_text)
         # Both are an operator's to fix, so they are logged server-side too.
         if status == 401:
-            logger.warning(
-                "Web search rejected EPOCHAL_API_KEY on this server: %s", error
-            )
+            if self.is_keyless:
+                logger.warning(
+                    "Web search rejected keyless access; set EPOCHAL_API_KEY on "
+                    "this server: %s",
+                    error,
+                )
+            else:
+                logger.warning(
+                    "Web search rejected EPOCHAL_API_KEY on this server: %s", error
+                )
         elif status == 429 and self.is_keyless:
             logger.warning(
                 "Web search keyless rate limit reached; set EPOCHAL_API_KEY on "
