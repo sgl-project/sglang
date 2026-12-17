@@ -45,6 +45,17 @@ class _FakeTokenizer:
         return "".join(ID_TO_TEXT[int(i)] for i in ids)
 
 
+class _ByteTokenizer(_FakeTokenizer):
+    def decode(self, ids):
+        token_bytes = {
+            80: b"\xe4\xb8",
+            81: b"\xad",
+            82: b"!",
+            83: b"\xef\xbf\xbd",
+        }
+        return b"".join(token_bytes[int(i)] for i in ids).decode("utf-8", "replace")
+
+
 class _MockTokenizerForNormalize:
     """Mock tokenizer for normalize() - returns char-count as token list."""
 
@@ -69,6 +80,38 @@ def _make_req(output_ids, stop=None, stop_regex=None, eos_token_ids=frozenset())
 
 
 class TestStopStrSpeculative(CustomTestCase):
+    def test_incomplete_utf8_does_not_match_replacement_character(self):
+        """A temporary replacement character must not hide a later stop."""
+        for ids in ([80, 81, 82], [80, 81, 82, 83]):
+            with self.subTest(ids=ids):
+                req = _make_req(ids, stop=["\ufffd", "!"])
+                req.tokenizer = _ByteTokenizer()
+                req.update_finish_state(new_accepted_len=len(ids))
+                self.assertEqual(req.finished_reason.matched, "!")
+                self.assertEqual(req.finished_len, 3)
+
+    def test_real_replacement_character_still_matches(self):
+        req = _make_req([83, 82], stop=["\ufffd", "!"])
+        req.tokenizer = _ByteTokenizer()
+        req.update_finish_state(new_accepted_len=2)
+        self.assertEqual(req.finished_reason.matched, "\ufffd")
+        self.assertEqual(req.finished_len, 1)
+
+    def test_stop_miss_does_not_decode_prefixes(self):
+        class CountingTokenizer(_FakeTokenizer):
+            def __init__(self):
+                self.decode_count = 0
+
+            def decode(self, ids):
+                self.decode_count += 1
+                return super().decode(ids)
+
+        req = _make_req([10, 11, 12, 20, 21, 22], stop=["STOP"])
+        req.tokenizer = CountingTokenizer()
+        req.update_finish_state(new_accepted_len=6)
+        self.assertFalse(req.finished())
+        self.assertEqual(req.tokenizer.decode_count, 1)
+
     def test_multiple_stop_strings_use_first_accepted_match(self):
         """A later configured stop must not hide an earlier stop in a spec chunk."""
         for stops in (["X", "Y"], ["Y", "X"]):
@@ -160,7 +203,7 @@ class TestStopStrSpeculative(CustomTestCase):
     def test_stop_regex_end_anchored_midchunk(self):
         """An end-anchored stop_regex that matches only after a token accepted
         mid-step ("a." in "a.b") must still finish the request."""
-        req = _make_req([60, 61, 62], stop_regex=[r"[.!?]\s*$"])
+        req = _make_req([60, 61, 62], stop=["X"], stop_regex=[r"[.!?]\s*$"])
         req.update_finish_state(new_accepted_len=3)
         self.assertTrue(req.finished())
         self.assertEqual(req.finished_reason.matched, r"[.!?]\s*$")

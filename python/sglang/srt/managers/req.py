@@ -1383,7 +1383,7 @@ class Req(ReqDllmMixin):
             tail_str = self.tail_str(new_accepted_len)
 
             # Check stop strings
-            if len(self.sampling_params.stop_strs) > 0:
+            if any(stop_str in tail_str for stop_str in self.sampling_params.stop_strs):
                 tail_len = self._stop_match_tail_len(new_accepted_len)
                 start = len(self.output_ids) - tail_len
                 token_window = self.output_ids[start:]
@@ -1399,7 +1399,9 @@ class Req(ReqDllmMixin):
                     matched_pos = len(prefix) + 1
                     for stop_str in self.sampling_params.stop_strs:
                         pos = prefix.find(stop_str)
-                        if 0 <= pos < matched_pos:
+                        end = pos + len(stop_str)
+                        # Incomplete UTF-8 can produce a temporary replacement character.
+                        if 0 <= pos < matched_pos and prefix[:end] == tail_str[:end]:
                             matched_stop = stop_str
                             matched_pos = pos
                     if matched_stop is not None:
