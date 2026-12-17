@@ -240,7 +240,7 @@ _T1_BK = 64
 _T1_G = 8
 _T1_NBP = 1024  # bucket slots a row (S <= _T1_NBP * _T1_BK = 65536)
 _T1_CAP = 128
-_T1_W1, _T1_W2 = (int(v) for v in os.environ.get("SGLANG_TAIL1_TOP20_WARPS", "8,4").split(","))
+_T1_W1, _T1_W2 = (int(v) for v in os.environ.get("SGLANG_TAIL1_TOP20_WARPS", "8,8").split(","))
 
 
 @triton.jit
@@ -488,6 +488,7 @@ def final(rows, temps, topks, topps, state, keys=None, cval=None, cid=None, G=4,
 MAX_ROWS = 64
 _gather = None  # KeyGather; False when unavailable
 _t1_logged: set = set()
+_t1_check = [0, 0]  # SGLANG_TAIL1_TOP20_CHECK: calls, mismatches
 _state = None
 
 
@@ -528,6 +529,22 @@ def race_target_tokens(logits, shard, sampling_info, width, tp_group, amax=None)
             logging.getLogger(__name__).info(
                 "TAIL1_TOP20 %s rows=%d S=%d", "ENGAGED" if keys is not None else "SKIP", rows, shard.valid
             )
+        if (
+            keys is not None
+            and os.environ.get("SGLANG_TAIL1_TOP20_CHECK", "0") == "1"
+            and not torch.cuda.is_current_stream_capturing()
+        ):
+            # eager check runs only: bitwise vs shard_top20 on the served logits (host sync every call)
+            ref = shard_top20(logits[:, : shard.valid], shard.start, _state)
+            _t1_check[0] += 1
+            bad = not torch.equal(keys, ref)
+            _t1_check[1] += bad
+            if bad or _t1_check[0] % 256 == 1:
+                import logging
+
+                logging.getLogger(__name__).info(
+                    "TAIL1_TOP20_CHECK calls=%d bad=%d rows=%d start=%d", _t1_check[0], _t1_check[1], rows, shard.start
+                )
     if keys is None:
         top20 = shard_top20_v2 if os.environ.get("SGLANG_Q38_TOP20_V2", "0") == "1" else shard_top20
         keys = top20(logits[:, : shard.valid], shard.start, _state)
