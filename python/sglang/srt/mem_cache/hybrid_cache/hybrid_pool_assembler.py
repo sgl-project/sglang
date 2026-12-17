@@ -208,6 +208,20 @@ def build_kv_host_pool(
         )
         kwargs["dcp_size"] = parallel.attn_dcp_size
         kwargs["dcp_rank"] = parallel.attn_dcp_rank
+    hybrid_buffer_tokens = None
+    if get_memory().hicache_host_memory_mode == "hybrid" and not isinstance(
+        kv_pool, PageInterleaveKVPoolMixin
+    ):
+        from sglang.srt.mem_cache.pool_host.hybrid import hybrid_physical_tokens
+
+        hybrid_buffer_tokens = (
+            int(_device_capacity_tokens(kv_pool) * get_memory().hicache_ratio)
+            // page_size
+            + 1
+        ) * page_size
+        kwargs["host_token_capacity"] = hybrid_physical_tokens(
+            hybrid_buffer_tokens, page_size
+        )
     host_pool = kv_host_pool_cls(
         host_input,
         get_memory().hicache_ratio,
@@ -221,6 +235,10 @@ def build_kv_host_pool(
     )
     if isinstance(kv_pool, PageInterleaveKVPoolMixin):
         return PageInterleaveHostPool(host_pool, kv_pool.placement)
+    if hybrid_buffer_tokens is not None:
+        from sglang.srt.mem_cache.pool_host.hybrid import HybridHostPool
+
+        return HybridHostPool(host_pool, hybrid_buffer_tokens)
     return host_pool
 
 
@@ -1771,7 +1789,21 @@ def build_unified_host_stack(
     parallel = get_parallel()
 
     def build_host(name, drafts):
+        from sglang.srt.mem_cache.kv.layout.mha import MHAHostLayout
+        from sglang.srt.mem_cache.kv.layout.mla import MLAHostLayout
+        from sglang.srt.mem_cache.pool_host.hybrid import (
+            HybridHostPool,
+            hybrid_physical_tokens,
+        )
+
         layout = storage.host_layout(name)
+        buffer_tokens = None
+        if memory.hicache_host_memory_mode == "hybrid" and isinstance(
+            layout, (MHAHostLayout, MLAHostLayout)
+        ):
+            buffer_tokens = (
+                int(layout.capacity * memory.hicache_ratio) // page_size + 1
+            ) * page_size
         options = HostPoolOptions(
             ratio=memory.hicache_ratio,
             size=memory.hicache_size if host_sizes[name] is None else host_sizes[name],
@@ -1782,12 +1814,20 @@ def build_unified_host_stack(
             dcp_size=parallel.attn_dcp_size if parallel.dcp_enabled else 1,
             dcp_rank=parallel.attn_dcp_rank if parallel.dcp_enabled else 0,
             io_backend=memory.hicache_io_backend,
+            host_token_capacity=(
+                hybrid_physical_tokens(buffer_tokens, page_size)
+                if buffer_tokens is not None
+                else None
+            ),
         )
-        return layout.build(
+        host = layout.build(
             options,
             draft_buffer_infos=tuple(
                 draft.get_device_pool_infos()[0].buffer_info for draft in drafts
             ),
+        )
+        return (
+            HybridHostPool(host, buffer_tokens) if buffer_tokens is not None else host
         )
 
     host_pools = {}
@@ -1924,6 +1964,13 @@ def _build_sidecar_host_pool(
         return _build_qsa_indexer_host_pool(
             config=config, root_host_pool=root_host_pool
         )
+    from sglang.srt.mem_cache.pool_host.hybrid import HybridHostPool
+
+    physical_root = (
+        root_host_pool.backing_pool
+        if isinstance(root_host_pool, HybridHostPool)
+        else root_host_pool
+    )
     host = DSAIndexerPoolHost(
         config.buffer_info,
         layer_mapping=config.device_to_host_layer,
@@ -1932,9 +1979,9 @@ def _build_sidecar_host_pool(
         # pages the widened transfer indices untranslated. A sharded one does
         # not, and keeps the per-rank page count.
         num_host_pages=(
-            root_host_pool.page_num
+            physical_root.page_num
             if dsa_shards_index_k()
-            else root_host_pool.page_num * root_host_pool.dcp_size
+            else physical_root.page_num * root_host_pool.dcp_size
         ),
         transfer_page_size=root_host_pool.page_size,
         layout=root_host_pool.layout,
@@ -1950,6 +1997,9 @@ def _build_sidecar_host_pool(
         io_backend=root_host_pool.io_backend,
     )
     host.start_layer, host.end_layer = root.start_layer, root.end_layer
+    if isinstance(root_host_pool, HybridHostPool):
+        host = HybridHostPool(host, root_host_pool.size)
+        host.follow(root_host_pool)
     return host
 
 
@@ -1970,14 +2020,25 @@ def _build_qsa_indexer_host_pool(
             f"compress_ratio={info.compress_ratio}, page_size={info.page_size}, "
             f"device_to_host_layer={config.device_to_host_layer}"
         )
-    return QSAIndexerPoolHost(
+    from sglang.srt.mem_cache.pool_host.hybrid import HybridHostPool
+
+    physical_root = (
+        root_host_pool.backing_pool
+        if isinstance(root_host_pool, HybridHostPool)
+        else root_host_pool
+    )
+    host = QSAIndexerPoolHost(
         info,
-        num_host_pages=root_host_pool.page_num,
+        num_host_pages=physical_root.page_num,
         layout=root_host_pool.layout,
         device=root_host_pool.device,
         pin_memory=root_host_pool.pin_memory,
         allocator_type=_get_allocator_type(),
     )
+    if isinstance(root_host_pool, HybridHostPool):
+        host = HybridHostPool(host, root_host_pool.size)
+        host.follow(root_host_pool)
+    return host
 
 
 def _kv_budget_index_bytes(config: HostPoolGroupConfig) -> int:
@@ -2132,6 +2193,13 @@ def build_full_draft_pools(
     else:
         # Note(kpham-sgl): DCP x DSpark draft KV is replicated and spans the
         # virtual loc space, so match the target host's logical_size.
+        from sglang.srt.mem_cache.pool_host.hybrid import HybridHostPool
+
+        target_host = (
+            host_pool_group.anchor_entry.host_pool
+            if get_memory().hicache_host_memory_mode == "hybrid"
+            else None
+        )
         draft_host_pool = _build_mha_mla_host_pool(
             pool=pool,
             buffer_info=buffer_info,
@@ -2140,8 +2208,15 @@ def build_full_draft_pools(
             layout=get_memory().hicache_mem_layout,
             allocator_type=_get_allocator_type(),
             pool_label="draft",
-            host_token_capacity=host_pool_group.logical_size,
+            host_token_capacity=(
+                target_host.backing_pool.logical_size
+                if isinstance(target_host, HybridHostPool)
+                else host_pool_group.logical_size
+            ),
         )
+        if isinstance(target_host, HybridHostPool):
+            draft_host_pool = HybridHostPool(draft_host_pool, target_host.size)
+            draft_host_pool.follow(target_host)
 
     specs = [
         SidecarPoolSpec(

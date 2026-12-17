@@ -113,15 +113,22 @@ class Memory(msgspec.Struct):
     hicache_host_memory_mode: A[
         Optional[str],
         Arg(
-            help="Whether host memory is a persistent HiCache tier (cache) or a transient staging buffer between GPU and the storage backend (buffer_only). buffer_only requires --hicache-storage-backend. Defaults to cache, or to buffer_only on a GPU that shares memory with the host (e.g. GB10) when a storage backend is set.",
-            choices=["cache", "buffer_only"],
+            help="Host policy: persistent radix cache (cache), transient staging (buffer_only), or separate staging/resident quotas with shared transfer pages on supported layouts (hybrid). buffer_only and hybrid require a storage backend. Defaults to cache, or to buffer_only on a GPU sharing memory with the host when a storage backend is set.",
+            choices=["cache", "buffer_only", "hybrid"],
             resolvable=True,
             fallback="cache",
         ),
     ] = None
     hicache_ratio: A[
         Optional[float],
-        "The ratio of the size of host KV cache memory pool to the size of device pool. Defaults to 2.0 in cache mode, 1.2 in buffer_only mode, or 0.2 for backup-only host-pool decode retraction.",
+        Arg(
+            help="Host/device KV pool ratio. Defaults to 2.0 in cache mode and 1.2 for the staging pool in buffer_only/hybrid. In hybrid, the separate resident quota uses --hicache-cache-ratio.",
+            aliases=["--hicache-buffer-ratio"],
+        ),
+    ] = None
+    hicache_cache_ratio: A[
+        Optional[float],
+        "Resident host page-cache/device ratio in hybrid mode only (default 1.0). Added to the staging ratio when budgeting host memory.",
     ] = None
     hicache_size: A[
         int,

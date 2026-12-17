@@ -44,7 +44,6 @@
 --grpc-port
 --grpc-response-timeout-secs
 --hicache-host-memory-fraction
---hicache-host-memory-mode
 --hicache-storage-prefetch-retry-max-attempts
 --hicache-storage-prefetch-retry-poll-interval
 --http2-initial-connection-window-size

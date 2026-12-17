@@ -678,9 +678,9 @@ def handle_cache_compatibility(server_args: Any) -> None:
             raise NotImplementedError(
                 "LMCacheUnifiedRadixCache does not yet support streaming sessions"
             )
-        if cfg.hicache_host_memory_mode == "buffer_only":
+        if cfg.hicache_host_memory_mode in ("buffer_only", "hybrid"):
             raise ValueError(
-                "--hicache-host-memory-mode=buffer_only is a HiCache-only mode"
+                "buffer_only and hybrid host memory are HiCache-only modes"
             )
         if cfg.disaggregation_mode != "null":
             raise NotImplementedError(
@@ -834,10 +834,10 @@ def handle_unified_memory_pool(server_args: Any) -> None:
     assert not (
         cfg.pp_size > 1
         and cfg.enable_hierarchical_cache
-        and cfg.hicache_host_memory_mode == "buffer_only"
+        and cfg.hicache_host_memory_mode in ("buffer_only", "hybrid")
     ), (
         "--enable-unified-memory with --pp-size > 1 does not support "
-        "--hicache-host-memory-mode buffer_only: each pipeline stage drains its "
+        "--hicache-host-memory-mode buffer_only/hybrid: each pipeline stage drains its "
         "own backup completions, so the stages' eviction credit, and with it "
         "their capacity decisions, can differ."
     )

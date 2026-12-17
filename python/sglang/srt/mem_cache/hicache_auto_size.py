@@ -135,7 +135,9 @@ def auto_size_hicache(
         with host_memory_budget_scope(budget):
             yield
         return
-    requested = get_memory().hicache_ratio
+    requested_buffer = get_memory().hicache_ratio
+    requested_cache = get_memory().hicache_cache_ratio or 0.0
+    requested = requested_buffer + requested_cache
     device_bytes = _estimate_hicache_bytes(params, draft_plan)
     plain_budget, hugetlb_budget = host_memory_budget_plain_hugetlb(
         allocator, kvcache_device, auto_size=True
@@ -147,6 +149,17 @@ def auto_size_hicache(
         * fraction
     )
     ratio = min(requested, budget * (1 - _ALLOCATION_SLACK_FRACTION) / device_bytes)
+    if requested_cache:
+        # Conservatively cover the independent-slab fallback used by layouts
+        # without a hybrid transfer arena. Its resident bytes need plain RAM;
+        # native hybrid arenas can also register/map those bytes for transfers.
+        ratio = min(
+            ratio,
+            plain_budget
+            * fraction
+            * (1 - _ALLOCATION_SLACK_FRACTION)
+            / (device_bytes * requested_cache / requested),
+        )
     # One collective before any pool is built: PP stages own different pool
     # counts, so a per-pool collective could deadlock.
     if torch.distributed.is_initialized():
@@ -162,7 +175,11 @@ def auto_size_hicache(
             "No host memory is left for HiCache after the 10 GiB reserve; "
             "set --hicache-ratio or --hicache-size explicitly."
         )
-    get_context().override("hicache.auto_size", hicache_ratio=ratio)
+    fields = {"hicache_ratio": ratio}
+    if requested_cache:
+        fields["hicache_ratio"] = ratio * requested_buffer / requested
+        fields["hicache_cache_ratio"] = ratio * requested_cache / requested
+    get_context().override("hicache.auto_size", **fields)
     logger.info(
         "HiCache auto-sizing: ratio %.3f -> %.3f; %.1f GiB host memory per rank "
         "(fraction %.2f, %d ranks on this host), host pools %.1f GiB.",

@@ -432,7 +432,7 @@ def handle_other_validations(server_args: Any):
             )
             or (
                 cfg.hicache_storage_backend is not None
-                and cfg.hicache_host_memory_mode == "buffer_only"
+                and cfg.hicache_host_memory_mode in ("buffer_only", "hybrid")
                 and cfg.hicache_write_policy == "write_through"
             )
         ):
