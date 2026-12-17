@@ -17,6 +17,7 @@ from sglang.multimodal_gen.runtime.layers.attention.backends.attention_backend i
 from sglang.multimodal_gen.runtime.layers.usp import (
     _a2a_staging_buffer,
     _usp_all_to_all_single,
+    ulysses_group_agrees,
 )
 from sglang.multimodal_gen.runtime.managers.forward_context import (
     get_forward_context_or_none,
@@ -62,8 +63,9 @@ class Fp8ExchangeFormat(UlyssesQKVFormat):
     @staticmethod
     def supports(q, k, v, world: int) -> bool:
         """Whether these [B, S_local, H, D] shards can take this exchange."""
-        return (
-            q.is_cuda
+        if not (
+            world > 1
+            and q.is_cuda
             and torch.version.hip is None
             and q.dtype in (torch.bfloat16, torch.float16)
             and q.shape == k.shape == v.shape
@@ -73,8 +75,23 @@ class Fp8ExchangeFormat(UlyssesQKVFormat):
             and q.shape[2] % world == 0
             and q.shape[3] % 4 == 0
             and q.shape[3] <= 256
+            and not torch.compiler.is_compiling()
             and not torch.cuda.is_current_stream_capturing()
-        )
+        ):
+            return False
+        # Triton tl.float8e4nv casts require SM89+; shard checks above agree
+        # across ranks, while device capability may not, so vote once.
+        if not ulysses_group_agrees(
+            "ulysses_fp8_exchange",
+            torch.cuda.get_device_capability(q.device) >= (8, 9),
+            q.device,
+        ):
+            logger.warning_once(
+                "ulysses_comm_quantization='fp8' requires SM89+ CUDA GPUs on every "
+                "Ulysses rank; keeping 16-bit exchanges."
+            )
+            return False
+        return True
 
     def encode(self, q, k, v, out):
         self._dtype = q.dtype
