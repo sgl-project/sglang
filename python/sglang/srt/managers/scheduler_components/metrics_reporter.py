@@ -1454,6 +1454,9 @@ class SchedulerMetricsReporter:
             self.stats.num_prefill_inflight_queue_reqs = QueueCount.from_reqs(
                 lists[ListKind.PD_SENDING], priority_enabled
             )
+            self.stats.num_prefill_bootstrap_reserved_reqs = (
+                self.scheduler.disagg_prefill_bootstrap_queue.num_reserved_reqs
+            )
 
     def _update_decode_queue_stats(self, priority_enabled: bool) -> None:
         transfer_queue = self.scheduler.disagg_decode_transfer_queue.queue

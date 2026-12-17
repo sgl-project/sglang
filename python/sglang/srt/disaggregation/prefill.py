@@ -392,6 +392,8 @@ class PrefillBootstrapQueue:
         self.gpu_id = gpu_id
         self.bootstrap_port = bootstrap_port
         self.queue = IndexedReqList(ListKind.PD_BOOTSTRAP, abort=self._abort)
+        # Requests decode reserved KV for that wait on a metadata buffer.
+        self.num_reserved_reqs = 0
         self.scheduler = scheduler
         self.request_retirer = request_retirer
         self.scheduler_stage_metrics = scheduler_stage_metrics
@@ -784,8 +786,10 @@ class PrefillBootstrapQueue:
         if polls is None:
             self.admit_room_waiters()
         bootstrapped_reqs = []
+        num_reserved = 0
 
         if len(self.queue) == 0:
+            self.num_reserved_reqs = 0
             return []
 
         # The polls are reduced across ranks in this order.
@@ -826,9 +830,11 @@ class PrefillBootstrapQueue:
             elif poll == KVPoll.WaitingForInput:
                 if should_force_retry(req):  # skip checking for testing
                     if not self.ensure_metadata_buffer(req):
+                        num_reserved += 1
                         continue  # no more metadata buffer
                     req.prefill_attempt_count += 1
                 elif not self.finalize_bootstrap(req):
+                    num_reserved += 1
                     continue
                 bootstrapped_reqs.append(req)
                 req.time_stats.set_wait_queue_entry_time()
@@ -843,6 +849,7 @@ class PrefillBootstrapQueue:
                 self.scheduler.handle_bootstrap_failure(req)
 
         move(bootstrapped_reqs, dst)
+        self.num_reserved_reqs = num_reserved
 
         return bootstrapped_reqs
 
