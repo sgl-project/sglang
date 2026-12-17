@@ -47,15 +47,11 @@ def _ordered_moves(comm_ranks, world_size, by_pair):
     return moves, remaining
 
 
-def _plan_exchange(old, new, comm_ranks, rank, world_size, capacity):
-    """Derive the same rounds on every rank, retaining only local row indices."""
+def _exchange_rounds(comm_ranks, rank, world_size, capacity):
+    """Schedule globally so peers agree on splits without exchanging counts."""
     by_pair = capacity >= world_size
     pending, remaining = _ordered_moves(comm_ranks, world_size, by_pair)
     free = [capacity] * world_size
-    resident = {expert: slot for slot, expert in enumerate(old)}
-    staged = {}
-    indices = []
-    rounds = []
     while pending:
         # Protect half the pending sends from a burst of incoming rows.
         # Leave at least one receive free for progress. With less than one
@@ -82,12 +78,24 @@ def _plan_exchange(old, new, comm_ranks, rank, world_size, capacity):
             if sent[src] > 1 and sent[src] > reserved[src]:
                 reserved[src] = sent[src]
             if src == rank:
-                sends[dst].append(resident[expert])
+                sends[dst].append(expert)
             if dst == rank:
                 receives[src].append(expert)
+        if len(deferred) == len(pending):
+            raise ValueError("Insufficient EPLB staging capacity for incoming experts")
+        yield sends, receives
         pending = deferred
+
+
+def _plan_exchange(old, new, comm_ranks, rank, world_size, capacity):
+    """Map this rank's expert IDs to live slots and a compact staging prefix."""
+    resident = {expert: slot for slot, expert in enumerate(old)}
+    staged = {}
+    indices = []
+    rounds = []
+    for sends, receives in _exchange_rounds(comm_ranks, rank, world_size, capacity):
         send_start, recv_start = len(indices), len(staged)
-        indices.extend(chain.from_iterable(sends))
+        indices.extend(resident[expert] for expert in chain.from_iterable(sends))
         for expert in chain.from_iterable(receives):
             staged[expert] = len(staged)
         rounds.append(
@@ -109,6 +117,8 @@ def _plan_exchange(old, new, comm_ranks, rank, world_size, capacity):
             staged[after] = len(staged)
             indices.append(resident[after])
         rows.append((staged[after], slot))
+    if len(staged) > capacity:
+        raise ValueError("Insufficient EPLB staging capacity for local experts")
     # A compact prefix with unique sources enables one scatter per field.
     return rounds, indices, local_start, sorted(rows)
 
@@ -138,25 +148,27 @@ def stage_all_to_all(weights, buffers, old, new, comm_ranks, rank, world_size, g
     picks = torch.tensor(indices, dtype=torch.int32, device="cpu", pin_memory=True).to(
         weights[0].device, non_blocking=True
     )
-    for step in rounds:
-        start, end = step.send_rows.start, step.send_rows.stop
-        count = end - start
-        tail = step.recv_rows.stop
+    for send_splits, recv_splits, send_rows, recv_rows in rounds:
+        count = send_rows.stop - send_rows.start
+        # Every field shares the same row selection. A single row can be
+        # sent directly from live weights, even when the staging tail is full.
+        if count == 1:
+            slot = indices[send_rows.start]
+            source = slice(slot, slot + 1)
+        else:
+            source = slice(recv_rows.stop, recv_rows.stop + count)
+        selection = picks[send_rows] if count > 1 else None
         for weight, buffer in zip(weights, buffers, strict=True):
-            if count == 1:
-                slot = indices[start]
-                send = weight[slot : slot + 1]
-            else:
-                send = buffer[tail : tail + count]
-                if count:
-                    torch.index_select(weight, 0, picks[step.send_rows], out=send)
+            send = weight[source] if count == 1 else buffer[source]
+            if selection is not None:
+                torch.index_select(weight, 0, selection, out=send)
             # Idle ranks participate with zero splits. The default synchronous
             # call orders tail reuse on this stream after HCCL reads it.
             dist.all_to_all_single(
-                buffer[step.recv_rows],
+                buffer[recv_rows],
                 send,
-                step.recv_splits,
-                step.send_splits,
+                recv_splits,
+                send_splits,
                 group=group,
             )
     if len(indices) > local_start:

@@ -498,6 +498,17 @@ class TestBoundedEplbStaging(unittest.TestCase):
 
 
 class TestAsyncEplbTransport(unittest.TestCase):
+    def test_exchange_rejects_insufficient_staging_capacity(self):
+        from sglang.srt.hardware_backend.npu.eplb.exchange import _plan_exchange
+
+        old = list(range(24))
+        new = old[3:] + old[:3]
+        peers = transport._make_comm_rank_lookup(old, new, 3)
+        with self.assertRaisesRegex(ValueError, "incoming experts"):
+            _plan_exchange(old[:3], new[:3], peers, 0, 8, 2)
+        with self.assertRaisesRegex(ValueError, "local experts"):
+            _plan_exchange(old[:3], [1, 2, 0], {}, 0, 8, 2)
+
     def test_exchange_interleaves_large_and_small_peer_queues(self):
         from sglang.srt.hardware_backend.npu.eplb.exchange import _ordered_moves
 
