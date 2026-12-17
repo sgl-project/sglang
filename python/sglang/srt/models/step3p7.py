@@ -23,6 +23,22 @@ from sglang.srt.models.step3p5 import Step3p5ForCausalLM
 from sglang.srt.multimodal.modality import Modality
 
 
+def is_step3p7_vision_weight(name: str) -> bool:
+    return "vision_model" in name or "vit_large_projector" in name
+
+
+def step3p7_vision_weight_name(name: str) -> str:
+    if name.startswith("model."):
+        name = name[len("model.") :]
+    name = name.replace(r".attn.in_proj_weight", r".attn.qkv_proj.weight")
+    name = name.replace(r".attn.in_proj_bias", r".attn.qkv_proj.bias")
+    name = name.replace(r".attn.out_proj.bias", r".attn.proj.bias")
+    name = name.replace(r".attn.out_proj.weight", r".attn.proj.weight")
+    name = name.replace(".mlp.c_fc", ".mlp.fc1")
+    name = name.replace(".mlp.c_proj", ".mlp.fc2")
+    return name
+
+
 class Step3p7ForConditionalGeneration(nn.Module):
     # NVFP4 checkpoints (e.g. huangyu-nv/step3p7-nvfp4-moe-only-kvfp8) use
     # "model.language_model." prefix, while sglang parameters are named
@@ -131,17 +147,8 @@ class Step3p7ForConditionalGeneration(nn.Module):
             # while FP8 checkpoints use "model." and "vision_model." directly.
             name = name.replace("language_model.", "", 1)
 
-            if "vision_model" in name or "vit_large_projector" in name:
-                # Strip leading "model." for vision weights (NVFP4 format)
-                if name.startswith("model."):
-                    name = name[len("model.") :]
-                name = name.replace(r".attn.in_proj_weight", r".attn.qkv_proj.weight")
-                name = name.replace(r".attn.in_proj_bias", r".attn.qkv_proj.bias")
-                name = name.replace(r".attn.out_proj.bias", r".attn.proj.bias")
-                name = name.replace(r".attn.out_proj.weight", r".attn.proj.weight")
-                name = name.replace(".mlp.c_fc", ".mlp.fc1")
-                name = name.replace(".mlp.c_proj", ".mlp.fc2")
-                vision_weights.append((name, loaded_weight))
+            if is_step3p7_vision_weight(name):
+                vision_weights.append((step3p7_vision_weight_name(name), loaded_weight))
             else:
                 language_weights.append((name, loaded_weight))
 

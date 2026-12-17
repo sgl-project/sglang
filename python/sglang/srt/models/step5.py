@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import copy
+from array import array
 from collections.abc import Iterable
 from functools import partial
 from typing import Any
@@ -11,6 +12,7 @@ from typing import Any
 import torch
 import torch.nn.functional as F
 from torch import nn
+from transformers.activations import ACT2FN
 
 from sglang.kernels.ops.attention.fused_qk_rmsnorm_rope_gate import (
     fused_qk_gemma_rmsnorm_rope_gate,
@@ -56,6 +58,8 @@ from sglang.srt.layers.vocab_parallel_embedding import (
     ParallelLMHead,
     VocabParallelEmbedding,
 )
+from sglang.srt.managers.mm_utils import general_mm_embed_routine, pad_mm_tokens
+from sglang.srt.managers.req_types import MultimodalDataItem, MultimodalInputs
 from sglang.srt.model_executor.forward_batch_info import ForwardBatch
 from sglang.srt.model_executor.forward_context import get_attn_backend
 from sglang.srt.model_executor.runner_backend_utils.breakable_cuda_graph import (
@@ -64,6 +68,13 @@ from sglang.srt.model_executor.runner_backend_utils.breakable_cuda_graph import 
 )
 from sglang.srt.model_executor.runner_utils.forward_batch import get_forward_batch
 from sglang.srt.model_loader.weight_utils import default_weight_loader
+from sglang.srt.models.step3_vl import embed_step3_image_items
+from sglang.srt.models.step3_vl_10b import PerceptionEncoder
+from sglang.srt.models.step3p7 import (
+    is_step3p7_vision_weight,
+    step3p7_vision_weight_name,
+)
+from sglang.srt.multimodal.modality import Modality
 from sglang.srt.runtime_context import get_parallel, get_spec
 
 
@@ -924,12 +935,12 @@ class Step5ForCausalLM(nn.Module):
         self._checkpoint_loaded = True
 
 
-class Step5ForConditionalGeneration(Step5ForCausalLM):
+class Step5ForConditionalGeneration(nn.Module):
     @classmethod
     def get_model_config_for_expert_location(
         cls, config: Step5VLConfig
     ) -> ModelConfigForExpertLocation:
-        return super().get_model_config_for_expert_location(config.text_config)
+        return Step5ForCausalLM.get_model_config_for_expert_location(config.text_config)
 
     def __init__(
         self,
@@ -937,9 +948,99 @@ class Step5ForConditionalGeneration(Step5ForCausalLM):
         quant_config: QuantizationConfig | None = None,
         prefix: str = "",
     ) -> None:
+        super().__init__()
+        self.config = config
+        self.quant_config = quant_config
+        self.language_model = Step5ForCausalLM(
+            config.text_config, quant_config=quant_config, prefix=prefix
+        )
+        self.vision_model = None
+        self.vit_large_projector = None
         if not config.language_model_only:
-            raise ValueError("Step5 does not support image inputs yet")
-        super().__init__(config.text_config, quant_config=quant_config, prefix=prefix)
+            self.vision_model = PerceptionEncoder(
+                config.vision_config,
+                ACT2FN[config.vision_config.hidden_act],
+                quant_config=None,
+                prefix=add_prefix("vision_model", prefix),
+            )
+            self.vit_large_projector = ColumnParallelLinear(
+                config.vision_config.width * 4,
+                config.text_config.hidden_size,
+                bias=config.projector_bias,
+                gather_output=True,
+                quant_config=None,
+                prefix=add_prefix("vit_large_projector", prefix),
+            )
+
+    @property
+    def start_layer(self) -> int:
+        return self.language_model.start_layer
+
+    @property
+    def end_layer(self) -> int:
+        return self.language_model.end_layer
+
+    def get_input_embeddings(self) -> VocabParallelEmbedding:
+        return self.language_model.get_input_embeddings()
+
+    def get_embed_and_head(self) -> tuple[torch.Tensor, torch.Tensor]:
+        return self.language_model.get_embed_and_head()
+
+    def get_image_feature(self, items: list[MultimodalDataItem]) -> torch.Tensor:
+        def encode(pixels: torch.Tensor) -> torch.Tensor:
+            features, _ = self.vit_large_projector(self.vision_model(pixels))
+            return features
+
+        return embed_step3_image_items(
+            items,
+            dtype=self.vision_model.dtype,
+            device=self.vit_large_projector.weight.device,
+            encode=encode,
+        )
+
+    def pad_input_ids(self, input_ids: array, mm_inputs: MultimodalInputs) -> array:
+        return pad_mm_tokens(input_ids, mm_inputs)
+
+    def forward(
+        self,
+        input_ids: torch.Tensor,
+        positions: torch.Tensor,
+        forward_batch: ForwardBatch,
+        input_embeds: torch.Tensor | None = None,
+    ):
+        if self.vision_model is None:
+            return self.language_model(
+                input_ids, positions, forward_batch, input_embeds
+            )
+        return general_mm_embed_routine(
+            input_ids=input_ids,
+            forward_batch=forward_batch,
+            language_model=self.language_model,
+            data_embedding_funcs={Modality.IMAGE: self.get_image_feature},
+            positions=positions,
+        )
+
+    def load_weights(self, weights: Iterable[tuple[str, torch.Tensor]]) -> set[str]:
+        language_weights = []
+        vision_params = dict(self.named_parameters())
+        loaded = set()
+        for name, weight in weights:
+            if not is_step3p7_vision_weight(name):
+                language_weights.append((name, weight))
+                continue
+            if self.vision_model is None:
+                continue
+            target = step3p7_vision_weight_name(name)
+            if target not in vision_params:
+                raise ValueError(f"Unknown Step5 vision weight: {name}")
+            param = vision_params[target]
+            getattr(param, "weight_loader", default_weight_loader)(param, weight)
+            loaded.add(target)
+        loaded_language = self.language_model.load_weights(language_weights)
+        return loaded | {f"language_model.{name}" for name in loaded_language}
+
+    def post_load_weights(self) -> None:
+        self.language_model.post_load_weights()
 
 
 EntryClass = [Step5ForCausalLM, Step5ForConditionalGeneration]

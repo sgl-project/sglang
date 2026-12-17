@@ -58,11 +58,6 @@ def _step5_overrides(server_args: Any, hf_config: Any) -> dict:
 
     cfg = resolving_view(server_args)
     _validate_features(cfg, page_size=STEP5_PAGE_SIZE)
-    if (
-        "Step5ForConditionalGeneration" in hf_config.architectures
-        and not cfg.language_model_only
-    ):
-        raise ValueError("Step5 serves text only for now; pass --language-model-only")
     overrides = {
         "attention_backend": "triton",
         "page_size": STEP5_PAGE_SIZE,
