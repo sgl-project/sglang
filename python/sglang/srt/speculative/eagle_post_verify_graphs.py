@@ -237,6 +237,7 @@ class EaglePostVerifyGraphs:
             # GLUE1 keys read inside the graph body: a q38_ab arm captures its own post-verify graphs
             os.environ.get("SGLANG_Q38_RACE_ARGMAX", "0"),
             os.environ.get("SGLANG_Q38_TOP20_V2", "0"),
+            os.environ.get("SGLANG_TAIL1_TOP20", "0"),
         )
 
     def _make_slot(

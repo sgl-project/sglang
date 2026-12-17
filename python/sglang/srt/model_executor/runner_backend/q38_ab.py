@@ -213,6 +213,7 @@ KEYS = {
     # GLUE1 (q38fn-rubin-glue1): read per call through os.environ (the post-verify graph key carries both)
     "SGLANG_Q38_RACE_ARGMAX": [],
     "SGLANG_Q38_TOP20_V2": [],
+    "SGLANG_TAIL1_TOP20": [],
     # GLUE1: L44 spec glue (boot at 1: spec_glue imports only when on); every module copies the flag at import
     "SGLANG_Q38_SPEC_GLUE": [(m, "_SPEC_GLUE", _b()) for m in (
         "sglang.srt.model_executor.cuda_graph_buffer_registry", "sglang.srt.model_executor.forward_batch_info",

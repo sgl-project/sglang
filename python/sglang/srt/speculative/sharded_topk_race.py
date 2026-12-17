@@ -226,7 +226,109 @@ def new_state(device, max_rows=0, max_chunks=64):
         "ticket": torch.zeros(max(1024, max_rows), dtype=torch.int32, device=device),
         "seed": torch.zeros(1, dtype=torch.int64, device=device),
         "fticket": torch.zeros(1, dtype=torch.int32, device=device),
+        # TAIL1 top20: bucket-max keys, selected bucket ids, candidate keys (per row)
+        "t1_bk": torch.empty(max(max_rows, 1) * _T1_NBP, dtype=torch.int64, device=device),
+        "t1_bid": torch.empty(max(max_rows, 1) * _T1_NBP, dtype=torch.int32, device=device),
+        "t1_ck": torch.empty(max(max_rows, 1) * _T1_CAP, dtype=torch.int64, device=device),
     }
+
+
+# TAIL1 SGLANG_TAIL1_TOP20 (read per call; q38_ab key): shard_top20's output bits in two short passes.
+# Pass 1 ([rows, S / SPAN] CTAs): the max key of every BK-column bucket. Pass 2 (one CTA a row): T = the K-th largest
+# max key over groups of G buckets (K groups hold a key >= T, so the row's K-th largest key is >= T and every top-K
+# key sits in a bucket whose max is >= T); re-read only those buckets, keep keys >= T, sort <= CAP of them.
+_T1_SPAN = 2048
+_T1_BK = 64
+_T1_G = 8
+_T1_NBP = 1024  # bucket slots a row (S <= _T1_NBP * _T1_BK = 65536)
+_T1_BCAP = 32
+_T1_CAP = 64
+_T1_W1, _T1_W2 = (int(v) for v in os.environ.get("SGLANG_TAIL1_TOP20_WARPS", "8,4").split(","))
+
+
+@triton.jit
+def _t1_bucket_kernel(x_ptr, stride, S, start, bk_ptr, NBP: tl.constexpr, SPAN: tl.constexpr, BK: tl.constexpr,
+                      FLOOR: tl.constexpr):
+    row = tl.program_id(0).to(tl.int64)
+    c = tl.program_id(1)
+    cols = c * SPAN + tl.arange(0, SPAN)
+    valid = cols < S
+    x = tl.load(x_ptr + row * stride + cols, mask=valid, other=float("-inf")).to(tl.float32)
+    # NaN never wins, as in shard_top20's candidate pass
+    k = tl.where(valid & (x == x), _key(x, start + cols), FLOOR)
+    bm = tl.max(tl.reshape(k, [SPAN // BK, BK]), axis=1)
+    tl.store(bk_ptr + row * NBP + c * (SPAN // BK) + tl.arange(0, SPAN // BK), bm)
+
+
+@triton.jit
+def _t1_select_kernel(x_ptr, stride, S, start, bk_ptr, nbr, bid_ptr, ck_ptr, out_ptr,
+                      NBP: tl.constexpr, G: tl.constexpr, BK: tl.constexpr, K: tl.constexpr, KP: tl.constexpr,
+                      BCAP: tl.constexpr, CAP: tl.constexpr, FLOOR: tl.constexpr):
+    row = tl.program_id(0).to(tl.int64)
+    NG: tl.constexpr = NBP // G
+    b = tl.arange(0, NG)[:, None] * G + tl.arange(0, G)[None, :]
+    bv = b < nbr
+    bk = tl.load(bk_ptr + row * NBP + b, mask=bv, other=FLOOR)
+    gm = tl.max(bk, axis=1)
+    gs = tl.sort(gm, descending=True)
+    T = tl.max(tl.where(tl.arange(0, NG) == K - 1, gs, FLOOR), axis=0)
+    sel = tl.reshape(bv & (bk >= T), [NBP])
+    nb = tl.sum(sel.to(tl.int32), axis=0)
+    pos = tl.cumsum(sel.to(tl.int32), axis=0) - 1
+    tl.store(bid_ptr + row * NBP + pos, tl.reshape(b, [NBP]), mask=sel)
+    tl.debug_barrier()
+    top = tl.full([KP], FLOOR, tl.int64)
+    lanes = tl.arange(0, BK)
+    ci = tl.arange(0, CAP)
+    rp = x_ptr + row * stride
+    for b0 in range(0, nb, BCAP):
+        si = b0 + tl.arange(0, BCAP)
+        sm = si < nb
+        bid = tl.load(bid_ptr + row * NBP + si, mask=sm, other=0)
+        cols = bid[:, None] * BK + lanes[None, :]
+        m2 = sm[:, None] & (cols < S)
+        x = tl.load(rp + cols, mask=m2, other=float("-inf")).to(tl.float32)
+        k = _key(x, start + cols)
+        cm = tl.reshape(m2 & (x == x) & (k >= T), [BCAP * BK])
+        kf = tl.reshape(k, [BCAP * BK])
+        cnt = tl.sum(cm.to(tl.int32), axis=0)
+        if cnt <= CAP:
+            p2 = tl.cumsum(cm.to(tl.int32), axis=0) - 1
+            tl.store(ck_ptr + row * CAP + p2, kf, mask=cm)
+            tl.debug_barrier()
+            ck = tl.load(ck_ptr + row * CAP + ci, mask=ci < cnt, other=FLOOR)
+            tl.debug_barrier()
+            new = _first(tl.sort(ck, descending=True), CAP, KP)
+        else:
+            # rare (many keys >= T): exact top KP of this round's candidates
+            new = _first(tl.sort(tl.where(cm, kf, FLOOR), descending=True), BCAP * BK, KP)
+        if b0 == 0:
+            top = new
+        else:
+            top = _first(tl.sort(tl.reshape(tl.join(top, new), [2 * KP]), descending=True), 2 * KP, KP)
+    kk = tl.arange(0, KP)
+    tl.store(out_ptr + row * KP + kk, tl.where(kk < K, top, FLOOR))
+
+
+def tail1_top20(x, start, state):
+    """shard_top20(x, start, state) bits (keys [rows, KP], top 20 sorted then floor) in two short passes; None when
+    the shard is wider than the state's bucket slots."""
+    rows, S = x.shape
+    chunks = triton.cdiv(S, _T1_SPAN)
+    nbr = chunks * (_T1_SPAN // _T1_BK)
+    if nbr > _T1_NBP or state["t1_bk"].numel() < rows * _T1_NBP or x.stride(-1) != 1:
+        return None
+    out = torch.empty((rows, KP), dtype=torch.int64, device=x.device)
+    _t1_bucket_kernel[(rows, chunks)](
+        x, x.stride(0), S, start, state["t1_bk"], NBP=_T1_NBP, SPAN=_T1_SPAN, BK=_T1_BK, FLOOR=FLOOR,
+        num_warps=_T1_W1,
+    )
+    _t1_select_kernel[(rows,)](
+        x, x.stride(0), S, start, state["t1_bk"], nbr, state["t1_bid"], state["t1_ck"], out,
+        NBP=_T1_NBP, G=_T1_G, BK=_T1_BK, K=20, KP=KP, BCAP=_T1_BCAP, CAP=_T1_CAP, FLOOR=FLOOR,
+        num_warps=_T1_W2,
+    )
+    return out
 
 
 @triton.jit
@@ -429,7 +531,11 @@ def race_target_tokens(logits, shard, sampling_info, width, tp_group, amax=None)
             _gather = False
     if _gather is False:
         return None
-    top20 = shard_top20_v2 if os.environ.get("SGLANG_Q38_TOP20_V2", "0") == "1" else shard_top20
-    keys = top20(logits[:, : shard.valid], shard.start, _state)
+    keys = None
+    if os.environ.get("SGLANG_TAIL1_TOP20", "0") == "1":
+        keys = tail1_top20(logits[:, : shard.valid], shard.start, _state)
+    if keys is None:
+        top20 = shard_top20_v2 if os.environ.get("SGLANG_Q38_TOP20_V2", "0") == "1" else shard_top20
+        keys = top20(logits[:, : shard.valid], shard.start, _state)
     return final(rows, sampling_info.temperatures.view(-1), sampling_info.top_ks, sampling_info.top_ps,
                  _state, keys=_gather(keys), G=tp_group.world_size, W=width, amax=amax)
