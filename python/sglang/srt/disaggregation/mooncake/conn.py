@@ -300,6 +300,9 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
         self._peer_sessions: Dict[Tuple[str, int], str] = {}
         self.register_buffer_to_engine()
         self.enable_staging = envs.SGLANG_DISAGG_STAGING_BUFFER.get()
+        self.enable_room_queue_sharding = (
+            envs.SGLANG_MOONCAKE_ENABLE_ROOM_QUEUE_SHARDING.get()
+        )
         self.draft_kv_tensors = None
         self._draft_head_packer = None
         self._draft_head_packer_lock = threading.Lock()
@@ -4068,7 +4071,7 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
         self.note_send_enqueued(bootstrap_room)
 
     def _queue_transfer_chunk(self, kv_chunk: TransferKVChunk) -> None:
-        if envs.SGLANG_MOONCAKE_ENABLE_ROOM_QUEUE_SHARDING.get():
+        if self.enable_room_queue_sharding:
             # DP attention routes a room to rank bootstrap_room % dp_size,
             # so rooms on one rank share a residue; mix all bits first.
             shard_idx = _mix_room_id(kv_chunk.room) % len(self.transfer_queues)
@@ -4076,7 +4079,7 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
             # NOTE(shangming): sharding according to the dst_infos to make sure
             # requests with the same dst_sessions will be added into the same
             # queue, which enables early abort with failed sessions.
-            dst_infos = self.transfer_infos[kv_chunk.room].keys()
+            dst_infos = self.transfer_infos.get(kv_chunk.room, {})
             session_port_sum = sum(
                 int(session.rsplit(":", 1)[1]) for session in dst_infos
             )
