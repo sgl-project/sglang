@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 """Unit tests for warmup-calibrated auto residency adjustment."""
 
+import itertools
 from types import SimpleNamespace
 
 import pytest
@@ -8,25 +9,35 @@ import torch
 import torch.nn as nn
 
 from sglang.multimodal_gen.configs.pipeline_configs.longlive2 import LongLive2T2VConfig
+from sglang.multimodal_gen.configs.quantization.nunchaku import NunchakuSVDQuantArgs
 from sglang.multimodal_gen.configs.sample.sampling_params import SamplingParams
 from sglang.multimodal_gen.configs.task_type import ModelTaskType
 from sglang.multimodal_gen.runtime.managers.memory_managers.auto_residency import (
     ACTIVATION_EXTRAPOLATION_MARGIN,
     GIB_BYTES,
+    MAX_LAYERWISE_POLICY_TARGETS,
+    MAX_LAYERWISE_RESIDENT_TARGETS,
     MIN_VRAM_RESERVE_BYTES,
     PAGEABLE_H2D_COST_MULTIPLIER,
+    AutoResidencyPlan,
     DefaultWorkload,
     RankResidencyReport,
     ResidencyTarget,
     WarmupMemoryRecord,
     _layerwise_pin_targets,
+    _layerwise_policy_targets,
     _layerwise_resident_targets,
     collect_residency_targets,
     component_resident_size_bytes,
     component_runtime_weight_bytes,
     current_placement_reserve_shortfall_bytes,
+    estimate_allocator_headroom_bytes,
+    estimate_candidate_latency_savings_ns,
     estimate_default_workload_peak_bytes,
+    estimate_default_workload_timing,
+    estimate_layerwise_layer_uses,
     estimate_workload_phase_peaks,
+    measured_failed_workload_phase_peaks,
     plan_auto_residency,
     rank_candidates_by_h2d_savings,
     resolve_measured_default_workload,
@@ -39,7 +50,13 @@ from sglang.multimodal_gen.runtime.managers.memory_managers.component_residency 
 from sglang.multimodal_gen.runtime.managers.memory_managers.layerwise_offload import (
     LayerwiseOffloadableModuleMixin,
 )
+from sglang.multimodal_gen.runtime.managers.memory_managers.layerwise_offload_components import (
+    RESIDENCY_LIFETIME_STAGE,
+    RESIDENCY_POLICY_LEADING,
+    RESIDENCY_POLICY_STRIDED,
+)
 from sglang.multimodal_gen.runtime.platforms import current_platform
+from sglang.multimodal_gen.runtime.server_args import ServerArgs
 from sglang.multimodal_gen.runtime.warmup_request_builder import (
     SERVER_WARMUP_MAX_VIDEO_FRAMES,
     SERVER_WARMUP_VIDEO_STEPS,
@@ -94,6 +111,302 @@ def _record(
         layerwise_layer_uses=layerwise_layer_uses or {},
         layerwise_layer_uses_by_stage=layerwise_layer_uses_by_stage or {},
     )
+
+
+class TestEstimateDefaultWorkloadTiming:
+    @staticmethod
+    def _timing(record, steps):
+        return estimate_default_workload_timing(
+            records=[record],
+            target_units=record.workload_units(),
+            target_num_inference_steps=steps,
+        )
+
+    @staticmethod
+    def _savings(candidates, *, request_ns, stage_ns, component_stages, **kwargs):
+        savings = estimate_candidate_latency_savings_ns(
+            candidates=candidates,
+            request_duration_ns=request_ns,
+            stage_duration_ns=stage_ns,
+            component_stages=component_stages,
+            **kwargs,
+        )
+        return [savings[candidate.option_key()] for candidate in candidates]
+
+    def test_scales_only_denoising_with_target_steps(self):
+        record = _record(
+            num_inference_steps=2,
+            total_duration_ms=1_200,
+            stage_duration_ms={"TextEncodingStage": 100, "DenoisingStage": 1_000},
+            phase_active_components={
+                "0:TextEncodingStage:use:text_encoder": ("text_encoder",),
+                "1:DenoisingStage:use:transformer": ("transformer",),
+            },
+        )
+
+        request_ns, stage_ns, component_stages = self._timing(record, 40)
+
+        assert stage_ns == {
+            "TextEncodingStage": 100_000_000,
+            "DenoisingStage": 20_000_000_000,
+        }
+        assert request_ns == 20_200_000_000
+        assert component_stages == {
+            "text_encoder": ("TextEncodingStage",),
+            "transformer": ("DenoisingStage",),
+        }
+
+    def test_uses_steady_step_instead_of_scaling_first_step_setup(self):
+        record = _record(
+            num_inference_steps=2,
+            total_duration_ms=720,
+            stage_duration_ms={"TextEncodingStage": 100, "DenoisingStage": 620},
+            step_duration_ms=(500, 100),
+            phase_active_components={
+                "0:TextEncodingStage:use:text_encoder": ("text_encoder",),
+                "1:DenoisingStage:use:transformer": ("transformer",),
+            },
+        )
+
+        request_ns, stage_ns, _ = self._timing(record, 10)
+
+        assert stage_ns["DenoisingStage"] == 1_020_000_000
+        assert request_ns == 1_120_000_000
+
+    def test_scales_standard_and_nonstandard_denoising_stages_together(self):
+        record = _record(
+            num_inference_steps=2,
+            total_duration_ms=1_200,
+            stage_duration_ms={
+                "TextEncodingStage": 100,
+                "DenoisingStage": 500,
+                "CustomDenoisingStage": 600,
+            },
+            phase_active_components={
+                "0:TextEncodingStage:use:text_encoder": ("text_encoder",),
+                "1:DenoisingStage:use:transformer": ("transformer",),
+                "2:CustomDenoisingStage:use:custom_refiner": ("custom_refiner",),
+            },
+        )
+
+        request_ns, stage_ns, _ = self._timing(record, 10)
+
+        assert stage_ns == {
+            "TextEncodingStage": 100_000_000,
+            "DenoisingStage": 2_500_000_000,
+            "CustomDenoisingStage": 3_000_000_000,
+        }
+        assert request_ns == 5_600_000_000
+
+    def test_uses_each_stage_iteration_target(self):
+        record = _record(
+            num_inference_steps=4,
+            total_duration_ms=1_100,
+            stage_duration_ms={"ShapeDenoisingStage": 500, "PaintStage": 600},
+            step_duration_ms_by_stage={"ShapeDenoisingStage": (200, 100, 100, 100)},
+            stage_iterations={"ShapeDenoisingStage": (4, 50), "PaintStage": (4, 30)},
+            phase_active_components={
+                "0:ShapeDenoisingStage:use:hy3dshape_model": ("hy3dshape_model",),
+                "1:PaintStage:use:paint_transformer": ("paint_transformer",),
+            },
+        )
+
+        request_ns, stage_ns, _ = self._timing(record, 50)
+
+        assert stage_ns == {
+            "ShapeDenoisingStage": 5_000_000_000,
+            "PaintStage": 4_500_000_000,
+        }
+        assert request_ns == 9_500_000_000
+
+    def test_prefetch_phase_does_not_claim_stage_latency(self):
+        record = _record(
+            num_inference_steps=2,
+            total_duration_ms=1_000,
+            stage_duration_ms={"encode": 100, "denoise": 900},
+            phase_active_components={
+                "0:encode:prefetch:transformer": ("transformer",),
+                "1:denoise:use:transformer": ("transformer",),
+            },
+        )
+
+        _, _, component_stages = self._timing(record, 2)
+
+        assert component_stages == {"transformer": ("denoise",)}
+
+    @pytest.mark.parametrize(
+        "name, repeated_components",
+        [("transformer", ()), ("custom_refiner", {"custom_refiner"})],
+        ids=["dit", "explicitly-repeated"],
+    )
+    def test_repeated_transfers_are_capped_by_request_not_stage_time(
+        self, name, repeated_components
+    ):
+        partial = _target(name, resident_gib=10, h2d_gib=5, layers=(5,))
+        resident = _target(name, resident_gib=20, h2d_gib=10, layers=(10,))
+
+        partial_ns, resident_ns = self._savings(
+            [partial, resident],
+            request_ns=10_000_000_000,
+            stage_ns={"denoise": 100_000_000},
+            component_stages={name: ("denoise",)},
+            repeated_components=repeated_components,
+        )
+
+        assert partial_ns > 100_000_000
+        assert resident_ns > partial_ns
+
+    def test_dit_request_cap_does_not_compress_marginal_transfer_savings(self):
+        partial_ns, resident_ns = self._savings(
+            [
+                _target(resident_gib=95, h2d_gib=95, layers=(95,)),
+                _target(resident_gib=100, h2d_gib=100, layers=(100,)),
+            ],
+            request_ns=1_000_000_000,
+            stage_ns={"denoise": 100_000_000},
+            component_stages={"transformer": ("denoise",)},
+        )
+
+        assert resident_ns == 1_000_000_000
+        assert resident_ns - partial_ns > 200_000_000
+
+    def test_measured_placement_keeps_the_full_cost_of_a_slower_dit_target(self):
+        coarse_ns, layerwise_ns, resident_ns = self._savings(
+            [
+                _target(
+                    mode=COMPONENT_OFFLOAD,
+                    target=COMPONENT_OFFLOAD,
+                    h2d_gib=140,
+                    current_placement=True,
+                ),
+                _target(
+                    mode=COMPONENT_OFFLOAD,
+                    target=LAYERWISE_OFFLOAD,
+                    resident_gib=10,
+                    h2d_gib=20,
+                    layers=(10,),
+                ),
+                _target(
+                    mode=COMPONENT_OFFLOAD,
+                    target=RESIDENT,
+                    resident_gib=60,
+                    h2d_gib=150,
+                    permanent_residency=True,
+                ),
+            ],
+            request_ns=1_000_000_000,
+            stage_ns={"denoise": 1_000_000_000},
+            component_stages={"transformer": ("denoise",)},
+        )
+
+        assert coarse_ns == 0
+        assert resident_ns == 416_666_666
+        assert layerwise_ns == -5_000_000_000
+
+    def test_stage_cap_preserves_order_inside_one_shot_component_frontier(self):
+        partial_ns, resident_ns = self._savings(
+            [
+                _target("text_encoder", resident_gib=10, h2d_gib=5, layers=(5,)),
+                _target("text_encoder", resident_gib=20, h2d_gib=10, layers=(10,)),
+            ],
+            request_ns=10_000_000_000,
+            stage_ns={"encode": 100_000_000},
+            component_stages={"text_encoder": ("encode",)},
+        )
+
+        assert partial_ns == 50_000_000
+        assert resident_ns == 100_000_000
+
+    def test_transfer_savings_uses_component_stage_as_cross_component_cap(self):
+        encoder_ns, transformer_ns, cold_ns = self._savings(
+            [
+                _candidate("text_encoder", weight_gib=10, h2d_gib=10),
+                _candidate("transformer", weight_gib=10, h2d_gib=10),
+                _candidate("cold_encoder", weight_gib=10, h2d_gib=-1),
+            ],
+            request_ns=10_000_000_000,
+            stage_ns={"encode": 100_000_000, "denoise": 4_000_000_000},
+            component_stages={
+                "text_encoder": ("encode",),
+                "transformer": ("denoise",),
+            },
+        )
+
+        assert encoder_ns == 100_000_000
+        assert transformer_ns > 400_000_000
+        assert cold_ns < 0
+
+
+class TestEstimateLayerwiseLayerUses:
+    @staticmethod
+    def _uses(record, steps):
+        return estimate_layerwise_layer_uses(
+            records=[record],
+            target_units=record.workload_units(),
+            target_num_inference_steps=steps,
+        )
+
+    def test_scales_repeated_groups_but_not_one_shot_groups(self):
+        record = _record(
+            num_inference_steps=2,
+            layerwise_layer_uses={
+                "transformer": {"token_refiner.blocks": (1, 1), "blocks": (2, 2, 2)},
+                "vae": {"encoder.down_blocks": (0, 0), "decoder.up_blocks": (1, 1)},
+            },
+        )
+
+        uses = self._uses(record, 10)
+
+        assert uses["transformer"] == {
+            "token_refiner.blocks": (1, 1),
+            "blocks": (10, 10, 10),
+        }
+        assert uses["vae"] == {
+            "encoder.down_blocks": (0, 0),
+            "decoder.up_blocks": (1, 1),
+        }
+
+    def test_stage_role_scales_nonstandard_denoiser_but_not_encoder_repeats(self):
+        record = _record(
+            num_inference_steps=2,
+            phase_used_components={
+                "0:TextEncodingStage:use:custom_encoder": ("custom_encoder",),
+                "1:CustomDenoisingStage:use:custom_refiner": ("custom_refiner",),
+            },
+            layerwise_layer_uses={
+                "custom_encoder": {"layers": (2, 2)},
+                "custom_refiner": {"blocks": (2, 2)},
+            },
+        )
+
+        uses = self._uses(record, 10)
+
+        assert uses["custom_encoder"]["layers"] == (2, 2)
+        assert uses["custom_refiner"]["blocks"] == (10, 10)
+
+    def test_scales_each_stage_calls_with_its_own_iteration_target(self):
+        per_stage = {"transformer": {"blocks": (4, 4), "one_shot": (1, 1)}}
+        record = _record(
+            num_inference_steps=4,
+            phase_used_components={
+                "0:ShapeStage:use:transformer": ("transformer",),
+                "1:PaintStage:use:transformer": ("transformer",),
+            },
+            stage_iterations={"ShapeStage": (4, 50), "PaintStage": (4, 30)},
+            layerwise_layer_uses={
+                "transformer": {"blocks": (9, 9), "one_shot": (2, 2)}
+            },
+            layerwise_layer_uses_by_stage={
+                "ShapeStage": per_stage,
+                "PaintStage": per_stage,
+            },
+        )
+
+        uses = self._uses(record, 50)
+
+        # one untracked one-shot call + 50 shape calls + 30 paint calls
+        assert uses["transformer"]["blocks"] == (81, 81)
+        assert uses["transformer"]["one_shot"] == (2, 2)
 
 
 class TestEstimateDefaultWorkloadPeak:
@@ -402,6 +715,76 @@ class TestEstimateDefaultWorkloadPeak:
         }
         assert used == active
 
+    def test_failed_probe_preserves_phase_layouts_for_recovery(self):
+        records = [
+            WarmupMemoryRecord(
+                width=512,
+                height=512,
+                num_frames=1,
+                baseline_allocated_bytes=20 * GIB_BYTES,
+                peak_allocated_bytes=peak_gib * GIB_BYTES,
+                succeeded=False,
+                phase_peak_allocated_bytes={"denoise": phase_gib * GIB_BYTES},
+                phase_active_components={"denoise": (name,)},
+                phase_used_components={"denoise": (name,)},
+            )
+            for name, peak_gib, phase_gib in (
+                ("transformer", 30, 29),
+                ("transformer_2", 31, 31),
+            )
+        ]
+
+        peak, phases, active, used, _, _ = measured_failed_workload_phase_peaks(
+            records=records, target_units=records[0].workload_units()
+        )
+
+        assert peak == 31 * GIB_BYTES
+        assert phases == {
+            "denoise:layout:0": 29 * GIB_BYTES,
+            "denoise:layout:1": 31 * GIB_BYTES,
+        }
+        assert set(active.values()) == {("transformer",), ("transformer_2",)}
+        assert used == active
+
+    def test_phase_estimation_keeps_distinct_prefetch_layouts_separate(self):
+        records = [
+            WarmupMemoryRecord(
+                width=768,
+                height=512,
+                num_frames=25,
+                baseline_allocated_bytes=2 * GIB_BYTES,
+                peak_allocated_bytes=peak_gib * GIB_BYTES,
+                succeeded=True,
+                phase_peak_allocated_bytes={"encode": peak_gib * GIB_BYTES},
+                phase_active_components={"encode": ("text_encoder", *prefetched)},
+                phase_used_components={"encode": ("text_encoder",)},
+                phase_prefetched_components={"encode": prefetched}
+                if prefetched
+                else {},
+            )
+            for peak_gib, prefetched in ((20, ()), (30, ("transformer",)))
+        ]
+
+        peaks, active, used, prefetched, _ = estimate_workload_phase_peaks(
+            records=records,
+            target_units=records[0].workload_units(),
+            component_weight_bytes={
+                "transformer": 10 * GIB_BYTES,
+                "text_encoder": 8 * GIB_BYTES,
+            },
+        )
+
+        assert peaks == {
+            "encode:layout:0": 20 * GIB_BYTES,
+            "encode:layout:1": 30 * GIB_BYTES,
+        }
+        assert set(active.values()) == {
+            ("text_encoder",),
+            ("text_encoder", "transformer"),
+        }
+        assert set(used.values()) == {("text_encoder",)}
+        assert set(prefetched.values()) == {(), ("transformer",)}
+
 
 def _candidate(
     name: str,
@@ -499,6 +882,49 @@ def _report(
         require_feasible_placement=require_feasible_placement,
         skip_reason=skip_reason,
     )
+
+
+def _target(
+    name: str = "transformer",
+    *,
+    mode: str = LAYERWISE_OFFLOAD,
+    target: str | None = None,
+    resident_gib: float = 0,
+    h2d_gib: float = 0,
+    device_gib: float = 0,
+    layers: tuple[int, ...] | None = None,
+    pinned: tuple[tuple[int, ...], ...] | None = None,
+    **fields,
+) -> ResidencyTarget:
+    """A complete target state; other ``<field>_gib`` keywords set ``<field>_bytes``."""
+    for key in [key for key in fields if key.endswith("_gib")]:
+        fields[key.removesuffix("_gib") + "_bytes"] = int(fields.pop(key) * GIB_BYTES)
+    if layers is not None and pinned is None:
+        pinned = ((),) * len(layers)
+    return ResidencyTarget(
+        component_name=name,
+        residency_mode=mode,
+        target_residency_mode=target,
+        target_resident_weight_bytes=int(resident_gib * GIB_BYTES),
+        h2d_bytes_per_request=int(h2d_gib * GIB_BYTES),
+        target_device_weight_bytes=int(device_gib * GIB_BYTES),
+        target_layerwise_resident_layers=layers,
+        target_layerwise_pinned_layers=pinned,
+        **fields,
+    )
+
+
+def _targets_of(candidates, mode: str, layers=None) -> list[ResidencyTarget]:
+    return [
+        candidate
+        for candidate in candidates
+        if candidate.target_mode() == mode
+        and (layers is None or candidate.target_layerwise_resident_layers == layers)
+    ]
+
+
+def _plan(**report) -> AutoResidencyPlan:
+    return plan_auto_residency(reports=[_report(**report)])
 
 
 class TestResolveMeasuredDefaultWorkload:
@@ -1475,6 +1901,370 @@ class TestPlanAutoResidency:
             "text_encoder:resident",
         }
 
+    def test_component_offload_can_release_an_overlapped_layerwise_prefetch(self):
+        layerwise = _target(
+            target=LAYERWISE_OFFLOAD, h2d_gib=10, layers=(0,), current_placement=True
+        )
+        offload = _target(
+            target=COMPONENT_OFFLOAD,
+            layers=(0,),
+            concurrent_prefetch_device_delta_gib=-10,
+        )
+
+        plan = _plan(
+            budget_gib=18,
+            estimated_gib=18,
+            warmup_oom=True,
+            candidates=[layerwise, offload],
+            phase_peaks_gib={"encode_prefetch": 18},
+            phase_components={"encode_prefetch": ("text_encoder",)},
+            phase_present_components={
+                "encode_prefetch": ("text_encoder", "transformer")
+            },
+            phase_prefetched_components={"encode_prefetch": ("transformer",)},
+            component_active_weight_gib={"text_encoder": 8, "transformer": 10},
+        )
+
+        assert plan.skip_reason is None
+        assert [change.target_mode() for change in plan.changes] == [COMPONENT_OFFLOAD]
+
+    @pytest.mark.parametrize(
+        "node_ranks, pin_gib, node_budgets_gib, rank_quotas_gib",
+        [
+            ((0, 0), (10, 10), {"hostpin:node0": 40}, {0: 10, 1: 10}),
+            ((0, 0), (30, 5), {"hostpin:node0": 40}, {0: 30, 1: 5}),
+            ((0, 1), (30, 30), {"hostpin:node0": 20, "hostpin:node1": 20}, None),
+        ],
+        ids=["one-node", "asymmetric-ranks", "per-node-capacity"],
+    )
+    def test_hostpin_uses_one_budget_per_node_and_assigns_rank_quotas(
+        self, node_ranks, pin_gib, node_budgets_gib, rank_quotas_gib
+    ):
+        plan = plan_auto_residency(
+            reports=[
+                _report(
+                    rank=rank,
+                    node_rank=node_rank,
+                    host_pin_capacity_gib=20,
+                    candidates=[
+                        _target(
+                            h2d_gib=100,
+                            layers=(0,),
+                            pinned=((0,),),
+                            pinned_host_delta_gib=gib,
+                        )
+                    ],
+                )
+                for rank, (node_rank, gib) in enumerate(zip(node_ranks, pin_gib))
+            ]
+        )
+
+        for resource, gib in node_budgets_gib.items():
+            assert plan.resource_budget_bytes[resource] == gib * GIB_BYTES
+        if rank_quotas_gib is None:
+            assert plan.changes == []
+        else:
+            assert [change.component_name for change in plan.changes] == ["transformer"]
+            assert plan.host_pin_target_bytes_by_rank == {
+                rank: gib * GIB_BYTES for rank, gib in rank_quotas_gib.items()
+            }
+
+    def test_equal_latency_plan_avoids_strategy_repacking(self):
+        current = _target(
+            "vae", target=LAYERWISE_OFFLOAD, layers=(0,), current_placement=True
+        )
+        offload = _target("vae", target=COMPONENT_OFFLOAD, h2d_gib=1, layers=(0,))
+
+        plan = _plan(
+            candidates=[current, offload],
+            estimated_request_duration_ns=1_000_000_000,
+            candidate_latency_savings_ns={
+                current.option_key(): 0,
+                offload.option_key(): 0,
+            },
+        )
+
+        assert plan.changes == []
+
+    def test_failed_candidate_margin_only_constrains_future_growth(self):
+        plan = _plan(
+            budget_gib=40,
+            estimated_gib=30,
+            planning_headroom_correction_gib=3,
+            target_workload_measured=True,
+            candidates=[_candidate("transformer", weight_gib=5, h2d_gib=5)],
+            phase_peaks_gib={"denoise": 30},
+        )
+
+        assert plan.current_placement_reserve_shortfall_bytes == 0
+        assert plan.resource_budget_bytes["gpu:rank0:denoise"] == 3 * GIB_BYTES
+        assert plan.changes == []
+
+    def test_free_host_pin_gain_is_selected(self):
+        common = dict(
+            target=LAYERWISE_OFFLOAD, resident_gib=5, device_gib=5, layers=(5,)
+        )
+        pageable = _target(**common, h2d_gib=10, current_placement=True)
+        pinned = _target(
+            **common,
+            h2d_gib=11,
+            pinned=((0,),),
+            pinned_host_delta_gib=1,
+            target_pinned_host_gib=1,
+        )
+
+        plan = _plan(
+            estimated_gib=30,
+            candidates=[pageable, pinned],
+            host_pin_capacity_gib=10,
+            estimated_request_duration_ns=1_000_000_000,
+            candidate_latency_savings_ns={
+                pageable.option_key(): 100_000_000,
+                pinned.option_key(): 110_000_000,
+            },
+        )
+
+        assert plan.changes == [pinned]
+
+    def test_latency_equivalent_partial_dit_prefers_strided_schedule(self):
+        common = dict(
+            target=LAYERWISE_OFFLOAD,
+            resident_gib=4,
+            h2d_gib=10,
+            device_gib=4,
+            layers=(8,),
+        )
+        leading = _target(
+            **common,
+            target_layerwise_residency_policies=(RESIDENCY_POLICY_LEADING,),
+            current_placement=True,
+        )
+        strided = _target(
+            **common, target_layerwise_residency_policies=(RESIDENCY_POLICY_STRIDED,)
+        )
+
+        plan = _plan(
+            estimated_gib=30,
+            candidates=[leading, strided],
+            target_workload_measured=True,
+        )
+
+        assert [
+            change.target_layerwise_residency_policies for change in plan.changes
+        ] == [(RESIDENCY_POLICY_STRIDED,)]
+
+    def test_long_request_uses_available_vram_for_encoder_gain(self):
+        transformer = _candidate(
+            "transformer", mode=LAYERWISE_OFFLOAD, weight_gib=40, h2d_gib=40 * 40
+        )
+        text_encoder = _candidate("text_encoder", weight_gib=8, h2d_gib=8)
+
+        plan = _plan(
+            budget_gib=80,
+            estimated_gib=20,
+            candidates=[transformer, text_encoder],
+            estimated_request_duration_ns=66_000_000_000,
+            candidate_latency_savings_ns={
+                transformer.option_key(): 10_000_000_000,
+                text_encoder.option_key(): 83_000_000,
+            },
+        )
+
+        assert [change.component_name for change in plan.changes] == [
+            "transformer",
+            "text_encoder",
+        ]
+
+    @pytest.mark.parametrize(
+        "resident_ns, offloaded_ns, replaces",
+        [(500_000_000, 475_000_000, False), (460_000_000, 500_000_000, True)],
+        ids=["lower-utility-keeps-measured", "material-gain-replaces-measured"],
+    )
+    def test_measured_placement_is_replaced_only_by_a_material_latency_gain(
+        self, resident_ns, offloaded_ns, replaces
+    ):
+        resident = _target(
+            mode=RESIDENT,
+            target=RESIDENT,
+            resident_gib=20,
+            h2d_gib=20,
+            device_gib=20,
+            permanent_residency=True,
+            current_placement=True,
+        )
+        offloaded = _target(
+            mode=RESIDENT,
+            target=COMPONENT_OFFLOAD,
+            h2d_gib=19,
+            device_transition_delta_gib=-20,
+            inactive_device_delta_gib=-20,
+            present_device_delta_gib=-20,
+        )
+
+        plan = _plan(
+            estimated_gib=30,
+            candidates=[resident, offloaded],
+            estimated_request_duration_ns=1_000_000_000,
+            candidate_latency_savings_ns={
+                resident.option_key(): resident_ns,
+                offloaded.option_key(): offloaded_ns,
+            },
+        )
+
+        assert plan.changes == ([offloaded] if replaces else [])
+
+    @pytest.mark.parametrize(
+        "estimated_gib, measured, reserve_bytes",
+        [(10, True, int(1.2 * GIB_BYTES)), (5, False, 3 * GIB_BYTES)],
+        ids=["measured-drops-to-ten-percent", "uncalibrated-keeps-three-gib-floor"],
+    )
+    def test_small_card_reserve(self, estimated_gib, measured, reserve_bytes):
+        plan = _plan(
+            budget_gib=12,
+            estimated_gib=estimated_gib,
+            target_workload_measured=measured,
+        )
+
+        assert plan.reserve_bytes == reserve_bytes
+
+    def test_oom_phase_forces_a_lower_memory_complete_target(self):
+        resident = _target(
+            mode=COMPONENT_OFFLOAD,
+            target=RESIDENT,
+            resident_gib=20,
+            h2d_gib=20,
+            device_gib=20,
+            permanent_residency=True,
+            current_placement=True,
+        )
+        layerwise = _target(
+            mode=COMPONENT_OFFLOAD,
+            target=LAYERWISE_OFFLOAD,
+            resident_gib=2,
+            h2d_gib=10,
+            device_gib=2,
+            layers=(2,),
+            device_transition_delta_gib=-15,
+            active_device_delta_gib=-15,
+            present_device_delta_gib=-15,
+            inactive_device_delta_gib=-20,
+        )
+
+        plan = _plan(
+            budget_gib=30,
+            estimated_gib=29,
+            warmup_oom=True,
+            phase_peaks_gib={"denoise": 29},
+            phase_components={"denoise": ("transformer",)},
+            phase_present_components={"denoise": ("transformer",)},
+            component_weight_gib={"transformer": 20},
+            candidates=[resident, layerwise],
+        )
+
+        assert plan.recovering_from_oom
+        assert plan.resource_budget_bytes["gpu:rank0:denoise"] == -3 * GIB_BYTES
+        assert [change.option_key() for change in plan.changes] == [
+            layerwise.option_key()
+        ]
+
+    def test_oom_recovery_state_survives_an_infeasible_plan(self):
+        plan = _plan(
+            budget_gib=30,
+            estimated_gib=29,
+            warmup_oom=True,
+            phase_peaks_gib={"denoise": 29},
+            candidates=[_candidate("vae")],
+        )
+
+        assert plan.recovering_from_oom
+        assert plan.skip_reason == "no placement satisfies all resource budgets"
+        assert not plan.changes
+
+    def test_unobserved_phase_excludes_another_components_transient_weights(self):
+        candidates = [
+            _target(
+                mode=COMPONENT_OFFLOAD, target=COMPONENT_OFFLOAD, current_placement=True
+            ),
+            _target(
+                mode=COMPONENT_OFFLOAD,
+                target=LAYERWISE_OFFLOAD,
+                h2d_gib=10,
+                layers=(0,),
+                active_device_delta_gib=-10,
+                inactive_device_delta_gib=1,
+            ),
+            _target(
+                "vae",
+                mode=RESIDENT,
+                target=RESIDENT,
+                resident_gib=1,
+                h2d_gib=1,
+                device_gib=1,
+                current_placement=True,
+                permanent_residency=True,
+            ),
+        ]
+
+        plan = _plan(
+            budget_gib=12,
+            estimated_gib=11.75,
+            warmup_oom=True,
+            candidates=candidates,
+            phase_peaks_gib={"setup": 5, "prefetch:transformer": 11.75},
+            phase_components={"prefetch:transformer": ()},
+            phase_present_components={
+                "setup": ("vae",),
+                "prefetch:transformer": ("transformer", "vae"),
+            },
+            phase_prefetched_components={"prefetch:transformer": ("transformer",)},
+            component_weight_gib={"vae": 1},
+            component_active_weight_gib={"transformer": 11, "vae": 1},
+        )
+
+        assert plan.skip_reason is None
+        assert [change.target_mode() for change in plan.changes] == [LAYERWISE_OFFLOAD]
+        assert plan.resource_budget_bytes["gpu:rank0:unobserved:vae"] == (
+            12 * GIB_BYTES - 5 * GIB_BYTES - plan.reserve_bytes
+        )
+
+    def test_untracked_oom_peak_constrains_synthetic_component_phase(self):
+        candidates = [
+            _target(
+                mode=COMPONENT_OFFLOAD, target=COMPONENT_OFFLOAD, current_placement=True
+            ),
+            _target(
+                mode=COMPONENT_OFFLOAD,
+                target=LAYERWISE_OFFLOAD,
+                resident_gib=1,
+                h2d_gib=10,
+                layers=(0,),
+                active_device_delta_gib=-10,
+                inactive_device_delta_gib=1,
+            ),
+        ]
+
+        plan = _plan(
+            budget_gib=12,
+            estimated_gib=11.75,
+            phase_peaks_gib={"request:untracked": 11.75},
+            phase_present_components={"request:untracked": ("vae",)},
+            candidates=candidates,
+            warmup_oom=True,
+        )
+
+        assert [change.target_mode() for change in plan.changes] == [LAYERWISE_OFFLOAD]
+
+    def test_validation_keeps_conservative_reserve_after_warmup_oom(self):
+        report = _report(
+            budget_gib=30,
+            estimated_gib=20,
+            target_workload_measured=True,
+            phase_peaks_gib={"decode": 28},
+            warmup_oom=True,
+        )
+
+        assert current_placement_reserve_shortfall_bytes([report]) == 2 * GIB_BYTES
+
 
 class _FakeLayerwiseManager:
     def __init__(
@@ -1573,6 +2363,9 @@ class _FakeLayerwiseManager:
         self.residency_policy = residency_policy
         return previous
 
+    def set_use_dtype(self, dtype):
+        self.use_dtype = dtype
+
     def load_all_layers(self):
         self.load_all_layers_calls += 1
         if self._event_log is not None:
@@ -1631,6 +2424,26 @@ class _FakeLazyLayerwiseDit(LayerwiseOffloadableModuleMixin, nn.Module):
         self.layerwise_offload_managers = [_FakeLayerwiseManager(tensors)]
 
 
+def _manager(num_layers: int, prefix: str = "layers", **kwargs):
+    return _FakeLayerwiseManager(
+        {f"{prefix}.{index}.w": torch.zeros(16) for index in range(num_layers)},
+        **kwargs,
+    )
+
+
+def _tuning(prefetch: float):
+    """A layerwise_tuning_of hook: prefetch, resident layers, policy, lifetime."""
+    return lambda _name, _dit_group: (
+        prefetch,
+        0.0,
+        RESIDENCY_POLICY_LEADING,
+        RESIDENCY_LIFETIME_STAGE,
+    )
+
+
+_ALL_MODES = {COMPONENT_OFFLOAD, LAYERWISE_OFFLOAD, RESIDENT}
+
+
 class TestSizeAccounting:
     def test_component_offload_counts_params_and_buffers(self):
         module = nn.Linear(8, 8)
@@ -1668,6 +2481,55 @@ class TestSizeAccounting:
 class TestCollectResidencyTargets:
     def _modes(self, mapping):
         return lambda name: mapping.get(name, RESIDENT)
+
+    def _collect(self, name, module, mode, *, baseline=None, **kwargs):
+        return collect_residency_targets(
+            modules={name: module},
+            residency_mode_of=self._modes({name: mode}),
+            baseline_residency_mode_of=(
+                None if baseline is None else self._modes({name: baseline})
+            ),
+            explicit_residency_mode_of=lambda _name: None,
+            custom_strategy_names=(),
+            **{"num_inference_steps": 10, **kwargs},
+        )
+
+    @pytest.mark.parametrize("lifetime", ["forward", "permanent"])
+    @pytest.mark.parametrize("policy", ["leading", "strided"])
+    def test_lazy_frontier_uses_real_server_args_tuning(self, lifetime, policy):
+        args = ServerArgs.__new__(ServerArgs)
+        args.layerwise_prefetch_size = {"transformer": "1"}
+        args.layerwise_resident_layers = None
+        args.layerwise_residency_policy = {"transformer": policy}
+        args.layerwise_residency_lifetime = {"transformer": lifetime}
+        args.dit_offload_prefetch_size = 0.0
+        args.dit_layerwise_resident_layers = 0.0
+        args.dit_layerwise_residency_policy = "leading"
+        args.dit_layerwise_residency_lifetime = "forward"
+
+        candidates = self._collect(
+            "transformer",
+            _FakeLazyLayerwiseDit(),
+            COMPONENT_OFFLOAD,
+            num_inference_steps=4,
+            layerwise_tuning_of=lambda name, dit_group: args.layerwise_tuning_for(
+                name, dit_group=dit_group
+            ),
+            layerwise_policy_is_explicit=lambda _name, _dit_group: True,
+        )
+
+        layerwise = _targets_of(candidates, LAYERWISE_OFFLOAD)
+        assert layerwise
+        assert all(
+            candidate.target_layerwise_residency_policies is None
+            for candidate in layerwise
+        )
+        assert args.layerwise_tuning_for("transformer", dit_group=True) == (
+            1.0,
+            0.0,
+            policy,
+            "stage" if lifetime == "forward" else lifetime,
+        )
 
     def test_resident_frontier_includes_absolute_and_ratio_cli_states(self):
         managers = [
@@ -2085,7 +2947,7 @@ class TestCollectResidencyTargets:
             explicit_residency_mode_of=lambda _name: None,
             custom_strategy_names=(),
             num_inference_steps=10,
-            layerwise_tuning_of=lambda _name, _dit_group: (0.0, 0.0, "leading"),
+            layerwise_tuning_of=_tuning(0.0),
         )
 
         component = next(
@@ -2129,7 +2991,7 @@ class TestCollectResidencyTargets:
             explicit_residency_mode_of=lambda _name: None,
             custom_strategy_names=(),
             num_inference_steps=4,
-            layerwise_tuning_of=lambda _name, _dit_group: (1.0, 0.0, "leading"),
+            layerwise_tuning_of=_tuning(1.0),
         )
 
         streamed = next(
@@ -2154,7 +3016,7 @@ class TestCollectResidencyTargets:
             explicit_residency_mode_of=lambda _name: None,
             custom_strategy_names=(),
             num_inference_steps=10,
-            layerwise_tuning_of=lambda _name, _dit_group: (0.0, 0.0, "leading"),
+            layerwise_tuning_of=_tuning(0.0),
         )
 
         full_stage = next(
@@ -2180,6 +3042,317 @@ class TestCollectResidencyTargets:
         assert component_runtime_weight_bytes({"transformer": module}) == {
             "transformer": backing.untyped_storage().nbytes()
         }
+
+    def test_layerwise_frontier_accounts_for_immediate_materialization(self):
+        manager = _manager(2)
+        module = _FakeLayerwiseDit([manager])
+
+        candidates = self._collect("transformer", module, LAYERWISE_OFFLOAD)
+        resident = next(
+            candidate for candidate in candidates if candidate.permanent_residency
+        )
+        component = _targets_of(candidates, COMPONENT_OFFLOAD)[0]
+        assert (
+            component.concurrent_prefetch_delta() == component.active_device_delta_bytes
+        )
+        assert (
+            resident.device_transition_delta_bytes
+            == resident.target_device_weight_bytes
+        )
+
+        module.disable_offload()
+        module.register_parameter(
+            "materialized",
+            nn.Parameter(torch.zeros(manager.offloaded_weight_bytes() // 4)),
+        )
+        candidates = self._collect(
+            "transformer", module, RESIDENT, baseline=LAYERWISE_OFFLOAD
+        )
+        streamed = _targets_of(candidates, LAYERWISE_OFFLOAD)[0]
+        component = _targets_of(candidates, COMPONENT_OFFLOAD)[0]
+        assert (
+            streamed.device_transition_delta_bytes == -manager.offloaded_weight_bytes()
+        )
+        assert (
+            component.device_transition_delta_bytes
+            == -resident.target_device_weight_bytes
+        )
+
+    @pytest.mark.parametrize(
+        "name, num_groups, layer_uses",
+        [
+            ("transformer", 1, None),
+            ("transformer", 2, None),
+            ("custom_refiner", 1, {"custom_refiner": {"layers": (4, 4, 4, 4)}}),
+        ],
+        ids=["dit", "dit-each-layer-group", "repeated-non-dit"],
+    )
+    def test_auto_frontier_tunes_each_layer_group_policy(
+        self, name, num_groups, layer_uses
+    ):
+        module = _FakeLayerwiseDit(
+            [_manager(4, resident_layers=2) for _ in range(num_groups)]
+        )
+
+        candidates = self._collect(
+            name,
+            module,
+            LAYERWISE_OFFLOAD,
+            layerwise_policy_is_explicit=lambda _name, _dit_group: False,
+            layerwise_layer_uses=layer_uses,
+        )
+
+        policies = {
+            candidate.target_layerwise_residency_policies
+            for candidate in _targets_of(
+                candidates, LAYERWISE_OFFLOAD, layers=(2,) * num_groups
+            )
+            if candidate.target_layerwise_pinned_layers == ((),) * num_groups
+        }
+        assert policies == set(
+            itertools.product(
+                (RESIDENCY_POLICY_LEADING, RESIDENCY_POLICY_STRIDED), repeat=num_groups
+            )
+        )
+
+    def test_explicit_layerwise_policy_is_not_tuned(self):
+        candidates = self._collect(
+            "transformer",
+            _FakeLayerwiseDit([_manager(4, resident_layers=2)]),
+            LAYERWISE_OFFLOAD,
+            layerwise_policy_is_explicit=lambda _name, _dit_group: True,
+        )
+
+        assert all(
+            candidate.target_layerwise_residency_policies is None
+            for candidate in candidates
+        )
+
+    def test_component_latency_cap_keeps_the_full_pin_frontier(self):
+        manager = _manager(3)
+        layer_bytes = {index: GIB_BYTES for index in range(3)}
+        manager.layer_weight_bytes = lambda: layer_bytes
+        manager.layer_host_store_bytes = lambda: layer_bytes
+
+        candidates = self._collect(
+            "transformer",
+            _FakeLayerwiseDit([manager]),
+            LAYERWISE_OFFLOAD,
+            num_inference_steps=3,
+            used_components={"transformer"},
+            layerwise_layer_uses={"transformer": {"layers": (3, 3, 3)}},
+            host_transition_headroom_bytes=16 * GIB_BYTES,
+            host_pin_headroom_bytes=16 * GIB_BYTES,
+            request_duration_ns=1_000_000_000,
+            latency_upper_bound_ns_by_component={"transformer": 1},
+        )
+
+        assert len(candidates) > 8
+
+    def test_default_resident_component_keeps_offload_as_a_target(self):
+        candidates = self._collect(
+            "text_encoder", nn.Linear(4, 4), RESIDENT, num_inference_steps=1
+        )
+
+        by_mode = {candidate.target_mode(): candidate for candidate in candidates}
+        assert set(by_mode) == {COMPONENT_OFFLOAD, RESIDENT}
+        assert by_mode[RESIDENT].current_placement
+        assert by_mode[COMPONENT_OFFLOAD].inactive_device_delta_bytes < 0
+        assert by_mode[COMPONENT_OFFLOAD].device_transition_delta_bytes < 0
+        assert by_mode[COMPONENT_OFFLOAD].host_materialize_scratch_bytes > 0
+
+    def test_default_resident_dit_exposes_complete_layerwise_frontier(self):
+        candidates = self._collect(
+            "transformer_2",
+            _FakeLazyLayerwiseDit(num_layers=3),
+            RESIDENT,
+            num_inference_steps=4,
+            layerwise_tuning_of=_tuning(1.0),
+        )
+
+        layerwise = _targets_of(candidates, LAYERWISE_OFFLOAD)
+        resident = _targets_of(candidates, RESIDENT)[0]
+        assert {candidate.target_mode() for candidate in candidates} == _ALL_MODES
+        assert {
+            candidate.target_layerwise_resident_layers for candidate in layerwise
+        } == {(0,), (1,), (2,), (3,)}
+        assert all(candidate.residency_mode == RESIDENT for candidate in layerwise)
+        assert {
+            candidate.host_materialize_scratch_bytes for candidate in layerwise
+        } == {resident.target_device_weight_bytes}
+
+    @pytest.mark.parametrize(
+        "component_name",
+        (
+            "text_encoder",
+            "text_encoder_2",
+            "image_encoder",
+            "image_encoder_2",
+            "transformer",
+            "transformer_2",
+            "video_dit",
+            "video_dit_2",
+            "audio_dit",
+            "audio_dit_2",
+            "connectors",
+            "dual_tower_bridge",
+            "vae",
+            "vae_2",
+            "video_vae",
+            "audio_vae",
+            "condition_image_encoder",
+        ),
+    )
+    @pytest.mark.parametrize(
+        "startup_mode", (COMPONENT_OFFLOAD, LAYERWISE_OFFLOAD, RESIDENT)
+    )
+    def test_every_serving_component_group_gets_a_complete_frontier(
+        self, component_name, startup_mode
+    ):
+        module = (
+            _FakeLayerwiseDit([_manager(4)])
+            if startup_mode == LAYERWISE_OFFLOAD
+            else _FakeLazyLayerwiseDit(num_layers=4)
+        )
+
+        candidates = self._collect(
+            component_name,
+            module,
+            startup_mode,
+            num_inference_steps=8,
+            layerwise_tuning_of=_tuning(0.0),
+        )
+
+        assert {candidate.target_mode() for candidate in candidates} == _ALL_MODES
+        assert _targets_of(candidates, LAYERWISE_OFFLOAD, layers=(2,))
+
+    def test_large_host_pin_frontier_is_bounded_and_keeps_extremes(self):
+        layer_bytes = {index: 1 << index for index in range(24)}
+        manager = SimpleNamespace(
+            num_layers=24,
+            residency_policy="leading",
+            pin_cpu_memory=True,
+            layer_weight_bytes=lambda: layer_bytes,
+            layer_host_store_bytes=lambda: layer_bytes,
+            pinnable_layer_indices=lambda: tuple(layer_bytes),
+        )
+
+        targets = _layerwise_pin_targets(
+            managers=[manager],
+            resident_layers=(0,),
+            current_pinned_layers=((),),
+            uses_per_streamed_layer=1,
+            max_targets=16,
+        )
+
+        assert len(targets) <= 16
+        assert ((),) in targets
+        assert (tuple(layer_bytes),) in targets
+
+    def test_large_measured_resident_frontier_is_bounded_and_keeps_anchors(self):
+        targets = _layerwise_resident_targets(
+            [_manager(70, prefix="first"), _manager(70, prefix="second")],
+            layer_uses=((8,) * 70, (8,) * 70),
+            current_resident_layers=(13, 17),
+        )
+
+        assert len(targets) <= MAX_LAYERWISE_RESIDENT_TARGETS
+        for anchor in ((0, 0), (70, 70), (70, 0), (0, 70), (13, 17)):
+            assert anchor in targets
+
+    def test_large_policy_frontier_is_bounded_and_keeps_extremes(self):
+        managers = [
+            SimpleNamespace(num_layers=4, residency_policy=RESIDENCY_POLICY_LEADING)
+            for _ in range(80)
+        ]
+
+        targets = _layerwise_policy_targets(
+            managers=managers,
+            resident_layers=(2,) * len(managers),
+            tune_policy=True,
+        )
+
+        assert len(targets) == MAX_LAYERWISE_POLICY_TARGETS
+        assert (RESIDENCY_POLICY_LEADING,) * len(managers) in targets
+        assert (RESIDENCY_POLICY_STRIDED,) * len(managers) in targets
+
+    def test_measured_resident_frontier_keeps_current_one_shot_layout(self):
+        targets = _layerwise_resident_targets(
+            [_manager(3, prefix="encoder"), _manager(2, prefix="decoder")],
+            layer_uses=((0, 0, 0), (1, 1)),
+            current_resident_layers=(2, 1),
+        )
+
+        assert targets == [(0, 0), (2, 1)]
+
+    def test_mixed_dtype_coarse_component_does_not_add_virtual_layerwise(self):
+        candidates = self._collect(
+            "vae",
+            _FakeLazyLayerwiseDit(),
+            COMPONENT_OFFLOAD,
+            mixed_dtype_components={"vae"},
+            layerwise_tuning_of=_tuning(1.0),
+        )
+
+        assert {candidate.target_mode() for candidate in candidates} == {
+            COMPONENT_OFFLOAD,
+            RESIDENT,
+        }
+
+    def test_required_resident_component_has_no_tunable_frontier(self):
+        candidates = self._collect(
+            "transformer_2",
+            nn.Linear(4, 4),
+            RESIDENT,
+            num_inference_steps=1,
+            required_resident_components={"transformer_2"},
+        )
+
+        assert candidates == []
+
+    def test_resident_seed_preserves_unconfigured_layerwise_frontier(self):
+        candidates = self._collect(
+            "text_encoder",
+            _FakeLazyLayerwiseDit(num_layers=3),
+            RESIDENT,
+            baseline=LAYERWISE_OFFLOAD,
+            num_inference_steps=1,
+            layerwise_tuning_of=_tuning(1.0),
+        )
+
+        assert {candidate.target_mode() for candidate in candidates} == _ALL_MODES
+        assert all(candidate.residency_mode == RESIDENT for candidate in candidates)
+        assert _targets_of(candidates, RESIDENT)[0].current_placement
+
+    def test_virtual_layerwise_frontier_pins_prefixes_and_reuses_host_weights(self):
+        candidates = self._collect(
+            "transformer",
+            _FakeLazyLayerwiseDit(num_layers=3),
+            COMPONENT_OFFLOAD,
+            num_inference_steps=4,
+            layerwise_tuning_of=_tuning(1.0),
+        )
+
+        streamed = _targets_of(candidates, LAYERWISE_OFFLOAD, layers=(0,))
+        by_pins = {
+            candidate.target_layerwise_pinned_layers: candidate
+            for candidate in streamed
+        }
+        assert set(by_pins) == {((),), ((0,),), ((0, 1),), ((0, 1, 2),)}
+        fully_pinned = by_pins[((0, 1, 2),)]
+        assert fully_pinned.pinned_host_delta_bytes > 0
+        assert (
+            fully_pinned.host_pin_scratch_bytes == fully_pinned.pinned_host_delta_bytes
+        )
+        # Streaming reuses the host weights component offload already holds.
+        assert streamed[0].device_transition_delta_bytes == 0
+        assert streamed[0].active_device_delta_bytes < 0
+        resident = _targets_of(candidates, RESIDENT)[0]
+        assert (
+            0
+            < streamed[0].host_materialize_scratch_bytes
+            < resident.target_device_weight_bytes
+        )
 
 
 class TestCandidateRanking:
@@ -2468,6 +3641,31 @@ class TestAutoResidencySkipReason:
         reason = self._skip_reason(self._base_args(**overrides))
         assert reason == PLANNER_UNAVAILABLE
 
+    @pytest.mark.parametrize(
+        "overrides, fixed",
+        [
+            ({"quantization": "fp8"}, {"transformer", "transformer_2"}),
+            ({"component_quantizations": {"image_encoder": "fp8"}}, {"image_encoder"}),
+            ({"transformer_weights_path": "/x.safetensors"}, set()),
+            ({"direct_gpu_weight_loading": True}, {"transformer", "transformer_2"}),
+            ({"nunchaku_config": SimpleNamespace()}, {"transformer", "transformer_2"}),
+            ({"nunchaku_config": NunchakuSVDQuantArgs()}, set()),
+            (
+                {"ltx2_two_stage_device_mode": "original"},
+                {"transformer", "transformer_2"},
+            ),
+            ({"ltx2_two_stage_device_mode": "resident"}, set()),
+        ],
+    )
+    def test_fixed_loading_components_are_excluded_individually(self, overrides, fixed):
+        from sglang.multimodal_gen.runtime.server_args.auto_tune import (
+            fixed_loading_residency_components,
+        )
+
+        names = ("transformer", "transformer_2", "image_encoder", "vae")
+        args = self._base_args(**overrides)
+        assert fixed_loading_residency_components(args, names) == fixed
+
     def test_cache_dit_excluded(self, monkeypatch):
         monkeypatch.delenv("SGLANG_DIFFUSION_DISABLE_AUTO_RESIDENCY", raising=False)
         monkeypatch.setenv("SGLANG_CACHE_DIT_ENABLED", "true")
@@ -2532,3 +3730,27 @@ class TestAutoResidencySkipReason:
         assert len(reqs) == 1
         assert not reqs[0].extra.get("auto_residency_full_shape_probe")
         assert reqs[0].num_inference_steps == SERVER_WARMUP_VIDEO_STEPS
+
+
+class TestEstimateAllocatorHeadroom:
+    def test_uses_covering_workload_allocator_gap(self):
+        small = _record(num_frames=9, peak_gib=10, peak_reserved_gib=11)
+        target = _record(num_frames=17, peak_gib=20, peak_reserved_gib=26)
+
+        assert (
+            estimate_allocator_headroom_bytes(
+                records=[small, target], target_units=target.workload_units()
+            )
+            == 6 * GIB_BYTES
+        )
+
+    def test_keeps_largest_observed_gap_without_covering_workload(self):
+        first = _record(peak_gib=10, peak_reserved_gib=12)
+        second = _record(peak_gib=15, peak_reserved_gib=19)
+
+        assert (
+            estimate_allocator_headroom_bytes(
+                records=[first, second], target_units=second.workload_units() * 2
+            )
+            == 4 * GIB_BYTES
+        )

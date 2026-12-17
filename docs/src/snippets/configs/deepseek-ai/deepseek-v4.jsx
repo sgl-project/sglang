@@ -229,7 +229,7 @@ export const config = {
   // Reproduce commands for the Benchmark card's "⚡ Reproduce" modal.
   benchmarkCommands: {
     speed:
-`python3 -m sglang.benchmark.serving \\
+`python3 -m sglang.benchmark.server_traffic \\
   --backend sglang \\
   --host {{CURL_HOST}} --port {{CURL_PORT}} \\
   --model {{MODEL_NAME}} \\
@@ -969,6 +969,9 @@ sgl-eval run mmmu_pro \\
     // ----- Card 6: "Hierarchical KV Cache" -----
     hicache: {
       excludesHw: ["rtxpro6000"],
+      // Decode-side radix cache rejects HiCache on SWA models
+      // (validate_decode_radix_cache), so the card is prefill and aggregated only.
+      excludesPdModes: ["decode"],
       // AMD ROCm (MI300X/MI325X/MI350X/MI355X): page_first_direct + direct io.
       amdIo: { memLayout: "page_first_direct", ioBackend: "direct", ratio: 4 },
       roleOverrides: [
@@ -1002,26 +1005,6 @@ sgl-eval run mmmu_pro \\
           ratio: 2.5,
           writePolicy: "write_through",
           prefetchPolicy: "best_effort",
-        },
-      ],
-      notices: [
-        {
-          when: {
-            hw: ["mi355x"], variant: ["pro"], quant: ["fp4"],
-            strategy: ["low-latency"], nodes: ["single"],
-          },
-          mode: "decode",
-          transferBackend: "mori",
-          text: "HiCache is not recommended on the decode role with MORI.",
-        },
-        {
-          when: {
-            hw: ["mi355x"], variant: ["pro-official"], quant: ["fp4"],
-            strategy: ["balanced"], nodes: ["single"],
-          },
-          mode: "decode",
-          transferBackend: "mori",
-          text: "HiCache is not recommended on the decode role with MORI.",
         },
       ],
       amdStorageFileOnly: true,
@@ -4202,6 +4185,7 @@ sgl-eval run mmmu_pro \\
         "SGLANG_OPT_USE_TILELANG_MHC_POST=False",
         "SGLANG_OPT_FP8_WO_A_GEMM=False",
         "SGLANG_ENABLE_SPEC_V2=1",
+        "SGLANG_DSPARK_FAST_KERNEL=0",
         "SGLANG_ENABLE_OVERLAP_PLAN_STREAM=1",
         "SGLANG_ENABLE_WAR_BARRIER=1",
         "SGLANG_FORCE_COARSE_WAR_BARRIER=1",
@@ -4221,7 +4205,6 @@ sgl-eval run mmmu_pro \\
         "--cuda-graph-bs-decode 1 2 4 8 10 16",
         "--kv-cache-dtype auto",
         "--enable-dp-lm-head",
-        "--disable-radix-cache",
         "--attn-dp-size 4",
         "--reasoning-parser deepseek-v4",
         "--speculative-algorithm DSPARK",
