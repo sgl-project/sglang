@@ -11,6 +11,15 @@ from sglang.srt.hardware_backend.npu.quantization.dtype_utils import (
 from sglang.srt.hardware_backend.npu.utils import npu_format_cast
 
 
+def reshape_mx_scale(scale: torch.Tensor) -> torch.Tensor:
+    """Return paired MX scales for GMM2, including zero-row inputs."""
+    if scale.ndim == 3 and scale.shape[-1] == 2:
+        return scale
+    if scale.ndim != 2 or scale.shape[1] % 2 != 0:
+        raise RuntimeError(f"invalid MoE MX scale shape: {tuple(scale.shape)}")
+    return scale.reshape(scale.shape[0], scale.shape[1] // 2, 2)
+
+
 def create_ascend_moe_runner(
     layer,
     moe_runner_config,

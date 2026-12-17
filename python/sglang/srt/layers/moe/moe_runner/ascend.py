@@ -39,6 +39,7 @@ from sglang.srt.hardware_backend.npu.quantization.moe_methods import (
     NPUW4A8MXFP4MoEMethod,
     NPUW8A8Int8MoEMethod,
 )
+from sglang.srt.hardware_backend.npu.quantization.moe_utils import reshape_mx_scale
 from sglang.srt.hardware_backend.npu.utils import (
     get_grouped_matmul_swiglu_quant,
     is_npu_arch35,
@@ -67,9 +68,7 @@ def _uses_fused_gmm1(kernel, config: MoeRunnerConfig) -> bool:
     if config.activation == "situ":
         return False
     if isinstance(kernel, NPUMXFP8MoEMethod):
-        if _uses_non_interleaved_oai(config):
-            return False
-        return True
+        return not _uses_non_interleaved_oai(config)
     if isinstance(kernel, NPUW4A4MXFP4MoEMethod):
         # Only opt in to plain, bias-free SiLU on the no-A2A path. The fused
         # operator cannot preserve expert bias or custom activation parameters.
@@ -94,19 +93,6 @@ def _uses_non_interleaved_oai(config: MoeRunnerConfig) -> bool:
         and config.gemm1_alpha is not None
         and config.gemm1_beta is not None
         and config.gemm1_clamp_limit is not None
-    )
-
-
-def _reshape_received_scale(received_scale: torch.Tensor) -> torch.Tensor:
-    """Normalize communicated MX scales, including zero-row receives."""
-    if received_scale.ndim == 3 and received_scale.shape[-1] == 2:
-        return received_scale
-    if received_scale.ndim != 2 or received_scale.shape[1] % 2 != 0:
-        raise RuntimeError(
-            f"invalid communicated MoE scale shape: {tuple(received_scale.shape)}"
-        )
-    return received_scale.reshape(
-        received_scale.shape[0], received_scale.shape[1] // 2, 2
     )
 
 
@@ -402,26 +388,9 @@ class AscendRunnerCore(MoeRunnerCore):
             )
 
             # --- Activation ---
-            # Grouped-row activations require dispatch metadata.
-            if isinstance(
-                self.activation,
-                (
-                    NPUSwigluDeepEPKernel,
-                    NPUSitu,
-                    NPUSituMXFP8Quant,
-                    NPUSwigluMxfp8Quant,
-                    NPUSwigluOAIMxfp8Quant,
-                ),
-            ):
-                hidden_states, pertoken_scale = self.activation._apply_activation(
-                    hidden_states,
-                    group_list=expert_tokens,
-                    group_list_type=group_list_type,
-                )
-            else:
-                hidden_states, pertoken_scale = self.activation._apply_activation(
-                    hidden_states
-                )
+            hidden_states, pertoken_scale = self.activation.apply(
+                hidden_states, group_list=expert_tokens, group_list_type=group_list_type
+            )
 
         # --- w2 (down) projection ---
         hidden_states = self.config.layer.w2_kernel.apply(
@@ -597,7 +566,7 @@ def _pre_permute_alltoallv(
         raise RuntimeError("Empty AllToAllV receive requires all-zero expert counts")
 
     if quant_mode not in (-1, INT8_QUANT_MODE) and received_scale is not None:
-        received_scale = _reshape_received_scale(received_scale)
+        received_scale = reshape_mx_scale(received_scale)
 
     if num_local_experts > 1 and received.shape[0] > 0:
         routed = npu_moe_init_routing(
