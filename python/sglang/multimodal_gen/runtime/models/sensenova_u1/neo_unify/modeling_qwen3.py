@@ -27,7 +27,12 @@ from transformers.utils.deprecation import deprecate_kwarg
 from sglang.multimodal_gen.runtime.platforms import current_platform
 from sglang.srt.layers.layernorm import RMSNorm
 
-from .generation_graph import GenerationGraph, generation_graph, write_generation_kv
+from .generation_graph import (
+    GenerationGraph,
+    generation_graph,
+    supports_generation_cache,
+    write_generation_kv,
+)
 from .transformers_compat import (
     causal_mask_kwargs,
     model_input_compat,
@@ -344,6 +349,14 @@ def make_qwen3_rms_norm(hidden_size: int, eps: float) -> RMSNorm:
     )
 
 
+def _generation_projection(proj, x, paired_cfg):
+    # Changing the row count can change the split-K reduction. Keep the
+    # attention and down projections at their original per-branch shapes.
+    if paired_cfg:
+        return torch.cat([proj(branch) for branch in x.chunk(2)])
+    return proj(x)
+
+
 class Qwen3MLP(nn.Module):
     def __init__(self, config):
         super().__init__()
@@ -395,12 +408,12 @@ class Qwen3MLP(nn.Module):
             npu_activation_ops.swiglu
         )
 
-    def forward(self, x):
+    def forward(self, x, paired_cfg=False):
         if self._use_npu_fused_mlp(x):
             gate_up = F.linear(x, self._pack_npu_gate_up_weights())
             return self.down_proj(npu_activation_ops.swiglu(gate_up))
-        down_proj = self.down_proj(self.act_fn(self.gate_proj(x)) * self.up_proj(x))
-        return down_proj
+        intermediate = self.act_fn(self.gate_proj(x)) * self.up_proj(x)
+        return _generation_projection(self.down_proj, intermediate, paired_cfg)
 
 
 def rotate_half(x):
@@ -904,7 +917,10 @@ class Qwen3Attention(nn.Module):
         # Flash layout:
         #   q/k/v: [B, S, H, D]
         # -----------------------------
-        query_states = self.q_proj_mot_gen(hidden_states).view(hidden_shape)
+        paired_cfg = kwargs.get("paired_cfg", False)
+        query_states = _generation_projection(
+            self.q_proj_mot_gen, hidden_states, paired_cfg
+        ).view(hidden_shape)
         query_states_t, query_states_hw = query_states.chunk(2, dim=-1)
         query_states_t = self.q_norm_mot_gen(query_states_t).transpose(
             1, 2
@@ -912,14 +928,18 @@ class Qwen3Attention(nn.Module):
         query_states_hw = self.q_norm_hw_mot_gen(query_states_hw).transpose(1, 2)
         query_states_h, query_states_w = query_states_hw.chunk(2, dim=-1)
 
-        key_states = self.k_proj_mot_gen(hidden_states).view(hidden_shape)
+        key_states = _generation_projection(
+            self.k_proj_mot_gen, hidden_states, paired_cfg
+        ).view(hidden_shape)
         key_states_t, key_states_hw = key_states.chunk(2, dim=-1)
         key_states_t = self.k_norm_mot_gen(key_states_t).transpose(1, 2)  # [B,H,S,D/2]
         key_states_hw = self.k_norm_hw_mot_gen(key_states_hw).transpose(1, 2)
         key_states_h, key_states_w = key_states_hw.chunk(2, dim=-1)
 
         value_states = (
-            self.v_proj_mot_gen(hidden_states).view(hidden_shape).transpose(1, 2)
+            _generation_projection(self.v_proj_mot_gen, hidden_states, paired_cfg)
+            .view(hidden_shape)
+            .transpose(1, 2)
         )  # [B,H,S,D]
 
         # RoPE
@@ -955,9 +975,8 @@ class Qwen3Attention(nn.Module):
             output = attend(
                 query_states, key_states, value_states, self.layer_idx, self.scaling
             )
-            return self.o_proj_mot_gen(
-                output.reshape(*input_shape, -1).contiguous()
-            ), None
+            output = output.reshape(*input_shape, -1).contiguous()
+            return _generation_projection(self.o_proj_mot_gen, output, paired_cfg), None
 
         update_cache = kwargs.get("update_cache", True)
 
@@ -1248,7 +1267,10 @@ class Qwen3DecoderLayer(GradientCheckpointingLayer):
         # Fully Connected
         residual = hidden_states
         hidden_states = self.post_attention_layernorm_mot_gen(hidden_states)
-        hidden_states = self.mlp_mot_gen(hidden_states)
+        if kwargs.get("paired_cfg"):
+            hidden_states = self.mlp_mot_gen(hidden_states, paired_cfg=True)
+        else:
+            hidden_states = self.mlp_mot_gen(hidden_states)
         hidden_states = residual + hidden_states
         return hidden_states
 
@@ -1467,15 +1489,8 @@ class Qwen3Model(Qwen3PreTrainedModel):
             and kwargs.get("update_cache") is False
             and use_cache
             and causal_mask_mapping == {"full_attention": None}
-            and past_key_values is not None
-            and len(past_key_values.layers) == len(self.layers)
-            and all(
-                getattr(layer, "flash_cache_layout", None) == "BSND"
-                and layer.flash_k_cache is not None
-                and layer.flash_v_cache is not None
-                and layer.flash_total_len
-                == layer.flash_prefix_len + hidden_states.shape[1]
-                for layer in past_key_values.layers
+            and supports_generation_cache(
+                past_key_values, len(self.layers), hidden_states.shape[1]
             )
         ):
             runner, warmup = active

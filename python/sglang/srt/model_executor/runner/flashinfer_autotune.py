@@ -102,6 +102,15 @@ def should_run_flashinfer_autotune(
     )
 
 
+def should_run_flashinfer_tuning_pass(
+    model_runner: ModelRunner, *, for_speculative_draft: bool = False
+) -> bool:
+    # Graph persistence never tunes: a pass would allocate inside the recorded layout.
+    return not get_foundry_adapter().enabled and should_run_flashinfer_autotune(
+        model_runner, for_speculative_draft=for_speculative_draft
+    )
+
+
 def _kernels_take_flashinfer_tactics(
     model_runner: ModelRunner, *, for_speculative_draft: bool
 ) -> bool:
@@ -180,18 +189,15 @@ def _kernels_take_flashinfer_tactics(
 def flashinfer_tactics_cache_for_persistence(
     model_runner: ModelRunner,
 ) -> Optional[str]:
-    """Tactics file Foundry archives on SAVE and replaces with the archived one on LOAD;
-    None without persistence or FlashInfer-tuned kernels."""
+    """Tactics Foundry SAVE reads: the managed store root or this rank's JSON file;
+    None without persistence or tuned kernels."""
     mr = model_runner
-    if (
-        not get_foundry_adapter().enabled
-        or mr.device != "cuda"
-        or not _kernels_take_flashinfer_tactics(
-            mr, for_speculative_draft=mr.is_draft_worker
-        )
+    if not get_foundry_adapter().enabled or not should_run_flashinfer_autotune(
+        mr, for_speculative_draft=mr.is_draft_worker
     ):
         return None
-    return str(flashinfer_autotune_cache_path(mr))
+    root = _process_managed_cache_root(mr)
+    return str(flashinfer_autotune_cache_path(mr) if root is None else root)
 
 
 def flashinfer_autotune_cache_path(model_runner: ModelRunner) -> Path:
@@ -425,26 +431,27 @@ def capture_with_flashinfer_replay(
 ) -> None:
     """Capture one decode shape from stored tactics, tuning any it lacks first."""
     if not uses_flashinfer_capture_replay(runner):
+        persisting = get_foundry_adapter().enabled
         capture()
+        if persisting and uses_flashinfer_capture_replay(runner):
+            # Foundry SAVE fell back and captured this shape with the default tactic;
+            # tune it so that the next SAVE finds it.
+            _tune_decode_shape(
+                store=_capture_store(runner.model_runner),
+                forward_fn=forward_fn,
+                post_warmup_hook=post_warmup_hook,
+            )
         return
 
-    # The process's own store, selected for these contexts only.
-    store = dict(
-        cache_root=_process_managed_cache_root(runner.model_runner),
-        cache_scope="context",
-        skip_ops=get_flashinfer_autotune_skip_ops(),
-    )
+    store = _capture_store(runner.model_runner)
     miss = _capture_strictly(store, capture)
     if miss is None:
         return
     logger.info("FlashInfer autotune: %s; tuning this decode shape.", miss)
     # The miss raised in an eager warmup or in capture, neither of which kept a graph.
-    try:
-        with _managed_autotune_v2(mode="tune", **store):
-            forward_fn()
-    finally:
-        if post_warmup_hook is not None:
-            post_warmup_hook()
+    _tune_decode_shape(
+        store=store, forward_fn=forward_fn, post_warmup_hook=post_warmup_hook
+    )
     miss = _capture_strictly(store, capture)
     if miss is None:
         return
@@ -455,6 +462,29 @@ def capture_with_flashinfer_replay(
         miss,
     )
     capture()
+
+
+def _capture_store(model_runner: ModelRunner) -> dict:
+    # The process's own store, selected for the capture contexts only.
+    return dict(
+        cache_root=_process_managed_cache_root(model_runner),
+        cache_scope="context",
+        skip_ops=get_flashinfer_autotune_skip_ops(),
+    )
+
+
+def _tune_decode_shape(
+    *,
+    store: dict,
+    forward_fn: Callable[[], object],
+    post_warmup_hook: Optional[Callable[[], None]],
+) -> None:
+    try:
+        with _managed_autotune_v2(mode="tune", **store):
+            forward_fn()
+    finally:
+        if post_warmup_hook is not None:
+            post_warmup_hook()
 
 
 def _capture_strictly(
@@ -665,6 +695,17 @@ def _json_cache_autotune(model_runner: ModelRunner):
         tuner.save_configs(str(autotune_cache))
 
 
+def _post_capture_kv_view_ctx(model_runner: ModelRunner):
+    """Expose only backed MLA pages to decode autotuning before finalize."""
+    from sglang.srt.mem_cache.memory_pool import MLATokenToKVPool
+
+    pool = model_runner.token_to_kv_pool
+    if not (isinstance(pool, MLATokenToKVPool) and pool.post_capture_active):
+        return empty_context()
+    decode_max_bs = get_exec().graph.cuda_graph_config.decode.max_bs or 1
+    return pool.backed_prefix_view(decode_max_bs * pool.page_size)
+
+
 @contextlib.contextmanager
 def autotune_dummy_run_ctx(model_runner: ModelRunner, buffers):
     """Run context of an autotune dummy forward: canary manager and varied token ids."""
@@ -674,7 +715,7 @@ def autotune_dummy_run_ctx(model_runner: ModelRunner, buffers):
         if (c := mr.canary_manager) is not None
         else empty_context()
     )
-    with canary_run_ctx:
+    with canary_run_ctx, _post_capture_kv_view_ctx(mr):
         input_ids = buffers.input_ids
         vocab_size = mr.model_config.vocab_size
         generator = torch.Generator().manual_seed(get_parallel().attn_dp_rank)
@@ -720,7 +761,7 @@ def maybe_flashinfer_autotune_speculative_draft(
     if (
         not mr.spec_algorithm.is_speculative()
         or not mr.is_draft_worker
-        or not should_run_flashinfer_autotune(mr, for_speculative_draft=True)
+        or not should_run_flashinfer_tuning_pass(mr, for_speculative_draft=True)
     ):
         return
 
@@ -773,6 +814,8 @@ def maybe_flashinfer_autotune_extend(
             tuned = prefill_autotune(
                 max(num_tokens, decode_num_tokens or 0), dtype=mr.dtype
             )
+        # Release the tuning buffers before graph capture measures free memory.
+        torch.cuda.empty_cache()
         if tuned:
             return
 

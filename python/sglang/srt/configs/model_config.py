@@ -205,13 +205,21 @@ def _hf_attr(config, name):
     return getattr(config, name, None)
 
 
-def is_pixtral_mistral_large_4(config) -> bool:
+def _is_pixtral_mistral_large_4(config) -> bool:
     """A Pixtral host whose language model is Mistral Large 4."""
     if _hf_arch(config) != "PixtralForConditionalGeneration":
         return False
     text_config = _hf_attr(config, "text_config")
     return (
         text_config is not None and _hf_arch(text_config) == "MistralLarge4ForCausalLM"
+    )
+
+
+def is_mistral_large_4(config) -> bool:
+    return (
+        _hf_arch(config) == "MistralLarge4ForCausalLM"
+        or _hf_attr(config, "model_type") == "mistral_large_4"
+        or _is_pixtral_mistral_large_4(config)
     )
 
 
@@ -1337,7 +1345,7 @@ class ModelConfig:
         )
         self.is_multimodal_breakable_cuda_graph_supported = enable_multimodal and (
             is_multimodal_breakable_cuda_graph_supported(self.hf_config.architectures)
-            or is_pixtral_mistral_large_4(self.hf_config)
+            or _is_pixtral_mistral_large_4(self.hf_config)
         )
 
     def _config_draft_model(self):
@@ -1522,6 +1530,13 @@ class ModelConfig:
         ):
             self.hf_config = self.hf_text_config
             self.hf_config.architectures = ["Step3p5MTP"]
+        if is_draft_model and self.hf_config.architectures[0] in (
+            "Step5ForCausalLM",
+            "Step5ForConditionalGeneration",
+        ):
+            self.hf_config = copy.deepcopy(self.hf_text_config)
+            self.hf_text_config = self.hf_config
+            self.hf_config.architectures = ["Step5MTP"]
         if is_draft_model and self.hf_config.architectures[0] in [
             "BailingMoeV2ForCausalLM",
             "BailingMoeForCausalLM",
@@ -2604,6 +2619,8 @@ class ModelConfig:
             "w8a8_int8": ["compressed-tensors", "compressed_tensors"],
             "w8a8_fp8": ["compressed-tensors", "compressed_tensors"],
             "auto-round-int8": ["compressed-tensors", "compressed_tensors"],
+            # AutoRound's llm_compressor export writes quant_method="compressed-tensors".
+            "auto-round": ["compressed-tensors", "compressed_tensors"],
         }
         if self.quantization is not None:
             self.quantization = self.quantization.lower()
@@ -3436,6 +3453,13 @@ def get_hybrid_layer_ids(
     elif "Step3p5MTP" in model_architectures:
         swa_attention_layer_ids = [0]
         full_attention_layer_ids = []
+    elif "Step5MTP" in model_architectures:
+        swa_attention_layer_ids = list(hf_text_config.mtp_local_layer_ids)
+        full_attention_layer_ids = [
+            depth
+            for depth in range(hf_text_config.num_nextn_predict_layers)
+            if depth not in swa_attention_layer_ids
+        ]
     elif (
         "BeamForCausalLM" in model_architectures
         or "Gemma4ForCausalLM" in model_architectures
