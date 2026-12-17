@@ -337,6 +337,15 @@ class TestGemm(CustomTestCase):
             torch.ops.sgl_kernel.float8_linear_prepack_cpu(
                 torch.empty(32, 0).to(torch.float8_e4m3fn), torch.rand(32, 0)
             )
+        with self.assertRaisesRegex(RuntimeError, "positive input feature dimension"):
+            torch.ops.sgl_kernel.float8_linear_cpu(
+                torch.empty(2, 0, dtype=weight.dtype),
+                torch.ones(2),
+                weight[:, :0],
+                scales,
+                None,
+                torch.bfloat16,
+            )
 
         # bias length and strided inputs are validated by the packed GEMM
         packed_weight, packed_scales = torch.ops.sgl_kernel.float8_linear_prepack_cpu(
@@ -612,7 +621,7 @@ class TestFp8LinearAutoSelect(CustomTestCase):
             self.assertTrue(cpu_has_amx_support())
 
     def test_w8a8_checkpoint_reload(self):
-        """A second checkpoint must load into the original shards, not packed tiles."""
+        """Reloading one layer must not change another layer's weights or scales."""
         for block in ([128, 128], None):
             with self.subTest(block=block):
                 method = Fp8LinearMethod(
@@ -641,13 +650,21 @@ class TestFp8LinearAutoSelect(CustomTestCase):
                 with mock.patch.object(
                     fp8_module, "cpu_fp8_w8a8_available", return_value=True
                 ):
+                    untouched, _ = self._run(method.quant_config, w8a8=True)
+                    probe = torch.randn_like(x)
+                    expected = method.apply(untouched, probe)
                     for value in (1, 2):
+                        method.restore_weights_before_loading(untouched)
                         method.restore_weights_before_loading(layer)
                         checkpoint["weight"].fill_(value)
                         for name, param in layer.named_parameters():
                             self.assertEqual(param.shape, checkpoint[name].shape)
                             param.weight_loader(param, checkpoint[name])
                         method.process_weights_after_loading(layer)
+                        method.process_weights_after_loading(untouched)
+                        torch.testing.assert_close(
+                            method.apply(untouched, probe), expected, atol=0, rtol=0
+                        )
                         out = method.apply(layer, x)
                         torch.testing.assert_close(
                             out, torch.full_like(out, value * self.K)

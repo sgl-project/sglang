@@ -1423,20 +1423,22 @@ class Fp8LinearMethod(LinearMethodBase):
         if not _is_cpu or layer.weight.ndim != 4:
             return
 
-        # Reuse packed storage for the incoming checkpoint, keeping shard loaders.
+        # Undo float8_linear_prepack_cpu's VNNI4 tiles even for layers skipped by a filtered update.
         nc, kc, block_k, block_n = layer.weight.shape
         n, k = nc * block_n, kc * block_k
-        layer.weight.data = layer.weight.data.view(n, k)
-        unset = torch.finfo(torch.float32).min
+        layer.weight.data = (
+            layer.weight.data.view(nc, kc, block_k // 4, block_n, 4)
+            .permute(0, 3, 1, 2, 4)
+            .reshape(n, k)
+        )
         if self.block_quant:
-            group_n, group_k = self.weight_block_size
-            shape = ((n + group_n - 1) // group_n, k // group_k)
-            layer.weight_scale_inv.data = layer.weight_scale_inv.new_full(shape, unset)
+            group_n, _ = self.weight_block_size
+            scales = layer.weight_scale_inv.data.transpose(1, 2).reshape(n, -1)
+            layer.weight_scale_inv.data = scales[::group_n].contiguous()
             layer.use_f8f8 = False
         else:
-            shape = (len(layer.logical_widths),)
-            layer.weight_scale.data = layer.weight_scale.new_full(shape, unset)
-            layer.input_scale.data = layer.input_scale.new_full(shape, unset)
+            layer.weight_scale.data = layer.cpu_w8a8_weight_scales
+            layer.input_scale.data = layer.cpu_w8a8_input_scales
             layer.cpu_static_w8a8 = False
 
     def _use_cpu_static_w8a8(self, layer: Module) -> bool:
@@ -1473,6 +1475,13 @@ class Fp8LinearMethod(LinearMethodBase):
             q_weight, packed_scale = float8_linear_prepack_cpu(
                 weight, weight_scale.repeat(weight.size(0))
             )
+            # Requantized shards share one scale; retain unset slots for fused checkpoints.
+            layer.cpu_w8a8_weight_scales = torch.where(
+                layer.weight_scale == torch.finfo(torch.float32).min,
+                layer.weight_scale.data,
+                weight_scale,
+            )
+            layer.cpu_w8a8_input_scales = layer.input_scale.data
             layer.weight.data = q_weight
             layer.weight_scale.data = packed_scale
             layer.input_scale.data = layer.input_scale.max()

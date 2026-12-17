@@ -704,6 +704,7 @@ at::Tensor float8_linear_impl(
     const at::Tensor& weight_scales,
     const std::optional<at::Tensor>& bias_in,
     at::ScalarType output_dtype) {
+  TORCH_CHECK(input.dim() > 0 && input.size(-1) > 0, "FP8 linear requires a positive input feature dimension.");
   const auto bias = bias_as_float(bias_in);
   int64_t N = weight.dim() == 4 ? weight.size(0) * weight.size(-1) : weight.size(0);
   int act_quant_mode = input_scales.numel() == 1                                ? PER_TENSOR
