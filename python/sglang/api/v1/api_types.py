@@ -4276,6 +4276,7 @@ class GetServerInfoResponse(msgspec.Struct, kw_only=True, frozen=True):
     skip_tokenizer_init: bool = False
     num_reserved_tokens: int = 0
     instance_id: str = ""
+    proto_version: str = ""
 
     @classmethod
     def from_json_value(cls, value: Any) -> "GetServerInfoResponse":
@@ -4310,6 +4311,7 @@ class DeploymentInfo(msgspec.Struct, kw_only=True, frozen=True):
     hicache_host_total_tokens: Optional[int] = None
     kv_event_sources: List[KvEventSource] = []
     node_listeners: List[NodeRustListener] = []
+    grpc_kv_events_block_size: Optional[int] = None
 
     @classmethod
     def from_json_value(cls, value: Any) -> "DeploymentInfo":
@@ -12175,6 +12177,8 @@ def decode_GetServerInfoResponse(value: Any) -> GetServerInfoResponse:
             kw["num_reserved_tokens"] = _expect_uint(x, expected="u64")
         elif key == "instance_id":
             kw["instance_id"] = _expect_str(x, expected="a string")
+        elif key == "proto_version":
+            kw["proto_version"] = _expect_str(x, expected="a string")
     return GetServerInfoResponse(**kw)
 
 
@@ -12199,6 +12203,7 @@ def encode_GetServerInfoResponse(v: GetServerInfoResponse) -> Dict[str, Any]:
     d["skip_tokenizer_init"] = v.skip_tokenizer_init
     d["num_reserved_tokens"] = v.num_reserved_tokens
     d["instance_id"] = v.instance_id
+    d["proto_version"] = v.proto_version
     return d
 
 
@@ -12246,6 +12251,8 @@ def decode_DeploymentInfo(value: Any) -> DeploymentInfo:
             kw["kv_event_sources"] = [] if x is None else [decode_KvEventSource(e) for e in _expect_seq(x, expected="a sequence")]
         elif key == "node_listeners":
             kw["node_listeners"] = [] if x is None else [decode_NodeRustListener(e) for e in _expect_seq(x, expected="a sequence")]
+        elif key == "grpc_kv_events_block_size":
+            kw["grpc_kv_events_block_size"] = None if x is None else _expect_uint(x, expected="u32")
     return DeploymentInfo(**kw)
 
 
@@ -12282,6 +12289,8 @@ def encode_DeploymentInfo(v: DeploymentInfo) -> Dict[str, Any]:
         d["kv_event_sources"] = [encode_KvEventSource(e) for e in v.kv_event_sources]
     if v.node_listeners:
         d["node_listeners"] = [encode_NodeRustListener(e) for e in v.node_listeners]
+    if v.grpc_kv_events_block_size is not None:
+        d["grpc_kv_events_block_size"] = v.grpc_kv_events_block_size
     return d
 
 

@@ -50,8 +50,8 @@ export const DeepSeekR1BasicDeployment = () => {
       title: 'A3 deployment',
       condition: (values) => values.hardware === 'ascend-a3',
       items: [
-        { id: 'colocated', label: '1×A3 · PD co-located', default: true },
-        { id: 'pd2node', label: '2×A3 · PD disaggregated', default: false },
+        { id: 'colocated', label: '1×A3, PD co-located', default: true },
+        { id: 'pd2node', label: '2×A3, PD disaggregated', default: false },
       ],
     },
     ascendRole: {
@@ -340,6 +340,7 @@ export const DeepSeekR1BasicDeployment = () => {
         ? 'Conexis/DeepSeek-R1-0528-Channel-INT8'
         : 'deepseek-ai/DeepSeek-R1-0528';
 
+    const notes = [];
     let command = 'python3 -m sglang.launch_server \\\n';
     command += `  --model-path ${modelPath}`;
 
@@ -366,12 +367,13 @@ export const DeepSeekR1BasicDeployment = () => {
     }
 
     if (!isXeon) {
-      command += ' \\\n  --enable-symm-mem # Optional: improves performance, but may be unstable';
+      notes.push('# Optional: --enable-symm-mem improves performance, but may be unstable');
+      command += ' \\\n  --enable-symm-mem';
     }
 
     if (hardware === 'b200' || (hardware === 'mi355x' && quantization === 'fp8')) {
-      command +=
-        ' \\\n  --kv-cache-dtype fp8_e4m3 # Optional: enables fp8 kv cache and fp8 attention kernels to improve performance';
+      notes.push('# Optional: --kv-cache-dtype fp8_e4m3 enables FP8 KV cache and FP8 attention kernels');
+      command += ' \\\n  --kv-cache-dtype fp8_e4m3';
     }
 
     if (hardware === 'b300') {
@@ -402,7 +404,7 @@ export const DeepSeekR1BasicDeployment = () => {
         ' \\\n  --chat-template examples/chat_template/tool_chat_template_deepseekr1.jinja';
     }
 
-    return command;
+    return notes.length ? `${notes.join('\n')}\n${command}` : command;
   };
 
   const getUpdatedValues = (prev, optionName, value) => {
@@ -494,20 +496,20 @@ export const DeepSeekR1BasicDeployment = () => {
   };
   const cardStyle = {
     padding: '8px 12px',
-    border: `1px solid ${isDark ? '#374151' : '#e5e7eb'}`,
-    borderLeft: `3px solid ${isDark ? '#E85D4D' : '#D45D44'}`,
+    border: `1px solid ${isDark ? '#323232' : '#e5e5e5'}`,
+    borderLeft: '3px solid #D45D44',
     borderRadius: '4px',
     display: 'flex',
     alignItems: 'center',
     gap: '12px',
-    background: isDark ? '#1f2937' : '#fff',
+    background: isDark ? '#242424' : '#ffffff',
   };
   const titleStyle = {
     fontSize: '13px',
     fontWeight: '600',
     minWidth: '140px',
     flexShrink: 0,
-    color: isDark ? '#e5e7eb' : 'inherit',
+    color: isDark ? '#ededed' : 'inherit',
   };
   const itemsStyle = {
     display: 'flex',
@@ -519,7 +521,7 @@ export const DeepSeekR1BasicDeployment = () => {
   };
   const labelBaseStyle = {
     padding: '4px 10px',
-    border: `1px solid ${isDark ? '#9ca3af' : '#d1d5db'}`,
+    border: `1px solid ${isDark ? '#3f3f3f' : '#d4d4d4'}`,
     borderRadius: '3px',
     cursor: 'pointer',
     display: 'inline-flex',
@@ -533,8 +535,8 @@ export const DeepSeekR1BasicDeployment = () => {
     minWidth: '45px',
     textAlign: 'center',
     flex: 1,
-    background: isDark ? '#374151' : '#fff',
-    color: isDark ? '#e5e7eb' : 'inherit',
+    background: isDark ? '#181818' : '#ffffff',
+    color: isDark ? '#ededed' : 'inherit',
   };
   const checkedStyle = {
     background: '#D45D44',
@@ -556,28 +558,28 @@ export const DeepSeekR1BasicDeployment = () => {
     flex: 1,
     padding: '8px 10px',
     borderRadius: '4px',
-    border: `1px solid ${isDark ? '#4b5563' : '#d1d5db'}`,
-    background: isDark ? '#111827' : '#fff',
-    color: isDark ? '#e5e7eb' : '#111827',
+    border: `1px solid ${isDark ? '#3f3f3f' : '#d4d4d4'}`,
+    background: isDark ? '#181818' : '#ffffff',
+    color: isDark ? '#ededed' : '#171717',
     fontSize: '13px',
   };
   const commandDisplayStyle = {
     flex: 1,
     padding: '12px 16px',
-    background: isDark ? '#111827' : '#f5f5f5',
+    background: isDark ? '#141415' : '#f5f5f5',
     borderRadius: '6px',
     fontFamily: "'Menlo', 'Monaco', 'Courier New', monospace",
     fontSize: '12px',
     lineHeight: '1.5',
-    color: isDark ? '#e5e7eb' : '#374151',
+    color: isDark ? '#ededed' : '#171717',
     whiteSpace: 'pre-wrap',
     overflowX: 'auto',
     margin: 0,
-    border: `1px solid ${isDark ? '#374151' : '#e5e7eb'}`,
+    border: `1px solid ${isDark ? '#323232' : '#e5e5e5'}`,
   };
 
   return (
-    <div style={containerStyle} className="not-prose">
+    <div style={containerStyle} className="not-prose sg-command-visualizer sg-legacy-plate">
       {Object.entries(options).map(([key, option]) => {
         if (option.condition && !option.condition(values)) {
           return null;
