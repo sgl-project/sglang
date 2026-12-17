@@ -6,6 +6,8 @@ from typing import TYPE_CHECKING
 
 import msgspec
 
+from sglang.benchmark.result_table import print_rows, print_section
+
 if TYPE_CHECKING:
     from sglang.benchmark.traffic_requests import RequestFuncOutput
 
@@ -55,14 +57,15 @@ def calculate_goodput(
 
 def print_goodput(goodput: GoodputMetrics) -> None:
     slos = " ".join(f"{name}:{slo:g}" for name, slo in goodput.goodput_slos_ms.items())
-    print("{s:{c}^{n}}".format(s="Goodput", n=50, c="-"))
-    print("{:<40} {:<10}".format("SLOs (ms):", slos))
-    print(
-        "{:<40} {:<10.2f}".format("Request goodput (req/s):", goodput.request_goodput)
+    print_section("Goodput")
+    print_rows(
+        [
+            ("SLOs (ms):", slos, ""),
+            ("Request goodput (req/s):", goodput.request_goodput, ".2f"),
+            ("SLO attainment (%):", goodput.slo_attainment * 100, ".2f"),
+        ]
+        + [
+            (f"{name.upper()} SLO attainment (%):", attainment * 100, ".2f")
+            for name, attainment in goodput.slo_attainment_by_metric.items()
+        ]
     )
-    print(
-        "{:<40} {:<10.2f}".format("SLO attainment (%):", goodput.slo_attainment * 100)
-    )
-    for name, attainment in goodput.slo_attainment_by_metric.items():
-        label = f"{name.upper()} SLO attainment (%):"
-        print("{:<40} {:<10.2f}".format(label, attainment * 100))
