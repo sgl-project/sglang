@@ -814,3 +814,21 @@ def test_flux1_schnell_protected_fields_keep_their_defaults(
         **{field: value},
     )
     assert getattr(params, field) == expected
+
+
+@pytest.mark.parametrize(
+    "index_class, expected",
+    [
+        ("CogVideoXPipeline", "T2V"),
+        ("AnimateDiffPipeline", "T2V"),
+        ("CogVideoXImageToVideoPipeline", "I2V"),
+        ("StableVideoDiffusionPipeline", "I2V"),
+        ("SomeImagePipeline", "T2I"),
+    ],
+)
+def test_diffusers_fallback_infers_video_task_from_pipeline_class(
+    tmp_path, index_class, expected
+):
+    ckpt = _checkpoint_dir(tmp_path, index_class=index_class)
+    info = registry.get_model_info(ckpt, backend="diffusers")
+    assert info.pipeline_config_cls.task_type.name == expected
