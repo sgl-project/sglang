@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Restricted pickle decoding for the HTTP frontend -> diffusion head hop.
+"""Restricted pickle decoding for diffusion head and input encoder requests.
 
 This is an internal transport, not an authenticated public API. Only the server's
 configured sampling contract is added to the shared tensor/container allowlist.
@@ -91,6 +91,15 @@ class RequestUnpickler(SafeUnpickler):
     def __init__(self, data: bytes, allowed_globals: dict[tuple[str, str], object]):
         super().__init__(io.BytesIO(data))
         self._request_globals = allowed_globals
+
+    def load_single(self):
+        """Read the scalar or one-element list sent by the frontend."""
+        value = self.load()
+        if not isinstance(value, list):
+            return value
+        if len(value) != 1:
+            raise ValueError("Disaggregated serving expects exactly one request")
+        return value[0]
 
     def find_class(self, module, name):
         key = (module, name)
