@@ -2204,6 +2204,12 @@ class TestHeteroTpSwaStateTransfer(CustomTestCase):
     TOPOLOGIES = [(2, 4, 8), (4, 2, 8), (1, 4, 2), (8, 2, 4), (2, 8, 4)]
     # A TP-up gather from prefill ranks that replicate KV heads.
     MOONCAKE_TOPOLOGIES = TOPOLOGIES + [(4, 8, 2)]
+    # (prefill attn TP, decode attn TP, draft KV heads), TP-up only; (1, 4, 2)
+    # and (2, 8, 4) replicate draft KV heads across decode ranks.
+    RING_TOPOLOGIES = [(1, 2, 2), (2, 4, 8), (1, 4, 2), (2, 8, 4), (4, 8, 8)]
+    # Ring row 0 is a position a rank does not own, so only positions 0 and 2 move.
+    SRC_RING_ROWS = [4, 0, 1, 5]
+    DST_RING_ROWS = [2, 3, 5, 0]
 
     @staticmethod
     def _rank_heads(rank, tp_size, total_heads):
@@ -2231,7 +2237,16 @@ class TestHeteroTpSwaStateTransfer(CustomTestCase):
         return info.target_tp_ranks
 
     def _send_mooncake(
-        self, memory, prefill, dst_rank, decode_tp, dst_ptrs, item_len, expect_rc=0
+        self,
+        memory,
+        prefill,
+        dst_rank,
+        decode_tp,
+        dst_ptrs,
+        item_len,
+        src_items,
+        dst_items,
+        expect_rc=0,
     ):
         def copy_blocks(session_id, blocks):
             for src, dst, length in blocks:
@@ -2250,7 +2265,7 @@ class TestHeteroTpSwaStateTransfer(CustomTestCase):
             sessions=("decode",),
         )
         req = SimpleNamespace(
-            room=7, mooncake_session_id="decode", dst_state_indices=[self.DST_PAGES]
+            room=7, mooncake_session_id="decode", dst_state_indices=[dst_items]
         )
         dst_info = SimpleNamespace(
             dst_state_data_ptrs=[dst_ptrs],
@@ -2262,11 +2277,21 @@ class TestHeteroTpSwaStateTransfer(CustomTestCase):
         )
         with concurrent.futures.ThreadPoolExecutor(1) as executor:
             rc = prefill.maybe_send_extra(
-                req, [np.array(self.SRC_PAGES, dtype=np.int32)], executor, dst_info
+                req, [np.array(src_items, dtype=np.int32)], executor, dst_info
             )
         self.assertEqual(rc, expect_rc)
 
-    def _send_nixl(self, memory, prefill, dst_rank, decode_tp, dst_ptrs, item_len):
+    def _send_nixl(
+        self,
+        memory,
+        prefill,
+        dst_rank,
+        decode_tp,
+        dst_ptrs,
+        item_len,
+        src_items,
+        dst_items,
+    ):
         attach_nixl_transport(
             prefill,
             _MemcpyNixlAgent(memory),
@@ -2280,9 +2305,9 @@ class TestHeteroTpSwaStateTransfer(CustomTestCase):
         handles = list(
             prefill.maybe_send_extra(
                 "decode",
-                [np.array(self.SRC_PAGES, dtype=np.int32)],
+                [np.array(src_items, dtype=np.int32)],
                 [dst_ptrs],
-                [self.DST_PAGES],
+                [dst_items],
                 decode_tp,
                 decode_tp_rank=dst_rank,
                 dst_state_item_lens=[[item_len] * len(dst_ptrs)],
@@ -2291,7 +2316,15 @@ class TestHeteroTpSwaStateTransfer(CustomTestCase):
         self.assertEqual(len(handles), 1)
 
     def _prefill_manager(
-        self, *, backend, src_rank, prefill_tp, total_heads, src_ptrs, item_len
+        self,
+        *,
+        backend,
+        src_rank,
+        prefill_tp,
+        total_heads,
+        src_ptrs,
+        item_len,
+        state_type=StateType.SWA,
     ):
         prefill = object.__new__(backend)
         prefill.attn_tp_size = prefill_tp
@@ -2303,61 +2336,92 @@ class TestHeteroTpSwaStateTransfer(CustomTestCase):
             page_size=self.PAGE_SIZE,
             total_kv_head_num=total_heads,
             prefill_start_layer=0,
-            state_types=[StateType.SWA],
+            state_types=[state_type],
             state_data_ptrs=[src_ptrs],
             state_item_lens=[[item_len] * len(src_ptrs)],
             state_dim_per_tensor=[[]],
             state_layer_ids=[[]],
             swa_kv_cache_layout="nhd",
         )
+        if state_type == StateType.DRAFT_RING:
+            # Differs from the draft's, so slicing the ring by the target's heads fails.
+            prefill.kv_args.total_kv_head_num = 2 * total_heads
+            prefill.kv_args.draft_kv_ring_paged = True
+            prefill.kv_args.draft_kv_ring_head_num = total_heads // prefill_tp
         prefill._gathers_tp_up_state = True
         prefill._tp_up_direct_write = False
         prefill._tp_up_scratch = None
         return prefill
 
-    def _pool_shape(self, tp_size, total_heads):
-        # [rank, entry, page, token, local head, byte]
+    def _pool_shape(self, tp_size, total_heads, tokens_per_item=PAGE_SIZE):
+        # [rank, entry, page or ring row, token, local head, byte]
         heads = len(self._rank_heads(rank=0, tp_size=tp_size, total_heads=total_heads))
         return (
             tp_size,
             self.NUM_ENTRIES,
             self.NUM_PAGES,
-            self.PAGE_SIZE,
+            tokens_per_item,
             heads,
             self.HEAD_BYTES,
         )
 
-    def _check_transfer(self, backend, send, prefill_tp, decode_tp, total_heads):
+    def _check_transfer(
+        self,
+        backend,
+        send,
+        prefill_tp,
+        decode_tp,
+        total_heads,
+        state_type=StateType.SWA,
+    ):
+        if state_type == StateType.DRAFT_RING:
+            src_items, dst_items, tokens_per_item = (
+                self.SRC_RING_ROWS,
+                self.DST_RING_ROWS,
+                1,
+            )
+            sent = [i for i, rows in enumerate(zip(src_items, dst_items)) if all(rows)]
+        else:
+            src_items, dst_items = self.SRC_PAGES, self.DST_PAGES
+            tokens_per_item = self.PAGE_SIZE
+            sent = list(range(len(src_items)))
         rng = np.random.default_rng(0)
-        window_shape = (self.NUM_ENTRIES, len(self.SRC_PAGES), self.PAGE_SIZE)
+        window_shape = (self.NUM_ENTRIES, len(src_items), tokens_per_item)
         window = rng.integers(
             0, 256, window_shape + (total_heads, self.HEAD_BYTES), dtype=np.uint8
         )
-        src_shape = self._pool_shape(tp_size=prefill_tp, total_heads=total_heads)
-        dst_shape = self._pool_shape(tp_size=decode_tp, total_heads=total_heads)
+        src_shape = self._pool_shape(
+            tp_size=prefill_tp, total_heads=total_heads, tokens_per_item=tokens_per_item
+        )
+        dst_shape = self._pool_shape(
+            tp_size=decode_tp, total_heads=total_heads, tokens_per_item=tokens_per_item
+        )
         src_bytes = int(np.prod(src_shape))
         dst_bytes = int(np.prod(dst_shape))
-        # Prefill pages outside the window hold bytes a wrong page stride copies.
+        # Prefill pages outside the window hold bytes a wrong page stride copies,
+        # and decode rows a transfer must not write hold bytes it would overwrite.
         memory = np.concatenate(
             [
-                rng.integers(0, 256, src_bytes, dtype=np.uint8),
-                np.zeros(dst_bytes + self.SCRATCH_BYTES, dtype=np.uint8),
+                rng.integers(0, 256, src_bytes + dst_bytes, dtype=np.uint8),
+                np.zeros(self.SCRATCH_BYTES, dtype=np.uint8),
             ]
         )
         src_pools = memory[:src_bytes].reshape(src_shape)
         dst_pools = memory[src_bytes : src_bytes + dst_bytes].reshape(dst_shape)
         scratch = self._MemoryScratch(memory, src_bytes + dst_bytes, self.SCRATCH_BYTES)
-        expected = np.zeros_like(dst_pools)
+        expected = dst_pools.copy()
         for rank in range(prefill_tp):
             heads = self._rank_heads(
                 rank=rank, tp_size=prefill_tp, total_heads=total_heads
             )
-            src_pools[rank][:, self.SRC_PAGES] = window[..., heads, :]
+            src_pools[rank][:, src_items] = window[..., heads, :]
         for rank in range(decode_tp):
             heads = self._rank_heads(
                 rank=rank, tp_size=decode_tp, total_heads=total_heads
             )
-            expected[rank][:, self.DST_PAGES] = window[..., heads, :]
+            expected[rank][:, [dst_items[i] for i in sent]] = window[:, sent][
+                ..., heads, :
+            ]
 
         src_item_len = int(np.prod(src_shape[3:]))
         dst_item_len = int(np.prod(dst_shape[3:]))
@@ -2381,6 +2445,7 @@ class TestHeteroTpSwaStateTransfer(CustomTestCase):
                     total_heads=total_heads,
                     src_ptrs=src_ptrs,
                     item_len=src_item_len,
+                    state_type=state_type,
                 )
                 prefill._tp_up_scratch = self._scratch_pool(scratch)
                 with patch(
@@ -2394,6 +2459,8 @@ class TestHeteroTpSwaStateTransfer(CustomTestCase):
                         decode_tp=decode_tp,
                         dst_ptrs=dst_ptrs,
                         item_len=dst_item_len,
+                        src_items=src_items,
+                        dst_items=dst_items,
                     )
 
         np.testing.assert_array_equal(dst_pools, expected)
@@ -3074,6 +3141,20 @@ class TestHeteroTpSwaStateTransfer(CustomTestCase):
                         decode_tp=decode_tp,
                         total_heads=total_heads,
                     )
+
+    def test_decode_ranks_receive_their_heads_of_the_draft_ring(self):
+        for prefill_tp, decode_tp, total_heads in self.RING_TOPOLOGIES:
+            with self.subTest(
+                prefill_tp=prefill_tp, decode_tp=decode_tp, total_heads=total_heads
+            ):
+                self._check_transfer(
+                    backend=MooncakeKVManager,
+                    send=self._send_mooncake,
+                    prefill_tp=prefill_tp,
+                    decode_tp=decode_tp,
+                    total_heads=total_heads,
+                    state_type=StateType.DRAFT_RING,
+                )
 
     def test_unsliceable_layouts_are_rejected(self):
         prefill = object.__new__(CommonKVManager)
