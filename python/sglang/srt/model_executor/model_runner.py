@@ -1242,6 +1242,7 @@ class ModelRunner:
 
         self.init_routed_experts_capturer()
         self.init_indexer_capturer()
+        install_npu_megakernel(self)
 
         self.graph_shared_output = None
         # Set once real decode CUDA graphs are captured (makes on-flip role-switch
@@ -1427,7 +1428,6 @@ class ModelRunner:
         self.attn_backend = backends.attn_backend
         self.runner_ids.bind_and_verify_backends([self.attn_backend])
         check_verify_scratch_writers(self)
-        install_npu_megakernel(self)
 
         if get_parallel().dcp_enabled and get_parallel().dcp_replicate_q_proj:
             self._prepare_replicated_q_proj()
