@@ -346,6 +346,15 @@ class RegionSwap(msgspec.Struct, frozen=True, kw_only=True):
     # No implicit padding, inferred pointers, mutable state or opaque tails.
     template_chain: tuple[tuple[TemplateArg, ...], ...] = ()
     source_modules: tuple[int, ...] = ()
+    # Alternative implementations that passed the same samples as the primary
+    # launcher. Never use this to learn an unseen fingerprint during apply.
+    verified_variants: dict[str, tuple[str, ...]] = {}
+
+    def accepts_launch(self, signature: str, launch: str) -> bool:
+        return signature in self.verified and (
+            launch == self.verified[signature]
+            or launch in self.verified_variants.get(signature, ())
+        )
 
     @property
     def templated(self) -> bool:
@@ -384,6 +393,16 @@ class RegionSwap(msgspec.Struct, frozen=True, kw_only=True):
             return "wrong region verification mode"
         if any(sig not in self.verified for sig in signatures):
             return "not all recorded I/O signatures passed the canary"
+        if self.verified_variants:
+            if not (self.templated or self.scratch_bytes) or self.schedule_only:
+                return "launch variants require a template or a scratch fingerprint"
+            for sig, variants in self.verified_variants.items():
+                primary = self.verified.get(sig)
+                if not primary or any(
+                    fp.rpartition(":")[0] != primary.rpartition(":")[0]
+                    for fp in variants
+                ):
+                    return "launch variant differs from the verified mode"
         private_prefix = None
         if self.private_modules is not None:
             src, dst = self.private_modules

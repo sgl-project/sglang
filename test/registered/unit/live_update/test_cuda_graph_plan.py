@@ -67,6 +67,24 @@ def _swap(**kw) -> KernelSwap:
 
 
 class TestTemplateArgs(CustomTestCase):
+    def test_variants_are_scoped_to_the_verified_signature_and_mode(self):
+        swap = RegionSwap(
+            region="abs",
+            scratch_bytes=256,
+            verified={"a": "scratch:256:first", "b": "scratch:256:second"},
+            verified_variants={"a": ("scratch:256:alternate",)},
+        )
+        restored = msgspec.json.decode(msgspec.json.encode(swap), type=RegionSwap)
+        self.assertIsNone(restored.refusal(["a", "b"]))
+        self.assertTrue(restored.accepts_launch("a", "scratch:256:alternate"))
+        self.assertTrue(restored.accepts_launch("a", "scratch:256:first"))
+        self.assertFalse(restored.accepts_launch("b", "scratch:256:alternate"))
+        self.assertFalse(restored.accepts_launch("a", "scratch:256:second"))
+        self.assertFalse(restored.accepts_launch("c", "scratch:256:alternate"))
+        for variants in ({"a": ("scratch:512:alternate",)}, {"c": ("scratch:256:x",)}):
+            bad = msgspec.structs.replace(swap, verified_variants=variants)
+            self.assertIn("variant", bad.refusal(["a"]))
+
     def test_normalize_only_declared_alignment_gaps(self):
         raw = (91).to_bytes(8, "little") + b"\x03\x00\x00\x00" + b"fake"
         args = arguments.OwnedArgs.bind_template((raw,), ())

@@ -28,6 +28,7 @@ from sglang.srt.live_update.cuda_graph.probe import (  # noqa: E402
     verify_swap,
 )
 from sglang.srt.live_update.cuda_graph.rank import graph_swaps  # noqa: E402
+from sglang.srt.live_update.cuda_graph.region_swap import _check_region_tensor  # noqa: E402
 from sglang.srt.live_update.cuda_graph.registry import (  # noqa: E402
     OpSite,
     TensorMeta,
@@ -61,6 +62,67 @@ PLAN = rpc._kernel_plan(PARAMS)
 
 
 class TestGraphCoordination(CustomTestCase):
+    def test_region_output_tolerance_only_accepts_bounded_finite_error(self):
+        want = torch.tensor([0.0, 100.0])
+        got = torch.tensor([0.001, 100.5])
+        with self.assertRaisesRegex(ValueError, "max_abs=0.5, max_rel=inf"):
+            _check_region_tensor(got, want, "out")
+        _check_region_tensor(got, want, "out", (0.002, 0.005))
+        with self.assertRaisesRegex(ValueError, "max_abs"):
+            _check_region_tensor(got, want, "out", (0.002, 0.001))
+        for v in (float("inf"), float("nan")):
+            with self.assertRaisesRegex(ValueError, "non-finite"):
+                t = torch.tensor([v])
+                _check_region_tensor(t, t, "out", (1.0, 1.0))
+        with self.assertRaisesRegex(ValueError, "byte-exact"):
+            _check_region_tensor(got.int(), want.int(), "ids", (1, 1))
+        with self.assertRaisesRegex(ValueError, "max_abs=0"):
+            _check_region_tensor(torch.tensor([-0.0]), torch.tensor([0.0]), "state")
+
+    def test_invalid_region_tolerance_is_refused_before_capture(self):
+        swap = RegionSwap(region="test", communication=KernelCommunication.LOCAL)
+        for policy in (
+            {-1: (0, 1)},
+            {0: (0, float("nan"))},
+            {0: (True, 0)},
+            {0: (-1, 0)},
+            {0: (0, float("inf"))},
+        ):
+            with self.assertRaisesRegex(GraphUpdateRefused, "nonnegative"):
+                verify_region_swap(swap, abs, abs, [], output_tolerances=policy)
+
+    def test_region_variants_require_complete_fresh_canaries(self):
+        swap = RegionSwap(
+            region="test",
+            communication=KernelCommunication.LOCAL,
+            scratch_bytes=256,
+            verified_variants={"a": ("scratch:256:stale",)},
+        )
+        primary = {"a": "scratch:256:0", "b": "scratch:256:1"}
+        other = {"a": "scratch:256:2", "b": "scratch:256:1"}
+        samples = [(torch.ones(2),), (torch.ones(3),)]
+
+        def check(second):
+            def canary(spec, ref, fn, inputs, *args):
+                self.assertIs(inputs, samples)
+                self.assertFalse(spec.verified_variants)
+                return msgspec.structs.replace(
+                    spec, verified=primary if fn is abs else second
+                )
+
+            with patch(
+                "sglang.srt.live_update.cuda_graph.region_swap._verify_region_launcher",
+                side_effect=canary,
+            ):
+                return verify_region_swap(
+                    swap, abs, abs, samples, alternate_launchers=(torch.abs,)
+                )
+
+        self.assertEqual(check(other).verified_variants, {"a": ("scratch:256:2",)})
+        incomplete = check({"a": other["a"]})
+        self.assertFalse(incomplete.verified)
+        self.assertIn("incomplete", incomplete.mismatches[0])
+
     def test_warmup_key_ignores_addresses_and_keyword_order(self):
         meta = TensorMeta(1024, (2, 3), (8, 1), torch.float32, 0)
         site = OpSite("op", (), ([meta],), {"out": meta, "scale": 2})

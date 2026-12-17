@@ -3,7 +3,8 @@
 from __future__ import annotations
 
 import hashlib
-from typing import Callable, Optional, Sequence
+import math
+from typing import Callable, Mapping, Optional, Sequence
 
 import msgspec
 import torch
@@ -239,6 +240,40 @@ def _region_pointers(site: OpSite) -> tuple[int, ...]:
     return tuple(t.ptr for t in (*site.args, *site.kwargs["out"]))
 
 
+def _check_region_tensor(
+    got: torch.Tensor,
+    want: torch.Tensor,
+    label: str,
+    tolerance: Optional[tuple[float, float]] = None,
+) -> None:
+    """Only explicitly selected finite floating outputs may differ in bits."""
+    if got.shape != want.shape or got.dtype != want.dtype or got.device != want.device:
+        raise ValueError(f"{label}: incompatible tensor layout")
+    if tolerance is None and _same_bytes(got, want):
+        return
+    if not want.is_floating_point():
+        raise ValueError(f"{label}: expected byte-exact {want.dtype}")
+    # Do not compute the error in fp16/bf16. Avoid any extra reductions on
+    # the usual byte-exact success path.
+    a, b = got.double(), want.double()
+    finite = torch.isfinite(a) & torch.isfinite(b)
+    if not finite.all():
+        raise ValueError(
+            f"{label}: non-finite values in {(~finite).sum().item()} elements"
+        )
+    diff = (a - b).abs()
+    if tolerance is not None:
+        atol, rtol = tolerance
+        limit = atol + rtol * b.abs()
+        if (torch.isfinite(limit) & (diff <= limit)).all():
+            return
+    rel = torch.where(diff == 0, 0.0, diff / b.abs())
+    raise ValueError(
+        f"{label}: {want.dtype}, max_abs={diff.max().item():.6g}, "
+        f"max_rel={rel.max().item():.6g}, tolerance={tolerance}"
+    )
+
+
 def _bind_chain(template, site: OpSite) -> list[CapturedNode]:
     pointers = _region_pointers(site)
     base = site.kwargs["scratch"].ptr if "scratch" in site.kwargs else 0
@@ -316,6 +351,8 @@ def capture_region_templates(
     dispatch = region_dispatch(new_fn)
     if dispatch is None:
         raise GraphUpdateRefused(f"region {swap.region}: missing launcher dispatch")
+    if dispatch.static and swap.verified_variants:
+        raise GraphUpdateRefused("static dispatch cannot select launch variants")
     reps = {}
     for site in sites:
         if site.dispatch != dispatch:
@@ -338,12 +375,11 @@ def capture_region_templates(
     templates = {}
     for i, (site, chain) in enumerate(zip(selected, chains, strict=True)):
         fingerprint, template, canonical = _launch_template(swap, site, chain)
-        if (
-            swap.verified.get(site.verification_signature(templated=True))
-            != fingerprint
+        if not swap.accepts_launch(
+            site.verification_signature(templated=True), fingerprint
         ):
             raise GraphUpdateRefused(
-                f"region {swap.region}: launch template differs from canary"
+                f"region {swap.region}: launch template differs from canary at site {i}"
             )
         if dispatch.static:
             templates[site.region_signature] = template
@@ -365,6 +401,8 @@ def verify_region_swap(
     mutable_inputs: tuple[int, ...] = (),
     unordered_rows: tuple[int, ...] = (),
     private_target: Optional[Callable] = None,
+    output_tolerances: Optional[Mapping[int, tuple[float, float]]] = None,
+    alternate_launchers: Sequence[Callable] = (),
 ) -> RegionSwap:
     """Compare a spliced scratch graph with the reference for every I/O signature.
 
@@ -373,13 +411,18 @@ def verify_region_swap(
     Use representative, valid samples, never live graph storage. No eager warmup on dummy pointers.
     Only ``mutable_inputs`` may change, and their final bytes must match the eager reference.
     ``unordered_rows`` names one index output followed by any outputs that must undergo the
-    same per-row permutation. All other outputs remain byte-exact. Ties with different IDs fail.
+    same per-row permutation. Ties with different IDs fail. By default all outputs are byte-exact.
+    ``output_tolerances`` maps selected floating output indices to (atol, rtol) for finite values.
+    This does not relax input, state, integer, private-target or template checks.
     With ``scratch_bytes``, the launcher additionally receives a private uint8 ``scratch``
     tensor. Every replay must initialize the bytes it reads, regardless of previous contents.
 
     ``template_args`` or ``template_chain`` declares the ABI, not permission to
     reuse launches. Bind matching RegionDispatch annotations to both functions.
     Only static dispatch reuses one verified representative per signature.
+    For a per-site template or scratch chain, ``alternate_launchers`` can supply
+    other deterministic implementations. Each must pass *all* samples against
+    the same reference. Apply still captures and checks the actual site launcher.
 
     ``private_target`` explicitly adopts a *different* operator version's semantics. Only for
     two trusted, preloaded, single-CUmodule builds with private dispatch and no registrations.
@@ -387,14 +430,48 @@ def verify_region_swap(
     the new build's eager entry, including all IDs. This does not certify old/new equivalence.
     Keep both libraries loaded through rollback; this is not a package update mechanism.
     """
-    _require_local(swap.communication, swap.region, reference, new_fn, private_target)
+    _require_local(
+        swap.communication,
+        swap.region,
+        reference,
+        new_fn,
+        private_target,
+        *alternate_launchers,
+    )
+    # Never carry verification from an earlier build into a new canary.
+    swap = msgspec.structs.replace(swap, verified_variants={})
+    tolerances = dict(output_tolerances or {})
+    for slot, pair in tolerances.items():
+        if (
+            type(slot) is not int
+            or slot < 0
+            or not isinstance(pair, tuple)
+            or len(pair) != 2
+            or not all(
+                type(v) in (int, float) and math.isfinite(v) and v >= 0 for v in pair
+            )
+        ):
+            raise GraphUpdateRefused(
+                "expected output index and finite nonnegative (atol, rtol)"
+            )
+    if tolerances and (swap.templated or private_target is not None):
+        raise GraphUpdateRefused("private and templated regions require exact outputs")
     if reason := swap.scratch_error():
         raise GraphUpdateRefused(reason)
     if swap.templated and (
         mutable_inputs or unordered_rows or private_target is not None
     ):
         raise GraphUpdateRefused("launch template requires a stateless exact canary")
-    dispatch = region_dispatch(new_fn) if swap.templated else None
+    dispatch = region_dispatch(new_fn)
+    if alternate_launchers and (
+        not (swap.templated or swap.scratch_bytes)
+        or private_target is not None
+        or (dispatch is not None and dispatch.static)
+        or any(region_dispatch(fn) != dispatch for fn in alternate_launchers)
+    ):
+        raise GraphUpdateRefused(
+            "launch variants require matching per-site dispatch and a template or scratch"
+        )
     if swap.templated and (dispatch is None or dispatch != region_dispatch(reference)):
         return msgspec.structs.replace(
             swap, verified={}, mismatches=("missing or inconsistent region dispatch",)
@@ -413,6 +490,49 @@ def verify_region_swap(
         raise GraphUpdateRefused(
             "private operator needs a fresh, stateless, exact canary"
         )
+
+    def verify(fn):
+        return _verify_region_launcher(
+            swap,
+            reference,
+            fn,
+            samples,
+            mutable_inputs,
+            unordered_rows,
+            private_target,
+            tolerances,
+        )
+
+    primary = verify(new_fn)
+    if primary.mismatches or not alternate_launchers:
+        return primary
+    variants = {}
+    for i, fn in enumerate(alternate_launchers):
+        other = verify(fn)
+        if other.mismatches or other.verified.keys() != primary.verified.keys():
+            errors = other.mismatches or ("incomplete I/O signature coverage",)
+            return msgspec.structs.replace(
+                swap, verified={}, mismatches=tuple(f"variant {i}: {e}" for e in errors)
+            )
+        for sig, fp in other.verified.items():
+            if fp != primary.verified[sig]:
+                variants.setdefault(sig, set()).add(fp)
+    return msgspec.structs.replace(
+        primary, verified_variants={k: tuple(sorted(v)) for k, v in variants.items()}
+    )
+
+
+def _verify_region_launcher(
+    swap,
+    reference,
+    new_fn,
+    samples,
+    mutable_inputs,
+    unordered_rows,
+    private_target,
+    tolerances,
+) -> RegionSwap:
+    dispatch = region_dispatch(new_fn) if swap.templated else None
     eager = reference if private_target is None else private_target
     modules = None
     verified, bad = {}, []
@@ -433,6 +553,9 @@ def verify_region_swap(
             )
             expected = eager(*ref_args)
             want = expected if isinstance(expected, tuple) else (expected,)
+            for slot in tolerances:
+                if slot >= len(want) or not want[slot].is_floating_point():
+                    raise ValueError(f"expected a floating output at slot {slot}")
             if (
                 region_site(swap.region, (), ref_args, expected).region_signature
                 != site.region_signature
@@ -477,22 +600,34 @@ def verify_region_swap(
                         scratch.fill_(poison)
                         for j in mutable_inputs:
                             args[j].copy_(sample[j])
-                    for dst, src in zip(outputs, want):
-                        dst.reshape(-1).view(torch.uint8).copy_(
-                            src.reshape(-1).view(torch.uint8).bitwise_not()
-                        )
+                    for j, (dst, src) in enumerate(zip(outputs, want, strict=True)):
+                        if j in tolerances:
+                            # An unwritten value must fail even with a loose tolerance.
+                            dst.fill_(float("nan"))
+                        else:
+                            dst.reshape(-1).view(torch.uint8).copy_(
+                                src.reshape(-1).view(torch.uint8).bitwise_not()
+                            )
                     if unordered_rows:
                         # A complement can turn -1 into 0, both valid in an unordered row.
                         outputs[unordered_rows[0]].fill_(-2)
                     driver.launch(executable, torch.cuda.current_stream().cuda_stream)
                     torch.cuda.synchronize()
                     actual = _canonical_rows(outputs, unordered_rows)
-                    if not all(_same_bytes(a, b) for a, b in zip(actual, canonical)):
-                        raise ValueError("region output mismatch")
+                    for j, (got, target) in enumerate(
+                        zip(actual, canonical, strict=True)
+                    ):
+                        _check_region_tensor(
+                            got,
+                            target,
+                            f"region output mismatch at slot {j}",
+                            tolerances.get(j),
+                        )
                     for j, t in enumerate(args):
                         if j in mutable_inputs:
-                            if not _same_bytes(t, ref_args[j]):
-                                raise ValueError("region state mismatch")
+                            _check_region_tensor(
+                                t, ref_args[j], f"region state mismatch at slot {j}"
+                            )
                         elif not _same_bytes(t, sample[j]):
                             raise ValueError("region modified inputs")
             finally:

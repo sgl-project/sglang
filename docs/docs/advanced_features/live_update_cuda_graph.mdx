@@ -75,6 +75,23 @@ compile-time flag for the launch attribute and `PDLWaitPrimary`. Direct
 `KernelSwap` and `OpSwap` users must still establish that contract themselves
 or leave `pdl_safe` off.
 
+### Region canaries and dispatch
+
+`verify_region_swap` compares bytes by default. A floating-point mismatch reports
+the output or state slot and the maximum absolute and relative error. If the
+operator has an explicit error budget, `output_tolerances={0: (1e-5, 1e-4)}`
+allows only finite values satisfying `abs(got - ref) <= 1e-5 + 1e-4 * abs(ref)`
+in output 0. Other outputs, IDs and mutable state remain byte-exact. Templates
+and private targets require exact results. Do not choose a tolerance just to
+make a failed sample pass.
+
+For a scratch-backed launcher or per-site template with multiple known launch
+configurations, pass `alternate_launchers=(other_launcher,)`. Each launcher
+must independently pass the same samples and produce one stable fingerprint
+per I/O signature. The updater checks the actual launch at every site against
+that signature's verified set before editing any graphs. An unseen launch
+requests recapture; static templates cannot select variants.
+
 ## Verify a complete graph
 
 For a deterministic single-rank test, supply a `ReplayCheck` for **each affected

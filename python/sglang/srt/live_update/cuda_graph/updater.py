@@ -521,7 +521,9 @@ class CudaGraphUpdater:
                     preserve_internal_pdl=region and swap.preserve_internal_pdl,
                 )
             keep_graphs.extend(tmp_gs)
-            for (e, site), bound, chain in zip(pairs, sites, chains, strict=True):
+            for index, ((e, site), bound, chain) in enumerate(
+                zip(pairs, sites, chains, strict=True)
+            ):
                 if stage:
                     try:
                         after = stage_launch(site, chain)
@@ -531,15 +533,12 @@ class CudaGraphUpdater:
                         raise GraphUpdateRefused(
                             f"stage {name}: launch differs from canary"
                         )
-                if (
-                    region
-                    and not templated
-                    and region_launch(bound, chain, swap.private_modules)
-                    != swap.verified[site.region_signature]
-                ):
-                    raise GraphUpdateRefused(
-                        f"region {name}: launch differs from verified canary"
-                    )
+                if region and not templated:
+                    launch = region_launch(bound, chain, swap.private_modules)
+                    if not swap.accepts_launch(site.region_signature, launch):
+                        raise GraphDispatchRefused(
+                            f"region {name}: launch differs from verified canary at site {index}"
+                        )
                 per_entry.setdefault(id(e), []).append(
                     (site, chain, not region and swap.pdl_safe)
                 )

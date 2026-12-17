@@ -232,6 +232,65 @@ class TestRegionSwap(unittest.TestCase):
         self.assertEqual(self.step.rebuild(op_impls={"abs": launch}).installed, 1)
         self.step.undo()
 
+    def test_two_verified_scratch_launchers_and_unseen_third_site(self):
+        swap = RegionSwap(
+            region="abs", scratch_bytes=768, communication=KernelCommunication.LOCAL
+        )
+
+        def shifted(x, *, out, scratch):
+            _workspace_abs(x, out=out, scratch=scratch, offset=256)
+
+        def wrong(x, *, out, scratch):
+            _workspace_abs(x, out=out, scratch=scratch)
+            out[0].neg_()
+
+        for fn in (_workspace_abs, shifted, wrong):
+            fn(
+                self.x,
+                out=(torch.empty_like(self.x),),
+                scratch=torch.empty(768, device="cuda", dtype=torch.uint8),
+            )
+        samples = [(self.x,), (self.x.neg(),)]
+        failed = verify_region_swap(
+            swap, _reference, _workspace_abs, samples, alternate_launchers=[wrong]
+        )
+        self.assertTrue(failed.mismatches)
+        self.assertFalse(failed.verified)
+        verified = verify_region_swap(
+            swap, _reference, _workspace_abs, samples, alternate_launchers=[shifted]
+        )
+        self.assertFalse(verified.mismatches, verified.mismatches)
+        self.assertEqual(len(verified.verified_variants), 1)
+        xs = [self.x, self.x.neg()]
+        g = torch.cuda.CUDAGraph()
+        with self.reg.scope("decode"), torch.cuda.graph(g):
+            ys = [_reference(x) for x in xs]
+
+        offset = 512
+
+        def select(x, *, out, scratch):
+            _workspace_abs(
+                x,
+                out=out,
+                scratch=scratch,
+                offset=offset if x.data_ptr() == xs[1].data_ptr() else 0,
+            )
+
+        self.step.decide(plan=PLAN, swaps=[verified])
+        with self.assertRaisesRegex(GraphUpdateRefused, "site 1"):
+            self.step.rebuild(op_impls={"abs": select})
+        self.assertIs(self.step.graph_plan.action, GraphAction.RECAPTURE)
+        self.assertFalse(self.step.pending)
+        offset = 256
+        self.step.decide(plan=PLAN, swaps=[verified])
+        self.step.rebuild(op_impls={"abs": select})
+        for restored in (False, True):
+            if restored:
+                self.step.undo()
+            g.replay()
+            for x, y in zip(xs, ys):
+                self.assertTrue(torch.equal(y, x.abs()))
+
     def test_same_shape_different_kernel_on_last_site_requests_recapture(self):
         dispatch = RegionDispatch("unary")
         xs = [torch.rand_like(self.x) + 1 for _ in range(2)]
@@ -794,6 +853,34 @@ class TestRegionSwap(unittest.TestCase):
             GraphAction.RECAPTURE,
         )
         self.assertEqual(e.installed, 0)
+
+    def test_output_tolerance_is_per_slot_and_cannot_hide_missing_stores(self):
+        def pair(x):
+            return x.abs(), x.neg()
+
+        def launch(x, *, out, omit=False):
+            if not omit:
+                torch.abs(x, out=out[0])
+                out[0].add_(1e-5)
+            torch.neg(x, out=out[1])
+
+        def check(policy, fn=launch):
+            return verify_region_swap(
+                RegionSwap(region="pair", communication=KernelCommunication.LOCAL),
+                pair,
+                fn,
+                [(self.x,)],
+                output_tolerances=policy,
+            ).mismatches
+
+        self.assertIn("max_abs", str(check({})))
+        self.assertIn("slot 0", str(check({1: (1e-4, 0)})))
+        self.assertFalse(check({0: (1e-4, 0)}))
+        self.assertIn(
+            "non-finite",
+            str(check({0: (1e-4, 0)}, lambda x, out: launch(x, out=out, omit=True))),
+        )
+        self.assertIn("floating output", str(check({2: (1e-4, 0)})))
 
     def test_bad_canaries(self):
         def pair(x):
