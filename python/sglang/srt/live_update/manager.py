@@ -965,7 +965,7 @@ class LiveUpdateManager:
                 f"another update is in progress ({self.status().state.value})"
             )
         prior = self._state
-        staged: Optional[SourceTree] = None
+        staged: Optional[SourceTree | _PlanView] = None
         try:
             if self._state == EngineState.UNHEALTHY:
                 return self._fail(
@@ -973,6 +973,8 @@ class LiveUpdateManager:
                 )
             raw_patch = self._encode_text_patch(files)
             self._discard_pending()
+            # Plan with zero-copy in-memory _PlanView first; only materialize an on-disk
+            # staging directory when a kernel adapter actually needs to compile staged files.
             (
                 staged,
                 old_files,
@@ -987,9 +989,8 @@ class LiveUpdateManager:
                 base_digest=base_digest,
                 raw_patch=raw_patch,
                 budget=budget,
-                materialize=True,
+                materialize=False,
             )
-            assert isinstance(staged, SourceTree)
             if p.level in (Level.WARM_RESTART, Level.WEIGHT, Level.FULL_RESTART):
                 staged.discard_staged()
                 return LiveUpdateReply(
@@ -1004,6 +1005,12 @@ class LiveUpdateManager:
 
             self._publish_state(EngineState.PREPARING)
             active_specs = tuple(sorted({k for r in records for k in r.loaded_kernels}))
+            if p.kernel_paths and not isinstance(staged, SourceTree):
+                disk_staged = self._source_tree.stage_bytes(
+                    norm_raw, base_digest=base_digest
+                )
+                staged.discard_staged()
+                staged = disk_staged
             built_kernels = self._build_kernels_for_plan(staged, p, active_specs)
             tx_id = uuid.uuid4().hex[:12]
             prep = PreparedUpdate(

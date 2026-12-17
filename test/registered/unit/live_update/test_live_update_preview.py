@@ -273,5 +273,45 @@ def test_rank_updater_pins_lru_dict_cuda_tensors_on_runtime_and_clears_on_graph_
         sys.modules.pop(mod_name, None)
 
 
+def test_prepare_pure_python_skips_disk_staging_clone(tmp_path, monkeypatch):
+    tree = SourceTree(str(tmp_path))
+    tree.write({"srt/managers/schedule_policy.py": "def score(x):\n    return x + 1\n"})
+    base = tree.digest()
+    rec = StageRecord(
+        pid=5,
+        role=ProcessRole.RANK,
+        coverage_complete=True,
+        functions={"srt/managers/schedule_policy.py::score": {Stage.SERVE: ()}},
+        loaded_files=("srt/managers/schedule_policy.py",),
+    )
+    supervisor = Mock()
+    supervisor.expected_processes.return_value = [(rec.role, 0, 5, 0)]
+    supervisor.collect_records.return_value = [rec]
+
+    stage_bytes_calls = 0
+    orig_stage_bytes = SourceTree.stage_bytes
+
+    def _counting_stage_bytes(self, *args, **kwargs):
+        nonlocal stage_bytes_calls
+        stage_bytes_calls += 1
+        return orig_stage_bytes(self, *args, **kwargs)
+
+    monkeypatch.setattr(SourceTree, "stage_bytes", _counting_stage_bytes)
+    manager = LiveUpdateManager(
+        source_tree=tree,
+        supervisor=supervisor,
+        backend_certified=True,
+        allow_live_runtime=True,
+    )
+    reply = manager.prepare(
+        files={"srt/managers/schedule_policy.py": "def score(x):\n    return x + 2\n"},
+        base_digest=base,
+    )
+    assert reply.success, reply.message
+    assert reply.tx_id
+    assert stage_bytes_calls == 0
+
+
+
 if __name__ == "__main__":
     raise SystemExit(pytest.main([__file__, "-v"]))
