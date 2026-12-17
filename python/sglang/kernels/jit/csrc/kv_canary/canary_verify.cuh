@@ -75,7 +75,23 @@ __global__ void canary_verify_kernel(const VerifyKernelParams __grid_constant__ 
       expected_input_id = p.verify_expected_tokens[entry_idx];
     }
 
+    // A sweep entry whose window row was evicted.
     if (slot_idx == kTokenToKvSlotPadding) {
+      continue;
+    }
+    // A required row the plan could not resolve: nothing to read, so report it.
+    if (slot_idx == kUnboundRow) {
+      record_violation(
+          p.violation_sink,
+          ViolationRow{
+              /* slot_idx = */ slot_idx,
+              /* position = */ expected_position,
+              /* stored_token = */ -1,
+              /* expected_token = */ expected_input_id,
+              /* stored_chain_hash = */ 0,
+              /* expected_aux = */ prev_slot_idx,
+              /* fail_reason_bits = */ static_cast<int64_t>(FailReason::kVerifyRowUnbound),
+          });
       continue;
     }
 
