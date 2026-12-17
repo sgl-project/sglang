@@ -54,7 +54,8 @@ const localize = (script, rank, role) => script
   .replaceAll('--ep 32', '--ep 16')
   .replaceAll('--enable-dp-attention --dp-size 8', '--enable-dp-attention --dp-size 16')
   .replaceAll('--attn-cp-size 32', '--attn-cp-size 16')
-  .replaceAll('--cp-strategy zigzag', '--cp-strategy interleave')
+  .replaceAll('--enable-prefill-cp', '--enable-dsa-prefill-context-parallel')
+  .replaceAll('--cp-strategy zigzag', '--dsa-prefill-cp-mode round-robin-split')
   .replaceAll('<your prefill ip1>', '<prefill-node0-ip>')
   .replaceAll('<your prefill ip>', '<prefill-node0-ip>')
   .replaceAll('<your decode ip1>', '<decode-node0-ip>')
@@ -118,15 +119,16 @@ test('each instance owns 16 dies and its own rendezvous while sharing the MemFab
       assert.ok(command.includes(expected), `${role} node ${rank}: ${expected}`);
     }
     assert.doesNotMatch(command, /--port 800[01]\b|--nnodes 2|--node-rank 1|--tp 32|--ep 32/);
+    assert.doesNotMatch(command, /--cp-strategy\b/);
     if (role === 'prefill') {
       assert.match(command, /--attn-cp-size 16\b/);
-      assert.match(command, /--enable-prefill-cp/);
-      assert.match(command, /--cp-strategy interleave/);
+      assert.match(command, /--enable-dsa-prefill-context-parallel\b/);
+      assert.match(command, /--dsa-prefill-cp-mode round-robin-split\b/);
       assert.doesNotMatch(command, /--enable-dp-attention|--dp-size/);
       assert.ok(router.includes(`--prefill http://<prefill-node${rank}-ip>:30000 ${bootstrap}`));
     } else {
       assert.match(command, /--enable-dp-attention --dp-size 16\b/);
-      assert.doesNotMatch(command, /--attn-cp-size|--enable-prefill-cp/);
+      assert.doesNotMatch(command, /--attn-cp-size|--enable-dsa-prefill-context-parallel|--dsa-prefill-cp-mode/);
       assert.ok(router.includes(`--decode http://<decode-node${rank}-ip>:30000`));
     }
   }
