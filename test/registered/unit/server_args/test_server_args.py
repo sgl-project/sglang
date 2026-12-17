@@ -2075,6 +2075,7 @@ class TestMxfp4DsMlaKVCacheCompatibility(CustomTestCase):
     def _resolve(
         *,
         is_hip=True,
+        is_gfx95=True,
         arch="KimiK31ForConditionalGeneration",
         index_topk=2048,
         index_kpool=1,
@@ -2100,7 +2101,7 @@ class TestMxfp4DsMlaKVCacheCompatibility(CustomTestCase):
             kv_lora_rank=kv_lora_rank,
             qk_rope_head_dim=qk_rope_head_dim,
         )
-        with override_platform(is_hip=is_hip):
+        with override_platform(is_hip=is_hip, is_gfx95=is_gfx95):
             handle_mxfp4_ds_mla_kv_cache_compatibility(args)
 
     def test_requires_bf16_kimi_k31_on_rocm(self):
@@ -2108,6 +2109,7 @@ class TestMxfp4DsMlaKVCacheCompatibility(CustomTestCase):
         self._resolve(is_hip=False, kv_cache_dtype="auto")
         for pattern, overrides in (
             ("requires ROCm", {"is_hip": False}),
+            ("requires ROCm gfx950", {"is_gfx95": False}),
             ("only supports Kimi-K3.1", {"arch": "DeepseekV32ForCausalLM"}),
             ("only supports Kimi-K3.1", {"index_topk": None}),
             ("requires bfloat16", {"model_dtype": torch.float16}),

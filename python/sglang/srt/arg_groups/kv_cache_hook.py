@@ -152,10 +152,11 @@ def handle_mxfp4_ds_mla_kv_cache_compatibility(server_args: Any) -> None:
         return
     if (
         not get_platform().is_hip
+        or not get_platform().is_gfx95
         or current_platform.is_out_of_tree()
         or cfg.device != "cuda"
     ):
-        raise ValueError(f"{label} requires ROCm on --device cuda.")
+        raise ValueError(f"{label} requires ROCm gfx950 on --device cuda.")
     if cfg.dcp_size != 1 or cfg.attn_cp_size != 1 or cfg.enable_prefill_cp:
         raise ValueError(f"{label} requires DCP1 and no prefill context parallelism.")
     if cfg.speculative_algorithm is not None:
