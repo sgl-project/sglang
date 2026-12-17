@@ -24,16 +24,30 @@ from sglang.srt.runtime_context import get_exec, get_parallel
 # NOTE(yhyang201): under DCP, Kimi-K3.1 shards the DSA index-K cache by token like
 # the MLA KV instead of replicating it; the indexer merges per-rank top-k exactly.
 _dsa_shards_index_k = False
+# Whether an MTP draft extend may read this rank's shard instead of the gathered KV.
+_dsa_shards_index_k_local_draft_extend = False
 
 
-def set_dsa_shards_index_k() -> None:
-    """Mark index-K as token-sharded; must run before pools and backends are built."""
-    global _dsa_shards_index_k
+def set_dsa_shards_index_k(*, local_draft_extend: bool = False) -> None:
+    """Mark index-K as token-sharded; must run before pools and backends are built.
+
+    ``local_draft_extend`` also lets an MTP draft extend attend over this rank's
+    shard and return partials for the cross-rank merge, instead of all-gathering
+    the KV first. It is per model because only the GLM-5.x sharded draft extend has
+    been measured; Kimi-K3.1 shares the layout but keeps the gathered draft extend.
+    """
+    global _dsa_shards_index_k, _dsa_shards_index_k_local_draft_extend
     _dsa_shards_index_k = True
+    _dsa_shards_index_k_local_draft_extend = local_draft_extend
 
 
 def dsa_shards_index_k() -> bool:
     return _dsa_shards_index_k and get_parallel().attn_dcp_size > 1
+
+
+def dsa_shards_index_k_local_draft_extend() -> bool:
+    """Whether the model opted its MTP draft extend into the sharded index-K read."""
+    return _dsa_shards_index_k_local_draft_extend and dsa_shards_index_k()
 
 
 def is_mla_dcp_lse_base_on_e(attention_backend: Optional[str]) -> bool:

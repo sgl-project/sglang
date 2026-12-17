@@ -39,7 +39,7 @@ def sharded_index_k_ctx_lens(
         and (
             forward_mode.is_decode_or_idle()
             or forward_mode.is_target_verify()
-            or forward_mode.is_draft_extend_v2()
+            or backend._dcp_local_draft_extend(forward_mode)
         )
     ):
         return None

@@ -142,6 +142,7 @@ from sglang.srt.layers.cp.utils import (
 from sglang.srt.layers.dcp import is_dsa_dcp_gathered_prefill
 from sglang.srt.layers.dcp.layout import (
     dsa_shards_index_k,
+    dsa_shards_index_k_local_draft_extend,
     filter_dcp_local_chunk_kv_indices,
     get_dcp_lens,
 )
@@ -585,6 +586,15 @@ _DSA_IMPL_T: TypeAlias = Literal[
 ]
 
 
+def _returns_dcp_partials(impl: Optional[str]) -> bool:
+    """Whether this impl's sparse-MLA extend returns (o, natural-log lse) partials
+    for the cross-rank DCP merge rather than a finished output."""
+    if impl == "flashmla_kv":
+        return True
+    # forward_triton_dcp_partial, which only the gfx950 kernels have.
+    return impl == "triton" and _IS_GFX95
+
+
 def uses_raw_fp8_dsa_kv_layout(backend: Optional[str]) -> bool:
     # The raw FP8 MLA cache layout: 576 B/token, no fp8_ds_mla tile scales.
     return backend in ("trtllm", "prims_ts")
@@ -868,6 +878,8 @@ class DeepseekSparseAttnBackend(
     # The group whose per-device CUDA-graph page tables this backend shares;
     # __init__ reads the real one. Declared for subclasses that bypass __init__.
     _graph_buffer_group: int = 0
+    # Whether an MTP draft extend reads this rank's index-K shard; __init__ decides.
+    dsa_local_draft_extend: bool = False
     # Only the gfx950 FP4 prefill logits read the host copy of the indexer ks
     dsa_fp4_index_k: bool = False
     _prims_ts_prefill_shard_q: bool = False
@@ -1001,6 +1013,14 @@ class DeepseekSparseAttnBackend(
         )
         self.dsa_prefill_impl: _DSA_IMPL_T = get_exec().kernel.dsa_prefill_backend
         self.dsa_decode_impl: _DSA_IMPL_T = get_exec().kernel.dsa_decode_backend
+        # A draft extend takes the decode impl. Reading this rank's index-K shard
+        # there only works on an impl that returns (o, lse) partials for the merge;
+        # on the rest the draft extend keeps the all-gathered KV.
+        self.dsa_local_draft_extend = (
+            self.dsa_shards_index_k
+            and dsa_shards_index_k_local_draft_extend()
+            and _returns_dcp_partials(self.dsa_decode_impl)
+        )
         if (
             not _is_hip
             and self.token_to_kv_pool.dtype == torch.float8_e4m3fn
@@ -1536,7 +1556,8 @@ class DeepseekSparseAttnBackend(
             and not envs.SGLANG_FP8_PAGED_MQA_LOGITS_TORCH.get()
         )
         if self.dsa_shards_index_k and (
-            forward_mode.is_target_verify() or forward_mode.is_draft_extend_v2()
+            forward_mode.is_target_verify()
+            or self._dcp_local_draft_extend(forward_mode)
         ):
             lens = _to_2d_context_lens(seqlens_expanded, batch_size)
             if dg_native_verify and lens.numel() == batch_size * next_n:
@@ -1549,6 +1570,14 @@ class DeepseekSparseAttnBackend(
         return self._dcp_local_ctx_lens(
             _to_2d_context_lens(cache_seqlens_int32, batch_size)
         )
+
+    def _dcp_local_draft_extend(self, forward_mode: ForwardMode) -> bool:
+        """Whether this draft extend reads this rank's index-K shard directly.
+
+        Decode and target verify always may once index-K is sharded. A draft extend
+        is the opt-in case: see dsa_local_draft_extend.
+        """
+        return self.dsa_local_draft_extend and forward_mode.is_draft_extend_v2()
 
     def _dcp_local_ctx_lens(self, ctx_lens: torch.Tensor) -> torch.Tensor:
         if not self.dsa_shards_index_k:
@@ -1579,7 +1608,7 @@ class DeepseekSparseAttnBackend(
             and (
                 forward_mode.is_decode_or_idle()
                 or forward_mode.is_target_verify()
-                or forward_mode.is_draft_extend_v2()
+                or self._dcp_local_draft_extend(forward_mode)
             )
         ):
             return None
@@ -3116,7 +3145,7 @@ class DeepseekSparseAttnBackend(
             kv_cache = forward_batch.attn_dcp_metadata.dcp_kv_buffer
         if self.dsa_shards_index_k and not (
             forward_batch.forward_mode.is_target_verify()
-            or forward_batch.forward_mode.is_draft_extend_v2()
+            or self._dcp_local_draft_extend(forward_batch.forward_mode)
         ):
             kv_cache = self.dcp_gather_kv_cache(kv_cache, forward_batch, metadata)
 
@@ -3252,7 +3281,7 @@ class DeepseekSparseAttnBackend(
                 and self.dsa_shards_index_k
                 and (
                     forward_batch.forward_mode.is_target_verify()
-                    or forward_batch.forward_mode.is_draft_extend_v2()
+                    or self._dcp_local_draft_extend(forward_batch.forward_mode)
                 )
             ):
                 return dsa_backend_hip.forward_triton_dcp_partial(
@@ -3429,7 +3458,7 @@ class DeepseekSparseAttnBackend(
                 dcp_partial=self.dsa_shards_index_k
                 and (
                     forward_batch.forward_mode.is_target_verify()
-                    or forward_batch.forward_mode.is_draft_extend_v2()
+                    or self._dcp_local_draft_extend(forward_batch.forward_mode)
                 ),
             )
         elif dsa_impl == "fa3":

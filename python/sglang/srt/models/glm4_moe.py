@@ -1274,7 +1274,7 @@ def _maybe_shard_dsa_index_k() -> None:
     # Before the KV pool is sized: a sharded index-K holds 1/DCP of the keys per rank
     # instead of every rank holding all of them.
     if envs.SGLANG_DSA_SHARD_INDEX_K.get() and get_parallel().attn_dcp_size > 1:
-        set_dsa_shards_index_k()
+        set_dsa_shards_index_k(local_draft_extend=True)
 
 
 class GlmMoeDsaForCausalLM(DeepseekV2ForCausalLM):
