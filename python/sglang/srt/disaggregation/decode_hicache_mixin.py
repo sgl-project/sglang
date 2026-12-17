@@ -32,8 +32,8 @@ class DecodePrefixMatch:
     last_device_node: Any
     last_host_node: Any = None
     prefetch_registered: bool = False
-    # Save the query boundary across admission. The tree can change before issue.
-    l3_start: Optional[int] = None
+    # Keep the local match even if L3 is disabled, misses, or declines prefetch.
+    local_match_len: Optional[int] = None
 
     @property
     def l1_prefix_len(self) -> int:
@@ -41,8 +41,8 @@ class DecodePrefixMatch:
 
     @property
     def local_prefix_len(self) -> int:
-        if self.l3_storage_hit_length > 0 and self.l3_start is not None:
-            return self.l3_start
+        if self.local_match_len is not None:
+            return self.local_match_len
         return self.l1_prefix_len + self.l2_host_hit_length
 
     @property
@@ -87,17 +87,21 @@ class DecodeHiCachePreallocMixin:
         l1_prefix_len = len(prefix_indices)
         l2_host_hit_length = result.host_hit_length
 
+        # L2 counts FULL copies, not the Mamba checkpoint to rematch.
+        matched_len = l1_prefix_len + l2_host_hit_length
+        if (
+            self.scheduler.enable_decode_hicache
+            and result.last_host_node != result.last_device_node
+        ):
+            matched_len = storage_prefetch_start(self.tree_cache, req, matched_len)
+
         l3_storage_hit_length = 0
-        matched_len = None
         last_host_node = None
         if self.scheduler.enable_decode_hicache and self.tree_cache.enable_storage:
             last_host_node = result.last_host_node
             if self.tree_cache.is_backuped(last_host_node) or self.tree_cache.is_root(
                 last_host_node
             ):
-                matched_len = storage_prefetch_start(
-                    self.tree_cache, req, l1_prefix_len + l2_host_hit_length
-                )
                 suffix_tokens = req.origin_input_ids[matched_len:max_prefix_len]
                 last_hash = self.tree_cache.get_last_hash_value(last_host_node)
                 prefix_keys = (
@@ -127,7 +131,7 @@ class DecodeHiCachePreallocMixin:
             l2_host_hit_length=l2_host_hit_length,
             l3_storage_hit_length=l3_storage_hit_length,
             last_device_node=result.last_device_node,
-            l3_start=matched_len,
+            local_match_len=matched_len,
             last_host_node=(
                 result.last_host_node if l3_storage_hit_length > 0 else None
             ),
