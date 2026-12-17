@@ -39,7 +39,7 @@ def _check_v2_lora_modes(cfg: Any, option: str):
 def check_lora_server_args(server_args: Any):
     cfg = resolving_view(server_args)
 
-    assert cfg.max_loras_per_batch > 0, "max_loras_per_batch must be positive"
+    assert cfg.max_device_loras > 0, "max_device_loras must be positive"
 
     # Enable LoRA if any LoRA paths are provided for backward compatibility.
     if cfg.lora_paths:
@@ -66,19 +66,17 @@ def check_lora_server_args(server_args: Any):
 
         if cfg.enable_lora_overlap_loading:
             # TODO (glenliu21): use some sort of buffer with eviction instead of enforcing a limit
-            max_loaded_loras_limit = cfg.max_loras_per_batch * 2
+            max_host_loras_limit = cfg.max_device_loras * 2
             assert (
-                cfg.max_loaded_loras is not None
-                and cfg.max_loaded_loras <= max_loaded_loras_limit
+                cfg.max_host_loras is not None
+                and cfg.max_host_loras <= max_host_loras_limit
             ), (
                 "Enabling LoRA overlap loading requires pinning LoRA adapter weights in CPU memory, "
-                f"so --max-loaded-loras must be less than or equal to double --max-loras-per-batch: {max_loaded_loras_limit}"
+                f"so --max-host-loras must be less than or equal to double --max-device-loras: {max_host_loras_limit}"
             )
 
-        # Validate compatibility with speculative decoding
         check_lora_speculative_compatibility(server_args)
 
-        # Parse lora_paths
         if isinstance(cfg.lora_paths, list):
             parsed_lora_paths = []
             for lora_path in cfg.lora_paths:
@@ -154,20 +152,18 @@ def check_lora_server_args(server_args: Any):
                     "If 'all' is specified in --lora-target-modules, it should be the only module specified."
                 )
 
-        # Ensure sufficient information is provided for LoRA initialization.
         assert cfg.lora_paths or (cfg.max_lora_rank and cfg.lora_target_modules), (
             "When no initial --lora-paths is provided, you need to specify both --max-lora-rank and --lora-target-modules for LoRA initialization."
         )
 
-        # Validate max_loaded_loras
-        if cfg.max_loaded_loras is not None:
-            assert cfg.max_loaded_loras >= cfg.max_loras_per_batch, (
-                "max_loaded_loras should be greater than or equal to max_loras_per_batch. "
-                f"max_loaded_loras={cfg.max_loaded_loras}, max_loras_per_batch={cfg.max_loras_per_batch}"
+        if cfg.max_host_loras is not None:
+            assert cfg.max_host_loras >= cfg.max_device_loras, (
+                "max_host_loras should be greater than or equal to max_device_loras. "
+                f"max_host_loras={cfg.max_host_loras}, max_device_loras={cfg.max_device_loras}"
             )
-            assert len(cfg.lora_paths) <= cfg.max_loaded_loras, (
-                "The number of LoRA paths should not exceed max_loaded_loras. "
-                f"max_loaded_loras={cfg.max_loaded_loras}, lora_paths={len(cfg.lora_paths)}"
+            assert len(cfg.lora_paths) <= cfg.max_host_loras, (
+                "The number of LoRA paths should not exceed max_host_loras. "
+                f"max_host_loras={cfg.max_host_loras}, lora_paths={len(cfg.lora_paths)}"
             )
 
         if cfg.max_lora_chunk_size is not None:
@@ -183,6 +179,23 @@ def check_lora_server_args(server_args: Any):
             "--lora-drain-wait-threshold must be non-negative."
         )
 
+        # With --pp-size > 1, each pipeline stage runs its own scheduler process
+        # and all stages must admit the same batch. The LoRA drainer decides
+        # which adapter is "starving" from the local process clock
+        # (time.monotonic() - req.time_stats.wait_queue_entry_time), so stages
+        # can start drains at different moments, admit different requests, and
+        # the next forward pass fails with a tensor shape error (#57645).
+        if cfg.lora_drain_wait_threshold > 0.0 and cfg.pp_size > 1:
+            raise ValueError(
+                "--lora-drain-wait-threshold > 0 is not supported with "
+                f"--pp-size > 1 (got pp_size={cfg.pp_size}, "
+                f"lora_drain_wait_threshold={cfg.lora_drain_wait_threshold}). "
+                "Each pipeline stage runs its own scheduler with an independent "
+                "clock, so drain decisions can diverge between stages and cause "
+                "tensor shape mismatches. Use --tp-size > 1 instead, or set "
+                "--lora-drain-wait-threshold to 0 (the drainer is disabled)."
+            )
+
     check_lora_moe_runner_args(server_args)
 
 
@@ -196,7 +209,7 @@ def _adapter_paths(lora_paths: Any) -> list[str]:
         elif isinstance(entry, dict):
             paths.append(entry.get("lora_path"))
         elif isinstance(entry, LoRARef):
-            # Python callers (bench_one_batch resolves without check_server_args).
+            # Python callers (model_batch resolves without check_server_args).
             paths.append(entry.lora_path)
     return [path for path in paths if path]
 
