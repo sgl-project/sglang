@@ -98,6 +98,9 @@ _QSA4_DEX = os.environ.get("SGLANG_QSA4_DEX", "0") == "1"
 # QSA4 DDX (default off, q38_ab key): TEP MTP draft decode passes on pool_decode_e4m3's lookup mode (cast write,
 # split-K over the borrowed selection + drafted tail, merge with the output gate) instead of casts + pack + trtllm.
 _QSA4_DDX = os.environ.get("SGLANG_QSA4_DDX", "0") == "1"
+# QSA5 DEXT (default off, q38_ab key): DEX's split-K reads the expanded token selection in place of the block ids
+# (drops draft_extend_union.block_indices_of's launch; bitwise the same).
+_QSA5_DEXT = os.environ.get("SGLANG_QSA5_DEXT", "0") == "1"
 
 
 def _k14_tp_ok() -> bool:
@@ -2022,7 +2025,7 @@ class QwenSparseAttnBackend(AttentionBackend):
 
     def _pool_e4m3_verify(
         self, q, k, v, layer, forward_batch, metadata, indexer, indices, kc, vc, loc, rows, width,
-        output_gate, kv_prestored,
+        output_gate, kv_prestored, tok_in=False,
     ):
         """GB300 TEP target verify over an E4M3 pool: the selected K/V are read in place (split-K,
         then a merge that applies the output gate) instead of pack + trtllm decode + sigmoid_mul."""
@@ -2049,7 +2052,13 @@ class QwenSparseAttnBackend(AttentionBackend):
         from sglang.srt.layers.attention.qsa import pool_decode_e4m3
 
         q3 = q.reshape(rows, layer.tp_q_head_num, layer.head_dim)
-        if pool_decode_e4m3.supports(q3, kc, rows, self.compress_ratio, indices.shape[1]):
+        ib = (indices.shape[1] - self.compress_ratio + 1) // self.compress_ratio if tok_in else indices.shape[1]
+        if tok_in and not pool_decode_e4m3.supports(q3, kc, rows, self.compress_ratio, ib):
+            from sglang.srt.layers.attention.qsa import draft_extend_union
+
+            indices = draft_extend_union.block_indices_of(indices, ratio=self.compress_ratio, block_topk=ib)
+            tok_in = False
+        if pool_decode_e4m3.supports(q3, kc, rows, self.compress_ratio, ib):
             if write_new:
                 k3 = k.reshape(rows, -1)
                 v3 = v.reshape(rows, -1)
@@ -2059,9 +2068,9 @@ class QwenSparseAttnBackend(AttentionBackend):
                 )
             output = pool_decode_e4m3.sparse_decode_e4m3(
                 q3, kc, vc, self.req_to_token_pool.req_to_token, row_requests.to(torch.int32),
-                indices.to(torch.int32).contiguous(), metadata.sequence_lengths,
+                indices if tok_in else indices.to(torch.int32).contiguous(), metadata.sequence_lengths,
                 indexer.decode_logical_positions, loc.to(torch.int64), layer.scaling,
-                ratio=self.compress_ratio, gate=merge_gate,
+                ratio=self.compress_ratio, gate=merge_gate, token_indices=tok_in,
             )
         else:
             from sglang.srt.layers.attention.qsa.pool_decode import qsa_pool_sparse_decode
@@ -2893,13 +2902,15 @@ class QwenSparseAttnBackend(AttentionBackend):
             v = v.to(vc.dtype)
         if k.stride(1) != 256 or v.stride(1) != 256 or k.stride(2) != 1 or v.stride(2) != 1:
             return None
-        blocks = draft_extend_union.block_indices_of(indices, ratio=ratio, block_topk=profile.block_topk)
+        tok_in = _QSA5_DEXT and indices.dtype == torch.int32 and indices.is_contiguous()
+        blocks = indices if tok_in else draft_extend_union.block_indices_of(
+            indices, ratio=ratio, block_topk=profile.block_topk)
         _log_qsa_mtp_batched_once(
-            "QSA4 DEX draft extend on the E4M3 pool path (cast=%s gate=%s)"
-            % (k.dtype != kc.dtype, output_gate is not None), rows)
+            "QSA4 DEX draft extend on the E4M3 pool path (cast=%s gate=%s tok_in=%s)"
+            % (k.dtype != kc.dtype, output_gate is not None, tok_in), rows)
         return self._pool_e4m3_verify(
             q, k, v, layer, forward_batch, metadata, indexer, blocks, kc, vc, loc, rows,
-            draft_extend_union.WIDTH, output_gate, False,
+            draft_extend_union.WIDTH, output_gate, False, tok_in=tok_in,
         )
 
     def _qsa_draft_extend_union(self, q, k, v, layer, forward_batch, indices):

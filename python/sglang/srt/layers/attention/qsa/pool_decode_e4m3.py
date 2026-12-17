@@ -230,6 +230,7 @@ class _SplitKKernel:
         v_strides,
         pdl,
         tail=0,
+        tok_in=False,
     ):
         assert group <= MAX_GROUP and CAP == 2 * 32 and CAP % WARPS == 0
         assert (CAP // WARPS) % 2 == 0
@@ -248,6 +249,9 @@ class _SplitKKernel:
         self.pdl = pdl
         # tail > 0: MTP draft decode lookup (mIdx = a DeferredMtpSparseIndices' [requests, width] token selection).
         self.tail = tail
+        # tok_in: mIdx holds the expanded token selection [rows, ib * ratio + ratio - 1] (column ratio * b = block b's
+        # first token or -1), read in place of the block ids block_indices_of would derive (QSA5 DEXT).
+        self.tok_in = tok_in
         assert self.smem_bytes() <= _SMEM_TWO_PER_SM, "two CTAs an SM"
 
     def smem_bytes(self) -> int:
@@ -291,7 +295,13 @@ class _SplitKKernel:
         for ti in cutlass.range_constexpr(-(-(tps * CAP) // THREADS)):
             cl = tidx + ti * THREADS
             col = t0 * CAP + cl
-            blk = mIdx[row, cutlass.min(col // ratio, ib - 1)]
+            if const_expr(self.tok_in):
+                # block_indices_of's floor(t / ratio): t >= 0 divides exactly as truncation; any t < 0 only has to
+                # stay negative (the entry then takes the tail branch).
+                tb = mIdx[row, ratio * cutlass.min(col // ratio, ib - 1)]
+                blk = cutlass.Int32(cutlass.select_(tb >= 0, tb // ratio, cutlass.Int32(-1)))
+            else:
+                blk = mIdx[row, cutlass.min(col // ratio, ib - 1)]
             toff = col - n_blk
             tail = tail_start + toff
             pos = cutlass.Int32(cutlass.select_(
@@ -786,13 +796,13 @@ def plan(rows: int, kv_heads: int, width: int) -> tuple[int, int]:
 
 @functools.lru_cache(maxsize=None)
 def _compiled_splitk(rows, q_shape, q_stride, group, width, n_splits, tps, scale, ib, ratio,
-                     map_shape, num_slots, k_strides, v_strides, pdl, lookup=None):
+                     map_shape, num_slots, k_strides, v_strides, pdl, lookup=None, tok_in=False):
     """lookup: None (block indices), or (tail, idx_shape, req_dtype, lreq_dtype, cap_len, lq_dtype) for an MTP
     draft decode lookup."""
     kern = _SplitKKernel(group=group, width=width, splits=n_splits, tps=tps, scale=scale, ib=ib,
                          ratio=ratio, map_width=map_shape[1], num_slots=num_slots,
                          k_strides=k_strides, v_strides=v_strides, pdl=pdl,
-                         tail=0 if lookup is None else lookup[0])
+                         tail=0 if lookup is None else lookup[0], tok_in=tok_in)
     dev = "cuda"
     heads = q_shape[1]
     q = torch.empty_strided(q_shape, q_stride, dtype=torch.bfloat16, device=dev)
@@ -804,7 +814,7 @@ def _compiled_splitk(rows, q_shape, q_stride, group, width, n_splits, tps, scale
     lse = torch.empty(n_splits, rows, heads, dtype=torch.float32, device=dev)
     stream = cuda_drv.CUstream(torch.cuda.current_stream().cuda_stream)
     if lookup is None:
-        idx = torch.empty(rows, ib, dtype=torch.int32, device=dev)
+        idx = torch.empty(rows, ib * ratio + ratio - 1 if tok_in else ib, dtype=torch.int32, device=dev)
         req = lreq = cap = lq = i32
     else:
         _, idx_shape, req_dtype, lreq_dtype, cap_len, lq_dtype = lookup
@@ -848,12 +858,17 @@ def supports(q, k_cache, rows, ratio, ib) -> bool:
 
 
 def sparse_decode_e4m3(q, k_cache, v_cache, req_to_token, row_requests, block_indices,
-                       sequence_lens, query_positions, loc, scale, ratio=4, gate=None, pdl=True):
+                       sequence_lens, query_positions, loc, scale, ratio=4, gate=None, pdl=True, token_indices=False):
     """q [rows, QH, 256] bf16; k/v_cache [slots, H, 256] E4M3 (the new K/V already written);
     req_to_token [reqs, W] int32; row_requests, sequence_lens, query_positions [rows] int32;
     block_indices [rows, IB] int32; loc [rows] int64 (0 = padding row); gate [rows, QH, 256]
-    or None. Returns [rows, QH * 256] in q's dtype."""
+    or None. Returns [rows, QH * 256] in q's dtype. token_indices: block_indices is instead the expanded
+    token selection [rows, IB * ratio + ratio - 1] int32 (contiguous), the blocks read in-kernel (bitwise the same)."""
     rows, ib = block_indices.shape
+    tok_in = bool(token_indices)
+    if tok_in:
+        ib = (ib - ratio + 1) // ratio
+        assert block_indices.shape[1] == ib * ratio + ratio - 1 and block_indices.is_contiguous()
     q3 = q.view(rows, -1, HEAD_DIM)
     heads = q3.shape[1]
     kv_heads = k_cache.shape[1]
@@ -865,7 +880,7 @@ def sparse_decode_e4m3(q, k_cache, v_cache, req_to_token, row_requests, block_in
     lse = torch.empty((n_splits, rows, heads), dtype=torch.float32, device=dev)
     fn = _compiled_splitk(rows, tuple(q3.shape), tuple(q3.stride()), heads // kv_heads, width, n_splits,
                           tps, float(scale), ib, ratio, tuple(req_to_token.shape), k_cache.shape[0],
-                          tuple(k_cache.stride()[:2]), tuple(v_cache.stride()[:2]), bool(pdl))
+                          tuple(k_cache.stride()[:2]), tuple(v_cache.stride()[:2]), bool(pdl), None, tok_in)
     stream = cuda_drv.CUstream(torch.cuda.current_stream(dev).cuda_stream)
     fn(_dl(q3, 16), _ptr(k_cache, cutlass.Uint8), _ptr(v_cache, cutlass.Uint8), _dl(req_to_token),
        _dl(block_indices), _dl(row_requests), _dl(sequence_lens), _dl(query_positions), _dl(loc, 8),
