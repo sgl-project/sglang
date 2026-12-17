@@ -22,6 +22,11 @@ Warp specialization (8 warps, 256 threads/CTA; warp 3 idle):
   Warp 1    DMA_B   TMA-loads B tiles; PDL griddepcontrol.wait
   Warp 2    MMA     tcgen05.mma into TMEM; owns alloc/dealloc
   Warps 4-7 EPILOG  TMEM -> RMEM -> bf16 cast -> st.global
+
+``push_rows=True`` (``tgv_push_build`` / ``tgv_push_gemm``) replaces the epilogue's
+store with a push of each output row into its owner rank's reduce-scatter slot
+(the Lamport push plane of ``sgl_kernel/distributed/communicator.cuh``); the
+GEMM's numerics are unchanged.
 """
 
 from __future__ import annotations
@@ -39,6 +44,7 @@ from cutlass._mlir.dialects import llvm
 from cutlass.cute import experimental as cute_ext
 from cutlass.cute.nvgpu import tcgen05
 from cutlass.cute.runtime import from_dlpack, make_fake_stream
+from cutlass.cutlass_dsl import dsl_user_op
 
 from sglang.kernels.arch import current_arch
 from sglang.kernels.kernel_api_logging import debug_kernel_api
@@ -109,6 +115,69 @@ def _tcgen05_fence(*, before: bool) -> None:
     )
 
 
+# ---- Row push (TgvGemmCuteExtKernel(push_rows=True)) ----
+# The 4 epilogue warps; named barrier 2 hands the DMA_B warp's phase read to them
+# (32 + 128 threads), named barrier 3 completes their shared-memory staging tile.
+_PUSH_EPILOG_THREADS = 128
+_PUSH_PHASE_BAR_COUNT = 32 + _PUSH_EPILOG_THREADS
+# Shared memory beside the A / B stages and the staging tile: mbarriers, the TMEM and
+# phase slots, and the 1024 B alignment of each stage buffer. An upper bound.
+_PUSH_SMEM_SLACK_BYTES = 3072
+
+
+def _push_asm(ret, args, text, cons):
+    return llvm.inline_asm(
+        ret,
+        args,
+        text,
+        cons,
+        has_side_effects=True,
+        is_align_stack=False,
+        asm_dialect=llvm.AsmDialect.AD_ATT,
+    )
+
+
+@dsl_user_op
+def _push_ld_phase(addr, *, loc=None, ip=None):
+    # The push phase: bit 0 of the high 32-bit half of the int64 epoch word.
+    return cutlass.Int32(
+        _push_asm(
+            cutlass.Int32.mlir_type,
+            [addr.ir_value(loc=loc, ip=ip)],
+            "{ .reg .b32 e; ld.volatile.global.u32 e, [$1+4]; and.b32 $0, e, 1; }",
+            "=r,l",
+        )
+    )
+
+
+@dsl_user_op
+def _push_bar_arrive(bar_id: int, count: int, *, loc=None, ip=None):
+    _push_asm(None, [], f"bar.arrive {bar_id}, {count};", "")
+
+
+@dsl_user_op
+def _push_bar_sync(bar_id: int, count: int, *, loc=None, ip=None):
+    _push_asm(None, [], f"bar.sync {bar_id}, {count};", "")
+
+
+@dsl_user_op
+def _push_pack(saddr, gaddr, *, loc=None, ip=None):
+    # One 16 B pack from shared memory to an owner rank's slot; a 32-bit word of 0 (the
+    # push plane's empty marker) is sent as 0x00008000, BF16 (-0.0, +0.0), the same values.
+    _push_asm(
+        None,
+        [saddr.ir_value(loc=loc, ip=ip), gaddr.ir_value(loc=loc, ip=ip)],
+        "{ .reg .b32 a, b, c, d; .reg .pred p;"
+        " ld.shared.v4.b32 {a, b, c, d}, [$0];"
+        " setp.eq.b32 p, a, 0; selp.b32 a, 0x00008000, a, p;"
+        " setp.eq.b32 p, b, 0; selp.b32 b, 0x00008000, b, p;"
+        " setp.eq.b32 p, c, 0; selp.b32 c, 0x00008000, c, p;"
+        " setp.eq.b32 p, d, 0; selp.b32 d, 0x00008000, d, p;"
+        " st.relaxed.sys.global.v4.b32 [$1], {a, b, c, d}; }",
+        "r,l",
+    )
+
+
 class TgvGemmCuteExtKernel:
     """
     Low-latency Blackwell GEMM kernel rewritten with cute_ext primitives,
@@ -129,6 +198,7 @@ class TgvGemmCuteExtKernel:
         pdl_count: int = -1,
         has_bias: bool = False,
         out_dtype: Type[cutlass.Numeric] = cutlass.BFloat16,
+        push_rows: bool = False,
     ):
         self.acc_dtype = acc_dtype
         self.out_dtype = out_dtype
@@ -145,6 +215,15 @@ class TgvGemmCuteExtKernel:
         # adds it to the accumulator before the bf16 cast. When False, all
         # bias-related code is elided via cutlass.const_expr.
         self.has_bias = has_bias
+        # push_rows: when True, launched by push_call, the epilogue pushes each
+        # BF16 output row into its owner rank's slot instead of storing it (see
+        # push_epilog); the GEMM is unchanged. When False, all push code is elided
+        # via cutlass.const_expr.
+        self.push_rows = push_rows
+        if push_rows and (has_bias or out_dtype is not cutlass.BFloat16):
+            raise ValueError("push_rows takes no bias and a BFloat16 output")
+        if push_rows and cta_m % 8:
+            raise ValueError(f"push_rows pushes 8-feature packs; cta_m={cta_m}")
 
         # 1-CTA: cta_n ∈ [8, 256] step 8 (bf16 tcgen05.mma atom limit).
         # 2-CTA: cta_n ∈ [16, 256] step 16 (bf16 K-major cluster mma).
@@ -176,6 +255,7 @@ class TgvGemmCuteExtKernel:
             f"_2cta{int(self.use_2cta)}_pdl{int(self.use_pdl)}"
             f"_bias{int(self.has_bias)}"
             f"_out{self.out_dtype.__name__.lower()}"
+            + ("_push1" if self.push_rows else "")
         )
 
     @cute.experimental.jit
@@ -185,6 +265,50 @@ class TgvGemmCuteExtKernel:
         b: cute.Tensor,  # (Gemm_N, Gemm_K, Gemm_L), K-major
         c: cute.Tensor,  # (Gemm_M, Gemm_N, Gemm_L), M-major
         bias: cute.Tensor,  # (Gemm_M, Gemm_N, Gemm_L):(1,0,0) — unused when has_bias=False
+        stream: cuda.CUstream,
+    ):
+        # Dummy push arguments, never read without push_rows (as the bias without
+        # has_bias).
+        self._launch(
+            a,
+            b,
+            c,
+            bias,
+            c,
+            cutlass.Int64(0),
+            cutlass.Int64(0),
+            cutlass.Int32(1),
+            stream,
+        )
+
+    @cute.experimental.jit
+    def push_call(
+        self,
+        a: cute.Tensor,  # (Gemm_M, Gemm_K, Gemm_L), K-major
+        b: cute.Tensor,  # (Gemm_N, Gemm_K, Gemm_L), K-major
+        c: cute.Tensor,  # (Gemm_M, Gemm_N, Gemm_L) — fixes the layout, never written
+        owner_bases: cute.Tensor,  # (world,) int64 slot addresses, see push_epilog
+        epoch_addr: cutlass.Int64,
+        phase_stride: cutlass.Int64,
+        shard_rows: cutlass.Int32,
+        stream: cuda.CUstream,
+    ):
+        """The push_rows launch: no bias (a dummy aliasing C)."""
+        self._launch(
+            a, b, c, c, owner_bases, epoch_addr, phase_stride, shard_rows, stream
+        )
+
+    @cute.experimental.jit
+    def _launch(
+        self,
+        a: cute.Tensor,
+        b: cute.Tensor,
+        c: cute.Tensor,
+        bias: cute.Tensor,
+        owner_bases: cute.Tensor,
+        epoch_addr: cutlass.Int64,
+        phase_stride: cutlass.Int64,
+        shard_rows: cutlass.Int32,
         stream: cuda.CUstream,
     ):
         # Each CTA processes one (CTA_M, CTA_N) output tile, no persistence.
@@ -200,7 +324,9 @@ class TgvGemmCuteExtKernel:
             ),
             self.cluster_shape,
         )
-        self.kernel(a, b, c, bias).launch(
+        self.kernel(
+            a, b, c, bias, owner_bases, epoch_addr, phase_stride, shard_rows
+        ).launch(
             grid=grid,
             block=(self.threads_per_cta, 1, 1),
             cluster=self.cluster_shape,
@@ -216,6 +342,10 @@ class TgvGemmCuteExtKernel:
         mB: cute.Tensor,  # (Gemm_N, Gemm_K, Gemm_L), K-major
         mC: cute.Tensor,  # (Gemm_M, Gemm_N, Gemm_L), M-major
         mBias: cute.Tensor,  # (Gemm_M, Gemm_N, Gemm_L):(1,0,0) — unused when has_bias=False
+        owner_bases: cute.Tensor,  # push_rows only, see push_epilog
+        epoch_addr: cutlass.Int64,  # push_rows only
+        phase_stride: cutlass.Int64,  # push_rows only
+        shard_rows: cutlass.Int32,  # push_rows only
     ):
         """
         Device-side dispatcher: build MMA descriptor, allocate SMEM/TMEM/
@@ -364,6 +494,20 @@ class TgvGemmCuteExtKernel:
         tmem_base_arr = cute_ext.allocate(
             cutlass.Int32, cute.AddressSpace.smem, cute.make_layout(1), alignment=4
         )
+        # push_rows only: the phase slot DMA_B fills after its PDL wait, and the
+        # BF16 staging tile [token][feature] the epilogue pushes from.
+        phase_slot = None
+        staging = None
+        if cutlass.const_expr(self.push_rows):
+            phase_slot = cute_ext.allocate(
+                cutlass.Int32, cute.AddressSpace.smem, cute.make_layout(4), alignment=16
+            )
+            staging = cute_ext.allocate(
+                c_dtype,
+                cute.AddressSpace.smem,
+                cute.make_layout((self.cta_m, self.cta_n), stride=(1, self.cta_m)),
+                alignment=128,
+            )
 
         bar_full = bar_full_arr.iterator  # Pointer[Int64], DMA_Stage
         bar_empty = bar_empty_arr.iterator  # Pointer[Int64], DMA_Stage
@@ -480,6 +624,8 @@ class TgvGemmCuteExtKernel:
                 sB,
                 b_cta_v_map,
                 k_tile_count,
+                epoch_addr,
+                phase_slot,
             )
         elif warp_idx == 2:
             self.mma_warp(
@@ -512,6 +658,12 @@ class TgvGemmCuteExtKernel:
                 epi_tid,
                 c_dtype,
                 d_layout,
+                mC,
+                staging,
+                phase_slot,
+                owner_bases,
+                phase_stride,
+                shard_rows,
             )
 
         if cutlass.const_expr(self.use_2cta):
@@ -630,6 +782,8 @@ class TgvGemmCuteExtKernel:
         sB: cute.Tensor,  # ((Mma_N, Mma_K), NumMma_N, NumMma_K, DMA_Stage)
         b_cta_v_map: cute.Layout,
         k_tile_count: cutlass.Int32,
+        epoch_addr: cutlass.Int64,  # push_rows only
+        phase_slot,  # push_rows only: SMEM Int32 x 4
     ):
         DMA_Stage = self.num_ab_stage
 
@@ -638,6 +792,14 @@ class TgvGemmCuteExtKernel:
         # is weights (already resident), so DMA_A doesn't need this.
         if cutlass.const_expr(self.use_pdl):
             cute.arch.griddepcontrol_wait()
+
+        # push_rows: read the push phase after the PDL wait (the receive that
+        # commits it runs after this grid) and hand it to the epilogue.
+        if cutlass.const_expr(self.push_rows):
+            phase = _push_ld_phase(epoch_addr)
+            if cute.arch.lane_idx() == 0:
+                phase_slot[0] = phase
+            _push_bar_arrive(2, _PUSH_PHASE_BAR_COUNT)
 
         # See dma_a_warp for empty_phase + fused arrive-and-expect-tx logic.
         empty_phase = cutlass.Int32(1)
@@ -830,6 +992,12 @@ class TgvGemmCuteExtKernel:
         epi_tid: cutlass.Int32,  # 0..127 within the 4 EPILOG warps
         c_dtype: cutlass.Constexpr,
         d_layout: cutlass.Constexpr,
+        mC: cute.Tensor,  # push_rows only: (Gemm_M, Gemm_N, Gemm_L)
+        staging,  # push_rows only: SMEM (CTA_M, CTA_N):(1, CTA_M)
+        phase_slot,  # push_rows only: SMEM Int32 x 4
+        owner_bases: cute.Tensor,  # push_rows only
+        phase_stride: cutlass.Int64,  # push_rows only
+        shard_rows: cutlass.Int32,  # push_rows only
     ):
         # Sync with MMA's alloc_tmem (phase 0 of bar_tmem_alloc): 128 arrivals
         # from this warp + 32 from MMA = 160. tmem_base_ptr is uninitialized
@@ -998,7 +1166,76 @@ class TgvGemmCuteExtKernel:
         # stay untouched. So the C++ / vanilla-DSL kernels' explicit predicate
         # dance (make_identity_tensor + elem_less + basic_copy_if) isn't
         # needed; the explicit `predicated_tensor_origin` marker isn't either.
-        cute_ext.partition_and_copy(thr_t2r, rD, gD_epi[None, None, 0, 0])
+        if cutlass.const_expr(self.push_rows):
+            # Swapped GEMM: Gemm_N is the tokens, Gemm_M the features.
+            self.push_epilog(
+                thr_t2r,
+                rD,
+                staging,
+                phase_slot,
+                owner_bases,
+                phase_stride,
+                shard_rows,
+                cute.size(mC, mode=[1]),
+                cute.size(mC, mode=[0]) // 8,
+                epi_tid,
+            )
+        else:
+            cute_ext.partition_and_copy(thr_t2r, rD, gD_epi[None, None, 0, 0])
+
+    # ====================================================================
+    # PUSH EPILOG (push_rows) — in place of the store to GMEM: the BF16 tile
+    # to SMEM [token][feature], then 16 B packs (8 features of one token) to
+    # the token row's owner rank. Token row r goes to owner r // shard_rows at
+    #   owner_bases[owner] + phase * phase_stride
+    #     + (r - owner * shard_rows) * (features * 2) + feature_pack * 16,
+    # phase from DMA_B (bit 0 of the epoch word's high half). Each 32-bit word
+    # of 0 (the empty marker) is sent as 0x00008000; stores are st.relaxed.sys.
+    # The receive commits the phase and clears the slots; this kernel never does.
+    # ====================================================================
+    @cute.experimental.jit
+    def push_epilog(
+        self,
+        thr_t2r,
+        rD: cute.Tensor,  # bf16 per-thread tile, as the store would write it
+        staging,  # SMEM (CTA_M, CTA_N):(1, CTA_M)
+        phase_slot,  # SMEM Int32 x 4, from DMA_B
+        owner_bases: cute.Tensor,  # (world,) int64: this rank's phase-0 slot per owner
+        phase_stride: cutlass.Int64,  # bytes between a slot's phases
+        shard_rows: cutlass.Int32,  # token rows per owner
+        m_rows: cutlass.Int32,  # tokens
+        row_packs: cutlass.Int32,  # features // 8
+        epi_tid: cutlass.Int32,
+    ):
+        bidx, bidy, _ = cute.arch.block_idx()
+        # The same thread-value mapping as the GMEM store.
+        cute_ext.partition_and_copy(thr_t2r, rD, staging)
+        _push_bar_sync(3, _PUSH_EPILOG_THREADS)  # the staging tile is complete
+        _push_bar_sync(2, _PUSH_PHASE_BAR_COUNT)  # the phase is in its slot
+        phase_base = cutlass.Int64(phase_slot[0]) * phase_stride
+        tile_packs = self.cta_m // 8
+        n_packs = self.cta_n * tile_packs
+        sbase = staging.iterator.toint()
+        row_bytes = cutlass.Int64(row_packs) * cutlass.Int64(16)
+        for it in cutlass.range_constexpr(
+            (n_packs + _PUSH_EPILOG_THREADS - 1) // _PUSH_EPILOG_THREADS
+        ):
+            pack = it * _PUSH_EPILOG_THREADS + epi_tid
+            tok = pack // tile_packs
+            fp = pack % tile_packs
+            row = bidy * self.cta_n + tok
+            col_pack = bidx * tile_packs + fp
+            if pack < n_packs:
+                if row < m_rows:
+                    if col_pack < row_packs:
+                        owner = row // shard_rows
+                        dst = (
+                            owner_bases[owner]
+                            + phase_base
+                            + cutlass.Int64(row - owner * shard_rows) * row_bytes
+                            + cutlass.Int64(col_pack) * cutlass.Int64(16)
+                        )
+                        _push_pack(sbase + (tok * self.cta_m + fp * 8) * 2, dst)
 
 
 # =====================================================================
@@ -1037,6 +1274,26 @@ def _bmm_bias(
     # After [1,2,0] permute: (M, N, L):(1, 0, 0) — matches C++ make_layout_Bias.
     bias = cute.make_tensor(bias.iterator, cute.select(bias.layout, mode=[1, 2, 0]))
     gemm_op(a, b, c, bias, stream)
+
+
+@cute.experimental.jit
+def _bmm_push(
+    gemm_op: cutlass.Constexpr,
+    a: cute.Tensor,  # (L, M, K) from PyTorch
+    b: cute.Tensor,  # (L, K, N) from PyTorch (permuted)
+    c: cute.Tensor,  # (L, M, N) from PyTorch (permuted) — layout only
+    owner_bases: cute.Tensor,
+    epoch_addr: cutlass.Int64,
+    phase_stride: cutlass.Int64,
+    shard_rows: cutlass.Int32,
+    stream: cuda.CUstream,
+):
+    a = cute.make_tensor(a.iterator, cute.select(a.layout, mode=[1, 2, 0]))
+    b = cute.make_tensor(b.iterator, cute.select(b.layout, mode=[2, 1, 0]))
+    c = cute.make_tensor(c.iterator, cute.select(c.layout, mode=[1, 2, 0]))
+    gemm_op.push_call(
+        a, b, c, owner_bases, epoch_addr, phase_stride, shard_rows, stream
+    )
 
 
 # =====================================================================
@@ -1683,3 +1940,188 @@ def cutedsl_bf16_gemm_out(
     """Write the BF16 GEMM directly into a caller-owned contiguous tensor."""
     torch.ops.sglang.cutedsl_tgv_bf16_gemm_out(x, weight, out, bias)
     return out
+
+
+# =====================================================================
+# Row push: the GEMM's epilogue pushes each output row into its owner rank's
+# reduce-scatter slot (TgvGemmCuteExtKernel(push_rows=True)); the receive (a
+# fused reduce-scatter that only sums the slots) is the caller's.
+# =====================================================================
+# (device index, tactic, use_pdl, (a, b, c)_leading, world_size) -> compiled
+_TGV_PUSH_COMPILE_CACHE: dict = {}
+
+
+def tgv_push_tactic(tactic: int) -> Optional[int]:
+    """``tactic`` (an index into _TGV_CUTE_EXT_TACTIC_CONFIGS) when the push_rows
+    kernel can run it, else None: whole 8-feature packs per CTA tile, and the BF16
+    staging tile fits in shared memory beside the A / B stages."""
+    cta_m, cta_n, stages, use_2cta = _resolve_tactic(tactic)
+    b_rows = cta_n // (2 if use_2cta else 1)
+    smem = (
+        stages * (cta_m + b_rows) * _TGV_CUTE_EXT_CTA_K * 2
+        + cta_m * cta_n * 2
+        + _PUSH_SMEM_SLACK_BYTES
+    )
+    fits = cta_m % 8 == 0 and smem <= utils.get_smem_capacity_in_bytes("sm_100")
+    return tactic if fits else None
+
+
+def _push_operand_layout(
+    x: torch.Tensor, weight: torch.Tensor, out: torch.Tensor
+) -> Tuple[int, int, int]:
+    """The (a, b, c)_leading tuple _to_cute_swap detects for x @ weight.T -> out,
+    from the strides alone."""
+    a_pt, b_pt, out_pt = x.unsqueeze(0), weight.t().unsqueeze(0), out.unsqueeze(0)
+    return tuple(_detect_leading_dim(t.transpose(-2, -1)) for t in (b_pt, a_pt, out_pt))
+
+
+def tgv_push_build(
+    weight: torch.Tensor,
+    m: int,
+    tactic: int,
+    world_size: int,
+    *,
+    use_pdl: bool = True,
+) -> None:
+    """Compile (once) the push_rows TGV GEMM for a contiguous BF16 call
+    ``x[m, k] @ weight.T`` (``weight`` [n, k] row-major) at ``tactic``, pushing to
+    the slots of ``world_size`` owner ranks. A launch (``tgv_push_gemm``) never
+    compiles, so build before CUDA graph capture; raises during capture, for a
+    tactic ``tgv_push_tactic`` rejects, and for a non-BF16 or non-row-major
+    weight."""
+    if tgv_push_tactic(tactic) is None:
+        raise ValueError(f"the push_rows TGV GEMM cannot run tactic {tactic}")
+    if weight.dim() != 2 or weight.dtype != torch.bfloat16:
+        raise ValueError(
+            f"tgv_push_build takes a 2-D BF16 weight, got {weight.dtype} "
+            f"of shape {tuple(weight.shape)}"
+        )
+    n, k = weight.shape
+    if weight.stride() != (k, 1):
+        raise ValueError(
+            f"tgv_push_build takes a row-major weight, got stride {weight.stride()}"
+        )
+    if m <= 0 or world_size <= 0:
+        raise ValueError(f"tgv_push_build: m={m} and world_size={world_size}")
+    if torch.cuda.is_current_stream_capturing():
+        raise RuntimeError(
+            "tgv_push_build compiles a kernel; call it before CUDA graph capture"
+        )
+    leading = _push_operand_layout(
+        weight.new_empty((m, k)), weight, weight.new_empty((m, n))
+    )
+    device_index = weight.device.index
+    key = (device_index, tactic, bool(use_pdl), leading, world_size)
+    if key in _TGV_PUSH_COMPILE_CACHE:
+        return
+    cta_m, cta_n, num_ab_stage, use_2cta = _resolve_tactic(tactic)
+    with torch.cuda.device(device_index):
+        gemm = TgvGemmCuteExtKernel(
+            acc_dtype=cutlass.Float32,
+            cta_m=cta_m,
+            cta_n=cta_n,
+            cta_k=_TGV_CUTE_EXT_CTA_K,
+            num_ab_stage=num_ab_stage,
+            use_2cta=use_2cta,
+            use_pdl=bool(use_pdl),
+            push_rows=True,
+        )
+        a_, b_, c_, _ = _make_compile_repr_tensors(
+            torch.bfloat16, torch.bfloat16, False, *leading
+        )
+        bases_ = from_dlpack(
+            torch.zeros(world_size, dtype=torch.int64, device="cuda"),
+            assumed_align=16,
+        )
+        _TGV_PUSH_COMPILE_CACHE[key] = cute_ext.compile(
+            _bmm_push,
+            gemm,
+            a_,
+            b_,
+            c_,
+            bases_,
+            cutlass.Int64(0),
+            cutlass.Int64(0),
+            cutlass.Int32(1),
+            make_fake_stream(),
+        )
+
+
+@debug_kernel_api
+def tgv_push_gemm(
+    x: torch.Tensor,
+    weight: torch.Tensor,
+    out: torch.Tensor,
+    *,
+    tactic: int,
+    owner_bases: torch.Tensor,
+    epoch_ptr: int,
+    phase_stride: int,
+    shard_rows: int,
+    use_pdl: bool = True,
+) -> None:
+    """Push ``x @ weight.T`` (x [m, k], weight [n, k], BF16, contiguous) row by row
+    on the current stream, through the kernel ``tgv_push_build`` compiled: token
+    row r goes to owner ``r // shard_rows``, at ``owner_bases[owner] + phase *
+    phase_stride + (r % shard_rows) * n * 2``, the phase being bit 0 of the high
+    32-bit half of the int64 epoch word at ``epoch_ptr``, read after the PDL wait.
+    Each 32-bit word of 0 is stored as 0x00008000 (BF16 -0.0, +0.0), every store
+    ``st.relaxed.sys``. The values are ``cutedsl_bf16_gemm(x, weight)`` at
+    ``tactic`` bit for bit.
+
+    ``owner_bases``: int64 [world] device addresses of this rank's phase-0 slot in
+    each owner's workspace; ``phase_stride``: bytes between a slot's phase 0 and 1
+    (world * slot bytes). ``out`` [m, n] only fixes the layout and is never
+    written. Never commits the phase or clears a slot. Raises when the call was
+    not built."""
+    if x.dim() != 2 or weight.dim() != 2 or out.dim() != 2:
+        raise ValueError("tgv_push_gemm takes 2-D x, weight and out")
+    m, k = x.shape
+    n = weight.shape[0]
+    if not x.dtype == weight.dtype == out.dtype == torch.bfloat16:
+        raise ValueError("tgv_push_gemm takes BF16 x, weight and out")
+    if weight.shape[1] != k or tuple(out.shape) != (m, n) or n % 8:
+        raise ValueError(
+            f"tgv_push_gemm: x {tuple(x.shape)}, weight {tuple(weight.shape)}, "
+            f"out {tuple(out.shape)} (n must be a multiple of 8)"
+        )
+    if x.stride() != (k, 1) or weight.stride() != (k, 1) or not out.is_contiguous():
+        raise ValueError("tgv_push_gemm takes row-major x, weight and out")
+    if (
+        owner_bases.dtype != torch.int64
+        or owner_bases.dim() != 1
+        or owner_bases.device != x.device
+    ):
+        raise ValueError("owner_bases is a 1-D int64 tensor on x's device")
+    world = owner_bases.numel()
+    if shard_rows <= 0 or m != shard_rows * world:
+        raise ValueError(
+            f"tgv_push_gemm: {m} rows are not {world} owners x {shard_rows} rows"
+        )
+    if phase_stride % world or shard_rows * n * 2 > phase_stride // world:
+        raise ValueError(
+            f"a slot of {phase_stride // world} B does not hold {shard_rows} "
+            f"rows of {n} BF16 values"
+        )
+    leading = _push_operand_layout(x, weight, out)
+    compiled = _TGV_PUSH_COMPILE_CACHE.get(
+        (x.device.index, tactic, bool(use_pdl), leading, world)
+    )
+    if compiled is None:
+        raise RuntimeError(
+            f"the push_rows TGV GEMM was not built for tactic {tactic}, "
+            f"use_pdl={bool(use_pdl)}, layout {leading} and {world} owners "
+            "(tgv_push_build)"
+        )
+    a_, b_, c_, _, _ = _to_cute_swap(x, weight.t(), out, None)
+    with torch.cuda.device(x.device):
+        compiled(
+            a_,
+            b_,
+            c_,
+            from_dlpack(owner_bases, assumed_align=16),
+            cutlass.Int64(epoch_ptr),
+            cutlass.Int64(phase_stride),
+            cutlass.Int32(shard_rows),
+            cuda.CUstream(torch.cuda.current_stream(x.device).cuda_stream),
+        )
