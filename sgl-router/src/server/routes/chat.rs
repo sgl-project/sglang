@@ -40,6 +40,8 @@ use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
 use std::time::Instant;
 
+pub(super) const MESSAGES_STREAM_HEADER: &str = "x-sgl-messages-stream";
+
 const X_SGL_TTFT_SLO_MS: HeaderName = HeaderName::from_static("x-sgl-ttft-slo-ms");
 const X_SGL_TPS_SLO: HeaderName = HeaderName::from_static("x-sgl-tps-slo");
 
@@ -132,9 +134,10 @@ pub enum Endpoint {
 /// Validate, select workers, and forward a chat-completions request.
 pub async fn chat_completions(
     State(ctx): State<Arc<AppContext>>,
-    headers: HeaderMap,
+    mut headers: HeaderMap,
     body: Bytes,
 ) -> Result<Response<Body>, ApiError> {
+    headers.remove(MESSAGES_STREAM_HEADER);
     serve_http(ctx, Endpoint::Chat, headers, body).await
 }
 
@@ -184,14 +187,15 @@ pub async fn rerank(
     serve_http(ctx, Endpoint::Rerank, headers, body).await
 }
 
-async fn serve_http(
+pub(super) async fn serve_http(
     ctx: Arc<AppContext>,
     endpoint: Endpoint,
     headers: HeaderMap,
     body: Bytes,
 ) -> Result<Response<Body>, ApiError> {
     let start = Instant::now();
-    let (request, routing) = prepare(&ctx, endpoint, &headers, body).await?;
+    let (mut request, routing) = prepare(&ctx, endpoint, &headers, body).await?;
+    request.prefetch_media(&ctx).await?;
     routing.dispatch(&ctx, request, headers, start).await
 }
 
@@ -283,8 +287,10 @@ fn prepare_now<'a>(
             } else {
                 COMPLETIONS_PATH
             };
+            let workers = ctx.registry.workers_for(&model);
             ctx.preprocessor.openai(
-                model_openai_settings(ctx, &model).as_deref(),
+                model_openai_settings(&workers, &model).as_deref(),
+                Worker::all_support_mistral_common_thinking(&workers),
                 path,
                 model,
                 fields,
@@ -823,8 +829,7 @@ fn parse_optional_positive_f64_header(
 }
 
 /// The OpenAI settings every worker of `model` reports; `None` if any is unread or they differ.
-fn model_openai_settings(ctx: &AppContext, model: &ModelId) -> Option<Arc<OpenAiSettings>> {
-    let workers = ctx.registry.workers_for(model);
+fn model_openai_settings(workers: &[Arc<Worker>], model: &ModelId) -> Option<Arc<OpenAiSettings>> {
     let first = Arc::clone(workers.first()?.openai_settings()?);
     let agree = workers.iter().all(|w| w.openai_settings() == Some(&first));
     static WARNED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
