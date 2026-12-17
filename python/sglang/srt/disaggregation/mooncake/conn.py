@@ -1844,16 +1844,14 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
         if dsa_index_k is not None and dsa_index_k_replicated and num_kv_tokens:
             # Every decode rank scores all of index-K, so each one gets every
             # token, not only the ones it owns.
-            units = group_units(
-                *group_concurrent_contiguous(
-                    *dcp_replicated_index_k_pages(
-                        prefill_kv_indices,
-                        dst_kv_indices,
-                        src_page_offset=src_page_offset,
-                        num_kv_tokens=num_kv_tokens,
-                        physical_page_size=physical_page_size,
-                        dcp_size=dst_dcp_size,
-                    )
+            units = contiguous_units(
+                *dcp_replicated_index_k_pages(
+                    prefill_kv_indices,
+                    dst_kv_indices,
+                    src_page_offset=src_page_offset,
+                    num_kv_tokens=num_kv_tokens,
+                    physical_page_size=physical_page_size,
+                    dcp_size=dst_dcp_size,
                 )
             )
             index_k_copies = [
