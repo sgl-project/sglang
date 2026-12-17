@@ -235,10 +235,12 @@ class Memory(msgspec.Struct):
                 "so any topology whose shards tile the same grid shares one "
                 "cache. Implies --hicache-mem-layout page_unified and "
                 "--hicache-io-backend kernel. For dense MHA/MLA, the file and "
-                "mooncake backends store one object per head/layer chunk. "
-                "Ordinary DSA KV + indexer and DeepSeek V4/V4.1 native pools "
-                "require the file backend and store complete pages per global "
-                "owner layer. These pools require CP=1, DCP=1 and no draft sidecars."
+                "mooncake backends store one object per head/layer chunk. The "
+                "file backend also supports full-attention KV plus GDN/KDA "
+                "state (e.g. Kimi-K3, Qwen3.8). Ordinary DSA KV + indexer and "
+                "DeepSeek V4/V4.1 native pools require the file backend and "
+                "store complete pages per global owner layer. These pools "
+                "require CP=1, DCP=1 and no draft sidecars."
             ),
             choices=["rank-suffix", "unified"],
         ),
@@ -256,6 +258,16 @@ class Memory(msgspec.Struct):
                 "to its own head count and shares only with its own TP size. "
                 "MLA-family models replicate KV across ranks and ignore it. "
                 "DSA and DeepSeek V4/V4.1 native pools require unset or 1."
+            ),
+        ),
+    ] = None
+    hicache_storage_state_partition: A[
+        Optional[int],
+        Arg(
+            help=(
+                "GDN/KDA linear-attention state heads per L3 chunk under "
+                "--hicache-storage-key-scheme unified; the state counterpart "
+                "of --hicache-storage-head-partition, equally fleet-wide."
             ),
         ),
     ] = None
