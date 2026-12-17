@@ -515,8 +515,9 @@ Static and Compact. Validate their combined configuration on the selected hardwa
 ## Functional verification
 
 The launch command runs the server in the foreground. Loading the weights and capturing graphs takes a few minutes.
-Once the logs print `The server is fired up and ready to roll!`, open another terminal (or another
-`docker exec -it ${NAME} bash` session) and invoke the model. The launch scripts set the served model name to
+Once the logs print `The server is fired up and ready to roll!`, open another terminal on the host (or run
+`docker exec -it sglang-deepseek-v4-flash bash` to enter another container session; replace the container name if you
+changed `NAME` during installation) and invoke the model. The launch scripts set the served model name to
 `deepseek-v4-flash`; set `HOST` and `PORT` for 910(A3) (`127.0.0.1:6688`) or 950(A5) (`127.0.0.1:8001`):
 
 ```shell
