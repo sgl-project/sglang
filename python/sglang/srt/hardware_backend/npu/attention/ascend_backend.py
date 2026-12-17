@@ -887,7 +887,9 @@ class AscendAttnBackend(AttentionBackend):
 
     def init_forward_metadata(self, forward_batch: ForwardBatch):
         """Init the metadata for a forward pass."""
-        if self.prefill_aware_swa and forward_batch.forward_mode.is_extend():
+        prefill_aware_swa = getattr(self, "prefill_aware_swa", False)
+        ring_swa = getattr(self, "ring_swa", False)
+        if prefill_aware_swa and forward_batch.forward_mode.is_extend():
             # Prompt lengths remain stable across chunks and retraction; a
             # re-prefill may include generated tokens that are not references.
             prompt_lens = forward_batch.reference_lens_cpu
@@ -1027,11 +1029,11 @@ class AscendAttnBackend(AttentionBackend):
         if forward_batch.seq_lens_cpu is not None:
             self.forward_metadata.seq_lens_cpu_int = forward_batch.seq_lens_cpu.int()
 
-        if self.prefill_aware_swa and forward_batch.forward_mode.is_decode_or_idle():
+        if prefill_aware_swa and forward_batch.forward_mode.is_decode_or_idle():
             prompt_lens = self.reference_lens[
                 forward_batch.req_pool_indices.cpu().long()
             ]
-            if self.ring_swa:
+            if ring_swa:
                 # Ring layout: attention never reads past prompt + window.
                 if self.forward_metadata.seq_lens_cpu_int is not None:
                     self.forward_metadata.seq_lens_cpu_int = torch.minimum(
@@ -1237,7 +1239,7 @@ class AscendAttnBackend(AttentionBackend):
 
         if self.use_sliding_window_kv_pool and forward_batch.out_cache_loc is not None:
             swa_loc = None
-            if self.ring_swa and forward_batch.forward_mode.is_decode_or_idle():
+            if ring_swa and forward_batch.forward_mode.is_decode_or_idle():
                 rows_host = forward_batch.req_pool_indices.cpu().tolist()
                 swa_loc = self._ring_write_slots(
                     rows_host,
@@ -1264,8 +1266,8 @@ class AscendAttnBackend(AttentionBackend):
         self.graph_mode = False
 
         if (
-            self.prefill_aware_swa
-            and not self.ring_swa
+            prefill_aware_swa
+            and not ring_swa
             and forward_batch.forward_mode.is_decode_or_idle()
         ):
             references = self.forward_metadata.reference_lens_decode
@@ -1285,8 +1287,8 @@ class AscendAttnBackend(AttentionBackend):
             )
 
         if (
-            self.prefill_aware_swa
-            and not self.ring_swa
+            prefill_aware_swa
+            and not ring_swa
             and forward_batch.forward_mode.is_extend()
             and forward_batch.reference_lens_cpu is not None
             and forward_batch.seq_lens_cpu is not None
@@ -1441,7 +1443,7 @@ class AscendAttnBackend(AttentionBackend):
                 dtype=torch.int32,
                 device=self.device,
             )
-        if self.is_hybrid_swa or self.prefill_aware_swa:
+        if self.is_hybrid_swa or getattr(self, "prefill_aware_swa", False):
             # SWA mask: True = masked out (don't attend), False = attend.
             # Pre-allocated at max size, sliced per batch size during capture,
             # content updated via copy_() during replay.
@@ -1516,7 +1518,7 @@ class AscendAttnBackend(AttentionBackend):
             ]
         if self.is_hybrid_swa:
             metadata.block_tables_swa = self.graph_metadata["block_tables_swa"][:bs, :]
-        if self.is_hybrid_swa or self.prefill_aware_swa:
+        if self.is_hybrid_swa or getattr(self, "prefill_aware_swa", False):
             metadata.swa_mask = self.graph_metadata["swa_mask"][:bs, :, :]
         if self.use_sliding_window_kv_pool and out_cache_loc is not None:
             num_tokens = out_cache_loc.shape[0]
@@ -1733,10 +1735,13 @@ class AscendAttnBackend(AttentionBackend):
         Public entry: :py:meth:`init_forward_metadata_out_graph`.
         """
         metadata = self.graph_metadata[bs]
+        prefill_aware_swa = getattr(self, "prefill_aware_swa", False)
+        ring_swa = getattr(self, "ring_swa", False)
+        ring_triton = getattr(self, "ring_triton", False)
 
         # One host round trip per step; the other ring decisions reuse it.
         ring_rows = None
-        if self.ring_swa and forward_mode.is_decode_or_idle():
+        if ring_swa and forward_mode.is_decode_or_idle():
             ring_rows = req_pool_indices[:bs].cpu().tolist()
             self.ring_rows_host = ring_rows
             self._ring_rows_src = req_pool_indices.data_ptr()
@@ -1746,7 +1751,7 @@ class AscendAttnBackend(AttentionBackend):
         if (
             self.use_sliding_window_kv_pool
             and out_cache_loc is not None
-            and not self.ring_triton
+            and not ring_triton
         ):
             n = out_cache_loc.shape[0]
             swa_loc = None
@@ -1864,7 +1869,7 @@ class AscendAttnBackend(AttentionBackend):
                 metadata.block_tables[:bs, total_pages:].fill_(0)
                 self._ring_block_table_mark(bs, ring_rows, total_pages)
 
-        if self.prefill_aware_swa and not self.ring_swa:
+        if prefill_aware_swa and not ring_swa:
             references = self.reference_lens[req_pool_indices[:bs].cpu().long()].to(
                 self.device
             )
@@ -1962,7 +1967,7 @@ class AscendAttnBackend(AttentionBackend):
         elif forward_mode.is_decode_or_idle() and spec_info is not None:
             device_kv_lens = seq_lens + self.speculative_step_offset_npu
 
-        if ring_rows is not None and not self.ring_triton:
+        if ring_rows is not None and not ring_triton:
             # Visibility stops at prompt + window; ring slots past it are older.
             caps = torch.tensor(
                 [
@@ -2038,7 +2043,7 @@ class AscendAttnBackend(AttentionBackend):
 
         # The graph-bound seq_lens may alias the prefix used by the NGRAM mask.
         # The in-graph ring path bounds its own lengths, so it skips this copy.
-        if not self.dense_mla_dcp_target and not self.ring_triton:
+        if not self.dense_mla_dcp_target and not ring_triton:
             metadata.seq_lens[:bs].copy_(device_kv_lens[:bs])
 
         self.forward_metadata = metadata
