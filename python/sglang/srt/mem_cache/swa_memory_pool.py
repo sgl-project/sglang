@@ -338,7 +338,7 @@ class SWAKVPool(BaseSWAKVPool):
             )
         else:
             pool.set_kv_buffer(
-                None,
+                layer,
                 loc,
                 cache_k,
                 cache_v,
