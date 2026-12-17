@@ -3451,7 +3451,7 @@ class CommonKVReceiver(BaseKVReceiver):
                 return KVPoll.Failed
         elif status == KVPoll.WaitingForInput:
             # Observe readiness before evaluating the old compute deadline.
-            # send_metadata starts the transfer timeout using this same clock.
+            # Publishing metadata restarts the timeout for the transfer itself.
             if self._prefill_wait_start is not None:
                 self._prefill_wait_start = None
                 self.init_time = time.time()
@@ -3703,6 +3703,8 @@ class CommonKVReceiver(BaseKVReceiver):
                     return False
                 sock.send_multipart(message)
         except zmq.ZMQError:
+            if operation == "send_metadata":
+                self.invalidate_cached_bootstrap_infos()
             self._record_async_failure(
                 f"{operation} to prefill {bootstrap_info.get('rank_ip')}:{bootstrap_info.get('rank_port')} failed"
             )
@@ -3717,6 +3719,8 @@ class CommonKVReceiver(BaseKVReceiver):
         decode_prefix_len: Optional[int] = None,
         destination: KVTransferDestination = KVTransferDestination.DEVICE,
         device_kv_indices: Optional[npt.NDArray[np.int32]] = None,
+        *,
+        timeout_started: bool = False,
     ):
         if self._is_send_cancelled():
             return
@@ -3758,11 +3762,9 @@ class CommonKVReceiver(BaseKVReceiver):
                 message=message,
                 operation="send_metadata",
             ):
-                if not self._send_cancelled:
-                    self.invalidate_cached_bootstrap_infos()
                 return
 
-        if self.init_time is None:
+        if not timeout_started:
             self.init_time = time.time()
 
     def _check_waiting_timeout(self) -> Optional[KVPoll]:

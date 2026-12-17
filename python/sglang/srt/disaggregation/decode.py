@@ -531,8 +531,10 @@ def _stage_payload_to_host(payload):
 class _AsyncMetadataSender:
     """Single-threaded FIFO worker offloading ZMQ send_metadata off the scheduler."""
 
-    def __init__(self) -> None:
+    def __init__(self, max_pending: int = 16) -> None:
         self._queue: queue.SimpleQueue = queue.SimpleQueue()
+        # Bound outstanding sends while always leaving room for the stop sentinel.
+        self._pending_slots = threading.BoundedSemaphore(max_pending)
         self._thread: Optional[threading.Thread] = None
         self._lock = threading.Lock()
         self._closed = False
@@ -540,12 +542,8 @@ class _AsyncMetadataSender:
     def submit(self, receiver: CommonKVReceiver, args: tuple, kwargs: dict) -> None:
         if receiver._is_send_cancelled():
             return
-        if receiver.init_time is None:
-            # Mark published on the scheduler thread so a racing abort still arms drain.
-            receiver.init_time = time.time()
         with self._lock:
-            closed = self._closed
-            if not closed:
+            if not self._closed and self._pending_slots.acquire(blocking=False):
                 if self._thread is None:
                     self._thread = threading.Thread(
                         target=self._run,
@@ -553,9 +551,12 @@ class _AsyncMetadataSender:
                         daemon=True,
                     )
                     self._thread.start()
+                # Mark published before the worker can send so abort can arm drain.
+                receiver.init_time = time.time()
                 self._queue.put((receiver, args, kwargs))
-        if closed:
-            receiver.send_metadata(*args, **kwargs)
+                return
+        # Restore inline backpressure when the worker is saturated or closed.
+        receiver.send_metadata(*args, **kwargs)
 
     def close(self, timeout: float = 5.0) -> None:
         with self._lock:
@@ -572,16 +573,19 @@ class _AsyncMetadataSender:
     def _run(self) -> None:
         while (item := self._queue.get()) is not None:
             receiver, args, kwargs = item
-            if receiver._is_send_cancelled():
-                continue
             try:
-                receiver.send_metadata(*args, **kwargs)
+                if not receiver._is_send_cancelled():
+                    receiver.send_metadata(*args, **kwargs, timeout_started=True)
             except Exception as e:
                 logger.exception(
                     "Async send_metadata failed for bootstrap_room=%s",
                     receiver.bootstrap_room,
                 )
                 receiver._record_async_failure(f"Async send_metadata failed: {e}")
+            finally:
+                # Drop pinned payloads before freeing a slot or waiting for more work.
+                del item, args, kwargs, receiver
+                self._pending_slots.release()
 
 
 class DecodePreallocQueue(DecodeHiCachePreallocMixin):

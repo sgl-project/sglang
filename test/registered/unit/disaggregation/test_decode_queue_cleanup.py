@@ -2,7 +2,7 @@ import threading
 import unittest
 from http import HTTPStatus
 from types import SimpleNamespace
-from unittest.mock import MagicMock, patch
+from unittest.mock import MagicMock, Mock, patch
 
 import numpy as np
 import torch
@@ -1094,18 +1094,36 @@ class TestAsyncMetadataSenderAndStaging(CustomTestCase):
 
         sender = _AsyncMetadataSender()
         ok, cancelled, boom = _Rx(1), _Rx(2), _Rx(3, RuntimeError("boom"))
+        ok.init_time = 1.0  # Earlier prefill readiness.
         cancelled._send_cancelled = True
         for rx, arg in ((ok, "a"), (cancelled, "b"), (boom, "c")):
             sender.submit(rx, (arg,), {})
         sender.close()
-        ok.send_metadata.assert_called_once_with("a")
-        self.assertIsNotNone(ok.init_time)
+        ok.send_metadata.assert_called_once_with("a", timeout_started=True)
+        self.assertGreater(ok.init_time, 1.0)
         cancelled.send_metadata.assert_not_called()
         self.assertEqual(boom.conclude_state, KVPoll.Failed)
         boom.kv_mgr.record_failure.assert_called_once()
         after = _Rx(4)
         sender.submit(after, ("d",), {})
         after.send_metadata.assert_called_once_with("d")
+
+    def test_saturated_sender_falls_back_inline(self):
+        release = threading.Event()
+        sender = _AsyncMetadataSender(max_pending=1)
+        stalled = Mock(spec=CommonKVReceiver)
+        stalled._is_send_cancelled.return_value = False
+        stalled.send_metadata.side_effect = lambda *args, **kwargs: release.wait(5)
+        healthy = Mock(spec=CommonKVReceiver)
+        healthy._is_send_cancelled.return_value = False
+
+        try:
+            sender.submit(stalled, ("stalled",), {})
+            sender.submit(healthy, ("healthy",), {})
+            healthy.send_metadata.assert_called_once_with("healthy")
+        finally:
+            release.set()
+            sender.close()
 
 
 if __name__ == "__main__":
