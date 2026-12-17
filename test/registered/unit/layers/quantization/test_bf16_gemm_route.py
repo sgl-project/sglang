@@ -52,6 +52,7 @@ class TestBf16GemmRoute(CustomTestCase):
             _hopper_bf16_tiny_gemv=self.kernels.kernel(Bf16GemmRoute.TINY_GEMV),
             _hopper_bf16_gemv=self.kernels.kernel(Bf16GemmRoute.GEMV),
             _cutedsl_bf16_gemm=self.kernels.kernel(Bf16GemmRoute.CUTEDSL),
+            sm120_pdl_gemv=self.kernels.kernel(Bf16GemmRoute.SM120_PDL_GEMV),
         )
         patcher.start()
         self.addCleanup(patcher.stop)
@@ -77,6 +78,11 @@ class TestBf16GemmRoute(CustomTestCase):
 
     def test_route_matches_dispatch(self):
         cases = {
+            Bf16GemmRoute.SM120_PDL_GEMV: dict(
+                _sm120_pdl_gemv_eligible=lambda x, w, bias, *, rows: True,
+                _enable_bf16_splitk_gemm=True,
+                use_bf16_splitk_gemm=lambda m, n, k: True,
+            ),
             Bf16GemmRoute.SPLITK: dict(
                 _enable_bf16_splitk_gemm=True,
                 use_bf16_splitk_gemm=lambda m, n, k: True,
