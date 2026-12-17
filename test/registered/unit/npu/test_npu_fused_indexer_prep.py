@@ -12,6 +12,7 @@ from sglang.srt.environ import envs
 from sglang.srt.layers.attention.dsa.dsa_npu_indexer import (
     DSANPUIndexerMixin,
     _get_decode_indexer_shard,
+    _try_fused_prep_qwk,
     create_npu_hadamard_128,
     prepare_interleaved_hadamard_128,
 )
@@ -621,7 +622,8 @@ class TestNpuFusedIndexerPrep(CustomTestCase):
             mock.patch.object(npu_indexer, "get_token_to_kv_pool", return_value=pool),
         ):
             self.assertIsNone(
-                idx._try_fused_prep_qwk(
+                _try_fused_prep_qwk(
+                    idx,
                     x,
                     q_lora,
                     pos,

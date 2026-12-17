@@ -367,305 +367,309 @@ class _FusedPrepOutput(NamedTuple):
     shard: Optional[_IndexerQueryShard]
 
 
-class DSANPUIndexerMixin:
-    def _get_fused_prep_static_meta(
-        self,
-    ) -> tuple[bool, bool, Optional[torch.Tensor], float]:
-        """Cache invariant layer attributes once per Indexer instance."""
-        meta = getattr(self, "_npu_fused_prep_meta", None)
-        if meta is None:
-            geom_ok = (self.head_dim == 128) and (
-                self.rotary_emb is None or self.rope_head_dim == 64
-            )
-            is_lsa = bool(self.num_init_tokens or self.num_local_tokens)
-            norm_bias = getattr(self.k_norm, "bias", None)
-            is_rms = norm_bias is None
-            norm_eps = float(
-                getattr(
-                    self.k_norm,
-                    "variance_epsilon",
-                    getattr(self.k_norm, "eps", 1e-6),
-                )
-            )
-            meta = (geom_ok and not is_lsa, is_rms, norm_bias, norm_eps)
-            self._npu_fused_prep_meta = meta
-        return meta
-
-    @staticmethod
-    def _resolve_pool_hadamard(
-        inner_pool, *, is_neox_style: bool, apply_rope: bool
-    ) -> tuple[Optional[torch.Tensor], bool]:
-        """Return `(hadamard_matrix, is_pre_permuted)` bound to `inner_pool` on the main stream."""
-        raw_h = inner_pool.indexer_hadamard_128
-        if raw_h is None or not apply_rope or is_neox_style:
-            return raw_h, False
-        cached = getattr(inner_pool, "_indexer_hadamard_128_interleaved", None)
-        if cached is not None:
-            return cached, True
-        prepared = prepare_interleaved_hadamard_128(raw_h)
-        if not (
-            raw_h.device.type == "npu"
-            and hasattr(torch, "npu")
-            and torch.npu.is_current_stream_capturing()
-        ):
-            inner_pool._indexer_hadamard_128_interleaved = prepared
-        return prepared, True
-
-    def _fuse_q_prep(
-        self,
-        q_bf16: torch.Tensor,
-        q_positions: Optional[torch.Tensor],
-        *,
-        is_neox_style: bool,
-        do_quant: bool,
-        inner_pool,
-        hadamard: Optional[torch.Tensor] = None,
-        hadamard_is_prepared: bool = False,
-    ) -> tuple[Optional[torch.Tensor], Optional[torch.Tensor], Optional[torch.Tensor]]:
-        """Return `(q_bf16_or_none, q_quant_or_none, q_scale_or_none)` with strict dtype separation."""
-        cos_sin = (
-            self.rotary_emb.cos_sin_cache
-            if (self.rotary_emb is not None and q_positions is not None)
-            else None
+def _get_fused_prep_static_meta(
+    indexer,
+) -> tuple[bool, bool, Optional[torch.Tensor], float]:
+    """Cache invariant layer attributes once per Indexer instance."""
+    meta = getattr(indexer, "_npu_fused_prep_meta", None)
+    if meta is None:
+        geom_ok = (indexer.head_dim == 128) and (
+            indexer.rotary_emb is None or indexer.rope_head_dim == 64
         )
-        out, scale = fused_indexer_q_rope_hadamard_quant(
-            q_bf16,
-            q_positions,
-            cos_sin,
-            hadamard if do_quant else None,
-            is_neox_style=is_neox_style,
-            do_quant=do_quant,
-            dst_dtype=inner_pool.index_k_store_dtype if do_quant else torch.bfloat16,
-            scale_dtype=inner_pool.index_k_scale_dtype if do_quant else torch.float32,
-            hadamard_is_prepared=hadamard_is_prepared,
-        )
-        if do_quant:
-            return None, out, scale
-        return out, None, None
-
-    def _fuse_k_prep(
-        self,
-        k_proj: torch.Tensor,
-        positions: Optional[torch.Tensor],
-        *,
-        is_neox_style: bool,
-        do_quant: bool,
-        inner_pool,
-        hadamard: Optional[torch.Tensor] = None,
-        hadamard_is_prepared: bool = False,
-    ) -> tuple[torch.Tensor, Optional[torch.Tensor]]:
-        _, is_rms, norm_bias, norm_eps = (
-            DSANPUIndexerMixin._get_fused_prep_static_meta(self)
-        )
-        cos_sin = (
-            self.rotary_emb.cos_sin_cache
-            if (self.rotary_emb is not None and positions is not None)
-            else None
-        )
-        return fused_indexer_k_norm_rope_hadamard_quant(
-            k_proj,
-            self.k_norm.weight,
-            norm_bias,
-            norm_eps,
-            positions,
-            cos_sin,
-            hadamard if do_quant else None,
-            is_rms_norm=is_rms,
-            is_neox_style=is_neox_style,
-            do_quant=do_quant,
-            dst_dtype=inner_pool.index_k_store_dtype if do_quant else torch.bfloat16,
-            scale_dtype=inner_pool.index_k_scale_dtype,
-            hadamard_is_prepared=hadamard_is_prepared,
-        )
-
-    def _project_indexer_weights(
-        self, x_2d: torch.Tensor
-    ) -> tuple[torch.Tensor, Optional[object]]:
-        if envs.SGLANG_NPU_USE_MULTI_STREAM.get():
-            w_stream = get_indexer_weight_stream()
-            w_stream.wait_stream(torch.npu.current_stream())
-            with torch.npu.stream(w_stream):
-                weights = self.weights_proj(x_2d.to(self.weights_proj.weight.dtype))[0]
-                return weights, w_stream.record_event()
-        return self.weights_proj(x_2d.to(self.weights_proj.weight.dtype))[0], None
-
-    def _try_fused_prep_qwk(
-        self,
-        x: torch.Tensor,
-        q_lora: torch.Tensor,
-        positions: torch.Tensor,
-        dynamic_scale: Optional[torch.Tensor],
-        forward_batch: ForwardBatch,
-        shard: Optional[_IndexerQueryShard],
-        *,
-        attn_backend,
-        is_prefill: bool,
-        input_on_attn_tp_slices: bool,
-        use_fused_lim: bool,
-    ) -> Optional[_FusedPrepOutput]:
-        """Fast-path fused Q/W/K prep; returns None to fall back to native paths."""
-        if not (
-            _HAS_TRITON_FUSED_INDEXER_PREP and envs.SGLANG_NPU_FUSED_INDEXER_PREP.get()
-        ):
-            return None
-        static_ok, _, _, _ = DSANPUIndexerMixin._get_fused_prep_static_meta(self)
-        if not static_ok:
-            return None
-
-        raw_pool = get_token_to_kv_pool()
-        inner_pool = (
-            raw_pool.full_kv_pool if hasattr(raw_pool, "full_kv_pool") else raw_pool
-        )
-        use_quant = inner_pool.index_k_scale_buffer is not None
-        if use_quant and inner_pool.index_k_store_dtype != torch.int8:
-            return None
-
-        bs = positions.shape[0]
-        if bs > MAX_FUSED_K_ROWS:
-            return None
-
-        active_shard = shard
-        if active_shard is None and not is_prefill and not use_fused_lim:
-            active_shard = _get_decode_indexer_shard(
-                attn_backend,
-                forward_batch,
-                bs,
-                q_lora.device,
-                input_on_attn_tp_slices=input_on_attn_tp_slices,
-            )
-        bs_q = (
-            bs
-            if active_shard is None
-            else (
-                active_shard.num_real
-                if active_shard.request_rows is not None
-                else active_shard.rows
+        is_lsa = bool(indexer.num_init_tokens or indexer.num_local_tokens)
+        norm_bias = getattr(indexer.k_norm, "bias", None)
+        is_rms = norm_bias is None
+        norm_eps = float(
+            getattr(
+                indexer.k_norm,
+                "variance_epsilon",
+                getattr(indexer.k_norm, "eps", 1e-6),
             )
         )
-        q_fuse_now = (bs_q * self.n_heads) <= MAX_FUSED_Q_ROWS
-        q_do_quant = use_quant and not use_fused_lim
-        has_rope = self.rotary_emb is not None
-        is_neox = self.rotary_emb.is_neox_style if has_rope else True
-        if (not has_rope and not use_quant) or (
-            has_rope and not q_fuse_now and not is_neox
-        ):
-            return None
+        meta = (geom_ok and not is_lsa, is_rms, norm_bias, norm_eps)
+        indexer._npu_fused_prep_meta = meta
+    return meta
 
-        # Prepare any pool-bound interleaved Hadamard matrix on the main stream
-        # before fanning out side streams to avoid first-call cross-stream hazards.
-        hadamard, hadamard_prepared = (
-            DSANPUIndexerMixin._resolve_pool_hadamard(
-                self, inner_pool, is_neox_style=is_neox, apply_rope=has_rope
-            )
-            if use_quant
-            else (None, False)
+
+def _resolve_pool_hadamard(
+    inner_pool, *, is_neox_style: bool, apply_rope: bool
+) -> tuple[Optional[torch.Tensor], bool]:
+    """Return `(hadamard_matrix, is_pre_permuted)` bound to `inner_pool` on the main stream."""
+    raw_h = inner_pool.indexer_hadamard_128
+    if raw_h is None or not apply_rope or is_neox_style:
+        return raw_h, False
+    cached = getattr(inner_pool, "_indexer_hadamard_128_interleaved", None)
+    if cached is not None:
+        return cached, True
+    prepared = prepare_interleaved_hadamard_128(raw_h)
+    if not (
+        raw_h.device.type == "npu"
+        and hasattr(torch, "npu")
+        and torch.npu.is_current_stream_capturing()
+    ):
+        inner_pool._indexer_hadamard_128_interleaved = prepared
+    return prepared, True
+
+
+def _fuse_q_prep(
+    indexer,
+    q_bf16: torch.Tensor,
+    q_positions: Optional[torch.Tensor],
+    *,
+    is_neox_style: bool,
+    do_quant: bool,
+    inner_pool,
+    hadamard: Optional[torch.Tensor] = None,
+    hadamard_is_prepared: bool = False,
+) -> tuple[Optional[torch.Tensor], Optional[torch.Tensor], Optional[torch.Tensor]]:
+    """Return `(q_bf16_or_none, q_quant_or_none, q_scale_or_none)` with strict dtype separation."""
+    cos_sin = (
+        indexer.rotary_emb.cos_sin_cache
+        if (indexer.rotary_emb is not None and q_positions is not None)
+        else None
+    )
+    out, scale = fused_indexer_q_rope_hadamard_quant(
+        q_bf16,
+        q_positions,
+        cos_sin,
+        hadamard if do_quant else None,
+        is_neox_style=is_neox_style,
+        do_quant=do_quant,
+        dst_dtype=inner_pool.index_k_store_dtype if do_quant else torch.bfloat16,
+        scale_dtype=inner_pool.index_k_scale_dtype if do_quant else torch.float32,
+        hadamard_is_prepared=hadamard_is_prepared,
+    )
+    if do_quant:
+        return None, out, scale
+    return out, None, None
+
+
+def _fuse_k_prep(
+    indexer,
+    k_proj: torch.Tensor,
+    positions: Optional[torch.Tensor],
+    *,
+    is_neox_style: bool,
+    do_quant: bool,
+    inner_pool,
+    hadamard: Optional[torch.Tensor] = None,
+    hadamard_is_prepared: bool = False,
+) -> tuple[torch.Tensor, Optional[torch.Tensor]]:
+    _, is_rms, norm_bias, norm_eps = _get_fused_prep_static_meta(indexer)
+    cos_sin = (
+        indexer.rotary_emb.cos_sin_cache
+        if (indexer.rotary_emb is not None and positions is not None)
+        else None
+    )
+    return fused_indexer_k_norm_rope_hadamard_quant(
+        k_proj,
+        indexer.k_norm.weight,
+        norm_bias,
+        norm_eps,
+        positions,
+        cos_sin,
+        hadamard if do_quant else None,
+        is_rms_norm=is_rms,
+        is_neox_style=is_neox_style,
+        do_quant=do_quant,
+        dst_dtype=inner_pool.index_k_store_dtype if do_quant else torch.bfloat16,
+        scale_dtype=inner_pool.index_k_scale_dtype,
+        hadamard_is_prepared=hadamard_is_prepared,
+    )
+
+
+def _project_indexer_weights(
+    indexer, x_2d: torch.Tensor
+) -> tuple[torch.Tensor, Optional[object]]:
+    if envs.SGLANG_NPU_USE_MULTI_STREAM.get():
+        w_stream = get_indexer_weight_stream()
+        w_stream.wait_stream(torch.npu.current_stream())
+        with torch.npu.stream(w_stream):
+            weights = indexer.weights_proj(x_2d.to(indexer.weights_proj.weight.dtype))[
+                0
+            ]
+            return weights, w_stream.record_event()
+    return indexer.weights_proj(x_2d.to(indexer.weights_proj.weight.dtype))[0], None
+
+
+def _try_fused_prep_qwk(
+    indexer,
+    x: torch.Tensor,
+    q_lora: torch.Tensor,
+    positions: torch.Tensor,
+    dynamic_scale: Optional[torch.Tensor],
+    forward_batch: ForwardBatch,
+    shard: Optional[_IndexerQueryShard],
+    *,
+    attn_backend,
+    is_prefill: bool,
+    input_on_attn_tp_slices: bool,
+    use_fused_lim: bool,
+) -> Optional[_FusedPrepOutput]:
+    """Fast-path fused Q/W/K prep; returns None to fall back to native paths."""
+    if not (
+        _HAS_TRITON_FUSED_INDEXER_PREP and envs.SGLANG_NPU_FUSED_INDEXER_PREP.get()
+    ):
+        return None
+    static_ok, _, _, _ = _get_fused_prep_static_meta(indexer)
+    if not static_ok:
+        return None
+
+    raw_pool = get_token_to_kv_pool()
+    inner_pool = (
+        raw_pool.full_kv_pool if hasattr(raw_pool, "full_kv_pool") else raw_pool
+    )
+    use_quant = inner_pool.index_k_scale_buffer is not None
+    if use_quant and inner_pool.index_k_store_dtype != torch.int8:
+        return None
+
+    bs = positions.shape[0]
+    if bs > MAX_FUSED_K_ROWS:
+        return None
+
+    active_shard = shard
+    if active_shard is None and not is_prefill and not use_fused_lim:
+        active_shard = _get_decode_indexer_shard(
+            attn_backend,
+            forward_batch,
+            bs,
+            q_lora.device,
+            input_on_attn_tp_slices=input_on_attn_tp_slices,
         )
+    bs_q = (
+        bs
+        if active_shard is None
+        else (
+            active_shard.num_real
+            if active_shard.request_rows is not None
+            else active_shard.rows
+        )
+    )
+    q_fuse_now = (bs_q * indexer.n_heads) <= MAX_FUSED_Q_ROWS
+    q_do_quant = use_quant and not use_fused_lim
+    has_rope = indexer.rotary_emb is not None
+    is_neox = indexer.rotary_emb.is_neox_style if has_rope else True
+    if (not has_rope and not use_quant) or (
+        has_rope and not q_fuse_now and not is_neox
+    ):
+        return None
 
-        # Unified Q || W || K pipeline across NeoX, Interleave, Skip-RoPE, and empty ranks.
-        q: Optional[torch.Tensor] = None
-        q_quant: Optional[torch.Tensor] = None
-        q_scale: Optional[torch.Tensor] = None
-        q_rope_event = None
-        weights_event = None
-        x_2d = x.view(-1, self.hidden_size)
+    # Prepare any pool-bound interleaved Hadamard matrix on the main stream
+    # before fanning out side streams to avoid first-call cross-stream hazards.
+    hadamard, hadamard_prepared = (
+        _resolve_pool_hadamard(inner_pool, is_neox_style=is_neox, apply_rope=has_rope)
+        if use_quant
+        else (None, False)
+    )
 
-        if bs_q == 0:
-            q = torch.empty(
-                (0, self.n_heads, self.head_dim), dtype=torch.bfloat16, device=x.device
-            )
-            weights = torch.empty((0, self.n_heads), dtype=x.dtype, device=x.device)
-        else:
-            if has_rope and not q_fuse_now:
-                if not hasattr(forward_batch, "npu_indexer_sin_cos_cache"):
-                    cos_sin = self.rotary_emb.cos_sin_cache[positions]
-                    cos, sin = cos_sin.chunk(2, dim=-1)
-                    cos = cos.repeat(1, 2).view(-1, 1, 1, self.rope_head_dim)
-                    sin = sin.repeat(1, 2).view(-1, 1, 1, self.rope_head_dim)
-                    forward_batch.npu_indexer_sin_cos_cache = (sin, cos)
-                else:
-                    sin, cos = forward_batch.npu_indexer_sin_cos_cache
+    # Unified Q || W || K pipeline across NeoX, Interleave, Skip-RoPE, and empty ranks.
+    q: Optional[torch.Tensor] = None
+    q_quant: Optional[torch.Tensor] = None
+    q_scale: Optional[torch.Tensor] = None
+    q_rope_event = None
+    weights_event = None
+    x_2d = x.view(-1, indexer.hidden_size)
 
-            weights, weights_event = DSANPUIndexerMixin._project_indexer_weights(
-                self, x_2d
-            )
-
-            use_q_stream = has_rope and (self.alt_stream is not None)
-            if use_q_stream:
-                self.alt_stream.wait_stream(torch.npu.current_stream())
-                q_ctx = torch.npu.stream(self.alt_stream)
+    if bs_q == 0:
+        q = torch.empty(
+            (0, indexer.n_heads, indexer.head_dim),
+            dtype=torch.bfloat16,
+            device=x.device,
+        )
+        weights = torch.empty((0, indexer.n_heads), dtype=x.dtype, device=x.device)
+    else:
+        if has_rope and not q_fuse_now:
+            if not hasattr(forward_batch, "npu_indexer_sin_cos_cache"):
+                cos_sin = indexer.rotary_emb.cos_sin_cache[positions]
+                cos, sin = cos_sin.chunk(2, dim=-1)
+                cos = cos.repeat(1, 2).view(-1, 1, 1, indexer.rope_head_dim)
+                sin = sin.repeat(1, 2).view(-1, 1, 1, indexer.rope_head_dim)
+                forward_batch.npu_indexer_sin_cos_cache = (sin, cos)
             else:
-                q_ctx = nullcontext()
+                sin, cos = forward_batch.npu_indexer_sin_cos_cache
 
-            with q_ctx:
-                if active_shard is not None:
-                    if dynamic_scale is not None:
-                        dynamic_scale = active_shard.take(dynamic_scale)
-                    q_lora = active_shard.take(q_lora)
-                q_in = (q_lora, dynamic_scale) if dynamic_scale is not None else q_lora
-                q_raw = self.wq_b(q_in)[0].view(bs_q, self.n_heads, self.head_dim)
-                if q_fuse_now and (has_rope or q_do_quant):
-                    q_pos = (
-                        (
-                            active_shard.take(positions)
-                            if active_shard is not None
-                            else positions
-                        )
-                        if has_rope
-                        else None
-                    )
-                    q, q_quant, q_scale = DSANPUIndexerMixin._fuse_q_prep(
-                        self,
-                        q_raw,
-                        q_pos,
-                        is_neox_style=is_neox,
-                        do_quant=q_do_quant,
-                        inner_pool=inner_pool,
-                        hadamard=hadamard,
-                        hadamard_is_prepared=hadamard_prepared,
-                    )
-                elif has_rope:
-                    sin_q, cos_q = (
-                        (active_shard.take(sin), active_shard.take(cos))
+        weights, weights_event = _project_indexer_weights(indexer, x_2d)
+
+        use_q_stream = has_rope and (indexer.alt_stream is not None)
+        if use_q_stream:
+            indexer.alt_stream.wait_stream(torch.npu.current_stream())
+            q_ctx = torch.npu.stream(indexer.alt_stream)
+        else:
+            q_ctx = nullcontext()
+
+        with q_ctx:
+            if active_shard is not None:
+                if dynamic_scale is not None:
+                    dynamic_scale = active_shard.take(dynamic_scale)
+                q_lora = active_shard.take(q_lora)
+            q_in = (q_lora, dynamic_scale) if dynamic_scale is not None else q_lora
+            q_raw = indexer.wq_b(q_in)[0].view(bs_q, indexer.n_heads, indexer.head_dim)
+            if q_fuse_now and (has_rope or q_do_quant):
+                q_pos = (
+                    (
+                        active_shard.take(positions)
                         if active_shard is not None
-                        else (sin, cos)
+                        else positions
                     )
-                    q_pe, q_nope = torch.split(
-                        q_raw,
-                        [self.rope_head_dim, self.head_dim - self.rope_head_dim],
-                        dim=-1,
-                    )
-                    q_pe = rotary_mul(
-                        q_pe.view(bs_q, self.n_heads, 1, self.rope_head_dim),
-                        cos_q,
-                        sin_q,
-                    ).view(bs_q, self.n_heads, self.rope_head_dim)
-                    q = torch.cat([q_pe, q_nope], dim=-1)
-                else:
-                    q = q_raw
-                if use_q_stream:
-                    q_rope_event = self.alt_stream.record_event()
+                    if has_rope
+                    else None
+                )
+                q, q_quant, q_scale = _fuse_q_prep(
+                    indexer,
+                    q_raw,
+                    q_pos,
+                    is_neox_style=is_neox,
+                    do_quant=q_do_quant,
+                    inner_pool=inner_pool,
+                    hadamard=hadamard,
+                    hadamard_is_prepared=hadamard_prepared,
+                )
+            elif has_rope:
+                sin_q, cos_q = (
+                    (active_shard.take(sin), active_shard.take(cos))
+                    if active_shard is not None
+                    else (sin, cos)
+                )
+                q_pe, q_nope = torch.split(
+                    q_raw,
+                    [indexer.rope_head_dim, indexer.head_dim - indexer.rope_head_dim],
+                    dim=-1,
+                )
+                q_pe = rotary_mul(
+                    q_pe.view(bs_q, indexer.n_heads, 1, indexer.rope_head_dim),
+                    cos_q,
+                    sin_q,
+                ).view(bs_q, indexer.n_heads, indexer.rope_head_dim)
+                q = torch.cat([q_pe, q_nope], dim=-1)
+            else:
+                q = q_raw
+            if use_q_stream:
+                q_rope_event = indexer.alt_stream.record_event()
 
-        k, k_scale = DSANPUIndexerMixin._fuse_k_prep(
-            self,
-            self.wk(x_2d)[0],
-            positions if has_rope else None,
-            is_neox_style=is_neox,
-            do_quant=use_quant,
-            inner_pool=inner_pool,
-            hadamard=hadamard,
-            hadamard_is_prepared=hadamard_prepared,
-        )
-        return _FusedPrepOutput(
-            q=q,
-            q_quant=q_quant,
-            q_scale=q_scale,
-            k=k,
-            k_scale=k_scale,
-            weights=weights,
-            q_rope_event=q_rope_event,
-            weights_event=weights_event,
-            shard=active_shard,
-        )
+    k, k_scale = _fuse_k_prep(
+        indexer,
+        indexer.wk(x_2d)[0],
+        positions if has_rope else None,
+        is_neox_style=is_neox,
+        do_quant=use_quant,
+        inner_pool=inner_pool,
+        hadamard=hadamard,
+        hadamard_is_prepared=hadamard_prepared,
+    )
+    return _FusedPrepOutput(
+        q=q,
+        q_quant=q_quant,
+        q_scale=q_scale,
+        k=k,
+        k_scale=k_scale,
+        weights=weights,
+        q_rope_event=q_rope_event,
+        weights_event=weights_event,
+        shard=active_shard,
+    )
+
+
+class DSANPUIndexerMixin:
 
     def _forward_npu_lsa_indexer(
         self,
@@ -771,7 +775,7 @@ class DSANPUIndexerMixin:
             or (is_prefill and uses_prefill_cp)
         )
         fused = (
-            DSANPUIndexerMixin._try_fused_prep_qwk(
+            _try_fused_prep_qwk(
                 self,
                 x,
                 q_lora,
