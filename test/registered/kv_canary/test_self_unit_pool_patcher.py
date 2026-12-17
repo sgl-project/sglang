@@ -330,7 +330,8 @@ class TestRetractionCpuCopyCarriesLabels(PoolPatcherHelper, CustomTestCase):
 
         for buffer, expected in zip(_label_buffers(group), labels, strict=True):
             self.assertTrue(torch.equal(buffer[new], expected))
-        self.assertLessEqual(max(moved_rows, default=0), 2)
+        self.assertTrue(moved_rows)
+        self.assertLessEqual(max(moved_rows), 2)
 
     def test_a_copy_that_is_not_a_layer_list_is_refused(self):
         """A pool whose CPU copy is not a list of per-layer entries (DSA's is a
