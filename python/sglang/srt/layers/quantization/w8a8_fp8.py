@@ -28,7 +28,7 @@ from sglang.srt.layers.quantization.fp8_utils import (
 )
 from sglang.srt.layers.quantization.marlin_utils_fp8 import (
     check_lora_marlin_fp8_moe_layer,
-    repack_moe_fp8_layer_for_marlin,
+    prepare_moe_fp8_layer_for_marlin,
 )
 from sglang.srt.layers.utils.common import set_weight_attrs
 
@@ -290,7 +290,9 @@ class W8A8FP8MoEMethod(FusedMoEMethodBase):
             layer.w2_weight_scale.data, requires_grad=False
         )
         if self.use_marlin:
-            repack_moe_fp8_layer_for_marlin(layer, "channel")
+            prepare_moe_fp8_layer_for_marlin(
+                layer, [1, 128], torch.bfloat16, scales="weight_scale"
+            )
 
     def create_moe_runner(
         self, layer: torch.nn.Module, moe_runner_config: MoeRunnerConfig
