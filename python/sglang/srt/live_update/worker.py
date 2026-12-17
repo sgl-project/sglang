@@ -42,6 +42,7 @@ class _StashedGraphBundle:
     prefill_attention_backend_str: Optional[str] = None
     decode_attention_backend_str: Optional[str] = None
     named_buffers_sig: tuple = ()
+    saved_silu_tables: Optional[dict[Any, Any]] = None
 
 
 class SchedulerAdapter:
@@ -339,6 +340,20 @@ class SchedulerAdapter:
         self._alt_capture_stream = None
         pinned_lru: list[Any] = []
         stages.clear_sglang_lru_caches(pinned_cuda_tensors=pinned_lru)
+        import sys as _sys
+
+        _act_mod = _sys.modules.get("sglang.kernels.ops.activation.activation")
+        _act_tables = (
+            getattr(_act_mod, "_silu_rounding_tables", None)
+            if _act_mod is not None
+            else None
+        )
+        saved_silu_tables: Optional[dict[Any, Any]] = (
+            dict(_act_tables) if isinstance(_act_tables, dict) else None
+        )
+        if isinstance(_act_tables, dict) and _act_tables:
+            pinned_lru.extend(_act_tables.values())
+            _act_tables.clear()
         runner = self.runner
         active_slot = get_resources().graph_tms_slot
         active_tag = get_graph_memory_saver_tag()
@@ -372,6 +387,7 @@ class SchedulerAdapter:
                 runner, "decode_attention_backend_str", None
             ),
             named_buffers_sig=_named_buffers_signature(),
+            saved_silu_tables=saved_silu_tables,
         )
         self._stashed_graph = st
         for comm in self._live_custom_ar_v2_comms():
@@ -462,6 +478,18 @@ class SchedulerAdapter:
             runner.graph_time_usage = st.graph_time_usage
         self._reset_glue()
         self.current_graph_epoch = st.epoch
+        if st.saved_silu_tables is not None:
+            import sys as _sys
+
+            _act_mod = _sys.modules.get("sglang.kernels.ops.activation.activation")
+            _act_tables = (
+                getattr(_act_mod, "_silu_rounding_tables", None)
+                if _act_mod is not None
+                else None
+            )
+            if isinstance(_act_tables, dict):
+                _act_tables.clear()
+                _act_tables.update(st.saved_silu_tables)
         owner = st.decode_runner or st.prefill_runner or st.eager_runner
         if owner is not None and hasattr(owner, "__dict__"):
             owner.__dict__.setdefault("_lu_triton_pins", list(st.pinned_triton_kernels))
