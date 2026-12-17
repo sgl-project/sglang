@@ -26,6 +26,7 @@ from sglang.srt.layers.attention.mqa_logits_utils import (
 from sglang.srt.model_executor.forward_mode import ForwardMode
 
 if TYPE_CHECKING:
+    from sglang.srt.hardware_backend.mlu.memory_pool import MLUDSATokenToKVPool
     from sglang.srt.model_executor.forward_batch_info import ForwardBatch
     from sglang.srt.model_executor.model_runner import ModelRunner
 
@@ -54,8 +55,9 @@ class MLUDSAForwardMetadata(ForwardMetadata, kw_only=True):
     """Mutable MLU attention metadata and kernel scheduling state."""
 
     page_size: int = 64
-    # Eager prefill uses host lengths when gathering the index K cache.
+    # Prefill shares lengths and page indices across layers, but not the keys.
     seq_lens_cpu: torch.Tensor | None = None
+    index_k_gather: list[tuple[int, torch.Tensor]] | None = None
     extend_lens_cpu: list[int] = msgspec.field(default_factory=list)
     query_len_sum: int = 0
     request_rows: torch.Tensor | None = None
@@ -120,6 +122,17 @@ class MLUDSAIndexerMetadata(
 
     def get_indexer_seq_len_cpu(self) -> torch.Tensor:
         return self.attn_metadata.seq_lens_cpu
+
+    def gather_index_k(self, pool: MLUDSATokenToKVPool, layer_id: int) -> torch.Tensor:
+        # Prepare lazily so K-only prefill skips this work.
+        meta = self.attn_metadata
+        cache = pool.index_key_cache
+        if meta.index_k_gather is None:
+            meta.index_k_gather = cache.prepare_gather(
+                lengths=self.get_indexer_seq_len().tolist(),
+                page_indices=self.get_logical_page_table(),
+            )
+        return cache.gather(layer_id, meta.index_k_gather)
 
     def get_dsa_extend_len_cpu(self) -> list[int]:
         return self.attn_metadata.extend_lens_cpu

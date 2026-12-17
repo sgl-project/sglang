@@ -2161,8 +2161,9 @@ class Indexer(DSANPUIndexerMixin, BaseFusedOp):
         ks_cpu = metadata.get_indexer_kvcache_start_cpu()
 
         indexer_seq_lens_cpu = metadata.get_indexer_seq_len_cpu()
-        seq_len_sum = torch.sum(indexer_seq_lens_cpu).item()
-        max_seq_len = torch.max(indexer_seq_lens_cpu).item()
+        if not _is_mlu:
+            seq_len_sum = torch.sum(indexer_seq_lens_cpu).item()
+            max_seq_len = torch.max(indexer_seq_lens_cpu).item()
         if self.fp4_index_k:
             # MXFP4 keys of every DCP rank, staged into pages, in kv_fp8's place
             kv_fp8 = dsa_indexer_hip.fp4_dcp_gather_index_k(
@@ -2172,6 +2173,11 @@ class Indexer(DSANPUIndexerMixin, BaseFusedOp):
             k_fp8, k_scale = self._dcp_gather_index_k(
                 layer_id, metadata, block_tables, indexer_seq_lens_cpu
             )
+        elif _is_mlu:
+            k_fp8 = metadata.gather_index_k(
+                pool=get_token_to_kv_pool(), layer_id=layer_id
+            )
+            k_scale = None
         else:
             k_fp8, k_scale = get_token_to_kv_pool().get_index_k_scale_buffer(
                 layer_id,

@@ -271,27 +271,34 @@ class MLUDSAIndexKeyCache(IndexKeyCache):
             raise ValueError(
                 "MLU indexer sequence lengths do not match cache metadata."
             )
+        requests = self.prepare_gather(lengths, page_indices)
+        return self.gather(layer_id, requests), None
+
+    def prepare_gather(
+        self, lengths: list[int], page_indices: torch.Tensor
+    ) -> list[tuple[int, torch.Tensor]]:
         if len(page_indices) != len(lengths) or any(length < 0 for length in lengths):
             raise ValueError("MLU indexer page tables must cover every request.")
         page_size = self.pool.index_page_size
-        if any(
-            (length + page_size - 1) // page_size > pages.numel()
-            for length, pages in zip(lengths, page_indices)
-        ):
-            raise ValueError("MLU indexer page table is shorter than the sequence.")
+        requests = []
+        for length, pages in zip(lengths, page_indices):
+            count = (length + page_size - 1) // page_size
+            if count > pages.numel():
+                raise ValueError("MLU indexer page table is shorter than the sequence.")
+            requests.append((length, pages[:count].long()))
+        return requests
+
+    def gather(
+        self, layer_id: int, requests: list[tuple[int, torch.Tensor]]
+    ) -> torch.Tensor:
         cache = self.pool.get_index_k_buffer(layer_id)
         chunks = [
-            cache.index_select(
-                0, pages[: (length + page_size - 1) // page_size].long()
-            ).reshape(-1, self.pool.index_head_dim)[:length]
-            for length, pages in zip(lengths, page_indices)
+            cache.index_select(0, pages).reshape(-1, self.pool.index_head_dim)[:length]
+            for length, pages in requests
         ]
-        return (
-            torch.cat(chunks)
-            if chunks
-            else cache.new_empty((0, self.pool.index_head_dim)),
-            None,
-        )
+        if not chunks:
+            return cache.new_empty((0, self.pool.index_head_dim))
+        return chunks[0] if len(chunks) == 1 else torch.cat(chunks)
 
     def store_quantized(self, layer_id, loc, index_k, index_k_scale):
         raise NotImplementedError("MLU DSA stores unquantized BF16 index keys.")
