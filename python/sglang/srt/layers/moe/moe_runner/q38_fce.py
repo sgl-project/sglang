@@ -20,6 +20,8 @@ ROWS = (4, 5, 6)
 # engine's prologue (weights into registers, TMEM, barriers) then runs under the front. Its pre-wait part reads only
 # weights and tensor maps.
 FRONT_EARLY = int(os.environ.get("SGLANG_Q38_FCE_FRONT_EARLY", "2"))
+# q38fce_front opts: E4's (tmpf, w2mid, xu) + pq (one shared gate_up pair per CTA, K over its 4 epilogue warps).
+ENGINE_OPTS = ("tmpf", "w2mid", "xu", "pq")
 _arm = None  # (wgu, wd, norm) for the next decode_front.run
 _out = None  # the engine's shared partial for the call that armed it
 _R: dict = {}
@@ -73,7 +75,7 @@ def _runner(dev, rows, maxt):
     if key not in _R:
         from sglang.kernels.ops.moe.q38fce_front import FceFrontRunner
 
-        _R[key] = FceFrontRunner(dev, rows, maxt)
+        _R[key] = FceFrontRunner(dev, rows, maxt, opts=ENGINE_OPTS)
     return _R[key]
 
 
@@ -117,6 +119,6 @@ def q38_preflight():
 
     from sglang.kernels.ops.moe.q38fce_front import FceFront
 
-    k = FceFront(torch.cuda.get_device_properties(0).multi_processor_count, 4, 40)
+    k = FceFront(torch.cuda.get_device_properties(0).multi_processor_count, 4, 40, opts=ENGINE_OPTS)
     cute.compile(k, *([Int64(0)] * 22), Int32(2560), cuda.CUstream(torch.cuda.current_stream().cuda_stream))
     return k.L.smem
