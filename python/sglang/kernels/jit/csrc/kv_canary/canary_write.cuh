@@ -8,8 +8,8 @@
 #include <dlpack/dlpack.h>
 #include <tvm/ffi/container/tensor.h>
 
+#include "canary_bindings.cuh"
 #include "canary_common.cuh"
-#include "canary_label_rows.cuh"
 #include <cstdint>
 
 namespace sglang {
@@ -162,14 +162,7 @@ __global__ void canary_write_kernel(const WriteKernelParams __grid_constant__ p)
       reinterpret_cast<unsigned long long*>(p.slot_run_counter), static_cast<unsigned long long>(entries_written));
 }
 
-// API source of truth: docstring of canary_write_step in python/sglang/kernels/ops/kv_canary/write.py.
-//
-// ABI notes (same as verify):
-// - real_kv_buf_0 .. real_kv_buf_3 are 4 fixed uint8 tensor slots.
-// - real_kv_source_params is a CPU int32 [kMaxRealKvSources, kRealKvSourceFieldsPerEntry] table of
-//   (page_size, num_bytes_per_token, read_bytes, num_segments, segment_stride_bytes).
-// - out_cache_loc is caller-pre-translated for SWA groups; -1 entries mark skip. The kernel does not
-//   consult any LUT.
+// The caller translates out_cache_loc for SWA and uses -1 for skipped entries.
 template <bool PAGED>
 void canary_write_step_cuda(
     tvm::ffi::TensorView canary_buf,
@@ -245,39 +238,6 @@ void canary_write_step_cuda(
       .verify(kernel_run_counter);
   TensorMatcher({1}).with_dtype<int32_t>().with_device<kDLGPU>(device_).verify(enable_chain_position_assert);
 
-  SymbolicSize N_real_kv_rows_0 = {"real_kv_rows_0"};
-  SymbolicSize N_real_kv_cols_0 = {"real_kv_cols_0"};
-  TensorMatcher({N_real_kv_rows_0, N_real_kv_cols_0})
-      .with_strides({-1, 1})
-      .with_dtype<uint8_t>()
-      .with_device<kDLGPU>(device_)
-      .verify(real_kv_buf_0);
-  SymbolicSize N_real_kv_rows_1 = {"real_kv_rows_1"};
-  SymbolicSize N_real_kv_cols_1 = {"real_kv_cols_1"};
-  TensorMatcher({N_real_kv_rows_1, N_real_kv_cols_1})
-      .with_strides({-1, 1})
-      .with_dtype<uint8_t>()
-      .with_device<kDLGPU>(device_)
-      .verify(real_kv_buf_1);
-  SymbolicSize N_real_kv_rows_2 = {"real_kv_rows_2"};
-  SymbolicSize N_real_kv_cols_2 = {"real_kv_cols_2"};
-  TensorMatcher({N_real_kv_rows_2, N_real_kv_cols_2})
-      .with_strides({-1, 1})
-      .with_dtype<uint8_t>()
-      .with_device<kDLGPU>(device_)
-      .verify(real_kv_buf_2);
-  SymbolicSize N_real_kv_rows_3 = {"real_kv_rows_3"};
-  SymbolicSize N_real_kv_cols_3 = {"real_kv_cols_3"};
-  TensorMatcher({N_real_kv_rows_3, N_real_kv_cols_3})
-      .with_strides({-1, 1})
-      .with_dtype<uint8_t>()
-      .with_device<kDLGPU>(device_)
-      .verify(real_kv_buf_3);
-  TensorMatcher({static_cast<int64_t>(kMaxRealKvSources), static_cast<int64_t>(kRealKvSourceFieldsPerEntry)})
-      .with_dtype<int32_t>()
-      .with_device<kDLCPU>()
-      .verify(real_kv_source_params);
-
   const int32_t write_req_capacity = static_cast<int32_t>(N_write_reqs.unwrap());
   const int32_t ring_capacity = static_cast<int32_t>(N_ring.unwrap());
   const DLDevice device = device_.unwrap();
@@ -288,12 +248,6 @@ void canary_write_step_cuda(
       static_cast<int64_t>(write_req_capacity) + 1,
       "), got ",
       write_offsets.size(0));
-  RuntimeCheck(
-      num_sources >= 0 && num_sources <= static_cast<int64_t>(kMaxRealKvSources),
-      "canary_write: num_sources must be in [0, ",
-      static_cast<int64_t>(kMaxRealKvSources),
-      "], got ",
-      num_sources);
 
   WriteKernelParams p{};
   p.labels = labels;
@@ -317,18 +271,12 @@ void canary_write_step_cuda(
   p.kernel_run_counter = static_cast<int64_t*>(kernel_run_counter.data_ptr());
   p.enable_chain_position_assert = static_cast<const int32_t*>(enable_chain_position_assert.data_ptr());
 
-  const int32_t* params = static_cast<const int32_t*>(real_kv_source_params.data_ptr());
-  tvm::ffi::TensorView source_bufs[kMaxRealKvSources] = {real_kv_buf_0, real_kv_buf_1, real_kv_buf_2, real_kv_buf_3};
-  for (int s = 0; s < kMaxRealKvSources; ++s) {
-    const int32_t* source_params = params + s * kRealKvSourceFieldsPerEntry;
-    p.sources[s].tensor = static_cast<const uint8_t*>(source_bufs[s].data_ptr());
-    p.sources[s].row_stride_bytes = source_bufs[s].stride(0);
-    p.sources[s].segment_stride_bytes = source_params[kRealKvSourceFieldSegmentStrideBytes];
-    p.sources[s].page_size = source_params[kRealKvSourceFieldPageSize];
-    p.sources[s].num_bytes_per_token = source_params[kRealKvSourceFieldNumBytesPerToken];
-    p.sources[s].read_bytes = source_params[kRealKvSourceFieldReadBytes];
-    p.sources[s].num_segments = source_params[kRealKvSourceFieldNumSegments];
-  }
+  match_real_kv_sources(
+      p.sources,
+      {real_kv_buf_0, real_kv_buf_1, real_kv_buf_2, real_kv_buf_3},
+      real_kv_source_params,
+      num_sources,
+      device_);
   p.num_sources = static_cast<int32_t>(num_sources);
   p.real_kv_hash_mode = static_cast<RealKvHashMode>(real_kv_hash_mode);
 

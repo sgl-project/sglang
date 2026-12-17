@@ -38,6 +38,41 @@ inline LabelRows match_label_rows(tvm::ffi::TensorView view, host::SymbolicDevic
   return LabelRows{static_cast<uint8_t*>(view.data_ptr()), page_size, page_stride_bytes, row_stride_bytes};
 }
 
+// The Python wrapper passes four device views and a small CPU parameter table.
+// Build only the active handles. The remaining views are one-byte placeholders.
+inline void match_real_kv_sources(
+    RealKvSourceHandle (&sources)[kMaxRealKvSources],
+    const tvm::ffi::TensorView (&buffers)[kMaxRealKvSources],
+    tvm::ffi::TensorView params,
+    int64_t count,
+    host::SymbolicDevice& device) {
+  using namespace host;
+  CHECK_HOST(count >= 0 && count <= kMaxRealKvSources) << "canary: invalid real KV source count " << count;
+  TensorMatcher({kMaxRealKvSources, kRealKvSourceFieldsPerEntry})
+      .with_dtype<int32_t>()
+      .with_device<kDLCPU>()
+      .verify(params);
+  const auto* fields = static_cast<const int32_t*>(params.data_ptr());
+  for (int i = 0; i < count; ++i) {
+    const auto& buffer = buffers[i];
+    TensorMatcher({-1, -1})
+        .with_strides({-1, 1})
+        .with_dtype<uint8_t>()
+        .with_device<kDLGPU>(device)
+        .ensure_alignment(16)
+        .verify(buffer);
+    const auto* row = fields + i * kRealKvSourceFieldsPerEntry;
+    auto& src = sources[i];
+    src.tensor = static_cast<const uint8_t*>(buffer.data_ptr());
+    src.row_stride_bytes = buffer.stride(0);
+    src.page_size = row[kRealKvSourceFieldPageSize];
+    src.token_stride_bytes = row[kRealKvSourceFieldTokenStrideBytes];
+    src.read_bytes_per_segment = row[kRealKvSourceFieldReadBytesPerSegment];
+    src.num_segments = row[kRealKvSourceFieldNumSegments];
+    src.segment_stride_bytes = row[kRealKvSourceFieldSegmentStrideBytes];
+  }
+}
+
 }  // namespace canary
 
 }  // namespace sglang

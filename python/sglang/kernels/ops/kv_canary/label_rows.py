@@ -21,12 +21,7 @@ def as_label_rows(canary_buf: torch.Tensor) -> torch.Tensor:
     if canary_buf.dtype != torch.uint8:
         raise ValueError(f"kv-canary: label rows must be uint8, got {canary_buf.dtype}")
     if canary_buf.dim() == 2:
-        num_slots, label_bytes = canary_buf.shape
-        slot_stride = canary_buf.stride(0)
-        rows = canary_buf.as_strided(
-            (num_slots, 1, label_bytes),
-            (slot_stride, slot_stride, canary_buf.stride(1)),
-        )
+        rows = canary_buf.unsqueeze(1)
     elif canary_buf.dim() == 3:
         rows = canary_buf
     else:
@@ -63,8 +58,8 @@ def num_label_rows(canary_buf: torch.Tensor) -> int:
     return int(rows.shape[0]) * int(rows.shape[1])
 
 
-def is_paged(rows: torch.Tensor) -> bool:
-    """Whether a slot's row needs the page arithmetic: pages are not packed rows."""
+def needs_page_addressing(rows: torch.Tensor) -> bool:
+    """Packed pages can use a single stride across all slots."""
     page_size = rows.shape[1]
     return page_size > 1 and rows.stride(0) != page_size * rows.stride(1)
 

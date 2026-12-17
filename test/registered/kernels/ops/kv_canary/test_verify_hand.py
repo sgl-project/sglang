@@ -824,7 +824,7 @@ class TestRealKvHash:
         fold_fn: Callable[[bytes], int],
         expected_hash: int,
     ) -> None:
-        # Step 1: build one RealKvSource with read_bytes=16 and a fixed byte pattern at slot 1.
+        # Step 1: build one RealKvSource with read_bytes_per_segment=16 and a fixed byte pattern at slot 1.
         _PATTERN = bytes(
             [
                 0x01,
@@ -849,7 +849,7 @@ class TestRealKvHash:
         buf_pair = _buf_pair()
         source_cuda = make_real_kv_source(
             num_slots=16,
-            num_bytes_per_token=16,
+            token_stride_bytes=16,
             page_size=1,
             read_bytes=16,
             device=_DEVICE,
@@ -858,8 +858,8 @@ class TestRealKvHash:
         source_ref = RealKvSource(
             tensor=source_cuda.tensor.clone(),
             page_size=source_cuda.page_size,
-            num_bytes_per_token=source_cuda.num_bytes_per_token,
-            read_bytes=source_cuda.read_bytes,
+            token_stride_bytes=source_cuda.token_stride_bytes,
+            read_bytes_per_segment=source_cuda.read_bytes_per_segment,
         )
 
         # Step 2: verify hand-computed fold matches the hex literal.
@@ -906,7 +906,7 @@ class TestRealKvHash:
         buf_pair = _buf_pair(num_slots=32)
         sources_cuda = make_real_kv_sources(
             count=2,
-            num_bytes_per_token=128,
+            token_stride_bytes=128,
             page_size=16,
             num_slots=32,
             device=_DEVICE,
@@ -965,12 +965,12 @@ class TestRealKvHash:
         """PARTIAL mode + 1-bit flip in source tensor → REAL_KV_HASH bit set in violation row."""
         buf_pair = _buf_pair()
         sources_cuda = make_real_kv_sources(
-            count=1, num_bytes_per_token=16, device=_DEVICE
+            count=1, token_stride_bytes=16, device=_DEVICE
         )
         slot_idx = 3
         row_bytes = (
             sources_cuda[0]
-            .tensor[slot_idx, : sources_cuda[0].read_bytes]
+            .tensor[slot_idx, : sources_cuda[0].read_bytes_per_segment]
             .detach()
             .cpu()
             .tolist()
@@ -1060,7 +1060,7 @@ class TestRealKvHash:
 
         garbage_source = make_real_kv_source(
             num_slots=8,
-            num_bytes_per_token=16,
+            token_stride_bytes=16,
             page_size=1,
             read_bytes=16,
             device=_DEVICE,
@@ -1087,8 +1087,8 @@ class TestRealKvSource:
             RealKvSource(
                 tensor=pages[:, 1:129],
                 page_size=4,
-                num_bytes_per_token=16,
-                read_bytes=16,
+                token_stride_bytes=16,
+                read_bytes_per_segment=16,
                 num_segments=2,
                 segment_stride_bytes=64,
             )
@@ -1099,8 +1099,8 @@ class TestRealKvSource:
             RealKvSource(
                 tensor=torch.zeros((1, 16), dtype=torch.uint8, device=_DEVICE),
                 page_size=1,
-                num_bytes_per_token=16,
-                read_bytes=0,
+                token_stride_bytes=16,
+                read_bytes_per_segment=0,
             )
 
     def test_real_kv_source_rejects_row_narrower_than_page(self) -> None:
@@ -1114,8 +1114,8 @@ class TestRealKvSource:
             RealKvSource(
                 tensor=torch.zeros((1, 16), dtype=torch.uint8, device=_DEVICE),
                 page_size=2,
-                num_bytes_per_token=16,
-                read_bytes=16,
+                token_stride_bytes=16,
+                read_bytes_per_segment=16,
             )
 
     def test_real_kv_source_padding_below_4(self) -> None:
@@ -1132,17 +1132,17 @@ class TestRealKvSource:
         )
 
     def test_real_kv_source_holey_dim1(self) -> None:
-        """``tensor.shape[1] > page_size * num_bytes_per_token`` → trailing bytes are skipped."""
+        """``tensor.shape[1] > page_size * token_stride_bytes`` → trailing bytes are skipped."""
         buf_pair = _buf_pair()
         holey_source = make_real_kv_source(
             num_slots=16,
-            num_bytes_per_token=16,
+            token_stride_bytes=16,
             page_size=1,
             read_bytes=16,
             pad_dim1=16,  # 16 trailing pad bytes per row; must be skipped.
             device=_DEVICE,
         )
-        trailing_start = holey_source.page_size * holey_source.num_bytes_per_token
+        trailing_start = holey_source.page_size * holey_source.token_stride_bytes
         # Fill those skipped trailing bytes with garbage; CUDA must not read them.
         holey_source.tensor[:, trailing_start:].fill_(0xAA)
         sources = (holey_source,)
@@ -1220,7 +1220,7 @@ class TestLayoutAndScheduling:
         buf_pair = _buf_pair(num_slots=8)
         src = make_real_kv_source(
             num_slots=8,
-            num_bytes_per_token=16,
+            token_stride_bytes=16,
             page_size=4,  # 2 rows × 4 slots/page × 16 bytes/slot.
             read_bytes=16,
             device=_DEVICE,
@@ -1229,9 +1229,9 @@ class TestLayoutAndScheduling:
         flat = src.tensor.view(-1)
         for slot_idx in range(8):
             row = slot_idx // src.page_size
-            col = (slot_idx % src.page_size) * src.num_bytes_per_token
-            for k in range(src.num_bytes_per_token):
-                flat_index = row * (src.page_size * src.num_bytes_per_token) + col + k
+            col = (slot_idx % src.page_size) * src.token_stride_bytes
+            for k in range(src.token_stride_bytes):
+                flat_index = row * (src.page_size * src.token_stride_bytes) + col + k
                 flat[flat_index] = (slot_idx * 13 + k) & 0xFF
         sources = (src,)
         sources_ref = clone_real_kv_sources(sources)
@@ -1395,7 +1395,7 @@ class TestLayoutAndScheduling:
         buf_pair = _buf_pair(num_slots=64)
         sources_cuda = make_real_kv_sources(
             count=1,
-            num_bytes_per_token=16,
+            token_stride_bytes=16,
             page_size=16,
             num_slots=64,
             device=_DEVICE,

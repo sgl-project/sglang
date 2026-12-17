@@ -165,13 +165,13 @@ def flip_first_byte_in_source(
     slot_is_physical: bool = False,
 ) -> Optional[tuple[int, int, int]]:
     """XOR 0xFF on byte 0 of slot_idx's tile in source.tensor (column
-    `(physical_slot % page_size) * num_bytes_per_token`, not row offset 0).
+    `(physical_slot % page_size) * token_stride_bytes`, not row offset 0).
 
     For SWA groups, slot_idx is translated through group.swa_index_lut before computing
     (row, col). Returns (row, col, original_byte) for logging, or None if the slot is
     out-of-range / source is degenerate.
     """
-    if source.num_bytes_per_token <= 0 or source.read_bytes <= 0:
+    if source.token_stride_bytes <= 0 or source.read_bytes_per_segment <= 0:
         return None
 
     physical_slot = slot_idx
@@ -189,7 +189,7 @@ def flip_first_byte_in_source(
 
     page_size = max(1, source.page_size)
     row = physical_slot // page_size
-    col = (physical_slot % page_size) * source.num_bytes_per_token
+    col = (physical_slot % page_size) * source.token_stride_bytes
     if row < 0 or row >= int(source.tensor.shape[0]):
         return None
     if col < 0 or col >= int(source.tensor.shape[1]):

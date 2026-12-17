@@ -75,7 +75,7 @@ def _draw_random_verify_inputs(rng: random.Random) -> VerifyFuzzInputs:
 
     sources_cuda = make_real_kv_sources(
         count=src_count,
-        num_bytes_per_token=bytes_per,
+        token_stride_bytes=bytes_per,
         page_size=page_size,
         num_slots=num_slots,
         device=_DEVICE,

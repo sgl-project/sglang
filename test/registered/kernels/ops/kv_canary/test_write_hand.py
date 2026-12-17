@@ -424,7 +424,7 @@ class TestChain:
         cuda_buf = self.buf_pair[0]
         sources_cuda = make_real_kv_sources(
             count=2,
-            num_bytes_per_token=16,
+            token_stride_bytes=16,
             page_size=1,
             num_slots=16,
             device=_DEVICE,
@@ -864,7 +864,7 @@ class TestRealKvHash:
         fold_fn: Callable[[bytes], int],
         expected_hash: int,
     ) -> None:
-        # Step 1: build one RealKvSource with read_bytes=16 and a fixed byte pattern at slot 0.
+        # Step 1: build one RealKvSource with read_bytes_per_segment=16 and a fixed byte pattern at slot 0.
         _PATTERN = bytes(
             [
                 0x01,
@@ -891,7 +891,7 @@ class TestRealKvHash:
 
         source_cuda = make_real_kv_source(
             num_slots=16,
-            num_bytes_per_token=16,
+            token_stride_bytes=16,
             page_size=1,
             read_bytes=16,
             device=_DEVICE,
@@ -900,8 +900,8 @@ class TestRealKvHash:
         source_ref = RealKvSource(
             tensor=source_cuda.tensor.clone(),
             page_size=source_cuda.page_size,
-            num_bytes_per_token=source_cuda.num_bytes_per_token,
-            read_bytes=source_cuda.read_bytes,
+            token_stride_bytes=source_cuda.token_stride_bytes,
+            read_bytes_per_segment=source_cuda.read_bytes_per_segment,
         )
 
         # Step 3: run write kernel on slot 0 with the given mode.
@@ -926,7 +926,7 @@ class TestRealKvHash:
         """page=16: writing two slots inside same page yields independent real_kv_hash per slot."""
         sources_cuda = make_real_kv_sources(
             count=1,
-            num_bytes_per_token=16,
+            token_stride_bytes=16,
             page_size=16,
             num_slots=16,
             device=_DEVICE,
@@ -957,7 +957,7 @@ class TestRealKvHash:
         assert slot3[3] != slot7[3]
 
     def test_a_slot_folds_its_bytes_of_each_segment_in_order(self) -> None:
-        """Contract A's HND example: with 4 slots, 2 heads and 16 bytes per head,
+        """With 4 slots, 2 heads and 16 bytes per head,
         token 1 of a page sits at bytes [16, 32) and [80, 96) of it. Its
         fingerprint folds exactly those bytes, head 0 first."""
         (source,) = make_real_kv_sources(
@@ -987,7 +987,7 @@ class TestRealKvHash:
     def test_multi_source_real_kv_fold_order_matters(self) -> None:
         """Two sources folded in reverse order yields a different real_kv_hash (fold is ordered)."""
         sources_a = make_real_kv_sources(
-            count=2, num_bytes_per_token=16, num_slots=8, device=_DEVICE
+            count=2, token_stride_bytes=16, num_slots=8, device=_DEVICE
         )
         sources_b = tuple(reversed(sources_a))
 
@@ -1291,7 +1291,9 @@ class TestLabelPlacement:
         with pytest.raises(ValueError, match="overlap"):
             as_label_rows(arena.as_strided(shape, strides))
 
-    def _write_chain(self, placement: str):
+    def _write_chain(
+        self, placement: str, sources: tuple[RealKvSource, ...] = ()
+    ) -> torch.Tensor:
         arena = _arena(placement)
         ref_arena = arena.clone()
         cuda_log, ref_log = make_log_pair(device=_DEVICE)
@@ -1315,14 +1317,21 @@ class TestLabelPlacement:
             expected_input_positions=dummy_positions,
             cuda_log=cuda_log,
             ref_log=ref_log,
-            real_kv_sources_cuda=(),
-            real_kv_sources_ref=(),
-            real_kv_hash_mode=consts.RealKvHashMode.NONE,
+            real_kv_sources_cuda=sources,
+            real_kv_sources_ref=sources,
+            real_kv_hash_mode=consts.RealKvHashMode.ALL
+            if sources
+            else consts.RealKvHashMode.NONE,
         )
         assert torch.equal(arena, ref_arena), "a byte outside the labels diverged"
         return arena
 
-    def _verify(self, placement: str, arena: torch.Tensor) -> FakeViolationLog:
+    def _verify(
+        self,
+        placement: str,
+        arena: torch.Tensor,
+        sources: tuple[RealKvSource, ...] = (),
+    ) -> FakeViolationLog:
         cuda_log, ref_log = make_log_pair(device=_DEVICE)
         plan_cuda, plan_ref = make_verify_plan_pair(
             slot_indices=[3, 4, 6],
@@ -1337,11 +1346,43 @@ class TestLabelPlacement:
             plan_ref=plan_ref,
             cuda_log=cuda_log,
             ref_log=ref_log,
-            real_kv_sources_cuda=(),
-            real_kv_sources_ref=(),
-            real_kv_hash_mode=consts.RealKvHashMode.NONE,
+            real_kv_sources_cuda=sources,
+            real_kv_sources_ref=sources,
+            real_kv_hash_mode=consts.RealKvHashMode.ALL
+            if sources
+            else consts.RealKvHashMode.NONE,
         )
         return cuda_log
+
+    def test_paged_labels_with_segmented_kv(self) -> None:
+        """Label pages step by 320 bytes, KV pages by 160, and heads by 80."""
+        pages = torch.arange(2 * 160, device=_DEVICE).to(torch.uint8).view(2, 160)
+        sources = (
+            RealKvSource(
+                tensor=pages[:, :144],
+                page_size=4,
+                token_stride_bytes=16,
+                read_bytes_per_segment=16,
+                num_segments=2,
+                segment_stride_bytes=80,
+            ),
+        )
+        arena = self._write_chain("layer_major", sources)
+        # Slot 6 is token 2 of page 1. Its label starts at byte 576.
+        page = bytes(pages[1].tolist())
+        expected = _hand_fold_all(page[32:48] + page[112:128])
+        label = arena.view(-1)[576:608].view(torch.int64)
+        assert int(label[consts.CANARY_FIELD_REAL_KV_HASH]) == to_signed_int64(expected)
+        assert int(self._verify("layer_major", arena, sources).write_index[0]) == 0
+
+        pages[1, 112] ^= 1
+        log = self._verify("layer_major", arena, sources)
+        assert int(log.write_index[0]) == 1
+        assert int(log.ring[0, consts.VIOLATION_FIELD_SLOT_IDX]) == 6
+        assert_only_bits_set(
+            int(log.ring[0, consts.VIOLATION_FIELD_FAIL_REASON_BITS]),
+            consts.FailReason.VERIFY_REAL_KV_HASH_MISMATCH,
+        )
 
     @pytest.mark.parametrize("placement", _PLACEMENTS)
     def test_write_lands_at_the_label_address_only(self, placement: str) -> None:
