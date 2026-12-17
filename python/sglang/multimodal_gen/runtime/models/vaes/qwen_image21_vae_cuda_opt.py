@@ -597,7 +597,9 @@ def maybe_optimize_qwen_image21_vae(vae: nn.Module) -> nn.Module:
     decoder._sgl_channels_last = False
     decoder.forward = MethodType(_decoder_layout_forward, decoder)
     register_vae_fast_path_gate(vae, gate)
-    _build_first_decode_jit_modules(decoder, QwenImage21ResidualBlock)
+    # The ROCm path runs the Triton kernels; these JIT modules are CUDA-only.
+    if not current_platform.is_rocm():
+        _build_first_decode_jit_modules(decoder, QwenImage21ResidualBlock)
     logger.info(
         "Qwen-Image 2.1 VAE: %d fused RMSNorm+SiLU sites, %d convs with folded padding, "
         "%d channels_last upsamplers, %d folded upsample+conv pairs "
