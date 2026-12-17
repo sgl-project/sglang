@@ -5,6 +5,7 @@ from typing import Callable, List, Optional
 
 import torch
 
+from sglang.kernels.ops.sampling import argmax as sampling_argmax
 from sglang.kernels.ops.speculative.topk1 import (
     draft_topk1_argmax_only,
     draft_topk1_postprocess,
@@ -148,6 +149,10 @@ _is_xpu = is_xpu()
 
 logger = logging.getLogger(__name__)
 
+# Draft top-1 logits of at least this many entries take the sampler's split-row argmax;
+# below it torch.argmax's GPU time is within the JIT call's extra host time.
+_DRAFT_TOP1_SPLIT_ARGMAX_MIN_LOGITS = 1 << 23
+
 
 def _select_spec_graph_runner_cls(
     *,
@@ -184,6 +189,9 @@ def _prefill_graph_max_tokens(graph_runner: Optional[BaseRunner]) -> int:
 
 
 class EagleDraftWorker(EagleDraftWorkerBase):
+    # A class default: StandaloneDraftWorker skips this __init__.
+    draft_lm_head_nvfp4: bool = False
+
     # Always-present draft dispatch. init_attention_backends resolves it before
     # graph capture; the class default keeps __new__-based test harnesses on stock.
     draft_runtime: eagle_megakernel.EagleDraftRuntime = (
@@ -447,6 +455,37 @@ class EagleDraftWorker(EagleDraftWorkerBase):
             # Share the embedding and lm_head
             self.draft_runner.model.set_embed_and_head(embed, head)
             maybe_share_target_lm_head()
+            self._maybe_quantize_draft_lm_head()
+
+    def _maybe_quantize_draft_lm_head(self):
+        """Give the draft a private NVFP4 lm_head on SM120 Qwen; the target verifies in BF16."""
+        from sglang.srt.speculative.draft_lm_head_nvfp4 import (
+            make_nvfp4_draft_lm_head,
+            nvfp4_draft_lm_head_applies,
+        )
+
+        draft_model = self.draft_runner.model
+        if not nvfp4_draft_lm_head_applies(draft_model.lm_head):
+            return
+        draft_model.lm_head = make_nvfp4_draft_lm_head(
+            draft_model.lm_head,
+            memory_saver_adapter=self.draft_runner.memory_saver_adapter,
+        )
+        self.draft_lm_head_nvfp4 = True
+
+    def refresh_weight_copies(self) -> None:
+        """Re-derive the draft's NVFP4 lm_head from the target's current head."""
+        if not self.draft_lm_head_nvfp4:
+            return
+        from sglang.srt.speculative.draft_lm_head_nvfp4 import (
+            refresh_draft_lm_head_from_target,
+        )
+
+        refresh_draft_lm_head_from_target(
+            head=self.draft_runner.model.lm_head,
+            target_model=self.target_worker.model_runner.model,
+            hot_token_id=self.hot_token_id,
+        )
 
     def _resolve_shared_embed_and_head(self):
         target_runner = self.target_worker.model_runner
@@ -1188,13 +1227,13 @@ class EagleDraftWorker(EagleDraftWorkerBase):
     def _can_split_prefill_draft_extend(self) -> bool:
         if not _is_cuda:
             return False
-        from sglang.srt.models.deepseek_nextn import DeepseekV3ForCausalLMNextN
-
-        model = self.draft_runner.model
+        supports_forward_kv_only = getattr(
+            self.draft_runner.model, "supports_forward_kv_only", None
+        )
         kv_cache_dtype = self.draft_runner.kv_cache_dtype
         return (
-            isinstance(model, DeepseekV3ForCausalLMNextN)
-            and model.supports_forward_kv_only(kv_cache_dtype=kv_cache_dtype)
+            supports_forward_kv_only is not None
+            and supports_forward_kv_only(kv_cache_dtype=kv_cache_dtype)
             # With an FP8 cache and no prefix, these DSA prefills read fresh KV,
             # while the last-token pass reads the cache; flashmla_auto may pick one.
             and not (
@@ -1506,9 +1545,10 @@ class EagleDraftWorker(EagleDraftWorkerBase):
 
         # Reorganize the spec info for the next batch
         if not can_run_decode_cuda_graph:
-            draft_logits_output.next_token_logits = (
-                draft_logits_output.next_token_logits[select_index]
-            )
+            if draft_logits_output.next_token_logits is not None:
+                draft_logits_output.next_token_logits = (
+                    draft_logits_output.next_token_logits[select_index]
+                )
             if draft_logits_output.hidden_states is not None:
                 draft_logits_output.hidden_states = draft_logits_output.hidden_states[
                     select_index
@@ -1533,9 +1573,13 @@ class EagleDraftWorker(EagleDraftWorkerBase):
             elif self.topk == 1:
                 # Gated to CUDA: see #26358 — ROCm's argmax tie-break corrupts
                 # MTP draft selection on FP8 logits.
-                ret_topk_index = torch.argmax(
-                    draft_logits_output.next_token_logits, dim=-1, keepdim=True
-                )
+                logits = draft_logits_output.next_token_logits
+                if _is_cuda and logits.numel() >= _DRAFT_TOP1_SPLIT_ARGMAX_MIN_LOGITS:
+                    # Same token as torch.argmax for finite logits (ties: lowest index);
+                    # a row with NaN differs (torch.argmax returns the NaN).
+                    ret_topk_index = sampling_argmax(logits).unsqueeze(-1)
+                else:
+                    ret_topk_index = torch.argmax(logits, dim=-1, keepdim=True)
                 ret_topk_p = torch.ones_like(ret_topk_index, dtype=torch.float32)
             else:
                 probs = renorm_draft_probs(
@@ -1663,6 +1707,10 @@ class EAGLEWorkerV2(BaseSpecWorker):
             self._draft_worker.draft_extend_attn_backend
             or self._draft_worker.draft_runner.attn_backend,
         )
+
+    def refresh_weight_copies(self) -> None:
+        if self._draft_worker is not None:
+            self._draft_worker.refresh_weight_copies()
 
     def init_attention_backends(self):
         super().init_attention_backends()
@@ -2019,7 +2067,8 @@ class EAGLEWorkerV2(BaseSpecWorker):
         positions = batch.seq_lens.to(torch.int64)
 
         return EagleVerifyInput(
-            draft_token=draft_input.bonus_tokens,
+            # bonus_tokens is int32; both verify kernels take int64 candidates.
+            draft_token=draft_input.bonus_tokens.to(torch.int64),
             custom_mask=custom_mask,
             positions=positions,
             retrieve_index=retrieve_index,

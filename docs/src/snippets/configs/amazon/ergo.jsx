@@ -34,7 +34,7 @@ export const config = {
     },
   ],
 
-  runModes: ["python", "docker"],
+  runModes: (s) => (s.strategy === "balanced" || s.hw === "vr" ? ["docker"] : ["python", "docker"]),
 
   isMultiNode(s) {
     if (s.hw === "gb300") return s.strategy !== "single-node";
@@ -252,7 +252,7 @@ export const config = {
 
   benchmarkCommands: {
     speed:
-`python3 -m sglang.benchmark.serving \\
+`python3 -m sglang.benchmark.server_traffic \\
   --backend sglang \\
   --host {{CURL_HOST}} --port {{CURL_PORT}} \\
   --model {{MODEL_NAME}} \\
@@ -539,7 +539,7 @@ sgl-eval run gsm8k \\
       `--tp-size ${tp}`,
       `--ep-size ${tp}`,
       ...extraFlags,
-      "--enable-shared-experts-attn-tp",
+      `--shared-experts-tp-size ${tp}`,
       "--enable-fp32-lm-head",
       `--mem-fraction-static ${memFrac}`,
       `--swa-full-tokens-ratio ${swaRatio}`,
@@ -554,7 +554,7 @@ sgl-eval run gsm8k \\
       "--attn-dp-size 4",
       "--enable-dp-lm-head",
       ...extraFlags,
-      "--enable-shared-experts-attn-tp",
+      "--shared-experts-tp-size 4",
       "--enable-fp32-lm-head",
       `--mem-fraction-static ${memFrac}`,
       "--swa-full-tokens-ratio 0.05",
@@ -565,6 +565,7 @@ sgl-eval run gsm8k \\
 
     const mnnvl = (extra = []) => ["NCCL_MNNVL_ENABLE=1", ...extra];
     const cap = (n) => `SGLANG_DEEPEP_V2_NUM_MAX_DISPATCH_TOKENS_PER_RANK=${n}`;
+    const megaWarn = "MegaMoE requires the full-stack image (lmsysorg/sglang:ergo) until the Python backend lands.";
 
     const nvCoreEnv = [
       "SGLANG_ERGO_FUSE_QK_NORM=1",
@@ -575,7 +576,6 @@ sgl-eval run gsm8k \\
 
     const vrCommonEnv = [
       ...nvCoreEnv,
-      "SGLANG_OPT_SPEC_VERIFY_FAST_PROBS=1",
       "SGLANG_OPT_ERGO_ROUTER_GEMV=1",
       "SGLANG_OPT_ERGO_VR_GEMM_TABLE=1",
       "SGLANG_OPT_ERGO_FUSE_FFN_OUT_NORMS=1",
@@ -585,7 +585,6 @@ sgl-eval run gsm8k \\
       ...vrCommonEnv,
       "SGLANG_ERGO_PREFILL_SEQ_PARALLEL=1",
       "SGLANG_PRIMS_TS_PARTITIONED=1",
-      "SGLANG_TRTLLM_MHA_PRIMS_TS_SWA=1",
       "SGLANG_OPT_ERGO_PERSISTENT_EXPERTS=1",
       "SGLANG_OPT_ERGO_PERSISTENT_EXPERTS_WINDOWS=2",
       "SGLANG_TRTLLM_MHA_ENCODER_VERIFY_KV_SPLITS=19",
@@ -615,13 +614,14 @@ sgl-eval run gsm8k \\
         match: { hw: "gb300", quant: "mxfp4", strategy: "low-latency" },
         nnodes: 2,
         verificationStatus: "in-progress",
-        env: mnnvl(nvCoreEnv),
-        flags: tpFlags(8, ["--moe-runner-backend flashinfer_mxfp4", "--moe-a2a-backend none"]),
+        env: mnnvl([cap(2048), ...nvCoreEnv]),
+        flags: tpFlags(8, ["--moe-runner-backend deep_gemm", "--moe-a2a-backend deepep_v2", "--deepep-v2-mode hybrid"]),
       },
       {
         match: { hw: "gb300", quant: "mxfp4", strategy: "balanced" },
         nnodes: 2,
         verificationStatus: "in-progress",
+        warn: megaWarn,
         env: mnnvl(nvCoreEnv),
         flags: tpFlags(8, ["--moe-a2a-backend megamoe"]),
       },
@@ -630,19 +630,20 @@ sgl-eval run gsm8k \\
         nnodes: 4,
         verificationStatus: "unverified",
         env: mnnvl([cap(2048)]),
-        flags: dp4Flags(),
+        flags: dp4Flags(["--deepep-v2-mode hybrid"]),
       },
       {
         match: { hw: "gb300", quant: "mxfp8", strategy: "low-latency" },
         nnodes: 2,
         verificationStatus: "in-progress",
-        env: mnnvl(nvCoreEnv),
-        flags: tpFlags(8, ["--moe-a2a-backend none"]),
+        env: mnnvl([cap(2048), ...nvCoreEnv]),
+        flags: tpFlags(8, ["--moe-runner-backend deep_gemm", "--moe-a2a-backend deepep_v2", "--deepep-v2-mode hybrid"]),
       },
       {
         match: { hw: "gb300", quant: "mxfp8", strategy: "balanced" },
         nnodes: 2,
         verificationStatus: "in-progress",
+        warn: megaWarn,
         env: mnnvl(nvCoreEnv),
         flags: tpFlags(8, ["--moe-a2a-backend megamoe"]),
       },
@@ -651,14 +652,14 @@ sgl-eval run gsm8k \\
         nnodes: 4,
         verificationStatus: "unverified",
         env: mnnvl([cap(2048)]),
-        flags: dp4Flags(),
+        flags: dp4Flags(["--deepep-v2-mode hybrid"]),
       },
       {
         match: { hw: "gb300", quant: "bf16", strategy: "high-throughput" },
         nnodes: 4,
         verificationStatus: "unverified",
         env: mnnvl([cap(2048)]),
-        flags: dp4Flags(),
+        flags: dp4Flags(["--deepep-v2-mode hybrid"]),
       },
 
       {
@@ -700,13 +701,14 @@ sgl-eval run gsm8k \\
         match: { hw: "b300", quant: "mxfp4", strategy: "low-latency" },
         nnodes: 1,
         verificationStatus: "unverified",
-        env: nvCoreEnv,
-        flags: tpFlags(8, ["--moe-runner-backend flashinfer_mxfp4", "--moe-a2a-backend none"]),
+        env: [cap(2048), ...nvCoreEnv],
+        flags: tpFlags(8, ["--moe-runner-backend deep_gemm", "--moe-a2a-backend deepep_v2"]),
       },
       {
         match: { hw: "b300", quant: "mxfp4", strategy: "balanced" },
         nnodes: 1,
         verificationStatus: "unverified",
+        warn: megaWarn,
         env: nvCoreEnv,
         flags: tpFlags(8, ["--moe-a2a-backend megamoe"]),
       },
@@ -721,13 +723,14 @@ sgl-eval run gsm8k \\
         match: { hw: "b300", quant: "mxfp8", strategy: "low-latency" },
         nnodes: 1,
         verificationStatus: "unverified",
-        env: nvCoreEnv,
-        flags: tpFlags(8, ["--moe-a2a-backend none"]),
+        env: [cap(2048), ...nvCoreEnv],
+        flags: tpFlags(8, ["--moe-runner-backend deep_gemm", "--moe-a2a-backend deepep_v2"]),
       },
       {
         match: { hw: "b300", quant: "mxfp8", strategy: "balanced" },
         nnodes: 1,
         verificationStatus: "unverified",
+        warn: megaWarn,
         env: nvCoreEnv,
         flags: tpFlags(8, ["--moe-a2a-backend megamoe"]),
       },
@@ -750,13 +753,14 @@ sgl-eval run gsm8k \\
         match: { hw: "gb200", quant: "mxfp4", strategy: "low-latency" },
         nnodes: 2,
         verificationStatus: "unverified",
-        env: mnnvl(nvCoreEnv),
-        flags: tpFlags(8, ["--moe-runner-backend flashinfer_mxfp4", "--moe-a2a-backend none"]),
+        env: mnnvl([cap(2048), ...nvCoreEnv]),
+        flags: tpFlags(8, ["--moe-runner-backend deep_gemm", "--moe-a2a-backend deepep_v2", "--deepep-v2-mode hybrid"]),
       },
       {
         match: { hw: "gb200", quant: "mxfp4", strategy: "balanced" },
         nnodes: 2,
         verificationStatus: "unverified",
+        warn: megaWarn,
         env: mnnvl(nvCoreEnv),
         flags: tpFlags(8, ["--moe-a2a-backend megamoe"]),
       },
@@ -765,15 +769,15 @@ sgl-eval run gsm8k \\
         nnodes: 4,
         verificationStatus: "unverified",
         env: mnnvl([cap(2048)]),
-        flags: dp4Flags(),
+        flags: dp4Flags(["--deepep-v2-mode hybrid"]),
       },
       {
         match: { hw: "gb200", quant: "mxfp8", strategy: "low-latency" },
         nnodes: 2,
         verificationStatus: "unverified",
         warn: "MXFP8 weights take ~137 GiB per GPU at TP8 on 192 GB HBM; enable FP8 KV cache or HiCache L2 for long-context concurrency.",
-        env: mnnvl(nvCoreEnv),
-        flags: tpFlags(8, ["--moe-a2a-backend none"], "0.80"),
+        env: mnnvl([cap(2048), ...nvCoreEnv]),
+        flags: tpFlags(8, ["--moe-runner-backend deep_gemm", "--moe-a2a-backend deepep_v2", "--deepep-v2-mode hybrid"], "0.80"),
       },
       {
         match: { hw: "gb200", quant: "mxfp8", strategy: "balanced" },
@@ -788,7 +792,7 @@ sgl-eval run gsm8k \\
         nnodes: 4,
         verificationStatus: "unverified",
         env: mnnvl([cap(2048)]),
-        flags: dp4Flags(),
+        flags: dp4Flags(["--deepep-v2-mode hybrid"]),
       },
       {
         match: { hw: "gb200", quant: "bf16", strategy: "high-throughput" },
@@ -796,20 +800,21 @@ sgl-eval run gsm8k \\
         verificationStatus: "unverified",
         warn: "BF16 weights take ~135 GiB per GPU at TP16 on 192 GB HBM; use MXFP4 or MXFP8 for larger KV pools.",
         env: mnnvl([cap(2048)]),
-        flags: dp4Flags([], "0.80"),
+        flags: dp4Flags(["--deepep-v2-mode hybrid"], "0.80"),
       },
 
       {
         match: { hw: "b200", quant: "mxfp4", strategy: "low-latency" },
         nnodes: 1,
         verificationStatus: "unverified",
-        env: nvCoreEnv,
-        flags: tpFlags(8, ["--moe-runner-backend flashinfer_mxfp4", "--moe-a2a-backend none"]),
+        env: [cap(2048), ...nvCoreEnv],
+        flags: tpFlags(8, ["--moe-runner-backend deep_gemm", "--moe-a2a-backend deepep_v2"]),
       },
       {
         match: { hw: "b200", quant: "mxfp4", strategy: "balanced" },
         nnodes: 1,
         verificationStatus: "unverified",
+        warn: megaWarn,
         env: nvCoreEnv,
         flags: tpFlags(8, ["--moe-a2a-backend megamoe"]),
       },
@@ -825,8 +830,8 @@ sgl-eval run gsm8k \\
         nnodes: 1,
         verificationStatus: "unverified",
         warn: "MXFP8 weights take ~137 GiB per GPU at TP8 on 192 GB HBM; enable FP8 KV cache or HiCache L2 for long-context concurrency.",
-        env: nvCoreEnv,
-        flags: tpFlags(8, ["--moe-a2a-backend none"], "0.80"),
+        env: [cap(2048), ...nvCoreEnv],
+        flags: tpFlags(8, ["--moe-runner-backend deep_gemm", "--moe-a2a-backend deepep_v2"], "0.80"),
       },
       {
         match: { hw: "b200", quant: "mxfp8", strategy: "balanced" },
@@ -863,7 +868,7 @@ sgl-eval run gsm8k \\
           "--tp-size 2",
           "--ep-size 2",
           "--moe-a2a-backend none",
-          "--enable-shared-experts-attn-tp",
+          "--shared-experts-tp-size 2",
           "--disable-prefill-cuda-graph",
           "--enable-fp32-lm-head",
           "--context-length 32768",
