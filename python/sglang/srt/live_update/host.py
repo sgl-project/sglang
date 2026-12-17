@@ -369,6 +369,9 @@ def wire_http_server(
         refresh_weight_daemon_fn=refresh_daemons if mode == "daemon" else None,
         kill_fn=stop_worker,
         reap_fn=reap_worker,
+        on_teardown_state_fn=lambda active: setattr(
+            tokenizer, "_live_update_teardown_active", active
+        ),
     )
     supervisor = HttpWorkerSupervisor(tokenizer, handles, daemons, coordinator)
     graph = get_exec().graph.cuda_graph_config
