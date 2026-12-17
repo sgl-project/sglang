@@ -22,7 +22,6 @@ import asyncio
 import json
 import random
 import time
-import warnings
 from dataclasses import dataclass, field
 from typing import Any, Dict, List, Optional, Tuple
 
@@ -311,11 +310,7 @@ def calculate_metrics(
             retokenized_output_lens.append(0)
 
     if completed == 0:
-        warnings.warn(
-            "All requests failed. This is likely due to a misconfiguration "
-            "on the benchmark arguments.",
-            stacklevel=2,
-        )
+        raise RuntimeError("All requests failed for this shared-prefix percentage.")
 
     metrics = BenchmarkMetrics(
         completed=completed,
@@ -546,9 +541,6 @@ async def benchmark_shared_prefix_pct(
         dur_s=benchmark_duration,
         tokenizer=tokenizer,
     )
-
-    if metrics.completed == 0:
-        raise RuntimeError("All requests failed for this shared-prefix percentage.")
 
     print_benchmark_result(
         metrics=metrics,
