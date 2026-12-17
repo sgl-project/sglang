@@ -69,6 +69,7 @@ def _init_push() -> PushAllGather:
         rank=coord.rank_in_group,
         world_size=coord.world_size,
         backend="nccl",
+        symm_mem_enabled=False,
         group_name="bench",
     )
     assert comm is not None, "push all-gather unavailable on this system"

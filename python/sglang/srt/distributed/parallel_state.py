@@ -652,6 +652,7 @@ class GroupCoordinator:
                 rank=self.rank_in_group,
                 world_size=self.world_size,
                 backend=str(torch_distributed_backend),
+                symm_mem_enabled=self.is_symmetric_memory_enabled(),
                 group_name=self.unique_name,
             )
 

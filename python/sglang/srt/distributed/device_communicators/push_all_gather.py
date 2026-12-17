@@ -43,9 +43,12 @@ _PHASES: Final = 2
 
 
 def _group_reason(
-    *, world_size: int, device: torch.device, backend: str
+    *, world_size: int, device: torch.device, backend: str, symm_mem_enabled: bool
 ) -> Optional[str]:
     # the same on every rank of the group, so no vote is needed
+    # NCCL's symmetric-memory all-gather was not benchmarked against this kernel
+    if symm_mem_enabled:
+        return "--enable-symm-mem is set"
     if world_size not in MAX_GATHERED_BYTES:
         return f"world size {world_size} is not one of {tuple(MAX_GATHERED_BYTES)}"
     if device.type != "cuda" or is_hip():
@@ -106,10 +109,16 @@ class PushAllGather:
         rank: int,
         world_size: int,
         backend: str,
+        symm_mem_enabled: bool,
         group_name: str,
     ) -> Optional[PushAllGather]:
         """None unless every rank can run it; collective on ``group`` (a CPU group)."""
-        reason = _group_reason(world_size=world_size, device=device, backend=backend)
+        reason = _group_reason(
+            world_size=world_size,
+            device=device,
+            backend=backend,
+            symm_mem_enabled=symm_mem_enabled,
+        )
         comm = None
         if reason is None:
             comm, reason = _build_on_every_rank(

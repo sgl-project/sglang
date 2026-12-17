@@ -28,13 +28,20 @@ class _Arch:
         return major == self.major
 
 
-def _reason(*, world_size=8, device=CUDA, backend="nccl", major=10):
+def _reason(
+    *, world_size=8, device=CUDA, backend="nccl", symm_mem_enabled=False, major=10
+):
     with (
         patch.object(pag, "current_arch", return_value=_Arch(major)),
         patch.object(pag, "is_hip", return_value=False),
     ):
         return (
-            pag._group_reason(world_size=world_size, device=device, backend=backend)
+            pag._group_reason(
+                world_size=world_size,
+                device=device,
+                backend=backend,
+                symm_mem_enabled=symm_mem_enabled,
+            )
             or pag._rank_reason()
         )
 
@@ -51,6 +58,7 @@ class TestWhenItIsBuilt(CustomTestCase):
         for major in (9, 12):
             self.assertIn("SM100-family", _reason(major=major))
         self.assertIn("dynamic membership", _reason(backend="mooncake"))
+        self.assertIn("--enable-symm-mem", _reason(symm_mem_enabled=True))
         with envs.SGLANG_DISABLE_PUSH_ALL_GATHER.override(True):
             self.assertEqual(_reason(), "SGLANG_DISABLE_PUSH_ALL_GATHER=1")
 
@@ -80,6 +88,7 @@ class TestWhenItIsBuilt(CustomTestCase):
                     rank=0,
                     world_size=8,
                     backend="nccl",
+                    symm_mem_enabled=False,
                     group_name="tp",
                 )
             self.assertIsNone(comm)
