@@ -7,6 +7,7 @@ from sglang.srt.entrypoints.search.base import (
     SearchClient,
     SearchClientError,
     resolve_domain_filters,
+    url_matches_domains,
 )
 from sglang.srt.environ import envs
 from sglang.srt.utils import print_warning_once
@@ -82,6 +83,31 @@ class ExaClient(SearchClient):
             EXA_INTEGRATION_HEADER: EXA_INTEGRATION_NAME,
         }
 
+    def _build_search_payload(
+        self,
+        query: str,
+        *,
+        num_results: int | None = None,
+        allowed: list[str],
+        excluded: list[str],
+    ) -> dict[str, Any]:
+        effective_num = self.config.num_results if num_results is None else num_results
+        effective_num = max(1, min(int(effective_num), EXA_MAX_RESULTS))
+        payload: dict[str, Any] = {
+            "query": query,
+            "numResults": effective_num,
+            "type": self.config.search_type,
+        }
+        # Exa rejects a payload carrying both lists; any remaining subdomain
+        # exclusions under ``allowed`` are applied client-side in search().
+        if allowed:
+            payload["includeDomains"] = allowed
+        elif excluded:
+            payload["excludeDomains"] = excluded
+        if self.config.include_highlights:
+            payload["contents"] = {"highlights": True}
+        return payload
+
     def _search_payload(
         self,
         query: str,
@@ -94,22 +120,9 @@ class ExaClient(SearchClient):
         if filters is None:
             return None
         allowed, excluded = filters
-        effective_num = self.config.num_results if num_results is None else num_results
-        effective_num = max(1, min(int(effective_num), EXA_MAX_RESULTS))
-        payload: dict[str, Any] = {
-            "query": query,
-            "numResults": effective_num,
-            "type": self.config.search_type,
-        }
-        # Exa rejects a payload carrying both lists, and the allowlist already
-        # has the exclusions subtracted.
-        if allowed:
-            payload["includeDomains"] = allowed
-        elif excluded:
-            payload["excludeDomains"] = excluded
-        if self.config.include_highlights:
-            payload["contents"] = {"highlights": True}
-        return payload
+        return self._build_search_payload(
+            query, num_results=num_results, allowed=allowed, excluded=excluded
+        )
 
     def _contents_payload(self, urls: list[str]) -> dict[str, Any]:
         payload: dict[str, Any] = {"urls": urls, "text": True}
@@ -127,16 +140,28 @@ class ExaClient(SearchClient):
         location: str | dict[str, Any] | None = None,
     ) -> dict[str, Any]:
         del location  # Exa search takes no structured location.
-        payload = self._search_payload(
-            query,
-            num_results=num_results,
-            domains=domains,
-            exclude_domains=exclude_domains,
-        )
-        if payload is None:
+        filters = resolve_domain_filters(domains, exclude_domains)
+        if filters is None:
             # The allowlist is exhausted; an unfiltered query would ignore it.
             return {"results": []}
-        return await self._post("/search", payload)
+        allowed, excluded = filters
+        payload = self._build_search_payload(
+            query, num_results=num_results, allowed=allowed, excluded=excluded
+        )
+        data = await self._post("/search", payload)
+        if allowed and excluded and isinstance(data.get("results"), list):
+            data = {
+                **data,
+                "results": [
+                    item
+                    for item in data["results"]
+                    if not (
+                        isinstance(item, dict)
+                        and url_matches_domains(item.get("url") or "", excluded)
+                    )
+                ],
+            }
+        return data
 
     async def contents(self, urls: list[str]) -> dict[str, Any]:
         return await self._post("/contents", self._contents_payload(urls))

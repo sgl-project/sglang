@@ -4,6 +4,7 @@
 import asyncio
 from abc import ABC, abstractmethod
 from typing import Any, Optional
+from urllib.parse import urlsplit
 
 import aiohttp
 import msgspec
@@ -47,13 +48,22 @@ def _covers(domain: str, rule: str) -> bool:
     return domain == rule or domain.endswith("." + rule)
 
 
+def url_matches_domains(url: str, rules: list[str]) -> bool:
+    try:
+        host = urlsplit(url).hostname
+    except ValueError:
+        return False
+    return bool(host) and any(_covers(host, rule) for rule in rules)
+
+
 def resolve_domain_filters(
     domains: list[str] | None, exclude_domains: list[str] | None
 ) -> tuple[list[str], list[str]] | None:
     """Normalize an allowlist/blocklist pair; None means the allowlist is exhausted.
 
-    Exclusions are subtracted from the allowlist so no backend has to send both,
-    and an exhausted allowlist must return no results rather than search the web.
+    Broad exclusions remove matching allowlist entries, while narrower subdomain
+    exclusions (e.g. ``sub.example.com`` under ``example.com``) are kept so
+    backends never silently widen past the caller's blocklist.
     """
     allowed = [d.strip() for d in (domains or []) if isinstance(d, str) and d.strip()]
     excluded = [
@@ -65,7 +75,7 @@ def resolve_domain_filters(
         allowed = [d for d in allowed if not any(_covers(d, ex) for ex in excluded)]
         if not allowed:
             return None
-        excluded = []
+        excluded = [ex for ex in excluded if any(_covers(ex, a) for a in allowed)]
     return allowed, excluded
 
 
