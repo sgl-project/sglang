@@ -821,15 +821,88 @@ class TestPrecopyPlan(CustomTestCase):
                 torch.zeros(4, **i32),
             )
 
+    def test_biased_sigmoid_and_multi_token_padding(self):
+        """Biased sigmoid in fp32 over a padded multi-token batch: matches
+        ``biased_grouped_topk_impl`` (1 group), protects resident predictions of all live tokens,
+        ignores padded rows via ``num_token_non_padded``, and ranks multi-token missing candidates
+        by batch margin consensus."""
+        from sglang.srt.layers.moe.topk import biased_grouped_topk_impl
+
+        top_k = 4
+        state = _State()
+        i32 = dict(dtype=torch.int32, device="cuda")
+        src, dst, count = (
+            torch.zeros(K, **i32),
+            torch.zeros(K, **i32),
+            torch.zeros(1, **i32),
+        )
+        last, stamp, counts = (
+            torch.full((K,), -1, **i32),
+            torch.zeros(1, **i32),
+            torch.zeros(4, **i32),
+        )
+        bias = torch.linspace(-0.05, 0.05, E, dtype=torch.float32, device="cuda")
+        logits = torch.full((3, E), -4.0, dtype=torch.float32, device="cuda")
+        # Token 0 protects slots {0, 2} and misses {K+1, K+2}.
+        logits[0, [0, 2, K + 1, K + 2]] = torch.tensor(
+            [5.0, 4.9, 4.5, 4.2], device="cuda"
+        )
+        # Token 1 protects slots {1, 3} (slots 0..3 would otherwise be oldest LRU) and misses
+        # {K+2, K+3}, giving K+2 two-token consensus and K+1 > K+3 by single-token margin.
+        logits[1, [1, 3, K + 2, K + 3]] = torch.tensor(
+            [5.0, 4.9, 4.8, 3.8], device="cuda"
+        )
+        # Padded row 2 has huge logits that would win top-k unless masked by non_padded == 2.
+        logits[2, E - top_k :] = 10.0
+        non_padded = torch.tensor([2], **i32)
+
+        _, ref_ids = biased_grouped_topk_impl(
+            hidden_states=logits[:2],
+            gating_output=logits[:2],
+            correction_bias=bias,
+            topk=top_k,
+            renormalize=False,
+            num_expert_group=1,
+            topk_group=1,
+            routed_scaling_factor=1.0,
+        )
+        self.assertEqual(set(ref_ids[0].tolist()), {0, 2, K + 1, K + 2})
+        self.assertEqual(set(ref_ids[1].tolist()), {1, 3, K + 2, K + 3})
+
+        paged_experts_precopy_plan(
+            logits,
+            top_k,
+            0.0,
+            2,
+            state.step,
+            state.slot_expert,
+            state.expert_slot,
+            state.slot_lastuse,
+            src,
+            dst,
+            count,
+            last,
+            stamp,
+            counts,
+            scoring_func="sigmoid",
+            correction_bias=bias,
+            num_token_non_padded=non_padded,
+        )
+        torch.cuda.synchronize()
+        self.assertEqual(int(count.item()), 2)
+        self.assertEqual(src[:2].tolist(), [K + 2, K + 1])
+        self.assertEqual(dst[:2].tolist(), [4, 5])
+        self.assertTrue(all(e < E - top_k for e in src[:2].tolist()))
+
 
 @unittest.skipUnless(torch.cuda.is_available(), "paged experts kernels need CUDA")
 class TestPrecopyInstall(CustomTestCase):
     """``precopy.install`` links each paged MoE layer to the next one whose router the plan can
-    predict (plain softmax top-k) and whose store copies with the host store's own ``gather``; a
-    layer otherwise gets no pre-copy, logged, and nothing raises (pre-copy is on wherever it
-    applies). Control: all softmax, every pair linked. Each layer's routing width comes from its
-    own TopK config: the model config need not have ``num_experts_per_tok`` (HunYuan sets
-    ``moe_topk``, possibly per layer) and has none here."""
+    predict (ungrouped softmax or sigmoid top-k, optional static ``correction_bias``) on a host or
+    device-bound tiered store; a layer otherwise gets no pre-copy, logged, and nothing raises
+    (pre-copy is on wherever it applies). Control: all softmax, every pair linked. Each layer's
+    routing width comes from its own TopK config: the model config need not have
+    ``num_experts_per_tok`` (HunYuan sets ``moe_topk``, possibly per layer) and has none here."""
 
     def _model(self, scoring, stores=None, top_ks=None, routers=None):
         from types import SimpleNamespace
@@ -838,6 +911,7 @@ class TestPrecopyInstall(CustomTestCase):
         from sglang.srt.layers.moe.paged_experts.method import PagedExpertsMoEMethod
         from sglang.srt.layers.moe.paged_experts.residency import DeviceResidency
         from sglang.srt.layers.moe.paged_experts.store import HostExpertStore, rows_like
+        from sglang.srt.layers.moe.topk import TopKConfig
 
         layers = []
         for i, func in enumerate(scoring):
@@ -848,6 +922,7 @@ class TestPrecopyInstall(CustomTestCase):
             store.bind_device_gather(holder)
             method = object.__new__(PagedExpertsMoEMethod)
             method.num_resident = K
+            method.hidden_size = 64
             method.device_executor = DeviceExecutor(
                 base_method=None,
                 store=store,
@@ -855,12 +930,9 @@ class TestPrecopyInstall(CustomTestCase):
                 contract=None,
                 routed_scaling_factor=1.0,
             )
-            config = SimpleNamespace(
+            config = TopKConfig(
                 top_k=(top_ks or {}).get(i, 4),
                 scoring_func=func,
-                use_grouped_topk=False,
-                custom_routing_function=None,
-                correction_bias=None,
             )
             mlp = SimpleNamespace(
                 experts=SimpleNamespace(quant_method=method),
@@ -885,7 +957,8 @@ class TestPrecopyInstall(CustomTestCase):
 
         for scoring, linked in (
             (["softmax", "softmax", "softmax"], [True, True, False]),
-            (["softmax", "sigmoid", "softmax"], [False, True, False]),
+            (["softmax", "sigmoid", "sqrtsoftplus"], [True, False, False]),
+            (["softmax", "unknown", "softmax"], [False, True, False]),
         ):
             model, methods = self._model(scoring)
             with (
@@ -904,9 +977,43 @@ class TestPrecopyInstall(CustomTestCase):
             links = [m.device_executor.precopy_next for m in methods]
             self.assertEqual([p.blocks for p in links if p is not None], [7] * n)
             skipped = [r for r in logs.output if "no pre-copy into" in r]
-            self.assertEqual(
-                len(skipped), 0 if all(f == "softmax" for f in scoring) else 1
-            )
+            self.assertEqual(len(skipped), 0 if all(linked[:-1]) else 1)
+
+    def test_links_biased_fp32_and_block_sparse_moe_and_skips_grouped(self):
+        from types import SimpleNamespace
+
+        from sglang.srt.layers.moe.paged_experts import precopy
+
+        model, methods = self._model(["softmax", "softmax", "softmax", "softmax"])
+        moe1 = model.model.layers[1].mlp
+        moe1.gate.weight = moe1.gate.weight.float()
+        moe1.topk.topk_config.use_grouped_topk = True
+        moe1.topk.topk_config.num_expert_group = 1
+        moe1.topk.topk_config.topk_group = 1
+        moe1.topk.topk_config.correction_bias = torch.zeros(E, device="cuda")
+        model.model.layers[1] = SimpleNamespace(block_sparse_moe=moe1)
+
+        moe2 = model.model.layers[2].mlp
+        moe2.topk.topk_config.use_grouped_topk = True
+        moe2.topk.topk_config.num_expert_group = 4
+        moe2.topk.topk_config.topk_group = 2
+
+        methods[2].hidden_size = 32  # latent MoE width != moe3.gate.weight.shape[1]
+        with self.assertLogs(precopy.logger, "INFO") as logs:
+            self.assertEqual(precopy.install(model), 1)
+        link = methods[0].device_executor.precopy_next
+        self.assertIsNotNone(link)
+        self.assertEqual(link.scoring_func, "sigmoid")
+        self.assertEqual(link.logits.dtype, torch.float32)
+        self.assertEqual(
+            (link.margin, link.max_copies),
+            (precopy.BIASED_MARGIN, precopy.BIASED_MAX_COPIES),
+        )
+        self.assertIsNone(methods[1].device_executor.precopy_next)
+        self.assertIsNone(methods[2].device_executor.precopy_next)
+        output = "".join(logs.output)
+        self.assertIn("grouped routing", output)
+        self.assertIn("latent MoE", output)
 
     def test_each_layer_routes_with_its_own_width(self):
         """The target layer's own top_k drives its plan; a width the plan kernel cannot take
@@ -929,9 +1036,9 @@ class TestPrecopyInstall(CustomTestCase):
         self.assertIn("top-33 routing", skipped)
 
     def test_skips_a_store_that_replaces_gather(self):
-        """A store with its own ``gather`` (one that plans more than the copy, as a tiered store
-        does) is not copied into ahead; a subclass that keeps the host store's ``gather`` is
-        (control: the check follows the copy, not the class)."""
+        """An unrecognized store with its own ``gather`` (one that plans more than the copy) is not
+        copied into ahead; a subclass that keeps the host store's ``gather`` is (control: the check
+        follows the copy contract, not the class)."""
         from sglang.srt.layers.moe.paged_experts import precopy
         from sglang.srt.layers.moe.paged_experts.store import HostExpertStore
 
@@ -1137,6 +1244,135 @@ class TestPrecopyCaptured(CustomTestCase):
     def test_maps_moved_without_the_copy_is_caught(self):
         layers, _ = self._chain(side_sleep=0)
         self.assertGreater(self._capture_and_run(layers, skip_copy=True), 0)
+
+    def test_tiered_store_precopies_host_rows_and_skips_disk(self):
+        """Captured 3-layer disk-tier decode: host-row hits pre-copy on the side stream,
+        disk-only predictions leave residency untouched for ``tiered_plan`` without dirtying slots
+        on mispredictions, and every routed runner input and slot holds exact expert bytes."""
+        import os
+        import tempfile
+        from types import SimpleNamespace
+
+        from sglang.srt.layers.moe.paged_experts import disk_tier
+        from sglang.srt.layers.moe.paged_experts.executor import DeviceExecutor
+        from sglang.srt.layers.moe.paged_experts.expert_cache import ExpertCache
+        from sglang.srt.layers.moe.paged_experts.precopy import Precopy
+        from sglang.srt.layers.moe.paged_experts.residency import DeviceResidency
+        from sglang.srt.layers.moe.token_dispatcher.standard import (
+            StandardDispatchOutput,
+        )
+        from sglang.srt.layers.moe.topk import StandardTopKOutput
+        from sglang.srt.model_executor.runner.base_cuda_graph_runner import freeze_gc
+        from sglang.srt.model_executor.runner_backend_utils import replay_hooks
+
+        with (
+            tempfile.TemporaryDirectory() as folder,
+            patch.object(disk_tier, "_MODEL", disk_tier.ModelContext()),
+            patch.object(replay_hooks, "_HOOKS", []),
+            patch(
+                "sglang.srt.runtime_context.process_model_config",
+                return_value=SimpleNamespace(num_hidden_layers=self.LAYERS),
+            ),
+        ):
+            torch.manual_seed(7)
+            side = torch.cuda.Stream()
+            weight = torch.eye(E, dtype=torch.float32, device="cuda")
+            layers, truth = [], []
+            for li in range(self.LAYERS):
+                experts = torch.randn(E, self.D, dtype=torch.float32)
+                truth.append(experts)
+                cache = ExpertCache(
+                    os.path.join(folder, f"layer-{li}.experts"), {"key": f"k{li}"}
+                )
+                cache.write({"w": experts})
+                layer = SimpleNamespace(
+                    w=torch.nn.Parameter(
+                        experts[:K].clone().cuda(), requires_grad=False
+                    )
+                )
+                store = disk_tier.TieredExpertStore(
+                    {"w": ((self.D,), torch.float32)}, E, K, cache
+                )
+                store.bind(layer, device_planned=True)
+                r = DeviceResidency(num_experts=E, num_slots=K, device="cuda")
+                ex = DeviceExecutor(
+                    base_method=_SlotReader(),
+                    store=store,
+                    residency=r,
+                    contract=_Identity(),
+                    routed_scaling_factor=1.0,
+                )
+                layers.append(SimpleNamespace(layer=layer, store=store, r=r, ex=ex))
+            links = []
+            for cur, nxt in zip(layers, layers[1:]):
+                pre = Precopy(
+                    SimpleNamespace(device_executor=nxt.ex),
+                    weight,
+                    self.TOP_K,
+                    side,
+                    0.0,
+                    3,
+                    32,
+                    scoring_func="sigmoid",
+                )
+                pre.side_sleep = int(1e6)
+                cur.ex.precopy_next = pre
+                links.append(pre)
+
+            i32 = dict(dtype=torch.int32, device="cuda")
+            ids = [torch.zeros(1, self.TOP_K, **i32) for _ in layers]
+            xs = [torch.zeros(1, E, dtype=torch.float32, device="cuda") for _ in layers]
+            w = torch.ones(1, self.TOP_K, device="cuda")
+            outs = [torch.zeros(1, self.TOP_K, self.D, device="cuda") for _ in layers]
+
+            def forward():
+                for l, i, x, o in zip(layers, ids, xs, outs):
+                    d = StandardDispatchOutput(
+                        hidden_states=x,
+                        hidden_states_scale=None,
+                        topk_output=StandardTopKOutput(
+                            topk_weights=w, topk_ids=i, router_logits=None
+                        ),
+                    )
+                    o.copy_(l.ex.run(l.layer, d).hidden_states)
+
+            for idx, l_ids in enumerate(ids):
+                l_ids.copy_(torch.arange(self.TOP_K, dtype=torch.int32) + idx)
+            forward()
+            torch.cuda.synchronize()
+            graph = torch.cuda.CUDAGraph()
+            with freeze_gc(False), torch.cuda.graph(graph):
+                forward()
+
+            gen = torch.Generator().manual_seed(9)
+            for t in range(12):
+                routing = [
+                    torch.randperm(E, generator=gen)[: self.TOP_K] for _ in layers
+                ]
+                for li, (i, x) in enumerate(zip(ids, xs)):
+                    i.copy_(routing[li].view(1, -1).int())
+                    logits = torch.full((E,), -4.0)
+                    if li + 1 < len(layers):
+                        target = (
+                            routing[li + 1]
+                            if t % 2 == 0
+                            else torch.randperm(E, generator=gen)[: self.TOP_K]
+                        )
+                        logits[target] = 4.0 - 0.25 * torch.arange(self.TOP_K)
+                    x.copy_(logits.view(1, -1))
+                graph.replay()
+                self.assertFalse(replay_hooks.needs_replay())
+                torch.cuda.synchronize()
+                for li, (l, r_ids, o) in enumerate(zip(layers, routing, outs)):
+                    want = truth[li][r_ids.long()].view(1, self.TOP_K, self.D)
+                    self.assertTrue(torch.equal(o.cpu(), want))
+                    for s, e in enumerate(l.r.slot_expert.tolist()):
+                        self.assertTrue(torch.equal(l.layer.w[s].cpu(), truth[li][e]))
+            state = layers[0].store._device_state
+            self.assertEqual(state.timeouts, 0)
+            _, used, _, skipped = torch.stack([p.counts for p in links]).sum(0).tolist()
+            self.assertGreater(used, 0)
+            self.assertGreater(skipped, 0)
 
 
 def _gather_args(hosts, gpus):

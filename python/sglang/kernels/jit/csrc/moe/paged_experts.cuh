@@ -165,57 +165,91 @@ __global__ void paged_experts_decide_kernel(
     slot_lastuse[i] = s_lastuse[i];
 }
 
-// Pre-copy: one block, one thread per expert (E <= 1024), on a side stream after this layer's
-// gather. ``logits`` [E] (bf16): the next layer's softmax router on this layer's input. Its top_k + 1
-// best (selection as the router's top-k, ties to the lower id), each one's margin in softmax
-// probability over the (top_k + 1)-th; then, best first, each predicted expert whose margin beats ``margin`` and that
-// sits in none of the next layer's slots, at most ``max_copies``, gets the least recently used slot holding no
-// predicted expert (any margin) and not picked already, lowest slot on ties. The next layer's residency
-// moves as its decide would move it, the slot stamped with its step counter as it is (its last
-// decide's, so the decide that runs next sees the slot as used before this step). The plan goes to
-// ``src`` / ``dst`` / ``count`` for ``paged_experts_gather``. ``last`` [K] (the experts the previous plan copied, -1:
-// none) with ``last_stamp`` [1] and
-// ``counts`` [4] (planned, used, wasted, predicted but below the margin or resident: cumulative) tally
-// the previous plan first: a copied expert is used if its slot was stamped after the copy.
+enum PrecopyScoring : int {
+  kPrecopySoftmax = 0,
+  kPrecopySigmoid = 1,
+};
+
+template <typename T>
+SGL_DEVICE float load_precopy_logit(const T* p) {
+  return static_cast<float>(*p);
+}
+
+template <>
+SGL_DEVICE float load_precopy_logit<__nv_bfloat16>(const __nv_bfloat16* p) {
+  return __bfloat162float(*p);
+}
+
+// Pre-copy: one block, one thread per expert (E <= 1024, >= 32 threads), on a side stream.
+// ``logits`` [M, E] (bf16 or fp32): the next layer's router on up to M active rows of this layer's
+// input (masked dynamically by ``num_token_non_padded`` when a smaller batch replays inside a
+// padded decode graph). Supports softmax and sigmoid scoring and optional 1-D ``correction_bias``
+// [E]. Across all active tokens, every predicted top-k expert's resident slot is protected from
+// eviction, and missing predicted experts whose total batch margin beats ``margin`` are ranked by
+// total margin across the batch (ties to the lower expert id). On a host store, at most
+// ``max_copies`` get the least recently used non-predicted slots, moving device residency ahead of
+// ``decide``. On a tiered store (``expert_row`` non-null), only host-row hits move residency and
+// write ``rows_out`` / ``row_stamp``; disk-only predictions leave residency untouched.
+template <typename T>
 __global__ void paged_experts_precopy_plan_kernel(
-    const __nv_bfloat16* logits,
+    const T* __restrict__ logits,
+    int M,
     int top_k,
     float margin,
     int max_copies,
     int E,
     int K,
-    const int32_t* step,
-    int32_t* slot_expert,
-    int32_t* expert_slot,
-    int32_t* slot_lastuse,
-    int32_t* src,
-    int32_t* dst,
-    int32_t* count,
-    int32_t* last,
-    int32_t* last_stamp,
-    int32_t* counts) {
-  // The plan runs on a side stream beside compute; every global read is issued once, by all
-  // threads in parallel, so the kernel is a few round trips long (a serial loop over K slots
-  // measured 45 us per call on Qwen3-Next, K=101).
+    int scoring_mode,
+    const float* __restrict__ correction_bias,
+    const int32_t* __restrict__ num_token_non_padded,
+    const int32_t* __restrict__ step,
+    int32_t* __restrict__ slot_expert,
+    int32_t* __restrict__ expert_slot,
+    int32_t* __restrict__ slot_lastuse,
+    int32_t* __restrict__ src,
+    int32_t* __restrict__ dst,
+    int32_t* __restrict__ count,
+    int32_t* __restrict__ last,
+    int32_t* __restrict__ last_stamp,
+    int32_t* __restrict__ counts,
+    const int32_t* __restrict__ expert_row,
+    int32_t* __restrict__ row_stamp,
+    int32_t* __restrict__ clock,
+    int32_t* __restrict__ rows_out) {
   __shared__ float warp_val[32];
   __shared__ int warp_idx[32];
   __shared__ float best_val[33];
   __shared__ int best_idx[33];
-  __shared__ float pred_margin[32];
-  __shared__ int pred_slot[32];
   __shared__ float denom;
+  __shared__ float row_max;
+  __shared__ float cand_v;
+  __shared__ int cand_i;
   __shared__ int s_lastuse[1024];
   __shared__ unsigned char s_keep[1024];
-  __shared__ int tally[2];
-  const int i = threadIdx.x, lane = i % 32, warp = i / 32, warps = (blockDim.x + 31) / 32;
+  __shared__ unsigned char s_pred[1024];
+  __shared__ float s_max_margin[1024];
+  __shared__ float s_score_sum[1024];
+  __shared__ int s_cand_idx[64];
+  __shared__ int tally[3];  // [0]=used, [1]=wasted, [2]=skipped (M > 1)
+
+  const int i = threadIdx.x;
+  const int lane = static_cast<int>(sglang::device::get_lane_id());
+  const int warp = i / 32, warps = (blockDim.x + 31) / 32;
+  const int live_m = (num_token_non_padded != nullptr) ? min(M, max(0, static_cast<int>(*num_token_non_padded))) : M;
   const int now = *step;
   const int then = *last_stamp;
-  if (i < 2) tally[i] = 0;
+  if (i < 3) tally[i] = 0;
   for (int t = i; t < K; t += blockDim.x) {
     s_lastuse[t] = slot_lastuse[t];
     s_keep[t] = 0;
   }
+  for (int e = i; e < E; e += blockDim.x) {
+    s_pred[e] = 0;
+    s_max_margin[e] = -INFINITY;
+    s_score_sum[e] = 0.f;
+  }
   __syncthreads();
+
   // Tally the previous plan (the next layer's decide ran since: used ones were stamped after it).
   for (int t = i; t < K; t += blockDim.x) {
     const int e = last[t];
@@ -224,10 +258,20 @@ __global__ void paged_experts_precopy_plan_kernel(
     atomicAdd(&tally[(sl >= 0 && s_lastuse[sl] > then) ? 0 : 1], 1);
     last[t] = -1;
   }
-  const float x = i < E ? __bfloat162float(logits[i]) : -INFINITY;
-  float v = x;
-  int idx = i < E ? i : INT_MAX;
-  for (int r = 0; r <= top_k; ++r) {
+  if (live_m <= 0) {
+    __syncthreads();
+    if (i == 0) {
+      *count = 0;
+      counts[1] += tally[0];
+      counts[2] += tally[1];
+    }
+    return;
+  }
+
+  const float b_i = (i < E && correction_bias != nullptr) ? correction_bias[i] : 0.f;
+  const bool plain_softmax = (scoring_mode == kPrecopySoftmax && correction_bias == nullptr);
+
+  auto block_argmax = [&](float v, int idx, float& out_v, int& out_i) {
     float bv = v;
     int bi = idx;
     for (int o = 16; o > 0; o /= 2) {
@@ -240,42 +284,139 @@ __global__ void paged_experts_precopy_plan_kernel(
     if (i == 0) {
       for (int w = 1; w < warps; ++w)
         if (warp_val[w] > bv || (warp_val[w] == bv && warp_idx[w] < bi)) bv = warp_val[w], bi = warp_idx[w];
-      best_val[r] = bv;
-      best_idx[r] = bi;
+      out_v = bv;
+      out_i = bi;
     }
     __syncthreads();
-    if (idx == best_idx[r]) v = -INFINITY, idx = INT_MAX;  // taken
-  }
-  {  // softmax: the denominator over every expert
-    const float sum = sglang::device::warp::reduce_sum(i < E ? expf(x - best_val[0]) : 0.f);
+  };
+
+  auto block_sum = [&](float val, float& out_sum) {
+    const float sum = sglang::device::warp::reduce_sum(val);
     if (lane == 0) warp_val[warp] = sum;
     __syncthreads();
     if (i == 0) {
       float t = 0.f;
       for (int w = 0; w < warps; ++w)
         t += warp_val[w];
-      denom = t;
+      out_sum = t;
+    }
+    __syncthreads();
+  };
+
+  for (int tok = 0; tok < live_m; ++tok) {
+    const float x = (i < E) ? load_precopy_logit(logits + tok * E + i) : -INFINITY;
+    if (plain_softmax) {
+      float v = x;
+      int idx = (i < E) ? i : INT_MAX;
+      for (int r = 0; r <= top_k; ++r) {
+        block_argmax(v, idx, best_val[r], best_idx[r]);
+        if (idx == best_idx[r]) v = -INFINITY, idx = INT_MAX;
+      }
+      block_sum((i < E) ? expf(x - best_val[0]) : 0.f, denom);
+      if (i < top_k) {
+        const float a = best_val[i], b = best_val[top_k];
+        const float m_val = (expf(a - best_val[0]) - expf(b - best_val[0])) / denom;
+        const int e = best_idx[i];
+        if (e >= 0 && e < E) {
+          s_pred[e] = 1;
+          if (m_val > s_max_margin[e]) s_max_margin[e] = m_val;
+          s_score_sum[e] += fmaxf(m_val, 0.f);
+        }
+      }
+      __syncthreads();
+      continue;
+    }
+
+    float activated = -INFINITY;
+    float norm_denom = 1.f;
+    if (scoring_mode == kPrecopySigmoid) {
+      if (i < E) activated = 1.f / (1.f + expf(-x));
+      norm_denom = static_cast<float>(max(top_k, 1));
+    } else {
+      int dummy_idx = 0;
+      block_argmax(x, (i < E) ? i : INT_MAX, row_max, dummy_idx);
+      block_sum((i < E) ? expf(x - row_max) : 0.f, denom);
+      if (i < E) activated = expf(x - row_max) / denom;
+    }
+
+    float choice = (i < E) ? (activated + b_i) : -INFINITY;
+    if (i < E && !(choice == choice)) {
+      choice = -1e30f;
+    }
+
+    float v = (i < E) ? choice : -INFINITY;
+    int idx = (i < E) ? i : INT_MAX;
+    for (int r = 0; r <= top_k; ++r) {
+      block_argmax(v, idx, best_val[r], best_idx[r]);
+      if (idx == best_idx[r]) v = -INFINITY, idx = INT_MAX;
+    }
+    if (i < top_k) {
+      const float m_val = (best_val[i] - best_val[top_k]) / norm_denom;
+      const int e = best_idx[i];
+      if (e >= 0 && e < E) {
+        s_pred[e] = 1;
+        if (m_val > s_max_margin[e]) s_max_margin[e] = m_val;
+        s_score_sum[e] += fmaxf(m_val, 0.f);
+      }
     }
     __syncthreads();
   }
-  if (i < top_k) {
-    const float a = best_val[i], b = best_val[top_k];
-    pred_margin[i] = (expf(a - best_val[0]) - expf(b - best_val[0])) / denom;
-    const int e = best_idx[i];
-    const int sl = (e >= 0 && e < E) ? expert_slot[e] : -1;
-    pred_slot[i] = sl;
-    if (sl >= 0) s_keep[sl] = 1;  // a predicted expert's slot is never a victim
+
+  // Every predicted expert's resident slot across the active batch is protected from eviction.
+  for (int e = i; e < E; e += blockDim.x) {
+    if (s_pred[e]) {
+      const int sl = expert_slot[e];
+      if (sl >= 0 && sl < K) s_keep[sl] = 1;
+    }
   }
   __syncthreads();
+
+  const int max_pick = min(64, max_copies);
+  int n_cand = 0;
+  if (live_m > 1) {
+    const bool is_pred = (i < E && s_pred[i] != 0);
+    const bool resident = is_pred && (expert_slot[i] >= 0);
+    const bool on_host = (expert_row == nullptr) || (is_pred && expert_row[i] >= 0);
+    const bool eligible = is_pred && !resident && on_host && (s_score_sum[i] > margin);
+    if (is_pred && !eligible) {
+      atomicAdd(&tally[2], 1);
+    }
+    float cv = eligible ? s_score_sum[i] : -INFINITY;
+    int ci = eligible ? i : INT_MAX;
+    for (int r = 0; r < max_pick; ++r) {
+      block_argmax(cv, ci, cand_v, cand_i);
+      if (cand_i >= E) break;
+      if (i == 0) s_cand_idx[r] = cand_i;
+      if (ci == cand_i) cv = -INFINITY, ci = INT_MAX;
+      ++n_cand;
+      __syncthreads();
+    }
+  }
+  __syncthreads();
+
   if (warp != 0) return;
-  int n = 0, skipped = 0;
-  for (int j = 0; j < top_k && n < max_copies; ++j) {
-    const int e = best_idx[j];
+
+  const int step_clock = (expert_row != nullptr && clock != nullptr) ? (*clock + 1) : 0;
+  int n_host = 0, skipped = (live_m > 1) ? tally[2] : 0;
+  const int loop_bound = (live_m == 1) ? top_k : n_cand;
+
+  for (int j = 0; j < loop_bound; ++j) {
+    if (n_host >= max_copies) break;
+    const int e = (live_m == 1) ? best_idx[j] : s_cand_idx[j];
     if (e < 0 || e >= E) continue;
-    if (!(pred_margin[j] > margin) || pred_slot[j] >= 0) {  // the same for every lane
+    if (live_m == 1) {
+      const int sl = expert_slot[e];
+      if (!(s_max_margin[e] > margin) || sl >= 0) {
+        ++skipped;
+        continue;
+      }
+    }
+    const int r = (expert_row != nullptr) ? expert_row[e] : 0;
+    if (expert_row != nullptr && r < 0) {
       ++skipped;
       continue;
     }
+
     // Victim: the least recently used slot holding no predicted expert and not picked already.
     int oldest = INT_MAX, victim = K;
     for (int sl = lane; sl < K; sl += 32) {
@@ -294,7 +435,7 @@ __global__ void paged_experts_precopy_plan_kernel(
       }
     }
     victim = __shfl_sync(0xffffffff, victim, 0);
-    if (victim == K) break;  // every slot holds a predicted expert
+    if (victim == K) break;
     if (lane == 0) {
       const int old = slot_expert[victim];
       if (old >= 0) expert_slot[old] = -1;
@@ -302,21 +443,29 @@ __global__ void paged_experts_precopy_plan_kernel(
       expert_slot[e] = victim;
       slot_lastuse[victim] = now;
       s_lastuse[victim] = now;
-      last[n] = e;
+      last[n_host] = e;
       s_keep[victim] = 1;
-      src[n] = e;
-      dst[n] = victim;
+      src[n_host] = e;
+      dst[n_host] = victim;
+      if (expert_row != nullptr) {
+        rows_out[n_host] = r;
+        row_stamp[r] = step_clock;
+      }
     }
-    ++n;
+    ++n_host;
     __syncwarp();  // the next search reads this pick
   }
+
   if (lane == 0) {
-    *count = n;
+    *count = n_host;
     *last_stamp = now;
-    counts[0] += n;
+    counts[0] += n_host;
     counts[1] += tally[0];
     counts[2] += tally[1];
     counts[3] += skipped;
+    if (expert_row != nullptr && n_host > 0 && clock != nullptr) {
+      *clock = step_clock;
+    }
   }
 }
 
@@ -375,6 +524,7 @@ __global__ void paged_experts_rows_to_slots_kernel(
     const int32_t* slots,
     const int32_t* count) {
   const int n = *count;
+  if (n == 0) return;
   for_each_tensor(hosts, gpus, row_bytes, P, [&](auto* host, auto* gpu, long row) {
     const long stride = grid_stride();
     for (long j = grid_tid(); j < n * row; j += stride) {
@@ -599,7 +749,8 @@ void paged_experts_rows_to_slots(
     tvm::ffi::TensorView row_bytes,
     tvm::ffi::TensorView rows,
     tvm::ffi::TensorView slots,
-    tvm::ffi::TensorView count) {
+    tvm::ffi::TensorView count,
+    int64_t blocks) {
   using namespace sglang::host;
   using sglang::kDLGPU;
 
@@ -610,7 +761,8 @@ void paged_experts_rows_to_slots(
   TensorMatcher({N}).with_dtype<int32_t>().with_device<kDLGPU>(device_).verify(rows).verify(slots);
   TensorMatcher({One}).with_dtype<int32_t>().with_device<kDLGPU>(device_).verify(count);
 
-  LaunchKernel(256, 256, device_.unwrap())(
+  CHECK_HOST(blocks >= 1 && blocks <= 4096) << "paged_experts_rows_to_slots: blocks out of range: " << blocks;
+  LaunchKernel(static_cast<int>(blocks), 256, device_.unwrap())(
       paged_experts_rows_to_slots_kernel,
       static_cast<const int64_t*>(hosts.data_ptr()),
       static_cast<const int64_t*>(gpus.data_ptr()),
@@ -727,14 +879,23 @@ void paged_experts_precopy_plan(
     tvm::ffi::TensorView count,
     tvm::ffi::TensorView last,
     tvm::ffi::TensorView last_stamp,
-    tvm::ffi::TensorView counts) {
+    tvm::ffi::TensorView counts,
+    int64_t scoring_mode,
+    const tvm::ffi::Optional<tvm::ffi::TensorView> correction_bias,
+    const tvm::ffi::Optional<tvm::ffi::TensorView> num_token_non_padded,
+    const tvm::ffi::Optional<tvm::ffi::TensorView> expert_row,
+    const tvm::ffi::Optional<tvm::ffi::TensorView> row_stamp,
+    const tvm::ffi::Optional<tvm::ffi::TensorView> clock,
+    const tvm::ffi::Optional<tvm::ffi::TensorView> rows_out) {
   using namespace sglang::host;
   using sglang::kDLGPU;
 
-  SymbolicSize E = {"num_experts"}, K = {"num_slots"}, One = {"one"}, Four = {"four"};
+  SymbolicSize M = {"num_tokens"}, E = {"num_experts"}, K = {"num_slots"}, R = {"num_rows"};
+  SymbolicSize One = {"one"}, Four = {"four"};
+  SymbolicDType logits_dtype;
   SymbolicDevice device_;
   device_.set_options<kDLGPU>();
-  TensorMatcher({E}).with_dtype<sglang::bf16_t>().with_device<kDLGPU>(device_).verify(logits);
+  TensorMatcher({M, E}).with_dtype<sglang::bf16_t, float>(logits_dtype).with_device<kDLGPU>(device_).verify(logits);
   TensorMatcher({E}).with_dtype<int32_t>().with_device<kDLGPU>(device_).verify(expert_slot);
   TensorMatcher({K})
       .with_dtype<int32_t>()
@@ -746,31 +907,79 @@ void paged_experts_precopy_plan(
       .verify(last);
   TensorMatcher({One}).with_dtype<int32_t>().with_device<kDLGPU>(device_).verify(step).verify(count).verify(last_stamp);
   TensorMatcher({Four}).with_dtype<int32_t>().with_device<kDLGPU>(device_).verify(counts);
-  RuntimeCheck(Four.unwrap() == 4, "paged experts pre-copy: counts holds 4 counters");
-  const int64_t e = E.unwrap(), k = K.unwrap();
-  RuntimeCheck(e >= 1 && e <= 1024, "paged experts pre-copy: at most 1024 experts, got ", e);
-  RuntimeCheck(top_k >= 1 && top_k <= 32 && top_k < e, "paged experts pre-copy: top_k out of range: ", top_k);
-  RuntimeCheck(max_copies >= 0 && max_copies <= k, "paged experts pre-copy: max_copies out of range: ", max_copies);
-  RuntimeCheck(k <= 1024, "paged experts pre-copy: at most 1024 slots, got ", k);
+  CHECK_HOST(Four.unwrap() == 4) << "paged experts pre-copy: counts holds 4 counters";
+  const int64_t m = M.unwrap(), e = E.unwrap(), k = K.unwrap();
+  CHECK_HOST(m >= 1 && m <= 32) << "paged experts pre-copy: token count out of range: " << m;
+  CHECK_HOST(e >= 1 && e <= 1024) << "paged experts pre-copy: at most 1024 experts, got " << e;
+  CHECK_HOST(top_k >= 1 && top_k <= 32 && top_k < e) << "paged experts pre-copy: top_k out of range: " << top_k;
+  CHECK_HOST(max_copies >= 0 && max_copies <= k) << "paged experts pre-copy: max_copies out of range: " << max_copies;
+  CHECK_HOST(k <= 1024) << "paged experts pre-copy: at most 1024 slots, got " << k;
+  CHECK_HOST(scoring_mode == kPrecopySoftmax || scoring_mode == kPrecopySigmoid)
+      << "paged experts pre-copy: unknown scoring_mode: " << scoring_mode;
+
+  const float* bias_ptr = nullptr;
+  if (correction_bias.has_value()) {
+    TensorMatcher({E}).with_dtype<float>().with_device<kDLGPU>(device_).verify(correction_bias.value());
+    bias_ptr = static_cast<const float*>(correction_bias.value().data_ptr());
+  }
+  const int32_t* non_padded_ptr = nullptr;
+  if (num_token_non_padded.has_value()) {
+    TensorMatcher({One}).with_dtype<int32_t>().with_device<kDLGPU>(device_).verify(num_token_non_padded.value());
+    non_padded_ptr = static_cast<const int32_t*>(num_token_non_padded.value().data_ptr());
+  }
+
+  const int32_t* expert_row_ptr = nullptr;
+  int32_t* row_stamp_ptr = nullptr;
+  int32_t* clock_ptr = nullptr;
+  int32_t* rows_out_ptr = nullptr;
+  if (expert_row.has_value() || row_stamp.has_value() || clock.has_value() || rows_out.has_value()) {
+    CHECK_HOST(expert_row.has_value() && row_stamp.has_value() && clock.has_value() && rows_out.has_value())
+        << "paged experts pre-copy: tiered mode requires expert_row, row_stamp, clock and rows_out";
+    TensorMatcher({E}).with_dtype<int32_t>().with_device<kDLGPU>(device_).verify(expert_row.value());
+    TensorMatcher({R}).with_dtype<int32_t>().with_device<kDLGPU>(device_).verify(row_stamp.value());
+    TensorMatcher({One}).with_dtype<int32_t>().with_device<kDLGPU>(device_).verify(clock.value());
+    TensorMatcher({K}).with_dtype<int32_t>().with_device<kDLGPU>(device_).verify(rows_out.value());
+    expert_row_ptr = static_cast<const int32_t*>(expert_row.value().data_ptr());
+    row_stamp_ptr = static_cast<int32_t*>(row_stamp.value().data_ptr());
+    clock_ptr = static_cast<int32_t*>(clock.value().data_ptr());
+    rows_out_ptr = static_cast<int32_t*>(rows_out.value().data_ptr());
+  }
+
   const int threads = static_cast<int>((e + 31) / 32 * 32);
-  LaunchKernel(1, threads, device_.unwrap())(
-      paged_experts_precopy_plan_kernel,
-      static_cast<const __nv_bfloat16*>(logits.data_ptr()),
-      static_cast<int>(top_k),
-      static_cast<float>(margin),
-      static_cast<int>(max_copies),
-      static_cast<int>(e),
-      static_cast<int>(k),
-      static_cast<const int32_t*>(step.data_ptr()),
-      static_cast<int32_t*>(slot_expert.data_ptr()),
-      static_cast<int32_t*>(expert_slot.data_ptr()),
-      static_cast<int32_t*>(slot_lastuse.data_ptr()),
-      static_cast<int32_t*>(src.data_ptr()),
-      static_cast<int32_t*>(dst.data_ptr()),
-      static_cast<int32_t*>(count.data_ptr()),
-      static_cast<int32_t*>(last.data_ptr()),
-      static_cast<int32_t*>(last_stamp.data_ptr()),
-      static_cast<int32_t*>(counts.data_ptr()));
+  auto launch = [&](auto dtype_tag) {
+    using LogitT = decltype(dtype_tag);
+    LaunchKernel(1, threads, device_.unwrap())(
+        paged_experts_precopy_plan_kernel<LogitT>,
+        static_cast<const LogitT*>(logits.data_ptr()),
+        static_cast<int>(m),
+        static_cast<int>(top_k),
+        static_cast<float>(margin),
+        static_cast<int>(max_copies),
+        static_cast<int>(e),
+        static_cast<int>(k),
+        static_cast<int>(scoring_mode),
+        bias_ptr,
+        non_padded_ptr,
+        static_cast<const int32_t*>(step.data_ptr()),
+        static_cast<int32_t*>(slot_expert.data_ptr()),
+        static_cast<int32_t*>(expert_slot.data_ptr()),
+        static_cast<int32_t*>(slot_lastuse.data_ptr()),
+        static_cast<int32_t*>(src.data_ptr()),
+        static_cast<int32_t*>(dst.data_ptr()),
+        static_cast<int32_t*>(count.data_ptr()),
+        static_cast<int32_t*>(last.data_ptr()),
+        static_cast<int32_t*>(last_stamp.data_ptr()),
+        static_cast<int32_t*>(counts.data_ptr()),
+        expert_row_ptr,
+        row_stamp_ptr,
+        clock_ptr,
+        rows_out_ptr);
+  };
+  if (logits_dtype.is_type<float>()) {
+    launch(float{});
+  } else {
+    launch(__nv_bfloat16{});
+  }
 }
 
 int64_t paged_experts_host_device_pointer(tvm::ffi::TensorView pinned) {
