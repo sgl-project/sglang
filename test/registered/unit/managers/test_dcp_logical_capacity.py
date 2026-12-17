@@ -122,13 +122,17 @@ class TestDcpLogicalCapacity(CustomTestCase):
         runner.max_total_num_tokens = 64
         allocator = PageInterleavePoolAllocator.__new__(PageInterleavePoolAllocator)
         allocator.shard_size = 3
+        allocator.page_size = 4
         runner.token_to_kv_pool_allocator = allocator
 
         info = TpModelWorker.get_worker_info(worker)
 
         self.assertEqual(info[0], 64)
-        self.assertEqual(info[4], 64 * 3)
-        self.assertEqual(info[5], 64 * 3 - 6)
+        # The KV pool bounds the request: less the page per shard, the strict-fit
+        # slot and the prompt padding the scheduler's memory clip withholds.
+        reserve = 4 * (3 + 1)
+        self.assertEqual(info[4], 64 * 3 - reserve)
+        self.assertEqual(info[5], 64 * 3 - reserve - 6)
 
     def test_decision_worker_reserves_one_output_token(self):
         """Decision keeps full context when KV fits and stays schedulable on a fixed pool."""
