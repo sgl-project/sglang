@@ -6,11 +6,10 @@ use std::collections::HashMap;
 
 use dynamo_protocols::types::{ChatCompletionRequestMessage, CreateChatCompletionRequest};
 use dynamo_renderer::RenderedPrompt;
-use serde_json::{Value, json};
+use serde_json::Value;
 
-use super::models::{continues_final_message, function_dump, split_continuation};
+use super::models::{continues_final_message, split_continuation, tool_model_dump};
 use super::{ChatFormatter, TemplateArgsRequest, TemplateError, requested_thinking};
-use crate::chat_protocol::pydantic_bool;
 use crate::reasoning::normalized_request_effort;
 
 /// What SGLang's chat layer reads off a raw chat body (not re-validated) for its template.
@@ -19,7 +18,7 @@ pub struct TemplateArgs {
     kwargs: HashMap<String, Value>,
     effort_error: Option<String>,
     continuing: Result<bool, String>,
-    tools: Option<Value>,
+    tools: Result<Option<Value>, String>,
 }
 
 impl TemplateArgs {
@@ -89,11 +88,23 @@ impl ChatFormatter {
                 | ChatFormatter::Qwen38 { .. }
                 | ChatFormatter::Step3p5 { .. }
         );
+        let tools = if jinja {
+            Some(
+                args.tools
+                    .as_ref()
+                    .map_err(|message| TemplateError::Renderer {
+                        message: message.clone(),
+                    })?
+                    .clone(),
+            )
+        } else {
+            None
+        };
         let request = TemplateArgsRequest {
             request,
             args: args.kwargs.clone(),
             messages,
-            tools: jinja.then(|| args.tools.clone()),
+            tools,
         };
         let prompt = self.render_prompt(&request)?;
         Ok((prompt, continuation.unwrap_or_default()))
@@ -102,37 +113,23 @@ impl ChatFormatter {
 
 /// The tools Python's Jinja path hands the template: the request's (only the
 /// named one under a named `tool_choice`, none under `"none"`), as `Tool.model_dump()`.
-fn jinja_tools(body: &Value) -> Option<Value> {
-    let tools = body["tools"].as_array()?;
-    let named = match &body["tool_choice"] {
-        Value::String(choice) if choice == "none" => return None,
-        choice => choice["function"]["name"].as_str(),
+fn jinja_tools(body: &Value) -> Result<Option<Value>, String> {
+    let Some(tools) = body["tools"].as_array() else {
+        return Ok(None);
     };
-    let tools: Vec<Value> = tools
+    let dumped = tools
         .iter()
-        .filter(|tool| named.is_none_or(|name| tool["function"]["name"] == name))
-        // A tool Python's validation rejects never reaches its template.
-        .filter_map(tool_model_dump)
-        .collect();
-    (!tools.is_empty()).then_some(Value::Array(tools))
-}
-
-/// `Tool.model_dump()`, after `_validate_request` normalizes the schema types.
-/// `Tool._serialize` drops an unset `defer_loading`, null included.
-fn tool_model_dump(tool: &Value) -> Option<Value> {
-    let defer = match &tool["defer_loading"] {
-        Value::Null => None,
-        defer => Some(pydantic_bool(defer).ok()?),
-    };
-    let kind = tool
-        .get("type")
-        .cloned()
-        .unwrap_or_else(|| "function".into());
-    let mut dump = json!({"type": kind, "function": function_dump(tool).ok()?});
-    if let Some(defer) = defer {
-        dump["defer_loading"] = defer.into();
+        .map(tool_model_dump)
+        .collect::<Result<Vec<_>, _>>()?;
+    if matches!(&body["tool_choice"], Value::String(choice) if choice == "none") {
+        return Ok(None);
     }
-    Some(dump)
+    let named = body["tool_choice"]["function"]["name"].as_str();
+    let tools: Vec<Value> = dumped
+        .into_iter()
+        .filter(|tool| named.is_none_or(|name| tool["function"]["name"] == name))
+        .collect();
+    Ok((!tools.is_empty()).then_some(Value::Array(tools)))
 }
 
 /// [`split_continuation`] over the request's messages when the last is an
@@ -256,6 +253,56 @@ mod tests {
         let body = json!({"messages": [{"role": "user", "content": "Hi"}], "tools": [tool]});
         let dumped = r#"[{"type": "function", "function": {"strict": true, "name": "f", "description": "d", "parameters": null, "defer_loading": true}, "defer_loading": true}]"#;
         assert_eq!(render(&formatter, body, &HashMap::new()).0, dumped);
+
+        // Shared `tool_model_dump` defaults omitted `type` to `"function"`, while
+        // rejecting explicit non-string `type` (including `null`), non-string
+        // `description`, or invalid `defer_loading`.
+        let request: CreateChatCompletionRequest = serde_json::from_value(json!({
+            "model": "m",
+            "messages": [{"role": "user", "content": "Hi"}],
+        }))
+        .unwrap();
+        let body = json!({
+            "messages": [{"role": "user", "content": "Hi"}],
+            "tools": [{"function": {"name": "f", "parameters": {}}}]
+        });
+        let (prompt, _) = formatter
+            .render_template(&request, &TemplateArgs::new(&body, &HashMap::new()))
+            .unwrap();
+        assert_eq!(
+            prompt.into_text(),
+            r#"[{"type": "function", "function": {"name": "f", "parameters": {}, "description": null}}]"#
+        );
+        for (bad_tool, expected) in [
+            (
+                json!({"type": null, "function": {"name": "f", "parameters": {}}}),
+                "invalid tool definition",
+            ),
+            (
+                json!({"type": 123, "function": {"name": "f", "parameters": {}}}),
+                "invalid tool definition",
+            ),
+            (
+                json!({"type": "function", "function": {"name": "f", "description": 42}}),
+                "invalid tool definition",
+            ),
+            (
+                json!({"type": "function", "defer_loading": "invalid", "function": {"name": "f"}}),
+                "expected a boolean",
+            ),
+        ] {
+            let body = json!({
+                "messages": [{"role": "user", "content": "Hi"}],
+                "tools": [bad_tool],
+            });
+            assert!(
+                matches!(
+                    formatter.render_template(&request, &TemplateArgs::new(&body, &HashMap::new())),
+                    Err(TemplateError::Renderer { ref message }) if message.contains(expected)
+                ),
+                "invalid tool must fail loudly with `{expected}`: {body}"
+            );
+        }
     }
 
     /// Kimi K3's template fallback, like SGLang's K3 encoder, splits a trailing
@@ -443,6 +490,27 @@ mod tests {
                 TemplateError::Renderer { ref message } if message.contains(expected) => {}
                 other => panic!("{body}: expected Renderer({expected:?}), got {other:?}"),
             }
+        }
+    }
+
+    #[test]
+    fn tool_choice_none_still_validates_malformed_tool_definition() {
+        let formatter = jinja("{{ tools | default([]) | length }}");
+        let none = HashMap::new();
+        let request: CreateChatCompletionRequest = serde_json::from_value(json!({
+            "model": "m",
+            "messages": [{"role": "user", "content": "Hi"}],
+        }))
+        .unwrap();
+        let body = json!({
+            "messages": [{"role": "user", "content": "Hi"}],
+            "tools": [{"type": null, "function": {"name": "f"}}],
+            "tool_choice": "none",
+        });
+        match formatter.render_template(&request, &TemplateArgs::new(&body, &none)) {
+            Err(TemplateError::Renderer { ref message })
+                if message.contains("invalid tool definition") => {}
+            other => panic!("expected invalid tool definition error, got {other:?}"),
         }
     }
 }

@@ -68,6 +68,39 @@ const SCHEMA_VALUES: &[&str] = &[
     "unevaluatedProperties",
 ];
 
+pub(super) fn needs_type_normalization(schema: &Value) -> bool {
+    match schema {
+        Value::Array(items) => items.iter().any(needs_type_normalization),
+        Value::Object(schema) => {
+            match schema.get("type") {
+                Some(Value::String(t)) if normalize_type(t).is_some() => return true,
+                Some(Value::Array(types)) => {
+                    if types.iter().enumerate().any(|(i, t)| {
+                        t.as_str().and_then(normalize_type).is_some() || types[..i].contains(t)
+                    }) {
+                        return true;
+                    }
+                }
+                _ => {}
+            }
+            SCHEMA_MAPS.iter().any(|key| {
+                schema
+                    .get(*key)
+                    .and_then(Value::as_object)
+                    .is_some_and(|nested| nested.values().any(needs_type_normalization))
+            }) || SCHEMA_LISTS.iter().any(|key| {
+                schema
+                    .get(*key)
+                    .and_then(Value::as_array)
+                    .is_some_and(|nested| nested.iter().any(needs_type_normalization))
+            }) || SCHEMA_VALUES
+                .iter()
+                .any(|key| schema.get(*key).is_some_and(needs_type_normalization))
+        }
+        _ => false,
+    }
+}
+
 pub(crate) fn normalize_json_schema_types(schema: &mut Value) {
     match schema {
         Value::Array(items) => items.iter_mut().for_each(normalize_json_schema_types),
@@ -150,7 +183,33 @@ fn matches_prefix(base: &str, prefix: &str) -> bool {
 mod tests {
     use serde_json::json;
 
-    use super::normalize_json_schema_types;
+    use super::{needs_type_normalization, normalize_json_schema_types};
+
+    #[test]
+    fn needs_type_normalization_detects_array_dupes_aliases_and_nested_schemas() {
+        for needs in [
+            json!({"type": ["string", "string"]}),
+            json!({"type": ["Int32", "null"]}),
+            json!({"anyOf": [{"type": "Int32"}]}),
+            json!({"type": "array", "items": {"type": "varchar(64)"}}),
+            json!({"$defs": {"x": {"type": "unsigned int"}}}),
+        ] {
+            assert!(
+                needs_type_normalization(&needs),
+                "expected normalization needed for {needs}"
+            );
+        }
+        for clean in [
+            json!({"type": ["string", "null"]}),
+            json!({"type": "object", "properties": {"a": {"type": "string"}}}),
+            json!({"anyOf": [{"type": "integer"}, {"type": "null"}]}),
+        ] {
+            assert!(
+                !needs_type_normalization(&clean),
+                "expected no normalization needed for {clean}"
+            );
+        }
+    }
 
     /// Expected values from `normalize_json_schema_types` in Python.
     #[test]

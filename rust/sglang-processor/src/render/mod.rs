@@ -60,6 +60,15 @@ pub enum OneOrMany<T> {
     Many(Vec<T>),
 }
 
+/// Options controlling shared chat request preparation and validation.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct ChatPrepareOptions {
+    /// Standalone hosts without a Python engine fallback can allow tool
+    /// schemas containing `pattern` or `patternProperties` after structural
+    /// Draft 2020-12 meta-schema validation passes across all tools.
+    pub allow_unverified_schema_regex: bool,
+}
+
 /// A chat prompt formatter: either the model's HuggingFace Jinja template or a
 /// legacy SGLang conversation template.
 #[derive(Clone)]
@@ -245,14 +254,27 @@ impl ChatFormatter {
     /// Render an SGLang chat request body under the server's default
     /// `chat_template_kwargs`, returning the prompt and the
     /// `continue_final_message` prefix SGLang tokenizes separately.
-    /// The body must be one SGLang's `ChatCompletionRequest` accepts; it is not
-    /// re-validated. Only Beam, DeepSeek-V4, V4.1, GLM-5.3, Kimi K3, MiniMax-M3,
-    /// Qwen3.8 and StepFun render this way; others use [`Self::render_prompt`].
+    /// Validates effective tool declarations, Draft 2020-12 tool `parameters`
+    /// schemas (declining unverified schema regexes), and `tool_choice` before
+    /// dispatching; callers that need full chat-field validation first can use
+    /// [`Self::validate_chat_input`]. Only Beam, DeepSeek-V4, V4.1, GLM-5.3,
+    /// Kimi K3, MiniMax-M3, Qwen3.8 and StepFun render this way; others use
+    /// [`Self::render_prompt`].
     pub fn render_request(
         &self,
         request: Value,
         default_kwargs: &HashMap<String, Value>,
     ) -> Result<(RenderedPrompt, String), TemplateError> {
+        if let Some(messages) = request["messages"].as_array()
+            && !matches!(
+                self,
+                ChatFormatter::HuggingFace { .. }
+                    | ChatFormatter::KimiK25 { .. }
+                    | ChatFormatter::Legacy(_)
+            )
+        {
+            self::models::validate_tools_only(&request, messages, false).map_err(template_error)?;
+        }
         let text = |(prompt, prefix)| (RenderedPrompt::text(prompt), prefix);
         match self {
             ChatFormatter::Beam {
@@ -332,8 +354,10 @@ impl ChatFormatter {
     }
 
     /// Render an SGLang chat request body with its supported media parts as
-    /// placeholders, returning the prompt, continuation prefix, media items in
-    /// placeholder order, and placeholder tokens.
+    /// placeholders: validates effective tool declarations, Draft 2020-12
+    /// parameter schemas, and `tool_choice`, then returns the prompt,
+    /// continuation prefix, media items in placeholder order, and placeholder
+    /// tokens.
     pub fn render_request_with_media(
         &self,
         request: Value,
@@ -350,6 +374,9 @@ impl ChatFormatter {
                 "this formatter's media".into(),
             )));
         };
+        if let Some(messages) = request["messages"].as_array() {
+            self::models::validate_tools_only(&request, messages, false).map_err(template_error)?;
+        }
         let mut media = Vec::new();
         let (prompt, prefix) = render_minimax_m3(
             formatter,
@@ -407,8 +434,10 @@ impl ChatFormatter {
         )
     }
 
-    /// [`Self::encode_request`] on a multimodal server: the prompt, its ids, and
-    /// its image sources in recipe's placeholder order. `None` unless DeepSeek.
+    /// [`Self::encode_request`] on a multimodal server: validates effective
+    /// tool declarations, Draft 2020-12 parameter schemas, and `tool_choice`,
+    /// then returns the prompt, its ids, and its image sources in recipe's
+    /// placeholder order. `None` unless DeepSeek.
     pub fn encode_multimodal_request(
         &self,
         request: Value,
@@ -419,6 +448,11 @@ impl ChatFormatter {
             ChatFormatter::DeepSeekV41(tokenizer) => (true, tokenizer.as_ref()?),
             _ => return None,
         };
+        if let Some(messages) = request["messages"].as_array()
+            && let Err(error) = self::models::validate_tools_only(&request, messages, false)
+        {
+            return Some(Err(template_error(error)));
+        }
         let encoded =
             render_deepseek_v4(v41, request, default_kwargs).and_then(|(prompt, images)| {
                 Ok(EncodedPrompt {
@@ -532,6 +566,50 @@ impl ChatFormatter {
         crate::reasoning::normalized_request_effort(request)
             .map(|_| ())
             .map_err(|message| TemplateError::Renderer { message })
+    }
+
+    /// Validate the SGLang message fields needed before explicit rendering or
+    /// accepting already-tokenized input, including SGLang-specific roles.
+    /// Return the effective tool declarations for generation with supplied IDs.
+    pub fn validate_chat_input(
+        request: &Value,
+        options: ChatPrepareOptions,
+    ) -> Result<Vec<Value>, TemplateError> {
+        let messages = Self::validate_chat_fields(request)?;
+        self::models::validated_tools(request, messages, options.allow_unverified_schema_regex)
+            .map_err(template_error)
+    }
+
+    fn validate_chat_fields(request: &Value) -> Result<&[Value], TemplateError> {
+        let messages = request["messages"]
+            .as_array()
+            .filter(|messages| !messages.is_empty())
+            .ok_or_else(|| TemplateError::Renderer {
+                message: "messages must be a nonempty array".into(),
+            })?;
+        for (index, message) in messages.iter().enumerate() {
+            if !crate::chat_protocol::valid_message(message, self::media::valid_content_part) {
+                return Err(TemplateError::Renderer {
+                    message: format!("invalid chat message at index {index}"),
+                });
+            }
+        }
+        if !request["chat_template_kwargs"].is_null()
+            && !request["chat_template_kwargs"].is_object()
+        {
+            return Err(TemplateError::Renderer {
+                message: "chat_template_kwargs must be an object".into(),
+            });
+        }
+        if let Some(message) = self::models::request_chat_template_error(request, None) {
+            return Err(TemplateError::Renderer {
+                message: message.into(),
+            });
+        }
+        Self::validate_metadata_flags(request)?;
+        Self::validate_chat_effort(request)?;
+        continues_final_message(request).map_err(|message| TemplateError::Renderer { message })?;
+        Ok(messages)
     }
 
     /// `serving_chat.py::_validate_request`: metadata-only sampling outputs
@@ -759,7 +837,7 @@ mod tests {
 
     use serde_json::json;
 
-    use super::{ChatFormatter, TemplateError};
+    use super::{ChatFormatter, ChatPrepareOptions, TemplateError};
 
     fn from_template(template: &str) -> ChatFormatter {
         ChatFormatter::from_tokenizer_config(&json!({"chat_template": template})).unwrap()
@@ -974,5 +1052,279 @@ mod tests {
             Err(TemplateError::Renderer { ref message })
                 if message.contains("invalid reasoning effort")
         ));
+    }
+
+    #[test]
+    fn multimodal_entry_points_validate_tool_schemas_and_tool_choice() {
+        let minimax = ChatFormatter::from_tokenizer_config_with_type(
+            &json!({
+                "chat_template": "{% for m in messages %}{% if m.content is string %}{{ m.content }}{% else %}{% for p in m.content %}{% if p.type == 'image' %}]<]image[>[{% else %}{{ p.text }}{% endif %}{% endfor %}{% endif %}{% endfor %}"
+            }),
+            Some("minimax_m3_vl"),
+        )
+        .unwrap();
+        let minimal_tokenizer = json!({
+            "added_tokens": [],
+            "pre_tokenizer": {"type": "Whitespace"},
+            "model": {"type": "WordLevel", "unk_token": "[UNK]", "vocab": {"[UNK]": 0, "hi": 1}},
+        })
+        .to_string();
+        let dsv4 = ChatFormatter::deepseek_v4(false, Some(&minimal_tokenizer)).unwrap();
+        let dsv41 = ChatFormatter::deepseek_v4(true, Some(&minimal_tokenizer)).unwrap();
+        let defaults = HashMap::new();
+
+        let bad_schema = json!({
+            "messages": [{"role": "user", "content": [
+                {"type": "image_url", "image_url": {"url": "https://example.com/a.png"}},
+                {"type": "text", "text": "describe"},
+            ]}],
+            "tools": [{
+                "type": "function",
+                "function": {
+                    "name": "search",
+                    "parameters": {"type": "object", "properties": ["bad"]},
+                },
+            }],
+        });
+        let required_without_tools = json!({
+            "messages": [{"role": "user", "content": [
+                {"type": "image_url", "image_url": {"url": "https://example.com/a.png"}},
+                {"type": "text", "text": "describe"},
+            ]}],
+            "tool_choice": "required",
+        });
+        let regex_schema = json!({
+            "messages": [{"role": "user", "content": [
+                {"type": "image_url", "image_url": {"url": "https://example.com/a.png"}},
+                {"type": "text", "text": "describe"},
+            ]}],
+            "tools": [{
+                "type": "function",
+                "function": {
+                    "name": "match_id",
+                    "parameters": {
+                        "type": "object",
+                        "properties": {"id": {"type": "string", "pattern": "^[a-z]+$"}},
+                    },
+                },
+            }],
+        });
+
+        enum ExpectedErr {
+            RendererExact(&'static str),
+            RendererContains(&'static str),
+            FallbackExact(&'static str),
+        }
+        let check =
+            |label: &str, case: &str, err: TemplateError, want: &ExpectedErr| match (want, err) {
+                (ExpectedErr::RendererExact(msg), TemplateError::Renderer { message }) => {
+                    assert_eq!(message, *msg, "{label} {case}");
+                }
+                (ExpectedErr::RendererContains(sub), TemplateError::Renderer { message }) => {
+                    assert!(message.contains(sub), "{label} {case}: {message}");
+                }
+                (
+                    ExpectedErr::FallbackExact(msg),
+                    TemplateError::NeedsRenderFallback { message },
+                ) => {
+                    assert_eq!(message, *msg, "{label} {case}");
+                }
+                (_, other) => panic!("{label} {case}: unexpected error {other:?}"),
+            };
+
+        for (case, payload, want) in [
+            (
+                "bad_schema",
+                bad_schema,
+                ExpectedErr::RendererContains("Tool 0 function has invalid 'parameters' schema:"),
+            ),
+            (
+                "required_without_tools",
+                required_without_tools,
+                ExpectedErr::RendererExact(
+                    "Tools cannot be empty if tool choice is set to required.",
+                ),
+            ),
+            (
+                "regex_schema",
+                regex_schema,
+                ExpectedErr::FallbackExact("Tool 0 tool schema regex requires Python validation"),
+            ),
+        ] {
+            let err = minimax
+                .render_request_with_media(payload.clone(), &defaults)
+                .unwrap_err();
+            check("minimax", case, err, &want);
+            for (name, formatter) in [("deepseek_v4", &dsv4), ("deepseek_v41", &dsv41)] {
+                let err = formatter
+                    .encode_multimodal_request(payload.clone(), &defaults)
+                    .unwrap_or_else(|| panic!("{name} {case}: expected Some(Err)"))
+                    .unwrap_err();
+                check(name, case, err, &want);
+            }
+        }
+    }
+
+    #[test]
+    fn validate_chat_input_and_prepare_options_match_protocol() {
+        let valid = json!({
+            "messages": [
+                {
+                    "role": "root",
+                    "content": "be concise",
+                    "tools": [{
+                        "function": {
+                            "name": "msg_tool",
+                            "parameters": {"$id": "#msg", "type": "OBJECT"},
+                        }
+                    }],
+                },
+                {"role": "developer", "content": "follow rules"},
+                {
+                    "role": "user",
+                    "content": [
+                        {"type": "text", "text": "describe"},
+                        {"type": "image_url", "image_url": {"url": "https://example.com/a.png", "detail": "default"}},
+                    ],
+                },
+                {
+                    "role": "assistant",
+                    "content": [
+                        {"type": "thinking", "thinking": "plan"},
+                        {"type": "text", "text": "done"},
+                    ],
+                    "phase": "commentary",
+                    "prefix": "false",
+                },
+                {"role": "latest_reminder", "content": "stay brief"},
+            ],
+            "tools": [{
+                "type": "function",
+                "defer_loading": "true",
+                "function": {
+                    "name": "req_tool",
+                    "parameters": {"type": "OBJECT", "properties": {"id": {"type": "Int32"}}},
+                },
+            }],
+            "tool_choice": {"type": "function", "function": {"name": "msg_tool"}},
+            "return_meta_info": true,
+            "return_sampling_mask": true,
+            "reasoning_effort": "off",
+            "continue_final_message": "false",
+        });
+        let tools =
+            ChatFormatter::validate_chat_input(&valid, ChatPrepareOptions::default()).unwrap();
+        assert_eq!(tools.len(), 2);
+        assert_eq!(tools[0]["function"]["name"], "req_tool");
+        assert_eq!(tools[0]["defer_loading"], true);
+        assert_eq!(tools[0]["function"]["defer_loading"], true);
+        assert_eq!(tools[0]["function"]["parameters"]["type"], "object");
+        assert_eq!(
+            tools[0]["function"]["parameters"]["properties"]["id"]["type"],
+            "integer"
+        );
+        assert_eq!(tools[1]["type"], "function");
+        assert_eq!(tools[1]["function"]["name"], "msg_tool");
+        assert_eq!(tools[1]["function"]["parameters"]["$id"], "#msg");
+        assert_eq!(tools[1]["function"]["parameters"]["type"], "object");
+
+        // `ChatPrepareOptions::allow_unverified_schema_regex` controls regex decline vs acceptance.
+        let with_regex = json!({
+            "messages": [{"role": "user", "content": "hi"}],
+            "tools": [{
+                "type": "function",
+                "function": {
+                    "name": "match_id",
+                    "parameters": {
+                        "type": "object",
+                        "properties": {"id": {"type": "string", "pattern": "^[a-z]+$"}},
+                    },
+                },
+            }],
+        });
+        match ChatFormatter::validate_chat_input(&with_regex, ChatPrepareOptions::default()) {
+            Err(TemplateError::NeedsRenderFallback { message }) => {
+                assert_eq!(
+                    message,
+                    "Tool 0 tool schema regex requires Python validation"
+                );
+            }
+            other => panic!("expected regex fallback decline, got {other:?}"),
+        }
+        let allowed = ChatFormatter::validate_chat_input(
+            &with_regex,
+            ChatPrepareOptions {
+                allow_unverified_schema_regex: true,
+            },
+        )
+        .unwrap();
+        assert_eq!(allowed.len(), 1);
+        assert_eq!(allowed[0]["function"]["name"], "match_id");
+
+        // Concrete validation errors for every checked field.
+        for (req, expected) in [
+            (json!({}), "messages must be a nonempty array"),
+            (json!({"messages": []}), "messages must be a nonempty array"),
+            (
+                json!({"messages": [{"role": "user", "content": "ok"}, {"role": "user", "content": [{"type": "thinking", "thinking": "nope"}]}]}),
+                "invalid chat message at index 1",
+            ),
+            (
+                json!({"messages": [{"role": "user", "content": [{"type": "input_audio", "input_audio": {"data": "AA==", "format": "ogg"}}]}]}),
+                "invalid chat message at index 0",
+            ),
+            (
+                json!({"messages": [{"role": "user", "content": "hi"}], "chat_template_kwargs": "bad"}),
+                "chat_template_kwargs must be an object",
+            ),
+            (
+                json!({"messages": [{"role": "user", "content": "hi"}], "chat_template_kwargs": {"chat_template": "x"}}),
+                "Request-supplied chat_template is not allowed.",
+            ),
+            (
+                json!({"messages": [{"role": "user", "content": "hi"}], "return_sampling_mask": true}),
+                "return_sampling_mask requires return_meta_info=true.",
+            ),
+            (
+                json!({"messages": [{"role": "user", "content": "hi"}], "reasoning_effort": "bogus"}),
+                "invalid reasoning effort",
+            ),
+            (
+                json!({"messages": [{"role": "user", "content": "hi"}], "continue_final_message": "maybe"}),
+                "expected a boolean",
+            ),
+            (
+                json!({"messages": [{"role": "user", "content": "hi"}], "tool_choice": "required"}),
+                "Tools cannot be empty if tool choice is set to required.",
+            ),
+        ] {
+            match ChatFormatter::validate_chat_input(&req, ChatPrepareOptions::default()) {
+                Err(TemplateError::Renderer { message }) => {
+                    assert!(
+                        message.contains(expected),
+                        "{req}: expected `{expected}`, got `{message}`"
+                    );
+                }
+                other => panic!("{req}: expected Renderer error, got {other:?}"),
+            }
+        }
+
+        // `request_chat_template_error` allows a request carrying the exact
+        // server-default `chat_template` value, matching `serving_base.py`.
+        let req = json!({"chat_template_kwargs": {"chat_template": "T"}});
+        let matching = HashMap::from([("chat_template".into(), json!("T"))]);
+        let different = HashMap::from([("chat_template".into(), json!("OTHER"))]);
+        assert_eq!(
+            super::models::request_chat_template_error(&req, Some(&matching)),
+            None
+        );
+        assert_eq!(
+            super::models::request_chat_template_error(&req, Some(&different)),
+            Some("Request-supplied chat_template is not allowed.")
+        );
+        assert_eq!(
+            super::models::request_chat_template_error(&req, None),
+            Some("Request-supplied chat_template is not allowed.")
+        );
     }
 }
