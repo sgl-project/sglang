@@ -51,6 +51,7 @@ from sglang.srt.configs.unlimited_ocr_v2 import (
     UocrDocumentConfig,
 )
 from sglang.srt.environ import envs
+from sglang.srt.hardware_backend.mlx.runtime import use_mlx
 from sglang.srt.hf_transformers import (
     get_config,
     get_context_length,
@@ -1050,6 +1051,17 @@ class ModelConfig:
         # pool selection read it.
         if is_unlimited_ocr_v2(self.hf_config):
             self.hf_config.architectures[0] = UNLIMITED_OCR_V2_ARCH
+
+        # Older mlx-lm exports only have "quantization". Normalize our private
+        # HF config so detection and weight loading see the same metadata.
+        if get_platform().is_mps and not use_mlx():
+            mlx_quant = getattr(self.hf_config, "quantization", None)
+            if (
+                isinstance(mlx_quant, dict)
+                and {"bits", "group_size"} <= mlx_quant.keys()
+                and getattr(self.hf_config, "quantization_config", None) is None
+            ):
+                self.hf_config.quantization_config = mlx_quant
 
         # Mixed FP8/MXFP4 ckpts mark mxfp4 routed experts via this key.
         quantization_config = (

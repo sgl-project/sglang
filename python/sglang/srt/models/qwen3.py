@@ -28,6 +28,7 @@ from sglang.srt.layers.quantization.fp8_activation import (
     aiter_takes_fp8_group_input,
     fp8_group_quant_fusion_allowed,
 )
+from sglang.srt.layers.quantization.mlx_affine import MlxAffineInt4Config
 from sglang.srt.layers.quantization.silu_fp4_quant_fusion import (
     maybe_enable_silu_fp4_quant_fusion,
 )
@@ -884,6 +885,10 @@ class Qwen3ForCausalLM(nn.Module):
         stacked_params_mapping = STANDARD_STACKED_MAPPING.mappings
 
         params_dict = dict(self.named_parameters())
+        if isinstance(self.quant_config, MlxAffineInt4Config):
+            weights = self.quant_config.validate_qwen3_weights(
+                self, params_dict, weights, stacked_params_mapping
+            )
         for name, loaded_weight in weights:
             if not name.startswith("model.") and (
                 name.startswith("layers.")

@@ -1043,12 +1043,60 @@ def validate_mps_model_config(
     attention_backend: Optional[str] = None,
     prefill_attention_backend: Optional[str] = None,
     decode_attention_backend: Optional[str] = None,
+    load_format: str = "auto",
+    kv_cache_dtype: str = "auto",
+    enable_fp32_lm_head: bool = False,
 ) -> None:
     """Validate checkpoint-derived MPS constraints."""
     quantization = getattr(model_config, "quantization", None)
-    if quantization not in (None, "unquant"):
+    if quantization == "mlx_q4":
+        import torch
+
+        from sglang.srt.layers.quantization.mlx_affine import MlxAffineInt4Config
+
+        config = model_config.hf_config
+        if (
+            _model_architectures(model_config) != ("Qwen3ForCausalLM",)
+            or not model_config.is_generation
+            or model_config.model_impl not in ("auto", "sglang")
+            or not getattr(config, "tie_word_embeddings", False)
+        ):
+            raise ValueError(
+                "Torch MPS mlx_q4 requires dense Qwen3ForCausalLM with tied embeddings"
+            )
+        if (
+            model_config.dtype != torch.bfloat16
+            or kv_cache_dtype not in ("auto", "bf16", "bfloat16")
+            or enable_fp32_lm_head
+            or getattr(config, "enable_lm_head_fp32", False)
+        ):
+            raise ValueError(
+                "Torch MPS mlx_q4 requires BF16 activations, LM head and KV cache"
+            )
+        if lora_enabled or model_config.speculative_algorithm:
+            raise ValueError(
+                "Torch MPS mlx_q4 does not support LoRA or speculative decoding"
+            )
+        if load_format not in ("auto", "safetensors"):
+            raise ValueError(
+                "Torch MPS mlx_q4 requires --load-format auto or safetensors"
+            )
+        MlxAffineInt4Config.from_config(model_config.hf_quant_config)
+        # Both declarations, when present, must describe the same affine format.
+        legacy = getattr(config, "quantization", None)
+        if legacy is not None:
+            MlxAffineInt4Config.from_config(legacy)
+        try:
+            import mlx.core as mx
+        except ImportError as exc:
+            raise RuntimeError(
+                "Torch MPS mlx_q4 requires MLX from the srt_mps extra"
+            ) from exc
+        if not mx.metal.is_available():
+            raise RuntimeError("Torch MPS mlx_q4 requires MLX Metal support")
+    elif quantization not in (None, "unquant"):
         raise ValueError(
-            "Torch MPS currently supports only unquantized model weights; "
+            "Torch MPS supports unquantized weights and packed mlx_q4; "
             "the resolved model configuration detected "
             f"quantization={quantization!r}"
         )
