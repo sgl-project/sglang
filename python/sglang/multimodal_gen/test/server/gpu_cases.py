@@ -16,6 +16,7 @@ from sglang.multimodal_gen.test.server.testcase_configs import (
     MODELOPT_WAN22_NVFP4_B200_ENV_VARS,
     MODELOPT_WAN22_NVFP4_MODEL,
     T2V_PROMPT,
+    CONVROT_INT8_I2V_CI_sampling_params,
     COSMOS3_NANO_CI_sampling_params,
     DiffusionSamplingParams,
     DiffusionServerArgs,
@@ -813,24 +814,23 @@ else:
         ),
     ]
     # ConvRot INT8 smoke case (Wan2.2 I2V); the first-frame check covers conditioning.
-    # Skipped for now. To re-enable, uncomment it and re-import
-    # CONVROT_INT8_I2V_CI_sampling_params; its h100.json baseline is kept.
     ONE_GPU_CONVROT_INT8_CASES = [
-        # _make_modelopt_ci_case(
-        #     "wan22_convrot_int8_i2v",
-        #     model_path=DEFAULT_WAN_2_2_I2V_A14B_MODEL_NAME_FOR_TEST,
-        #     modality="video",
-        #     sampling_params=CONVROT_INT8_I2V_CI_sampling_params,
-        #     extras=[
-        #         "--quantization",
-        #         "convrot_int8",
-        #         "--quantization-ignored-layers",
-        #         "proj_out",
-        #     ],
-        #     # Consistency: no golden file at the pinned ci-data-diffusion revision yet.
-        #     run_consistency_check=False,
-        #     min_input_first_frame_psnr=18.0,
-        # ),
+        _make_modelopt_ci_case(
+            "wan22_convrot_int8_i2v",
+            model_path=DEFAULT_WAN_2_2_I2V_A14B_MODEL_NAME_FOR_TEST,
+            modality="video",
+            sampling_params=CONVROT_INT8_I2V_CI_sampling_params,
+            extras=[
+                "--quantization",
+                "convrot_int8",
+                "--quantization-ignored-layers",
+                "proj_out",
+            ],
+            # Consistency: no golden file at the pinned ci-data-diffusion revision yet.
+            run_consistency_check=False,
+            min_input_first_frame_psnr=18.0,
+            skip_reason="Skipped from CI runs to save compute resources",
+        ),
     ]
 
 # Explicit entries (no comprehension) so the CI case parser can list them.
