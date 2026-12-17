@@ -15,7 +15,11 @@ from unittest.mock import MagicMock
 import torch
 
 from sglang.srt.models.unlimited_ocr import UnlimitedOCRForCausalLM
+from sglang.srt.models.unlimited_ocr_v2 import UnlimitedOCRV2ForCausalLM
+from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase
+
+register_cpu_ci(est_time=5, suite="base-a-test-cpu")
 
 FEATURE_DIM = 4
 
@@ -74,6 +78,21 @@ class TestUnlimitedOCRMixedCrops(CustomTestCase):
 
         self.assertEqual(model._pixel_values_to_embedding.call_count, 1)
         self.assertEqual(features.shape, (2 * 13, FEATURE_DIM))
+
+    def test_v2_inherits_mixed_crop_handling(self):
+        model = _make_model()
+        model._process_image_input = lambda items: (
+            UnlimitedOCRV2ForCausalLM._process_image_input(model, items)
+        )
+
+        features = UnlimitedOCRV2ForCausalLM._process_image_input(
+            model, [_make_item(20), _make_item(12)]
+        )
+
+        self.assertEqual(model._pixel_values_to_embedding.call_count, 2)
+        self.assertEqual(features.shape, (21 + 13, FEATURE_DIM))
+        self.assertEqual(features[0, 0].item(), 20.0)
+        self.assertEqual(features[21, 0].item(), 12.0)
 
 
 if __name__ == "__main__":
