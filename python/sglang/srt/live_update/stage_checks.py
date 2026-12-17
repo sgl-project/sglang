@@ -265,3 +265,9 @@ def check_stage_markers(
             )
 
     return tuple(errors)
+
+
+if __name__ == "__main__":
+    errors = check_stage_markers()
+    if errors:
+        raise SystemExit("\n".join(errors))

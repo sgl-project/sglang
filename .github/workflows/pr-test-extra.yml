@@ -173,28 +173,15 @@ jobs:
       caller_inputs: ${{ toJson(inputs) }}
       rust_ext_artifact: ${{ needs.rust-ext-build.outputs.artifact_name }}
 
-  # =============================================== extra-a / extra-b ===============================================
-  extra-a-test-cpu:
-    needs: [check-changes, call-gate, rust-ext-build]
+  live_update_ci:
+    needs: [check-changes, call-gate]
     if: ${{ !failure() && !cancelled() && needs.check-changes.result == 'success' && (needs.call-gate.result == 'success' || needs.call-gate.result == 'skipped') && needs.call-gate.outputs.opted-in != 'false' }}
-    uses: ./.github/workflows/_pr-test-stage-cpu.yml
+    uses: ./.github/workflows/_pr-test-live-update.yml
     with:
-      self_name: extra-a-test-cpu
-      gate: main_package
       check_changes: ${{ toJson(needs.check-changes.outputs) }}
-      # Base and Extra share CPU cache keys on full runs. Only Base should save them.
-      caller_inputs: >-
-        {
-          "git_ref": ${{ toJson(inputs.git_ref || '') }},
-          "run_all_tests": ${{ inputs.run_all_tests || false }},
-          "test_parallel_dispatch": ${{ inputs.test_parallel_dispatch || false }},
-          "skip_pr_test_health_check": ${{ inputs.skip_pr_test_health_check || false }},
-          "skip_cache_save": true
-        }
-      partitions: ${{ needs.check-changes.outputs.partitions }}
-      run_timeout_minutes: '15'
-      rust_ext_artifact: ${{ needs.rust-ext-build.outputs.artifact_name }}
+      caller_inputs: ${{ toJson(inputs) }}
 
+  # =============================================== extra-a / extra-b ===============================================
   # `name:` keeps the job names wait-for-jobs and check-pr-test-health match on.
   extra-test:
     name: ${{ matrix.stage }}-test-${{ matrix.runner_config }}
@@ -258,7 +245,7 @@ jobs:
         sgl-router-build-aarch64,
         simulator-test-cpu,
         simulator-test-gpu,
-        extra-a-test-cpu,
+        live_update_ci,
         extra-test,
       ]
     if: always() && needs.call-gate.outputs.opted-in != 'false'
