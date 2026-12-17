@@ -1148,38 +1148,47 @@ class GDNAttnBackend(MambaAttnBackendBase):
     def _try_aiter_fused_gdn_decode(
         self,
         layer: RadixLinearAttention,
+        forward_batch: ForwardBatch,
         projected_qkvz: torch.Tensor,
         projected_ba: torch.Tensor,
         conv_states: torch.Tensor,
         ssm_states: torch.Tensor,
         cache_indices: torch.Tensor,
+        replayssm_write_pos: Optional[torch.Tensor],
     ) -> Optional[torch.Tensor]:
-        """Fully-fused AITER decode, or None to fall through to the usual chain.
+        """Qwen3-Next's fused decode handoff: the post-norm output, or None.
 
-        Returns the *post-norm* output and marks the model's output-norm stash
-        consumed, so the model skips its own gated RMSNorm. Falling short of the
-        contract falls back rather than raising -- this is a capability, not a
-        mode.
+        Qwen3-Next offers its unsplit projections, in its per-head-group
+        interleaved layout, with an output-norm stash on the layer. Either the
+        AITER kernel consumes both -- split, Conv1D, recurrence and gated
+        RMSNorm in one launch -- and the stash is marked consumed, or this
+        returns None before any state is written and the model runs its stock
+        chain, exactly as with the opt-in off. Falling short of the contract
+        falls back rather than raising -- this is a capability, not a mode.
         """
-        stash = getattr(layer, "_gdn_onorm_args", None)
-        if stash is None:
-            return None
-        norm_weight, norm_eps, conv_bias = stash
+        norm_weight, norm_eps, conv_bias = layer._gdn_onorm_args
 
-        ok, reason = gdn_fused_decode_aiter.covered(
-            projected_qkvz,
-            projected_ba,
-            conv_states,
-            ssm_states,
-            cache_indices,
-            layer.conv_weights,
-            conv_bias,
-            layer.A_log,
-            layer.dt_bias,
-            norm_weight,
-            layer.activation,
-            None,
-        )
+        if replayssm_write_pos is not None:
+            # ReplaySSM decode keeps a slot's latest updates in its ring and
+            # folds them into ssm_states only on a flush, while the AITER kernel
+            # reads and writes ssm_states directly. A slot cannot alternate
+            # between the two, so the ring takes precedence whenever it is on.
+            ok, reason = False, "the ReplaySSM decode ring is active"
+        else:
+            ok, reason = gdn_fused_decode_aiter.covered(
+                projected_qkvz,
+                projected_ba,
+                conv_states,
+                ssm_states,
+                cache_indices,
+                layer.conv_weights,
+                conv_bias,
+                layer.A_log,
+                layer.dt_bias,
+                norm_weight,
+                layer.activation,
+                None,
+            )
         if not ok:
             if not GDNAttnBackend._aiter_gdn_reject_logged:
                 rank0_log(f"AITER fused GDN decode not covered, falling back: {reason}")
@@ -1208,6 +1217,9 @@ class GDNAttnBackend(MambaAttnBackendBase):
                 "gated RMSNorm in one launch"
             )
             GDNAttnBackend._aiter_gdn_engaged_logged = True
+        self.track_mamba_state_decode(
+            forward_batch, conv_states, ssm_states, cache_indices, layer.layer_id
+        )
         return out
 
     def forward_decode(
@@ -1244,6 +1256,26 @@ class GDNAttnBackend(MambaAttnBackendBase):
         replayssm_k = layer_cache.replayssm_k
         replayssm_g = layer_cache.replayssm_g
 
+        if (
+            isinstance(mixed_qkv, tuple)
+            and getattr(layer, "_gdn_onorm_args", None) is not None
+        ):
+            # Qwen3-Next's fused decode handoff, consumed whole or handed back
+            # untouched. Its tuple is interleaved per head group, so it must not
+            # reach the tuple branch below, which unpacks Qwen3.5's contiguous
+            # layout.
+            projected_qkvz, projected_ba = mixed_qkv
+            return self._try_aiter_fused_gdn_decode(
+                layer,
+                forward_batch,
+                projected_qkvz,
+                projected_ba,
+                conv_states,
+                ssm_states,
+                cache_indices,
+                replayssm_write_pos,
+            )
+
         return_z = False
         conv_already_applied = False
         if isinstance(mixed_qkv, tuple):
@@ -1253,22 +1285,6 @@ class GDNAttnBackend(MambaAttnBackendBase):
                     "(projected_qkvz, projected_ba)"
                 )
             projected_qkvz, projected_ba = mixed_qkv
-            # AITER gfx950 fully-fused decode: split + Conv1D + recurrence +
-            # gated RMSNorm in one launch. Consumes the model's output-norm
-            # stash; leaving it unconsumed makes the model apply its own norm.
-            fused = self._try_aiter_fused_gdn_decode(
-                layer,
-                projected_qkvz,
-                projected_ba,
-                conv_states,
-                ssm_states,
-                cache_indices,
-            )
-            if fused is not None:
-                self._track_mamba_state_decode(
-                    forward_batch, conv_states, ssm_states, cache_indices
-                )
-                return fused, None
             eligible, eligibility_reason = (
                 can_use_fused_qkvzba_causal_conv1d_update_contiguous(
                     projected_qkvz,

@@ -121,6 +121,9 @@ def covered(
     _, supported = _ops()
     if supported is None:
         return False, "aiter fused GDN decode unavailable"
+    if projected_qkvz.shape[0] == 0:
+        # Nothing to launch; the stock chain already handles an empty batch.
+        return False, "empty decode batch"
     return supported(
         projected_qkvz,
         projected_ba,

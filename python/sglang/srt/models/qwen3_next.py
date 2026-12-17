@@ -604,26 +604,26 @@ class Qwen3GatedDeltaNet(nn.Module):
             hidden_states
         )
 
-        # Fused GDN decode handoff (attempt-and-verify): offer the output-norm
-        # weight so a covered AITER kernel can consume the packed projections
-        # directly and fold the gated RMSNorm into the recurrence, replacing the
-        # split + Conv1D + recurrence + norm chain with a single launch. If the
-        # backend leaves the stash unconsumed (env off, wrong arch, or shape not
-        # covered), it returns (core_attn_out, z) and everything below runs as
-        # before.
-        fused_gdn = (
+        # Fused GDN decode handoff (attempt-and-verify): offer the unsplit
+        # projections and the output-norm weight so a covered AITER kernel can
+        # replace the split + Conv1D + recurrence + norm chain with a single
+        # launch. The backend either consumes the handoff or returns None before
+        # writing any state; an unconsumed stash means the stock chain below
+        # runs exactly as it does with the opt-in off. Gated on the physical
+        # mode, like the fused KDA decode: a decode that DP relabels as a
+        # 1-token extend takes the stock chain.
+        if (
             _use_aiter
             and self._gdn_fused_decode_ready
             and forward_batch.forward_mode.is_decode()
-        )
-        if fused_gdn:
+        ):
             self.attn._gdn_onorm_args = (
                 self._gdn_fused_norm_weight,
                 self.layer_norm_epsilon,
                 self._gdn_fused_conv_bias,
             )
             self.attn._gdn_onorm_consumed = False
-            core_attn_out, z = self.attn(
+            fused_out = self.attn(
                 forward_batch,
                 mixed_qkv=(projected_states_qkvz, projected_states_ba),
                 a=projected_states_ba,
@@ -632,10 +632,11 @@ class Qwen3GatedDeltaNet(nn.Module):
             self.attn._gdn_onorm_args = None
             if self.attn._gdn_onorm_consumed:
                 # Already gated-RMSNormed by the kernel; go straight to out_proj.
-                core_attn_out = core_attn_out.reshape(*core_attn_out.shape[:-2], -1)
-                output, _ = self.out_proj(core_attn_out)
+                fused_out = fused_out.reshape(*fused_out.shape[:-2], -1)
+                output, _ = self.out_proj(fused_out)
                 return output
-        elif self.num_v_heads // self.num_k_heads in [1, 2, 4] and not _is_cpu:
+
+        if self.num_v_heads // self.num_k_heads in [1, 2, 4] and not _is_cpu:
             mixed_qkv, z, b, a = fused_qkvzba_split_reshape_cat(
                 projected_states_qkvz,
                 projected_states_ba,
@@ -663,13 +664,12 @@ class Qwen3GatedDeltaNet(nn.Module):
                 lambda x: x.reshape(x.shape[0], -1), (query, key, value)
             )
             mixed_qkv = torch.cat((query, key, value), dim=-1)
-        if not fused_gdn:
-            core_attn_out = self.attn(
-                forward_batch,
-                mixed_qkv=mixed_qkv,
-                a=a,
-                b=b,
-            )
+        core_attn_out = self.attn(
+            forward_batch,
+            mixed_qkv=mixed_qkv,
+            a=a,
+            b=b,
+        )
 
         z_shape_og = z.shape
         # reshape input data into 2D tensor
