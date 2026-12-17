@@ -169,6 +169,13 @@ class TestPrefillGraphTailCapacity(CustomTestCase):
         # Without prompt readers a tail stays one window, folded or not.
         self.assertTrue(self._both([2, 2], 256, prefix=[1024, 1024]))
 
+    def test_graph_vote_keeps_replay_with_its_request(self):
+        # Only the first request needs its whole extend for prompt logprobs.
+        # Replay on the second request still leaves just one SWA window there.
+        batch = dict(starts=[0, 250], prefix=[1024, 1024])
+        self.assertTrue(self._both([250, 250], 384, resets=[False, True], **batch))
+        self.assertFalse(self._both([250, 250], 384, resets=[True, False], **batch))
+
 
 class TestTailReadersCheck(CustomTestCase):
     def _check(self, batch, tail_lens, dspark=False):
