@@ -215,6 +215,59 @@ class TestErrorIdentifiers(unittest.TestCase):
         self.assertEqual(bisect.extract_error_identifiers("has no attribute 'x'"), [])
 
 
+class TestPickaxeCulprit(unittest.TestCase):
+    # XPU job 154328679878: only 67f95eeeb5 (#56577) adds register_kernel, but
+    # Claude named the newest commit in range, 0353a669 (#53199).
+    PICKAXE = {
+        "register_kernel": [
+            "67f95eeeb5 [Perf] [NVIDIA] mhc: Add SM103a TMA HC-mix and Sinkhorn "
+            "decode kernel (#56577)"
+        ]
+    }
+
+    def _parsed(self, **overrides):
+        parsed = {
+            "classification": "code_regression",
+            "confidence": "medium",
+            "suspected_commit": "0353a669",
+            "suspected_pr": 53199,
+            "evidence_summary": "NameError at import.",
+        }
+        parsed.update(overrides)
+        return parsed
+
+    def test_unique_pickaxe_commit_overrides_claude(self):
+        out = bisect.apply_pickaxe_culprit(self._parsed(), self.PICKAXE)
+        self.assertEqual(out["suspected_commit"], "67f95eeeb5")
+        self.assertEqual(out["suspected_pr"], 56577)
+        self.assertEqual(out["confidence"], "high")
+        self.assertIn("Claude suspected 0353a669", out["evidence_summary"])
+
+    def test_agreeing_verdict_is_kept(self):
+        out = bisect.apply_pickaxe_culprit(
+            self._parsed(suspected_commit="67f95ee", suspected_pr=56577), self.PICKAXE
+        )
+        self.assertEqual(out["suspected_commit"], "67f95ee")
+        self.assertEqual(out["evidence_summary"], "NameError at import.")
+        self.assertEqual(out["confidence"], "high")
+
+    def test_ambiguous_pickaxe_leaves_claude_verdict(self):
+        pickaxe = {"x_name": ["aaaa111 one (#1)", "bbbb222 two (#2)"]}
+        parsed = self._parsed()
+        self.assertEqual(bisect.apply_pickaxe_culprit(parsed, pickaxe), parsed)
+
+    def test_non_regression_verdict_is_kept(self):
+        parsed = self._parsed(classification="flaky_test", suspected_commit=None)
+        self.assertEqual(bisect.apply_pickaxe_culprit(parsed, self.PICKAXE), parsed)
+
+    def test_same_commit_under_two_identifiers_is_unique(self):
+        line = "cccc333 change (#3)"
+        self.assertEqual(
+            bisect.pickaxe_culprit({"name_a": [line], "name_b": [line]}),
+            ("cccc333", 3),
+        )
+
+
 class TestGitRange(unittest.TestCase):
     def test_git_runs_from_repo_root(self):
         result = bisect._git(["rev-parse", "--show-toplevel"])

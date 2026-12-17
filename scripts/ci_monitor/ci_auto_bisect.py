@@ -729,6 +729,39 @@ def get_pickaxe_commits(
     return hits
 
 
+def pickaxe_culprit(
+    pickaxe: Dict[str, List[str]],
+) -> Optional[Tuple[str, Optional[int]]]:
+    """(sha, pr) when exactly one commit in range adds or removes the error's identifiers."""
+    lines = {line.split()[0]: line for hits in pickaxe.values() for line in hits}
+    if len(lines) != 1:
+        return None
+    sha, line = next(iter(lines.items()))
+    pr = re.search(r"\(#(\d+)\)\s*$", line)
+    return sha, int(pr.group(1)) if pr else None
+
+
+def apply_pickaxe_culprit(parsed: dict, pickaxe: Dict[str, List[str]]) -> dict:
+    """Pin a code regression on the unique pickaxe commit; Claude may only prefer it."""
+    culprit = pickaxe_culprit(pickaxe)
+    if not culprit or parsed.get("classification") != "code_regression":
+        return parsed
+    sha, pr = culprit
+    claimed = str(parsed.get("suspected_commit") or "")
+    if claimed and (sha.startswith(claimed) or claimed.startswith(sha)):
+        return {**parsed, "confidence": "high"}
+    note = f"Only {sha} adds or removes {', '.join(pickaxe)} in range"
+    if claimed:
+        note += f" (Claude suspected {claimed})"
+    return {
+        **parsed,
+        "suspected_commit": sha,
+        "suspected_pr": pr,
+        "confidence": "high",
+        "evidence_summary": f"{note}. {parsed.get('evidence_summary', '')}".strip(),
+    }
+
+
 def classify_infra_failure(
     target: "FailureTarget", logs: str
 ) -> Optional[Tuple[str, str]]:
@@ -1606,7 +1639,9 @@ def run_bisection_analysis(
         total_tokens += tokens
         print(f"  Tokens used: {tokens}")
 
-        parsed = parse_claude_response(response_text)
+        parsed = apply_pickaxe_culprit(
+            parse_claude_response(response_text), context.pickaxe_commits
+        )
         classification = parsed.get("classification", "unknown")
         if classification not in VALID_CLASSIFICATIONS:
             classification = "unknown"
