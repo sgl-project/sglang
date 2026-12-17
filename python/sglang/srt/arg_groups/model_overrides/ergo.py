@@ -7,7 +7,7 @@ from sglang.srt.arg_groups.model_override_base import (
 )
 from sglang.srt.configs.quant_utils import get_quantization_config
 from sglang.srt.hf_transformers.tokenizer import get_tokenizer
-from sglang.srt.runtime_context import get_platform
+from sglang.srt.runtime_context import attn_dp_enabled_of, get_platform
 
 register_dspark_dp_a2a_backends("ErgoForCausalLM", ("none", "deepep_v2"))
 
@@ -75,6 +75,11 @@ def _ergo_overrides(server_args: Any, hf_config: Any) -> dict:
     quant = cfg.quantization or get_quantization_config(hf_config)
     platform = get_platform()
     on_rocm = platform.is_hip
+    default_runner = (
+        "marlin"
+        if (quant == "mxfp4" and platform.is_sm90 and not platform.is_sm100)
+        else "deep_gemm"
+    )
     if on_rocm:
         # AITER's gfx950 A16W4 ReLU² MoE is the only expert path here: the Triton
         # runner would dequantize all 1.1T expert parameters to BF16.
@@ -98,21 +103,29 @@ def _ergo_overrides(server_args: Any, hf_config: Any) -> dict:
         if cfg.moe_runner_backend == "auto":
             overrides["moe_runner_backend"] = "aiter"
     elif cfg.moe_runner_backend == "auto":
-        overrides["moe_runner_backend"] = "deep_gemm"
+        overrides["moe_runner_backend"] = default_runner
     elif cfg.moe_runner_backend == "flashinfer_mxfp4" and _has_routed_moe_layers(
         hf_config
     ):
         raise ValueError(
             "Ergo non-gated relu2 experts with per-expert RMSNorm are not "
             "supported with --moe-runner-backend flashinfer_mxfp4; use "
-            "--moe-runner-backend deep_gemm (default)."
+            f"--moe-runner-backend {default_runner} (default)."
         )
+    runner = overrides.get("moe_runner_backend", cfg.moe_runner_backend)
     if not on_rocm and quant == "mxfp4" and not platform.is_sm100:
-        raise ValueError("Ergo with --quantization mxfp4 requires a Blackwell GPU.")
+        if platform.is_sm90 and runner == "marlin":
+            pass
+        elif platform.is_sm90:
+            raise ValueError(
+                "Ergo with --quantization mxfp4 on SM90 requires --moe-runner-backend marlin."
+            )
+        else:
+            raise ValueError("Ergo with --quantization mxfp4 requires a Blackwell GPU.")
     a2a_backend = cfg.moe_a2a_backend or "none"
     a2a_explicit = server_args.moe_a2a_backend is not None
     if a2a_backend == "megamoe":
-        if not get_platform().is_sm100:
+        if not platform.is_sm100:
             raise ValueError(
                 "Ergo with --moe-a2a-backend megamoe requires a Blackwell GPU."
             )
@@ -131,7 +144,6 @@ def _ergo_overrides(server_args: Any, hf_config: Any) -> dict:
                 "Ergo with --moe-a2a-backend megamoe does not support attention DP "
                 f"(got --attn-dp-size {cfg.attn_dp_size})."
             )
-        runner = overrides.get("moe_runner_backend", cfg.moe_runner_backend)
         if runner != "deep_gemm":
             raise ValueError(
                 "Ergo with --moe-a2a-backend megamoe requires "
@@ -166,7 +178,16 @@ def _ergo_overrides(server_args: Any, hf_config: Any) -> dict:
             f"(--moe-a2a-backend none); got {a2a_backend!r}."
         )
     if cfg.ep_size > 1 and not on_rocm:
-        if a2a_backend == "none":
+        if runner == "marlin":
+            if a2a_backend != "none":
+                msg = (
+                    f"Ergo EP>1 with marlin requires --moe-a2a-backend none; "
+                    f"got {cfg.moe_a2a_backend!r}."
+                )
+                raise ValueError(msg)
+            if attn_dp_enabled_of(cfg):
+                raise ValueError("Ergo EP>1 with marlin does not support DP attention.")
+        elif a2a_backend == "none":
             if not a2a_explicit:
                 overrides["moe_a2a_backend"] = "deepep_v2"
         elif a2a_backend not in ("deepep_v2", "megamoe"):
