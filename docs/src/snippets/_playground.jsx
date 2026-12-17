@@ -4278,20 +4278,20 @@ export const Playground = ({ config }) => {
 
             <div style={{ ...s.sectionHeading, marginTop: 14 }}>Attestation (all required)</div>
             <div style={s.formField}>
-              <label style={{ fontSize: 12, lineHeight: 1.45, display: "flex", alignItems: "flex-start", gap: 6 }}>
-                <input type="checkbox" style={{ marginTop: 2, flexShrink: 0 }} checked={submitAttest.ranCommand}
+              <label className="sg-checkbox-row" style={{ fontSize: 12, lineHeight: 1.45 }}>
+                <input type="checkbox" checked={submitAttest.ranCommand}
                   onChange={(e) => setSubmitAttest({ ...submitAttest, ranCommand: e.target.checked })} />
-                I ran this exact command on the listed hardware.
+                <span>I ran this exact command on the listed hardware.</span>
               </label>
-              <label style={{ fontSize: 12, lineHeight: 1.45, display: "flex", alignItems: "flex-start", gap: 6 }}>
-                <input type="checkbox" style={{ marginTop: 2, flexShrink: 0 }} checked={submitAttest.reachedReady}
+              <label className="sg-checkbox-row" style={{ fontSize: 12, lineHeight: 1.45 }}>
+                <input type="checkbox" checked={submitAttest.reachedReady}
                   onChange={(e) => setSubmitAttest({ ...submitAttest, reachedReady: e.target.checked })} />
-                The server reached READY and answered a cURL request successfully.
+                <span>The server reached READY and answered a cURL request successfully.</span>
               </label>
-              <label style={{ fontSize: 12, lineHeight: 1.45, display: "flex", alignItems: "flex-start", gap: 6 }}>
-                <input type="checkbox" style={{ marginTop: 2, flexShrink: 0 }} checked={submitAttest.outputCorrect}
+              <label className="sg-checkbox-row" style={{ fontSize: 12, lineHeight: 1.45 }}>
+                <input type="checkbox" checked={submitAttest.outputCorrect}
                   onChange={(e) => setSubmitAttest({ ...submitAttest, outputCorrect: e.target.checked })} />
-                Output looked correct on at least one prompt.
+                <span>Output looked correct on at least one prompt.</span>
               </label>
             </div>
 

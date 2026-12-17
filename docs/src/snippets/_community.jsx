@@ -422,8 +422,8 @@ export const CommunityNotes = () => {
         <input style={{ ...field, maxWidth: "220px" }} aria-label="SGLang version" maxLength={40}
           placeholder={f.body.includes("```") ? "SGLang version (required)" : "SGLang version (optional)"}
           value={f.version} onChange={(e) => set({ version: e.target.value })} />
-        <label style={{ display: "flex", gap: "6px", alignItems: "flex-start", fontSize: "12px", lineHeight: 1.45, color: muted }}>
-          <input type="checkbox" style={{ marginTop: "2px", flexShrink: 0 }} checked={f.license} onChange={(e) => set({ license: e.target.checked })} />
+        <label className="sg-checkbox-row" style={{ fontSize: "12px", lineHeight: 1.45, color: muted }}>
+          <input type="checkbox" checked={f.license} onChange={(e) => set({ license: e.target.checked })} />
           <span>I license this note under Apache-2.0, and SGLang may edit it or fold it into an official recipe. It is published after review.</span>
         </label>
         {f.error && <div style={{ color: danger, fontSize: "12px" }}>{f.error}</div>}

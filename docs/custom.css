@@ -919,6 +919,25 @@ html.dark .sg-command-visualizer input[type="range"],
   accent-color: #D45D44;
 }
 
+/* Universal first-line optical alignment for multi-line checkbox rows across Cookbook components. */
+.sg-checkbox-row {
+  display: flex;
+  align-items: flex-start;
+  gap: 7px;
+  line-height: 1.45;
+  cursor: pointer;
+}
+
+.sg-checkbox-row > input[type="checkbox"] {
+  flex-shrink: 0;
+  font: inherit;
+  width: 1.1667em;
+  height: 1.1667em;
+  margin: 0.1667em 0 0 !important;
+  accent-color: #D45D44;
+  cursor: pointer;
+}
+
 .sg-specbundle label {
   position: relative;
   transition: none !important;

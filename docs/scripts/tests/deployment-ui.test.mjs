@@ -353,7 +353,8 @@ test("Deployment and Playground parse cURL endpoints and port sources accurately
   assert.match(playgroundSource, /className="sg-pg-flag-sub"/);
   assert.match(playgroundSource, /className="sg-cmd-diff-inner"/);
   assert.match(playgroundSource, /baseTokens\.length > 0 \? baseTokens\.join\(" \/ "\)/);
-  assert.match(playgroundSource, /type="checkbox" style=\{\{ marginTop: 2, flexShrink: 0 \}\}/);
+  assert.match(playgroundSource, /className="sg-checkbox-row"/);
+  assert.doesNotMatch(playgroundSource, /type="checkbox" style=\{\{ marginTop: 2/);
   assert.match(playgroundSource, /className="sg-modal-box"/);
   assert.match(playgroundSource, /className="sg-command-select"/);
   assert.match(playgroundSource, /className="sg-command-visualizer-choice" aria-label=\{spec\.title\} aria-pressed=\{on\}/);
@@ -1105,6 +1106,9 @@ test("Cross-component universal visual regression gate enforces container querie
   assert.match(cssSource, /:is\(html\.dark, \[data-theme="dark"\]\) \.card > img:is\(\[src\^="\/cards\/logos\/"\], \[src\*="cards\/logos\/"\], \[src\*="cards%2Flogos%2F"\]\)\s*\{[^}]*background-color:\s*#ffffff;/);
   assert.match(communitySrc, /<pre[\s\S]{0,200}color:\s*text/);
   assert.match(communitySrc, /className="sg-community-list"/);
+  assert.match(communitySrc, /className="sg-checkbox-row"/);
+  assert.doesNotMatch(communitySrc, /type="checkbox" style=\{\{ marginTop:/);
+  assert.match(cssSource, /\.sg-checkbox-row > input\[type="checkbox"\]\s*\{[^}]*font:\s*inherit;[^}]*margin:\s*0\.1667em 0 0 !important;/);
   assert.doesNotMatch(popularSrc, /aria-label="Previous model"[^>]*>\s*\u2039/);
   assert.doesNotMatch(popularSrc, /aria-label="Next model"[^>]*>\s*\u203a/);
   assert.match(popularSrc, /aria-label="Previous model"[\s\S]{0,160}<svg\b/);

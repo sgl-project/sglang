@@ -651,18 +651,24 @@ const run = async () => {
         const pre = commRoot ? commRoot.querySelector("pre") : null;
         const preColor = pre ? getComputedStyle(pre).color : null;
         const preBg = pre ? getComputedStyle(pre).backgroundColor : null;
-        const cb = commRoot ? commRoot.querySelector('input[type="checkbox"]') : null;
+        const cbRow = commRoot ? commRoot.querySelector(".sg-checkbox-row") : null;
+        const cb = cbRow ? cbRow.querySelector('input[type="checkbox"]') : null;
+        const cbText = cb ? cb.nextElementSibling : null;
+        const rowR = cbRow && cbRow.getBoundingClientRect();
         const cbR = cb && cb.getBoundingClientRect();
-        const cbText = cb && cb.nextElementSibling;
-        const textR = cbText && cbText.getBoundingClientRect();
-        const firstLineMid = textR ? textR.top + parseFloat(getComputedStyle(cbText).lineHeight) / 2 : 0;
-        const cbMid = cbR ? (cbR.top + cbR.bottom) / 2 : 0;
+        const txR = cbText && cbText.getBoundingClientRect();
         return {
           hasNotProse: Boolean(commRoot && commRoot.classList.contains("not-prose")),
           hasPre: Boolean(pre),
           preColor,
           preBg,
-          cbDelta: cbR && textR ? Math.abs(cbMid - firstLineMid) : null,
+          cbSlice: rowR && cbR && txR ? {
+            cbX0: cbR.left - rowR.left,
+            cbX1: cbR.right - rowR.left,
+            txX0: txR.left - rowR.left,
+            txX1: Math.min(rowR.width, txR.left - rowR.left + 120),
+            lineH: parseFloat(getComputedStyle(cbText).lineHeight),
+          } : null,
         };
       });
       const ratio = commCheck.hasPre ? contrastRatio(commCheck.preColor, commCheck.preBg) : 0;
@@ -671,10 +677,43 @@ const run = async () => {
         Boolean(commCheck.hasNotProse && commCheck.hasPre && ratio >= 4.5),
         `contrast=${ratio.toFixed(2)}:1 fg=${commCheck.preColor} bg=${commCheck.preBg}`,
       );
+      // Measure true 2x Retina rendered-ink center of checkbox square vs first-line text cap ink (<= 0.75px CSS)
+      let cbInkDeltaCss = 99;
+      let cbInkDetail = "missing";
+      if (commCheck.cbSlice) {
+        const rowLoc = page.locator(".sg-community-notes .sg-checkbox-row").first();
+        await rowLoc.scrollIntoViewIfNeeded();
+        const rowBuf = await rowLoc.screenshot();
+        if (SCREENSHOT_DIR) writeFileSync(join(SCREENSHOT_DIR, "community-checkbox-row-2x.png"), rowBuf);
+        const rowPng = decodePng(rowBuf);
+        const s = commCheck.cbSlice;
+        const firstLineMaxY = Math.min(rowPng.height, Math.round(s.lineH * 2) + 4);
+        const scanRange = (x0, x1, yMax) => {
+          const { width, data } = rowPng;
+          let minY = yMax;
+          let maxY = -1;
+          for (let y = 0; y < yMax; y += 1) {
+            for (let x = Math.max(0, Math.floor(x0)); x < Math.min(width, Math.ceil(x1)); x += 1) {
+              const i = (y * width + x) * 4;
+              if (Math.max(255 - data[i], 255 - data[i + 1], 255 - data[i + 2]) > 45) {
+                if (y < minY) minY = y;
+                if (y > maxY) maxY = y;
+              }
+            }
+          }
+          return maxY >= minY ? { minY, maxY, mid: (minY + maxY) / 2 } : null;
+        };
+        const cbInk = scanRange(s.cbX0 * 2, s.cbX1 * 2, rowPng.height);
+        const txInk = scanRange(s.txX0 * 2, s.txX1 * 2, firstLineMaxY);
+        if (cbInk && txInk) {
+          cbInkDeltaCss = Math.abs(cbInk.mid - txInk.mid) / 2;
+          cbInkDetail = `delta=${cbInkDeltaCss.toFixed(2)}px CSS (cb=${cbInk.minY}..${cbInk.maxY} mid=${cbInk.mid.toFixed(1)}, line1=${txInk.minY}..${txInk.maxY} mid=${txInk.mid.toFixed(1)})`;
+        }
+      }
       record(
-        "Community Notes Apache-2.0 checkbox: aligned with first line of label",
-        Boolean(commCheck.cbDelta !== null && commCheck.cbDelta <= 2.5),
-        `delta=${commCheck.cbDelta === null ? "null" : commCheck.cbDelta.toFixed(2)}px`,
+        "Community Notes Apache-2.0 checkbox: 2x Retina ink aligned with first line of text (<= 0.75px CSS)",
+        cbInkDeltaCss <= 0.75,
+        cbInkDetail,
       );
       if (SCREENSHOT_DIR && commCheck.hasNotProse) {
         const commEl = page.locator(".sg-community-notes").first();
