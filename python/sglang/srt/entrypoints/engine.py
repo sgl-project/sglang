@@ -735,7 +735,9 @@ class Engine(EngineScoreMixin, EngineBase):
         return ret
 
     @classmethod
-    def _launch_weight_cache_daemons(cls, server_args: ServerArgs):
+    def _launch_weight_cache_daemons(
+        cls, server_args: ServerArgs, timeout_s: Optional[float] = None
+    ):
         """Launch weight cache daemon processes for this node's PP×TP ranks.
 
         All daemon processes join the same NCCL distributed group so that
@@ -825,6 +827,8 @@ class Engine(EngineScoreMixin, EngineBase):
         # we already spawned before propagating, so a partial launch does not
         # leak GPU-resident daemons.
         timeout = get_model().weight_cache_timeout
+        if timeout_s is not None:
+            timeout = min(timeout, max(0.0, timeout_s))
         check_interval = 2
         start_time = time.time()
         try:

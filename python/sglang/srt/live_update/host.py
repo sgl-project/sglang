@@ -330,7 +330,12 @@ def wire_http_server(
         # WarmRestartCoordinator sets SGLANG_LIVE_UPDATE_GEN = handles.generation + 1
         # before invoking refresh, so spawned daemons record that generation.
         Engine._terminate_weight_cache_daemons(daemons)
-        daemons[:] = Engine._launch_weight_cache_daemons(server_args)
+        rem_timeout = None
+        if supervisor._restart_deadline is not None:
+            rem_timeout = max(0.0, supervisor._restart_deadline - time.monotonic())
+        daemons[:] = Engine._launch_weight_cache_daemons(
+            server_args, timeout_s=rem_timeout
+        )
         supervisor.daemon_generation = handles.generation + 1
 
     def child(pid):
@@ -350,7 +355,11 @@ def wire_http_server(
         worker = child(pid)
         wait_s = 10.0
         if supervisor._restart_deadline is not None:
-            wait_s = min(wait_s, max(0.0, supervisor._restart_deadline - time.monotonic()))
+            # Always keep a bounded 5s floor so TimeoutError cleanup after an
+            # expired deadline still reaps SIGKILLed workers cleanly.
+            wait_s = max(
+                5.0, min(wait_s, supervisor._restart_deadline - time.monotonic())
+            )
         worker.join(timeout=wait_s)
         if worker.is_alive():
             raise RuntimeError(
@@ -362,23 +371,25 @@ def wire_http_server(
             tokenizer._live_update_teardown_active = True
             return
         # All old workers have been SIGKILLed and reaped; drain any SIGQUIT
-        # already queued on the HTTP asyncio loop before clearing the guard.
+        # already queued on the HTTP asyncio loop and clear the guard ON the
+        # loop itself so the guard can never drop before queued callbacks run.
         loop = getattr(tokenizer, "event_loop", None)
         if loop is not None and loop.is_running():
-            async def _drain_pending_signals() -> None:
+            async def _drain_and_clear() -> None:
                 await asyncio.sleep(0)
                 await asyncio.sleep(0)
+                tokenizer._live_update_teardown_active = False
 
             try:
-                asyncio.run_coroutine_threadsafe(
-                    _drain_pending_signals(), loop
-                ).result(timeout=2.0)
-            except Exception:
-                logger.warning(
-                    "Timed out draining HTTP loop after worker teardown",
-                    exc_info=True,
+                asyncio.run_coroutine_threadsafe(_drain_and_clear(), loop).result(
+                    timeout=10.0
                 )
-        tokenizer._live_update_teardown_active = False
+            except Exception as exc:
+                raise RuntimeError(
+                    "Timed out draining HTTP loop after worker teardown"
+                ) from exc
+        else:
+            tokenizer._live_update_teardown_active = False
 
     coordinator = WarmRestartCoordinator(
         handles,

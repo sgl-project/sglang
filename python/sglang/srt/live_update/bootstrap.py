@@ -185,16 +185,14 @@ def launch_from_copy(argv: list[str]) -> None:
         env[_RECORDS] = str(work / "records")
         env["SGLANG_LIVE_UPDATE_GEN"] = "0"
         env.pop("SGLANG_LIVE_UPDATE_RANK", None)
-        if env.get("SGLANG_KILLPG_ON_SCHEDULER_EXCEPTION", "").strip().lower() in (
-            "1",
-            "true",
-            "yes",
-        ):
+        prev_killpg = env.get("SGLANG_KILLPG_ON_SCHEDULER_EXCEPTION", "").strip()
+        if prev_killpg and prev_killpg.lower() not in ("0", "false", "no", "n", "off"):
             logger.warning(
-                "Live update: disabling SGLANG_KILLPG_ON_SCHEDULER_EXCEPTION so "
-                "retiring worker teardown cannot SIGKILL the surviving HTTP process"
+                "Live update: disabling SGLANG_KILLPG_ON_SCHEDULER_EXCEPTION=%r so "
+                "retiring worker teardown cannot SIGKILL the surviving HTTP process",
+                prev_killpg,
             )
-            env["SGLANG_KILLPG_ON_SCHEDULER_EXCEPTION"] = "0"
+        env["SGLANG_KILLPG_ON_SCHEDULER_EXCEPTION"] = "0"
         env["PYTHONPATH"] = os.pathsep.join(
             [str(work), *filter(None, env.get("PYTHONPATH", "").split(os.pathsep))]
         )
