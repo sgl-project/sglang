@@ -920,6 +920,161 @@ class TestCandidateScores(CustomTestCase):
             self.assertFalse(chunk.candidate_only)
             self.assertTrue(torch.equal(chunk.scores, expected[chunk.tok]))
 
+    def test_batched_k_starts_and_consume_parity(self):
+        torch.manual_seed(13)
+        device = torch.device("cuda")
+        heads, dim, block_size, topk_blocks, index_topk, ratio = 32, 128, 8, 4, 16, 2
+        # Include heterogeneous lengths + trailing zero-visible request (seq_len=1).
+        seq_lens_cpu = [180, 260, 1]
+        extend_lens = [5, 7, 1]
+        prefix_lens = [s - e for s, e in zip(seq_lens_cpu, extend_lens)]
+        total_rows = sum(extend_lens)
+        req_pool_indices = torch.tensor([6, 2, 9], dtype=torch.int32, device=device)
+        max_seq = max(seq_lens_cpu)
+        req_to_token = (
+            torch.arange(12 * max_seq, dtype=torch.int32, device=device).view(
+                12, max_seq
+            )
+            * 2
+        )
+        k_slots = scoring.prefill_k_slots(
+            req_to_token=req_to_token,
+            req_pool_indices=req_pool_indices,
+            seq_lens_cpu=seq_lens_cpu,
+            ratio=ratio,
+        )
+        k_table = torch.randn(
+            int(k_slots.max().item()) + 8, dim, dtype=torch.bfloat16, device=device
+        )
+        positions = torch.cat(
+            [
+                torch.arange(p, s, dtype=torch.int64, device=device)
+                for p, s in zip(prefix_lens, seq_lens_cpu)
+            ]
+        )
+        req_rows = torch.repeat_interleave(
+            req_pool_indices.to(torch.int64),
+            torch.tensor(extend_lens, dtype=torch.int64, device=device),
+        )
+        q = torch.randn(total_rows, heads, dim, dtype=torch.bfloat16, device=device)
+        weights = torch.randn(total_rows, heads, dtype=torch.bfloat16, device=device)
+        # Include valid, -1 padded, and out-of-range block ids to verify causal masking.
+        blocks = torch.tensor(
+            [
+                [0, 3, 10, -1],
+                [1, 5, 99, 2],
+                [0, 1, 2, 3],
+                [4, 7, 8, -1],
+                [0, 2, 6, 11],
+                [0, 5, 12, 15],
+                [1, 4, 13, -1],
+                [2, 6, 14, 200],
+                [0, 3, 9, 10],
+                [1, 7, 11, 14],
+                [0, 2, 8, 12],
+                [3, 5, 15, -1],
+                [0, 1, -1, -1],
+            ],
+            dtype=torch.int32,
+            device=device,
+        )
+        lens = (positions + 1) // ratio
+        k_starts_list = [
+            0,
+            seq_lens_cpu[0] // ratio,
+            (seq_lens_cpu[0] + seq_lens_cpu[1]) // ratio,
+        ]
+        row_k_starts = torch.repeat_interleave(
+            torch.tensor(k_starts_list, dtype=torch.int64, device=device),
+            torch.tensor(extend_lens, dtype=torch.int64, device=device),
+        )
+        k_all = k_table[k_slots]
+        batched_scores = candidate_scores(
+            q, k_all, weights, blocks, lens, block_size, k_starts=row_k_starts
+        )
+        offset = 0
+        for req_idx, n_rows in enumerate(extend_lens):
+            sl = slice(offset, offset + n_rows)
+            offset += n_rows
+            lc_i = seq_lens_cpu[req_idx] // ratio
+            k_i = k_all[k_starts_list[req_idx] : k_starts_list[req_idx] + lc_i]
+            ref_scores = candidate_scores(
+                q[sl], k_i, weights[sl], blocks[sl], lens[sl], block_size
+            )
+            self.assertTrue(torch.equal(batched_scores[sl], ref_scores))
+
+        # Full _torch_consume_prefill parity (batched vs per-request fallback)
+        # under multi-chunk budgeting.
+        indexer = SimpleNamespace(
+            index_topk=index_topk,
+            queries=lambda q_lora, freqs: q,
+            head_weights=lambda x: weights,
+            scores=Mock(side_effect=AssertionError("full scoring was used")),
+        )
+        pool = SimpleNamespace(
+            get_low_ratio_index_k_dequant=lambda layer_id, slots: k_table[slots]
+        )
+        backend = dense_blocks.DenseBlocksBackend(
+            token_to_kv_pool=pool,
+            req_to_token=req_to_token,
+            candidate_topk_blocks=topk_blocks,
+            candidate_block_size=block_size,
+            use_deep_gemm_publish=False,
+            use_deep_gemm_consume=False,
+            selector=TopKSelector(DSATopKBackend.SGL_KERNEL),
+        )
+        published = dense_blocks.BlockIds(blocks=blocks, rows_per_request=extend_lens)
+
+        def make_prefill_inputs(plans):
+            return PrefillInputs(
+                indexer=indexer,
+                layer_id=0,
+                compress_ratio=ratio,
+                freqs_cis=torch.ones(max_seq + 4, 1, device=device),
+                x=torch.ones(total_rows, dim, dtype=torch.bfloat16, device=device),
+                q_lora=torch.ones(total_rows, dim, dtype=torch.bfloat16, device=device),
+                positions=positions,
+                req_rows=req_rows,
+                req_pool_indices=req_pool_indices,
+                k_slots=k_slots,
+                index_plans=plans,
+                kv_page_table=torch.zeros(
+                    total_rows, 1, dtype=torch.int32, device=device
+                ),
+                seq_lens_cpu=seq_lens_cpu,
+                rows_per_request=extend_lens,
+                rows_per_request_device=torch.tensor(
+                    extend_lens, dtype=torch.int32, device=device
+                ),
+                out_raw_indices=torch.full(
+                    (total_rows + 2, index_topk), 77, dtype=torch.int32, device=device
+                ),
+                out_page_indices=torch.full(
+                    (total_rows + 2, index_topk), 77, dtype=torch.int32, device=device
+                ),
+            )
+
+        batched_inp = make_prefill_inputs({})
+        ref_inp = make_prefill_inputs({})
+        small_budget = 4 * heads * (topk_blocks * block_size) * 2
+        with patch.object(scoring, "_TORCH_SCORE_BUDGET_BYTES", small_budget):
+            with patch.object(
+                _candidate_matmul, "run", wraps=_candidate_matmul.run
+            ) as run:
+                backend._torch_consume_prefill(batched_inp, published)
+            # 13 rows with rows_per_chunk=4 -> 4 batched chunk launches (not per-req).
+            self.assertEqual(run.call_count, 4)
+        with patch.object(
+            backend, "_try_batched_torch_consume_prefill", return_value=False
+        ):
+            backend._torch_consume_prefill(ref_inp, published)
+        self.assertTrue(
+            torch.equal(batched_inp.out_raw_indices, ref_inp.out_raw_indices)
+        )
+        self.assertTrue(
+            torch.equal(batched_inp.out_page_indices, ref_inp.out_page_indices)
+        )
+
 
 if __name__ == "__main__":
     unittest.main()

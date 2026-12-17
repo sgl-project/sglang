@@ -367,10 +367,10 @@ def sharded_dense_prefill_topk(
 _TORCH_SCORE_BUDGET_BYTES = 1 << 30
 
 
-def _prefill_score_budget_bytes(default: int) -> int:
+def _prefill_score_budget_bytes(default: Optional[int] = None) -> int:
     if envs.SGLANG_OPT_DSV41_LARGE_PREFILL_SCORE_BUDGET.get():
         return 2 << 30
-    return default
+    return _TORCH_SCORE_BUDGET_BYTES if default is None else default
 
 
 class RequestScores(msgspec.Struct, frozen=True):
@@ -380,6 +380,9 @@ class RequestScores(msgspec.Struct, frozen=True):
     tok: torch.Tensor  # [rows_b] its query rows in the chunk
     lens: torch.Tensor  # [rows_b] compressed positions each row sees
     slots: torch.Tensor  # [lc] index-K pool slot of each position
+    # Contiguous row span into the batch when the request's rows are adjacent;
+    # enables zero-copy slice views instead of aten::index gathers/scatters.
+    row_slice: Optional[slice] = None
 
 
 class ChunkScores(msgspec.Struct, frozen=True):
@@ -390,6 +393,243 @@ class ChunkScores(msgspec.Struct, frozen=True):
     # invalid positions or candidate columns are -inf.
     scores: torch.Tensor
     candidate_only: bool = False
+    row_slice: Optional[slice] = None
+
+
+class _TorchPrefillRequest(msgspec.Struct, frozen=True):
+    k_start: int
+    lc: int
+    tok: torch.Tensor
+    row_slice: Optional[slice] = None
+
+
+class _TorchPrefillPlan(msgspec.Struct, frozen=True):
+    """Per-request spans and compressed lengths for the torch prefill path,
+    computed with at most one batched host transfer and reused across every
+    layer of the same compress ratio in a forward pass."""
+
+    compress_lens: torch.Tensor
+    columns: torch.Tensor
+    requests: Tuple[_TorchPrefillRequest, ...]
+    positions_ref: torch.Tensor
+    pos_ptr: int
+    pos_numel: int
+    req_ref: Optional[torch.Tensor]
+    req_ptr: Optional[int]
+    req_pool_ref: torch.Tensor
+    req_pool_ptr: int
+    seq_lens_cpu: Tuple[int, ...]
+    rows_per_request: Optional[Tuple[int, ...]]
+    row_k_starts: Optional[torch.Tensor] = None
+
+    def matches(self, inputs: PrefillInputs) -> bool:
+        req = inputs.req_rows
+        rows_key = (
+            tuple(inputs.rows_per_request)
+            if inputs.rows_per_request is not None
+            else None
+        )
+        seq_key = tuple(inputs.seq_lens_cpu) if inputs.seq_lens_cpu is not None else ()
+        return (
+            inputs.positions.data_ptr() == self.pos_ptr
+            and inputs.positions.numel() == self.pos_numel
+            and (req is None) == (self.req_ptr is None)
+            and (req is None or req.data_ptr() == self.req_ptr)
+            and inputs.req_pool_indices.data_ptr() == self.req_pool_ptr
+            and seq_key == self.seq_lens_cpu
+            and rows_key == self.rows_per_request
+        )
+
+
+def _build_torch_prefill_plan(inputs: PrefillInputs) -> _TorchPrefillPlan:
+    ratio = inputs.compress_ratio
+    req, pos = inputs.req_rows, inputs.positions
+    device = pos.device
+    num_rows = pos.numel()
+    assert inputs.seq_lens_cpu is not None
+    seq_key = tuple(inputs.seq_lens_cpu)
+    rows_key = (
+        tuple(inputs.rows_per_request) if inputs.rows_per_request is not None else None
+    )
+    compress_lens = (pos + 1) // ratio
+
+    def _finish(
+        req_plans: List[_TorchPrefillRequest],
+        row_k_starts: Optional[torch.Tensor] = None,
+    ) -> _TorchPrefillPlan:
+        max_lc = max((p.lc for p in req_plans), default=0)
+        columns = torch.arange(max_lc, device=device)
+        return _TorchPrefillPlan(
+            compress_lens=compress_lens,
+            columns=columns,
+            requests=tuple(req_plans),
+            positions_ref=pos,
+            pos_ptr=pos.data_ptr(),
+            pos_numel=num_rows,
+            req_ref=req,
+            req_ptr=None if req is None else req.data_ptr(),
+            req_pool_ref=inputs.req_pool_indices,
+            req_pool_ptr=inputs.req_pool_indices.data_ptr(),
+            seq_lens_cpu=seq_key,
+            rows_per_request=rows_key,
+            row_k_starts=row_k_starts,
+        )
+
+    if num_rows == 0:
+        return _finish([])
+
+    # Fast path: contiguous request spans from CPU rows_per_request + seq_lens_cpu.
+    # Computes all per-request max compressed lengths in a single scatter_reduce
+    # and transfers them in one batched D2H copy (0 per-request .nonzero()/.item()).
+    rows_per_request = inputs.rows_per_request
+    num_reqs = len(inputs.seq_lens_cpu)
+    if (
+        rows_per_request is not None
+        and len(rows_per_request) == num_reqs
+        and inputs.req_pool_indices.numel() == num_reqs
+        and sum(rows_per_request) == num_rows
+    ):
+        repeats = inputs.rows_per_request_device
+        if repeats is None:
+            repeats = async_h2d(rows_per_request, dtype=torch.int64, device=device)
+        else:
+            repeats = repeats.to(torch.int64)
+        row_to_req = torch.repeat_interleave(
+            torch.arange(num_reqs, device=device, dtype=torch.int64),
+            repeats,
+            output_size=num_rows,
+        )
+        lc_per_req = torch.zeros(num_reqs, dtype=torch.int64, device=device)
+        lc_per_req.scatter_reduce_(
+            0,
+            row_to_req,
+            compress_lens.to(torch.int64),
+            reduce="amax",
+            include_self=True,
+        )
+        if req is None:
+            matches_layout = True
+            lc_list = lc_per_req.tolist()
+        else:
+            expected_req = inputs.req_pool_indices.to(req.dtype)[row_to_req]
+            matches_flag = (req == expected_req).all().to(torch.int64).unsqueeze(0)
+            packed = torch.cat((matches_flag, lc_per_req)).tolist()
+            matches_layout = bool(packed[0])
+            lc_list = packed[1:]
+
+        if matches_layout:
+            k_starts = list(
+                itertools.accumulate(
+                    (s // ratio for s in inputs.seq_lens_cpu), initial=0
+                )
+            )
+            k_starts_dev = async_h2d(k_starts[:-1], dtype=torch.int64, device=device)
+            row_k_starts = k_starts_dev[row_to_req]
+            all_tok = torch.arange(num_rows, dtype=torch.int64, device=device)
+            req_plans: List[_TorchPrefillRequest] = []
+            offset = 0
+            for i, n_rows in enumerate(rows_per_request):
+                row_start = offset
+                row_end = offset + n_rows
+                offset = row_end
+                lc = int(lc_list[i])
+                if n_rows == 0 or lc <= 0:
+                    continue
+                req_plans.append(
+                    _TorchPrefillRequest(
+                        k_start=k_starts[i],
+                        lc=lc,
+                        tok=all_tok[row_start:row_end],
+                        row_slice=slice(row_start, row_end),
+                    )
+                )
+            return _finish(req_plans, row_k_starts=row_k_starts)
+
+    # General fallback when rows_per_request is absent or req_rows is reordered:
+    # still batch all group metadata and max lengths instead of syncing per request.
+    if req is None:
+        assert rows_per_request is not None
+        repeats = inputs.rows_per_request_device
+        if repeats is None:
+            repeats = async_h2d(rows_per_request, dtype=torch.int32, device=device)
+        req = torch.repeat_interleave(
+            inputs.req_pool_indices, repeats, output_size=num_rows
+        )
+    uniq_reqs, inv, counts = torch.unique_consecutive(
+        req, return_inverse=True, return_counts=True
+    )
+    num_groups = uniq_reqs.numel()
+    lc_per_group = torch.zeros(num_groups, dtype=torch.int64, device=device)
+    lc_per_group.scatter_reduce_(
+        0,
+        inv,
+        compress_lens.to(torch.int64),
+        reduce="amax",
+        include_self=True,
+    )
+    packed = torch.cat(
+        (
+            inputs.req_pool_indices.to(torch.int64),
+            uniq_reqs.to(torch.int64),
+            counts.to(torch.int64),
+            lc_per_group,
+        )
+    ).tolist()
+    n_pool = inputs.req_pool_indices.numel()
+    pool_ids = packed[:n_pool]
+    uniq_list = packed[n_pool : n_pool + num_groups]
+    counts_list = packed[n_pool + num_groups : n_pool + 2 * num_groups]
+    lc_list = packed[n_pool + 2 * num_groups :]
+
+    k_starts_map = dict(
+        zip(
+            pool_ids,
+            itertools.accumulate((s // ratio for s in inputs.seq_lens_cpu), initial=0),
+        )
+    )
+    req_plans = []
+    if len(uniq_list) == len(set(uniq_list)):
+        all_tok = torch.arange(num_rows, dtype=torch.int64, device=device)
+        offset = 0
+        for r, count, lc in zip(uniq_list, counts_list, lc_list):
+            row_start = offset
+            row_end = offset + count
+            offset = row_end
+            if lc <= 0:
+                continue
+            req_plans.append(
+                _TorchPrefillRequest(
+                    k_start=k_starts_map[r],
+                    lc=int(lc),
+                    tok=all_tok[row_start:row_end],
+                    row_slice=slice(row_start, row_end),
+                )
+            )
+    else:
+        max_lc_by_req: dict[int, int] = {}
+        for r, lc in zip(uniq_list, lc_list):
+            if lc > max_lc_by_req.get(r, 0):
+                max_lc_by_req[r] = int(lc)
+        for r, lc in max_lc_by_req.items():
+            if lc <= 0:
+                continue
+            tok = (req == r).nonzero().squeeze(1)
+            req_plans.append(
+                _TorchPrefillRequest(k_start=k_starts_map[r], lc=lc, tok=tok)
+            )
+    return _finish(req_plans)
+
+
+def _get_torch_prefill_plan(inputs: PrefillInputs) -> _TorchPrefillPlan:
+    cache_key = ("torch", inputs.compress_ratio)
+    plans = inputs.index_plans
+    plan = plans.get(cache_key) if plans is not None else None
+    if isinstance(plan, _TorchPrefillPlan) and plan.matches(inputs):
+        return plan
+    plan = _build_torch_prefill_plan(inputs)
+    if plans is not None:
+        plans[cache_key] = plan
+    return plan
 
 
 class DecodeScores(msgspec.Struct, frozen=True):
@@ -409,42 +649,23 @@ def prefill_requests(
 ) -> Iterator[tuple[RequestScores, Iterator[ChunkScores]]]:
     """Requests with nothing visible yet are skipped."""
     pool = token_to_kv_pool
-    ratio = inputs.compress_ratio
     indexer = inputs.indexer
-    req, pos = inputs.req_rows, inputs.positions
-    if req is None:
-        # CP query rows are rank-local and remain grouped by request.
-        assert inputs.rows_per_request is not None
-        repeats = inputs.rows_per_request_device
-        if repeats is None:
-            repeats = async_h2d(
-                inputs.rows_per_request, dtype=torch.int32, device=pos.device
-            )
-        req = torch.repeat_interleave(
-            inputs.req_pool_indices, repeats, output_size=pos.numel()
-        )
-    assert inputs.seq_lens_cpu is not None
-    # First flattened-K column of each request row, as inputs.k_slots lays them out.
-    k_starts = dict(
-        zip(
-            inputs.req_pool_indices.tolist(),
-            itertools.accumulate((s // ratio for s in inputs.seq_lens_cpu), initial=0),
-        )
-    )
+    pos = inputs.positions
+    plan = _get_torch_prefill_plan(inputs)
     inputs.reset_outputs()
+    if not plan.requests:
+        return
     q = indexer.queries(inputs.q_lora, inputs.freqs_cis[pos])
     weights = indexer.head_weights(inputs.x)
-    # A compressed position is visible once the query has passed its last token.
-    compress_lens = (pos + 1) // ratio
+    compress_lens = plan.compress_lens
     topk = indexer.index_topk
-    for r in torch.unique_consecutive(req).tolist():
-        tok = (req == r).nonzero().squeeze(1)
-        lens = compress_lens[tok]
-        lc = int(lens.max().item())
-        if lc == 0:
-            continue
-        j = torch.arange(lc, device=pos.device)
-        slots = inputs.k_slots[k_starts[r] : k_starts[r] + lc]
+    for req_plan in plan.requests:
+        lc = req_plan.lc
+        tok = req_plan.tok
+        row_slice = req_plan.row_slice
+        lens = compress_lens[row_slice] if row_slice is not None else compress_lens[tok]
+        j = plan.columns[:lc]
+        slots = inputs.k_slots[req_plan.k_start : req_plan.k_start + lc]
         # Dequantize only this request's visible K rows; the table is pool-sized.
         index_k = pool.get_low_ratio_index_k_dequant(inputs.layer_id, slots)
         # Keep BF16 GEMM output rows aligned for Hopper tensor-core kernels.
@@ -454,7 +675,13 @@ def prefill_requests(
             if score_width != lc:
                 index_k = torch.nn.functional.pad(index_k, (0, 0, 0, score_width - lc))
         request = RequestScores(
-            lc=lc, k=min(topk, lc), columns=j, tok=tok, lens=lens, slots=slots
+            lc=lc,
+            k=min(topk, lc),
+            columns=j,
+            tok=tok,
+            lens=lens,
+            slots=slots,
+            row_slice=row_slice,
         )
         yield (
             request,
@@ -494,23 +721,38 @@ def _score_chunks(
         _prefill_score_budget_bytes(_TORCH_SCORE_BUDGET_BYTES)
         // (q.shape[1] * score_width * 2),
     )
+    req_slice = request.row_slice
     for start in range(0, request.tok.numel(), rows_per_chunk):
         rows = slice(start, start + rows_per_chunk)
         tok_c, lens_c = request.tok[rows], request.lens[rows]
+        if req_slice is not None:
+            row_slice_c = slice(
+                req_slice.start + start,
+                min(req_slice.start + start + rows_per_chunk, req_slice.stop),
+            )
+            row_idx = row_slice_c
+        else:
+            row_slice_c = None
+            row_idx = tok_c
         if candidate_only:
             s = candidate_scores(
-                q[tok_c],
+                q[row_idx],
                 index_k,
-                weights[tok_c],
-                candidate_blocks[tok_c],
+                weights[row_idx],
+                candidate_blocks[row_idx],
                 lens_c,
                 candidate_block_size,
             )
         else:
-            s = indexer.scores(q[tok_c], index_k, weights[tok_c])[:, :lc]
+            s = indexer.scores(q[row_idx], index_k, weights[row_idx])[:, :lc]
             s = s.masked_fill(j[None, :] >= lens_c[:, None], -torch.inf)
         yield ChunkScores(
-            rows=rows, tok=tok_c, lens=lens_c, scores=s, candidate_only=candidate_only
+            rows=rows,
+            tok=tok_c,
+            lens=lens_c,
+            scores=s,
+            candidate_only=candidate_only,
+            row_slice=row_slice_c,
         )
 
 
@@ -539,11 +781,12 @@ def write_prefill(
         return
     idx = idx.sort(dim=-1).values
     reach = idx < chunk.lens[:, None]
+    row_idx = chunk.row_slice if chunk.row_slice is not None else chunk.tok
     if inputs.out_page_indices is not None:
-        inputs.out_page_indices[chunk.tok, :k] = torch.where(
+        inputs.out_page_indices[row_idx, :k] = torch.where(
             reach, request.slots[idx.clamp_max(lc - 1)], -1
         ).to(torch.int32)
-    inputs.out_raw_indices[chunk.tok, :k] = torch.where(reach, idx, -1).to(torch.int32)
+    inputs.out_raw_indices[row_idx, :k] = torch.where(reach, idx, -1).to(torch.int32)
 
 
 class PagedDecodeScores(msgspec.Struct, frozen=True):

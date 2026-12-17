@@ -18,14 +18,21 @@ from sglang.kernels.ops.attention.dsv4.candidate_blocks import (
     select_candidate_block_ids_triton,
     topk_among_blocks,
 )
+from sglang.kernels.ops.attention.dsv4.candidate_scores import (
+    can_use_candidate_scores,
+    candidate_scores,
+)
 from sglang.kernels.ops.attention.dsv4.candidate_table import CANDIDATE_BLOCK_SIZE
 from sglang.kernels.ops.attention.dsv4.index_logits import FLAT_LOGITS_WIDTH_ALIGN
 from sglang.srt.environ import envs
 from sglang.srt.runtime_context import get_platform
+from sglang.srt.utils.device import is_cuda
 
 from .scoring import (
     DeepGEMMPrefillData,
     PagedDecodeScores,
+    _get_torch_prefill_plan,
+    _prefill_score_budget_bytes,
     decode_scores,
     dense_prefill_topk,
     get_deep_gemm_prefill_data,
@@ -50,6 +57,9 @@ if TYPE_CHECKING:
 # A compact DeepGEMM call packs one contiguous K range per query. Bound the
 # repeated K, including requests in the batch with disjoint candidate sets.
 _MAX_COMPACT_PREFILL_KEYS = 1 << 16
+# Cap total dequantized index-K rows materialized at once in the batched torch
+# consumer path (1M rows * 128 * 2B = 256 MiB).
+_MAX_BATCHED_DEQUANT_K_SLOTS = 1 << 20
 
 
 class BlockIds(CandidateMetadata, msgspec.Struct):
@@ -315,9 +325,10 @@ class DenseBlocksBackend:
             token_to_kv_pool=self.token_to_kv_pool,
         ):
             for chunk in chunks:
+                row_idx = chunk.row_slice if chunk.row_slice is not None else chunk.tok
                 picked.append(
                     (
-                        chunk.tok,
+                        row_idx,
                         select_blocks(
                             chunk.scores,
                             chunk.lens[:, None],
@@ -342,6 +353,90 @@ class DenseBlocksBackend:
             rows_per_request=inputs.rows_per_request,
         )
 
+    def _try_batched_torch_consume_prefill(
+        self,
+        inputs: PrefillInputs,
+        published: BlockIds,
+    ) -> bool:
+        """Score, select, and write back all requests in one batched pass when
+        every active request qualifies for ``candidate_scores``. Eliminates the
+        O(B * L) per-request Python kernel-launch loop on high-prefix-hit batches."""
+        candidate_width = published.blocks.shape[1] * self.block_size
+        if (
+            candidate_width <= 0
+            or not inputs.positions.is_cuda
+            or not is_cuda()
+            or inputs.k_slots.numel() == 0
+            or inputs.k_slots.numel() > _MAX_BATCHED_DEQUANT_K_SLOTS
+        ):
+            return False
+        plan = _get_torch_prefill_plan(inputs)
+        if not plan.requests:
+            inputs.reset_outputs()
+            return True
+        if plan.row_k_starts is None:
+            return False
+        min_lc = min(r.lc for r in plan.requests)
+        if candidate_width * 2 > min_lc:
+            return False
+
+        indexer = inputs.indexer
+        pos = inputs.positions
+        q = indexer.queries(inputs.q_lora, inputs.freqs_cis[pos])
+        weights = indexer.head_weights(inputs.x)
+        index_k = self.token_to_kv_pool.get_low_ratio_index_k_dequant(
+            inputs.layer_id, inputs.k_slots
+        )
+        if not can_use_candidate_scores(q, index_k, weights, candidate_width, min_lc):
+            return False
+
+        inputs.reset_outputs()
+        num_rows = pos.shape[0]
+        max_lc = max(r.lc for r in plan.requests)
+        k = min(indexer.index_topk, max_lc)
+        if k == 0:
+            return True
+        rows_per_chunk = max(
+            1,
+            _prefill_score_budget_bytes() // (q.shape[1] * candidate_width * 2),
+        )
+        compress_lens = plan.compress_lens
+        row_k_starts = plan.row_k_starts
+        blocks = published.blocks
+        for start in range(0, num_rows, rows_per_chunk):
+            end = min(start + rows_per_chunk, num_rows)
+            row_slice = slice(start, end)
+            lens_c = compress_lens[row_slice]
+            blocks_c = blocks[row_slice]
+            k_starts_c = row_k_starts[row_slice]
+            scores = candidate_scores(
+                q[row_slice],
+                index_k,
+                weights[row_slice],
+                blocks_c,
+                lens_c,
+                self.block_size,
+                k_starts=k_starts_c,
+            )
+            idx = candidate_topk(
+                scores,
+                blocks_c,
+                k,
+                self.block_size,
+                topk_op=self.selector.dense,
+            )
+            idx = idx.masked_fill(idx < 0, max_lc).sort(dim=-1).values
+            reach = idx < lens_c[:, None]
+            if inputs.out_page_indices is not None:
+                slot_pos = torch.where(reach, k_starts_c[:, None] + idx, 0)
+                inputs.out_page_indices[row_slice, :k] = torch.where(
+                    reach, inputs.k_slots[slot_pos], -1
+                ).to(torch.int32)
+            inputs.out_raw_indices[row_slice, :k] = torch.where(reach, idx, -1).to(
+                torch.int32
+            )
+        return True
+
     def _torch_consume_prefill(
         self,
         inputs: PrefillInputs,
@@ -350,6 +445,8 @@ class DenseBlocksBackend:
         if published is None:  # a DeepGEMM publish with no visible position
             inputs.reset_outputs()
             return
+        if self._try_batched_torch_consume_prefill(inputs, published):
+            return
         for request, chunks in prefill_requests(
             inputs=inputs,
             token_to_kv_pool=self.token_to_kv_pool,
@@ -357,10 +454,11 @@ class DenseBlocksBackend:
             candidate_block_size=self.block_size,
         ):
             for chunk in chunks:
+                row_idx = chunk.row_slice if chunk.row_slice is not None else chunk.tok
                 if chunk.candidate_only:
                     idx = candidate_topk(
                         chunk.scores,
-                        published.blocks[chunk.tok],
+                        published.blocks[row_idx],
                         request.k,
                         self.block_size,
                         topk_op=self.selector.dense,
@@ -369,7 +467,7 @@ class DenseBlocksBackend:
                     idx = topk_among_blocks(
                         chunk.scores,
                         chunk.lens,
-                        published.blocks[chunk.tok],
+                        published.blocks[row_idx],
                         request.k,
                         block_size=self.block_size,
                         topk_op=self.selector.dense,
