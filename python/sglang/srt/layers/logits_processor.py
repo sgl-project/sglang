@@ -2123,6 +2123,25 @@ class LogitsProcessor(nn.Module):
             dp_scatter(logits, global_logits, logits_metadata)
         return logits
 
+    def _is_graph_alias_logits(self, logits: torch.Tensor) -> bool:
+        """SGLANG_OPT_LOGITS_GRAPH_ALIAS_NO_BUFFER_COPY: whether ``logits`` are the full-vocab FP32 in-place
+        output of the NVLink column gather (SGLANG_OPT_LOGITS_NVLINK_GATHER_COLS_GRAPH_ALIAS) in a capture.
+        That output is rewritten only by the next target forward's gather, like the shared logits buffer."""
+        if not envs.SGLANG_OPT_LOGITS_GRAPH_ALIAS_NO_BUFFER_COPY.get():
+            return False
+        gather = self._nvlink_logits_gather
+        cols = getattr(gather, "cols_out", None)
+        return (
+            cols is not None
+            and getattr(gather, "cols_graph_alias", False)
+            and torch.cuda.is_current_stream_capturing()
+            and logits.dtype == torch.float32
+            and logits.dim() == 2
+            and logits.shape[-1] == self.vocab_size
+            and logits.is_contiguous()
+            and logits.data_ptr() == cols.data_ptr()
+        )
+
     def _copy_logits_to_buffer(
         self,
         logits: torch.Tensor,
@@ -2132,6 +2151,12 @@ class LogitsProcessor(nn.Module):
     ) -> torch.Tensor:
         logits_buffer = logits_metadata.next_token_logits_buffer if use_buffer else None
         if logits is logits_buffer and softcap is None:
+            return logits
+        if (
+            softcap is None
+            and logits_buffer is not None
+            and self._is_graph_alias_logits(logits)
+        ):
             return logits
         if logits.shape[-1] > self.vocab_size:
             logits = logits[:, : self.vocab_size]

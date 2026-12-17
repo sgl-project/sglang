@@ -2486,6 +2486,11 @@ class Envs:
     # write to this output is the next target forward's gather (stream-ordered after this step's readers). VR L0
     # (8 GPUs): the copy is 25-35 us of the 150-190 us gather at 96-128 rows.
     SGLANG_OPT_LOGITS_NVLINK_GATHER_COLS_GRAPH_ALIAS = EnvBool(False)
+    # With _COLS_GRAPH_ALIAS: a captured call whose FP32 logits are that in-place gather output returns them as
+    # the graph output instead of copying them into the runner's shared next-token logits buffer (same values,
+    # same lifetime: both are rewritten by the next target forward). GB300 TP8 Ergo verify: the copy is the
+    # target graph's last node, 8 us at 32 rows (33.5 MB) and ~25 us at 96 rows.
+    SGLANG_OPT_LOGITS_GRAPH_ALIAS_NO_BUFFER_COPY = EnvBool(False)
     # With _COLS: multi-row logits that fit the column-placed output take it even when they also fit one push slot
     # (GB300 TP8 verify at 8-24 rows, 1-3 MB a rank under SGLANG_OPT_ERGO_AR_NORM_SLOT_KB=4096 or the default slot).
     # The push path stacks the ranks' slices and then needs a transposing [world, rows, w] -> [rows, world * w]
