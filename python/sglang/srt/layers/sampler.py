@@ -935,16 +935,21 @@ def top_k_top_p_min_p_filter_sorted_probs_torch(
     """Zero, in place, the entries of descending-sorted ``probs_sort`` that
     top-k, top-p, and min-p remove. Pass top_ps=None when the supplied ranks
     already account for top-p."""
+    if probs_sort.shape[-1] == 0:
+        return
+
     probs_sum = torch.cumsum(probs_sort, dim=-1) if top_ps is not None else None
     probs_sort[
         torch.arange(0, probs_sort.shape[-1], device=probs_sort.device).view(1, -1)
         >= top_ks.view(-1, 1)
     ] = 0.0
     if top_ps is not None:
-        # In-place: the top-k zeroing above means ``probs_sum`` now holds the prefix
-        # sum, i.e. exactly the operand the subtraction below used to allocate.
-        probs_sum.sub_(probs_sort)
-        probs_sort[probs_sum > top_ps.view(-1, 1)] = 0.0
+        # Slice the preceding CDF entry directly: no extra [B, V] float buffer and
+        # no subtraction rounding at the cutoff.
+        top_ps = top_ps.view(-1, 1)
+        probs_sort[:, 1:].masked_fill_(
+            (probs_sum[:, :-1] >= top_ps) & (top_ps < 1.0), 0.0
+        )
         del probs_sum
 
     if need_min_p_sampling:
@@ -1202,6 +1207,8 @@ def top_p_normalize_probs_torch(
     # See also top_k_top_p_min_p_sampling_from_probs_torch
     probs_sort, probs_idx = probs.sort(dim=-1, descending=True)
     probs_sum = torch.cumsum(probs_sort, dim=-1)
-    probs_sort[(probs_sum - probs_sort) > top_ps.view(-1, 1)] = 0.0
+    top_ps = top_ps.view(-1, 1)
+    probs_sort[:, 1:].masked_fill_((probs_sum[:, :-1] >= top_ps) & (top_ps < 1.0), 0.0)
+    del probs_sum
     probs_sort.div_(probs_sort.sum(dim=-1, keepdim=True))
     return torch.zeros_like(probs_sort).scatter_(-1, probs_idx, probs_sort)
