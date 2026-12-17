@@ -96,6 +96,7 @@ from sglang.srt.model_executor.runner.flashinfer_autotune import (
 from sglang.srt.model_executor.runner.metadata_glue_graph import MetadataGlueGraph
 from sglang.srt.model_executor.runner.shape_key import ShapeKey
 from sglang.srt.model_executor.runner_backend import ab_variants
+from sglang.srt.model_executor.runner_backend import q38_ab
 from sglang.srt.model_executor.runner_backend.breakable_cuda_graph_backend import (
     BreakableCudaGraphBackend,
 )
@@ -1683,6 +1684,8 @@ class DecodeCudaGraphRunner(BaseCudaGraphRunner):
             graph_size_key = self._capture_graph_size(
                 bs=bs, num_tokens=padded_num_tokens
             )
+            if q38_ab.ACTIVE and self.capture_forward_mode.is_target_verify():
+                q38_ab.tick(bs)  # MIDX3: the M15 call site, lost in the release refactor (lab cfa91033 never switched)
 
         attention_variant = self._resolve_attention_variant(forward_batch, bs)
         glue_key = self._glue_key(
