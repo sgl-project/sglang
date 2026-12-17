@@ -2992,7 +2992,14 @@ class ReasoningParser:
                 )
 
         self.detector = detector_class(**kwargs)
-        if constrained and isinstance(self.detector, BaseReasoningFormatDetector):
+        answer_constrained = constrained or (
+            isinstance(request, ChatCompletionRequest)
+            and request.response_format is not None
+            and request.response_format.type == "structural_tag"
+        )
+        if answer_constrained and isinstance(
+            self.detector, BaseReasoningFormatDetector
+        ):
             # Reasoning was generated before the answer grammar became active.
             self.detector._eos_content_eligible = False
         self._eos_token_ids = eos_token_ids
