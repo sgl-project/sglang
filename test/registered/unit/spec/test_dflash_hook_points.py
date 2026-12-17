@@ -955,8 +955,11 @@ def test_projection_is_local_only_for_the_stock_unsplit_projection():
         def project_target_hidden(self, h):
             return h
 
+    class DFlash2(SimpleNamespace):
+        project_target_hidden = dm.DFlash2DraftModel.project_target_hidden
+
     assert Own.project_target_hidden is dm.DFlashDraftModel.project_target_hidden
-    for cls, want in ((Own, True), (Overridden, False)):
+    for cls, want in ((Own, True), (DFlash2, True), (Overridden, False)):
         model_of = cls(fc_tp_columns=None, shards_context_fc=False)
         assert local(model_of) is want
     split = Own(fc_tp_columns=(0, 2), shards_context_fc=False)
