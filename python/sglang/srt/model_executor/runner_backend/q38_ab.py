@@ -72,6 +72,7 @@ _PDL_MODS = _PDL_EARLY_MODS + [
                      "speculative.q38_mk_mtp.metadata", "activation.softcap")] + ["sglang.srt.models.qwen4_exp"]
 
 KEYS = {
+    "SGLANG_KAUD1_SK_TACTIC": [],  # KAUD1: split-K tactic overrides "m,n,k=tactic;..." (unquant dispatch, per call)
     _EPI: [(_PX, "GDN_VERIFY_CONV_EPILOGUE", _b()), ("sglang.srt.models.qwen3_5", "_GDN_VERIFY_CONV_EPILOGUE", _b()),
            ("sglang.srt.layers.attention.hybrid_linear_attn_backend", "GDN_VERIFY_CONV_EPILOGUE", _b()),
            ("sglang.srt.layers.attention.linear.gdn_backend", "GDN_VERIFY_CONV_EPILOGUE", _b())],
@@ -101,6 +102,9 @@ KEYS = {
     "SGLANG_QSA5_DEXF": [("sglang.srt.layers.attention.qwen_sparse_attn_backend", "_QSA5_DEXF", _b())],
     "SGLANG_QSA5_DCAP": [("sglang.srt.models.qwen4_exp", "_QSA5_DCAP", _b())],
     "SGLANG_QSA5_MAPPF": [("sglang.srt.layers.attention.qwen_sparse_attn_backend", "_QSA5_MAPPF", _b())],
+    "SGLANG_TOPK1_FAST": [("sglang.srt.layers.attention.qsa.cluster_topk", "_TOPK1", _b())],
+    "SGLANG_TOPK1_OPT": [("sglang.srt.layers.attention.qsa.cluster_topk", "_TOPK1_OPT",
+                          lambda v: int(("0" if v is None else v) or 0))],
     "SGLANG_Q38_QSAF_STAGE1_REQ": [(_QI, "_QSAF_STAGE1_REQ", lambda v: tuple(
         int(x) for x in ((v if v is not None else "") or "0-1048576").split("-")))],
     "SGLANG_Q38_QSAF_STAGE1_KC_MULT": [(_S1, "KC_MULT", lambda v: float(("3" if v is None else v) or 3))],
@@ -217,6 +221,10 @@ KEYS = {
     "SGLANG_TAIL1_TOP20": [],
     # HCK2 ARD: q38_hcpf.tp_sum (SR fold sites) skips the TP-sum fold; the next down' polls the slot (read per call)
     "SGLANG_Q38_HC_ARD": [],
+    # DRAFTS1: the MTP layer's HC fold (B+C), its first read (A), the target's terminal-mix fold (read per call)
+    "SGLANG_Q38_DRAFT_HCPF": [],
+    "SGLANG_Q38_DRAFT_HCPF_A": [],
+    "SGLANG_Q38_HCPF_VHEAD": [],
     # GLUE1: L44 spec glue (boot at 1: spec_glue imports only when on); every module copies the flag at import
     "SGLANG_Q38_SPEC_GLUE": [(m, "_SPEC_GLUE", _b()) for m in (
         "sglang.srt.model_executor.cuda_graph_buffer_registry", "sglang.srt.model_executor.forward_batch_info",

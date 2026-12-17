@@ -1874,6 +1874,10 @@ class _MixStreams:
         self.normalized_input = normalized_input
 
     def __call__(self, hidden_states):
+        if _HCPF is not None and self.normalized_input is not None:
+            folded = _HCPF.mix(self.normalized_input, self.hyper_connection_mixer, None)
+            if folded is not None:  # DRAFTS1: the last write-back was folded; the terminal read is down' / up'
+                return folded[0]
         return self.hyper_connection_mixer.mix(
             hidden_states, normalized_input=self.normalized_input
         )[0]
@@ -1892,6 +1896,22 @@ if os.environ.get("SGLANG_Q38_HC_OUT_PROJ_FOLD", "0") == "1":  # L49: GDN out_pr
 _HCPF = None
 if os.environ.get("SGLANG_Q38_HC_PFOLD", "0") == "1":  # LLHC2 form c: TEP4 decode HC write-back in the AR epilogues
     from sglang.srt.layers import q38_hcpf as _HCPF
+
+
+def _hcpf_join(hc, part, rows):
+    """DRAFTS1: a served read's side-stream gate partials go to a folded write-back (the served combine joins them)."""
+    if (part is not None and part.dim() == 3 and hc._gate_stream is not None and not hc._macro_rows(rows)
+            and (rows <= hc._gate_max_rows or hc._fused_combine_rows(rows))):
+        current = torch.cuda.current_stream()
+        current.wait_stream(hc._gate_stream)
+        part.record_stream(current)
+
+
+def _hcpf_key(key) -> bool:
+    """DRAFTS1 keys, read per call (q38_ab): SGLANG_Q38_DRAFT_HCPF (the MTP layer's attention / FFN write-backs, the
+    latter into the terminal mix), SGLANG_Q38_DRAFT_HCPF_A (its first read as yw_ss + down' / up'),
+    SGLANG_Q38_HCPF_VHEAD (the target's last FFN write-back into the terminal mix)."""
+    return os.environ.get(key, "0") == "1"
 # L42 (SGLANG_Q38_HC_QSA_FOLD=1): the L49 fold also at the attention o_proj (no-gate GEMM + HC inject; target layers only).
 _L42_QSA_FOLD = _HC_FOLD is not None and os.environ.get("SGLANG_Q38_HC_QSA_FOLD", "0") == "1"
 _l42_qsa_seen = set()
@@ -2154,13 +2174,24 @@ class Qwen4ExpLayerExtensionMixin:
         if self.ple is not None:
             residual = self._add_ple_embedding(residual)
         prepared = self._hc_norms is not None and self.ple is None
-        hcpf = _HCPF if prepared and not getattr(self, "_q38_mtp_is_nextn", False) else None
+        nextn = getattr(self, "_q38_mtp_is_nextn", False)
+        # DRAFTS1: not in a pruned draft extend (K14 cuts rows between this read and its write-back)
+        hcpf = _HCPF if prepared and (not nextn or (_hcpf_key("SGLANG_Q38_DRAFT_HCPF")
+                                                    and not getattr(self, "_q38_dext", False))) else None
         folded = (hcpf.mix(self._hc_norms.attn_input, self.attn_hyper_connection, self.mlp_hyper_connection)
                   if hcpf is not None else None)
         if folded is not None:  # LLHC2: the previous write-back was folded; this read is down' / up'
             out = folded[0], (residual, self._hc_norms.attn_input, folded[1])
         else:
-            out = self._attn_mix_served(residual, prepared)
+            entry = (hcpf.entry(residual, self.attn_hyper_connection, self.mlp_hyper_connection)
+                     if hcpf is not None and nextn and self._hc_norms.attn_input is None
+                     and _hcpf_key("SGLANG_Q38_DRAFT_HCPF_A") else None)
+            if entry is not None:  # DRAFTS1 site A: yw_ss + down' / up', no grouped norm or side-stream gate
+                out = entry[0], (residual, entry[1], entry[2])
+            else:
+                out = self._attn_mix_served(residual, prepared)
+                if hcpf is not None and nextn:
+                    _hcpf_join(self.attn_hyper_connection, out[1][2], residual.shape[0])
         if hcpf is not None:
             hcpf.arm("attn", out[1][0], out[1][2], self.mlp_hyper_connection)
         return out
@@ -2280,16 +2311,22 @@ class Qwen4ExpLayerExtensionMixin:
 
     def _ffn_mix(self, residual):
         prepared = self._hc_norms is not None
-        hcpf = _HCPF if prepared and not getattr(self, "_q38_mtp_is_nextn", False) else None
+        nextn = getattr(self, "_q38_mtp_is_nextn", False)
+        hcpf = _HCPF if prepared and (not nextn or _hcpf_key("SGLANG_Q38_DRAFT_HCPF")) else None
         if hcpf is None:
             return self._ffn_mix_served(residual, prepared)
-        nxt = (self._hc_norms.next_mix
-               if self._decode_moe_comm is not None and self._hc_norms.next_inject_weight is not None else None)
+        nxt = self._hc_norms.next_mix if self._decode_moe_comm is not None else None
+        if nxt is not None and self._hc_norms.next_inject_weight is None and not (
+                "block_inject_weight" not in nxt._modules  # DRAFTS1: the terminal mix
+                and _hcpf_key("SGLANG_Q38_DRAFT_HCPF" if nextn else "SGLANG_Q38_HCPF_VHEAD")):
+            nxt = None
         folded = hcpf.mix(self._hc_norms.ffn_input, self.mlp_hyper_connection, nxt)
         if folded is not None:  # LLHC2: the attention write-back was folded; this read is down' / up'
             out = folded[0], (residual, self._hc_norms.ffn_input, folded[1])
         else:
             out = self._ffn_mix_served(residual, prepared)
+            if nxt is not None and nextn:
+                _hcpf_join(self.mlp_hyper_connection, out[1][2], residual.shape[0])
         if nxt is not None:
             hcpf.arm("ffn", out[1][0], out[1][2], nxt)
         return out
@@ -3131,6 +3168,8 @@ class Qwen4ExpAttentionDecoderLayer(
         forward_batch: ForwardBatch,
         **kwargs: Any,
     ):
+        self._q38_dext = (_K14_EXTEND_PRUNE and self._q38_mtp_is_nextn
+                          and forward_batch.forward_mode.is_draft_extend_v2())
         hidden_states = self._prepare_attn_stage(
             hidden_states, forward_batch, kwargs.get("ple_batch")
         )

@@ -276,6 +276,68 @@ def tp_sum_fold(op, x, slot, res, part, normw, pub=False):
     return y, comb, yw, ss
 
 
+# ------------------------------------ DRAFTS1: y_w / ss of a read with no folded write-back before it (MTP entry) ---
+class _YwSs:
+    """fold_epilogue's y_w and ss on streams c as given (no write-back): the read then runs down' / up' instead of the
+    grouped norm and the side-stream gate. Same grid, columns and ss slots as the TP-sum fold."""
+
+    threads, chunk = 64, 512
+
+    @cute.jit
+    def __call__(self, c: Int64, normw: Int64, yw: Int64, ss: Int64, num_rows: Int32, stream: CUstream):
+        self.kernel(c, normw, yw, ss).launch(grid=[H // self.chunk, num_rows, 1], block=[self.threads, 1, 1],
+                                             stream=stream, use_pdl=True)
+
+    @cute.kernel
+    def kernel(self, c: Int64, normw: Int64, yw: Int64, ss: Int64):
+        tidx, _, _ = cute.arch.thread_idx()
+        cta, row, _ = cute.arch.block_idx()
+        col = (cta * Int32(self.threads) + tidx) * Int32(8)
+        w1 = load_w1(normw, col)
+        cute.arch.griddepcontrol_wait()
+        cute.arch.griddepcontrol_launch_dependents()
+        sq = _yw_ss_body(c, yw, row, col, w1)
+        if tidx % Int32(32) == Int32(0):
+            _store_ss(ss, row, cta * Int32(self.threads // 32) + tidx // Int32(32), sq)
+
+
+def _yw_ss_body(c, yw, row, col, w1):
+    """A plain function (its loops unroll at trace time): the 4 branch loads in one batch, y_w stores, warp ss."""
+    offs = [((Int64(row) * Int64(HC) + Int64(b)) * Int64(H) + Int64(col)) * Int64(2) for b in range(HC)]
+    cvs = [TA._ld_v4(c + offs[b]) for b in range(HC)]
+    sq = [Float32(0.0)] * HC
+    for b in range(HC):
+        ww = []
+        for j in range(4):
+            c_lo, c_hi = TA._unpack_bf16x2(cvs[b][j])
+            sq[b] = TA._fma(c_lo, c_lo, sq[b])
+            sq[b] = TA._fma(c_hi, c_hi, sq[b])
+            ww.append(TA._pack_bf16x2(mul_rn(c_lo, w1[b][2 * j]), mul_rn(c_hi, w1[b][2 * j + 1])))
+        TA._st_v4(yw + offs[b], ww[0], ww[1], ww[2], ww[3])
+    for b in range(HC):
+        for i in range(5):
+            sq[b] = sq[b] + cute.arch.shuffle_sync_bfly(sq[b], offset=16 >> i)
+    return sq
+
+
+_YW: list = []
+
+
+def yw_ss(c, normw):
+    """c: [rows, 4 * H] bf16 streams; normw: the read's hc_norm weight [4 * H]. Returns (y_w, ss)."""
+    rows = c.shape[0]
+    assert c.dtype == torch.bfloat16 and c.is_contiguous() and tuple(c.shape) == (rows, HC * H) and normw.numel() == HC * H
+    if not _YW:
+        from cutlass.cute import runtime as cr
+
+        z64, z32 = Int64(0), Int32(0)
+        _YW.append(cute.compile(_YwSs(), z64, z64, z64, z64, z32, cr.make_fake_stream(), options="--enable-tvm-ffi"))
+    yw = torch.empty_like(c)
+    ss = torch.empty((rows, NPP * HC), dtype=torch.float32, device=c.device)
+    _YW[0](c.data_ptr(), normw.data_ptr(), yw.data_ptr(), ss.data_ptr(), int(rows), TA._stream())
+    return yw, ss
+
+
 # ------------------------------------------------- the MoE finalize + shared gate + TP4 push all-reduce (CUDA JIT) ---
 _CUDA = r"""
 namespace sglang {
@@ -601,3 +663,13 @@ def finalize_fold(gemm2_out, idx, weights, shared, gate, comm, res, part, normw)
                      os.environ.get("SGLANG_Q38_HC_GE", "0") == "1").run(
         comm, y, gemm2_out, idx, weights, shared, gate, res, part, normw, comb, yw, ss)
     return y, comb, yw, ss
+
+
+def q38_preflight():
+    """ovlpre hook (DRAFTS1): compile yw_ss; y_w bitwise and ss against torch on two rows."""
+    c = torch.randn(2, HC * H, device="cuda").to(torch.bfloat16)
+    w = (torch.randn(HC * H, device="cuda") * 0.1).to(torch.bfloat16)
+    yw, ss = yw_ss(c, w)
+    assert torch.equal(yw, (c.float() * (w.float() + 1.0)).to(torch.bfloat16)), "yw_ss: y_w not bitwise"
+    ref = c.float().view(2, HC, H).pow(2).sum(-1)
+    assert torch.allclose(ss.view(2, NPP, HC).sum(1), ref, rtol=1e-4), "yw_ss: ss"
