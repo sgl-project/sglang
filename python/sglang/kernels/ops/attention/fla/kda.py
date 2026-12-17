@@ -11,6 +11,7 @@ from typing import Optional
 import torch
 import triton
 import triton.language as tl
+from torch.fx.experimental.symbolic_shapes import guard_or_false
 from triton.language.extra import libdevice
 
 from sglang.kernels.ops.attention.fla.chunk_delta_h import chunk_gated_delta_rule_fwd_h
@@ -64,6 +65,10 @@ def _prepare_kda_chunk_indices(
     if capacity is None:
         return prepare_chunk_indices(cu_seqlens, chunk_size)
     return prepare_chunk_indices(cu_seqlens, chunk_size, capacity)
+
+
+def _is_small_kda_grid(num_ctas: int) -> bool:
+    return guard_or_false(num_ctas <= 256)
 
 
 def cdiv(a: int, b: int) -> int:
@@ -1143,7 +1148,10 @@ def chunk_kda_fwd(
     # The fused and unfused paths round differently, so a sequence prefilled alone
     # (small grid) and in a batch (large grid) would differ; batch-invariant mode
     # keeps the unfused path for every batch.
-    _small_grid = _B * _NT_pr * _H_pr <= 256 and not is_batch_invariant_mode_enabled()
+    _small_grid = (
+        _is_small_kda_grid(_B * _NT_pr * _H_pr)
+        and not is_batch_invariant_mode_enabled()
+    )
     w, u, _, kg, Aqk, _ = chunk_kda_fwd_intra(
         q=q,
         k=k,
@@ -1172,6 +1180,7 @@ def chunk_kda_fwd(
         track_state=track_state,
         track_chunk_idx=track_chunk_idx,
         chunk_offsets=chunk_offsets,
+        **({"inplace_v_new": True} if not is_intel else {}),
     )
     del w, u, kg
 
