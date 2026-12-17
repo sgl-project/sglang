@@ -159,8 +159,10 @@ from sglang.srt.parser.template_detection import (
 )
 from sglang.srt.sampling.sampling_params import (
     ANSWER_FRAME_OFF,
+    get_request_reasoning_gated_ebnf,
     set_request_answer_frame,
     set_request_reasoning_end_token_ids,
+    set_request_reasoning_gated_ebnf,
     set_request_reasoning_in_grammar,
     set_request_reasoning_open,
 )
@@ -634,6 +636,11 @@ class OpenAIServingChat(OpenAIServingBase):
     """Handler for /v1/chat/completions requests"""
 
     _default_sampling_params_logged = False
+    # Whether the reasoning parser splits the output at the think-end token ids.
+    # It splits the text, so a spelled </think> ends the reasoning there, as the
+    # whole-turn glm47 grammar does; the post-reasoning variant ends it only at
+    # the token ids. Until output ids reach the parser, the variant stays off.
+    _reasoning_parser_splits_at_token_ids = False
 
     async def handle_request(self, request, raw_request):
         if self._doc_splitter is not None:
@@ -1769,6 +1776,9 @@ class OpenAIServingChat(OpenAIServingBase):
         set_request_reasoning_end_token_ids(
             sampling_params, processed_messages.reasoning_end_token_ids
         )
+        set_request_reasoning_gated_ebnf(
+            sampling_params, processed_messages.reasoning_gated_ebnf
+        )
         self._set_answer_frame_off(sampling_params)
         set_request_reasoning_open(
             sampling_params,
@@ -1856,6 +1866,10 @@ class OpenAIServingChat(OpenAIServingBase):
                 or request.return_token_ids
                 or self._should_return_input_ids(request)
             ),
+        )
+        # The tokenizer manager drops the custom_params copy and inserts this one.
+        adapted_request.reasoning_gated_ebnf = get_request_reasoning_gated_ebnf(
+            sampling_params.get("custom_params")
         )
         if (
             raw_request is not None
@@ -2304,6 +2318,7 @@ class OpenAIServingChat(OpenAIServingBase):
         ) and (self.reasoning_parser is None)
         tool_call_constraint = None
         template_tool_parser = None
+        reasoning_gated_ebnf = None
         tool_call_stop = None
 
         # A grammar reaching its terminal state ends generation regardless of
@@ -2316,16 +2331,8 @@ class OpenAIServingChat(OpenAIServingBase):
             and not any(tool.function.strict for tool in effective_tools)
         )
         if glm_constraint:
-            enable_thinking = (request.chat_template_kwargs or {}).get(
-                "enable_thinking"
-            )
-            parser = FunctionCallParser(effective_tools, self.tool_call_parser)
-            tool_call_constraint = parser.get_structure_constraint(
-                request.tool_choice,
-                parallel_tool_calls=request.parallel_tool_calls,
-                thinking_mode=(
-                    True if enable_thinking is None else bool(enable_thinking)
-                ),
+            tool_call_constraint, reasoning_gated_ebnf = self._glm47_tool_constraint(
+                request, effective_tools, thinking_mode=thinking_mode
             )
 
         required_parsed_natively = glm_constraint
@@ -2431,6 +2438,7 @@ class OpenAIServingChat(OpenAIServingBase):
             configure_response_template_request(request)
             result.uses_response_template = True
         result.tool_call_constraint = tool_call_constraint
+        result.reasoning_gated_ebnf = reasoning_gated_ebnf
         result.require_reasoning = thinking_mode
         if template_tool_parser is not None and result.uses_response_template:
             self._record_template_tool_call_grammar(
@@ -2463,6 +2471,76 @@ class OpenAIServingChat(OpenAIServingBase):
                 )
             result.reasoning_end_token_ids = list(token_ids)
         return result
+
+    def _glm47_tool_constraint(
+        self,
+        request: ChatCompletionRequest,
+        tools: List[Tool],
+        *,
+        thinking_mode: bool,
+    ) -> tuple[Optional[ToolCallConstraint], Optional[Callable[[], Optional[str]]]]:
+        """The glm47 whole-turn tool grammar, and a builder of its
+        post-reasoning variant.
+
+        The grammar matches the end of the reasoning as the text `</think>`,
+        which ordinary tokens can spell. A grammar backend that ends the
+        reasoning at the token ids applies the variant after them instead; it
+        is built only for a request that reaches the engine."""
+        enable_thinking = (request.chat_template_kwargs or {}).get("enable_thinking")
+        grammar_thinking = True if enable_thinking is None else bool(enable_thinking)
+        parser = FunctionCallParser(tools, self.tool_call_parser)
+        constraint = parser.get_structure_constraint(
+            request.tool_choice,
+            parallel_tool_calls=request.parallel_tool_calls,
+            thinking_mode=grammar_thinking,
+        )
+        # The variant needs all of these; otherwise the whole-turn grammar
+        # stays in charge:
+        # - a reasoning parser, which sets up the token-id gate, and that
+        #   splits the output where the gate does (at the token ids);
+        # - a parser that runs (separate_reasoning), or nothing would split there;
+        # - tool_choice "auto": the gated reasoning phase is unconstrained, so a
+        #   forced tool call ("required" or named) would no longer be guaranteed;
+        # - output that the grammar, require_reasoning and the parser all open in
+        #   the reasoning: a continued prefix that holds the think end does not.
+        if (
+            constraint is None
+            or constraint[0] != "full_assistant_ebnf"
+            or self.reasoning_parser is None
+            or not self._reasoning_parser_splits_at_token_ids
+            or not request.separate_reasoning
+            or request.tool_choice != "auto"
+            or not (grammar_thinking and thinking_mode)
+            or self._continued_prefix_closed_reasoning(request)
+        ):
+            return constraint, None
+
+        def reasoning_gated_ebnf() -> Optional[str]:
+            gated = parser.get_structure_constraint(
+                request.tool_choice,
+                parallel_tool_calls=request.parallel_tool_calls,
+                thinking_mode=False,
+            )
+            return gated[1] if gated is not None else None
+
+        return constraint, reasoning_gated_ebnf
+
+    def _continued_prefix_closed_reasoning(
+        self, request: ChatCompletionRequest
+    ) -> bool:
+        """Whether a continue_final_message prefix already holds the think end,
+        so the output does not open in the reasoning: the reasoning parser reads
+        the prefix that way, while require_reasoning may still say it is open."""
+        if not (
+            request.continue_final_message
+            and request.messages
+            and request.messages[-1].role == "assistant"
+        ):
+            return False
+        think_end = (
+            getattr(self._reasoning_detector, "think_end_token", None) or "</think>"
+        )
+        return think_end in request.continuation_prefix()
 
     def _apply_request_defaults(self, request: ChatCompletionRequest) -> None:
         """Reject a request-supplied chat_template, then settle the thinking and

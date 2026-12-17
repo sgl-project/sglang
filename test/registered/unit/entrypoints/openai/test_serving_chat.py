@@ -78,6 +78,7 @@ from sglang.srt.parser.template_manager import TemplateManager
 from sglang.srt.runtime_context import get_context, publish, reset_context
 from sglang.srt.sampling.sampling_params import (
     ANSWER_FRAME_OFF,
+    REQUEST_REASONING_GATED_EBNF_KEY,
     get_request_answer_frame,
     get_request_reasoning_in_grammar,
     get_request_reasoning_open,
@@ -422,6 +423,12 @@ class TestPythonChatTemplateSegments(CustomTestCase):
             "<|assistant|><think>reason</think>answer<|assistant|><think>"
         )
         self.assertEqual(result.prompt_ids[-len(suffix) :], suffix)
+
+
+_GLM47_ALPHA_TOOL = {
+    "type": "function",
+    "function": {"name": "alpha", "parameters": {"type": "object"}},
+}
 
 
 class ServingChatTestCase(CustomTestCase):
@@ -2270,6 +2277,187 @@ class ServingChatTestCase(CustomTestCase):
         self.assertEqual(
             second_tools, [tool.function.model_dump() for tool in req.tools]
         )
+
+    def _glm47_chat(self, *, splits_at_token_ids=None):
+        self.template_manager.chat_template_name = None
+        self.template_manager.jinja_template_content_format = "string"
+        self.template_manager.reasoning_config = ReasoningToggleConfig(
+            toggle_param="enable_thinking", default_enabled=True
+        )
+        self.chat.reasoning_parser = "glm45"
+        self.chat.tool_call_parser = "glm47"
+        if splits_at_token_ids is not None:
+            self.chat._reasoning_parser_splits_at_token_ids = splits_at_token_ids
+        self.tm.tokenizer.apply_chat_template.return_value = [1, 2, 3]
+
+    def _glm47_adapted(self, **request_kwargs):
+        request_kwargs.setdefault(
+            "messages", [{"role": "user", "content": "Call alpha."}]
+        )
+        request = ChatCompletionRequest(
+            model="x",
+            tools=[_GLM47_ALPHA_TOOL],
+            custom_params={REQUEST_REASONING_GATED_EBNF_KEY: "root ::= x"},
+            **request_kwargs,
+        )
+        with patch("sglang.srt.entrypoints.openai.serving_chat.generate_chat_conv"):
+            adapted, _ = self.chat._convert_to_internal_request(
+                request, self.fastapi_request
+            )
+        params = adapted.sampling_params
+        self.assertTrue(params["ebnf_full_assistant"])
+        variant = params["custom_params"].get(REQUEST_REASONING_GATED_EBNF_KEY)
+        self.assertEqual(adapted.reasoning_gated_ebnf, variant)
+        return adapted, variant
+
+    def test_glm47_chat_keeps_the_whole_turn_grammar_with_a_text_parser(self):
+        """The chat reasoning parser splits at the </think> text, as the
+        whole-turn grammar does. The post-reasoning variant would let the
+        reasoning spell that text, and the parser would split there, so the
+        request keeps the whole-turn grammar; a client copy is still dropped."""
+        # The default chat handler, whose reasoning parser splits the text.
+        self.assertIs(OpenAIServingChat._reasoning_parser_splits_at_token_ids, False)
+        self._glm47_chat()
+        adapted, variant = self._glm47_adapted()
+        self.assertTrue(adapted.require_reasoning)
+        self.assertIsNone(variant)
+        whole = Grammar.from_ebnf(adapted.sampling_params["ebnf"])
+        self.assertTrue(
+            _is_grammar_accept_string(whole, "plan</think><tool_call>alpha</tool_call>")
+        )
+
+    def test_glm47_forced_tool_call_keeps_the_whole_turn_grammar(self):
+        """The gated reasoning phase is unconstrained, so EOS before </think>
+        would end a required or named tool choice with no call. The whole-turn
+        grammar forbids any stop before </think> and a tool call."""
+        self._glm47_chat(splits_at_token_ids=True)
+        call = "<tool_call>alpha</tool_call>"
+        for tool_choice in (
+            "required",
+            ToolChoice(function=ToolChoiceFuncName(name="alpha")),
+        ):
+            with self.subTest(tool_choice=tool_choice):
+                adapted, variant = self._glm47_adapted(tool_choice=tool_choice)
+                self.assertIsNone(variant)
+                whole = Grammar.from_ebnf(adapted.sampling_params["ebnf"])
+                self.assertTrue(_is_grammar_accept_string(whole, "plan</think>" + call))
+                self.assertFalse(_is_grammar_accept_string(whole, "plan"))
+                self.assertFalse(_is_grammar_accept_string(whole, "plan</think>"))
+
+    def test_glm47_post_reasoning_grammar_guards(self):
+        """The variant is attached only when the parser runs, the output opens in
+        the reasoning, and the constraint is the whole-turn EBNF."""
+        self._glm47_chat(splits_at_token_ids=True)
+        tool = Tool.model_validate(_GLM47_ALPHA_TOOL)
+
+        def build(constraint=None, **request_kwargs):
+            request_kwargs.setdefault(
+                "messages", [{"role": "user", "content": "Call alpha."}]
+            )
+            request = ChatCompletionRequest(
+                model="x", tools=[_GLM47_ALPHA_TOOL], **request_kwargs
+            )
+            if constraint is None:
+                return self.chat._glm47_tool_constraint(
+                    request, [tool], thinking_mode=True
+                )[1]
+            with patch.object(
+                FunctionCallParser, "get_structure_constraint", return_value=constraint
+            ):
+                return self.chat._glm47_tool_constraint(
+                    request, [tool], thinking_mode=True
+                )[1]
+
+        def continued(prefix):
+            return [
+                {"role": "user", "content": "Call alpha."},
+                {"role": "assistant", "content": prefix},
+            ]
+
+        self.assertIsNotNone(build())
+        self.assertIsNotNone(
+            build(messages=continued("still thinking"), continue_final_message=True)
+        )
+        for name, kwargs in (
+            # Nothing would split the output where the gate ends the reasoning.
+            ("separate_reasoning=False", {"separate_reasoning": False}),
+            # The prefix closed the reasoning, so the output opens in the answer.
+            (
+                "continued prefix closed the reasoning",
+                {
+                    "messages": continued("done</think>Calling"),
+                    "continue_final_message": True,
+                },
+            ),
+            # Not the whole-turn EBNF: there is no reasoning to take out.
+            ("not full_assistant_ebnf", {"constraint": ("ebnf", 'root ::= "x"')}),
+        ):
+            with self.subTest(name):
+                self.assertIsNone(build(**kwargs))
+
+    def test_glm47_request_carries_the_post_reasoning_grammar(self):
+        """With reasoning on and a reasoning parser that splits at the token
+        ids, the whole-turn glm47 grammar travels with its post-reasoning
+        variant, which only a reasoning grammar backend uses.
+
+        Without both thinking signals the request carries no variant, and a
+        client cannot inject one.
+        """
+        self.chat._reasoning_parser_splits_at_token_ids = True
+        self.template_manager.chat_template_name = None
+        self.template_manager.jinja_template_content_format = "string"
+        self.template_manager.reasoning_config = ReasoningToggleConfig(
+            toggle_param="enable_thinking", default_enabled=True
+        )
+        self.chat.reasoning_parser = "glm45"
+        self.chat.tool_call_parser = "glm47"
+        self.tm.tokenizer.apply_chat_template.return_value = [1, 2, 3]
+        tool = {
+            "type": "function",
+            "function": {"name": "alpha", "parameters": {"type": "object"}},
+        }
+        cases = (
+            ("reasoning", None, "glm45", True),
+            ("enable_thinking=False", {"enable_thinking": False}, "glm45", False),
+            # Falsy but not False: the template config opens the reasoning
+            # while the grammar does not, so the grammar alone stays in charge.
+            ("enable_thinking=0", {"enable_thinking": 0}, "glm45", False),
+            # Without a reasoning parser nothing gates the reasoning by token ids.
+            ("no reasoning parser", None, None, False),
+        )
+        for name, kwargs, reasoning_parser, gated in cases:
+            with self.subTest(name):
+                self.chat.reasoning_parser = reasoning_parser
+                request = ChatCompletionRequest(
+                    model="x",
+                    messages=[{"role": "user", "content": "Call alpha."}],
+                    tools=[tool],
+                    chat_template_kwargs=kwargs,
+                    custom_params={REQUEST_REASONING_GATED_EBNF_KEY: "root ::= x"},
+                )
+                with patch(
+                    "sglang.srt.entrypoints.openai.serving_chat.generate_chat_conv"
+                ):
+                    adapted, _ = self.chat._convert_to_internal_request(
+                        request, self.fastapi_request
+                    )
+                params = adapted.sampling_params
+                self.assertTrue(params["ebnf_full_assistant"])
+                variant = params["custom_params"].get(REQUEST_REASONING_GATED_EBNF_KEY)
+                # The tokenizer manager inserts the variant from this field.
+                self.assertEqual(adapted.reasoning_gated_ebnf, variant)
+                if not gated:
+                    self.assertIsNone(variant)
+                    continue
+                self.assertTrue(adapted.require_reasoning)
+                whole, answer = (
+                    Grammar.from_ebnf(params["ebnf"]),
+                    Grammar.from_ebnf(variant),
+                )
+                call = "<tool_call>alpha</tool_call>"
+                self.assertTrue(_is_grammar_accept_string(whole, "plan</think>" + call))
+                self.assertTrue(_is_grammar_accept_string(answer, call))
+                self.assertFalse(_is_grammar_accept_string(answer, "</think>" + call))
 
     def test_xgrammar_tag_omits_reasoning_when_parser_owns_it(self):
         """ReasonerGrammarBackend owns the thinking prefix when a parser is set."""

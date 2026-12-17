@@ -702,6 +702,8 @@ class OpenAIServingResponses(OpenAIServingChat):
                             sampling_params,
                             processed_messages.reasoning_end_token_ids,
                         )
+                        # No reasoning_gated_ebnf: the reasoning parser here splits
+                        # at the </think> text, as the whole-turn grammar does.
                     self._set_answer_frame_off(sampling_params)
                     # _process_messages set skip_special_tokens on a chat_request
                     # we then discard, so re-apply it to the engine sampling dict.

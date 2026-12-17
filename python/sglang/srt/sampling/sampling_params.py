@@ -16,7 +16,7 @@
 import copy
 import logging
 import math
-from typing import Any, Dict, List, Optional, Sequence, Set, Union
+from typing import Any, Callable, Dict, List, Optional, Sequence, Set, Union
 
 import msgspec
 
@@ -209,6 +209,71 @@ def validate_custom_params(custom_params: Any) -> None:
             "custom_params must be an object whose values are scalars, "
             f"lists of scalars, or objects of scalars: {e}"
         ) from None
+
+
+# Private transport, like the reasoning terminator above: a whole-turn EBNF
+# (ebnf_full_assistant) without its reasoning, for a grammar backend that ends
+# the reasoning at the think-end token ids instead of at their text.
+REQUEST_REASONING_GATED_EBNF_KEY = "__sglang_reasoning_gated_ebnf"
+
+
+def get_request_reasoning_gated_ebnf(
+    custom_params: Optional[Dict[str, CustomParamValue]],
+) -> Optional[str]:
+    if not isinstance(custom_params, dict):
+        return None
+    ebnf = custom_params.get(REQUEST_REASONING_GATED_EBNF_KEY)
+    return ebnf if isinstance(ebnf, str) and ebnf else None
+
+
+def set_request_reasoning_gated_ebnf(
+    sampling_params: Dict, build_ebnf: Optional[Callable[[], Optional[str]]]
+) -> None:
+    """Attach the post-reasoning variant of the request's whole-turn EBNF.
+
+    Removes any client-supplied value, and builds and attaches the variant
+    only when the request still carries a whole-turn EBNF."""
+    custom_params = sampling_params.get("custom_params")
+    ebnf = None
+    if build_ebnf is not None and sampling_params.get("ebnf_full_assistant") is True:
+        ebnf = build_ebnf()
+    keep = ebnf is not None
+    if not keep and not (
+        isinstance(custom_params, dict)
+        and REQUEST_REASONING_GATED_EBNF_KEY in custom_params
+    ):
+        return
+    custom_params = dict(custom_params or {})
+    if keep:
+        custom_params[REQUEST_REASONING_GATED_EBNF_KEY] = ebnf
+    else:
+        del custom_params[REQUEST_REASONING_GATED_EBNF_KEY]
+    sampling_params["custom_params"] = custom_params
+
+
+# custom_params keys that only the server may set. The tokenizer manager drops
+# a client's copy at ingress and inserts the serving layer's value from a
+# server-side GenerateReqInput field.
+SERVER_ONLY_CUSTOM_PARAMS = (REQUEST_REASONING_GATED_EBNF_KEY,)
+
+
+def strip_server_only_custom_params(sampling_params: Dict) -> Dict:
+    """Return ``sampling_params`` without any server-only custom_params key.
+
+    Copies only when there is something to drop; a malformed custom_params is
+    left for validation to reject."""
+    custom_params = sampling_params.get("custom_params")
+    if not isinstance(custom_params, dict) or not any(
+        key in custom_params for key in SERVER_ONLY_CUSTOM_PARAMS
+    ):
+        return sampling_params
+    sampling_params = dict(sampling_params)
+    sampling_params["custom_params"] = {
+        key: value
+        for key, value in custom_params.items()
+        if key not in SERVER_ONLY_CUSTOM_PARAMS
+    }
+    return sampling_params
 
 
 def validate_n(n: Any) -> int:
