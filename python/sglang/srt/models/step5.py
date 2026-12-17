@@ -58,7 +58,7 @@ from sglang.srt.layers.vocab_parallel_embedding import (
     ParallelLMHead,
     VocabParallelEmbedding,
 )
-from sglang.srt.managers.mm_utils import general_mm_embed_routine, pad_mm_tokens
+from sglang.srt.managers.mm_utils import pad_mm_tokens, prepare_mm_inputs
 from sglang.srt.managers.req_types import MultimodalDataItem, MultimodalInputs
 from sglang.srt.model_executor.forward_batch_info import ForwardBatch
 from sglang.srt.model_executor.forward_context import get_attn_backend
@@ -1008,20 +1008,35 @@ class Step5ForConditionalGeneration(nn.Module):
         forward_batch: ForwardBatch,
         input_embeds: torch.Tensor | None = None,
     ):
-        if (
-            self.vision_model is None
-            or input_embeds is not None
-            or not forward_batch.contains_mm_inputs()
-        ):
-            return self.language_model(
-                input_ids, positions, forward_batch, input_embeds
+        if self.vision_model is not None and forward_batch.contains_mm_inputs():
+            mm_embeds = prepare_mm_inputs(
+                input_ids,
+                forward_batch,
+                self.language_model,
+                {"positions": positions},
+                None,
+                {Modality.IMAGE: self.get_image_feature},
             )
-        return general_mm_embed_routine(
-            input_ids=input_ids,
-            forward_batch=forward_batch,
-            language_model=self.language_model,
-            data_embedding_funcs={Modality.IMAGE: self.get_image_feature},
-            positions=positions,
+            if mm_embeds is not None:
+                if (
+                    forward_batch.replace_embeds is not None
+                    and forward_batch.replace_positions is not None
+                ):
+                    mm_embeds[forward_batch.replace_positions] = (
+                        forward_batch.replace_embeds.to(mm_embeds.dtype)
+                    )
+                    if (
+                        forward_batch.mm_input_embeds is not None
+                        and forward_batch.mm_input_embeds is not mm_embeds
+                    ):
+                        forward_batch.mm_input_embeds[
+                            forward_batch.replace_positions
+                        ] = forward_batch.replace_embeds.to(
+                            forward_batch.mm_input_embeds.dtype
+                        )
+                input_embeds = mm_embeds
+        return self.language_model(
+            input_ids, positions, forward_batch, input_embeds
         )
 
     def load_weights(self, weights: Iterable[tuple[str, torch.Tensor]]) -> set[str]:
