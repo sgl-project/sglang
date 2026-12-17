@@ -74,6 +74,8 @@ class EaglePostVerifyGraphs:
         # SGLANG_PERFLL_RS_D1 (enable_rs_d1): the graph also writes the draft extend runner's
         # inputs, which then ride at the end of the draft-extend outputs
         self._rs_d1: Optional[SimpleNamespace] = None
+        # GLUE5 (worker-set): (batch, slot, main_done) -> composed launch for this round, or None
+        self.g5_hook: Optional[Callable] = None
         if _BONUS_DTYPE is torch.int64:
             logger.info(
                 "PERF-LL step5a: the post-verify graph writes the bonus tokens as int64"
@@ -150,6 +152,7 @@ class EaglePostVerifyGraphs:
                 staged, batch, verify_input, logits_output, max_top_k
             ),
             sim_max_len=verify_input.max_tree_depth,
+            g5=None if self.g5_hook is None else (lambda slot, done: self.g5_hook(batch, slot, done)),
         )
         if outputs is not None:
             self.next_draft = self._graphs.last_slot.next_draft
@@ -238,6 +241,8 @@ class EaglePostVerifyGraphs:
             os.environ.get("SGLANG_Q38_RACE_ARGMAX", "0"),
             os.environ.get("SGLANG_Q38_TOP20_V2", "0"),
             os.environ.get("SGLANG_TAIL1_TOP20", "0"),
+            # GLUE5: "0" = this arm's graphs leave the draft extend inputs to its runner (stock)
+            os.environ.get("SGLANG_GLUE5_RSD1", "1"),
         )
 
     def _make_slot(
@@ -288,7 +293,9 @@ class EaglePostVerifyGraphs:
             ),
             extend_inputs=(
                 None
-                if self._rs_d1 is None or "write_window" not in staged
+                if self._rs_d1 is None
+                or "write_window" not in staged
+                or os.environ.get("SGLANG_GLUE5_RSD1", "1") == "0"
                 else self._extend_inputs_for(
                     num_requests=len(batch.seq_lens),
                     width=verify_input.draft_token_num,
@@ -494,7 +501,7 @@ class _PostVerifyGraphs:
         self.last_slot: Optional[SimpleNamespace] = None
 
     def run(
-        self, *, key: tuple, inputs: dict, make_slot: Callable, sim_max_len: int
+        self, *, key: tuple, inputs: dict, make_slot: Callable, sim_max_len: int, g5=None
     ) -> Optional[tuple]:
         state = self._states.get(key)
         if state is None:
@@ -549,12 +556,18 @@ class _PostVerifyGraphs:
                 "track_indices" in slot.staged, slot.load_plan is not None,
             )
             slot.replay_attested = True
+        # GLUE5: this graph, the commit event, the draft extend and the next draft as one launch
+        composed = None if g5 is None else g5(slot, self._main_done)
         if host_trace.ENABLED:
             host_trace.gpu_mark(host_trace.PB)
-        slot.graph.replay()
+        if composed is None:
+            slot.graph.replay()
+        else:
+            composed.launch()
         if host_trace.ENABLED:
             host_trace.gpu_mark(host_trace.PE)
-        self._main_done.record()
+        if composed is None:
+            self._main_done.record()
         self._side_stream.wait_event(self._main_done)
         with torch.cuda.stream(self._side_stream):
             slot.commit_graph.replay()
@@ -637,7 +650,9 @@ class _PostVerifyGraphs:
             self._main_done, self._commit_done = torch.cuda.Event(), torch.cuda.Event()
             if self.presize is not None:
                 presize = self.presize(slot)
-        graph = torch.cuda.CUDAGraph()
+        from sglang.srt.speculative.g5_compose import KEEP as _G5_KEEP
+
+        graph = torch.cuda.CUDAGraph(keep_graph=_G5_KEEP)
         with graph_capture(stream=torch.cuda.current_stream()) as ctx:
             with torch.cuda.graph(
                 graph,

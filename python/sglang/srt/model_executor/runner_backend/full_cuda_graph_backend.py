@@ -208,7 +208,10 @@ class FullCudaGraphBackend(BaseCudaGraphBackend):
             self._reuse_output_buffer = self._output_buffer is not None
         del warmup_output
 
-        graph = torch.cuda.CUDAGraph(keep_graph=True) if lowm else torch.cuda.CUDAGraph()
+        from sglang.srt.speculative.g5_compose import KEEP as _G5_KEEP
+
+        # GLUE5 SGLANG_GLUE5_KEEP: the raw graph stays for composition as a child graph
+        graph = torch.cuda.CUDAGraph(keep_graph=True) if lowm or _G5_KEEP else torch.cuda.CUDAGraph()
         # GLUE3 probe SGLANG_Q38_G3_GDUMP=<dir>: TP0 writes each captured graph as a verbose DOT file
         gdump = os.environ.get("SGLANG_Q38_G3_GDUMP", "") if get_parallel().tp_rank == 0 else ""
         if gdump:
