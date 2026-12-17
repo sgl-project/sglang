@@ -836,6 +836,76 @@ class QwenImageEditPlus_2511_PipelineConfig(QwenImageEditPlusPipelineConfig):
     dit_config: DiTConfig = field(default_factory=QwenImageEditPlus_2511_DitConfig)
 
 
+def marigold_albedo_to_srgb(frames: torch.Tensor) -> torch.Tensor:
+    """Marigold V2 albedo post-process: the decoder emits linear RGB in [0, 1]."""
+    return torch.where(
+        frames <= 0.0031308,
+        frames * 12.92,
+        1.055 * frames.clamp(min=0.0031308) ** (1.0 / 2.4) - 0.055,
+    )
+
+
+_MARIGOLD_POSTPROCESS = {"albedo": marigold_albedo_to_srgb}
+
+
+@dataclass
+class QwenImageTatamiPipelineConfig(QwenImageEditPlusPipelineConfig):
+    """Single-step image-to-map LoRAs for Qwen-Image-Edit (Comfy Tatami).
+
+    The input image latent is the sample itself: no noise, no reference tokens,
+    no text encoder and no CFG.
+    """
+
+    # ComfyUI conditioning file holding the prompt embedding of every request.
+    prompt_embeds_path: str | None = None
+    marigold_prediction: str = "albedo"
+
+    def __post_init__(self):
+        if self.marigold_prediction not in _MARIGOLD_POSTPROCESS:
+            raise ValueError(
+                f"Unsupported marigold_prediction {self.marigold_prediction!r}; "
+                f"supported: {sorted(_MARIGOLD_POSTPROCESS)}"
+            )
+
+    def calculate_condition_image_size(self, image, width, height) -> None:
+        # only the text encoder reads the resized condition image
+        return None
+
+    def calculate_vae_image_size(self, image, width, height) -> tuple[int, int]:
+        multiple_of = self.get_vae_scale_factor() * 2
+        return width // multiple_of * multiple_of, height // multiple_of * multiple_of
+
+    def preprocess_vae_image(self, batch, vae_image_processor):
+        images = batch.condition_image
+        if len(images) != 1:
+            raise ValueError(f"Expected one input image, got {len(images)}")
+        image = images[0]
+        # The output has the input's size unless the request asks for another one.
+        explicit_fields = set(batch.extra.get("explicit_fields", []))
+        size = self.calculate_vae_image_size(
+            image,
+            batch.width if "width" in explicit_fields else image.width,
+            batch.height if "height" in explicit_fields else image.height,
+        )
+        batch.vae_image = [
+            preprocess_image(image, device=get_local_torch_device(), size=size)
+        ]
+        batch.vae_image_sizes = [size]
+        return batch
+
+    def prepare_sigmas(self, sigmas, num_inference_steps):
+        # The LoRAs are trained for one step at this fixed timestep.
+        return [0.5] if sigmas is None else sigmas
+
+    def prepare_pos_cond_kwargs(self, batch, device, rotary_emb, dtype):
+        return self._prepare_cond_kwargs(
+            batch, batch.prompt_embeds, rotary_emb, device, dtype, negative=False
+        )
+
+    def post_decoding(self, frames, server_args):
+        return _MARIGOLD_POSTPROCESS[self.marigold_prediction](frames)
+
+
 @dataclass
 class QwenImageLayeredPipelineConfig(QwenImageEditPipelineConfig):
     resolution: int = 640

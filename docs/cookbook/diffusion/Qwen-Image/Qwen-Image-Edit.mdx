@@ -260,6 +260,27 @@ sglang generate \
 
 Measured on one RTX PRO 6000 Blackwell (the RTX 5090 architecture) for a 1024x1024 edit: `Q4_K_M` (12.0 GiB) runs with the DiT resident at an 18.9 GB peak, 26.2 dB PSNR against BF16 with the same seed.
 
+#### 4.2.5 Texture to PBR map with Comfy Tatami
+
+[Comfy Tatami](https://huggingface.co/Comfy-Org/Comfy-Tatami) is a set of LoRAs for `Qwen/Qwen-Image-Edit-2509` that turn a texture image into PBR maps in one step. Each LoRA ships its own VAE decoder and a precomputed prompt embedding, so it runs on `QwenImageTatamiPipeline` instead of the edit pipeline: no text encoder is loaded, the encoded image is the starting sample, and there is no CFG. Only the basecolor map is supported.
+
+```json tatami_basecolor.json
+{
+  "prompt_embeds_path": "<Comfy-Tatami>/embeddings/marigold_v2_albedo_conditioning.safetensors",
+  "marigold_prediction": "albedo"
+}
+```
+
+```shell Command
+sglang serve --model-path Qwen/Qwen-Image-Edit-2509 \
+  --pipeline-class-name QwenImageTatamiPipeline \
+  --pipeline-config-path tatami_basecolor.json \
+  --lora-path <Comfy-Tatami>/loras/comfy_tatami_basecolor.safetensors \
+  --component-weights-paths.vae <Comfy-Tatami>/vae/marigold_v2_albedo_vae.safetensors
+```
+
+Send the texture to `/v1/images/edits`; the prompt is ignored. The map has the input's size (rounded down to a multiple of 16) unless the request sets one, and is returned as PNG. Measured on one H100: 50.2 dB PSNR against ComfyUI's `image_tatami_i2mat` workflow with the BF16 DiT and Seamless Tiling off, 0.3 s per 1024x1024 map, 47 GB peak GPU memory. Seamless tiling is not implemented.
+
 ## 5. Benchmark
 
 Test Environment:

@@ -6,12 +6,17 @@ from diffusers.image_processor import VaeImageProcessor
 from sglang.multimodal_gen.configs.pipeline_configs.qwen_image import (
     QwenImageEditPlusPipelineConfig,
     QwenImagePipelineConfig,
+    QwenImageTatamiPipelineConfig,
 )
 from sglang.multimodal_gen.configs.sample.qwenimage import (
     QwenImageEditPlusSamplingParams,
     QwenImageSamplingParams,
+    QwenImageTatamiSamplingParams,
 )
 from sglang.multimodal_gen.runtime.disaggregation.roles import RoleType
+from sglang.multimodal_gen.runtime.models.schedulers.scheduling_image_to_image_velocity import (
+    ImageToImageVelocityScheduler,
+)
 from sglang.multimodal_gen.runtime.pipelines_core import LoRAPipeline
 from sglang.multimodal_gen.runtime.pipelines_core.composed_pipeline_base import (
     ComposedPipelineBase,
@@ -20,8 +25,18 @@ from sglang.multimodal_gen.runtime.pipelines_core.diffusion_scheduler_utils impo
     calculate_linear_shift,
 )
 from sglang.multimodal_gen.runtime.pipelines_core.schedule_batch import Req
+from sglang.multimodal_gen.runtime.pipelines_core.stages.image_encoding import (
+    ImageVAEEncodingStage,
+)
+from sglang.multimodal_gen.runtime.pipelines_core.stages.input_validation import (
+    InputValidationStage,
+)
 from sglang.multimodal_gen.runtime.pipelines_core.stages.model_specific_stages.qwen_image_layered import (
     QwenImageLayeredBeforeDenoisingStage,
+)
+from sglang.multimodal_gen.runtime.pipelines_core.stages.model_specific_stages.qwen_image_tatami import (
+    CleanImageLatentPreparationStage,
+    PrecomputedPromptEmbedsStage,
 )
 from sglang.multimodal_gen.runtime.pipelines_core.stages.progressive_resolution.qwen_image import (
     QwenImageProgressiveDenoisingStage,
@@ -113,6 +128,49 @@ class QwenImageEditPlusPipeline(QwenImageEditPipeline):
     sampling_params_cls = QwenImageEditPlusSamplingParams
 
 
+class QwenImageTatamiPipeline(LoRAPipeline, ComposedPipelineBase):
+    """Texture image to PBR map in one step, for the Comfy Tatami LoRAs.
+
+    Reference: ComfyUI's image_tatami_i2mat workflow,
+    https://github.com/Comfy-Org/workflow_templates/blob/e52633be89a8079ed74e1bfe9b5226accfa2e00f/templates/image_tatami_i2mat.json
+    """
+
+    pipeline_name = "QwenImageTatamiPipeline"
+    pipeline_config_cls = QwenImageTatamiPipelineConfig
+    sampling_params_cls = QwenImageTatamiSamplingParams
+
+    # The prompt embedding is precomputed, so no text encoder is loaded.
+    _required_config_modules = ["transformer", "vae"]
+
+    def initialize_pipeline(self, server_args: ServerArgs):
+        self.modules["scheduler"] = ImageToImageVelocityScheduler()
+
+    def create_pipeline_stages(self, server_args: ServerArgs):
+        config = server_args.pipeline_config
+        if config.prompt_embeds_path is None:
+            raise ValueError(
+                f"{self.pipeline_name} needs prompt_embeds_path in the pipeline "
+                "config (--pipeline-config-path)"
+            )
+        self.add_stage(InputValidationStage())
+        self.add_stage(
+            PrecomputedPromptEmbedsStage(
+                prompt_embeds_path=config.prompt_embeds_path,
+                dtype=PRECISION_TO_TYPE[config.dit_precision],
+            )
+        )
+        self.add_stage(ImageVAEEncodingStage(vae=self.get_module("vae")))
+        self.add_stage(
+            CleanImageLatentPreparationStage(
+                scheduler=self.get_module("scheduler"),
+                transformer=self.get_module("transformer"),
+            )
+        )
+        self.add_standard_timestep_preparation_stage()
+        self.add_standard_denoising_stage()
+        self.add_standard_decoding_stage()
+
+
 def prepare_mu_layered(batch: Req, server_args: ServerArgs):
     base_seqlen = 256 * 256 / 16 / 16
     mu = (batch.image_latent.shape[1] / base_seqlen) ** 0.5
@@ -164,5 +222,6 @@ EntryClass = [
     QwenImagePipeline,
     QwenImageEditPipeline,
     QwenImageEditPlusPipeline,
+    QwenImageTatamiPipeline,
     QwenImageLayeredPipeline,
 ]
