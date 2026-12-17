@@ -532,6 +532,107 @@ class TestNonSpecDecodeGrammar(CustomTestCase):
         self.assertEqual(processor.metrics_reporter.num_generated_tokens, 0)
 
 
+class TestPrefillGrammar(CustomTestCase):
+    """Prefill advances the grammar before output commit, finish check, and KV release."""
+
+    def _make_prefill_inputs(self, grammar):
+        sp = SamplingParams(max_new_tokens=16, temperature=0)
+        sp.normalize(None)
+        req = Req(
+            rid="r",
+            origin_input_text="",
+            origin_input_ids=[1, 2, 3],
+            sampling_params=sp,
+        )
+        req.grammar = grammar
+        req.kv.holds_kv = True
+        batch = SimpleNamespace(
+            reqs=[req],
+            chunked_req=None,
+            decoding_reqs=None,
+            forward_mode=ForwardMode.EXTEND,
+            return_logprob=False,
+            return_hidden_states=False,
+            return_hidden_states_mode=None,
+            is_prefill_only=False,
+            spec_algorithm=SimpleNamespace(is_none=lambda: True),
+            spec_info=None,
+            batch_size=lambda: 1,
+            forward_iter=1,
+            prefill_stats=None,
+            dp_cooperation_info=None,
+        )
+        result = GenerationBatchResult(
+            logits_output=LogitsProcessorOutput(next_token_logits=None),
+            next_token_ids=torch.tensor([8]),
+        )
+        return req, batch, result
+
+    def _run_prefill(self, grammar, *, pre_resolve: bool = False):
+        req, batch, result = self._make_prefill_inputs(grammar)
+        with (
+            patch.object(
+                SchedulerBatchResultProcessor, "_maybe_update_reasoning_tokens"
+            ),
+            patch(
+                "sglang.srt.managers.scheduler_components.request_retirer.release_kv_cache"
+            ) as release,
+            patch(
+                "sglang.srt.managers.scheduler_components.batch_result_processor.checkpoint_kv_cache"
+            ) as checkpoint,
+        ):
+            processor = _make_processor(self)
+            processor.tree_cache.finish = Mock()
+            if pre_resolve:
+                processor.resolve_output_ids(result, batch)
+            processor.process_batch_result_prefill(batch, result)
+        return req, result, processor, release, checkpoint
+
+    def test_grammar_terminating_token_finishes_prefill_step(self):
+        # Token 8 is in no stop set: only the grammar ends the request.
+        req, _result, processor, release, checkpoint = self._run_prefill(
+            _TerminateOnFirstToken(reject=False)
+        )
+
+        self.assertEqual(req.output_ids, [8])
+        self.assertEqual(req.grammar.accepted, [8])
+        self.assertIsInstance(req.finished_reason, FINISH_MATCHED_TOKEN)
+        self.assertEqual(req.finished_reason.matched, 8)
+        self.assertTrue(req.grammar.finished)
+        release.assert_called_once_with(req, processor.tree_cache, checkpoint=True)
+        checkpoint.assert_not_called()
+
+    def test_rejected_token_aborts_prefill_step_released_without_checkpoint(self):
+        req, _result, processor, release, checkpoint = self._run_prefill(
+            _TerminateOnFirstToken(reject=True)
+        )
+
+        self.assertEqual(req.output_ids, [])
+        self.assertIsInstance(req.finished_reason, FINISH_ABORT)
+        self.assertTrue(req.grammar.finished)
+        processor.tree_cache.finish.assert_called_once_with(
+            req.cache_request_handle, CacheRequestOutcome.ABORT
+        )
+        release.assert_called_once_with(req, processor.tree_cache, checkpoint=False)
+        checkpoint.assert_not_called()
+
+    def test_resolve_output_ids_prefill_rejection_propagates_to_retire(self):
+        req, result, processor, release, checkpoint = self._run_prefill(
+            _TerminateOnFirstToken(reject=True), pre_resolve=True
+        )
+
+        self.assertEqual(result.output_ids, [[]])
+        self.assertEqual(result.grammar_rejected_rows, [True])
+        self.assertEqual(req.output_ids, [])
+        self.assertIsInstance(req.finished_reason, FINISH_ABORT)
+        self.assertTrue(req.grammar.finished)
+        processor.tree_cache.finish.assert_called_once_with(
+            req.cache_request_handle, CacheRequestOutcome.ABORT
+        )
+        release.assert_called_once_with(req, processor.tree_cache, checkpoint=False)
+        checkpoint.assert_not_called()
+
+
 class TestDecodeHiddenStateRetention(CustomTestCase):
     def test_last_mode_multi_step_storage_stays_bounded(self):
         processor = _make_processor(self)
