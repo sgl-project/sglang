@@ -96,10 +96,22 @@ class DiffusionSuiteInfo:
     ]  # standalone files without configured estimate
 
 
+# LLaDA Image conditioning uses PrefillAdder and constructs SRT Req, which
+# initializes SchedulerReqTimeStats. Keep its cases and all shared coverage.
+_LLADA_PREFILL_PATHS = {
+    "python/sglang/srt/managers/scheduler_components/prefill_admission.py",
+    "python/sglang/srt/observability/req_time_stats.py",
+    "test/registered/unit/managers/test_prefill_adder.py",
+}
+
+
 def pr_model_families(paths: list[str]) -> set[str]:
     families = set()
     for path in paths:
         if path.startswith("docs/") and path.endswith((".md", ".mdx")):
+            continue
+        if path in _LLADA_PREFILL_PATHS:
+            families.add("llada_image")
             continue
         match = MODEL_MODULE.fullmatch(path)
         if not match:

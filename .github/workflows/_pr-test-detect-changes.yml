@@ -192,6 +192,12 @@ jobs:
               - ".github/workflows/_pr-test-simulator-gpu.yml"
               - "benchmark/simulator/**/!(*.md)"
               - "tools/sglang-simulator/**/!(*.md)"
+            # Skip only text-server monitoring, Ray and Mooncake transport helpers.
+            # LLaDA Image builds SRT Req, so req_time_stats and its dependencies
+            # still matter. New files and subdirectories default to running both lanes.
+            diffusion_observability: &diffusion_observability
+              - "python/sglang/srt/observability/!(cpu_monitor.py|mooncake_trace.py|ray_wrappers.py|request_dump.py|request_metrics_exporter.py)"
+              - "python/sglang/srt/observability/*/**"
             multimodal_gen:
               - ".github/actions/**"
               - ".github/workflows/pr-test.yml"
@@ -206,7 +212,7 @@ jobs:
               - "python/pyproject.toml"
               - "python/sglang/multimodal_gen/**/!(*.md|*.ipynb)"
               - "python/sglang/srt/model_executor/runner_backend_utils/breakable_cuda_graph/**"
-              - "python/sglang/srt/observability/**"
+              - *diffusion_observability
               - *shared_media
               - *diffusion_srt_models
               - *diffusion_kernel_paths
@@ -234,7 +240,7 @@ jobs:
               - "python/sglang/multimodal_gen/test/unit/!(test_comfyui_*|*.md|*.ipynb)"
               - "python/sglang/multimodal_gen/test/unit/**/*/!(*.md|*.ipynb)"
               - "python/sglang/srt/model_executor/runner_backend_utils/breakable_cuda_graph/**"
-              - "python/sglang/srt/observability/**"
+              - *diffusion_observability
               - *shared_media
               - *diffusion_srt_models
               - *diffusion_kernel_paths
