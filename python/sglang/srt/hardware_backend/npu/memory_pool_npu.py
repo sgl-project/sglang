@@ -1863,10 +1863,6 @@ class NPUDSATokenToKVPool(NPUMLATokenToKVPool):
         unquantized_kv = dtype in (torch.bfloat16, torch.float16)
         self.shard_index_k = index_k_follows_kv and get_parallel().attn_dcp_size > 1
         self.pd_index_k_with_kv = index_k_follows_kv and unquantized_kv
-        if self.shard_index_k and not unquantized_kv:
-            raise ValueError(
-                "Ascend DSA with sharded Index-K requires BF16 or FP16 KV."
-            )
         # Hybrid PD registration also queries the optional compressed-tail state.
         # Ascend currently only supports the uncompressed index layout above.
         self.kpool_use_compress = False
