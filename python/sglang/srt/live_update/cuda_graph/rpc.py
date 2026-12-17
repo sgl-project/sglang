@@ -34,11 +34,11 @@ import msgspec
 import torch
 
 from sglang.srt.live_update.cuda_graph import driver, rank, registry
-from sglang.srt.live_update.cuda_graph.probe import (
+from sglang.srt.live_update.cuda_graph.capture import probe
+from sglang.srt.live_update.cuda_graph.kernel_swap import (
     activation_pdl_canary,
     activation_site,
     canary,
-    probe,
     swap_from_probes,
 )
 from sglang.srt.live_update.cuda_graph.rank import control_gather as _gather

@@ -23,18 +23,20 @@ import torch
 import sglang.srt.live_update.cuda_graph.arguments as arguments
 import sglang.srt.live_update.cuda_graph.topology as topology
 from sglang.srt.live_update.cuda_graph import driver, native
+from sglang.srt.live_update.cuda_graph.capture import (
+    CapturedNode,
+    ReplayCheck,
+    capture_op_params,
+)
+from sglang.srt.live_update.cuda_graph.kernel_swap import activation_site
+from sglang.srt.live_update.cuda_graph.op_swap import stage_launch
 from sglang.srt.live_update.cuda_graph.planner import (
     launch_coverage_error,
     plan_graph_update,
 )
-from sglang.srt.live_update.cuda_graph.probe import (
-    CapturedNode,
-    ReplayCheck,
-    activation_site,
-    capture_op_params,
+from sglang.srt.live_update.cuda_graph.region_swap import (
     capture_region_templates,
     region_launch,
-    stage_launch,
 )
 from sglang.srt.live_update.cuda_graph.registry import (
     GraphEntry,

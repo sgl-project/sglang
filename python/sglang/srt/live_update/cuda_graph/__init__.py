@@ -22,10 +22,17 @@ Modules:
     arguments.py kernel ABI checks, owned argument buffers and per-site pointer rebinding
     topology.py  node ordering, dependency edits and replacement of linear node chains
     updater.py   CudaGraphUpdater: apply, verify, compact and undo a GraphPlan on the registered graphs
-    probe.py     operator-specific argument decoding and verification with throwaway captures
     step.py      GraphStep: local plans, adapter coverage, rollback history and build release
     rank.py      cross-rank preflight, collective synchronization, plan votes and apply rollback
     rpc.py       the development entry through Engine.collective_rpc until the /live_update route lands
+
+Probing and verification:
+
+    probe.py        stable adapter entry point for the helpers below
+    capture.py      shared launch probes, operator recapture, captured node chains and ReplayCheck
+    kernel_swap.py  KernelSwap construction, activation, stateful and collective canaries
+    op_swap.py      OpSwap canaries for whole operators, individual stages and collectives
+    region_swap.py  RegionSwap verification, dispatch templates, pointer rebinding and schedule checks
 
 Where it meets SGLang:
 

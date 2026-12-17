@@ -43,7 +43,7 @@ from sglang.srt.live_update.recorder import Stage
 from sglang.srt.live_update.scheduler import RankScheduler
 
 if TYPE_CHECKING:
-    from sglang.srt.live_update.cuda_graph.probe import ReplayCheck
+    from sglang.srt.live_update.cuda_graph.capture import ReplayCheck
     from sglang.srt.live_update.cuda_graph.updater import CudaGraphUpdater, GraphReceipt
 
 
