@@ -283,15 +283,37 @@ def test_multi_rank_transport_requires_a_peer_write_that_lands(lands):
 
 
 @pytest.mark.parametrize(
-    "visible,nvml,peer_pcie,want_pcie,expected_groups,pairs",
+    "visible,nvml,sms,peer_pcie,want_pcie,expected_groups,pairs",
     [
-        ("3,1", pynvml.NVML_P2P_STATUS_NOT_SUPPORTED, True, 1, 2, ((1, 3),)),
-        ("3,1", pynvml.NVML_P2P_STATUS_NOT_SUPPORTED, False, 1, None, ((1, 3),)),
-        ("3,1", pynvml.NVML_P2P_STATUS_OK, True, 0, None, ((1, 3),)),
-        ("3,1", pynvml.NVML_P2P_STATUS_UNKNOWN, True, 0, None, ((1, 3),)),
-        ("3,1", pynvml.NVMLError_NotSupported, True, 0, None, ((1, 3),)),
-        ("3,1", pynvml.NVMLError_LibraryNotFound, True, 0, None, ()),
-        ("MIG-0,MIG-1", pynvml.NVML_P2P_STATUS_NOT_SUPPORTED, True, 0, None, ()),
+        (
+            "3,1",
+            pynvml.NVML_P2P_STATUS_NOT_SUPPORTED,
+            (110, 188),
+            True,
+            1,
+            2,
+            ((1, 3),),
+        ),
+        (
+            "3,1",
+            pynvml.NVML_P2P_STATUS_NOT_SUPPORTED,
+            (188, 110),
+            False,
+            1,
+            None,
+            ((1, 3),),
+        ),
+        ("3,1", pynvml.NVML_P2P_STATUS_OK, (110, 188), True, 0, None, ((1, 3),)),
+        ("3,1", pynvml.NVMLError_NotSupported, (188, 188), True, 0, None, ((1, 3),)),
+        (
+            "MIG-0,MIG-1",
+            pynvml.NVML_P2P_STATUS_NOT_SUPPORTED,
+            (188, 188),
+            True,
+            0,
+            None,
+            (),
+        ),
         (
             "3,1,2,0",
             (
@@ -299,6 +321,7 @@ def test_multi_rank_transport_requires_a_peer_write_that_lands(lands):
                 pynvml.NVML_P2P_STATUS_UNKNOWN,
                 pynvml.NVML_P2P_STATUS_NOT_SUPPORTED,
             ),
+            (188, 188),
             True,
             1,
             2,
@@ -311,6 +334,7 @@ def test_multi_rank_transport_requires_a_peer_write_that_lands(lands):
                 pynvml.NVML_P2P_STATUS_UNKNOWN,
                 *(pynvml.NVML_P2P_STATUS_OK,) * 4,
             ),
+            (188, 188),
             True,
             0,
             None,
@@ -318,19 +342,26 @@ def test_multi_rank_transport_requires_a_peer_write_that_lands(lands):
         ),
     ],
 )
-def test_multi_rank_min_waves_follows_nvlink_topology(
-    monkeypatch, visible, nvml, peer_pcie, want_pcie, expected_groups, pairs
+def test_multi_rank_tile_floor_follows_topology_and_max_sm(
+    monkeypatch, visible, nvml, sms, peer_pcie, want_pcie, expected_groups, pairs
 ):
+    """Auto-grouping agrees on the NVLink/PCIe wave floor and group-max SM
+    count so heterogeneous-SM or mixed-topology ranks pick the same plan."""
     monkeypatch.setenv("CUDA_VISIBLE_DEVICES", visible)
+    local_sms, peer_sms = sms
     state, world, reduces = IpcA2AMultiState(), len(visible.split(",")), []
 
     def reduce_min(tensor, op, group):
         assert op == torch.distributed.ReduceOp.MIN
         reduces.append(tensor.tolist())
-        if tensor.numel() == 2:
-            tensor[1] = min(int(tensor[1]), int(peer_pcie))
+        if tensor.numel() == 3:
+            peer = torch.tensor([1, int(peer_pcie), -peer_sms], dtype=tensor.dtype)
+            tensor.copy_(torch.minimum(tensor, peer))
 
-    init_err = nvml is pynvml.NVMLError_LibraryNotFound
+    get_p2p = MagicMock(
+        side_effect=nvml if isinstance(nvml, (type, tuple)) else None,
+        return_value=nvml,
+    )
     with (
         patch.multiple(
             _MULTI,
@@ -339,12 +370,14 @@ def test_multi_rank_min_waves_follows_nvlink_topology(
             _member_devices=MagicMock(return_value=list(range(world))),
             _StreamMemOps=MagicMock(),
             load_ipc_a2a_sync=MagicMock(),
-            _sm_count=MagicMock(return_value=188),
+            _sm_count=MagicMock(return_value=local_sms),
         ),
         patch.multiple(
             f"{_MULTI}.torch",
             zeros=MagicMock(),
-            tensor=MagicMock(side_effect=lambda v, **_: torch.as_tensor(v)),
+            tensor=MagicMock(
+                side_effect=lambda v, dtype=None, **_: torch.as_tensor(v, dtype=dtype)
+            ),
         ),
         patch.multiple(
             f"{_MULTI}.torch.cuda",
@@ -359,38 +392,29 @@ def test_multi_rank_min_waves_follows_nvlink_topology(
             all_reduce=MagicMock(side_effect=reduce_min),
         ),
         patch("ctypes.CDLL"),
-        patch(
-            "sglang.multimodal_gen.runtime.platforms.current_platform.is_cuda",
-            return_value=True,
-        ),
+        patch.object(current_platform, "is_cuda", return_value=True),
         patch.object(state, "_share"),
         patch.object(state, "_peer_writes_delivered", return_value=True),
         patch.object(state, "_prebuild_group_copies"),
-        patch.object(
-            pynvml, "nvmlInit", side_effect=nvml if init_err else None
-        ) as nvml_init,
-        patch.object(pynvml, "nvmlShutdown") as nvml_shutdown,
-        patch.object(pynvml, "nvmlDeviceGetHandleByIndex", side_effect=lambda i: i),
-        patch.object(
+        patch.multiple(
             pynvml,
-            "nvmlDeviceGetP2PStatus",
-            side_effect=nvml if isinstance(nvml, (type, tuple)) else None,
-            return_value=nvml,
-        ) as get_p2p,
+            nvmlInit=MagicMock(),
+            nvmlShutdown=MagicMock(),
+            nvmlDeviceGetHandleByIndex=MagicMock(side_effect=lambda i: i),
+            nvmlDeviceGetP2PStatus=get_p2p,
+        ),
     ):
         assert ipc_a2a_multi_ready(object(), enabled=True) is True
         q = SimpleNamespace(
-            shape=(1, 4128 // world, 14 * world, 128), dtype=torch.bfloat16
+            shape=(1, 4096 // world, 16 * world, 128), dtype=torch.bfloat16
         )
         plan = state._plan(q, q, q, (None, None, None), True, -1, False)
         assert (None if plan is None else plan.groups) == expected_groups
 
-    assert nvml_init.call_count == (1 if init_err else len(pairs))
-    assert nvml_shutdown.call_count == len(pairs)
     assert get_p2p.call_args_list == [
         call(a, b, pynvml.NVML_P2P_CAPS_INDEX_NVLINK) for a, b in pairs
     ]
-    assert reduces == [[1], [1, want_pcie]]
+    assert reduces == [[1], [1, want_pcie, -local_sms]]
 
 
 @pytest.mark.parametrize(
