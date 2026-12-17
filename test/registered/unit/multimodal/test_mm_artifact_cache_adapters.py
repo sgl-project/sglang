@@ -8,6 +8,7 @@ from types import SimpleNamespace
 import torch
 from PIL import Image
 
+from sglang.srt.managers.req_types import MultimodalDataItem, MultimodalProcessorOutput
 from sglang.srt.multimodal.cache import MultimodalPreprocessCache
 from sglang.srt.multimodal.deepseek_v41_image_processing import patchify_image
 from sglang.srt.multimodal.inkling2.image_processing import Inkling2ImageProcessor
@@ -16,6 +17,7 @@ from sglang.srt.multimodal.inkling2.processor import (
     Inkling2MultimodalProcessor,
 )
 from sglang.srt.multimodal.media_io import ImageData
+from sglang.srt.multimodal.modality import Modality
 from sglang.srt.multimodal.processors.base_processor import MultimodalSpecialTokens
 from sglang.srt.multimodal.processors.deepseek_v41 import (
     DeepseekV41ImagePreprocessArtifact,
@@ -60,6 +62,10 @@ class _StubTokenizer:
                 ids.append(ord(text[i]) % 90 + 10)
                 i += 1
         return ids
+
+    def decode(self, ids: list[int]) -> str:
+        rev = {v: k for k, v in self._special.items()}
+        return "".join(rev.get(i, "x") for i in ids)
 
 
 class _StubImageProcessor:
@@ -119,7 +125,9 @@ def _make_m3_processor() -> tuple[MiniMaxM3VLProcessor, _StubImageProcessor]:
         video_token_id=1004,
     )
     proc.server_args = SimpleNamespace()
+    proc.hf_config = SimpleNamespace(architectures=[])
     proc.__dict__["feature_dtype"] = torch.bfloat16
+    proc._pixel_values_dtype = torch.bfloat16
     proc.io_executor = ThreadPoolExecutor(max_workers=2)
     proc.mm_processor_executor = None
     proc.mm_preprocess_cache = MultimodalPreprocessCache(max_size_bytes=64 * 1024 * 1024)
@@ -137,12 +145,14 @@ def _make_glm4v_processor() -> tuple[Glm4vImageProcessor, _StubImageProcessor]:
     proc._processor = SimpleNamespace(image_processor=ip, tokenizer=tok)
     proc._tokenizer = tok
     proc.hf_config = SimpleNamespace(
+        architectures=[],
         vision_config=SimpleNamespace(spatial_merge_size=2),
         text_config=SimpleNamespace(),
     )
     proc.image_config = {}
     proc.video_config = {}
     proc.disable_fast_image_processor = False
+    proc._pixel_values_dtype = torch.bfloat16
     proc.IMAGE_TOKEN = "<|image|>"
     proc.IM_TOKEN_ID = 2001
     proc.VIDEO_TOKEN_ID = 2002
@@ -178,6 +188,7 @@ def _make_inkling2_processor() -> (
     proc = object.__new__(Inkling2MultimodalProcessor)
     ip = _CountingInkling2ImageProcessor()
     proc.image_processor = ip
+    proc.hf_config = SimpleNamespace(architectures=[])
     proc.IMAGE_TOKEN_ID = INKLING_IMAGE_TOKEN_ID
     proc._tokenizer = _StubTokenizer({"<img/>": INKLING_IMAGE_TOKEN_ID})
     proc.io_executor = ThreadPoolExecutor(max_workers=2)
@@ -197,6 +208,7 @@ def _make_dsv41_processor() -> tuple[DeepseekV41ImageProcessor, list[tuple[int, 
         return patchify_image(image, args)
 
     proc.hf_config = SimpleNamespace(
+        architectures=[],
         image_token_id=3001,
         vision_patch_size=14,
         vision_max_wh_ratio=None,
@@ -208,6 +220,7 @@ def _make_dsv41_processor() -> tuple[DeepseekV41ImageProcessor, list[tuple[int, 
     proc._feature_transport = SimpleNamespace(keep_mm_features_on_device=False)
     proc.image_token_id = 3001
     proc._processor = _StubTokenizer({"<image>": 3001})
+    proc._tokenizer = proc._processor
     proc.mm_tokens = MultimodalSpecialTokens(
         image_token="<image>",
         image_token_id=3001,
@@ -225,6 +238,33 @@ def _make_dsv41_processor() -> tuple[DeepseekV41ImageProcessor, list[tuple[int, 
 
 
 class TestMultimodalArtifactCacheAdapters(unittest.TestCase):
+    def _assert_cache_off_on_parity(
+        self,
+        proc,
+        off_out: MultimodalProcessorOutput,
+        on_out: MultimodalProcessorOutput,
+    ) -> None:
+        proc.finalize_cache_identities(off_out)
+        proc.finalize_cache_identities(on_out)
+        self.assertEqual(off_out.input_ids, on_out.input_ids)
+        self.assertEqual(len(off_out.mm_items), len(on_out.mm_items))
+        for off_item, on_item in zip(off_out.mm_items, on_out.mm_items):
+            off_item.set_pad_value()
+            on_item.set_pad_value()
+            self.assertEqual(off_item.offsets, on_item.offsets)
+            self.assertEqual(off_item.feature.dtype, on_item.feature.dtype)
+            self.assertEqual(off_item.feature.shape, on_item.feature.shape)
+            self.assertTrue(torch.equal(off_item.feature, on_item.feature))
+            self.assertEqual(off_item.identity, on_item.identity)
+            self.assertEqual(off_item.pad_values, on_item.pad_values)
+        off_padded = MultimodalProcessorOutput.build_padded_input_ids(
+            off_out.input_ids, off_out.mm_items
+        )
+        on_padded = MultimodalProcessorOutput.build_padded_input_ids(
+            on_out.input_ids, on_out.mm_items
+        )
+        self.assertEqual(off_padded, on_padded)
+
     def test_m3_cache_hit_partial_hit_and_max_long_side_isolation(self):
         proc, ip = _make_m3_processor()
         try:
@@ -284,6 +324,21 @@ class TestMultimodalArtifactCacheAdapters(unittest.TestCase):
             self.assertEqual(len(out4.mm_items), 2)
             self.assertEqual(out4.mm_items[0].identity, out1.mm_items[0].identity)
             self.assertNotEqual(out4.mm_items[0].identity, out4.mm_items[1].identity)
+
+            # Verify identity & pad_values match uncached MultimodalDataItem exactly
+            uncached_item = MultimodalDataItem(
+                modality=Modality.IMAGE,
+                feature=out1.mm_items[0].feature.clone(),
+                offsets=list(out1.mm_items[0].offsets),
+                model_specific_data=dict(out1.mm_items[0].model_specific_data),
+            )
+            uncached_out = MultimodalProcessorOutput(
+                input_ids=list(out1.input_ids),
+                mm_items=[uncached_item],
+                im_token_id=proc.IM_TOKEN_ID,
+            )
+            self._assert_cache_off_on_parity(proc, uncached_out, out1)
+            self._assert_cache_off_on_parity(proc, uncached_out, out2)
         finally:
             proc.io_executor.shutdown(wait=True)
 
@@ -302,6 +357,7 @@ class TestMultimodalArtifactCacheAdapters(unittest.TestCase):
                 )
             )
             self.assertEqual(len(ip.calls), 1)
+            self.assertEqual(out1.mm_items[0].feature.dtype, torch.bfloat16)
 
             # Exact hit
             out2 = asyncio.run(
@@ -312,8 +368,21 @@ class TestMultimodalArtifactCacheAdapters(unittest.TestCase):
                 )
             )
             self.assertEqual(len(ip.calls), 1)
-            self.assertEqual(out1.input_ids, out2.input_ids)
-            self.assertEqual(out1.mm_items[0].identity, out2.mm_items[0].identity)
+
+            # Verify GLM-4V feature dtype + identity + pad_values match uncached path
+            uncached_item = MultimodalDataItem(
+                modality=Modality.IMAGE,
+                feature=out1.mm_items[0].feature.clone(),
+                offsets=list(out1.mm_items[0].offsets),
+                model_specific_data=dict(out1.mm_items[0].model_specific_data),
+            )
+            uncached_out = MultimodalProcessorOutput(
+                input_ids=list(out1.input_ids),
+                mm_items=[uncached_item],
+                im_token_id=proc.IM_TOKEN_ID,
+            )
+            self._assert_cache_off_on_parity(proc, uncached_out, out1)
+            self._assert_cache_off_on_parity(proc, uncached_out, out2)
 
             # Partial hit [img_a, img_b]
             out3 = asyncio.run(
@@ -360,10 +429,7 @@ class TestMultimodalArtifactCacheAdapters(unittest.TestCase):
                 )
             )
             self.assertEqual(ip.calls, [1, 1])
-            self.assertEqual(out1.input_ids, expected.input_ids)
-            self.assertTrue(
-                torch.equal(out1.mm_items[0].feature, expected.mm_items[0].feature)
-            )
+            self._assert_cache_off_on_parity(proc, expected, out1)
             self.assertTrue(
                 torch.equal(
                     out1.mm_items[0].model_specific_data["vision_grid_thw"],
@@ -379,8 +445,7 @@ class TestMultimodalArtifactCacheAdapters(unittest.TestCase):
                 )
             )
             self.assertEqual(ip.calls, [1, 1])
-            self.assertEqual(out1.input_ids, out2.input_ids)
-            self.assertEqual(out1.mm_items[0].identity, out2.mm_items[0].identity)
+            self._assert_cache_off_on_parity(proc, expected, out2)
 
             # Partial hit [img_rgba, img_rgb]: only img_rgb preprocessed
             req2 = SimpleNamespace(input_ids=ids_two, video_data=None)
@@ -432,11 +497,22 @@ class TestMultimodalArtifactCacheAdapters(unittest.TestCase):
                 )
             )
             self.assertEqual(calls, [(84, 42)])
-            self.assertEqual(out1.input_ids, out2.input_ids)
-            self.assertEqual(out1.mm_items[0].identity, out2.mm_items[0].identity)
-            self.assertTrue(
-                torch.equal(out1.mm_items[0].feature, out2.mm_items[0].feature)
-            )
+
+            # Verify Cache Off vs Cache On (Cold + Hit) full parity
+            saved_cache = proc.mm_preprocess_cache
+            proc.mm_preprocess_cache = None
+            try:
+                off_out = asyncio.run(
+                    proc.process_mm_data_async(
+                        image_data=[ImageData(url=img_a)],
+                        input_text=[10, 3001, 20],
+                        request_obj=req,
+                    )
+                )
+            finally:
+                proc.mm_preprocess_cache = saved_cache
+            self._assert_cache_off_on_parity(proc, off_out, out1)
+            self._assert_cache_off_on_parity(proc, off_out, out2)
 
             # Partial hit [img_a, img_b]
             out3 = asyncio.run(
@@ -446,7 +522,7 @@ class TestMultimodalArtifactCacheAdapters(unittest.TestCase):
                     request_obj=req,
                 )
             )
-            self.assertEqual(calls, [(84, 42), (42, 42)])
+            self.assertEqual(calls, [(84, 42), (84, 42), (42, 42)])
             self.assertEqual(len(out3.mm_items), 2)
             self.assertEqual(out3.mm_items[0].identity, out1.mm_items[0].identity)
             self.assertNotEqual(out3.mm_items[0].identity, out3.mm_items[1].identity)
@@ -489,6 +565,7 @@ class TestMultimodalArtifactCacheAdapters(unittest.TestCase):
             content_digest="sha256:" + "0" * 64,
             artifact_key="sha256:" + "3" * 64,
             feature_hash=789,
+            legacy_hash=789,
             num_tokens=2,
             feature=cpu_tensor,
             vision_grid_thw=torch.tensor([[1, 1, 2]]),
@@ -507,6 +584,20 @@ class TestMultimodalArtifactCacheAdapters(unittest.TestCase):
         )
         self.assertTrue(dsv41_art.has_feature)
         self.assertIs(dsv41_art.cache_value(), dsv41_art)
+
+    def test_is_preprocessed_input_inherits_base_format_check(self):
+        precomputed = {"format": "precomputed_embedding", "feature": torch.zeros(1, 4)}
+        processor_out = {"format": "processor_output", "pixel_values": torch.zeros(1, 4)}
+        raw_url = {"url": "https://example.com/a.png"}
+        for cls in (
+            MiniMaxM3VLProcessor,
+            Glm4vImageProcessor,
+            DeepseekV41ImageProcessor,
+        ):
+            self.assertTrue(cls._is_preprocessed_input(precomputed))
+            self.assertTrue(cls._is_preprocessed_input(processor_out))
+            self.assertFalse(cls._is_preprocessed_input(raw_url))
+            self.assertFalse(cls._is_preprocessed_input(ImageData(url="a.png")))
 
 
 if __name__ == "__main__":

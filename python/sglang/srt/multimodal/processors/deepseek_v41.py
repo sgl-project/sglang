@@ -12,7 +12,6 @@ import torch
 from sglang.srt.environ import envs
 from sglang.srt.managers.req_types import MultimodalDataItem, MultimodalProcessorOutput
 from sglang.srt.models.deepseek_v4 import DeepseekV4ForCausalLM
-from sglang.srt.multimodal.cache import resolve_multimodal_item_hash
 from sglang.srt.multimodal.deepseek_v41_image_processing import (
     GPU_PLAN_KEY,
     image_token_types,
@@ -135,9 +134,10 @@ class DeepseekV41ImageProcessor(MediaArtifactCacheMixin, BaseMultimodalProcessor
             if plan is not None:
                 metadata[GPU_PLAN_KEY] = plan
             num_tokens = len(image_token_types(lh, lw))
-            feature_hash = resolve_multimodal_item_hash(
+            feature_hash = self.compute_media_identity(
                 feature=patches,
-                namespace=entry.artifact_key,
+                metadata=metadata,
+                modality=Modality.IMAGE,
             )
             artifacts.append(
                 DeepseekV41ImagePreprocessArtifact(
@@ -175,6 +175,7 @@ class DeepseekV41ImageProcessor(MediaArtifactCacheMixin, BaseMultimodalProcessor
                 offsets=[(start, start + artifact.num_tokens - 1)],
                 model_specific_data=dict(artifact.model_specific_data),
             )
+            item.processor_fingerprint = self.processor_fingerprint
             item.set_identity(artifact.feature_hash.to_bytes(32, "big"))
             items.append(item)
         return MultimodalProcessorOutput(
@@ -198,7 +199,12 @@ class DeepseekV41ImageProcessor(MediaArtifactCacheMixin, BaseMultimodalProcessor
                 f"but {num_images} image inputs were provided"
             )
         cache = getattr(self, "mm_preprocess_cache", None)
-        if cache is not None and cache.enabled and image_data:
+        if (
+            cache is not None
+            and cache.enabled
+            and image_data
+            and not any(self._is_preprocessed_input(item) for item in image_data)
+        ):
             if is_tokenized:
                 self.validate_mm_data(image_data)
             artifacts = await self.prepare_media_artifacts(

@@ -18,7 +18,6 @@ from torchvision.transforms import InterpolationMode
 from sglang.srt.arg_groups.model_override_base import model_config_of
 from sglang.srt.managers.req_types import MultimodalDataItem, MultimodalProcessorOutput
 from sglang.srt.models.minimax_m3_vl import MiniMaxM3SparseForConditionalGeneration
-from sglang.srt.multimodal.cache import resolve_multimodal_item_hash
 from sglang.srt.multimodal.media_artifacts import (
     MediaArtifactCacheMixin,
     MediaArtifactInput,
@@ -580,10 +579,6 @@ class MiniMaxM3VLProcessor(MediaArtifactCacheMixin, BaseMultimodalProcessor):
             "feature_dtype": str(self.feature_dtype),
         }
 
-    @staticmethod
-    def _is_preprocessed_input(item: Any) -> bool:
-        return isinstance(item, dict) and item.get("modality") is not None
-
     def prepare_artifact_batch(
         self,
         entries: list[MediaArtifactInput],
@@ -622,8 +617,11 @@ class MiniMaxM3VLProcessor(MediaArtifactCacheMixin, BaseMultimodalProcessor):
 
         artifacts = []
         for entry, feature, grid in zip(entries, split_features, image_grid_thw):
-            feature_hash = resolve_multimodal_item_hash(
-                feature=(feature, grid), namespace=entry.artifact_key
+            model_specific_data = {"image_grid_thw": grid.unsqueeze(0)}
+            feature_hash = self.compute_media_identity(
+                feature=feature,
+                metadata=model_specific_data,
+                modality=Modality.IMAGE,
             )
             artifacts.append(
                 MiniMaxM3ImagePreprocessArtifact(
@@ -631,7 +629,7 @@ class MiniMaxM3VLProcessor(MediaArtifactCacheMixin, BaseMultimodalProcessor):
                     artifact_key=entry.artifact_key,
                     feature_hash=feature_hash,
                     feature=feature,
-                    model_specific_data={"image_grid_thw": grid.unsqueeze(0)},
+                    model_specific_data=model_specific_data,
                 )
             )
         return artifacts
@@ -673,6 +671,7 @@ class MiniMaxM3VLProcessor(MediaArtifactCacheMixin, BaseMultimodalProcessor):
                 offsets=[offset],
                 model_specific_data=deepcopy(artifact.model_specific_data),
             )
+            item.processor_fingerprint = self.processor_fingerprint
             item.set_identity(artifact.feature_hash.to_bytes(32, "big"))
             mm_items.append(item)
 

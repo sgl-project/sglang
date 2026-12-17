@@ -13,7 +13,6 @@ from sglang.srt.layers.rotary_embedding import MRotaryEmbedding
 from sglang.srt.managers.req_types import MultimodalDataItem, MultimodalProcessorOutput
 from sglang.srt.models.glm4v import Glm4vForConditionalGeneration
 from sglang.srt.models.glm4v_moe import Glm4vMoeForConditionalGeneration
-from sglang.srt.multimodal.cache import resolve_multimodal_item_hash
 from sglang.srt.multimodal.exact_gpu_image_preprocess import (
     with_exact_gpu_image_preprocess,
 )
@@ -665,11 +664,8 @@ class Glm4vImageProcessor(MediaArtifactCacheMixin, SGLangBaseProcessor):
         return {
             "image_config": dict(self.image_config or {}),
             "disable_fast_image_processor": self.disable_fast_image_processor,
+            "pixel_values_dtype": str(getattr(self, "_pixel_values_dtype", None)),
         }
-
-    @staticmethod
-    def _is_preprocessed_input(item: Any) -> bool:
-        return isinstance(item, dict) and item.get("modality") is not None
 
     def _image_merge_size(self, processor=None) -> int:
         proc = processor or getattr(self, "_processor", None)
@@ -705,12 +701,18 @@ class Glm4vImageProcessor(MediaArtifactCacheMixin, SGLangBaseProcessor):
                 "GLM-4V image processor feature count does not match image grids: "
                 f"{features.shape[0]} != {sum(feature_lengths)}"
             )
-        split_features = [part.contiguous() for part in features.split(feature_lengths)]
+        split_features = [
+            self._cast_pixel_values(part.contiguous())
+            for part in features.split(feature_lengths)
+        ]
 
         artifacts = []
         for entry, feature, grid in zip(entries, split_features, image_grid_thw):
-            feature_hash = resolve_multimodal_item_hash(
-                feature=(feature, grid), namespace=entry.artifact_key
+            model_specific_data = {"image_grid_thw": grid.unsqueeze(0)}
+            feature_hash = self.compute_media_identity(
+                feature=feature,
+                metadata=model_specific_data,
+                modality=Modality.IMAGE,
             )
             artifacts.append(
                 Glm4vImagePreprocessArtifact(
@@ -718,7 +720,7 @@ class Glm4vImageProcessor(MediaArtifactCacheMixin, SGLangBaseProcessor):
                     artifact_key=entry.artifact_key,
                     feature_hash=feature_hash,
                     feature=feature,
-                    model_specific_data={"image_grid_thw": grid.unsqueeze(0)},
+                    model_specific_data=model_specific_data,
                 )
             )
         return artifacts
@@ -772,6 +774,7 @@ class Glm4vImageProcessor(MediaArtifactCacheMixin, SGLangBaseProcessor):
                 offsets=[offset],
                 model_specific_data=deepcopy(artifact.model_specific_data),
             )
+            item.processor_fingerprint = self.processor_fingerprint
             item.set_identity(artifact.feature_hash.to_bytes(32, "big"))
             mm_items.append(item)
 

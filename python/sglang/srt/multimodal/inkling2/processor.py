@@ -28,6 +28,7 @@ class Inkling2ImagePreprocessArtifact:
     content_digest: str
     artifact_key: str
     feature_hash: int
+    legacy_hash: int
     num_tokens: int
     feature: Optional[torch.Tensor]
     vision_grid_thw: torch.Tensor
@@ -156,15 +157,30 @@ class Inkling2MultimodalProcessor(MediaArtifactCacheMixin, BaseMultimodalProcess
             grid = features["vision_grid_thw"][index : index + 1].clone()
             original = features["vision_original_thw"][index : index + 1].clone()
             patch_offset += num_tokens
-            feature_hash = resolve_multimodal_item_hash(
-                feature=[patches, grid],
-                namespace=entry.artifact_key,
+            legacy_hash = resolve_multimodal_item_hash(feature=[patches, grid])
+            # Match assemble() + finalize_cache_identities(): MultimodalDataItem.__post_init__
+            # derives the unbound identity from the 256-bit hash, then bind_processor_fingerprint()
+            # scopes it to self.processor_fingerprint.
+            unbound_item = MultimodalDataItem(
+                modality=Modality.IMAGE,
+                feature=patches,
+                hash=legacy_hash,
+                model_specific_data={
+                    "vision_grid_thw": grid,
+                    "vision_original_thw": original,
+                },
             )
+            if self.processor_fingerprint is not None:
+                unbound_item.bind_processor_fingerprint(self.processor_fingerprint)
+            else:
+                unbound_item.set_pad_value()
+            feature_hash = int.from_bytes(unbound_item.identity, "big")
             artifacts.append(
                 Inkling2ImagePreprocessArtifact(
                     content_digest=entry.content_digest,
                     artifact_key=entry.artifact_key,
                     feature_hash=feature_hash,
+                    legacy_hash=legacy_hash,
                     num_tokens=num_tokens,
                     feature=patches,
                     vision_grid_thw=grid,
@@ -201,7 +217,9 @@ class Inkling2MultimodalProcessor(MediaArtifactCacheMixin, BaseMultimodalProcess
                     "vision_original_thw": artifact.vision_original_thw,
                 },
             )
+            item.processor_fingerprint = self.processor_fingerprint
             item.set_identity(artifact.feature_hash.to_bytes(32, "big"))
+            item.hash = artifact.legacy_hash
             items.append(item)
         return MultimodalProcessorOutput(
             input_ids=output, mm_items=items, im_token_id=self.IMAGE_TOKEN_ID

@@ -44,6 +44,7 @@ from sglang.srt.multimodal.cache import (
     parse_content_hash,
     snapshot_media,
 )
+from sglang.srt.multimodal.cache.identity import resolve_multimodal_item_identity
 from sglang.srt.multimodal.media_budget import (
     decoding_admitted_media,
     wait_for_all,
@@ -54,7 +55,7 @@ from sglang.srt.multimodal.media_io import (
     load_image,
     smart_to_rgb,
 )
-from sglang.srt.multimodal.modality import Modality
+from sglang.srt.multimodal.modality import Modality, MultimodalInputFormat
 
 # Arbitrary; each retry needs a new owner whose other input fails too. After
 # these, a request computes what is left itself.
@@ -216,6 +217,26 @@ class MediaArtifactCacheMixin:
                 f"{modality.name.lower()} artifact identity requires a model adapter"
             )
         return snapshot_media(source)
+
+    def compute_media_identity(
+        self,
+        *,
+        feature: Any,
+        metadata: Optional[Mapping[str, Any]] = None,
+        modality: Modality = Modality.IMAGE,
+        existing_hash: Optional[int] = None,
+    ) -> int:
+        """Compute the canonical 256-bit media identity matching uncached items."""
+        identity = resolve_multimodal_item_identity(
+            existing_hash=existing_hash,
+            feature=feature,
+            precomputed_embeddings=None,
+            modality=modality.name,
+            input_format=MultimodalInputFormat.NORMAL.name,
+            metadata=metadata,
+            namespace=self.processor_fingerprint,
+        )
+        return int.from_bytes(identity, "big")
 
     def prepare_artifact_batch(
         self, entries: Sequence[MediaArtifactInput]
