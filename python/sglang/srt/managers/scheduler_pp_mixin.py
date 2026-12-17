@@ -19,6 +19,10 @@ from sglang.srt.disaggregation.utils import (
 )
 from sglang.srt.distributed.communication_op import attn_cp_tp_broadcast_pyobj
 from sglang.srt.distributed.parallel_state import P2PWork
+from sglang.srt.distributed.pp_proxy_rma import (
+    PPProxyRmaTransport,
+    pp_rma_proxy_slot_bytes,
+)
 from sglang.srt.distributed.pp_sync_window import PPSyncSendWindow
 from sglang.srt.distributed.utils import get_pp_indices
 from sglang.srt.environ import InvariantCheckLevel, envs
@@ -200,6 +204,7 @@ class SchedulerPPMixin:
     # init_pp_loop_state overwrites it per instance.
     _pp_spec_relay: bool = False
     _pp_layout_launch_seq: int = 0
+    pp_proxy_rma: Optional[PPProxyRmaTransport] = None
     # SGLANG_ENABLE_PP_PREFILL_RESULT_ASYNC_D2H engaged (`init_pp_loop_state`).
     _pp_prefill_result_async_d2h: bool = False
     # Side stream of `_pp_result_done_event`; made on first use.
@@ -1009,6 +1014,7 @@ class SchedulerPPMixin:
             logger.info(
                 "PP tensor communication overlap enabled on a dedicated CUDA stream"
             )
+        self.pp_proxy_rma = self._pp_init_proxy_rma()
 
         self._pp_tensor_dict_inbox: Dict[
             str, deque[Tuple[Dict[str, torch.Tensor], Optional[torch.Event]]]
@@ -1019,6 +1025,33 @@ class SchedulerPPMixin:
         # forwards stay un-waited for the PP loop's depth.
         self.pp_transfer_poll_send_window = PPSyncSendWindow(self.pp_loop_size)
         self._pp_init_stage_capacity()
+
+    def _pp_init_proxy_rma(self: Scheduler) -> Optional[PPProxyRmaTransport]:
+        """With --enable-pp-rma-proxy, the NCCL RMA transport for proxy tensors."""
+        if not get_parallel().enable_pp_rma_proxy or get_parallel().pp_size == 1:
+            return None
+        avoid = [self.schedule_stream, self.forward_stream, self.copy_stream]
+        if self.pp_comm_stream is not None:
+            avoid.append(self.pp_comm_stream)
+        tx_stream = rx_stream = None
+        if not self.pp_group.is_last_rank:
+            tx_stream = allocate_distinct_stream(self.device_module, avoid)
+            avoid.append(tx_stream)
+        if not self.pp_group.is_first_rank:
+            rx_stream = allocate_distinct_stream(self.device_module, avoid)
+        slot_bytes = pp_rma_proxy_slot_bytes(
+            hidden_size=self.model_config.hidden_size,
+            dtype=self.model_config.dtype,
+            max_num_tokens=self.chunked_prefill_size or self.max_prefill_tokens,
+            slot_mb=get_parallel().pp_rma_proxy_slot_mb,
+        )
+        return PPProxyRmaTransport.create(
+            pp_group=self.pp_group,
+            slot_bytes=slot_bytes,
+            num_slots=get_parallel().pp_rma_proxy_num_slots,
+            tx_stream=tx_stream,
+            rx_stream=rx_stream,
+        )
 
     def _pp_init_stage_capacity(self: Scheduler) -> None:
         """Under unified memory, share the stages' geometry (sized after capture) so
@@ -1392,11 +1425,23 @@ class SchedulerPPMixin:
         self: Scheduler, result: GenerationBatchResult
     ) -> None:
         with torch.profiler.record_function("send_proxy_dict_to_next_stage"):
-            self.send_proxy_work = self._pp_send_dict_to_next_stage(
-                result.pp_hidden_states_proxy_tensors.tensors,
+            self.send_proxy_work = []
+            tensors = result.pp_hidden_states_proxy_tensors.tensors
+            ready_event = self.launch_event
+            if self.pp_proxy_rma is not None:
+                self.send_proxy_work, fallback = self.pp_proxy_rma.submit_staged_send(
+                    ready_event=ready_event
+                )
+                if fallback is None:
+                    # Packing precedes the next graph replay on the same stream.
+                    self.send_proxy_requires_forward_fence = False
+                    return
+                tensors = fallback
+            self.send_proxy_work += self._pp_send_dict_to_next_stage(
+                tensors,
                 async_send=True,
                 msg_type="proxy",
-                ready_event=self.launch_event,
+                ready_event=ready_event,
             )
         self.send_proxy_requires_forward_fence = result.can_run_cuda_graph
 
@@ -1441,10 +1486,15 @@ class SchedulerPPMixin:
     def _pp_recv_proxy_tensors(self: Scheduler) -> Optional[PPProxyTensors]:
         pp_proxy_tensors = None
         if not self.pp_group.is_first_rank:
-            tensor_dict, self.pp_proxy_recv_event = self._pp_recv_typed_dict(
-                expected_kind="proxy",
-                all_gather_group=(self.attn_tp_group),
-            )
+            received = None
+            if self.pp_proxy_rma is not None:
+                received = self.pp_proxy_rma.recv()
+            if received is None:
+                received = self._pp_recv_typed_dict(
+                    expected_kind="proxy",
+                    all_gather_group=(self.attn_tp_group),
+                )
+            tensor_dict, self.pp_proxy_recv_event = received
             pp_proxy_tensors = PPProxyTensors(tensor_dict)
         return pp_proxy_tensors
 
@@ -2271,6 +2321,15 @@ class SchedulerPPMixin:
                         dict.fromkeys((*earlier_failures, *result.pp_failed_load_rids))
                     )
                 self._pp_attach_proxy_metadata(result, layout)
+                if (
+                    self.pp_proxy_rma is not None
+                    and not self.pp_group.is_last_rank
+                    and not cur_batch.forward_mode.is_prebuilt()
+                    and result.pp_hidden_states_proxy_tensors is not None
+                ):
+                    self.pp_proxy_rma.prepare_proxy_on_forward_stream(
+                        result.pp_hidden_states_proxy_tensors.tensors
+                    )
                 set_time_batch(
                     cur_batch.reqs,
                     "set_run_batch_cpu_end_time",
@@ -2279,6 +2338,8 @@ class SchedulerPPMixin:
                 )
                 event = self.device_module.Event()
                 event.record(self.device_module.current_stream())
+                if self.pp_proxy_rma is not None and pp_proxy_tensors is not None:
+                    self.pp_proxy_rma.release_recv_slot(consumed_event=event)
                 mb_metadata[mb_id] = PPBatchMetadata(
                     can_run_cuda_graph=result.can_run_cuda_graph,
                     linker_load_reqs=(

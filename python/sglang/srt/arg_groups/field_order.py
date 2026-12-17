@@ -613,5 +613,8 @@ POSITIONAL_FIELD_ORDER = (
     "dsv41_lora_can_fuse_wqa_wkv",
     "mm_preprocessing_device",
     "_allow_legacy_dspine",
+    "enable_pp_rma_proxy",
+    "pp_rma_proxy_num_slots",
+    "pp_rma_proxy_slot_mb",
 )
 # fmt: on
