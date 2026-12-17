@@ -433,7 +433,9 @@ class MuseGlimmerModel(nn.Module):
 
 
 def muse_glimmer_bilinear_pos_embed_lookup(
-    grid_thw: torch.Tensor, num_grid_per_side: int
+    grid_thw: torch.Tensor,
+    num_grid_per_side: int,
+    use_ij_pos_encoding: bool = False,
 ) -> Tuple[torch.Tensor, torch.Tensor]:
     """Bilinear resample of the position-embedding grid; returns (indices, weights) to gather-and-sum."""
     side = num_grid_per_side
@@ -442,9 +444,12 @@ def muse_glimmer_bilinear_pos_embed_lookup(
     weight_parts: List[List[torch.Tensor]] = [[] for _ in range(4)]
 
     for t, h, w in grid_thw.tolist():
-        # Matches the trainer reference, which samples the position grid with
-        # `meshgrid(pos_h, pos_w, indexing="xy")`: height and width swap roles.
-        t, h, w = int(t), int(w), int(h)
+        # 1.0 samples the position grid with `meshgrid(pos_h, pos_w, indexing="xy")`
+        # (height and width swap roles); 1.5+ (`use_ij_pos_encoding=True`) uses `indexing="ij"`.
+        if use_ij_pos_encoding:
+            t, h, w = int(t), int(h), int(w)
+        else:
+            t, h, w = int(t), int(w), int(h)
         h_grid = (torch.arange(h, device=device).float() + 0.5) * (side / h) - 0.5
         w_grid = (torch.arange(w, device=device).float() + 0.5) * (side / w) - 0.5
 
@@ -514,6 +519,7 @@ class MuseGlimmerVisionPatchEmbedder(nn.Module):
     ):
         super().__init__()
         self.num_grid_per_side = config.pos_emb_height
+        self.use_ij_pos_encoding = bool(getattr(config, "use_ij_pos_encoding", False))
         self.patch_embedding = ReplicatedLinear(
             config.patch_temporal * 3 * config.patch_size**2,
             config.hidden_size,
@@ -530,7 +536,9 @@ class MuseGlimmerVisionPatchEmbedder(nn.Module):
     ) -> torch.Tensor:
         embeddings, _ = self.patch_embedding(pixel_values)
         indices, weights = muse_glimmer_bilinear_pos_embed_lookup(
-            grid_thw, self.num_grid_per_side
+            grid_thw,
+            self.num_grid_per_side,
+            use_ij_pos_encoding=self.use_ij_pos_encoding,
         )
         indices = indices.to(embeddings.device)
         weights = weights.to(device=embeddings.device, dtype=torch.float32)

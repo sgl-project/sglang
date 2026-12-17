@@ -52,6 +52,7 @@ class MuseGlimmerVisionConfig(PretrainedConfig):
         pos_emb_width: int = 32,
         rope_theta: float = 10000.0,
         head_dim: Optional[int] = None,
+        use_ij_pos_encoding: bool = False,
         **kwargs,
     ):
         self.hidden_size = hidden_size
@@ -72,6 +73,7 @@ class MuseGlimmerVisionConfig(PretrainedConfig):
         self.pos_emb_height = pos_emb_height
         self.pos_emb_width = pos_emb_width
         self.rope_theta = rope_theta
+        self.use_ij_pos_encoding = use_ij_pos_encoding
         super().__init__(**kwargs)
 
 
