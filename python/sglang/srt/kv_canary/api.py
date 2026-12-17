@@ -2,13 +2,18 @@ from __future__ import annotations
 
 import dataclasses
 import logging
-from typing import TYPE_CHECKING, Any, Callable, Optional
+from typing import TYPE_CHECKING, Any, Callable, Iterable, Optional
 
 import torch
 
 from sglang.kernels.ops.kv_canary._dispatch import use_torch_reference
 from sglang.srt.kv_canary.capacities import CanaryLaunchCapacities
 from sglang.srt.kv_canary.config import CanaryConfig, CanaryMode
+from sglang.srt.kv_canary.gate import (
+    CanaryGateConfig,
+    refuse_unsupported_at_install,
+    role_switch_refusal,
+)
 from sglang.srt.kv_canary.pd_labels import (
     label_state_entries,
     label_wire_key,
@@ -54,6 +59,23 @@ def torch_reference_conflicts_with_decode_graph(device: torch.device) -> bool:
     )
 
 
+def refuse_role_switch(
+    *, model_runners: Iterable[ModelRunner], new_role: str
+) -> Optional[str]:
+    """Why the canary cannot keep checking these runners' pools after a live
+    PD role switch to ``new_role``, or None. Asked before the switch tears
+    anything down, so a refusal leaves the old role serving."""
+    for runner in model_runners:
+        if (manager := runner.canary_manager) is None:
+            continue
+        refusal = role_switch_refusal(
+            pool=runner.token_to_kv_pool, canary=manager.config, new_role=new_role
+        )
+        if refusal is not None:
+            return refusal
+    return None
+
+
 def install_canary(
     *,
     model_runner: ModelRunner,
@@ -63,6 +85,10 @@ def install_canary(
     if config.mode is CanaryMode.NONE:
         return None
 
+    refuse_unsupported_at_install(
+        pool=model_runner.token_to_kv_pool,
+        config=CanaryGateConfig.from_runtime(canary=config),
+    )
     assert not check_cuda_graph_backend(Phase.PREFILL, Backend.TC_PIECEWISE), (
         "kv-canary: piecewise cuda graph is not supported by the current "
         "SingleForwardManager design; set --cuda-graph-backend-prefill=disabled "
