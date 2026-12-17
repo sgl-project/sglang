@@ -277,13 +277,13 @@ def swiglu_fc1_quantize(
     weight_rows = pid_n * BLOCK_N + tl.arange(0, BLOCK_N)
     accumulator = tl.zeros((BLOCK_M, BLOCK_N), tl.float32)
     for group in tl.range(0, GROUPS, num_stages=STAGES):
-        a = a_desc.load([pid_m * BLOCK_M, group * GROUP_SIZE])
-        b = w_desc.load([pid_n * BLOCK_N, group * GROUP_SIZE])
-        dot = tl.dot(a, b.T, out_dtype=tl.int32)
         act_scale = tl.load(ACT_SCALES + group * M + rows, rows < M, other=0)
         weight_scale = tl.load(
             WEIGHT_SCALES + weight_rows * W_SCALE_N + group * W_SCALE_G
         )
+        a = a_desc.load([pid_m * BLOCK_M, group * GROUP_SIZE])
+        b = w_desc.load([pid_n * BLOCK_N, group * GROUP_SIZE])
+        dot = tl.dot(a, b.T, out_dtype=tl.int32)
         scale = act_scale[:, None] * weight_scale[None, :]
         accumulator = tl.fma(dot.to(tl.float32), scale, accumulator)
     gate, up = tl.split(
@@ -296,7 +296,13 @@ def swiglu_fc1_quantize(
     values = (silu * up).to(tl.bfloat16).to(tl.float32)
     amax = tl.reduce(tl.abs(values), axis=1, combine_fn=maximum_with_nan)
     scale = tl.maximum(amax, 1.0e-6, propagate_nan=tl.PropagateNan.ALL) * (1.0 / 127.0)
-    quantized = libdevice.nearbyint(tl.div_rn(values, scale[:, None]))
+    # One rcp_rn per row plus FMA refinement matches div_rn over every BF16 pair.
+    inv_scale = libdevice.rcp_rn(scale)[:, None]
+    q = values * inv_scale
+    q = tl.where(
+        inv_scale > 0.0, tl.fma(tl.fma(-q, scale[:, None], values), inv_scale, q), q
+    )
+    quantized = libdevice.nearbyint(q)
     quantized = tl.minimum(tl.maximum(quantized, -127.0), 127.0).to(tl.int8)
     columns = pid_n * OUT_GROUP + tl.arange(0, OUT_GROUP)
     tl.store(
@@ -550,7 +556,7 @@ def int8_swiglu_quantize(
     scales = torch.empty((ffn // 64, m), device=x.device, dtype=torch.float32).T
     with torch.cuda.device(x.device):
         act, act_scales = quantize_rows(flat, group_size, scales_by_group=True)
-        block_m = 128
+        block_m, warps = (32, 4) if m <= 64 else (128, 8)
         a_desc = TensorDescriptor.from_tensor(act, [block_m, group_size])
         w_desc = TensorDescriptor.from_tensor(weight, [128, group_size])
         swiglu_fc1_quantize[(triton.cdiv(m, block_m) * (ffn // 64),)](
@@ -569,7 +575,7 @@ def int8_swiglu_quantize(
             block_m,
             8,
             3,
-            num_warps=8,
+            num_warps=warps,
             enable_fp_fusion=False,
         )
     return quantized, scales
