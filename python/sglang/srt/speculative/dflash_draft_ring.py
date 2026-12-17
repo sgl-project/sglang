@@ -156,20 +156,33 @@ def _mha_ring_unsupported_reason(
         )
     if enable_dp_attention:
         return "an MHA draft's ring is not supported with DP attention"
-    if draft_window_size is not None:
-        return "--speculative-draft-window-size keeps its own compact draft table"
+    # RadixAttention turns sliding_window_size=0 into -1 (unbounded), which
+    # would read aliased pages once the paged ring wraps.
+    if draft_window_size is not None and int(draft_window_size) <= 1:
+        return (
+            f"--speculative-draft-window-size {draft_window_size} leaves a "
+            "zero left window, which RadixAttention treats as unbounded"
+        )
 
     from sglang.srt.speculative.dflash_utils import (
+        get_dflash_attention_sliding_window_size,
         get_dflash_layer_types,
         parse_dflash_draft_config,
     )
 
     draft_hf_config = load_draft_hf_config()
-    layer_types = get_dflash_layer_types(draft_hf_config)
-    if not layer_types or any(t != "sliding_attention" for t in layer_types):
-        return f"not every draft layer is sliding_attention ({layer_types})"
     if parse_dflash_draft_config(draft_hf_config=draft_hf_config).is_mla:
         return f"draft backend {draft_backend!r} does not serve an MLA draft"
+    if draft_window_size is None:
+        layer_types = get_dflash_layer_types(draft_hf_config)
+        if not layer_types or any(t != "sliding_attention" for t in layer_types):
+            return f"not every draft layer is sliding_attention ({layer_types})"
+    native_window_left = get_dflash_attention_sliding_window_size(draft_hf_config)
+    if native_window_left is not None and native_window_left <= 0:
+        return (
+            f"a draft sliding_attention layer has window_left={native_window_left}, "
+            "which RadixAttention treats as unbounded"
+        )
     return None
 
 
@@ -196,15 +209,38 @@ def draft_kv_ring_paged_rows_per_req(
     return (-(-span // page_size) + 1) * page_size
 
 
+def draft_kv_ring_window_left(
+    draft_hf_config: Any, *, draft_window_size: Optional[int] = None
+) -> int:
+    """Effective ``window_left`` sizing a DFLASH draft KV ring."""
+    from sglang.srt.speculative.dflash_utils import (
+        get_dflash_attention_sliding_window_size,
+        get_dflash_layer_types,
+    )
+
+    native = get_dflash_attention_sliding_window_size(draft_hf_config)
+    if draft_window_size is None:
+        assert native is not None
+        return int(native)
+    cap = int(draft_window_size) - 1
+    layer_types = get_dflash_layer_types(draft_hf_config)
+    if (
+        layer_types
+        and all(t == "sliding_attention" for t in layer_types)
+        and native is not None
+    ):
+        return min(int(native), cap)
+    return cap
+
+
 def draft_kv_ring_rows_per_req_from_config(draft_hf_config) -> int:
     """For this launch's draft, block size and DCP; the draft pool's size and
     the ring's locs both take it from here."""
-    from sglang.srt.speculative.dflash_utils import (
-        get_dflash_attention_sliding_window_size,
+    spec = get_spec()
+    window_left = draft_kv_ring_window_left(
+        draft_hf_config, draft_window_size=spec.speculative_draft_window_size
     )
-
-    window_left = get_dflash_attention_sliding_window_size(draft_hf_config)
-    block_size = int(get_spec().speculative_num_draft_tokens)
+    block_size = int(spec.speculative_num_draft_tokens)
     if draft_kv_ring_is_paged(draft_hf_config):
         return draft_kv_ring_paged_rows_per_req(
             window_left=window_left,

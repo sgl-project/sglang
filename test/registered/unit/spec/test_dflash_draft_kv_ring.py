@@ -17,6 +17,7 @@ from sglang.srt.speculative.dflash_draft_ring import (
     draft_kv_ring_paged_rows_per_req,
     draft_kv_ring_pool_rows,
     draft_kv_ring_rows_per_req,
+    draft_kv_ring_window_left,
 )
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase
@@ -177,13 +178,132 @@ class TestResolveMHADraftKVRing(CustomTestCase):
             "dcp": _mha_args(dcp_size=8),
             "attn cp": _mha_args(attn_cp_size=2),
             "dp attention": _mha_args(attn_dp_size=2),
-            "draft window": _mha_args(speculative_draft_window_size=512),
+            "zero left window": _mha_args(speculative_draft_window_size=1),
         }
         for name, args in cases.items():
             with self.subTest(name), _switch():
                 self._assert_rejected(args, draft_cfg=None)
         with self.subTest("not cuda"), _switch():
             self._assert_rejected(_mha_args(), draft_cfg=None, cuda=False)
+
+    def test_mha_on_with_draft_window_size(self):
+        drafts = {
+            "all sliding": SWA_MHA_DRAFT,
+            "full attention": {
+                "num_hidden_layers": 5,
+                "layer_types": ["full_attention"] * 5,
+            },
+            "no layer_types": {"num_hidden_layers": 5},
+            "mixed": dict(
+                SWA_MHA_DRAFT,
+                layer_types=["sliding_attention"] * 4 + ["full_attention"],
+            ),
+        }
+        for name, draft_cfg in drafts.items():
+            for backend in ("trtllm_mha", "fa3", "fa4"):
+                with self.subTest(draft=name, backend=backend), _switch():
+                    args = _mha_args(
+                        speculative_draft_attention_backend=backend,
+                        speculative_draft_window_size=512,
+                    )
+                    self.assertTrue(self._resolve(args, draft_cfg=draft_cfg))
+        with self.subTest("mla still rejected"), _switch():
+            self._assert_rejected(
+                _mha_args(speculative_draft_window_size=512), draft_cfg=SWA_MLA_DRAFT
+            )
+        with self.subTest("env opt-out"), _switch(False):
+            args = _mha_args(speculative_draft_window_size=512)
+            self.assertFalse(self._resolve(args, draft_cfg=drafts["full attention"]))
+
+    def test_draft_kv_ring_window_left(self):
+        full = {"num_hidden_layers": 5, "layer_types": ["full_attention"] * 5}
+        mixed = dict(
+            SWA_MHA_DRAFT,
+            layer_types=["sliding_attention"] * 4 + ["full_attention"],
+            sliding_window=512,
+        )
+        self.assertEqual(draft_kv_ring_window_left(SWA_MHA_DRAFT), 2047)
+        self.assertEqual(
+            draft_kv_ring_window_left(SWA_MHA_DRAFT, draft_window_size=1024), 1023
+        )
+        self.assertEqual(
+            draft_kv_ring_window_left(SWA_MHA_DRAFT, draft_window_size=4096), 2047
+        )
+        self.assertEqual(draft_kv_ring_window_left(full, draft_window_size=2048), 2047)
+        self.assertEqual(
+            draft_kv_ring_window_left({"num_hidden_layers": 5}, draft_window_size=2048),
+            2047,
+        )
+        self.assertEqual(draft_kv_ring_window_left(mixed, draft_window_size=2048), 2047)
+
+    def test_dflash_layer_attention_params_bind_ring_window(self):
+        from sglang.srt.layers.radix_attention import AttentionType
+        from sglang.srt.models import dflash as dflash_mod
+        from sglang.srt.models.dflash import _get_dflash_layer_attention_params
+
+        def _cfg(layer_types, sliding_window=None):
+            ns = SimpleNamespace(
+                layer_types=layer_types,
+                sliding_window=sliding_window,
+                is_causal=None,
+            )
+            ns.get_text_config = lambda: ns
+            return ns
+
+        full_cfg = _cfg(["full_attention"] * 2)
+        swa_cfg = _cfg(["sliding_attention"] * 2, sliding_window=2048)
+        none_cfg = _cfg(None)
+
+        with patch.object(
+            dflash_mod,
+            "get_spec",
+            return_value=SimpleNamespace(
+                speculative_dflash_draft_kv_ring=True,
+                speculative_draft_window_size=1024,
+            ),
+        ):
+            self.assertEqual(
+                _get_dflash_layer_attention_params(full_cfg, 0),
+                (1023, AttentionType.ENCODER_ONLY),
+            )
+            self.assertEqual(
+                _get_dflash_layer_attention_params(none_cfg, 0),
+                (1023, AttentionType.ENCODER_ONLY),
+            )
+            self.assertEqual(
+                _get_dflash_layer_attention_params(swa_cfg, 0),
+                (1023, AttentionType.DECODER),
+            )
+
+        with patch.object(
+            dflash_mod,
+            "get_spec",
+            return_value=SimpleNamespace(
+                speculative_dflash_draft_kv_ring=True,
+                speculative_draft_window_size=4096,
+            ),
+        ):
+            self.assertEqual(
+                _get_dflash_layer_attention_params(swa_cfg, 0),
+                (2047, AttentionType.DECODER),
+            )
+
+        with patch.object(
+            dflash_mod,
+            "get_spec",
+            return_value=SimpleNamespace(
+                speculative_dflash_draft_kv_ring=False,
+                speculative_draft_window_size=1024,
+            ),
+        ):
+            self.assertEqual(
+                _get_dflash_layer_attention_params(full_cfg, 0),
+                (-1, AttentionType.ENCODER_ONLY),
+            )
+            self.assertEqual(
+                _get_dflash_layer_attention_params(swa_cfg, 0),
+                (2047, AttentionType.DECODER),
+            )
 
     def test_mha_rejected_for_drafts_it_does_not_fit(self):
         cases = {
@@ -192,10 +312,38 @@ class TestResolveMHADraftKVRing(CustomTestCase):
                 layer_types=["sliding_attention"] * 4 + ["full_attention"],
             ),
             "mla": SWA_MLA_DRAFT,
+            "zero native window": dict(SWA_MHA_DRAFT, sliding_window=1),
         }
         for name, draft_cfg in cases.items():
             with self.subTest(name), _switch():
                 self._assert_rejected(_mha_args(), draft_cfg=draft_cfg)
+
+    def test_mha_zero_left_window_falls_back_from_paged_ring(self):
+        mixed_zero = dict(
+            SWA_MHA_DRAFT,
+            layer_types=["sliding_attention"] * 4 + ["full_attention"],
+            sliding_window=1,
+        )
+        all_swa_zero = dict(SWA_MHA_DRAFT, sliding_window=1)
+        cases = {
+            "mixed native sliding_window=1 with W=8": (
+                _mha_args(speculative_draft_window_size=8),
+                mixed_zero,
+            ),
+            "all sliding native sliding_window=1 with W=8": (
+                _mha_args(speculative_draft_window_size=8),
+                all_swa_zero,
+            ),
+            "W=1": (
+                _mha_args(speculative_draft_window_size=1),
+                {"num_hidden_layers": 5, "layer_types": ["full_attention"] * 5},
+            ),
+        }
+        for name, (args, draft_cfg) in cases.items():
+            with self.subTest(name=name, mode="default fallback"), _switch(None):
+                self.assertFalse(self._resolve(args, draft_cfg=draft_cfg))
+            with self.subTest(name=name, mode="explicit switch"), _switch(True):
+                self._assert_rejected(args, draft_cfg=draft_cfg)
 
 
 WINDOW_LEFT = 1023
@@ -371,6 +519,69 @@ class TestPagedDraftKVRing(CustomTestCase):
                 1 + 3 * ring.rows_per_req + (pos // dcp) % ring.rows_per_req
             ) * dcp + pos % dcp
             self.assertTrue(torch.equal(ring.locs(req, pos), expected))
+
+    def test_paged_ring_wraparound_reads_no_overwritten_block_slots(self):
+        # Covers the wraparound geometry where an unbounded read (window_left=-1)
+        # would alias a verify-block write (e.g. W=B=8, page=64, prefix=131 ->
+        # rows_per_req=128, pos 132 overwrites pos 4).
+        cases = (
+            (7, 8, 64, 0, 131),
+            (7, 8, 64, 17, 148),
+            (2047, 8, 64, 0, 5003),
+        )
+        for window_left, block, page, floor, prefix in cases:
+            with self.subTest(
+                window_left=window_left,
+                block=block,
+                page=page,
+                floor=floor,
+                prefix=prefix,
+            ):
+                rows = draft_kv_ring_paged_rows_per_req(
+                    window_left=window_left, block_size=block, page_size=page
+                )
+                ring = DFlashDraftKVRing(
+                    rows_per_req=rows,
+                    dcp_size=1,
+                    req_to_token_rows=4,
+                    device="cpu",
+                    window_left=window_left,
+                    dcp_rank=0,
+                    pool=_NO_MEM_POOL,
+                    page_size=page,
+                )
+                slot = 1
+                ring.min_pos[slot] = floor
+                pool = torch.full((page + 4 * rows,), -1, dtype=torch.int64)
+                seq_end = prefix + block
+                prefix_pos = torch.arange(floor, prefix, dtype=torch.int64)
+                prefix_locs = ring.extend_locs(
+                    req_pool_indices=torch.tensor([slot]),
+                    positions=prefix_pos,
+                    extend_lens=torch.tensor([prefix - floor]),
+                    seq_ends=torch.tensor([prefix]),
+                )
+                pool[prefix_locs] = prefix_pos
+                block_pos = torch.arange(prefix, seq_end, dtype=torch.int64)
+                pool[ring.locs(torch.full_like(block_pos, slot), block_pos)] = block_pos
+
+                num_pages = -(-(seq_end - floor) // page)
+                cols = (torch.arange(num_pages) % ring.pages_per_req).to(torch.int32)
+                table = torch.empty((1, num_pages), dtype=torch.int32)
+                ring.fill_page_table(torch.tensor([slot]), cols, table)
+
+                for q in range(prefix, seq_end):
+                    keys = torch.arange(max(floor, q - window_left), seq_end)
+                    rel = keys - floor
+                    locs = table[0, rel // page].to(torch.int64) * page + rel % page
+                    self.assertTrue(torch.equal(pool[locs], keys))
+
+                # Confirm the wraparound actually aliased an earlier logical slot.
+                if (seq_end - floor) > rows:
+                    aliased_pos = floor + 4
+                    rel = aliased_pos - floor
+                    loc = int(table[0, rel // page]) * page + rel % page
+                    self.assertNotEqual(int(pool[loc]), aliased_pos)
 
     def test_paged_ring_rejects_dcp_and_partial_pages(self):
         for rows, dcp in ((PAGE * 3 + 1, 1), (PAGE * 3, 2)):

@@ -157,9 +157,23 @@ def _get_dflash_attention_type(config, *, default: AttentionType) -> AttentionTy
 def _get_dflash_layer_attention_params(
     config, layer_id: int
 ) -> Tuple[int, AttentionType]:
+    spec = get_spec()
+    # On the paged draft KV ring, map --speculative-draft-window-size W to
+    # backend-native window_left = W - 1 (matching HF sliding_window = W in
+    # get_dflash_attention_sliding_window_size) instead of page-aligned compact
+    # table slicing.
+    ring_window_cap = (
+        int(spec.speculative_draft_window_size) - 1
+        if spec.speculative_dflash_draft_kv_ring
+        and spec.speculative_draft_window_size is not None
+        else None
+    )
     layer_types = get_dflash_layer_types(config)
     if layer_types is None:
-        return -1, AttentionType.ENCODER_ONLY
+        return (
+            ring_window_cap if ring_window_cap is not None else -1,
+            AttentionType.ENCODER_ONLY,
+        )
     if layer_id >= len(layer_types):
         raise ValueError(
             "DFLASH config.layer_types must contain one entry per draft layer. "
@@ -168,12 +182,15 @@ def _get_dflash_layer_attention_params(
 
     layer_type = layer_types[layer_id]
     if layer_type == "full_attention":
-        return -1, _get_dflash_attention_type(
-            config, default=AttentionType.ENCODER_ONLY
+        return (
+            ring_window_cap if ring_window_cap is not None else -1,
+            _get_dflash_attention_type(config, default=AttentionType.ENCODER_ONLY),
         )
     if layer_type == "sliding_attention":
         sliding_window_size = get_dflash_attention_sliding_window_size(config)
         assert sliding_window_size is not None
+        if ring_window_cap is not None:
+            sliding_window_size = min(sliding_window_size, ring_window_cap)
         return sliding_window_size, _get_dflash_attention_type(
             config, default=AttentionType.DECODER
         )
