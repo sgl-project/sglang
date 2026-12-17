@@ -2561,6 +2561,16 @@ class PrefillCudaGraphRunner(BaseCudaGraphRunner):
             output, self.layer_model.last_hc_hidden_states = output
         return output
 
+    def _eager_tail_batch(
+        self, forward_batch: ForwardBatch, static_forward_batch: ForwardBatch
+    ) -> Optional[ForwardBatch]:
+        """The batch whose tensors the eager ``model.forward`` of
+        ``_execute_body_capture`` gets, or None where none runs eagerly."""
+        if self.enable_cp_bcg_capture or not self._uses_eager_prefill_tail():
+            return None
+        # Full runs its tail on a shallow copy of the raw batch.
+        return forward_batch if self._is_full_backend else static_forward_batch
+
     def _execute_body_capture(
         self,
         forward_batch: ForwardBatch,
@@ -2770,7 +2780,12 @@ class PrefillCudaGraphRunner(BaseCudaGraphRunner):
             # Publish after replay prep, including the chunked-prefix gather
             # above, which also reads the shared tables.
             maybe_publish_prefill_shared_read_done(
-                self.model_runner, shared_read_ends, self.device_module
+                self.model_runner,
+                shared_read_ends,
+                self.device_module,
+                canary_batch=self._eager_tail_batch(
+                    forward_batch, static_forward_batch
+                ),
             )
             self._wait_for_layer_loads()
 
