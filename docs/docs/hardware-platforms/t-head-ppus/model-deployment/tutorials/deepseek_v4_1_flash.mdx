@@ -8,6 +8,9 @@ metatags:
 **Model support:** This model is supported in the T-Head [SGLang-for-SAIL](https://github.com/t-head/sglang-for-sail) fork (`release/v0.5.23`). The configuration, commands, and measurements on this page are based on `release/v0.5.23`; where upstream public SGLang `main` has newer behavior not yet adapted in `release/v0.5.23`, the `release/v0.5.23` usage is kept and the difference is noted.
 </Note>
 
+
+Source: [FlyTiger PPU best practice](https://www.flytiger-eco.com/docs_center/doc_detail/index.html?projectId=7&chapterId=243). Follow the hardware, software, and topology listed for the matching source section.
+
 ## Introduction
 
 DeepSeek-V4.1-Flash-1017 is the 1017 revision of DeepSeek-V4.1-Flash. On ZhenWu M890 it supports CP8/EP8 prefill, DP16/EP16 decode, and P/D disaggregation with Mooncake transfer. It requires HugePage configuration for the engram lookup tables — see the best practice page.
@@ -56,32 +59,9 @@ For the hardware specifications, see [T-Head PPU Reference — Hardware](/docs/h
 
 The dependencies required for the PPU runtime environment have been integrated into the SGLang-for-SAIL Docker image:
 
-```bash Command
-# Before running, update the following variables or use default values:
-#   NAME: container name
 
-NAME=sglang-ppu
+See the [model best practice](/docs/hardware-platforms/t-head-ppus/model-deployment/best-practices/deepseek_v4_1_flash) and the [FlyTiger recipe](https://www.flytiger-eco.com/docs_center/doc_detail/index.html?projectId=7&chapterId=243) for the commands for this configuration.
 
-# pull image
-docker pull pkg.flytiger-eco.com/docker_release/sglang:release-v0.5.23-20261123-cuda13.0.0-sdk2.2.1-ba98b34
-
-docker run -itd --shm-size=8g --name ${NAME} \
-    --privileged \
-    -e HOST_HOSTNAME=$(hostname) \
-    --network=host \
-    --device=/dev/alixpu_ctl \
-    --device=/dev/alixpu \
-    --ipc=host \
-    --shm-size=8g \
-    --ulimit memlock=-1 \
-    --ulimit stack=67108864 \
-    --init \
-    --pid=host \
-    --volume /path/to/models:/models \
-    pkg.flytiger-eco.com/docker_release/sglang:release-v0.5.23-20261123-cuda13.0.0-sdk2.2.1-ba98b34
-
-docker exec -it "${NAME}" bash
-```
 
 <Tip>
 - If the model weights have already been downloaded to a shared directory, mount the model path into the container, for example: `--volume /path/to/models:/models`.

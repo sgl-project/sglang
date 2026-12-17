@@ -17,8 +17,7 @@ profiling quickly.
 
 Benchmark commands on this page use the `release/v0.5.23` entry points (`sglang.benchmark.serving` / `sglang.bench_serving`); upstream public SGLang `main` renamed `sglang.benchmark.serving` to `sglang.benchmark.server_traffic`.
 
-For more profiling scenarios (e.g., Nsight Systems, PD disaggregation, etc.),
-see [SGLang Benchmark and Profiling](/docs/developer_guide/benchmark_and_profiling).
+For profiling prefill and decode workers separately, see [SGLang Benchmark and Profiling](/docs/developer_guide/benchmark_and_profiling).
 
 ## T-Head PyTorch Profiler
 
@@ -33,18 +32,7 @@ Launch an SGLang online service and set the `SGLANG_TORCH_PROFILER_DIR`
 environment variable to control where performance files are saved. Once the
 service starts, profiling is ready on standby.
 
-```shell Command
-# Set the performance data output directory
-export SGLANG_TORCH_PROFILER_DIR=./sglang_profile
-
-# Start SGLang server (use local model path or HuggingFace model id)
-sglang serve \
-  --model-path /path/to/your/model \
-  --attention-backend fa3 \
-  --host 0.0.0.0 --port 30000 \
-  --tp-size 1 \
-  --max-running-requests 128
-```
+Start the service using the [PPU Quick Start](/docs/hardware-platforms/t-head-ppus/getting-started/quick_start).
 
 **Profiling-related environment variables:**
 
@@ -186,34 +174,7 @@ Use SGLang's built-in `bench_serving` with the `--profile` flag.
 **Automatically handles `/start_profile` and `/stop_profile`** — no manual API
 calls needed.
 
-```bash Command
-# With --profile-steps: auto-stops after N steps and generates output
-python -m sglang.benchmark.serving \
-  --backend sglang \
-  --base-url http://127.0.0.1:30000 \
-  --model /path/to/your/model \
-  --tokenizer /path/to/your/model \
-  --dataset-name random \
-  --random-input-len 1024 \
-  --random-output-len 100 \
-  --num-prompts 10 \
-  --profile \
-  --profile-steps 10 \
-  --profile-output-dir ./sglang_profile
-
-# Without --profile-steps: /stop_profile sent automatically after benchmark
-python -m sglang.benchmark.serving \
-  --backend sglang \
-  --base-url http://127.0.0.1:30000 \
-  --model /path/to/your/model \
-  --tokenizer /path/to/your/model \
-  --dataset-name random \
-  --random-input-len 1024 \
-  --random-output-len 100 \
-  --num-prompts 10 \
-  --profile \
-  --profile-output-dir ./sglang_profile
-```
+See the [v0.5.23 benchmark client](https://github.com/t-head/sglang-for-sail/blob/159722fa5791c43fd3c14e48a5b605bdfc42faa3/python/sglang/benchmark/serving.py) for the profiling options available in this release.
 
 <Note>
 `--profile-steps N` sends `"num_steps": N` to the server's `/start_profile`, so
@@ -252,14 +213,7 @@ Use the `sglang.profiler` CLI module, which automatically sends
 then send inference requests** (otherwise there are no steps to capture and the
 profiler will wait indefinitely).
 
-```bash Command
-# Terminal 1: Start sglang.profiler first (sends /start_profile, then waits for completion)
-python3 -m sglang.profiler \
-  --url http://127.0.0.1:30000 \
-  --output-dir ./my_profiles \
-  --num-steps 3 \
-  --cpu --gpu &
-```
+See the [v0.5.23 profiler CLI](https://github.com/t-head/sglang-for-sail/blob/159722fa5791c43fd3c14e48a5b605bdfc42faa3/python/sglang/profiler.py) for the supported arguments. Run the following request in a separate terminal after starting the profiler.
 
 ```bash Command
 # Terminal 2: Wait for "Waiting for N steps" output from Terminal 1, then send requests.
@@ -270,23 +224,7 @@ curl http://127.0.0.1:30000/generate \
   -d '{"text": "Hello", "sampling_params": {"max_new_tokens": 32}}'
 ```
 
-A simpler and more reliable approach is to use `bench_serving --profile`, which
-handles both steps automatically:
-
-```bash Command
-python3 -m sglang.benchmark.serving \
-  --backend sglang \
-  --base-url http://127.0.0.1:30000 \
-  --model /path/to/your/model \
-  --tokenizer /path/to/your/model \
-  --dataset-name random \
-  --random-input-len 128 \
-  --random-output-len 32 \
-  --num-prompts 10 \
-  --profile \
-  --profile-steps 3 \
-  --profile-output-dir ./my_profiles
-```
+Use Method C to have the benchmark client manage profiling automatically.
 
 <Note>
 `sglang.profiler` is essentially a CLI wrapper around the `/start_profile` API.
@@ -405,35 +343,35 @@ set of supported parameters:
 ### 4. Finding Output Files
 
 **The server log explicitly indicates where traces are saved.** You can find
-them via:
+them via the logs below. The timestamps, paths, hostnames, and process IDs are example values.
 
 - **When profiling starts**: server log outputs
   `Profiling starts. Traces will be saved to: <path> (with profile id: <id>)`
 
 ```text
-[2026-05-19 13:23:15] Profiling starts. Traces will be saved to: /tmp/1779196995.6948605 (with profile id: 1779196995.6979997)
-[2026-05-19 13:23:15] [WARNING] [350443] profiler.py: Invalid parameter export_type: None, reset it to text.
-[2026-05-19 13:23:15] [WARNING] [350443] profiler.py: Invalid parameter export_type: None, reset it to text.
-[2026-05-19 13:23:15] INFO:     127.0.0.1:40714 - "POST /start_profile HTTP/1.1" 200 OK
+[2025-01-01 12:00:15] Profiling starts. Traces will be saved to: /tmp/ppu-profile-example (with profile id: example-profile-id)
+[2025-01-01 12:00:15] [WARNING] [12345] profiler.py: Invalid parameter export_type: None, reset it to text.
+[2025-01-01 12:00:15] [WARNING] [12345] profiler.py: Invalid parameter export_type: None, reset it to text.
+[2025-01-01 12:00:15] INFO:     127.0.0.1:50000 - "POST /start_profile HTTP/1.1" 200 OK
 ```
 
 - **When profiling stops**: server log outputs
   `Profiling done. Traces are saved to: <path>`
 
 ```text
-[2026-05-19 13:23:17] Stop profiling...
-[2026-05-19 13:23:17] [WARNING] [350443] profiler.py: Incorrect schedule: Stop profiler while current state is RECORD which may result in incomplete parsed data.
-[rank0]:[W519 13:23:17.084812760 compiler_depend.ts:3136] Warning: The indexFromRank 0 is not equal indexFromCurDevice 4 , which might be normal if the number of devices on your collective communication server is inconsistent.Otherwise, you need to check if the current device is correct when calling the interface.If it's incorrect, it might have introduced an error. (function operator())
-[2026-05-19 13:23:17] [INFO] [352725] profiler.py: Start parsing profiling data: /tmp/1779196995.6948605/localhost.localdomain_350443_20260519132315700_ppu_pt
-[2026-05-19 13:23:22] [INFO] [352734] profiler.py: SAIL SDK profiling data parsed in a total time of 0:00:04.022310
-[2026-05-19 13:23:32] [INFO] [352725] profiler.py: All profiling data parsed in a total time of 0:00:14.305669
-[2026-05-19 13:23:32] Profiling done. Traces are saved to: /tmp/1779196995.6948605
+[2025-01-01 12:00:17] Stop profiling...
+[2025-01-01 12:00:17] [WARNING] [12345] profiler.py: Incorrect schedule: Stop profiler while current state is RECORD which may result in incomplete parsed data.
+[rank0]:[W101 12:00:17.000000000 compiler_depend.ts:3136] Warning: The indexFromRank 0 is not equal indexFromCurDevice 4 , which might be normal if the number of devices on your collective communication server is inconsistent.Otherwise, you need to check if the current device is correct when calling the interface.If it's incorrect, it might have introduced an error. (function operator())
+[2025-01-01 12:00:17] [INFO] [12346] profiler.py: Start parsing profiling data: /tmp/ppu-profile-example/example-host_12345_20250101120015700_ppu_pt
+[2025-01-01 12:00:22] [INFO] [12347] profiler.py: SAIL SDK profiling data parsed in a total time of 0:00:04.000000
+[2025-01-01 12:00:32] [INFO] [12346] profiler.py: All profiling data parsed in a total time of 0:00:14.000000
+[2025-01-01 12:00:32] Profiling done. Traces are saved to: /tmp/ppu-profile-example
 ```
 
 - **CLI output**: `sglang.profiler` outputs `Dump profiling traces to <path>`
 
 ```text
-Dump profiling traces to /tmp/1779243331.3219
+Dump profiling traces to /tmp/ppu-profile-cli-example
 Waiting for 10 steps and the trace to be flushed.... (profile_by_stage=False)
 ```
 

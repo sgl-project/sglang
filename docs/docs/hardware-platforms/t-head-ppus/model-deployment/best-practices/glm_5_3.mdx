@@ -8,6 +8,9 @@ metatags:
 **Model support:** This model is supported in the T-Head [SGLang-for-SAIL](https://github.com/t-head/sglang-for-sail) fork (`release/v0.5.23`). The configuration, commands, and measurements on this page are based on `release/v0.5.23`; where upstream public SGLang `main` has newer behavior not yet adapted in `release/v0.5.23`, the `release/v0.5.23` usage is kept and the difference is noted.
 </Note>
 
+
+Source: [FlyTiger PPU best practice](https://www.flytiger-eco.com/docs_center/doc_detail/index.html?projectId=7&chapterId=235). Follow the hardware, software, and topology listed for the matching source section.
+
 Benchmark commands on this page use the `release/v0.5.23` entry points (`sglang.benchmark.serving` / `sglang.bench_serving`); upstream public SGLang `main` renamed `sglang.benchmark.serving` to `sglang.benchmark.server_traffic`.
 
 <Note>
@@ -28,12 +31,9 @@ This page focuses on optimal configuration and benchmark results for GLM-5.3 on 
 
 Common environment variables for single-node M890 configurations below (DeepGEMM cache, optional):
 
-```bash Command
-CACHE_DIR=/path/to/dg_cache/
-export SGLANG_DG_CACHE_DIR=${CACHE_DIR}
-export DG_JIT_CACHE_DIR=${SGLANG_DG_CACHE_DIR}
-export DG_CACHE_DIR=${SGLANG_DG_CACHE_DIR}
-```
+
+Use the matching configuration in the [FlyTiger recipe](https://www.flytiger-eco.com/docs_center/doc_detail/index.html?projectId=7&chapterId=235) for the commands for this measurement.
+
 
 ### ZhenWu M890
 
@@ -55,46 +55,15 @@ export DG_CACHE_DIR=${SGLANG_DG_CACHE_DIR}
 
 ##### Model Deployment
 
-```bash Command
-# ============================================================
-# Before running, update the following variables:
-#   MODEL_PATH: path to the model weights directory
-# ============================================================
 
-# Attn CP + MoE EP
-export SGLANG_NSA_DUAL_STREAM=0
-export SGLANG_NSA_FLASHMLA_BACKEND_DECODE_COMPUTE_FP8=0
-export SGLANG_WARMUP_TIMEOUT=3600
+Use the matching configuration in the [FlyTiger recipe](https://www.flytiger-eco.com/docs_center/doc_detail/index.html?projectId=7&chapterId=235) for the commands for this measurement.
 
-python3 -m sglang.launch_server \
-    --host 127.0.0.1 --port 30001 \
-    --disable-radix-cache --trust-remote-code \
-    --model-path ${MODEL_PATH} \
-    --tp-size 8 --ep-size 8 \
-    --mem-fraction-static 0.9 --dist-timeout 3600 --watchdog-timeout 3600 \
-    --attention-backend dsa \
-    --dsa-prefill-backend flashmla_sparse --dsa-decode-backend flashmla_kv \
-    --enable-prefill-cp \
-    --cp-strategy interleave --attn-cp-size 8 \
-    --disable-custom-all-reduce --chunked-prefill-size 32768 \
-    --moe-a2a-backend deepep --deepep-mode auto \
-    --disable-overlap-schedule --disable-shared-experts-fusion \
-    --reasoning-parser glm45 --tool-call-parser glm47 \
-    --num-continuous-decode-steps 1 \
-    --enforce-disable-flashinfer-allreduce-fusion \
-    --cuda-graph-max-bs 16 --max-running-requests 16 \
-    --enable-metrics
-```
 
 ##### Benchmark
 
-```bash Command
-python3 -m sglang.bench_serving --backend sglang \
-    --max-concurrency 1 --dataset-name random \
-    --random-input-len 64000 --random-output-len 1 \
-    --random-range-ratio 1 --num-prompts 10 \
-    --host 127.0.0.1 --port 30001
-```
+
+Use the matching configuration in the [FlyTiger recipe](https://www.flytiger-eco.com/docs_center/doc_detail/index.html?projectId=7&chapterId=235) for the commands for this measurement.
+
 
 Platform-measured results (SGLang 0.5.23, FP8-Channelwise, EP8 TP8 CP8 single node 8 cards; throughput is per-card):
 
@@ -104,40 +73,13 @@ Platform-measured results (SGLang 0.5.23, FP8-Channelwise, EP8 TP8 CP8 single no
 
 #### GLM-5.3 FP8-Channelwise · Short-Sequence Prefill TP (single node, 8 cards)
 
-```bash Command
-# ============================================================
-# Before running, update the following variables:
-#   MODEL_PATH: path to the model weights directory
-# ============================================================
 
-# Attn TP + MoE TP
-export SGLANG_NSA_DUAL_STREAM=0
-export SGLANG_NSA_FLASHMLA_BACKEND_DECODE_COMPUTE_FP8=0
-export SGLANG_WARMUP_TIMEOUT=3600
+Use the matching configuration in the [FlyTiger recipe](https://www.flytiger-eco.com/docs_center/doc_detail/index.html?projectId=7&chapterId=235) for the commands for this measurement.
 
-python3 -m sglang.launch_server \
-    --host 127.0.0.1 --port 30001 \
-    --disable-radix-cache --trust-remote-code \
-    --model-path ${MODEL_PATH} \
-    --tp-size 8 --mem-fraction-static 0.9 \
-    --dist-timeout 3600 --watchdog-timeout 3600 \
-    --prefill-attention-backend fa3 --decode-attention-backend flashmla \
-    --disable-shared-experts-fusion --disable-custom-all-reduce \
-    --disable-piecewise-cuda-graph \
-    --reasoning-parser glm45 --tool-call-parser glm47 \
-    --num-continuous-decode-steps 1 \
-    --enforce-disable-flashinfer-allreduce-fusion \
-    --cuda-graph-max-bs 16 --max-running-requests 16 \
-    --enable-metrics
-```
 
-```bash Command
-python3 -m sglang.bench_serving --backend sglang \
-    --max-concurrency 1 --dataset-name random \
-    --random-input-len 4000 --random-output-len 1 \
-    --random-range-ratio 1 --num-prompts 10 \
-    --host 127.0.0.1 --port 30001
-```
+
+Use the matching configuration in the [FlyTiger recipe](https://www.flytiger-eco.com/docs_center/doc_detail/index.html?projectId=7&chapterId=235) for the commands for this measurement.
+
 
 Platform-measured results (SGLang 0.5.23, FP8-Channelwise, TP8 single node 8 cards; throughput is per-card):
 
@@ -147,49 +89,13 @@ Platform-measured results (SGLang 0.5.23, FP8-Channelwise, TP8 single node 8 car
 
 #### GLM-5.3 FP8-Channelwise · Decode TP+MTP (single node, 8 cards)
 
-```bash Command
-# ============================================================
-# Before running, update the following variables:
-#   MODEL_PATH: path to the model weights directory
-# ============================================================
 
-# Attn TP + MoE TP + MTP
-export SGLANG_NSA_DUAL_STREAM=0
-export SGLANG_NSA_FLASHMLA_BACKEND_DECODE_COMPUTE_FP8=0
-export SGLANG_WARMUP_TIMEOUT=3600
+Use the matching configuration in the [FlyTiger recipe](https://www.flytiger-eco.com/docs_center/doc_detail/index.html?projectId=7&chapterId=235) for the commands for this measurement.
 
-python3 -m sglang.launch_server \
-    --host 127.0.0.1 --port 30001 \
-    --disable-radix-cache --trust-remote-code \
-    --model-path ${MODEL_PATH} \
-    --tp-size 8 --mem-fraction-static 0.9 \
-    --dist-timeout 3600 --watchdog-timeout 3600 \
-    --speculative-algorithm EAGLE --speculative-attention-mode decode \
-    --speculative-num-steps 2 --speculative-eagle-topk 1 \
-    --speculative-num-draft-tokens 3 \
-    --prefill-attention-backend fa3 --decode-attention-backend flashmla \
-    --disable-custom-all-reduce --disable-shared-experts-fusion \
-    --disable-piecewise-cuda-graph \
-    --reasoning-parser glm45 --tool-call-parser glm47 \
-    --num-continuous-decode-steps 1 \
-    --enforce-disable-flashinfer-allreduce-fusion \
-    --cuda-graph-max-bs 40 --max-running-requests 128 \
-    --enable-metrics
-```
 
-```bash Command
-python3 -m sglang.bench_serving --backend sglang \
-    --max-concurrency 14 --dataset-name random \
-    --random-input-len 16 --random-output-len 1000 \
-    --random-range-ratio 1 --num-prompts 140 \
-    --host 127.0.0.1 --port 30001
 
-python3 -m sglang.bench_serving --backend sglang \
-    --max-concurrency 25 --dataset-name random \
-    --random-input-len 4096 --random-output-len 1500 \
-    --random-range-ratio 1 --num-prompts 250 \
-    --host 127.0.0.1 --port 30001
-```
+Use the matching configuration in the [FlyTiger recipe](https://www.flytiger-eco.com/docs_center/doc_detail/index.html?projectId=7&chapterId=235) for the commands for this measurement.
+
 
 Platform-measured results (SGLang 0.5.23, FP8-Channelwise, EAGLE, TP8 single node 8 cards; throughput is per-card):
 
@@ -216,124 +122,39 @@ Platform-measured results (SGLang 0.5.23, FP8-Channelwise, EAGLE, TP8 single nod
 
 Common environment variables for both P and D nodes:
 
-```bash Command
-export SGLANG_DG_CACHE_DIR="/mnt/dg_cache0"
-export DG_JIT_CACHE_DIR="/mnt/dg_cache0"
-export DG_CACHE_DIR="/mnt/dg_cache0"
-export GLOO_SOCKET_IFNAME=eth0
-export NCCL_SOCKET_IFNAME=eth0
-export TP_SOCKET_IFNAME=eth0
-export DG_USE_MOE_DYNAMIC_TILE=1
-export MC_LOG_LEVEL=TRACE
-export MC_NUM_QP_PER_EP=4
-export MC_TE_METRIC=1
-export NCCL_DEBUG=INFO
-export NCCL_DEBUG_SUBSYS=INIT
-export SGLANG_DISAGGREGATION_ALL_CP_RANKS_TRANSFER=1
-export SGLANG_SAIL_DEEPEP_RECV_HOOK=0
-```
+
+Use the matching configuration in the [FlyTiger recipe](https://www.flytiger-eco.com/docs_center/doc_detail/index.html?projectId=7&chapterId=235) for the commands for this measurement.
+
 
 Prefill node (Attn CP + MoE EP):
 
-```bash Command
-# ============================================================
-# Before running, update the following variables:
-#   MODEL_PATH: path to the model weights directory
-# ============================================================
 
-python3 -m sglang.launch_server \
-  --host 0.0.0.0 --port 8999 \
-  --disable-radix-cache --trust-remote-code \
-  --model-path ${MODEL_PATH} \
-  --log-level info --enable-cache-report --enable-metrics \
-  --dist-timeout 60000 --watchdog-timeout 60000 \
-  --disaggregation-ib-device mlx5_bond_0,mlx5_bond_1,mlx5_bond_2,mlx5_bond_3 \
-  --tp-size 8 --page-size 64 \
-  --moe-a2a-backend deepep --deepep-mode auto \
-  --disable-piecewise-cuda-graph \
-  --disable-custom-all-reduce --disable-shared-experts-fusion \
-  --reasoning-parser glm45 --tool-call-parser glm47 \
-  --disaggregation-mode prefill --mem-fraction-static 0.85 \
-  --attention-backend dsa \
-  --dsa-prefill-backend flashmla_sparse --dsa-decode-backend flashmla_kv \
-  --enable-prefill-cp \
-  --chunked-prefill-size 32768 \
-  --disable-cuda-graph --disable-overlap-schedule \
-  --ep-size 8 \
-  --cp-strategy interleave --attn-cp-size 8 \
-  --enable-request-time-stats-logging
-```
+Use the matching configuration in the [FlyTiger recipe](https://www.flytiger-eco.com/docs_center/doc_detail/index.html?projectId=7&chapterId=235) for the commands for this measurement.
+
 
 Decode node TP (context 100k, Attn TP + MoE TP):
 
-```bash Command
-python3 -m sglang.launch_server \
-  --host 0.0.0.0 --port 8999 \
-  --disable-radix-cache --trust-remote-code \
-  --model-path ${MODEL_PATH} \
-  --log-level info --enable-cache-report --enable-metrics \
-  --dist-timeout 60000 --watchdog-timeout 60000 \
-  --disaggregation-ib-device mlx5_bond_0,mlx5_bond_1,mlx5_bond_2,mlx5_bond_3 \
-  --tp-size 8 --page-size 64 \
-  --moe-a2a-backend deepep --deepep-mode auto \
-  --disable-piecewise-cuda-graph \
-  --disable-custom-all-reduce --disable-shared-experts-fusion \
-  --reasoning-parser glm45 --tool-call-parser glm47 \
-  --disaggregation-mode decode --mem-fraction-static 0.9 \
-  --prefill-attention-backend fa3 --decode-attention-backend flashmla \
-  --cuda-graph-max-bs 32 \
-  --max-running-requests 1280 --enable-dp-lm-head --enable-dp-attention \
-  --stream-interval 64 --dp-size 8
-```
+
+Use the matching configuration in the [FlyTiger recipe](https://www.flytiger-eco.com/docs_center/doc_detail/index.html?projectId=7&chapterId=235) for the commands for this measurement.
+
 
 Decode node DP+EP (context 4k, Attn DP + MoE EP):
 
-```bash Command
-python3 -m sglang.launch_server \
-  --host 0.0.0.0 --port 8999 \
-  --disable-radix-cache --trust-remote-code \
-  --model-path ${MODEL_PATH} \
-  --log-level info --enable-cache-report --enable-metrics \
-  --dist-timeout 60000 --watchdog-timeout 60000 \
-  --disaggregation-ib-device mlx5_bond_0,mlx5_bond_1,mlx5_bond_2,mlx5_bond_3 \
-  --tp-size 8 --page-size 64 \
-  --moe-a2a-backend deepep --deepep-mode auto \
-  --disable-piecewise-cuda-graph \
-  --disable-custom-all-reduce --disable-shared-experts-fusion \
-  --reasoning-parser glm45 --tool-call-parser glm47 \
-  --disaggregation-mode decode --mem-fraction-static 0.8 \
-  --prefill-attention-backend fa3 --decode-attention-backend flashmla \
-  --cuda-graph-max-bs 32 \
-  --chunked-prefill-size 2048 \
-  --max-running-requests 1280 --enable-dp-lm-head --enable-dp-attention \
-  --stream-interval 64 --dp-size 8
-```
+
+Use the matching configuration in the [FlyTiger recipe](https://www.flytiger-eco.com/docs_center/doc_detail/index.html?projectId=7&chapterId=235) for the commands for this measurement.
+
 
 Router (any node that can reach both the P and D nodes):
 
-```bash Command
-python -m sglang_router.launch_router \
-  --pd-disaggregation \
-  --host 0.0.0.0 \
-  --mini-lb \
-  --port 7000 \
-  --prefill "http://<prefill_node_ip>:8999" \
-  --decode "http://<decode_node_ip>:8999"
-```
+
+Use the matching configuration in the [FlyTiger recipe](https://www.flytiger-eco.com/docs_center/doc_detail/index.html?projectId=7&chapterId=235) for the commands for this measurement.
+
 
 ##### Benchmark
 
-```bash Command
-python3 -m sglang.bench_serving --backend sglang \
-  --random-input-len 4096 --random-output-len 1500 --random-range-ratio 1 \
-  --num-prompts 80 --max-concurrency 8 \
-  --host 127.0.0.1 --port 7000
 
-python3 -m sglang.bench_serving --backend sglang \
-  --random-input-len 100000 --random-output-len 1000 --random-range-ratio 1 \
-  --num-prompts 10 --max-concurrency 1 \
-  --host 127.0.0.1 --port 7000
-```
+Use the matching configuration in the [FlyTiger recipe](https://www.flytiger-eco.com/docs_center/doc_detail/index.html?projectId=7&chapterId=235) for the commands for this measurement.
+
 
 Platform-measured results (SGLang 0.5.23, FP8-Channelwise, 1P1D; throughput is per-card):
 
@@ -360,126 +181,27 @@ Platform-measured results (SGLang 0.5.23, FP8-Channelwise, 1P1D; throughput is p
 
 Long-sequence prefill (Attn CP + MoE EP, `--tp-size 4` recommended; use 8 with `--attn-cp-size 8` / `--ep-size 8` on 8 cards):
 
-```bash Command
-# ============================================================
-# Before running, update the following variables:
-#   MODEL_PATH: path to the model weights directory
-# ============================================================
 
-export SGLANG_NSA_FLASHMLA_BACKEND_DECODE_COMPUTE_FP8=0
-export SGLANG_NSA_DUAL_STREAM=0
+Use the matching configuration in the [FlyTiger recipe](https://www.flytiger-eco.com/docs_center/doc_detail/index.html?projectId=7&chapterId=235) for the commands for this measurement.
 
-python3 -m sglang.launch_server \
-    --host 127.0.0.1 \
-    --port 30001 \
-    --model-path ${MODEL_PATH} \
-    --tp-size 4 \
-    --disable-custom-all-reduce \
-    --attention-backend dsa \
-    --dsa-prefill-backend flashmla_sparse \
-    --dsa-decode-backend flashmla_kv \
-    --mem-fraction-static 0.9 \
-    --watchdog-timeout 24000 \
-    --dist-timeout 24000 \
-    --cuda-graph-max-bs 16 \
-    --max-running-requests 16 \
-    --num-continuous-decode-steps 1 \
-    --disable-radix-cache \
-    --trust-remote-code \
-    --disable-shared-experts-fusion \
-    --enable-metrics \
-    --reasoning-parser glm45 \
-    --tool-call-parser glm47 \
-    --enable-prefill-cp \
-    --cp-strategy interleave \
-    --attn-cp-size 4 \
-    --disable-cuda-graph \
-    --disable-overlap-schedule \
-    --chunked-prefill-size 32768 \
-    --moe-a2a-backend deepep \
-    --deepep-mode auto \
-    --ep-size 4
-```
 
 Short-sequence prefill (Attn TP + MoE TP):
 
-```bash Command
-export SGLANG_NSA_FLASHMLA_BACKEND_DECODE_COMPUTE_FP8=0
-export SGLANG_NSA_DUAL_STREAM=0
 
-python3 -m sglang.launch_server \
-    --host 0.0.0.0 --port 8999 \
-    --model-path ${MODEL_PATH} \
-    --tp-size 4 --mem-fraction-static 0.9 \
-    --disable-radix-cache --trust-remote-code \
-    --max-running-requests 16 \
-    --watchdog-timeout 3600 --dist-timeout 3600 \
-    --enable-metrics \
-    --reasoning-parser glm45 --tool-call-parser glm47 \
-    --decode-attention-backend flashmla --prefill-attention-backend fa3 \
-    --enforce-disable-flashinfer-allreduce-fusion \
-    --cuda-graph-max-bs 16 \
-    --disable-custom-all-reduce --disable-piecewise-cuda-graph \
-    --num-continuous-decode-steps 1 \
-    --disable-shared-experts-fusion
-```
+Use the matching configuration in the [FlyTiger recipe](https://www.flytiger-eco.com/docs_center/doc_detail/index.html?projectId=7&chapterId=235) for the commands for this measurement.
+
 
 Decode (TP8 + MTP, single node 8 cards):
 
-```bash Command
-export SGLANG_NSA_DUAL_STREAM=0
-export SGLANG_NSA_FLASHMLA_BACKEND_DECODE_COMPUTE_FP8=0
-export SGLANG_WARMUP_TIMEOUT=3600
 
-python3 -m sglang.launch_server \
-    --host 127.0.0.1 --port 30001 \
-    --disable-radix-cache --trust-remote-code \
-    --model-path ${MODEL_PATH} \
-    --tp-size 8 --mem-fraction-static 0.9 \
-    --dist-timeout 3600 --watchdog-timeout 3600 \
-    --speculative-algorithm EAGLE --speculative-attention-mode decode \
-    --speculative-num-steps 2 --speculative-eagle-topk 1 \
-    --speculative-num-draft-tokens 3 \
-    --prefill-attention-backend fa3 --decode-attention-backend flashmla \
-    --disable-shared-experts-fusion --disable-custom-all-reduce \
-    --disable-piecewise-cuda-graph \
-    --reasoning-parser glm45 --tool-call-parser glm47 \
-    --num-continuous-decode-steps 1 \
-    --enforce-disable-flashinfer-allreduce-fusion \
-    --cuda-graph-max-bs 40 --max-running-requests 128 \
-    --enable-metrics
-```
+Use the matching configuration in the [FlyTiger recipe](https://www.flytiger-eco.com/docs_center/doc_detail/index.html?projectId=7&chapterId=235) for the commands for this measurement.
+
 
 ##### Benchmark
 
-```bash Command
-# Long-sequence prefill
-python3 -m sglang.bench_serving --backend sglang \
-    --max-concurrency 1 --dataset-name random \
-    --random-input-len 64000 --random-output-len 1 \
-    --random-range-ratio 1 --num-prompts 10 \
-    --host 127.0.0.1 --port 30001
 
-# Short-sequence prefill
-python3 -m sglang.bench_serving --backend sglang \
-    --max-concurrency 1 --dataset-name random \
-    --random-input-len 4000 --random-output-len 1 \
-    --random-range-ratio 1 --num-prompts 10 \
-    --host 127.0.0.1 --port 8999
+Use the matching configuration in the [FlyTiger recipe](https://www.flytiger-eco.com/docs_center/doc_detail/index.html?projectId=7&chapterId=235) for the commands for this measurement.
 
-# Decode
-python3 -m sglang.bench_serving --backend sglang \
-    --max-concurrency 29 --dataset-name random \
-    --random-input-len 16 --random-output-len 1000 \
-    --random-range-ratio 1 --num-prompts 290 \
-    --host 127.0.0.1 --port 30001
-
-python3 -m sglang.bench_serving --backend sglang \
-    --max-concurrency 36 --dataset-name random \
-    --random-input-len 4096 --random-output-len 1500 \
-    --random-range-ratio 1 --num-prompts 360 \
-    --host 127.0.0.1 --port 30001
-```
 
 Platform-measured results (SGLang 0.5.23, mxfp4-fp8; throughput is per-card):
 
@@ -494,43 +216,9 @@ Platform-measured results (SGLang 0.5.23, mxfp4-fp8; throughput is per-card):
 
 <a id="glm-5.3-mxfp4-fp8-decode-only-dpep--mtp-zhenwu-m890-4-nodes-32-cards" title="Referenced by external docs. Verify before removing."></a>
 
-```bash Command
-# ============================================================
-# Before running, update the following variables:
-#   MODEL_PATH: path to the model weights directory
-#   <head_ip>: IP address of the head node
-#   Set a different DG cache directory per node to avoid JIT errors
-# ============================================================
 
-# All nodes
-export SGLANG_NSA_DUAL_STREAM=0
-export SGLANG_NSA_FLASHMLA_BACKEND_DECODE_COMPUTE_FP8=0
-export SGLANG_WARMUP_TIMEOUT=3600
+Use the matching configuration in the [FlyTiger recipe](https://www.flytiger-eco.com/docs_center/doc_detail/index.html?projectId=7&chapterId=235) for the commands for this measurement.
 
-# Node0
-python3 -m sglang.launch_server \
-    --host 0.0.0.0 --port 30001 \
-    --dist-init-addr <head_ip>:7678 --nnodes 4 --node-rank 0 \
-    --disable-radix-cache --trust-remote-code \
-    --model-path ${MODEL_PATH} \
-    --tp-size 32 --mem-fraction-static 0.8 \
-    --dist-timeout 3600 --watchdog-timeout 3600 \
-    --speculative-algorithm EAGLE --speculative-attention-mode decode \
-    --speculative-num-steps 2 --speculative-eagle-topk 1 \
-    --speculative-num-draft-tokens 3 \
-    --prefill-attention-backend fa3 --decode-attention-backend flashmla \
-    --disable-custom-all-reduce --disable-shared-experts-fusion \
-    --disable-piecewise-cuda-graph \
-    --reasoning-parser glm45 --tool-call-parser glm47 \
-    --num-continuous-decode-steps 1 \
-    --enforce-disable-flashinfer-allreduce-fusion \
-    --cuda-graph-max-bs 640 --max-running-requests 640 \
-    --enable-metrics \
-    --moe-a2a-backend deepep --deepep-mode auto \
-    --enable-dp-lm-head --enable-dp-attention --dp-size 32
-
-# Node1-3: same command with --node-rank 1/2/3
-```
 
 mxfp4-fp8 also supports 1P1D PD disaggregation (same topologies as FP8-Channelwise above; the D-side adds
 `--speculative-algorithm EAGLE` on both P and D nodes). Platform-measured 1P1D results (SGLang 0.5.23,
@@ -561,54 +249,15 @@ mxfp4-fp8; throughput is per-card):
 
 ##### Model Deployment
 
-```bash Command
-# ============================================================
-# Before running, update the following variables:
-#   MODEL_PATH: path to the model weights directory
-# ============================================================
 
-# Attn CP + MoE TP
-export SGLANG_DISABLE_DSA_INDEXER_FUSION=1
-export SGLANG_NSA_DUAL_STREAM=0
-export SGLANG_NSA_FLASHMLA_BACKEND_DECODE_COMPUTE_FP8=0
-export SGLANG_WARMUP_TIMEOUT=3600
+Use the matching configuration in the [FlyTiger recipe](https://www.flytiger-eco.com/docs_center/doc_detail/index.html?projectId=7&chapterId=235) for the commands for this measurement.
 
-python3 -m sglang.launch_server \
-    --host 0.0.0.0 --port 30001 \
-    --disable-radix-cache --trust-remote-code \
-    --model-path ${MODEL_PATH} \
-    --tp-size 16 --mem-fraction-static 0.9 \
-    --dist-timeout 24000 --watchdog-timeout 24000 \
-    --quantization w8a8_int8 \
-    --attention-backend dsa \
-    --dsa-prefill-backend flashmla_sparse --dsa-decode-backend flashmla_kv \
-    --enable-prefill-cp \
-    --cp-strategy interleave --attn-cp-size 16 \
-    --chunked-prefill-size 32768 \
-    --disable-overlap-schedule --disable-shared-experts-fusion \
-    --disable-custom-all-reduce \
-    --reasoning-parser glm45 --tool-call-parser glm47 \
-    --num-continuous-decode-steps 1 \
-    --enforce-disable-flashinfer-allreduce-fusion \
-    --cuda-graph-max-bs 16 --max-running-requests 16 \
-    --enable-metrics --disable-piecewise-cuda-graph
-```
 
 ##### Benchmark
 
-```bash Command
-python3 -m sglang.bench_serving --backend sglang \
-    --max-concurrency 1 --dataset-name random \
-    --random-input-len 16000 --random-output-len 1 \
-    --random-range-ratio 1 --num-prompts 10 \
-    --host 127.0.0.1 --port 30001
 
-python3 -m sglang.bench_serving --backend sglang \
-    --max-concurrency 1 --dataset-name random \
-    --random-input-len 100000 --random-output-len 1 \
-    --random-range-ratio 1 --num-prompts 10 \
-    --host 127.0.0.1 --port 30001
-```
+Use the matching configuration in the [FlyTiger recipe](https://www.flytiger-eco.com/docs_center/doc_detail/index.html?projectId=7&chapterId=235) for the commands for this measurement.
+
 
 Platform-measured results (SGLang 0.5.23, W8A8-INT8, TP16 CP16 single node 16 cards; throughput is per-card):
 
@@ -651,22 +300,9 @@ for the full commands; only the `--model-path` differs.
 
 ##### Benchmark
 
-```bash Command
-python3 -m sglang.bench_serving --backend sglang \
-  --random-input-len 100000 --random-output-len 1000 --random-range-ratio 1 \
-  --num-prompts 10 --max-concurrency 1 \
-  --host 127.0.0.1 --port 8000
 
-python3 -m sglang.bench_serving --backend sglang \
-  --random-input-len 4096 --random-output-len 1500 --random-range-ratio 1 \
-  --num-prompts 80 --max-concurrency 8 \
-  --host 127.0.0.1 --port 8000
+Use the matching configuration in the [FlyTiger recipe](https://www.flytiger-eco.com/docs_center/doc_detail/index.html?projectId=7&chapterId=235) for the commands for this measurement.
 
-python3 -m sglang.bench_serving --backend sglang \
-  --random-input-len 4096 --random-output-len 1500 --random-range-ratio 1 \
-  --num-prompts 940 --max-concurrency 94 \
-  --host 127.0.0.1 --port 8000
-```
 
 Platform-measured results (SGLang 0.5.23, W8A8-INT8, 1P1D & MTP; throughput is per-card):
 
@@ -683,7 +319,7 @@ Known issues for GLM-5.3 on T-Head PPU (same as GLM-5.2):
 - When the launch command includes `--prefill-attention-backend fa3`:
   - **Do not** add `--disable-chunked-prefix-cache`.
   - With MTP enabled, `--speculative-attention-mode decode` **must** be added.
-  - `--disable-piecewise-cuda-graph` **must** be set.
+  - `--cuda-graph-backend-prefill disabled` **must** be set.
 </Note>
 
 <Warning>
@@ -693,17 +329,681 @@ your specific environment, model version, and workload. Always run benchmarks on
 
 ## Functional verification
 
-```bash Command
-unset http_proxy https_proxy HTTP_PROXY HTTPS_PROXY
 
-PORT=30001
-curl -X POST http://localhost:${PORT}/v1/chat/completions \
-  -H "Content-Type: application/json" \
-  -d '{
-    "messages": [
-      {"role": "user", "content": "Introduce yourself in a few sentences."}
-    ],
-    "max_completion_tokens": 1500,
-    "top_k": 1
-  }'
+Use the matching configuration in the [FlyTiger recipe](https://www.flytiger-eco.com/docs_center/doc_detail/index.html?projectId=7&chapterId=235) for the commands for this measurement.
+
+## Additional ZhenWu M890 commands from FlyTiger
+
+Source: [FlyTiger PPU best practice](https://www.flytiger-eco.com/docs_center/doc_detail/index.html?projectId=7&chapterId=235). Follow the hardware, software, and topology listed for the matching source section.
+Replace any angle-bracket placeholders in your local copy before running these source examples.
+
+### Server (1.2.2.1.1)
+
+```bash
+# 进到容器(示例命令如下)
+sudo docker run --privileged -it -e HOST_HOSTNAME=$(hostname) \
+    --network=host --device=/dev/infiniband --ipc=host --device=/dev/alixpu_ctl --device=/dev/alixpu \
+    --shm-size=8g --ulimit memlock=-1 --ulimit stack=67108864 \
+    --init --pid=host \
+    -v <path to your workspace> \
+    -w <path to your workspace> \
+    --name <your docker_name> \
+    <PPU DOCKER NAME>
+
+# 关掉代理
+unset http_proxy
+unset https_proxy
+unset HTTP_PROXY
+unset HTTPS_PROXY
+
+# optional 设置deepgemm cache
+CACHE_DIR=/path/to/dg_cache/
+export SGLANG_DG_CACHE_DIR=${CACHE_DIR}
+export DG_JIT_CACHE_DIR=${SGLANG_DG_CACHE_DIR}
+export DG_CACHE_DIR=${SGLANG_DG_CACHE_DIR}
+
+
+
+# 单机8卡
+# Attn CP + MoE EP
+export SGLANG_DSA_FLASHMLA_BACKEND_DECODE_COMPUTE_FP8=0
+export SGLANG_WARMUP_TIMEOUT=3600
+python3 -m sglang.launch_server --host 127.0.0.1 --port 30001 --disable-radix-cache \
+    --trust-remote-code --model-path <YOUR_MODEL_PATH> --tp-size 8 --ep-size 8 \
+    --mem-fraction-static 0.9 --dist-timeout 3600 --watchdog-timeout 3600 --attention-backend dsa \
+    --dsa-prefill-backend flashmla_sparse --dsa-decode-backend flashmla_kv \
+    --enable-prefill-cp --cp-strategy interleave --attn-cp-size 8 \
+    --disable-custom-all-reduce --chunked-prefill-size 32768 --moe-a2a-backend deepep \
+    --deepep-mode auto --disable-overlap-schedule --disable-shared-experts-fusion \
+    --reasoning-parser glm45 --tool-call-parser glm47 --num-continuous-decode-steps 1 \
+    --enforce-disable-flashinfer-allreduce-fusion --cuda-graph-max-bs-decode 16 --max-running-requests 16 \
+    --enable-metrics
+```
+
+### Benchmark (1.2.2.1.2)
+
+```bash
+DATASET_PATH=<YOUR_LOCAL_DATASET_PATH>
+
+for INPUT_LEN in 16000 64000 100000; do
+    python3 -m sglang.benchmark.serving --max-concurrency 1 --dataset-name random --random-input-len=${INPUT_LEN} --random-output-len=1 --random-range-ratio 1 --num-prompts 10 --dataset-path ${DATASET_PATH} --host 0.0.0.0 --port 30001
+done
+```
+
+### Server (1.2.2.2.1)
+
+```bash
+# 进到容器(示例命令如下)
+sudo docker run --privileged -it -e HOST_HOSTNAME=$(hostname) \
+    --network=host --device=/dev/infiniband --ipc=host --device=/dev/alixpu_ctl --device=/dev/alixpu \
+    --shm-size=8g --ulimit memlock=-1 --ulimit stack=67108864 \
+    --init --pid=host \
+    -v <path to your workspace> \
+    -w <path to your workspace> \
+    --name <your docker_name> \
+    <PPU DOCKER NAME>
+
+# 关掉代理
+unset http_proxy
+unset https_proxy
+unset HTTP_PROXY
+unset HTTPS_PROXY
+
+# optional 设置deepgemm cache
+CACHE_DIR=/path/to/dg_cache/
+export SGLANG_DG_CACHE_DIR=${CACHE_DIR}
+export DG_JIT_CACHE_DIR=${SGLANG_DG_CACHE_DIR}
+export DG_CACHE_DIR=${SGLANG_DG_CACHE_DIR}
+
+
+
+# Attn TP + MoE TP
+export SGLANG_DSA_FLASHMLA_BACKEND_DECODE_COMPUTE_FP8=0
+export SGLANG_WARMUP_TIMEOUT=3600
+python3 -m sglang.launch_server --host 127.0.0.1 --port 30001 --disable-radix-cache --trust-remote-code --model-path <YOUR_MODEL_PATH> --tp-size 8 --mem-fraction-static 0.9 --dist-timeout 3600 --watchdog-timeout 3600 --prefill-attention-backend fa3 --decode-attention-backend flashmla --disable-shared-experts-fusion --disable-custom-all-reduce --reasoning-parser glm45 --tool-call-parser glm47 --num-continuous-decode-steps 1 --enforce-disable-flashinfer-allreduce-fusion --cuda-graph-max-bs-decode 16 --max-running-requests 16 --enable-metrics --disable-prefill-cuda-graph
+```
+
+### Benchmark (1.2.2.2.2)
+
+```bash
+DATASET_PATH=<YOUR_LOCAL_DATASET_PATH>
+
+python3 -m sglang.benchmark.serving --max-concurrency 1 --dataset-name random --random-input-len=4000 --random-output-len=1 --random-range-ratio 1 --num-prompts 10 --dataset-path ${DATASET_PATH} --host 0.0.0.0 --port 30001
+```
+
+### Server (1.2.2.3.1)
+
+```bash
+# 进到容器(示例命令如下)
+sudo docker run --privileged -it -e HOST_HOSTNAME=$(hostname) \
+    --network=host --device=/dev/infiniband --ipc=host --device=/dev/alixpu_ctl --device=/dev/alixpu \
+    --shm-size=8g --ulimit memlock=-1 --ulimit stack=67108864 \
+    --init --pid=host \
+    -v <path to your workspace> \
+    -w <path to your workspace> \
+    --name <your docker_name> \
+    <PPU DOCKER NAME>
+
+# 关掉代理
+unset http_proxy
+unset https_proxy
+unset HTTP_PROXY
+unset HTTPS_PROXY
+
+# optional 设置deepgemm cache
+CACHE_DIR=/path/to/dg_cache/
+export SGLANG_DG_CACHE_DIR=${CACHE_DIR}
+export DG_JIT_CACHE_DIR=${SGLANG_DG_CACHE_DIR}
+export DG_CACHE_DIR=${SGLANG_DG_CACHE_DIR}
+
+
+
+# Attn TP + MoE TP + MTP
+export SGLANG_DSA_FLASHMLA_BACKEND_DECODE_COMPUTE_FP8=0
+export SGLANG_WARMUP_TIMEOUT=3600
+python3 -m sglang.launch_server --host 127.0.0.1 --port 30001 --disable-radix-cache --trust-remote-code --model-path <YOUR_MODEL_PATH> --tp-size 8 --mem-fraction-static 0.9 --dist-timeout 3600 --watchdog-timeout 3600 --speculative-algorithm EAGLE --speculative-attention-mode decode --speculative-num-steps 2 --speculative-eagle-topk 1 --speculative-num-draft-tokens 3 --prefill-attention-backend fa3 --decode-attention-backend flashmla --disable-custom-all-reduce --disable-shared-experts-fusion --reasoning-parser glm45 --tool-call-parser glm47 --num-continuous-decode-steps 1 --enforce-disable-flashinfer-allreduce-fusion --cuda-graph-max-bs-decode 40 --max-running-requests 128 --enable-metrics --disable-prefill-cuda-graph
+```
+
+### Benchmark (1.2.2.3.2)
+
+```bash
+DATASET_PATH=<YOUR_LOCAL_DATASET_PATH>
+
+python3 -m sglang.benchmark.serving --max-concurrency 32 --dataset-name random --random-input-len=4000 --random-output-len=1500 --random-range-ratio 1 --num-prompts 320 --dataset-path ${DATASET_PATH} --host 0.0.0.0 --port 30001
+
+python3 -m sglang.benchmark.serving --max-concurrency 32 --dataset-name random --random-input-len=16 --random-output-len=1000 --random-range-ratio 1 --num-prompts 320 --dataset-path ${DATASET_PATH} --host 0.0.0.0 --port 30001
+```
+
+### Benchmark (1.2.2.4.5)
+
+```bash
+DATASET_PATH=<YOUR_LOCAL_DATASET_PATH>
+
+python3 -m sglang.benchmark.serving --max-concurrency 32 --dataset-name random --random-input-len=4000 --random-output-len=1500 --random-range-ratio 1 --num-prompts 320 --dataset-path ${DATASET_PATH} --host 0.0.0.0 --port 7000
+
+python3 -m sglang.benchmark.serving --max-concurrency 32 --dataset-name random --random-input-len=8000 --random-output-len=1000 --random-range-ratio 1 --num-prompts 320 --dataset-path ${DATASET_PATH} --host 0.0.0.0 --port 7000
+
+python3 -m sglang.benchmark.serving --max-concurrency 32 --dataset-name random --random-input-len=64000 --random-output-len=1500 --random-range-ratio 1 --num-prompts 320 --dataset-path ${DATASET_PATH} --host 0.0.0.0 --port 7000
+```
+
+### Server (1.2.3.1.1)
+
+```bash
+# 进到容器(示例命令如下)
+sudo docker run --privileged -it -e HOST_HOSTNAME=$(hostname) \
+    --network=host --device=/dev/infiniband --ipc=host --device=/dev/alixpu_ctl --device=/dev/alixpu \
+    --shm-size=8g --ulimit memlock=-1 --ulimit stack=67108864 \
+    --init --pid=host \
+    -v <path to your workspace> \
+    -w <path to your workspace> \
+    --name <your docker_name> \
+    <PPU DOCKER NAME>
+
+# 关掉代理
+unset http_proxy
+unset https_proxy
+unset HTTP_PROXY
+unset HTTPS_PROXY
+
+# optional 设置deepgemm cache
+CACHE_DIR=/path/to/dg_cache/
+export SGLANG_DG_CACHE_DIR=${CACHE_DIR}
+export DG_JIT_CACHE_DIR=${SGLANG_DG_CACHE_DIR}
+export DG_CACHE_DIR=${SGLANG_DG_CACHE_DIR}
+
+export SGLANG_DSA_FLASHMLA_BACKEND_DECODE_COMPUTE_FP8=0
+export SGLANG_JIT_DEEPGEMM_PRECOMPILE=0
+
+
+
+# 单机4卡【推荐】
+# Attn CP + MoE EP
+python3 -m sglang.launch_server \
+    --host 127.0.0.1 \
+    --port 30001 \
+    --model-path <YOUR_MODEL_PATH> \
+    --tp-size 4 \
+    --disable-custom-all-reduce \
+    --attention-backend dsa \
+    --dsa-prefill-backend flashmla_sparse \
+    --dsa-decode-backend flashmla_kv \
+    --mem-fraction-static 0.9 \
+    --watchdog-timeout 24000 \
+    --dist-timeout 24000 \
+    --cuda-graph-max-bs-decode 16 \
+    --max-running-requests 16 \
+    --num-continuous-decode-steps 1 \
+    --disable-radix-cache \
+    --trust-remote-code \
+    --disable-shared-experts-fusion \
+    --enable-metrics \
+    --reasoning-parser glm45 \
+    --tool-call-parser glm47 \
+    --enable-prefill-cp \
+    --cp-strategy interleave \
+    --attn-cp-size 4 \
+    --disable-prefill-cuda-graph \
+    --disable-overlap-schedule \
+    --chunked-prefill-size 32768 \
+    --moe-a2a-backend deepep \
+    --deepep-mode auto \
+    --ep-size 4
+
+#单机8卡
+# Attn CP + MoE EP
+python3 -m sglang.launch_server \
+    --host 127.0.0.1 \
+    --port 30001 \
+    --model-path <YOUR_MODEL_PATH> \
+    --tp-size 8 \
+    --disable-custom-all-reduce \
+    --attention-backend dsa \
+    --dsa-prefill-backend flashmla_sparse \
+    --dsa-decode-backend flashmla_kv \
+    --mem-fraction-static 0.9 \
+    --watchdog-timeout 24000 \
+    --dist-timeout 24000 \
+    --cuda-graph-max-bs-decode 16 \
+    --max-running-requests 16 \
+    --num-continuous-decode-steps 1 \
+    --disable-radix-cache \
+    --trust-remote-code \
+    --disable-shared-experts-fusion \
+    --enable-metrics \
+    --reasoning-parser glm45 \
+    --tool-call-parser glm47 \
+    --enable-prefill-cp \
+    --cp-strategy interleave \
+    --attn-cp-size 8 \
+    --disable-prefill-cuda-graph \
+    --disable-overlap-schedule \
+    --chunked-prefill-size 32768 \
+    --moe-a2a-backend deepep \
+    --deepep-mode auto \
+    --ep-size 8
+```
+
+### Server (1.2.3.2.1)
+
+```bash
+# 进到容器(示例命令如下)
+sudo docker run --privileged -it -e HOST_HOSTNAME=$(hostname) \
+    --network=host --device=/dev/infiniband --ipc=host --device=/dev/alixpu_ctl --device=/dev/alixpu \
+    --shm-size=8g --ulimit memlock=-1 --ulimit stack=67108864 \
+    --init --pid=host \
+    -v <path to your workspace> \
+    -w <path to your workspace> \
+    --name <your docker_name> \
+    <PPU DOCKER NAME>
+
+# 关掉代理
+unset http_proxy
+unset https_proxy
+unset HTTP_PROXY
+unset HTTPS_PROXY
+
+# optional 设置deepgemm cache
+CACHE_DIR=/path/to/dg_cache/
+export SGLANG_DG_CACHE_DIR=${CACHE_DIR}
+export DG_JIT_CACHE_DIR=${SGLANG_DG_CACHE_DIR}
+export DG_CACHE_DIR=${SGLANG_DG_CACHE_DIR}
+
+export SGLANG_DSA_FLASHMLA_BACKEND_DECODE_COMPUTE_FP8=0
+
+
+
+# 单机4卡【推荐】
+# Attn TP + MoE TP
+python3 -m sglang.launch_server \
+    --host 0.0.0.0 \
+    --port 8999 \
+    --model-path <YOUR_MODEL_PATH> \
+    --tp-size 4 \
+    --mem-fraction-static 0.9 \
+    --disable-radix-cache \
+    --trust-remote-code \
+    --max-running-requests 16 \
+    --watchdog-timeout 3600 \
+    --dist-timeout 3600 \
+    --enable-metrics \
+    --reasoning-parser glm45 \
+    --tool-call-parser glm47 \
+    --decode-attention-backend flashmla \
+    --prefill-attention-backend fa3 \
+    --enforce-disable-flashinfer-allreduce-fusion \
+    --cuda-graph-max-bs-decode 16 \
+    --disable-custom-all-reduce \
+    --num-continuous-decode-steps 1 \
+    --disable-shared-experts-fusion \
+    --disable-prefill-cuda-graph
+
+# 单机8卡
+# Attn TP + MoE TP
+python3 -m sglang.launch_server \
+    --host 127.0.0.1 \
+    --port 8999 \
+    --model-path <YOUR_MODEL_PATH> \
+    --tp-size 8 \
+    --disable-custom-all-reduce \
+    --prefill-attention-backend fa3 \
+    --decode-attention-backend flashmla \
+    --mem-fraction-static 0.9 \
+    --watchdog-timeout 24000 \
+    --dist-timeout 24000 \
+    --cuda-graph-max-bs-decode 16 \
+    --max-running-requests 16 \
+    --num-continuous-decode-steps 1 \
+    --disable-radix-cache \
+    --trust-remote-code \
+    --disable-shared-experts-fusion \
+    --enable-metrics \
+    --reasoning-parser glm45 \
+    --tool-call-parser glm47 \
+    --enforce-disable-flashinfer-allreduce-fusion \
+    --disable-prefill-cuda-graph
+```
+
+### Benchmark (1.2.3.2.2)
+
+```bash
+DATASET_PATH=<YOUR_LOCAL_DATASET_PATH>
+
+python3 -m sglang.benchmark.serving --max-concurrency 1 --dataset-name random --random-input-len=4000 --random-output-len=1 --random-range-ratio 1 --num-prompts 10 --dataset-path ${DATASET_PATH} --host 0.0.0.0 --port 8999
+```
+
+### Server (1.2.3.3.1)
+
+```bash
+# 进到容器(示例命令如下)
+sudo docker run --privileged -it -e HOST_HOSTNAME=$(hostname) \
+    --network=host --device=/dev/infiniband --ipc=host --device=/dev/alixpu_ctl --device=/dev/alixpu \
+    --shm-size=8g --ulimit memlock=-1 --ulimit stack=67108864 \
+    --init --pid=host \
+    -v <path to your workspace> \
+    -w <path to your workspace> \
+    --name <your docker_name> \
+    <PPU DOCKER NAME>
+
+# 关掉代理
+unset http_proxy
+unset https_proxy
+unset HTTP_PROXY
+unset HTTPS_PROXY
+
+# optional 设置deepgemm cache
+CACHE_DIR=/path/to/dg_cache/
+export SGLANG_DG_CACHE_DIR=${CACHE_DIR}
+export DG_JIT_CACHE_DIR=${SGLANG_DG_CACHE_DIR}
+export DG_CACHE_DIR=${SGLANG_DG_CACHE_DIR}
+
+
+
+# 单机8卡
+# Attn TP + MoE TP + MTP
+export SGLANG_DSA_FLASHMLA_BACKEND_DECODE_COMPUTE_FP8=0
+export SGLANG_WARMUP_TIMEOUT=3600
+python3 -m sglang.launch_server --host 127.0.0.1 --port 30001 --disable-radix-cache --trust-remote-code --model-path <YOUR_MODEL_PATH> --tp-size 8 --mem-fraction-static 0.9 --dist-timeout 3600 --watchdog-timeout 3600 --speculative-algorithm EAGLE --speculative-attention-mode decode --speculative-num-steps 2 --speculative-eagle-topk 1 --speculative-num-draft-tokens 3 --prefill-attention-backend fa3 --decode-attention-backend flashmla --disable-shared-experts-fusion --disable-custom-all-reduce --reasoning-parser glm45 --tool-call-parser glm47 --num-continuous-decode-steps 1 --enforce-disable-flashinfer-allreduce-fusion --cuda-graph-max-bs-decode 40 --max-running-requests 128 --enable-metrics --disable-prefill-cuda-graph
+```
+
+### Benchmark (1.2.3.4.2)
+
+```bash
+DATASET_PATH=<YOUR_LOCAL_DATASET_PATH>
+
+python3 -m sglang.benchmark.serving --max-concurrency 32 --dataset-name random --random-input-len=4000 --random-output-len=1500 --random-range-ratio 1 --num-prompts 320 --dataset-path ${DATASET_PATH} --host 0.0.0.0 --port 8999
+
+python3 -m sglang.benchmark.serving --max-concurrency 32 --dataset-name random --random-input-len=16 --random-output-len=1000 --random-range-ratio 1 --num-prompts 320 --dataset-path ${DATASET_PATH} --host 0.0.0.0 --port 8999
+```
+
+
+## Additional ZhenWu 810E commands from FlyTiger
+
+Source: [FlyTiger PPU best practice](https://www.flytiger-eco.com/docs_center/doc_detail/index.html?projectId=7&chapterId=235). Follow the hardware, software, and topology listed for the matching source section.
+Replace any angle-bracket placeholders in your local copy before running these source examples.
+
+### Server (2.2.2.1.1)
+
+```bash
+# 进到容器(示例命令如下)
+sudo docker run --privileged -it -e HOST_HOSTNAME=$(hostname) \
+    --network=host --device=/dev/infiniband --ipc=host --device=/dev/alixpu_ctl --device=/dev/alixpu \
+    --shm-size=8g --ulimit memlock=-1 --ulimit stack=67108864 \
+    --init --pid=host \
+    -v <path to your workspace> \
+    -w <path to your workspace> \
+    --name <your docker_name> \
+    <PPU DOCKER NAME>
+
+# 关掉代理
+unset http_proxy
+unset https_proxy
+unset HTTP_PROXY
+unset HTTPS_PROXY
+
+# optional 设置deepgemm cache
+CACHE_DIR=/path/to/dg_cache/
+export SGLANG_DG_CACHE_DIR=${CACHE_DIR}
+export DG_JIT_CACHE_DIR=${SGLANG_DG_CACHE_DIR}
+export DG_CACHE_DIR=${SGLANG_DG_CACHE_DIR}
+
+# Attn CP + MoE TP
+export SGLANG_DSA_FLASHMLA_BACKEND_DECODE_COMPUTE_FP8=0
+export SGLANG_WARMUP_TIMEOUT=3600
+python3 -m sglang.launch_server --host 0.0.0.0 --port 30001 --disable-radix-cache --trust-remote-code --model-path <YOUR_MODEL_PATH> --tp-size 16 --mem-fraction-static 0.9 --dist-timeout 24000 --watchdog-timeout 24000 --quantization w8a8_int8 --attention-backend dsa --dsa-prefill-backend flashmla_sparse --dsa-decode-backend flashmla_kv --enable-prefill-cp --cp-strategy interleave --attn-cp-size 16 --chunked-prefill-size 32768 --disable-overlap-schedule --disable-shared-experts-fusion --disable-custom-all-reduce --reasoning-parser glm45 --tool-call-parser glm47 --num-continuous-decode-steps 1 --enforce-disable-flashinfer-allreduce-fusion --cuda-graph-max-bs-decode 16 --max-running-requests 16 --enable-metrics --disable-prefill-cuda-graph
+```
+
+### Benchmark (2.2.2.1.2)
+
+```bash
+DATASET_PATH=<YOUR_LOCAL_DATASET_PATH>
+
+# In 16000 / Out 1，Concurrency 1
+python3 -m sglang.bench_serving --max-concurrency 1 --dataset-name random --random-input-len=16000 --random-output-len=1 --random-range-ratio 1 --num-prompts 10 --dataset-path ${DATASET_PATH} --host 0.0.0.0 --port 30001
+
+# In 64000 / Out 1，Concurrency 1
+python3 -m sglang.bench_serving --max-concurrency 1 --dataset-name random --random-input-len=64000 --random-output-len=1 --random-range-ratio 1 --num-prompts 10 --dataset-path ${DATASET_PATH} --host 0.0.0.0 --port 30001
+
+# In 100000 / Out 1，Concurrency 1
+python3 -m sglang.bench_serving --max-concurrency 1 --dataset-name random --random-input-len=100000 --random-output-len=1 --random-range-ratio 1 --num-prompts 10 --dataset-path ${DATASET_PATH} --host 0.0.0.0 --port 30001
+```
+
+### Server (2.2.2.2.1)
+
+```bash
+# 进到容器(示例命令如下)
+sudo docker run --privileged -it -e HOST_HOSTNAME=$(hostname) \
+    --network=host --device=/dev/infiniband --ipc=host --device=/dev/alixpu_ctl --device=/dev/alixpu \
+    --shm-size=8g --ulimit memlock=-1 --ulimit stack=67108864 \
+    --init --pid=host \
+    -v <path to your workspace> \
+    -w <path to your workspace> \
+    --name <your docker_name> \
+    <PPU DOCKER NAME>
+
+# 关掉代理
+unset http_proxy
+unset https_proxy
+unset HTTP_PROXY
+unset HTTPS_PROXY
+
+# optional 设置deepgemm cache
+CACHE_DIR=/path/to/dg_cache/
+export SGLANG_DG_CACHE_DIR=${CACHE_DIR}
+export DG_JIT_CACHE_DIR=${SGLANG_DG_CACHE_DIR}
+export DG_CACHE_DIR=${SGLANG_DG_CACHE_DIR}
+
+# TP
+export SGLANG_DSA_FLASHMLA_BACKEND_DECODE_COMPUTE_FP8=0
+export SGLANG_WARMUP_TIMEOUT=3600
+python3 -m sglang.launch_server --host 0.0.0.0 --port 30001 --disable-radix-cache \
+    --trust-remote-code --model-path <YOUR_MODEL_PATH> --tp-size 16 --disable-custom-all-reduce \
+    --mem-fraction-static 0.9 --dist-timeout 24000 --watchdog-timeout 24000 --quantization w8a8_int8 \
+    --prefill-attention-backend fa3 --decode-attention-backend flashmla \
+    --disable-shared-experts-fusion --reasoning-parser glm45 --tool-call-parser glm47 \
+    --num-continuous-decode-steps 1 --enforce-disable-flashinfer-allreduce-fusion \
+    --cuda-graph-max-bs-decode 32 --max-running-requests 32 --enable-metrics --disable-prefill-cuda-graph
+```
+
+### Benchmark (2.2.2.2.2)
+
+```bash
+DATASET_PATH=<YOUR_LOCAL_DATASET_PATH>
+
+# In 4000 / Out 1，Concurrency 1
+python3 -m sglang.bench_serving --max-concurrency 1 --dataset-name random --random-input-len=4000 --random-output-len=1 --random-range-ratio 1 --num-prompts 10 --dataset-path ${DATASET_PATH} --host 0.0.0.0 --port 30001
+```
+
+### Server (2.2.2.3.1)
+
+The complete FlyTiger launch command below sets `--max-running-requests 40`, paired with `--cuda-graph-max-bs-decode 40`. The source lists `256` separately as a concurrency adjustment. The reference results do not establish which value was used for the measurement.
+
+```bash
+# 进到容器(示例命令如下)
+sudo docker run --privileged -it -e HOST_HOSTNAME=$(hostname) \
+    --network=host --device=/dev/infiniband --ipc=host --device=/dev/alixpu_ctl --device=/dev/alixpu \
+    --shm-size=8g --ulimit memlock=-1 --ulimit stack=67108864 \
+    --init --pid=host \
+    -v <path to your workspace> \
+    -w <path to your workspace> \
+    --name <your docker_name> \
+    <PPU DOCKER NAME>
+
+# 关掉代理
+unset http_proxy
+unset https_proxy
+unset HTTP_PROXY
+unset HTTPS_PROXY
+
+# optional 设置deepgemm cache
+CACHE_DIR=/path/to/dg_cache/
+export SGLANG_DG_CACHE_DIR=${CACHE_DIR}
+export DG_JIT_CACHE_DIR=${SGLANG_DG_CACHE_DIR}
+export DG_CACHE_DIR=${SGLANG_DG_CACHE_DIR}
+
+# TP + MTP
+export SGLANG_DSA_FLASHMLA_BACKEND_DECODE_COMPUTE_FP8=0
+export SGLANG_WARMUP_TIMEOUT=3600
+python3 -m sglang.launch_server --host 0.0.0.0 --port 30001 --disable-radix-cache \
+    --trust-remote-code --model-path <YOUR_MODEL_PATH> --tp-size 16 --mem-fraction-static 0.9 \
+    --dist-timeout 3600 --watchdog-timeout 3600 --quantization w8a8_int8 \
+    --speculative-algorithm EAGLE --speculative-attention-mode decode --speculative-num-steps 2 \
+    --speculative-eagle-topk 1 --speculative-num-draft-tokens 3 --prefill-attention-backend fa3 \
+    --decode-attention-backend flashmla --disable-shared-experts-fusion --reasoning-parser glm45 \
+    --tool-call-parser glm47 --num-continuous-decode-steps 1 \
+    --enforce-disable-flashinfer-allreduce-fusion --cuda-graph-max-bs-decode 40 --max-running-requests 40 \
+    --enable-metrics --disable-prefill-cuda-graph
+```
+
+### Benchmark (2.2.2.3.2)
+
+```bash
+DATASET_PATH=<YOUR_LOCAL_DATASET_PATH>
+
+# In 4096 / Out 1500，Concurrency 30
+python3 -m sglang.bench_serving --max-concurrency 32 --dataset-name random --random-input-len=4000 --random-output-len=1500 --random-range-ratio 1 --num-prompts 320 --dataset-path ${DATASET_PATH} --host 0.0.0.0 --port 30001
+
+# In 16 / Out 1000，Concurrency 26
+python3 -m sglang.bench_serving --max-concurrency 32 --dataset-name random --random-input-len=16 --random-output-len=1000 --random-range-ratio 1 --num-prompts 320 --dataset-path ${DATASET_PATH} --host 0.0.0.0 --port 30001
+```
+
+### Server (2.2.3.1)
+
+```bash
+sudo docker run --privileged -it -e HOST_HOSTNAME=$(hostname) \
+    --network=host --device=/dev/infiniband --ipc=host --device=/dev/alixpu_ctl --device=/dev/alixpu \
+    --shm-size=8g --ulimit memlock=-1 --ulimit stack=67108864 \
+    --init --pid=host \
+    -v <path to your workspace> \
+    -w <path to your workspace> \
+    --name <your docker_name> \
+    <PPU DOCKER NAME>
+
+export MC_LOG_LEVEL=TRACE
+export MC_NUM_QP_PER_EP=4
+export MC_TE_METRIC=1
+export MOONCAKE_PROTOCOL=rdma
+export PYTHONUNBUFFERED=1
+export SGLANG_DISAGGREGATION_ALL_CP_RANKS_TRANSFER=1
+export SGLANG_DISAGGREGATION_BOOTSTRAP_TIMEOUT=3000
+export SGLANG_DISAGGREGATION_WAITING_TIMEOUT=3000
+export SGLANG_DSA_FLASHMLA_BACKEND_DECODE_COMPUTE_FP8=0
+export SGLANG_WARMUP_TIMEOUT=3600
+export SGLANG_SAIL_DEEPEP_RECV_HOOK=False
+export SGLANG_ENABLE_JIT_DEEPGEMM=1
+python3 -m sglang.launch_server --host 0.0.0.0 --port 8100 --disable-radix-cache --trust-remote-code \
+  --model-path <YOUR_MODEL_PATH> --log-level info --enable-cache-report --enable-metrics \
+  --disable-custom-all-reduce --page-size 64 --quantization w8a8_int8 --dist-timeout 60000 \
+  --watchdog-timeout 60000 --disable-shared-experts-fusion \
+  --disaggregation-transfer-backend mooncake \
+  --disaggregation-ib-device mlx5_bond_1,mlx5_bond_2,mlx5_bond_3,mlx5_bond_4 --tp-size 16 \
+  --attention-backend dsa --dsa-prefill-backend flashmla_sparse --dsa-decode-backend flashmla_kv \
+  --speculative-algorithm EAGLE --speculative-attention-mode decode --speculative-eagle-topk 1 \
+  --disaggregation-mode prefill --enable-prefill-cp \
+  --cp-strategy interleave --attn-cp-size 16 --speculative-num-steps 2 \
+  --speculative-num-draft-tokens 3 --disable-overlap-schedule --chunked-prefill-size 32768 \
+  --mem-fraction-static 0.85 --disable-prefill-cuda-graph
+```
+
+### Server (2.2.3.2)
+
+```bash
+sudo docker run --privileged -it -e HOST_HOSTNAME=$(hostname) \
+    --network=host --device=/dev/infiniband --ipc=host --device=/dev/alixpu_ctl --device=/dev/alixpu \
+    --shm-size=8g --ulimit memlock=-1 --ulimit stack=67108864 \
+    --init --pid=host \
+    -v <path to your workspace> \
+    -w <path to your workspace> \
+    --name <your docker_name> \
+    <PPU DOCKER NAME>
+
+# Attn TP + MoE TP
+export MC_LOG_LEVEL=TRACE
+export MC_NUM_QP_PER_EP=4
+export MC_TE_METRIC=1
+export MOONCAKE_PROTOCOL=rdma
+export PYTHONUNBUFFERED=1
+export SGLANG_DISAGGREGATION_ALL_CP_RANKS_TRANSFER=1
+export SGLANG_DISAGGREGATION_BOOTSTRAP_TIMEOUT=3000
+export SGLANG_DISAGGREGATION_WAITING_TIMEOUT=3000
+export SGLANG_DSA_FLASHMLA_BACKEND_DECODE_COMPUTE_FP8=0
+export SGLANG_WARMUP_TIMEOUT=3600
+export SGLANG_SAIL_DEEPEP_RECV_HOOK=False
+export SGLANG_ENABLE_JIT_DEEPGEMM=1
+python3 -m sglang.launch_server --host 0.0.0.0 --port 8300 --disable-radix-cache --trust-remote-code \
+    --model-path <YOUR_MODEL_PATH> --log-level info --enable-cache-report --enable-metrics \
+    --disable-custom-all-reduce --page-size 64 --quantization w8a8_int8 --dist-timeout 60000 \
+    --watchdog-timeout 60000 --disable-shared-experts-fusion \
+    --disaggregation-transfer-backend mooncake \
+    --disaggregation-ib-device mlx5_bond_1,mlx5_bond_2,mlx5_bond_3,mlx5_bond_4 --tp-size 16 \
+    --attention-backend dsa --dsa-prefill-backend flashmla_sparse --dsa-decode-backend flashmla_kv \
+    --speculative-algorithm EAGLE --speculative-attention-mode decode --speculative-eagle-topk 1 \
+    --disaggregation-mode decode --num-continuous-decode-steps 1 \
+    --enforce-disable-flashinfer-allreduce-fusion --reasoning-parser glm45 --tool-call-parser glm47 \
+    --cuda-graph-max-bs-decode 32 --max-running-requests 32 --speculative-num-steps 3 \
+    --speculative-num-draft-tokens 4 --mem-fraction-static 0.8 --disable-prefill-cuda-graph
+```
+
+### Server (2.2.3.3)
+
+```bash
+sudo docker run --privileged -it -e HOST_HOSTNAME=$(hostname) \
+    --network=host --device=/dev/infiniband --ipc=host --device=/dev/alixpu_ctl --device=/dev/alixpu \
+    --shm-size=8g --ulimit memlock=-1 --ulimit stack=67108864 \
+    --init --pid=host \
+    -v <path to your workspace> \
+    -w <path to your workspace> \
+    --name <your docker_name> \
+    <PPU DOCKER NAME>
+
+export MC_LOG_LEVEL=TRACE
+export MC_NUM_QP_PER_EP=4
+export MC_TE_METRIC=1
+export MOONCAKE_PROTOCOL=rdma
+export PYTHONUNBUFFERED=1
+export SGLANG_DEEPEP_NUM_MAX_DISPATCH_TOKENS_PER_RANK=256
+export SGLANG_DISAGGREGATION_ALL_CP_RANKS_TRANSFER=1
+export SGLANG_DISAGGREGATION_BOOTSTRAP_TIMEOUT=3000
+export SGLANG_DISAGGREGATION_WAITING_TIMEOUT=3000
+export SGLANG_DSA_FLASHMLA_BACKEND_DECODE_COMPUTE_FP8=0
+export SGLANG_WARMUP_TIMEOUT=3600
+export SGLANG_SAIL_DEEPEP_RECV_HOOK=False
+export SGLANG_ENABLE_JIT_DEEPGEMM=1
+python3 -m sglang.launch_server --host 0.0.0.0 --port 8300 --disable-radix-cache --trust-remote-code \
+  --model-path <YOUR_MODEL_PATH> --log-level info --enable-cache-report --enable-metrics \
+  --disable-custom-all-reduce --page-size 64 --quantization w8a8_int8 \
+  --dist-timeout 60000 --watchdog-timeout 60000 --disable-shared-experts-fusion \
+  --disaggregation-transfer-backend mooncake \
+  --disaggregation-ib-device mlx5_bond_1,mlx5_bond_2,mlx5_bond_3,mlx5_bond_4 --tp-size 16 \
+  --speculative-algorithm EAGLE --speculative-attention-mode decode --speculative-num-steps 2 \
+  --speculative-eagle-topk 1 --speculative-num-draft-tokens 3 --mem-fraction-static 0.85 \
+  --disaggregation-mode decode --ep-size 16 --kv-cache-dtype bf16 --cuda-graph-max-bs-decode 256 \
+  --moe-dense-tp-size 1 --enable-dp-lm-head --enable-dp-attention --dp-size 8 \
+  --prefill-attention-backend fa3 --decode-attention-backend flashmla \
+  --max-running-requests 256 --load-balance-method auto --decode-log-interval 50 \
+  --moe-a2a-backend deepep --deepep-mode auto --disable-prefill-cuda-graph
+```
+
+### Router (2.2.3.4)
+
+```bash
+export PREFILL_NODE=<prefill-ip>
+export DECODE_NODE=<decode-ip>
+
+#router运行在Prefill相同的Node上
+#router服务需要指明Prefill Node和Decode Node的服务接口
+python -m sglang_router.launch_router --pd-disaggregation \
+  --host 0.0.0.0 --mini-lb \
+  --port 8000 \
+  --prefill "http://$PREFILL_NODE:8100" \
+  --decode "http://$DECODE_NODE:8300" \
+  --prefill-policy round_robin
+```
+
+### Benchmark (2.2.3.5)
+
+```bash
+DATASET_PATH=<YOUR_LOCAL_DATASET_PATH>
+
+
+python3 -m sglang.bench_serving --max-concurrency 80 --dataset-name random --random-input-len=4000 --random-output-len=1500 --random-range-ratio 1 --num-prompts 800 --dataset-path ${DATASET_PATH} --host 0.0.0.0 --port 8000
 ```

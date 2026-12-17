@@ -8,6 +8,9 @@ metatags:
 **Model support:** This model is supported in the T-Head [SGLang-for-SAIL](https://github.com/t-head/sglang-for-sail) fork (`release/v0.5.23`). The configuration, commands, and measurements on this page are based on `release/v0.5.23`; where upstream public SGLang `main` has newer behavior not yet adapted in `release/v0.5.23`, the `release/v0.5.23` usage is kept and the difference is noted.
 </Note>
 
+
+Source: [FlyTiger PPU best practice](https://www.flytiger-eco.com/docs_center/doc_detail/index.html?projectId=7&chapterId=232). Follow the hardware, software, and topology listed for the matching source section.
+
 Benchmark commands on this page use the `release/v0.5.23` entry points (`sglang.benchmark.serving` / `sglang.bench_serving`); upstream public SGLang `main` renamed `sglang.benchmark.serving` to `sglang.benchmark.server_traffic`.
 
 ## Introduction
@@ -87,32 +90,9 @@ Ensure sufficient disk space before pulling images. The Docker image requires at
 
 The dependencies required for the PPU runtime environment have been integrated into the SGLang-for-SAIL Docker image:
 
-```bash Command
-# Before running, update the following variables or use default values:
-#   NAME: container name
 
-NAME=sglang-ppu
+See the [model best practice](/docs/hardware-platforms/t-head-ppus/model-deployment/best-practices/kimi_k3) and the [FlyTiger recipe](https://www.flytiger-eco.com/docs_center/doc_detail/index.html?projectId=7&chapterId=232) for the commands for this configuration.
 
-# pull image
-docker pull pkg.flytiger-eco.com/docker_release/sglang:release-v0.5.23-20261123-cuda13.0.0-sdk2.2.1-ba98b34
-
-docker run -itd --shm-size=8g --name ${NAME} \
-    --privileged \
-    -e HOST_HOSTNAME=$(hostname) \
-    --network=host \
-    --device=/dev/alixpu_ctl \
-    --device=/dev/alixpu \
-    --ipc=host \
-    --shm-size=8g \
-    --ulimit memlock=-1 \
-    --ulimit stack=67108864 \
-    --init \
-    --pid=host \
-    --volume /path/to/models:/models \
-    pkg.flytiger-eco.com/docker_release/sglang:release-v0.5.23-20261123-cuda13.0.0-sdk2.2.1-ba98b34
-
-docker exec -it "${NAME}" bash
-```
 
 <Tip>
 - If the model weights have already been downloaded to a shared directory, use `-v` to mount the model path into the
@@ -172,36 +152,17 @@ see [Testing the Service](/docs/hardware-platforms/t-head-ppus/getting-started/i
 
 For accuracy evaluation methods and datasets, see [Accuracy Evaluation on T-Head PPU](/docs/hardware-platforms/t-head-ppus/evaluation/accuracy_evaluation). GSM8K example (EvalScope):
 
-```shell
-pip install evalscope==1.5.1
 
-evalscope eval --model $MODEL \
-  --api-url http://127.0.0.1:30000/v1/chat/completions \
-  --api-key EMPTY \
-  --eval-type openai_api \
-  --datasets gsm8k \
-  --eval-batch-size 64 \
-  --generation-config '{"max_tokens": 32768, "temperature": 0.6, "top_p": 0.95, "n": 1, "top_k": 20}' \
-  --timeout 60000 \
-  --stream \
-  --work-dir outputs
-```
+See the [model best practice](/docs/hardware-platforms/t-head-ppus/model-deployment/best-practices/kimi_k3) and the [FlyTiger recipe](https://www.flytiger-eco.com/docs_center/doc_detail/index.html?projectId=7&chapterId=232) for the commands for this configuration.
+
 
 ## Performance
 
 For performance data and benchmark commands, see [Performance Testing on T-Head PPU](/docs/hardware-platforms/t-head-ppus/evaluation/performance_testing). SGLang benchmark example:
 
-```shell
-python3 -m sglang.bench_serving \
-  --backend sglang \
-  --dataset-name random \
-  --random-input-len 4096 \
-  --random-output-len 1500 \
-  --random-range-ratio 1 \
-  --num-prompts 128 \
-  --host 127.0.0.1 --port 30000 \
-  --max-concurrency 32
-```
+
+See the [model best practice](/docs/hardware-platforms/t-head-ppus/model-deployment/best-practices/kimi_k3) and the [FlyTiger recipe](https://www.flytiger-eco.com/docs_center/doc_detail/index.html?projectId=7&chapterId=232) for the commands for this configuration.
+
 
 ## Best practices
 

@@ -1,0 +1,24 @@
+---
+title: "Qwen3.8-2.4T-A95B"
+metatags:
+  description: "Deploy Qwen3.8-2.4T-A95B with the FlyTiger SGLang recipe for T-Head PPUs."
+---
+
+<Note>
+**Model support:** SGLang-for-SAIL `release/v0.5.23`, as documented in the [FlyTiger recipe](https://www.flytiger-eco.com/docs_center/doc_detail/index.html?projectId=7&chapterId=238).
+</Note>
+
+## Supported configurations
+
+| Platform | Quantization |
+| --- | --- |
+| ZhenWu M890 | MXFP4-FP8 |
+| ZhenWu 810E | W8A8-INT8 |
+
+## Prepare the environment and weights
+
+For driver and SDK setup, follow the [PPU installation guide](/docs/hardware-platforms/t-head-ppus/getting-started/installation). Use the model weights and the software environment listed in the [original FlyTiger recipe](https://www.flytiger-eco.com/docs_center/doc_detail/index.html?projectId=7&chapterId=238) for your hardware.
+
+## Deploy and verify
+
+Follow the [Qwen3.8-2.4T-A95B best practice](/docs/hardware-platforms/t-head-ppus/model-deployment/best-practices/qwen3_8_24t_a95b) for the launch sequence, the benchmark client, and the source measurements.

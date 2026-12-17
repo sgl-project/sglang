@@ -8,6 +8,9 @@ metatags:
 **Model support:** This model is supported in the T-Head [SGLang-for-SAIL](https://github.com/t-head/sglang-for-sail) fork (`release/v0.5.23`). The configuration, commands, and measurements on this page are based on `release/v0.5.23`; where upstream public SGLang `main` has newer behavior not yet adapted in `release/v0.5.23`, the `release/v0.5.23` usage is kept and the difference is noted.
 </Note>
 
+
+Source: [FlyTiger PPU best practice](https://www.flytiger-eco.com/docs_center/doc_detail/index.html?projectId=7&chapterId=239). Follow the hardware, software, and topology listed for the matching source section.
+
 Benchmark commands on this page use the `release/v0.5.23` entry points (`sglang.benchmark.serving` / `sglang.bench_serving`); upstream public SGLang `main` renamed `sglang.benchmark.serving` to `sglang.benchmark.server_traffic`.
 
 <Note>
@@ -41,50 +44,9 @@ This page focuses on optimal configuration and benchmark results for Qwen3.8-27B
 
 #### Model Deployment
 
-```bash Command
-# ============================================================
-# Before running, update the following variables:
-#   MODEL_PATH: path to the model weights directory
-# ============================================================
 
-# Select idle PPU cards (PPU_VISIBLE_DEVICES is not effective; use CUDA_VISIBLE_DEVICES)
-export CUDA_VISIBLE_DEVICES=0,1
-export TRITON_PRINT_AUTOTUNING=1
-export SGLANG_SET_CPU_AFFINITY=1
-export SGLANG_LOG_FORWARD_ITERS=true
-export HGGC_EMBEDDED_COPY_THRESHOLD=0x10000
-export SGLANG_ALLOW_OVERWRITE_LONGER_CONTEXT_LEN=1
+Use the matching configuration in the [FlyTiger recipe](https://www.flytiger-eco.com/docs_center/doc_detail/index.html?projectId=7&chapterId=239) for the commands for this measurement.
 
-export TORCHINDUCTOR_CACHE_DIR=/workspace/torchinductor_root_cache
-# Replace with an actual deep_gemm cache directory (created automatically on first run)
-CACHE_DIR='/path/to/deep_gemm_cache'
-export SGLANG_JIT_DEEPGEMM_PRECOMPILE=0
-export SGLANG_DG_CACHE_DIR=${CACHE_DIR}
-export DG_JIT_CACHE_DIR=${SGLANG_DG_CACHE_DIR}
-export DG_CACHE_DIR=${SGLANG_DG_CACHE_DIR}
-
-MTP_ARGS="--reasoning-parser qwen3 --speculative-algorithm NEXTN --speculative-num-steps 3 --speculative-eagle-topk 1 --speculative-num-draft-tokens 4 --mamba-radix-cache-strategy extra_buffer"
-MAX_SIZE=32
-
-sglang serve \
-  --model-path /path/to/model-weights \
-  --port 30000 \
-  --host 0.0.0.0 \
-  --tp-size 2 \
-  --mem-fraction-static 0.95 \
-  --max-running-requests ${MAX_SIZE} \
-  --max-mamba-cache-size $((MAX_SIZE+4)) \
-  --page-size 64 \
-  --disable-shared-experts-fusion \
-  --attention-backend fa3 \
-  --disable-radix-cache \
-  --cuda-graph-backend-prefill=disabled \
-  --mm-feature-transport=cpu \
-  --stream-interval 128 \
-  ${MTP_ARGS} \
-  --model-loader-extra-config '{"enable_multithread_load": true, "num_threads": 32}' \
-  2>&1 | tee server.log
-```
 
 <Note>
 On first launch, the server performs DeepGEMM JIT compilation, which takes 8-15 minutes. Subsequent launches reuse the
@@ -96,23 +58,9 @@ With this configuration, `max_total_num_tokens` = 1,632,192 (TP2, 2 cards total)
 
 #### Benchmark
 
-```bash Command
-MAX_CONCURRENCY=32
-INPUT_LEN=4096
-OUTPUT_LEN=1500
-PORT=30000
 
-python3 -m sglang.bench_serving \
-  --backend sglang \
-  --dataset-name random \
-  --random-input ${INPUT_LEN} \
-  --random-output ${OUTPUT_LEN} \
-  --random-range-ratio 1 \
-  --num-prompts $((MAX_CONCURRENCY*4)) \
-  --host 127.0.0.1 \
-  --port ${PORT} \
-  --max-concurrency ${MAX_CONCURRENCY}
-```
+Use the matching configuration in the [FlyTiger recipe](https://www.flytiger-eco.com/docs_center/doc_detail/index.html?projectId=7&chapterId=239) for the commands for this measurement.
+
 
 Platform-measured results (SGLang 0.5.23, BF16, TP2 single node 2 cards, measured 2026-11-23; throughput is per-card):
 
@@ -161,48 +109,9 @@ Decode (input=1024, output=2048, speculative decoding enabled, TP2):
 
 #### Model Deployment
 
-```bash Command
-# ============================================================
-# Before running, update the following variables:
-#   MODEL_PATH: path to the model weights directory
-# ============================================================
 
-export CUDA_VISIBLE_DEVICES=0
-export TRITON_PRINT_AUTOTUNING=1
-export SGLANG_SET_CPU_AFFINITY=1
-export SGLANG_LOG_FORWARD_ITERS=true
-export HGGC_EMBEDDED_COPY_THRESHOLD=0x10000
-export SGLANG_ALLOW_OVERWRITE_LONGER_CONTEXT_LEN=1
+Use the matching configuration in the [FlyTiger recipe](https://www.flytiger-eco.com/docs_center/doc_detail/index.html?projectId=7&chapterId=239) for the commands for this measurement.
 
-export TORCHINDUCTOR_CACHE_DIR=/workspace/torchinductor_root_cache
-CACHE_DIR='/path/to/deep_gemm_cache'
-export SGLANG_JIT_DEEPGEMM_PRECOMPILE=0
-export SGLANG_DG_CACHE_DIR=${CACHE_DIR}
-export DG_JIT_CACHE_DIR=${SGLANG_DG_CACHE_DIR}
-export DG_CACHE_DIR=${SGLANG_DG_CACHE_DIR}
-
-MTP_ARGS="--reasoning-parser qwen3 --speculative-algorithm NEXTN --speculative-num-steps 3 --speculative-eagle-topk 1 --speculative-num-draft-tokens 4 --mamba-radix-cache-strategy extra_buffer"
-MAX_SIZE=64
-
-sglang serve \
-  --model-path /path/to/model-weights \
-  --port 30000 \
-  --host 0.0.0.0 \
-  --tp-size 1 \
-  --mem-fraction-static 0.95 \
-  --max-running-requests ${MAX_SIZE} \
-  --max-mamba-cache-size $((MAX_SIZE+4)) \
-  --page-size 64 \
-  --disable-shared-experts-fusion \
-  --attention-backend fa3 \
-  --disable-radix-cache \
-  --cuda-graph-backend-prefill=disabled \
-  --mm-feature-transport=cpu \
-  --stream-interval 128 \
-  ${MTP_ARGS} \
-  --model-loader-extra-config '{"enable_multithread_load": true, "num_threads": 32}' \
-  2>&1 | tee server.log
-```
 
 With this configuration, `max_total_num_tokens` = 909,696.
 
@@ -237,17 +146,102 @@ your specific environment, model version, and workload. Always run benchmarks on
 
 ## Functional verification
 
-```bash Command
-unset http_proxy https_proxy HTTP_PROXY HTTPS_PROXY
 
-PORT=30000
-curl -X POST http://localhost:${PORT}/v1/chat/completions \
-  -H "Content-Type: application/json" \
-  -d '{
-    "messages": [
-      {"role": "user", "content": "Introduce yourself in a few sentences."}
-    ],
-    "max_completion_tokens": 1500,
-    "top_k": 1
-  }'
+Use the matching configuration in the [FlyTiger recipe](https://www.flytiger-eco.com/docs_center/doc_detail/index.html?projectId=7&chapterId=239) for the commands for this measurement.
+
+## Additional ZhenWu M890 commands from FlyTiger
+
+Source: [FlyTiger PPU best practice](https://www.flytiger-eco.com/docs_center/doc_detail/index.html?projectId=7&chapterId=239). Follow the hardware, software, and topology listed for the matching source section.
+Replace any angle-bracket placeholders in your local copy before running these source examples.
+
+### Server (3.1.2)
+
+```bash
+#!/bin/bash
+# 选择空闲 PPU 卡（PPU_VISIBLE_DEVICES 无效，须使用 CUDA_VISIBLE_DEVICES）
+export CUDA_VISIBLE_DEVICES=0
+model_path=Qwen3.8-27B-FP8
+export TRITON_PRINT_AUTOTUNING=1
+export SGLANG_SET_CPU_AFFINITY=1
+export SGLANG_LOG_FORWARD_ITERS=true
+export HGGC_EMBEDDED_COPY_THRESHOLD=0x10000
+export SGLANG_ALLOW_OVERWRITE_LONGER_CONTEXT_LEN=1
+
+export TORCHINDUCTOR_CACHE_DIR=/workspace/torchinductor_root_cache
+# 请替换为实际的 deep_gemm 缓存目录（首次运行会自动创建）
+CACHE_DIR='/path/to/deep_gemm_cache'
+export SGLANG_JIT_DEEPGEMM_PRECOMPILE=0
+export SGLANG_DG_CACHE_DIR=${CACHE_DIR}
+export DG_JIT_CACHE_DIR=${SGLANG_DG_CACHE_DIR}
+export DG_CACHE_DIR=${SGLANG_DG_CACHE_DIR}
+
+MTP_ARGS="--reasoning-parser qwen3 --speculative-algorithm NEXTN --speculative-num-steps 3 --speculative-eagle-topk 1 --speculative-num-draft-tokens 4 --mamba-radix-cache-strategy extra_buffer"
+MAX_SIZE=64
+sglang serve \
+  --model-path ${model_path} \
+  --port 30000 \
+  --host 0.0.0.0 \
+  --tp-size 1 \
+  --mem-fraction-static 0.95 \
+  --max-running-requests ${MAX_SIZE} \
+  --max-mamba-cache-size $((MAX_SIZE+4)) \
+  --page-size 64 \
+  --disable-shared-experts-fusion \
+  --attention-backend fa3 \
+  --disable-radix-cache \
+  --cuda-graph-backend-prefill=disabled \
+  --mm-feature-transport=cpu \
+  --stream-interval 128 \
+  ${MTP_ARGS} \
+  --model-loader-extra-config '{"enable_multithread_load": true, "num_threads": 32}' \
+   2>&1 | tee server.log
+```
+
+
+## Additional ZhenWu 810E commands from FlyTiger
+
+Source: [FlyTiger PPU best practice](https://www.flytiger-eco.com/docs_center/doc_detail/index.html?projectId=7&chapterId=239). Follow the hardware, software, and topology listed for the matching source section.
+Replace any angle-bracket placeholders in your local copy before running these source examples.
+
+### Server (4.1.2)
+
+```bash
+#!/bin/bash
+# 选择空闲 PPU 卡（PPU_VISIBLE_DEVICES 无效，须使用 CUDA_VISIBLE_DEVICES）
+export CUDA_VISIBLE_DEVICES=0,1
+model_path=Qwen3.8-27B
+export TRITON_PRINT_AUTOTUNING=1
+export SGLANG_SET_CPU_AFFINITY=1
+export SGLANG_LOG_FORWARD_ITERS=true
+export HGGC_EMBEDDED_COPY_THRESHOLD=0x10000
+export SGLANG_ALLOW_OVERWRITE_LONGER_CONTEXT_LEN=1
+
+export TORCHINDUCTOR_CACHE_DIR=/workspace/torchinductor_root_cache
+# 请替换为实际的 deep_gemm 缓存目录（首次运行会自动创建）
+CACHE_DIR='/path/to/deep_gemm_cache'
+export SGLANG_JIT_DEEPGEMM_PRECOMPILE=0
+export SGLANG_DG_CACHE_DIR=${CACHE_DIR}
+export DG_JIT_CACHE_DIR=${SGLANG_DG_CACHE_DIR}
+export DG_CACHE_DIR=${SGLANG_DG_CACHE_DIR}
+
+MTP_ARGS="--reasoning-parser qwen3 --speculative-algorithm NEXTN --speculative-num-steps 3 --speculative-eagle-topk 1 --speculative-num-draft-tokens 4 --mamba-radix-cache-strategy extra_buffer"
+MAX_SIZE=32
+sglang serve \
+  --model-path ${model_path} \
+  --port 30000 \
+  --host 0.0.0.0 \
+  --tp-size 2 \
+  --mem-fraction-static 0.95 \
+  --max-running-requests ${MAX_SIZE} \
+  --max-mamba-cache-size $((MAX_SIZE+4)) \
+  --page-size 64 \
+  --disable-shared-experts-fusion \
+  --attention-backend fa3 \
+  --disable-radix-cache \
+  --cuda-graph-backend-prefill=disabled \
+  --mm-feature-transport=cpu \
+  --stream-interval 128 \
+  ${MTP_ARGS} \
+  --model-loader-extra-config '{"enable_multithread_load": true, "num_threads": 32}' \
+  2>&1 | tee server.log
 ```

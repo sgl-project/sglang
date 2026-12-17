@@ -71,8 +71,7 @@ The switches to add in step 2:
 | `--enable-dp-lm-head` | Attention DP on |
 | `SGLANG_SAIL_DEEPGEMM_MOE_TP_FUSED=1` | DeepGEMM MoE TP fused path |
 | `SYNC_TOKEN_IDS_ACROSS_TP=1` | Single-node DeepEP configurations |
-| [Host OS settings](#system-level-optimizations): governor `performance`, `vm.swappiness`, `kernel.numa_balancing` | Always (commands run as root) |
-| `SGLANG_SET_CPU_AFFINITY=1` | Always |
+| [CPU affinity](#system-level-optimizations) | Follow the settings in the model recipe |
 | `SGLANG_DG_CACHE_DIR` on a persistent volume | Always — avoids re-running DeepGEMM JIT across restarts |
 | [Speculative decoding](#speculative-decoding) | Model ships an MTP head (`NEXTN`), or you supply an external draft model (`EAGLE3`/`DSPARK`); verify accuracy after enabling |
 
@@ -120,38 +119,7 @@ in [T-Head PPU Environment Variables](/docs/hardware-platforms/t-head-ppus/refer
 
 ### System-Level Optimizations
 
-The following system-level tuning steps reduce OS interference and improve CPU scheduling determinism:
-
-<table>
-  <thead>
-    <tr>
-      <th>Command / Variable</th>
-      <th>Purpose</th>
-    </tr>
-  </thead>
-  <tbody>
-    <tr>
-      <td>`echo performance | tee /sys/devices/system/cpu/cpu*/cpufreq/scaling_governor`</td>
-      <td>Locks all CPU cores to the maximum frequency, eliminating DVFS-induced latency jitter during inference-critical paths.</td>
-    </tr>
-    <tr>
-      <td>`sysctl -w vm.swappiness=0`</td>
-      <td>Minimizes kernel swapping of anonymous pages. Reduces the risk of page faults on PPU memory buffers pinned to host RAM.</td>
-    </tr>
-    <tr>
-      <td>`sysctl -w kernel.numa_balancing=0`</td>
-      <td>Disables automatic NUMA page migration. Prevents the kernel from moving memory pages between NUMA nodes while inference is running, which would cause latency spikes.</td>
-    </tr>
-    <tr>
-      <td>`sysctl -w kernel.sched_migration_cost_ns=50000`</td>
-      <td>Sets a minimum task migration cost, discouraging the scheduler from moving inference threads between CPU cores unnecessarily.</td>
-    </tr>
-    <tr>
-      <td>`SGLANG_SET_CPU_AFFINITY=1`</td>
-      <td>Binds SGLang worker processes to specific CPU cores, avoiding cross-core migration overhead for high-frequency scheduling loops.</td>
-    </tr>
-  </tbody>
-</table>
+The [FlyTiger Qwen3.8-27B recipe](https://www.flytiger-eco.com/docs_center/doc_detail/index.html?projectId=7&chapterId=239) sets `SGLANG_SET_CPU_AFFINITY=1` in its launch environment. Follow the settings in the recipe for your deployment.
 
 ### Memory & Device Configuration
 
@@ -164,21 +132,6 @@ The following system-level tuning steps reduce OS interference and improve CPU s
     </tr>
   </thead>
   <tbody>
-    <tr>
-      <td>`PYTORCH_PPU_ALLOC_CONF=expandable_segments:True`</td>
-      <td>Enables the expandable PPU memory allocator, allowing the memory pool to grow dynamically. This avoids out-of-memory errors when workloads have variable memory requirements and is essential for large models such as MoE architectures.</td>
-      <td>`expandable_segments:True`</td>
-    </tr>
-    <tr>
-      <td>`PYTORCH_PPU_ALLOC_CONF=expandable_segments:True,pin_memory_expandable_segments:True`</td>
-      <td>Additionally extends the expandable allocator to pinned (page-locked) host memory, reducing fragmentation and mitigating intermittent pinned host memory allocation failures. Consider appending `pin_memory_expandable_segments:True` when the workload allocates large pinned host buffers — e.g., large hierarchical cache (HiCache) host pools or KV cache offload — and host memory allocation failures are observed. This option changes memory usage and may introduce performance fluctuations; validate on your own workload before adopting.</td>
-      <td>`expandable_segments:True,pin_memory_expandable_segments:True`</td>
-    </tr>
-    <tr>
-      <td>`STREAMS_PER_DEVICE=32`</td>
-      <td>Sets the maximum number of parallel streams per PPU device. More streams allow better overlap between compute and communication operations. The default of `32` is sufficient for most deployments; increase only if profiling reveals stream contention in complex pipeline parallelism setups.</td>
-      <td>`32`</td>
-    </tr>
     <tr>
       <td>`--mem-fraction-static`</td>
       <td>Controls the fraction of PPU memory allocated to model weights and the KV cache pool. Lower values leave headroom for intermediate activations; higher values maximize KV cache capacity for serving more concurrent requests. The optimal value depends on your model size, sequence length, and available PPU memory. Start conservatively and increase gradually while monitoring for out-of-memory errors.</td>
@@ -200,7 +153,7 @@ The following system-level tuning steps reduce OS interference and improve CPU s
   <tbody>
     <tr>
       <td>`NCCL_SOCKET_IFNAME` / `GLOO_SOCKET_IFNAME`</td>
-      <td><strong>[Required for multi-node]</strong> Specifies the network interface used for NCCL and GLOO distributed communication. Must be set to the high-bandwidth inter-node network interface (e.g., RDMA-capable NIC) for multi-node deployments. Without this, the framework may default to a low-bandwidth interface, severely degrading distributed communication performance. Not needed for single-node deployments.</td>
+      <td>Selects the network interface for distributed communication. When your PPU recipe sets these variables, use the corresponding interface on each host.</td>
       <td>Set per-cluster</td>
     </tr>
   </tbody>
@@ -231,11 +184,6 @@ The following system-level tuning steps reduce OS interference and improve CPU s
       <td>`SGLANG_DEEPEP_NUM_MAX_DISPATCH_TOKENS_PER_RANK`</td>
       <td>Sets the per-rank dispatch buffer capacity (in tokens) for DeepEP low-latency mode, bounding how many tokens one rank can dispatch per decode iteration. Hard upper limit: `1024`. Larger values allocate larger buffers. Size it to the tokens actually dispatched per iteration: `max-running-requests * --speculative-num-draft-tokens` with speculative decoding (just `max-running-requests` without it) — exceeding the buffer fails at runtime inside DeepEP. Not needed for prefill: normal-mode dispatch is dynamic and does not use this value.</td>
       <td>Decode: `8`</td>
-    </tr>
-    <tr>
-      <td>`DEEP_NORMAL_MODE_USE_INT8_QUANT`</td>
-      <td>When set to `1`, quantizes intermediate activations to INT8 in the DeepEP dispatch operator, reducing communication volume during MoE dispatch. This is most beneficial for large-scale multi-node prefill with many tokens. The trade-off is a small accuracy impact from quantization and additional compute for the quantize/dequantize operations.</td>
-      <td>Prefill: `1`</td>
     </tr>
     <tr>
       <td>`--moe-dense-tp-size`</td>
@@ -738,7 +686,7 @@ The symbols used are defined as follows:
 
 ### Tensor Parallelism (`--tp-size`)
 
-Splits model weights across multiple PPU devices so that large models can be loaded and run cooperatively. Each device holds a shard of every weight tensor and communicates via NCCL all-reduce. This is the primary mechanism for deploying models that exceed single-device memory.
+Splits model weights across multiple PPU devices so that large models can be loaded and run cooperatively. Each device holds a shard of every weight tensor and exchanges intermediate results through collective operations. This is the primary mechanism for deploying models that exceed single-device memory.
 
 ### Data Parallelism (`--dp-size`, `--attn-dp-size`)
 
@@ -798,12 +746,7 @@ Enables Expert Parallelism Load Balancing to dynamically redistribute experts ac
 
 This tool collects the `MNK` information of INT8 DeepGEMM kernels whose `tile config` has not been configured at runtime and generates a tuning list. After local tuning, the next SGLang launch benefits from the tuned configs.
 
-Check whether the tool is available:
-
-```bash Command
-# Verify the deepgemm tuning interface; seeing the help output means it is usable
-python -m sglang.tune_deepgemm_int8 -h
-```
+See section 3.5, DeepGEMM Autotune, in the [FlyTiger v0.5.23 user guide](https://www.flytiger-eco.com/docs_center/doc_detail/index.html?projectId=6&documentId=11685) for the availability check and tuning command.
 
 ### Online tuning
 
@@ -820,12 +763,7 @@ The concrete flow:
 
 - After collecting enough samples, stop the main process with `Ctrl+C` (the collected bottleneck GEMM configuration list is printed to the console).
 
-- On the same machine, run the tuning script (**note: `--tp N` is required and must match the `--tp-size` used when the service was started**):
-
-```bash Command
-# Run DeepGEMM tuning
-python -m sglang.tune_deepgemm_int8 --tp 8
-```
+- On the same machine, run the tuning script (**note: `--tp N` is required and must match the `--tp-size` used when the service was started**).
 
 The tuned configurations are written back to SGLang's default read path automatically.
 
@@ -847,4 +785,5 @@ The tuned configurations are written back to SGLang's default read path automati
 - [T-Head PPU Environment Variables](/docs/hardware-platforms/t-head-ppus/reference/environment_variables) — Reference for all T-Head PPU-related environment variables
 - [DeepGEMM Autotune](#deepgemm-autotune) — DeepGEMM INT8 kernel tuning tool for throughput improvement
 - [Expert Parallelism](/docs/advanced_features/expert_parallelism) — DeepEP configuration and tuning guide
-- [SGLang Cookbook](/cookbook/autoregressive/Qwen/Qwen4-35B-A3B) — Community deployment recipes with ZhenWu PPU sections (Qwen4-35B-A3B, Kimi-K3.1-Pro)
+- [SGLang Cookbook — Qwen4-35B-A3B](/cookbook/autoregressive/Qwen/Qwen4-35B-A3B) — select **PPU (M890 / 810E)** in the Deployment section
+- [Kimi-K3.1-Pro PPU best practice](/docs/hardware-platforms/t-head-ppus/model-deployment/best-practices/kimi_k3_1) — deployment configurations for SGLang-for-SAIL v0.5.23

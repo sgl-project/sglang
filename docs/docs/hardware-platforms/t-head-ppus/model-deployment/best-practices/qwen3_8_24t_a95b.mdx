@@ -1,0 +1,262 @@
+---
+title: "Qwen3.8-2.4T-A95B"
+metatags:
+  description: "Deploy Qwen3.8-2.4T-A95B with the FlyTiger SGLang recipe for T-Head PPUs."
+---
+
+<Note>
+**Model support:** SGLang-for-SAIL `release/v0.5.23`, as documented in the [FlyTiger recipe](https://www.flytiger-eco.com/docs_center/doc_detail/index.html?projectId=7&chapterId=238).
+</Note>
+
+## Supported configurations
+
+| Platform | Quantization |
+| --- | --- |
+| ZhenWu M890 | MXFP4-FP8 |
+| ZhenWu 810E | W8A8-INT8 |
+
+For environment and weight preparation, see the [Qwen3.8-2.4T-A95B tutorial](/docs/hardware-platforms/t-head-ppus/model-deployment/tutorials/qwen3_8_24t_a95b).
+
+## ZhenWu M890
+
+Source: [FlyTiger PPU best practice](https://www.flytiger-eco.com/docs_center/doc_detail/index.html?projectId=7&chapterId=238). Follow the hardware, software, and topology listed for the matching source section.
+Replace any angle-bracket placeholders in your local copy before running these source examples.
+
+### Server (3.1.2.1.1)
+
+```bash
+: ${RANK_ID:=0}
+MASTER=${MASTER:-"<master_ip>"}
+
+model_path=${model_path:-"Qwen3.8-2.4T-A95B-FP8-MoE-Quant-W-MXFP4-A-MXFP4-Dense-Quant-W-FP8-PerChannel-A-FP8-PerToken"}
+export HGGC_EMBEDDED_COPY_THRESHOLD=0x10000
+export SGLANG_ALLOW_OVERWRITE_LONGER_CONTEXT_LEN=1
+export SGLANG_LOG_FORWARD_ITERS=1
+python3 -m sglang.launch_server --host 0.0.0.0 --port 30000 --dist-init-addr ${MASTER}:29500 \
+  --nnodes 2 --node-rank ${RANK_ID} --disable-radix-cache --trust-remote-code --model-path ${model_path} \
+  --tp-size 16 --mem-fraction-static 0.9 --page-size 64 --attention-backend fa3 \
+  --disable-shared-experts-fusion --disable-custom-all-reduce --cuda-graph-backend-prefill disabled \
+  --moe-dense-tp-size 1 --stream-interval 128 --max-running-requests 64 --max-mamba-cache-size 68 \
+  --reasoning-parser qwen3 --weight-loader-prefetch-checkpoints \
+  --weight-loader-prefetch-num-threads 16 \
+  --model-loader-extra-config '{"enable_multithread_load": true, "num_threads": 32}' \
+  --speculative-algorithm NEXTN --speculative-num-steps 3 --speculative-eagle-topk 1 \
+  --speculative-num-draft-tokens 4 --mamba-radix-cache-strategy extra_buffer
+```
+
+### Benchmark (3.1.2.1.2)
+
+```bash
+# client (in4k out1)
+python3 -m sglang.bench_serving --backend sglang \
+    --max-concurrency 1 --dataset-name random \
+    --dataset-path ShareGPT_V3_unfiltered_cleaned_split.json \
+    --random-input-len 4000 --random-output-len 1 \
+    --random-range-ratio 1 \
+    --num-prompts 10 --host 127.0.0.1 --port 30000
+
+# client (in16k out1)
+python3 -m sglang.bench_serving --backend sglang \
+    --max-concurrency 1 --dataset-name random \
+    --dataset-path ShareGPT_V3_unfiltered_cleaned_split.json \
+    --random-input-len 16000 --random-output-len 1 \
+    --random-range-ratio 1 \
+    --num-prompts 10 --host 127.0.0.1 --port 30000
+
+# client (in64k out1)
+python3 -m sglang.bench_serving --backend sglang \
+    --max-concurrency 1 --dataset-name random \
+    --dataset-path ShareGPT_V3_unfiltered_cleaned_split.json \
+    --random-input-len 64000 --random-output-len 1 \
+    --random-range-ratio 1 \
+    --num-prompts 10 --host 127.0.0.1 --port 30000
+
+# client (in100k out1)
+python3 -m sglang.bench_serving --backend sglang \
+    --max-concurrency 1 --dataset-name random \
+    --dataset-path ShareGPT_V3_unfiltered_cleaned_split.json \
+    --random-input-len 100000 --random-output-len 1 \
+    --random-range-ratio 1 \
+    --num-prompts 10 --host 127.0.0.1 --port 30000
+```
+
+### Server (3.1.2.2.1)
+
+```bash
+#!/bin/bash
+: ${RANK_ID:=0}
+MASTER=${MASTER:-"<master_ip>"}
+
+model_path=${model_path:-"Qwen3.8-2.4T-A95B-FP8-MoE-Quant-W-MXFP4-A-MXFP4-Dense-Quant-W-FP8-PerChannel-A-FP8-PerToken"}
+export HGGC_EMBEDDED_COPY_THRESHOLD=0x10000
+export SGLANG_ALLOW_OVERWRITE_LONGER_CONTEXT_LEN=1
+export SGLANG_LOG_FORWARD_ITERS=1
+python3 -m sglang.launch_server --host 0.0.0.0 --port 30000 --dist-init-addr ${MASTER}:29500 \
+  --nnodes 4 --node-rank ${RANK_ID} --disable-radix-cache --trust-remote-code --model-path ${model_path} \
+  --load-balance-method total_requests --tp-size 32 --dp-size 16 --enable-dp-attention --ep-size 32 \
+  --moe-a2a-backend deepep --deepep-mode auto --moe-runner-backend deep_gemm \
+  --mem-fraction-static 0.8 --page-size 64 --attention-backend fa3 --speculative-algorithm NEXTN \
+  --speculative-num-steps 2 --speculative-eagle-topk 1 --speculative-num-draft-tokens 3 \
+  --mamba-radix-cache-strategy extra_buffer --enable-linear-replayssm-spec \
+  --disable-shared-experts-fusion --disable-custom-all-reduce --cuda-graph-backend-prefill disabled \
+  --moe-dense-tp-size 1 --chunked-prefill-size 8192 --max-running-requests 320 \
+  --max-mamba-cache-size 324 --cuda-graph-max-bs-decode 20 --stream-interval 128 --dist-timeout 3600 --watchdog-timeout 3600 \
+  --reasoning-parser qwen3 --weight-loader-prefetch-checkpoints \
+  --weight-loader-prefetch-num-threads 16 \
+  --model-loader-extra-config '{"enable_multithread_load": true, "num_threads": 32}'
+```
+
+### Benchmark (3.1.2.2.2)
+
+```bash
+# client (in16 out1000)
+python3 -m sglang.bench_serving --backend sglang \
+    --max-concurrency 6 --dataset-name random \
+    --dataset-path ShareGPT_V3_unfiltered_cleaned_split.json \
+    --random-input-len 16 --random-output-len 1000 \
+    --random-range-ratio 1 \
+    --num-prompts 60 --host 127.0.0.1 --port 30000
+
+# client (in4096 out1500)
+python3 -m sglang.bench_serving --backend sglang \
+    --max-concurrency 9 --dataset-name random \
+    --dataset-path ShareGPT_V3_unfiltered_cleaned_split.json \
+    --random-input-len 4096 --random-output-len 1500 \
+    --random-range-ratio 1 \
+    --num-prompts 90 --host 127.0.0.1 --port 30000
+```
+
+### Prefill and decode servers (3.1.2.3.1)
+
+FlyTiger's example uses two prefill nodes and four decode nodes. Replace `node0` and `node2` in `--dist-init-addr` with the actual hostnames of the first prefill node and first decode node, respectively. Use the same address within each group. Start the router with the actual head-node addresses after both groups are ready.
+
+#### Prefill group
+
+Run the command below on the first prefill node with `--node-rank 0`. Run it on the second node with `--node-rank 1` and keep the other arguments the same.
+
+```bash
+#!/bin/bash
+model_path=${model_path:-"Qwen3.8-2.4T-A95B-FP8-MoE-Quant-W-MXFP4-A-MXFP4-Dense-Quant-W-FP8-PerChannel-A-FP8-PerToken"}
+export CUDA_VISIBLE_DEVICES=0,1,2,3,4,5,6,7
+export MC_TE_METRIC=1
+export MC_LOG_LEVEL=TRACE
+export HGGC_EMBEDDED_COPY_THRESHOLD=0x10000
+export SGLANG_ALLOW_OVERWRITE_LONGER_CONTEXT_LEN=1
+export SGLANG_LOG_FORWARD_ITERS=1
+python3 -m sglang.launch_server --host 0.0.0.0 --port 30001 --dist-init-addr node0:29500 --nnodes 2 \
+  --node-rank 0 --disable-radix-cache --trust-remote-code --model-path ${model_path} \
+  --log-level info --enable-cache-report --enable-metrics --dist-timeout 60000 \
+  --watchdog-timeout 60000 \
+  --disaggregation-ib-device mlx5_bond_0,mlx5_bond_1,mlx5_bond_2,mlx5_bond_3 \
+  --page-size 64 --attention-backend fa3 --disable-shared-experts-fusion --disable-custom-all-reduce \
+  --cuda-graph-backend-prefill disabled --moe-dense-tp-size 1 --stream-interval 128 \
+  --reasoning-parser qwen3 --speculative-algorithm NEXTN --speculative-eagle-topk 1 \
+  --weight-loader-prefetch-checkpoints --weight-loader-prefetch-num-threads 16 \
+  --model-loader-extra-config '{"enable_multithread_load": true, "num_threads": 32}' \
+  --disaggregation-mode prefill --tp-size 16 --mem-fraction-static 0.9 --max-running-requests 64 \
+  --max-mamba-cache-size 68 --speculative-num-steps 3 --speculative-num-draft-tokens 4 \
+  --mamba-radix-cache-strategy extra_buffer
+```
+
+#### Decode group
+
+Run the command below on all four decode nodes. Set `--node-rank` to `0`, `1`, `2`, or `3` for the corresponding node and keep the other arguments the same.
+
+```bash
+#!/bin/bash
+model_path=${model_path:-"Qwen3.8-2.4T-A95B-FP8-MoE-Quant-W-MXFP4-A-MXFP4-Dense-Quant-W-FP8-PerChannel-A-FP8-PerToken"}
+export CUDA_VISIBLE_DEVICES=0,1,2,3,4,5,6,7
+export MC_TE_METRIC=1
+export MC_LOG_LEVEL=TRACE
+export HGGC_EMBEDDED_COPY_THRESHOLD=0x10000
+export SGLANG_ALLOW_OVERWRITE_LONGER_CONTEXT_LEN=1
+export SGLANG_LOG_FORWARD_ITERS=1
+python3 -m sglang.launch_server --host 0.0.0.0 --port 30002 --dist-init-addr node2:29500 --nnodes 4 \
+  --node-rank 0 --disable-radix-cache --trust-remote-code --model-path ${model_path} \
+  --log-level info --enable-cache-report --enable-metrics --dist-timeout 60000 \
+  --watchdog-timeout 60000 \
+  --disaggregation-ib-device mlx5_bond_0,mlx5_bond_1,mlx5_bond_2,mlx5_bond_3 \
+  --page-size 64 --attention-backend fa3 --disable-shared-experts-fusion --disable-custom-all-reduce \
+  --cuda-graph-backend-prefill disabled --moe-dense-tp-size 1 --stream-interval 128 \
+  --reasoning-parser qwen3 --speculative-algorithm NEXTN --speculative-eagle-topk 1 \
+  --weight-loader-prefetch-checkpoints --weight-loader-prefetch-num-threads 16 \
+  --model-loader-extra-config '{"enable_multithread_load": true, "num_threads": 32}' \
+  --disaggregation-mode decode --tp-size 32 --dp-size 16 --enable-dp-attention --ep-size 32 \
+  --moe-a2a-backend deepep --deepep-mode auto --moe-runner-backend deep_gemm \
+  --mem-fraction-static 0.8 --speculative-num-steps 2 --speculative-num-draft-tokens 3 \
+  --mamba-radix-cache-strategy extra_buffer --enable-linear-replayssm-spec \
+  --chunked-prefill-size 8192 --max-running-requests 320 --max-mamba-cache-size 324 \
+  --cuda-graph-max-bs-decode 20
+```
+
+### Router (3.1.2.3.2)
+
+```bash
+python3 -m sglang_router.launch_router --host 0.0.0.0 --port 30000 \
+  --pd-disaggregation \
+  --prefill http://<prefill_head_ip>:30001 \
+  --decode http://<decode_head_ip>:30002 \
+  --prefill-policy cache_aware \
+  --worker-startup-timeout-secs 3600
+```
+
+### Benchmark (3.1.2.3.3)
+
+```bash
+# PD 分离：--port 指向 router 入口（见上节 router 命令，端口 30000）
+# client (示例 in4096 out1500)
+python3 -m sglang.bench_serving --backend sglang \
+    --max-concurrency 128 --dataset-name random \
+    --dataset-path ShareGPT_V3_unfiltered_cleaned_split.json \
+    --random-input-len 4096 --random-output-len 1500 \
+    --random-range-ratio 1 \
+    --num-prompts 1280 --host 127.0.0.1 --port 30000
+```
+
+
+## ZhenWu 810E
+
+Source: [FlyTiger PPU best practice](https://www.flytiger-eco.com/docs_center/doc_detail/index.html?projectId=7&chapterId=238). Follow the hardware, software, and topology listed for the matching source section.
+Replace any angle-bracket placeholders in your local copy before running these source examples.
+
+### Server (4.1.2.1.1)
+
+```bash
+#!/bin/bash
+model_path=Qwen3.8-2.4T-A95B-FP8-MoE-Quant-W-INT8-PerChannel-A-INT8-PerToken-Dense-Quant-W-INT8-PerChannel-A-INT8-PerToken
+
+export HGGC_EMBEDDED_COPY_THRESHOLD=0x10000
+export SGLANG_ALLOW_OVERWRITE_LONGER_CONTEXT_LEN=1
+export SGLANG_LOG_FORWARD_ITERS=True
+export SGLANG_WARMUP_TIMEOUT=3600
+
+# 配置 deep gemm cache
+DG_CACHE="/path/to/qwen38_dg_cache"
+mkdir -p ${DG_CACHE}
+export DG_JIT_CACHE_DIR=${DG_CACHE}
+export DG_CACHE_DIR=${DG_CACHE}
+
+python3 -m sglang.launch_server --host 0.0.0.0 --port 30000 --dist-init-addr <master_ip>:29500 --nnodes 4 \
+  --node-rank 0 --disable-radix-cache --trust-remote-code --model-path ${model_path} \
+  --tp-size 64 --dp-size 32 --enable-dp-attention --ep-size 64 \
+  --moe-a2a-backend none --moe-runner-backend deep_gemm \
+  --page-size 64 --attention-backend fa3 \
+  --disable-custom-all-reduce --cuda-graph-backend-prefill disabled --disable-shared-experts-fusion \
+  --quantization w8a8_int8 --mem-fraction-static 0.85 --stream-interval 128 --max-running-requests 32 \
+  --max-mamba-cache-size 36 --dist-timeout 3600 --watchdog-timeout 3600 \
+  --reasoning-parser qwen3 --speculative-algorithm NEXTN --speculative-num-steps 3 \
+  --speculative-eagle-topk 1 --speculative-num-draft-tokens 4 --mamba-radix-cache-strategy extra_buffer \
+  --model-loader-extra-config '{"enable_multithread_load": true, "num_threads": 32}'
+```
+
+### Benchmark (4.1.2.1.2)
+
+```bash
+# client (示例 in4096 out1500，按实测调整)
+python3 -m sglang.bench_serving --backend sglang \
+    --max-concurrency 32 --dataset-name random \
+    --dataset-path ShareGPT_V3_unfiltered_cleaned_split.json \
+    --random-input-len 4096 --random-output-len 1500 \
+    --random-range-ratio 1 \
+    --num-prompts 320 --host 127.0.0.1 --port 30000
+```

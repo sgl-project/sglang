@@ -8,6 +8,9 @@ metatags:
 **Model support:** This model is supported in the T-Head [SGLang-for-SAIL](https://github.com/t-head/sglang-for-sail) fork (`release/v0.5.23`). The configuration, commands, and measurements on this page are based on `release/v0.5.23`; where upstream public SGLang `main` has newer behavior not yet adapted in `release/v0.5.23`, the `release/v0.5.23` usage is kept and the difference is noted.
 </Note>
 
+
+Source: [FlyTiger PPU best practice](https://www.flytiger-eco.com/docs_center/doc_detail/index.html?projectId=7&chapterId=242). Follow the hardware, software, and topology listed for the matching source section.
+
 Benchmark commands on this page use the `release/v0.5.23` entry points (`sglang.benchmark.serving` / `sglang.bench_serving`); upstream public SGLang `main` renamed `sglang.benchmark.serving` to `sglang.benchmark.server_traffic`.
 
 <Note>
@@ -45,21 +48,9 @@ See the hardware and parallelism combinations in each section below — they dif
 | --- | --- |
 | Image | pkg.flytiger-eco.com/docker_release/sglang:release-v0.5.23-20261123-cuda13.0.0-sdk2.2.1-ba98b34 |
 
-```shell
-# Start a container (example)
-sudo docker run --privileged -it -e HOST_HOSTNAME=$(hostname) \
-    --network=host --device=/dev/infiniband --ipc=host --device=/dev/alixpu_ctl --device=/dev/alixpu \
-    --shm-size=8g --ulimit memlock=-1 --ulimit stack=67108864 \
-    --init --pid=host \
-    -v <path to your workspace> \
-    -w <path to your workspace> \
-    --name <your docker_name> \
-    <PPU DOCKER NAME>
 
-pip install '<path to the updated whl package>' --force --no-deps
+Use the matching configuration in the [FlyTiger recipe](https://www.flytiger-eco.com/docs_center/doc_detail/index.html?projectId=7&chapterId=242) for the commands for this measurement.
 
-pip install z3-solver==4.13.0
-```
 
 ### Deployment steps
 
@@ -67,37 +58,9 @@ pip install z3-solver==4.13.0
 
 ###### 2.1.1.1.1 Server Command
 
-```shell
-# Prefill (2 nodes, PP2 × CP8 × EP8)
 
-export SGLANG_DG_CACHE_DIR="/path/to/dg_cache/"
-export DG_JIT_CACHE_DIR=${SGLANG_DG_CACHE_DIR}
-export DG_CACHE_DIR=${SGLANG_DG_CACHE_DIR}
+Use the matching configuration in the [FlyTiger recipe](https://www.flytiger-eco.com/docs_center/doc_detail/index.html?projectId=7&chapterId=242) for the commands for this measurement.
 
-MODEL=/path/to/dpsk-v4-pro-mxfp4-fp8
-
-export DG_USE_MOE_DYNAMIC_TILE=1
-export HGGC_EMBEDDED_COPY_THRESHOLD=0x10000
-export NCCL_CUMEM_ENABLE=1
-export SGLANG_DEEPEP_NUM_MAX_DISPATCH_TOKENS_PER_RANK=512
-export SGLANG_OPT_FLASHMLA_SPARSE_PREFILL=1
-export SGLANG_SAIL_DEEPEP_RECV_HOOK=0
-export SGLANG_WARMUP_TIMEOUT=3600
-# Prefill, 2 nodes, PP2 × CP8 × EP8 - Node0
-python3 -m sglang.launch_server --host 0.0.0.0 --port 12345 --dist-init-addr node0:29500 --nnodes 2 \
-    --node-rank 0 --disable-radix-cache --trust-remote-code --model-path ${MODEL} --log-level info \
-    --enable-cache-report --enable-metrics --dist-timeout 3600 --watchdog-timeout 3600 \
-    --enable-deepseek-v4-fp4-indexer --disable-custom-all-reduce --page-size 64 \
-    --disable-shared-experts-fusion --max-running-requests 64 \
-    --disable-overlap-schedule \
-    --tp-size 8 --pp-size 2 --ep-size 8 --mem-fraction-static 0.9 \
-    --enable-prefill-cp --cp-strategy interleave --attn-cp-size 8 \
-    --kv-cache-dtype fp8_e4m3 --chunked-prefill-size 9984
-
-# Prefill, 2 nodes, PP2 × CP8 × EP8 - Node1
---node-rank 1 (all other arguments are the same as Node0)
-
-```
 
 ###### 2.1.1.1.2 Client Command
 
@@ -130,66 +93,9 @@ Measured on the platform (SGLang 0.5.23, MXFP4-FP8, 2 nodes × 16 cards, through
 
 ###### 2.1.1.2.1 Server Command
 
-```shell
 
-export SGLANG_DG_CACHE_DIR="/path/to/dg_cache/"
-export DG_JIT_CACHE_DIR=${SGLANG_DG_CACHE_DIR}
-export DG_CACHE_DIR=${SGLANG_DG_CACHE_DIR}
+Use the matching configuration in the [FlyTiger recipe](https://www.flytiger-eco.com/docs_center/doc_detail/index.html?projectId=7&chapterId=242) for the commands for this measurement.
 
-# EP test configuration
-
-MODEL=/path/to/dpsk-v4-pro-mxfp4-fp8
-
-export DG_USE_MOE_DYNAMIC_TILE=1
-export HGGC_EMBEDDED_COPY_THRESHOLD=0x10000
-export NCCL_CUMEM_ENABLE=1
-export SGLANG_DEEPEP_NUM_MAX_DISPATCH_TOKENS_PER_RANK=512
-export SGLANG_OPT_FLASHMLA_SPARSE_PREFILL=1
-export SGLANG_SAIL_DEEPEP_RECV_HOOK=0
-export SGLANG_WARMUP_TIMEOUT=3600
-python3 -m sglang.launch_server --host 0.0.0.0 --port 12345 --dist-init-addr node0:29500 --nnodes 4 \
-    --node-rank 0 --disable-radix-cache --trust-remote-code --model-path ${MODEL} --tp-size 32 \
-    --mem-fraction-static 0.7 --dist-timeout 3600 --watchdog-timeout 3600 \
-    --enable-deepseek-v4-fp4-indexer --page-size 64 --speculative-algorithm DSPARK \
-    --speculative-attention-mode decode --speculative-dspark-block-size 5 \
-    --disable-custom-all-reduce --disable-shared-experts-fusion --log-level info --enable-metrics \
-    --stream-interval 128 --cuda-graph-max-bs-decode 64 --chunked-prefill-size 8192 \
-    --max-running-requests 1280 --mamba-radix-cache-strategy no_buffer --reasoning-parser deepseek-v4 \
-    --tool-call-parser deepseekv4 --moe-a2a-backend deepep --deepep-mode low_latency \
-    --moe-dense-tp-size 1 --enable-dp-lm-head --attn-dp-size 32 \
-    --decode-log-interval 1
-
-# Decode, 4 nodes, EP32 - Node1
---node-rank 1 (all other arguments are the same as Node0)
-
-# Decode, 4 nodes, EP32 - Node2
---node-rank 2 (all other arguments are the same as Node0)
-
-# Decode, 4 nodes, EP32 - Node3
---node-rank 3 (all other arguments are the same as Node0)
-
-# TP test configuration
-# TP16, 2 nodes - Node0
-export DG_USE_MOE_DYNAMIC_TILE=1
-export HGGC_EMBEDDED_COPY_THRESHOLD=0x10000
-export NCCL_CUMEM_ENABLE=1
-export SGLANG_DEEPEP_NUM_MAX_DISPATCH_TOKENS_PER_RANK=256
-export SGLANG_OPT_FLASHMLA_SPARSE_PREFILL=1
-export SGLANG_SAIL_DEEPEP_RECV_HOOK=0
-export SGLANG_WARMUP_TIMEOUT=3600
-python3 -m sglang.launch_server --host 0.0.0.0 --port 12345 --dist-init-addr node0:29500 --nnodes 2 \
-    --node-rank 0 --disable-radix-cache --trust-remote-code --model-path ${MODEL} --tp-size 16 \
-    --mem-fraction-static 0.8 --dist-timeout 3600 --watchdog-timeout 3600 \
-    --enable-deepseek-v4-fp4-indexer --page-size 64 --speculative-algorithm DSPARK \
-    --speculative-attention-mode decode --speculative-dspark-block-size 5 \
-    --disable-custom-all-reduce --disable-shared-experts-fusion --log-level info --enable-metrics \
-    --stream-interval 128 --cuda-graph-max-bs-decode 512 --chunked-prefill-size 8192 \
-    --max-running-requests 1280 --mamba-radix-cache-strategy no_buffer --reasoning-parser deepseek-v4 \
-    --tool-call-parser deepseekv4 --decode-log-interval 1
-
-# TP16, 2 nodes - Node1
---node-rank 1 (all other arguments are the same as Node0)
-```
 ###### 2.1.1.2.2 Client Command
 
 ```shell
@@ -225,73 +131,9 @@ Prefill uses node0 and node1, and Decode uses node2 and node3; both sides use th
 
 ###### 2.1.1.3.1 Server Command
 
-```shell
-# Prefill Node (2 nodes, PP2 × CP8 × EP8 + DSpark)
 
-export SGLANG_DG_CACHE_DIR="/path/to/dg_cache/"
-export DG_JIT_CACHE_DIR=${SGLANG_DG_CACHE_DIR}
-export DG_CACHE_DIR=${SGLANG_DG_CACHE_DIR}
+Use the matching configuration in the [FlyTiger recipe](https://www.flytiger-eco.com/docs_center/doc_detail/index.html?projectId=7&chapterId=242) for the commands for this measurement.
 
-MODEL=/path/to/dpsk-v4-pro-mxfp4-fp8
-
-# Add or remove mlx5_bond entries according to the actual number of RDMA NICs on your machine
-export DG_USE_MOE_DYNAMIC_TILE=1
-export HGGC_EMBEDDED_COPY_THRESHOLD=0x10000
-export NCCL_CUMEM_ENABLE=1
-export SGLANG_DEEPEP_NUM_MAX_DISPATCH_TOKENS_PER_RANK=512
-export SGLANG_OPT_FLASHMLA_SPARSE_PREFILL=1
-export SGLANG_SAIL_DEEPEP_RECV_HOOK=0
-export SGLANG_WARMUP_TIMEOUT=3600
-# Prefill, 2 nodes, PP2 × CP8 × EP8 - Node0
-python3 -m sglang.launch_server --host 0.0.0.0 --port 30000 --dist-init-addr node0:29500 --nnodes 2 \
-    --node-rank 0 --disable-radix-cache --trust-remote-code --model-path ${MODEL} --log-level info \
-    --enable-cache-report --enable-metrics --dist-timeout 3600 --watchdog-timeout 3600 \
-    --disaggregation-ib-device mlx5_bond_0,mlx5_bond_1,mlx5_bond_2,mlx5_bond_3 \
-    --enable-deepseek-v4-fp4-indexer --disable-custom-all-reduce --page-size 64 \
-    --speculative-algorithm DSPARK --disable-shared-experts-fusion \
-    --speculative-attention-mode decode --speculative-dspark-block-size 5 --max-running-requests 64 \
-    --disable-overlap-schedule --disaggregation-mode prefill \
-    --tp-size 8 --pp-size 2 --ep-size 8 --mem-fraction-static 0.9 \
-    --enable-prefill-cp --cp-strategy interleave --attn-cp-size 8 \
-    --kv-cache-dtype fp8_e4m3 --chunked-prefill-size 9984
-
-# Prefill, 2 nodes, PP2 × CP8 × EP8 - Node1
---node-rank 1 (all other arguments are the same as Node0)
-
-# Decode, 2 nodes, TP16 - Node0
-export SGLANG_DG_CACHE_DIR="/path/to/dg_cache/"
-export DG_JIT_CACHE_DIR=${SGLANG_DG_CACHE_DIR}
-export DG_CACHE_DIR=${SGLANG_DG_CACHE_DIR}
-
-MODEL=/path/to/dpsk-v4-pro-mxfp4-fp8
-
-# Add or remove mlx5_bond entries according to the actual number of RDMA NICs on your machine
-export DG_USE_MOE_DYNAMIC_TILE=1
-export HGGC_EMBEDDED_COPY_THRESHOLD=0x10000
-export NCCL_CUMEM_ENABLE=1
-export SGLANG_DEEPEP_NUM_MAX_DISPATCH_TOKENS_PER_RANK=512
-export SGLANG_OPT_FLASHMLA_SPARSE_PREFILL=1
-export SGLANG_SAIL_DEEPEP_RECV_HOOK=0
-export SGLANG_WARMUP_TIMEOUT=3600
-python3 -m sglang.launch_server --host 0.0.0.0 --port 40000 --dist-init-addr node2:29500 --nnodes 2 \
-    --node-rank 0 --disable-radix-cache --trust-remote-code --model-path ${MODEL} --log-level info \
-    --enable-cache-report --enable-metrics --dist-timeout 3600 --watchdog-timeout 3600 \
-    --disaggregation-ib-device mlx5_bond_0,mlx5_bond_1,mlx5_bond_2,mlx5_bond_3 \
-    --enable-deepseek-v4-fp4-indexer --disable-custom-all-reduce --page-size 64 \
-    --speculative-algorithm DSPARK --speculative-attention-mode decode \
-    --speculative-dspark-block-size 5 --disable-shared-experts-fusion --disaggregation-mode decode \
-    --tp-size 16 --mem-fraction-static 0.7 --stream-interval 128 --cuda-graph-max-bs-decode 64 \
-    --chunked-prefill-size 8192 --max-running-requests 1280 --mamba-radix-cache-strategy no_buffer \
-    --reasoning-parser deepseek-v4 --tool-call-parser deepseekv4 --moe-a2a-backend deepep \
-    --deepep-mode low_latency --moe-dense-tp-size 1 --enable-dp-lm-head --attn-dp-size 16 --decode-log-interval 1
-
-# Decode, 2 nodes, TP16 - Node1
---node-rank 1 (all other arguments are the same as Node0)
-
- #router
-python -m sglang_router.launch_router --pd-disaggregation --host 0.0.0.0 \
---mini-lb --port 12345 --prefill http://node0:30000 --decode http://node2:40000
-```
 
 ###### 2.1.1.3.2 Client Command
 
@@ -423,3 +265,185 @@ The tables below list, item by item, the arguments used in the sections above an
 
 For PP constraints, see `_pipeline_parallel_overlap_disable` in `python/sglang/srt/arg_groups/overrides.py` and `check_pipeline_parallel_compat` in `validation_hook.py`; for the legacy DP argument conversion, see `handle_deprecated_dp_attention` in `parallel_hook.py`; for DSpark's PP restrictions, draft auto-discovery, and block size conversion, see `_handle_dspark` in `speculative_hook.py`.
 
+## Additional ZhenWu M890 commands from FlyTiger
+
+Source: [FlyTiger PPU best practice](https://www.flytiger-eco.com/docs_center/doc_detail/index.html?projectId=7&chapterId=242). Follow the hardware, software, and topology listed for the matching source section.
+Replace any angle-bracket placeholders in your local copy before running these source examples.
+
+### Server (2.1.1.1.1)
+
+Run the prefill command on both nodes. Keep `--node-rank 0` on the first node and use `--node-rank 1` on the second. Keep the other arguments the same.
+
+```bash
+# Prefill（2 机，PP2 × CP8 × EP8）
+
+export SGLANG_DG_CACHE_DIR="/path/to/dg_cache/"
+export DG_JIT_CACHE_DIR=${SGLANG_DG_CACHE_DIR}
+export DG_CACHE_DIR=${SGLANG_DG_CACHE_DIR}
+
+MODEL=/path/to/dpsk-v4-pro-mxfp4-fp8
+
+export DG_USE_MOE_DYNAMIC_TILE=1
+export HGGC_EMBEDDED_COPY_THRESHOLD=0x10000
+export NCCL_CUMEM_ENABLE=1
+export SGLANG_DEEPEP_NUM_MAX_DISPATCH_TOKENS_PER_RANK=512
+export SGLANG_OPT_FLASHMLA_SPARSE_PREFILL=1
+export SGLANG_SAIL_DEEPEP_RECV_HOOK=0
+export SGLANG_WARMUP_TIMEOUT=3600
+# Prefill 2机 PP2 × CP8 × EP8 - Node0
+python3 -m sglang.launch_server --host 0.0.0.0 --port 12345 --dist-init-addr node0:29500 --nnodes 2 \
+    --node-rank 0 --disable-radix-cache --trust-remote-code --model-path ${MODEL} --log-level info \
+    --enable-cache-report --enable-metrics --dist-timeout 3600 --watchdog-timeout 3600 \
+    --enable-deepseek-v4-fp4-indexer --disable-custom-all-reduce --page-size 64 \
+    --disable-shared-experts-fusion --max-running-requests 64 \
+    --disable-overlap-schedule \
+    --tp-size 8 --pp-size 2 --ep-size 8 --mem-fraction-static 0.9 \
+    --enable-prefill-cp --cp-strategy interleave --attn-cp-size 8 \
+    --kv-cache-dtype fp8_e4m3 --chunked-prefill-size 9984
+```
+
+### Server (2.1.1.2.1)
+
+For the four-node EP32 decode configuration, run the first launch command on all four nodes with `--node-rank` set to `0`, `1`, `2`, or `3` for the corresponding node. For the separate two-node TP16 test, use the second launch command with `--node-rank 0` and `--node-rank 1`. Keep the other arguments the same within each configuration.
+
+```bash
+export SGLANG_DG_CACHE_DIR="/path/to/dg_cache/"
+export DG_JIT_CACHE_DIR=${SGLANG_DG_CACHE_DIR}
+export DG_CACHE_DIR=${SGLANG_DG_CACHE_DIR}
+
+#EP测试配置
+
+MODEL=/path/to/dpsk-v4-pro-mxfp4-fp8
+
+export DG_USE_MOE_DYNAMIC_TILE=1
+export HGGC_EMBEDDED_COPY_THRESHOLD=0x10000
+export NCCL_CUMEM_ENABLE=1
+export SGLANG_DEEPEP_NUM_MAX_DISPATCH_TOKENS_PER_RANK=512
+export SGLANG_OPT_FLASHMLA_SPARSE_PREFILL=1
+export SGLANG_SAIL_DEEPEP_RECV_HOOK=0
+export SGLANG_WARMUP_TIMEOUT=3600
+python3 -m sglang.launch_server --host 0.0.0.0 --port 12345 --dist-init-addr node0:29500 --nnodes 4 \
+    --node-rank 0 --disable-radix-cache --trust-remote-code --model-path ${MODEL} --tp-size 32 \
+    --mem-fraction-static 0.7 --dist-timeout 3600 --watchdog-timeout 3600 \
+    --enable-deepseek-v4-fp4-indexer --page-size 64 --speculative-algorithm DSPARK \
+    --speculative-attention-mode decode --speculative-dspark-block-size 5 \
+    --disable-custom-all-reduce --disable-shared-experts-fusion --log-level info --enable-metrics \
+    --stream-interval 128 --cuda-graph-max-bs-decode 64 --chunked-prefill-size 8192 \
+    --max-running-requests 1280 --mamba-radix-cache-strategy no_buffer --reasoning-parser deepseek-v4 \
+    --tool-call-parser deepseekv4 --moe-a2a-backend deepep --deepep-mode low_latency \
+    --moe-dense-tp-size 1 --enable-dp-lm-head --attn-dp-size 32 \
+    --decode-log-interval 1
+
+#TP测试配置
+#2机TP16 - Node0
+export DG_USE_MOE_DYNAMIC_TILE=1
+export HGGC_EMBEDDED_COPY_THRESHOLD=0x10000
+export NCCL_CUMEM_ENABLE=1
+export SGLANG_DEEPEP_NUM_MAX_DISPATCH_TOKENS_PER_RANK=256
+export SGLANG_OPT_FLASHMLA_SPARSE_PREFILL=1
+export SGLANG_SAIL_DEEPEP_RECV_HOOK=0
+export SGLANG_WARMUP_TIMEOUT=3600
+python3 -m sglang.launch_server --host 0.0.0.0 --port 12345 --dist-init-addr node0:29500 --nnodes 2 \
+    --node-rank 0 --disable-radix-cache --trust-remote-code --model-path ${MODEL} --tp-size 16 \
+    --mem-fraction-static 0.8 --dist-timeout 3600 --watchdog-timeout 3600 \
+    --enable-deepseek-v4-fp4-indexer --page-size 64 --speculative-algorithm DSPARK \
+    --speculative-attention-mode decode --speculative-dspark-block-size 5 \
+    --disable-custom-all-reduce --disable-shared-experts-fusion --log-level info --enable-metrics \
+    --stream-interval 128 --cuda-graph-max-bs-decode 512 --chunked-prefill-size 8192 \
+    --max-running-requests 1280 --mamba-radix-cache-strategy no_buffer --reasoning-parser deepseek-v4 \
+    --tool-call-parser deepseekv4 --decode-log-interval 1
+```
+
+### Router/Server (2.1.1.3.1)
+
+Start prefill and decode in separate processes. Within each two-node group, use the matching launch command and set `--node-rank` to `0` on the first node and `1` on the second. Keep the other arguments for that group unchanged. Start the router after both groups are ready.
+
+```bash
+# Prefill Node（2 机，PP2 × CP8 × EP8 + DSpark）
+
+export SGLANG_DG_CACHE_DIR="/path/to/dg_cache/"
+export DG_JIT_CACHE_DIR=${SGLANG_DG_CACHE_DIR}
+export DG_CACHE_DIR=${SGLANG_DG_CACHE_DIR}
+
+MODEL=/path/to/dpsk-v4-pro-mxfp4-fp8
+
+#请根据机型上实际的RDMA网卡数量增删mlx5_bond数目
+export DG_USE_MOE_DYNAMIC_TILE=1
+export HGGC_EMBEDDED_COPY_THRESHOLD=0x10000
+export NCCL_CUMEM_ENABLE=1
+export SGLANG_DEEPEP_NUM_MAX_DISPATCH_TOKENS_PER_RANK=512
+export SGLANG_OPT_FLASHMLA_SPARSE_PREFILL=1
+export SGLANG_SAIL_DEEPEP_RECV_HOOK=0
+export SGLANG_WARMUP_TIMEOUT=3600
+# Prefill 2机 PP2 × CP8 × EP8 - Node0
+python3 -m sglang.launch_server --host 0.0.0.0 --port 30000 --dist-init-addr node0:29500 --nnodes 2 \
+    --node-rank 0 --disable-radix-cache --trust-remote-code --model-path ${MODEL} --log-level info \
+    --enable-cache-report --enable-metrics --dist-timeout 3600 --watchdog-timeout 3600 \
+    --disaggregation-ib-device mlx5_bond_0,mlx5_bond_1,mlx5_bond_2,mlx5_bond_3 \
+    --enable-deepseek-v4-fp4-indexer --disable-custom-all-reduce --page-size 64 \
+    --speculative-algorithm DSPARK --disable-shared-experts-fusion \
+    --speculative-attention-mode decode --speculative-dspark-block-size 5 --max-running-requests 64 \
+    --disable-overlap-schedule --disaggregation-mode prefill \
+    --tp-size 8 --pp-size 2 --ep-size 8 --mem-fraction-static 0.9 \
+    --enable-prefill-cp --cp-strategy interleave --attn-cp-size 8 \
+    --kv-cache-dtype fp8_e4m3 --chunked-prefill-size 9984
+
+# Decode 2机 TP16 - Node0
+export SGLANG_DG_CACHE_DIR="/path/to/dg_cache/"
+export DG_JIT_CACHE_DIR=${SGLANG_DG_CACHE_DIR}
+export DG_CACHE_DIR=${SGLANG_DG_CACHE_DIR}
+
+MODEL=/path/to/dpsk-v4-pro-mxfp4-fp8
+
+#请根据机型上实际的RDMA网卡数量增删mlx5_bond数目
+export DG_USE_MOE_DYNAMIC_TILE=1
+export HGGC_EMBEDDED_COPY_THRESHOLD=0x10000
+export NCCL_CUMEM_ENABLE=1
+export SGLANG_DEEPEP_NUM_MAX_DISPATCH_TOKENS_PER_RANK=512
+export SGLANG_OPT_FLASHMLA_SPARSE_PREFILL=1
+export SGLANG_SAIL_DEEPEP_RECV_HOOK=0
+export SGLANG_WARMUP_TIMEOUT=3600
+python3 -m sglang.launch_server --host 0.0.0.0 --port 40000 --dist-init-addr node2:29500 --nnodes 2 \
+    --node-rank 0 --disable-radix-cache --trust-remote-code --model-path ${MODEL} --log-level info \
+    --enable-cache-report --enable-metrics --dist-timeout 3600 --watchdog-timeout 3600 \
+    --disaggregation-ib-device mlx5_bond_0,mlx5_bond_1,mlx5_bond_2,mlx5_bond_3 \
+    --enable-deepseek-v4-fp4-indexer --disable-custom-all-reduce --page-size 64 \
+    --speculative-algorithm DSPARK --speculative-attention-mode decode \
+    --speculative-dspark-block-size 5 --disable-shared-experts-fusion --disaggregation-mode decode \
+    --tp-size 16 --mem-fraction-static 0.7 --stream-interval 128 --cuda-graph-max-bs-decode 64 \
+    --chunked-prefill-size 8192 --max-running-requests 1280 --mamba-radix-cache-strategy no_buffer \
+    --reasoning-parser deepseek-v4 --tool-call-parser deepseekv4 --moe-a2a-backend deepep \
+    --deepep-mode low_latency --moe-dense-tp-size 1 --enable-dp-lm-head --attn-dp-size 16 --decode-log-interval 1
+
+#router
+python -m sglang_router.launch_router --pd-disaggregation --host 0.0.0.0 \
+--mini-lb --port 12345 --prefill http://node0:30000 --decode http://node2:40000
+```
+
+
+## ZhenWu 810E
+
+Source: [FlyTiger PPU best practice](https://www.flytiger-eco.com/docs_center/doc_detail/index.html?projectId=7&chapterId=242). Follow the hardware, software, and topology listed for the matching source section.
+Replace any angle-bracket placeholders in your local copy before running these source examples.
+
+### Benchmark (3.1.1.1.2)
+
+```bash
+DATASET_PATH=<YOUR_LOCAL_DATASET_PATH>
+python3 -m sglang.benchmark.serving --max-concurrency 1 --dataset-name random --random-input-len=4000 --random-output-len=1 --random-range-ratio 1 --num-prompts 10 \
+  --dataset-path ${DATASET_PATH} --host 0.0.0.0 --port 8999
+
+python3 -m sglang.benchmark.serving --max-concurrency 1 --dataset-name random --random-input-len=64000 --random-output-len=1 --random-range-ratio 1 --num-prompts 10 \
+  --dataset-path ${DATASET_PATH} --host 0.0.0.0 --port 8999
+```
+
+### Benchmark (3.1.1.2.2)
+
+```bash
+DATASET_PATH=<YOUR_LOCAL_DATASET_PATH>
+python3 -m sglang.benchmark.serving --max-concurrency 8 --dataset-name random --random-input-len=4000 --random-output-len=1500 --random-range-ratio 1 --num-prompts 80 \
+  --dataset-path ${DATASET_PATH} --host 0.0.0.0 --port 8999
+
+python3 -m sglang.benchmark.serving --max-concurrency 32 --dataset-name random --random-input-len=16 --random-output-len=1000 --random-range-ratio 1 --num-prompts 320 \
+  --dataset-path ${DATASET_PATH} --host 0.0.0.0 --port 8999
+```

@@ -8,11 +8,14 @@ metatags:
 **Model support:** This model is supported in the T-Head [SGLang-for-SAIL](https://github.com/t-head/sglang-for-sail) fork (`release/v0.5.23`). The configuration, commands, and measurements on this page are based on `release/v0.5.23`; where upstream public SGLang `main` has newer behavior not yet adapted in `release/v0.5.23`, the `release/v0.5.23` usage is kept and the difference is noted.
 </Note>
 
+
+Source: [FlyTiger PPU best practice](https://www.flytiger-eco.com/docs_center/doc_detail/index.html?projectId=7&chapterId=233). Follow the hardware, software, and topology listed for the matching source section.
+
 ## Introduction
 
 Kimi-K3.1 is the latest generation MoE model from Moonshot AI. On T-Head PPUs it supports MXFP4 W4A4/W4A8/W4A16 quantization layouts, DSA sparse attention with DeepSelect BF16 TopK, DFlash/KDA speculative verification, and MegaMoE paths (ZhenWu M890 only).
 
-This document demonstrates the deployment of Kimi-K3.1 on T-Head PPUs using SGLang. Validated on SGLang-for-SAIL v0.5.23 (SAIL SDK v2.2.1) on ZhenWu M890.
+This document demonstrates the deployment of Kimi-K3.1 on T-Head PPUs using SGLang. Validated on SGLang-for-SAIL v0.5.23 (SAIL SDK v2.2.1) on ZhenWu M890 and on ZhenWu 810E with MXFP4 W4A16.
 
 For tuned launch commands and platform-measured performance, see
 [Kimi-K3.1 Best Practice](/docs/hardware-platforms/t-head-ppus/model-deployment/best-practices/kimi_k3_1).
@@ -23,7 +26,7 @@ For tuned launch commands and platform-measured performance, see
 |-------------------------------|-----------------------------------------------------------------------------------------------|
 | Tensor Parallelism | `--tp-size 8` (per node, with CP8) |
 | Pipeline Parallelism | `--pp-size 2` (2 nodes, PP2 × CP8 × EP8) |
-| Quantization | MXFP4 W4A4 / W4A8 / W4A16 (ZhenWu M890 only) |
+| Quantization | ZhenWu M890: MXFP4 W4A4, W4A8, or W4A16. ZhenWu 810E: MXFP4 W4A16. |
 | Attention Backend | `--attention-backend dsa --dsa-prefill-backend flashmla_sparse --dsa-decode-backend flashmla_kv --linear-attn-backend flashkda` (DSA sparse attention with DeepSelect) |
 | Speculative Decoding | `--speculative-algorithm DSPARK` with block verification; DFlash/KDA verification |
 | MegaMoE | `--moe-a2a-backend megamoe` (requires ZhenWu M890 or newer, matching quantized weights) |
@@ -57,32 +60,9 @@ For the hardware specifications, see [T-Head PPU Reference — Hardware](/docs/h
 
 The dependencies required for the PPU runtime environment have been integrated into the SGLang-for-SAIL Docker image:
 
-```bash Command
-# Before running, update the following variables or use default values:
-#   NAME: container name
 
-NAME=sglang-ppu
+See the [model best practice](/docs/hardware-platforms/t-head-ppus/model-deployment/best-practices/kimi_k3_1) and the [FlyTiger recipe](https://www.flytiger-eco.com/docs_center/doc_detail/index.html?projectId=7&chapterId=233) for the commands for this configuration.
 
-# pull image
-docker pull pkg.flytiger-eco.com/docker_release/sglang:release-v0.5.23-20261123-cuda13.0.0-sdk2.2.1-ba98b34
-
-docker run -itd --shm-size=8g --name ${NAME} \
-    --privileged \
-    -e HOST_HOSTNAME=$(hostname) \
-    --network=host \
-    --device=/dev/alixpu_ctl \
-    --device=/dev/alixpu \
-    --ipc=host \
-    --shm-size=8g \
-    --ulimit memlock=-1 \
-    --ulimit stack=67108864 \
-    --init \
-    --pid=host \
-    --volume /path/to/models:/models \
-    pkg.flytiger-eco.com/docker_release/sglang:release-v0.5.23-20261123-cuda13.0.0-sdk2.2.1-ba98b34
-
-docker exec -it "${NAME}" bash
-```
 
 <Tip>
 - If the model weights have already been downloaded to a shared directory, mount the model path into the container, for example: `--volume /path/to/models:/models`.

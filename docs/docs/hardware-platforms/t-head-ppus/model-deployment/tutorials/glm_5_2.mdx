@@ -1,0 +1,24 @@
+---
+title: "GLM-5.2"
+metatags:
+  description: "Deploy GLM-5.2 with the FlyTiger SGLang recipe for T-Head PPUs."
+---
+
+<Note>
+**Model support:** FlyTiger documents this recipe with its SGLang-for-SAIL v0.5.17 image. Use the image, weights, and prerequisites from the [original recipe](https://www.flytiger-eco.com/docs_center/doc_detail/index.html?projectId=7&chapterId=184).
+</Note>
+
+## Supported configurations
+
+| Platform | Quantization |
+| --- | --- |
+| ZhenWu M890 | FP8 channel-wise / MXFP4-FP8 |
+| ZhenWu 810E | W8A8-INT8 |
+
+## Prepare the environment and weights
+
+For driver and SDK setup, follow the [PPU installation guide](/docs/hardware-platforms/t-head-ppus/getting-started/installation). Use the model weights and the software environment listed in the [original FlyTiger recipe](https://www.flytiger-eco.com/docs_center/doc_detail/index.html?projectId=7&chapterId=184) for your hardware.
+
+## Deploy and verify
+
+Follow the [GLM-5.2 best practice](/docs/hardware-platforms/t-head-ppus/model-deployment/best-practices/glm_5_2) for the launch sequence, the benchmark client, and the source measurements.

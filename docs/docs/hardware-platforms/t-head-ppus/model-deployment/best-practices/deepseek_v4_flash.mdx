@@ -1,0 +1,247 @@
+---
+title: "DeepSeek-V4-Flash"
+metatags:
+  description: "Deploy DeepSeek-V4-Flash with the FlyTiger SGLang recipe for T-Head PPUs."
+---
+
+<Note>
+**Model support:** FlyTiger documents this recipe with its SGLang-for-SAIL v0.5.17 image. Use the image, weights, and prerequisites from the [original recipe](https://www.flytiger-eco.com/docs_center/doc_detail/index.html?projectId=7&chapterId=195).
+</Note>
+
+## Supported configurations
+
+| Platform | Quantization |
+| --- | --- |
+| ZhenWu M890 | MXFP4-FP8 |
+| ZhenWu 810E | W8A8-INT8 |
+
+For environment and weight preparation, see the [DeepSeek-V4-Flash tutorial](/docs/hardware-platforms/t-head-ppus/model-deployment/tutorials/deepseek_v4_flash).
+
+The original recipe includes the platform measurements and the image used to obtain them.
+
+## ZhenWu M890
+
+Source: [FlyTiger PPU best practice](https://www.flytiger-eco.com/docs_center/doc_detail/index.html?projectId=7&chapterId=195). Follow the hardware, software, and topology listed for the matching source section.
+Replace any angle-bracket placeholders in your local copy before running these source examples.
+
+### Benchmark (2.1.1.2)
+
+```bash
+python3 -m sglang.bench_serving --max-concurrency 1 --dataset-name random --random-input-len=4000 --random-output-len=1 --random-range-ratio 1 --num-prompts 10 \
+  --dataset-path /path/to/ShareGPT_V3_unfiltered_cleaned_split.json --host 0.0.0.0 --port 12345
+
+python3 -m sglang.bench_serving --max-concurrency 1 --dataset-name random --random-input-len=16000 --random-output-len=1 --random-range-ratio 1 --num-prompts 10 \
+  --dataset-path /path/to/ShareGPT_V3_unfiltered_cleaned_split.json --host 0.0.0.0 --port 12345
+
+python3 -m sglang.bench_serving --max-concurrency 1 --dataset-name random --random-input-len=64000 --random-output-len=1 --random-range-ratio 1 --num-prompts 10 \
+  --dataset-path /path/to/ShareGPT_V3_unfiltered_cleaned_split.json --host 0.0.0.0 --port 12345
+
+python3 -m sglang.bench_serving --max-concurrency 1 --dataset-name random --random-input-len=100000 --random-output-len=1 --random-range-ratio 1 --num-prompts 10 \
+  --dataset-path /path/to/ShareGPT_V3_unfiltered_cleaned_split.json --host 0.0.0.0 --port 12345
+```
+
+### Benchmark (2.1.1.4)
+
+```bash
+python3 -m sglang.bench_serving --max-concurrency 72 --dataset-name random --random-input-len=16 --random-output-len=1000 --random-range-ratio 1 --num-prompts 720 \
+  --dataset-path /path/to/ShareGPT_V3_unfiltered_cleaned_split.json --host 0.0.0.0 --port 12345
+
+python3 -m sglang.bench_serving --max-concurrency 80 --dataset-name random --random-input-len=4096 --random-output-len=1500 --random-range-ratio 1 --num-prompts 800 \
+  --dataset-path /path/to/ShareGPT_V3_unfiltered_cleaned_split.json --host 0.0.0.0 --port 12345
+
+python3 -m sglang.bench_serving --max-concurrency 168 --dataset-name random --random-input-len=4096 --random-output-len=1500 --random-range-ratio 1 --num-prompts 1680 \
+  --dataset-path /path/to/ShareGPT_V3_unfiltered_cleaned_split.json --host 0.0.0.0 --port 12345
+```
+
+### Benchmark (2.1.1.6)
+
+```bash
+python3 -m sglang.bench_serving --max-concurrency 8 --dataset-name random --random-input-len=4096 --random-output-len=1500 --random-range-ratio 1 --num-prompts 80 \
+  --dataset-path /path/to/ShareGPT_V3_unfiltered_cleaned_split.json --host 0.0.0.0 --port 12345
+
+python3 -m sglang.bench_serving --max-concurrency 85 --dataset-name random --random-input-len=4096 --random-output-len=1500 --random-range-ratio 1 --num-prompts 850 \
+  --dataset-path /path/to/ShareGPT_V3_unfiltered_cleaned_split.json --host 0.0.0.0 --port 12345
+
+python3 -m sglang.bench_serving --max-concurrency 1 --dataset-name random --random-input-len=100000 --random-output-len=1000 --random-range-ratio 1 --num-prompts 10 \
+  --dataset-path /path/to/ShareGPT_V3_unfiltered_cleaned_split.json --host 0.0.0.0 --port 12345
+```
+
+
+## ZhenWu 810E
+
+Source: [FlyTiger PPU best practice](https://www.flytiger-eco.com/docs_center/doc_detail/index.html?projectId=7&chapterId=195). Follow the hardware, software, and topology listed for the matching source section.
+Replace any angle-bracket placeholders in your local copy before running these source examples.
+
+### Server (3.1.1.1)
+
+```bash
+export SGLANG_DSV4_FP4_EXPERTS=0
+export SGLANG_OPT_USE_TOPK_V2=0
+export SGLANG_SAIL_DSV4_USE_FLASH_MLA_SPARSE_FWD=1
+export SGLANG_DEEPEP_NUM_MAX_DISPATCH_TOKENS_PER_RANK=512
+
+# DeepSeek-V4-Flash-W8A8-INT8
+MODEL_PATH=<Your_DeepSeek-V4-Flash-W8A8-INT8>
+
+# mtp off
+python3 -m sglang.launch_server \
+  --host 0.0.0.0 \
+  --port 8999 \
+  --model-path ${MODEL_PATH} \
+  --tp-size 8 \
+  --mem-fraction-static 0.8 \
+  --disable-radix-cache \
+  --trust-remote-code \
+  --fp8-gemm-backend triton \
+  --watchdog-timeout 60000 \
+  --soft-watchdog-timeout 60000 \
+  --dist-timeout 60000 \
+  --cuda-graph-max-bs 256 \
+  --disable-custom-all-reduce \
+  --disable-piecewise-cuda-graph \
+  --disable-shared-experts-fusion  --quantization w8a8_int8
+
+# mtp on
+python3 -m sglang.launch_server \
+  --host 0.0.0.0 \
+  --port 8999 \
+  --model-path ${MODEL_PATH} \
+  --tp-size 8 \
+  --mem-fraction-static 0.8 \
+  --speculative-algorithm EAGLE \
+  --speculative-num-steps 2 \
+  --speculative-eagle-topk 1 \
+  --speculative-num-draft-tokens 3 \
+  --disable-radix-cache \
+  --trust-remote-code \
+  --fp8-gemm-backend triton \
+  --watchdog-timeout 60000 \
+  --soft-watchdog-timeout 60000 \
+  --dist-timeout 60000 \
+  --speculative-attention-mode decode \
+  --cuda-graph-max-bs 256 \
+  --disable-custom-all-reduce \
+  --disable-piecewise-cuda-graph \
+  --disable-shared-experts-fusion  --quantization w8a8_int8
+```
+
+### Benchmark (3.1.1.1.2)
+
+```bash
+DATASET_PATH=<YOUR_LOCAL_DATASET_PATH>
+python3 -m sglang.bench_serving --max-concurrency 1 --dataset-name random --random-input-len=4000 --random-output-len=1 --random-range-ratio 1 --num-prompts 10 --dataset-path ${DATASET_PATH} --host 0.0.0.0 --port 8999
+```
+
+### Server (3.1.1.2)
+
+```bash
+export SGLANG_DSV4_FP4_EXPERTS=0
+export SGLANG_OPT_USE_TOPK_V2=0
+export SGLANG_SAIL_DSV4_USE_FLASH_MLA_SPARSE_FWD=1 # 仅在 v0.5.12 生效；不同 case 对性能影响情况不同
+export SGLANG_DEEPEP_NUM_MAX_DISPATCH_TOKENS_PER_RANK=512
+
+# DeepSeek-V4-Flash-W8A8-INT8
+MODEL_PATH=<Your_DeepSeek-V4-Flash-W8A8-INT8>
+
+# CP并行
+python3 -m sglang.launch_server \
+  --host 0.0.0.0 \
+  --port 8999 \
+  --model-path ${MODEL_PATH} \
+  --tp-size 8 \
+  --mem-fraction-static 0.8 \
+  --disable-radix-cache \
+  --trust-remote-code \
+  --fp8-gemm-backend triton \
+  --watchdog-timeout 60000 \
+  --soft-watchdog-timeout 60000 \
+  --dist-timeout 60000 \
+  --cuda-graph-max-bs 256 \
+  --disable-custom-all-reduce \
+  --disable-piecewise-cuda-graph \
+  --disable-shared-experts-fusion  --quantization w8a8_int8 \
+  --enable-nsa-prefill-context-parallel \
+  --nsa-prefill-cp-mode round-robin-split
+```
+
+### Server (3.1.1.3)
+
+```bash
+export SGLANG_DSV4_FP4_EXPERTS=0
+export SGLANG_OPT_USE_TOPK_V2=0
+export SGLANG_SAIL_DSV4_USE_FLASH_MLA_SPARSE_FWD=1 # 仅在 v0.5.12 生效；不同 case 对性能影响情况不同
+export SGLANG_DEEPEP_NUM_MAX_DISPATCH_TOKENS_PER_RANK=512
+
+# DeepSeek-V4-Flash-W8A8-INT8
+MODEL_PATH=<Your_DeepSeek-V4-Flash-W8A8-INT8>
+
+# CP并行
+python3 -m sglang.launch_server \
+  --host 0.0.0.0 \
+  --port 8999 \
+  --model-path ${MODEL_PATH} \
+  --tp-size 8 --moe-a2a-backend deepep \
+  --enable-dp-attention --dp-size 8 \
+  --mem-fraction-static 0.8 \
+  --disable-radix-cache \
+  --trust-remote-code \
+  --fp8-gemm-backend triton \
+  --watchdog-timeout 60000 \
+  --soft-watchdog-timeout 60000 \
+  --dist-timeout 60000 \
+  --cuda-graph-max-bs 256 \
+  --disable-custom-all-reduce \
+  --disable-piecewise-cuda-graph \
+  --disable-shared-experts-fusion  --quantization w8a8_int8 \
+  --speculative-algorithm EAGLE --speculative-num-steps 2 --speculative-eagle-topk 1 --speculative-num-draft-tokens 3  \
+  --speculative-attention-mode decode
+```
+
+### Router/Server (3.1.1.4)
+
+```bash
+# 宿主机上执行下面的命令
+## 向内核的 RDMA / InfiniBand 子系统注册，以允许 RDMA 网卡直接读取 PPU 显存数据。
+sudo modprobe alixpu_peermem
+
+# 设置 V4 相关的环境变量
+export SGLANG_DSV4_FP4_EXPERTS=0
+export SGLANG_OPT_USE_TOPK_V2=0
+export SGLANG_SAIL_DSV4_USE_FLASH_MLA_SPARSE_FWD=1 # 仅在 v0.5.12 生效；不同 case 对性能影响情况不同
+export SGLANG_DEEPEP_NUM_MAX_DISPATCH_TOKENS_PER_RANK=512
+
+#  W8A8 量化权重
+DPSK_V4_FLASH_W8A8_MODEL_PATH=<YOUR LOCAL DEEPSEEK MODEL PATH>
+
+# Prefill 节点
+# CP8+TP8
+python3 -m sglang.launch_server \
+    --host 0.0.0.0 --port 8991 --disaggregation-mode prefill \
+    --model-path ${DPSK_V4_FLASH_W8A8_MODEL_PATH}  \
+    --tp-size 8  --mem-fraction-static 0.92 --trust-remote-code  \
+    --enable-nsa-prefill-context-parallel --nsa-prefill-cp-mode round-robin-split \
+    --max-running-requests 64 --cuda-graph-max-bs 64  \
+    --watchdog-timeout 60000 --soft-watchdog-timeout 60000 --dist-timeout 60000 \
+    --disable-custom-all-reduce --disable-radix-cache \
+    --disable-piecewise-cuda-graph --disable-shared-experts-fusion --quantization w8a8_int8 \
+    --fp8-gemm-backend triton --disaggregation-transfer-backend mooncake
+
+# Decode 节点
+# TP+DP+EP
+python3 -m sglang.launch_server \
+    --host 0.0.0.0 --port 8992 --disaggregation-mode  decode \
+    --model-path ${DPSK_V4_FLASH_W8A8_MODEL_PATH}  \
+    --tp-size 8 --moe-a2a-backend deepep \
+    --enable-dp-attention --dp-size 8  --enable-dp-lm-head  --moe-dense-tp-size 1 \
+    --mem-fraction-static 0.85 --trust-remote-code \
+    --max-running-requests 256 --cuda-graph-max-bs 256  \
+    --watchdog-timeout 60000 --soft-watchdog-timeout 60000 --dist-timeout 60000 \
+    --disable-custom-all-reduce --disable-radix-cache \
+    --disable-piecewise-cuda-graph --disable-shared-experts-fusion --quantization w8a8_int8 \
+    --fp8-gemm-backend triton --disaggregation-transfer-backend mooncake \
+    --speculative-algorithm EAGLE --speculative-num-steps 2 --speculative-eagle-topk 1 \
+    --speculative-num-draft-tokens 3 --speculative-attention-mode decode
+
+# sglang-router
+python -m sglang_router.launch_router --pd-disaggregation --host 0.0.0.0 --mini-lb  --port 8999 --prefill http://<P节点 IP>:8991 --decode http://<D节点 IP>:8992
+```

@@ -1334,7 +1334,13 @@
                           "docs/hardware-platforms/t-head-ppus/model-deployment/tutorials/minimax_m3_1_flash",
                           "docs/hardware-platforms/t-head-ppus/model-deployment/tutorials/qwen3_8_27b",
                           "docs/hardware-platforms/t-head-ppus/model-deployment/tutorials/qwen3_8_flash_next",
-                          "docs/hardware-platforms/t-head-ppus/model-deployment/tutorials/qwen4_35b_a3b"
+                          "docs/hardware-platforms/t-head-ppus/model-deployment/tutorials/qwen4_35b_a3b",
+                          "docs/hardware-platforms/t-head-ppus/model-deployment/tutorials/qwen3_8_24t_a95b",
+                          "docs/hardware-platforms/t-head-ppus/model-deployment/tutorials/qwen3_5_397b_a17b",
+                          "docs/hardware-platforms/t-head-ppus/model-deployment/tutorials/glm_5_2",
+                          "docs/hardware-platforms/t-head-ppus/model-deployment/tutorials/kimi_k2_6",
+                          "docs/hardware-platforms/t-head-ppus/model-deployment/tutorials/minimax_m2_7",
+                          "docs/hardware-platforms/t-head-ppus/model-deployment/tutorials/deepseek_v4_flash"
                         ]
                       },
                       {
@@ -1350,7 +1356,13 @@
                           "docs/hardware-platforms/t-head-ppus/model-deployment/best-practices/minimax_m3_1_flash",
                           "docs/hardware-platforms/t-head-ppus/model-deployment/best-practices/qwen3_8_27b",
                           "docs/hardware-platforms/t-head-ppus/model-deployment/best-practices/qwen3_8_flash_next",
-                          "docs/hardware-platforms/t-head-ppus/model-deployment/best-practices/qwen4_35b_a3b"
+                          "docs/hardware-platforms/t-head-ppus/model-deployment/best-practices/qwen4_35b_a3b",
+                          "docs/hardware-platforms/t-head-ppus/model-deployment/best-practices/qwen3_8_24t_a95b",
+                          "docs/hardware-platforms/t-head-ppus/model-deployment/best-practices/qwen3_5_397b_a17b",
+                          "docs/hardware-platforms/t-head-ppus/model-deployment/best-practices/glm_5_2",
+                          "docs/hardware-platforms/t-head-ppus/model-deployment/best-practices/kimi_k2_6",
+                          "docs/hardware-platforms/t-head-ppus/model-deployment/best-practices/minimax_m2_7",
+                          "docs/hardware-platforms/t-head-ppus/model-deployment/best-practices/deepseek_v4_flash"
                         ]
                       }
                     ]
@@ -1372,16 +1384,16 @@
                     ]
                   },
                   {
+                    "group": "Diffusion",
+                    "pages": [
+                      "docs/hardware-platforms/t-head-ppus/diffusion/disaggregation"
+                    ]
+                  },
+                  {
                     "group": "Development",
                     "pages": [
                       "docs/hardware-platforms/t-head-ppus/development/contribution_guide",
                       "docs/hardware-platforms/t-head-ppus/development/support_new_models"
-                    ]
-                  },
-                  {
-                    "group": "Diffusion",
-                    "pages": [
-                      "docs/hardware-platforms/t-head-ppus/diffusion/disaggregation"
                     ]
                   },
                   "docs/hardware-platforms/t-head-ppus/faq"

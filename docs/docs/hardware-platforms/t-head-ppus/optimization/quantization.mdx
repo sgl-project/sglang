@@ -3,11 +3,11 @@ title: "Quantization on T-Head"
 metatags:
     description: "Load, export, and serve quantized models on T-Head PPUs with SGLang."
 ---
-To load an already quantized model, simply load the model weights and config. If the model has been quantized offline with a standard `quantization_config` in `config.json`, there is no need to add the `--quantization` argument when starting the server; otherwise pass `--quantization` explicitly.
+This guide covers loading pre-quantized checkpoints with SGLang-for-SAIL v0.5.23 and preparing checkpoints offline with QLean-for-SAIL.
 
 ## T-Head standard quantization schemes
 
-SGLang-for-SAIL supports the following standard quantization schemes (maintained in the [SGLang-for-SAIL User Guide](https://www.flytiger-eco.com/docs_center/doc_detail/index.html?projectId=6&chapterId=91)):
+[Section 3.3 of the FlyTiger v0.5.23 user guide](https://www.flytiger-eco.com/docs_center/doc_detail/index.html?projectId=6&documentId=11685) documents the following quantization schemes.
 
 - per-token/per-channel w8a8-int8
 - per-token/per-channel w4a8-int8
@@ -18,10 +18,6 @@ SGLang-for-SAIL supports the following standard quantization schemes (maintained
 - **w4a8-int8**: compresses MoE weights from int8 to int4 and dequantizes to int8 inside the kernel at runtime; requires T-Head pre-quantized w4a8-int8 models.
 - **fp8 channel-wise**: open-source models mostly use block-wise fp8; T-Head adds channel-wise fp8 quantized models and kernel support, with better performance on ZhenWu M890.
 - **mxfp4-fp8**: T-Head provides mxfp4-fp8 channel-wise quantized models with better performance on ZhenWu M890.
-
-<Warning>
-AWQ (w4a16) and GPTQ (w4a16, w8a16) are not optimized with the Marlin kernel on PPU SGLang v0.5.23 and may have functional issues with poor performance. Prefer the T-Head INT8 quantization schemes above.
-</Warning>
 
 ## Offline quantization with QLean-for-SAIL
 
@@ -35,54 +31,47 @@ For offline quantization on T-Head PPUs, use [QLean-for-SAIL](https://github.com
 
 **Install**
 
-```bash Command
-git clone https://github.com/t-head/QLean-for-SAIL.git
-cd QLean-for-SAIL
+These commands are from the [QLean v0.3.0 README](https://github.com/t-head/QLean-for-SAIL/blob/30ccd6efbefc8fd41c112cc0ef2ce328d02afd07/README.md). Use that documented revision when reproducing the examples.
+
+```bash
+git clone https://github.com/t-head/QLean-for-SAIL.git && cd QLean-for-SAIL
 pip install .
 ```
 
-If your existing environment already has a PPU PyTorch build, keep it and use the provided constraints file:
+For GPTQ calibration, the upstream recipe adds the optional dependency set.
 
-```bash Command
-pip install . -c ci/ppu-constraints.txt
-```
-
-GPTQ recipes require the optional extra:
-
-```bash Command
-pip install ".[gptq]"
+```bash
+pip install ".[gptq]"   # compressed-tensors>=0.18 (torch>=2.10), transformers>=5.16
 ```
 
 **Quick start**
 
-```bash Command
-qlean \
-  --model_name Qwen/Qwen3-8B \
-  --model_path /path/to/Qwen3-8B \
-  --save_path /path/to/Qwen3-8B-INT8
+```bash
+qlean --model_name Qwen/Qwen3-235B-A22B \
+      --model_path /path/to/Qwen3-235B-A22B \
+      --save_path /path/to/Qwen3-235B-A22B-INT8
 ```
 
-The default output format is `INT8_W8A8`. The input format is auto-detected (`BF16`, `FP8`, or `NVFP4`). For example, convert an FP8 checkpoint to INT8:
+The default output format is `INT8_W8A8`. The tool can detect the input format from the weight files.
 
-```bash Command
-qlean \
-  --model_name deepseek-ai/DeepSeek-V3.2 \
-  --model_path /path/to/DeepSeek-V3.2 \
-  --save_path /path/to/DeepSeek-V3.2-INT8 \
-  --output-format INT8_W8A8
+```bash
+# FP8 source -> INT8, source format detected automatically
+qlean --model_name deepseek-ai/DeepSeek-V3.2 \
+      --model_path /path/to/DeepSeek-V3.2 \
+      --save_path /path/to/DeepSeek-V3.2-INT8
+
+# change the target format
+qlean --model_name Qwen/Qwen3.5-397B-A17B \
+      --model_path /path/to/Qwen3.5-397B-A17B \
+      --save_path /path/to/Qwen3.5-397B-A17B-MXFP4 \
+      --output-format MXFP4
+
+# custom recipe; overrides --output-format and built-in recipes
+qlean --model_name Qwen/Qwen3-8B \
+      --model_path /path/to/Qwen3-8B \
+      --save_path /path/to/Qwen3-8B-custom \
+      --recipe /path/to/recipe.yaml
 ```
-
-Qwen3.5-397B-A17B MXFP4 example:
-
-```bash Command
-qlean \
-  --model_name Qwen/Qwen3.5-397B-A17B \
-  --model_path /path/to/Qwen3.5-397B-A17B \
-  --save_path /path/to/Qwen3.5-397B-A17B-MXFP4 \
-  --output-format MXFP4
-```
-
-Use `--recipe` to pass a custom quantization recipe and `--verify bound` to write verification output under `<save_path>/qlean_verify/`. Use `--list-formats`, `--list-models [MODEL]`, and `--examples` to inspect formats, supported models, and examples.
 
 **CLI options**
 
@@ -112,111 +101,11 @@ The export directory contains the converted model plus `qlean_config.json`, whic
 
 **Serve the quantized model**
 
-When `quantization_config` is present in `config.json`, SGLang detects the quantization method automatically:
+When `quantization_config` is present in `config.json`, SGLang detects the quantization method automatically. See section 3.3 of the [FlyTiger v0.5.23 user guide](https://www.flytiger-eco.com/docs_center/doc_detail/index.html?projectId=6&documentId=11685) for SGLang launch examples for the supported checkpoint formats.
 
-```bash Command
-python3 -m sglang.launch_server \
-  --model-path /path/to/Qwen3-8B-INT8 \
-  --attention-backend fa3 \
-  --host 0.0.0.0 --port 30000 \
-  --mem-fraction-static 0.8 --tp-size 1
-```
 
 If the checkpoint does not carry `quantization_config`, pass the matching scheme explicitly, for example `--quantization w8a8_int8`.
 
 Pre-quantized checkpoints are also published on ModelScope under the [T-HEAD organization](https://modelscope.cn/organization/T-HEAD).
 
-## Online quantization
-
-The following schemes can be enabled at load time with `--quantization`.
-
-**MXFP8 for LLM dense models (e.g., Qwen3 / Qwen3.5):**
-
-```bash Command
-python3 -m sglang.launch_server \
-    --model-path Qwen/Qwen3-8B \
-    --quantization mxfp8 \
-    --attention-backend fa3 \
-    --host 0.0.0.0 --port 30000 \
-    --mem-fraction-static 0.8 --tp-size 1
-```
-
-Requires SAIL SDK v2.2.0 or newer. `ppu_dynamic_mx_quant` is not available on ZhenWu 810E.
-
-- Weights are quantized once at load with block size 32 and activations are dynamically quantized per token; matmul uses grouped block scaling.
-
-**MXFP8 for LLM MoE models (e.g., Qwen3-30B-A3B / Qwen3.5 MoE):**
-
-```bash Command
-python3 -m sglang.launch_server \
-    --model-path Qwen/Qwen3-30B-A3B \
-    --quantization mxfp8 \
-    --attention-backend fa3 \
-    --host 0.0.0.0 --port 30000 \
-    --mem-fraction-static 0.8 --tp-size 1
-```
-
-Requires SAIL SDK v2.2.0 or newer — the fused MoE MX kernels (`ppu_grouped_matmul_swiglu_quant_v2`, `ppu_dynamic_mx_quant`) are only available on ZhenWu M890.
-
-- T-Head TP and DeepEP dispatch activations as BF16; SGLang dynamically quantizes each expert input to MXFP8 before grouped matmul.
-
-**MXFP4 W4A8 for LLM dense models (e.g., Qwen3 / Qwen3.5):**
-
-```bash Command
-python3 -m sglang.launch_server \
-    --model-path Qwen/Qwen3-8B \
-    --quantization mxfp_w4a8 \
-    --attention-backend fa3 \
-    --host 0.0.0.0 --port 30000 \
-    --mem-fraction-static 0.8 --tp-size 1
-```
-
-Requires SAIL SDK v2.2.0 or newer.
-
-- Weights are packed FP4 (two nibbles per byte) with a UE8M0 per-block shared exponent (block size 32); activations are per-token MXFP8.
-- The packed-FP4 dtype for PPU ops must be resolved from the PPU FP4 x2 enum rather than the regular PyTorch dtype object, which recent op-plugin builds reject.
-
-**MXFP4 W4A4 for LLM dense models (e.g., Qwen3 / Qwen3.5):**
-
-```bash Command
-python3 -m sglang.launch_server \
-    --model-path Qwen/Qwen3-8B \
-    --quantization mxfp4 \
-    --attention-backend fa3 \
-    --host 0.0.0.0 --port 30000 \
-    --mem-fraction-static 0.8 --tp-size 1
-```
-
-Requires SAIL SDK v2.2.0 or newer — the dual-level online path uses the `DualLevelQuantBatchMatmul` op, which ZhenWu 810E lacks. On the T-Head PPU backend `--quantization mxfp4` selects this W4A4 path.
-
-- Both weights and activations are quantized with a fine FP8 (E4M3) L0 block scale plus a coarser L1 scale, and the matmul runs via `ppu_dual_level_quant_matmul` (weight in FRACTAL_NZ). Dual-level captures per-block dynamic range better than a single UE8M0 (power-of-2) scale.
-- The packed-FP4 dtype for PPU ops must be resolved from the PPU FP4 x2 enum rather than the regular PyTorch dtype object.
-
-## Diffusion Model Quantization on T-Head PPU
-
-SGLang-Diffusion supports online MXFP8 quantization for diffusion models (such as Wan2.2) on T-Head PPUs. MXFP8 requires SAIL SDK v2.2.0 or newer and ZhenWu M890.
-
-### Online MXFP8 Quantization
-
-Online quantization dynamically quantizes FP16/BF16 weights to MXFP8 at load time. Pass `--quantization mxfp8` to enable it.
-
-```bash Command
-# Start the diffusion server with online MXFP8 quantization
-sglang serve \
-  --model-path Wan-AI/Wan2.2-T2V-A14B-Diffusers \
-  --quantization mxfp8 \
-  --num-gpus 4
-```
-
-```bash Command
-# One-shot generation
-sglang generate \
-  --model-path Wan-AI/Wan2.2-T2V-A14B-Diffusers \
-  --quantization mxfp8 \
-  --prompt "a beautiful sunset over the mountains" \
-  --save-output
-```
-
-### Pre-Quantized Diffusion Checkpoints
-
-QLean-for-SAIL offline conversion targets LLM and MoE checkpoints; diffusion model recipes are not included. To use an offline-quantized diffusion checkpoint, use a pre-quantized checkpoint with a compatible `quantization_config` in `config.json`, or use the online MXFP8 path above. For pre-quantized checkpoints available on ModelScope, see the [T-HEAD organization](https://modelscope.cn/organization/T-HEAD).
+Check the [supported models and quantization formats](/docs/hardware-platforms/t-head-ppus/reference/support_models) for your model and device before serving a converted checkpoint. QLean conversion support and SGLang-for-SAIL serving support depend on the checkpoint format.

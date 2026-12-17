@@ -16,23 +16,7 @@ This page reports Ring-SP performance on T-Head PPU with PyTorch-for-SAIL (PyTor
 - Framework command: `sglang generate`
 - Runtime: PyTorch-for-SAIL (PyTorch 2.10.0)
 
-## Generate Commands
-
-### Baseline (`u1r1`)
-
-```bash
-sglang generate --model-path /path/to/Wan2.1-T2V-1.3B-Diffusers \
-    --prompt "a cat is playing piano" --num-gpus 1 --ring-degree 1 \
-    --save-output
-```
-
-### Ring-SP (`u1r2`)
-
-```bash
-sglang generate --model-path /path/to/Wan2.1-T2V-1.3B-Diffusers \
-    --prompt "a cat is playing piano" --num-gpus 2 --ring-degree 2 \
-    --save-output
-```
+The results below cover the setup listed above. Exact launch commands for these measurements are unavailable in the linked public sources.
 
 ## Benchmarks
 

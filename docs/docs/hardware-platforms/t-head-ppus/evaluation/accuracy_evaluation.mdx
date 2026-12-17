@@ -20,147 +20,28 @@ This document describes how to perform accuracy evaluation for SGLang models run
 Ensure sufficient disk space before proceeding. The Docker image requires at least **30GB** of free space. If you need to download model weights, check the model size at [ModelScope](https://www.modelscope.cn/models) to reserve enough space.
 </Warning>
 
-First, launch the SGLang environment using the provided container image:
-
-<Tabs>
-  <Tab title="ZhenWu 810E">
-
-```shell Command
-export IMAGE=pkg.flytiger-eco.com/docker_release/sglang:release-v0.5.23-20261123-cuda13.0.0-sdk2.2.1-ba98b34
-
-docker run -it --rm --privileged --network=host --ipc=host --shm-size=16g \
-    --device=/dev/alixpu --device=/dev/alixpu_ctl \
-    --volume ~/.cache/:/root/.cache/ \
-    --entrypoint=bash \
-    $IMAGE
-```
-
-  </Tab>
-</Tabs>
+Start the SGLang container using the [FlyTiger installation commands](/docs/hardware-platforms/t-head-ppus/getting-started/installation#flytiger-installation-commands).
 
 ---
 
 ## Using EvalScope
 
-[EvalScope](https://github.com/modelscope/evalscope) is a comprehensive model evaluation framework from ModelScope, supporting both accuracy evaluation and performance stress testing.
+[EvalScope](https://github.com/modelscope/evalscope) evaluates models through an OpenAI-compatible API.
 
 ### Install EvalScope
 
-```shell Command
-# Method 1: Installing via pip
-pip install evalscope
-
-# Method 2: Installing from source
-git clone https://github.com/modelscope/evalscope.git
-cd evalscope/
-pip install -e .
-```
+Follow the [EvalScope installation guide](https://evalscope.readthedocs.io/en/latest/get_started/installation.html) in the environment where you will run the evaluation client.
 
 ### Online Text Model Testing
 
-This section covers online evaluation scenarios where the SGLang server is already running.
-
-#### Start SGLang Server
-
-```shell Command
-# Set HuggingFace mirror (if network access is restricted)
-export HF_ENDPOINT=https://hf-mirror.com
-
-# Start text model server
-sglang serve --model-path /path/to/Qwen2.5-7B-Instruct --attention-backend fa3 --host 0.0.0.0 --port 30000 &
-```
-
-For more details of SGLang server, refer to the [T-Head PPU Quick Start](/docs/hardware-platforms/t-head-ppus/getting-started/quick_start)
-
-#### Execute Accuracy Evaluation
-
-Use sgl-eval for GSM8K and MMLU. It owns the datasets, chat prompts and graders. EvalScope remains available for the other benchmarks below:
-
-```shell Command
-pip install sgl-eval
-sgl-eval run gsm8k \
- --model /path/to/Qwen2.5-7B-Instruct \
- --base-url http://localhost:30000/v1 \
- --num-examples 10 --max-tokens 2048
-```
-
-The run directory contains `metrics.json` and per-example predictions. Use the model name reported by `/v1/models`.
-
-#### Common Datasets for Online Evaluation
-
-```shell Command
-# MMLU
-sgl-eval run mmlu \
- --model /path/to/Qwen2.5-7B-Instruct \
- --base-url http://localhost:30000/v1 --max-tokens 2048
-
-# CEval (Chinese evaluation)
-evalscope eval \
- --model /path/to/Qwen2.5-7B-Instruct \
- --api-url http://localhost:30000/v1 \
- --api-key EMPTY \
- --eval-type openai_api \
- --datasets ceval
-
-# MATH-500
-evalscope eval \
- --model /path/to/Qwen2.5-7B-Instruct \
- --api-url http://localhost:30000/v1 \
- --api-key EMPTY \
- --eval-type openai_api \
- --datasets math_500
-
-# HumanEval (code generation)
-evalscope eval \
- --model /path/to/Qwen2.5-7B-Instruct \
- --api-url http://localhost:30000/v1 \
- --api-key EMPTY \
- --eval-type openai_api \
- --datasets humaneval
-```
+Use the [T-Head PPU Quick Start](/docs/hardware-platforms/t-head-ppus/getting-started/quick_start) to launch SGLang with the text model you want to evaluate.
+Use the served model name reported by `/v1/models` and the server's `/v1` API base URL when following
+[Evaluate Online Model APIs](https://evalscope.readthedocs.io/en/latest/get_started/basic_usage.html#evaluate-online-model-apis). That guide includes a GSM8K example. For MMLU, see the [MMLU benchmark settings](https://evalscope.readthedocs.io/en/latest/benchmarks/mmlu.html).
 
 ### Online Multimodal Model Testing
 
-#### Start Multimodal Model Server
-
-```shell Command
-# Start multimodal model server (Qwen2.5-VL-7B-Instruct)
-# Multimodal models require both --attention-backend and --mm-attention-backend
-sglang serve --model-path /path/to/Qwen2.5-VL-7B-Instruct \
-    --attention-backend fa3 \
-    --mm-attention-backend fa3_mm \
-    --host 0.0.0.0 --port 30000 &
-```
-
-#### Execute Multimodal Accuracy Evaluation
-
-```shell Command
-# MMBench (multimodal evaluation)
-evalscope eval \
- --model /path/to/Qwen2.5-VL-7B-Instruct \
- --api-url http://localhost:30000/v1 \
- --api-key EMPTY \
- --eval-type openai_api \
- --datasets mm_bench
-
-# MMMU (multimodal comprehensive understanding)
-evalscope eval \
- --model /path/to/Qwen2.5-VL-7B-Instruct \
- --api-url http://localhost:30000/v1 \
- --api-key EMPTY \
- --eval-type openai_api \
- --datasets mmmu
-
-# HallusionBench (hallucination evaluation)
-evalscope eval \
- --model /path/to/Qwen2.5-VL-7B-Instruct \
- --api-url http://localhost:30000/v1 \
- --api-key EMPTY \
- --eval-type openai_api \
- --datasets hallusion_bench
-```
-
-For more details, refer to the [EvalScope documentation](https://evalscope.readthedocs.io/).
+Start SGLang with a vision-language model such as Qwen2.5-VL-7B-Instruct. Use the same online API setup
+with that model's served name and select a vision benchmark such as [MMStar](https://evalscope.readthedocs.io/en/latest/benchmarks/mm_star.html).
 
 ---
 
@@ -184,30 +65,24 @@ For more details, refer to the [EvalScope documentation](https://evalscope.readt
 When using EvalScope commands without specifying a dataset or model path, it will attempt to download automatically, which may encounter an SSL certificate verification error:
 
 ```text
-  File "/usr/local/python3.11.14/lib/python3.11/site-packages/requests/sessions.py", line 605, in get
+  File "requests/sessions.py", line 605, in get
     return self.request("GET", url, **kwargs)
            ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
-  File "/usr/local/python3.11.14/lib/python3.11/site-packages/requests/sessions.py", line 592, in request
+  File "requests/sessions.py", line 592, in request
     resp = self.send(prep, **send_kwargs)
            ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
-  File "/usr/local/python3.11.14/lib/python3.11/site-packages/requests/sessions.py", line 706, in send
+  File "requests/sessions.py", line 706, in send
     r = adapter.send(request, **kwargs)
         ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
-  File "/usr/local/python3.11.14/lib/python3.11/site-packages/requests/adapters.py", line 676, in send
+  File "requests/adapters.py", line 676, in send
     raise SSLError(e, request=request)
 requests.exceptions.SSLError: HTTPSConnectionPool(host='www.modelscope.cn', port=443): Max retries exceeded with url: /api/v1/datasets/AI-ModelScope/ceval (Caused by SSLError(SSLCertVerificationError(1, '[SSL: CERTIFICATE_VERIFY_FAILED] certificate verify failed: self-signed certificate in certificate chain (_ssl.c:1016)')))
-[ERROR] 2026-05-13-02:20:01 (PID:876, Device:-1, RankID:-1) ERR99999 UNKNOWN application exception
+[ERROR] 2025-01-01-00:00:00 (PID:12345, Device:-1, RankID:-1) ERR99999 UNKNOWN application exception
 ```
 
-**Temporary workaround (test only):**
-Navigate to `/usr/local/python3.11.14/lib/python3.11/site-packages/requests/sessions.py`, find the `class Session` definition, and set `self.verify = False`.
+**Use a trusted CA bundle.**
 
-<Warning>
-This **disables TLS certificate validation globally** for the Python `requests` library. Use it **only as a temporary diagnostic step** in isolated test environments — never in production.
-</Warning>
-
-**Stable solution:**
-The error is caused by a corporate TLS proxy injecting a self-signed certificate. Point `requests` to the proxy's CA bundle:
+If your network uses a TLS inspection proxy, obtain its trusted CA bundle from your administrator and configure Requests to use it.
 
 ```shell
 # Obtain the CA certificate from your network administrator
@@ -219,17 +94,17 @@ export REQUESTS_CA_BUNDLE=/path/to/your-proxy-ca-bundle.crt
 This is a common workaround for corporate proxy environments. If it does not resolve your issue, consult your IT department — proxy configurations vary across organizations.
 </Note>
 
-If you cannot obtain the CA certificate, download datasets manually as shown in [Download Dataset Error](#download-dataset-error) below.
+If the evaluation host cannot access the dataset, follow [Download Dataset Error](#download-dataset-error).
 
 ### EvalScope Request Retry Timeout
 
 If EvalScope keeps retrying requests with errors like:
 
 ```text
-2026-06-22 03:09:03 - evalscope - WARNING: Attempt 4 / 5 failed: ....... Retrying...
-2026-06-22 03:09:14 - evalscope - INFO: Evaluating[ceval]   0%| 0/520 [Elapsed: 02:00 < Remaining: ?, ?it/s]
-2026-06-22 03:09:19,557 - openai._base_client - INFO: Retrying request to /chat/completions in 0.447260 seconds
-2026-06-22 03:09:26,088 - openai._base_client - INFO: Retrying request to /chat/completions in 0.992551 seconds
+2025-01-01 00:00:03 - evalscope - WARNING: Attempt 4 / 5 failed: ....... Retrying...
+2025-01-01 00:00:14 - evalscope - INFO: Evaluating[ceval]   0%| 0/520 [Elapsed: 02:00 < Remaining: ?, ?it/s]
+2025-01-01 00:00:19,557 - openai._base_client - INFO: Retrying request to /chat/completions in 0.447260 seconds
+2025-01-01 00:00:26,088 - openai._base_client - INFO: Retrying request to /chat/completions in 0.992551 seconds
 ```
 
 This is usually caused by the HTTP proxy intercepting requests to the local SGLang server. Disable the proxy with:
@@ -243,21 +118,6 @@ unset HTTPS_PROXY
 
 ### Download Dataset Error
 
-For this error
-
-```text
-root@localhost:/home/# wget https://www.modelscope.cn/datasets/evalscope/MMStar/resolve/master/MMStar.tsv
---2026-05-12 12:08:01--  https://www.modelscope.cn/datasets/evalscope/MMStar/resolve/master/MMStar.tsv
-Connecting to <PROXY_IP>:<PROXY_PORT>... connected.
-ERROR: cannot verify www.modelscope.cn's certificate, issued by ‘<CERT_ISSUER>’:
-  Self-signed certificate encountered.
-To connect to www.modelscope.cn insecurely, use `--no-check-certificate`.
-```
-
-You can add `--no-check-certificate`
-
-```bash
-wget https://www.modelscope.cn/datasets/evalscope/MMStar/resolve/master/MMStar.tsv --no-check-certificate
-```
+If a dataset download fails certificate verification, install the trusted CA in the downloading machine's trust store. If you cannot update the trust store on the evaluation host, download the dataset from a machine that can verify the server certificate and copy the file to the evaluation environment.
 
 For additional assistance, refer to [SGLang GitHub Issues](https://github.com/sgl-project/sglang/issues).

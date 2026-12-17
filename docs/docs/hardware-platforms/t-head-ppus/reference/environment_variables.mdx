@@ -3,219 +3,57 @@ title: "Environment Variables"
 metatags:
     description: "Reference commonly used T-Head PPU environment variables for configuring SGLang runtime behavior."
 ---
-SGLang supports various environment variables related to T-Head PPU that can be used to configure its runtime behavior.
-This document provides a list of commonly used environment variables and aims to stay updated over time.
+The version and source for each setting are shown below. Defaults tied to the
+[v0.5.23 source snapshot](https://github.com/t-head/sglang-for-sail/blob/159722fa5791c43fd3c14e48a5b605bdfc42faa3/python/sglang/srt/environ.py) describe that revision. Values in the recipe tables are examples to adapt to your deployment.
 
-For the complete list of general SGLang environment variables, see the
-[SGLang official documentation](https://docs.sglang.io/docs/references/environment_variables).
+For general SGLang settings, see the [upstream environment variable reference](/docs/references/environment_variables).
 
 ## SGLang-for-SAIL specific variables
 
-These variables activate PPU-specific optimizations. The table is maintained in the
-[SGLang-for-SAIL User Guide](https://www.flytiger-eco.com/docs_center/doc_detail/index.html?projectId=6&chapterId=91).
-
-<table>
-  <thead>
-    <tr>
-      <th>Environment Variable</th>
-      <th>Description</th>
-      <th>Default Value</th>
-    </tr>
-  </thead>
-  <tbody>
-    <tr>
-      <td><code>SGLANG_SAIL_USE_ACEXT_CUDA</code></td>
-      <td>Whether to use the ACEXT backend to compute GEMM and MoE (ZhenWu 810E only).</td>
-      <td><code>false</code></td>
-    </tr>
-    <tr>
-      <td><code>SGLANG_SAIL_NORMAL_DISPATCH_TIMEOUT</code></td>
-      <td>Dispatch timeout threshold of DeepEP <code>normal</code> mode.</td>
-      <td><code>1000</code></td>
-    </tr>
-    <tr>
-      <td><code>SGLANG_SAIL_FUSEDMOE_OPT</code></td>
-      <td>Whether to enable the FusedMoE optimization; affects the MoE backend selection.</td>
-      <td><code>false</code></td>
-    </tr>
-    <tr>
-      <td><code>SGLANG_SAIL_FUSEDMOE_MAX_TOKENS</code></td>
-      <td>Token threshold for enabling the ACEXT backend when <code>SGLANG_SAIL_FUSEDMOE_OPT=1</code>.</td>
-      <td><code>32768</code></td>
-    </tr>
-    <tr>
-      <td><code>SGLANG_SAIL_BF16_INDEXER</code></td>
-      <td>Whether the DSA indexer uses the BF16 type.</td>
-      <td><code>false</code></td>
-    </tr>
-    <tr>
-      <td><code>SGLANG_SAIL_PLA_CUDA</code></td>
-      <td>Whether GDN uses the PPU-optimized operator implementation; affects Qwen3.x / Qwen3-Next models.</td>
-      <td><code>true</code></td>
-    </tr>
-    <tr>
-      <td><code>SYNC_TOKEN_IDS_ACROSS_TP</code></td>
-      <td><strong>Must</strong> be set to <code>1</code> when using DeepEP within a single node.</td>
-      <td><code>false</code></td>
-    </tr>
-    <tr>
-      <td><code>SGLANG_DG_CACHE_DIR</code></td>
-      <td>Cache directory for deep_gemm JIT compilation. Set it to a persistent path to avoid recompilation when switching containers.</td>
-      <td><code>~/.cache/deep_gemm</code></td>
-    </tr>
-    <tr>
-      <td><code>SGLANG_SORT_PAGE</code></td>
-      <td>Force sorting of free pages in KVPoolAllocator. Off by default.</td>
-      <td><code>false</code></td>
-    </tr>
-  </tbody>
-</table>
+| Environment variable | Purpose | Default | Version and source |
+| --- | --- | --- | --- |
+| `SGLANG_SAIL_USE_ACEXT_CUDA` | Selects ACEXT for GEMM and MoE. Follow the model recipe for the device and checkpoint. | `false` | v0.5.23 · [FlyTiger guide §3.2](https://www.flytiger-eco.com/docs_center/doc_detail/index.html?projectId=6&documentId=11685) and [source](https://github.com/t-head/sglang-for-sail/blob/159722fa5791c43fd3c14e48a5b605bdfc42faa3/python/sglang/srt/environ.py#L2278-L2280) |
+| `SGLANG_SAIL_NORMAL_DISPATCH_TIMEOUT` | Sets the DeepEP normal-mode dispatch timeout threshold. | `1000` | v0.5.23 · [FlyTiger guide §3.2](https://www.flytiger-eco.com/docs_center/doc_detail/index.html?projectId=6&documentId=11685) and [source](https://github.com/t-head/sglang-for-sail/blob/159722fa5791c43fd3c14e48a5b605bdfc42faa3/python/sglang/srt/environ.py#L2315-L2316) |
+| `SGLANG_SAIL_FUSEDMOE_OPT` | Enables the FusedMoE backend selection optimization. | `false` | v0.5.21 · [FlyTiger v0.5.21 guide](https://www.flytiger-eco.com/docs_center/doc_detail/index.html?projectId=6&documentId=11682)<br/>v0.5.23 · [source](https://github.com/t-head/sglang-for-sail/blob/159722fa5791c43fd3c14e48a5b605bdfc42faa3/python/sglang/srt/environ.py#L2278-L2279) |
+| `SGLANG_SAIL_FUSEDMOE_MAX_TOKENS` | Sets the ACEXT token threshold when `SGLANG_SAIL_FUSEDMOE_OPT=1`. | `32768` | v0.5.21 · [FlyTiger v0.5.21 guide](https://www.flytiger-eco.com/docs_center/doc_detail/index.html?projectId=6&documentId=11682)<br/>v0.5.23 · [source](https://github.com/t-head/sglang-for-sail/blob/159722fa5791c43fd3c14e48a5b605bdfc42faa3/python/sglang/srt/environ.py#L2278-L2279) |
+| `SGLANG_SAIL_BF16_INDEXER` | Enables a BF16 DSA indexer for matching model and KV cache configurations. | `false` | v0.5.23 · [FlyTiger guide §3.2](https://www.flytiger-eco.com/docs_center/doc_detail/index.html?projectId=6&documentId=11685) and [source](https://github.com/t-head/sglang-for-sail/blob/159722fa5791c43fd3c14e48a5b605bdfc42faa3/python/sglang/srt/environ.py#L2315-L2316) |
+| `SGLANG_SAIL_PLA_CUDA` | Enables the PPU PLA path for GDN. | `true` on PPU | v0.5.23 · [FlyTiger guide §3.2](https://www.flytiger-eco.com/docs_center/doc_detail/index.html?projectId=6&documentId=11685) and [source](https://github.com/t-head/sglang-for-sail/blob/159722fa5791c43fd3c14e48a5b605bdfc42faa3/python/sglang/srt/environ.py#L2336-L2342) |
+| `SYNC_TOKEN_IDS_ACROSS_TP` | Synchronizes sampled token IDs across tensor-parallel ranks. Use `1` with single-node DeepEP. | `false` | v0.5.23 · [FlyTiger guide §3.2](https://www.flytiger-eco.com/docs_center/doc_detail/index.html?projectId=6&documentId=11685) and [sampler](https://github.com/t-head/sglang-for-sail/blob/159722fa5791c43fd3c14e48a5b605bdfc42faa3/python/sglang/srt/layers/sampler.py#L81) |
+| `SGLANG_DG_CACHE_DIR` | Selects the DeepGEMM JIT cache directory. Use a persistent path to reuse compiled kernels across containers. | `$SGLANG_CACHE_DIR/deep_gemm` (normally `~/.cache/sglang/deep_gemm`) | v0.5.23 · [FlyTiger guide §3.2](https://www.flytiger-eco.com/docs_center/doc_detail/index.html?projectId=6&documentId=11685) and [source](https://github.com/t-head/sglang-for-sail/blob/159722fa5791c43fd3c14e48a5b605bdfc42faa3/python/sglang/srt/environ.py#L1419-L1429) |
+| `SGLANG_SORT_PAGE` | Sorts free KV cache pages outside PD mode. | `false` | v0.5.23 · [FlyTiger guide §3.2](https://www.flytiger-eco.com/docs_center/doc_detail/index.html?projectId=6&documentId=11685) and [source](https://github.com/t-head/sglang-for-sail/blob/159722fa5791c43fd3c14e48a5b605bdfc42faa3/python/sglang/srt/environ.py#L2274-L2275) |
 
 ## Directly Used in SGLang
 
-<table>
-  <thead>
-    <tr>
-      <th>Environment Variable</th>
-      <th>Description</th>
-      <th>Default Value</th>
-    </tr>
-  </thead>
-  <tbody>
-    <tr>
-      <td><code>SGLANG_DEEPEP_NUM_MAX_DISPATCH_TOKENS_PER_RANK</code></td>
-      <td>The maximum number of dispatched tokens on each rank.</td>
-      <td><code>128</code></td>
-    </tr>
-  </tbody>
-</table>
+| Environment variable | Purpose | Default | Version and source |
+| --- | --- | --- | --- |
+| `SGLANG_DEEPEP_NUM_MAX_DISPATCH_TOKENS_PER_RANK` | Caps token dispatch per rank in DeepEP low-latency mode. | `128` | v0.5.23 · [source](https://github.com/t-head/sglang-for-sail/blob/159722fa5791c43fd3c14e48a5b605bdfc42faa3/python/sglang/srt/environ.py#L1485) and [DeepEP dispatcher](https://github.com/t-head/sglang-for-sail/blob/159722fa5791c43fd3c14e48a5b605bdfc42faa3/python/sglang/srt/layers/moe/token_dispatcher/deepep.py#L468) |
 
 ## Profiling
 
-Used by the built-in PyTorch Profiler — see
-[Performance Profiling](/docs/hardware-platforms/t-head-ppus/optimization/profiling).
+See [Performance Profiling](/docs/hardware-platforms/t-head-ppus/optimization/profiling) for trace collection.
 
-<table>
-  <thead>
-    <tr>
-      <th>Environment Variable</th>
-      <th>Description</th>
-      <th>Default Value</th>
-    </tr>
-  </thead>
-  <tbody>
-    <tr>
-      <td><code>SGLANG_TORCH_PROFILER_DIR</code></td>
-      <td>Output directory for profiler trace files.</td>
-      <td><code>/tmp</code></td>
-    </tr>
-    <tr>
-      <td><code>SGLANG_PROFILE_WITH_STACK</code></td>
-      <td>Record Python call stacks in profiler traces. An explicit <code>false</code> here or in the API parameter disables it.</td>
-      <td><code>true</code></td>
-    </tr>
-    <tr>
-      <td><code>SGLANG_PROFILE_RECORD_SHAPES</code></td>
-      <td>Record operator input shapes in profiler traces. An explicit <code>false</code> here or in the API parameter disables it.</td>
-      <td><code>true</code></td>
-    </tr>
-  </tbody>
-</table>
-
-## Used in DeepEP T-Head
-
-<table>
-  <thead>
-    <tr>
-      <th>Environment Variable</th>
-      <th>Description</th>
-      <th>Default Value</th>
-    </tr>
-  </thead>
-  <tbody>
-    <tr>
-      <td><code>DEEPEP_NORMAL_LONG_SEQ_PER_ROUND_TOKENS</code></td>
-      <td>Enable long-sequence token pipelining in dispatch stage. Indicates <br/> the number of tokens transmitted per round on each rank.</td>
-      <td><code>8192</code></td>
-    </tr>
-    <tr>
-      <td><code>DEEPEP_NORMAL_LONG_SEQ_ROUND</code></td>
-      <td>Enable long-sequence token pipelining in dispatch stage. Indicates <br/> the number of rounds transmitted on each rank.</td>
-      <td><code>1</code></td>
-    </tr>
-    <tr>
-      <td><code>DEEPEP_NORMAL_COMBINE_ENABLE_LONG_SEQ</code></td>
-      <td>Enable long-sequence token pipelining in combine stage. <br/> The value <code>0</code> means disabled.</td>
-      <td><code>0</code></td>
-    </tr>
-    <tr>
-      <td><code>MOE_ENABLE_TOPK_NEG_ONE</code></td>
-      <td>Needs to be enabled when the expert ID to be processed by <br/> DEEPEP contains -1.</td>
-      <td><code>0</code></td>
-    </tr>
-    <tr>
-      <td><code>DEEP_NORMAL_MODE_USE_INT8_QUANT</code></td>
-      <td>
-        <strong>Deprecated — will be removed in a future release.</strong>
-        <br/>
-        When set to <code>1</code>, quantizes intermediate activations to INT8 in
-        <br/>the DeepEP dispatch operator during normal mode, reducing communication
-        <br/>volume for W8A8-quantized MoE models. This variable will become a no-op;
-        <br/>the quantization behavior will be inferred automatically.
-      </td>
-      <td><code>0</code></td>
-    </tr>
-  </tbody>
-</table>
+| Environment variable | Purpose | Default | Version and source |
+| --- | --- | --- | --- |
+| `SGLANG_TORCH_PROFILER_DIR` | Directory for profiler traces when the request does not supply an output directory. | `/tmp` | v0.5.23 · [source](https://github.com/t-head/sglang-for-sail/blob/159722fa5791c43fd3c14e48a5b605bdfc42faa3/python/sglang/srt/environ.py#L491) and [profiler manager](https://github.com/t-head/sglang-for-sail/blob/159722fa5791c43fd3c14e48a5b605bdfc42faa3/python/sglang/srt/managers/scheduler_components/profiler_manager.py#L131) |
+| `SGLANG_PROFILE_WITH_STACK` | Controls Python stack recording. The API and environment setting must both allow it. | `true` | v0.5.23 · [profiling controls](https://github.com/t-head/sglang-for-sail/blob/159722fa5791c43fd3c14e48a5b605bdfc42faa3/python/sglang/srt/managers/tokenizer_control_mixin.py#L408-L421) |
+| `SGLANG_PROFILE_RECORD_SHAPES` | Controls recording of operator input shapes. The API and environment setting must both allow it. | `true` | v0.5.23 · [profiling controls](https://github.com/t-head/sglang-for-sail/blob/159722fa5791c43fd3c14e48a5b605bdfc42faa3/python/sglang/srt/managers/tokenizer_control_mixin.py#L408-L421) |
 
 ## Mooncake (PD KV cache transfer)
 
-Set these variables on each prefill and decode service when you use Mooncake for PD KV cache transfer on T-Head PPUs.
-They appear in the per-model best-practice P/D launch commands.
+These examples come from the prefill and decode launch commands. For the Mooncake PPU wheel, see
+[Disaggregation of Diffusion Pipeline](/docs/hardware-platforms/t-head-ppus/diffusion/disaggregation).
 
-| Environment variable | Example value | Description |
-| --- | --- | --- |
-| `MC_LOG_LEVEL` | `TRACE` | Mooncake transfer-engine log level. |
-| `MC_NUM_QP_PER_EP` | `4` | Number of RDMA queue pairs per endpoint. |
-| `MC_TE_METRIC` | `1` | Enables transfer-engine metrics collection. |
+| Environment variable | Purpose | Example value | Version and source |
+| --- | --- | --- | --- |
+| `MC_LOG_LEVEL` | Sets the Mooncake transfer-engine log level. | `TRACE` | v0.5.23 recipe · [FlyTiger GLM-5.3 recipe](https://www.flytiger-eco.com/docs_center/doc_detail/index.html?projectId=7&chapterId=235) |
+| `MC_NUM_QP_PER_EP` | Sets the number of RDMA queue pairs per endpoint. | `4` | v0.5.23 recipe · [FlyTiger GLM-5.3 recipe](https://www.flytiger-eco.com/docs_center/doc_detail/index.html?projectId=7&chapterId=235) |
+| `MC_TE_METRIC` | Enables Mooncake transfer-engine metrics. | `1` | v0.5.23 recipe · [FlyTiger GLM-5.3 recipe](https://www.flytiger-eco.com/docs_center/doc_detail/index.html?projectId=7&chapterId=235) |
 
-For the Mooncake PPU wheel install, see [Disaggregation of Diffusion Pipeline](/docs/hardware-platforms/t-head-ppus/diffusion/disaggregation).
+## Network Interfaces
 
-## Others
+Set each variable to the interface used by the corresponding runtime on your hosts.
 
-<table>
-  <thead>
-    <tr>
-      <th>Environment Variable</th>
-      <th>Description</th>
-      <th>Default Value</th>
-    </tr>
-  </thead>
-  <tbody>
-    <tr>
-      <td><code>STREAMS_PER_DEVICE</code></td>
-      <td>Configures the maximum number of streams for the stream pool.</td>
-      <td><code>32</code></td>
-    </tr>
-    <tr>
-      <td><code>PYTORCH_PPU_ALLOC_CONF</code></td>
-      <td>Controls the behavior of the cache allocator. <br/>This variable changes memory usage and may cause performance fluctuations.</td>
-      <td></td>
-    </tr>
-    <tr>
-      <td><code>ALIXPU_LAUNCH_BLOCKING</code></td>
-      <td>Controls whether synchronous mode is enabled during operator execution.</td>
-      <td><code>0</code></td>
-    </tr>
-    <tr>
-      <td><code>NCCL_SOCKET_IFNAME</code></td>
-      <td>Configures the name of the network interface used for <br/>NCCL communication.</td>
-      <td></td>
-    </tr>
-    <tr>
-      <td><code>GLOO_SOCKET_IFNAME</code></td>
-      <td>Configures the network interface name for GLOO communication.</td>
-      <td></td>
-    </tr>
-  </tbody>
-</table>
+| Environment variable | Purpose | Example value | Version and source |
+| --- | --- | --- | --- |
+| `NCCL_SOCKET_IFNAME` | Selects the network interface for NCCL communication. | `eth0` | v0.5.23 recipe · [FlyTiger GLM-5.3 recipe](https://www.flytiger-eco.com/docs_center/doc_detail/index.html?projectId=7&chapterId=235) |
+| `GLOO_SOCKET_IFNAME` | Selects the network interface for Gloo communication. | `eth0` | v0.5.23 recipe · [FlyTiger GLM-5.3 recipe](https://www.flytiger-eco.com/docs_center/doc_detail/index.html?projectId=7&chapterId=235) |

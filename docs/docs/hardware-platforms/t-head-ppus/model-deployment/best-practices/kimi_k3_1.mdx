@@ -13,7 +13,7 @@ Benchmark commands on this page use the `release/v0.5.23` entry points (`sglang.
 <Note>
 This page focuses on optimal configuration and benchmark results for Kimi-K3.1 on the T-Head PPU. For environment setup, model weight download, feature configuration, and deployment instructions, see the [Kimi-K3.1 Model Tutorial](/docs/hardware-platforms/t-head-ppus/model-deployment/tutorials/kimi_k3_1).
 
-All commands and performance data on this page are extracted from the T-Head official best practices and are measured with **SGLang-for-SAIL v0.5.23** (image `pkg.flytiger-eco.com/docker_release/sglang:release-v0.5.23-20261123-cuda13.0.0-sdk2.2.1-ba98b34`, measured 2026-11-23). ZhenWu M890 only. MXFP4 W4A4/W4A8/W4A16 layouts; MegaMoE paths require ZhenWu M890 or newer.
+The deployment configurations and performance data are based on the [T-Head Kimi-K3.1 best practice](https://www.flytiger-eco.com/docs_center/doc_detail/index.html?projectId=7&chapterId=233). T-Head measured performance with **SGLang-for-SAIL v0.5.23** (image `pkg.flytiger-eco.com/docker_release/sglang:release-v0.5.23-20261123-cuda13.0.0-sdk2.2.1-ba98b34`, measured 2026-11-23). FlyTiger documents MXFP4 W4A4/W4A8/W4A16 on ZhenWu M890 and MXFP4 W4A16 on ZhenWu 810E. MegaMoE paths require ZhenWu M890 or newer.
 </Note>
 
 ### Recommended Server Configuration
@@ -56,90 +56,15 @@ This page provides the optimal configuration and instructions for running Kimi-K
 
 ###### 1.2.2.1.1 server command
 
-```shell
-HEAD_ADDR=100.81.2.14:20000
-PORT=30000
-NODE_ID=0 # corresponds to different node ranks: 0,1
 
-# mxfp4-w4a4 / mxfp4-w4a8 / mxfp4-w4a16
-MODEL_PATH=<path-to-Kimi-K3.1-Pro>
+Use the matching configuration in the [FlyTiger recipe](https://www.flytiger-eco.com/docs_center/doc_detail/index.html?projectId=7&chapterId=233) for the commands for this measurement.
 
-# Optional; set to the actual NIC if needed
-export NCCL_SOCKET_IFNAME=eth0
-export GLOO_SOCKET_IFNAME=eth0
-
-export SGLANG_JIT_DEEPGEMM_PRECOMPILE=0
-export SGLANG_K3_FUSED_FRONT=0
-
-# w4a8
-export SGLANG_SAIL_DEEPGEMM_MXFP4_W4A8=1
-export SGLANG_OPT_DEEPGEMM_MEGA_MOE_NUM_MAX_TOKENS_PER_RANK=2048
-
-export SGLANG_PP_LAYER_PARTITION=47,46
-export SGLANG_PP_LAST_STAGE_STREAM_ORDERING=1
-
-export SGLANG_WARMUP_TIMEOUT=3600
-
-# max_total_num_tokens, max batch size, and memory utilization can be adjusted as needed
-sglang serve --model-path ${MODEL_PATH} --trust-remote-code \
-  --tp-size 8 --attn-cp-size 8 --enable-prefill-cp --cp-strategy interleave \
-  --ep-size 8 --moe-a2a-backend megamoe \
-  --pp-size 2 --pp-async-batch-depth 1 \
-  --nnodes 2 --node-rank ${NODE_ID} \
-  --dist-init-addr ${HEAD_ADDR} --host 0.0.0.0 --port ${PORT} \
-  --max-total-tokens 101024 --max-running-requests 96 --mem-fraction-static 0.98 \
-  --disable-radix-cache \
-  --attention-backend dsa --dsa-prefill-backend flashmla_sparse --dsa-decode-backend flashmla_kv --linear-attn-backend flashkda \
-  --watchdog-timeout 3600 --served-model-name Kimi-K3.1
-```
 
 ###### 1.2.2.1.2 client command
 
-```shell
-#!/bin/bash
-# Long-input prefill benchmark (short sequences): input 4k / 16k, output 1, concurrency 1; the 32k tier was not tested
-set -euo pipefail
 
-PORT=30000
-CONCURRENCY=1
-OUTPUT_LEN=1
-NUM_PROMPTS=10          # 10 prompts per round at concurrency 1; adjust as needed
-RESULT_DIR="./bench_results"
+Use the matching configuration in the [FlyTiger recipe](https://www.flytiger-eco.com/docs_center/doc_detail/index.html?projectId=7&chapterId=233) for the commands for this measurement.
 
-MODEL=$(curl -s http://0.0.0.0:$PORT/v1/models | python3 -c "import sys,json; print(json.load(sys.stdin)['data'][0]['id'])")
-echo "Model: ${MODEL}, Concurrency: ${CONCURRENCY}, Port: ${PORT}"
-
-mkdir -p "${RESULT_DIR}"
-
-for INPUT_LEN in 4000 16000 64000 100000; do
-    echo "=================================================="
-    echo "Input: ${INPUT_LEN}, Output: ${OUTPUT_LEN}, Concurrency: ${CONCURRENCY}"
-    echo "=================================================="
-
-    python3 -m sglang.benchmark.serving \
-        --backend sglang \
-        --host 127.0.0.1 \
-        --port ${PORT} \
-        --model "$MODEL" \
-        --trust-remote-code \
-        --dataset-name random-ids \
-        --random-input-len ${INPUT_LEN} \
-        --random-output-len ${OUTPUT_LEN} \
-        --num-prompts ${NUM_PROMPTS} \
-        --max-concurrency ${CONCURRENCY} \
-        --random-range-ratio 1 \
-        --request-rate inf \
-        --warmup-requests 1 \
-        --flush-cache \
-        --tokenize-prompt \
-        --output-file result.jsonl
-
-    echo "Result saved to result.jsonl"
-done
-
-echo "All benchmarks done."
-
-```
 
 ###### 1.2.2.1.3 Performance Results
 
@@ -158,92 +83,15 @@ Measured on the platform (SGLang 0.5.23, MXFP4-W4A8, 2 nodes, 16 cards, throughp
 
 ###### 1.2.3.1.1 server command
 
-```shell
-HEAD_ADDR=100.81.2.14:20000
-PORT=30000
-NODE_ID=0 # corresponds to different node ranks: 0,1,2,3
 
-# mxfp4-w4a4 / mxfp4-w4a8 / mxfp4-w4a16
-MODEL_PATH=<path-to-Kimi-K3.1-Pro>
+Use the matching configuration in the [FlyTiger recipe](https://www.flytiger-eco.com/docs_center/doc_detail/index.html?projectId=7&chapterId=233) for the commands for this measurement.
 
-# Optional; set to the actual NIC if needed
-export NCCL_SOCKET_IFNAME=eth0
-export GLOO_SOCKET_IFNAME=eth0
-
-export SGLANG_JIT_DEEPGEMM_PRECOMPILE=0
-export SGLANG_K3_FUSED_FRONT=0
-
-# w4a8
-export SGLANG_SAIL_DEEPGEMM_MXFP4_W4A8=1
-export SGLANG_OPT_DEEPGEMM_MEGA_MOE_NUM_MAX_TOKENS_PER_RANK=2048
-
-export SGLANG_WARMUP_TIMEOUT=3600
-
-# max batch size and memory utilization can be adjusted as needed
-sglang serve --model-path ${MODEL_PATH} --trust-remote-code \
-  --tp-size 32 \
-  --dp-size 4 --enable-dp-attention --enable-dp-lm-head \
-  --ep-size 32 --moe-a2a-backend megamoe \
-  --nnodes 4 --node-rank ${NODE_ID} \
-  --dist-init-addr ${HEAD_ADDR} --host 0.0.0.0 --port ${PORT} \
-  --max-running-requests 128 --mem-fraction-static 0.7 \
-  --disable-radix-cache --cuda-graph-backend-prefill disabled \
-  --attention-backend dsa --dsa-prefill-backend flashmla_sparse --dsa-decode-backend flashmla_kv --linear-attn-backend flashkda \
-  --enable-shared-experts-attn-tp \
-  --watchdog-timeout 3600 --served-model-name Kimi-K3.1
-```
 
 ###### 1.2.3.1.2 client command
 
-```shell
-#!/bin/bash
-# Decode benchmark (2 rows of the performance table): 16/1000 conc64, 4000/1500 conc64
-set -euo pipefail
 
-PORT=30000
-RESULT_DIR="./bench_results"
+Use the matching configuration in the [FlyTiger recipe](https://www.flytiger-eco.com/docs_center/doc_detail/index.html?projectId=7&chapterId=233) for the commands for this measurement.
 
-MODEL=$(curl -s http://0.0.0.0:$PORT/v1/models | python3 -c "import sys,json; print(json.load(sys.stdin)['data'][0]['id'])")
-echo "Model: ${MODEL}, Port: ${PORT}"
-
-mkdir -p "${RESULT_DIR}"
-
-# Each line = one row of the performance table: input output concurrency
-for CASE in "16 1000 64" "4000 1500 64"; do
-    set -- ${CASE}
-    INPUT_LEN=$1
-    OUTPUT_LEN=$2
-    CONCURRENCY=$3
-    NUM_PROMPTS=$((CONCURRENCY * 10))
-
-    echo "=================================================="
-    echo "Input: ${INPUT_LEN}, Output: ${OUTPUT_LEN}, Concurrency: ${CONCURRENCY}"
-    echo "=================================================="
-
-    python3 -m sglang.benchmark.serving \
-        --backend sglang \
-        --host 127.0.0.1 \
-        --port ${PORT} \
-        --model "$MODEL" \
-        --trust-remote-code \
-        --dataset-name random-ids \
-        --random-input-len ${INPUT_LEN} \
-        --random-output-len ${OUTPUT_LEN} \
-        --num-prompts ${NUM_PROMPTS} \
-        --max-concurrency ${CONCURRENCY} \
-        --random-range-ratio 1 \
-        --request-rate inf \
-        --warmup-requests 1 \
-        --flush-cache \
-        --tokenize-prompt \
-        --output-file result.jsonl
-
-    echo "Result saved to result.jsonl"
-done
-
-echo "All benchmarks done."
-
-```
 
 ###### 1.2.3.1.3 Performance Results
 
@@ -258,95 +106,15 @@ Measured on the platform (SGLang 0.5.23, MXFP4, 4 nodes, 32 cards, throughput re
 
 ###### 1.2.3.2.1 server command
 
-```shell
-HEAD_ADDR=100.81.2.14:20000
-PORT=30000
-NODE_ID=0 # corresponds to different node ranks: 0,1,2,3
 
-# mxfp4-w4a4 / mxfp4-w4a8 / mxfp4-w4a16
-MODEL_PATH=<path-to-Kimi-K3.1-Pro>
+Use the matching configuration in the [FlyTiger recipe](https://www.flytiger-eco.com/docs_center/doc_detail/index.html?projectId=7&chapterId=233) for the commands for this measurement.
 
-DFLASH_PATH=<path-to-DFLASH>
-
-# Optional; set to the actual NIC if needed
-export NCCL_SOCKET_IFNAME=eth0
-export GLOO_SOCKET_IFNAME=eth0
-
-export SGLANG_JIT_DEEPGEMM_PRECOMPILE=0
-export SGLANG_K3_FUSED_FRONT=0
-
-# w4a8
-export SGLANG_SAIL_DEEPGEMM_MXFP4_W4A8=1
-export SGLANG_OPT_DEEPGEMM_MEGA_MOE_NUM_MAX_TOKENS_PER_RANK=2048
-
-export SGLANG_WARMUP_TIMEOUT=3600
-
-# max batch size and memory utilization can be adjusted as needed
-sglang serve --model-path ${MODEL_PATH} --trust-remote-code \
-  --tp-size 32 \
-  --dp-size 4 --enable-dp-attention --enable-dp-lm-head \
-  --ep-size 32 --moe-a2a-backend megamoe \
-  --nnodes 4 --node-rank ${NODE_ID} \
-  --dist-init-addr ${HEAD_ADDR} --host 0.0.0.0 --port ${PORT} \
-  --max-running-requests 128 --mem-fraction-static 0.7 \
-  --disable-radix-cache --cuda-graph-backend-prefill disabled \
-  --attention-backend dsa --dsa-prefill-backend flashmla_sparse --dsa-decode-backend flashmla_kv --linear-attn-backend flashkda \
-  --enable-shared-experts-attn-tp \
-  --watchdog-timeout 3600 --served-model-name Kimi-K3.1 \
-  --speculative-algorithm DFLASH --speculative-draft-model-path ${DFLASH_PATH} --speculative-draft-attention-backend flashmla --speculative-num-draft-tokens 6 --enable-linear-replayssm-spec
-```
 
 ###### 1.2.3.2.2 client command
 
-```shell
-#!/bin/bash
-# Decode benchmark (2 rows of the performance table): 16/1000 conc64, 4000/1500 conc64
-set -euo pipefail
 
-PORT=30000
-RESULT_DIR="./bench_results"
+Use the matching configuration in the [FlyTiger recipe](https://www.flytiger-eco.com/docs_center/doc_detail/index.html?projectId=7&chapterId=233) for the commands for this measurement.
 
-MODEL=$(curl -s http://0.0.0.0:$PORT/v1/models | python3 -c "import sys,json; print(json.load(sys.stdin)['data'][0]['id'])")
-echo "Model: ${MODEL}, Port: ${PORT}"
-
-mkdir -p "${RESULT_DIR}"
-
-# Each line = one row of the performance table: input output concurrency
-for CASE in "16 1000 64" "4000 1500 64"; do
-    set -- ${CASE}
-    INPUT_LEN=$1
-    OUTPUT_LEN=$2
-    CONCURRENCY=$3
-    NUM_PROMPTS=$((CONCURRENCY * 10))
-
-    echo "=================================================="
-    echo "Input: ${INPUT_LEN}, Output: ${OUTPUT_LEN}, Concurrency: ${CONCURRENCY}"
-    echo "=================================================="
-
-    python3 -m sglang.benchmark.serving \
-        --backend sglang \
-        --host 127.0.0.1 \
-        --port ${PORT} \
-        --model "$MODEL" \
-        --trust-remote-code \
-        --dataset-name random-ids \
-        --random-input-len ${INPUT_LEN} \
-        --random-output-len ${OUTPUT_LEN} \
-        --num-prompts ${NUM_PROMPTS} \
-        --max-concurrency ${CONCURRENCY} \
-        --random-range-ratio 1 \
-        --request-rate inf \
-        --warmup-requests 1 \
-        --flush-cache \
-        --tokenize-prompt \
-        --output-file result.jsonl
-
-    echo "Result saved to result.jsonl"
-done
-
-echo "All benchmarks done."
-
-```
 
 ###### 1.2.3.2.3 Performance Results
 
@@ -365,148 +133,27 @@ Measured on the platform (SGLang 0.5.23, MXFP4, DFLASH, 4 nodes, 32 cards, throu
 
 **Prefill node (CP8-EP8-PP2)**
 
-```shell
-HEAD_ADDR=100.81.2.14:20000
-PORT=30000
-NODE_ID=0 # corresponds to different node ranks: 0,1
 
-# mxfp4-w4a4 / mxfp4-w4a8 / mxfp4-w4a16
-MODEL_PATH=<path-to-Kimi-K3.1-Pro>
+Use the matching configuration in the [FlyTiger recipe](https://www.flytiger-eco.com/docs_center/doc_detail/index.html?projectId=7&chapterId=233) for the commands for this measurement.
 
-# Optional; set to the actual NIC if needed
-export NCCL_SOCKET_IFNAME=eth0
-export GLOO_SOCKET_IFNAME=eth0
-
-export SGLANG_JIT_DEEPGEMM_PRECOMPILE=0
-export SGLANG_K3_FUSED_FRONT=0
-
-# w4a8
-export SGLANG_SAIL_DEEPGEMM_MXFP4_W4A8=1
-export SGLANG_OPT_DEEPGEMM_MEGA_MOE_NUM_MAX_TOKENS_PER_RANK=2048
-
-export SGLANG_PP_LAYER_PARTITION=47,46
-export SGLANG_PP_LAST_STAGE_STREAM_ORDERING=1
-
-export SGLANG_WARMUP_TIMEOUT=3600
-
-# max_total_num_tokens, max batch size, and memory utilization can be adjusted as needed
-sglang serve --model-path ${MODEL_PATH} --trust-remote-code \
-  --tp-size 8 --attn-cp-size 8 --enable-prefill-cp --cp-strategy interleave \
-  --ep-size 8 --moe-a2a-backend megamoe \
-  --pp-size 2 --pp-async-batch-depth 1 \
-  --nnodes 2 --node-rank ${NODE_ID} \
-  --dist-init-addr ${HEAD_ADDR} --host 0.0.0.0 --port ${PORT} \
-  --max-total-tokens 101024 --max-running-requests 96 --mem-fraction-static 0.98 \
-  --disable-radix-cache \
-  --attention-backend dsa --dsa-prefill-backend flashmla_sparse --dsa-decode-backend flashmla_kv --linear-attn-backend flashkda \
-  --watchdog-timeout 3600 --served-model-name Kimi-K3.1 \
-  --disaggregation-mode prefill --disaggregation-ib-device mlx5_bond_0,mlx5_bond_1,mlx5_bond_2,mlx5_bond_3
-```
 
 **Decode node (TP32-DP4-EP32)**
 
-```shell
-HEAD_ADDR=100.81.2.14:20000
-PORT=30000
-NODE_ID=0 # corresponds to different node ranks: 0,1,2,3
 
-# mxfp4-w4a4 / mxfp4-w4a8 / mxfp4-w4a16
-MODEL_PATH=<path-to-Kimi-K3.1-Pro>
+Use the matching configuration in the [FlyTiger recipe](https://www.flytiger-eco.com/docs_center/doc_detail/index.html?projectId=7&chapterId=233) for the commands for this measurement.
 
-# Optional; set to the actual NIC if needed
-export NCCL_SOCKET_IFNAME=eth0
-export GLOO_SOCKET_IFNAME=eth0
-
-export SGLANG_JIT_DEEPGEMM_PRECOMPILE=0
-export SGLANG_K3_FUSED_FRONT=0
-
-# w4a8
-export SGLANG_SAIL_DEEPGEMM_MXFP4_W4A8=1
-export SGLANG_OPT_DEEPGEMM_MEGA_MOE_NUM_MAX_TOKENS_PER_RANK=2048
-
-export SGLANG_WARMUP_TIMEOUT=3600
-
-# max batch size and memory utilization can be adjusted as needed
-sglang serve --model-path ${MODEL_PATH} --trust-remote-code \
-  --tp-size 32 \
-  --dp-size 4 --enable-dp-attention --enable-dp-lm-head \
-  --ep-size 32 --moe-a2a-backend megamoe \
-  --nnodes 4 --node-rank ${NODE_ID} \
-  --dist-init-addr ${HEAD_ADDR} --host 0.0.0.0 --port ${PORT} \
-  --max-running-requests 128 --mem-fraction-static 0.7 \
-  --disable-radix-cache --cuda-graph-backend-prefill disabled \
-  --attention-backend dsa --dsa-prefill-backend flashmla_sparse --dsa-decode-backend flashmla_kv --linear-attn-backend flashkda \
-  --enable-shared-experts-attn-tp \
-  --watchdog-timeout 3600 --served-model-name Kimi-K3.1 \
-  --disaggregation-mode decode --disaggregation-ib-device mlx5_bond_0,mlx5_bond_1,mlx5_bond_2,mlx5_bond_3
-```
 
 **Router**
 
-```shell
-# The router runs on the Prefill Node0 node
-PREFILL_NODE=<prefill node0 ip>
-PREFILL_PORT=<prefill node0 port> # service port set on the P node, e.g. 30000
-DECODE_NODE=<decode node0 ip>
-DECODE_PORT=<decode node0 port> # service port set on the D node, e.g. 30000
-PORT=7000 # router service port
 
-# Starting the router service requires specifying the service endpoints of the Prefill Node and Decode Node
-python -m sglang_router.launch_router --pd-disaggregation \
-  --host 0.0.0.0 --mini-lb \
-  --port ${PORT} --prefill "http://$PREFILL_NODE:$PREFILL_PORT" \
-  --decode "http://$DECODE_NODE:$DECODE_PORT"
-```
+Use the matching configuration in the [FlyTiger recipe](https://www.flytiger-eco.com/docs_center/doc_detail/index.html?projectId=7&chapterId=233) for the commands for this measurement.
+
 
 ###### 1.2.4.1.2 client command
 
-```shell
-#!/bin/bash
-# P/D E2E benchmark (3 rows of the performance table): 4000/1500, 8000/1000, 64000/1500, concurrency 48
-set -euo pipefail
 
-PORT=7000 # points to the router service port (in a P/D deployment the client targets the router, not the Prefill/Decode service ports)
-RESULT_DIR="./bench_results"
+Use the matching configuration in the [FlyTiger recipe](https://www.flytiger-eco.com/docs_center/doc_detail/index.html?projectId=7&chapterId=233) for the commands for this measurement.
 
-MODEL=$(curl -s http://0.0.0.0:$PORT/v1/models | python3 -c "import sys,json; print(json.load(sys.stdin)['data'][0]['id'])")
-echo "Model: ${MODEL}, Port: ${PORT}"
-
-mkdir -p "${RESULT_DIR}"
-
-for CASE in "4000 1500 48" "8000 1000 48" "64000 1500 48"; do
-    set -- ${CASE}
-    INPUT_LEN=$1
-    OUTPUT_LEN=$2
-    CONCURRENCY=$3
-    echo "=================================================="
-    echo "Input: ${INPUT_LEN}, Output: ${OUTPUT_LEN}, Concurrency: ${CONCURRENCY}"
-    echo "=================================================="
-    NUM_PROMPTS=$((CONCURRENCY * 10))
-
-    python3 -m sglang.benchmark.serving \
-        --backend sglang \
-        --host 127.0.0.1 \
-        --port ${PORT} \
-        --model "$MODEL" \
-        --trust-remote-code \
-        --dataset-name random-ids \
-        --random-input-len ${INPUT_LEN} \
-        --random-output-len ${OUTPUT_LEN} \
-        --num-prompts ${NUM_PROMPTS} \
-        --max-concurrency ${CONCURRENCY} \
-        --random-range-ratio 1 \
-        --request-rate inf \
-        --warmup-requests 1 \
-        --flush-cache \
-        --tokenize-prompt \
-        --output-file result.jsonl
-
-    echo "Result saved to result.jsonl"
-done
-
-echo "All benchmarks done."
-
-```
 
 ###### 1.2.4.1.3 Performance Results
 
@@ -522,6 +169,7 @@ Measured on the platform (SGLang 0.5.23, MXFP4-W4A8, 6 nodes, 48 cards, throughp
 
 <Note>
 The P/D disaggregation transfer configuration in Section 2.2.4 only applies to InfiniBand RDMA NICs; adjust the configuration accordingly if you use EIC NICs.
+</Note>
 
 ### Model weights
 
@@ -546,89 +194,15 @@ The P/D disaggregation transfer configuration in Section 2.2.4 only applies to I
 
 ###### 2.2.2.1.1 server command
 
-```shell
-HEAD_ADDR=100.81.2.14:20000
-PORT=30000
-NODE_ID=0 # corresponds to different node ranks: 0,1
 
-# mxfp4-w4a16
-MODEL_PATH=<path-to-Kimi-K3.1-Pro>
+Use the matching configuration in the [FlyTiger recipe](https://www.flytiger-eco.com/docs_center/doc_detail/index.html?projectId=7&chapterId=233) for the commands for this measurement.
 
-# Optional; set to the actual NIC if needed
-export NCCL_SOCKET_IFNAME=eth0
-export GLOO_SOCKET_IFNAME=eth0
-
-export SGLANG_JIT_DEEPGEMM_PRECOMPILE=0
-
-# w4a16
-export SGLANG_SAIL_DEEPGEMM_MXFP4_W4A16=1
-
-export SGLANG_PP_LAYER_PARTITION=24,23,23,23
-export SGLANG_PP_LAST_STAGE_STREAM_ORDERING=1
-
-export SGLANG_WARMUP_TIMEOUT=3600
-
-# max_total_num_tokens, max batch size, and memory utilization can be adjusted as needed
-sglang serve --model-path ${MODEL_PATH} --trust-remote-code \
-  --tp-size 8 \
-  --attn-cp-size 8 --enable-prefill-cp --cp-strategy interleave \
-  --pp-size 4 --pp-async-batch-depth 1 \
-  --nnodes 2 --node-rank ${NODE_ID} \
-  --dist-init-addr ${HEAD_ADDR} --host 0.0.0.0 --port ${PORT} \
-  --max-total-tokens 101024 --max-running-requests 96 --mem-fraction-static 0.98 \
-  --disable-radix-cache \
-  --attention-backend dsa --dsa-prefill-backend flashmla_sparse --dsa-decode-backend flashmla_kv --linear-attn-backend flashkda \
-  --watchdog-timeout 3600 --served-model-name Kimi-K3.1 \
-  --moe-runner-backend deep_gemm
-```
 
 ###### 2.2.2.1.2 client command
 
-```shell
-#!/bin/bash
-# Long-input prefill benchmark (short sequences): input 4k / 16k, output 1, concurrency 1; the 32k tier was not tested
-set -euo pipefail
 
-PORT=30000
-CONCURRENCY=1
-OUTPUT_LEN=1
-NUM_PROMPTS=10          # 10 prompts per round at concurrency 1; adjust as needed
-RESULT_DIR="./bench_results"
+Use the matching configuration in the [FlyTiger recipe](https://www.flytiger-eco.com/docs_center/doc_detail/index.html?projectId=7&chapterId=233) for the commands for this measurement.
 
-MODEL=$(curl -s http://0.0.0.0:$PORT/v1/models | python3 -c "import sys,json; print(json.load(sys.stdin)['data'][0]['id'])")
-echo "Model: ${MODEL}, Concurrency: ${CONCURRENCY}, Port: ${PORT}"
-
-mkdir -p "${RESULT_DIR}"
-
-for INPUT_LEN in 4000 16000 64000 100000; do
-    echo "=================================================="
-    echo "Input: ${INPUT_LEN}, Output: ${OUTPUT_LEN}, Concurrency: ${CONCURRENCY}"
-    echo "=================================================="
-
-    python3 -m sglang.benchmark.serving \
-        --backend sglang \
-        --host 127.0.0.1 \
-        --port ${PORT} \
-        --model "$MODEL" \
-        --trust-remote-code \
-        --dataset-name random-ids \
-        --random-input-len ${INPUT_LEN} \
-        --random-output-len ${OUTPUT_LEN} \
-        --num-prompts ${NUM_PROMPTS} \
-        --max-concurrency ${CONCURRENCY} \
-        --random-range-ratio 1 \
-        --request-rate inf \
-        --warmup-requests 1 \
-        --flush-cache \
-        --tokenize-prompt \
-        --output-file result.jsonl
-
-    echo "Result saved to result.jsonl"
-done
-
-echo "All benchmarks done."
-
-```
 
 ###### 2.2.2.1.3 Performance Results
 
@@ -647,89 +221,15 @@ Measured on the platform (MXFP4-W4A16, 2 nodes, 32 cards, throughput reported pe
 
 ###### 2.2.3.1.1 server command
 
-```shell
-HEAD_ADDR=100.81.2.14:20000
-PORT=30000
-NODE_ID=0 # corresponds to different node ranks: 0,1
 
-# mxfp4-w4a16
-MODEL_PATH=<path-to-Kimi-K3.1-Pro>
+Use the matching configuration in the [FlyTiger recipe](https://www.flytiger-eco.com/docs_center/doc_detail/index.html?projectId=7&chapterId=233) for the commands for this measurement.
 
-# Optional; set to the actual NIC if needed
-export NCCL_SOCKET_IFNAME=eth0
-export GLOO_SOCKET_IFNAME=eth0
-
-export SGLANG_JIT_DEEPGEMM_PRECOMPILE=0
-
-# w4a16
-export SGLANG_SAIL_DEEPGEMM_MXFP4_W4A16=1
-
-export SGLANG_WARMUP_TIMEOUT=3600
-
-# max batch size and memory utilization can be adjusted as needed
-sglang serve --model-path ${MODEL_PATH} --trust-remote-code \
-  --tp-size 32 \
-  --ep-size 32 \
-  --nnodes 2 --node-rank ${NODE_ID} \
-  --dist-init-addr ${HEAD_ADDR} --host 0.0.0.0 --port ${PORT} \
-  --max-running-requests 128 --mem-fraction-static 0.9 \
-  --disable-radix-cache --cuda-graph-backend-prefill disabled \
-  --attention-backend dsa --dsa-prefill-backend flashmla_sparse --dsa-decode-backend flashmla_kv --linear-attn-backend flashkda \
-  --watchdog-timeout 3600 --served-model-name Kimi-K3.1 \
-  --moe-runner-backend deep_gemm
-```
 
 ###### 2.2.3.1.2 client command
 
-```shell
-#!/bin/bash
-# Decode benchmark (2 rows of the performance table): 16/1000 conc1, 4096/1500 conc1
-set -euo pipefail
 
-PORT=30000
-RESULT_DIR="./bench_results"
+Use the matching configuration in the [FlyTiger recipe](https://www.flytiger-eco.com/docs_center/doc_detail/index.html?projectId=7&chapterId=233) for the commands for this measurement.
 
-MODEL=$(curl -s http://0.0.0.0:$PORT/v1/models | python3 -c "import sys,json; print(json.load(sys.stdin)['data'][0]['id'])")
-echo "Model: ${MODEL}, Port: ${PORT}"
-
-mkdir -p "${RESULT_DIR}"
-
-# Each line = one row of the performance table: input output concurrency
-for CASE in "16 1000 32"; do
-    set -- ${CASE}
-    INPUT_LEN=$1
-    OUTPUT_LEN=$2
-    CONCURRENCY=$3
-    NUM_PROMPTS=$((CONCURRENCY * 10))
-
-    echo "=================================================="
-    echo "Input: ${INPUT_LEN}, Output: ${OUTPUT_LEN}, Concurrency: ${CONCURRENCY}"
-    echo "=================================================="
-
-    python3 -m sglang.benchmark.serving \
-        --backend sglang \
-        --host 127.0.0.1 \
-        --port ${PORT} \
-        --model "$MODEL" \
-        --trust-remote-code \
-        --dataset-name random-ids \
-        --random-input-len ${INPUT_LEN} \
-        --random-output-len ${OUTPUT_LEN} \
-        --num-prompts ${NUM_PROMPTS} \
-        --max-concurrency ${CONCURRENCY} \
-        --random-range-ratio 1 \
-        --request-rate inf \
-        --warmup-requests 1 \
-        --flush-cache \
-        --tokenize-prompt \
-        --output-file result.jsonl
-
-    echo "Result saved to result.jsonl"
-done
-
-echo "All benchmarks done."
-
-```
 
 ###### 2.2.3.1.3 Performance Results
 
@@ -743,92 +243,15 @@ Measured on the platform (MXFP4-W4A16, 2 nodes, 32 cards, throughput reported pe
 
 ###### 2.2.3.2.1 server command
 
-```shell
-HEAD_ADDR=100.81.2.14:20000
-PORT=30000
-NODE_ID=0 # corresponds to different node ranks: 0,1
 
-# mxfp4-w4a16
-MODEL_PATH=<path-to-Kimi-K3.1-Pro>
+Use the matching configuration in the [FlyTiger recipe](https://www.flytiger-eco.com/docs_center/doc_detail/index.html?projectId=7&chapterId=233) for the commands for this measurement.
 
-DFLASH_PATH=<path-to-DFLASH>
-
-# Optional; set to the actual NIC if needed
-export NCCL_SOCKET_IFNAME=eth0
-export GLOO_SOCKET_IFNAME=eth0
-
-export SGLANG_JIT_DEEPGEMM_PRECOMPILE=0
-
-# w4a16
-export SGLANG_SAIL_DEEPGEMM_MXFP4_W4A16=1
-
-export SGLANG_WARMUP_TIMEOUT=3600
-
-# max batch size and memory utilization can be adjusted as needed
-sglang serve --model-path ${MODEL_PATH} --trust-remote-code \
-  --tp-size 32 \
-  --ep-size 32 \
-  --nnodes 2 --node-rank ${NODE_ID} \
-  --dist-init-addr ${HEAD_ADDR} --host 0.0.0.0 --port ${PORT} \
-  --max-running-requests 128 --mem-fraction-static 0.7 \
-  --disable-radix-cache --cuda-graph-backend-prefill disabled \
-  --attention-backend dsa --dsa-prefill-backend flashmla_sparse --dsa-decode-backend flashmla_kv --linear-attn-backend flashkda \
-  --watchdog-timeout 3600 --served-model-name Kimi-K3.1 \
-  --moe-runner-backend deep_gemm \
-  --speculative-algorithm DFLASH --speculative-draft-model-path ${DFLASH_PATH} --speculative-draft-attention-backend flashmla --speculative-num-draft-tokens 6 --enable-linear-replayssm-spec
-```
 
 ###### 2.2.3.2.2 client command
 
-```shell
-#!/bin/bash
-# Decode benchmark (2 rows of the performance table): 16/1000 conc1, 4096/1500 conc1
-set -euo pipefail
 
-PORT=30000
-RESULT_DIR="./bench_results"
+Use the matching configuration in the [FlyTiger recipe](https://www.flytiger-eco.com/docs_center/doc_detail/index.html?projectId=7&chapterId=233) for the commands for this measurement.
 
-MODEL=$(curl -s http://0.0.0.0:$PORT/v1/models | python3 -c "import sys,json; print(json.load(sys.stdin)['data'][0]['id'])")
-echo "Model: ${MODEL}, Port: ${PORT}"
-
-mkdir -p "${RESULT_DIR}"
-
-# Each line = one row of the performance table: input output concurrency
-for CASE in "4000 1500 8"; do
-    set -- ${CASE}
-    INPUT_LEN=$1
-    OUTPUT_LEN=$2
-    CONCURRENCY=$3
-    NUM_PROMPTS=$((CONCURRENCY * 10))
-
-    echo "=================================================="
-    echo "Input: ${INPUT_LEN}, Output: ${OUTPUT_LEN}, Concurrency: ${CONCURRENCY}"
-    echo "=================================================="
-
-    python3 -m sglang.benchmark.serving \
-        --backend sglang \
-        --host 127.0.0.1 \
-        --port ${PORT} \
-        --model "$MODEL" \
-        --trust-remote-code \
-        --dataset-name random-ids \
-        --random-input-len ${INPUT_LEN} \
-        --random-output-len ${OUTPUT_LEN} \
-        --num-prompts ${NUM_PROMPTS} \
-        --max-concurrency ${CONCURRENCY} \
-        --random-range-ratio 1 \
-        --request-rate inf \
-        --warmup-requests 1 \
-        --flush-cache \
-        --tokenize-prompt \
-        --output-file result.jsonl
-
-    echo "Result saved to result.jsonl"
-done
-
-echo "All benchmarks done."
-
-```
 
 ###### 2.2.3.2.3 Performance Results
 
@@ -846,15 +269,269 @@ Measured on the platform (MXFP4-W4A16, 2 nodes, 32 cards, throughput reported pe
 
 **Prefill node (CP8-PP4)**
 
-```shell
+
+Use the matching configuration in the [FlyTiger recipe](https://www.flytiger-eco.com/docs_center/doc_detail/index.html?projectId=7&chapterId=233) for the commands for this measurement.
+
+
+**Decode node (TP32-EP32)**
+
+
+Use the matching configuration in the [FlyTiger recipe](https://www.flytiger-eco.com/docs_center/doc_detail/index.html?projectId=7&chapterId=233) for the commands for this measurement.
+
+
+**Router**
+
+
+Use the matching configuration in the [FlyTiger recipe](https://www.flytiger-eco.com/docs_center/doc_detail/index.html?projectId=7&chapterId=233) for the commands for this measurement.
+
+
+###### 2.2.4.1.2 client command
+
+
+Use the matching configuration in the [FlyTiger recipe](https://www.flytiger-eco.com/docs_center/doc_detail/index.html?projectId=7&chapterId=233) for the commands for this measurement.
+
+
+###### 2.2.4.1.3 Performance Results
+
+Measured on the platform (SGLang 0.5.23, MXFP4-W4A16, 4 nodes, 64 cards, throughput reported per card):
+
+| Prefill Parallelism | Decode Parallelism | Nodes-Cards | In / Out | Concurrency | Mean TTFT (ms) | Mean TPOT (ms) | Per-card Total Throughput (tok/s) | Per-card Output Throughput (tok/s) |
+| --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| CP8 PP4 | EP32 TP32 | 4-16 | 4000 / 1500 | 32 | 7922.96 | 116.99 | 14.85 | 8.10 |
+
+## Additional ZhenWu M890 commands from FlyTiger
+
+Source: [FlyTiger PPU best practice](https://www.flytiger-eco.com/docs_center/doc_detail/index.html?projectId=7&chapterId=233). Follow the hardware, software, and topology listed for the matching source section.
+Replace any angle-bracket placeholders in your local copy before running these source examples.
+
+### Server (1.2.2.1.1)
+
+```bash
 HEAD_ADDR=100.81.2.14:20000
 PORT=30000
-NODE_ID=0 # corresponds to different node ranks: 0,1
+NODE_ID=0 # 对应不同 node rank 0,1
+
+# mxfp4-w4a4 / mxfp4-w4a8 / mxfp4-w4a16
+MODEL_PATH=<path-to-Kimi-K3.1-Pro>
+
+# 可不设置，或设置对应网卡
+export NCCL_SOCKET_IFNAME=eth0
+export GLOO_SOCKET_IFNAME=eth0
+
+export SGLANG_JIT_DEEPGEMM_PRECOMPILE=0
+export SGLANG_K3_FUSED_FRONT=0
+
+# w4a8
+export SGLANG_SAIL_DEEPGEMM_MXFP4_W4A8=1
+export SGLANG_OPT_DEEPGEMM_MEGA_MOE_NUM_MAX_TOKENS_PER_RANK=2048
+
+export SGLANG_PP_LAYER_PARTITION=47,46
+export SGLANG_PP_LAST_STAGE_STREAM_ORDERING=1
+
+export SGLANG_WARMUP_TIMEOUT=3600
+
+# token 总数、max batch size、显存利用率，都可根据需要调整
+sglang serve --model-path ${MODEL_PATH} --trust-remote-code \
+  --tp-size 8 --attn-cp-size 8 --enable-prefill-cp --cp-strategy interleave \
+  --ep-size 8 --moe-a2a-backend megamoe \
+  --pp-size 2 --pp-async-batch-depth 1 \
+  --nnodes 2 --node-rank ${NODE_ID} \
+  --dist-init-addr ${HEAD_ADDR} --host 0.0.0.0 --port ${PORT} \
+  --max-total-tokens 101024 --max-running-requests 96 --mem-fraction-static 0.98 \
+  --disable-radix-cache \
+  --attention-backend dsa --dsa-prefill-backend flashmla_sparse --dsa-decode-backend flashmla_kv --linear-attn-backend flashkda \
+  --watchdog-timeout 3600 --served-model-name Kimi-K3.1
+```
+
+### Server (1.2.3.1.1)
+
+```bash
+HEAD_ADDR=100.81.2.14:20000
+PORT=30000
+NODE_ID=0 # 对应不同 node rank 0,1,2,3
+
+# mxfp4-w4a4 / mxfp4-w4a8 / mxfp4-w4a16
+MODEL_PATH=<path-to-Kimi-K3.1-Pro>
+
+# 可不设置，或设置对应网卡
+export NCCL_SOCKET_IFNAME=eth0
+export GLOO_SOCKET_IFNAME=eth0
+
+export SGLANG_JIT_DEEPGEMM_PRECOMPILE=0
+export SGLANG_K3_FUSED_FRONT=0
+
+# w4a8
+export SGLANG_SAIL_DEEPGEMM_MXFP4_W4A8=1
+export SGLANG_OPT_DEEPGEMM_MEGA_MOE_NUM_MAX_TOKENS_PER_RANK=2048
+
+export SGLANG_WARMUP_TIMEOUT=3600
+
+# max batch size、显存利用率，可根据需要调整
+sglang serve --model-path ${MODEL_PATH} --trust-remote-code \
+  --tp-size 32 \
+  --dp-size 4 --enable-dp-attention --enable-dp-lm-head \
+  --ep-size 32 --moe-a2a-backend megamoe \
+  --nnodes 4 --node-rank ${NODE_ID} \
+  --dist-init-addr ${HEAD_ADDR} --host 0.0.0.0 --port ${PORT} \
+  --max-running-requests 128 --mem-fraction-static 0.7 \
+  --disable-radix-cache --cuda-graph-backend-prefill disabled \
+  --attention-backend dsa --dsa-prefill-backend flashmla_sparse --dsa-decode-backend flashmla_kv --linear-attn-backend flashkda \
+  --enable-shared-experts-attn-tp \
+  --watchdog-timeout 3600 --served-model-name Kimi-K3.1
+```
+
+### Server (1.2.3.2.1)
+
+```bash
+HEAD_ADDR=100.81.2.14:20000
+PORT=30000
+NODE_ID=0 # 对应不同 node rank 0,1,2,3
+
+# mxfp4-w4a4 / mxfp4-w4a8 / mxfp4-w4a16
+MODEL_PATH=<path-to-Kimi-K3.1-Pro>
+
+DFLASH_PATH=<path-to-DFLASH>
+
+# 可不设置，或设置对应网卡
+export NCCL_SOCKET_IFNAME=eth0
+export GLOO_SOCKET_IFNAME=eth0
+
+export SGLANG_JIT_DEEPGEMM_PRECOMPILE=0
+export SGLANG_K3_FUSED_FRONT=0
+
+# w4a8
+export SGLANG_SAIL_DEEPGEMM_MXFP4_W4A8=1
+export SGLANG_OPT_DEEPGEMM_MEGA_MOE_NUM_MAX_TOKENS_PER_RANK=2048
+
+export SGLANG_WARMUP_TIMEOUT=3600
+
+# max batch size、显存利用率，可根据需要调整
+sglang serve --model-path ${MODEL_PATH} --trust-remote-code \
+  --tp-size 32 \
+  --dp-size 4 --enable-dp-attention --enable-dp-lm-head \
+  --ep-size 32 --moe-a2a-backend megamoe \
+  --nnodes 4 --node-rank ${NODE_ID} \
+  --dist-init-addr ${HEAD_ADDR} --host 0.0.0.0 --port ${PORT} \
+  --max-running-requests 128 --mem-fraction-static 0.7 \
+  --disable-radix-cache --cuda-graph-backend-prefill disabled \
+  --attention-backend dsa --dsa-prefill-backend flashmla_sparse --dsa-decode-backend flashmla_kv --linear-attn-backend flashkda \
+  --enable-shared-experts-attn-tp \
+  --watchdog-timeout 3600 --served-model-name Kimi-K3.1 \
+  --speculative-algorithm DFLASH --speculative-draft-model-path ${DFLASH_PATH} --speculative-draft-attention-backend flashmla --speculative-num-draft-tokens 6 --enable-linear-replayssm-spec
+```
+
+### Server (1.2.4.1.1)
+
+```bash
+HEAD_ADDR=100.81.2.14:20000
+PORT=30000
+NODE_ID=0 # 对应不同 node rank 0,1
+
+# mxfp4-w4a4 / mxfp4-w4a8 / mxfp4-w4a16
+MODEL_PATH=<path-to-Kimi-K3.1-Pro>
+
+# 可不设置，或设置对应网卡
+export NCCL_SOCKET_IFNAME=eth0
+export GLOO_SOCKET_IFNAME=eth0
+
+export SGLANG_JIT_DEEPGEMM_PRECOMPILE=0
+export SGLANG_K3_FUSED_FRONT=0
+
+# w4a8
+export SGLANG_SAIL_DEEPGEMM_MXFP4_W4A8=1
+export SGLANG_OPT_DEEPGEMM_MEGA_MOE_NUM_MAX_TOKENS_PER_RANK=2048
+
+export SGLANG_PP_LAYER_PARTITION=47,46
+export SGLANG_PP_LAST_STAGE_STREAM_ORDERING=1
+
+export SGLANG_WARMUP_TIMEOUT=3600
+
+# token 总数、max batch size、显存利用率，都可根据需要调整
+sglang serve --model-path ${MODEL_PATH} --trust-remote-code \
+  --tp-size 8 --attn-cp-size 8 --enable-prefill-cp --cp-strategy interleave \
+  --ep-size 8 --moe-a2a-backend megamoe \
+  --pp-size 2 --pp-async-batch-depth 1 \
+  --nnodes 2 --node-rank ${NODE_ID} \
+  --dist-init-addr ${HEAD_ADDR} --host 0.0.0.0 --port ${PORT} \
+  --max-total-tokens 101024 --max-running-requests 96 --mem-fraction-static 0.98 \
+  --disable-radix-cache \
+  --attention-backend dsa --dsa-prefill-backend flashmla_sparse --dsa-decode-backend flashmla_kv --linear-attn-backend flashkda \
+  --watchdog-timeout 3600 --served-model-name Kimi-K3.1 \
+  --disaggregation-mode prefill --disaggregation-ib-device mlx5_bond_0,mlx5_bond_1,mlx5_bond_2,mlx5_bond_3
+```
+
+### Server (1.2.4.1.1)
+
+```bash
+HEAD_ADDR=100.81.2.14:20000
+PORT=30000
+NODE_ID=0 # 对应不同 node rank 0,1,2,3
+
+# mxfp4-w4a4 / mxfp4-w4a8 / mxfp4-w4a16
+MODEL_PATH=<path-to-Kimi-K3.1-Pro>
+
+# 可不设置，或设置对应网卡
+export NCCL_SOCKET_IFNAME=eth0
+export GLOO_SOCKET_IFNAME=eth0
+
+export SGLANG_JIT_DEEPGEMM_PRECOMPILE=0
+export SGLANG_K3_FUSED_FRONT=0
+
+# w4a8
+export SGLANG_SAIL_DEEPGEMM_MXFP4_W4A8=1
+export SGLANG_OPT_DEEPGEMM_MEGA_MOE_NUM_MAX_TOKENS_PER_RANK=2048
+
+export SGLANG_WARMUP_TIMEOUT=3600
+
+# max batch size、显存利用率，可根据需要调整
+sglang serve --model-path ${MODEL_PATH} --trust-remote-code \
+  --tp-size 32 \
+  --dp-size 4 --enable-dp-attention --enable-dp-lm-head \
+  --ep-size 32 --moe-a2a-backend megamoe \
+  --nnodes 4 --node-rank ${NODE_ID} \
+  --dist-init-addr ${HEAD_ADDR} --host 0.0.0.0 --port ${PORT} \
+  --max-running-requests 128 --mem-fraction-static 0.7 \
+  --disable-radix-cache --cuda-graph-backend-prefill disabled \
+  --attention-backend dsa --dsa-prefill-backend flashmla_sparse --dsa-decode-backend flashmla_kv --linear-attn-backend flashkda \
+  --enable-shared-experts-attn-tp \
+  --watchdog-timeout 3600 --served-model-name Kimi-K3.1 \
+  --disaggregation-mode decode --disaggregation-ib-device mlx5_bond_0,mlx5_bond_1,mlx5_bond_2,mlx5_bond_3
+```
+
+### Router (1.2.4.1.1)
+
+```bash
+# router 运行在 Prefill Node0 节点
+PREFILL_NODE=<prefill node0 ip>
+PREFILL_PORT=<prefill node0 port> #P节点设置的服务端口，如30000
+DECODE_NODE=<decode node0 ip>
+DECODE_PORT=<decode node0 port> #D节点设置的服务端口，如30000
+PORT=7000 # router 服务端口
+
+# 启动router服务需要指明Prefill Node和Decode Node的服务接口
+python -m sglang_router.launch_router --pd-disaggregation \
+  --host 0.0.0.0 --mini-lb \
+  --port ${PORT} --prefill "http://$PREFILL_NODE:$PREFILL_PORT" \
+  --decode "http://$DECODE_NODE:$DECODE_PORT"
+```
+
+
+## Additional ZhenWu 810E commands from FlyTiger
+
+Source: [FlyTiger PPU best practice](https://www.flytiger-eco.com/docs_center/doc_detail/index.html?projectId=7&chapterId=233). Follow the hardware, software, and topology listed for the matching source section.
+Replace any angle-bracket placeholders in your local copy before running these source examples.
+
+### Server (2.2.2.1.1)
+
+```bash
+HEAD_ADDR=100.81.2.14:20000
+PORT=30000
+NODE_ID=0 # 对应不同 node rank 0,1
 
 # mxfp4-w4a16
 MODEL_PATH=<path-to-Kimi-K3.1-Pro>
 
-# Optional; set to the actual NIC if needed
+# 可不设置，或设置对应网卡
 export NCCL_SOCKET_IFNAME=eth0
 export GLOO_SOCKET_IFNAME=eth0
 
@@ -868,7 +545,116 @@ export SGLANG_PP_LAST_STAGE_STREAM_ORDERING=1
 
 export SGLANG_WARMUP_TIMEOUT=3600
 
-# max_total_num_tokens, max batch size, and memory utilization can be adjusted as needed
+# token 总数、max batch size、显存利用率，都可根据需要调整
+sglang serve --model-path ${MODEL_PATH} --trust-remote-code \
+  --tp-size 8 \
+  --attn-cp-size 8 --enable-prefill-cp --cp-strategy interleave \
+  --pp-size 4 --pp-async-batch-depth 1 \
+  --nnodes 2 --node-rank ${NODE_ID} \
+  --dist-init-addr ${HEAD_ADDR} --host 0.0.0.0 --port ${PORT} \
+  --max-total-tokens 101024 --max-running-requests 96 --mem-fraction-static 0.98 \
+  --disable-radix-cache \
+  --attention-backend dsa --dsa-prefill-backend flashmla_sparse --dsa-decode-backend flashmla_kv --linear-attn-backend flashkda \
+  --watchdog-timeout 3600 --served-model-name Kimi-K3.1 \
+  --moe-runner-backend deep_gemm
+```
+
+### Server (2.2.3.1.1)
+
+```bash
+HEAD_ADDR=100.81.2.14:20000
+PORT=30000
+NODE_ID=0 # 对应不同 node rank 0,1
+
+# mxfp4-w4a16
+MODEL_PATH=<path-to-Kimi-K3.1-Pro>
+
+# 可不设置，或设置对应网卡
+export NCCL_SOCKET_IFNAME=eth0
+export GLOO_SOCKET_IFNAME=eth0
+
+export SGLANG_JIT_DEEPGEMM_PRECOMPILE=0
+
+# w4a16
+export SGLANG_SAIL_DEEPGEMM_MXFP4_W4A16=1
+
+export SGLANG_WARMUP_TIMEOUT=3600
+
+# max batch size、显存利用率，可根据需要调整
+sglang serve --model-path ${MODEL_PATH} --trust-remote-code \
+  --tp-size 32 \
+  --ep-size 32 \
+  --nnodes 2 --node-rank ${NODE_ID} \
+  --dist-init-addr ${HEAD_ADDR} --host 0.0.0.0 --port ${PORT} \
+  --max-running-requests 128 --mem-fraction-static 0.9 \
+  --disable-radix-cache --cuda-graph-backend-prefill disabled \
+  --attention-backend dsa --dsa-prefill-backend flashmla_sparse --dsa-decode-backend flashmla_kv --linear-attn-backend flashkda \
+  --watchdog-timeout 3600 --served-model-name Kimi-K3.1 \
+  --moe-runner-backend deep_gemm
+```
+
+### Server (2.2.3.2.1)
+
+```bash
+HEAD_ADDR=100.81.2.14:20000
+PORT=30000
+NODE_ID=0 # 对应不同 node rank 0,1
+
+# mxfp4-w4a16
+MODEL_PATH=<path-to-Kimi-K3.1-Pro>
+
+DFLASH_PATH=<path-to-DFLASH>
+
+# 可不设置，或设置对应网卡
+export NCCL_SOCKET_IFNAME=eth0
+export GLOO_SOCKET_IFNAME=eth0
+
+export SGLANG_JIT_DEEPGEMM_PRECOMPILE=0
+
+# w4a16
+export SGLANG_SAIL_DEEPGEMM_MXFP4_W4A16=1
+
+export SGLANG_WARMUP_TIMEOUT=3600
+
+# max batch size、显存利用率，可根据需要调整
+sglang serve --model-path ${MODEL_PATH} --trust-remote-code \
+  --tp-size 32 \
+  --ep-size 32 \
+  --nnodes 2 --node-rank ${NODE_ID} \
+  --dist-init-addr ${HEAD_ADDR} --host 0.0.0.0 --port ${PORT} \
+  --max-running-requests 128 --mem-fraction-static 0.7 \
+  --disable-radix-cache --cuda-graph-backend-prefill disabled \
+  --attention-backend dsa --dsa-prefill-backend flashmla_sparse --dsa-decode-backend flashmla_kv --linear-attn-backend flashkda \
+  --watchdog-timeout 3600 --served-model-name Kimi-K3.1 \
+  --moe-runner-backend deep_gemm \
+  --speculative-algorithm DFLASH --speculative-draft-model-path ${DFLASH_PATH} --speculative-draft-attention-backend flashmla --speculative-num-draft-tokens 6 --enable-linear-replayssm-spec
+```
+
+### Server (2.2.4.1.1)
+
+```bash
+HEAD_ADDR=100.81.2.14:20000
+PORT=30000
+NODE_ID=0 # 对应不同 node rank 0,1
+
+# mxfp4-w4a16
+MODEL_PATH=<path-to-Kimi-K3.1-Pro>
+
+# 可不设置，或设置对应网卡
+export NCCL_SOCKET_IFNAME=eth0
+export GLOO_SOCKET_IFNAME=eth0
+
+export SGLANG_JIT_DEEPGEMM_PRECOMPILE=0
+
+# w4a16
+export SGLANG_SAIL_DEEPGEMM_MXFP4_W4A16=1
+
+export SGLANG_PP_LAYER_PARTITION=24,23,23,23
+export SGLANG_PP_LAST_STAGE_STREAM_ORDERING=1
+
+export SGLANG_WARMUP_TIMEOUT=3600
+
+# token 总数、max batch size、显存利用率，都可根据需要调整
 sglang serve --model-path ${MODEL_PATH} --trust-remote-code \
   --tp-size 8 \
   --attn-cp-size 8 --enable-prefill-cp --cp-strategy interleave \
@@ -883,17 +669,17 @@ sglang serve --model-path ${MODEL_PATH} --trust-remote-code \
   --disaggregation-mode prefill --disaggregation-ib-device mlx5_bond_0,mlx5_bond_1,mlx5_bond_2,mlx5_bond_3
 ```
 
-**Decode node (TP32-EP32)**
+### Server (2.2.4.1.1)
 
-```shell
+```bash
 HEAD_ADDR=100.81.2.14:20000
 PORT=30000
-NODE_ID=0 # corresponds to different node ranks: 0,1
+NODE_ID=0 # 对应不同 node rank 0,1
 
 # mxfp4-w4a16
 MODEL_PATH=<path-to-Kimi-K3.1-Pro>
 
-# Optional; set to the actual NIC if needed
+# 可不设置，或设置对应网卡
 export NCCL_SOCKET_IFNAME=eth0
 export GLOO_SOCKET_IFNAME=eth0
 
@@ -904,7 +690,7 @@ export SGLANG_SAIL_DEEPGEMM_MXFP4_W4A16=1
 
 export SGLANG_WARMUP_TIMEOUT=3600
 
-# max batch size and memory utilization can be adjusted as needed
+# max batch size、显存利用率，可根据需要调整
 sglang serve --model-path ${MODEL_PATH} --trust-remote-code \
   --tp-size 32 \
   --dp-size 4 --enable-dp-attention --enable-dp-lm-head \
@@ -918,77 +704,3 @@ sglang serve --model-path ${MODEL_PATH} --trust-remote-code \
   --moe-runner-backend deep_gemm \
   --disaggregation-mode decode --disaggregation-ib-device mlx5_bond_0,mlx5_bond_1,mlx5_bond_2,mlx5_bond_3
 ```
-
-**Router**
-
-```shell
-# The router runs on the Prefill Node0 node
-PREFILL_NODE=<prefill node0 ip>
-PREFILL_PORT=<prefill node0 port> # service port set on the P node, e.g. 30000
-DECODE_NODE=<decode node0 ip>
-DECODE_PORT=<decode node0 port> # service port set on the D node, e.g. 30000
-PORT=7000 # router service port
-
-# Starting the router service requires specifying the service endpoints of the Prefill Node and Decode Node
-python -m sglang_router.launch_router --pd-disaggregation \
-  --host 0.0.0.0 --mini-lb \
-  --port ${PORT} --prefill "http://$PREFILL_NODE:$PREFILL_PORT" \
-  --decode "http://$DECODE_NODE:$DECODE_PORT"
-```
-
-###### 2.2.4.1.2 client command
-
-```shell
-#!/bin/bash
-# Decode benchmark: input 16, output 1000, concurrency 32/64/128
-set -euo pipefail
-
-PORT=7000 # points to the router service port (in a P/D deployment the client targets the router, not the Prefill/Decode service ports)
-INPUT_LEN=4000
-OUTPUT_LEN=1500
-RESULT_DIR="./bench_results"
-
-MODEL=$(curl -s http://0.0.0.0:$PORT/v1/models | python3 -c "import sys,json; print(json.load(sys.stdin)['data'][0]['id'])")
-echo "Model: ${MODEL}, Port: ${PORT}"
-
-mkdir -p "${RESULT_DIR}"
-
-for CONCURRENCY in 32 64 128; do
-    echo "=================================================="
-    echo "Input: ${INPUT_LEN}, Output: ${OUTPUT_LEN}, Concurrency: ${CONCURRENCY}"
-    echo "=================================================="
-    NUM_PROMPTS=$((CONCURRENCY * 10))
-
-    python3 -m sglang.benchmark.serving \
-        --backend sglang \
-        --host 127.0.0.1 \
-        --port ${PORT} \
-        --model "$MODEL" \
-        --trust-remote-code \
-        --dataset-name random-ids \
-        --random-input-len ${INPUT_LEN} \
-        --random-output-len ${OUTPUT_LEN} \
-        --num-prompts ${NUM_PROMPTS} \
-        --max-concurrency ${CONCURRENCY} \
-        --random-range-ratio 1 \
-        --request-rate inf \
-        --warmup-requests 1 \
-        --flush-cache \
-        --tokenize-prompt \
-        --output-file result.jsonl
-
-    echo "Result saved to result.jsonl"
-done
-
-echo "All benchmarks done."
-
-```
-
-###### 2.2.4.1.3 Performance Results
-
-Measured on the platform (SGLang 0.5.23, MXFP4-W4A16, 4 nodes, 64 cards, throughput reported per card):
-
-| Prefill Parallelism | Decode Parallelism | Nodes-Cards | In / Out | Concurrency | Mean TTFT (ms) | Mean TPOT (ms) | Per-card Total Throughput (tok/s) | Per-card Output Throughput (tok/s) |
-| --- | --- | --- | --- | --- | --- | --- | --- | --- |
-| CP8 PP4 | EP32 TP32 | 4-16 | 4000 / 1500 | 32 | 7922.96 | 116.99 | 14.85 | 8.10 |
-</Note>

@@ -396,11 +396,7 @@ EntryClass = LlamaWrapper
 
 3. Install your package
 
-Run this inside your `sglang_custom_project` directory to install your code into the active Python environment:
-
-```bash Command
-pip install -e .
-```
+Follow the package installation step in [SGLang’s text-only external model example](/docs/supported-models/support_new_models#example-text-only-model).
 
 4. Update your `config.json`
 
@@ -415,14 +411,7 @@ Update the `config.json` under your HuggingFace model checkpoint directory so th
 
 5. Launch the server
 
-Set the environment variable before running the CLI:
-
-```bash Command
-export SGLANG_EXTERNAL_MODEL_PACKAGE=custom_llm
-python -m sglang.launch_server \
-    --model-path /path/to/Llama-3.1-8B-Instruct \
-    --port 8000
-```
+Follow the environment and launch steps in [Serving External Models via the Standard CLI](/docs/supported-models/support_new_models#serving-external-models-via-the-standard-cli).
 
 The `SGLANG_EXTERNAL_MODEL_PACKAGE` should be the parent folder name containing your model-related code. In this example, it should be `custom_llm`.
 
@@ -491,11 +480,7 @@ EntryClass = CustomQwen2VL
 
 **Note:** you don't need a separate `EntryClass` for the custom processor as long as you associate the processor with the specific model class.
 
-Install the package, update `config.json`, and launch:
-
-```bash Command
-pip install -e .
-```
+Update `config.json` with the external model class before launching the server.
 
 ```json Config
 {
@@ -504,16 +489,7 @@ pip install -e .
 }
 ```
 
-```bash Command
-export SGLANG_EXTERNAL_MODEL_PACKAGE=custom_vlm
-export SGLANG_EXTERNAL_MM_MODEL_ARCH=CustomQwen2VL
-export SGLANG_EXTERNAL_MM_PROCESSOR_PACKAGE=custom_vlm
-
-python -m sglang.launch_server \
-    --model-path /path/to/Qwen2-VL-2B-Instruct \
-    --port 8000 \
-    --enable-multimodal
-```
+Follow the launch sequence in [SGLang’s multimodal external model example](/docs/supported-models/support_new_models#example-multimodal-model).
 
 ## Documentation
 

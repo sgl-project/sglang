@@ -8,6 +8,9 @@ metatags:
 **Model support:** This model is supported in the T-Head [SGLang-for-SAIL](https://github.com/t-head/sglang-for-sail) fork (`release/v0.5.23`). The configuration, commands, and measurements on this page are based on `release/v0.5.23`; where upstream public SGLang `main` has newer behavior not yet adapted in `release/v0.5.23`, the `release/v0.5.23` usage is kept and the difference is noted.
 </Note>
 
+
+Source: [FlyTiger PPU best practice](https://www.flytiger-eco.com/docs_center/doc_detail/index.html?projectId=7&chapterId=245). Follow the hardware, software, and topology listed for the matching source section.
+
 Benchmark commands on this page use the `release/v0.5.23` entry points (`sglang.benchmark.serving` / `sglang.bench_serving`); upstream public SGLang `main` renamed `sglang.benchmark.serving` to `sglang.benchmark.server_traffic`.
 
 <Note>
@@ -45,71 +48,21 @@ This page focuses on optimal configuration and benchmark results for MiniMax-M3 
 
 ##### Model Deployment
 
-```bash Command
-# ============================================================
-# Before running, update the following variables:
-#   MODEL_PATH: path to the model weights directory
-# ============================================================
 
-export SGLANG_WARMUP_TIMEOUT=3600
-export TORCHINDUCTOR_WORKER_START=spawn
+Use the matching configuration in the [FlyTiger recipe](https://www.flytiger-eco.com/docs_center/doc_detail/index.html?projectId=7&chapterId=245) for the commands for this measurement.
 
-python3 -m sglang.launch_server \
-    --host 0.0.0.0 --port 9985 \
-    --disable-radix-cache --trust-remote-code \
-    --model-path ${MODEL_PATH} \
-    --tp-size 8 --mem-fraction-static 0.9 \
-    --dist-timeout 7200 --watchdog-timeout 7200 \
-    --attention-backend fa3 \
-    --moe-runner-backend deep_gemm \
-    --tool-call-parser auto --reasoning-parser auto
-```
 
 Decode with DP8+EP8 (same node topology):
 
-```bash Command
-sglang serve \
-  --host 0.0.0.0 --port 9985 \
-  --model-path ${MODEL_PATH} \
-  --tp-size 8 --ep-size 8 \
-  --attention-backend fa3 \
-  --mem-fraction-static 0.9 \
-  --disable-radix-cache \
-  --enable-dp-attention --dp-size 8 \
-  --trust-remote-code \
-  --dist-timeout 7200 --watchdog-timeout 7200 \
-  --reasoning-parser auto --tool-call-parser auto \
-  --moe-runner-backend deep_gemm
-```
+
+Use the matching configuration in the [FlyTiger recipe](https://www.flytiger-eco.com/docs_center/doc_detail/index.html?projectId=7&chapterId=245) for the commands for this measurement.
+
 
 ##### Benchmark
 
-```bash Command
-python3 -m sglang.bench_serving \
-    --max-concurrency 1 \
-    --dataset-name random \
-    --random-input-len 4000 --random-output-len 1 \
-    --random-range-ratio 1 \
-    --num-prompts 10 \
-    --host 127.0.0.1 --port 9985
 
-python3 -m sglang.bench_serving \
-    --max-concurrency 1 \
-    --dataset-name random \
-    --random-input-len 64000 --random-output-len 1 \
-    --random-range-ratio 1 \
-    --num-prompts 10 \
-    --host 127.0.0.1 --port 9985
+Use the matching configuration in the [FlyTiger recipe](https://www.flytiger-eco.com/docs_center/doc_detail/index.html?projectId=7&chapterId=245) for the commands for this measurement.
 
-# Decode DP8+EP8
-python3 -m sglang.bench_serving \
-    --max-concurrency 1 \
-    --dataset-name random \
-    --random-input-len 4096 --random-output-len 1500 \
-    --random-range-ratio 1 \
-    --num-prompts 10 \
-    --host 127.0.0.1 --port 9985
-```
 
 Platform-measured results (SGLang 0.5.23, BF16; throughput is per-card):
 
@@ -137,48 +90,15 @@ Platform-measured results (SGLang 0.5.23, BF16; throughput is per-card):
 
 ##### Model Deployment
 
-```bash Command
-# ============================================================
-# Before running, update the following variables:
-#   MODEL_PATH: path to the model weights directory
-# ============================================================
 
-export SGLANG_WARMUP_TIMEOUT=3600
-export TORCHINDUCTOR_WORKER_START=spawn
+Use the matching configuration in the [FlyTiger recipe](https://www.flytiger-eco.com/docs_center/doc_detail/index.html?projectId=7&chapterId=245) for the commands for this measurement.
 
-python3 -m sglang.launch_server \
-    --host 0.0.0.0 --port 9985 \
-    --disable-radix-cache --trust-remote-code \
-    --cuda-graph-backend-prefill disabled \
-    --cuda-graph-max-bs-decode 16 \
-    --disable-shared-experts-fusion \
-    --model-path ${MODEL_PATH} \
-    --tp-size 8 --mem-fraction-static 0.9 \
-    --dist-timeout 7200 --watchdog-timeout 7200 \
-    --attention-backend fa3 \
-    --moe-runner-backend deep_gemm \
-    --tool-call-parser auto --reasoning-parser auto
-```
 
 ##### Benchmark
 
-```bash Command
-python3 -m sglang.bench_serving \
-    --max-concurrency 1 \
-    --dataset-name random \
-    --random-input-len 4000 --random-output-len 1 \
-    --random-range-ratio 1 \
-    --num-prompts 10 \
-    --host 127.0.0.1 --port 9985
 
-python3 -m sglang.bench_serving \
-    --max-concurrency 1 \
-    --dataset-name random \
-    --random-input-len 64000 --random-output-len 1 \
-    --random-range-ratio 1 \
-    --num-prompts 10 \
-    --host 127.0.0.1 --port 9985
-```
+Use the matching configuration in the [FlyTiger recipe](https://www.flytiger-eco.com/docs_center/doc_detail/index.html?projectId=7&chapterId=245) for the commands for this measurement.
+
 
 Platform-measured results (SGLang 0.5.23, mxfp4-fp8, TP8 single node 8 cards; throughput is per-card):
 
@@ -191,77 +111,21 @@ Platform-measured results (SGLang 0.5.23, mxfp4-fp8, TP8 single node 8 cards; th
 
 Decode TP (TP8):
 
-```bash Command
-export SGLANG_WARMUP_TIMEOUT=3600
-export TORCHINDUCTOR_WORKER_START=spawn
 
-python3 -m sglang.launch_server \
-    --host 0.0.0.0 --port 9985 \
-    --disable-radix-cache --trust-remote-code \
-    --cuda-graph-backend-prefill disabled \
-    --cuda-graph-max-bs-decode 16 \
-    --disable-shared-experts-fusion \
-    --model-path ${MODEL_PATH} \
-    --tp-size 8 --mem-fraction-static 0.9 \
-    --dist-timeout 7200 --watchdog-timeout 7200 \
-    --attention-backend fa3 \
-    --moe-runner-backend deep_gemm \
-    --tool-call-parser auto --reasoning-parser auto
-```
+Use the matching configuration in the [FlyTiger recipe](https://www.flytiger-eco.com/docs_center/doc_detail/index.html?projectId=7&chapterId=245) for the commands for this measurement.
+
 
 Decode EP (DP8+EP8; mxfp4 does not yet support enabling DeepEP here):
 
-```bash Command
-# mxfp4: DeepEP not yet supported on DP8+EP8
-export SGLANG_DEEPEP_NUM_MAX_DISPATCH_TOKENS_PER_RANK=512
-export SGLANG_SAIL_DEEPEP_RECV_HOOK=0
-export SGLANG_WARMUP_TIMEOUT=3600
 
-python3 -m sglang.launch_server \
-    --host 0.0.0.0 --port 9985 \
-    --disable-radix-cache --trust-remote-code \
-    --cuda-graph-backend-prefill disabled \
-    --cuda-graph-max-bs-decode 16 \
-    --disable-shared-experts-fusion \
-    --model-path ${MODEL_PATH} \
-    --tp-size 8 --ep-size 8 \
-    --mem-fraction-static 0.9 \
-    --dist-timeout 3600 --watchdog-timeout 3600 \
-    --attention-backend fa3 \
-    --moe-runner-backend deep_gemm \
-    --tool-call-parser auto --reasoning-parser auto \
-    --moe-dense-tp-size 1 \
-    --enable-dp-lm-head --enable-dp-attention --dp-size 8
-```
+Use the matching configuration in the [FlyTiger recipe](https://www.flytiger-eco.com/docs_center/doc_detail/index.html?projectId=7&chapterId=245) for the commands for this measurement.
+
 
 Benchmark:
 
-```bash Command
-python3 -m sglang.bench_serving \
-    --max-concurrency 16 \
-    --dataset-name random \
-    --random-input-len 16 --random-output-len 1000 \
-    --random-range-ratio 1 \
-    --num-prompts 480 \
-    --host 127.0.0.1 --port 9985
 
-python3 -m sglang.bench_serving \
-    --max-concurrency 16 \
-    --dataset-name random \
-    --random-input-len 4096 --random-output-len 1500 \
-    --random-range-ratio 1 \
-    --num-prompts 480 \
-    --host 127.0.0.1 --port 9985
+Use the matching configuration in the [FlyTiger recipe](https://www.flytiger-eco.com/docs_center/doc_detail/index.html?projectId=7&chapterId=245) for the commands for this measurement.
 
-# Decode EP
-python3 -m sglang.bench_serving \
-    --max-concurrency 16 \
-    --dataset-name random \
-    --random-input-len 4096 --random-output-len 1500 \
-    --random-range-ratio 1 \
-    --num-prompts 160 \
-    --host 127.0.0.1 --port 9985
-```
 
 Platform-measured results (SGLang 0.5.23, mxfp4-fp8; throughput is per-card):
 
@@ -289,101 +153,27 @@ Platform-measured results (SGLang 0.5.23, mxfp4-fp8; throughput is per-card):
 
 Prefill node:
 
-```bash Command
-# ============================================================
-# Before running, update the following variables:
-#   MODEL_PATH: path to the model weights directory
-# ============================================================
 
-export DG_CACHE_DIR=your_dg_cache
-# mxfp4: DeepEP not yet supported here
-export DG_USE_MOE_DYNAMIC_TILE=1
-export SGLANG_DEEPEP_NUM_MAX_DISPATCH_TOKENS_PER_RANK=256
-export SGLANG_SAIL_MINIMAX_M3_MSA=1
-export SGLANG_SAIL_MINIMAX_M3_MSA_ATTEND=1
-export SGLANG_SAIL_MINIMAX_M3_MSA_INDEXER_FP8=1
-export SGLANG_SAIL_MINIMAX_M3_MSA_INDEXER_SCORE_BF16=1
-export SGLANG_SAIL_DEEPEP_RECV_HOOK=0
-export SGLANG_WARMUP_TIMEOUT=3600
-export TORCHINDUCTOR_WORKER_START=spawn
+Use the matching configuration in the [FlyTiger recipe](https://www.flytiger-eco.com/docs_center/doc_detail/index.html?projectId=7&chapterId=245) for the commands for this measurement.
 
-python3 -m sglang.launch_server \
-  --host 0.0.0.0 --port 8999 \
-  --disable-radix-cache --trust-remote-code \
-  --model-path ${MODEL_PATH} \
-  --log-level info --enable-cache-report --enable-metrics \
-  --dist-timeout 7200 --watchdog-timeout 7200 \
-  --disaggregation-ib-device mlx5_bond_0,mlx5_bond_1,mlx5_bond_2,mlx5_bond_3 \
-  --tp-size 8 --ep-size 8 \
-  --page-size 128 --moe-dense-tp-size 1 \
-  --enable-dp-lm-head --enable-dp-attention --dp-size 8 \
-  --reasoning-parser minimax-m3 \
-  --disable-shared-experts-fusion \
-  --cuda-graph-backend-prefill disabled \
-  --disaggregation-mode prefill \
-  --mem-fraction-static 0.92 \
-  --schedule-policy lpm --disable-piecewise-cuda-graph \
-  --chunked-prefill-size 16384
-```
 
 Decode node:
 
-```bash Command
-export DG_CACHE_DIR=your_dg_cache
-export DG_USE_MOE_DYNAMIC_TILE=1
-export SGLANG_DEEPEP_NUM_MAX_DISPATCH_TOKENS_PER_RANK=256
-export SGLANG_SAIL_MINIMAX_M3_MSA=1
-export SGLANG_SAIL_MINIMAX_M3_MSA_ATTEND=1
-export SGLANG_SAIL_MINIMAX_M3_MSA_INDEXER_FP8=1
-export SGLANG_SAIL_MINIMAX_M3_MSA_INDEXER_SCORE_BF16=1
-export SGLANG_SAIL_DEEPEP_RECV_HOOK=0
-export SGLANG_WARMUP_TIMEOUT=3600
-export TORCHINDUCTOR_WORKER_START=spawn
 
-python3 -m sglang.launch_server \
-  --host 0.0.0.0 --port 12345 \
-  --disable-radix-cache --trust-remote-code \
-  --model-path ${MODEL_PATH} \
-  --log-level info --enable-cache-report --enable-metrics \
-  --dist-timeout 7200 --watchdog-timeout 7200 \
-  --disaggregation-ib-device mlx5_bond_0,mlx5_bond_1,mlx5_bond_2,mlx5_bond_3 \
-  --tp-size 8 --ep-size 8 \
-  --page-size 128 --moe-dense-tp-size 1 \
-  --enable-dp-lm-head --enable-dp-attention --dp-size 8 \
-  --reasoning-parser minimax-m3 \
-  --disable-shared-experts-fusion \
-  --disaggregation-mode decode \
-  --mem-fraction-static 0.93 \
-  --attention-backend fa3 \
-  --moe-runner-backend deep_gemm \
-  --tool-call-parser minimax-m3 \
-  --cuda-graph-max-bs-decode 32 \
-  --disaggregation-decode-enable-radix-cache
-```
+Use the matching configuration in the [FlyTiger recipe](https://www.flytiger-eco.com/docs_center/doc_detail/index.html?projectId=7&chapterId=245) for the commands for this measurement.
+
 
 Router (on the prefill node):
 
-```bash Command
-export PREFILL=your_prefill_node
-export DECODE=your_decode_node
 
-python -m sglang_router.launch_router --pd-disaggregation \
-    --host 0.0.0.0 --mini-lb --port 7000 \
-    --prefill "http://$PREFILL:8999" \
-    --decode "http://$DECODE:12345"
-```
+Use the matching configuration in the [FlyTiger recipe](https://www.flytiger-eco.com/docs_center/doc_detail/index.html?projectId=7&chapterId=245) for the commands for this measurement.
+
 
 ##### Benchmark
 
-```bash Command
-python3 -m sglang.bench_serving \
-    --max-concurrency 8 \
-    --dataset-name random \
-    --random-input-len 4096 --random-output-len 1500 \
-    --random-range-ratio 1 \
-    --num-prompts 80 \
-    --host 127.0.0.1 --port 7000
-```
+
+Use the matching configuration in the [FlyTiger recipe](https://www.flytiger-eco.com/docs_center/doc_detail/index.html?projectId=7&chapterId=245) for the commands for this measurement.
+
 
 Platform-measured results (SGLang 0.5.23, mxfp4-fp8, 1P1D; throughput is per-card):
 
@@ -397,47 +187,13 @@ Platform-measured results (SGLang 0.5.23, mxfp4-fp8, 1P1D; throughput is per-car
 The FP8-Channelwise weights use the same single-node topologies as mxfp4-fp8 above (TP8 prefill / decode,
 DP8+EP8 decode — with DeepEP enabled), plus a 1P1D PD disaggregation variant.
 
-```bash Command
-# Prefill / Decode TP8
-export SGLANG_WARMUP_TIMEOUT=3600
-export TORCHINDUCTOR_WORKER_START=spawn
 
-python3 -m sglang.launch_server \
-    --host 0.0.0.0 --port 9985 \
-    --disable-radix-cache --trust-remote-code \
-    --cuda-graph-max-bs-decode 16 \
-    --disable-shared-experts-fusion \
-    --model-path ${MODEL_PATH} \
-    --tp-size 8 \
-    --mem-fraction-static 0.9 \
-    --dist-timeout 7200 --watchdog-timeout 7200 \
-    --attention-backend fa3 \
-    --moe-runner-backend deep_gemm \
-    --tool-call-parser auto --reasoning-parser auto
-```
+Use the matching configuration in the [FlyTiger recipe](https://www.flytiger-eco.com/docs_center/doc_detail/index.html?projectId=7&chapterId=245) for the commands for this measurement.
 
-```bash Command
-# Decode EP (DP8 + EP8, DeepEP enabled)
-export SGLANG_DEEPEP_NUM_MAX_DISPATCH_TOKENS_PER_RANK=512
-export SGLANG_SAIL_DEEPEP_RECV_HOOK=0
-export SGLANG_WARMUP_TIMEOUT=3600
 
-python3 -m sglang.launch_server \
-    --host 0.0.0.0 --port 9985 \
-    --disable-radix-cache --trust-remote-code \
-    --cuda-graph-max-bs-decode 16 \
-    --disable-shared-experts-fusion \
-    --model-path ${MODEL_PATH} \
-    --tp-size 8 --ep-size 8 \
-    --mem-fraction-static 0.9 \
-    --dist-timeout 3600 --watchdog-timeout 3600 \
-    --moe-a2a-backend deepep --deepep-mode auto \
-    --attention-backend fa3 \
-    --moe-runner-backend deep_gemm \
-    --tool-call-parser auto --reasoning-parser auto \
-    --moe-dense-tp-size 1 \
-    --enable-dp-lm-head --enable-dp-attention --dp-size 8
-```
+
+Use the matching configuration in the [FlyTiger recipe](https://www.flytiger-eco.com/docs_center/doc_detail/index.html?projectId=7&chapterId=245) for the commands for this measurement.
+
 
 Platform-measured results (SGLang 0.5.23, FP8-Channelwise; throughput is per-card):
 
@@ -477,74 +233,21 @@ On ZhenWu 810E, BF16 requires 16 cards; a single node with 8 cards does not have
 
 ##### Model Deployment
 
-```bash Command
-# ============================================================
-# Before running, update the following variables:
-#   MODEL_PATH: path to the model weights directory
-# ============================================================
 
-python3 -m sglang.launch_server \
-    --model-path ${MODEL_PATH} \
-    --trust-remote-code \
-    --tp 16 \
-    --mem-fraction-static 0.9 \
-    --disable-radix-cache \
-    --host 0.0.0.0 --port 9985 \
-    --reasoning-parser auto \
-    --tool-call-parser auto \
-    --attention-backend fa3 \
-    --moe-runner-backend deep_gemm
-```
+Use the matching configuration in the [FlyTiger recipe](https://www.flytiger-eco.com/docs_center/doc_detail/index.html?projectId=7&chapterId=245) for the commands for this measurement.
+
 
 Decode with DP16+EP16:
 
-```bash Command
-export SGLANG_DEEPEP_NUM_MAX_DISPATCH_TOKENS_PER_RANK=256
-export SGLANG_SAIL_DEEPEP_RECV_HOOK=0
 
-python3 -m sglang.launch_server \
-    --host 0.0.0.0 --port 9985 \
-    --disable-radix-cache --trust-remote-code \
-    --model-path ${MODEL_PATH} \
-    --tp-size 16 --ep-size 16 --dp-size 16 \
-    --enable-dp-attention \
-    --mem-fraction-static 0.9 \
-    --reasoning-parser auto --tool-call-parser auto \
-    --attention-backend fa3 \
-    --moe-runner-backend deep_gemm \
-    --moe-a2a-backend deepep --deepep-mode auto \
-    --moe-dense-tp-size 1 --enable-dp-lm-head \
-    --cuda-graph-max-bs-decode 16
-```
+Use the matching configuration in the [FlyTiger recipe](https://www.flytiger-eco.com/docs_center/doc_detail/index.html?projectId=7&chapterId=245) for the commands for this measurement.
+
 
 ##### Benchmark
 
-```bash Command
-python3 -m sglang.bench_serving \
-    --max-concurrency 1 \
-    --dataset-name random \
-    --random-input-len 4000 --random-output-len 1 \
-    --random-range-ratio 1 \
-    --num-prompts 10 \
-    --host 127.0.0.1 --port 9985
 
-python3 -m sglang.bench_serving \
-    --max-concurrency 1 \
-    --dataset-name random \
-    --random-input-len 100000 --random-output-len 1 \
-    --random-range-ratio 1 \
-    --num-prompts 10 \
-    --host 127.0.0.1 --port 9985
+Use the matching configuration in the [FlyTiger recipe](https://www.flytiger-eco.com/docs_center/doc_detail/index.html?projectId=7&chapterId=245) for the commands for this measurement.
 
-# Decode
-python3 -m sglang.bench_serving \
-    --max-concurrency 12 \
-    --dataset-name random \
-    --random-input-len 4096 --random-output-len 1500 \
-    --random-range-ratio 1 \
-    --num-prompts 120 \
-    --host 127.0.0.1 --port 9985
-```
 
 Platform-measured results (SGLang 0.5.23, BF16; throughput is per-card):
 
@@ -576,72 +279,21 @@ Platform-measured results (SGLang 0.5.23, BF16; throughput is per-card):
 
 ##### Model Deployment
 
-```bash Command
-python3 -m sglang.launch_server \
-    --host 0.0.0.0 --port 9985 \
-    --disable-radix-cache --trust-remote-code \
-    --cuda-graph-max-bs-decode 16 \
-    --disable-shared-experts-fusion \
-    --model-path ${MODEL_PATH} \
-    --tp-size 16 \
-    --mem-fraction-static 0.9 \
-    --reasoning-parser auto --tool-call-parser auto \
-    --attention-backend fa3 \
-    --moe-runner-backend deep_gemm \
-    --quantization w8a8_int8
-```
+
+Use the matching configuration in the [FlyTiger recipe](https://www.flytiger-eco.com/docs_center/doc_detail/index.html?projectId=7&chapterId=245) for the commands for this measurement.
+
 
 Decode with DP16+EP16:
 
-```bash Command
-export SGLANG_DEEPEP_NUM_MAX_DISPATCH_TOKENS_PER_RANK=256
-export SGLANG_SAIL_DEEPEP_RECV_HOOK=0
 
-python3 -m sglang.launch_server \
-    --host 0.0.0.0 --port 9985 \
-    --disable-radix-cache --trust-remote-code \
-    --disable-shared-experts-fusion \
-    --model-path ${MODEL_PATH} \
-    --tp-size 16 --ep-size 16 --dp-size 16 \
-    --enable-dp-attention \
-    --mem-fraction-static 0.9 \
-    --reasoning-parser auto --tool-call-parser auto \
-    --attention-backend fa3 \
-    --moe-runner-backend deep_gemm \
-    --moe-a2a-backend deepep --deepep-mode auto \
-    --moe-dense-tp-size 1 --enable-dp-lm-head \
-    --cuda-graph-max-bs-decode 16 \
-    --quantization w8a8_int8
-```
+Use the matching configuration in the [FlyTiger recipe](https://www.flytiger-eco.com/docs_center/doc_detail/index.html?projectId=7&chapterId=245) for the commands for this measurement.
+
 
 ##### Benchmark
 
-```bash Command
-python3 -m sglang.bench_serving \
-    --max-concurrency 1 \
-    --dataset-name random \
-    --random-input-len 4000 --random-output-len 1 \
-    --random-range-ratio 1 \
-    --num-prompts 10 \
-    --host 127.0.0.1 --port 9985
 
-python3 -m sglang.bench_serving \
-    --max-concurrency 1 \
-    --dataset-name random \
-    --random-input-len 100000 --random-output-len 1 \
-    --random-range-ratio 1 \
-    --num-prompts 10 \
-    --host 127.0.0.1 --port 9985
+Use the matching configuration in the [FlyTiger recipe](https://www.flytiger-eco.com/docs_center/doc_detail/index.html?projectId=7&chapterId=245) for the commands for this measurement.
 
-# Decode
-python3 -m sglang.bench_serving \
-    --max-concurrency 16 \
-    --dataset-name random \
-    --random-input-len 4096 --random-output-len 1500 \
-    --random-range-ratio 1 \
-    --num-prompts 160 \
-    --host 127.0.0.1 --port 9985
-```
 
 Platform-measured results (SGLang 0.5.23, W8A8-INT8; throughput is per-card):
 
@@ -675,17 +327,438 @@ your specific environment, model version, and workload. Always run benchmarks on
 
 ## Functional verification
 
-```bash Command
-unset http_proxy https_proxy HTTP_PROXY HTTPS_PROXY
 
+Use the matching configuration in the [FlyTiger recipe](https://www.flytiger-eco.com/docs_center/doc_detail/index.html?projectId=7&chapterId=245) for the commands for this measurement.
+
+## Additional ZhenWu M890 commands from FlyTiger
+
+Source: [FlyTiger PPU best practice](https://www.flytiger-eco.com/docs_center/doc_detail/index.html?projectId=7&chapterId=245). Follow the hardware, software, and topology listed for the matching source section.
+Replace any angle-bracket placeholders in your local copy before running these source examples.
+
+### Server (2.2.2.1.1)
+
+```bash
+export MODEL="T-HEAD/MiniMax-M3-MoE-Quant-W-MXFP4-A-MXFP4-Dense-Quant-W-FP8-PerChannel-A-FP8-PerToken"
+
+export SGLANG_WARMUP_TIMEOUT=3600
+export TORCHINDUCTOR_WORKER_START=spawn
+python3 -m sglang.launch_server --host 0.0.0.0 --port 9985 --disable-radix-cache --trust-remote-code \
+    --cuda-graph-backend-prefill disabled --cuda-graph-max-bs-decode 16 \
+    --disable-shared-experts-fusion --model-path "$MODEL" --tp-size 8 --mem-fraction-static 0.9 \
+    --dist-timeout 7200 --watchdog-timeout 7200 --attention-backend fa3 \
+    --moe-runner-backend deep_gemm --tool-call-parser auto --reasoning-parser auto \
+    --page-size 128 --kv-cache-dtype fp8_e4m3
+```
+
+### Benchmark (2.2.2.1.2)
+
+```bash
 PORT=9985
-curl -X POST http://localhost:${PORT}/v1/chat/completions \
-  -H "Content-Type: application/json" \
-  -d '{
-    "messages": [
-      {"role": "user", "content": "Introduce yourself in a few sentences."}
-    ],
-    "max_completion_tokens": 1500,
-    "top_k": 1
-  }'
+INPUT_LEN=100000
+OUTPUT_LEN=1
+MAX_CO=1
+
+    python3 -m sglang.benchmark.serving \
+        --max-concurrency $MAX_CO \
+        --dataset-name random \
+        --random-input-len $INPUT_LEN \
+        --random-output-len $OUTPUT_LEN \
+        --random-range-ratio 1 \
+        --num-prompts $((MAX_CO*10)) \
+        --dataset-path /path/to/ShareGPT_V3_unfiltered_cleaned_split.json \
+        --host 0.0.0.0 \
+        --port $PORT
+```
+
+### Server (2.2.2.2.1)
+
+```bash
+export MODEL="T-HEAD/MiniMax-M3-MoE-Quant-W-MXFP4-A-MXFP4-Dense-Quant-W-FP8-PerChannel-A-FP8-PerToken"
+
+export SGLANG_WARMUP_TIMEOUT=3600
+export TORCHINDUCTOR_WORKER_START=spawn
+python3 -m sglang.launch_server --host 0.0.0.0 --port 9985 --disable-radix-cache --trust-remote-code \
+    --cuda-graph-backend-prefill disabled \
+    --disable-shared-experts-fusion --model-path "$MODEL" --tp-size 8 --mem-fraction-static 0.9 \
+    --dist-timeout 7200 --watchdog-timeout 7200 --attention-backend fa3 \
+    --moe-runner-backend deep_gemm --tool-call-parser auto --reasoning-parser auto \
+    --page-size 128 --kv-cache-dtype fp8_e4m3
+```
+
+### Benchmark (2.2.2.2.2)
+
+```bash
+PORT=9985
+
+for CASE in "4000 1500 32"; do
+    set -- $CASE
+    INPUT_LEN=$1
+    OUTPUT_LEN=$2
+    MAX_CO=$3
+
+    python3 -m sglang.benchmark.serving \
+        --max-concurrency $MAX_CO \
+        --dataset-name random \
+        --random-input-len $INPUT_LEN \
+        --random-output-len $OUTPUT_LEN \
+        --random-range-ratio 1 \
+        --num-prompts $((MAX_CO*10)) \
+        --dataset-path /path/to/ShareGPT_V3_unfiltered_cleaned_split.json \
+        --host 0.0.0.0 \
+        --port $PORT
+done
+```
+
+### Server (2.2.2.3.1)
+
+```bash
+export MODEL="T-HEAD/MiniMax-M3-MoE-Quant-W-MXFP4-A-MXFP4-Dense-Quant-W-FP8-PerChannel-A-FP8-PerToken"
+
+# mxfp4 暂时不能开启deepep
+export SGLANG_DEEPEP_NUM_MAX_DISPATCH_TOKENS_PER_RANK=512
+export SGLANG_SAIL_DEEPEP_RECV_HOOK=0
+export SGLANG_WARMUP_TIMEOUT=3600
+python3 -m sglang.launch_server --host 0.0.0.0 --port 9985 --disable-radix-cache --trust-remote-code \
+    --cuda-graph-backend-prefill disabled --cuda-graph-max-bs-decode 16 \
+    --disable-shared-experts-fusion --model-path "$MODEL" --tp-size 8 --ep-size 8 \
+    --mem-fraction-static 0.9 --dist-timeout 7200 --watchdog-timeout 7200 --attention-backend fa3 \
+    --moe-runner-backend deep_gemm --tool-call-parser auto --reasoning-parser auto \
+    --moe-dense-tp-size 1 --enable-dp-lm-head --enable-dp-attention --dp-size 8 \
+    --page-size 128 --kv-cache-dtype fp8_e4m3
+```
+
+### Benchmark (2.2.2.3.2)
+
+```bash
+PORT=9985
+
+for CASE in "16 1000 64" "4000 1500 32"; do
+    set -- $CASE
+    INPUT_LEN=$1
+    OUTPUT_LEN=$2
+    MAX_CO=$3
+
+    python3 -m sglang.benchmark.serving \
+        --max-concurrency $MAX_CO \
+        --dataset-name random \
+        --random-input-len $INPUT_LEN \
+        --random-output-len $OUTPUT_LEN \
+        --random-range-ratio 1 \
+        --num-prompts $((MAX_CO*10)) \
+        --dataset-path /path/to/ShareGPT_V3_unfiltered_cleaned_split.json \
+        --host 0.0.0.0 \
+        --port $PORT
+done
+```
+
+### Router/Server (2.2.2.4.1)
+
+```bash
+# P
+export MODEL="T-HEAD/MiniMax-M3-MoE-Quant-W-MXFP4-A-MXFP4-Dense-Quant-W-FP8-PerChannel-A-FP8-PerToken"
+
+# mxfp4 暂时不能开启deepep
+export SGLANG_DEEPEP_NUM_MAX_DISPATCH_TOKENS_PER_RANK=256
+export SGLANG_SAIL_DEEPEP_RECV_HOOK=0
+export SGLANG_WARMUP_TIMEOUT=3600
+export TORCHINDUCTOR_WORKER_START=spawn
+python3 -m sglang.launch_server --host 0.0.0.0 --port 8999 --disable-radix-cache --trust-remote-code --model-path "$MODEL" --log-level info --enable-cache-report --enable-metrics --dist-timeout 7200 --watchdog-timeout 7200 --disaggregation-ib-device mlx5_bond_0,mlx5_bond_1,mlx5_bond_2,mlx5_bond_3 --tp-size 8 --ep-size 8 --moe-dense-tp-size 1 --enable-dp-lm-head --enable-dp-attention --dp-size 8 --reasoning-parser minimax-m3 --disable-shared-experts-fusion --cuda-graph-backend-prefill disabled --disaggregation-mode prefill --mem-fraction-static 0.92 --chunked-prefill-size 16384 --page-size 128 --kv-cache-dtype fp8_e4m3 --attention-backend fa3 --moe-runner-backend deep_gemm --tool-call-parser minimax-m3
+
+# D
+export MODEL="T-HEAD/MiniMax-M3-MoE-Quant-W-MXFP4-A-MXFP4-Dense-Quant-W-FP8-PerChannel-A-FP8-PerToken"
+
+# mxfp4 暂时不能开启deepep
+export SGLANG_DEEPEP_NUM_MAX_DISPATCH_TOKENS_PER_RANK=256
+export SGLANG_SAIL_DEEPEP_RECV_HOOK=0
+export SGLANG_WARMUP_TIMEOUT=3600
+export TORCHINDUCTOR_WORKER_START=spawn
+python3 -m sglang.launch_server --host 0.0.0.0 --port 12345 --disable-radix-cache --trust-remote-code --model-path "$MODEL" --log-level info --enable-cache-report --enable-metrics --dist-timeout 7200 --watchdog-timeout 7200 --disaggregation-ib-device mlx5_bond_0,mlx5_bond_1,mlx5_bond_2,mlx5_bond_3 --tp-size 8 --ep-size 8 --moe-dense-tp-size 1 --enable-dp-lm-head --enable-dp-attention --dp-size 8 --reasoning-parser minimax-m3 --disable-shared-experts-fusion --disaggregation-mode decode --mem-fraction-static 0.93 --attention-backend fa3 --moe-runner-backend deep_gemm --tool-call-parser minimax-m3 --cuda-graph-max-bs-decode 32 --page-size 128 --kv-cache-dtype fp8_e4m3 --cuda-graph-backend-prefill=disabled
+
+# Router
+# router 运行在 Prefill 相同的 Node 上（可以选择不相同的 Node）
+# router 服务需要指明 Prefill Node 和 Decode Node 的服务接口
+export PREFILL=your_prefill_node
+export DECODE=your_decode_node
+python -m sglang_router.launch_router --pd-disaggregation --host 0.0.0.0 --mini-lb --port 7000 --prefill "http://$PREFILL:8999" --decode "http://$DECODE:12345"
+```
+
+### Benchmark (2.2.2.4.2)
+
+```bash
+PORT=7000
+
+for CASE in "8000 1000 32" "4000 1500 32" "64000 1500 32"; do
+    set -- $CASE
+    INPUT_LEN=$1
+    OUTPUT_LEN=$2
+    MAX_CO=$3
+
+    python3 -m sglang.benchmark.serving \
+        --max-concurrency $MAX_CO \
+        --dataset-name random \
+        --random-input-len $INPUT_LEN \
+        --random-output-len $OUTPUT_LEN \
+        --random-range-ratio 1 \
+        --num-prompts $((MAX_CO*10)) \
+        --dataset-path /path/to/ShareGPT_V3_unfiltered_cleaned_split.json \
+        --host 0.0.0.0 \
+        --port $PORT
+done
+```
+
+### Server (2.2.3.1.1)
+
+```bash
+export MODEL="T-HEAD/MiniMax-M3-Quant-W-FP8-PerChannel-A-FP8-PerToken"
+
+export SGLANG_WARMUP_TIMEOUT=3600
+export TORCHINDUCTOR_WORKER_START=spawn
+python3 -m sglang.launch_server --host 0.0.0.0 --port 9985 --disable-radix-cache --trust-remote-code \
+    --cuda-graph-max-bs-decode 16 --disable-shared-experts-fusion --model-path "$MODEL" --tp-size 8 \
+    --mem-fraction-static 0.9 --dist-timeout 7200 --watchdog-timeout 7200 --attention-backend fa3 \
+    --moe-runner-backend deep_gemm --tool-call-parser auto --reasoning-parser auto \
+    --page-size 128 --kv-cache-dtype fp8_e4m3 --cuda-graph-backend-prefill=disabled
+```
+
+### Server (2.2.3.2.1)
+
+```bash
+export MODEL="T-HEAD/MiniMax-M3-Quant-W-FP8-PerChannel-A-FP8-PerToken"
+
+export SGLANG_WARMUP_TIMEOUT=3600
+export TORCHINDUCTOR_WORKER_START=spawn
+python3 -m sglang.launch_server --host 0.0.0.0 --port 9985 --disable-radix-cache --trust-remote-code \
+    --disable-shared-experts-fusion --model-path "$MODEL" --tp-size 8 \
+    --mem-fraction-static 0.9 --dist-timeout 7200 --watchdog-timeout 7200 --attention-backend fa3 \
+    --moe-runner-backend deep_gemm --tool-call-parser auto --reasoning-parser auto \
+    --page-size 128 --kv-cache-dtype fp8_e4m3 --cuda-graph-backend-prefill=disabled
+```
+
+### Server (2.2.3.3.1)
+
+```bash
+export MODEL="T-HEAD/MiniMax-M3-Quant-W-FP8-PerChannel-A-FP8-PerToken"
+
+export SGLANG_DEEPEP_NUM_MAX_DISPATCH_TOKENS_PER_RANK=512
+export SGLANG_SAIL_DEEPEP_RECV_HOOK=0
+export SGLANG_WARMUP_TIMEOUT=3600
+python3 -m sglang.launch_server --host 0.0.0.0 --port 9985 --disable-radix-cache --trust-remote-code \
+    --cuda-graph-max-bs-decode 16 --disable-shared-experts-fusion --model-path "$MODEL" --tp-size 8 \
+    --ep-size 8 --mem-fraction-static 0.9 --dist-timeout 7200 --watchdog-timeout 7200 \
+    --moe-a2a-backend deepep --deepep-mode auto --attention-backend fa3 \
+    --moe-runner-backend deep_gemm --tool-call-parser auto --reasoning-parser auto \
+    --moe-dense-tp-size 1 --enable-dp-lm-head --enable-dp-attention --dp-size 8 \
+    --page-size 128 --kv-cache-dtype fp8_e4m3 --cuda-graph-backend-prefill=disabled
+```
+
+### Router/Server (2.2.3.4.1)
+
+```bash
+# P
+export MODEL="T-HEAD/MiniMax-M3-Quant-W-FP8-PerChannel-A-FP8-PerToken"
+
+export SGLANG_DEEPEP_NUM_MAX_DISPATCH_TOKENS_PER_RANK=256
+export SGLANG_SAIL_DEEPEP_RECV_HOOK=0
+export SGLANG_WARMUP_TIMEOUT=3600
+export TORCHINDUCTOR_WORKER_START=spawn
+python3 -m sglang.launch_server --host 0.0.0.0 --port 8999 --disable-radix-cache --trust-remote-code --model-path "$MODEL" --log-level info --enable-cache-report --enable-metrics --dist-timeout 7200 --watchdog-timeout 7200 --disaggregation-ib-device mlx5_bond_0,mlx5_bond_1,mlx5_bond_2,mlx5_bond_3 --tp-size 8 --ep-size 8 --moe-a2a-backend deepep --deepep-mode auto --moe-dense-tp-size 1 --enable-dp-lm-head --enable-dp-attention --dp-size 8 --reasoning-parser minimax-m3 --disable-shared-experts-fusion --disaggregation-mode prefill --mem-fraction-static 0.92 --chunked-prefill-size 16384 --page-size 128 --kv-cache-dtype fp8_e4m3 --cuda-graph-backend-prefill=disabled --attention-backend fa3 --moe-runner-backend deep_gemm --tool-call-parser minimax-m3
+
+# D
+export MODEL="T-HEAD/MiniMax-M3-Quant-W-FP8-PerChannel-A-FP8-PerToken"
+
+export SGLANG_DEEPEP_NUM_MAX_DISPATCH_TOKENS_PER_RANK=256
+export SGLANG_SAIL_DEEPEP_RECV_HOOK=0
+export SGLANG_WARMUP_TIMEOUT=3600
+export TORCHINDUCTOR_WORKER_START=spawn
+python3 -m sglang.launch_server --host 0.0.0.0 --port 12345 --disable-radix-cache --trust-remote-code --model-path "$MODEL" --log-level info --enable-cache-report --enable-metrics --dist-timeout 7200 --watchdog-timeout 7200 --disaggregation-ib-device mlx5_bond_0,mlx5_bond_1,mlx5_bond_2,mlx5_bond_3 --tp-size 8 --ep-size 8 --moe-a2a-backend deepep --deepep-mode auto --moe-dense-tp-size 1 --enable-dp-lm-head --enable-dp-attention --dp-size 8 --reasoning-parser minimax-m3 --disable-shared-experts-fusion --disaggregation-mode decode --mem-fraction-static 0.93 --attention-backend fa3 --moe-runner-backend deep_gemm --tool-call-parser minimax-m3 --cuda-graph-max-bs-decode 32 --page-size 128 --kv-cache-dtype fp8_e4m3 --cuda-graph-backend-prefill=disabled
+
+# Router
+# router 运行在 Prefill 相同的 Node 上（可以选择不相同的 Node）
+# router 服务需要指明 Prefill Node 和 Decode Node 的服务接口
+export PREFILL=your_prefill_node
+export DECODE=your_decode_node
+python -m sglang_router.launch_router --pd-disaggregation --host 0.0.0.0 --mini-lb --port 7000 --prefill "http://$PREFILL:8999" --decode "http://$DECODE:12345"
+```
+
+
+## Additional ZhenWu 810E commands from FlyTiger
+
+Source: [FlyTiger PPU best practice](https://www.flytiger-eco.com/docs_center/doc_detail/index.html?projectId=7&chapterId=245). Follow the hardware, software, and topology listed for the matching source section.
+Replace any angle-bracket placeholders in your local copy before running these source examples.
+
+### Server (3.2.2.1.1)
+
+```bash
+export MODEL="T-HEAD/MiniMax-M3-MoE-Quant-W-INT8-PerChannel-A-INT8-PerToken"
+
+export SGLANG_SAIL_DEEPGEMM_MOE_TP_FUSED=1
+python3 -m sglang.launch_server --host 0.0.0.0 --port 9985 --disable-radix-cache --trust-remote-code \
+    --cuda-graph-max-bs-decode 16 --disable-shared-experts-fusion --model-path "$MODEL" --tp-size 8 \
+    --mem-fraction-static 0.9 --reasoning-parser auto --tool-call-parser auto \
+    --attention-backend fa3 --moe-runner-backend deep_gemm --quantization w8a8_int8 \
+    --dist-timeout 7200 --watchdog-timeout 7200 \
+    --page-size 128 --cuda-graph-backend-prefill=disabled
+```
+
+### Benchmark (3.2.2.1.2)
+
+```bash
+PORT=9985
+INPUT_LEN=64000
+OUTPUT_LEN=1
+MAX_CO=1
+
+python3 -m sglang.bench_serving \
+    --max-concurrency $MAX_CO \
+    --dataset-name random \
+    --random-input-len $INPUT_LEN \
+    --random-output-len $OUTPUT_LEN \
+    --random-range-ratio 1 \
+    --num-prompts $((MAX_CO*10)) \
+    --dataset-path /path/to/ShareGPT_V3_unfiltered_cleaned_split.json \
+    --host 0.0.0.0 \
+    --port $PORT
+```
+
+### Server (3.2.2.2.1)
+
+```bash
+export MODEL="T-HEAD/MiniMax-M3-MoE-Quant-W-INT8-PerChannel-A-INT8-PerToken"
+
+export SGLANG_SAIL_DEEPGEMM_MOE_TP_FUSED=1
+python3 -m sglang.launch_server --host 0.0.0.0 --port 9985 --disable-radix-cache --trust-remote-code \
+    --disable-shared-experts-fusion --model-path "$MODEL" --tp-size 8 \
+    --mem-fraction-static 0.9 --reasoning-parser auto --tool-call-parser auto \
+    --attention-backend fa3 --moe-runner-backend deep_gemm --quantization w8a8_int8 \
+    --dist-timeout 7200 --watchdog-timeout 7200 \
+    --page-size 128 --cuda-graph-backend-prefill=disabled
+```
+
+### Benchmark (3.2.2.2.2)
+
+```bash
+PORT=9985
+INPUT_LEN=4096
+OUTPUT_LEN=1500
+MAX_CO=24
+
+python3 -m sglang.bench_serving \
+    --max-concurrency $MAX_CO \
+    --dataset-name random \
+    --random-input-len $INPUT_LEN \
+    --random-output-len $OUTPUT_LEN \
+    --random-range-ratio 1 \
+    --num-prompts $((MAX_CO*10)) \
+    --dataset-path /path/to/ShareGPT_V3_unfiltered_cleaned_split.json \
+    --host 0.0.0.0 \
+    --port $PORT
+```
+
+### Server (3.2.2.3.1)
+
+```bash
+export MODEL="T-HEAD/MiniMax-M3-MoE-Quant-W-INT8-PerChannel-A-INT8-PerToken"
+
+export SGLANG_DEEPEP_NUM_MAX_DISPATCH_TOKENS_PER_RANK=256
+export SGLANG_SAIL_DEEPEP_RECV_HOOK=0
+python3 -m sglang.launch_server --host 0.0.0.0 --port 9985 --disable-radix-cache --trust-remote-code \
+    --disable-shared-experts-fusion --model-path "$MODEL" --tp-size 16 --ep-size 16 --dp-size 16 \
+    --enable-dp-attention --mem-fraction-static 0.9 --reasoning-parser auto --tool-call-parser auto \
+    --attention-backend fa3 --moe-runner-backend deep_gemm --moe-a2a-backend deepep \
+    --deepep-mode auto --moe-dense-tp-size 1 --enable-dp-lm-head --cuda-graph-max-bs-decode 16 \
+    --dist-timeout 7200 --watchdog-timeout 7200 \
+    --quantization w8a8_int8 --page-size 128 --cuda-graph-backend-prefill=disabled
+```
+
+### Benchmark (3.2.2.3.2)
+
+```bash
+PORT=9985
+INPUT_LEN=4096
+OUTPUT_LEN=1500
+MAX_CO=1
+
+python3 -m sglang.bench_serving \
+    --max-concurrency $MAX_CO \
+    --dataset-name random \
+    --random-input-len $INPUT_LEN \
+    --random-output-len $OUTPUT_LEN \
+    --random-range-ratio 1 \
+    --num-prompts $((MAX_CO*10)) \
+    --dataset-path /path/to/ShareGPT_V3_unfiltered_cleaned_split.json \
+    --host 0.0.0.0 \
+    --port $PORT
+```
+
+### Router/Server (3.2.2.4.1)
+
+```bash
+# P
+export MODEL="T-HEAD/MiniMax-M3-MoE-Quant-W-INT8-PerChannel-A-INT8-PerToken"
+export IB_DEVICES="mlx5_bond_0,mlx5_bond_1,mlx5_bond_2,mlx5_bond_3"  # 按本节点实际网卡修改
+
+export SGLANG_DEEPEP_NUM_MAX_DISPATCH_TOKENS_PER_RANK=256
+export SGLANG_SAIL_DEEPEP_RECV_HOOK=0
+export SGLANG_WARMUP_TIMEOUT=3600
+export TORCHINDUCTOR_WORKER_START=spawn
+python3 -m sglang.launch_server \
+    --host 0.0.0.0 --port 8999 --disable-radix-cache \
+    --trust-remote-code --model-path "$MODEL" --log-level info \
+    --enable-cache-report --enable-metrics --dist-timeout 7200 \
+    --watchdog-timeout 7200 --disaggregation-ib-device "$IB_DEVICES" --tp-size 16 \
+    --ep-size 16 --moe-a2a-backend deepep --deepep-mode auto \
+    --moe-dense-tp-size 1 --enable-dp-lm-head --enable-dp-attention \
+    --dp-size 16 --reasoning-parser minimax-m3 --disable-shared-experts-fusion \
+    --disaggregation-mode prefill --mem-fraction-static 0.9 --chunked-prefill-size 16384 \
+    --page-size 128 --quantization w8a8_int8 --kv-cache-dtype auto \
+    --cuda-graph-backend-prefill=disabled --attention-backend fa3 --moe-runner-backend deep_gemm \
+    --tool-call-parser minimax-m3
+
+# D
+export MODEL="T-HEAD/MiniMax-M3-MoE-Quant-W-INT8-PerChannel-A-INT8-PerToken"
+export IB_DEVICES="mlx5_bond_0,mlx5_bond_1,mlx5_bond_2,mlx5_bond_3"  # 按本节点实际网卡修改
+
+export SGLANG_DEEPEP_NUM_MAX_DISPATCH_TOKENS_PER_RANK=256
+export SGLANG_SAIL_DEEPEP_RECV_HOOK=0
+export SGLANG_WARMUP_TIMEOUT=3600
+export TORCHINDUCTOR_WORKER_START=spawn
+python3 -m sglang.launch_server \
+    --host 0.0.0.0 --port 12345 --disable-radix-cache \
+    --trust-remote-code --model-path "$MODEL" --log-level info \
+    --enable-cache-report --enable-metrics --dist-timeout 7200 \
+    --watchdog-timeout 7200 --disaggregation-ib-device "$IB_DEVICES" --tp-size 16 \
+    --ep-size 16 --moe-a2a-backend deepep --deepep-mode auto \
+    --moe-dense-tp-size 1 --enable-dp-lm-head --enable-dp-attention \
+    --dp-size 16 --reasoning-parser minimax-m3 --disable-shared-experts-fusion \
+    --disaggregation-mode decode --mem-fraction-static 0.9 --attention-backend fa3 \
+    --moe-runner-backend deep_gemm --tool-call-parser minimax-m3 --cuda-graph-max-bs-decode 16 \
+    --page-size 128 --quantization w8a8_int8 --kv-cache-dtype auto \
+    --cuda-graph-backend-prefill=disabled
+
+# Router
+# router 运行在 Prefill 相同的 Node 上（可以选择不相同的 Node）
+# router 服务需要指明 Prefill Node 和 Decode Node 的服务接口
+export PREFILL=your_prefill_node
+export DECODE=your_decode_node
+python -m sglang_router.launch_router --pd-disaggregation --host 0.0.0.0 --mini-lb --port 7000 --prefill "http://$PREFILL:8999" --decode "http://$DECODE:12345"
+```
+
+### Benchmark (3.2.2.4.2)
+
+```bash
+PORT=7000
+INPUT_LEN=4096
+OUTPUT_LEN=1500
+MAX_CO=16
+
+python3 -m sglang.bench_serving \
+    --max-concurrency $MAX_CO \
+    --dataset-name random \
+    --random-input-len $INPUT_LEN \
+    --random-output-len $OUTPUT_LEN \
+    --random-range-ratio 1 \
+    --num-prompts $((MAX_CO*10)) \
+    --dataset-path /path/to/ShareGPT_V3_unfiltered_cleaned_split.json \
+    --host 0.0.0.0 \
+    --port $PORT
 ```
