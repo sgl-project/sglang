@@ -240,6 +240,10 @@ _P2P_DTYPES = {
 
 
 def _p2p_tensor_view(tensor: torch.Tensor) -> torch.Tensor:
+    # The NPU adapter already exposes bytes. Avoid a second view per field
+    # for every sent and received expert.
+    if tensor.dtype == torch.uint8:
+        return tensor
     # P2P moves bit patterns, not values. Use equally sized NCCL-supported
     # dtypes; NCCL has no 16-bit integer type, so two-byte tensors use FP16.
     return tensor.view(_P2P_DTYPES[tensor.element_size()])
