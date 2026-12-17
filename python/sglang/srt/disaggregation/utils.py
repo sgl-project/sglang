@@ -2063,6 +2063,8 @@ def setup_state_kv_args(
     from sglang.srt.disaggregation.base.conn import StateType
     from sglang.srt.hardware_backend.npu.memory_pool_npu import NPUMLATokenToKVPool
     from sglang.srt.mem_cache.deepseek_v4_memory_pool import DeepSeekV4TokenToKVPool
+    from sglang.srt.mem_cache.kv.decl import FP8_DS_MLA
+    from sglang.srt.mem_cache.kv.memory.views import MLAKVView
     from sglang.srt.mem_cache.memory_pool import DSATokenToKVPool
     from sglang.srt.mem_cache.static_kv_storage import StaticKVStorage
 
@@ -2107,6 +2109,15 @@ def setup_state_kv_args(
     if isinstance(storage, StaticKVStorage):
         storage.reject_untransferred_kv_scales(
             draft_token_to_kv_pool=draft_token_to_kv_pool
+        )
+    if (
+        StateType.DSA in kv_args.state_types
+        and isinstance(owner_view, MLAKVView)
+        and owner_view.dtype in (torch.float8_e4m3fn, torch.float8_e4m3fnuz)
+    ):
+        encoding = FP8_DS_MLA if owner_view.dsa_kv_cache_store_fp8 else "raw_fp8"
+        kv_args.dsa_kv_format = (
+            f"{encoding}:{owner_view.kv_lora_rank}:{owner_view.qk_rope_head_dim}"
         )
     if (
         StateType.DSA in kv_args.state_types
