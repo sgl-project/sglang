@@ -22,6 +22,7 @@ from sglang.srt.hardware_backend.npu.quantization.linear_utils import (
     create_unquantized_linear_weight,
     get_linear_bias_fp32,
     prepare_w8a8_int8_linear_weights,
+    process_npu_arch35_mxfp8_linear_weights,
 )
 from sglang.srt.utils.device import is_npu
 
@@ -371,6 +372,64 @@ def npu_w8a8_mxfp8_linear(
     )
 
     return output_2d.reshape(*orig_shape[:-1], output_2d.shape[-1])
+
+
+class NPUSerializedMXFP8LinearMethod(_NPULinearMethodBase):
+    """Load checkpoint E4M3 weights and UE8M0 weight_scale_inv on arch35."""
+
+    def create_weights(
+        self,
+        layer: torch.nn.Module,
+        input_size_per_partition: int,
+        output_partition_sizes: List[int],
+        input_size: int,
+        output_size: int,
+        params_dtype: torch.dtype,
+        skip_block_quant_check: bool = False,
+        **extra_weight_attrs,
+    ):
+        from sglang.srt.layers.quantization.fp8 import Fp8LinearMethod
+
+        weight_loader = extra_weight_attrs["weight_loader"]
+
+        def load_param(param, loaded_weight, *args, **kwargs):
+            if param.dtype == torch.uint8:
+                # Copy E8M0 exponent bytes before TP sharding can cast them.
+                if loaded_weight.dtype == torch.float8_e8m0fnu:
+                    loaded_weight = loaded_weight.view(torch.uint8)
+                elif loaded_weight.dtype != torch.uint8:
+                    raise ValueError("Expected MXFP8 scales in uint8 or E8M0 format")
+            return weight_loader(param, loaded_weight, *args, **kwargs)
+
+        Fp8LinearMethod.create_fp8_weight_(
+            layer,
+            block_quant=True,
+            quant_config=self.quant_config,
+            use_mxfp8=True,
+            output_size_per_partition=sum(output_partition_sizes),
+            input_size_per_partition=input_size_per_partition,
+            output_partition_sizes=output_partition_sizes,
+            input_size=input_size,
+            output_size=output_size,
+            params_dtype=params_dtype,
+            weight_loader=load_param,
+            is_checkpoint_fp8_serialized=True,
+            skip_block_quant_check=skip_block_quant_check,
+        )
+
+    def process_weights_after_loading(self, layer: torch.nn.Module) -> None:
+        process_npu_arch35_mxfp8_linear_weights(
+            layer, self.quant_config.weight_block_size, scale_fmt="ue8m0"
+        )
+
+    def apply(self, layer, x, bias=None):
+        return npu_w8a8_mxfp8_linear(
+            x,
+            layer.weight,
+            self.quant_config.weight_block_size,
+            layer.weight_scale_inv,
+            bias=bias,
+        )
 
 
 class NPU_W4A4DynamicLinearMethod(_NPULinearMethodBase):
