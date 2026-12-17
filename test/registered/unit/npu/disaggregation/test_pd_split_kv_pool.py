@@ -3,7 +3,7 @@ import sys
 import unittest
 from pathlib import Path
 from types import ModuleType, SimpleNamespace
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 import torch
 
@@ -391,6 +391,8 @@ class TestPDSplitKVPool(CustomTestCase):
             Scene=SimpleNamespace(SHARED=object()),
             initialize=lambda config: 0,
             empty=allocate,
+            malloc=Mock(return_value=0x1000),
+            free=Mock(),
             get_dva=lambda address: address,
             sparse_copy=sparse_copy,
         )
@@ -425,7 +427,7 @@ class TestPDSplitKVPool(CustomTestCase):
                 allocations.clear()
                 kwargs = dict(
                     tokens=page_size * 2,
-                    layers=1,
+                    layers=2,
                     page_size=page_size,
                     head_num=head_num,
                     widths=widths,
@@ -434,10 +436,19 @@ class TestPDSplitKVPool(CustomTestCase):
                 )
                 owner = HostKVPool(group=Group(0), **kwargs)
                 peer = HostKVPool(group=Group(1), **kwargs)
-                self.assertEqual(len(allocations), 1)
+                self.assertEqual(len(allocations), kwargs["layers"] * len(widths))
+                for pool in (owner, peer):
+                    self.assertIsNone(pool.pd_registration_region)
+                    self.assertFalse(pool._device_offsets)
+                    for component in pool.buffers:
+                        for buffer in component:
+                            self.assertEqual(
+                                pool.device_address(buffer), buffer.data_ptr()
+                            )
+                            self.assertEqual(buffer.data_ptr() % pool.alignment, 0)
                 self.assertEqual(
-                    [c[0].data_ptr() for c in owner.buffers],
-                    [c[0].data_ptr() for c in peer.buffers],
+                    [b.data_ptr() for c in owner.buffers for b in c],
+                    [b.data_ptr() for c in peer.buffers for b in c],
                 )
                 for component, width in zip(owner.buffers, widths):
                     self.assertEqual(
@@ -469,6 +480,7 @@ class TestPDSplitKVPool(CustomTestCase):
                     self.assertTrue(torch.all(tensor == 17))
 
             messages.clear()
+            allocations.clear()
             with patch.object(offload, "get_dva", side_effect=lambda p: p + 4096):
                 owner = HostKVPool(group=Group(0), **kwargs)
             with (
@@ -479,7 +491,13 @@ class TestPDSplitKVPool(CustomTestCase):
                 ),
             ):
                 peer = HostKVPool(group=Group(1), **kwargs)
+            self.assertEqual(len(allocations), 1)
             for pool, offset in ((owner, 4096), (peer, 8192 - 128)):
+                base, length = pool.pd_registration_region
+                self.assertEqual(base, pool.buffers[0][0].data_ptr())
+                self.assertEqual(
+                    length, kwargs["layers"] * len(widths) * pool.alignment
+                )
                 views = [component[0][1:] for component in pool.buffers]
                 for view in views:
                     self.assertEqual(
@@ -516,6 +534,14 @@ class TestPDSplitKVPool(CustomTestCase):
                         torch.equal(src if upload else dst, host_ptrs + offset)
                     )
                     self.assertTrue(torch.all((dst if upload else src) == 0))
+
+            messages.clear()
+            offload.free.reset_mock()
+            with patch.object(offload, "get_dva", return_value=0):
+                for rank in (0, 1):
+                    with self.assertRaisesRegex(RuntimeError, "pool mapping"):
+                        HostKVPool(group=Group(rank), **kwargs)
+            offload.free.assert_called_once_with(0x1000)
 
 
 if __name__ == "__main__":
