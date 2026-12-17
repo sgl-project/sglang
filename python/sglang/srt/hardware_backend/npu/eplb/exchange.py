@@ -2,7 +2,8 @@
 
 from __future__ import annotations
 
-from itertools import chain, zip_longest
+from collections import defaultdict
+from itertools import chain
 from typing import NamedTuple
 
 import torch
@@ -18,38 +19,68 @@ class _Round(NamedTuple):
     recv_rows: slice
 
 
+def _ordered_moves(comm_ranks, world_size, by_pair):
+    """Assign sends as in P2P and give every rank the same global move order."""
+    queues = defaultdict(list)
+    remaining = [0] * world_size
+    for expert, (owners, peers) in comm_ranks.items():
+        chunks = (
+            _ChunkUtils(chunk_values=owners, element_values=peers)
+            if len(owners) > 1
+            else None
+        )
+        for dst in peers:
+            src = chunks.chunk_value_from_element_value(dst) if chunks else owners[0]
+            queues[src, dst if by_pair else None].append((expert, dst))
+            remaining[src] += 1
+
+    moves = []
+    for (src, _), queue in queues.items():
+        # Interleave by sender for small buffers. Otherwise spread each
+        # pair's rows evenly: a four-row queue gets 1/8, 3/8, 5/8, 7/8,
+        # and a single row gets 1/2. Rank ids break ties across queues.
+        queue.sort()
+        for i, (expert, dst) in enumerate(queue):
+            position = (i + 0.5) / len(queue) if by_pair else i
+            moves.append((position, src, dst, expert))
+    moves.sort()
+    return moves, remaining
+
+
 def _plan_exchange(old, new, comm_ranks, rank, world_size, capacity):
     """Derive the same rounds on every rank, retaining only local row indices."""
-    outgoing = [[] for _ in range(world_size)]
-    for expert, (owners, peers) in sorted(comm_ranks.items()):
-        # Same replica assignment as the single-node P2P updater.
-        chunks = _ChunkUtils(chunk_values=owners, element_values=peers)
-        for dst in peers:
-            src = chunks.chunk_value_from_element_value(dst)
-            outgoing[src].append((src, dst, expert))
-
-    # Interleave senders so one busy source cannot fill a peer's staging
-    # before that peer has had a chance to use its own send space.
-    pending = [move for move in chain.from_iterable(zip_longest(*outgoing)) if move]
+    by_pair = capacity >= world_size
+    pending, remaining = _ordered_moves(comm_ranks, world_size, by_pair)
     free = [capacity] * world_size
     resident = {expert: slot for slot, expert in enumerate(old)}
     staged = {}
     indices = []
     rounds = []
     while pending:
+        # Protect half the pending sends from a burst of incoming rows.
+        # Leave at least one receive free for progress. With less than one
+        # row per rank, reserving rows can delay small exchanges.
+        reserved = [0] * world_size
+        if by_pair:
+            for peer, count in enumerate(remaining):
+                if count > 2 and free[peer] > 2:
+                    reserved[peer] = min(free[peer] - 1, (count + 1) // 2)
         sends = [[] for _ in range(world_size)]
         receives = [[] for _ in range(world_size)]
         sent = [0] * world_size
         deferred = []
-        for src, dst, expert in pending:
-            # Receives permanently extend the prefix. Multiple sends need
-            # disjoint tail rows only for this round. A single send reads
-            # live weights directly, so even a full rank can make progress.
-            if sent[src] >= max(1, free[src]) or sent[dst] > max(1, free[dst] - 1):
-                deferred.append((src, dst, expert))
+        for move in pending:
+            _, src, dst, expert = move
+            # Only a single send can read live weights directly. Larger
+            # sends must fit in the tail until this round finishes.
+            if (sent[src] and sent[src] >= free[src]) or free[dst] <= reserved[dst]:
+                deferred.append(move)
                 continue
             free[dst] -= 1
             sent[src] += 1
+            remaining[src] -= 1
+            if sent[src] > 1 and sent[src] > reserved[src]:
+                reserved[src] = sent[src]
             if src == rank:
                 sends[dst].append(resident[expert])
             if dst == rank:

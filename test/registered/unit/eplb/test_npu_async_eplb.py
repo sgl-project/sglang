@@ -498,6 +498,42 @@ class TestBoundedEplbStaging(unittest.TestCase):
 
 
 class TestAsyncEplbTransport(unittest.TestCase):
+    def test_exchange_interleaves_large_and_small_peer_queues(self):
+        from sglang.srt.hardware_backend.npu.eplb.exchange import _ordered_moves
+
+        peers = {e: ([0], [1]) for e in range(4)}
+        peers[4] = ([0], [2])
+        peers[5] = ([3], [2])
+        moves, remaining = _ordered_moves(peers, 8, by_pair=True)
+        self.assertEqual(remaining, [5, 0, 0, 1, 0, 0, 0, 0])
+        self.assertEqual([e for _, _, _, e in moves], [0, 1, 4, 5, 2, 3])
+        shuffled = dict(reversed(list(peers.items())))
+        self.assertEqual(_ordered_moves(shuffled, 8, by_pair=True)[0], moves)
+
+    def test_busy_sender_keeps_staging_space_for_outgoing_rows(self):
+        from sglang.srt.hardware_backend.npu.eplb.exchange import _plan_exchange
+
+        # Every peer sends to rank zero. Greedily accepting those receives
+        # would leave rank zero sending a single live row each round.
+        world, local = 8, 26
+        old = list(range(world * local))
+        new = old.copy()
+        for slot in range(local):
+            row, peer = divmod(slot, world - 1)
+            other = (peer + 1) * local + row
+            new[slot], new[other] = old[other], old[slot]
+        peers = transport._make_comm_rank_lookup(old, new, local)
+        steps, indices, _, rows = _plan_exchange(
+            old[:local], new[:local], peers, 0, world, local
+        )
+        self.assertLessEqual(len(steps), 5)
+        self.assertEqual(sorted(indices), list(range(local)))
+        self.assertEqual(sorted(dst for _, dst in rows), list(range(local)))
+        for step in steps:
+            count = sum(step.send_splits)
+            if count > 1:
+                self.assertLessEqual(step.recv_rows.stop + count, local)
+
     def test_exchange_reuses_only_unfilled_rows(self):
         from sglang.srt.hardware_backend.npu.eplb.exchange import _plan_exchange
 
