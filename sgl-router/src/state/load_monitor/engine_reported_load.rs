@@ -101,6 +101,8 @@ pub struct RankLoad {
     pub rank: u32,
     /// Absent on legacy publishers. A missing reading does not mean an idle rank.
     pub waiting_uncached: Option<u64>,
+    /// Cumulative uncached tokens prefilled by this rank, available with `waiting_uncached`.
+    pub total_prefill_uncached_tokens: u64,
     /// The publisher started counting PD bootstrap prompts with the telemetry extension.
     pub includes_bootstrap: bool,
     /// KV tokens the rank has committed: in use, plus the prompt tokens of
@@ -643,6 +645,10 @@ impl EngineReportedLoadTable {
                     .native_cache
                     .as_ref()
                     .map(|n| n.num_waiting_uncached_tokens),
+                total_prefill_uncached_tokens: load
+                    .native_cache
+                    .as_ref()
+                    .map_or(0, |n| n.total_prefill_uncached_tokens),
                 // Queued requests hold no KV yet, so in-use tokens alone make
                 // a rank with a deep queue look lightest.
                 num_tokens: load
@@ -933,7 +939,7 @@ mod tests {
             num_waiting_uncached_tokens: 0,
             num_total_tokens: 900,
             max_running_requests: 8,
-            total_prefill_uncached_tokens: 0,
+            total_prefill_uncached_tokens: 1200,
             total_prefill_busy_us: 0,
         };
         let total = LoadStat {
@@ -942,6 +948,8 @@ mod tests {
         };
         t.set("http://w:30000", 0, total, later);
         assert_eq!(tokens(later).unwrap()[0], (0, 900));
+        let ranks = t.fresh_rank_loads("http://w:30000", later).unwrap();
+        assert_eq!(ranks[0].total_prefill_uncached_tokens, 1200);
     }
 
     #[test]

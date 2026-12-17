@@ -33,39 +33,76 @@ struct PrefillState {
     idle: BTreeSet<(Instant, Session)>,
 }
 
-/// Keep the total until first byte. Each dispatch leaves `recent` only once,
-/// either when a snapshot covers it or when its prompt finishes.
+/// Track each dispatch until the engine prefills it or the prompt guard drops.
+/// Dispatch IDs preserve FIFO order even when multiple sends share a clock tick.
 #[derive(Default)]
 struct RankWork {
     total: u64,
     unreported: u64,
-    recent: BTreeMap<Instant, u64>,
+    next_id: u64,
+    recent: BTreeMap<u64, (Instant, u64)>,
+    queued: BTreeMap<u64, u64>,
     snapshot: Option<RankLoad>,
 }
 
 impl RankWork {
+    fn dispatch(&mut self, at: Instant, tokens: u64) -> u64 {
+        let id = self.next_id;
+        self.next_id += 1;
+        self.total += tokens;
+        self.unreported += tokens;
+        self.recent.insert(id, (at, tokens));
+        id
+    }
+
     fn observe(&mut self, load: RankLoad) {
         // Concurrent selectors may arrive with an older reading.
         if self.snapshot.is_some_and(|last| last.at >= load.at) {
             return;
         }
-        // A report received after dispatch may have been sampled before it.
-        // Only credit queue growth, once per token, against older dispatches.
         let Some(previous) = self.snapshot.replace(load) else {
             return;
         };
-        let mut growth = load
+        let previous_waiting = previous.waiting_uncached.unwrap();
+        let prefilled = load
+            .total_prefill_uncached_tokens
+            .saturating_sub(previous.total_prefill_uncached_tokens);
+        // Account for work that drained while new prompts arrived. Charge
+        // completions to the existing non-local backlog before local prompts.
+        let other = previous_waiting.saturating_sub(self.total - self.unreported);
+        let mut completed = prefilled.saturating_sub(other);
+        let mut arrivals = load
             .waiting_uncached
             .unwrap()
-            .saturating_sub(previous.waiting_uncached.unwrap());
-        while self
-            .recent
-            .first_key_value()
-            .is_some_and(|(&t, &tokens)| t < load.at && tokens <= growth)
-        {
-            let (_, tokens) = self.recent.pop_first().unwrap();
-            growth -= tokens;
-            self.unreported -= tokens;
+            .saturating_add(prefilled)
+            .saturating_sub(previous_waiting);
+        // A report can only cover dispatches older than its receipt time.
+        while let Some(mut entry) = self.recent.first_entry() {
+            let (at, tokens) = *entry.get();
+            if at >= load.at || arrivals == 0 {
+                break;
+            }
+            let seen = arrivals.min(tokens);
+            arrivals -= seen;
+            self.unreported -= seen;
+            *self.queued.entry(*entry.key()).or_default() += seen;
+            if seen < tokens {
+                entry.get_mut().1 -= seen;
+                break;
+            }
+            entry.remove();
+        }
+        while let Some(mut entry) = self.queued.first_entry() {
+            if completed == 0 {
+                break;
+            }
+            let done = completed.min(*entry.get());
+            completed -= done;
+            self.total -= done;
+            *entry.get_mut() -= done;
+            if *entry.get() == 0 {
+                entry.remove();
+            }
         }
     }
 
@@ -73,8 +110,8 @@ impl RankWork {
         let Some(load) = self.snapshot.filter(|_| complete) else {
             return self.total;
         };
-        // Queue growth can come from other routers, and legacy queues omit
-        // bootstrap prompts. Keep local work as a floor until first byte.
+        // Queue growth can come from other routers. Keep a floor only for
+        // local work without corresponding prefill progress.
         load.waiting_uncached
             .unwrap()
             .saturating_add(self.unreported)
@@ -97,22 +134,19 @@ pub(crate) struct Reservation {
 pub(crate) struct PromptGuard {
     state: Arc<parking_lot::Mutex<PrefillState>>,
     rank: usize,
-    at: Instant,
-    tokens: u64,
+    id: u64,
 }
 
 impl Drop for PromptGuard {
     fn drop(&mut self) {
         let mut state = self.state.lock();
         let work = &mut state.ranks[self.rank];
-        work.total -= self.tokens;
-        // Multiple dispatches can share a clock tick.
-        if let Some(tokens) = work.recent.get_mut(&self.at) {
-            *tokens -= self.tokens;
-            if *tokens == 0 {
-                work.recent.remove(&self.at);
-            }
-            work.unreported -= self.tokens;
+        if let Some((_, tokens)) = work.recent.remove(&self.id) {
+            work.unreported -= tokens;
+            work.total -= tokens;
+        }
+        if let Some(tokens) = work.queued.remove(&self.id) {
+            work.total -= tokens;
         }
     }
 }
@@ -174,18 +208,18 @@ impl PrefillBalance {
             .and_then(|id| state.sessions.get(&id))
             .filter(|b| b.active > 0 || now.duration_since(b.last) < idle_timeout)
             .map(|b| b.rank);
-        let rank = pinned.or(bound).unwrap_or_else(|| {
-            // fresh_rank_loads returns readings in rank order.
-            let complete = loads.len() == ranks as usize
-                && loads
-                    .iter()
-                    .enumerate()
-                    .all(|(i, load)| load.rank as usize == i && load.waiting_uncached.is_some());
-            if complete {
-                for (work, load) in state.ranks.iter_mut().zip(loads) {
-                    work.observe(*load);
-                }
+        // Even a pinned dispatch needs a baseline for the next report.
+        let complete = loads.len() == ranks as usize
+            && loads
+                .iter()
+                .enumerate()
+                .all(|(i, load)| load.rank as usize == i && load.waiting_uncached.is_some());
+        if complete {
+            for (work, load) in state.ranks.iter_mut().zip(loads) {
+                work.observe(*load);
             }
+        }
+        let rank = pinned.or(bound).unwrap_or_else(|| {
             let start = key.map_or_else(
                 || worker.next_dp_rank_turn() % ranks as usize,
                 |id| (u64::from_be_bytes(id[..8].try_into().unwrap()) % u64::from(ranks)) as usize,
@@ -215,10 +249,7 @@ impl PrefillBalance {
             state.idle.remove(&(last, id));
         }
         let tokens = uncached[rank as usize];
-        let work = &mut state.ranks[rank as usize];
-        work.total += tokens;
-        work.unreported += tokens;
-        *work.recent.entry(now).or_default() += tokens;
+        let id = state.ranks[rank as usize].dispatch(now, tokens);
         let mut guard = worker.dp_rank_guard(rank);
         guard.prefill = Some(Box::new(Reservation {
             state: self.state.clone(),
@@ -226,8 +257,7 @@ impl PrefillBalance {
             prompt: Some(PromptGuard {
                 state: self.state.clone(),
                 rank: rank as usize,
-                at: now,
-                tokens,
+                id,
             }),
         }));
         (rank, guard)
@@ -413,8 +443,23 @@ mod tests {
             .lock()
             .ranks
             .iter()
-            .all(|r| r.total == 0 && r.unreported == 0 && r.recent.is_empty()));
+            .all(|r| r.total == 0
+                && r.unreported == 0
+                && r.recent.is_empty()
+                && r.queued.is_empty()));
         assert_eq!(w.dp_rank_inflight(long), 0);
+    }
+
+    fn prefill_load(rank: u32, waiting_uncached: Option<u64>, prefilled: u64) -> RankLoad {
+        RankLoad {
+            rank,
+            waiting_uncached,
+            total_prefill_uncached_tokens: prefilled,
+            includes_bootstrap: true,
+            num_tokens: 0,
+            num_reqs: 0,
+            at: Instant::now(),
+        }
     }
 
     #[test]
@@ -424,14 +469,7 @@ mod tests {
             w.prefill_balance
                 .reserve(&w, None, Duration::ZERO, loads, cost, None)
         };
-        let reading = |rank, waiting_uncached| RankLoad {
-            rank,
-            waiting_uncached,
-            includes_bootstrap: true,
-            num_tokens: 0,
-            num_reqs: 0,
-            at: Instant::now(),
-        };
+        let reading = |rank, waiting| prefill_load(rank, waiting, 0);
         let (rank, mut long) = pick(&[], &[9000, 10000]);
         assert_eq!(rank, 0);
         let loads = [reading(0, Some(0)), reading(1, Some(500))];
@@ -446,21 +484,73 @@ mod tests {
         assert_eq!(pick(&partial, &[100, 100]).0, 1);
     }
 
+    fn pick_prefill(
+        w: &Worker,
+        waiting: u64,
+        prefilled: u64,
+        other: u64,
+        cost: u64,
+    ) -> (u32, DpRankGuard) {
+        let loads = [
+            prefill_load(0, Some(waiting), prefilled),
+            prefill_load(1, Some(other), 0),
+        ];
+        w.prefill_balance
+            .reserve(w, None, Duration::ZERO, &loads, &[cost; 2], None)
+    }
+
+    #[test]
+    fn prefill_accounts_for_work_drained_between_reports() {
+        let w = worker(2);
+        let (rank, _long) = pick_prefill(&w, 1_000, 5_000, 40_000, 32_000);
+        assert_eq!(rank, 0);
+        // The entire old queue drained as the new prompt arrived.
+        assert_eq!(pick_prefill(&w, 32_000, 6_000, 40_000, 100).0, 0);
+    }
+
+    #[test]
+    fn prefill_retires_completed_work_during_decode() {
+        let w = worker(2);
+        let (rank, _long) = pick_prefill(&w, 0, 0, 1_000, 32_000);
+        assert_eq!(rank, 0);
+        assert_eq!(pick_prefill(&w, 32_000, 0, 1_000, 100).0, 1);
+        assert_eq!(pick_prefill(&w, 8_000, 24_000, 9_000, 100).0, 0);
+        assert_eq!(pick_prefill(&w, 0, 32_000, 1_000, 100).0, 0);
+        assert_eq!(w.dp_rank_inflight(rank), 1);
+    }
+
+    #[test]
+    fn prefill_releases_only_the_remaining_tokens_of_a_pinned_prompt() {
+        let w = worker(2);
+        let pick = |waiting, prefilled, cost| {
+            let loads = [0, 1].map(|r| prefill_load(r, Some(waiting), prefilled));
+            w.prefill_balance.reserve(
+                &w,
+                Some(PrefillKey::Sticky("s")),
+                Duration::ZERO,
+                &loads,
+                &[cost; 2],
+                None,
+            )
+        };
+        let (rank, first) = pick(0, 1000, 100);
+        // Of the first 100 tokens, 40 completed, 30 queued and 30 are in transit.
+        let (_, second) = pick(30, 1040, 50);
+        let pending = || w.prefill_balance.state.lock().ranks[rank as usize].pending(false);
+        assert_eq!(pending(), 110);
+        drop(first);
+        assert_eq!(pending(), 50);
+        // A counter reset provides no evidence of prefill progress.
+        drop(pick(0, 0, 10));
+        assert_eq!(pending(), 50);
+        drop(second);
+        assert_eq!(pending(), 0);
+    }
+
     #[test]
     fn prefill_keeps_dispatch_until_queue_growth_covers_it() {
         let w = worker(2);
-        let pick = |waiting, other| {
-            let loads = [(0, waiting), (1, other)].map(|(rank, tokens)| RankLoad {
-                rank,
-                waiting_uncached: Some(tokens),
-                includes_bootstrap: true,
-                num_tokens: 0,
-                num_reqs: 0,
-                at: Instant::now(),
-            });
-            w.prefill_balance
-                .reserve(&w, None, Duration::ZERO, &loads, &[200, 200], None)
-        };
+        let pick = |waiting, other| pick_prefill(&w, waiting, 0, other, 200);
         let (rank, _prompt) = pick(1000, 1100);
         assert_eq!(rank, 0);
         assert_eq!(pick(1000, 1100).0, 1);
@@ -578,6 +668,7 @@ mod tests {
         let w = worker(2);
         let reading = |rank, num_tokens, num_reqs, at| RankLoad {
             waiting_uncached: None,
+            total_prefill_uncached_tokens: 0,
             includes_bootstrap: false,
             rank,
             num_tokens,
