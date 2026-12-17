@@ -63,6 +63,40 @@ def _reference_chain(
     out_buf[: len(mamba_indices)].copy_(mamba_indices)
 
 
+def _make_requests(total_bs, gen):
+    # Production dtypes: req_pool_indices int64 (static replay buffer),
+    # req_index_to_mamba_index_mapping int32, state_indices_list int32.
+    req_pool = torch.randint(
+        0, _REQ_POOL_SIZE, (total_bs + _GUARD,), generator=gen, dtype=torch.int64
+    )
+    req_pool[total_bs:] = _GUARD_SENTINEL
+    mapping = torch.randint(
+        0, _MAMBA_POOL_SIZE, (_REQ_POOL_SIZE,), generator=gen, dtype=torch.int32
+    )
+    return req_pool, mapping
+
+
+def _run_pair(
+    req_ref, req_fused, out_ref, out_fused, mapping, valid_bs, total_bs, **options
+):
+    _reference_chain(
+        req_pool_indices=req_ref,
+        mapping=mapping,
+        out_buf=out_ref,
+        valid_bs=valid_bs,
+        total_bs=total_bs,
+        **options,
+    )
+    return fused_replay_state_indices(
+        req_pool_indices=req_fused,
+        mamba_index_mapping=mapping,
+        out_state_indices=out_fused,
+        valid_bs=valid_bs,
+        total_bs=total_bs,
+        **options,
+    )
+
+
 @unittest.skipUnless(torch.cuda.is_available(), "requires CUDA (triton kernel)")
 class TestFusedReplayStateIndices(CustomTestCase):
     def _run_case(self, total_bs: int, num_padding: int, seed: int) -> None:
@@ -70,15 +104,7 @@ class TestFusedReplayStateIndices(CustomTestCase):
         gen = torch.Generator(device="cpu").manual_seed(seed)
         valid_bs = total_bs - num_padding
 
-        # Production dtypes: req_pool_indices int64 (static replay buffer),
-        # req_index_to_mamba_index_mapping int32, state_indices_list int32.
-        req_pool = torch.randint(
-            0, _REQ_POOL_SIZE, (total_bs + _GUARD,), generator=gen, dtype=torch.int64
-        )
-        req_pool[total_bs:] = _GUARD_SENTINEL
-        mapping = torch.randint(
-            0, _MAMBA_POOL_SIZE, (_REQ_POOL_SIZE,), generator=gen, dtype=torch.int32
-        )
+        req_pool, mapping = _make_requests(total_bs, gen)
         out = torch.full((total_bs + _GUARD,), _OUT_POISON, dtype=torch.int32)
 
         req_pool_ref = req_pool.to(device)
@@ -87,19 +113,14 @@ class TestFusedReplayStateIndices(CustomTestCase):
         out_ref = out.to(device)
         out_fused = out.to(device)
 
-        _reference_chain(
-            req_pool_indices=req_pool_ref,
-            mapping=mapping_dev,
-            out_buf=out_ref,
-            valid_bs=valid_bs,
-            total_bs=total_bs,
-        )
-        returned = fused_replay_state_indices(
-            req_pool_indices=req_pool_fused,
-            mamba_index_mapping=mapping_dev,
-            out_state_indices=out_fused,
-            valid_bs=valid_bs,
-            total_bs=total_bs,
+        returned = _run_pair(
+            req_pool_ref,
+            req_pool_fused,
+            out_ref,
+            out_fused,
+            mapping_dev,
+            valid_bs,
+            total_bs,
         )
         torch.cuda.synchronize()
 
@@ -154,13 +175,7 @@ class TestFusedReplayStateIndices(CustomTestCase):
         gen = torch.Generator(device="cpu").manual_seed(seed + 1000)
         valid_bs = total_bs - num_padding
 
-        req_pool = torch.randint(
-            0, _REQ_POOL_SIZE, (total_bs + _GUARD,), generator=gen, dtype=torch.int64
-        )
-        req_pool[total_bs:] = _GUARD_SENTINEL
-        mapping = torch.randint(
-            0, _MAMBA_POOL_SIZE, (_REQ_POOL_SIZE,), generator=gen, dtype=torch.int32
-        )
+        req_pool, mapping = _make_requests(total_bs, gen)
         # Scrambled table with a tombstone, so a skipped gather cannot pass.
         v2p = torch.randperm(_MAMBA_POOL_SIZE + 1, generator=gen).to(torch.int64)
         v2p[7] = -1
@@ -170,20 +185,14 @@ class TestFusedReplayStateIndices(CustomTestCase):
         out_ref, out_fused = out.clone().to(device), out.clone().to(device)
         mapping_d, v2p_d = mapping.to(device), v2p.to(device)
 
-        _reference_chain(
-            req_pool_indices=req_ref,
-            mapping=mapping_d,
-            out_buf=out_ref,
-            valid_bs=valid_bs,
-            total_bs=total_bs,
-            v2p=v2p_d,
-        )
-        returned = fused_replay_state_indices(
-            req_pool_indices=req_fused,
-            mamba_index_mapping=mapping_d,
-            out_state_indices=out_fused,
-            valid_bs=valid_bs,
-            total_bs=total_bs,
+        returned = _run_pair(
+            req_ref,
+            req_fused,
+            out_ref,
+            out_fused,
+            mapping_d,
+            valid_bs,
+            total_bs,
             v2p=v2p_d,
         )
         case = f"v2p {total_bs=} {num_padding=} {seed=}"
@@ -203,31 +212,23 @@ class TestFusedReplayStateIndices(CustomTestCase):
             f"out guard tail clobbered ({case})",
         )
 
-    def test_v2p_matrix(self):
-        for total_bs in (1, 7, 32, 33, 63, 64, 65, 129):
+    def _run_matrix(self, run_case, sizes, seeds):
+        for total_bs in sizes:
             paddings = sorted({0, 1, total_bs // 2, total_bs - 1, total_bs})
             for num_padding in paddings:
-                for seed in (0, 1):
+                for seed in seeds:
                     with self.subTest(
                         total_bs=total_bs, num_padding=num_padding, seed=seed
                     ):
-                        self._run_v2p_case(
-                            total_bs=total_bs, num_padding=num_padding, seed=seed
-                        )
+                        run_case(total_bs=total_bs, num_padding=num_padding, seed=seed)
+
+    def test_v2p_matrix(self):
+        self._run_matrix(self._run_v2p_case, (1, 7, 32, 33, 63, 64, 65, 129), (0, 1))
 
     def test_matrix(self):
         # Non-power-of-two sizes (7, 33) exercise the BS_UPPER in_range mask;
         # num_padding also covers fully padded batches and both sides of the 64-row floor.
-        for total_bs in (1, 2, 7, 32, 33, 63, 64, 65, 129):
-            paddings = sorted({0, 1, total_bs // 2, total_bs - 1, total_bs})
-            for num_padding in paddings:
-                for seed in (0, 1, 2):
-                    with self.subTest(
-                        total_bs=total_bs, num_padding=num_padding, seed=seed
-                    ):
-                        self._run_case(
-                            total_bs=total_bs, num_padding=num_padding, seed=seed
-                        )
+        self._run_matrix(self._run_case, (1, 2, 7, 32, 33, 63, 64, 65, 129), (0, 1, 2))
 
     def test_shared_mamba_slots(self):
         # Multiple requests mapping to the same mamba slot (mapping is not
@@ -243,19 +244,8 @@ class TestFusedReplayStateIndices(CustomTestCase):
         out_ref, out_fused = out.to(device), out.to(device)
         mapping_dev = mapping_const.to(device)
 
-        _reference_chain(
-            req_pool_indices=req_ref,
-            mapping=mapping_dev,
-            out_buf=out_ref,
-            valid_bs=valid_bs,
-            total_bs=total_bs,
-        )
-        fused_replay_state_indices(
-            req_pool_indices=req_fused,
-            mamba_index_mapping=mapping_dev,
-            out_state_indices=out_fused,
-            valid_bs=valid_bs,
-            total_bs=total_bs,
+        _run_pair(
+            req_ref, req_fused, out_ref, out_fused, mapping_dev, valid_bs, total_bs
         )
         torch.cuda.synchronize()
         self.assertTrue(torch.equal(out_ref, out_fused))
