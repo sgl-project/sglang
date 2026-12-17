@@ -262,6 +262,30 @@ class TestTritonDenseAttentionBackendCorrectness(CustomTestCase):
         for name, got, want in zip("KV", rows, expected):
             self.assertTrue(torch.equal(got, want), name)
 
+    def test_pool_layouts_cuda_graph_decode(self):
+        for case in self.CUDA_GRAPH_CASES[:2]:
+            for layout in POOL_LAYOUTS[1:]:
+                with self.subTest(case=case.name, layout=layout):
+                    run_dense_cuda_graph_decode_case(
+                        self, dataclasses.replace(case, pool_layout=layout)
+                    )
+
+    @unittest.skipIf(
+        is_hip(),
+        "split-op extend runner exercises the piecewise-CUDA-graph path "
+        "(TcPiecewiseForwardContext.num_tokens), which is not wired on ROCm.",
+    )
+    def test_pool_layouts_split_op_extend(self):
+        case, static_num_tokens = self.SPLIT_OP_CASES[0]
+        for layout in POOL_LAYOUTS[1:]:
+            with self.subTest(case=case.name, layout=layout):
+                run_dense_split_op_extend_case(
+                    self,
+                    dataclasses.replace(case, pool_layout=layout),
+                    breakable=False,
+                    static_num_tokens=static_num_tokens,
+                )
+
     @unittest.skipUnless(
         torch.version.cuda or is_gfx95_supported(),
         "the backend verifies with split-KV at topk 1 on CUDA and gfx95 only",
