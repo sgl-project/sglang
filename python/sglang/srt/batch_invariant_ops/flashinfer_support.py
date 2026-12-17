@@ -8,7 +8,6 @@ adds or drops reaches SGLang with the FlashInfer bump.
 from __future__ import annotations
 
 import functools
-import importlib
 
 import torch
 
@@ -21,23 +20,25 @@ def has_flashinfer_bi_moe_bf16() -> bool:
     ``MoELayer`` class and the weight/spec helpers its SGLang runner uses."""
     if not is_flashinfer_available():
         return False
-    required = {
-        "flashinfer.fused_moe": (
-            "BatchInvariantBf16Config",
-            "MoELayer",
-            "SwiGLUStep",
-        ),
-        "flashinfer.fused_moe.batch_invariant.api": ("MAX_E", "MoEWeights"),
-        "flashinfer.fused_moe.batch_invariant.runner": ("BatchInvariantMoeRunner",),
-        "flashinfer.fused_moe.batch_invariant.spec": ("MAX_TOP_K", "activation_of"),
-    }
-    for mod_name, symbols in required.items():
-        try:
-            mod = importlib.import_module(mod_name)
-        except ImportError:
-            return False
-        if not all(hasattr(mod, s) for s in symbols):
-            return False
+    try:
+        from flashinfer.fused_moe import (  # noqa: F401
+            BatchInvariantBf16Config,
+            MoELayer,
+            SwiGLUStep,
+        )
+        from flashinfer.fused_moe.batch_invariant.api import (  # noqa: F401
+            MAX_E,
+            MoEWeights,
+        )
+        from flashinfer.fused_moe.batch_invariant.runner import (  # noqa: F401
+            BatchInvariantMoeRunner,
+        )
+        from flashinfer.fused_moe.batch_invariant.spec import (  # noqa: F401
+            MAX_TOP_K,
+            activation_of,
+        )
+    except ImportError:
+        return False
     return True
 
 

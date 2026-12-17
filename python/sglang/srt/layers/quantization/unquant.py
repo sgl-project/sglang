@@ -1770,7 +1770,7 @@ class UnquantizedFusedMoEMethod(FusedMoEMethodBase, BaseFusedOp):
         if (
             not self.use_flashinfer_batch_invariant
             or not layer.moe_runner_config.is_gated
-            or param is not getattr(layer, "w13_weight", None)
+            or param is not layer.w13_weight
         ):
             return
         with self._w13_bi_lock:
@@ -2058,7 +2058,6 @@ class UnquantizedFusedMoEMethod(FusedMoEMethodBase, BaseFusedOp):
             quant_info = FlashInferBatchInvariantMoeQuantInfo(
                 w13_weight=layer.w13_weight,
                 w2_weight=layer.w2_weight,
-                apply_routed_scaling_factor=not layer.should_fuse_routed_scaling_factor_in_topk,
             )
             return self.runner.run(dispatch_output, quant_info)
         else:

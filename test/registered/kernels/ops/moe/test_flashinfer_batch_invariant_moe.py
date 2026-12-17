@@ -32,11 +32,12 @@ from sglang.srt.layers.moe.moe_runner.flashinfer_batch_invariant import (
     DIRECT_WEIGHT_UPDATE_ERROR,
     FlashInferBatchInvariantMoeQuantInfo,
     FlashInferBatchInvariantRunnerCore,
+    _initial_tune_max_tokens,
     interleave_w13_gate_up_inplace,
     restore_w13_gate_up_inplace,
 )
 from sglang.srt.layers.moe.token_dispatcher.standard import StandardDispatchOutput
-from sglang.srt.layers.moe.topk import StandardTopKOutput
+from sglang.srt.layers.moe.topk import StandardTopKOutput, TopK
 from sglang.srt.layers.moe.utils import MoeRunnerBackend
 from sglang.srt.runtime_context import get_flags
 from sglang.srt.server_args import ServerArgs, set_global_server_args_for_scheduler
@@ -238,6 +239,57 @@ class TestFlashInferBatchInvariantMoE(CustomTestCase):
                     apply_router_weight_on_input=on_input,
                 )
 
+                if scale is not None:
+                    # Exercise the serving path where TopK fuses routed_scaling_factor
+                    # into topk_weights via FusedMoE.should_fuse_routed_scaling_factor_in_topk.
+                    with get_flags().moe.override(
+                        runner_backend=MoeRunnerBackend.FLASHINFER_BATCH_INVARIANT,
+                        runner_backend_explicit=True,
+                    ):
+                        moe = FusedMoE(
+                            num_experts=e,
+                            top_k=topk,
+                            hidden_size=hidden,
+                            intermediate_size=inter,
+                            layer_id=0,
+                            params_dtype=torch.bfloat16,
+                            activation=act,
+                            is_gated=is_gated,
+                            routed_scaling_factor=scale,
+                            apply_router_weight_on_input=on_input,
+                        ).cuda()
+                    self.assertTrue(moe.should_fuse_routed_scaling_factor_in_topk)
+                    moe.w13_weight.data.copy_(w13_orig)
+                    moe.w2_weight.data.copy_(w2)
+                    moe.quant_method.process_weights_after_loading(moe)
+                    router = TopK(
+                        top_k=topk,
+                        layer_id=0,
+                        renormalize=True,
+                        routed_scaling_factor=scale,
+                        apply_routed_scaling_factor_on_output=(
+                            moe.should_fuse_routed_scaling_factor_in_topk
+                        ),
+                    )
+                    router.bind_runner_backend(moe.runner_backend)
+                    topk_out = router(x, logits)
+                    if drop_slot and m > 0:
+                        topk_out.topk_ids[::2, -1] = -1
+                    ref_scaled = _reference_moe(
+                        x,
+                        w13_orig,
+                        w2,
+                        topk_out.topk_weights / scale,
+                        topk_out.topk_ids,
+                        is_gated=is_gated,
+                        activation=act,
+                        routed_scaling_factor=scale,
+                        apply_router_weight_on_input=on_input,
+                    )
+                    out = moe(x, topk_out)
+                    torch.testing.assert_close(out, ref_scaled, rtol=2e-2, atol=2e-2)
+                    continue
+
                 w13 = w13_orig.clone()
                 if is_gated:
                     interleave_w13_gate_up_inplace(w13)
@@ -259,7 +311,6 @@ class TestFlashInferBatchInvariantMoE(CustomTestCase):
                 qinfo = FlashInferBatchInvariantMoeQuantInfo(
                     w13_weight=w13,
                     w2_weight=w2,
-                    apply_routed_scaling_factor=scale is not None,
                 )
                 out = core.run_from_dispatch(
                     StandardDispatchOutput(
@@ -474,7 +525,15 @@ class TestFlashInferBatchInvariantMoE(CustomTestCase):
                 with_bias=True,
             ).cuda()
 
-        # Exceeding tune_max_num_tokens raises early rather than rebuilding at forward time.
+        # _initial_tune_max_tokens scales by num_dp_ranks (covering --attn-dp-size),
+        # and exceeding _tune_max_tokens (e.g. --chunked-prefill-size -1) rebuilds.
+        base_ceiling = _initial_tune_max_tokens()
+        with unittest.mock.patch(
+            "sglang.srt.layers.moe.moe_runner.flashinfer_batch_invariant.get_parallel"
+        ) as mock_par:
+            mock_par.return_value.num_dp_ranks = 4
+            self.assertEqual(_initial_tune_max_tokens(), base_ceiling * 4)
+
         cfg = MoeRunnerConfig(
             num_experts=8,
             num_local_experts=8,
@@ -490,12 +549,13 @@ class TestFlashInferBatchInvariantMoE(CustomTestCase):
         x = torch.zeros(17, 256, device="cuda", dtype=torch.bfloat16)
         ids = torch.zeros(17, 2, device="cuda", dtype=torch.int32)
         wts = torch.ones(17, 2, device="cuda", dtype=torch.float32) / 2
-        with self.assertRaisesRegex(ValueError, "tune_max_num_tokens"):
-            core.run_from_dispatch(
-                StandardDispatchOutput(x, None, StandardTopKOutput(wts, ids, None)),
-                FlashInferBatchInvariantMoeQuantInfo(w13_weight=w13, w2_weight=w2),
-                cfg,
-            )
+        out = core.run_from_dispatch(
+            StandardDispatchOutput(x, None, StandardTopKOutput(wts, ids, None)),
+            FlashInferBatchInvariantMoeQuantInfo(w13_weight=w13, w2_weight=w2),
+            cfg,
+        ).hidden_states
+        self.assertEqual(tuple(out.shape), (17, 256))
+        self.assertGreaterEqual(core._tune_max_tokens, 32)
 
 
 if __name__ == "__main__":

@@ -1389,7 +1389,6 @@ def _effective_moe_quantization(view: Any) -> Optional[str]:
     """Effective checkpoint/CLI quantization method for MoE backend gating."""
     if view.quantization is not None:
         return view.quantization
-    from sglang.srt.configs.quant_utils import get_quantization_config
     from sglang.srt.connector import ConnectorType
     from sglang.srt.utils.common import parse_connector_type
 
@@ -1399,14 +1398,7 @@ def _effective_moe_quantization(view: Any) -> Optional[str]:
         model_config = model_config_of(view)
     except Exception:
         return None
-    if getattr(model_config, "quantization", None) is not None:
-        return model_config.quantization
-    hf_qmethod = get_quantization_config(model_config.hf_config)
-    if hf_qmethod is not None:
-        return hf_qmethod
-    if getattr(model_config.hf_config, "quantization_config", None) is not None:
-        return "quantized"
-    return None
+    return model_config.quantization
 
 
 def _is_unquantized_bf16_moe_model(view: Any) -> bool:
@@ -1456,7 +1448,7 @@ def _deterministic_moe_runner_backend(view: Any) -> dict:
         and effective_quant is None
         and view.moe_a2a_backend == "none"
         and view.ep_size == 1
-        and not getattr(view, "enable_eplb", False)
+        and not view.enable_eplb
         and _flashinfer_bi_moe_platform_reason() is None
         and not _lora_targets_moe_experts(view)
         and _is_unquantized_bf16_moe_model(view)

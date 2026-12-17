@@ -55,7 +55,6 @@ DIRECT_WEIGHT_UPDATE_ERROR = (
 class FlashInferBatchInvariantMoeQuantInfo(MoeQuantInfo):
     w13_weight: torch.Tensor
     w2_weight: torch.Tensor
-    apply_routed_scaling_factor: bool = False
 
 
 def _interleave_indices(two_inter: int, device: torch.device) -> torch.Tensor:
@@ -219,8 +218,10 @@ def _initial_tune_max_tokens() -> int:
         and ctx.is_config_namespace_published("spec")
         and ctx.is_config_namespace_published("exec")
     ):
-        dp_size = max(1, get_parallel().dp_size)
-        return max(_DEFAULT_TUNE_MAX_TOKENS, cutedsl_moe_max_num_tokens() * dp_size)
+        num_dp_ranks = max(1, get_parallel().num_dp_ranks)
+        return max(
+            _DEFAULT_TUNE_MAX_TOKENS, cutedsl_moe_max_num_tokens() * num_dp_ranks
+        )
     return _DEFAULT_TUNE_MAX_TOKENS
 
 
@@ -240,8 +241,12 @@ class FlashInferBatchInvariantRunnerCore(DispatchMoeRunnerCore):
     def runner_backend(self) -> MoeRunnerBackend:
         return MoeRunnerBackend.FLASHINFER_BATCH_INVARIANT
 
-    def _get_layer(self, device: torch.device) -> Any:
-        if self._layer is None or self._layer_device != device:
+    def _get_layer(self, device: torch.device, num_tokens: int) -> Any:
+        if (
+            self._layer is None
+            or self._layer_device != device
+            or num_tokens > self._tune_max_tokens
+        ):
             from flashinfer.fused_moe import (
                 BackendOptions,
                 BatchInvariantBf16Config,
@@ -254,6 +259,8 @@ class FlashInferBatchInvariantRunnerCore(DispatchMoeRunnerCore):
                 RoutingConfig,
             )
 
+            if num_tokens > self._tune_max_tokens:
+                self._tune_max_tokens = max(num_tokens, 2 * self._tune_max_tokens)
             self._layer = MoELayer(
                 MoEConfig(
                     routing=RoutingConfig(
@@ -330,13 +337,6 @@ class FlashInferBatchInvariantRunnerCore(DispatchMoeRunnerCore):
         topk_weights, topk_ids = topk_output.topk_weights, topk_output.topk_ids
 
         topk_weights_f32 = topk_weights.to(torch.float32)
-        if (
-            quant_info.apply_routed_scaling_factor
-            and runner_config.routed_scaling_factor is not None
-            and runner_config.routed_scaling_factor != 1.0
-        ):
-            topk_weights_f32 = topk_weights_f32 * runner_config.routed_scaling_factor
-
         if runner_config.apply_router_weight_on_input:
             assert topk_weights_f32.dim() == 2 and topk_weights_f32.shape[-1] == 1, (
                 "apply_router_weight_on_input requires top_k=1"
@@ -346,7 +346,7 @@ class FlashInferBatchInvariantRunnerCore(DispatchMoeRunnerCore):
         else:
             token_final_scales = topk_weights_f32.contiguous()
 
-        layer = self._get_layer(hidden_states.device)
+        layer = self._get_layer(hidden_states.device, num_tokens)
         result = layer(
             MoEActivationPack(
                 hidden_states.contiguous(),
