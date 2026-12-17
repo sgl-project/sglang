@@ -13,6 +13,7 @@ import torch
 from sglang.srt.environ import envs
 from sglang.srt.managers.req_types import MultimodalDataItem, MultimodalProcessorOutput
 from sglang.srt.multimodal.cache import digest
+from sglang.srt.utils.process import available_cpu_count
 
 
 def _is_cpu_feature(value: object) -> bool:
@@ -36,9 +37,21 @@ def _set_pad_values(items: list[MultimodalDataItem]) -> None:
         item.set_pad_value()
 
 
-# Measured on a 128-core host, 18.6 MiB items: 4 threads hash one in 2.1 ms and slow the
-# SHM copy by 0.5 ms; one thread often misses dispatch, AUTO slows five copies by 6 ms.
-_BACKGROUND_HASH_THREADS = 4
+_MAX_BACKGROUND_HASH_THREADS = 4
+
+
+def _background_hash_threads() -> int:
+    """Threads a hash job may use, or 0 to leave every item to the receivers.
+
+    The loop thread's own feature copies run on torch's intra-op pool, which the
+    tokenizer process sizes to its CPU budget, so only CPUs beyond that pool are
+    free. Measured at 120 items/s on a 2x96-core host: with the budget equal to
+    the pool, hashing took the dispatch stage from 46 ms to 76-80 ms; with 16
+    CPUs to spare it cost 1 ms, and the receivers' hashing is cheaper than that.
+    """
+    spare = available_cpu_count() - torch.get_num_threads()
+    return max(0, min(_MAX_BACKGROUND_HASH_THREADS, spare))
+
 
 # Runtime-only attribute of a MultimodalProcessorOutput; neither pickle nor msgspec sends it.
 _PENDING_IDENTITIES = "_pending_host_identities"
@@ -69,10 +82,11 @@ def _identify(
     snapshots: list[MultimodalDataItem],
     slots: threading.BoundedSemaphore,
     abandoned: threading.Event,
+    threads: int,
 ) -> Optional[list[tuple[bytes, int]]]:
     try:
         identities = []
-        with digest.thread_limit(_BACKGROUND_HASH_THREADS):
+        with digest.thread_limit(threads):
             for item in snapshots:
                 if abandoned.is_set():
                     return None
@@ -116,17 +130,19 @@ class MultimodalHashExecutor:
         self._slots = asyncio.Semaphore(max_workers)
         # Released by the worker, so a request that stops waiting cannot leak one.
         self._background_slots = threading.BoundedSemaphore(max_workers)
+        self._background_threads = _background_hash_threads()
 
     def start_host_identities(self, mm_inputs: MultimodalProcessorOutput) -> None:
         """Start identifying host-resident items once, before they fan out to every rank.
 
-        Never waits: without a free worker the receivers hash, as they would without
-        this pass. Device-resident items keep their receiver-side hash, as does
-        everything under SGLANG_MM_BUFFER_SIZE_MB, where the receiver hashes a
-        float32 copy.
+        Never waits: without a free worker, or without a CPU to spare, the receivers
+        hash, as they would without this pass. Device-resident items keep their
+        receiver-side hash, as does everything under SGLANG_MM_BUFFER_SIZE_MB,
+        where the receiver hashes a float32 copy.
         """
         if (
-            envs.SGLANG_MM_BUFFER_SIZE_MB.get() > 0
+            not self._background_threads
+            or envs.SGLANG_MM_BUFFER_SIZE_MB.get() > 0
             or envs.SGLANG_MM_SKIP_COMPUTE_HASH.get()
         ):
             return
@@ -148,6 +164,7 @@ class MultimodalHashExecutor:
                 [_snapshot(item) for item in items],
                 self._background_slots,
                 abandoned,
+                self._background_threads,
             )
         except BaseException:
             self._background_slots.release()

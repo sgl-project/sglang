@@ -81,7 +81,9 @@ class TestMmHashesContract(CustomTestCase):
 
 class TestMultimodalHashExecutor(unittest.IsolatedAsyncioTestCase, CustomTestCase):
     def setUp(self):
-        self.executor = MultimodalHashExecutor(max_workers=1)
+        # A CI container often has no CPU to spare, which turns the pass off.
+        with patch.object(hash_executor, "_background_hash_threads", lambda: 4):
+            self.executor = MultimodalHashExecutor(max_workers=1)
         self.addCleanup(self.executor.shutdown)
 
     async def test_cpu_hashes_match_scheduler_and_survive_pickle(self):
@@ -183,14 +185,38 @@ class TestMultimodalHashExecutor(unittest.IsolatedAsyncioTestCase, CustomTestCas
             finish_host_identities(self._start(buffered))
         self.assertIsNone(buffered.identity)
 
+    def test_hashing_waits_for_a_cpu_the_dispatch_thread_does_not_use(self):
+        """Hashing on the feature copies' own CPUs costs dispatch more than it saves."""
+        for cpus, torch_threads, expected in (
+            (16, 16, 0),
+            (48, 48, 0),
+            (49, 48, 1),
+            (64, 48, 4),
+            (384, 48, 4),
+        ):
+            with (
+                self.subTest(cpus=cpus, torch_threads=torch_threads),
+                patch.object(hash_executor, "available_cpu_count", lambda: cpus),
+                patch.object(torch, "get_num_threads", lambda: torch_threads),
+            ):
+                self.assertEqual(hash_executor._background_hash_threads(), expected)
+        with patch.object(hash_executor, "_background_hash_threads", lambda: 0):
+            idle = MultimodalHashExecutor(max_workers=1)
+        item = MultimodalDataItem(modality=Modality.IMAGE, feature=torch.ones(4))
+        mm_inputs = MultimodalProcessorOutput(mm_items=[item])
+        idle.start_host_identities(mm_inputs)
+        idle.shutdown()
+        self.assertNotIn(hash_executor._PENDING_IDENTITIES, mm_inputs.__dict__)
+        self.assertIsNone(item.identity)
+
     async def test_dispatch_never_waits_for_a_hash(self):
         """A hash still running, or never admitted, is left to the receivers."""
         release = threading.Event()
         identify = hash_executor._identify
 
-        def blocked(snapshots, slots, abandoned):
+        def blocked(snapshots, slots, abandoned, threads):
             release.wait()
-            return identify(snapshots, slots, abandoned)
+            return identify(snapshots, slots, abandoned, threads)
 
         late = MultimodalDataItem(modality=Modality.IMAGE, feature=torch.ones(4))
         unadmitted = MultimodalDataItem(modality=Modality.IMAGE, feature=torch.ones(4))

@@ -328,6 +328,8 @@ class TestPDDecodeMMFeatures(CustomTestCase):
 
         def start_and_finish(executor, mm_inputs):
             # Dispatch only takes finished hashes; make every one finish first.
+            # A CI container often has no CPU to spare, which turns the pass off.
+            executor._background_threads = executor._background_threads or 4
             start(executor, mm_inputs)
             pending = mm_inputs.__dict__.get(hash_executor._PENDING_IDENTITIES)
             if pending is not None:
