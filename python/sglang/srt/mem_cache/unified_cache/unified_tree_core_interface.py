@@ -86,11 +86,13 @@ class DecSwaLockOnlyResult(BaseEvictionResult):
 
 
 class RadixCacheWalkResult(msgspec.Struct, frozen=True, kw_only=True):
-    """Flat (slot, position, prev-slot) rows emitted by the KV-canary walk."""
+    """Flat (slot, position, prev-slot) rows emitted by the KV-canary walk.
+    ``reached_end``: no row follows the last one emitted."""
 
     slot_indices: torch.Tensor
     positions: torch.Tensor
     prev_slot_indices: torch.Tensor
+    reached_end: bool = True
 
 
 class BufferBackupSnapshot(msgspec.Struct, frozen=True):
@@ -565,10 +567,19 @@ class UnifiedTreeCoreInterface(ABC):
 
     @abstractmethod
     def walk_for_kv_canary(
-        self, unlocked_only: bool, swa_resident_only: bool
+        self,
+        unlocked_only: bool,
+        swa_resident_only: bool,
+        start_row: int = 0,
+        max_rows: Optional[int] = None,
     ) -> RadixCacheWalkResult:
-        """Flatten every FULL device slot into (slot, position, prev-slot) rows
-        for the KV-canary sweep."""
+        """The FULL device slots as (slot, position, prev-slot) rows for the
+        KV-canary sweep, in walk order: the rows from ``start_row``, at most
+        ``max_rows`` of them (all without a limit). A node wholly before
+        ``start_row`` is skipped by its length; only the slots emitted, and the
+        first one's predecessor, are read off the device. The walk starts at the
+        root on every call and visits each node up to the chunk's end: rows and
+        device reads are bounded, host traversal is not."""
         ...
 
     @abstractmethod

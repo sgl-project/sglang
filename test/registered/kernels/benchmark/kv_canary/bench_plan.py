@@ -195,6 +195,9 @@ def _build_plan_inputs(
     else:
         full_to_swa = None
 
+    # Each request's new rows follow its prefix in its request-table row.
+    num_new = int(extend_seq_lens.sum().item())
+    out_cache_loc = torch.arange(num_new, dtype=torch.int64, device=device) + 1
     return dict(
         verify_plan_out=verify_plan,
         write_plan_out=write_plan,
@@ -202,8 +205,11 @@ def _build_plan_inputs(
         prefix_lens=prefix_lens,
         extend_seq_lens=extend_seq_lens,
         req_to_token=req_to_token,
+        out_cache_loc=out_cache_loc,
+        write_rows_out=torch.empty_like(out_cache_loc),
         swa_window_size=swa_window_size,
-        full_to_swa_index_mapping=full_to_swa,
+        id_table=full_to_swa,
+        num_label_rows=int(req_to_token.max().item()) + num_new + 2,
         verify_capacity=int(verify_plan.verify_slot_indices.shape[0]),
     )
 
@@ -217,8 +223,12 @@ def _make_plan_callable(inputs: dict):
             prefix_lens=inputs["prefix_lens"],
             extend_seq_lens=inputs["extend_seq_lens"],
             req_to_token=inputs["req_to_token"],
+            out_cache_loc=inputs["out_cache_loc"],
+            write_rows_out=inputs["write_rows_out"],
             swa_window_size=inputs["swa_window_size"],
-            full_to_swa_index_mapping=inputs["full_to_swa_index_mapping"],
+            id_table=inputs["id_table"],
+            id_table_unit=1,
+            num_label_rows=inputs["num_label_rows"],
             verify_capacity=inputs["verify_capacity"],
             req_to_verify_expected_tokens=None,
             req_to_verify_expected_tokens_valid_lens=None,
