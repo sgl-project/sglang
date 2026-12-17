@@ -17,6 +17,7 @@ from sglang.srt.hardware_backend.npu.afd.serve import serve_cam
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--model-path", required=True)
+    parser.add_argument("--host", default="127.0.0.1", help="CAM rank 0 address")
     parser.add_argument("--port", type=int, default=29660)
     parser.add_argument("--graph", action="store_true")
     parser.add_argument("--camp2p", action="store_true")
@@ -29,7 +30,7 @@ def main():
     cfg = AFDConfig(
         1,
         2,
-        f"127.0.0.1:{args.port}",
+        f"{args.host}:{args.port}",
         max_tokens=128,
         executor="layered",
         expert_quant=args.expert_quant,
@@ -52,7 +53,7 @@ def main():
     else:
         bank = ExpertBank(args.model_path, cfg, shape, rank - 1)
     outputs = []
-    second = replace(cfg, address=f"127.0.0.1:{args.port + 1}")
+    second = replace(cfg, address=f"{args.host}:{args.port + 1}")
     second = (
         replace(second, transport="camp2p")
         if args.camp2p

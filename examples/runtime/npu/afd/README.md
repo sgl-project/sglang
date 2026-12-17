@@ -583,6 +583,14 @@ ASCEND_RT_VISIBLE_DEVICES=6,7,8 torchrun --nproc-per-node 3 --master-port 29650 
 For the native W8A8 Pull vs Push comparison, use W8A8 weights and add
 `--expert-quant w8a8`. With `--graph` the Pull test also captures the
 attention transactions and changes the inputs and routes between replays.
+For a two-host transport check, pass `--host "$A_HOST"` to all three
+processes. Use the attention host's reachable address and keep the two
+consecutive CAM ports free (29660 and 29661 by default). Run the test
+directly with `WORLD_SIZE=3`, `RANK=0 LOCAL_RANK=0` on the attention host
+and `RANK=1 LOCAL_RANK=0`, `RANK=2 LOCAL_RANK=1` on the FFN host. Set
+`HCCL_IF_IP` and `GLOO_SOCKET_IFNAME` for the local network on each host.
+This checks the expert path independently of P/D KV transfer.
+
 Run `test_experts.py` separately with `--model-path "$MODEL_PATH"` and
 `--w8a8-unclipped` to compare against CPU arithmetic.
 
