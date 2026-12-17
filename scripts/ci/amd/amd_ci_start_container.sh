@@ -389,6 +389,14 @@ for where in runner container; do
     docker exec "$CI_CONTAINER_NAME" sh -c 'curl -V | head -1; openssl version; echo container eth0 mtu=$(cat /sys/class/net/eth0/mtu)' || true
   fi
 done
+echo "=== fresh containers: default bridge (mtu 1500) vs mtu1450 network ==="
+docker network create --opt com.docker.network.driver.mtu=1450 mtu1450 >/dev/null 2>&1 || true
+for net in bridge mtu1450; do
+  for i in 1 2; do
+    echo "--- $net try $i"
+    docker run -i --rm --network "$net" "${IMAGE}" sh -c 'echo eth0 mtu=$(cat /sys/class/net/eth0/mtu); python3 - '"$PROBE_HOST" < /tmp/tls_probe.py 2>&1 | grep -v '^python' || true
+  done
+done
 echo "=== dind MTU ==="
 docker network inspect bridge --format '{{json .Options}}' 2>/dev/null || true
 [[ "${GITHUB_JOB:-}" == base-a-test-1-gpu-small-amd ]] && { echo "probe-only run, stopping"; exit 1; }
