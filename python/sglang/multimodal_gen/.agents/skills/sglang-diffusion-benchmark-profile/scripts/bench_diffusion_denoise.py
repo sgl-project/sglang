@@ -74,6 +74,8 @@ GATED_MODELS = {
     "flux2",
     "flux2-klein",
     "flux2-klein-base",
+    "flux3-base",
+    "flux3-distilled",
     "stable-diffusion-3.5-medium",
 }
 DIFFUSERS_FALLBACK_SIGNALS = (
@@ -137,20 +139,6 @@ GENERATED_OUTPUT_SUFFIXES = {
     ".wav",
     ".webp",
 }
-NIGHTLY_PRESET_ORDER = (
-    "flux",
-    "flux2",
-    "qwen",
-    "qwen-edit",
-    "zimage",
-    "wan-t2v",
-    "wan-ti2v",
-    "ltx23-ti2v-two-stage",
-    "ideogram4-fp8",
-    "cosmos3-super-t2v",
-    "wan-i2v",
-    "minimax-h3-t2va",
-)
 
 LINGBOT_VIDEO_PROMPT = json.dumps(
     {
@@ -213,33 +201,38 @@ LINGBOT_WORLD_CONFIG_OVERRIDES = {
 # Each entry produces the same `sglang generate` command as shown in that doc.
 # ---------------------------------------------------------------------------
 MODELS = {
-    # 1. Nightly: flux1_dev_t2i_1024
-    "flux": {
-        "nightly_case_id": "flux1_dev_t2i_1024",
-        "path": "black-forest-labs/FLUX.1-dev",
+    "anima-base": {
+        "nightly_case_id": "anima_base_t2i_1024",
+        "path": "circlestone-labs/Anima-Base-v1.0-Diffusers",
+        "prompt": "masterpiece, best quality, safe, watercolor landscape, a quiet seaside village at sunset",
+        "extra_args": [
+            "--width=1024",
+            "--height=1024",
+            "--performance-mode=speed",
+        ],
+    },
+    "flux3-base": {
+        "nightly_case_id": "flux3_base_t2i_1024",
+        "path": "black-forest-labs/flux-3-image-klein-base",
         "prompt": "A futuristic cyberpunk city at night, neon lights reflecting on wet streets",
         "extra_args": [
             "--width=1024",
             "--height=1024",
-            "--num-gpus=2",
-            "--tp-size=2",
-            "--component-residency=dit=resident",
+            "--component-residency=all=resident",
+            "--attention-backend=fa",
         ],
     },
-    # 2. Nightly: flux2_dev_t2i_1024
-    "flux2": {
-        "nightly_case_id": "flux2_dev_t2i_1024",
-        "path": "black-forest-labs/FLUX.2-dev",
+    "flux3-distilled": {
+        "nightly_case_id": "flux3_distilled_t2i_1024",
+        "path": "black-forest-labs/flux-3-image-klein",
         "prompt": "A futuristic cyberpunk city at night, neon lights reflecting on wet streets",
         "extra_args": [
             "--width=1024",
             "--height=1024",
-            "--num-gpus=2",
-            "--tp-size=2",
-            "--component-residency=dit=resident",
+            "--component-residency=all=resident",
+            "--attention-backend=fa",
         ],
     },
-    # 3. Nightly: qwen_image_2512_t2i_1024
     "qwen": {
         "nightly_case_id": "qwen_image_2512_t2i_1024",
         "path": "Qwen/Qwen-Image-2512",
@@ -251,7 +244,6 @@ MODELS = {
             "--tp-size=2",
         ],
     },
-    # 4. Nightly: qwen_image_edit_2511
     # Requires: <repo>/inputs/diffusion_benchmark/figs/cat.png
     "qwen-edit": {
         "nightly_case_id": "qwen_image_edit_2511",
@@ -265,7 +257,6 @@ MODELS = {
             "--tp-size=2",
         ],
     },
-    # 5. Nightly: zimage_turbo_t2i_1024
     "zimage": {
         "nightly_case_id": "zimage_turbo_t2i_1024",
         "path": "Tongyi-MAI/Z-Image-Turbo",
@@ -277,7 +268,6 @@ MODELS = {
             "--tp-size=2",
         ],
     },
-    # 6. Nightly: wan22_t2v_a14b_720p
     "wan-t2v": {
         "nightly_case_id": "wan22_t2v_a14b_720p",
         "path": "Wan-AI/Wan2.2-T2V-A14B-Diffusers",
@@ -293,7 +283,6 @@ MODELS = {
             "--pin-cpu-memory",
         ],
     },
-    # 7. Nightly: wan22_ti2v_5b_720p
     # Requires: <repo>/inputs/diffusion_benchmark/figs/cat.png
     "wan-ti2v": {
         "nightly_case_id": "wan22_ti2v_5b_720p",
@@ -306,7 +295,6 @@ MODELS = {
             "--num-frames=81",
         ],
     },
-    # 8. Nightly: ltx2.3_twostage_ti2v_2gpus
     # Requires: <repo>/inputs/diffusion_benchmark/figs/cat.png
     "ltx23-ti2v-two-stage": {
         "nightly_case_id": "ltx2.3_twostage_ti2v_2gpus",
@@ -322,7 +310,6 @@ MODELS = {
             "--cfg-parallel-size=2",
         ],
     },
-    # 9. Nightly: ideogram4_fp8_t2i_2gpu
     "ideogram4-fp8": {
         "nightly_case_id": "ideogram4_fp8_t2i_2gpu",
         "path": "ideogram-ai/ideogram-4-fp8",
@@ -335,7 +322,6 @@ MODELS = {
             "--attention-backend=fa",
         ],
     },
-    # 10. Nightly: cosmos3_super_t2v_2gpu
     "cosmos3-super-t2v": {
         "nightly_case_id": "cosmos3_super_t2v_2gpu",
         "path": "nvidia/Cosmos3-Super",
@@ -367,7 +353,6 @@ MODELS = {
             "--tp-size=2",
         ],
     },
-    # 11. Nightly: wan22_i2v_a14b_720p
     # Requires: <repo>/inputs/diffusion_benchmark/figs/cat.png
     "wan-i2v": {
         "nightly_case_id": "wan22_i2v_a14b_720p",
@@ -385,7 +370,6 @@ MODELS = {
             "--pin-cpu-memory",
         ],
     },
-    # 12. Nightly: minimax_h3_t2va_5s
     # MiniMax-H3 owns its temporal canvas through target.duration_seconds, so
     # the model-specific sampling fields are passed through --config instead
     # of generic --width/--height/--num-frames flags.
@@ -425,6 +409,28 @@ MODELS = {
             "fps",
             "num-inference-steps",
         },
+    },
+    "flux": {
+        "path": "black-forest-labs/FLUX.1-dev",
+        "prompt": "A futuristic cyberpunk city at night, neon lights reflecting on wet streets",
+        "extra_args": [
+            "--width=1024",
+            "--height=1024",
+            "--num-gpus=2",
+            "--tp-size=2",
+            "--component-residency=dit=resident",
+        ],
+    },
+    "flux2": {
+        "path": "black-forest-labs/FLUX.2-dev",
+        "prompt": "A futuristic cyberpunk city at night, neon lights reflecting on wet streets",
+        "extra_args": [
+            "--width=1024",
+            "--height=1024",
+            "--num-gpus=2",
+            "--tp-size=2",
+            "--component-residency=dit=resident",
+        ],
     },
     # H3 rejects a 1-step warmup request, hence --warmup-steps=2.
     "fasth3-t2va-vsa": {
@@ -1621,17 +1627,17 @@ def validate_nightly_alignment() -> int:
     cases = {case["id"]: case for case in config["cases"]}
     errors: list[str] = []
 
-    preset_case_ids = [
-        MODELS[model_key].get("nightly_case_id") for model_key in NIGHTLY_PRESET_ORDER
-    ]
+    nightly_presets = {
+        key: preset for key, preset in MODELS.items() if "nightly_case_id" in preset
+    }
+    preset_case_ids = [preset["nightly_case_id"] for preset in nightly_presets.values()]
     if preset_case_ids != list(cases):
         errors.append(
             "Nightly preset order differs from comparison_configs.json: "
             f"skill={preset_case_ids}, ci={list(cases)}"
         )
 
-    for model_key in NIGHTLY_PRESET_ORDER:
-        preset = MODELS[model_key]
+    for model_key, preset in nightly_presets.items():
         case_id = preset["nightly_case_id"]
         case = cases.get(case_id)
         if case is None:
