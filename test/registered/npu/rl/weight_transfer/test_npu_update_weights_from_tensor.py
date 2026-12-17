@@ -8,6 +8,7 @@ becomes its own test class, so new models only add a ``WeightUpdateModelCase``.
 import os
 import unittest
 from types import SimpleNamespace
+from unittest.mock import patch
 
 from sglang.test.ascend import test_npu_rl_weights as weights
 from sglang.test.ascend.test_npu_rl_utils import (
@@ -71,6 +72,22 @@ def _ids(signature):
 
 
 class TestNpuNzWeightCopy(CustomTestCase):
+    def setUp(self):
+        super().setUp()
+        import torch_npu
+
+        config = torch_npu.npu.config
+        enabled = torch_npu._C._npu_getOption("ALLOW_INTERNAL_FORMAT") == b"enable"
+        self.addCleanup(setattr, config, "allow_internal_format", enabled)
+        config.allow_internal_format = True
+
+        self.layer = SimpleNamespace(
+            moe_runner_config=SimpleNamespace(is_gated=True),
+            quant_method=None,
+            use_padded_loading=False,
+            use_presharded_weights=True,
+        )
+
     def test_nz_copy_preserves_adjacent_weights(self):
         import torch
         import torch_npu
@@ -79,28 +96,56 @@ class TestNpuNzWeightCopy(CustomTestCase):
         from sglang.srt.layers.moe.fused_moe_triton.layer import FusedMoE
         from sglang.srt.weight_sync.tensor_bucket import FlattenedTensorBucket
 
-        config = torch_npu.npu.config
-        enabled = torch_npu._C._npu_getOption("ALLOW_INTERNAL_FORMAT") == b"enable"
-        self.addCleanup(setattr, config, "allow_internal_format", enabled)
-        config.allow_internal_format = True
-
-        layer = SimpleNamespace(
-            moe_runner_config=SimpleNamespace(is_gated=True),
-            quant_method=None,
-            use_padded_loading=False,
-            use_presharded_weights=True,
-        )
         weight = torch.arange(256 * 512).reshape(256, 512).remainder(127).bfloat16()
         bucket = FlattenedTensorBucket(named_tensors=[("proj", weight.npu())])
-        _, src = bucket.reconstruct_tensors()[0]
+        _, bucket_src = bucket.reconstruct_tensors()[0]
+        # Same-dtype views keep a 1D storage descriptor, at both offsets.
+        flat = torch.cat((weight.flatten(), weight.flatten() + 128)).npu()
+        first, second = flat.view(2, 256, 512).unbind()
         nz = NPUACLFormat.ACL_FORMAT_FRACTAL_NZ
-        for half, shard in enumerate(("w1", "w3")):
-            with self.subTest(shard=shard):
-                expected = torch.full((2, 512, 512), -1, dtype=weight.dtype)
-                dst = torch_npu.npu_format_cast(expected.npu(), nz.value)
+        for source, src, reference in (
+            ("bucket", bucket_src, weight),
+            ("bf16_full", weight.flatten().npu().view_as(weight).detach(), weight),
+            ("bf16_first", first, weight),
+            ("bf16_second", second, weight + 128),
+        ):
+            for half, shard in enumerate(("w1", "w3")):
+                with self.subTest(source=source, shard=shard):
+                    expected = torch.full((2, 512, 512), -1, dtype=weight.dtype)
+                    dst = torch_npu.npu_format_cast(expected.npu(), nz.value)
+                    self.assertEqual(torch.ops.npu.get_npu_format(dst), nz)
+                    FusedMoE._load_w13(self.layer, dst[1], 0, shard, src)
+                    expected[1].chunk(2)[half].copy_(reference)
+                    torch.testing.assert_close(dst.cpu(), expected, rtol=0, atol=0)
+
+    def test_nz_stacked_experts(self):
+        import torch
+        import torch_npu
+
+        from sglang.srt.hardware_backend.npu import utils
+        from sglang.srt.layers.moe.fused_moe_triton.layer import FusedMoE
+        from sglang.srt.weight_sync.tensor_bucket import FlattenedTensorBucket
+
+        # Force a two-expert chunk and a tail, with and without TP slicing.
+        weight = (
+            torch.arange(3 * 512 * 512).reshape(3, 512, 512).remainder(127).bfloat16()
+        )
+        bucket = FlattenedTensorBucket(named_tensors=[("proj", weight.npu())])
+        _, src = bucket.reconstruct_tensors()[0]
+        nz = utils.NPUACLFormat.ACL_FORMAT_FRACTAL_NZ
+        self.layer.use_presharded_weights = False
+        for tp in (1, 2):
+            with self.subTest(tp=tp):
+                self.layer.moe_tp_size = tp
+                self.layer.moe_tp_rank = tp - 1
+                local = weight.chunk(tp, dim=1)[-1]
+                expected = torch.cat((torch.full_like(local, -1), local), dim=1)
+                dst = torch_npu.npu_format_cast(
+                    torch.full_like(expected, -1).npu(), nz.value
+                )
                 self.assertEqual(torch.ops.npu.get_npu_format(dst), nz)
-                FusedMoE._load_w13(layer, dst[1], 0, shard, src)
-                expected[1].chunk(2)[half].copy_(weight)
+                with patch.object(utils, "_NZ_CLONE_LIMIT_BYTES", 2 * local[0].nbytes):
+                    FusedMoE._load_w13(self.layer, dst, 1, "w3", src)
                 torch.testing.assert_close(dst.cpu(), expected, rtol=0, atol=0)
 
 
@@ -257,6 +302,24 @@ class _TensorSuite:
             self.lane_url, [(name, original)], TP_SIZE, flattened_bucket=True
         )
         self._assert_reference("single-expert bucket refit changed the output")
+
+        # A no-op refit alone would also pass if the bucket were silently skipped.
+        update_weights_from_tensor_per_rank(
+            self.lane_url,
+            [(name, original.new_zeros(original.shape))],
+            TP_SIZE,
+            flattened_bucket=False,
+        )
+        changed = logprob_signature(self.lane_url, weights.SIGNATURE_PROMPTS)
+        self.assertNotEqual(
+            _ids(changed), _ids(self.reference), f"zeroing {name} had no effect"
+        )
+        update_weights_from_tensor_per_rank(
+            self.lane_url, [(name, original)], TP_SIZE, flattened_bucket=True
+        )
+        self._assert_reference(
+            "single-expert bucket restore did not restore the output"
+        )
 
 
 def _make_suite(case):

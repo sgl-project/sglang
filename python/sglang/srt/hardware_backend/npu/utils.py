@@ -3,7 +3,7 @@ import logging
 import sys
 from enum import IntEnum
 from inspect import signature
-from typing import TYPE_CHECKING, Callable, Optional
+from typing import TYPE_CHECKING, Callable, Iterator, Optional
 
 import torch
 
@@ -452,19 +452,77 @@ def npu_format_cast(
     return format_cast(tensor, acl_format.value)
 
 
-def maybe_clone_nz_weight(src: torch.Tensor, dst: torch.Tensor) -> torch.Tensor:
+_NZ_CLONE_LIMIT_BYTES = 64 * 1024 * 1024
+
+
+def _nz_expert_chunks(dst: torch.Tensor, chunk_size: int) -> Iterator[torch.Tensor]:
+    """Limit NZ format conversion to complete expert blocks in each chunk."""
+    import torch_npu
+
+    # A normal split retains the entire NZ descriptor. Each copy_ would then
+    # convert the full stack, even for a slice containing only one expert.
+    storage = dst.untyped_storage()
+    full = torch_npu._C._tensor_construct_from_storage(storage)
+    if (
+        full.ndim != 3
+        or full.dtype != dst.dtype
+        or not full.is_contiguous()
+        or full.stride() != dst.stride()
+        or full.shape[0] != dst.shape[0]
+        or full.shape[2] != dst.shape[2]
+        or dst.storage_offset() % full.shape[2] != 0
+        or full.numel() != torch.ops.npu.get_storage_size(full)
+        or full.nbytes > storage.nbytes()
+    ):
+        # Keep the clone bounded even for padded or nonstandard layouts.
+        yield from dst.split(chunk_size)
+        return
+
+    expert_bytes = full.stride(0) * full.element_size()
+    for start in range(0, len(dst), chunk_size):
+        end = min(start + chunk_size, len(dst))
+        chunk = torch_npu._C._construct_NPU_Tensor_From_Storage_And_Metadata(
+            {
+                "dtype": full.dtype,
+                "size": (end - start, *full.shape[1:]),
+                "stride": full.stride(),
+                "storage_offset": 0,
+                "npu_format": NPUACLFormat.ACL_FORMAT_FRACTAL_NZ.value,
+            },
+            storage[start * expert_bytes : end * expert_bytes],
+        )
+        # Reapply the gate/up slice within the new, chunk-local descriptor.
+        yield chunk.narrow(1, dst.storage_offset() // full.shape[2], dst.shape[1])
+
+
+def copy_moe_w13(dst: torch.Tensor, src: torch.Tensor) -> None:
+    """Protect NZ gate/up writes from flattened checkpoint views."""
     if (
         src.device.type != "npu"
         or dst.device.type != "npu"
         or torch.ops.npu.get_npu_format(dst) != NPUACLFormat.ACL_FORMAT_FRACTAL_NZ
     ):
-        return src
+        dst.copy_(src)
+        return
 
-    # A stale uint8 count overstates the storage size for wider dtypes.
-    storage_bytes = torch.ops.npu.get_storage_size(src) * src.element_size()
-    if storage_bytes > src.untyped_storage().nbytes():
-        return src.clone(memory_format=torch.contiguous_format)
-    return src
+    import torch_npu
+
+    # Even a same-dtype view spanning the allocation can retain a 1D storage
+    # descriptor. Contiguity, offset and byte counts cannot distinguish it.
+    base = torch_npu._C._tensor_construct_from_storage(src.untyped_storage())
+    if base.ndim != 1 and base.dtype == src.dtype:
+        dst.copy_(src)
+        return
+
+    # TP slices the intermediate dimension but keeps all local experts.
+    if src.ndim == 3 and src.shape == dst.shape and src.nbytes > _NZ_CLONE_LIMIT_BYTES:
+        expert_bytes = src.nbytes // src.shape[0]
+        chunk_size = max(1, _NZ_CLONE_LIMIT_BYTES // expert_bytes)
+        chunks = _nz_expert_chunks(dst, chunk_size)
+        for out, weight in zip(chunks, src.split(chunk_size), strict=True):
+            out.copy_(weight.clone(memory_format=torch.contiguous_format))
+    else:
+        dst.copy_(src.clone(memory_format=torch.contiguous_format))
 
 
 def get_indexer_weight_stream():
