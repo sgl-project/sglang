@@ -270,6 +270,7 @@ class TestBlockFp8AsMxfp8(CustomTestCase):
                 platform.is_blackwell = False
                 self.assertFalse(can_serve_block_fp8_as_mxfp8([32, 32], "ue8m0"))
 
+    @patch.object(fp8_utils, "_raw_flashinfer_mm_mxfp8", MagicMock(), create=True)
     def test_block_fp8_mxfp8_k_alignment_and_prepare_gate(self):
         from sglang.srt.layers.quantization.fp8 import Fp8LinearMethod
 

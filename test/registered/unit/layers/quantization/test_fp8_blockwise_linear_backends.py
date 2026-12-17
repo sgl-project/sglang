@@ -527,9 +527,8 @@ class TestBlockFp8AsMxfp8Linear(_LinearBackendCheck):
 
     @unittest.skipUnless(get_device_sm() >= 120, "Requires SM12x b12x MXFP8")
     def test_sm12x_b12x_k_alignment_keeps_unaligned_k_on_triton(self):
-        if not fp8_utils._raw_flashinfer_mm_mxfp8.is_backend_supported(
-            "b12x", get_device_sm()
-        ):
+        raw_mm = getattr(fp8_utils, "_raw_flashinfer_mm_mxfp8", None)
+        if raw_mm is None or not raw_mm.is_backend_supported("b12x", get_device_sm()):
             self.skipTest(f"FlashInfer b12x not supported on SM{get_device_sm()}")
 
         torch.manual_seed(11)
