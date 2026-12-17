@@ -1595,6 +1595,7 @@ class TestGoldenModelOverrides(_IsolatedPublish):
     def test_mamba_radix_cache_resolution_sail_paths(self):
         """FlashMLA's page-64 snap is platform-independent; the FlashKDA
         extra-buffer allowance is SAIL-only."""
+        from sglang.srt import platforms
         from sglang.srt.arg_groups import overrides as overrides_module
         from sglang.srt.arg_groups.model_override_base import ResolvedView
         from sglang.srt.arg_groups.overrides import (
@@ -1609,7 +1610,14 @@ class TestGoldenModelOverrides(_IsolatedPublish):
                 return_value=SimpleNamespace(is_sail=False, is_xpu=False, is_hip=False),
             )
         )
-        kimi_k3 = SimpleNamespace(architectures=["KimiK3ForConditionalGeneration"])
+        from sglang.srt.platforms.interface import SRTPlatform
+        from sglang.srt.platforms.sail import SailSRTPlatform
+
+        self.enterContext(patch.object(platforms, "current_platform", SRTPlatform()))
+        kimi_k3 = SimpleNamespace(
+            architectures=["KimiK3ForConditionalGeneration"],
+            linear_attn_config={"kda_layers": [0]},
+        )
 
         def _view(**kw):
             defaults = dict(
@@ -1654,10 +1662,13 @@ class TestGoldenModelOverrides(_IsolatedPublish):
         # On SAIL both allowances apply: FlashKDA prefill still snapshot-writes
         # tracked states through Triton, and the FlashMLA decode backend means
         # real paging even though this pass still sees page_size 1.
-        with patch.object(
-            overrides_module,
-            "get_platform",
-            return_value=SimpleNamespace(is_sail=True, is_xpu=False),
+        with (
+            patch.object(
+                overrides_module,
+                "get_platform",
+                return_value=SimpleNamespace(is_sail=True, is_xpu=False),
+            ),
+            patch.object(platforms, "current_platform", SailSRTPlatform()),
         ):
             self.assertFalse(
                 supports_mamba_cache_extra_buffer(
