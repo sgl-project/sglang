@@ -39,6 +39,7 @@ def _create_store(rank, init_method, store_port, dynamic_ranks, env_ranks, resul
     parallel_state._create_global_tcp_store(
         rank=rank,
         world_size=_WORLD_SIZE,
+        dist_init_addr=init_method,
         allow_dynamic_membership=rank in dynamic_ranks,
         required=True,
     )
@@ -48,7 +49,12 @@ def _create_store(rank, init_method, store_port, dynamic_ranks, env_ranks, resul
 
 class TestGlobalTcpStoreMasterIp(CustomTestCase):
     def _run(
-        self, dynamic_ranks=(), env_ranks=(), rendezvous_host="127.0.0.1", query=""
+        self,
+        dynamic_ranks=(),
+        env_ranks=(),
+        rendezvous_host="127.0.0.1",
+        query="",
+        expected_host="127.0.0.1",
     ):
         ctx = mp.get_context("spawn")
         results = ctx.Queue()
@@ -69,7 +75,7 @@ class TestGlobalTcpStoreMasterIp(CustomTestCase):
 
         self.assertEqual([p.exitcode for p in procs], [0] * _WORLD_SIZE)
         hosts = dict(results.get(timeout=5) for _ in range(_WORLD_SIZE))
-        self.assertEqual(hosts, {0: "127.0.0.1", 1: "127.0.0.1"})
+        self.assertEqual(hosts, {0: expected_host, 1: expected_host})
 
     def test_only_rank0_allows_dynamic_membership(self):
         self._run(dynamic_ranks={0})
@@ -84,9 +90,28 @@ class TestGlobalTcpStoreMasterIp(CustomTestCase):
         # The rendezvous host (e.g. a k8s Service) may not forward the store port.
         self._run(rendezvous_host="localhost")
 
+    def test_dynamic_keeps_rendezvous_host_owned_by_rank0(self):
+        # Dynamic launches may open the store port only on the --dist-init-addr NIC.
+        self._run(
+            dynamic_ranks={0, 1}, rendezvous_host="localhost", expected_host="localhost"
+        )
+
     def test_init_method_with_query_string(self):
         # As set through SGLANG_DISTRIBUTED_INIT_METHOD_OVERRIDE.
-        self._run(query="?use_libuv=0")
+        self._run(dynamic_ranks={0, 1}, query="?use_libuv=0")
+
+
+class TestIsOwnAddress(CustomTestCase):
+    def test_loopback_is_own(self):
+        from sglang.srt.distributed.parallel_state import _is_own_address
+
+        self.assertTrue(_is_own_address("127.0.0.1"))
+
+    def test_foreign_address_is_not_own(self):
+        from sglang.srt.distributed.parallel_state import _is_own_address
+
+        # TEST-NET-1 (RFC 5737), never assigned to a host.
+        self.assertFalse(_is_own_address("192.0.2.1"))
 
 
 if __name__ == "__main__":

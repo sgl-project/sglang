@@ -39,6 +39,7 @@ from datetime import timedelta
 from multiprocessing import shared_memory
 from typing import Any, Callable, Dict, List, Optional, Tuple, Union
 from unittest.mock import patch
+from urllib.parse import urlsplit
 
 import msgspec
 import torch
@@ -84,7 +85,7 @@ from sglang.srt.utils import (
     is_xpu,
 )
 from sglang.srt.utils.custom_op import register_custom_op
-from sglang.srt.utils.network import get_local_ip_auto
+from sglang.srt.utils.network import get_local_ip_auto, try_bind_socket
 from sglang.srt.utils.stale_shm_cleanup import make_shm_name
 
 _is_npu = is_npu()
@@ -2718,9 +2719,33 @@ def get_default_distributed_backend(device: str) -> str:
 _GLOBAL_TCP_STORE_HOST_KEY = "sglang_global_tcp_store_host"
 
 
+def _is_own_address(host: str) -> bool:
+    try:
+        try_bind_socket(host, 0).close()
+        return True
+    except OSError:
+        return False
+
+
+def _pick_global_tcp_store_host(
+    dist_init_addr: Optional[str], allow_dynamic_membership: bool
+) -> str:
+    master_ip = os.environ.get("MASTER_ADDR")
+    if master_ip:
+        return master_ip
+    # Dynamic launches open the store port on the --dist-init-addr NIC; keep it
+    # when it is rank 0's own address (a k8s Service address is not).
+    if allow_dynamic_membership and dist_init_addr:
+        host = urlsplit(dist_init_addr).hostname
+        if host and _is_own_address(host):
+            return host
+    return get_local_ip_auto()
+
+
 def _create_global_tcp_store(
     rank: int,
     world_size: int,
+    dist_init_addr: Optional[str] = None,
     allow_dynamic_membership: bool = False,
     required: bool = False,
 ) -> None:
@@ -2737,7 +2762,10 @@ def _create_global_tcp_store(
     # the rendezvous address (e.g. a k8s Service) may not forward the store port.
     rendezvous_store = torch.distributed.distributed_c10d._get_default_store()
     if rank == 0:
-        master_ip = os.environ.get("MASTER_ADDR") or get_local_ip_auto()
+        master_ip = _pick_global_tcp_store_host(
+            dist_init_addr=dist_init_addr,
+            allow_dynamic_membership=allow_dynamic_membership,
+        )
         rendezvous_store.set(_GLOBAL_TCP_STORE_HOST_KEY, master_ip)
     else:
         master_ip = rendezvous_store.get(_GLOBAL_TCP_STORE_HOST_KEY).decode()
@@ -2862,6 +2890,7 @@ def init_distributed_environment(
             _create_global_tcp_store(
                 rank,
                 world_size,
+                dist_init_addr=distributed_init_method,
                 allow_dynamic_membership=recovered_rank or scalable,
                 required=needs_mooncake_store,
             )
