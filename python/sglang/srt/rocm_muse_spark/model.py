@@ -20,7 +20,7 @@ import functools
 import logging
 import os
 import re
-from collections.abc import Iterable
+from collections.abc import Callable, Iterable
 
 import torch
 import torch.nn.functional as F
@@ -34,6 +34,8 @@ from sglang.kernels.ops.gemm.bf16_tiled_small_m_gemm import (
     prepare_tiled_weight,
     rowmajor_gemm,
     rowmajor_gemm_applies,
+    rowmajor_gemm_partials,
+    rowmajor_gemm_split_k,
     tiled_gemm,
     tiled_gemm_applies,
 )
@@ -69,6 +71,7 @@ from sglang.srt.configs.muse_spark import (
 )
 from sglang.srt.distributed import tensor_model_parallel_all_reduce
 from sglang.srt.environ import envs
+from sglang.srt.layers.aux_hidden_states import AuxHiddenStatePacker
 from sglang.srt.layers.linear import (
     MergedColumnParallelLinear,
     QKVParallelLinear,
@@ -568,6 +571,24 @@ def _prefill_fp8_rows(forward_batch: ForwardBatch, rows: int) -> bool:
     )
 
 
+def fold_unpool_applies(ffn_boundary, sp, prefill_fp8: bool) -> bool:
+    """Whether a MoE layer's FFN boundary takes the unpooler's split-K partials and sums them itself. Not with the
+    TLX boundary: it takes only the BF16 branch, so the folded call would run the Triton kernel instead."""
+    return (
+        ffn_boundary is not None
+        and sp is None
+        and not prefill_fp8
+        and not _TLX_BOUNDARY_NORM
+    )
+
+
+def _dense_rowmajor(x: torch.Tensor, linear: nn.Linear) -> bool:
+    """Whether ``_dense_linear`` runs ``linear(x)`` on ``rowmajor_gemm`` (outside the prefill FP8 GEMMs)."""
+    return (
+        _DENSE_TILED and linear.bias is None and rowmajor_gemm_applies(x, linear.weight)
+    )
+
+
 def _stage_fp8_weight(linear):
     """``linear.small_m_fp8_weight`` for a prefill GEMM; a pipeline stage keeps the full-width QKV / O copies in
     the FlyDSL preshuffle layout, converted on first use (the loader makes them after ``post_load_weights``)."""
@@ -597,7 +618,7 @@ def _dense_linear(
         return fp8_prefill_gemm(
             xq, xs, linear.small_m_fp8_weight, PREFILL_FP8_HIPBLASLT
         )
-    if _DENSE_TILED and linear.bias is None and rowmajor_gemm_applies(x, linear.weight):
+    if _dense_rowmajor(x, linear):
         return rowmajor_gemm(x, linear.weight)
     tiled = getattr(linear, "small_m_tiled_weight", None)
     if tiled is not None and linear.bias is None and tiled_gemm_applies(x, tiled):
@@ -1579,11 +1600,31 @@ class MuseSpark1xMoE(nn.Module):
         )
 
     def unpool(self, output: torch.Tensor, prefill_fp8: bool = False) -> torch.Tensor:
-        if self.post_expert_proj is not None:
-            output = _dense_linear(
-                output, self.post_expert_proj, max_m=64, prefill_fp8=prefill_fp8
-            )
-        return output
+        return _unpool(output, self.post_expert_proj, prefill_fp8)
+
+    def unpool_partials(self, output: torch.Tensor) -> torch.Tensor:
+        return _unpool_partials(output, self.post_expert_proj)
+
+
+def _unpool(
+    output: torch.Tensor, proj: nn.Linear | None, prefill_fp8: bool = False
+) -> torch.Tensor:
+    """The MoE unpooler ``proj`` (None: no unpooler) applied to the expert output."""
+    if proj is not None:
+        output = _dense_linear(output, proj, max_m=64, prefill_fp8=prefill_fp8)
+    return output
+
+
+def _unpool_partials(output: torch.Tensor, proj: nn.Linear | None) -> torch.Tensor:
+    """``_unpool(output, proj)``, or the FP32 ``[2, M, H]`` split-K partials of its GEMM when ``_dense_linear`` would
+    run it on the row-major kernel split two ways: the FFN boundary kernel then sums them as that GEMM would."""
+    if (
+        proj is not None
+        and _dense_rowmajor(output, proj)
+        and rowmajor_gemm_split_k(output, proj.weight) == 2
+    ):
+        return rowmajor_gemm_partials(output, proj.weight)
+    return _unpool(output, proj)
 
 
 class MuseSpark1xDecoderLayer(nn.Module):
@@ -1771,21 +1812,28 @@ class MuseSpark1xDecoderLayer(nn.Module):
                 num_warps=16,
             )
             return stream, next_attn_input, None
-        ffn_output = (
-            self.mlp(
+        fold_unpool = self.is_moe_layer and fold_unpool_applies(
+            ffn_boundary, sp, prefill_fp8
+        )
+        if self.is_moe_layer:
+            ffn_output = self.mlp(
                 ffn_input,
                 target_verify=target_verify,
                 sp=sp,
                 x_fp8=ffn_input_fp8,
                 prefill_fp8=prefill_fp8,
+                skip_post_expert_proj=fold_unpool,
             )
-            if self.is_moe_layer
-            else self.mlp(ffn_input)
-        )
+            if fold_unpool:
+                ffn_output = self.mlp.unpool_partials(ffn_output)
+        else:
+            ffn_output = self.mlp(ffn_input)
         if ffn_boundary is None:
             return self.post_feedforward_residual_gate(
                 stream, self.post_feedforward_layernorm(ffn_output)
             )
+        # With fold_unpool, ffn_output is the unpooler's [2, M, H] split-K partials: take rows from ffn_input.
+        ffn_rows = ffn_input.shape[0]
         # Cross-layer fusion: post_feedforward_layernorm + gated residual + the NEXT layer's pre_attn_norm
         # (or the final norm) in one kernel; returns the new stream and the next attention input, with its
         # per-row FP8 copy when the next layer's QKV GEMM runs on the FP8 weight (decode / verify widths, and
@@ -1796,7 +1844,7 @@ class MuseSpark1xDecoderLayer(nn.Module):
             and (
                 (
                     sp is None
-                    and 0 < ffn_output.shape[0] <= _FP8_MAX_ROWS
+                    and 0 < ffn_rows <= _FP8_MAX_ROWS
                     and (
                         forward_batch.forward_mode.is_decode()
                         or forward_batch.forward_mode.is_target_verify()
@@ -1888,6 +1936,10 @@ class MuseSpark1xModel(nn.Module):
         # Layer indices whose output residual stream feeds the DFLASH draft
         # context (set through MuseSparkTextForCausalLM.set_dflash_layers_to_capture).
         self.layers_to_capture: list[int] = []
+        # The DFlash draft's context projection of this rank's packed SP captures (set_dflash_context_projector).
+        self.dflash_context_projector: (
+            Callable[[torch.Tensor], torch.Tensor | None] | None
+        ) = None
         self.embed_tokens = VocabParallelEmbedding(
             config.vocab_size,
             config.hidden_size,
@@ -1981,6 +2033,21 @@ class MuseSpark1xModel(nn.Module):
                 and not sp.verify
                 else contextlib.nullcontext()
             )
+            # Sequence-parallel prefill: the captures go into one packed [shard rows, captures x hidden]
+            # BF16 block (AuxHiddenStatePacker), each cast straight into its slot, gathered once after the
+            # last layer. Sequence-parallel verify keeps the per-capture push-plane gathers.
+            sp_pack = (
+                AuxHiddenStatePacker(
+                    len(self.layers_to_capture),
+                    out=stream.new_empty(
+                        stream.shape[0],
+                        len(self.layers_to_capture) * stream.shape[1],
+                        dtype=torch.bfloat16,
+                    ),
+                )
+                if sp is not None and not sp.verify and self.layers_to_capture
+                else None
+            )
             with tuned:
                 for i, layer in enumerate(self.layers):
                     stream, attn_input, attn_input_fp8 = layer(
@@ -1994,15 +2061,33 @@ class MuseSpark1xModel(nn.Module):
                         attn_input_fp8=attn_input_fp8,
                     )
                     if i in self.layers_to_capture:
-                        aux_hidden_states.append(stream.to(torch.bfloat16))
+                        if sp_pack is not None:
+                            # the FP32 -> BF16 cast writes the packer's next slot in place
+                            sp_pack.slot_of(stream.shape, torch.bfloat16).copy_(stream)
+                        else:
+                            aux_hidden_states.append(stream.to(torch.bfloat16))
             # == self.norm(norm_input).to(bf16) from the last boundary
             hidden_states = attn_input
             if sp is not None:
                 hidden_states = sp_gather(hidden_states, sp.num_tokens, push=sp.verify)
-                aux_hidden_states = [
-                    sp_gather(a, sp.num_tokens, push=sp.verify)
-                    for a in aux_hidden_states
-                ]
+                if sp_pack is not None:
+                    packed_captures = sp_pack.finalize()
+                    # The draft's context projection on this rank's token rows: one [N, hidden] gather
+                    # instead of [N, captures x hidden].
+                    projected = (
+                        self.dflash_context_projector(packed_captures)
+                        if self.dflash_context_projector is not None
+                        else None
+                    )
+                    aux_hidden_states = sp_gather(
+                        packed_captures if projected is None else projected,
+                        sp.num_tokens,
+                    )
+                else:
+                    aux_hidden_states = [
+                        sp_gather(a, sp.num_tokens, push=sp.verify)
+                        for a in aux_hidden_states
+                    ]
         else:
             for i, layer in enumerate(self.layers):
                 stream = layer(positions, stream, forward_batch)
@@ -2217,6 +2302,13 @@ class MuseSparkTextForCausalLM(nn.Module):
         # MuseSparkModel.__getattr__ only reads through to the decoder; write the
         # list on the decoder itself.
         self.model.language_model.layers_to_capture = list(layer_ids)
+
+    def set_dflash_context_projector(
+        self, projector: Callable[[torch.Tensor], torch.Tensor | None]
+    ) -> None:
+        """Let sequence-parallel prefills hand the DFlash draft its projected context instead of the captures:
+        ``projector`` maps this rank's packed captures to their projected rows, or None to gather the captures."""
+        self.model.language_model.dflash_context_projector = projector
 
     def get_input_embeddings(self):
         return self.model.embed_tokens
