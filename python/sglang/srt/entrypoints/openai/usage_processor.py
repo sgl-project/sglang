@@ -128,3 +128,35 @@ class UsageProcessor:
                 reasoning_tokens=reasoning_tokens or 0
             ),
         )
+
+    @staticmethod
+    def calculate_token_usage_dict(
+        prompt_tokens: int,
+        completion_tokens: int,
+        reasoning_tokens: Optional[int] = 0,
+        cached_tokens: Optional[PromptTokensDetails] = None,
+        image_tokens: int = 0,
+        audio_tokens: int = 0,
+        video_tokens: int = 0,
+    ) -> Dict[str, Any]:
+        """Dict equivalent of calculate_token_usage(...).model_dump() for streaming."""
+        details_dict: Optional[Dict[str, Any]] = None
+        if cached_tokens is not None:
+            details_dict = cached_tokens.model_dump()
+        if image_tokens or audio_tokens or video_tokens:
+            if details_dict is None:
+                details_dict = {"cached_tokens": 0}
+            if image_tokens:
+                details_dict["image_tokens"] = image_tokens
+            if audio_tokens:
+                details_dict["audio_tokens"] = audio_tokens
+            if video_tokens:
+                details_dict["video_tokens"] = video_tokens
+        return {
+            "prompt_tokens": prompt_tokens,
+            "total_tokens": prompt_tokens + completion_tokens,
+            "completion_tokens": completion_tokens,
+            "prompt_tokens_details": details_dict,
+            "reasoning_tokens": reasoning_tokens,
+            "completion_tokens_details": {"reasoning_tokens": reasoning_tokens or 0},
+        }

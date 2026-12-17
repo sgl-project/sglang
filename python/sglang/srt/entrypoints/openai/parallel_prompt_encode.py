@@ -147,13 +147,52 @@ def _intra_cut_safe(cfg):
     )
 
 
+def _trie_regex_expr(node: dict) -> str:
+    prefix_chars: list[str] = []
+    while len(node) == 1 and "" not in node:
+        ch, nxt = next(iter(node.items()))
+        prefix_chars.append(ch)
+        node = nxt
+    prefix = re.escape("".join(prefix_chars)) if prefix_chars else ""
+
+    has_end = "" in node
+    items = [(k, v) for k, v in node.items() if k != ""]
+    if not items:
+        return prefix
+
+    parts: list[str] = []
+    leaf_chars: list[str] = []
+    for ch, child in sorted(items):
+        if len(child) == 1 and "" in child:
+            leaf_chars.append(ch)
+        else:
+            parts.append(re.escape(ch) + _trie_regex_expr(child))
+    if leaf_chars:
+        if len(leaf_chars) == 1:
+            parts.append(re.escape(leaf_chars[0]))
+        else:
+            escaped = "".join(re.escape(c) for c in leaf_chars)
+            parts.append(f"[{escaped}]")
+
+    body = parts[0] if len(parts) == 1 else "(?:" + "|".join(parts) + ")"
+    if has_end:
+        return prefix + "(?:" + body + ")?"
+    return prefix + body
+
+
 def _alternation(tokens):
-    if not tokens:
+    unique = [t for t in set(tokens) if t]
+    if not unique:
         return None
-    # Longest first: Python's leftmost-first alternation then equals the
-    # backend's leftmost-longest added-token match.
-    alts = sorted(set(tokens), key=len, reverse=True)
-    return re.compile("|".join(re.escape(t) for t in alts))
+    if len(unique) == 1:
+        return re.compile(re.escape(unique[0]))
+    root: dict = {}
+    for tok in unique:
+        node = root
+        for ch in tok:
+            node = node.setdefault(ch, {})
+        node[""] = None
+    return re.compile(_trie_regex_expr(root))
 
 
 def _build_plan(tokenizer):
