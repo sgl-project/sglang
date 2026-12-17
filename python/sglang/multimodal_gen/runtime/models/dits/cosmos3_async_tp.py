@@ -199,9 +199,8 @@ def plan_tp2(
         down = ProjectionPlan(precision, AsyncTpPlan(4))
         return [Tp2Plan(attention, down)] * len(layers)
 
-    # Both ranks agree on the copy stream during TP initialization. Finer
-    # W8A8 bands let later Gate/Up projections overlap the first Down copies.
-    chunks = 6 if precision == "w8a8" and ASYNC_TP.copy_stream is not None else 4
+    # With a copy stream, later Gate/Up projections overlap the first Down copies.
+    chunks = 6 if ASYNC_TP.copy_stream is not None else 4
     bands = _band_plan(hidden.numel() // width, chunks)
     early = ProjectionPlan(precision, bands)
     # Only the last down projection has no subsequent QKV consumer.

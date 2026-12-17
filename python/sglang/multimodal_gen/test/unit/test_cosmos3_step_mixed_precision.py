@@ -398,6 +398,17 @@ class TestCosmos3AsyncTP(CustomTestCase):
             with set_forward_context(0, None, batch):
                 return cosmos3video._plan_async_tp(layers, hidden, controller)
 
+        def check_bands(push, controller=None):
+            with mock.patch.object(cosmos3_async_tp.ASYNC_TP, "copy_stream", None):
+                pull = plan("lossless", controller)
+            for plans, split in (
+                (push, AsyncTpPlan(6, (1, 2, 3, 4, 5))),
+                (pull, AsyncTpPlan(4, (1, 2, 3))),
+            ):
+                self.assertEqual(plans[0].attention.schedule, split)
+                self.assertEqual(plans[0].down.schedule, split)
+                self.assertEqual(plans[-1].down.schedule, AsyncTpPlan(split.chunks))
+
         with (
             mock.patch.multiple(
                 cosmos3video,
@@ -425,11 +436,8 @@ class TestCosmos3AsyncTP(CustomTestCase):
             args.enable_async_tp = True
 
             plans = plan("lossless")
-            split = AsyncTpPlan(4, (1, 2, 3))
             self.assertEqual(plans[0].attention.precision, "bf16")
-            self.assertEqual(plans[0].attention.schedule, split)
-            self.assertEqual(plans[0].down.schedule, split)
-            self.assertEqual(plans[-1].down.schedule, AsyncTpPlan(4))
+            check_bands(plans)
             args.allow_bf16_reduced_precision_reduction = True
             vote.reset_mock()
             self.assertIsNone(plan("lossless"))
@@ -447,16 +455,7 @@ class TestCosmos3AsyncTP(CustomTestCase):
                         self.assertEqual(layer_plan.attention.precision, precision)
                         self.assertEqual(layer_plan.down.precision, precision)
                     if precision == "w8a8":
-                        six = AsyncTpPlan(6, (1, 2, 3, 4, 5))
-                        self.assertEqual(plans[0].attention.schedule, six)
-                        self.assertEqual(plans[0].down.schedule, six)
-                        self.assertEqual(plans[-1].down.schedule, AsyncTpPlan(6))
-                        with mock.patch.object(
-                            cosmos3_async_tp.ASYNC_TP, "copy_stream", None
-                        ):
-                            pull = plan("lossless", controller)
-                            self.assertEqual(pull[0].attention.schedule, split)
-                            self.assertEqual(pull[-1].down.schedule, AsyncTpPlan(4))
+                        check_bands(plans, controller)
                     else:
                         self.assertEqual(plans[0].attention.schedule, AsyncTpPlan(5))
                         self.assertEqual(plans[0].down.schedule, AsyncTpPlan(4))
@@ -541,6 +540,11 @@ class TestCosmos3AsyncTP(CustomTestCase):
         torch.testing.assert_close(output, expected[..., :2] * 2, rtol=0, atol=0)
 
     def test_tp2_mlp_finishes_each_band_and_updates_residual_once(self):
+        for precision in ("bf16", "w8a8"):
+            with self.subTest(precision=precision):
+                self._check_tp2_mlp_handoff(precision)
+
+    def _check_tp2_mlp_handoff(self, precision):
         from sglang.multimodal_gen.runtime.models.dits.cosmos3video import (
             Cosmos3GenDecoderLayer,
         )
@@ -562,24 +566,29 @@ class TestCosmos3AsyncTP(CustomTestCase):
             gate_up_proj=up, down_proj=down, act_fn=lambda t: t[:, :2] + 1
         )
         attention = cosmos3_async_tp.ProjectionPlan(
-            "w8a8", cosmos3_async_tp._band_plan(11, 6)
+            precision, cosmos3_async_tp._band_plan(11, 6)
         )
-        final = cosmos3_async_tp.ProjectionPlan("w8a8", AsyncTpPlan(6))
+        final = cosmos3_async_tp.ProjectionPlan(precision, AsyncTpPlan(6))
         projections = []
 
         def project(layer, rows, dst):
             projections.append(("up" if layer is up else "down", len(rows)))
             dst.copy_(rows.repeat(1, 2) if layer is up else rows)
 
+        if precision == "bf16":
+            down.partial_into = lambda rows, dst: project(down, rows, dst)
+            kernels = mock.patch.object(cosmos3_async_tp, "_write_column_rows", project)
+        else:
+            kernels = mock.patch.multiple(
+                cosmos3_async_tp,
+                static_quant_fp8=lambda t, scale: (t,),
+                _write_fp8_rows=project,
+            )
         with (
             mock.patch.object(state, "ready", return_value=True),
             mock.patch.object(torch.cuda, "current_stream"),
             mock.patch.object(torch.cuda, "stream"),
-            mock.patch.multiple(
-                cosmos3_async_tp,
-                static_quant_fp8=lambda t, scale: (t,),
-                _write_fp8_rows=project,
-            ),
+            kernels,
         ):
             pending = state.submit(
                 down,
