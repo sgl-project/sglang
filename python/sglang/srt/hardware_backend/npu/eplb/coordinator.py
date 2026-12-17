@@ -170,19 +170,33 @@ class AsyncEplbCoordinator:
 
     def dp_vote(self) -> tuple[int, ...]:
         """Snapshot readiness before the scheduler launches the next forward."""
+        if self.phase == Phase.IDLE:
+            return self.epoch, Phase.IDLE, ControlPoint.NO_LAYER, 0, 0
         layer = self._vote_layer
         ready = self.active and self._local_ready(layer)
         return self.epoch, self.phase, layer, int(ready), int(self._error is not None)
 
     def observe_dp_votes(self, rows: list[list[int]]) -> None:
         """Use all TP rows, including idle DP ranks. A new gather supersedes an idle tick."""
+        mismatch = "EPLB ranks reached different DP sync boundaries"
+        if len(rows) != self.runtime.world_size:
+            self._fatal(mismatch, None)
+        if self.phase == Phase.IDLE:
+            # Between epochs all five fields are known. Compare whole rows
+            # without unpacking each rank's vote on every decode step.
+            idle = [self.epoch, Phase.IDLE, ControlPoint.NO_LAYER, 0, 0]
+            if rows.count(idle) != len(rows):
+                self._fatal(mismatch, None)
+            return
         expected = (self.epoch, self.phase, self._vote_layer)
-        if len(rows) != self.runtime.world_size or any(
-            (epoch, phase, layer) != expected for epoch, phase, layer, _, _ in rows
-        ):
-            self._fatal("EPLB ranks reached different DP sync boundaries", None)
+        all_ready, any_error = True, False
+        for epoch, phase, layer, ready, error in rows:
+            if (epoch, phase, layer) != expected:
+                self._fatal(mismatch, None)
+            all_ready = all_ready and ready
+            any_error = any_error or error
         if self.active:
-            self._dp_ready = (all(row[3] for row in rows), any(row[4] for row in rows))
+            self._dp_ready = (bool(all_ready), bool(any_error))
 
     def _all_ranks_ready(self, layer: int) -> bool:
         if self._dp_ready is None:

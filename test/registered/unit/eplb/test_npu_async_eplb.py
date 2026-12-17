@@ -243,6 +243,75 @@ class TestAsyncEplbPlanning(unittest.TestCase):
         self.assertEqual(solve.call_args.args[1].size(1), 1)
         self.assertEqual(search.call_args.args[-1], (0,))
 
+    def test_static_admission_preserves_seeded_picks_when_matching_slots(self):
+        from sglang.srt.eplb import expert_location as el
+
+        current = torch.tensor([[0, 1, 2, 3, 4, 5, 0, 1]] * 3)
+        target = torch.tensor(
+            [
+                [4, 0, 1, 5, 3, 2, 1, 0],
+                [4, 0, 1, 5, 3, 2, 1, 0],
+                [1, 0, 3, 2, 5, 4, 1, 0],
+            ]
+        )
+        inverse = torch.full((3, 6, 3), -1)
+        for layer, row in enumerate(target):
+            for expert in range(6):
+                slots = (row == expert).nonzero().flatten()
+                inverse[layer, expert, : len(slots)] = slots
+        counts = torch.zeros(2, 3, 8, dtype=torch.int32)
+        counts[:, :, 0] = 8
+        sources = torch.zeros(4, 3, 8, dtype=torch.long)
+        sources[0] = counts.sum(0)
+        spec = PlanningSpec(8, 2, None, 1, EplbAlgorithm.deepseek, "static")
+        with (
+            patch.object(el, "_prefer_same_node_experts", return_value=False),
+            patch.object(PlanningSpec, "compute", return_value=(target, inverse)),
+            patch.object(placement, "score_dispatch_migration", side_effect=[0, 2, 1]),
+            patch.object(
+                placement, "_align_placement", wraps=placement._align_placement
+            ) as align,
+        ):
+            plan = plan_migration(
+                RecordedWindow(counts, sources),
+                current,
+                spec,
+                4,
+                (0, 1, 2),
+                num_logical_experts=6,
+            )
+            # The first layer is rejected and the last only permutes local rows.
+            self.assertEqual(align.call_args.kwargs["layer_ids"], (1, 2))
+            self.assertEqual(plan.layers, (1,))
+            self.assertEqual(plan.physical_to_logical[0, :2].tolist(), [0, 4])
+            expected = inverse.clone()
+            expected[1] = plan.logical_to_physical[0]
+            picks = el.compute_logical_to_rank_dispatch_physical_map(
+                expected, 4, 8, None
+            )
+            self.assertTrue(torch.equal(plan.static_dispatch[0], picks[1]))
+            self.assertTrue(
+                torch.equal(
+                    plan.physical_to_logical[0, picks[1]],
+                    torch.arange(6)[:, None].expand(6, 4),
+                )
+            )
+
+    def test_static_peak_handles_missing_ranks_and_split_slots(self):
+        from sglang.srt.hardware_backend.npu.eplb.placement_scoring import (
+            _static_rank_peak_bound,
+        )
+
+        # Slot zero is shared between destinations 1 and 3. Destination 2
+        # receives nothing. The second step exceeds the first source's cap.
+        slots = torch.tensor([[2, 3, 0], [7, 1, 0]], dtype=torch.int32).numpy()
+        destinations = torch.tensor([[1, 3, 2], [3, 3, 2]]).numpy()
+        sources = torch.tensor([[3, 4, 0], [6, 0, 0]]).numpy()
+        peak = _static_rank_peak_bound(slots, destinations, sources, 4)
+        self.assertEqual(peak.tolist(), [5, 7])
+        sources.fill(0)
+        self.assertFalse(_static_rank_peak_bound(slots, destinations, sources, 4).any())
+
 
 class TestAsyncEplbMemory(unittest.TestCase):
     def test_reserve_all_redundant_slots_for_one_expert(self):
@@ -872,6 +941,19 @@ class TestAsyncEplbCoordinator(unittest.TestCase):
         self.assertFalse(c.poll())
         c.runtime.record_source_ready.assert_called_once()
         self.assertEqual(c.layers_installed, 1)
+
+    def test_idle_scheduler_vote_still_detects_drift(self):
+        with patch.object(coordinator, "_FAILED_OWNERS", []):
+            for column in range(5):
+                c = self._staging()
+                c.phase = coordinator.Phase.IDLE
+                local = list(c.dp_vote())
+                c.observe_dp_votes([local, local])
+                self.assertFalse(c.has_dp_vote)
+                peer = local.copy()
+                peer[column] += 1
+                with self.assertRaises(coordinator.UnsafeRebalanceFailure):
+                    c.observe_dp_votes([local, peer])
 
     def test_scheduler_vote_needs_every_rank_and_is_consumed_once(self):
         c = self._staging()

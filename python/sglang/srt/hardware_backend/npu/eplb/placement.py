@@ -198,15 +198,15 @@ def plan_migration(
             for i in eligible_rows
             if not torch.equal(base_logical[i], logical[i])
         }
-    physical, logical = _align_placement(
-        current,
-        physical,
-        logical,
-        spec.local_experts,
-        ranks_per_node,
-        preserve_rank_assignment=uses_static_dispatch,
-        layer_ids=eligible_rows,
-    )
+    if not uses_static_dispatch:
+        physical, logical = _align_placement(
+            current,
+            physical,
+            logical,
+            spec.local_experts,
+            ranks_per_node,
+            layer_ids=eligible_rows,
+        )
     known_gains = {}
     static_dispatch = None
     if refine_on_one_node and not replicated:
@@ -238,6 +238,25 @@ def plan_migration(
             narrowed_rows=narrowed_rows,
         )
         candidates = tuple(known_gains)
+        if static_dispatch is not None and candidates:
+            # Static alignment only permutes slots within a rank. Admission
+            # depends on destination ranks, so only match slots for accepted
+            # layers. Remap the original seeded picks with their replicas.
+            physical, logical = _align_placement(
+                current,
+                physical,
+                logical,
+                spec.local_experts,
+                ranks_per_node,
+                static_dispatch=static_dispatch,
+                layer_ids=candidates,
+            )
+            # A rank-local permutation may have restored the entire layer.
+            candidates = tuple(
+                row
+                for row in candidates
+                if row in narrowed_rows or not torch.equal(physical[row], current[row])
+            )
     layers_to_move = _select_layers_for_migration(
         candidates,
         current,
@@ -268,10 +287,10 @@ def _align_placement(
     local_experts,
     ranks_per_node,
     *,
-    preserve_rank_assignment=False,
+    static_dispatch=None,
     layer_ids=None,
 ):
-    """Keep resident expert rows in place, optionally reassigning ranks within a node."""
+    """Keep resident rows in place. Static picks are remapped in place within ranks."""
     if torch.equal(old, physical):
         return physical, logical
 
@@ -283,14 +302,14 @@ def _align_placement(
     slots = np.arange(capacity).reshape(-1, local_experts)
     order = np.tile(slots, (layers, 1, 1))
     offsets = np.arange(local_experts)
-    alignment_width = len(slots) if preserve_rank_assignment else ranks_per_node
+    alignment_width = len(slots) if static_dispatch is not None else ranks_per_node
     for layer in range(layers) if layer_ids is None else layer_ids:
         for start in range(0, len(slots), alignment_width):
             node = slice(start, start + alignment_width)
             live, planned = live_rows[layer, node], planned_rows[layer, node]
             if np.array_equal(live, planned):
                 continue
-            if preserve_rank_assignment:
+            if static_dispatch is not None:
                 sources = np.arange(len(planned))
             else:
                 # One receive supplies all local replicas of an expert.
@@ -314,7 +333,7 @@ def _align_placement(
                 if slot_score[offsets, rows].sum() > slot_score.trace():
                     aligned[dest] = aligned[dest, rows]
 
-    return _reindex_placement(physical, logical, order)
+    return _reindex_placement(physical, logical, order, static_dispatch=static_dispatch)
 
 
 def _receive_cost(live, planned, num_experts):
@@ -381,7 +400,7 @@ def _assign_ranks(receives, endpoint):
     return assignment
 
 
-def _reindex_placement(physical, logical, order):
+def _reindex_placement(physical, logical, order, *, static_dispatch=None):
     """Move slots while preserving the planner's replica order and -1 padding."""
     layers, capacity = physical.shape
     old_slot_at_new_slot = torch.from_numpy(order.reshape(layers, capacity)).long()
@@ -392,8 +411,11 @@ def _reindex_placement(physical, logical, order):
         old_slot_at_new_slot
     )
     new_slot_for_old_slot.scatter_(1, old_slot_at_new_slot, new_slot_ids)
+    layer_ids = torch.arange(layers)[:, None, None]
+    if static_dispatch is not None:
+        static_dispatch.copy_(new_slot_for_old_slot[layer_ids, static_dispatch.long()])
     return physical.gather(1, old_slot_at_new_slot), new_slot_for_old_slot[
-        torch.arange(layers)[:, None, None], logical.long()
+        layer_ids, logical.long()
     ]
 
 

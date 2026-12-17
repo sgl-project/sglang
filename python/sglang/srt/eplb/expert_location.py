@@ -875,12 +875,20 @@ def _nearest_expert_dispatch(
     num_local_node_physical_experts: Optional[int],
 ) -> torch.Tensor:
     """Vectorized _find_nearest_expert for every (layer, logical expert, rank)."""
+    # Only replicated experts need a rank search. With a small redundancy
+    # budget nearly all rows dispatch to the same slot on every rank.
+    result = candidates[..., :1].expand(*num_valid.shape, ep_size).clone()
+    search = (num_valid != 1).nonzero(as_tuple=True)
+    if not search[0].numel():
+        return result
+    candidates = candidates[search]
+    num_valid = num_valid[search]
     width = candidates.shape[-1]
     device = candidates.device
     valid = torch.arange(width, device=device) < num_valid[..., None]
     ranks = torch.arange(ep_size, device=device)
 
-    _, result = _first_match(
+    _, picks = _first_match(
         candidates, valid, candidates // num_local_gpu_physical_experts, ranks
     )
     if num_gpus_per_node is not None and num_local_node_physical_experts is not None:
@@ -891,9 +899,9 @@ def _nearest_expert_dispatch(
             ranks // num_gpus_per_node,
         )
         narrows = (node_count > 0) & (node_count < num_valid[..., None])
-        result = torch.where((result == -1) & narrows, node_pick, result)
-    single = (num_valid == 1)[..., None]
-    return torch.where(single, candidates[..., :1].expand_as(result), result)
+        picks = torch.where((picks == -1) & narrows, node_pick, picks)
+    result[search] = picks
+    return result
 
 
 def _compute_gpu_id_of_physical_expert(

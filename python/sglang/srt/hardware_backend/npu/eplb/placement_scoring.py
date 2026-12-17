@@ -42,15 +42,23 @@ def _static_rank_peak_bound(slots, destinations, sources, ranks):
     np.add.at(capacity, (destinations, np.arange(slots.shape[1])), sources)
     if len(slots) == 1:
         return capacity.sum(1).max(keepdims=True)
-    slot_max = slots.max(0)
-    peak = np.zeros(len(slots), dtype=np.int64)
-    for per_slot in capacity:
-        active = per_slot > 0
-        loads = slots[:, active]
-        limits = per_slot[active]
-        if np.any(limits < slot_max[active]):
-            np.minimum(loads, limits, out=loads)
-        np.maximum(peak, loads.sum(1), out=peak)
+    # nonzero returns the active (destination, slot) pairs in rank order.
+    # Reduce contiguous groups in one pass, omitting ranks with zero load.
+    destinations, columns = np.nonzero(capacity)
+    if not len(columns):
+        return np.zeros(len(slots), dtype=np.int64)
+    starts = np.r_[0, 1 + np.flatnonzero(destinations[1:] != destinations[:-1])]
+    limits = capacity[destinations, columns]
+    # A replicated expert can contribute the same slot to multiple ranks.
+    # Bound the scratch gather even on long recorder windows.
+    steps = max(1, (64 * 1024) // len(columns))
+    peak = np.empty(len(slots), dtype=np.int64)
+    for start in range(0, len(slots), steps):
+        block = slice(start, start + steps)
+        loads = slots[block, columns]
+        np.minimum(loads, limits, out=loads)
+        totals = np.add.reduceat(loads, starts, axis=1, dtype=np.int64)
+        peak[block] = totals.max(axis=1)
     return peak
 
 
