@@ -23,6 +23,33 @@ def _has_routed_moe_layers(hf_config: Any) -> bool:
     return num_hidden_layers is None or num_dense_blocks < num_hidden_layers
 
 
+def _require_bfloat16(cfg: Any, hf_config: Any) -> None:
+    """Raise unless --dtype resolved against the checkpoint is bfloat16 (ROCm)."""
+    # lazy: arg_groups stays torch/model_config-free at import time
+    import torch
+
+    from sglang.srt.configs.model_config import _get_and_verify_dtype
+
+    dtype_cfg = hf_config
+    if (
+        dtype_cfg is not None
+        and not isinstance(dtype_cfg, dict)
+        and getattr(dtype_cfg, "dtype", None) is None
+        and (legacy_dtype := getattr(dtype_cfg, "__dict__", {}).get("torch_dtype"))
+        is not None
+    ):
+        dtype_cfg = {
+            "dtype": legacy_dtype,
+            "model_type": getattr(dtype_cfg, "model_type", ""),
+        }
+    dtype = _get_and_verify_dtype(dtype_cfg or {}, cfg.dtype)
+    if dtype != torch.bfloat16:
+        raise ValueError(
+            "Ergo on ROCm requires bfloat16 dtype; "
+            f"got {dtype} (from --dtype {cfg.dtype!r})."
+        )
+
+
 @_register_for("ErgoForCausalLM")
 def _ergo_overrides(server_args: Any, hf_config: Any) -> dict:
     cfg, overrides = resolving_view(server_args), {}
@@ -46,7 +73,31 @@ def _ergo_overrides(server_args: Any, hf_config: Any) -> dict:
         has_cp = getattr(tok, "control_protocol", None) is not None
         overrides["enable_strict_thinking"] = has_cp
     quant = cfg.quantization or get_quantization_config(hf_config)
-    if cfg.moe_runner_backend == "auto":
+    platform = get_platform()
+    on_rocm = platform.is_hip
+    if on_rocm:
+        # AITER's gfx950 A16W4 ReLU² MoE is the only expert path here: the Triton
+        # runner would dequantize all 1.1T expert parameters to BF16.
+        if not platform.is_gfx95:
+            raise ValueError("Ergo on ROCm requires gfx950 (MI350X/MI355X).")
+        # The checkpoint itself must be MXFP4: --quantization mxfp4 on a BF16 or FP8
+        # checkpoint would build the gated online-quant MoE and fail late in the load.
+        ckpt_quant = get_quantization_config(hf_config)
+        if ckpt_quant != "mxfp4" or cfg.quantization not in (None, "mxfp4"):
+            raise ValueError(
+                "Ergo on ROCm supports the MXFP4 checkpoint only; got checkpoint "
+                f"quantization {ckpt_quant!r} and --quantization {cfg.quantization!r}."
+            )
+        # The AITER A16W4 route kernel takes bf16 activations only.
+        _require_bfloat16(cfg, hf_config)
+        if cfg.moe_runner_backend not in ("auto", "aiter"):
+            raise ValueError(
+                "Ergo on ROCm requires --moe-runner-backend aiter (default); "
+                f"got {cfg.moe_runner_backend!r}."
+            )
+        if cfg.moe_runner_backend == "auto":
+            overrides["moe_runner_backend"] = "aiter"
+    elif cfg.moe_runner_backend == "auto":
         overrides["moe_runner_backend"] = "deep_gemm"
     elif cfg.moe_runner_backend == "flashinfer_mxfp4" and _has_routed_moe_layers(
         hf_config
@@ -56,7 +107,7 @@ def _ergo_overrides(server_args: Any, hf_config: Any) -> dict:
             "supported with --moe-runner-backend flashinfer_mxfp4; use "
             "--moe-runner-backend deep_gemm (default)."
         )
-    if quant == "mxfp4" and not get_platform().is_sm100:
+    if not on_rocm and quant == "mxfp4" and not platform.is_sm100:
         raise ValueError("Ergo with --quantization mxfp4 requires a Blackwell GPU.")
     a2a_backend = cfg.moe_a2a_backend or "none"
     a2a_explicit = server_args.moe_a2a_backend is not None
@@ -109,7 +160,12 @@ def _ergo_overrides(server_args: Any, hf_config: Any) -> dict:
                 "Ergo with --moe-a2a-backend megamoe requires bfloat16 dtype; "
                 f"got {resolved_dtype} (from --dtype {cfg.dtype!r})."
             )
-    if cfg.ep_size > 1:
+    if on_rocm and a2a_backend != "none":
+        raise ValueError(
+            "Ergo on ROCm supports all-reduce expert parallelism only "
+            f"(--moe-a2a-backend none); got {a2a_backend!r}."
+        )
+    if cfg.ep_size > 1 and not on_rocm:
         if a2a_backend == "none":
             if not a2a_explicit:
                 overrides["moe_a2a_backend"] = "deepep_v2"

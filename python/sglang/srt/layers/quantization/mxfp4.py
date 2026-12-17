@@ -35,6 +35,7 @@ from sglang.srt.layers.amx_utils import (
     _amx_process_weight_after_loading,
 )
 from sglang.srt.layers.moe import MoeRunner, MoeRunnerBackend, MoeRunnerConfig
+from sglang.srt.layers.moe.host_backed_experts import allocate_host_backed_weight
 from sglang.srt.layers.moe.moe_runner.triton import TritonMoeQuantInfo
 from sglang.srt.layers.moe.utils import (
     get_moe_a2a_backend,
@@ -668,13 +669,26 @@ class Mxfp4MoEMethod(FusedMoEMethodBase):
         self.intermediate_size_per_partition = intermediate_size_per_partition_after_pad
 
         self.hidden_size = hidden_size
+        if self.use_mega_moe and getattr(layer, "_has_host_backed_weights", False):
+            raise ValueError(
+                "Host-backed MXFP4 experts "
+                f"(rank={getattr(layer, 'moe_ep_rank', None)}, "
+                f"layer={getattr(layer, 'layer_id', None)}) cannot be combined "
+                "with --moe-a2a-backend megamoe."
+            )
         # Fused gate_up_proj (column parallel)
+        w13_shape = (
+            layer.num_local_experts,
+            _w13_rows(layer, intermediate_size_per_partition_after_pad, self),
+            hidden_size // 2,
+        )
         w13_weight = torch.nn.Parameter(
-            torch.zeros(
-                layer.num_local_experts,
-                _w13_rows(layer, intermediate_size_per_partition_after_pad, self),
-                hidden_size // 2,
-                dtype=weight_dtype,
+            (
+                allocate_host_backed_weight(
+                    layer, "w13_weight", w13_shape, dtype=weight_dtype, zero=True
+                )
+                if getattr(layer, "_has_host_backed_weights", False)
+                else torch.zeros(*w13_shape, dtype=weight_dtype)
             ),
             requires_grad=False,
         )
@@ -713,12 +727,18 @@ class Mxfp4MoEMethod(FusedMoEMethodBase):
             set_weight_attrs(w13_weight_bias, extra_weight_attrs)
 
         # down_proj (row parallel)
+        w2_shape = (
+            layer.num_local_experts,
+            hidden_size,
+            intermediate_size_per_partition_after_pad // 2,
+        )
         w2_weight = torch.nn.Parameter(
-            torch.zeros(
-                layer.num_local_experts,
-                hidden_size,
-                intermediate_size_per_partition_after_pad // 2,
-                dtype=weight_dtype,
+            (
+                allocate_host_backed_weight(
+                    layer, "w2_weight", w2_shape, dtype=weight_dtype, zero=True
+                )
+                if getattr(layer, "_has_host_backed_weights", False)
+                else torch.zeros(*w2_shape, dtype=weight_dtype)
             ),
             requires_grad=False,
         )
@@ -852,6 +872,13 @@ class Mxfp4MoEMethod(FusedMoEMethodBase):
             return
 
         if self.use_deep_gemm_w4a8 or self.use_mega_moe:
+            if self.use_mega_moe and getattr(layer, "_has_host_backed_weights", False):
+                raise ValueError(
+                    "Host-backed MXFP4 experts "
+                    f"(rank={getattr(layer, 'moe_ep_rank', None)}, "
+                    f"layer={getattr(layer, 'layer_id', None)}) cannot be combined "
+                    "with --moe-a2a-backend megamoe."
+                )
             from sglang.srt.layers.quantization.fp8_utils import (
                 repack_deepgemm_ue8m0_scale,
             )
@@ -1186,6 +1213,10 @@ class Mxfp4MoEMethod(FusedMoEMethodBase):
                 )
             if getattr(layer, "w2_weight_bias", None) is not None:
                 layer.w2_weight_bias.data = layer.w2_weight_bias.data.to(torch.float32)
+
+            if not getattr(layer.moe_runner_config, "is_gated", True):
+                self._shuffle_aiter_non_gated_weights(layer)
+                return
 
             e, n, k = layer.w13_weight.shape
             gate_up_interleaved = getattr(
@@ -1738,10 +1769,11 @@ class Mxfp4MoEMethod(FusedMoEMethodBase):
 
         if moe_runner_backend.is_aiter():
             # MXFP4 hard-codes Swiglu in the AITER kernel path, so the
-            # checkpoint's "silu" has to be translated. K3's SiTU is the one
-            # activation the kernel selects on its own -- leave it alone.
+            # checkpoint's "silu" has to be translated. K3's SiTU and Ergo's
+            # non-gated ReLU² are the activations the kernel selects on its
+            # own -- leave them alone.
             aiter_config = moe_runner_config
-            if aiter_config.activation != "situ":
+            if aiter_config.activation not in ("situ", "relu2"):
                 aiter_config = replace(aiter_config, activation="swiglu")
             self.runner = MoeRunner(moe_runner_backend, aiter_config)
         elif (
@@ -2049,6 +2081,31 @@ class Mxfp4MoEMethod(FusedMoEMethodBase):
             b2=getattr(layer, "w2_weight_bias", None),
         )
         return self.runner.run(dispatch_output, quant_info)
+
+    @staticmethod
+    def _shuffle_aiter_non_gated_weights(layer: torch.nn.Module) -> None:
+        """Preshuffle non-gated MXFP4 experts (Ergo's ReLU²) for AITER's A16W4 stages.
+
+        w13 holds the single up projection, so none of the gate/up row permutations of
+        the gated path apply: both projections take the ``gate_up=False`` preshuffle.
+        """
+        num_local_experts = layer.w13_weight.shape[0]
+        layer.w13_weight.data = shuffle_weight_a16w4(layer.w13_weight, 16, False)
+        layer.w2_weight.data = shuffle_weight_a16w4(layer.w2_weight, 16, False)
+        w13_scale = shuffle_scale_a16w4(
+            layer.w13_weight_scale.view(-1, layer.w13_weight_scale.shape[-1]),
+            num_local_experts,
+            False,
+        )
+        w2_scale = shuffle_scale_a16w4(
+            layer.w2_weight_scale.view(-1, layer.w2_weight_scale.shape[-1]),
+            num_local_experts,
+            False,
+        )
+        layer.w13_weight.is_shuffled = True
+        layer.w2_weight.is_shuffled = True
+        layer.w13_weight_scale = torch.nn.Parameter(w13_scale, requires_grad=False)
+        layer.w2_weight_scale = torch.nn.Parameter(w2_scale, requires_grad=False)
 
     def _apply_aiter(self, layer, dispatch_output) -> CombineInput:
         """MXFP4 MoE via the AITER runner.
