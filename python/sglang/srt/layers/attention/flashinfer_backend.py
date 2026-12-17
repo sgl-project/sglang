@@ -42,7 +42,6 @@ from sglang.srt.layers.attention.flashinfer_batch_invariant import (
     check_radix_cache_for_fixed_split_attention,
     kv_page_size_for_batch_invariant_attention,
     pack_kv_pages,
-    use_flashinfer_batch_invariant_attention,
 )
 from sglang.srt.layers.cp.base import (
     CPAttentionBackendKind,
@@ -489,15 +488,9 @@ class FlashInferAttnBackend(AttentionBackend):
         self.decode_split_tile_size = None
         self.disable_cuda_graph_kv_split = False
         self.batch_invariant = (
-            self.__class__ is FlashInferAttnBackend
-            and use_flashinfer_batch_invariant_attention(
-                model_runner.server_args,
-                model_runner.model_config,
-                backends=(
-                    model_runner.prefill_attention_backend_str,
-                    model_runner.decode_attention_backend_str,
-                ),
-            )
+            self.enable_deterministic
+            and self.__class__ is FlashInferAttnBackend
+            and get_exec().deterministic.flashinfer_batch_invariant_attention
         )
         self.wrapper_kwargs = {}
         self.prefill_plan_kwargs = {}

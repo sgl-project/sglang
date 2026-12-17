@@ -707,17 +707,12 @@ def handle_multi_item_scoring(server_args: Any):
 
 
 def _use_flashinfer_batch_invariant_attention(server_args: Any) -> bool:
-    view = resolved_view(server_args)
-    if view.attention_backend != "flashinfer":
-        return False
-    if parse_connector_type(view.model_path) == ConnectorType.INSTANCE:
-        return False
     from sglang.srt.layers.attention.flashinfer_batch_invariant import (
-        use_flashinfer_batch_invariant_attention,
+        flashinfer_batch_invariant_attention_of,
     )
 
-    return use_flashinfer_batch_invariant_attention(
-        view, model_config_of(server_args), log=True
+    return flashinfer_batch_invariant_attention_of(
+        resolved_view(server_args), log=True
     )
 
 

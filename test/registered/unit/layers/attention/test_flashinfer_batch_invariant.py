@@ -23,6 +23,7 @@ _PAGED_PREFILL = "BatchPrefillWithPagedKVCacheWrapper"
 def _cfg(**overrides):
     fields = dict(
         enable_deterministic_inference=True,
+        model_path="Qwen/Qwen3-8B",
         attention_backend="flashinfer",
         prefill_attention_backend=None,
         decode_attention_backend=None,
@@ -61,14 +62,21 @@ class TestFlashInferBatchInvariantGate(CustomTestCase):
         patcher.start()
         self.addCleanup(patcher.stop)
 
-    def use(
-        self, cfg=None, model_config=None, *, enabled=True, sm100=True, backends=None
-    ):
+    def use(self, cfg=None, model_config=None, *, enabled=True, sm100=True):
         with envs.SGLANG_ENABLE_FLASHINFER_BATCH_INVARIANT_ATTENTION.override(enabled):
             with override_platform(is_sm100=sm100):
                 return gate.use_flashinfer_batch_invariant_attention(
-                    cfg or _cfg(), model_config or _model_config(), backends=backends
+                    cfg or _cfg(), model_config or _model_config()
                 )
+
+    def resolve(self, cfg):
+        with envs.SGLANG_ENABLE_FLASHINFER_BATCH_INVARIANT_ATTENTION.override(True):
+            with override_platform(is_sm100=True):
+                with mock.patch(
+                    "sglang.srt.arg_groups.model_override_base.model_config_of",
+                    return_value=_model_config(),
+                ):
+                    return gate.flashinfer_batch_invariant_attention_of(cfg)
 
     def test_on_for_a_covered_configuration(self):
         for head_dim in gate.SUPPORTED_HEAD_DIMS:
@@ -139,13 +147,17 @@ class TestFlashInferBatchInvariantGate(CustomTestCase):
                 model_config = _model_config(hf_config=hf_config)
                 self.assertTrue(self.use(model_config=model_config))
 
-    def test_resolved_backends_override_the_raw_arguments(self):
-        # Without --attention-backend the raw arguments hold None.
-        raw = _cfg(attention_backend=None)
-        self.assertFalse(self.use(raw))
-        self.assertTrue(self.use(raw, backends=("flashinfer", "flashinfer")))
-        self.assertFalse(self.use(raw, backends=("flashinfer", "triton")))
-        self.assertFalse(self.use(backends=("triton", "flashinfer")))
+    def test_off_unless_prefill_and_decode_both_resolve_to_flashinfer(self):
+        self.assertFalse(self.use(_cfg(attention_backend=None)))
+        self.assertFalse(self.use(_cfg(decode_attention_backend="triton")))
+        self.assertFalse(self.use(_cfg(prefill_attention_backend="triton")))
+        self.assertTrue(self.use(_cfg(decode_attention_backend="flashinfer")))
+
+    def test_resolved_configuration_decides(self):
+        self.assertTrue(self.resolve(_cfg()))
+        self.assertFalse(self.resolve(_cfg(enable_deterministic_inference=False)))
+        self.assertFalse(self.resolve(_cfg(attention_backend="triton")))
+        self.assertFalse(self.resolve(_cfg(model_path="instance://model")))
 
     def test_radix_cache_kept_for_the_gate_fails_startup_on_fixed_split(self):
         with envs.SGLANG_ENABLE_FLASHINFER_BATCH_INVARIANT_ATTENTION.override(True):

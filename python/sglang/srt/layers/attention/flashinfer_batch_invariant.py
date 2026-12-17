@@ -66,20 +66,14 @@ def _has_attention_logit_cap(hf_config: Any) -> bool:
     return cap > 0
 
 
-def _static_unsupported_reason(
-    cfg: Any, model_config: ModelConfig, backends: Optional[tuple]
-) -> Optional[str]:
+def _static_unsupported_reason(cfg: Any, model_config: ModelConfig) -> Optional[str]:
     reason = flashinfer_unsupported_reason()
     if reason is not None:
         return reason
     if not get_platform().is_sm100:
         return "the GPU is not compute capability 10.x"
-    if backends is None:
-        backends = (
-            cfg.prefill_attention_backend or cfg.attention_backend,
-            cfg.decode_attention_backend or cfg.attention_backend,
-        )
-    prefill_backend, decode_backend = backends
+    prefill_backend = cfg.prefill_attention_backend or cfg.attention_backend
+    decode_backend = cfg.decode_attention_backend or cfg.attention_backend
     if prefill_backend != "flashinfer" or decode_backend != "flashinfer":
         return (
             "prefill and decode must both use the flashinfer attention backend "
@@ -120,16 +114,14 @@ def use_flashinfer_batch_invariant_attention(
     cfg: Any,
     model_config: ModelConfig,
     *,
-    backends: Optional[tuple] = None,
     log: bool = False,
 ) -> bool:
-    """`backends` is the resolved (prefill, decode) pair. Pass it when `cfg` is
-    the raw server arguments, whose backend fields are None until resolved."""
+    """`cfg` is the resolved configuration, not the raw server arguments."""
     if not cfg.enable_deterministic_inference:
         return False
     if not envs.SGLANG_ENABLE_FLASHINFER_BATCH_INVARIANT_ATTENTION.get():
         return False
-    reason = _static_unsupported_reason(cfg, model_config, backends)
+    reason = _static_unsupported_reason(cfg, model_config)
     if reason is not None:
         if log:
             logger.info(
@@ -138,6 +130,26 @@ def use_flashinfer_batch_invariant_attention(
             )
         return False
     return True
+
+
+def flashinfer_batch_invariant_attention_of(cfg: Any, *, log: bool = False) -> bool:
+    """Whether deterministic inference runs FlashInfer's batch-invariant attention.
+
+    `cfg` is the resolved configuration. Startup resolution asks while it decides
+    the radix cache; the answer for the final configuration is published as
+    `exec.deterministic.flashinfer_batch_invariant_attention`, which the
+    scheduler and the attention backend read."""
+    if not cfg.enable_deterministic_inference:
+        return False
+    if cfg.attention_backend != "flashinfer":
+        return False
+    from sglang.srt.arg_groups.model_override_base import model_config_of
+    from sglang.srt.connector import ConnectorType
+    from sglang.srt.utils.common import parse_connector_type
+
+    if parse_connector_type(cfg.model_path) == ConnectorType.INSTANCE:
+        return False
+    return use_flashinfer_batch_invariant_attention(cfg, model_config_of(cfg), log=log)
 
 
 def check_radix_cache_for_fixed_split_attention(*, radix_cache_enabled: bool) -> None:
