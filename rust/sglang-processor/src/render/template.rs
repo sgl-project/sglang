@@ -6,13 +6,12 @@ use std::collections::HashMap;
 
 use dynamo_protocols::types::{ChatCompletionRequestMessage, CreateChatCompletionRequest};
 use dynamo_renderer::RenderedPrompt;
-use serde_json::{Value, json};
+use serde_json::Value;
 
-use super::models::{continues_final_message, function_dump, split_continuation};
+use super::models::{continues_final_message, split_continuation, tool_model_dump};
 use super::{
     ChatFormatter, TemplateArgsRequest, TemplateError, requested_effort, requested_thinking,
 };
-use crate::chat_protocol::pydantic_bool;
 use crate::reasoning::normalized_request_effort;
 
 /// What SGLang's chat layer reads off a raw chat body (not re-validated) for its template.
@@ -108,27 +107,9 @@ fn jinja_tools(body: &Value) -> Option<Value> {
         .iter()
         .filter(|tool| named.is_none_or(|name| tool["function"]["name"] == name))
         // A tool Python's validation rejects never reaches its template.
-        .filter_map(tool_model_dump)
+        .filter_map(|tool| tool_model_dump(tool).ok())
         .collect();
     (!tools.is_empty()).then_some(Value::Array(tools))
-}
-
-/// `Tool.model_dump()`, after `_validate_request` normalizes the schema types.
-/// `Tool._serialize` drops an unset `defer_loading`, null included.
-fn tool_model_dump(tool: &Value) -> Option<Value> {
-    let defer = match &tool["defer_loading"] {
-        Value::Null => None,
-        defer => Some(pydantic_bool(defer).ok()?),
-    };
-    let kind = tool
-        .get("type")
-        .cloned()
-        .unwrap_or_else(|| "function".into());
-    let mut dump = json!({"type": kind, "function": function_dump(tool).ok()?});
-    if let Some(defer) = defer {
-        dump["defer_loading"] = defer.into();
-    }
-    Some(dump)
 }
 
 /// [`split_continuation`] over the request's messages when the last is an
@@ -245,6 +226,26 @@ mod tests {
         let body = json!({"messages": [{"role": "user", "content": "Hi"}], "tools": [tool]});
         let dumped = r#"[{"type": "function", "function": {"strict": true, "name": "f", "description": "d", "parameters": null, "defer_loading": true}, "defer_loading": true}]"#;
         assert_eq!(render(&formatter, body, &HashMap::new()).0, dumped);
+
+        // Shared `tool_model_dump` defaults missing/null `type` to `"function"`.
+        let request: CreateChatCompletionRequest = serde_json::from_value(json!({
+            "model": "m",
+            "messages": [{"role": "user", "content": "Hi"}],
+        }))
+        .unwrap();
+        for tool in [
+            json!({"function": {"name": "f", "parameters": {}}}),
+            json!({"type": null, "function": {"name": "f", "parameters": {}}}),
+        ] {
+            let body = json!({"messages": [{"role": "user", "content": "Hi"}], "tools": [tool]});
+            let (prompt, _) = formatter
+                .render_template(&request, &TemplateArgs::new(&body, &HashMap::new()))
+                .unwrap();
+            assert_eq!(
+                prompt.into_text(),
+                r#"[{"type": "function", "function": {"name": "f", "parameters": {}, "description": null}}]"#
+            );
+        }
     }
 
     /// Kimi K3's template fallback, like SGLang's K3 encoder, splits a trailing

@@ -48,15 +48,14 @@ pub(crate) fn render(
     if messages.is_empty() {
         return Err("Messages cannot be empty.".into());
     }
-    validate_tool_choice(&request, &messages)?;
     let args = prepare_model_jinja_args(&request, defaults, |kwargs| {
         validate_kwargs(&request, kwargs)
     })?;
     if let Some(key) = CONTEXT_TOKENS.iter().find(|key| args.contains_key(**key)) {
         return Err(RenderError::Declined(format!("chat_template_kwargs.{key}")));
     }
-    let tools = template_tools(&request, true)?;
-    let mut messages: Vec<Value> = messages.into_iter().map(engine_message).collect();
+    let tools = template_tools(&request)?;
+    let mut messages: Vec<Value> = messages.iter().map(engine_message).collect();
     for message in &mut messages {
         parse_tool_arguments(message)?;
     }
@@ -107,53 +106,6 @@ fn validate_kwargs(
     }
     if let Some(key) = declined {
         return Err(RenderError::Declined(format!("chat_template_kwargs.{key}")));
-    }
-    Ok(())
-}
-
-/// `_validate_request`'s `tool_choice` checks, over the request's tools and the
-/// tools `root`, `system` and `developer` messages carry (`_effective_tools`).
-fn validate_tool_choice(request: &Value, messages: &[Value]) -> Result<(), String> {
-    let message_tools: Vec<&Value> = messages
-        .iter()
-        .filter(|message| {
-            let role = message["role"].as_str().unwrap_or_default().to_lowercase();
-            ["root", "system", "developer"].contains(&role.as_str())
-        })
-        .filter_map(|message| message["tools"].as_array())
-        .flatten()
-        .collect();
-    let tools: Vec<&Value> = request["tools"]
-        .as_array()
-        .into_iter()
-        .flatten()
-        .chain(message_tools.iter().copied())
-        .collect();
-    let name = |tool: &Value| tool["function"]["name"].clone();
-    match &request["tool_choice"] {
-        Value::String(choice) if choice.eq_ignore_ascii_case("required") && tools.is_empty() => {
-            return Err("Tools cannot be empty if tool choice is set to required.".into());
-        }
-        Value::Null | Value::String(_) => {}
-        choice => {
-            if tools.is_empty() {
-                return Err(
-                    "Tools cannot be empty if tool choice is set to a specific tool.".into(),
-                );
-            }
-            let wanted = &choice["function"]["name"];
-            if !tools.iter().any(|tool| name(tool) == *wanted) {
-                let wanted = wanted.as_str().unwrap_or_default();
-                return Err(format!("Tool '{wanted}' not found in tools list."));
-            }
-        }
-    }
-    if message_tools.is_empty() {
-        return Ok(());
-    }
-    let names: Vec<Value> = tools.iter().map(|tool| name(tool)).collect();
-    if (1..names.len()).any(|i| names[..i].contains(&names[i])) {
-        return Err("Tool names must be unique across request and message tools.".into());
     }
     Ok(())
 }
@@ -458,6 +410,20 @@ mod tests {
                 assert!(message.contains("invalid reasoning effort"), "{message}");
             }
             other => panic!("expected invalid effort error, got {other:?}"),
+        }
+
+        let required_without_tools = json!({
+            "messages": [{"role": "user", "content": "Hi"}],
+            "tool_choice": "required",
+        });
+        match render(&formatter, required_without_tools) {
+            Err(TemplateError::Renderer { message }) => {
+                assert_eq!(
+                    message,
+                    "Tools cannot be empty if tool choice is set to required."
+                );
+            }
+            other => panic!("expected required-without-tools error, got {other:?}"),
         }
     }
 }
