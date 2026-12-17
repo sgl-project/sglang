@@ -39,7 +39,6 @@ The following table summarizes the A3 and A5 script settings. For parameter deta
 | DSpark (Static) | Disabled by default (`ENABLE_DSPARK=1` to enable). Also sets draft-model quantization to `modelslim` and draft KV cache dtype to `bf16`. | Disabled by default (`ENABLE_DSPARK=1` to enable); optional arguments are included in the script. |
 | DSpark Compact | `ENABLE_DSPARK=1 SGLANG_RAGGED_VERIFY_MODE=compact` with `--speculative-dspark-sps-table-path`. See [DSpark Compact](#dspark-compact-optional). | `ENABLE_DSPARK=1 SGLANG_RAGGED_VERIFY_MODE=compact` with `--speculative-dspark-sps-table-path`. See [DSpark Compact](#dspark-compact-optional). |
 
-
 ## Prerequisites
 
 ### Environment
@@ -68,7 +67,7 @@ The dependencies required for the NPU runtime environment are integrated into pl
 <Tabs>
   <Tab title="A3 Series">
 
-```bash
+```shell
 
 NAME=sglang-deepseek-v4.1-flash
 
@@ -93,7 +92,7 @@ docker exec -it "$NAME" bash
   </Tab>
   <Tab title="950PR/DT Series">
 
-```bash
+```shell
 
 NAME=sglang-deepseek-v4.1-flash
 
@@ -176,7 +175,7 @@ or an online acceptance estimator supported by the runtime.
 
 Save as `launch_dsv41_a3.sh`. This script supports both single-node and multi-node deployments. Configure `NODE_IPS`, `NODE_RANK`, `HCCL_IF`, and `GLOO_SOCKET_IFNAME` as described above. Replace the model checkpoint path with the path available in your environment.
 
-```bash command
+```shell
 # Host settings
 if [[ -w /sys/devices/system/cpu/cpu0/cpufreq/scaling_governor ]]; then
   echo performance | tee /sys/devices/system/cpu/cpu*/cpufreq/scaling_governor >/dev/null
@@ -299,7 +298,7 @@ python3 -m sglang.launch_server \
 
 Save as `launch_dsv41_a5.sh`. This script runs prefill and decode together in one SGLang service; it does not use PD disaggregation. Each node has 8 NPUs. Before launching, update the script's model path, node IP list, node rank, and HCCL and GLOO interfaces as described above. Set `NNODES` from the number of IP addresses in `NODE_IPS`; the script calculates `TP_SIZE` and `DP_SIZE` from the total number of NPUs. For a multi-node deployment, run the configured script on every node, using the same `NODE_IPS` list and the appropriate `NODE_RANK`, `HCCL_IF`, and `GLOO_SOCKET_IFNAME` for each node.
 
-```bash
+```shell
 
 # Host settings
 if [[ -w /sys/devices/system/cpu/cpu0/cpufreq/scaling_governor ]]; then
@@ -1021,9 +1020,9 @@ For accuracy evaluation methods and datasets, see [Accuracy Evaluation on Ascend
 For Static/Compact accuracy comparisons, leave `SGLANG_SIMULATE_ACC_LEN` unset and keep prompts, sampling parameters,
 reasoning settings, and generation limits identical. Confirm normal completion, cancellation, and subsequent requests.
 
-### Accuracy Tests
+### Accuracy tests
 
-DeepSeek-V4.1 accuracy scores on Ascend A3 Series and 950PR/DT Series (A5):
+DeepSeek-V4.1-Flash accuracy scores on Ascend A3 Series and 950PR/DT Series (A5):
 
 <table style={{ width: "100%", borderCollapse: "collapse", tableLayout: "fixed" }}>
   <colgroup>
@@ -1060,7 +1059,6 @@ The A5 results were obtained with DSPark and decode graph enabled. The A3 scores
 corresponding launch settings were not provided; they are accuracy results only. The Cookbook A3 cell is
 marked **Verified** on its cookbook page.
 
-
 ## Performance
 
 A quick performance benchmark with random input/output lengths:
@@ -1096,6 +1094,7 @@ tokens do not guarantee a smaller graph or lower end-to-end latency.
 
 Use the Ascend [optimization and parameter tuning guide](/docs/hardware-platforms/ascend-npus/optimization/parameter_tuning)
 to understand the launch parameters and tune them for your workload.
+
 ## FAQ
 
 For common Ascend environment, installation, and runtime issues, see the [Ascend NPU FAQ](/docs/hardware-platforms/ascend-npus/faq).
