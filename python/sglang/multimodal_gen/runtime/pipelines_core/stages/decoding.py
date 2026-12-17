@@ -273,6 +273,7 @@ class DecodingStage(PipelineStage):
         )
         # Safe in place: image is decode_raw's fresh output, with no other
         # live reference to its pre-normalization values.
+        image = server_args.pipeline_config.prepare_decoded_frames(image)
         image = _to_unit_range(image, in_place=True)
         if (
             on_frames is not None
