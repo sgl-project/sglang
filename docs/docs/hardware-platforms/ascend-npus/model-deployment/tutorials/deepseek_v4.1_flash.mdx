@@ -1065,8 +1065,9 @@ CP or DCP. On a worker using CP or DCP, set `--cuda-graph-backend-prefill disabl
 if the breakable prefill graph is enabled. Decode graphs can remain enabled.
 
 For Mooncake PD disaggregation, enable CP only on the **Prefill** worker. In the
-A5 PD script above, change the Prefill command from `--attn-dp-size 8` to
-`--attn-dp-size 4` and add the following options to that command. Replace
+A5 PD script above, set `P_DP_SIZE=4` and keep `D_DP_SIZE=8`. In the Prefill
+command, replace `--attn-dp-size 8` with `--attn-dp-size "$P_DP_SIZE"` and add
+the following options. Replace
 `--disable-prefill-cuda-graph` if it is already present.
 
 ```bash
@@ -1075,7 +1076,8 @@ A5 PD script above, change the Prefill command from `--attn-dp-size 8` to
 --cuda-graph-backend-prefill disabled
 ```
 
-Keep `--tp-size 8 --attn-dp-size 8` on Decode (CP=1). When using DSpark with PD,
+Keep `--tp-size 8 --attn-dp-size 8` on Decode (CP=1), or use
+`--attn-dp-size "$D_DP_SIZE"` to read the same value from the variable. When using DSpark with PD,
 set `SGLANG_RAGGED_VERIFY_MODE=static` and keep `--dcp-size 1` on both workers.
 
 ## Functional verification
