@@ -167,6 +167,7 @@ _is_xpu = is_xpu()
 
 
 logger = logging.getLogger(__name__)
+_G3_LOGGED: set = set()
 _Q38C_LOOP_GLUE = os.environ.get("SGLANG_Q38C_LOOP_GLUE", "0") == "1"
 _Q38C_DRAFT_BF16_TOP1 = os.environ.get("SGLANG_Q38C_DRAFT_BF16_TOP1", "0") == "1"
 # SGLANG_Q38_DRAFT_GLUE: the eager post-verify mamba commit runs on a side stream and
@@ -1066,6 +1067,9 @@ class EagleDraftWorker(EagleDraftWorkerBase):
                         if g3_restore and i == self.speculative_num_steps - 2:
                             pos_delta = 2 - self.speculative_num_steps
                             forward_batch._g3_pos_restored = True
+                        if (i, mrope is not None, g3_restore) not in _G3_LOGGED:
+                            _G3_LOGGED.add((i, mrope is not None, g3_restore))
+                            logger.info("GLUE3_FIN_FOLD engaged pass=%d mrope=%s restore=%s", i, mrope is not None, g3_restore)
                     topk_p, topk_index = draft_topk1_from_ids(
                         logits_output.next_token_logits,
                         logits_output.next_token_topk_ids,

@@ -678,6 +678,7 @@ def _g3_key_ll(
     buf, hdl, epoch = _ll_state
     rows = logits.shape[0]
     splits3 = key_splits(logits.shape[-1])
+    print_info_once(f"GLUE3_LLFUSE engaged mode={mode} rows={rows} parts={splits3}")
     if mode == 3 and rows <= 2 and rows * splits3 <= _LL_MAX_ROWS:
         tokens = torch.empty(rows, dtype=torch.int64, device=logits.device)
         _g3_key_ll3_kernel[(rows, splits3)](

@@ -410,6 +410,9 @@ class LogitsProcessorOutput:
 
 
 
+_G3_SEL_LOGGED: set = set()
+
+
 def g3_select_rows(x: torch.Tensor, index: torch.Tensor) -> torch.Tensor:
     """x[index] for a 1-D integer index; SGLANG_Q38_G3_SEL=1 (read per call) uses index_select, one
     small-index copy kernel instead of the generic advanced-index gather. Same rows, bitwise."""
@@ -419,8 +422,12 @@ def g3_select_rows(x: torch.Tensor, index: torch.Tensor) -> torch.Tensor:
         and index.dtype in (torch.int32, torch.int64)
         and index.device == x.device
     ):
+        if x.shape[-1] not in _G3_SEL_LOGGED:
+            _G3_SEL_LOGGED.add(x.shape[-1])
+            logger.info("GLUE3_SEL engaged rows=%d->%d width=%d", x.shape[0], index.numel(), x.shape[-1])
         return x.index_select(0, index)
     return x[index]
+
 
 @dataclasses.dataclass
 class LogitsMetadata:
