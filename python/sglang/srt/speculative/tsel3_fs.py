@@ -245,17 +245,42 @@ def _fs_launch(x: Int64, ld: Int32, S: Int32, start: Int32, bk: Int64, nbr: Int3
         grid=(rows, 1, 1), block=(32, 1, 1), stream=stream)
 
 
+@cute.kernel
+def _fsp_kernel(x: Int64, ld: Int32, S: Int32, start: Int32, bk: Int64, nbr: Int32, out: Int64, state: Int64,
+                p0: Int64, p1: Int64, p2: Int64, p3: Int64, push: Int32, rev: Int32, rank: Int32, nr: Int32,
+                words: Int32):
+    # TSEL5 PDL (SGLANG_TSEL5_PDL): _fs_kernel launched programmatic after the bucket. The epoch (written by the
+    # previous step's K1) loads before the wait; the early-launched K1 bumps it only after this grid's push.
+    lane, _, _ = cute.arch.thread_idx()
+    row, _, _ = cute.arch.block_idx()
+    cute.arch.griddepcontrol_launch_dependents()
+    sm = cute.arch.alloc_smem(Int64, _END // 8, alignment=16).toint()
+    epoch = _ld_epoch(state, push)
+    cute.arch.griddepcontrol_wait()
+    _bucket_phase(bk + Int64(row) * Int64(NBP * 8), nbr, sm, lane)
+    _column_phase(x + Int64(row) * Int64(ld) * Int64(2), S, start, sm, lane)
+    _emit(sm, lane, row, out, epoch, push, rev, rank, nr, words, p0, p1, p2, p3)
+
+
+@cute.jit
+def _fsp_launch(x: Int64, ld: Int32, S: Int32, start: Int32, bk: Int64, nbr: Int32, out: Int64, state: Int64,
+                p0: Int64, p1: Int64, p2: Int64, p3: Int64, push: Int32, rev: Int32, rank: Int32, nr: Int32,
+                words: Int32, rows: Int32, stream: cuda.CUstream):
+    _fsp_kernel(x, ld, S, start, bk, nbr, out, state, p0, p1, p2, p3, push, rev, rank, nr, words).launch(
+        grid=(rows, 1, 1), block=(32, 1, 1), stream=stream, use_pdl=True)
+
+
 _FN = {}
 
 
-def compile_fs():
-    """the compiled launcher (one per process; every shape / push parameter is a runtime argument). The stream is an
-    explicit argument (no TVM-FFI env stream: the call carries no tensor to take the caller's stream from)."""
-    fn = _FN.get(0)
+def compile_fs(pdl=False):
+    """the compiled launcher (one per process and form; every shape / push parameter is a runtime argument). The stream
+    is an explicit argument (no TVM-FFI env stream: the call carries no tensor to take the caller's stream from)."""
+    fn = _FN.get(bool(pdl))
     if fn is None:
         z, zi = Int64(0), Int32(0)
-        fn = _FN[0] = cute.compile(_fs_launch, z, zi, zi, zi, z, zi, z, z, z, z, z, z, zi, zi, zi, zi, zi, zi,
-                                   make_fake_stream())
+        fn = _FN[bool(pdl)] = cute.compile(_fsp_launch if pdl else _fs_launch, z, zi, zi, zi, z, zi, z, z, z, z, z, z,
+                                           zi, zi, zi, zi, zi, zi, make_fake_stream())
     return fn
 
 
@@ -268,13 +293,13 @@ def takes(x, nranks=1):
             and S % 8 == 0 and 0 < rows and nranks <= 4)
 
 
-def launch(x, start, bk, nbr, out, push=None, peers=None):
+def launch(x, start, bk, nbr, out, push=None, peers=None, pdl=False):
     """FS for x [rows, S] (takes(x)) with bucket keys bk ([rows, NBP] int64, _t1_bucket_kernel's) into out
     [rows, KP] int64, or (push = KeyGather) into every rank's exchange slot; peers = push's buffer base addresses"""
     import torch
 
     rows, S = x.shape
-    fn = compile_fs()
+    fn = compile_fs(pdl)
     if push is None:
         pa, state, flags = (0, 0, 0, 0), 0, (0, 0, 0, 1, 0)
     else:

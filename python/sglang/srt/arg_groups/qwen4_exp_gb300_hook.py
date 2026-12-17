@@ -444,6 +444,8 @@ _RUBIN_TP_DEFAULTS = {
     "SGLANG_TRTLLM_MOE_SM107_PDL_EP": "1",
     # Fused verify sampling K1 on a 4-row tile with the gathered keys kept in registers (same bits as the served K1).
     "SGLANG_TSEL4_K1SLIM": "NGLA",
+    # FS and K1 slim launched programmatic (PDL) behind the bucket pass; same bits.
+    "SGLANG_TSEL5_PDL": "1",
     # Stock's padded PLE extend conv OOMs TEP4 B128 prefill (17 seqs to a 14656-token longest: 4.75 GiB x3);
     # the fused conv is stock's bytes and needs only the [T, C] rows.
     "SGLANG_PLE_FUSED_EXTEND_CONV": "1",

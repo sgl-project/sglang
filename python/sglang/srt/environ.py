@@ -2020,6 +2020,7 @@ class Envs:
     # fused-MoE module built with its DA-body finalize guards removed. Off until its accuracy check passes.
     SGLANG_MTP_DRAFT_MOE_FRONT = EnvBool(False)
     SGLANG_TSEL4_K1SLIM = EnvStr("")
+    SGLANG_TSEL5_PDL = EnvBool(False)
     # The largest batch size the post-verify graph stages the draft extend inputs for (0: every size the draft extend graph
     # replays unpadded). Above it the extend starts no earlier than today: at B8 an earlier start
     # only overlaps more of the side-stream mamba commit.
