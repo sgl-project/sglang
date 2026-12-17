@@ -17,6 +17,8 @@ torch.cuda.CUDAGraph per shape.
 
 from __future__ import annotations
 
+import os
+import re
 from contextlib import AbstractContextManager, contextmanager
 from functools import partial
 from typing import TYPE_CHECKING, Any, Callable, Dict, Optional
@@ -206,6 +208,10 @@ class FullCudaGraphBackend(BaseCudaGraphBackend):
         del warmup_output
 
         graph = torch.cuda.CUDAGraph(keep_graph=True) if lowm else torch.cuda.CUDAGraph()
+        # GLUE3 probe SGLANG_Q38_G3_GDUMP=<dir>: TP0 writes each captured graph as a verbose DOT file
+        gdump = os.environ.get("SGLANG_Q38_G3_GDUMP", "") if get_parallel().tp_rank == 0 else ""
+        if gdump:
+            graph.enable_debug_mode()
 
         graph_ctx: Callable[..., AbstractContextManager]
         if (
@@ -235,6 +241,10 @@ class FullCudaGraphBackend(BaseCudaGraphBackend):
                 if shared_output is not None:
                     out = shared_output
 
+        if gdump:
+            os.makedirs(gdump, exist_ok=True)
+            tag = re.sub(r"[^A-Za-z0-9_.=-]+", "_", f"{type(runner).__name__}-{shape_key}")
+            graph.debug_dump(os.path.join(gdump, tag + ".dot"))
         if lowm:
             _l44_fi().lowm_fc2_end(graph, shape_key)
         if profiler is not None:
