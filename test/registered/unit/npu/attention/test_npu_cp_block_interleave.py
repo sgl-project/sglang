@@ -40,6 +40,7 @@ from sglang.srt.hardware_backend.npu.attention.ascend_dsa_backend import (  # no
 from sglang.srt.layers.cp import base as cp_base  # noqa: E402
 from sglang.srt.layers.cp.interleave import (  # noqa: E402
     InterleaveCPStrategy,
+    _AsyncH2DRingBuffer,
     cp_interleave_to_sequence_order,
     cp_interleave_to_sequence_order_and_split,
     cp_sequence_to_interleave_order,
@@ -1147,6 +1148,134 @@ class TestDirection1Optimizations(CustomTestCase):
                         backend.forward_metadata.cp_read_metadata.pool_page_table,
                         pool_table.index_select(0, expected_batch_ids),
                     )
+
+    def test_async_h2d_ring_buffer_rotates_slots_and_grows(self):
+        buf = _AsyncH2DRingBuffer(num_slots=4, min_capacity=4)
+        to_calls = []
+        created_caps = []
+
+        class _MockHostTensor(torch.Tensor):
+            @staticmethod
+            def __new__(cls, data):
+                return torch.Tensor._make_subclass(cls, data, require_grad=False)
+
+            def to(self, *args, **kwargs):
+                device = kwargs.get("device", args[0] if args else None)
+                non_blocking = kwargs.get("non_blocking", False)
+                to_calls.append(
+                    (self.data_ptr(), str(device), non_blocking, self.clone())
+                )
+                return torch.tensor(self.tolist(), dtype=self.dtype)
+
+        orig_empty = torch.empty
+
+        def _fake_empty(size, *args, **kwargs):
+            created_caps.append((size, kwargs.get("pin_memory", False)))
+            return _MockHostTensor(orig_empty(size, dtype=kwargs.get("dtype")))
+
+        fake_npu_dev = SimpleNamespace(type="npu", __str__=lambda s: "npu:0")
+
+        with patch("torch.empty", side_effect=_fake_empty):
+            r0 = buf.copy_to([1, 2, 3], fake_npu_dev, torch.int64)
+            r1 = buf.copy_to([4, 5], fake_npu_dev, torch.int64)
+            r2 = buf.copy_to([6, 7, 8, 9], fake_npu_dev, torch.int64)
+            r3 = buf.copy_to([10], fake_npu_dev, torch.int64)
+            # 5th call wraps to slot 0 and grows capacity cleanly when size > 4.
+            r4 = buf.copy_to([11, 12, 13, 14, 15, 16], fake_npu_dev, torch.int64)
+            # 6th call wraps to slot 1 and reuses slot 1 without reallocating.
+            r5 = buf.copy_to([17, 18], fake_npu_dev, torch.int64)
+
+        self.assertEqual(len({c[0] for c in to_calls[:4]}), 4)
+        self.assertNotIn(to_calls[4][0], {c[0] for c in to_calls[:4]})
+        self.assertEqual(to_calls[5][0], to_calls[1][0])
+        self.assertTrue(all(nb for _, _, nb, _ in to_calls))
+        self.assertEqual(created_caps[0], (4, True))
+        self.assertEqual(created_caps[-1], (6, True))
+        self.assertEqual(len(created_caps), 5)
+        self.assertEqual(r0.tolist(), [1, 2, 3])
+        self.assertEqual(r1.tolist(), [4, 5])
+        self.assertEqual(r2.tolist(), [6, 7, 8, 9])
+        self.assertEqual(r3.tolist(), [10])
+        self.assertEqual(r4.tolist(), [11, 12, 13, 14, 15, 16])
+        self.assertEqual(r5.tolist(), [17, 18])
+
+    def test_moe_num_token_non_padded_caches_device_scalar(self):
+        strategy = InterleaveCPStrategy(cp_size=8, block_size=64)
+        with get_parallel().override(attn_cp_size=8, attn_cp_rank=3):
+            cp_meta = SimpleNamespace(
+                per_rank_logical_token=[2048] * 8,
+                per_rank_actual_token=[2048] * 8,
+                moe_local_token_count=None,
+            )
+            batch1 = SimpleNamespace(
+                attn_cp_metadata=cp_meta,
+                input_ids=torch.zeros(4, dtype=torch.int64),
+            )
+            cp_meta2 = SimpleNamespace(
+                per_rank_logical_token=[2048] * 8,
+                per_rank_actual_token=[2048] * 8,
+                moe_local_token_count=None,
+            )
+            batch2 = SimpleNamespace(
+                attn_cp_metadata=cp_meta2,
+                input_ids=torch.zeros(4, dtype=torch.int64),
+            )
+            with patch(
+                "torch.tensor", side_effect=AssertionError("sync H2D forbidden")
+            ):
+                out1 = strategy.moe_num_token_non_padded(batch1)
+                out2 = strategy.moe_num_token_non_padded(batch2)
+            self.assertIs(out1, out2)
+            self.assertEqual(int(out1.item()), 2048)
+            self.assertEqual(out1.dtype, torch.int32)
+
+    def test_prepare_dsa_cp_metadata_packs_nonblocking_h2d(self):
+        extend_lens = [13312, 3072]
+        prefix_lens = [117760, 117760]
+        cp_size, cp_rank = 8, 0
+        strategy = InterleaveCPStrategy(cp_size=cp_size, block_size=64)
+        with (
+            get_parallel().override(attn_cp_size=cp_size, attn_cp_rank=cp_rank),
+            patch.object(cp_base, "_STRATEGY", strategy),
+        ):
+            cp_meta = strategy.build_metadata(sum(extend_lens), None, extend_lens)
+            pad_logical_token_to_physical(cp_meta)
+            batch = _make_batch(extend_lens, prefix_lens, cp_meta)
+            pool_table = torch.arange(2 * 8, dtype=torch.int32).view(2, 8)
+            kv_table = pool_table + 100
+            backend = _make_dsa_backend(
+                dsa_index_kpool=4,
+                forward_metadata=AscendDSAForwardMetadata(
+                    pool_page_table=pool_table,
+                    block_tables=kv_table,
+                ),
+            )
+
+            def _forbid_cumsum(*args, **kwargs):
+                raise AssertionError("run_lens.cumsum on device must be avoided")
+
+            with patch.object(torch.Tensor, "cumsum", _forbid_cumsum):
+                backend.prepare_dsa_cp_metadata(batch)
+
+            runs = interleave_contiguous_runs(
+                extend_lens, cp_rank, cp_size, block_size=64
+            )
+            expected_q_ends = []
+            acc = 0
+            for _, ln in runs:
+                acc += ln
+                expected_q_ends.append(acc)
+            expected_req_ids = torch.tensor(
+                [req_idx for req_idx, _ in runs], dtype=torch.long
+            )
+            self.assertEqual(
+                backend.forward_metadata.cp_read_metadata.pool_query_ends.tolist(),
+                expected_q_ends,
+            )
+            torch.testing.assert_close(
+                backend.forward_metadata.cp_read_metadata.pool_page_table,
+                pool_table.index_select(0, expected_req_ids),
+            )
 
 
 if __name__ == "__main__":

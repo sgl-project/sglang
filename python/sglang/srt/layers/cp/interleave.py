@@ -315,6 +315,46 @@ def cp_sequence_to_interleave_order(hidden_states, forward_batch, gathered_rows)
     return torch.where(valid.view(mask_shape), out, out.new_zeros(())).contiguous()
 
 
+class _AsyncH2DRingBuffer:
+    """Reusable ring of pinned host buffers for non-blocking small H2D copies."""
+
+    def __init__(self, num_slots: int = 8, min_capacity: int = 256):
+        self.num_slots = num_slots
+        self.min_capacity = min_capacity
+        self._slots: dict[torch.dtype, list[Optional[torch.Tensor]]] = {}
+        self._cursor: dict[torch.dtype, int] = {}
+
+    def copy_to(
+        self,
+        values: Sequence[int],
+        device: Any,
+        dtype: torch.dtype,
+    ) -> torch.Tensor:
+        device_type = (
+            device.type if hasattr(device, "type") else torch.device(device).type
+        )
+        n = len(values)
+        if device_type == "cpu" or n == 0:
+            return torch.tensor(values, dtype=dtype, device=device)
+
+        slots = self._slots.setdefault(dtype, [None] * self.num_slots)
+        idx = self._cursor.get(dtype, 0)
+        self._cursor[dtype] = (idx + 1) % self.num_slots
+        buf = slots[idx]
+        if buf is None or buf.numel() < n:
+            cap = max(self.min_capacity, n)
+            try:
+                buf = torch.empty(cap, dtype=dtype, pin_memory=True)
+            except RuntimeError:
+                # Fall back cleanly in CPU-only environments without a device runtime.
+                buf = torch.empty(cap, dtype=dtype)
+            slots[idx] = buf
+
+        host_view = buf[:n]
+        host_view.copy_(torch.tensor(values, dtype=dtype))
+        return host_view.to(device=device, non_blocking=True)
+
+
 class InterleaveCPStrategy(ContextParallelStrategy):
     name = "interleave"
     kind = ContextParallelStrategyKind.INTERLEAVE
@@ -325,6 +365,15 @@ class InterleaveCPStrategy(ContextParallelStrategy):
             1,
             get_cp_interleave_block_size() if block_size is None else int(block_size),
         )
+        self._ensure_h2d_helpers()
+
+    def _ensure_h2d_helpers(self) -> None:
+        if not hasattr(self, "_moe_local_token_count_cache"):
+            self._moe_local_token_count_cache: dict[tuple[Any, int], torch.Tensor] = {}
+        if not hasattr(self, "_q_lens_h2d_buf"):
+            self._q_lens_h2d_buf = _AsyncH2DRingBuffer()
+        if not hasattr(self, "_bs_idx_h2d_buf"):
+            self._bs_idx_h2d_buf = _AsyncH2DRingBuffer()
 
     def _effective_block_size(self, forward_batch=None) -> int:
         metadata = getattr(forward_batch, "attn_cp_metadata", None)
@@ -338,14 +387,19 @@ class InterleaveCPStrategy(ContextParallelStrategy):
         Attention-TP localization does not split the count over CP ranks.
         Interleave's valid rows form a prefix of each padded local shard.
         """
+        self._ensure_h2d_helpers()
         metadata = forward_batch.attn_cp_metadata
         if metadata.moe_local_token_count is None:
             lengths = metadata.per_rank_logical_token or metadata.per_rank_actual_token
-            metadata.moe_local_token_count = torch.tensor(
-                lengths[self.cp_rank],
-                dtype=torch.int32,
-                device=forward_batch.input_ids.device,
-            )
+            count = int(lengths[self.cp_rank])
+            device = forward_batch.input_ids.device
+            key = (device, count)
+            cached = self._moe_local_token_count_cache.get(key)
+            if cached is None:
+                cached = torch.full((), count, dtype=torch.int32, device=device)
+                if len(self._moe_local_token_count_cache) < 256:
+                    self._moe_local_token_count_cache[key] = cached
+            metadata.moe_local_token_count = cached
         return metadata.moe_local_token_count
 
     def can_apply(self, num_tokens: int, forward_batch) -> bool:
@@ -496,11 +550,12 @@ class InterleaveCPStrategy(ContextParallelStrategy):
             )
             bs_idx_cpu = [i for i, q_len in enumerate(counts) if q_len > 0]
             q_lens_cpu = [q_len for q_len in counts if q_len > 0]
-            q_lens = torch.tensor(
-                q_lens_cpu, dtype=extend_seqs.dtype, device=extend_seqs.device
+            self._ensure_h2d_helpers()
+            q_lens = self._q_lens_h2d_buf.copy_to(
+                q_lens_cpu, device=extend_seqs.device, dtype=extend_seqs.dtype
             )
-            bs_idx = torch.tensor(
-                bs_idx_cpu, dtype=torch.int32, device=extend_seqs.device
+            bs_idx = self._bs_idx_h2d_buf.copy_to(
+                bs_idx_cpu, device=extend_seqs.device, dtype=torch.int32
             )
             return q_lens_cpu, q_lens, bs_idx_cpu, bs_idx
 
