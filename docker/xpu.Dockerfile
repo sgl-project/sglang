@@ -1,7 +1,7 @@
 # docker build -t sglang:xpu -f xpu.Dockerfile --build-arg http_proxy=${http_proxy} --build-arg https_proxy=${https_proxy} --build-arg no_proxy=${no_proxy} --no-cache .
 
 # Use Intel deep learning essentials base image with Ubuntu 24.04
-FROM intel/deep-learning-essentials:2026.1.3-devel-ubuntu24.04
+FROM intel/deep-learning-essentials:2026.2.0-devel-ubuntu24.04
 
 # Avoid interactive prompts during package install
 ENV DEBIAN_FRONTEND=noninteractive
@@ -21,8 +21,8 @@ ARG SG_LANG_KERNEL_SOURCE=wheel
 USER root
 
 # Versioned Intel GPU stack instead of the base image's rolling PPA (see sgl-kernel-xpu#296).
-# OMIX 0.4.1 matches DLE 2026.1.3 and torch 2.15 (oneCCL 2022.1.2); 0.5.0 moves to oneAPI 2026.2.
-ARG INTEL_OMIX_VERSION=0.4.1
+# OMIX 0.5.0 matches DLE 2026.2.0 and torch 2.16 (oneAPI 2026.2); its IGC comes with intel-gpu-compute.
+ARG INTEL_OMIX_VERSION=0.5.0
 
 RUN rm -f /etc/apt/sources.list.d/kobuk-team-ubuntu-intel-graphics-*.sources && \
     apt-get update && apt-get install -y curl gpg && \
@@ -57,7 +57,7 @@ ENV PATH="$VIRTUAL_ENV/bin:$PATH"
 
 WORKDIR /sgl-workspace
 
-RUN uv pip install --no-cache torch==2.15.0+xpu torchvision==0.29.1+xpu torchaudio==2.11.0+xpu --index-url https://download.pytorch.org/whl/xpu && \
+RUN uv pip install --no-cache torch==2.16.0+xpu torchvision==0.29.2+xpu torchaudio==2.11.1+xpu --index-url https://download.pytorch.org/whl/xpu && \
     uv pip install --no-cache msgspec blake3 py-cpuinfo compressed_tensors gguf partial_json_parser einops tabulate
 
 # SG_LANG_KERNEL_SOURCE=source points the sglang-kernel-xpu dependency at the kernel repo.
