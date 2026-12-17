@@ -4,7 +4,10 @@ description: Serve Robbyant's LingBot-VLA-2.0 Base and RoboTwin action policies 
 tag: dVLA
 modalities: [action]
 use_cases: [robotics]
+capabilities: [moe]
 ---
+
+<div className="not-prose sgc-recipe-tags"><a href="/cookbook/browse/by-modality#action">Action</a><a href="/cookbook/browse/by-modality?tag=moe">MoE</a><a href="/cookbook/browse/by-modality?tag=vla">VLA</a></div>
 
 ## 1. Model Introduction
 
@@ -46,6 +49,15 @@ For Base, pass `robbyant/lingbot-vla-v2-6b` to the same command. Base was not bi
 
 Both policies load all weights from the LingBot checkpoint. Transformers fetches only the config and preprocessing files from a [pinned Qwen revision](https://huggingface.co/Qwen/Qwen3-VL-4B-Instruct/tree/ebb281ec70b05090aa6165b016eac8ec08e71b17) and caches them. Use the same revision when recording reference actions.
 
+Set `parameters.quality` in an HTTP request or `quality` in an OpenPI observation. Both checkpoints accept the same [quality levels](/docs/sglang-diffusion/fused_kernels). The setting leaves `--dit-precision` unchanged.
+
+| Request quality | Base on NVIDIA Ampere or newer | RoboTwin on NVIDIA Ampere or newer |
+| --- | --- | --- |
+| `exact` or `lossless` (default) | Grouped GEMM for selected experts | Batched GEMM for all experts |
+| `high` | Grouped GEMM for selected experts | Grouped GEMM for selected experts |
+
+Use `exact` or `lossless` to reproduce the existing SGLang RoboTwin evaluation path. With `high`, RoboTwin can return different actions in both BF16 and FP32. The grouped kernel can use TF32 for FP32 projections. If the kernel is unavailable, each checkpoint keeps its existing implementation.
+
 ### CUDA graphs
 
 | Graph | What it captures | Eligible requests | Pipeline config | Default capacity |
@@ -55,7 +67,9 @@ Both policies load all weights from the LingBot checkpoint. Transformers fetches
 
 Both checkpoints support the context graph. Camera and text masks are refreshed on each replay. RoboTwin supports the action graph directly. Base uses it on NVIDIA Ampere and newer GPUs with grouped expert projections. Each stage runs eagerly for requests outside its supported range.
 
-Each worker captures eligible input shapes on demand and evicts the least recently used graph when that stage's cache is full. Set either capacity to `0` to disable that stage's graphs. To disable both, pass `--pipeline-config-path eager.json` with the following file.
+Each worker captures graphs on demand. The context cache uses input shapes and dtypes. The action cache also distinguishes quality levels, even when they use the same expert implementation. Each cache evicts its least recently used graph when full.
+
+Set either capacity to `0` to disable that stage's graphs. To disable both, pass `--pipeline-config-path eager.json` with the following file.
 
 ```json
 {"enable_action_cuda_graph": false}
