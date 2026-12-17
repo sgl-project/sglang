@@ -7,6 +7,7 @@ covered by the operator-library tests.
 
 from __future__ import annotations
 
+import sys
 import unittest
 from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
@@ -32,9 +33,11 @@ _device_utils.is_npu = lambda: False
 _utils.is_npu = _device_utils.is_npu
 try:
     from sglang.srt import runtime_context as rc
+    from sglang.srt.hardware_backend.npu.attention import dcp as npu_dcp
     from sglang.srt.hardware_backend.npu.attention import dsa_dcp as _dsa_dcp
     from sglang.srt.hardware_backend.npu.attention.dsa_dcp import (
         forward_dcp_sparse_attention,
+        pinned_dcp_verify_lens,
     )
     from sglang.srt.hardware_backend.npu.memory_pool_npu import NPUMLATokenToKVPool
     from sglang.srt.hardware_backend.npu.modules import (
@@ -218,6 +221,25 @@ class TestNpuDcpLengths(CustomTestCase):
 class TestNpuDcpSparseIndexRemap(CustomTestCase):
     PAGE_SIZE = 4
 
+    def test_npu_remap_uses_token_ownership_across_page_boundaries(self):
+        topk = torch.tensor([[513, 128, 1, -1, 129, 513, 511]], dtype=torch.int32)
+        got = npu_dcp.remap_dcp_sparse_indices_npu(topk, 4, 1, fused=True)
+        self.assertEqual(got.tolist(), [[128, 0, 32, 128, -1, -1, -1]])
+
+        # The fused path must use the same ownership as the fallback.
+        indices = MagicMock(dtype=torch.int32, ndim=2, shape=(4, 2048))
+        indices.device.type = "npu"
+        indices.is_contiguous.return_value = True
+        with patch.object(
+            torch.ops.npu, "sgl_dcp_sparse_index_remap", create=True
+        ) as op:
+            for peers in (3, 4, 8, 16):
+                op.reset_mock()
+                npu_dcp.remap_dcp_sparse_indices_npu(
+                    indices, peers, peers - 1, fused=True
+                )
+                op.assert_called_once_with(indices, peers, peers - 1, 1)
+
     def test_rank_zero_compacts_valid_entries_stably(self):
         topk = torch.tensor([[7, 4, 2, -1, 8, 0], [3, 1, -1, 6, 5, -1]])
         got = remap_dcp_sparse_indices(
@@ -298,6 +320,23 @@ class TestNpuDcpSparseAttentionContract(CustomTestCase):
 
         self.fake_op = fake_sparse_attention
 
+    def test_pinned_verify_lengths_match_reference(self):
+        lengths = torch.tensor([0, 2, 4, 128, 129, 510, 514, 131075], dtype=torch.int32)
+        make_tensor = torch.tensor
+
+        def unpinned_tensor(*args, pin_memory=False, **kwargs):
+            self.assertTrue(pin_memory)
+            return make_tensor(*args, **kwargs)
+
+        for dcp_size in (2, 4):
+            for rank in range(dcp_size):
+                expected = get_dcp_chain_spec_lens(
+                    lengths, 4, dcp_size, rank, interleave_size=1
+                )
+                with patch.object(torch, "tensor", side_effect=unpinned_tensor):
+                    actual = pinned_dcp_verify_lens(lengths, 4, dcp_size, rank)
+                torch.testing.assert_close(actual, expected)
+
     def _metadata(self, rows=2):
         return SimpleNamespace(
             dcp_block_tables=torch.tensor([[10, 11]] * rows, dtype=torch.int32),
@@ -319,7 +358,7 @@ class TestNpuDcpSparseAttentionContract(CustomTestCase):
         batch = SimpleNamespace(forward_mode=_Mode(False))
         metadata = self._metadata()
         with patch.object(_dsa_dcp, "sparse_flash_attention", self.fake_op):
-            out, lse = forward_dcp_sparse_attention(
+            out, (softmax_max, softmax_sum) = forward_dcp_sparse_attention(
                 q_nope=q,
                 q_rope=rope,
                 k_nope=k_nope,
@@ -339,9 +378,8 @@ class TestNpuDcpSparseAttentionContract(CustomTestCase):
         self.assertEqual(call["attention_mode"], 2)
         self.assertEqual(call["layout_kv"], "PA_BSND")
         self.assertEqual(out.shape, q.shape)
-        self.assertEqual(lse.shape, (2, 2))
-        expected_lse = torch.full((2, 2), torch.log(torch.tensor(2.0)))
-        self.assertTrue(torch.allclose(lse, expected_lse))
+        torch.testing.assert_close(softmax_max, torch.zeros(2, 2, 1))
+        torch.testing.assert_close(softmax_sum, torch.full((2, 2, 1), 2.0))
 
     def test_verify_replaces_query_lengths_and_uses_spec_metadata(self):
         rows = 4
@@ -421,7 +459,7 @@ class TestNpuDcpSparseAttentionContract(CustomTestCase):
                     # Two query rows, one request, and one real KV length.
                     metadata.dcp_block_tables = metadata.dcp_block_tables[:1]
                     metadata.dcp_seq_lens = torch.tensor([128], dtype=torch.int32)
-                out, lse = forward_dcp_sparse_attention(
+                out, stats = forward_dcp_sparse_attention(
                     q_nope=q,
                     q_rope=rope,
                     k_nope=packed,
@@ -458,6 +496,7 @@ class TestNpuDcpSparseAttentionContract(CustomTestCase):
                 )
                 self.assertTrue(torch.equal(out[0], q[0]))
                 self.assertTrue(torch.equal(out[1], torch.zeros_like(q[1])))
+                lse = npu_dcp._dcp_stats_to_lse(*stats)
                 self.assertTrue(
                     torch.allclose(lse[0], 1 + torch.log(torch.full((2,), 2.0)))
                 )
@@ -569,6 +608,194 @@ class TestNpuDcpBufferAndLseHelpers(CustomTestCase):
         self.assertEqual(group.calls[0][0], group.calls[0][1])
         self.assertEqual(got.shape, (2, 2, 3))
         self.assertEqual(got.dtype, out.dtype)
+
+
+class TestNpuDcpHcclOptions(unittest.TestCase):
+    def test_dcp_hccl_options_write_back_the_complete_config(self):
+        from sglang.srt.distributed import parallel_state
+
+        class CopyingOptions:
+            def __init__(self):
+                self._config = {}
+
+            @property
+            def hccl_config(self):
+                return dict(self._config)
+
+            @hccl_config.setter
+            def hccl_config(self, value):
+                self._config = dict(value)
+
+        fake_npu = MagicMock()
+        fake_npu._C._distributed_c10d.ProcessGroupHCCL.Options.side_effect = (
+            CopyingOptions
+        )
+        with (
+            patch.dict(sys.modules, {"torch_npu": fake_npu}),
+            patch.object(parallel_state, "_is_npu", True),
+            parallel_state.envs.SGLANG_NPU_DSA_DCP_HCCL_AIV.override(True),
+            patch.dict("os.environ", {"DEEPEP_HCCL_BUFFSIZE": "720"}),
+        ):
+            options = parallel_state.get_torch_distributed_pg_options("dcp")
+            self.assertEqual(
+                options.hccl_config,
+                {"hccl_buffer_size": 720, "hccl_op_expansion_mode": 3},
+            )
+            self.assertIsNone(parallel_state.get_torch_distributed_pg_options("tp"))
+            self.assertEqual(
+                parallel_state.get_torch_distributed_pg_options("moe").hccl_config,
+                {"hccl_buffer_size": 720},
+            )
+
+
+class TestNpuDcpAivRouting(unittest.TestCase):
+    SHARDS = ((2, 16), (3, 5), (4, 16), (8, 8), (16, 4))
+
+    def setUp(self):
+        self.ops = MagicMock()
+        self.enterContext(
+            patch.dict(sys.modules, {"sgl_kernel_npu.operators.attention": self.ops})
+        )
+        parallel = self.enterContext(patch.object(npu_dcp, "get_parallel"))
+        self.group = parallel.return_value.dcp_group
+        self.init = self.enterContext(patch.object(npu_dcp, "initialize_dcp_aiv"))
+        self.gather = self.enterContext(
+            patch.object(npu_dcp, "all_gather_q_for_mla_decode")
+        )
+
+    def _check_q(self, peers, heads, rows, enabled, verify):
+        self.group.world_size = peers
+        q, rope = torch.zeros(rows, heads, 576, dtype=torch.bfloat16).split(
+            (512, 64), -1
+        )
+        native = self.ops.dcp_aiv_gather_q
+        for fn in (native, self.gather, self.init):
+            fn.reset_mock()
+        with npu_dcp.envs.SGLANG_NPU_DSA_DCP_AIV_Q.override(enabled):
+            use_aiv = npu_dcp.can_use_dcp_aiv_q(q, rope, is_target_verify=verify)
+            got = npu_dcp.gather_mla_dsa_q_npu(
+                q, rope, fuse_layout=True, use_aiv=use_aiv
+            )
+        self.assertEqual(self.init.call_count, int(enabled and verify))
+        if enabled and verify and self.init.return_value is not None:
+            self.init.assert_called_once_with(rows, heads)
+            native.assert_called_once_with(q, rope, self.init.return_value)
+            self.gather.assert_not_called()
+            self.assertIs(got, native.return_value)
+        else:
+            self.gather.assert_called_once_with(q, rope, fuse_layout=True)
+            native.assert_not_called()
+            self.assertIs(got, self.gather.return_value)
+
+    def test_q_dynamic_shapes_use_native_and_legacy_routes(self):
+        for peers, heads in self.SHARDS:
+            for rows in (0, 1, 3, 4, 16, 33, 129):
+                for enabled, verify in ((True, True), (True, False), (False, True)):
+                    with self.subTest(
+                        peers=peers, rows=rows, enabled=enabled, verify=verify
+                    ):
+                        self._check_q(peers, heads, rows, enabled, verify)
+
+    def test_q_without_local_windows_uses_collective(self):
+        self.init.return_value = None
+        self._check_q(8, 8, 4, enabled=True, verify=True)
+
+    def _check_output(
+        self, peers, local_heads, valid, padded, *, aiv=False, fused=False, verify=True
+    ):
+        heads = local_heads * peers
+        self.group.world_size = peers
+        self.init.reset_mock()
+        output = torch.ones(padded, heads, 512, dtype=torch.bfloat16)
+        # SFA returns [H,N,1] stats over query-major storage.
+        maxima = torch.zeros(valid, heads).t().unsqueeze(-1)
+        sums = torch.full_like(maxima, 2.0)
+        module = SimpleNamespace(
+            attn_mqa_for_dcp_decode=lambda *args, **kwargs: (output, (maxima, sums)),
+            num_local_heads=local_heads,
+            kv_lora_rank=512,
+        )
+        backend = SimpleNamespace(
+            uses_dcp_partial_attention=lambda _: True, use_dsa=True, dcp_size=peers
+        )
+        mode = SimpleNamespace(is_target_verify=lambda: verify, is_decode=lambda: False)
+        batch = SimpleNamespace(forward_mode=mode)
+
+        def shard(out, *args, **kwargs):
+            return out[:, :local_heads].contiguous()
+
+        native = self.ops.dcp_aiv_output_reduce
+        native.reset_mock()
+        native.side_effect = shard
+        with (
+            npu_dcp.envs.SGLANG_NPU_DSA_DCP_AIV_OUTPUT.override(aiv),
+            npu_dcp.envs.SGLANG_NPU_DSA_DCP_FUSED_A2A.override(fused),
+            patch.object(
+                npu_dcp, "cp_lse_ag_out_rs_mla_npu", side_effect=shard
+            ) as hccl,
+            patch.object(npu_dcp, "dcp_a2a_lse_reduce", side_effect=shard) as a2a,
+        ):
+            got = npu_dcp.forward_mla_attention_npu(
+                module, backend, batch, None, None, None, None
+            )
+        self.assertEqual(got.shape, (padded, local_heads, 512))
+        self.assertTrue(torch.all(got[:valid] == 1))
+        self.assertTrue(torch.all(got[valid:] == 0))
+
+        fast = verify and valid == padded and valid > 0
+        use_aiv = fast and aiv and self.init.return_value is not None
+        use_a2a = fast and (aiv or fused) and not use_aiv
+        self.assertEqual(self.init.call_count, int(fast and aiv))
+        self.assertEqual(native.call_count, int(use_aiv))
+        self.assertEqual(a2a.call_count, int(use_a2a))
+        self.assertEqual(hccl.call_count, int(valid > 0 and not (use_aiv or use_a2a)))
+        if use_aiv or use_a2a:
+            args, kwargs = (native if use_aiv else a2a).call_args
+            if use_aiv:
+                self.init.assert_called_once_with(valid, local_heads)
+                self.assertIs(args[3], self.init.return_value)
+            torch.testing.assert_close(args[1], torch.zeros(valid, heads))
+            torch.testing.assert_close(
+                args[2] if use_aiv else kwargs["softmax_sum"],
+                torch.full((valid, heads), 2.0),
+            )
+        elif valid:
+            self.assertEqual(hccl.call_args.args[0].shape[0], valid)
+            torch.testing.assert_close(
+                hccl.call_args.args[1], torch.full((valid, heads), 2.0).log()
+            )
+
+    def test_output_native_route_preserves_dp_padding_contract(self):
+        for peers, heads in self.SHARDS:
+            for valid, padded in ((1, 1), (4, 4), (33, 33), (3, 4), (0, 4)):
+                with self.subTest(peers=peers, valid=valid, padded=padded):
+                    self._check_output(peers, heads, valid, padded, aiv=True)
+
+    def test_output_without_local_windows_uses_fused_collective(self):
+        self.init.return_value = None
+        self._check_output(8, 8, 4, 4, aiv=True)
+
+    def test_prefill_merge_excludes_dp_padding_and_restores_rows(self):
+        for real_rows in (0, 157, 160):
+            with self.subTest(real_rows=real_rows):
+                self._check_output(4, 16, real_rows, 160, verify=False)
+
+    def test_hccl_output_routing_preserves_stats_and_dp_padding(self):
+        for peers in (2, 4):
+            for verify, fused, valid, padded in (
+                (True, True, 4, 4),
+                (True, False, 4, 4),
+                (False, True, 4, 4),
+                (True, True, 3, 4),
+                (True, True, 0, 0),
+                (True, True, 0, 4),
+            ):
+                with self.subTest(
+                    peers=peers, verify=verify, fused=fused, valid=valid, padded=padded
+                ):
+                    self._check_output(
+                        peers, 16, valid, padded, fused=fused, verify=verify
+                    )
 
 
 if __name__ == "__main__":

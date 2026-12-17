@@ -1,4 +1,5 @@
 from dataclasses import fields
+from functools import lru_cache
 from typing import TYPE_CHECKING, Optional, Tuple
 
 import torch
@@ -8,14 +9,16 @@ from sgl_kernel_npu.operators.norm import fused_split_qk_norm
 from sgl_kernel_npu.operators.rope import interleave_rope
 
 import sglang.srt.layers.dcp.comm as dcp_comm
-import sglang.srt.layers.dcp.layout as dcp_layout
 import sglang.srt.model_executor.forward_context as forward_context
 import sglang.srt.runtime_context as runtime_context
 from sglang.srt.configs.model_config import get_dsa_index_topk
 from sglang.srt.environ import envs
 from sglang.srt.hardware_backend.npu.attention.dcp import (
+    can_use_dcp_aiv_q,
     forward_mla_attention_npu,
+    gather_mla_dsa_q_npu,
     get_mla_dcp_backend,
+    remap_dcp_sparse_indices_npu,
 )
 from sglang.srt.hardware_backend.npu.attention.mla_preprocess import (
     NPUFusedMLAPreprocess,
@@ -410,6 +413,11 @@ def _apply_interleaved_rope_with_half_output(rotary_emb, positions, q_pe, k_pe):
     return q_pe, k_pe
 
 
+@lru_cache(maxsize=None)
+def _dsa_dcp_q_gather_stream(device: torch.device):
+    return torch.npu.Stream(device=device)
+
+
 def forward_dsa_prepare_npu(
     m: "DeepseekV2AttentionMLA",
     positions: torch.Tensor,
@@ -538,7 +546,44 @@ def forward_dsa_prepare_npu(
             )
 
     backend = get_mla_dcp_backend(forward_context.get_attn_backend())
-    if not m.skip_topk or (m.is_nextn and prev_topk_indices is None):
+    use_dcp = backend.uses_dcp_partial_attention(forward_batch)
+    run_indexer = not m.skip_topk or (m.is_nextn and prev_topk_indices is None)
+    save_kv_cache = not mla_preprocess_used
+    mode = forward_batch.forward_mode
+    verify = mode.is_target_verify()
+    dcp_decode_or_verify = use_dcp and (mode.is_decode() or verify)
+    fuse_q_layout = (
+        dcp_decode_or_verify and envs.SGLANG_NPU_DSA_DCP_FUSED_Q_LAYOUT.get()
+    )
+    use_aiv_q = use_dcp and can_use_dcp_aiv_q(q_nope_out, q_pe, is_target_verify=verify)
+    if run_indexer:
+        # A scattered indexer can issue its own attention-TP collectives.
+        overlap = not (_use_ag_after_qlora and input_on_attn_tp_slices) and (
+            use_aiv_q or envs.SGLANG_NPU_DSA_DCP_Q_GATHER_INDEXER_OVERLAP.get()
+        )
+    else:
+        overlap = save_kv_cache and (
+            use_aiv_q or envs.SGLANG_NPU_DSA_DCP_Q_GATHER_KV_OVERLAP.get()
+        )
+
+    gather_done = None
+    if dcp_decode_or_verify and overlap:
+        compute_stream = torch.npu.current_stream(q_pe.device)
+        gather_stream = _dsa_dcp_q_gather_stream(q_pe.device)
+        gather_stream.wait_event(compute_stream.record_event())
+        with torch.npu.stream(gather_stream):
+            q_nope_out.record_stream(gather_stream)
+            q_pe.record_stream(gather_stream)
+            q_nope_out, q_pe = gather_mla_dsa_q_npu(
+                q_nope_out,
+                q_pe,
+                fuse_layout=fuse_q_layout,
+                use_aiv=use_aiv_q,
+            )
+            # Wait for the collective and Q layout work on the auxiliary stream.
+            gather_done = gather_stream.record_event()
+
+    if run_indexer:
         topk_indices = m.indexer(
             hidden_states,
             q_lora,
@@ -551,18 +596,36 @@ def forward_dsa_prepare_npu(
         # DSA layers that skip the indexer reuse ``prev_topk_indices``. Remap
         # only when a fresh global top-k is produced so shared-index layers do
         # not repeat the same DCP partitioning work.
-        if backend.uses_dcp_partial_attention(forward_batch):
+        if use_dcp:
             parallel = runtime_context.get_parallel()
-            topk_indices = dcp_layout.remap_dcp_sparse_indices(
+            topk_indices = remap_dcp_sparse_indices_npu(
                 topk_indices,
                 parallel.attn_dcp_size,
                 parallel.attn_dcp_rank,
+                fused=dcp_decode_or_verify
+                and envs.SGLANG_NPU_DSA_DCP_FUSED_REMAP.get(),
             )
     else:
         topk_indices = prev_topk_indices
 
-    if backend.uses_dcp_partial_attention(forward_batch):
-        q_nope_out, q_pe = dcp_comm.all_gather_q_for_mla_decode(q_nope_out, q_pe)
+    if gather_done is not None:
+        if not run_indexer:
+            k_nope = k_nope.contiguous()
+            k_pe = k_pe.contiguous()
+            backend.write_sparse_attention_kv(
+                m.attn_mqa_for_dcp_decode, forward_batch, k_nope, k_pe
+            )
+            save_kv_cache = False
+        compute_stream.wait_event(gather_done)
+        q_nope_out.record_stream(compute_stream)
+        q_pe.record_stream(compute_stream)
+    elif use_dcp:
+        q_nope_out, q_pe = gather_mla_dsa_q_npu(
+            q_nope_out,
+            q_pe,
+            fuse_layout=fuse_q_layout,
+            use_aiv=use_aiv_q,
+        )
 
     topk_indices = maybe_capture_indexer_topk(m.layer_id, topk_indices)
 
@@ -575,7 +638,7 @@ def forward_dsa_prepare_npu(
         forward_batch,
         zero_allocator,
         positions,
-        mla_preprocess_used,
+        save_kv_cache,
     )
 
 
@@ -721,7 +784,7 @@ def forward_dsa_core_npu(
     forward_batch: "ForwardBatch",
     zero_allocator: "BumpAllocator",
     positions: torch.Tensor,
-    mla_preprocess_used: bool,
+    save_kv_cache: bool,
     # Gated attention (Ling-V3 / BailingMoeV3): the subclass appends its gate
     # to inner_state, so every *_core dispatched from forward_core takes it as
     # a trailing arg. None everywhere else.
@@ -747,7 +810,7 @@ def forward_dsa_core_npu(
             k_nope.contiguous(),
             q_pe.contiguous(),
             k_pe.contiguous(),
-            save_kv_cache=not mla_preprocess_used,
+            save_kv_cache=save_kv_cache,
             topk_indices=topk_indices,
         )
     else:
@@ -804,7 +867,7 @@ def forward_dsa_core_npu(
             k_nope.contiguous(),
             k_nope.contiguous(),
             forward_batch,
-            save_kv_cache=not mla_preprocess_used,
+            save_kv_cache=save_kv_cache,
             q_rope=q_pe.contiguous(),
             k_rope=k_pe.contiguous(),
             topk_indices=attn_topk_indices,

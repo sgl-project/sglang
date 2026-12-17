@@ -896,6 +896,13 @@ class NPUMLATokenToKVPool(MLATokenToKVPool):
         self.qk_rope_head_dim = qk_rope_head_dim
         self.index_head_dim = index_head_dim
         self._use_scatter_hp = not is_npu_arch35()
+        self._fused_dsa_kv_store = (
+            envs.SGLANG_NPU_DSA_FUSED_KV_STORE.get()
+            and self._use_scatter_hp
+            and index_head_dim is not None
+            and dtype == torch.bfloat16
+            and (kv_lora_rank, qk_rope_head_dim) == (512, 64)
+        )
         self.enable_sparsity_driven_kv_offload = (
             envs.SGLANG_NPU_ENABLE_SPARSE_KV_OFFLOAD.get()
         )
@@ -1583,6 +1590,22 @@ class NPUMLATokenToKVPool(MLATokenToKVPool):
 
         if self.use_fia_nz:
             self._set_fia_nz_kv_buffer(layer_id, loc, cache_k, cache_v)
+            return
+
+        if (
+            self._fused_dsa_kv_store
+            and 0 < loc.numel() <= 32
+            and cache_k.dtype == cache_v.dtype == self.store_dtype == torch.bfloat16
+            and cache_k.is_contiguous()
+            and cache_v.is_contiguous()
+            and loc.is_contiguous()
+        ):
+            from sglang.srt.hardware_backend.npu.dsa_kv_store import store_dsa_kv
+
+            offset = self._kv_local_offset(layer_id)
+            store_dsa_kv(
+                self.k_buffer[offset], self.v_buffer[offset], loc, cache_k, cache_v
+            )
             return
 
         self._scatter_cache(

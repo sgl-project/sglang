@@ -72,8 +72,7 @@ def get_dcp_lens(
     """Return the KV length owned by one DCP rank.
 
     Consecutive runs of ``interleave_size`` positions rotate across ranks.  The
-    default value preserves the token-interleaved layout used by the generic
-    CUDA/ROCm DCP paths; NPU DSA passes its physical KV page size.
+    default rotates individual tokens across ranks, including for NPU DSA.
     """
     if dcp_size == 1:
         return lens

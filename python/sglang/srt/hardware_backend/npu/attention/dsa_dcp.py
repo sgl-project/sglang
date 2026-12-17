@@ -27,8 +27,8 @@ def forward_dcp_sparse_attention(
     speculative_num_draft_tokens: int | None,
     scaling: float,
     fp8_attention: Callable | None = None,
-) -> tuple[torch.Tensor, torch.Tensor]:
-    """Compute one rank's sparse partial attention and natural-log LSE."""
+) -> tuple[torch.Tensor, tuple[torch.Tensor, torch.Tensor]]:
+    """Compute sparse partial attention and return its local softmax stats."""
 
     is_target_verify = forward_batch.forward_mode.is_target_verify()
     if is_target_verify:
@@ -54,12 +54,16 @@ def forward_dcp_sparse_attention(
             "NPU DSA+DCP verify KV-length rows must match query rows: "
             f"{local_lens.shape[0]} != {num_query_rows}"
         )
-        actual_seq_lengths_query = torch.arange(
-            1,
-            num_query_rows + 1,
-            device=q_nope.device,
-            dtype=torch.int32,
+        actual_seq_lengths_query = getattr(
+            forward_metadata, "dcp_spec_query_ends", None
         )
+        if actual_seq_lengths_query is None:
+            actual_seq_lengths_query = torch.arange(
+                1,
+                num_query_rows + 1,
+                device=q_nope.device,
+                dtype=torch.int32,
+            )
     else:
         actual_seq_lengths_query = actual_seq_lengths_query.to(
             device=q_nope.device, dtype=torch.int32
@@ -95,5 +99,60 @@ def forward_dcp_sparse_attention(
             packed_kv=k_nope.view(torch.uint8),
             **kwargs,
         )
-    lse = softmax_max.float() + torch.log(softmax_sum.float())
-    return attn_out, lse.permute(1, 0, 2).reshape(lse.shape[1], -1)
+    return attn_out, (softmax_max, softmax_sum)
+
+
+def pinned_dcp_verify_lens(
+    total_kv_lens: torch.Tensor,
+    query_len: int,
+    dcp_size: int,
+    dcp_rank: int,
+) -> torch.Tensor:
+    """Build token-sharded KV frontiers in request-major order for Verify."""
+    # Rank r owns positions r, r + dcp_size, ... below each causal frontier.
+    offset = dcp_size - 1 - dcp_rank
+    values = []
+    for length in total_kv_lens.tolist():
+        if length < query_len:
+            values.extend([0] * query_len)
+            continue
+        for frontier in range(length - query_len + 1, length + 1):
+            values.append((frontier + offset) // dcp_size)
+    return torch.tensor(values, dtype=torch.int32, pin_memory=True)
+
+
+def try_write_dcp_verify_page_tables(
+    slots: torch.Tensor,
+    requests: torch.Tensor,
+    ordinary: torch.Tensor,
+    local: torch.Tensor | None,
+    active_pages: int,
+    query_len: int,
+    page_size: int,
+    dcp_size: int,
+) -> bool:
+    """Fill both captured page tables when the native kernel is available."""
+    if dcp_size <= 1 or (page_size, query_len) != (128, 4):
+        return False
+    op = getattr(torch.ops.npu, "sgl_dcp_verify_page_tables", None)
+    if op is None or local is None or slots.device.type != "npu":
+        return False
+    if not (
+        slots.device == requests.device == ordinary.device == local.device
+        and slots.dtype == ordinary.dtype == local.dtype == torch.int32
+        and requests.dtype in (torch.int32, torch.int64)
+        and all(t.is_contiguous() for t in (slots, requests, ordinary, local))
+    ):
+        return False
+
+    max_pages = (slots.size(1) + page_size - 1) // page_size
+    local_pages = (active_pages + dcp_size - 1) // dcp_size
+    if (
+        ordinary.size(0) != requests.numel()
+        or local.size(0) != requests.numel() * query_len
+        or not 0 <= active_pages <= min(ordinary.size(1), max_pages)
+        or local_pages > local.size(1)
+    ):
+        return False
+    op(slots, requests, ordinary, local, active_pages, query_len, page_size, dcp_size)
+    return True

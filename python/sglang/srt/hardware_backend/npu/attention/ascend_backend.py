@@ -35,6 +35,8 @@ from sglang.srt.hardware_backend.npu.attention.dcp_metadata import (
 )
 from sglang.srt.hardware_backend.npu.attention.dsa_dcp import (
     forward_dcp_sparse_attention,
+    pinned_dcp_verify_lens,
+    try_write_dcp_verify_page_tables,
 )
 from sglang.srt.hardware_backend.npu.attention.mla_cache import (
     build_mla_prefix_token_indices,
@@ -186,6 +188,7 @@ class ForwardMetadata:
     dcp_spec_seq_lens_cpu_int: Optional[torch.Tensor] = None
     dcp_spec_seq_lens: Optional[torch.Tensor] = None
     dcp_spec_block_tables: Optional[torch.Tensor] = None
+    dcp_spec_query_ends: Optional[torch.Tensor] = None
 
     # swa attention mask for graph mode decode
     swa_mask: Optional[torch.Tensor] = None
@@ -436,6 +439,11 @@ class AscendAttnBackend(AttentionBackend):
         dense_mla = self.use_mla and not self.use_dsa
         self.dense_mla_dcp_target = dense_mla and self.dcp_size > 1
         self.dsa_dcp_target = self.use_dsa and self.dcp_size > 1
+        self.dcp_local_heads = (
+            model_runner.model_config.get_num_attention_heads(parallel.attn_tp_size)
+            if self.dsa_dcp_target
+            else None
+        )
         self.use_decode_indexer_request_shard = parallel.attn_tp_size > 1
         if self.use_mla:
             self.nope_padding_dtype = self.model_dtype or torch.bfloat16
@@ -1258,6 +1266,21 @@ class AscendAttnBackend(AttentionBackend):
         metadata.fa_metadata.copy_(schedule)
 
     def init_cuda_graph_state(self, max_bs: int, max_num_tokens: int):
+        if (
+            (
+                envs.SGLANG_NPU_DSA_DCP_AIV_Q.get()
+                or envs.SGLANG_NPU_DSA_DCP_AIV_OUTPUT.get()
+            )
+            and self.dsa_dcp_target
+            and self.use_mla
+            and self.model_dtype == torch.bfloat16
+            and self.kv_lora_rank == 512
+            and self.qk_rope_head_dim == 64
+            and self.speculative_num_draft_tokens is not None
+        ):
+            from sglang.srt.hardware_backend.npu.attention.dcp import initialize_dcp_aiv
+
+            initialize_dcp_aiv(max_num_tokens, self.dcp_local_heads)
         if self.use_fused_sparse_kv:
             self.sparse_kv_manager.budget.validate_batch_size(max_bs, "graph")
         total_context_len = self.max_kv_len + self.page_size - 1
@@ -1299,18 +1322,23 @@ class AscendAttnBackend(AttentionBackend):
                 device=self.device,
             )
             if self.speculative_num_draft_tokens is not None:
+                max_spec_rows = max_bs * self.speculative_num_draft_tokens
                 self.graph_metadata["dcp_spec_block_tables"] = torch.zeros(
                     (
-                        max_bs * self.speculative_num_draft_tokens,
+                        max_spec_rows,
                         max_dcp_seq_pages,
                     ),
                     dtype=torch.int32,
                     device=self.device,
                 )
                 self.graph_metadata["dcp_spec_seq_lens"] = torch.zeros(
-                    max_bs * self.speculative_num_draft_tokens,
+                    max_spec_rows,
                     dtype=torch.int32,
                     device=self.device,
+                )
+                # Every DCP Verify row is a separate, single-query sequence.
+                self.graph_metadata["dcp_spec_query_ends"] = torch.arange(
+                    1, max_spec_rows + 1, dtype=torch.int32, device=self.device
                 )
             else:
                 self.graph_metadata["dcp_block_tables"] = torch.zeros(
@@ -1394,6 +1422,9 @@ class AscendAttnBackend(AttentionBackend):
                 "dcp_spec_block_tables"
             ][:num_spec_rows]
             metadata.dcp_spec_seq_lens = self.graph_metadata["dcp_spec_seq_lens"][
+                :num_spec_rows
+            ]
+            metadata.dcp_spec_query_ends = self.graph_metadata["dcp_spec_query_ends"][
                 :num_spec_rows
             ]
         if self.is_hybrid_swa:
@@ -1488,6 +1519,13 @@ class AscendAttnBackend(AttentionBackend):
         Public entry: :py:meth:`init_forward_metadata_out_graph`.
         """
         metadata = self.graph_metadata[bs]
+        optimize_dcp_verify = (
+            self.dsa_dcp_target
+            and forward_mode.is_target_verify()
+            and seq_lens_cpu is not None
+            and envs.SGLANG_NPU_DSA_DCP_OPTIMIZE_VERIFY_PREP.get()
+        )
+        wrote_dcp_tables = False
 
         # refill the captured SWA write-target buffer in place from the live loc
         if self.use_sliding_window_kv_pool and out_cache_loc is not None:
@@ -1547,7 +1585,18 @@ class AscendAttnBackend(AttentionBackend):
                 metadata.swa_mask[:bs, 0, :].copy_(mask)
                 metadata.swa_mask[bs:, :, :].fill_(True)
 
-            if not self.dense_mla_dcp_target:
+            if optimize_dcp_verify:
+                wrote_dcp_tables = try_write_dcp_verify_page_tables(
+                    self.req_to_token,
+                    req_pool_indices[:bs],
+                    metadata.block_tables[:bs],
+                    metadata.dcp_spec_block_tables,
+                    max_seq_pages,
+                    self.speculative_num_draft_tokens,
+                    self.page_size,
+                    self.dcp_size,
+                )
+            if not self.dense_mla_dcp_target and not wrote_dcp_tables:
                 metadata.block_tables[:bs, :max_seq_pages].copy_(
                     self.req_to_token[
                         req_pool_indices[:bs], 0 : max_len : self.page_size
@@ -1620,24 +1669,44 @@ class AscendAttnBackend(AttentionBackend):
             # table whose stride is page_size * dcp_world_size. Draft attention
             # uses the ordinary full-KV metadata above instead.
             if forward_mode.is_target_verify():
-                (
-                    metadata.dcp_spec_seq_lens_cpu_int,
-                    dcp_spec_block_tables,
-                ) = self._get_kv_lens_and_block_tables(
-                    kv_lens_cpu=attention_kv_lens_cpu,
-                    req_pool_indices=req_pool_indices[:bs],
-                    is_spec=True,
-                )
-                metadata.dcp_spec_seq_lens.copy_(
-                    metadata.dcp_spec_seq_lens_cpu_int.to(
-                        device=metadata.dcp_spec_seq_lens.device
+                if optimize_dcp_verify:
+                    query_len = self.speculative_num_draft_tokens
+                    metadata.dcp_spec_seq_lens_cpu_int = pinned_dcp_verify_lens(
+                        attention_kv_lens_cpu,
+                        query_len,
+                        self.dcp_size,
+                        self.dcp_rank,
                     )
-                )
-                dcp_pages = dcp_spec_block_tables.shape[1]
-                metadata.dcp_spec_block_tables[:, :dcp_pages].copy_(
-                    dcp_spec_block_tables
-                )
-                metadata.dcp_spec_block_tables[:, dcp_pages:].fill_(0)
+                    # The pinned allocator tracks the outstanding H2D copy.
+                    metadata.dcp_spec_seq_lens.copy_(
+                        metadata.dcp_spec_seq_lens_cpu_int, non_blocking=True
+                    )
+                    if not wrote_dcp_tables:
+                        # One DCP group spans dcp_size pages in the ordinary table.
+                        dcp_spec_block_tables = (
+                            metadata.block_tables[:bs, : max_seq_pages : self.dcp_size]
+                            // self.dcp_size
+                        ).repeat_interleave(query_len, dim=0)
+                else:
+                    (
+                        metadata.dcp_spec_seq_lens_cpu_int,
+                        dcp_spec_block_tables,
+                    ) = self._get_kv_lens_and_block_tables(
+                        kv_lens_cpu=attention_kv_lens_cpu,
+                        req_pool_indices=req_pool_indices[:bs],
+                        is_spec=True,
+                    )
+                    metadata.dcp_spec_seq_lens.copy_(
+                        metadata.dcp_spec_seq_lens_cpu_int.to(
+                            device=metadata.dcp_spec_seq_lens.device
+                        )
+                    )
+                if not wrote_dcp_tables:
+                    dcp_pages = dcp_spec_block_tables.shape[1]
+                    metadata.dcp_spec_block_tables[:, :dcp_pages].copy_(
+                        dcp_spec_block_tables
+                    )
+                    metadata.dcp_spec_block_tables[:, dcp_pages:].fill_(0)
             else:
                 (
                     metadata.dcp_seq_lens_cpu_int,
@@ -2420,6 +2489,42 @@ class AscendAttnBackend(AttentionBackend):
         )
         return attn_out.view(-1, layer.tp_q_head_num * layer.v_head_dim)
 
+    def write_sparse_attention_kv(
+        self,
+        layer: RadixAttention,
+        forward_batch: ForwardBatch,
+        k: torch.Tensor,
+        k_rope: torch.Tensor,
+    ) -> None:
+        k = k.view(-1, layer.tp_k_head_num, self.kv_lora_rank)
+        k_rope = k_rope.reshape(
+            k_rope.shape[0], layer.tp_k_head_num, self.qk_rope_head_dim
+        )
+        kv_view = (
+            self.token_to_kv_pool.layer_router.wrapped_view() or self.token_to_kv_pool
+        )
+        if getattr(kv_view, "layer_shard_enabled", False):
+            # The split pool caches the CP-gathered full-sequence copy on
+            # non-owner ranks, skipping the get-time owner broadcast.
+            # Only safe when this write covers the whole read range: a
+            # cached prefix leaves earlier scratch rows stale, and those
+            # reads must keep the owner broadcast.
+            prefix_lens = forward_batch.extend_prefix_lens_cpu
+            no_prefix = prefix_lens is not None and all(n == 0 for n in prefix_lens)
+            use_cp = dsa_use_prefill_cp(forward_batch)
+            self.token_to_kv_pool.set_kv_buffer(
+                layer,
+                forward_batch.out_cache_loc,
+                k,
+                k_rope,
+                cp_gathered_full=(use_cp and no_prefix),
+                cp_gathered_chunk=(use_cp and not no_prefix),
+            )
+        else:
+            self.token_to_kv_pool.set_kv_buffer(
+                layer, forward_batch.out_cache_loc, k, k_rope
+            )
+
     def forward_sparse(
         self,
         q: torch.Tensor,
@@ -2441,35 +2546,7 @@ class AscendAttnBackend(AttentionBackend):
         )
 
         if save_kv_cache:
-            k = k.view(-1, layer.tp_k_head_num, self.kv_lora_rank)
-            k_rope = k_rope.reshape(
-                k_rope.shape[0], layer.tp_k_head_num, self.qk_rope_head_dim
-            )
-            kv_view = (
-                self.token_to_kv_pool.layer_router.wrapped_view()
-                or self.token_to_kv_pool
-            )
-            if getattr(kv_view, "layer_shard_enabled", False):
-                # The split pool caches the CP-gathered full-sequence copy on
-                # non-owner ranks, skipping the get-time owner broadcast.
-                # Only safe when this write covers the whole read range: a
-                # cached prefix leaves earlier scratch rows stale, and those
-                # reads must keep the owner broadcast.
-                prefix_lens = forward_batch.extend_prefix_lens_cpu
-                no_prefix = prefix_lens is not None and all(n == 0 for n in prefix_lens)
-                use_cp = dsa_use_prefill_cp(forward_batch)
-                self.token_to_kv_pool.set_kv_buffer(
-                    layer,
-                    forward_batch.out_cache_loc,
-                    k,
-                    k_rope,
-                    cp_gathered_full=(use_cp and no_prefix),
-                    cp_gathered_chunk=(use_cp and not no_prefix),
-                )
-            else:
-                self.token_to_kv_pool.set_kv_buffer(
-                    layer, forward_batch.out_cache_loc, k, k_rope
-                )
+            self.write_sparse_attention_kv(layer, forward_batch, k, k_rope)
         q_nope, q_pe = q, q_rope
         k_nope, k_pe = self.token_to_kv_pool.get_kv_buffer(layer.layer_id)
 

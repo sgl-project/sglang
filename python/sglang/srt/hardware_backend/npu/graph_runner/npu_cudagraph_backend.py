@@ -217,12 +217,7 @@ class NPUCudaGraphBackend(BaseGraphBackend):
         if not runner.model_runner.spec_algorithm.is_dflash():
             # Preserve the NPU pre-planned path without refreshing metadata
             # or running the common load_batch preparation.
-            runner.buffers.input_ids[: runner.raw_num_token].copy_(
-                forward_batch.input_ids
-            )
-            runner.buffers.positions[: runner.raw_num_token].copy_(
-                forward_batch.positions
-            )
+            runner._copy_replay_inputs(forward_batch)
             if (
                 envs.SGLANG_ENABLE_OVERLAP_PLAN_STREAM.get()
                 and forward_batch.mrope_positions is not None
