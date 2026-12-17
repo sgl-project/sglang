@@ -191,32 +191,12 @@ fn parse_max_long_side_pixel(
     if value.is_null() {
         return Ok(None);
     }
-    let Some(v) = parse_pydantic_u32(value) else {
-        return Err(());
-    };
+    let v =
+        u32::try_from(crate::media_options::unsigned_integer(value).ok_or(())?).map_err(|_| ())?;
     if !(MIN_LONG_SIDE_PIXEL..=MAX_LONG_SIDE_PIXEL).contains(&v) || v % factor != 0 {
         return Err(());
     }
     Ok(Some(v))
-}
-
-fn parse_pydantic_u32(value: &Value) -> Option<u32> {
-    match value {
-        Value::Number(n) => {
-            if let Some(u) = n.as_u64() {
-                u32::try_from(u).ok()
-            } else {
-                let f = n.as_f64()?;
-                if f.is_finite() && f >= 0.0 && f.fract() == 0.0 && f <= f64::from(u32::MAX) {
-                    Some(f as u32)
-                } else {
-                    None
-                }
-            }
-        }
-        Value::String(s) => s.trim().parse::<u32>().ok(),
-        _ => None,
-    }
 }
 
 /// Matches `_compute_aligned_size(height, width, factor, max_long_side_pixel)`
@@ -460,7 +440,14 @@ mod tests {
             width: 2240,
             height: 1120,
         });
-        for raw in [json!(560), json!(560.0), json!("560"), json!(" 560 ")] {
+        for raw in [
+            json!(560),
+            json!(560.0),
+            json!("560"),
+            json!(" 560 "),
+            json!("560.00"),
+            json!("5_60"),
+        ] {
             let mut opts = Map::new();
             opts.insert("max_long_side_pixel".into(), raw);
             assert_eq!(
@@ -468,7 +455,13 @@ mod tests {
                 TokenComputation::Exact(202)
             );
         }
-        for invalid in [json!(560.5), json!("560.0"), json!("abc"), json!(true)] {
+        for invalid in [
+            json!(560.5),
+            json!("560.5"),
+            json!("5.6e2"),
+            json!("abc"),
+            json!(true),
+        ] {
             let mut opts = Map::new();
             opts.insert("max_long_side_pixel".into(), invalid);
             assert!(matches!(

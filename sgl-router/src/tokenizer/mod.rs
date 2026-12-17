@@ -128,6 +128,36 @@ pub(crate) fn tag_images(ids: Vec<u32>, placeholders: &[u32], images: &[String])
     tagged
 }
 
+/// Convert a prefix match length over `ids` (which may contain synthetic
+/// `[MEDIA_TAG_MARK, hash0, hash1]` routing tags injected by [`tag_images`])
+/// into the number of real prompt tokens matched.
+pub(crate) fn matched_prompt_tokens(ids: &[u32], prompt_len: Option<u64>, matched: u64) -> u64 {
+    if matched == 0 {
+        return 0;
+    }
+    let Some(prompt_len) = prompt_len else {
+        return matched;
+    };
+    if ids.len() as u64 <= prompt_len {
+        return matched.min(prompt_len);
+    }
+    if matched >= ids.len() as u64 {
+        return prompt_len;
+    }
+    let limit = (matched as usize).min(ids.len());
+    let mut real = 0u64;
+    let mut i = 0usize;
+    while i < limit {
+        if ids[i] == MEDIA_TAG_MARK {
+            i = i.saturating_add(MEDIA_TAG_LEN);
+        } else {
+            real += 1;
+            i += 1;
+        }
+    }
+    real.min(prompt_len)
+}
+
 /// An image's identity tag: [`MEDIA_TAG_MARK`], then the leading bytes of its
 /// source's SHA-256, as a URL or data URL is the identity the engine's own
 /// image hash follows.
@@ -551,6 +581,27 @@ mod tests {
                 assert_eq!(resolve_media_token_id(&tokenizer, "a"), None);
             }
         }
+    }
+
+    #[test]
+    fn matched_prompt_tokens_strips_synthetic_media_tags() {
+        let prompt = vec![10, 99, 20, 99, 30];
+        let tagged = tag_images(prompt.clone(), &[99], &["a".into(), "b".into()]);
+        assert_eq!(tagged.len(), prompt.len() + 2 * MEDIA_TAG_LEN);
+        // Full match returns exact prompt length (5).
+        assert_eq!(
+            matched_prompt_tokens(&tagged, Some(5), tagged.len() as u64),
+            5
+        );
+        // Prefix ending right after first image's tag: [10, 99, MARK, h0, h1] -> 2 real tokens.
+        assert_eq!(
+            matched_prompt_tokens(&tagged, Some(5), (2 + MEDIA_TAG_LEN) as u64),
+            2
+        );
+        // Prefix ending mid-tag still counts only the 2 real tokens before MARK.
+        assert_eq!(matched_prompt_tokens(&tagged, Some(5), 4), 2);
+        // Pure text (no tags) passes through directly.
+        assert_eq!(matched_prompt_tokens(&prompt, Some(5), 3), 3);
     }
 
     fn cfg() -> crate::config::Config {

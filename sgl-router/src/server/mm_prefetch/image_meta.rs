@@ -89,11 +89,25 @@ pub fn compute_request_image_tokens(
     prefetched: Option<&PrefetchedMedia>,
     profile: &VisionProfile,
 ) -> RequestImageTokenEstimate {
+    compute_request_image_tokens_with_cached_sizes(value, prefetched, None, profile).0
+}
+
+/// Like [`compute_request_image_tokens`], but also returns the per-image
+/// resolved [`ImageSize`] list and can reuse previously parsed inline sizes
+/// (`cached_sizes`) so a post-prefetch pass only resolves newly fetched HTTP
+/// images without re-decoding inline Base64 payloads.
+pub fn compute_request_image_tokens_with_cached_sizes(
+    value: &Value,
+    prefetched: Option<&PrefetchedMedia>,
+    cached_sizes: Option<&[Option<ImageSize>]>,
+    profile: &VisionProfile,
+) -> (RequestImageTokenEstimate, Vec<Option<ImageSize>>) {
     let Some(messages) = value.get("messages").and_then(Value::as_array) else {
-        return RequestImageTokenEstimate::default();
+        return (RequestImageTokenEstimate::default(), Vec::new());
     };
     let mut image_count = 0usize;
     let mut total = TokenCount::ZERO;
+    let mut sizes = Vec::new();
     for message in messages {
         let Some(parts) = message.get("content").and_then(Value::as_array) else {
             continue;
@@ -107,24 +121,30 @@ pub fn compute_request_image_tokens(
                 Some(Value::Object(map)) => (map.get("url").and_then(Value::as_str), Some(map)),
                 _ => (None, None),
             };
-            let size = url.and_then(|u| {
-                prefetched
-                    .and_then(|p| p.metadata_for(u))
-                    .map(|m| m.size())
-                    .or_else(|| {
-                        parse_inline_image_dimensions(u)
-                            .map(|(width, height)| ImageSize { width, height })
-                    })
-            });
+            let size = url
+                .and_then(|u| prefetched.and_then(|p| p.metadata_for(u)).map(|m| m.size()))
+                .or_else(
+                    || match cached_sizes.and_then(|cached| cached.get(image_count)) {
+                        Some(&cached) => cached,
+                        None => url.and_then(|u| {
+                            parse_inline_image_dimensions(u)
+                                .map(|(width, height)| ImageSize { width, height })
+                        }),
+                    },
+                );
             let computed = profile.compute_image_tokens(size, options);
+            sizes.push(size);
             image_count += 1;
             total = total.saturating_add(TokenCount::from(computed));
         }
     }
-    RequestImageTokenEstimate {
-        image_count,
-        tokens: total,
-    }
+    (
+        RequestImageTokenEstimate {
+            image_count,
+            tokens: total,
+        },
+        sizes,
+    )
 }
 
 /// Decode an inline image payload — either a `data:...;base64,...` URL or a
@@ -662,5 +682,35 @@ mod tests {
             parse_image_dimensions(&make_bmp(640, -480)),
             Some((640, 480))
         );
+    }
+
+    #[test]
+    fn reuses_cached_inline_sizes_without_redecoding() {
+        let req = serde_json::json!({
+            "messages": [{
+                "role": "user",
+                "content": [
+                    {"type": "image_url", "image_url": {"url": "data:image/png;base64,NOT_VALID_BASE64"}},
+                    {"type": "image_url", "image_url": {"url": "https://example.com/a.png"}}
+                ]
+            }]
+        });
+        let cached = [
+            Some(ImageSize {
+                width: 560,
+                height: 280,
+            }),
+            None,
+        ];
+        let (est, sizes) = compute_request_image_tokens_with_cached_sizes(
+            &req,
+            None,
+            Some(&cached),
+            &VisionProfile::Generic,
+        );
+        assert_eq!(est.image_count, 2);
+        // 560x280 -> 200 heuristic tokens (reused from cache without decoding) + 1024 unknown HTTP.
+        assert_eq!(est.tokens.estimated, 200 + 1024);
+        assert_eq!(sizes, cached);
     }
 }

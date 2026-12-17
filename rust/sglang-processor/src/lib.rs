@@ -12,6 +12,8 @@ mod deepseek_output;
 mod error;
 #[cfg(any(feature = "parser", feature = "openai"))]
 mod kimi_k3_format;
+#[cfg(any(feature = "mm", feature = "mm-estimate", feature = "render"))]
+mod media_options;
 #[cfg(any(feature = "mm", feature = "mm-estimate"))]
 pub mod mm;
 mod model_files;

@@ -44,7 +44,7 @@ impl MediaRef {
                 if v.is_null() || v.as_object().is_some_and(Map::is_empty) {
                     return None;
                 }
-                if key == "detail" && matches!(v.as_str(), Some("auto" | "")) {
+                if key == "detail" && matches!(v.as_str(), Some("auto" | "default" | "")) {
                     return None;
                 }
                 let normalized = normalize_option_value(key, v);
@@ -149,25 +149,13 @@ fn image_url(part: &Value) -> Option<&str> {
 
 fn normalize_option_value(key: &str, value: &Value) -> Value {
     match value {
-        Value::Number(n) => {
-            if n.is_u64() || n.is_i64() {
-                return value.clone();
-            }
-            if let Some(f) = n.as_f64()
-                && f.is_finite()
-                && f.fract() == 0.0
-                && f >= 0.0
-                && f <= (u64::MAX as f64)
-            {
-                return Value::from(f as u64);
-            }
-            value.clone()
-        }
-        Value::String(s)
-            if matches!(key, "max_long_side_pixel" | "max_dynamic_patch")
-                && s.trim().parse::<u64>().is_ok() =>
-        {
-            Value::from(s.trim().parse::<u64>().unwrap())
+        Value::Number(_) => crate::media_options::unsigned_integer(value)
+            .map(Value::from)
+            .unwrap_or_else(|| value.clone()),
+        Value::String(_) if matches!(key, "max_long_side_pixel" | "max_dynamic_patch") => {
+            crate::media_options::unsigned_integer(value)
+                .map(Value::from)
+                .unwrap_or_else(|| value.clone())
         }
         _ => value.clone(),
     }

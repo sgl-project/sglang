@@ -13,7 +13,7 @@ use crate::proxy::grpc::{sampling_value, RoutingView};
 use crate::server::error::ApiError;
 use crate::server::metrics::{InputIdsForwarding, MediaCounts, MetricsRegistry};
 use crate::server::mm_prefetch::image_meta::{
-    compute_request_image_tokens, RequestImageTokenEstimate,
+    compute_request_image_tokens_with_cached_sizes, RequestImageTokenEstimate,
 };
 use crate::server::mm_prefetch::{
     may_carry_http_image, shared_media_url_policy, shared_mm_process_config, PrefetchedMedia,
@@ -36,7 +36,7 @@ use sglang_processor::openai::{
     has_reasoning_alias, lower_chat, lower_completion, GenerateRequest, OpenAiHeaders,
     OpenAiSettings, Responder, ROUTING_KEY_HEADER,
 };
-use sglang_processor::VisionProfile;
+use sglang_processor::{ImageSize, VisionProfile};
 use std::collections::HashMap;
 use std::sync::Arc;
 
@@ -318,6 +318,10 @@ pub(super) struct PreparedRequest {
     parsed_body: Option<Value>,
     engine_body: Option<EngineBody>,
     prefetched_media: Option<PrefetchedMedia>,
+    /// Inline image dimensions parsed during `prepare()`, reused by
+    /// `prefetch_media()` so mixed inline + HTTP requests never re-decode
+    /// inline Base64 payloads after HTTP prefetch.
+    inline_image_sizes: Option<Vec<Option<ImageSize>>>,
     /// Per-model vision token computation profile resolved from `TokenizerRegistry`.
     vision_profile: Option<Arc<VisionProfile>>,
     sampling_defaults: Vec<(SamplingField, Number)>,
@@ -479,6 +483,7 @@ impl Preprocessor {
             forwarding_booked: false,
             engine_body: None,
             prefetched_media: None,
+            inline_image_sizes: None,
             vision_profile: Some(vision_profile),
             parsed_body,
             sampling_defaults,
@@ -499,21 +504,26 @@ impl Preprocessor {
                 .vision_profile
                 .as_deref()
                 .unwrap_or(&VisionProfile::Generic);
-            let est = if let Some(value) = prepared.parsed_body.as_ref() {
-                crate::off_worker::run_for_body(prepared.body.len(), || {
-                    compute_request_image_tokens(value, None, profile)
-                })
+            let (est, inline_sizes) = if let Some(value) = prepared.parsed_body.as_ref() {
+                let (est, sizes) = crate::off_worker::run_for_body(prepared.body.len(), || {
+                    compute_request_image_tokens_with_cached_sizes(value, None, None, profile)
+                });
+                (est, Some(sizes))
             } else {
                 let mut tokens = TokenCount::ZERO;
                 for _ in 0..prepared.media.images {
                     tokens = tokens
                         .saturating_add(TokenCount::from(profile.compute_image_tokens(None, None)));
                 }
-                RequestImageTokenEstimate {
-                    image_count: prepared.media.images as usize,
-                    tokens,
-                }
+                (
+                    RequestImageTokenEstimate {
+                        image_count: prepared.media.images as usize,
+                        tokens,
+                    },
+                    None,
+                )
             };
+            prepared.inline_image_sizes = inline_sizes;
             prepared.apply_image_token_estimate(est);
         }
         Ok(prepared)
@@ -628,6 +638,7 @@ impl Preprocessor {
             forwarding_booked: false,
             engine_body: None,
             prefetched_media: None,
+            inline_image_sizes: None,
             vision_profile: None,
             parsed_body: Some(value),
             sampling_defaults: Vec::new(),
@@ -773,6 +784,7 @@ impl Preprocessor {
             forwarding_booked: false,
             engine_body: None,
             prefetched_media: None,
+            inline_image_sizes: None,
             vision_profile: None,
             responder: None,
             prefill_metadata: PrefillMetadata::default(),
@@ -834,6 +846,7 @@ impl PreparedRequest {
             forwarding_booked: false,
             engine_body: None,
             prefetched_media: None,
+            inline_image_sizes: None,
             vision_profile: None,
             parsed_body: None,
             sampling_defaults: Vec::new(),
@@ -966,9 +979,15 @@ impl PreparedRequest {
                     .with_mm_process_config(shared_mm_process_config(&workers)),
             )
         });
+        let cached_inline_sizes = self.inline_image_sizes.take();
         let (bytes, value, image_est) = crate::off_worker::run(|| {
             let mut value = value;
-            let image_est = compute_request_image_tokens(&value, Some(&media), &profile);
+            let (image_est, _) = compute_request_image_tokens_with_cached_sizes(
+                &value,
+                Some(&media),
+                cached_inline_sizes.as_deref(),
+                &profile,
+            );
             media.apply(&mut value);
             serde_json::to_vec(&value).map(|bytes| (Bytes::from(bytes), value, image_est))
         })
