@@ -3404,9 +3404,8 @@ class Indexer(DSANPUIndexerMixin, BaseFusedOp):
         BCG supplies a fixed output buffer. The caller handles padding and broadcast.
         """
         is_prefill = forward_batch.forward_mode.is_extend_without_speculative()
-        active_token_count = (
-            metadata.attn_metadata.query_len_sum if is_prefill else q_lora.shape[0]
-        )
+        meta = metadata.attn_metadata
+        active_token_count = meta.query_len_sum if is_prefill else q_lora.shape[0]
         positions = positions[:active_token_count].to(dtype=torch.int32).contiguous()
         x = x[:active_token_count]
         q_lora = q_lora[:active_token_count]
@@ -3415,7 +3414,7 @@ class Indexer(DSANPUIndexerMixin, BaseFusedOp):
             .to(dtype=torch.int32)
             .contiguous()
         )
-        skip_logits = is_prefill and self._should_skip_logits_computation(forward_batch)
+        skip_logits = is_prefill and meta.max_seq_len_kv <= self.index_topk
         if not return_indices or skip_logits:
             key = self._get_k_bf16(x=x, positions=positions)
         else:
@@ -3437,15 +3436,17 @@ class Indexer(DSANPUIndexerMixin, BaseFusedOp):
             return None
 
         if skip_logits:
-            # Match the shared K-only path: all visible tokens fit in top-k.
-            dummy_logits = torch.zeros(
-                (active_token_count, self.index_topk),
-                dtype=torch.float32,
-                device=q_lora.device,
-            )
-            selected = metadata.topk_transform(
-                logits=dummy_logits, topk=self.index_topk
-            )
+            selected = meta.k_only_slots
+            if selected is None or selected.shape[1] != self.index_topk:
+                dummy_logits = torch.zeros(
+                    (active_token_count, self.index_topk),
+                    dtype=torch.float32,
+                    device=q_lora.device,
+                )
+                selected = metadata.topk_transform(
+                    logits=dummy_logits, topk=self.index_topk
+                )
+                meta.k_only_slots = selected
             if topk_result is None:
                 return selected
             topk_result[:active_token_count].copy_(selected)

@@ -58,6 +58,8 @@ class MLUDSAForwardMetadata(ForwardMetadata, kw_only=True):
     # Prefill shares lengths and page indices across layers, but not the keys.
     seq_lens_cpu: torch.Tensor | None = None
     index_k_gather: list[tuple[int, torch.Tensor]] | None = None
+    # When every visible key fits, all Indexer layers select the same slots.
+    k_only_slots: torch.Tensor | None = None
     extend_lens_cpu: list[int] = msgspec.field(default_factory=list)
     query_len_sum: int = 0
     request_rows: torch.Tensor | None = None
