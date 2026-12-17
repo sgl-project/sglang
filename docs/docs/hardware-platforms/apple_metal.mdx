@@ -122,15 +122,15 @@ On an M5 MacBook Pro with 16 GB of memory, one document decodes at about 70 toke
 
 ## Benchmarking with Requests
 
-`sglang.benchmark.one_batch` calls the synchronous prefill/decode methods directly without going through the scheduler and the overlap code path.
+`sglang.benchmark.model_batch` calls the synchronous prefill/decode methods directly without going through the scheduler and the overlap code path.
 
-`sglang.benchmark.offline_throughput` can toggle overlap scheduling as it uses the scheduler and the overlap code path by using the flag `--disable-overlap-schedule`.
+`sglang.benchmark.server_traffic` goes through a running server, so the scheduler and overlap path run; toggle overlap with the server flag `--disable-overlap-schedule`.
 
 ### Throughput Testing
 
 Basic synchronous one batch throughput:
 ```bash
-SGLANG_USE_MLX=1 python -m sglang.benchmark.one_batch \
+SGLANG_USE_MLX=1 python -m sglang.benchmark.model_batch \
   --model-path <MODEL_ID_OR_PATH> \
   --disable-decode-cuda-graph --disable-prefill-cuda-graph \
   --tp-size 1 \
@@ -141,17 +141,21 @@ SGLANG_USE_MLX=1 python -m sglang.benchmark.one_batch \
 
 Synchronous offline throughput:
 ```bash
-SGLANG_USE_MLX=1 python -m sglang.benchmark.offline_throughput \
+SGLANG_USE_MLX=1 python -m sglang.launch_server \
   --model-path <MODEL_ID_OR_PATH> \
   --disable-decode-cuda-graph --disable-prefill-cuda-graph \
-  --num-prompts 1 \
   --disable-overlap-schedule
+
+# in another terminal, once the server is up
+python -m sglang.benchmark.server_traffic --backend sglang --num-prompts 1 --request-rate inf
 ```
 
 Asynchronous offline throughput:
 ```bash
-SGLANG_USE_MLX=1 python -m sglang.benchmark.offline_throughput \
+SGLANG_USE_MLX=1 python -m sglang.launch_server \
   --model-path <MODEL_ID_OR_PATH> \
-  --disable-decode-cuda-graph --disable-prefill-cuda-graph \
-  --num-prompts 1
+  --disable-decode-cuda-graph --disable-prefill-cuda-graph
+
+# in another terminal, once the server is up
+python -m sglang.benchmark.server_traffic --backend sglang --num-prompts 1 --request-rate inf
 ```

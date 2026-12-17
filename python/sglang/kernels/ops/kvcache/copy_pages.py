@@ -7,6 +7,15 @@ import triton
 import triton.language as tl
 
 
+@triton.jit
+def page_blocks(page_words, BLOCK: tl.constexpr):
+    """Blocks of ``BLOCK`` words in a page. Triton passes a page under 2**31
+    words as int32, so ``cdiv``, which adds ``BLOCK - 1`` first, would wrap
+    negative for a page within ``BLOCK`` words of 2**31; count without the
+    addition."""
+    return page_words // BLOCK + (page_words % BLOCK != 0)
+
+
 # Callers pass page-id slices at any element offset (compaction launches a long
 # move in chunks); each program loads only one scalar id, so specializing on
 # their alignment would only compile more variants, and those mid-serving.
@@ -23,15 +32,28 @@ def _copy_pages_kernel(
     pair = tl.program_id(0)
     src = tl.load(src_pages + pair * SRC_STRIDE).to(tl.int64)
     dst = tl.load(dst_pages + pair * DST_STRIDE).to(tl.int64)
-    offsets = tl.program_id(1) * BLOCK + tl.arange(0, BLOCK)
     # A pair naming one page for both ends (a padded `sink -> sink` pair of a
     # fixed-shape move) copies nothing.
-    mask = (offsets < page_words) & (src != dst)
-    values = tl.load(buf + src * page_words + offsets, mask=mask)
-    tl.store(buf + dst * page_words + offsets, values, mask=mask)
+    if src != dst:
+        # Grid Y is capped (`page_grid`); each program strides over the blocks.
+        for blk in range(
+            tl.program_id(1), page_blocks(page_words, BLOCK), tl.num_programs(1)
+        ):
+            offsets = blk * BLOCK + tl.arange(0, BLOCK)
+            mask = offsets < page_words
+            values = tl.load(buf + src * page_words + offsets, mask=mask)
+            tl.store(buf + dst * page_words + offsets, values, mask=mask)
 
 
 _BLOCK = 2048
+# CUDA caps grid Y at 65535 blocks; a large page (a request entry holding many
+# layers' verify scratch) strides over its blocks instead.
+_MAX_GRID_Y = 65535
+
+
+def page_grid(count: int, page_words: int, block: int) -> tuple[int, int]:
+    """``(count, blocks)`` launch grid for per-page kernels, grid Y capped."""
+    return count, min(triton.cdiv(page_words, block), _MAX_GRID_Y)
 
 
 def copy_pages(
@@ -61,7 +83,7 @@ def copy_pages(
     wide = page_bytes % 8 == 0 and raw.storage_offset() % 8 == 0
     words = raw[: num_pages * page_bytes].view(torch.int64 if wide else torch.uint8)
     page_words = page_bytes // (8 if wide else 1)
-    _copy_pages_kernel[(count, triton.cdiv(page_words, _BLOCK))](
+    _copy_pages_kernel[page_grid(count, page_words, _BLOCK)](
         words,
         src_pages,
         dst_pages,

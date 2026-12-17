@@ -115,11 +115,11 @@ class TestQwen35GDNPackedInProj(CustomTestCase):
             _finalize_fused_fp8_in_proj=lambda: False,
         )
 
-    def test_rocm_packing_is_limited_to_qwen35(self):
+    def test_rocm_packing_is_limited_to_allowlist(self):
         for model_type, supported in (
             ("qwen3_5_text", True),
             ("qwen3_5_moe_text", True),
-            ("qwen4_exp_text", False),
+            ("qwen4_exp_text", True),
             ("other_text_model", False),
         ):
             with self.subTest(model_type=model_type):
@@ -146,7 +146,7 @@ class TestQwen35GDNPackedInProj(CustomTestCase):
         )
 
     def test_rocm_prepare_hook_model_types(self):
-        # qwen4_exp runs the hook for FP8 packing; finalize keeps its BF16 path off.
+        # qwen4_exp runs the hook for both its FP8 and BF16 in_proj packing.
         for model_type, supported in (
             ("qwen3_5_text", True),
             ("qwen3_5_moe_text", True),
