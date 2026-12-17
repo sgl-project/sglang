@@ -40,7 +40,9 @@ def prepare(rows, quant_info) -> bool:
 
     if not dist.is_initialized() or dist.get_world_size() != 4:
         return False
-    if quant_info.local_expert_offset != 128 * dist.get_rank():
+    # static EP4 ownership only (MOEB2 RB: 512 local experts, offset 0 on every rank -> rank 0 alone would pass the
+    # offset test and publish while its peers do not); both tests keep the decision the same on all ranks
+    if quant_info.local_num_experts != 128 or quant_info.local_expert_offset != 128 * dist.get_rank():
         return False
     if _ring is None:
         if torch.cuda.is_current_stream_capturing():
