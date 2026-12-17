@@ -666,5 +666,34 @@ class TestLpmWithPriority(_ServerArgsTestCase):
                     self.assertIs(req.last_node, last_node, req.rid)
 
 
+class TestRoutingKeyWithPriority(_ServerArgsTestCase):
+    def sort(self, running_keys, *, low_values_first=False):
+        policy = _make_planner("routing-key", priority=True, low_first=low_values_first)
+        running_reqs = [
+            _make_req(f"run{i}", "", [i], routing_key=key)
+            for i, key in enumerate(running_keys)
+        ]
+        queue = [
+            _make_req("low_a", "", [10], routing_key="a", priority=0),
+            _make_req("high_c", "", [11], routing_key="c", priority=10),
+            _make_req("low_b", "", [12], routing_key="b", priority=0),
+            _make_req("high_b", "", [13], routing_key="b", priority=10),
+        ]
+        return [r.rid for r in policy.calc_priority(queue, running_reqs)]
+
+    def test_priority_outranks_running_key_count(self):
+        # Inside a priority, keys with more running requests still go first.
+        self.assertEqual(
+            self.sort(["a", "a", "b"]), ["high_b", "high_c", "low_a", "low_b"]
+        )
+        self.assertEqual(
+            self.sort(["a", "a", "b"], low_values_first=True),
+            ["low_a", "low_b", "high_b", "high_c"],
+        )
+
+    def test_priority_holds_without_running_keys(self):
+        self.assertEqual(self.sort([None]), ["high_c", "high_b", "low_a", "low_b"])
+
+
 if __name__ == "__main__":
     unittest.main()
