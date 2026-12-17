@@ -66,7 +66,9 @@ class Pi05PipelineConfig(PipelineConfig):
     enable_fused_norm: bool = False
     # Experimental inference-only attention over separate prefix/action K/V.
     action_attention_backend: str = "auto"
-    action_cuda_graph_max_entries: int = 4
+    # One graph per exact prompt length, which the discretized robot state moves;
+    # 16 held every length seen in closed-loop tests (8-12), ~120 MiB each.
+    action_cuda_graph_max_entries: int = 16
     prefix_cache_max_entries: int = 1
     prefix_cache_layout_version: str = "pi05-prefix-v1"
     offload_prefix_image_encoder: bool = False

@@ -289,6 +289,21 @@ def swiglu_limit_func(
     output.copy_(F.silu(gate) * up)
 
 
+def _use_nvfp4_moe_lowm_sm120(hidden_states: torch.Tensor) -> bool:
+    """Qwen models on SM120 serving one request: its 2..8 speculative verify tokens."""
+    from sglang.srt.layers.quantization.unquant import sm120_qwen_request_rows
+
+    m = hidden_states.shape[0]
+    return (
+        2 <= m <= min(8, sm120_qwen_request_rows())
+        and hidden_states.is_cuda
+        and hidden_states.dtype == torch.bfloat16
+        and hidden_states.is_contiguous()
+        and torch.cuda.get_device_capability(hidden_states.device) == (12, 0)
+        and not torch.compiler.is_compiling()
+    )
+
+
 @register_custom_op(out_shape="hidden_states")
 def fused_marlin_moe(
     hidden_states: torch.Tensor,
@@ -430,6 +445,42 @@ def fused_marlin_moe(
         if output is None:
             output = hidden_states if inplace else torch.empty_like(hidden_states)
         return output
+
+    if (
+        is_nvfp4_marlin
+        and _use_nvfp4_moe_lowm_sm120(hidden_states)
+        and (K, N, topk) == (2048, 512, 8)
+        and topk_ids.dtype == torch.int32
+        and topk_weights.dtype == torch.float32
+        and expert_map is None
+        and w1_bias is None
+        and w2_bias is None
+        and g_idx1 is None
+        and g_idx2 is None
+        and activation == "silu"
+        and is_gated
+        and gemm1_alpha is None
+        and clamp_limit is None
+        and not no_combine
+        and routed_scaling_factor in (None, 1.0)
+    ):
+        from sglang.kernels.ops.moe.nvfp4_moe_lowm_sm120 import nvfp4_moe_lowm_sm120
+
+        output = zero_copy_context.get_moe_output(hidden_states)
+        if output is None and inplace:
+            output = hidden_states
+        return nvfp4_moe_lowm_sm120(
+            hidden_states,
+            topk_ids,
+            topk_weights,
+            w1,
+            w1_scale,
+            w1_global_scale,
+            w2,
+            w2_scale,
+            w2_global_scale,
+            out=output,
+        )
 
     is_cuda_device = _is_cuda and hidden_states.is_cuda
     is_sm90 = is_cuda_device and get_platform().is_sm90
