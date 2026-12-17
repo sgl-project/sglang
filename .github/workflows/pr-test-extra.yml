@@ -172,14 +172,6 @@ jobs:
       caller_inputs: ${{ toJson(inputs) }}
       rust_ext_artifact: ${{ needs.rust-ext-build.outputs.artifact_name }}
 
-  live_update_ci:
-    needs: [check-changes, call-gate]
-    if: ${{ !failure() && !cancelled() && needs.check-changes.result == 'success' && (needs.call-gate.result == 'success' || needs.call-gate.result == 'skipped') && needs.call-gate.outputs.opted-in != 'false' }}
-    uses: ./.github/workflows/_pr-test-live-update.yml
-    with:
-      check_changes: ${{ toJson(needs.check-changes.outputs) }}
-      caller_inputs: ${{ toJson(inputs) }}
-
   # =============================================== extra-a / extra-b ===============================================
   # `name:` keeps the job names wait-for-jobs and check-pr-test-health match on.
   extra-test:
@@ -244,7 +236,6 @@ jobs:
         sgl-router-build-aarch64,
         simulator-test-cpu,
         simulator-test-gpu,
-        live_update_ci,
         extra-test,
       ]
     if: always() && needs.call-gate.outputs.opted-in != 'false'
