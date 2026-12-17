@@ -506,7 +506,6 @@ class EPLBManager:
         pass, voting it before each later chunk. With ``sparse_gap_s`` too, the rest go
         in together once every rank waited that long for a forward. Returns whether
         every chunk installed."""
-        from sglang.srt.elastic_ep.elastic_ep import cohort_tally_add
         from sglang.srt.model_executor.model_runner_components.moe_ep_setup import (
             init_lplb_solvers,
         )
@@ -517,21 +516,22 @@ class EPLBManager:
             if keep_going is not None and index > 0 and not rushing:
                 yield
                 torch.get_device_module().synchronize()
-                sparse_key = None
+                waited = None
                 if sparse_gap_s is not None and round_key is not None:
-                    sparse_key = f"{round_key}_sparse{index}"
-                    cohort_tally_add(
-                        sparse_key, int(time.monotonic() - chunk_done_at > sparse_gap_s)
-                    )
+                    waited = time.monotonic() - chunk_done_at > sparse_gap_s
                 # Clean stop between chunks: installed layers hold a complete map.
-                if not self._cohort_accepts(
+                # Whether to rush comes from the same verdict, so no store call sits
+                # between the vote and the next chunk's p2p ops.
+                accepted, rushing = self._cohort_verdict(
                     keep_going(),
                     cohort_size,
                     f"go{index}",
                     round_key=round_key,
                     timeout_s=vote_timeout_s,
                     label=label,
-                ):
+                    flag=waited,
+                )
+                if not accepted:
                     logger.info(
                         "[EPLBManager] %s stopped after %d/%d chunks",
                         label,
@@ -539,9 +539,6 @@ class EPLBManager:
                         len(chunks),
                     )
                     return False
-                if sparse_key is not None:
-                    # Every rank added before casting the vote that just passed.
-                    rushing = cohort_tally_add(sparse_key, 0) == cohort_size
             failed = False
             try:
                 self._update_chunk(
@@ -634,20 +631,50 @@ class EPLBManager:
     ) -> bool:
         """Make a local verdict cohort-wide so aborts stay collective. Named after the
         prepare round, a vote a peer gave up on still reads as aborted to late ranks."""
+        return EPLBManager._cohort_verdict(
+            ok,
+            cohort_size,
+            tag,
+            round_key=round_key,
+            timeout_s=timeout_s,
+            label=label,
+        )[0]
+
+    @staticmethod
+    def _cohort_verdict(
+        ok: bool,
+        cohort_size: int,
+        tag: str,
+        *,
+        round_key: Optional[str] = None,
+        timeout_s: float = 60.0,
+        label: str = "scale reshuffle",
+        flag: Optional[bool] = None,
+    ) -> Tuple[bool, bool]:
+        """``_cohort_accepts``, plus whether every rank raised ``flag`` (a keyed round
+        only). The second value is False whenever the first is."""
         from sglang.srt.elastic_ep.elastic_ep import (
+            cohort_vote_keyed_flagged_via_store,
             cohort_vote_keyed_via_store,
             cohort_vote_via_store,
         )
 
+        flagged = False
         try:
             if round_key is None:
                 accepted = cohort_vote_via_store(
                     ok, cohort_size, tag=f"reshuffle_{tag}", timeout_s=timeout_s
                 )
             else:
-                accepted = cohort_vote_keyed_via_store(
-                    ok, cohort_size, key=f"{round_key}_{tag}", timeout_s=timeout_s
-                )
+                key = f"{round_key}_{tag}"
+                if flag is None:
+                    accepted = cohort_vote_keyed_via_store(
+                        ok, cohort_size, key=key, timeout_s=timeout_s
+                    )
+                else:
+                    accepted, flagged = cohort_vote_keyed_flagged_via_store(
+                        ok, flag, cohort_size, key=key, timeout_s=timeout_s
+                    )
                 if accepted is None:
                     logger.warning(
                         "[EPLBManager] %s vote %s: a rank waited %.0fs for the "
@@ -658,12 +685,12 @@ class EPLBManager:
                     )
                     accepted = False
             if accepted:
-                return True
+                return True, flagged
         except RuntimeError as exc:
             # A timed-out round raises on every rank, so this is still cohort-wide.
             logger.warning("[EPLBManager] %s vote failed: %s", label, exc)
         logger.warning("[EPLBManager] %s aborted cohort-wide (%s)", label, tag)
-        return False
+        return False, False
 
     def _scaled_p2l(self, metadata, logical_count) -> torch.Tensor:
         """Propose a layout sized from the installed metadata, not init_by_eplb, which

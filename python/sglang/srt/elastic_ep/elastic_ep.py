@@ -4,7 +4,16 @@ import contextlib
 import logging
 import time
 from dataclasses import dataclass, field
-from typing import TYPE_CHECKING, Callable, Iterator, List, Optional, Sequence, Union
+from typing import (
+    TYPE_CHECKING,
+    Callable,
+    Iterator,
+    List,
+    Optional,
+    Sequence,
+    Tuple,
+    Union,
+)
 
 import msgspec
 import torch
@@ -1148,16 +1157,6 @@ def beat_heartbeat() -> None:
         )
 
 
-def cohort_tally_add(key: str, value: int) -> Optional[int]:
-    """Add ``value`` to a store counter and return its total (None without a store).
-    Adding 0 after a vote that every adder casts after its add reads the same final
-    total on every rank."""
-    store = _store_or_none(f"[Elastic EP][tally] {key}")
-    if store is None:
-        return None
-    return int(store.add(key, value))
-
-
 def read_heartbeats(ranks: Sequence[int]) -> dict:
     """Liveness tick of each rank. Zero means a rank that has never beaten."""
     store = _store_or_none()
@@ -1226,6 +1225,23 @@ def cohort_vote_keyed_via_store(
     return None if verdict == "abort" else verdict == "yes"
 
 
+def cohort_vote_keyed_flagged_via_store(
+    ok: bool, flag: bool, cohort_size: int, *, key: str, timeout_s: float
+) -> Tuple[Optional[bool], bool]:
+    """``cohort_vote_keyed_via_store``, plus whether every caster raised ``flag``.
+    Both come from the one verdict, so acting on them needs no store call after the
+    vote that could fail on one rank only."""
+    if cohort_size <= 1:
+        return ok, ok and flag
+    store = _store_or_none(f"[Elastic EP][vote] {key}")
+    if store is None:
+        return ok, ok and flag
+    verdict = _cast_and_await_verdict(store, key, ok, cohort_size, timeout_s, flag=flag)
+    if verdict == "abort":
+        return None, False
+    return verdict != "no", verdict == "yes_flagged"
+
+
 def _cast_and_await_verdict(
     store,
     key: str,
@@ -1234,8 +1250,11 @@ def _cast_and_await_verdict(
     timeout_s: float,
     *,
     epoch_key: Optional[str] = None,
+    flag: Optional[bool] = None,
 ) -> str:
     # Tally before casting, else the last caster may read a tally missing a peer.
+    if flag is not None:
+        store.add(f"{key}_flag", 1 if flag else 0)
     store.add(f"{key}_yes", 1 if ok else 0)
     _close_vote_round(store, key, int(store.add(f"{key}_cast", 1)), cohort_size)
     verdict_key = f"{key}_verdict"
@@ -1285,8 +1304,13 @@ def _close_vote_round(
     else:
         if aborts or votes != cohort_size:
             return
-        unanimous = _store_int(store, f"{key}_yes") == cohort_size
-        verdict = "yes" if unanimous else "no"
+        if _store_int(store, f"{key}_yes") != cohort_size:
+            verdict = "no"
+        # add, not get: a round cast without flags has no flag counter.
+        elif int(store.add(f"{key}_flag", 0)) == cohort_size:
+            verdict = "yes_flagged"
+        else:
+            verdict = "yes"
     store.set(f"{key}_verdict", verdict)
 
 

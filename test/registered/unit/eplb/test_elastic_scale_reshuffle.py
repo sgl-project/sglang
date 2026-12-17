@@ -28,13 +28,13 @@ _SHORT = eplb_manager._DEFERRED_VOTE_TIMEOUT_S
 class _ElasticScaleEPLBCase(CustomTestCase):
     def setUp(self):
         super().setUp()
-        self.events, self.vote_args, self.installed, self.tallies = [], [], [], {}
+        self.events, self.vote_args, self.installed, self.flags = [], [], [], {}
         self.fail_layers = set()
         self.scale_pending = False
         self.pending_size = 2
         self.aligned = False
         self.now = 100.0
-        # How many of the two peers saw a sparse forward gap, per tally key.
+        # How many of the two peers saw a sparse forward gap at each go vote.
         self.sparse_peers = 0
         self.metadata = SimpleNamespace(
             num_physical_experts=6,
@@ -46,10 +46,6 @@ class _ElasticScaleEPLBCase(CustomTestCase):
         def init_by_mapping(model_config, p2l, *, moe_ep_rank):
             self.installed.append(p2l.clone())
             return "new_metadata"
-
-        def tally_add(key, value):
-            self.tallies[key] = self.tallies.get(key, self.sparse_peers) + value
-            return self.tallies[key]
 
         state = eplb_manager.ElasticEPStateManager
         clock = SimpleNamespace(monotonic=lambda: self.now, perf_counter=lambda: 0.0)
@@ -66,7 +62,6 @@ class _ElasticScaleEPLBCase(CustomTestCase):
             mock.patch.object(state, "get_effective_ep_size", lambda: 3),
             mock.patch.object(eep, "shrink_drain_aligned", lambda: self.aligned),
             mock.patch.object(eep, "live_cohort_size", lambda: 3),
-            mock.patch.object(eep, "cohort_tally_add", tally_add),
             mock.patch.object(eplb_manager, "time", clock),
             mock.patch.object(eplb_manager.dist, "get_rank", lambda: 0),
             mock.patch.object(eplb_manager, "get_parallel", lambda: parallel),
@@ -108,6 +103,12 @@ class _ElasticScaleEPLBCase(CustomTestCase):
             self.vote_args.append((tag, round_key, timeout_s))
             return ok
 
+        def verdict(ok, cohort_size, tag, *, flag=None, **kwargs):
+            if flag is not None:
+                self.flags[tag] = flag
+            accepted = vote(ok, cohort_size, tag, **kwargs)
+            return accepted, bool(accepted and flag and self.sparse_peers == 2)
+
         def update(metadata, layer_ids, init_lplb_solvers, *, flat):
             self.events.append(f"update:{layer_ids}")
             if self.fail_layers.intersection(layer_ids):
@@ -117,6 +118,7 @@ class _ElasticScaleEPLBCase(CustomTestCase):
         mgr._share_p2l = lambda p2l, **kwargs: self.events.append("share")
         mgr._cohort_prepare = prepare
         mgr._cohort_accepts = vote
+        mgr._cohort_verdict = verdict
         mgr._update_chunk = update
         return mgr
 
@@ -302,7 +304,7 @@ class TestShrinkPrestage(_ElasticScaleEPLBCase):
         self.assertEqual(
             self._step(), self._chunk(2, 2) + ["update:[3]", "vote:chunk3:True"]
         )
-        self.assertEqual(self.tallies, {"round_sparse1": 2, "round_sparse2": 3})
+        self.assertEqual(self.flags, {"go1": True, "go2": True})
         self.assertFalse(self.mgr._shrink_prestage_armed)
 
 
