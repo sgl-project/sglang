@@ -24,6 +24,7 @@ from sglang.srt.mem_cache.deepseek_v4_memory_pool import (
     DeepSeekV4TokenToKVPool,
     DeepSeekV4UniformFP8KVPool,
     _num_dsv4_physical_kv_pages,
+    collect_sources_by_ratio,
 )
 from sglang.srt.mem_cache.hicache_storage import PoolName
 from sglang.srt.model_executor.cuda_graph_config import (
@@ -42,6 +43,36 @@ register_cpu_ci(est_time=3, suite="base-a-test-cpu")
 
 
 class TestDSV4CompressedPools(CustomTestCase):
+    def test_pp_consumer_mirrors_a_source_without_registering_it_for_pd(self):
+        ratios = [0, 1, 0, 1, 2, 2]
+        sources = collect_sources_by_ratio(ratios, [1, 4], range(2, 6))
+        self.assertEqual(sources, {1: [1], 2: [4]})
+
+        pool = DeepSeekV4TokenToKVPool.__new__(DeepSeekV4TokenToKVPool)
+        pool._unified_kv = False
+        pool._unified_kv_fp8 = False
+        pool._stage_start, pool._stage_end = 2, 6
+        pool.stage_layer_ids = (2, 3, 4, 5)
+        pool.compression_ratios = ratios
+        pool.sources_by_ratio = sources
+        pool.index_pools = {}
+        mirror = torch.empty((2, 4), dtype=torch.uint8)
+        owned = torch.empty_like(mirror)
+        pool.kv_pools = {
+            1: SimpleNamespace(kv_buffer=[mirror]),
+            2: SimpleNamespace(kv_buffer=[owned]),
+        }
+        pool.get_device_pool_infos = lambda: [
+            SimpleNamespace(
+                indices_from_pool=PoolName.KV,
+                layer_ids=(layer,),
+                buffer_info=SimpleNamespace(buffers=[buffer]),
+            )
+            for layer, buffer in ((1, mirror), (4, owned))
+        ]
+        self.assertEqual(pool.get_contiguous_buf_infos()[0], [owned.data_ptr()])
+        self.assertEqual(pool.get_kv_layer_ids(), [4])
+
     def test_checkpoint_pages_alias_complete_rings_and_exclude_trailing_rows(self):
         for dtype in (torch.float16, torch.bfloat16, torch.float32):
             with self.subTest(dtype=dtype):
@@ -234,6 +265,42 @@ class TestV41KVPoolLayouts(CustomTestCase):
             )
             self.assertEqual(view.stride(1), bpt)
             self.assertEqual(view.stride(0), pool.bytes_per_page_padded)
+
+    def test_pp_draft_entries_follow_the_empty_target_request_state_slot(self):
+        from sglang.srt.disaggregation.base.conn import StateType
+        from sglang.srt.mem_cache.static_kv_storage import _static_state_entries
+
+        ratios, sources = [0, 2, 1, 0], [1, 2]
+        target = self.make_pool(
+            ratios, sources, KVLayout.V41, start_layer=2, end_layer=4
+        )
+        decode = self.make_pool(ratios, sources, KVLayout.V41)
+        draft = self.make_pool([0, 0], [], KVLayout.V41)
+        draft.swa_valid_from = torch.zeros(16, dtype=torch.int64)
+
+        def entries(pool):
+            return _static_state_entries(
+                pool,
+                draft_token_to_kv_pool=draft,
+                total_kv_layers=len(ratios),
+                state_pool=None,
+            )
+
+        prefill_entries, decode_entries = entries(target), entries(decode)
+        expected = [
+            StateType.SWA,
+            StateType.DSV4_REQUEST_STATE,
+            StateType.SWA,
+            StateType.REQUEST_ROW,
+        ]
+        for layout in (prefill_entries, decode_entries):
+            self.assertEqual(
+                [entry.state_type for entry in layout.wire_entries], expected
+            )
+            self.assertEqual(len(layout.regions["state2"].ptrs), 2)
+        self.assertFalse(prefill_entries.regions["state1"].ptrs)
+        self.assertEqual(decode_entries.regions["state1"].layer_ids, (1,))
+        self.assertIsNone(target.request_state_transfer_indices(0, 5))
 
     def test_root_inventory_keeps_pp_owners_and_excludes_empty_groups(self):
         pool = self.make_pool(

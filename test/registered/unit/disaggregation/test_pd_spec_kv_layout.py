@@ -11,13 +11,18 @@ from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 
+from sglang.srt.disaggregation.base.conn import StateType
 from sglang.srt.disaggregation.common.conn import (
     CommonKVBootstrapServer,
     CommonKVManager,
     PrefillServerInfo,
 )
 from sglang.srt.disaggregation.common.negotiation import negotiate_versions
-from sglang.srt.disaggregation.utils import get_spec_kv_layout
+from sglang.srt.disaggregation.utils import (
+    get_dsv41_spec_layout,
+    get_spec_kv_layout,
+    state_wire,
+)
 from sglang.test.test_utils import CustomTestCase, published_topology
 
 PAGE = 64
@@ -95,6 +100,58 @@ def route(server):
 
 
 class TestSpecKVLayout(CustomTestCase):
+    def test_dsv41_mooncake_pp_accepts_draftless_stage_and_different_tp(self):
+        with published_topology(
+            speculative_algorithm="DSPARK",
+            speculative_num_draft_tokens=5,
+            disaggregation_transfer_backend="mooncake",
+        ):
+            args = SimpleNamespace(
+                mla_compression_ratios=[0, 2, 1],
+                state_types=[StateType.SWA, StateType.DSV4_REQUEST_STATE],
+            )
+            draftless = get_dsv41_spec_layout(args)
+            draftless_wire = state_wire(args)
+            args.state_types.extend((StateType.SWA, StateType.REQUEST_ROW))
+            owner = get_dsv41_spec_layout(args)
+            owner_wire = state_wire(args)
+        self.assertIsNotNone(draftless)
+        self.assertEqual(draftless, owner)
+
+        for pp_size, prefill_tp, remote, error in (
+            (2, 4, draftless, None),
+            (2, 3, draftless, "size to divide the other"),
+            (1, 4, draftless, "requires the same TP size"),
+            (2, 4, {**draftless, "num_draft_tokens": 4}, "num_draft_tokens"),
+        ):
+            with self.subTest(pp_size=pp_size, error=error):
+                manager = decode_manager(DSPARK)
+                manager.kv_args.state_types = args.state_types
+                manager.is_mla_backend = True
+                manager.transfer_backend = "mooncake"
+                manager.attn_tp_size = 8
+                manager.dsv41_spec_layout = owner
+                with patch(
+                    "sglang.srt.disaggregation.common.conn.requests.get",
+                    return_value=prefill_info(
+                        DSPARK,
+                        pp_size=pp_size,
+                        attn_tp_size=prefill_tp,
+                        dsv41_spec_layout=remote,
+                        state_wires=[draftless_wire, owner_wire]
+                        if pp_size == 2
+                        else None,
+                        state_wire=owner_wire if pp_size == 1 else None,
+                    ),
+                ):
+                    if error:
+                        with self.assertRaisesRegex(RuntimeError, error):
+                            manager.try_ensure_parallel_info("prefill:8998")
+                    else:
+                        self.assertTrue(
+                            manager.try_ensure_parallel_info("prefill:8998")
+                        )
+
     def test_only_prefill_injected_draft_kv_publishes_a_layout(self):
         for algorithm in (None, "EAGLE", "NEXTN"):
             with self.subTest(algorithm=algorithm):
