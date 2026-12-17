@@ -787,6 +787,12 @@ class WeightCacheDaemon:
                 f"Serving {len(self.state_entries)} tensors via "
                 f"{self.transport_backend.name} transport"
             )
+            extra = {}
+            if current_platform.is_npu():
+                from .npu_vmm import NpuVmmTransportBackend
+
+                if isinstance(self.transport_backend, NpuVmmTransportBackend):
+                    extra["client_tgid"] = req.get("client_tgid")
             self.transport_backend.send_fetch_state_response(
                 conn,
                 config=self.config,
@@ -797,6 +803,7 @@ class WeightCacheDaemon:
                 # addresses) dangle.
                 pid=os.getpid(),
                 preloaded_weights_bytes=self.preloaded_weights_bytes,
+                **extra,
             )
 
         elif req.get("type") == "ping":

@@ -634,14 +634,17 @@ class WeightCacheModelLoader(BaseModelLoader):
             )
 
             engine_config = msgspec.to_builtins(spec)
-            send_msg(
-                sock,
-                {
-                    "type": "fetch_state",
-                    "protocol_version": PROTOCOL_VERSION,
-                    "config": engine_config,
-                },
-            )
+            fetch_req = {
+                "type": "fetch_state",
+                "protocol_version": PROTOCOL_VERSION,
+                "config": engine_config,
+            }
+            if current_platform.is_npu() and announced_transport == VMM_FD_BACKEND:
+                from .npu_vmm import get_npu_bare_tgid
+
+                fetch_req["client_tgid"] = get_npu_bare_tgid()
+
+            send_msg(sock, fetch_req)
             result = recv_msg(sock)
 
             status = result.get("status")
