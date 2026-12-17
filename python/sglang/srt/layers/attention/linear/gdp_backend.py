@@ -20,6 +20,7 @@ last update. The conv input row is packed Householder-major as
 
 from __future__ import annotations
 
+import itertools
 from typing import Optional
 
 import msgspec
@@ -45,6 +46,7 @@ from sglang.srt.model_executor.forward_batch_info import (
 )
 from sglang.srt.model_executor.model_runner import ModelRunner
 from sglang.srt.runtime_context import mamba_cache_chunk_size
+from sglang.srt.utils.device import async_h2d, async_h2d_tensor
 
 
 def gdp_split_conv_output(
@@ -311,7 +313,7 @@ def build_gdp_track_plan(
     device = cache_indices.device
 
     def rows_tensor(rows: list[int]) -> Optional[torch.Tensor]:
-        return torch.tensor(rows, dtype=torch.int64).to(device) if rows else None
+        return async_h2d(rows, dtype=torch.int64, device=device) if rows else None
 
     def slots(rows):
         idx = rows_tensor(rows)
@@ -344,12 +346,16 @@ def build_gdp_track_plan(
                 second_lens.append(length - cut)
 
         def cu(lens):
-            return torch.tensor([0] + lens, dtype=torch.int32).cumsum(0).to(device)
+            return async_h2d(
+                list(itertools.accumulate(lens, initial=0)),
+                dtype=torch.int32,
+                device=device,
+            )
 
-        first_tokens = torch.cat(first).to(device)
-        first_cu = cu(first_lens).to(torch.int32)
-        second_tokens = torch.cat(second).to(device)
-        second_cu = cu(second_lens).to(torch.int32)
+        first_tokens = async_h2d_tensor(torch.cat(first), device)
+        first_cu = cu(first_lens)
+        second_tokens = async_h2d_tensor(torch.cat(second), device)
+        second_cu = cu(second_lens)
     split_rows = list(split)
     pre_src, pre_dst = slots(pre)
     post_src, post_dst = slots(post)
