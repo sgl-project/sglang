@@ -222,6 +222,7 @@ class ElasticEPStateManager:
                 cls._poll_faults = cls._poll_faults_nixl
             elif get_exec().moe.moe_a2a_backend == "mooncake":
                 cls._on_scale = cls._on_scale_mooncake
+                cls._poll_faults = cls._poll_faults_mooncake
 
             inst.ep_join_rank_offset = get_parallel().ep_join_rank_offset
             if get_exec().moe.is_ep_joiner:
@@ -484,6 +485,13 @@ class ElasticEPStateManager:
         from sglang.srt.layers.moe.token_dispatcher.nixl import NixlEPBuffer
 
         NixlEPBuffer.poll_rank_faults()
+
+    @staticmethod
+    def _poll_faults_mooncake() -> None:
+        from sglang.srt.layers.moe.token_dispatcher.mooncake import EPBuffer
+
+        if EPBuffer.is_elastic_ep_enabled():
+            EPBuffer.poll_rank_faults()
 
     @classmethod
     def get_inactive_ranks(cls) -> tuple[int, ...]:

@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import logging
+import time
 from dataclasses import dataclass
 from enum import Enum, auto
 from typing import NamedTuple, Optional
@@ -11,7 +12,9 @@ import torch.distributed as dist
 from sglang.srt.distributed.utils import get_global_tcp_store
 from sglang.srt.elastic_ep.elastic_ep import (
     ElasticEPStateManager,
+    beat_heartbeat,
     nixl_wired_barrier_via_store,
+    read_heartbeats,
 )
 from sglang.srt.environ import envs
 from sglang.srt.eplb.expert_distribution import get_global_expert_distribution_recorder
@@ -32,8 +35,13 @@ from sglang.srt.runtime_context import (
     should_use_elastic_mooncake_ep,
 )
 from sglang.srt.utils import get_int_env_var
+from sglang.srt.utils.device import is_device_stream_capturing
 
 logger = logging.getLogger(__name__)
+
+_FAULT_POLL_INTERVAL_S = 1.0  # Captured graph replays run no Python.
+_FAULT_POLL_SETTLE_S = 30.0  # A width must hold this long before its marks are read.
+_FAULT_HEARTBEAT_STALE_S = 10.0  # An unchanged peer tick counts as stopped.
 
 
 class MooncakeDispatchOutput(NamedTuple):
@@ -89,9 +97,118 @@ class EPBuffer:
                 scale_to=None,
                 dispatch_ep_size=None,
                 reuse_graphs=False,
+                mask_buffer=None,
+                mask_width=None,
+                mask_settled_at=0.0,
+                mask_cleared=False,
+                last_fault_poll=0.0,
+                heartbeats={},
+                held_marks=set(),
             )
             buffers["mooncake_ep_state"] = state
         return state
+
+    @classmethod
+    def _clear_marks(cls, buffer, n: int, live) -> None:
+        """Erase wiring marks, keeping retired ranks masked."""
+        for rank in range(n):
+            if live is not None and not int(live[rank]):
+                continue
+            try:
+                buffer.update_mask_buffer(rank, False)
+            except Exception:
+                # The local rank and unconnected ranks refuse an unmask.
+                logger.debug(
+                    "[Elastic EP][mooncake] could not clear the mark on rank %d",
+                    rank,
+                    exc_info=True,
+                )
+
+    @classmethod
+    def poll_rank_faults(cls) -> None:
+        """Retire transport-marked peers whose heartbeats have stopped."""
+        state = cls._state()
+        if not state.elastic_ep or state.buffer is None:
+            return
+        inst = ElasticEPStateManager.instance()
+        if inst is None or inst.active_ranks is None:
+            return
+        # The query synchronizes device work, and a pending resize owns the mask.
+        if is_device_stream_capturing(inst.active_ranks.device):
+            return
+        if ElasticEPStateManager.is_scale_pending():
+            return
+        n = ElasticEPStateManager.get_data_plane_ep_size()
+        if not n or state.connected_ep_size is None:
+            return
+        width = (state.connected_ep_size, n)
+        now = time.monotonic()
+        if state.mask_width != width:
+            state.mask_width = width
+            state.mask_settled_at = now
+            state.mask_cleared = False
+            state.held_marks.clear()
+            # Nobody beats while a scale is pending, so old ticks would all read stale.
+            state.heartbeats.clear()
+            return
+        if state.mask_buffer is None:
+            state.mask_buffer = torch.zeros(
+                inst.active_ranks.numel(),
+                dtype=torch.int32,
+                device=inst.active_ranks.device,
+            )
+        if not state.mask_cleared:
+            # A peer that really is gone will be marked again by its next combine.
+            if now - state.mask_settled_at < _FAULT_POLL_SETTLE_S:
+                return
+            cls._clear_marks(state.buffer, n, inst.active_ranks_cpu)
+            state.mask_cleared = True
+            state.last_fault_poll = now
+            return
+        if now - state.last_fault_poll < _FAULT_POLL_INTERVAL_S:
+            return
+        if now - state.last_fault_poll > _FAULT_HEARTBEAT_STALE_S:
+            # This rank paused, so every peer tick reads old too: start the window over.
+            state.heartbeats.clear()
+        state.last_fault_poll = now
+        state.buffer.query_mask_buffer(state.mask_buffer)
+        marks = state.mask_buffer[:n].tolist()
+
+        beat_heartbeat()
+        suspects = [rank for rank in range(n) if marks[rank]]
+        for rank, tick in read_heartbeats(suspects).items():
+            seen = state.heartbeats.get(rank)
+            if seen is None or seen[0] != tick:
+                state.heartbeats[rank] = (tick, now)
+
+        marked = sum(marks)
+        if marked * 2 >= n:
+            logger.warning(
+                "[Elastic EP][mooncake] %d of %d ranks masked by the transport; "
+                "too many to be peers failing, so retiring none of them",
+                marked,
+                n,
+            )
+            return
+
+        for rank in suspects:
+            # A mark alone can partition a cohort; the peer must also stop beating.
+            _, since = state.heartbeats.get(rank, (0, now))
+            if now - since < _FAULT_HEARTBEAT_STALE_S:
+                if rank not in state.held_marks:
+                    state.held_marks.add(rank)
+                    logger.warning(
+                        "[Elastic EP][mooncake] rank %d masked by the transport "
+                        "but still running; leaving it in the active mask",
+                        rank,
+                    )
+                continue
+            logger.warning(
+                "[Elastic EP][mooncake] rank %d masked by the transport; "
+                "retiring it from the active mask",
+                rank,
+            )
+            inst.active_ranks[rank].zero_()
 
     @classmethod
     def get_existing_buffer(cls):
@@ -305,14 +422,6 @@ class _MooncakeEPDispatcherImpl:
                 "with EP support to run SGLang with Mooncake EP."
             )
         self._elastic_ep = EPBuffer.is_elastic_ep_enabled()
-        self._elastic_state = (
-            ElasticEPStateManager.instance() if self._elastic_ep else None
-        )
-        self._mask_buffer = (
-            torch.empty_like(self._elastic_state.active_ranks)
-            if self._elastic_state is not None
-            else None
-        )
         self.group = group
         self.router_topk = router_topk
         self.permute_fusion = permute_fusion
@@ -452,13 +561,6 @@ class _MooncakeEPDispatcherImpl:
 
     def combine_b(self, hidden_states, event, hook):
         hook() if self.return_recv_hook else event.current_stream_wait()
-        if self._elastic_ep and self._elastic_state is not None:
-            buffer = self._get_buffer()
-            buffer.query_mask_buffer(self._mask_buffer)
-            rank_bound = EPBuffer.get_dispatch_ep_size()
-            self._elastic_state.active_ranks[:rank_bound].copy_(
-                1 - self._mask_buffer[:rank_bound]
-            )
         return hidden_states
 
     def _combine_core(
