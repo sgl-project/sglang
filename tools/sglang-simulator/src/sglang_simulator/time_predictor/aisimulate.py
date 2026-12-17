@@ -1,5 +1,4 @@
 import json
-import os
 from functools import lru_cache
 from pathlib import Path
 
@@ -300,14 +299,7 @@ class AISimulateTimePredictor(InferTimePredictor):
                 }
 
         if systems_paths is None:
-            roots = os.environ.get("AISIM_SYSTEMS_PATH") or os.environ.get(
-                "AICONFIGURATOR_SYSTEMS_PATH"
-            )
-            systems_paths = (
-                [p for p in roots.split(os.pathsep) if p]
-                if roots
-                else list(get_systems_paths())
-            )
+            systems_paths = list(get_systems_paths())
         fpm_config = dict(
             model=model.model_path,
             system=hw.name,

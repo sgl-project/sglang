@@ -485,8 +485,12 @@ Supported predictors:
 | `ml` | A trained sklearn-compatible batch or grouped-step latency model. |
 | `replay` | Exact or nearest-neighbor batch-composition replay. |
 
-Relative predictor paths are resolved from the simulator configuration location.
-Environment variables in paths use `${NAME}` syntax.
+AISimulate uses the SDK's bundled systems data by default. To override it,
+set `systems_paths` (a list of systems roots) or `database_path` (a single root).
+For a relative `database_path`, the simulator searches the working directory
+first, then the configuration file's directory and its parents.
+Relative AISimulate `systems_paths` and `tune_observations` use the configuration
+file's directory. Environment variables in AISimulate paths use `${NAME}` syntax.
 
 ## Collect baselines and train an ML predictor
 

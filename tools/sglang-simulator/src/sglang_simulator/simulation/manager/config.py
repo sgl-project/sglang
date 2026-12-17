@@ -16,6 +16,9 @@ def _ais_path(key: str, value: str) -> str:
     if not isinstance(value, str) or not value.strip():
         raise ValueError(f"predictor.{key} requires a non-empty path string")
     path = Path(os.path.expandvars(value)).expanduser()
+    if key == "database_path":
+        # The legacy search leaves missing paths relative. Anchor those below.
+        path = Path(ConfigManager.resolve_config_relative_path(str(path)) or path)
     if not path.is_absolute():
         path = Path(Envs.config_path()).resolve().parent / path
     return str(path)
@@ -89,7 +92,7 @@ class ConfigManager:
 
     @classmethod
     def resolve_config_relative_path(cls, path: str | None) -> str | None:
-        """Resolve predictor assets without depending on the process cwd."""
+        """Search the working directory first, then the config directory and its parents."""
         if not path or Path(path).is_absolute():
             return path
 

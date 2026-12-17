@@ -122,9 +122,11 @@ python -m aisimulate_core.sdk.fpm_dataset /path/to/manifest.json PROFILE_KEY --c
 ```
 
 With aisim 0.16, use the same arguments with `python -m aisim_core.sdk.fpm_dataset`.
-If you omit both `systems_paths` and `database_path`, the adapter checks
-`AISIM_SYSTEMS_PATH`, then `AICONFIGURATOR_SYSTEMS_PATH`, then the SDK defaults.
-Separate multiple environment paths with the platform path separator.
+If you omit both `systems_paths` and `database_path`, the simulator uses the
+roots returned by the SDK's `get_systems_paths()`. By default this points to
+the systems data bundled with AISimulate. To use a custom root, set
+`systems_paths` explicitly, for example `["${AISIM_SYSTEMS_PATH}"]` for a
+single directory.
 
 The manifest and profile key must match your deployment; see the bundled
 [DeepSeek-V4.1 TP4 example](https://github.com/ai-dynamo/aisimulate/blob/v0.13.0/python/aisimulate/src/aisimulate_core/systems/profiles/dsv41_fpm/four_gpu_hf_dataset.json).
@@ -157,8 +159,12 @@ separate profile. Missing data or out-of-domain queries raise errors.
 - `database_path` is an alias for a single-entry `systems_paths`. Setting both
   fails with an explicit error. Each path in these settings and
   `tune_observations` must be a nonempty string. The adapter expands `~` and
-  environment variables and resolves relative paths from the configuration
-  file's directory.
+  environment variables. For a relative `database_path`, it looks for an
+  existing path in the working directory first, then in the configuration
+  file's directory and its parents. If no match exists, the SDK receives
+  the absolute path based on the configuration file's directory.
+  Relative `systems_paths` entries and `tune_observations` always use the
+  configuration file's directory.
 - `enable_oom_check` accepts only `false` (or omitted); `true` is unsupported.
 - `workload_distribution` cannot be passed through this predictor and fails
   with a specific error. Latency estimation uses the SDK's `power_law` default

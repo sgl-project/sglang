@@ -255,6 +255,37 @@ def test_ais_config_paths(engine, tmp_path, monkeypatch):
     assert engine.call_args.args[0]["systems_paths"] == [str(tmp_path / "profiles")]
 
 
+def test_ais_uses_sdk_roots_by_default(engine, tmp_path, monkeypatch):
+    from sglang_simulator.time_predictor import aisimulate as ais
+
+    sdk_roots = ais.get_systems_paths()
+    monkeypatch.setenv("AISIM_SYSTEMS_PATH", str(tmp_path / "env"))
+    monkeypatch.setenv("AICONFIGURATOR_SYSTEMS_PATH", str(tmp_path / "legacy"))
+    _aisimulate_predictor()
+    assert engine.call_args.args[0]["systems_paths"] == list(sdk_roots)
+
+
+def test_ais_database_path_lookup_order(engine, tmp_path, monkeypatch):
+    cwd = tmp_path / "launch"
+    config_dir = tmp_path / "configs"
+    cwd.mkdir()
+    config_dir.mkdir()
+    config = config_dir / "sim.json"
+    config.write_text("{}")
+    monkeypatch.chdir(cwd)
+    monkeypatch.setenv("SGLANG_SIMULATOR_CONFIG_PATH", str(config))
+
+    # Add matching roots in increasing priority for the legacy database_path.
+    for base in (tmp_path, config_dir, cwd):
+        root = base / "profiles"
+        root.mkdir()
+        _aisimulate_predictor(database_path="profiles")
+        assert engine.call_args.args[0]["systems_paths"] == [str(root)]
+
+    _aisimulate_predictor(systems_paths=["profiles"])
+    assert engine.call_args.args[0]["systems_paths"] == [str(config_dir / "profiles")]
+
+
 def test_null_scheduler_preserves_ais_validation(tmp_path, monkeypatch):
     from sglang_simulator.simulation.sglang.utils import resolve_scheduler_config
 
