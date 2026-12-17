@@ -41,6 +41,7 @@ _BONUS_DTYPE = torch.int64 if envs.SGLANG_PERFLL_STEP5A_BONUS_I64.get() else tor
 _STAGED_SEQ_LENS = envs.SGLANG_PERFLL_STEP5A_SEQ_LENS.get()
 # TOPX1 hang hunt (k3 real-verify warmup hang): log each new post-verify key state and each capture per rank
 _PV_DEBUG = os.environ.get("SGLANG_Q38_PV_DEBUG", "0") == "1"
+_S1_CHECK = os.environ.get("SGLANG_SAMP1_CHECK", "0") == "1"
 
 
 def simulated_acc_len_generator(seed: int) -> torch.Generator:
@@ -243,6 +244,7 @@ class EaglePostVerifyGraphs:
             os.environ.get("SGLANG_TAIL1_TOP20", "0"),
             # GLUE5: "0" = this arm's graphs leave the draft extend inputs to its runner (stock)
             os.environ.get("SGLANG_GLUE5_RSD1", "1"),
+            os.environ.get("SGLANG_SAMP1_FUSE", "0"),
         )
 
     def _make_slot(
@@ -349,41 +351,78 @@ class EaglePostVerifyGraphs:
             hidden_stream.wait_stream(main)
             with torch.cuda.stream(hidden_stream):
                 extend.hidden_states.copy_(slot.hidden)
-        predict, accept_lens, accept_index = _sample(slot)
-        new_seq_lens, bonus_tokens, commit_steps, draft_extend_inputs = (
-            prepare_verify_commit_outputs(
-                predict,
-                accept_index,
-                accept_lens,
-                slot.staged["seq_lens"],
-                num_draft_tokens=slot.tokens_per_request,
-                mamba_track_interval=slot.track_interval,
-                extend_layout=self._extend_layout,
-                extend_mrope=self._extend_mrope,
-                bonus_dtype=_BONUS_DTYPE,
-                **(
-                    {}
-                    if extend is None
-                    else dict(
-                        runner_inputs=extend,
-                        req_pool_indices=slot.staged["req_pool_indices"],
-                        track_indices=slot.staged.get("track_indices"),
-                        runner_write_window=slot.staged["write_window"],
-                    )
-                ),
-            )
+        # SAMP1 (SGLANG_SAMP1_FUSE): one request whose K1 ran defers chain_accept(finish) to K2, which also
+        # writes the commit outputs (with RS_D1, the extend runner's inputs too) and the next draft's window
+        pending = (
+            {}
+            if slot.num_requests == 1
+            and slot.tokens_per_request
+            and self._extend_layout
+            and os.environ.get("SGLANG_SAMP1_FUSE", "0") in ("1", "2")
+            else None
+        )
+        predict, accept_lens, accept_index = _sample(slot, pending)
+        s1 = bool(pending)
+        if s1:
+            from sglang.srt.speculative import sharded_topk_race as race
+
+            accept_lens, accept_index = race.s1_k2_outputs(pending)
+            commit_launch, window_launch = [], []
+            if race.SAMP1_CHECK:
+                pre = [pending[k].clone() for k in ("predict", "accept_index", "num_correct_drafts")]
+        commit = lambda p, ai, al, la: prepare_verify_commit_outputs(  # noqa: E731
+            p,
+            ai,
+            al,
+            slot.staged["seq_lens"],
+            num_draft_tokens=slot.tokens_per_request,
+            mamba_track_interval=slot.track_interval,
+            extend_layout=self._extend_layout,
+            extend_mrope=self._extend_mrope,
+            bonus_dtype=_BONUS_DTYPE,
+            launch_args=la,
+            **(
+                {}
+                if extend is None
+                else dict(
+                    runner_inputs=extend,
+                    req_pool_indices=slot.staged["req_pool_indices"],
+                    track_indices=slot.staged.get("track_indices"),
+                    runner_write_window=slot.staged["write_window"],
+                )
+            ),
+        )
+        stage = lambda nsl, la: perfll_step2.stage_next_draft(  # noqa: E731
+            slot.next_draft,
+            req_pool_indices=slot.staged["req_pool_indices"],
+            new_seq_lens=nsl,
+            req_to_token=self._step2.req_to_token,
+            num_steps=self._step2.num_steps,
+            window=self._step2.window,
+            seq_len_fill_value=self._step2.seq_len_fill_value,
+            launch_args=la,
+        )
+        new_seq_lens, bonus_tokens, commit_steps, draft_extend_inputs = commit(
+            predict, accept_index, accept_lens, commit_launch if s1 else None
         )
         if slot.next_draft is not None:
-            step2 = self._step2
-            perfll_step2.stage_next_draft(
-                slot.next_draft,
-                req_pool_indices=slot.staged["req_pool_indices"],
-                new_seq_lens=new_seq_lens,
-                req_to_token=step2.req_to_token,
-                num_steps=step2.num_steps,
-                window=step2.window,
-                seq_len_fill_value=step2.seq_len_fill_value,
+            stage(new_seq_lens, window_launch if s1 else None)
+        if s1:
+            race.s1_k2(
+                pending,
+                accept_lens,
+                accept_index,
+                commit_launch[0],
+                window_launch[0] if window_launch else None,
             )
+            race._s1_log(
+                "K2 ENGAGED",
+                sim=pending["simulated_acc_len"] is not None,
+                window=bool(window_launch),
+            )
+            if race.SAMP1_CHECK:
+                self._s1_check(pending, pre, commit, stage, accept_lens, accept_index, slot,
+                               (new_seq_lens, bonus_tokens, commit_steps, draft_extend_inputs), extend)
         if extend is not None:
             main.wait_stream(hidden_stream)
             draft_extend_inputs = (*draft_extend_inputs, extend)
@@ -396,6 +435,47 @@ class EaglePostVerifyGraphs:
             draft_extend_inputs,
             commit_steps,
         )
+
+    @staticmethod
+    def _s1_check(pending, pre, commit, stage, accept_lens, accept_index, slot, got, extend) -> None:
+        """SGLANG_SAMP1_CHECK: the served chain_accept(finish) + commit + window on the pre-K2 copies, compared on
+        the device with K2's outputs (no sync). K2's outputs are snapshotted first: the window, and with RS_D1 the
+        commit outputs and the extend runner's inputs, are the same buffers the served launches rewrite."""
+        from sglang.kernels.ops.speculative.eagle import chain_accept
+        from sglang.srt.speculative import sharded_topk_race as race
+
+        p2, a2, n2 = pre
+        nd = slot.next_draft
+        wnames = ("seq_lens", "positions", "mrope", "draft_out_cache_loc", "window")
+        wsnap = [] if nd is None else [getattr(nd, k).clone() for k in wnames if getattr(nd, k) is not None]
+        rnames = ("num_accept_tokens", "req_pool_indices", "out_cache_loc", "mamba_track_indices",
+                  "published_seq_lens")
+        rnames = () if extend is None else tuple(k for k in rnames if getattr(extend, k) is not None)
+        rsnap = [getattr(extend, k).clone() for k in rnames]
+        flat = lambda o: [t for t in _flatten(o) if isinstance(t, torch.Tensor)]  # noqa: E731
+        gsnap = [t.clone() for t in flat(got)]
+        mine = [pending["predict"], pending["num_correct_drafts"], accept_lens, accept_index]
+        sim = pending["simulated_acc_len"]
+        al2, ai2 = chain_accept(
+            predict=p2, accept_index=a2, num_correct_drafts=n2, candidates=pending["candidates"],
+            retrieve_index=a2, retrieve_next_token=a2, retrieve_next_sibling=a2, target_predict=None,
+            bonus_target=pending["bonus_target"], simulated_acc_len=sim,
+            real_draft_tokens=pending["real_draft_tokens"], verify=False, finish=True,
+        )
+        ref = commit(p2, ai2, al2, None)
+        if nd is not None:
+            stage(ref[0], None)
+        bad = torch.zeros((), dtype=torch.bool, device=accept_lens.device)
+        rf = flat(ref)
+        assert len(gsnap) == len(rf)
+        for a, b in zip(mine + gsnap, [p2, n2, al2, ai2] + rf):
+            bad = bad | (a != b).any()
+        if nd is not None:
+            for a, k in zip(wsnap, [k for k in wnames if getattr(nd, k) is not None]):
+                bad = bad | (a != getattr(nd, k)).any()
+        for a, k in zip(rsnap, rnames):
+            bad = bad | (a != getattr(extend, k)).any()
+        race._s1_count("k2", bad)
 
     def _commit(self, slot: SimpleNamespace, outputs: tuple) -> None:
         from sglang.srt.speculative.spec_utils import commit_mamba_states_after_verify
@@ -418,7 +498,15 @@ class EaglePostVerifyGraphs:
         )
 
 
-def _sample(slot: SimpleNamespace) -> tuple:
+def _flatten(o):
+    if isinstance(o, (tuple, list)):
+        for x in o:
+            yield from _flatten(x)
+    elif o is not None:
+        yield o
+
+
+def _sample(slot: SimpleNamespace, samp1_pending: Optional[dict] = None) -> tuple:
     """SGLang's eagle_sample over the slot's staged copies, with the injected
     acceptance length read on the device."""
     from sglang.srt.speculative.eagle_utils import eagle_sample
@@ -472,6 +560,7 @@ def _sample(slot: SimpleNamespace) -> tuple:
         uno_target_max_top_k=slot.max_top_k,
         simulated_acc_len=staged.get("sim_accept_len"),
         sparse_bonus_argmax=slot.max_top_k is not None,
+        samp1_pending=samp1_pending,
     )
 
 
@@ -566,6 +655,13 @@ class _PostVerifyGraphs:
             composed.launch()
         if host_trace.ENABLED:
             host_trace.gpu_mark(host_trace.PE)
+        if _S1_CHECK:
+            self._s1_n = getattr(self, "_s1_n", 0) + 1
+            if self._s1_n % 256 == 1:
+                from sglang.srt.speculative.sharded_topk_race import s1_check
+
+                logger.info("SAMP1_CHECK replays=%d %s", self._s1_n,
+                            " ".join(f"{k}={v.tolist()}" for k, v in s1_check.items()))
         if composed is None:
             self._main_done.record()
         elif composed.has_commit:

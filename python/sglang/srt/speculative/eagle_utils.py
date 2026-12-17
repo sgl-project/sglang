@@ -708,8 +708,11 @@ def eagle_sample(
     simulated_acc_len: Optional[torch.Tensor] = None,
     simulated_acc_len_rng: Optional[torch.Generator] = None,
     sparse_bonus_argmax: bool = False,
+    samp1_pending: Optional[dict] = None,
 ):
     """
+    samp1_pending (SAMP1, the post-verify graph body): a dict that, when SAMP1's K1 ran, gets the deferred
+    chain_accept(finish) arguments instead of the launch (accept_lens returned as None) for K2.
     Verify and find accepted tokens based on logits output and batch
     (which contains spec decoding information). simulated_acc_len: the injected
     acceptance length already drawn on the host, as a device int64 [1], so a CUDA
@@ -746,7 +749,7 @@ def eagle_sample(
     vocab_shard = (
         logits_output.next_token_logits_vocab_shard if _SHARDED_VERIFY else None
     )
-    race_target = race_amax = None
+    race_target = race_amax = s1_outs = None
     if (
         vocab_shard is not None
         and _race_sampling_on()
@@ -770,14 +773,62 @@ def eagle_sample(
             race_amax = torch.empty(
                 next_token_logits.shape[0], dtype=torch.int64, device=device
             )
-        race_target = race_target_tokens(
-            next_token_logits,
-            vocab_shard,
-            sampling_info,
-            verify_input.draft_token_num,
-            get_parallel().tp_group,
-            amax=race_amax,
+        from sglang.srt.speculative.sharded_topk_race import (
+            race_target_tokens_s1,
+            samp1_on,
         )
+
+        if (
+            samp1_on()
+            and bs == 1
+            and verify_input.draft_token_num == verify_input.max_tree_depth
+            and _chain_accept_applies(
+                verify_input=verify_input,
+                logits=next_token_logits,
+                simulated_acc_len=simulated_acc_len,
+                simulate_acc_len=SIMULATE_ACC_LEN,
+                simulate_acc_token_mode=SIMULATE_ACC_TOKEN_MODE,
+                watermark=watermark_state is not None
+                and sampling_info.has_watermark_candidates,
+            )
+        ):
+            # SAMP1 K1: the race's poll + final + chain_accept(verify) in one launch
+            s1_outs = _verify_outputs(
+                rows=next_token_logits.shape[0],
+                bs=bs,
+                depth=verify_input.max_tree_depth,
+                device=device,
+                packed=_PACKED_VERIFY_BCAST,
+                init=False,
+            )
+            race_target, s1_done = race_target_tokens_s1(
+                next_token_logits,
+                vocab_shard,
+                sampling_info,
+                verify_input.draft_token_num,
+                get_parallel().tp_group,
+                (
+                    s1_outs[0],
+                    s1_outs[1],
+                    s1_outs[2],
+                    verify_input.draft_token.reshape(bs, verify_input.draft_token_num),
+                    verify_input.retrieve_index,
+                    verify_input.retrieve_next_token,
+                    verify_input.retrieve_next_sibling,
+                ),
+                amax=race_amax,
+            )
+            if not s1_done:
+                s1_outs = None
+        else:
+            race_target = race_target_tokens(
+                next_token_logits,
+                vocab_shard,
+                sampling_info,
+                verify_input.draft_token_num,
+                get_parallel().tp_group,
+                amax=race_amax,
+            )
         if race_target is None:
             race_amax = None
     if (
@@ -903,14 +954,18 @@ def eagle_sample(
         and sampling_info.has_watermark_candidates,
     )
     fused_verify = chain and (greedy or sparse or vocab_shard is not None)
-    predict, accept_index, num_correct_drafts, verify_out = _verify_outputs(
-        rows=math.prod(predict_shape),
-        bs=bs,
-        depth=verify_input.max_tree_depth,
-        device=device,
-        packed=_PACKED_VERIFY_BCAST,
-        init=not fused_verify,
-    )
+    if s1_outs is not None:
+        assert fused_verify and race_target is not None
+        predict, accept_index, num_correct_drafts, verify_out = s1_outs
+    else:
+        predict, accept_index, num_correct_drafts, verify_out = _verify_outputs(
+            rows=math.prod(predict_shape),
+            bs=bs,
+            depth=verify_input.max_tree_depth,
+            device=device,
+            packed=_PACKED_VERIFY_BCAST,
+            init=not fused_verify,
+        )
 
     if topk_ids is not None:
         assert greedy or sparse, (
@@ -969,7 +1024,7 @@ def eagle_sample(
     elif race_target is not None:
         # Every rank drew the same targets (sharded top-k race): no broadcast.
         target_predict = race_target.reshape(bs, verify_input.draft_token_num)
-        if fused_verify:
+        if fused_verify and s1_outs is None:
             _chain_accept(
                 predict=predict,
                 accept_index=accept_index,
@@ -1248,6 +1303,18 @@ def eagle_sample(
                     target_predict = _target_argmax(
                         next_token_logits, vocab_shard, bonus_ids
                     ).reshape(bs, verify_input.draft_token_num)
+        if chain and s1_outs is not None and samp1_pending is not None:
+            # SAMP1 K2 runs this finish with the commit outputs and the draft window
+            samp1_pending.update(
+                predict=predict,
+                accept_index=accept_index,
+                num_correct_drafts=num_correct_drafts,
+                candidates=candidates,
+                bonus_target=target_predict,
+                simulated_acc_len=simulated_acc_len,
+                real_draft_tokens=SIMULATE_ACC_TOKEN_MODE == "real-draft-token",
+            )
+            return predict, None, accept_index
         if chain:
             accept_lens, accept_index = _chain_accept(
                 predict=predict,
@@ -1290,6 +1357,23 @@ def eagle_sample(
     # `num_correct_drafts` stays drafts-only inside this function; the returned
     # tensor includes the trailing/bonus token via out-of-place +1 so the
     # name no longer flips semantics mid-function (naming doc C2).
+    if (
+        accept_lens is None
+        and s1_outs is not None
+        and samp1_pending is not None
+        and watermark_state is None
+    ):
+        # SAMP1 K2: chain_accept(finish) writes accept_lens = num_correct_drafts + 1
+        samp1_pending.update(
+            predict=predict,
+            accept_index=accept_index,
+            num_correct_drafts=num_correct_drafts,
+            candidates=candidates,
+            bonus_target=None,
+            simulated_acc_len=None,
+            real_draft_tokens=False,
+        )
+        return predict, None, accept_index
     if accept_lens is None:
         accept_lens = num_correct_drafts + 1
     if watermark_state is not None and sampling_info.has_watermark_candidates:

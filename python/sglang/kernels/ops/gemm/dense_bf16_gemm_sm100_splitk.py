@@ -637,9 +637,13 @@ class SplitKDenseGemmKernel:
         stages = self.num_ab_stage
         if cutlass.const_expr(not is_a and self.use_pdl):
             cute.arch.griddepcontrol_wait()
+            # PDLR1 TAW (early_trigger == 2): release dependents only after this grid's own predecessor completed, so
+            # they cannot be resident (and prefetching) beside it
+            if cutlass.const_expr(self.early_trigger == 2):
+                cute.arch.griddepcontrol_launch_dependents()
         # SKEW1: release dependents before the weight loop, which blocks on bar_empty once k tiles exceed the stages
         # (i.e. on the activations). Scheduling only: dependents still griddepcontrol.wait for this grid's completion.
-        if cutlass.const_expr(is_a and self.use_pdl and self.early_trigger):
+        if cutlass.const_expr(is_a and self.use_pdl and self.early_trigger == 1):
             cute.arch.griddepcontrol_launch_dependents()
 
         empty_phase = cutlass.Int32(1)

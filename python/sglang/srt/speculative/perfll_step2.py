@@ -165,6 +165,7 @@ def stage_next_draft(
     num_steps: int,
     window: int,
     seq_len_fill_value: int,
+    launch_args=None,
 ) -> None:
     from sglang.kernels.ops.speculative.cache_locs import prepare_draft_window
 
@@ -180,6 +181,7 @@ def stage_next_draft(
         mrope=next_draft.mrope,
         draft_out_cache_loc=next_draft.draft_out_cache_loc,
         write_virtual=next_draft.window,
+        launch_args=launch_args,
     )
 
 

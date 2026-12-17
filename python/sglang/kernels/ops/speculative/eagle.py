@@ -226,8 +226,10 @@ def prepare_verify_commit_outputs(
     req_pool_indices=None,
     track_indices=None,
     runner_write_window=None,
+    launch_args=None,
 ):
-    """``extend_layout`` (SGLANG_PST_SPEC_EXTEND_LAYOUT, with ``num_draft_tokens``): the same
+    """``launch_args`` (SAMP1): a list that gets (args, kwargs) of the launch instead of the launch.
+    ``extend_layout`` (SGLANG_PST_SPEC_EXTEND_LAYOUT, with ``num_draft_tokens``): the same
     launch also writes ``prepare_draft_extend_layout(seq_lens, num_draft_tokens, extend_mrope)``,
     appended to the draft-extend inputs. ``bonus_dtype``: int64 for SGLANG_PERFLL_STEP5A_BONUS_I64,
     the dtype the relay and the next draft read. ``runner_inputs`` (SGLANG_PERFLL_RS_D1, with
@@ -305,7 +307,12 @@ def prepare_verify_commit_outputs(
         size = max(bs, predict.numel()) if num_draft_tokens else bs
         if layout is not None:
             size = max(size, bs * num_draft_tokens)
-        _verify_commit_outputs_kernel[(triton.cdiv(size, 128),)](
+        launch = (
+            _verify_commit_outputs_kernel[(triton.cdiv(size, 128),)]
+            if launch_args is None
+            else lambda *a, **k: launch_args.append((a, k))
+        )
+        launch(
             predict,
             accept_index,
             accept_lens,

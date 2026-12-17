@@ -18,6 +18,7 @@ served TP sum), stores the sum over the output in place and writes the marker ba
 from __future__ import annotations
 
 import functools
+import os
 
 import cuda.bindings.driver as _cuda
 import cutlass
@@ -530,7 +531,7 @@ def _get_compiled_pub(
     tactic: SplitKTactic,
     use_pdl: bool,
     leading_dims: tuple[int, int, int],
-    early_trigger: bool = False,
+    early_trigger: int = False,
     fuse: bool = False,
     rank: int = 0,
 ):
@@ -556,11 +557,16 @@ def _swap_c(t):
     return t.unsqueeze(0).transpose(-2, -1)
 
 
+def _trigger_mode():
+    """PDLR1 SGLANG_PDLR1_TAW=1 (read per call, q38_ab key): trigger-after-wait (mode 2), else SKEW1's bool."""
+    return 2 if os.environ.get("SGLANG_PDLR1_TAW", "0") == "1" else _base.splitk_early_trigger()
+
+
 def compile_pub(a, b, out, pdl: bool, tactic: SplitKTactic, fuse: bool = False, rank: int = 0):
     """Compile (outside graph capture) the publish (or, with `fuse`, the AR1 F) variant for run_splitk_dense_pub."""
     tensors = _base._to_cute_swap(a, b, out, None)
     return _get_compiled_pub(
-        a.get_device(), a.dtype, tactic, pdl, tensors[4], _base.splitk_early_trigger(), bool(fuse), int(rank)
+        a.get_device(), a.dtype, tactic, pdl, tensors[4], _trigger_mode(), bool(fuse), int(rank)
     )
 
 
@@ -580,7 +586,7 @@ def run_splitk_dense_pub(a, b, out, pdl: bool, tactic: SplitKTactic, peers, own=
     with torch.cuda.device(a.device):
         tensors = _base._to_cute_swap(a, b, out, None)
         compiled = _get_compiled_pub(
-            a.get_device(), a.dtype, tactic, pdl, tensors[4], _base.splitk_early_trigger(), own is not None,
+            a.get_device(), a.dtype, tactic, pdl, tensors[4], _trigger_mode(), own is not None,
             int(rank) if own is not None else 0,
         )
         pts = [_base._from_dlpack_dynamic(_swap_c(p), tensors[4][2]) for p in (views if own is not None else

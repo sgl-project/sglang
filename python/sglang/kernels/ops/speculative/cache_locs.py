@@ -183,8 +183,10 @@ def prepare_draft_window(
     mrope: Optional[torch.Tensor] = None,
     draft_out_cache_loc: Optional[torch.Tensor] = None,
     write_virtual: Optional[torch.Tensor] = None,
+    launch_args: Optional[list] = None,
 ) -> None:
-    """The next draft's inputs and the iteration's write window in one launch over every
+    """``launch_args`` (SAMP1): a list that gets (args, kwargs) of the launch instead of the launch.
+    The next draft's inputs and the iteration's write window in one launch over every
     row of ``req_pool_indices`` (a graph's static batch): ``write_virtual`` [rows * window]
     gets each row's ``window`` req_to_token slots from its length, ``draft_out_cache_loc``
     [rows * num_steps] their first ``num_steps``, ``seq_lens_out`` / ``positions`` / the
@@ -199,7 +201,12 @@ def prepare_draft_window(
     for t in (seq_lens_out, positions, draft_out_cache_loc, write_virtual):
         assert t is None or (t.dtype == torch.int64 and t.is_contiguous())
     assert mrope is None or (mrope.dtype == torch.int64 and mrope.stride(1) == 1)
-    _prepare_draft_window_kernel[(rows,)](
+    launch = (
+        _prepare_draft_window_kernel[(rows,)]
+        if launch_args is None
+        else lambda *a, **k: launch_args.append((a, k))
+    )
+    launch(
         req_pool_indices,
         req_to_token,
         seq_lens,
