@@ -75,12 +75,13 @@ checkpoint directly from a model hub.
 
 ### Prefill-Decode (PD) disaggregation
 
-PD disaggregation separates inference into two stages running on different nodes:
+LLM inference has two stages: **Prefill** (P) processes the entire input prompt at once and is compute-bound,
+while **Decode** (D) generates tokens one at a time and is memory-bandwidth-bound.
 
-- **Prefill** (P): Processes the entire input prompt at once. Compute-bound.
-- **Decode** (D): Generates tokens one at a time. Memory-bandwidth-bound.
+- **PD Mixed**: Both stages run on the same set of nodes (unified scheduling).
+- **PD disaggregation**: Prefill and decode run as separate instances on different nodes.
 
-**PD Mixed**: Both stages run on the same set of nodes.
+In PD disaggregation, each deployment is described by how many prefill and decode nodes it uses:
 
 | Shorthand | Meaning                         |
 | --------- | ------------------------------- |
