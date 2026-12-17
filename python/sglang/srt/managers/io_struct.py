@@ -323,6 +323,10 @@ class GenerateReqInput:
     return_flat_raw_top_logprobs: bool = False
     # Return output top logprobs the same way, on the finished response only.
     return_flat_raw_output_top_logprobs: bool = False
+    # Return sampled output token logprobs and IDs as separate flat arrays.
+    return_flat_raw_output_token_logprobs: bool = False
+    # Encode the arrays as little-endian float32 and int32 base64 buffers.
+    return_flat_raw_output_token_logprobs_b64: bool = False
     # Base64-encode the flat arrays. Requires one of the two flags above.
     return_flat_raw_top_logprobs_b64: bool = False
     # Return output sampling masks as flat arrays plus row lengths instead of the
@@ -568,6 +572,23 @@ class GenerateReqInput:
                 "scoring: delimiter-sparse top logprob rows have no contiguous "
                 "position mapping."
             )
+        if self.return_flat_raw_output_token_logprobs_b64 and not (
+            self.return_flat_raw_output_token_logprobs
+        ):
+            raise ValueError(
+                "return_flat_raw_output_token_logprobs_b64 requires "
+                "return_flat_raw_output_token_logprobs."
+            )
+        if self.return_flat_raw_output_token_logprobs:
+            if self.stream or self.return_text_in_logprobs:
+                raise ValueError(
+                    "Flat output token logprobs do not support streaming or token text."
+                )
+            return_logprob = self.return_logprob
+            if not return_logprob or (
+                isinstance(return_logprob, list) and not all(return_logprob)
+            ):
+                raise ValueError("Flat output token logprobs require return_logprob.")
         if self.return_flat_raw_output_top_logprobs and self.stream:
             raise ValueError(
                 "return_flat_raw_output_top_logprobs is only set on the finished "
@@ -1193,6 +1214,12 @@ class GenerateReqInput:
             return_text_in_logprobs=self.return_text_in_logprobs,
             return_flat_raw_top_logprobs=self.return_flat_raw_top_logprobs,
             return_flat_raw_output_top_logprobs=self.return_flat_raw_output_top_logprobs,
+            return_flat_raw_output_token_logprobs=(
+                self.return_flat_raw_output_token_logprobs
+            ),
+            return_flat_raw_output_token_logprobs_b64=(
+                self.return_flat_raw_output_token_logprobs_b64
+            ),
             return_flat_raw_top_logprobs_b64=self.return_flat_raw_top_logprobs_b64,
             return_flat_raw_sampling_mask=self.return_flat_raw_sampling_mask,
             return_flat_raw_sampling_mask_b64=self.return_flat_raw_sampling_mask_b64,
