@@ -167,12 +167,11 @@ class FceFront(fe.FceTep):
         nv = _ldg(nct)
         e = _ldg(cte + Int64(tt) * 4)
         lim = _ldg(ctl + Int64(tt) * 4) - tt * TILE
-        pa = ld_global_v4(p2t + Int64(tt * TILE) * 4)
-        pb = ld_global_v4(p2t + Int64(tt * TILE + 4) * 4)
+        pv = [_ldg(p2t + Int64(tt * TILE + k) * 4) for k in range(TILE)]  # p2t is 8 B aligned at 5 rows
         if t4 < nv:
             mk = Int32(0)
             for k in cutlass.range_constexpr(TILE):
-                pk = pa[k] if k < 4 else pb[k - 4]
+                pk = pv[k]
                 if Int32(k) < lim:
                     mk = mk | (Int32(1) << pk)
             vinfo[t4] = e
