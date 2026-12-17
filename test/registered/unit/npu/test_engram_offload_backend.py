@@ -25,9 +25,11 @@ from sglang.srt.arg_groups.engram_config import (
     EngramPoolConfig,
     EngramReplication,
 )
+from sglang.srt.hardware_backend.npu.dsv4 import model_ops
 from sglang.srt.hardware_backend.npu.modules import engram_offload
 from sglang.srt.layers import engram as engram_mod
 from sglang.srt.layers.engram import EngramEmbedding, EngramLayout
+from sglang.srt.layers.quantization.modelslim.engram import table_dtype
 from sglang.test.test_utils import CustomTestCase
 
 _HEAD_DIM = 64
@@ -482,7 +484,7 @@ class TestBackendLifecycle(CustomTestCase):
             ),
         ):
             backend = engram_offload.NpuEngramOffloadBackend(
-                _LAYOUT, _HEAD_DIM, 9, {"format": "int8_sym"}
+                _LAYOUT, _HEAD_DIM, 9, torch.int8
             )
             holder = nn.Module()
             backend.install_params(holder)
@@ -509,9 +511,9 @@ class TestBackendLifecycle(CustomTestCase):
             self.assertIsNone(backend._buffers)
 
     def test_a3_uses_mapped_lookup_without_staging_buffers(self):
-        for storage in (None, {"format": "int8_sym"}):
+        for dtype in (torch.float8_e4m3fn, torch.int8):
             with (
-                self.subTest(storage=storage),
+                self.subTest(dtype=dtype),
                 _OffloadHarness(
                     joined_rank=1,
                     owners=[4, 6],
@@ -526,7 +528,7 @@ class TestBackendLifecycle(CustomTestCase):
                 manager = _open_manager()
                 manager._entity.get_mapped_pool = lambda: (0x280000000000, manager.slot)
                 backend = engram_offload.NpuEngramOffloadBackend(
-                    _LAYOUT, _HEAD_DIM, 9, storage
+                    _LAYOUT, _HEAD_DIM, 9, dtype
                 )
                 backend.install_params(nn.Module())
                 backend.finish_load("a3")
@@ -558,7 +560,7 @@ class TestBackendLifecycle(CustomTestCase):
                     701,
                     _HEAD_DIM,
                     FP8_BLOCK_SIZE,
-                    storage is None,
+                    dtype == torch.float8_e4m3fn,
                     impl="triton",
                 )
                 self.assertIsNone(backend._buffers)
@@ -678,7 +680,7 @@ class TestGatherEquivalence(CustomTestCase):
             ),
         ) as h:
             backend = engram_offload.NpuEngramOffloadBackend(
-                _LAYOUT, _HEAD_DIM, 5, {"format": "int8_sym"}
+                _LAYOUT, _HEAD_DIM, 5, torch.int8
             )
             holder = nn.Module()
             backend.install_params(holder)
@@ -748,9 +750,8 @@ class TestGatherEquivalence(CustomTestCase):
 
     def test_int8_codes_use_modelslim_format_without_fp8_conversion(self):
         with _OffloadHarness(joined_rank=1):
-            storage = {"format": "int8_sym"}
             backend = engram_offload.NpuEngramOffloadBackend(
-                _LAYOUT, _HEAD_DIM, 5, storage
+                _LAYOUT, _HEAD_DIM, 5, torch.int8
             )
             holder = nn.Module()
             backend.install_params(holder)
@@ -818,7 +819,8 @@ class TestGatherEquivalence(CustomTestCase):
                 patch.object(
                     engram_mod, "resolve_engram_config", return_value=EngramConfig()
                 ),
-                patch.object(engram_mod, "_needs_fp8_byte_view", return_value=True),
+                patch.object(engram_mod, "_get_model_ops", return_value=model_ops),
+                patch.object(model_ops, "needs_fp8_byte_gather", return_value=True),
                 patch.object(
                     engram_mod,
                     "get_parallel",
@@ -865,16 +867,16 @@ def _routing_patches(config, soc_version):
     """Simulate the device reported by torch_npu while constructing CPU modules."""
     with (
         patch.object(engram_mod, "resolve_engram_config", return_value=config),
-        patch.object(engram_mod, "is_npu", return_value=soc_version is not None),
+        patch.object(
+            engram_mod,
+            "_get_model_ops",
+            return_value=model_ops if soc_version is not None else None,
+        ),
         patch.object(
             engram_mod.torch,
             "npu",
             SimpleNamespace(get_soc_version=lambda: soc_version),
             create=True,
-        ),
-        patch(
-            "sglang.srt.hardware_backend.npu.utils.is_npu_arch35",
-            return_value=soc_version == 260,
         ),
         patch(
             "sglang.srt.hardware_backend.npu.utils.is_npu_arch22",
@@ -902,6 +904,27 @@ class TestPlacementRouting(CustomTestCase):
         "scale_shape": [_NUM_EMBEDDINGS, _HEAD_DIM // FP8_BLOCK_SIZE],
     }
 
+    def test_modelslim_int8_storage_is_per_layer(self):
+        from sglang.srt.layers.quantization.modelslim.modelslim import ModelSlimConfig
+
+        modules = {"layers.1.engram.embed": self._int8_storage}
+        cfg = ModelSlimConfig({"optional": {"embedding_storage": {"modules": modules}}})
+        rows, dim, native = _NUM_EMBEDDINGS, _HEAD_DIM, torch.float8_e4m3fn
+        with patch(
+            "sglang.srt.layers.quantization.modelslim.modelslim.is_npu",
+            return_value=True,
+        ):
+            self.assertEqual(
+                cfg.get_engram_table_dtype(1, rows, dim, native), torch.int8
+            )
+            self.assertEqual(cfg.get_engram_table_dtype(2, rows, dim, native), native)
+        with self.assertRaisesRegex(ValueError, "storage"):
+            table_dtype(self._int8_storage, rows + 1, dim, native)
+        with self.assertRaisesRegex(ValueError, "MXFP4"):
+            table_dtype(self._int8_storage, rows, dim, torch.uint8)
+        with self.assertRaisesRegex(ValueError, "divisible"):
+            table_dtype(self._int8_storage, rows, dim + 1, native)
+
     def test_mxfp4_offload_rejected_before_pool_allocation(self):
         config = EngramConfig(placement=EngramPlacement.CPU)
         with (
@@ -914,7 +937,7 @@ class TestPlacementRouting(CustomTestCase):
                     _HEAD_DIM,
                     5,
                     column_bounds=(0, _NUM_EMBEDDINGS),
-                    mxfp4=True,
+                    weight_dtype=torch.uint8,
                     layout=_LAYOUT,
                 )
             self.assertIsNone(engram_offload._MANAGER)
@@ -926,7 +949,9 @@ class TestPlacementRouting(CustomTestCase):
             5,
             column_bounds=(0, _NUM_EMBEDDINGS),
             layout=_LAYOUT,
-            storage=storage,
+            weight_dtype=table_dtype(
+                storage, _NUM_EMBEDDINGS, _HEAD_DIM, torch.float8_e4m3fn
+            ),
         )
 
     def test_a2_host_uva_maps_int8_shard(self):
