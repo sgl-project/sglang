@@ -190,6 +190,18 @@ class DSparkWorkerV2(BaseSpecWorker):
     def weight_update_runners(self) -> list[tuple[str, "ModelRunner"]]:
         return [("draft", self.draft_model_runner)] if self._hosts_draft else []
 
+    def refresh_weight_copies(self) -> None:
+        if not self._hosts_draft:
+            return
+
+        from sglang.srt.models.dspark import _refresh_mxfp8_weight_cache
+        from sglang.srt.models.dspark_mla import MLADSparkModel
+
+        if isinstance(self.draft_model, MLADSparkModel):
+            head = self.draft_model.lm_head
+            if head is not None:
+                _refresh_mxfp8_weight_cache(weight=head.weight, owner=head)
+
     def __init__(
         self,
         server_args: ServerArgs,

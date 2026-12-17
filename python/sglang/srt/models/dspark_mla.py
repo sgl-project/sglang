@@ -583,7 +583,7 @@ class MLADSparkModel(DSparkDraftMixin, MistralDSparkMLADraftModel):
             if target_hidden_is_projected
             else self.project_target_hidden(target_hidden)
         )
-        stacked_kv_a_weight = getattr(self, "_stacked_kv_a_weight", None)
+        stacked_kv_a_weight = self._stacked_kv_a_weight
         latent_pe_all = (
             None
             if stacked_kv_a_weight is None
@@ -593,7 +593,7 @@ class MLADSparkModel(DSparkDraftMixin, MistralDSparkMLADraftModel):
                 lambda x: F.linear(x, stacked_kv_a_weight),
             )
         )
-        kv_a_width = getattr(self, "_stacked_kv_a_width", 0)
+        kv_a_width = self._stacked_kv_a_width
         for i, layer in enumerate(self.layers):
             attn = layer.self_attn
             if latent_pe_all is not None:
