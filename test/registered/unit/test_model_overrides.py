@@ -2000,8 +2000,19 @@ class TestStep5Overrides(CustomTestCase):
 
     def test_fp8_kv_cache_is_accepted(self):
         self._overrides(kv_cache_dtype="fp8_e4m3")
+        self._overrides(
+            kv_cache_dtype="fp8_e4m3", speculative_draft_kv_cache_dtype="fp8_e4m3"
+        )
         with self.assertRaisesRegex(ValueError, "--kv-cache-dtype"):
             self._overrides(kv_cache_dtype="fp8_e5m2")
+        with self.assertRaisesRegex(ValueError, "--quantization-param-path"):
+            self._overrides(
+                kv_cache_dtype="fp8_e4m3", quantization_param_path="/tmp/scales.json"
+            )
+        with self.assertRaisesRegex(ValueError, "--speculative-draft-kv-cache-dtype"):
+            self._overrides(
+                kv_cache_dtype="fp8_e4m3", speculative_draft_kv_cache_dtype="bf16"
+            )
 
     def test_eplb_is_rejected_at_startup(self):
         with self.assertRaisesRegex(ValueError, "--enable-eplb"):
