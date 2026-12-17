@@ -745,6 +745,7 @@ class TestSizing(CustomTestCase):
                 "max_total_tokens": None,
                 "max_running_requests": None,
                 "max_mamba_cache_size": None,
+                "mamba_cache_size_from_max_running_requests": False,
                 "mamba_full_memory_ratio": 0.9,
                 "page_size": 1,
                 "chunked_prefill_size": 4096,
