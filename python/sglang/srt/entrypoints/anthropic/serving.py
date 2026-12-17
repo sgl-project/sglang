@@ -171,6 +171,24 @@ def _block_types(request: AnthropicMessagesRequest) -> set[str]:
     return types
 
 
+def _content_has_video(content: Any) -> bool:
+    """Whether a content list carries a ``video`` block, tool results included."""
+    if not isinstance(content, list):
+        return False
+    for block in content:
+        if isinstance(block, dict):
+            block_type = block.get("type")
+            nested = block.get("content")
+        else:
+            block_type = getattr(block, "type", None)
+            nested = getattr(block, "content", None)
+        if block_type == "video":
+            return True
+        if block_type == "tool_result" and _content_has_video(nested):
+            return True
+    return False
+
+
 def _without_cleared_messages(
     request: AnthropicMessagesRequest,
 ) -> AnthropicMessagesRequest:
@@ -461,6 +479,14 @@ class AnthropicServing:
         anthropic_request = _declare_inline_tools(
             _without_cleared_messages(anthropic_request)
         )
+        if _content_has_video(anthropic_request.system):
+            raise ValueError("video blocks are not supported in system content")
+        for index, message in enumerate(anthropic_request.messages):
+            if message.role != "user" and _content_has_video(message.content):
+                raise ValueError(
+                    "video blocks are only supported in user messages; "
+                    f"messages.{index} has role {message.role!r}"
+                )
         block_types = _block_types(anthropic_request)
         if "tool_removal" in block_types:
             raise ValueError(
@@ -512,6 +538,38 @@ class AnthropicServing:
 
             return None
 
+        def _convert_anthropic_video_source_to_openai_part(
+            source: Any,
+        ) -> Optional[dict]:
+            # Same shape handling as the image helper: typed blocks arrive as
+            # pydantic models, nested tool_result items as raw dicts.
+            if isinstance(source, BaseModel):
+                source = source.model_dump(exclude_none=True)
+            if not isinstance(source, dict):
+                return None
+
+            # Only inline Base64 MP4 is accepted; URL sources would reach the
+            # Chat video loader as a remote fetch.
+            if source.get("type") != "base64":
+                raise ValueError(
+                    "video source must be inline base64 video/mp4; "
+                    f"got {source.get('type')!r}"
+                )
+            media_type = source.get("media_type")
+            if media_type not in (None, "video/mp4"):
+                raise ValueError(
+                    f"video source media_type must be video/mp4; got {media_type!r}"
+                )
+            data = source.get("data") or ""
+            if not data:
+                raise ValueError("video source data must not be empty")
+            return {
+                "type": "video_url",
+                "video_url": {
+                    "url": f"data:video/mp4;base64,{data}",
+                },
+            }
+
         def _convert_tool_result_content(
             content: Any,
         ) -> tuple[list[Union[str, list[dict]]], str]:
@@ -542,6 +600,12 @@ class AnthropicServing:
                         )
                         if image_part is not None:
                             tool_content_parts.append(image_part)
+                    elif item_type == "video":
+                        tool_content_parts.append(
+                            _convert_anthropic_video_source_to_openai_part(
+                                item.get("source")
+                            )
+                        )
                     elif item_type == "tool_reference":
                         # Anthropic uses `tool_name`; the SGLang chat template
                         # matches on `name`. Translate at the boundary.
@@ -761,6 +825,11 @@ class AnthropicServing:
                     )
                     if image_part is not None:
                         content_parts.append(image_part)
+
+                elif block.type == "video" and block.source:
+                    content_parts.append(
+                        _convert_anthropic_video_source_to_openai_part(block.source)
+                    )
 
                 elif block.type == "search_result":
                     search_text = _text_from_search_result(block.model_dump())
@@ -1777,6 +1846,16 @@ class AnthropicServing:
                 tool_choice=request.tool_choice,
                 output_config=request.output_config,
             )
+            if _content_has_video(request.system) or any(
+                _content_has_video(message.content) for message in request.messages
+            ):
+                # The text encoder would count the video placeholders only, so
+                # reject instead of undercounting.
+                raise ValueError(
+                    "count_tokens does not support video content; send the "
+                    "request to /v1/messages to let the multimodal processor "
+                    "expand the video"
+                )
             chat_request = self._convert_to_chat_completion_request(messages_request)
         except asyncio.CancelledError:
             raise

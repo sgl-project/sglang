@@ -398,6 +398,129 @@ class TestAnthropicServing(unittest.TestCase):
         self.assertEqual(anthropic_response.usage.output_tokens, 2)
         self.assertEqual(anthropic_response.usage.cache_read_input_tokens, 4)
 
+    def test_video_block_converts_to_chat_video_url(self):
+        data = "AAAAIGZ0eXBpc29tAAACAGlzb21pc28y"
+        request = self._anthropic_request(
+            stream=False,
+            messages=[
+                {
+                    "role": "user",
+                    "content": [
+                        {"type": "text", "text": "before"},
+                        {
+                            "type": "video",
+                            "source": {
+                                "type": "base64",
+                                "media_type": "video/mp4",
+                                "data": data,
+                            },
+                        },
+                        {"type": "text", "text": "after"},
+                    ],
+                }
+            ],
+        )
+
+        chat_request = self._serving()._convert_to_chat_completion_request(request)
+        content = chat_request.model_dump(exclude_none=True)["messages"][0]["content"]
+
+        self.assertEqual(
+            [part["type"] for part in content], ["text", "video_url", "text"]
+        )
+        self.assertEqual(
+            content[1]["video_url"]["url"], f"data:video/mp4;base64,{data}"
+        )
+
+    def test_tool_result_video_is_forwarded(self):
+        data = "AAAAIGZ0eXBpc29tAAACAGlzb21pc28y"
+        request = self._tool_result_request(
+            [
+                {"type": "text", "text": "clip"},
+                {
+                    "type": "video",
+                    "source": {
+                        "type": "base64",
+                        "media_type": "video/mp4",
+                        "data": data,
+                    },
+                },
+            ]
+        )
+
+        chat_request = self._serving()._convert_to_chat_completion_request(request)
+        tool_message = [
+            message
+            for message in chat_request.model_dump(exclude_none=True)["messages"]
+            if message["role"] == "tool"
+        ][0]
+
+        self.assertEqual(tool_message["content"][0], {"type": "text", "text": "clip"})
+        self.assertEqual(tool_message["content"][1]["type"], "video_url")
+        self.assertEqual(
+            tool_message["content"][1]["video_url"]["url"],
+            f"data:video/mp4;base64,{data}",
+        )
+
+    def test_video_block_is_rejected_outside_user_messages(self):
+        source = {
+            "type": "base64",
+            "media_type": "video/mp4",
+            "data": "AAAAIGZ0eXBpc29tAAACAGlzb21pc28y",
+        }
+        cases = [
+            {
+                "model": "test-model",
+                "max_tokens": 16,
+                "system": [{"type": "video", "source": source}],
+                "messages": [{"role": "user", "content": "hi"}],
+            },
+            {
+                "model": "test-model",
+                "max_tokens": 16,
+                "messages": [
+                    {"role": "user", "content": "hi"},
+                    {
+                        "role": "assistant",
+                        "content": [{"type": "video", "source": source}],
+                    },
+                ],
+            },
+        ]
+
+        for payload in cases:
+            with self.subTest(payload=payload):
+                with self.assertRaises(ValueError):
+                    self._serving()._convert_to_chat_completion_request(
+                        AnthropicMessagesRequest.model_validate(payload)
+                    )
+
+    def test_count_tokens_rejects_video(self):
+        request = AnthropicCountTokensRequest.model_validate(
+            {
+                "model": "test-model",
+                "messages": [
+                    {
+                        "role": "user",
+                        "content": [
+                            {
+                                "type": "video",
+                                "source": {
+                                    "type": "base64",
+                                    "media_type": "video/mp4",
+                                    "data": "AAAAIGZ0eXBpc29tAAACAGlzb21pc28y",
+                                },
+                            }
+                        ],
+                    }
+                ],
+            }
+        )
+
+        response = asyncio.run(self._serving().handle_count_tokens(request, object()))
+
+        self.assertEqual(response.status_code, 400)
+        self.assertIn("video", json.loads(response.body)["error"]["message"])
+
     def test_tool_result_search_result_content_is_flattened(self):
         request = AnthropicMessagesRequest.model_validate(
             {

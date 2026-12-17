@@ -1027,6 +1027,86 @@ class ResponseTemplateRequiredToolTestCase(CustomTestCase):
 
 
 class InputItemNormalizationTestCase(CustomTestCase):
+    def test_input_video_normalizes_to_chat_video_url(self):
+        normalized = OpenAIServingResponses._normalize_response_message_for_chat(
+            {
+                "role": "user",
+                "content": [
+                    {"type": "input_text", "text": "before"},
+                    {
+                        "type": "input_video",
+                        "input_video": {
+                            "url": "data:video/mp4;base64,AAAAIGZ0eXBpc29t"
+                        },
+                    },
+                    {"type": "input_text", "text": "after"},
+                ],
+            }
+        )
+
+        ChatCompletionRequest(model="test-model", messages=[normalized])
+        self.assertEqual(
+            [part["type"] for part in normalized["content"]],
+            ["text", "video_url", "text"],
+        )
+        self.assertEqual(
+            normalized["content"][1]["video_url"]["url"],
+            "data:video/mp4;base64,AAAAIGZ0eXBpc29t",
+        )
+
+    def test_input_video_accepts_a_bare_url(self):
+        normalized = OpenAIServingResponses._normalize_response_message_for_chat(
+            {
+                "role": "user",
+                "content": [
+                    {
+                        "type": "input_video",
+                        "input_video": "data:video/mp4;base64,AAAAIGZ0eXBpc29t",
+                    }
+                ],
+            }
+        )
+
+        ChatCompletionRequest(model="test-model", messages=[normalized])
+        self.assertEqual(
+            normalized["content"],
+            [
+                {
+                    "type": "video_url",
+                    "video_url": {"url": "data:video/mp4;base64,AAAAIGZ0eXBpc29t"},
+                }
+            ],
+        )
+
+    def test_function_call_output_keeps_input_video(self):
+        normalized = OpenAIServingResponses._normalize_response_message_for_chat(
+            {
+                "type": "function_call_output",
+                "call_id": "call_abc",
+                "output": [
+                    {"type": "input_text", "text": "Clip captured."},
+                    {
+                        "type": "input_video",
+                        "input_video": {
+                            "url": "data:video/mp4;base64,AAAAIGZ0eXBpc29t"
+                        },
+                    },
+                ],
+            }
+        )
+
+        ChatCompletionMessageGenericParam(**normalized)
+        self.assertEqual(
+            normalized["content"],
+            [
+                {"type": "text", "text": "Clip captured."},
+                {
+                    "type": "video_url",
+                    "video_url": {"url": "data:video/mp4;base64,AAAAIGZ0eXBpc29t"},
+                },
+            ],
+        )
+
     def test_function_call_output_keeps_media_parts(self):
         video = {"type": "video_url", "video_url": {"url": "https://x/clip.mp4"}}
         normalized = OpenAIServingResponses._normalize_response_message_for_chat(

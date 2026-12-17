@@ -309,6 +309,7 @@ def _should_emit_normal_text_as_message(
 _RESPONSE_OUTPUT = TypeAdapter(ResponsesResponse.model_fields["output"].annotation)
 _TOOL_OUTPUT_MEDIA_PART_TYPES = (
     "input_image",
+    "input_video",
     "image_url",
     "video_url",
     "audio_url",
@@ -2118,6 +2119,16 @@ class OpenAIServingResponses(OpenAIServingChat):
                     image_url_obj[key] = content_part[key]
             return {"type": "image_url", "image_url": image_url_obj}
 
+        if part_type == "input_video":
+            video_url = content_part.get("input_video")
+            if isinstance(video_url, str):
+                video_url = {"url": video_url}
+            elif isinstance(video_url, dict):
+                video_url = video_url.copy()
+            else:
+                return content_part
+            return {"type": "video_url", "video_url": video_url}
+
         if part_type == "text":
             return content_part
 
@@ -2139,15 +2150,16 @@ class OpenAIServingResponses(OpenAIServingChat):
     @classmethod
     def _tool_output_for_chat(cls, output: Any, *, keep_media: bool = True) -> Any:
         """``output`` may be a string or an array of content parts (OpenAI allows
-        both). Text-only arrays flatten to a string; arrays with images keep
-        their parts so the chat template renders the images. Without
+        both). Text-only arrays flatten to a string; arrays with images or videos
+        keep their parts so the chat template renders them. Without
         ``keep_media`` (a text-only model, where media validation would reject
         the images) every array flattens to its text."""
         if not isinstance(output, list):
             return output
         parts = [p for p in output if isinstance(p, dict)]
         if not keep_media or not any(
-            p.get("type") in ("input_image", "image_url") for p in parts
+            p.get("type") in ("input_image", "image_url", "input_video")
+            for p in parts
         ):
             return "".join(p.get("text", "") for p in parts)
         # Other parts keep only their text, as in the string path above, so
