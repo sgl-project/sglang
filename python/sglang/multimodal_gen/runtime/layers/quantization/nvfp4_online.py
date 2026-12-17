@@ -13,8 +13,10 @@ maximum.
 Linears outside the repeated transformer blocks (patch, text and timestep
 embedders, the final projection), the AdaLN modulation projections inside them,
 and the first and last block of each block list keep their checkpoint
-precision; ``default_exclusion_reason`` and ``keeps_edge_block`` document why.
-``--quantization-ignored-layers`` adds patterns on top of that rule.
+precision by default; ``default_exclusion_reason`` and ``keeps_edge_block``
+document why. Models that opt in via ``edge_blocks_mxfp8=True`` quantize the
+first and last block's eligible linears to MXFP8 on SM100+ on the per-tensor
+path. ``--quantization-ignored-layers`` adds patterns on top of that rule.
 """
 
 from __future__ import annotations
@@ -97,10 +99,12 @@ class NVFP4OnlineConfig(QuantizationConfig):
         ignored_layers: list[str] | None = None,
         default_exclusions: bool = True,
         per_token: bool | None = None,
+        edge_blocks_mxfp8: bool = False,
     ) -> None:
         super().__init__()
         self.ignored_layers = ignored_layers or []
         self.default_exclusions = default_exclusions
+        self.edge_blocks_mxfp8 = edge_blocks_mxfp8
         # Per-token activation scales need SM100/SM103 (CuTe-DSL FP4 GEMM).
         self.per_token = (
             current_platform.is_blackwell() if per_token is None else per_token
@@ -334,7 +338,8 @@ class NVFP4OnlineLinearMethod(ModelOptFp4LinearMethod):
             layer.nvfp4_online_quantized = False
             weight = layer.weight.data
             if (
-                weight.is_cuda
+                self.quant_config.edge_blocks_mxfp8
+                and weight.is_cuda
                 and torch.cuda.get_device_capability(weight.device)[0] >= 10
                 and weight.shape[0] % 16 == 0
             ):

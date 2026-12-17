@@ -232,8 +232,42 @@ class TestNVFP4OnlineGemm(unittest.TestCase):
         output_prequant, _ = layer(prequant)
         self.assertTrue(torch.equal(output, output_prequant))
 
-    def test_edge_block_uses_mxfp8_on_blackwell(self):
+    def test_edge_blocks_keep_bf16_by_default(self):
         config = NVFP4OnlineConfig(default_exclusions=True, per_token=False)
+        layers = [
+            ReplicatedLinear(
+                512,
+                256,
+                bias=False,
+                params_dtype=torch.bfloat16,
+                quant_config=config,
+                prefix=f"layers.{i}.proj",
+            ).cuda()
+            for i in range(3)
+        ]
+        weight = (torch.randn(256, 512, device="cuda") * 0.02).bfloat16()
+        x = torch.randn(64, 512, device="cuda").bfloat16()
+        for layer in layers:
+            layer.weight.data.copy_(weight)
+            layer.quant_method.process_weights_after_loading(layer)
+        for edge_idx in (0, 2):
+            self.assertFalse(layers[edge_idx].nvfp4_edge_mxfp8)
+            self.assertFalse(layers[edge_idx].nvfp4_online_quantized)
+            self.assertEqual(layers[edge_idx].weight.dtype, torch.bfloat16)
+            out_edge, _ = layers[edge_idx](x)
+            ref = torch.nn.functional.linear(x, weight)
+            self.assertTrue(torch.equal(out_edge, ref))
+        self.assertTrue(layers[1].nvfp4_online_quantized)
+        self.assertFalse(layers[1].nvfp4_edge_mxfp8)
+        self.assertEqual(
+            config.skipped["first or last block"],
+            ["layers.0.proj", "layers.2.proj"],
+        )
+
+    def test_edge_block_uses_mxfp8_on_blackwell_when_enabled(self):
+        config = NVFP4OnlineConfig(
+            default_exclusions=True, per_token=False, edge_blocks_mxfp8=True
+        )
         layers = [
             ReplicatedLinear(
                 512,

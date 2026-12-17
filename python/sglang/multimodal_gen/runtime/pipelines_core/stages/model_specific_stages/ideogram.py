@@ -449,7 +449,6 @@ class Ideogram4DenoisingStage(DenoisingStage):
         if runner is not None:
             call_kwargs.pop("output_start", None)
             call_kwargs.pop("step_cache", None)
-            call_kwargs.pop("enable_fused_qknorm_rope", None)
             # the BCG prompt padder pads the raw LLM features with the sequence
             return self._bcg_run(runner, call_kwargs, current_model)
         # project the request-constant LLM conditioning once per branch, then reuse it
@@ -710,7 +709,6 @@ class Ideogram46DenoisingStage(Ideogram4DenoisingStage):
         if runner is not None:
             call_kwargs.pop("output_start", None)
             call_kwargs.pop("step_cache", None)
-            call_kwargs.pop("enable_fused_qknorm_rope", None)
             return self._bcg_run(runner, call_kwargs, current_model)
         return current_model(**call_kwargs)
 
@@ -803,6 +801,7 @@ class Ideogram46DecodingStage(Ideogram4DecodingStage):
         ):
             return result
 
+        exact = getattr(batch, "quality", "lossless") == "exact"
         frames = []
         for frame in result.output:
             pixels = (
@@ -814,7 +813,7 @@ class Ideogram46DecodingStage(Ideogram4DecodingStage):
             if match_input_size and reference.size != image.size:
                 image = image.resize(reference.size, Image.Resampling.BICUBIC)
             if snapback and image.size == reference.size:
-                image = self._snapback(image, reference)
+                image = self._snapback(image, reference, exact=exact)
             frames.append(
                 torch.from_numpy(np.array(image)).permute(2, 0, 1).float() / 255
             )
@@ -822,7 +821,7 @@ class Ideogram46DecodingStage(Ideogram4DecodingStage):
         return result
 
     @staticmethod
-    def _snapback(image, reference):
+    def _snapback(image, reference, *, exact: bool = False):
         import cv2
 
         out = np.array(image, dtype=np.float32)
@@ -833,9 +832,13 @@ class Ideogram46DecodingStage(Ideogram4DecodingStage):
         alpha = np.clip(1 - dist / 60.0, 0, 1)
         alpha = (alpha**2 * (3 - 2 * alpha))[..., None]
         if changed.any():
-            # Reuse the Euclidean distance transform already computed for alpha
-            # instead of running an O(H*W*121^2) CPU morphological dilation.
-            ring = (dist > 0) & (dist <= 60.0)
+            if exact:
+                kernel = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (121, 121))
+                ring = cv2.dilate(changed, kernel).astype(bool) & ~changed.astype(bool)
+            else:
+                # Reuse the Euclidean distance transform already computed for alpha
+                # instead of running an O(H*W*121^2) CPU morphological dilation.
+                ring = (dist > 0) & (dist <= 60.0)
             if ring.sum() > 50:
                 lab = cv2.cvtColor(out / 255, cv2.COLOR_RGB2LAB)
                 ref_lab = cv2.cvtColor(ref / 255, cv2.COLOR_RGB2LAB)

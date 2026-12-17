@@ -36,6 +36,7 @@ from sglang.multimodal_gen.runtime.layers.attention import (
 from sglang.multimodal_gen.runtime.layers.linear import (
     ColumnParallelLinear,
     LinearBase,
+    LinearMethodBase,
     MergedColumnParallelLinear,
     ReplicatedLinear,
     RowParallelLinear,
@@ -79,7 +80,7 @@ _IDEOGRAM_ZERO_SHIFTS: dict[tuple[torch.device, torch.dtype, int], torch.Tensor]
 def _accepts_mxfp8_input(linear: nn.Module) -> bool:
     return (
         isinstance(linear, LinearBase)
-        and linear.quant_method is not None
+        and isinstance(linear.quant_method, LinearMethodBase)
         and linear.quant_method.accepts_mxfp8_input(linear)
     )
 
@@ -87,7 +88,7 @@ def _accepts_mxfp8_input(linear: nn.Module) -> bool:
 def _accepts_nvfp4_input(linear: nn.Module) -> bool:
     return (
         isinstance(linear, LinearBase)
-        and linear.quant_method is not None
+        and isinstance(linear.quant_method, LinearMethodBase)
         and linear.quant_method.accepts_nvfp4_input(linear)
     )
 
@@ -771,6 +772,13 @@ class Ideogram4Transformer2DModel(BaseDiT, LayerwiseOffloadableModuleMixin):
         **kwargs,
     ) -> None:
         super().__init__(config, hf_config, **kwargs)
+        if quant_config is not None and quant_config.get_name() == "nvfp4":
+            from sglang.multimodal_gen.runtime.layers.quantization.nvfp4_online import (
+                NVFP4OnlineConfig,
+            )
+
+            if isinstance(quant_config, NVFP4OnlineConfig):
+                quant_config.edge_blocks_mxfp8 = True
         cfg = self.config
         use_weight_only_fp8_linears = config.use_weight_only_fp8_linears
         self._use_model_dtype_for_rope = config.use_model_dtype_for_rope and (
@@ -915,7 +923,7 @@ class Ideogram4Transformer2DModel(BaseDiT, LayerwiseOffloadableModuleMixin):
             output_start is not None
             and 0 < output_start < x.shape[1]
             and not torch.compiler.is_compiling()
-            and not torch.cuda.is_current_stream_capturing()
+            and (not x.is_cuda or not torch.cuda.is_current_stream_capturing())
         )
         if prune_non_image:
             if step_cache is not None and "base_cond" in step_cache:
