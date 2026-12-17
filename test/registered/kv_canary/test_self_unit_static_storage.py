@@ -266,7 +266,7 @@ class TestStaticStorageOverRealPools(PoolPatcherHelper, CustomTestCase):
     def test_preshuffled_index_keys_require_hashing_off(self):
         pool = _dsa_pool(self.device)
         with mock.patch(
-            "sglang.srt.kv_canary.storage.static.aiter_can_use_preshuffle_paged_mqa",
+            "sglang.srt.layers.attention.dsa.utils.aiter_can_use_preshuffle_paged_mqa",
             return_value=True,
         ):
             with self.assertRaisesRegex(NotImplementedError, "preshuffled"):
@@ -301,9 +301,9 @@ class TestStaticStorageOverRealPools(PoolPatcherHelper, CustomTestCase):
         slot = pool.page_size + 1
         _seal_chain(band, slots=[slot], mode=RealKvHashMode.ALL)
         page = pool.index_key_cache.buffer[0][1]
-        page[pool.page_size * 128 + 4] ^= 1  # Second token's FP32 scale.
+        page[pool.page_size * _DSA_KEY_BYTES + 4] ^= 1  # Second token's FP32 scale.
         self.assertEqual(_reported_slots(band, slots=[slot]), [])
-        page[128] ^= 1  # First key byte of the same token.
+        page[_DSA_KEY_BYTES] ^= 1  # First key byte of the same token.
         self.assertEqual(_reported_slots(band, slots=[slot]), [slot])
 
 
@@ -387,8 +387,9 @@ def _vectorized_5d_pool(device) -> MHATokenToKVPool:
         return _mha_pool(device, page_size=8)
 
 
-# Index keys of 128 fp8 bytes per token; DSA pages hold 64 tokens on CUDA.
 _DSA_KWARGS = {"index_head_dim": 128, "kv_cache_dim": 96}
+# This fixture uses FP8 keys, one byte per element. Scales follow all keys.
+_DSA_KEY_BYTES = _DSA_KWARGS["index_head_dim"]
 _DSA_PAGE_SIZE = 64
 
 
@@ -539,8 +540,9 @@ def _token_bytes(view, slot: int) -> list[bytes]:
     if isinstance(view, MLAKVView):
         rows = [view.kv_buffer[0][slot]]
         if isinstance(view, DSATokenToKVPool):
-            keys = view.index_key_cache.buffer[0][page, : view.page_size * 128]
-            rows.append(keys.view(view.page_size, 128)[offset])
+            key_bytes = view.page_size * _DSA_KEY_BYTES
+            keys = view.index_key_cache.buffer[0][page, :key_bytes]
+            rows.append(keys.view(view.page_size, _DSA_KEY_BYTES)[offset])
     elif view.kv_cache_layout == "hnd":
         rows = [view.k_buffer[0][page, :, offset]]
     elif view.kv_cache_layout == "vectorized_5d":
@@ -694,7 +696,9 @@ def _segmented_cases(device) -> list[_SegmentedCase]:
     dsa = _dsa_pool(device)
 
     def index_key_rows(n: int) -> torch.Tensor:
-        return torch.randint(0, 256, (n, 128), dtype=torch.uint8, device=device)
+        return torch.randint(
+            0, 256, (n, _DSA_KEY_BYTES), dtype=torch.uint8, device=device
+        )
 
     def write_index_keys(slots: list[int], rows: torch.Tensor) -> None:
         dsa.set_index_k_scale_buffer(
