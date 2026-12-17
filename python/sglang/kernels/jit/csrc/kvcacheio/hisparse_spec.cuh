@@ -481,7 +481,9 @@ __device__ __noinline__ int32_t spec_claim_miss(
         }
         break;
       }
-      continue;
+      // A lost CAS already returned the winner. Reprobing this slot
+      // can exhaust the probe budget before visiting the last slot.
+      old = claimed;
     }
     if (static_cast<uint32_t>(old) == token_bits) {
       auto index_entry = atomicCAS(scratch_indices + hash_pos, 0ull, 0ull);
