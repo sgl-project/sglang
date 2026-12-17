@@ -181,5 +181,130 @@ def test_warm_restart_propagates_confirmed_reap_failure() -> None:
     assert not launched
 
 
+def test_warm_restart_daemon_refresh_failure_forces_rebuild_on_recovery() -> None:
+    """After a mid-refresh daemon failure, recovery onto the old digest must rebuild the daemon."""
+    teardown_states: list[bool] = []
+    refresh_calls: list[tuple[str, int, bool]] = []
+    fail_first = [True]
+
+    def _refresh(digest: str, gen: int) -> None:
+        refresh_calls.append((digest, gen, bool(teardown_states and teardown_states[-1])))
+        if fail_first[0]:
+            fail_first[0] = False
+            raise RuntimeError("new daemon failed to start")
+
+    old_sched_res = SimpleNamespace(
+        all_child_pids=[4001],
+        scheduler_procs=[SimpleNamespace(pid=4001)],
+    )
+    handles = WarmRestartHandles(
+        server_args=SimpleNamespace(tp_size=1),
+        init_tokenizer_manager_fn=lambda s, p: (
+            SimpleNamespace(server_status="Starting", max_req_len=0, max_req_input_len=0),
+            SimpleNamespace(),
+        ),
+        run_scheduler_process_fn=lambda *a: None,
+        run_detokenizer_process_fn=lambda *a: None,
+        scheduler_result=old_sched_res,
+        watchdog=SimpleNamespace(start=lambda: None, stop=lambda: None),
+        weight_tracker=WeightCacheGenerationTracker(active_weight_digest="wdig_A"),
+    )
+    new_sched_res = SimpleNamespace(
+        all_child_pids=[4002],
+        scheduler_procs=[SimpleNamespace(pid=4002)],
+        scheduler_infos=[{"max_req_len": 1024, "max_req_input_len": 1024}],
+        wait_for_ready=lambda deadline=None: None,
+    )
+    coord = WarmRestartCoordinator(
+        handles,
+        port_args_factory=lambda s: SimpleNamespace(),
+        launch_schedulers_fn=lambda s, p, fn: (new_sched_res, new_sched_res.scheduler_procs),
+        launch_detokenizers_fn=lambda **kw: ([], []),
+        watchdog_factory=lambda p, n: SimpleNamespace(start=lambda: None, stop=lambda: None),
+        set_global_state_fn=lambda *a: None,
+        server_up_status="Up",
+        refresh_weight_daemon_fn=_refresh,
+        kill_fn=lambda pid, sig: None,
+        reap_fn=lambda pid: None,
+        on_teardown_state_fn=teardown_states.append,
+    )
+
+    with pytest.raises(RuntimeError, match="new daemon failed"):
+        coord.warm_restart(
+            tree_digest="tB",
+            weight_digest="wdig_B",
+            forward_digest="fB",
+            reload_weights=False,
+            invalidate_graph_archive=True,
+        )
+    assert handles.weight_tracker.available is False
+    # Teardown guard was already cleared before refresh() ran.
+    assert refresh_calls == [("wdig_B", 1, False)]
+
+    # Recovery onto old digest A with reload_weights=False must NOT reuse dead daemon.
+    res = coord.warm_restart(
+        tree_digest="tA",
+        weight_digest="wdig_A",
+        forward_digest="fA",
+        reload_weights=False,
+        invalidate_graph_archive=True,
+    )
+    assert res["reused_weight_cache"] is False
+    assert handles.weight_tracker.available is True
+    assert handles.weight_tracker.active_weight_digest == "wdig_A"
+    assert len(refresh_calls) == 2 and refresh_calls[1][0] == "wdig_A"
+
+
+def test_warm_restart_wait_for_ready_timeout_terminates_candidates() -> None:
+    killed: list[int] = []
+    seen_deadlines: list[object] = []
+
+    def _timeout_ready(deadline=None):
+        seen_deadlines.append(deadline)
+        raise TimeoutError("scheduler hung")
+
+    old_sched_res = SimpleNamespace(
+        all_child_pids=[5001],
+        scheduler_procs=[SimpleNamespace(pid=5001)],
+    )
+    cand_sched_res = SimpleNamespace(
+        all_child_pids=[6001],
+        scheduler_procs=[SimpleNamespace(pid=6001)],
+        scheduler_infos=[],
+        wait_for_ready=_timeout_ready,
+    )
+    handles = WarmRestartHandles(
+        server_args=SimpleNamespace(tp_size=1),
+        init_tokenizer_manager_fn=lambda s, p: (SimpleNamespace(), SimpleNamespace()),
+        run_scheduler_process_fn=lambda *a: None,
+        run_detokenizer_process_fn=lambda *a: None,
+        scheduler_result=old_sched_res,
+        watchdog=SimpleNamespace(start=lambda: None, stop=lambda: None),
+        weight_tracker=WeightCacheGenerationTracker(active_weight_digest=""),
+    )
+    coord = WarmRestartCoordinator(
+        handles,
+        port_args_factory=lambda s: SimpleNamespace(),
+        launch_schedulers_fn=lambda s, p, fn: (cand_sched_res, cand_sched_res.scheduler_procs),
+        launch_detokenizers_fn=lambda **kw: ([SimpleNamespace(pid=6002)], ["detok"]),
+        watchdog_factory=lambda p, n: SimpleNamespace(start=lambda: None, stop=lambda: None),
+        set_global_state_fn=lambda *a: None,
+        server_up_status="Up",
+        kill_fn=lambda pid, sig: killed.append(pid),
+        reap_fn=lambda pid: None,
+    )
+    with pytest.raises(TimeoutError, match="scheduler hung"):
+        coord.warm_restart(
+            tree_digest="t1",
+            weight_digest="w1",
+            forward_digest="f1",
+            reload_weights=False,
+            invalidate_graph_archive=True,
+            deadline=1234.5,
+        )
+    assert seen_deadlines == [1234.5]
+    assert 6001 in killed and 6002 in killed
+
+
 if __name__ == "__main__":
     raise SystemExit(pytest.main([__file__, "-v"]))

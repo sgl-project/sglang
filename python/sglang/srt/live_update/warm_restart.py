@@ -26,14 +26,20 @@ class WeightCacheGenerationTracker:
 
     active_weight_digest: str
     generation: int = 0
+    available: bool = True
 
     def decide_reuse(
         self, *, candidate_weight_digest: str, reload_weights: bool
     ) -> tuple[bool, int]:
         """Return ``(reuse_existing_snapshot, effective_generation)``."""
-        if reload_weights or candidate_weight_digest != self.active_weight_digest:
+        if (
+            not self.available
+            or reload_weights
+            or candidate_weight_digest != self.active_weight_digest
+        ):
             self.generation += 1
             self.active_weight_digest = candidate_weight_digest
+            self.available = True
             return (False, self.generation)
         return (True, self.generation)
 
@@ -108,6 +114,7 @@ class WarmRestartCoordinator:
         rebuild_http_handlers_fn: Optional[Callable[[Any, Any], None]] = None,
         kill_fn: Callable[[int, int], None] = os.kill,
         reap_fn: Optional[Callable[[int], None]] = None,
+        on_teardown_state_fn: Optional[Callable[[bool], None]] = None,
     ) -> None:
         self._handles = handles
         self._port_args_factory = port_args_factory
@@ -120,6 +127,7 @@ class WarmRestartCoordinator:
         self._rebuild_http_handlers_fn = rebuild_http_handlers_fn
         self._kill_fn = kill_fn
         self._reap_fn = reap_fn
+        self._on_teardown_state_fn = on_teardown_state_fn
 
     @property
     def generation(self) -> int:
@@ -134,6 +142,17 @@ class WarmRestartCoordinator:
                 pids.append(proc_pid)
         return pids
 
+    def _terminate_with_guard(self, pids: Sequence[int]) -> list[int]:
+        if self._on_teardown_state_fn is not None:
+            self._on_teardown_state_fn(True)
+        try:
+            return terminate_worker_group_simultaneously(
+                pids, kill_fn=self._kill_fn, reap_fn=self._reap_fn
+            )
+        finally:
+            if self._on_teardown_state_fn is not None:
+                self._on_teardown_state_fn(False)
+
     def warm_restart(
         self,
         *,
@@ -142,6 +161,7 @@ class WarmRestartCoordinator:
         forward_digest: str,
         reload_weights: bool,
         invalidate_graph_archive: bool,
+        deadline: Optional[float] = None,
     ) -> dict[str, Any]:
         """Stop watchdog, SIGKILL old worker group simultaneously, respawn from updated
         ``SourceTree``, swap global ``TokenizerManager`` with ``ServerStatus.Up``, and re-arm watchdog."""
@@ -153,7 +173,7 @@ class WarmRestartCoordinator:
         )
         refresh = self._refresh_weight_daemon_fn
         if not reuse_wc and refresh is None:
-            if tracker.active_weight_digest:
+            if tracker.active_weight_digest or not tracker.available:
                 err = RuntimeError(
                     "WeightCacheDaemon refresh requires refresh_weight_daemon_fn"
                 )
@@ -165,9 +185,7 @@ class WarmRestartCoordinator:
             self._handles.watchdog.stop()
 
         old_pids = self.collect_old_worker_pids()
-        killed_pids = terminate_worker_group_simultaneously(
-            old_pids, kill_fn=self._kill_fn, reap_fn=self._reap_fn
-        )
+        killed_pids = self._terminate_with_guard(old_pids)
 
         # Allocate next worker generation and publish env BEFORE refreshing daemon or spawning workers!
         next_gen = self._handles.generation + 1
@@ -175,9 +193,14 @@ class WarmRestartCoordinator:
         os.environ["SGLANG_LIVE_UPDATE_WEIGHT_DIGEST"] = weight_digest
         os.environ["SGLANG_LIVE_UPDATE_WEIGHT_GEN"] = str(wc_gen)
         if not reuse_wc and refresh is not None:
+            # Mark daemon unavailable before tearing down the old daemon so recovery
+            # after a mid-refresh failure always rebuilds instead of reusing a dead daemon.
+            tracker.available = False
+            tracker.active_weight_digest = ""
             refresh(weight_digest, wc_gen)
             tracker.active_weight_digest = weight_digest
             tracker.generation = wc_gen
+            tracker.available = True
 
         sargs = self._handles.server_args
         new_port_args = self._port_args_factory(sargs)
@@ -201,7 +224,17 @@ class WarmRestartCoordinator:
                 sched_res.all_child_pids.append(dp_pid)
 
         new_tm, new_tpl = self._handles.init_tokenizer_manager_fn(sargs, new_port_args)
-        sched_res.wait_for_ready()
+        try:
+            if deadline is not None:
+                try:
+                    sched_res.wait_for_ready(deadline=deadline)
+                except TypeError:
+                    sched_res.wait_for_ready()
+            else:
+                sched_res.wait_for_ready()
+        except TimeoutError:
+            self._terminate_with_guard(self.collect_old_worker_pids())
+            raise
         sched_info = sched_res.scheduler_infos[0]
         if "max_req_len" in sched_info:
             new_tm.max_req_len = sched_info["max_req_len"]
