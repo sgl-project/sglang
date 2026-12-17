@@ -642,6 +642,15 @@ class UnifiedRadixCache(BasePrefixCache):
         # last restorable SWA window (see _record_storage_swa_gap).
         self._storage_swa_gap_end_by_reqid: dict[CacheRequestHandle, int] = {}
         self.ongoing_prefetch: dict[CacheRequestHandle, _OngoingPrefetch] = {}
+        self._inflight_prefetch_by_sig: dict[tuple, CacheRequestHandle] = {}
+        self._inflight_sig_by_leader: dict[CacheRequestHandle, tuple] = {}
+        self._coalesced_prefetch_leader: dict[
+            CacheRequestHandle, CacheRequestHandle
+        ] = {}
+        self._coalesced_prefetch_followers: dict[
+            CacheRequestHandle, set[CacheRequestHandle]
+        ] = {}
+        self._rate_limited_prefetch_reqs: set[CacheRequestHandle] = set()
         self._storage_prefetch_wait: dict[CacheRequestHandle, _StoragePrefetchWait] = {}
         # Rank-agreed L3-hit tokens not yet resolved as usable or unfulfilled.
         # Cache-mode entries survive L3->L2 until H2D succeeds or admission
@@ -3321,6 +3330,65 @@ class UnifiedRadixCache(BasePrefixCache):
         storage_hit_count -= storage_hit_count % self.page_size
         return storage_hit_count
 
+    def _ensure_prefetch_coalesce_state(self) -> None:
+        """Lazily initialize coalescing/rate-limit state for __new__ fixtures."""
+        if not hasattr(self, "_inflight_prefetch_by_sig"):
+            self._inflight_prefetch_by_sig = {}
+        if not hasattr(self, "_inflight_sig_by_leader"):
+            self._inflight_sig_by_leader = {}
+        if not hasattr(self, "_coalesced_prefetch_leader"):
+            self._coalesced_prefetch_leader = {}
+        if not hasattr(self, "_coalesced_prefetch_followers"):
+            self._coalesced_prefetch_followers = {}
+        if not hasattr(self, "_rate_limited_prefetch_reqs"):
+            self._rate_limited_prefetch_reqs = set()
+
+    def _prefetch_coalesce_sig(
+        self, last_host_node_id: NodeId, prefetch_key: RadixKey
+    ) -> Optional[tuple]:
+        media_identity = prefetch_key.media_identity
+        if (
+            getattr(media_identity, "boundaries", None)
+            or len(prefetch_key.token_ids) < self.page_size
+        ):
+            return None
+        return (
+            last_host_node_id,
+            prefetch_key.extra_key,
+            prefetch_key.cache_salt,
+            prefetch_key.request_cache_salt,
+            tuple(prefetch_key.token_ids[: self.page_size]),
+        )
+
+    def _detach_coalesced_follower(self, request: CacheRequestHandle) -> None:
+        self._ensure_prefetch_coalesce_state()
+        leader = self._coalesced_prefetch_leader.pop(request, None)
+        if leader is None:
+            return
+        followers = self._coalesced_prefetch_followers.get(leader)
+        if followers is not None:
+            followers.discard(request)
+            if not followers:
+                self._coalesced_prefetch_followers.pop(leader, None)
+
+    def _release_prefetch_leader(
+        self, leader: CacheRequestHandle, *, requeue_followers: bool
+    ) -> None:
+        self._ensure_prefetch_coalesce_state()
+        sig = self._inflight_sig_by_leader.pop(leader, None)
+        if sig is not None and self._inflight_prefetch_by_sig.get(sig) == leader:
+            del self._inflight_prefetch_by_sig[sig]
+        followers = self._coalesced_prefetch_followers.pop(leader, None)
+        if not followers:
+            return
+        for follower in followers:
+            self._coalesced_prefetch_leader.pop(follower, None)
+            if requeue_followers:
+                self.storage_prefetch_retries.refetch(follower.rid)
+
+    def rate_limited_prefetch_rids(self) -> set[str]:
+        return {req.rid for req in getattr(self, "_rate_limited_prefetch_reqs", ())}
+
     @rank_consensus(same_params=["request.rid", "len(new_input_tokens)"])
     def prefetch_from_storage(
         self,
@@ -3341,8 +3409,12 @@ class UnifiedRadixCache(BasePrefixCache):
         if not self.enable_storage or self.cache_controller is None:
             return
 
+        self._ensure_prefetch_coalesce_state()
         req_id = request.rid
         self.storage_prefetch_retries.cancel(req_id)
+        self._rate_limited_prefetch_reqs.discard(request)
+        if request in self._coalesced_prefetch_leader:
+            return None
         wait = self._storage_prefetch_wait.get(request)
         if wait is not None and wait.expired:
             return
@@ -3406,10 +3478,37 @@ class UnifiedRadixCache(BasePrefixCache):
             # spend the re-issue budget the admission-time device-hit-loss
             # re-query needs once the device match evicts while queued.
             return
+        coalesce_sig = None
+        stop_policy = getattr(self, "prefetch_stop_policy", "best_effort")
+        if not buffer_mode and stop_policy == "wait_complete":
+            coalesce_sig = self._prefetch_coalesce_sig(last_host_node_id, prefetch_key)
+            if coalesce_sig is not None:
+                leader = self._inflight_prefetch_by_sig.get(coalesce_sig)
+                if leader is not None and leader in self.ongoing_prefetch:
+                    leader_key = self.ongoing_prefetch[leader].prefetch_key
+                    check_len = min(
+                        len(prefetch_key.token_ids),
+                        len(leader_key.token_ids),
+                        max(self.page_size, self.prefetch_threshold),
+                    )
+                    if (
+                        check_len >= self.prefetch_threshold
+                        and prefetch_key.token_ids[:check_len]
+                        == leader_key.token_ids[:check_len]
+                    ):
+                        self._coalesced_prefetch_leader[request] = leader
+                        self._coalesced_prefetch_followers.setdefault(
+                            leader, set()
+                        ).add(request)
+                        return None
         if not buffer_mode and self.cache_controller.prefetch_rate_limited():
             stats["declined_rate_limited"] += 1
-            # Paced: the limiter clears as transfers finish, not on the next pass.
-            self.storage_prefetch_retries.poll_miss(req_id, storage_hit_end)
+            if stop_policy == "wait_complete" and self.ongoing_prefetch:
+                self._rate_limited_prefetch_reqs.add(request)
+                self.storage_prefetch_retries.refetch(req_id, storage_hit_end)
+            else:
+                # Paced: the limiter clears as transfers finish, not on the next pass.
+                self.storage_prefetch_retries.poll_miss(req_id, storage_hit_end)
             return
 
         # Buffer mode holds no tree state during the fetch: buffers are
@@ -3514,6 +3613,14 @@ class UnifiedRadixCache(BasePrefixCache):
             anchor_lock_params,
             comp_xfers,
         )
+        if (
+            not buffer_mode
+            and stop_policy == "wait_complete"
+            and coalesce_sig is not None
+            and coalesce_sig not in self._inflight_prefetch_by_sig
+        ):
+            self._inflight_prefetch_by_sig[coalesce_sig] = request
+            self._inflight_sig_by_leader[request] = coalesce_sig
         if buffer_mode:
             # The query reads no tree state; pinning across it would hold the
             # anchor cap for a storage round trip, so the pin waits for IO commit.
@@ -3759,6 +3866,22 @@ class UnifiedRadixCache(BasePrefixCache):
         if self._is_pp_ticketed(request):
             return self._check_pp_prefetch_progress(request)
 
+        self._ensure_prefetch_coalesce_state()
+        leader = self._coalesced_prefetch_leader.get(request)
+        if leader is not None:
+            leader_info = self.ongoing_prefetch.get(leader)
+            if leader_info is not None:
+                if leader_info.operation.is_terminated():
+                    self.check_prefetch_progress(leader)
+                else:
+                    return False
+            self._detach_coalesced_follower(request)
+
+        if request in self._rate_limited_prefetch_reqs:
+            if self.ongoing_prefetch:
+                return False
+            self._rate_limited_prefetch_reqs.discard(request)
+
         if request not in self.ongoing_prefetch:
             return True
 
@@ -3881,6 +4004,7 @@ class UnifiedRadixCache(BasePrefixCache):
 
         self.dec_host_lock_ref(last_host_node_id, anchor_lock_params)
         del self.ongoing_prefetch[request]
+        self._release_prefetch_leader(request, requeue_followers=False)
         self.cache_controller.prefetch_tokens_occupied -= len(prefetch_key)
 
         self.prefetch_loaded_tokens_by_reqid[request] = loaded_from_storage
@@ -4144,6 +4268,8 @@ class UnifiedRadixCache(BasePrefixCache):
 
     @rank_consensus(same_params=True)
     def _abandon_attempt(self, request: CacheRequestHandle) -> None:
+        self._detach_coalesced_follower(request)
+        self._rate_limited_prefetch_reqs.discard(request)
         rid = request.rid
         self._storage_prefetch_wait.pop(request, None)
         if self.linker is not None:
@@ -4193,6 +4319,7 @@ class UnifiedRadixCache(BasePrefixCache):
     ) -> None:
         """Drop an in-flight prefetch, releasing ``host_indices`` and ``extra_pools``."""
         info = self.ongoing_prefetch.pop(request)
+        self._release_prefetch_leader(request, requeue_followers=True)
         if info.anchor_lock_params is not None:
             self.dec_host_lock_ref(info.anchor_node_id, info.anchor_lock_params)
         if self.buffer_pipeline is not None:
