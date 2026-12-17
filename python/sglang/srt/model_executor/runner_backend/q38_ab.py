@@ -278,6 +278,8 @@ KEYS = {
     "SGLANG_Q38_FCE_TK": [("sglang.srt.layers.moe.moe_runner.q38_fce", "_TK", lambda v: v == "1")],
     # TEP8H vectorized pub (with FIN_F): q38_fce reads _VP per call (prepare); its runner key carries it
     "SGLANG_Q38_FCE_VPUB": [("sglang.srt.layers.moe.moe_runner.q38_fce", "_VP", lambda v: v == "1")],
+    # DRAFTX1: the draft-extend prune cut before o_proj (1) / HCPF in the extend with no prune (2); read per call
+    "SGLANG_DRAFTX1_PRUNE": [],
     # MOEC8 finalize F form: the LL engine publishes into the finalize rings, the folded finalize is reduce-only
     "SGLANG_Q38_FIN_F": [("sglang.srt.layers.moe.moe_runner.q38_fin_f", "_F", lambda v: v == "1")],
     "SGLANG_Q38_SHARED_GATE_EARLY": [("sglang.kernels.ops.moe.shared_expert_gate", "_EARLY", _b())],

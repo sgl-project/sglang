@@ -121,6 +121,7 @@ from sglang.srt.runtime_context import get_parallel, linear_attn_parallel_group
 from sglang.srt.utils import get_bool_env_var, is_hip, logger
 
 from sglang.kernels.ops.pdl_small import ENABLED as _PDL_SMALL
+from sglang.kernels.ops import q38_engaged as _q38e
 from sglang.srt.models import qwen4_exp_ple_gather as _ple_gather
 from sglang.srt.models import qwen4_exp_ple_codec as _ple_codec
 
@@ -150,6 +151,15 @@ _K14_EXTEND_PRUNE = get_bool_env_var("SGLANG_K14_DRAFT_EXTEND_PRUNE", "False")
 _L67_DRAFT_LAST = get_bool_env_var("SGLANG_Q38_DRAFT_EXTEND_LAST_ROW", "False")
 _K14_EXTEND_PRUNE = _K14_EXTEND_PRUNE or _L67_DRAFT_LAST
 _K14_LOGGED: set = set()
+
+
+def _draftx1_mode() -> int:
+    """SGLANG_DRAFTX1_PRUNE (read per call, q38_ab key), with the prune on and attention TP > 1 (the o_proj output still
+    owes its TP sum): 1 = cut before o_proj (gate partials joined, the HCPF attention fold re-armed at the kept rows), so
+    everything after attention runs the rows-1 forms; 2 = HCPF in the extend's read, no prune; 0 = the cut after o_proj."""
+    v = os.environ.get("SGLANG_DRAFTX1_PRUNE", "0")
+    return 1 if v == "1" else (2 if v == "2" else 0)
+
 
 _SPEC_GLUE = os.environ.get("SGLANG_Q38_SPEC_GLUE", "0").lower() in ("1", "true", "yes")
 if _SPEC_GLUE:
@@ -2264,9 +2274,11 @@ class Qwen4ExpLayerExtensionMixin:
             residual = self._add_ple_embedding(residual)
         prepared = self._hc_norms is not None and self.ple is None
         nextn = getattr(self, "_q38_mtp_is_nextn", False)
-        # DRAFTS1: not in a pruned draft extend (K14 cuts rows between this read and its write-back)
+        # DRAFTS1: not in a pruned draft extend (K14 cuts rows between this read and its write-back), unless DRAFTX1
+        # moves the cut before o_proj and re-arms the fold there (1) or turns the prune off (2)
+        dx1 = getattr(self, "_q38_dx1", 0)
         hcpf = _HCPF if prepared and (not nextn or (_hcpf_key("SGLANG_Q38_DRAFT_HCPF")
-                                                    and not getattr(self, "_q38_dext", False))) else None
+                                                    and (dx1 or not getattr(self, "_q38_dext", False)))) else None
         folded = (hcpf.mix(self._hc_norms.attn_input, self.attn_hyper_connection, self.mlp_hyper_connection)
                   if hcpf is not None else None)
         if folded is not None:  # LLHC2: the previous write-back was folded; this read is down' / up'
@@ -2279,7 +2291,8 @@ class Qwen4ExpLayerExtensionMixin:
                 out = entry[0], (residual, entry[1], entry[2])
             else:
                 out = self._attn_mix_served(residual, prepared)
-                if hcpf is not None and nextn:
+                # DRAFTX1 1: the cut gathers these partials on the current stream, so a side-stream gate is joined
+                if (hcpf is not None or dx1 == 1) and nextn:
                     _hcpf_join(self.attn_hyper_connection, out[1][2], residual.shape[0])
         if hcpf is not None:
             hcpf.arm("attn", out[1][0], out[1][2], self.mlp_hyper_connection)
@@ -3281,6 +3294,9 @@ class Qwen4ExpAttentionDecoderLayer(
             else:
                 gate = gate.reshape(gate.shape[0], -1) if gate.ndim == 3 else gate
                 attn_output = attn_output * torch.sigmoid(gate)
+        if getattr(self, "_q38_dx1", 0) == 1:
+            # DRAFTX1: K/V, index keys and the sparse-index capture are written for every row; o_proj and its TP sum on
+            attn_output = self._k14_keep_selected_rows(attn_output, forward_batch)  # need only the kept rows
         output, _ = self.o_proj(attn_output)
         if dcap is not None:
             current_stream.wait_stream(self.alt_stream)
@@ -3295,6 +3311,7 @@ class Qwen4ExpAttentionDecoderLayer(
     ):
         self._q38_dext = (_K14_EXTEND_PRUNE and self._q38_mtp_is_nextn
                           and forward_batch.forward_mode.is_draft_extend_v2())
+        self._q38_dx1 = _draftx1_mode() if self._q38_dext and get_parallel().attn_tp_size > 1 else 0
         hidden_states = self._prepare_attn_stage(
             hidden_states, forward_batch, kwargs.get("ple_batch")
         )
@@ -3305,8 +3322,11 @@ class Qwen4ExpAttentionDecoderLayer(
                 hidden_states=hidden_states,
                 forward_batch=forward_batch,
             )
-            if _K14_EXTEND_PRUNE and self._q38_mtp_is_nextn:
+            if _K14_EXTEND_PRUNE and self._q38_mtp_is_nextn and not self._q38_dx1:
                 hidden_states = self._k14_keep_selected_rows(hidden_states, forward_batch)
+            elif self._q38_dx1 == 2:
+                _q38e.log_captured("DRAFTX1_PRUNE", ("mode2", hidden_states.shape[0]), "sites mode2=1 (rows=%d)",
+                                   hidden_states.shape[0])
 
         hidden_states = self.attn_boundary.finish(hidden_states, forward_batch)
         return self._run_ffn_stage(hidden_states, forward_batch)
@@ -3321,13 +3341,17 @@ class Qwen4ExpAttentionDecoderLayer(
         state = self._hc_state
         rows = stream.residual.shape[0] if stream is not None and stream.residual is not None else -1
         selected = getattr(forward_batch, "_k14_attn_selected", False)
+        dx1 = getattr(self, "_q38_dx1", 0) == 1
         if _L67_DRAFT_LAST and forward_batch.forward_mode.is_draft_extend_v2():
-            refusal = self._l67_refusal(forward_batch, select, stream, state, rows)
+            refusal = self._l67_refusal(forward_batch, select, stream, state, rows, dx1)
             if refusal is not None:
                 key = ("refused", rows, refusal)
                 if key not in _K14_LOGGED:
                     _K14_LOGGED.add(key)
                     logger.info("L67_DRAFT_LAST_REFUSED rows=%d reason=%s", rows, refusal)
+                if dx1:
+                    _q38e.log_captured("DRAFTX1_PRUNE", ("refused", refusal, rows), "sites refused:%s=1 (rows=%d)",
+                                       refusal, rows)
                 if selected:
                     raise RuntimeError("K14: select_index-row attention without the matching stream gather")
                 return hidden_states
@@ -3376,6 +3400,12 @@ class Qwen4ExpAttentionDecoderLayer(
             if _L67_DRAFT_LAST and state.gate_partials is not None:
                 state.gate_partials = state.gate_partials.index_select(0, select)
         forward_batch._k14_pruned = True
+        if dx1:  # the cut sits before o_proj: the armed attention fold follows the rows (TP sum at the kept rows)
+            armed = _HCPF is not None and _HCPF.follow_rows(
+                "attn", rows, stream.residual, state.gate_partials, self.mlp_hyper_connection)
+            # M13 q38_engaged (ENG1 form): one line per rank and (HCPF state, rows), at the first captured call
+            _q38e.log_captured("DRAFTX1_PRUNE", ("cut", armed, rows), "sites cut=1 %s=1 (rows=%d kept=%d)",
+                               "hcpf_rearmed" if armed else "hcpf_served", rows, select.numel())
         dp_note = ""
         if _L67_DRAFT_LAST and getattr(forward_batch, "global_dp_buffer_len", None):
             dp_note = self._l67_shrink_dp_gather(forward_batch, select.numel())
@@ -3391,9 +3421,11 @@ class Qwen4ExpAttentionDecoderLayer(
             return gathered_hidden
         return hidden_states if selected else hidden_states.index_select(0, select)
 
-    def _l67_refusal(self, forward_batch, select, stream, state, rows):
+    def _l67_refusal(self, forward_batch, select, stream, state, rows, dx1=False):
         """Why the K14 prune cannot run on this batch (None when it can). Every input is the same on
-        all attention-DP ranks (graph row counts, the DP token lists, static config), so ranks agree."""
+        all attention-DP ranks (graph row counts, the DP token lists, static config), so ranks agree.
+        dx1 (DRAFTX1 cut before o_proj): _attn_mix joined any side-stream gate, so the partials need not be L1B's;
+        an armed HCPF attention fold must be able to re-arm at the kept rows."""
         if select is None:
             return "no_select_index"
         if getattr(forward_batch, "_q38_full_tail", False):
@@ -3415,12 +3447,15 @@ class Qwen4ExpAttentionDecoderLayer(
             from sglang.srt.layers import hyperconnection as _hcmod
 
             hc = self.attn_hyper_connection
-            if not (
+            if not dx1 and not (
                 _hcmod._HC_INJECT_NORM
                 and getattr(hc, "_jit_mix_ok", False)
                 and _hcmod._HC_INJECT_NORM_MIN_ROWS <= rows <= getattr(hc, "_splitk_mix_wide_max_rows", 0)
             ):
                 return "gate_not_l1b"
+        if dx1 and _HCPF is not None and _HCPF.wants("attn", rows) and not _HCPF.can_follow(
+                select.numel(), self.mlp_hyper_connection):
+            return "hcpf_kept_rows"
         if self._hc_norms is None:
             return "no_hc_norms"
         if self._hc_norms.attn_input is not None:

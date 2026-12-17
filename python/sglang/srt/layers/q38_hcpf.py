@@ -230,6 +230,26 @@ def wants(kind, rows) -> bool:
     return _arm is not None and _arm[0] == kind and _arm[1] == rows
 
 
+def can_follow(rows, next_hc) -> bool:
+    """DRAFTX1: an armed write-back can re-arm at `rows` (the rows a draft-extend prune keeps)."""
+    return LO <= rows <= HI and next_hc is not None and _next_ok(next_hc, rows)
+
+
+def follow_rows(kind, rows, R, part, next_hc) -> bool:
+    """DRAFTX1: a draft-extend prune cut this read's rows (`rows` -> R.shape[0]) before its write-back; the armed
+    write-back follows with the cut R / partials. True when re-armed in capture; eager calls compile, as arm does."""
+    if not torch.cuda.is_current_stream_capturing():
+        if can_follow(R.shape[0], next_hc):
+            arm(kind, R, part, next_hc)
+        return False
+    if not wants(kind, rows):
+        return False
+    arm(kind, R, part, next_hc)
+    if not wants(kind, R.shape[0]):
+        raise RuntimeError("DRAFTX1: an armed write-back could not follow the prune to the kept rows")
+    return True
+
+
 def warm_finalize(comm, top_k, wdtype):
     for npin in {K.NPIN, SLOTS}:
         for ge in K.ge_variants():
