@@ -1998,6 +1998,11 @@ class TestStep5Overrides(CustomTestCase):
         with self.assertRaisesRegex(ValueError, "triton"):
             self._overrides(attention_backend="triton", decode_attention_backend="fa4")
 
+    def test_fp8_kv_cache_is_accepted(self):
+        self._overrides(kv_cache_dtype="fp8_e4m3")
+        with self.assertRaisesRegex(ValueError, "--kv-cache-dtype"):
+            self._overrides(kv_cache_dtype="fp8_e5m2")
+
     def test_eplb_is_rejected_at_startup(self):
         with self.assertRaisesRegex(ValueError, "--enable-eplb"):
             self._overrides(enable_eplb=True)
