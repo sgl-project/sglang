@@ -36,18 +36,18 @@ from sglang.kernels.ops.attention.dsv4.wo_a import (
     can_use_fused_wo_a,
     fused_rope_wo_a_bf16,
 )
-from sglang.kernels.ops.attention.dsv4.wo_a_einsum_sm103 import (
-    can_use_wo_a_einsum_sm103,
-    is_wo_a_einsum_sm103_supported,
-    precompile_wo_a_einsum_sm103,
-    pretranspose_wo_a_weight_scales,
-    wo_a_einsum_mxfp8_sm103,
-)
 from sglang.kernels.ops.attention.flash_mla_sm120 import SM120_DECODE_MAX_TOKENS
 from sglang.kernels.ops.gemm.dsv4_wo_a import (
     wo_a_bf16_gemv,
     wo_a_bf16_small_batch,
     wo_a_bf16_small_batch_mxfp8,
+)
+from sglang.kernels.ops.gemm.dsv4_wo_a_einsum_sm103 import (
+    can_use_wo_a_einsum_sm103,
+    is_wo_a_einsum_sm103_supported,
+    precompile_wo_a_einsum_sm103,
+    pretranspose_wo_a_weight_scales,
+    wo_a_einsum_mxfp8_sm103,
 )
 from sglang.kernels.ops.quantization.fp8_group_major_quant_ue8m0 import (
     sglang_per_token_group_quant_fp8_dsv4_wo_a,

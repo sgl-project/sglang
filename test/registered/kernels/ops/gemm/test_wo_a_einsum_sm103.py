@@ -5,10 +5,10 @@ import sys
 import pytest
 import torch
 
-from sglang.kernels.ops.attention.dsv4 import wo_a_einsum_sm103 as wo
+from sglang.kernels.ops.gemm import dsv4_wo_a_einsum_sm103 as wo
 from sglang.test.ci.ci_register import register_cuda_ci
 
-register_cuda_ci(est_time=60, stage="base-b-kernel-unit", runner_config="4-gpu-b200")
+register_cuda_ci(est_time=60, stage="base-c", runner_config="4-gpu-gb300")
 
 sm103_only = pytest.mark.skipif(
     not torch.cuda.is_available() or not wo.is_wo_a_einsum_sm103_supported(),
