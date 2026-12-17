@@ -195,7 +195,14 @@ class SdsaAttnBackend(TRTLLMHAAttnBackend):
             dtype=torch.int32,
             device=forward_batch.seq_lens.device,
         )
-        requests = torch.repeat_interleave(batch, forward_batch.extend_seq_lens)
+        # With the host lengths known, output_size keeps repeat_interleave free of a
+        # device sync (it would wait for all queued GPU work before every extend).
+        lens_cpu = forward_batch.extend_seq_lens_cpu
+        requests = torch.repeat_interleave(
+            batch,
+            forward_batch.extend_seq_lens,
+            output_size=None if lens_cpu is None else sum(lens_cpu),
+        )
         # Positions are token indices (NoPE), so position + 1 keys are causal.
         context_lens = (forward_batch.positions + 1).to(torch.int32)
         return SdsaRows(requests=requests, context_lens=context_lens)
