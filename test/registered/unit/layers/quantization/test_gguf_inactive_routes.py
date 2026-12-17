@@ -68,33 +68,85 @@ class TestGgufInactiveRoutes(CustomTestCase):
         return packed, dense
 
     def test_loaded_expert_shards_are_materialized(self):
-        """Post-load processing must expose packed expert shards as usable weights."""
+        """An odd number of packed blocks must line up through load and live reload."""
         from sglang.srt.layers.moe.fused_moe_triton.layer import FusedMoE
 
-        with torch.device("cuda"):
-            layer = FusedMoE(
-                num_experts=2,
-                top_k=2,
-                hidden_size=32,
-                intermediate_size=32,
-                layer_id=0,
-                quant_config=GGUFConfig(),
-            )
-            # One Q4_0 block per row: 32 weights occupy 18 packed bytes.
-            packed = [
-                torch.arange(2 * rows * 18, dtype=torch.uint8).view(2, rows, 18)
-                for rows in (64, 32)
-            ]
-        for expert in range(2):
-            for param, weight, shard in (
-                (layer.w13_qweight, packed[0][expert, :32], "w1"),
-                (layer.w13_qweight, packed[0][expert, 32:], "w3"),
-                (layer.w2_qweight, packed[1][expert], "w2"),
+        # Q4_0 stores 32 channels in 18 bytes. Down has three input blocks.
+        qtype = torch.tensor(int(GGMLQuantizationType.Q4_0))
+        gate, up = torch.arange(2 * 192 * 18).byte().view(2, 192, 18).chunk(2, dim=1)
+        down = torch.arange(2 * 32 * 54).byte().view(2, 32, 54)
+        # Each rank owns the half-open block range [first, last).
+        cases = (
+            (1, 0, 0, 3),
+            (2, 0, 0, 1),
+            (2, 1, 1, 3),
+            (3, 1, 1, 2),
+            (4, 0, 0, 0),
+            (8, 5, 1, 2),
+        )
+        for size, rank, first, last in cases:
+            with (
+                self.subTest(tp_size=size, rank=rank),
+                get_parallel().override(
+                    tp_size=size,
+                    tp_rank=rank,
+                    attn_tp_size=size,
+                    attn_tp_rank=rank,
+                    moe_tp_size=size,
+                    moe_tp_rank=rank,
+                ),
+                torch.device("cuda"),
             ):
-                param.weight_loader(param, weight, "qweight", shard, expert)
-        layer.quant_method.process_weights_after_loading(layer)
-        for param, expected in zip((layer.w13_qweight, layer.w2_qweight), packed):
-            torch.testing.assert_close(param, expected, rtol=0, atol=0)
+                layer = FusedMoE(
+                    num_experts=2,
+                    top_k=2,
+                    hidden_size=32,
+                    intermediate_size=96,
+                    layer_id=0,
+                    quant_config=GGUFConfig(),
+                )
+                layer.weight_loader(
+                    layer.w2_qweight_type, qtype, "qweight_type", "w2", 0
+                )
+                w13, w2 = layer.w13_qweight, layer.w2_qweight
+
+                def load(expert, gate_weight, up_weight, down_weight):
+                    layer.weight_loader(w13, gate_weight, "qweight", "w1", expert)
+                    layer.weight_loader(w13, up_weight, "qweight", "w3", expert)
+                    layer.weight_loader(w2, down_weight, "qweight", "w2", expert)
+
+                for expert in range(2):
+                    load(expert, gate[expert], up[expert], down[expert])
+                layer.quant_method.process_weights_after_loading(layer)
+
+                rows = slice(first * 32, last * 32)
+                expected13 = torch.cat((gate[:, rows], up[:, rows]), dim=1)
+                expected2 = down[:, :, first * 18 : last * 18]
+                # Keep the storage a captured graph would read.
+                live = (w13.detach(), w2.detach())
+                for param in (w13, w2):
+                    self.assertFalse(param.data_container or param.expert_data_map)
+                with self.assertRaisesRegex(ValueError, "expected"):
+                    layer.weight_loader(w2, ~down[1, :, :36], "qweight", "w2", 1)
+                for old, expected in zip(live, (expected13, expected2)):
+                    torch.testing.assert_close(old.cpu(), expected)
+                load(1, ~gate[1], ~up[1], ~down[1])
+                for old, expected in zip(live, (expected13, expected2)):
+                    torch.testing.assert_close(
+                        old.cpu(), torch.stack((expected[0], ~expected[1]))
+                    )
+
+    def test_tp_rank_without_down_blocks_contributes_zero(self):
+        qtype = GGMLQuantizationType.Q4_0
+        hidden = torch.ones(1, 32, device="cuda", dtype=torch.float16)
+        gate_up = hidden.new_empty((1, 0, 18), dtype=torch.uint8)
+        down = gate_up.new_empty((1, 32, 0))
+        weights = hidden.new_ones((1, 1))
+        ids = weights.new_zeros((1, 1), dtype=torch.int32)
+        output = fused_moe_gguf(
+            hidden, gate_up, down, weights, ids, qtype, qtype, "silu"
+        )
+        torch.testing.assert_close(output, torch.zeros_like(hidden))
 
     def test_qwen3_cuda_routing_preserves_normalization(self):
         """GGUF must honor the model's selected-expert normalization on CUDA."""

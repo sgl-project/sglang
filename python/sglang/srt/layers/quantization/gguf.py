@@ -239,6 +239,29 @@ def fused_mul_mat_gguf(
     return y
 
 
+def shard_gguf_moe_weight(
+    weight: torch.Tensor, shard_id: str, down_type: int, tp_rank: int, tp_size: int
+) -> torch.Tensor:
+    """Keep each down-projection quantization block on the rank owning its gate/up rows."""
+    block_size, block_bytes = gguf.GGML_QUANT_SIZES[down_type]
+    if shard_id == "w2":
+        if block_bytes % weight.element_size():
+            raise ValueError(
+                f"Invalid packed dtype {weight.dtype} for {WeightType(down_type).name}"
+            )
+        dim, block_width = 1, block_bytes // weight.element_size()
+    else:
+        dim, block_width = 0, block_size
+    blocks, remainder = divmod(weight.size(dim), block_width)
+    if remainder:
+        raise ValueError(
+            f"GGUF {shard_id} does not contain whole {WeightType(down_type).name} blocks"
+        )
+    start = blocks * tp_rank // tp_size
+    end = blocks * (tp_rank + 1) // tp_size
+    return weight.narrow(dim, start * block_width, (end - start) * block_width)
+
+
 def fused_moe_gguf(
     x: torch.Tensor,
     w1: torch.Tensor,
@@ -249,6 +272,10 @@ def fused_moe_gguf(
     qweight_type2: int,
     activation: str,
 ) -> torch.Tensor:
+    # A TP group can have more ranks than down-projection blocks.
+    if w2.size(-1) == 0:
+        return torch.zeros_like(x)
+
     def act(x: torch.Tensor, *, routed: bool = False):
         if activation == "silu":
             activation_fn = silu_and_mul
