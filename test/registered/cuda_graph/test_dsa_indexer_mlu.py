@@ -48,9 +48,12 @@ class TestDSAIndexerDecodeGraphMLU(CustomTestCase):
         )
         attn_backend.init_forward_metadata_out_graph(case.batch, in_capture=True)
 
-        def project(q_lora, x, *args, **kwargs):
+        def project(q_lora, x, positions, **kwargs):
             capture_states.append(torch.mlu.is_current_stream_capturing())
-            return q_lora, x, None
+            # Tag each write so stale positions or slots cannot pass on replay.
+            key = x.clone()
+            key[:, -1] = positions
+            return q_lora, key, None
 
         def forward():
             return indexer.forward_mlu(
@@ -83,6 +86,7 @@ class TestDSAIndexerDecodeGraphMLU(CustomTestCase):
                     ([0, 1, 2], [37439, 575, 37439]),
                 )
             ):
+                positions.add_(1)
                 case.batch.req_pool_indices.copy_(
                     torch.tensor(requests, device=q.device)
                 )
@@ -97,6 +101,11 @@ class TestDSAIndexerDecodeGraphMLU(CustomTestCase):
                 capture_states.clear()
                 actual = backend.replay(shape, case.batch).clone()
                 self.assertEqual(capture_states, [])
+                cache = attn_backend.token_to_kv_pool.get_index_k_buffer(0)
+                torch.testing.assert_close(
+                    cache.view(-1, k.shape[-1])[case.batch.out_cache_loc, -1],
+                    positions.to(k.dtype),
+                )
                 attn_backend.init_forward_metadata(case.batch)
                 torch.testing.assert_close(actual, forward(), rtol=0, atol=0)
                 if step == 0:

@@ -3406,14 +3406,13 @@ class Indexer(DSANPUIndexerMixin, BaseFusedOp):
         is_prefill = forward_batch.forward_mode.is_extend_without_speculative()
         meta = metadata.attn_metadata
         active_token_count = meta.query_len_sum if is_prefill else q_lora.shape[0]
-        positions = positions[:active_token_count].to(dtype=torch.int32).contiguous()
+        if meta.indexer_positions is None:
+            meta.indexer_positions = (
+                positions[:active_token_count].to(torch.int32).contiguous()
+            )
+        positions = meta.indexer_positions
         x = x[:active_token_count]
         q_lora = q_lora[:active_token_count]
-        slot_mapping = (
-            forward_batch.out_cache_loc[:active_token_count]
-            .to(dtype=torch.int32)
-            .contiguous()
-        )
         skip_logits = is_prefill and meta.max_seq_len_kv <= self.index_topk
         if not return_indices or skip_logits:
             key = self._get_k_bf16(x=x, positions=positions)
@@ -3430,7 +3429,9 @@ class Indexer(DSANPUIndexerMixin, BaseFusedOp):
             forward_batch=forward_batch,
             layer_id=layer_id,
             key=key,
-            out_cache_loc=slot_mapping,
+            out_cache_loc=meta.get_slot_mapping(
+                forward_batch.out_cache_loc, active_token_count
+            ),
         )
         if not return_indices:
             return None

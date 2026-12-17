@@ -60,6 +60,8 @@ class MLUDSAForwardMetadata(ForwardMetadata, kw_only=True):
     index_k_gather: list[tuple[int, torch.Tensor]] | None = None
     # When every visible key fits, all Indexer layers select the same slots.
     k_only_slots: torch.Tensor | None = None
+    indexer_positions: torch.Tensor | None = None
+    slot_mapping: torch.Tensor | None = None
     extend_lens_cpu: list[int] = msgspec.field(default_factory=list)
     query_len_sum: int = 0
     request_rows: torch.Tensor | None = None
@@ -81,6 +83,14 @@ class MLUDSAForwardMetadata(ForwardMetadata, kw_only=True):
         tuple[int, int, int, int, torch.dtype],
         MLUDSAPagedScheduleChunks,
     ] = msgspec.field(default_factory=dict)
+
+    def get_slot_mapping(
+        self, out_cache_loc: torch.Tensor, num_tokens: int
+    ) -> torch.Tensor:
+        # Index K and latent KV writes use the same physical token slots.
+        if self.slot_mapping is None:
+            self.slot_mapping = out_cache_loc[:num_tokens].to(torch.int32).contiguous()
+        return self.slot_mapping
 
 
 class _IndexerMetadataMeta(type(msgspec.Struct), ABCMeta):
@@ -434,6 +444,9 @@ class MLUDSABackend(MLUMLABackend):
             return
         super().init_forward_metadata_in_graph(forward_batch)
         metadata = self.forward_metadata
+        # Record the casts during capture instead of reusing warmup tensors.
+        metadata.indexer_positions = None
+        metadata.slot_mapping = None
         seq_lens = metadata.seq_lens
         # Record schedule generation after sequence lengths are updated, keeping
         # the persistent buffers consumed by Indexer scoring at fixed addresses.
@@ -482,13 +495,13 @@ class MLUDSABackend(MLUMLABackend):
             k = k[:active_token_count]
             topk_indices = topk_indices[:active_token_count]
         if save_kv_cache:
-            slot_mapping = (
-                forward_batch.out_cache_loc
-                if active_token_count == output_token_count
-                else forward_batch.out_cache_loc[:active_token_count]
-            )
             self.token_to_kv_pool.set_kv_buffer(
-                layer=layer, loc_info=slot_mapping, cache_k=k, cache_v=v
+                layer=layer,
+                loc_info=metadata.get_slot_mapping(
+                    forward_batch.out_cache_loc, active_token_count
+                ),
+                cache_k=k,
+                cache_v=v,
             )
 
         physical_slots = topk_indices
