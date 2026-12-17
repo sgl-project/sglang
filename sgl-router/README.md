@@ -137,6 +137,23 @@ revision returns `400`; a non-current revision returns `409` with
 `stale_revision`. Workers created by static or Kubernetes discovery are
 read-only.
 
+To start with no workers and manage all workers through this API, omit both
+`--worker-urls` and `--service-discovery`:
+
+```bash
+sgl-router --model-id Qwen/Qwen3-0.6B --policy power_of_two \
+  --worker-management-api-key "$ROUTER_MANAGEMENT_KEY"
+```
+
+The Router stays running with an empty pool; inference returns `503` until a
+worker is registered. Use `POST /workers` to add workers after startup. Removing
+the last worker leaves the API available for later registrations. The model and
+tokenizer configuration is still required as usual.
+
+Liveness stays `200` while an empty pool keeps readiness at `503`. Register the
+first worker through a per-replica address rather than a Service that excludes
+unready replicas.
+
 Worker control state is local to one Router process. It is not persisted or
 replicated, so a Router restart loses API-created records and each Router
 replica has independent state. Follow-up `GET`, `PUT`, and `DELETE` requests
