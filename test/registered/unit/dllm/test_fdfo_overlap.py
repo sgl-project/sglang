@@ -59,6 +59,7 @@ class TestFdfoOverlap(CustomTestCase):
         self.scheduler.request_retirer = Mock()
         self.scheduler.stash_chunked_request = Mock()
         self.manager = DllmManager(self.config, self.scheduler._abort_dllm_req)
+        self.scheduler.dllm_manager = self.manager
         self.worker = SimpleNamespace(
             dllm_algorithm=LowConfidence(self.config), model_runner=Mock()
         )
@@ -582,7 +583,22 @@ class TestFdfoOverlap(CustomTestCase):
         self.assertEqual(adder.add_dllm_staging_req(fresh), AddReqResult.CONTINUE)
         self.assertEqual(fresh.extend_len, 4)
 
-    def test_fixed_width_staging_does_not_starve_on_max_new_tokens_budget(self):
+    def test_blocked_staging_keeps_scanning_but_skips_incoming(self):
+        with get_context().override_server_args(disable_overlap_schedule=True):
+            self.req([1])  # Staged, needs fresh KV.
+            retained = self.req([2])
+            retained.dllm_incomplete_ids = array("q", [2, 7, 15, 15])
+            retained.kv.req_pool_idx = 1
+            incoming = self.req([3])
+            incoming.reset_dllm_progress()
+            self.scheduler.process_dllm_incoming_reqs = Mock()
+
+            adder = self._make_prefill_adder(available_size=1)
+            self.scheduler._process_dllm_batches(adder, ScheduleBatch(reqs=[]))
+            self.assertEqual(adder.can_run_list, [retained])
+            self.scheduler.process_dllm_incoming_reqs.assert_not_called()
+
+    def test_fixed_width_staging_keeps_queue_order_when_all_fit(self):
         retained = self.req([1], limit=4096)
         self.launch([retained], one_token=True)
         retained.kv.req_pool_idx = 1
@@ -594,11 +610,10 @@ class TestFdfoOverlap(CustomTestCase):
             adder, [fresh_a, retained, fresh_b]
         )
         self.assertEqual(result, AddReqResult.CONTINUE)
-        self.assertEqual(adder.can_run_list, [retained, fresh_a, fresh_b])
+        self.assertEqual(adder.can_run_list, [fresh_a, retained, fresh_b])
 
     def test_empty_running_batch_clears_stale_batch_is_full(self):
         self.scheduler.enable_priority_preemption = False
-        self.scheduler.dllm_manager = self.manager
         self.scheduler._ack_waiting_health_checks = Mock()
         self.scheduler.schedule_planner = Mock()
         self.scheduler.schedule_planner.calc_priority.return_value = []
@@ -634,20 +649,58 @@ class TestFdfoOverlap(CustomTestCase):
     def test_blocked_prefill_does_not_prevent_refresh(self):
         req = self.req([1])
         self.consume(self.launch([req]))
+        req.kv.req_pool_idx = 1
         self.assertTrue(req.dllm_block.may_finish)
         prefill = self.req([2] * 8)
-        self.scheduler.dllm_manager = self.manager
-        adder = Mock(can_run_list=[])
-
-        def admit(row):
-            if row is prefill:
-                return AddReqResult.NO_TOKEN
-            adder.can_run_list.append(row)
-            return AddReqResult.CONTINUE
-
-        adder.add_dllm_staging_req.side_effect = admit
+        adder = self._make_prefill_adder(available_size=1)
         self.scheduler._process_dllm_batches(adder, ScheduleBatch(reqs=[]))
         self.assertEqual(adder.can_run_list, [req])
+
+        adder = self._make_prefill_adder(available_size=5)
+        self.scheduler._process_dllm_batches(adder, ScheduleBatch(reqs=[]))
+        self.assertEqual(adder.can_run_list, [prefill])
+
+        # A blocked prefill must not relaunch a potentially final step.
+        refresh = self.launch([req])
+        adder = self._make_prefill_adder(available_size=1)
+        self.scheduler._process_dllm_batches(adder, ScheduleBatch(reqs=[]))
+        self.assertFalse(adder.can_run_list)
+        self.consume(refresh)
+
+    def test_blocked_prefill_allows_retained_decode_without_overlap(self):
+        with get_context().override_server_args(disable_overlap_schedule=True):
+            req = self.req([1])
+            req.dllm_incomplete_ids = array("q", [1, 7, 15, 15])
+            req.kv.req_pool_idx = 1
+            self.req([2] * 8)
+            adder = self._make_prefill_adder(available_size=1)
+            self.scheduler._process_dllm_batches(adder, ScheduleBatch(reqs=[]))
+            self.assertEqual(adder.can_run_list, [req])
+
+    def test_blocked_context_can_reuse_canvas_kv_but_still_needs_compute(self):
+        self.config.requires_separate_context_encoding = True
+        req = self.req([1, 2])
+        req.prefix_len = req.dllm_block_offset
+        req.dllm_block = DllmBlock()
+        req.dllm_incomplete_ids = array("q", [0] * 4)
+        req.kv.req_pool_idx = 1
+        req.init_next_round_input()
+        self.req([3] * 8)
+        for budget in (3, 4):
+            with self.subTest(budget=budget):
+                adder = self._make_prefill_adder(
+                    available_size=1, rem_input_tokens=budget
+                )
+                mode = self.scheduler._process_dllm_batches(
+                    adder, ScheduleBatch(reqs=[])
+                )
+                if budget < self.config.block_size:
+                    self.assertFalse(adder.can_run_list)
+                else:
+                    self.assertEqual(mode, ForwardMode.DLLM_EXTEND)
+                    self.assertEqual(adder.can_run_list, [req])
+                    self.assertEqual(adder.rem_dllm_tokens, 0)
+                    self.assertEqual(adder.memory_budget.current_offset, 0)
 
 
 if __name__ == "__main__":

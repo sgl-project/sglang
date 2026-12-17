@@ -759,7 +759,7 @@ class PrefillAdder:
     ) -> int:
         if self.memory_budget.prices_by_demand:
             return self._get_dllm_remain_tokens_by_demand(req, reuses_kv=reuses_kv)
-        if not self.dllm_config.requires_separate_context_encoding:
+        if reuses_kv or not self.dllm_config.requires_separate_context_encoding:
             # A fixed-width denoise row cannot be truncated. A revisit only
             # consumes compute, even when no fresh KV pages are available.
             if self.rem_dllm_tokens < self.dllm_block_size:
@@ -881,14 +881,7 @@ class PrefillAdder:
         assert self.dllm_config is not None
         # A retained incomplete block runs on the rows it holds (the extend
         # allocation reuses them), so it is priced and charged no new rows.
-        reuses_kv = (
-            bool(req.dllm_incomplete_ids)
-            and req.kv.holds_kv
-            and (
-                self.memory_budget.prices_by_demand
-                or not self.dllm_config.requires_separate_context_encoding
-            )
-        )
+        reuses_kv = bool(req.dllm_incomplete_ids) and req.kv.holds_kv
         if (
             self.memory_budget.prices_by_demand
             and self.tree_cache.supports_swa()

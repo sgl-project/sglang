@@ -360,12 +360,13 @@ class SchedulerDllmMixin:
                 DllmReqPhase.INCOMING_PREFILL,
                 running_batch=running_batch,
             )
-            if not adder.can_run_list and get_schedule().launches_before_result:
-                # Retained blocks can free KV pages that prefill needs.
+            if not adder.can_run_list and self.dllm_config.first_done_first_out_mode:
+                # A retained decode can finish on its existing KV and free
+                # space for prefill, with or without overlap.
                 retained = [
                     req
                     for req in self.dllm_manager.get_decode_requests()
-                    if req.dllm_block is not None
+                    if req.dllm_incomplete_ids and req.kv.holds_kv
                 ]
                 self.process_dllm_staging_reqs(adder, retained)
                 if adder.can_run_list:
@@ -490,19 +491,12 @@ class SchedulerDllmMixin:
     def process_dllm_staging_reqs(
         self: Scheduler, adder: PrefillAdder, reqs: List[Req]
     ) -> AddReqResult:
-        """Process staging DLLM requests with resource allocation."""
-        if (
-            get_schedule().launches_before_result
-            and not self.dllm_config.requires_separate_context_encoding
-        ):
-            # Admit retained rows before a new allocation can exhaust the budget.
-            reqs.sort(key=lambda req: req.dllm_block is None)
+        """Keep scanning for blocks that can reuse KV, but stop new admissions."""
+        result = AddReqResult.CONTINUE
         for req in reqs:
-            res = adder.add_dllm_staging_req(req)
-            if res == AddReqResult.NO_TOKEN:
-                return res
-
-        return AddReqResult.CONTINUE
+            if adder.add_dllm_staging_req(req) == AddReqResult.NO_TOKEN:
+                result = AddReqResult.NO_TOKEN
+        return result
 
 
 class DllmManager:
