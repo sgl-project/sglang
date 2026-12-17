@@ -7,7 +7,7 @@ import argparse
 import json
 import logging
 from pathlib import Path
-from typing import Any, Dict, List
+from typing import Any, Dict, List, Optional, Tuple
 
 import yaml
 
@@ -42,6 +42,10 @@ def _is_removed_flag(action: argparse.Action) -> bool:
     from sglang.srt.arg_groups.argparse_actions import DeprecatedAction
 
     return isinstance(action, DeprecatedAction) and action.error_message is not None
+
+
+def _is_config_arg(arg: str) -> bool:
+    return arg == "--config" or arg.startswith("--config=")
 
 
 class ConfigArgumentMerger:
@@ -89,26 +93,24 @@ class ConfigArgumentMerger:
         Raises:
             ValueError: If multiple config files specified or no config file provided
         """
-        config_file_path = self._extract_config_file_path(cli_args)
-        if not config_file_path:
+        extracted = self._extract_config_arg(cli_args)
+        if extracted is None:
             return cli_args
 
+        config_index, consumed, config_file_path = extracted
         config_data = self._parse_yaml_config(config_file_path)
         config_args = self._convert_config_to_args(config_data)
 
-        # Merge config args into CLI args
-        config_index = cli_args.index("--config")
-
         # Split arguments around config file
         before_config = cli_args[:config_index]
-        after_config = cli_args[config_index + 2 :]  # Skip --config and file path
+        after_config = cli_args[config_index + consumed :]
 
         # Simple merge: config args + CLI args
         return config_args + before_config + after_config
 
-    def _extract_config_file_path(self, args: List[str]) -> str:
-        """Extract the config file path from arguments."""
-        config_indices = [i for i, arg in enumerate(args) if arg == "--config"]
+    def _extract_config_arg(self, args: List[str]) -> Optional[Tuple[int, int, str]]:
+        """Extract (index, consumed_tokens, config_file_path) from arguments."""
+        config_indices = [i for i, arg in enumerate(args) if _is_config_arg(arg)]
 
         if len(config_indices) > 1:
             raise ValueError("Multiple config files specified! Only one allowed.")
@@ -117,10 +119,22 @@ class ConfigArgumentMerger:
             return None
 
         config_index = config_indices[0]
-        if config_index == len(args) - 1:
+        token = args[config_index]
+        if token.startswith("--config="):
+            config_file_path = token.removeprefix("--config=")
+            if not config_file_path:
+                raise ValueError("No config file specified after --config flag!")
+            return config_index, 1, config_file_path
+
+        if config_index == len(args) - 1 or not args[config_index + 1]:
             raise ValueError("No config file specified after --config flag!")
 
-        return args[config_index + 1]
+        return config_index, 2, args[config_index + 1]
+
+    def _extract_config_file_path(self, args: List[str]) -> Optional[str]:
+        """Extract the config file path from arguments."""
+        extracted = self._extract_config_arg(args)
+        return None if extracted is None else extracted[2]
 
     def _parse_yaml_config(self, file_path: str) -> Dict[str, Any]:
         """

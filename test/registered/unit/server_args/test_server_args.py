@@ -1391,6 +1391,65 @@ class TestPrepareServerArgs(CustomTestCase):
         finally:
             os.unlink(config_file)
 
+    def test_config_equals_syntax_matches_separated_and_preserves_precedence(self):
+        with tempfile.NamedTemporaryFile(mode="w", suffix=".yaml", delete=False) as f:
+            f.write("model-path: dummy\nport: 31234\nhost: 0.0.0.0\n")
+            config_file = f.name
+        self.addCleanup(os.unlink, config_file)
+
+        separated = prepare_server_args(["--config", config_file])
+        joined = prepare_server_args([f"--config={config_file}"])
+
+        self.assertEqual(joined.model_path, "dummy")
+        self.assertEqual(joined.port, 31234)
+        self.assertEqual(joined.host, "0.0.0.0")
+        self.assertEqual(joined.model_path, separated.model_path)
+        self.assertEqual(joined.port, separated.port)
+        self.assertEqual(joined.host, separated.host)
+
+        # CLI arguments before or after --config=<path> override YAML values.
+        overridden = prepare_server_args(
+            ["--host", "127.0.0.1", f"--config={config_file}", "--port", "40000"]
+        )
+        self.assertEqual(overridden.model_path, "dummy")
+        self.assertEqual(overridden.host, "127.0.0.1")
+        self.assertEqual(overridden.port, 40000)
+
+    def test_config_merger_joined_form_strips_flag_and_validates_errors(self):
+        with tempfile.NamedTemporaryFile(mode="w", suffix=".yaml", delete=False) as f:
+            f.write("model-path: dummy\nport: 31234\n")
+            config_file = f.name
+        self.addCleanup(os.unlink, config_file)
+
+        parser = server_args_module.argparse.ArgumentParser()
+        ServerArgs.add_cli_args(parser)
+        merger = ConfigArgumentMerger(parser)
+
+        merged = merger.merge_config_with_args(
+            [f"--config={config_file}", "--port", "40000"]
+        )
+        self.assertFalse(
+            any(arg == "--config" or arg.startswith("--config=") for arg in merged)
+        )
+        parsed = parser.parse_args(merged)
+        self.assertEqual(parsed.model_path, "dummy")
+        self.assertEqual(parsed.port, 40000)
+
+        for duplicate_argv in (
+            ["--config", config_file, "--config", config_file],
+            [f"--config={config_file}", f"--config={config_file}"],
+            ["--config", config_file, f"--config={config_file}"],
+            [f"--config={config_file}", "--config", config_file],
+        ):
+            with self.subTest(duplicate_argv=duplicate_argv):
+                with self.assertRaisesRegex(ValueError, "Multiple config files"):
+                    merger.merge_config_with_args(duplicate_argv)
+
+        for empty_argv in (["--config"], ["--config="], ["--config", ""]):
+            with self.subTest(empty_argv=empty_argv):
+                with self.assertRaisesRegex(ValueError, "No config file specified"):
+                    merger.merge_config_with_args(empty_argv)
+
 
 class TestWatermarkServerArgs(CustomTestCase):
     def test_unknown_algorithm_refused_with_watermarking_off(self):
