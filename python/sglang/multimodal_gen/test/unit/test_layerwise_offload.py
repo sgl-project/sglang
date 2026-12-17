@@ -1,12 +1,15 @@
 import gc
 import os
 import pathlib
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import nullcontext
 from types import SimpleNamespace
-from unittest.mock import Mock
+from unittest.mock import Mock, patch
 
 import pytest
 import torch
+import torch.distributed as dist
+import torch.multiprocessing as mp
 
 from sglang.multimodal_gen.runtime.disaggregation.roles import RoleType
 from sglang.multimodal_gen.runtime.layers.quantization.fp8 import Fp8Config
@@ -61,6 +64,7 @@ from sglang.multimodal_gen.runtime.managers.memory_managers.layerwise_offload_co
     RESIDENCY_POLICY_LEADING,
     RESIDENCY_POLICY_STRIDED,
 )
+from sglang.multimodal_gen.runtime.pipelines_core.lora.pipeline import LoRAPipeline
 from sglang.multimodal_gen.runtime.server_args import ServerArgs
 
 
@@ -81,6 +85,14 @@ class _FakeEvent:
 
 
 class _FakeDeviceModule:
+    @staticmethod
+    def synchronize():
+        pass
+
+    @staticmethod
+    def empty_cache():
+        pass
+
     Stream = _FakeStream
     Event = _FakeEvent
 
@@ -602,6 +614,10 @@ class TestAutoResidencyLayerwiseHooks:
         )
         monkeypatch.setattr(
             layerwise_offload_mod.current_platform, "device_type", "cpu"
+        )
+        # allocate on the CPU, but resolve placement as on an accelerator host
+        monkeypatch.setattr(
+            layerwise_offload_mod.current_platform, "is_cpu", lambda: False
         )
 
     def test_lazy_layerwise_setup_spends_from_the_managers_ledger(self, monkeypatch):
@@ -1490,9 +1506,10 @@ def _pin_tier_manager(
 @pytest.mark.parametrize(
     "resident_layers, prefetch_size, resident_bytes, managed_peak",
     [
-        (0, 1, 0, 64),  # only the largest streamed layer is in flight
-        (1, 1, 16, 16 + 64),
-        (1, 2, 16, 16 + 64 + 48),
+        (0, 1, 0, 48 + 64),
+        (0, 2, 0, 160),
+        (1, 1, 16, 16 + 48 + 64),
+        (1, 2, 16, 160),
         (4, 1, 160, 160),  # nothing streams
     ],
 )
@@ -1517,32 +1534,79 @@ def test_planner_runtime_bytes_read_a_real_manager(
     assert manager.offloaded_weight_bytes() == 160
     assert manager.resident_weight_bytes() == resident_bytes
     assert manager.peak_managed_device_weight_bytes() == managed_peak
+
+    if resident_layers == 0 and prefetch_size == 2:
+        # With a strided layout only two successors overlap the current layer.
+        assert (
+            manager.peak_managed_device_weight_bytes(
+                residency_policy=RESIDENCY_POLICY_STRIDED
+            )
+            == 32 + 48 + 64
+        )
+
+    # These hooks run after prefetch but before the manager's release hook.
+    live_bytes = []
+
+    def record_live_weights(block, inputs):
+        sizes = manager.layer_weight_bytes()
+        live_bytes.append(sum(sizes[i] for i in manager._gpu_layers))
+
+    for block in module.blocks:
+        block.register_forward_pre_hook(record_live_weights)
+    for block in module.blocks:
+        block(torch.ones(1, 4))
+    assert max(live_bytes) == managed_peak
     # the non-layer parameter is always on the device
     assert component_runtime_weight_bytes({"transformer": module}) == {
         "transformer": 8 + managed_peak
     }
 
 
+class _PaddedComponent(torch.nn.Module, LayerwiseOffloadableModuleMixin):
+    layer_names = ["blocks"]
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.blocks = torch.nn.ModuleList([torch.nn.Linear(3, 3)])
+
+
+def test_planner_keeps_layer_alignment_padding_inside_the_managed_bytes(monkeypatch):
+    """The planner subtracts the managed bytes from a storage-based footprint and
+    adds the device peak back, so both must count the same aligned host stores."""
+    _patch_fake_device(monkeypatch)
+    module = _PaddedComponent()
+    manager = LayerwiseOffloadManager(
+        model=module,
+        layers_attr_str="blocks",
+        num_layers=1,
+        enabled=True,
+        pin_cpu_memory=False,
+        resident_layers=1,
+    )
+    module.layerwise_offload_managers = [manager]
+
+    # 36 bytes of weight, 28 bytes of alignment, then a 12-byte bias
+    assert manager.layer_weight_bytes() == {0: 76}
+    assert component_runtime_weight_bytes({"transformer": module}) == {
+        "transformer": 76
+    }
+
+
 def test_offloaded_weight_bytes_counts_mapped_and_strided_entries():
     # a mapped weight (left on the checkpoint) and a strided copy have no
-    # consolidated-buffer slot, so their bytes come from the shape
+    # consolidated-buffer slot, so they are counted from their own tensors
     manager = SimpleNamespace(
-        _weight_metadata={
-            0: {
-                "blocks.0.a": {"dtype": torch.bfloat16, "numel": 8, "offset": 0},
-                "blocks.0.b": {
-                    "dtype": torch.bfloat16,
-                    "shape": (2, 3),
-                    "mapped": True,
-                },
-                "blocks.0.c": {
-                    "dtype": torch.float32,
-                    "shape": (4,),
-                    "preserve_strides": True,
-                },
-            }
-        }
+        _weight_metadata={0: {}},
+        _consolidated_cpu_weights={
+            0: {torch.bfloat16: torch.empty(8, dtype=torch.bfloat16)}
+        },
+        _strided_cpu_weights={0: {"blocks.0.c": torch.empty(4)}},
+        _mapped_cpu_weights={
+            0: {"blocks.0.b": torch.empty(2, 3, dtype=torch.bfloat16)}
+        },
     )
+    for name in ("layer_host_store_bytes", "layer_weight_bytes"):
+        setattr(manager, name, getattr(LayerwiseOffloadManager, name).__get__(manager))
     total = LayerwiseOffloadManager.offloaded_weight_bytes(manager)
     assert total == 8 * 2 + 6 * 2 + 4 * 4
 
@@ -1617,13 +1681,44 @@ def test_pinned_layers_switch_tiers_in_place(monkeypatch):
     with pytest.raises(ValueError, match="non-pinnable"):
         manager.set_pinned_layers([7])
 
-    assert manager.set_pinned_layers(()) == (3,)
+    with torch.device("meta"):
+        assert manager.set_pinned_layers(()) == (3,)
+    assert all(t.device.type == "cpu" for _, t in manager.iter_cpu_weights())
     gc.collect()
     assert budget.committed_bytes == 0
     for name, tensor in manager.iter_cpu_weights():
         value, stride = expected[name]
         assert torch.equal(tensor, value)
         assert tensor.stride() == stride
+
+
+def test_pin_switch_holds_shared_quota_through_rollback(monkeypatch):
+    budget = host_memory_budget.HostPinBudget(available_bytes=60, reserve_bytes=0)
+    manager = _pin_tier_manager(monkeypatch, _MultiBlockModel(3), budget=budget)
+    repack = manager._repack_layer_host_store
+    attempts = []
+
+    def try_acquire():
+        lock = budget.transaction()
+        if lock.acquire(blocking=False):
+            lock.release()
+            return True
+        return False
+
+    with ThreadPoolExecutor(max_workers=1) as other:
+
+        def observe(idx, *, pinned):
+            if pinned:
+                attempts.append((idx, other.submit(try_acquire).result()))
+            repack(idx, pinned=pinned)
+
+        monkeypatch.setattr(manager, "_repack_layer_host_store", observe)
+        with pytest.raises(MemoryError):
+            manager.set_pinned_layers((1, 2))
+        assert attempts == [(1, False), (0, False)]
+        assert other.submit(try_acquire).result()
+    assert manager.pinned_layer_indices() == (0,)
+    assert budget.committed_bytes == 60
 
 
 def test_runtime_pinning_respects_disabled_pin_cpu_memory(monkeypatch):
@@ -1686,6 +1781,16 @@ def test_module_layout_and_pins_apply_to_every_group_or_none(monkeypatch):
     assert [m.resident_layers for m in module.layerwise_offload_managers] == [0, 0]
 
     assert module.set_layerwise_pinned_layers(((), (0, 1))) == ((), ())
+    second = module.layerwise_offload_managers[1]
+    with patch.object(second, "_repack_layer_host_store") as repack:
+        for invalid in ((0, False), (1, True), (0, 0.0), (9,)):
+            with pytest.raises(ValueError):
+                module.set_layerwise_pinned_layers(((), invalid))
+            with pytest.raises(ValueError):
+                module.release_layerwise_pins_outside(((), invalid))
+        repack.assert_not_called()
+    assert module.layerwise_pinned_layers() == ((), (0, 1))
+
     # the large group hands one layer's allowance to the small group: releasing
     # first is what lets the small group, applied first, fit the full budget
     assert module.set_layerwise_pinned_layers(((0,), (1,))) == ((), (0, 1))
@@ -1706,35 +1811,120 @@ def test_module_layout_and_pins_apply_to_every_group_or_none(monkeypatch):
     assert budget.committed_bytes == 0
 
 
-def test_dtensor_layer_store_is_wrapped_without_a_collective(monkeypatch):
-    local_weight = torch.arange(4)
-    replacement = torch.arange(4) + 10
-    wraps = []
+def test_group_layout_rollback_restores_next_forward(monkeypatch):
+    _patch_fake_device(monkeypatch)
+    module = _MultiGroupComponent()
+    module.small_blocks = torch.nn.ModuleList(
+        [_OrderedLinearLayer(scale) for scale in (2.0, 3.0, 4.0)]
+    )
+    module.layerwise_offload_managers = [
+        LayerwiseOffloadManager(
+            model=module,
+            layers_attr_str=name,
+            num_layers=3,
+            enabled=True,
+            pin_cpu_memory=False,
+            prefetch_size=1,
+            resident_layers=1,
+        )
+        for name in module.layer_names
+    ]
+    first = module.layerwise_offload_managers[0]
+    hooks = tuple(first._forward_hooks)
 
-    class FakeDTensor:
-        def __init__(self, local_tensor):
-            self.local_tensor = local_tensor
-            self.device_mesh = "mesh"
-            self.placements = ("shard",)
+    def forward():
+        hidden = torch.ones(1, 2)
+        for block in module.small_blocks:
+            hidden = block(hidden)
+        return hidden
 
-        def to_local(self):
-            return self.local_tensor
+    expected = forward()
+    assert torch.equal(expected, torch.full_like(expected, 24.0))
+    resident = first._resident_set
+    assert resident and resident <= first._gpu_layers
+    with pytest.raises(ValueError, match="unknown residency policy"):
+        module.set_layerwise_residency_layout(
+            (2, 0), (RESIDENCY_POLICY_STRIDED, "bogus")
+        )
+    assert not first._gpu_layers
+    assert torch.equal(forward(), expected)
+    assert hooks and tuple(first._forward_hooks) == hooks
+    assert first._resident_set == resident
+    assert resident <= first._gpu_layers
 
-        @classmethod
-        def from_local(cls, local_tensor, device_mesh, placements, **kwargs):
-            wraps.append((local_tensor, device_mesh, placements, kwargs))
-            return cls(local_tensor)
 
-    monkeypatch.setattr(layerwise_offload_mod, "DTensor", FakeDTensor)
-    target = FakeDTensor(local_weight)
+def _check_uneven_dtensor_rewrap(rank, rendezvous):
+    from torch.distributed.device_mesh import init_device_mesh
+    from torch.distributed.tensor import DTensor, Shard
 
-    assert LayerwiseOffloadManager._to_local_tensor(target) is local_weight
-    wrapped = LayerwiseOffloadManager._wrap_for_target(
-        object.__new__(LayerwiseOffloadManager), target, replacement
+    dist.init_process_group("gloo", init_method=rendezvous, rank=rank, world_size=2)
+    try:
+        mesh = init_device_mesh("cpu", (2,))
+        full = torch.arange(15.0).view(3, 5).t()
+        shard = full.chunk(2, dim=0)[rank]
+        target = DTensor.from_local(
+            shard, mesh, [Shard(0)], shape=full.shape, stride=full.stride()
+        )
+        placeholder = LayerwiseOffloadManager._wrap_for_target(
+            None, target, torch.empty(1)
+        )
+        wrapped = LayerwiseOffloadManager._wrap_for_target(
+            None, placeholder, shard.clone()
+        )
+        assert wrapped.shape == full.shape
+        assert wrapped.stride() == full.stride()
+        assert wrapped.placements == target.placements
+        assert torch.equal(wrapped.to_local(), shard)
+    finally:
+        dist.destroy_process_group()
+
+
+def test_uneven_dtensor_rewrap_preserves_global_layout(tmp_path):
+    mp.spawn(
+        _check_uneven_dtensor_rewrap,
+        args=((tmp_path / "uneven").as_uri(),),
+        nprocs=2,
     )
 
-    assert wrapped.local_tensor is replacement
-    assert wraps == [(replacement, "mesh", ("shard",), {"run_check": False})]
+
+def _check_dtensor_rewrap_issues_no_collective(_rank, rendezvous):
+    from torch.distributed.device_mesh import init_device_mesh
+    from torch.distributed.tensor import DTensor, Replicate
+    from torch.distributed.tensor import _api as dtensor_api
+
+    dist.init_process_group("gloo", init_method=rendezvous, rank=0, world_size=1)
+    try:
+        mesh = init_device_mesh("cpu", (1,))
+        target = DTensor.from_local(torch.arange(4.0), mesh, [Replicate()])
+        replacement = torch.arange(4.0) + 10
+        with (
+            patch.object(dtensor_api, "check_tensor_meta") as meta_check,
+            patch.object(dtensor_api, "mesh_broadcast") as broadcast,
+        ):
+            wrapped = LayerwiseOffloadManager._wrap_for_target(
+                None, target, replacement
+            )
+            assert (meta_check.call_count, broadcast.call_count) == (0, 0)
+            # the spies do see the collectives of a checked wrap
+            DTensor.from_local(replacement, mesh, [Replicate()], run_check=True)
+            assert (meta_check.call_count, broadcast.call_count) == (1, 1)
+        assert isinstance(wrapped, DTensor)
+        assert wrapped.placements == target.placements
+        assert torch.equal(
+            LayerwiseOffloadManager._to_local_tensor(wrapped), replacement
+        )
+    finally:
+        dist.destroy_process_group()
+
+
+def test_dtensor_layer_store_is_wrapped_without_a_collective(tmp_path):
+    """Re-wrapping a layer's local tensor happens on every prefetch and release,
+    so it must not run the cross-rank metadata check or replicate broadcast."""
+    mp.spawn(
+        _check_dtensor_rewrap_issues_no_collective,
+        args=((tmp_path / "rendezvous").as_uri(),),
+        nprocs=1,
+    )
 
 
 def test_prepare_for_next_req_repins_residents(monkeypatch):
@@ -2174,6 +2364,145 @@ def test_layerwise_mixed_dtype_uses_run_each_use_in_its_dtype(monkeypatch):
             assert torch.equal(param, originals[name].to(use.target_dtype)), name
             assert param.dtype == use.target_dtype, name
         strategy.finish_use(comp, use, SimpleNamespace())
+
+
+class _TwoGroupLinearStack(torch.nn.Module, LayerwiseOffloadableModuleMixin):
+    layer_names = ["first", "second"]
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.first = torch.nn.ModuleList([torch.nn.Linear(4, 4) for _ in range(2)])
+        self.second = torch.nn.ModuleList([torch.nn.Linear(4, 4) for _ in range(3)])
+
+    def forward(self, x):
+        for block in [*self.first, *self.second]:
+            x = block(x)
+        return x
+
+
+@pytest.mark.parametrize("failing_group", [0, 1])
+def test_failed_disable_offload_keeps_the_module_streaming(monkeypatch, failing_group):
+    """A layer load that fails while disabling offload (e.g. a CUDA OOM) must
+    leave every layer group streaming, so later forwards still produce outputs."""
+    _patch_fake_device(monkeypatch)
+    model = _TwoGroupLinearStack()
+    x = torch.randn(2, 4)
+    expected = model(x)
+    model.configure_layerwise_offload(_server_args())
+    manager = model.layerwise_offload_managers[failing_group]
+
+    def _oom():
+        raise RuntimeError("CUDA out of memory")
+
+    monkeypatch.setattr(manager, "load_all_layers", _oom)
+    with pytest.raises(RuntimeError, match="out of memory"):
+        model.disable_offload()
+
+    assert torch.equal(model(x), expected)
+    assert all(manager.enabled for manager in model.layerwise_offload_managers)
+
+
+def test_failed_disable_releases_partially_bound_layer(monkeypatch):
+    _patch_fake_device(monkeypatch)
+    model = _TwoGroupLinearStack()
+    block = model.first[1]
+    block.weight = torch.nn.Parameter(block.weight.detach().t())
+    block.other = torch.nn.Parameter(torch.ones(4, 4).t())
+    x = torch.randn(2, 4)
+    expected = model(x)
+    model.configure_layerwise_offload(_server_args())
+    manager = model.layerwise_offload_managers[0]
+    manager.release_all()
+    original = torch.empty_strided
+    allocations = 0
+
+    def fail_second_allocation(*args, **kwargs):
+        nonlocal allocations
+        allocations += 1
+        if allocations == 2:
+            assert block.weight.numel() == 16
+            raise RuntimeError("second strided allocation")
+        return original(*args, **kwargs)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(torch, "empty_strided", fail_second_allocation)
+        with pytest.raises(RuntimeError, match="second strided allocation"):
+            model.disable_offload()
+
+    assert block.weight.numel() == block.other.numel() == 1
+    assert not manager._gpu_layers
+    assert torch.equal(model(x), expected)
+
+
+def test_failed_disable_does_not_retry_failed_courier(monkeypatch):
+    _patch_fake_device(monkeypatch)
+    model = _TwoGroupLinearStack()
+    x = torch.randn(2, 4)
+    expected = model(x)
+    model.configure_layerwise_offload(_server_args())
+    manager = model.layerwise_offload_managers[1]
+    collected = []
+
+    def collect(index):
+        collected.append(index)
+        raise RuntimeError("courier failed")
+
+    def fail_load():
+        manager._mapped_courier = SimpleNamespace(
+            pending=lambda index: True,
+            collect=collect,
+            close=lambda: None,
+            stats={
+                "layers": 0,
+                "direct_read_bytes": 0,
+                "cached_layers": 0,
+                "probes": 0,
+                "probe_fraction_sum": 0.0,
+            },
+        )
+        manager._courier_inflight.add(1)
+        raise RuntimeError("original allocation failure")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(manager, "load_all_layers", fail_load)
+        patch.setattr(
+            manager, "prefetch_layer", lambda *a, **kw: pytest.fail("retried transfer")
+        )
+        with pytest.raises(RuntimeError, match="original allocation failure"):
+            model.disable_offload()
+
+    assert collected == [1]
+    assert not manager._courier_inflight
+    assert manager._mapped_courier is None
+    assert torch.equal(model(x), expected)
+
+
+def test_lora_context_re_enables_targets_disabled_before_a_failure(monkeypatch):
+    """When disabling offload fails on one LoRA target, the targets already
+    disabled must be re-armed rather than left resident with offload off."""
+    _patch_fake_device(monkeypatch)
+    modules = {
+        name: _TwoGroupLinearStack() for name in ("transformer", "transformer_2")
+    }
+    for module in modules.values():
+        module.configure_layerwise_offload(_server_args())
+    pipeline = SimpleNamespace(modules=modules)
+    pipeline._lora_module = LoRAPipeline._lora_module.__get__(pipeline)
+
+    def _oom():
+        raise RuntimeError("CUDA out of memory")
+
+    failing = modules["transformer_2"].layerwise_offload_managers[0]
+    monkeypatch.setattr(failing, "load_all_layers", _oom)
+    with pytest.raises(RuntimeError, match="out of memory"):
+        with LoRAPipeline._temporarily_disable_offload(
+            pipeline, target="all", use_module_names_only=True
+        ):
+            pass
+
+    first = modules["transformer"]
+    assert all(manager.enabled for manager in first.layerwise_offload_managers)
+    assert all(manager._forward_hooks for manager in first.layerwise_offload_managers)
 
 
 def test_enable_offload_rearms_after_disable(monkeypatch):
@@ -3784,12 +4113,9 @@ def test_finish_offload_writeback_is_noop_when_idle():
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA graphs")
-@pytest.mark.skipif(
-    torch.version.hip is not None,
-    reason="ROCm PyTorch rejects Event(external=True), so the capture runs eager",
-)
+@pytest.mark.parametrize("side_stream", [False, True])
 @torch.no_grad()
-def test_layerwise_breakable_graph_preserves_copies_and_event_lifetimes():
+def test_layerwise_breakable_graph_preserves_copies_and_event_lifetimes(side_stream):
     from sglang.multimodal_gen.runtime.breakable_cuda_graph.runner import (
         BaseBreakableCudaGraphRunner,
     )
@@ -3811,10 +4137,19 @@ def test_layerwise_breakable_graph_preserves_copies_and_event_lifetimes():
                 [torch.nn.Linear(256, 256) for _ in range(4)]
             )
             self.offset = torch.nn.Parameter(torch.randn(256))
+            self.compute_stream = torch.cuda.Stream() if side_stream else None
 
         def forward(self, x):
             for block in self.blocks:
-                x = boundary(block(x).relu())
+                if self.compute_stream is None:
+                    x = block(x).relu()
+                else:
+                    current_stream = torch.cuda.current_stream()
+                    self.compute_stream.wait_stream(current_stream)
+                    with torch.cuda.stream(self.compute_stream):
+                        x = block(x).relu()
+                    current_stream.wait_stream(self.compute_stream)
+                x = boundary(x)
             return x + self.offset
 
     torch.manual_seed(42)

@@ -12,7 +12,7 @@ import threading
 import time
 import weakref
 from collections.abc import Iterable, Iterator, Mapping, Sequence
-from contextlib import contextmanager, nullcontext
+from contextlib import ExitStack, contextmanager, nullcontext
 from time import perf_counter
 from typing import (
     Any,
@@ -1222,6 +1222,9 @@ class LayerwiseOffloadManager:
                 target.device_mesh,
                 target.placements,
                 run_check=False,
+                # Uneven local shards cannot reconstruct the global layout.
+                shape=target.shape,
+                stride=target.stride(),
             )
         return local_tensor
 
@@ -2222,13 +2225,9 @@ class LayerwiseOffloadManager:
                 ].as_strided(meta["shape"], meta["stride"])
                 target.data = self._wrap_for_target(target, local_tensor)
 
-        if self.copy_stream is not None:
+        if self.copy_stream is not None and capture_keepalive is None:
             # record after all copies so the consumer waits for every weight copy
-            event = torch.get_device_module().Event(
-                **({"external": True} if capture_keepalive is not None else {})
-            )
-            if capture_keepalive is not None:
-                capture_keepalive.append(event)
+            event = torch.get_device_module().Event()
             event.record(self.copy_stream)
             self._prefetch_events[layer_idx] = event
 
@@ -2446,6 +2445,34 @@ class LayerwiseOffloadManager:
         # find their pages evicted and is the one worth faulting in
         # sequentially. Layers still on the device were never evicted.
         self._first_pass = drop_resident
+
+    def rollback_materialization(self) -> None:
+        """Restore streaming after a failed attempt to load every layer."""
+        self.enabled = True
+        try:
+            # Don't bind mapped weights or retry a failed transfer while
+            # recovering from an allocation failure.
+            courier = self._mapped_courier
+            for index in list(self._courier_inflight):
+                self._courier_inflight.discard(index)
+                if courier is not None and courier.pending(index):
+                    try:
+                        event, tensors = courier.collect(index)
+                        event.synchronize()
+                        del tensors
+                    except Exception:
+                        logger.warning(
+                            "Discarding failed mapped transfer for layer %d", index
+                        )
+                        self._courier_retired = True
+            # The last layer can have some tensors bound before it is counted
+            # in _gpu_layers. Reset all host-backed bindings on this cold path.
+            self._gpu_layers.update(self._weight_metadata)
+            self.release_all()
+            if courier is not None and getattr(self, "_courier_retired", False):
+                self._reset_mapped_courier()
+        finally:
+            self.register_forward_hooks()
 
     @torch.compiler.disable
     def load_all_layers(self) -> None:
@@ -2696,22 +2723,12 @@ class LayerwiseOffloadManager:
         return self._pin_budget
 
     def offloaded_weight_bytes(self) -> int:
-        """Total bytes of this manager's offloadable weights, from metadata.
+        """Physical bytes of this manager's weights, alignment padding included.
 
-        Size-only companion to ``iter_cpu_weights``: it never materializes the
-        per-weight buffer views, so it is safe to call per request.
+        The planner subtracts this from a storage-based component footprint and
+        adds the device peak back, so it uses the unit of ``layer_weight_bytes``.
         """
-        total = 0
-        for layer_meta in self._weight_metadata.values():
-            for meta in layer_meta.values():
-                # strided copies and weights left on their checkpoint mapping
-                # carry a shape, not a slot in a consolidated buffer
-                if meta.get("preserve_strides", False) or meta.get("mapped", False):
-                    numel = math.prod(meta["shape"])
-                else:
-                    numel = meta["numel"]
-                total += int(numel) * meta["dtype"].itemsize
-        return total
+        return sum(self.layer_weight_bytes().values())
 
     def layer_weight_bytes(self) -> dict[int, int]:
         """Physical bytes copied to the device for each managed layer."""
@@ -2769,7 +2786,7 @@ class LayerwiseOffloadManager:
             target = (
                 _pinned_empty(*source.shape, dtype=dtype)
                 if pinned
-                else torch.empty(source.shape, dtype=dtype)
+                else torch.empty(source.shape, dtype=dtype, device="cpu")
             )
             target.copy_(source)
             consolidated[dtype] = target
@@ -2780,7 +2797,10 @@ class LayerwiseOffloadManager:
                 _pinned_empty(source.shape, dtype=source.dtype, stride=source.stride())
                 if pinned
                 else torch.empty_strided(
-                    size=source.shape, stride=source.stride(), dtype=source.dtype
+                    size=source.shape,
+                    stride=source.stride(),
+                    dtype=source.dtype,
+                    device="cpu",
                 )
             )
             target.copy_(source)
@@ -2820,6 +2840,20 @@ class LayerwiseOffloadManager:
             self._pin_budget.release(untracked_bytes)
         self._layer_hosting[layer_idx] = "pinned" if pinned else "pageable"
 
+    def _validated_pin_target(self, pinned_layers: Iterable[int]) -> set[int]:
+        target = set()
+        for idx in pinned_layers:
+            if isinstance(idx, bool) or not isinstance(idx, int):
+                raise ValueError("pinned layer indices must be integers")
+            target.add(idx)
+        pinnable = set(self.pinnable_layer_indices())
+        if not target <= pinnable:
+            raise ValueError(
+                f"pinned layer selection contains non-pinnable layers: "
+                f"{sorted(target - pinnable)}"
+            )
+        return target
+
     def set_pinned_layers(self, pinned_layers: Iterable[int]) -> tuple[int, ...]:
         """Reassign the manager's anonymous host stores between pin tiers.
 
@@ -2829,13 +2863,10 @@ class LayerwiseOffloadManager:
         allowance to another without a transient HostPin oversubscription.
         Returns the previously pinned layers.
         """
-        target = set(pinned_layers)
-        pinnable = set(self.pinnable_layer_indices())
-        if not target <= pinnable:
-            raise ValueError(
-                f"pinned layer selection contains non-pinnable layers: "
-                f"{sorted(target - pinnable)}"
-            )
+        with self._pin_budget.transaction():
+            return self._apply_pin_target(self._validated_pin_target(pinned_layers))
+
+    def _apply_pin_target(self, target: set[int]) -> tuple[int, ...]:
         previous = self.pinned_layer_indices()
         current = set(previous)
         changed_unpinned: list[int] = []
@@ -2896,8 +2927,16 @@ class LayerwiseOffloadManager:
         resident, streamed = self._layer_bytes_by_residency(
             resident_layers, residency_policy
         )
-        copy_window = min(max(1, self.prefetch_size), len(streamed))
-        return sum(resident) + sum(sorted(streamed, reverse=True)[:copy_window])
+        # The pre-hook starts the next transfers before the post-hook frees
+        # the current layer. Leading placement prefetches a whole second batch;
+        # strided placement tops up only the next N streamed layers.
+        policy = self.residency_policy if residency_policy is None else residency_policy
+        window = (
+            self.prefetch_size + 1
+            if policy == RESIDENCY_POLICY_STRIDED
+            else max(1, 2 * self.prefetch_size)
+        )
+        return sum(resident) + sum(sorted(streamed, reverse=True)[:window])
 
     @torch.compiler.disable
     def set_residency_layout(
@@ -3004,10 +3043,14 @@ class LayerwiseOffloadManager:
                 if i not in self._gpu_layers:
                     # LTX audio VAE traverses decoder.up in reverse order
                     self.prefetch_layer(i, non_blocking=False)
-                if i in self._prefetch_events and self.copy_stream is not None:
-                    torch.get_device_module().current_stream().wait_event(
-                        self._prefetch_events[i]
-                    )
+                if self.copy_stream is not None:
+                    compute_stream = torch.get_device_module().current_stream()
+                    if self._graph_capture_keepalive is not None:
+                        # Copies use the capture stream; join at the consumer in
+                        # this segment instead of carrying an event across breaks.
+                        compute_stream.wait_stream(self.copy_stream)
+                    elif i in self._prefetch_events:
+                        compute_stream.wait_event(self._prefetch_events[i])
 
                 if self.residency_policy == RESIDENCY_POLICY_STRIDED:
                     # Top up the stream at every layer rather than in bursts of
@@ -3559,44 +3602,60 @@ class LayerwiseOffloadableModuleMixin:
             for manager in self.layerwise_offload_managers
         )
 
+    def _validated_pin_targets(
+        self, pinned_layers: Sequence[Sequence[int]]
+    ) -> tuple[set[int], ...]:
+        managers = self.layerwise_offload_managers
+        if len(pinned_layers) != len(managers):
+            raise ValueError("layerwise host-placement group count changed")
+        return tuple(
+            manager._validated_pin_target(target)
+            for manager, target in zip(managers, pinned_layers)
+        )
+
     def release_layerwise_pins_outside(
         self, pinned_layers: Sequence[Sequence[int]]
     ) -> None:
-        """Release pins not in ``pinned_layers`` without acquiring new ones."""
-        if len(pinned_layers) != len(self.layerwise_offload_managers):
-            raise ValueError("layerwise host-placement group count changed")
-        for manager, target in zip(self.layerwise_offload_managers, pinned_layers):
-            retained = set(manager.pinned_layer_indices()) & set(target)
-            manager.set_pinned_layers(retained)
+        """Release pins outside the target without acquiring new ones."""
+        self._switch_layerwise_pins(pinned_layers, release_only=True)
 
     def _apply_layerwise_pinned_layers(
-        self, pinned_layers: Sequence[Sequence[int]]
+        self, targets: tuple[set[int], ...], *, release_only: bool = False
     ) -> None:
-        # Release every allowance first, so a later group can take bytes an
-        # earlier group gives up without a transient budget rejection.
-        self.release_layerwise_pins_outside(pinned_layers)
-        for manager, target in zip(self.layerwise_offload_managers, pinned_layers):
-            manager.set_pinned_layers(target)
+        # Release across all groups before acquiring pins on the shared budget.
+        for manager, target in zip(self.layerwise_offload_managers, targets):
+            manager._apply_pin_target(set(manager.pinned_layer_indices()) & target)
+        if not release_only:
+            for manager, target in zip(self.layerwise_offload_managers, targets):
+                manager._apply_pin_target(target)
 
     def set_layerwise_pinned_layers(
         self, pinned_layers: Sequence[Sequence[int]]
     ) -> tuple[tuple[int, ...], ...]:
-        """Pin exactly ``pinned_layers`` per group; returns the previous pins.
+        """Switch all groups together and return the previous pins."""
+        return self._switch_layerwise_pins(pinned_layers, release_only=False)
 
-        A failure restores the previous pins before re-raising.
-        """
-        previous = self.layerwise_pinned_layers()
-        try:
-            self._apply_layerwise_pinned_layers(pinned_layers)
-        except Exception:
-            self._apply_layerwise_pinned_layers(previous)
-            raise
-        return previous
+    def _switch_layerwise_pins(
+        self, pinned_layers: Sequence[Sequence[int]], *, release_only: bool
+    ) -> tuple[tuple[int, ...], ...]:
+        budgets = {manager.pin_budget for manager in self.layerwise_offload_managers}
+        with ExitStack() as stack:
+            # Groups may share budgets. Acquire each once in a stable order.
+            for budget in sorted(budgets, key=id):
+                stack.enter_context(budget.transaction())
+            targets = self._validated_pin_targets(pinned_layers)
+            previous = self.layerwise_pinned_layers()
+            try:
+                self._apply_layerwise_pinned_layers(targets, release_only=release_only)
+            except Exception:
+                self._apply_layerwise_pinned_layers(tuple(map(set, previous)))
+                raise
+            return previous
 
     def restore_layerwise_pinned_layers(
         self, pinned_layers: Sequence[Sequence[int]]
     ) -> None:
-        self._apply_layerwise_pinned_layers(pinned_layers)
+        self.set_layerwise_pinned_layers(pinned_layers)
 
     def prefetch_layerwise_attr(
         self, layers_attr: str, layer_idx: int, *, non_blocking: bool = True
@@ -3626,13 +3685,24 @@ class LayerwiseOffloadableModuleMixin:
         """
         if self.layerwise_offload_managers is None:
             return
-        for manager in self.layerwise_offload_managers:
-            if manager.enabled:
+        touched: list[LayerwiseOffloadManager] = []
+        try:
+            for manager in self.layerwise_offload_managers:
+                if not manager.enabled:
+                    continue
                 manager.remove_forward_hooks()
+                touched.append(manager)
                 # whoever disables offload edits the weights the host stores hold
                 manager.set_use_dtype(None)
                 manager.load_all_layers()
                 manager.enabled = False
+        except Exception:
+            for manager in reversed(touched):
+                try:
+                    manager.rollback_materialization()
+                except Exception:
+                    logger.exception("Failed to restore layerwise offload")
+            raise
 
     def enable_offload(self) -> None:
         """Re-enable layerwise offload: sync weights to CPU, release layers, and restore hooks."""
