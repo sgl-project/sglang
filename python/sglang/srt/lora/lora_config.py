@@ -143,6 +143,10 @@ def resolve_regex_target_modules(pattern: str, base_model) -> set[str]:
     """Match a PEFT regex ``target_modules`` string against ``base_model``."""
     from sglang.srt.layers.linear import LinearBase
     from sglang.srt.layers.moe.fused_moe_triton.layer import FusedMoE
+    from sglang.srt.layers.vocab_parallel_embedding import (
+        ParallelLMHead,
+        VocabParallelEmbedding,
+    )
     from sglang.srt.lora.layers import unwrap_lora_layer
 
     regex = re.compile(pattern)
@@ -157,11 +161,22 @@ def resolve_regex_target_modules(pattern: str, base_model) -> set[str]:
         )
 
     for name, module in base_model.named_modules():
-        if should_apply is not None and not should_apply(name):
-            continue
         if "base_layer" in name.split("."):
             continue
         unwrapped = unwrap_lora_layer(module)
+        if isinstance(unwrapped, VocabParallelEmbedding):
+            # named_modules omits the lm_head alias of tied embeddings.
+            if getattr(base_model, "lm_head", None) is module and _matches("lm_head"):
+                matched_raw.add("lm_head")
+            if _matches(name):
+                matched_raw.add(
+                    "lm_head"
+                    if isinstance(unwrapped, ParallelLMHead)
+                    else "embed_tokens"
+                )
+            continue
+        if should_apply is not None and not should_apply(name):
+            continue
         if isinstance(unwrapped, FusedMoE):
             for proj in ("gate_proj", "up_proj", "down_proj", "gate_up_proj"):
                 if _matches(f"{name}.{proj}") or any(
@@ -212,6 +227,9 @@ def get_normalized_target_modules(
             resolved = resolve_regex_target_modules(target_modules, base_model)
             if resolved:
                 return resolved
+            raise ValueError(
+                f"LoRA target_modules regex {target_modules!r} matched no supported modules"
+            )
         raise ValueError(
             "Only 'all' or 'all-linear' can be used as the string for target module"
         )

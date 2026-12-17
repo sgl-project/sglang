@@ -224,11 +224,12 @@ def _routed_expert_module_names(model_config: Any) -> list[str]:
         if not _is_routed_moe_layer(text_config, layer):
             continue
         base = f"model.layers.{layer}.mlp.experts"
-        names.append(f"{base}.gate_up_proj")
+        projections = ("gate_proj", "up_proj", "down_proj", "gate_up_proj")
+        names.extend(f"{base}.{proj}" for proj in projections)
         names.extend(
             f"{base}.{expert}.{proj}"
             for expert in range(num_experts)
-            for proj in ("gate_proj", "up_proj", "down_proj")
+            for proj in projections
         )
     return names
 

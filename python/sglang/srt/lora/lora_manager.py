@@ -922,42 +922,25 @@ class LoRAManager:
             self.target_modules = set()
 
         for lora_id, config in self.configs.items():
-            # Handle PEFT shorthand strings ("all-linear", "all") and regex strings.
-            if isinstance(config.target_modules, str):
-                if config.target_modules in ("all-linear", "all"):
-                    if target_modules is not None:
-                        # CLI --lora-target-modules already provided; skip
-                        # per-adapter inference for this adapter.
-                        continue
-                    else:
-                        # Resolve by scanning the base model for all
-                        # LoRA-compatible linear modules.
-                        adapter_target_modules = auto_detect_lora_target_modules(
-                            self.base_model
-                        )
-                        logger.info(
-                            "LoRA adapter '%s' uses target_modules='%s'. "
-                            "Resolved to %s by inspecting the base model.",
-                            self.lora_refs[lora_id].lora_name,
-                            config.target_modules,
-                            sorted(adapter_target_modules),
-                        )
-                        self.target_modules.update(adapter_target_modules)
-                        continue
-                else:
-                    adapter_target_modules = get_normalized_target_modules(
-                        config.target_modules, base_model=self.base_model
-                    )
-            elif isinstance(config.target_modules, list):
+            if config.target_modules in ("all-linear", "all"):
+                if target_modules is not None:
+                    continue
+                adapter_target_modules = auto_detect_lora_target_modules(
+                    self.base_model
+                )
+                logger.info(
+                    "LoRA adapter '%s' uses target_modules='%s'. Resolved to %s by inspecting the base model.",
+                    self.lora_refs[lora_id].lora_name,
+                    config.target_modules,
+                    sorted(adapter_target_modules),
+                )
+            elif isinstance(config.target_modules, (str, list)):
                 adapter_target_modules = get_normalized_target_modules(
                     config.target_modules, base_model=self.base_model
                 )
             else:
                 raise ValueError(
-                    f"SGLang currently only supports inferring LoRA target modules when a list of "
-                    "suffixes is provided in `target_modules` field of PEFT config. Please explicitly "
-                    "specify `--lora-target-modules` during server startup. You can specify `all` to "
-                    "enable all support modules types. "
+                    "LoRA target_modules must be a list of suffixes or a PEFT string"
                 )
 
             if target_modules is not None:
@@ -1028,22 +1011,7 @@ class LoRAManager:
             base_model=self.base_model,
         )
         lora_adapter.initialize_weights()
-        if not self.target_routed_moe and self._adapter_has_routed_moe_weights(
-            lora_adapter
-        ):
-            self.configs.pop(lora_ref.lora_id, None)
-            raise ValueError(
-                f"LoRA adapter '{lora_ref.lora_name}' targets routed MoE experts, "
-                "which were not wrapped at startup."
-            )
-
-        warn_if_adapter_targets_embeddings(
-            lora_name=lora_ref.lora_name,
-            embedding_layer_names=lora_adapter.embedding_layers.keys(),
-            speculative_algorithm=self.speculative_algorithm,
-        )
-
-        self.loras[lora_ref.lora_id] = lora_adapter
+        self._register_adapter(lora_ref, lora_adapter)
 
     def load_lora_weights_from_tensors(
         self, lora_ref: LoRARef, tensors: Dict[str, torch.Tensor]
@@ -1060,6 +1028,9 @@ class LoRAManager:
             base_model=self.base_model,
         )
         lora_adapter.initialize_weights_from_tensors(tensors)
+        self._register_adapter(lora_ref, lora_adapter)
+
+    def _register_adapter(self, lora_ref: LoRARef, lora_adapter: LoRAAdapter):
         if not self.target_routed_moe and self._adapter_has_routed_moe_weights(
             lora_adapter
         ):
@@ -1291,9 +1262,7 @@ class LoRAManager:
                 )
                 continue
 
-            if isinstance(module, (FusedMoE, InklingBatchDenseMLP)) and all(
-                x in self.target_modules for x in ["gate_up_proj", "down_proj"]
-            ):
+            if isinstance(module, (FusedMoE, InklingBatchDenseMLP)):
                 layer_id = get_layer_id(module_name)
                 if layer_id is None:
                     # FusedMoE submodules outside the decoder layer hierarchy
@@ -1307,6 +1276,8 @@ class LoRAManager:
                     and not self.target_routed_moe
                 ):
                     native_moes.append((layer_id, module_name, module))
+                    continue
+                if not {"gate_up_proj", "down_proj"} <= self.target_modules:
                     continue
                 if isinstance(module, InklingBatchDenseMLP):
                     module.initialize_lora(self.lora_backend)

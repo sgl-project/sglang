@@ -16,6 +16,7 @@ from sglang.srt.lora.torch_ops.lora_ops import sgemm_lora_a_fwd, sgemm_lora_b_fw
 from sglang.srt.lora.utils import auto_detect_lora_target_modules, get_hidden_dim
 from sglang.srt.models.deepseek_v2 import DeepseekV2MoE
 from sglang.srt.models.pixtral import PixtralForConditionalGeneration
+from sglang.srt.runtime_context import get_context, get_parallel
 from sglang.test.ci.ci_register import register_cpu_ci
 
 register_cpu_ci(est_time=10, suite="base-a-test-cpu")
@@ -107,6 +108,25 @@ def _llama_adapter(uid: str, target_modules: str) -> LoRAAdapter:
 
 def _adapter_with(weights: dict) -> SimpleNamespace:
     return SimpleNamespace(layers=[SimpleNamespace(weights=weights)])
+
+
+def _manager():
+    with (
+        get_context().override_server_args() as args,
+        get_parallel().override(
+            tp_size=1, attn_tp_size=1, attn_dp_size=1, moe_tp_size=1, attn_cp_size=1
+        ),
+        patch("sglang.srt.lora.lora_manager.get_backend_from_name"),
+        patch.object(LoRAManager, "init_state"),
+    ):
+        return LoRAManager(
+            base_model=nn.Linear(2, 2),
+            base_hf_config=SimpleNamespace(vocab_size=128),
+            max_loras_per_batch=2,
+            load_config=None,
+            dtype=torch.float32,
+            server_args=args,
+        )
 
 
 class TestMistralLarge4LoRA(unittest.TestCase):
@@ -349,33 +369,18 @@ class TestMistralLarge4LoRA(unittest.TestCase):
             )
 
     def test_detect_routed_moe_loras(self):
-        mgr = LoRAManager.__new__(LoRAManager)
+        mgr = _manager()
+        prefix = "language_model.model.layers.1.mlp"
         mgr.loras = {
-            "a": SimpleNamespace(
-                layers=[
-                    SimpleNamespace(
-                        weights={
-                            "language_model.model.layers.1.mlp.shared_experts.gate_up_proj.lora_A.weight": torch.randn(
-                                32, 6144
-                            )
-                        }
-                    )
-                ]
+            "a": _adapter_with(
+                {f"{prefix}.shared_experts.gate_up_proj.lora_A.weight": torch.empty(1)}
             )
         }
         self.assertFalse(mgr._detect_routed_moe_loras())
 
         mgr.loras = {
-            "b": SimpleNamespace(
-                layers=[
-                    SimpleNamespace(
-                        weights={
-                            "language_model.model.layers.1.mlp.experts.0.gate_up_proj.lora_A.weight": torch.randn(
-                                32, 6144
-                            )
-                        }
-                    )
-                ]
+            "b": _adapter_with(
+                {f"{prefix}.experts.0.gate_up_proj.lora_A.weight": torch.empty(1)}
             )
         }
         self.assertTrue(mgr._detect_routed_moe_loras())
@@ -398,8 +403,7 @@ class TestMistralLarge4LoRA(unittest.TestCase):
         self.assertNotIn("dyn", mgr.configs)
 
     def test_failed_adapter_initialization_drops_config_on_retry(self):
-        mgr = LoRAManager.__new__(LoRAManager)
-        mgr.base_hf_config = SimpleNamespace(vocab_size=128)
+        mgr = _manager()
         mgr.load_config = mgr.lora_backend = mgr.base_model = None
         mgr.configs = {"loaded": object()}
         mgr.loras = {}
@@ -413,12 +417,12 @@ class TestMistralLarge4LoRA(unittest.TestCase):
             adapter.return_value.initialize_weights_from_tensors.side_effect = (
                 ValueError("bad pair")
             )
-            for i in range(4):
+            for i, source in enumerate(("file", "tensors") * 2):
                 ref = SimpleNamespace(lora_id=str(i), lora_path="path", lora_name="bad")
-                with self.subTest(attempt=i):
+                with self.subTest(source=source, attempt=i):
                     result = (
                         mgr.load_lora_adapter_from_tensors(ref, {}, {})
-                        if i % 2
+                        if source == "tensors"
                         else mgr._load_lora_adapter(ref)
                     )
                     self.assertFalse(result.success)
@@ -428,7 +432,7 @@ class TestMistralLarge4LoRA(unittest.TestCase):
                     self.assertFalse(mgr.lora_refs)
 
     def _init_state(self, *, loras, cli_targets, resolved_targets) -> LoRAManager:
-        mgr = LoRAManager.__new__(LoRAManager)
+        mgr = _manager()
         mgr.base_model = None
         mgr.lora_backend = SimpleNamespace(validate_lora_targets=lambda **_: None)
         mgr._experts_shared_outer_override = False
@@ -482,7 +486,7 @@ class TestMistralLarge4LoRA(unittest.TestCase):
             )
 
     def test_replicated_q_rejects_standalone_q_proj(self):
-        mgr = LoRAManager.__new__(LoRAManager)
+        mgr = _manager()
         with patch(
             "sglang.srt.lora.lora_manager.get_parallel",
             return_value=SimpleNamespace(dcp_replicate_q_proj=True),
@@ -493,14 +497,13 @@ class TestMistralLarge4LoRA(unittest.TestCase):
     def test_quant_once_skips_lora_wrapped_shared_gate_up(self):
         """Quantize-once stays off when the shared expert's gate_up is LoRA-wrapped
         while the routed experts run natively."""
-        moe = DeepseekV2MoE.__new__(DeepseekV2MoE)
-        nn.Module.__init__(moe)
+        moe = SimpleNamespace()
         moe.num_fused_shared_experts = 0
         moe.shared_experts = _dummy_mlp()
         moe.shared_experts.gate_up_proj = BaseLayerWithLoRA(_DummyLinear(), None)
         moe.shared_experts_is_fp8 = True
         moe.shared_experts_weight_block_size = [128, 128]
-        self.assertFalse(moe.compute_shared_moe_prequant_eligible()[0])
+        self.assertFalse(DeepseekV2MoE.compute_shared_moe_prequant_eligible(moe)[0])
 
     def test_lora_hook_regex_targets_routed_experts(self):
         """Runner selection sees a regex that targets any routed expert of any layer,
@@ -511,6 +514,8 @@ class TestMistralLarge4LoRA(unittest.TestCase):
             hf_text_config=text_config, hf_config=text_config
         )
         for target, want in (
+            (r"^model\.layers\.30\.mlp\.experts\.7\.gate_up_proj$", True),
+            (r"^model\.layers\.30\.mlp\.experts\.(gate|up|down)_proj$", True),
             (TRL_REGEX, False),
             (r"^model\.layers\.\d+\.mlp\.experts\.\d+\.gate_proj$", True),
             (r"^model\.layers\.30\.mlp\.experts\.7\.(gate|up|down)_proj$", True),
