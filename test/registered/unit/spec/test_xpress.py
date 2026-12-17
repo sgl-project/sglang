@@ -28,6 +28,17 @@ def _head():
     return XPressRefinerHead(61, 32, 8, rank=32, mlp_hidden=64, topc=0)
 
 
+def _bare_xpress_model():
+    # The tests exercise the real loader without building attention layers.
+    model = Qwen3XPressModel.__new__(Qwen3XPressModel)
+    nn.Module.__init__(model)
+    model.corrector = None
+    model.own_lm_head = None
+    model._checkpoint_loaded = False
+    model.use_hc = False
+    return model
+
+
 def test_xpress_mixer_folds_training_residual():
     head = _head()
     raw = torch.randn_like(head.mix_L)
@@ -113,8 +124,7 @@ def test_xpress_draft_sampler_capture_hook():
 
 
 def test_xpress_checkpoint_load_folds_mixer(monkeypatch):
-    model = Qwen3XPressModel.__new__(Qwen3XPressModel)
-    nn.Module.__init__(model)
+    model = _bare_xpress_model()
     model.layers = nn.ModuleList()
     model.projector_type = None
     model.xpress_head = _head()
@@ -144,8 +154,7 @@ def test_xpress_checkpoint_load_folds_mixer(monkeypatch):
 
 
 def test_xpress_post_load_refreshes_fused_mixer():
-    model = Qwen3XPressModel.__new__(Qwen3XPressModel)
-    nn.Module.__init__(model)
+    model = _bare_xpress_model()
     model.layers = nn.ModuleList()
     model.xpress_head = _head()
     model.post_load_weights()
@@ -159,8 +168,7 @@ def test_xpress_post_load_refreshes_fused_mixer():
 
 
 def test_xpress_post_load_runs_parent_before_refiner(monkeypatch):
-    model = Qwen3XPressModel.__new__(Qwen3XPressModel)
-    nn.Module.__init__(model)
+    model = _bare_xpress_model()
     model.xpress_head = _head()
     events = []
 

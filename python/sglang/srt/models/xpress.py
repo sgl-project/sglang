@@ -192,6 +192,10 @@ class Qwen3XPressModel(DFlashDraftModel):
 
     def __init__(self, config, quant_config=None, prefix: str = "") -> None:
         super().__init__(config, quant_config=quant_config, prefix=prefix)
+        if self.own_lm_head is not None:
+            raise ValueError(
+                "XPress checkpoints with a separate LM head are not supported."
+            )
         dflash_config = getattr(config, "dflash_config", None) or {}
         if not isinstance(dflash_config, dict):
             dflash_config = vars(dflash_config)
