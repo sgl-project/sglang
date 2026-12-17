@@ -318,12 +318,14 @@ __global__ __launch_bounds__(128) void hcpf_finred_w_kernel(const __grid_constan
 #pragma unroll
   for (uint32_t s = 0; s < kNpin; ++s) tot += p.hc.part[(row * kNpin + s) * kHc + w];
   const float gate = 2.0f / (1.0f + math::exp(-tot / kHc));  // the served gate, slots in order
+  // The front's ids / weights are this site's: written by its router CTA before the LL tile words the FC engine
+  // acquires before triggering this grid. Loaded through L2 (.cg): an SM's L1 may hold the previous step's lines.
   uint32_t mine = 0;
   bf16_t wk[kTopK];
 #pragma unroll
   for (uint32_t k = 0; k < kTopK; ++k) {
-    mine |= static_cast<uint32_t>((p.tids[row * kTopK + k] >> 7) == static_cast<int32_t>(w)) << k;
-    wk[k] = p.weights[row * kTopK + k];
+    mine |= static_cast<uint32_t>((__ldcg(p.tids + row * kTopK + k) >> 7) == static_cast<int32_t>(w)) << k;
+    wk[k] = __ushort_as_bfloat16(__ldcg(reinterpret_cast<const unsigned short*>(p.weights) + row * kTopK + k));
   }
   const float sgate = p.shared_gate[row];
 
@@ -606,6 +608,15 @@ class Ring:
 
     def clean(self) -> bool:
         return bool((self.buffer.view(torch.int16) == NEG0).all())
+
+    def pub_table(self, slot: int) -> torch.Tensor:
+        """FceFront opt pub's table for a slot: the four rings' slot bases (rank order), this rank's shared offset."""
+        t = self._tabs.get(slot) if hasattr(self, "_tabs") else None
+        if t is None:
+            self._tabs = getattr(self, "_tabs", {})
+            v = [p + slot * NSRC * MAXR * H * 2 for p in self.peers] + [(TOPK + self.rank) * MAXR * H * 2]
+            t = self._tabs[slot] = torch.tensor(v, dtype=torch.int64, device=self.buffer.device)
+        return t
 
 
 def build_ring(rank: int, group=None) -> Ring:

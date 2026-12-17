@@ -12,6 +12,8 @@ import os
 
 import torch
 
+from sglang.srt.layers.moe.moe_runner import q38_fin_f
+
 logger = logging.getLogger(__name__)
 
 _FCE = os.environ.get("SGLANG_Q38_FCE", "0") == "1"
@@ -74,22 +76,23 @@ def disarm():
     return out
 
 
-def _opts(ll):
-    return ENGINE_OPTS + (("ll",) if ll else ())
+def _opts(ll, pub=False):
+    return ENGINE_OPTS + (("ll",) if ll else ()) + (("pub",) if pub else ())
 
 
-def _runner(dev, rows, maxt, ll):
-    key = (dev.index, rows, maxt, ll)
+def _runner(dev, rows, maxt, ll, pub=False):
+    key = (dev.index, rows, maxt, ll, pub)
     if key not in _R:
         from sglang.kernels.ops.moe.q38fce_front import FceFrontRunner
 
-        _R[key] = FceFrontRunner(dev, rows, maxt, opts=_opts(ll))
+        _R[key] = FceFrontRunner(dev, rows, maxt, opts=_opts(ll, pub))
     return _R[key]
 
 
 def prepare(*, rows, tile, maxt, quant_info, moe_kwargs, hidden_states):
-    """Called by decode_front.run before the front launch (consumes the arm): (runner, arm, ll) when the engine runs
-    for this call, else None (served FC1 / FC2)."""
+    """Called by decode_front.run before the front launch (consumes the arm): (runner, arm, ll, pub) when the engine
+    runs for this call, else None (served FC1 / FC2). pub (MOEC8, q38_fin_f): the engine publishes into the finalize
+    rings and the folded finalize runs reduce-only."""
     global _arm
     a, _arm = _arm, None
     if a is None or rows not in ROWS or tile != 8 or quant_info.local_num_experts != 128:
@@ -101,10 +104,17 @@ def prepare(*, rows, tile, maxt, quant_info, moe_kwargs, hidden_states):
     if xq.numel() != rows * 1280 or xsf.numel() != rows * 160 or not xq.is_contiguous() or not xsf.is_contiguous():
         return None
     ll = _LL
-    r = _R.get((x.device.index, rows, maxt, ll))
-    if (r is None or not r.ready(quant_info.w13_weight)) and torch.cuda.is_current_stream_capturing():
+    capturing = torch.cuda.is_current_stream_capturing()
+    r = _R.get((x.device.index, rows, maxt, ll, False))
+    if (r is None or not r.ready(quant_info.w13_weight)) and capturing:
         return None  # buffers, compile and tensor maps outside any capture (the capture's warmup runs eagerly first)
-    return _runner(x.device, rows, maxt, ll), a, ll
+    pub = ll and q38_fin_f.prepare(rows, quant_info)
+    if ll and q38_fin_f._F and not capturing:  # the publishing engine compiles in the warmup too
+        _runner(x.device, rows, maxt, ll, True).precompile(quant_info.w13_weight, quant_info.w2_weight, x.stride(0))
+    if pub:
+        rp = _R.get((x.device.index, rows, maxt, ll, True))
+        pub = rp is not None and rp.ready(quant_info.w13_weight)
+    return _runner(x.device, rows, maxt, ll, pub), a, ll, pub
 
 
 def front_early(plan):
@@ -117,14 +127,19 @@ def front_ctrl(plan) -> int:
     return plan[0].ctrl.data_ptr() if plan is not None and plan[2] else 0
 
 
-def run(plan, *, rows, tile, maxt, p2t, cte, ctl, nct, quant_info, moe_kwargs, hidden_states):
-    """Called by decode_front.run right after the front launch: the engine's g2 (FC2 rows at the front's e2p)."""
+def run(plan, *, rows, tile, maxt, p2t, cte, ctl, nct, quant_info, moe_kwargs, hidden_states, tids=None):
+    """Called by decode_front.run right after the front launch: the engine's g2 (FC2 rows at the front's e2p; under
+    pub nothing is written there: the finalize takes q38_fin_f's rings)."""
     global _out
-    r, (wgu, wd, norm), ll = plan
+    r, (wgu, wd, norm), ll, pub = plan
     xq, xsf = moe_kwargs["hidden_states"], moe_kwargs["hidden_states_scale"]
+    kw = {"pub": q38_fin_f.table(quant_info.w13_weight, tids)} if pub else {}
     g2, sh = r(quant_info.w13_weight, quant_info.w13_weight_scale, quant_info.w2_weight, quant_info.w2_weight_scale,
-               quant_info.g1_alphas, quant_info.g2_alphas, norm, hidden_states, wgu, wd, p2t, cte, ctl, nct, xq, xsf)
+               quant_info.g1_alphas, quant_info.g2_alphas, norm, hidden_states, wgu, wd, p2t, cte, ctl, nct, xq, xsf,
+               **kw)
     _out = sh
+    if pub:
+        q38_fin_f.say(rows)
     if (rows, ll) not in _seen and torch.cuda.is_current_stream_capturing():
         _seen.add((rows, ll))
         rank = torch.distributed.get_rank() if torch.distributed.is_initialized() else 0

@@ -9,7 +9,13 @@ tile y), so the served finalize all-reduce reads them through the front's e2p.
 Shared expert (this rank's TP4 shard): gate_up pairs on warps 0-3 of CTAs 0-39 (one pair per warp; x copied to those
 40 CTAs only), act -> global, counter S; every CTA runs its shared-down rows between its FC1 and FC2 epilogues
 (sh only feeds the finalize). The shared gate (sigmoid(x . wg)) stays the served kernel.
-Roles otherwise as FceTep: warps 4 UMMA, 5 x staging + poll, 6 poll, 7 TMA producer. Spins bounded (trap)."""
+Roles otherwise as FceTep: warps 4 UMMA, 5 x staging + poll, 6 poll, 7 TMA producer. Spins bounded (trap).
+
+MOEC8 opt pub (finalize F form, with ll): instead of g2 / sh, every FC2 value and every shared-down value goes straight
+into the four ranks' finalize rings (hcpf_finred: [slot][src = top-k slot k, or 10 + rank for the shared partial]
+[row][2560] bf16, -0.0 = not ready, so -0.0 is written as +0.0); the reduce-only finred folds. A row's top-k slot k
+comes from the LL tile word ((k + 1) nibbles). The g2 argument then points at the pub table (int64 [5]: the four
+rings' slot bases in rank order, the byte offset of this rank's shared source)."""
 import cuda.bindings.driver as cuda
 import cutlass
 import cutlass.cute as cute
@@ -35,6 +41,15 @@ from .q38fce_tcg_moe import _asm, _gtimer
 # routed; M <= 6), [62 + q] quant CTA q done.
 LL_TILE, LL_QF, LL_WORDS = 2, 62, 64
 C_LL = 112                    # ctrl word: CTAs done reading the LL words (the last one clears them)
+
+
+@dsl_user_op
+def pub_u16x4(a0, a1, a2, a3, v, *, loc=None, ip=None):
+    """The bf16 bits v (low 16) to four addresses, -0.0 (0x8000) as +0.0 (the rings' not-ready marker)."""
+    _asm(None, [Int64(a).ir_value(loc=loc, ip=ip) for a in (a0, a1, a2, a3)] + [Int32(v).ir_value(loc=loc, ip=ip)],
+         "{ .reg .b32 w; .reg .b16 t; .reg .pred p;\n and.b32 w, $4, 0xffff;\n setp.eq.u32 p, w, 0x8000;\n"
+         " selp.b32 w, 0, w, p;\n cvt.u16.u32 t, w;\n st.global.u16 [$0], t;\n st.global.u16 [$1], t;\n"
+         " st.global.u16 [$2], t;\n st.global.u16 [$3], t; }", "l,l,l,l,r,~{memory}", loc, ip)
 
 
 @dsl_user_op
@@ -94,11 +109,14 @@ def _gdc_wait_asm(*, loc=None, ip=None):
 NPC = NPT // EPI_WARPS        # CTAs holding the shared gate_up pairs (40)
 TILE = 8                      # the front's tile (trtllm-gen t128x8: one tile per present local expert at M <= 8)
 OPTS = ("tmpf", "w2mid", "xu")
-XOPTS = ("pl", "np", "ph", "pq", "ll", "llw", "wu")  # ll: MOEC7 2a-LL hand-off (poll the front's LL words, PDL wait
+XOPTS = ("pl", "np", "ph", "pq", "ll", "llw", "wu",
+         "pub")                # ll: MOEC7 2a-LL hand-off (poll the front's LL words, PDL wait
                               # at exit; implies wu); rig probes: llw = ll + the entry PDL wait kept, wu = warp-uniform
                               # role index without ll; pl: pairs after this CTA's FC1 epilogues; np: no shared expert (timing probe);
                               # ph: pairs on the last NPC CTAs; pq: one pair per CTA (0..159), K split over its 4
-                              # epilogue warps (a warp's dot chain is ~4x shorter; partials summed in smem)
+                              # epilogue warps (a warp's dot chain is ~4x shorter; partials summed in smem);
+                              # pub: MOEC8 F form (see the module docstring)
+RING_MAXR = 8                 # hcpf_finred ring: rows per source
 KQ = H * 2 // 16 // EPI_WARPS  # 16 B chunks of a pair row per warp in pq (80)
 QPL = (KQ + 31) // 32         # chunk slots per lane in pq (3)
 
@@ -124,6 +142,13 @@ class FceFront(fe.FceTep):
         self.aux_off = ((maxt + 1) * TILE + 2 * maxt + 2 + 64) * 4
         self.nq = -(-(M * (H // 16)) // 640)
         assert not self.ll or (M <= 6 and maxt <= LL_QF - LL_TILE and self.nq <= LL_WORDS - LL_QF)
+        self.pub = "pub" in self.opts
+        if self.pub:  # smem: the LL tile words (k of each row) and the pub table
+            assert self.ll and not self.np and M <= RING_MAXR
+            self.L.kw = self.L.smem
+            self.L.pubt = d3._round_up(self.L.kw + NLOC * 4, 8)
+            self.L.smem = d3._round_up(self.L.pubt + 5 * 8, 16)
+            assert self.L.smem <= 232448, self.L.smem
 
     @cute.jit
     def __call__(self, tmap13: Int64, w13_sf: Int64, tmap2: Int64, w2_sf: Int64, a1: Int64, a2: Int64, norm: Int64,
@@ -150,6 +175,7 @@ class FceFront(fe.FceTep):
         alloc = cutlass.utils.SmemAllocator()
         smem = alloc.allocate_array(Int32, L.smem // 4, byte_alignment=1024)
         base = smem.toint()
+        self._pbase = base
         misc = self._misc(base)
         xbar = sptr(base + L.xbar, Int64, 8)
         xbar_a = base + L.xbar
@@ -205,6 +231,9 @@ class FceFront(fe.FceTep):
             if tidx == PROD_WARP * 32:
                 prefetch_tmap(tmap13)
                 prefetch_tmap(tmap2)
+        if cutlass.const_expr(self.pub):
+            if tidx < 5:  # host-written at setup: safe before any wait
+                _smem(base + L.pubt, 5, Int64, 8)[tidx] = cute.arch.load(gptr(g2 + Int64(tidx) * 8, Int64, 8), Int64)
         _fence_before()
         cute.arch.barrier()
         _fence_after()
@@ -320,9 +349,13 @@ class FceFront(fe.FceTep):
                 if y0 < nv:
                     vinfo[y0] = w0 & Int32(0x7F)
                     mask[w0 & Int32(0x7F)] = self._ll_mask(w0)
+                    if cutlass.const_expr(self.pub):
+                        _smem(base + L.kw, NLOC)[y0] = w0
                 if y0 + 1 < nv:
                     vinfo[y0 + 1] = w1 & Int32(0x7F)
                     mask[w1 & Int32(0x7F)] = self._ll_mask(w1)
+                    if cutlass.const_expr(self.pub):
+                        _smem(base + L.kw, NLOC)[y0 + 1] = w1
             if lane == 0:
                 misc[d3._M_NV] = nv
                 misc[d3._M_TAG] = w1 & Int32(0x7FFFFFFF)
@@ -466,10 +499,41 @@ class FceFront(fe.FceTep):
                     sel = fe.sel_eq(lane, Int32(m), fe.f32_bits(self._wsum(acc[m])), sel)
                 sel = fe.as_f32(sel)
                 if lane < self.M:
-                    fe.st_global_u16(sh + (Int64(lane) * H + hr) * 2, fe.bf16_bits_from_f32(sel))
+                    self._pub_sh(base, lane, hr, fe.bf16_bits_from_f32(sel), sh)
         if cutlass.const_expr(self.ts):
             if tidx == 0:
                 self._tsv(tsb, TS_SLOTS + 15, fe._gtimer())
+
+    @cute.jit
+    def _pub_sh(self, base, m, hr, bits, sh):
+        """Shared-down value of row m, column hr: sh, or (pub) this rank's shared source in the four rings."""
+        if cutlass.const_expr(self.pub):
+            pt = _smem(base + self.L.pubt, 5, Int64, 8)
+            off = pt[4] + (Int64(m) * H + Int64(hr)) * 2
+            pub_u16x4(pt[0] + off, pt[1] + off, pt[2] + off, pt[3] + off, bits)
+        else:
+            fe.st_global_u16(sh + (Int64(m) * H + hr) * 2, bits)
+
+    @cute.jit
+    def _fc2_g2(self, ta, u, al, v, mk, g2):
+        """FceTep._fc2_g2; pub: row m's value (top-k slot k from the LL tile word of tile v) into the four rings'
+        source k. Same value bits as the g2 store."""
+        if cutlass.const_expr(self.pub):
+            tidx, _, _ = cute.arch.thread_idx()
+            lane = cute.arch.lane_idx()
+            warp = self._warp(tidx)
+            hh = (4 * u + warp) * 32 + 4 * (lane % 8) + lane // 8
+            vv = fe.ld_acc(ta, 8)
+            base = self._pbase  # the kernel's smem base (trace-time handle; _fc2_g2 has no base argument)
+            pt = _smem(base + self.L.pubt, 5, Int64, 8)
+            kw = _smem(base + self.L.kw, NLOC)[v]
+            for m in cutlass.range_constexpr(self.M):
+                if ((mk >> m) & 1) != 0:
+                    off = (Int64(((kw >> (7 + 4 * m)) & Int32(0xF)) - 1) * RING_MAXR + m) * (H * 2) + Int64(hh) * 2
+                    pub_u16x4(pt[0] + off, pt[1] + off, pt[2] + off, pt[3] + off,
+                              d3.bf16_bits_from_f32(fe.mul_f32(al, fe.as_f32(vv[m]))))
+        else:
+            fe.FceTep._fc2_g2(self, ta, u, al, v, mk, g2)
 
     @cute.jit
     def _e_epi_f(self, a1, a2, norm, lines, g2, base, nv, tag, dv, wv, item, xbar, act, sh, ctrl, tsb):
@@ -556,20 +620,33 @@ class FceFrontRunner:
     def ready(self, w1) -> bool:
         return self.compiled is not None and w1.data_ptr() in self.tmaps
 
-    def __call__(self, w1, s1, w2, s2, a1, a2, norm, x, wgu, wd, p2t, cte, ctl, nct, xq, xsf, ts_slot=0):
-        """w1 / s1 / w2 / s2: the rank's 128 local experts (trtllm-gen layout); a1 / a2: per local expert alphas (fp32);
-        norm: the FC2 input scale (fp32 [1]); x [M, 2560] bf16 rows (row stride x.stride(0)); wgu [320, 2560],
-        wd [2560, 160] bf16 (TP4 shard); p2t / cte / ctl / nct: the front's tables; xq / xsf: the front's NVFP4 x."""
-        assert x.shape == (self.M, H) and x.stride(1) == 1 and x.stride(0) % 8 == 0
-        assert wgu.shape == (2 * IS, H) and wd.shape == (H, IS) and w1.shape[0] == NLOC
+    def precompile(self, w1, w2, xstride):
+        """Tensor maps for these experts and the compiled kernel, without a launch (eager only)."""
+        self._tmaps(w1, w2)
+        if self.compiled is None:
+            self.compiled = cute.compile(self.k, *([Int64(0)] * 22), Int32(xstride),
+                                         cuda.CUstream(torch.cuda.current_stream().cuda_stream))
+
+    def _tmaps(self, w1, w2):
         key = w1.data_ptr()
         if key not in self.tmaps:
             self.tmaps[key] = (d3.tensor_map(w1.view(torch.uint8).reshape(-1, H // 2), 64, 5),
                                d3.tensor_map(w2.view(torch.uint8).reshape(-1, d3.I // 2), 128, 5))
-        t13, t2 = self.tmaps[key]
+        return self.tmaps[key]
+
+    def __call__(self, w1, s1, w2, s2, a1, a2, norm, x, wgu, wd, p2t, cte, ctl, nct, xq, xsf, ts_slot=0, pub=None):
+        """w1 / s1 / w2 / s2: the rank's 128 local experts (trtllm-gen layout); a1 / a2: per local expert alphas (fp32);
+        norm: the FC2 input scale (fp32 [1]); x [M, 2560] bf16 rows (row stride x.stride(0)); wgu [320, 2560],
+        wd [2560, 160] bf16 (TP4 shard); p2t / cte / ctl / nct: the front's tables; xq / xsf: the front's NVFP4 x;
+        pub (opt pub only): the pub table, int64 [5] (ring slot bases of ranks 0..3, this rank's shared offset)."""
+        assert x.shape == (self.M, H) and x.stride(1) == 1 and x.stride(0) % 8 == 0
+        assert (pub is not None) == self.k.pub and (pub is None or (pub.dtype == torch.int64 and pub.numel() == 5))
+        assert wgu.shape == (2 * IS, H) and wd.shape == (H, IS) and w1.shape[0] == NLOC
+        t13, t2 = self._tmaps(w1, w2)
         P = lambda t: Int64(t.data_ptr())  # noqa: E731
         args = [P(t13), P(s1), P(t2), P(s2), P(a1), P(a2), P(norm), P(x), P(wgu), P(wd), P(p2t), P(cte), P(ctl),
-                P(nct), P(xq), P(xsf), P(self.act), P(self.sh), P(self.lines), P(self.g2), P(self.ctrl),
+                P(nct), P(xq), P(xsf), P(self.act), P(self.sh), P(self.lines), P(self.g2 if pub is None else pub),
+                P(self.ctrl),
                 Int64(self.tsb[ts_slot % self.nts].data_ptr()), Int32(x.stride(0))]
         stream = cuda.CUstream(torch.cuda.current_stream().cuda_stream)
         if self.compiled is None:
