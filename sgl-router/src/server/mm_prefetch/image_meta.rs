@@ -76,13 +76,15 @@ pub fn parse_image_metadata(bytes: &[u8]) -> Option<ImageMetadata> {
     })
 }
 
-/// Estimate total visual tokens across all `image_url` parts in `value` by
-/// delegating per-image calculation to `profile`.
+/// Compute total visual tokens across all `image_url` parts in `value` by
+/// delegating per-image calculation to `profile` (exact-first, heuristic
+/// fallback only when required information is missing or the model is
+/// unsupported).
 ///
 /// Prefers cached `(width, height)` from `prefetched` (O(1), zero base64
 /// decoding); for inline `data:` URLs not present in `prefetched`, decodes
 /// and inspects the image header.
-pub fn estimate_request_image_tokens(
+pub fn compute_request_image_tokens(
     value: &Value,
     prefetched: Option<&PrefetchedMedia>,
     profile: &VisionProfile,
@@ -114,9 +116,9 @@ pub fn estimate_request_image_tokens(
                             .map(|(width, height)| ImageSize { width, height })
                     })
             });
-            let estimate = profile.estimate_image_tokens(size, options);
+            let computed = profile.compute_image_tokens(size, options);
             image_count += 1;
-            total = total.saturating_add(TokenCount::from(estimate));
+            total = total.saturating_add(TokenCount::from(computed));
         }
     }
     RequestImageTokenEstimate {
@@ -446,7 +448,7 @@ mod tests {
                 ]
             }]
         });
-        let est = estimate_request_image_tokens(&req, None, &VisionProfile::Generic);
+        let est = compute_request_image_tokens(&req, None, &VisionProfile::Generic);
         assert_eq!(est.image_count, 2);
         assert_eq!(
             est.tokens,

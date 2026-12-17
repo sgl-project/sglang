@@ -73,6 +73,9 @@ pub struct TokenizerRegistry {
     /// Per-model chat formatter, present only when the model's prompt format is
     /// known; models without one fall back to raw prompt-text tokenization.
     formatters: DashMap<String, Arc<ChatFormatterEntry>>,
+    /// Per-model vision token computation profile resolved once from checkpoint
+    /// configs via `sglang_processor::VisionProfile::from_configs`.
+    vision_profiles: DashMap<String, Arc<sglang_processor::VisionProfile>>,
     /// Resolved encode backend and L1 cache counters of the served model's tokenizer.
     stats: Arc<stats::TokenizerStats>,
     /// Special tokens the engine adds around a raw prompt; `None` if unknown.
@@ -222,12 +225,17 @@ impl TokenizerRegistry {
                 pieces: TokenPieces::from_tokenizer_json(&json),
             }));
         }
+        let config_json = files.json("config.json").ok().flatten();
+        let preprocessor_json = files.json("preprocessor_config.json").ok().flatten();
+        let vision_profile = sglang_processor::VisionProfile::from_configs(
+            config_json.as_ref(),
+            preprocessor_json.as_ref(),
+            None,
+        );
+        me.vision_profiles
+            .insert(m.id.clone(), Arc::new(vision_profile));
         me.chat_model = ChatModel {
-            context_length: files
-                .json("config.json")
-                .ok()
-                .flatten()
-                .map(|config| context_length(&config)),
+            context_length: config_json.as_ref().map(context_length),
             generation_config: files
                 .json("generation_config.json")
                 .ok()
@@ -360,6 +368,16 @@ impl TokenizerRegistry {
     /// tokenization path is available for it).
     pub fn has_chat_formatter(&self, model_id: &str) -> bool {
         self.formatters.contains_key(model_id)
+    }
+
+    /// Per-model vision token computation profile resolved at load time,
+    /// falling back to [`sglang_processor::VisionProfile::Generic`] when
+    /// checkpoint configs are unavailable.
+    pub fn vision_profile(&self, model_id: &str) -> Arc<sglang_processor::VisionProfile> {
+        self.vision_profiles
+            .get(model_id)
+            .map(|entry| Arc::clone(entry.value()))
+            .unwrap_or_else(|| Arc::new(sglang_processor::VisionProfile::Generic))
     }
 
     /// Whether `model_id` is MiniMax-M3.1 (see [`ChatFormatter::is_minimax_m31`]).

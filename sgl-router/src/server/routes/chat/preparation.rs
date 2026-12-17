@@ -13,7 +13,7 @@ use crate::proxy::grpc::{sampling_value, RoutingView};
 use crate::server::error::ApiError;
 use crate::server::metrics::{InputIdsForwarding, MediaCounts, MetricsRegistry};
 use crate::server::mm_prefetch::image_meta::{
-    estimate_request_image_tokens, RequestImageTokenEstimate,
+    compute_request_image_tokens, RequestImageTokenEstimate,
 };
 use crate::server::mm_prefetch::{may_carry_http_image, shared_media_url_policy, PrefetchedMedia};
 use crate::state::kv_events::CacheNamespace;
@@ -316,6 +316,8 @@ pub(super) struct PreparedRequest {
     parsed_body: Option<Value>,
     engine_body: Option<EngineBody>,
     prefetched_media: Option<PrefetchedMedia>,
+    /// Per-model vision token computation profile resolved from `TokenizerRegistry`.
+    vision_profile: Option<Arc<VisionProfile>>,
     sampling_defaults: Vec<(SamplingField, Number)>,
     /// Turns the engine's `/generate` response back into the OpenAI one.
     pub(super) responder: Option<Responder>,
@@ -419,6 +421,7 @@ impl Preprocessor {
             && !fields.routed_experts_start_unusable
             && !streaming
             && !fans_out;
+        let vision_profile = self.tokenizers.vision_profile(&model.0);
         let mut prepared = PreparedRequest {
             path,
             model,
@@ -444,6 +447,7 @@ impl Preprocessor {
             forwarding_booked: false,
             engine_body: None,
             prefetched_media: None,
+            vision_profile: Some(vision_profile),
             parsed_body,
             sampling_defaults,
             responder: None,
@@ -459,17 +463,19 @@ impl Preprocessor {
             },
         };
         if path == CHAT_PATH && prepared.media.images > 0 {
-            let profile = VisionProfile::Generic;
+            let profile = prepared
+                .vision_profile
+                .as_deref()
+                .unwrap_or(&VisionProfile::Generic);
             let est = if let Some(value) = prepared.parsed_body.as_ref() {
                 crate::off_worker::run_for_body(prepared.body.len(), || {
-                    estimate_request_image_tokens(value, None, &profile)
+                    compute_request_image_tokens(value, None, profile)
                 })
             } else {
                 let mut tokens = TokenCount::ZERO;
                 for _ in 0..prepared.media.images {
-                    tokens = tokens.saturating_add(TokenCount::from(
-                        profile.estimate_image_tokens(None, None),
-                    ));
+                    tokens = tokens
+                        .saturating_add(TokenCount::from(profile.compute_image_tokens(None, None)));
                 }
                 RequestImageTokenEstimate {
                     image_count: prepared.media.images as usize,
@@ -590,6 +596,7 @@ impl Preprocessor {
             forwarding_booked: false,
             engine_body: None,
             prefetched_media: None,
+            vision_profile: None,
             parsed_body: Some(value),
             sampling_defaults: Vec::new(),
             responder: None,
@@ -724,6 +731,7 @@ impl Preprocessor {
             forwarding_booked: false,
             engine_body: None,
             prefetched_media: None,
+            vision_profile: None,
             responder: None,
             prefill_metadata: PrefillMetadata::default(),
             parsed_body: None,
@@ -784,6 +792,7 @@ impl PreparedRequest {
             forwarding_booked: false,
             engine_body: None,
             prefetched_media: None,
+            vision_profile: None,
             parsed_body: None,
             sampling_defaults: Vec::new(),
             responder: None,
@@ -894,10 +903,13 @@ impl PreparedRequest {
             self.parsed_body = Some(value);
             return Ok(());
         };
-        let profile = VisionProfile::Generic;
+        let profile = self
+            .vision_profile
+            .clone()
+            .unwrap_or_else(|| ctx.preprocessor.tokenizers.vision_profile(&self.model.0));
         let (bytes, value, image_est) = crate::off_worker::run(|| {
             let mut value = value;
-            let image_est = estimate_request_image_tokens(&value, Some(&media), &profile);
+            let image_est = compute_request_image_tokens(&value, Some(&media), &profile);
             media.apply(&mut value);
             serde_json::to_vec(&value).map(|bytes| (Bytes::from(bytes), value, image_est))
         })

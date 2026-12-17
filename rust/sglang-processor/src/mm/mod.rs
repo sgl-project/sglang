@@ -1,7 +1,7 @@
 //! Multimodal preprocessing and lightweight metadata-only token estimation.
 
 #[cfg(feature = "mm-estimate")]
-pub mod estimate;
+pub mod tokens;
 
 #[cfg(feature = "mm")]
 mod processor;

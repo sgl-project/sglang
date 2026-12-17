@@ -5,7 +5,7 @@
 //! both legacy (`policies::buckets`) and reorg (`buckets_reorg`) bucket
 //! selection without coupling the two paths to each other.
 
-use sglang_processor::TokenEstimate;
+use sglang_processor::TokenComputation;
 
 /// Request token length with explicit uncertainty bounds.
 ///
@@ -36,11 +36,16 @@ pub enum BucketMatch {
     Incompatible,
 }
 
-impl From<TokenEstimate> for TokenCount {
-    fn from(estimate: TokenEstimate) -> Self {
-        match estimate {
-            TokenEstimate::Exact(n) => Self::exact(n as u64),
-            TokenEstimate::Heuristic(n) => Self::heuristic(n as u64, 0),
+impl From<TokenComputation> for TokenCount {
+    fn from(computation: TokenComputation) -> Self {
+        match computation {
+            TokenComputation::Exact(n) => Self::exact(n as u64),
+            TokenComputation::Bounded { lower, upper } => Self {
+                estimated: upper as u64,
+                lower_bound: lower as u64,
+                upper_bound: Some(upper as u64),
+            },
+            TokenComputation::Heuristic { estimated, .. } => Self::heuristic(estimated as u64, 0),
         }
     }
 }
