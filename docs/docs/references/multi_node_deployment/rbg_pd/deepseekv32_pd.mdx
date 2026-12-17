@@ -489,7 +489,6 @@ spec:
                 --no-tokenizer
                 --host 0.0.0.0
                 --port 8080
-                --policy random
                 --service-discovery
                 --service-discovery-namespace ${NAMESPACE}
                 --prefill-selector pd_role=prefill
