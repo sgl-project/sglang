@@ -14,7 +14,6 @@ import torch
 from sglang.srt.layers.quantization.utils import (
     get_scalar_types,
     pack_cols,
-    unpack_cols,
 )
 from sglang.srt.utils import get_device_capability, is_cuda
 from sglang.srt.utils.custom_op import register_custom_op
@@ -403,15 +402,20 @@ def marlin_moe_permute_scales(
     group_size: int,
 ):
     num_experts = s.shape[0]
-    output = torch.empty(
-        (num_experts, s.shape[1], s.shape[2]),
-        device=s.device,
-        dtype=s.dtype,
+    device = s.device
+    if group_size < size_k and group_size != -1:
+        k = torch.arange(64, dtype=torch.long, device=device)
+        perm_t = (k // 8) + 8 * (k % 8)
+    else:
+        k = torch.arange(32, dtype=torch.long, device=device)
+        r = k % 8
+        perm_t = 2 * (k // 8) + (r // 2) * 8 + (r % 2)
+    return (
+        s.reshape(num_experts, -1, perm_t.numel())
+        .index_select(2, perm_t)
+        .reshape(num_experts, s.shape[1], s.shape[2])
+        .contiguous()
     )
-
-    for e in range(num_experts):
-        output[e] = marlin_permute_scales(s[e], size_k, size_n, group_size)
-    return output
 
 
 def marlin_zero_points(
@@ -440,38 +444,56 @@ def marlin_zero_points(
 def awq_to_marlin_zero_points(
     q_zp_packed: torch.Tensor, size_k: int, size_n: int, num_bits: int
 ) -> torch.Tensor:
-    # AWQ zero-points are quantized and packed on the column dim.
-    # In addition, the values are permuted based on dequantizer.
-    # Here we undo both of these, and then apply marlin permutation
-    # and pack it back.
-    q_zp = unpack_cols(q_zp_packed, num_bits, size_k, size_n)
-
-    # Undo interleaving (use argsort(..) to get inverse perm)
-    if num_bits == 4:
-        undo_interleave = numpy.argsort(numpy.array([0, 2, 4, 6, 1, 3, 5, 7]))
-    elif num_bits == 8:
-        undo_interleave = numpy.argsort(numpy.array([0, 2, 1, 3]))
-    else:
-        raise Exception("num_bits must be 4 or 8, got {}".format(num_bits))
-
-    q_zp = q_zp.reshape((-1, len(undo_interleave)))[:, undo_interleave].ravel()
-    q_zp = q_zp.reshape((-1, size_n)).contiguous()
-
-    marlin_zp = marlin_zero_points(q_zp, size_k, size_n, num_bits)
-    return marlin_zp
+    return moe_awq_to_marlin_zero_points(
+        q_zp_packed.unsqueeze(0), size_k, size_n, num_bits
+    ).squeeze(0)
 
 
 def moe_awq_to_marlin_zero_points(
     q_zp_packed: torch.Tensor, size_k: int, size_n: int, num_bits: int
 ):
+    device = q_zp_packed.device
+    if num_bits == 4:
+        pack_factor = 8
+        k = torch.arange(8, dtype=torch.long, device=device)
+        shifts_t = (((k % 2) * 4 + (k // 2)) * 4).to(torch.int32)
+        interleave_t = (k % 4) * 2 + (k // 4)
+    elif num_bits == 8:
+        pack_factor = 4
+        k = torch.arange(4, dtype=torch.long, device=device)
+        shifts_t = (((k % 2) * 2 + (k // 2)) * 8).to(torch.int32)
+        interleave_t = (k % 2) * 2 + (k // 2)
+    else:
+        raise Exception("num_bits must be 4 or 8, got {}".format(num_bits))
+
+    assert size_n % pack_factor == 0
     num_experts = q_zp_packed.shape[0]
-    output = torch.empty(
-        (num_experts, q_zp_packed.shape[1], q_zp_packed.shape[2]),
-        device=q_zp_packed.device,
-        dtype=q_zp_packed.dtype,
+    assert q_zp_packed.shape == (
+        num_experts,
+        size_k,
+        size_n // pack_factor,
+    ), (
+        f"q_zp_packed.shape={q_zp_packed.shape}, expected=({num_experts}, {size_k}, {size_n // pack_factor})"
     )
-    for e in range(num_experts):
-        output[e] = awq_to_marlin_zero_points(q_zp_packed[e], size_k, size_n, num_bits)
+
+    mask = (1 << num_bits) - 1
+    sk = torch.arange(64, dtype=torch.long, device=device)
+    scale_perm_t = (sk // 8) + 8 * (sk % 8)
+
+    zp = (
+        ((q_zp_packed.to(torch.int32).unsqueeze(-1) >> shifts_t) & mask)
+        .reshape(num_experts, -1, 64)
+        .index_select(2, scale_perm_t)
+        .reshape(num_experts, size_k, size_n // pack_factor, pack_factor)
+        .index_select(3, interleave_t)
+    )
+    output = torch.zeros(
+        (num_experts, size_k, size_n // pack_factor),
+        device=device,
+        dtype=torch.int32,
+    )
+    for i in range(pack_factor):
+        output.bitwise_or_(zp[..., i] << (num_bits * i))
     return output
 
 
