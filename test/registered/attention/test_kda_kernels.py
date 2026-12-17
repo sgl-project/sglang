@@ -19,6 +19,7 @@ from sglang.kernels.ops.attention.fla.kda import (
     chunk_kda,
     fused_recurrent_kda,
     kda_gate_chunk_cumsum,
+    kda_prewarm_lengths,
 )
 from sglang.kernels.ops.attention.linear.fused_sigmoid_gating_recurrent import (
     fused_sigmoid_gating_delta_rule_update,
@@ -29,6 +30,47 @@ from sglang.test.test_utils import CustomTestCase
 
 register_cuda_ci(est_time=34, stage="base-b", runner_config="1-gpu-small")
 register_amd_ci(est_time=22, stage="base-b", runner_config="1-gpu-large-amd")
+
+
+class TestKDAPrewarm(unittest.TestCase):
+    def test_reachable_grids(self):
+        for heads in (1, 8, 12, 64, 256, 257):
+            with self.subTest(heads=heads):
+                lengths = kda_prewarm_lengths(heads)
+                grids = [triton.cdiv(length, 64) * heads for length in lengths]
+                self.assertEqual(len(grids), 2 if heads <= 256 else 1)
+                if heads <= 256:
+                    self.assertLessEqual(grids[0], 256)
+                self.assertGreater(grids[-1], 256)
+                self.assertLessEqual(grids[-1] - heads, 256)
+
+    @unittest.skipUnless(
+        torch.cuda.is_available() and not torch.version.hip, "CUDA only"
+    )
+    def test_glm53_safe_gate(self):
+        from sglang.srt.layers.attention.linear.kernels.kda_triton import (
+            TritonKDAKernel,
+        )
+        from sglang.srt.layers.radix_linear_attention import RadixLinearAttention
+
+        # GLM-5.3-Flash with eight-way head sharding.
+        h, d = 8, 128
+        layer = RadixLinearAttention(
+            layer_id=0,
+            num_q_heads=h,
+            num_k_heads=h,
+            num_v_heads=h,
+            head_q_dim=d,
+            head_k_dim=d,
+            head_v_dim=d,
+            A_log=torch.zeros((1, 1, h, 1), device="cuda"),
+            dt_bias=torch.zeros(h * d, device="cuda"),
+            lower_bound=-5.0,
+        )
+        kernel = TritonKDAKernel()
+        for length in kda_prewarm_lengths(h):
+            kernel.prewarm_extend(layer, length, torch.bfloat16, torch.float32)
+        torch.cuda.synchronize()
 
 
 @triton.jit

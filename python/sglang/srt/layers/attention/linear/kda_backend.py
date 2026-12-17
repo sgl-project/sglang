@@ -552,6 +552,44 @@ def ragged_verify_dense_scatter_indices(
     ).clamp_(max=batch_size * draft_token_num)
 
 
+@torch.inference_mode()
+def prewarm_kda_prefill_kernels(
+    attn_backend, model: torch.nn.Module, dtype: torch.dtype
+):
+    """Compile the Triton KDA prefill grids before serving requests."""
+    from sglang.kernels.ops.attention.fla.kda import kda_prewarm_lengths
+    from sglang.srt.layers.attention.hybrid_linear_attn_backend import (
+        HybridLinearAttnBackend,
+    )
+    from sglang.srt.layers.attention.tbo_backend import TboAttnBackend
+
+    if isinstance(attn_backend, TboAttnBackend):
+        attn_backend = attn_backend.primary
+    if not isinstance(attn_backend, HybridLinearAttnBackend):
+        return
+    backend = attn_backend.linear_attn_backend
+    if not isinstance(backend, KDAAttnBackend):
+        return
+
+    dispatcher = backend.kernel_dispatcher
+    seen = set()
+    for layer in model.modules():
+        if not isinstance(layer, RadixLinearAttention):
+            continue
+        h, k, v = layer.num_q_heads, layer.head_k_dim, layer.head_v_dim
+        geometry = (h, k, v, layer.lower_bound is not None)
+        if geometry in seen:
+            continue
+        seen.add(geometry)
+        for length in kda_prewarm_lengths(h):
+            kernel = dispatcher.effective_extend_kernel(layer.lower_bound, length)
+            if not isinstance(kernel, TritonKDAKernel):
+                continue
+            kernel.prewarm_extend(
+                layer, length, dtype, backend.state_pool.mamba_cache.temporal.dtype
+            )
+
+
 class KDAAttnBackend(MambaAttnBackendBase):
     """Attention backend for KDA (Kimi Delta Attention) linear attention."""
 

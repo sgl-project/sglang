@@ -250,6 +250,29 @@ class TritonKDAKernel(LinearAttnKernelBase):
             ring_indices=ring_indices,
         )
 
+    def prewarm_extend(
+        self, layer, length: int, dtype: torch.dtype, state_dtype: torch.dtype
+    ) -> None:
+        device = layer.A_log.device
+        h, k, v = layer.num_q_heads, layer.head_k_dim, layer.head_v_dim
+        # Extend writes its final state in place. Keep the request pool untouched.
+        states = torch.zeros((1, h, v, k), device=device, dtype=state_dtype)
+        q = torch.zeros((1, length, h, k), device=device, dtype=dtype)
+        self.extend(
+            q=q,
+            k=torch.zeros_like(q),
+            v=torch.zeros((1, length, h, v), device=device, dtype=dtype),
+            g=torch.zeros_like(q),
+            beta=torch.zeros((1, length, h), device=device, dtype=dtype),
+            ssm_states=states,
+            cache_indices=torch.zeros(1, device=device, dtype=torch.int32),
+            query_start_loc=torch.tensor([0, length], device=device, dtype=torch.int32),
+            A_log=layer.A_log,
+            dt_bias=layer.dt_bias,
+            lower_bound=layer.lower_bound,
+            beta_is_raw=True,
+        )
+
     def extend(
         self,
         q: torch.Tensor,

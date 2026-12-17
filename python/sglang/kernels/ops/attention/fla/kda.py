@@ -1067,6 +1067,16 @@ def kda_gate_chunk_cumsum(
     return g if beta is None else (g, beta_out)
 
 
+KDA_CHUNK_SIZE = 64
+KDA_SMALL_GRID_LIMIT = 256
+
+
+def kda_prewarm_lengths(num_heads: int) -> tuple[int, ...]:
+    """One packed sequence per reachable grid, using rank-local heads."""
+    large = (KDA_SMALL_GRID_LIMIT // num_heads + 1) * KDA_CHUNK_SIZE
+    return (KDA_CHUNK_SIZE, large) if large > KDA_CHUNK_SIZE else (large,)
+
+
 def chunk_kda_fwd(
     q: torch.Tensor,
     k: torch.Tensor,
@@ -1087,7 +1097,7 @@ def chunk_kda_fwd(
     chunk_indices: Optional[torch.Tensor] = None,
     chunk_offsets: Optional[torch.Tensor] = None,
 ):
-    chunk_size = 64
+    chunk_size = KDA_CHUNK_SIZE
     # Pre-compute chunk indices once and thread through all downstream kernels.
     # Without this, each of the 4 callees would recompute independently. A
     # CUDA-graph caller passes padded chunk_indices / chunk_offsets it rebuilds
@@ -1139,7 +1149,7 @@ def chunk_kda_fwd(
     )
     _H_pr = q.shape[-2]
     _B = q.shape[0]
-    _small_grid = _B * _NT_pr * _H_pr <= 256
+    _small_grid = _B * _NT_pr * _H_pr <= KDA_SMALL_GRID_LIMIT
     w, u, _, kg, Aqk, _ = chunk_kda_fwd_intra(
         q=q,
         k=k,
