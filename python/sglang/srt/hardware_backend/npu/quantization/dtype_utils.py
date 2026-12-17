@@ -107,7 +107,7 @@ def _get_e4m3fn_fp32_lut(device: torch.device) -> torch.Tensor:
         )
         # e4m3fn reserves S.1111.111 for NaN (no infinities); max finite is 448.
         mag = torch.where((e == 15.0) & (m == 7.0), float("nan"), mag)
-        lut = (sign * mag).to(device)
+        lut = (sign * mag).to(device=device, dtype=torch.float32)
         _E4M3FN_FP32_LUT_CACHE[device] = lut
     return lut
 
