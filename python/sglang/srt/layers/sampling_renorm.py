@@ -20,7 +20,7 @@ contract (a name is ``None`` where the platform has no kernel).
 from __future__ import annotations
 
 import inspect
-from typing import Optional, Union
+from typing import Callable, Optional, Union
 
 import torch
 
@@ -29,6 +29,7 @@ from sglang.kernels.ops.sampling import renorm as _platform
 from sglang.kernels.ops.sampling import softmax as _sampling_softmax
 from sglang.srt.environ import envs
 from sglang.srt.runtime_context import get_exec, get_parallel
+from sglang.srt.sampling.sampling_batch_info import SamplingBatchInfo
 from sglang.srt.utils.device import is_cuda
 
 try:
@@ -240,11 +241,18 @@ def should_use_split_vocab_top_p(
     has_top_p_tensor: bool = True,
     has_min_p_tensor: bool = True,
     for_sample: bool = False,
+    sampling_info: object = None,
 ) -> bool:
     """Return True when the split-vocab Triton kernel beats the platform default."""
     if not _can_use_split_vocab_tensor(x):
         return False
     if not has_top_p and not has_min_p:
+        return False
+    if (
+        has_top_p
+        and isinstance(sampling_info, SamplingBatchInfo)
+        and sampling_info.request_filtered_rows is not None
+    ):
         return False
 
     key = _split_vocab_key(
@@ -298,6 +306,28 @@ def _expand_per_request_param(
             return torch.repeat_interleave(flat, rows_per_request, dim=0)
         return flat
     return torch.full((num_rows,), float(param), dtype=torch.float32, device=device)
+
+
+def request_top_p_renorm(
+    probs: torch.Tensor,
+    top_ps: torch.Tensor,
+    sampling_info: object,
+    renorm: Callable[[torch.Tensor, torch.Tensor], torch.Tensor],
+    *,
+    capture_indices: Optional[torch.Tensor] = None,
+) -> torch.Tensor:
+    if not isinstance(sampling_info, SamplingBatchInfo):
+        return renorm(probs, top_ps)
+    rows = sampling_info.request_filtered_rows
+    if rows is None:
+        return renorm(probs, top_ps)
+    mask = torch.zeros_like(sampling_info.top_ps, dtype=torch.bool)
+    mask.index_fill_(0, rows, True)
+    if capture_indices is not None:
+        mask = mask.index_select(0, capture_indices)
+    elif probs.shape[0] != mask.shape[0]:
+        mask = mask.repeat_interleave(probs.shape[0] // mask.shape[0])
+    return torch.where(mask.view(-1, 1), probs, renorm(probs, top_ps))
 
 
 def _top_p_renorm_prob(
@@ -581,6 +611,7 @@ top_k_renorm_prob = (
 __all__ = [
     "min_p_renorm_prob",
     "renorm_deterministic",
+    "request_top_p_renorm",
     "should_use_split_vocab_top_p",
     "softmax_top_p_min_p_renorm",
     "softmax_top_p_min_p_sample",
