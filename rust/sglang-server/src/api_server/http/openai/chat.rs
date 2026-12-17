@@ -28,9 +28,9 @@ use sglang_processor::dynamo_protocols::types::{
 use sglang_processor::openai::ChatModel;
 use sglang_processor::{
     DeepSeekDelta, DeepSeekFinish, DeepSeekOutputOptions, DeepSeekOutputParser, DeepSeekStopMatch,
-    GEMMA4_REASONING_START, ReasoningOptions, ReasoningStreamSplitter, ValidatedChat,
-    dynamo_tool_choice, is_gemma4_reasoning_parser, parse_chat_input_ids, split_reasoning,
-    tool_call_id, tool_call_stream,
+    ReasoningOptions, ReasoningStreamSplitter, ValidatedChat, dynamo_tool_choice,
+    parse_chat_input_ids, prompt_starts_in_reasoning, split_reasoning, tool_call_id,
+    tool_call_stream,
 };
 
 use super::super::auth::DeclaredRoute;
@@ -60,6 +60,43 @@ pub(super) fn routes() -> Router<Arc<AppState>> {
     Router::new().declared_route("/v1/chat/completions", post(chat_completions))
 }
 
+fn resolve_chat_reasoning_state_for_model(
+    chat_model: &ChatModel,
+    server_args: &ServerArgs,
+    body: &Value,
+    rendered_prompt: &str,
+    sampling: &mut SamplingParams,
+) -> Option<bool> {
+    let reasoning_parser = server_args.reasoning_parser.as_deref();
+    if chat_model.keeps_special_tokens(reasoning_parser) {
+        sampling.skip_special_tokens = false;
+    }
+    chat_model
+        .request_thinking(
+            reasoning_parser,
+            body,
+            &server_args.default_chat_template_kwargs,
+        )
+        .or_else(|| prompt_starts_in_reasoning(reasoning_parser, rendered_prompt).then_some(true))
+}
+
+/// Resolve initial reasoning state and special-token retention for a rendered chat prompt.
+pub(crate) fn resolve_chat_reasoning_state(
+    formatter: Option<&ChatFormatter>,
+    server_args: &ServerArgs,
+    body: &Value,
+    rendered_prompt: &str,
+    sampling: &mut SamplingParams,
+) -> Option<bool> {
+    let chat_model = served_chat_model(formatter, server_args);
+    resolve_chat_reasoning_state_for_model(
+        &chat_model,
+        server_args,
+        body,
+        rendered_prompt,
+        sampling,
+    )
+}
 fn parse_ignore_eos(raw: &Value) -> Result<bool, String> {
     match raw.get("ignore_eos") {
         Some(value) => {
@@ -212,7 +249,7 @@ impl<'de> Deserialize<'de> for ParsedChatBody {
     }
 }
 
-struct BorrowedValue<'a>(&'a Value);
+pub(crate) struct BorrowedValue<'a>(pub(crate) &'a Value);
 
 impl<'de> serde::de::IntoDeserializer<'de, serde_json::Error> for BorrowedValue<'de> {
     type Deserializer = &'de Value;
@@ -614,20 +651,42 @@ async fn chat_completions(
         sampling.ignore_stop_in_reasoning = ignore_stop_in_reasoning;
     }
 
-    if chat_model.keeps_special_tokens(reasoning_parser.as_deref()) {
-        sampling.skip_special_tokens = false;
+    // Only Qwen4's inline reasoning detector scans the combined final turn
+    // (`prompt + continuation`). Gemma 4 only pre-opens reasoning on non-continued
+    // prompts, and suffix-only parsers (`minimax-m3`, `deepseek-v4`) inspect the
+    // template-rendered prompt before the continued assistant text so literal
+    // markers in `continuation` never flip `require_reasoning` and mid-thought
+    // continuations keep `require_reasoning = true`.
+    let is_qwen4_reasoning = reasoning_parser
+        .as_deref()
+        .is_some_and(|name| name.eq_ignore_ascii_case("qwen4"));
+    let is_gemma4_reasoning = reasoning_parser
+        .as_deref()
+        .is_some_and(|name| name.eq_ignore_ascii_case("gemma4"));
+    let rendered_prompt: std::borrow::Cow<'_, str> = match rendered.as_ref() {
+        Some(rendered) if rendered.continuation.is_empty() => rendered.prompt.as_str().into(),
+        Some(rendered) if is_qwen4_reasoning => {
+            format!("{}{}", rendered.prompt.as_str(), rendered.continuation).into()
+        }
+        Some(_) if is_gemma4_reasoning => "".into(),
+        Some(rendered) => rendered.prompt.as_str().into(),
+        None => "".into(),
+    };
+    let mut force_reasoning = resolve_chat_reasoning_state_for_model(
+        &chat_model,
+        &state.server_args,
+        history.body(),
+        &rendered_prompt,
+        &mut sampling,
+    );
+    if let (Some(parser), Some(rendered)) = (reasoning_parser.as_deref(), rendered.as_ref())
+        && !rendered.continuation.is_empty()
+        && !is_qwen4_reasoning
+        && force_reasoning == Some(true)
+        && !sglang_processor::continuation_in_reasoning(parser, &rendered.continuation, true)
+    {
+        force_reasoning = Some(false);
     }
-    let gemma4_reasoning_prefilled = rendered.as_ref().is_some_and(|rendered| {
-        rendered.continuation.is_empty()
-            && prompt_opens_gemma4_reasoning(reasoning_parser.as_deref(), rendered.prompt.as_str())
-    });
-    let force_reasoning = gemma4_reasoning_prefilled.then_some(true).or_else(|| {
-        chat_model.request_thinking(
-            reasoning_parser.as_deref(),
-            history.body(),
-            &state.server_args.default_chat_template_kwargs,
-        )
-    });
 
     let stream = request.stream.unwrap_or(false);
     let prompt_count = 1;
@@ -660,25 +719,28 @@ async fn chat_completions(
         .is_some_and(|options| options.include_usage)
         || state.server_args.stream_response_default_include_usage;
     let prompt_stub_tokens = chat_model.unreported_prompt_tokens() as u32;
+    let require_reasoning = force_reasoning == Some(true);
+    let continuation_open = match (reasoning_parser.as_deref(), previous_content.as_deref()) {
+        (Some(parser), Some(prev)) => Some(sglang_processor::continuation_in_reasoning(
+            parser,
+            prev,
+            require_reasoning,
+        )),
+        _ => None,
+    };
+    let initial_reasoning_state =
+        continuation_open.map(|open| if open { "open" } else { "closed" }.to_owned());
+    // Dynamo-backed parsers ignore `previous_content`; reflect an explicit
+    // unclosed opener in the assistant continuation on the parser's initial
+    // state without flipping `require_reasoning`.
+    let parser_force_reasoning = match (force_reasoning, continuation_open) {
+        (None | Some(false), Some(true)) => Some(true),
+        _ => force_reasoning,
+    };
     let reasoning_options = ReasoningOptions {
-        force_reasoning,
+        force_reasoning: parser_force_reasoning,
         previous_content,
         ..Default::default()
-    };
-    let require_reasoning = reasoning_options.force_reasoning == Some(true);
-    let initial_reasoning_state = match (
-        reasoning_parser.as_deref(),
-        reasoning_options.previous_content.as_deref(),
-    ) {
-        (Some(parser), Some(prev)) => Some(
-            if sglang_processor::continuation_in_reasoning(parser, prev, require_reasoning) {
-                "open"
-            } else {
-                "closed"
-            }
-            .to_owned(),
-        ),
-        _ => None,
     };
     let rendered_messages = rendered.is_some();
     let mut prompt = rendered.map(Box::new);
@@ -1603,7 +1665,7 @@ pub(super) fn chat_logprobs(extras: Option<&ChunkExtras>) -> ChatChoiceLogprobs 
 }
 
 /// Python's chat-layer facts for the served template and checkpoint.
-pub(crate) fn served_chat_model(
+pub(super) fn served_chat_model(
     formatter: Option<&super::ChatFormatter>,
     server_args: &ServerArgs,
 ) -> ChatModel {
@@ -1611,28 +1673,6 @@ pub(crate) fn served_chat_model(
         model_type: server_args.model_config.model_type.clone(),
         ..formatter.map(ChatModel::for_formatter).unwrap_or_default()
     }
-}
-
-/// V4, GLM-5.3 and Qwen3.8 prefill `<think>` (Qwen3.8 with a newline) when
-/// thinking, and a Gemma 4 template can open the thought channel after a tool
-/// reply, so the generated stream has no opening marker.
-pub(crate) fn starts_in_reasoning(reasoning_parser: Option<&str>, prompt: &str) -> bool {
-    prompt_opens_gemma4_reasoning(reasoning_parser, prompt)
-        || (matches!(
-            reasoning_parser,
-            Some("deepseek-v4" | "deepseek_v4" | "deepseekv4" | "glm45" | "qwen3")
-        ) && prompt.trim_end_matches('\n').ends_with("<think>"))
-        || (reasoning_parser == Some("kimi_k3")
-            && prompt
-                .trim_end_matches('\n')
-                .ends_with("<|open|>think<|sep|>"))
-}
-
-/// The chat route decides `<think>` from the request, as Python does, but
-/// Gemma 4's open channel only shows in the rendered prompt.
-pub(crate) fn prompt_opens_gemma4_reasoning(reasoning_parser: Option<&str>, prompt: &str) -> bool {
-    reasoning_parser.is_some_and(is_gemma4_reasoning_parser)
-        && prompt.ends_with(GEMMA4_REASONING_START)
 }
 
 #[cfg(test)]
@@ -2785,14 +2825,79 @@ mod tests {
 
     #[test]
     fn starts_in_reasoning_and_continuation_boundaries() {
-        assert!(super::starts_in_reasoning(
-            Some("kimi_k3"),
-            "<|open|>message role=\"assistant\"<|sep|><|open|>think<|sep|>"
-        ));
-        assert!(!super::starts_in_reasoning(
-            Some("kimi_k3"),
-            "<|open|>message role=\"assistant\"<|sep|><|open|>response<|sep|>"
-        ));
+        // Kimi K3 resolves reasoning from request kwargs (`ThinkConfig::KimiK3`)
+        // and disables `skip_special_tokens`.
+        let kimi_args = ServerArgs {
+            reasoning_parser: Some("kimi_k3".to_owned()),
+            ..ServerArgs::default()
+        };
+        let mut kimi_sampling = crate::message::sampling::SamplingParams::default();
+        assert_eq!(
+            super::resolve_chat_reasoning_state(
+                Some(&ChatFormatter::KimiK3),
+                &kimi_args,
+                &serde_json::json!({}),
+                "",
+                &mut kimi_sampling,
+            ),
+            Some(true)
+        );
+        assert!(!kimi_sampling.skip_special_tokens);
+        assert_eq!(
+            super::resolve_chat_reasoning_state(
+                Some(&ChatFormatter::KimiK3),
+                &kimi_args,
+                &serde_json::json!({"chat_template_kwargs": {"thinking": false}}),
+                "",
+                &mut kimi_sampling,
+            ),
+            Some(false)
+        );
+
+        // Dynamo-backed parsers without `ThinkConfig` resolve start-state from
+        // the rendered prompt suffix via `prompt_starts_in_reasoning`.
+        for (parser, open_prompt, closed_prompt) in [
+            (
+                "gemma4",
+                "<|turn>model\n<|channel>thought\n",
+                "<|turn>model\n",
+            ),
+            (
+                "minimax-m3",
+                "]~b]ai\n<mm:think>\n",
+                "]~b]ai\n<mm:think></mm:think>\n",
+            ),
+            ("deepseek-v4", "<|Assistant|><think>\n", "<|Assistant|>"),
+        ] {
+            let parser_args = ServerArgs {
+                reasoning_parser: Some(parser.to_owned()),
+                ..ServerArgs::default()
+            };
+            let mut sampling = crate::message::sampling::SamplingParams::default();
+            assert_eq!(
+                super::resolve_chat_reasoning_state(
+                    None,
+                    &parser_args,
+                    &serde_json::json!({}),
+                    open_prompt,
+                    &mut sampling,
+                ),
+                Some(true),
+                "{parser} open prompt"
+            );
+            assert_eq!(
+                super::resolve_chat_reasoning_state(
+                    None,
+                    &parser_args,
+                    &serde_json::json!({}),
+                    closed_prompt,
+                    &mut sampling,
+                ),
+                None,
+                "{parser} closed prompt"
+            );
+        }
+
         assert!(!sglang_processor::continuation_in_reasoning(
             "qwen3",
             "<think>done</think>Answer:",
@@ -2940,5 +3045,775 @@ mod tests {
             .unwrap()
             .to_string();
         assert!(err.contains("expected u32"), "{err}");
+    }
+
+    type ChatReasoningCase = (
+        &'static str,
+        serde_json::Value,
+        Option<&'static str>,
+        bool,
+        &'static str,
+        Option<&'static str>,
+        &'static str,
+    );
+    type ChatReasoningExpected = (&'static str, Option<&'static str>, bool, &'static str);
+
+    async fn read_chat_reasoning_output(
+        response: axum::response::Response,
+        stream: bool,
+        label: &str,
+    ) -> (Option<String>, String) {
+        if !stream {
+            let body = body_json(response).await;
+            let message = &body["choices"][0]["message"];
+            let reasoning = message["reasoning_content"].as_str().map(str::to_owned);
+            let content = message["content"].as_str().unwrap_or_default().to_owned();
+            return (reasoning, content);
+        }
+        let frames = super::super::test_utils::sse_frames(response).await;
+        assert!(!frames.is_empty(), "expected SSE frames for {label}");
+        let mut reasoning = String::new();
+        let mut content = String::new();
+        for frame in frames {
+            let Some(delta) = frame["choices"]
+                .as_array()
+                .and_then(|choices| choices.first())
+                .and_then(|choice| choice.get("delta"))
+            else {
+                continue;
+            };
+            if let Some(chunk) = delta["reasoning_content"].as_str() {
+                reasoning.push_str(chunk);
+            }
+            if let Some(chunk) = delta["content"].as_str() {
+                content.push_str(chunk);
+            }
+        }
+        ((!reasoning.is_empty()).then_some(reasoning), content)
+    }
+
+    async fn assert_chat_reasoning_cases(
+        parser: &'static str,
+        config: serde_json::Value,
+        template: &str,
+        expected_skip_special: Option<bool>,
+        cases: Vec<ChatReasoningCase>,
+    ) {
+        use std::collections::VecDeque;
+        use std::sync::Mutex;
+
+        use super::super::test_utils::checkpoint_formatter_with_reasoning;
+
+        for stream in [false, true] {
+            let mut args = (*super::super::test_utils::server_args()).clone();
+            args.reasoning_parser = Some(parser.into());
+            let formatter = checkpoint_formatter_with_reasoning(&config, template, Some(parser));
+            let queue: Arc<Mutex<VecDeque<ChatReasoningExpected>>> = Arc::new(Mutex::new(
+                cases
+                    .iter()
+                    .map(|(name, _, cont, require, reply, _, _)| (*name, *cont, *require, *reply))
+                    .collect(),
+            ));
+            let inspect = queue.clone();
+            let state = answering_app_state_with_request(
+                Arc::new(args),
+                formatter,
+                None,
+                move |request| {
+                    let (name, expected_cont, expected_require, reply) =
+                        inspect.lock().unwrap().pop_front().unwrap();
+                    let RequestKind::Generate(generate) = &request.kind else {
+                        panic!("expected generation for {name}");
+                    };
+                    if let Some(expected_cont) = expected_cont {
+                        let prompt = generate
+                            .chat_prompt
+                            .as_ref()
+                            .expect("chat prompt must be rendered");
+                        assert_eq!(prompt.continuation, expected_cont, "{name} stream={stream}");
+                        if name == "open_think_in_continuation" {
+                            assert!(
+                                !prompt.prompt.as_str().contains("<think>"),
+                                "prompt itself must not open <think> when testing rendered.continuation"
+                            );
+                        }
+                    }
+                    assert_eq!(
+                        generate.require_reasoning, expected_require,
+                        "{name} stream={stream}"
+                    );
+                    if let Some(expected_skip) = expected_skip_special {
+                        assert_eq!(
+                            generate.sampling_params.skip_special_tokens, expected_skip,
+                            "{parser} special-token retention ({name} stream={stream})"
+                        );
+                    }
+                    chunk(request.rid.as_str(), reply, true)
+                },
+            );
+            let app = super::super::routes().with_state(state);
+            for (name, payload, _, _, _, expected_reasoning, expected_content) in &cases {
+                let mut body = payload.clone();
+                if stream {
+                    body["stream"] = true.into();
+                }
+                let response = post_json(app.clone(), "/v1/chat/completions", body).await;
+                assert_eq!(response.status(), StatusCode::OK, "{name} stream={stream}");
+                let (reasoning, content) = read_chat_reasoning_output(response, stream, name).await;
+                assert_eq!(
+                    reasoning.as_deref(),
+                    *expected_reasoning,
+                    "{name} stream={stream}"
+                );
+                assert_eq!(content, *expected_content, "{name} stream={stream}");
+            }
+            assert!(queue.lock().unwrap().is_empty());
+        }
+    }
+
+    #[tokio::test]
+    async fn chat_completions_resolves_qwen4_inline_reasoning_state() {
+        assert_chat_reasoning_cases(
+            "qwen4",
+            serde_json::json!({"model_type": "qwen3"}),
+            super::super::test_utils::QWEN4_THINK_TEMPLATE,
+            Some(false),
+            vec![
+                (
+                    "open_think_in_prompt",
+                    serde_json::json!({"model": "model", "messages": [{"role": "user", "content": "hi"}]}),
+                    Some(""),
+                    true,
+                    "Check.</think>Done.",
+                    Some("Check."),
+                    "Done.",
+                ),
+                (
+                    "open_think_in_continuation",
+                    serde_json::json!({
+                        "model": "model",
+                        "messages": [
+                            {"role": "user", "content": "hi"},
+                            {"role": "assistant", "content": "<think>\nI was"},
+                        ],
+                        "continue_final_message": true,
+                        "chat_template_kwargs": {"enable_thinking": false, "close_think": false},
+                        "skip_special_tokens": true,
+                    }),
+                    Some("<think>\nI was"),
+                    true,
+                    "More thinking.</think>Done.",
+                    Some("More thinking."),
+                    "Done.",
+                ),
+                (
+                    "closed_think_in_continuation",
+                    serde_json::json!({
+                        "model": "model",
+                        "messages": [
+                            {"role": "user", "content": "hi"},
+                            {"role": "assistant", "content": "Already thought.</think>\nAnswer: "},
+                        ],
+                        "continue_final_message": true,
+                    }),
+                    Some("Already thought.</think>\nAnswer: "),
+                    false,
+                    "42.",
+                    None,
+                    "42.",
+                ),
+                (
+                    "closed_think_in_prompt",
+                    serde_json::json!({
+                        "model": "model",
+                        "messages": [{"role": "user", "content": "hi"}],
+                        "chat_template_kwargs": {"enable_thinking": false},
+                    }),
+                    Some(""),
+                    false,
+                    "Done.",
+                    None,
+                    "Done.",
+                ),
+            ],
+        )
+        .await;
+    }
+
+    #[tokio::test]
+    async fn chat_completions_resolves_minimax_m3_reasoning_state() {
+        assert_chat_reasoning_cases(
+            "minimax-m3",
+            serde_json::json!({"model_type": "minimax_m2"}),
+            super::super::test_utils::MINIMAX_M3_THINK_TEMPLATE,
+            None,
+            vec![
+                (
+                    "open_mm_think",
+                    serde_json::json!({"model": "model", "messages": [{"role": "user", "content": "hi"}]}),
+                    None,
+                    true,
+                    "Check.</mm:think>Done.",
+                    Some("Check."),
+                    "Done.",
+                ),
+                (
+                    "thinking_disabled",
+                    serde_json::json!({
+                        "model": "model",
+                        "messages": [{"role": "user", "content": "hi"}],
+                        "chat_template_kwargs": {"enable_thinking": false},
+                    }),
+                    None,
+                    false,
+                    "Done.",
+                    None,
+                    "Done.",
+                ),
+            ],
+        )
+        .await;
+    }
+
+    #[test]
+    fn resolve_chat_reasoning_state_for_model_reads_server_args_and_keeps_qwen4_specials() {
+        use super::super::test_utils::checkpoint_formatter_with_reasoning;
+        use super::{
+            resolve_chat_reasoning_state, resolve_chat_reasoning_state_for_model, served_chat_model,
+        };
+
+        let server_args = ServerArgs {
+            reasoning_parser: Some("qwen4".into()),
+            ..Default::default()
+        };
+        let formatter = checkpoint_formatter_with_reasoning(
+            &serde_json::json!({"model_type": "qwen3"}),
+            "{% for m in messages %}<|im_start|>{{ m.role }}\n{{ m.content }}<|im_end|>\n{% endfor %}",
+            Some("qwen4"),
+        );
+        let chat_model = served_chat_model(Some(&formatter), &server_args);
+        let body = serde_json::json!({"messages": [{"role": "user", "content": "hi"}]});
+
+        let mut sampling = crate::message::sampling::SamplingParams::default();
+        assert_eq!(
+            resolve_chat_reasoning_state_for_model(
+                &chat_model,
+                &server_args,
+                &body,
+                "<|im_start|>assistant\n<think>\n",
+                &mut sampling,
+            ),
+            Some(true),
+        );
+        assert!(!sampling.skip_special_tokens);
+
+        let mut closed_sampling = crate::message::sampling::SamplingParams::default();
+        assert_eq!(
+            resolve_chat_reasoning_state(
+                Some(&formatter),
+                &server_args,
+                &body,
+                "<|im_start|>assistant\n<think>done</think>\n",
+                &mut closed_sampling,
+            ),
+            None,
+        );
+        assert!(!closed_sampling.skip_special_tokens);
+    }
+
+    #[tokio::test]
+    async fn continuation_reasoning_guards_gemma4_and_preserves_minimax_m3_open_state() {
+        use crate::tokenizer_manager::wiring::TmEvent;
+
+        for stream in [false, true] {
+            // Gemma 4 continuation whose literal assistant content ends with the
+            // thought marker must NOT flip `require_reasoning` to true, while the
+            // explicit unclosed opener in `previous_content` leaves the initial
+            // reasoning state open (matching `serving_chat._resolve_initial_reasoning_state`).
+            let mut gemma_args = (*super::super::test_utils::server_args()).clone();
+            gemma_args.reasoning_parser = Some("gemma4".into());
+            let (core, intake_rx) = super::super::test_utils::intake_core_handle(&gemma_args);
+            let mut state = super::super::test_utils::app_state(core);
+            {
+                let state = Arc::get_mut(&mut state).unwrap();
+                state.server_args = Arc::new(gemma_args);
+                state.chat_formatter = Some(super::super::test_utils::checkpoint_formatter(
+                    &serde_json::json!({"model_type": "gemma4"}),
+                    "{% for m in messages %}<|turn>{{ m.role }}\n{{ m.content }}<|turn>\n{% endfor %}<|turn>model\n",
+                ));
+            }
+            let responder = tokio::spawn(async move {
+                for (expected_state, parts) in [
+                    ("open", vec!["more<chan", "nel|>Done."]),
+                    ("closed", vec!["Ans", "wer."]),
+                ] {
+                    let TmEvent::Intake { request, admission } =
+                        intake_rx.recv_async().await.unwrap()
+                    else {
+                        panic!("expected intake");
+                    };
+                    assert!(admission.try_accept());
+                    let RequestKind::Generate(generate) = &request.kind else {
+                        panic!("expected generate");
+                    };
+                    assert!(!generate.require_reasoning);
+                    assert_eq!(
+                        generate.initial_reasoning_state.as_deref(),
+                        Some(expected_state)
+                    );
+                    if stream {
+                        for (idx, part) in parts.iter().enumerate() {
+                            let done = idx + 1 == parts.len();
+                            request
+                                .sink
+                                .try_send(chunk(request.rid.as_str(), part, done))
+                                .unwrap();
+                        }
+                    } else {
+                        let full = parts.concat();
+                        request
+                            .sink
+                            .try_send(chunk(request.rid.as_str(), &full, true))
+                            .unwrap();
+                    }
+                }
+            });
+            let router = super::super::routes().with_state(state);
+            let response = post_json(
+                router.clone(),
+                "/v1/chat/completions",
+                serde_json::json!({
+                    "model": "model",
+                    "stream": stream,
+                    "messages": [
+                        {"role": "user", "content": "hi"},
+                        {"role": "assistant", "content": "prefix <|channel>thought\n"},
+                    ],
+                    "continue_final_message": true,
+                }),
+            )
+            .await;
+            assert_eq!(
+                response.status(),
+                StatusCode::OK,
+                "gemma4 open stream={stream}"
+            );
+            let (reasoning, content) =
+                read_chat_reasoning_output(response, stream, "gemma4_open").await;
+            assert_eq!(
+                reasoning.as_deref(),
+                Some("more"),
+                "gemma4 open stream={stream}"
+            );
+            assert_eq!(content, "Done.", "gemma4 open stream={stream}");
+
+            let response = post_json(
+                router,
+                "/v1/chat/completions",
+                serde_json::json!({
+                    "model": "model",
+                    "stream": stream,
+                    "messages": [
+                        {"role": "user", "content": "hi"},
+                        {"role": "assistant", "content": "prefix <|channel>thought\ndone<channel|>Final: "},
+                    ],
+                    "continue_final_message": true,
+                }),
+            )
+            .await;
+            assert_eq!(
+                response.status(),
+                StatusCode::OK,
+                "gemma4 closed stream={stream}"
+            );
+            let (reasoning, content) =
+                read_chat_reasoning_output(response, stream, "gemma4_closed").await;
+            assert_eq!(reasoning, None, "gemma4 closed stream={stream}");
+            assert_eq!(content, "Answer.", "gemma4 closed stream={stream}");
+            responder.await.unwrap();
+
+            // MiniMax-M3 mid-thought continuation keeps `require_reasoning = true`
+            // and `initial_reasoning_state = Some("open")`, whereas a closed-thought
+            // continuation flips to `require_reasoning = false`, `Some("closed")`,
+            // and routes generated answer tokens into `content`.
+            let mut mm_args = (*super::super::test_utils::server_args()).clone();
+            mm_args.reasoning_parser = Some("minimax-m3".into());
+            let (core, intake_rx) = super::super::test_utils::intake_core_handle(&mm_args);
+            let mut state = super::super::test_utils::app_state(core);
+            {
+                let state = Arc::get_mut(&mut state).unwrap();
+                state.server_args = Arc::new(mm_args);
+                state.chat_formatter = Some(super::super::test_utils::checkpoint_formatter(
+                    &serde_json::json!({"model_type": "minimax_m2"}),
+                    super::super::test_utils::MINIMAX_M3_THINK_TEMPLATE,
+                ));
+            }
+            let responder = tokio::spawn(async move {
+                for (expected_require, expected_state, parts) in [
+                    (true, "open", vec!["more</mm:", "think>Done."]),
+                    (false, "closed", vec!["4", "2"]),
+                ] {
+                    let TmEvent::Intake { request, admission } =
+                        intake_rx.recv_async().await.unwrap()
+                    else {
+                        panic!("expected intake");
+                    };
+                    assert!(admission.try_accept());
+                    let RequestKind::Generate(generate) = &request.kind else {
+                        panic!("expected generate");
+                    };
+                    assert_eq!(generate.require_reasoning, expected_require);
+                    assert_eq!(
+                        generate.initial_reasoning_state.as_deref(),
+                        Some(expected_state)
+                    );
+                    if stream {
+                        for (idx, part) in parts.iter().enumerate() {
+                            let done = idx + 1 == parts.len();
+                            request
+                                .sink
+                                .try_send(chunk(request.rid.as_str(), part, done))
+                                .unwrap();
+                        }
+                    } else {
+                        let full = parts.concat();
+                        request
+                            .sink
+                            .try_send(chunk(request.rid.as_str(), &full, true))
+                            .unwrap();
+                    }
+                }
+            });
+            let router = super::super::routes().with_state(state);
+            let response = post_json(
+                router.clone(),
+                "/v1/chat/completions",
+                serde_json::json!({
+                    "model": "model",
+                    "stream": stream,
+                    "messages": [
+                        {"role": "user", "content": "hi"},
+                        {"role": "assistant", "content": "still thinking"},
+                    ],
+                    "continue_final_message": true,
+                }),
+            )
+            .await;
+            assert_eq!(
+                response.status(),
+                StatusCode::OK,
+                "minimax open stream={stream}"
+            );
+            let (reasoning, content) =
+                read_chat_reasoning_output(response, stream, "minimax_open").await;
+            assert_eq!(
+                reasoning.as_deref(),
+                Some("more"),
+                "minimax open stream={stream}"
+            );
+            assert_eq!(content, "Done.", "minimax open stream={stream}");
+
+            let response = post_json(
+                router,
+                "/v1/chat/completions",
+                serde_json::json!({
+                    "model": "model",
+                    "stream": stream,
+                    "messages": [
+                        {"role": "user", "content": "hi"},
+                        {"role": "assistant", "content": "done</mm:think>\nAnswer: "},
+                    ],
+                    "continue_final_message": true,
+                }),
+            )
+            .await;
+            assert_eq!(
+                response.status(),
+                StatusCode::OK,
+                "minimax closed stream={stream}"
+            );
+            let (reasoning, content) =
+                read_chat_reasoning_output(response, stream, "minimax_closed").await;
+            assert_eq!(reasoning, None, "minimax closed stream={stream}");
+            assert_eq!(content, "42", "minimax closed stream={stream}");
+            responder.await.unwrap();
+
+            // DeepSeek-V4 closed-thought continuation on a Jinja prompt ending with
+            // `<think>` also resolves to closed and keeps generated answer tokens in `content`.
+            let mut ds_args = (*super::super::test_utils::server_args()).clone();
+            ds_args.reasoning_parser = Some("deepseek-v4".into());
+            let (core, intake_rx) = super::super::test_utils::intake_core_handle(&ds_args);
+            let mut state = super::super::test_utils::app_state(core);
+            {
+                let state = Arc::get_mut(&mut state).unwrap();
+                state.server_args = Arc::new(ds_args);
+                state.chat_formatter = Some(super::super::test_utils::checkpoint_formatter(
+                    &serde_json::json!({"model_type": "llama"}),
+                    "{% for m in messages %}<|{{ m.role }}|>{{ m.content }}{% endfor %}<|Assistant|><think>\n",
+                ));
+            }
+            let responder = tokio::spawn(async move {
+                let TmEvent::Intake { request, admission } = intake_rx.recv_async().await.unwrap()
+                else {
+                    panic!("expected intake");
+                };
+                assert!(admission.try_accept());
+                let RequestKind::Generate(generate) = &request.kind else {
+                    panic!("expected generate");
+                };
+                assert!(!generate.require_reasoning);
+                assert_eq!(generate.initial_reasoning_state.as_deref(), Some("closed"));
+                request
+                    .sink
+                    .try_send(chunk(request.rid.as_str(), "42", true))
+                    .unwrap();
+            });
+            let response = post_json(
+                super::super::routes().with_state(state),
+                "/v1/chat/completions",
+                serde_json::json!({
+                    "model": "model",
+                    "stream": stream,
+                    "messages": [
+                        {"role": "user", "content": "hi"},
+                        {"role": "assistant", "content": "done</think>\nAnswer: "},
+                    ],
+                    "continue_final_message": true,
+                }),
+            )
+            .await;
+            assert_eq!(
+                response.status(),
+                StatusCode::OK,
+                "deepseek closed stream={stream}"
+            );
+            let (reasoning, content) =
+                read_chat_reasoning_output(response, stream, "deepseek_closed").await;
+            assert_eq!(reasoning, None, "deepseek closed stream={stream}");
+            assert_eq!(content, "42", "deepseek closed stream={stream}");
+            responder.await.unwrap();
+        }
+    }
+
+    #[tokio::test]
+    async fn disabled_thinking_with_unclosed_continuation_and_supplied_input_ids_split_cleanly() {
+        use crate::tokenizer_manager::wiring::TmEvent;
+
+        struct DisabledContCase {
+            label: &'static str,
+            parser: &'static str,
+            formatter: sglang_processor::ChatFormatter,
+            payload: serde_json::Value,
+            reply_parts: [&'static str; 2],
+        }
+
+        let cases = [
+            // `(None, Some(true))` in `parser_force_reasoning`: MiniMax-M3 with
+            // `enable_thinking: false` and explicit unclosed `<mm:think>` continuation.
+            DisabledContCase {
+                label: "minimax_m3_disabled_open_cont",
+                parser: "minimax-m3",
+                formatter: super::super::test_utils::checkpoint_formatter(
+                    &serde_json::json!({"model_type": "minimax_m2"}),
+                    super::super::test_utils::MINIMAX_M3_THINK_TEMPLATE,
+                ),
+                payload: serde_json::json!({
+                    "model": "model",
+                    "messages": [
+                        {"role": "user", "content": "hi"},
+                        {"role": "assistant", "content": "<mm:think>still"},
+                    ],
+                    "continue_final_message": true,
+                    "chat_template_kwargs": {"enable_thinking": false},
+                }),
+                reply_parts: ["more</mm:", "think>Done."],
+            },
+            // `(Some(false), Some(true))` in `parser_force_reasoning`: Kimi-K3 with
+            // `thinking: false` and explicit unclosed `<|open|>think<|sep|>` continuation.
+            DisabledContCase {
+                label: "kimi_k3_disabled_open_cont",
+                parser: "kimi_k3",
+                formatter: sglang_processor::ChatFormatter::KimiK3,
+                payload: serde_json::json!({
+                    "model": "model",
+                    "messages": [
+                        {"role": "user", "content": "hi"},
+                        {"role": "assistant", "content": "<|open|>think<|sep|>still"},
+                    ],
+                    "continue_final_message": true,
+                    "chat_template_kwargs": {"thinking": false},
+                }),
+                reply_parts: ["more<|close|>think", "<|sep|>Done."],
+            },
+        ];
+
+        for case in cases {
+            for stream in [false, true] {
+                let mut args = (*super::super::test_utils::server_args()).clone();
+                args.reasoning_parser = Some(case.parser.into());
+                let (core, intake_rx) = super::super::test_utils::intake_core_handle(&args);
+                let mut state = super::super::test_utils::app_state(core);
+                {
+                    let state = Arc::get_mut(&mut state).unwrap();
+                    state.server_args = Arc::new(args);
+                    state.chat_formatter = Some(case.formatter.clone());
+                }
+                let parts = case.reply_parts;
+                let label = case.label;
+                let responder = tokio::spawn(async move {
+                    let TmEvent::Intake { request, admission } =
+                        intake_rx.recv_async().await.unwrap()
+                    else {
+                        panic!("expected intake for {label}");
+                    };
+                    assert!(admission.try_accept());
+                    let RequestKind::Generate(generate) = &request.kind else {
+                        panic!("expected generate for {label}");
+                    };
+                    assert!(
+                        !generate.require_reasoning,
+                        "{label} stream={stream}: disabled thinking must not set require_reasoning"
+                    );
+                    assert_eq!(
+                        generate.initial_reasoning_state.as_deref(),
+                        Some("open"),
+                        "{label} stream={stream}"
+                    );
+                    if stream {
+                        for (idx, part) in parts.iter().enumerate() {
+                            request
+                                .sink
+                                .try_send(chunk(request.rid.as_str(), part, idx + 1 == parts.len()))
+                                .unwrap();
+                        }
+                    } else {
+                        let full = parts.concat();
+                        request
+                            .sink
+                            .try_send(chunk(request.rid.as_str(), &full, true))
+                            .unwrap();
+                    }
+                });
+                let mut body = case.payload.clone();
+                body["stream"] = stream.into();
+                let response = post_json(
+                    super::super::routes().with_state(state),
+                    "/v1/chat/completions",
+                    body,
+                )
+                .await;
+                assert_eq!(response.status(), StatusCode::OK, "{label} stream={stream}");
+                let (reasoning, content) =
+                    read_chat_reasoning_output(response, stream, label).await;
+                assert_eq!(
+                    reasoning.as_deref(),
+                    Some("more"),
+                    "{label} stream={stream}"
+                );
+                assert_eq!(content, "Done.", "{label} stream={stream}");
+                responder.await.unwrap();
+            }
+        }
+
+        // Supplied `input_ids` with a request-driven reasoning parser (`kimi_k3`)
+        // resolves `require_reasoning` and special-token retention from both request
+        // kwargs and server-level `default_chat_template_kwargs`.
+        for (
+            label,
+            default_thinking,
+            request_thinking,
+            expected_require,
+            reply,
+            expected_reasoning,
+            expected_content,
+        ) in [
+            (
+                "request_thinking_true",
+                None,
+                Some(true),
+                true,
+                "Plan<|close|>think<|sep|>Answer.",
+                Some("Plan"),
+                "Answer.",
+            ),
+            (
+                "request_thinking_false",
+                None,
+                Some(false),
+                false,
+                "Plain.",
+                None,
+                "Plain.",
+            ),
+            (
+                "default_thinking_false",
+                Some(false),
+                None,
+                false,
+                "Plain.",
+                None,
+                "Plain.",
+            ),
+            (
+                "default_omitted_keeps_kimi_thinking_true",
+                None,
+                None,
+                true,
+                "Plan<|close|>think<|sep|>Answer.",
+                Some("Plan"),
+                "Answer.",
+            ),
+        ] {
+            let mut args = (*super::super::test_utils::server_args()).clone();
+            args.reasoning_parser = Some("kimi_k3".into());
+            if let Some(default_val) = default_thinking {
+                args.default_chat_template_kwargs
+                    .insert("thinking".into(), serde_json::json!(default_val));
+            }
+            let (core, intake_rx) = super::super::test_utils::intake_core_handle(&args);
+            let mut state = super::super::test_utils::app_state(core);
+            {
+                let state = Arc::get_mut(&mut state).unwrap();
+                state.server_args = Arc::new(args);
+                state.chat_formatter = Some(sglang_processor::ChatFormatter::KimiK3);
+            }
+            let responder = tokio::spawn(async move {
+                let TmEvent::Intake { request, admission } = intake_rx.recv_async().await.unwrap()
+                else {
+                    panic!("expected intake");
+                };
+                assert!(admission.try_accept());
+                let RequestKind::Generate(generate) = &request.kind else {
+                    panic!("expected generate");
+                };
+                assert_eq!(generate.input_ids.as_deref(), Some(&[2, 3][..]));
+                assert!(generate.chat_prompt.is_none());
+                assert_eq!(generate.require_reasoning, expected_require, "{label}");
+                assert!(!generate.sampling_params.skip_special_tokens, "{label}");
+                request
+                    .sink
+                    .try_send(chunk(request.rid.as_str(), reply, true))
+                    .unwrap();
+            });
+            let mut body = serde_json::json!({
+                "model": "model",
+                "messages": [{"role": "user", "content": "hi"}],
+                "input_ids": [2, 3],
+            });
+            if let Some(req_val) = request_thinking {
+                body["chat_template_kwargs"] = serde_json::json!({"thinking": req_val});
+            }
+            let response = post_json(
+                super::super::routes().with_state(state),
+                "/v1/chat/completions",
+                body,
+            )
+            .await;
+            assert_eq!(response.status(), StatusCode::OK, "{label}");
+            let (reasoning, content) = read_chat_reasoning_output(response, false, label).await;
+            assert_eq!(reasoning.as_deref(), expected_reasoning, "{label}");
+            assert_eq!(content, expected_content, "{label}");
+            responder.await.unwrap();
+        }
     }
 }

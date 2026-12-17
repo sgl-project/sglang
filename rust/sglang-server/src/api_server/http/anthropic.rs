@@ -326,4 +326,209 @@ mod tests {
         assert_eq!(data[4]["delta"]["stop_reason"], "end_turn");
         assert_eq!(data[4]["usage"]["output_tokens"], 1);
     }
+
+    #[tokio::test]
+    async fn messages_resolves_qwen4_and_minimax_m3_reasoning_state_end_to_end() {
+        use crate::api_server::http::openai::test_utils::{
+            MINIMAX_M3_THINK_TEMPLATE, QWEN4_THINK_TEMPLATE, answering_app_state_with_request,
+            checkpoint_formatter_with_reasoning, chunk,
+        };
+        use crate::message::config::ServerArgs;
+        use crate::message::request::RequestKind;
+
+        struct MessagesReasoningModel {
+            parser: &'static str,
+            formatter: sglang_processor::ChatFormatter,
+            open_reply: &'static str,
+            expected_skip_special: bool,
+        }
+
+        let cases = [
+            MessagesReasoningModel {
+                parser: "qwen4",
+                formatter: checkpoint_formatter_with_reasoning(
+                    &serde_json::json!({"model_type": "qwen3"}),
+                    QWEN4_THINK_TEMPLATE,
+                    Some("qwen4"),
+                ),
+                open_reply: "Check.</think>Done.",
+                expected_skip_special: false,
+            },
+            MessagesReasoningModel {
+                parser: "minimax-m3",
+                formatter: checkpoint_formatter_with_reasoning(
+                    &serde_json::json!({"model_type": "minimax_m2"}),
+                    MINIMAX_M3_THINK_TEMPLATE,
+                    Some("minimax-m3"),
+                ),
+                open_reply: "Check.</mm:think>Done.",
+                expected_skip_special: true,
+            },
+            MessagesReasoningModel {
+                parser: "kimi_k3",
+                formatter: sglang_processor::ChatFormatter::KimiK3,
+                open_reply: "Check.<|close|>think<|sep|>Done.",
+                expected_skip_special: false,
+            },
+        ];
+
+        for model in cases {
+            let parser = model.parser;
+            let open_reply = model.open_reply;
+            let seen = Arc::new(std::sync::Mutex::new(Vec::new()));
+            let log = seen.clone();
+            let args = Arc::new(ServerArgs {
+                served_model_name: "model".into(),
+                reasoning_parser: Some(parser.into()),
+                ..Default::default()
+            });
+            let state =
+                answering_app_state_with_request(args, model.formatter, None, move |request| {
+                    let RequestKind::Generate(generate) = &request.kind else {
+                        panic!("expected generation");
+                    };
+                    log.lock().unwrap().push((
+                        generate.require_reasoning,
+                        generate.sampling_params.skip_special_tokens,
+                    ));
+                    let text = if generate.require_reasoning {
+                        open_reply
+                    } else {
+                        "Done."
+                    };
+                    chunk(request.rid.as_str(), text, true)
+                });
+
+            for stream in [false, true] {
+                for (thinking, expected_require, expected_blocks) in [
+                    (
+                        None,
+                        true,
+                        serde_json::json!([
+                            {"type": "thinking", "thinking": "Check."},
+                            {"type": "text", "text": "Done."},
+                        ]),
+                    ),
+                    (
+                        Some(serde_json::json!({"type": "disabled"})),
+                        false,
+                        serde_json::json!([{"type": "text", "text": "Done."}]),
+                    ),
+                ] {
+                    let mut payload = serde_json::json!({
+                        "model": "model",
+                        "max_tokens": 8,
+                        "stream": stream,
+                        "messages": [{"role": "user", "content": "hi"}],
+                    });
+                    if let Some(thinking) = thinking {
+                        payload["thinking"] = thinking;
+                    }
+                    let (status, body) =
+                        post(state.clone(), "/v1/messages", &payload.to_string()).await;
+                    assert_eq!(status, StatusCode::OK, "{parser} stream={stream}: {body}");
+                    if !stream {
+                        let json: serde_json::Value = serde_json::from_str(&body).unwrap();
+                        let content: Vec<serde_json::Value> = json["content"]
+                            .as_array()
+                            .unwrap()
+                            .iter()
+                            .map(|block| {
+                                let mut block = block.clone();
+                                block.as_object_mut().unwrap().remove("signature");
+                                block
+                            })
+                            .collect();
+                        assert_eq!(
+                            serde_json::Value::from(content),
+                            expected_blocks,
+                            "{parser}: {body}"
+                        );
+                    } else {
+                        let mut thinking_text = String::new();
+                        let mut output_text = String::new();
+                        for line in body.lines() {
+                            let Some(data) = line.strip_prefix("data: ") else {
+                                continue;
+                            };
+                            let frame: serde_json::Value = serde_json::from_str(data).unwrap();
+                            if frame["type"] == "content_block_delta" {
+                                match frame["delta"]["type"].as_str() {
+                                    Some("thinking_delta") => {
+                                        thinking_text.push_str(
+                                            frame["delta"]["thinking"].as_str().unwrap_or(""),
+                                        );
+                                    }
+                                    Some("text_delta") => {
+                                        output_text.push_str(
+                                            frame["delta"]["text"].as_str().unwrap_or(""),
+                                        );
+                                    }
+                                    _ => {}
+                                }
+                            }
+                        }
+                        if expected_require {
+                            assert_eq!(thinking_text, "Check.", "{parser} stream: {body}");
+                        } else {
+                            assert!(thinking_text.is_empty(), "{parser} stream: {body}");
+                        }
+                        assert_eq!(output_text, "Done.", "{parser} stream: {body}");
+                    }
+                    let last = seen.lock().unwrap().pop().unwrap();
+                    assert_eq!(
+                        last,
+                        (expected_require, model.expected_skip_special),
+                        "{parser} stream={stream}"
+                    );
+                }
+            }
+        }
+
+        // Server-level `default_chat_template_kwargs` forwards into `/v1/messages` reasoning resolution
+        // for request-driven `think_config` parsers (`kimi_k3`, where `prompt_starts_in_reasoning` is false).
+        let mut default_args = ServerArgs {
+            served_model_name: "model".into(),
+            reasoning_parser: Some("kimi_k3".into()),
+            ..Default::default()
+        };
+        default_args
+            .default_chat_template_kwargs
+            .insert("thinking".into(), serde_json::json!(false));
+        let seen_state = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let log = seen_state.clone();
+        let state = answering_app_state_with_request(
+            Arc::new(default_args),
+            sglang_processor::ChatFormatter::KimiK3,
+            None,
+            move |request| {
+                let RequestKind::Generate(generate) = &request.kind else {
+                    panic!("expected generation");
+                };
+                log.lock().unwrap().push((
+                    generate.require_reasoning,
+                    generate.sampling_params.skip_special_tokens,
+                ));
+                chunk(request.rid.as_str(), "Done.", true)
+            },
+        );
+        let (status, body) = post(
+            state,
+            "/v1/messages",
+            &serde_json::json!({
+                "model": "model",
+                "max_tokens": 8,
+                "messages": [{"role": "user", "content": "hi"}],
+            })
+            .to_string(),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        let json: serde_json::Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(
+            json["content"],
+            serde_json::json!([{"type": "text", "text": "Done."}])
+        );
+        assert_eq!(*seen_state.lock().unwrap(), vec![(false, false)]);
+    }
 }

@@ -420,4 +420,219 @@ mod tests {
         assert!(done["usage"]["total_tokens"].is_number());
         assert!(!text.contains("[DONE]"));
     }
+
+    #[tokio::test]
+    async fn create_resolves_qwen4_and_minimax_m3_reasoning_state_end_to_end() {
+        use crate::api_server::http::openai::test_utils::{
+            MINIMAX_M3_THINK_TEMPLATE, QWEN4_THINK_TEMPLATE, answering_app_state_with_request,
+            checkpoint_formatter_with_reasoning, chunk,
+        };
+        use crate::message::config::ServerArgs;
+        use crate::message::request::RequestKind;
+
+        struct ResponsesReasoningModel {
+            parser: &'static str,
+            formatter: sglang_processor::ChatFormatter,
+            open_reply: &'static str,
+            expected_skip_special: bool,
+        }
+
+        let cases = [
+            ResponsesReasoningModel {
+                parser: "qwen4",
+                formatter: checkpoint_formatter_with_reasoning(
+                    &serde_json::json!({"model_type": "qwen3"}),
+                    QWEN4_THINK_TEMPLATE,
+                    Some("qwen4"),
+                ),
+                open_reply: "Check.</think>Done.",
+                expected_skip_special: false,
+            },
+            ResponsesReasoningModel {
+                parser: "minimax-m3",
+                formatter: checkpoint_formatter_with_reasoning(
+                    &serde_json::json!({"model_type": "minimax_m2"}),
+                    MINIMAX_M3_THINK_TEMPLATE,
+                    Some("minimax-m3"),
+                ),
+                open_reply: "Check.</mm:think>Done.",
+                expected_skip_special: true,
+            },
+            ResponsesReasoningModel {
+                parser: "kimi_k3",
+                formatter: sglang_processor::ChatFormatter::KimiK3,
+                open_reply: "Check.<|close|>think<|sep|>Done.",
+                expected_skip_special: false,
+            },
+        ];
+
+        for model in cases {
+            let parser = model.parser;
+            let open_reply = model.open_reply;
+            let seen = Arc::new(std::sync::Mutex::new(Vec::new()));
+            let log = seen.clone();
+            let args = Arc::new(ServerArgs {
+                served_model_name: "model".into(),
+                reasoning_parser: Some(parser.into()),
+                ..Default::default()
+            });
+            let state =
+                answering_app_state_with_request(args, model.formatter, None, move |request| {
+                    let RequestKind::Generate(generate) = &request.kind else {
+                        panic!("expected generation");
+                    };
+                    log.lock().unwrap().push((
+                        generate.require_reasoning,
+                        generate.sampling_params.skip_special_tokens,
+                    ));
+                    let text = if generate.require_reasoning {
+                        open_reply
+                    } else {
+                        "Done."
+                    };
+                    chunk(request.rid.as_str(), text, true)
+                });
+            let router = app(state);
+
+            for stream in [false, true] {
+                for (reasoning, expected_require, expect_reasoning_item) in [
+                    (None, true, true),
+                    (Some(serde_json::json!({"effort": "none"})), false, false),
+                ] {
+                    let mut payload = serde_json::json!({
+                        "model": "model",
+                        "store": false,
+                        "stream": stream,
+                        "input": [{"role": "user", "content": "hi"}],
+                    });
+                    if let Some(reasoning) = reasoning {
+                        payload["reasoning"] = reasoning;
+                    }
+                    let (status, body) =
+                        post_json(&router, "/v1/responses", &payload.to_string()).await;
+                    assert_eq!(
+                        status,
+                        StatusCode::OK,
+                        "{parser} stream={stream}: {}",
+                        String::from_utf8_lossy(&body)
+                    );
+                    if !stream {
+                        let json: serde_json::Value = serde_json::from_slice(&body).unwrap();
+                        let output = json["output"].as_array().unwrap();
+                        if expect_reasoning_item {
+                            assert_eq!(output.len(), 2, "{parser}: {json}");
+                            assert_eq!(output[0]["type"], "reasoning");
+                            assert_eq!(output[0]["content"][0]["text"], "Check.");
+                            assert_eq!(output[1]["type"], "message");
+                            assert_eq!(output[1]["content"][0]["text"], "Done.");
+                        } else {
+                            assert_eq!(output.len(), 1, "{parser}: {json}");
+                            assert_eq!(output[0]["type"], "message");
+                            assert_eq!(output[0]["content"][0]["text"], "Done.");
+                        }
+                    } else {
+                        let text = String::from_utf8(body).unwrap();
+                        let frames: Vec<(String, serde_json::Value)> = text
+                            .split("\n\n")
+                            .filter(|frame| !frame.trim().is_empty())
+                            .map(|frame| {
+                                let mut lines = frame.lines();
+                                let event = lines
+                                    .next()
+                                    .unwrap()
+                                    .strip_prefix("event: ")
+                                    .unwrap()
+                                    .to_owned();
+                                let data = lines.next().unwrap().strip_prefix("data: ").unwrap();
+                                (event, serde_json::from_str(data).unwrap())
+                            })
+                            .collect();
+                        let mut reasoning_delta = String::new();
+                        let mut output_delta = String::new();
+                        let mut completed_output = None;
+                        for (kind, frame) in &frames {
+                            match kind.as_str() {
+                                "response.reasoning_text.delta" => {
+                                    reasoning_delta.push_str(frame["delta"].as_str().unwrap_or(""));
+                                }
+                                "response.output_text.delta" => {
+                                    output_delta.push_str(frame["delta"].as_str().unwrap_or(""));
+                                }
+                                "response.completed" => {
+                                    completed_output =
+                                        frame["response"]["output"].as_array().cloned();
+                                }
+                                _ => {}
+                            }
+                        }
+                        let output = completed_output
+                            .unwrap_or_else(|| panic!("missing response.completed: {text}"));
+                        if expect_reasoning_item {
+                            assert_eq!(reasoning_delta, "Check.", "{parser} stream: {text}");
+                            assert_eq!(output.len(), 2, "{parser} stream: {text}");
+                            assert_eq!(output[0]["type"], "reasoning");
+                            assert_eq!(output[1]["type"], "message");
+                        } else {
+                            assert!(reasoning_delta.is_empty(), "{parser} stream: {text}");
+                            assert_eq!(output.len(), 1, "{parser} stream: {text}");
+                            assert_eq!(output[0]["type"], "message");
+                        }
+                        assert_eq!(output_delta, "Done.", "{parser} stream: {text}");
+                    }
+                    let last = seen.lock().unwrap().pop().unwrap();
+                    assert_eq!(
+                        last,
+                        (expected_require, model.expected_skip_special),
+                        "{parser} stream={stream}"
+                    );
+                }
+            }
+        }
+
+        // Server-level `default_chat_template_kwargs` forwards into `/v1/responses` reasoning resolution
+        // for request-driven `think_config` parsers (`kimi_k3`, where `prompt_starts_in_reasoning` is false).
+        let mut default_args = ServerArgs {
+            served_model_name: "model".into(),
+            reasoning_parser: Some("kimi_k3".into()),
+            ..Default::default()
+        };
+        default_args
+            .default_chat_template_kwargs
+            .insert("thinking".into(), serde_json::json!(false));
+        let seen_state = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let log = seen_state.clone();
+        let state = answering_app_state_with_request(
+            Arc::new(default_args),
+            sglang_processor::ChatFormatter::KimiK3,
+            None,
+            move |request| {
+                let RequestKind::Generate(generate) = &request.kind else {
+                    panic!("expected generation");
+                };
+                log.lock().unwrap().push((
+                    generate.require_reasoning,
+                    generate.sampling_params.skip_special_tokens,
+                ));
+                chunk(request.rid.as_str(), "Done.", true)
+            },
+        );
+        let (status, body) = post_json(
+            &app(state),
+            "/v1/responses",
+            &serde_json::json!({
+                "model": "model",
+                "store": false,
+                "input": [{"role": "user", "content": "hi"}],
+            })
+            .to_string(),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{}", String::from_utf8_lossy(&body));
+        let json: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        let output = json["output"].as_array().unwrap();
+        assert_eq!(output.len(), 1, "{json}");
+        assert_eq!(output[0]["type"], "message");
+        assert_eq!(output[0]["content"][0]["text"], "Done.");
+        assert_eq!(*seen_state.lock().unwrap(), vec![(false, false)]);
+    }
 }
