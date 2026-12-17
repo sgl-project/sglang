@@ -151,3 +151,7 @@ def test_graph_replay_refreshes_verify_metadata_in_place():
             dtype=torch.int32,
         ),
     )
+
+
+if __name__ == "__main__":
+    raise SystemExit(pytest.main([__file__, "-v"]))

@@ -195,3 +195,7 @@ def test_minimax_draft_checkpoint_vocabulary(tmp_path, local):
         torch.testing.assert_close(tables[prefix + "fc.weight"], original)
     torch.testing.assert_close(model.embed_tokens.weight, torch.ones(8, 4))
     torch.testing.assert_close(model.lm_head.weight, torch.full((8, 4), 2.0))
+
+
+if __name__ == "__main__":
+    raise SystemExit(pytest.main([__file__, "-v"]))
