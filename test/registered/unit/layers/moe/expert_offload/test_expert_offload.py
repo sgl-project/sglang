@@ -344,11 +344,13 @@ class TestManager(CustomTestCase):
         manager.reset()
         try:
             predictor = manager.predictor()
+            predictor._stream = object()
             predictor._done_event = object()
             predictor._ids_cpu = object()
             layer = _FakeOffloadLayer()
             manager.register_layer(1, layer)
             manager.shutdown()
+            self.assertIsNone(predictor._stream)
             self.assertIsNone(predictor._done_event)
             self.assertIsNone(predictor._ids_cpu)
             self.assertTrue(layer.closed)
