@@ -100,6 +100,7 @@ impl crate::PreparedChat {
         if self.chunking == crate::render::PromptChunking::KimiK3 {
             let mut ids =
                 tokenizer.encode_segments(&crate::render::kimi_k3_chunks(&segments), false)?;
+            self.truncate_prompt_ids(&mut ids);
             if !self.continuation.is_empty() {
                 let prefix = [dynamo_tokenizers::EncodeSegment::control(
                     &self.continuation,
