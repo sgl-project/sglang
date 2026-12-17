@@ -205,13 +205,21 @@ def _hf_attr(config, name):
     return getattr(config, name, None)
 
 
-def is_pixtral_mistral_large_4(config) -> bool:
+def _is_pixtral_mistral_large_4(config) -> bool:
     """A Pixtral host whose language model is Mistral Large 4."""
     if _hf_arch(config) != "PixtralForConditionalGeneration":
         return False
     text_config = _hf_attr(config, "text_config")
     return (
         text_config is not None and _hf_arch(text_config) == "MistralLarge4ForCausalLM"
+    )
+
+
+def is_mistral_large_4(config) -> bool:
+    return (
+        _hf_arch(config) == "MistralLarge4ForCausalLM"
+        or _hf_attr(config, "model_type") == "mistral_large_4"
+        or _is_pixtral_mistral_large_4(config)
     )
 
 
@@ -808,6 +816,7 @@ class ModelConfig:
         inkling2_loop_num_passes: Optional[int] = None,
         inkling2_loop_share_cache: bool = False,
         load_format: Optional[str] = None,
+        allow_legacy_dspine: bool = False,
     ) -> None:
         # Parse args
         self.model_path = model_path
@@ -851,6 +860,10 @@ class ModelConfig:
                     target_model_path=model_cfg.model_path,
                     target_revision=model_cfg.revision,
                 )
+        else:
+            config_kwargs["allow_legacy_dspine"] = is_draft_model and (
+                allow_legacy_dspine or speculative_algorithm == "DSPINE"
+            )
         self.hf_config = copy.deepcopy(
             config_reader(
                 self.model_path,
@@ -1285,6 +1298,7 @@ class ModelConfig:
             disable_hybrid_swa_memory=cfg.disable_hybrid_swa_memory,
             model_config_parser=cfg.model_config_parser,
             speculative_algorithm=cfg.speculative_algorithm,
+            allow_legacy_dspine=is_draft_model and cfg._allow_legacy_dspine,
             uocr_v2_default_context_len=UocrDocumentConfig.from_args(
                 cfg
             ).default_context_length(),
@@ -1337,7 +1351,7 @@ class ModelConfig:
         )
         self.is_multimodal_breakable_cuda_graph_supported = enable_multimodal and (
             is_multimodal_breakable_cuda_graph_supported(self.hf_config.architectures)
-            or is_pixtral_mistral_large_4(self.hf_config)
+            or _is_pixtral_mistral_large_4(self.hf_config)
         )
 
     def _config_draft_model(self):
@@ -1522,6 +1536,13 @@ class ModelConfig:
         ):
             self.hf_config = self.hf_text_config
             self.hf_config.architectures = ["Step3p5MTP"]
+        if is_draft_model and self.hf_config.architectures[0] in (
+            "Step5ForCausalLM",
+            "Step5ForConditionalGeneration",
+        ):
+            self.hf_config = copy.deepcopy(self.hf_text_config)
+            self.hf_text_config = self.hf_config
+            self.hf_config.architectures = ["Step5MTP"]
         if is_draft_model and self.hf_config.architectures[0] in [
             "BailingMoeV2ForCausalLM",
             "BailingMoeForCausalLM",
@@ -1604,6 +1625,15 @@ class ModelConfig:
         ):
             self.hf_config.architectures[0] = "ExaoneMoEForCausalLMMTP"
             self.hf_config.num_nextn_predict_layers = 1
+
+        if (
+            is_draft_model
+            and self.hf_config.architectures[0] == "Nemotron4ForConditionalGeneration"
+        ):
+            # Deep-copy: the target's ModelConfig may share this hf_config object.
+            self.hf_config = copy.deepcopy(self.hf_config)
+            self.hf_text_config = get_hf_text_config(self.hf_config)
+            self.hf_config.architectures[0] = "NemotronShortcutForCausalLMMTP"
 
         if (
             is_draft_model
@@ -2595,6 +2625,8 @@ class ModelConfig:
             "w8a8_int8": ["compressed-tensors", "compressed_tensors"],
             "w8a8_fp8": ["compressed-tensors", "compressed_tensors"],
             "auto-round-int8": ["compressed-tensors", "compressed_tensors"],
+            # AutoRound's llm_compressor export writes quant_method="compressed-tensors".
+            "auto-round": ["compressed-tensors", "compressed_tensors"],
         }
         if self.quantization is not None:
             self.quantization = self.quantization.lower()
@@ -3030,6 +3062,7 @@ multimodal_model_archs = [
     "NemotronH_Nano_VL_V2",
     "NemotronH_Nano_Omni_Reasoning_V3",
     "NemotronH_Omni_Reasoning_V3",
+    "Nemotron4ForConditionalGeneration",
     "MuseGlimmerForConditionalGeneration",
     "MuseSparkForConditionalGeneration",
     "PixtralForConditionalGeneration",
@@ -3426,6 +3459,13 @@ def get_hybrid_layer_ids(
     elif "Step3p5MTP" in model_architectures:
         swa_attention_layer_ids = [0]
         full_attention_layer_ids = []
+    elif "Step5MTP" in model_architectures:
+        swa_attention_layer_ids = list(hf_text_config.mtp_local_layer_ids)
+        full_attention_layer_ids = [
+            depth
+            for depth in range(hf_text_config.num_nextn_predict_layers)
+            if depth not in swa_attention_layer_ids
+        ]
     elif (
         "BeamForCausalLM" in model_architectures
         or "Gemma4ForCausalLM" in model_architectures
