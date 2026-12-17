@@ -777,8 +777,7 @@ struct Fp8PrefillBlocking {
   int64_t col_groups;
 };
 
-std::optional<Fp8PrefillBlocking> fp8_prefill_blocking(
-    int64_t rows, int64_t cols, int64_t depth, int64_t threads) {
+std::optional<Fp8PrefillBlocking> fp8_prefill_blocking(int64_t rows, int64_t cols, int64_t depth, int64_t threads) {
   constexpr int64_t PACK_N = block_size_n();
   if (cols < 2 * PACK_N || depth < 8 * TILE_K || cols % PACK_N || depth % TILE_K) {
     return std::nullopt;
@@ -795,9 +794,10 @@ std::optional<Fp8PrefillBlocking> fp8_prefill_blocking(
   }
   const int64_t depth_stride_bytes = (PREFILL_TILE + panel_cols) * sizeof(at::BFloat16);
   const int64_t reuse_groups = div_up<int64_t>(row_tiles, 8);
-    const int64_t target_groups = row_tiles < threads
-      ? reuse_groups
-      : std::max<int64_t>(reuse_groups, std::ceil(std::sqrt(static_cast<double>(row_tiles) * threads / col_tiles)));
+  const int64_t target_groups =
+      row_tiles < threads
+          ? reuse_groups
+          : std::max<int64_t>(reuse_groups, std::ceil(std::sqrt(static_cast<double>(row_tiles) * threads / col_tiles)));
   const int64_t max_groups = std::min(row_tiles, threads);
   int64_t best_tiles = row_tiles * col_tiles;
   for (int64_t groups = 1; groups <= max_groups; ++groups) {
@@ -815,7 +815,8 @@ std::optional<Fp8PrefillBlocking> fp8_prefill_blocking(
       continue;
     }
     const int64_t accum_bytes = max_row_tiles * PREFILL_TILE * panel_cols * sizeof(float);
-    const int64_t max_depth_tiles = std::min(half_l2_bytes, l2_bytes * 3 / 4 - accum_bytes) / depth_stride_bytes / TILE_K;
+    const int64_t max_depth_tiles =
+        std::min(half_l2_bytes, l2_bytes * 3 / 4 - accum_bytes) / depth_stride_bytes / TILE_K;
     if (max_depth_tiles <= 0) {
       continue;
     }
@@ -884,7 +885,7 @@ void fp8_prefill_per_channel(
         for (int64_t row_tile = row_first; row_tile < row_last; ++row_tile) {
           const int64_t row = row_tile * PREFILL_TILE;
           const int64_t height = std::min(PREFILL_TILE, M - row);
-            auto* partial = acc + (row_tile - row_first) * PREFILL_TILE * tile_cols;
+          auto* partial = acc + (row_tile - row_first) * PREFILL_TILE * tile_cols;
           at::native::cpublas::brgemm(
               height, width, depth, lda, width, tile_cols, kb != 0, A + row * lda + kb, panel, partial);
           if (kb + depth == K) {
