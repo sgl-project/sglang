@@ -81,6 +81,56 @@ class _ServerArgsTestCase(CustomTestCase):
 
 
 class TestPolicyOrder(_ServerArgsTestCase):
+    def test_retraction_preserves_plain_fcfs_order(self):
+        from types import SimpleNamespace
+        from unittest.mock import Mock
+
+        from sglang.srt.disaggregation.mode import DisaggregationMode
+        from sglang.srt.managers.scheduler import Scheduler
+        from sglang.srt.managers.scheduler_components.request_list import (
+            IndexedReqList,
+            ListKind,
+            move,
+        )
+
+        for policy, priority in [("fcfs", False), ("fcfs", True), ("lof", False)]:
+            with self.subTest(policy=policy, priority=priority):
+                waiting = IndexedReqList(ListKind.WAITING)
+                running = IndexedReqList(ListKind.DECODING)
+                host = SimpleNamespace(
+                    schedule_policy=policy,
+                    enable_priority_scheduling=priority,
+                    _next_fcfs_order=0,
+                    dllm_config=None,
+                    waiting_queue=waiting,
+                    disaggregation_mode=DisaggregationMode.NULL,
+                    uocr_runtime=None,
+                    processed_tokens_counter=0,
+                    invariant_checker=Mock(),
+                    _flush_linker_ingress_batch=Mock(),
+                    _uses_pp_linker_boundary=lambda: False,
+                    _set_or_validate_priority=lambda req: True,
+                    _abort_on_queued_limit=lambda req: False,
+                    _prefetch_kvcache=Mock(),
+                )
+                a, b, c, d = _mixed_queue(4)
+                for req in (a, b, c, d):
+                    Scheduler._add_request_to_queue(host, req)
+                # A still waits. C and B return in reverse order, ahead of D.
+                move([b, c], running)
+                for req in (c, b):
+                    Scheduler._add_request_to_queue(host, req, is_retracted=True)
+                self.assertFalse(running)
+                if priority or policy != "fcfs":
+                    self.assertEqual(list(waiting), [a, d, c, b])
+                    continue
+                self.assertEqual(list(waiting), [a, b, c, d])
+                move([b], running)
+                Scheduler._add_request_to_queue(host, b, is_retracted=True)
+                self.assertEqual(
+                    _make_planner("fcfs").calc_priority(waiting), [a, b, c, d]
+                )
+
     def test_calc_priority_returns_a_permutation(self):
         for policy in SchedulePolicy:
             for priority in (False, True):
