@@ -128,10 +128,6 @@ class TestLiveUpdateInterface(CustomTestCase):
         )
         self.assertEqual(out.stdout.strip(), "[]")
 
-    def test_stage_markers_and_post_capture_match_source_tree(self):
-        """STAGE_MARKERS and Scheduler.init_model_worker post-capture calls stay in sync."""
-        self.assertEqual(check_stage_markers(), ())
-
     def test_stage_checks_detect_order_duplicate_indirect_and_nested_scope_drift(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)

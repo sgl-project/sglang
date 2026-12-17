@@ -12,7 +12,7 @@ PARTITION_SECONDS = 40 * 60
 # A single test estimated above this cannot finish inside the Run test step.
 STEP_TIMEOUT_SECONDS = 60 * 60
 # CPU suites whose per-commit job runs on ubuntu-latest, the only CPU pool here.
-UBUNTU_CPU_SUITES = {"base-a-test-cpu"}
+UBUNTU_CPU_SUITES = {"base-a-test-cpu", "extra-a-test-cpu"}
 # rerun-test never builds sgl-kernel, so `$b200_runner` resolves to this pool.
 B200_RERUN_RUNNER = "4-gpu-b200"
 
