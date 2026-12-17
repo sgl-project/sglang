@@ -33,6 +33,10 @@ from sglang.kernels.ops.gemm.muse_spark_router_gemv_cutedsl import (
     router_gemv_cute,
     router_gemv_cute_eligible,
 )
+from sglang.kernels.ops.gemm.muse_spark_router_tf32 import (
+    router_tf32,
+    router_tf32_eligible,
+)
 from sglang.kernels.ops.layernorm.muse_spark_norm_gate import FusedRMSNormGate
 from sglang.kernels.ops.layernorm.muse_spark_norm_residual import (
     FusedPostNormResidualPreNorm,
@@ -445,6 +449,9 @@ class MuseSpark1xRouter(nn.Module):
         # Decode-sized FP32 logits: one CuTe GEMV instead of cuBLAS split-K + reduce.
         if router_gemv_cute_eligible(hidden_states, self.weight):
             return router_gemv_cute(hidden_states, self.weight)
+        # Multi-row logits under TF32: one cluster split-K launch instead of cuBLAS's GEMM + reduce.
+        if router_tf32_eligible(hidden_states, self.weight):
+            return router_tf32(hidden_states, self.weight)
         return F.linear(hidden_states, self.weight)
 
 
@@ -2173,6 +2180,15 @@ class MuseSparkTextForCausalLM(nn.Module):
                 module.precompute_effective_weight()
         if _hopper_kernels_enabled():
             refresh_post_expert_norms(self.modules())
+        else:
+            # Layer 0's input norm reads the FP32 stream: an FP32 weight lets F.rms_norm
+            # take its fused kernel instead of the unfused chain (as on ROCm). The Hopper
+            # path norms the BF16 embeddings and needs the BF16 weight.
+            first_norm = self.model.language_model.layers[0].input_layernorm
+            if first_norm._frozen_weight is not None:
+                object.__setattr__(
+                    first_norm, "_frozen_weight", first_norm._frozen_weight.float()
+                )
         # Must follow precompute_effective_weight: the finalize op binds the weight.
         for module in self.modules():
             if (

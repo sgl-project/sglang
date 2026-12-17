@@ -4,6 +4,7 @@
     "Qwen/Qwen2-1.5B-Instruct-GGUF": {"patterns": ["qwen2-1_5b-instruct-q4_k_m.gguf"]},
     "baidu/Unlimited-OCR": {"revisions": ["07dea832e22aefee32ad281d4b80551282e1c168"]},
     "baidu/Unlimited-OCR-2": {"revisions": ["5632329a32e103d5f1add270681e0f5c1233c6e4"]},
+    "ideogram-ai/ideogram-4-nf4": {"revisions": ["f664347839e0a87bc495f5c9483cc0014b8e344e"]},
     "meta-models/Muse-Spark-Open-816B-A42B-NVFP4": {"skip": "its stage downloads it with HF_MUSE_SPARK_TOKEN, never on PR runs"},
     "thinkingmachines/Inkling": {"revisions": ["test"]}
   }

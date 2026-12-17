@@ -6,8 +6,6 @@ import xgrammar as xgr
 from xgrammar.testing import _is_grammar_accept_string
 
 from sglang.srt.entrypoints.openai.protocol import (
-    Function,
-    Tool,
     ToolChoice,
     ToolChoiceFuncName,
 )
@@ -27,8 +25,9 @@ from sglang.srt.function_call.kimik3_structural_tag import (
     get_kimik3_structural_tag,
 )
 from sglang.test.ci.ci_register import register_cpu_ci
+from sglang.test.function_call_fixtures import function_tool
 
-register_cpu_ci(est_time=7, suite="base-a-test-cpu")
+register_cpu_ci(est_time=2, suite="base-a-test-cpu")
 
 _CLOSE_TOKEN = "<|close|>"
 _CLOSE_TOKEN_ID = 256
@@ -39,42 +38,39 @@ _TOKEN_COMPILER = xgr.GrammarCompiler(_TOKENIZER_INFO, cache_enabled=True)
 
 
 def _tool(name="weather", strict=True):
-    return Tool(
-        type="function",
-        function=Function(
-            name=name,
-            strict=strict,
-            parameters={
-                "type": "object",
-                "properties": {
-                    "city": {
-                        "type": "string",
-                        "pattern": "[A-Z][A-Za-z ]+",
-                    },
-                    "days": {
-                        "type": "integer",
-                        "minimum": 1,
-                        "maximum": 10,
-                    },
-                    "unit": {
-                        "type": ["string", "null"],
-                        "enum": ["celsius", "fahrenheit", None],
-                    },
-                    "metadata": {
-                        "type": "object",
-                        "properties": {"source": {"type": "string"}},
-                        "required": ["source"],
-                        "additionalProperties": False,
-                    },
-                    "tags": {
-                        "type": "array",
-                        "items": {"type": "string"},
-                    },
+    return function_tool(
+        name=name,
+        strict=strict,
+        parameters={
+            "type": "object",
+            "properties": {
+                "city": {
+                    "type": "string",
+                    "pattern": "[A-Z][A-Za-z ]+",
                 },
-                "required": ["city", "days"],
-                "additionalProperties": False,
+                "days": {
+                    "type": "integer",
+                    "minimum": 1,
+                    "maximum": 10,
+                },
+                "unit": {
+                    "type": ["string", "null"],
+                    "enum": ["celsius", "fahrenheit", None],
+                },
+                "metadata": {
+                    "type": "object",
+                    "properties": {"source": {"type": "string"}},
+                    "required": ["source"],
+                    "additionalProperties": False,
+                },
+                "tags": {
+                    "type": "array",
+                    "items": {"type": "string"},
+                },
             },
-        ),
+            "required": ["city", "days"],
+            "additionalProperties": False,
+        },
     )
 
 
@@ -295,36 +291,33 @@ def test_non_strict_tool_keeps_xtml_structure_and_loose_parameters():
 
 
 def test_strict_schema_supports_refs_and_mixed_unions():
-    tool = Tool(
-        type="function",
-        function=Function(
-            name="convert",
-            strict=True,
-            parameters={
-                "type": "object",
-                "$defs": {
-                    "mode": {
-                        "type": "string",
-                        "enum": ["fast", "safe"],
-                    }
-                },
-                "properties": {
-                    "mode": {"$ref": "#/$defs/mode"},
-                    "value": {
-                        "anyOf": [
-                            {"type": "string", "enum": ["auto"]},
-                            {
-                                "type": "integer",
-                                "minimum": 2,
-                                "maximum": 3,
-                            },
-                        ]
-                    },
-                },
-                "required": ["mode", "value"],
-                "additionalProperties": False,
+    tool = function_tool(
+        name="convert",
+        strict=True,
+        parameters={
+            "type": "object",
+            "$defs": {
+                "mode": {
+                    "type": "string",
+                    "enum": ["fast", "safe"],
+                }
             },
-        ),
+            "properties": {
+                "mode": {"$ref": "#/$defs/mode"},
+                "value": {
+                    "anyOf": [
+                        {"type": "string", "enum": ["auto"]},
+                        {
+                            "type": "integer",
+                            "minimum": 2,
+                            "maximum": 3,
+                        },
+                    ]
+                },
+            },
+            "required": ["mode", "value"],
+            "additionalProperties": False,
+        },
     )
     grammar = _grammar([tool], tool_choice="required")
 
@@ -353,19 +346,16 @@ def test_strict_schema_supports_refs_and_mixed_unions():
 
 
 def _value_tool(value_schema, **extra):
-    return Tool(
-        type="function",
-        function=Function(
-            name="emit",
-            strict=True,
-            parameters={
-                "type": "object",
-                "required": ["value"],
-                "additionalProperties": False,
-                "properties": {"value": value_schema},
-                **extra,
-            },
-        ),
+    return function_tool(
+        name="emit",
+        strict=True,
+        parameters={
+            "type": "object",
+            "required": ["value"],
+            "additionalProperties": False,
+            "properties": {"value": value_schema},
+            **extra,
+        },
     )
 
 
@@ -448,29 +438,26 @@ def test_strict_schema_resolves_recursive_root_structure_refs():
 
 
 def test_strict_schema_handles_number_enums_and_all_of_integer_constraints():
-    tool = Tool(
-        type="function",
-        function=Function(
-            name="score",
-            strict=True,
-            parameters={
-                "type": "object",
-                "properties": {
-                    "value": {
-                        "type": "number",
-                        "enum": [1, 1.5],
-                    },
-                    "count": {
-                        "allOf": [
-                            {"type": "number"},
-                            {"type": "integer", "minimum": 1},
-                        ]
-                    },
+    tool = function_tool(
+        name="score",
+        strict=True,
+        parameters={
+            "type": "object",
+            "properties": {
+                "value": {
+                    "type": "number",
+                    "enum": [1, 1.5],
                 },
-                "required": ["value", "count"],
-                "additionalProperties": False,
+                "count": {
+                    "allOf": [
+                        {"type": "number"},
+                        {"type": "integer", "minimum": 1},
+                    ]
+                },
             },
-        ),
+            "required": ["value", "count"],
+            "additionalProperties": False,
+        },
     )
     grammar = _grammar([tool], tool_choice="required")
 
@@ -499,23 +486,20 @@ def test_strict_schema_handles_number_enums_and_all_of_integer_constraints():
 
 
 def test_strict_schema_handles_one_sided_negative_integer_minimum():
-    tool = Tool(
-        type="function",
-        function=Function(
-            name="submit",
-            strict=True,
-            parameters={
-                "type": "object",
-                "properties": {
-                    "value": {
-                        "type": "integer",
-                        "minimum": -1000000,
-                    }
-                },
-                "required": ["value"],
-                "additionalProperties": False,
+    tool = function_tool(
+        name="submit",
+        strict=True,
+        parameters={
+            "type": "object",
+            "properties": {
+                "value": {
+                    "type": "integer",
+                    "minimum": -1000000,
+                }
             },
-        ),
+            "required": ["value"],
+            "additionalProperties": False,
+        },
     )
     grammar = _grammar([tool], tool_choice="required")
 
@@ -730,7 +714,7 @@ def test_parameter_level_constrains_every_parallel_call():
 def test_strict_tool_without_parameters_compiles_to_empty_arguments():
     """SGLANG_TOOL_STRICT_LEVEL=2 marks every tool strict, including tools
     that declare no parameters; the grammar build must not fail for them."""
-    tool = Tool(type="function", function=Function(name="ping", strict=True))
+    tool = function_tool(name="ping", strict=True)
     grammar = _grammar([tool], tool_choice="required")
 
     assert _accepts(grammar, _tools_section(_call("ping", 1)))
@@ -746,7 +730,7 @@ def test_parameter_level_keeps_constraint_with_no_parameter_tool():
     the K3 parser cannot read."""
     tools = [
         _tool(strict=False),
-        Tool(type="function", function=Function(name="ping")),
+        function_tool(name="ping"),
     ]
     with envs.SGLANG_TOOL_STRICT_LEVEL.override(ToolStrictLevel.PARAMETER.value):
         constraint = FunctionCallParser(tools, "kimi_k3").get_structure_constraint(
@@ -760,20 +744,17 @@ def test_parameter_level_keeps_constraint_with_no_parameter_tool():
 def test_all_of_number_branches_do_not_narrow_to_integer():
     """allOf with only number branches was intersected down to integer,
     silently dropping non-integer enum values."""
-    tool = Tool(
-        type="function",
-        function=Function(
-            name="scale",
-            strict=True,
-            parameters={
-                "type": "object",
-                "properties": {
-                    "factor": {"allOf": [{"type": "number"}], "enum": [1.5, 2]},
-                },
-                "required": ["factor"],
-                "additionalProperties": False,
+    tool = function_tool(
+        name="scale",
+        strict=True,
+        parameters={
+            "type": "object",
+            "properties": {
+                "factor": {"allOf": [{"type": "number"}], "enum": [1.5, 2]},
             },
-        ),
+            "required": ["factor"],
+            "additionalProperties": False,
+        },
     )
     grammar = _grammar([tool], tool_choice="required")
 
@@ -788,18 +769,15 @@ def test_all_of_number_branches_do_not_narrow_to_integer():
 
 
 def test_auto_hook_forces_one_typed_property_when_none_are_required():
-    tool = Tool(
-        type="function",
-        function=Function(
-            name="search",
-            parameters={
-                "type": "object",
-                "properties": {
-                    "query": {"type": "string"},
-                    "limit": {"type": "integer"},
-                },
+    tool = function_tool(
+        name="search",
+        parameters={
+            "type": "object",
+            "properties": {
+                "query": {"type": "string"},
+                "limit": {"type": "integer"},
             },
-        ),
+        },
     )
     structural_tag = get_kimik3_auto_tool_call_structural_tag([tool])
     assert structural_tag is not None
@@ -812,18 +790,15 @@ def test_auto_hook_forces_one_typed_property_when_none_are_required():
 
 
 def test_auto_hook_keeps_structure_for_ambiguous_required_argument_type():
-    tool = Tool(
-        type="function",
-        function=Function(
-            name="lookup",
-            parameters={
-                "type": "object",
-                "properties": {
-                    "key": {"type": ["string", "integer"]},
-                },
-                "required": ["key"],
+    tool = function_tool(
+        name="lookup",
+        parameters={
+            "type": "object",
+            "properties": {
+                "key": {"type": ["string", "integer"]},
             },
-        ),
+            "required": ["key"],
+        },
     )
 
     structural_tag = get_kimik3_auto_tool_call_structural_tag([tool])

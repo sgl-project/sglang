@@ -187,6 +187,19 @@ def test_extract_source_audio_is_mono_float_trimmed_and_optional(tmp_path):
     assert extract_source_audio(str(silent)) is None
 
 
+@pytest.mark.parametrize("frames", [0, 9])
+def test_output_video_preserves_fp16_midpoints_for_strided_input(frames):
+    source = torch.arange(256, dtype=torch.uint8).view(1, 1, 8, 32)
+    source = source.expand(3, frames, -1, -1).transpose(-2, -1)
+    original = source.clone()
+    result = to_output_video(source)
+    expected = ((source.float() + 0.5) / 255.0).half().unsqueeze(0)
+    assert result.is_contiguous()
+    assert torch.equal(result.view(torch.int16), expected.view(torch.int16))
+    result.zero_()
+    assert torch.equal(source, original)
+
+
 def test_output_video_round_trips_through_uint8_conversions():
     """Every uint8 value must survive the framework writer's ``(x * 255)`` truncation,
     also when a consumer upcasts the fp16 tensor before multiplying (a plain ``k / 255``

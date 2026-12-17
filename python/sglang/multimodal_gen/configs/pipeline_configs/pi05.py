@@ -9,6 +9,13 @@ from sglang.multimodal_gen.configs.pipeline_configs.base import PipelineConfig
 from sglang.multimodal_gen.configs.task_type import ModelTaskType
 
 
+class _DefaultTokenizerName(str):
+    pass
+
+
+_DEFAULT_TOKENIZER_NAME = _DefaultTokenizerName("google/paligemma-3b-pt-224")
+
+
 @dataclass
 class Pi05PipelineConfig(PipelineConfig):
     """Configuration for OpenPI / LeRobot Pi0.5 action policies."""
@@ -31,7 +38,7 @@ class Pi05PipelineConfig(PipelineConfig):
     default_num_inference_steps: int = 10
     time_embedding_min_period: float = 4e-3
     time_embedding_max_period: float = 4.0
-    tokenizer_name: str = "google/paligemma-3b-pt-224"
+    tokenizer_name: str = _DEFAULT_TOKENIZER_NAME
 
     image_keys: tuple[str, ...] = (
         "base_0_rgb",
@@ -51,7 +58,9 @@ class Pi05PipelineConfig(PipelineConfig):
     prompt_token_buckets: list[int] = field(default_factory=list)
     prefix_cuda_graph_max_entries: int = 1
     enable_action_cuda_graph: bool = True
-    action_cuda_graph_max_entries: int = 4
+    # One graph per exact prompt length, which the discretized robot state moves;
+    # 16 held every length seen in closed-loop tests (8-12), ~120 MiB each.
+    action_cuda_graph_max_entries: int = 16
     prefix_cache_max_entries: int = 1
     prefix_cache_layout_version: str = "pi05-prefix-v1"
     offload_prefix_image_encoder: bool = False
@@ -71,9 +80,11 @@ class Pi05PipelineConfig(PipelineConfig):
     parallel_layout_version: str = "pi05-split-prefix-action-v1"
 
     skip_unused_lm_head: bool = True
-    # Online W8A8 INT8 projections (SM8x or SM90), applied after BF16 weights load; lossy.
+    # Online W8A8 INT8 projections (sm80+), applied after BF16 weights load; lossy.
     # Components: "paligemma", "action_expert", "vision", "projector". Empty keeps BF16.
     int8_components: list[str] = field(default_factory=list)
+    # Online W8A8 FP8 (E4M3) projections (sm89+), same components and contract; lossy.
+    fp8_components: list[str] = field(default_factory=list)
     materialize_dtype: str = "bf16"
     loader_component_map: dict[str, tuple[str, ...]] = field(
         default_factory=lambda: {
@@ -97,9 +108,17 @@ class Pi05PipelineConfig(PipelineConfig):
         self._validate_int8_config()
 
     def _validate_int8_config(self) -> None:
-        from sglang.multimodal_gen.runtime.vla.pi05_int8 import validate_int8_components
+        from sglang.multimodal_gen.runtime.vla.pi05_int8 import (
+            validate_int8_components,
+            validate_w8a8_components,
+        )
 
         self.int8_components = validate_int8_components(list(self.int8_components))
+        self.fp8_components = validate_w8a8_components(
+            list(self.fp8_components), "fp8_components"
+        )
+        if self.int8_components and self.fp8_components:
+            raise ValueError("int8_components and fp8_components are exclusive")
 
     def _validate_cuda_graph_config(self) -> None:
         try:
