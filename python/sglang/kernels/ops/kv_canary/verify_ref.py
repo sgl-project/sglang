@@ -25,6 +25,7 @@ def launch_canary_verify_kernel_torch_reference(
     context: VerifyOrWriteContext,
     plan: VerifyPlan,
     check_verify_expected_token: bool,
+    check_fingerprint: bool = True,
 ) -> None:
     canary_buf = context.canary_buf
     kernel_kind = context.kernel_kind
@@ -136,7 +137,7 @@ def launch_canary_verify_kernel_torch_reference(
                 fail_reason |= consts.FailReason.VERIFY_TOKEN_MISMATCH
         if stored_position != expected_position:
             fail_reason |= consts.FailReason.VERIFY_POSITION_MISMATCH
-        if stored_real_kv_hash != expected_real_kv_hash:
+        if check_fingerprint and stored_real_kv_hash != expected_real_kv_hash:
             fail_reason |= consts.FailReason.VERIFY_REAL_KV_HASH_MISMATCH
 
         if fail_reason != consts.FailReason(0):

@@ -10,7 +10,6 @@ from sglang.kernels.ops.kv_canary.verify import CanaryLaunchTag
 from sglang.srt.kv_canary.config import CanaryConfig
 from sglang.srt.kv_canary.endpoint import is_sweep_tag
 from sglang.srt.kv_canary.runner.future_tensor import DelayedDeviceHostHandler
-from sglang.srt.kv_canary.runner.kernel_launcher import passes_v_half_gate
 from sglang.srt.kv_canary.state import CanaryDeviceState
 
 logger = logging.getLogger(__name__)
@@ -75,4 +74,4 @@ class KernelRunCounterHealthChecker:
         # only its sweep launches; a missing attach there must still fail here.
         if self._config.sweep_interval <= 0 or self._is_draft_runner:
             tags = tuple(tag for tag in tags if not is_sweep_tag(tag))
-        return tuple(tag for tag in tags if passes_v_half_gate(tag))
+        return tags

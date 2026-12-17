@@ -9,12 +9,12 @@ import torch
 
 from sglang.kernels.ops.kv_canary import consts
 from sglang.kernels.ops.kv_canary.verify import CANARY_SLOT_BYTES, RealKvSource
-from sglang.srt.kv_canary.buffer_group import CanaryBufferGroup, PoolKind
 from sglang.srt.kv_canary.config import CanaryConfig, CanaryMode
-from sglang.srt.kv_canary.pool_patcher.adapters.mha import attach_mha
-from sglang.srt.kv_canary.pool_patcher.adapters.swa import attach_swa
-from sglang.srt.kv_canary.pool_patcher.api import register_pool_attacher
+from sglang.srt.kv_canary.storage.api import CanaryBand, IdTranslation, PoolKind
 from sglang.srt.mem_cache.cache_init_params import CacheInitParams
+from sglang.srt.mem_cache.kv.alloc.id_space import IdSpaceKind
+from sglang.srt.mem_cache.kv.memory.views import MHAKVView
+from sglang.srt.mem_cache.kv.router import KVLayerRouter, PlainPoolRouter
 from sglang.srt.mem_cache.unified_cache.components import (
     BASE_COMPONENT_TYPE,
     ComponentType,
@@ -37,13 +37,21 @@ DEFAULT_DEVICE_MODULE = torch.get_device_module(DEFAULT_DEVICE)
 
 
 @dataclass
-class FakeMHAPool:
+class FakeMHAPool(MHAKVView):
     layer_num: int
     k_buffer: List[torch.Tensor]
     v_buffer: List[torch.Tensor]
+    # A pool holds size + page_size slots, the first page padding.
+    size: int
     page_size: int = 1
+    kv_cache_layout: str = "nhd"
+    start_layer: int = 0
     # The retraction CPU copy the canary wraps; a fake pool never backs up.
     cpu_offloading_chunk_size: int = 8192
+
+    @property
+    def layer_router(self) -> KVLayerRouter:
+        return PlainPoolRouter(self, IdSpaceKind.FULL)
 
     def get_cpu_copy(self, indices, mamba_indices=None, req_pool_index=None):
         raise NotImplementedError
@@ -65,9 +73,12 @@ class FakeMHAPool:
 
 
 @dataclass
-class FakeSwaSubPool:
+class FakeSwaSubPool(MHAKVView):
     k_buffer: List[torch.Tensor]
     v_buffer: List[torch.Tensor]
+    size: int
+    page_size: int = 1
+    kv_cache_layout: str = "nhd"
     # The retraction CPU copy the canary wraps; a fake pool never backs up.
     cpu_offloading_chunk_size: int = 8192
 
@@ -86,6 +97,17 @@ class FakeSWAPool:
     swa_kv_pool: object
     full_to_swa_index_mapping: torch.Tensor
     page_size: int = 1
+
+    @property
+    def layer_router(self) -> KVLayerRouter:
+        # Layer 0 attends globally, layer 1 through the window.
+        return KVLayerRouter.from_layer_maps(
+            self,
+            [
+                (IdSpaceKind.FULL, self.full_kv_pool, {0: 0}),
+                (IdSpaceKind.SLIDING_WINDOW, self.swa_kv_pool, {1: 0}),
+            ],
+        )
 
     def get_contiguous_buf_infos(self):
         return _kv_buf_infos(
@@ -131,7 +153,9 @@ def make_mha_pool(
         torch.zeros(num_slots, dim, dtype=torch.float16, device=device)
         for _ in range(layer_num)
     ]
-    return FakeMHAPool(layer_num=layer_num, k_buffer=k_layers, v_buffer=v_layers)
+    return FakeMHAPool(
+        layer_num=layer_num, k_buffer=k_layers, v_buffer=v_layers, size=num_slots - 1
+    )
 
 
 def make_swa_pool(
@@ -151,6 +175,7 @@ def make_swa_pool(
             torch.zeros(full_slots, dim, dtype=torch.float16, device=device)
             for _ in range(layer_num)
         ],
+        size=full_slots - 1,
     )
     swa = FakeSwaSubPool(
         k_buffer=[
@@ -161,6 +186,7 @@ def make_swa_pool(
             torch.zeros(swa_slots, dim, dtype=torch.float16, device=device)
             for _ in range(layer_num)
         ],
+        size=swa_slots - 1,
     )
     lut = torch.full((full_slots + 1,), -1, dtype=torch.int64, device=device)
     lut[:swa_slots] = torch.arange(swa_slots, dtype=torch.int64, device=device)
@@ -259,22 +285,17 @@ def make_forward_batch(
     )
 
 
-def make_buffer_group(
+def make_band(
     *,
     device: torch.device = DEFAULT_DEVICE,
     kind: PoolKind = PoolKind.FULL,
-    has_v: bool = True,
     has_real_kv: bool = False,
     real_kv_source: Optional[RealKvSource] = None,
-    swa_index_lut: Optional[torch.Tensor] = None,
+    id_table: Optional[torch.Tensor] = None,
+    id_table_unit: int = 1,
     num_slots: int = 4,
     kv_token_id_vs_position_offset: int = 0,
-) -> CanaryBufferGroup:
-    def _zero() -> torch.Tensor:
-        return torch.zeros(
-            num_slots, CANARY_SLOT_BYTES, dtype=torch.uint8, device=device
-        )
-
+) -> CanaryBand:
     if has_real_kv:
         source = real_kv_source or RealKvSource(
             tensor=torch.zeros(num_slots, 16, dtype=torch.uint8, device=device),
@@ -286,15 +307,17 @@ def make_buffer_group(
     else:
         real_kv_sources = ()
 
-    return CanaryBufferGroup(
+    return CanaryBand(
         kind=kind,
-        k_head=_zero(),
-        k_tail=_zero(),
-        v_head=_zero() if has_v else None,
-        v_tail=_zero() if has_v else None,
-        real_kv_sources_k=real_kv_sources,
-        real_kv_sources_v=real_kv_sources if has_v else (),
-        swa_index_lut=swa_index_lut,
+        labels=torch.zeros(
+            num_slots, CANARY_SLOT_BYTES, dtype=torch.uint8, device=device
+        ),
+        real_kv_sources=real_kv_sources,
+        id_translation=(
+            None
+            if id_table is None
+            else IdTranslation(table=id_table, unit_tokens=id_table_unit)
+        ),
         kv_token_id_vs_position_offset=kv_token_id_vs_position_offset,
     )
 
@@ -351,7 +374,3 @@ def make_unified_radix_chain(
     for slots in chain:
         parent = add_unified_child(cache, slots, parent=parent, device=device)
     return cache
-
-
-register_pool_attacher(FakeMHAPool, attach_mha)
-register_pool_attacher(FakeSWAPool, attach_swa)
