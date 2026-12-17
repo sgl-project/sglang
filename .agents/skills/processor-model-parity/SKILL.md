@@ -44,10 +44,10 @@ to `rust/sglang-processor/` unless they start with `python/`.
 | Identity -> formatter | `src/render/selection.rs` (`select_chat_formatter`) | always; mirror the order of `chat_encoding.resolve_chat_encoding_spec` |
 | Formatter variant | `src/render/mod.rs` (`ChatFormatter`, its `render_request` arm, plus the `render_prompt`, `stop_strs` and `resolve_thinking` arms) | always |
 | SGLang-specific steps | `src/render/models/<model>.rs`, re-exported in `models/mod.rs` | only where Dynamo diverges from Python |
-| Parity cases | `tests/fixtures/parity/<model-id>.json` | always |
+| Parity cases | `tests/fixtures/parity/<model-id>.json` (and `tests/fixtures/selection_parity.json` for parser/layout selection) | always |
 | README row | the `render` table in `README.md` | always |
 
-No new test code: `tests/parity.rs` checks every fixture in the directory.
+No new test code: `tests/parity.rs` checks every fixture in `tests/fixtures/parity/`, and `tests/selection_parity.rs` checks `tests/fixtures/selection_parity.json`.
 
 `render_request(Value, ..)` takes the SGLang request **body**, not Dynamo's
 `OAIChatLikeRequest`, because Python reads fields the trait lacks (`task`,
@@ -85,11 +85,33 @@ renders the model:
    - `serving_chat._convert_to_internal_request`: `chat_template_kwargs.reasoning_effort`
      replaces the request effort; server `--default-chat-template-kwargs` merge in.
    - `chat_encoding.resolve_chat_encoding_spec`: which branch renders the model
-     (a spec such as `dsv4`, `dsv32`, `kimi_k3`, `inkling`, or `None` for Jinja).
-     It also reads the server's `--tool-call-parser` and whether the tokenizer has
-     a chat template. If the deployment depends on the parser, set
-     `tool_call_parser` in the fixture, and add it to `ChatFormatterOptions` in the
-     same PR. Note any per-checkpoint state the server resolves once.
+     (a spec such as `dsv41`, `dsv4`, `dsv32`, `kimi_k3`, `inkling`, `inkling2`,
+     or `None` for Jinja). It reads `hf_config`, whether `tokenizer.chat_template`
+     is present, and the server's `--tool-call-parser` (whereas checkpoint
+     template discovery and `--hf-chat-template-name` live in
+     `TemplateManager.load_chat_template`, independent of
+     `resolve_chat_encoding_spec`). If the deployment depends on a parser
+     override, set `tool_call_parser` in the fixture and mirror Python's
+     precedence in `select_chat_formatter` (`ChatFormatterOptions` carries
+     `tool_call_parser` and `hf_chat_template_name`):
+     - `select_chat_formatter` resolves the full checkpoint (directory template
+       discovery, `hf_chat_template_name`, `tool_call_parser`, `config.json`
+       identity, and native/fallback encoders), whereas `load_chat_formatter`
+       only resolves a single `tokenizer_config.json` path (built-in name ->
+       inferred legacy -> explicit `--chat-template` -> config Jinja).
+     - Precedence in `select_chat_formatter`: non-empty `hf_chat_template_name`
+       miss and broken explicit `--chat-template` fail loudly; explicit legacy
+       `--chat-template` (built-in or legacy JSON) and inferred legacy models
+       win over native/parser overrides; valid `.jinja` overrides preserve
+       `tool_call_parser` (`deepseekv41`, `deepseekv4`, `deepseekv32`,
+       `kimi_k3`) and native identity (`DeepseekV41`, `DeepseekV4`, `KimiK3`,
+       `Inkling` / exact `INKLING2_ARCHS`), followed by checkpoint templates and
+       template-less native fallback (`DeepseekV3` / Dynamo native formatters).
+       DeepSeek-V4 / V4.1 validate the checkpoint's fast `tokenizer.json` and
+       required recipe tokens (failing startup when missing on a parser override
+       or incompatible), while `kimi_k3` on a non-Kimi checkpoint with an HF
+       Jinja template downgrades to `ChatFormatter::HuggingFace`.
+     Note any per-checkpoint state the server resolves once.
    - That spec's branch in `serving_chat._apply_jinja_template` / `_encode_messages`:
      message dumping, content flattening, `_handle_last_assistant_message`, system
      insertion, tools, model-specific fields, the encoder or `apply_chat_template`
@@ -198,7 +220,11 @@ live server), under the case's `default_chat_template_kwargs` (the server's
 - the fixture-level `config` (the `config.json` fields the processor reads, plus
   resolved overrides such as the effort profile), `bos_token_id`, and for a Jinja
   checkpoint its `chat_template` and the `special_tokens` its template context
-  carries (`bos_token`, `eos_token`, `unk_token`), so the test renders offline.
+  carries (`bos_token`, `eos_token`, `unk_token`), so the test renders offline;
+- preserved fixture header metadata for CI/local tokenizer caching:
+  `tokenizer_files` (relative paths within the pinned Hugging Face snapshot to
+  fetch) and optional `tokenizer_file_sha256` (a map of file path to expected
+  SHA-256 hex digest).
 
 The tokenizer is loaded with SGLang's `get_tokenizer`, which restores the
 `tokenizer.json` pipeline a transformers v5 tokenizer class rebuilds
@@ -221,23 +247,44 @@ A spec that tokenizes inside `apply_chat_template(tokenize=True)` (Kimi K3) is
 recorded by the template's text output. Its `render_request` returns the
 segments the checkpoint encodes, and `tests/parity.rs` encodes them one by one.
 
+Checkpoint template discovery layouts, `--hf-chat-template-name`, and
+`tool_call_parser` overrides live in `tests/fixtures/selection_parity.json`,
+generated by `tests/scripts/generate_selection_parity.py` and verified by
+`tests/selection_parity.rs`. Prerequisites: a SGLang Python environment with
+`sgl-deepseek-recipe` installed and `moonshotai/Kimi-K3` cached at its pinned
+revision (run `tests/scripts/cache_chat_tokenizers.sh` first). Regenerate with:
+
+```sh
+cd rust/sglang-processor
+PYTHONPATH=$REPO/python HF_HUB_CACHE=<hub cache> HF_HUB_OFFLINE=1 \
+    python tests/scripts/generate_selection_parity.py
+```
+
 Pin `revision` to a commit hash and regenerate only on purpose.
 
 ## Verify
 
 ```sh
+rust/sglang-processor/tests/scripts/cache_chat_tokenizers.sh
+rust/sglang-processor/tests/scripts/cache_deepseek_files.sh
+
 cd rust
-cargo test -p sglang-processor --locked                                       # text, offline
-HF_HUB_CACHE=<hub cache> cargo test -p sglang-processor --test parity --locked  # + token ids
-cargo clippy -p sglang-processor --all-targets --locked -- -D warnings
-cargo check -p sglang-processor --no-default-features --features render,tokenizer --locked
+cargo test -p sglang-processor --locked                                       # text + offline fixtures
+SGLANG_TEST_REQUIRE_TOKENIZERS=1 cargo test -p sglang-processor --all-features --locked
+cargo clippy -p sglang-processor --all-targets --all-features --locked -- -D warnings
+cargo test -p sglang-processor --no-default-features --features render,tokenizer --locked
 ```
 
-The token check loads the pinned commit's snapshot from the cache. When the
-snapshot is missing, the test prints `token ids not checked` (visible with
-`-- --nocapture`), so confirm that line is absent before claiming token parity.
-A formatter that encodes its own prompts (DeepSeek-V4 and V4.1, through
-`encode_request`) is checked with the checkpoint's own tokenizer.
+`cache_chat_tokenizers.sh` iterates over `tests/fixtures/parity/*.json` and
+downloads each fixture's `tokenizer_files` at its pinned `model`/`revision`
+into `HF_HUB_CACHE`, verifying SHA-256 digests against `tokenizer_file_sha256`
+when provided. The token check loads the pinned commit's snapshot from the
+cache (set `HF_HUB_CACHE` if using a custom hub cache). With
+`SGLANG_TEST_REQUIRE_TOKENIZERS=1`, missing pinned tokenizers for fixtures that
+declare `tokenizer_files` (as well as DeepSeek-V4 and V4.1) fail the test
+instead of printing `token ids not checked`. A formatter that encodes its own
+prompts (DeepSeek-V4 and V4.1, through `encode_request`) is checked with the
+checkpoint's own tokenizer.
 
 ## OpenAI layer
 
