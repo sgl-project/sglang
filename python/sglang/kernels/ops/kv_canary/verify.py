@@ -9,13 +9,16 @@ import torch
 from sglang.kernels.jit.utils import cache_once, load_jit, make_cpp_args
 from sglang.kernels.ops.kv_canary import consts
 from sglang.kernels.ops.kv_canary._dispatch import use_torch_reference
-from sglang.kernels.ops.kv_canary.label_rows import as_label_rows, needs_page_addressing
+from sglang.kernels.ops.kv_canary.label_rows import (
+    LABEL_BYTES,
+    as_label_rows,
+    needs_page_addressing,
+)
 
 if TYPE_CHECKING:
     from tvm_ffi.module import Module
 
-# Bytes per canary slot = CANARY_FIELDS_PER_SLOT * 8.
-CANARY_SLOT_BYTES: Final[int] = consts.CANARY_FIELDS_PER_SLOT * 8
+CANARY_SLOT_BYTES: Final[int] = LABEL_BYTES
 
 
 class CanaryLaunchTag(IntEnum):
@@ -71,7 +74,7 @@ class RealKvSource:
     source" sentinel: callers leave the source out of ``real_kv_sources``.
 
     Fields:
-        tensor: Any dtype, at least 2-D; the canary reads its rows as uint8.
+        tensor: A 2-D view with one packed row per page, read as uint8.
         page_size: Slots per row, ``>= 1``.
         token_stride_bytes: Bytes between consecutive slots of one segment; a positive multiple of 16.
         read_bytes_per_segment: Leading bytes of each segment folded in ``ALL`` mode; a positive multiple of 16,
@@ -121,9 +124,13 @@ class RealKvSource:
                 f"least page_size x token_stride_bytes={segment_bytes}, so a row's segments do "
                 f"not overlap; got {self.segment_stride_bytes}"
             )
-        if self.tensor.ndim < 2:
+        if self.tensor.ndim != 2:
             raise ValueError(
-                f"kv-canary: RealKvSource.tensor must be at least 2-D, got shape {tuple(self.tensor.shape)}"
+                f"kv-canary: RealKvSource.tensor must be 2-D, got shape {tuple(self.tensor.shape)}"
+            )
+        if self.tensor.stride(1) != 1:
+            raise ValueError(
+                f"kv-canary: RealKvSource.tensor rows must be packed, got strides {self.tensor.stride()}"
             )
         if self.tensor.data_ptr() % 16:
             raise ValueError(
@@ -436,19 +443,7 @@ def _build_real_kv_source_abi(
     )
 
     for i, source in enumerate(real_kv_sources):
-        # The kernels step rows by stride(0), so only the bytes within a row must be packed.
-        if source.tensor.stride(-1) != 1:
-            raise ValueError(
-                f"kv-canary: real_kv_sources[{i}].tensor rows must be packed "
-                f"(stride(-1) == 1), got strides {tuple(source.tensor.stride())}"
-            )
-        source_u8 = source.tensor.view(torch.uint8)
-        if source_u8.dim() != 2:
-            raise ValueError(
-                f"kv-canary: real_kv_sources[{i}].tensor (viewed as uint8) must be 2-D, "
-                f"got {source_u8.dim()}-D"
-            )
-        padded_bufs.append(source_u8)
+        padded_bufs.append(source.tensor.view(torch.uint8))
         params[i, consts.REAL_KV_SOURCE_FIELD_PAGE_SIZE] = source.page_size
         params[i, consts.REAL_KV_SOURCE_FIELD_TOKEN_STRIDE_BYTES] = (
             source.token_stride_bytes

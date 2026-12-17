@@ -40,7 +40,7 @@ struct VerifyKernelParams {
   int64_t* slot_run_counter;
   int64_t* kernel_run_counter;
 
-  // Real-KV sources (fixed-size ABI; padding slots have read_bytes = 0).
+  // Only the first num_sources handles are bound and read.
   RealKvSourceHandle sources[kMaxRealKvSources];
   int32_t num_sources;
   RealKvHashMode real_kv_hash_mode;

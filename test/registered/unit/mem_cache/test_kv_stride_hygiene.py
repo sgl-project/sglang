@@ -98,6 +98,26 @@ class TestRealKvSourceStrides(unittest.TestCase):
                 read_bytes_per_segment=16,
             )
 
+    def test_rejects_unflattened_page_at_construction(self):
+        """A head dimension must not be mistaken for the byte width of a page."""
+        with self.assertRaisesRegex(ValueError, "must be 2-D"):
+            RealKvSource(
+                tensor=torch.zeros((2, 16, 16), dtype=torch.uint8),
+                page_size=1,
+                token_stride_bytes=16,
+                read_bytes_per_segment=16,
+            )
+
+    def test_rejects_unpacked_bytes_at_construction(self):
+        """The fold advances by bytes and cannot skip interleaved columns."""
+        with self.assertRaisesRegex(ValueError, "rows must be packed"):
+            RealKvSource(
+                tensor=torch.zeros((2, 32), dtype=torch.uint8)[:, ::2],
+                page_size=1,
+                token_stride_bytes=16,
+                read_bytes_per_segment=16,
+            )
+
     def test_rejects_overlapping_kv_pages(self):
         """The second head of page 0 would also be the first head of page 1."""
         pages = torch.zeros(192, dtype=torch.uint8).unfold(0, 128, 64)
