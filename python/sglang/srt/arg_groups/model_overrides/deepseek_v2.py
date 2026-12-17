@@ -27,9 +27,7 @@ def _dsa_dcp_overrides(cfg: Any) -> dict:
     if (
         cfg.disaggregation_mode != "null"
         and not platform.is_npu
-        and not (
-            platform.is_hip and cfg.disaggregation_transfer_backend == "mooncake"
-        )
+        and not (platform.is_hip and cfg.disaggregation_transfer_backend == "mooncake")
     ):
         raise ValueError(
             "DSA DCP supports PD disaggregation only on NPU and on ROCm with Mooncake."
