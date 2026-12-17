@@ -5,6 +5,8 @@ import torch
 
 from sglang.kernels.jit.utils import get_ci_test_range
 from sglang.kernels.ops.kvcache.mla_buffer import (
+    get_mla_kv_buffer_triton,
+    set_mla_kv_buffer_cast_triton,
     set_mla_kv_buffer_naive,
     set_mla_kv_buffer_triton,
     set_mla_kv_buffer_triton_fp8_quant,
@@ -332,6 +334,49 @@ def test_set_mla_kv_buffer_triton_fp8_quant_dcp_owner_rows(dcp_rank):
     )
 
     torch.testing.assert_close(kv_buffer, expected, rtol=0.0, atol=0.0)
+
+
+@pytest.mark.parametrize("writer", ["cast", "fp8_quant"])
+def test_fp8_writers_and_getter_address_paged_rows(writer):
+    """Pages a gap apart beyond their rows are not one run of token rows: the
+    casting writers and the getter must reach token t at (t // P, t % P)."""
+    fp8_dtype = torch.float8_e4m3fnuz if torch.version.hip else torch.float8_e4m3fn
+    page, pages, n = 16, 8, 50
+    nope_dim, rope_dim = TRITON_NOPE_DIM, TRITON_ROPE_DIM
+    row = nope_dim + rope_dim
+    flat = torch.zeros(pages * page, 1, row, dtype=torch.uint8, device=DEVICE)
+    arena = torch.zeros(pages, page * row + 64, dtype=torch.uint8, device=DEVICE)
+    paged = arena[:, : page * row].view(pages, page, 1, row)
+    loc = torch.randperm(pages * page - 1, device=DEVICE)[:n] + 1
+    nope = torch.randn((n, 1, nope_dim), dtype=torch.bfloat16, device=DEVICE)
+    rope = torch.randn((n, 1, rope_dim), dtype=torch.bfloat16, device=DEVICE)
+
+    for buf in (flat, paged):
+        if writer == "cast":
+            set_mla_kv_buffer_cast_triton(
+                buf.view(fp8_dtype), loc, nope, rope, dcp_world_size=1, dcp_rank=0
+            )
+        else:
+            set_mla_kv_buffer_triton_fp8_quant(buf, loc, nope, rope, fp8_dtype)
+
+    expected = torch.cat((nope[:, 0], rope[:, 0]), dim=-1).to(fp8_dtype)
+    torch.testing.assert_close(flat[loc, 0], expected.view(torch.uint8), rtol=0, atol=0)
+    written = paged[loc // page, loc % page, 0]
+    torch.testing.assert_close(written, flat[loc, 0], rtol=0, atol=0)
+    paged[loc // page, loc % page, 0] = 0
+    assert int(arena.count_nonzero()) == 0, "a write landed outside its row"
+    paged[loc // page, loc % page, 0] = written
+
+    got = [(torch.empty_like(nope), torch.empty_like(rope)) for _ in range(2)]
+    for buf, (got_nope, got_rope) in zip((flat, paged), got):
+        get_mla_kv_buffer_triton(buf.view(fp8_dtype), loc, got_nope, got_rope)
+    torch.testing.assert_close(got[1], got[0], rtol=0, atol=0)
+    torch.testing.assert_close(
+        torch.cat((got[0][0][:, 0], got[0][1][:, 0]), dim=-1),
+        expected.to(torch.bfloat16),
+        rtol=0,
+        atol=0,
+    )
 
 
 def test_set_mla_kv_scale_buffer_triton_reserved_skip_index():
