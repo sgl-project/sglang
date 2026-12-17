@@ -804,7 +804,9 @@ def load_mistral_config(
     return loaded_config
 
 
-def build_pixtral_image_processor(config, backend: str = "auto"):
+def build_pixtral_image_processor(
+    config, backend: str = "auto", *, spatial_merge_size: Optional[int] = None
+):
     """Build a Pixtral image processor from vision_config; "pil" selects the PIL one."""
     if backend == "pil":
         from transformers.models.pixtral.image_processing_pil_pixtral import (
@@ -818,7 +820,8 @@ def build_pixtral_image_processor(config, backend: str = "auto"):
     vision_config = config.vision_config
     patch_size = vision_config.patch_size
     image_size = vision_config.image_size
-    spatial_merge_size = getattr(vision_config, "spatial_merge_size", 1)
+    if spatial_merge_size is None:
+        spatial_merge_size = getattr(vision_config, "spatial_merge_size", 1)
 
     effective_patch = patch_size * spatial_merge_size
     return image_processor_cls(
@@ -828,19 +831,29 @@ def build_pixtral_image_processor(config, backend: str = "auto"):
     )
 
 
-def wrap_as_pixtral(processor, config, backend: str = "auto"):
+def wrap_as_pixtral(
+    processor,
+    config,
+    spatial_merge_size: Optional[int] = None,
+    *,
+    backend: str = "auto",
+):
     """Wrap a tokenizer as a PixtralProcessor for Mistral vision models."""
     from transformers.models.pixtral.processing_pixtral import (
         PixtralProcessor as HFPixtralProcessor,
     )
 
     vision_config = config.vision_config
-    image_processor = build_pixtral_image_processor(config, backend)
+    if spatial_merge_size is None:
+        spatial_merge_size = getattr(vision_config, "spatial_merge_size", 1)
+    image_processor = build_pixtral_image_processor(
+        config, backend, spatial_merge_size=spatial_merge_size
+    )
     return HFPixtralProcessor(
         image_processor=image_processor,
         tokenizer=processor,
         patch_size=vision_config.patch_size,
-        spatial_merge_size=getattr(vision_config, "spatial_merge_size", 1),
+        spatial_merge_size=spatial_merge_size,
     )
 
 
