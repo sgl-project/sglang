@@ -647,15 +647,10 @@ def _mamba_device_pool_entry(
             "The direct external linker does not support --enable-unified-memory "
             "on hybrid Mamba models yet."
         )
-    # TODO(alphabetc1): support int8 Mamba checkpoints and Mamba side states.
-    if (
-        state.ckpt_pool is not None
-        or state.short_conv_pool.enabled
-        or state.ngram_pool.enabled
-    ):
+    # TODO(alphabetc1): support int8 Mamba checkpoints.
+    if state.ckpt_pool is not None:
         raise ValueError(
-            "The direct external linker does not support int8 Mamba checkpoints "
-            "or Mamba side states yet."
+            "The direct external linker does not support int8 Mamba checkpoints yet."
         )
 
     mamba_pool = state.pool
@@ -686,6 +681,55 @@ def _mamba_device_pool_entry(
         page_size=1,
         rows_are_pages=True,
     )
+
+
+def _mamba_side_state_entries(state: Any, start_layer: int) -> list[DevicePoolEntry]:
+    """PLE side states, carried by the Mamba slot that indexes them."""
+    from sglang.srt.mem_cache.hybrid_cache.hybrid_pool_assembler import (
+        _stage_local_layer_mapping,
+    )
+
+    entries = []
+    short_conv_pool = state.short_conv_pool
+    if short_conv_pool.enabled:
+        entries.append(
+            DevicePoolEntry(
+                name=PoolName.SHORT_CONV,
+                indices_from_pool=PoolName.MAMBA,
+                device_pool=short_conv_pool,
+                components=[
+                    [
+                        short_conv_pool.conv_state[layer]
+                        for layer in range(len(short_conv_pool.layer_map))
+                    ]
+                ],
+                layer_mapping=_stage_local_layer_mapping(
+                    short_conv_pool.layer_map, start_layer
+                ),
+                page_size=1,
+                rows_are_pages=True,
+                # Both states are replicated across attention TP, so one shared
+                # object serves every rank.
+                tp_replicated=True,
+            )
+        )
+    ngram_pool = state.ngram_pool
+    if ngram_pool.enabled:
+        entries.append(
+            DevicePoolEntry(
+                name=PoolName.NGRAM,
+                indices_from_pool=PoolName.MAMBA,
+                device_pool=ngram_pool,
+                components=[[ngram_pool.context]],
+                # The context is read once before the layer loop, so it rides
+                # the first state layer.
+                layer_mapping={min(state.layer_map) - start_layer: 0},
+                page_size=1,
+                rows_are_pages=True,
+                tp_replicated=True,
+            )
+        )
+    return entries
 
 
 def _build_mamba_swa_device_pool_group(
@@ -738,11 +782,26 @@ def _build_mamba_swa_device_pool_group(
             kvcache.start_layer,
             params.mtp_draft_mamba_pools,
         ),
+        *_mamba_side_state_entries(
+            params.token_to_kv_pool_allocator.state, kvcache.start_layer
+        ),
     ]
     num_layers = max(layer for entry in entries for layer in entry.layer_mapping)
     return DevicePoolGroup(
         entries, num_layers + 1, page_size, restores_sidecar_drafts=split is not None
     )
+
+
+def _qsa_compressed_indices(
+    indices: torch.Tensor, page_size: int, compress_ratio: int
+) -> torch.Tensor:
+    """Full-KV token slots -> the compressed key rows covering the same pages.
+
+    One compressed row covers ``compress_ratio`` tokens, so a page's rows are
+    the slots of its every ``compress_ratio``-th token, collapsed.
+    """
+    pages = indices.reshape(-1, page_size)
+    return pages[:, ::compress_ratio].flatten() // compress_ratio
 
 
 def _build_mamba_device_pool_group(
@@ -754,17 +813,23 @@ def _build_mamba_device_pool_group(
     from sglang.srt.mem_cache.memory_pool import (
         DSATokenToKVPool,
         HybridLinearKVPool,
+        MHATokenToKVPool,
         MLATokenToKVPool,
     )
+    from sglang.srt.mem_cache.qsa_kv_pool import QSATokenToKVPool
 
     full_kv_pool = kvcache.full_kv_pool
-    if type(kvcache) is not HybridLinearKVPool or type(full_kv_pool) not in (
-        MLATokenToKVPool,
-        DSATokenToKVPool,
-    ):
+    if type(kvcache) not in (HybridLinearKVPool, QSATokenToKVPool) or type(
+        full_kv_pool
+    ) not in (MLATokenToKVPool, DSATokenToKVPool, MHATokenToKVPool):
         raise ValueError(
             "The direct external linker supports FULL + MAMBA models only with a "
-            "plain MLA or DSA pool."
+            "plain MLA, MHA or DSA pool."
+        )
+    if params.mtp_draft_device_pools and type(full_kv_pool) is MHATokenToKVPool:
+        raise ValueError(
+            "The direct external linker does not support packed draft KV with an "
+            "MHA full pool yet."
         )
     draft_pools = [
         draft.layer_router.wrapped_view() or draft
@@ -798,10 +863,21 @@ def _build_mamba_device_pool_group(
     full_mapping = _stage_local_layer_mapping(
         kvcache.full_attention_layer_id_mapping, kvcache.start_layer
     )
-    full_buffers = full_kv_pool.kv_buffer
-    draft_buffers = [buffer for draft in draft_pools for buffer in draft.kv_buffer]
-    entries = [
-        DevicePoolEntry(
+    if type(full_kv_pool) is MHATokenToKVPool:
+        # MHA keeps a K and a V buffer per layer, each TP-sharded. DCP would
+        # need the widened-index mapping the plain-KV builder does not have.
+        if dcp_sharded:
+            raise ValueError(
+                "The direct external linker does not support DCP with an MHA "
+                "full pool yet."
+            )
+        full_entry = _mha_device_pool_entry(
+            PoolName.KV, full_kv_pool, full_mapping, page_size
+        )
+    else:
+        full_buffers = full_kv_pool.kv_buffer
+        draft_buffers = [buffer for draft in draft_pools for buffer in draft.kv_buffer]
+        full_entry = DevicePoolEntry(
             name=PoolName.KV,
             indices_from_pool=PoolName.KV,
             device_pool=full_kv_pool,
@@ -815,11 +891,16 @@ def _build_mamba_device_pool_group(
             tp_replicated=True,
             dcp_sharded=dcp_sharded,
             index_mapper=dcp_mapper,
-        ),
+        )
+    entries = [
+        full_entry,
         _mamba_device_pool_entry(
             params.token_to_kv_pool_allocator.state,
             kvcache.start_layer,
             params.mtp_draft_mamba_pools,
+        ),
+        *_mamba_side_state_entries(
+            params.token_to_kv_pool_allocator.state, kvcache.start_layer
         ),
     ]
     if type(full_kv_pool) is DSATokenToKVPool:
@@ -869,6 +950,35 @@ def _build_mamba_device_pool_group(
                     tp_replicated=True,
                     dcp_sharded=dcp_sharded,
                     index_mapper=dcp_mapper,
+                )
+            )
+    if type(kvcache) is QSATokenToKVPool:
+        if dcp_sharded:
+            raise ValueError(
+                "The direct external linker does not support DCP with a QSA pool yet."
+            )
+        buffers = kvcache.qsa_compressed_k_buffer_pool
+        if buffers:
+            # A full-KV page compresses to page_size // ratio contiguous key
+            # rows, so the mapper moves the token slots onto those rows and one
+            # page object spans all of them.
+            entries.append(
+                DevicePoolEntry(
+                    name=PoolName.INDEXER,
+                    indices_from_pool=PoolName.KV,
+                    device_pool=kvcache,
+                    components=[list(buffers)],
+                    layer_mapping=full_mapping,
+                    page_size=kvcache.qsa_compressed_page_size,
+                    rows_are_pages=False,
+                    index_mapper=partial(
+                        _qsa_compressed_indices,
+                        page_size=page_size,
+                        compress_ratio=kvcache.qsa_compress_ratio,
+                    ),
+                    # Every rank compresses the whole chunk, so the keys are
+                    # byte-identical across attention TP.
+                    tp_replicated=True,
                 )
             )
     num_layers = 1 + max(layer for entry in entries for layer in entry.layer_mapping)
