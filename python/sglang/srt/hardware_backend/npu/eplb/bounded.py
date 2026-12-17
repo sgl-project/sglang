@@ -40,8 +40,33 @@ def _move_cycles(old: list[int], target: list[int]) -> list[list[int]]:
 
 def _transitions(old: list[int], target: list[int], local: int, limit: int):
     """Yield safe intermediate layouts, leaving the exact final row to the caller."""
+    cycles = _move_cycles(old, target)
+    steps = _split_cycles(old, target, local, limit, cycles)
+    if 2 * limit < local:
+        yield from steps
+        return
+
+    # With half a layer of scratch, a poor cut can leave one rank needing
+    # a third install. Try other starting points only in that case. Rotating
+    # a cycle preserves its edges and hence the exact destination layout.
+    original = list(steps)
+    if len(original) > 1:
+        trials = 16
+        for i in range(1, trials):
+            rotated = []
+            for path in cycles:
+                start = round(i * len(path) / trials)
+                rotated.append(path[start:] + path[:start])
+            candidate = _split_cycles(old, target, local, limit, rotated)
+            middle = next(candidate)
+            if next(candidate, None) is None:
+                yield middle
+                return
+    yield from original
+
+
+def _split_cycles(old, target, local, limit, pending):
     current = old.copy()
-    pending = _move_cycles(old, target)
     while pending:
         remaining = [limit] * (len(old) // local)
         later = []

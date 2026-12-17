@@ -310,6 +310,20 @@ class TestAsyncEplbMemory(unittest.TestCase):
 
 
 class TestBoundedEplbStaging(unittest.TestCase):
+    def test_rotating_a_cut_avoids_a_third_install(self):
+        from sglang.srt.hardware_backend.npu.eplb.bounded import _transitions
+
+        # The first three slots belong to rank 0, the last three to rank 1.
+        # Starting the six-cycle at slot 0 fills rank 0 before reaching rank 1.
+        old = list(range(6))
+        target = old[1:] + old[:1]
+        (middle,) = _transitions(old, target, local=3, limit=2)
+        self.assertCountEqual(middle, old)
+        for a, b in ((old, middle), (middle, target)):
+            for start in (0, 3):
+                changes = sum(a[j] != b[j] for j in range(start, start + 3))
+                self.assertLessEqual(changes, 2)
+
     def test_split_cycle_preserves_coverage_and_final_replica_order(self):
         from sglang.srt.eplb import expert_location as el
         from sglang.srt.hardware_backend.npu.eplb.bounded import split_placement
