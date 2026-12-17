@@ -279,6 +279,16 @@ def _print_attempt_tail_summary(
     print("=" * 84, flush=True)
 
 
+def _retry_budget_file() -> Path | None:
+    # docker exec uses the job container's private temp directory
+    retry_dir = os.environ.get("DIFFUSION_RETRY_DIR")
+    if not retry_dir and os.environ.get("GITHUB_ACTIONS") == "true":
+        retry_dir = os.environ.get("RUNNER_TEMP")
+    if retry_dir:
+        return Path(retry_dir) / "diffusion-retries-left"
+    return None
+
+
 def run_pytest(
     files: Sequence[str],
     filter_expr: str | None = None,
@@ -310,17 +320,13 @@ def run_pytest(
         base_cmd.extend(["-k", filter_expr])
 
     # each job runs its pytest groups sequentially, sometimes in separate
-    # processes (/rerun-test). Actions clears RUNNER_TEMP between jobs
+    # processes (/rerun-test, LLaDA metrics check, AMD docker exec steps).
+    # Actions clears RUNNER_TEMP between jobs, and container jobs pass
+    # DIFFUSION_RETRY_DIR inside the per-job container.
     max_retries = _MAX_JOB_RETRIES
-    retry_file = None
-    # docker exec uses the job container's private temp directory
-    retry_dir = os.environ.get("DIFFUSION_RETRY_DIR")
-    if not retry_dir and os.environ.get("GITHUB_ACTIONS") == "true":
-        retry_dir = os.environ.get("RUNNER_TEMP")
-    if retry_dir:
-        retry_file = Path(retry_dir) / "diffusion-retries-left"
-        if retry_file.exists():
-            max_retries = int(retry_file.read_text())
+    retry_file = _retry_budget_file()
+    if retry_file is not None and retry_file.exists():
+        max_retries = max(0, int(retry_file.read_text().strip()))
     retry_deadline = os.environ.get("SGLANG_DIFFUSION_RETRY_DEADLINE")
     retry_deadline = float(retry_deadline) if retry_deadline else None
     attempt_reports = []
@@ -329,6 +335,7 @@ def run_pytest(
         cmd = list(base_cmd)
         if is_retry:
             if retry_file is not None:
+                retry_file.parent.mkdir(parents=True, exist_ok=True)
                 retry_file.write_text(str(max_retries - i))
             cmd.append("--last-failed")
         cmd.extend(files)

@@ -254,7 +254,8 @@ jobs:
               # trailing !(*.md) unchecked for a direct child.
               - "test/!(registered|*.md)/**/!(*.md)"
               - "test/registered/!(unit|e2e|vlm|*.md)/**/!(*.md)"
-              - "test/registered/{unit,e2e}/!(multimodal|*.md)/**/!(*.md)"
+              - "test/registered/unit/!(diffusion|multimodal|*.md)/**/!(*.md)"
+              - "test/registered/e2e/!(multimodal|*.md)/**/!(*.md)"
               # An extglob negation also rejects names it prefixes, such as multimodal_gen.
               - "test/registered/{unit,e2e}/multimodal?*/**/!(*.md)"
               - ".github/workflows/pr-test-amd.yml"
@@ -905,6 +906,7 @@ jobs:
         timeout-minutes: 30
         run: |
           docker exec \
+            -e DIFFUSION_RETRY_DIR=/tmp \
             -e MIOPEN_USER_DB_PATH=/sgl-data/miopen-cache \
             -w /sglang-checkout/python \
             ci_sglang python3 sglang/multimodal_gen/test/run_suite.py \

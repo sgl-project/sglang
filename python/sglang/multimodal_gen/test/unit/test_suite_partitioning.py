@@ -216,6 +216,7 @@ def test_failing_cases_do_not_skip_the_shards_standalone_files(monkeypatch, tmp_
 
 @pytest.fixture
 def log_partition(monkeypatch, tmp_path):
+    monkeypatch.delenv("DIFFUSION_RETRY_DIR", raising=False)
     monkeypatch.setenv("GITHUB_ACTIONS", "true")
     monkeypatch.setenv("RUNNER_TEMP", str(tmp_path))
     monkeypatch.setenv("PYTEST_DISABLE_PLUGIN_AUTOLOAD", "1")
