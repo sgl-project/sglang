@@ -490,6 +490,20 @@ class _PackedExpertFields:
         return False
 
 
+def _should_batch_writeback(buffers, rows, num_ranges: int) -> bool:
+    if buffers[0].device.type != "npu" or not hasattr(torch, "_foreach_copy_"):
+        return False
+    if num_ranges >= 8 and len({src for src, _ in rows}) == len(rows):
+        return True
+    # Many quantization fields amortize a batched submission even for a
+    # few ranges. Repeated sources are read-only; destinations are distinct.
+    if num_ranges < 2 or len(buffers) < 6:
+        return False
+    from sglang.srt.hardware_backend.npu.utils import is_ascend_950
+
+    return is_ascend_950() and all(b.is_contiguous() for b in buffers)
+
+
 def _make_weight_writeback(weights, buffers, rows) -> WeightWriteback:
     # The NPU adapter exposes dense byte rows. Merge adjacent copies only
     # when they are contiguous in both the staging and live storage.
@@ -543,14 +557,7 @@ def _make_weight_writeback(weights, buffers, rows) -> WeightWriteback:
         for weight, buffer in zip(weights, buffers, strict=True)
     ]
 
-    # Batched copy helps fragmented writeback. Reused staging rows can be
-    # faster as separate copies, especially when each row is large.
-    if (
-        len(ranges) >= 8
-        and weights[0].device.type == "npu"
-        and hasattr(torch, "_foreach_copy_")
-        and len({source for source, _ in rows}) == len(rows)
-    ):
+    if _should_batch_writeback(buffers, rows, len(ranges)):
         destinations, sources = zip(*copies, strict=True)
 
         def batch_writeback():
