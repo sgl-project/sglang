@@ -209,6 +209,7 @@ class TestPagedFiaPrefill(CustomTestCase):
         enabled=True,
         prefix=128,
         tokens=128,
+        padding=1,
         batch_size=1,
         mode=ForwardMode.EXTEND,
         dtype=torch.bfloat16,
@@ -219,8 +220,8 @@ class TestPagedFiaPrefill(CustomTestCase):
     ):
         heads = 4
         total = tokens * batch_size
-        q = torch.randn(total + 1, heads, head_dim, dtype=dtype)
-        k = torch.empty(total + 1, kv_heads, head_dim, dtype=dtype)
+        q = torch.randn(total + padding, heads, head_dim, dtype=dtype)
+        k = torch.empty(total + padding, kv_heads, head_dim, dtype=dtype)
         v = torch.empty_like(k)
         cache = torch.empty(4, page, kv_heads, head_dim, dtype=dtype)
         values = torch.empty_like(cache)
@@ -279,9 +280,21 @@ class TestPagedFiaPrefill(CustomTestCase):
         self.assertEqual(args["key"].shape, (4, page, kv_heads * head_dim))
         self.assertEqual(args["sparse_mode"], 3)
         # The kernel returns its input. Check token order and restored DP padding.
-        torch.testing.assert_close(result[:-1], q[:-1].flatten(1))
-        self.assertEqual(result[-1].count_nonzero().item(), 0)
-        return args, q[:-1], mask
+        self.assertEqual(result.shape, (total + padding, heads * head_dim))
+        self.assertTrue(result.is_contiguous())
+        torch.testing.assert_close(result[:total], q[:total].flatten(1))
+        self.assertEqual(result[total:].count_nonzero().item(), 0)
+        return args, q[:total], mask
+
+    def test_bnsd_restores_token_order_without_cat(self):
+        for padding in (0, 3):
+            with (
+                self.subTest(padding=padding),
+                patch.object(torch, "cat", wraps=torch.cat) as cat,
+            ):
+                args, _, _ = self._run(padding=padding)
+                self.assertEqual(args["input_layout"], "BNSD")
+                cat.assert_not_called()
 
     def test_single_sequence_cold_and_cached(self):
         for prefix in (0, 128):

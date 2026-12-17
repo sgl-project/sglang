@@ -2986,15 +2986,25 @@ class AscendAttnBackend(AttentionBackend):
                         sparse_mode=3,
                     )
                     if use_bnsd:
-                        attn_output = (
-                            attn_output.squeeze(0).transpose(0, 1).contiguous()
-                        )
+                        attn_output = attn_output.squeeze(0).transpose(0, 1)
+                        valid_tokens = attn_output.shape[0]
+                        if valid_tokens < num_token_padding:
+                            # Restore token order directly in the DP-padded buffer.
+                            padded = attn_output.new_empty(
+                                (num_token_padding, *attn_output.shape[1:])
+                            )
+                            padded[:valid_tokens].copy_(attn_output)
+                            padded[valid_tokens:].zero_()
+                            attn_output = padded
+                        else:
+                            attn_output = attn_output.contiguous()
                     attn_output = attn_output.view(
                         -1, layer.tp_q_head_num * layer.v_head_dim
                     )
 
                     if (
-                        num_token_padding
+                        not use_bnsd
+                        and num_token_padding
                         != forward_batch.global_num_token_non_padded_cpu
                     ):
                         attn_output = torch.cat(
