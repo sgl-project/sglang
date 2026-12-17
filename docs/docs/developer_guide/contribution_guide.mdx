@@ -37,19 +37,25 @@ pre-commit run --all-files
 
 ### License headers
 
-Every Python, CUDA, C++, and Rust source file you create or modify must carry an SPDX license header within its first 30 lines (`//` instead of `#` for CUDA/C++/Rust):
+For new original SGLang code, use this header within the first 30 lines.
+Use `//` for C++, CUDA, MUSA and Rust. The copyright line is optional.
 
 ```
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the SGLang project
 ```
 
-- **New files** use the header above. Do not add company copyright notices.
-- **Existing files**: when you modify a file that has no SPDX header, add the standard header above. Never add any other copyright holder or license identifier to an existing SGLang file.
-- **Third-party ports** keep their original copyright notice and must use an allowlisted permissive license (`Apache-2.0`, `MIT`, `BSD-2-Clause`, `BSD-3-Clause`, `MPL-2.0`). Importing code from a project whose copyright holder is not yet in the tree requires adding the holder to `ALLOWED_COPYRIGHT_HOLDERS` in `scripts/lint/check_license_headers.py` with a justification.
-- The copyright line is recommended but optional; a license-only `# SPDX-License-Identifier: Apache-2.0` line is accepted.
+Preserve existing copyright, license and attribution notices. For third-party
+code, verify the upstream terms before adding a header. The checker accepts
+`Apache-2.0`, `MIT`, `BSD-2-Clause` and `BSD-3-Clause`. If the terms are
+unclear or conflict with the header, request review before proceeding.
+Do not replace an upstream license with the project default to pass CI.
 
-The `check-license-header` pre-commit hook and the Lint workflow enforce this as a ratchet: only files touched by a commit or PR are checked, and pre-existing files without headers are grandfathered until modified.
+CI checks changed, nonempty source files, including vendored paths excluded
+from local pre-commit hooks. The checker flags common
+restrictive notices added in comments, even alongside an approved header.
+An unchanged notice at the same path does not establish permission to reuse
+the code elsewhere. The checker does not verify ownership or redistribution rights.
 
 ## Run and add unit tests
 

@@ -3,24 +3,9 @@
 # SPDX-FileCopyrightText: Copyright contributors to the SGLang project
 """Ratchet-style SPDX license header check for SGLang source files.
 
-Policy (see docs/docs/developer_guide/contribution_guide.mdx):
-
-* Every touched Python / CUDA / C++ / Rust source file must carry an SPDX
-  header within its first HEADER_LINES lines:
-
-      # SPDX-License-Identifier: Apache-2.0
-      # SPDX-FileCopyrightText: Copyright contributors to the SGLang project
-
-  (``//`` for CUDA/C++/Rust.) The copyright line is recommended but
-  optional; a license-only SPDX line is accepted. Files that predate this
-  policy are grandfathered until modified; empty files are skipped.
-
-* The license identifier must be in ALLOWED_LICENSES.
-* Every copyright holder named in the header must match
-  ALLOWED_COPYRIGHT_HOLDERS. The list covers holders already present in the
-  tree; adding a NEW third-party holder (e.g. a company copyright on a file
-  that is not a genuine third-party import) fails the check. Genuine
-  third-party imports: add the holder here with a one-line justification.
+Require an approved SPDX header and flag new restrictive notices.
+Compare notices at the same path against HEAD locally or the PR merge base.
+The full-tree audit reports all notices, including pre-existing ones.
 
 Modes:
   check_license_headers.py FILES...   check the given files (pre-commit)
@@ -34,200 +19,95 @@ import argparse
 import re
 import subprocess
 import sys
-from itertools import islice
+from collections import Counter
 
-SOURCE_EXTENSIONS = {".py", ".pyi", ".cu", ".cuh", ".cpp", ".cc", ".h", ".hpp", ".rs"}
-
-# Vendored trees/files exempt from the header policy (mirrors the top-level
-# exclude in .pre-commit-config.yaml).
-EXCLUDED_PREFIXES = (
-    "python/sglang/multimodal_gen/csrc/",
-    "python/sglang/kernels/ops/diffusion/render/",
-    "python/sglang/kernels/ops/attention/flash_attn/cute/",
-    "python/sglang/kernels/jit/csrc/diffusion/vsa_block_sparse_sm100/",
-)
-EXCLUDED_FILES = {
-    f"python/sglang/kernels/ops/{name}.py"
-    for name in (
-        "gemm/tlx_mm",
-        "gemm/tlx_mm_invariance",
-        "gemm/tlx_router_gemm",
-        "layernorm/tlx_rmsnorm",
-        "layernorm/tlx_norm_residual_norm",
-        "attention/tlx_qk_norm_rope_kv_cache",
-        "moe/tlx_moe",
-    )
+SOURCE_EXTENSIONS = {
+    ".py",
+    ".pyi",
+    ".mu",
+    ".cu",
+    ".cuh",
+    ".cpp",
+    ".cc",
+    ".h",
+    ".hpp",
+    ".rs",
 }
 
 HEADER_LINES = 30
+ALLOWED_LICENSES = {"Apache-2.0", "MIT", "BSD-2-Clause", "BSD-3-Clause"}
 
-ALLOWED_LICENSES = {
-    "Apache-2.0",
-    "MIT",
-    "BSD-2-Clause",
-    "BSD-3-Clause",
-    "MPL-2.0",
-    "LicenseRef-NvidiaProprietary",
-}
-
-# Copyright holders already present in the tree (case-insensitive substring
-# match). New third-party holders require a maintainer-approved entry here.
-ALLOWED_COPYRIGHT_HOLDERS = [
-    "sglang",
-    "vllm",
-    "nvidia",
-    "huggingface",
-    "eleutherai",
-    "qwen",
-    "alibaba",
-    "baidu",
-    "ernie",
-    "antgroup",
-    "liquid ai",
-    "flashinfer",
-    "tri dao",
-    "albert gu",
-    "songlin yang",
-    "yu zhang",
-    "advanced micro devices",
-    "marlin",
-    "elias frantar",
-    "xunhaolai",
-    "hunyuan",
-    "moore threads",
-    "colfax",
-    "lightseek",
-    "xdit",
-    "swissai",
-    "moonshot",
-    "deepseek",
-    "lg ai",
-    "tsail",
-    "paddlepaddle",
-    "black forest",
-    "instantx",
-    "codeplay",
-    "intel",
-    "deepmind",
-    "naver",
-    "clova",
-    "meta platforms",
-    "wentao guo",
-    "ted zadouri",
-    "zhipuai",
-    "torchtune",
-    "flydsl",
-    "ross wightman",
-    "sony research",
-    "fastvideo",
-    "xinntao",
-    "zhewei huang",
-    "orionstar",
-]
-
-_LICENSE_RE = re.compile(r"SPDX-License-Identifier:\s*(.+?)\s*$")
-_COPYRIGHT_RE = re.compile(
-    r"(?:SPDX-FileCopyrightText:\s*)?Copyright\s+(?:\(c\)\s+)?(.+?)\s*$",
+_COMMENT = re.compile(r"^\s*(?:#|//|/\*|\*)\s*(.*?)\s*(?:\*/)?$")
+_LICENSE = re.compile(r"SPDX-License-Identifier:\s*(.*)", re.IGNORECASE)
+_RESTRICTED = re.compile(
+    r"\b(?:non[ -]?commercial|proprietary|research use only|"
+    r"Mozilla Public License|"
+    r"GNU (?:Affero |Lesser )?General Public License|[AL]?GPL(?:v?\d+)?|MPL)\b",
     re.IGNORECASE,
 )
-_COMMENT_PREFIX_RE = re.compile(r"^\s*(?:#|//|/\*|\*)\s?")
 
 
-def _strip_comment(line: str) -> str:
-    return _COMMENT_PREFIX_RE.sub("", line)
-
-
-def suggested_header(path: str) -> str:
-    mark = (
-        "//"
-        if path.rsplit(".", 1)[-1] in {"cu", "cuh", "cpp", "cc", "h", "hpp", "rs"}
-        else "#"
-    )
-    return (
-        f"{mark} SPDX-License-Identifier: Apache-2.0\n"
-        f"{mark} SPDX-FileCopyrightText: Copyright contributors to the SGLang project"
+def notices(lines):
+    return Counter(
+        comment[1]
+        for line in lines
+        if (comment := _COMMENT.match(line)) and _RESTRICTED.search(comment[1])
     )
 
 
-def check_file(path: str) -> list[str]:
-    """Return a list of policy violations for one file (empty = pass)."""
+def check_file(path: str, base: str | None = "HEAD") -> list[str]:
     try:
         with open(path, encoding="utf-8", errors="replace") as f:
-            head = list(islice(f, HEADER_LINES))
+            lines = f.read().splitlines()
     except OSError as e:
         return [f"unreadable: {e}"]
 
-    if not any(line.strip() for line in head):
-        return []  # empty file (e.g. marker __init__.py)
+    if not any(line.strip() for line in lines):
+        return []
 
-    lines = [_strip_comment(line) for line in head]
     errors = []
-
-    licenses = [m.group(1) for line in lines if (m := _LICENSE_RE.search(line))]
-    if not licenses:
-        errors.append(
-            "missing SPDX-License-Identifier; add this header at the top of the file:\n"
-            + suggested_header(path)
-        )
-    else:
-        for lic in licenses:
-            if lic not in ALLOWED_LICENSES:
-                errors.append(
-                    f"license {lic!r} is not allowed; expected one of: "
-                    + ", ".join(sorted(ALLOWED_LICENSES))
-                )
-
-    # Copyright lines are optional (license-only SPDX headers are common
-    # in-tree), but any holder named must be allowlisted. Lines are only
-    # treated as attributions if they carry a year, name "contributors to",
-    # or match a known holder — this skips reproduced license text such as
-    # "the above Copyright notice, this list of conditions ...".
-    holders = []
-    for line in lines:
-        m = _COPYRIGHT_RE.search(line)
-        if not m:
+    found = False
+    for number, line in enumerate(lines, 1):
+        comment = _COMMENT.match(line)
+        if not comment:
             continue
-        holder = m.group(1)
-        if (
-            re.search(r"\d{4}", holder)
-            or "contributors to" in holder.lower()
-            or any(allowed in holder.lower() for allowed in ALLOWED_COPYRIGHT_HOLDERS)
-        ):
-            holders.append(holder)
-    for holder in holders:
-        if not any(allowed in holder.lower() for allowed in ALLOWED_COPYRIGHT_HOLDERS):
-            errors.append(
-                f"copyright holder {holder!r} is not in the allowlist. New files should "
-                "use 'Copyright contributors to the SGLang project'; do not add company "
-                "copyright to existing SGLang files. Genuine third-party imports: add "
-                "the holder to ALLOWED_COPYRIGHT_HOLDERS in scripts/lint/"
-                "check_license_headers.py with a justification comment."
-            )
+        if match := _LICENSE.search(comment[1]):
+            if number <= HEADER_LINES and match.start() == 0:
+                found = True
+            license_id = match[1].strip()
+            if license_id not in ALLOWED_LICENSES:
+                errors.append(f"line {number}: unapproved license {license_id!r}")
+
+    flagged = notices(lines)
+    if not errors and flagged and base and _git("ls-tree", "-z", base, "--", path):
+        flagged -= notices(_git("show", f"{base}:{path}").splitlines())
+    if flagged:
+        errors.append("restrictive notice requires review: " + ", ".join(flagged))
+    if not found:
+        errors.append(
+            "missing SPDX-License-Identifier in first 30 lines; verify the source "
+            "license before adding a header. Preserve existing notices."
+        )
     return errors
 
 
 def _git(*args: str) -> str:
     return subprocess.run(
-        ["git", *args], check=True, capture_output=True, text=True
+        ["git", *args], check=True, capture_output=True, text=True, errors="replace"
     ).stdout
 
 
-def diff_files(ref: str) -> list[str]:
-    merge_base = _git("merge-base", ref, "HEAD").strip()
-    out = _git("diff", "--name-only", "--diff-filter=ACMR", merge_base, "HEAD")
-    return [line for line in out.splitlines() if line]
+def diff_files(merge_base: str) -> list[str]:
+    out = _git("diff", "--name-only", "-z", "--diff-filter=ACMR", merge_base, "HEAD")
+    return [line for line in out.split("\0") if line]
 
 
 def all_files() -> list[str]:
-    return _git("ls-files").splitlines()
+    return _git("ls-files", "-z").split("\0")
 
 
 def wants_check(path: str) -> bool:
-    return (
-        path.rsplit(".", 1)[-1] in {e.lstrip(".") for e in SOURCE_EXTENSIONS}
-        and not path.startswith(EXCLUDED_PREFIXES)
-        and path not in EXCLUDED_FILES
-    )
+    return path.endswith(tuple(SOURCE_EXTENSIONS))
 
 
 def main(argv: list[str]) -> int:
@@ -241,10 +121,13 @@ def main(argv: list[str]) -> int:
     )
     args = parser.parse_args(argv)
 
+    base = "HEAD"
     if args.all:
+        base = None
         candidates = all_files()
     elif args.diff:
-        candidates = diff_files(args.diff)
+        base = _git("merge-base", args.diff, "HEAD").strip()
+        candidates = diff_files(base)
     else:
         candidates = args.files
 
@@ -252,7 +135,7 @@ def main(argv: list[str]) -> int:
     for path in candidates:
         if not wants_check(path):
             continue
-        errors = check_file(path)
+        errors = check_file(path, base)
         if errors:
             failures[path] = errors
 

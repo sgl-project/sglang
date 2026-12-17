@@ -137,7 +137,7 @@ repos:
         # runs scripts/lint/check_license_headers.py --diff <base> instead.
         entry: python3 scripts/lint/check_license_headers.py
         language: system
-        files: \.(py|pyi|cu|cuh|cpp|cc|h|hpp|rs)$
+        files: \.(py|pyi|mu|cu|cuh|cpp|cc|h|hpp|rs)$
       - id: export-cookbook-commands
         name: regenerate python/sglang/cli/_commands/ from the Cookbook configs
         entry: node docs/scripts/export_commands.mjs
