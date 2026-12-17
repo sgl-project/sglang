@@ -138,12 +138,14 @@ fi
 if [[ ${AFD_DBO:-0} == 1 ]]; then
     args+=(--enable-two-batch-overlap)
 fi
+if [[ $role != mixed || ${AFD_OVERLAP_SCHEDULE:-0} != 1 ]]; then
+    args+=(--disable-overlap-schedule)
+fi
 exec python -m sglang.launch_server --model-path "$MODEL_PATH" \
     --device npu --tp-size "$tp" --model-loader-extra-config '{"enable_multithread_load":false}' \
     --max-total-tokens 32768 --trust-remote-code "${model_args[@]}" \
     --watchdog-timeout 1800 --page-size 128 \
     --disable-shared-experts-fusion --moe-a2a-backend none \
-    --disable-overlap-schedule \
     --context-length 4096 --max-running-requests 4 --chunked-prefill-size "$chunk" \
     --mem-fraction-static 0.74 --host "${AFD_SERVER_HOST:-127.0.0.1}" --port "$port" \
     --afd-config "$cfg" "${args[@]}" "$@"

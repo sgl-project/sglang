@@ -121,7 +121,8 @@ example limits. Append FFN arguments to the `f-mixed` or `f-pd` command.
 | `AFD_W8A8_UNCLIPPED` | 0 | Use the native unclipped Async CAM W8A8 FFN. Changes model math. Requires `AFD_FUSED_ACTIVATION=0`. |
 | `AFD_DECODE_GRAPH` | 0 | Set to 1 for mixed/decode attention graphs, including DSpark. |
 | `AFD_FULL_GRAPH` | 0 | V4 TP1 prefill, decode and FFN graphs. Defaults to CAMP2P. Set `AFD_TRANSPORT=async` for Async CAM. |
-| `AFD_PREFILL_MAX_REQUESTS` | 1 | Prefill requests per batch with `AFD_FULL_GRAPH=1`. Up to eight requests can replay together. |
+| `AFD_PREFILL_MAX_REQUESTS` | 1 | Prefill requests per batch with `AFD_FULL_GRAPH=1`. Up to 16 requests can replay together. |
+| `AFD_OVERLAP_SCHEDULE` | 0 | Allow the CPU scheduler to run ahead of device execution on the mixed server. Independent of two-batch overlap. |
 | `AFD_V41` | 0 | Use the text-only V4.1 Flash W4A8 configuration below. |
 | `AFD_DBO` | 0 | TP1 two-batch overlap without speculation. V4 Async CAM, V4 CAMP2P with FFN graphs and BF16 V2 also support decode graphs. |
 
@@ -253,8 +254,14 @@ above the example's default of four. Each variant increases startup time
 and graph memory. The NPU DSV4
 `breakable` backend refreshes compressor and indexer metadata without
 padding the request axis. Check for one segment and zero eager breaks per
-variant. Batches above eight requests or the largest token bucket run eagerly.
+variant. Batches above 16 requests or the largest token bucket run eagerly.
 Compare throughput and generated answers with the default on your workload.
+
+For mixed chunking with 16 sequences, the graph must also cover the
+continuing decode requests. Try `AFD_PREFILL_MAX_REQUESTS=16` and append
+`--enable-mixed-chunk --max-running-requests 16 --cuda-graph-bs-prefill 1024`
+to the mixed command. One token bucket limits capture to 16 variants.
+Smaller prompts then pay for padding to 1,024 tokens.
 
 Use TP1, static EP and no speculation. CAMP2P requires `AFD_SUBMIT_BATCH_SIZE=1`.
 For P/D, enable DBO only on the decode worker. For mixed mode, leave
@@ -599,7 +606,8 @@ ASCEND_RT_VISIBLE_DEVICES=6,7,8 torchrun --nproc-per-node 3 --master-port 29650 
 ```
 
 For the native W8A8 Pull vs Push comparison, use W8A8 weights and add
-`--expert-quant w8a8`. With `--graph` the Pull test also captures the
+`--expert-quant w8a8`. Add `--graph --submit-batch-size 8` to exercise
+batched submission on both FFN paths. With `--graph` the Pull test also captures the
 attention transactions and changes the inputs and routes between replays.
 For a two-host transport check, pass `--host "$A_HOST"` to all three
 processes. Use the attention host's reachable address and keep the two

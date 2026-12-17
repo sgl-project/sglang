@@ -52,7 +52,8 @@ if TYPE_CHECKING:
     from sglang.srt.model_executor.forward_batch_info import ForwardBatch
 
 MAX_PREFILL_GRAPH_REQS = 1
-MAX_AFD_PREFILL_GRAPH_REQS = 8
+# A mixed batch can contain one new prompt and 15 continuing requests.
+MAX_AFD_PREFILL_GRAPH_REQS = 16
 
 
 def compress_capacity(num_tokens: int, ratio: int, max_reqs: int) -> int:
