@@ -3729,6 +3729,13 @@ def test_dtensor_layer_store_remains_rank_local(monkeypatch):
             self.device_mesh = "mesh"
             self.placements = ("shard",)
 
+        # This rank owns four of seven rows. The global layout cannot be
+        # inferred from the replacement shard alone.
+        shape = torch.Size([7])
+
+        def stride(self):
+            return (1,)
+
         def to_local(self):
             return self.local_tensor
 
@@ -3746,7 +3753,14 @@ def test_dtensor_layer_store_remains_rank_local(monkeypatch):
     )
 
     assert wrapped.local_tensor is replacement
-    assert wraps == [(replacement, "mesh", ("shard",), {"run_check": False})]
+    assert wraps == [
+        (
+            replacement,
+            "mesh",
+            ("shard",),
+            {"run_check": False, "shape": target.shape, "stride": target.stride()},
+        )
+    ]
 
 
 def test_initial_auto_resident_seed_skips_configured_layerwise_setup():

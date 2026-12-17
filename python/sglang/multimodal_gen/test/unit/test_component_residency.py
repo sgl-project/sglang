@@ -2149,28 +2149,29 @@ def test_component_is_not_kept_across_another_component_use():
     strategy.finish_use.assert_called_once_with(module, text_use, manager.state)
 
 
-def test_component_offload_restores_cpu_after_failed_device_transfer():
+def test_component_offload_restores_cpu_after_failed_device_transfer(monkeypatch):
     strategy = ComponentOffloadStrategy()
     module = torch.nn.Linear(2, 2)
     use = ComponentUse("DenoiseStage", "transformer")
     error = RuntimeError("CUDA out of memory")
+    device = torch.device("meta")
+    monkeypatch.setattr(residency_strategies, "get_local_torch_device", lambda: device)
+    monkeypatch.setattr(current_platform, "device_shares_host_memory", lambda: False)
 
+    # Force the host-copy fallback when the original storage cannot be restored.
     with (
         patch.object(
-            residency_strategies,
-            "_module_to_local_device",
-            side_effect=error,
+            residency_strategies, "_point_at_original_tensors", return_value=False
         ),
-        patch.object(module, "to", wraps=module.to) as move,
+        patch.object(module, "to", side_effect=[error, module]) as move,
+        pytest.raises(RuntimeError) as caught,
     ):
-        try:
-            strategy.prepare_for_use(module, use, ResidencyState())
-        except RuntimeError as caught:
-            assert caught is error
-        else:
-            raise AssertionError("expected the simulated device transfer to fail")
+        strategy.prepare_for_use(module, use, ResidencyState())
 
-    move.assert_called_once_with("cpu", non_blocking=False)
+    assert caught.value is error
+    assert move.call_count == 2
+    move.assert_any_call(device, non_blocking=True)
+    move.assert_called_with("cpu", non_blocking=False)
 
 
 def test_placement_modules_include_lazy_request_components_with_minimal_args():
