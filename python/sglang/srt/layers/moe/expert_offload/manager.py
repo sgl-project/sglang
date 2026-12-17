@@ -135,6 +135,7 @@ class ExpertOffloadManager:
             "d2d_pages": 0,
             "exposed_wait_ms": 0.0,
             "sampled_waits": 0,
+            "wait_calls": 0,
             "device_bytes": 0,
         }
         for layer_id, offload in sorted(self._layers.items()):
@@ -156,6 +157,12 @@ class ExpertOffloadManager:
         )
         totals["prefetch_accuracy"] = (
             totals["useful_prefetches"] / settled if settled else 0.0
+        )
+        # exposed_wait_ms sums only sampled waits; report the per-sample mean too.
+        totals["mean_exposed_wait_ms"] = (
+            totals["exposed_wait_ms"] / totals["sampled_waits"]
+            if totals["sampled_waits"]
+            else 0.0
         )
         return {"layers": layers, "total": totals}
 

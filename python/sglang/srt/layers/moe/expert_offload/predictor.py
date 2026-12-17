@@ -53,17 +53,48 @@ class _ReadyPrediction:
 
 
 class _AsyncNextLayerPrediction:
-    """Ids copied to pinned host memory on the predictor stream; read once the event fires."""
+    """Ids and weights copied to pinned host memory on the compute stream."""
 
-    def __init__(self, event, ids_cpu: torch.Tensor, target: int):
+    def __init__(
+        self,
+        event,
+        ids_cpu: torch.Tensor,
+        values_cpu: torch.Tensor,
+        target: int,
+        num_experts: int,
+    ):
         self._event = event
         self._ids_cpu = ids_cpu
+        self._values_cpu = values_cpu
         self._target = target
+        self._num_experts = num_experts
 
     def result(self) -> Optional[Prediction]:
-        self._event.synchronize()
-        experts = tuple(int(e) for e in torch.unique(self._ids_cpu).tolist())
+        # The caller usually synchronizes the device right after start() (it reads the
+        # routed ids), so the event has already completed; avoid a second host stall.
+        if not self._event.query():
+            self._event.synchronize()
+        experts = _ranked_experts(
+            self._ids_cpu, self._values_cpu, self._num_experts
+        )
         return Prediction(layer_id=self._target, experts=experts)
+
+
+def _ranked_experts(
+    ids: torch.Tensor, values: torch.Tensor, num_experts: int
+) -> tuple[int, ...]:
+    """Distinct experts by descending summed predicted routing weight."""
+    # Pure Python: the tensors are tiny (T x top_k) and torch's CPU dispatch costs
+    # milliseconds per call on a loaded host, times one call per MoE layer per step.
+    scores = [0.0] * num_experts
+    for row_ids, row_values in zip(ids.tolist(), values.tolist()):
+        for expert, value in zip(row_ids, row_values):
+            scores[int(expert)] += float(value)
+    order = sorted(
+        (e for e, score in enumerate(scores) if score > 0.0),
+        key=lambda e: (-scores[e], e),
+    )
+    return tuple(order)
 
 
 class NextLayerRouterPredictor:
@@ -76,11 +107,22 @@ class NextLayerRouterPredictor:
 
     def __init__(self, gate_lookup: Callable[[int], Optional[torch.Tensor]]):
         self._gate_lookup = gate_lookup
-        self._stream = None
+        self._done_event = None
+        self._ids_cpu: Optional[torch.Tensor] = None
+        self._values_cpu: Optional[torch.Tensor] = None
 
     def close(self) -> None:
-        """Drop the predictor stream; it is recreated on the next prediction."""
-        self._stream = None
+        """Drop the predictor event and pinned buffers; recreated on next prediction."""
+        self._done_event = None
+        self._ids_cpu = None
+        self._values_cpu = None
+
+    def _host_buffers(self, shape):
+        # Pinned allocations are expensive; decode calls repeat the same shape.
+        if self._ids_cpu is None or tuple(self._ids_cpu.shape) != tuple(shape):
+            self._ids_cpu = torch.empty(shape, dtype=torch.int64, pin_memory=True)
+            self._values_cpu = torch.empty(shape, dtype=torch.float32, pin_memory=True)
+        return self._ids_cpu, self._values_cpu
 
     def _target_and_weight(self, ctx: PredictContext):
         target = ctx.layer_id + 1
@@ -95,12 +137,19 @@ class NextLayerRouterPredictor:
             return None
         width = min(max(ctx.top_k, 1), weight.shape[0])
         logits = F.linear(ctx.hidden_states, weight)
-        ids = torch.topk(logits, k=width, dim=-1).indices
-        experts = tuple(int(e) for e in torch.unique(ids.reshape(-1)).tolist())
+        probs = torch.softmax(logits.float(), dim=-1)
+        values, ids = torch.topk(probs, k=width, dim=-1)
+        experts = _ranked_experts(ids.cpu(), values.cpu(), weight.shape[0])
         return Prediction(layer_id=target, experts=experts)
 
     def start(self, ctx: PredictContext) -> PredictionHandle:
-        """Run the gate projection on a predictor stream and copy ids back without a sync."""
+        """Project the gate on the current stream and copy ids to pinned host memory.
+
+        Decode is serial, so one pinned buffer pair and one event are reused; the
+        caller consumes result() before starting the next prediction. No host sync is
+        issued here: the copy completes before the event, which result() only waits on
+        if its query() still reports pending.
+        """
         target, weight = self._target_and_weight(ctx)
         if weight is None:
             return _ReadyPrediction(None)
@@ -108,21 +157,21 @@ class NextLayerRouterPredictor:
             return _ReadyPrediction(self.predict(ctx))
         width = min(max(ctx.top_k, 1), weight.shape[0])
         npu = torch.npu
-        ready = npu.Event()
-        ready.record(npu.current_stream())
-        if self._stream is None:
-            self._stream = npu.Stream()
-        self._stream.wait_event(ready)
-        ids_cpu = torch.empty(
-            (ctx.hidden_states.shape[0], width), dtype=torch.int64, pin_memory=True
+        if self._done_event is None:
+            self._done_event = npu.Event()
+        done = self._done_event
+        ids_cpu, values_cpu = self._host_buffers(
+            (ctx.hidden_states.shape[0], width)
         )
-        with npu.stream(self._stream):
-            logits = F.linear(ctx.hidden_states, weight)
-            ids = torch.topk(logits, k=width, dim=-1).indices
-            ids_cpu.copy_(ids, non_blocking=True)
-            done = npu.Event()
-            done.record(self._stream)
-        return _AsyncNextLayerPrediction(done, ids_cpu, target)
+        logits = F.linear(ctx.hidden_states, weight)
+        probs = torch.softmax(logits.float(), dim=-1)
+        values, ids = torch.topk(probs, k=width, dim=-1)
+        ids_cpu.copy_(ids, non_blocking=True)
+        values_cpu.copy_(values, non_blocking=True)
+        done.record(npu.current_stream())
+        return _AsyncNextLayerPrediction(
+            done, ids_cpu, values_cpu, target, weight.shape[0]
+        )
 
 
 class RouteHistoryPredictor:

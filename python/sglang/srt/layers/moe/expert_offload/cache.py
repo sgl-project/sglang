@@ -105,6 +105,7 @@ class PagedExpertCache:
         self.pinned: set[int] = set()
         self.counters = OffloadCounters()
         self._prefetched: set[int] = set()  # staging entries that came from prefetch
+        self._step_protected: set[int] = set()  # warm experts still due in a later wave
         self._step = -1
 
     # ------------------------------------------------------------------ queries
@@ -137,9 +138,13 @@ class PagedExpertCache:
         for expert in distinct:
             if not 0 <= expert < self.num_experts:
                 raise ValueError(f"expert id {expert} out of range [0, {self.num_experts})")
-        warm = [e for e in distinct if e in self.resident or e in self.staging]
-        cold = [e for e in distinct if e not in self.resident and e not in self.staging]
-        ordered = warm + cold
+        # Sort so the wave partition depends only on the routed expert set, not on the
+        # cache's resident/staged state; results are then bitwise identical across
+        # prefetch policies. Warm pages are protected from eviction until their wave.
+        ordered = sorted(distinct)
+        self._step_protected = {
+            e for e in ordered if e in self.resident or e in self.staging
+        }
         # A wave's misses each need a staging slot during the wave, so a wave can never
         # hold more experts than there are staging slots (or resident slots).
         limit = min(self.num_resident, self.num_staging)
@@ -150,6 +155,7 @@ class PagedExpertCache:
             if plans:
                 self.finish_wave(plans[-1])
             plans.append(self._plan_wave(wave))
+        self._step_protected.clear()
         return plans
 
     def _plan_wave(self, wave: list[int]) -> WavePlan:
@@ -164,10 +170,7 @@ class PagedExpertCache:
         evicted: list[int] = []
         needed = len(staged) + len(misses)
         while len(self._free_resident) < needed:
-            victim = next(
-                (e for e in self.resident if e not in hits and e not in staged and e not in self.pinned),
-                None,
-            )
+            victim = self._resident_victim(hits=hits, staged=staged)
             if victim is None:
                 raise RuntimeError(
                     f"no evictable resident expert for wave of {len(wave)} experts "
@@ -208,6 +211,7 @@ class PagedExpertCache:
         # Promotion sources become free staging slots, but only for later waves: a copy
         # into a slot freed in this wave would race the d2d copy reading it.
         self._free_staging.extend(freed_staging)
+        self._step_protected.difference_update(wave)
 
         self.counters.demand_hits += len(hits)
         self.counters.demand_staged_hits += len(staged)
@@ -224,14 +228,43 @@ class PagedExpertCache:
             slots=tuple(slots),
         )
 
+    def _resident_victim(self, *, hits, staged) -> int | None:
+        def protect_filter(expert: int) -> bool:
+            return (
+                expert not in hits
+                and expert not in staged
+                and expert not in self.pinned
+            )
+
+        victim = next(
+            (
+                e
+                for e in self.resident
+                if protect_filter(e) and e not in self._step_protected
+            ),
+            None,
+        )
+        if victim is not None:
+            return victim
+        return next((e for e in self.resident if protect_filter(e)), None)
+
     def _alloc_staging(self, expert: int) -> int:
         if self._free_staging:
             slot = self._free_staging.pop()
         else:
+            def protect_filter(e: int) -> bool:
+                return e not in self.pinned and e not in self.resident
+
             victim = next(
-                (e for e in self.staging if e not in self.pinned and e not in self.resident),
+                (
+                    e
+                    for e in self.staging
+                    if protect_filter(e) and e not in self._step_protected
+                ),
                 None,
             )
+            if victim is None:
+                victim = next((e for e in self.staging if protect_filter(e)), None)
             if victim is None:
                 raise RuntimeError("no free staging slot")
             self._evict_staged(victim)

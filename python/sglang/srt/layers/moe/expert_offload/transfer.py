@@ -156,7 +156,10 @@ class TransferEngine:
         if not pending:
             return
         self._drain_wait_timing()
-        sample = self.counters.wait_calls % self._wait_sample == 0
+        sample = (
+            self.counters.wait_calls % self._wait_sample == 0
+            and self._pending_wait_timing is None
+        )
         t0 = None
         if sample:
             t0 = self._api.new_event(timing=True)

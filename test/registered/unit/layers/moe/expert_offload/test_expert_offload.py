@@ -113,19 +113,31 @@ class TestPagedExpertCache(CustomTestCase):
             num_experts=8, num_resident=3, num_staging=3, page_bytes=100
         )
         self.assertEqual(cache.resident, {0: 0, 1: 1, 2: 2})
-        # Step 0 touches experts in order 2, 0, 1: LRU order becomes 2, 0, 1.
+        # Experts inside a wave are processed in sorted order, so the LRU order after
+        # touching 0, 1, 2 is 0, 1, 2.
         waves = cache.plan_step([2, 0, 1], step=0)
         self.assertEqual(len(waves), 1)
         wave = waves[0]
-        self.assertEqual(wave.hits, (2, 0, 1))
+        self.assertEqual(wave.hits, (0, 1, 2))
         self.assertEqual(wave.loads, ())
         cache.finish_wave(wave)
-        self.assertEqual(list(cache.resident), [2, 0, 1])
-        # Step 1 needs three new experts: all three residents are evicted, LRU first.
-        waves = cache.plan_step([3, 4, 5], step=1)
+        self.assertEqual(list(cache.resident), [0, 1, 2])
+        # Step 1 touches 0 and 2 and adds 3: the LRU resident 1 is the eviction victim.
+        waves = cache.plan_step([0, 2, 3], step=1)
         wave = waves[0]
-        self.assertEqual(wave.misses, (3, 4, 5))
-        self.assertEqual(wave.evicted, (2, 0, 1))
+        self.assertEqual(wave.hits, (0, 2))
+        self.assertEqual(wave.misses, (3,))
+        self.assertEqual(wave.evicted, (1,))
+        self.assertEqual(len(wave.loads), 1)
+        self.assertEqual(
+            [src for src, _ in wave.promotions], [slot for _, slot in wave.loads]
+        )
+        cache.finish_wave(wave)
+        # Step 2 needs three new experts: the remaining residents are evicted LRU first.
+        waves = cache.plan_step([4, 5, 6], step=2)
+        wave = waves[0]
+        self.assertEqual(wave.misses, (4, 5, 6))
+        self.assertEqual(wave.evicted, (0, 2, 3))
         self.assertEqual(len(wave.loads), 3)
         self.assertEqual(
             [src for src, _ in wave.promotions], [slot for _, slot in wave.loads]
@@ -196,13 +208,29 @@ class TestPagedExpertCache(CustomTestCase):
         self.assertEqual(plan.evicted, (3,))
         self.assertEqual(cache.metrics()["useless_prefetches"], 1)
 
-    def test_multi_wave_split_warm_first(self):
+    def test_multi_wave_split_is_cache_independent(self):
+        # Sorted expert order is also how a step's waves are partitioned, so a cache
+        # holding prefetched pages produces the same wave membership as a cold cache.
+        cold = PagedExpertCache(
+            num_experts=8, num_resident=3, num_staging=2, page_bytes=8
+        )
+        warm = PagedExpertCache(
+            num_experts=8, num_resident=3, num_staging=2, page_bytes=8
+        )
+        warm.plan_prefetch([5], max_pages=1)
+        experts = [7, 5, 0, 1, 6]
+        cold_waves = cold.plan_step(experts, step=0)
+        warm_waves = warm.plan_step(experts, step=0)
+        self.assertEqual(
+            [wave.experts for wave in cold_waves],
+            [wave.experts for wave in warm_waves],
+        )
         cache = PagedExpertCache(
             num_experts=8, num_resident=3, num_staging=2, page_bytes=8
         )
         waves = cache.plan_step([5, 0, 6, 1, 7], step=0)
         self.assertEqual(len(waves), 3)
-        # Warm experts (0, 1) come first; cold experts are split to fit staging.
+        # Experts are split in sorted order, two per wave to fit the staging slots.
         self.assertEqual(waves[0].experts, (0, 1))
         self.assertEqual(waves[0].hits, (0, 1))
         self.assertEqual(waves[1].experts, (5, 6))
@@ -255,14 +283,20 @@ class TestPredictors(CustomTestCase):
             layer_id=1, hidden_states=hidden, topk_ids=topk_ids, top_k=2
         )
         prediction = predictor.predict(ctx)
-        expected = set(
-            torch.topk(hidden @ weights[2].t(), k=2, dim=-1)
-            .indices.reshape(-1)
-            .tolist()
-        )
+        logits = hidden @ weights[2].t()
+        probs = torch.softmax(logits.float(), dim=-1)
+        top = torch.topk(probs, k=2, dim=-1)
+        expected = set(top.indices.reshape(-1).tolist())
         self.assertEqual(prediction.layer_id, 2)
         self.assertEqual(set(prediction.experts), expected)
-        self.assertEqual(tuple(sorted(prediction.experts)), prediction.experts)
+        # Experts are ranked by descending summed predicted probability, so a
+        # capacity-limited prefetch keeps the most likely pages.
+        scores = torch.zeros(weights[2].shape[0])
+        scores.scatter_add_(0, top.indices.reshape(-1), top.values.reshape(-1))
+        expected_order = tuple(
+            e for e in torch.argsort(scores, descending=True).tolist() if scores[e] > 0
+        )
+        self.assertEqual(prediction.experts, expected_order)
         # Unknown next-layer weight: no prediction.
         ctx_unknown = PredictContext(layer_id=2, hidden_states=hidden, top_k=2)
         self.assertIsNone(predictor.predict(ctx_unknown))
@@ -304,17 +338,19 @@ class _FakeOffloadLayer:
 
 class TestManager(CustomTestCase):
     def test_shutdown_releases_predictor_and_layers(self):
-        # Manager shutdown must release the predictor's stream and every layer, so
+        # Manager shutdown must release the predictor's event and every layer, so
         # a server restart does not leak streams or stale layer state.
         manager = get_offload_manager()
         manager.reset()
         try:
             predictor = manager.predictor()
-            predictor._stream = object()
+            predictor._done_event = object()
+            predictor._ids_cpu = object()
             layer = _FakeOffloadLayer()
             manager.register_layer(1, layer)
             manager.shutdown()
-            self.assertIsNone(predictor._stream)
+            self.assertIsNone(predictor._done_event)
+            self.assertIsNone(predictor._ids_cpu)
             self.assertTrue(layer.closed)
             self.assertIsNone(manager.layer_offload(1))
         finally:
@@ -487,6 +523,22 @@ class TestTransferEngine(CustomTestCase):
         self.assertEqual(metrics["exposed_wait_ms"], 5.0)
         self.assertEqual(metrics["wait_calls"], 3)
         self.assertEqual(sum(event.sync_calls for event in api.events), 0)
+
+    def test_wait_sampling_keeps_inflight_timing(self):
+        # An undrained sample must not be overwritten by a later sampled wait: its
+        # timing pair would be lost and exposed_wait_ms would undercount.
+        api = _FakeStreamApi()
+        engine = self._engine(api, wait_sample=1)
+        engine.h2d_async([(0, 2)])
+        engine.wait_compute([2])
+        first_timing = [event for event in api.events if event.timing]
+        self.assertEqual(len(first_timing), 2)
+        engine.wait_compute([2])
+        self.assertEqual(len([event for event in api.events if event.timing]), 2)
+        first_timing[1].completed = True
+        engine.wait_compute([2])
+        self.assertEqual(engine.metrics()["sampled_waits"], 1)
+        self.assertEqual(engine.metrics()["exposed_wait_ms"], 5.0)
 
     def test_close_releases_streams(self):
         api = _FakeStreamApi()
