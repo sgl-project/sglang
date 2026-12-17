@@ -221,6 +221,10 @@ KEYS = {
     "SGLANG_TAIL1_TOP20": [],
     # HCK2 ARD: q38_hcpf.tp_sum (SR fold sites) skips the TP-sum fold; the next down' polls the slot (read per call)
     "SGLANG_Q38_HC_ARD": [],
+    # DRAFTS1: the MTP layer's HC fold (B+C), its first read (A), the target's terminal-mix fold (read per call)
+    "SGLANG_Q38_DRAFT_HCPF": [],
+    "SGLANG_Q38_DRAFT_HCPF_A": [],
+    "SGLANG_Q38_HCPF_VHEAD": [],
     # GLUE1: L44 spec glue (boot at 1: spec_glue imports only when on); every module copies the flag at import
     "SGLANG_Q38_SPEC_GLUE": [(m, "_SPEC_GLUE", _b()) for m in (
         "sglang.srt.model_executor.cuda_graph_buffer_registry", "sglang.srt.model_executor.forward_batch_info",

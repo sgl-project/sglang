@@ -13,6 +13,10 @@ HCK2 ARD (SGLANG_Q38_HC_ARD=1, read per call, q38_ab key): at an attention fold 
 published (AR1 SR), tp_sum launches nothing; the next read's down' (hcpf_ard, 16 slots, split_k 16) polls the peers'
 slot rows itself, sums in rank order and writes y, combined and y_w (bitwise the TP-sum fold -> down'). A read that
 cannot take it (8 slots: its write-back stays served) launches the reduce-only TP-sum fold late into the same tensors.
+
+DRAFTS1 (qwen4_exp passes the reads; keys read per call, q38_ab): the next read may be a terminal mixer (no
+block_inject_weight: down' gets zero inject columns and its partials go unused), and entry() runs a read with no folded
+write-back before it (the MTP layer's first) as yw_ss + down' / up'.
 """
 from __future__ import annotations
 
@@ -95,13 +99,28 @@ def _tactics(hc, rows):
 
 
 def _next_ok(hc, rows) -> bool:
+    inj = hc._modules.get("block_inject_weight")  # None: a terminal mixer (DRAFTS1), zero inject columns
     if not (getattr(hc, "_jit_mix_ok", False) and hc.hc_count == K.HC and hc.hidden_size == K.H
             and rows <= hc._splitk_mix_max_rows and hc.config.hc_per_branch_norm
-            and "block_inject_weight" in hc._modules and hc.block_inject_weight.weight.dtype == torch.bfloat16
+            and (inj is None or inj.weight.dtype == torch.bfloat16)
             and hc.hc_norm.weight.dtype == torch.bfloat16 and hc.params_dtype == torch.bfloat16):
         return False
     td, _ = _tactics(hc, rows)
     return td.mma_n == 8 and td.split_k in (8, 16)
+
+
+_ZINJ: dict = {}  # device -> zero inject [4, 4 * H] for terminal mixers (allocated outside capture)
+
+
+def _inject(hc):
+    inj = hc._modules.get("block_inject_weight")
+    if inj is not None:
+        return inj.weight.data
+    dev = hc.hc_norm.weight.device
+    if dev not in _ZINJ:
+        assert not torch.cuda.is_current_stream_capturing(), "HCPF terminal mixer: zero inject first built in capture"
+        _ZINJ[dev] = torch.zeros((K.HC, K.HC * K.H), dtype=torch.bfloat16, device=dev)
+    return _ZINJ[dev]
 
 
 def _run_mix(yw, ss, hc, slots=K.NPIN):
@@ -115,8 +134,7 @@ def _run_mix(yw, ss, hc, slots=K.NPIN):
     rstd = torch.empty((rows, K.HC), dtype=torch.float32, device=yw.device)
     part = torch.empty((rows, slots * K.HC), dtype=torch.float32, device=yw.device)
     FK.run_splitk_dense_silu_fold(yw, w_down.T, t_pad[:rows, :low], True, td, 1.0 / hc.hc_count, ss, rstd,
-                                  hc.block_inject_weight.weight.data, part, npp=K.NPP, eps=hc.hc_norm.variance_epsilon,
-                                  slots=slots)
+                                  _inject(hc), part, npp=K.NPP, eps=hc.hc_norm.variance_epsilon, slots=slots)
     mixed = torch.empty((rows, hc.hidden_size), dtype=yw.dtype, device=yw.device)
     FK.run_splitk_dense_gate_fold(t_pad[:rows], hc._mix_up_weight_padded.T, yw, mixed, True, tu, 1.0 / hc.hc_count,
                                   hc.hc_count, rstd)
@@ -189,6 +207,7 @@ def arm(kind, R, part, next_hc):
     if not (LO <= rows <= HI) or next_hc is None or not _next_ok(next_hc, rows):
         return
     if not torch.cuda.is_current_stream_capturing():
+        _inject(next_hc)
         if rows not in _warm:  # eager warmup: compile down' / up' outside any capture
             _warm.add(rows)
             yw = torch.zeros((rows, K.HC * K.H), dtype=torch.bfloat16, device=R.device)
@@ -259,6 +278,30 @@ def combine(block):
         raise RuntimeError("LLHC2 HC fold: the write-back's block output is not the folded all-reduce's output")
     _pend = (out[2], out[3], out[4])
     return out[1], out[2]
+
+
+_ENTRY_WARM: set = set()
+
+
+def entry(c, hc, next_hc):
+    """DRAFTS1 site A: a read with no folded write-back before it (normalized_input None) as yw_ss + down' / up'.
+    Returns (mixed, y_w, next gate partials [rows, slots, 4]) in capture; None otherwise (eager compiles)."""
+    rows = c.shape[0]
+    if not (LO <= rows <= HI and c.dim() == 2 and c.dtype == torch.bfloat16 and c.is_contiguous()
+            and c.shape[1] == K.HC * K.H and _next_ok(hc, rows)):
+        return None
+    if not torch.cuda.is_current_stream_capturing():
+        if rows not in _ENTRY_WARM:
+            _ENTRY_WARM.add(rows)
+            yw, ss = K.yw_ss(c, hc.hc_norm.weight.data)
+            for slots in {K.NPIN, _slots(hc, rows)}:
+                _run_mix(yw, ss, hc, slots)
+        return None
+    yw, ss = K.yw_ss(c, hc.hc_norm.weight.data)
+    slots = _slots(hc, rows) if _will_arm(rows, next_hc) else K.NPIN
+    mixed, part = _run_mix(yw, ss, hc, slots)
+    _say("entry", rows)
+    return mixed, yw, part.view(rows, slots, K.HC)
 
 
 def mix(normed, hc, next_hc=None):
