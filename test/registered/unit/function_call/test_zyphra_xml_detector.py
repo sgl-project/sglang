@@ -32,6 +32,22 @@ class TestZyphraXmlDetector(CustomTestCase):
             )
         ]
 
+    def test_python_none_is_null_for_nullable_parameters(self):
+        tools = self._tools(strict=True)
+        properties = tools[0].function.parameters["properties"]
+        properties["days"] = {"type": ["integer", "null"]}
+        properties["alerts"] = {"type": ["boolean", "null"]}
+        parser = FunctionCallParser(tools=tools, tool_call_parser="zyphra_xml")
+        _, calls = parser.parse_non_stream(
+            "<zyphra_tool_call><function=get_weather><parameter=city>None</parameter>"
+            "<parameter=days>None</parameter><parameter=alerts>None</parameter>"
+            "</function></zyphra_tool_call>"
+        )
+        self.assertEqual(
+            json.loads(calls[0].parameters),
+            {"city": "None", "days": None, "alerts": None},
+        )
+
     def test_registry_non_streaming_and_strict_validation(self):
         parser = FunctionCallParser(
             tools=self._tools(strict=True), tool_call_parser="zyphra_xml"

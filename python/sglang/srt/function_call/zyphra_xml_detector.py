@@ -14,6 +14,7 @@ from sglang.srt.entrypoints.openai.protocol import Tool
 from sglang.srt.environ import ToolStrictLevel, envs
 from sglang.srt.function_call.core_types import StreamingParseResult, ToolCallItem
 from sglang.srt.function_call.qwen3_coder_detector import Qwen3CoderDetector
+from sglang.srt.function_call.utils import is_python_none
 
 logger = logging.getLogger(__name__)
 
@@ -288,6 +289,8 @@ class ZyphraXmlDetector(Qwen3CoderDetector):
                 if param_type in _STRING_PARAM_TYPES:
                     return param_value
                 return param_value if strict_mode else None
+            if is_python_none(param_value, param_schema, parameters):
+                return None
             if strict_mode and param_type in ("boolean", "bool", "binary"):
                 low = param_value.lower()
                 if low == "true":
