@@ -28,6 +28,7 @@ from sglang.srt.managers.io_struct import (
     OpenSessionReqOutput,
     TokenizedGenerateReqInput,
 )
+from sglang.srt.managers.mm_schedule import release_held_video_tail
 from sglang.srt.managers.req import Req
 from sglang.srt.utils.log_utils import log_info_on_rank0
 
@@ -658,6 +659,7 @@ class SessionController:
         # output_processor) so features stay alive until the session closes.
         seen_mm = set()
         for turn in session.turns.values():
+            release_held_video_tail(turn.rid)
             mm = turn.multimodal_inputs
             if mm is not None and id(mm) not in seen_mm:
                 seen_mm.add(id(mm))
