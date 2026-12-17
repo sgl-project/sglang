@@ -1,8 +1,8 @@
 """Where the canary's labels sit: one row per token slot, in a paged view.
 
 Slot ``s`` is row ``[s // page_size, s % page_size]`` of a
-``[pages, page_size, label_bytes]`` uint8 view, whose page and row strides are
-free. A flat buffer, a label column inside larger token entries and a label
+``[pages, page_size, label_bytes]`` uint8 view, with padding allowed between
+rows and pages. A flat buffer, a label column inside larger token entries and a label
 region of each (page, layer)-major page are all such views.
 """
 
@@ -37,11 +37,24 @@ def as_label_rows(canary_buf: torch.Tensor) -> torch.Tensor:
         raise ValueError(
             f"kv-canary: the bytes of a label row must be packed, got strides {rows.stride()}"
         )
-    if rows.shape[2] < _LABEL_BYTES:
+    pages, page_size, width = rows.shape
+    if width < _LABEL_BYTES:
         raise ValueError(
-            f"kv-canary: a label row needs {_LABEL_BYTES} bytes, got {rows.shape[2]}"
+            f"kv-canary: a label row needs {_LABEL_BYTES} bytes, got {width}"
         )
-    return rows
+    if page_size == 0:
+        raise ValueError("kv-canary: label page size must be positive")
+    # Only the label bytes belong to us. The last row needs no trailing padding.
+    page_stride, row_stride, _ = rows.stride()
+    page_span = (page_size - 1) * row_stride + _LABEL_BYTES
+    if (page_size > 1 and row_stride < _LABEL_BYTES) or (
+        pages > 1 and page_stride < page_span
+    ):
+        raise ValueError(
+            f"kv-canary: label rows or pages overlap for shape {rows.shape} "
+            f"and strides {rows.stride()}"
+        )
+    return rows if width == _LABEL_BYTES else rows[..., :_LABEL_BYTES]
 
 
 def num_label_rows(canary_buf: torch.Tensor) -> int:
@@ -57,7 +70,7 @@ def is_paged(rows: torch.Tensor) -> bool:
 
 
 def label_rows_on_host(canary_buf: torch.Tensor) -> torch.Tensor:
-    """A host copy as ``[num_slots, label_bytes // 8]`` int64; row ``s`` is slot ``s``."""
+    """A host copy of the four int64 fields per slot, excluding padding."""
     rows = as_label_rows(canary_buf)
     # A copy even on the host, so a reference may update it before storing it back.
     flat = rows.detach().to("cpu", copy=True).reshape(-1, rows.shape[2]).contiguous()

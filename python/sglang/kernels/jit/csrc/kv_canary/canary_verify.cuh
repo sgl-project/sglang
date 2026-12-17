@@ -194,8 +194,8 @@ struct CanaryVerifyKernel {
         .verify(slot_run_counter)
         .verify(kernel_run_counter);
 
-    // Real-KV source buffers are 2-D uint8 (any shape); dim 1 carries the row-stride in bytes. They live on
-    // CUDA. real_kv_source_params is a small CPU int32 table of length kMaxRealKvSources * 3.
+    // Real-KV sources are CUDA byte views with one row per page. The CPU parameter
+    // table describes the segments to read from each source.
     SymbolicSize N_real_kv_rows_0 = {"real_kv_rows_0"};
     SymbolicSize N_real_kv_cols_0 = {"real_kv_cols_0"};
     TensorMatcher({N_real_kv_rows_0, N_real_kv_cols_0})

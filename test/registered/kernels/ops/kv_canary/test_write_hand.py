@@ -10,6 +10,7 @@ import torch
 from sglang.kernels.ops.kv_canary import consts
 from sglang.kernels.ops.kv_canary import write as write_module
 from sglang.kernels.ops.kv_canary.consts import splitmix64, splitmix64_mix3
+from sglang.kernels.ops.kv_canary.label_rows import as_label_rows
 from sglang.kernels.ops.kv_canary.verify import (
     CANARY_SLOT_BYTES,
     CanaryLaunchTag,
@@ -1265,7 +1266,8 @@ def _label_view(placement: str, arena: torch.Tensor) -> torch.Tensor:
     if placement == "flat":
         return arena
     if placement == "token_major":
-        return arena[:, 48 : 48 + CANARY_SLOT_BYTES]
+        # Four trailing bytes belong to the entry. Only the label is int64 data.
+        return arena[:, 48:84]
     return arena[:, 192:320].view(
         _PLACEMENT_NUM_PAGES, _PLACEMENT_PAGE_SIZE, CANARY_SLOT_BYTES
     )
@@ -1274,6 +1276,20 @@ def _label_view(placement: str, arena: torch.Tensor) -> torch.Tensor:
 class TestLabelPlacement:
     """A slot's label is found at its address in every placement of the label
     rows: flat, a column of token entries, or a region of each page."""
+
+    @pytest.mark.parametrize(
+        "shape, strides",
+        [
+            pytest.param((4, 32), (16, 1), id="flat-rows"),
+            pytest.param((2, 2, 32), (64, 16, 1), id="within-page"),
+            pytest.param((2, 2, 32), (48, 32, 1), id="across-pages"),
+        ],
+    )
+    def test_rejects_overlapping_labels(self, shape, strides) -> None:
+        """Each slot must own all 32 bytes, including at a page boundary."""
+        arena = torch.zeros(128, dtype=torch.uint8, device=_DEVICE)
+        with pytest.raises(ValueError, match="overlap"):
+            as_label_rows(arena.as_strided(shape, strides))
 
     def _write_chain(self, placement: str):
         arena = _arena(placement)
