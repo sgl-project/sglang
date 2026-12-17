@@ -1,6 +1,7 @@
 """Per-request prompt+ring KV regions for --uocr-ring-swa."""
 
 import unittest
+from types import SimpleNamespace
 
 import torch
 
@@ -9,7 +10,9 @@ from sglang.srt.hardware_backend.npu.ring_swa import (
     attn_len,
     extend_locs,
     ring_write_slots,
+    validate_ring_swa_config,
 )
+from sglang.srt.mem_cache.allocator.swa import PureSWATokenToKVPoolAllocator
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase
 
@@ -95,6 +98,63 @@ class TestRingRegionAllocator(CustomTestCase):
         regions.free_tokens(torch.tensor([first, second]))
         self.assertEqual(regions.available_tokens(), 63 * PAGE)
         self.assertEqual(regions.free, [(1, 64)])
+
+    def test_reset_returns_the_whole_ring_to_free(self):
+        regions = self._allocator(pages=8)
+        regions.alloc(500)
+        regions.reset()
+        self.assertEqual(regions.free, [(1, 8)])
+        self.assertEqual(regions.runs, {})
+        self.assertEqual(regions.base_by_row, {})
+        self.assertEqual(regions.available_tokens(), 7 * PAGE)
+
+    def test_contiguous_fit_accounts_for_pending_allocations(self):
+        regions = self._allocator(pages=8)  # seven usable pages
+        self.assertTrue(regions.can_fit_pages(5, pending_pages=(2,)))
+        self.assertFalse(regions.can_fit_pages(5, pending_pages=(2, 1)))
+        self.assertFalse(regions.can_fit_pages(8))
+
+    def test_clear_restores_ring_regions(self):
+        regions = self._allocator(pages=8)
+        allocator = object.__new__(PureSWATokenToKVPoolAllocator)
+        allocator._uocr_ring_regions = regions
+        allocator.swa_attn_allocator = SimpleNamespace(clear=lambda: None)
+        allocator.free_group = None
+        self.assertIsNotNone(regions.alloc(500))
+        allocator.clear()
+        self.assertEqual(regions.available_tokens(), 7 * PAGE)
+        self.assertEqual(regions.free, [(1, 8)])
+
+
+class TestRingSWAConfigValidation(CustomTestCase):
+    def _kwargs(self, **overrides):
+        kwargs = dict(
+            model_type="unlimited-ocr",
+            window=128,
+            is_v2=False,
+            disable_radix_cache=True,
+            enable_mixed_chunk=False,
+            page_size=128,
+        )
+        kwargs.update(overrides)
+        return kwargs
+
+    def test_accepts_v1_ascend_configuration(self):
+        validate_ring_swa_config(**self._kwargs())
+
+    def test_rejects_v2_checkpoint(self):
+        with self.assertRaisesRegex(ValueError, "v1"):
+            validate_ring_swa_config(**self._kwargs(is_v2=True))
+
+    def test_rejects_mixed_chunk(self):
+        with self.assertRaisesRegex(ValueError, "mixed-chunk"):
+            validate_ring_swa_config(**self._kwargs(enable_mixed_chunk=True))
+
+    def test_rejects_radix_cache_and_page_size_one(self):
+        with self.assertRaisesRegex(ValueError, "disable-radix-cache"):
+            validate_ring_swa_config(**self._kwargs(disable_radix_cache=False))
+        with self.assertRaisesRegex(ValueError, "page size"):
+            validate_ring_swa_config(**self._kwargs(page_size=1))
 
 
 class TestRingSlots(CustomTestCase):

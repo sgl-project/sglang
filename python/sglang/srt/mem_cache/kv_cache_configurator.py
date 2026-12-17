@@ -790,17 +790,22 @@ class KVCacheConfigurator:
         from sglang.srt.hardware_backend.npu.ring_swa import (
             RingRegionAllocator,
             ring_swa_requested,
+            validate_ring_swa_config,
         )
 
         if self.is_draft_worker or not ring_swa_requested():
             return
         hf_config = self.model_config.hf_config
         window = getattr(hf_config, "sliding_window_size", None)
-        if hf_config.model_type not in ("unlimited-ocr", "unlimited_ocr") or not window:
-            return
-        if not get_memory().disable_radix_cache:
-            raise ValueError("--uocr-ring-swa requires --disable-radix-cache")
         page_size = get_schedule().page_size
+        validate_ring_swa_config(
+            model_type=getattr(hf_config, "model_type", None),
+            window=window,
+            is_v2=is_unlimited_ocr_v2(hf_config),
+            disable_radix_cache=get_memory().disable_radix_cache,
+            enable_mixed_chunk=get_schedule().enable_mixed_chunk,
+            page_size=page_size,
+        )
         regions = RingRegionAllocator(
             page_size=page_size,
             window=window,

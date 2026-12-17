@@ -13,6 +13,35 @@ from __future__ import annotations
 import msgspec
 
 
+def validate_ring_swa_config(
+    *,
+    model_type,
+    window,
+    is_v2: bool,
+    disable_radix_cache: bool,
+    enable_mixed_chunk: bool,
+    page_size: int,
+) -> None:
+    """Validate the v1 Ascend ring-SWA launch configuration."""
+    if is_v2 or model_type not in ("unlimited-ocr", "unlimited_ocr"):
+        raise ValueError(
+            "--uocr-ring-swa supports only Unlimited-OCR v1 on Ascend "
+            f"(got model_type={model_type!r}, v2={is_v2})"
+        )
+    if not window:
+        raise ValueError(
+            "--uocr-ring-swa requires a sliding window in the Unlimited-OCR config"
+        )
+    if not disable_radix_cache:
+        raise ValueError("--uocr-ring-swa requires --disable-radix-cache")
+    if enable_mixed_chunk:
+        raise ValueError("--uocr-ring-swa does not support --enable-mixed-chunk")
+    if page_size <= 1:
+        raise ValueError(
+            f"--uocr-ring-swa requires page size > 1 (got page_size={page_size})"
+        )
+
+
 def ring_swa_requested() -> bool:
     """Whether --uocr-ring-swa is on (Ascend only; off without config namespaces)."""
     from sglang.srt.runtime_context import get_mm
@@ -58,6 +87,40 @@ class RingRegionAllocator(msgspec.Struct):
     def pages_for(self, prompt_len: int) -> int:
         needed = prompt_len + self.window
         return (needed + self.page_size - 1) // self.page_size
+
+    def region_tokens(self, prompt_len: int) -> int:
+        return self.pages_for(prompt_len) * self.page_size
+
+    def can_fit_pages(self, need_pages: int, pending_pages=()) -> bool:
+        """Whether first-fit can place ``pending_pages`` and ``need_pages``.
+
+        The preview works on a copy of the free list, so admission checks leave
+        the allocator untouched until the batch actually allocates its regions.
+        """
+        if need_pages <= 0:
+            return True
+        free = list(self.free)
+        for pages in (*pending_pages, need_pages):
+            if pages <= 0:
+                continue
+            for index, (start, end) in enumerate(free):
+                if end - start < pages:
+                    continue
+                if end - start == pages:
+                    free.pop(index)
+                else:
+                    free[index] = (start + pages, end)
+                break
+            else:
+                return False
+        return True
+
+    def reset(self) -> None:
+        """Return every run to the free list, keeping page 0 reserved."""
+        self.free = [(1, self.total_pages)]
+        self.runs = {}
+        self.base_by_row = {}
+        self.free_pages = self.total_pages - 1
 
     def alloc(self, prompt_len: int) -> int | None:
         """Reserve a run for one request; return its base token or None."""
@@ -121,6 +184,12 @@ class RingRegionAllocator(msgspec.Struct):
 
     def available_tokens(self) -> int:
         return self.free_pages * self.page_size
+
+
+def ring_regions_of(allocator) -> RingRegionAllocator | None:
+    """The installed uocr ring allocator, if any (tolerates mocks)."""
+    regions = getattr(allocator, "_uocr_ring_regions", None)
+    return regions if isinstance(regions, RingRegionAllocator) else None
 
 
 def extend_locs(*, bases, prefix_lens, seq_lens, page_size, device):

@@ -20,7 +20,10 @@ from sglang.srt.hardware_backend.npu.dsv4.dsv4_common_hooks import (
     maybe_write_dsv4_extend,
 )
 from sglang.srt.hardware_backend.npu.ring_swa import extend_locs as ring_extend_locs
-from sglang.srt.hardware_backend.npu.ring_swa import ring_write_slots
+from sglang.srt.hardware_backend.npu.ring_swa import (
+    ring_regions_of,
+    ring_write_slots,
+)
 from sglang.srt.layers.cp.base import get_cp_strategy, is_cp_sharded_padded
 from sglang.srt.layers.cp.utils import (
     _ceil_group_count,
@@ -450,13 +453,13 @@ def _prefix_last_locs(
 
 def _ring_window(batch: ScheduleBatch) -> Optional[int]:
     """Sliding window when per-request prompt+ring regions are in play."""
-    regions = getattr(batch.token_to_kv_pool_allocator, "_uocr_ring_regions", None)
+    regions = ring_regions_of(batch.token_to_kv_pool_allocator)
     return None if regions is None else regions.window
 
 
 def _ring_regions(allocator):
     """The pool-wide run allocator, created once by the KV configurator."""
-    regions = getattr(allocator, "_uocr_ring_regions", None)
+    regions = ring_regions_of(allocator)
     if regions is None:
         raise RuntimeError(
             "ring SWA is enabled but no KV region allocator was installed; "

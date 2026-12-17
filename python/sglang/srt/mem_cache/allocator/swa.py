@@ -4,6 +4,7 @@ from typing import Dict, Optional, Tuple
 import torch
 
 from sglang.kernels.ops.memory.allocator import get_and_clear_swa_pages
+from sglang.srt.hardware_backend.npu.ring_swa import ring_regions_of
 from sglang.srt.mem_cache.allocator.base import BaseTokenToKVPoolAllocator
 from sglang.srt.mem_cache.allocator.paged import PagedTokenToKVPoolAllocator
 from sglang.srt.mem_cache.allocator.token import TokenToKVPoolAllocator
@@ -845,7 +846,7 @@ class PureSWATokenToKVPoolAllocator(SWATokenToKVPoolAllocator):
         self._kvcache.register_mapping(self.full_to_swa_index_mapping)
 
     def available_size(self):
-        regions = getattr(self, "_uocr_ring_regions", None)
+        regions = ring_regions_of(self)
         if regions is not None:
             return regions.available_tokens()
         return self.swa_attn_allocator.available_size()
@@ -865,12 +866,21 @@ class PureSWATokenToKVPoolAllocator(SWATokenToKVPoolAllocator):
         return self.full_available_size()
 
     def full_available_size(self):
+        regions = ring_regions_of(self)
+        if regions is not None:
+            return regions.available_tokens()
         return self.swa_attn_allocator.available_size()
 
     def swa_available_size(self):
+        regions = ring_regions_of(self)
+        if regions is not None:
+            return regions.available_tokens()
         return self.swa_attn_allocator.available_size()
 
     def new_pages_available(self, num_full_pages: int, num_swa_pages: int) -> bool:
+        regions = ring_regions_of(self)
+        if regions is not None:
+            return regions.can_fit_pages(max(num_full_pages, num_swa_pages))
         avail = self.swa_attn_allocator.available_size() // self.page_size
         return num_full_pages <= avail and num_swa_pages <= avail
 
@@ -916,7 +926,7 @@ class PureSWATokenToKVPoolAllocator(SWATokenToKVPoolAllocator):
     def free(self, free_index: torch.Tensor):
         if free_index.numel() == 0:
             return
-        regions = getattr(self, "_uocr_ring_regions", None)
+        regions = ring_regions_of(self)
         if regions is not None:
             # The ring mode hands out per-request runs and never pops the page
             # free list, so release each touched run instead of individual slots.
@@ -934,7 +944,7 @@ class PureSWATokenToKVPoolAllocator(SWATokenToKVPoolAllocator):
     def free_swa(self, free_index: torch.Tensor):
         if free_index.numel() == 0:
             return
-        regions = getattr(self, "_uocr_ring_regions", None)
+        regions = ring_regions_of(self)
         if regions is not None:
             if self.free_group is not None:
                 self.free_group.append(self._copy_for_free_group(free_index))
@@ -949,7 +959,7 @@ class PureSWATokenToKVPoolAllocator(SWATokenToKVPoolAllocator):
     def free_swa_segment(self, free_index: torch.Tensor, *, start_pos: int):
         if free_index.numel() == 0:
             return
-        regions = getattr(self, "_uocr_ring_regions", None)
+        regions = ring_regions_of(self)
         if regions is not None:
             if start_pos == 0:
                 if self.free_group is not None:
@@ -967,7 +977,7 @@ class PureSWATokenToKVPoolAllocator(SWATokenToKVPoolAllocator):
     def free_segment(self, free_index: torch.Tensor, *, start_pos: int):
         if free_index.numel() == 0:
             return
-        regions = getattr(self, "_uocr_ring_regions", None)
+        regions = ring_regions_of(self)
         if regions is not None:
             # A ring request owns one whole region; release it only when the
             # request's row is released from position 0, never on a partial
@@ -998,6 +1008,9 @@ class PureSWATokenToKVPoolAllocator(SWATokenToKVPoolAllocator):
     def clear(self):
         self.swa_attn_allocator.clear()
         self.free_group = None
+        regions = ring_regions_of(self)
+        if regions is not None:
+            regions.reset()
 
 
 def is_swa_req_ring(allocator) -> bool:

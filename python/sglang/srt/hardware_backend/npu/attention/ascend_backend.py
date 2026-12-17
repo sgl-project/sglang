@@ -52,6 +52,7 @@ from sglang.srt.hardware_backend.npu.dcp_extend_gather import (
 from sglang.srt.hardware_backend.npu.kv_capability import DSA_KV_QUANT_BLOCK_SIZE
 from sglang.srt.hardware_backend.npu.ring_swa import (
     attn_len,
+    ring_regions_of,
     ring_swa_requested,
     ring_write_slots,
 )
@@ -1569,7 +1570,7 @@ class AscendAttnBackend(AttentionBackend):
         self.reference_lens_dev[row_dev] = torch.tensor(
             prompt_lens, dtype=torch.int64, device=self.device
         )
-        regions = getattr(self.token_to_kv_pool, "_uocr_ring_regions", None)
+        regions = ring_regions_of(self.token_to_kv_pool)
         if regions is None:
             return
         bases = [int(regions.base_by_row.get(int(row), -1)) for row in rows.tolist()]
@@ -1625,7 +1626,7 @@ class AscendAttnBackend(AttentionBackend):
             self._ring_block_key[bs] = self._ring_block_signature(ring_rows, pages)
 
     def _ring_block_signature(self, ring_rows, pages):
-        regions = getattr(self.token_to_kv_pool, "_uocr_ring_regions", None)
+        regions = ring_regions_of(self.token_to_kv_pool)
         bases = (
             tuple(regions.base_by_row.get(int(row), -1) for row in ring_rows)
             if regions is not None
@@ -1650,7 +1651,7 @@ class AscendAttnBackend(AttentionBackend):
 
     def _ring_write_slots(self, rows_host, seq_lens_cpu, n):
         """Ring write slot per decode token; None falls back to the legacy path."""
-        regions = getattr(self.token_to_kv_pool, "_uocr_ring_regions", None)
+        regions = ring_regions_of(self.token_to_kv_pool)
         if regions is None or seq_lens_cpu is None:
             return None
         lens = seq_lens_cpu.tolist()
