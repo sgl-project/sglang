@@ -794,8 +794,13 @@ class MultiLayerEagleDraftWorker(EagleDraftWorkerBase):
                     forward_batch.mm_input_embeds is not None
                     and step < self.speculative_num_steps - 1
                 ):
+                    source_mm_embeds = (
+                        step_forward_batch.mm_input_embeds
+                        if step_forward_batch.mm_input_embeds is not None
+                        else forward_batch.mm_input_embeds
+                    )
                     forward_batch.mm_input_embeds = _rotate_mm_input_embeds(
-                        forward_batch.mm_input_embeds,
+                        source_mm_embeds[: forward_batch.mm_input_embeds.shape[0]],
                         forward_batch.extend_start_loc,
                         forward_batch.extend_seq_lens,
                     )
