@@ -216,7 +216,8 @@ class TestViduS3QuantizedLinear(CustomTestCase):
         # FC1 (group 128) and FC2 (group 64) widths, partial M/N tiles, FP32
         # input as in the tensor-parallel FC2, and rows of +-127 and -128.
         cases = (
-            (25, 256, 512, 128, torch.bfloat16),
+            (25, 64, 512, 128, torch.bfloat16),
+            (25, 256, 512, 64, torch.bfloat16),
             (128, 128, 256, 64, torch.bfloat16),
             (300, 1000, 4096, 128, torch.bfloat16),
             (517, 384, 1088, 64, torch.float32),

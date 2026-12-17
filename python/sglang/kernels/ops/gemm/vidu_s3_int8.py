@@ -110,6 +110,12 @@ def grouped_matmul(
     accumulator = tl.full((BLOCK_M, BLOCK_N), 0.0, tl.float32)
     for group in range(GROUPS):
         k = group * GROUP_SIZE + lanes
+        act_scale = tl.load(ACT_SCALES + rows * GROUPS + group, rows < M, other=0)
+        weight_scale = tl.load(
+            WEIGHT_SCALES + columns * W_SCALE_N + group * W_SCALE_G,
+            columns < N,
+            other=0,
+        )
         if USE_TMA:
             a = QUANTIZED.load([tl.program_id(0) * BLOCK_M, group * GROUP_SIZE])
             b = tl.trans(WEIGHT.load([tl.program_id(1) * BLOCK_N, group * GROUP_SIZE]))
@@ -131,12 +137,6 @@ def grouped_matmul(
             dot = tl.dot(a.to(tl.bfloat16), b.to(tl.bfloat16), out_dtype=tl.float32)
         else:
             dot = tl.dot(a, b, out_dtype=tl.int32)
-        act_scale = tl.load(ACT_SCALES + rows * GROUPS + group, rows < M, other=0)
-        weight_scale = tl.load(
-            WEIGHT_SCALES + columns * W_SCALE_N + group * W_SCALE_G,
-            columns < N,
-            other=0,
-        )
         # Each K group has its own scale. Match addcmul(dot, a_scale * w_scale)
         # in the original group order, rather than scaling one full-K dot.
         scale = act_scale[:, None] * weight_scale[None, :]
@@ -383,7 +383,7 @@ def int8_matmul(quantized, scales, weight, weight_scale, output):
     group_size = k // groups
     block_k = max(32, triton.next_power_of_2(group_size))
     block_m, block_n, warps = 16, 64, 4
-    stages = 2
+    stages = 3 if by_group(weight_scale) and block_k <= 128 else 2
     exact_bf16_dot = False
     use_tma = False
     if min(m, n) >= 128 and block_k <= 128:
@@ -483,10 +483,13 @@ def by_group_matmul(quantized, scales, weight, weight_scale, output):
     m, k = quantized.shape
     n, groups = weight_scale.shape
     group_size = k // groups
-    if group_size == 128:
-        block_m, block_n, warps, group_m = 128, 128, 8, 16
+    if m < 128:
+        block_m = min(64, max(16, triton.next_power_of_2(m)))
+        block_n, warps, group_m, stages = 64, 4, 4, 4
+    elif group_size == 128:
+        block_m, block_n, warps, group_m, stages = 128, 128, 8, 16, 3
     else:
-        block_m, block_n, warps, group_m = 128, 64, 4, 4
+        block_m, block_n, warps, group_m, stages = 128, 64, 4, 4, 3
     a_desc = TensorDescriptor.from_tensor(quantized, [block_m, group_size])
     w_desc = TensorDescriptor.from_tensor(weight, [block_n, group_size])
     grouped_matmul_by_group[(triton.cdiv(m, block_m) * triton.cdiv(n, block_n),)](
@@ -504,20 +507,19 @@ def by_group_matmul(quantized, scales, weight, weight_scale, output):
         block_m,
         block_n,
         group_m,
-        3,
+        stages,
         num_warps=warps,
         enable_fp_fusion=False,
     )
 
 
 def use_by_group(flat: Tensor, weight: Tensor, group_size: int) -> bool:
-    m, k = flat.shape
     return (
         weight.dtype == torch.int8
         and scales_by_group_supported(flat.device)
-        and min(m, weight.shape[0]) >= 128
+        and weight.shape[0] >= 128
         and group_size in (64, 128)
-        and k % 16 == 0
+        and flat.shape[1] % 16 == 0
         and weight.data_ptr() % 16 == 0
         and not torch.compiler.is_compiling()
     )
