@@ -26,15 +26,19 @@ pub trait TextTokenizer: Send + Sync {
         prompt: &[dynamo_tokenizers::EncodeSegment<'_>],
         continuation: &str,
     ) -> Result<Vec<i32>, Error> {
-        let mut ids = self.encode_segments(prompt, false)?;
-        if !continuation.is_empty() {
-            let suffix = self.encode(continuation, true)?;
-            let bos = self.bos_token_id();
-            ids.extend_from_slice(
-                bos.and_then(|bos| suffix.strip_prefix(&[bos]))
-                    .unwrap_or(&suffix),
-            );
-        }
+        self.encode_chat_with_special_tokens(prompt, continuation, false)
+    }
+
+    /// Like [`Self::encode_chat`], selecting whether the main prompt encodes with
+    /// tokenizer special tokens (`true` for legacy conversation templates).
+    fn encode_chat_with_special_tokens(
+        &self,
+        prompt: &[dynamo_tokenizers::EncodeSegment<'_>],
+        continuation: &str,
+        add_special_tokens: bool,
+    ) -> Result<Vec<i32>, Error> {
+        let mut ids = self.encode_segments(prompt, add_special_tokens)?;
+        append_continuation(self, &mut ids, continuation)?;
         Ok(ids)
     }
 
@@ -48,6 +52,65 @@ pub trait TextTokenizer: Send + Sync {
             .map(|segment| segment.text)
             .collect::<String>();
         self.encode(&text, add_special_tokens)
+    }
+}
+
+fn append_without_leading_bos(
+    tokenizer: &(impl TextTokenizer + ?Sized),
+    ids: &mut Vec<i32>,
+    suffix: &[i32],
+) {
+    ids.extend_from_slice(
+        tokenizer
+            .bos_token_id()
+            .and_then(|bos| suffix.strip_prefix(&[bos]))
+            .unwrap_or(suffix),
+    );
+}
+
+fn append_continuation(
+    tokenizer: &(impl TextTokenizer + ?Sized),
+    ids: &mut Vec<i32>,
+    continuation: &str,
+) -> Result<(), Error> {
+    if !continuation.is_empty() {
+        let suffix = tokenizer.encode(continuation, true)?;
+        append_without_leading_bos(tokenizer, ids, &suffix);
+    }
+    Ok(())
+}
+
+#[cfg(feature = "render")]
+impl crate::PreparedChat {
+    pub fn encode(&self, tokenizer: &dyn TextTokenizer) -> Result<Vec<i32>, Error> {
+        if let Some(ids) = &self.ids {
+            return Ok(ids.iter().map(|&id| id as i32).collect());
+        }
+        if self.add_special_tokens {
+            let mut ids = tokenizer.encode(self.prompt.as_str(), true)?;
+            append_continuation(tokenizer, &mut ids, &self.continuation)?;
+            return Ok(ids);
+        }
+        let segments = self.prompt.encode_segments().unwrap_or_else(|| {
+            vec![dynamo_tokenizers::EncodeSegment::new(
+                self.prompt.as_str(),
+                true,
+            )]
+        });
+        if self.chunking == crate::render::PromptChunking::KimiK3 {
+            let mut ids =
+                tokenizer.encode_segments(&crate::render::kimi_k3_chunks(&segments), false)?;
+            if !self.continuation.is_empty() {
+                let prefix = [dynamo_tokenizers::EncodeSegment::control(
+                    &self.continuation,
+                )];
+                let suffix =
+                    tokenizer.encode_segments(&crate::render::kimi_k3_chunks(&prefix), true)?;
+                append_without_leading_bos(tokenizer, &mut ids, &suffix);
+            }
+            return Ok(ids);
+        }
+        tokenizer.encode_chat(&segments, &self.continuation)
     }
 }
 
@@ -769,5 +832,60 @@ mod tests {
                 "{name}"
             );
         }
+    }
+
+    /// Legacy chat encoding (`add_special_tokens = true`) through
+    /// `encode_chat_with_special_tokens` prepends `restored_bos` exactly once on
+    /// the prompt and still strips the leading BOS from any continuation suffix.
+    #[test]
+    fn encode_chat_with_special_tokens_prepends_restored_bos() {
+        let gemma = r#"{"bos_token": "<s>", "tokenizer_class": "GemmaTokenizer"}"#;
+        let prompt = [EncodeSegment::new("Hi", true)];
+        let segments = [
+            EncodeSegment::new("Hi", true),
+            EncodeSegment::new("It", true),
+        ];
+
+        for (name, adds_bos) in [("gemma-chat-no-pp", false), ("gemma-chat-with-pp", true)] {
+            let tokenizer = load_fixture(name, adds_bos, gemma);
+            assert_eq!(
+                tokenizer
+                    .encode_chat_with_special_tokens(&prompt, "", true)
+                    .unwrap(),
+                vec![0, 2],
+                "{name} prompt with specials"
+            );
+            assert_eq!(
+                tokenizer
+                    .encode_chat_with_special_tokens(&prompt, "", false)
+                    .unwrap(),
+                vec![2],
+                "{name} prompt without specials"
+            );
+            assert_eq!(
+                tokenizer
+                    .encode_chat_with_special_tokens(&prompt, "It", true)
+                    .unwrap(),
+                vec![0, 2, 3],
+                "{name} prompt + continuation with specials"
+            );
+            assert_eq!(
+                tokenizer
+                    .encode_chat_with_special_tokens(&segments, "", true)
+                    .unwrap(),
+                vec![0, 2, 3],
+                "{name} multi-segment prompt gets one BOS"
+            );
+        }
+
+        let no_bos =
+            r#"{"bos_token": "<s>", "tokenizer_class": "GemmaTokenizer", "add_bos_token": false}"#;
+        let tokenizer = load_fixture("gemma-chat-explicit-false", false, no_bos);
+        assert_eq!(
+            tokenizer
+                .encode_chat_with_special_tokens(&prompt, "", true)
+                .unwrap(),
+            vec![2]
+        );
     }
 }
