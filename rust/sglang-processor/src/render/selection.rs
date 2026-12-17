@@ -188,6 +188,7 @@ pub fn select_chat_formatter(
                 ChatFormatter::HuggingFace {
                     jinja: Some(jinja), ..
                 } => {
+                    jinja.configure_reasoning_parser(parser);
                     jinja.response_template_parser = response_template;
                 }
                 ChatFormatter::Beam {
