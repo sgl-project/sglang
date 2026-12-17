@@ -1,6 +1,4 @@
 # Copyright 2023-2024 SGLang Team
-# Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
-# Modified for SCALA.
 # Licensed under the Apache License, Version 2.0 (the "License");
 # you may not use this file except in compliance with the License.
 # You may obtain a copy of the License at
@@ -5356,9 +5354,8 @@ class Scheduler(
             running_batch.batch_is_full = False
 
         if (
-            getattr(running_batch, "scala_decode_waits", False)
-            and scala_ledger_of(getattr(self, "token_to_kv_pool_allocator", None))
-            is not None
+            running_batch.scala_decode_waits
+            and scala_ledger_of(self.token_to_kv_pool_allocator) is not None
             and not running_batch.is_empty()
             and not running_batch.is_prefill_only
         ):
@@ -5984,7 +5981,7 @@ class Scheduler(
         )
         if forward_steps is not None:
             forward_steps.forward_processed(getattr(result, "forward_launch", None))
-        allocator = getattr(self, "token_to_kv_pool_allocator", None)
+        allocator = self.token_to_kv_pool_allocator
         if scala_ledger_of(allocator) is not None:
             # A step launched after this one may still read pages freed since.
             allocator.retire_scala_pages(
@@ -6951,7 +6948,7 @@ class Scheduler(
         # No forward is in flight here, also when the server is not fully idle:
         # a pass that waits for quarantined SCALA pages gets them back here.
         retire_scala_pages(
-            getattr(self, "token_to_kv_pool_allocator", None),
+            self.token_to_kv_pool_allocator,
             has_inflight_consumer=False,
         )
 
@@ -7579,7 +7576,7 @@ class Scheduler(
         self.cur_batch_for_debug = None
         # The paused loop never reaches on_idle, and no forward is in flight.
         retire_scala_pages(
-            getattr(self, "token_to_kv_pool_allocator", None),
+            self.token_to_kv_pool_allocator,
             has_inflight_consumer=False,
         )
         self._publish_paused_state()

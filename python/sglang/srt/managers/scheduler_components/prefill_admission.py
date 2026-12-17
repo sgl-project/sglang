@@ -23,8 +23,6 @@ from sglang.srt.utils import is_gfx95_supported, is_hip
 logger = logging.getLogger(__name__)
 
 # Copyright 2023-2024 SGLang Team
-# Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
-# Modified for SCALA.
 # Licensed under the Apache License, Version 2.0 (the "License");
 # you may not use this file except in compliance with the License.
 # You may obtain a copy of the License at
@@ -56,7 +54,6 @@ from typing import (
 )
 
 from sglang.srt.beam_search.batch_tail import beam_decode_budget
-from sglang.srt.mem_cache.allocator.base import scala_ledger_of
 from sglang.srt.dllm.config import DllmConfig
 from sglang.srt.managers.req import Req
 from sglang.srt.managers.schedule_batch import (
@@ -64,6 +61,7 @@ from sglang.srt.managers.schedule_batch import (
     split_cached_prefix_by_tier,
 )
 from sglang.srt.mem_cache.allocation import retire_window
+from sglang.srt.mem_cache.allocator.base import scala_ledger_of
 from sglang.srt.mem_cache.allocator.page_interleave import page_interleave_shard_size
 from sglang.srt.mem_cache.base_prefix_cache import (
     BasePrefixCache,

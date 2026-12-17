@@ -20,6 +20,7 @@ from sglang.srt.scala.numa import membind_to_gpu_node
 
 logger = logging.getLogger(__name__)
 
+
 class CanonicalHostStorage:
     def __init__(
         self,

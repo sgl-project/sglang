@@ -31,6 +31,8 @@ class ScalaArenaAllocMixin:
 
     arena_count: int = 2
     scala_arenas: bool = True
+    _scala_arena_lists: dict[str, list[torch.Tensor]] | None = None
+    _scala_paged_state_layout = None
 
     def _scala_arena_of_layer(self, layer: int) -> int:
         """Arena index of pool-local layer ``layer``; alternating by default."""
@@ -44,7 +46,7 @@ class ScalaArenaAllocMixin:
     @property
     def scala_device(self) -> torch.device:
         """Device of the arenas; the engine builds its state machine on it."""
-        lists = getattr(self, "_scala_arena_lists", None)
+        lists = self._scala_arena_lists
         if not lists:
             raise RuntimeError("SCALA arenas have not been bound yet")
         return next(iter(lists.values()))[0].device
@@ -80,7 +82,7 @@ class ScalaArenaAllocMixin:
 
     def _scala_cpu_rows(self, indices) -> torch.Tensor:
         rows = indices.detach().to(device="cpu", dtype=torch.int64)
-        layout = getattr(self, "_scala_paged_state_layout", None)
+        layout = self._scala_paged_state_layout
         if layout is not None and layout.dcp_size > 1:
             rows = rows[rows % layout.dcp_size == layout.dcp_rank]
             rows = rows // layout.dcp_size
@@ -104,8 +106,8 @@ class ScalaArenaAllocMixin:
         for name, values in canonical_copy.items():
             self._scala_canonical[name].buffer.index_copy_(1, rows, values)
 
-    def _scala_bind_arenas(self, names: tuple[str, ...]) -> None:
-        """Alias ``names`` onto arenas and build their canonical mirrors.
+    def _scala_bind_arenas(self, buffers: dict[str, list[torch.Tensor]]) -> None:
+        """Alias ``buffers`` onto arenas and build their canonical mirrors.
 
         Each name must currently hold exactly ``arena_count`` per-layer tensors
         -- what the pool kept of the parent's allocation.  Afterwards
@@ -113,16 +115,11 @@ class ScalaArenaAllocMixin:
         deliberately share one address-stable tensor; SCALA serializes their use
         with the READY/CONSUMED state words and fixed-stream FIFO order.
         """
-        self._scala_arena_lists: dict[str, list[torch.Tensor]] = {}
+        self._scala_arena_lists = {}
         self._scala_canonical: dict[str, CanonicalHostStorage] = {}
         pin_memory = torch.device(self.device).type == "cuda"
 
-        for name in names:
-            arenas = getattr(self, name, None)
-            if arenas is None:
-                # A recipe that does not produce this buffer (e.g. no scales on
-                # the unquantized path) simply contributes no family tensor.
-                continue
+        for name, arenas in buffers.items():
             if len(arenas) != self.arena_count:
                 raise ValueError(
                     f"SCALA expected {self.arena_count} arenas for {name!r}, "

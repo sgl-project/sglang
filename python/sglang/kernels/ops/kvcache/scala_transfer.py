@@ -55,7 +55,9 @@ def endpoint_bounds(
         pair_h2d = destination.is_cuda and not source.is_cuda
         pair_d2h = source.is_cuda and not destination.is_cuda
         if not (pair_h2d or pair_d2h) or pair_h2d != h2d:
-            raise ValueError("SCALA byte batch must copy pinned CPU <-> CUDA in one direction")
+            raise ValueError(
+                "SCALA byte batch must copy pinned CPU <-> CUDA in one direction"
+            )
         host, device = (source, destination) if h2d else (destination, source)
         if not host.is_pinned():
             raise ValueError("SCALA host byte-copy endpoints must be pinned")
@@ -80,7 +82,9 @@ def scala_memcpy_batch(
     destinations, sizes) between ``sources[i]`` and ``destinations[i]``.
     ``bounds`` may carry a cached ``endpoint_bounds`` result for the same
     endpoint lists."""
-    endpoints, device_id = bounds if bounds is not None else endpoint_bounds(sources, destinations)
+    endpoints, device_id = (
+        bounds if bounds is not None else endpoint_bounds(sources, destinations)
+    )
     stream = torch.cuda.current_stream(device_id).cuda_stream
     _module().memcpy_batch(descriptors, endpoints, device_id, stream)
 
@@ -108,5 +112,11 @@ def scala_enqueue_transfer_program(
         else torch.tensor(list(streams), dtype=torch.int64)
     )
     _module().enqueue_transfer_program(
-        state, h2d_descriptors, h2d_offsets, d2h_descriptors, d2h_offsets, state_slots, handles
+        state,
+        h2d_descriptors,
+        h2d_offsets,
+        d2h_descriptors,
+        d2h_offsets,
+        state_slots,
+        handles,
     )

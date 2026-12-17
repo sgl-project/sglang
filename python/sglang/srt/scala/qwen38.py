@@ -52,29 +52,28 @@ def check_qwen38_27b_config(config) -> None:
     if not is_qwen38_27b_architecture(config):
         raise ValueError(f"Qwen3.8-27B SCALA requires {QWEN38_27B_ARCHITECTURE}")
     text = config.text_config
-    expected = {
-        "num_hidden_layers": QWEN38_27B_LAYER_COUNT,
-        "full_attention_interval": 4,
-        "hidden_size": 5120,
-        "intermediate_size": 17408,
-        "vocab_size": 248320,
-        "max_position_embeddings": 262144,
-        "linear_conv_kernel_dim": 4,
-        "linear_key_head_dim": 128,
-        "linear_value_head_dim": 128,
-        "linear_num_key_heads": 16,
-        "linear_num_value_heads": 48,
-        "num_attention_heads": 24,
-        "num_key_value_heads": 4,
-        "head_dim": 256,
-        "mamba_ssm_dtype": "float32",
-        "output_gate_type": "swish",
-    }
-    for name, value in expected.items():
-        if getattr(text, name) != value:
+    fields = (
+        ("num_hidden_layers", text.num_hidden_layers, QWEN38_27B_LAYER_COUNT),
+        ("full_attention_interval", text.full_attention_interval, 4),
+        ("hidden_size", text.hidden_size, 5120),
+        ("intermediate_size", text.intermediate_size, 17408),
+        ("vocab_size", text.vocab_size, 248320),
+        ("max_position_embeddings", text.max_position_embeddings, 262144),
+        ("linear_conv_kernel_dim", text.linear_conv_kernel_dim, 4),
+        ("linear_key_head_dim", text.linear_key_head_dim, 128),
+        ("linear_value_head_dim", text.linear_value_head_dim, 128),
+        ("linear_num_key_heads", text.linear_num_key_heads, 16),
+        ("linear_num_value_heads", text.linear_num_value_heads, 48),
+        ("num_attention_heads", text.num_attention_heads, 24),
+        ("num_key_value_heads", text.num_key_value_heads, 4),
+        ("head_dim", text.head_dim, 256),
+        ("mamba_ssm_dtype", text.mamba_ssm_dtype, "float32"),
+        ("output_gate_type", text.output_gate_type, "swish"),
+    )
+    for name, actual, value in fields:
+        if actual != value:
             raise ValueError(
-                f"Qwen3.8-27B SCALA requires {name}={value}; "
-                f"got {getattr(text, name)!r}"
+                f"Qwen3.8-27B SCALA requires {name}={value}; got {actual!r}"
             )
     if tuple(text.linear_layer_ids) != QWEN38_27B_GDN_LAYER_IDS:
         raise ValueError("Qwen3.8-27B GDN topology mismatch")

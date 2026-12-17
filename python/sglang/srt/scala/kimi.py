@@ -13,9 +13,9 @@ Only the audited 27-layer topology is supported; anything else fails closed.
 from __future__ import annotations
 
 import logging
-import os
 from collections.abc import Sequence
 
+from sglang.srt.environ import envs
 from sglang.srt.scala.canonical import CanonicalHostStorage
 from sglang.srt.scala.families import (
     Ownership,
@@ -49,13 +49,7 @@ def mla_arena_count(streamed_layer_count: int, *, layer_count: int) -> int:
     are not streamed.  One arena per layer for the whole model is residency,
     not streaming, so that spelling is rejected in favour of the layer list.
     """
-    raw = os.environ.get("SGLANG_SCALA_MLA_ARENA_COUNT", str(KIMI_ARENA_COUNT))
-    try:
-        count = int(raw)
-    except ValueError as error:
-        raise ValueError(
-            f"SGLANG_SCALA_MLA_ARENA_COUNT must be an integer; got {raw!r}"
-        ) from error
+    count = envs.SGLANG_SCALA_MLA_ARENA_COUNT.get()
     if layer_count > 1 and count == layer_count:
         raise ValueError(
             f"SGLANG_SCALA_MLA_ARENA_COUNT={count} is one arena per MLA layer; keep "

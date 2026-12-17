@@ -1,6 +1,3 @@
-# Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
-# Modified for SCALA.
-
 # SPDX-License-Identifier: Apache-2.0
 """Server-argument resolution for the CUDA-graph capture configuration."""
 

@@ -1,6 +1,3 @@
-# Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
-# Modified for SCALA.
-
 # SPDX-License-Identifier: Apache-2.0
 """Ordered configuration resolution, called by ``ServerArgs.resolve_once``."""
 

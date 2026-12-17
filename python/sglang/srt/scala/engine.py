@@ -21,7 +21,6 @@ must run to completion: any failure poisons the engine (fail-stop).
 
 from __future__ import annotations
 
-import os
 import time
 from collections.abc import Sequence
 from contextlib import contextmanager
@@ -405,7 +404,7 @@ class ScalaEngine:
         if (
             forward_batch.forward_mode.is_extend()
             and not prefill_can_run_graph
-            and getattr(self, "requires_prefill_graph", True)
+            and self.requires_prefill_graph
         ):
             prefix_lens = forward_batch.extend_prefix_lens_cpu
             extend_lens = forward_batch.extend_seq_lens_cpu
@@ -449,8 +448,8 @@ class ScalaEngine:
                 # --capture-range-end=stop-shutdown, a bounded Stop lets nsys
                 # end collection and shut the app down cleanly instead of
                 # waiting on SGLang's process tree forever.
-                self._profile_stop_after = int(
-                    os.environ.get("SGLANG_SCALA_PROFILE_STOP_AFTER_UNITS", "0")
+                self._profile_stop_after = (
+                    envs.SGLANG_SCALA_PROFILE_STOP_AFTER_UNITS.get()
                 )
                 self._profiled_units = 0
             if is_decode and self._profiler_started and self._profile_stop_after:

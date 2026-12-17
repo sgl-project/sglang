@@ -1,6 +1,3 @@
-# Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
-# Modified for SCALA.
-
 """
 Copyright 2025 SGLang Team
 Licensed under the Apache License, Version 2.0 (the "License");
@@ -560,10 +557,8 @@ def _owns_state(pool: KVCache, target: KVCache) -> bool:
 
 
 def scala_ledger_of(allocator) -> Optional[MembershipLedger]:
-    """The allocator's SCALA membership ledger; None when SCALA is off or the
-    allocator is absent or a test double."""
-    # type(), not isinstance: a spec'd mock reports its spec's class.
-    if not issubclass(type(allocator), BaseTokenToKVPoolAllocator):
+    """Return the ledger, or None for absent or non-SCALA allocators."""
+    if not isinstance(allocator, BaseTokenToKVPoolAllocator):
         return None
     return allocator.scala_ledger
 

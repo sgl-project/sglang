@@ -1,6 +1,4 @@
 # Copyright 2023-2026 SGLang Team
-# Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
-# Modified for SCALA.
 # Licensed under the Apache License, Version 2.0 (the "License");
 # you may not use this file except in compliance with the License.
 # You may obtain a copy of the License at
@@ -2125,7 +2123,7 @@ class DecodeCudaGraphRunner(BaseCudaGraphRunner):
                 self._publish_read_done(in_graph=False)
             # SCALA enqueues the unit's transfer program here, after the batch is
             # loaded and immediately before the single graph launch.
-            for pre_launch_hook in getattr(self.model_runner, "pre_launch_hooks", ()):
+            for pre_launch_hook in self.model_runner.pre_launch_hooks:
                 pre_launch_hook()
 
             output = self.backend.replay(self._replay_graph_key, forward_batch)

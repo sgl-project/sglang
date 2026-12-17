@@ -1,12 +1,7 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
-"""SCALA pool selection with native KV cache construction and sizing.
-
-Every override delegates with an explicit ``KVCacheConfigurator.<method>(self,
-...)`` call: these methods are also driven unbound on stand-in objects, where
-zero-argument ``super()`` cannot resolve.
-"""
+"""SCALA pool selection with native KV cache construction and sizing."""
 
 from __future__ import annotations
 
@@ -37,7 +32,7 @@ from sglang.srt.runtime_context import (
 )
 from sglang.srt.scala.allocator import ScalaPagedTokenToKVPoolAllocator
 from sglang.srt.scala.build import check_scala_prefill_graph_extend
-from sglang.srt.scala.dense_pool import SCALA_ARENA_COUNT, ScalaDenseMHATokenToKVPool
+from sglang.srt.scala.dense_pool import ScalaDenseMHATokenToKVPool, dense_arena_count
 from sglang.srt.scala.hybrid_pool import (
     ScalaHybridLinearKVPool,
     ScalaHybridReqToTokenPool,
@@ -100,7 +95,7 @@ def token_hbm_layer_count(*, hf_config, layer_count: int, resident_layers) -> in
     elif is_kimi_linear_48b_architecture(hf_config):
         resident_count = len(mla_resident_layer_ids(resident_layers))
     else:
-        return SCALA_ARENA_COUNT
+        return dense_arena_count()
     streamed_count = layer_count - resident_count
     if not streamed_count:
         return resident_count
@@ -137,9 +132,7 @@ class ScalaKVCacheConfigurator(KVCacheConfigurator):
         return ScalaHybridLinearKVPool
 
     def _resolve_kv_pool_class(self, *, kind, default: type) -> type:
-        pool_cls = KVCacheConfigurator._resolve_kv_pool_class(
-            self, kind=kind, default=default
-        )
+        pool_cls = super()._resolve_kv_pool_class(kind=kind, default=default)
         hf_config = self.model_config.hf_config
         if kind == "mha" and not self.use_mla_backend:
             if pool_cls is not MHATokenToKVPool:
@@ -166,8 +159,7 @@ class ScalaKVCacheConfigurator(KVCacheConfigurator):
             or self.kv_shard_rank is not None
         ):
             raise ValueError(_NATIVE_MHA_POOL_REQUIRED)
-        return KVCacheConfigurator._build_mha_kv_pool(
-            self,
+        return super()._build_mha_kv_pool(
             max_total_num_tokens=max_total_num_tokens,
             mha_pool_class=mha_pool_class,
             quant_method=quant_method,
@@ -188,8 +180,7 @@ class ScalaKVCacheConfigurator(KVCacheConfigurator):
             raise ValueError("SCALA does not support DSA sparse-attention KV pools")
         if self.kv_cache_dtype_str == "mxfp8":
             raise ValueError(_NATIVE_MHA_POOL_REQUIRED)
-        return KVCacheConfigurator._build_hybrid_linear_kv_pool(
-            self,
+        return super()._build_hybrid_linear_kv_pool(
             max_total_num_tokens=max_total_num_tokens,
             req_to_token_pool=req_to_token_pool,
             state_pool=state_pool,
@@ -199,7 +190,7 @@ class ScalaKVCacheConfigurator(KVCacheConfigurator):
         )
 
     def _build_token_to_kv_pool_allocator(self, **kwargs) -> BaseTokenToKVPoolAllocator:
-        native = KVCacheConfigurator._build_token_to_kv_pool_allocator(self, **kwargs)
+        native = super()._build_token_to_kv_pool_allocator(**kwargs)
         if kwargs["token_to_kv_pool_allocator"] is not None:
             # A draft worker reuses the target's allocator.
             return native
@@ -227,8 +218,7 @@ class ScalaKVCacheConfigurator(KVCacheConfigurator):
         check_scala_prefill_graph_extend(self.model_config.hf_config)
         if get_memory().enable_unified_memory:
             raise ValueError("SCALA does not support the unified memory pool")
-        pools = KVCacheConfigurator._init_pools(
-            self,
+        pools = super()._init_pools(
             sizes=sizes,
             sparse_kv_hbm_sizing=sparse_kv_hbm_sizing,
             req_to_token_pool=req_to_token_pool,
@@ -262,9 +252,7 @@ class ScalaKVCacheConfigurator(KVCacheConfigurator):
             create_memory_pool_configurator,
         )
 
-        config = KVCacheConfigurator.config_from_budget(
-            self, budget_bytes, cap_tokens=cap_tokens
-        )
+        config = super().config_from_budget(budget_bytes, cap_tokens=cap_tokens)
         requested = get_schedule().max_total_tokens
         if requested is None:
             return config
@@ -322,6 +310,6 @@ class ScalaKVCacheConfigurator(KVCacheConfigurator):
         previous = self.extra_mamba_cache_bytes_per_req
         self.extra_mamba_cache_bytes_per_req = previous + delta
         try:
-            return KVCacheConfigurator._handle_max_mamba_cache(self, total_rest_memory)
+            return super()._handle_max_mamba_cache(total_rest_memory)
         finally:
             self.extra_mamba_cache_bytes_per_req = previous

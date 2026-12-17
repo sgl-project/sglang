@@ -53,7 +53,7 @@ def is_kimi_k3_architecture(config) -> bool:
 def kimi_k3_text_config(config):
     if not is_kimi_k3_architecture(config):
         raise ValueError(f"Kimi K3 SCALA requires the native {KIMI_K3_ARCHITECTURE}")
-    text_config = getattr(config, "text_config", None)
+    text_config = config.text_config
     if text_config is None:
         raise ValueError("Kimi K3 SCALA requires a text_config")
     return text_config
@@ -62,7 +62,7 @@ def kimi_k3_text_config(config):
 def check_kimi_k3_config(config) -> None:
     """Validate the exact state ABI used by the native K3 kernels and pools."""
     text_config = kimi_k3_text_config(config)
-    if not getattr(config, "language_only", False):
+    if not config.language_only:
         raise ValueError("Kimi K3 SCALA currently requires --language-only")
     if text_config.model_type != "kimi_linear":
         raise ValueError("Kimi K3 SCALA requires a kimi_linear text config")

@@ -1,15 +1,15 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
-import os
 import unittest
 from math import prod
 from types import SimpleNamespace
-from unittest.mock import Mock, patch
+from unittest.mock import Mock
 
 import torch
 
 from sglang.srt.configs.mamba_utils import KimiLinearStateShape
+from sglang.srt.environ import envs
 from sglang.srt.managers.req import ReqKvInfo
 from sglang.srt.mem_cache.kv_cache_configurator import KVCacheConfigurator
 from sglang.srt.mem_cache.memory_pool import (
@@ -325,17 +325,17 @@ class TestKimiPoolBinding(unittest.TestCase):
         streamed count still bounds it, and listing every MLA layer leaves no
         streamed arena and no canonical copy at all."""
         with get_context().override_server_args(scala_resident_layers=None):
-            with patch.dict(os.environ, {"SGLANG_SCALA_MLA_ARENA_COUNT": "24"}):
+            with envs.SGLANG_SCALA_MLA_ARENA_COUNT.override(24):
                 with self.assertRaisesRegex(ValueError, "scala-resident-layers"):
                     self._k3_mla_pool()
-            with patch.dict(os.environ, {"SGLANG_SCALA_MLA_ARENA_COUNT": "25"}):
+            with envs.SGLANG_SCALA_MLA_ARENA_COUNT.override(25):
                 with self.assertRaises(ValueError):
                     self._k3_mla_pool()
-            with patch.dict(os.environ, {"SGLANG_SCALA_MLA_ARENA_COUNT": "3"}):
+            with envs.SGLANG_SCALA_MLA_ARENA_COUNT.override(3):
                 mla_pool = self._k3_mla_pool()
         self.assertEqual(len({t.data_ptr() for t in mla_pool.kv_buffer}), 3)
         with (
-            patch.dict(os.environ, {"SGLANG_SCALA_MLA_ARENA_COUNT": "3"}),
+            envs.SGLANG_SCALA_MLA_ARENA_COUNT.override(3),
             get_context().override_server_args(
                 scala_resident_layers=list(KIMI_K3_MLA_LAYER_IDS[:22])
             ),

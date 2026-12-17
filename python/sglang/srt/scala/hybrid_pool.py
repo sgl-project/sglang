@@ -101,8 +101,7 @@ class ScalaKimiMLATokenToKVPool(ScalaArenaAllocMixin, MLATokenToKVPool):
             for layer in self.logical_layer_ids
         )
         super()._create_buffers()
-        self.kv_buffer = self.kv_buffer[: self.arena_count]
-        self._scala_bind_arenas(("kv_buffer",))
+        self._scala_bind_arenas({"kv_buffer": self.kv_buffer[: self.arena_count]})
 
     def _resident_layer_ids(self) -> tuple[int, ...]:
         selection = get_memory().scala_resident_layers

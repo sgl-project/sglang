@@ -126,8 +126,11 @@ def _build_kimi(
         raise RuntimeError(
             "SCALA Kimi requires a native-compatible hybrid request pool"
         )
-    mla_pool: ScalaKimiMLATokenToKVPool = token_to_kv_pool.full_kv_pool
-    if tuple(getattr(mla_pool, "logical_layer_ids", ())) != mla_layer_ids:
+    mla_pool = token_to_kv_pool.full_kv_pool
+    if (
+        not isinstance(mla_pool, ScalaKimiMLATokenToKVPool)
+        or tuple(mla_pool.logical_layer_ids) != mla_layer_ids
+    ):
         raise RuntimeError("SCALA Kimi model and MLA pool topologies disagree")
     kda_pool = (
         req_to_token_pool.mamba_pool
@@ -225,10 +228,11 @@ def _build_qwen38(hf_config, token_to_kv_pool, req_to_token_pool) -> ScalaEngine
         gdn_zero_rows=gdn_pool.zero_rows,
     )
     names = mha_pool.scala_buffer_names()
+    buffers = mha_pool.scala_layer_buffers()
     _check_kernel_binding(
         gqa,
         [
-            tuple(getattr(mha_pool, name)[ordinal] for name in names)
+            tuple(buffers[name][ordinal] for name in names)
             for ordinal in range(gqa.layer_count)
         ],
     )
@@ -248,10 +252,11 @@ def _build_qwen(token_to_kv_pool) -> ScalaEngine:
     # the bound tuple is built from the same names the family used rather than
     # a hardcoded (K, V) pair.
     names = token_to_kv_pool.scala_buffer_names()
+    buffers = token_to_kv_pool.scala_layer_buffers()
     _check_kernel_binding(
         kv,
         [
-            tuple(getattr(token_to_kv_pool, name)[layer] for name in names)
+            tuple(buffers[name][layer] for name in names)
             for layer in range(kv.layer_count)
         ],
     )

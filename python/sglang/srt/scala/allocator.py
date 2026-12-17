@@ -27,8 +27,6 @@ from sglang.srt.mem_cache.allocator.paged import PagedTokenToKVPoolAllocator
 
 
 class ScalaPagedTokenToKVPoolAllocator(PagedTokenToKVPoolAllocator):
-    _scala_host_shadow_enabled = True
-
     def clear(self):
         super().clear()
         self._scala_free_pages_cpu = list(range(1, self.num_pages + 1))

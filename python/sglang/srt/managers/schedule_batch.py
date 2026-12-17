@@ -14,8 +14,6 @@ from sglang.srt.utils.common import ceil_align, flatten_arrays_to_pinned_cpu
 from sglang.srt.utils.device import async_h2d, is_pin_memory_available
 
 # Copyright 2023-2024 SGLang Team
-# Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
-# Modified for SCALA.
 # Licensed under the Apache License, Version 2.0 (the "License");
 # you may not use this file except in compliance with the License.
 # You may obtain a copy of the License at
@@ -243,7 +241,7 @@ def _decode_fits_or_scala_reclaims(batch, selected_indices: List[int]) -> bool:
     SCALA page quarantine covers the shortfall once it retires."""
     if batch.check_decode_mem(selected_indices=selected_indices):
         return True
-    if scala_ledger_of(getattr(batch, "token_to_kv_pool_allocator", None)) is None:
+    if scala_ledger_of(batch.token_to_kv_pool_allocator) is None:
         return False
     return batch.needs_decode_mem_scala_retire(selected_indices=selected_indices)
 

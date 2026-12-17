@@ -66,12 +66,19 @@ def membind_to_gpu_node(device_index: Optional[int] = None) -> Iterator[Optional
     old_mask = (ctypes.c_ulong * (maxnode // 64))()
     saved = (
         lib.get_mempolicy(
-            ctypes.byref(old_mode), old_mask, ctypes.c_ulong(maxnode), None, ctypes.c_ulong(0)
+            ctypes.byref(old_mode),
+            old_mask,
+            ctypes.c_ulong(maxnode),
+            None,
+            ctypes.c_ulong(0),
         )
         == 0
     )
     if lib.set_mempolicy(ctypes.c_int(_MPOL_BIND), mask, ctypes.c_ulong(maxnode)) != 0:
-        logger.warning("SCALA: set_mempolicy to NUMA node %d failed; canonical rows stay on the default policy", node)
+        logger.warning(
+            "SCALA: set_mempolicy to NUMA node %d failed; canonical rows stay on the default policy",
+            node,
+        )
         yield None
         return
     try:

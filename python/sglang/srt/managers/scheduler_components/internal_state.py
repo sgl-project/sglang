@@ -1,17 +1,3 @@
-# Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
-# Modified for SCALA.
-# Licensed under the Apache License, Version 2.0 (the "License");
-# you may not use this file except in compliance with the License.
-# You may obtain a copy of the License at
-#
-#     http://www.apache.org/licenses/LICENSE-2.0
-#
-# Unless required by applicable law or agreed to in writing, software
-# distributed under the License is distributed on an "AS IS" BASIS,
-# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
-# See the License for the specific language governing permissions and
-# limitations under the License.
-
 """Readback and runtime updates for the scheduler's internal state.
 
 Holds the live ``Scheduler`` because both sides answer about the state at call
@@ -199,7 +185,7 @@ class SchedulerInternalStateController:
 
     def _add_scala(self, state: Dict[str, Any]) -> None:
         scheduler = self.scheduler
-        ledger = scala_ledger_of(getattr(scheduler, "token_to_kv_pool_allocator", None))
+        ledger = scala_ledger_of(scheduler.token_to_kv_pool_allocator)
         if ledger is None:
             return
         scala_runtime = scheduler.tp_worker.model_runner.scala_runtime

@@ -55,10 +55,17 @@ def attach_membership_ledger(
     request_table=None,
 ) -> None:
     """Attach SCALA's host ledger to the configured SCALA paged allocator."""
-    if not getattr(allocator, "_scala_host_shadow_enabled", False):
+    from sglang.srt.mem_cache.memory_pool import HybridLinearKVPool
+    from sglang.srt.scala.allocator import ScalaPagedTokenToKVPoolAllocator
+
+    if not isinstance(allocator, ScalaPagedTokenToKVPoolAllocator):
         raise ValueError("SCALA requires the paged allocator over an arena pool")
     token_pool = allocator.get_kvcache()
-    physical_pool = getattr(token_pool, "full_kv_pool", token_pool)
+    physical_pool = (
+        token_pool.full_kv_pool
+        if isinstance(token_pool, HybridLinearKVPool)
+        else token_pool
+    )
     layout = PagedStateLayout(
         allocator_page_size=allocator.page_size,
         physical_page_size=physical_pool.page_size,

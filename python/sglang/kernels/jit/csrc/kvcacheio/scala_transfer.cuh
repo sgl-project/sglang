@@ -86,7 +86,8 @@ struct ScalaTransfer {
     parameter.waitValue.address = reinterpret_cast<CUdeviceptr>(address);
     parameter.waitValue.value = value;
     parameter.waitValue.flags = CU_STREAM_WAIT_VALUE_EQ;
-    driver_check(batch_mem_op_fn()(reinterpret_cast<CUstream>(stream), 1, &parameter, 0), "cuStreamBatchMemOp(wait_value32)");
+    driver_check(
+        batch_mem_op_fn()(reinterpret_cast<CUstream>(stream), 1, &parameter, 0), "cuStreamBatchMemOp(wait_value32)");
   }
 
   static void write_value32(cudaStream_t stream, uint32_t* address, uint32_t value) {
@@ -95,7 +96,8 @@ struct ScalaTransfer {
     parameter.writeValue.address = reinterpret_cast<CUdeviceptr>(address);
     parameter.writeValue.value = value;
     parameter.writeValue.flags = CU_STREAM_WRITE_VALUE_DEFAULT;
-    driver_check(batch_mem_op_fn()(reinterpret_cast<CUstream>(stream), 1, &parameter, 0), "cuStreamBatchMemOp(write_value32)");
+    driver_check(
+        batch_mem_op_fn()(reinterpret_cast<CUstream>(stream), 1, &parameter, 0), "cuStreamBatchMemOp(write_value32)");
   }
 
   static void write_then_wait_value32(cudaStream_t stream, uint32_t* address, uint32_t write, uint32_t wait) {
@@ -109,7 +111,8 @@ struct ScalaTransfer {
     parameters[1].waitValue.value = wait;
     parameters[1].waitValue.flags = CU_STREAM_WAIT_VALUE_EQ;
     driver_check(
-        batch_mem_op_fn()(reinterpret_cast<CUstream>(stream), 2, parameters, 0), "cuStreamBatchMemOp(write_then_wait_value32)");
+        batch_mem_op_fn()(reinterpret_cast<CUstream>(stream), 2, parameters, 0),
+        "cuStreamBatchMemOp(write_then_wait_value32)");
   }
 
   // Python entry points (exported through load_jit wrappers).
@@ -163,7 +166,9 @@ struct ScalaTransfer {
   static void check_host_words(const tvm::ffi::TensorView tensor, const char* name) {
     host::RuntimeCheck(
         tensor.device().device_type == kDLCPU || tensor.device().device_type == kDLCUDAHost,
-        "SCALA ", name, " must be a CPU tensor");
+        "SCALA ",
+        name,
+        " must be a CPU tensor");
     host::RuntimeCheck(tensor.ndim() >= 1, "SCALA ", name, " must have at least one dimension");
   }
 
@@ -180,7 +185,9 @@ struct ScalaTransfer {
     TensorMatcher({3, -1}).with_dtype<uint64_t>().with_device<kDLCPU, kDLGPUHost>().verify(descriptors);
     TensorMatcher({4, -1}).with_dtype<int64_t>().with_device<kDLCPU, kDLGPUHost>().verify(endpoints);
     const size_t count = static_cast<size_t>(descriptors.size(1));
-    host::RuntimeCheck(count > 0 && static_cast<size_t>(endpoints.size(1)) == count, "SCALA byte batch endpoint counts must equal the descriptor count and be nonzero");
+    host::RuntimeCheck(
+        count > 0 && static_cast<size_t>(endpoints.size(1)) == count,
+        "SCALA byte batch endpoint counts must equal the descriptor count and be nonzero");
     const uint64_t* data = static_cast<const uint64_t*>(descriptors.data_ptr());
     const int64_t* ends = static_cast<const int64_t*>(endpoints.data_ptr());
     for (size_t index = 0; index < count; ++index) {
@@ -193,12 +200,17 @@ struct ScalaTransfer {
       const uint64_t destination_bytes = static_cast<uint64_t>(ends[3 * count + index]);
       host::RuntimeCheck(bytes > 0, "SCALA byte-copy size must be positive");
       host::RuntimeCheck(
-          source >= source_base && source - source_base <= source_bytes && bytes <= source_bytes - (source - source_base),
-          "SCALA byte-copy source descriptor ", index, " is out of bounds");
+          source >= source_base && source - source_base <= source_bytes &&
+              bytes <= source_bytes - (source - source_base),
+          "SCALA byte-copy source descriptor ",
+          index,
+          " is out of bounds");
       host::RuntimeCheck(
           destination >= destination_base && destination - destination_base <= destination_bytes &&
               bytes <= destination_bytes - (destination - destination_base),
-          "SCALA byte-copy destination descriptor ", index, " is out of bounds");
+          "SCALA byte-copy destination descriptor ",
+          index,
+          " is out of bounds");
       for (size_t prior = 0; prior < index; ++prior) {
         const uint64_t prior_source = data[prior];
         const uint64_t prior_destination = data[count + prior];
@@ -247,7 +259,9 @@ struct ScalaTransfer {
     host::RuntimeCheck(job_count > 0, "SCALA transfer program requires a positive job count");
     TensorMatcher({-1}).with_dtype<uint64_t>().with_device<kDLCPU, kDLGPUHost>().verify(h2d_descriptors);
     TensorMatcher({-1}).with_dtype<uint64_t>().with_device<kDLCPU, kDLGPUHost>().verify(d2h_descriptors);
-    host::RuntimeCheck(h2d_descriptors.numel() % 3 == 0 && d2h_descriptors.numel() % 3 == 0, "SCALA descriptors must contain flat [sources, destinations, sizes] jobs");
+    host::RuntimeCheck(
+        h2d_descriptors.numel() % 3 == 0 && d2h_descriptors.numel() % 3 == 0,
+        "SCALA descriptors must contain flat [sources, destinations, sizes] jobs");
     const int64_t h2d_count = h2d_descriptors.numel() / 3;
     const int64_t d2h_count = d2h_descriptors.numel() / 3;
     check_offsets(h2d_offsets, job_count, h2d_count, "H2D");
