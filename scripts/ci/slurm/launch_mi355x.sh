@@ -1858,9 +1858,11 @@ EOF
         # This usually runs after the job has ended, and Spur keeps reporting
         # its NodeList, so a node may already be running the next leg's
         # mi355x_* containers. Remove only this job's, by the spur_job_id label.
+        # Bound each node: `docker rm -f` on a container whose process is stuck
+        # in the GPU driver never returns, and that must not hold up scancel.
         for _n in $_nodes; do
             echo "[launch] reaping containers on $_n for spur job $SPUR_LEG_JOB_ID" >&2
-            ssh -o BatchMode=yes -o ConnectTimeout=10 -n "$_n" \
+            timeout 60 ssh -o BatchMode=yes -o ConnectTimeout=10 -n "$_n" \
                 "docker ps -aq --filter label=spur_job_id=$SPUR_LEG_JOB_ID | xargs -r docker rm -f" \
                 >/dev/null 2>&1 || true
         done
