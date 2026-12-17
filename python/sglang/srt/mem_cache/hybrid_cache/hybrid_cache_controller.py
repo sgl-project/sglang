@@ -573,7 +573,11 @@ class HybridCacheController(BaseHiCacheController):
                 storage_backend_extra_config=storage_backend_extra_config,
             )
         except Exception:
-            if self.pp_prefetch_command_group is not None:
+            # A failed rollback may have left the ticket thread using this group.
+            if (
+                self.storage_backend is None
+                and self.pp_prefetch_command_group is not None
+            ):
                 torch.distributed.destroy_process_group(self.pp_prefetch_command_group)
                 self.pp_prefetch_command_group = None
             raise
@@ -589,9 +593,19 @@ class HybridCacheController(BaseHiCacheController):
                 storage_backend,
             )
 
-        for entry in host_pools or []:
-            self.storage_backend.register_mem_host_pool_v2(entry.host_pool, entry.name)
-        self.storage_backend.on_host_pools_registered()
+        try:
+            for entry in host_pools or []:
+                self.storage_backend.register_mem_host_pool_v2(
+                    entry.host_pool, entry.name
+                )
+            self.storage_backend.on_host_pools_registered()
+        except Exception:
+            # The base attach already started workers and registered the anchor.
+            try:
+                self.detach_storage_backend()
+            except Exception:
+                logger.exception("Failed to roll back a hybrid pool registration.")
+            raise
 
     def detach_storage_backend(self):
         super().detach_storage_backend()
