@@ -134,12 +134,16 @@ const exportConfig = async ({ name, url }) => {
     }
   }
   const exported = [...byRecipe.values()];
-  const models = new Set(exported.map((r) => r.model));
+  const order = [...new Set(exported.map((r) => r.model))];
   let defaults = null;
-  if (models.size > 1) {
+  if (order.length > 1) {
     const initSel = engine.validateSelection(config.cells, config.cells[0].match);
     const pageDefault = engine.resolveModelName(initSel);
-    defaults = { default: models.has(pageDefault) ? pageDefault : exported[0].model };
+    if (order.includes(pageDefault)) {
+      order.splice(order.indexOf(pageDefault), 1);
+      order.unshift(pageDefault);
+    }
+    defaults = { order };
     for (const recipe of exported) {
       const machine = `${recipe.gpus}x ${recipe.hw}`;
       if (machine in defaults) continue;
@@ -150,7 +154,7 @@ const exportConfig = async ({ name, url }) => {
         (r) => r.hw === recipe.hw && r.gpus === recipe.gpus && r.model === hwModel,
       );
       const pick = (preferred ?? recipe).model;
-      if (pick !== defaults.default) defaults[machine] = pick;
+      if (pick !== order[0]) defaults[machine] = pick;
     }
   }
   console.log(`${name}: ${exported.length} commands, ${skipped} not-offered, local-path, undetected-hardware, multi-node, PD, docker-only or placeholder cells skipped`);

@@ -24,7 +24,7 @@ class Model(msgspec.Struct, frozen=True):
     page: str
     quant: str | None
     recipes: list[dict]
-    defaults: dict[str, str] | None = None
+    defaults: dict | None = None
 
     @property
     def name(self) -> str:
@@ -40,18 +40,25 @@ class Model(msgspec.Struct, frozen=True):
 
     @property
     def quants(self) -> set[str]:
-        return {q for q in (self.quant, *_words(self.name)) if q in QUANTS}
+        words = _words(self.name)
+        tail = words[-1] if words else None
+        return {q for q in (self.quant, tail) if q in QUANTS}
+
+    @property
+    def rank(self) -> int:
+        order = self.defaults["order"] if self.defaults else ()
+        return order.index(self.path) if self.path in order else len(order)
 
     def is_default(self, hardware: tuple[str, ...], gpus: int) -> bool:
         if self.defaults is None:
             return True
+        page_default = self.defaults["order"][0]
         if gpus and hardware:
             return any(
-                self.defaults.get(f"{gpus}x {hw}", self.defaults["default"])
-                == self.path
+                self.defaults.get(f"{gpus}x {hw}", page_default) == self.path
                 for hw in hardware
             )
-        return self.defaults["default"] == self.path
+        return page_default == self.path
 
 
 def load_models() -> list[Model]:
@@ -99,14 +106,18 @@ def pick(
         key=lambda m: (
             _squash(m.series) != key,
             not m.is_default(hardware if runnable else (), gpus if runnable else 0),
+            m.rank,
         ),
     )
 
 
 def suggest(name: str, models: list[Model]) -> list[str]:
-    return difflib.get_close_matches(
-        name.lower(), sorted({m.series.lower() for m in models})
-    )
+    series = sorted({m.series.lower() for m in models})
+    candidates = {s: s for s in series}
+    for s in series:
+        candidates.setdefault(s.split("-", 1)[0], s)
+    matches = difflib.get_close_matches(name.lower(), sorted(candidates))
+    return list(dict.fromkeys(candidates[m] for m in matches))
 
 
 def list_models(keyword: str | None) -> None:

@@ -31,12 +31,12 @@ NO_MATCH_MESSAGE = (
     "launching it with the default flags. To pick fewer GPUs, set {devices_env}."
 )
 NO_MODEL_MESSAGE = (
-    'The Cookbook has no model named {name}.{hint} "sglang list" shows the ones '
-    "it has; to launch another, pass its Hugging Face path (org/name)."
+    'The Cookbook has no model named {name}.{hint} Run "sglang list" to see '
+    'all Cookbook models, or launch by Hugging Face path (e.g. "sglang serve org/name").'
 )
 NO_QUANT_MESSAGE = (
     "The Cookbook has no {quant} checkpoint matching {name} "
-    "(quantizations: {available})."
+    "(available: {available}{example})."
 )
 EDIT_PROMPT = (
     'Change a flag ("--port 8000"), remove one ("!--port"), '
@@ -99,15 +99,24 @@ def resolve_model(name: str) -> str:
     named, quant = catalog.find(name=name, models=models)
     if not named:
         close = catalog.suggest(name=name, models=models)
-        hint = f" Did you mean {', '.join(close)}?" if close else ""
+        if close:
+            cmds = " or ".join(f'"sglang serve {c}"' for c in close)
+            hint = f" Did you mean {cmds}?"
+        else:
+            hint = ""
         _log(NO_MODEL_MESSAGE.format(name=name, hint=hint))
         raise SystemExit(1)
     hits = [m for m in named if quant is None or quant in m.quants]
     if not hits:
-        available = ", ".join(sorted({q for m in named for q in m.quants}))
+        quants = sorted({q for m in named for q in m.quants})
+        base = re.sub(rf"[-_:\s]+{re.escape(quant)}$", "", name, flags=re.IGNORECASE)
+        example = f'; e.g. "sglang serve {base}:{quants[0]}"' if quants else ""
         _log(
             NO_QUANT_MESSAGE.format(
-                quant=quant, name=name, available=available or "none listed"
+                quant=quant,
+                name=name,
+                available=", ".join(quants) or "none listed",
+                example=example,
             )
         )
         raise SystemExit(1)
@@ -115,7 +124,13 @@ def resolve_model(name: str) -> str:
     device_name, gpus = _detect_gpus()
     hardware = _hardware_ids(device_name)
     model, *others = catalog.pick(name=name, models=hits, hardware=hardware, gpus=gpus)
-    also = f" Also matching: {', '.join(m.path for m in others)}." if others else ""
+    if others:
+        also = (
+            f" Also matching: {', '.join(m.path for m in others)} "
+            f'(e.g. "sglang serve {others[0].path}").'
+        )
+    else:
+        also = ""
     _log(f"Model: {model.label}.{also}")
     if quant is None and model.quant is not None:
         has_recipe = any(
@@ -128,11 +143,11 @@ def resolve_model(name: str) -> str:
         if other_quants:
             hint = (
                 f" (also available: {', '.join(other_quants)}; "
-                f'run "sglang list {name}" to view all options, '
-                f'or pass "{name}:<quant>" to specify)'
+                f'e.g. "sglang serve {name}:{other_quants[0]}", '
+                f'or "sglang list {name}" to view all)'
             )
         elif others:
-            hint = f' (run "sglang list {name}" to view all options)'
+            hint = f' (run "sglang list {name}" to view all)'
         else:
             hint = ""
         _log(
