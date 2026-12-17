@@ -57,8 +57,10 @@ class NpuStreamApi:
     def stream_scope(self, stream):
         return self._npu().stream(stream)
 
-    def copy_(self, dst: torch.Tensor, src: torch.Tensor) -> None:
-        dst.copy_(src, non_blocking=True)
+    def copy_many(self, pairs: Sequence[tuple[torch.Tensor, torch.Tensor]]) -> None:
+        torch._foreach_copy_(
+            [dst for dst, _ in pairs], [src for _, src in pairs], non_blocking=True
+        )
 
 
 class TransferEngine:
@@ -112,9 +114,13 @@ class TransferEngine:
         for _, slot in loads:
             self._order_write(h2d_stream, slot)
         with self._api.stream_scope(h2d_stream):
-            for expert, slot in loads:
-                for name, host in self._host.items():
-                    self._api.copy_(self._device[name][slot], host[expert])
+            self._api.copy_many(
+                [
+                    (self._device[name][slot], host[expert])
+                    for expert, slot in loads
+                    for name, host in self._host.items()
+                ]
+            )
         self._mark_transfer_written(h2d_stream, [slot for _, slot in loads])
         pages = len(loads)
         self.counters.h2d_pages += pages
@@ -129,9 +135,13 @@ class TransferEngine:
             self._order_write(d2d_stream, src)
             self._order_write(d2d_stream, dst)
         with self._api.stream_scope(d2d_stream):
-            for src, dst in promotions:
-                for name, device in self._device.items():
-                    self._api.copy_(device[dst], device[src])
+            self._api.copy_many(
+                [
+                    (device[dst], device[src])
+                    for src, dst in promotions
+                    for device in self._device.values()
+                ]
+            )
         slots: list[int] = []
         for src, dst in promotions:
             slots.append(src)
