@@ -276,6 +276,12 @@ def resolve_decode_retraction_backup(*, tp_worker: BaseTpWorker) -> str:
     fields = {}
 
     backend = disagg.disaggregation_decode_retraction_backup
+    canary_enabled = get_observability().kv_canary != "none"
+    if canary_enabled and backend == "host_pool":
+        raise ValueError(
+            "--disaggregation-decode-retraction-backup=host_pool restores KV "
+            "without its --kv-canary labels. Use cpu_tensor or disable the canary."
+        )
     unified_hybrid_swa = memory.enable_unified_memory and tp_worker.is_hybrid_swa
     if backend is None:
         kv_cache = tp_worker.get_memory_pool()[1].get_kvcache()
@@ -325,8 +331,7 @@ def resolve_decode_retraction_backup(*, tp_worker: BaseTpWorker) -> str:
             and not disagg.disaggregation_decode_enable_offload_kvcache
             and not priority_preemption
             and supports_host_pool
-            # The KV canary's labels ride the CPU copy, not the host pool.
-            and get_observability().kv_canary == "none"
+            and not canary_enabled
             else "cpu_tensor"
         )
         fields["disaggregation_decode_retraction_backup"] = backend

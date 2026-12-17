@@ -259,10 +259,12 @@ class TestRetractionCpuCopyCarriesLabels(PoolPatcherHelper, CustomTestCase):
             device=self.device,
         )
         full_to_swa = torch.zeros(33, dtype=torch.int64)
-        # Before retraction the window holds the last three of six tokens; after
-        # the restore only the last two.
-        full_to_swa[[4, 5, 6]] = torch.tensor([2, 3, 4])
-        full_to_swa[[25, 26]] = torch.tensor([9, 10])
+        # One expired row is still mapped at backup. Dropping it on resume
+        # makes each restored chunk span two original chunks.
+        window = pool.swa_kv_pool
+        window.cpu_offloading_chunk_size = 2
+        full_to_swa[2:7] = torch.arange(2, 7)
+        full_to_swa[23:27] = torch.arange(9, 13)
         pool.register_mapping(full_to_swa.to(self.device))
         groups = attach_canary_buffers(
             pool=pool,
@@ -275,9 +277,12 @@ class TestRetractionCpuCopyCarriesLabels(PoolPatcherHelper, CustomTestCase):
         old = torch.arange(1, 7, device=self.device)
         new = torch.arange(21, 27, device=self.device)
         full_labels = _fill_labels(full_group, old, seed=2)
-        swa_labels = _fill_labels(
-            swa_group, torch.tensor([2, 3, 4], device=self.device), seed=3
-        )
+        saved = torch.arange(2, 7, device=self.device)
+        swa_labels = _fill_labels(swa_group, saved, seed=3)
+        window_kv = (window.k_buffer[0], window.v_buffer[0])
+        for buffer in window_kv:
+            buffer[saved] = torch.randn_like(buffer[saved])
+        swa_kv = [buffer[saved] for buffer in window_kv]
 
         backup = pool.get_cpu_copy(old)
         for group in (full_group, swa_group):
@@ -287,8 +292,10 @@ class TestRetractionCpuCopyCarriesLabels(PoolPatcherHelper, CustomTestCase):
 
         for buffer, expected in zip(_label_buffers(full_group), full_labels):
             self.assertTrue(torch.equal(buffer[new], expected))
-        kept = torch.tensor([9, 10], device=self.device)
-        for buffer, expected in zip(_label_buffers(swa_group), swa_labels):
+        kept = torch.arange(9, 13, device=self.device)
+        for buffer, expected in zip(window_kv, swa_kv, strict=True):
+            self.assertTrue(torch.equal(buffer[kept], expected[1:]))
+        for buffer, expected in zip(_label_buffers(swa_group), swa_labels, strict=True):
             self.assertTrue(torch.equal(buffer[kept], expected[1:]))
 
     def test_restore_lands_each_chunk_in_its_slots_one_chunk_at_a_time(self):
