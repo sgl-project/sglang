@@ -782,8 +782,7 @@ class MuseSpark1xMoE(nn.Module):
             and torch.cuda.is_available()
             and (
                 glue.sliced_projection_gpu()
-                or torch.cuda.get_device_capability() == (10, 7)
-                or (self.tp_size == 8 and torch.cuda.get_device_capability() == (10, 0))
+                or torch.cuda.get_device_capability() in ((10, 0), (10, 7))
             )
         ):
             reserve_projection_workspace(max(self.expert_hidden_size, self.hidden_size))
@@ -1082,12 +1081,8 @@ class MuseSpark1xMoE(nn.Module):
                 and not sp_active
                 and (
                     glue.sliced_projection_gpu(hidden_states.device)
-                    or torch.cuda.get_device_capability(hidden_states.device) == (10, 7)
-                    or (
-                        self.tp_size == 8
-                        and torch.cuda.get_device_capability(hidden_states.device)
-                        == (10, 0)
-                    )
+                    or torch.cuda.get_device_capability(hidden_states.device)
+                    in ((10, 0), (10, 7))
                 )
                 and gemm_ag_supported(
                     comm, hidden_states, self.pre_expert_proj.weight, pooler=True

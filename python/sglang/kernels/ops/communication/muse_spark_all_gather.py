@@ -50,8 +50,13 @@ def _jit_module(n: int, world_size: int) -> Module:
     )
 
 
-# TP4 gathers up to the 8 MB push slot (m * n * 2 bytes), measured on SM103 and SM107.
+# TP4 gathers up to the 8 MB push slot (m * n * 2 bytes), across SM100/SM103/SM107.
 TP4_MAX_TOKENS = 1024
+
+
+def _is_sm10x_arch() -> bool:
+    arch = current_arch()
+    return arch.is_sm(10, 0) or arch.is_sm(10, 3) or arch.is_sm(10, 7)
 
 
 def gemm_ag_supported(
@@ -60,17 +65,15 @@ def gemm_ag_supported(
     weight: torch.Tensor,
     pooler: bool = False,
 ) -> bool:
-    """``pooler`` selects the pre-expert projection's rule: SM107 joins SM103, and TP4
-    gathers up to TP4_MAX_TOKENS. The unpooler measured faster here on SM103 only."""
+    """``pooler`` selects the pre-expert projection's rule across SM100/103/107, where TP4
+    gathers up to TP4_MAX_TOKENS. The unpooler keeps its SM103 / SM100-TP8 rules."""
     if comm is None or not comm.has_multicast or comm.world_size < 2:
         return False
     if x.dtype != torch.bfloat16 or weight.dtype != torch.bfloat16 or x.dim() != 2:
         return False
     m, k = x.shape
     n = weight.shape[0]
-    pooler_arch = pooler and (
-        current_arch().is_sm(10, 3) or current_arch().is_sm(10, 7)
-    )
+    pooler_arch = pooler and _is_sm10x_arch()
     max_tokens = TP4_MAX_TOKENS if pooler_arch and comm.world_size == 4 else MAX_TOKENS
     return (
         1 <= m <= max_tokens

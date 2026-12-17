@@ -46,14 +46,14 @@ class TestMuseSparkProjectionSupport(CustomTestCase):
         self.assertFalse(self.supported(0))
 
     def test_existing_hardware_and_small_projection_paths(self):
-        for capability in ((10, 3), (10, 7)):
+        for capability in ((10, 0), (10, 3), (10, 7)):
             for tp, cap in ((4, gather.TP4_MAX_TOKENS), (8, gather.MAX_TOKENS)):
                 self.comm.world_size = tp
                 self.assertTrue(self.supported(cap, capability=capability, pooler=True))
                 self.assertFalse(
                     self.supported(cap + 1, capability=capability, pooler=True)
                 )
-        # The unpooler keeps SM103 only, up to MAX_TOKENS.
+        # The unpooler keeps SM103 up to MAX_TOKENS and B200 TP8 up to B200_PROJECTION_MAX_TOKENS.
         for tp in (4, 8):
             self.comm.world_size = tp
             self.assertTrue(self.supported(gather.MAX_TOKENS, capability=(10, 3)))
@@ -66,6 +66,7 @@ class TestMuseSparkProjectionSupport(CustomTestCase):
         self.comm.world_size = 8
         for capability in ((10, 1), (12, 0)):  # SM90 has its own Hopper path
             self.assertFalse(self.supported(9, capability=capability))
+            self.assertFalse(self.supported(9, capability=capability, pooler=True))
 
     def test_ag_norm_quant_arch_width_and_availability(self):
         def supported(n, capability=(10, 7), available=True):
@@ -78,12 +79,12 @@ class TestMuseSparkProjectionSupport(CustomTestCase):
                 arch.return_value.is_sm.side_effect = lambda *sm: sm == capability
                 return muse_spark_gemm_ag.gemm_ag_norm_fp4_quant_supported(n)
 
-        for capability in ((10, 3), (10, 7)):
+        for capability in ((10, 0), (10, 3), (10, 7)):
             for n in (1024, 4096, 8192):
                 self.assertTrue(supported(n, capability))
         for n in (512, 1536, 9216):
             self.assertFalse(supported(n))
-        for capability in ((10, 0), (9, 0)):
+        for capability in ((10, 1), (12, 0), (9, 0)):
             self.assertFalse(supported(4096, capability))
         self.assertFalse(supported(4096, available=False))
 

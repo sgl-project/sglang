@@ -131,9 +131,10 @@ def _norm_quant_available() -> bool:
 def gemm_ag_norm_fp4_quant_supported(n: int) -> bool:
     """Whether :func:`gemm_ag_norm_fp4_quant` serves an ``n``-wide projection on this GPU.
 
-    Measured on SM103 and SM107 only; FlashInfer's restriction: n = 1024 * k, k <= 8."""
+    Supported across SM100/SM103/SM107; FlashInfer's restriction: n = 1024 * k, k <= 8."""
+    arch = current_arch()
     return (
-        (current_arch().is_sm(10, 3) or current_arch().is_sm(10, 7))
+        (arch.is_sm(10, 0) or arch.is_sm(10, 3) or arch.is_sm(10, 7))
         and n % 1024 == 0
         and 1024 <= n <= 8192
         and _norm_quant_available()

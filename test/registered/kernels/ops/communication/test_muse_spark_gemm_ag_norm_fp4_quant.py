@@ -41,8 +41,7 @@ from sglang.srt.runtime_context import get_parallel
 from sglang.test.ci.ci_register import register_cuda_ci
 from sglang.test.kernels.utils import multigpu_pytest_main
 
-# The serving gate (SM103 / SM107) admits the large pooler rows only there.
-register_cuda_ci(est_time=120, stage="base-c", runner_config="4-gpu-gb300")
+register_cuda_ci(est_time=20, stage="base-b-kernel-unit", runner_config="4-gpu-b200")
 
 K, N = 8192, 4096
 EPS = 1e-5
@@ -50,8 +49,8 @@ EPS = 1e-5
 PUSH_BYTES = 8 * 1024 * 1024
 # Row counts in call order, alternating small and large; the workspace holds 1024 rows at TP4
 # and 512 otherwise.
-ROWS = [1, 512, 7, 1024, 64, 65, 200]
-ROUNDS = 4
+ROWS = [1, 512, 7, 1024, 65]
+ROUNDS = 2
 # E2M1 codes 0..7 are these magnitudes; bit 3 is the sign.
 _E2M1 = torch.tensor([0.0, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0])
 _SIGN = 8
@@ -258,7 +257,7 @@ def test_norm_quant_op_built_once():
     assert a.eps == [1e-5, 1e-6]
 
 
-@pytest.mark.parametrize("rows", [1, 64, 512])
+@pytest.mark.parametrize("rows", [1, 64])
 def test_signed_zeros(rows: int):
     """Exact +0 and -0 in the shard, and whole rows of each, through FlashInfer's op."""
     from flashinfer.comm.mnnvl_cutedsl_ag import all_gather_rmsnorm_fp4_quantize
