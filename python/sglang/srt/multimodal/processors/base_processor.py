@@ -1754,3 +1754,41 @@ class BaseMultimodalProcessor(MultimodalProcessorMixin, ABC):
             *(base_output.audios or []),
         ]
         return bool(items) and all(cls._is_preprocessed_input(item) for item in items)
+
+
+def _init_audio_tokens(
+    processor,
+    hf_processor,
+    *,
+    start_token: str = "<|audio_bos|>",
+    audio_token: str = "<|AUDIO|>",
+    end_token: str = "<|audio_eos|>",
+    token_regex: str = r"<\|audio_bos\|>(?:<\|AUDIO\|>)+<\|audio_eos\|>",
+) -> None:
+    processor.AUDIO_TOKEN = start_token + audio_token + end_token
+    processor.AUDIO_TOKEN_REGEX = re.compile(token_regex)
+    tokenizer = processor._processor.tokenizer
+    processor.audio_start_id = tokenizer.convert_tokens_to_ids(start_token)
+    processor.audio_token_id = tokenizer.convert_tokens_to_ids(audio_token)
+    processor.audio_end_id = tokenizer.convert_tokens_to_ids(end_token)
+    processor.mm_tokens = MultimodalSpecialTokens(
+        audio_token=processor.AUDIO_TOKEN,
+        audio_token_regex=processor.AUDIO_TOKEN_REGEX,
+        audio_token_id=processor.audio_token_id,
+    ).build(hf_processor)
+
+
+class AudioTranscriptionMixin:
+    def _build_transcription_prompt(self, input_text) -> str:
+        """Render one audio span when /v1/audio/transcriptions supplies no prompt."""
+        if isinstance(input_text, list):
+            input_text = (
+                self._processor.tokenizer.decode(input_text) if input_text else ""
+            )
+        if input_text and input_text.strip():
+            return input_text
+        return self._processor.apply_chat_template(
+            self._TRANSCRIPTION_CONVERSATION,
+            add_generation_prompt=True,
+            tokenize=False,
+        )
