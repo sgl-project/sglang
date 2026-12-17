@@ -1,0 +1,880 @@
+#!/usr/bin/env node
+// Cross-component live-Mintlify visual geometry, contrast, responsive container,
+// overlay containment, and 2x Retina rendered-ink regression gate for SGLang Cookbook.
+//
+// Usage:
+//   BASE_URL=http://localhost:3360 node docs/scripts/check_visual_geometry.mjs
+// Optional env vars:
+//   PLAYWRIGHT_PATH  path to playwright or playwright-core package/entry
+//   CHROMIUM_PATH    path to Chromium executable (falls back to Playwright default)
+//   SCREENSHOT_DIR   directory to save 2x Retina verification screenshots
+
+import { mkdirSync, writeFileSync } from "node:fs";
+import { createRequire } from "node:module";
+import { join } from "node:path";
+import { inflateSync } from "node:zlib";
+
+const BASE_URL = (process.env.BASE_URL || "http://localhost:3000").replace(/\/+$/, "");
+const SCREENSHOT_DIR = process.env.SCREENSHOT_DIR || "";
+if (SCREENSHOT_DIR) mkdirSync(SCREENSHOT_DIR, { recursive: true });
+
+const require = createRequire(import.meta.url);
+const loadPlaywright = async () => {
+  const candidates = [
+    process.env.PLAYWRIGHT_PATH,
+    "playwright-core",
+    "playwright",
+  ].filter(Boolean);
+  for (const mod of candidates) {
+    try {
+      return require(mod);
+    } catch {
+      try {
+        return await import(mod);
+      } catch {
+        // Try next candidate
+      }
+    }
+  }
+  throw new Error(
+    "Could not load playwright or playwright-core. Install it or set PLAYWRIGHT_PATH.",
+  );
+};
+
+// ---- Pure-Node PNG RGBA decoder (8-bit RGB/RGBA, all 5 PNG scanline filters) ----
+const paeth = (a, b, c) => {
+  const p = a + b - c;
+  const pa = Math.abs(p - a);
+  const pb = Math.abs(p - b);
+  const pc = Math.abs(p - c);
+  if (pa <= pb && pa <= pc) return a;
+  return pb <= pc ? b : c;
+};
+
+const decodePng = (buf) => {
+  if (buf.readUInt32BE(0) !== 0x89504e47) throw new Error("Not a PNG buffer");
+  let offset = 8;
+  let width = 0;
+  let height = 0;
+  let bitDepth = 0;
+  let colorType = 0;
+  const idatChunks = [];
+  while (offset < buf.length) {
+    const len = buf.readUInt32BE(offset);
+    const type = buf.toString("ascii", offset + 4, offset + 8);
+    const data = buf.subarray(offset + 8, offset + 8 + len);
+    offset += 12 + len;
+    if (type === "IHDR") {
+      width = data.readUInt32BE(0);
+      height = data.readUInt32BE(4);
+      bitDepth = data[8];
+      colorType = data[9];
+    } else if (type === "IDAT") {
+      idatChunks.push(data);
+    } else if (type === "IEND") {
+      break;
+    }
+  }
+  if (bitDepth !== 8 || (colorType !== 6 && colorType !== 2)) {
+    throw new Error(`Unsupported PNG format bitDepth=${bitDepth} colorType=${colorType}`);
+  }
+  const bpp = colorType === 6 ? 4 : 3;
+  const raw = inflateSync(Buffer.concat(idatChunks));
+  const stride = width * bpp;
+  const out = Buffer.alloc(width * height * 4);
+  const prev = Buffer.alloc(stride);
+  const curr = Buffer.alloc(stride);
+  let pos = 0;
+  for (let y = 0; y < height; y += 1) {
+    const filter = raw[pos++];
+    for (let i = 0; i < stride; i += 1) {
+      const x = raw[pos++];
+      const a = i >= bpp ? curr[i - bpp] : 0;
+      const b = prev[i];
+      const c = i >= bpp ? prev[i - bpp] : 0;
+      let val = x;
+      if (filter === 1) val = (x + a) & 0xff;
+      else if (filter === 2) val = (x + b) & 0xff;
+      else if (filter === 3) val = (x + ((a + b) >> 1)) & 0xff;
+      else if (filter === 4) val = (x + paeth(a, b, c)) & 0xff;
+      curr[i] = val;
+    }
+    for (let x = 0; x < width; x += 1) {
+      const si = x * bpp;
+      const di = (y * width + x) * 4;
+      out[di] = curr[si];
+      out[di + 1] = curr[si + 1];
+      out[di + 2] = curr[si + 2];
+      out[di + 3] = bpp === 4 ? curr[si + 3] : 255;
+    }
+    curr.copy(prev);
+  }
+  return { width, height, data: out };
+};
+
+// Measure true non-background ink vertical center inside an element's 2x Retina screenshot.
+// Samples interior background away from borders (`insetPx` from every edge).
+const measureInkBounds = (png, { insetX = 4, insetY = 4, xStart = null, xEnd = null, bgThreshold = 26 } = {}) => {
+  const { width, height, data } = png;
+  const x0 = xStart === null ? Math.min(insetX, Math.floor(width / 4)) : Math.max(0, Math.floor(xStart));
+  const x1 = xEnd === null ? Math.max(x0 + 1, width - insetX) : Math.min(width, Math.ceil(xEnd));
+  const y0 = Math.min(insetY, Math.floor(height / 4));
+  const y1 = Math.max(y0 + 1, height - insetY);
+
+  // Sample 4 interior corners to determine the element's local fill background.
+  const samples = [
+    [x0, y0],
+    [x1 - 1, y0],
+    [x0, y1 - 1],
+    [x1 - 1, y1 - 1],
+  ].map(([sx, sy]) => {
+    const idx = (sy * width + sx) * 4;
+    return [data[idx], data[idx + 1], data[idx + 2]];
+  });
+  const bg = [0, 1, 2].map((ch) => {
+    const vals = samples.map((s) => s[ch]).sort((a, b) => a - b);
+    return Math.round((vals[1] + vals[2]) / 2);
+  });
+
+  let minY = height;
+  let maxY = -1;
+  let inkPixels = 0;
+  for (let y = y0; y < y1; y += 1) {
+    for (let x = x0; x < x1; x += 1) {
+      const idx = (y * width + x) * 4;
+      const dr = Math.abs(data[idx] - bg[0]);
+      const dg = Math.abs(data[idx + 1] - bg[1]);
+      const db = Math.abs(data[idx + 2] - bg[2]);
+      if (Math.max(dr, dg, db) >= bgThreshold) {
+        if (y < minY) minY = y;
+        if (y > maxY) maxY = y;
+        inkPixels += 1;
+      }
+    }
+  }
+  if (inkPixels === 0) return null;
+  const inkCenterY = (minY + maxY) / 2;
+  const boxCenterY = (height - 1) / 2;
+  return {
+    width,
+    height,
+    minY,
+    maxY,
+    inkCenterY,
+    boxCenterY,
+    deltaPx: inkCenterY - boxCenterY,
+    inkPixels,
+  };
+};
+
+// ---- WCAG 2.1 contrast helper ----
+const parseRgba = (str) => {
+  const m = String(str || "").match(/rgba?\(\s*([\d.]+)[,\s]+([\d.]+)[,\s]+([\d.]+)(?:[,\s/]+([\d.]+))?\s*\)/i);
+  if (!m) return null;
+  return { r: Number(m[1]), g: Number(m[2]), b: Number(m[3]), a: m[4] === undefined ? 1 : Number(m[4]) };
+};
+const relLum = ({ r, g, b }) => {
+  const f = (c) => {
+    const s = c / 255;
+    return s <= 0.03928 ? s / 12.92 : ((s + 0.055) / 1.055) ** 2.4;
+  };
+  return 0.2126 * f(r) + 0.7152 * f(g) + 0.0722 * f(b);
+};
+const contrastRatio = (fgStr, bgStr) => {
+  const fg = parseRgba(fgStr);
+  const bg = parseRgba(bgStr);
+  if (!fg || !bg) return 0;
+  const l1 = relLum(fg);
+  const l2 = relLum(bg);
+  return (Math.max(l1, l2) + 0.05) / (Math.min(l1, l2) + 0.05);
+};
+
+// ---- Test runner state ----
+const results = [];
+const record = (name, ok, detail) => {
+  results.push({ name, ok, detail });
+  const mark = ok ? "PASS" : "FAIL";
+  console.log(`[${mark}] ${name}${detail ? ` — ${detail}` : ""}`);
+};
+
+const saveShot = async (locatorOrPage, filename) => {
+  if (!SCREENSHOT_DIR) return;
+  await locatorOrPage.screenshot({ path: join(SCREENSHOT_DIR, filename) });
+};
+
+const setTheme = async (page, dark) => {
+  await page.evaluate((isDark) => {
+    const root = document.documentElement;
+    root.classList.toggle("dark", isDark);
+    root.classList.toggle("light", !isDark);
+    root.setAttribute("data-theme", isDark ? "dark" : "light");
+    root.style.colorScheme = isDark ? "dark" : "light";
+  }, dark);
+  await page.waitForTimeout(180);
+};
+
+const gotoPage = async (page, route, dark = false, waitSelector = "#content-area") => {
+  await page.goto(`${BASE_URL}${route}`, { waitUntil: "domcontentloaded", timeout: 45000 });
+  await page.waitForSelector(waitSelector, { timeout: 25000 });
+  await page.evaluate(() => document.fonts && document.fonts.ready);
+  await setTheme(page, dark);
+};
+
+const checkNoPageOverflow = async (page, label) => {
+  const info = await page.evaluate(() => {
+    const doc = document.documentElement;
+    return { scrollWidth: doc.scrollWidth, clientWidth: doc.clientWidth };
+  });
+  record(
+    `${label}: zero page horizontal overflow`,
+    info.scrollWidth <= info.clientWidth + 1,
+    `scrollWidth=${info.scrollWidth} clientWidth=${info.clientWidth}`,
+  );
+};
+
+const run = async () => {
+  const pw = await loadPlaywright();
+  const launchOpts = {
+    headless: true,
+    ignoreDefaultArgs: ["--hide-scrollbars"],
+  };
+  if (process.env.CHROMIUM_PATH) launchOpts.executablePath = process.env.CHROMIUM_PATH;
+  const browser = await pw.chromium.launch(launchOpts);
+
+  try {
+    // =========================================================================
+    // 1. DIFFUSION COMMAND BUILDER (2x Retina ink centering, line 9, tabs, flip)
+    // =========================================================================
+    {
+      const ctx = await browser.newContext({ viewport: { width: 1440, height: 900 }, deviceScaleFactor: 2 });
+      const page = await ctx.newPage();
+      for (const dark of [false, true]) {
+        const mode = dark ? "dark" : "light";
+        await gotoPage(page, "/cookbook/diffusion/MiniMax/MiniMax-H3", dark, ".sgd-builder-output");
+        await checkNoPageOverflow(page, `Diffusion MiniMax-H3 ${mode} 1440`);
+
+        const outputs = page.locator(".sgd-builder-output");
+        const count = await outputs.count();
+        record(`Diffusion MiniMax-H3 ${mode}: renders Serve and Request outputs`, count >= 2, `count=${count}`);
+
+        for (let i = 0; i < Math.min(2, count); i += 1) {
+          const header = outputs.nth(i).locator(":scope > header");
+          await header.scrollIntoViewIfNeeded();
+          await page.waitForTimeout(80);
+          const pngBuf = await header.screenshot();
+          if (SCREENSHOT_DIR) writeFileSync(join(SCREENSHOT_DIR, `diffusion-header-${i + 1}-${mode}.png`), pngBuf);
+          const png = decodePng(pngBuf);
+
+          // Measure each element's rendered-ink center against header vertical center using its DOM X slice.
+          const slices = await header.evaluate((el) => {
+            const hr = el.getBoundingClientRect();
+            const pick = (sel) => {
+              const node = el.querySelector(sel);
+              if (!node) return null;
+              const r = node.getBoundingClientRect();
+              return { x0: r.left - hr.left, x1: r.right - hr.left, y0: r.top - hr.top, y1: r.bottom - hr.top };
+            };
+            return {
+              h: hr.height,
+              badge: pick(".sgd-builder-output-index"),
+              title: pick(".sgd-builder-output-title strong"),
+              sub: pick(".sgd-builder-output-title span"),
+              status: pick(".sgd-builder-status"),
+              copy: pick(".sgd-builder-copy"),
+            };
+          });
+          // Check badge internal ink centering
+          const badgeBuf = await header.locator(".sgd-builder-output-index").screenshot();
+          const badgeInk = measureInkBounds(decodePng(badgeBuf), { insetX: 6, insetY: 6 });
+          const badgeDeltaCss = badgeInk ? Math.abs(badgeInk.deltaPx) / 2 : 99;
+          record(
+            `Diffusion output #${i + 1} ${mode}: badge digit 2x Retina ink centered`,
+            badgeDeltaCss <= 1.0,
+            `delta=${badgeDeltaCss.toFixed(2)}px CSS (retina=${badgeInk ? badgeInk.deltaPx.toFixed(1) : "none"}px)`,
+          );
+
+          // Check all header regions sit within <= 1.25px CSS of header midline
+          const headerMidRetina = (png.height - 1) / 2;
+          for (const [partName, rect] of Object.entries(slices)) {
+            if (partName === "h" || !rect || rect.x1 <= rect.x0 + 2) continue;
+            const ink = measureInkBounds(png, {
+              insetX: 2,
+              insetY: 6,
+              xStart: Math.max(0, rect.x0 * 2 + 2),
+              xEnd: Math.min(png.width, rect.x1 * 2 - 2),
+            });
+            const deltaCss = ink ? Math.abs(ink.inkCenterY - headerMidRetina) / 2 : 99;
+            record(
+              `Diffusion output #${i + 1} ${mode}: header ${partName} 2x Retina midline`,
+              deltaCss <= 1.25,
+              `delta=${deltaCss.toFixed(2)}px CSS (headerH=${slices.h.toFixed(1)})`,
+            );
+          }
+        }
+
+        // Verify Request <pre> shows full 9 lines cleanly (no line 9 bottom clip)
+        const preMetrics = await outputs.nth(1).locator(".sgd-builder-code > pre").evaluate((el) => {
+          const cs = getComputedStyle(el);
+          const lh = parseFloat(cs.lineHeight);
+          const pt = parseFloat(cs.paddingTop);
+          const pb = parseFloat(cs.paddingBottom);
+          const inner = el.clientHeight - pt - pb;
+          return { clientHeight: el.clientHeight, lineHeight: lh, inner, visibleLines: inner / lh };
+        });
+        record(
+          `Diffusion Request ${mode}: pre height fits whole line count (no clipped line 9)`,
+          preMetrics.visibleLines >= 8.95,
+          `visibleLines=${preMetrics.visibleLines.toFixed(2)} (clientH=${preMetrics.clientHeight} lh=${preMetrics.lineHeight.toFixed(2)})`,
+        );
+
+        // Verify Serve tab underline sits flush with tabs bottom border (within <= 1px)
+        const tabFlush = await page.evaluate(() => {
+          const tabs = document.querySelector(".sgd-builder-output-tabs");
+          const active = tabs && tabs.querySelector('button[aria-pressed="true"], button[data-selected="true"]');
+          if (!tabs || !active) return null;
+          const tr = tabs.getBoundingClientRect();
+          const ar = active.getBoundingClientRect();
+          return { gap: Math.abs(tr.bottom - ar.bottom), tabsBottom: tr.bottom, activeBottom: ar.bottom };
+        });
+        if (tabFlush) {
+          record(
+            `Diffusion Serve tabs ${mode}: active underline flush with tab bar bottom`,
+            tabFlush.gap <= 1.0,
+            `gap=${tabFlush.gap.toFixed(2)}px`,
+          );
+        }
+        await saveShot(page.locator(".sgd-command-builder").first(), `diffusion-builder-${mode}.png`);
+      }
+
+      // Live resize check on Diffusion code overflow fade
+      await page.setViewportSize({ width: 390, height: 844 });
+      await page.waitForTimeout(250);
+      await checkNoPageOverflow(page, "Diffusion MiniMax-H3 dark live-resize 390");
+      await ctx.close();
+    }
+
+    // =========================================================================
+    // 2. DEPLOYMENT + BENCHMARK + REPRODUCE MODAL + LIVE RESIZE + MOBILE
+    // =========================================================================
+    {
+      const ctx = await browser.newContext({ viewport: { width: 1440, height: 900 }, deviceScaleFactor: 2 });
+      const page = await ctx.newPage();
+      await gotoPage(page, "/cookbook/autoregressive/Mistral/Mistral-Large-4", false, ".sg-bench-table");
+      await checkNoPageOverflow(page, "Deployment Mistral-Large-4 light 1440");
+
+      // Check ACCURACY block has compact non-overflow bottom spacing (fixes GSM8K whitespace)
+      const accInfo = await page.evaluate(() => {
+        const wraps = [...document.querySelectorAll(".sg-bench-scroll-wrap")];
+        const accWrap = wraps.find((w) => w.textContent && w.textContent.includes("GSM8K"));
+        if (!accWrap) return null;
+        const scroll = accWrap.querySelector(".sg-bench-scroll");
+        const block = accWrap.closest(".sg-bench-block") || accWrap.parentElement;
+        const row = accWrap.querySelector("tbody tr:last-child td");
+        const br = block.getBoundingClientRect();
+        const rr = row ? row.getBoundingClientRect() : null;
+        return {
+          overflowX: accWrap.getAttribute("data-overflow-x"),
+          scrollPadBottom: scroll ? parseFloat(getComputedStyle(scroll).paddingBottom) : null,
+          belowRowGap: rr ? br.bottom - rr.bottom : null,
+        };
+      });
+      record(
+        "Deployment Benchmark ACCURACY: compact bottom spacing without phantom scrollbar pad",
+        Boolean(accInfo && accInfo.overflowX !== "true" && accInfo.scrollPadBottom === 0 && accInfo.belowRowGap <= 26),
+        JSON.stringify(accInfo),
+      );
+      await saveShot(page.locator("#deployment-configurator").first(), "deployment-mistral-light-1440.png");
+
+      // Check Reproduce modal at short viewport (1280x500): sticky footer visible + scrollable body + contrast
+      await page.setViewportSize({ width: 1280, height: 500 });
+      await page.waitForTimeout(200);
+      await page.getByRole("button", { name: /Reproduce/i }).first().click();
+      await page.waitForSelector(".sg-modal-box", { timeout: 5000 });
+      await page.waitForTimeout(150);
+      const modalCheck = await page.evaluate(() => {
+        const box = document.querySelector(".sg-modal-box");
+        const head = box && box.querySelector(".sg-modal-head");
+        const body = box && box.querySelector(".sg-modal-body");
+        const foot = box && box.querySelector(".sg-modal-foot");
+        const boxR = box.getBoundingClientRect();
+        const headR = head && head.getBoundingClientRect();
+        const footR = foot && foot.getBoundingClientRect();
+        const helperCode = box.querySelector("code");
+        const helperP = helperCode ? helperCode.parentElement : null;
+        const opacity = helperP ? parseFloat(getComputedStyle(helperP).opacity) : 1;
+        return {
+          inViewport: boxR.top >= 0 && boxR.bottom <= window.innerHeight + 1,
+          headVisible: Boolean(headR && headR.bottom <= window.innerHeight),
+          footVisible: Boolean(footR && footR.bottom <= window.innerHeight + 1),
+          bodyScrollable: Boolean(body && getComputedStyle(body).overflowY === "auto"),
+          helperOpacity: opacity,
+        };
+      });
+      record(
+        "Deployment Reproduce modal (1280x500): sticky header/footer in viewport, scrollable body, no opacity:0.7",
+        Boolean(modalCheck.inViewport && modalCheck.headVisible && modalCheck.footVisible && modalCheck.bodyScrollable && modalCheck.helperOpacity >= 0.99),
+        JSON.stringify(modalCheck),
+      );
+      await saveShot(page, "deployment-reproduce-modal-1280x500.png");
+      await page.keyboard.press("Escape");
+      await page.waitForTimeout(150);
+
+      // Live resize 1440 -> 390 -> 1440 without reload: verify ResizeObserver updates data-overflow-x
+      await page.setViewportSize({ width: 390, height: 844 });
+      await page.waitForTimeout(300);
+      const overflow390 = await page.evaluate(() => {
+        const wraps = [...document.querySelectorAll(".sg-bench-scroll-wrap")];
+        const speedWrap = wraps.find((w) => w.textContent && w.textContent.includes("TTFT"));
+        return speedWrap ? speedWrap.getAttribute("data-overflow-x") : null;
+      });
+      record(
+        "Deployment Benchmark live resize (1440->390): ResizeObserver enables data-overflow-x",
+        overflow390 === "true",
+        `data-overflow-x=${overflow390}`,
+      );
+
+      // Mobile 390x844 2x Retina: Python/Docker tab centering (insetY=6 skips parent border)
+      const tabBtn = page.locator(".sg-command-visualizer-tab").first();
+      await tabBtn.scrollIntoViewIfNeeded();
+      const tabPng = await tabBtn.screenshot();
+      if (SCREENSHOT_DIR) writeFileSync(join(SCREENSHOT_DIR, "deployment-mobile-tab.png"), tabPng);
+      const tabInk = measureInkBounds(decodePng(tabPng), { insetX: 8, insetY: 6 });
+      const tabDelta = tabInk ? Math.abs(tabInk.deltaPx) / 2 : 99;
+      record(
+        "Deployment Mobile 390: Python/Docker tab 2x Retina ink centered",
+        tabDelta <= 1.0,
+        `delta=${tabDelta.toFixed(2)}px CSS`,
+      );
+      await checkNoPageOverflow(page, "Deployment Mistral-Large-4 mobile 390");
+      await saveShot(page.locator("#deployment-configurator").first(), "deployment-mistral-mobile-390.png");
+      await ctx.close();
+    }
+
+    // =========================================================================
+    // 3. PLAYGROUND (1280px squeeze, diff alignment, upward flip, focus ring, 24px font)
+    // =========================================================================
+    {
+      const ctx = await browser.newContext({ viewport: { width: 1280, height: 800 }, deviceScaleFactor: 2 });
+      const page = await ctx.newPage();
+      await gotoPage(page, "/cookbook/autoregressive/Qwen/Qwen3.8-Flash-Next", false, ".sg-pg-controls");
+      await checkNoPageOverflow(page, "Playground Qwen3.8 light 1280 squeeze");
+
+      // Check Playground Command card stacks at 1280px squeeze so <pre> has comfortable width (>= 400px)
+      const squeezeCmd = await page.evaluate(() => {
+        const pg = document.querySelector(".sg-pg-controls")?.closest(".sg-command-visualizer");
+        const pre = pg && pg.querySelector(".sg-cmd-pre");
+        const flow = pg && pg.querySelector(".sg-visualizer-flow");
+        return {
+          flowW: flow ? flow.getBoundingClientRect().width : 0,
+          preW: pre ? pre.getBoundingClientRect().width : 0,
+        };
+      });
+      record(
+        "Playground 1280px squeeze: @container stacks command rail for wide <pre>",
+        squeezeCmd.preW >= 400,
+        `flowW=${squeezeCmd.flowW.toFixed(1)} preW=${squeezeCmd.preW.toFixed(1)}`,
+      );
+      await saveShot(page.locator(".sg-pg-controls").first().locator(".."), "playground-1280-squeeze.png");
+
+      // Toggle a Playground choice so diff lines appear, then verify +/- lines match unchanged left X (<= 0.5px)
+      const pgRoot = page.locator(".sg-pg-controls").first().locator("..");
+      const toggleChoice = pgRoot.locator('.sg-pg-axis .sg-command-visualizer-choice[aria-pressed="false"]:not([aria-disabled="true"])').first();
+      if ((await toggleChoice.count()) > 0) {
+        await toggleChoice.click();
+        await page.waitForTimeout(150);
+        const diffAlign = await pgRoot.evaluate((el) => {
+          const spans = [...el.querySelectorAll(".sg-cmd-diff-inner > span")];
+          const added = spans.find((s) => s.textContent && s.textContent.startsWith("+ "));
+          const unch = spans.find((s) => s.textContent && s.textContent.startsWith("  "));
+          if (!added || !unch) return null;
+          const ar = added.getBoundingClientRect();
+          const ur = unch.getBoundingClientRect();
+          const ap = parseFloat(getComputedStyle(added).paddingLeft);
+          const up = parseFloat(getComputedStyle(unch).paddingLeft);
+          const ab = parseFloat(getComputedStyle(added).borderLeftWidth);
+          return {
+            textDelta: Math.abs((ar.left + ab + ap) - (ur.left + up)),
+            addedBorderLeft: ab,
+            addedBoxShadow: getComputedStyle(added).boxShadow,
+          };
+        });
+        if (diffAlign) {
+          record(
+            "Playground Diff: + / - lines align horizontally with unchanged lines (inset box-shadow)",
+            diffAlign.textDelta <= 0.5 && diffAlign.addedBorderLeft === 0,
+            JSON.stringify(diffAlign),
+          );
+        }
+      }
+
+      // Check Playground select upward flip near viewport bottom (1280x500)
+      await page.setViewportSize({ width: 1280, height: 500 });
+      await page.waitForTimeout(150);
+      const pgSelect = pgRoot.locator(".sg-command-select").first();
+      if ((await pgSelect.count()) > 0) {
+        await pgSelect.evaluate((el) => {
+          const r = el.getBoundingClientRect();
+          window.scrollBy(0, r.top - (window.innerHeight - 90));
+        });
+        await page.waitForTimeout(120);
+        await pgSelect.click();
+        await page.waitForTimeout(120);
+        const menuCheck = await page.evaluate(() => {
+          const menu = document.querySelector(".sg-command-select-menu");
+          if (!menu) return null;
+          const mr = menu.getBoundingClientRect();
+          return {
+            placement: menu.getAttribute("data-placement"),
+            top: mr.top,
+            bottom: mr.bottom,
+            inViewport: mr.top >= 0 && mr.bottom <= window.innerHeight + 1,
+          };
+        });
+        record(
+          "Playground Select near viewport bottom: flips upward inside viewport",
+          Boolean(menuCheck && menuCheck.placement === "top" && menuCheck.inViewport),
+          JSON.stringify(menuCheck),
+        );
+        await page.keyboard.press("Escape");
+      }
+
+      // Check root font-size: 24px (150% accessibility zoom) has zero overflow
+      await page.setViewportSize({ width: 1440, height: 900 });
+      await page.evaluate(() => { document.documentElement.style.fontSize = "24px"; });
+      await page.waitForTimeout(250);
+      await checkNoPageOverflow(page, "Playground Qwen3.8 root-font-24px");
+      await page.evaluate(() => { document.documentElement.style.fontSize = ""; });
+      await ctx.close();
+    }
+
+    // =========================================================================
+    // 4. COMMUNITY NOTES + 6-COL MARKDOWN TABLE (Light/Dark contrast, checkbox, mobile)
+    // =========================================================================
+    {
+      const ctx = await browser.newContext({ viewport: { width: 1440, height: 900 }, deviceScaleFactor: 2 });
+      const page = await ctx.newPage();
+      await gotoPage(page, "/cookbook/autoregressive/GLM/GLM-5.3-Flash", false, "#content-area");
+      await checkNoPageOverflow(page, "GLM-5.3-Flash light 1440");
+
+      // Check prose Markdown table header wrapping & Light-mode striping
+      const mdTableCheck = await page.evaluate(() => {
+        const tbl = document.querySelector(".prose table:not(.sg-bench-table)");
+        if (!tbl) return null;
+        const th = tbl.querySelector("thead th");
+        const csTbl = getComputedStyle(tbl);
+        const csTh = th && getComputedStyle(th);
+        const tr = tbl.getBoundingClientRect();
+        const pr = tbl.parentElement.getBoundingClientRect();
+        return {
+          tableLayout: csTbl.tableLayout,
+          thWhiteSpace: csTh && csTh.whiteSpace,
+          thBg: csTh && csTh.backgroundColor,
+          fitsParent: tr.width <= pr.width + 2 || getComputedStyle(tbl.parentElement).overflowX === "auto",
+        };
+      });
+      record(
+        "Markdown 6-col table (GLM-5.3-Flash Light 1440): auto layout, wrapped th, visible striping",
+        Boolean(mdTableCheck && mdTableCheck.tableLayout === "auto" && mdTableCheck.thWhiteSpace === "normal" && mdTableCheck.fitsParent),
+        JSON.stringify(mdTableCheck),
+      );
+
+      // Mobile 390: Markdown table zero page overflow on GLM-5.3-Flash
+      await page.setViewportSize({ width: 390, height: 844 });
+      await page.waitForTimeout(250);
+      await checkNoPageOverflow(page, "GLM-5.3-Flash Light mobile 390");
+
+      // Community Notes on Qwen4-35B-A3B: deterministic API mock so Light-mode <pre> contrast,
+      // Apache-2.0 checkbox alignment, and mobile 390 author wrapping are verified reliably.
+      await page.setViewportSize({ width: 1440, height: 900 });
+      await page.route("**/notes**", async (route) => {
+        const url = route.request().url();
+        if (url.includes("/me")) {
+          return route.fulfill({
+            status: 200,
+            contentType: "application/json",
+            body: JSON.stringify({ login: "sglang-tester", canPost: true }),
+          });
+        }
+        return route.fulfill({
+          status: 200,
+          contentType: "application/json",
+          body: JSON.stringify({
+            notes: [
+              {
+                id: "gate-note-1",
+                title: "Verified FP8 serving command",
+                body: "Use the following flag set for steady latency:\n```bash\nsglang serve --model-path Qwen/Qwen4-35B-A3B --tp 2\n```",
+                tags: { hw: "H200", quant: "FP8" },
+                sglangVersion: "0.5.16",
+                createdAt: "2026-12-15T10:00:00Z",
+                status: "approved",
+                votes: { up: 4, down: 0, mine: null },
+                author: { login: "very-long-community-contributor-handle", avatarUrl: "" },
+              },
+            ],
+          }),
+        });
+      });
+      await page.route("**/me", async (route) => route.fulfill({
+        status: 200,
+        contentType: "application/json",
+        body: JSON.stringify({ login: "sglang-tester", canPost: true }),
+      }));
+      await page.addInitScript(() => {
+        try { window.localStorage.setItem("sglang-community-token", "gate-mock-token"); } catch {}
+      });
+      await gotoPage(page, "/cookbook/autoregressive/Qwen/Qwen4-35B-A3B", false, ".sg-community-notes");
+      // Expand notes panel + switch to Whole page + open Share a note form + expand code note
+      const toggleBtn = page.locator(".sg-community-notes button[aria-expanded]").first();
+      if ((await toggleBtn.getAttribute("aria-expanded")) === "false") {
+        await toggleBtn.scrollIntoViewIfNeeded();
+        await toggleBtn.click();
+        await page.waitForTimeout(150);
+      }
+      const wholePageBtn = page.locator(".sg-community-notes button").filter({ hasText: /Whole page/i }).first();
+      if ((await wholePageBtn.count()) > 0) {
+        await wholePageBtn.click();
+        await page.waitForTimeout(150);
+      }
+      const shareBtn = page.locator(".sg-community-notes button").filter({ hasText: /Share a note/i }).first();
+      if ((await shareBtn.count()) > 0) {
+        await shareBtn.click();
+        await page.waitForTimeout(150);
+      }
+      const moreBtn = page.locator(".sg-community-notes button").filter({ hasText: /Show more|Expand|Read more/i }).first();
+      if ((await moreBtn.count()) > 0) {
+        await moreBtn.click();
+        await page.waitForTimeout(150);
+      }
+      const commCheck = await page.evaluate(() => {
+        const commRoot = document.querySelector(".sg-community-notes");
+        const pre = commRoot ? commRoot.querySelector("pre") : null;
+        const preColor = pre ? getComputedStyle(pre).color : null;
+        const preBg = pre ? getComputedStyle(pre).backgroundColor : null;
+        const cb = commRoot ? commRoot.querySelector('input[type="checkbox"]') : null;
+        const cbR = cb && cb.getBoundingClientRect();
+        const cbText = cb && cb.nextElementSibling;
+        const textR = cbText && cbText.getBoundingClientRect();
+        const firstLineMid = textR ? textR.top + parseFloat(getComputedStyle(cbText).lineHeight) / 2 : 0;
+        const cbMid = cbR ? (cbR.top + cbR.bottom) / 2 : 0;
+        return {
+          hasNotProse: Boolean(commRoot && commRoot.classList.contains("not-prose")),
+          hasPre: Boolean(pre),
+          preColor,
+          preBg,
+          cbDelta: cbR && textR ? Math.abs(cbMid - firstLineMid) : null,
+        };
+      });
+      const ratio = commCheck.hasPre ? contrastRatio(commCheck.preColor, commCheck.preBg) : 0;
+      record(
+        "Community Notes Light (Qwen4-35B-A3B): <pre> contrast >= 4.5:1 (not-prose isolated)",
+        Boolean(commCheck.hasNotProse && commCheck.hasPre && ratio >= 4.5),
+        `contrast=${ratio.toFixed(2)}:1 fg=${commCheck.preColor} bg=${commCheck.preBg}`,
+      );
+      record(
+        "Community Notes Apache-2.0 checkbox: aligned with first line of label",
+        Boolean(commCheck.cbDelta !== null && commCheck.cbDelta <= 2.5),
+        `delta=${commCheck.cbDelta === null ? "null" : commCheck.cbDelta.toFixed(2)}px`,
+      );
+      if (SCREENSHOT_DIR && commCheck.hasNotProse) {
+        const commEl = page.locator(".sg-community-notes").first();
+        await saveShot(commEl, "community-notes-light-1440.png");
+      }
+      await page.setViewportSize({ width: 390, height: 844 });
+      await page.waitForTimeout(250);
+      await checkNoPageOverflow(page, "Qwen4-35B-A3B Community Notes mobile 390");
+      if (SCREENSHOT_DIR) {
+        await saveShot(page.locator(".sg-community-notes").first(), "community-notes-light-mobile-390.png");
+      }
+      await ctx.close();
+    }
+
+    // =========================================================================
+    // 5. SPECBUNDLE + AGENTX + MAMBA CALCULATOR
+    // =========================================================================
+    {
+      const ctx = await browser.newContext({ viewport: { width: 1440, height: 900 }, deviceScaleFactor: 2 });
+      const page = await ctx.newPage();
+      await gotoPage(page, "/cookbook/specbundle/specbundle_usage", false, ".sg-specbundle");
+      await checkNoPageOverflow(page, "SpecBundle light 1440");
+
+      const sbCheck = await page.evaluate(() => {
+        const sb = document.querySelector(".sg-specbundle");
+        const copyBtn = sb && sb.querySelector(".sg-command-action-btn");
+        const rows = [...(sb ? sb.querySelectorAll(".sg-specbundle-card") : [])];
+        let maxInputLabelDelta = 0;
+        for (const row of rows) {
+          const label = row.querySelector("label.sg-specbundle-label");
+          const input = row.querySelector('input:not([type="checkbox"]):not([type="radio"])');
+          if (!label || !input) continue;
+          const lr = label.getBoundingClientRect();
+          const ir = input.getBoundingClientRect();
+          const labelTextCenter = lr.top + parseFloat(getComputedStyle(label).paddingTop) + parseFloat(getComputedStyle(label).lineHeight) / 2;
+          const inputCenter = (ir.top + ir.bottom) / 2;
+          maxInputLabelDelta = Math.max(maxInputLabelDelta, Math.abs(labelTextCenter - inputCenter));
+        }
+        return { hasCopy: Boolean(copyBtn), maxInputLabelDelta };
+      });
+      record(
+        "SpecBundle: Copy button present & input labels vertically centered against controls",
+        Boolean(sbCheck.hasCopy && sbCheck.maxInputLabelDelta <= 2.5),
+        JSON.stringify(sbCheck),
+      );
+      await saveShot(page.locator(".sg-specbundle").first(), "specbundle-light-1440.png");
+
+      // AgentX + Mamba on Kimi-K3.1-Pro
+      await gotoPage(page, "/cookbook/autoregressive/Moonshotai/Kimi-K3.1-Pro", false, ".sg-agentx");
+      await checkNoPageOverflow(page, "Kimi-K3.1-Pro AgentX+Mamba light 1440");
+      const segBadge = page.locator(".sg-agentx button span").filter({ hasText: /^1$/ }).first();
+      if ((await segBadge.count()) > 0) {
+        await segBadge.scrollIntoViewIfNeeded();
+        const segPng = await segBadge.screenshot();
+        if (SCREENSHOT_DIR) writeFileSync(join(SCREENSHOT_DIR, "agentx-badge-1-light.png"), segPng);
+        const segInk = measureInkBounds(decodePng(segPng), { insetX: 6, insetY: 6 });
+        const segDelta = segInk ? Math.abs(segInk.deltaPx) / 2 : 99;
+        record(
+          "AgentX step badge [1]: 2x Retina ink centered without translateY hack",
+          segDelta <= 1.0,
+          `delta=${segDelta.toFixed(2)}px CSS`,
+        );
+      }
+      await saveShot(page.locator(".sg-agentx").first(), "agentx-kimi-light-1440.png");
+      if ((await page.locator(".sg-mamba-calc").count()) > 0) {
+        await saveShot(page.locator(".sg-mamba-calc").first(), "mamba-calc-kimi-light-1440.png");
+      }
+      await ctx.close();
+    }
+
+    // =========================================================================
+    // 6. MODEL DIRECTORY + POPULAR MODELS + DARK-MODE LOGOS + LEGACY MDX TABLES
+    // =========================================================================
+    {
+      const ctx = await browser.newContext({ viewport: { width: 1440, height: 900 }, deviceScaleFactor: 2 });
+      const page = await ctx.newPage();
+
+      // Directory: label alignment at 16px and 24px root font-size + mobile select descender clearance
+      await gotoPage(page, "/cookbook/browse/by-modality", false, ".sgc-dir");
+      await checkNoPageOverflow(page, "Model Directory light 1440");
+      for (const rootFs of ["16px", "24px"]) {
+        await page.evaluate((fs) => { document.documentElement.style.fontSize = fs; }, rootFs);
+        await page.waitForTimeout(150);
+        const dirAlign = await page.evaluate(() => {
+          const rows = [...document.querySelectorAll(".sgc-dir-row")];
+          let maxDelta = 0;
+          for (const row of rows) {
+            const label = row.querySelector(".sgc-dir-label");
+            const firstPill = row.querySelector(".sgc-pill");
+            if (!label || !firstPill) continue;
+            const lr = label.getBoundingClientRect();
+            const pr = firstPill.getBoundingClientRect();
+            maxDelta = Math.max(maxDelta, Math.abs((lr.top + lr.bottom) / 2 - (pr.top + pr.bottom) / 2));
+          }
+          return maxDelta;
+        });
+        record(
+          `Model Directory (root font-size ${rootFs}): .sgc-dir-label centered with first pill`,
+          dirAlign <= 1.5,
+          `maxDelta=${dirAlign.toFixed(2)}px`,
+        );
+      }
+      await page.evaluate(() => { document.documentElement.style.fontSize = ""; });
+
+      // Mobile 390 Directory select descender clearance
+      await page.setViewportSize({ width: 390, height: 844 });
+      await page.waitForTimeout(200);
+      await checkNoPageOverflow(page, "Model Directory light mobile 390");
+      const mobSel = await page.evaluate(() => {
+        const el = document.querySelector(".sgc-dir-mobile-select");
+        if (!el) return null;
+        return { lineHeight: parseFloat(getComputedStyle(el).lineHeight), fontSize: parseFloat(getComputedStyle(el).fontSize) };
+      });
+      record(
+        "Model Directory mobile select: line-height >= 1.2x font-size (no descender clip)",
+        Boolean(mobSel && mobSel.lineHeight >= mobSel.fontSize * 1.2),
+        JSON.stringify(mobSel),
+      );
+
+      // Autoregressive Intro Dark Mode: Cookbook <Card> logo backing
+      await page.setViewportSize({ width: 1440, height: 900 });
+      await gotoPage(page, "/cookbook/autoregressive/intro", true, '.card > img[src*="cards/logos/"]');
+      const logoBg = await page.evaluate(() => {
+        const logoImg = document.querySelector('.card > img[src*="cards/logos/"]');
+        return logoImg ? getComputedStyle(logoImg).backgroundColor : null;
+      });
+      record(
+        "Autoregressive Intro Dark: Cookbook card logos have crisp #ffffff tile backing",
+        logoBg === "rgb(255, 255, 255)",
+        `bg=${logoBg}`,
+      );
+      await saveShot(page.locator("#content-area").first(), "intro-dark-logos.png");
+
+      // Cookbook Overview (/cookbook/intro): PopularModels SVG chevrons + 320px & 24px font-scale zero overflow
+      await gotoPage(page, "/cookbook/intro", true, 'button[aria-label="Previous model"]');
+      const popCheck = await page.evaluate(() => {
+        const prevBtn = document.querySelector('button[aria-label="Previous model"]');
+        const nextBtn = document.querySelector('button[aria-label="Next model"]');
+        return {
+          hasSvgPrev: Boolean(prevBtn && prevBtn.querySelector("svg")),
+          hasSvgNext: Boolean(nextBtn && nextBtn.querySelector("svg")),
+        };
+      });
+      record(
+        "PopularModels (/cookbook/intro): carousel chevrons render geometric SVG (not raw Unicode)",
+        Boolean(popCheck.hasSvgPrev && popCheck.hasSvgNext),
+        JSON.stringify(popCheck),
+      );
+      await saveShot(page.locator("#content-area").first(), "cookbook-intro-popular-dark.png");
+
+      await page.setViewportSize({ width: 320, height: 568 });
+      await page.waitForTimeout(200);
+      await checkNoPageOverflow(page, "Cookbook Intro PopularModels Dark narrow mobile 320");
+      await page.setViewportSize({ width: 1440, height: 900 });
+      await page.evaluate(() => { document.documentElement.style.fontSize = "24px"; });
+      await page.waitForTimeout(200);
+      await checkNoPageOverflow(page, "Cookbook Intro PopularModels Dark root-font-24px");
+      await page.evaluate(() => { document.documentElement.style.fontSize = ""; });
+
+      // Legacy inline-styled MDX tables (diffusion_model_benchmark.mdx) universally fixed in Light & Dark
+      await page.setViewportSize({ width: 1440, height: 900 });
+      for (const dark of [false, true]) {
+        const mode = dark ? "dark" : "light";
+        await gotoPage(page, "/cookbook/base/benchmarks/diffusion_model_benchmark", dark, ".prose table");
+        const legTbl = await page.evaluate(() => {
+          const tbl = document.querySelector(".prose table");
+          const th = tbl && tbl.querySelector("thead th");
+          const td1 = tbl && tbl.querySelector("tbody tr:nth-child(1) td");
+          const td2 = tbl && tbl.querySelector("tbody tr:nth-child(2) td");
+          return {
+            tableLayout: tbl && getComputedStyle(tbl).tableLayout,
+            thWhiteSpace: th && getComputedStyle(th).whiteSpace,
+            row1Bg: td1 && getComputedStyle(td1).backgroundColor,
+            row2Bg: td2 && getComputedStyle(td2).backgroundColor,
+          };
+        });
+        record(
+          `Legacy inline MDX tables (diffusion_model_benchmark ${mode}): universal auto layout, wrap th, theme zebra`,
+          Boolean(
+            legTbl.tableLayout === "auto"
+            && legTbl.thWhiteSpace === "normal"
+            && legTbl.row1Bg !== legTbl.row2Bg,
+          ),
+          JSON.stringify(legTbl),
+        );
+      }
+      await ctx.close();
+    }
+  } finally {
+    await browser.close();
+  }
+
+  const failed = results.filter((r) => !r.ok);
+  console.log(`\nVisual Geometry Gate Summary: ${results.length - failed.length}/${results.length} passed, ${failed.length} failed.`);
+  if (failed.length > 0) {
+    process.exitCode = 1;
+  }
+};
+
+run().catch((err) => {
+  console.error(err);
+  process.exit(1);
+});

@@ -31,6 +31,8 @@ export const ModelDirectory = ({ index, mode = "modalities", section }) => {
   const [tagRowMetrics, setTagRowMetrics] = useState({ width: 260, font: "" });
   const [mobileSelectOpen, setMobileSelectOpen] = useState(false);
   const [mobileSelectIdx, setMobileSelectIdx] = useState(0);
+  const [mobileSelectPlaceTop, setMobileSelectPlaceTop] = useState(false);
+  const [mobileSelectMenuMaxH, setMobileSelectMenuMaxH] = useState(280);
   const dirRef = useRef(null);
   const mobileSelectWrapRef = useRef(null);
   const mobileSelectTriggerRef = useRef(null);
@@ -1097,6 +1099,16 @@ export const ModelDirectory = ({ index, mode = "modalities", section }) => {
             const currentIdx = Math.max(0, mobileOptions.findIndex((opt) => opt.value === mobileVal));
             const currentOpt = mobileOptions[currentIdx] || mobileOptions[0];
             const openMobileMenu = () => {
+              const trig = mobileSelectTriggerRef.current;
+              if (trig && typeof window !== "undefined") {
+                const r = trig.getBoundingClientRect();
+                const spaceBelow = window.innerHeight - r.bottom - 12;
+                const spaceAbove = r.top - 12;
+                const estH = Math.min(280, mobileOptions.length * 38 + 10);
+                const placeTop = spaceBelow < estH && spaceAbove > spaceBelow;
+                setMobileSelectPlaceTop(placeTop);
+                setMobileSelectMenuMaxH(Math.max(100, Math.min(280, Math.floor(placeTop ? spaceAbove : spaceBelow))));
+              }
               setMobileSelectIdx(currentIdx);
               setMobileSelectOpen(true);
             };
@@ -1173,6 +1185,8 @@ export const ModelDirectory = ({ index, mode = "modalities", section }) => {
                     role="listbox"
                     aria-label={isUseCases ? "Filter by use case" : "Filter by output modality"}
                     className="sgc-dir-mobile-select-menu"
+                    data-placement={mobileSelectPlaceTop ? "top" : "bottom"}
+                    style={{ maxHeight: `${mobileSelectMenuMaxH}px` }}
                   >
                     {mobileOptions.map((opt, idx) => {
                       const active = opt.value === mobileVal;

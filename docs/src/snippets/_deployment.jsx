@@ -222,7 +222,7 @@ export const Deployment = ({ config, benchmarks, agenticLink }) => {
     },
     selectorRowLabel: {
       display: "flex", alignItems: "center",
-      fontSize: "11.5px", fontWeight: 600, lineHeight: "16px",
+      fontSize: "11.5px", fontWeight: 600, lineHeight: "14px",
       width: "108px", minHeight: "28px", flexShrink: 0,
       textWrap: "balance",
       color: isDark ? "#a1a1a1" : "#6b6b6b",
@@ -274,9 +274,9 @@ export const Deployment = ({ config, benchmarks, agenticLink }) => {
       userSelect: "none", textAlign: "left",
     },
     inlineTextInput: {
-      width: "100%", maxWidth: "420px", height: "31px",
+      width: "100%", maxWidth: "420px", height: "28px",
       padding: "4px 10px", boxSizing: "border-box",
-      borderRadius: "6px", fontSize: "12.5px", lineHeight: "1.4",
+      borderRadius: "6px", fontSize: "12.5px", lineHeight: "18px",
       fontFamily: "'Menlo', 'Monaco', 'Courier New', monospace",
       background: isDark ? "#181818" : "#fff",
       color: isDark ? "#ededed" : "#171717",
@@ -289,7 +289,7 @@ export const Deployment = ({ config, benchmarks, agenticLink }) => {
     },
     cardNote: {
       display: "flex", alignItems: "flex-start", gap: "7px",
-      paddingTop: "7px",
+      paddingTop: "8px",
       borderTop: `1px solid ${isDark ? "rgba(255,255,255,0.06)" : "rgba(0,0,0,0.06)"}`,
       fontSize: "12px", lineHeight: "1.5",
       color: isDark ? "#a1a1a1" : "#6b6b6b",
@@ -318,7 +318,7 @@ export const Deployment = ({ config, benchmarks, agenticLink }) => {
       color: isDark ? "#a1a1a1" : "#6b6b6b",
     },
     commandWrap: {
-      position: "relative", flex: "1 1 240px", minWidth: 0,
+      position: "relative", flex: "1 1 240px", minWidth: 0, maxWidth: "100%", boxSizing: "border-box",
       background: isDark ? "#181818" : "#f5f5f5",
       borderRadius: "6px",
       border: `1px solid ${isDark ? "#323232" : "#e5e5e5"}`,
@@ -400,7 +400,7 @@ export const Deployment = ({ config, benchmarks, agenticLink }) => {
     // VERIFY_LABEL / verifyStatusOf in section 3.
     badge: (status) => ({
       display: "inline-flex", alignItems: "center", gap: "6px",
-      padding: "2px 8px", borderRadius: "10px",
+      padding: "3px 8px", borderRadius: "10px",
       background: {
         verified:      isDark ? "#0f2e22" : "#d1fae5",
         "in-progress": isDark ? "#1e3a8a" : "#dbeafe",
@@ -413,7 +413,7 @@ export const Deployment = ({ config, benchmarks, agenticLink }) => {
       }[verifyStatusOf(status)],
       // The in-progress label is long; keep the pill on one line and let the
       // header row wrap around it instead of breaking the text mid-badge.
-      fontSize: "11px", fontWeight: 600, whiteSpace: "nowrap",
+      fontSize: "11px", fontWeight: 600, lineHeight: "16px", whiteSpace: "nowrap",
     }),
     badgeDot: (status) => ({
       width: "8px", height: "8px", borderRadius: "50%",
@@ -425,7 +425,7 @@ export const Deployment = ({ config, benchmarks, agenticLink }) => {
       padding: "3px 10px",
       borderWidth: "1px", borderStyle: "solid",
       borderRadius: "6px",
-      fontSize: "11px", fontWeight: 500, lineHeight: "1.4", cursor: "pointer",
+      fontSize: "11px", fontWeight: 500, lineHeight: "16px", cursor: "pointer",
       display: "inline-flex", alignItems: "center", gap: "5px",
     },
     copyLabelStack: {
@@ -503,9 +503,9 @@ export const Deployment = ({ config, benchmarks, agenticLink }) => {
       display: "grid", gridTemplateColumns: "repeat(auto-fit, minmax(220px, 1fr))",
       gap: "10px 12px",
     },
-    formField: { display: "flex", flexDirection: "column", gap: "5px" },
+    formField: { display: "flex", flexDirection: "column", justifyContent: "space-between", gap: "5px" },
     formLabel: {
-      display: "flex", justifyContent: "space-between", alignItems: "baseline", gap: "8px",
+      display: "flex", justifyContent: "space-between", alignItems: "center", gap: "8px",
       fontSize: "12px", fontWeight: 500, lineHeight: "1.4", color: isDark ? "#ededed" : "#171717",
     },
     formKeyBadge: {
@@ -514,7 +514,7 @@ export const Deployment = ({ config, benchmarks, agenticLink }) => {
       color: isDark ? "#a1a1a1" : "#6b6b6b",
     },
     formInput: {
-      padding: "9px 10px 5px", fontSize: "13px", lineHeight: "1.4",
+      padding: "7px 10px", fontSize: "13px", lineHeight: "1.4",
       border: `1px solid ${isDark ? "#3f3f3f" : "#d4d4d4"}`,
       borderRadius: "6px",
       background: isDark ? "#181818" : "#fff",
@@ -544,11 +544,11 @@ export const Deployment = ({ config, benchmarks, agenticLink }) => {
       display: "inline-grid", gridAutoFlow: "column", gridAutoColumns: "1fr", gap: "8px",
     },
     modalActionBtn: {
-      padding: "7px 14px 5px", fontSize: "13px", lineHeight: "1.4", justifyContent: "center",
+      padding: "6px 14px", fontSize: "13px", lineHeight: "1.4", justifyContent: "center",
     },
     primaryBtn: {
       display: "inline-flex", alignItems: "center", justifyContent: "center",
-      padding: "7px 14px 5px", background: "#C54E36", color: "white",
+      padding: "6px 14px", background: "#C54E36", color: "white",
       border: "1px solid #C54E36", borderRadius: "6px", cursor: "pointer",
       fontSize: "13px", fontWeight: 500, lineHeight: "1.4",
     },
@@ -671,21 +671,15 @@ export const Deployment = ({ config, benchmarks, agenticLink }) => {
       textAlign: "right",
       fontWeight: 500, fontSize: "11px",
       color: isDark ? "#a1a1a1" : "#6b6b6b",
-      paddingLeft: "16px",
-      paddingBottom: "4px",
       whiteSpace: "nowrap",
     },
     benchTableCornerHead: {
-      paddingBottom: "4px",
       // Pinned with the label column below it; background must match
       // benchBlock's so scrolled-under values do not show through.
       position: "sticky",
       left: 0,
       background: isDark ? "#181818" : "#fafafa",
       zIndex: 1,
-      // This cell is empty, and the grid aligns items to the baseline, so it
-      // would otherwise be only as tall as its padding (4px vs the header
-      // row's 23px) and the scrolled-under header would show above it.
       alignSelf: "stretch",
     },
     // Header underline — one div spanning all columns (continuous line).
@@ -712,7 +706,6 @@ export const Deployment = ({ config, benchmarks, agenticLink }) => {
       color: isDark ? "#ededed" : "#171717",
       fontFamily: "'Menlo', 'Monaco', 'Courier New', monospace",
       fontWeight: 500,
-      paddingLeft: "16px",
       whiteSpace: "nowrap",
     },
     benchTableValueMissing: {
@@ -1453,17 +1446,8 @@ export const Deployment = ({ config, benchmarks, agenticLink }) => {
             <div
               className="sg-bench-scroll"
               style={s.benchTableScroll}
-              ref={(el) => {
-                if (!el || !el.parentElement) return;
-                const more = el.scrollWidth - el.clientWidth - el.scrollLeft > 2;
-                el.parentElement.dataset.overflowXEnd = more ? "true" : "false";
-              }}
-              onScroll={(e) => {
-                const el = e.currentTarget;
-                if (!el.parentElement) return;
-                const more = el.scrollWidth - el.clientWidth - el.scrollLeft > 2;
-                el.parentElement.dataset.overflowXEnd = more ? "true" : "false";
-              }}
+              ref={bindOverflowX(`bench-${title}`)}
+              onScroll={(e) => syncOverflowAttr(e.currentTarget)}
               {...(colCount > 1 ? {
                 tabIndex: 0,
                 role: "region",
@@ -1474,7 +1458,7 @@ export const Deployment = ({ config, benchmarks, agenticLink }) => {
                 {showColHeaders && (
                   <thead>
                     <tr>
-                      <th scope="col" style={s.benchTableCornerHead}><span className="sg-sr-only">Metric</span></th>
+                      <th scope="col" style={s.benchTableCornerHead}><span className="sr-only">Metric</span></th>
                       {colHeaders.map((h, i) => (
                         <th key={`hdr-${i}`} scope="col" style={s.benchTableHead}>{h}</th>
                       ))}
@@ -1980,8 +1964,37 @@ export const Deployment = ({ config, benchmarks, agenticLink }) => {
   const [openTopologySelect, setOpenTopologySelect] = useState(null);
   const [topologyActiveIdx, setTopologyActiveIdx] = useState(0);
   const [topologyAlignEnd, setTopologyAlignEnd] = useState(false);
+  const [topologyPlaceTop, setTopologyPlaceTop] = useState(false);
+  const [topologyMenuMaxH, setTopologyMenuMaxH] = useState(220);
   const topologyFieldRefs = useRef({});
   const topologyTriggerRefs = useRef({});
+  const overflowObserversRef = useRef(new Map());
+  const syncOverflowAttr = (el) => {
+    if (!el || !el.parentElement) return;
+    const hasOverflow = el.scrollWidth - el.clientWidth > 2;
+    const more = el.scrollWidth - el.clientWidth - el.scrollLeft > 2;
+    el.parentElement.dataset.overflowX = hasOverflow ? "true" : "false";
+    el.parentElement.dataset.overflowXEnd = more ? "true" : "false";
+  };
+  const bindOverflowX = (key) => (el) => {
+    const prev = overflowObserversRef.current.get(key);
+    if (prev) {
+      prev.disconnect();
+      overflowObserversRef.current.delete(key);
+    }
+    if (!el) return;
+    syncOverflowAttr(el);
+    if (typeof ResizeObserver !== "undefined") {
+      const ro = new ResizeObserver(() => syncOverflowAttr(el));
+      ro.observe(el);
+      if (el.firstElementChild) ro.observe(el.firstElementChild);
+      overflowObserversRef.current.set(key, ro);
+    }
+  };
+  useEffect(() => () => {
+    for (const ro of overflowObserversRef.current.values()) ro.disconnect();
+    overflowObserversRef.current.clear();
+  }, []);
   const copyTimerRef = useRef(null);
   const curlCopyTimerRef = useRef(null);
   const benchCopyTimerRef = useRef(null);
@@ -2320,9 +2333,9 @@ export const Deployment = ({ config, benchmarks, agenticLink }) => {
     }
     if (name === "close") {
       return (
-        <svg {...svgProps} width="14" height="14" style={{ display: "block" }}>
-          <line x1="18" y1="6" x2="6" y2="18" />
-          <line x1="6" y1="6" x2="18" y2="18" />
+        <svg {...svgProps} width="14" height="14" viewBox="0 0 14 14" strokeWidth="1.75" style={{ display: "block" }}>
+          <line x1="10.5" y1="3.5" x2="3.5" y2="10.5" />
+          <line x1="3.5" y1="3.5" x2="10.5" y2="10.5" />
         </svg>
       );
     }
@@ -3305,7 +3318,7 @@ export const Deployment = ({ config, benchmarks, agenticLink }) => {
             </div>
             {blockedNote && blockedNote.dim === dim.id && (
               <p className="sgd-builder-blocked-note" role="status">
-                <span className="sgd-builder-msg-icon" aria-hidden="true">{renderUiIcon("warning")}</span>
+                <span className="sgd-builder-msg-icon" aria-hidden="true">{renderUiIcon("warning", 13)}</span>
                 <span>{blockedNote.reason}</span>
               </p>
             )}
@@ -3466,7 +3479,18 @@ export const Deployment = ({ config, benchmarks, agenticLink }) => {
                     const menuId = `${DEPLOYMENT_COMPONENT_ID}-topo-menu-${key}`;
                     const selectedIdx = Math.max(0, values.indexOf(currentVal));
                     const openMenu = (startIdx) => {
-                      setTopologyActiveIdx(startIdx);
+                      const trig = topologyTriggerRefs.current[key];
+                      if (trig && typeof window !== "undefined") {
+                        const r = trig.getBoundingClientRect();
+                        setTopologyAlignEnd(r.left + 220 > window.innerWidth - 16);
+                        const spaceBelow = window.innerHeight - r.bottom - 12;
+                        const spaceAbove = r.top - 12;
+                        const estH = Math.min(220, values.length * 32 + 10);
+                        const placeTop = spaceBelow < estH && spaceAbove > spaceBelow;
+                        setTopologyPlaceTop(placeTop);
+                        setTopologyMenuMaxH(Math.max(88, Math.min(220, Math.floor(placeTop ? spaceAbove : spaceBelow))));
+                      }
+                      setTopologyActiveIdx(Math.max(0, startIdx));
                       setOpenTopologySelect(key);
                     };
                     const chooseValue = (value) => {
@@ -3505,14 +3529,7 @@ export const Deployment = ({ config, benchmarks, agenticLink }) => {
                             aria-activedescendant={isOpen ? `${menuId}-opt-${topologyActiveIdx}` : undefined}
                             onClick={() => {
                               if (isOpen) setOpenTopologySelect(null);
-                              else {
-                                const trig = topologyTriggerRefs.current[key];
-                                if (trig && typeof window !== "undefined") {
-                                  const r = trig.getBoundingClientRect();
-                                  setTopologyAlignEnd(r.left + 220 > window.innerWidth - 16);
-                                }
-                                openMenu(selectedIdx);
-                              }
+                              else openMenu(selectedIdx);
                             }}
                             onKeyDown={(e) => {
                               if (e.key === "ArrowDown" || e.key === "ArrowUp") {
@@ -3548,6 +3565,8 @@ export const Deployment = ({ config, benchmarks, agenticLink }) => {
                               aria-labelledby={labelId}
                               className="sgd-builder-select-menu"
                               data-align={topologyAlignEnd ? "end" : "start"}
+                              data-placement={topologyPlaceTop ? "top" : "bottom"}
+                              style={{ maxHeight: `${topologyMenuMaxH}px` }}
                             >
                               {values.map((value, idx) => {
                                 const active = value === currentVal;
@@ -3687,7 +3706,7 @@ export const Deployment = ({ config, benchmarks, agenticLink }) => {
             )}
             {blockedNote && blockedNote.dim === dim.id && (
               <p className="sgd-builder-blocked-note" role="status">
-                <span className="sgd-builder-msg-icon" aria-hidden="true">{renderUiIcon("warning")}</span>
+                <span className="sgd-builder-msg-icon" aria-hidden="true">{renderUiIcon("warning", 13)}</span>
                 <span>{blockedNote.reason}</span>
               </p>
             )}
@@ -3796,9 +3815,9 @@ export const Deployment = ({ config, benchmarks, agenticLink }) => {
                     data-copy-failed={isFailed ? "true" : undefined}
                     onClick={serve ? handleCopy : copyCurl}
                   >
-                    <svg className="sgd-builder-copy-glyph" width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.85" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true"><rect x="9" y="9" width="12" height="12" rx="2.5" /><path d="M15 5v-.25A2.75 2.75 0 0 0 12.25 2h-7.5A2.75 2.75 0 0 0 2 4.75v7.5A2.75 2.75 0 0 0 4.75 15H5" /></svg>
-                    <svg className="sgd-builder-copy-check" width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.1" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true"><path d="M20 6 9 17l-5-5" /></svg>
-                    <svg className="sgd-builder-copy-fail" width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.85" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true"><path d="m21.73 18-8-14a2 2 0 0 0-3.48 0l-8 14A2 2 0 0 0 4 21h16a2 2 0 0 0 1.73-3Z" /><path d="M12 9v4" /><path d="M12 17h.01" /></svg>
+                    <svg className="sgd-builder-copy-glyph" width="14" height="14" viewBox="0 0 23 23" fill="none" stroke="currentColor" strokeWidth="1.85" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true"><rect x="9" y="9" width="12" height="12" rx="2.5" /><path d="M15 5v-.25A2.75 2.75 0 0 0 12.25 2h-7.5A2.75 2.75 0 0 0 2 4.75v7.5A2.75 2.75 0 0 0 4.75 15H5" /></svg>
+                    <svg className="sgd-builder-copy-check" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.1" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true"><path d="M20 6 9 17l-5-5" /></svg>
+                    <svg className="sgd-builder-copy-fail" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.85" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true"><path d="m21.73 18-8-14a2 2 0 0 0-3.48 0l-8 14A2 2 0 0 0 4 21h16a2 2 0 0 0 1.73-3Z" /><path d="M12 9v4" /><path d="M12 17h.01" /></svg>
                   </button>
                 );
               })()}
@@ -3845,17 +3864,8 @@ export const Deployment = ({ config, benchmarks, agenticLink }) => {
           <div className="sgd-builder-code">
             <pre
               className={expanded ? "is-expanded" : ""}
-              ref={(el) => {
-                if (!el || !el.parentElement) return;
-                const more = el.scrollWidth - el.clientWidth - el.scrollLeft > 2;
-                el.parentElement.dataset.overflowXEnd = more ? "true" : "false";
-              }}
-              onScroll={(e) => {
-                const el = e.currentTarget;
-                if (!el.parentElement) return;
-                const more = el.scrollWidth - el.clientWidth - el.scrollLeft > 2;
-                el.parentElement.dataset.overflowXEnd = more ? "true" : "false";
-              }}
+              ref={bindOverflowX(`builder-${type}`)}
+              onScroll={(e) => syncOverflowAttr(e.currentTarget)}
             ><code>{text}</code></pre>
           </div>
           {invalid && (
@@ -4005,6 +4015,7 @@ export const Deployment = ({ config, benchmarks, agenticLink }) => {
       style={{ ...s.container, scrollMarginTop: "104px" }}
       className="not-prose sg-command-visualizer"
     >
+      <div className="sg-visualizer-flow" style={{ display: "flex", flexDirection: "column", gap: "8px" }}>
       {hwGroups.length > 0 && (
         <div style={s.cardColumn} role="radiogroup" aria-label="Hardware Platform">
           <div style={s.title}>Hardware Platform</div>
@@ -4092,7 +4103,7 @@ export const Deployment = ({ config, benchmarks, agenticLink }) => {
             ));
             const selectedDesc = opts.find((o) => o.id === displayVal)?.description || "";
             return (
-              <div key={d.id} className="sg-dep-row" style={rowIndex > 0 ? s.selectorRowSeparated : s.selectorRow}>
+              <div key={d.id} className="sg-dep-row" style={{ ...(rowIndex > 0 ? s.selectorRowSeparated : s.selectorRow), ...(isSingle && stackRow ? { alignItems: "center" } : {}) }}>
                 <div className="sg-dep-row-label" style={s.selectorRowLabel}>{rowTitle}</div>
                 <div
                   className="sg-sel-choices"
@@ -4152,7 +4163,7 @@ export const Deployment = ({ config, benchmarks, agenticLink }) => {
 
       {/* Command box */}
       <div className="sg-dep-cmd-card" style={{ ...s.card, alignItems: "flex-start" }}>
-        <div className="sg-dep-cmd-title" style={{ ...s.title, paddingTop: "8px" }}>Command</div>
+        <div className="sg-dep-cmd-title" style={{ ...s.title, display: "flex", alignItems: "center", minHeight: "37px", lineHeight: "16px" }}>Command</div>
         <div style={s.commandWrap}>
           {cell && cell.redirect ? (
             cell.warn && (
@@ -4310,9 +4321,9 @@ export const Deployment = ({ config, benchmarks, agenticLink }) => {
             fontSize: "12px",
             color: isDark ? "#a1a1a1" : "#6b6b6b",
             display: "flex",
+            flexWrap: "wrap",
             alignItems: "center",
-            gap: "6px",
-            whiteSpace: "nowrap",
+            gap: "2px 6px",
           }}>
             <strong style={{ color: isDark ? "#ededed" : "#171717" }}>
               {note.text}
@@ -4343,8 +4354,9 @@ export const Deployment = ({ config, benchmarks, agenticLink }) => {
             fontSize: "12px",
             color: isDark ? "#a1a1a1" : "#6b6b6b",
             display: "flex",
+            flexWrap: "wrap",
             alignItems: "center",
-            gap: "6px",
+            gap: "2px 6px",
           }}
         >
           <span>Need to go beyond the verified matrix?</span>
@@ -4401,7 +4413,7 @@ export const Deployment = ({ config, benchmarks, agenticLink }) => {
               cursor: "pointer",
               fontSize: "12px",
               fontWeight: 600,
-              whiteSpace: "nowrap",
+              textAlign: "left",
               display: "inline-flex",
               alignItems: "center",
               gap: "4px",
@@ -4412,6 +4424,7 @@ export const Deployment = ({ config, benchmarks, agenticLink }) => {
           </button>
         </div>
       )}
+      </div>
 
       {/* cURL modal */}
       {modal === "curl" && (
@@ -4586,7 +4599,7 @@ export const Deployment = ({ config, benchmarks, agenticLink }) => {
                 </button>
               </div>
               <div className="sg-modal-body">
-              <p style={{ fontSize: 11, lineHeight: 1.65, opacity: 0.7, margin: "0 0 12px" }}>
+              <p style={{ fontSize: 11, lineHeight: 1.65, color: isDark ? "#a1a1a1" : "#525252", margin: "0 0 12px" }}>
                 For <code>{selSummary}</code>. Start the server with the Deploy command above, then run these against it.
               </p>
 
@@ -4666,7 +4679,7 @@ export const Deployment = ({ config, benchmarks, agenticLink }) => {
                     </div>
                     <pre className="sg-cmd-pre" style={s.commandPre}>{speedCmd}</pre>
                   </div>
-                  <p style={{ fontSize: 11, opacity: 0.7, margin: "0 0 4px" }}>
+                  <p style={{ fontSize: 11, color: isDark ? "#a1a1a1" : "#525252", margin: "0 0 4px" }}>
                     One command: switch the concurrency chip (or edit <code>--max-concurrency</code>) to reproduce each Speed column.
                   </p>
                 </div>

@@ -195,7 +195,8 @@ export const CommunityNotes = () => {
   const accent = isDark ? "#FDBA74" : "#C2410C";
   const danger = isDark ? "#fca5a5" : "#b91c1c";
   const button = {
-    padding: "5px 10px", border: `1px solid ${isDark ? "#4b5563" : "#d1d5db"}`, borderRadius: "4px",
+    minHeight: "26px", boxSizing: "border-box", padding: "0 10px",
+    border: `1px solid ${isDark ? "#4b5563" : "#d1d5db"}`, borderRadius: "4px",
     background: isDark ? "#1f2937" : "#fff", color: text, fontSize: "12px", fontWeight: 500,
     lineHeight: "1",
     fontVariantNumeric: "tabular-nums",
@@ -221,7 +222,8 @@ export const CommunityNotes = () => {
     background: isDark ? "#111827" : "#fff", color: isDark ? "#e5e7eb" : "#111827",
   };
   const chip = {
-    display: "inline-block", fontSize: "11px", padding: "0 6px", marginRight: "4px",
+    display: "inline-flex", alignItems: "center", fontSize: "11px", lineHeight: 1.2,
+    padding: "3px 7px", marginRight: 0,
     border: `1px solid ${line}`, borderRadius: "8px", color: muted,
   };
   const card = {
@@ -327,7 +329,7 @@ export const CommunityNotes = () => {
     const parts = body.split(/```[^\n]*\n?/);
     const visible = clamp ? parts.slice(0, 1).map((p) => (p.length > 280 ? `${p.slice(0, 280)}…` : p)) : parts;
     return visible.map((p, i) => (i % 2 === 1
-      ? <pre key={i} style={{ whiteSpace: "pre-wrap", wordBreak: "break-word", fontSize: "12px", padding: "8px", margin: "6px 0", borderRadius: "4px", background: isDark ? "#0b1220" : "#f9fafb", border: `1px solid ${line}` }}>{p.replace(/\n$/, "")}</pre>
+      ? <pre key={i} style={{ whiteSpace: "pre-wrap", wordBreak: "break-word", fontSize: "12px", padding: "8px", margin: "6px 0", borderRadius: "4px", background: isDark ? "#0b1220" : "#f9fafb", color: text, border: `1px solid ${line}` }}>{p.replace(/\n$/, "")}</pre>
       : p.trim() && <div key={i} style={{ whiteSpace: "pre-wrap", wordBreak: "break-word", margin: "4px 0" }}>{p.trim()}</div>));
   };
   const statusLine = (n) => {
@@ -342,15 +344,15 @@ export const CommunityNotes = () => {
     const long = n.body.includes("```") || n.body.length > 280;
     return (
       <div key={n.id} style={{ ...card, marginTop: "10px" }}>
-        <div style={{ display: "flex", alignItems: "center", gap: "6px", fontSize: "12px", color: muted }}>
-          {n.author.avatarUrl && <img src={n.author.avatarUrl} alt="" width="16" height="16" style={{ borderRadius: "50%", margin: 0, display: "inline-block" }} />}
-          <a href={`https://github.com/${n.author.login}`} target="_blank" rel="noopener noreferrer nofollow" style={{ color: muted }}>@{n.author.login}</a>
-          <span>· {String(n.createdAt).slice(0, 10)}</span>
-          {n.sglangVersion && <span>· SGLang {n.sglangVersion}</span>}
+        <div style={{ display: "flex", flexWrap: "wrap", alignItems: "center", gap: "2px 6px", fontSize: "12px", color: muted }}>
+          {n.author.avatarUrl && <img src={n.author.avatarUrl} alt="" width="16" height="16" style={{ borderRadius: "50%", margin: 0, display: "inline-block", flexShrink: 0 }} />}
+          <a href={`https://github.com/${n.author.login}`} target="_blank" rel="noopener noreferrer nofollow" style={{ color: muted, textDecoration: "none", overflowWrap: "anywhere" }}>@{n.author.login}</a>
+          <span style={{ whiteSpace: "nowrap" }}>· {String(n.createdAt).slice(0, 10)}</span>
+          {n.sglangVersion && <span style={{ whiteSpace: "nowrap" }}>· SGLang {n.sglangVersion}</span>}
         </div>
         <div style={{ fontWeight: 600, fontSize: "14px", margin: "4px 0" }}>{n.title}</div>
         {statusLine(n)}
-        <div style={{ marginBottom: "4px" }}>
+        <div style={{ display: "flex", flexWrap: "wrap", gap: "4px", marginBottom: "6px" }}>
           {Object.keys(n.tags || {}).length
             ? Object.entries(n.tags).map(([k, v]) => <span key={k} style={chip}>{v}</span>)
             : <span style={chip}>Whole page</span>}
@@ -420,8 +422,8 @@ export const CommunityNotes = () => {
         <input style={{ ...field, maxWidth: "220px" }} aria-label="SGLang version" maxLength={40}
           placeholder={f.body.includes("```") ? "SGLang version (required)" : "SGLang version (optional)"}
           value={f.version} onChange={(e) => set({ version: e.target.value })} />
-        <label style={{ display: "flex", gap: "6px", alignItems: "flex-start", fontSize: "12px", color: muted }}>
-          <input type="checkbox" checked={f.license} onChange={(e) => set({ license: e.target.checked })} />
+        <label style={{ display: "flex", gap: "6px", alignItems: "flex-start", fontSize: "12px", lineHeight: 1.45, color: muted }}>
+          <input type="checkbox" style={{ marginTop: "2px", flexShrink: 0 }} checked={f.license} onChange={(e) => set({ license: e.target.checked })} />
           <span>I license this note under Apache-2.0, and SGLang may edit it or fold it into an official recipe. It is published after review.</span>
         </label>
         {f.error && <div style={{ color: danger, fontSize: "12px" }}>{f.error}</div>}
@@ -457,7 +459,7 @@ export const CommunityNotes = () => {
   // A bordered panel: a header that toggles it, then (open) the filters, the
   // form and a list that scrolls inside a fixed height instead of growing the page.
   return (
-    <div style={{ border: `1px solid ${line}`, borderRadius: "8px", color: text, background: isDark ? "#0b1220" : "#fafafa" }}>
+    <div className="not-prose sg-community-notes" style={{ border: `1px solid ${line}`, borderRadius: "8px", color: text, background: isDark ? "#0b1220" : "#fafafa", lineHeight: 1.5 }}>
       <div style={{ display: "flex", gap: "8px", alignItems: "center", flexWrap: "wrap", padding: "10px 14px" }}>
         <button type="button" onClick={() => setOpen(!open)} aria-expanded={open}
           style={{ background: "none", border: "none", padding: 0, cursor: "pointer", color: text, fontSize: "14px", display: "inline-flex", gap: "6px", alignItems: "center" }}>
@@ -492,20 +494,24 @@ export const CommunityNotes = () => {
       {error && <div style={{ color: danger, fontSize: "12px", padding: "0 14px 8px" }}>{error}</div>}
       {open && (
         <div style={{ borderTop: `1px solid ${line}`, padding: "10px 14px 14px" }}>
-          <div style={{ display: "flex", gap: "6px", flexWrap: "wrap", alignItems: "center" }}>
-            {toggle("setup", scope, pickScope, `This setup (${forSetup.length})`)}
-            {toggle("page", scope, pickScope, `Whole page (${notes.length})`)}
-            <span style={{ width: "8px" }} />
-            {toggle("top", sort, pickSort, "Top")}
-            {toggle("new", sort, pickSort, "New")}
+          <div style={{ display: "flex", gap: "6px 14px", flexWrap: "wrap", alignItems: "center" }}>
+            <div style={{ display: "inline-flex", gap: "6px", flexWrap: "wrap", alignItems: "center" }}>
+              {toggle("setup", scope, pickScope, `This setup (${forSetup.length})`)}
+              {toggle("page", scope, pickScope, `Whole page (${notes.length})`)}
+            </div>
+            <div style={{ display: "inline-flex", gap: "6px", alignItems: "center" }}>
+              {toggle("top", sort, pickSort, "Top")}
+              {toggle("new", sort, pickSort, "New")}
+            </div>
           </div>
           {scope === "setup" && setupTags.length > 0 && (
-            <div style={{ fontSize: "12px", color: muted, marginTop: "8px" }}>
-              Setup selected in Deployment: {setupTags.map((v) => <span key={v} style={chip}>{v}</span>)}
+            <div style={{ display: "flex", flexWrap: "wrap", alignItems: "center", gap: "4px", fontSize: "12px", color: muted, marginTop: "8px" }}>
+              <span>Setup selected in Deployment:</span>
+              {setupTags.map((v) => <span key={v} style={chip}>{v}</span>)}
             </div>
           )}
           {form && renderForm()}
-          <div style={{ maxHeight: "480px", overflowY: "auto", marginTop: "2px", paddingRight: "4px" }}>
+          <div className="sg-community-list" style={{ maxHeight: "480px", overflowY: "auto", marginTop: "2px" }}>
             {shown.slice(0, limit).map(renderNote)}
             {rest > 0 && (
               <div style={{ textAlign: "center", marginTop: "10px" }}>

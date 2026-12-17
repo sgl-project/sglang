@@ -314,7 +314,7 @@ export const Qwen38MambaRatioCalculator = () => {
   const codeBoxStyle = {
     flex: "1 1 auto",
     minWidth: 0,
-    padding: "1px 0 0",
+    padding: 0,
     margin: 0,
     border: 0,
     background: "transparent",

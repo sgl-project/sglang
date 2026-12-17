@@ -2451,8 +2451,8 @@ export const Playground = ({ config }) => {
       display: "inline-flex", alignItems: "center",
       fontFamily: "'Menlo', 'Monaco', 'Courier New', monospace",
       fontSize: "11px", fontWeight: 500, lineHeight: "1.2",
-      minHeight: "23px",
-      padding: "4px 8px 2px",
+      minHeight: "26px",
+      padding: "3px 8px",
       borderRadius: "5px",
       background: isDark ? "#181818" : "#f5f5f5",
       border: `1px solid ${isDark ? "#323232" : "#e5e5e5"}`,
@@ -2486,7 +2486,7 @@ export const Playground = ({ config }) => {
       fontVariantNumeric: "tabular-nums",
       color: isDark ? "#ededed" : "#171717",
       minWidth: "24px",
-      textAlign: "right",
+      textAlign: "left",
       whiteSpace: "nowrap",
     },
     field: {
@@ -2508,7 +2508,7 @@ export const Playground = ({ config }) => {
       borderRadius: "6px",
       fontSize: "12px",
       cursor: "pointer",
-      lineHeight: "1",
+      lineHeight: "1.25",
     },
     rowFlex: { display: "flex", flexWrap: "wrap", gap: "6px", alignItems: "center", flex: 1, minWidth: 0 },
     subRow: { display: "flex", flexWrap: "wrap", alignItems: "center", gap: "10px", minWidth: 0 },
@@ -2544,7 +2544,7 @@ export const Playground = ({ config }) => {
     },
     chipDisabled: { cursor: "not-allowed", opacity: isDark ? 0.42 : 0.52 },
     commandWrap: {
-      position: "relative",
+      position: "relative", minWidth: 0, maxWidth: "100%", boxSizing: "border-box",
       background: isDark ? "#181818" : "#f5f5f5",
       borderRadius: "6px",
       border: `1px solid ${isDark ? "#323232" : "#e5e5e5"}`,
@@ -2603,20 +2603,20 @@ export const Playground = ({ config }) => {
       display: "block",
       background: isDark ? "rgba(16,185,129,0.15)" : "rgba(16,185,129,0.18)",
       color: isDark ? "#6ee7b7" : "#065f46",
-      borderLeft: `3px solid #10b981`,
-      paddingLeft: "8px", marginLeft: "-8px",
+      boxShadow: "inset 3px 0 0 #10b981",
+      paddingInline: "8px", marginInline: "-8px",
     },
     diffLineRemoved: {
       display: "block",
       background: isDark ? "rgba(239,68,68,0.12)" : "rgba(239,68,68,0.10)",
       color: isDark ? "#fca5a5" : "#991b1b",
-      borderLeft: `3px solid #ef4444`,
-      paddingLeft: "8px", marginLeft: "-8px",
+      boxShadow: "inset 3px 0 0 #ef4444",
+      paddingInline: "8px", marginInline: "-8px",
     },
     // Three-state badge — matches _deployment.jsx's verified / in-progress / unverified badge.
     badge: (status) => ({
       display: "inline-flex", alignItems: "center", gap: "6px",
-      padding: "2px 8px", borderRadius: "10px",
+      padding: "3px 8px", borderRadius: "10px",
       background: {
         verified:      isDark ? "#0f2e22" : "#d1fae5",
         "in-progress": isDark ? "#1e3a8a" : "#dbeafe",
@@ -2627,7 +2627,7 @@ export const Playground = ({ config }) => {
         "in-progress": isDark ? "#bfdbfe" : "#1e40af",
         unverified:    isDark ? "#fde68a" : "#92400e",
       }[verifyStatusOf(status)],
-      fontSize: "11px", fontWeight: 600, whiteSpace: "nowrap",
+      fontSize: "11px", fontWeight: 600, lineHeight: "16px", whiteSpace: "nowrap",
     }),
     badgeDot: (status) => ({
       width: "8px", height: "8px", borderRadius: "50%",
@@ -2639,7 +2639,7 @@ export const Playground = ({ config }) => {
       padding: "3px 10px",
       borderWidth: "1px", borderStyle: "solid",
       borderRadius: "6px",
-      fontSize: "11px", fontWeight: 500, lineHeight: "1.4", cursor: "pointer",
+      fontSize: "11px", fontWeight: 500, lineHeight: "16px", cursor: "pointer",
       display: "inline-flex", alignItems: "center", gap: "5px",
       whiteSpace: "nowrap",
     },
@@ -2716,9 +2716,9 @@ export const Playground = ({ config }) => {
       display: "grid", gridTemplateColumns: "repeat(auto-fit, minmax(220px, 1fr))",
       gap: "10px 12px",
     },
-    formField: { display: "flex", flexDirection: "column", gap: "5px" },
+    formField: { display: "flex", flexDirection: "column", justifyContent: "space-between", gap: "5px" },
     formLabel: {
-      display: "flex", justifyContent: "space-between", alignItems: "baseline", gap: "8px",
+      display: "flex", justifyContent: "space-between", alignItems: "center", gap: "8px",
       fontSize: "12px", fontWeight: 500, lineHeight: "1.4", color: isDark ? "#ededed" : "#171717",
     },
     formKeyBadge: {
@@ -2727,7 +2727,7 @@ export const Playground = ({ config }) => {
       color: isDark ? "#a1a1a1" : "#6b6b6b",
     },
     formInput: {
-      padding: "9px 10px 5px", fontSize: "13px", lineHeight: "1.4",
+      padding: "7px 10px", fontSize: "13px", lineHeight: "1.4",
       border: `1px solid ${isDark ? "#3f3f3f" : "#d4d4d4"}`,
       borderRadius: "6px",
       background: isDark ? "#181818" : "#fff",
@@ -2757,11 +2757,11 @@ export const Playground = ({ config }) => {
       display: "inline-grid", gridAutoFlow: "column", gridAutoColumns: "1fr", gap: "8px",
     },
     modalActionBtn: {
-      padding: "7px 14px 5px", fontSize: "13px", lineHeight: "1.4", justifyContent: "center",
+      padding: "6px 14px", fontSize: "13px", lineHeight: "1.4", justifyContent: "center",
     },
     primaryBtn: {
       display: "inline-flex", alignItems: "center", justifyContent: "center",
-      padding: "7px 14px 5px",
+      padding: "6px 14px",
       background: "#C54E36",
       color: "white",
       border: "1px solid #C54E36", borderRadius: "6px", cursor: "pointer",
@@ -2852,6 +2852,8 @@ export const Playground = ({ config }) => {
   const [openSelectKey, setOpenSelectKey] = useState(null);
   const [openSelectActiveIdx, setOpenSelectActiveIdx] = useState(0);
   const [openSelectAlignEnd, setOpenSelectAlignEnd] = useState(false);
+  const [openSelectPlaceTop, setOpenSelectPlaceTop] = useState(false);
+  const [openSelectMenuMaxH, setOpenSelectMenuMaxH] = useState(240);
   const selectWrapRefs = useRef({});
   const selectTriggerRefs = useRef({});
   const scrollBehavior = () =>
@@ -2952,7 +2954,7 @@ export const Playground = ({ config }) => {
     if (el && !el.open) {
       try { el.showModal(); } catch { /* already open or unsupported */ }
       const firstField = el.querySelector("input.sg-command-input, input:not([type=\x27hidden\x27]), textarea");
-      if (firstField) firstField.focus();
+      if (firstField) firstField.focus({ preventScroll: true });
     }
   };
 
@@ -3457,9 +3459,9 @@ export const Playground = ({ config }) => {
     }
     if (name === "close") {
       return (
-        <svg {...svgProps} width="14" height="14" style={{ display: "block" }}>
-          <line x1="18" y1="6" x2="6" y2="18" />
-          <line x1="6" y1="6" x2="18" y2="18" />
+        <svg {...svgProps} width="14" height="14" viewBox="0 0 14 14" strokeWidth="1.75" style={{ display: "block" }}>
+          <line x1="10.5" y1="3.5" x2="3.5" y2="10.5" />
+          <line x1="3.5" y1="3.5" x2="10.5" y2="10.5" />
         </svg>
       );
     }
@@ -3610,8 +3612,16 @@ export const Playground = ({ config }) => {
         const rect = trigger.getBoundingClientRect();
         const estimatedWidth = Math.max(rect.width, 180);
         setOpenSelectAlignEnd(rect.left + estimatedWidth > window.innerWidth - 16 && rect.right >= estimatedWidth);
+        const spaceBelow = window.innerHeight - rect.bottom - 12;
+        const spaceAbove = rect.top - 12;
+        const estH = Math.min(240, items.length * 32 + 10);
+        const placeTop = spaceBelow < estH && spaceAbove > spaceBelow;
+        setOpenSelectPlaceTop(placeTop);
+        setOpenSelectMenuMaxH(Math.max(88, Math.min(240, Math.floor(placeTop ? spaceAbove : spaceBelow))));
       } else {
         setOpenSelectAlignEnd(false);
+        setOpenSelectPlaceTop(false);
+        setOpenSelectMenuMaxH(240);
       }
       setOpenSelectActiveIdx(items[idx] && !items[idx].disabled ? idx : findNextEnabled(-1, 1));
       setOpenSelectKey(selectKey);
@@ -3682,6 +3692,8 @@ export const Playground = ({ config }) => {
             role="listbox"
             className="sg-command-select-menu"
             data-align={openSelectAlignEnd ? "end" : undefined}
+            data-placement={openSelectPlaceTop ? "top" : "bottom"}
+            style={{ maxHeight: `${openSelectMenuMaxH}px` }}
           >
             {items.map((c, i) => {
               const active = i === idx;
@@ -3780,6 +3792,7 @@ export const Playground = ({ config }) => {
   );
   return (
     <div style={s.container} className="not-prose sg-command-visualizer" data-sg-playground="true">
+      <div className="sg-visualizer-flow" style={{ display: "flex", flexDirection: "column", gap: "8px" }}>
       <div className="sg-pg-controls" style={s.cardStack}>
       {/* Inherited base summary */}
       <div className="sg-pg-base" style={s.baseStrip}>
@@ -4045,14 +4058,14 @@ export const Playground = ({ config }) => {
       {pdRouter && routerText && (
         <div className="sg-pg-cmd-card" style={s.card}>
           <div style={s.title}>Router</div>
-          <div style={{ fontSize: 11, opacity: 0.7, margin: "0 0 6px" }}>
+          <div style={{ fontSize: 11, color: isDark ? "#a1a1a1" : "#525252", margin: "0 0 6px" }}>
             Run after both roles are up. Substitute <code>{"<prefill-host>"}</code> /{" "}
             <code>{"<decode-host>"}</code> with reachable hosts (both <code>127.0.0.1</code>{" "}
             on a same-host deployment). Client traffic (cURL) targets this router.
           </div>
           <div style={s.commandWrap}>
-            <div style={s.commandHeader}>
-              <div style={{ fontSize: 11, opacity: 0.7 }}>Port {pdRouter.port}</div>
+            <div style={{ ...s.commandHeader, paddingLeft: "16px" }}>
+              <div style={{ fontSize: 11, fontWeight: 600, color: isDark ? "#a1a1a1" : "#525252" }}>Port {pdRouter.port}</div>
               <button
                 type="button"
                 className="sg-command-action-btn"
@@ -4068,6 +4081,7 @@ export const Playground = ({ config }) => {
           </div>
         </div>
       )}
+      </div>
 
       {/* cURL modal — native <dialog> in top layer (escapes @container) */}
       {modal === "curl" && (
@@ -4085,7 +4099,7 @@ export const Playground = ({ config }) => {
           </div>
           <div className="sg-modal-body">
           <div style={s.commandWrap}>
-            <div style={s.commandHeader}>
+            <div style={{ ...s.commandHeader, paddingLeft: "16px" }}>
               <span style={{ fontFamily: "'Menlo', 'Monaco', 'Courier New', monospace", fontSize: 11, fontWeight: 600, color: isDark ? "#a1a1a1" : "#6b6b6b" }}>
                 {curlEndpointLabel}
               </span>
@@ -4312,7 +4326,7 @@ export const Playground = ({ config }) => {
               onChange={(e) => setSubmitDraft({ ...submitDraft, notes: e.target.value })}
             />
 
-            <p style={{ fontSize: 11, lineHeight: 1.65, opacity: 0.7, marginTop: 10, marginBottom: 0 }}>
+            <p style={{ fontSize: 11, lineHeight: 1.65, color: isDark ? "#a1a1a1" : "#525252", marginTop: 10, marginBottom: 0 }}>
               This button opens a pre-filled GitHub issue using the{" "}
               <code>3-playground-verified-cell.yml</code> template. A
               maintainer with the listed hardware will review and convert it

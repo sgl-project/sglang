@@ -56,6 +56,20 @@ export const SpecBundleDeployment = () => {
 
   const [values, setValues] = useState(getInitialState);
   const [isDark, setIsDark] = useState(false);
+  const [copied, setCopied] = useState(false);
+  const copyTimerRef = useRef(null);
+  useEffect(() => () => { if (copyTimerRef.current) clearTimeout(copyTimerRef.current); }, []);
+  const handleCopyCommand = () => {
+    const text = generateCommand();
+    const mark = () => {
+      setCopied(true);
+      if (copyTimerRef.current) clearTimeout(copyTimerRef.current);
+      copyTimerRef.current = setTimeout(() => setCopied(false), 1800);
+    };
+    if (navigator.clipboard && navigator.clipboard.writeText) {
+      navigator.clipboard.writeText(text).then(mark).catch(() => {});
+    }
+  };
 
   // Detect dark mode
   useEffect(() => {
@@ -125,11 +139,12 @@ export const SpecBundleDeployment = () => {
   const containerStyle = { maxWidth: '900px', margin: '0 auto', display: 'flex', flexDirection: 'column', gap: '8px' };
   const sectionCardStyle = { border: `1px solid ${borderCol}`, borderRadius: '8px', background: isDark ? '#242424' : '#ffffff', overflow: 'hidden' };
   const sectionHeadingStyle = {
-    padding: '7px 12px',
+    padding: '8px 12px',
     borderBottom: `1px solid ${borderCol}`,
     background: isDark ? '#1e1e20' : '#fafafa',
     fontSize: '11px',
     fontWeight: 600,
+    lineHeight: '1.25',
     letterSpacing: '0.04em',
     textTransform: 'uppercase',
     color: isDark ? '#a1a1a1' : '#6b6b6b',
@@ -139,7 +154,7 @@ export const SpecBundleDeployment = () => {
   const standaloneCardStyle = { ...cardStyle, border: `1px solid ${borderCol}`, borderRadius: '8px', background: isDark ? '#242424' : '#ffffff' };
   const titleStyle = { fontSize: '12.5px', fontWeight: '600', minWidth: '148px', flexShrink: 0, color: isDark ? '#ededed' : '#171717', paddingTop: '5px', lineHeight: '1.35' };
   const contentStyle = { flex: 1, minWidth: 0 };
-  const itemsStyle = { display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(220px, 1fr))', gap: '6px', alignItems: 'stretch' };
+  const itemsStyle = { display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(min(100%, 220px), 1fr))', gap: '6px', alignItems: 'stretch' };
   const labelBaseStyle = { padding: '6px 10px', border: `1px solid ${isDark ? '#3f3f3f' : '#d4d4d4'}`, borderRadius: '6px', cursor: 'pointer', display: 'inline-flex', flexDirection: 'column', alignItems: 'center', justifyContent: 'center', fontWeight: '500', fontSize: '12.5px', userSelect: 'none', minWidth: '45px', textAlign: 'center', background: isDark ? '#181818' : '#ffffff', color: isDark ? '#ededed' : '#171717' };
   const checkedStyle = { background: '#C54E36', color: 'white', borderColor: '#C54E36' };
   const subtitleStyle = { display: 'block', fontSize: '10.5px', marginTop: '1px', lineHeight: '1.25', opacity: 1 };
@@ -155,12 +170,15 @@ export const SpecBundleDeployment = () => {
         : part
     );
   };
-  const inputLabelStyle = { fontSize: '12.5px', fontWeight: '500', minWidth: '148px', flexShrink: 0, color: isDark ? '#ededed' : '#171717', paddingTop: '8px', lineHeight: '1.35', cursor: 'pointer' };
+  const inputLabelStyle = { fontSize: '12.5px', fontWeight: '500', minWidth: '148px', flexShrink: 0, color: isDark ? '#ededed' : '#171717', paddingTop: '9px', lineHeight: '1.35', cursor: 'pointer' };
   const inputContentStyle = { flex: 1, minWidth: 0, display: 'flex', flexDirection: 'column' };
-  const inputStyle = { padding: '8px 10px', border: `1px solid ${isDark ? '#3f3f3f' : '#d4d4d4'}`, borderRadius: '6px', fontSize: '13px', background: isDark ? '#181818' : '#ffffff', color: isDark ? '#ededed' : '#171717', width: '100%', boxSizing: 'border-box' };
+  const inputStyle = { padding: '8px 10px', border: `1px solid ${isDark ? '#3f3f3f' : '#d4d4d4'}`, borderRadius: '6px', fontSize: '13px', lineHeight: '1.4', background: isDark ? '#181818' : '#ffffff', color: isDark ? '#ededed' : '#171717', width: '100%', boxSizing: 'border-box' };
   const textareaStyle = { ...inputStyle, minHeight: '64px', resize: 'vertical' };
   const descStyle = { color: isDark ? '#a1a1a1' : '#6b6b6b', marginTop: '4px', fontSize: '11px', lineHeight: '1.45' };
-  const commandDisplayStyle = { flex: 1, minWidth: 0, padding: '12px 14px', background: isDark ? '#141415' : '#f5f5f5', borderRadius: '6px', fontFamily: "'Menlo', 'Monaco', 'Courier New', monospace", fontSize: '12px', lineHeight: '1.5', color: isDark ? '#ededed' : '#171717', whiteSpace: 'pre-wrap', overflowX: 'auto', margin: 0, border: `1px solid ${borderCol}` };
+  const commandWrapStyle = { flex: 1, minWidth: 0, background: isDark ? '#141415' : '#f5f5f5', borderRadius: '6px', border: `1px solid ${borderCol}`, overflow: 'hidden' };
+  const commandHeaderStyle = { display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: '8px', padding: '6px 8px 6px 14px', borderBottom: `1px solid ${borderCol}`, background: isDark ? '#1e1e20' : '#fafafa' };
+  const commandDisplayStyle = { padding: '12px 14px', fontFamily: "'Menlo', 'Monaco', 'Courier New', monospace", fontSize: '12px', lineHeight: '1.5', color: isDark ? '#ededed' : '#171717', whiteSpace: 'pre-wrap', overflowX: 'auto', margin: 0 };
+  const copyBtnStyle = { padding: '3px 10px', borderWidth: '1px', borderStyle: 'solid', borderRadius: '6px', fontSize: '11px', fontWeight: 500, lineHeight: '16px', cursor: 'pointer', display: 'inline-flex', alignItems: 'center', gap: '5px' };
 
   const displayOptions = getDisplayOptions();
   const commonItems = (displayOptions.common && displayOptions.common.items) || [];
@@ -229,8 +247,8 @@ export const SpecBundleDeployment = () => {
   return (
     <div style={containerStyle} className="not-prose sg-command-visualizer sg-specbundle">
       {displayOptions.mode && (
-        <div style={standaloneCardStyle} className="sg-specbundle-card">
-          <div style={titleStyle} className="sg-specbundle-label">{displayOptions.mode.title}</div>
+        <div style={{ ...standaloneCardStyle, alignItems: 'center' }} className="sg-specbundle-card">
+          <div style={{ ...titleStyle, paddingTop: 0 }} className="sg-specbundle-label">{displayOptions.mode.title}</div>
           <div style={{ ...contentStyle, ...itemsStyle }}>
             {displayOptions.mode.items.map(item => {
               const isChecked = values[displayOptions.mode.name] === item.id;
@@ -268,8 +286,36 @@ export const SpecBundleDeployment = () => {
       )}
 
       <div style={standaloneCardStyle} className="sg-specbundle-card">
-        <div style={titleStyle} className="sg-specbundle-label">Generated Command</div>
-        <pre style={commandDisplayStyle}>{generateCommand()}</pre>
+        <div style={{ ...titleStyle, display: 'flex', alignItems: 'center', minHeight: '36px', paddingTop: 0 }} className="sg-specbundle-label">Generated Command</div>
+        <div style={commandWrapStyle}>
+          <div style={commandHeaderStyle}>
+            <span style={{ fontSize: '11px', fontWeight: 600, color: isDark ? '#a1a1a1' : '#6b6b6b' }}>Shell</span>
+            <button
+              type="button"
+              className="sg-command-action-btn"
+              data-copied={copied ? 'true' : undefined}
+              style={copyBtnStyle}
+              onClick={handleCopyCommand}
+            >
+              <span style={{ display: 'inline-grid', alignItems: 'center', justifyItems: 'center' }}>
+                <span style={{ gridArea: '1 / 1', display: 'inline-flex', alignItems: 'center', gap: '5px', visibility: copied ? 'hidden' : 'visible' }} aria-hidden={copied ? 'true' : undefined}>
+                  <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.85" strokeLinecap="round" strokeLinejoin="round" style={{ display: 'block', flexShrink: 0 }} aria-hidden="true">
+                    <rect x="9" y="9" width="12" height="12" rx="2.5" />
+                    <path d="M15 5v-.25A2.75 2.75 0 0 0 12.25 2h-7.5A2.75 2.75 0 0 0 2 4.75v7.5A2.75 2.75 0 0 0 4.75 15H5" />
+                  </svg>
+                  <span>Copy</span>
+                </span>
+                <span style={{ gridArea: '1 / 1', display: 'inline-flex', alignItems: 'center', gap: '5px', visibility: copied ? 'visible' : 'hidden' }} aria-hidden={!copied ? 'true' : undefined}>
+                  <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.1" strokeLinecap="round" strokeLinejoin="round" style={{ display: 'block', flexShrink: 0 }} aria-hidden="true">
+                    <path d="M20 6 9 17l-5-5" />
+                  </svg>
+                  <span>Copied</span>
+                </span>
+              </span>
+            </button>
+          </div>
+          <pre className="sg-cmd-pre" style={commandDisplayStyle}>{generateCommand()}</pre>
+        </div>
       </div>
     </div>
   );

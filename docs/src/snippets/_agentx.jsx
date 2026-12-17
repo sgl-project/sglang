@@ -655,15 +655,15 @@ export const AgentX = ({ data: input }) => {
       fontSize: "12px", fontWeight: 500, background: isDark ? "#181818" : "#fafafa", color: ink,
       textAlign: "left", lineHeight: 1,
     } : {
-      display: "inline-flex", flexDirection: "column", alignItems: "flex-start", gap: "2px",
-      padding: "4px 10px", borderWidth: "1px", borderStyle: "solid", borderRadius: "6px",
+      display: "inline-flex", flexDirection: "column", alignItems: "flex-start", justifyContent: "center", gap: "2px",
+      minHeight: "28px", padding: "5px 10px", boxSizing: "border-box", borderWidth: "1px", borderStyle: "solid", borderRadius: "6px",
       cursor: "pointer", fontSize: "12px", fontWeight: 500,
       ...(on ? { background: "#C54E36", borderColor: "#C54E36", color: "#ffffff" } : {}),
       textAlign: "left", lineHeight: 1.25,
     }),
     deployChip: (on) => ({
       display: "flex", flexDirection: "column", alignItems: "flex-start", gap: "2px",
-      width: "100%", padding: "6px 11px", borderWidth: "1px", borderStyle: "solid",
+      width: "100%", padding: "5px 11px", borderWidth: "1px", borderStyle: "solid",
       borderRadius: "6px", cursor: "pointer", fontSize: "12px", fontWeight: 500,
       ...(on ? { background: "#C54E36", borderColor: "#C54E36", color: "#ffffff" } : {}),
       textAlign: "left", lineHeight: 1.35,
@@ -702,7 +702,7 @@ export const AgentX = ({ data: input }) => {
       flexWrap: "wrap", gap: "8px 12px", padding: "9px 12px",
       background: isDark ? "#242424" : "#ffffff", borderBottom: `1px solid ${border}`,
     },
-    winTokens: { display: "flex", flexWrap: "wrap", alignItems: "center", gap: "5px", flex: "1 1 0%", minWidth: "180px" },
+    winTokens: { display: "flex", flexWrap: "wrap", alignItems: "center", gap: "5px", flex: "1 1 0%", minWidth: 0 },
     winToken: {
       display: "inline-flex", alignItems: "center", minHeight: "26px", padding: "3px 7px", borderRadius: "5px",
       fontSize: "11px", fontWeight: 500, fontFamily: mono, lineHeight: 1, boxSizing: "border-box",
@@ -722,9 +722,9 @@ export const AgentX = ({ data: input }) => {
     }),
     segNum: (on) => ({
       display: "inline-flex", alignItems: "center", justifyContent: "center",
-      width: "16px", height: "16px", padding: 0, boxSizing: "border-box",
+      width: "18px", height: "18px", padding: 0, boxSizing: "border-box",
       borderRadius: "4px", flexShrink: 0,
-      fontSize: "10.5px", fontWeight: 700, lineHeight: 1,
+      fontSize: "11px", fontWeight: 700, lineHeight: "18px",
       background: on ? "rgba(0, 0, 0, 0.22)" : isDark ? "rgba(255, 255, 255, 0.08)" : "rgba(0, 0, 0, 0.07)",
       color: on ? "#ffffff" : isDark ? muted : "#525252",
     }),
@@ -1113,9 +1113,9 @@ export const AgentX = ({ data: input }) => {
                   }}
                 >
                   <span style={S.segNum(isSelected)}>
-                    <span style={{ display: "block", lineHeight: 1, fontWeight: 700, transform: "translateY(1px)" }}>{i + 1}</span>
+                    <span style={{ display: "block", lineHeight: "16px", fontWeight: 700 }}>{i + 1}</span>
                   </span>
-                  <span style={{ transform: "translateY(0.5px)" }}>{t.label}</span>
+                  <span>{t.label}</span>
                 </button>
               );
             })}
