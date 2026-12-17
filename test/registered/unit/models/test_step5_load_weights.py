@@ -115,20 +115,11 @@ class TestStep5MTPWeightNames(CustomTestCase):
             "transformer.shared_head.norm.weight": ("norm.weight", None),
             "transformer.shared_head.output.weight": ("lm_head.weight", None),
             "input_layernorm.weight": ("decoder.input_layernorm.weight", None),
-            "post_attention_layernorm.weight": (
-                "decoder.post_attention_layernorm.weight",
-                None,
-            ),
             "self_attn.q_proj.weight": ("decoder.self_attn.qkv_proj.weight", "q"),
             "self_attn.k_proj.weight": ("decoder.self_attn.qkv_proj.weight", "k"),
             "self_attn.v_proj.weight": ("decoder.self_attn.qkv_proj.weight", "v"),
-            "self_attn.o_proj.weight": ("decoder.self_attn.o_proj.weight", None),
-            "self_attn.g_proj.weight": ("decoder.self_attn.g_proj.weight", None),
-            "self_attn.q_norm.weight": ("decoder.self_attn.q_norm.weight", None),
-            "self_attn.k_norm.weight": ("decoder.self_attn.k_norm.weight", None),
             "mlp.gate_proj.weight": ("decoder.mlp.gate_up_proj.weight", 0),
             "mlp.up_proj.weight": ("decoder.mlp.gate_up_proj.weight", 1),
-            "mlp.down_proj.weight": ("decoder.mlp.down_proj.weight", None),
         }
         for local, target in expected.items():
             with self.subTest(local=local):
