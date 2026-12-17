@@ -340,6 +340,7 @@ export const DeepSeekR1BasicDeployment = () => {
         ? 'Conexis/DeepSeek-R1-0528-Channel-INT8'
         : 'deepseek-ai/DeepSeek-R1-0528';
 
+    const notes = [];
     let command = 'python3 -m sglang.launch_server \\\n';
     command += `  --model-path ${modelPath}`;
 
@@ -366,12 +367,13 @@ export const DeepSeekR1BasicDeployment = () => {
     }
 
     if (!isXeon) {
-      command += ' \\\n  --enable-symm-mem # Optional: improves performance, but may be unstable';
+      notes.push('# Optional: --enable-symm-mem improves performance, but may be unstable');
+      command += ' \\\n  --enable-symm-mem';
     }
 
     if (hardware === 'b200' || (hardware === 'mi355x' && quantization === 'fp8')) {
-      command +=
-        ' \\\n  --kv-cache-dtype fp8_e4m3 # Optional: enables fp8 kv cache and fp8 attention kernels to improve performance';
+      notes.push('# Optional: --kv-cache-dtype fp8_e4m3 enables FP8 KV cache and FP8 attention kernels');
+      command += ' \\\n  --kv-cache-dtype fp8_e4m3';
     }
 
     if (hardware === 'b300') {
@@ -402,7 +404,7 @@ export const DeepSeekR1BasicDeployment = () => {
         ' \\\n  --chat-template examples/chat_template/tool_chat_template_deepseekr1.jinja';
     }
 
-    return command;
+    return notes.length ? `${notes.join('\n')}\n${command}` : command;
   };
 
   const getUpdatedValues = (prev, optionName, value) => {
