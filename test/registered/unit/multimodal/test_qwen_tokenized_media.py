@@ -929,25 +929,63 @@ class TestQwenTokenizedMedia(CustomTestCase):
         decode.assert_not_called()
         self.assertEqual(seen, {"videos": [precomputed], "slot_held": False})
 
-    def test_interns1pro_rejects_mixed_videos_in_either_order(self):
-        processor = self._legacy_processor(InternS1_1ImageProcessor, mm_decode_slots=1)
+    def test_a_request_mixing_precomputed_and_raw_videos_decodes_the_raw_ones(self):
+        """Whatever their order, the raw videos decode under one slot and the
+        precomputed ones reach the processor untouched, as on the parent commit."""
         precomputed = {"format": "processor_output"}
-        raw = object()
-        for videos in ([precomputed, raw], [raw, precomputed]):
-            loaded = SimpleNamespace(videos=videos, input_ids=None)
-            with (
-                self.subTest(precomputed_first=videos[0] is precomputed),
-                patch.object(processor, "load_mm_data", AsyncMock(return_value=loaded)),
-                patch.object(processor, "_preprocess_videos", AsyncMock()) as decode,
-                self.assertRaisesRegex(ValueError, "Cannot mix precomputed and raw"),
-            ):
-                asyncio.run(
-                    processor.process_mm_data_async(
-                        [], "", SimpleNamespace(video_data=videos, audio_data=None)
-                    )
-                )
-            decode.assert_not_called()
-            self.assertFalse(processor.media_decode_slots.locked())
+
+        class Stop(Exception):
+            pass
+
+        for processor_cls in (QwenVLImageProcessor, InternS1_1ImageProcessor):
+            for videos in ([precomputed, "raw"], ["raw", precomputed]):
+                with self.subTest(
+                    processor=processor_cls.__name__,
+                    precomputed_first=videos[0] is precomputed,
+                ):
+                    processor = self._legacy_processor(processor_cls, mm_decode_slots=1)
+                    seen = {}
+
+                    async def load_mm_data(*, video_data, **kwargs):
+                        return SimpleNamespace(videos=list(video_data), input_ids=None)
+
+                    async def preprocess_videos(videos):
+                        seen["decoded"] = list(videos)
+                        seen["slot_held"] = processor.media_decode_slots.locked()
+                        return [(video, None) for video in videos]
+
+                    async def process_and_combine(base_output, mm_tokens, **kwargs):
+                        seen["videos"] = base_output.videos
+                        raise Stop
+
+                    with (
+                        patch.object(processor, "load_mm_data", load_mm_data),
+                        patch.object(
+                            processor, "_preprocess_videos", preprocess_videos
+                        ),
+                        patch.object(
+                            processor,
+                            "process_and_combine_mm_data_async",
+                            process_and_combine,
+                        ),
+                        self.assertRaises(Stop),
+                    ):
+                        asyncio.run(
+                            processor.process_mm_data_async(
+                                [],
+                                "",
+                                SimpleNamespace(
+                                    video_data=videos, audio_data=None, rid="r"
+                                ),
+                            )
+                        )
+
+                    # the whole list goes to the video thread; a precomputed item
+                    # passes through preprocess_video_sync unchanged
+                    self.assertEqual(seen["decoded"], videos)
+                    self.assertTrue(seen["slot_held"])
+                    self.assertEqual(seen["videos"], videos)
+                    self.assertFalse(processor.media_decode_slots.locked())
 
     def assert_same_output(self, actual, expected):
         actual, expected = (msgspec.structs.asdict(o) for o in (actual, expected))

@@ -1109,8 +1109,9 @@ class QwenVLImageProcessor(MediaArtifactCacheMixin, SGLangBaseProcessor):
         rid = getattr(request_obj, "rid", "anonymous_rid")
 
         video_metadata = None
-        decodes_videos = bool(base_output.videos) and not isinstance(
-            base_output.videos[0], dict
+        # a precomputed video is already a processor output; the rest still decode
+        decodes_videos = any(
+            not isinstance(video, dict) for video in base_output.videos or ()
         )
         async with (
             self._hold_decode_slot(base_output) if decodes_videos else nullcontext()
