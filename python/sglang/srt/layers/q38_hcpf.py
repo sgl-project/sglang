@@ -119,7 +119,8 @@ def wants(kind, rows) -> bool:
 
 def warm_finalize(comm, top_k, wdtype):
     for npin in {K.NPIN, SLOTS}:
-        K._finalize_module(comm.world_size, top_k, wdtype, npin)
+        for ge in K.ge_variants():
+            K._finalize_module(comm.world_size, top_k, wdtype, npin, ge)
 
 
 def tp_sum(op, x, slot, pub=False):

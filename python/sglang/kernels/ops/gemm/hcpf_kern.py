@@ -241,6 +241,12 @@ class _TpSumFold(TA._Kernel):
 _TP_FOLD: dict = {}
 
 
+def ge_variants():
+    """HCK2 GE variants to compile outside capture: both when SGLANG_Q38_HC_GE is set or A/B'd in q38_ab arms."""
+    k = "SGLANG_Q38_HC_GE"
+    return (False, True) if k in os.environ or k in os.environ.get("SGLANG_Q38_AB_ARMS", "") else (False,)
+
+
 def _tp_fold_fn(rank: int, npin: int, pub: bool = False, ge: bool = False):
     key = (int(rank), int(npin), bool(pub), bool(ge))
     fn = _TP_FOLD.get(key)

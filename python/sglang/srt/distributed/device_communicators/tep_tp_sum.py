@@ -30,7 +30,8 @@ def _fold_pub_ready(rank) -> bool:
     """AR1 x LLHC2: the reduce-only folded TP sum is compiled for every partial-slot count (outside capture)."""
     from sglang.kernels.ops.gemm import hcpf_kern
 
-    return all((int(rank), int(n), True) in hcpf_kern._TP_FOLD for n in _fold_npins())
+    ge = os.environ.get("SGLANG_Q38_HC_GE", "0") == "1"
+    return all((int(rank), int(n), True, ge) in hcpf_kern._TP_FOLD for n in _fold_npins())
 
 
 def pub_mode() -> int:
@@ -121,7 +122,8 @@ def all_reduce(group, x):
             from sglang.kernels.ops.gemm import hcpf_kern
 
             for npin in _fold_npins():
-                hcpf_kern._tp_fold_fn(dist.get_rank(), npin)
+                for ge in hcpf_kern.ge_variants():
+                    hcpf_kern._tp_fold_fn(dist.get_rank(), npin, False, ge)
     if not capturing:
         if pub_on():
             _STATE["op"].compile_pub()
@@ -129,7 +131,8 @@ def all_reduce(group, x):
                 from sglang.kernels.ops.gemm import hcpf_kern
 
                 for npin in _fold_npins():
-                    hcpf_kern._tp_fold_fn(dist.get_rank(), npin, True)
+                    for ge in hcpf_kern.ge_variants():
+                        hcpf_kern._tp_fold_fn(dist.get_rank(), npin, True, ge)
         return None
     x = x.contiguous()
     if x.shape[0] > 16 and x.shape[0] not in _WIDE_LOGGED:
