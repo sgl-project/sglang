@@ -8,6 +8,10 @@ export const KimiK3MambaRatioCalculator = () => {
   const [isDark, setIsDark] = useState(false);
   const [requestLength, setRequestLength] = useState("11264");
   const [copied, setCopied] = useState(false);
+  const copyTimerRef = useRef(null);
+  useEffect(() => () => {
+    if (copyTimerRef.current) clearTimeout(copyTimerRef.current);
+  }, []);
   // Effective serving config; empty until the Playground's first broadcast
   // (the parse below then falls back to the stock defaults: tp8, bf16 KV,
   // fp32 state, extra_buffer, NOSPEC, no DCP).
@@ -151,14 +155,14 @@ export const KimiK3MambaRatioCalculator = () => {
   const baseValid = Number.isFinite(bs.ratio) && bs.ratio > 0 && length > 0;
 
   const formatRatio = (value) => {
-    if (!Number.isFinite(value)) return "—";
+    if (!Number.isFinite(value)) return "-";
     if (value >= 10) return value.toFixed(1).replace(/\.0$/, "");
     if (value >= 1) return value.toFixed(2).replace(/\.?0+$/, "");
     return Number(value.toPrecision(2)).toString();
   };
 
-  const result = valid ? formatRatio(ratio) : "—";
-  const baseResult = baseValid ? formatRatio(bs.ratio) : "—";
+  const result = valid ? formatRatio(ratio) : "-";
+  const baseResult = baseValid ? formatRatio(bs.ratio) : "-";
   const cliFlag = valid ? `--mamba-full-memory-ratio ${result}` : "";
 
   // Broadcast both results: the Deploy command takes the base-config value,
@@ -179,20 +183,50 @@ export const KimiK3MambaRatioCalculator = () => {
     );
   }, [result, valid, baseResult, baseValid, ratioNotApplicable]);
 
-  const copyFlag = () => {
-    if (!cliFlag || typeof navigator === "undefined" || !navigator.clipboard) return;
-    navigator.clipboard.writeText(cliFlag);
-    setCopied(true);
-    window.setTimeout(() => setCopied(false), 1600);
+  const writeClipboard = async (text) => {
+    if (!text) return false;
+    try {
+      if (typeof navigator !== "undefined" && navigator.clipboard && typeof navigator.clipboard.writeText === "function") {
+        await navigator.clipboard.writeText(text);
+        return true;
+      }
+    } catch {}
+    try {
+      const ta = document.createElement("textarea");
+      ta.value = text;
+      ta.setAttribute("readonly", "");
+      ta.style.position = "fixed";
+      ta.style.top = "-9999px";
+      document.body.appendChild(ta);
+      ta.select();
+      const ok = document.execCommand("copy");
+      document.body.removeChild(ta);
+      return !!ok;
+    } catch {
+      return false;
+    }
+  };
+  useEffect(() => {
+    if (copyTimerRef.current) clearTimeout(copyTimerRef.current);
+    setCopied(false);
+  }, [cliFlag]);
+  const copyFlag = async () => {
+    if (!cliFlag) return;
+    const ok = await writeClipboard(cliFlag);
+    if (copyTimerRef.current) clearTimeout(copyTimerRef.current);
+    setCopied(ok ? "copied" : "failed");
+    copyTimerRef.current = window.setTimeout(() => setCopied(false), 1600);
   };
 
   const colors = {
-    border: isDark ? "#374151" : "#e5e7eb",
-    panel: isDark ? "#1f2937" : "#ffffff",
-    input: isDark ? "#111827" : "#f8fafc",
-    text: isDark ? "#e5e7eb" : "#1f2937",
-    muted: isDark ? "#9ca3af" : "#64748b",
-    accent: isDark ? "#E85D4D" : "#D45D44",
+    border: isDark ? "#323232" : "#e5e5e5",
+    ctrlBorder: isDark ? "#3f3f3f" : "#d4d4d4",
+    panel: isDark ? "#242424" : "#ffffff",
+    input: isDark ? "#181818" : "#fafafa",
+    code: isDark ? "#141415" : "#f5f5f5",
+    text: isDark ? "#ededed" : "#171717",
+    muted: isDark ? "#a1a1a1" : "#6b6b6b",
+    accent: "#D45D44",
     error: isDark ? "#fca5a5" : "#b91c1c",
   };
 
@@ -200,8 +234,8 @@ export const KimiK3MambaRatioCalculator = () => {
     width: "100%",
     boxSizing: "border-box",
     padding: "8px 10px",
-    border: `1px solid ${colors.border}`,
-    borderRadius: "5px",
+    border: `1px solid ${colors.ctrlBorder}`,
+    borderRadius: "6px",
     background: colors.input,
     color: colors.text,
     fontSize: "13px",
@@ -214,14 +248,61 @@ export const KimiK3MambaRatioCalculator = () => {
     fontWeight: 600,
   };
   const chipStyle = {
-    padding: "3px 9px",
-    border: `1px solid ${colors.border}`,
-    borderRadius: "999px",
+    display: "inline-flex",
+    alignItems: "center",
+    padding: "4px 9px",
+    border: `1px solid ${colors.ctrlBorder}`,
+    borderRadius: "6px",
     background: colors.input,
     color: colors.text,
     fontSize: "12px",
+    lineHeight: 1.2,
     whiteSpace: "nowrap",
   };
+  const codeBarStyle = {
+    display: "flex",
+    alignItems: "center",
+    gap: "10px",
+    minWidth: 0,
+    padding: "6px 8px 6px 12px",
+    border: `1px solid ${colors.border}`,
+    borderRadius: "6px",
+    background: colors.code,
+  };
+  const codeBoxStyle = {
+    flex: "1 1 auto",
+    minWidth: 0,
+    padding: "1px 0 0",
+    margin: 0,
+    border: 0,
+    background: "transparent",
+    color: colors.text,
+    fontFamily: "'Menlo', 'Monaco', 'Courier New', monospace",
+    fontSize: "12px",
+    fontWeight: 400,
+    lineHeight: 1.35,
+    whiteSpace: "pre",
+    overflowX: "auto",
+  };
+  const copyBtnStyle = {
+    display: "inline-flex",
+    alignItems: "center",
+    justifyContent: "center",
+    gap: "5px",
+    flexShrink: 0,
+    minHeight: "26px",
+    padding: "4px 9px",
+    borderWidth: "1px",
+    borderStyle: "solid",
+    borderRadius: "5px",
+    fontSize: "12px",
+    fontWeight: 500,
+    lineHeight: 1,
+    cursor: "pointer",
+    whiteSpace: "nowrap",
+  };
+  const copyStackStyle = { display: "inline-grid", alignItems: "center", justifyItems: "center" };
+  const copyLayerStyle = { gridArea: "1 / 1", display: "inline-flex", alignItems: "center", gap: "5px" };
 
   const specLabel = !specOn
     ? "NOSPEC"
@@ -248,7 +329,7 @@ export const KimiK3MambaRatioCalculator = () => {
 
   if (ratioNotApplicable) {
     return (
-      <div className="not-prose" style={{ padding: "14px", border: `1px solid ${colors.border}`, borderRadius: "8px", background: colors.panel, color: colors.muted, fontSize: "13px" }}>
+      <div className="not-prose sg-command-visualizer sg-mamba-calc" style={{ padding: "14px", border: `1px solid ${colors.border}`, borderRadius: "8px", background: colors.panel, color: colors.muted, fontSize: "13px" }}>
         {explicitSizing
           ? <>This recipe sizes the KDA state pool explicitly with <code style={{ color: colors.text }}>--max-mamba-cache-size</code>, so the ratio calculator does not apply.</>
           : <>This recipe runs on Ascend NPUs, which size the KDA state pool and the MLA KV pool internally and never set <code style={{ color: colors.text }}>--mamba-full-memory-ratio</code>, so the ratio calculator does not apply.</>}
@@ -258,9 +339,10 @@ export const KimiK3MambaRatioCalculator = () => {
 
   return (
     <div
-      className="not-prose"
+      className="not-prose sg-command-visualizer sg-mamba-calc"
       style={{
         display: "grid",
+        gridTemplateColumns: "minmax(0, 1fr)",
         gap: "12px",
         padding: "14px",
         border: `1px solid ${colors.border}`,
@@ -270,10 +352,11 @@ export const KimiK3MambaRatioCalculator = () => {
       }}
     >
       <div
+        className="sg-mamba-grid"
         style={{
           display: "grid",
-          gridTemplateColumns: "minmax(180px, 260px) 1fr",
-          gap: "14px",
+          gridTemplateColumns: "minmax(0, 280px)",
+          gap: "12px",
           alignItems: "start",
         }}
       >
@@ -289,19 +372,19 @@ export const KimiK3MambaRatioCalculator = () => {
             style={inputStyle}
           />
           <span style={{ color: colors.muted, fontSize: "11px", fontWeight: 400 }}>
-            Input + output tokens — the only free parameter
+            Input + output tokens (only free parameter)
           </span>
         </label>
+      </div>
 
-        <div style={{ display: "flex", flexDirection: "column", gap: "6px" }}>
-          <span style={{ fontSize: "12px", fontWeight: 600 }}>
-            Serving configuration (follows the Deploy panel and Playground)
-          </span>
-          <div style={{ display: "flex", flexWrap: "wrap", gap: "6px" }}>
-            {derivedChips.map((c) => (
-              <span key={c} style={chipStyle}>{c}</span>
-            ))}
-          </div>
+      <div style={{ display: "flex", flexDirection: "column", gap: "6px" }}>
+        <span style={{ fontSize: "12px", fontWeight: 600 }}>
+          Serving configuration (follows the Deploy panel and Playground)
+        </span>
+        <div style={{ display: "flex", flexWrap: "wrap", gap: "6px" }}>
+          {derivedChips.map((c) => (
+            <span key={c} style={chipStyle}>{c}</span>
+          ))}
         </div>
       </div>
 
@@ -312,44 +395,62 @@ export const KimiK3MambaRatioCalculator = () => {
       ) : (
         <div
           style={{
-            display: "flex",
-            alignItems: "center",
-            gap: "12px",
+            display: "grid",
+            gridTemplateColumns: "minmax(0, 1fr)",
+            minWidth: 0,
+            gap: "8px",
             paddingTop: "12px",
             borderTop: `1px solid ${colors.border}`,
-            flexWrap: "wrap",
           }}
         >
           <div>
             <div style={{ color: colors.muted, fontSize: "11px" }}>
-              Balanced ratio — pinned into the commands above
+              Balanced ratio (pinned into the commands above)
             </div>
-            <div style={{ fontSize: "26px", fontWeight: 700 }}>{result}</div>
+            <div style={{ fontSize: "26px", fontWeight: 700, fontVariantNumeric: "tabular-nums", lineHeight: 1.15, marginTop: "2px" }}>{result}</div>
             {baseResult !== result ? (
-              <div style={{ color: colors.muted, fontSize: "11px" }}>
+              <div style={{ color: colors.muted, fontSize: "11px", fontVariantNumeric: "tabular-nums", marginTop: "2px" }}>
                 Deploy command (without Playground overrides): {baseResult}
               </div>
             ) : null}
           </div>
-          <code style={{ flex: 1, minWidth: "240px", color: colors.text }}>
-            {cliFlag}
-          </code>
-          <button
-            type="button"
-            onClick={copyFlag}
-            style={{
-              padding: "7px 11px",
-              border: 0,
-              borderRadius: "5px",
-              background: colors.accent,
-              color: "#ffffff",
-              fontSize: "12px",
-              fontWeight: 600,
-              cursor: "pointer",
-            }}
-          >
-            {copied ? "Copied" : "Copy flag"}
-          </button>
+          <div style={codeBarStyle}>
+            <code style={codeBoxStyle}>
+              {cliFlag}
+            </code>
+            <button
+              type="button"
+              className="sg-command-action-btn"
+              data-copied={copied === "copied" ? "true" : undefined}
+              data-copy-failed={copied === "failed" ? "true" : undefined}
+              onClick={copyFlag}
+              style={copyBtnStyle}
+            >
+              <span style={copyStackStyle}>
+                <span style={{ ...copyLayerStyle, visibility: !copied ? "visible" : "hidden" }} aria-hidden={!!copied || undefined}>
+                  <svg width={13} height={13} viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth={1.85} strokeLinecap="round" strokeLinejoin="round" aria-hidden="true" style={{ flexShrink: 0, display: "block" }}>
+                    <rect x="9" y="9" width="12" height="12" rx="2.5" />
+                    <path d="M15 5v-.25A2.75 2.75 0 0 0 12.25 2h-7.5A2.75 2.75 0 0 0 2 4.75v7.5A2.75 2.75 0 0 0 4.75 15H5" />
+                  </svg>
+                  <span>Copy</span>
+                </span>
+                <span style={{ ...copyLayerStyle, visibility: copied === "copied" ? "visible" : "hidden" }} aria-hidden={copied !== "copied" || undefined}>
+                  <svg width={13} height={13} viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth={2.1} strokeLinecap="round" strokeLinejoin="round" aria-hidden="true" style={{ flexShrink: 0, display: "block" }}>
+                    <path d="M20 6 9 17l-5-5" />
+                  </svg>
+                  <span>Copied</span>
+                </span>
+                <span style={{ ...copyLayerStyle, visibility: copied === "failed" ? "visible" : "hidden" }} aria-hidden={copied !== "failed" || undefined}>
+                  <svg width={13} height={13} viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth={1.85} strokeLinecap="round" strokeLinejoin="round" aria-hidden="true" style={{ flexShrink: 0, display: "block" }}>
+                    <path d="m21.73 18-8-14a2 2 0 0 0-3.48 0l-8 14A2 2 0 0 0 4 21h16a2 2 0 0 0 1.73-3Z" />
+                    <path d="M12 9v4" />
+                    <path d="M12 17h.01" />
+                  </svg>
+                  <span>Failed</span>
+                </span>
+              </span>
+            </button>
+          </div>
         </div>
       )}
     </div>
