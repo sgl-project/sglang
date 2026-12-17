@@ -116,6 +116,14 @@ def _expected_regional_output(hidden_states, timestep, text_kv, num_blocks):
     return output
 
 
+def test_cpu_compile_runner_defaults_to_static_when_dynamic_shape_is_unset(monkeypatch):
+    monkeypatch.delenv("SGLANG_TORCH_DYNAMIC_SHAPE", raising=False)
+
+    runner = DiffusionCPUCompileRunner(_ToyTransformer(), mode="default")
+
+    assert runner.dynamic is False
+
+
 def test_cpu_compile_runner_compiles_once_and_reuses_callable(monkeypatch):
     transformer = _ToyTransformer()
     compiled_calls = []
@@ -125,7 +133,7 @@ def test_cpu_compile_runner_compiles_once_and_reuses_callable(monkeypatch):
         return module
 
     monkeypatch.setattr(torch, "compile", fake_compile)
-    monkeypatch.setenv("SGLANG_DIFFUSION_CPU_COMPILE_DYNAMIC", "1")
+    monkeypatch.setenv("SGLANG_TORCH_DYNAMIC_SHAPE", "1")
     runner = DiffusionCPUCompileRunner(transformer, mode="default")
 
     hidden_states = torch.ones(2, 3)
@@ -163,7 +171,7 @@ def test_cpu_compile_runner_can_disable_dynamic_shapes(monkeypatch):
         return module
 
     monkeypatch.setattr(torch, "compile", fake_compile)
-    monkeypatch.setenv("SGLANG_DIFFUSION_CPU_COMPILE_DYNAMIC", "0")
+    monkeypatch.setenv("SGLANG_TORCH_DYNAMIC_SHAPE", "0")
     runner = DiffusionCPUCompileRunner(transformer, mode="default")
 
     runner(hidden_states=torch.ones(1, 2), timestep=torch.ones(1, 2))
@@ -188,7 +196,7 @@ def test_cpu_compile_runner_marks_diffusion_shape_axes_dynamic(monkeypatch):
 
     monkeypatch.setattr(torch, "compile", fake_compile)
     monkeypatch.setattr(torch._dynamo, "maybe_mark_dynamic", fake_mark_dynamic)
-    monkeypatch.setenv("SGLANG_DIFFUSION_CPU_COMPILE_DYNAMIC", "1")
+    monkeypatch.setenv("SGLANG_TORCH_DYNAMIC_SHAPE", "1")
     runner = DiffusionCPUCompileRunner(transformer, mode="default")
 
     runner(
@@ -206,6 +214,86 @@ def test_cpu_compile_runner_marks_diffusion_shape_axes_dynamic(monkeypatch):
         ((2, 16, 32), 1),
         ((2,), 0),
     }
+
+
+def test_cpu_compile_runner_skips_dynamic_axes_of_size_zero_or_one(monkeypatch):
+    class _ShapeProbeTransformer(nn.Module):
+        def forward(self, hidden_states, timestep):
+            del timestep
+            return hidden_states
+
+    marked = []
+
+    monkeypatch.setattr(torch, "compile", lambda module, **kwargs: module)
+    monkeypatch.setattr(
+        torch._dynamo,
+        "maybe_mark_dynamic",
+        lambda tensor, dim, *args, **kwargs: marked.append((tuple(tensor.shape), dim)),
+    )
+    monkeypatch.setenv("SGLANG_TORCH_DYNAMIC_SHAPE", "1")
+    runner = DiffusionCPUCompileRunner(_ShapeProbeTransformer(), mode="default")
+
+    runner(
+        hidden_states=torch.ones(1, 4, 3, 8, 8),
+        timestep=torch.ones(1),
+    )
+
+    assert set(marked) == {
+        ((1, 4, 3, 8, 8), 2),
+        ((1, 4, 3, 8, 8), 3),
+        ((1, 4, 3, 8, 8), 4),
+    }
+
+
+def test_cpu_compile_runner_isolates_zero_one_signature_bucket(monkeypatch):
+    compile_calls = []
+
+    def fake_compile(module, **kwargs):
+        compile_calls.append(kwargs)
+        return module
+
+    monkeypatch.setattr(torch, "compile", fake_compile)
+    monkeypatch.setenv("SGLANG_TORCH_DYNAMIC_SHAPE", "1")
+    runner = DiffusionCPUCompileRunner(_ToyTransformer(), mode="default")
+
+    for shape in ((1, 4, 3, 8, 8), (2, 4, 3, 8, 8)):
+        runner(hidden_states=torch.ones(*shape), timestep=torch.ones(1))
+
+    assert len(compile_calls) == 2
+    assert len(runner._compiled_graphs) == 2
+
+    runner(hidden_states=torch.ones(4, 4, 5, 16, 16), timestep=torch.ones(1))
+
+    assert len(compile_calls) == 2
+    assert len(runner._compiled_graphs) == 2
+
+
+def test_cpu_compile_runner_scopes_duck_shape_to_dynamic_mode(monkeypatch):
+    import torch.fx.experimental._config as fx_config
+
+    observed = []
+
+    def fake_compile(module, **kwargs):
+        def _compiled(**call_kwargs):
+            observed.append(fx_config.use_duck_shape)
+            return module(**call_kwargs)
+
+        return _compiled
+
+    monkeypatch.setattr(torch, "compile", fake_compile)
+    monkeypatch.setattr(fx_config, "use_duck_shape", True)
+
+    monkeypatch.setenv("SGLANG_TORCH_DYNAMIC_SHAPE", "1")
+    dynamic_runner = DiffusionCPUCompileRunner(_ToyTransformer(), mode="default")
+    dynamic_runner(hidden_states=torch.ones(2, 3), timestep=torch.ones(2, 3))
+    assert observed[-1] is False
+    assert fx_config.use_duck_shape is True
+
+    monkeypatch.setenv("SGLANG_TORCH_DYNAMIC_SHAPE", "0")
+    static_runner = DiffusionCPUCompileRunner(_ToyTransformer(), mode="default")
+    static_runner(hidden_states=torch.ones(2, 3), timestep=torch.ones(2, 3))
+    assert observed[-1] is True
+    assert fx_config.use_duck_shape is True
 
 
 def test_cpu_compile_runner_marks_ti2v_and_nested_conditioning_axes(monkeypatch):
@@ -230,7 +318,7 @@ def test_cpu_compile_runner_marks_ti2v_and_nested_conditioning_axes(monkeypatch)
 
     monkeypatch.setattr(torch, "compile", fake_compile)
     monkeypatch.setattr(torch._dynamo, "maybe_mark_dynamic", fake_mark_dynamic)
-    monkeypatch.setenv("SGLANG_DIFFUSION_CPU_COMPILE_DYNAMIC", "1")
+    monkeypatch.setenv("SGLANG_TORCH_DYNAMIC_SHAPE", "1")
     runner = DiffusionCPUCompileRunner(_ShapeProbeTransformer(), mode="default")
 
     runner(
@@ -280,7 +368,7 @@ def test_cpu_compile_runner_static_mode_falls_back_on_unseen_serving_shape(monke
         return _wrapped
 
     monkeypatch.setattr(torch, "compile", fake_compile)
-    monkeypatch.setenv("SGLANG_DIFFUSION_CPU_COMPILE_DYNAMIC", "0")
+    monkeypatch.setenv("SGLANG_TORCH_DYNAMIC_SHAPE", "0")
     runner = DiffusionCPUCompileRunner(transformer, mode="default")
 
     warmup_req = SimpleNamespace(
@@ -340,7 +428,7 @@ def test_cpu_compile_runner_dynamic_reuses_across_spatiotemporal_shapes(monkeypa
         return module
 
     monkeypatch.setattr(torch, "compile", fake_compile)
-    monkeypatch.setenv("SGLANG_DIFFUSION_CPU_COMPILE_DYNAMIC", "1")
+    monkeypatch.setenv("SGLANG_TORCH_DYNAMIC_SHAPE", "1")
     runner = DiffusionCPUCompileRunner(_ToyTransformer(), mode="default")
 
     for shape in [(1, 16, 5, 8, 8), (1, 16, 21, 30, 52), (1, 16, 31, 44, 80)]:
@@ -441,7 +529,7 @@ def test_cpu_compile_runner_marks_dataclass_inputs_dynamic(monkeypatch):
         "maybe_mark_dynamic",
         lambda tensor, dim, *args, **kwargs: marked.append((tuple(tensor.shape), dim)),
     )
-    monkeypatch.setenv("SGLANG_DIFFUSION_CPU_COMPILE_DYNAMIC", "1")
+    monkeypatch.setenv("SGLANG_TORCH_DYNAMIC_SHAPE", "1")
     runner = DiffusionCPUCompileRunner(_DataclassProbeTransformer(), mode="default")
 
     runner(
@@ -462,7 +550,7 @@ def test_cpu_compile_runner_has_compiled_signature_for_static_multi_shape(
     monkeypatch,
 ):
     monkeypatch.setattr(torch, "compile", lambda module, **kwargs: module)
-    monkeypatch.setenv("SGLANG_DIFFUSION_CPU_COMPILE_DYNAMIC", "0")
+    monkeypatch.setenv("SGLANG_TORCH_DYNAMIC_SHAPE", "0")
     runner = DiffusionCPUCompileRunner(_ToyTransformer(), mode="default")
 
     warmed = {
@@ -481,7 +569,7 @@ def test_cpu_compile_runner_has_compiled_signature_for_static_multi_shape(
 
 
 def test_cpu_compile_runner_real_dynamo_dynamic_smoke(monkeypatch):
-    monkeypatch.setenv("SGLANG_DIFFUSION_CPU_COMPILE_DYNAMIC", "1")
+    monkeypatch.setenv("SGLANG_TORCH_DYNAMIC_SHAPE", "1")
     monkeypatch.setattr(
         "sglang.multimodal_gen.runtime.utils.cpu_compile.build_torch_compile_kwargs",
         lambda mode=None: {"backend": "eager"},
@@ -511,7 +599,7 @@ def test_regional_compile_keeps_outer_request_context_and_text_kv_cache(monkeypa
         return module
 
     monkeypatch.setattr(torch, "compile", fake_compile)
-    monkeypatch.setenv("SGLANG_DIFFUSION_CPU_COMPILE_DYNAMIC", "1")
+    monkeypatch.setenv("SGLANG_TORCH_DYNAMIC_SHAPE", "1")
     transformer = _ToyRegionalTransformer(num_blocks=2)
     runner = DiffusionCPUCompileRunner(transformer, mode="default")
     request = _toy_request()
@@ -552,7 +640,7 @@ def test_regional_compile_static_miss_runs_full_eager_without_compiling_blocks(
         return module
 
     monkeypatch.setattr(torch, "compile", fake_compile)
-    monkeypatch.setenv("SGLANG_DIFFUSION_CPU_COMPILE_DYNAMIC", "0")
+    monkeypatch.setenv("SGLANG_TORCH_DYNAMIC_SHAPE", "0")
     transformer = _ToyRegionalTransformer(num_blocks=2)
     runner = DiffusionCPUCompileRunner(transformer, mode="default")
     warm_kwargs = {
@@ -594,7 +682,7 @@ def test_regional_compile_atomic_fallback_on_block_failure(monkeypatch):
         return module
 
     monkeypatch.setattr(torch, "compile", fake_compile)
-    monkeypatch.setenv("SGLANG_DIFFUSION_CPU_COMPILE_DYNAMIC", "1")
+    monkeypatch.setenv("SGLANG_TORCH_DYNAMIC_SHAPE", "1")
     transformer = _ToyRegionalTransformer(num_blocks=2, fail_when_compiled_block=1)
     runner = DiffusionCPUCompileRunner(transformer, mode="default")
     request = _toy_request()
@@ -639,7 +727,7 @@ def test_regional_compile_reset_disables_without_breaking_eager(monkeypatch):
         return module
 
     monkeypatch.setattr(torch, "compile", fake_compile)
-    monkeypatch.setenv("SGLANG_DIFFUSION_CPU_COMPILE_DYNAMIC", "1")
+    monkeypatch.setenv("SGLANG_TORCH_DYNAMIC_SHAPE", "1")
     transformer = _ToyRegionalTransformer(num_blocks=2)
     runner = DiffusionCPUCompileRunner(transformer, mode="default")
     request = _toy_request(is_warmup=True)
@@ -664,7 +752,7 @@ def test_regional_compile_reset_disables_without_breaking_eager(monkeypatch):
 
 
 def test_regional_compile_real_dynamo_dynamic_smoke(monkeypatch):
-    monkeypatch.setenv("SGLANG_DIFFUSION_CPU_COMPILE_DYNAMIC", "1")
+    monkeypatch.setenv("SGLANG_TORCH_DYNAMIC_SHAPE", "1")
     monkeypatch.setattr(
         "sglang.multimodal_gen.runtime.utils.cpu_compile.build_torch_compile_kwargs",
         lambda mode=None: {"backend": "eager"},
@@ -719,7 +807,7 @@ def test_regional_hook_preserves_plain_block_dict_and_skips_untargeted_instances
             return self.standalone(hidden_states, timestep)
 
     monkeypatch.setattr(torch, "compile", lambda module, **kwargs: module)
-    monkeypatch.setenv("SGLANG_DIFFUSION_CPU_COMPILE_DYNAMIC", "1")
+    monkeypatch.setenv("SGLANG_TORCH_DYNAMIC_SHAPE", "1")
     transformer = _TargetedTransformer()
     runner = DiffusionCPUCompileRunner(transformer, mode="default")
     request = _toy_request()
@@ -767,7 +855,7 @@ def test_regional_hook_no_double_wrap_on_subclass(monkeypatch):
             return hidden_states
 
     monkeypatch.setattr(torch, "compile", lambda module, **kwargs: module)
-    monkeypatch.setenv("SGLANG_DIFFUSION_CPU_COMPILE_DYNAMIC", "1")
+    monkeypatch.setenv("SGLANG_TORCH_DYNAMIC_SHAPE", "1")
     transformer = _SubclassTransformer()
     runner = DiffusionCPUCompileRunner(transformer, mode="default")
     request = _toy_request()

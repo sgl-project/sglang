@@ -6,11 +6,10 @@ import functools
 import inspect
 import itertools
 import logging
-import os
 import threading
 import time
 import types
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 from contextvars import ContextVar
 from dataclasses import dataclass, fields, is_dataclass, replace
 from typing import Any, Callable
@@ -22,6 +21,7 @@ from sglang.multimodal_gen.runtime.utils.torch_compile import (
     build_torch_compile_kwargs,
     resolve_torch_compile_mode,
 )
+from sglang.srt.environ import envs
 
 logger = logging.getLogger(__name__)
 _CPU_DIFFUSION_OPS_REGISTERED = False
@@ -55,6 +55,11 @@ def _disable_duck_shape():
         import torch.fx.experimental._config as fx_config
     except ImportError:
         yield
+        return
+
+    if hasattr(fx_config, "patch"):
+        with fx_config.patch(use_duck_shape=False):
+            yield
         return
 
     previous = fx_config.use_duck_shape
@@ -133,13 +138,6 @@ def _in_warmup_or_prewarm() -> bool:
         return True
     extra = getattr(batch, "extra", None)
     return isinstance(extra, dict) and bool(extra.get("server_internal_prewarm"))
-
-
-def _env_bool(name: str, default: bool) -> bool:
-    value = os.environ.get(name)
-    if value is None:
-        return default
-    return value.lower() not in {"0", "false", "no", "off"}
 
 
 def _compile_wrapper_forward(self, *args, **kwargs):
@@ -253,7 +251,7 @@ def _ensure_regional_hook(
 
 
 def _mark_dynamic_dim(tensor: torch.Tensor, dim: int) -> None:
-    if tensor.ndim == 0 or dim >= tensor.ndim:
+    if tensor.ndim == 0 or dim >= tensor.ndim or tensor.shape[dim] <= 1:
         return
     torch._dynamo.maybe_mark_dynamic(tensor, dim)
 
@@ -488,15 +486,15 @@ class DiffusionCPUCompileRunner:
     Transformers without matching regional targets retain the whole-model
     compile path. The denoising loop and scheduler update always stay eager.
 
-    * Dynamic mode (``SGLANG_DIFFUSION_CPU_COMPILE_DYNAMIC=1``, default):
+        * Static mode (``SGLANG_TORCH_DYNAMIC_SHAPE=0``, default):
+            compiles exact signatures during warmup (or the initial shape when
+            warmup is off) and falls back to eager on unseen serving shapes to avoid
+            expensive static recompilations, matching LLM CPU Graph and CUDA BCG.
+        * Dynamic mode (``SGLANG_TORCH_DYNAMIC_SHAPE=1``):
       partitions compiled callables by structural specialization regime
-      (rank/dtype/0-1 boundary) and marks batch/spatiotemporal/sequence axes
+            (0 / 1 / >=2 boundary) and marks batch/spatiotemporal/sequence axes
       dynamic so one warmup graph serves arbitrary video frames, resolutions,
       and prompt lengths without recompiling.
-    * Static mode (``SGLANG_DIFFUSION_CPU_COMPILE_DYNAMIC=0``):
-      compiles exact signatures during warmup (or the initial shape when
-      warmup is off) and falls back to eager on unseen serving shapes to avoid
-      expensive static recompilations, matching CUDA BCG's serving contract.
     """
 
     def __init__(
@@ -520,7 +518,7 @@ class DiffusionCPUCompileRunner:
         self.compile_failed = False
         self._disabled_reason: str | None = None
         self._static_miss_logged = False
-        self.dynamic = _env_bool("SGLANG_DIFFUSION_CPU_COMPILE_DYNAMIC", True)
+        self.dynamic = bool(envs.SGLANG_TORCH_DYNAMIC_SHAPE.get())
         self.mode = mode or resolve_torch_compile_mode(
             "SGLANG_TORCH_COMPILE_MODE",
             default="default",
@@ -631,8 +629,8 @@ class DiffusionCPUCompileRunner:
         logger.warning(
             "[Diffusion CPU Compile] static shape signature missed %d "
             "captured graph(s); running eager to avoid runtime static "
-            "recompilation. Use SGLANG_DIFFUSION_CPU_COMPILE_DYNAMIC=1 "
-            "(default) or pass matching --warmup-resolutions / "
+            "recompilation. Use SGLANG_TORCH_DYNAMIC_SHAPE=1 or pass matching "
+            "--warmup-resolutions / "
             "--warmup-num-frames.",
             len(self._captured_top_keys),
         )
@@ -721,7 +719,7 @@ class DiffusionCPUCompileRunner:
         with (
             _pause_regional_dispatch(),
             _cpu_compile_context(),
-            _disable_duck_shape(),
+            _disable_duck_shape() if self.dynamic else nullcontext(),
             _without_request_context(),
         ):
             return compiled_block(*norm_args, **norm_kwargs)
@@ -767,7 +765,7 @@ class DiffusionCPUCompileRunner:
                 _mark_dynamic_inputs(call_kwargs)
             with (
                 _cpu_compile_context(),
-                _disable_duck_shape(),
+                _disable_duck_shape() if self.dynamic else nullcontext(),
                 _without_request_context(),
             ):
                 output = compiled_callable(**call_kwargs)
