@@ -27,15 +27,19 @@ from .q38fce_tep import (BAC1, BAC2, BB2, J1E, J2E, NBAR, NBLK, TS_FC2W, prefetc
 NPC = NPT // EPI_WARPS        # CTAs holding the shared gate_up pairs (40)
 TILE = 8                      # the front's tile (trtllm-gen t128x8: one tile per present local expert at M <= 8)
 OPTS = ("tmpf", "w2mid", "xu")
+XOPTS = ("pl", "np")          # pl: pairs after this CTA's FC1 epilogues; np: no shared expert (timing probe only)
 
 
 class FceFront(fe.FceTep):
     """Engine E4 behind the served front. maxt: the front's table capacity (cta -> expert / limit entries)."""
 
     def __init__(self, grid, M, maxt, ts=False, opts=OPTS):
-        super().__init__(grid, 232448, M, nb=TILE, ts=ts, opts=opts)
+        super().__init__(grid, 232448, M, nb=TILE, ts=ts, opts=[o for o in opts if o not in XOPTS])
         assert NPC * EPI_WARPS == NPT and NPC <= grid and maxt <= NLOC and maxt * TILE <= PMAX_T * TILE
         self.maxt = maxt
+        self.opts = frozenset(opts)
+        self.pl = "pl" in self.opts
+        self.np = "np" in self.opts
 
     @cute.jit
     def __call__(self, tmap13: Int64, w13_sf: Int64, tmap2: Int64, w2_sf: Int64, a1: Int64, a2: Int64, norm: Int64,
@@ -113,22 +117,19 @@ class FceFront(fe.FceTep):
                 self._ts(tsb, 1)
         if tidx == 0:
             misc[d3._M_TAG] = _ldg(ctrl + d3.C_TAG * 4, sem="relaxed", scope="gpu") + 1
-        if bidx < NPC:
-            if tidx == 4 * 32:
-                cute.arch.mbarrier_arrive_and_expect_tx(xbar, self.M * H * 2)
-                for m in cutlass.range_constexpr(self.M):
-                    d3.bulk_g2s(base + L.xs + m * (H * 2), x + Int64(xrow) * (2 * m), H * 2, xbar_a)
+        if cutlass.const_expr(not self.np):
+            if bidx < NPC:
+                if tidx == 4 * 32:
+                    cute.arch.mbarrier_arrive_and_expect_tx(xbar, self.M * H * 2)
+                    for m in cutlass.range_constexpr(self.M):
+                        d3.bulk_g2s(base + L.xs + m * (H * 2), x + Int64(xrow) * (2 * m), H * 2, xbar_a)
         cute.arch.barrier()
         tag = misc[d3._M_TAG]
         if warp < EPI_WARPS:
-            if bidx < NPC:
-                self._wait(xbar, 0)
-                self._pair(wv, item, base, act)
-                cute.arch.barrier(barrier_id=d3._EPI_BAR, number_of_threads=EPI_WARPS * 32)
-                if tidx == 0:
-                    cute.arch.atomic_add(gptr(ctrl + C_S * 4), Int32(1), sem="release", scope="gpu")
+            if cutlass.const_expr(not self.pl and not self.np):
+                self._pairs_f(wv, item, base, act, ctrl, xbar, tsb)
             bar_sync(_TAB_BAR, THREADS)
-            self._e_epi_f(a1, a2, norm, lines, g2, base, misc[d3._M_NV], tag, dv, act, sh, ctrl, tsb)
+            self._e_epi_f(a1, a2, norm, lines, g2, base, misc[d3._M_NV], tag, dv, wv, item, xbar, act, sh, ctrl, tsb)
         else:
             self._front_tables(p2t, cte, ctl, nct, base)
             if cutlass.const_expr(self.ts):
@@ -181,6 +182,20 @@ class FceFront(fe.FceTep):
         cute.arch.barrier(barrier_id=_RT_BAR, number_of_threads=128)
 
     @cute.jit
+    def _pairs_f(self, wv, item, base, act, ctrl, xbar, tsb):
+        """Warps 0-3 of CTAs < NPC: one shared gate_up pair per warp (x from this CTA's bulk copy), then count S."""
+        tidx, _, _ = cute.arch.thread_idx()
+        bidx, _, _ = cute.arch.block_idx()
+        if bidx < NPC:
+            self._wait(xbar, 0)
+            self._pair(wv, item, base, act)
+            cute.arch.barrier(barrier_id=d3._EPI_BAR, number_of_threads=EPI_WARPS * 32)
+            if tidx == 0:
+                cute.arch.atomic_add(gptr(ctrl + C_S * 4), Int32(1), sem="release", scope="gpu")
+                if cutlass.const_expr(self.ts):
+                    self._ts(tsb, 9)
+
+    @cute.jit
     def _sdown_f(self, dv, act, sh, ctrl, base, tag, tsb):
         """FceTep._sdown with the act-ready counter over the NPC pair CTAs."""
         L = self.L
@@ -192,6 +207,8 @@ class FceFront(fe.FceTep):
         h1 = (bidx + 1) * H // self.G
         if tidx == 0:
             self._spin(ctrl + C_S * 4, tag * NPC, ctrl)
+            if cutlass.const_expr(self.ts):
+                self._ts(tsb, 10)
         cute.arch.barrier(barrier_id=d3._EPI_BAR, number_of_threads=EPI_WARPS * 32)
         acts_t = _smem(base + L.acts, self.M * IS // 2)
         q = tidx
@@ -223,7 +240,7 @@ class FceFront(fe.FceTep):
                 self._tsv(tsb, TS_SLOTS + 15, fe._gtimer())
 
     @cute.jit
-    def _e_epi_f(self, a1, a2, norm, lines, g2, base, nv, tag, dv, act, sh, ctrl, tsb):
+    def _e_epi_f(self, a1, a2, norm, lines, g2, base, nv, tag, dv, wv, item, xbar, act, sh, ctrl, tsb):
         """Warps 0-3: FC1 jobs -> LL lines; this CTA's shared-down rows; FC2 units -> g2 rows (FceTep._e_epi)."""
         L = self.L
         tidx, _, _ = cute.arch.thread_idx()
@@ -257,7 +274,10 @@ class FceFront(fe.FceTep):
                         self._ts(tsb, 7)
             i += 1
             j += self.G
-        self._sdown_f(dv, act, sh, ctrl, base, tag, tsb)
+        if cutlass.const_expr(self.pl and not self.np):
+            self._pairs_f(wv, item, base, act, ctrl, xbar, tsb)
+        if cutlass.const_expr(not self.np):
+            self._sdown_f(dv, act, sh, ctrl, base, tag, tsb)
         i = Int32(0)
         j = self._f2(bidx)
         while j < j2n:
@@ -282,6 +302,7 @@ class FceFrontRunner:
     bf16 rows at the front's e2p, sh [M, 2560] bf16 (this rank's shared partial, pre-gate)."""
 
     def __init__(self, dev, M, maxt, ts=False, nts=1, opts=OPTS):
+        assert all(o in OPTS + XOPTS for o in opts), opts
         props = torch.cuda.get_device_properties(dev)
         self.k = FceFront(props.multi_processor_count, M, maxt, ts=ts, opts=opts)
         self.M = M
