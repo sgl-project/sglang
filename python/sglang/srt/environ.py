@@ -666,8 +666,8 @@ class Envs:
     # the NCCL ring. Only taken when the group's communicator has a multicast
     # plane; off, or no such plane, keeps the NCCL all-gather.
     SGLANG_DSPARK_NVLINK_VOCAB_GATHER = EnvBool(True)
-    # Dense top-p sampling accept splits its requests over the DP-TP group
-    # and all-gathers the results; each result matches the full batch bitwise.
+    # Split unseeded dense top-p requests across the DP-TP group and gather
+    # the results. Deterministic inference keeps the full batch on each rank.
     SGLANG_OPT_DSPARK_SPLIT_ACCEPT_SAMPLING = EnvBool(True)
     # Fewest target logits (bs * verify tokens * vocab) for that split;
     # on GB300 at 2-8 ranks, vocab 129k-164k and block 5-8, all broke even below 36M.

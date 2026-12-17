@@ -214,6 +214,8 @@ def _case_accept_sampling_split_gate(tc):
         facts=dense.facts, request_filtered_rows=torch.tensor([1], device=DEVICE)
     )
     tc.assertFalse(gate(group=group, sampling_info=filtered, num_logits=many))
+    seeded = types.SimpleNamespace(facts=SamplingFacts(need_top_p=True, seeded=True))
+    tc.assertFalse(gate(group=group, sampling_info=seeded, num_logits=many))
     tc.assertFalse(gate(group=None, sampling_info=dense, num_logits=many))
     tc.assertFalse(
         gate(

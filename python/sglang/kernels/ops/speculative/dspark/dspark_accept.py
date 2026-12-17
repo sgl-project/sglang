@@ -396,8 +396,12 @@ def _split_eligible(
         or num_logits <= 0
     ):
         return False
+    # NOTE(kpham-sgl): Deterministic inference seeds every request. Skip the
+    # split because changing the row count can change softmax rounding.
+    if sampling_info.facts.seeded:
+        return False
     # The sparse top-k path's tie-breaking and compiled top-p rescale can round
-    # differently with the batch shape; only the dense path is per-request exact.
+    # differently with the batch shape.
     if sampling_info.facts.need_top_k or not sampling_info.facts.need_top_p:
         return False
     # Mixed watermark batches need the original row indices to bypass a second
