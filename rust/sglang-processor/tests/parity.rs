@@ -11,10 +11,10 @@ use std::path::Path;
 
 use serde_json::Value;
 use sglang_processor::dynamo_renderer::RenderedPrompt;
-use sglang_processor::dynamo_tokenizers::Tokenizer;
+use sglang_processor::dynamo_tokenizers::EncodeSegment;
 use sglang_processor::{
-    ChatFormatter, ChatFormatterOptions, TemplateArgs, extract_images, extract_videos,
-    load_tokenizer, resolve_tokenizer_file, select_chat_formatter,
+    ChatFormatter, ChatFormatterOptions, DynamoTokenizer, TemplateArgs, TextTokenizer,
+    extract_images, extract_videos, resolve_tokenizer_file, select_chat_formatter,
 };
 
 #[test]
@@ -35,18 +35,38 @@ fn fixtures_match_sglang() {
 
 fn check(fixture: &Value) {
     let model = fixture["model"].as_str().unwrap();
-    let revision = fixture["revision"].as_str().unwrap();
-    let default_formatter = formatter(model, fixture);
-    let tokenizers = cached_tokenizers(model, revision);
-    // Formatters that encode their own prompts (DeepSeek) need the checkpoint's tokenizer.
-    let encoder = tokenizers.as_ref().and_then(|_| {
-        select_chat_formatter(&ChatFormatterOptions {
-            tokenizer_path: model.into(),
-            revision: Some(revision.into()),
-            ..Default::default()
-        })
-        .0
+    let revision = fixture["revision"].as_str();
+    let local = fixture["tokenizer_fixture"].as_str().map(|source| {
+        Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("tests/fixtures")
+            .join(source)
     });
+    let source = local
+        .as_ref()
+        .and_then(|path| path.to_str())
+        .unwrap_or(model);
+    let default_formatter = local.as_ref().map_or_else(
+        || formatter(model, fixture),
+        |_| {
+            select_chat_formatter(&formatter_options(fixture, source))
+                .0
+                .unwrap()
+        },
+    );
+    let tokenizer = if resolve_tokenizer_file(source, revision).is_some() {
+        Some(DynamoTokenizer::load(source, revision).unwrap())
+    } else {
+        assert!(
+            local.is_none(),
+            "local tokenizer fixture missing for {source}"
+        );
+        eprintln!("{model}@{revision:?} is not in the HF cache: token ids not checked");
+        None
+    };
+    // Formatters that encode their own prompts (DeepSeek) need the checkpoint's tokenizer.
+    let encoder = tokenizer
+        .as_ref()
+        .and_then(|_| select_chat_formatter(&formatter_options(fixture, source)).0);
     for case in fixture["cases"].as_array().unwrap() {
         let name = format!("{model} {}", case["name"]);
         let override_formatter = case.get("chat_template").map(|template| {
@@ -56,9 +76,8 @@ fn check(fixture: &Value) {
         });
         let outcome = check_case(
             override_formatter.as_ref().unwrap_or(&default_formatter),
-            tokenizers.as_ref(),
+            tokenizer.as_ref(),
             encoder.as_ref(),
-            &fixture["bos_token_id"],
             case,
         );
         // `known_gap` marks a divergence the processor cannot fix itself, such as one
@@ -74,9 +93,8 @@ fn check(fixture: &Value) {
 
 fn check_case(
     formatter: &ChatFormatter,
-    tokenizers: Option<&Tokenizers>,
+    tokenizer: Option<&DynamoTokenizer>,
     encoder: Option<&ChatFormatter>,
-    bos: &Value,
     case: &Value,
 ) -> Result<(), String> {
     let defaults: HashMap<String, Value> = (case["default_chat_template_kwargs"].as_object())
@@ -137,15 +155,25 @@ fn check_case(
             return Err(format!("{key} differs"));
         }
     }
-    let Some(tokenizers) = tokenizers else {
+    let Some(tokenizer) = tokenizer else {
         return Ok(());
     };
     let ids = match encoder
+        .filter(|_| case.get("chat_template").is_none())
         .and_then(|encoder| encoder.encode_request(case["request"].clone(), &defaults))
     {
         Some(ids) => ids.map_err(|error| error.to_string())?,
-        None => encode(tokenizers, &prompt, &prefix, bos),
+        None => encode(tokenizer, formatter, &prompt, &prefix)?,
     };
+    if let Some(expected) = case["token_ids"].as_array() {
+        let expected: Vec<u32> = expected
+            .iter()
+            .map(|id| id.as_u64().unwrap() as u32)
+            .collect();
+        if expected != ids {
+            return Err(format!("token ids differ: {ids:?}, expected {expected:?}"));
+        }
+    }
     if ids.len() as u64 != case["token_count"] || common::token_digest(&ids) != case["token_sha256"]
     {
         return Err(format!("token ids differ ({} tokens)", ids.len()));
@@ -171,61 +199,40 @@ fn formatter(model: &str, fixture: &Value) -> ChatFormatter {
             .unwrap_or(Value::Object(Default::default()));
         std::fs::write(dir.join("tokenizer_config.json"), config.to_string()).unwrap();
     }
-    let (formatter, error) = select_chat_formatter(&ChatFormatterOptions {
-        tokenizer_path: dir.to_string_lossy().into_owned(),
-        ..Default::default()
-    });
+    let (formatter, error) =
+        select_chat_formatter(&formatter_options(fixture, dir.to_str().unwrap()));
     std::fs::remove_dir_all(&dir).unwrap();
     formatter.unwrap_or_else(|| panic!("{model}: {error:?}"))
 }
 
-/// The pinned tokenizer without and with the special tokens it adds.
-struct Tokenizers {
-    plain: Tokenizer,
-    specials: Tokenizer,
-}
-
-/// The pinned tokenizer when it is in the HF cache; otherwise say token ids are skipped.
-fn cached_tokenizers(model: &str, revision: &str) -> Option<Tokenizers> {
-    let Some(file) = resolve_tokenizer_file(model, Some(revision)) else {
-        eprintln!("{model}@{revision} is not in the HF cache: token ids not checked");
-        return None;
-    };
-    let load = |specials| load_tokenizer(Some(&file), None, specials).unwrap();
-    Some(Tokenizers {
-        plain: load(false),
-        specials: load(true),
-    })
-}
-
-/// `serving_chat._render_and_encode_chat_template` encodes the prompt without the
-/// tokenizer's own special tokens; `_append_assistant_prefix_to_prompt_ids` encodes
-/// the continuation on its own, with them, minus a leading BOS. Segmented prompts
-/// (Kimi K3) allow special tokens only where the checkpoint's encoder does.
-fn encode(tokenizers: &Tokenizers, prompt: &RenderedPrompt, prefix: &str, bos: &Value) -> Vec<u32> {
-    let mut out = match prompt.encode_segments() {
-        Some(segments) => tokenizers
-            .plain
-            .encode_segments(&segments)
-            .unwrap()
-            .token_ids()
-            .to_vec(),
-        None => tokenizers
-            .plain
-            .encode(prompt.as_str())
-            .unwrap()
-            .token_ids()
-            .to_vec(),
-    };
-    if !prefix.is_empty() {
-        let suffix = tokenizers
-            .specials
-            .encode(prefix)
-            .unwrap()
-            .token_ids()
-            .to_vec();
-        let skip = usize::from(suffix.first().is_some_and(|&id| *bos == id));
-        out.extend(&suffix[skip..]);
+fn formatter_options(fixture: &Value, source: &str) -> ChatFormatterOptions {
+    ChatFormatterOptions {
+        tokenizer_path: source.into(),
+        revision: fixture["revision"].as_str().map(str::to_owned),
+        chat_template: fixture["chat_template_name"].as_str().map(str::to_owned),
+        ..Default::default()
     }
-    out
+}
+
+/// `serving_chat._render_and_encode_chat_template` encodes Jinja prompts without the
+/// tokenizer's own special tokens and the continuation prefix on its own with them
+/// minus a leading BOS; legacy conversation templates encode the whole prompt with
+/// special tokens (`add_special_tokens=true`).
+fn encode(
+    tokenizer: &DynamoTokenizer,
+    formatter: &ChatFormatter,
+    prompt: &RenderedPrompt,
+    prefix: &str,
+) -> Result<Vec<u32>, String> {
+    let segments = prompt
+        .encode_segments()
+        .unwrap_or_else(|| vec![EncodeSegment::new(prompt.as_str(), true)]);
+    let ids = tokenizer
+        .encode_chat_with_special_tokens(
+            &segments,
+            prefix,
+            formatter.adds_special_tokens_on_encode(),
+        )
+        .map_err(|error| error.to_string())?;
+    Ok(ids.into_iter().map(|id| id as u32).collect())
 }

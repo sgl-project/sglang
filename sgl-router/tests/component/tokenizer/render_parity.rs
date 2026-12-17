@@ -296,10 +296,16 @@ fn processor_fixture_parity() {
         let fixture: serde_json::Value =
             serde_json::from_str(&std::fs::read_to_string(entry.path()).unwrap()).unwrap();
         let model = fixture["model"].as_str().unwrap();
+        if fixture["tokenizer_fixture"].is_string() {
+            continue;
+        }
+        let revision = fixture["revision"]
+            .as_str()
+            .unwrap_or_else(|| panic!("{model}: remote parity fixture missing revision"));
         let snapshot = hub_cache().map(|hub| {
             hub.join(format!("models--{}", model.replace('/', "--")))
                 .join("snapshots")
-                .join(fixture["revision"].as_str().unwrap())
+                .join(revision)
         });
         let Some(tokenizer_path) = ["tokenizer.json", "tiktoken.model"]
             .iter()

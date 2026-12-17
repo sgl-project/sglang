@@ -48,8 +48,9 @@ when `tokenizer_config.json` names a tiktoken class, then falls back to
 
 ```rust
 load_tokenizer(path, revision, add_special_tokens) -> Result<dynamo_tokenizers::Tokenizer, String>
+DynamoTokenizer::load(path, revision) -> Result<DynamoTokenizer, String>
 DynamoTokenizer::new(without_specials, with_specials)
-trait TextTokenizer { encode(text, add_special_tokens), encode_segments(segments, add_special_tokens) }
+trait TextTokenizer { encode(text, add_special_tokens), encode_segments(segments, add_special_tokens), encode_chat(segments, continuation), encode_chat_with_special_tokens(segments, continuation, add_special_tokens) }
 ```
 
 `load_tokenizer` calls Dynamo's `Tokenizer::from_file_with_options`.
@@ -70,11 +71,12 @@ plus the encode without them, whatever `tokenizer.json`'s post-processor adds.
 select_chat_formatter(&ChatFormatterOptions) -> (Option<ChatFormatter>, Option<String>)
 load_chat_formatter(tokenizer_config, model_path, model_type, chat_template) -> Result<ChatFormatter, TemplateError>
 ChatFormatter::render_prompt(&dyn OAIChatLikeRequest) -> Result<RenderedPrompt, TemplateError>
-ChatFormatter::render_request(serde_json::Value, &default_kwargs) -> Result<(RenderedPrompt, String), TemplateError>  // Beam, DeepSeek-V4, V4.1, GLM-5.3, Kimi K3, MiniMax-M3, Qwen3.8, StepFun
+ChatFormatter::render_request(serde_json::Value, &default_kwargs) -> Result<(RenderedPrompt, String), TemplateError>  // Beam, DeepSeek-V4, V4.1, GLM-5.3, Kimi K3, Legacy, MiniMax-M3, Qwen3.8, StepFun
 ChatFormatter::render_request_with_media(serde_json::Value, &default_kwargs) -> Result<MediaPrompt, TemplateError>  // MiniMax-M3
 ChatFormatter::media_placeholders() -> MediaPlaceholders  // MiniMax-M3
 ChatFormatter::deepseek_v4(v41, tokenizer_json) -> Result<ChatFormatter, String>
 ChatFormatter::encode_request(serde_json::Value, &default_kwargs) -> Option<Result<Vec<u32>, TemplateError>>  // DeepSeek-V4, V4.1
+ChatFormatter::adds_special_tokens_on_encode() -> bool
 ChatFormatter::resolve_thinking(&mut kwargs, tools_enabled, named_tool_choice) -> Option<bool>
 ChatFormatter::stop_strs() -> Option<OneOrMany<String>>
 requested_effort(&body) -> Option<&Value>
@@ -102,7 +104,11 @@ native formatters.
 order: a built-in name first; with no `--chat-template`, a legacy template
 inferred from the model path, then the tokenizer config's Jinja template; with a
 `--chat-template` file (`.jinja` or JSON), that file. On a missing template, the
-error string is returned so the host can report it per request.
+error string is returned so the host can report it per request. Legacy
+conversation templates encode whole prompts with `add_special_tokens=true` via
+`TextTokenizer::encode_chat_with_special_tokens` and
+`ChatFormatter::adds_special_tokens_on_encode` (prepending `restored_bos` when
+applicable).
 
 `render_prompt` is pass-through to `OAIPromptFormatter::render_prompt` for
 native formatters. It keeps Dynamo's segments so Kimi K3 can encode with
@@ -171,7 +177,9 @@ skill.
 MiniMax cases can additionally carry `chat_template` to exercise a server-side
 template override with the same checkpoint tokenizer, and `with_images` to render
 on a multimodal server through `render_request_with_media`, checking the image
-sources too.
+sources too. `legacy-bos.json` includes an offline tokenizer
+(`tests/fixtures/tiny-chat/`) so legacy BOS encoding runs without cached
+checkpoints.
 
 ## mm
 
@@ -400,10 +408,14 @@ let (formatter, error) = select_chat_formatter(&ChatFormatterOptions { tokenizer
 let formatter = formatter.ok_or(error)?;
 let thinking = formatter.resolve_thinking(&mut kwargs, tools_enabled, named_tool_choice);
 let prompt = formatter.render_prompt(&request)?;
-let ids = match prompt.encode_segments() {
-    Some(segments) => tokenizer.encode_segments(&segments, false)?,
-    None => tokenizer.encode(prompt.as_str(), false)?,
-};
+let segments = prompt
+    .encode_segments()
+    .unwrap_or_else(|| vec![EncodeSegment::new(prompt.as_str(), true)]);
+let ids = tokenizer.encode_chat_with_special_tokens(
+    &segments,
+    "",
+    formatter.adds_special_tokens_on_encode(),
+)?;
 let events = ChatResponseProcessor::new(/* ... */).with_reasoning_state(thinking).process_stream(decoded);
 ```
 
