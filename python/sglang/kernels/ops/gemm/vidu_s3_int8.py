@@ -388,12 +388,16 @@ def int8_matmul(quantized, scales, weight, weight_scale, output):
     n, groups = weight_scale.shape
     group_size = k // groups
     block_k = max(32, triton.next_power_of_2(group_size))
-    block_m, block_n, warps = 16, 64, 4
-    stages = 3 if by_group(weight_scale) and block_k <= 128 else 2
     exact_bf16_dot = False
     use_tma = False
-    if min(m, n) >= 128 and block_k <= 128:
+    if block_k > 128:
+        block_m, block_n, warps, stages = 16, 64, 4, 2
+    elif min(m, n) < 128:
+        # Small 16x64 tiles fit <= 20 KB at 3 stages, overlapping per-group loads.
+        block_m, block_n, warps, stages = 16, 64, 4, 3
+    else:
         block_m, block_n, warps = (128, 128, 8) if m * n >= (1 << 24) else (64, 128, 4)
+        stages = 2
         if m >= 512 and group_size in (64, 128):
             sm = torch.cuda.get_device_capability(quantized.device)
             large_projection = n >= 1024 and k >= 1024
@@ -429,6 +433,7 @@ def int8_matmul(quantized, scales, weight, weight_scale, output):
                     quantized, [block_m, group_size]
                 )
                 weight = TensorDescriptor.from_tensor(weight, [block_n, group_size])
+    w_scale_n, w_scale_g = weight_scale.stride()
     grouped_matmul[(triton.cdiv(m, block_m), triton.cdiv(n, block_n))](
         quantized,
         scales,
@@ -440,8 +445,8 @@ def int8_matmul(quantized, scales, weight, weight_scale, output):
         k,
         groups,
         group_size,
-        weight_scale.stride(0),
-        weight_scale.stride(1),
+        w_scale_n,
+        w_scale_g,
         block_m,
         block_n,
         block_k,
