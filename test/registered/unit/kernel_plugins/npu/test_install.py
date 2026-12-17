@@ -4,7 +4,11 @@ import unittest
 from types import SimpleNamespace as NS
 from unittest.mock import Mock, patch
 
-from sglang.kernels.plugin_kernels.npu.spec import Decline, MegakernelSpec
+from sglang.kernels.plugin_kernels.npu.spec import (
+    Decline,
+    MegakernelSpec,
+    PreparationView,
+)
 from sglang.srt.kernel_plugins import npu
 from sglang.srt.kernel_plugins.npu.binding import install_megakernels
 from sglang.test.ci.ci_register import register_cpu_ci
@@ -37,10 +41,6 @@ class TestInstallMegakernels(unittest.TestCase):
                 return_value=spec,
             ),
             patch(
-                "sglang.srt.kernel_plugins.npu.binding.resolved_view",
-                side_effect=lambda args: args,
-            ),
-            patch(
                 "sglang.srt.kernel_plugins.npu.binding.get_parallel",
                 return_value=NS(tp_group=NS(cpu_group="cpu")),
             ),
@@ -55,13 +55,49 @@ class TestInstallMegakernels(unittest.TestCase):
         ):
             return install_megakernels(runner)
 
-    def test_agreed_binding_is_built(self):
-        built = Mock()
-        npu_binding = NS(role="target", draft_mode="fused", build=built)
-        runner = self._runner()
-        result = self._install(runner, lambda resources, cfg: npu_binding)
-        self.assertIs(result, npu_binding)
-        built.assert_called_once_with(runner.model)
+    def test_prepare_receives_model_kv_pool_and_resolved_config(self):
+        for role, name in (
+            ("target", "GlmMoeDsaForCausalLM"),
+            ("nextn", "GlmMoeDsaForCausalLMNextN"),
+        ):
+            for translating, virtual_ids, physical_slots in (
+                (False, False, True),
+                (True, False, False),
+                (False, True, False),
+            ):
+                with self.subTest(
+                    role=role, translating=translating, virtual_ids=virtual_ids
+                ):
+                    runner = self._runner(name=name, draft=role == "nextn")
+                    runner.runner_ids.is_translating = translating
+                    runner.token_to_kv_pool_allocator.hands_out_virtual_ids = (
+                        virtual_ids
+                    )
+                    runner.server_args._resolved_overrides = [
+                        ("test", {"speculative_num_steps": 5})
+                    ]
+                    binding = NS(role=role, draft_mode="fused", build=Mock())
+                    prepare = Mock(
+                        return_value=(
+                            binding if physical_slots else Decline("virtual slots")
+                        )
+                    )
+
+                    result = self._install(runner, prepare, role=role)
+
+                    prepare.assert_called_once()
+                    resources, cfg = prepare.call_args.args
+                    self.assertIsInstance(resources, PreparationView)
+                    self.assertIs(resources.model, runner.model)
+                    self.assertIs(resources.token_to_kv_pool, runner.token_to_kv_pool)
+                    self.assertIs(resources.physical_slots, physical_slots)
+                    self.assertEqual(cfg.speculative_num_steps, 5)
+                    if physical_slots:
+                        self.assertIs(result, binding)
+                        binding.build.assert_called_once_with(runner.model)
+                    else:
+                        self.assertIsNone(result)
+                        binding.build.assert_not_called()
 
     def test_disabled_or_non_npu_skips_installation(self):
         for device, enabled in (("npu", False), ("cuda", True), ("cpu", True)):
@@ -207,6 +243,23 @@ class TestInstallMegakernels(unittest.TestCase):
                 peers=peers,
                 world=2,
             )
+
+    def test_peer_draft_mode_disagreement_fails_before_build(self):
+        architecture = "GlmMoeDsaForCausalLMNextN"
+        runner = self._runner(name=architecture, draft=True)
+        binding = NS(role="nextn", draft_mode="fused", build=Mock())
+        local_signature = (architecture, "nextn", "fused", 3, 4)
+        peer_signature = (architecture, "nextn", "stepwise", 3, 4)
+
+        def peers(local):
+            self.assertEqual(local, (local_signature, None, None))
+            return [local, (peer_signature, None, None)]
+
+        with self.assertRaisesRegex(RuntimeError, "preflight failed"):
+            self._install(
+                runner, Mock(return_value=binding), role="nextn", peers=peers, world=2
+            )
+        binding.build.assert_not_called()
 
 
 class TestDecodeBackend(unittest.TestCase):
