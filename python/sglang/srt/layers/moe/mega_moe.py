@@ -39,7 +39,12 @@ from sglang.srt.layers.moe.utils import MoeA2ABackend, get_moe_a2a_backend
 from sglang.srt.model_executor.runner import get_is_capture_mode
 from sglang.srt.multimodal.dsv41.vl_routing import vision_topk
 from sglang.srt.runtime_context import get_parallel
-from sglang.srt.utils import get_device_sm, is_hip, is_sm100_supported
+from sglang.srt.utils import (
+    get_device_sm,
+    is_gfx942_supported,
+    is_hip,
+    is_sm100_supported,
+)
 
 if TYPE_CHECKING:
     from deep_gemm import SymmBuffer
@@ -314,6 +319,9 @@ def _destroy_mega_moe_localizer() -> None:
 def is_mega_moe_experts_ready(experts) -> bool:
     if not experts._mega_moe_weights_built:
         return False
+    if _use_amd_flydsl_mega_moe(get_moe_a2a_backend()) and is_gfx942_supported():
+        # aiter MegaMoEGfx942Fp8, built from the block-FP8 experts at load
+        return True
     if _device_sm == 90:
         return experts._mega_moe_sm90_mxfp4 or is_sm90_fp8_mega_moe_available(experts)
     # The SM100 mega kernels exist for compute capability 10.x only.
@@ -703,11 +711,30 @@ def run_mega_routed_experts(
     min_reserved_num_sms: int = 0,
     combine_epilogue=None,
     inputs_staged: bool = False,
+    forward_batch: Optional[ForwardBatch] = None,
 ) -> torch.Tensor:
     # Rows are this rank's tokens; the returned rows are fully combined.
     # min_reserved_num_sms: SMs to leave for kernels the caller overlaps on another stream.
     # inputs_staged: the routing and the nvfp4 activations are already in `buf`
     # (megamoe_route_stage), so the pre-dispatch is skipped.
+    if _use_amd_flydsl_mega_moe(get_moe_a2a_backend()) and is_gfx942_supported():
+        from sglang.srt.layers.moe.mega_moe_flydsl import run_mega_routed_gfx942
+
+        assert routed_scaling_factor == 1.0 and num_shared_experts == 0, (
+            "gfx942 aiter MegaMoE: routed experts only, no routed scaling"
+        )
+        return run_mega_routed_gfx942(
+            experts,
+            hidden_states,
+            topk_ids,
+            topk_weights,
+            hidden_size=hidden_size,
+            intermediate_size=intermediate_size,
+            top_k=top_k,
+            num_tokens=num_tokens,
+            forward_batch=forward_batch,
+        )
+
     import deep_gemm
 
     num_max_tokens_per_rank = (

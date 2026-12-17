@@ -1388,6 +1388,9 @@ class Envs:
     SGLANG_AMD_FLYDSL_MEGA_MOE_DECODE_MTPR = EnvInt(0)
     SGLANG_AMD_FLYDSL_MEGA_QUANT = EnvStr("")
     SGLANG_AITER_MEGA_RANK_SYNC = EnvBool(False)
+    # gfx942 aiter MegaMoEGfx942Fp8: GB per GPU the tuned EP8 decode kernels may spend on a second copy of the routed
+    # experts (their weight layout differs from the larger capacity's); above it every capacity runs the generic kernel.
+    SGLANG_AMD_GFX942_MEGA_MOE_DUAL_LAYOUT_GB = EnvFloat(32.0)
     SGLANG_AITER_MEGA_EPLB_PREFILL_ONLY = EnvBool(False)
     SGLANG_AITER_MEGA_EPLB_FUSED_MAP_RECORD = EnvBool(False)
     # Above 8192 tokens of context, aiter's non-static workspace is large enough
