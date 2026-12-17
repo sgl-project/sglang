@@ -22,19 +22,6 @@ export LD_LIBRARY_PATH="${ASCEND_HOME_PATH}/lib64:${ASCEND_HOME_PATH}/lib:${ASCE
 
 GITHUB_PROXY_URL="${GITHUB_PROXY_URL:-}"
 
-case "${DEVICE_ARCH}" in
-aarch64)
-    TRITON_WHEEL_URL="https://ascend-triton-open.obs.cn-north-4.myhuaweicloud.com/triton-ascend/20261105160244/triton_ascend-3.6.0%2Bdev20261105160244-cp312-cp312-manylinux_2_27_aarch64.manylinux_2_34_aarch64.whl"
-    ;;
-x86_64)
-    TRITON_WHEEL_URL="https://ascend-triton-open.obs.cn-north-4.myhuaweicloud.com/triton-ascend/20261105160244/triton_ascend-3.6.0%2Bdev20261105160244-cp312-cp312-manylinux_2_27_x86_64.manylinux_2_34_x86_64.whl"
-    ;;
-*)
-    echo "Unsupported architecture: ${DEVICE_ARCH}" >&2
-    exit 1
-    ;;
-esac
-
 apt update -y && apt install -y \
     unzip \
     build-essential \
@@ -97,7 +84,7 @@ ${PIP_INSTALL} "https://github.com/kvcache-ai/Mooncake/releases/download/v0.3.14
 
 ${PIP_INSTALL} --no-deps "mindiesd==${MINDIESD_VERSION}" \
     --index-url https://pypi.org/simple/
-${PIP_INSTALL} "${TRITON_WHEEL_URL}"
+${PIP_INSTALL} triton-ascend==3.6.0.post3
 
 #torch_npu patch
 sed -Ei -e '/^[[:space:]]*"torch\.npu\.random\.manual_seed(_all)?",[[:space:]]*$/d' -e 's/^([[:space:]]*)"torch\.npu\.set_device",/\1"torch.npu.random.manual_seed_all",\n\1"torch.npu.random.manual_seed",\n\1"torch.npu.set_device",/' /usr/local/python3.12.15/lib/python3.12/site-packages/torch_npu/dynamo/trace_rule.py
