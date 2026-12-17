@@ -153,8 +153,9 @@ class TestNpuUpdateWeightsFromDistributed(CustomTestCase):
         self.assertEqual(response.status_code, 200, response.text)
         torch.distributed.destroy_process_group(pg)
 
-    def _post_update_async(self, base_url, group_name, *, flattened_bucket=False):
-        manifest = self.flattened_manifest if flattened_bucket else self.manifest
+    def _post_update_async(
+        self, base_url, group_name, manifest, *, flattened_bucket=False
+    ):
         result = {}
 
         def _run():
@@ -198,25 +199,50 @@ class TestNpuUpdateWeightsFromDistributed(CustomTestCase):
         )
 
     def test_01_hccl_refit(self):
+        # Make a skipped bucket restore observable without another full transfer.
+        expert = next(
+            t for t in self.manifest if t[0].endswith(".mlp.experts.0.gate_proj.weight")
+        )
+        zeros = torch.zeros_like(
+            load_checkpoint_tensor(self.tensor_index, expert[0]), device="npu:1"
+        )
         group_name = "npu_rl_hccl_refit"
         pg = self._create_group(self.lane_url, group_name)
         try:
-            for flattened_bucket in (False, True):
+            for step, manifest in (
+                ("per_tensor", self.manifest),
+                ("zero_expert", [expert]),
+                ("flattened_bucket", self.flattened_manifest),
+            ):
+                bucket = step == "flattened_bucket"
                 begin_weight_update(self.lane_url)
                 try:
                     thread, result = self._post_update_async(
-                        self.lane_url, group_name, flattened_bucket=flattened_bucket
+                        self.lane_url, group_name, manifest, flattened_bucket=bucket
                     )
-                    self._broadcast_all(pg, flattened_bucket=flattened_bucket)
+                    if step == "zero_expert":
+                        torch.distributed.broadcast(zeros, src=0, group=pg)
+                    else:
+                        self._broadcast_all(pg, flattened_bucket=bucket)
                     thread.join(timeout=1800)
                 finally:
                     end_weight_update(self.lane_url)
 
                 self.assertNotIn("error", result, f"update thread failed: {result}")
                 self.assertEqual(result.get("status"), 200, result.get("text"))
-                self._assert_reference(
-                    f"HCCL refit ({flattened_bucket=}) did not reproduce startup loading"
-                )
+                if step == "zero_expert":
+                    changed = logprob_signature(
+                        self.lane_url, weights.SIGNATURE_PROMPTS
+                    )
+                    self.assertNotEqual(
+                        [ids for ids, _ in changed],
+                        [ids for ids, _ in self.reference],
+                        f"zeroing {expert[0]} had no effect",
+                    )
+                else:
+                    self._assert_reference(
+                        f"HCCL {step} did not reproduce startup loading"
+                    )
         finally:
             self._destroy_group(self.lane_url, group_name, pg)
 
