@@ -15,6 +15,34 @@ from sglang.srt.function_call.utils import safe_literal_eval
 
 logger = logging.getLogger(__name__)
 
+_SIMPLE_PARAMETER_SCHEMA_KEYS = {
+    "type",
+    "properties",
+    "required",
+    "additionalProperties",
+    "title",
+    "description",
+    "default",
+    "examples",
+    "$schema",
+}
+
+
+def _is_parameterless_tool(name: str, tools: List[Tool]) -> bool:
+    for tool in tools:
+        if tool.function.name == name:
+            schema = tool.function.parameters
+            # Other schema keywords can introduce inputs even with empty properties.
+            return schema is None or (
+                isinstance(schema, dict)
+                and schema.keys() <= _SIMPLE_PARAMETER_SCHEMA_KEYS
+                and schema.get("type", "object") == "object"
+                and schema.get("properties", {}) == {}
+                and schema.get("required", []) == []
+                and schema.get("additionalProperties", False) is False
+            )
+    return False
+
 
 class Llama32Detector(BaseFormatDetector):
     """
@@ -64,6 +92,7 @@ class Llama32Detector(BaseFormatDetector):
         decoder = json.JSONDecoder()
         idx = 0
         last_call_end = None
+        after_invalid_name = False
         safe_idx = idx  # End of the last tool call and its optional separator.
         all_actions = []
         action_text_len = len(action_text)
@@ -71,6 +100,8 @@ class Llama32Detector(BaseFormatDetector):
             unseparated = idx == last_call_end
             idx = WHITESPACE.match(action_text, idx).end()
             if idx == action_text_len:
+                break
+            if after_invalid_name and action_text[idx] != "{":
                 break
             try:
                 obj, end = decoder.raw_decode(action_text, idx)
@@ -100,7 +131,7 @@ class Llama32Detector(BaseFormatDetector):
 
                 if obj is None:
                     # After an invalid name, only try the immediately following object.
-                    if unseparated and last_call_end != safe_idx:
+                    if after_invalid_name:
                         break
                     idx = action_text.find('{"name":', idx + 1)
                     if idx == -1:
@@ -112,29 +143,33 @@ class Llama32Detector(BaseFormatDetector):
                 break
             name = obj.get("name")
             if not isinstance(name, str) or not name:
-                if unseparated:
+                if unseparated or after_invalid_name:
                     break
                 # Keep the invalid object as text unless a later call succeeds.
+                after_invalid_name = True
                 idx = WHITESPACE.match(action_text, end).end()
                 if action_text.startswith(self.tool_call_separator, idx):
                     idx += len(self.tool_call_separator)
                 elif action_text.startswith(self.bot_token, idx):
                     idx += len(self.bot_token)
-                elif idx > end and action_text.startswith("{", idx):
-                    idx = last_call_end = end
+                elif idx > end:
+                    last_call_end = idx
                 else:
                     break
                 continue
 
             if unseparated:
-                # Follow parse_base_json's precedence but require an explicit object.
+                # Match parse_base_json's precedence when both keys are present.
                 args = obj.get("parameters")
                 if not args and "arguments" in obj:
                     args = obj["arguments"]
-                if not isinstance(args, dict):
+                if not isinstance(args, dict) and not (
+                    obj.keys() == {"name"} and _is_parameterless_tool(name, tools)
+                ):
                     break
 
             all_actions.append(obj)
+            after_invalid_name = False
             idx = last_call_end = end
             if action_text.startswith(self.tool_call_separator, idx):
                 idx += len(self.tool_call_separator)

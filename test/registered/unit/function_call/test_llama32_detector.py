@@ -102,6 +102,7 @@ class TestLlama32Detector(CustomTestCase):
 
     def test_trailing_text_without_separator_preserves_first_character(self):
         """Keep trailing text even when it starts with JSON or names a tool."""
+        self.tools.append(Tool(function=Function(name="get_time")))
         json_call = '{"name":"search","arguments":{"query":"x"}}'
         tagged_call = "<|python_tag|>" + json_call
         python_call = "{'name': 'search', 'arguments': {'query': 'x'}}"
@@ -111,6 +112,9 @@ class TestLlama32Detector(CustomTestCase):
             (tagged_call, '{"count":1}'),
             (tagged_call, "{'count': 1}"),
             (json_call, "Done"),
+            (json_call, '\n{"available":true,"name":"get_time"}'),
+            (json_call, '\n{"name":"get_time","arguments":null}'),
+            (json_call, '\n{"name":"unknown"}'),
             (json_call, '\n\n{"available":true,"name":"search"}'),
             (json_call, '\n\n{"available":true,"name":"search","arguments":null}'),
             (
@@ -135,6 +139,7 @@ class TestLlama32Detector(CustomTestCase):
         call = '{"name":"search","arguments":{"query":"x"}}'
         for text, expected in (
             (invalid + ";" + call, ["search"]),
+            ('{"name":["search"]}; \n' + call, ["search"]),
             (invalid + "<|python_tag|>" + call, ["search"]),
             (invalid + "\n" + call, ["search"]),
             (
@@ -159,16 +164,60 @@ class TestLlama32Detector(CustomTestCase):
 
     def test_invalid_name_before_trailing_text(self):
         """Keep the invalid object and suffix if no call immediately follows."""
-        for suffix in (
-            '{"available":true,"name":"search"}',
-            'Example: {"name":"search","arguments":{}}',
-            '{status} Example: {"name":"search","arguments":{}}',
+        invalid = '{"name":"","arguments":{}}\n'
+        example = 'Example: {"name":"search","arguments":{"query":"x"}}'
+        for text in (
+            invalid + '{"available":true,"name":"search"}',
+            invalid + example,
+            invalid + "{status} " + example,
+            '{"name":["search"]}; ' + example,
+            '{"name":["search"]}; {status} ' + example,
+            '<|python_tag|>{"name":null}<|python_tag|> ' + example,
         ):
-            with self.subTest(suffix=suffix):
-                text = '{"name":"","arguments":{}}\n' + suffix
+            with self.subTest(text=text):
                 result = self.detector.detect_and_parse(text, self.tools)
                 self.assertEqual(result.calls, [])
-                self.assertEqual(result.normal_text, text)
+                self.assertEqual(
+                    result.normal_text, text.removeprefix("<|python_tag|>")
+                )
+
+    def test_name_only_follow_up(self):
+        """Only parameterless tools accept name-only calls without a separator."""
+        first = '{"name":"search","arguments":{"query":"x"}}\n'
+        second = '{"name":"get_time"}'
+        for parameters in (
+            None,
+            {},
+            {"type": "object"},
+            {"type": "object", "title": "GetTime", "description": "No inputs"},
+            {"type": "object", "properties": {}},
+            {"type": "object", "additionalProperties": False},
+        ):
+            with self.subTest(parameters=parameters):
+                tool = Tool(function=Function(name="get_time", parameters=parameters))
+                result = self.detector.detect_and_parse(
+                    first + second, self.tools + [tool]
+                )
+                self.assertEqual([c.name for c in result.calls], ["search", "get_time"])
+                self.assertEqual(json.loads(result.calls[1].parameters), {})
+                self.assertEqual(result.normal_text, "")
+
+        zone = {"zone": {"type": "string"}}
+        empty = {"type": "object", "properties": {}}
+        for parameters in (
+            {"type": "object", "properties": zone},
+            {**empty, "allOf": [{"properties": zone, "required": ["zone"]}]},
+            {**empty, "minProperties": 1},
+            {**empty, "additionalProperties": {"type": "string"}},
+            {**empty, "$ref": "#/$defs/TimeOptions"},
+        ):
+            with self.subTest(parameters=parameters):
+                tool = Tool(function=Function(name="get_time", parameters=parameters))
+                result = self.detector.detect_and_parse(
+                    first + second, self.tools + [tool]
+                )
+                self.assertEqual([c.name for c in result.calls], ["search"])
+                self.assertEqual(result.normal_text, second)
 
     def test_parameterless_tool_calls(self):
         """Empty argument objects and explicitly separated calls are valid."""
