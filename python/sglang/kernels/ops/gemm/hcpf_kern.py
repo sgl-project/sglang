@@ -296,22 +296,28 @@ class _YwSs:
         w1 = load_w1(normw, col)
         cute.arch.griddepcontrol_wait()
         cute.arch.griddepcontrol_launch_dependents()
-        offs = [((Int64(row) * Int64(HC) + Int64(b)) * Int64(H) + Int64(col)) * Int64(2) for b in range(HC)]
-        cvs = [TA._ld_v4(c + offs[b]) for b in range(HC)]
-        sq = [Float32(0.0)] * HC
-        for b in range(HC):
-            ww = []
-            for j in range(4):
-                c_lo, c_hi = TA._unpack_bf16x2(cvs[b][j])
-                sq[b] = TA._fma(c_lo, c_lo, sq[b])
-                sq[b] = TA._fma(c_hi, c_hi, sq[b])
-                ww.append(TA._pack_bf16x2(mul_rn(c_lo, w1[b][2 * j]), mul_rn(c_hi, w1[b][2 * j + 1])))
-            TA._st_v4(yw + offs[b], ww[0], ww[1], ww[2], ww[3])
-        for b in range(HC):
-            for i in range(5):
-                sq[b] = sq[b] + cute.arch.shuffle_sync_bfly(sq[b], offset=16 >> i)
+        sq = _yw_ss_body(c, yw, row, col, w1)
         if tidx % Int32(32) == Int32(0):
             _store_ss(ss, row, cta * Int32(self.threads // 32) + tidx // Int32(32), sq)
+
+
+def _yw_ss_body(c, yw, row, col, w1):
+    """A plain function (its loops unroll at trace time): the 4 branch loads in one batch, y_w stores, warp ss."""
+    offs = [((Int64(row) * Int64(HC) + Int64(b)) * Int64(H) + Int64(col)) * Int64(2) for b in range(HC)]
+    cvs = [TA._ld_v4(c + offs[b]) for b in range(HC)]
+    sq = [Float32(0.0)] * HC
+    for b in range(HC):
+        ww = []
+        for j in range(4):
+            c_lo, c_hi = TA._unpack_bf16x2(cvs[b][j])
+            sq[b] = TA._fma(c_lo, c_lo, sq[b])
+            sq[b] = TA._fma(c_hi, c_hi, sq[b])
+            ww.append(TA._pack_bf16x2(mul_rn(c_lo, w1[b][2 * j]), mul_rn(c_hi, w1[b][2 * j + 1])))
+        TA._st_v4(yw + offs[b], ww[0], ww[1], ww[2], ww[3])
+    for b in range(HC):
+        for i in range(5):
+            sq[b] = sq[b] + cute.arch.shuffle_sync_bfly(sq[b], offset=16 >> i)
+    return sq
 
 
 _YW: list = []
