@@ -28,6 +28,8 @@ from typing import List, Optional, Union
 
 import torch
 import torch.nn.functional as F
+import triton
+import triton.language as tl
 from torch import nn
 from transformers import PretrainedConfig
 
@@ -544,6 +546,46 @@ class NemotronShortcutIndexer(nn.Module):
         )
 
 
+@triton.jit
+def _route_logit_space_kernel(
+    logits_ptr,
+    bias_ptr,
+    weights_ptr,
+    ids_ptr,
+    num_experts,
+    stride_row,
+    TOPK: tl.constexpr,
+    TOPK_PAD: tl.constexpr,
+    RENORMALIZE: tl.constexpr,
+    BLOCK: tl.constexpr,
+):
+    """One token per program: TOPK argmax rounds over logits + bias, then the
+    unbiased sigmoid weights of the picks, optionally renormalized."""
+    row = tl.program_id(0)
+    offs = tl.arange(0, BLOCK)
+    mask = offs < num_experts
+    logits = tl.load(logits_ptr + row * stride_row + offs, mask=mask, other=0.0).to(
+        tl.float32
+    )
+    biased = logits + tl.load(bias_ptr + offs, mask=mask, other=0.0).to(tl.float32)
+    biased = tl.where(mask, biased, float("-inf"))
+    slots = tl.arange(0, TOPK_PAD)
+    ids = tl.zeros([TOPK_PAD], dtype=tl.int32)
+    weights = tl.zeros([TOPK_PAD], dtype=tl.float32)
+    for k in tl.static_range(TOPK):
+        best = tl.argmax(biased, axis=0)
+        picked = offs == best
+        w = tl.sum(tl.where(picked, tl.sigmoid(logits), 0.0), axis=0)
+        ids = tl.where(slots == k, best.to(tl.int32), ids)
+        weights = tl.where(slots == k, w, weights)
+        biased = tl.where(picked, float("-inf"), biased)
+    if RENORMALIZE:
+        weights = weights / (tl.sum(weights, axis=0) + 1e-20)
+    keep = slots < TOPK
+    tl.store(ids_ptr + row * TOPK + slots, ids, mask=keep)
+    tl.store(weights_ptr + row * TOPK + slots, weights, mask=keep)
+
+
 def route_logit_space(
     *,
     hidden_states: torch.Tensor,
@@ -554,6 +596,26 @@ def route_logit_space(
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """Select topk(logits + bias), weight by the unbiased sigmoid scores
     (routed_scaling_factor is applied by the caller)."""
+    if gating_output.is_cuda and gating_output.stride(-1) == 1:
+        # One fused launch instead of topk, gather, sigmoid and renormalize.
+        rows, num_experts = gating_output.shape
+        device = gating_output.device
+        weights = torch.empty(rows, topk, dtype=torch.float32, device=device)
+        ids = torch.empty(rows, topk, dtype=torch.int32, device=device)
+        if rows:
+            _route_logit_space_kernel[(rows,)](
+                gating_output,
+                bias.contiguous(),
+                weights,
+                ids,
+                num_experts,
+                gating_output.stride(0),
+                TOPK=topk,
+                TOPK_PAD=triton.next_power_of_2(topk),
+                RENORMALIZE=renormalize,
+                BLOCK=triton.next_power_of_2(num_experts),
+            )
+        return weights, ids
     logits = gating_output.float()
     topk_ids = torch.topk(logits + bias, k=topk, dim=-1, sorted=False)[1]
     topk_weights = logits.gather(1, topk_ids).sigmoid()
