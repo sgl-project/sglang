@@ -1,11 +1,11 @@
 """MI35x InferenceX AgentX curve for GLM-5.2 MXFP4 with EAGLE MTP, one point per
 run.
 
-Runs the point AGENTX_POINT (``tp8-c1``, ``tp4-c16``, ``tp4-dcp4-c48``, ...) of
+Runs the point AGENTX_POINT (``tp8-c1``, ``tp4-c4``, ``tp4-dcp4-c48``, ...) of
 InferenceX's ``glm5.2-fp4-mi355x-sglang-agentic-mtp`` row against this checkout;
 see ``sglang.test.agentx_common``. The row has three arms: TP8 on GPU KV, TP4
-with HiCache host-DRAM offload, and TP4 with DCP4. Both TP4 arms have a c16
-point, so the DCP4 one is ``tp4-dcp4-c16``. InferenceX runs this row on rocm720
+with HiCache host-DRAM offload, and TP4 with DCP4 (``tp4-dcp4-c16`` to
+``tp4-dcp4-c48``). InferenceX runs this row on rocm720
 and the nightly on rocm10, so its published points are a reference, not a
 like-for-like comparison.
 
