@@ -17,6 +17,7 @@ is rejected (i.e. the test is sensitive to the bug it guards against).
 
 import math
 import unittest
+from types import SimpleNamespace
 from typing import Dict, Tuple
 
 import torch
@@ -423,6 +424,63 @@ class TestAscendMellum2PerLayerRope(CustomTestCase):
             torch.testing.assert_close(
                 k_bad.float(), k_f_ref.float(), rtol=RTOL, atol=ATOL
             )
+
+
+class TestAscendSwaSinksRouting(CustomTestCase):
+    """Which layers take the attention_sinks branch in forward_extend / forward_decode."""
+
+    def _backend(self, hybrid_swa: bool, use_fia: bool = False):
+        from sglang.srt.hardware_backend.npu.attention.ascend_backend import (
+            AscendAttnBackend,
+        )
+
+        backend = AscendAttnBackend.__new__(AscendAttnBackend)
+        backend.is_hybrid_swa = hybrid_swa
+        backend.use_fia = use_fia
+        return backend
+
+    def test_swa_layers_without_logit_cap_take_the_sinks_path(self):
+        # Mellum2: hybrid SWA, no sinks, no logit cap.
+        backend = self._backend(hybrid_swa=True)
+        layer = SimpleNamespace(sliding_window_size=1024, logit_cap=0.0)
+        self.assertTrue(backend._takes_sinks_path(layer, None))
+
+    def test_swa_layers_with_logit_cap_stay_on_the_generic_path(self):
+        # Gemma 2 style soft-capping: the attention_sinks kernels have no logit cap.
+        backend = self._backend(hybrid_swa=True)
+        layer = SimpleNamespace(sliding_window_size=4096, logit_cap=50.0)
+        self.assertFalse(backend._takes_sinks_path(layer, None))
+
+    def test_swa_layers_with_logit_cap_keep_the_fia_branch(self):
+        # Under FIA these layers already took this branch, which is what applies
+        # the sliding window there (not the attention_sinks kernels).
+        backend = self._backend(hybrid_swa=True, use_fia=True)
+        layer = SimpleNamespace(sliding_window_size=4096, logit_cap=50.0)
+        self.assertTrue(backend._takes_sinks_path(layer, None))
+
+    def test_sinks_layers_and_full_attention_layers_are_unchanged(self):
+        backend = self._backend(hybrid_swa=True)
+        sinks = torch.zeros(4)
+        self.assertTrue(
+            backend._takes_sinks_path(
+                SimpleNamespace(sliding_window_size=None, logit_cap=50.0), sinks
+            )
+        )
+        self.assertFalse(
+            backend._takes_sinks_path(
+                SimpleNamespace(sliding_window_size=None, logit_cap=0.0), None
+            )
+        )
+        self.assertFalse(
+            backend._takes_sinks_path(
+                SimpleNamespace(sliding_window_size=-1, logit_cap=0.0), None
+            )
+        )
+        self.assertFalse(
+            self._backend(hybrid_swa=False)._takes_sinks_path(
+                SimpleNamespace(sliding_window_size=1024, logit_cap=0.0), None
+            )
+        )
 
 
 if __name__ == "__main__":

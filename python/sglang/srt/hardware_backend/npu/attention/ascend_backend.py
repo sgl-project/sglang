@@ -671,6 +671,17 @@ class AscendAttnBackend(AttentionBackend):
             and layer.sliding_window_size > -1
         )
 
+    def _takes_sinks_path(self, layer: RadixAttention, sinks) -> bool:
+        """Layers with attention sinks, or hybrid-SWA layers that need this branch.
+
+        The attention_sinks kernels have no `logit_cap`, so layers that
+        soft-cap the logits (e.g. Gemma 2) only take this branch under FIA,
+        as before; without FIA they keep the generic path below.
+        """
+        return sinks is not None or (
+            self._is_swa_layer(layer) and (layer.logit_cap == 0 or self.use_fia)
+        )
+
     def _neutral_sinks(
         self, layer: RadixAttention, dtype: torch.dtype, device
     ) -> torch.Tensor:
@@ -2866,9 +2877,11 @@ class AscendAttnBackend(AttentionBackend):
                     )
                 return attn_output
 
-            # SWA layers always take this branch: the generic non-FIA path below
-            # neither applies the sliding window nor uses the SWA block tables.
-            if sinks is not None or self._is_swa_layer(layer):
+            # SWA layers without logit capping always take this branch: the
+            # generic non-FIA path below neither applies the sliding window nor
+            # uses the SWA block tables. Layers with `logit_cap != 0` only take
+            # it under FIA, where they do not reach the attention_sinks kernels.
+            if self._takes_sinks_path(layer, sinks):
                 # Use SWA block tables if hybrid SWA is enabled for this layer
                 if self._is_swa_layer(layer):
                     block_tables = self.forward_metadata.block_tables_swa
@@ -4784,9 +4797,11 @@ class AscendAttnBackend(AttentionBackend):
                     )
                 return attn_output
 
-            # SWA layers always take this branch: the generic non-FIA path below
-            # neither applies the sliding window nor uses the SWA block tables.
-            if sinks is not None or self._is_swa_layer(layer):
+            # SWA layers without logit capping always take this branch: the
+            # generic non-FIA path below neither applies the sliding window nor
+            # uses the SWA block tables. Layers with `logit_cap != 0` only take
+            # it under FIA, where they do not reach the attention_sinks kernels.
+            if self._takes_sinks_path(layer, sinks):
                 # Use SWA block tables if hybrid SWA is enabled for this layer
                 if self._is_swa_layer(layer):
                     block_tables = self.forward_metadata.block_tables_swa
