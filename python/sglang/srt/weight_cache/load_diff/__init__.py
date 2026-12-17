@@ -17,7 +17,7 @@ from .construction import Baseline, record_construction
 from .exporter import export
 from .format import SnapshotError
 from .installer import _install as _install
-from .installer import install
+from .installer import install, owner_expert_map_digest
 from .verify import _verify_install as _verify_install
 
 __all__ = [
@@ -26,6 +26,7 @@ __all__ = [
     "check_install",
     "export",
     "install",
+    "owner_expert_map_digest",
     "record_construction",
 ]
 
