@@ -17,6 +17,7 @@ from sglang.srt.eplb.expert_location import (
     get_eplb_group,
 )
 from sglang.srt.eplb.expert_location_updater import update_expert_weights_single_layer
+from sglang.srt.hardware_backend.npu.eplb.bounded import split_placement
 from sglang.srt.hardware_backend.npu.eplb.coordinator import WeightWriteback
 from sglang.srt.hardware_backend.npu.eplb.placement import (
     PlanningSpec,
@@ -118,7 +119,7 @@ class _RoutingPlan:
 
     host_rows: dict[int, _RoutingTensors]
     device_rows: _RoutingTensors
-    last_layer: int
+    last_step: int
 
 
 class NpuEplbRuntime:
@@ -160,13 +161,24 @@ class NpuEplbRuntime:
         self.weights = {
             layer: adapter.make_weight_views(weights[layer]) for layer in self.layer_ids
         }
-        self._weight_staging = adapter.create_temp_buffers()
-        if any(buffer.size(0) != spec.local_experts for buffer in self._weight_staging):
+        if any(
+            field.size(0) != spec.local_experts
+            for field in self.weights[self.layer_ids[0]]
+        ):
             raise ValueError(
                 "Async EPLB weight rows do not match the local expert count"
             )
+        limit = envs.SGLANG_NPU_EPLB_STAGING_ROWS.get()
+        if limit != 0 and limit < 2:
+            raise ValueError("SGLANG_NPU_EPLB_STAGING_ROWS must be 0 or at least 2")
+        self.staging_rows = min(limit or spec.local_experts, spec.local_experts)
+        self._weight_staging = adapter.create_temp_buffers(self.staging_rows)
         self._packed_fields = (
-            _PackedExpertFields.create(self._weight_staging, ordered=order_submissions)
+            _PackedExpertFields.create(
+                self._weight_staging,
+                ordered=order_submissions,
+                send_rows=spec.local_experts,
+            )
             if pack_small_fields
             else None
         )
@@ -231,6 +243,16 @@ class NpuEplbRuntime:
                             num_logical_experts=self.metadata.num_logical_experts,
                             narrowed_layers=self.narrowed_replica_layers,
                         )
+                        if (
+                            placement is not None
+                            and self.staging_rows < self.spec.local_experts
+                        ):
+                            placement = split_placement(
+                                placement,
+                                self.metadata.physical_to_logical_map_cpu,
+                                self.spec.local_experts,
+                                self.staging_rows,
+                            )
                 except Exception as exc:
                     error = str(exc)
             return broadcast_placement(
@@ -300,14 +322,19 @@ class NpuEplbRuntime:
             replica_counts=(replica_table != -1).sum(dim=-1),
             static_dispatch=static_dispatch,
         ).pin_memory()
+        # Give successive installs of one layer distinct control votes. The
+        # low component (modulo num_layers) is the actual model layer.
+        steps = placement.layers
+        if self.staging_rows < self.spec.local_experts:
+            steps = tuple(
+                i * self.metadata.num_layers + layer for i, layer in enumerate(steps)
+            )
         self._routing_plan = _RoutingPlan(
-            host_rows={
-                layer: pinned.row_at(i) for i, layer in enumerate(placement.layers)
-            },
+            host_rows={step: pinned.row_at(i) for i, step in enumerate(steps)},
             device_rows=device_rows,
-            last_layer=placement.layers[-1],
+            last_step=steps[-1],
         )
-        return placement.layers
+        return steps
 
     def _check_stream(self):
         if self.device_module.current_stream() != self._owner_stream:
@@ -328,6 +355,7 @@ class NpuEplbRuntime:
         routing = self._routing_plan
         assert routing is not None
         host_rows = routing.host_rows[layer]
+        layer = layer % self.metadata.num_layers
         # Keep the Work handles alive through stream completion.
         work_handles: list[dist.Work] = []
         with self.device_module.stream(self._p2p_stream):
@@ -420,13 +448,15 @@ class NpuEplbRuntime:
         start = time.perf_counter()
         routing = self._routing_plan
         assert routing is not None
+        step = layer
+        layer = step % self.metadata.num_layers
         get_global_expert_distribution_recorder().before_layer_install(layer)
         writeback()
         _install_routing_layer(
-            self.metadata, layer, routing.host_rows[layer], routing.device_rows
+            self.metadata, layer, routing.host_rows[step], routing.device_rows
         )
         self.narrowed_replica_layers.discard(layer)
-        if layer == routing.last_layer:
+        if step == routing.last_step:
             self._routing_plan = None
         self.install_enqueue_seconds += time.perf_counter() - start
 

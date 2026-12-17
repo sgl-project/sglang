@@ -316,6 +316,20 @@ def update_expert_weights_single_layer(
         (rank + 1) * num_local_physical_experts,
     )
 
+    # A bounded asynchronous receiver indexes scratch by changed slot, while
+    # sends and installs still address the original full weight tensors.
+    compact_rows = None
+    if (
+        stage_transfers is not None
+        and temp_buffers[0].size(0) < num_local_physical_experts
+    ):
+        compact_rows = {}
+        for slot in range(*local_expert_location_range):
+            if old_physical_to_logical_map[slot] != new_physical_to_logical_map[slot]:
+                compact_rows[slot] = len(compact_rows)
+        if len(compact_rows) > temp_buffers[0].size(0):
+            raise ValueError("EPLB plan exceeds per-rank staging capacity")
+
     # Destination slot per p2p recv entry, so dropping a recv drops its copy too.
     recv_dst_by_info_index: Dict[int, int] = {}
 
@@ -335,7 +349,7 @@ def update_expert_weights_single_layer(
             stage_transfers(
                 p2p_op_infos,
                 [
-                    (_get_local_expert_location(src), _get_local_expert_location(dst))
+                    (_get_staging_row(src), _get_local_expert_location(dst))
                     for src, dst in buffer2weight_copy_infos
                 ],
             )
@@ -375,7 +389,7 @@ def update_expert_weights_single_layer(
         for src_expert_location in range(*local_expert_location_range):
             if old_physical_to_logical_map[src_expert_location] == logical_expert_id:
                 for i in range(num_tensors):
-                    _get_tensor(temp_buffers, i, dst_expert_location).copy_(
+                    temp_buffers[i][_get_staging_row(dst_expert_location)].copy_(
                         _get_tensor(routed_experts_weights, i, src_expert_location)
                     )
                 buffer2weight_copy_infos.append(
@@ -457,7 +471,7 @@ def update_expert_weights_single_layer(
                     P2POp(
                         op=torch.distributed.irecv,
                         tensor=_p2p_tensor_view(
-                            _get_tensor(temp_buffers, i, dst_expert_location)
+                            temp_buffers[i][_get_staging_row(dst_expert_location)]
                         ),
                         peer=src_rank,
                         group=group,
@@ -635,6 +649,13 @@ def update_expert_weights_single_layer(
 
     def _get_tensor(tensors, tensor_index: int, expert_location: int) -> torch.Tensor:
         return tensors[tensor_index][_get_local_expert_location(expert_location)]
+
+    def _get_staging_row(slot: int) -> int:
+        return (
+            compact_rows[slot]
+            if compact_rows is not None
+            else _get_local_expert_location(slot)
+        )
 
     def _get_local_expert_location(expert_location: int) -> int:
         assert (

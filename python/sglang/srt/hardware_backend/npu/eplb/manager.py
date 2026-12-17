@@ -40,17 +40,17 @@ class _AsyncStatAccumulator(_StatAccumulator):
     def __init__(self, metadata, rank):
         super().__init__(metadata, rank)
         self.window_samples = 0
-        self._previous_layouts: dict[int, tuple[int, torch.Tensor]] = {}
+        self._previous_layouts: list[tuple[int, int, torch.Tensor]] = []
 
     def append(self, forward_pass_id, gatherer_key, single_pass_data, outputs):
         super().append(forward_pass_id, gatherer_key, single_pass_data, outputs)
         self.window_samples += 1
 
     def before_layer_install(self, layer):
-        # Each layer moves once per epoch. Reset discards its history.
+        # Bounded staging may publish the same layer several times per epoch.
         if self.window_samples:
             old_row = self._expert_location_metadata.physical_to_logical_map_cpu[layer]
-            self._previous_layouts[layer] = (self.window_samples, old_row.clone())
+            self._previous_layouts.append((layer, self.window_samples, old_row.clone()))
 
     def reset(self):
         super().reset()
@@ -194,7 +194,8 @@ class _AsyncStatAccumulator(_StatAccumulator):
         oldest_slot = (next_slot - retained_samples) % capacity
         overwritten_samples = self.window_samples - retained_samples
 
-        for layer, (samples_at_install, old_row) in self._previous_layouts.items():
+        # Restore prefixes newest first so older samples get their original map.
+        for layer, samples_at_install, old_row in reversed(self._previous_layouts):
             retained_before_install = samples_at_install - overwritten_samples
             if retained_before_install <= 0:
                 continue

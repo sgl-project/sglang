@@ -77,6 +77,66 @@ class TestNpuExpertWeightStorage(CustomTestCase):
                 for table in (replicas, metadata.logical_to_all_physical_map, cached):
                     self.assertTrue(torch.equal(table[layer].cpu(), expected))
 
+    def test_bounded_nz_cycle_replays_each_intermediate_layout(self):
+        from sglang.srt.eplb import expert_location
+        from sglang.srt.hardware_backend.npu.eplb.bounded import split_placement
+        from sglang.srt.hardware_backend.npu.eplb.placement import MigrationPlacement
+
+        # A single-rank rotation exercises storage and stream ordering without HCCL.
+        initial = torch.arange(4).view(1, 4)
+        target = initial.roll(-1, dims=1)
+        plan = split_placement(
+            MigrationPlacement((0,), target, target.argsort(-1).unsqueeze(-1)),
+            initial,
+            local=4,
+            limit=2,
+        )
+        with patch.object(expert_location, "get_exec") as config:
+            config.return_value.moe.eplb_async_rebalance = True
+            config.return_value.moe.ep_dispatch_algorithm = None
+            metadata = ExpertLocationMetadata._init_raw(
+                1, initial.npu(), initial.unsqueeze(-1).npu()
+            )
+        data = (
+            torch.arange(5 * 129 * 68, dtype=torch.int32)
+            .remainder(251)
+            .to(torch.int8)
+            .reshape(5, 129, 68)
+        )
+        full = torch.ops.npu.npu_format_cast(data.npu(), 29).view(torch.int32)
+        reference = self._physical_copy(full).cpu()
+        with runtime.envs.SGLANG_NPU_EPLB_STAGING_ROWS.override(2):
+            worker = runtime.NpuEplbRuntime(
+                {0: [full[:4].detach()]},
+                metadata,
+                PlanningSpec(4, 4, None, 1, EplbAlgorithm.deepseek),
+                rank=0,
+                world_size=1,
+                ranks_per_node=1,
+            )
+        self.assertEqual(worker.staging_memory()[0], 2 * reference.size(1))
+        observed = torch.empty_like(reference, device=full.device)
+        routes = torch.empty_like(metadata.logical_to_all_physical_map)
+        graph = torch.npu.NPUGraph()
+        with torch.npu.graph(graph):
+            torch.ops.npu.copy_memory_(observed, full.view(torch.uint8), True)
+            routes.copy_(metadata.logical_to_all_physical_map)
+        steps = worker.prepare(
+            PlacementRows(
+                plan.layers, plan.physical_to_logical, plan.logical_to_physical, None
+            )
+        )
+        self.assertEqual(len(set(steps)), 3)
+        with patch.object(runtime, "get_global_expert_distribution_recorder"):
+            for step, layout in zip(steps, plan.physical_to_logical, strict=True):
+                worker.record_source_ready()
+                worker.install(step, worker.stage(step))
+                graph.replay()
+                torch.npu.synchronize()
+                self.assertTrue(torch.equal(observed.cpu()[:4], reference[layout]))
+                self.assertTrue(torch.equal(observed.cpu()[4], reference[4]))
+                self.assertTrue(torch.equal(routes.cpu()[0, :, 0], layout.argsort()))
+
     def test_packed_nz_migration_preserves_storage_and_graph(self):
         # Match ModelSlim: convert INT8 to NZ, then export an INT32 dtype view.
         # The last expert is shared, and the unaligned dimensions exercise NZ padding.

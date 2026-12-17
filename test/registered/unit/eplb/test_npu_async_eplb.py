@@ -309,6 +309,111 @@ class TestAsyncEplbMemory(unittest.TestCase):
             self.assertEqual(allocate.call_count, 2)
 
 
+class TestBoundedEplbStaging(unittest.TestCase):
+    def test_split_cycle_preserves_coverage_and_final_replica_order(self):
+        from sglang.srt.eplb import expert_location as el
+        from sglang.srt.hardware_backend.npu.eplb.bounded import split_placement
+
+        # A full-rank change including retirement of a copy of 0 and creation of 4.
+        current = torch.tensor([[0, 1, 2, 3, 4, 5, 0, 1]])
+        target = torch.tensor([[2, 3, 4, 5, 1, 0, 1, 4]])
+        inverse = torch.tensor([[[5, -1], [6, 4], [0, -1], [1, -1], [7, 2], [3, -1]]])
+        picks = inverse[..., :1].expand(-1, -1, 2)
+        plan = placement.MigrationPlacement((0,), target, inverse, picks)
+        with patch.object(el, "_prefer_same_node_experts", return_value=False):
+            result = split_placement(plan, current, local=4, limit=2)
+        self.assertGreater(len(result.layers), 1)
+        previous = current[0]
+        for row, replicas, dispatch in zip(*result[1:], strict=True):
+            self.assertLessEqual(int((row != previous).view(2, 4).sum(1).max()), 2)
+            self.assertTrue((dispatch >= 0).all())
+            self.assertTrue(
+                torch.equal(row[dispatch], torch.arange(6)[:, None].expand(-1, 2))
+            )
+            for expert, slots in enumerate(replicas):
+                self.assertCountEqual(
+                    slots[slots >= 0].tolist(),
+                    (row == expert).nonzero().flatten().tolist(),
+                )
+            previous = row
+        self.assertTrue(torch.equal(previous, target[0]))
+        self.assertTrue(torch.equal(result.logical_to_physical[-1, :, :2], inverse[0]))
+        self.assertTrue(torch.equal(result.static_dispatch[-1], picks[0]))
+        with self.assertRaisesRegex(ValueError, "two rows"):
+            split_placement(plan, current, local=4, limit=1)
+
+    def test_compact_rows_stage_before_local_swap(self):
+        from sglang.srt.eplb.expert_location_updater import (
+            update_expert_weights_single_layer,
+        )
+        from sglang.srt.hardware_backend.npu.eplb.weights import _make_weight_writeback
+
+        weight = torch.arange(4, dtype=torch.uint8).view(4, 1)
+        buffers = [torch.empty(2, 1, dtype=torch.uint8)]
+        staged = []
+
+        def stage(ops, rows):
+            staged.extend(rows)
+
+        def run(target):
+            update_expert_weights_single_layer(
+                [weight],
+                buffers,
+                [0, 1, 2, 3],
+                target,
+                4,
+                1,
+                0,
+                1,
+                stage_transfers=stage,
+            )
+
+        run([0, 3, 2, 1])
+        self.assertEqual(staged, [(0, 1), (1, 3)])
+        self.assertEqual(weight.flatten().tolist(), [0, 1, 2, 3])
+        _make_weight_writeback([weight], buffers, staged)()
+        self.assertEqual(weight.flatten().tolist(), [0, 3, 2, 1])
+        with self.assertRaisesRegex(ValueError, "capacity"):
+            run([1, 2, 3, 0])
+
+    def test_packing_retains_full_send_capacity(self):
+        fields = [
+            torch.arange(16, dtype=torch.uint8).view(4, 4),
+            torch.arange(8, dtype=torch.uint8).view(4, 2),
+        ]
+        staging = [torch.empty_like(field[:2]) for field in fields]
+        packed = _PackedExpertFields.create(staging, ordered=False, send_rows=4)
+        packed.pack(fields)
+        self.assertEqual(packed.receive_buffers[-1].size(0), 2)
+        self.assertTrue(torch.equal(packed.send_buffer, torch.cat(fields, 1)))
+
+    def test_dump_across_repeated_installs_and_ring_wrap(self):
+        from sglang.srt.hardware_backend.npu.eplb import manager
+
+        acc = object.__new__(manager._AsyncStatAccumulator)
+        buffer = manager._CircularBuffer((1, 3), 3, torch.int32, "cpu")
+        acc._global_physical_count_of_buffered_step = buffer
+        layout = torch.tensor([[0, 1, 2]])
+        acc._expert_location_metadata = SimpleNamespace(
+            physical_to_logical_map_cpu=layout,
+            physical_to_logical_map=layout,
+            num_layers=1,
+            num_logical_experts=3,
+        )
+        acc._previous_layouts = []
+        acc.window_samples = 0
+        for i in range(4):
+            buffer.append(torch.tensor([[i + 1, 0, 0]], dtype=torch.int32))
+            acc.window_samples += 1
+            if i in (1, 2):
+                acc.before_layer_install(0)
+                layout.copy_(layout.roll(-1, dims=1))
+        self.assertEqual(
+            acc._logical_counts(buffer.get_all()).squeeze(1).tolist(),
+            [[0, 0, 4], [2, 0, 0], [0, 3, 0]],
+        )
+
+
 class TestAsyncEplbTransport(unittest.TestCase):
     def test_only_cap_single_host_migration_buffers(self):
         from sglang.srt.hardware_backend.npu.eplb.startup import _migration_buffer_mib
@@ -352,7 +457,7 @@ class TestAsyncEplbSnapshot(unittest.TestCase):
         accumulator = object.__new__(manager._AsyncStatAccumulator)
         accumulator._communication_group = tp
         accumulator._enable = False
-        accumulator._previous_layouts = {}
+        accumulator._previous_layouts = []
         accumulator.window_samples = 3
         buffer = manager._CircularBuffer((1, 4), 2, torch.int32, "cpu")
         for index in range(3):
@@ -404,7 +509,7 @@ class TestAsyncEplbSnapshot(unittest.TestCase):
         accumulator._history = manager._DequeCollection(accumulator.window_sizes)
         accumulator._history.append(0.5)
         accumulator._reset_server_log_history = False
-        accumulator._previous_layouts = {}
+        accumulator._previous_layouts = []
         accumulator.window_samples = 1
         buffer = manager._CircularBuffer((1, 4), 1, torch.int32, "cpu")
         buffer.append(torch.ones(1, 4, dtype=torch.int32))
@@ -442,7 +547,7 @@ class TestAsyncEplbSnapshot(unittest.TestCase):
                 with self.subTest(gated=gated, local_ready=local_ready):
                     accumulator = object.__new__(manager._AsyncStatAccumulator)
                     accumulator._enable = gated
-                    accumulator._previous_layouts = {}
+                    accumulator._previous_layouts = []
                     counts = torch.ones(2, 1, 4, dtype=torch.int32)
                     accumulator._global_physical_count_of_buffered_step = (
                         SimpleNamespace(
@@ -490,7 +595,7 @@ class TestAsyncEplbSnapshot(unittest.TestCase):
             with self.subTest(reset_failed=reset_failed):
                 accumulator = object.__new__(manager._AsyncStatAccumulator)
                 accumulator._enable = False
-                accumulator._previous_layouts = {}
+                accumulator._previous_layouts = []
                 buffer = manager._CircularBuffer((1, 4), 2, torch.int32, "cpu")
                 buffer.append(torch.ones(1, 4, dtype=torch.int32))
                 accumulator._global_physical_count_of_buffered_step = buffer

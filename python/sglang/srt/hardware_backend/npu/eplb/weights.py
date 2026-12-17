@@ -405,10 +405,12 @@ class _ExpertWeightAdapter:
             compute_format_digest=compute_format_digest,
         )
 
-    def create_temp_buffers(self) -> list[torch.Tensor]:
+    def create_temp_buffers(self, rows: int | None = None) -> list[torch.Tensor]:
         return [
             torch.empty(
-                layout.expert_byte_shape,
+                layout.expert_byte_shape
+                if rows is None
+                else (rows, layout.expert_byte_shape[1]),
                 dtype=torch.uint8,
                 device=layout.device,
             )
@@ -434,7 +436,7 @@ class _PackedExpertFields:
 
     @classmethod
     def create(
-        cls, staging: list[torch.Tensor], *, ordered: bool
+        cls, staging: list[torch.Tensor], *, ordered: bool, send_rows: int | None = None
     ) -> _PackedExpertFields | None:
         # The weight adapter exposes contiguous [expert, bytes] tensors.
         # Ordered decode waits for submission. Keep its existing packing limit.
@@ -447,15 +449,13 @@ class _PackedExpertFields:
         if len(packed_indices) < 2:
             return None
         # Packing reads all local rows even if only a few experts move.
-        if (
-            not ordered
-            and sum(staging[i].nbytes for i in packed_indices) > _MAX_PACKED_SEND_BYTES
-        ):
+        send_rows = send_rows or staging[0].size(0)
+        widths = [staging[i].size(1) for i in packed_indices]
+        if not ordered and send_rows * sum(widths) > _MAX_PACKED_SEND_BYTES:
             return None
         direct_indices = tuple(
             i for i in range(len(staging)) if i not in packed_indices
         )
-        widths = [staging[i].size(1) for i in packed_indices]
         receive_buffer = staging[0].new_empty((staging[0].size(0), sum(widths)))
         for i, view in zip(
             packed_indices, receive_buffer.split(widths, dim=1), strict=True
@@ -464,7 +464,7 @@ class _PackedExpertFields:
         return cls(
             packed_indices=packed_indices,
             direct_indices=direct_indices,
-            send_buffer=torch.empty_like(receive_buffer),
+            send_buffer=receive_buffer.new_empty((send_rows, sum(widths))),
             receive_buffers=[staging[i] for i in direct_indices] + [receive_buffer],
         )
 

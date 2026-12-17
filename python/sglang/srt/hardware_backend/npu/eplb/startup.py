@@ -211,6 +211,7 @@ def create_npu_async_eplb(
             "serving_mode": serving_mode,
             "prefill_admission": runtime.use_prefill_admission,
             "p2p_batch_size": runtime.p2p_batch_size,
+            "staging_rows": runtime.staging_rows,
             "HCCL_BUFFSIZE": p2p_buffer_mib,
             "warm_tp": warm_tp,
             "hccl_timeout": hccl_timeout,
@@ -251,11 +252,12 @@ def create_npu_async_eplb(
     weight_bytes, routing_bytes, packed_fields = runtime.staging_memory()
     logger.info(
         "Async NPU EPLB ready: weight_staging_bytes=%d routing_staging_bytes=%d "
-        "hccl_buffer_mib=%d hccl_blocking_wait=%s layers_per_chunk=1 packed_fields=%d",
+        "hccl_buffer_mib=%d hccl_blocking_wait=%s layers_per_chunk=1 packed_fields=%d staging_rows=%d",
         weight_bytes,
         routing_bytes,
         p2p_buffer_mib,
         blocking_wait,
         packed_fields,
+        runtime.staging_rows,
     )
     return AsyncEplbCoordinator(control, runtime)
