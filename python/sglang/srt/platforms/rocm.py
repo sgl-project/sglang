@@ -6,7 +6,7 @@ PyTorch exposes ROCm through the same ``torch.cuda.*`` API surface as CUDA
 only overrides identity (``_enum``, ``device_name``).
 """
 
-from sglang.srt.platforms.cuda import CudaDeviceMixin
+from sglang.srt.platforms.cuda import CudaDeviceMixin, CudaSRTPlatform
 from sglang.srt.platforms.device_mixin import PlatformEnum
 from sglang.srt.platforms.interface import PlatformCapabilities, SRTPlatform
 
@@ -30,6 +30,9 @@ class RocmSRTPlatform(RocmDeviceMixin, SRTPlatform):
         hicache_device_kernels=True,
         supports_pynccl=True,
     )
+
+    # PyTorch's HIP shim uses the CUDA profiler's trace and snapshot conventions.
+    get_graph_capture_profile_config = CudaSRTPlatform.get_graph_capture_profile_config
 
     def get_vendor_profiler(self, activity: str, context):
         if activity == "RPD":

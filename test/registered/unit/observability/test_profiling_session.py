@@ -326,6 +326,25 @@ class TestServingProfileManager(CustomTestCase):
         self.assertFalse(detailed_annotations_enabled())
         self.assertFalse(self.stop_profile().success)
 
+    def test_startup_failure_clears_request_and_detailed_annotations(self):
+        with patch.object(self.platform, "create_torch_profiler") as create:
+            for error in (OSError("cannot write trace"), KeyboardInterrupt()):
+                with self.subTest(error=type(error).__name__):
+                    create.side_effect = error
+                    if isinstance(error, KeyboardInterrupt):
+                        with self.assertRaises(KeyboardInterrupt):
+                            self.start_profile(
+                                activities=["CPU"], detailed_annotations=True
+                            )
+                    else:
+                        result = self.start_profile(
+                            activities=["CPU"], detailed_annotations=True
+                        )
+                        self.assertFalse(result.success)
+                        self.assertEqual(result.message, str(error))
+                    self.assertIsNone(self.manager.request)
+                    self.assertFalse(detailed_annotations_enabled())
+
     def test_delayed_start_and_exact_step_limit(self):
         self.assertTrue(self.start_profile(start_step=12, num_steps=2).success)
         self.step()

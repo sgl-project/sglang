@@ -6,12 +6,18 @@ from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
 import torch
-import torch_npu  # noqa: F401
+import torch_npu
 
+from sglang.srt import platforms
 from sglang.srt.hardware_backend.npu.graph_runner import npu_cudagraph_backend as mod
 from sglang.srt.hardware_backend.npu.graph_runner.npu_cudagraph_backend import (
     NPUCudaGraphBackend,
 )
+from sglang.srt.model_executor.runner_backend.capture_profile import (
+    CaptureProfileOptions,
+)
+from sglang.srt.platforms.npu import NPUSRTPlatform
+from sglang.srt.runtime_context import get_parallel
 from sglang.test.ci.ci_register import register_npu_ci
 from sglang.test.test_utils import CustomTestCase
 
@@ -88,11 +94,21 @@ class TestPrepareCaptureForward(CustomTestCase):
 
 class TestCaptureProfileContext(CustomTestCase):
     def test_builds_profiler_context(self):
-        with tempfile.TemporaryDirectory() as tmpdir:
-            with patch.dict("os.environ", {"SGLANG_TORCH_PROFILER_DIR": tmpdir}):
-                ctx = _new_backend().capture_profile_context(options=None)
+        options = CaptureProfileOptions(
+            runner_name="NPUCudaGraphBackend",
+            per_shape=True,
+            get_trace_tag=lambda: None,
+        )
+        with (
+            tempfile.TemporaryDirectory() as tmpdir,
+            patch.object(platforms, "_current_platform", NPUSRTPlatform()),
+            get_parallel().override(tp_rank=0),
+            patch.dict("os.environ", {"SGLANG_TORCH_PROFILER_DIR": tmpdir}),
+        ):
+            ctx = _new_backend().capture_profile_context(options)
 
-        self.assertTrue(hasattr(ctx, "__enter__"))
+        self.assertFalse(ctx.per_shape)
+        self.assertIn(torch_npu.profiler.ProfilerActivity.NPU, ctx.torch.activities)
 
 
 class TestCaptureOne(CustomTestCase):

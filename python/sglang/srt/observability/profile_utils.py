@@ -168,14 +168,16 @@ class ProfileManager:
         set_detailed_annotations_enabled(self.request.detailed_annotations)
         try:
             session.start()
-        except RuntimeError as error:
-            self._clear_capture()
-            return ProfileReqOutput(success=False, message=str(error))
-        except BaseException:
-            self._clear_capture()
-            raise
-        self.profiler = session
-        return ProfileReqOutput(success=True, message="Succeeded")
+        except Exception as error:
+            return ProfileReqOutput(
+                success=False, message=str(error) or type(error).__name__
+            )
+        else:
+            self.profiler = session
+            return ProfileReqOutput(success=True, message="Succeeded")
+        finally:
+            if self.profiler is None:
+                self._clear_capture()
 
     def _stop(self) -> ProfileReqOutput:
         request = self.request
