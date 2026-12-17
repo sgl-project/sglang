@@ -1,7 +1,16 @@
 """SGLang public API."""
 
+import os as _os
 import platform as _platform
 import sys as _sys
+
+if (
+    "SGLANG_LIVE_UPDATE_PKG_ROOT" in _os.environ
+    and "SGLANG_LIVE_UPDATE_RECORD_DIR" in _os.environ
+):
+    from sglang.srt.live_update.bootstrap import arm_from_copy as _arm_from_copy
+
+    _arm_from_copy()
 
 from sglang.srt.debug_utils.rocprofiler_register import torch_built_with_hip as _is_hip
 

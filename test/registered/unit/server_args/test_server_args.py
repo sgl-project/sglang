@@ -6627,13 +6627,18 @@ class TestRustServerUnsupportedArgs(CustomTestCase):
         "checkpoint_prepare_on_startup": ["--checkpoint-prepare-on-startup"],
         "return_input_ids": ["--return-input-ids"],
         "return_output_ids": ["--return-output-ids"],
+        "enable_live_update": ["--enable-live-update", "--admin-api-key", "k"],
     }
 
     @staticmethod
     def _resolve(cli_args, rust_server=True):
         args = prepare_server_args(["--model-path", "dummy", *cli_args])
         # `override` leaves the variable set when its body raises.
-        with patch.dict(os.environ), envs.SGLANG_RUST_SERVER.override(rust_server):
+        with (
+            patch.dict(os.environ),
+            envs.SGLANG_RUST_SERVER.override(rust_server),
+            override_platform(is_cuda=True, is_hip=False),
+        ):
             args.resolve_once()
         return args
 
@@ -6669,8 +6674,12 @@ class TestRustServerUnsupportedArgs(CustomTestCase):
                     ValueError, f"does not support {cli_args[0]}:"
                 ):
                     self._resolve(cli_args)
-                # The Python frontend honors them.
-                self._resolve(cli_args, rust_server=False)
+                # The Python frontend honors them (--enable-live-update requires Python 3.12+).
+                if name == "enable_live_update" and sys.version_info < (3, 12):
+                    with self.assertRaisesRegex(ValueError, "Python older than 3.12"):
+                        self._resolve(cli_args, rust_server=False)
+                else:
+                    self._resolve(cli_args, rust_server=False)
 
     def test_fastokens_tokenizer_backend_is_accepted(self):
         self._resolve(["--tokenizer-backend", "fastokens"])
