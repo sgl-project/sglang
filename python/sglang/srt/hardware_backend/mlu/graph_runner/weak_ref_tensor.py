@@ -13,6 +13,8 @@
 # ==============================================================================
 from __future__ import annotations
 
+import ctypes
+
 import torch
 import torch_mlu
 
@@ -34,8 +36,11 @@ def weak_ref_tensor(tensor: torch.Tensor) -> torch.Tensor:
         "device": tensor.device,
         "storage_offset": tensor.storage_offset(),
     }
+    # PyTorch takes an int64_t. Preserve all address bits when bit 63 is set.
     weak_storage = torch._C._construct_storage_from_data_pointer(
-        metadata["data_ptr"], metadata["device"], metadata["nbytes"]
+        ctypes.c_int64(metadata["data_ptr"]).value,
+        metadata["device"],
+        metadata["nbytes"],
     )
     return torch_mlu._MLUC._construct_MLU_Tensor_From_Storage_And_Metadata(
         metadata, weak_storage
