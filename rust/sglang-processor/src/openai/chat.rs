@@ -35,6 +35,7 @@ use crate::tool_call::{
 mod tools;
 
 use tools::RequestTools;
+pub(super) use tools::is_python_truthy;
 
 mod beam;
 #[cfg(feature = "render")]
@@ -524,7 +525,7 @@ pub fn lower_chat_with_prompt(
     }
     let tool_definitions = raw.get("tools").and_then(Value::as_array).cloned();
     let parallel_tool_calls = raw.get("parallel_tool_calls") != Some(&Value::Bool(false));
-    let tool_parsing = match (tool_call_parser, has_tools, &tool_definitions) {
+    let mut tool_parsing = match (tool_call_parser, has_tools, &tool_definitions) {
         (Some(parser), true, Some(definitions)) if deepseek.is_none() => {
             tool_detector(parser, definitions).ok_or(Unsupported("tool_parser"))?;
             Some((parser.to_owned(), definitions.clone()))
@@ -608,14 +609,24 @@ pub fn lower_chat_with_prompt(
     };
     let beam_lowered = beam::lower(
         beam::BeamLowerContext {
+            settings,
             reasoning_parser,
             tool_call_parser,
             has_tools,
             tool_choice: &beam_tool_choice,
             tool_definitions: tool_definitions.as_deref(),
+            tool_parsing: tool_parsing.as_ref(),
             parallel_tool_calls,
+            thinking,
             continuation_message,
             rendered_prompt,
+            no_stop_trim: request.no_stop_trim,
+            caller_stop_token_ids: request
+                .stop_token_ids
+                .as_ref()
+                .map(|l| l.items.clone())
+                .unwrap_or_default(),
+            tokenizer: tokenizer.as_ref(),
         },
         sampling,
     )?;
@@ -665,6 +676,12 @@ pub fn lower_chat_with_prompt(
         }
         sampling.stop = Some(OneOrList::List(stops).into());
     }
+    if beam_lowered.clear_require_reasoning {
+        lowered.require_reasoning = Some(false);
+    }
+    if beam_lowered.skip_tool_extraction {
+        tool_parsing = None;
+    }
     let (include_usage, continuous_usage_stats) =
         usage_flags(request.stream_options.as_ref(), settings);
     let reasoning = parser
@@ -675,10 +692,14 @@ pub fn lower_chat_with_prompt(
                 force_reasoning: Some(thinking),
                 stream_reasoning: request.stream_reasoning,
                 previous_content,
-                rendered_prefix: Some(beam_lowered.prompt_prefix.clone()),
+                rendered_prefix: Some(beam_lowered.prompt_prefix),
                 force_nonempty_content: kwargs.get("force_nonempty_content")
                     == Some(&Value::Bool(true)),
-                beam: BeamReasoningOptions::default(),
+                beam: BeamReasoningOptions {
+                    constrained: beam_lowered.constrained,
+                    json_keys: beam_lowered.json_keys,
+                    grammar_start: beam_lowered.grammar_start,
+                },
             },
         });
     let history_tool_calls = request
