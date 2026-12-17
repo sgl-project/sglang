@@ -126,6 +126,50 @@ def test_anima_gated_residual_norm_matches_eager_and_observes_hooks():
         assert torch.equal(actual, expected)
 
 
+@torch.inference_mode()
+def test_anima_erf_gelu_cold_capture_falls_back(monkeypatch):
+    from sglang.kernels.ops.diffusion.activation import gelu_erf_lookup_triton as gelu
+    from sglang.multimodal_gen.runtime.models.dits import anima
+
+    gate = anima.BitExactFusionGate("cold GELU", per_signature=True)
+    monkeypatch.setattr(anima, "_ANIMA_GELU", gate)
+    monkeypatch.setattr(gelu, "_TABLES", {})
+    x = torch.randn((1, 4096, 8192), device="cuda", dtype=torch.bfloat16)
+    F.gelu(x)
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        out = anima._ffn_gelu(x)
+    x.normal_()
+    graph.replay()
+    assert not gate.verified and not gelu._TABLES
+    assert torch.equal(out.view(torch.int16), F.gelu(x).view(torch.int16))
+
+
+@torch.inference_mode()
+def test_anima_erf_gelu_uses_all_bf16_encodings(monkeypatch):
+    from sglang.multimodal_gen.runtime.models.dits import anima
+
+    gate = anima.BitExactFusionGate("test GELU", per_signature=True)
+    monkeypatch.setattr(anima, "_ANIMA_GELU", gate)
+    bits = torch.arange(65536, device="cuda", dtype=torch.int32).short()
+    x = bits.view(torch.bfloat16).repeat(512).view(1, 4096, 8192)
+    expected = F.gelu(x)
+    actual = anima._ffn_gelu(x)
+    assert gate.is_verified((x.device, x.shape))
+    assert torch.equal(actual.view(torch.int16), expected.view(torch.int16))
+    for other in (x[:, :1], x.transpose(1, 2), x._neg_view(), x.half()):
+        assert anima.try_gelu_erf_lookup(other) is None
+    tail = x.new_empty(x.numel() + 1)
+    assert anima.try_gelu_erf_lookup(tail) is None
+
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        out = anima._ffn_gelu(x)
+    x.normal_()
+    graph.replay()
+    assert torch.equal(out.view(torch.int16), F.gelu(x).view(torch.int16))
+
+
 def test_flux2_token_cat_nvfp4_matches_flashinfer():
     import flashinfer
 
