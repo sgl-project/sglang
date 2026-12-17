@@ -1122,6 +1122,7 @@ class _GraftReq:
         self.kv_rotation_base = None
         self.lock = None
         self.finished_reason = None
+        self.finished_len = None
         self.session = None
         self.session_id = None
 
@@ -1796,6 +1797,16 @@ def _whole_pages(indices):
 class TestShardedHostSlots(CustomTestCase):
     """Host slots share the device's widened space and owner classes, so a
     backup's host pages land on the ranks that hold its device pages."""
+
+    def test_component_only_backup_needs_no_full_page_owner(self):
+        pool = _host_pool(0)
+        before = pool.available_size()
+        slots = pool.alloc(0)
+        self.assertEqual(slots.numel(), 0)
+        self.assertEqual(slots.dtype, torch.int64)
+        self.assertEqual(pool.available_size(), before)
+        with self.assertRaises(AssertionError):
+            pool.alloc(PS)
 
     def test_rows_stay_per_rank_and_the_index_space_widens(self):
         pool = _host_pool(shard_rank=1)
