@@ -26,8 +26,14 @@ from sglang.kernels.ops.diffusion.activation.silu_mul_bitexact import (
     fused_packed_silu_mul_bitexact,
     fused_silu_mul_bitexact,
 )
+from sglang.kernels.ops.diffusion.attention.umt5_relative_bias import (
+    masked_relative_bias,
+)
 from sglang.kernels.ops.diffusion.common import fast_launch
 from sglang.kernels.ops.diffusion.common.fast_launch import replay_launches
+from sglang.kernels.ops.diffusion.layout.ulysses_qkv_triton import (
+    pack_qkv_destination_major,
+)
 from sglang.kernels.ops.diffusion.modulate.head_gate_triton import head_gate_mul
 from sglang.kernels.ops.diffusion.modulate.residual_gate_fp32 import _residual_gate_fp32
 from sglang.kernels.ops.diffusion.modulate.wan_temb_table_slices_triton import (
@@ -37,18 +43,43 @@ from sglang.kernels.ops.diffusion.norm.native_bf16_rmsnorm_triton import (
     rmsnorm_scale,
     rmsnorm_tanh_residual,
 )
+from sglang.kernels.ops.diffusion.norm.qkv_head_rmsnorm_bitexact import (
+    qkv_head_rmsnorm_bitexact,
+)
+from sglang.kernels.ops.diffusion.norm.rms_norm_scale_bitexact import (
+    rms_norm_scale_bitexact,
+)
+from sglang.kernels.ops.diffusion.norm.rmsnorm_cast_before_weight_bitexact import (
+    apply_rms_weight_bf16,
+    rmsnorm_cast_before_weight_modulate_bitexact,
+    rmsnorm_cast_before_weight_rope_bitexact,
+    rmsnorm_cast_before_weight_scale_bitexact,
+    rmsnorm_mean_square_bitexact,
+)
+from sglang.kernels.ops.diffusion.norm.rmsnorm_indexed_scale_bitexact import (
+    rmsnorm_indexed_scale_bitexact,
+)
 from sglang.kernels.ops.diffusion.norm.rmsnorm_scale_shift_bitexact import (
     fused_rmsnorm_scale_shift_bitexact,
+    fused_scale_residual_rmsnorm_scale_shift_bitexact,
+)
+from sglang.kernels.ops.diffusion.norm.rmsnorm_scale_shift_triton import (
+    rmsnorm_indexed_scale_shift,
+    rmsnorm_scale_shift_per_token,
 )
 from sglang.kernels.ops.diffusion.norm.zimage_qk_rmsnorm_triton import (
     zimage_qk_rmsnorm_native,
 )
+from sglang.kernels.ops.diffusion.rope import flux3_video_qknorm_rope_triton
 from sglang.kernels.ops.diffusion.rope.flux2_qknorm_rope_triton import (
     flux2_strided_qknorm_rope,
 )
 from sglang.kernels.ops.diffusion.rope.matrix_rope import apply_matrix_rope
 from sglang.kernels.ops.diffusion.rope.rope_rotate_half_bitexact import (
     fused_rope_rotate_half_bitexact,
+)
+from sglang.kernels.ops.diffusion.rope.rope_rotate_half_fp32 import (
+    fused_rope_rotate_half_fp32,
 )
 from sglang.kernels.ops.diffusion.routing.group_limited_topk_triton import (
     _group_limited_topk_cuda,
@@ -158,7 +189,114 @@ WRAPPERS = {
     ),
     "bias_silu": lambda: (fused_bias_silu, (_bf16(2, 64, 8, 8), _bf16(64))),
     "bias_glu": lambda: (fused_bias_glu, (_bf16(2, 64, 8, 8), None)),
+    "masked_relative_bias": lambda: (
+        masked_relative_bias,
+        (
+            _bf16(32, 64),
+            torch.randint(32, (255,), device="cuda"),
+            torch.randint(2, (2, 128), device="cuda"),
+        ),
+    ),
+    "pack_qkv_destination_major": lambda: (
+        pack_qkv_destination_major,
+        (_bf16(256, 16, 128), _bf16(256, 16, 128), _bf16(256, 16, 128), 2),
+    ),
+    "qkv_head_rmsnorm_bitexact": lambda: (
+        qkv_head_rmsnorm_bitexact,
+        (_bf16(1, 1024, 3, 128), _bf16(128), _bf16(128)),
+    ),
+    "rms_norm_scale_bitexact": lambda: (
+        rms_norm_scale_bitexact,
+        (_bf16(1, 256, 4096), _bf16(4096), _bf16(1, 256, 4096)),
+    ),
+    "rmsnorm_mean_square_bitexact": lambda: (
+        rmsnorm_mean_square_bitexact,
+        (_qkv_slices(256, 24)[0],),
+    ),
+    "apply_rms_weight_bf16": lambda: (
+        apply_rms_weight_bf16,
+        (_fp32(1, 128, 3072), _fp32(1, 128, 1), _bf16(3072)),
+    ),
+    "rmsnorm_cast_before_weight_modulate_bitexact": lambda: (
+        rmsnorm_cast_before_weight_modulate_bitexact,
+        (_bf16(1, 256, 3072), _bf16(3072), _bf16(1, 3072), _bf16(1, 3072)),
+    ),
+    "rmsnorm_cast_before_weight_rope_bitexact": lambda: (
+        rmsnorm_cast_before_weight_rope_bitexact,
+        (_qkv_slices(256, 24)[0], _bf16(128), _bf16(256, 128), _bf16(256, 128)),
+    ),
+    "rmsnorm_cast_before_weight_scale_bitexact": lambda: (
+        rmsnorm_cast_before_weight_scale_bitexact,
+        (_bf16(1, 256, 3840), _bf16(3840), _bf16(1, 1, 3840)),
+    ),
+    "rmsnorm_indexed_scale_bitexact": lambda: (
+        rmsnorm_indexed_scale_bitexact,
+        (
+            _bf16(1, 256, 4096),
+            _fp32(2, 4096),
+            torch.randint(2, (256,), device="cuda", dtype=torch.bool),
+        ),
+    ),
+    "fused_scale_residual_rmsnorm_scale_shift_bitexact": lambda: (
+        fused_scale_residual_rmsnorm_scale_shift_bitexact,
+        (
+            _bf16(1, 126, 2048),
+            _bf16(1, 126, 2048),
+            _bf16(1, 1, 2048),
+            _bf16(2048),
+            _bf16(1, 1, 2048),
+            _bf16(1, 1, 2048),
+            EPS,
+        ),
+    ),
+    "rmsnorm_scale_shift_per_token": lambda: (
+        rmsnorm_scale_shift_per_token,
+        (
+            _bf16(1, 256, 3072),
+            _bf16(3072),
+            _bf16(1, 256, 3072),
+            _bf16(1, 256, 3072),
+            EPS,
+        ),
+    ),
+    "rmsnorm_indexed_scale_shift": lambda: (
+        rmsnorm_indexed_scale_shift,
+        (
+            _bf16(256, 3072),
+            _bf16(3072),
+            _fp32(2, 3072),
+            _fp32(2, 3072),
+            torch.randint(2, (256,), device="cuda"),
+            EPS,
+        ),
+    ),
+    "fused_rope_rotate_half_fp32": lambda: (
+        fused_rope_rotate_half_fp32,
+        (
+            _bf16(1, 128, 16, 128),
+            _bf16(1, 128, 16, 128),
+            _fp32(128, 128),
+            _fp32(128, 128),
+        ),
+    ),
+    "flux3_video_qknorm_rope": lambda: (
+        flux3_video_qknorm_rope_triton.flux3_video_qknorm_rope,
+        (
+            _bf16(1, 2, 8, 8, 3, 16, 64),
+            _bf16(1, 2, 8, 8, 1, 64),
+            _bf16(1, 2, 8, 8, 1, 64),
+        ),
+    ),
 }
+
+
+def test_inference_plan_does_not_skip_grad_check():
+    fn, args = WRAPPERS["fused_rope_rotate_half_fp32"]()
+    with torch.no_grad():
+        fn(*args)
+    args[0].requires_grad_()
+    with torch.enable_grad(), pytest.raises(ValueError):
+        fn(*args)
 
 
 def _no_jit(self, *args, **kwargs):

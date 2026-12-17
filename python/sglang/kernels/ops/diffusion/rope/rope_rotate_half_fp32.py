@@ -10,6 +10,7 @@ import triton
 import triton.language as tl
 
 from sglang.kernels.numerics import mul_rn_f32
+from sglang.kernels.ops.diffusion.common.fast_launch import replay_launches
 
 
 # N and S change with the resolution, so they stay out of the constexprs. N is a
@@ -77,6 +78,12 @@ def fused_rope_rotate_half_fp32(q, k, cos, sin):
         raise ValueError(
             "Expected contiguous CUDA FP16/BF16 Q/K [B,S,H,128] and FP32 cos/sin [S,128]"
         )
+    return _launch_rope(q, k, cos, sin)
+
+
+# Grad mode is not part of a launch signature. Validate it before replay.
+@replay_launches
+def _launch_rope(q, k, cos, sin):
     out_q, out_k = torch.empty_like(q), torch.empty_like(k)
     _, seq, heads, dim = q.shape
     with torch.cuda.device(q.device):

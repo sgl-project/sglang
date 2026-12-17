@@ -30,6 +30,7 @@ import triton  # type: ignore
 import triton.language as tl  # type: ignore
 
 from sglang.kernels.numerics import round_bf16_to_fp32
+from sglang.kernels.ops.diffusion.common.fast_launch import replay_launches
 from sglang.kernels.ops.diffusion.common.partial_sum import (
     PartialSum,
     load_partial_sum,
@@ -76,6 +77,7 @@ def _rmsnorm_scale_shift_kernel(
 
 
 @register_custom_op(op_name="rmsnorm_scale_shift_per_token_cuda", out_shape="x")
+@replay_launches
 def _rmsnorm_scale_shift_per_token_cuda(
     x: torch.Tensor,
     weight: torch.Tensor,
@@ -182,6 +184,7 @@ def _rmsnorm_indexed_scale_shift_kernel(
 
 
 @register_custom_op(op_name="rmsnorm_indexed_scale_shift_cuda", out_shape="x")
+@replay_launches
 def _rmsnorm_indexed_scale_shift_cuda(
     x: torch.Tensor,
     weight: torch.Tensor,
