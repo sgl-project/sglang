@@ -5,6 +5,7 @@ import pytest
 import sgl_kernel  # noqa: F401
 import torch
 
+from sglang.srt.utils import cpu_has_amx_support
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.cpu_test_utils import make_non_contiguous, precision
 
@@ -428,6 +429,10 @@ class TestFusedRMSNormGated:
         atol = rtol = precision[ref_out.dtype]
         torch.testing.assert_close(ref_out, out, atol=atol, rtol=rtol)
 
+    @pytest.mark.skipif(
+        not cpu_has_amx_support(),
+        reason="FusedRMSNormGated CPU path requires Intel AMX support.",
+    )
     @pytest.mark.parametrize("activation", ["silu", "sigmoid"])
     @pytest.mark.parametrize("dtype", DTYPES, ids=DTYPE_IDS)
     def test_fused_rmsnorm_gated_module_nd(self, dtype, activation):
