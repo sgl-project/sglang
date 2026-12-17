@@ -285,6 +285,7 @@ _EXPORTS: dict[str, str] = {
     "cat_pad_channels_last_3d": "layout.wan_causal_cache_triton",
     "dup_up3d_add": "layout.wan_causal_cache_triton",
     "conv_bias_epilogue": "modulate.conv_bias_epilogue_triton",
+    "add_projection_bias": "modulate.conv_bias_epilogue_triton",
     "can_use_conv_bias_epilogue": "modulate.conv_bias_epilogue_triton",
     "nearest_upsample_nhwc": "layout.nearest_upsample_nhwc_triton",
     "can_use_nearest_upsample_nhwc": "layout.nearest_upsample_nhwc_triton",
@@ -662,6 +663,7 @@ for _symbol in (
     "cat_pad_channels_last_3d",
     "dup_up3d_add",
     "conv_bias_epilogue",
+    "add_projection_bias",
     "nearest_upsample_nhwc",
 ):
     _register(_symbol, KernelBackend.TRITON, spec.CUDA_ONLY)
