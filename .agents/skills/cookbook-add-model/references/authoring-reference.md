@@ -324,6 +324,28 @@ ratings from zero (the old rows stay but no page reads them). Pick stable ids
 when adding a model; for a rename on a live page, say in the PR which recipes
 it resets. `node docs/scripts/export_rating_ids.mjs` lists every current key.
 
+**Community notes** — A page can carry reader notes (GitHub sign-in, each note
+reviewed before it shows) by ending with a section, after the model's own
+sections:
+
+```mdx
+## Community notes
+
+Tips and workarounds from readers who ran this model. Every note is reviewed before it appears; notes are not verified by SGLang.
+
+import { CommunityNotes } from "/src/snippets/_community.jsx";
+
+<CommunityNotes />
+```
+
+There is no config field: the section is the opt-in. Notes are stored under the
+page path and tagged with the same ids as the ratings (the Deployment panel
+broadcasts them as a `sglang-deploy-recipe` event). So the same rule applies:
+moving/renaming a page with this section orphans its notes (they need a manual
+`page_path` migration in the notes database), and renaming a hardware, dim or
+option id stops notes tagged with the old id from matching "This setup" (they
+still show under "Whole page").
+
 **Mintlify constraints** — Module-level statements are stripped. The config
 MUST be a single `export const config = { ... }` literal — no function calls,
 spreads, fragment refs, or IIFE (Mintlify re-evaluates the export at hydration
