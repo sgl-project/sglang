@@ -439,7 +439,7 @@ def test_pipeline_load_repairs_only_its_requested_cached_subfolder(
     monkeypatch.setattr(hf_diffusers_utils, "snapshot_download", snapshot_download)
     pipeline = SimpleNamespace(
         model_path="org/repo",
-        default_model_subfolder="Ref2VA",
+        resolve_model_subfolder=lambda server_args, model_path: "Ref2VA",
         server_args=SimpleNamespace(model_subfolder=None, revision="a" * 40),
     )
 
@@ -694,25 +694,31 @@ def test_modelscope_selected_partition_cache_hit_requires_a_file(monkeypatch, tm
     assert result == str(tmp_path)
 
 
-def test_unreachable_hub_falls_back_to_cached_model_index(monkeypatch, tmp_path):
+@pytest.mark.parametrize("revision", [None, "pinned-branch"])
+def test_unreachable_hub_falls_back_to_cached_model_index(
+    monkeypatch, tmp_path, revision
+):
     """An unreachable Hub must fall back to the cached model_index.json."""
     cached = tmp_path / "model_index.json"
     cached.write_text("{}")
 
     def offline(**kwargs):
+        assert kwargs.get("revision") == revision
         raise LocalEntryNotFoundError("offline")
+
+    def cached_file(repo_id, filename, **kwargs):
+        assert kwargs.get("revision") == revision
+        return str(cached) if filename == "model_index.json" else None
 
     monkeypatch.setattr(hf_diffusers_utils, "hf_hub_download", offline)
     monkeypatch.setattr(
         "huggingface_hub.try_to_load_from_cache",
-        lambda repo_id, filename: (
-            str(cached) if filename == "model_index.json" else None
-        ),
+        cached_file,
     )
 
-    assert hf_diffusers_utils._resolve_remote_repo_model_index_path("org/model") == str(
-        cached
-    )
+    assert hf_diffusers_utils._resolve_remote_repo_model_index_path(
+        "org/model", revision=revision
+    ) == str(cached)
 
 
 @pytest.mark.parametrize("cached_single_model", [True, False])
