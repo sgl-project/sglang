@@ -14,9 +14,21 @@ export const KimiK27CodeDeployment = () => {
         { id: 'mi355x', label: 'MI355X', default: false },
       ],
     },
+    quantization: {
+      name: 'quantization',
+      title: 'Quantization',
+      getDynamicItems: (values) => {
+        const isMXFP4 = ['mi350x', 'mi355x'].includes(values.hardware);
+        return [
+          { id: 'int4', label: 'INT4', subtitle: 'Base checkpoint', default: !isMXFP4 },
+          { id: 'mxfp4', label: 'MXFP4', subtitle: 'AMD FP4', default: isMXFP4, disabled: !isMXFP4, disabledReason: !isMXFP4 ? 'MXFP4 only on AMD MI350X/MI355X' : '' },
+        ];
+      },
+    },
     reasoning: {
       name: 'reasoning',
       title: 'Reasoning Parser',
+      condition: (values) => values.quantization !== 'mxfp4',
       items: [
         { id: 'disabled', label: 'Disabled', default: false },
         { id: 'enabled', label: 'Enabled', default: true },
@@ -25,6 +37,7 @@ export const KimiK27CodeDeployment = () => {
     toolcall: {
       name: 'toolcall',
       title: 'Tool Call Parser',
+      condition: (values) => values.quantization !== 'mxfp4',
       items: [
         { id: 'disabled', label: 'Disabled', default: false },
         { id: 'enabled', label: 'Enabled', default: true },
@@ -33,6 +46,7 @@ export const KimiK27CodeDeployment = () => {
     dpattention: {
       name: 'dpattention',
       title: 'DP Attention',
+      condition: (values) => values.quantization !== 'mxfp4',
       items: [
         { id: 'disabled', label: 'Disabled', subtitle: 'Low Latency', default: true },
         { id: 'enabled', label: 'Enabled', subtitle: 'High Throughput', default: false },
@@ -112,10 +126,41 @@ export const KimiK27CodeDeployment = () => {
   };
 
   const generateCommand = () => {
-    const { hardware, reasoning, toolcall, dpattention } = values;
+    const { hardware, quantization, reasoning, toolcall, dpattention } = values;
     const isAMD = hardware === 'mi300x' || hardware === 'mi325x' || hardware === 'mi350x' || hardware === 'mi355x';
+    const isMXFP4 = quantization === 'mxfp4';
     const hwConfig = modelConfigs[hardware];
     const tpValue = hwConfig.tp;
+
+    if (isMXFP4) {
+      const mxfp4Env = [
+        'SGLANG_USE_AITER=1',
+        'HIP_FORCE_DEV_KERNARG=1',
+        'SGLANG_EXPERT_PARALLEL_SIZE=1',
+        'TORCH_BLAS_PREFER_HIPBLASLT=1',
+        'TENSILE_STREAMK_DYNAMIC_GRID=6',
+        'AITER_QUICK_REDUCE_QUANTIZATION=INT4',
+        'AITER_USE_FLYDSL_MOE_SORTING=1',
+        'AITER_AR_1STAGE_MAX_KB=512',
+        'AITER_MXFP4_INTERMEDIATE=1',
+        'ROCM_QUICK_REDUCE_QUANTIZATION=INT4',
+      ].join(' \\\n');
+      return (
+        mxfp4Env + ' \\\n' +
+        'sglang serve \\\n' +
+        '  --model-path amd/Kimi-K2.7-Code-MXFP4 \\\n' +
+        '  --tp 4 \\\n' +
+        '  --trust-remote-code \\\n' +
+        '  --attention-backend aiter \\\n' +
+        '  --mem-fraction-static 0.90 \\\n' +
+        '  --kv-cache-dtype fp8_e4m3 \\\n' +
+        '  --disable-radix-cache \\\n' +
+        '  --enable-aiter-allreduce-fusion \\\n' +
+        '  --host 0.0.0.0 \\\n' +
+        '  --port 30000'
+      );
+    }
+
     const modelName = 'moonshotai/Kimi-K2.7-Code';
 
     let cmd = '';
@@ -133,7 +178,7 @@ export const KimiK27CodeDeployment = () => {
     cmd += ' \\\n  --trust-remote-code';
 
     if (dpattention === 'enabled') {
-      cmd += ` \\\n  --dp ${tpValue} \\\n  --enable-dp-attention`;
+      cmd += ` \\\n  --attn-dp-size ${tpValue}`;
     }
 
     if (reasoning === 'enabled') {
@@ -144,13 +189,13 @@ export const KimiK27CodeDeployment = () => {
       cmd += ' \\\n  --tool-call-parser kimi_k2';
     }
 
-    const usesTokenspeedMla = hardware === 'b300' || hardware === 'gb300';
+    const usesCutedslMla = hardware === 'b300' || hardware === 'gb300';
 
-    if (usesTokenspeedMla) {
-      cmd += ' \\\n  --attention-backend tokenspeed_mla';
+    if (usesCutedslMla) {
+      cmd += ' \\\n  --attention-backend cutedsl_mla';
     }
 
-    if (isAMD || usesTokenspeedMla) {
+    if (isAMD || usesCutedslMla) {
       cmd += ' \\\n  --kv-cache-dtype fp8_e4m3';
     }
 
@@ -159,17 +204,17 @@ export const KimiK27CodeDeployment = () => {
   };
 
   const containerStyle = { maxWidth: '900px', margin: '0 auto', display: 'flex', flexDirection: 'column', gap: '4px' };
-  const cardStyle = { padding: '8px 12px', border: `1px solid ${isDark ? '#374151' : '#e5e7eb'}`, borderLeft: `3px solid ${isDark ? '#E85D4D' : '#D45D44'}`, borderRadius: '4px', display: 'flex', alignItems: 'center', gap: '12px', background: isDark ? '#1f2937' : '#fff' };
-  const titleStyle = { fontSize: '13px', fontWeight: '600', minWidth: '140px', flexShrink: 0, color: isDark ? '#e5e7eb' : 'inherit' };
+  const cardStyle = { padding: '8px 12px', border: `1px solid ${isDark ? '#323232' : '#e5e5e5'}`, borderLeft: '3px solid #D45D44', borderRadius: '4px', display: 'flex', alignItems: 'center', gap: '12px', background: isDark ? '#242424' : '#ffffff' };
+  const titleStyle = { fontSize: '13px', fontWeight: '600', minWidth: '140px', flexShrink: 0, color: isDark ? '#ededed' : 'inherit' };
   const itemsStyle = { display: 'flex', rowGap: '2px', columnGap: '6px', flexWrap: 'wrap', alignItems: 'center', flex: 1 };
-  const labelBaseStyle = { padding: '4px 10px', border: `1px solid ${isDark ? '#9ca3af' : '#d1d5db'}`, borderRadius: '3px', cursor: 'pointer', display: 'inline-flex', flexDirection: 'column', alignItems: 'center', justifyContent: 'center', fontWeight: '500', fontSize: '13px', transition: 'all 0.2s', userSelect: 'none', minWidth: '45px', textAlign: 'center', flex: 1, background: isDark ? '#374151' : '#fff', color: isDark ? '#e5e7eb' : 'inherit' };
+  const labelBaseStyle = { padding: '4px 10px', border: `1px solid ${isDark ? '#3f3f3f' : '#d4d4d4'}`, borderRadius: '3px', cursor: 'pointer', display: 'inline-flex', flexDirection: 'column', alignItems: 'center', justifyContent: 'center', fontWeight: '500', fontSize: '13px', transition: 'all 0.2s', userSelect: 'none', minWidth: '45px', textAlign: 'center', flex: 1, background: isDark ? '#181818' : '#ffffff', color: isDark ? '#ededed' : 'inherit' };
   const checkedStyle = { background: '#D45D44', color: 'white', borderColor: '#D45D44' };
   const disabledStyle = { cursor: 'not-allowed', opacity: 0.4 };
   const subtitleStyle = { display: 'block', fontSize: '9px', marginTop: '1px', lineHeight: '1.1', opacity: 0.7 };
-  const commandDisplayStyle = { flex: 1, padding: '12px 16px', background: isDark ? '#111827' : '#f5f5f5', borderRadius: '6px', fontFamily: "'Menlo', 'Monaco', 'Courier New', monospace", fontSize: '12px', lineHeight: '1.5', color: isDark ? '#e5e7eb' : '#374151', whiteSpace: 'pre-wrap', overflowX: 'auto', margin: 0, border: `1px solid ${isDark ? '#374151' : '#e5e7eb'}` };
+  const commandDisplayStyle = { flex: 1, padding: '12px 16px', background: isDark ? '#141415' : '#f5f5f5', borderRadius: '6px', fontFamily: "'Menlo', 'Monaco', 'Courier New', monospace", fontSize: '12px', lineHeight: '1.5', color: isDark ? '#ededed' : '#171717', whiteSpace: 'pre-wrap', overflowX: 'auto', margin: 0, border: `1px solid ${isDark ? '#323232' : '#e5e5e5'}` };
 
   return (
-    <div style={containerStyle} className="not-prose">
+    <div style={containerStyle} className="not-prose sg-command-visualizer sg-legacy-plate">
       {Object.entries(options).map(([key, option]) => {
         if (typeof option.condition === 'function' && !option.condition(values)) return null;
         const items = resolveItems(option, values);

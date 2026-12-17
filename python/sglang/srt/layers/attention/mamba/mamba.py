@@ -4,6 +4,9 @@ from typing import Callable, List, Optional, Tuple
 import torch
 import torch.nn as nn
 
+from sglang.kernels.ops.mamba.mamba2_replayssm_spec import (
+    verify_mamba2_replayssm_spec,
+)
 from sglang.kernels.ops.mamba.triton_ops import (
     mamba_chunk_scan_combined,
     selective_state_update,
@@ -26,21 +29,17 @@ from sglang.srt.layers.linear import (
     RowParallelLinear,
 )
 from sglang.srt.layers.quantization.base_config import QuantizationConfig
+from sglang.srt.layers.utils.common import set_weight_attrs
 from sglang.srt.mem_cache.memory_pool import MambaPool
 from sglang.srt.model_loader.weight_utils import (
     composed_weight_loader,
     sharded_weight_loader,
 )
 from sglang.srt.runtime_context import get_parallel
-from sglang.srt.utils import (
-    is_cpu,
-    is_cuda,
-    is_npu,
-    is_xpu,
-    set_weight_attrs,
-)
+from sglang.srt.utils import is_cpu, is_cuda, is_hip, is_npu, is_xpu
 
-if is_cuda():
+# ROCm uses the same imports: causal_conv1d.py falls back to the Triton kernels there.
+if is_cuda() or is_hip():
     from sglang.kernels.ops.mamba.causal_conv1d_triton import (
         causal_conv1d_fn as causal_conv1d_fn_triton,
     )
@@ -52,12 +51,7 @@ if is_cuda():
         causal_conv1d_update,
     )
 elif is_npu():
-    from sgl_kernel_npu.mamba.causal_conv1d import (
-        causal_conv1d_fn_npu as causal_conv1d_fn,
-    )
-    from sgl_kernel_npu.mamba.causal_conv1d import (
-        causal_conv1d_update_npu as causal_conv1d_update,
-    )
+    from sgl_kernel_npu.operators.mamba import causal_conv1d_fn, causal_conv1d_update
 elif is_xpu():
     # XPU has no native causal_conv1d kernel yet; use the portable Triton
     # implementation for both the "native" and the "_triton" entry points so
@@ -108,9 +102,9 @@ def mamba_v2_sharded_weight_loader(
                 weight_full_dim_list.append(
                     int(full_dim / full_dim_sum * loaded_weight.size(0))
                 )
-            assert sum(weight_full_dim_list) == loaded_weight.size(
-                0
-            ), f"Padding the loaded weight failed due to sizes are not divisible cleanly from {weight_full_dim_list} to {loaded_weight.size(0)}"
+            assert sum(weight_full_dim_list) == loaded_weight.size(0), (
+                f"Padding the loaded weight failed due to sizes are not divisible cleanly from {weight_full_dim_list} to {loaded_weight.size(0)}"
+            )
             if loaded_weight.size(0) < full_dim_sum and tp_rank == 0:
                 logger.warning(
                     f"[ZERO-PADDING] Loaded_weight.dim(0) size:{loaded_weight.size(0)} is padding to {full_dim_sum}"
@@ -177,7 +171,9 @@ def mamba_v2_sharded_weight_loader(
             param.data[
                 boundary : (boundary + take), ...  # type: ignore[misc]
             ] = loaded_weight[
-                loaded_start_idx : (loaded_start_idx + take)  # type: ignore[misc]
+                loaded_start_idx : (
+                    loaded_start_idx + take
+                )  # type: ignore[misc]
             ]  # type: ignore[misc]
 
             # move indexing boundaries
@@ -209,6 +205,7 @@ class MambaMixer2(torch.nn.Module):
         activation: str = "silu",
         use_rms_norm: bool = True,
         quant_config: Optional[QuantizationConfig] = None,
+        reduce_results: Optional[bool] = None,
         prefix: str = "",
     ):
         super().__init__()
@@ -228,18 +225,20 @@ class MambaMixer2(torch.nn.Module):
         # - NOTE: currently for the world size DOES NOT divide groups
         #   case, we only support the case when n_groups == 1
         if is_dp_attention_enabled():
+            parallel_group = "attn_tp"
             self.tp_size = get_parallel().attn_tp_size
             self.tp_rank = get_parallel().attn_tp_rank
         else:
+            parallel_group = "tp"
             self.tp_size = get_parallel().tp_size
             self.tp_rank = get_parallel().tp_rank
 
         self.num_heads = num_heads = cache_params.shape.num_heads
         self.head_dim = cache_params.shape.head_dim
 
-        assert (
-            num_heads % self.tp_size == 0
-        ), "Tensor parallel world size must divide num heads."
+        assert num_heads % self.tp_size == 0, (
+            "Tensor parallel world size must divide num heads."
+        )
 
         assert (n_groups % self.tp_size) == 0 or n_groups == 1, (
             "If tensor parallel world size does not divide num_groups, "
@@ -281,8 +280,7 @@ class MambaMixer2(torch.nn.Module):
                 bias=use_conv_bias,
                 quant_config=None,
                 prefix=f"{prefix}.conv1d",
-                tp_rank=self.tp_rank,
-                tp_size=self.tp_size,
+                parallel_group=parallel_group,
             )
 
             self.in_proj = MergedColumnParallelLinear(
@@ -297,8 +295,7 @@ class MambaMixer2(torch.nn.Module):
                 bias=use_bias,
                 quant_config=quant_config,
                 prefix=f"{prefix}.in_proj",
-                tp_rank=self.tp_rank,
-                tp_size=self.tp_size,
+                parallel_group=parallel_group,
             )
         else:
             # This is the n_groups == 1 case,
@@ -310,8 +307,7 @@ class MambaMixer2(torch.nn.Module):
                 bias=use_conv_bias,
                 quant_config=None,
                 prefix=f"{prefix}.conv1d",
-                tp_rank=self.tp_rank,
-                tp_size=self.tp_size,
+                parallel_group=parallel_group,
             )
 
             self.in_proj = ColumnParallelLinear(
@@ -320,8 +316,7 @@ class MambaMixer2(torch.nn.Module):
                 bias=use_bias,
                 quant_config=quant_config,
                 prefix=f"{prefix}.in_proj",
-                tp_rank=self.tp_rank,
-                tp_size=self.tp_size,
+                parallel_group=parallel_group,
             )
 
             # - because in_proj is a concatenation of 3 weights, we
@@ -412,22 +407,32 @@ class MambaMixer2(torch.nn.Module):
         self.dt_bias = nn.Parameter(torch.ones(num_heads // self.tp_size))
         self.use_rms_norm = use_rms_norm
 
-        set_weight_attrs(self.D, {"weight_loader": sharded_weight_loader(0)})
+        set_weight_attrs(
+            self.D,
+            {"weight_loader": sharded_weight_loader(0, parallel_group=parallel_group)},
+        )
         a_weight_loader = composed_weight_loader(
-            sharded_weight_loader(0), lambda x: -torch.exp(x.float())
+            sharded_weight_loader(0, parallel_group=parallel_group),
+            lambda x: -torch.exp(x.float()),
         )
         set_weight_attrs(self.A, {"weight_loader": a_weight_loader})
-        set_weight_attrs(self.dt_bias, {"weight_loader": sharded_weight_loader(0)})
+        set_weight_attrs(
+            self.dt_bias,
+            {"weight_loader": sharded_weight_loader(0, parallel_group=parallel_group)},
+        )
 
+        # By default the stage boundary reduces the output under DP attention.
+        if reduce_results is None:
+            reduce_results = not is_dp_attention_enabled()
         self.out_proj = RowParallelLinear(
             intermediate_size,
             hidden_size,
             bias=use_bias,
             input_is_parallel=True,
             quant_config=quant_config,
-            tp_rank=self.tp_rank,
-            tp_size=self.tp_size,
-            reduce_results=not is_dp_attention_enabled(),
+            parallel_group=parallel_group,
+            reduce_results=reduce_results,
+            use_dp_attention_reduce=reduce_results and is_dp_attention_enabled(),
             prefix=f"{prefix}.out_proj",
         )
 
@@ -446,6 +451,7 @@ class MambaMixer2(torch.nn.Module):
         metadata: Mamba2Metadata,
         mup_vector: Optional[torch.Tensor] = None,
         use_triton_causal_conv: bool = False,
+        intermediate_state_indices: Optional[torch.Tensor] = None,
     ):
         # Returns the projected result. When `output` is given it is also
         # written into that buffer (required by the cuda-graph split ops, which
@@ -459,6 +465,7 @@ class MambaMixer2(torch.nn.Module):
         conv_state = layer_cache.conv[0]
         ssm_state = layer_cache.temporal
         intermediate_states = None
+        track_states = None
 
         query_start_loc = metadata.query_start_loc
 
@@ -542,6 +549,9 @@ class MambaMixer2(torch.nn.Module):
             dtype=hidden_states.dtype,
             device=hidden_states.device,
         )
+        # Rows past the batch's tokens are DP padding; keep them finite.
+        if num_actual_tokens < preallocated_ssm_out.shape[0]:
+            preallocated_ssm_out[num_actual_tokens:].zero_()
         preallocated_ssm_out_active = preallocated_ssm_out[:num_actual_tokens]
         preallocated_ssm_out_p, preallocated_ssm_out_d = torch.split(
             preallocated_ssm_out_active,
@@ -568,7 +578,9 @@ class MambaMixer2(torch.nn.Module):
                 and metadata.track_conv_indices is not None
             ):
                 x_to_track = x[:, metadata.track_conv_indices].transpose(0, 1)
-                conv_state[metadata.conv_states_mask_indices] = x_to_track
+                conv_state[metadata.conv_states_mask_indices] = x_to_track.to(
+                    conv_state.dtype
+                )
             ccfn = (
                 causal_conv1d_fn
                 if not use_triton_causal_conv
@@ -598,7 +610,7 @@ class MambaMixer2(torch.nn.Module):
                 )
 
             # NOTE: final output is an in-place update of out tensor
-            intermediate_states, varlen_state = mamba_chunk_scan_combined(
+            intermediate_states, varlen_state, track_states = mamba_chunk_scan_combined(
                 hidden_states_p.view(
                     1, num_prefill_tokens, local_num_heads, self.head_dim
                 ),
@@ -617,7 +629,9 @@ class MambaMixer2(torch.nn.Module):
                 initial_states=initial_states,
                 return_varlen_states=True,
                 return_final_states=False,
-                return_intermediate_states=True,
+                return_track_states=True,
+                track_seq_idx=metadata.track_ssm_seq_idx,
+                track_end_locs=metadata.track_ssm_end_locs,
                 dt_softplus=True,
                 dt_limit=(0.0, float("inf")),
                 out=preallocated_ssm_out_p.view(
@@ -637,16 +651,20 @@ class MambaMixer2(torch.nn.Module):
 
             # 2. Convolution sequence transformation
             if is_target_verify:
-                assert (
-                    use_triton_causal_conv
-                ), "Speculative decoding requires use_triton_causal_conv=True for intermediate state support"
-                assert isinstance(
-                    layer_cache, MambaPool.SpeculativeState
-                ), "layer_cache must be SpeculativeState for speculative decoding"
-                draft_token_num = metadata.draft_token_num
-                self.intermediate_state_indices = torch.arange(
-                    num_decodes, dtype=torch.int32, device=state_indices_tensor_d.device
+                assert use_triton_causal_conv, (
+                    "Speculative decoding requires use_triton_causal_conv=True for intermediate state support"
                 )
+                assert isinstance(layer_cache, MambaPool.SpeculativeState), (
+                    "layer_cache must be SpeculativeState for speculative decoding"
+                )
+                draft_token_num = metadata.draft_token_num
+                # Verify scratch rows; batch positions unless the caller pins them.
+                if intermediate_state_indices is None:
+                    intermediate_state_indices = torch.arange(
+                        num_decodes,
+                        dtype=torch.int32,
+                        device=state_indices_tensor_d.device,
+                    )
 
                 # Reshape for batch processing
                 hidden_states_B_C_d_reshaped = hidden_states_B_C_d.view(
@@ -661,7 +679,7 @@ class MambaMixer2(torch.nn.Module):
                     self.activation,
                     conv_state_indices=state_indices_tensor_d[:num_decodes],
                     intermediate_conv_window=layer_cache.intermediate_conv_window[0],
-                    intermediate_state_indices=self.intermediate_state_indices,
+                    intermediate_state_indices=intermediate_state_indices,
                     retrieve_next_token=metadata.retrieve_next_token,
                     retrieve_next_sibling=metadata.retrieve_next_sibling,
                     retrieve_parent_token=metadata.retrieve_parent_token,
@@ -700,7 +718,25 @@ class MambaMixer2(torch.nn.Module):
             C_d = C_d.view(-1, n_groups, C_d.shape[1] // n_groups)
             hidden_states_d = hidden_states_d.view(-1, local_num_heads, self.head_dim)
 
-            if is_target_verify:
+            if is_target_verify and layer_cache.replayssm_cursor is not None:
+                verify_shape = (num_decodes, draft_token_num, local_num_heads, -1)
+                verify_mamba2_replayssm_spec(
+                    state=ssm_state,
+                    x_ring=layer_cache.replayssm_rawv,
+                    b_ring=layer_cache.replayssm_rawk,
+                    dt_ring=layer_cache.replayssm_g,
+                    cursor=layer_cache.replayssm_cursor,
+                    x=hidden_states_d.view(verify_shape),
+                    dt=dt_d.view(verify_shape),
+                    A=A_d,
+                    B=B_d.view(num_decodes, draft_token_num, n_groups, -1),
+                    C=C_d.view(num_decodes, draft_token_num, n_groups, -1),
+                    out=preallocated_ssm_out_d.view(verify_shape),
+                    D=D_d,
+                    dt_bias=dt_bias,
+                    state_batch_indices=state_indices_tensor_d[:num_decodes],
+                )
+            elif is_target_verify:
                 selective_state_update(
                     ssm_state,
                     hidden_states_d.view(
@@ -733,7 +769,7 @@ class MambaMixer2(torch.nn.Module):
                     intermediate_states_buffer=layer_cache.intermediate_ssm,
                     cache_steps=draft_token_num,
                     retrieve_parent_token=metadata.retrieve_parent_token,
-                    intermediate_state_indices=self.intermediate_state_indices,
+                    intermediate_state_indices=intermediate_state_indices,
                 )
             else:
                 selective_state_update(
@@ -761,8 +797,20 @@ class MambaMixer2(torch.nn.Module):
         if output is not None:
             output[:padded_num_tokens].copy_(mixer_out)
 
-        return mixer_out, intermediate_states
+        return mixer_out, intermediate_states, track_states
 
-    @property
-    def mamba_type(self) -> str:
-        return "mamba2"
+
+def mamba2_A_by_layer(model: nn.Module, layer_ids: List[int]) -> List[torch.Tensor]:
+    """The ``A`` of each layer in ``layer_ids``, read from its Mamba2 mixer."""
+    cache = model.__dict__.setdefault("_mamba2_A_by_layer", {})
+    key = tuple(layer_ids)
+    params = cache.get(key)
+    if params is None:
+        by_id = {
+            m.layer_id: m.mixer.A
+            for m in model.modules()
+            if isinstance(getattr(m, "mixer", None), MambaMixer2)
+        }
+        params = [by_id[i] for i in layer_ids]
+        cache[key] = params
+    return params

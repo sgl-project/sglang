@@ -1,36 +1,28 @@
 # SPDX-License-Identifier: Apache-2.0
-"""CUDA fast paths for the FLUX.2 VAE decoder (AutoencoderKLFlux2, diffusers
-``Decoder``) on image workloads.
+"""CUDA fast paths for KL VAE decoders built on the diffusers ``Decoder``.
 
-All rewrites are mathematically exact re-associations of the original
-operators (weight folding is done lazily in fp32 on first fast-path use and
-written back to the model compute dtype). The wrappers are installed once at
-VAE load and stay in place; each forward dispatches on a shared
-request-scoped :class:`VaeFastPathGate`: requests with ``quality == "high"``
-run the fast paths, the ``"lossless"`` default runs the original module path
-bit-for-bit.
+Covers the FLUX.2 VAE (``AutoencoderKLFlux2``) and the generic
+``AutoencoderKL`` (FLUX.1 / Z-Image / SD3); both share the exact same
+decoder module family (``ResnetBlock2D`` GroupNorm+SiLU chains,
+``Upsample2D``, single-head mid-block ``Attention``).
 
-- channels_last: run the decoder in channels_last so cuDNN convolutions run
-  natively in NHWC (removes the nchwToNhwc/nhwcToNchw transpose kernels
-  around every conv). The parameter layout is swapped at decode entry to
-  match the gate, so lossless decodes always run the NCHW baseline kernels
-  bit-for-bit. The mid-block attention needs a layout-safe forward because
-  diffusers' ``AttnProcessor2_0`` calls ``.view`` on the 4D activation,
-  which is illegal for channels_last tensors.
-- norm+SiLU: two-pass channels_last GroupNorm(+SiLU) Triton fusion (fp32
-  statistics) for the ResnetBlock2D norm1/norm2 + SiLU chains and the
-  decoder ``conv_norm_out``/``conv_act`` tail, which upcast to fp32 under
-  autocast and dominate the decode profile.
-- fused upsample: nearest-2x upsample + Conv2d(3x3, p1) ==
-  ConvTranspose2d(k4, s2, p1) with a lazily-summed kernel. Removes the 4x
-  upsampled intermediate materialization.
-- attention V/proj fold: fold the attention output projection into the V
-  projection of the single-head mid-block attention (softmax rows sum to 1,
-  so ``A @ (V W_v^T + b_v) W_o^T + b_o == A @ (V W_v'^T + b')``).
+The shared fast paths are mathematically exact re-associations of the original
+operators. Wrappers are installed once at VAE load and dispatch on a
+decode-scoped :class:`VaeFastPathGate`: ``quality="lossless"`` and
+``quality="high"`` run the fast paths, while the ``"exact"`` default runs
+the original module path bit-for-bit.
 
-Install is all-or-nothing and fail-closed: without Triton, or with any
-attention block lacking the layout-safe rewrite, no wrapper is installed and
-every request runs the unmodified decoder.
+- channels_last: run the decoder in NHWC so cuDNN convs skip the transpose
+  kernels; parameter layout is swapped at decode entry to match the gate.
+- norm+SiLU: two-pass channels_last GroupNorm(+SiLU) Triton fusion.
+- fused upsample: nearest-2x + Conv2d(3x3, p1) == ConvTranspose2d(k4, s2, p1).
+- attention V/proj fold: softmax rows sum to 1, so
+  ``A @ (V W_v^T + b_v) W_o^T + b_o == A @ (V W_v'^T + b')``.
+
+The FLUX.2 SM103 decoder also tiles full-context attention at 65536 tokens in
+high mode. BF16 probabilities round differently from SDPA.
+
+Install is all-or-nothing and fail-closed.
 """
 
 from types import MethodType
@@ -39,12 +31,23 @@ import torch
 import torch.nn as nn
 import torch.nn.functional as F
 
+from sglang.multimodal_gen.runtime.models.vaes.conv_fold import (
+    fold_upsample2x_conv2d_weight,
+)
+from sglang.multimodal_gen.runtime.models.vaes.fast_path_gate import (
+    VaeFastPathGate,
+    register_vae_fast_path_gate,
+)
 from sglang.multimodal_gen.runtime.utils.logging_utils import init_logger
 
 logger = init_logger(__name__)
 
 try:
-    from sglang.kernels.ops.diffusion.triton.group_norm_silu_twopass import (
+    from sglang.kernels.ops.diffusion import (
+        can_use_conv_bias_epilogue,
+        can_use_group_norm_silu_4d,
+        can_use_group_norm_silu_rows,
+        conv_bias_epilogue,
         group_norm_silu_4d,
         group_norm_silu_rows,
     )
@@ -54,36 +57,15 @@ except ImportError:  # pragma: no cover
     _HAS_TRITON = False
 
 
-class VaeFastPathGate:
-    """Mutable fast-path flag shared by every wrapper of one VAE.
-
-    Published on the VAE as ``_sgl_vae_fast_path_gate``; ``DecodingStage``
-    enables it for the duration of a decode when the request's ``quality``
-    sampling param is ``"high"``.
-    """
-
-    __slots__ = ("enabled",)
-
-    def __init__(self) -> None:
-        self.enabled = False
-
-
-GATE_ATTR = "_sgl_vae_fast_path_gate"
-
-
 # ---------------------------------------------------------------------------
 # Fuse A: two-pass GroupNorm(+SiLU) fusion (channels_last Triton kernel)
 # ---------------------------------------------------------------------------
 
 
 class FusedGroupNormSiLU(nn.Module):
-    """GroupNorm + SiLU fused with the two-pass channels_last Triton kernel.
-
-    fp32 statistics and affine/SiLU application, output in the input dtype.
-    Falls back to the original module chain (norm + F.silu, bit-identical to
-    the original norm + nn.SiLU pair) for unsupported inputs and whenever
-    the fast-path gate is disabled.
-    """
+    """GroupNorm + SiLU fused with the two-pass channels_last Triton kernel;
+    falls back to the original op chain (bit-identical to norm + ``nn.SiLU``)
+    for unsupported inputs and whenever the gate is off."""
 
     def __init__(self, norm: nn.GroupNorm, gate: VaeFastPathGate) -> None:
         super().__init__()
@@ -99,8 +81,12 @@ class FusedGroupNormSiLU(nn.Module):
         self._sgl_gate = gate
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
-        if self._sgl_gate.enabled and x.dim() == 4:
-            y = group_norm_silu_4d(
+        if (
+            self._sgl_gate.enabled
+            and x.dim() == 4
+            and can_use_group_norm_silu_4d(x, self.weight, self.bias, self.num_groups)
+        ):
+            return group_norm_silu_4d(
                 x,
                 self.weight,
                 self.bias,
@@ -108,14 +94,69 @@ class FusedGroupNormSiLU(nn.Module):
                 self.eps,
                 apply_silu=True,
             )
-            if y is not None:
-                return y
         return F.silu(
             F.group_norm(x, self.num_groups, self.weight, self.bias, self.eps)
         )
 
 
-def _install_norm_silu(decoder, resnet_cls, gate: VaeFastPathGate) -> int:
+def _plain_biased_conv(conv: nn.Conv2d) -> bool:
+    return (
+        type(conv) is nn.Conv2d
+        and conv.bias is not None
+        and "forward" not in vars(conv)
+        and not conv._forward_hooks
+        and not conv._forward_pre_hooks
+    )
+
+
+def _conv_with_bias(conv, x, residual=None):
+    # SM103 cuDNN emits a separate broadcast add for these BF16 convolutions.
+    out = conv._conv_forward(x, conv.weight, None)
+    if can_use_conv_bias_epilogue(out, conv.bias, residual):
+        return conv_bias_epilogue(out, conv.bias, residual)
+    out.add_(conv.bias.to(out.dtype).view(1, -1, 1, 1))
+    return out if residual is None else residual + out
+
+
+def _decoder_resnet_forward(self, input_tensor, temb, *args, **kwargs):
+    if (
+        not self._sgl_gate.enabled
+        or self.output_scale_factor != 1.0
+        or self.training
+        or temb is not None
+        or args
+        or kwargs
+        or torch.compiler.is_compiling()
+        or torch.is_grad_enabled()
+        or not input_tensor.is_cuda
+        or input_tensor.dtype != torch.bfloat16
+        or not input_tensor.is_contiguous(memory_format=torch.channels_last)
+        or (
+            torch.is_autocast_enabled("cuda")
+            and torch.get_autocast_dtype("cuda") != input_tensor.dtype
+        )
+        or nn.modules.module._global_forward_hooks
+        or nn.modules.module._global_forward_pre_hooks
+        or not _plain_biased_conv(self.conv1)
+        or not _plain_biased_conv(self.conv2)
+    ):
+        return type(self).forward(self, input_tensor, temb, *args, **kwargs)
+
+    x = _conv_with_bias(self.conv1, self.nonlinearity(self.norm1(input_tensor)))
+    x = self.dropout(self.nonlinearity(self.norm2(x)))
+    shortcut = self.conv_shortcut
+    if shortcut is None:
+        residual = input_tensor
+    elif _plain_biased_conv(shortcut):
+        residual = _conv_with_bias(shortcut, input_tensor)
+    else:
+        residual = shortcut(input_tensor)
+    return _conv_with_bias(self.conv2, x, residual)
+
+
+def _install_norm_silu(
+    module, resnet_cls, gate: VaeFastPathGate, *, vectorize_conv_bias: bool = False
+) -> int:
     def _fusable(norm) -> bool:
         return (
             type(norm) is nn.GroupNorm
@@ -125,7 +166,7 @@ def _install_norm_silu(decoder, resnet_cls, gate: VaeFastPathGate) -> int:
         )
 
     count = 0
-    for m in decoder.modules():
+    for m in module.modules():
         if (
             type(m) is resnet_cls
             and m.time_emb_proj is None
@@ -141,14 +182,17 @@ def _install_norm_silu(decoder, resnet_cls, gate: VaeFastPathGate) -> int:
             m.norm1 = FusedGroupNormSiLU(m.norm1, gate)
             m.norm2 = FusedGroupNormSiLU(m.norm2, gate)
             m.nonlinearity = nn.Identity()
+            if vectorize_conv_bias and "forward" not in vars(m):
+                m._sgl_gate = gate
+                m.forward = MethodType(_decoder_resnet_forward, m)
             count += 2
     if (
-        type(getattr(decoder, "conv_norm_out", None)) is nn.GroupNorm
-        and isinstance(getattr(decoder, "conv_act", None), nn.SiLU)
-        and _fusable(decoder.conv_norm_out)
+        type(getattr(module, "conv_norm_out", None)) is nn.GroupNorm
+        and isinstance(getattr(module, "conv_act", None), nn.SiLU)
+        and _fusable(module.conv_norm_out)
     ):
-        decoder.conv_norm_out = FusedGroupNormSiLU(decoder.conv_norm_out, gate)
-        decoder.conv_act = nn.Identity()
+        module.conv_norm_out = FusedGroupNormSiLU(module.conv_norm_out, gate)
+        module.conv_act = nn.Identity()
         count += 1
     return count
 
@@ -158,35 +202,13 @@ def _install_norm_silu(decoder, resnet_cls, gate: VaeFastPathGate) -> int:
 # ---------------------------------------------------------------------------
 
 # Which 3x3 conv taps sum into each 4x4 transposed-conv tap (per spatial axis).
-_UPSAMPLE_TAP_MAP = {0: (2,), 1: (1, 2), 2: (0, 1), 3: (0,)}
-
-
-def _fold_upsample2x_conv2d_weight(conv: nn.Conv2d) -> torch.Tensor:
-    """Sum the 3x3 conv taps into the equivalent ConvTranspose2d(k4) kernel."""
-    w = conv.weight.detach().float()  # [Cout, Cin, 3, 3]
-    cout, cin = w.shape[:2]
-    wt = w.new_zeros(cin, cout, 4, 4)  # ConvTranspose2d layout
-    for a in range(4):
-        for b in range(4):
-            acc = w.new_zeros(cout, cin)
-            for i in _UPSAMPLE_TAP_MAP[a]:
-                for j in _UPSAMPLE_TAP_MAP[b]:
-                    acc += w[:, :, i, j]
-            wt[:, :, a, b] = acc.t()
-    wt = wt.to(conv.weight.dtype)
-    if conv.weight.is_contiguous(memory_format=torch.channels_last):
-        wt = wt.contiguous(memory_format=torch.channels_last)
-    return wt.to(conv.weight.device)
+_fold_upsample2x_conv2d_weight = fold_upsample2x_conv2d_weight
 
 
 class FusedUpsample2xConv2d(nn.Module):
     """ConvTranspose2d(k4, s2, p1) equivalent of diffusers Upsample2D
-    (nearest-2x interpolate + Conv2d(3x3, p1)).
-
-    nearest 2x upsampling is pure pixel replication (no arithmetic), so the
-    fusion only re-associates the conv taps; the kernel is summed lazily in
-    fp32 on first fast-path use and written back to the conv dtype. With the
-    fast-path gate disabled the original Upsample2D runs bit-for-bit.
+    (nearest-2x interpolate + Conv2d(3x3, p1)); the kernel is summed lazily
+    in fp32 on first use. Gate off runs the original Upsample2D bit-for-bit.
     """
 
     def __init__(self, upsample: nn.Module, gate: VaeFastPathGate) -> None:
@@ -290,10 +312,12 @@ def _attn_fast_forward(
 
     if self.group_norm is not None:
         gn = self.group_norm
-        y = group_norm_silu_rows(
-            hs, gn.weight, gn.bias, gn.num_groups, gn.eps, apply_silu=False
-        )
-        hs = y if y is not None else gn(hs.transpose(1, 2)).transpose(1, 2)
+        if can_use_group_norm_silu_rows(hs, gn.weight, gn.bias, gn.num_groups):
+            hs = group_norm_silu_rows(
+                hs, gn.weight, gn.bias, gn.num_groups, gn.eps, apply_silu=False
+            )
+        else:
+            hs = gn(hs.transpose(1, 2)).transpose(1, 2)
 
     query = self.to_q(hs)
     key = self.to_k(hs)
@@ -303,10 +327,33 @@ def _attn_fast_forward(
         self._sgl_folded_v = folded
     value = F.linear(hs, folded[0], folded[1])
 
-    out = F.scaled_dot_product_attention(
-        query.unsqueeze(1), key.unsqueeze(1), value.unsqueeze(1)
-    )
-    out = out.squeeze(1).to(query.dtype)
+    out = None
+    if (
+        self._sgl_wide_attention
+        and self._sgl_gate.high
+        and not torch.is_grad_enabled()
+        and not torch.compiler.is_compiling()
+        and query.shape == (1, 65536, 512)
+        and query.is_cuda
+        and all(
+            t.shape == query.shape
+            and t.device == query.device
+            and t.dtype == torch.bfloat16
+            and t.is_contiguous()
+            for t in (query, key, value)
+        )
+        and not torch.cuda.is_current_stream_capturing()
+    ):
+        from sglang.kernels.ops.diffusion.attention.flux2_vae import (
+            try_flux2_vae_attention,
+        )
+
+        out = try_flux2_vae_attention(query, key, value)
+    if out is None:
+        out = F.scaled_dot_product_attention(
+            query.unsqueeze(1), key.unsqueeze(1), value.unsqueeze(1)
+        ).squeeze(1)
+    out = out.to(query.dtype)
     out = self.to_out[1](out)  # dropout (identity in eval)
 
     # The permuted view has channels_last strides, matching the residual.
@@ -353,8 +400,9 @@ def _decoder_layout_forward(self, *args, **kwargs):
             memory_format=(torch.channels_last if want_cl else torch.contiguous_format)
         )
         self._sgl_channels_last = want_cl
-        logger.info(
-            "FLUX.2 VAE: decoder switched to %s layout.",
+        logger.debug(
+            "%s: decoder switched to %s layout.",
+            self._sgl_label,
             "channels_last (NHWC)" if want_cl else "contiguous (NCHW)",
         )
     return type(self).forward(self, *args, **kwargs)
@@ -365,23 +413,18 @@ def _decoder_layout_forward(self, *args, **kwargs):
 # ---------------------------------------------------------------------------
 
 
-def maybe_optimize_flux2_vae(vae: nn.Module) -> nn.Module:
-    """Install the quality-gated CUDA FLUX.2 VAE decoder fast paths."""
+def _install_decoder_fast_paths(
+    vae: nn.Module, label: str, *, sm103_decoder: bool = False
+) -> nn.Module:
+    """Install the quality-gated fast paths on a diffusers ``Decoder`` VAE."""
     from diffusers.models.attention_processor import Attention, AttnProcessor2_0
-    from diffusers.models.autoencoders.vae import Decoder
     from diffusers.models.resnet import ResnetBlock2D
     from diffusers.models.upsampling import Upsample2D
 
-    from sglang.multimodal_gen.runtime.models.vaes.autoencoder_kl_flux2 import (
-        AutoencoderKLFlux2,
-    )
-
-    if not isinstance(vae, AutoencoderKLFlux2) or type(vae.decoder) is not Decoder:
-        return vae
     if getattr(vae, "_spatial_parallel_decode_enabled", False):
         logger.info(
-            "FLUX.2 VAE: spatial-parallel decode enabled; "
-            "skipping CUDA decoder fast paths."
+            "%s: spatial-parallel decode enabled; skipping CUDA decoder fast paths.",
+            label,
         )
         return vae
     if not _HAS_TRITON:
@@ -390,7 +433,7 @@ def maybe_optimize_flux2_vae(vae: nn.Module) -> nn.Module:
         # GroupNorm+SiLU fuse (measured: 97 -> 141 ms at 1024^2 with
         # channels_last alone vs 97 -> 29 ms with both).
         logger.warning(
-            "FLUX.2 VAE: Triton unavailable; skipping CUDA decoder fast paths."
+            "%s: Triton unavailable; skipping CUDA decoder fast paths.", label
         )
         return vae
 
@@ -406,8 +449,9 @@ def maybe_optimize_flux2_vae(vae: nn.Module) -> nn.Module:
         # channels_last tensors; without a layout-safe rewrite for every
         # attention block the layout switch cannot be applied (fail closed).
         logger.warning(
-            "FLUX.2 VAE: %d/%d attention blocks lack a layout-safe rewrite; "
+            "%s: %d/%d attention blocks lack a layout-safe rewrite; "
             "skipping CUDA decoder fast paths.",
+            label,
             n_attn_total - len(attn_modules),
             n_attn_total,
         )
@@ -415,21 +459,60 @@ def maybe_optimize_flux2_vae(vae: nn.Module) -> nn.Module:
 
     gate = VaeFastPathGate()
     decoder._sgl_gate = gate
+    decoder._sgl_label = label
     decoder._sgl_channels_last = False
     decoder.forward = MethodType(_decoder_layout_forward, decoder)
     n_up = _install_fused_upsample(decoder, Upsample2D, gate)
     for m in attn_modules:
         m._sgl_gate = gate
+        m._sgl_wide_attention = sm103_decoder
         m._sgl_folded_v = None
         m.forward = MethodType(_attn_fast_forward, m)
-    n_norm = _install_norm_silu(decoder, ResnetBlock2D, gate)
-    setattr(vae, GATE_ATTR, gate)
+    n_norm = _install_norm_silu(
+        decoder, ResnetBlock2D, gate, vectorize_conv_bias=sm103_decoder
+    )
+    register_vae_fast_path_gate(vae, gate)
     logger.info(
-        "FLUX.2 VAE: installed quality-gated decoder fast paths "
+        "%s: installed quality-gated decoder fast paths "
         "(channels_last dispatch, %d fused upsamplers, %d fast attention "
         "blocks, %d GroupNorm+SiLU fusions).",
+        label,
         n_up,
         len(attn_modules),
         n_norm,
     )
     return vae
+
+
+def maybe_optimize_flux2_vae(vae: nn.Module) -> nn.Module:
+    """Install the CUDA FLUX.2 VAE encoder and decoder fast paths."""
+    from diffusers.models.autoencoders.vae import Decoder, Encoder
+    from diffusers.models.resnet import ResnetBlock2D
+
+    from sglang.kernels.arch import current_arch
+    from sglang.multimodal_gen.runtime.models.vaes.autoencoder_kl_flux2 import (
+        AutoencoderKLFlux2,
+    )
+
+    if not isinstance(vae, AutoencoderKLFlux2) or type(vae.decoder) is not Decoder:
+        return vae
+    if _HAS_TRITON and type(vae.encoder) is Encoder and current_arch().is_sm(12, 0):
+        gate = VaeFastPathGate()
+        if _install_norm_silu(vae.encoder, ResnetBlock2D, gate):
+            register_vae_fast_path_gate(vae.encoder, gate)
+            vae.supports_fast_encode = True
+    return _install_decoder_fast_paths(
+        vae, "FLUX.2 VAE", sm103_decoder=current_arch().is_sm(10, 3)
+    )
+
+
+def maybe_optimize_autoencoder_kl(vae: nn.Module) -> nn.Module:
+    """Install the quality-gated CUDA fast paths on the generic
+    ``AutoencoderKL`` decoder (FLUX.1 / Z-Image / SD3)."""
+    from diffusers.models.autoencoders.vae import Decoder
+
+    from sglang.multimodal_gen.runtime.models.vaes.autoencoder import AutoencoderKL
+
+    if not isinstance(vae, AutoencoderKL) or type(vae.decoder) is not Decoder:
+        return vae
+    return _install_decoder_fast_paths(vae, "AutoencoderKL VAE")

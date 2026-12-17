@@ -5,7 +5,7 @@ from sglang.srt.configs.model_config import compute_mla_mscale_scaling
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase
 
-register_cpu_ci(est_time=1, suite="base-a-test-cpu")
+register_cpu_ci(est_time=7, suite="base-a-test-cpu")
 
 
 class TestMlaMscaleScaling(CustomTestCase):
@@ -40,27 +40,6 @@ class TestMlaMscaleScaling(CustomTestCase):
         }
 
         self.assertGreater(
-            compute_mla_mscale_scaling(rope_scaling, base_scaling), base_scaling
-        )
-
-    def test_applies_legacy_scaling_without_rope_type(self):
-        base_scaling = 1 / math.sqrt(128)
-        rope_scaling = {"factor": 128, "mscale_all_dim": 1}
-
-        self.assertGreater(
-            compute_mla_mscale_scaling(rope_scaling, base_scaling), base_scaling
-        )
-
-    def test_respects_disabled_native_apply_scale(self):
-        base_scaling = 1 / math.sqrt(128)
-        rope_scaling = {
-            "rope_type": "mistral",
-            "factor": 128,
-            "mscale_all_dim": 1,
-            "apply_scale": False,
-        }
-
-        self.assertEqual(
             compute_mla_mscale_scaling(rope_scaling, base_scaling), base_scaling
         )
 

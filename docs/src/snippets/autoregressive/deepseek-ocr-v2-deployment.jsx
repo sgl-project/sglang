@@ -10,6 +10,7 @@ export const DeepSeekOCR2Deployment = () => {
         { id: 'mi325x', label: 'MI325X', default: false },
         { id: 'mi355x', label: 'MI355X', default: false },
         { id: 'xeon', label: 'XEON', default: false },
+        { id: 'arc_b', label: 'BMG', default: false },
       ]
     },
     quantization: {
@@ -25,8 +26,7 @@ export const DeepSeekOCR2Deployment = () => {
       type: 'checkbox',
       items: [
         { id: 'tp', label: 'TP', subtitle: 'Tensor Parallel', default: true, required: true },
-        { id: 'dp', label: 'DP', subtitle: 'Data Parallel', default: false, disabledWhen: (v) => v.hardware === 'xeon', disabledReason: 'Intel Xeon CPUs only support Tensor Parallel (TP)' },
-        { id: 'ep', label: 'EP', subtitle: 'Expert Parallel', default: false, disabledWhen: (v) => v.hardware === 'xeon', disabledReason: 'Intel Xeon CPUs only support Tensor Parallel (TP)' }
+        { id: 'ep', label: 'EP', subtitle: 'Expert Parallel', default: false, disabledWhen: (v) => v.hardware === 'xeon' || v.hardware === 'arc_b', disabledReason: 'Only Tensor Parallel (TP) is supported on this hardware' }
       ]
     },
   };
@@ -42,15 +42,14 @@ export const DeepSeekOCR2Deployment = () => {
     cmd += `  --model-path ${modelPath}`;
     if (hardware === 'xeon') {
       cmd += ` \\\n  --device cpu \\\n  --disable-overlap-schedule \\\n  --trust-remote-code`;
+    } else if (hardware === 'arc_b') {
+      cmd += ` \\\n  --device xpu`;
+      cmd += ` \\\n  --attention-backend intel_xpu`;
     }
     cmd += ` \\\n  --enable-multimodal`;
 
     if (strategyArray.includes('tp')) {
       cmd += ` \\\n  --tp 1`;
-    }
-
-    if (strategyArray.includes('dp')) {
-      cmd += ` \\\n  --dp 1 \\\n  --enable-dp-attention`;
     }
 
     if (strategyArray.includes('ep')) {
@@ -168,20 +167,20 @@ export const DeepSeekOCR2Deployment = () => {
   };
   const cardStyle = {
     padding: '8px 12px',
-    border: `1px solid ${isDark ? '#374151' : '#e5e7eb'}`,
-    borderLeft: `3px solid ${isDark ? '#E85D4D' : '#D45D44'}`,
+    border: `1px solid ${isDark ? '#323232' : '#e5e5e5'}`,
+    borderLeft: '3px solid #D45D44',
     borderRadius: '4px',
     display: 'flex',
     alignItems: 'center',
     gap: '12px',
-    background: isDark ? '#1f2937' : '#fff',
+    background: isDark ? '#242424' : '#ffffff',
   };
   const titleStyle = {
     fontSize: '13px',
     fontWeight: '600',
     minWidth: '140px',
     flexShrink: 0,
-    color: isDark ? '#e5e7eb' : 'inherit',
+    color: isDark ? '#ededed' : 'inherit',
   };
   const itemsStyle = {
     display: 'flex',
@@ -193,7 +192,7 @@ export const DeepSeekOCR2Deployment = () => {
   };
   const labelBaseStyle = {
     padding: '4px 10px',
-    border: `1px solid ${isDark ? '#9ca3af' : '#d1d5db'}`,
+    border: `1px solid ${isDark ? '#3f3f3f' : '#d4d4d4'}`,
     borderRadius: '3px',
     cursor: 'pointer',
     display: 'inline-flex',
@@ -207,8 +206,8 @@ export const DeepSeekOCR2Deployment = () => {
     minWidth: '45px',
     textAlign: 'center',
     flex: 1,
-    background: isDark ? '#374151' : '#fff',
-    color: isDark ? '#e5e7eb' : 'inherit',
+    background: isDark ? '#181818' : '#ffffff',
+    color: isDark ? '#ededed' : 'inherit',
   };
   const checkedStyle = {
     background: '#D45D44',
@@ -230,28 +229,28 @@ export const DeepSeekOCR2Deployment = () => {
     flex: 1,
     padding: '8px 10px',
     borderRadius: '4px',
-    border: `1px solid ${isDark ? '#4b5563' : '#d1d5db'}`,
-    background: isDark ? '#111827' : '#fff',
-    color: isDark ? '#e5e7eb' : '#111827',
+    border: `1px solid ${isDark ? '#3f3f3f' : '#d4d4d4'}`,
+    background: isDark ? '#181818' : '#ffffff',
+    color: isDark ? '#ededed' : '#171717',
     fontSize: '13px',
   };
   const commandDisplayStyle = {
     flex: 1,
     padding: '12px 16px',
-    background: isDark ? '#111827' : '#f5f5f5',
+    background: isDark ? '#141415' : '#f5f5f5',
     borderRadius: '6px',
     fontFamily: "'Menlo', 'Monaco', 'Courier New', monospace",
     fontSize: '12px',
     lineHeight: '1.5',
-    color: isDark ? '#e5e7eb' : '#374151',
+    color: isDark ? '#ededed' : '#171717',
     whiteSpace: 'pre-wrap',
     overflowX: 'auto',
     margin: 0,
-    border: `1px solid ${isDark ? '#374151' : '#e5e7eb'}`,
+    border: `1px solid ${isDark ? '#323232' : '#e5e5e5'}`,
   };
 
   return (
-    <div style={containerStyle} className="not-prose">
+    <div style={containerStyle} className="not-prose sg-command-visualizer sg-legacy-plate">
       {Object.entries(options).map(([key, option]) => {
         if (option.condition && !option.condition(values)) {
           return null;
@@ -272,9 +271,8 @@ export const DeepSeekOCR2Deployment = () => {
               ) : option.type === 'checkbox' ? (
                 (option.items || []).map((item) => {
                   const isChecked = (values[option.name] || []).includes(item.id);
-                  const isDisabled =
-                    item.required ||
-                    (typeof item.disabledWhen === 'function' && item.disabledWhen(values));
+                  const dynDisabled = typeof item.disabledWhen === 'function' && item.disabledWhen(values);
+                  const isDisabled = item.required || dynDisabled;
                   return (
                     <label
                       key={item.id}
@@ -289,9 +287,11 @@ export const DeepSeekOCR2Deployment = () => {
                         type="checkbox"
                         checked={isChecked}
                         disabled={isDisabled}
-                        onChange={(event) =>
-                          handleCheckboxChange(option.name, item.id, event.target.checked)
-                        }
+                        onChange={(event) => {
+                          if (!dynDisabled) {
+                            handleCheckboxChange(option.name, item.id, event.target.checked);
+                          }
+                        }}
                         style={{ display: 'none' }}
                       />
                       {item.label}

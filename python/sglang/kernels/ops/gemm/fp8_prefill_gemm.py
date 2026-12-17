@@ -1,0 +1,284 @@
+"""Prefill-width FP8 dense GEMMs on gfx950 (Muse Spark attention QKV / O projections, MoE pooler / unpooler).
+
+Above the row counts ``fp8w_small_m_gemm`` serves, the GEMM is aiter's CK a8w8 row-wise kernel: FP8 e4m3
+activation rows with one FP32 scale each, the FP8 weight copy ``quantize_weight`` makes at load (one FP32 scale per
+output channel), BF16 output. The activation's per-row quantization is fused into the boundary kernel that produces
+it where one exists (``fused_norm_residual`` with ``fp8_out``) and otherwise is ``quantize_rows_fp8`` here, one
+Triton pass over the BF16 rows (5.9-6.9 TB/s; aiter's ``pertoken_quant`` reads these widths at 0.3 TB/s and would
+cost more than the GEMM saves). Measured cold on MI355X at a 32K-token TP4 extend's shard width of 8192 rows,
+quant + GEMM vs BF16 hipBLASLt (bench_prefill_fp8_dense.py): gathered Ulysses QKV [18432, 8192] 1649 -> 1259 us,
+Ulysses O [8192, 8192] 734 -> 468, pooler [4096, 8192] 362 -> 315, unpooler [8192, 4096] 367 -> 319; per-rank QKV
+[4608, 8192] 550 -> 394 and O [8192, 2048] 207 -> 176 at the same rows. aiter has no tuned a8w8 config for any
+of these shapes (its default CK config runs at 1.7-2.6 PF/s). At the row counts in ``HIPBLASLT_ROWS`` the same FP8
+operands go to hipBLASLt's row-wise FP8 GEMM (``torch._scaled_mm``) instead.
+"""
+
+import functools
+
+import torch
+import triton
+import triton.language as tl
+from packaging.version import Version
+
+from sglang.srt.utils import is_gfx95_supported
+
+F8 = torch.float8_e4m3fn
+# Rows from which the CK GEMM (+ the row quantization) beats hipBLASLt, measured cold on MI355X
+# (bench_prefill_fp8_dense.py): the per-rank TP4 / TP8 shapes only from 2048 rows (aiter's default a8w8 config is
+# slower than BF16 at 129..1024 rows, +5..+90 %, -4..-18 % from 4096); the gathered Ulysses QKV / O [18432, 8192] /
+# [8192, 8192] from any SP shard width (-3..-38 % at 256..2048 rows, -24..-39 % above).
+MIN_ROWS = 2048
+_MIN_ROWS = {(18432, 8192): 129, (8192, 8192): 129}
+# K -> (rows per program, warps) for the row quantization; tuned on MI355X at 32768 rows (bench_prefill_fp8_dense.py
+# --tune-quant): 29 / 68 / 135 us for K 2048 / 4096 / 8192, 5.9-6.9 TB/s.
+_ROW_QUANT_CONFIGS = {2048: (1, 2), 4096: (1, 2), 8192: (1, 4)}
+_gemm_a8w8_ck = None
+# (N, K) -> the row counts M at which an [N, K] weight's GEMM runs on hipBLASLt's row-wise FP8 GEMM; every other
+# (N, K, M) runs the CK kernel. hipBLASLt takes 0.61-0.84x of the CK default's time at these widths (measured cold on
+# MI355X), with the same FP32 accumulation in another K order: its BF16 outputs are bitwise equal to CK's at 10 of
+# the 16 widths and at most one ulp apart at the other 6. The rows are the widths Muse Spark's TP4 sequence-parallel prefill launches: torch._scaled_mm runs hipBLASLt's heuristic
+# for every (M, N, K) it has not seen (0.1-0.3 ms of host time, CK 0.02 ms) and the first call of a width can load a
+# solution for up to ~1.2 s (``warm_hipblaslt_widths``), so only fixed widths take it.
+HIPBLASLT_ROWS = {
+    # MoE pooler / unpooler: the shard widths of full 8K / 12K / 16K chunks.
+    (4096, 8192): frozenset({2048, 3072, 4096}),
+    (8192, 4096): frozenset({2048, 3072, 4096}),
+    # Gathered Ulysses QKV: the shard widths of 2K-8K passes and the QKV chunks of a pipelined 16K chunk's shard.
+    (18432, 8192): frozenset({512, 1024, 1536, 2048, 2560}),
+    # Gathered Ulysses O: shard widths and pipelined row blocks.
+    (8192, 8192): frozenset({768, 1024, 1280, 1536, 2560}),
+}
+# [N, K] -> launch of aiter's FlyDSL preshuffle a8w8 GEMM (tile_m, tile_n, tile_k, async copy, waves per EU, LDS
+# stages) for a weight kept in its preshuffle layout (``preshuffle_weight``): the full-width QKV / O projections
+# (gathered Ulysses shards, pipeline stages) and a pipeline stage's pooler / unpooler. One launch per weight shape
+# at every row count, so a row chunk's rows equal the whole shard's.
+PRESHUFFLE_CONFIGS: dict[tuple[int, int], tuple[int, int, int, int, int, int]] = {
+    (18432, 8192): (128, 256, 128, 1, 2, 2),
+    (8192, 8192): (128, 256, 128, 1, 2, 2),
+    (4096, 8192): (128, 256, 128, 1, 2, 2),
+    (8192, 4096): (256, 128, 128, 1, 2, 2),
+}
+_preshuffle_gemm_a8 = None
+
+
+@triton.jit
+def _quantize_rows_kernel(
+    X,
+    XQ,
+    XS,
+    M,
+    stride_w,
+    K: tl.constexpr,
+    HW: tl.constexpr,
+    BLOCK_M: tl.constexpr,
+    BLOCK_K: tl.constexpr,
+):
+    rows = tl.program_id(0) * BLOCK_M + tl.arange(0, BLOCK_M)
+    cols = tl.arange(0, BLOCK_K)
+    mask = (rows[:, None] < M) & (cols[None, :] < K)
+    # Row r is K // HW pieces of HW contiguous columns, piece w at X + w * stride_w + r * HW (HW = K: row-major).
+    src = (
+        X
+        + rows.to(tl.int64)[:, None] * HW
+        + (cols // HW).to(tl.int64)[None, :] * stride_w
+        + (cols % HW)[None, :]
+    )
+    x = tl.load(src, mask=mask, other=0.0).to(tl.float32)
+    # 448 = e4m3 max; the floor keeps an all-zero row at zeros instead of NaN (same as the boundary kernel).
+    amax = tl.maximum(tl.max(tl.abs(x), axis=1), 1e-20)
+    f8_max = tl.full(amax.shape, 448.0, tl.float32)
+    # Correctly rounded per-row divisions (Triton's `/` is an approximate reciprocal on AMD), then one exact
+    # multiply per element: bit-identical to torch's ``x * (448 / amax)`` and ``amax / 448``.
+    scale = tl.div_rn(amax, f8_max)
+    inv = tl.div_rn(f8_max, amax)
+    xq = (x * inv[:, None]).to(tl.float8e4nv)
+    tl.store(XQ + rows.to(tl.int64)[:, None] * K + cols[None, :], xq, mask=mask)
+    tl.store(XS + rows, scale, mask=rows < M)
+
+
+def _quantize(x: torch.Tensor, m: int, k: int, hw: int, stride_w: int):
+    xq = torch.empty((m, k), device=x.device, dtype=F8)
+    xs = torch.empty((m,), device=x.device, dtype=torch.float32)
+    if m == 0:
+        return xq, xs
+    block_m, warps = _ROW_QUANT_CONFIGS.get(k, (1, 4))
+    _quantize_rows_kernel[(triton.cdiv(m, block_m),)](
+        x,
+        xq,
+        xs,
+        m,
+        stride_w,
+        k,
+        hw,
+        block_m,
+        triton.next_power_of_2(k),
+        num_warps=warps,
+    )
+    return xq, xs
+
+
+def quantize_rows_fp8(x: torch.Tensor):
+    """Per-row FP8 e4m3 copy of the BF16 rows ``x [M, K]`` and their FP32 scales [M]: ``xs = amax / 448`` and
+    ``xq = fp8(x * (448 / amax))`` per row, so ``xq * xs[:, None] ~= x``."""
+    assert x.dim() == 2 and x.dtype == torch.bfloat16
+    x = x.contiguous()
+    return _quantize(x, x.shape[0], x.shape[1], x.shape[1], 0)
+
+
+def quantize_head_rows_fp8(x: torch.Tensor):
+    """``quantize_rows_fp8(x.transpose(0, 1).reshape(M, W * HW))`` of ``x [W, M, HW]`` read in place: the Ulysses
+    all-to-all output, this rank's token rows with the head blocks outermost."""
+    assert x.dim() == 3 and x.dtype == torch.bfloat16
+    x = x.contiguous()
+    w, m, hw = x.shape
+    return _quantize(x, m, w * hw, hw, m * hw)
+
+
+def min_rows(n: int, k: int) -> int:
+    """Rows from which an [N, K] weight's GEMM runs on the FP8 copy."""
+    return _MIN_ROWS.get((n, k), MIN_ROWS)
+
+
+def fp8_prefill_gemm_applies(x: torch.Tensor, fp8_weight) -> bool:
+    """Whether ``fp8_prefill_gemm`` serves these operands: an activation (BF16 rows, or their FP8 copy) at or above
+    the weight's ``min_rows`` against ``quantize_weight(W)``. The K / N multiples are what the CK row-wise kernels
+    were checked with."""
+    if fp8_weight is None or x.dim() != 2:
+        return False
+    n, k = fp8_weight[0].shape
+    return (
+        x.shape[0] >= min_rows(n, k)
+        and x.dtype in (torch.bfloat16, F8)
+        and x.shape[1] == k
+        and k % 64 == 0
+        and n % 64 == 0
+    )
+
+
+def _gemm():
+    global _gemm_a8w8_ck
+    if _gemm_a8w8_ck is None:
+        from aiter import gemm_a8w8_CK
+
+        _gemm_a8w8_ck = gemm_a8w8_CK
+    return _gemm_a8w8_ck
+
+
+@functools.cache
+def _rowwise_scaled_mm_supported() -> bool:
+    # ROCm row-wise FP8 torch._scaled_mm goes through hipBLASLt from torch 2.7 (pytorch/pytorch#144432); the
+    # HIPBLASLT_ROWS widths were measured on gfx950 only.
+    return is_gfx95_supported() and Version(torch.__version__).release >= (2, 7)
+
+
+def on_hipblaslt(m: int, n: int, k: int) -> bool:
+    """Whether an [N, K] weight's GEMM at M rows runs on hipBLASLt when the caller enables it (else on CK)."""
+    return m in HIPBLASLT_ROWS.get((n, k), ()) and _rowwise_scaled_mm_supported()
+
+
+def preshuffle_weight(fp8_weight):
+    """``quantize_weight(W)`` with the FP8 copy moved to aiter's preshuffle layout and the FlyDSL launch of its
+    shape appended, which ``fp8_prefill_gemm`` then runs instead of the CK kernel; unchanged for a shape without
+    a launch in ``PRESHUFFLE_CONFIGS``."""
+    wq, ws = fp8_weight
+    config = PRESHUFFLE_CONFIGS.get(tuple(wq.shape))
+    if config is None:
+        return fp8_weight
+    from aiter.ops.shuffle import shuffle_weight
+
+    return shuffle_weight(wq, layout=(16, 16)), ws, config
+
+
+def _preshuffle_gemm():
+    global _preshuffle_gemm_a8
+    if _preshuffle_gemm_a8 is None:
+        from aiter.ops.flydsl.gemm_kernels import flydsl_preshuffle_gemm_a8
+
+        _preshuffle_gemm_a8 = flydsl_preshuffle_gemm_a8
+    return _preshuffle_gemm_a8
+
+
+def fp8_prefill_gemm(
+    xq: torch.Tensor,
+    xs: torch.Tensor,
+    fp8_weight,
+    hipblaslt: bool = False,
+    out: torch.Tensor | None = None,
+) -> torch.Tensor:
+    """``(xq * xs[:, None]) @ (wq * ws[:, None]).T`` in BF16: activation scales [M], channel scales [N], both FP32.
+    A ``preshuffle_weight`` runs aiter's FlyDSL preshuffle kernel with its launch, into ``out`` (a row block of a
+    preallocated output) when given; otherwise, with ``hipblaslt``, hipBLASLt's row-wise FP8 GEMM where
+    ``on_hipblaslt``, else aiter's CK a8w8 GEMM."""
+    if len(fp8_weight) == 3:
+        wq, ws, (tile_m, tile_n, tile_k, async_copy, waves_per_eu, lds_stage) = (
+            fp8_weight
+        )
+        if out is None:
+            out = torch.empty(
+                (xq.shape[0], wq.shape[0]), device=xq.device, dtype=torch.bfloat16
+            )
+        _preshuffle_gemm()(
+            xq,
+            wq,
+            xs,
+            ws,
+            out,
+            tile_m,
+            tile_n,
+            tile_k,
+            async_copy,
+            waves_per_eu,
+            0,
+            lds_stage=lds_stage,
+        )
+        return out
+    assert out is None
+    wq, ws = fp8_weight
+    if hipblaslt and on_hipblaslt(xq.shape[0], *wq.shape):
+        return torch._scaled_mm(
+            xq, wq.t(), xs.view(-1, 1), ws.view(1, -1), out_dtype=torch.bfloat16
+        )
+    return _gemm()(
+        xq, wq, xs.view(-1, 1), ws.view(-1, 1), bias=None, dtype=torch.bfloat16
+    )
+
+
+def fp8_prefill_gemm_into(
+    out: torch.Tensor, xq, xs, fp8_weight, hipblaslt: bool = False
+) -> None:
+    """``fp8_prefill_gemm`` written into ``out``, a row block of a preallocated output (CK runs without split-K: no
+    tuned config for these shapes)."""
+    if len(fp8_weight) == 3:
+        fp8_prefill_gemm(xq, xs, fp8_weight, out=out)
+        return
+    wq, ws = fp8_weight
+    if hipblaslt and on_hipblaslt(xq.shape[0], *wq.shape):
+        torch._scaled_mm(
+            xq,
+            wq.t(),
+            xs.view(-1, 1),
+            ws.view(1, -1),
+            out_dtype=torch.bfloat16,
+            out=out,
+        )
+        return
+    from aiter import gemm_a8w8_ck
+
+    gemm_a8w8_ck(xq, wq, xs.view(-1, 1), ws.view(-1, 1), out, None, 0)
+
+
+@torch.no_grad()
+def warm_hipblaslt_widths(fp8_weights) -> None:
+    """Run each distinct weight shape of ``fp8_weights`` (``quantize_weight`` pairs; None entries and
+    ``preshuffle_weight`` copies, which keep the FlyDSL kernel, skipped) once at
+    every row count it takes on hipBLASLt, on zero rows: the first call of a width loads its solution, 0.8-1.2 s
+    for some widths on MI355X, which would otherwise stall the first prefill pass that reaches it."""
+    weights = {
+        tuple(w[0].shape): w for w in fp8_weights if w is not None and len(w) == 2
+    }
+    for (n, k), weight in weights.items():
+        for m in sorted(HIPBLASLT_ROWS.get((n, k), ())):
+            if on_hipblaslt(m, n, k):
+                xq = torch.zeros((m, k), device=weight[0].device, dtype=F8)
+                xs = torch.ones(m, device=xq.device, dtype=torch.float32)
+                fp8_prefill_gemm(xq, xs, weight, hipblaslt=True)

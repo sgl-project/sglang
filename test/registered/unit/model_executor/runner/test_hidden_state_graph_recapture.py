@@ -4,11 +4,7 @@ from unittest.mock import Mock
 
 from sglang.srt.model_executor.cpu_graph_runner import CPUGraphRunner
 from sglang.srt.model_executor.cuda_graph_config import Backend
-from sglang.srt.model_executor.forward_batch_info import (
-    CaptureHiddenMode,
-    ForwardMode,
-    get_server_return_hidden_states_mode,
-)
+from sglang.srt.model_executor.forward_mode import CaptureHiddenMode, ForwardMode
 from sglang.srt.model_executor.runner.decode_cuda_graph_runner import (
     DecodeCudaGraphRunner,
 )
@@ -18,37 +14,10 @@ from sglang.srt.model_executor.runner.prefill_cuda_graph_runner import (
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase
 
-register_cpu_ci(est_time=1, suite="base-a-test-cpu")
+register_cpu_ci(est_time=2, suite="base-a-test-cpu")
 
 
 class TestHiddenStateGraphRecapture(CustomTestCase):
-    def test_server_mode_sets_graph_capture_ceiling(self):
-        disabled = SimpleNamespace(
-            enable_return_hidden_states=False,
-            return_hidden_states_mode=None,
-        )
-        last = SimpleNamespace(
-            enable_return_hidden_states=True,
-            return_hidden_states_mode="last",
-        )
-        full = SimpleNamespace(
-            enable_return_hidden_states=True,
-            return_hidden_states_mode="full",
-        )
-
-        self.assertEqual(
-            get_server_return_hidden_states_mode(disabled),
-            CaptureHiddenMode.NULL,
-        )
-        self.assertEqual(
-            get_server_return_hidden_states_mode(last),
-            CaptureHiddenMode.LAST,
-        )
-        self.assertEqual(
-            get_server_return_hidden_states_mode(full),
-            CaptureHiddenMode.FULL,
-        )
-
     @staticmethod
     def _make_runner(runner_cls, capture_hidden_mode):
         runner = runner_cls.__new__(runner_cls)
@@ -74,6 +43,8 @@ class TestHiddenStateGraphRecapture(CustomTestCase):
         runner._capture_chunked_prefix = False
         runner.capture_hidden_mode = capture_hidden_mode
         runner.capture_num_tokens = [4]
+        runner.max_context_size = None
+        runner.max_seq_len = None
         runner.max_num_tokens = 4
         return runner
 
@@ -83,6 +54,7 @@ class TestHiddenStateGraphRecapture(CustomTestCase):
             batch_size=1,
             input_embeds=None,
             replace_embeds=None,
+            contains_mm_inputs=lambda: False,
             forward_mode=ForwardMode.EXTEND,
             capture_hidden_mode=capture_hidden_mode,
             spec_info=SimpleNamespace(capture_hidden_mode=spec_capture_hidden_mode),
@@ -90,6 +62,7 @@ class TestHiddenStateGraphRecapture(CustomTestCase):
             return_logprob=False,
             extend_prefix_lens_cpu=None,
             input_ids=list(range(4)),
+            bidir_blocks=None,
         )
 
     def test_stronger_graph_is_reused_for_weaker_modes(self):
@@ -119,9 +92,12 @@ class TestHiddenStateGraphRecapture(CustomTestCase):
         ):
             runner = self._make_runner(runner_cls, CaptureHiddenMode.NULL)
 
-            with self.subTest(runner_cls=runner_cls), self.assertRaisesRegex(
-                RuntimeError,
-                "exceeds the fixed (CUDA|CPU) graph capture mode",
+            with (
+                self.subTest(runner_cls=runner_cls),
+                self.assertRaisesRegex(
+                    RuntimeError,
+                    "exceeds the fixed (CUDA|CPU) graph capture mode",
+                ),
             ):
                 runner._validate_capture_hidden_mode(
                     self._make_forward_batch(CaptureHiddenMode.LAST)

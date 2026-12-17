@@ -5,7 +5,7 @@ configuration on 8 GPUs.
 
 The model path can be configured via DEEPSEEK_V32_MODEL_PATH environment variable.
 
-Registry: nightly-perf-8-gpu-deepseek-v32-mtp suite
+Registry: nightly-perf-test-8-gpu-amd-deepseek-v32-mtp suite
 
 Example usage:
     DEEPSEEK_V32_MODEL_PATH=deepseek-ai/DeepSeek-V3.2 python -m pytest test_deepseek_v32_mtp_perf_amd.py -v
@@ -13,55 +13,26 @@ Example usage:
 
 import os
 import unittest
-from typing import List
 
 from sglang.test.ci.ci_register import register_amd_ci
-from sglang.test.nightly_bench_utils import BenchmarkResult
+from sglang.test.nightly_bench_utils import generate_simple_markdown_report
 from sglang.test.nightly_utils import NightlyBenchmarkRunner
 from sglang.test.test_utils import DEFAULT_URL_FOR_TEST, _parse_int_list_env
 
 # Register for AMD CI - DeepSeek-V3.2 MTP benchmark (~120 min)
 register_amd_ci(
-    est_time=7200, suite="nightly-perf-8-gpu-deepseek-v32-mtp", nightly=True
+    est_time=7200,
+    suite="nightly-perf-test-8-gpu-amd-deepseek-v32-mtp",
+    nightly=True,
+    disabled="Older model generation; AMD nightly keeps the latest two per family",
 )
-
-
-def generate_simple_markdown_report(results: List[BenchmarkResult]) -> str:
-    """Generate a simplified markdown report without traces and cost columns.
-
-    Skips the first result if it's a warmup run (duplicate batch_size).
-    """
-    model_header = results[0].model_path
-    if results[0].run_name and results[0].run_name != "default":
-        model_header += f" ({results[0].run_name})"
-
-    gpu_config = os.getenv("GPU_CONFIG", "MI325")
-    if gpu_config:
-        model_header += f" [{gpu_config}]"
-
-    summary = f"### {model_header}\n"
-    summary += "| batch size | input len | latency (s) | input throughput (tok/s) | output throughput (tok/s) | ITL (ms) |\n"
-    summary += "| ---------- | --------- | ----------- | ------------------------ | ------------------------- | -------- |\n"
-
-    # Skip first result if it's a warmup (same batch_size as second result)
-    report_results = (
-        results[1:]
-        if len(results) > 1 and results[0].batch_size == results[1].batch_size
-        else results
-    )
-
-    for result in report_results:
-        itl = 1 / (result.output_throughput / result.batch_size) * 1000
-        summary += f"| {result.batch_size} | {result.input_len} | {result.latency:.2f} | {result.input_throughput:.2f} | {result.output_throughput:.2f} | {itl:.2f} |\n"
-
-    return summary
 
 
 # Model path can be overridden via environment variable
 DEEPSEEK_V32_MODEL_PATH = os.environ.get(
     "DEEPSEEK_V32_MODEL_PATH", "deepseek-ai/DeepSeek-V3.2"
 )
-PROFILE_DIR = "performance_profiles_deepseek_v32_mtp_mi325"
+RESULT_DIR = "performance_results_deepseek_v32_mtp_mi325"
 
 
 class TestNightlyDeepseekV32MTPPerformance(unittest.TestCase):
@@ -108,12 +79,12 @@ class TestNightlyDeepseekV32MTPPerformance(unittest.TestCase):
             "env_vars": {"SGLANG_USE_AITER": "1"},
         }
 
-        cls.runner = NightlyBenchmarkRunner(PROFILE_DIR, cls.__name__, cls.base_url)
-        cls.runner.setup_profile_directory()
-        # Override full_report to remove traces help text
+        cls.runner = NightlyBenchmarkRunner(RESULT_DIR, cls.__name__, cls.base_url)
+        cls.runner.setup_result_directory()
+        # Set the report header for this test
         cls.runner.full_report = f"## {cls.__name__}\n"
 
-    def test_bench_one_batch(self):
+    def test_server_batch(self):
         """Run benchmark for MTP variant."""
         try:
             result_tuple = self.runner.run_benchmark_for_model(
@@ -124,7 +95,6 @@ class TestNightlyDeepseekV32MTPPerformance(unittest.TestCase):
                 other_args=self.variant_config["other_args"],
                 variant=self.variant_config["name"],
                 extra_bench_args=["--trust-remote-code"],
-                enable_profile=False,  # Disable profiling for AMD tests
             )
             results = result_tuple[0]
             success = result_tuple[1]
@@ -134,10 +104,13 @@ class TestNightlyDeepseekV32MTPPerformance(unittest.TestCase):
             if avg_spec_accept_length is not None:
                 print(f"  avg_spec_accept_length={avg_spec_accept_length:.2f}")
 
-            # Use simplified report format without traces
+            # Use the simplified report format
             if results:
                 self.runner.full_report += (
-                    generate_simple_markdown_report(results) + "\n"
+                    generate_simple_markdown_report(
+                        results, default_gpu_config="MI325", guard_itl=False
+                    )
+                    + "\n"
                 )
 
             if not success:
