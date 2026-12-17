@@ -102,8 +102,9 @@ def fill_draft_verify_metadata(
     append_verify=False,
 ):
     has_window = window_size is not None and window_size > 0
-    BLOCK_BS = max(16, triton.next_power_of_2(bs))
-    # Spread long FlashInfer rows over more CTAs at small batch sizes.
+    # With few FlashInfer rows, allow up to 128 CTAs per row so a 128K
+    # context can be gathered in one pass. Keep the draft grid unchanged.
+    BLOCK_BS = max(4 if append_verify else 16, triton.next_power_of_2(bs))
     NCHUNK = max(1, 512 // BLOCK_BS) if append_verify else 4
     dummy = kv_indptr
     _draft_verify_meta_kernel[(bs, NCHUNK)](

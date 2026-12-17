@@ -334,6 +334,7 @@ class TestDFlashWindowIndices(CustomTestCase):
     def test_matches_separate_gathers(self):
         for width, window, lengths in [
             (8, 2047, [122880]),
+            (8, 2047, [17, 131075, 2047, 2048]),
             (3, 1, [0, 1, 2]),
             (5, 257, [256, 257, 258, 0, 3105]),
             (1, 127, [0, 1024, 16, 128] * 17),
@@ -347,7 +348,9 @@ class TestDFlashWindowIndices(CustomTestCase):
                 if step:
                     rows.reverse()
                     lengths = [n // 3 for n in lengths]
-                self._update(lengths, rows)
+                with patch.object(fb, "window_read", wraps=window_read) as read_window:
+                    self._update(lengths, rows)
+                    read_window.assert_not_called()
                 seq = torch.tensor(lengths, device="cuda")
                 read = window_read(
                     seq_lens=seq, prefix_lens=seq, window=window, prefix_only=False

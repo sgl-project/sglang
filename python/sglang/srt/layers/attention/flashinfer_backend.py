@@ -2137,6 +2137,13 @@ class FlashInferIndicesUpdaterDecode:
             global_override_indptr_cpu = None
 
 
+@dataclass(frozen=True)
+class _PackedWindow:
+    """Only the mask bound is needed once both CSR streams are packed."""
+
+    window_left: int
+
+
 class FlashInferIndicesUpdaterPrefill:
     def __init__(
         self,
@@ -2302,16 +2309,6 @@ class FlashInferIndicesUpdaterPrefill:
             prefix_is_full_seq = False
         sliding_window_size = self.sliding_window_size
         assert sliding_window_size is not None
-        # One window read for the window wrapper, whatever the mode: extend,
-        # target verify or draft extend, planned eagerly or for a graph replay.
-        # K for a ragged extend's tokens is written after the paged pass, so
-        # that pass reads the prefix alone and masks it itself.
-        window = window_read(
-            seq_lens=seq_lens,
-            prefix_lens=prefix_lens,
-            window=sliding_window_size,
-            prefix_only=use_ragged,
-        )
         packed = None
         if (
             prefix_is_full_seq
@@ -2331,15 +2328,27 @@ class FlashInferIndicesUpdaterPrefill:
             packed = self._pack_dflash_window_indices(
                 plan, req_pool_indices, seq_lens, spec_info.draft_token_num
             )
+        if packed is None:
+            # Ragged extends read only the prefix and mask it themselves.
+            window = window_read(
+                seq_lens=seq_lens,
+                prefix_lens=prefix_lens,
+                window=sliding_window_size,
+                prefix_only=use_ragged,
+            )
+        else:
+            # The kernel already computed both ranges. Keep the window hint
+            # for the planner without recomputing lengths and starts on CUDA.
+            window = _PackedWindow(sliding_window_size)
+
         for wrapper_id in range(2):
             swa_paged_custom_mask = None
-            if wrapper_id == 0:
+            if packed is not None:
+                paged_kernel_lens = paged_kernel_lens_sum = kv_start_idx = None
+            elif wrapper_id == 0:
                 paged_kernel_lens = window.lens
                 kv_start_idx = window.start
-                if packed is not None:
-                    # The graph owns both output buffers. No allocation needs the sum.
-                    paged_kernel_lens_sum = None
-                elif use_ragged:
+                if use_ragged:
                     paged_kernel_lens_sum = paged_kernel_lens.sum().item()
                     swa_paged_custom_mask = self._build_swa_prefix_custom_mask(
                         prefix_lens, seq_lens, kv_start_idx
@@ -2533,7 +2542,7 @@ class FlashInferIndicesUpdaterPrefill:
         wrapper_ragged: BatchPrefillWithRaggedKVCacheWrapper,
         wrapper_paged: BatchPrefillWithPagedKVCacheWrapper,
         req_pool_indices: torch.Tensor,
-        paged_kernel_lens: torch.Tensor,
+        paged_kernel_lens: Optional[torch.Tensor],
         paged_kernel_lens_sum: Optional[int],
         seq_lens: torch.Tensor,
         prefix_lens: Optional[torch.Tensor],
@@ -2548,7 +2557,7 @@ class FlashInferIndicesUpdaterPrefill:
         cross_attention_custom_mask: Optional[torch.Tensor] = None,
         seq_lens_cpu: Optional[torch.Tensor] = None,
         custom_kv_indices: Optional[torch.Tensor] = None,
-        window: Optional[WindowRead] = None,
+        window: Optional[WindowRead | _PackedWindow] = None,
         *,
         plan: IterationIds,
         packed: Optional[tuple[torch.Tensor, torch.Tensor, torch.Tensor]] = None,
