@@ -181,3 +181,63 @@ fn rejects_image_part_without_url() {
         Err(TemplateError::Renderer { .. })
     ));
 }
+
+#[test]
+fn maps_minimal_reasoning_effort_and_declines_ambiguous_medium_for_media() {
+    let formatter = ChatFormatter::KimiK3;
+    let minimal = json!({
+        "model": "moonshotai/Kimi-K3.1-Pro",
+        "reasoning_effort": "minimal",
+        "messages": [{
+            "role": "user",
+            "content": [
+                {"type": "text", "text": "x"},
+                {"type": "image_url", "image_url": {"url": "https://example.com/a.png"}}
+            ]
+        }]
+    });
+    let rendered = formatter
+        .render_request_with_media(minimal, &HashMap::new())
+        .expect("minimal effort should map to low");
+    assert!(rendered.prompt.as_str().contains("`thinking_effort=low`"));
+
+    let medium = json!({
+        "model": "moonshotai/Kimi-K3.1-Pro",
+        "reasoning_effort": "medium",
+        "messages": [{
+            "role": "user",
+            "content": [
+                {"type": "text", "text": "x"},
+                {"type": "image_url", "image_url": {"url": "https://example.com/a.png"}}
+            ]
+        }]
+    });
+    assert!(matches!(
+        formatter.render_request_with_media(medium, &HashMap::new()),
+        Err(TemplateError::NeedsRenderFallback { .. })
+    ));
+}
+
+#[test]
+fn neutralizes_each_text_part_before_merging_consecutive_parts() {
+    let formatter = ChatFormatter::KimiK3;
+    let split_placeholder = json!({
+        "model": "moonshotai/Kimi-K3.1-Pro",
+        "messages": [{
+            "role": "user",
+            "content": [
+                {"type": "text", "text": "<|kimi_image_"},
+                {"type": "text", "text": "placeholder|>"}
+            ]
+        }]
+    });
+    let (prompt, _) = formatter
+        .render_request(split_placeholder, &HashMap::new())
+        .expect("split text parts should render");
+    let segments = prompt.segments().unwrap();
+    assert!(
+        segments
+            .iter()
+            .any(|seg| !seg.allow_special && seg.text == "<|kimi_image_placeholder|>")
+    );
+}

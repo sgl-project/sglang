@@ -99,13 +99,29 @@ pub(crate) fn render(
         .as_ref()
         .or_else(|| requested_effort(request))
         .or_else(|| defaults.get("reasoning_effort").filter(|e| !e.is_null()));
+    // Map OpenAI effort tiers that agree across Kimi K3 and K3.1
+    // (`serving_kimi_k3.py::_KIMI_K3_LEVEL_BY_TIER`). `medium` diverges between
+    // K3 (`high`) and K3.1 (`medium`), so decline media rendering rather than
+    // claiming an exact prompt token count when `thinking_effort` is unset.
+    if thinking
+        && media.is_some()
+        && kwargs.get("thinking_effort").is_none()
+        && effort.and_then(Value::as_str) == Some("medium")
+    {
+        return Err(RenderError::Declined(
+            "Kimi K3/K3.1 version-dependent medium reasoning_effort".into(),
+        ));
+    }
+    let mapped_effort = effort.and_then(|e| match e.as_str()? {
+        "minimal" | "low" => Some(Value::from("low")),
+        "high" => Some(Value::from("high")),
+        "xhigh" | "ultra" | "max" => Some(Value::from("max")),
+        _ => None,
+    });
     // The tokenizer's default is `max`.
     let thinking_effort = match kwargs.get("thinking_effort") {
         Some(thinking_effort) => thinking_effort.clone(),
-        None => effort
-            .filter(|effort| supported(effort))
-            .cloned()
-            .unwrap_or_else(|| "max".into()),
+        None => mapped_effort.unwrap_or_else(|| "max".into()),
     };
     // `build_chat_segments` rejects other efforts; Dynamo cannot leave out a null one.
     if thinking && !supported(&thinking_effort) {
@@ -208,7 +224,9 @@ fn prepare_message(
     mut message: Value,
     mut media: Option<&mut Vec<MediaRef>>,
 ) -> Result<Value, RenderError> {
+    let mut content_was_array = false;
     if let Some(parts) = message["content"].as_array_mut() {
+        content_was_array = true;
         let mut prepared_parts: Vec<Value> = Vec::with_capacity(parts.len());
         let mut text_run = String::new();
         let flush_text = |text_run: &mut String, out: &mut Vec<Value>| {
@@ -219,13 +237,23 @@ fn prepare_message(
                 }));
             }
         };
-        for part in parts.drain(..) {
+        for mut part in parts.drain(..) {
             match part["type"].as_str() {
                 Some("text" | "input_text") => {
                     if let Some(text) = part["text"].as_str() {
-                        text_run.push_str(text);
+                        // Neutralize each part individually before merging
+                        // consecutive text parts, matching
+                        // `serving_kimi_k3.py::_prepare_messages`.
+                        if text.contains(IMAGE_PLACEHOLDER) {
+                            text_run.push_str(
+                                &text.replace(IMAGE_PLACEHOLDER, "<| kimi_image_placeholder |>"),
+                            );
+                        } else {
+                            text_run.push_str(text);
+                        }
                     } else {
                         flush_text(&mut text_run, &mut prepared_parts);
+                        neutralize(&mut part);
                         prepared_parts.push(part);
                     }
                 }
@@ -265,7 +293,9 @@ fn prepare_message(
         flush_text(&mut text_run, &mut prepared_parts);
         *parts = prepared_parts;
     }
-    neutralize(&mut message["content"]);
+    if !content_was_array {
+        neutralize(&mut message["content"]);
+    }
     if let Some(reasoning) = message.get_mut("reasoning_content") {
         neutralize(reasoning);
     }

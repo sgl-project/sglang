@@ -109,8 +109,18 @@ fn kimi_tokens_match_sglang_on(backend: TokenizerBackend) {
     // SGLang's `_validate_request` rejects a required tool_choice without tools.
     let request = json!({"messages":[{"role":"user","content":"hi"}], "tool_choice":"required"});
     assert!(formatter.encode(&tokenizer, &request).is_err());
-    // Media renders on the engine; the router never forwards ids for it.
+    // The image contributes one control token. Literal user text stays ordinary.
     let image = json!({"type":"image_url","image_url":{"url":"https://example.com/a.png"}});
-    let request = json!({"messages":[{"role":"user","content":[image]}]});
-    assert!(formatter.encode(&tokenizer, &request).is_err());
+    let request = json!({"messages":[{"role":"user","content":[
+        {"type":"text","text":"Literal <|media_pad|> "}, image
+    ]}]});
+    let slot = tokenizer
+        .encode_segments(&[dynamo_tokenizers::EncodeSegment::control("<|media_pad|>")])
+        .unwrap();
+    let [slot] = slot.token_ids() else {
+        panic!("expected one image control token")
+    };
+    let prompt = formatter.encode(&tokenizer, &request).unwrap();
+    assert_eq!(prompt.iter().filter(|id| *id == slot).count(), 1);
+    assert!(!prompt.contains(&sgl_router::tokenizer::MEDIA_TAG_MARK));
 }
