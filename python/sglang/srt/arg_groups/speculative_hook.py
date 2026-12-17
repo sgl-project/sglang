@@ -1709,8 +1709,6 @@ def _handle_eagle_family(server_args: ServerArgs) -> None:
 
 def _handle_gaad(server_args: ServerArgs) -> None:
     cfg = resolving_view(server_args)
-    # HIP and XPU tree verification would silently use greedy sampling
-    # for stochastic rows. Only CPU has a single-row sampler fallback here.
     if cfg.device not in ("cuda", "cpu") or get_platform().is_hip:
         raise ValueError("GAAD only supports CUDA and CPU devices.")
     if cfg.grammar_backend not in (None, "xgrammar"):
@@ -1729,14 +1727,10 @@ def _handle_gaad(server_args: ServerArgs) -> None:
     width = cfg.speculative_num_draft_tokens
     if width is None:
         width = 8
-    if width < 2:
+    # Grammar mask traversal recurses once per token in a linear draft.
+    if not 2 <= width <= 64:
         raise ValueError(
-            "GAAD requires --speculative-num-draft-tokens >= 2, including the root."
-        )
-    if cfg.device == "cuda" and width > 1024:
-        # The CUDA tree reconstruction kernel launches one thread per node.
-        raise ValueError(
-            "GAAD requires --speculative-num-draft-tokens <= 1024 on CUDA."
+            "GAAD requires --speculative-num-draft-tokens in [2, 64], including the root."
         )
     if cfg.speculative_num_steps not in (None, width - 1):
         raise ValueError(

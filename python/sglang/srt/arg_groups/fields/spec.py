@@ -66,7 +66,7 @@ class Spec(msgspec.Struct):
     ] = None
     speculative_num_draft_tokens: A[
         Optional[int],
-        "The number of tokens sampled from the draft model in Speculative Decoding. For GAAD, this is the verification width including the root token (default 8).",
+        "The number of tokens sampled from the draft model in Speculative Decoding. For GAAD, this is the verification width including the root token (2 to 64, default 8).",
     ] = None
     speculative_dflash_block_size: A[
         Optional[int],

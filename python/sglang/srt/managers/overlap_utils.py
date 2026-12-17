@@ -26,14 +26,12 @@ if TYPE_CHECKING:
 
 def decide_needs_cpu_seq_lens(
     attn_backends: Sequence[AttentionBackend],
-    *,
-    causal_verify: bool = False,
 ) -> bool:
     """Whether FutureMap must publish seq_lens_cpu / sum.
 
     OR over per-backend needs_cpu_seq_lens; force True under TBO (it reads the
-    CPU mirror outside the backend layer to split the batch) or host drafts
-    that need per-request prefix lengths to build a full attention mask.
+    CPU mirror outside the backend layer to split the batch) or host drafts (their
+    USE_FULL_MASK verify path reads the host mirror regardless of backend).
     """
     # Local import: keep overlap_utils' module-level deps leaf-only so it stays
     # importable everywhere; spec_info pulls in the spec/schedule_batch graph.
@@ -43,8 +41,8 @@ def decide_needs_cpu_seq_lens(
         # FIXME: support TBO without seq lens cpu value
         return True
     algo = SpeculativeAlgorithm.from_string(get_spec().speculative_algorithm)
-    if algo.is_ngram() or (algo == SpeculativeAlgorithm.GAAD and not causal_verify):
-        # ngram's USE_FULL_MASK verify path reads seq_lens_cpu per req to size
+    if algo.uses_ngram_verify():
+        # The USE_FULL_MASK verify path reads seq_lens_cpu per req to size
         # the tree mask, regardless of the attn backend (e.g. Triton opts out).
         return True
     # Skip unset slots (e.g. draft_extend_attn_backend on some spec configs);

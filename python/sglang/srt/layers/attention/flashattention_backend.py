@@ -67,7 +67,6 @@ from sglang.srt.runtime_context import (
     get_spec,
 )
 from sglang.srt.speculative.eagle_utils import per_step_draft_out_cache_loc
-from sglang.srt.speculative.ngram_info import NgramVerifyInput
 from sglang.srt.speculative.ragged_verify import (
     RaggedVerifyLayout,
     build_ragged_target_verify_geometry,
@@ -1155,12 +1154,6 @@ class FlashAttentionBackend(AttentionBackend):
             ).to(torch.int32)
         self._draft_kv_ring.fill_page_table(req_pool_indices, cols[:width], page_table)
 
-    def _verify_width(self, spec_info: Optional[SpecInput]) -> int:
-        # Host-generated chains can be shorter than the captured width.
-        if isinstance(spec_info, NgramVerifyInput):
-            return spec_info.num_tokens_per_req
-        return self.speculative_num_draft_tokens
-
     def _spec_read_seq_len_delta(
         self, forward_mode: ForwardMode, spec_info: Optional[SpecInput]
     ) -> int:
@@ -1175,7 +1168,7 @@ class FlashAttentionBackend(AttentionBackend):
         if spec_info is None:
             return 0
         if forward_mode.is_target_verify() and self.topk <= 1:
-            return self._verify_width(spec_info)
+            return self.speculative_num_draft_tokens
         if (
             forward_mode.is_decode_or_idle()
             and self.topk <= 1
@@ -1552,16 +1545,17 @@ class FlashAttentionBackend(AttentionBackend):
                     metadata.cu_seqlens_q = geometry.cu_seqlens_q
                     metadata.cu_seqlens_k = geometry.cu_seqlens_k
                 else:
-                    width = self._verify_width(forward_batch.spec_info)
-                    metadata.cache_seqlens_int32 = (verify_seq_lens + width).to(
-                        torch.int32
+                    metadata.cache_seqlens_int32 = (
+                        verify_seq_lens + self.speculative_num_draft_tokens
+                    ).to(torch.int32)
+                    metadata.max_seq_len_q = self.speculative_num_draft_tokens
+                    metadata.max_seq_len_k = (
+                        eager_max_k + self.speculative_num_draft_tokens
                     )
-                    metadata.max_seq_len_q = width
-                    metadata.max_seq_len_k = eager_max_k + width
                     metadata.cu_seqlens_q = torch.arange(
                         0,
-                        batch_size * width + 1,
-                        width,
+                        batch_size * self.speculative_num_draft_tokens + 1,
+                        self.speculative_num_draft_tokens,
                         dtype=torch.int32,
                         device=device,
                     )

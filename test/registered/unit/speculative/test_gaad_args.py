@@ -1,6 +1,5 @@
 """Standalone GaaD uses the host verify tree without a corpus or draft model."""
 
-import argparse
 import unittest
 from unittest.mock import patch
 
@@ -29,19 +28,7 @@ class TestGaaDArgs(CustomTestCase):
         return args
 
     def test_synchronous_defaults(self):
-        parser = argparse.ArgumentParser()
-        ServerArgs.add_cli_args(parser)
-        args = ServerArgs.from_cli_args(
-            parser.parse_args(
-                [
-                    "--model-path=dummy",
-                    "--device=cpu",
-                    "--speculative-algorithm=gaad",
-                    "--enable-mixed-chunk",
-                ]
-            )
-        )
-        handle_speculative_decoding(args)
+        args = self.resolve(enable_mixed_chunk=True)
         self.assertEqual(resolution_result(args, "speculative_algorithm"), "GAAD")
         self.assertTrue(resolution_result(args, "disable_overlap_schedule"))
         self.assertFalse(resolution_result(args, "enable_mixed_chunk"))
@@ -78,16 +65,18 @@ class TestGaaDArgs(CustomTestCase):
         disabled = self.resolve(device="cuda", disable_overlap_schedule=True)
         self.assertTrue(resolution_result(disabled, "disable_overlap_schedule"))
 
-    def test_cuda_tree_width_limit(self):
-        self.resolve(device="cuda", speculative_num_draft_tokens=1024)
-        with self.assertRaisesRegex(ValueError, "1024"):
-            self.resolve(device="cuda", speculative_num_draft_tokens=1025)
+        args = self.resolve(speculative_num_draft_tokens=64)
+        self.assertEqual(resolution_result(args, "speculative_num_steps"), 63)
 
     def test_unsupported_combinations(self):
-        with self.assertRaisesRegex(ValueError, "CUDA and CPU"):
-            self.resolve(device="npu")
         cases = [
+            ({"device": "npu"}, "CUDA and CPU"),
             ({"speculative_num_draft_tokens": 1}, "num-draft-tokens"),
+            ({"speculative_num_draft_tokens": 65}, "num-draft-tokens"),
+            (
+                {"device": "cuda", "speculative_num_draft_tokens": 65},
+                "num-draft-tokens",
+            ),
             ({"speculative_eagle_topk": 2}, "eagle-topk"),
             ({"speculative_num_steps": 2}, "num-steps"),
             ({"speculative_draft_model_path": "unused"}, "draft-model"),

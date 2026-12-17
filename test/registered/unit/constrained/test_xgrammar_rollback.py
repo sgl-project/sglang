@@ -11,6 +11,7 @@ from xgrammar import (
     get_bitmask_shape,
 )
 
+from sglang.srt.constrained.reasoner_grammar_backend import ReasonerGrammarObject
 from sglang.srt.constrained.xgrammar_backend import (
     MAX_ROLLBACK_TOKENS,
     XGrammarGrammar,
@@ -98,6 +99,44 @@ class TestXGrammarGrammarRollback(unittest.TestCase):
         grammar.accept_token(ord("a"))
         self.assertEqual(grammar.accepted_tokens, [ord("a")])
         self.assertTrue(torch.equal(_real_mask(grammar), before))
+
+    def test_draft_across_reasoning_rollback(self):
+        inner = _real_xgrammar()
+        grammar = ReasonerGrammarObject(inner, think_end_ids=[42])
+        grammar.maybe_init_reasoning(True)
+        args = dict(target_vocab_size=128, max_draft_tokens=2, remaining_tokens=3)
+        self.assertFalse(grammar.can_plan_draft())
+        self.assertIsNone(grammar.plan_draft(**args))
+        grammar.accept_token(42)
+        self.assertTrue(grammar.can_plan_draft())
+        draft = grammar.plan_draft(**args, draft_tokens=b"bc")
+        self.assertEqual(draft.tokens, tuple(b"bc"))
+        self.assertEqual(draft.num_model_tokens, 2)
+        self.assertEqual(inner.accepted_tokens, [ord("a")])
+        grammar.rollback(1)
+        self.assertFalse(grammar.can_plan_draft())
+        self.assertIsNone(grammar.plan_draft(**args))
+        grammar.accept_token(42)
+        self.assertEqual(grammar.plan_draft(**args, draft_tokens=b"bc"), draft)
+        grammar.finished = True
+        self.assertFalse(grammar.can_plan_draft())
+        self.assertIsNone(grammar.plan_draft(**args))
+
+    def test_draft_after_stop_and_rollback(self):
+        grammar = _real_xgrammar()
+        args = dict(target_vocab_size=128, max_draft_tokens=2, remaining_tokens=3)
+        for token in b"bc":
+            grammar.accept_token(token)
+        grammar.accept_token(127)
+        self.assertFalse(grammar.finished)
+        self.assertIsNone(grammar.plan_draft(**args))
+        self.assertFalse(grammar.can_plan_draft())
+
+        grammar.rollback(2)
+        self.assertTrue(grammar.can_plan_draft())
+        draft = grammar.plan_draft(**args, draft_tokens=b"c")
+        self.assertEqual(draft.tokens, (ord("c"),))
+        self.assertEqual(grammar.accepted_tokens, list(b"ab"))
 
     def test_negative_rollback_raises_before_matcher(self):
         tokens = [10, 20, 30]
