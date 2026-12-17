@@ -2,8 +2,7 @@ from __future__ import annotations
 
 import asyncio
 from collections.abc import Mapping, Sequence
-from dataclasses import dataclass, replace
-from typing import Any, Optional
+from typing import Any
 
 import torch
 
@@ -14,40 +13,12 @@ from sglang.srt.multimodal.inkling2 import Inkling2ImageProcessor
 from sglang.srt.multimodal.media_artifacts import (
     MediaArtifactCacheMixin,
     MediaArtifactInput,
+    TensorMediaArtifact,
 )
 from sglang.srt.multimodal.media_io import ImageData, download_remote_media
 from sglang.srt.multimodal.modality import Modality
 from sglang.srt.multimodal.processors.base_processor import BaseMultimodalProcessor
 from sglang.srt.parser.inkling_tokenizer import IMAGE_TOKEN_ID
-
-
-@dataclass(frozen=True)
-class Inkling2ImagePreprocessArtifact:
-    """Reusable Inkling2 image preprocessing artifact."""
-
-    content_digest: str
-    artifact_key: str
-    feature_hash: int
-    legacy_hash: int
-    num_tokens: int
-    feature: Optional[torch.Tensor]
-    vision_grid_thw: torch.Tensor
-    vision_original_thw: torch.Tensor
-
-    @property
-    def has_feature(self) -> bool:
-        return self.feature is not None
-
-    def cache_value(self) -> Inkling2ImagePreprocessArtifact:
-        if isinstance(self.feature, torch.Tensor) and self.feature.device.type != "cpu":
-            return replace(self, feature=None)
-        return self
-
-    def cache_size_items(self) -> tuple[Any, ...]:
-        items: list[Any] = [self.vision_grid_thw, self.vision_original_thw]
-        if self.feature is not None:
-            items.append(self.feature)
-        return tuple(items)
 
 
 class Inkling2Processor:
@@ -139,52 +110,49 @@ class Inkling2MultimodalProcessor(MediaArtifactCacheMixin, BaseMultimodalProcess
         return snapshot.data
 
     def prepare_artifact_batch(
-        self, entries: Sequence[MediaArtifactInput]
-    ) -> list[Inkling2ImagePreprocessArtifact]:
+        self,
+        entries: Sequence[MediaArtifactInput],
+        *,
+        processor=None,
+    ) -> list[TensorMediaArtifact]:
         if not entries:
             return []
         features = self.image_processor.preprocess([entry.media for entry in entries])
-        artifacts: list[Inkling2ImagePreprocessArtifact] = []
+        artifacts: list[TensorMediaArtifact] = []
         patch_offset = 0
         for index, entry in enumerate(entries):
             num_tokens = int(features["num_tokens"][index])
-            patches = (
-                features["vision_patches_bthwc"][
-                    patch_offset : patch_offset + num_tokens
-                ]
-                .clone()
-            )
+            patches = features["vision_patches_bthwc"][
+                patch_offset : patch_offset + num_tokens
+            ].clone()
             grid = features["vision_grid_thw"][index : index + 1].clone()
             original = features["vision_original_thw"][index : index + 1].clone()
             patch_offset += num_tokens
-            legacy_hash = resolve_multimodal_item_hash(feature=[patches, grid])
+            model_specific_data = {
+                "vision_grid_thw": grid,
+                "vision_original_thw": original,
+            }
             # Match assemble() + finalize_cache_identities(): MultimodalDataItem.__post_init__
             # derives the unbound identity from the 256-bit hash, then bind_processor_fingerprint()
             # scopes it to self.processor_fingerprint.
             unbound_item = MultimodalDataItem(
                 modality=Modality.IMAGE,
                 feature=patches,
-                hash=legacy_hash,
-                model_specific_data={
-                    "vision_grid_thw": grid,
-                    "vision_original_thw": original,
-                },
+                hash=resolve_multimodal_item_hash(feature=[patches, grid]),
+                model_specific_data=model_specific_data,
             )
             if self.processor_fingerprint is not None:
                 unbound_item.bind_processor_fingerprint(self.processor_fingerprint)
             else:
                 unbound_item.set_pad_value()
-            feature_hash = int.from_bytes(unbound_item.identity, "big")
             artifacts.append(
-                Inkling2ImagePreprocessArtifact(
+                TensorMediaArtifact(
                     content_digest=entry.content_digest,
                     artifact_key=entry.artifact_key,
-                    feature_hash=feature_hash,
-                    legacy_hash=legacy_hash,
-                    num_tokens=num_tokens,
+                    feature_hash=int.from_bytes(unbound_item.identity, "big"),
                     feature=patches,
-                    vision_grid_thw=grid,
-                    vision_original_thw=original,
+                    model_specific_data=model_specific_data,
+                    num_tokens=num_tokens,
                 )
             )
         return artifacts
@@ -192,7 +160,7 @@ class Inkling2MultimodalProcessor(MediaArtifactCacheMixin, BaseMultimodalProcess
     def compose_image_artifacts(
         self,
         input_ids: list[int],
-        artifacts: Sequence[Inkling2ImagePreprocessArtifact],
+        artifacts: Sequence[TensorMediaArtifact],
     ) -> MultimodalProcessorOutput:
         count = input_ids.count(self.IMAGE_TOKEN_ID)
         if count != len(artifacts):
@@ -206,21 +174,12 @@ class Inkling2MultimodalProcessor(MediaArtifactCacheMixin, BaseMultimodalProcess
                 output.append(token)
                 continue
             artifact = artifacts[len(items)]
+            assert artifact.num_tokens is not None
             start = len(output)
             output.extend([self.IMAGE_TOKEN_ID] * artifact.num_tokens)
-            item = MultimodalDataItem(
-                modality=Modality.IMAGE,
-                feature=artifact.feature,
-                offsets=[(start, len(output) - 1)],
-                model_specific_data={
-                    "vision_grid_thw": artifact.vision_grid_thw,
-                    "vision_original_thw": artifact.vision_original_thw,
-                },
+            items.append(
+                self.build_mm_item(artifact, offsets=[(start, len(output) - 1)])
             )
-            item.processor_fingerprint = self.processor_fingerprint
-            item.set_identity(artifact.feature_hash.to_bytes(32, "big"))
-            item.hash = artifact.legacy_hash
-            items.append(item)
         return MultimodalProcessorOutput(
             input_ids=output, mm_items=items, im_token_id=self.IMAGE_TOKEN_ID
         )

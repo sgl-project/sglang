@@ -4,8 +4,6 @@
 
 import itertools
 import math
-from copy import deepcopy
-from dataclasses import dataclass, replace
 from functools import cached_property
 from typing import Any, Dict, List, Optional, Tuple
 
@@ -21,6 +19,7 @@ from sglang.srt.models.minimax_m3_vl import MiniMaxM3SparseForConditionalGenerat
 from sglang.srt.multimodal.media_artifacts import (
     MediaArtifactCacheMixin,
     MediaArtifactInput,
+    TensorMediaArtifact,
 )
 from sglang.srt.multimodal.media_io import ImageData, VideoData
 from sglang.srt.multimodal.modality import Modality
@@ -477,36 +476,6 @@ def _media_token_runs(input_ids: List[int], token_id: int) -> List[Tuple[int, in
     return runs
 
 
-@dataclass(frozen=True)
-class MiniMaxM3ImagePreprocessArtifact:
-    """Reusable, prompt-independent image preprocessing output for MiniMax-M3 / M3.1."""
-
-    content_digest: str
-    artifact_key: str
-    feature_hash: int
-    feature: Optional[torch.Tensor]
-    model_specific_data: dict[str, Any]
-
-    @property
-    def has_feature(self) -> bool:
-        return self.feature is not None
-
-    def cache_value(self) -> "MiniMaxM3ImagePreprocessArtifact":
-        """Keep CPU processor outputs but never retain a CUDA tensor."""
-        if self.feature is None or self.feature.device.type == "cpu":
-            return self
-        return replace(self, feature=None)
-
-    def cache_size_items(self) -> tuple:
-        return (
-            self.content_digest,
-            self.artifact_key,
-            self.feature_hash,
-            self.feature,
-            self.model_specific_data,
-        )
-
-
 class MiniMaxM3VLProcessor(MediaArtifactCacheMixin, BaseMultimodalProcessor):
     pixel_values_in_model_dtype = True
     models = [MiniMaxM3SparseForConditionalGeneration]
@@ -556,6 +525,7 @@ class MiniMaxM3VLProcessor(MediaArtifactCacheMixin, BaseMultimodalProcessor):
         self.VIDEO_TOKEN_ID = self._token_id(tokenizer, self.VIDEO_TOKEN)
         self.IM_START_TOKEN_ID = self._token_id(tokenizer, self.IMAGE_START_TOKEN)
         self.IM_END_TOKEN_ID = self._token_id(tokenizer, self.IMAGE_END_TOKEN)
+        self.video_config = self.video_config.copy()
         self.video_fps = self.video_config.pop("fps", None)
         self.video_frame_max_size = self.video_config.pop("frame_max_size", None)
         self.video_max_frames = self.video_config.pop("max_frames", None)
@@ -584,7 +554,7 @@ class MiniMaxM3VLProcessor(MediaArtifactCacheMixin, BaseMultimodalProcessor):
         entries: list[MediaArtifactInput],
         *,
         processor=None,
-    ) -> list[MiniMaxM3ImagePreprocessArtifact]:
+    ) -> list[TensorMediaArtifact]:
         """Preprocess image cache misses without retaining prompt-specific state."""
         if not entries:
             return []
@@ -598,46 +568,18 @@ class MiniMaxM3VLProcessor(MediaArtifactCacheMixin, BaseMultimodalProcessor):
             return_tensors="pt",
             **{**self.image_config, "do_resize": False},
         )
-        features = result["pixel_values"]
-        image_grid_thw = torch.as_tensor(result["image_grid_thw"], dtype=torch.long)
-        if image_grid_thw.ndim == 1:
-            image_grid_thw = image_grid_thw.unsqueeze(0)
-        feature_lengths = image_grid_thw.prod(dim=1).tolist()
-        if sum(feature_lengths) != features.shape[0]:
-            raise ValueError(
-                "MiniMax-M3 image processor feature count does not match image grids: "
-                f"{features.shape[0]} != {sum(feature_lengths)}"
-            )
-        split_features = []
-        for part in features.split(feature_lengths):
-            part = part.contiguous()
-            if part.is_floating_point():
-                part = part.to(self.feature_dtype)
-            split_features.append(part)
-
-        artifacts = []
-        for entry, feature, grid in zip(entries, split_features, image_grid_thw):
-            model_specific_data = {"image_grid_thw": grid.unsqueeze(0)}
-            feature_hash = self.compute_media_identity(
-                feature=feature,
-                metadata=model_specific_data,
-                modality=Modality.IMAGE,
-            )
-            artifacts.append(
-                MiniMaxM3ImagePreprocessArtifact(
-                    content_digest=entry.content_digest,
-                    artifact_key=entry.artifact_key,
-                    feature_hash=feature_hash,
-                    feature=feature,
-                    model_specific_data=model_specific_data,
-                )
-            )
-        return artifacts
+        return self.build_image_grid_artifacts(
+            entries,
+            result,
+            cast_feature=lambda part: (
+                part.to(self.feature_dtype) if part.is_floating_point() else part
+            ),
+        )
 
     def compose_image_artifacts(
         self,
         input_text: str | list[int],
-        artifacts: list[MiniMaxM3ImagePreprocessArtifact],
+        artifacts: list[TensorMediaArtifact],
     ) -> MultimodalProcessorOutput:
         ids = (
             list(input_text)
@@ -663,17 +605,10 @@ class MiniMaxM3VLProcessor(MediaArtifactCacheMixin, BaseMultimodalProcessor):
                 f"Expected {len(artifacts)} image token span(s), found {len(offsets)}"
             )
 
-        mm_items = []
-        for artifact, offset in zip(artifacts, offsets):
-            item = MultimodalDataItem(
-                modality=Modality.IMAGE,
-                feature=artifact.feature,
-                offsets=[offset],
-                model_specific_data=deepcopy(artifact.model_specific_data),
-            )
-            item.processor_fingerprint = self.processor_fingerprint
-            item.set_identity(artifact.feature_hash.to_bytes(32, "big"))
-            mm_items.append(item)
+        mm_items = [
+            self.build_mm_item(artifact, offsets=[offset])
+            for artifact, offset in zip(artifacts, offsets)
+        ]
 
         padded_input_ids = MultimodalProcessorOutput.build_padded_input_ids(
             expanded_ids, mm_items

@@ -3,9 +3,8 @@
 import asyncio
 import logging
 from collections.abc import Sequence
-from dataclasses import dataclass, replace
 from functools import partial
-from typing import Any, Optional
+from typing import Any
 
 import torch
 
@@ -22,6 +21,7 @@ from sglang.srt.multimodal.deepseek_v41_image_processing import (
 from sglang.srt.multimodal.media_artifacts import (
     MediaArtifactCacheMixin,
     MediaArtifactInput,
+    TensorMediaArtifact,
 )
 from sglang.srt.multimodal.modality import Modality
 from sglang.srt.multimodal.processors.base_processor import (
@@ -32,30 +32,6 @@ from sglang.srt.runtime_context import get_mm
 from sglang.srt.rust_extensions import load_rust_extension
 
 logger = logging.getLogger(__name__)
-
-
-@dataclass(frozen=True)
-class DeepseekV41ImagePreprocessArtifact:
-    """Reusable DeepSeek-V4.1 image preprocessing artifact."""
-
-    content_digest: str
-    artifact_key: str
-    feature_hash: int
-    num_tokens: int
-    feature: Optional[torch.Tensor]
-    model_specific_data: dict[str, Any]
-
-    @property
-    def has_feature(self) -> bool:
-        return self.feature is not None
-
-    def cache_value(self) -> "DeepseekV41ImagePreprocessArtifact":
-        if isinstance(self.feature, torch.Tensor) and self.feature.device.type != "cpu":
-            return replace(self, feature=None)
-        return self
-
-    def cache_size_items(self) -> tuple[Any, ...]:
-        return (self.feature,) if self.feature is not None else ()
 
 
 class DeepseekV41ImageProcessor(MediaArtifactCacheMixin, BaseMultimodalProcessor):
@@ -117,36 +93,43 @@ class DeepseekV41ImageProcessor(MediaArtifactCacheMixin, BaseMultimodalProcessor
         )
         return payload
 
+    def _preprocess_single_image(
+        self, image
+    ) -> tuple[torch.Tensor, dict[str, Any], int]:
+        plan = None
+        if self.preprocess_backend == "gpu":
+            patches, plan, lh, lw = prepare_image_gpu(image, self.hf_config)
+            h = plan["height"] // plan["patch_size"]
+            w = plan["width"] // plan["patch_size"]
+        else:
+            patches, h, w, lh, lw = self.cpu_patchify(image, self.hf_config)
+        metadata: dict[str, Any] = {"n_vit_h": h, "n_vit_w": w}
+        if plan is not None:
+            metadata[GPU_PLAN_KEY] = plan
+        return patches, metadata, len(image_token_types(lh, lw))
+
     def prepare_artifact_batch(
-        self, entries: Sequence[MediaArtifactInput]
-    ) -> list[DeepseekV41ImagePreprocessArtifact]:
-        artifacts: list[DeepseekV41ImagePreprocessArtifact] = []
+        self,
+        entries: Sequence[MediaArtifactInput],
+        *,
+        processor=None,
+    ) -> list[TensorMediaArtifact]:
+        artifacts: list[TensorMediaArtifact] = []
         for entry in entries:
-            image = entry.media
-            plan = None
-            if self.preprocess_backend == "gpu":
-                patches, plan, lh, lw = prepare_image_gpu(image, self.hf_config)
-                h = plan["height"] // plan["patch_size"]
-                w = plan["width"] // plan["patch_size"]
-            else:
-                patches, h, w, lh, lw = self.cpu_patchify(image, self.hf_config)
-            metadata: dict[str, Any] = {"n_vit_h": h, "n_vit_w": w}
-            if plan is not None:
-                metadata[GPU_PLAN_KEY] = plan
-            num_tokens = len(image_token_types(lh, lw))
+            patches, metadata, num_tokens = self._preprocess_single_image(entry.media)
             feature_hash = self.compute_media_identity(
                 feature=patches,
                 metadata=metadata,
                 modality=Modality.IMAGE,
             )
             artifacts.append(
-                DeepseekV41ImagePreprocessArtifact(
+                TensorMediaArtifact(
                     content_digest=entry.content_digest,
                     artifact_key=entry.artifact_key,
                     feature_hash=feature_hash,
-                    num_tokens=num_tokens,
                     feature=patches,
                     model_specific_data=metadata,
+                    num_tokens=num_tokens,
                 )
             )
         return artifacts
@@ -154,7 +137,7 @@ class DeepseekV41ImageProcessor(MediaArtifactCacheMixin, BaseMultimodalProcessor
     def compose_image_artifacts(
         self,
         ids: Sequence[int],
-        artifacts: Sequence[DeepseekV41ImagePreprocessArtifact],
+        artifacts: Sequence[TensorMediaArtifact],
     ) -> MultimodalProcessorOutput:
         tokens: list[int] = []
         items: list[MultimodalDataItem] = []
@@ -164,20 +147,19 @@ class DeepseekV41ImageProcessor(MediaArtifactCacheMixin, BaseMultimodalProcessor
                 tokens.append(token)
                 continue
             artifact = next(artifact_iter)
+            assert artifact.num_tokens is not None
             feature = artifact.feature
             if feature is not None and self.keep_mm_features_on_device:
                 feature = feature.to(torch.device("cuda", self.server_args.base_gpu_id))
             start = len(tokens)
             tokens.extend([self.image_token_id] * artifact.num_tokens)
-            item = MultimodalDataItem(
-                modality=Modality.IMAGE,
-                feature=feature,
-                offsets=[(start, start + artifact.num_tokens - 1)],
-                model_specific_data=dict(artifact.model_specific_data),
+            items.append(
+                self.build_mm_item(
+                    artifact,
+                    offsets=[(start, start + artifact.num_tokens - 1)],
+                    feature=feature,
+                )
             )
-            item.processor_fingerprint = self.processor_fingerprint
-            item.set_identity(artifact.feature_hash.to_bytes(32, "big"))
-            items.append(item)
         return MultimodalProcessorOutput(
             input_ids=tokens,
             mm_items=self._prepare_mm_items_for_transport(items),
@@ -234,23 +216,11 @@ class DeepseekV41ImageProcessor(MediaArtifactCacheMixin, BaseMultimodalProcessor
                 tokens.append(token)
                 continue
             image = next(images)
-            plan = None
-            if self.preprocess_backend == "gpu":
-                patches, plan, lh, lw = await asyncio.to_thread(
-                    prepare_image_gpu, image, self.hf_config
-                )
-                h = plan["height"] // plan["patch_size"]
-                w = plan["width"] // plan["patch_size"]
-            else:
-                patches, h, w, lh, lw = await asyncio.to_thread(
-                    self.cpu_patchify, image, self.hf_config
-                )
+            patches, metadata, count = await asyncio.to_thread(
+                self._preprocess_single_image, image
+            )
             if self.keep_mm_features_on_device:
                 patches = patches.to(torch.device("cuda", self.server_args.base_gpu_id))
-            metadata = {"n_vit_h": h, "n_vit_w": w}
-            if plan is not None:
-                metadata[GPU_PLAN_KEY] = plan
-            count = len(image_token_types(lh, lw))
             start = len(tokens)
             tokens.extend([self.image_token_id] * count)
             items.append(
