@@ -129,6 +129,13 @@ class DeepSeekV32Detector(BaseFormatDetector):
             return name, "", True
         return name, m.group("body"), bool(m.group("end"))
 
+    @staticmethod
+    def _check_utf8(text: str) -> None:
+        # Lone surrogates like "\ud800" parse fine but can't be encoded as UTF-8.
+        # UnicodeEncodeError is a ValueError, so the caller drops the invoke.
+        if not text.isascii():
+            text.encode("utf-8")
+
     def _parse_parameters_from_xml(self, invoke_content: str) -> str:
         """
         Parse parameters from either XML-like format or JSON format to str.
@@ -146,10 +153,11 @@ class DeepSeekV32Detector(BaseFormatDetector):
             if not isinstance(parsed, dict):
                 raise ValueError("DeepSeek tool arguments must be a JSON object")
             # Streaming returns the original escapes, so check the decoded strings.
-            if "\\u" in invoke_content_stripped:
-                json.dumps(parsed, ensure_ascii=False).encode("utf-8")
-            elif not invoke_content_stripped.isascii():
-                invoke_content_stripped.encode("utf-8")
+            self._check_utf8(
+                json.dumps(parsed, ensure_ascii=False)
+                if "\\u" in invoke_content_stripped
+                else invoke_content_stripped
+            )
             return invoke_content_stripped
 
         # Fall back to XML parameter tag parsing (original format)
@@ -192,8 +200,7 @@ class DeepSeekV32Detector(BaseFormatDetector):
             raise ValueError("Malformed DeepSeek tool parameter")
 
         arguments = json.dumps(parameters, ensure_ascii=False)
-        if not arguments.isascii():
-            arguments.encode("utf-8")
+        self._check_utf8(arguments)
         return arguments
 
     def detect_and_parse(self, text: str, tools: list[Tool]) -> StreamingParseResult:

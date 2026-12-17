@@ -342,18 +342,18 @@ class TestDeepSeekV32Streaming(unittest.TestCase):
         )
 
     def test_recursion_error_drops_only_the_failed_invoke(self):
-        text = _wrapped(_invoke("get_weather", "{}") + _invoke("get_weather", "{}"))
-        detector = DeepSeekV32Detector()
-        for parse in (detector.detect_and_parse, detector.parse_streaming_increment):
-            with patch.object(
-                detector,
-                "_parse_parameters_from_xml",
-                side_effect=[RecursionError, '{"city": "NY"}'],
-            ):
-                result = parse(text, self.tools)
-                self.assertEqual(
-                    [c.parameters for c in result.calls], ['{"city": "NY"}']
-                )
+        deep = "[" * 100_000 + "]" * 100_000
+        valid = _invoke("get_weather", '{"city": "NY"}')
+        for fmt, bad in (
+            ("json", '{"city": ' + deep + "}"),
+            ("xml", _param("city", "false", deep)),
+        ):
+            with self.subTest(fmt=fmt):
+                text = _wrapped(_invoke("get_weather", bad) + valid)
+                result = DeepSeekV32Detector().detect_and_parse(text, self.tools)
+                _, streamed = self._feed([text])
+                for calls in (result.calls, streamed):
+                    self.assertEqual([c.parameters for c in calls], ['{"city": "NY"}'])
 
     def test_lone_surrogate_drops_only_the_failed_invoke(self):
         for bad in (
