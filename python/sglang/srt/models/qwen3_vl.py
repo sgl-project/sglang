@@ -1811,7 +1811,11 @@ class Qwen3VLForConditionalGeneration(nn.Module):
                 "DFLASH requires explicit layer_ids for aux hidden capture."
             )
         self.capture_aux_hidden_states = True
-        self.model.set_dflash_layers_to_capture([val + 1 for val in layer_ids])
+        layers_to_capture = [val + 1 for val in layer_ids]
+        if hasattr(self.model, "set_dflash_layers_to_capture"):
+            self.model.set_dflash_layers_to_capture(layers_to_capture)
+        else:
+            self.model.layers_to_capture = layers_to_capture
 
     def load_weights(self, weights: Iterable[Tuple[str, torch.Tensor]]):
         stacked_params_mapping = VL_STACKED_MAPPING.mappings

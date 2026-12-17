@@ -25,7 +25,7 @@ from sglang.srt.models.gpt_oss import GptOssModel
 from sglang.srt.models.laguna import LagunaModel
 from sglang.srt.models.llama4 import Llama4Model
 from sglang.srt.models.qwen3 import Qwen3Model
-from sglang.srt.models.qwen3_vl import Qwen3LLMModel
+from sglang.srt.models.qwen3_vl import Qwen3LLMModel, Qwen3VLForConditionalGeneration
 from sglang.srt.models.qwen3_vl_moe import Qwen3MoeLLMModel
 from sglang.test.boundary_fixtures import (
     finish_exit,
@@ -235,6 +235,22 @@ class TestAuxCaptureDeferredAllreduce(CustomTestCase):
         captured = ResidualStream().snapshot(hidden)
         hidden.zero_()
         torch.testing.assert_close(captured, torch.ones_like(hidden))
+
+    def test_qwen3_vl_dflash_captures_requested_layer_outputs(self):
+        """Dense Qwen3-VL must capture layer outputs without a backbone setter."""
+        model = build_model(Qwen3LLMModel, defer=False, capture=False)
+        target = SimpleNamespace(model=model, pp_group=model.pp_group)
+        Qwen3VLForConditionalGeneration.set_dflash_layers_to_capture(target, [0, 2])
+
+        inputs = torch.ones(2, 4)
+        batch = SimpleNamespace(can_run_tbo=False, forward_mode=ForwardMode.DECODE)
+        _, snapshots = model(
+            input_ids=None, positions=None, forward_batch=batch, input_embeds=inputs
+        )
+        self.assertTrue(target.capture_aux_hidden_states)
+        self.assertEqual(len(snapshots), 2)
+        torch.testing.assert_close(snapshots[0], inputs + 1)
+        torch.testing.assert_close(snapshots[1], inputs + 3)
 
     def test_capture_matches_eager_reduction(self):
         inputs = torch.tensor([[0.25, -0.5, 0.75, 1.0], [1.5, 2.0, -1.0, 0.0]])
