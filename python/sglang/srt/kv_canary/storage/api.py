@@ -75,7 +75,8 @@ class CanaryBand(msgspec.Struct, frozen=True, kw_only=True):
 class CanaryCarriage(msgspec.Struct, frozen=True, kw_only=True):
     """Which copy paths carry the labels with the KV they label."""
 
-    # PD sends each band's labels as a state component of their own.
+    # Label state can accompany a supported PD transfer. The pool and layout
+    # still determine whether the KV data itself can travel.
     pd: bool
     # The ``cpu_tensor`` retraction backup saves and restores them.
     retraction: bool
