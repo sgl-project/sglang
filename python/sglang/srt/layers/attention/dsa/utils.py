@@ -27,7 +27,14 @@ from sglang.srt.runtime_context import (
     get_parallel,
     process_model_config,
 )
-from sglang.srt.utils import get_bool_env_var, is_cuda, is_hip, is_musa, is_npu
+from sglang.srt.utils import (
+    get_bool_env_var,
+    is_cuda,
+    is_hip,
+    is_musa,
+    is_npu,
+    is_sail,
+)
 from sglang.srt.utils.aiter import use_aiter
 from sglang.srt.utils.common import ceil_div
 
@@ -259,6 +266,17 @@ def should_use_dsa_fused_topk(seed_dsa_topk_from_draft_extend: bool) -> bool:
     )
     return envs.SGLANG_DSA_FUSE_TOPK.get() and (
         not pd_index_share_seed or should_remap_pd_dsa_seed_to_local_slots()
+    )
+
+
+def should_use_eagle_draft_noseed_cuda_graph() -> bool:
+    """Whether to capture and replay the seedless EAGLE draft CUDA graph variant."""
+    disagg = get_disagg()
+    return (
+        envs.SGLANG_ENABLE_EAGLE_DRAFT_NOSEED_CUDA_GRAPH.get()
+        and is_cuda()
+        and not is_sail()
+        and (disagg.disaggregation_mode == "decode" or disagg.enable_pd_role_switch)
     )
 
 
