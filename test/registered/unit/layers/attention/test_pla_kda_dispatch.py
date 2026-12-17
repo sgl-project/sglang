@@ -869,6 +869,44 @@ class TestPLAKDADispatch(CustomTestCase):
                             ),
                         )
 
+    def test_inplace_verify_commit_skips_pla_fold_and_preserves_tracking(self):
+        backend_cls = sail_kda_backend.SailKDAAttnBackend
+        kwargs = dict(
+            spec_state=SimpleNamespace(
+                temporal=sentinel.temporal,
+                replayssm_rawv=torch.empty(1, 2, 1, 4, 128),
+                replayssm_rawk=torch.empty(1, 2, 1, 4, 128),
+                conv=[sentinel.conv],
+                intermediate_conv_window=[sentinel.window],
+            ),
+            state_batch_indices=torch.tensor([1, 2]),
+            accept_lens=torch.tensor([1, 1]),
+            last_correct_step_indices=torch.tensor([0, 0]),
+            mamba_track_indices=torch.tensor([3, 4]),
+            mamba_steps_to_track=torch.tensor([0, -1]),
+            ssm_committed_in_verify=True,
+        )
+        self.assertEqual(
+            inspect.signature(backend_cls.commit_replayssm_after_verify, eval_str=True),
+            inspect.signature(
+                sail_kda_backend.KDAAttnBackend.commit_replayssm_after_verify,
+                eval_str=True,
+            ),
+        )
+        with (
+            patch.object(sail_kda, "commit_after_verify") as pla,
+            patch.object(replayssm, "commit_kda_replayssm_spec_all_layers") as fold,
+            patch.object(scatter, "track_ssm_states_all_layers") as track,
+            patch.object(scatter, "fused_conv_window_scatter_with_mask") as conv,
+        ):
+            backend_cls.commit_replayssm_after_verify(**kwargs)
+        pla.assert_not_called()
+        fold.assert_not_called()
+        track.assert_called_once()
+        self.assertIs(track.call_args.args[0], sentinel.temporal)
+        torch.testing.assert_close(track.call_args.args[2], torch.tensor([True, False]))
+        self.assertEqual(conv.call_count, 2)
+
     def test_both_commit_callers_keep_cuda_and_sail_separate(self):
         from sglang.srt.layers.attention import hybrid_linear_attn_backend as hybrid
         from sglang.srt.layers.attention.linear import utils as linear_utils

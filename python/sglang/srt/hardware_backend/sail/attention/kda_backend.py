@@ -104,6 +104,7 @@ class SailKDAAttnBackend(KDAAttnBackend):
         src_indices_raw=None,
         null_block_id=-1,
         ring_indices=None,
+        ssm_committed_in_verify: bool = False,
     ) -> None:
         args = dict(
             spec_state=spec_state,
@@ -116,8 +117,10 @@ class SailKDAAttnBackend(KDAAttnBackend):
             null_block_id=null_block_id,
             ring_indices=ring_indices,
         )
-        if not sail_kda.commit_after_verify(**args):
-            KDAAttnBackend.commit_replayssm_after_verify(**args)
+        if ssm_committed_in_verify or not sail_kda.commit_after_verify(**args):
+            KDAAttnBackend.commit_replayssm_after_verify(
+                **args, ssm_committed_in_verify=ssm_committed_in_verify
+            )
 
     @staticmethod
     def _effective_backends(backends: LinearAttnBackends) -> LinearAttnBackends:

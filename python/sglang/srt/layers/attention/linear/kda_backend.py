@@ -580,6 +580,7 @@ class KDAAttnBackend(MambaAttnBackendBase):
         src_indices_raw=None,
         null_block_id=-1,
         ring_indices=None,
+        ssm_committed_in_verify: bool = False,
     ) -> None:
         from sglang.kernels.ops.attention.linear.kda_replayssm_spec_decode import (
             commit_kda_replayssm_after_verify,
@@ -595,6 +596,7 @@ class KDAAttnBackend(MambaAttnBackendBase):
             src_indices_raw=src_indices_raw,
             null_block_id=null_block_id,
             ring_indices=ring_indices,
+            ssm_committed_in_verify=ssm_committed_in_verify,
         )
 
     def request_scratch_verify_kernels(self) -> dict:
