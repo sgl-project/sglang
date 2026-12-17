@@ -20,6 +20,9 @@ register_npu_ci(est_time=10, suite="extra-a-test-npu")
 
 maybe_stub_npu()
 
+from sglang.kernels.ops.memory import (  # noqa: E402
+    interleave_rows as interleave_rows_mod,
+)
 from sglang.srt.environ import envs  # noqa: E402
 from sglang.srt.hardware_backend.npu.attention import (  # noqa: E402
     ascend_dsa_backend as dsa_mod,
@@ -38,6 +41,7 @@ from sglang.srt.layers.cp import base as cp_base  # noqa: E402
 from sglang.srt.layers.cp.interleave import (  # noqa: E402
     InterleaveCPStrategy,
     cp_interleave_to_sequence_order,
+    cp_interleave_to_sequence_order_and_split,
     cp_sequence_to_interleave_order,
     get_cp_interleave_block_size,
     interleave_contiguous_runs,
@@ -47,7 +51,7 @@ from sglang.srt.layers.cp.interleave import (  # noqa: E402
 from sglang.srt.layers.cp.padding import pad_logical_token_to_physical  # noqa: E402
 from sglang.srt.layers.cp.utils import cp_interleave_input_ids  # noqa: E402
 from sglang.srt.model_executor.forward_mode import ForwardMode  # noqa: E402
-from sglang.srt.runtime_context import get_parallel  # noqa: E402
+from sglang.srt.runtime_context import get_context, get_parallel  # noqa: E402
 
 
 def _make_dsa_backend(
@@ -601,6 +605,548 @@ def _reference_pack_indices(
     result = torch.where(tail_valid, (tail_start + tail_col).to(torch.int32), result)
     result = torch.where(valid.unsqueeze(1), result, -1)
     return result.to(torch.int32)
+
+
+class _FakeNPUTensor(torch.Tensor):
+    """CPU-backed tensor presenting ``device.type == 'npu'`` to Triton wrappers."""
+
+    @property
+    def device(self):
+        return SimpleNamespace(type="npu")
+
+
+def _as_fake_npu(t: torch.Tensor) -> _FakeNPUTensor:
+    return torch.Tensor._make_subclass(_FakeNPUTensor, t, require_grad=False)
+
+
+class _SimPtr:
+    def __init__(self, buf: torch.Tensor, off: int | torch.Tensor = 0):
+        self.buf = buf
+        self.off = off
+
+    def __add__(self, delta):
+        return _SimPtr(self.buf, self.off + delta)
+
+
+def _tensor_flat_storage(t: torch.Tensor) -> torch.Tensor:
+    base = torch.Tensor.as_subclass(t, torch.Tensor)
+    elems = (
+        base.untyped_storage().nbytes() // base.element_size() - base.storage_offset()
+    )
+    return torch.empty(0, dtype=base.dtype).set_(
+        base.untyped_storage(), base.storage_offset(), (max(1, elems),), (1,)
+    )
+
+
+def _run_triton_kernel_on_cpu(kernel, grid, args, kwargs):
+    """Execute a Triton ``@triton.jit`` kernel body on CPU over ``grid``."""
+    pid_box = [0, 0, 0]
+
+    class _SimTL:
+        int64 = torch.int64
+        constexpr = int
+
+        @staticmethod
+        def program_id(axis: int) -> torch.Tensor:
+            return torch.tensor(pid_box[axis], dtype=torch.int64)
+
+        @staticmethod
+        def arange(start: int, end: int) -> torch.Tensor:
+            return torch.arange(start, end, dtype=torch.int64)
+
+        @staticmethod
+        def static_range(*r_args):
+            return range(*r_args)
+
+        @staticmethod
+        def load(ptr: _SimPtr, mask, other=0):
+            idx, m = torch.broadcast_tensors(
+                torch.as_tensor(ptr.off, dtype=torch.int64),
+                torch.as_tensor(mask, dtype=torch.bool),
+            )
+            safe_idx = torch.where(m, idx, 0)
+            vals = ptr.buf[safe_idx]
+            return torch.where(m, vals, torch.as_tensor(other, dtype=ptr.buf.dtype))
+
+        @staticmethod
+        def store(ptr: _SimPtr, val, mask):
+            idx, m, v = torch.broadcast_tensors(
+                torch.as_tensor(ptr.off, dtype=torch.int64),
+                torch.as_tensor(mask, dtype=torch.bool),
+                torch.as_tensor(val, dtype=ptr.buf.dtype),
+            )
+            ptr.buf[idx[m]] = v[m]
+
+    sim_args = [
+        _SimPtr(_tensor_flat_storage(a)) if isinstance(a, torch.Tensor) else a
+        for a in args
+    ]
+    sim_kwargs = {k: v for k, v in kwargs.items() if k != "num_warps"}
+    gx = grid[0]
+    gy = grid[1] if len(grid) > 1 else 1
+    gz = grid[2] if len(grid) > 2 else 1
+    with patch.object(interleave_rows_mod, "tl", _SimTL):
+        for px in range(gx):
+            pid_box[0] = px
+            for py in range(gy):
+                pid_box[1] = py
+                for pz in range(gz):
+                    pid_box[2] = pz
+                    kernel.fn(*sim_args, **sim_kwargs)
+
+
+def _patch_triton_interleave_sim():
+    launches: list[tuple[str, tuple[int, ...], dict]] = []
+
+    def _make_mock(name, real_kernel):
+        class _KernelProxy:
+            def __getitem__(self, grid):
+                def _launch(*args, **kwargs):
+                    launches.append((name, tuple(grid), dict(kwargs)))
+                    _run_triton_kernel_on_cpu(real_kernel, grid, args, kwargs)
+
+                return _launch
+
+        return _KernelProxy()
+
+    return launches, patch.multiple(
+        interleave_rows_mod,
+        _interleave_rows_kernel=_make_mock(
+            "interleave_rows", interleave_rows_mod._interleave_rows_kernel
+        ),
+        _interleave_rows_split3_kernel=_make_mock(
+            "interleave_rows_split3",
+            interleave_rows_mod._interleave_rows_split3_kernel,
+        ),
+    )
+
+
+class TestDirection1Optimizations(CustomTestCase):
+    def test_interleave_rows_block64_multirow_and_remainder_paths(self):
+        cases = [
+            # (tokens, cp_size, block_size, width, to_rank_major, pad_rank_rows, expect_rpp)
+            (256, 4, 64, 512, False, 0, 4),
+            (256, 4, 64, 512, True, 0, 4),
+            # Unaligned tokens with rank_rows divisible by 4 -> multi-row + padding
+            (259, 4, 64, 128, False, 68, 4),
+            (259, 4, 64, 128, True, 68, 4),
+            # Remainder path: to_rank_major=True with rank_rows % 4 != 0
+            (259, 4, 64, 128, True, 67, 1),
+            # Remainder path: width > 4096 falls back to ROWS_PER_PROG=1
+            (128, 2, 64, 4200, False, 0, 1),
+            (128, 2, 64, 4200, True, 0, 1),
+            # Remainder path: block_size not divisible by 4
+            (30, 3, 6, 32, False, 0, 1),
+            (30, 3, 6, 32, True, 0, 1),
+        ]
+        launches, sim_ctx = _patch_triton_interleave_sim()
+        with sim_ctx:
+            for (
+                tokens,
+                cp_size,
+                block_size,
+                width,
+                to_rank_major,
+                rank_rows_override,
+                expect_rpp,
+            ) in cases:
+                launches.clear()
+                strategy = InterleaveCPStrategy(cp_size=cp_size, block_size=block_size)
+                with (
+                    get_parallel().override(attn_cp_size=cp_size, attn_cp_rank=0),
+                    patch.object(cp_base, "_STRATEGY", strategy),
+                ):
+                    cp_meta = strategy.build_metadata(tokens, None, [tokens])
+                    pad_logical_token_to_physical(cp_meta)
+                    if rank_rows_override:
+                        cp_meta.per_rank_actual_token = [rank_rows_override] * cp_size
+                        cp_meta.max_rank_len = [rank_rows_override] * cp_size
+                    batch = _make_batch([tokens], [0], cp_meta)
+
+                    seq_cpu = torch.arange(tokens * width, dtype=torch.float32).view(
+                        tokens, width
+                    )
+                    gathered_rows = cp_size * max(cp_meta.per_rank_actual_token)
+
+                    if to_rank_major:
+                        ref = cp_sequence_to_interleave_order(
+                            seq_cpu, batch, gathered_rows
+                        )
+                        got = interleave_rows_mod.interleave_rows(
+                            _as_fake_npu(seq_cpu.clone()),
+                            cp_size,
+                            gathered_rows,
+                            to_rank_major=True,
+                            block_size=block_size,
+                        )
+                    else:
+                        rank_major_cpu = cp_sequence_to_interleave_order(
+                            seq_cpu, batch, gathered_rows
+                        )
+                        ref = cp_interleave_to_sequence_order(rank_major_cpu, batch)
+                        got = interleave_rows_mod.interleave_rows(
+                            _as_fake_npu(rank_major_cpu.clone()),
+                            cp_size,
+                            tokens,
+                            to_rank_major=False,
+                            block_size=block_size,
+                        )
+
+                self.assertEqual(len(launches), 1)
+                _, grid, kw = launches[0]
+                self.assertEqual(kw["ROWS_PER_PROG"], expect_rpp)
+                self.assertEqual(grid[0], math.ceil(got.shape[0] / expect_rpp))
+                torch.testing.assert_close(
+                    torch.Tensor.as_subclass(got, torch.Tensor), ref, rtol=0, atol=0
+                )
+
+    def test_interleave_rows_split_matches_interleave_plus_split(self):
+        cases = [
+            # Production KDA shape: [32768, 1796] -> [1536, 4, 256]
+            (32768, 16, 64, (1536, 4, 256), 0, False),
+            # Production KDA padded W8A8 slice: stride(0)=1808, width=1796
+            (256, 4, 64, (1536, 4, 256), 12, True),
+            # Unaligned + padded + strided input (simulating FP8 output slice)
+            (131, 2, 64, (96, 4, 32), 16, True),
+            (17, 4, 1, (12, 3, 8), 0, False),
+            (0, 4, 64, (12, 3, 8), 0, False),
+        ]
+        launches, sim_ctx = _patch_triton_interleave_sim()
+        with sim_ctx:
+            for (
+                tokens,
+                cp_size,
+                block_size,
+                widths,
+                col_pad,
+                run_triton_sim,
+            ) in cases:
+                total_w = sum(widths)
+                rank_rows = (
+                    interleave_prefix_count(tokens, 0, cp_size, block_size)
+                    if tokens > 0
+                    else 0
+                )
+                gathered_rows = cp_size * rank_rows
+                seq = torch.arange(tokens * total_w, dtype=torch.bfloat16).view(
+                    tokens, total_w
+                )
+
+                strategy = InterleaveCPStrategy(cp_size=cp_size, block_size=block_size)
+                with (
+                    get_parallel().override(attn_cp_size=cp_size, attn_cp_rank=0),
+                    patch.object(cp_base, "_STRATEGY", strategy),
+                ):
+                    cp_meta = strategy.build_metadata(tokens, None, [tokens])
+                    if tokens > 0:
+                        pad_logical_token_to_physical(cp_meta)
+                    else:
+                        cp_meta.per_rank_actual_token = [0] * cp_size
+                        cp_meta.max_rank_len = [0] * cp_size
+                    batch = (
+                        _make_batch([tokens], [0], cp_meta)
+                        if tokens > 0
+                        else _make_batch(
+                            [], [], cp_meta, positions=torch.empty(0, dtype=torch.int64)
+                        )
+                    )
+                    rank_major = (
+                        cp_sequence_to_interleave_order(seq, batch, gathered_rows)
+                        if tokens > 0
+                        else seq.new_empty((0, total_w))
+                    )
+
+                ref_splits = tuple(
+                    t.contiguous() for t in torch.split(seq, list(widths), dim=-1)
+                )
+                cpu_splits = interleave_rows_mod.interleave_rows_split(
+                    rank_major, cp_size, tokens, widths, block_size=block_size
+                )
+                for got_t, ref_t in zip(cpu_splits, ref_splits):
+                    self.assertTrue(got_t.is_contiguous())
+                    torch.testing.assert_close(got_t, ref_t, rtol=0, atol=0)
+
+                if run_triton_sim or tokens <= 512:
+                    launches.clear()
+                    if col_pad > 0:
+                        padded = torch.zeros(
+                            (gathered_rows, total_w + col_pad), dtype=rank_major.dtype
+                        )
+                        padded[:, :total_w] = rank_major
+                        triton_in = _as_fake_npu(padded[:, :total_w])
+                    else:
+                        triton_in = _as_fake_npu(rank_major.clone())
+
+                    triton_splits = interleave_rows_mod.interleave_rows_split(
+                        triton_in, cp_size, tokens, widths, block_size=block_size
+                    )
+                    if tokens > 0:
+                        self.assertEqual(len(launches), 1)
+                        _, _, kw = launches[0]
+                        expect_rpp = (
+                            4 if (block_size > 1 and block_size % 4 == 0) else 1
+                        )
+                        self.assertEqual(kw["ROWS_PER_PROG"], expect_rpp)
+                    for got_t, ref_t in zip(triton_splits, ref_splits):
+                        raw = torch.Tensor.as_subclass(got_t, torch.Tensor)
+                        self.assertTrue(raw.is_contiguous())
+                        torch.testing.assert_close(raw, ref_t, rtol=0, atol=0)
+
+    def test_cp_interleave_to_sequence_order_and_split_accepts_strided_kda_slice(self):
+        # Simulate padded KDA [rows, 1808][:, :1796] view (stride=(1808, 1), non-contiguous)
+        tokens, cp_size, block_size = 256, 4, 64
+        widths = (1536, 4, 256)
+        total_w = sum(widths)  # 1796
+        col_pad = 12  # -> 1808
+        strategy = InterleaveCPStrategy(cp_size=cp_size, block_size=block_size)
+        with (
+            get_parallel().override(attn_cp_size=cp_size, attn_cp_rank=0),
+            patch.object(cp_base, "_STRATEGY", strategy),
+        ):
+            cp_meta = strategy.build_metadata(tokens, None, [tokens])
+            pad_logical_token_to_physical(cp_meta)
+            batch = _make_batch([tokens], [0], cp_meta)
+            seq = torch.arange(tokens * total_w, dtype=torch.bfloat16).view(
+                tokens, total_w
+            )
+            rank_major = cp_sequence_to_interleave_order(seq, batch, tokens)
+            padded = torch.zeros((tokens, total_w + col_pad), dtype=torch.bfloat16)
+            padded[:, :total_w] = rank_major
+            strided_view = _as_fake_npu(padded[:, :total_w])
+            self.assertEqual(strided_view.stride(), (1808, 1))
+            self.assertFalse(strided_view.is_contiguous())
+
+            launches, sim_ctx = _patch_triton_interleave_sim()
+            with sim_ctx:
+                outs = cp_interleave_to_sequence_order_and_split(
+                    strided_view, batch, widths
+                )
+            self.assertEqual(
+                [name for name, _, _ in launches], ["interleave_rows_split3"]
+            )
+            self.assertEqual(launches[0][2].get("ROWS_PER_PROG"), 4)
+            refs = torch.split(seq, list(widths), dim=-1)
+            for got_t, ref_t in zip(outs, refs):
+                raw = torch.Tensor.as_subclass(got_t, torch.Tensor)
+                self.assertTrue(raw.is_contiguous())
+                torch.testing.assert_close(raw, ref_t, rtol=0, atol=0)
+
+    def test_glm5_next_kda_pre_oproj_and_fused_input_split_equivalence(self):
+        from sglang.srt.models.glm5_next import Glm5NextLinearAttention
+
+        tokens, cp_size, block_size = 131, 2, 64
+        hidden_size, num_heads, head_dim = 64, 4, 8
+        proj_size = num_heads * head_dim  # 32
+        split_sizes = [3 * proj_size, num_heads, 2 * head_dim]  # [96, 4, 16]
+
+        torch.manual_seed(42)
+        w_in = torch.randn(sum(split_sizes), hidden_size, dtype=torch.float32)
+        w_fg = torch.randn(2, proj_size, head_dim, dtype=torch.float32)
+        w_out = torch.randn(hidden_size, proj_size, dtype=torch.float32)
+        bias_out = torch.randn(hidden_size, dtype=torch.float32)
+
+        class _FnModule(torch.nn.Module):
+            def __init__(self, fn):
+                super().__init__()
+                self.fn = fn
+
+            def forward(self, *args, **kwargs):
+                return self.fn(*args, **kwargs)
+
+        def _make_kda_stub(with_bias: bool = False, reduce_results: bool = False):
+            with (
+                envs.SGLANG_OPT_GLM53_KDA_PTPC_MODULES.override(""),
+                get_context().override_server_args(
+                    device="cpu", enable_lora=False, lora_paths=None
+                ),
+                get_parallel().override(
+                    tp_size=cp_size,
+                    tp_rank=0,
+                    attn_tp_size=1,
+                    attn_tp_rank=0,
+                    attn_dp_size=1,
+                    attn_dp_rank=0,
+                    attn_cp_size=cp_size,
+                    attn_cp_rank=0,
+                    moe_ep_size=1,
+                    moe_dp_size=1,
+                    moe_tp_size=cp_size,
+                    enable_cp_tp_group_sharing=False,
+                ),
+            ):
+                mod = Glm5NextLinearAttention(
+                    layer_idx=0,
+                    hidden_size=hidden_size,
+                    config=SimpleNamespace(
+                        linear_attn_config={
+                            "head_dim": head_dim,
+                            "num_heads": num_heads,
+                            "short_conv_kernel_size": 4,
+                        }
+                    ),
+                    quant_config=None,
+                    prefix="model.layers.0.self_attn",
+                    reduce_results=reduce_results,
+                )
+            mod.fused_qkvbfg_a_proj = _FnModule(lambda x: x @ w_in.t())
+            mod.fused_fg_b_proj = _FnModule(
+                lambda x: torch.bmm(x, w_fg.transpose(-1, -2))
+            )
+            mod.o_norm = _FnModule(lambda y, g: y * torch.sigmoid(g))
+
+            class _OProj(torch.nn.Module):
+                def __init__(self):
+                    super().__init__()
+                    self.bias = bias_out if with_bias else None
+                    self.reduce_results = reduce_results
+
+                def forward(self, x):
+                    out = x @ w_out.t()
+                    if with_bias:
+                        out = out + bias_out
+                    return out, None
+
+            mod.o_proj = _OProj()
+
+            def _fake_attn(forward_batch, mixed_qkv, a, b):
+                q, k, v = torch.split(mixed_qkv, proj_size, dim=-1)
+                return (q + 0.5 * k - 0.25 * v + a.squeeze(0) * 0.1).view(
+                    1, mixed_qkv.shape[0], num_heads, head_dim
+                )
+
+            mod.attn = _FnModule(_fake_attn)
+            return mod
+
+        strategy = InterleaveCPStrategy(cp_size=cp_size, block_size=block_size)
+        with (
+            get_parallel().override(attn_cp_size=cp_size, attn_cp_rank=0),
+            patch.object(cp_base, "_STRATEGY", strategy),
+        ):
+            cp_meta = strategy.build_metadata(tokens, None, [tokens])
+            pad_logical_token_to_physical(cp_meta)
+            batch = _make_batch([tokens], [0], cp_meta)
+            batch.logical_forward_mode = batch.forward_mode
+            gathered_rows = cp_size * max(cp_meta.per_rank_actual_token)
+
+            seq_hidden = torch.randn(tokens, hidden_size, dtype=torch.float32)
+            rank_major_hidden = cp_sequence_to_interleave_order(
+                seq_hidden, batch, gathered_rows
+            )
+
+            # Reference: sequence-order input + post-o_proj reorder
+            kda_ref = _make_kda_stub(with_bias=False, reduce_results=False)
+            seq_qkv, seq_beta, seq_fg, seq_g = kda_ref.forward_qkvbfg_fused(
+                seq_hidden, batch
+            )
+            seq_attn_out = kda_ref.attn(
+                batch, mixed_qkv=seq_qkv, a=seq_fg.unsqueeze(0), b=seq_beta.unsqueeze(0)
+            )
+            seq_attn_out = kda_ref.o_norm(
+                seq_attn_out, seq_g.unflatten(-1, (-1, head_dim))
+            )
+            ref_no_bias = cp_sequence_to_interleave_order(
+                kda_ref.o_proj(seq_attn_out.squeeze(0).flatten(-2))[0],
+                batch,
+                gathered_rows,
+            )
+
+            # 1) Pre-o_proj interleave on CPU: verify cp_sequence_to_interleave_order
+            # receives [tokens, proj_size] (smaller) instead of [tokens, hidden_size].
+            seen_widths: list[int] = []
+            orig_seq_to_interleave = cp_sequence_to_interleave_order
+
+            def _spy_seq_to_interleave(t, fb, gr):
+                seen_widths.append(t.shape[-1])
+                return orig_seq_to_interleave(t, fb, gr)
+
+            with patch(
+                "sglang.srt.layers.cp.interleave.cp_sequence_to_interleave_order",
+                side_effect=_spy_seq_to_interleave,
+            ):
+                got_cpu = kda_ref.forward(rank_major_hidden, batch)
+            self.assertEqual(seen_widths, [proj_size])
+            torch.testing.assert_close(got_cpu, ref_no_bias, rtol=1e-5, atol=1e-5)
+
+            # 2) Bias/reduce_results fallback still reorders AFTER o_proj and stays exact.
+            kda_bias = _make_kda_stub(with_bias=True, reduce_results=False)
+            seen_widths.clear()
+            with patch(
+                "sglang.srt.layers.cp.interleave.cp_sequence_to_interleave_order",
+                side_effect=_spy_seq_to_interleave,
+            ):
+                got_bias = kda_bias.forward(rank_major_hidden, batch)
+            self.assertEqual(seen_widths, [hidden_size])
+            ref_bias = cp_sequence_to_interleave_order(
+                kda_bias.o_proj(seq_attn_out.squeeze(0).flatten(-2))[0],
+                batch,
+                gathered_rows,
+            )
+            torch.testing.assert_close(got_bias, ref_bias, rtol=1e-5, atol=1e-5)
+
+            # 3) Fused input-side split + pre-o_proj interleave via Triton simulator
+            launches, sim_ctx = _patch_triton_interleave_sim()
+            with sim_ctx:
+                got_fused = kda_ref.forward(
+                    _as_fake_npu(rank_major_hidden.clone()), batch
+                )
+            self.assertEqual(
+                [name for name, _, _ in launches],
+                ["interleave_rows_split3", "interleave_rows"],
+            )
+            torch.testing.assert_close(
+                torch.Tensor.as_subclass(got_fused, torch.Tensor),
+                ref_no_bias,
+                rtol=1e-5,
+                atol=1e-5,
+            )
+
+    def test_prepare_dsa_cp_metadata_avoids_repeat_interleave(self):
+        extend_lens = [133, 65, 19]
+        prefix_lens = [10, 20, 30]
+        cp_size, cp_rank = 4, 2
+
+        for block_size in (64, 1):
+            strategy = InterleaveCPStrategy(cp_size=cp_size, block_size=block_size)
+            with (
+                get_parallel().override(attn_cp_size=cp_size, attn_cp_rank=cp_rank),
+                patch.object(cp_base, "_STRATEGY", strategy),
+            ):
+                cp_meta = strategy.build_metadata(sum(extend_lens), None, extend_lens)
+                pad_logical_token_to_physical(cp_meta)
+                batch = _make_batch(extend_lens, prefix_lens, cp_meta)
+
+                pool_table = torch.arange(3 * 8, dtype=torch.int32).view(3, 8)
+                kv_table = pool_table + 100
+                backend = _make_dsa_backend(
+                    dsa_index_kpool=4,
+                    forward_metadata=AscendDSAForwardMetadata(
+                        pool_page_table=pool_table,
+                        block_tables=kv_table,
+                    ),
+                )
+
+                def _forbid_repeat(*args, **kwargs):
+                    raise AssertionError("torch.repeat_interleave must not be called")
+
+                with (
+                    patch.object(torch, "repeat_interleave", _forbid_repeat),
+                    patch.object(torch.Tensor, "repeat_interleave", _forbid_repeat),
+                ):
+                    backend.prepare_dsa_cp_metadata(batch)
+
+                if block_size == 1:
+                    total = sum(extend_lens)
+                    local_idx = strategy.local_q_indices(total, batch)
+                    expected_batch_ids = torch.cat(
+                        [
+                            torch.full((e,), i, dtype=torch.long)
+                            for i, e in enumerate(extend_lens)
+                        ]
+                    ).index_select(0, local_idx)
+                    torch.testing.assert_close(
+                        backend.forward_metadata.cp_read_metadata.pool_page_table,
+                        pool_table.index_select(0, expected_batch_ids),
+                    )
 
 
 if __name__ == "__main__":

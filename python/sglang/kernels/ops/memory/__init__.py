@@ -61,3 +61,6 @@ register_op(
     "memory.row_compact_bf16", KernelBackend.JIT, spec.CUDA_ONLY, module="row_compact"
 )
 register_op("memory.interleave_rows", KernelBackend.TRITON)
+register_op(
+    "memory.interleave_rows_split", KernelBackend.TRITON, module="interleave_rows"
+)

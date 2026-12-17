@@ -214,6 +214,44 @@ def _use_interleave_rows(x) -> bool:
     return x.device.type != "cpu" and x.is_contiguous() and x.ndim >= 2
 
 
+def cp_interleave_to_sequence_order_and_split(
+    hidden_states: torch.Tensor,
+    forward_batch,
+    split_sizes: Sequence[int],
+) -> tuple[torch.Tensor, ...]:
+    """Restore sequence order and split the last dim into contiguous tensors."""
+    if not is_interleave_extend(forward_batch):
+        return tuple(
+            t.contiguous()
+            for t in torch.split(hidden_states, list(split_sizes), dim=-1)
+        )
+    metadata = forward_batch.attn_cp_metadata
+    if metadata.gather_index is not None:
+        seq = hidden_states.index_select(0, metadata.gather_index)
+        return tuple(
+            t.contiguous() for t in torch.split(seq, list(split_sizes), dim=-1)
+        )
+    size = get_parallel().attn_cp_size
+    block_size = getattr(metadata, "block_size", 1)
+    num_tokens = (
+        metadata.graph_num_tokens
+        if metadata.graph_num_tokens is not None
+        else metadata.total_seq_lens
+    )
+    if (
+        hidden_states.device.type != "cpu"
+        and hidden_states.ndim == 2
+        and hidden_states.stride(1) == 1
+    ):
+        from sglang.kernels.ops.memory.interleave_rows import interleave_rows_split
+
+        return interleave_rows_split(
+            hidden_states, size, num_tokens, split_sizes, block_size=block_size
+        )
+    seq = cp_interleave_to_sequence_order(hidden_states, forward_batch)
+    return tuple(t.contiguous() for t in torch.split(seq, list(split_sizes), dim=-1))
+
+
 def cp_sequence_to_interleave_order(hidden_states, forward_batch, gathered_rows):
     """Restore interleave order after linear attention and before CP attention.
 

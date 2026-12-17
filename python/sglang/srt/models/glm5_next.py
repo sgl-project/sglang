@@ -956,21 +956,46 @@ class Glm5NextLinearAttention(nn.Module):
             return hidden_states
 
         from sglang.srt.layers.cp.interleave import (
+            _use_interleave_rows,
             cp_interleave_to_sequence_order,
+            cp_interleave_to_sequence_order_and_split,
             cp_sequence_to_interleave_order,
+            is_interleave_extend,
         )
 
         gathered_rows = hidden_states.shape[0]
-        hidden_states = cp_interleave_to_sequence_order(hidden_states, forward_batch)
-
-        if self.do_fuse_qkvbfg:
-            mixed_qkv, beta, forget_gate, g_proj_states = self.forward_qkvbfg_fused(
-                hidden_states, forward_batch
+        interleave_extend = is_interleave_extend(forward_batch)
+        if (
+            self.do_fuse_qkvbfg
+            and interleave_extend
+            and forward_batch.attn_cp_metadata.gather_index is None
+            and _use_interleave_rows(hidden_states)
+            and hidden_states.ndim == 2
+        ):
+            # Run the row-wise input projection in rank-major order, then reorder
+            # and split its 3 outputs directly into contiguous sequence-order buffers.
+            fused_states = self.fused_qkvbfg_a_proj(hidden_states)
+            if fused_states.stride(-1) != 1:
+                fused_states = fused_states.contiguous()
+            mixed_qkv, beta, fg_a_states = cp_interleave_to_sequence_order_and_split(
+                fused_states, forward_batch, self.split_sizes
+            )
+            forget_gate, g_proj_states = self.fused_fg_b_proj(
+                fg_a_states.view(-1, 2, self.head_dim).transpose(0, 1)
             )
         else:
-            mixed_qkv, beta, forget_gate, g_proj_states = self.forward_qkvbfg(
+            hidden_states = cp_interleave_to_sequence_order(
                 hidden_states, forward_batch
             )
+
+            if self.do_fuse_qkvbfg:
+                mixed_qkv, beta, forget_gate, g_proj_states = self.forward_qkvbfg_fused(
+                    hidden_states, forward_batch
+                )
+            else:
+                mixed_qkv, beta, forget_gate, g_proj_states = self.forward_qkvbfg(
+                    hidden_states, forward_batch
+                )
 
         if not forward_batch.logical_forward_mode.is_decode():
             forget_gate = forget_gate.unsqueeze(0)
@@ -1001,6 +1026,20 @@ class Glm5NextLinearAttention(nn.Module):
             norm_gate = g_proj_states.unflatten(-1, (-1, self.head_dim))
             core_attn_out = self.o_norm(core_attn_out, norm_gate)
         core_attn_out = core_attn_out.squeeze(0).flatten(-2)
+
+        if (
+            interleave_extend
+            and getattr(self.o_proj, "bias", None) is None
+            and not getattr(self.o_proj, "reduce_results", False)
+        ):
+            # o_proj is purely row-wise linear (no bias, no all-reduce): reorder the
+            # smaller [total, local_proj] tensor before projecting to hidden_size.
+            if not core_attn_out.is_contiguous():
+                core_attn_out = core_attn_out.contiguous()
+            core_attn_out = cp_sequence_to_interleave_order(
+                core_attn_out, forward_batch, gathered_rows
+            )
+            return self.o_proj(core_attn_out)[0]
 
         return cp_sequence_to_interleave_order(
             self.o_proj(core_attn_out)[0], forward_batch, gathered_rows
