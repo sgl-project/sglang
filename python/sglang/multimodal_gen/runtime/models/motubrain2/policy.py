@@ -442,6 +442,11 @@ class Motubrain2PolicyModel(nn.Module):
             raise ValueError(f"Motubrain2 robot profile not found: {profile}")
 
         device = _resolve_device()
+        if (
+            config.encoder_offload
+            and torch.device(config.encoder_device or device).type != "cuda"
+        ):
+            raise ValueError("encoder_offload requires a CUDA encoder_device")
         dtype = _materialize_dtype(config.materialize_dtype)
         bf16 = dtype == torch.bfloat16
         if config.mxfp8:
@@ -449,17 +454,23 @@ class Motubrain2PolicyModel(nn.Module):
                 raise ValueError("mxfp8 requires materialize_dtype=bf16")
             if config.compile:
                 raise ValueError("mxfp8 requires eager execution with compile=False")
+        if config.mxfp8 or config.encoder_offload:
             try:
                 from motubrain2.inference.__main__ import add_policy_options
             except ImportError as exc:
                 raise ImportError(
-                    "Upgrade Motubrain2 to load standalone MXFP8 weights"
+                    "Upgrade Motubrain2 for MXFP8 or encoder offload support"
                 ) from exc
 
             native_options = argparse.ArgumentParser(add_help=False)
             add_policy_options(native_options)
-            if native_options.get_default("mxfp8") is None:
+            if config.mxfp8 and native_options.get_default("mxfp8") is None:
                 raise ImportError("Upgrade Motubrain2 to load standalone MXFP8 weights")
+            if (
+                config.encoder_offload
+                and native_options.get_default("encoder_offload") is None
+            ):
+                raise ImportError("Upgrade Motubrain2 to use --encoder-offload")
         wan_subfolder = (
             config.resolved_wan_subfolder
             if config.resolved_wan_subfolder is not None
@@ -476,6 +487,7 @@ class Motubrain2PolicyModel(nn.Module):
             da3_config=config.da3_config,
             action_stats=config.action_stats,
             encoder_device=config.encoder_device,
+            encoder_offload=config.encoder_offload,
             device=str(device),
             bf16=bf16,
             seed=int(config.inference_seed),
