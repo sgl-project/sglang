@@ -59,13 +59,19 @@ class DllmAlgorithm:
     @classmethod
     def validate_request(cls, req: Req) -> Optional[str]:
         """Return an error for unsupported request features, if any."""
-        # A dLLM step bypasses the sampler, which keeps the penalty history.
-        if uses_penalty(req.sampling_params):
+        # dLLM steps bypass the sampler that applies penalties and grammar masks.
+        sampling_params = req.sampling_params
+        if uses_penalty(sampling_params):
             return (
                 "Diffusion LLMs do not support sampling penalties "
                 "(frequency_penalty, presence_penalty, repetition_penalty, "
                 "min_new_tokens)."
             )
+        for field in ("json_schema", "regex", "ebnf", "structural_tag"):
+            if getattr(sampling_params, field) is not None:
+                return (
+                    f"{cls.__name__} does not support the {field} grammar constraint."
+                )
         return None
 
     def prepare_inputs(
