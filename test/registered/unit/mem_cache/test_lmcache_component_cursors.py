@@ -188,7 +188,6 @@ def test_deferred_pp_load_admission(pp_cache, outcome):
     cache = pp_cache
     cache.prefetch_loaded_tokens_by_reqid = {}
     cache.prefetch_loaded_storage_start_by_reqid = {}
-    cache._request_session_finish = mock.Mock()
     slots = torch.arange(4, 12)
     cache._allocate_external_slots = mock.Mock(return_value=slots)
     prefix, vote = Future(), Future()
@@ -245,6 +244,7 @@ def test_deferred_pp_load_admission(pp_cache, outcome):
             cache.token_to_kv_pool_allocator.free.assert_not_called()
             if outcome == "cancel_inflight":
                 cache._abandon_attempt(req.cache_request_handle)
+                connector.finish_request.assert_not_called()
                 cache.token_to_kv_pool_allocator.free.assert_not_called()
             load.result = outcome in ("success", "cancel_inflight")
             connector.ready_prefix_count.side_effect = len
@@ -259,7 +259,9 @@ def test_deferred_pp_load_admission(pp_cache, outcome):
     cache.dec_lock_ref.assert_called_once()
     cache.token_to_kv_pool_allocator.free.assert_called_once()
     assert torch.equal(cache.token_to_kv_pool_allocator.free.call_args.args[0], slots)
-    if not outcome.startswith("cancel"):
+    if outcome.startswith("cancel"):
+        connector.finish_request.assert_called_once_with("r")
+    else:
         assert req.storage_hit_length == req.host_hit_length == 0
         assert cache.check_prefetch_progress(req.cache_request_handle)
 

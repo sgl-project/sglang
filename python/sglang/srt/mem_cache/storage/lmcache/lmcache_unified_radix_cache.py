@@ -349,7 +349,9 @@ class LMCacheUnifiedRadixCache(UnifiedRadixCache):
             cancelled = flow.cancelled
             if cancelled or not success:
                 self._finish_failed_load(flow)
-                if not cancelled:
+                if cancelled:
+                    self._request_session_finish(flow.lookup.request_id)
+                else:
                     logger.warning(
                         "LMCache retrieve failed for request %s",
                         flow.lookup.request_id,
@@ -440,8 +442,8 @@ class LMCacheUnifiedRadixCache(UnifiedRadixCache):
         elif flow.load_completed:
             self._finish_failed_load(flow)
         else:
-            # Complete the cross-rank load only in check_hicache_events().
-            flow.retire_requested = True
+            # Keep the session alive until all ranks finish the retrieve.
+            return
         self._request_session_finish(rid)
 
     def _clear_load_hit(self, req: Req) -> None:
