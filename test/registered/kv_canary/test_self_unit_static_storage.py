@@ -12,6 +12,7 @@ from sglang.srt.kv_canary.storage.api import CanaryCarriage, PoolKind
 from sglang.srt.kv_canary.storage.static import StaticCanaryStorage
 from sglang.srt.mem_cache.deepseek_v4_memory_pool import DeepSeekV4TokenToKVPool
 from sglang.srt.mem_cache.kv.alloc.id_space import IdSpaceKind
+from sglang.srt.mem_cache.kv.decl import STATE_PART
 from sglang.srt.mem_cache.kv.memory.views import MLAKVView
 from sglang.srt.mem_cache.memory_pool import (
     HybridLinearKVPool,
@@ -47,19 +48,31 @@ class TestStaticStorageOverRealPools(PoolPatcherHelper, CustomTestCase):
         """One band per token sub-pool the layer router lists, in its order:
         label rows per slot of that sub-pool, a fingerprint over the whole of
         its first layer's K rows (an MLA sub-pool's latent rows, K and V in one),
-        the window band translating through the pool's table. PD carries every
-        band, the retraction backup all but a window's over MLA; a hybrid's state
-        is not labelled."""
+        the window band translating through the pool's table. Each band can
+        supply a PD label component. A window over MLA cannot carry labels
+        through CPU retraction."""
         config = dataclasses.replace(self.config, real_kv_hash_mode=RealKvHashMode.ALL)
         for name, pool in _served_pools(self.device):
             with self.subTest(pool=name):
+                router = pool.layer_router
+                if isinstance(pool, HybridLinearKVPool):
+                    # Bind recurrent layers alongside the attention layers 1 and 3.
+                    router.bind_part(
+                        sub_pool="state",
+                        part=STATE_PART,
+                        view=object(),
+                        indices={0: 0, 2: 1},
+                    )
                 storage = StaticCanaryStorage.attach(
                     pool=pool,
                     config=config,
                     device=self.device,
                     kv_token_id_vs_position_offset=0,
                 )
-                router = pool.layer_router
+                if isinstance(pool, HybridLinearKVPool):
+                    self.assertEqual(
+                        [band.sub_pool for band in storage.bands()], [IdSpaceKind.FULL]
+                    )
                 sub_pools = router.sub_pools()
                 self.assertEqual(len(storage.bands()), len(sub_pools))
                 for band, sub_pool in zip(storage.bands(), sub_pools, strict=True):

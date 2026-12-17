@@ -39,7 +39,7 @@ logger = logging.getLogger(__name__)
 
 # Match top-level static pools exactly. A hybrid linear pool exposes only
 # its attention layers to the canary.
-_SERVED_POOLS: set[type] = {
+_SERVED_POOLS: tuple[type, ...] = (
     MHATokenToKVPool,
     MHATokenToKVPoolFP4,
     MHATokenToKVPoolMXFP8,
@@ -47,12 +47,7 @@ _SERVED_POOLS: set[type] = {
     SWAKVPool,
     HybridLinearKVPool,
     DeepSeekV4TokenToKVPool,
-}
-
-
-def serve_pool_class(pool_class: type) -> None:
-    """Let the static storage serve ``pool_class`` (tests serve fake pools)."""
-    _SERVED_POOLS.add(pool_class)
+)
 
 
 class StaticCanaryStorage:
@@ -79,11 +74,13 @@ class StaticCanaryStorage:
 
     @staticmethod
     def carriage_of(pool: KVCache) -> CanaryCarriage:
-        """Which copy paths carry ``pool``'s labels: none for DeepSeek-V4,
-        whose labels cover one of its sub-pools; PD for any other served pool;
-        the retraction backup where the label wrapper handles the pool's CPU
-        copy and that copy moves every per-slot buffer the pool's reader
-        needs."""
+        """Describe how labels can travel for a served pool.
+
+        PD can send the labels as separate state components if the pool and
+        layout support KV transfer. DeepSeek-V4 only labels its window and
+        has no such transfer. CPU retraction also needs a compatible chunk
+        format and a copy of every per-slot buffer the reader needs.
+        """
         if isinstance(pool, DeepSeekV4TokenToKVPool):
             return CanaryCarriage(pd=False, retraction=False)
         return CanaryCarriage(pd=True, retraction=_retraction_carried(pool))
