@@ -5,15 +5,68 @@ from types import SimpleNamespace
 
 import torch
 
+from sglang.srt.arg_groups.overrides import resolution_result
+from sglang.srt.arg_groups.speculative_hook import _handle_dflash
 from sglang.srt.layers.attention.intel_amx_backend import IntelAMXAttnBackend
 from sglang.srt.layers.quantization.unquant import UnquantizedLinearMethod
 from sglang.srt.model_executor.forward_mode import ForwardMode
+from sglang.srt.server_args import ServerArgs
 from sglang.srt.speculative.dflash_utils import can_dflash_slice_qkv_weight
 from sglang.srt.speculative.draft_worker_common import make_draft_block_spec_info
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase
 
 register_cpu_ci(est_time=3, suite="base-a-test-cpu")
+
+
+class TestDFlashCPUAdmission(CustomTestCase):
+    def _args(self, **overrides):
+        fields = dict(
+            model_path="dummy",
+            device="cpu",
+            attention_backend="intel_amx",
+            speculative_algorithm="DFLASH",
+            speculative_draft_model_path="draft",
+            speculative_num_draft_tokens=16,
+        )
+        return ServerArgs(**(fields | overrides))
+
+    def test_cpu_runs_synchronously_on_the_intel_amx_draft_backend(self):
+        args = self._args()
+        _handle_dflash(args)
+        self.assertTrue(resolution_result(args, "disable_overlap_schedule"))
+        self.assertEqual(
+            resolution_result(args, "speculative_draft_attention_backend"),
+            "intel_amx",
+        )
+
+    def test_unsupported_draft_backend_falls_back_to_intel_amx(self):
+        args = self._args(speculative_draft_attention_backend="flashmla")
+        _handle_dflash(args)
+        self.assertEqual(
+            resolution_result(args, "speculative_draft_attention_backend"),
+            "intel_amx",
+        )
+
+    def test_other_cpu_attention_backends_fail_at_startup(self):
+        for fields in (
+            {"attention_backend": "torch_native"},
+            {"decode_attention_backend": "torch_native"},
+        ):
+            with (
+                self.subTest(fields=fields),
+                self.assertRaisesRegex(ValueError, "intel_amx attention backend"),
+            ):
+                _handle_dflash(self._args(**fields))
+
+    def test_cuda_keeps_the_overlap_schedule(self):
+        args = self._args(
+            device="cuda",
+            attention_backend=None,
+            speculative_draft_attention_backend="flashinfer",
+        )
+        _handle_dflash(args)
+        self.assertFalse(resolution_result(args, "disable_overlap_schedule"))
 
 
 class TestDFlashCPUVerifyMetadata(CustomTestCase):

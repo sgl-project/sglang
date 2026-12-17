@@ -90,6 +90,22 @@ def _disable_overlap_schedule_for_cpu(server_args: ServerArgs) -> None:
     )
 
 
+def _require_intel_amx_attention_for_cpu(
+    server_args: ServerArgs, algorithm: str
+) -> None:
+    """On CPU only intel_amx runs the block verify and the draft block."""
+    cfg = resolving_view(server_args)
+    if cfg.device != "cpu" or current_platform.is_out_of_tree():
+        return
+
+    prefill, decode = attention_backends_of(resolved_view(server_args))
+    if prefill != "intel_amx" or decode != "intel_amx":
+        raise ValueError(
+            f"{algorithm} speculative decoding on CPU requires the intel_amx "
+            f"attention backend, got prefill={prefill!r}, decode={decode!r}."
+        )
+
+
 def _resolve_speculative_algorithm_alias(
     speculative_algorithm: Optional[str],
     speculative_draft_model_path: Optional[str],
@@ -368,13 +384,19 @@ def _handle_dflash(server_args: ServerArgs) -> None:
         is_supported = current_platform.supports_speculative_algorithm(algorithm)
     else:
         is_supported = (
-            cfg.device.startswith("cuda") or cfg.device == "npu" or cfg.device == "xpu"
+            cfg.device.startswith("cuda")
+            or cfg.device == "npu"
+            or cfg.device == "xpu"
+            or cfg.device == "cpu"
         )
     if not is_supported:
         raise ValueError(
             f"{algorithm} speculative decoding is not supported by "
             f"{type(current_platform).__name__} on device {cfg.device!r}."
         )
+
+    _require_intel_amx_attention_for_cpu(server_args, algorithm)
+    _disable_overlap_schedule_for_cpu(server_args)
 
     if attn_dp_enabled_of(cfg) and cfg.device != "npu":
         if not cfg.device.startswith("cuda"):
@@ -1268,6 +1290,8 @@ def _resolve_dflash_draft_attention_backend(server_args: ServerArgs) -> None:
                     "get_default_speculative_draft_attention_backend()."
                 )
             return fallback_backend
+        if cfg.device == "cpu":
+            return "intel_amx"
         # FlashInfer is CUDA-only; fall back to triton on XPU and ROCm.
         return (
             "triton"
