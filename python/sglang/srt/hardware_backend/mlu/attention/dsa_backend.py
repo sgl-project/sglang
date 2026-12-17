@@ -64,6 +64,7 @@ class MLUDSAForwardMetadata(ForwardMetadata, kw_only=True):
     page_table_row_offsets: torch.Tensor | None = None
     row_starts: torch.Tensor | None = None
     row_ends: torch.Tensor | None = None
+    row_lengths: torch.Tensor | None = None
     topk_indices_offset: torch.Tensor | None = None
     # Adjacent IndexShare layers consume the same selection and valid lengths.
     sparse_context_lens: torch.Tensor | None = None
@@ -106,12 +107,8 @@ class MLUDSAIndexerMetadata(
         )
 
     def get_seqlens_expanded(self) -> torch.Tensor:
-        if (
-            self.attn_metadata.row_starts is not None
-            and self.attn_metadata.row_ends is not None
-        ):
-            return self.attn_metadata.row_ends - self.attn_metadata.row_starts
-        return self.attn_metadata.seq_lens
+        lengths = self.attn_metadata.row_lengths
+        return lengths if lengths is not None else self.attn_metadata.seq_lens
 
     def get_indexer_kvcache_range(self) -> tuple[torch.Tensor, torch.Tensor]:
         return self.attn_metadata.row_starts, self.attn_metadata.row_ends
@@ -213,28 +210,29 @@ class MLUDSAIndexerMetadata(
         query_row_start: int = 0,
         ks: torch.Tensor | None = None,
         ke_offset: torch.Tensor | None = None,
-        batch_idx_list: torch.Tensor | None = None,
         **kwargs,
     ) -> torch.Tensor:
         """Select packed ragged or request-relative paged scores into physical slots.
 
         Ragged scoring supplies packed K starts through ks; TMO top-k returns
-        indices relative to each interval. Chunked selection supplies request
-        rows through batch_idx_list, while paged chunks use query_row_start.
+        indices relative to each interval. Both ragged and paged chunks use
+        query_row_start to slice the batch metadata.
         """
         query_row_end = query_row_start + logits.shape[0]
         row_slice = slice(query_row_start, query_row_end)
-        lengths = (
-            self.get_seqlens_expanded()[row_slice] if ke_offset is None else ke_offset
-        )
         if ks is not None:
             indices = torch_mlu_ops.indexer_top_k(
                 logits.contiguous(),
                 topk,
                 row_starts=ks.contiguous(),
-                row_ends=(ks + lengths).to(torch.int32).contiguous(),
+                row_ends=self.attn_metadata.row_ends[row_slice],
             )
         else:
+            lengths = (
+                self.get_seqlens_expanded()[row_slice]
+                if ke_offset is None
+                else ke_offset
+            )
             indices = torch_mlu_ops.indexer_top_k(
                 logits, topk, seq_lens=lengths, next_n=1
             )
@@ -242,11 +240,7 @@ class MLUDSAIndexerMetadata(
         columns = indices.clamp_min(0)
         # Keep the 64-token fast path; other layouts use their actual page size.
         table = self.get_page_table_64()
-        row_offsets = (
-            self.attn_metadata.page_table_row_offsets[row_slice]
-            if batch_idx_list is None
-            else batch_idx_list.to(torch.int32) * table.shape[1]
-        )
+        row_offsets = self.attn_metadata.page_table_row_offsets[row_slice]
         page_size = self.attn_metadata.page_size
         if page_size == 64:
             page_columns, offsets = columns >> 6, columns & 63
@@ -331,16 +325,16 @@ class MLUDSABackend(MLUMLABackend):
                 - query_starts[request_rows]
             )
             row_starts = metadata.cu_seqlens_kv[:-1][request_rows]
-            row_ends = (
-                row_starts.to(torch.int64)
-                + seq_lens[request_rows].to(torch.int64)
+            row_lengths = (
+                seq_lens[request_rows].to(torch.int64)
                 - lengths[request_rows].to(torch.int64)
                 + local_query_rows
                 + 1
             )
             metadata.request_rows = request_rows
             metadata.row_starts = row_starts.to(torch.int32).contiguous()
-            metadata.row_ends = row_ends.to(torch.int32).contiguous()
+            metadata.row_lengths = row_lengths.to(torch.int32).contiguous()
+            metadata.row_ends = metadata.row_starts + metadata.row_lengths
         # Reuse compact page-table row offsets across Indexer layers and chunks.
         rows = (
             metadata.request_rows.to(torch.int32)

@@ -2344,7 +2344,7 @@ class Indexer(DSANPUIndexerMixin, BaseFusedOp):
 
         global_topk_offset = metadata.attn_metadata.topk_indices_offset
         cu_seqlens_q_full = None
-        if global_topk_offset is None:
+        if global_topk_offset is None and not _is_mlu:
             cu_seqlens_q_full = torch.ones(q_offset, dtype=torch.int32, device=device)
 
         assert seq_lens_expanded.shape[0] == q_offset, (
@@ -2445,6 +2445,17 @@ class Indexer(DSANPUIndexerMixin, BaseFusedOp):
 
             lengths_chunk = seq_lens_expanded[start:end]
             self._mask_init_and_local_tokens(logits_chunk, lengths_chunk, ks[start:end])
+
+            if _is_mlu:
+                dst[start:end] = metadata.topk_transform(
+                    logits_chunk,
+                    self.index_topk,
+                    ks=ks[start:end],
+                    query_row_start=start,
+                )
+                del logits_chunk
+                start = end
+                continue
 
             # RAGGED: use global offset; PAGED: construct local cu_seqlens_q per chunk
             if global_topk_offset is not None:
