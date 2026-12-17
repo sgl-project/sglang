@@ -298,6 +298,10 @@ class TestSnapshotLoader(CustomTestCase):
         )
         supported.start()
         self.addCleanup(supported.stop)
+        # Mock manifests use placeholder load_diff=b"tables"; default to no expert map.
+        emap = mock.patch.object(load_diff, "owner_expert_map_digest", return_value=b"")
+        emap.start()
+        self.addCleanup(emap.stop)
 
     @contextlib.contextmanager
     def _owner_parts(self, **fakes):
@@ -1027,6 +1031,29 @@ class TestSnapshotLoader(CustomTestCase):
                 )
                 self.assertEqual(shares_weights(self.source), shared)
         self.assertFalse(shares_weights(None))
+
+    def test_same_version_with_different_expert_maps_fails_before_fetch(self):
+        peer_lookup = msgspec.msgpack.encode(
+            snapshot_loader.LookupResult(
+                found=True,
+                expert_map=b"B" * 32,
+            )
+        )
+        transport = _MemoryTransport()
+        source = _Source(_load_config(), found=(_manifest(version="v1"), transport))
+        sync = _sync_failing_at(None, peer_lookup, peer_payload_at=2)
+        with (
+            _topology(),
+            mock.patch.object(snapshot_loader, "sync_ranks", sync),
+            mock.patch.object(validator, "check_format", lambda **kw: None),
+            mock.patch.object(
+                load_diff, "owner_expert_map_digest", return_value=b"A" * 32
+            ),
+            self.assertRaisesRegex(RuntimeError, "different expert maps"),
+        ):
+            source.load_model(model_config=_model_config(), device_config=_CPU)
+        self.assertEqual(transport.fetches, 0)
+        self.assertTrue(transport.closed)
 
     def test_an_unknown_payload_stops_the_load_and_its_publication(self):
         source = _Source(_load_config(), owner=True)

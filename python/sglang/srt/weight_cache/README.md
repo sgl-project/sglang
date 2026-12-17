@@ -63,3 +63,12 @@ The [model walk and manifest format](load_diff/format.py) are shared by the owne
    - `_address_keys()`, `_local_address_keys()`, and `_address_tensors()` reject raw pointer addresses stored as dict keys (including inside tuple keys) or 64-bit integer pointer tables.
 5. **Self-test vs. independent validation.**
    `_verify_install()` re-walks the installed model to verify that `install()` faithfully replayed `export()` (exact view geometry, registrations, replayed values, and per-storage BLAKE3 digests). It is a self-test, not independent validation; independent raw-vs-snapshot verification is designed for `validator.py` (Part E1, currently a stub), which shares no code with `load_diff`.
+
+## Expert Map Carrying & Adoption (Part D2 — `FORMAT_VERSION = 2`)
+
+In MoE models with EPLB / custom `--init-expert-location`, an owner's physical expert rows are ordered according to its `physical_to_logical_map`. If a reader installs those weights without adopting the owner's map, tokens route to the wrong experts.
+
+- **Manifest & validation (`load_diff/format.py`)**: `Manifest.expert_map` carries `ExpertMap(num_logical_experts, ep_size, rows, digest)`. `validate_manifest()` verifies shape divisibility by `ep_size`, that every layer holds all logical experts, and the SHA-256 `expert_map_digest(rows)`.
+- **Pre-fetch cross-rank agreement (`snapshot_loader.py`)**: `_lookup_manifest()` carries `load_diff.owner_expert_map_digest(manifest)` in `LookupResult.expert_map` alongside `_lookup_agree_extra()`, so ranks that see the same snapshot version with mismatched expert maps fail before any byte moves.
+- **Refuse before attach, adopt after verify (`load_diff/installer.py`, `expert_map.py`, `expert_location.py`)**: `check_expert_map()` runs in both `check_install()` and `install()` before attaching tensors; once `_verify_install()` passes, `adopt_expert_map()` calls `ExpertLocationMetadata.adopt_layout()` (updating dispatch tensors in place without moving weight rows, preserving `physical_capacity` and CUDA Graph tensor pointers) and rebuilds LPLB solvers via `moe_ep_setup.rebuild_lplb_solvers()` when `"lp"` dispatch is active.
+- **Draft isolation**: `spec.role == "draft"` never exports or adopts the target's expert map, and refuses any draft manifest carrying `expert_map != None` in both `check_install()` and `install()`.

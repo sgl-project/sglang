@@ -60,7 +60,18 @@ def install(
     BLAKE3 of every storage). Nothing is put back on failure: drop the
     skeleton and keep the storages mapped until the process exits, since it,
     or a cache it shares, may still refer to them."""
+    from sglang.srt.weight_cache.expert_map import adopt_expert_map, check_expert_map
+
     m = decode_manifest(manifest.load_diff)
+    if spec.role == "draft":
+        if m.expert_map is not None:
+            raise SnapshotError(
+                "invalid load-diff manifest",
+                ["draft snapshot must not carry an expert map"],
+            )
+        owner_expert_map = None
+    else:
+        owner_expert_map = check_expert_map(m.expert_map)
     if dry_run:
         _dry_run(skeleton, m, manifest.storages, storages)
         return skeleton
@@ -70,8 +81,17 @@ def install(
     stats.update(
         tensors=len(tensors), swapped=swapped, ops=len(m.ops), local=len(m.local)
     )
+    if owner_expert_map is not None:
+        stats["expert_map"] = adopt_expert_map(owner_expert_map)
     logger.info("load-diff: installed %s", stats)
     return skeleton
+
+
+def owner_expert_map_digest(manifest: SnapshotManifest) -> bytes:
+    """Digest of the expert map ``manifest`` carries, or ``b""`` if none.
+    For the pre-load vote, so ranks reject a mixed map before fetching."""
+    m = decode_manifest(manifest.load_diff)
+    return b"" if m.expert_map is None else m.expert_map.digest
 
 
 def _install(

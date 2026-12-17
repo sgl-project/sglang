@@ -25,6 +25,7 @@ from sglang.srt.weight_cache.load_diff.format import (
     decode_value,
     encode_manifest,
     encode_value,
+    expert_map_digest,
     make_view,
     resolve_path,
     storage_digests,
@@ -329,6 +330,7 @@ def manifest(**overrides):
         "boundaries": [],
         "removed_modules": [],
         "local": [],
+        "expert_map": None,
     }
     m.update(overrides)
     return m
@@ -451,6 +453,45 @@ class TestStructureDigest(CustomTestCase):
         other = Model()
         other.first = Layer()  # same names and classes, no longer the same module
         self.assertNotEqual(structure_digest(Model())[0], structure_digest(other)[0])
+
+
+class TestExpertMapFormat(CustomTestCase):
+    def test_valid_and_malformed_expert_maps_and_version_check(self):
+        import hashlib
+        import struct
+
+        rows = [[3, 2, 1, 0], [1, 0, 3, 2]]
+        d = expert_map_digest(rows)
+        # Independent digest definition check
+        h = hashlib.sha256(repr((2, 4)).encode())
+        for r in rows:
+            h.update(struct.pack("<4q", *r))
+        self.assertEqual(d, h.digest())
+
+        good = check(manifest(expert_map=[4, 2, rows, d]))
+        self.assertEqual(good.expert_map.rows, rows)
+
+        # Old format version 1 is rejected
+        with self.assertRaises(SnapshotError):
+            check(manifest(version=1))
+
+        # Malformed maps are rejected
+        for why, bad in (
+            ("not divisible by ep_size", [4, 3, rows, d]),
+            (
+                "missing logical expert",
+                [
+                    4,
+                    2,
+                    [[0, 0, 1, 2], [0, 1, 2, 3]],
+                    expert_map_digest([[0, 0, 1, 2], [0, 1, 2, 3]]),
+                ],
+            ),
+            ("wrong digest", [4, 2, rows, bytes(32)]),
+            ("ragged rows", [4, 2, [[0, 1, 2, 3], [0, 1]], d]),
+        ):
+            with self.subTest(why=why), self.assertRaises(SnapshotError):
+                check(manifest(expert_map=bad))
 
 
 if __name__ == "__main__":

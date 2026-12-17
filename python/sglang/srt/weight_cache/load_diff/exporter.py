@@ -87,6 +87,8 @@ def export(
     t_digest = time.perf_counter()
     digests = storage_digests([whole for _, _, whole in table.storages])
     digest_s = time.perf_counter() - t_digest
+    from sglang.srt.weight_cache.expert_map import export_expert_map
+
     manifest = Manifest(
         version=FORMAT_VERSION,
         structure=Structure(*constructed.structure),
@@ -101,6 +103,8 @@ def export(
         boundaries=[encode_path(path) for path in after.boundaries],
         removed_modules=removed,
         local=_locals(after),
+        # A draft shares the target's expert map; only the target carries it.
+        expert_map=export_expert_map() if spec.role == "target" else None,
     )
     payload = encode_manifest(manifest)
     decode_manifest(payload)  # what a reader gets passes a reader's checks

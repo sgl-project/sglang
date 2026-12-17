@@ -126,6 +126,7 @@ class LookupResult(
 
     found: bool
     extra: bytes = b""
+    expert_map: bytes = b""
 
 
 class LoadResult(msgspec.Struct, frozen=True, kw_only=True, forbid_unknown_fields=True):
@@ -431,7 +432,7 @@ class SnapshotLoader(BaseModelLoader):
         while Pending), validates it, and syncs. A rank that no longer finds it
         (discarded since the leader read the marker) makes every rank load raw;
         an error on any rank stops every rank."""
-        manifest, error, extra = None, None, b""
+        manifest, error, extra, expert_map_digest = None, None, b"", b""
         try:
             if self._transport is not None:
                 self._transport.close()
@@ -454,6 +455,11 @@ class SnapshotLoader(BaseModelLoader):
                 # unknown/corrupt format stops every rank together before any rank
                 # enters _build_skeleton() (which may run constructor collectives).
                 validator.check_format(attestation=manifest.attestation)
+                expert_map_digest = (
+                    load_diff.owner_expert_map_digest(manifest)
+                    if spec.role == "target"
+                    else b""
+                )
                 extra = self._lookup_agree_extra(spec=spec, manifest=manifest)
                 if type(extra) is not bytes:
                     raise TypeError(
@@ -468,11 +474,18 @@ class SnapshotLoader(BaseModelLoader):
             payload_type=LookupResult,
             error=error,
             agree=version.encode(),
-            payload=LookupResult(found=manifest is not None, extra=extra),
+            payload=LookupResult(
+                found=manifest is not None,
+                extra=extra,
+                expert_map=expert_map_digest,
+            ),
         )
         if not all(r.found for r in results):
             self.close()  # the version left before every rank found it
             return None
+        if len({r.expert_map for r in results}) > 1:
+            self.close()
+            raise RuntimeError("Ranks found the snapshot with different expert maps")
         if len({r.extra for r in results}) > 1:
             self.close()
             raise RuntimeError("Ranks found the snapshot with different source details")
