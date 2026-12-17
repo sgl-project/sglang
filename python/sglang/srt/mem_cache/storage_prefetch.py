@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass, field
-from typing import TYPE_CHECKING, Optional
+from typing import TYPE_CHECKING, Collection, Optional
 
 import msgspec
 
@@ -41,24 +41,33 @@ class StoragePrefetchRetries:
         self._pending.clear()
 
     def pop_ready(
-        self, waiting_queue: list[Req], interval: int, max_attempts: int
+        self,
+        waiting_queue: list[Req],
+        interval: int,
+        max_attempts: int,
+        *,
+        skip_rids: Collection[str] = (),
     ) -> list[tuple[Req, Optional[int]]]:
         self._step += 1
         if not waiting_queue or not self._pending:
             return []
         # A speculative miss must never delay the queue head.
         head_id = waiting_queue[0].rid
-        head_retry = self._pending.get(head_id)
-        if head_retry is not None and not head_retry.immediate:
-            self.cancel(head_id)
+        if head_id not in skip_rids:
+            head_retry = self._pending.get(head_id)
+            if head_retry is not None and not head_retry.immediate:
+                self.cancel(head_id)
         if not any(
-            retry.due_step is None or retry.due_step <= self._step
-            for retry in self._pending.values()
+            rid not in skip_rids
+            and (retry.due_step is None or retry.due_step <= self._step)
+            for rid, retry in self._pending.items()
         ):
             return []
 
         ready = []
         for req in waiting_queue:
+            if req.rid in skip_rids:
+                continue
             retry = self._pending.get(req.rid)
             if retry is None:
                 continue
