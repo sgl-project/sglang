@@ -337,6 +337,9 @@ class LogitsProcessorOutput:
     # Scheduler-local output copied alongside the ordinary generation result.
     auxiliary_device_output: Optional[DeviceAuxiliaryOutput] = None
 
+    # Internal reference, never copied to the client.
+    final_hidden_for_cache: Optional[torch.Tensor] = None
+
     def replace_next_token_logits(
         self,
         logits: Optional[torch.Tensor],
@@ -649,6 +652,7 @@ class LogitsProcessor(nn.Module):
     input_logprob_processor_cls = InputLogprobProcessor
     # deferred_argmax via row_gather (Muse Spark, Hopper)
     use_row_gather = False
+    retain_final_hidden = False
 
     def __init__(
         self,
@@ -999,6 +1003,14 @@ class LogitsProcessor(nn.Module):
             return LogitsProcessorOutput(
                 next_token_logits=sampled_logits,
                 next_token_logits_layout=logits_layout,
+                final_hidden_for_cache=(
+                    pruned_states
+                    if self.retain_final_hidden
+                    and logits_metadata.forward_mode == ForwardMode.EXTEND
+                    and sample_indices is None
+                    and beam_normalizer is None
+                    else None
+                ),
                 hidden_states=hidden_states_to_store,
                 last_hidden_states=last_hidden_states_to_store,
                 mm_input_embeds=logits_metadata.mm_input_embeds,
@@ -1516,6 +1528,15 @@ class LogitsProcessor(nn.Module):
         ):
             logits[..., self.valid_vocab_size :] = float("-inf")
         return logits
+
+    def project_cached_hidden(self, hidden_states, lm_head):
+        """Reuse the ordinary model-specific scaling, softcap and vocabulary mask."""
+        return self._get_logits(
+            hidden_states,
+            lm_head,
+            LogitsMetadata(forward_mode=ForwardMode.EXTEND),
+            use_logits_buffer=False,
+        )
 
     def _get_logits(
         self,

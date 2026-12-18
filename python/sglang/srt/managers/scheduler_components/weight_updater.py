@@ -153,6 +153,9 @@ class SchedulerWeightUpdaterManager:
 
     @contextmanager
     def _observe_weight_load(self, source: str) -> Iterator[None]:
+        # Even a failed in-place load can have overwritten part of the model.
+        if (cache := getattr(self.scheduler, "final_hidden_cache", None)) is not None:
+            cache.clear()
         # Edge-trigger weight_load_duration_seconds at the end of each
         # update_weights_from_* call. Engine is paused during the update so
         # the periodic log_stats path can't carry this.

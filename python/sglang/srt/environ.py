@@ -875,6 +875,8 @@ class Envs:
     # ===================================================================
     # Radix and sparse KV caches
     # ===================================================================
+    # Experimental, device-local LRU entries for exact one-token generation.
+    SGLANG_FINAL_HIDDEN_CACHE_ENTRIES = EnvInt(0)
     SGLANG_RADIX_FORCE_MISS = EnvBool(False)
     SGLANG_CHUNKED_PREFIX_CACHE_THRESHOLD = EnvInt(8192)
     SGLANG_MAX_KV_CHUNK_CAPACITY = EnvInt(128 * 1024)

@@ -298,6 +298,7 @@ from sglang.srt.managers.scheduler_components.dynamic_chunk_sizer import (
     DynamicChunkSizer,
 )
 from sglang.srt.managers.scheduler_components.exit_ledger import record_send
+from sglang.srt.managers.scheduler_components.final_hidden_cache import FinalHiddenCache
 from sglang.srt.managers.scheduler_components.flush_wrapper import SchedulerFlushWrapper
 from sglang.srt.managers.scheduler_components.gc_controller import GCController
 from sglang.srt.managers.scheduler_components.idle_sleeper import (
@@ -881,6 +882,7 @@ class Scheduler(
         self.maybe_init_hbm_lender()
 
         self.init_batch_result_processor()
+        self.final_hidden_cache = self._init_final_hidden_cache()
 
         self.init_internal_state()
 
@@ -4564,6 +4566,70 @@ class Scheduler(
         self._retry_storage_prefetch(req)
         return True
 
+    def _init_final_hidden_cache(self) -> Optional[FinalHiddenCache]:
+        capacity = envs.SGLANG_FINAL_HIDDEN_CACHE_ENTRIES.get()
+        if not capacity or envs.SGLANG_RADIX_FORCE_MISS.get():
+            return None
+        parallel = get_parallel()
+        runner = self.tp_worker.model_runner
+        model = runner.model
+        processor = getattr(model, "logits_processor", None)
+        # Intake runs outside the normal collective and overlap schedule.
+        if (
+            not self.is_generation
+            or not self.spec_algorithm.is_none()
+            or parallel.tp_size != 1
+            or parallel.pp_size != 1
+            or parallel.dp_size != 1
+            or not get_schedule().disable_overlap_schedule
+            or self.disaggregation_mode != DisaggregationMode.NULL
+            or self.disable_radix_cache
+            or self.enable_lora
+            or self.uocr_runtime is not None
+            or self.model_config.is_encoder_decoder
+            or runner.forward_observer is not None
+            or runner.sampling_observer is not None
+            or runner.canary_manager is not None
+            or not hasattr(processor, "project_cached_hidden")
+            or getattr(model, "lm_head", None) is None
+        ):
+            raise ValueError(
+                "Final hidden cache requires single-rank non-speculative generation "
+                "with --disable-overlap-schedule, radix caching, a standard logits "
+                "processor and no LoRA, observers or disaggregation."
+            )
+        # A cache hit skips the model's post-projection mask (Gemma 4 Unified).
+        if getattr(model, "suppress_token_ids", None):
+            raise ValueError(
+                "Final hidden cache cannot bypass model.suppress_token_ids."
+            )
+        processor.retain_final_hidden = True
+        logger.info("Final hidden cache enabled: %d entries", capacity)
+        return FinalHiddenCache(capacity)
+
+    @torch.inference_mode()
+    def _finish_final_hidden_hit(self, req: Req) -> bool:
+        row = self.final_hidden_cache.lookup(req)
+        if row is None:
+            return False
+
+        # Complete before prefetch or allocation. Never create a zero-length
+        # EXTEND row, or publish uninitialized KV for a skipped forward.
+        req.time_stats.set_wait_queue_entry_time()
+        req.time_stats.set_forward_entry_time()
+        model = self.tp_worker.model_runner.model
+        logits = model.logits_processor.project_cached_hidden(row, model.lm_head)
+        token = logits.argmax(dim=-1).item()
+        req.time_stats.set_prefill_finished_time()
+        req.cached_tokens = req.cached_tokens_device = len(req.origin_input_ids)
+        req.output_ids.append(token)
+        self.batch_result_processor._maybe_update_reasoning_tokens(req, token)
+        req.update_finish_state()
+        self.request_retirer.release(req, checkpoint=False)
+        req.time_stats.set_completion_time()
+        self.output_streamer.stream_output([req], False)
+        return True
+
     def _add_request_to_queue(
         self,
         req: Req,
@@ -4587,6 +4653,13 @@ class Scheduler(
             req.staged_prefetch_plan = None
         if self.disaggregation_mode == DisaggregationMode.NULL:
             if self._abort_on_queued_limit(req):
+                return
+            if (
+                getattr(self, "final_hidden_cache", None) is not None
+                and not is_retracted
+                and not self.pause_state.paused
+                and self._finish_final_hidden_hit(req)
+            ):
                 return
             self._prefetch_kvcache(req)
             if self.uocr_runtime is None:
@@ -6708,6 +6781,14 @@ class Scheduler(
             elif self.disaggregation_mode == DisaggregationMode.PREFILL:
                 self.process_batch_result_disagg_prefill(batch, result)
             else:
+                if (
+                    getattr(self, "final_hidden_cache", None) is not None
+                    and result.logits_output is not None
+                    and not result.can_run_cuda_graph
+                ):
+                    self.final_hidden_cache.remember(
+                        batch, result.logits_output.final_hidden_for_cache
+                    )
                 self.batch_result_processor.process_batch_result_prefill(batch, result)
         elif batch.forward_mode.is_prebuilt():
             # An inner idle batch ran a forward (`_run_batch_prebuilt`), and
@@ -7231,6 +7312,8 @@ class Scheduler(
                         "window waited for the previous one.",
                     },
                 )
+            if (cache := getattr(self, "final_hidden_cache", None)) is not None:
+                cache.clear()
             self.tree_cache.reset()
             self.req_to_token_pool.clear()
             self.token_to_kv_pool_allocator.clear()
@@ -7411,6 +7494,8 @@ class Scheduler(
         return UpdateWeightVersionReqOutput()
 
     def record_weight_version_change(self, new_version: Optional[str]) -> None:
+        if (cache := getattr(self, "final_hidden_cache", None)) is not None:
+            cache.clear()
         if new_version is None or new_version == get_serving().weight_version:
             return
 
