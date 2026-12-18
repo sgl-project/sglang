@@ -692,6 +692,26 @@ class TestDensePrefillIndexer(CustomTestCase):
     torch.cuda.is_available() and torch.version.hip is None, "requires NVIDIA CUDA"
 )
 class TestCandidateScores(CustomTestCase):
+    def test_candidate_scores_reuse_per_head_storage(self):
+        rows, heads, dim = 8, 64, 128
+        width = 2048
+        q = torch.ones((rows, heads, dim), dtype=torch.bfloat16, device="cuda")
+        k = torch.ones((width, dim), dtype=torch.bfloat16, device="cuda")
+        weights = torch.ones((rows, heads), dtype=torch.bfloat16, device="cuda")
+        blocks = torch.arange(
+            width // CANDIDATE_BLOCK_SIZE, device="cuda", dtype=torch.int32
+        ).expand(rows, -1)
+        lens = torch.full((rows,), width, device="cuda", dtype=torch.int32)
+        score_bytes = rows * heads * width * q.element_size()
+
+        torch.cuda.reset_peak_memory_stats()
+        allocated_before = torch.cuda.memory_allocated()
+        scores = candidate_scores(q, k, weights, blocks, lens)
+        extra_peak = torch.cuda.max_memory_allocated() - allocated_before
+
+        self.assertTrue(torch.all(scores == heads * dim))
+        self.assertLess(extra_peak, 2 * score_bytes)
+
     def make_case(self, heads=32, visible=129, *, fp4=False, seed=17):
         gen = torch.Generator(device="cuda").manual_seed(seed)
         padded = -(-visible // 64) * 64
