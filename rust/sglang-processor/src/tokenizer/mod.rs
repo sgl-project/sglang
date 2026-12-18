@@ -136,8 +136,9 @@ pub(crate) fn bpe_covers_input(spec: &serde_json::Value) -> bool {
         pre_tokenizer = last;
     }
     pre_tokenizer["type"] == "ByteLevel"
-        && model["continuing_subword_prefix"].is_null()
-        && model["end_of_word_suffix"].is_null()
+        // Qwen2.5/Qwen3 and MiniMax checkpoints spell "no affix" as "".
+        && model["continuing_subword_prefix"].as_str().is_none_or(str::is_empty)
+        && model["end_of_word_suffix"].as_str().is_none_or(str::is_empty)
         && tokenizers::pre_tokenizers::byte_level::ByteLevel::alphabet()
             .into_iter()
             .all(|ch| vocab.get(ch.to_string()).is_some())
@@ -262,7 +263,7 @@ impl DynamoTokenizer {
     }
 
     /// The handle to encode with, and the BOS to put before its ids.
-    fn handle(&self, add_special_tokens: bool) -> (&dynamo_tokenizers::Tokenizer, Option<i32>) {
+    fn handle(&self, add_special_tokens: bool) -> (&Tokenizer, Option<i32>) {
         match (add_special_tokens, self.restored_bos) {
             (false, _) => (&self.without_specials, None),
             (true, None) => (&self.with_specials, None),
@@ -333,7 +334,6 @@ impl TextTokenizer for DynamoTokenizer {
 
     fn encode(&self, text: &str, add_special_tokens: bool) -> Result<Vec<i32>, Error> {
         let (handle, bos) = self.handle(add_special_tokens);
-        // A restored BOS goes before an encode without specials, as on the handle.
         if let Some(fast) = &self.fast
             && let Ok(ids) =
                 fast.encode_with_special_tokens(text, add_special_tokens && bos.is_none())
@@ -575,6 +575,37 @@ mod tests {
     }
 
     #[test]
+    fn fastokens_handles_byte_level_bpe_with_empty_affixes() {
+        let dir = write_bpe_tokenizer("fast-byte-level-empty-affix", false, None);
+        let file = dir.join("tokenizer.json");
+        let mut spec: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&file).unwrap()).unwrap();
+        let mut alphabet: Vec<char> = tokenizers::pre_tokenizers::byte_level::ByteLevel::alphabet()
+            .into_iter()
+            .collect();
+        alphabet.sort_unstable();
+        let vocab: serde_json::Map<String, serde_json::Value> = alphabet
+            .iter()
+            .enumerate()
+            .map(|(id, ch)| (ch.to_string(), id.into()))
+            .collect();
+        spec["normalizer"] = serde_json::Value::Null;
+        spec["pre_tokenizer"] = serde_json::json!({"type": "ByteLevel",
+            "add_prefix_space": false, "trim_offsets": true, "use_regex": true});
+        spec["decoder"] = serde_json::json!({"type": "ByteLevel",
+            "add_prefix_space": true, "trim_offsets": true, "use_regex": true});
+        spec["added_tokens"] = serde_json::json!([]);
+        spec["model"]["vocab"] = vocab.into();
+        spec["model"]["merges"] = serde_json::json!([]);
+        spec["model"]["continuing_subword_prefix"] = "".into();
+        spec["model"]["end_of_word_suffix"] = "".into();
+        std::fs::write(file, spec.to_string()).unwrap();
+
+        assert_fastokens_parity(&dir, "ab q \u{1F680}");
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
     fn fastokens_handles_complete_byte_fallback_without_an_unk_id() {
         let dir = write_bpe_tokenizer("fast-byte-coverage", false, None);
         let file = dir.join("tokenizer.json");
@@ -665,6 +696,35 @@ mod tests {
         assert!(tokenizer.fast.is_none());
         assert_eq!(tokenizer.encode("ab", true).unwrap(), [0, 1]);
         std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn fastokens_preserves_restored_bos_with_or_without_a_post_processor() {
+        for adds_bos in [false, true] {
+            let dir = write_bpe_tokenizer("fast-restored-bos", adds_bos, Some("c"));
+            std::fs::write(
+                dir.join("tokenizer_config.json"),
+                r#"{"bos_token":"<s>","tokenizer_class":"GemmaTokenizer"}"#,
+            )
+            .unwrap();
+            let tokenizer = DynamoTokenizer::load_with_backend(
+                dir.to_str().unwrap(),
+                None,
+                TokenizerBackend::Fastokens,
+            )
+            .unwrap();
+            std::fs::remove_dir_all(dir).unwrap();
+            assert!(tokenizer.fast.is_some(), "fixture must use fastokens");
+            assert_eq!(tokenizer.encode("ab", false).unwrap(), [4]);
+            assert_eq!(tokenizer.encode("ab", true).unwrap(), [7, 4]);
+            assert_eq!(tokenizer.encode("<s>ab", true).unwrap(), [7, 7, 4]);
+            assert_eq!(
+                tokenizer
+                    .encode_segments(&[EncodeSegment::ordinary("ab")], true)
+                    .unwrap(),
+                [7, 4],
+            );
+        }
     }
 
     /// Gemma's `tokenizer.json` adds no BOS, but Python restores `add_bos_token` for
