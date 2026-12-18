@@ -611,7 +611,7 @@ def _select_sm89_triton_config(
     sm_count: int,
 ) -> Dict[str, Any]:
     bm = 16 if M <= 16 else (32 if M <= 32 else 64)
-    bn = 64 if N <= 8192 else 128
+    bn = 64 if M <= 32 and N <= 8192 else 128
     base_blocks = triton.cdiv(M, bm) * triton.cdiv(N, bn)
     k_tiles = K // block_k
     split_k = 1

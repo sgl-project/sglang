@@ -51,9 +51,7 @@ def _smem_per_sm(device_index: int) -> int:
 
 @functools.lru_cache(maxsize=None)
 def _max_smem_per_block_optin(device_index: int) -> int:
-    return torch.cuda.get_device_properties(
-        device_index
-    ).shared_memory_per_block_optin
+    return torch.cuda.get_device_properties(device_index).shared_memory_per_block_optin
 
 
 def _smem_bytes(max_m: int, row_tiles: int, k_split: int, k: int, nkb: int) -> int:

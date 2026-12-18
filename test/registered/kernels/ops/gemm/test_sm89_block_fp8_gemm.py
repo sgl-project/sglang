@@ -36,10 +36,8 @@ def _dequant_fp32_ref(
     bk = 128
     bn = 128
     x_fp32 = (xq.float().view(m, k // bk, bk) * xs.unsqueeze(-1)).view(m, k)
-    ws_expanded = (
-        ws.repeat_interleave(bn, dim=0)[:n]
-        .repeat_interleave(bk, dim=1)[:, :k]
-    )
+    ws_n = ws.repeat_interleave(bn, dim=0)[:n]
+    ws_expanded = ws_n.repeat_interleave(bk, dim=1)[:, :k]
     w_fp32 = wq.float() * ws_expanded
     return x_fp32 @ w_fp32.t()
 
@@ -55,7 +53,9 @@ class TestSm89BlockFp8Gemm(CustomTestCase):
             .to(torch.float8_e4m3fn)
         )
         ws = (
-            torch.rand((triton.cdiv(n, 128), k // 128), device="cuda", dtype=torch.float32)
+            torch.rand(
+                (triton.cdiv(n, 128), k // 128), device="cuda", dtype=torch.float32
+            )
             * 0.1
             + 0.01
         )
@@ -144,15 +144,11 @@ class TestSm89BlockFp8Gemm(CustomTestCase):
         self.assertTrue(use_hopper_fp8_block_gemv(16, 1536, 4096, BLOCK))
         # SM89 opt-in allows all N up to M=16 when smem fits
         self.assertTrue(
-            use_hopper_fp8_block_gemv(
-                16, 24576, 4096, BLOCK, allow_all_n_for_m16=True
-            )
+            use_hopper_fp8_block_gemv(16, 24576, 4096, BLOCK, allow_all_n_for_m16=True)
         )
         # K > 6144 still falls back to Triton Split-K
         self.assertFalse(
-            use_hopper_fp8_block_gemv(
-                1, 4096, 12288, BLOCK, allow_all_n_for_m16=True
-            )
+            use_hopper_fp8_block_gemv(1, 4096, 12288, BLOCK, allow_all_n_for_m16=True)
         )
 
     def test_smem_limits_cached_per_device(self):
@@ -227,6 +223,11 @@ class TestSm89BlockFp8Gemm(CustomTestCase):
             ]:
                 cfg = _select_sm89_triton_config(m, n, k, 128, sm_count)
                 self.assertEqual(cfg.get("SPLIT_K", 1), 1)
+            # M > 32 keeps bn=128 to preserve arithmetic intensity.
+            cfg_64k4 = _select_sm89_triton_config(64, 4096, 4096, 128, sm_count)
+            self.assertEqual(cfg_64k4["BLOCK_SIZE_N"], 128)
+            cfg_64k12 = _select_sm89_triton_config(64, 4096, 12288, 128, sm_count)
+            self.assertEqual(cfg_64k12["BLOCK_SIZE_N"], 128)
             # Large-K narrow-M shapes enable consistent Split-K on both 4090 & L40S.
             for m, n, k, expected in [
                 (1, 4096, 12288, 4),
@@ -236,6 +237,45 @@ class TestSm89BlockFp8Gemm(CustomTestCase):
             ]:
                 cfg = _select_sm89_triton_config(m, n, k, 128, sm_count)
                 self.assertEqual(cfg.get("SPLIT_K", 1), expected)
+
+    def test_sm89_dispatch_under_mocked_platform(self):
+        """Exercise SM89 dispatch branches even when CI runs on SM90 (H100)."""
+        from types import SimpleNamespace
+
+        fake_sm89 = SimpleNamespace(
+            is_cuda=True, is_sm90=False, device_capability=(8, 9)
+        )
+        x_gemv, _, _, wq_gemv, ws_gemv = self._make_inputs(4, 4096, 4096, seed=600)
+        x_triton, _, _, wq_triton, ws_triton = self._make_inputs(
+            4, 4096, 12288, seed=601
+        )
+        with (
+            mock.patch(
+                "sglang.srt.layers.quantization.fp8_utils.get_platform",
+                return_value=fake_sm89,
+            ),
+            mock.patch(
+                "sglang.kernels.ops.gemm.fp8_kernel.get_platform",
+                return_value=fake_sm89,
+            ),
+            mock.patch(
+                "sglang.kernels.ops.gemm.fp8_kernel.get_w8a8_block_fp8_configs",
+                return_value=None,
+            ),
+            mock.patch(
+                "sglang.srt.layers.quantization.fp8_utils.hopper_fp8_block_gemv",
+                wraps=hopper_fp8_block_gemv,
+            ) as spy_gemv,
+        ):
+            out_gemv = triton_w8a8_block_fp8_linear(x_gemv, wq_gemv, BLOCK, ws_gemv)
+            self.assertEqual(spy_gemv.call_count, 1)
+            self.assertEqual(out_gemv.shape, (4, 4096))
+
+            out_triton = triton_w8a8_block_fp8_linear(
+                x_triton, wq_triton, BLOCK, ws_triton
+            )
+            self.assertEqual(spy_gemv.call_count, 1)
+            self.assertEqual(out_triton.shape, (4, 4096))
 
     def test_batch_invariant_mode_skips_block_gemv(self):
         x, _, _, wq, ws = self._make_inputs(4, 4096, 4096, seed=500)
