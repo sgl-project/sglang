@@ -621,6 +621,8 @@ class _OutOfMemoryOnFirstMove(torch.nn.Linear):
         super().__init__(4, 4)
         self.failures_left = 1
         self.before_failure = before_failure
+        # builds what the move raises; Ctrl-C reaches the same loop
+        self.error = lambda: torch.OutOfMemoryError("CUDA out of memory")
 
     def _apply(self, fn, recurse=True):
         if self.failures_left:
@@ -630,7 +632,7 @@ class _OutOfMemoryOnFirstMove(torch.nn.Linear):
             # stands for the device copy a failing Module._apply frame holds
             in_frame = torch.ones(1)
             self.frame_local = weakref.ref(in_frame)
-            raise torch.OutOfMemoryError("CUDA out of memory")
+            raise self.error()
         return super()._apply(fn, recurse)
 
 
@@ -1215,6 +1217,38 @@ def test_the_mark_set_before_a_wait_keeps_a_pending_cast(monkeypatch):
         tensor.dtype for tensor in chain(module.parameters(), module.buffers())
     } == {torch.bfloat16}
     assert mark not in module.__dict__
+
+
+@pytest.mark.parametrize("shared_pool", [False, True])
+def test_a_move_interrupted_by_ctrl_c_is_undone_like_any_other_failure(
+    monkeypatch, shared_pool
+):
+    """Module._apply moves the parameters in a Python loop, so Ctrl-C lands inside the
+    move. KeyboardInterrupt does not derive from Exception, and letting one past the
+    failure path would leave the module split between host and device with nothing
+    saying so, and the frames of that loop holding a device copy."""
+    device = torch.device("meta")
+    monkeypatch.setattr(residency_strategies, "get_local_torch_device", lambda: device)
+    monkeypatch.setattr(
+        current_platform, "device_shares_host_memory", lambda: shared_pool
+    )
+    module = _partially_movable_module()
+    module[1].error = KeyboardInterrupt
+    refs = _tensor_refs(module)
+
+    with pytest.raises(KeyboardInterrupt) as raised:
+        ComponentOffloadStrategy().prepare_for_use(
+            module, ComponentUse("TextEncodingStage", "text_encoder"), ResidencyState()
+        )
+
+    assert raised.value is not None and module[1].frame_local() is None
+    mark = residency_strategies._PARTIAL_MOVE_ATTR
+    if shared_pool:
+        assert module[0].weight.device == device
+        assert mark in module.__dict__
+    else:
+        _assert_points_at_original_tensors(refs)
+        assert mark not in module.__dict__
 
 
 @_requires_accelerator
