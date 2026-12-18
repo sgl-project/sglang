@@ -372,6 +372,12 @@ def validate_deepseek_v41_features(server_args: ServerArgs) -> None:
             "DeepSeek-V4.1 TRT-LLM requires --cuda-graph-backend-prefill "
             "disabled or breakable"
         )
+    # DSpark verify does not return the target's captured indices for decode.
+    if cfg.enable_return_indexer_topk and cfg.speculative_algorithm is not None:
+        raise ValueError(
+            "DeepSeek-V4.1 indexer capture does not support speculative decoding. "
+            "Disable --enable-return-indexer-topk or remove --speculative-algorithm."
+        )
     if cfg.enable_return_indexer_topk and (
         not get_platform().is_cuda
         or cfg.pp_size != 1

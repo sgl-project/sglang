@@ -29,6 +29,22 @@ class TestDSV41IndexerCapture(CustomTestCase):
         )
         self.assertEqual(get_num_indexer_layers(config), 3)
 
+    def test_dspark_rejects_incomplete_decode_capture(self):
+        from sglang.srt.arg_groups import deepseek_v4_hook as hook
+
+        cfg = SimpleNamespace(
+            dsv4_attn_backend="flashmla",
+            enable_return_indexer_topk=True,
+            speculative_algorithm="DSPARK",
+        )
+        model = SimpleNamespace(hf_config=SimpleNamespace(model_type="deepseek_v41"))
+        with (
+            patch.object(hook, "resolving_view", return_value=cfg),
+            patch.object(hook, "model_config_of", return_value=model),
+            self.assertRaisesRegex(ValueError, "speculative decoding"),
+        ):
+            hook.validate_deepseek_v41_features(cfg)
+
     def test_decode_recovers_prefill_positions_across_recycled_pages(self):
         from sglang.srt.layers.attention.deepseek_v4_backend import DSV4AttnMetadata
 
