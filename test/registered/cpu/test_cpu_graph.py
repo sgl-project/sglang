@@ -1306,6 +1306,7 @@ class TestCPUGraph(CustomTestCase):
             input_ids=torch.zeros(2, dtype=torch.int64),
             positions=torch.zeros(2, dtype=torch.int64),
             moe_num_token_non_padded=None,
+            moe_dp_real_rows=None,
         )
         runner.prepare_replay = lambda forward_batch, skip: captured_forward_batch
         runner.model_runner = SimpleNamespace(
@@ -1319,6 +1320,7 @@ class TestCPUGraph(CustomTestCase):
             return_hidden_states_before_norm=False,
             input_ids=torch.zeros(2, dtype=torch.int64),
             moe_num_token_non_padded=None,
+            moe_dp_real_rows=None,
         )
 
         runner.execute(forward_batch)
@@ -1356,6 +1358,7 @@ class TestCPUGraph(CustomTestCase):
             input_ids=torch.zeros(3, dtype=torch.int64),
             positions=torch.zeros(3, dtype=torch.int64),
             moe_num_token_non_padded=None,
+            moe_dp_real_rows=None,
         )
         runner._prepare_dynamic_decode_batch = lambda forward_batch, skip: (
             dynamic_forward_batch
@@ -1369,12 +1372,16 @@ class TestCPUGraph(CustomTestCase):
             return_hidden_states_before_norm=False,
             input_ids=torch.zeros(3, dtype=torch.int64),
             moe_num_token_non_padded=None,
+            moe_dp_real_rows=None,
         )
 
         runner.execute(dynamic_request)
         self.assertEqual(dynamic_executed_with_skip_guard, [False])
 
     def test_skip_guard_eval_encoder_decoder_separate_wrappers(self):
+        torch._dynamo.reset()
+        self.addCleanup(torch._dynamo.reset)
+
         class EncoderDecoderBranch(torch.nn.Module):
             def forward(self, input_ids, positions, forward_batch):
                 del positions, forward_batch
@@ -1394,6 +1401,7 @@ class TestCPUGraph(CustomTestCase):
         warmup_forward_batch = SimpleNamespace(
             batch_size=2,
             moe_num_token_non_padded=None,
+            moe_dp_real_rows=None,
         )
 
         with cpu_graph_runner_module.capture_with_skip_cross_attention(True):
@@ -1421,12 +1429,14 @@ class TestCPUGraph(CustomTestCase):
                 input_ids=input_ids,
                 positions=positions,
                 moe_num_token_non_padded=None,
+                moe_dp_real_rows=None,
             ),
             False: SimpleNamespace(
                 batch_size=2,
                 input_ids=input_ids,
                 positions=positions,
                 moe_num_token_non_padded=None,
+                moe_dp_real_rows=None,
             ),
         }
         runner.prepare_replay = lambda forward_batch, skip: prepared_batches[skip]
@@ -1440,6 +1450,7 @@ class TestCPUGraph(CustomTestCase):
             return_logprob=False,
             input_ids=input_ids,
             moe_num_token_non_padded=None,
+            moe_dp_real_rows=None,
         )
         cross_request = SimpleNamespace(
             batch_size=2,
@@ -1450,6 +1461,7 @@ class TestCPUGraph(CustomTestCase):
             return_logprob=False,
             input_ids=input_ids,
             moe_num_token_non_padded=None,
+            moe_dp_real_rows=None,
         )
 
         skip_output = runner.execute(skip_request)
@@ -1484,6 +1496,7 @@ class TestCPUGraph(CustomTestCase):
             input_ids=torch.zeros(2, dtype=torch.int64),
             positions=torch.zeros(2, dtype=torch.int64),
             moe_num_token_non_padded=None,
+            moe_dp_real_rows=None,
         )
         runner.prepare_replay = lambda forward_batch, skip: captured_forward_batch
         runner.model_runner = SimpleNamespace(
@@ -1497,14 +1510,21 @@ class TestCPUGraph(CustomTestCase):
             return_hidden_states_before_norm=False,
             input_ids=torch.zeros(2, dtype=torch.int64),
             moe_num_token_non_padded=None,
+            moe_dp_real_rows=None,
         )
+
+        import torch._dynamo.eval_frame as eval_frame
 
         with patch.object(cpu_graph_runner_module.logger, "error") as error:
             with self.assertRaisesRegex(RuntimeError, "skip_guard_eval_unsafe"):
                 runner.execute(forward_batch)
+            self.assertFalse(eval_frame._is_skip_guard_eval_unsafe_stance())
             error.assert_called_once()
 
     def test_skip_guard_eval_real_compiled_function(self):
+        torch._dynamo.reset()
+        self.addCleanup(torch._dynamo.reset)
+
         def toy_forward(input_ids, positions, forward_batch):
             del positions, forward_batch
             return LogitsProcessorOutput(
@@ -1519,6 +1539,7 @@ class TestCPUGraph(CustomTestCase):
             input_ids=warmup_input_ids,
             positions=warmup_positions,
             moe_num_token_non_padded=None,
+            moe_dp_real_rows=None,
         )
         compiled_forward(
             warmup_input_ids,
@@ -1550,12 +1571,13 @@ class TestCPUGraph(CustomTestCase):
             input_ids=replay_input_ids,
             positions=replay_positions,
             moe_num_token_non_padded=None,
+            moe_dp_real_rows=None,
         )
 
         def prepare_replay(forward_batch, skip):
             del skip
-            captured_forward_batch.input_ids = forward_batch.input_ids
-            captured_forward_batch.positions = forward_batch.positions
+            captured_forward_batch.input_ids.copy_(forward_batch.input_ids)
+            captured_forward_batch.positions.copy_(forward_batch.positions)
             return captured_forward_batch
 
         runner.prepare_replay = prepare_replay
