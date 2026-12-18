@@ -103,6 +103,7 @@ from sglang.srt.speculative.dflash_utils import (
     block_accept_tokens,
     can_dflash_use_fused_qkv_proj,
     compute_dflash_sampling_correct_drafts_and_bonus,
+    dspark_split_accept_group,
     get_dflash_attention_sliding_window_size,
     is_dense_head_weight,
     is_dflash_sampling_verify_available,
@@ -598,6 +599,7 @@ class DFlashWorkerV2(BaseSpecWorker):
     _megakernel_dflash_runtime = None
     _verify_planner: Optional[DSparkVerifyPlanner] = None
     _aux_pending: bool = False
+    _split_accept_group = None
     _selector_sampler_cls = _SelectorDraftSampler
 
     @property
@@ -648,6 +650,7 @@ class DFlashWorkerV2(BaseSpecWorker):
         # Under dp attention, peer DP ranks run different (idle) paths, so
         # spec broadcasts must stay within the attn-TP group.
         self._tp_sync = SpecTpSync(get_dp_tp_group())
+        self._split_accept_group = dspark_split_accept_group()
         check_simulate_acc_token_mode()
         # The forced lengths overwrite accept_len after its broadcast, so every rank
         # draws them from the same server-seeded stream.
@@ -697,7 +700,44 @@ class DFlashWorkerV2(BaseSpecWorker):
         )
         self._draft_sampler = None
         self.draft_model = bundle.draft_model
+        if hasattr(self.draft_model, "prepare_refinement"):
+            from sglang.srt.arg_groups.model_override_base import resolved_view
+            from sglang.srt.configs.dspine import validate_dspine_runtime
+
+            if not is_cuda():
+                raise ValueError("DSPINE currently requires NVIDIA CUDA")
+            validate_dspine_runtime(resolved_view(server_args), self.draft_model.config)
+            # Keep the prefill anchor and sampled commit identical across TP.
+            # They draw independently of the proposal walk's shared uniforms.
+            self._tp_sync.require(
+                SpecTpSyncSite.DFLASH_TARGET, SpecTpSyncSite.DFLASH_SELECTOR
+            )
+            target_model = self.target_worker.model_runner.model
+            with draft_tp_context(self.draft_parallel_layout), draft_model_scope():
+                self.draft_model.prepare_refinement(
+                    unwrap_lora_layer(getattr(target_model, "lm_head", None)),
+                    tp_group=get_parallel().tp_group,
+                )
+        # A sequence-parallel Muse Spark target projects its packed captures with the draft's fc itself and gathers
+        # the projected rows (ROCm only, where the Muse Spark target is the ROCm model).
+        if (
+            is_muse_spark_architecture(
+                target_worker.model_runner.model_config.hf_config.architectures[0]
+            )
+            and self.draft_model.token_shards_context_fc
+        ):
+            target_worker.model_runner.model.set_dflash_context_projector(
+                self.draft_model.project_context_shard
+            )
+            self.draft_model.context_projected_by_target = True
+            if get_parallel().tp_rank == 0:
+                logger.info(
+                    "DFLASH prefill context projection runs before the target's "
+                    "sequence-parallel gather."
+                )
         self.selector = self.draft_model.candidate_selector
+        # Before the scheduler sizes the KV pools, so they account for the hot head copy.
+        self._bind_hot_vocab()
         # Ascend keeps selector proposal aligned with its greedy-only verify path.
         self._selector_sampling_enabled = not _is_npu
         self.lilicorr = self.draft_model.lilicorr
@@ -927,8 +967,8 @@ class DFlashWorkerV2(BaseSpecWorker):
         self._logged_aux_graph_mismatch = False
         self._mamba_commit_buffers = None
         self._use_commit_metadata = (
-            is_cuda() and envs.SGLANG_OPT_DFLASH_COMMIT_METADATA.get()
-        )
+            is_cuda() or is_hip()
+        ) and envs.SGLANG_OPT_DFLASH_COMMIT_METADATA.get()
         self._use_aux_graph = (
             is_cuda()
             and get_exec().graph.cuda_graph_config.decode.backend != Backend.DISABLED
@@ -1284,6 +1324,13 @@ class DFlashWorkerV2(BaseSpecWorker):
                         self.draft_model_runner.capture_head_hooks.append(
                             self._draft_sampler.capture_head_hook
                         )
+                elif getattr(
+                    self.draft_model, "requires_draft_sampler_for_graph", False
+                ):
+                    # DSpine publishes refinement tensors during forward. A replay
+                    # cannot refresh that Python state for an out-of-graph sampler.
+                    capture_decode_cuda_graph = False
+            if capture_decode_cuda_graph:
                 runtime = self._megakernel_dflash_runtime
                 if runtime is not None and runtime.draft_graph_tail_hook is not None:
                     self.draft_model_runner.capture_tail_hooks.append(
@@ -1460,7 +1507,16 @@ class DFlashWorkerV2(BaseSpecWorker):
     def _maybe_build_draft_sampler(self):
         def _eager(reason):
             if self._target_tp_rank == 0:
-                logger.info("DFLASH draft greedy head kept eager (reason=%s).", reason)
+                if getattr(self.draft_model, "requires_draft_sampler_for_graph", False):
+                    logger.warning(
+                        "DSpine draft CUDA graph disabled because its sampler must "
+                        "be captured (eager sampler reason: %s).",
+                        reason,
+                    )
+                else:
+                    logger.info(
+                        "DFLASH draft greedy head kept eager (reason=%s).", reason
+                    )
             return None
 
         if envs.SGLANG_DFLASH_EAGER_DRAFT_SAMPLER.get():
@@ -2132,6 +2188,34 @@ class DFlashWorkerV2(BaseSpecWorker):
 
         return int(resolved_id)
 
+    @in_draft_model_scope
+    def refresh_weight_copies(self) -> None:
+        """Re-copy derived weights after an online weight update (the hot-vocab
+        lm_head rows of --speculative-token-map)."""
+        if hasattr(self.draft_model, "refresh_hot_vocab"):
+            self.draft_model.refresh_hot_vocab()
+
+    @in_draft_model_scope
+    def _bind_hot_vocab(self) -> None:
+        token_map = get_spec().speculative_token_map
+        if token_map is None or not hasattr(self.draft_model, "set_hot_vocab"):
+            return
+        from sglang.srt.speculative.spec_utils import load_token_map
+
+        self.draft_model.lm_head = unwrap_lora_layer(
+            self._target_worker.model_runner.model.lm_head
+        )
+        self.draft_model.set_hot_vocab(
+            torch.tensor(load_token_map(token_map)),
+            memory_saver_adapter=self.draft_model_runner.memory_saver_adapter,
+        )
+        if self._target_tp_rank == 0:
+            logger.info(
+                "DFLASH draft candidates restricted to %d hot tokens from %s.",
+                self.draft_model.hot_token_ids.numel(),
+                token_map,
+            )
+
     def _propose_selector_block(
         self,
         *,
@@ -2234,6 +2318,7 @@ class DFlashWorkerV2(BaseSpecWorker):
                 verify_num_draft_tokens=block,
                 cutoff_verify_lens=cutoff_verify_lens,
                 block_verification=self._block_verification,
+                split_group=self._split_accept_group,
             )
         finally:
             # Here, not before the next write: candidate_ids may be a view of a
@@ -2757,11 +2842,29 @@ class DFlashWorkerV2(BaseSpecWorker):
                 ctx_swa_cache_loc=swa_cache_loc,
             )
 
+    def _draft_writes_window_kv(self) -> bool:
+        """Whether a draft layer writes a window sub-pool, at write ids the
+        attention backend bundles per batch rather than the request's token ids."""
+        router = self.draft_model_runner.token_to_kv_pool.layer_router
+        for layer_id in router.layer_ids():
+            kv_layer = router.layer(layer_id)
+            if not kv_layer.plain and not kv_layer.owner:
+                return True
+        return False
+
     @in_draft_model_scope
     def _init_aux_graph_runner(self) -> None:
         target_runner = self.target_worker.model_runner
         decode_bs = sorted(target_runner.decode_cuda_graph_capture_bs)
         if not decode_bs:
+            return
+        if self._draft_writes_window_kv():
+            # The aux graphs hold no sliding-window write ids, and such drafts
+            # append eagerly when serving; capturing would write a window layer
+            # without its ids.
+            logger.info(
+                "DFLASH aux CUDA graphs skipped: the draft writes sliding-window KV"
+            )
             return
         # A verify step holds at most the running limit of this rank; past the
         # largest decode bucket the target decode is eager and so is the append.
@@ -3193,7 +3296,8 @@ class DFlashWorkerV2(BaseSpecWorker):
             )
             self._tp_sync.sync(SpecTpSyncSite.DFLASH_SELECTOR, num_correct_drafts)
             self._tp_sync.sync(SpecTpSyncSite.DFLASH_SELECTOR, bonus_tokens)
-            self._tp_sync.sync(SpecTpSyncSite.DFLASH_SELECTOR, cap_trim_lens)
+            if cutoff_verify_lens is not None:
+                self._tp_sync.sync(SpecTpSyncSite.DFLASH_SELECTOR, cap_trim_lens)
         elif target_predict is None and (
             not sampling_info.facts.all_greedy and is_dflash_sampling_verify_available()
         ):

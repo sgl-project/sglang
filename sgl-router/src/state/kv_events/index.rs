@@ -41,7 +41,7 @@ use super::bootstrap::{
     BootstrapState, BootstrapTracker, PeerRegistry, RankOutcome, VettedSnapshot,
     SNAPSHOT_FETCH_CONNECT_TIMEOUT, SNAPSHOT_FETCH_READ_TIMEOUT,
 };
-use super::discovery::{fetch_event_config, EventConfig};
+use super::discovery::{fetch_event_config_with_mode, EventConfig};
 use super::subscriber::{KvEventSubscriberRegistry, SubKind, WorkerEvent};
 use super::tally::{EventKind, EventTally};
 use super::tree::{HashTree, KvWorkerId, Tiers};
@@ -173,6 +173,10 @@ struct WorkerEntry {
     /// `remove_worker` to know which `(url, dp_rank)` cursors and tree
     /// states to clear.
     dp_ranks: Vec<u32>,
+    /// Whether this worker feeds [`BlockSizeOracle`] and subscribes to
+    /// KV-block events (`false` for PD decode workers, which still keep
+    /// their engine-load stream).
+    subscribe_kv: bool,
 }
 
 /// Ranks whose socket port is representable for a publisher range. This is
@@ -521,10 +525,26 @@ impl KvEventIndex {
     /// config), this is a logged no-op — the worker still routes via the
     /// non-cache-aware policies.
     pub async fn add_worker(&self, worker_url: &str, preresolved: Option<EventConfig>) {
-        let cfg: EventConfig = match preresolved {
-            Some(c) => c,
-            None => match fetch_event_config(worker_url, &self.http).await {
-                Ok(Some(c)) => c,
+        self.add_worker_with_kv(worker_url, preresolved, true).await;
+    }
+
+    /// Like [`Self::add_worker`], with `subscribe_kv = false` for PD decode
+    /// workers: skip [`BlockSizeOracle`] and KV subscriptions, keep the load
+    /// stream. A decode worker runs without a radix cache, so its
+    /// `/server_info` can report a `block_size`/`is_bigram` pair that has
+    /// nothing to do with how the prefill fleet hashes KV blocks; letting it
+    /// seed the oracle (it registers first whenever decode pods come up
+    /// before prefill) locks every prefill worker out of cache-aware routing.
+    pub async fn add_worker_with_kv(
+        &self,
+        worker_url: &str,
+        preresolved: Option<EventConfig>,
+        subscribe_kv: bool,
+    ) {
+        let (cfg, fetched_is_decode): (EventConfig, bool) = match preresolved {
+            Some(c) => (c, false),
+            None => match fetch_event_config_with_mode(worker_url, &self.http).await {
+                Ok(Some(res)) => res,
                 Ok(None) => {
                     info!(
                         worker_url = %worker_url,
@@ -542,31 +562,48 @@ impl KvEventIndex {
                 }
             },
         };
+        let subscribe_kv = subscribe_kv && !fetched_is_decode;
+        if !subscribe_kv
+            && self
+                .workers
+                .lock()
+                .get(worker_url)
+                .is_some_and(|e| e.subscribe_kv)
+        {
+            // Re-registered as a decode worker while tracked as a KV
+            // publisher (a PD role flip): tear the old subscriptions and
+            // tree state down before re-adding it load-only.
+            self.remove_worker(worker_url).await;
+        }
         // Reconcile this worker's `page_size` with the oracle BEFORE
         // any subscriber state is created. The first worker establishes
         // the value; later workers must agree. A mismatch means the
         // router and at least one engine would compute different block
         // hashes for the same prompt, silently destroying cache-aware
-        // routing quality — reject loudly instead.
-        if let Err(err) = self.block_size_oracle.try_set(cfg.block_size) {
-            warn!(
-                worker_url = %worker_url,
-                established_block_size = err.established,
-                worker_block_size = err.candidate,
-                "kv-events: worker page_size disagrees with established block_size; \
-                 skipping worker — cache-aware routing requires every worker to publish \
-                 at the same block size",
-            );
-            return;
+        // routing quality — reject loudly instead. Decode workers are
+        // exempt: they publish no KV blocks, so they neither seed nor have
+        // to match the fleet's hash config.
+        if subscribe_kv {
+            if let Err(err) = self.block_size_oracle.try_set(cfg.block_size) {
+                warn!(
+                    worker_url = %worker_url,
+                    established_block_size = err.established,
+                    worker_block_size = err.candidate,
+                    "kv-events: worker page_size disagrees with established block_size; \
+                     skipping worker — cache-aware routing requires every worker to publish \
+                     at the same block size",
+                );
+                return;
+            }
+            // Seed the bigram flag alongside block_size from `speculative_algorithm`.
+            // It's only a guess: hybrid-SSM workers stay unigram under EAGLE/MTP.
+            // When this router maintains its own tree, the mode observed in the
+            // worker's events overrides it (`observe_hash_mode`). In metadata-only
+            // mode (external indexer) no KV ranks are subscribed, so the pump sees
+            // no events and the guess stays in effect.
+            self.block_size_oracle.set_bigram(cfg.is_bigram);
         }
-        // Seed the bigram flag alongside block_size from `speculative_algorithm`.
-        // It's only a guess: hybrid-SSM workers stay unigram under EAGLE/MTP.
-        // When this router maintains its own tree, the mode observed in the
-        // worker's events overrides it (`observe_hash_mode`). In metadata-only
-        // mode (external indexer) no KV ranks are subscribed, so the pump sees
-        // no events and the guess stays in effect.
-        self.block_size_oracle.set_bigram(cfg.is_bigram);
-        let kv_dp_ranks = if self.maintain_tree {
+        let kv_dp_ranks = if self.maintain_tree && subscribe_kv {
             subscribable_ranks(cfg.port_base, cfg.dp_size)
         } else {
             Vec::new()
@@ -590,15 +627,29 @@ impl KvEventIndex {
         dp_ranks.sort_unstable();
         dp_ranks.dedup();
         if dp_ranks.is_empty() {
-            warn!(
-                worker_url = %worker_url,
-                port_base = cfg.port_base,
-                dp_size = cfg.dp_size,
-                "kv-events: no usable KV or load publisher ranks; skipping worker",
-            );
+            if subscribe_kv {
+                warn!(
+                    worker_url = %worker_url,
+                    port_base = cfg.port_base,
+                    dp_size = cfg.dp_size,
+                    "kv-events: no usable KV or load publisher ranks; skipping worker",
+                );
+            } else {
+                debug!(
+                    worker_url = %worker_url,
+                    "kv-events: decode worker has no load stream; skipping",
+                );
+            }
             return;
         }
-        if self.maintain_tree {
+        if !subscribe_kv {
+            info!(
+                worker_url = %worker_url,
+                dp_size = cfg.dp_size,
+                load_port_base = ?cfg.load_port_base,
+                "kv-events: decode worker; skipping oracle/KV, subscribing only to engine load",
+            );
+        } else if self.maintain_tree {
             info!(
                 worker_url = %worker_url,
                 dp_size = cfg.dp_size,
@@ -647,6 +698,7 @@ impl KvEventIndex {
             worker_url.to_string(),
             WorkerEntry {
                 dp_ranks: dp_ranks.clone(),
+                subscribe_kv,
             },
         );
         if self.maintain_tree && !kv_dp_ranks.is_empty() {
@@ -679,6 +731,15 @@ impl KvEventIndex {
             }
             self.load_subscribers.add_worker(worker_url, &cfg).await;
         }
+    }
+
+    /// Re-apply KV-subscription eligibility after a PD role flip across
+    /// `Decode`: rebuild the worker's subscriptions from a fresh
+    /// `/server_info` fetch, KV-less when it is now a decode worker.
+    pub async fn set_subscribe_kv(&self, worker_url: &str, subscribe_kv: bool) {
+        self.remove_worker(worker_url).await;
+        self.add_worker_with_kv(worker_url, None, subscribe_kv)
+            .await;
     }
 
     /// Whether this worker's ranks enter the bootstrap state machine. Keyed on

@@ -189,6 +189,9 @@ def _prefill_graph_max_tokens(graph_runner: Optional[BaseRunner]) -> int:
 
 
 class EagleDraftWorker(EagleDraftWorkerBase):
+    # A class default: StandaloneDraftWorker skips this __init__.
+    draft_lm_head_nvfp4: bool = False
+
     # Always-present draft dispatch. init_attention_backends resolves it before
     # graph capture; the class default keeps __new__-based test harnesses on stock.
     draft_runtime: eagle_megakernel.EagleDraftRuntime = (
@@ -452,6 +455,37 @@ class EagleDraftWorker(EagleDraftWorkerBase):
             # Share the embedding and lm_head
             self.draft_runner.model.set_embed_and_head(embed, head)
             maybe_share_target_lm_head()
+            self._maybe_quantize_draft_lm_head()
+
+    def _maybe_quantize_draft_lm_head(self):
+        """Give the draft a private NVFP4 lm_head on SM120 Qwen; the target verifies in BF16."""
+        from sglang.srt.speculative.draft_lm_head_nvfp4 import (
+            make_nvfp4_draft_lm_head,
+            nvfp4_draft_lm_head_applies,
+        )
+
+        draft_model = self.draft_runner.model
+        if not nvfp4_draft_lm_head_applies(draft_model.lm_head):
+            return
+        draft_model.lm_head = make_nvfp4_draft_lm_head(
+            draft_model.lm_head,
+            memory_saver_adapter=self.draft_runner.memory_saver_adapter,
+        )
+        self.draft_lm_head_nvfp4 = True
+
+    def refresh_weight_copies(self) -> None:
+        """Re-derive the draft's NVFP4 lm_head from the target's current head."""
+        if not self.draft_lm_head_nvfp4:
+            return
+        from sglang.srt.speculative.draft_lm_head_nvfp4 import (
+            refresh_draft_lm_head_from_target,
+        )
+
+        refresh_draft_lm_head_from_target(
+            head=self.draft_runner.model.lm_head,
+            target_model=self.target_worker.model_runner.model,
+            hot_token_id=self.hot_token_id,
+        )
 
     def _resolve_shared_embed_and_head(self):
         target_runner = self.target_worker.model_runner
@@ -1673,6 +1707,10 @@ class EAGLEWorkerV2(BaseSpecWorker):
             self._draft_worker.draft_extend_attn_backend
             or self._draft_worker.draft_runner.attn_backend,
         )
+
+    def refresh_weight_copies(self) -> None:
+        if self._draft_worker is not None:
+            self._draft_worker.refresh_weight_copies()
 
     def init_attention_backends(self):
         super().init_attention_backends()
