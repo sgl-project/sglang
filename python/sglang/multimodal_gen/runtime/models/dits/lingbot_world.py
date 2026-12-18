@@ -272,9 +272,10 @@ def lingbot_sp_strategy() -> str:
 def _lingbot_merge_lse(o1, l1, o2, l2):
     """Online-softmax merge of two partial attention results."""
     merged = torch.logaddexp(l1, l2)
-    out = o1 * (l1 - merged).exp().unsqueeze(-1) + o2 * (l2 - merged).exp().unsqueeze(
-        -1
-    )
+    safe_merged = torch.where(torch.isneginf(merged), 0.0, merged)
+    out = o1 * (l1 - safe_merged).exp().unsqueeze(-1) + o2 * (
+        l2 - safe_merged
+    ).exp().unsqueeze(-1)
     return out, merged
 
 

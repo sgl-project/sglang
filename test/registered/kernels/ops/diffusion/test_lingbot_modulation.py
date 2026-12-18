@@ -178,5 +178,36 @@ class TestLingBotModulation(CustomTestCase):
         self.assert_norm_dispatch(block._cross_norm_gate)
 
 
+class TestLingBotMergeLse(CustomTestCase):
+    def test_merge_lse_handles_empty_and_preserves_normal_and_nan(self):
+        from sglang.multimodal_gen.runtime.models.dits.lingbot_world import (
+            _lingbot_merge_lse,
+        )
+
+        for dtype in (torch.float32, torch.bfloat16):
+            o1 = torch.zeros((2, 4, 8, 16), dtype=dtype)
+            o2 = torch.zeros((2, 4, 8, 16), dtype=dtype)
+            neg_inf = torch.full((2, 4, 8), float("-inf"), dtype=torch.float32)
+
+            # Both empty (-inf) must yield 0.0 output and -inf merged LSE (no NaN).
+            out, merged = _lingbot_merge_lse(o1, neg_inf, o2, neg_inf)
+            self.assertTrue(torch.equal(out, torch.zeros_like(out)))
+            self.assertTrue(torch.isneginf(merged).all())
+
+            # Chained merge with a populated third shard recovers the populated shard.
+            o3 = torch.randn((2, 4, 8, 16), dtype=dtype)
+            l3 = torch.randn((2, 4, 8), dtype=torch.float32)
+            out2, merged2 = _lingbot_merge_lse(out, merged, o3, l3)
+            torch.testing.assert_close(out2, o3.to(out2.dtype), rtol=1e-5, atol=1e-5)
+            torch.testing.assert_close(merged2, l3, rtol=0, atol=0)
+
+            # Genuine NaN in LSE must still propagate.
+            l_nan = neg_inf.clone()
+            l_nan[0, 0, 0] = float("nan")
+            out_nan, merged_nan = _lingbot_merge_lse(o1, l_nan, o2, neg_inf)
+            self.assertTrue(out_nan[0, 0, 0].isnan().all())
+            self.assertTrue(merged_nan[0, 0, 0].isnan().item())
+
+
 if __name__ == "__main__":
     unittest.main()
