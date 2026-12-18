@@ -2446,8 +2446,28 @@ impl<K: ChildKeyType> UnifiedTreeCore<K> {
         state.phase = InsertPhase::Tail;
     }
 
-    /// Whether an auxiliary component has new device data missing from Host.
+    /// Bitmask of non-base components with non-empty device data on `node_id`.
+    fn device_component_mask_(&self, node_id: NodeIdx_) -> u8 {
+        let node = self.arena.node(node_id);
+        let mut mask = 0u8;
+        for component in &self.components {
+            let ct = component.component_type();
+            if ct != BASE_COMPONENT_TYPE
+                && node.has_device_value(ct)
+                && node.device_value(ct).numel() > 0
+            {
+                mask |= 1u8 << (ct as u8);
+            }
+        }
+        mask
+    }
+
+    /// Whether an auxiliary component has new device data missing from Host or external cache.
     fn needs_incremental_component_backup_(&self, node_id: NodeIdx_) -> bool {
+        if self.enable_external_cache_linker {
+            let stored = self.arena.node(node_id).external_stored_components;
+            return (self.device_component_mask_(node_id) & !stored) != 0;
+        }
         self.components.iter().any(|component| {
             let component_type = component.component_type();
             component_type != BASE_COMPONENT_TYPE
@@ -2455,7 +2475,7 @@ impl<K: ChildKeyType> UnifiedTreeCore<K> {
         })
     }
 
-    /// Check whether the insert target needs a Host backup.
+    /// Check whether the insert target needs a Host or external backup.
     fn should_backup_after_insert_(
         &mut self,
         state: &InsertWalkState<K>,
@@ -2471,10 +2491,17 @@ impl<K: ChildKeyType> UnifiedTreeCore<K> {
         }
 
         let node = self.arena.node(target_node_id);
-        self.enable_hicache
-            && node.backuped()
-            && node.write_through_pending_id.is_none()
-            && self.needs_incremental_component_backup_(target_node_id)
+        if self.enable_hicache {
+            return node.backuped()
+                && node.write_through_pending_id.is_none()
+                && self.needs_incremental_component_backup_(target_node_id);
+        }
+        if self.enable_external_cache_linker {
+            return state.aligned_key_len > state.inserted_len
+                && (node.external_cache_stored || node.write_through_pending_id.is_some())
+                && self.needs_incremental_component_backup_(target_node_id);
+        }
+        false
     }
 
     /// Refresh the LRUs and append the insert backup: a new-leaf write-through,
@@ -2575,6 +2602,9 @@ impl<K: ChildKeyType> UnifiedTreeCore<K> {
             let component = Arc::clone(&self.components[i]);
             component.redistribute_on_node_split(self, new_node_id, child_id);
         }
+        let child_components = self.arena.node(child_id).external_stored_components;
+        let new_mask = self.device_component_mask_(new_node_id);
+        self.arena.node_mut(new_node_id).external_stored_components = child_components & new_mask;
         let replaced = self
             .arena
             .insert_child_edge(parent_id, parent_map_key, new_node_id);
@@ -4020,7 +4050,9 @@ impl<K: ChildKeyType> UnifiedTreeCore<K> {
         // Stored marks describe the store being detached, not the next one.
         if !value {
             for node_id in self.collect_all_nodes_() {
-                self.arena.node_mut(node_id).external_cache_stored = false;
+                let node = self.arena.node_mut(node_id);
+                node.external_cache_stored = false;
+                node.external_stored_components = 0;
             }
         }
         self.enable_external_cache_linker = value;
@@ -5261,22 +5293,34 @@ impl<K: ChildKeyType> UnifiedTreeCore<K> {
         depth
     }
 
-    /// Build transfers for a node with no stored or pending external copy.
+    /// Build external transfers for an unstored node or newly added components.
     pub fn build_external_linker_offload_transfers(
         &self,
         node_id: NodeId,
     ) -> Result<Option<Vec<PoolTransfer>>, NodeAccessError> {
         let node_id = self.arena.resolve(node_id)?;
-        if !Self::needs_external_linker_offload_(self.arena.node(node_id)) {
-            return Ok(None);
-        }
+        let node = self.arena.node(node_id);
+        let include_full = Self::needs_external_linker_offload_(node);
+        let stored_components = node.external_stored_components;
 
-        let transfers = self
+        let transfers: Vec<PoolTransfer> = self
             .components
             .iter()
+            .filter(|component| {
+                let ct = component.component_type();
+                if ct == BASE_COMPONENT_TYPE {
+                    include_full
+                } else {
+                    include_full || (stored_components & (1u8 << (ct as u8))) == 0
+                }
+            })
             .filter_map(|component| component.build_external_linker_offload_transfer(self, node_id))
             .collect();
-        Ok(Some(transfers))
+        if transfers.is_empty() {
+            Ok(None)
+        } else {
+            Ok(Some(transfers))
+        }
     }
 
     fn needs_external_linker_offload_(node: &Node<K>) -> bool {
@@ -5306,7 +5350,10 @@ impl<K: ChildKeyType> UnifiedTreeCore<K> {
             current = parent;
         }
         for node_id in path {
-            self.arena.node_mut(node_id).external_cache_stored = true;
+            let mask = self.device_component_mask_(node_id);
+            let node = self.arena.node_mut(node_id);
+            node.external_cache_stored = true;
+            node.external_stored_components |= mask;
         }
         Ok(())
     }
@@ -5316,16 +5363,29 @@ impl<K: ChildKeyType> UnifiedTreeCore<K> {
         &mut self,
         node_id: NodeId,
     ) -> Result<(), TreeCoreRuntimeError> {
+        self.mark_external_linker_offload_pending_with_mode(node_id, true)
+    }
+
+    /// Publish an accepted full or component-only external offload as pending.
+    pub fn mark_external_linker_offload_pending_with_mode(
+        &mut self,
+        node_id: NodeId,
+        publish_kv: bool,
+    ) -> Result<(), TreeCoreRuntimeError> {
         let node_idx = self.arena.resolve(node_id)?;
-        let node = self.arena.node(node_idx);
-        if !Self::needs_external_linker_offload_(node) {
-            return Err(TreeCoreRuntimeError::InvalidExternalCacheOffloadState {
-                node_id,
-                stored: node.external_cache_stored,
-                pending_id: node.write_through_pending_id,
-            });
+        if publish_kv {
+            let node = self.arena.node(node_idx);
+            if !Self::needs_external_linker_offload_(node) {
+                return Err(TreeCoreRuntimeError::InvalidExternalCacheOffloadState {
+                    node_id,
+                    stored: node.external_cache_stored,
+                    pending_id: node.write_through_pending_id,
+                });
+            }
+            self.arena.node_mut(node_idx).write_through_pending_id = Some(node_id);
         }
-        self.arena.node_mut(node_idx).write_through_pending_id = Some(node_id);
+        let mask = self.device_component_mask_(node_idx);
+        self.arena.node_mut(node_idx).external_stored_components |= mask;
         Ok(())
     }
 
@@ -5336,6 +5396,13 @@ impl<K: ChildKeyType> UnifiedTreeCore<K> {
         ack_id: NodeId,
         success: bool,
     ) -> Result<(), TreeCoreRuntimeError> {
+        if node_ids.is_empty() {
+            if !success {
+                let ack_idx = self.arena.resolve(ack_id)?;
+                self.arena.node_mut(ack_idx).external_stored_components = 0;
+            }
+            return Ok(());
+        }
         let node_indices = node_ids
             .iter()
             .map(|&node_id| self.arena.resolve(node_id))
@@ -5354,6 +5421,9 @@ impl<K: ChildKeyType> UnifiedTreeCore<K> {
             let node = self.arena.node_mut(node_id);
             node.write_through_pending_id = None;
             node.external_cache_stored |= success;
+            if !success {
+                node.external_stored_components = 0;
+            }
         }
         Ok(())
     }

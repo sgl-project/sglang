@@ -1527,9 +1527,11 @@ class UnifiedCacheLinkerWrapper:
             if self._skipped_windows:
                 skipped = {window.pool_name for window in self._skipped_windows}
                 transfers = [t for t in transfers if t.name not in skipped]
+                if not transfers:
+                    continue
             if self.offload_skip_prefix_len:
                 transfers = self._drop_offload_skip_prefix(node_id, transfers)
-                if transfers is None:
+                if not transfers:
                     continue
             self._offload_node(node_id, transfers)
 
@@ -1591,9 +1593,17 @@ class UnifiedCacheLinkerWrapper:
             cache.dec_lock_ref(node_id, lock_params)
             return
 
-        cache.tree_core.mark_external_linker_offload_pending(node_id)
+        publish_kv = any(t.name == PoolName.KV for t in transfers)
+        cache.tree_core.mark_external_linker_offload_pending(
+            node_id, publish_kv=publish_kv
+        )
         self.pending_offloads.append(
-            _PendingOffload(node_id, lock_params, [node_id], time.perf_counter())
+            _PendingOffload(
+                node_id,
+                lock_params,
+                [node_id] if publish_kv else [],
+                time.perf_counter(),
+            )
         )
         self.next_offload_seq += 1
         if self.metrics is not None:
@@ -1607,7 +1617,10 @@ class UnifiedCacheLinkerWrapper:
         self, ack_id: NodeId, old_node_id: NodeId, new_node_ids: list[NodeId]
     ) -> None:
         for index, pending in enumerate(self.pending_offloads):
-            if pending.lock_node_id != ack_id:
+            if (
+                pending.lock_node_id != ack_id
+                or old_node_id not in pending.publish_node_ids
+            ):
                 continue
             publish_node_ids = []
             for node_id in pending.publish_node_ids:

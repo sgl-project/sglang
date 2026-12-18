@@ -264,6 +264,8 @@ pub struct Node<K: ChildKeyType> {
     pub hash_value: Option<Vec<String>>,
     /// Whether this node is available through the direct external-cache linker.
     pub external_cache_stored: bool,
+    /// Bitmask of non-base components stored or in flight in external cache.
+    pub external_stored_components: u8,
     /// Chain-wide logical-page owner rotation, retained across node splits.
     pub rotation_base: Option<i64>,
     /// The in-flight write-through backup's ack id.
@@ -532,6 +534,7 @@ impl<K: ChildKeyType> Node<K> {
             full_host_uuid: None,
             hash_value: Some(Vec::new()),
             external_cache_stored: false,
+            external_stored_components: 0,
             rotation_base: None,
             write_through_pending_id: None,
             write_back_queued: false,
@@ -562,6 +565,7 @@ impl<K: ChildKeyType> Node<K> {
             full_host_uuid: None,
             hash_value: None,
             external_cache_stored: false,
+            external_stored_components: 0,
             rotation_base: None,
             write_through_pending_id: None,
             write_back_queued: false,

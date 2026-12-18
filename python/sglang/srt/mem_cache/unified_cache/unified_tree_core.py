@@ -142,6 +142,7 @@ class UnifiedTreeNode:
         self._tlru_cached_prefix_len = 0
         self._tlru_history_len = 0
         self.external_cache_stored = False
+        self.external_stored_components = 0
         self.priority = priority
         # A device and a host LRU pointer per tree component (`lru_pointer_slot`).
         self.lru_prev: list[UnifiedTreeNode | None] = [None] * (
@@ -644,6 +645,7 @@ class UnifiedTreeCore(UnifiedTreeCoreInterface):
         if not value:
             for node in self._node_arena.values():
                 node.external_cache_stored = False
+                node.external_stored_components = 0
         self._enable_external_cache_linker = value
 
     def is_write_through_compatible(self) -> bool:
@@ -1629,7 +1631,22 @@ class UnifiedTreeCore(UnifiedTreeCoreInterface):
             )
         state.phase = _InsertPhase.TAIL
 
+    def _device_component_mask(self, node: UnifiedTreeNode) -> int:
+        mask = 0
+        for component in self.components:
+            ct = component.component_type
+            if ct == BASE_COMPONENT_TYPE:
+                continue
+            value = node.component_data[ct].value
+            if value is not None and len(value) > 0:
+                mask |= 1 << int(ct)
+        return mask
+
     def _needs_incremental_component_backup(self, node: UnifiedTreeNode) -> bool:
+        if self.enable_external_cache_linker:
+            return bool(
+                self._device_component_mask(node) & ~node.external_stored_components
+            )
         return any(
             component.needs_incremental_backup(node)
             for component in self.components
@@ -1637,7 +1654,7 @@ class UnifiedTreeCore(UnifiedTreeCoreInterface):
         )
 
     def _should_backup_after_insert(self, state: _InsertWalkState) -> bool:
-        """Check whether the insert target needs a Host backup."""
+        """Check whether the insert target needs a Host or external backup."""
         if self.is_write_back:
             return False
         if state.is_new_leaf:
@@ -1648,12 +1665,22 @@ class UnifiedTreeCore(UnifiedTreeCoreInterface):
             )
 
         node = state.target_node
-        return (
-            self.enable_hicache
-            and node.backuped
-            and node.write_through_pending_id is None
-            and self._needs_incremental_component_backup(node)
-        )
+        if self.enable_hicache:
+            return (
+                node.backuped
+                and node.write_through_pending_id is None
+                and self._needs_incremental_component_backup(node)
+            )
+        if self.enable_external_cache_linker:
+            return (
+                state.total_prefix_length > state.params.inserted_len
+                and (
+                    node.external_cache_stored
+                    or node.write_through_pending_id is not None
+                )
+                and self._needs_incremental_component_backup(node)
+            )
+        return False
 
     def _insert_tail_step(self, state: _InsertWalkState) -> None:
         """Refresh the LRUs and append the insert backup: a new-leaf write-through,
@@ -1706,6 +1733,9 @@ class UnifiedTreeCore(UnifiedTreeCoreInterface):
 
         for component in self.components:
             component.redistribute_on_node_split(new_parent=new_node, child=child)
+        new_node.external_stored_components = (
+            child.external_stored_components & self._device_component_mask(new_node)
+        )
         new_node.parent.children[key.child_key(self.page_size)] = new_node
 
         # Buffer-mode dependencies are tracked by the cache, without an ack here.
@@ -3198,19 +3228,25 @@ class UnifiedTreeCore(UnifiedTreeCoreInterface):
     def build_external_linker_offload_transfers(
         self, node_id: NodeId
     ) -> Optional[list[PoolTransfer]]:
-        """Build transfers for a node with no stored or pending external copy."""
+        """Build external transfers for an unstored node or newly added components."""
         node = self.node_by_id(node_id)
-        if not self._needs_external_linker_offload(node):
-            return None
-
+        include_full = self._needs_external_linker_offload(node)
         transfers = []
         for component in self.components:
+            ct = component.component_type
+            if ct == BASE_COMPONENT_TYPE:
+                if not include_full:
+                    continue
+            elif not include_full and (
+                node.external_stored_components & (1 << int(ct))
+            ):
+                continue
             transfer = component.build_external_linker_transfer(
                 LinkerTransferPhase.OFFLOAD, node, None
             )
             if transfer is not None:
                 transfers.append(transfer)
-        return transfers
+        return transfers or None
 
     def mark_external_cache_stored_path(
         self, from_node_id: NodeId, until_node_id: NodeId
@@ -3229,22 +3265,31 @@ class UnifiedTreeCore(UnifiedTreeCoreInterface):
 
         for node in path:
             node.external_cache_stored = True
+            node.external_stored_components |= self._device_component_mask(node)
 
-    def mark_external_linker_offload_pending(self, node_id: NodeId) -> None:
+    def mark_external_linker_offload_pending(
+        self, node_id: NodeId, publish_kv: bool = True
+    ) -> None:
         """Publish an accepted external offload as pending."""
         node = self.node_by_id(node_id)
-        if not self._needs_external_linker_offload(node):
-            raise AssertionError(
-                f"invalid external offload state for node {node_id}: "
-                f"stored={node.external_cache_stored}, "
-                f"pending={node.write_through_pending_id}"
-            )
-        node.write_through_pending_id = node_id
+        if publish_kv:
+            if not self._needs_external_linker_offload(node):
+                raise AssertionError(
+                    f"invalid external offload state for node {node_id}: "
+                    f"stored={node.external_cache_stored}, "
+                    f"pending={node.write_through_pending_id}"
+                )
+            node.write_through_pending_id = node_id
+        node.external_stored_components |= self._device_component_mask(node)
 
     def finish_external_linker_offload(
         self, node_ids: Sequence[NodeId], ack_id: NodeId, success: bool
     ) -> None:
         """Finalize external-store state for an offload and its split fragments."""
+        if not node_ids:
+            if not success:
+                self.node_by_id(ack_id).external_stored_components = 0
+            return
         nodes = [self.node_by_id(node_id) for node_id in node_ids]
         for node_id, node in zip(node_ids, nodes):
             if node.write_through_pending_id != ack_id:
@@ -3257,6 +3302,8 @@ class UnifiedTreeCore(UnifiedTreeCoreInterface):
         for node in nodes:
             node.write_through_pending_id = None
             node.external_cache_stored |= success
+            if not success:
+                node.external_stored_components = 0
 
     def finish_write_through(self, node_ids: list[NodeId], ack_id: int) -> None:
         """Clear the write-through-pending mark (when it matches ack_id) and record the

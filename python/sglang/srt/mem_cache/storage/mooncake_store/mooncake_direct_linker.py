@@ -988,15 +988,17 @@ class MooncakeDirectLinker(UnifiedCacheLinker):
     def offload(
         self, transfers: list[PoolTransfer], session_id: str | None = None
     ) -> bool:
-        expanded = self.pool_group.resolve_transfers(transfers, allow_partial=True)
+        expanded = self.pool_group.resolve_transfers(
+            transfers, allow_partial=True, allow_missing_kv=True
+        )
         if not expanded:
             return False
         self.freeze_gc_once()
         # A rank that writes none of these pools still ACKs through the queue,
         # so completions stay in offload order on every rank.
         expanded = [t for t in expanded if t.name in self.offload_pools]
-        kv = next(transfer for transfer in transfers if transfer.name == PoolName.KV)
-        tokens = len(kv.keys) * self.page_size
+        kv = next((t for t in transfers if t.name == PoolName.KV), None)
+        tokens = len(kv.keys) * self.page_size if kv is not None else 0
         ready = self.record_transfer_ready()
         self.offload_queue.put((expanded, tokens, ready, session_id))
         return True
