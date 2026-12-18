@@ -790,6 +790,15 @@ def _pad_mha_prefill_kv_indices(kv_indices: torch.Tensor) -> torch.Tensor:
     return torch.cat([kv_indices, pad])
 
 
+def _unified_attention_left_window(
+    left_distance: int, model_type: Optional[str]
+) -> tuple[int, int]:
+    if model_type in ("gemma4", "gemma4_text", "gemma4_assistant"):
+        # Gemma 4 has already converted the token count to an inclusive distance.
+        return (left_distance, 0)
+    return (left_distance - 1, 0)
+
+
 def _unified_extend_q(q: torch.Tensor, num_heads: int, head_dim: int) -> torch.Tensor:
     """q as unified_attention's (tokens, heads, head_dim) input, without a copy when possible.
 
@@ -822,6 +831,7 @@ class AiterAttnBackend(AttentionBackend):
     # (test_aiter_fp8_kv_scales_paths.py).
     deterministic_prefill_max_q: Optional[int] = None
     use_muse_attention_paths: bool = False
+    _unified_window_model_type: Optional[str] = None
     muse_extend_fp8_q: bool = False
     muse_extend_swa_gluon: bool = False
     muse_extend_gfx1250: bool = False
@@ -841,6 +851,9 @@ class AiterAttnBackend(AttentionBackend):
         from sglang.kernels.ops.attention.extend_attention import extend_attention_fwd
 
         self.input_dtype = model_runner.model_config.dtype
+        self._unified_window_model_type = getattr(
+            model_runner.model_config.hf_config, "model_type", None
+        )
 
         self.page_size = get_schedule().page_size
 
@@ -2082,12 +2095,12 @@ class AiterAttnBackend(AttentionBackend):
                 forward_batch.extend_seq_lens.to(torch.int32), dim=0
             )
 
-        # unified_attention uses (left, right) window = (window-1, 0), NOT the
-        # CK convention (window, -1). Match the decode path (`de_window`).
         uni_window = (-1, -1)
         pt = page_table
         if layer.sliding_window_size is not None and layer.sliding_window_size > -1:
-            uni_window = (layer.sliding_window_size - 1, 0)
+            uni_window = _unified_attention_left_window(
+                layer.sliding_window_size, self._unified_window_model_type
+            )
             if swa_page_table is not None:
                 pt = swa_page_table
 
@@ -5413,7 +5426,9 @@ class AiterAttnBackend(AttentionBackend):
                         layer.sliding_window_size is not None
                         and layer.sliding_window_size > -1
                     ):
-                        window_size = (layer.sliding_window_size - 1, 0)
+                        window_size = _unified_attention_left_window(
+                            layer.sliding_window_size, self._unified_window_model_type
+                        )
                         if self.forward_metadata.swa_page_table is not None:
                             page_table = self.forward_metadata.swa_page_table
 
@@ -5614,7 +5629,9 @@ class AiterAttnBackend(AttentionBackend):
                     layer.sliding_window_size is not None
                     and layer.sliding_window_size > -1
                 ):
-                    de_window = (layer.sliding_window_size - 1, 0)
+                    de_window = _unified_attention_left_window(
+                        layer.sliding_window_size, self._unified_window_model_type
+                    )
                     if swa_page_table is not None:
                         pt = swa_page_table
                 kv_indptr = self.forward_metadata.kv_indptr
@@ -6135,7 +6152,9 @@ class AiterAttnBackend(AttentionBackend):
                     layer.sliding_window_size is not None
                     and layer.sliding_window_size > -1
                 ):
-                    window_size = (layer.sliding_window_size - 1, 0)
+                    window_size = _unified_attention_left_window(
+                        layer.sliding_window_size, self._unified_window_model_type
+                    )
                     if self.forward_metadata.swa_page_table is not None:
                         page_table = self.forward_metadata.swa_page_table
 
