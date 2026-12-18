@@ -1444,7 +1444,7 @@ class ModelRunner:
         from sglang.srt.layers.quantization.unquant import UnquantizedLinearMethod
 
         dcp_group = get_parallel().dcp_group
-        if dcp_group.world_size <= 1:
+        if dcp_group.world_size <= 1 or (_is_npu and self.is_draft_worker):
             return
         if _is_npu:
             from sglang.srt.hardware_backend.npu.attention import dcp as npu_dcp
@@ -1452,9 +1452,6 @@ class ModelRunner:
                 NPUFusedMLAPreprocess,
                 is_mla_preprocess_enabled,
             )
-
-            if self.is_draft_worker:
-                return
 
         use_mla_preprocess = _is_npu and is_mla_preprocess_enabled()
         fp8_dtypes = (torch.float8_e4m3fn, torch.float8_e4m3fnuz)
@@ -1475,22 +1472,34 @@ class ModelRunner:
             if (
                 not getattr(m, "supports_dcp_replicated_q_proj", False)
                 or m.w_kc is None
-            ):
-                continue
-            qp = m.q_b_proj if m.has_q_b_proj else m.q_proj
-            if _is_npu:
-                if (
+                or (_is_npu and m.w_kc.dtype not in (torch.bfloat16, torch.float16))
+                or (
                     use_mla_preprocess
                     and not npu_dcp.can_replicate_q_with_mla_preprocess(m)
-                ):
+                )
+            ):
+                continue
+
+            qp = m.q_b_proj if m.has_q_b_proj else m.q_proj
+            if isinstance(qp.quant_method, UnquantizedLinearMethod):
+                gather_quantized_q = None
+            elif _is_block_fp8(qp):
+                gather_quantized_q = _gather_block_fp8_linear
+            elif _is_npu:
+                if not npu_dcp.is_modelslim_dynamic_int8(qp):
                     continue
-                if m.w_kc.dtype not in (torch.bfloat16, torch.float16):
-                    continue
+                gather_quantized_q = npu_dcp.gather_modelslim_q_proj
+            else:
+                logger.warning("dcp_replicate_q_proj: skipping unsupported q-proj")
+                continue
+
             w_kc = absorb_weight_16bit(m.w_kc, m.w_scale)
             if w_kc is None:
                 logger.warning("dcp_replicate_q_proj: skipping unsupported w_kc")
                 continue
-            if isinstance(qp.quant_method, UnquantizedLinearMethod):
+            if gather_quantized_q is not None:
+                m.q_b_proj_qrep = gather_quantized_q(qp, dcp_group)
+            else:
                 local = qp.weight.data
                 m.q_b_proj_qrep_weight = dcp_group.all_gather(local.contiguous(), dim=0)
                 # Keep local ND for prefill when MLAProlog will pack the replica.
@@ -1500,15 +1509,6 @@ class ModelRunner:
                     rows = local.shape[0]
                     r = dcp_group.rank_in_group
                     qp.weight.data = m.q_b_proj_qrep_weight[r * rows : (r + 1) * rows]
-            elif _is_block_fp8(qp):
-                m.q_b_proj_qrep = _gather_block_fp8_linear(qp, dcp_group)
-            elif _is_npu:
-                m.q_b_proj_qrep = npu_dcp.gather_modelslim_q_proj(qp, dcp_group)
-                if m.q_b_proj_qrep is None:
-                    continue
-            else:
-                logger.warning("dcp_replicate_q_proj: skipping unsupported q-proj")
-                continue
             m.w_kc_qrep = dcp_group.all_gather(w_kc, dim=0)
             if not _is_npu:
                 w_vc = absorb_weight_16bit(m.w_vc, m.w_scale)

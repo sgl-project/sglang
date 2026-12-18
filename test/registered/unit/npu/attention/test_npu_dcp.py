@@ -262,7 +262,7 @@ class TestNpuDcpReplicatedQ(CustomTestCase):
                 self.assertEqual(proj.weight.data_ptr(), expected.data_ptr())
                 self.assertTrue(self.layer.q_b_proj_qrep_weight.is_contiguous())
 
-    def test_unsupported_layers_skip_collectives(self):
+    def test_unsupported_layers_skip_kc_copy_and_collectives(self):
         self._prepare(draft=True)
         self._prepare(mlapo=True)
         for obj, field, value in (
@@ -271,8 +271,13 @@ class TestNpuDcpReplicatedQ(CustomTestCase):
             (self.proj, "scheme", None),
             (self.proj.scheme, "is_dynamic", False),
         ):
-            with self.subTest(field=field), patch.object(obj, field, value):
+            with (
+                self.subTest(field=field),
+                patch.object(obj, field, value),
+                patch.object(self.layer.w_kc, "contiguous") as kc_copy,
+            ):
                 self._prepare()
+                kc_copy.assert_not_called()
                 self.assertIsNone(self.layer.w_kc_qrep)
         self.group.all_gather.assert_not_called()
 

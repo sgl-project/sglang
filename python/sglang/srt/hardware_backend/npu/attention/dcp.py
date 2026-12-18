@@ -16,7 +16,7 @@ def get_mla_dcp_backend(backend):
     return getattr(backend, "full_attn_backend", backend)
 
 
-def _is_modelslim_dynamic_int8(proj) -> bool:
+def is_modelslim_dynamic_int8(proj) -> bool:
     from sglang.srt.layers.quantization.modelslim.schemes import ModelSlimW8A8Int8
 
     scheme = getattr(proj, "scheme", None)
@@ -35,15 +35,12 @@ def can_replicate_q_with_mla_preprocess(m) -> bool:
             q_b.weight.dtype in (torch.bfloat16, torch.float16)
             and qkv_a.weight.dtype == q_b.weight.dtype
         )
-    return _is_modelslim_dynamic_int8(qkv_a) and _is_modelslim_dynamic_int8(q_b)
+    return is_modelslim_dynamic_int8(qkv_a) and is_modelslim_dynamic_int8(q_b)
 
 
-def gather_modelslim_q_proj(proj, group) -> torch.nn.Module | None:
+def gather_modelslim_q_proj(proj, group) -> torch.nn.Module:
     """Gather a dynamic INT8 projection and its per-output-channel scales."""
     from sglang.srt.hardware_backend.npu.utils import npu_format_cast
-
-    if not _is_modelslim_dynamic_int8(proj):
-        return None
 
     # ProcessGroupHCCL restores ND before gathering the [in, out] weights.
     # clone() clears the 3-D storage descriptor left by the gather's reshape.
