@@ -68,8 +68,12 @@ from sglang.srt.mem_cache.memory_pool import (
     MHATokenToKVPool,
     window_write_locs,
 )
+from sglang.srt.model_executor.cuda_graph_config import Backend
 from sglang.srt.model_executor.forward_batch_info import ForwardBatch
 from sglang.srt.model_executor.forward_mode import ForwardMode
+from sglang.srt.model_executor.runner_utils.prefill_graph import (
+    is_in_prefill_graph_scope,
+)
 from sglang.srt.runtime_context import (
     get_buffer,
     get_exec,
@@ -430,6 +434,22 @@ class TRTLLMHAAttnBackend(FlashInferAttnBackend):
         self._encoder_only_reads_swa = self._encoder_only_reads_window_table(
             model_runner.model
         )
+        self.prefill_cuda_graph_swa_out_cache_loc: Optional[torch.Tensor] = None
+        if prefill_is_trtllm_mha and self._swa_kv_pool is not None:
+            prefill_cg = get_exec().graph.cuda_graph_config.prefill
+            if (
+                prefill_cg.backend != Backend.DISABLED
+                and prefill_cg.bs
+                and not get_exec().overlap.enable_two_batch_overlap
+            ):
+                from sglang.srt.model_executor.runner.prefill_cuda_graph_runner import (
+                    get_prefill_num_tokens_to_capture,
+                )
+
+                max_tokens = max(get_prefill_num_tokens_to_capture(prefill_cg.bs))
+                self.prefill_cuda_graph_swa_out_cache_loc = torch.zeros(
+                    max_tokens, dtype=torch.int64, device=self.device
+                )
 
         # Static page-table width (upper bound). The CUDA-graph path builds the
         # page table on-device sized to this constant, so it never reads a runtime
@@ -927,6 +947,26 @@ class TRTLLMHAAttnBackend(FlashInferAttnBackend):
                 "fused draft has ENCODER_ONLY layers on both the window and full bands."
             )
         return on_window == {True}
+
+    def get_fused_kv_store_cache_loc(
+        self,
+        layer: RadixAttention,
+        forward_batch: ForwardBatch,
+    ) -> Optional[torch.Tensor]:
+        """Return a stable cache write-slot tensor for fused KV store, or None."""
+        if (
+            self._swa_kv_pool is not None
+            and self._is_window_layer(layer)
+            and (
+                self.forward_metadata.swa_out_cache_loc is None
+                or (
+                    is_in_prefill_graph_scope()
+                    and self.prefill_cuda_graph_swa_out_cache_loc is None
+                )
+            )
+        ):
+            return None
+        return self._get_layer_cache_loc(layer, forward_batch)
 
     def _get_layer_cache_loc(
         self,
@@ -1818,9 +1858,23 @@ class TRTLLMHAAttnBackend(FlashInferAttnBackend):
 
         # int64 scatter index (unlike the int32 read page table above).
         if self.use_sliding_window_kv_pool and forward_batch.out_cache_loc is not None:
-            metadata.swa_out_cache_loc = self.runner_ids.write_ids(
+            swa_ids = self.runner_ids.write_ids(
                 forward_batch, IdSpaceKind.SLIDING_WINDOW
             )
+            buf = self.prefill_cuda_graph_swa_out_cache_loc
+            if (
+                swa_ids is not None
+                and buf is not None
+                and (
+                    forward_batch.forward_mode.is_extend()
+                    or forward_batch.forward_mode.is_mixed()
+                )
+                and swa_ids.shape[0] <= buf.shape[0]
+            ):
+                n = swa_ids.shape[0]
+                buf[:n].copy_(swa_ids)
+                swa_ids = buf[:n]
+            metadata.swa_out_cache_loc = swa_ids
 
         self.forward_metadata = metadata
 
