@@ -201,7 +201,6 @@ class TestSpecTopk1Triton(CustomTestCase):
         self.assertEqual(topk_index.shape, (0, 1))
         self.assertEqual(draft_tokens.numel(), 0)
 
-
     def test_draft_topk1_postprocess_with_hot_token_id_and_draft_column(self):
         for hot_dtype in (torch.int32, torch.int64):
             with self.subTest(hot_dtype=hot_dtype):
@@ -234,20 +233,18 @@ class TestSpecTopk1Triton(CustomTestCase):
                     hot_token_id=hot_token_id,
                 )
 
-                torch.testing.assert_close(
-                    topk_index, expected_mapped, rtol=0, atol=0
-                )
+                torch.testing.assert_close(topk_index, expected_mapped, rtol=0, atol=0)
                 torch.testing.assert_close(
                     topk_p, torch.ones_like(topk_p), rtol=0, atol=0
                 )
                 expected_draft = torch.full_like(draft_tokens, -1)
                 expected_draft[:, 3] = expected_mapped[:, 0]
-                torch.testing.assert_close(
-                    draft_tokens, expected_draft, rtol=0, atol=0
-                )
+                torch.testing.assert_close(draft_tokens, expected_draft, rtol=0, atol=0)
                 torch.testing.assert_close(
                     positions,
-                    torch.arange(1, batch_size + 1, dtype=torch.long, device=self.device),
+                    torch.arange(
+                        1, batch_size + 1, dtype=torch.long, device=self.device
+                    ),
                     rtol=0,
                     atol=0,
                 )

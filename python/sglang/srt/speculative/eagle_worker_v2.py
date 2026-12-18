@@ -894,11 +894,7 @@ class EagleDraftWorker(EagleDraftWorkerBase):
         # every subsequent column. Other topk=1 paths retain the token list and
         # assemble it with one final cat instead of launching a copy per step.
         draft_tokens_topk1 = None
-        if (
-            topk1_chain_fits
-            and (_is_cuda or _is_hip)
-            and not needs_draft_probs
-        ):
+        if topk1_chain_fits and (_is_cuda or _is_hip) and not needs_draft_probs:
             draft_tokens_topk1 = torch.empty(
                 (topk_index.shape[0], self.speculative_num_steps),
                 dtype=torch.long,
