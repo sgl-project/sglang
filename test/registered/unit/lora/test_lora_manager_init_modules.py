@@ -235,6 +235,41 @@ class TestNativeRoutedExperts(CustomTestCase):
             manager.init_lora_modules()
         return manager
 
+    def test_mixtral_up_without_gate_packs_zero_gate_slice(self):
+        """A gated expert has no gate_up_proj child, but still needs both slices."""
+        model = torch.nn.Module()
+        model.model = torch.nn.Module()
+        layer = torch.nn.Module()
+        model.model.layers = torch.nn.ModuleList([layer])
+        layer.block_sparse_moe = torch.nn.Module()
+        experts = layer.block_sparse_moe.experts = _RoutedMoE()
+        experts.num_experts = 8
+        adapter = LoRAAdapter(
+            uid="mixtral",
+            config=LoRAConfig.from_dict(
+                dict(
+                    peft_type="LORA",
+                    r=2,
+                    lora_alpha=2,
+                    target_modules=r".*\.experts\.7\.(up|down)_proj",
+                )
+            ),
+            base_hf_config=SimpleNamespace(num_hidden_layers=1),
+            load_config=None,
+            lora_backend=None,
+            base_model=model,
+        )
+        prefix = "model.layers.0.block_sparse_moe.experts.7."
+        factors = {"A": torch.ones(2, 8), "B": torch.ones(4, 2)}
+        adapter.initialize_weights_from_tensors(
+            {f"{prefix}up_proj.lora_{k}.weight": v for k, v in factors.items()}
+        )
+        for name, up in factors.items():
+            torch.testing.assert_close(
+                adapter.layers[0].weights[f"{prefix}gate_up_proj.lora_{name}.weight"],
+                torch.cat((torch.zeros_like(up), up)),
+            )
+
     def test_native_routed_experts_do_not_overwrite_hidden_states(self):
         """Native experts preserve hidden states when a shared expert uses LoRA."""
         with_shared_lora, without_shared_lora = _RoutedMoE(), _RoutedMoE()

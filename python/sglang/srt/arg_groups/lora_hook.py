@@ -245,7 +245,7 @@ def _routed_expert_module_names(model_config: Any) -> Iterator[str]:
                 yield f"{base}.{expert}.{proj}"
 
 
-def _regex_targets_routed_experts(pattern: str, model_config: Any) -> bool:
+def _matching_expert_names(pattern: str, model_config: Any) -> Iterator[str]:
     regex = re.compile(pattern)
     # Multimodal wrappers nest the text model under `language_model.`.
     prefixes = (
@@ -253,11 +253,9 @@ def _regex_targets_routed_experts(pattern: str, model_config: Any) -> bool:
         if model_config.hf_config is model_config.hf_text_config
         else ("", "language_model.")
     )
-    return any(
-        regex.fullmatch(prefix + name)
-        for name in _routed_expert_module_names(model_config)
-        for prefix in prefixes
-    )
+    for name in _routed_expert_module_names(model_config):
+        if any(regex.fullmatch(prefix + name) for prefix in prefixes):
+            yield name
 
 
 def _targets_routed_experts(cfg: Any, model_config: Any) -> bool:
@@ -268,8 +266,15 @@ def _targets_routed_experts(cfg: Any, model_config: Any) -> bool:
         for path in _adapter_paths(cfg.lora_paths):
             target = load_adapter_config(path).get("target_modules") or []
             if isinstance(target, str) and target not in ("all", "all-linear"):
-                if _regex_targets_routed_experts(target, model_config):
-                    return True
+                # A wildcard for a shared expert can also match a packed expert
+                # name. Only numbered experts identify routed weights on their own.
+                packed = set()
+                for name in _matching_expert_names(target, model_config):
+                    _, parent, proj = name.rsplit(".", 2)
+                    if parent != "experts":
+                        return True
+                    packed.add(proj)
+                names |= get_normalized_target_modules(packed)
                 continue
             names |= get_normalized_target_modules(target)
     return "all" in names or {"gate_up_proj", "down_proj"} <= names

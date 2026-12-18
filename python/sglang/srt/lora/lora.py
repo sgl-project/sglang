@@ -555,15 +555,19 @@ class LoRAAdapter(nn.Module):
                     repeat_dims[ndim - 2] = 2
                     weights[gate_up_name] = weights[gate_up_name].repeat(*repeat_dims)
                 # else: no-op as LoRA B weight is already stacked.
-        # Orphan up_proj weights stay as-is when the base has a standalone up_proj
-        # (non-gated MLP); a fused gate_up_proj gets a zero gate slice.
-        if (
-            "up_proj" in self._base_leaf_names
-            or "gate_up_proj" not in self._base_leaf_names
-        ):
-            return
+        # FusedMoE has no gate_up_proj child. Its per-layer gating determines
+        # the expert buffer layout independently of the dense MLPs.
+        fused_mlp = (
+            "gate_up_proj" in self._base_leaf_names
+            and "up_proj" not in self._base_leaf_names
+        )
         for up_name in [name for name in weights if ".up_proj." in name]:
-            if self._is_non_gated_moe_weight(up_name):
+            if _ROUTED_EXPERT_PATTERN.search(up_name):
+                if not self._moe_is_gated_by_layer.get(
+                    get_layer_id(up_name), fused_mlp
+                ):
+                    continue
+            elif not fused_mlp:
                 continue
             up = weights.pop(up_name)
             weights[up_name.replace(".up_proj.", ".gate_up_proj.")] = torch.cat(

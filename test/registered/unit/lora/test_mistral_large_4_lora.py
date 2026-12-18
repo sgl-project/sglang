@@ -526,6 +526,8 @@ class TestMistralLarge4LoRA(CustomTestCase):
         for target, want in (
             (r"^model\.layers\.30\.mlp\.experts\.7\.gate_up_proj$", True),
             (r"^model\.layers\.30\.mlp\.experts\.(gate|up|down)_proj$", True),
+            (r"^model\.layers\.\d+\.mlp\.[^.]+\.down_proj$", False),
+            (r"^model\.layers\.\d+\.mlp\.[^.]+\.(up|down)_proj$", True),
             (TRL_REGEX, False),
             (r"^model\.layers\.\d+\.mlp\.experts\.\d+\.gate_proj$", True),
             (r"^model\.layers\.30\.mlp\.experts\.7\.(gate|up|down)_proj$", True),
