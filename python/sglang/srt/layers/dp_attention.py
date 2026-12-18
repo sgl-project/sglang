@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import functools
 import logging
+import math
 from enum import IntEnum, auto
 from typing import TYPE_CHECKING, List, Optional, Sequence, Tuple
 
@@ -1553,14 +1554,27 @@ def attn_tp_all_gather_into_tensor(output: torch.Tensor, input: torch.Tensor):
     if not is_npu():
         return group.all_gather_into_tensor(output, input)
 
+    original = output
     max_bytes = envs.SGLANG_NPU_ATTN_TP_ALLGATHER_MAX_BYTES.get()
     tp_size = parallel.attn_tp_size
     local_rows = input.shape[0] if input.ndim else 0
 
     if max_bytes <= 0 or tp_size <= 1 or local_rows == 0:
-        return group.all_gather_into_tensor(output, input)
+        group.all_gather_into_tensor(output, input)
+        return output
 
     expected_rows = local_rows * tp_size
+
+    # The collective only checks element counts, and callers may preallocate
+    # the leading TP dim explicitly, e.g. [tp, rows, width]. That buffer is the
+    # same rank-major layout as [tp * rows, width], so view it as rows.
+    row_shape = (expected_rows, *input.shape[1:])
+    if (
+        output.is_contiguous()
+        and output.ndim > input.ndim
+        and output.numel() == math.prod(row_shape)
+    ):
+        output = output.view(row_shape)
 
     if (
         output.ndim != input.ndim
@@ -1587,7 +1601,7 @@ def attn_tp_all_gather_into_tensor(output: torch.Tensor, input: torch.Tensor):
 
     if chunk_rows >= local_rows:
         group.all_gather_into_tensor(target, input)
-        return output
+        return original
 
     # One reusable scratch allocation for all chunks of this call.
     scratch = torch.empty(
@@ -1613,7 +1627,7 @@ def attn_tp_all_gather_into_tensor(output: torch.Tensor, input: torch.Tensor):
             src = gathered.narrow(0, rank * n_rows, n_rows)
             dst.copy_(src)
 
-    return output
+    return original
 
 
 def attn_cp_all_gather_into_tensor(output: torch.Tensor, input: torch.Tensor):
