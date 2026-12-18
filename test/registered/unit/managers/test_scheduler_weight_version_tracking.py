@@ -431,6 +431,31 @@ class TestWeightUpdateSession(_WeightUpdaterManagerTestBase):
                 load_of(target).assert_called_once()
                 self.assertEqual(draft.weight_updater.mock_calls, [])
 
+    def test_a_direct_load_without_a_selector_is_checked_as_a_draft_only_write(self):
+        """In a draft-only session a load without a selector writes only the draft,
+        so a direct write of a weight the draft derives from the target is refused."""
+        target, draft = _runner(), _runner()
+        derived = nn.Parameter(torch.zeros(2, 2), requires_grad=False)
+        derived.derived_weight_copy = True
+        draft.model = nn.Module()
+        draft.model.lm_head = nn.Module()
+        draft.model.lm_head.weight = derived
+        manager = self._manager(target, draft)
+        manager._session = _WeightUpdateSession(selector="draft")
+        manager.tp_worker.deserialize_own_rank = lambda payloads: [
+            ("lm_head.weight", torch.zeros(2, 2))
+        ]
+
+        output = manager.update_weights_from_tensor(
+            UpdateWeightsFromTensorReqInput(
+                serialized_named_tensors=[b""], load_format="direct"
+            )
+        )
+
+        self.assertFalse(output.success)
+        self.assertIn("derived from the target weights", output.message)
+        draft.weight_updater.update_weights_from_tensor.assert_not_called()
+
     def test_a_load_cannot_select_runners_the_session_did_not_open(self):
         """end finalizes only the session's runners, so a load into another one
         would leave it unfinalized; the refusal comes before any receive."""
