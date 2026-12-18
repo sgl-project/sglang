@@ -592,16 +592,12 @@ class MuseSpark1xAttention(nn.Module):
             and forward_batch.out_cache_loc is not None
             and (
                 forward_batch.forward_mode.is_decode()
-                or forward_batch.forward_mode.is_target_verify()
                 or forward_batch.forward_mode.is_extend()
-                or forward_batch.forward_mode.is_mixed()
             )
             and not is_cp_active(forward_batch)
         ):
             return None
-        cache_loc = backend.get_fused_kv_store_cache_loc(self.attn, forward_batch)
-        if cache_loc is None:
-            return None
+        cache_loc = backend._get_layer_cache_loc(self.attn, forward_batch)
         k_cache = pool.layer_router.read(self.layer_idx).key()
         v_cache = pool.layer_router.read(self.layer_idx).value()
         if k_cache.dim() == 4:

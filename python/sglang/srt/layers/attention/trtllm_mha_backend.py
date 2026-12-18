@@ -71,9 +71,6 @@ from sglang.srt.mem_cache.memory_pool import (
 from sglang.srt.model_executor.cuda_graph_config import Backend
 from sglang.srt.model_executor.forward_batch_info import ForwardBatch
 from sglang.srt.model_executor.forward_mode import ForwardMode
-from sglang.srt.model_executor.runner_utils.prefill_graph import (
-    is_in_prefill_graph_scope,
-)
 from sglang.srt.runtime_context import (
     get_buffer,
     get_exec,
@@ -434,14 +431,13 @@ class TRTLLMHAAttnBackend(FlashInferAttnBackend):
         self._encoder_only_reads_swa = self._encoder_only_reads_window_table(
             model_runner.model
         )
+        # Static SWA write-slot buffer for breakable prefill CUDA graphs, which
+        # capture and replay through init_forward_metadata rather than the
+        # decode graph path.
         self.prefill_cuda_graph_swa_out_cache_loc: Optional[torch.Tensor] = None
-        if prefill_is_trtllm_mha and self._swa_kv_pool is not None:
+        if not skip_prefill and self._swa_kv_pool is not None:
             prefill_cg = get_exec().graph.cuda_graph_config.prefill
-            if (
-                prefill_cg.backend != Backend.DISABLED
-                and prefill_cg.bs
-                and not get_exec().overlap.enable_two_batch_overlap
-            ):
+            if prefill_cg.backend != Backend.DISABLED and prefill_cg.bs:
                 from sglang.srt.model_executor.runner.prefill_cuda_graph_runner import (
                     get_prefill_num_tokens_to_capture,
                 )
@@ -947,26 +943,6 @@ class TRTLLMHAAttnBackend(FlashInferAttnBackend):
                 "fused draft has ENCODER_ONLY layers on both the window and full bands."
             )
         return on_window == {True}
-
-    def get_fused_kv_store_cache_loc(
-        self,
-        layer: RadixAttention,
-        forward_batch: ForwardBatch,
-    ) -> Optional[torch.Tensor]:
-        """Return a stable cache write-slot tensor for fused KV store, or None."""
-        if (
-            self._swa_kv_pool is not None
-            and self._is_window_layer(layer)
-            and (
-                self.forward_metadata.swa_out_cache_loc is None
-                or (
-                    is_in_prefill_graph_scope()
-                    and self.prefill_cuda_graph_swa_out_cache_loc is None
-                )
-            )
-        ):
-            return None
-        return self._get_layer_cache_loc(layer, forward_batch)
 
     def _get_layer_cache_loc(
         self,
@@ -1865,13 +1841,10 @@ class TRTLLMHAAttnBackend(FlashInferAttnBackend):
             if (
                 swa_ids is not None
                 and buf is not None
-                and (
-                    forward_batch.forward_mode.is_extend()
-                    or forward_batch.forward_mode.is_mixed()
-                )
                 and swa_ids.shape[0] <= buf.shape[0]
             ):
                 n = swa_ids.shape[0]
+                buf[n:].zero_()
                 buf[:n].copy_(swa_ids)
                 swa_ids = buf[:n]
             metadata.swa_out_cache_loc = swa_ids
