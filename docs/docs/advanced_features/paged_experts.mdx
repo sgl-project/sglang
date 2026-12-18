@@ -44,8 +44,8 @@ static memory holds as many experts per layer (K) as fit; the log names the K it
 would change it. See [Choosing K](#choosing-k) to trade context or concurrency for resident
 experts, or to set K yourself.
 
-The default CUDA graphs stay on: decode graphs are captured up to `K // top_k` concurrent
-requests, and breakable prefill graphs run the paged MoE layers as eager breaks.
+For ordinary decode, the default CUDA graphs cover up to `K // top_k` concurrent requests.
+Breakable prefill graphs run the paged MoE layers as eager breaks.
 
 ## Related Parameters
 
@@ -87,7 +87,10 @@ requests, and breakable prefill graphs run the paged MoE layers as eager breaks.
 - **Single GPU:** tensor, expert, pipeline and data parallelism, EPLB, fused shared experts
   (use `--disable-shared-experts-fusion`) and `--enable-fused-moe-sum-all-reduce` are rejected
   at startup.
-- **Speculative decoding** is rejected at startup.
+- **Speculative decoding** supports the built-in single-layer Qwen4 NEXTN draft at the same
+  checkpoint and revision as the target. Set an explicit resident count, speculative top-k
+  of one, and a fixed draft width. The target and draft expert weights must fit in pinned
+  host memory. An explicit `--paged-experts-host-memory-gb` budget covers both models.
 - **Load formats:** `--load-format auto` (the default), `safetensors`, `pt`, `npcache`,
   `mistral`, `fastsafetensors`, `instanttensor` and `runai_streamer`. The others are rejected
   at startup: `dummy` has no real weights, `gguf` holds GGUF-quantized experts, and the rest
@@ -159,9 +162,9 @@ Every forward step of every MoE layer:
 
 ### Captured decode
 
-With decode CUDA graphs on, a step whose routed entries fit the K slots (`tokens × top_k ≤ K`,
-i.e. decode up to `K // top_k` requests) is served by a single wave decided and paged on the
-GPU, with no host synchronization, so the decode graph captures it:
+A full decode graph uses one GPU-planned wave with no host synchronization when all routed
+entries fit the K slots (`tokens × top_k ≤ K`). For NEXTN, count every verification row in
+each request.
 
 - a JIT kernel makes the LRU decision on the device and writes the page-in plan (experts, slots,
   count) to GPU buffers;
@@ -176,9 +179,10 @@ GPU, with no host synchronization, so the decode graph captures it:
   Qwen3 MoE); others are skipped, logged at startup. It changes which experts are resident, not
   what is computed.
 
-Decode capture batch sizes are capped at `K // top_k` (logged at startup); larger batches run
-without a graph. Prefill steps plan their waves on the host: under a breakable prefill graph the
-paged MoE layer is an eager break between graph segments, so the rest of the layer stack stays
+The graph batch cap is `K // (top_k * rows_per_request)`. Ordinary decode uses one row.
+Qwen4 NEXTN uses `--speculative-num-draft-tokens` rows. Larger batches run without a graph.
+Prefill steps plan their waves on the host. With breakable prefill graphs, the paged MoE
+layer is an eager break between graph segments, so the rest of the layer stack stays
 captured. Both paths share one LRU state, so residency carries over between captured and
 uncaptured steps.
 

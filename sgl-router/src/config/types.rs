@@ -16,7 +16,7 @@ pub struct Config {
 }
 
 /// Outbound request timeout and retry settings.
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone)]
 pub struct ProxyConfig {
     /// Timeout for upstream response headers, and for a non-streaming body.
     /// SGLang's chat endpoint sends streaming headers with the first token.
@@ -38,6 +38,40 @@ pub struct ProxyConfig {
     /// PD: send a request for at most one token to prefill alone, skipping
     /// decode, when the prefill engine reports it can answer one.
     pub one_token_on_prefill_only: bool,
+    pub mm_prefetch: MmPrefetchConfig,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MmPrefetchConfig {
+    pub enabled: bool,
+    pub timeout_secs: u64,
+    pub retries: u32,
+    pub max_image_bytes: u64,
+    pub max_request_bytes: u64,
+    pub max_images: usize,
+    pub concurrency: usize,
+    pub global_concurrency: usize,
+    pub total_timeout_secs: u64,
+    pub cache_bytes: u64,
+    pub cache_ttl_secs: u64,
+}
+
+impl Default for MmPrefetchConfig {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            timeout_secs: 20,
+            retries: 3,
+            max_image_bytes: 64 << 20,
+            max_request_bytes: 64 << 20,
+            max_images: 256,
+            concurrency: 8,
+            global_concurrency: 256,
+            total_timeout_secs: 90,
+            cache_bytes: 512 << 20,
+            cache_ttl_secs: 3600,
+        }
+    }
 }
 
 impl ProxyConfig {
@@ -72,6 +106,7 @@ impl Default for ProxyConfig {
             decode_dispatch_limit: None,
             stream_after_prefill: false,
             one_token_on_prefill_only: false,
+            mm_prefetch: MmPrefetchConfig::default(),
         }
     }
 }
@@ -698,6 +733,16 @@ pub struct AffinityConfig {
     pub stable_pair: bool,
     pub mode: AffinityMode,
     pub balanced_by: BalancedBy,
+    /// Reorg balanced affinity: move a request off its prefix owner only when
+    /// the owner's load exceeds `load_factor` times the alternative's.
+    ///
+    /// With [`BalancedBy::PrefillTokens`] each side also carries this request's
+    /// own uncached tokens, which on the alternative is the whole prompt, so the
+    /// bar is roughly `load_factor * (alternative_waiting + prompt_tokens)` and
+    /// scales with prompt length, as does the cost of a wrong move: one full
+    /// re-prefill. The alternative comes from power-of-two, already the lighter
+    /// of two samples, so a low factor fires on ordinary variance rather than on
+    /// a hotspot. Tuning guidance lives in the DP/DPA router guide.
     pub load_factor: f64,
     /// `None` uses [`BalancedBy::default_gap`]; read through [`Self::load_gap`].
     pub load_gap: Option<u64>,
@@ -747,7 +792,7 @@ impl Default for AffinityConfig {
             stable_pair: false,
             mode: AffinityMode::Soft,
             balanced_by: BalancedBy::PrefillTokens,
-            load_factor: 2.0,
+            load_factor: 4.0,
             load_gap: None,
             session_affinity_mode: SessionAffinityMode::Bucket,
             pressure_guard: true,

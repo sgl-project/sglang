@@ -4,14 +4,16 @@
 
 from __future__ import annotations
 
+import copy
 import logging
 from functools import partial
-from typing import Iterable, Optional, Tuple
+from typing import TYPE_CHECKING, Iterable, Optional, Tuple
 
 import torch
 import torch.nn.functional as F
 from torch import nn
 
+from sglang.kernels.ops.sampling.topk import radix_topk
 from sglang.kernels.ops.speculative.dflash import (
     dflash_grouped_conv,
     selector_walk_triton,
@@ -22,6 +24,7 @@ from sglang.srt.configs.laguna import normalize_gating
 from sglang.srt.environ import envs
 from sglang.srt.hf_transformers import get_rope_config
 from sglang.srt.layers.activation import SiluAndMul
+from sglang.srt.layers.hyperconnection import GatedResidual, HyperConnectionConfig
 from sglang.srt.layers.layer_boundary import AttentionInputs, get_attn_tp_context
 from sglang.srt.layers.layernorm import GemmaRMSNorm, RMSNorm
 from sglang.srt.layers.linear import (
@@ -37,32 +40,41 @@ from sglang.srt.layers.logits_processor import (
 from sglang.srt.layers.qk_norm import apply_qk_norm
 from sglang.srt.layers.quantization.unquant import (
     UnquantizedLinearMethod,
+    bf16_gemm_dispatch,
+    get_bf16_gemm_backend,
     register_gfx950_unquantized_gemm_shapes,
 )
 from sglang.srt.layers.radix_attention import AttentionType, RadixAttention
 from sglang.srt.layers.rotary_embedding import get_rope
 from sglang.srt.layers.utils.common import bind_or_assign, set_weight_attrs
-from sglang.srt.layers.vocab_parallel_embedding import VocabParallelEmbedding
+from sglang.srt.layers.vocab_parallel_embedding import (
+    ParallelLMHead,
+    VocabParallelEmbedding,
+)
 from sglang.srt.mem_cache.memory_pool import KVWriteLoc, layer_window_locs
 from sglang.srt.model_executor.forward_batch_info import ForwardBatch
+from sglang.srt.model_executor.forward_context import get_attn_backend
 from sglang.srt.model_loader.weight_utils import (
     default_weight_loader,
     sharded_weight_loader,
 )
 from sglang.srt.models.deepseek_v2 import DeepseekV2AttentionMLA
 from sglang.srt.models.utils import keeps_no_quant_config
-from sglang.srt.runtime_context import get_parallel, get_spec
+from sglang.srt.runtime_context import get_parallel, get_spec, process_model_config
 from sglang.srt.speculative.dflash_candidate_topk import (
     candidate_topk,
     muse_gfx95_like,
+    unsharded_head_vocab_size,
 )
 from sglang.srt.speculative.dflash_utils import (
     can_dflash_slice_qkv_weight,
     get_dflash_attention_sliding_window_size,
     get_dflash_layer_types,
+    is_dense_head_weight,
     is_nemotron_35_draft_config,
     parse_dflash_draft_config,
 )
+from sglang.srt.speculative.draft_lm_head_nvfp4 import derived_weights_region
 from sglang.srt.speculative.spec_info import SpeculativeAlgorithm
 from sglang.srt.utils import (
     BumpAllocator,
@@ -99,6 +111,9 @@ if muse_gfx95_like:
 _GFX950_ROWMAJOR_WEIGHTS = ((2560, 8192), (8192, 7168), (14336, 8192))
 _GFX950_HIPBLASLT_WEIGHTS = ((14336, 8192),)
 _GFX950_HIPBLASLT_ROWS = range(33, 129)
+if TYPE_CHECKING:
+    from sglang.srt.utils.torch_memory_saver_adapter import TorchMemorySaverAdapter
+
 logger = logging.getLogger(__name__)
 
 
@@ -122,6 +137,12 @@ def _logical_linear_weight_shape(
 
 def _is_pow2_above_one(n: int) -> bool:
     return n > 1 and n & (n - 1) == 0
+
+
+def _width_adapter(in_features: int, out_features: int) -> nn.Module:
+    if in_features == out_features:
+        return nn.Identity()
+    return nn.Linear(in_features, out_features, bias=False)
 
 
 def _get_dflash_attention_type(config, *, default: AttentionType) -> AttentionType:
@@ -164,6 +185,14 @@ def _get_dflash_layer_attention_params(
 _ROPE_DIM_SUPERSEDED_KEYS = frozenset(
     {"rope_dim", "partial_rotary_factor", "mrope_section", "mrope_interleaved"}
 )
+
+
+def _is_ergo_model() -> bool:
+    try:
+        config = process_model_config()
+    except Exception:
+        return False
+    return getattr(getattr(config, "hf_config", None), "model_type", None) == "ergo"
 
 
 class DFlashAttention(nn.Module):
@@ -303,6 +332,14 @@ class DFlashAttention(nn.Module):
         )
         # Whether the draft block's K/V are also written to the draft KV cache.
         self.save_kv_cache = True
+        self._can_fuse_fp8_kv = (
+            self.use_table_qk_norm_rope
+            and not is_hip()
+            and not muse_gfx95_like
+            and head_dim in (64, 128, 256)
+            and self.v_scale is None
+            and _is_ergo_model()
+        )
 
     def _build_qkv_proj(self, bias: bool, quant_config, prefix: str) -> nn.Module:
         return QKVParallelLinear(
@@ -353,6 +390,19 @@ class DFlashAttention(nn.Module):
             q, k, v = self.forward_prepare_npu(positions, hidden_states)
         else:
             qkv, _ = self.qkv_proj(hidden_states)
+            q_fp8 = (
+                self._norm_rope_store_kv(qkv, positions, forward_batch)
+                if self._can_fuse_fp8_kv and qkv.dtype == torch.bfloat16
+                else None
+            )
+            if q_fp8 is not None:
+                kwargs = {"save_kv_cache": False}
+                if self.attention_sink_bias is not None:
+                    kwargs["sinks"] = self.attention_sink_bias
+                attn_output = self.attn(q_fp8, None, None, forward_batch, **kwargs)
+                attn_output = self.apply_attention_output(attn_output, hidden_states)
+                output, _ = self.o_proj(attn_output)
+                return output
             if self.use_table_qk_norm_rope and qkv.dtype == torch.bfloat16:
                 from sglang.kernels.ops.attention.table_qk_norm_rope import (
                     table_qk_norm_rope_,
@@ -419,6 +469,83 @@ class DFlashAttention(nn.Module):
         self, attn_output: torch.Tensor, hidden_states: torch.Tensor
     ) -> torch.Tensor:
         return attn_output
+
+    def _norm_rope_store_kv(
+        self, qkv: torch.Tensor, positions: torch.Tensor, forward_batch: ForwardBatch
+    ) -> Optional[torch.Tensor]:
+        if not self._can_fuse_fp8_kv or not self.save_kv_cache or not qkv.is_cuda:
+            return None
+        rope = self.rotary_emb
+        if (
+            torch.cuda.get_device_capability(qkv.device)[0] < 9
+            or qkv.ndim != 2
+            or qkv.stride(1) != 1
+            or qkv.dtype != torch.bfloat16
+            or qkv.shape[1] != (self.num_heads + 2 * self.num_kv_heads) * self.head_dim
+            or self.q_norm.weight.shape != (self.head_dim,)
+            or self.k_norm.weight.shape != (self.head_dim,)
+            or not self.q_norm.weight.is_contiguous()
+            or not self.k_norm.weight.is_contiguous()
+            or rope.cos_sin_cache.shape[1:] != (self.head_dim,)
+            or positions.shape != (qkv.shape[0],)
+            or not positions.is_contiguous()
+            or positions.dtype not in (torch.int32, torch.int64)
+            or positions.device != qkv.device
+            or not rope.cos_sin_cache.is_contiguous()
+            or rope.cos_sin_cache.dtype != torch.float32
+        ):
+            return None
+        fused_kv_write_target = getattr(
+            get_attn_backend(), "fused_kv_write_target", None
+        )
+        target = (
+            fused_kv_write_target(self.attn, forward_batch)
+            if fused_kv_write_target is not None
+            else None
+        )
+        if (
+            target is None
+            or not target.quantize_q
+            or not (
+                target.cache_loc.shape == (qkv.shape[0],)
+                and target.cache_loc.is_contiguous()
+                and target.cache_loc.dtype in (torch.int32, torch.int64)
+                and all(
+                    t.device == qkv.device
+                    for t in (
+                        target.k_cache,
+                        target.v_cache,
+                        target.cache_loc,
+                        target.k_scale,
+                        target.v_scale,
+                        self.q_norm.weight,
+                        self.k_norm.weight,
+                        rope.cos_sin_cache,
+                    )
+                )
+            )
+        ):
+            return None
+        from sglang.kernels.ops.attention.table_qk_norm_rope import (
+            table_qk_norm_rope_fp8_kv,
+        )
+
+        return table_qk_norm_rope_fp8_kv(
+            qkv,
+            positions,
+            self.q_norm.weight,
+            self.k_norm.weight,
+            rope.cos_sin_cache,
+            self.num_heads,
+            self.num_kv_heads,
+            self.head_dim,
+            self.q_norm.variance_epsilon,
+            k_cache=target.k_cache,
+            v_cache=target.v_cache,
+            cache_loc=target.cache_loc,
+            k_scale=target.k_scale,
+            v_scale=target.v_scale,
+        )
 
     def kv_proj_only(
         self, hidden_states: torch.Tensor
@@ -958,13 +1085,156 @@ class DFlashDecoderLayer(nn.Module):
         return self.mlp_conv.finish(hidden_states, mlp_kernel), residual, None
 
 
+def _hc_draft_config(config):
+    centered = config.dflash_config.get("zero_centered_gamma") or {}
+    if centered.get("block_norms", False) != centered.get("hidden_norm", False):
+        raise ValueError(
+            "DFLASH HC drafts need the same zero-centered gamma for block and "
+            f"context norms, got {centered}."
+        )
+    if not config.dflash_config.get("use_final_hc_mixer", False):
+        raise ValueError("DFLASH HC drafts need use_final_hc_mixer.")
+    config = copy.copy(config)
+    config.use_gemma_norm = bool(centered.get("block_norms", False))
+    return config
+
+
+def _dflash_hc_config(config) -> HyperConnectionConfig:
+    dflash_config = config.dflash_config
+    return HyperConnectionConfig(
+        hc_count=int(dflash_config["hc_count"]),
+        hidden_size=int(config.hidden_size),
+        params_dtype=torch.get_default_dtype(),
+        hc_lowrank=int(dflash_config["hc_lowrank"]),
+        rms_norm_eps=float(getattr(config, "rms_norm_eps", 1e-6)),
+        hc_per_branch_norm=bool(dflash_config.get("hc_per_branch_norm", True)),
+    )
+
+
+class DFlashHCAttention(DFlashAttention):
+    def __init__(
+        self, config, layer_id: int, quant_config=None, prefix: str = ""
+    ) -> None:
+        super().__init__(config, layer_id, quant_config=quant_config, prefix=prefix)
+        self.output_gate_proj = (
+            ColumnParallelLinear(
+                self.hidden_size,
+                self.total_num_heads * self.head_dim,
+                bias=False,
+                quant_config=quant_config,
+                prefix=f"{prefix}.output_gate_proj" if prefix else "output_gate_proj",
+            )
+            if config.dflash_config.get("use_attn_output_gate", False)
+            else None
+        )
+
+    def apply_attention_output(
+        self, attn_output: torch.Tensor, hidden_states: torch.Tensor
+    ) -> torch.Tensor:
+        if self.output_gate_proj is None:
+            return attn_output
+        gate, _ = self.output_gate_proj(hidden_states)
+        return attn_output * torch.sigmoid(gate)
+
+
+class DFlashHCDecoderLayer(nn.Module):
+    attention_cls = DFlashHCAttention
+
+    def __init__(
+        self,
+        config,
+        layer_id: int,
+        attention_cls: type[nn.Module],
+        attention_conv: Optional[DFlashGroupedConv] = None,
+        mlp_conv: Optional[DFlashGroupedConv] = None,
+        quant_config=None,
+        prefix: str = "",
+    ) -> None:
+        super().__init__()
+        hc_config = _dflash_hc_config(config)
+        self.attn_hc = GatedResidual(hc_config)
+        self.mlp_hc = GatedResidual(hc_config)
+        self.self_attn = attention_cls(
+            config=config,
+            layer_id=layer_id,
+            quant_config=quant_config,
+            prefix=f"{prefix}.self_attn" if prefix else "",
+        )
+        self.mlp = DFlashMLP(
+            config=config,
+            quant_config=quant_config,
+            prefix=f"{prefix}.mlp" if prefix else "",
+        )
+        self.attention_conv = attention_conv
+        self.mlp_conv = mlp_conv
+        self.clip_attn_output = config.dflash_config.get("clip_attn_output")
+        self.clip_mlp_output = config.dflash_config.get("clip_mlp_output")
+
+    @staticmethod
+    def _run_sublayer(hc, streams, conv, block, clip):
+        mixed, residuals = hc.mix(streams)
+        kernel = None
+        if conv is not None:
+            mixed, kernel = conv.prepare(mixed)
+        output = block(mixed)
+        if kernel is not None:
+            output = conv.finish(output, kernel)
+        if clip:
+            output = output.clamp(-clip, clip)
+        return hc.combine(output, residuals)
+
+    def forward(
+        self,
+        positions: torch.Tensor,
+        hidden_states: torch.Tensor,
+        forward_batch: ForwardBatch,
+        residual: Optional[torch.Tensor],
+        input_conv=None,
+        **attn_kwargs,
+    ):
+        if hidden_states.numel() == 0:
+            return hidden_states, None, None
+        hidden_states = self._run_sublayer(
+            self.attn_hc,
+            hidden_states,
+            self.attention_conv,
+            lambda x: self.self_attn(
+                positions=positions,
+                hidden_states=x,
+                forward_batch=forward_batch,
+                **attn_kwargs,
+            ),
+            self.clip_attn_output,
+        )
+        hidden_states = self._run_sublayer(
+            self.mlp_hc, hidden_states, self.mlp_conv, self.mlp, self.clip_mlp_output
+        )
+        return hidden_states, None, None
+
+
+class DMTPT1Residual(nn.Module):
+    def __init__(self, hidden_size: int, rank: int, eps: float) -> None:
+        super().__init__()
+        self.norm = RMSNorm(hidden_size, eps=eps)
+        self.down_proj = nn.Linear(hidden_size, rank, bias=False)
+        self.proj = nn.Linear(rank, hidden_size, bias=False)
+
+    def forward(self, hidden_states: torch.Tensor) -> torch.Tensor:
+        return self.proj(self.down_proj(self.norm(hidden_states)))
+
+
 class DFlashDraftModel(nn.Module):
     """SGLang DFlash draft model with an optional Nemotron embedding.
+
+    Bolt E4B example: nvidia/NVIDIA-Nemotron-3.5-Bolt-E4B-BF16-DFlash-NVFP4.
 
     The checkpoint provides:
       - transformer weights for `layers.*`
       - `fc.weight`, `hidden_norm.weight` for projecting target context features
       - `norm.weight` for final normalization
+      - optional `lm_head.*` when `has_own_lm_head` is enabled
+
+    Head completeness is checked on initial loading; later updates may be partial.
     """
 
     draft_parallel_spec = DraftParallelSpec(tp_execution=DraftTPExecution.SINGLE_GROUP)
@@ -979,9 +1249,18 @@ class DFlashDraftModel(nn.Module):
     own_quant_config = staticmethod(keeps_no_quant_config)
     # `project_target_hidden` gathers a TP-split `fc` (SGLANG_OPT_DFLASH_TP_AUX_FC).
     supports_fc_tp_split = True
+    # A sequence-parallel target may project its context token shards with this draft's fc
+    # (project_context_shard).
+    token_shards_context_fc = False
+    _embed_cast_dtype: Optional[torch.dtype] = None
+    _checkpoint_loaded = False
 
     def __init__(self, config, quant_config=None, prefix: str = "") -> None:
         super().__init__()
+        dflash_config = getattr(config, "dflash_config", None) or {}
+        self.use_hc = bool(dflash_config.get("use_hc", False))
+        if self.use_hc:
+            config = _hc_draft_config(config)
         self.config = config
 
         hidden_size = int(config.hidden_size)
@@ -996,7 +1275,29 @@ class DFlashDraftModel(nn.Module):
         draft_config = self.draft_config = parse_dflash_draft_config(
             draft_hf_config=config
         )
-        attention_cls = self.decoder_layer_cls.attention_cls
+        # The target model's hidden size. A narrow draft has a smaller hidden_size.
+        self.target_hidden_size = draft_config.target_hidden_size or hidden_size
+        # Subclass heads and overrides are sized to hidden_size, not the target's.
+        if (
+            self.target_hidden_size != hidden_size
+            and type(self) is not DFlashDraftModel
+        ):
+            raise ValueError(
+                f"{type(self).__name__} does not support a draft narrower than its "
+                f"target (hidden_size={hidden_size}, "
+                f"target_hidden_size={self.target_hidden_size})."
+            )
+        # Domino's projector and corrector are sized to hidden_size, not the target's.
+        if self.target_hidden_size != hidden_size and draft_config.is_domino:
+            raise ValueError(
+                "A Domino draft cannot be narrower than its target "
+                f"(hidden_size={hidden_size}, "
+                f"target_hidden_size={self.target_hidden_size})."
+            )
+        if self.use_hc and self.decoder_layer_cls is not DFlashDecoderLayer:
+            raise ValueError(f"{type(self).__name__} does not support HC drafts.")
+        layer_cls = DFlashHCDecoderLayer if self.use_hc else self.decoder_layer_cls
+        attention_cls = layer_cls.attention_cls
         if draft_config.is_mla:
             if attention_cls is DFlashAttention:
                 attention_cls = DFlashMLAAttention
@@ -1010,7 +1311,30 @@ class DFlashDraftModel(nn.Module):
         self.candidate_selector: Optional[nn.Module] = None
         self.lilicorr: Optional[nn.Module] = None
         self.is_nemotron_35_draft = is_nemotron_35_draft_config(config)
-        self.quantizable = self.supports_quantization or self.is_nemotron_35_draft
+        self.quantizable = (
+            self.supports_quantization
+            or self.is_nemotron_35_draft
+            or (draft_config.has_own_lm_head and quant_config is not None)
+        )
+        self.own_lm_head = None
+        self._own_lm_head_loaded = False
+        if draft_config.has_own_lm_head:
+            if draft_config.selector_rank or draft_config.is_domino:
+                raise ValueError(
+                    "An independent DFLASH head cannot be combined with selector or Domino drafts."
+                )
+            # The head reads the forward's output, which output_adapter widens.
+            if self.target_hidden_size != hidden_size:
+                raise ValueError(
+                    "An independent DFLASH head cannot be combined with a draft "
+                    "narrower than its target."
+                )
+            self.own_lm_head = ParallelLMHead(
+                config.vocab_size,
+                hidden_size,
+                quant_config=quant_config,
+                prefix=f"{prefix}.lm_head" if prefix else "lm_head",
+            )
         self.embed_tokens: Optional[VocabParallelEmbedding] = None
         if self.is_nemotron_35_draft:
             embed_prefix = f"{prefix}.embed_tokens" if prefix else "embed_tokens"
@@ -1020,6 +1344,13 @@ class DFlashDraftModel(nn.Module):
                 quant_config=quant_config,
                 prefix=embed_prefix,
             )
+        # Width of the input embeddings: the target's, unless the draft has its own
+        # embedding. Adapters map between the two widths; they are no-ops when equal.
+        self.input_embeds_hidden_size = (
+            hidden_size if self.embed_tokens is not None else self.target_hidden_size
+        )
+        self.input_adapter = _width_adapter(self.input_embeds_hidden_size, hidden_size)
+        self.output_adapter = _width_adapter(hidden_size, self.target_hidden_size)
 
         if muse_gfx95_like and envs.SGLANG_ROCM_MUSE_DFLASH_DENSE.get():
             register_gfx950_unquantized_gemm_shapes(
@@ -1038,7 +1369,7 @@ class DFlashDraftModel(nn.Module):
 
         self.layers = nn.ModuleList(
             [
-                self.decoder_layer_cls(
+                layer_cls(
                     config=config,
                     layer_id=i,
                     attention_cls=attention_cls,
@@ -1054,11 +1385,19 @@ class DFlashDraftModel(nn.Module):
                 for i in range(num_layers)
             ]
         )
-        self.norm = norm_cls(hidden_size, eps=rms_norm_eps)
+        if self.use_hc:
+            self.hc_count = int(dflash_config["hc_count"])
+            self.hc_mixer = GatedResidual(_dflash_hc_config(config), use_combine=False)
+            self.norm = None
+            self.supports_fused_context_kv = False
+        else:
+            self.hc_mixer = None
+            self.norm = norm_cls(hidden_size, eps=rms_norm_eps)
 
         # Project per-token target context features:
-        # concat(K * hidden_size) -> hidden_size, where K is the number of target-layer
-        # feature tensors concatenated per token (not necessarily equal to num_layers).
+        # concat(K * target_hidden_size) -> hidden_size,
+        # where K is the number of target-layer feature tensors concatenated per token
+        # (not necessarily equal to num_layers).
         if draft_config.num_target_layers is not None:
             target_num_layers = int(draft_config.num_target_layers)
         elif draft_config.target_layer_ids is not None:
@@ -1077,7 +1416,7 @@ class DFlashDraftModel(nn.Module):
         if self.quantizable:
             fc_prefix = f"{prefix}.fc" if prefix else "fc"
             self.fc = ReplicatedLinear(
-                self.num_context_features * hidden_size,
+                self.num_context_features * self.target_hidden_size,
                 hidden_size,
                 bias=False,
                 quant_config=quant_config,
@@ -1086,7 +1425,9 @@ class DFlashDraftModel(nn.Module):
         elif self.fc_tp_columns is not None:
             start, end = self.fc_tp_columns
             self.fc = nn.Linear(
-                self.num_context_features * hidden_size, end - start, bias=False
+                self.num_context_features * self.target_hidden_size,
+                end - start,
+                bias=False,
             )
             logger.info(
                 "DFLASH aux fc split across TP: columns [%d, %d) of %d "
@@ -1110,7 +1451,9 @@ class DFlashDraftModel(nn.Module):
                     self._fc_ag_comm = lease
         else:
             self.fc = nn.Linear(
-                self.num_context_features * hidden_size, hidden_size, bias=False
+                self.num_context_features * self.target_hidden_size,
+                hidden_size,
+                bias=False,
             )
         self.hidden_norm = norm_cls(hidden_size, eps=rms_norm_eps)
 
@@ -1176,10 +1519,21 @@ class DFlashDraftModel(nn.Module):
     def get_input_embeddings(self) -> Optional[VocabParallelEmbedding]:
         return self.embed_tokens
 
+    def configure_embed_dtype(self, embed_module: Optional[nn.Module]) -> None:
+        ew = getattr(embed_module, "weight", None)
+        ln = getattr(self.layers[0], "input_layernorm", None) if self.layers else None
+        nw = getattr(ln, "weight", None)
+        ok = ew is not None and nw is not None and ew.dtype != nw.dtype
+        self._embed_cast_dtype = nw.dtype if ok else None
+
     def prepare_context_hidden_for_kv(
         self, layer: DFlashDecoderLayer, ctx_hidden: torch.Tensor
     ) -> torch.Tensor:
         return ctx_hidden
+
+    @property
+    def target_hidden_width(self) -> int:
+        return int(self.fc.input_size if self.quantizable else self.fc.in_features)
 
     def supports_stacked_mla_context_kv(self) -> bool:
         """Whether one GEMM can write every layer's context KV: each layer reads
@@ -1194,12 +1548,12 @@ class DFlashDraftModel(nn.Module):
 
     def project_target_hidden(self, target_hidden: torch.Tensor) -> torch.Tensor:
         """Project concatenated target-layer hidden states into draft hidden_size."""
-        expected = int(self.fc.input_size if self.quantizable else self.fc.in_features)
+        expected = self.target_hidden_width
         if target_hidden.ndim != 2 or int(target_hidden.shape[-1]) != expected:
             raise ValueError(
                 "DFLASH target_hidden feature dim mismatch. "
                 f"Expected shape [N, {expected}] "
-                f"(num_context_features={self.num_context_features}, hidden_size={int(self.config.hidden_size)}), "
+                f"(num_context_features={self.num_context_features}, target_hidden_size={self.target_hidden_size}), "
                 f"but got shape={tuple(target_hidden.shape)}. "
                 "This usually means the target model is capturing a different number of layer features than "
                 "the draft checkpoint/config expects."
@@ -1292,7 +1646,13 @@ class DFlashDraftModel(nn.Module):
                     "DFlashDraftModel requires `input_embeds` (use the target "
                     "embedding)."
                 )
-        hidden_states = input_embeds
+        dt = self._embed_cast_dtype
+        # Cast first: the adapter's weight has the draft's dtype.
+        hidden_states = self.input_adapter(
+            input_embeds if dt is None else input_embeds.to(dt)
+        )
+        if self.use_hc:
+            hidden_states = hidden_states.repeat(1, self.hc_count)
         residual: Optional[torch.Tensor] = None
         attn_kwargs = {}
         if self.draft_config.is_mla:
@@ -1315,7 +1675,9 @@ class DFlashDraftModel(nn.Module):
             )
 
         if hidden_states.numel() != 0:
-            if residual is None:
+            if self.use_hc:
+                hidden_states, _ = self.hc_mixer.mix(hidden_states)
+            elif residual is None:
                 hidden_states = self.norm(hidden_states)
             elif output_conv is not None:
                 conv, coefficients = output_conv
@@ -1327,7 +1689,7 @@ class DFlashDraftModel(nn.Module):
 
         return LogitsProcessorOutput(
             next_token_logits=None,
-            hidden_states=hidden_states,
+            hidden_states=self.output_adapter(hidden_states),
         )
 
     def load_weights(self, weights: Iterable[Tuple[str, torch.Tensor]]):
@@ -1352,6 +1714,10 @@ class DFlashDraftModel(nn.Module):
         }
 
         def resolve_param_name(name: str) -> Optional[str]:
+            unprefixed_name = name.removeprefix("model.")
+            if unprefixed_name.startswith("lm_head."):
+                if self.own_lm_head is not None:
+                    name = unprefixed_name.replace("lm_head.", "own_lm_head.", 1)
             if name in params_dict:
                 return name
             if name.startswith("model."):
@@ -1396,10 +1762,10 @@ class DFlashDraftModel(nn.Module):
                     continue
                 param = params_dict[resolved_name]
                 if resolved_name.endswith("fc.weight"):
-                    if self.is_nemotron_35_draft:
+                    if self.is_nemotron_35_draft or self.own_lm_head is not None:
                         expected_shape = (
                             int(self.config.hidden_size),
-                            int(self.num_context_features * self.config.hidden_size),
+                            int(self.num_context_features * self.target_hidden_size),
                         )
                         loaded_shape = _logical_linear_weight_shape(
                             param,
@@ -1413,7 +1779,7 @@ class DFlashDraftModel(nn.Module):
                     elif self.fc_tp_columns is not None:
                         expected_shape = (
                             int(self.config.hidden_size),
-                            int(self.num_context_features * self.config.hidden_size),
+                            int(self.num_context_features * self.target_hidden_size),
                         )
                         loaded_shape = tuple(loaded_weight.shape)
                         shape_matches = loaded_shape == expected_shape
@@ -1429,7 +1795,7 @@ class DFlashDraftModel(nn.Module):
                             "DFLASH fc.weight shape mismatch. This usually means the draft checkpoint's "
                             "number of context features (K) does not match this config. "
                             f"Expected fc.weight.shape={expected_shape} "
-                            f"(num_context_features={self.num_context_features}, hidden_size={int(self.config.hidden_size)}), "
+                            f"(num_context_features={self.num_context_features}, target_hidden_size={self.target_hidden_size}), "
                             f"but got {loaded_shape} for weight '{name}'."
                         )
                 if resolved_name.startswith(domino_weights) and tuple(
@@ -1444,6 +1810,26 @@ class DFlashDraftModel(nn.Module):
                 weight_loader(param, loaded_weight)
                 loaded_params.add(resolved_name)
 
+        if not self._checkpoint_loaded and (
+            self.use_hc or getattr(self, "mtp_prefix_conditioner", None) is not None
+        ):
+            missing = {
+                name for name in params_dict if not name.startswith("lm_head.")
+            } - loaded_params
+            if missing:
+                raise ValueError(
+                    f"DFLASH checkpoint is missing weights: {sorted(missing)}."
+                )
+        if self.own_lm_head is not None and not self._own_lm_head_loaded:
+            required_head = {
+                name for name in params_dict if name.startswith("own_lm_head.")
+            }
+            missing = required_head - loaded_params
+            if missing:
+                raise ValueError(
+                    f"DFLASH checkpoint is missing head weights: {sorted(missing)}"
+                )
+
         if self.projector_type == "domino":
             required = {name for name in params_dict if name.startswith(domino_weights)}
             missing = required - loaded_params
@@ -1452,13 +1838,37 @@ class DFlashDraftModel(nn.Module):
                     "DFLASH Domino checkpoint is missing required projector weights: "
                     f"{sorted(missing)}."
                 )
+        self._last_loaded_params = loaded_params
         self.post_load_weights()
+
+    def begin_full_weight_load(self) -> None:
+        """Start a load that carries the whole checkpoint."""
+        self._last_loaded_params = set()
+
+    def validate_loaded_weights(self) -> None:
+        """Check that a full checkpoint load provided the width adapters."""
+        required = {"input_adapter.weight", "output_adapter.weight"} & dict(
+            self.named_parameters()
+        ).keys()
+        if not required:
+            return
+        # Without this check, a missing adapter would silently run on random weights.
+        missing = required - self._last_loaded_params
+        if missing:
+            raise ValueError(
+                "DFLASH draft narrower than its target (target_hidden_size="
+                f"{self.target_hidden_size}) is missing {sorted(missing)}."
+            )
 
     def post_load_weights(self) -> None:
         """Loaders that bypass load_weights call this directly."""
+        self._checkpoint_loaded = True
         for layer in self.layers:
             if isinstance(layer.self_attn, DFlashMLAAttention):
                 layer.self_attn.absorb_kv_b_proj()
+        if self.corrector is not None:
+            self.corrector.refresh_derived_weights()
+        self._own_lm_head_loaded = True
 
 
 class DFlashLagunaAttention(DFlashAttention):
@@ -1541,10 +1951,14 @@ class DFlashLagunaForCausalLM(DFlashDraftModel):
     ) -> torch.Tensor:
         return layer.input_layernorm(ctx_hidden)
 
-    def project_target_hidden(self, target_hidden: torch.Tensor) -> torch.Tensor:
-        expected = int(
+    @property
+    def target_hidden_width(self) -> int:
+        return int(
             self.fc.input_size if self.is_nemotron_35_draft else self.fc.in_features
         )
+
+    def project_target_hidden(self, target_hidden: torch.Tensor) -> torch.Tensor:
+        expected = self.target_hidden_width
         if target_hidden.ndim != 2 or int(target_hidden.shape[-1]) != expected:
             raise ValueError(
                 "Laguna DFLASH target_hidden feature dim mismatch. "
@@ -1746,6 +2160,26 @@ class CandidateSelector(nn.Module):
         return tokens, q_rows
 
 
+def _check_hot_token_ids(
+    token_ids: torch.Tensor, *, vocab_size: int, top_k: int
+) -> None:
+    if token_ids.ndim != 1 or token_ids.dtype.is_floating_point:
+        raise ValueError("--speculative-token-map must be a 1-D list of token ids.")
+    if token_ids.numel() < top_k:
+        raise ValueError(
+            f"--speculative-token-map has {token_ids.numel()} ids; DFLASH draws "
+            f"{top_k} candidates per position and needs at least that many."
+        )
+    lo, hi = int(token_ids.min()), int(token_ids.max())
+    if lo < 0 or hi >= vocab_size:
+        raise ValueError(
+            f"--speculative-token-map ids must lie in [0, {vocab_size}); "
+            f"got [{lo}, {hi}]."
+        )
+    if torch.unique(token_ids).numel() != token_ids.numel():
+        raise ValueError("--speculative-token-map has repeated ids.")
+
+
 class DFlash2DraftModel(DFlashDraftModel):
     """DFlash backbone + candidate selector. Reuses the DFLASH speculative worker."""
 
@@ -1769,9 +2203,29 @@ class DFlash2DraftModel(DFlashDraftModel):
             state_rank=draft_config.selector_rank,
             top_k=draft_config.selector_top_k,
         )
+        self.mtp_prefix_conditioner = None
+        dflash_config = getattr(config, "dflash_config", None) or {}
+        if dflash_config.get("mtp_t1_residual", False):
+            residual_type = dflash_config.get("mtp_t1_residual_type")
+            if residual_type != "frozen_t1_lowrank_rmsnorm" or dflash_config.get(
+                "mtp_t1_residual_norm_zero_centered_gamma", False
+            ):
+                raise ValueError(
+                    f"Unsupported DMTP T1 residual {residual_type!r}; expected "
+                    "frozen_t1_lowrank_rmsnorm with a plain RMSNorm."
+                )
+            self.mtp_prefix_conditioner = DMTPT1Residual(
+                int(config.hidden_size),
+                int(dflash_config["mtp_t1_residual_rank"]),
+                float(dflash_config.get("mtp_t1_residual_eps", 1e-6)),
+            )
         # The draft has no head of its own; the worker points this at the target's
         # before capture.
         self.lm_head: Optional[nn.Module] = None
+        # --speculative-token-map: the target head rows of the hot ids, so the
+        # draft proposes only hot tokens; the target still verifies over the full vocab.
+        self.hot_token_ids: Optional[torch.Tensor] = None
+        self.hot_head_weight: Optional[torch.Tensor] = None
         # MI355X (SGLANG_ROCM_MUSE_DFLASH_FUSED_CANDIDATES): under TP the ranks' candidates
         # travel in one all-gather and one kernel merges them and applies the transform.
         # The head's shard count is checked per call: the head is attached later.
@@ -1780,6 +2234,48 @@ class DFlash2DraftModel(DFlashDraftModel):
             and envs.SGLANG_ROCM_MUSE_DFLASH_FUSED_CANDIDATES.get()
             and int(config.vocab_size) < MAX_PACKED_ID
         )
+        # gfx950 (SGLANG_ROCM_MUSE_DFLASH_FC_TOKEN_SHARD): a sequence-parallel Muse Spark target projects each rank's
+        # token rows of its packed captures with this fc and gathers [N, hidden] rows instead of
+        # [N, captures x hidden] (project_context_shard). Only the whole, plain fc that project_target_hidden may
+        # split over the TP ranks by output features; a rank's GEMM may round a few elements differently from that
+        # split, accepted for the draft's context.
+        parallel = get_parallel()
+        self.token_shards_context_fc = (
+            _is_gfx95
+            and envs.SGLANG_ROCM_MUSE_DFLASH_FC_TOKEN_SHARD.get()
+            and self.shards_context_fc
+            and parallel.tp_size > 1
+            and not parallel.attn_dp_enabled
+            and not self.quantizable
+            and self.fc_tp_columns is None
+            and self.fc.in_features != self.fc.out_features
+        )
+        # Set by the DFlash worker once the target projects its sequence-parallel captures with
+        # project_context_shard.
+        self.context_projected_by_target = False
+
+    def project_context_shard(self, shard: torch.Tensor) -> Optional[torch.Tensor]:
+        """``fc`` over one rank's sequence-parallel token rows of the target's packed captures, or None when this
+        draft does not project them (the caller then gathers the captures)."""
+        weight = self.fc.weight
+        if not (
+            self.token_shards_context_fc
+            and shard.dim() == 2
+            and shard.dtype == weight.dtype
+            and shard.shape[1] == weight.shape[1]
+        ):
+            return None
+        return F.linear(shard, weight)
+
+    def project_target_hidden(self, target_hidden: torch.Tensor) -> torch.Tensor:
+        if (
+            self.context_projected_by_target
+            and target_hidden.dim() == 2
+            and target_hidden.shape[-1] == self.fc.out_features
+        ):
+            # Already projected by the target (project_context_shard).
+            return self.hidden_norm(target_hidden)
+        return super().project_target_hidden(target_hidden)
 
     def _transform_unary_logits(self, logits: torch.Tensor) -> torch.Tensor:
         logits = logits.float()
@@ -1790,12 +2286,63 @@ class DFlash2DraftModel(DFlashDraftModel):
             logits.div_(softcap).tanh_().mul_(softcap)
         return logits
 
+    def set_hot_vocab(
+        self,
+        token_ids: torch.Tensor,
+        *,
+        memory_saver_adapter: Optional[TorchMemorySaverAdapter] = None,
+    ) -> None:
+        """Restrict draft candidates to token_ids (a dense, unsharded head only)."""
+        head = self.lm_head
+        assert head is not None, "draft_model.lm_head unset before set_hot_vocab"
+        vocab_size = unsharded_head_vocab_size(head)
+        if vocab_size is None or not is_dense_head_weight(head.weight):
+            raise ValueError(
+                "--speculative-token-map with DFLASH needs a dense, unsharded lm_head."
+            )
+        _check_hot_token_ids(
+            token_ids,
+            vocab_size=vocab_size,
+            top_k=self.candidate_selector.top_k,
+        )
+        weight = head.weight
+        ids = token_ids.to(device=weight.device, dtype=torch.long)
+        self.hot_token_ids = ids
+        # A copy of the selected rows; refresh_hot_vocab() re-copies them after
+        # online weight updates.
+        with derived_weights_region(memory_saver_adapter):
+            self.hot_head_weight = weight[ids].contiguous()
+
+    @torch.no_grad()
+    def refresh_hot_vocab(self) -> None:
+        """Re-copy the hot rows from the current lm_head after a weight update.
+
+        Writes into the existing buffer, so captured CUDA graphs keep reading it.
+        """
+        if self.hot_head_weight is None:
+            return
+        self.hot_head_weight.copy_(self.lm_head.weight[self.hot_token_ids])
+
     def compute_candidates(
         self, hidden: torch.Tensor
     ) -> Tuple[torch.Tensor, torch.Tensor]:
         """Top-k base candidates via the target lm_head: hidden [N, H] -> global
         candidate_ids / unary_logits [N, K]."""
         assert self.lm_head is not None, "draft_model.lm_head unset before capture"
+        if self.hot_head_weight is not None:
+            w = self.hot_head_weight
+            h = hidden.to(w.dtype)
+            backend = get_bf16_gemm_backend()
+            if (
+                (backend.is_cutedsl() or backend.is_gemv())
+                and h.is_cuda
+                and w.dtype == torch.bfloat16
+            ):
+                logits = bf16_gemm_dispatch(h, w, None)
+            else:
+                logits = torch.matmul(h, w.T)
+            vals, ids = radix_topk(logits, self.candidate_selector.top_k)
+            return self.hot_token_ids[ids.long()], self._transform_unary_logits(vals)
         fused = self.merge_candidates_fused and _is_pow2_above_one(
             getattr(self.lm_head, "tp_size", 1)
         )

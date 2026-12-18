@@ -428,6 +428,8 @@ This strategy requires the training process and rollout engine to share access t
 
 Training workers gather weights (typically on TP rank 0), broadcast them to the rollout group, and each rollout TP shard loads the parameters it needs. This avoids disk I/O and keeps training and rollout decoupled, at the cost of managing a dedicated communication group.
 
+With PyTorch 2.15 on NVIDIA, set `TORCH_DIST_USE_NCCL2=0` before starting an external trainer to match SGLang's default. If the two sides use different NCCL process-group implementations, weight synchronization can hang.
+
 **Initialize weight update group**
 
 **Endpoint:** `POST /init_weights_update_group`

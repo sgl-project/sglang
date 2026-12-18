@@ -15,8 +15,10 @@ from sglang.srt.arg_groups.model_override_base import (
     use_mla_backend,
 )
 from sglang.srt.arg_groups.overrides import (
+    caller_supplied,
     declare_resolution,
     post_capture_kv_sizing_planned,
+    record_post_capture_kv_sizing_plan,
 )
 from sglang.srt.environ import envs
 from sglang.srt.model_executor.cuda_graph_config import Backend, Phase
@@ -127,104 +129,31 @@ def handle_gpu_memory_settings(server_args: Any):
     # GPU-dependent capacity defaults
     # ------------------------------------------------------------------
 
-    if gpu_mem is not None:
-        if gpu_mem < 20 * 1024:
-            # T4, 4080
-            # (chunked_prefill_size 2k, max_bs 8)
-            if cfg.chunked_prefill_size is None:
-                declare_resolution(
-                    server_args,
-                    "_handle_gpu_memory_settings",
-                    chunked_prefill_size=2048,
-                )
-            if decode_cuda_graph_config.max_bs is None:
-                decode_cuda_graph_config.max_bs = 8
-        elif gpu_mem < 35 * 1024:
-            # A10, 4090, 5090
-            # (chunked_prefill_size 4k, max_bs 128 if tp < 4 else 160)
-            # Same ceiling as the 35 to 60 GiB tier below (#46132). Measured on
-            # RTX 4090 with Qwen2.5 1.5B (LoRA) and Qwen2.5 7B (base and LoRA):
-            # raising 48 -> 128 adds ~0.14 GB of graph memory with KV capacity
-            # unchanged and removes eager decode fallback above bs=48 (#33483).
-            # 32GB Blackwell (RTX 5090) can hold decode cuda graphs well past
-            # bs=24; the previous cap forced eager decode at bs>=32 and
-            # collapsed high-concurrency throughput vs vLLM.
-            if cfg.chunked_prefill_size is None:
-                declare_resolution(
-                    server_args,
-                    "_handle_gpu_memory_settings",
-                    chunked_prefill_size=4096,
-                )
-            if decode_cuda_graph_config.max_bs is None:
-                if cfg.tp_size < 4:
-                    decode_cuda_graph_config.max_bs = 128
-                else:
-                    decode_cuda_graph_config.max_bs = 160
-        elif gpu_mem < 60 * 1024:
-            # A100 (40GB), L40,
-            # (chunked_prefill_size 4k, max_bs 128 if tp < 4 else 160)
-            # Measured on L40S with Qwen3 0.6B to 8B. Decode above the cap runs
-            # eager, and graphs up to bs=128 cost the 8B 1% of its KV pool.
-            if cfg.chunked_prefill_size is None:
-                declare_resolution(
-                    server_args,
-                    "_handle_gpu_memory_settings",
-                    chunked_prefill_size=4096,
-                )
-            if decode_cuda_graph_config.max_bs is None:
-                if cfg.tp_size < 4:
-                    decode_cuda_graph_config.max_bs = 128
-                else:
-                    decode_cuda_graph_config.max_bs = 160
-        elif gpu_mem < 90 * 1024:
-            # H100, A100
-            # (chunked_prefill_size 8k, max_bs 256 if tp < 4 else 512)
-            if cfg.chunked_prefill_size is None:
-                declare_resolution(
-                    server_args,
-                    "_handle_gpu_memory_settings",
-                    chunked_prefill_size=8192,
-                )
-            if decode_cuda_graph_config.max_bs is None:
-                if cfg.tp_size < 4:
-                    decode_cuda_graph_config.max_bs = 256
-                else:
-                    decode_cuda_graph_config.max_bs = 512
-        elif gpu_mem < 160 * 1024:
-            # H20, H200
-            # (chunked_prefill_size 8k, max_bs 256 if tp < 4 else 512)
-            if cfg.chunked_prefill_size is None:
-                declare_resolution(
-                    server_args,
-                    "_handle_gpu_memory_settings",
-                    chunked_prefill_size=8192,
-                )
-            if decode_cuda_graph_config.max_bs is None:
-                if cfg.tp_size < 4:
-                    decode_cuda_graph_config.max_bs = 256
-                else:
-                    decode_cuda_graph_config.max_bs = 512
-        else:
-            # B200, MI300
-            # (chunked_prefill_size 16k, max_bs 512)
-            if cfg.chunked_prefill_size is None:
-                declare_resolution(
-                    server_args,
-                    "_handle_gpu_memory_settings",
-                    chunked_prefill_size=16384,
-                )
-            if decode_cuda_graph_config.max_bs is None:
-                decode_cuda_graph_config.max_bs = 512
+    if gpu_mem is None:
+        chunk_size, max_bs = 4096, 160
+    elif gpu_mem < 20 * 1024:
+        chunk_size, max_bs = 2048, 8
+    elif gpu_mem < 60 * 1024:
+        # A10, RTX 4090/5090, A100 40GB and L40S. Capturing up to 128
+        # avoids eager decode for ~0.14 GB on 4090 (#33483, #46132).
+        chunk_size, max_bs = 4096, 160
+        if decode_max_bs_is_default and cfg.tp_size < 4:
+            max_bs = 128
+    elif gpu_mem < 160 * 1024:
+        # A100 80GB, H100, H20 and H200.
+        chunk_size, max_bs = 8192, 512
+        if decode_max_bs_is_default and cfg.tp_size < 4:
+            max_bs = 256
     else:
-        # Fallback defaults when gpu_mem is None
-        if cfg.chunked_prefill_size is None:
-            declare_resolution(
-                server_args,
-                "_handle_gpu_memory_settings",
-                chunked_prefill_size=4096,
-            )
-        if decode_cuda_graph_config.max_bs is None:
-            decode_cuda_graph_config.max_bs = 160
+        # B200, MI300.
+        chunk_size, max_bs = 16384, 512
+
+    if cfg.chunked_prefill_size is None:
+        declare_resolution(
+            server_args, "_handle_gpu_memory_settings", chunked_prefill_size=chunk_size
+        )
+    if decode_max_bs_is_default:
+        decode_cuda_graph_config.max_bs = max_bs
 
     # Cover every batch one DP rank can run, so the default never runs eager.
     if decode_max_bs_is_default and cfg.max_running_requests is not None:
@@ -251,32 +180,22 @@ def handle_gpu_memory_settings(server_args: Any):
         else:
             decode_cuda_graph_config.max_bs = max(decode_cuda_graph_config.bs)
     else:
-        # Reuse decode_cuda_graph_config.bs for cpu graph and use torch_compile_max_bs for cpu graph batch size limit,
-        # as cpu graph is based on torch.compile
+        # CPU graphs use torch.compile. An explicit list takes precedence
+        # over decode.max_bs, then the torch_compile_max_bs default.
         if decode_cuda_graph_config.bs is not None:
             max_bs = max(decode_cuda_graph_config.bs)
-            declare_resolution(
-                server_args,
-                "_handle_gpu_memory_settings",
-                torch_compile_max_bs=max_bs,
-            )
-            decode_cuda_graph_config.max_bs = max_bs
+        elif (Phase.DECODE, "max_bs") in getattr(
+            server_args, "_cuda_graph_config_locked", set()
+        ):
+            max_bs = decode_cuda_graph_config.max_bs
         else:
-            # If decode_cuda_graph_config.bs is not set, an explicit decode.max_bs takes
-            # precedence over the default torch_compile_max_bs
-            if (Phase.DECODE, "max_bs") in getattr(
-                server_args, "_cuda_graph_config_locked", set()
-            ):
-                max_bs = decode_cuda_graph_config.max_bs
-            else:
-                max_bs = cfg.torch_compile_max_bs
+            max_bs = cfg.torch_compile_max_bs
 
-            declare_resolution(
-                server_args,
-                "_handle_gpu_memory_settings",
-                torch_compile_max_bs=max_bs,
-            )
-            decode_cuda_graph_config.max_bs = max_bs
+        declare_resolution(
+            server_args, "_handle_gpu_memory_settings", torch_compile_max_bs=max_bs
+        )
+        decode_cuda_graph_config.max_bs = max_bs
+        if decode_cuda_graph_config.bs is None:
             decode_cuda_graph_config.bs = generate_cpu_graph_batch_sizes(server_args)
 
         assert cfg.torch_compile_max_bs > 0, (
@@ -285,8 +204,10 @@ def handle_gpu_memory_settings(server_args: Any):
         decode_cuda_graph_config.max_bs = cfg.torch_compile_max_bs
 
     if prefill_cuda_graph_config.max_bs is None:
-        # Default to the chunked prefill size; cap MLA capture at 8192 tokens.
-        if not use_mla_backend(server_args):
+        if (
+            not use_mla_backend(server_args)
+            or envs.SGLANG_ENABLE_POST_CAPTURE_KV_SIZING.get()
+        ):
             prefill_cuda_graph_config.max_bs = cfg.chunked_prefill_size
         else:
             prefill_cuda_graph_config.max_bs = min(8192, cfg.chunked_prefill_size)
@@ -329,10 +250,34 @@ def handle_gpu_memory_settings(server_args: Any):
         )
 
     # ------------------------------------------------------------------
-    # Static memory and runtime headroom
+    # Symmetric-memory preallocation
     # ------------------------------------------------------------------
 
-    if cfg.mem_fraction_static is None:
+    if cfg.enable_symm_mem and not envs.SGLANG_SYMM_MEM_PREALLOC_GB_SIZE.is_set():
+        envs.SGLANG_SYMM_MEM_PREALLOC_GB_SIZE.set(4)
+        logger.warning(
+            "Symmetric memory is enabled, setting symmetric memory prealloc size to 4GB as default."
+            "Use environment variable SGLANG_SYMM_MEM_PREALLOC_GB_SIZE to change the prealloc size."
+        )
+
+
+def handle_mem_fraction_static(server_args: Any):
+    """Runs after every hook that changes the decision's inputs (model attention
+    defaults, backend fallbacks, CUDA graph backends and buckets, prefill CP),
+    so the fraction and the runtime KV pool rely on the same decision.
+    """
+    cfg = resolving_view(server_args)
+    gpu_mem = get_device_memory_capacity(cfg.device)
+    decode_cuda_graph_config = cfg.cuda_graph_config.decode
+    use_post_capture_kv_sizing = post_capture_kv_sizing_planned(server_args)
+    record_post_capture_kv_sizing_plan(server_args, use_post_capture_kv_sizing)
+
+    # A model hook's default fraction is tuned for the eager-reserve path;
+    # post-capture sizing replaces it, while a fraction the caller set is kept.
+    if cfg.mem_fraction_static is None or (
+        use_post_capture_kv_sizing
+        and not caller_supplied(server_args, "mem_fraction_static")
+    ):
         model_config = model_config_of(server_args)
         from sglang.srt.arg_groups.model_overrides.nemotron_decision import (
             apply_nemotron_decision_prefill_defaults,
@@ -348,9 +293,8 @@ def handle_gpu_memory_settings(server_args: Any):
             and not cfg.language_model_only
             and cfg.disaggregation_mode != "decode"
         )
-        post_capture_kv_sizing = post_capture_kv_sizing_planned(server_args)
 
-        if post_capture_kv_sizing:
+        if use_post_capture_kv_sizing:
             # Post-capture sizing measures free memory after graph capture, so
             # skip the graph/activation reserve; keep only the floor + parallel slack.
             reserved_mem = 1536
@@ -364,7 +308,11 @@ def handle_gpu_memory_settings(server_args: Any):
                 draft_tokens = cfg.speculative_num_draft_tokens or 1
                 activation_tokens = max(running_requests * draft_tokens, 2048)
             elif cfg.chunked_prefill_size > 0:
-                activation_tokens = max(cfg.chunked_prefill_size, 2048)
+                # Attention schedules per-rank chunks, but the FFN sees the
+                # combined batch across attention DP ranks.
+                activation_tokens = max(
+                    cfg.chunked_prefill_size * cfg.attn_dp_size, 2048
+                )
             else:
                 activation_tokens = max(cfg.max_prefill_tokens, 2048)
             # Constant meta data (e.g., from attention backend) + activation slack.
@@ -401,26 +349,41 @@ def handle_gpu_memory_settings(server_args: Any):
             mem_fraction_static = adjust_mem_fraction_for_vlm(
                 mem_fraction_static,
                 model_config,
-                post_capture_kv_sizing,
+                use_post_capture_kv_sizing,
                 gpu_mem,
             )
 
         declare_resolution(
             server_args,
-            "_handle_gpu_memory_settings",
+            "handle_mem_fraction_static",
             mem_fraction_static=mem_fraction_static,
         )
 
-    # ------------------------------------------------------------------
-    # Symmetric-memory preallocation
-    # ------------------------------------------------------------------
-
-    if cfg.enable_symm_mem and not envs.SGLANG_SYMM_MEM_PREALLOC_GB_SIZE.is_set():
-        envs.SGLANG_SYMM_MEM_PREALLOC_GB_SIZE.set(4)
-        logger.warning(
-            "Symmetric memory is enabled, setting symmetric memory prealloc size to 4GB as default."
-            "Use environment variable SGLANG_SYMM_MEM_PREALLOC_GB_SIZE to change the prealloc size."
-        )
+    # aiter with a long context keeps attention workspace outside the static pool.
+    model_config = model_config_of(server_args)
+    if (
+        resolved_view(server_args).attention_backend == "aiter"
+        and model_config.context_len > 8192
+    ):
+        if (
+            caller_supplied(server_args, "mem_fraction_static")
+            and envs.SGLANG_AITER_HONOR_EXPLICIT_MEM_FRACTION.get()
+        ):
+            logger.warning(
+                "attention_backend=aiter with context_len=%d (>8192) normally "
+                "scales mem_fraction_static by 0.85 to reserve non-static "
+                "workspace, but SGLANG_AITER_HONOR_EXPLICIT_MEM_FRACTION is set, "
+                "so mem_fraction_static=%.3f is used as-is. Ensure enough memory "
+                "is left for attention workspace and CUDA graphs.",
+                model_config.context_len,
+                cfg.mem_fraction_static,
+            )
+        else:
+            declare_resolution(
+                server_args,
+                "handle_mem_fraction_static",
+                mem_fraction_static=cfg.mem_fraction_static * 0.85,
+            )
 
 
 def reserve_for_graph_mb(server_args: Any) -> float:

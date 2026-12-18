@@ -415,7 +415,21 @@ sglang serve \
 
 ### Performance Optimization
 
-For multimodal models, you can use `--mm-feature-transport=cuda_ipc` to optimize for latency at the cost of increased GPU memory usage:
+#### Image preprocessing on NVIDIA CUDA
+
+For standard VLM serving, leave `--image-processor-backend` at its default (`auto`).
+Supported models use SGLang's CUDA kernels automatically for operations such as
+resizing, normalization, and patchification. For example, Kimi-K2.5 and K3 call
+these kernels from their own processors. Supported Qwen-VL and GLM-V processors
+use them for compatible inputs and otherwise fall back to the Transformers implementation.
+
+Selecting `torchvision` or `pil` chooses a Transformers image processor backend,
+not a particular kernel. You do not need to enable CUDA IPC to use GPU preprocessing.
+
+#### Feature transport
+
+`--mm-feature-transport` controls how preprocessed features reach the scheduler.
+Use `--mm-feature-transport=cuda_ipc` to reduce transfer latency at the cost of increased GPU memory usage:
 
 - **Default behavior**: Multimodal feature tensors are moved to CPU after processing to save GPU memory
 - **With `--mm-feature-transport=cuda_ipc`**: Feature tensors stay in a bounded GPU pool shared over CUDA IPC, reducing device-to-host copy overhead and improving latency, but consuming more GPU memory
