@@ -95,8 +95,10 @@ class TestLiteTopkRowChunks(CustomTestCase):
 
         def fake_topk(q, weights, kv_fp8, kv_scale, ks, ke, topk, *, out_offsets, out):
             self.assertLessEqual(q.shape[0], budget_rows)
-            for t in (q[:, 0, 0], weights[:, 0], ke - num_kv, out_offsets - 5):
-                self.assertTrue(torch.equal(t, ks))
+            torch.testing.assert_close(q[:, 0, 0], ks)
+            torch.testing.assert_close(weights[:, 0], ks)
+            torch.testing.assert_close(ke, ks + num_kv)
+            torch.testing.assert_close(out_offsets, ks + 5)
             out[:, 0] = ks
 
         with mock.patch.object(dsa_indexer, "fp8_indexer_topk", fake_topk):

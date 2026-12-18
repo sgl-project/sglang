@@ -1591,29 +1591,41 @@ class TestNixlUnifiedMemory(CustomTestCase):
         self.assertEqual(num_kv_slots([128, 0, 512], [32, 0, 128]), 4)
         self.assertEqual(num_kv_slots([0, 0], [0, 0]), 0)
 
-    def test_prepared_kv_skips_elided_layers(self):
+    def _elided_kv_manager(self, src_sizes, peer_sizes):
         mgr = self._manager()
         mgr.enable_unified_memory = False
         mgr.is_mla_backend = True
         mgr._num_slots_src = 4
-        mgr.kv_args.kv_data_ptrs = [0x1000, 0, 0x3000]
-        mgr.kv_args.kv_item_lens = [32, 0, 128]
-        mgr.kv_args.kv_data_lens = [128, 0, 512]
-        peer = self._peer(mgr)
-        peer.requires_dcp_relayout = False
-        peer.dst_num_slots = 4
-        peer.dst_kv_ptrs = [0x4000, 0x5000, 0x6000]
-        peer.dst_kv_item_lens = [32, 32, 128]
-        peer.dst_kv_mem_kinds = ["VRAM"] * 3
-        mgr.decode_kv_args_table = {peer.agent_name: peer}
+        mgr.kv_args.kv_data_ptrs = [
+            i * 0x1000 if size else 0 for i, size in enumerate(src_sizes, start=1)
+        ]
+        mgr.kv_args.kv_item_lens = src_sizes
+        mgr.kv_args.kv_data_mem_kinds = ["VRAM"] * len(src_sizes)
+        mgr.kv_args.kv_data_lens = [size * mgr._num_slots_src for size in src_sizes]
+        mgr.decode_kv_args_table = {}
+        dst_ptrs = [0x4000, 0x5000, 0x6000]
+        for name, sizes in peer_sizes.items():
+            peer = self._peer(mgr)
+            peer.agent_name = name
+            peer.requires_dcp_relayout = False
+            peer.dst_num_slots = 4
+            peer.dst_kv_ptrs = dst_ptrs
+            peer.dst_kv_item_lens = sizes
+            peer.dst_kv_mem_kinds = ["VRAM"] * 3
+            mgr.decode_kv_args_table[name] = peer
         agent = MagicMock(spec=ReloadFakeAgent, wraps=ReloadFakeAgent())
         attach_nixl_transport(
             mgr,
             agent,
             kv=mgr.kv_args.kv_data_ptrs,
-            peers=[peer.agent_name],
-            peer_kv=peer.dst_kv_ptrs,
+            peers=peer_sizes,
+            peer_kv=dst_ptrs,
         )
+        return mgr, agent
+
+    def test_prepared_kv_skips_elided_layers(self):
+        mgr, agent = self._elided_kv_manager([32, 0, 128], {"peer": [32, 32, 128]})
+        peer = mgr.decode_kv_args_table["peer"]
         mgr._prepare_payload_xfer(peer)
         mgr.send_kvcache(
             peer.agent_name, np.array([1], np.int32), np.array([2], np.int32)
@@ -1627,6 +1639,21 @@ class TestNixlUnifiedMemory(CustomTestCase):
         _, _, src_indices, _, dst_indices = agent.make_prepped_xfer.call_args.args
         np.testing.assert_array_equal(src_indices, [1, 5])
         np.testing.assert_array_equal(dst_indices, [2, 6])
+
+    def test_source_layout_tracks_which_layers_each_peer_skips(self):
+        mgr, agent = self._elided_kv_manager(
+            [32, 32, 128], {"first": [32, 0, 128], "second": [0, 32, 128]}
+        )
+        for peer in mgr.decode_kv_args_table.values():
+            mgr._prepare_payload_xfer(peer)
+
+        # Both peers need two layers, but the first source layer differs.
+        sources = [
+            call.args[1][:, 0].tolist()
+            for call in agent.prep_xfer_dlist.call_args_list
+            if not call.args[0]
+        ]
+        self.assertEqual(sources, [[0x1000, 0x3000], [0x2000, 0x3000]])
 
     def test_plain_layout_rejection_does_not_prevent_next_peer(self):
         """Reject incompatible rows and preserve the stride of padded host pages."""
