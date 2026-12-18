@@ -95,9 +95,6 @@ def _module_to_local_device(
         module.__dict__.pop(_PARTIAL_MOVE_ATTR, None)
 
 
-_UNMARKED = object()
-
-
 def _undo_failed_move(
     module: nn.Module,
     *,
@@ -106,7 +103,7 @@ def _undo_failed_move(
     original_tensors: tuple[list[_ParameterRef], list[_BufferRef]] | None,
     error: BaseException,
 ) -> None:
-    mark_before = module.__dict__.get(_PARTIAL_MOVE_ATTR, _UNMARKED)
+    mark_before = module.__dict__.get(_PARTIAL_MOVE_ATTR)
     # stays if the wait or the rollback raises; a needless mark only costs a reload
     _set_partial_move_mark(module, dtype=dtype)
     # Module._apply's frames would hold a device copy for as long as the error lives
@@ -130,7 +127,7 @@ def _undo_failed_move(
         _same_device(tensor.device, device)
         for tensor in chain(module.parameters(), module.buffers())
     ):
-        if mark_before is _UNMARKED or mark_before is None:
+        if mark_before is None:
             module.__dict__.pop(_PARTIAL_MOVE_ATTR)
         else:
             module.__dict__[_PARTIAL_MOVE_ATTR] = mark_before
