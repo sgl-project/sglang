@@ -11,7 +11,7 @@ set -uo pipefail
 main() {
   export WORK="${WORK:-/root/hyocr}"
   # The commit under test. SCRIPTS_SHA is its child and only adds this folder.
-  export CODE_SHA="${CODE_SHA:-ce5263b40132d98357d545f812590b74bae185b3}"
+  export CODE_SHA="${CODE_SHA:-2c567335ad4a1a6de0f451eb6b033f180e6c8d25}"
   export SCRIPTS_SHA="${1:-${SCRIPTS_SHA:-}}"
   local fork_url="${FORK_URL:-https://github.com/weichaohuang1220/sglang.git}"
   if [ -z "$SCRIPTS_SHA" ]; then
