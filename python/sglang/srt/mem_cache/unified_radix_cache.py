@@ -5583,7 +5583,12 @@ class UnifiedRadixCache(BasePrefixCache):
         self.session.release_session(session_id)
 
     def enable_session_partial_page_append(self) -> None:
-        """Opt in before serving. The runner must decode every partial-page hit."""
+        """Enable Ascend partial-page reuse for downstream streaming runners.
+
+        Call this before opening any sessions. The runner must process every
+        partial-page hit as a single Decode step. The default scheduler cannot
+        guarantee this, so partial-page reuse is disabled by default.
+        """
         self.session.validate_partial_page_append()
         self._validate_npu_session_layout()
         self.session.partial_page_append = True
