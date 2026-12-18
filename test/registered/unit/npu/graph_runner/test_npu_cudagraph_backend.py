@@ -12,7 +12,9 @@ from sglang.srt.model_executor.forward_mode import ForwardMode
 from sglang.srt.model_executor.runner import DecodeCudaGraphRunner
 from sglang.srt.model_executor.runner.shape_key import ShapeKey
 from sglang.srt.runtime_context import get_forward, get_parallel
-from sglang.srt.speculative.dspark_components.dspark_worker_v2 import DSparkWorkerV2
+from sglang.srt.speculative.dspark_components.dspark_worker_v2 import (
+    _draft_graph_pool_scope,
+)
 from sglang.srt.speculative.eagle_draft_cuda_graph_runner import (
     EAGLEDraftCudaGraphRunner,
 )
@@ -104,19 +106,25 @@ class TestDSparkGraphPool(CustomTestCase):
         target_runner = self.target._decode_runner
         target_runner.stream = self.stream
         target_runner.backend = self.target
+        target_runner.model_runner.decode_cuda_graph_runner = target_runner
         with self.target.capture_session(self.stream):
             pass
-        self.worker = DSparkWorkerV2.__new__(DSparkWorkerV2)
-        self.worker.device = "npu"
-        self.worker.model_runner = target_runner.model_runner
-        self.worker.model_runner.decode_cuda_graph_runner = target_runner
-        self.worker.draft_model_runner = self.draft._decode_runner.model_runner
-        self.worker._verify_planner = SimpleNamespace(mode_value="static")
+
+    def _pool_scope(self, draft, verify_mode="static"):
+        return _draft_graph_pool_scope(
+            device="npu",
+            capture_decode_cuda_graph=True,
+            verify_mode=verify_mode,
+            draft_model_runner=draft._decode_runner.model_runner,
+            target_model_runner=self.target._decode_runner.model_runner,
+        )
 
     def _backend(self, is_draft):
-        runner = _make_decode_runner()
-        runner.model_runner.is_draft_worker = is_draft
-        runner.capture_forward_mode = ForwardMode.TARGET_VERIFY
+        runner = SimpleNamespace(
+            device_module=_device_module_stub(),
+            model_runner=SimpleNamespace(is_draft_worker=is_draft),
+            capture_forward_mode=ForwardMode.TARGET_VERIFY,
+        )
         backend, _ = _make_backend(runner)
         backend._memory_saver_adapter = mod.TorchMemorySaverAdapter.create(enable=False)
         self.addCleanup(backend.cleanup)
@@ -126,7 +134,7 @@ class TestDSparkGraphPool(CustomTestCase):
         other = self._backend(True)
         with (
             envs.SGLANG_NPU_SHARE_DSPARK_GRAPH_POOL.override(True),
-            self.worker._draft_graph_pool_scope(True),
+            self._pool_scope(self.draft),
             self.draft.capture_session(self.stream),
             other.capture_session(self.stream),
         ):
@@ -148,10 +156,7 @@ class TestDSparkGraphPool(CustomTestCase):
     def test_disabled_or_incompatible_capture_keeps_private_pool(self):
         for case in ("disabled", "compact", "device", "stream", "memory_saver"):
             draft = self._backend(True)
-            self.worker.draft_model_runner = draft._decode_runner.model_runner
-            self.worker._verify_planner.mode_value = (
-                "compact" if case == "compact" else "static"
-            )
+            verify_mode = "compact" if case == "compact" else "static"
             if case == "device":
                 draft._device_id += 1
             if case == "memory_saver":
@@ -159,20 +164,42 @@ class TestDSparkGraphPool(CustomTestCase):
             with (
                 self.subTest(case=case),
                 envs.SGLANG_NPU_SHARE_DSPARK_GRAPH_POOL.override(case != "disabled"),
-                self.worker._draft_graph_pool_scope(True),
+                self._pool_scope(draft, verify_mode),
                 draft.capture_session(object() if case == "stream" else self.stream),
             ):
                 self.assertIsNot(draft._pool, self.target._pool)
 
     def test_failed_capture_does_not_publish_pool_to_retry(self):
+        """A retry on another stream must not reuse a failed capture's shared pool."""
+        key = ShapeKey(size=2)
         with (
+            mock.patch.dict("sys.modules", torch_npu=mock.Mock()),
+            mock.patch.object(torch, "npu", create=True),
             envs.SGLANG_NPU_SHARE_DSPARK_GRAPH_POOL.override(True),
             self.assertRaisesRegex(RuntimeError, "capture failed"),
-            self.worker._draft_graph_pool_scope(True),
+            self._pool_scope(self.draft),
+            self.draft.capture_session(self.stream),
         ):
+            self.assertIs(self.draft._pool, self.target._pool)
+            self.assertIs(self.draft._replay_order, self.target._replay_order)
+            self.draft.capture_one(key, lambda: "partial")
+            self.assertTrue(self.draft.can_run(None, key))
             raise RuntimeError("capture failed")
-        with self.draft.capture_session(self.stream):
+        self.assertIsNone(get_forward().npu_dspark_graph_pair)
+        self.assertIsNone(self.draft._capture_stream)
+        self.assertIsNone(self.draft._pool)
+        self.assertIsNone(self.draft._replay_order)
+        self.assertFalse(self.draft.can_run(None, key))
+        self.assertNotIn(key, self.draft._outputs)
+
+        with (
+            envs.SGLANG_NPU_SHARE_DSPARK_GRAPH_POOL.override(False),
+            self._pool_scope(self.draft),
+            self.draft.capture_session(object()),
+        ):
+            self.assertIsNotNone(self.draft._pool)
             self.assertIsNot(self.draft._pool, self.target._pool)
+            self.assertIsNone(self.draft._replay_order)
 
 
 class TestNPUCudaGraphBackend(CustomTestCase):
