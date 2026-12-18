@@ -90,6 +90,12 @@ def gated_silu_mul(gate_up: torch.Tensor, x: torch.Tensor, gate_w: torch.Tensor)
     return out
 
 
+def _fc2_store_warps(nb: bool) -> int:
+    v = int(os.environ.get("SGLANG_Q38_MOE_PREFILL_FC2_SW", "0"))
+    on = nb and all(os.environ.get(f"SGLANG_Q38_MOE_PREFILL_FC2_{k}", "0") == "1" for k in ("EIDX", "C2"))
+    return v if on and v in (1, 2, 4) else 0
+
+
 def arm_bf16_combine(out: torch.Tensor, ready: torch.cuda.Event) -> None:
     _BF16_COMBINE[:] = [out, ready]
 
@@ -373,6 +379,7 @@ def fc2(
     tile256_meta: bool = False,
     early_idx: bool = False,
     c_stages: int = 1,
+    store_warp: int = 0,
 ) -> None:
     """GEMM2 storing each permuted row, alpha-scaled, to its expanded (token, slot) row of `out` (non-PDL).
 
@@ -415,7 +422,8 @@ def fc2(
     )
     sizes = (permuted_m, n, k, num_experts, num_tokens, top_k)
     stream = cuda.CUstream(torch.cuda.current_stream().cuda_stream)
-    key = (tile, mma_tiler, mma_inst, cluster, top_k, fused_finalize, row_local_sync, tile256_meta, early_idx, c_stages)
+    key = (tile, mma_tiler, mma_inst, cluster, top_k, fused_finalize, row_local_sync, tile256_meta, early_idx, c_stages,
+           store_warp)
     compiled = _FC2_KERNELS.get(key)
     if compiled is None:
         # The vendored epilogue copies whole N tiles; the unshuffle works on whole 32-column blocks.
@@ -438,6 +446,7 @@ def fc2(
             tile256_meta=tile256_meta,
             early_idx=early_idx,
             c_stages=c_stages,
+            store_warp=store_warp,
         )
         compiled = cute.compile(
             kernel.wrapper,
@@ -553,6 +562,9 @@ def run_routed_experts(dispatch_output, quant_info, weights: TrtllmLayoutPrefill
         early_idx=os.environ.get("SGLANG_Q38_MOE_PREFILL_FC2_EIDX", "0") == "1",
         # SGLANG_Q38_MOE_PREFILL_FC2_C2 (default off, read per call; needs FC2_NB=1): two C staging buffers.
         c_stages=2 if os.environ.get("SGLANG_Q38_MOE_PREFILL_FC2_C2", "0") == "1" and nb else 1,
+        # SGLANG_Q38_MOE_PREFILL_FC2_SW (default 0, read per call): number of store warps (4) that issue the row copies
+        # while the epilogue fills the other C stage; needs FC2_NB=1 FC2_EIDX=1 FC2_C2=1 (same values and copies).
+        store_warp=_fc2_store_warps(nb),
         **(T256_TACTIC if t256 == "2" else tactic),
     )
     ncp._log_once("trtllm-engaged", logging.INFO, "%s engaged: first call rows=%d pdl=%s", ENV, m, pdl)

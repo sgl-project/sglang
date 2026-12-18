@@ -190,6 +190,7 @@ class Sm107BlockScaledContiguousGroupedGemmFinalizeFusionKernel:
         tile256_meta: bool = False,
         early_idx: bool = False,
         c_stages: int = 1,
+        store_warp: int = 0,
     ):
         # flashinfer dispatcher compatibility: the pre-sync kernel took
         # `enable_pdl`; the TRT-LLM version has no PDL path, so the value is
@@ -217,6 +218,14 @@ class Sm107BlockScaledContiguousGroupedGemmFinalizeFusionKernel:
         # c_stages 2 (unfused expanded-row store with row_local_sync): two C staging buffers; a tile's row copies
         # drain from one while the next tile's rows are written to the other (wait_group.read 1 instead of 0).
         self.c_stages = c_stages
+        # store_warp (unfused, row_local_sync + early_idx + c_stages 2): this many extra warps (1, 2 or 4) issue the
+        # expanded-row copies of C stage s while the epilogue warps fill stage s^1, instead of the epilogue warps
+        # filling and then issuing in turn. Handoff: a 2-stage mbarrier pipeline (epilogue = producer, store warps =
+        # consumer) with the tile meta and the rows' expanded indices in smem; a stage is released once its copies
+        # have read sC. Copy issue costs ~70 cycles per copy per warp, so 4 store warps are needed. Same values.
+        self.store_warp = int(store_warp)
+        assert self.store_warp in (0, 1, 2, 4)
+        assert not store_warp or (row_local_sync and early_idx and c_stages == 2)
         assert c_stages in (1, 2) and (c_stages == 1 or (row_local_sync and not use_fused_finalize))
         assert not early_idx or not use_fused_finalize
         assert not early_idx or mma_tiler[0] // (2 if mma_inst_shape[0] == 256 else 1) == 128, "one row per thread"
@@ -237,6 +246,7 @@ class Sm107BlockScaledContiguousGroupedGemmFinalizeFusionKernel:
         self.mma_warp_id = 4
         self.tma_warp_id = 5
         self.sched_warp_id = 6
+        self.store_warp_id = 7  # first store warp (store_warp > 0)
 
         self.threads_per_warp = 32
         self.threads_per_cta = self.threads_per_warp * len(
@@ -246,7 +256,7 @@ class Sm107BlockScaledContiguousGroupedGemmFinalizeFusionKernel:
                 self.tma_warp_id,
                 self.sched_warp_id,
             )
-        )
+        ) + self.threads_per_warp * int(store_warp)
         self.threads_wo_sched = self.threads_per_warp * len(
             (
                 *self.epilog_warp_id,
@@ -856,6 +866,9 @@ class Sm107BlockScaledContiguousGroupedGemmFinalizeFusionKernel:
             tile_info_mbar_ptr: cute.struct.MemRange[cutlass.Int64, self.num_tile_stage * 2]
             tmem_dealloc_mbar_ptr: cutlass.Int64
             tmem_holding_buf: cutlass.Int32
+            sw_mbar_ptr: cute.struct.MemRange[cutlass.Int64, 4]
+            sw_meta: cute.struct.MemRange[cutlass.Int32, 8]
+            sw_idx: cute.struct.MemRange[cutlass.Int32, 256]
             sC: cute.struct.Align[
                 cute.struct.MemRange[
                     self.c_dtype,
@@ -1033,6 +1046,17 @@ class Sm107BlockScaledContiguousGroupedGemmFinalizeFusionKernel:
             producer_group=tile_info_pipeline_producer_group,
             consumer_group=tile_info_pipeline_consumer_group,
         )
+        if cutlass.const_expr(self.store_warp):
+            sw_pipeline = pipeline.PipelineAsync.create(
+                barrier_storage=storage.sw_mbar_ptr.data_ptr(),
+                num_stages=2,
+                producer_group=pipeline.CooperativeGroup(
+                    pipeline.Agent.Thread, self.threads_per_warp * len(self.epilog_warp_id)
+                ),
+                consumer_group=pipeline.CooperativeGroup(pipeline.Agent.Thread, self.threads_per_warp * self.store_warp),
+            )
+            sMeta = storage.sw_meta.get_tensor(cute.make_layout((8,)))
+            sIdx = storage.sw_idx.get_tensor(cute.make_layout((256,)))
 
         # Initialize tensor memory allocator
         tmem = utils.TmemAllocator(
@@ -1600,6 +1624,7 @@ class Sm107BlockScaledContiguousGroupedGemmFinalizeFusionKernel:
             tile_info_consumer_state.advance()
 
             c_si = cutlass.Int32(0)
+            sw_prod_state = pipeline.make_pipeline_state(pipeline.PipelineUserType.Producer, 2)
             while is_valid_tile:
                 cst = 0
                 if cutlass.const_expr(self.c_stages == 2):
@@ -1619,6 +1644,13 @@ class Sm107BlockScaledContiguousGroupedGemmFinalizeFusionKernel:
                 if cutlass.const_expr(self.early_idx):
                     if tile_m_start + epi_tidx < tile_info[4]:
                         pre_e = permuted_idx_to_expanded_idx[tile_m_start + epi_tidx]
+                if cutlass.const_expr(self.store_warp):
+                    sw_pipeline.producer_acquire(sw_prod_state)
+                    cst = sw_prod_state.index
+                    sIdx[cst * 128 + epi_tidx] = pre_e
+                    if epi_tidx == 0:
+                        sMeta[cst * 4 + 2] = mma_tile_coord_mnl[1] * self.cta_tile_shape_mnk[1]
+                        sMeta[cst * 4 + 3] = cutlass.Int32(1)
 
                 # Get accumulator stage index
                 acc_stage_index = acc_consumer_state.index
@@ -1694,60 +1726,65 @@ class Sm107BlockScaledContiguousGroupedGemmFinalizeFusionKernel:
                     acc_pipeline.consumer_release(acc_consumer_state)
                 acc_consumer_state.advance()
 
-                # TODO:Currently finish all sts and do all reduce, do we have a better way for epilogue overlapping?
-                # Block reduce for all m-iterations
-                for m_iter_idx in cutlass.range(m_iter_cnt):
-                    permuted_row = tile_m_start + m_iter_idx * 128 + epi_tidx
-                    is_valid_row = permuted_row < tile_info[4]
+                if cutlass.const_expr(self.store_warp):
+                    # The store warps issue this stage's row copies; the commit releases the sC / index / meta writes.
+                    sw_pipeline.producer_commit(sw_prod_state)
+                    sw_prod_state.advance()
+                else:
+                    # TODO:Currently finish all sts and do all reduce, do we have a better way for epilogue overlapping?
+                    # Block reduce for all m-iterations
+                    for m_iter_idx in cutlass.range(m_iter_cnt):
+                        permuted_row = tile_m_start + m_iter_idx * 128 + epi_tidx
+                        is_valid_row = permuted_row < tile_info[4]
 
-                    if is_valid_row:
-                        if cutlass.const_expr(self.early_idx):
-                            expanded_idx = pre_e
-                        else:
-                            expanded_idx = permuted_idx_to_expanded_idx[permuted_row]
-                        # Fused: accumulate into the token's row. Unfused: each
-                        # expanded slot is written by exactly one permuted row.
-                        output_idx = expanded_idx
-                        if cutlass.const_expr(self.use_fused_finalize):
-                            output_idx = expanded_idx // self.topK
-                        coord_n = mma_tile_coord_mnl[1] * self.cta_tile_shape_mnk[1]
-                        scatter_out_offset = cute.domain_offset((output_idx, coord_n, 0), c)
+                        if is_valid_row:
+                            if cutlass.const_expr(self.early_idx):
+                                expanded_idx = pre_e
+                            else:
+                                expanded_idx = permuted_idx_to_expanded_idx[permuted_row]
+                            # Fused: accumulate into the token's row. Unfused: each
+                            # expanded slot is written by exactly one permuted row.
+                            output_idx = expanded_idx
+                            if cutlass.const_expr(self.use_fused_finalize):
+                                output_idx = expanded_idx // self.topK
+                            coord_n = mma_tile_coord_mnl[1] * self.cta_tile_shape_mnk[1]
+                            scatter_out_offset = cute.domain_offset((output_idx, coord_n, 0), c)
 
-                        # sC row index: m_iter_idx * 128 + epi_tidx
-                        sC_row = m_iter_idx * 128 + epi_tidx
+                            # sC row index: m_iter_idx * 128 + epi_tidx
+                            sC_row = m_iter_idx * 128 + epi_tidx
 
-                        if cutlass.const_expr(not self.use_fused_finalize):
-                            blk_copy(
-                                scatter_out_offset,
-                                sC[sC_row, None, cst],
-                                cutlass.Int32(self.copy_size),
-                            )
-                        elif cutlass.const_expr(self.c_dtype == cutlass.BFloat16):
-                            blk_reduce_bf16(
-                                scatter_out_offset,
-                                sC[sC_row, None, 0],
-                                cutlass.Int32(self.copy_size),
-                            )
-                        elif cutlass.const_expr(self.c_dtype == cutlass.Float32):
-                            blk_reduce_fp32(
-                                scatter_out_offset,
-                                sC[sC_row, None, 0],
-                                cutlass.Int32(self.copy_size),
-                            )
-                        elif cutlass.const_expr(self.c_dtype == cutlass.Float16):
-                            blk_reduce_fp16(
-                                scatter_out_offset,
-                                sC[sC_row, None, 0],
-                                cutlass.Int32(self.copy_size),
-                            )
-                # The next tile reuses sC. Finish the async reductions' reads
-                # before any epilogue thread overwrites its shared rows.
-                cute.arch.cp_async_bulk_commit_group()
-                cute.arch.cp_async_bulk_wait_group(self.c_stages - 1, read=True)
-                if cutlass.const_expr(not self.row_local_sync):
-                    self.epilog_sync_barrier.arrive_and_wait()
-                if cutlass.const_expr(self.c_stages == 2):
-                    c_si = c_si ^ 1
+                            if cutlass.const_expr(not self.use_fused_finalize):
+                                blk_copy(
+                                    scatter_out_offset,
+                                    sC[sC_row, None, cst],
+                                    cutlass.Int32(self.copy_size),
+                                )
+                            elif cutlass.const_expr(self.c_dtype == cutlass.BFloat16):
+                                blk_reduce_bf16(
+                                    scatter_out_offset,
+                                    sC[sC_row, None, 0],
+                                    cutlass.Int32(self.copy_size),
+                                )
+                            elif cutlass.const_expr(self.c_dtype == cutlass.Float32):
+                                blk_reduce_fp32(
+                                    scatter_out_offset,
+                                    sC[sC_row, None, 0],
+                                    cutlass.Int32(self.copy_size),
+                                )
+                            elif cutlass.const_expr(self.c_dtype == cutlass.Float16):
+                                blk_reduce_fp16(
+                                    scatter_out_offset,
+                                    sC[sC_row, None, 0],
+                                    cutlass.Int32(self.copy_size),
+                                )
+                    # The next tile reuses sC. Finish the async reductions' reads
+                    # before any epilogue thread overwrites its shared rows.
+                    cute.arch.cp_async_bulk_commit_group()
+                    cute.arch.cp_async_bulk_wait_group(self.c_stages - 1, read=True)
+                    if cutlass.const_expr(not self.row_local_sync):
+                        self.epilog_sync_barrier.arrive_and_wait()
+                    if cutlass.const_expr(self.c_stages == 2):
+                        c_si = c_si ^ 1
                 # ============================================================
                 # END OF NEW CODE
                 # ============================================================
@@ -1761,12 +1798,45 @@ class Sm107BlockScaledContiguousGroupedGemmFinalizeFusionKernel:
                 tile_info_pipeline.consumer_release(tile_info_consumer_state)
                 tile_info_consumer_state.advance()
 
-            if cutlass.const_expr(self.c_stages == 2):
+            if cutlass.const_expr(self.store_warp):
+                sw_pipeline.producer_acquire(sw_prod_state)
+                if epi_tidx == 0:
+                    sMeta[sw_prod_state.index * 4 + 3] = cutlass.Int32(0)
+                sw_pipeline.producer_commit(sw_prod_state)
+            elif cutlass.const_expr(self.c_stages == 2):
                 cute.arch.cp_async_bulk_wait_group(0, read=True)
             # Dealloc tensor memory
             tmem.relinquish_alloc_permit()
             self.epilog_sync_barrier.arrive_and_wait()
             tmem.free(acc_tmem_ptr)
+
+        # Store warps (store_warp): the row copies of C stage s while the epilogue fills s^1; a stage goes back to
+        # the epilogue once its copies have read sC. A meta valid flag of 0 ends the loop.
+        if cutlass.const_expr(self.store_warp):
+            if warp_idx >= self.store_warp_id:
+                lane = tidx - self.store_warp_id * 32  # 0 .. 32 * store_warp - 1
+                rpt = 4 // self.store_warp  # rows per thread
+                rstep = 32 * self.store_warp
+                sw_w = pipeline.make_pipeline_state(pipeline.PipelineUserType.Consumer, 2)
+                keep = tidx >= 0
+                while keep:
+                    sw_pipeline.consumer_wait(sw_w)
+                    ss = sw_w.index
+                    keep = sMeta[ss * 4 + 3] != 0
+                    if keep:
+                        cn = sMeta[ss * 4 + 2]
+                        for j in cutlass.range_constexpr(rpt):
+                            e = sIdx[ss * 128 + lane + rstep * j]
+                            if e >= 0:
+                                blk_copy(
+                                    cute.domain_offset((e, cn, 0), c),
+                                    sC[lane + rstep * j, None, ss],
+                                    cutlass.Int32(self.copy_size),
+                                )
+                    cute.arch.cp_async_bulk_commit_group()
+                    cute.arch.cp_async_bulk_wait_group(0, read=True)
+                    sw_pipeline.consumer_release(sw_w)
+                    sw_w.advance()
 
     @staticmethod
     def _compute_grid(
