@@ -20,6 +20,7 @@ layout; the scale parameters keep their checkpoint dtype (e8m0 has the same widt
 
 import functools
 import inspect
+import logging
 import os
 from types import SimpleNamespace
 
@@ -33,6 +34,8 @@ from sglang.srt.models.inkling_common.inkling2_moe import (
 )
 from sglang.srt.runtime_context import get_exec, get_parallel
 from sglang.srt.utils.device import is_gfx95_supported, is_hip
+
+logger = logging.getLogger(__name__)
 
 # e2m1 code -> value (bit 3 is the sign)
 _E2M1 = (0.0, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0)
@@ -286,12 +289,14 @@ def prepare(experts):
         scale.data = scales.contiguous().view(scale.dtype)
     del converted
     torch.cuda.empty_cache()
-    return SimpleNamespace(
+    state = SimpleNamespace(
         w13=layout.w13, w2=layout.w2,
         w13_scale=_scale_view(experts, "w13"), w2_scale=_scale_view(experts, "w2"),
         expert_mask=_expert_mask(experts), gate_mode=layout.gate_mode,
         quant_dtype=layout.quant_dtype, front=front,
     )  # fmt: skip
+    state.front2k = _front2k_state(experts, state)
+    return state
 
 
 def reprepare(experts, staged):
@@ -314,7 +319,7 @@ def _quant_dtype(fp8):
     return dtypes.fp8 if fp8 else dtypes.fp4x2
 
 
-def decode_configs(state, gate_cap, up_cap):
+def decode_configs(state, gate_cap, up_cap, tokens=None):
     """The config AITER's fused_moe_2stages resolves for each padded decode bucket of this layer: the get_2stage_cfgs
     call it makes per forward (the tuned row for this GPU and key, its discard rules, AITER_BYPASS_TUNE_CONFIG)."""
     from aiter import ActivationType, QuantType
@@ -340,7 +345,8 @@ def decode_configs(state, gate_cap, up_cap):
     # AITER pins differ in the resolver's keywords; fused_moe_2stages passes only those its resolver takes.
     accepted = inspect.signature(get_2stage_cfgs).parameters
     keywords = {key: value for key, value in keywords.items() if key in accepted}
-    buckets = sorted({get_padded_M(tokens) for tokens in range(1, MAX_TOKENS + 1)})
+    tokens = range(1, MAX_TOKENS + 1) if tokens is None else tokens
+    buckets = sorted({get_padded_M(count) for count in tokens})
     return {
         bucket: get_2stage_cfgs(
             bucket, model_dim, inter_dim, num, 8, torch.bfloat16, state.quant_dtype, state.quant_dtype,
@@ -393,15 +399,16 @@ def _front_state(experts, state):
 
 def uses_fused_front(experts, gate, x) -> bool:
     """Decode-size batches take the fused front (inkling2_aiter_front) in place of route_topk + AITER's sort and
-    activation quantization, where the layer has one and the gate is its kind (top-8 with a bias)."""
+    activation quantization, where the layer has one and the gate is its kind (top-8 with a bias); so do the larger
+    batches whose row count the layer's two-launch front covers (_front2k_state)."""
     from sglang.kernels.ops.moe.inkling2_aiter_front import MAX_TOKENS
 
-    return (
-        experts.aiter_moe.front is not None
-        and gate.topk == 8
-        and gate.bias is not None
-        and x.shape[0] <= MAX_TOKENS
-    )
+    state = experts.aiter_moe
+    if gate.topk != 8 or gate.bias is None:
+        return False
+    if x.shape[0] <= MAX_TOKENS:
+        return state.front is not None
+    return x.shape[0] in (state.front2k or ())
 
 
 _COMBINE_BF16_AR = os.environ.get("SGLANG_INKLING2_MOE_COMBINE_BF16_AR", "0") == "1"
@@ -444,14 +451,22 @@ def _reduce(experts, out, tokens, combine, dtype):
 
 def forward_fused_front(experts, gate, x, combine):
     """forward() with the router's top-k, AITER's sort and the input quantization from the fused front; same
-    experts and stage-1 / stage-2 kernels (block_m 32), same EP reduction."""
+    experts and stage-1 / stage-2 kernels (block_m 32), same EP reduction. Batches above the fused front's tokens
+    run the two-launch front (forward_front2k)."""
     from aiter import ActivationType, QuantType, dtypes
     from aiter.fused_moe import fused_moe_2stages
 
-    from sglang.kernels.ops.moe.inkling2_aiter_front import BLOCK_M, fused_front
+    from sglang.kernels.ops.moe.inkling2_aiter_front import (
+        BLOCK_M,
+        MAX_TOKENS,
+        fused_front,
+    )
 
     state = experts.aiter_moe
     x = x.contiguous()
+    if x.shape[0] > MAX_TOKENS:
+        out = forward_front2k(experts, gate, x)
+        return _reduce(experts, out, x.shape[0], combine, x.dtype)
     qdtype = state.quant_dtype
     weights, ids, sorted_ids, sorted_w, sorted_e, nvalid, q, scales, moe_buf = fused_front(
         state=state.front, partials=gate.partials(x), bias=gate.bias, global_scale=gate._one,
@@ -468,6 +483,94 @@ def forward_fused_front(experts, gate, x, combine):
         prequantized_a1=q.view(qdtype), prequantized_a1_scale=scales.view(dtypes.fp8_e8m0),
     )  # fmt: skip
     return _reduce(experts, out, x.shape[0], combine, x.dtype)
+
+
+# SGLANG_INKLING2_MOE_FRONT2K=1: batches of FRONT2K_TOKENS rows (above the fused front's range) take the two-launch front (inkling2_front2k) in place of route_topk + AITER's sort and quantization.
+_FRONT2K = os.environ.get("SGLANG_INKLING2_MOE_FRONT2K", "0") == "1"
+FRONT2K_TOKENS = (65, 512)
+
+
+def _spans(values):
+    """Sorted ints as "a-b, c-d" runs, for the log."""
+    runs = []
+    for value in sorted(values):
+        if runs and value == runs[-1][1] + 1:
+            runs[-1][1] = value
+        else:
+            runs.append([value, value])
+    return ", ".join(f"{a}-{b}" if a != b else str(a) for a, b in runs)
+
+
+def _front2k_state(experts, state):
+    """SGLANG_INKLING2_MOE_FRONT2K=1: the row counts of FRONT2K_TOKENS at which forward_fused_front runs the layer on
+    the two-launch front: where the fused front's AITER entry points exist, the layer has at most MAX_LOCAL_EXPERTS
+    local experts and whole quantizing chunks, and AITER resolves a config that reads the front's input for the row
+    count's padded bucket (_front_fits; a tuned row with another block_m keeps AITER's sort there); else None."""
+    if not _FRONT2K:
+        return None
+    try:
+        from sglang.kernels.ops.moe.inkling2_front2k import (
+            BLOCK_M,
+            MAX_LOCAL_EXPERTS,
+            MAX_TOKENS,
+            QUANT_CHUNK,
+        )
+    except ImportError as err:
+        logger.warning(
+            "SGLANG_INKLING2_MOE_FRONT2K is set, but inkling2_front2k does not import (%r)",
+            err,
+        )  # fmt: skip
+        return None
+    if (
+        not _front_available()
+        or state.w13.shape[0] > MAX_LOCAL_EXPERTS
+        or state.w2.shape[1] % QUANT_CHUNK
+    ):
+        return None
+    from aiter.fused_moe import get_padded_M
+
+    tokens = range(FRONT2K_TOKENS[0], min(FRONT2K_TOKENS[1], MAX_TOKENS) + 1)
+    configs = decode_configs(
+        state=state, gate_cap=experts.gate_cap, up_cap=experts.up_cap, tokens=tokens
+    )
+    rows = frozenset(
+        count for count in tokens if _front_fits(configs[get_padded_M(count)], BLOCK_M)
+    )
+    logger.info(
+        "SGLANG_INKLING2_MOE_FRONT2K: %s layers run the two-launch front at %s of %d-%d rows",
+        "MXFP4" if state.gate_mode == "separated" else "MXFP8", _spans(rows) or "none", *FRONT2K_TOKENS,
+    )  # fmt: skip
+    return rows or None
+
+
+def forward_front2k(experts, gate, x):
+    """forward(reduce=False) on the two-launch front (inkling2_front2k) at the row counts _front2k_state covers:
+    the router's top-k, AITER's sort and the input quantization from the front, then the stage-1 / stage-2 kernels
+    forward() resolves at these rows (block_m 32). This rank's bf16 partial sums, unreduced."""
+    from aiter import ActivationType, QuantType, dtypes
+    from aiter.fused_moe import fused_moe_2stages
+
+    from sglang.kernels.ops.moe.inkling2_front2k import BLOCK_M, fused_front_2k
+
+    state = experts.aiter_moe
+    qdtype = state.quant_dtype
+    num_local = state.w13.shape[0]
+    weights, ids, sorted_ids, sorted_w, sorted_e, nvalid, q, scales, moe_buf = fused_front_2k(
+        partials=gate.partials(x), bias=gate.bias, global_scale=gate._one, route_scale=gate.route_scale, x=x,
+        start=experts.ep_rank * num_local, num_experts=experts.num_global_experts, num_local=num_local,
+        fp8=state.gate_mode == "interleave",
+    )  # fmt: skip
+    return fused_moe_2stages(
+        hidden_states=x, w1=state.w13, w2=state.w2, topk=8, sorted_ids=sorted_ids, sorted_weights=sorted_w,
+        sorted_expert_ids=sorted_e, num_valid_ids=nvalid, moe_out=moe_buf, isG1U1=True, block_size_M=BLOCK_M,
+        activation=ActivationType.Situv2, quant_type=QuantType.per_1x32,
+        q_dtype_a=qdtype, q_dtype_w=qdtype, w1_scale=state.w13_scale, w2_scale=state.w2_scale,
+        topk_ids=ids, topk_weights=weights, beta=experts.gate_cap, linear_beta=experts.up_cap,
+        expert_mask=state.expert_mask, routing_num_experts=experts.num_global_experts, gate_mode=state.gate_mode,
+        prequantized_a1=q.view(qdtype), prequantized_a1_scale=scales.view(dtypes.fp8_e8m0),
+    )  # fmt: skip
+
+
 
 
 def forward(experts, x, weights, ids, combine):
