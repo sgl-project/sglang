@@ -1439,7 +1439,7 @@ class TestDecodeRetractionBackup(CustomTestCase):
             move([req], queue.retracted_queue)
             with (
                 patch.object(queue, "_uses_swa_reservation", return_value=False),
-                patch.object(queue, "_allocatable_token_budgets", return_value=1 << 20),
+                patch.object(queue, "_admission_budget"),
                 patch.object(queue, "_prealloc_required", return_value=(0, {})),
                 patch.object(queue, "_admit_preallocation", return_value=True),
                 patch.object(queue, "_pre_alloc", side_effect=pre_alloc),
