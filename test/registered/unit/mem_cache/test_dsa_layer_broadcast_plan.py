@@ -31,7 +31,9 @@ class TestDSALayerBroadcastPlan(CustomTestCase):
                 owner_scratch = torch.zeros_like(source)
                 receiver_scratch = torch.zeros_like(source)
                 wire = []
-                kwargs = dict(rows_per_page=rows, max_payload_bytes=1024)
+                # Force a two-page chunk followed by a partial final chunk.
+                limit = 2 * rows * width * source.element_size()
+                kwargs = dict(rows_per_page=rows, max_payload_bytes=limit)
                 broadcast_layer_pages(
                     owner_scratch,
                     source,
@@ -39,6 +41,7 @@ class TestDSALayerBroadcastPlan(CustomTestCase):
                     broadcast=lambda payload: wire.append(payload.clone()),
                     **kwargs,
                 )
+                self.assertEqual([p.shape[0] for p in wire], [2, 1])
                 chunks = iter(wire)
                 broadcast_layer_pages(
                     receiver_scratch,
@@ -52,7 +55,19 @@ class TestDSALayerBroadcastPlan(CustomTestCase):
                 torch.testing.assert_close(owner_scratch.view_as(expected), expected)
                 torch.testing.assert_close(receiver_scratch.view_as(expected), expected)
                 self.assertEqual(sum(p.numel() for p in wire), 3 * rows * width)
-                self.assertTrue(all(p.nbytes <= 1024 for p in wire))
+                self.assertTrue(all(p.nbytes <= limit for p in wire))
+
+    def test_noncontiguous_table_skips_empty_requests_and_padding(self):
+        table = torch.tensor(
+            [[12, 13, 2, 999], [999, 999, 999, 999], [2, 3, 8, 9]],
+            dtype=torch.int32,
+        )
+        lengths = torch.tensor([3, 0, 4], dtype=torch.int32)
+        table = table.t().contiguous().t()
+        for page_size, expected in ((1, [2, 3, 8, 9, 12, 13]), (2, [1, 4, 6])):
+            with self.subTest(page_size=page_size):
+                plan = build_layer_broadcast_plan(table, lengths, page_size)
+                torch.testing.assert_close(plan.page_indices, torch.tensor(expected))
 
     def test_same_shape_new_batch_and_page_reuse_read_fresh_bytes(self):
         scratch = torch.zeros(16, 2)

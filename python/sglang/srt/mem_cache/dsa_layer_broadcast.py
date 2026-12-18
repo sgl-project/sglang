@@ -25,16 +25,17 @@ def build_layer_broadcast_plan(
     """
     if page_size <= 0 or len(seq_lens) != token_table.shape[0]:
         raise ValueError("Invalid DSA layer broadcast page geometry")
-    pages = []
+    page_starts = []
     for row, length in enumerate(seq_lens):
         length = int(length)
         if not 0 <= length <= token_table.shape[1]:
             raise ValueError("DSA layer broadcast length exceeds the token table")
         if length:
-            pages.append(token_table[row, :length:page_size] // page_size)
+            page_starts.append(token_table[row, :length:page_size])
+    # Divide after concatenation to avoid one CUDA kernel launch per request.
     indices = (
-        torch.unique(torch.cat(pages).to(torch.int64), sorted=True)
-        if pages
+        torch.unique((torch.cat(page_starts) // page_size).to(torch.int64), sorted=True)
+        if page_starts
         else torch.empty(0, dtype=torch.int64, device=token_table.device)
     )
     return DSALayerBroadcastPlan(indices)
