@@ -1,9 +1,11 @@
 import json
 import logging
+import math
 import re
 from typing import Any, Dict, List
 
 from sglang.srt.entrypoints.openai.protocol import Tool
+from sglang.srt.environ import envs
 from sglang.srt.function_call.base_format_detector import BaseFormatDetector
 from sglang.srt.function_call.core_types import (
     StreamingParseResult,
@@ -35,6 +37,17 @@ def _strip_trailing_markers(text: str) -> str:
     return _TRAILING_MARKER_RE.sub("", text)
 
 
+def _reject_non_finite_constant(token: str) -> Any:
+    raise ValueError(f"Non-standard JSON constant: {token}")
+
+
+def _parse_finite_float(token: str) -> float:
+    value = float(token)
+    if not math.isfinite(value):
+        raise ValueError(f"Non-finite JSON float: {token}")
+    return value
+
+
 def _parse_gcml_invoke_body(body: str) -> Dict[str, Any]:
     """Parse the <｜GCML｜parameter ...> entries inside one invoke block."""
     args: Dict[str, Any] = {}
@@ -44,7 +57,11 @@ def _parse_gcml_invoke_body(body: str) -> Dict[str, Any]:
             args[m.group("name")] = raw
             continue
         try:
-            args[m.group("name")] = json.loads(raw)
+            args[m.group("name")] = json.loads(
+                raw,
+                parse_constant=_reject_non_finite_constant,
+                parse_float=_parse_finite_float,
+            )
         except (json.JSONDecodeError, ValueError):
             args[m.group("name")] = raw
     return args
@@ -118,18 +135,20 @@ class GigaChat35Detector(BaseFormatDetector):
         for i in range(self._emitted_invokes, len(matches)):
             m = matches[i]
             name = m.group("name")
-            if name not in self._tool_indices:
+            if not (name and name in self._tool_indices):
                 logger.warning(f"[GigaChat35] undefined function call: {name}")
-                continue
+                if not envs.SGLANG_FORWARD_UNKNOWN_TOOLS.get():
+                    continue
             args = _parse_gcml_invoke_body(m.group("body"))
             args_json = json.dumps(args, ensure_ascii=False)
-            calls.append(ToolCallItem(tool_index=i, name=name, parameters=args_json))
-            while len(self.prev_tool_call_arr) <= i:
-                self.prev_tool_call_arr.append({})
-            self.prev_tool_call_arr[i] = {"name": name, "arguments": args}
-            while len(self.streamed_args_for_tool) <= i:
-                self.streamed_args_for_tool.append("")
-            self.streamed_args_for_tool[i] = args_json
+            self.current_tool_id += 1
+            calls.append(
+                ToolCallItem(
+                    tool_index=self.current_tool_id, name=name, parameters=args_json
+                )
+            )
+            self.prev_tool_call_arr.append({"name": name, "arguments": args})
+            self.streamed_args_for_tool.append(args_json)
 
         self._emitted_invokes = len(matches)
         return StreamingParseResult(calls=calls)
