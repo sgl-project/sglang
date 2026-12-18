@@ -66,6 +66,8 @@ def non_native_slots(tree_slots) -> list:
 
 
 def _rust_fallback_reason(params: CacheInitParams) -> Optional[str]:
+    if params.mamba_eagle_lookahead:
+        return "native PD MTP lookahead checkpoints require the Python TreeCore"
     if params.enable_session_radix_cache:
         return "session-aware caching requires the Python TreeCore"
     if params.tree_slots is not None and several_window_slots(params.tree_slots):

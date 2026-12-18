@@ -1066,6 +1066,8 @@ class EagleDraftWorker(EagleDraftWorkerBase):
         next_token_ids: torch.Tensor,
         mm_input_embeds: Optional[torch.Tensor] = None,
         iteration_ids: Optional[IterationIds] = None,
+        *,
+        shifted_input_embeds: Optional[torch.Tensor] = None,
     ):
         """
         Run draft model extend to correctly fill the KV cache.
@@ -1076,8 +1078,18 @@ class EagleDraftWorker(EagleDraftWorkerBase):
             next_token_ids: Next token ids generated from the target forward.
             iteration_ids: The target prefill's plan; the draft writes the same
                 slots.
+            shifted_input_embeds: PD bootstrap embeddings already aligned with
+                the rotated IDs, including visual chunk tails. No re-embedding
+                or second rotation is needed.
         """
         self.draft_runtime.note_draft_extend()
+        if shifted_input_embeds is not None:
+            if mm_input_embeds is not None or any(batch.multimodal_inputs or []):
+                raise ValueError(
+                    "Shifted PD embeddings must bypass multimodal rotation"
+                )
+            if shifted_input_embeds.shape != target_hidden_states.shape:
+                raise ValueError("Shifted PD embeddings must match target hidden rows")
         # Construct input_ids
         if not batch.forward_mode.is_idle():
             # Chunked-prefill-aware tail tokens (see PR #26329).
@@ -1133,6 +1145,8 @@ class EagleDraftWorker(EagleDraftWorkerBase):
         forward_batch.return_logprob = False
         if mm_input_embeds is not None:
             forward_batch.mm_input_embeds = mm_input_embeds
+        elif shifted_input_embeds is not None:
+            forward_batch.mm_input_embeds = shifted_input_embeds
 
         # Seed the first draft-decode loop from each request's last prefill
         # position. Gather last-per-req before the copy (prefill can be long).

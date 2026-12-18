@@ -1356,8 +1356,17 @@ def compute_mamba_state_slice_byte_blocks(
             return []
         return [(0, 0, src_item_len)]
 
+    if (
+        min(src_dim, dst_dim, outer_count) <= 0
+        or src_dim * src_attn_tp_size != dst_dim * dst_attn_tp_size
+        or src_item_len % (src_dim * outer_count)
+        or dst_item_len % (dst_dim * outer_count)
+    ):
+        raise ValueError("Incompatible Mamba state shard geometry")
     src_bytes_per_dim = src_item_len // (src_dim * outer_count)
     dst_bytes_per_dim = dst_item_len // (dst_dim * outer_count)
+    if src_bytes_per_dim != dst_bytes_per_dim:
+        raise ValueError("Mamba state dtype or per-head layout differs across PD peers")
     logical_blocks = compute_mamba_state_slice_blocks(
         src_dim=src_dim,
         dst_dim=dst_dim,

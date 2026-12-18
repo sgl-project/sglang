@@ -1,5 +1,6 @@
 """Exercise the allocation policy through production transport and queue methods."""
 
+import ctypes
 import threading
 import unittest
 from collections import defaultdict, deque
@@ -7,12 +8,20 @@ from concurrent.futures import ThreadPoolExecutor, TimeoutError
 from types import MethodType, SimpleNamespace
 from unittest.mock import MagicMock, Mock, call, patch
 
+import numpy as np
 import torch
 
+from sglang.srt.arg_groups.model_override_base import resolving_view
 from sglang.srt.arg_groups.pd_disaggregation_hook import handle_pd_disaggregation
 from sglang.srt.disaggregation.base import KVPoll
+from sglang.srt.disaggregation.base.conn import KVArgs, StateType
 from sglang.srt.disaggregation.common.bootstrap import DeferredBootstrap
-from sglang.srt.disaggregation.common.conn import CommonKVReceiver, PrefillServerInfo
+from sglang.srt.disaggregation.common.conn import (
+    AbortAck,
+    AbortNotification,
+    CommonKVReceiver,
+    PrefillServerInfo,
+)
 from sglang.srt.disaggregation.common.utils import TransferKVChunk
 from sglang.srt.disaggregation.decode import DecodePreallocQueue, DecodeRequest
 from sglang.srt.disaggregation.fake.conn import FakeKVSender
@@ -21,6 +30,11 @@ from sglang.srt.disaggregation.mooncake.conn import (
     MooncakeKVManager,
     MooncakeKVReceiver,
     MooncakeKVSender,
+)
+from sglang.srt.disaggregation.nixl.conn import (
+    NixlKVManager,
+    NixlKVReceiver,
+    NixlKVSender,
 )
 from sglang.srt.disaggregation.prefill import SchedulerDisaggregationPrefillMixin
 from sglang.srt.managers.schedule_batch import Req
@@ -58,10 +72,28 @@ class _ChunkedSlot(SimpleNamespace):
 
 
 class TestAllocationConfiguration(CustomTestCase):
+    def test_mooncake_and_nixl_enable_prefill_complete(self):
+        for backend in ("mooncake", "nixl"):
+            for mode in ("prefill", "decode"):
+                with self.subTest(backend=backend, mode=mode):
+                    args = ServerArgs(
+                        model_path="dummy",
+                        disaggregation_mode=mode,
+                        disaggregation_transfer_backend=backend,
+                        disaggregation_decode_allocation_policy="prefill_complete",
+                    )
+
+                    handle_pd_disaggregation(args)
+
+                    self.assertEqual(
+                        resolving_view(args).optimistic_prefill_attempts,
+                        1 if mode == "prefill" else 0,
+                    )
+
     def test_unsupported_modes_fail_explicitly(self):
         combinations = [
             {"disaggregation_mode": "null"},
-            {"disaggregation_transfer_backend": "nixl"},
+            {"disaggregation_transfer_backend": "mori"},
             {"tp_size": 2},
             {"pp_size": 2},
             {"attn_cp_size": 2},
@@ -108,14 +140,17 @@ class TestAllocationIntegration(CustomTestCase):
         self.wire = deque()
         self.prefill = self.manager("prefill", 1)
         self.decode = self.manager("decode", 2)
-        self.endpoints = {("prefill", 1): self.prefill, ("decode", 2): self.decode}
+        self.endpoints = {}
 
     def manager(self, ip, port):
-        mgr = MooncakeKVManager.__new__(MooncakeKVManager)
+        return self.manager_of(MooncakeKVManager, ip, port)
+
+    def manager_of(self, manager_type, ip, port):
+        mgr = manager_type.__new__(manager_type)
         mgr.customized_info_enabled = False
         mgr.exchange_aux_item_lens = False
         mgr.local_ip, mgr.rank_port = ip, port
-        mgr.kv_args = SimpleNamespace(aux_data_ptrs=[], aux_item_lens=[])
+        mgr.kv_args = KVArgs()
         mgr.request_status = {}
         mgr.failure_lock = threading.Lock()
         mgr.failure_records = {}
@@ -127,14 +162,18 @@ class TestAllocationIntegration(CustomTestCase):
         mgr._deferred_ack_poisoned_rooms = set()
         mgr.required_prefill_response_num_table = {}
         mgr.prefill_response_tracker = defaultdict(set)
+        mgr.prefill_ready_tracker = {}
         mgr.addr_to_rooms_tracker = defaultdict(set)
         mgr.defer_decode_allocation = True
         mgr.deferred_bootstrap = DeferredBootstrap(8) if ip == "prefill" else None
         mgr.enable_trace = False
         mgr.enable_staging = False
+        mgr.enable_deferred_decode_kv_release = False
+        mgr.is_mla_backend = False
         mgr.is_dummy_cp_rank = False
         mgr._staging_outstanding = {}
-        mgr._prefill_unique_rank = Mock(return_value=0)
+        mgr.attn_tp_rank = mgr.attn_cp_rank = mgr.pp_rank = 0
+        mgr.attn_cp_size = mgr.pp_size = 1
         mgr.get_session_id = Mock(return_value="decode-session")
         mgr._send_multipart_locked = lambda endpoint, msg, **kw: self.wire.append(
             (endpoint, msg)
@@ -142,25 +181,44 @@ class TestAllocationIntegration(CustomTestCase):
         return mgr
 
     def flush(self):
+        endpoints = {
+            "tcp://prefill:1": self.prefill,
+            "tcp://decode:2": self.decode,
+            **self.endpoints,
+        }
         while self.wire:
             endpoint, msg = self.wire.popleft()
-            if endpoint == "tcp://prefill:1":
-                self.prefill._handle_bootstrap_message(msg)
+            manager = endpoints[endpoint]
+            if isinstance(manager, NixlKVManager) and manager.deferred_bootstrap:
+                self.receive_nixl_messages(manager, [msg])
+            elif manager.deferred_bootstrap is not None:
+                manager._handle_bootstrap_message(msg)
             else:
-                self.assertEqual(endpoint, "tcp://decode:2")
-                room, status, rank, reason = self.decode.parse_kv_status_message(msg)
-                self.decode.apply_prefill_status(
+                room, status, rank, reason = manager.parse_kv_status_message(msg)
+                manager.apply_prefill_status(
                     bootstrap_room=room,
                     status=status,
                     prefill_rank=rank,
                     failure_reason=reason,
                 )
 
+    def receive_nixl_messages(self, manager, messages):
+        manager.server_socket = Mock(
+            recv_multipart=Mock(side_effect=[*messages, StopIteration])
+        )
+        with self.assertRaises(StopIteration):
+            manager._run_bootstrap_listener()
+
     def sender(self, room=1):
         return MooncakeKVSender(self.prefill, "prefill:8998", room)
 
-    def receiver(self, room=1, policy="prefill_complete"):
-        receiver = MooncakeKVReceiver(self.decode, "prefill:8998", room)
+    def receiver(
+        self,
+        room=1,
+        policy="prefill_complete",
+        receiver_type=MooncakeKVReceiver,
+    ):
+        receiver = receiver_type(self.decode, "prefill:8998", room)
         receiver.bootstrap_infos = [{"rank_ip": "prefill", "rank_port": 1}]
         self.decode.prefill_info_table = {
             receiver.bootstrap_addr: PrefillServerInfo(
@@ -198,6 +256,400 @@ class TestAllocationIntegration(CustomTestCase):
         sender.mark_prefill_complete()
         self.flush()
         self.assertEqual(receiver.poll(), KVPoll.WaitingForInput)
+
+    def test_nixl_bootstrap_listener_accepts_control_then_destination_indices(self):
+        """BOOTSTRAP must not terminate the listener before destination exchange."""
+        for source_ready_first in (False, True):
+            with self.subTest(source_ready_first=source_ready_first):
+                self.prefill = self.manager_of(NixlKVManager, "prefill", 1)
+                self.decode = self.manager_of(NixlKVManager, "decode", 2)
+                self.decode.agent = SimpleNamespace(name="decode-agent")
+                sender = NixlKVSender(self.prefill, "prefill:8998", 1)
+                if source_ready_first:
+                    sender.mark_prefill_complete()
+                receiver = self.receiver(receiver_type=NixlKVReceiver)
+                self.flush()
+                self.assertEqual(
+                    self.prefill.deferred_bootstrap.rooms[1].endpoints,
+                    {("decode", 2)},
+                )
+                self.assertEqual(self.prefill.transfer_infos, {})
+                self.assertEqual(sender.poll(), KVPoll.Bootstrapping)
+                if not source_ready_first:
+                    self.assertEqual(receiver.poll(), KVPoll.Bootstrapping)
+                    sender.mark_prefill_complete()
+                    self.flush()
+                self.assertEqual(receiver.poll(), KVPoll.WaitingForInput)
+
+                receiver.bootstrap_infos[0]["is_dummy"] = False
+                receiver.send_metadata(
+                    np.array([5, 9], dtype=np.int32),
+                    aux_index=3,
+                    state_indices=[[4], [6, 7]],
+                )
+                self.flush()
+                info = self.prefill.transfer_infos[1]["decode-agent"]
+                self.assertEqual(info.dst_kv_indices.tolist(), [5, 9])
+                self.assertEqual(info.dst_aux_index, 3)
+                self.assertEqual(info.dst_state_indices, [[4], [6, 7]])
+                self.assertEqual(sender.poll(), KVPoll.WaitingForInput)
+
+    def test_nixl_listener_remembers_abort_before_sender_exists(self):
+        """An early abort must prevent later readiness from admitting decode."""
+        self.prefill = self.manager_of(NixlKVManager, "prefill", 1)
+        self.decode = self.manager_of(NixlKVManager, "decode", 2)
+        receiver = self.receiver(receiver_type=NixlKVReceiver)
+        receiver.abort()
+        self.flush()
+        self.assertTrue(self.prefill.deferred_bootstrap.rooms[1].failed)
+        sender = NixlKVSender(self.prefill, "prefill:8998", 1)
+        sender.mark_prefill_complete()
+        self.flush()
+        self.assertEqual(sender.poll(), KVPoll.Failed)
+        self.assertEqual(receiver.poll(), KVPoll.Failed)
+        self.assertEqual(self.prefill.transfer_infos, {})
+
+    def test_nixl_listener_preserves_abort_ack_until_writes_drain(self):
+        """Deferred BOOTSTRAP handling must not swallow the native abort ACK."""
+        mgr = self.manager_of(NixlKVManager, "prefill", 1)
+        sender = NixlKVSender(mgr, "prefill:8998", 1)
+        mgr.enable_deferred_decode_kv_release = True
+        mgr._staging_outstanding[1] = 1
+        self.receive_nixl_messages(
+            mgr, [AbortNotification(1, "decode", 2, 17).to_zmq()]
+        )
+        self.assertEqual(sender.poll(), KVPoll.Failed)
+        self.assertTrue(mgr.deferred_bootstrap.rooms[1].failed)
+        self.assertEqual(list(self.wire), [])
+        mgr._staging_outstanding[1] = 0
+        mgr._maybe_ack_drained_abort(1)
+        self.assertEqual(
+            list(self.wire), [("tcp://decode:2", AbortAck(1, 0, 17).to_zmq())]
+        )
+        self.assertNotIn(1, mgr._deferred_ack_targets)
+
+    def test_nixl_listener_cancels_legacy_abort_without_return_address(self):
+        for sender_exists in (False, True):
+            with self.subTest(sender_exists=sender_exists):
+                self.prefill = self.manager_of(NixlKVManager, "prefill", 1)
+                self.decode = self.manager_of(NixlKVManager, "decode", 2)
+                if sender_exists:
+                    sender = NixlKVSender(self.prefill, "prefill:8998", 1)
+                receiver = self.receiver(receiver_type=NixlKVReceiver)
+                self.flush()
+                self.receive_nixl_messages(
+                    self.prefill, [AbortNotification(1).to_zmq()]
+                )
+                self.flush()
+                self.assertEqual(receiver.poll(), KVPoll.Failed)
+                if sender_exists:
+                    self.assertIn("Aborted by decode", self.prefill.failure_records[1])
+                else:
+                    sender = NixlKVSender(self.prefill, "prefill:8998", 1)
+                sender.mark_prefill_complete()
+                self.flush()
+                self.assertEqual(sender.poll(), KVPoll.Failed)
+                self.assertEqual(receiver.poll(), KVPoll.Failed)
+                self.assertEqual(self.prefill.transfer_infos, {})
+
+    def test_nixl_prefill_complete_uses_tagged_readiness_and_success_status(self):
+        self.prefill = self.manager_of(NixlKVManager, "prefill", 1)
+        self.decode = self.manager_of(NixlKVManager, "decode", 2)
+        sender = NixlKVSender(self.prefill, "prefill:8998", 1)
+        receiver = self.receiver(receiver_type=NixlKVReceiver)
+
+        self.flush()
+        self.assertEqual(receiver.poll(), KVPoll.Bootstrapping)
+
+        sender.mark_prefill_complete()
+        self.assertEqual(self.wire[0][1][0], b"KV_STATUS")
+        self.flush()
+        self.assertEqual(receiver.poll(), KVPoll.WaitingForInput)
+
+        self.prefill.conclude_transfer(bootstrap_room=1, status=KVPoll.Success)
+        self.assertEqual(sender.poll(), KVPoll.Success)
+        sender.clear()
+        self.assertEqual(self.wire[0][1][0], b"KV_STATUS")
+        self.flush()
+        self.assertEqual(receiver.poll(), KVPoll.Success)
+
+    def glm_peers(self, *, cp_sharing=True, decode_tp=8):
+        """Use real rank mapping and cached registrations; replace only the wire."""
+        prefill = [self.manager_of(NixlKVManager, "prefill", 100 + r) for r in range(8)]
+        decode = [
+            self.manager_of(NixlKVManager, "decode", 200 + r) for r in range(decode_tp)
+        ]
+        for rank, mgr in enumerate(prefill):
+            mgr.attn_tp_rank = rank if cp_sharing else 0
+            mgr.attn_cp_rank = 0 if cp_sharing else rank
+            mgr.attn_cp_size = 1 if cp_sharing else 8
+        for rank, mgr in enumerate(decode):
+            mgr.waiting_timeout = 60
+            mgr.kv_args.engine_rank = rank
+            mgr.attn_tp_size = decode_tp
+            mgr.is_mla_backend = False
+            mgr.is_hybrid_mla_backend = True
+            mgr.enable_all_cp_ranks_for_transfer = True
+            mgr.connection_lock = threading.Lock()
+            info = PrefillServerInfo(
+                attn_tp_size=8 if cp_sharing else 1,
+                attn_cp_size=1 if cp_sharing else 8,
+                dp_size=1,
+                pp_size=1,
+                page_size=1,
+                kv_cache_dtype="bfloat16",
+                follow_bootstrap_room=True,
+                enable_dsa_cache_layer_split=True,
+                decode_allocation_policy="prefill_complete",
+            )
+            mgr._resolve_rank_mapping(info)
+            self.assertEqual(info.required_prefill_response_num, 8)
+            self.assertEqual(info.required_dst_info_num, decode_tp)
+            mgr.prefill_info_table = {"prefill:8998": info}
+            mgr.connection_pool = {}
+            for cp_rank in info.target_cp_ranks:
+                ranks = range(8) if cp_sharing else [cp_rank]
+                mgr.connection_pool[
+                    f"prefill:8998_0_{cp_rank}_{info.target_tp_rank}"
+                ] = [
+                    {"rank_ip": "prefill", "rank_port": 100 + r, "is_dummy": False}
+                    for r in ranks
+                ]
+        self.endpoints = {
+            f"tcp://{m.local_ip}:{m.rank_port}": m for m in prefill + decode
+        }
+        senders = [NixlKVSender(m, "prefill:8998", 1) for m in prefill]
+        receivers = []
+        for mgr in decode:
+            receiver = NixlKVReceiver(mgr, "prefill:8998", 1)
+
+            def socket(info):
+                endpoint = f"tcp://{info['rank_ip']}:{info['rank_port']}"
+                return SimpleNamespace(
+                    send_multipart=lambda msg: self.wire.append((endpoint, msg))
+                ), threading.Lock()
+
+            receiver._connect_to_bootstrap_server = socket
+            receiver.init(0)
+            self.assertEqual(receiver.poll(), KVPoll.Bootstrapping, mgr.failure_records)
+            receivers.append(receiver)
+        return senders, receivers
+
+    def test_glm_all_layer_owners_ready_before_decode_allocation(self):
+        """A fast CP owner or duplicate frame cannot admit eight-rank GLM KV."""
+        with get_context().override_server_args(
+            glm_native_mtp_pd=True,
+            disaggregation_transfer_backend="nixl",
+            disaggregation_decode_allocation_policy="prefill_complete",
+        ):
+            for cp_sharing, decode_tp in ((True, 8), (False, 8), (True, 1)):
+                with self.subTest(cp_sharing=cp_sharing, decode_tp=decode_tp):
+                    senders, receivers = self.glm_peers(
+                        cp_sharing=cp_sharing, decode_tp=decode_tp
+                    )
+                    self.flush()
+                    senders[0].mark_prefill_complete()
+                    self.wire.extend(list(self.wire))
+                    self.flush()
+                    for sender in senders[1:-1]:
+                        sender.mark_prefill_complete()
+                    self.flush()
+                    for receiver in receivers:
+                        self.assertEqual(receiver.poll(), KVPoll.Bootstrapping)
+                        self.assertEqual(
+                            receiver.kv_mgr.prefill_response_tracker[1], set()
+                        )
+                    senders[-1].mark_prefill_complete()
+                    self.flush()
+                    for receiver in receivers:
+                        self.assertEqual(receiver.poll(), KVPoll.WaitingForInput)
+                    for sender in senders[:-1]:
+                        sender.kv_mgr.conclude_transfer(
+                            bootstrap_room=1, status=KVPoll.Success
+                        )
+                        sender.clear()
+                    self.wire.extend(list(self.wire))
+                    self.flush()
+                    for receiver in receivers:
+                        self.assertEqual(receiver.poll(), KVPoll.WaitingForInput)
+                    senders[-1].kv_mgr.conclude_transfer(
+                        bootstrap_room=1, status=KVPoll.Success
+                    )
+                    senders[-1].clear()
+                    self.flush()
+                    for receiver in receivers:
+                        self.assertEqual(receiver.poll(), KVPoll.Success)
+                        receiver.clear()
+                        self.assertNotIn(1, receiver.kv_mgr.prefill_ready_tracker)
+                        # Late frames cannot resurrect a retired request.
+                        receiver.kv_mgr.apply_prefill_status(
+                            bootstrap_room=1,
+                            status=KVPoll.WaitingForInput,
+                            prefill_rank=7,
+                        )
+                        self.assertNotIn(1, receiver.kv_mgr.request_status)
+
+    def test_glm_abort_before_metadata_fails_all_decode_ranks(self):
+        """A receiver abort before pointer exchange must reach its TP siblings."""
+        with get_context().override_server_args(
+            glm_native_mtp_pd=True,
+            disaggregation_transfer_backend="nixl",
+            disaggregation_decode_allocation_policy="prefill_complete",
+        ):
+            for ready in (False, True):
+                with self.subTest(ready=ready):
+                    senders, receivers = self.glm_peers()
+                    self.flush()
+                    if ready:
+                        for sender in senders:
+                            sender.mark_prefill_complete()
+                        self.flush()
+                    self.receive_nixl_messages(
+                        senders[0].kv_mgr, [[b"ABORT", b"1", b"decode", b"200"]]
+                    )
+                    self.flush()
+                    for receiver in receivers:
+                        self.assertEqual(receiver.poll(), KVPoll.Failed)
+                    self.assertEqual(senders[0].poll(), KVPoll.Failed)
+                    for sender in senders:
+                        sender.mark_prefill_complete()
+                    self.flush()
+                    for receiver in receivers:
+                        self.assertEqual(receiver.poll(), KVPoll.Failed)
+
+    def test_deferred_auxiliary_state_requires_native_nixl_schema(self):
+        args = KVArgs()
+        args.state_types = [
+            StateType.MAMBA,
+            StateType.DSA,
+            StateType.DSA_TAIL,
+            StateType.DSA,
+            StateType.DSA_TAIL,
+        ]
+        for backend, native, schema in (
+            ("nixl", True, {"version": 2}),
+            ("mooncake", True, {"version": 2}),
+            ("nixl", False, {"version": 2}),
+            ("nixl", True, None),
+        ):
+            with (
+                self.subTest(backend=backend, native=native, schema=schema),
+                get_context().override_server_args(
+                    glm_native_mtp_pd=native, disaggregation_transfer_backend=backend
+                ),
+            ):
+                args.glm_mtp_schema = schema
+                if backend == "nixl" and native and schema:
+                    self.decode._validate_deferred_state_types(args)
+                    args.state_types.append(StateType.SWA)
+                    with self.assertRaisesRegex(ValueError, "state pools"):
+                        self.decode._validate_deferred_state_types(args)
+                    args.state_types.pop()
+                else:
+                    with self.assertRaisesRegex(ValueError, "state pools"):
+                        self.decode._validate_deferred_state_types(args)
+
+    def test_nixl_worker_cleans_room_before_decode_can_reuse_it(self):
+        """Success must not let the old worker erase a recomputation's metadata."""
+        self.prefill = self.manager_of(NixlKVManager, "prefill", 1)
+        self.decode = self.manager_of(NixlKVManager, "decode", 2)
+        mgr = self.prefill
+        sender = NixlKVSender(mgr, "prefill:8998", 1)
+        receiver = self.receiver(receiver_type=NixlKVReceiver)
+        self.flush()
+        sender.mark_prefill_complete()
+        self.flush()
+        source, destination = (
+            ctypes.create_string_buffer(b"mtp-seed"),
+            ctypes.create_string_buffer(9),
+        )
+        source_kv = np.arange(32, dtype=np.uint8).reshape(4, 8)
+        destination_kv = np.zeros_like(source_kv)
+        mgr.kv_args.kv_data_ptrs = [source_kv.ctypes.data]
+        mgr.kv_args.kv_item_lens = [8]
+        mgr.kv_args.aux_data_ptrs = [ctypes.addressof(source)]
+        mgr.kv_args.aux_item_lens = [9]
+        mgr.is_mla_backend = True
+        mgr.enable_kv_packing = False
+        mgr.kv_shard_state_peer_only = False
+        mgr.attn_tp_size = 1
+        mgr.src_mem_kind = "DRAM"
+        mgr._num_slots_src = 4
+        mgr.prep_handles = {
+            "": [(row.ctypes.data, row.nbytes, 0) for row in source_kv],
+            "decode": [(row.ctypes.data, row.nbytes, 0) for row in destination_kv],
+        }
+        mgr.enable_deferred_decode_kv_release = False
+        mgr._staging_outstanding = defaultdict(int)
+        self.decode.agent = SimpleNamespace(name="decode")
+        receiver.bootstrap_infos[0]["is_dummy"] = False
+        receiver.send_metadata(np.array([0, 2], dtype=np.int32), aux_index=0)
+        self.flush()
+        self.assertEqual(sender.poll(), KVPoll.WaitingForInput)
+        mgr.decode_kv_args_table = {
+            "decode": SimpleNamespace(
+                decode_tp_size=1,
+                dst_aux_ptrs=[ctypes.addressof(destination)],
+                dst_aux_item_lens=[9],
+                dst_kv_ptrs=[destination_kv.ctypes.data],
+                dst_num_slots=4,
+                dst_homogeneous_mem_kind="DRAM",
+                kv_xfer_segments=None,
+                requires_dcp_relayout=False,
+                gpu_id=0,
+            )
+        }
+
+        def prepare(op, src, src_indices, dst, dst_indices):
+            self.assertEqual(op, "WRITE")
+            return ([src[i] for i in src_indices], [dst[i] for i in dst_indices])
+
+        def copy(handle):
+            src, dst = handle
+            for (src_addr, size, _), (dst_addr, dst_size, _) in zip(src, dst):
+                self.assertEqual(size, dst_size)
+                ctypes.memmove(dst_addr, src_addr, size)
+            return "DONE"
+
+        mgr.agent = SimpleNamespace(
+            make_prepped_xfer=prepare,
+            get_xfer_descs=lambda addresses, kind: addresses,
+            initialize_xfer=lambda op, src, dst, peer: (src, dst),
+            transfer=copy,
+            check_xfer_state=lambda handle: "DONE",
+        )
+        cleanup_observed = []
+
+        def during_cleanup(room, default=None):
+            self.assertEqual(destination.value, b"mtp-seed")
+            expected = np.zeros_like(source_kv)
+            expected[[0, 2]] = source_kv[[1, 3]]
+            np.testing.assert_array_equal(destination_kv, expected)
+            self.assertEqual(sender.poll(), KVPoll.Transferring)
+            self.flush()
+            self.assertEqual(receiver.poll(), KVPoll.WaitingForInput)
+            cleanup_observed.append(room)
+
+        mgr.req_to_decode_prefix_len = SimpleNamespace(pop=during_cleanup)
+        chunk = TransferKVChunk(
+            room=1,
+            index_slice=slice(0, 2),
+            prefill_kv_indices=np.array([1, 3], dtype=np.int32),
+            is_last_chunk=True,
+            state_indices=None,
+            prefill_aux_index=0,
+        )
+        with self.assertRaises(SystemExit):
+            mgr.transfer_worker(Mock(get=Mock(side_effect=[chunk, SystemExit()])))
+        self.assertEqual(cleanup_observed, [1])
+        self.assertEqual(sender.poll(), KVPoll.Success)
+        self.assertEqual(receiver.poll(), KVPoll.WaitingForInput)
+        mgr.req_to_decode_prefix_len = {}
+        sender.clear()
+        self.flush()
+        self.assertEqual(receiver.poll(), KVPoll.Success)
+        self.assertNotIn(1, mgr.transfer_infos)
+        self.assertNotIn(1, mgr.deferred_bootstrap.rooms)
 
     def test_shared_receive_wrapper_preserves_native_abort_and_metadata(self):
         sender = self.sender()

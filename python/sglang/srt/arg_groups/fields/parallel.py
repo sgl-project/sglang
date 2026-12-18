@@ -186,7 +186,13 @@ class Parallel(msgspec.Struct):
     # Split DSA GPU KV/indexer cache layers across CP ranks.
     enable_dsa_cache_layer_split: A[
         bool,
-        "Split DSA (DeepSeek Sparse Attention) GPU KV/indexer cache layers across context-parallel ranks to reduce per-rank KV memory. Currently only supported with the mooncake transfer backend (mooncake / mooncake_tcp); mori/nixl support will be added later by the community.",
+        "Split DSA GPU KV/indexer cache layers across prefill context-parallel ranks. "
+        "Requires PD prefill with interleave CP and PP=1. General DSA uses Mooncake "
+        "transfer. GLM-5.3-Flash also supports NIXL with symmetric native MTP "
+        "or target-only prefill. For target-only prefill, use "
+        "--disaggregation-native-mtp-bootstrap on both peers, no speculative "
+        "flags on prefill, and native EAGLE top-k 1 on decode. "
+        "The HiCache storage backend is independent of the PD transfer backend.",
     ] = False
     enable_cp_decode_attn_tp: A[
         bool,

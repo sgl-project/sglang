@@ -398,19 +398,34 @@ def handle_model_specific_adjustments(server_args: Any):
                     "--enable-dsa-cache-layer-split requires "
                     "--enable-prefill-cp and --cp-strategy interleave."
                 )
-            # Layer split relies on the mooncake all-CP-rank KV/indexer
-            # transfer path. mori/nixl support is a temporary limitation
-            # and will be added later by the community.
+            # General DSA layer split uses Mooncake. GLM target-only MTP
+            # also supports NIXL, with bootstrap enabled on both peers.
             if (
                 cfg.enable_dsa_cache_layer_split
                 and cfg.disaggregation_transfer_backend != "mooncake"
+                and not (
+                    (
+                        cfg.disaggregation_native_mtp_bootstrap
+                        or (
+                            (cfg.speculative_algorithm or "").upper()
+                            in ("EAGLE", "NEXTN")
+                            and cfg.speculative_draft_model_path
+                            in (None, cfg.model_path)
+                            and cfg.speculative_eagle_topk in (None, 1)
+                        )
+                    )
+                    and cfg.disaggregation_transfer_backend == "nixl"
+                    and "Glm5NextForConditionalGeneration"
+                    in (hf_config.architectures or [])
+                )
             ):
                 raise ValueError(
                     "--enable-dsa-cache-layer-split currently only supports "
-                    "the mooncake transfer backend (mooncake / mooncake_tcp). "
+                    "Mooncake or GLM native MTP over NIXL (symmetric EAGLE or "
+                    "--disaggregation-native-mtp-bootstrap on both peers). "
                     f"Got --disaggregation-transfer-backend "
-                    f"{cfg.disaggregation_transfer_backend!r}. mori/nixl "
-                    "support will be added later by the community."
+                    f"{cfg.disaggregation_transfer_backend!r}. Other "
+                    "model/transport combinations are not supported."
                 )
             if cfg.enable_dsa_cache_layer_split and cfg.pp_size > 1:
                 raise ValueError(
@@ -1095,12 +1110,20 @@ def handle_language_model_only(server_args: Any):
         if flag:
             raise ValueError(f"--language-model-only cannot be combined with {name}")
     hf_config = model_config_of(server_args).hf_config
-    # V4.1 text-only workers use the standard PD KV transfer path.
+    # V4.1 has a standard text-only PD path. GLM's target-only handoff is
+    # narrower: keep the native bootstrap validator authoritative here too.
     if cfg.disaggregation_mode != "null" and hf_config.model_type != "deepseek_v41":
-        raise ValueError(
-            "--language-model-only is incompatible with --disaggregation-mode "
-            "prefill/decode"
-        )
+        if cfg.disaggregation_native_mtp_bootstrap:
+            from sglang.srt.disaggregation.native_mtp import (
+                validate_native_mtp_bootstrap,
+            )
+
+            validate_native_mtp_bootstrap(cfg, model_config_of(server_args))
+        else:
+            raise ValueError(
+                "--language-model-only is incompatible with --disaggregation-mode "
+                "prefill/decode without a supported text-only handoff"
+            )
     architectures = hf_config.architectures
     if not any(
         a in server_args.LANGUAGE_MODEL_ONLY_ARCHITECTURES for a in architectures

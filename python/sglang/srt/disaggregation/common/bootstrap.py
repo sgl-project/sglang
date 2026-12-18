@@ -9,17 +9,18 @@ from __future__ import annotations
 
 import threading
 import time
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 
-BootstrapNotification = tuple[tuple[str, int], bool] | None
+BootstrapNotification = tuple[list[tuple[str, int]], bool] | None
 
 
 @dataclass
 class BootstrapRoom:
     owner: object | None = None
-    endpoint: tuple[str, int] | None = None
+    endpoints: set[tuple[str, int]] = field(default_factory=set)
+    expected_endpoints: int | None = None
     ready: bool = False
-    ready_notified: bool = False
+    ready_notified: set[tuple[str, int]] = field(default_factory=set)
     failed: bool = False
     expires_at: float = 0.0
 
@@ -46,15 +47,16 @@ class DeferredBootstrap:
 
     @staticmethod
     def _notification(state: BootstrapRoom) -> BootstrapNotification:
-        if state.endpoint is not None:
+        if state.endpoints:
             if state.failed:
-                return state.endpoint, True
-            if state.ready and not state.ready_notified:
-                # One readiness message per transfer. Decode must consume it
+                return sorted(state.endpoints), True
+            pending = state.endpoints - state.ready_notified
+            if state.ready and pending:
+                # One readiness message per destination. Decode must consume it
                 # before publishing destinations, so none can trail Success
                 # and accidentally admit the next transfer using this room.
-                state.ready_notified = True
-                return state.endpoint, False
+                state.ready_notified.update(pending)
+                return sorted(pending), False
         return None
 
     def open(self, room: int, owner: object) -> BootstrapRoom | None:
@@ -65,14 +67,27 @@ class DeferredBootstrap:
             state.owner = owner
             return state
 
-    def register(self, room: int, endpoint: tuple[str, int]) -> BootstrapNotification:
+    def register(
+        self, room: int, endpoint: tuple[str, int], expected_endpoints: int = 1
+    ) -> BootstrapNotification:
         with self.lock:
             state = self._room(room)
-            if state.endpoint is not None and state.endpoint != endpoint:
-                # A room identifies one request, not a reusable allocation slot.
-                # Reject another receiver without replacing the first endpoint.
-                return endpoint, True
-            state.endpoint = endpoint
+            if expected_endpoints < 1 or (
+                state.expected_endpoints is not None
+                and state.expected_endpoints != expected_endpoints
+            ):
+                return [endpoint], True
+            state.expected_endpoints = expected_endpoints
+            if (
+                endpoint not in state.endpoints
+                and len(state.endpoints) >= expected_endpoints
+            ):
+                # Fan-out is bounded by the destination-pointer handshake's
+                # topology. A colliding request cannot replace a receiver.
+                return [endpoint], True
+            state.endpoints.add(endpoint)
+            if state.failed:
+                return [endpoint], True
             return self._notification(state)
 
     def complete(self, room: int, owner: object) -> BootstrapNotification:
@@ -102,7 +117,7 @@ class DeferredBootstrap:
                 # The caller clears transport state before sending Success.
                 # Only then can decode reuse this room for recomputation.
                 del self.rooms[room]
-                return (state.endpoint, False) if state.endpoint is not None else None
+                return (sorted(state.endpoints), False) if state.endpoints else None
             state.owner = None
             already_failed = state.failed
             state.failed = True

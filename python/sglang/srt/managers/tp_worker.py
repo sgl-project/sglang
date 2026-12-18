@@ -691,6 +691,11 @@ class TpModelWorker(BaseTpWorker):
                 pp_proxy_tensors=pp_proxy_tensors,
             )
             logits_output, can_run_cuda_graph = out.logits_output, out.can_run_graph
+            from sglang.srt.disaggregation.native_mtp import capture_target_hidden
+
+            capture_target_hidden(
+                self.model_runner.token_to_kv_pool, forward_batch, logits_output
+            )
             if folded is not None:
                 from sglang.srt.model_executor.encoder_swa_replay import (
                     drop_folded_rows,

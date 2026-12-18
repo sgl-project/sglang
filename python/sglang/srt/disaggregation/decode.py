@@ -851,7 +851,9 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
         storage = kv_storage_of(
             self.req_to_token_pool,
             self.token_to_kv_pool_allocator,
-            draft_token_to_kv_pool=self.draft_token_to_kv_pool,
+            draft_token_to_kv_pool=None
+            if get_disagg().disaggregation_native_mtp_bootstrap
+            else self.draft_token_to_kv_pool,
             num_hidden_layers=self.scheduler.model_config.num_hidden_layers,
         )
         # HiSparse registers its host pool instead; unified memory refuses it.
@@ -877,7 +879,10 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
             kv_item_lens += device_kv_item_lens[c4_layer_num:]
             kv_data_mem_kinds += ["VRAM"] * len(device_kv_data_ptrs[c4_layer_num:])
         num_draft_entries = 0
-        if self.draft_token_to_kv_pool is not None:
+        if (
+            self.draft_token_to_kv_pool is not None
+            and not get_disagg().disaggregation_native_mtp_bootstrap
+        ):
             # Draft KV shares target virtual ids. Unified target KV is transferred
             # with physical ids, so it needs a separate draft index vector.
             draft_kv_data_ptrs, draft_kv_data_lens, draft_kv_item_lens = (
@@ -899,7 +904,11 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
         )
         kv_args.kv_layer_ids = build_kv_layer_ids(
             token_to_kv_pool=self.token_to_kv_pool,
-            draft_token_to_kv_pool=self.draft_token_to_kv_pool,
+            draft_token_to_kv_pool=(
+                None
+                if get_disagg().disaggregation_native_mtp_bootstrap
+                else self.draft_token_to_kv_pool
+            ),
             num_draft_entries=num_draft_entries,
             num_hidden_layers=self.scheduler.model_config.num_hidden_layers,
             storage=storage,
@@ -915,7 +924,9 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
         setup_state_kv_args(
             kv_args,
             storage,
-            self.draft_token_to_kv_pool,
+            None
+            if get_disagg().disaggregation_native_mtp_bootstrap
+            else self.draft_token_to_kv_pool,
             total_kv_layers=self.scheduler.model_config.num_hidden_layers,
             window_tails=storage.retained_window_lengths(),
             draft_kv_ring=self.draft_kv_ring,
@@ -1068,6 +1079,9 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
 
         kv_args.ib_device = get_disagg().disaggregation_ib_device
         kv_args.gpu_id = get_device().gpu_id
+        from sglang.srt.disaggregation.glm_mtp_pd import configure_transfer
+
+        configure_transfer(kv_args, self.token_to_kv_pool, self.draft_token_to_kv_pool)
         kv_manager_class = get_kv_class(self.transfer_backend, KVClassType.MANAGER)
         kv_manager = kv_manager_class(
             kv_args,
@@ -1168,6 +1182,11 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
 
     def _match_prefix_and_lock(self, req: Req) -> DecodePrefixMatch:
         max_prefix_len = None
+        if get_disagg().disaggregation_native_mtp_bootstrap:
+            # Bigram keys protect every branch boundary, not only the last
+            # slot of an identical prompt. L raw tokens match at most L-1 KV.
+            if not self.tree_cache.tree_core.is_eagle:
+                raise RuntimeError("Native PD MTP requires lookahead-aware prefix keys")
         if self._uses_swa_tail_prealloc():
             fill_len = pre_alloc_fill_len(req)
             # Every window's tail, the longest included, is allocated afresh.
@@ -2242,6 +2261,7 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
             StateType.QSA_COMPRESSED: _full_kv_pages_payload,
             StateType.SWA: _swa_payload,
             StateType.DSA: _dsa_pages_payload,
+            StateType.PD_MTP_HIDDEN: _dsa_pages_payload,
             StateType.DSA_TAIL: _dsa_tail_payload,
             StateType.MINIMAX_INDEX_K: _minimax_payload,
             StateType.MINIMAX_DENSE_KV: _full_kv_pages_payload,
@@ -3547,7 +3567,10 @@ class DecodeTransferQueue(DecodeHiCacheTransferMixin):
         decode_req.req.mm_audio_tokens = cached_tokens[5].item()
         decode_req.req.mm_video_tokens = cached_tokens[6].item()
         decode_req.req.mm_token_counts_ready = True
-        if not self.spec_algorithm.is_none():
+        if (
+            not self.spec_algorithm.is_none()
+            and not get_disagg().disaggregation_native_mtp_bootstrap
+        ):
             decode_req.req.output_topk_p = output_topk_p
             decode_req.req.output_topk_index = output_topk_index
             decode_req.req.hidden_states_tensor = output_hidden_states
@@ -4240,16 +4263,24 @@ class SchedulerDisaggregationDecodeMixin:
         self, running_batch: ScheduleBatch
     ) -> Optional[ScheduleBatch]:
         batch = self._get_new_prebuilt_batch(running_batch)
+        bootstrap = get_disagg().disaggregation_native_mtp_bootstrap
+        nonblocking = (
+            batch is not None
+            and not bootstrap
+            and self._nonblocking_admit_in_scope(batch)
+        )
+        if batch is not None:
+            if self.enable_overlap and not nonblocking:
+                self.schedule_stream.wait_stream(self.forward_stream)
+            self._verify_kv_checksums(batch)
+            if batch.is_empty():
+                batch = None
+        draft_input = None
+        if bootstrap:
+            from sglang.srt.disaggregation.native_mtp import bootstrap_draft
+
+            draft_input = bootstrap_draft(self, batch)
         if batch is None:
-            return None
-        nonblocking = self._nonblocking_admit_in_scope(batch)
-        if self.enable_overlap and not nonblocking:
-            # A finished request can still have a redundant forward writing a
-            # row the admitted request will seed.
-            self.schedule_stream.wait_stream(self.forward_stream)
-        # Verify after host restore and before process_prebuilt caches any KV.
-        self._verify_kv_checksums(batch)
-        if batch.is_empty():
             return None
         self.ngram_embedding_manager.prepare_for_forward(
             batch, chunked_req=self.chunked_req
@@ -4262,6 +4293,8 @@ class SchedulerDisaggregationDecodeMixin:
                 batch.process_prebuilt(self.future_map)
             batch.req_pool_indices.record_stream(self.forward_stream)
             batch.seq_lens.record_stream(self.forward_stream)
+        elif bootstrap:
+            batch.process_prebuilt(self.future_map, draft_input=draft_input)
         else:
             batch.process_prebuilt(self.future_map)
         return batch

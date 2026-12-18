@@ -35,6 +35,7 @@ class TestRegisterToBootstrap(CustomTestCase):
         mock_put.return_value = success_resp
 
         mgr = self._make_manager()
+        mgr.kv_args.native_mtp_hidden_shard_size = 8
         mgr.register_to_bootstrap()
 
         call_kwargs = mock_put.call_args
@@ -216,6 +217,7 @@ class TestRegisterToBootstrap(CustomTestCase):
 
         mgr.kv_args = MagicMock()
         mgr.kv_args.page_size = 16
+        mgr.kv_args.native_mtp_hidden_shard_size = 1
         mgr.kv_args.rust_http_port = None
         # Resolved per-runner value threaded through KVArgs (the payload field).
         mgr.kv_cache_dtype_str = "auto"

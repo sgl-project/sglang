@@ -275,6 +275,7 @@ def build_fixture(
         enable_session_radix_cache=enable_session_radix_cache,
         eviction_policy=cfg.eviction_policy,
         is_eagle=cfg.is_eagle,
+        mamba_eagle_lookahead=cfg.mamba_eagle_lookahead,
         component_registry_override=component_registry_override,
     )
     requested_backend = tree_core_backend or selected_tree_core_test_backend()

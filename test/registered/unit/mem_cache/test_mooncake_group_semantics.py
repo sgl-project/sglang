@@ -600,6 +600,48 @@ class TestMooncakeGroupSemantics(CustomTestCase):
             ["sglang-hicache:tag_page0", "sglang-hicache:tag_page1"],
         )
 
+    def test_native_mtp_hidden_pages_gate_prefix_hits_and_write_on_each_rank(self):
+        from sglang.srt.disaggregation.native_mtp import storage_namespace
+
+        object_keys = []
+        for rank in (0, 1):
+            model_name = storage_namespace(
+                "GLM",
+                role="decode",
+                tp_size=4,
+                cp_size=1,
+                tp_rank=rank,
+                cp_rank=0,
+                layer_split=False,
+                dtype="bf16-fp32",
+            )
+            cfg = replace(
+                _make_config(is_mla_model=True, tp_rank=rank, tp_size=4),
+                model_name=model_name,
+                rank_local_state=True,
+            )
+            store, fake = _make_store(storage_config=cfg)
+            store.register_mem_pool_host(FakeHostKVCache(1))
+            store.register_mem_host_pool_v2(FakeIndexerPool(), PoolName.PD_MTP_HIDDEN)
+            keys = ["page0", "page1"]
+            transfer = PoolTransfer(
+                name=PoolName.PD_MTP_HIDDEN,
+                keys=keys,
+                host_indices=torch.tensor([0, 1]),
+            )
+            self.assertTrue(cfg.is_storage_writer)
+            self.assertEqual(store.batch_set_v1(keys, torch.arange(2)), [True, True])
+            self.assertEqual(store.batch_exists_v2(keys, [transfer]).kv_hit_pages, 0)
+            self.assertEqual(
+                store.batch_set_v2([transfer])[PoolName.PD_MTP_HIDDEN], [True, True]
+            )
+            self.assertEqual(store.batch_exists_v2(keys, [transfer]).kv_hit_pages, 2)
+            hidden_keys = fake.batch_put_calls[-1]["keys"]
+            fake.existing_keys.remove(hidden_keys[1])
+            self.assertEqual(store.batch_exists_v2(keys, [transfer]).kv_hit_pages, 1)
+            object_keys.append(set(hidden_keys))
+        self.assertTrue(object_keys[0].isdisjoint(object_keys[1]))
+
     def test_v2_put_attributes_keys_to_the_writing_session(self):
         store, fake_store = _make_store(
             enable_group_semantics=False,

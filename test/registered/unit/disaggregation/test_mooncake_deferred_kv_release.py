@@ -121,7 +121,11 @@ class TestMooncakeAbortNotification(
         manager.state_layout_rejections = {}
         manager.req_to_decode_prefix_len = {}
         manager.kv_args = MagicMock(
-            kv_data_ptrs=[0x1000], aux_data_ptrs=[0] * 8, aux_item_lens=[64] * 8
+            kv_data_ptrs=[0x1000],
+            aux_data_ptrs=[0] * 8,
+            aux_item_lens=[64] * 8,
+            glm_mtp_schema=None,
+            native_mtp_dtype_signature=None,
         )
         manager._get_dsa_cache_transfer_skip_flags = lambda info: (False, False)
         manager.decode_kv_args_table = {}

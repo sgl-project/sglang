@@ -922,6 +922,9 @@ class TestAdmissionOverlap(CustomTestCase):
                     )
 
     def test_seed_is_ordered_on_forward_stream_without_schedule_wait(self):
+        from sglang.srt.runtime_context import get_context
+
+        self.enterContext(get_context().override_server_args())
         for nonblocking in (False, True):
             batch = MagicMock()
             batch.is_empty.return_value = False

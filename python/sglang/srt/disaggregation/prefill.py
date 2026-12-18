@@ -370,17 +370,18 @@ class PrefillBootstrapQueue:
             self.scheduler.tp_worker.model_runner.kv_cache_dtype_str
         )
         kv_args.kv_layout = get_pd_kv_layout(self.token_to_kv_pool)
-        layer_shard_enabled = getattr(
-            self.token_to_kv_pool, "layer_shard_enabled", False
+        shard_pool = getattr(
+            self.token_to_kv_pool, "full_kv_pool", self.token_to_kv_pool
         )
-        layer_shard_rank = getattr(self.token_to_kv_pool, "layer_shard_rank", None)
-        layer_shard_size = getattr(self.token_to_kv_pool, "layer_shard_size", 1)
+        layer_shard_enabled = getattr(shard_pool, "layer_shard_enabled", False)
+        layer_shard_rank = getattr(shard_pool, "layer_shard_rank", None)
+        layer_shard_size = getattr(shard_pool, "layer_shard_size", 1)
         transfer_draft_cache = (
             not layer_shard_enabled or layer_shard_rank == layer_shard_size - 1
         )
         kv_args.prefill_start_layer = (
             getattr(
-                self.token_to_kv_pool,
+                shard_pool,
                 "layer_shard_start",
                 self.token_to_kv_pool.start_layer,
             )
@@ -464,6 +465,9 @@ class PrefillBootstrapQueue:
             empty_draft_kv_ring=get_spec().speculative_dflash_draft_kv_ring,
         )
 
+        from sglang.srt.disaggregation.glm_mtp_pd import configure_transfer
+
+        configure_transfer(kv_args, self.token_to_kv_pool, self.draft_token_to_kv_pool)
         kv_manager_class = get_kv_class(self.transfer_backend, KVClassType.MANAGER)
         kv_manager_kwargs = (
             {"dcp_remote_decode_layout": dcp_remote_decode_layout}
@@ -1890,6 +1894,7 @@ class SchedulerDisaggregationPrefillMixin:
                 StateType.QSA_COMPRESSED: _full_kv_pages_payload,
                 StateType.SWA: _swa_payload,
                 StateType.DSA: _dsa_pages_payload,
+                StateType.PD_MTP_HIDDEN: _dsa_pages_payload,
                 StateType.DSA_TAIL: _dsa_tail_payload,
                 StateType.MINIMAX_INDEX_K: _minimax_payload,
                 StateType.MINIMAX_DENSE_KV: _full_kv_pages_payload,

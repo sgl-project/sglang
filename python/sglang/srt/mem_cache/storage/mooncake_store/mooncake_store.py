@@ -1105,6 +1105,7 @@ class MooncakeStore(HiCacheStorage, MooncakeBaseStore):
                     f"_{self.mha_suffix}_{pool_name}_v",
                 ]
         elif pool_name in (
+            PoolName.PD_MTP_HIDDEN,
             PoolName.INDEXER,
             PoolName.DRAFT_INDEXER,
             PoolName.DEEPSEEK_V4_C1,

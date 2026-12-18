@@ -36,14 +36,24 @@ slots and starts the existing KV transfer handshake only after that signal.
 This changes per-request KV reservation, not the size or creation of the global
 KV pool. The default `early` policy preserves the existing behavior.
 
+NIXL still uses prefill-initiated RDMA `WRITE` with this policy. Decode first
+sends a `BOOTSTRAP` control frame without destination indices; the prefill
+listener must process it before checking NIXL's `NixlMsgGuard` metadata framing.
+If prefill logs `First message should be b'NixlMsgGuard'` followed by
+`prefill bootstrap_thread died`, upgrade both roles to a revision containing
+the deferred-bootstrap listener fix and restart them. The listener has stopped
+before destination exchange, so increasing a transfer timeout cannot restore it.
+
 Deferring allocation can help when long prefills compete with active decode
 requests for destination KV capacity. It also retains KV on prefill longer and
 removes overlap between chunked prefill and KV transfer. Compare both policies
 for your workload; this option is not a general throughput improvement.
 
-This initial implementation requires Mooncake (RDMA or `mooncake_tcp`), the Python
-bootstrap registry, and attention TP/CP and pipeline sizes of one. Attention DP
-is allowed when each DP rank has attention TP size one. Prefill automatically
+This implementation requires Mooncake (RDMA or `mooncake_tcp`) or NIXL and
+the Python bootstrap registry. General models require attention TP/CP and
+pipeline sizes of one. Attention DP is allowed when each DP rank has attention
+TP size one. Native GLM-5.3-Flash MTP on NIXL also supports the CP layer-split
+configuration described below. Prefill automatically
 resolves `--optimistic-prefill-attempts` from zero to one; configurations that
 disable optimistic prefill after model validation are rejected.
 Chunked prefill does not yield just because decode has not admitted the request.
@@ -63,10 +73,40 @@ prefill result, giving decode admission its own budget. On decode,
 then starts afresh for admission and again when destination indices are sent
 for transfer.
 
-The option does not support staging buffers, runtime PD role switching,
-encoder disaggregation, decoupled speculation, HiSparse, decode radix cache, decode
-HiCache, or non-DSA auxiliary state pools. Prefill HiCache is limited to L2 with
+The option does not support staging buffers, runtime PD role switching, encoder disaggregation, decoupled speculation, HiSparse, decode radix cache, decode
+HiCache, or non-DSA auxiliary state pools outside the native GLM NIXL path.
+Prefill HiCache is limited to L2 with
 `write_back` and no storage backend. Unsupported configurations fail validation.
+
+For GLM-5.3-Flash on Linux/NVIDIA CUDA, both roles must use the same native
+EAGLE (or NEXTN) model and matching speculative parameters. A supported
+configuration uses TP8/EP8 on both roles, interleave CP8 with
+`--enable-prefill-cp --enable-dsa-cache-layer-split` and `--attn-dp-size 1`
+on prefill, and CP1 with `--attn-dp-size 8` on decode. Keep the existing
+model path and TileLang/BF16 KV settings, and add
+`--disaggregation-decode-allocation-policy prefill_complete` to **both** NIXL
+launches. For example, use `--speculative-num-steps 3`,
+`--speculative-eagle-topk 1`, and `--speculative-num-draft-tokens 4` on both
+roles. This path uses symmetric native MTP.
+
+For target-only prefill, use the default early allocation policy and set
+`--disaggregation-native-mtp-bootstrap` on both peers. Omit speculative
+arguments on prefill. Keep native EAGLE with top-k 1 on decode. This mode
+transfers prompt state so the decode worker can initialize its draft model.
+It requires matching peers and cannot be combined with `prefill_complete`.
+
+Each decode rank waits for all contributing prefill layer/state owners before
+reserving destination slots. Prefill retains target and draft KV, recurrent
+state, and DSA tails until transfer finishes. Readiness and transfer success
+use separate rank barriers; a repeated notification cannot replace a missing
+rank. A cancellation before destination registration also notifies the other
+registered decode ranks.
+
+In this GLM configuration, keep `--enable-hierarchical-cache`, decode radix,
+and decode offload disabled. Specifying `--hicache-storage-backend mooncake`
+and its storage options alone does not enable HiCache or change NIXL's PD
+transport. Enabling that storage cache together with `prefill_complete` is
+still rejected.
 
 All communicating workers must use the same revision and enable the same policy. This
 version of the decode worker rejects policy or peer-layout mismatches before

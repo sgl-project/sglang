@@ -1353,7 +1353,9 @@ class Glm5NextForConditionalGeneration(nn.Module):
         prefix: str = "",
     ) -> None:
         super().__init__()
-        vision_utils.update_vit_attn_dummy_heads_config(config)
+        self.language_model_only = bool(getattr(config, "language_model_only", False))
+        if not self.language_model_only:
+            vision_utils.update_vit_attn_dummy_heads_config(config)
         self.mm_config = config
         text_config = config.text_config
         self.encoder_only = bool(getattr(config, "encoder_only", False))
@@ -1418,15 +1420,17 @@ class Glm5NextForConditionalGeneration(nn.Module):
 
         self.use_data_parallel = get_mm().mm_enable_dp_encoder
         self.visual = None
-        if not self.language_only:
+        if not self.language_only and not self.language_model_only:
             self.visual = Glm5NextVisionModel(
                 config.vision_config,
                 quant_config=quant_config,
                 prefix=add_prefix("visual", prefix),
                 use_data_parallel=self.use_data_parallel,
             )
-        self.is_mrope_enabled = not self.encoder_only and "mrope_section" in (
-            self.config.rope_scaling or {}
+        self.is_mrope_enabled = (
+            not self.encoder_only
+            and not self.language_model_only
+            and "mrope_section" in (self.config.rope_scaling or {})
         )
 
     def get_input_embeddings(self) -> nn.Embedding:
@@ -1731,6 +1735,10 @@ class Glm5NextForConditionalGeneration(nn.Module):
                 kwargs,
                 multimodal_model=self,
             )
+        else:
+            from sglang.srt.disaggregation.native_mtp import capture_input_embeddings
+
+            capture_input_embeddings(forward_batch, input_embeds)
         return input_embeds, positions, kwargs
 
     @torch.no_grad()
@@ -1749,6 +1757,11 @@ class Glm5NextForConditionalGeneration(nn.Module):
             if input_embeds is not None and not forward_batch.contains_mm_inputs():
                 # Preserve input_embeds / replace_embeds supplied by the runner.
                 # The MM routine otherwise performs a fresh token lookup.
+                from sglang.srt.disaggregation.native_mtp import (
+                    capture_input_embeddings,
+                )
+
+                capture_input_embeddings(forward_batch, input_embeds)
                 hidden_states = self.model(
                     input_ids=input_ids,
                     positions=positions,
@@ -1853,7 +1866,10 @@ class Glm5NextForConditionalGeneration(nn.Module):
             is_visual_weight = "visual" in name
             if getattr(self, "encoder_only", False) and not is_visual_weight:
                 continue
-            if getattr(self, "language_only", False) and is_visual_weight:
+            if is_visual_weight and (
+                getattr(self, "language_only", False)
+                or getattr(self, "language_model_only", False)
+            ):
                 continue
 
             if "language_model." in name:

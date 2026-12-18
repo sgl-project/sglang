@@ -1,5 +1,6 @@
 """Basic CPU unit tests for NIXL disaggregation control paths."""
 
+import ctypes
 import json
 import os
 import sys
@@ -13,7 +14,7 @@ from unittest.mock import MagicMock, patch
 import numpy as np
 import requests
 
-from sglang.srt.disaggregation.base.conn import KVPoll, StateType
+from sglang.srt.disaggregation.base.conn import KVArgs, KVPoll, StateType
 from sglang.srt.disaggregation.common.conn import CommonKVManager
 from sglang.srt.disaggregation.common.staging_handler import PrefillStagingContext
 from sglang.srt.disaggregation.common.utils import TransferKVChunk
@@ -248,6 +249,131 @@ class TestNixlBackendInitialization(CustomTestCase):
             )
 
         self.assertIs(raised.exception, error)
+
+
+class TestNixlGlmSplitState(CustomTestCase):
+    def test_cp8_owners_reassemble_native_mtp_state_once_per_destination(self):
+        """Layer ownership and recurrent-head overlap must not drop or duplicate writes."""
+        self.enterContext(
+            get_context().override_server_args(
+                disaggregation_native_mtp_bootstrap=False
+            )
+        )
+        recurrent = np.arange(3 * 64 * 2, dtype=np.int32).reshape(3, 64, 2)
+        index = np.arange(9 * 4 * 8, dtype=np.uint8).reshape(9, 4, 8)
+        tails = np.arange(18 * 3 * 8 * 2, dtype=np.int32).reshape(18, 3, 8, 2)
+        aux = np.arange(3 * 8, dtype=np.uint8).reshape(3, 8)
+        layer_ids = list(range(8)) + [48]
+        tail_ids = list(range(8)) * 2 + [48, 48]
+        for dst_tp in (1, 8):
+            for dst_rank in range(dst_tp):
+                with self.subTest(dst_tp=dst_tp, dst_rank=dst_rank):
+                    width = 64 // dst_tp
+                    dst_state = np.zeros((3, 3, width, 2), dtype=np.int32)
+                    dst_index, dst_tails, dst_aux = (
+                        np.zeros_like(a) for a in (index, tails, aux)
+                    )
+                    writes = []
+
+                    def transfer(handle):
+                        src, dst = handle
+                        for (sp, size, _), (dp, dst_size, _) in zip(src, dst):
+                            self.assertEqual(size, dst_size)
+                            ctypes.memmove(int(dp), int(sp), int(size))
+                            writes.append((int(dp), int(size)))
+                        return "DONE"
+
+                    for rank in range(8):
+                        source = np.zeros((3, 3, 8, 2), dtype=np.int32)
+                        source[1] = recurrent[:, rank * 8 : (rank + 1) * 8]
+                        positions = [rank] + ([8] if rank == 7 else [])
+                        ids = [rank] + ([48] if rank == 7 else [])
+                        local_tail = tails if rank == 7 else tails[:16]
+                        mgr = NixlKVManager.__new__(NixlKVManager)
+                        mgr.pp_size = 1
+                        mgr.state_tp_size = 8
+                        mgr.is_mla_backend = True
+                        mgr._state_layout_rejections = {}
+                        mgr._prepared_state_plans = {}
+                        mgr.kv_args = KVArgs()
+                        args = mgr.kv_args
+                        args.engine_rank, args.gpu_id = rank, rank
+                        args.kv_data_ptrs = []
+                        args.glm_mtp_schema = {"version": 2, "spec": [1, 1, 2]}
+                        args.glm_mtp_layer_split, args.glm_mtp_target_layers = True, 48
+                        args.state_types = [
+                            StateType.MAMBA,
+                            StateType.DSA,
+                            StateType.DSA_TAIL,
+                        ]
+                        args.state_data_ptrs = [
+                            [source.ctypes.data],
+                            [index[p].ctypes.data for p in positions],
+                            [a.ctypes.data for a in local_tail],
+                        ]
+                        args.state_item_lens = [
+                            [source[0].nbytes],
+                            [8] * len(ids),
+                            [tails[0, 0].nbytes] * len(local_tail),
+                        ]
+                        args.state_layer_ids = [[0], ids, tail_ids[: len(local_tail)]]
+                        args.state_dim_per_tensor = [[8], [], []]
+                        args.state_slice_outer_counts = [[3], [], []]
+                        mgr.exchange_aux_item_lens = False
+                        mgr.customized_info_enabled = False
+                        args.aux_data_ptrs, args.aux_item_lens = [aux.ctypes.data], [8]
+                        mgr.agent = SimpleNamespace(
+                            get_xfer_descs=lambda addresses, kind: addresses,
+                            initialize_xfer=lambda op, src, dst, peer: (src, dst),
+                            transfer=transfer,
+                        )
+                        list(
+                            mgr.maybe_send_extra(
+                                "decode",
+                                [[1], [3, 1], [1, 2, 3, 0, 0, 8]],
+                                [
+                                    [dst_state.ctypes.data],
+                                    [a.ctypes.data for a in dst_index],
+                                    [a.ctypes.data for a in dst_tails],
+                                ],
+                                [[2], [0, 2], [2, 4, 3, 0, 0, 8]],
+                                0,
+                                dst_tp,
+                                decode_tp_rank=dst_rank,
+                                dst_state_item_lens=[
+                                    [dst_state[0].nbytes],
+                                    [8] * 9,
+                                    [tails[0, 0].nbytes] * 18,
+                                ],
+                                dst_state_dim_per_tensor=[[width], [], []],
+                                dst_state_layer_ids=[[0], layer_ids, tail_ids],
+                            )
+                        )
+                        if mgr._should_send_mtp_aux(dst_tp):
+                            mgr.send_aux("decode", 1, [dst_aux.ctypes.data], [8], 2)
+                    np.testing.assert_array_equal(
+                        dst_state[2],
+                        recurrent[:, dst_rank * width : (dst_rank + 1) * width],
+                    )
+                    np.testing.assert_array_equal(
+                        dst_index[:, [0, 2]], index[:, [3, 1]]
+                    )
+                    np.testing.assert_array_equal(
+                        dst_tails[:, 2, 4:7], tails[:, 1, 2:5]
+                    )
+                    np.testing.assert_array_equal(dst_aux[2], aux[1])
+                    for array, expected in (
+                        (dst_state, dst_state[2].nbytes),
+                        (dst_index, 9 * 2 * 8),
+                        (dst_tails, 18 * 3 * 2 * 4),
+                        (dst_aux, 8),
+                    ):
+                        lo, hi = array.ctypes.data, array.ctypes.data + array.nbytes
+                        covered = [
+                            p + i for p, n in writes if lo <= p < hi for i in range(n)
+                        ]
+                        self.assertEqual(len(covered), expected)
+                        self.assertEqual(len(set(covered)), expected)
 
 
 class TestNixlEmptyStateTransfer(CustomTestCase):

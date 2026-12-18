@@ -401,6 +401,13 @@ class DefaultPoolConfigurator(MemoryPoolConfigurator):
                     draft_cell_size_per_token=_dflash_draft_cell_size(kvc) or None,
                 )
 
+        from sglang.srt.disaggregation.native_mtp import enabled, hidden_pool_layout
+
+        if not kvc.is_draft_worker and enabled():
+            self._cell_size += hidden_pool_layout(
+                kvc.model_config.hidden_size
+            ).local_width * torch._utils._element_size(kvc.model_config.dtype)
+
     def _compute_cell_size(
         self,
         kvc: KVCacheConfigurator,
@@ -730,25 +737,18 @@ class DefaultPoolConfigurator(MemoryPoolConfigurator):
 
             _, shard_size = get_glm_dsa_cp_layer_shard_info(kvc)
             if shard_size > 1:
-                # GLM-5.3 hybrid-layer support is intentionally limited to the
-                # non-LayerSplit pool below.
-                active_indexer_layers = [
-                    layer_id
-                    for layer_id in range(
-                        kvc.layer_info.start_layer, kvc.layer_info.end_layer
-                    )
+                cache_layer_ids = _get_dsa_cache_layer_ids(kvc, num_layers)
+                active_set = {
+                    i
+                    for i, layer_id in enumerate(cache_layer_ids)
                     if not dsa_layer_skips_topk(kvc.model_config.hf_config, layer_id)
-                ]
-                active_set = set(active_indexer_layers)
+                }
                 max_owned = 0
                 for rank in range(shard_size):
                     start, end = get_layer_shard_range(rank, shard_size, num_layers)
                     max_owned = max(
                         max_owned,
-                        sum(
-                            kvc.layer_info.start_layer + i in active_set
-                            for i in range(start, end)
-                        ),
+                        sum(i in active_set for i in range(start, end)),
                     )
                 num_indexer_layers = max_owned + 1
             else:

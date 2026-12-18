@@ -910,6 +910,9 @@ def prepare_mm_inputs(
             )
         else:
             input_embeds = embed_tokens(input_ids)
+        from sglang.srt.disaggregation.native_mtp import capture_input_embeddings
+
+        capture_input_embeddings(forward_batch, input_embeds)
         # Copy to pre-allocated buffer if available (for CUDA graph address stability)
         if forward_batch.input_embeds is not None:
             forward_batch.input_embeds.copy_(input_embeds)

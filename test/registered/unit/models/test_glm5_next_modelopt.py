@@ -120,6 +120,117 @@ class TestGlm5NextModelOpt(CustomTestCase):
                 self.assertEqual(mapper._map_name(source), expected)
 
 
+class TestGlm5NextTextOnlyLoading(CustomTestCase):
+    def test_text_only_skips_vision_but_preserves_the_language_model(self):
+        """Text-only PD must not build a tower or load visual checkpoint tensors."""
+        for text_only in (False, True):
+            with self.subTest(text_only=text_only):
+                text = SimpleNamespace(
+                    q_lora_rank=None,
+                    tie_word_embeddings=True,
+                    vocab_size=8,
+                    hidden_size=4,
+                    mhc=False,
+                    rope_scaling={"mrope_section": [1, 1, 1]},
+                    n_routed_experts=0,
+                )
+                config = SimpleNamespace(
+                    text_config=text,
+                    vision_config=SimpleNamespace(),
+                    language_model_only=text_only,
+                )
+                language = torch.nn.Module()
+                language.layers = torch.nn.ModuleList()
+                language.embed_tokens = torch.nn.Embedding(8, 4)
+                vision = torch.nn.Module()
+                vision.proj = torch.nn.Linear(4, 4, bias=False)
+
+                def prepare_vision(_):
+                    if text_only:
+                        raise AssertionError(
+                            "text-only mode configured the vision tower"
+                        )
+
+                def build_vision(*args, **kwargs):
+                    if text_only:
+                        raise AssertionError(
+                            "text-only mode allocated the vision tower"
+                        )
+                    return vision
+
+                with (
+                    patch.object(
+                        glm5_next.vision_utils,
+                        "update_vit_attn_dummy_heads_config",
+                        side_effect=prepare_vision,
+                    ),
+                    patch.object(glm5_next, "Glm5NextModel", return_value=language),
+                    patch.object(
+                        glm5_next, "Glm5NextVisionModel", side_effect=build_vision
+                    ),
+                    patch.object(
+                        glm5_next, "LogitsProcessor", return_value=torch.nn.Identity()
+                    ),
+                    patch.object(glm5_next, "is_deepseek_dsa", return_value=False),
+                    patch.object(
+                        glm5_next, "get_num_fused_shared_experts", return_value=0
+                    ),
+                    patch.object(
+                        glm5_next,
+                        "get_parallel",
+                        return_value=SimpleNamespace(
+                            pp_group=SimpleNamespace(is_last_rank=True, world_size=1)
+                        ),
+                    ),
+                    patch.object(glm5_next, "get_attn_tp_context"),
+                    patch.object(
+                        glm5_next,
+                        "get_mm",
+                        return_value=SimpleNamespace(mm_enable_dp_encoder=False),
+                    ),
+                ):
+                    model = Glm5NextForConditionalGeneration(config)
+                self.assertIs(model.model, language)
+                self.assertIs(model.lm_head, language.embed_tokens)
+                self.assertFalse(model.language_only)
+                self.assertIs(model.visual, None if text_only else vision)
+                self.assertEqual(model.is_mrope_enabled, not text_only)
+
+                text_weight = torch.full((8, 4), 0.25)
+                vision_weight = torch.full((4, 4), 0.75)
+
+                def pad_visual(_config, _name, tensor):
+                    if text_only:
+                        raise AssertionError("text-only mode processed a visual weight")
+                    return tensor
+
+                with (
+                    torch.no_grad(),
+                    patch.object(
+                        glm5_next.FusedMoE,
+                        "make_expert_params_mapping",
+                        return_value=[],
+                    ),
+                    patch.object(
+                        glm5_next.vision_utils,
+                        "pad_vit_attn_dummy_heads",
+                        side_effect=pad_visual,
+                    ),
+                    patch.object(
+                        glm5_next.DeepseekV2WeightLoaderMixin, "post_load_weights"
+                    ),
+                ):
+                    model.load_weights(
+                        [
+                            ("model.visual.proj.weight", vision_weight),
+                            ("model.language_model.embed_tokens.weight", text_weight),
+                        ]
+                    )
+                torch.testing.assert_close(language.embed_tokens.weight, text_weight)
+                if not text_only:
+                    torch.testing.assert_close(vision.proj.weight, vision_weight)
+
+
 class TestGlm5NextNextNScaleLoading(CustomTestCase):
     def _load(self, weights, params):
         model = SimpleNamespace(

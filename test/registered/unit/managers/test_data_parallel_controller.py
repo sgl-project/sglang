@@ -37,6 +37,7 @@ from sglang.srt.managers.data_parallel_controller import (
 from sglang.srt.managers.io_struct import (
     AbortReq,
     ActiveRanksOutput,
+    GetInternalStateReq,
     TokenizedGenerateReqInput,
 )
 from sglang.srt.managers.load_snapshot import LoadSnapshot
@@ -671,8 +672,10 @@ class TestRefreshLoadBudgetThrottle(CustomTestCase):
 _RECEIVER = "sglang.srt.managers.scheduler_components.request_receiver."
 
 
-def _dp_attention_leader(*, rank: int, local_control: bool) -> SimpleNamespace:
-    """Leader of DP group `rank` under --tp 2 --attn-dp-size 2."""
+def _dp_attention_leader(
+    *, rank: int, local_control: bool, num_ranks: int
+) -> SimpleNamespace:
+    """Leader of DP group `rank` with attention TP=CP=1."""
     return SimpleNamespace(
         attn_dp_enabled=True,
         enable_dp_attention_local_control_broadcast=local_control,
@@ -680,8 +683,10 @@ def _dp_attention_leader(*, rank: int, local_control: bool) -> SimpleNamespace:
         attn_cp_rank=0,
         attn_tp_size=1,
         attn_cp_size=1,
-        tp_size=2,
-        tp_group=SimpleNamespace(rank=rank, ranks=[0, 1], cpu_group=object()),
+        tp_size=num_ranks,
+        tp_group=SimpleNamespace(
+            rank=rank, ranks=list(range(num_ranks)), cpu_group=object()
+        ),
     )
 
 
@@ -716,7 +721,9 @@ def _receive_round(*, pulled_by_rank: list, local_control: bool) -> list:
             patch(
                 _RECEIVER + "get_parallel",
                 return_value=_dp_attention_leader(
-                    rank=rank, local_control=local_control
+                    rank=rank,
+                    local_control=local_control,
+                    num_ranks=len(pulled_by_rank),
                 ),
             ),
             patch(
@@ -736,6 +743,32 @@ def _receive_round(*, pulled_by_rank: list, local_control: bool) -> list:
 
 
 class TestDPAttentionAbortRoute(CustomTestCase):
+    def test_local_control_reaches_every_dp_leader_with_staggered_arrivals(self):
+        """An idle/late DP leader must still get its own server-info request.
+
+        Reusing rank 0's drained list loses control requests already consumed
+        there; sending only to rank 0 leaves the frontend waiting for replies.
+        """
+        ctl = _make_controller(num_dp_ranks=8)
+        ctl.control_message_step = 1
+        ctl.init_dispatcher()
+        query = GetInternalStateReq()
+        ctl._request_dispatcher(query)
+        sockets = [
+            [c.args[0] for c in worker.send_pyobj.call_args_list]
+            for worker in ctl.workers
+        ]
+        applied = [[] for _ in sockets]
+        # Each receive round sees only one leader's control, including rank 0
+        # before and after the other leaders. No full-TP receive sync is needed.
+        for arrived_rank in (3, 0, 7, 1, 5, 2, 6, 4):
+            pulled = [sockets[i] if i == arrived_rank else [] for i in range(8)]
+            for rank, received in enumerate(
+                _receive_round(pulled_by_rank=pulled, local_control=True)
+            ):
+                applied[rank].extend(received)
+        self.assertEqual(applied, [[query] for _ in range(8)])
+
     def test_abort_is_applied_after_its_request_on_the_owner_rank(self):
         """An accepted abort for a request on DP rank 1 must reach rank 1 after the
         request, even when rank 1 drained its socket just before the request arrived."""

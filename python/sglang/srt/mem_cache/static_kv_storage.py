@@ -915,7 +915,10 @@ def _static_state_entries(
     draft's state rides in the target's entries where the pool family shares
     them."""
     from sglang.srt.disaggregation.base.conn import StateType
-    from sglang.srt.disaggregation.utils import remap_draft_layer_ids
+    from sglang.srt.disaggregation.utils import (
+        _draft_entry_layer_ids,
+        remap_draft_layer_ids,
+    )
     from sglang.srt.hardware_backend.npu.memory_pool_npu import (
         NPUMHATokenToKVPool,
         NPUMLATokenToKVPool,
@@ -976,6 +979,10 @@ def _static_state_entries(
                 tail_lens,
                 tail_item_lens,
             )
+
+    hidden = getattr(token_to_kv_pool, "pd_mtp_hidden_pool", None)
+    if hidden is not None:
+        add(StateType.PD_MTP_HIDDEN, *hidden.get_contiguous_buf_infos(), layer_ids=[0])
 
     if isinstance(token_to_kv_pool, MHATokenToKVPoolMXFP8):
         add(
@@ -1096,13 +1103,64 @@ def _static_state_entries(
             if getattr(token_to_kv_pool, "use_dsa", False):
                 dsa_pool = token_to_kv_pool.full_kv_pool
                 dsa_ptrs, dsa_lens, dsa_item_lens = dsa_pool.get_state_buf_infos()
+                # Keep target global IDs and the reserved draft ID band aligned
+                # with KV registration. Mooncake validates every state entry
+                # before RDMA, including zero-size shared-index placeholders.
+                dsa_layer_ids = token_to_kv_pool.get_kv_layer_ids()
+                tail_ptrs, tail_lens, tail_item_lens = (
+                    dsa_pool.get_compress_tail_buf_infos()
+                )
+                # Tail buffers are [all K, all score], and may be absent when
+                # compression is disabled independently for target or draft.
+                tail_layer_ids = (
+                    list(token_to_kv_pool.full_attention_layer_id_mapping) * 2
+                    if tail_ptrs
+                    else []
+                )
+                if isinstance(draft_token_to_kv_pool, DSATokenToKVPool):
+                    # GLM's target is hybrid KDA/DSA, but its native MTP is
+                    # a standalone DSA pool. Transfer the draft index-K and
+                    # open KPool tail too, just as for a pure DSA target below.
+                    # Target/draft share token and request indices.
+                    dp, dl, il = draft_token_to_kv_pool.get_state_buf_infos()
+                    dsa_ptrs = dsa_ptrs + dp
+                    dsa_lens = dsa_lens + dl
+                    dsa_item_lens = dsa_item_lens + il
+                    if total_kv_layers is None:
+                        raise ValueError(
+                            "Hybrid DSA draft state transfer requires total_kv_layers"
+                        )
+                    dsa_layer_ids += remap_draft_layer_ids(
+                        _draft_entry_layer_ids(
+                            pool=draft_token_to_kv_pool, num_entries=len(dp)
+                        ),
+                        total_kv_layers,
+                    )
+                    tp, tl, ti = draft_token_to_kv_pool.get_compress_tail_buf_infos()
+                    tail_ptrs = tail_ptrs + tp
+                    tail_lens = tail_lens + tl
+                    tail_item_lens = tail_item_lens + ti
+                    tail_layer_ids += remap_draft_layer_ids(
+                        _draft_entry_layer_ids(
+                            pool=draft_token_to_kv_pool, num_entries=len(tp)
+                        ),
+                        total_kv_layers,
+                    )
                 add(
                     StateType.DSA,
                     dsa_ptrs,
                     dsa_lens,
                     dsa_item_lens,
+                    layer_ids=dsa_layer_ids,
                 )
-                append_dsa_tail(dsa_pool)
+                if tail_ptrs:
+                    add(
+                        StateType.DSA_TAIL,
+                        tail_ptrs,
+                        tail_lens,
+                        tail_item_lens,
+                        layer_ids=tail_layer_ids,
+                    )
             if isinstance(token_to_kv_pool, QSATokenToKVPool):
                 qsa_ptrs, qsa_lens, qsa_item_lens = (
                     token_to_kv_pool.get_qsa_pending_state_buf_infos()

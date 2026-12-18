@@ -26,7 +26,7 @@ from sglang.srt.model_executor.cuda_graph_config import (
     check_cuda_graph_backend,
 )
 from sglang.srt.model_executor.forward_batch_info import (
-    get_server_return_hidden_states_mode,
+    get_model_capture_hidden_states_mode,
 )
 from sglang.srt.model_executor.forward_mode import CaptureHiddenMode
 from sglang.srt.model_executor.graph_memory_usage import (
@@ -270,7 +270,7 @@ def resolve_elastic_cuda_graph_config(
         attention_backend=model_runner.decode_attention_backend_str,
         disable_padding=get_exec().graph.disable_cuda_graph_padding,
         enable_two_batch_overlap=get_exec().overlap.enable_two_batch_overlap,
-        capture_hidden_mode=get_server_return_hidden_states_mode(),
+        capture_hidden_mode=get_model_capture_hidden_states_mode(),
     )
 
 
@@ -551,6 +551,14 @@ def capture_prefill_graph(
     if model_runner.is_draft_worker and not force_for_draft_worker:
         return result(None)
 
+    if model_runner.is_draft_worker:
+        from sglang.srt.disaggregation.native_mtp import enabled
+
+        if enabled():
+            # The bootstrap has its own all-rank EXTEND rendezvous. Its
+            # variable suffixes must not select per-rank prefill graphs.
+            return result(None)
+
     if model_runner.is_draft_worker and get_parallel().enable_prefill_cp:
         from sglang.srt.layers.cp.base import is_interleave
 
@@ -569,7 +577,7 @@ def capture_prefill_graph(
     if (
         model_runner.spec_algorithm.is_eagle()
         and not model_runner.is_draft_worker
-        and get_server_return_hidden_states_mode() < CaptureHiddenMode.FULL
+        and get_model_capture_hidden_states_mode() < CaptureHiddenMode.FULL
         and check_cuda_graph_backend(Phase.PREFILL, Backend.TC_PIECEWISE)
     ):
         logger.info(

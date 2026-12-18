@@ -48,8 +48,8 @@ from sglang.srt.model_executor.forward_batch_info import (
     ForwardBatch,
     PPProxyTensors,
     enable_num_token_non_padded,
+    get_model_capture_hidden_states_mode,
     get_required_capture_hidden_mode,
-    get_server_return_hidden_states_mode,
 )
 from sglang.srt.model_executor.forward_context import ForwardContext, forward_context
 from sglang.srt.model_executor.forward_mode import CaptureHiddenMode, ForwardMode
@@ -1090,7 +1090,7 @@ class CPUGraphRunner:
         self.return_hidden_states_mode = (
             CaptureHiddenMode.NULL
             if model_runner.is_draft_worker
-            else get_server_return_hidden_states_mode()
+            else get_model_capture_hidden_states_mode()
         )
         # bs -> compiled fn (text-only / skip_cross_attention=True)
         self.graphs = {}

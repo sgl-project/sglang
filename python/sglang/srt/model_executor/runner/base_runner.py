@@ -42,7 +42,7 @@ from sglang.srt.model_executor.forward_batch_info import (
     NgramEmbeddingInfo,
     PPProxyTensors,
     enable_num_token_non_padded,
-    get_server_return_hidden_states_mode,
+    get_model_capture_hidden_states_mode,
 )
 from sglang.srt.model_executor.forward_context import ForwardContext, forward_context
 from sglang.srt.model_executor.forward_mode import CaptureHiddenMode, ForwardMode
@@ -237,7 +237,7 @@ class BaseRunner(ABC):
         self.return_hidden_states_mode = (
             CaptureHiddenMode.NULL
             if model_runner.is_draft_worker
-            else get_server_return_hidden_states_mode()
+            else get_model_capture_hidden_states_mode()
         )
         self.enable_return_hidden_states = self.return_hidden_states_mode.need_capture()
         self.attn_tp_size = get_parallel().attn_tp_size
@@ -528,7 +528,7 @@ class BaseRunner(ABC):
         capture_hidden_mode = (
             CaptureHiddenMode.NULL
             if mr.is_draft_worker
-            else get_server_return_hidden_states_mode()
+            else get_model_capture_hidden_states_mode()
         )
         num_tokens_per_req = 1
         # A PD prefill target worker's pool has no SpeculativeState, so a
