@@ -477,6 +477,7 @@ _RUBIN_TP1_MOE_TACTIC_PIN_FILE = os.path.join(
     "layers", "moe", "tactic_pins", "qwen38next_nvfp4_vr200_moe.json.py",
 )
 _RUBIN_TP1_DEFAULTS = {
+    "FLASHINFER_ROUTING_FORCE_BLOCK_PER_TOKEN": "0",
     "FLASHINFER_TOPK_ALGO": "filtered",
     "Q38_GDN_FRONT": "1",
     "Q38_GDN_PDL": "1",
