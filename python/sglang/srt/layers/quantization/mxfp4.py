@@ -40,6 +40,7 @@ from sglang.srt.layers.moe.moe_runner.triton import TritonMoeQuantInfo
 from sglang.srt.layers.moe.utils import (
     get_moe_a2a_backend,
     get_moe_runner_backend,
+    requires_global_experts,
     route_dropped_experts_to_local,
 )
 from sglang.srt.layers.quantization.base_config import (
@@ -2293,14 +2294,19 @@ class Mxfp4OnlineMoEMethod(Mxfp4MoEMethod):
                 if w.shape[0] == layer.num_local_experts:
                     w = _shard(w, 1 if sid == "w13" else 2, split)
                     return self.load_online_slab(layer, pn, slice(0, w.shape[0]), w)
+                rg = requires_global_experts(param)
                 for ge, ew in enumerate(w):
-                    if les := list(layer._weight_loader_expert_ids(param, ge)):
+                    les = layer._weight_loader_expert_ids(ge, require_global_experts=rg)
+                    if les := list(les):
                         sw = _shard(ew, 0 if sid == "w13" else 1, split)
                         for le in les:
                             self._quantize_expert_slice(layer, pn, le, sw, sid)
                 return
             sw = _shard(w, 0 if sid != "w2" else 1, split)
-            for le in layer._weight_loader_expert_ids(param, expert_id):
+            rg = requires_global_experts(param)
+            for le in layer._weight_loader_expert_ids(
+                expert_id, require_global_experts=rg
+            ):
                 self._quantize_expert_slice(layer, pn, le, sw, sid)
 
         return _loader

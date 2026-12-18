@@ -313,7 +313,7 @@ class TestMxfp4CutlassTpShard(CustomTestCase):
             ly.moe_runner_config = MoeRunnerConfig(is_gated=gated)
             ly.num_local_experts, ly.quant_method = 2, qm
             ly.moe_tp_size, ly.moe_tp_rank, ly.use_presharded_weights = tp, rank, False
-            ly._weight_loader_expert_ids = lambda _p, e: [e - 2] if 2 <= e < 4 else []
+            ly._weight_loader_expert_ids = lambda e, **_: [e - 2] if 2 <= e < 4 else []
             qm.create_weights(ly, 2, 64, 32, bf, weight_loader=nop if gated else None)
             return qm, ly
 
