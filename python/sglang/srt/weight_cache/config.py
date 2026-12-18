@@ -121,9 +121,19 @@ def _weight_files(model_config: ModelConfig) -> str:
     """weight_files_of the checkpoint the loader reads (model_config's) with
     this process's --load-format. An engine loading over the weight cache
     stands for the disk load it replaces."""
-    return weight_files_of(
-        model_config.model_path, model_config.revision, get_model().load_format
-    )
+    load_format = get_model().load_format
+    load_format = str(getattr(load_format, "value", load_format)).lower()
+    if load_format == "ipc_cache":
+        load_format = "auto"
+    elif load_format == "snapshot_store":
+        # A snapshot source stands for the checkpoint load it replaces: the
+        # format that load reads (StoreSnapshotLoader's fallback_load_format).
+        extra = get_model().model_loader_extra_config
+        if isinstance(extra, str):
+            extra = json.loads(extra) if extra.strip() else {}
+        load_format = str((extra or {}).get("fallback_load_format", "auto")).lower()
+    revision = getattr(model_config, "revision", None)
+    return weight_files_of(model_config.model_path, revision, load_format)
 
 
 def _quant_files_hash(model_config: ModelConfig, quant_method: str) -> str:
