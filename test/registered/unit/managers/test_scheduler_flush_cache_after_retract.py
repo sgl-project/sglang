@@ -1,7 +1,7 @@
 import unittest
 from collections import deque
 from types import SimpleNamespace
-from unittest.mock import MagicMock
+from unittest.mock import MagicMock, patch
 
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import maybe_stub_sgl_kernel
@@ -122,6 +122,63 @@ class TestSchedulerFlushCacheAfterRetract(unittest.TestCase):
         scheduler.waiting_queue = [_make_req(is_retracted=True)]
 
         self.assertFalse(scheduler.flush_cache())
+        scheduler.tree_cache.reset.assert_not_called()
+
+    def test_paused_flush_drains_pending_hicache_events_before_idle_check(self):
+        """Paused loops skip per-step HiCache polling; flush_cache() must drain
+        completed write-through / load-back acks so it does not time out."""
+        scheduler = self._new_scheduler()
+        scheduler.enable_hierarchical_cache = True
+        scheduler.tree_cache.ongoing_write_through = {1: "pending_wt"}
+        scheduler.tree_cache.ongoing_load_back = {2: "pending_lb"}
+        scheduler.tree_cache.enable_storage = False
+
+        def _drain():
+            scheduler.tree_cache.ongoing_write_through.clear()
+            scheduler.tree_cache.ongoing_load_back.clear()
+
+        scheduler.tree_cache.check_hicache_events.side_effect = _drain
+
+        with patch(
+            "sglang.srt.managers.scheduler.current_platform.synchronize"
+        ) as sync_mock:
+            self.assertTrue(scheduler.flush_cache())
+
+        sync_mock.assert_called_once()
+        scheduler.tree_cache.check_hicache_events.assert_called_once()
+        scheduler.tree_cache.reset.assert_called_once()
+
+    def test_paused_flush_drains_decode_offload_progress_before_idle_check(self):
+        """Paused decode engines with KV offload must also retire completed
+        offload copies before is_fully_idle() checks ongoing_offload."""
+        scheduler = self._new_scheduler()
+        scheduler.disaggregation_mode = DisaggregationMode.DECODE
+        offload_mgr = MagicMock()
+        offload_mgr.ongoing_offload = {1: "pending_offload"}
+        offload_mgr.check_offload_progress.side_effect = (
+            lambda: offload_mgr.ongoing_offload.clear()
+        )
+        scheduler.decode_offload_manager = offload_mgr
+
+        with patch(
+            "sglang.srt.managers.scheduler.current_platform.synchronize"
+        ) as sync_mock:
+            self.assertTrue(scheduler.flush_cache())
+
+        sync_mock.assert_called_once()
+        offload_mgr.check_offload_progress.assert_called_once()
+        scheduler.tree_cache.reset.assert_called_once()
+
+    def test_unpaused_flush_does_not_drain_hicache_events(self):
+        scheduler = self._new_scheduler()
+        scheduler.pause_state = PauseState()
+        scheduler.enable_hierarchical_cache = True
+        scheduler.tree_cache.ongoing_write_through = {1: "pending_wt"}
+        scheduler.tree_cache.ongoing_load_back = {}
+        scheduler.tree_cache.enable_storage = False
+
+        self.assertFalse(scheduler.flush_cache())
+        scheduler.tree_cache.check_hicache_events.assert_not_called()
         scheduler.tree_cache.reset.assert_not_called()
 
 
