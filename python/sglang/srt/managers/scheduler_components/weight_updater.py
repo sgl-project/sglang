@@ -228,7 +228,9 @@ class SchedulerWeightUpdaterManager:
                 success, message = self.flush_cache_after_weight_update(
                     recv_req, success, message
                 )
-            if not success:
+            if success:
+                self._finalization_failed = False
+            else:
                 logger.error(message)
             return UpdateWeightFromDiskReqOutput(
                 success=success, message=message, num_paused_requests=0
