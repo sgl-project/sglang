@@ -5246,6 +5246,10 @@ html.dark :not(pre) > code,
   margin-top: 0 !important;
 }
 
+.callout .prose li::marker {
+  color: currentColor !important;
+}
+
 .callout:is([data-callout-type="info"], [data-callout-type="warning"]) > div:first-child {
   margin-top: 0 !important;
 }

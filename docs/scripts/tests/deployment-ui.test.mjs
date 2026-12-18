@@ -1192,6 +1192,7 @@ test("Cross-component universal visual regression gate enforces container querie
   assert.match(cssSource, /\.sg-community-notes :where\(button, a\):focus-visible/);
   assert.match(cssSource, /\.sg-popular-models :where\(a, button\):focus-visible/);
   assert.match(cssSource, /\.callout \.prose > :is\(ul, ol\):first-child/);
+  assert.match(cssSource, /\.callout \.prose li::marker\s*\{\s*color:\s*currentColor !important;\s*\}/);
   assert.match(playgroundSource, /deltas\[axisId\] !== undefined \? deltas\[axisId\] : handler\.initState\(fc, base\)/);
   assert.match(playgroundSource, /aria-controls=\{isOpen \? menuId : undefined\}/);
   assert.match(deploymentSource, /aria-controls=\{isOpen \? menuId : undefined\}/);
