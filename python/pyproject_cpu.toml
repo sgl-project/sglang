@@ -67,13 +67,19 @@ dependencies = [
   "tabulate",
   "tiktoken",
   "timm==1.0.25",
+<<<<<<< HEAD
   "torch==2.15.0",
   "torchaudio==2.11.1",
   "torchcodec==0.17.0 ; sys_platform != 'linux' or (sys_platform == 'linux' and platform_machine != 'aarch64' and platform_machine != 'arm64' and platform_machine != 'armv7l')",
+=======
+  "torch==2.16.0",
+  "torchaudio==2.11.1",
+  "torchcodec==1.0.0 ; sys_platform != 'linux' or (sys_platform == 'linux' and platform_machine != 'aarch64' and platform_machine != 'arm64' and platform_machine != 'armv7l')",
+>>>>>>> dc96394019 ([CPU] Upgrade torch cpu dependencies to version 2.16.)
   "torchvision==0.29.2",
   "tqdm",
   "transformers==5.19.0",
-  "triton==3.8.0",
+  "triton==3.9.0",
   "urllib3>=2.3",
   "uvicorn",
   "uvloop",
