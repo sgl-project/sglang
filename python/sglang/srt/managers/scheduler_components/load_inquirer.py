@@ -57,6 +57,7 @@ class SchedulerLoadInquirer:
     get_chunked_req: Callable
     get_request_lists: Callable
     get_disagg_decode_prealloc_queue: Callable
+    get_disagg_prefill_bootstrap_queue: Callable
     get_spec_total_num_accept_tokens: Callable
     get_spec_total_num_forward_ct: Callable
     get_total_prefill_uncached_tokens: Callable
@@ -218,7 +219,7 @@ class SchedulerLoadInquirer:
             )
 
         mode_str = "null"
-        prefill_bootstrap = prefill_inflight = 0
+        prefill_bootstrap = prefill_inflight = prefill_bootstrap_reserved = 0
         decode_prealloc = decode_transfer = decode_retracted = 0
         decode_prealloc_ready = 0
         num_prealloc_ready_tokens = 0
@@ -230,6 +231,9 @@ class SchedulerLoadInquirer:
                 lists[ListKind.PD_ROOM_WAITERS]
             )
             prefill_inflight = len(lists[ListKind.PD_SENDING])
+            prefill_bootstrap_reserved = (
+                self.get_disagg_prefill_bootstrap_queue().num_reserved_reqs
+            )
         elif mode == DisaggregationMode.DECODE:
             mode_str = "decode"
             decode_prealloc = len(lists[ListKind.PD_PREALLOC])
@@ -260,6 +264,7 @@ class SchedulerLoadInquirer:
             kv_transfer_latency_ms=stats.kv_transfer_latency_ms,
             decode_host_pool_blocked=decode_host_pool_blocked,
             decode_host_staged_landed_reqs=decode_host_staged_landed,
+            prefill_bootstrap_reserved_reqs=prefill_bootstrap_reserved,
         )
 
         queues = QueueMetrics(
