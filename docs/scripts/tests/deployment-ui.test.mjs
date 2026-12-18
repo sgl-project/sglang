@@ -1207,6 +1207,12 @@ test("Cross-component universal visual regression gate enforces container querie
   assert.match(communitySrc, /width="14" height="14" viewBox="0 0 24 24" fill="currentColor"/);
   const specBundleSupported = readFileSync(new URL("cookbook/specbundle/supported_models.mdx", root), "utf8");
   assert.doesNotMatch(specBundleSupported, /\u{1F917}/u);
+  assert.equal((specBundleSupported.match(/className="sg-hf-link"/g) || []).length, 15);
+  assert.doesNotMatch(specBundleSupported, /<img\b/);
+  const hfSvg = readFileSync(new URL("images/huggingface-logo.svg", root), "utf8");
+  assert.ok(hfSvg.includes("<svg"));
+  assert.doesNotMatch(hfSvg, /fill="white"/);
+  assert.match(cssSource, /\.prose a\.sg-hf-link::before\s*\{[^}]*url\("\/images\/huggingface-logo\.svg"\)/);
   assert.doesNotMatch(deploymentSource, /textUnderlineOffset:\s*"2px"/);
   assert.doesNotMatch(playgroundSource, /textUnderlineOffset:\s*"2px"/);
   assert.doesNotMatch(agentxSrc, /textUnderlineOffset:\s*"2px"/);

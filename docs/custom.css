@@ -578,6 +578,40 @@ html.dark .sgc-dir-options,
   text-decoration-skip-ink: none;
 }
 
+.prose a.sg-hf-link {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  border-bottom: 0 !important;
+  text-decoration: none !important;
+  vertical-align: middle;
+}
+
+.prose a.sg-hf-link::before {
+  content: "";
+  display: inline-block;
+  width: 16px;
+  height: 16px;
+  flex-shrink: 0;
+  background: url("/images/huggingface-logo.svg") center / contain no-repeat;
+}
+
+.prose a.sg-hf-link > span {
+  text-decoration: underline;
+  text-underline-offset: 0.34em;
+  text-decoration-thickness: 1px;
+  text-decoration-skip-ink: none;
+  text-decoration-color: #d55816;
+}
+
+:is(html.dark, [data-theme="dark"]) .prose a.sg-hf-link > span {
+  text-decoration-color: #f0854e;
+}
+
+.prose a.sg-hf-link:hover > span {
+  text-decoration-thickness: 1.5px;
+}
+
 .sgc-dir-expand {
   margin: -12px 0 28px;
 }

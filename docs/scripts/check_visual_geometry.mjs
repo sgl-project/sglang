@@ -1342,17 +1342,37 @@ const run = async () => {
 
       // SpecBundle Supported Models + Speculative Decoding KaTeX + Base-UI scrollbar display:block
       await gotoPage(page, "/cookbook/specbundle/supported_models", false, ".prose table");
-      const sbTablesR4 = await page.evaluate(() => {
+      const sbTablesR4 = await page.evaluate(async () => {
         const pw = document.querySelector("#content-area .prose").getBoundingClientRect().width;
         const tbl = document.querySelector(".prose table");
-        const tr = tbl && tbl.querySelector("tr");
+        const tr = tbl && tbl.querySelector("tbody tr");
         const tofuEmojiCount = ([...document.querySelectorAll(".prose table a")]
           .filter((a) => (a.textContent || "").includes("\u{1F917}")).length);
-        return { pw: Math.round(pw), trW: tr ? Math.round(tr.getBoundingClientRect().width) : 0, tofuEmojiCount };
+        const hfLinks = [...document.querySelectorAll(".prose table a.sg-hf-link")];
+        const nestedButtons = hfLinks.filter((a) => a.querySelector("button")).length;
+        const beforeBg = hfLinks[0] ? getComputedStyle(hfLinks[0], "::before").backgroundImage : "";
+        const svgResp = await fetch("/images/huggingface-logo.svg");
+        return {
+          pw: Math.round(pw),
+          trW: tr ? Math.round(tr.getBoundingClientRect().width) : 0,
+          trH: tr ? Math.round(tr.getBoundingClientRect().height) : 0,
+          tofuEmojiCount,
+          hfCount: hfLinks.length,
+          nestedButtons,
+          hasBeforeLogo: beforeBg.includes("huggingface-logo.svg"),
+          svgStatus: svgResp.status,
+        };
       });
       record(
-        "SpecBundle Supported Models (Round-4): full-width raw HTML tables and zero tofu emoji links",
-        sbTablesR4.trW >= sbTablesR4.pw - 2 && sbTablesR4.tofuEmojiCount === 0,
+        "SpecBundle Supported Models (Round-4): full-width compact tables, zero tofu emoji, official HF logos loaded",
+        sbTablesR4.trW >= sbTablesR4.pw - 2 &&
+          sbTablesR4.trH > 0 &&
+          sbTablesR4.trH <= 52 &&
+          sbTablesR4.tofuEmojiCount === 0 &&
+          sbTablesR4.hfCount === 15 &&
+          sbTablesR4.nestedButtons === 0 &&
+          sbTablesR4.hasBeforeLogo &&
+          sbTablesR4.svgStatus === 200,
         JSON.stringify(sbTablesR4),
       );
 
