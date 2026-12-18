@@ -436,7 +436,7 @@ def _broadcast_via_exchange(
         return recv_reqs
     data = torch.empty(size, dtype=torch.uint8)
     torch.distributed.broadcast(data, src=tp_group.ranks[0], group=tp_group.cpu_group)
-    return request_batch_wire().loads(data.numpy().tobytes())
+    return request_batch_wire().loads(data.numpy())
 
 
 def _drop_tokenized_input_text(recv_reqs: List) -> None:

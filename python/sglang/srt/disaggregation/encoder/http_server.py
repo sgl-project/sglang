@@ -593,7 +593,7 @@ async def health_generate():
         if encoder.has_pending_embeddings():
             return Response(status_code=200)
         for socket in send_sockets:
-            sock_send(socket, (dummy_request))
+            sock_send(socket, dummy_request)
 
         encode_task = asyncio.create_task(
             encoder.encode(

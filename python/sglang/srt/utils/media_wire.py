@@ -51,6 +51,18 @@ def _field_names(cls):
     return tuple(f.name for f in fields(cls))
 
 
+def _check_array_dtype(name):
+    if (
+        type(name) is not str
+        or len(name) > 5
+        or name[:1] not in ("<", ">", "|")
+        or name[1:2] not in ("b", "i", "u", "f", "c")
+        or not name[2:].isdigit()
+    ):
+        raise ValueError("Invalid array dtype")
+    return np.dtype(name)
+
+
 def _check_buffer(shape, itemsize, data):
     if (
         type(shape) is not list
@@ -98,14 +110,21 @@ class MediaEncoder:
             idx = len(self._memo)
             self._memo[id(obj)] = idx, obj
             return ["store", idx, self.pack_buffer(obj)]
+        if obj is msgspec.UNSET:
+            return ["unset"]
         if isinstance(obj, (np.ndarray, np.generic)):
             if obj.dtype.hasobject or obj.dtype.fields or obj.dtype.kind not in "biufc":
                 raise TypeError("Only numeric arrays can cross the media transport")
+            raw = (
+                memoryview(obj.reshape(-1).view(np.uint8))
+                if isinstance(obj, np.ndarray) and obj.flags.c_contiguous
+                else obj.tobytes()
+            )
             return [
                 "array",
                 obj.dtype.str,
                 list(obj.shape),
-                obj.tobytes(),
+                raw,
                 isinstance(obj, np.generic),
             ]
         return self.pack_record(obj)
@@ -118,23 +137,20 @@ class MediaEncoder:
             "tensor",
             str(t.dtype),
             list(t.shape),
-            t.reshape(-1).view(torch.uint8).numpy().tobytes(),
+            memoryview(t.reshape(-1).view(torch.uint8).numpy()),
         ]
+
+    def pack_dataclass_fields(self, obj):
+        # Declared fields only, matching MediaDecoder.restore's field allowlist.
+        return {k: object.__getattribute__(obj, k) for k in _field_names(type(obj))}
 
     def pack_record(self, obj):
         cls = type(obj)
-        if isinstance(obj, msgspec.Struct) or (
-            is_dataclass(obj) and not isinstance(obj, type)
-        ):
-            if cls.__dictoffset__ and not isinstance(obj, msgspec.Struct):
-                data = vars(obj).copy()
-                for parent in cls.__mro__:
-                    for key in vars(parent).get("__slots__", ()):
-                        if key in _field_names(cls):
-                            data[key] = object.__getattribute__(obj, key)
-            else:
-                data = {k: object.__getattribute__(obj, k) for k in _field_names(cls)}
+        if isinstance(obj, msgspec.Struct):
+            data = {k: object.__getattribute__(obj, k) for k in _field_names(cls)}
             return ["record", _name(cls), self.pack(data)]
+        if is_dataclass(obj) and not isinstance(obj, type):
+            return ["record", _name(cls), self.pack(self.pack_dataclass_fields(obj))]
         raise TypeError(f"Unsupported media field {cls.__name__}")
 
 
@@ -201,6 +217,15 @@ class MediaDecoder:
         if tag == "device":
             (device,) = args
             return torch.device(device)
+        if tag == "unset":
+            if args:
+                raise ValueError("Invalid unset value")
+            return msgspec.UNSET
+        if tag == "rng":
+            device, state = args
+            if device != "cpu":
+                raise ValueError("Device RNG requires a stage tensor reference")
+            return torch.Generator().set_state(self.unpack(state))
         if tag == "tensor":
             name, shape, data = args
             dtype = _dtypes[name]
@@ -210,15 +235,7 @@ class MediaDecoder:
             return torch.frombuffer(bytearray(data), dtype=dtype).reshape(shape)
         if tag == "array":
             name, shape, data, scalar = args
-            if (
-                type(name) is not str
-                or len(name) > 5
-                or name[:1] not in ("<", ">", "|")
-                or name[1:2] not in ("b", "i", "u", "f", "c")
-                or not name[2:].isdigit()
-            ):
-                raise ValueError("Invalid array dtype")
-            dtype = np.dtype(name)
+            dtype = _check_array_dtype(name)
             _check_buffer(shape, dtype.itemsize, data)
             a = np.frombuffer(data, dtype=dtype).copy().reshape(shape)
             return a[()] if scalar else a

@@ -3212,14 +3212,20 @@ _msgpack_encoder = msgspec.msgpack.Encoder(enc_hook=enc_hook)
 _msgpack_decoder = msgspec.msgpack.Decoder(
     Union[_all_types], dec_hook=dec_hook, ext_hook=ext_hook
 )
+_msgpack_batch_decoder = msgspec.msgpack.Decoder(
+    list[Union[_all_types]], dec_hook=dec_hook, ext_hook=ext_hook
+)
 _USE_PICKLE_IPC = envs.SGLANG_USE_PICKLE_IPC.get()
 
 
 def hook_custom_types(*new_types: Type):
-    global _msgpack_decoder, _all_types
+    global _msgpack_decoder, _msgpack_batch_decoder, _all_types
     _all_types = tuple(dict.fromkeys(_all_types + new_types))
     _msgpack_decoder = msgspec.msgpack.Decoder(
         Union[_all_types], dec_hook=dec_hook, ext_hook=ext_hook
+    )
+    _msgpack_batch_decoder = msgspec.msgpack.Decoder(
+        list[Union[_all_types]], dec_hook=dec_hook, ext_hook=ext_hook
     )
 
 
@@ -3310,15 +3316,14 @@ class RequestBatchWire:
 
     @staticmethod
     def dumps(reqs):
-        return msgspec.msgpack.encode(
-            [msgpack_encode(RequestBatchWire._wire_copy(req)) for req in reqs]
+        return _msgpack_encoder.encode(
+            [_maybe_wrap_pickle(RequestBatchWire._wire_copy(req)) for req in reqs]
         )
 
     @staticmethod
     def loads(data):
         return [
-            msgpack_decode(frame)
-            for frame in msgspec.msgpack.decode(data, type=list[bytes])
+            _maybe_unwrap_pickle(req) for req in _msgpack_batch_decoder.decode(data)
         ]
 
 

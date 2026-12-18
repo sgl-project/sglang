@@ -227,6 +227,43 @@ class TestTokenizedReqInputMsgpack(unittest.TestCase):
                     role != "language_model_only",
                 )
 
+        with get_context().override_server_args(model_path="instance://127.0.0.1:8000"):
+            self.assertIs(io_struct.request_batch_wire(), io_struct.RequestBatchWire)
+
+    def test_media_wire_handles_rng_unset_and_dynamic_dataclass_attrs(self):
+        from dataclasses import dataclass
+
+        from sglang.srt.utils.media_wire import MediaDecoder, encode_media
+
+        class OptionalStruct(msgspec.Struct):
+            required: int
+            optional: int | msgspec.UnsetType = msgspec.UNSET
+
+        @dataclass
+        class RecordWithExtra:
+            x: int
+
+        record = RecordWithExtra(x=7)
+        record._runtime_cache = "local-only"
+        rng = torch.Generator().manual_seed(123)
+        arr = np.arange(6, dtype=np.float32).reshape(2, 3)
+
+        decoded = MediaDecoder((OptionalStruct, RecordWithExtra)).decode(
+            encode_media((rng, OptionalStruct(required=3), record, arr))
+        )
+        restored_rng, restored_struct, restored_record, restored_arr = decoded
+        self.assertTrue(torch.equal(restored_rng.get_state(), rng.get_state()))
+        self.assertEqual(restored_struct, OptionalStruct(required=3))
+        self.assertIs(restored_struct.optional, msgspec.UNSET)
+        self.assertEqual(restored_record, RecordWithExtra(x=7))
+        self.assertNotIn("_runtime_cache", vars(restored_record))
+        np.testing.assert_array_equal(restored_arr, arr)
+
+        with self.assertRaises(ValueError):
+            MediaDecoder().decode(
+                msgspec.msgpack.encode({"version": 1, "value": ["rng", "cuda", None]})
+            )
+
     def test_multimodal_wire_overrides_generic_ipc_and_preserves_time_stats(self):
         from types import SimpleNamespace
 
@@ -262,7 +299,8 @@ class TestTokenizedReqInputMsgpack(unittest.TestCase):
                 io_struct.sock_send(tx, req)
                 received = io_struct.sock_recv(rx)
                 codec = io_struct.request_batch_wire()
-                (relayed,) = codec.loads(codec.dumps([received]))
+                raw_batch = codec.dumps([received])
+                (relayed,) = codec.loads(np.frombuffer(raw_batch, dtype=np.uint8))
                 relayed.unwrap_pickle_fields()
                 self.assertIsInstance(relayed.time_stats, APIServerReqTimeStats)
                 self.assertEqual(

@@ -90,7 +90,7 @@ class SGLangEncoderServer(SGLangEncoderServicer):
 
     async def _dispatch_encode(self, request_dict: dict):
         for socket in self.send_sockets:
-            await async_sock_send(socket, (request_dict))
+            await async_sock_send(socket, request_dict)
         return await self.encoder.encode_request(request_dict, Modality.IMAGE)
 
     async def Encode(

@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 """Local-only multimodal values and zero-copy Rust fallback buffers."""
 
+import numpy as np
 import torch
 
 from sglang.srt.multimodal.kimi_k3_image_processing import KimiK3DeferredPreprocessing
@@ -14,6 +15,7 @@ from sglang.srt.multimodal.transport.cuda_vmm import (
 from sglang.srt.utils.media_wire import (
     MediaDecoder,
     MediaEncoder,
+    _check_array_dtype,
     _check_buffer,
     _dtypes,
 )
@@ -111,6 +113,15 @@ class RingEncoder(MediaEncoder):
         super().__init__()
         self.buffers = []
 
+    def pack(self, obj):
+        if isinstance(obj, np.ndarray):
+            if obj.dtype.hasobject or obj.dtype.fields or obj.dtype.kind not in "biufc":
+                raise TypeError("Only numeric arrays can cross the media transport")
+            raw = np.ascontiguousarray(obj).reshape(-1).view(np.uint8)
+            self.buffers.append(memoryview(raw))
+            return ["ring_array", len(self.buffers) - 1, obj.dtype.str, list(obj.shape)]
+        return super().pack(obj)
+
     def pack_buffer(self, obj):
         if not isinstance(obj, torch.Tensor) or obj.device.type != "cpu":
             raise TypeError("Expected a CPU tensor in the multimodal ring")
@@ -126,11 +137,15 @@ class RingDecoder(MediaDecoder):
             MultimodalProcessorOutput,
         )
         from sglang.srt.multimodal.modality import Modality, MultimodalInputFormat
+        from sglang.srt.multimodal.processors.unlimited_ocr_v2 import (
+            UnlimitedOCRV2ProcessorOutput,
+        )
 
         super().__init__(
             (
                 MultimodalDataItem,
                 MultimodalProcessorOutput,
+                UnlimitedOCRV2ProcessorOutput,
                 Modality,
                 MultimodalInputFormat,
                 KimiK3DeferredPreprocessing,
@@ -149,4 +164,12 @@ class RingDecoder(MediaDecoder):
             if not buf:
                 return torch.empty(shape, device="cpu", dtype=dtype)
             return torch.frombuffer(buf, dtype=dtype).reshape(shape)
+        if tag == "ring_array":
+            index, name, shape = args
+            if type(index) is not int or not 0 <= index < len(self.buffers):
+                raise ValueError("Invalid ring buffer index")
+            buf = self.buffers[index]
+            dtype = _check_array_dtype(name)
+            _check_buffer(shape, dtype.itemsize, buf)
+            return np.frombuffer(buf, dtype=dtype).reshape(shape)
         return super().unpack_special(tag, args)

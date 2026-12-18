@@ -1353,7 +1353,15 @@ def uses_multimodal_ipc() -> bool:
     # A split encoder can serve a language rank with no local vision tower.
     # The standalone --language-model-only mode rejects multimodal input.
     disagg = (_CONTEXT._config_bags or {}).get("disagg")
-    return disagg is not None and (disagg.encoder_only or disagg.language_only)
+    if disagg is not None and (disagg.encoder_only or disagg.language_only):
+        return True
+    # Instance connectors skip local hf_config resolution at publish time, so
+    # pin every process to MessagePack instead of risking a late mismatch.
+    model = (_CONTEXT._config_bags or {}).get("model")
+    model_path = (
+        model.model_path if model is not None else getattr(args, "model_path", None)
+    )
+    return isinstance(model_path, str) and model_path.startswith("instance://")
 
 
 def get_server_args() -> ServerArgs:

@@ -301,14 +301,12 @@ class EncoderScheduler:
                 for sock in self.send_sockets:
                     sock_send(
                         sock,
-                        (
-                            {
-                                "type": "batch_encode",
-                                "modality": modality.name,
-                                "requests": requests,
-                                "enter_time": start,
-                            }
-                        ),
+                        {
+                            "type": "batch_encode",
+                            "modality": modality.name,
+                            "requests": requests,
+                            "enter_time": start,
+                        },
                     )
 
                 logger.info(
@@ -520,7 +518,7 @@ class DPDispatcher:
             try:
                 await async_sock_send(
                     self.release_sockets[rank],
-                    ({"_dp_type": _DP_RELEASE_AFTER_ENCODE, "req_id": req_id}),
+                    {"_dp_type": _DP_RELEASE_AFTER_ENCODE, "req_id": req_id},
                 )
             except Exception:
                 logger.exception(
