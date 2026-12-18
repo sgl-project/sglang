@@ -121,6 +121,10 @@ def is_layer_skipped(
         fused_mapping if proj_name in fused_mapping else _FALLBACK_FUSED_SHARDS
     )
     if proj_name in effective_fused:
+        # Some configs list the fused layer itself (Step-3.5-Flash-FP8 writes
+        # model.layers.0.self_attn.qkv_proj), which covers every shard.
+        if any(_module_path_match(ignored, prefix) for ignored in ignored_layers):
+            return True
         shard_prefixes = [
             prefix.replace(proj_name, shard_proj_name)
             for shard_proj_name in effective_fused[proj_name]
@@ -203,6 +207,10 @@ def requantize_with_max_scale(
 ) -> Tuple[torch.Tensor, torch.Tensor]:
     # Max scale to be used for requanitzation.
     max_w_scale = weight_scale.max()
+
+    # If all scales are the same or only 1 scale, no need to requantize.
+    if weight_scale.numel() == 1 or torch.all(weight_scale == max_w_scale):
+        return max_w_scale, weight
 
     # QKV / MLP is fused in the on disk checkpoint if any of the
     # weight scales are still set to the default since we initialize

@@ -648,6 +648,8 @@ class DSparkDraftMixin:
     ) -> None:
         if not self.is_nemotron_35_draft:
             self.embed_tokens = embed_tokens
+        if hasattr(self, "configure_embed_dtype"):
+            self.configure_embed_dtype(self.embed_tokens)
         self.lm_head = lm_head
         if (
             not self.supports_vocab_parallel_draft_logits
@@ -970,6 +972,25 @@ class DSparkDraftMixin:
         }
         return self._stacked_ctx_kv_cache
 
+    def precompute_ctx_kv(
+        self,
+        *,
+        target_hidden: torch.Tensor,
+        positions: torch.Tensor,
+        pool=None,
+        stacked: Optional[dict] = None,
+    ) -> Optional[Tuple[torch.Tensor, torch.Tensor]]:
+        if stacked is None:
+            if pool is None or self._fused_kv_write_bundle(pool) is not None:
+                return None
+            stacked = self._stacked_ctx_kv_params()
+            if stacked is None:
+                return None
+        ctx_hidden = self.project_target_hidden(target_hidden)
+        return self._project_ctx_kv_stacked(
+            ctx_hidden=ctx_hidden, positions=positions, stacked=stacked
+        )
+
     def write_target_hidden_kv(
         self,
         *,
@@ -981,14 +1002,18 @@ class DSparkDraftMixin:
         commit_lens: Optional[torch.Tensor] = None,
         target_hidden_is_projected: bool = False,
         swa_loc: Optional[torch.Tensor] = None,
+        ctx_kv: Optional[Tuple[torch.Tensor, torch.Tensor]] = None,
     ) -> None:
-        ctx_hidden = (
-            target_hidden
-            if target_hidden_is_projected
-            else self.project_target_hidden(target_hidden)
-        )
+        if ctx_kv is not None:
+            ctx_hidden = None
+        else:
+            ctx_hidden = (
+                target_hidden
+                if target_hidden_is_projected
+                else self.project_target_hidden(target_hidden)
+            )
 
-        bundle = self._fused_kv_write_bundle(pool)
+        bundle = None if ctx_kv is not None else self._fused_kv_write_bundle(pool)
         if bundle is not None:
             from sglang.kernels.ops.speculative.dspark.fused_kv_write import (
                 fused_kv_norm_rope_write,
@@ -1020,11 +1045,15 @@ class DSparkDraftMixin:
             )
             return
 
-        stacked = self._stacked_ctx_kv_params()
-        if stacked is not None:
-            k_all, v_all = self._project_ctx_kv_stacked(
-                ctx_hidden=ctx_hidden, positions=positions, stacked=stacked
-            )
+        if ctx_kv is not None:
+            stacked = True
+            k_all, v_all = ctx_kv
+        else:
+            stacked = self._stacked_ctx_kv_params()
+            if stacked is not None:
+                k_all, v_all = self._project_ctx_kv_stacked(
+                    ctx_hidden=ctx_hidden, positions=positions, stacked=stacked
+                )
         for i, layer in enumerate(self.layers):
             attn = layer.self_attn
             if isinstance(attn, DFlashMLAAttention):

@@ -110,7 +110,7 @@ These settings should preserve model behavior while changing residency, parallel
   </thead>
   <tbody>
     <tr>
-      <td style={{padding: "9px 12px", fontWeight: 500}}><code>--performance-mode</code></td>
+      <td style={{padding: "9px 12px", fontWeight: 500}}><code>{"--performance-mode"}</code></td>
       <td style={{padding: "9px 12px"}}>You want a safe preset for speed or memory without overriding explicit flags.</td>
       <td style={{padding: "9px 12px"}}><a href="/docs/sglang-diffusion/deployment_cookbook">Deployment and Performance Modes</a></td>
     </tr>
@@ -130,7 +130,7 @@ These settings should preserve model behavior while changing residency, parallel
       <td style={{padding: "9px 12px"}}><a href="/docs/sglang-diffusion/ring_sp_performance">Sequence Parallelism</a></td>
     </tr>
     <tr>
-      <td style={{padding: "9px 12px", fontWeight: 500}}><code>--encoder-parallel</code></td>
+      <td style={{padding: "9px 12px", fontWeight: 500}}><code>{"--encoder-parallel"}</code></td>
       <td style={{padding: "9px 12px"}}>Text/image encoding is a visible share of the request and the DiT replica sits idle during it.</td>
       <td style={{padding: "9px 12px"}}><a href="/docs/sglang-diffusion/encoder_parallel">Encoder Parallelism</a></td>
     </tr>
@@ -150,7 +150,7 @@ These settings should preserve model behavior while changing residency, parallel
       <td style={{padding: "9px 12px"}}><a href="/docs/sglang-diffusion/dynamic_batching">Inference Batching</a></td>
     </tr>
     <tr>
-      <td style={{padding: "9px 12px", fontWeight: 500}}><code>--async-output-save</code></td>
+      <td style={{padding: "9px 12px", fontWeight: 500}}><code>{"--async-output-save"}</code></td>
       <td style={{padding: "9px 12px"}}>Image/video encoding and disk writes leave the GPU idle between queued requests.</td>
       <td style={{padding: "9px 12px"}}><a href="/docs/sglang-diffusion/performance-optimization#asynchronous-output-saving">Asynchronous output saving</a></td>
     </tr>
@@ -309,12 +309,12 @@ These techniques can change the denoising path, numerical representation, or gen
     </tr>
     <tr>
       <td style={{padding: "9px 12px", fontWeight: 500}}>Per-step precision</td>
-      <td style={{padding: "9px 12px"}}>A <code>quality="high"</code> request keeps chosen steps on 16-bit attention or GEMMs and runs the rest quantized.</td>
+      <td style={{padding: "9px 12px"}}>A <code>{"quality=\"high\""}</code> request keeps chosen steps on 16-bit attention or GEMMs and runs the rest quantized.</td>
       <td style={{padding: "9px 12px"}}><a href="/docs/sglang-diffusion/attention_backends#per-step-precision">Per-step precision</a></td>
     </tr>
     <tr>
       <td style={{padding: "9px 12px", fontWeight: 500}}>FP8 Ulysses exchange</td>
-      <td style={{padding: "9px 12px"}}>Carries the Ulysses all-to-alls of 16-bit attention in E4M3 (<code>ulysses_comm_quantization="fp8"</code>); pays off on PCIe and between nodes.</td>
+      <td style={{padding: "9px 12px"}}>Carries the Ulysses all-to-alls of 16-bit attention in E4M3 (<code>{"ulysses_comm_quantization=\"fp8\""}</code>); pays off on PCIe and between nodes.</td>
       <td style={{padding: "9px 12px"}}><a href="/docs/sglang-diffusion/parallelism#the-ulysses-transport">The Ulysses transport</a></td>
     </tr>
   </tbody>
@@ -325,7 +325,7 @@ These techniques can change the denoising path, numerical representation, or gen
 1. Establish a baseline with the target model, resolution, frame count, step count, and GPU type.
 2. Select `--performance-mode` and explicit residency or parallelism flags.
 3. Compare `quality=exact` with `quality=lossless` to isolate the request-gated fusion set.
-4. Compare breakable CUDA graph against eager execution for supported fixed-shape pipelines. Pass every served resolution to `--warmup-resolutions` and confirm capture in the server log. Warmup captures graphs only at the warmup request's quality level (`lossless` unless `--warmup-sampling-params` sets `quality`); requests at another level run eager.
+4. Compare breakable CUDA graph against eager execution for supported fixed-shape pipelines. Pass every served resolution to `--warmup-resolutions` and confirm capture in the server log. For mixed-quality traffic, use `--warmup-mode server` and [`--bcg-extra-warmup-sampling-params`](/docs/sglang-diffusion/api/cli#model-and-runtime) to warm additional quality levels at those resolutions. Each extra capture costs startup time and GPU memory; requests without a matching graph run eagerly.
 5. Tune attention backend and batching for the deployment pattern.
 6. Profile if the bottleneck is unclear.
 7. Add `quality=high`, caching, progressive resolution, or quantization only after comparing output quality against your acceptance target.
