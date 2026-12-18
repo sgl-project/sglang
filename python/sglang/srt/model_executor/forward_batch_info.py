@@ -2070,9 +2070,14 @@ class ForwardBatch(ForwardBatchDeepSeekMHAMixin):
                 # layers read back through the relabel via logical_forward_mode.
                 if self.seq_lens.shape[0] == 0:
                     dev = self.seq_lens.device
-                    self.extend_num_tokens = num_tokens
-                    self.extend_seq_lens = torch.tensor(
-                        [num_tokens], dtype=torch.int32, device=dev
+                    num_tokens_int = int(num_tokens)
+                    self.extend_num_tokens = num_tokens_int
+                    # Device-side fills avoid pageable H2D copies
+                    # (torch.tensor(..., device=dev)), which call
+                    # cudaStreamSynchronize and stall overlap scheduling on idle
+                    # DP ranks.
+                    self.extend_seq_lens = torch.full(
+                        (1,), num_tokens_int, dtype=torch.int32, device=dev
                     )
                     self.extend_prefix_lens = torch.zeros(
                         1, dtype=self.seq_lens.dtype, device=dev
@@ -2080,22 +2085,22 @@ class ForwardBatch(ForwardBatchDeepSeekMHAMixin):
                     self.extend_start_loc = torch.zeros(
                         1, dtype=torch.int32, device=dev
                     )
-                    self.seq_lens = torch.tensor(
-                        [num_tokens], dtype=self.seq_lens.dtype, device=dev
+                    self.seq_lens = torch.full(
+                        (1,), num_tokens_int, dtype=self.seq_lens.dtype, device=dev
                     )
                     # orig_seq_lens is not padded by _pad_inputs_to_size, so
                     # fabricate it to match the dummy request (the breakable
                     # prefill CUDA graph runner reads it).
-                    self.orig_seq_lens = torch.tensor(
-                        [num_tokens], dtype=self.orig_seq_lens.dtype, device=dev
+                    self.orig_seq_lens = torch.full(
+                        (1,), num_tokens_int, dtype=self.orig_seq_lens.dtype, device=dev
                     )
-                    self.seq_lens_sum = int(num_tokens)
+                    self.seq_lens_sum = num_tokens_int
                     if self.seq_lens_cpu is not None:
                         self.seq_lens_cpu = torch.tensor(
-                            [num_tokens], dtype=self.seq_lens.dtype
+                            [num_tokens_int], dtype=self.seq_lens.dtype
                         )
                     self.extend_prefix_lens_cpu = [0]
-                    self.extend_seq_lens_cpu = [int(num_tokens)]
+                    self.extend_seq_lens_cpu = [num_tokens_int]
                     self.extend_logprob_start_lens_cpu = [0]
                     bs = self.batch_size = 1
                     # Keep idle fabricated rows masked. Bump the GLOBAL scalar;
@@ -2108,8 +2113,8 @@ class ForwardBatch(ForwardBatchDeepSeekMHAMixin):
                         self.global_num_token_non_padded_cpu = 0
                     else:
                         if self.global_num_token_non_padded is not None:
-                            self.global_num_token_non_padded.fill_(num_tokens)
-                        self.global_num_token_non_padded_cpu = num_tokens
+                            self.global_num_token_non_padded.fill_(num_tokens_int)
+                        self.global_num_token_non_padded_cpu = num_tokens_int
                 else:
                     self.extend_num_tokens = bs
                     self.extend_seq_lens = torch.full_like(self.seq_lens, 1)
@@ -2117,8 +2122,13 @@ class ForwardBatch(ForwardBatchDeepSeekMHAMixin):
                     self.extend_start_loc = torch.arange(
                         bs, dtype=torch.int32, device=self.seq_lens.device
                     )
-                    self.extend_prefix_lens_cpu = self.extend_prefix_lens.cpu().tolist()
-                    self.extend_seq_lens_cpu = self.extend_seq_lens.cpu().tolist()
+                    self.extend_prefix_lens_cpu = (
+                        (self.seq_lens_cpu - 1).tolist()
+                        if self.seq_lens_cpu is not None
+                        and self.seq_lens_cpu.shape[0] == self.seq_lens.shape[0]
+                        else self.extend_prefix_lens.cpu().tolist()
+                    )
+                    self.extend_seq_lens_cpu = [1] * self.seq_lens.shape[0]
                     self.extend_logprob_start_lens_cpu = self.extend_prefix_lens_cpu
             else:
                 if self.spec_info is not None:
@@ -2453,7 +2463,8 @@ class ForwardBatch(ForwardBatchDeepSeekMHAMixin):
                     logits_output.next_token_logits = logits_output.next_token_logits[
                         :bs
                     ]
-                logits_output.hidden_states = logits_output.hidden_states[:bs]
+                if logits_output.hidden_states is not None:
+                    logits_output.hidden_states = logits_output.hidden_states[:bs]
             elif self.forward_mode.is_extend() or self.forward_mode.is_idle():
                 if self.forward_mode.is_idle():
                     self.positions = self.positions[:bs]
@@ -2465,7 +2476,8 @@ class ForwardBatch(ForwardBatchDeepSeekMHAMixin):
                     logits_output.next_token_logits = logits_output.next_token_logits[
                         :bs
                     ]
-                logits_output.hidden_states = logits_output.hidden_states[:bs]
+                if logits_output.hidden_states is not None:
+                    logits_output.hidden_states = logits_output.hidden_states[:bs]
 
             if hasattr(self, "hidden_states_backup"):
                 self.spec_info.hidden_states = self.hidden_states_backup
