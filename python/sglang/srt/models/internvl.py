@@ -2,6 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 import logging
 from array import array
+from copy import copy
 from typing import Iterable, List, Optional, Tuple, Union
 
 import torch
@@ -13,6 +14,7 @@ from torch import nn
 from transformers import PretrainedConfig, PreTrainedModel
 from transformers.modeling_outputs import BaseModelOutput, BaseModelOutputWithPooling
 
+from sglang.srt.configs.update_config import pad_vision_mha_for_cpu_tp
 from sglang.srt.environ import envs
 from sglang.srt.layers.activation import get_act_fn
 from sglang.srt.layers.attention import vision_utils
@@ -45,8 +47,8 @@ from sglang.srt.multimodal.internvl_vit_cuda_graph_runner import (
 )
 from sglang.srt.multimodal.mm_utils import run_dp_sharded_vision_model
 from sglang.srt.multimodal.modality import Modality
-from sglang.srt.runtime_context import get_mm
-from sglang.srt.utils import is_cuda
+from sglang.srt.runtime_context import get_mm, get_parallel
+from sglang.srt.utils import is_cpu, is_cuda
 
 logger = logging.getLogger(__name__)
 
@@ -308,6 +310,16 @@ class InternVisionEncoder(nn.Module):
         use_data_parallel: bool = False,
     ):
         super().__init__()
+        if is_cpu() and not use_data_parallel:
+            config = copy(config)
+            parallel = get_parallel()
+            pad_vision_mha_for_cpu_tp(
+                config,
+                attn_tp_size=parallel.attn_tp_size,
+                mlp_tp_size=parallel.tp_size,
+                use_dummy_heads=True,
+            )
+
         self.config = config
         # stochastic depth decay rule
         dpr = [

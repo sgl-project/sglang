@@ -170,14 +170,30 @@ def adjust_swa_num_heads_if_necessary(model_config, tp_size, weight_block_size):
     update_config(text_config, "swa_num_attention_heads", padded_num_attention_heads)
 
 
+def pad_vision_mha_for_cpu_tp(
+    vision, *, attn_tp_size, mlp_tp_size, use_dummy_heads=False
+):
+    heads = vision.num_attention_heads
+    padded_heads = round_up(heads, attn_tp_size)
+    if padded_heads != heads:
+        # Encoders deriving head_dim from hidden_size must keep the original count.
+        if use_dummy_heads:
+            update_config(vision, "num_dummy_heads", padded_heads - heads)
+        else:
+            update_config(vision, "num_attention_heads", padded_heads)
+            update_config(vision, "num_key_value_heads", padded_heads)
+
+    width = getattr(vision, "intermediate_size", None)
+    if width and width % mlp_tp_size:
+        update_intermediate_size(
+            vision, "intermediate_size", mlp_tp_size * DEFAULT_MOE_PADDING_SIZE
+        )
+
+
 def update_intermediate_size(model_config, attr_name, intermediate_padding_size):
     attr_value = intermediate_padding_size
-    if (
-        hasattr(model_config, "hf_config")
-        and hasattr(model_config.hf_config, "text_config")
-        and hasattr(model_config.hf_config.text_config, attr_name)
-    ):
-        attr_value = getattr(model_config.hf_config.text_config, attr_name)
+    if hasattr(getattr(model_config, "hf_text_config", None), attr_name):
+        attr_value = getattr(model_config.hf_text_config, attr_name)
     elif hasattr(model_config, "hf_config") and hasattr(
         model_config.hf_config, attr_name
     ):
@@ -287,6 +303,19 @@ def adjust_config_with_unaligned_cpu_tp(
             model_config.hf_config.text_config, tp_size, True
         )
 
+    # Mamba2 state and projections must shard the same whole groups.
+    text = model_config.hf_text_config
+    groups = getattr(text, "mamba_n_groups", None)
+    if groups and groups > 1 and groups % tp_size and hasattr(text, "mamba_num_heads"):
+        assert text.mamba_num_heads % groups == 0
+        padded_groups = round_up(groups, tp_size)
+        update_config(
+            text, "mamba_num_heads", text.mamba_num_heads // groups * padded_groups
+        )
+        update_config(text, "mamba_n_groups", padded_groups)
+        if getattr(text, "n_groups", None) == groups:
+            update_config(text, "n_groups", padded_groups)
+
     intermediate_padding_size = tp_size * get_moe_padding_size(weight_block_size)
     if model_config.quantization == "mxfp4":
         # For mxfp4 quantization, 2 mxfp4 values are packed to 1 uint8,
@@ -298,6 +327,7 @@ def adjust_config_with_unaligned_cpu_tp(
         "intermediate_size",
         "intermediate_size_mlp",
         "shared_expert_intermediate_size",
+        "moe_shared_expert_intermediate_size",
     ]:
         model_config = update_intermediate_size(
             model_config, moe_intermediate_attr, intermediate_padding_size
@@ -412,6 +442,15 @@ def adjust_config_with_unaligned_cpu_tp(
                         "projector_input_dim",
                         pad_vocab_size(proj_inp_dim, tp_size),
                     )
+
+    vision = getattr(model_config.hf_config, "vision_config", None)
+    heads = getattr(vision, "num_attention_heads", None)
+    if (
+        heads
+        and getattr(vision, "num_key_value_heads", None) == heads
+        and getattr(vision, "head_dim", None)
+    ):
+        pad_vision_mha_for_cpu_tp(vision, attn_tp_size=tp_size, mlp_tp_size=tp_size)
 
     if model_config.hf_config.model_type == "glm_ocr":
         vision_config = model_config.hf_config.vision_config
