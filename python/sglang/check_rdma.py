@@ -1,7 +1,7 @@
 """Check local InfiniBand/RoCE prerequisites for PD disaggregation."""
 
 import argparse
-import importlib.util
+import importlib
 import os
 import resource
 import subprocess
@@ -17,6 +17,36 @@ def _run(command):
     except (subprocess.SubprocessError, OSError) as error:
         print(f"  Unable to run {' '.join(command)}: {error}")
         return None
+
+
+def _check_backend(backend):
+    if backend == "nixl":
+        module_name = "nixl._api"
+        symbols = ("nixl_agent", "nixl_agent_config", "nixl_thread_sync_t")
+    elif os.environ.get("SGLANG_MOONCAKE_TRANSFER_ENGINE") == "tent":
+        module_name = "tent"
+        symbols = ("TransferEngine", "TentException")
+    else:
+        module_name = "mooncake.engine"
+        symbols = ("TransferEngine",)
+
+    try:
+        try:
+            module = importlib.import_module(module_name)
+        except ImportError:
+            if module_name != "tent":
+                raise
+            # Match the worker's fallback for packaged TENT bindings.
+            module_name = "mooncake.tent"
+            module = importlib.import_module(module_name)
+        for symbol in symbols:
+            getattr(module, symbol)
+    except (ImportError, OSError, RuntimeError, AttributeError) as error:
+        print(f"Transfer backend {backend}: unable to load {module_name}: {error}")
+        return False
+
+    print(f"Transfer backend {backend}: {module_name} bindings importable")
+    return True
 
 
 def check_rdma(backend, ib_devices):
@@ -66,8 +96,7 @@ def check_rdma(backend, ib_devices):
     if soft != resource.RLIM_INFINITY:
         print("  Verify the limit is sufficient for RDMA memory registration.")
 
-    available = importlib.util.find_spec(backend) is not None
-    print(f"Transfer backend {backend}: {'found' if available else 'not installed'}")
+    available = _check_backend(backend)
 
     print("Network settings:")
     for name in (
@@ -77,6 +106,7 @@ def check_rdma(backend, ib_devices):
         "UCX_NET_DEVICES",
         "NIXL_UCX_NET_DEVICES",
         "MOONCAKE_PROTOCOL",
+        "SGLANG_MOONCAKE_TRANSFER_ENGINE",
         "SGLANG_DISAGGREGATION_NIXL_BACKEND",
     ):
         print(f"  {name}={os.environ.get(name, '<unset>')}")

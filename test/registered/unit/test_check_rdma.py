@@ -4,6 +4,7 @@ import io
 import subprocess
 import unittest
 from contextlib import redirect_stdout
+from types import SimpleNamespace
 from unittest.mock import patch
 
 from sglang import check_rdma
@@ -14,22 +15,39 @@ register_cpu_ci(est_time=3, suite="base-a-test-cpu")
 
 
 class TestCheckRDMA(CustomTestCase):
-    def run_check(self, outputs, devices=None, *, has_uverbs=True, backend=True):
+    def run_check(
+        self,
+        outputs,
+        devices=None,
+        *,
+        has_uverbs=True,
+        backend="mooncake",
+        bindings=None,
+        binding_error=None,
+        transfer_engine="te",
+    ):
         output = io.StringIO()
+        if bindings is None:
+            bindings = SimpleNamespace(TransferEngine=object())
         with (
             redirect_stdout(output),
             patch.object(check_rdma, "_run", side_effect=outputs),
             patch.object(
                 check_rdma.Path, "glob", return_value=["uverbs0"] if has_uverbs else []
             ),
-            patch.object(
-                check_rdma.importlib.util,
-                "find_spec",
-                return_value=object() if backend else None,
+            patch.dict(
+                check_rdma.os.environ,
+                {"SGLANG_MOONCAKE_TRANSFER_ENGINE": transfer_engine},
             ),
             patch("torch.cuda.nccl.version", return_value=(2, 32, 3)),
+            patch.object(
+                check_rdma.importlib,
+                "import_module",
+                return_value=bindings,
+                side_effect=binding_error,
+            ),
         ):
-            status = check_rdma.check_rdma("mooncake", devices or [])
+            status = check_rdma.check_rdma(backend, devices or [])
         return status, output.getvalue()
 
     def test_active_and_inactive_adapters(self):
@@ -71,10 +89,52 @@ class TestCheckRDMA(CustomTestCase):
 
     def test_missing_backend(self):
         status, text = self.run_check(
-            ["1 HCA found:\n mlx5_0", "state: PORT_ACTIVE (4)"], backend=False
+            ["1 HCA found:\n mlx5_0", "state: PORT_ACTIVE (4)"],
+            binding_error=ModuleNotFoundError("No module named 'mooncake'"),
         )
         self.assertEqual(status, 1)
-        self.assertIn("Transfer backend mooncake: not installed", text)
+        self.assertIn("No module named 'mooncake'", text)
+
+    def test_backend_native_library_failure(self):
+        status, text = self.run_check(
+            ["1 HCA found:\n mlx5_0", "state: PORT_ACTIVE (4)"],
+            binding_error=OSError("libibverbs.so: cannot open shared object file"),
+        )
+        self.assertEqual(status, 1)
+        self.assertIn("unable to load mooncake.engine: libibverbs.so", text)
+
+    def test_backend_missing_required_symbol(self):
+        status, text = self.run_check(
+            ["1 HCA found:\n mlx5_0", "state: PORT_ACTIVE (4)"],
+            bindings=SimpleNamespace(),
+        )
+        self.assertEqual(status, 1)
+        self.assertIn("TransferEngine", text)
+
+    def test_nixl_native_bindings(self):
+        status, text = self.run_check(
+            ["1 HCA found:\n mlx5_0", "state: PORT_ACTIVE (4)", "UCX version"],
+            backend="nixl",
+            bindings=SimpleNamespace(
+                nixl_agent=object(),
+                nixl_agent_config=object(),
+                nixl_thread_sync_t=object(),
+            ),
+        )
+        self.assertEqual(status, 0)
+        self.assertIn("nixl._api bindings importable", text)
+
+    def test_packaged_tent_bindings(self):
+        status, text = self.run_check(
+            ["1 HCA found:\n mlx5_0", "state: PORT_ACTIVE (4)"],
+            transfer_engine="tent",
+            binding_error=[
+                ModuleNotFoundError("No module named 'tent'"),
+                SimpleNamespace(TransferEngine=object(), TentException=object()),
+            ],
+        )
+        self.assertEqual(status, 0)
+        self.assertIn("mooncake.tent bindings importable", text)
 
     def test_vendor_tool_timeout(self):
         with (
