@@ -8,7 +8,7 @@ from sglang.srt.configs.device_config import DeviceConfig
 from sglang.srt.configs.load_config import LoadConfig
 from sglang.srt.configs.model_config import ModelConfig
 from sglang.srt.model_loader.loader import get_model_loader
-from sglang.srt.utils import kill_process_tree
+from sglang.srt.utils import get_device, kill_process_tree
 from sglang.test.ci.ci_register import register_cuda_ci
 from sglang.test.sgl_eval_utils import run_sgl_eval
 from sglang.test.test_utils import (
@@ -72,7 +72,7 @@ class TestAutoRoundQuantization(CustomTestCase):
         load_config = LoadConfig(
             inc_save_path=self.output_dir,
         )
-        device_config = DeviceConfig(device="cuda")
+        device_config = DeviceConfig(device=get_device())
         model_loader = get_model_loader(load_config, model_config)
         quantized_model = model_loader.load_model(
             model_config=model_config,
