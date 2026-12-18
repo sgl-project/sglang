@@ -72,14 +72,15 @@ def vp_group_verify_plan(
     # without waiting for unrelated kernels queued on the forward stream.
     use_cuda = group.device.type == "cuda"
     if use_cuda:
-        gpu_buf, pin_in, pin_out = _get_plan_cuda_bufs(group)
-        pin_in[0] = int(not can_vp_sharded)
-        pin_in[1] = int(need_draft_fallback)
-        pin_in[2] = int(has_target_shard)
-        pin_in[3] = int(has_draft_shard)
         plan_stream = get_stream("dspark_verify_plan")
         pynccl = group.get_available_pynccl_comm()
         with torch.cuda.stream(plan_stream):
+            # Keep first allocation and use on the same stream.
+            gpu_buf, pin_in, pin_out = _get_plan_cuda_bufs(group)
+            pin_in[0] = int(not can_vp_sharded)
+            pin_in[1] = int(need_draft_fallback)
+            pin_in[2] = int(has_target_shard)
+            pin_in[3] = int(has_draft_shard)
             gpu_buf.copy_(pin_in, non_blocking=True)
             if pynccl is not None:
                 with pynccl.change_state(enable=True):
