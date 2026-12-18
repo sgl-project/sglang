@@ -25,6 +25,7 @@ from typing import TYPE_CHECKING, Any, Dict, List, Optional, Union
 import msgspec
 from typing_extensions import Self
 
+from sglang.srt.constants import is_health_check_request
 from sglang.srt.disaggregation.mode import DisaggregationMode
 from sglang.srt.model_executor.forward_mode import ForwardMode
 from sglang.srt.observability.metrics_collector import (
@@ -181,6 +182,10 @@ class RequestStage:
         # equal to "observe_queue_time"
         metrics_is_observed=False,
     )
+    HICACHE_STORAGE_ADMISSION = RequestStageConfig(
+        "hicache_storage_admission",
+        level=1,
+    )
     DECODE_FORWARD = RequestStageConfig(
         "decode_forward",
         level=1,
@@ -326,6 +331,8 @@ class ReqTimeStatsBase:
         bootstrap_room: Optional[int],
         external_trace_header: Optional[Dict[str, str]] = None,
     ):
+        if is_health_check_request(rid):
+            return
         if is_async_tracing_available():
             self.trace_ctx = TraceReqContextAsync(
                 rid=rid,
@@ -417,6 +424,9 @@ class APIServerReqTimeStats(ReqTimeStatsBase):
     api_server_dispatch_time: float = 0.0
     api_server_dispatch_finish_time: float = 0.0
     response_sent_to_client_time: float = 0.0
+    # A P/D decode: from its prefill's receipt of the request to created_time,
+    # which the TTFT metric adds (the router's x-override-pd-prefill-received-ts).
+    since_prefill_received: float = 0.0
 
     def set_created_time(self, ts=None):
         ts = ts or time.perf_counter()
@@ -654,6 +664,8 @@ class SchedulerOutputTimeStats(
     forward_entry_time: Optional[float] = None
     prefill_finished_time: Optional[float] = None
     queue_time: float = 0.0
+    # PD decode only: the first local prebuilt completion, after KV transfer.
+    decode_prebuilt_finish_time: Optional[float] = None
 
     def to_meta_info(self) -> Dict[str, float]:
         return {
@@ -704,6 +716,7 @@ class SchedulerReqTimeStats(ReqTimeStatsBase):
     decode_prealloc_queue_entry_time: float = 0.0
     decode_transfer_queue_entry_time: float = 0.0
     decode_prebuilt_finish_time: float = 0.0
+    last_decode_prebuilt_finish_time: float = 0.0
 
     # bootstrap sub-phase tracking (PD disagg)
     bootstrap_done_time: float = 0.0
@@ -736,13 +749,18 @@ class SchedulerReqTimeStats(ReqTimeStatsBase):
     _storage_prefetch_wait: Optional[PollTimer] = None
     _storage_staging_wait: Optional[PollTimer] = None
 
-    def to_output_time_stats(self) -> Optional[SchedulerOutputTimeStats]:
-        if not self.enable_metrics:
-            return None
+    def to_output_time_stats(self) -> SchedulerOutputTimeStats:
+        # Scheduler timestamps are recorded for every request, so the output
+        # stats are meaningful even when Prometheus metrics are off. Callers
+        # that must not report them (e.g. embedding outputs) gate on their
+        # own request kind instead of on enable_metrics.
         return SchedulerOutputTimeStats(
             queue_time=self.get_queueing_time(),
             forward_entry_time=_stamped_realtime(self.forward_entry_time),
             prefill_finished_time=_stamped_realtime(self.prefill_finished_time),
+            decode_prebuilt_finish_time=_stamped_realtime(
+                self.decode_prebuilt_finish_time
+            ),
             storage_prefetch_wait=_finished_wait(
                 self.storage_prefetch_wait_s, self._storage_prefetch_wait
             ),
@@ -945,7 +963,7 @@ class SchedulerReqTimeStats(ReqTimeStatsBase):
         if self.enable_metrics or self.trace_ctx.tracing_enable:
             if last_time == 0.0:
                 if self.disagg_mode == DisaggregationMode.DECODE:
-                    last_time = self.decode_prebuilt_finish_time
+                    last_time = self.last_decode_prebuilt_finish_time
                 else:
                     if (
                         self.last_decode_scheduled_time
@@ -1130,7 +1148,11 @@ class SchedulerReqTimeStats(ReqTimeStatsBase):
 
     def set_decode_prebuilt_finish_time(self, ts=None):
         ts = ts or time.perf_counter()
-        self.decode_prebuilt_finish_time = ts
+        # A retraction rebootstrap re-runs this method. Don't overwrite the stamp so
+        # timing stays relative to the first token rather than the rebootstrap.
+        if self.decode_prebuilt_finish_time == 0.0:
+            self.decode_prebuilt_finish_time = ts
+        self.last_decode_prebuilt_finish_time = ts
 
         stage = RequestStage.DECODE_FAKE_OUTPUT
         self.observe_per_stage_req_latency(stage, ts - self.last_forward_entry_time)

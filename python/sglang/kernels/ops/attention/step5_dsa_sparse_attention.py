@@ -26,6 +26,7 @@ def _sparse_attention_kernel(
     out_stride_row,
     out_stride_head,
     scale,
+    v_scale,
     HEADS: tl.constexpr,
     D: tl.constexpr,
     REGION: tl.constexpr,
@@ -64,8 +65,8 @@ def _sparse_attention_kernel(
         valid = selected & (logical + offset < length)
         kv_mask = valid[:, None] & dim_mask[None, :]
         kv_off = slot[:, None] * kv_stride + d[None, :]
-        k = tl.load(k_ptr + kv_off, mask=kv_mask, other=0.0)
-        v = tl.load(v_ptr + kv_off, mask=kv_mask, other=0.0)
+        k = tl.load(k_ptr + kv_off, mask=kv_mask, other=0.0).to(q.dtype)
+        v = tl.load(v_ptr + kv_off, mask=kv_mask, other=0.0).to(q.dtype)
 
         s = tl.dot(q, tl.trans(k)) * scale
         s = tl.where(valid[None, :], s, float("-inf"))
@@ -77,7 +78,7 @@ def _sparse_attention_kernel(
         acc = acc * alpha[:, None] + tl.dot(p.to(v.dtype), v)
         m = m_new
 
-    out = acc / tl.where(l > 0, l, 1.0)[:, None]
+    out = (acc / tl.where(l > 0, l, 1.0)[:, None]) * v_scale
     tl.store(
         out_ptr + row * out_stride_row + h[:, None] * out_stride_head + d[None, :],
         out.to(out_ptr.dtype.element_ty),
@@ -96,6 +97,8 @@ def step5_dsa_sparse_attention(
     out: torch.Tensor,
     scale: float,
     region_size: int,
+    k_scale: float | None = None,
+    v_scale: float | None = None,
 ) -> torch.Tensor:
     """Attention of each query row over its selected regions of region_size tokens.
 
@@ -106,6 +109,8 @@ def step5_dsa_sparse_attention(
     rows, heads, head_dim = q.shape
     assert k_cache.shape[-1] == v_cache.shape[-1] == head_dim
     assert packed.dtype == torch.int64 and packed.shape[0] == rows
+    effective_scale = scale if k_scale is None else scale * k_scale
+    effective_v_scale = 1.0 if v_scale is None else v_scale
     if rows:
         _sparse_attention_kernel[(rows,)](
             q,
@@ -121,7 +126,8 @@ def step5_dsa_sparse_attention(
             packed.stride(0),
             out.stride(0),
             out.stride(1),
-            scale,
+            effective_scale,
+            effective_v_scale,
             HEADS=heads,
             D=head_dim,
             REGION=region_size,

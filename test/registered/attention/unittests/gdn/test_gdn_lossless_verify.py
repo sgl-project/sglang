@@ -156,18 +156,23 @@ def _commit(pool, last, track_idx, track_steps, req_pool_indices=None, sel=ALL_R
     state_pool = types.SimpleNamespace(
         get_speculative_mamba2_params_all_layers=lambda: pool.mamba_cache,
         replayssm_is_kda=False,
+        replayssm_is_mamba2=False,
+        verify_scratch_by_request_unit=False,
     )
     # No PLE side-state parts are bound.
     layer_router = types.SimpleNamespace(part_view=lambda part: None)
     linear = types.SimpleNamespace(
         state_pool=state_pool,
         token_to_kv_pool=types.SimpleNamespace(layer_router=layer_router),
-        accept_lens_pool=None,
+        accept_count=None,
         verify_intermediate_state_indices=torch.arange(
             N + 1, dtype=torch.int32, device=DEVICE
         ),
     )
-    backend = types.SimpleNamespace(linear_attn_backend=linear)
+    # The real backend resolves the raw-index switch in __init__; off is main's cast path.
+    backend = types.SimpleNamespace(
+        linear_attn_backend=linear, conv_scatter_raw_indices=False
+    )
     backend._update_ple_state_after_mtp_verify = lambda *a: (
         hlab.HybridLinearAttnBackend._update_ple_state_after_mtp_verify(backend, *a)
     )

@@ -53,7 +53,9 @@ import unittest
 import requests
 
 from sglang.srt.environ import envs
+from sglang.srt.hf_transformers import get_tokenizer
 from sglang.test.ci.ci_register import register_cuda_ci
+from sglang.test.kits.streaming_session_kit import SessionShareHistoryKitMixin
 from sglang.test.kl_multiturn_utils import (
     _extract_output_logprobs,
     _flush_cache,
@@ -85,7 +87,7 @@ from sglang.test.test_utils import (
     unified_radix_tree_server_env,
 )
 
-register_cuda_ci(est_time=610, stage="extra-a", runner_config="1-gpu-large")
+register_cuda_ci(est_time=740, stage="extra-a", runner_config="1-gpu-large")
 
 _MODEL_PATH = os.environ.get("INKLING_TEST_MODEL_PATH", "thinkingmachines/Inkling")
 _MODEL_REVISION = os.environ.get("INKLING_TEST_MODEL_REVISION", "test")
@@ -437,6 +439,7 @@ class TestRustUnifiedHybridMTPBitExact(CustomTestCase):
             "--chunked-prefill-size",
             "16384",
             "--enable-metrics",
+            "--enable-streaming-session",
         ]
         if _MODEL_REVISION:
             other_args += ["--revision", _MODEL_REVISION]
@@ -477,9 +480,119 @@ class TestRustUnifiedHybridMTPBitExact(CustomTestCase):
     def test_decode_cache_hit(self):
         self._run(assert_decode_cache_hit)
 
+    def _generate(self, input_ids, max_new_tokens, **extra):
+        response = requests.post(
+            self.base_url + "/generate",
+            json={
+                "input_ids": input_ids,
+                "sampling_params": {
+                    "temperature": 0,
+                    "max_new_tokens": max_new_tokens,
+                    "ignore_eos": True,
+                },
+                "return_logprob": True,
+                **extra,
+            },
+            timeout=300,
+        )
+        response.raise_for_status()
+        return response.json()
+
+    def test_streaming_turn_matches_its_context_from_scratch(self):
+        """A verify writes the working recurrent state at the depth it accepted,
+        which is not where a turn ends, so a session's next turn starts from a
+        tracked state checkpoint: its output equals the same context prefilled
+        from scratch."""
+        boundary = TRACK_INTERVAL * 3
+        # Turn 1 as (prompt tokens, max_new_tokens). It ends just before a track
+        # boundary with no checkpoint of its own; 20 tokens past its checkpoint;
+        # and around the next boundary, where a verify can write a checkpoint
+        # past the end.
+        cases = [(boundary - m - j, m) for m in (3, 8) for j in (1, 2)]
+        cases += [(boundary - 20, m) for m in (40, 147, 148, 149)]
+        rng = random.Random(0)
+        for case, (prompt_len, max_new_tokens) in enumerate(cases):
+            with self.subTest(prompt_len=prompt_len, max_new_tokens=max_new_tokens):
+                prompt = [rng.randint(1000, 30000) for _ in range(prompt_len)]
+                follow_up = [rng.randint(1000, 30000) for _ in range(3)]
+                session_id = requests.post(
+                    self.base_url + "/open_session",
+                    json={"capacity_of_str_len": 10**6, "streaming": True},
+                    timeout=30,
+                ).json()
+                first = self._generate(
+                    prompt,
+                    max_new_tokens,
+                    session_params={"id": session_id, "rid": None},
+                )
+                second = self._generate(
+                    follow_up,
+                    4,
+                    session_params={
+                        "id": session_id,
+                        "rid": first["meta_info"]["id"],
+                    },
+                )
+                requests.post(
+                    self.base_url + "/close_session",
+                    json={"session_id": session_id},
+                    timeout=30,
+                )
+                scratch = self._generate(
+                    prompt + first["output_ids"] + follow_up,
+                    4,
+                    extra_key=f"scratch-{case}",
+                )
+                self.assertEqual(second["output_ids"], scratch["output_ids"])
+                self.assertEqual(
+                    _extract_output_logprobs(second), _extract_output_logprobs(scratch)
+                )
+                if max_new_tokens == 40:
+                    # Its own checkpoint, not the prefix tree's page below it.
+                    self.assertEqual(second["meta_info"]["cached_tokens"], boundary)
+
 
 class TestRustUnifiedHybridBitExact(TestUnifiedHybridBitExact):
     tree_core_backend = "rust"
+
+
+class TestRustUnifiedHybridSessionShareHistory(
+    CustomTestCase, SessionShareHistoryKitMixin
+):
+    """A streaming turn starts off the page grid, so its short-conv state must be
+    saved at the exact page boundary its insert stops at; any other depth changes
+    the reused prefix's logprobs."""
+
+    logprob_atol = 0.0
+
+    @classmethod
+    def setUpClass(cls):
+        cls.model = _MODEL_PATH
+        cls.base_url = DEFAULT_URL_FOR_TEST
+        other_args = ["--enable-streaming-session"] + _base_args()
+        if _MODEL_REVISION:
+            other_args += ["--revision", _MODEL_REVISION]
+        with (
+            envs.SGLANG_ENABLE_STRICT_MEM_CHECK_DURING_BUSY.override(1),
+            envs.SGLANG_CHECK_KV_PAGE_INVARIANTS.override(True),
+        ):
+            cls.process = popen_launch_server(
+                cls.model,
+                cls.base_url,
+                timeout=DEFAULT_TIMEOUT_FOR_SERVER_LAUNCH,
+                other_args=other_args,
+                env=unified_radix_tree_server_env("rust"),
+            )
+        cls.tokenizer = get_tokenizer(
+            cls.model,
+            trust_remote_code=True,
+            tokenizer_revision=_MODEL_REVISION or None,
+        )
+
+    @classmethod
+    def tearDownClass(cls):
+        if getattr(cls, "process", None) is not None:
+            terminate_and_kill_process_tree(cls.process, wait_timeout=60)
 
 
 class TestUnifiedHybridBufferOnlyBitExact(CustomTestCase):
