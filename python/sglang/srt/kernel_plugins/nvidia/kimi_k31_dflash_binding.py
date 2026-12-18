@@ -30,7 +30,7 @@ from typing import TYPE_CHECKING, Any, ClassVar, NamedTuple, Optional, Protocol
 import msgspec
 import torch
 
-from sglang.kernels.plugin_kernels.nvidia.spec import FLAG, SupportsDFlashRuntime
+from sglang.kernels.plugin_kernels.megakernel.spec import SupportsDFlashRuntime
 from sglang.srt.configs.hybrid_arch import mambaish_config
 from sglang.srt.environ import envs
 from sglang.srt.kernel_plugins.nvidia.binding import (
@@ -38,6 +38,7 @@ from sglang.srt.kernel_plugins.nvidia.binding import (
     megakernel_agree,
     megakernel_enabled,
 )
+from sglang.srt.kernel_plugins.nvidia.settings import FLAG
 from sglang.srt.layers.logits_processor import LogitsProcessor
 from sglang.srt.model_executor.cuda_graph_config import Backend
 from sglang.srt.runtime_context import (
@@ -290,6 +291,15 @@ class DFlashBinding:
             temperatures=sampling_info.temperatures.view(-1)[:bs],
             greedy_mask=(sampling_info.top_ks <= 1).view(-1)[:bs],
         )
+
+    def finish_deferred_gather(
+        self, logits_output: LogitsProcessorOutput
+    ) -> Optional[torch.Tensor]:
+        lp = self._worker._target_logits_processor
+        layout = logits_output.next_token_logits_layout
+        if lp is not None and layout is not None and layout.kind == "vocab":
+            return lp.materialize_deferred_logits(logits_output)
+        return logits_output.next_token_logits
 
     def bind_verify(
         self, batch: ScheduleBatch, draft_tokens: torch.Tensor, positions: torch.Tensor
