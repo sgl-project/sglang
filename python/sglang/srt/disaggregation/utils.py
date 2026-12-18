@@ -2086,6 +2086,7 @@ def setup_state_kv_args(
     kv_args.state_conv_shard_groups = []
     kv_args.swa_kv_cache_layout = None
     kv_args.draft_kv_ring_paged = False
+    kv_args.draft_kv_ring_head_num = 0
     kv_args.draft_kv_ring_rows_per_req = None
     kv_args.draft_kv_ring_window_left = None
     kv_args.corrector_ring_window = None
@@ -2158,6 +2159,9 @@ def setup_state_kv_args(
         kv_args.draft_kv_ring_paged = bool(draft_kv_ring.paged)
         kv_args.draft_kv_ring_rows_per_req = int(draft_kv_ring.rows_per_req)
         kv_args.draft_kv_ring_window_left = int(draft_kv_ring.window_left)
+        if kv_args.draft_kv_ring_paged:
+            # A paged ring holds an MHA draft's KV; its rows are this rank's heads.
+            kv_args.draft_kv_ring_head_num = draft_kv_ring.pool.head_num
         append_state_component(
             kv_args, StateType.DRAFT_RING, *draft_kv_ring.ring_buf_infos()
         )
