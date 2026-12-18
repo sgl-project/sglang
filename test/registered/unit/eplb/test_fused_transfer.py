@@ -29,7 +29,7 @@ class TestFusedTransfer(CustomTestCase):
 
     def test_rank_pairs(self):
         rng = random.Random(37)
-        for world in (2, 4, 8):
+        for world in (2, 4, 8, 16):
             for ppn in (world, world // 2):
                 before = list(range(3 * world)) + list(range(world))
                 for i in range(15):
@@ -52,6 +52,79 @@ class TestFusedTransfer(CustomTestCase):
                             slots[dst] = stream[src]
                         self.assertEqual(slots, after[rank * 4 : rank * 4 + 4])
                     before = after
+
+    def test_two_node_ep16(self):
+        # Move every expert across nodes and reverse the local slot order.
+        capacity = 5
+        before = list(range(16 * capacity))
+        after = [
+            (rank ^ 8) * capacity + slot
+            for rank in range(16)
+            for slot in reversed(range(capacity))
+        ]
+        plans = [plan(before, after, r, capacity, 8) for r in range(16)]
+        for rank, p in enumerate(plans):
+            peer = rank ^ 8
+            self.assertEqual(sum(p.send_counts), capacity)
+            self.assertEqual(p.recv_counts[peer], capacity)
+            src = [before[peer * capacity + i] for i in plans[peer].src]
+            slots = [None] * capacity
+            for dst, index in zip(p.dst, p.incoming, strict=True):
+                slots[dst] = src[index]
+            self.assertEqual(slots, after[rank * capacity : (rank + 1) * capacity])
+
+    def test_two_node_pipeline_orders_buffer_reuse(self):
+        # A fully idle rank issues no P2P traffic and skips the no-op layer.
+        old = torch.arange(32).repeat(5, 1)
+        new = old.clone()
+        new[1:, [2, 20]] = old[1:, [20, 2]]
+        weights = {i: [torch.empty(2, 1024, dtype=torch.int32)] for i in range(5)}
+        events = []
+
+        def exchange(p, rank, send, recv):
+            self.assertEqual(send.numel(), 0)
+            self.assertEqual(recv.numel(), 0)
+            self.assertEqual(p.send_counts, [0] * 16)
+            self.assertEqual(p.recv_counts, [0] * 16)
+            events.append("exchange")
+            return [SimpleNamespace(wait=lambda: events.append("wait"))]
+
+        def copy(*args, install):
+            events.append("install" if install else "pack")
+
+        with (
+            patch.object(fused_transfer.dist, "all_reduce"),
+            patch.object(fused_transfer, "_exchange", exchange),
+            patch.object(fused_transfer, "_indices", return_value=(None,) * 3),
+            patch("sglang.kernels.ops.moe.eplb_copy_rows.eplb_copy_rows", copy),
+        ):
+            self.assertTrue(
+                fused_transfer._run_two_node(weights, old, new, range(5), 0, 2, "cpu")
+            )
+        self.assertEqual(
+            events,
+            ["pack", "exchange"]
+            + ["pack", "exchange", "wait", "install"] * 3
+            + ["wait", "install"],
+        )
+
+    def test_peer_oom_falls_back_before_exchange(self):
+        old = torch.arange(32).view(1, -1)
+        weights = {0: [torch.empty(2, 1024, dtype=torch.int32)]}
+        with (
+            patch.object(
+                fused_transfer.dist,
+                "all_reduce",
+                side_effect=lambda flag, op: flag.fill_(1),
+            ),
+            patch.object(fused_transfer, "_exchange") as exchange,
+        ):
+            self.assertFalse(
+                fused_transfer._run_two_node(
+                    weights, old, old.flip(1), [0], 0, 2, "cpu"
+                )
+            )
+            exchange.assert_not_called()
 
     def test_dense_layout_and_fallback(self):
         matrix = torch.zeros((4, 32, 32), dtype=torch.int32)

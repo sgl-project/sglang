@@ -44,29 +44,46 @@ def _wire_format(tensors, capacity, device):
     return tuple(spec)
 
 
+def _storage_rows(tensors):
+    capacity = tensors[0].size(0)
+    # The checked strides guarantee that each row is dense in storage order.
+    return [
+        t.as_strided((capacity, t.stride(0)), (t.stride(0), 1)).view(torch.int32)
+        for t in tensors
+    ]
+
+
+def _indices(p, device):
+    indices = torch.tensor(
+        p.src + p.dst + p.incoming, dtype=torch.int64, pin_memory=True
+    ).to(device, non_blocking=True)
+    return indices.split((len(p.src), len(p.dst), len(p.incoming)))
+
+
 def _run_layer(tensors, old, new, rank, ppn):
     from sglang.kernels.ops.moe.eplb_copy_rows import eplb_copy_rows
 
     capacity = tensors[0].size(0)
     p = plan(old, new, rank, capacity, ppn)
-    # The checked strides guarantee that each row is dense in storage order.
-    rows = [
-        t.as_strided((capacity, t.stride(0)), (t.stride(0), 1)).view(torch.int32)
-        for t in tensors
-    ]
+    rows = _storage_rows(tensors)
     width = sum(t.shape[1] for t in rows)
     device = tensors[0].device
     send = torch.empty((len(p.src), width), dtype=torch.int32, device=device)
     recv = torch.empty((sum(p.recv_counts), width), dtype=torch.int32, device=device)
-    indices = torch.tensor(
-        p.src + p.dst + p.incoming, dtype=torch.int64, pin_memory=True
-    ).to(device, non_blocking=True)
-    src, dst, back = indices.split((len(p.src), len(p.dst), len(p.incoming)))
+    src, dst, back = _indices(p, device)
     eplb_copy_rows(rows, send, src, src, install=False)
+    for request in _exchange(p, rank, send, recv):
+        request.wait()
+    eplb_copy_rows(rows, recv, dst, back, install=True)
+
+
+def _exchange(p, rank, send, recv):
     ops = []
     a = b = 0
     for peer, (n, m) in enumerate(zip(p.send_counts, p.recv_counts)):
         if rank == peer:
+            # TODO(yz-wqf): Keep retained experts in their original slots when
+            # building the new layout to avoid these same-rank copies.
             if n:
                 recv[b : b + m].copy_(send[a : a + n])
         else:
@@ -76,10 +93,71 @@ def _run_layer(tensors, old, new, rank, ppn):
                 ops.append(dist.P2POp(dist.irecv, recv[b : b + m], peer))
         a += n
         b += m
-    if ops:
-        for request in dist.batch_isend_irecv(ops):
+    return dist.batch_isend_irecv(ops) if ops else []
+
+
+def _run_two_node(weights, old, new, layer_ids, rank, capacity, device):
+    """Pipeline peer-packed EP16 layers over the NCCL world communicator.
+
+    Each packed row contains all weights and scales. NCCL routes intra-node
+    segments over NVLink and can use GPUDirect RDMA for the remote segments.
+    Two buffer pairs let the next pack overlap the previous exchange.
+    """
+    from sglang.kernels.ops.moe.eplb_copy_rows import eplb_copy_rows
+
+    layers = [i for i in layer_ids if not torch.equal(old[i], new[i])]
+    if not layers:
+        return True
+
+    # One owner per expert bounds both directions by the local capacity.
+    # A replica may fan out to many destinations, so in that case retain
+    # the original exact-sized per-layer buffers.
+    def permutation(layout):
+        ordered = layout[layers].sort(dim=1).values
+        return bool((ordered == torch.arange(layout.size(1))).all())
+
+    if not (permutation(old) and permutation(new)):
+        for i in layers:
+            _run_layer(weights[i], old[i].tolist(), new[i].tolist(), rank, 8)
+        return True
+
+    width = sum(t.size(1) for t in _storage_rows(weights[layers[0]]))
+    depth = min(2, len(layers))
+    # Allocate before touching live weights. A rank with insufficient headroom
+    # must take the same fallback as its peers, even if its local shape differs.
+    failed = torch.zeros(1, dtype=torch.int32, device=device)
+    try:
+        workspace = torch.empty(
+            (depth, 2 * capacity, width), dtype=torch.int32, device=device
+        )
+    except torch.cuda.OutOfMemoryError:
+        failed.fill_(1)
+    dist.all_reduce(failed, op=dist.ReduceOp.MAX)
+    if failed.item():
+        return False
+
+    def install(requests, rows, recv, dst, back):
+        for request in requests:
             request.wait()
-    eplb_copy_rows(rows, recv, dst, back, install=True)
+        eplb_copy_rows(rows, recv, dst, back, install=True)
+
+    pending = None
+    for idx, layer in enumerate(layers):
+        p = plan(old[layer].tolist(), new[layer].tolist(), rank, capacity, 8)
+        rows = _storage_rows(weights[layer])
+        buf = workspace[idx % depth]
+        send = buf[: len(p.src)]
+        recv = buf[capacity : capacity + sum(p.recv_counts)]
+        src, dst, back = _indices(p, device)
+        eplb_copy_rows(rows, send, src, src, install=False)
+        work = _exchange(p, rank, send, recv)
+        # Waiting on the current stream before slot reuse orders both the
+        # install and the next pack without a host synchronization per layer.
+        if pending is not None:
+            install(*pending)
+        pending = work, rows, recv, dst, back
+    install(*pending)
+    return True
 
 
 def try_fused_transfer(weights, before, after, layer_ids, nnodes, rank):
@@ -88,7 +166,10 @@ def try_fused_transfer(weights, before, after, layer_ids, nnodes, rank):
     if (
         dist.get_backend() != "nccl"
         or torch.version.hip is not None
-        or not 2 <= world <= 8
+        # EP16 uses two contiguous eight-GPU nodes. The peer planner prefers
+        # local replicas and NCCL routes the remaining messages across hosts.
+        or not (2 <= world <= 8 or (world == 16 and nnodes == 2))
+        or nnodes < 1
         or world % nnodes
         or not layer_ids
     ):
@@ -129,16 +210,20 @@ def try_fused_transfer(weights, before, after, layer_ids, nnodes, rank):
         raise RuntimeError("Ranks disagree on the expert migration layout")
     if not all(active and signature == wire for active, _, signature in rows):
         return False
+    if world == 16:
+        if not _run_two_node(weights, old, new, layer_ids, rank, capacity, device):
+            return False
+    else:
+        for layer in layer_ids:
+            _run_layer(
+                weights[layer],
+                old[layer].tolist(),
+                new[layer].tolist(),
+                rank,
+                world // nnodes,
+            )
     if rank == 0:
         logger.info("EPLB fused transfer for %d layers", len(layer_ids))
-    for layer in layer_ids:
-        _run_layer(
-            weights[layer],
-            old[layer].tolist(),
-            new[layer].tolist(),
-            rank,
-            world // nnodes,
-        )
     # Order the caller's metadata update after all ranks installed the weights.
     dist.all_reduce(torch.ones(1, device=device))
     return True
