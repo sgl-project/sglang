@@ -859,6 +859,18 @@ class NemotronShortcutModel(nn.Module):
 
 
 class NemotronShortcutForConditionalGeneration(nn.Module):
+    @classmethod
+    def get_model_config_for_expert_location(cls, config):
+        from sglang.srt.eplb.expert_location import ModelConfigForExpertLocation
+
+        tc = getattr(config, "text_config", config)
+        return ModelConfigForExpertLocation(
+            num_layers=tc.num_hidden_layers,
+            num_logical_experts=tc.n_routed_experts,
+            num_groups=getattr(tc, "n_group", 1) or 1,
+        )
+
+
     packed_modules_mapping = {"qkv_proj": ["q_proj", "k_proj", "v_proj"]}
 
     def __init__(

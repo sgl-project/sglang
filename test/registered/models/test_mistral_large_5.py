@@ -558,6 +558,23 @@ class TestMistralLarge5(unittest.TestCase):
         torch.cuda.synchronize()
         self.assertEqual(out_g.shape, (1, 128))
 
+    def test_get_model_config_for_expert_location(self):
+        cfg = types.SimpleNamespace(
+            text_config=types.SimpleNamespace(
+                num_hidden_layers=44,
+                n_routed_experts=512,
+                n_group=1,
+            )
+        )
+        loc = (
+            MistralLarge5ForConditionalGeneration.get_model_config_for_expert_location(
+                cfg
+            )
+        )
+        self.assertEqual(loc.num_layers, 44)
+        self.assertEqual(loc.num_logical_experts, 512)
+        self.assertEqual(loc.num_groups, 1)
+
 
 if __name__ == "__main__":
     unittest.main()
