@@ -151,9 +151,7 @@ class TestDFlashAuxGraphRunnerReplay(CustomTestCase):
         )
         runner.capture()
         self.assertTrue(observed_streams)
-        self.assertTrue(
-            all(sid == cap_stream.cuda_stream for sid in observed_streams)
-        )
+        self.assertTrue(all(sid == cap_stream.cuda_stream for sid in observed_streams))
 
 
 if __name__ == "__main__":
