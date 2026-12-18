@@ -2034,6 +2034,7 @@ class Envs:
     SGLANG_HCX5_UT = EnvInt(0)
     # Qwen3.8 Rubin TEP QSA block top-k: the SBI kernel with a one-round selection (qsa_topk_sbi1r); same ids
     SGLANG_SBI1R = EnvBool(False)
+    SGLANG_Q38_MOE_RB = EnvBool(False)
     # The largest batch size the post-verify graph stages the draft extend inputs for (0: every size the draft extend graph
     # replays unpadded). Above it the extend starts no earlier than today: at B8 an earlier start
     # only overlaps more of the side-stream mamba commit.

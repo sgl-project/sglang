@@ -455,6 +455,9 @@ _RUBIN_TP_DEFAULTS = {
     "SGLANG_HCX5_UT": "132",
     # QSA block top-k with a one-round SBI selection (same ids as the served SBI).
     "SGLANG_SBI1R": "1",
+    # Rank-balanced MoE: every EP rank holds all 512 experts and runs a quarter of each verify step's routed union
+    # (same bits as EP; ~68 GB more weights per GPU). 0 turns it off.
+    "SGLANG_Q38_MOE_RB": "1",
     # Stock's padded PLE extend conv OOMs TEP4 B128 prefill (17 seqs to a 14656-token longest: 4.75 GiB x3);
     # the fused conv is stock's bytes and needs only the [T, C] rows.
     "SGLANG_PLE_FUSED_EXTEND_CONV": "1",
