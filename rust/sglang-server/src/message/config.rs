@@ -1361,7 +1361,6 @@ impl MmSpec {
                 vision_start_token_id: None,
                 vision_end_token_id: None,
                 video: video.as_ref().map(|v| v.family.clone()),
-                exif_transpose: true,
             }),
         };
         Self {
@@ -1513,7 +1512,6 @@ impl MmSpec {
                     vision_max_n_token,
                     vision_max_wh_ratio,
                 },
-                exif_transpose: true,
             }),
             video: None,
             audio: None,
@@ -1526,12 +1524,12 @@ impl MmSpec {
         if self.audio.is_some() {
             return vec!["audio"];
         }
-        use sglang_processor::dynamo_multimodal::processor::Modality;
         let mut kinds = vec!["image"];
         if self.video.is_some() {
             kinds.push("video");
         }
-        if self.pipeline.entry(Modality::Audio).is_ok() {
+        let pipeline = sglang_processor::MmProcessor::from_spec(self.pipeline.clone(), None);
+        if pipeline.is_ok_and(|pipeline| pipeline.takes_audio()) {
             kinds.push("audio");
         }
         kinds
@@ -1724,6 +1722,31 @@ mod tests {
         };
         assert_eq!(sa.bind(), "[::]:30001");
         assert_eq!(ServerArgs::default().bind(), "127.0.0.1:30000");
+    }
+
+    /// Python serves a declared modality the spec lacks on its own path, so the spec
+    /// reports every modality its family takes: Muse Spark Omni's audio among them.
+    #[test]
+    fn mm_spec_reports_each_modality_its_family_takes() {
+        let dir = concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../sglang-processor/tests/fixtures/mm_parity/muse-spark-open-816b-a42b-quark-mxfp4"
+        );
+        let (pipeline, video) = sglang_processor::spec_from_model_dir(
+            sglang_processor::MmDirFamily::MuseSpark,
+            std::path::Path::new(dir),
+            MmResample::Pil.into(),
+        )
+        .unwrap();
+        let muse = MmSpec {
+            feature_shm: false,
+            pipeline,
+            video,
+            audio: None,
+        };
+        assert_eq!(muse.modalities(), ["image", "video", "audio"]);
+        let deepseek = MmSpec::deepseek_v41(false, 129264, 14, 3, 295936, 1024, None);
+        assert_eq!(deepseek.modalities(), ["image"]);
     }
 
     #[test]
