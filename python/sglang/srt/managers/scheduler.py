@@ -3336,6 +3336,9 @@ class Scheduler(
             get_chunked_req=lambda: self.chunked_req,
             get_request_lists=self.request_lists,
             get_disagg_decode_prealloc_queue=lambda: self.disagg_decode_prealloc_queue,
+            get_disagg_prefill_bootstrap_queue=lambda: (
+                self.disagg_prefill_bootstrap_queue
+            ),
             get_spec_total_num_accept_tokens=lambda: (
                 self.metrics_reporter.spec_total_num_accept_tokens
             ),
@@ -5662,13 +5665,13 @@ class Scheduler(
                     if bounded_active:
                         self.schedule_planner.mark_admission_skipped(req)
                     continue
+            prev_can_run_len = len(adder.can_run_list)
             res = adder.add_one_req(
                 req,
                 has_chunked_req=(self.chunked_req is not None),
                 truncation_align_size=self.truncation_align_size,
             )
-
-            if self.enable_lora:
+            if self.enable_lora and len(adder.can_run_list) > prev_can_run_len:
                 running_loras.add(req.lora_id)
 
             if res != AddReqResult.CONTINUE:
