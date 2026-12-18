@@ -1,5 +1,6 @@
 """Quark Inkling-2 support on CPU: export acceptance and refusal, loading of the packed
-experts (EP sharding included), and the model built from a config.json."""
+experts (EP sharding included), the model built from a config.json, and the gfx950
+check of ROCm."""
 
 import copy
 import json
@@ -279,6 +280,43 @@ def test_quantized_non_expert_linears_are_refused(variant):
     config["layer_quant_config"]["model.llm.layers.*.mlp.gate"] = spec
     with pytest.raises(ValueError, match="quantize the routed experts only"):
         _layout(config)
+
+
+NATIVE_QUANTIZATION = {"quant_method": "modelopt", "quant_algo": "NVFP4"}
+
+
+@pytest.mark.parametrize(
+    "quantization,off_gfx950",
+    [
+        ({}, False),
+        (NATIVE_QUANTIZATION, False),
+        (quantization_config("UINT4-AWQ"), True),
+        (quantization_config("MXFP4-RTN"), False),
+        (with_mxfp8_layers(quantization_config("MXFP4-MXFP8")), False),
+    ],
+    ids=["bf16", "native", "uint4", "mxfp4", "w4a8"],
+)
+def test_rocm_needs_gfx950_unless_the_experts_are_uint4(
+    monkeypatch, quantization, off_gfx950
+):
+    """MX dtypes (and the native kernels) need gfx950; UINT4 Quark experts run on any
+    gfx. Runs the server-argument override with the checkpoint's quantization."""
+    from sglang.srt.arg_groups.model_overrides import inkling
+    from sglang.srt.runtime_context import override_platform
+    from sglang.srt.server_args import ServerArgs
+
+    model_config = SimpleNamespace(hf_quant_config=quantization)
+    monkeypatch.setattr(inkling, "model_config_of", lambda server_args: model_config)
+    args = ServerArgs(model_path="dummy", device="cpu")
+    hf_config = SimpleNamespace(architectures=MINI_CONFIG["architectures"])
+    for gfx95 in (True, False):
+        facts = dict(is_cuda=False, is_hip=True, is_gfx95=gfx95, is_sm120=False)
+        with override_platform(**facts):
+            if gfx95 or off_gfx950:
+                inkling._inkling_overrides(args, hf_config)
+            else:
+                with pytest.raises(ValueError, match="requires gfx950"):
+                    inkling._inkling_overrides(args, hf_config)
 
 
 EXPERTS, HIDDEN, INTERMEDIATE = 4, 256, 128
