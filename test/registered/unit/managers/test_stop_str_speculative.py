@@ -140,6 +140,16 @@ class TestStopStrSpeculative(unittest.TestCase):
         self.assertEqual(req.finished_reason.matched, r"[.!?]\s*$")
         self.assertEqual(req.finished_len, 2)
 
+    def test_section_stop_midchunk_keeps_its_text(self):
+        """The server's own stop ends at its last token, however many were accepted
+        with it, and the detokenizer must not trim it as a client's stop."""
+        for tail in range(3):
+            req = _make_req([60, 61, 62, 63, 20, 21][: 4 + tail])
+            req.section_stop = "b."
+            req.update_finish_state(new_accepted_len=1 + tail)
+            self.assertEqual(req.finished_len, 4)
+            self.assertNotIn(req.finished_reason.matched, "a.b.")
+
 
 if __name__ == "__main__":
     unittest.main()

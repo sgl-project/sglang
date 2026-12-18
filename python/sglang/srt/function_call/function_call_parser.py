@@ -1,4 +1,5 @@
 import inspect
+import json
 import logging
 from typing import Dict, List, Literal, Optional, Sequence, Set, Tuple, Type, Union
 
@@ -32,6 +33,7 @@ from sglang.srt.function_call.gigachat35_detector import GigaChat35Detector
 from sglang.srt.function_call.glm4_moe_detector import (
     Glm4MoeDetector,
     GlmSpecialTokenConfig,
+    generate_glm_answer_grammar,
     generate_glm_grammar,
 )
 from sglang.srt.function_call.glm47_moe_detector import Glm47MoeDetector
@@ -45,7 +47,11 @@ from sglang.srt.function_call.internlm_detector import InternlmDetector
 from sglang.srt.function_call.iquest_q1_detector import IQuestQ1Detector
 from sglang.srt.function_call.k2_v3_detector import K2V3Detector
 from sglang.srt.function_call.kimik2_detector import KimiK2Detector
-from sglang.srt.function_call.kimik3_detector import KimiK3Detector
+from sglang.srt.function_call.kimik3_detector import (
+    KimiK3Detector,
+    KimiK3JsonAnswerDetector,
+)
+from sglang.srt.function_call.kimik3_format import RESPONSE_OPEN
 from sglang.srt.function_call.lfm2_detector import Lfm2Detector
 from sglang.srt.function_call.ling3_detector import Ling3Detector
 from sglang.srt.function_call.llama32_detector import Llama32Detector
@@ -146,9 +152,41 @@ class FunctionCallParser:
         tool_choice=None,
         prefix: str = "",
         constrained: bool = False,
+        thinking_end: str = "",
+        keep_thinking_before_calls: bool = False,
+        answer_excludes_calls: bool = False,
+        json_answer_channel: bool = False,
+        json_answer_after_thinking: bool = False,
+        unconstrained_thinking: bool = False,
     ):
         self.tools = tools
         self.tool_strict_level = envs.SGLANG_TOOL_STRICT_LEVEL.get()
+        # Leading thinking up to thinking_end that no reasoning parser took out;
+        # dropped, or only on answer turns with keep_thinking_before_calls.
+        self._thinking_end = thinking_end
+        self._keep_thinking_before_calls = keep_thinking_before_calls
+        # A reasoning parser's grammar wrapper leaves the thinking unconstrained,
+        # so it also ends the block at an earlier call marker, as the parser does.
+        self._calls_end_thinking = bool(thinking_end) and unconstrained_thinking
+        self._json_answer_channel = json_answer_channel
+        self._answer_opener = (
+            RESPONSE_OPEN if json_answer_channel and self._calls_end_thinking else ""
+        )
+        # The grammar lets a turn call tools or answer, never both.
+        self._answer_excludes_calls = answer_excludes_calls or bool(thinking_end)
+        # Stream position before the detector takes over.
+        self._stream_phase: Optional[Literal["thinking", "undecided", "answer"]] = (
+            "thinking"
+            if thinking_end
+            else "undecided"
+            if answer_excludes_calls
+            else None
+        )
+        self._thinking_tail = ""
+        self._held_thinking: List[str] = []
+        # A marker ended the thinking before thinking_end (see split_thinking).
+        self._thinking_ended_at_marker = False
+        self._undecided_text = ""
         detector_class = self.ToolCallParserEnum.get(tool_call_parser)
         if detector_class:
             kwargs = {}
@@ -162,6 +200,9 @@ class FunctionCallParser:
                 kwargs["constrained"] = constrained
                 # Forced calls are parsed in the format of the tag for these tools.
                 kwargs["tools"] = self.structural_tag_tools()
+            if detector_class is KimiK3Detector and json_answer_channel:
+                detector_class = KimiK3JsonAnswerDetector
+                kwargs["after_thinking"] = json_answer_after_thinking
             detector = detector_class(**kwargs)
         else:
             message = removed_choice_message("tool_call_parser", tool_call_parser)
@@ -172,6 +213,7 @@ class FunctionCallParser:
         if isinstance(detector, Glm47MoeDetector):
             detector.use_full_assistant_constraint = (
                 envs.SGLANG_ENABLE_GLM47_FULL_ASSISTANT_CONSTRAINT.get()
+                and self.tool_strict_level < ToolStrictLevel.PARAMETER
                 and not any(tool.function.strict for tool in tools)
             )
         if isinstance(tool_choice, dict):
@@ -185,6 +227,80 @@ class FunctionCallParser:
             or self.detector.supports_structural_tag()
             or self.detector.parses_required_natively()
         )
+
+    def strip_thinking(self, text: str) -> str:
+        """Non-streaming `text` without its leading thinking block."""
+        return "".join(self.split_thinking(text))
+
+    def split_thinking(self, text: str) -> Tuple[str, str]:
+        """Non-streaming `text` as (kept thinking, rest parsed for tool calls)."""
+        if not self._thinking_end:
+            return "", text
+        idx, is_call = self._implicit_end_in_thinking(text)
+        if idx != -1:
+            if is_call:
+                return (
+                    text[:idx] if self._keep_thinking_before_calls else "",
+                    text[idx:],
+                )
+            return "", text[idx:]
+        thinking, end, answer = text.partition(self._thinking_end)
+        if not self._keep_thinking_before_calls:
+            return "", answer
+        if not end:
+            return text, ""
+        if not self._starts_answer(answer):
+            return thinking + end, answer
+        return "", answer
+
+    def answers_without_calls(self, text: str) -> bool:
+        """Whether non-streaming `text` is a turn that ended without tool calls."""
+        if not self._answer_excludes_calls:
+            return False
+        if self._thinking_end:
+            idx, is_call = self._implicit_end_in_thinking(text)
+            if idx != -1:
+                return not is_call
+            _, end, text = text.partition(self._thinking_end)
+            if not end:
+                return True
+        return not self._starts_with_call(text)
+
+    def _implicit_end_in_thinking(self, text: str) -> Tuple[int, bool]:
+        # Earliest call/response marker before thinking_end, and if it calls.
+        if not self._calls_end_thinking:
+            return -1, False
+        end = text.find(self._thinking_end)
+        call = text.find(self.detector.bot_token)
+        resp = text.find(self._answer_opener) if self._answer_opener else -1
+        best_idx = -1
+        best_is_call = False
+        for idx, is_call in ((call, True), (resp, False)):
+            if idx != -1 and (end == -1 or idx < end):
+                if best_idx == -1 or idx < best_idx:
+                    best_idx = idx
+                    best_is_call = is_call
+        if resp != -1 and best_idx == resp:
+            # An empty response may still close before the calls.
+            best_is_call = self._opens_calls(text[resp:]) is True
+        return best_idx, best_is_call
+
+    def _opens_calls(self, text: str) -> Optional[bool]:
+        """Whether `text` after thinking calls tools; None while undecided."""
+        if isinstance(self.detector, KimiK3JsonAnswerDetector):
+            return self.detector.opens_tool_calls(text)
+        head = text.lstrip()
+        bot_token = self.detector.bot_token
+        if head.startswith(bot_token):
+            return True
+        return None if bot_token.startswith(head) else False
+
+    def _starts_with_call(self, text: str) -> bool:
+        return self._opens_calls(text) is True
+
+    def _starts_answer(self, text: str) -> bool:
+        # Neither a tool call nor text that could still open one.
+        return self._opens_calls(text) is False
 
     def has_tool_call(self, text: str) -> bool:
         """
@@ -254,16 +370,43 @@ class FunctionCallParser:
         Each segment is sent text first, then calls; the segments are in
         generation order.
         """
-        if not self.tools and not self.detector.parses_without_tools():
-            return [(chunk_text, [])]
-        results = self.detector.parse_streaming_segments(chunk_text, self.tools)
+        if self._stream_phase is not None:
+            segments = self._parse_phased_chunk_segments(chunk_text)
+        elif not self.tools and not self.detector.parses_without_tools():
+            segments = [(chunk_text, [])]
+        else:
+            # Plain auto-tool streams take main's path, with no extra call.
+            segments = [
+                (result.normal_text, result.calls)
+                for result in self.detector.parse_streaming_segments(
+                    chunk_text, self.tools
+                )
+            ]
         if finished:
-            results.extend(self.detector.finish_streaming_segments(self.tools))
+            segments.extend(self._finish_stream_segments())
             if finish_reason is not None:
                 self.raise_for_unparsed_call(
                     finish_reason, stop_token_ids=stop_token_ids
                 )
-        return [(result.normal_text, result.calls) for result in results]
+        return segments
+
+    def _parse_phased_chunk_segments(
+        self, chunk_text: str
+    ) -> list[Tuple[str, list[ToolCallItem]]]:
+        leading_text, chunk_text = self._advance_stream_phase(chunk_text)
+        if chunk_text is None:
+            return [(leading_text, [])]
+        if not self.tools and not self.detector.parses_without_tools():
+            return [(leading_text + chunk_text, [])]
+        segments = [
+            (result.normal_text, result.calls)
+            for result in self.detector.parse_streaming_segments(chunk_text, self.tools)
+        ]
+        if leading_text:
+            # It precedes anything the detector parsed in the chunk.
+            text, calls = segments[0] if segments else ("", [])
+            segments[:1] = [(leading_text + text, calls)]
+        return segments
 
     def parse_stream_chunk(self, chunk_text: str) -> Tuple[str, list[ToolCallItem]]:
         """
@@ -286,16 +429,107 @@ class FunctionCallParser:
             calls.extend(segment_calls)
         return normal_text, calls
 
+    def _advance_stream_phase(self, chunk_text: str) -> Tuple[str, Optional[str]]:
+        # Returns the text to emit as is, and the text for the detector or None.
+        if self._stream_phase == "answer":
+            return chunk_text, None
+        if self._stream_phase == "thinking":
+            chunk_text = self._end_streamed_thinking(chunk_text)
+            if chunk_text is None:
+                return "", None
+        text = self._undecided_text + chunk_text
+        opens_calls = self._opens_calls(text)
+        if opens_calls is None:
+            self._undecided_text = text
+            return "", None
+        self._undecided_text = ""
+        thinking = "".join(self._held_thinking)
+        self._held_thinking = []
+        if opens_calls:
+            self._stream_phase = None
+            return thinking, text
+        if self._json_answer_channel:
+            self._stream_phase = None
+            return "", text
+        self._stream_phase = "answer"
+        return text, None
+
+    def _end_streamed_thinking(self, chunk_text: str) -> Optional[str]:
+        # Text after the thinking once it ends, else None; an implicit end marker
+        # belongs to the turn after it.
+        text = self._thinking_tail + chunk_text
+        end, _ = self._implicit_end_in_thinking(text)
+        if end != -1:
+            self._thinking_ended_at_marker = True
+        else:
+            end = text.find(self._thinking_end)
+            if end == -1:
+                # Keep what may be the start of a marker split across chunks.
+                markers = [self._thinking_end]
+                if self._calls_end_thinking:
+                    markers.append(self.detector.bot_token)
+                    if self._answer_opener:
+                        markers.append(self._answer_opener)
+                tail = max(map(len, markers)) - 1
+                self._thinking_tail = text[-tail:]
+                if self._keep_thinking_before_calls:
+                    self._held_thinking.append(
+                        text[: len(text) - len(self._thinking_tail)]
+                    )
+                return None
+            end += len(self._thinking_end)
+        self._thinking_tail = ""
+        if self._keep_thinking_before_calls:
+            self._held_thinking.append(text[:end])
+        self._stream_phase = "undecided"
+        return text[end:]
+
     def parse_stream_end(self) -> Tuple[str, list[ToolCallItem]]:
         """Flush detector state once the stream ends.
 
         Text a detector held back waiting for a marker (which can no longer
         arrive) is released as normal text; see BaseFormatDetector.finish().
         """
+        normal_text, calls = "", []
+        for text, segment_calls in self._finish_stream_segments():
+            normal_text += text
+            calls.extend(segment_calls)
+        return normal_text, calls
+
+    def _finish_stream_segments(self) -> list[Tuple[str, list[ToolCallItem]]]:
+        # parse_stream_end's flush. Kept thinking stays when the stream ends
+        # before the answer starts, as on a tool-call turn.
+        normal_text = ""
+        undecided_text = ""
+        if self._stream_phase == "thinking" and self._keep_thinking_before_calls:
+            normal_text = "".join(self._held_thinking) + self._thinking_tail
+        elif self._stream_phase == "undecided":
+            if not self._thinking_ended_at_marker:
+                normal_text = "".join(self._held_thinking)
+            undecided_text = self._undecided_text
+        self._stream_phase = None
+        self._thinking_tail = ""
+        self._held_thinking = []
+        self._thinking_ended_at_marker = False
+        self._undecided_text = ""
         if not self.tools and not self.detector.parses_without_tools():
-            return "", []
-        sp_result = self.detector.finish(self.tools)
-        return sp_result.normal_text, sp_result.calls
+            return [(normal_text + undecided_text, [])]
+        if not self._json_answer_channel:
+            normal_text += undecided_text
+        elif undecided_text:
+            # That detector drops the response markers the held text may hold.
+            for result in self.detector.parse_streaming_segments(
+                undecided_text, self.tools
+            ):
+                normal_text += result.normal_text
+        segments = [
+            (result.normal_text, result.calls)
+            for result in self.detector.finish_streaming_segments(self.tools)
+        ]
+        if normal_text:
+            text, calls = segments[0] if segments else ("", [])
+            segments[:1] = [(normal_text + text, calls)]
+        return segments
 
     def raise_for_unparsed_call(
         self,
@@ -512,3 +746,58 @@ class FunctionCallParser:
         except Exception as e:
             logger.error(f"Error getting structure constraint: {e}")
             return None
+
+    def get_answer_structure_constraint(
+        self,
+        answer_json_schema: str,
+        parallel_tool_calls: bool = True,
+        thinking_mode: bool = False,
+        any_whitespace: bool = True,
+        max_whitespace_cnt: Optional[int] = None,
+        allow_full_assistant_grammar: bool = True,
+    ) -> Optional[ToolCallConstraint]:
+        """A tool_choice="auto" constraint admitting tool calls or an answer
+        matching answer_json_schema, or None if the format cannot express both."""
+        if not self.tools:
+            return None
+        if (
+            isinstance(self.detector, Glm47MoeDetector)
+            and self.detector.parses_required_natively()
+        ):
+            if not allow_full_assistant_grammar:
+                return None
+            try:
+                grammar = generate_glm_answer_grammar(
+                    enable_thinking=thinking_mode,
+                    functions=[tool.function for tool in self.tools],
+                    special_tokens=GlmSpecialTokenConfig(),
+                    answer_json_schema=answer_json_schema,
+                    parallel_tool_calls=parallel_tool_calls,
+                    any_whitespace=any_whitespace,
+                    max_whitespace_cnt=max_whitespace_cnt,
+                )
+            except RuntimeError:
+                # The plain json path rejects an invalid schema with a 400.
+                return None
+            return ("full_assistant_ebnf", grammar)
+        if max_whitespace_cnt is not None and max_whitespace_cnt <= 0:
+            # xgrammar rejects it, as it does for the plain json path.
+            return None
+        strict_arguments = self.constrains_auto_tool_choice()
+        try:
+            structural_tag = self.detector.get_answer_structural_tag(
+                tools=self.structural_tag_tools() if strict_arguments else self.tools,
+                answer_json_schema=json.loads(answer_json_schema),
+                thinking_mode=thinking_mode,
+                parallel_tool_calls=parallel_tool_calls,
+                strict_arguments=strict_arguments,
+                any_whitespace=any_whitespace,
+                max_whitespace_cnt=max_whitespace_cnt,
+            )
+        except (RuntimeError, ValueError):
+            # The plain json path 400s on an invalid answer schema, and still
+            # enforces a valid one when the tool schema cannot be expressed.
+            return None
+        if structural_tag is None:
+            return None
+        return ("structural_tag", structural_tag)
