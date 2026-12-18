@@ -8,6 +8,10 @@ from torch import nn
 from transformers import PretrainedConfig
 from triton.language.extra import libdevice
 
+from sglang.kernels.ops.layernorm.iquest_rmsnorm import (
+    can_use_iquest_rmsnorm,
+    iquest_rmsnorm,
+)
 from sglang.srt.layers.activation import SiluAndMul
 from sglang.srt.layers.dp_attention import reject_attn_tp_shard_with_tp_reduce
 from sglang.srt.layers.layer_boundary import (
@@ -173,8 +177,9 @@ class IQuestQ1RMSNorm(nn.Module):
         self.variance_epsilon = eps
 
     def forward(self, hidden_states: torch.Tensor) -> torch.Tensor:
-        # The draft passes FP32 residuals with BF16 weights, which the fused CUDA
-        # RMSNorm rejects; it also rounds BF16 inputs differently.
+        if can_use_iquest_rmsnorm(hidden_states, self.weight):
+            return iquest_rmsnorm(hidden_states, self.weight, self.variance_epsilon)
+        # Fallback for CPU, non-multiple-of-128 widths, or unsupported layouts.
         input_dtype = hidden_states.dtype
         hidden_states = hidden_states.to(torch.float32)
         variance = hidden_states.pow(2).mean(-1, keepdim=True)
