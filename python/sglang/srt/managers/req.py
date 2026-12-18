@@ -699,6 +699,7 @@ class Req(ReqDllmMixin):
 
         # Per-request count of verification forward passes.
         self.spec_verify_ct = 0
+        self.spec_target_only_ct = 0
 
         # Per-request count of accepted draft tokens (excludes the bonus token).
         self.spec_num_correct_drafts = 0
