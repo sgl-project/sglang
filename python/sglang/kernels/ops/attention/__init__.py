@@ -384,6 +384,15 @@ for _fn in ("score_local_blocks", "select_local_candidates", "merge_candidates")
         module="minimax_sparse.decode.indexer_cp",
     )
 del _fn
+# Only the MiniMax-M3.1 TP8 contract on SM90 with float8_e4m3fn KV / index-K caches;
+# the generic Triton kernels above serve every other configuration
+# (gate: srt minimax_sparse_ops/sm90_sparse_attn).
+register_op(
+    "attention.flash_prefill_union_tile_fp8_sm90",
+    KernelBackend.TRITON,
+    spec.CUDA_SM90_ONLY,
+    module="minimax_sparse.prefill.union_tile_fp8_sm90",
+)
 register_op(
     "attention.gluon_sparse_prefill",
     KernelBackend.AITER,
