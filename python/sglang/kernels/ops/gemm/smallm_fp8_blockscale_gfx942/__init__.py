@@ -32,14 +32,40 @@ SHAPES = {
     (6144, 4096): ((16, 2), (48, 4)),
 }
 SHAPES_TWO_STEP = {
-    (4096, 4096): ((65, 128, "l3"),),
-    (2048, 4096): ((145, 256, "l3"),),
-    (4096, 1536): ((70, 89, "g5"), (90, 128, "l3"), (129, 144, "g5")),
-    (4096, 3072): ((65, 128, "l3"),),
-    (6144, 4096): ((49, 96, "l3"),),
+    (4096, 4096): ((65, 128, "p32hq4"), (129, 255, "p32h2q4")),
+    (2048, 4096): ((145, 256, "p32hq4"),),
+    (4096, 1536): (
+        (70, 89, "g5"),
+        (90, 128, "p32hq4"),
+        (129, 144, "g5"),
+        (145, 191, "p32h"),
+        (192, 192, "hb_e2"),
+        (193, 255, "p32h"),
+        (256, 256, "hb_e2"),
+    ),
+    (4096, 3072): (
+        (65, 128, "p32hq4"),
+        (129, 191, "p32h2q4"),
+        (192, 192, "hb_e2"),
+        (193, 255, "p32h2q4"),
+    ),
+    (6144, 4096): (
+        (49, 96, "p32hq4"),
+        (97, 160, "p32h2q4"),
+        (193, 232, "p32h2"),
+        (235, 256, "p32h2"),
+    ),
 }
 _TWO_STEP_CO = "smallm_fp8_bs_gfx942_two_step.co"
-_TWO_STEP_GEMM = {"l3": (32, 64, 256), "g5": (16, 64, 256)}
+_TWO_STEP_HB_CO = "smallm_fp8_bs_gfx942_two_step_hb.co"
+_TWO_STEP_GEMM = {
+    "g5": (16, 64, 256),
+    "p32hq4": (32, 64, 256),
+    "p32h2q4": (32, 64, 128),
+    "p32h": (32, 64, 256),
+    "p32h2": (32, 64, 128),
+    "hb_e2": (32, 64, 256),
+}
 _fns = {}
 logger = logging.getLogger(__name__)
 
@@ -85,8 +111,14 @@ class Args(ctypes.Structure):
 def try_smallm_fp8_bs_linear(x, WQ, w_scale):
     """Run the fused kernel on a preshuffled weight, or return None for fallback."""
     (M, K), N = x.shape, WQ.shape[0]
-    gemm = next((g for lo, hi, g in SHAPES_TWO_STEP.get((N, K), ()) if lo <= M <= hi), None)
-    t = 0 if gemm else next((t for max_m, t in SHAPES.get((N, K), ()) if 0 < M <= max_m), 0)
+    gemm = next(
+        (g for lo, hi, g in SHAPES_TWO_STEP.get((N, K), ()) if lo <= M <= hi), None
+    )
+    t = (
+        0
+        if gemm
+        else next((t for max_m, t in SHAPES.get((N, K), ()) if 0 < M <= max_m), 0)
+    )
     key = (K, gemm) if gemm else (K, t)
     if not (
         (t or gemm)
@@ -106,19 +138,29 @@ def try_smallm_fp8_bs_linear(x, WQ, w_scale):
         return None
     fn = _fns.get(key)
     if fn is None:
-        if gemm:
-            co, names = _TWO_STEP_CO, (f"m3l_tk_qk_k{K}", f"m3l_tk_{gemm}_k{K}")
+        if gemm and gemm.startswith("hb_"):
+            cos = (_TWO_STEP_CO, _TWO_STEP_HB_CO)
+            names = (f"m3l_tk_qk_k{K}", f"m3l_{gemm}_k{K}")
+        elif gemm:
+            cos = (_TWO_STEP_CO, _TWO_STEP_CO)
+            names = (f"m3l_tk_qk_k{K}", f"m3l_tk_{gemm}_k{K}")
         else:
-            co, names = KERNELS[K, t][0], (KERNELS[K, t][1],)
+            cos, names = (KERNELS[K, t][0],), (KERNELS[K, t][1],)
         try:
             arch = torch.cuda.get_device_properties(x.device).gcnArchName
             if arch.split(":")[0] != "gfx942":
                 _fns[key] = False
                 return None
-            mod = ctypes.c_void_p()
-            path = os.path.join(_DIR, co).encode()
-            check_hip(hip_lib().hipModuleLoad(ctypes.byref(mod), path), "hipModuleLoad")
-            fn = _fns[key] = [HipKernel(mod, n) for n in names]
+            mods = {}
+            for co in cos:
+                if co not in mods:
+                    mods[co] = ctypes.c_void_p()
+                    path = os.path.join(_DIR, co).encode()
+                    check_hip(
+                        hip_lib().hipModuleLoad(ctypes.byref(mods[co]), path),
+                        "hipModuleLoad",
+                    )
+            fn = _fns[key] = [HipKernel(mods[co], n) for co, n in zip(cos, names)]
         except (OSError, RuntimeError) as e:
             _fns[key] = False
             logger.warning("smallm_fp8_bs_gfx942 %s disabled: %s", key, e)

@@ -12,7 +12,7 @@ from sglang.test.test_utils import CustomTestCase
 register_amd_ci(est_time=30, suite="base-b-test-1-gpu-small-amd")
 
 MS = (1, 2, 7, 15, 16, 17, 31, 32, 33, 40, 47, 48, 49, 63, 64, 65, 69, 70, 89, 90)
-MS += (96, 97, 128, 129, 144, 145, 200, 256, 257)
+MS += (96, 97, 128, 129, 144, 145, 160, 161, 191, 192, 193, 200, 233, 255, 256, 257)
 OFF = {"SGLANG_ROCM_SMALLM_FP8_BS": "0"}
 
 
@@ -56,13 +56,14 @@ class TestSmallMFp8BlockscaleGfx942(CustomTestCase):
     def test_bit_identical_to_default(self):
         for (n, k), tiles in B.SHAPES.items():
             two = B.SHAPES_TWO_STEP.get((n, k), ())
-            top = max([tiles[-1][0]] + [hi for _, hi, _ in two])
+            taken = set(range(1, tiles[-1][0] + 1))
+            taken |= {m for lo, hi, _ in two for m in range(lo, hi + 1)}
             wq, ws = _w(n, k)
             for m in MS:
                 for kind in ("randn", "range"):
                     x = _x(m, k, kind)
                     out = B.try_smallm_fp8_bs_linear(x, wq, ws)
-                    self.assertEqual(out is None, m > top, f"{n=} {k=} {m=}")
+                    self.assertEqual(out is None, m not in taken, f"{n=} {k=} {m=}")
                     with mock.patch.dict(os.environ, OFF):
                         ref = _linear(x, wq, ws)
                     self.assertTrue(torch.equal(_linear(x, wq, ws), ref))
