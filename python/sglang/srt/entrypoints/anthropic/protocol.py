@@ -19,7 +19,7 @@ from pydantic import (
     model_validator,
 )
 
-from sglang.srt.entrypoints.openai.protocol import PDRoutingFields
+from sglang.srt.entrypoints.openai.protocol import PDRoutingFields, is_inline_mp4_data
 
 
 class AnthropicError(BaseModel):
@@ -76,8 +76,8 @@ class VideoSource(BaseModel):
     @field_validator("data")
     @classmethod
     def _validate_data(cls, value: str) -> str:
-        if not value.strip():
-            raise ValueError("video source data must not be empty")
+        if not is_inline_mp4_data(value):
+            raise ValueError("video source data must be non-empty Base64")
         return value
 
 

@@ -2,6 +2,7 @@ import asyncio
 import json
 import unittest
 from types import SimpleNamespace
+from unittest.mock import AsyncMock, Mock
 
 from sglang.test.test_utils import maybe_stub_sgl_kernel
 
@@ -494,32 +495,70 @@ class TestAnthropicServing(unittest.TestCase):
                         AnthropicMessagesRequest.model_validate(payload)
                     )
 
-    def test_count_tokens_rejects_video(self):
-        request = AnthropicCountTokensRequest.model_validate(
-            {
-                "model": "test-model",
-                "messages": [
-                    {
-                        "role": "user",
-                        "content": [
-                            {
-                                "type": "video",
-                                "source": {
-                                    "type": "base64",
-                                    "media_type": "video/mp4",
-                                    "data": "AAAAIGZ0eXBpc29tAAACAGlzb21pc28y",
-                                },
-                            }
-                        ],
-                    }
-                ],
-            }
+    def test_video_order_across_tool_result(self):
+        def video(data):
+            return {"type": "video", "source": {"type": "base64", "data": data}}
+
+        tool = {
+            "type": "tool_result",
+            "tool_use_id": "call_1",
+            "content": [video("BBBB")],
+        }
+        request = self._anthropic_request(
+            messages=[{"role": "user", "content": [video("AAAA"), tool, video("CCCC")]}]
         )
+        chat = self._serving()._convert_to_chat_completion_request(request)
+        self.assertEqual(
+            [(m.role, m.content[0].video_url.url.split(",")[1]) for m in chat.messages],
+            [("user", "AAAA"), ("tool", "BBBB"), ("user", "CCCC")],
+        )
+        with self.assertRaisesRegex(ValueError, "Nested"):
+            self._serving()._convert_to_chat_completion_request(
+                self._tool_result_request([tool])
+            )
 
-        response = asyncio.run(self._serving().handle_count_tokens(request, object()))
+    def test_count_tokens_uses_rendered_video_prompt(self):
+        video = {
+            "type": "video",
+            "source": {"type": "base64", "media_type": "video/mp4", "data": "AAAA"},
+        }
+        for role, messages in (
+            ("user", [{"role": "user", "content": [video]}]),
+            ("tool", self._tool_result_request([video]).messages),
+        ):
+            with self.subTest(role=role):
+                chat = _FakeOpenAIServingChat()
+                chat._validate_request = Mock(return_value=None)
+                adapted = object()
+                chat._convert_to_internal_request = Mock(return_value=(adapted, None))
+                count = AsyncMock(return_value=137)
+                chat.tokenizer_manager.count_video_prompt_tokens = count
+                request = AnthropicCountTokensRequest(model="m", messages=messages)
+                response = asyncio.run(
+                    AnthropicServing(chat).handle_count_tokens(request, object())
+                )
+                self.assertEqual(json.loads(response.body), {"input_tokens": 137})
+                count.assert_awaited_once_with(adapted)
+                rendered = chat._convert_to_internal_request.call_args.args[0]
+                self.assertEqual(rendered.messages[-1].role, role)
+                self.assertEqual(rendered.messages[-1].content[0].type, "video_url")
 
-        self.assertEqual(response.status_code, 400)
-        self.assertIn("video", json.loads(response.body)["error"]["message"])
+                count.side_effect = ValueError("No local video processor")
+                error = asyncio.run(
+                    AnthropicServing(chat).handle_count_tokens(request, object())
+                )
+                self.assertEqual(error.status_code, 400)
+                self.assertIn("video", json.loads(error.body)["error"]["message"])
+
+    def test_invalid_video_sources_are_rejected(self):
+        for source in (
+            {"type": "url", "data": "AAAA"},
+            {"type": "base64", "media_type": "image/png", "data": "AAAA"},
+            {"type": "base64", "data": "    "},
+            {"type": "base64", "data": "a!?!"},
+        ):
+            with self.subTest(source=source), self.assertRaises(ValueError):
+                self._tool_result_request([{"type": "video", "source": source}])
 
     def test_tool_result_search_result_content_is_flattened(self):
         request = AnthropicMessagesRequest.model_validate(

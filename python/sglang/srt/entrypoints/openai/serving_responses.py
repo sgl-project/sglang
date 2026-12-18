@@ -79,6 +79,7 @@ from sglang.srt.entrypoints.openai.protocol import (
     ToolChoice,
     ToolChoiceFuncName,
     UsageInfo,
+    is_inline_mp4_data,
 )
 from sglang.srt.entrypoints.openai.responses_adapters import (
     custom_tool_description,
@@ -2120,14 +2121,20 @@ class OpenAIServingResponses(OpenAIServingChat):
             return {"type": "image_url", "image_url": image_url_obj}
 
         if part_type == "input_video":
-            video_url = content_part.get("input_video")
-            if isinstance(video_url, str):
-                video_url = {"url": video_url}
-            elif isinstance(video_url, dict):
-                video_url = video_url.copy()
-            else:
-                return content_part
-            return {"type": "video_url", "video_url": video_url}
+            if "video_url" in content_part and "input_video" in content_part:
+                raise _MediaInputValidationError(
+                    "Supply only one of video_url and input_video."
+                )
+            video = content_part.get("video_url", content_part.get("input_video"))
+            url = video.get("url") if isinstance(video, dict) else video
+            if not isinstance(url, str) or not is_inline_mp4_data(url, data_uri=True):
+                raise _MediaInputValidationError(
+                    "input_video requires an inline Base64 MP4 data URI."
+                )
+            return {
+                "type": "video_url",
+                "video_url": video.copy() if isinstance(video, dict) else {"url": url},
+            }
 
         if part_type == "text":
             return content_part
@@ -2151,15 +2158,15 @@ class OpenAIServingResponses(OpenAIServingChat):
     def _tool_output_for_chat(cls, output: Any, *, keep_media: bool = True) -> Any:
         """``output`` may be a string or an array of content parts (OpenAI allows
         both). Text-only arrays flatten to a string; arrays with images or videos
-        keep their parts so the chat template renders them. Without
-        ``keep_media`` (a text-only model, where media validation would reject
-        the images) every array flattens to its text."""
+        keep their parts so the chat template renders them. Text-only models
+        retain the image-to-text fallback but reject explicit input_video parts."""
         if not isinstance(output, list):
             return output
         parts = [p for p in output if isinstance(p, dict)]
+        if not keep_media and any(p.get("type") == "input_video" for p in parts):
+            raise _MediaInputValidationError("Text-only models cannot accept video.")
         if not keep_media or not any(
-            p.get("type") in ("input_image", "image_url", "input_video")
-            for p in parts
+            p.get("type") in ("input_image", "image_url", "input_video") for p in parts
         ):
             return "".join(p.get("text", "") for p in parts)
         # Other parts keep only their text, as in the string path above, so
@@ -2215,6 +2222,23 @@ class OpenAIServingResponses(OpenAIServingChat):
             message = message.model_dump(exclude_none=True)
         if not isinstance(message, dict):
             return message
+
+        content = message.get("content")
+        if isinstance(content, list) and any(
+            isinstance(part, dict) and part.get("type") == "input_video"
+            for part in content
+        ):
+            if message.get("role") != "user" or message.get("type") not in (
+                None,
+                "message",
+            ):
+                raise _MediaInputValidationError(
+                    "input_video is limited to user messages and tool outputs."
+                )
+            if not keep_media:
+                raise _MediaInputValidationError(
+                    "Text-only models cannot accept video."
+                )
 
         # Most chat templates only recognize system/user/assistant/tool; collapse
         # ``developer`` to ``system`` at the boundary, labelled so the instruction

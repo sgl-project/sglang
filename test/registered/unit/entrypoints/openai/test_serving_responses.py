@@ -1027,6 +1027,53 @@ class ResponseTemplateRequiredToolTestCase(CustomTestCase):
 
 
 class InputItemNormalizationTestCase(CustomTestCase):
+    def test_input_video_url_in_user_and_tool_output(self):
+        normalize = OpenAIServingResponses._normalize_response_message_for_chat
+        uri = "data:video/mp4;base64,AAAAIGZ0eXBpc29t"
+        for value in (uri, {"url": uri, "fps": 2}):
+            part = {"type": "input_video", "video_url": value}
+            for message in (
+                {"role": "user", "content": [part]},
+                {"type": "function_call_output", "call_id": "call_1", "output": [part]},
+            ):
+                with self.subTest(message=message):
+                    normalized = normalize(message)
+                    ChatCompletionRequest(model="m", messages=[normalized])
+                    expected = value if isinstance(value, dict) else {"url": uri}
+                    self.assertEqual(normalized["content"][0]["video_url"], expected)
+                    with self.assertRaisesRegex(
+                        _MediaInputValidationError, "Text-only"
+                    ):
+                        normalize(message, keep_media=False)
+
+    def test_input_video_rejects_invalid_location_or_source(self):
+        normalize = OpenAIServingResponses._normalize_response_message_for_chat
+        uri = "data:video/mp4;base64,AAAA"
+        for role in ("assistant", "developer", "system", "tool"):
+            with self.subTest(role=role), self.assertRaises(_MediaInputValidationError):
+                normalize(
+                    {
+                        "role": role,
+                        "content": [{"type": "input_video", "video_url": uri}],
+                    }
+                )
+        for fields in (
+            {},
+            {"video_url": uri, "input_video": uri},
+            {"video_url": {}},
+            {"video_url": "data:video/mp4;base64,"},
+            {"video_url": "data:video/mp4;base64,!!=="},
+            {"input_video": {"url": "https://example.com/clip.mp4"}},
+            {"input_video": "data:image/png;base64,AAAA"},
+        ):
+            with (
+                self.subTest(fields=fields),
+                self.assertRaises(_MediaInputValidationError),
+            ):
+                normalize(
+                    {"role": "user", "content": [{"type": "input_video", **fields}]}
+                )
+
     def test_input_video_normalizes_to_chat_video_url(self):
         normalized = OpenAIServingResponses._normalize_response_message_for_chat(
             {
