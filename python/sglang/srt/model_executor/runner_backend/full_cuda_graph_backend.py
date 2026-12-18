@@ -40,6 +40,9 @@ from sglang.srt.model_executor.runner_backend_utils.replay_hooks import (
     replay_until_settled,
     save_recurrent_state,
 )
+from sglang.srt.model_executor.runner_backend_utils.skippable_graph_nodes import (
+    SKIPPABLE,
+)
 from sglang.srt.model_executor.runner_utils.pool import (
     GraphPoolPrecarve,
     get_or_create_global_graph_memory_pool,
@@ -238,7 +241,13 @@ class FullCudaGraphBackend(BaseGraphBackend):
             self._reuse_output_buffer = self._output_buffer is not None
         del warmup_output
 
-        graph = torch.cuda.CUDAGraph()
+        # A kept raw graph lets a replay switch captured regions off (SKIPPABLE).
+        keep_graph = SKIPPABLE.keep_graph and SKIPPABLE.supported
+        graph = (
+            torch.cuda.CUDAGraph(keep_graph=True)
+            if keep_graph
+            else torch.cuda.CUDAGraph()
+        )
 
         graph_ctx: Callable[..., AbstractContextManager]
         if (
@@ -268,6 +277,8 @@ class FullCudaGraphBackend(BaseGraphBackend):
                 if shared_output is not None:
                     out = shared_output
 
+        if keep_graph:
+            graph.instantiate()
         _upload_cuda_graph(graph, self._capture_stream)
 
         if profiler is not None:
@@ -291,21 +302,24 @@ class FullCudaGraphBackend(BaseGraphBackend):
         static_forward_batch: ForwardBatch,
         **kwargs,
     ) -> Any:
+        graph = self._graphs[shape_key]
+        SKIPPABLE.apply(graph)
         with graph_pool_replay_scope():
             if not has_replay_hooks():
-                self._graphs[shape_key].replay()
+                graph.replay()
             else:  # a step may need replaying (paged experts' disk tier)
                 restore = save_recurrent_state(
                     self._cuda_graph_runner.model_runner.req_to_token_pool,
                     static_forward_batch.req_pool_indices,
                 )
-                self._graphs[shape_key].replay()
-                replay_until_settled(self._graphs[shape_key].replay, restore)
+                graph.replay()
+                replay_until_settled(graph.replay, restore)
         return self._outputs[shape_key]
 
     def cleanup(self) -> None:
         sync_graph_pool_reader_events()
         for graph in self._graphs.values():
+            SKIPPABLE.forget(graph)
             graph.reset()
         self._graphs.clear()
         self._outputs.clear()
