@@ -1006,11 +1006,11 @@ class NPUMLATokenToKVPool(MLATokenToKVPool):
         if self.indexer_kv_store_int8:
             self.index_k_store_dtype = torch.int8
             self.index_k_scale_dtype = torch.float16
-        elif (
-            indexer_quant_mode
-            in (QUANT_MODE_TOKEN_FP8, QUANT_MODE_MXFP8, QUANT_MODE_MXFP4)
-            and not (kv_capability is not None and kv_capability.indexer_quant)
-        ):
+        elif indexer_quant_mode in (
+            QUANT_MODE_TOKEN_FP8,
+            QUANT_MODE_MXFP8,
+            QUANT_MODE_MXFP4,
+        ) and not (kv_capability is not None and kv_capability.indexer_quant):
             # An explicit v2 recipe over a non-quantized main store (BF16):
             # the main KV keeps its own layout while the indexer cache is
             # quantized -- fp8 keys, FP32 scale for mode 1, E8M0 scales for
@@ -1205,9 +1205,9 @@ class NPUMLATokenToKVPool(MLATokenToKVPool):
                     mode = (
                         self._requested_indexer_quant_mode
                         if self._requested_indexer_quant_mode is not None
+                        # The kpool-compressed indexer (pool_key_indexer)
+                        # reads only the token-wise recipes.
                         else (
-                            # The kpool-compressed indexer (pool_key_indexer)
-                            # reads only the token-wise recipes.
                             QUANT_MODE_TOKEN_FP8
                             if self.index_kpool > 1 and self.index_kpool_compress
                             else QUANT_MODE_MXFP8

@@ -316,9 +316,9 @@ class Model(msgspec.Struct):
                 "cache dtype leaves the quantized indexer disabled. "
                 '"int8" stores the indexer keys in INT8 with FP16 scales and '
                 "requires a non-FP8 main KV cache (e.g. the A2 INT8 DSA "
-                "record); \"fp8_e4m3\" selects token-wise FP8 E4M3 with FP32 "
-                "scales (quant_mode 1); \"mxfp8\" selects block-32 MXFP8 with "
-                "E8M0 scales (quant_mode 3); \"fp4_e2m1\" selects block-32 "
+                'record); "fp8_e4m3" selects token-wise FP8 E4M3 with FP32 '
+                'scales (quant_mode 1); "mxfp8" selects block-32 MXFP8 with '
+                'E8M0 scales (quant_mode 3); "fp4_e2m1" selects block-32 '
                 "MXFP4 with E8M0 scales (quant_mode 5). The fp8_e4m3/mxfp8/"
                 "fp4_e2m1 recipes require an arch35 NPU; they pair with "
                 "--kv-cache-dtype=fp8_e4m3 and may also be combined with a "

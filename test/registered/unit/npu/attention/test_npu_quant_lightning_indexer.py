@@ -34,12 +34,12 @@ if HAVE_NPU:
     # the first NPU device use. Engine startup and sglang/test/runners.py call
     # it already; a bare pytest process must call it too (@call_once makes it
     # a no-op when the harness has already initialized the backend).
-    from sglang.srt.hardware_backend.npu.utils import init_npu_backend
     from sglang.srt.hardware_backend.npu.memory_pool_npu import NPUMLATokenToKVPool
-    from sglang.srt.runtime_context import get_parallel
+    from sglang.srt.hardware_backend.npu.utils import init_npu_backend
     from sglang.srt.layers.attention.dsa.dsa_npu_indexer import (
         _quantize_npu_indexer_activation,
     )
+    from sglang.srt.runtime_context import get_parallel
 
     init_npu_backend()
 
@@ -61,9 +61,7 @@ QK_ROPE_HEAD_DIM = 64
 KV_CACHE_DIM = KV_LORA_RANK + KV_LORA_RANK // 128 * 4 + QK_ROPE_HEAD_DIM * 2
 
 
-def _make_pool(
-    indexer_quant_mode=None, index_page_size=None
-) -> NPUMLATokenToKVPool:
+def _make_pool(indexer_quant_mode=None, index_page_size=None) -> NPUMLATokenToKVPool:
     # The pool reads the DCP topology from the runtime parallel context,
     # which nothing publishes in a unit test; state the single-rank
     # widths explicitly.
@@ -111,7 +109,9 @@ class TestQuantLightningIndexerOpSmoke(unittest.TestCase):
         # Single request with 8 query tokens, 64 indexer heads.
         self.num_q_tokens = 8
         self.q_bf16 = torch.randn(
-            self.num_q_tokens, N_HEADS_Q, HEAD_DIM,
+            self.num_q_tokens,
+            N_HEADS_Q,
+            HEAD_DIM,
             dtype=torch.bfloat16,
             device="npu",
         )
@@ -127,9 +127,7 @@ class TestQuantLightningIndexerOpSmoke(unittest.TestCase):
         self.seqused_k = torch.tensor(
             [self.num_k_tokens], dtype=torch.int32, device="npu"
         )
-        self.block_table = torch.tensor(
-            [[0, 1, 2]], dtype=torch.int32, device="npu"
-        )
+        self.block_table = torch.tensor([[0, 1, 2]], dtype=torch.int32, device="npu")
         torch.npu.synchronize()
 
     def _metadata(self, cu_seqlens_q, seqused_k, quant_mode=QUANT_MODE_MXFP8):
@@ -154,9 +152,7 @@ class TestQuantLightningIndexerOpSmoke(unittest.TestCase):
         # Regression guard: aclnnQuantLightningIndexerV2Metadata rejects
         # int64 cu_seqlens_q (EZ0020); int32 is required.
         with self.assertRaises(RuntimeError) as ctx:
-            self._metadata(
-                self.cu_seqlens_q.to(torch.int64), self.seqused_k
-            )
+            self._metadata(self.cu_seqlens_q.to(torch.int64), self.seqused_k)
         self.assertIn("cu_seqlens_q", str(ctx.exception))
 
     def test_full_kernel(self):

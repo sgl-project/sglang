@@ -57,7 +57,7 @@ if is_npu():
     # cann_ops_transformer here: the A3 bundle already registers overlapping
     # Torch schemas (e.g. sparse_flash_mla), and an unconditional import would
     # re-register them and break the existing BF16/INT8 indexer paths.
-    from sglang.srt.hardware_backend.npu.quantization.linear_method_npu import (
+    from sglang.srt.hardware_backend.npu.quantization.dtype_utils import (
         _get_float4_e2m1fn_x2_dtype,
     )
     from sglang.srt.hardware_backend.npu.utils import get_indexer_weight_stream
@@ -130,9 +130,7 @@ def _quantize_npu_indexer_activation(
         if quant_mode == QUANT_MODE_TOKEN_FP8:
             return (
                 torch.empty_like(x, dtype=dst_type),
-                torch.zeros(
-                    x.shape[:-1] + (1,), dtype=torch.float32, device=x.device
-                ),
+                torch.zeros(x.shape[:-1] + (1,), dtype=torch.float32, device=x.device),
             )
         if quant_mode == QUANT_MODE_MXFP4:
             return (
@@ -147,9 +145,9 @@ def _quantize_npu_indexer_activation(
             )
         return (
             torch.empty_like(x, dtype=dst_type),
-            torch.zeros(
-                x.shape[:-1] + (2, 2), dtype=torch.uint8, device=x.device
-            ).view(torch.float8_e8m0fnu),
+            torch.zeros(x.shape[:-1] + (2, 2), dtype=torch.uint8, device=x.device).view(
+                torch.float8_e8m0fnu
+            ),
         )
 
     if not (kpool_query and dst_type == torch.int8):
@@ -1386,42 +1384,42 @@ class DSANPUIndexerMixin:
                         seqused_k = actual_seq_lengths_kv.to(
                             device=k.device, dtype=torch.int32
                         )
-                        metadata = (
-                            torch.ops.cann_ops_transformer.quant_lightning_indexer_metadata(
-                                self.n_heads,
-                                1,
-                                self.head_dim,
-                                self.index_topk,
-                                quant_mode,
-                                cu_seqlens_q=cu_seqlens_q,
-                                seqused_k=seqused_k,
-                                batch_size=int(cum_q.numel()),
-                                max_seqlen_q=-1,
-                                max_seqlen_k=-1,
-                                layout_q="TND",
-                                layout_k="PA_BBND",
-                                mask_mode=3,
-                                cmp_ratio=1,
-                            )
+                        metadata = torch.ops.cann_ops_transformer.quant_lightning_indexer_metadata(
+                            self.n_heads,
+                            1,
+                            self.head_dim,
+                            self.index_topk,
+                            quant_mode,
+                            cu_seqlens_q=cu_seqlens_q,
+                            seqused_k=seqused_k,
+                            batch_size=int(cum_q.numel()),
+                            max_seqlen_q=-1,
+                            max_seqlen_k=-1,
+                            layout_q="TND",
+                            layout_k="PA_BBND",
+                            mask_mode=3,
+                            cmp_ratio=1,
                         )
                     block_table = block_table.to(torch.int32)
-                    topk_indices, _ = torch.ops.cann_ops_transformer.quant_lightning_indexer(
-                        query,
-                        past_key_states,
-                        op_weights.to(torch.float32),
-                        query_scale,
-                        pool.get_index_k_scale_buffer(layer_id),
-                        self.index_topk,
-                        quant_mode,
-                        cu_seqlens_q=cu_seqlens_q,
-                        seqused_k=seqused_k,
-                        block_table=block_table,
-                        metadata=metadata,
-                        max_seqlen_q=-1,
-                        layout_q="TND",
-                        layout_k="PA_BBND",
-                        mask_mode=3,
-                        cmp_ratio=1,
+                    topk_indices, _ = (
+                        torch.ops.cann_ops_transformer.quant_lightning_indexer(
+                            query,
+                            past_key_states,
+                            op_weights.to(torch.float32),
+                            query_scale,
+                            pool.get_index_k_scale_buffer(layer_id),
+                            self.index_topk,
+                            quant_mode,
+                            cu_seqlens_q=cu_seqlens_q,
+                            seqused_k=seqused_k,
+                            block_table=block_table,
+                            metadata=metadata,
+                            max_seqlen_q=-1,
+                            layout_q="TND",
+                            layout_k="PA_BBND",
+                            mask_mode=3,
+                            cmp_ratio=1,
+                        )
                     )
                     topk_indices = topk_indices.squeeze(1)
             else:

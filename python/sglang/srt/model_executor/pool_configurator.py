@@ -870,8 +870,8 @@ class DefaultPoolConfigurator(MemoryPoolConfigurator):
                 indexer_quant_mode = resolve_indexer_quant_mode(
                     kvc.server_args.indexer_kv_cache_dtype,
                     dtype,
-                    kpool_compressed=get_dsa_index_kpool(kvc.model_config.hf_config) > 1 \
-                        and get_dsa_index_kpool_compress(kvc.model_config.hf_config),
+                    kpool_compressed=get_dsa_index_kpool(kvc.model_config.hf_config) > 1
+                    and get_dsa_index_kpool_compress(kvc.model_config.hf_config),
                 )
                 if dtype == torch.int8 or indexer_quant_mode == QUANT_MODE_TOKEN_INT8:
                     indexer_size_per_token = ceil_div(
