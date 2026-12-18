@@ -7,7 +7,10 @@ from unittest.mock import patch
 import pytest
 import torch
 
-from sglang.srt.layers.logits_processor import LogitsMetadata, LogitsProcessor
+from sglang.srt.layers.logits_processor import (
+    LogitsMetadata,
+    LogitsProcessor,
+)
 from sglang.srt.model_executor.forward_mode import CaptureHiddenMode, ForwardMode
 from sglang.srt.model_executor.model_runner_components.attention_backend_setup import (
     configure_aux_hidden_state_capture,
@@ -48,6 +51,36 @@ def _resolve(*, is_draft_worker=False, num_layers=32, num_loops=1):
         (
             dict(return_aux_hidden_state_layer_ids=[1, 2]),
             "requires --enable-return-aux-hidden-states",
+        ),
+        (
+            dict(return_aux_hidden_state_source="layer_output_mean"),
+            "requires --enable-return-aux-hidden-states",
+        ),
+        (
+            dict(
+                enable_return_aux_hidden_states=True,
+                speculative_algorithm="DFLASH",
+                return_aux_hidden_state_layer_ids=[0, 1],
+                return_aux_hidden_state_source="invalid_source",
+            ),
+            "layer_output_mean",
+        ),
+        (
+            dict(
+                enable_return_aux_hidden_states=True,
+                speculative_algorithm="DSPARK",
+                return_aux_hidden_state_layer_ids=[0, 1],
+                return_aux_hidden_state_source="layer_output_mean",
+            ),
+            "only supported with DFLASH",
+        ),
+        (
+            dict(
+                enable_return_aux_hidden_states=True,
+                speculative_algorithm="EAGLE3",
+                return_aux_hidden_state_source="layer_output_mean",
+            ),
+            "only supported with DFLASH",
         ),
         (
             dict(enable_return_aux_hidden_states=True),
@@ -284,6 +317,107 @@ def test_last_hidden_only_under_full_aux_capture(capture_hidden_mode, with_aux):
         speculative_algorithm="EAGLE3",
     )
     assert output.last_hidden_states is None
+
+
+def test_dflash_source_rejected_on_models_without_source_kwarg():
+    with (
+        published_topology(
+            enable_return_aux_hidden_states=True,
+            speculative_algorithm="DFLASH",
+            return_aux_hidden_state_layer_ids=[0, 1],
+            return_aux_hidden_state_source="layer_output_mean",
+        ),
+        pytest.raises(
+            ValueError, match="does not support --return-aux-hidden-state-source"
+        ),
+    ):
+        configure_aux_hidden_state_capture(
+            model=_Model("set_dflash_layers_to_capture"),
+            eagle_use_aux_hidden_state=False,
+            eagle_aux_hidden_state_layer_ids=None,
+            dflash_use_aux_hidden_state=True,
+            dflash_target_layer_ids=[0, 1],
+            is_dspark=False,
+        )
+
+
+def test_dflash_source_forwarded_to_models_supporting_source_kwarg():
+    recorded = []
+
+    class _SourceAwareModel:
+        def set_dflash_layers_to_capture(self, layer_ids, *, source="post_next_hc_mix"):
+            recorded.append((list(layer_ids), source))
+
+    model = _SourceAwareModel()
+    with published_topology(
+        enable_return_aux_hidden_states=True,
+        speculative_algorithm="DFLASH",
+        return_aux_hidden_state_layer_ids=[0, 3],
+        return_aux_hidden_state_source="layer_output_mean",
+    ):
+        configure_aux_hidden_state_capture(
+            model=model,
+            eagle_use_aux_hidden_state=False,
+            eagle_aux_hidden_state_layer_ids=None,
+            dflash_use_aux_hidden_state=True,
+            dflash_target_layer_ids=[0, 3],
+            is_dspark=False,
+        )
+    assert recorded == [([0, 3], "layer_output_mean")]
+
+
+def test_qwen4_exp_dflash_aux_capture_modes_and_bounds():
+    from sglang.srt.models.qwen4_exp import (
+        Qwen4ExpForConditionalGeneration,
+        Qwen4ExpModel,
+    )
+
+    layers = [SimpleNamespace(_is_layer_to_capture=True) for _ in range(4)]
+    model_stub = Qwen4ExpModel.__new__(Qwen4ExpModel)
+    model_stub.config = SimpleNamespace(num_hidden_layers=4)
+    model_stub.layers = layers
+    model_stub.last_hc_hidden_states = torch.randn(3, 8)
+    model_stub.layers_to_capture = []
+
+    wrapper = Qwen4ExpForConditionalGeneration.__new__(Qwen4ExpForConditionalGeneration)
+    wrapper.pp_group = SimpleNamespace(is_last_rank=True)
+    object.__setattr__(wrapper, "model", model_stub)
+    wrapper.capture_aux_hidden_states = False
+
+    # Bounds checked for BOTH layer_output_mean and post_next_hc_mix.
+    for src in ("layer_output_mean", "post_next_hc_mix"):
+        with pytest.raises(ValueError, match="out of range"):
+            wrapper.set_dflash_layers_to_capture([0, 4], source=src)
+        with pytest.raises(ValueError, match="out of range"):
+            wrapper.set_dflash_layers_to_capture([-1], source=src)
+        with pytest.raises(ValueError, match="non-empty"):
+            wrapper.set_dflash_layers_to_capture([], source=src)
+
+    # Mode 1: layer_output_mean
+    wrapper.set_dflash_layers_to_capture([0, 3], source="layer_output_mean")
+    assert wrapper.capture_aux_hidden_states is True
+    assert model_stub._dflash_capture_source == "layer_output_mean"
+    assert model_stub._dflash_completed_layer_ids == (0, 3)
+    assert model_stub.capture_final_mix is False
+    assert model_stub.layers_to_capture == [0, 3]
+    assert [layer._is_layer_to_capture for layer in layers] == [
+        False,
+        False,
+        False,
+        False,
+    ]
+
+    # Mode 2 (and default): post_next_hc_mix (layer 0 -> layer 1 entry, layer 3 -> final mix)
+    wrapper.set_dflash_layers_to_capture([0, 3])
+    assert model_stub._dflash_capture_source == "post_next_hc_mix"
+    assert model_stub._dflash_completed_layer_ids == ()
+    assert model_stub.capture_final_mix is True
+    assert [layer._is_layer_to_capture for layer in layers] == [
+        False,
+        True,
+        False,
+        False,
+    ]
 
 
 if __name__ == "__main__":

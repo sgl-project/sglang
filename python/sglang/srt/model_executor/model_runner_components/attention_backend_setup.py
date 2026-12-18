@@ -64,10 +64,34 @@ def configure_aux_hidden_state_capture(
             )
         model.set_eagle3_layers_to_capture(eagle_aux_hidden_state_layer_ids)
     if dflash_use_aux_hidden_state:
+        source = get_exec().features.return_aux_hidden_state_source
         if is_dspark and hasattr(model, "set_dspark_layers_to_capture"):
+            if source is not None:
+                raise ValueError(
+                    "--return-aux-hidden-state-source is only supported with "
+                    "DFLASH auxiliary hidden state capture, not DSPARK."
+                )
             model.set_dspark_layers_to_capture(dflash_target_layer_ids)
         elif hasattr(model, "set_dflash_layers_to_capture"):
-            model.set_dflash_layers_to_capture(dflash_target_layer_ids)
+            if source is not None:
+                import inspect
+
+                params = inspect.signature(
+                    model.set_dflash_layers_to_capture
+                ).parameters
+                supports_source = "source" in params or any(
+                    p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values()
+                )
+                if not supports_source:
+                    raise ValueError(
+                        f"Model {model.__class__.__name__} does not support "
+                        f"--return-aux-hidden-state-source ({source!r})."
+                    )
+                model.set_dflash_layers_to_capture(
+                    dflash_target_layer_ids, source=source
+                )
+            else:
+                model.set_dflash_layers_to_capture(dflash_target_layer_ids)
         else:
             raise ValueError(
                 f"Model {model.__class__.__name__} implements neither "
