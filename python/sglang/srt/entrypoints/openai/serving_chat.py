@@ -130,7 +130,6 @@ from sglang.srt.entrypoints.search.web_tools import (
 from sglang.srt.environ import envs
 from sglang.srt.function_call.core_types import ToolCallItem, ToolCallParseError
 from sglang.srt.function_call.function_call_parser import FunctionCallParser
-from sglang.srt.function_call.glm47_moe_detector import Glm47MoeDetector
 from sglang.srt.function_call.json_array_parser import JsonArrayParser
 from sglang.srt.function_call.kimik3_detector import KimiK3Detector
 from sglang.srt.function_call.utils import (
@@ -224,52 +223,30 @@ class _WebSearchUsage(msgspec.Struct):
 
     def add_response(self, usage: UsageInfo | None) -> int:
         """Add a non-streaming turn's usage, returning its completion tokens."""
-        if usage is None:
-            return 0
-        self.prompt_tokens += usage.prompt_tokens or 0
-        self.completion_tokens += usage.completion_tokens or 0
-        self.reasoning_tokens += usage.reasoning_tokens or 0
-        details = usage.prompt_tokens_details
-        if details is not None:
-            self._add_prompt_details(
-                cached_tokens=details.cached_tokens,
-                image_tokens=details.image_tokens,
-                audio_tokens=details.audio_tokens,
-                video_tokens=details.video_tokens,
-            )
-        return usage.completion_tokens or 0
+        return self.add_stream_chunk(None if usage is None else usage.model_dump())
 
     def add_stream_chunk(self, usage: dict[str, Any] | None) -> int:
-        """Add a streaming turn's terminal usage, returning its completion tokens."""
+        """Add one turn's terminal usage, returning its completion tokens."""
         if usage is None:
             return 0
-        self.prompt_tokens += usage.get("prompt_tokens") or 0
         turn_completion_tokens = usage.get("completion_tokens") or 0
+        self.prompt_tokens += usage.get("prompt_tokens") or 0
         self.completion_tokens += turn_completion_tokens
         completion_details = usage.get("completion_tokens_details") or {}
-        self.reasoning_tokens += completion_details.get("reasoning_tokens") or 0
+        self.reasoning_tokens += (
+            completion_details.get("reasoning_tokens")
+            or usage.get("reasoning_tokens")
+            or 0
+        )
         prompt_details = usage.get("prompt_tokens_details")
         if prompt_details is not None:
-            self._add_prompt_details(
-                cached_tokens=prompt_details.get("cached_tokens"),
-                image_tokens=prompt_details.get("image_tokens"),
-                audio_tokens=prompt_details.get("audio_tokens"),
-                video_tokens=prompt_details.get("video_tokens"),
+            self.cached_tokens = (self.cached_tokens or 0) + (
+                prompt_details.get("cached_tokens") or 0
             )
+            self.image_tokens += prompt_details.get("image_tokens") or 0
+            self.audio_tokens += prompt_details.get("audio_tokens") or 0
+            self.video_tokens += prompt_details.get("video_tokens") or 0
         return turn_completion_tokens
-
-    def _add_prompt_details(
-        self,
-        *,
-        cached_tokens: int | None,
-        image_tokens: int | None,
-        audio_tokens: int | None,
-        video_tokens: int | None,
-    ) -> None:
-        self.cached_tokens = (self.cached_tokens or 0) + (cached_tokens or 0)
-        self.image_tokens += image_tokens or 0
-        self.audio_tokens += audio_tokens or 0
-        self.video_tokens += video_tokens or 0
 
     def to_usage_info(self) -> UsageInfo:
         return UsageProcessor.calculate_token_usage(
@@ -277,9 +254,9 @@ class _WebSearchUsage(msgspec.Struct):
             completion_tokens=self.completion_tokens,
             reasoning_tokens=self.reasoning_tokens,
             cached_tokens=(
-                PromptTokensDetails(cached_tokens=self.cached_tokens)
-                if self.cached_tokens is not None
-                else None
+                None
+                if self.cached_tokens is None
+                else PromptTokensDetails(cached_tokens=self.cached_tokens)
             ),
             image_tokens=self.image_tokens,
             audio_tokens=self.audio_tokens,
@@ -787,18 +764,20 @@ class OpenAIServingChat(OpenAIServingBase):
         self, request: ChatCompletionRequest, raw_request: Request | None
     ) -> ORJSONResponse | None:
         """The error response for a request web search cannot serve, else None."""
-        if self.web_search_backend is None:
-            return self.create_error_response(MISSING_BACKEND_ERROR)
-        if not self.tool_call_parser:
-            return self.create_error_response(MISSING_TOOL_PARSER_ERROR)
-        if get_disagg().disaggregation_mode != "null":
-            return self.create_error_response(
-                "web_search_options is not supported with prefill-decode disaggregation"
-            )
-        if request.n and request.n > 1:
-            return self.create_error_response(
-                "web_search_options is only supported with n=1"
-            )
+        for unservable, message in (
+            (self.web_search_backend is None, MISSING_BACKEND_ERROR),
+            (not self.tool_call_parser, MISSING_TOOL_PARSER_ERROR),
+            (
+                get_disagg().disaggregation_mode != "null",
+                "web_search_options is not supported with prefill-decode disaggregation",
+            ),
+            (
+                bool(request.n and request.n > 1),
+                "web_search_options is only supported with n=1",
+            ),
+        ):
+            if unservable:
+                return self.create_error_response(message)
         if request.input_ids is not None:
             return self.create_error_response(
                 "web_search_options cannot be combined with input_ids: the "
@@ -830,11 +809,8 @@ class OpenAIServingChat(OpenAIServingBase):
     def _web_search_per_generation_field(
         request: ChatCompletionRequest, raw_request: Request | None
     ) -> str | None:
-        """The requested per-generation echo the hidden web turns cannot serve.
-
-        The token ids count as asked for by the x-sglext header or the server
-        default too, which _convert_to_internal_request applies only later.
-        """
+        """The requested per-generation echo the hidden web turns cannot serve;
+        the header and the server default count, applied only at conversion."""
         headers = raw_request.headers if raw_request is not None else {}
         serving = get_serving()
         asked = {
@@ -911,7 +887,7 @@ class OpenAIServingChat(OpenAIServingBase):
         tokens: _WebTokenBudget,
         rid: str | None,
     ) -> ChatCompletionRequest:
-        """Build the chat request for a continuation turn of the web tool loop."""
+        """The chat request a continuation turn of the web tool loop runs."""
         session = request._web_tools
         # The built-ins stay declared even on a wrap-up turn that hides them
         # from the prompt: a parser that meets a name it does not know leaks
@@ -925,13 +901,13 @@ class OpenAIServingChat(OpenAIServingBase):
             # Every turn answers the one public request, so cancelling it by
             # the id the caller holds reaches whichever turn is generating.
             "rid": rid,
+            # The floor is on the whole answer: a turn cannot be asked for more
+            # than its ceiling, which SamplingParams.verify rejects outright.
+            "min_tokens": tokens.remaining_min_tokens,
         }
         if tokens.remaining_tokens is not None:
             updates["max_completion_tokens"] = tokens.remaining_tokens
             updates["max_tokens"] = None
-            # The floor is on the whole answer: a turn cannot be asked for more
-            # than its ceiling, which SamplingParams.verify rejects outright.
-            updates["min_tokens"] = tokens.remaining_min_tokens
         turn_request = request.model_copy(update=updates)
         if not allow_builtins:
             # With no caller tools, tool_choice="none" already renders no tool
@@ -953,11 +929,8 @@ class OpenAIServingChat(OpenAIServingBase):
         allow_builtins: bool,
         tokens: _WebTokenBudget,
     ) -> tuple[GenerateReqInput, ChatCompletionRequest]:
-        """The request pair turn ``turn`` generates from.
-
-        Turn 0 is the one the base handler already converted; a continuation
-        turn is converted the way OpenAIServingBase converts a request.
-        """
+        """The request pair turn ``turn`` generates from; turn 0 is the one the
+        base handler already converted."""
         if turn == 0:
             return adapted_request, request
         turn_request = self._web_turn_request(
@@ -1085,8 +1058,7 @@ class OpenAIServingChat(OpenAIServingBase):
         """Renames a client call whose id numbers the hidden web calls too.
 
         Kimi-K2 ids carry the call's ordinal in the conversation, which the
-        caller replays without the turns it never saw; None for every other
-        parser, whose ids are opaque.
+        caller replays without the turns it never saw; None elsewhere.
         """
         if self.tool_call_parser != "kimi_k2":
             return None
@@ -1266,9 +1238,8 @@ class OpenAIServingChat(OpenAIServingBase):
                                 end_usage = choice["usage"]
 
                         delta = choice.get("delta") or {}
-                        # StreamDelta always serializes reasoning_content, so a
-                        # delta carrying nothing reaches us as
-                        # {"reasoning_content": null} on every wire but K3.
+                        # StreamDelta always serializes reasoning_content, so an
+                        # empty delta reaches us as {"reasoning_content": null}.
                         if not any(value is not None for value in delta.values()):
                             continue
 
@@ -1289,8 +1260,7 @@ class OpenAIServingChat(OpenAIServingBase):
                         internal_content = choice.get("internal_content")
                         if delta.get("tool_calls"):
                             # A held-back opening carries this frame's token
-                            # ids, which are released with the delta they
-                            # belong to rather than with the frame holding it.
+                            # ids, released with the delta they belong to.
                             visible_calls, internal_content = tool_calls.feed(
                                 delta["tool_calls"], internal_content=internal_content
                             )
@@ -1374,10 +1344,11 @@ class OpenAIServingChat(OpenAIServingBase):
             ),
         )
         if session.client_include_usage:
+            # Empty choices array as per OpenAI spec.
             usage_chunk = ChatCompletionStreamResponse(
                 id=stream_id,
                 created=created,
-                choices=[],  # Empty choices array as per OpenAI spec
+                choices=[],
                 model=request.model,
                 usage=final_usage,
             )
@@ -1743,12 +1714,9 @@ class OpenAIServingChat(OpenAIServingBase):
         return "chatcmpl-"
 
     def _prompt_tools(self, request: ChatCompletionRequest) -> list[dict] | None:
-        """The tools the chat template renders.
-
-        This can be a subset of ``request.tools``, which drives tool-call
-        parsing instead: a web-search wrap-up turn hides the built-in tools
-        whose calls it still has to parse, and muse renders its own list.
-        """
+        """The tools the chat template renders, which can be a subset of
+        ``request.tools``: those drive tool-call parsing instead, as a
+        web-search wrap-up turn needs for the built-ins it must swallow."""
         if not isinstance(request.tool_choice, str):
             return [
                 item.model_dump()
@@ -2671,11 +2639,14 @@ class OpenAIServingChat(OpenAIServingBase):
                 self._reasoning_detector.think_end_token,
             )
         )
+        full_assistant_constraint = parser.uses_full_assistant_constraint()
         key = None
         # Unconstrained automatic choice, the common case, stays unkeyed so it
         # never pays for the key.
         if not template_parser and (
-            request.tool_choice != "auto" or parser.constrains_auto_tool_choice()
+            request.tool_choice != "auto"
+            or parser.constrains_auto_tool_choice()
+            or full_assistant_constraint
         ):
             key = tool_call_constraint_key(
                 tool_call_parser=self.tool_call_parser,
@@ -2685,6 +2656,7 @@ class OpenAIServingChat(OpenAIServingBase):
                 parallel_tool_calls=request.parallel_tool_calls,
                 thinking_mode=thinking_mode,
                 stripped_excludes=stripped_excludes,
+                full_assistant_constraint=full_assistant_constraint,
             )
         if key is not None:
             cached = self._tool_call_constraint_cache.get(key)
@@ -3122,45 +3094,30 @@ class OpenAIServingChat(OpenAIServingBase):
         tool_call_constraint = None
         template_tool_parser = None
         tool_call_stop = None
-
-        # A grammar reaching its terminal state ends generation regardless of
-        # `ignore_eos`, so only install it when the request allows tool calls.
-        glm_constraint = (
-            FunctionCallParser.ToolCallParserEnum.get(self.tool_call_parser)
-            is Glm47MoeDetector
-            and envs.SGLANG_ENABLE_GLM47_FULL_ASSISTANT_CONSTRAINT.get()
-            and bool(effective_tools)
-            and request.tool_choice != "none"
-            and not any(tool.function.strict for tool in effective_tools)
-        )
-        if glm_constraint:
-            enable_thinking = (request.chat_template_kwargs or {}).get(
-                "enable_thinking"
-            )
-            parser = FunctionCallParser(effective_tools, self.tool_call_parser)
-            tool_call_constraint = parser.get_structure_constraint(
-                request.tool_choice,
-                parallel_tool_calls=request.parallel_tool_calls,
-                thinking_mode=(
-                    True if enable_thinking is None else bool(enable_thinking)
-                ),
-            )
-
-        required_parsed_natively = glm_constraint
+        required_parsed_natively = False
         kimi_k3_tool_grammar = (
             self.chat_encoding_spec == "kimi_k3" and self.tool_call_parser == "kimi_k3"
         )
         if effective_tools and request.tool_choice != "none":
-            if self.tool_call_parser and not glm_constraint:
+            if self.tool_call_parser:
                 parser = FunctionCallParser(
                     effective_tools,
                     self.tool_call_parser,
                     tokenizer=self.tokenizer_manager.tokenizer,
                 )
+                if parser.uses_full_assistant_constraint():
+                    enable_thinking = (request.chat_template_kwargs or {}).get(
+                        "enable_thinking"
+                    )
+                    constraint_thinking_mode = (
+                        True if enable_thinking is None else bool(enable_thinking)
+                    )
+                else:
+                    constraint_thinking_mode = xgrammar_reasoning
                 tool_call_constraint = self._tool_call_constraint(
                     request,
                     parser,
-                    thinking_mode=xgrammar_reasoning,
+                    thinking_mode=constraint_thinking_mode,
                     allow_auto_structural_tag=(
                         self.tokenizer_manager.config_value("grammar_backend")
                         == "xgrammar"

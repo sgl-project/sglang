@@ -221,7 +221,7 @@ Notes:
     - rank 0: `numactl -C 0-95 -m 0-2`
     - rank 1: `numactl -C 96-191 -m 3-5`
 
-    Please beware that with SGLANG_CPU_OMP_THREADS_BIND set,
+    Please beware that with `SGLANG_CPU_OMP_THREADS_BIND` set,
     the available memory amounts of the ranks may not be determined in prior.
     You may need to set proper `--max-total-tokens` to avoid the out-of-memory error.
 
