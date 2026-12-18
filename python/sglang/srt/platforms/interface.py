@@ -22,6 +22,7 @@ from sglang.srt.platforms.device_mixin import DeviceMixin, PlatformEnum
 if TYPE_CHECKING:
     import torch
 
+    from sglang.srt.configs.model_config import ModelConfig
     from sglang.srt.layers.moe.expert_executor import MoeExpertExecutorContext
     from sglang.srt.layers.quantization.base_config import QuantizationConfig
     from sglang.srt.managers.io_struct import ProfileReq
@@ -110,6 +111,29 @@ class SRTPlatform(DeviceMixin):
         """Apply platform-specific default values to server arguments.
 
         Called after ServerArgs is parsed.
+        """
+        pass
+
+    def apply_model_server_args_defaults(
+        self, server_args, model_config: ModelConfig
+    ) -> None:
+        """Assign the server arguments this platform requires for ``model_config``.
+
+        Called right after the model-specific adjustments, so an assignment
+        replaces a model-derived value. When it replaces a value the operator
+        set explicitly, the platform's value is kept and a warning is logged.
+        Later resolution steps can still change these values; check final values
+        in ``validate_model_server_args``.
+        """
+        pass
+
+    def validate_model_server_args(
+        self, server_args, model_config: ModelConfig
+    ) -> None:
+        """Raise ``ValueError`` for resolved server arguments this platform cannot serve.
+
+        Called after resolution has finalized every value; ``server_args`` is a
+        read-only view.
         """
         pass
 
