@@ -124,6 +124,13 @@ _L44_KV_CAST_IN_PREPARE = os.environ.get("SGLANG_Q38_QSA_KV_CAST_IN_PREPARE", "0
 # SGLANG_Q38_QSA_KV_CAST_IN_PREPARE); draft extend writes them with one E4M3 cast write instead of 2 casts + store.
 _L44_ELFOLD = os.environ.get("SGLANG_L44_ELFOLD", "0") == "1"
 _L44_ELFOLD_LOGGED = set()
+# SGLANG_Q38_PREFILL_KV_CASTSTORE=1 (PKERN8 KV1, default off): target prefill (EXTEND / MIXED) BF16 k/v go into
+# the FP8 pool through one cast write (pool_decode.write_kv_e4m3_rows) instead of two casts + store_cache; bitwise.
+_PF_CASTSTORE = os.environ.get("SGLANG_Q38_PREFILL_KV_CASTSTORE", "0") == "1"
+
+
+def _pf_caststore_on() -> bool:
+    return _PF_CASTSTORE
 
 
 def _l44_elfold_once(part, rows):
@@ -2635,7 +2642,8 @@ class QwenSparseAttnBackend(AttentionBackend):
                 union_output = self._qsa_draft_extend_union(q, k, v, layer, forward_batch, topk_indices)
                 if union_output is not None:
                     return union_output
-            if not (_L44_ELFOLD and self._l44_elfold_store(k, v, layer, forward_batch)):
+            if not ((_L44_ELFOLD or _PF_CASTSTORE)
+                    and self._l44_elfold_store(k, v, layer, forward_batch)):
                 self.kv_layers.layer(layer.layer_id).store(
                     layer, forward_batch.out_cache_loc, k, v
                 )
@@ -2817,8 +2825,10 @@ class QwenSparseAttnBackend(AttentionBackend):
         (_qsa_write_new_kv_e4m3, checked equal to torch's cast) instead of two casts + store_kvcache.
         False keeps the stock store."""
         loc = forward_batch.out_cache_loc
+        mode = forward_batch.forward_mode
+        prefill = mode.is_extend_or_draft_extend_or_mixed() and _pf_caststore_on()
         if not (
-            forward_batch.forward_mode.is_draft_extend_v2()
+            (prefill or (_L44_ELFOLD and mode.is_draft_extend_v2()))
             and self._fused_kv_pool_eligible
             and k is not None
             and v is not None
@@ -2852,6 +2862,14 @@ class QwenSparseAttnBackend(AttentionBackend):
             flat.append(t.as_strided((rows, heads * dim), (t.stride(0), 1)))
         if not qsa_pool_decode.write_new_kv_e4m3_ok(kc, vc):
             return False
+        if prefill:
+            if (heads * dim) & (heads * dim - 1):
+                return False
+            qsa_pool_decode.write_kv_e4m3_rows(kc, vc, flat[0], flat[1], loc, rows, heads * dim)
+            if "prefill" not in _L44_ELFOLD_LOGGED:
+                _L44_ELFOLD_LOGGED.add("prefill")
+                logger.info("Q38_PREFILL_KV_CASTSTORE engaged rows=%d width=%d", rows, heads * dim)
+            return True
         qsa_pool_decode._qsa_write_new_kv_e4m3[(rows, heads)](
             kc, vc, flat[0], flat[1], loc, flat[0].stride(0), flat[1].stride(0), heads, dim, False,
             num_warps=1,

@@ -165,6 +165,30 @@ def write_new_kv_e4m3(k_cache, v_cache, nk, nv, loc, rows, kv_heads, dim, pdl, p
 
 
 @triton.jit
+def _qsa_write_kv_e4m3_rows(K, V, NK, NV, LOC, NK_STRIDE, NV_STRIDE, ROWS, W: tl.constexpr, BR: tl.constexpr):
+    # Prefill-size _qsa_write_new_kv_e4m3: BR rows x all heads per program, the same cast and the same
+    # slot-0 skip as store_cache (PKERN8 kv1: bitwise to the stock casts + store_cache, 63 -> 13 us at 32K rows).
+    r = tl.program_id(0) * BR + tl.arange(0, BR)
+    rm = r < ROWS
+    c = tl.arange(0, W)
+    slot = tl.load(LOC + r, mask=rm, other=0).to(tl.int64)
+    r64 = r.to(tl.int64)
+    lm = rm[:, None]
+    sm = (rm & (slot != 0))[:, None]
+    k = tl.load(NK + r64[:, None] * NK_STRIDE + c[None, :], mask=lm).to(tl.float32).to(K.dtype.element_ty)
+    v = tl.load(NV + r64[:, None] * NV_STRIDE + c[None, :], mask=lm).to(tl.float32).to(V.dtype.element_ty)
+    tl.store(K + slot[:, None] * W + c[None, :], k, mask=sm)
+    tl.store(V + slot[:, None] * W + c[None, :], v, mask=sm)
+
+
+def write_kv_e4m3_rows(k_cache, v_cache, nk, nv, loc, rows, width):
+    """_qsa_write_kv_e4m3_rows for [rows, width] BF16 nk/nv (unit last stride) into the FP8 pool."""
+    _qsa_write_kv_e4m3_rows[(triton.cdiv(rows, 8),)](
+        k_cache, v_cache, nk, nv, loc, nk.stride(0), nv.stride(0), rows, width, 8, num_warps=4
+    )
+
+
+@triton.jit
 def _qsa_pool_splitk(
     Q,
     K,
