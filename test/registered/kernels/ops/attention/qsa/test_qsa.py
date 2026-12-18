@@ -9,6 +9,7 @@ from sglang.kernels.ops.attention import qwen38_qsa_sm121_varlen
 from sglang.srt.configs.qwen4_exp import Qwen4ExpConfig
 from sglang.srt.layers.attention import qwen_sparse_attn_backend as qsa_backend_module
 from sglang.srt.layers.attention.qsa import qsa_indexer as qsa_indexer_module
+from sglang.srt.layers.attention.qsa import sparse_attn as sparse_attn_module
 from sglang.srt.layers.attention.qsa.config import QSAProfile
 from sglang.srt.layers.attention.qsa.kernel import (
     expand_qsa_block_indices,
@@ -2082,6 +2083,24 @@ def test_qsa_prefill_kv_packing(
     expected = reference(replay_ids)
     graph.replay()
     torch.testing.assert_close(attend(*captured), expected, rtol=0, atol=0)
+
+
+@pytest.mark.parametrize(
+    ("gfx95", "total_q", "expected"),
+    [
+        (True, 64, (64, 4, 2)),
+        (True, 256, (64, 2, 3)),
+        (True, 16384, (32, 1, 3)),
+        (False, 64, (64, 8, 2)),
+        (False, 16384, (16, 1, 2)),
+    ],
+)
+def test_qsa_chunk_prefill_tile_config_is_gfx95_only(
+    monkeypatch, gfx95, total_q, expected
+):
+    monkeypatch.setattr(sparse_attn_module, "is_gfx95_supported", lambda: gfx95)
+    monkeypatch.setattr(torch.cuda, "get_device_name", lambda *_: "NVIDIA L20")
+    assert sparse_attn_module._get_chunk_config(total_q) == expected
 
 
 @pytest.mark.parametrize("two_entries_per_request", [False, True])
