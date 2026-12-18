@@ -16,6 +16,7 @@
 #include <sgl_kernel/runtime.cuh>
 #include <sgl_kernel/type.cuh>
 #include <sgl_kernel/utils.cuh>
+#include <sgl_kernel/warp.cuh>
 
 #include <hip/hip_fp16.h>
 #include <hip/hip_runtime.h>
@@ -94,12 +95,7 @@ __device__ __forceinline__ uint32_t order_bin_fast(float x) {
 // block holds fewer than LG_TOPK elements of the row.)  Bins below it are skipped by every block, so their global
 // counts stay partial: only n4's hierarchical threshold reads ghist, and it never looks there.
 __device__ __forceinline__ uint32_t lg_wave_suffix_sum(uint32_t v, int lane) {
-#pragma unroll
-  for (int o = 1; o < 64; o <<= 1) {
-    const uint32_t t = __shfl_down(v, o, 64);
-    v += (lane + o < 64) ? t : 0u;
-  }
-  return v;
+  return device::warp::inclusive_sum<64, 64, 1>(v, static_cast<uint32_t>(lane));
 }
 
 // The gate: n4's j predicate on this block's coarse counts, held one bin per lane; LG_CBINS (flush nothing) when the
