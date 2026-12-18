@@ -16,6 +16,12 @@ register_amd_ci(est_time=30, suite="base-b-test-1-gpu-small-amd-mi35x")
 @unittest.skipUnless(torch.version.hip and torch.cuda.is_available(), "Requires ROCm")
 class TestAiterGemma4WindowBoundary(unittest.TestCase):
     def test_backend_paths(self):
+        self._check_backend_paths(torch.bfloat16)
+
+    def test_fp8_kv_backend_paths(self):
+        self._check_backend_paths(aiter_backend.fp8_dtype)
+
+    def _check_backend_paths(self, kv_dtype):
         page, seq, dim = 32, 1056, 256
         qheads, kvheads = 32, 16
         distances = (1022, 1023, 1024)
@@ -31,6 +37,8 @@ class TestAiterGemma4WindowBoundary(unittest.TestCase):
             k[i * pages + block, offset, :, 0] = 32
             v[i * pages + block, offset] = 1
 
+        k, v = k.to(kv_dtype), v.to(kv_dtype)
+
         backend = aiter_backend.AiterAttnBackend.__new__(aiter_backend.AiterAttnBackend)
         backend.page_size = page
         backend.token_to_kv_pool = SimpleNamespace(
@@ -39,7 +47,11 @@ class TestAiterGemma4WindowBoundary(unittest.TestCase):
             )
         )
         backend.use_mla = False
-        backend.input_dtype = backend.kv_cache_dtype = torch.bfloat16
+        backend.input_dtype = torch.bfloat16
+        backend.kv_cache_dtype = kv_dtype
+        backend.q_scale = backend.k_scale = backend.v_scale = torch.ones(
+            1, device="cuda"
+        )
         backend.kv_cache_is_vectorized_5d = False
         backend.use_triton_unified_attention = True
         backend.muse_reuse_extend_metadata = True
@@ -61,10 +73,16 @@ class TestAiterGemma4WindowBoundary(unittest.TestCase):
             qk_head_dim=dim,
             v_head_dim=dim,
             scaling=dim**-0.5,
+            k_scale=None,
+            v_scale=None,
         )
         for mode, lengths, model_type in (
             (ForwardMode.EXTEND, (64, 64, 64), "gemma4"),
             (ForwardMode.DECODE, (1, 1, 1), "gemma4"),
+            (ForwardMode.EXTEND, (64, 64, 64), "gemma4_unified"),
+            (ForwardMode.DECODE, (1, 1, 1), "gemma4_unified"),
+            (ForwardMode.EXTEND, (64, 64, 64), "gemma4_unified_text"),
+            (ForwardMode.DECODE, (1, 1, 1), "gemma4_unified_text"),
             (ForwardMode.TARGET_VERIFY, (4, 4, 4), "gemma4_text"),
             (ForwardMode.DRAFT_EXTEND_V2, (1, 3, 2), "gemma4_assistant"),
         ):
@@ -101,7 +119,7 @@ class TestAiterGemma4WindowBoundary(unittest.TestCase):
                 else backend.forward_extend
             )
             for left, values in ((1023, (1, 1, 0)), (-1, (1, 1, 1))):
-                with self.subTest(mode=mode, window=left):
+                with self.subTest(model_type=model_type, mode=mode, window=left):
                     layer.sliding_window_size = left
                     out = forward(q, None, None, layer, batch, save_kv_cache=False)
                     observed = out.reshape_as(q)[ends]

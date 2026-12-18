@@ -793,8 +793,15 @@ def _pad_mha_prefill_kv_indices(kv_indices: torch.Tensor) -> torch.Tensor:
 def _unified_attention_left_window(
     left_distance: int, model_type: Optional[str]
 ) -> tuple[int, int]:
-    if model_type in ("gemma4", "gemma4_text", "gemma4_assistant"):
-        # Gemma 4 has already converted the token count to an inclusive distance.
+    # AITER unified attention takes an inclusive left distance. Gemma 4
+    # passes that distance already, while other models pass a token count.
+    if model_type in (
+        "gemma4",
+        "gemma4_text",
+        "gemma4_assistant",
+        "gemma4_unified",
+        "gemma4_unified_text",
+    ):
         return (left_distance, 0)
     return (left_distance - 1, 0)
 
