@@ -102,6 +102,8 @@ def _moe_dependencies(ep_size, ep_rank, *, redundant=0, shared_tp=None):
         patch.object(ergo_mod._lin, "ColumnParallelLinear") as up,
         patch.object(ergo_mod._lin, "RowParallelLinear") as down,
     ):
+        experts.return_value.dispatcher = types.SimpleNamespace()
+        experts.return_value.use_flashinfer_mxfp4_moe = False
         yield experts, up, down
 
 
@@ -119,6 +121,8 @@ def _stand_in_ergo_model(
 ):
     """Lightweight ErgoForCausalLM + ErgoMoEFeedForward stand-in for CPU loading tests."""
     ex = nn.Module()
+    ex.dispatcher = types.SimpleNamespace()
+    ex.use_flashinfer_mxfp4_moe = False
     ex.num_local_experts = n_loc
     ex.quant_method = quant_method
     ex.params_dtype = torch.bfloat16
@@ -669,7 +673,9 @@ class TestErgoExpertLocation(CustomTestCase):
                 self.lid = lid
                 self.attention_norm = lambda x: x
 
-            def forward(self, res, hidden, next_norm, positions, forward_batch):
+            def forward(
+                self, res, hidden, next_norm, positions, forward_batch, *, seq_shard
+            ):
                 seen_layers.append(("run", self.lid))
                 return res, hidden
 
@@ -692,7 +698,12 @@ class TestErgoExpertLocation(CustomTestCase):
             return_value=_FakeRecorder(),
         ):
             model.forward(
-                input_ids=None, positions=None, forward_batch=None, input_embeds=embeds
+                input_ids=None,
+                positions=None,
+                forward_batch=types.SimpleNamespace(
+                    forward_mode=ergo_mod.ForwardMode.DECODE
+                ),
+                input_embeds=embeds,
             )
 
         self.assertEqual(
