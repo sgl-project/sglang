@@ -34,7 +34,7 @@ const migrated = [...configs.values()].filter((config) =>
 );
 
 test("every diffusion model uses one shared builder before model capabilities", () => {
-  const models = pages.filter((path) => readFileSync(path, "utf8").includes("<DiffusionModelTags"));
+  const models = pages.filter((path) => readFileSync(path, "utf8").includes("## 1. Quick start"));
   assert.ok(models.length >= 29);
   for (const page of models) {
     const content = readFileSync(page, "utf8");
@@ -47,6 +47,38 @@ test("every diffusion model uses one shared builder before model capabilities", 
     assert.doesNotMatch(content, /snippets\/diffusion\/[^'"\n]*-deployment\.jsx|Interactive Command Generator/, page);
   }
   assert.ok(!walk(join(docs, "src/snippets/diffusion")).some((path) => path.endsWith("-deployment.jsx")));
+});
+
+test("action quick starts pair checkpoints with matching observations", () => {
+  const pi = get("OpenPI/Pi0.5.mdx");
+  const flux = get("FLUX/FLUX-3-Action.mdx");
+  const praxis = get("Runway/Praxis-1.mdx");
+  for (const [config, weights, model, cameras, state] of [
+    [pi, "base", "lerobot/pi05_base", ["base_0_rgb", "left_wrist_0_rgb", "right_wrist_0_rgb"], "[0.0] * 32"],
+    [pi, "libero", "lerobot/pi05_libero_base", ["image", "image2"], "[0.0] * 8"],
+    [flux, "base", "black-forest-labs/flux-3-action-droid", ["wrist", "left", "right"], "[0.0] * 8"],
+    [praxis, "droid", "runwayml/praxis-1-droid-lerobot", ["exterior", "wrist"], "[arm]"],
+    [praxis, "yam", "runwayml/praxis-1-yam-lerobot", ["exterior", "wrist_left", "wrist_right"], "[arm + arm]"],
+  ]) {
+    const result = resolve(config, { weights });
+    assert.ok(result.flags.includes(`--model-path ${model}`));
+    assert.ok(result.flags.includes("--model-type diffusion"));
+    assert.deepEqual(result.builder.errors, []);
+    assert.deepEqual(result.builder.verification, { serve: "unverified", request: "unverified" });
+    assert.ok(resolve(config, { weights, gpus_per_node: 2 }).builder.errors.length);
+    const request = curl(config, { weights });
+    assert.match(request, /\/v1\/actions\/generations/);
+    assert.deepEqual(JSON.parse(request.match(/^cameras = (.+)$/m)[1]), cameras);
+    assert.ok(request.includes(`state = ${state}\n`));
+    const metadata = { weights, request_type: "metadata" };
+    assert.match(curl(config, metadata), /\/v1\/actions\/metadata$/);
+    assert.deepEqual(resolve(config, metadata).flags, result.flags);
+  }
+  for (const weights of ["base", "fp8r", "gd", "gd-fp8r", "sd", "sd-fp8r"]) {
+    const flags = resolve(flux, { weights }).flags.filter((flag) => flag.startsWith("--model-variant"));
+    assert.deepEqual(flags, weights === "base" ? [] : [`--model-variant ${weights}`]);
+    assert.equal(curl(flux, { weights }), curl(flux));
+  }
 });
 
 test("server builder has a footer link to the CLI reference", () => {
@@ -71,9 +103,14 @@ test("migrated recipes retain unverified status, valid scopes and editable ports
     for (const recipe of config.commandBuilder.resource.verifiedRecipes) {
       const result = resolve(config, { ...recipe, topology_mode: "manual" });
       assert.deepEqual(result.builder.errors, [], config.modelName + " " + recipe.hw);
-      assert.equal(recipe.unverified, true);
-      assert.equal(result.verified, false);
-      assert.deepEqual(result.builder.verification, { serve: "unverified", request: "unverified" });
+      if (recipe.id.endsWith("-documented")) {
+        assert.equal(recipe.unverified, true);
+        assert.equal(result.verified, false);
+        assert.deepEqual(result.builder.verification, { serve: "unverified", request: "unverified" });
+      } else {
+        assert.equal(result.verified, true);
+        assert.deepEqual(result.builder.verification, { serve: "verified", request: "verified" });
+      }
       assert.equal(result.flags.filter((flag) => flag.startsWith("--port ")).length, 1);
       assert.ok(result.flags.includes("--port {{PORT}}"));
       assert.equal(config.placeholders.PORT.default, config.placeholders.CURL_PORT.default);
@@ -581,6 +618,53 @@ test("structured prompts and realtime protocols remain model-specific", () => {
   assert.ok(JSON.parse(fal.prompt).compositional_deconstruction.elements.length);
   assert.equal(fal.preset, undefined);
   assert.equal(body(ideogram).preset, "V4_QUALITY_48");
+  for (const [checkpoint, suffix] of [["dev46", ""], ["dev46fp8", "-fp8"], ["dev46nf4", "-nf4"]]) {
+    const request = body(ideogram, { checkpoint });
+    assert.equal(request.model, "ideogram-ai/Ideogram-4.6-dev" + suffix);
+    assert.equal(request.preset, undefined);
+    const editCurl = curl(ideogram, { hw: "rtx5090", checkpoint, mode: "edit" });
+    assert.match(editCurl, /\/v1\/images\/edits/);
+    assert.match(editCurl, /image=@\{\{IMAGE_PATH\}\}/);
+    assert.match(editCurl, /image=@\{\{IMAGE_PATH_2\}\}/);
+    for (const mode of ["t2i", "edit"]) {
+      const rtx = resolve(ideogram, { hw: "rtx5090", checkpoint, mode });
+      assert.equal(rtx.verified, true);
+      assert.deepEqual(rtx.builder.errors, []);
+      if (checkpoint === "dev46") {
+        assert.ok(rtx.flags.includes("--component-residency dit=resident text_encoder=layerwise-offload vae=resident"));
+      } else if (checkpoint === "dev46fp8") {
+        assert.ok(rtx.env.includes("SGLANG_DIFFUSION_FP8_WEIGHT_DEQUANT_CACHE=0"));
+        assert.ok(rtx.flags.includes("--component-residency all=resident"));
+      } else {
+        assert.ok(rtx.flags.includes("--component-residency all=resident"));
+      }
+    }
+  }
+  assert.ok(resolve(ideogram, { hw: "rtx5090", checkpoint: "nf4", mode: "edit" }).builder.errors.length);
+  const gpuLimit = ideogram.commandBuilder.resource.limits.gpus_per_node;
+  assert.equal(gpuLimit.disabledWhen(selection(ideogram, { hw: "rtx5090", checkpoint: "dev46" })), false);
+  assert.equal(gpuLimit.disabledWhen(selection(ideogram, { hw: "rtx5090", checkpoint: "dev46fp8" })), false);
+  assert.equal(gpuLimit.disabledWhen(selection(ideogram, { hw: "rtx5090", checkpoint: "dev46nf4" })), true);
+  assert.equal(gpuLimit.disabledWhen(selection(ideogram, { hw: "h200", checkpoint: "dev46" })), true);
+  for (const checkpoint of ["dev46", "dev46fp8"]) {
+    for (const mode of ["t2i", "edit"]) {
+      const tp2 = resolve(ideogram, { hw: "rtx5090", gpus_per_node: 2, checkpoint, mode });
+      assert.equal(tp2.verified, true);
+      assert.deepEqual(tp2.builder.errors, []);
+      assert.ok(tp2.flags.includes("--num-gpus 2"));
+      assert.ok(tp2.flags.includes("--tp-size 2"));
+      assert.ok(tp2.flags.includes("--component-residency all=resident"));
+      if (checkpoint === "dev46fp8") assert.ok(tp2.env.includes("SGLANG_DIFFUSION_FP8_WEIGHT_DEQUANT_CACHE=0"));
+    }
+  }
+  assert.ok(resolve(ideogram, { hw: "rtx5090", gpus_per_node: 2, checkpoint: "dev46nf4" }).builder.errors.length);
+  assert.ok(resolve(ideogram, { hw: "h200", gpus_per_node: 2, checkpoint: "dev46" }).builder.errors.length);
+  assert.ok(
+    resolve(ideogram, {
+      hw: "rtx5090", gpus_per_node: 2, checkpoint: "dev46",
+      topology_mode: "manual", tp_size: 1, ulysses_degree: 2, ring_degree: 1,
+    }).builder.errors.length,
+  );
   const lingbot = JSON.parse(body(get("/LingBot-Video/LingBot-Video-MoE.mdx")).prompt);
   assert.ok(lingbot.prominent_elements[0].actions.length);
   for (const suffix of ["/LingBot-World/LingBot-World.mdx", "/LingBot-World/LingBot-World-2.0.mdx"])
@@ -593,7 +677,7 @@ test("structured prompts and realtime protocols remain model-specific", () => {
 
 test("Motubrain 2.0 VLA builder preserves locked single-GPU limits, MXFP8 gating, and quoted paths", async () => {
   const page = readFileSync(join(docs, "cookbook/diffusion/GensPI/Motubrain-2.0.mdx"), "utf8")
-  assert.match(page, /<DiffusionModelTags\s+tags=\{\[/)
+  assert.match(page, /href="\/cookbook\/browse\/by-modality\?tag=wam">WAM</)
   assert.ok(page.indexOf("## 1. Quick start") < page.indexOf("<Deployment config={config} />"))
   assert.ok(page.indexOf("<Deployment config={config} />") < page.indexOf("## 2. Model capabilities"))
   const src = readFileSync(join(docs, "src/snippets/configs/GensPI/motubrain2.jsx"), "utf8")
@@ -638,4 +722,90 @@ test("Vidu S3 verification follows the measured GPU and variant", () => {
       }
     }
   }
+});
+
+test("diffusion builder uses unified single-flow rows, dimension help, resolved settings, clean text, and header-placed Copy", () => {
+  const shared = readFileSync(join(docs, "src/snippets/_deployment.jsx"), "utf8");
+  const builderStart = shared.indexOf("if (commandBuilder) {");
+  assert.ok(builderStart >= 0);
+  const builderSrc = shared.slice(builderStart);
+
+  assert.doesNotMatch(builderSrc, /sgd-builder-setting-layout|sgd-builder-request-direct|builderServerSetting/);
+
+  const rowStart = builderSrc.indexOf("const renderUnifiedRow =");
+  const rowEnd = builderSrc.indexOf("const renderServerScope =", rowStart);
+  assert.ok(rowStart >= 0 && rowEnd > rowStart);
+  const rowSrc = builderSrc.slice(rowStart, rowEnd);
+  assert.match(rowSrc, /const resolvedValue = cleanBuilderText\(builderMeta\.resolvedSettings\?\.\[dim\.id\]\)/);
+  assert.match(rowSrc, /className="sgd-builder-resolved-val">\{resolvedValue\}/);
+  assert.match(rowSrc, /const dimDesc = cleanBuilderText\(dim\.description\)/);
+  assert.match(rowSrc, /\{dimDesc && <p>\{dimDesc\}<\/p>\}/);
+  assert.match(rowSrc, /\{showOptionDesc && <p>\{optionDesc\}<\/p>\}/);
+
+  const minimax = get("/MiniMax/MiniMax-H3-Image.mdx");
+  const minimaxRes = resolve(minimax);
+  const vaeDim = minimax.overlayDims.find((d) => d.id === "vae");
+  const quantDim = minimax.overlayDims.find((d) => d.id === "quantization");
+  assert.equal(minimaxRes.builder.resolvedSettings.vae, "Local tiles");
+  assert.notEqual(minimaxRes.builder.resolvedSettings.vae, vaeDim.options.find((o) => o.id === vaeDim.default).label);
+  assert.match(quantDim.description, /Restart to change this setting/);
+
+  const flux3 = get("/FLUX/FLUX.3.mdx");
+  const flux3Res = resolve(flux3);
+  const attnDim = flux3.overlayDims.find((d) => d.id === "attention");
+  assert.equal(flux3Res.builder.resolvedSettings.attention, "Torch SDPA");
+  assert.notEqual(flux3Res.builder.resolvedSettings.attention, attnDim.options.find((o) => o.id === attnDim.default).label);
+
+  const cleanMatch = builderSrc.match(/const cleanBuilderText = (\([^)]*\) => [^\n]+);/);
+  assert.ok(cleanMatch, "missing cleanBuilderText helper");
+  const cleanBuilderText = new Function(`return ${cleanMatch[1]}`)();
+  assert.equal(cleanBuilderText("Quality · 50-step, CFG 3.5"), "Quality, 50-step, CFG 3.5");
+  assert.equal(cleanBuilderText("1024x1024 · square"), "1024x1024, square");
+  assert.equal(cleanBuilderText(null), null);
+  assert.doesNotMatch(builderSrc, /" \u00b7 "/);
+
+  const headerStart = builderSrc.indexOf("<header>");
+  const headerEnd = builderSrc.indexOf("</header>", headerStart);
+  const codeStart = builderSrc.indexOf('<div className="sgd-builder-code">', headerEnd);
+  assert.ok(headerStart >= 0 && headerEnd > headerStart && codeStart > headerEnd);
+  const headerSrc = builderSrc.slice(headerStart, headerEnd);
+  assert.match(headerSrc, /className="sgd-builder-output-actions"/);
+  assert.match(headerSrc, /className="sgd-builder-copy"/);
+  assert.doesNotMatch(builderSrc.slice(codeStart, codeStart + 200), /sgd-builder-copy/);
+  assert.match(builderSrc, /className="sgd-builder-hw-line"/);
+  assert.match(builderSrc, /recommendedInUse\s*\?\s*renderStatus\(recommendedIsVerified \? "verified" : "unverified"\)\s*:\s*<button/);
+});
+
+test("diffusion builder and bare bash blocks enforce neutral palette, edge alignment, flush corners, and overflow fade", () => {
+  const css = readFileSync(join(docs, "custom.css"), "utf8");
+  const start = css.indexOf("/* Premium responsive diffusion command builder.");
+  const end = css.indexOf("html.dark .sgc-dir-bar", start);
+  assert.ok(start >= 0 && end > start);
+  const builderCss = css.slice(start, end);
+
+  assert.doesNotMatch(builderCss, /oklch\([^)]*258\)/);
+  assert.doesNotMatch(builderCss, /sgd-builder-setting-layout|sgd-builder-request-direct/);
+  assert.match(builderCss, /--sgdb-brand:\s*#D45D44;/);
+  assert.match(builderCss, /\.sgd-builder-hardware\s*\{[^}]*align-items:\s*center;[^}]*justify-content:\s*center;/);
+  assert.match(builderCss, /\.sgd-builder-hw-line\s*\{[^}]*align-items:\s*baseline;/);
+  assert.match(builderCss, /\.sgd-builder-output-title\s*\{[^}]*align-items:\s*center;/);
+  assert.match(builderCss, /\.sgd-builder-output-title strong\s*\{[^}]*flex-shrink:\s*0;[^}]*line-height:\s*1;/);
+  assert.match(builderCss, /\.sgd-builder-output-title span\s*\{[^}]*line-height:\s*1;/);
+  assert.match(builderCss, /\.sgd-builder-status\s*\{[^}]*line-height:\s*1;/);
+  assert.doesNotMatch(builderCss, /\.sgd-builder-status > span\s*\{[^}]*transform:\s*translateY\(-1px\);/);
+  assert.match(builderCss, /\.sgd-builder-output\s*\{[^}]*width:\s*100%;[^}]*margin:\s*0;[^}]*border:\s*1px solid var\(--sgdb-line\);/);
+  assert.match(builderCss, /\.sgd-builder-code > pre\s*\{[^}]*white-space:\s*pre;/);
+  assert.doesNotMatch(builderCss, /overflow-wrap:\s*anywhere/);
+  assert.match(builderCss, /@container command-builder \(min-width: 560px\)\s*\{[\s\S]*\.sgd-builder-row-section\s*\{[^}]*grid-template-columns:\s*108px minmax\(0, 1fr\);/);
+
+  const bashStart = css.indexOf('.code-block[data-has-floating-buttons][language="shellscript"]');
+  assert.ok(bashStart >= 0);
+  const bashCss = css.slice(bashStart);
+  assert.match(bashCss, /\.code-block\[data-has-floating-buttons\]\[language="shellscript"\]\s*\{[^}]*padding-top:\s*36px;[^}]*overflow:\s*hidden;/);
+  assert.match(bashCss, /\.code-block\[data-has-floating-buttons\]\[language="shellscript"\]::before\s*\{[^}]*content:\s*"Command";[^}]*height:\s*36px;[^}]*box-sizing:\s*border-box;[^}]*font-size:\s*12px;[^}]*font-weight:\s*500;/);
+  assert.match(bashCss, /\.code-block\[data-has-floating-buttons\]\[language="shellscript"\] > \[data-component-part="code-block-root"\]\s*\{[^}]*--code-padding-right:\s*16px;[^}]*border-top-left-radius:\s*0;[^}]*border-top-right-radius:\s*0;/);
+  assert.match(bashCss, /\.code-block\[data-has-floating-buttons\]\[language="shellscript"\] > \[data-floating-buttons="true"\]\s*\{[^}]*top:\s*5px;[^}]*right:\s*12px;[^}]*z-index:\s*2;/);
+  assert.doesNotMatch(bashCss, /display:\s*none|visibility:\s*hidden/);
+  assert.match(bashCss, /\.code-block\[data-has-floating-buttons\]\[language="shellscript"\] > \.code-block-fade-overlay\s*\{[^}]*top:\s*36px;[^}]*bottom:\s*0;[^}]*height:\s*auto;[^}]*width:\s*48px;[^}]*border-top-right-radius:\s*0;[^}]*opacity:\s*0;/);
+  assert.match(bashCss, /\.code-block\[data-has-floating-buttons\]\[language="shellscript"\]:has\(> \[data-component-part="code-block-root"\]\[data-overflow-x-end\]\) > \.code-block-fade-overlay\s*\{[^}]*opacity:\s*1;/);
 });
