@@ -1291,14 +1291,25 @@ class ChatCompletionRequest(PDRoutingFields):
             thinking = True
 
         enable_thinking_from_effort = False
+        supplied_kwargs = values.get("chat_template_kwargs")
+        ctk = dict(supplied_kwargs) if isinstance(supplied_kwargs, dict) else {}
+        explicit_toggles = [
+            ctk[key] for key in ("thinking", "enable_thinking") if key in ctk
+        ]
+        if explicit_toggles:
+            if any(not isinstance(toggle, bool) for toggle in explicit_toggles):
+                raise ValueError(
+                    "chat_template_kwargs thinking toggles must be boolean"
+                )
+            if len(set(explicit_toggles)) > 1:
+                raise ValueError(
+                    "chat_template_kwargs.thinking conflicts with enable_thinking"
+                )
+            thinking = explicit_toggles[0]
+        elif effort is not None and thinking_type is None:
+            enable_thinking_from_effort = True
+
         if thinking is not None:
-            supplied_kwargs = values.get("chat_template_kwargs")
-            ctk = dict(supplied_kwargs) if isinstance(supplied_kwargs, dict) else {}
-            enable_thinking_from_effort = (
-                "enable_thinking" not in ctk
-                and effort is not None
-                and thinking_type is None
-            )
             # different models check different keys:
             # - "thinking" for deepseek-v3, kimi_k2
             # - "enable_thinking" for qwen3, glm45, nemotron_3, interns1
