@@ -70,6 +70,8 @@ DRIFT_TOL = 1.6e-2
 # Relative to the largest reference output (about 0.15 here), so a few-percent
 # gain or gate error fails; measured 0.27% on B200, bound about 4x that.
 REL_TOL = 1e-2
+# bf16 state pool: the bounds above times this (2^3 coarser rounding, bounded at 8x).
+BF16_TOL_SCALE = 8
 # An in-place weight update at this step must reach the verify's gate parameters.
 DT_BIAS_UPDATE_STEP = NUM_STEPS // 2
 
@@ -97,6 +99,16 @@ class TestGdnReplaySsmUcache(CustomTestCase):
     def test_multistep_random_accept_matches_fp32_recurrence(self):
         self._check_random_accept(max_num_draft_tokens=NUM_DRAFT_TOKENS, widths=[4])
 
+    @unittest.skipUnless(VENDORED, "the bf16 state pool is a vendored-kernel build")
+    def test_bf16_state_matches_fp32_recurrence(self):
+        with envs.SGLANG_ENABLE_GDN_UCACHE_FP16_KEY_RING.override(True):
+            self._check_random_accept(
+                max_num_draft_tokens=NUM_DRAFT_TOKENS,
+                widths=[4],
+                key_ring_dtype=torch.float16,
+                state_dtype=torch.bfloat16,
+            )
+
     @unittest.skipUnless(VENDORED, "the fp16 key ring is a vendored-kernel build")
     def test_fp16_key_ring_matches_fp32_recurrence(self):
         with envs.SGLANG_ENABLE_GDN_UCACHE_FP16_KEY_RING.override(True):
@@ -113,7 +125,12 @@ class TestGdnReplaySsmUcache(CustomTestCase):
         self._check_random_accept(max_num_draft_tokens=8, widths=[1, 2, 4, 6, 8])
 
     def _check_random_accept(
-        self, *, max_num_draft_tokens, widths, key_ring_dtype=torch.bfloat16
+        self,
+        *,
+        max_num_draft_tokens,
+        widths,
+        key_ring_dtype=torch.bfloat16,
+        state_dtype=torch.float16,
     ):
         device = torch.device("cuda")
         gen = torch.Generator(device=device).manual_seed(0)
@@ -135,7 +152,7 @@ class TestGdnReplaySsmUcache(CustomTestCase):
         # Poisoned rings: a record read outside the live window turns into NaN.
         for ring in (buffers.k_ring, buffers.u_ring, buffers.g_ring):
             ring.fill_(float("nan"))
-        state = (randn(NUM_SLOTS, HV, V, K, scale=0.5)).to(torch.float16)
+        state = (randn(NUM_SLOTS, HV, V, K, scale=0.5)).to(state_dtype)
         truth = state.float().clone()
         A_log = torch.full((HV,), -3.0, device=device) + randn(HV, scale=0.3).abs()
         dt_bias = randn(HV, scale=0.5).to(torch.bfloat16)
@@ -232,9 +249,11 @@ class TestGdnReplaySsmUcache(CustomTestCase):
             f"relative {worst / ref_max:.2%} of max |y| {ref_max:.3f}"
         )
         print(report)
-        self.assertLess(worst_first, FIRST_STEP_TOL, report)
-        self.assertLess(worst, DRIFT_TOL, report)
-        self.assertLess(worst / ref_max, REL_TOL, report)
+        # bf16 state (and so a bf16 X tile): 3 fewer mantissa bits per rounding.
+        tol = BF16_TOL_SCALE if state_dtype == torch.bfloat16 else 1
+        self.assertLess(worst_first, FIRST_STEP_TOL * tol, report)
+        self.assertLess(worst, DRIFT_TOL * tol, report)
+        self.assertLess(worst / ref_max, REL_TOL * tol, report)
         self.assertTrue(all(count > 0 for count in folds.values()), folds)
         # Padding slot 0 is never verified or committed.
         self.assertEqual(int(buffers.hist_len[0]), 0)
@@ -345,7 +364,15 @@ OPT_STEPS = 20
 
 @unittest.skipUnless(VENDORED, "launch options of the vendored SM103 / SM107 flush")
 class TestGdnUcacheVendoredOptions(CustomTestCase):
-    def _run(self, *, strided=False, env=(), request_rows=False, fused_norm=None):
+    def _run(
+        self,
+        *,
+        strided=False,
+        env=(),
+        request_rows=False,
+        fused_norm=None,
+        state_dtype=torch.float16,
+    ):
         """OPT_STEPS verifies of OPT_BATCH rows (two of them padded) with random accepts;
         returns the outputs, the state pool and each slot's rings."""
         device = torch.device("cuda")
@@ -361,7 +388,7 @@ class TestGdnUcacheVendoredOptions(CustomTestCase):
         slots = slots.int()
         # Request rows: another permutation, so a ring indexed by the wrong one shows.
         req_rows = (torch.randperm(OPT_BATCH, generator=gen, device=device) + 1).int()
-        state = randn(OPT_SLOTS, HV, V, K, scale=0.5).to(torch.float16)
+        state = randn(OPT_SLOTS, HV, V, K, scale=0.5).to(state_dtype)
         A_log = torch.full((HV,), -3.0, device=device) + randn(HV, scale=0.3).abs()
         dt_bias = randn(HV, scale=0.5).to(torch.bfloat16)
         accepts = torch.randint(1, T + 1, (OPT_STEPS, OPT_BATCH), generator=gen, device=device)
@@ -448,9 +475,15 @@ class TestGdnUcacheVendoredOptions(CustomTestCase):
         return outputs, state, rings, cursors, inputs
 
     def test_launch_options_are_bitwise(self):
-        ref_out, ref_state, ref_rings, ref_cursors, _ = self._run()
+        self._check_launch_options(torch.float16)
+
+    def test_launch_options_are_bitwise_bf16_state(self):
+        self._check_launch_options(torch.bfloat16)
+
+    def _check_launch_options(self, state_dtype):
+        ref_out, ref_state, ref_rings, ref_cursors, _ = self._run(state_dtype=state_dtype)
         for name, case in _OPTION_CASES.items():
-            out, state, rings, cursors, _ = self._run(**case)
+            out, state, rings, cursors, _ = self._run(**case, state_dtype=state_dtype)
             for step, (x, y) in enumerate(zip(out, ref_out)):
                 self.assertTrue(
                     torch.equal(x.view(torch.int16), y.view(torch.int16)),
