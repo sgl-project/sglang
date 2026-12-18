@@ -31,7 +31,7 @@ from collections import OrderedDict
 from typing import Any, Callable, Optional, Set, Tuple
 
 from sglang.srt.environ import envs
-from sglang.srt.mem_cache.hicache_storage import _file_page_suffix
+from sglang.srt.mem_cache.hicache_storage import _matches_file_page_suffix
 from sglang.srt.utils.common import human_readable_int
 
 logger = logging.getLogger(__name__)
@@ -297,7 +297,7 @@ class LRUFileEvictor:
             if not fn.endswith(".bin"):
                 continue
             stem = fn[:-4]
-            if _file_page_suffix(stem) not in self._owned_suffixes:
+            if not _matches_file_page_suffix(stem, self._owned_suffixes):
                 continue
             fp = os.path.join(self.file_path, fn)
             try:

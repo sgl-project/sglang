@@ -225,6 +225,19 @@ class TestCapBasedEviction(HiCacheFileLRUTestBase):
 
 
 class TestScanExistingFiles(HiCacheFileLRUTestBase):
+    def test_scan_tracks_plain_key_with_underscore(self):
+        """Reopening must count plain keys with underscores toward the LRU cap."""
+        config = {"subdir": "shared", "max_size": 32, "enable_metadata_cache": True}
+        writer = self.make_backend(**config)
+        self.assertTrue(writer.set("custom_key", _t(32)))
+
+        reader = self.make_backend(**config)
+        self.assertEqual(reader._evictor._total_bytes, 32)
+        stem = reader._get_suffixed_key("custom_key")
+        self.assertTrue(reader.metadata_cache.contains(stem))
+        self.assertTrue(reader.set("next", _t(32)))
+        self.assertFalse(reader.exists("custom_key"))
+
     def test_scan_preserves_peer_with_overlapping_suffix(self):
         """Starting or writing to foo must not charge or evict bar_foo's page."""
         key = "a" * 64
@@ -248,7 +261,8 @@ class TestScanExistingFiles(HiCacheFileLRUTestBase):
         """Sidecars with underscores must be recovered only for their own model."""
         peer = self.make_backend(model="bar_foo", subdir="shared")
         writer = self.make_backend(model="foo", subdir="shared")
-        keys = [f"page.{PoolName.INDEXER_SCALE}", "page.window_128"]
+        digest = "a" * 64
+        keys = [f"{digest}.{PoolName.INDEXER_SCALE}", f"{digest}.window_128"]
         for key in keys:
             self.assertTrue(peer.set(key, _t(64)))
             self.assertTrue(writer.set(key, _t(32)))

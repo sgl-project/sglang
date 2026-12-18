@@ -954,19 +954,24 @@ class HiCacheStorageFailureInjector(HiCacheStorage):
         self._backend.close()
 
 
-# Page hashes have no underscores. Match the longest sidecar name first
-# so ".indexer_scale" is not split into ".indexer" and a "_scale..." suffix.
+_FILE_PAGE_HASH = re.compile(r"[0-9a-f]{64}(?=[_.])")
+# Match the longest sidecar name first so ".indexer_scale" is not split
+# into ".indexer" and a "_scale..." suffix.
 _FILE_POOL_PATTERN = "|".join(
     sorted((re.escape(pool.value) for pool in PoolName), key=len, reverse=True)
 )
-_FILE_PAGE_STEM = re.compile(
-    rf"[^._]+(?:\.(?:{_FILE_POOL_PATTERN}|window(?:_\d+)?))?(?P<suffix>_.*)"
+_FILE_PAGE_TAIL = re.compile(
+    rf"(?:\.(?:{_FILE_POOL_PATTERN}|window(?:_\d+)?))?(?P<suffix>_.*)"
 )
 
 
-def _file_page_suffix(stem: str) -> str | None:
-    match = _FILE_PAGE_STEM.fullmatch(stem)
-    return match["suffix"] if match else None
+def _matches_file_page_suffix(stem: str, suffixes: tuple[str, ...]) -> bool:
+    digest = _FILE_PAGE_HASH.match(stem)
+    if digest is None:
+        # Plain keys may contain underscores, so their boundary is ambiguous.
+        return stem.endswith(suffixes)
+    match = _FILE_PAGE_TAIL.fullmatch(stem, digest.end())
+    return match is not None and match["suffix"] in suffixes
 
 
 class HiCacheFile(HiCacheStorage):
@@ -1241,7 +1246,7 @@ class HiCacheFile(HiCacheStorage):
             if not fn.endswith(".bin"):
                 continue
             stem = fn[:-4]
-            if _file_page_suffix(stem) in suffixes:
+            if _matches_file_page_suffix(stem, suffixes):
                 self.metadata_cache.add(stem)
 
     def get(
