@@ -5,6 +5,7 @@ import pytest
 
 from sglang.srt.model_executor.model_runner_components.cuda_graph_setup import (
     has_standard_gqa_for_all_local_layers,
+    hybrid_linear_backend_blocks_prefill_graph,
     index_attention_layers_by_global_id,
 )
 from sglang.test.ci.ci_register import register_cpu_ci
@@ -94,6 +95,50 @@ def test_standard_gqa_gate_uses_pipeline_local_layer_range():
     )
     assert not has_standard_gqa_for_all_local_layers(
         attention_layer_count=22, start_layer=23, end_layer=46
+    )
+
+
+def test_hybrid_linear_backend_blocks_prefill_graph():
+    def backend(supports_extend, unsafe=True):
+        return SimpleNamespace(
+            linear_attn_backend=SimpleNamespace(
+                supports_prefill_graph_extend=lambda: supports_extend,
+                prefill_graph_extend_unsafe=unsafe,
+            )
+        )
+
+    # Parallel hybrid (Falcon-H1): every layer has attention, so the layer
+    # count passes, but the Mamba2 extend is not capturable and the model
+    # never opted in -- capture must be blocked.
+    assert hybrid_linear_backend_blocks_prefill_graph(
+        backend(False), supports_hybrid_graph=False
+    )
+    # Opted-in hybrid models and capturable linear extends keep capturing.
+    assert not hybrid_linear_backend_blocks_prefill_graph(
+        backend(False), supports_hybrid_graph=True
+    )
+    assert not hybrid_linear_backend_blocks_prefill_graph(
+        backend(True), supports_hybrid_graph=False
+    )
+    # Non-Mamba2 linear backends (GDN/Qwen3.5, Inkling short-conv) break
+    # out of the graph safely: their default prefill graph must stay on
+    # even though their extend is not capturable on static tables.
+    assert not hybrid_linear_backend_blocks_prefill_graph(
+        backend(False, unsafe=False), supports_hybrid_graph=False
+    )
+    # An unsafe backend that cannot declare its extend capturable fails safe.
+    assert hybrid_linear_backend_blocks_prefill_graph(
+        SimpleNamespace(
+            linear_attn_backend=SimpleNamespace(prefill_graph_extend_unsafe=True)
+        ),
+        supports_hybrid_graph=False,
+    )
+    # Pure-attention backends have no linear sidecar.
+    assert not hybrid_linear_backend_blocks_prefill_graph(
+        SimpleNamespace(), supports_hybrid_graph=False
+    )
+    assert not hybrid_linear_backend_blocks_prefill_graph(
+        None, supports_hybrid_graph=False
     )
 
 

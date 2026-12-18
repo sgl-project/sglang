@@ -95,6 +95,39 @@ def has_standard_gqa_for_all_local_layers(
     return attention_layer_count >= end_layer - start_layer
 
 
+def hybrid_linear_backend_blocks_prefill_graph(
+    attn_backend, *, supports_hybrid_graph: bool
+) -> bool:
+    """Whether a hybrid linear-attention sidecar bars prefill graph capture.
+
+    Sequential hybrids are already caught by the attention-layer count:
+    their non-attention layers leave gaps. Parallel hybrids (e.g. Falcon-H1,
+    where every layer runs attention and Mamba2 side by side) pass that
+    count, so without this check their direct-Mamba2 extend is captured even
+    when the model never opted into hybrid prefill graphs and that extend
+    cannot run on captured tables -- silently corrupting outputs.
+
+    Only the direct Mamba2 path is barred (``prefill_graph_extend_unsafe``).
+    Other linear backends (GDN/Qwen3.5, Inkling short-conv, KDA, ...) keep
+    their existing default prefill-graph behaviour even though their extend
+    is not capturable on static tables: their layers break out of the graph
+    safely, and barring them would disable default graphs and break
+    replay-count expectations. Models that opted in
+    (``supports_hybrid_prefill_graph``) are likewise unaffected.
+    """
+    if supports_hybrid_graph:
+        return False
+    linear_backend = getattr(attn_backend, "linear_attn_backend", None)
+    if linear_backend is None or not getattr(
+        linear_backend, "prefill_graph_extend_unsafe", False
+    ):
+        return False
+    supports_extend = getattr(linear_backend, "supports_prefill_graph_extend", None)
+    # Fail safe: an unsafe backend that cannot declare its extend capturable
+    # is treated as not capturable (disable the graph) instead of crashing.
+    return not (callable(supports_extend) and supports_extend())
+
+
 def has_hybrid_graph_handlers(
     *,
     attention_layers: list[Any],
@@ -746,6 +779,17 @@ def capture_prefill_graph(
     attention_end_layer = getattr(
         layer_model, "end_layer", model_runner.layer_info.end_layer
     )
+    if hybrid_linear_backend_blocks_prefill_graph(
+        getattr(model_runner, "attn_backend", None),
+        supports_hybrid_graph=supports_hybrid_graph,
+    ):
+        log_info_on_rank0(
+            logger,
+            "Disable prefill CUDA graph because the hybrid linear-attention "
+            "backend does not support prefill graph capture and the model "
+            "did not opt into hybrid prefill graphs",
+        )
+        return result(None)
     if not supports_hybrid_graph and not has_standard_gqa_for_all_local_layers(
         attention_layer_count=sum(
             layer is not None for layer in model_runner.attention_layers

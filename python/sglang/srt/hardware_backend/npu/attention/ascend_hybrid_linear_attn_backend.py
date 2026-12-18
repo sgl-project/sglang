@@ -248,7 +248,9 @@ class AscendMambaAttnBackendBase(MambaAttnBackendBase):
 
 
 class AscendMamba2AttnBackend(AscendMambaAttnBackendBase):
-    pass
+    # Same direct-Mamba2 extend as Mamba2AttnBackend: unsafe to capture in
+    # a prefill graph the model did not opt into.
+    prefill_graph_extend_unsafe: bool = True
 
 
 class AscendHybridLinearAttnBackend(HybridLinearAttnBackend):
