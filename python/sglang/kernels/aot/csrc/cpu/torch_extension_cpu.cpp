@@ -1077,6 +1077,12 @@ TORCH_LIBRARY_FRAGMENT(sgl_kernel, m) {
   m.def("shm_allreduce(Tensor(a!) data, int reduce_op, int handle=-1) -> ()");
   m.impl("shm_allreduce", torch::kCPU, &shm_allreduce);
 
+  m.def(
+      "shm_allreduce_gemma_norm_cpu(Tensor(a!) input, Tensor(b!) residual, "
+      "Tensor post_weight, Tensor pre_weight, float post_eps, float pre_eps, "
+      "int handle=-1) -> ()");
+  m.impl("shm_allreduce_gemma_norm_cpu", torch::kCPU, &shm_allreduce_gemma_norm_cpu);
+
   // all_gather
   m.def("shm_allgather(Tensor data, int dim, int handle=-1) -> Tensor");
   m.impl("shm_allgather", torch::kCPU, &shm_allgather);

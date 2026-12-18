@@ -904,6 +904,19 @@ class GroupCoordinator:
             inplace_all_reduce(input_, group_name=self.unique_name)
             return input_
 
+    def all_reduce_norm_residual_norm(
+        self,
+        input_: torch.Tensor,
+        residual: torch.Tensor,
+        post_weight: torch.Tensor,
+        pre_weight: torch.Tensor,
+        post_eps: float,
+        pre_eps: float,
+    ) -> None:
+        torch.ops.sgl_kernel.shm_allreduce_gemma_norm_cpu(
+            input_, residual, post_weight, pre_weight, post_eps, pre_eps, -1
+        )
+
     def quant_all_reduce(self, input_: torch.Tensor) -> torch.Tensor:
         """
         User-facing quant-all-reduce function similar to all-reduce. (called when enable_quant_communications on, which NPU support only)

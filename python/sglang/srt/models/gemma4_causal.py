@@ -14,8 +14,10 @@
 
 import logging
 import re
+from functools import partial
 from typing import Iterable, List, Optional, Set, Tuple, Union
 
+import msgspec
 import torch
 from torch import nn
 from transformers import (
@@ -42,9 +44,13 @@ from sglang.srt.layers.layer_boundary import (
     declare_attn,
     declare_ffn,
 )
+from sglang.srt.layers.layer_boundary.contracts import ReadoutFusion
 from sglang.srt.layers.layer_boundary.output import OutputTransform
 from sglang.srt.layers.layer_boundary.residual import batch as residual_batch
-from sglang.srt.layers.layer_boundary.residual.add_norm import REPLACE_AT_EXIT
+from sglang.srt.layers.layer_boundary.residual.add_norm import (
+    NORM_READOUT,
+    REPLACE_AT_EXIT,
+)
 from sglang.srt.layers.layernorm import Gemma4RMSNorm, RMSNorm
 from sglang.srt.layers.linear import (
     QKVParallelLinear,
@@ -84,6 +90,7 @@ from sglang.srt.runtime_context import (
     get_server_args,
 )
 from sglang.srt.utils import is_cpu
+from sglang.srt.utils.device import is_shm_available
 
 logger = logging.getLogger(__name__)
 
@@ -108,6 +115,103 @@ def get_attention_sliding_window_size(config):
 
 Gemma4MLP = Gemma3MLP
 Gemma4TextScaledWordEmbedding = Gemma3TextScaledWordEmbedding
+
+
+def _supported_cpu_norm(norm):
+    return (
+        type(norm) is RMSNorm
+        and norm.has_weight
+        and not norm.cast_x_before_out_mul
+        and not norm.fp32_residual
+        and norm.override_orig_dtype is None
+        and norm.variance_size_override is None
+        and norm.weight.dtype == torch.bfloat16
+        and norm.weight.is_contiguous()
+    )
+
+
+def _fused_cpu_gemma_norm(post_norm, hidden_states, residual, forward_batch, norm):
+    parallel = get_parallel()
+    group = parallel.attn_tp_group
+    pending = forward_batch.residual_stream.pending
+
+    if (
+        pending.owed.complete_sum is not None
+        or residual is None
+        or not _supported_cpu_norm(post_norm)
+        or not _supported_cpu_norm(norm)
+        or group.ranks != parallel.tp_group.ranks
+        or not is_shm_available(torch.bfloat16, group.world_size, group.local_size)
+        or hidden_states.dtype != torch.bfloat16
+        or residual.dtype != torch.bfloat16
+        or not hidden_states.is_contiguous()
+        or not residual.is_contiguous()
+    ):
+        return None
+
+    group.all_reduce_norm_residual_norm(
+        hidden_states,
+        residual,
+        post_norm.weight,
+        norm.weight,
+        post_norm.variance_epsilon,
+        norm.variance_epsilon,
+    )
+
+    return hidden_states, residual
+
+
+class _Gemma4CpuReadout(msgspec.Struct, frozen=True):
+    """Apply post-attention norm before the FFN residual read."""
+
+    post_norm: Optional[RMSNorm]
+    completing_fusions: Tuple[ReadoutFusion, ...]
+
+    bind = None
+    is_plain_norm = False
+    reads_before_dp_gather = False
+    reads_after_attn_tp_gather = False
+    gathering_reads = ()
+
+    @classmethod
+    def create(cls, post_norm):
+        return cls(
+            post_norm=post_norm,
+            completing_fusions=(
+                ReadoutFusion(
+                    completes=SumGroup.ATTN_TP,
+                    run=partial(_fused_cpu_gemma_norm, post_norm),
+                    reads=True,
+                ),
+            ),
+        )
+
+    def init_residual(self, hidden_states):
+        return NORM_READOUT.init_residual(hidden_states)
+
+    def read(self, residual, norm, quant_format="", post_residual_addition=None):
+        return NORM_READOUT.read(residual, norm, quant_format, post_residual_addition)
+
+    def update_and_read(
+        self,
+        update,
+        hidden_states,
+        residual,
+        norm,
+        quant_format="",
+        post_residual_addition=None,
+    ):
+        if hidden_states.shape[0] != 0:
+            hidden_states = self.post_norm(hidden_states)
+
+        return NORM_READOUT.update_and_read(
+            update,
+            hidden_states,
+            residual,
+            norm,
+            quant_format=quant_format,
+            post_residual_addition=post_residual_addition,
+        )
 
 
 class Gemma4GGUFEmbedding(VocabParallelEmbedding):
@@ -749,13 +853,21 @@ class Gemma4DecoderLayer(nn.Module):
     ):
         """The stages a Gemma 4 layer declares, from the config alone: the
         model's shared declaration function, which the layer declares with
-        too (see make_layers). The attention's output norm is its output
-        transform."""
+        too (see make_layers)."""
         enable_moe_block = cls._enable_moe_block(config)
+        attn_transform = OutputTransform(post_attention_layernorm)
+        ffn_read = NORM_READOUT
+
+        # Input-scattered entries may add residuals before completing the sum.
+        if _is_cpu and not get_parallel().enable_attn_tp_input_scattered:
+            attn_transform = None
+            ffn_read = _Gemma4CpuReadout.create(post_attention_layernorm)
+
         return (
-            declare_attn(output_transform=OutputTransform(post_attention_layernorm)),
+            declare_attn(output_transform=attn_transform),
             declare_ffn(
                 sparse=enable_moe_block,
+                read=ffn_read,
                 next_layer_sparse=enable_moe_block,
                 update=REPLACE_AT_EXIT,
             ),

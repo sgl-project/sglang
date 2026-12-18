@@ -22,6 +22,27 @@ int64_t shm_get_group_size(int64_t handle);
 
 void all_reduce_outer_loop(torch::Tensor& data, size_t numel, int data_size, int64_t handle);
 
+void shm_allreduce_gemma_norm_cpu(
+    at::Tensor input,
+    at::Tensor residual,
+    const at::Tensor& post_weight,
+    const at::Tensor& pre_weight,
+    double post_eps,
+    double pre_eps,
+    int64_t handle);
+
+void gemma4_ar_norm_rows(
+    at::Tensor& input,
+    at::Tensor& residual,
+    const at::Tensor& post_weight,
+    const at::Tensor& pre_weight,
+    double post_eps,
+    double pre_eps,
+    int64_t row_start,
+    int64_t rows,
+    const char* const* sources,
+    int world_size);
+
 template <int STATE_GROUP>
 torch::Tensor&
 all_gather(torch::Tensor& result, torch::Tensor& data, int dim, size_t numel, int data_size, int64_t handle);

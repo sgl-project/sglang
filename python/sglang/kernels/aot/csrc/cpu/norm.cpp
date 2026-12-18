@@ -1438,3 +1438,108 @@ void fused_qk_norm_rope_cpu(
         rotary_dim);
   });
 }
+
+namespace {
+
+template <typename scalar_t>
+void reduce_sum(scalar_t* __restrict__ out, const char* const* sources, int64_t offset, int64_t size, int world_size) {
+  using bVec = at::vec::Vectorized<scalar_t>;
+  constexpr int64_t kVecSize = bVec::size();
+  const auto* src = reinterpret_cast<const scalar_t*>(sources[0]) + offset;
+
+  int64_t i = 0;
+  for (; i <= size - kVecSize; i += kVecSize) {
+    auto [sum0, sum1] = load_float_vec2(src + i);
+    for (int rank = 1; rank < world_size; ++rank) {
+      auto [x0, x1] = load_float_vec2(reinterpret_cast<const scalar_t*>(sources[rank]) + offset + i);
+      sum0 += x0;
+      sum1 += x1;
+    }
+    convert_from_float_ext<scalar_t>(sum0, sum1).store(out + i);
+  }
+  for (; i < size; ++i) {
+    float sum = static_cast<float>(src[i]);
+    for (int rank = 1; rank < world_size; ++rank) {
+      sum += static_cast<float>(reinterpret_cast<const scalar_t*>(sources[rank])[offset + i]);
+    }
+    out[i] = static_cast<scalar_t>(sum);
+  }
+}
+
+template <typename scalar_t>
+void fused_ar_norm_kernel_impl(
+    scalar_t* __restrict__ input,
+    scalar_t* __restrict__ residual,
+    scalar_t* __restrict__ scratch,
+    const NormParams& post,
+    const NormParams& pre,
+    int64_t row_start,
+    int64_t rows,
+    const char* const* sources,
+    int world_size) {
+  const int64_t d = post.D;
+  const int64_t scratch_stride = (sources ? 2 : 1) * d;
+
+  at::parallel_for(0, rows, 0, [&](int64_t begin, int64_t end) {
+    const int tid = at::get_thread_num();
+
+    scalar_t* post_norm = scratch + tid * scratch_stride;
+
+    for (int64_t i = begin; i < end; ++i) {
+      const int64_t offset = (row_start + i) * d;
+      const scalar_t* reduced = input + offset;
+
+      if (sources) {
+        scalar_t* tmp = post_norm + d;
+        reduce_sum(tmp, sources, i * d, d, world_size);
+        reduced = tmp;
+      }
+
+      NormReduceGeneric<NormMode::RMSNorm, scalar_t, false>::apply(post_norm, reduced, nullptr, nullptr, post, d);
+
+      NormReduceGeneric<NormMode::RMSNorm, scalar_t, true>::apply(
+          input + offset, post_norm, nullptr, residual + offset, pre, d);
+    }
+  });
+}
+
+}  // namespace
+
+void gemma4_ar_norm_rows(
+    at::Tensor& input,
+    at::Tensor& residual,
+    const at::Tensor& post_weight,
+    const at::Tensor& pre_weight,
+    double post_eps,
+    double pre_eps,
+    int64_t row_start,
+    int64_t rows,
+    const char* const* sources,
+    int world_size) {
+  using scalar_t = at::BFloat16;
+
+  if (rows == 0) {
+    return;
+  }
+
+  NormParams post{input, static_cast<float>(post_eps)};
+  post.weight = post_weight.data_ptr();
+
+  NormParams pre{input, static_cast<float>(pre_eps)};
+  pre.weight = pre_weight.data_ptr();
+
+  const int64_t scratch_stride = (sources ? 2 : 1) * post.D;
+
+  auto scratch = at::empty({at::get_num_threads(), scratch_stride}, input.options());
+
+  fused_ar_norm_kernel_impl<scalar_t>(
+      input.data_ptr<scalar_t>(),
+      residual.data_ptr<scalar_t>(),
+      scratch.data_ptr<scalar_t>(),
+      post,
+      pre,
+      row_start,
+      rows,
+      sources,
+      world_size);
+}
