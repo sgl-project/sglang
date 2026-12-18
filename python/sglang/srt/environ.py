@@ -2423,6 +2423,9 @@ class Envs:
     # Scheduler-side staging of shared host-table rows on GPUs without ATS
     # (engram_staging.py); pays off for large prefill batches.
     SGLANG_OPT_DSV41_ENGRAM_HOST_STAGING = EnvBool(False)
+    # Replay prefill-CP breakable CUDA graphs for image prefills: the vision
+    # encoder runs before the replay; off keeps image batches eager.
+    SGLANG_OPT_DSV41_CP_BCG_IMAGE_REPLAY = EnvBool(True)
     # Debug: compare every staged engram layer with the table lookup (one sync a layer).
     SGLANG_DEBUG_ENGRAM_STAGING = EnvBool(False)
 

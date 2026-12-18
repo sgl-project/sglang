@@ -536,6 +536,7 @@ def _local_prefill_cuda_graph_vote(
             mm_input is not None and mm_input.contains_mm_input()
             for mm_input in local_batch.multimodal_inputs or ()
         ),
+        mm_inputs=local_batch.multimodal_inputs,
         lora_ineligible=prefill_graph_runner.enable_lora,
         is_mixed=mode == ForwardMode.MIXED,
         batch_max_context_len=(

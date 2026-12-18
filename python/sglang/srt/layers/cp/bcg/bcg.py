@@ -134,6 +134,15 @@ class PrefillCPBCGInput:
     def model_input_ids(self, forward_batch):
         return forward_batch.input_ids
 
+    def logits_input_ids(self, forward_batch):
+        """Global token IDs the logits step reads."""
+        return forward_batch.input_ids
+
+    def supports_image_inputs(self) -> bool:
+        """Whether `prepare` runs a vision model's image embedding, so image
+        prefills can replay instead of running the eager CP path."""
+        return False
+
     @staticmethod
     def supports(server_args: ServerArgs) -> bool:
         return True
@@ -361,10 +370,16 @@ def execute_prefill_cp_bcg(
             hidden_states, hidden_states_before_norm = hidden_states
             if aux_hidden_states is None:
                 logits_kwargs["hidden_states_before_norm"] = hidden_states_before_norm
-        logits_inputs = CPLogitsInputs(forward_batch.input_ids, forward_batch)
+        logits_ids_fn = getattr(cp_input, "logits_input_ids", None)
+        logits_input_ids = (
+            logits_ids_fn(forward_batch)
+            if logits_ids_fn is not None
+            else forward_batch.input_ids
+        )
+        logits_inputs = CPLogitsInputs(logits_input_ids, forward_batch)
         if isinstance(model, CPBoundedTailLogits):
             logits_inputs = model.prepare_cp_logits_inputs(
-                forward_batch.input_ids, forward_batch
+                logits_input_ids, forward_batch
             )
 
         output = model.logits_processor(

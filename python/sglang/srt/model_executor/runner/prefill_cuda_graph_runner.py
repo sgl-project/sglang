@@ -225,6 +225,31 @@ def _ceil_div(a: int, b: int) -> int:
     return -(-a // b)
 
 
+def cp_bcg_keeps_mm_eager(runner: Any, mm_inputs: Any) -> bool:
+    """Whether a prefill-CP breakable-graph batch must run the eager CP path for
+    its multimodal inputs: a vision model whose CP input adapter cannot embed
+    them before the replay. The forward-time check and the schedule-time vote
+    share it, so a vote never pads a batch for a graph it then cannot replay."""
+    if not getattr(runner, "enable_cp_bcg_capture", False):
+        return False
+    if not mm_inputs or all(mm_input is None for mm_input in mm_inputs):
+        return False
+    model = getattr(getattr(runner, "model_runner", None), "model", None)
+    if getattr(model, "vision", None) is None:
+        return False
+    cp_input = getattr(runner, "prefill_cp_bcg_input", None)
+    supports_images = getattr(cp_input, "supports_image_inputs", None)
+    if cp_input is None or supports_images is None or not supports_images():
+        return True
+    return any(
+        not item.is_image()
+        for mm_input in mm_inputs
+        if mm_input is not None
+        for item in mm_input.mm_items
+        if item is not None
+    )
+
+
 def _resolve_transformer_layer_model(model: torch.nn.Module) -> torch.nn.Module:
     """Find the module that owns decoder layers behind language/model wrappers."""
     try:
@@ -1592,6 +1617,7 @@ class PrefillCudaGraphRunner(BaseCudaGraphRunner):
         batch_max_context_len: Optional[int] = None,
         contains_mm_inputs: bool = False,
         has_bidir_blocks: bool = False,
+        mm_inputs: Any = None,
     ) -> bool:
         """Rank-local replay eligibility: the single source of truth for
         ``can_run_graph`` (ForwardBatch, forward time) and the dp mlp-sync
@@ -1605,6 +1631,8 @@ class PrefillCudaGraphRunner(BaseCudaGraphRunner):
         ) and not self.prefill_cp_bcg_input.allows_replay(
             batch_size, num_tokens, prefix_lens, contains_mm_inputs
         ):
+            return False
+        if cp_bcg_keeps_mm_eager(self, mm_inputs):
             return False
         if contains_mm_inputs and (
             self._qwen_bcg_hc_sidechannel or self._qwen_bcg_mtp_draft
@@ -1748,18 +1776,11 @@ class PrefillCudaGraphRunner(BaseCudaGraphRunner):
             ),
             batch_max_context_len=batch_max_context_len,
             has_bidir_blocks=forward_batch.bidir_blocks is not None,
+            mm_inputs=getattr(forward_batch, "mm_inputs", None),
         ):
             return False
         if getattr(self, "enable_cp_bcg_capture", False):
             if not is_cp_active(forward_batch):
-                return False
-            # CP BCG embeds tokens before replay. Image spans need the vision
-            # encoder and ID normalization performed by the eager CP runner.
-            if (
-                getattr(self.model_runner.model, "vision", None) is not None
-                and forward_batch.mm_inputs is not None
-                and any(item is not None for item in forward_batch.mm_inputs)
-            ):
                 return False
             assert self.prefill_cp_bcg_input is not None
             if (
@@ -2510,6 +2531,9 @@ class PrefillCudaGraphRunner(BaseCudaGraphRunner):
                 static_num_tokens=static_num_tokens,
                 capture=False,
             )
+            # An image prefill's embeddings serve the MTP draft extend too.
+            if getattr(static_forward_batch, "mm_input_embeds", None) is not None:
+                forward_batch.mm_input_embeds = static_forward_batch.mm_input_embeds
             metadata_forward_batch = static_forward_batch
             self._zero_stale_cp_pp_proxy_rows(
                 kwargs.get("pp_proxy_tensors"), static_num_tokens
