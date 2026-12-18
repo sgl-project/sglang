@@ -272,32 +272,24 @@ class TestSerializedMXFP8(CustomTestCase):
                 prefix=prefix,
             )
 
-    def test_checkpoint_scales_keep_exponent_bytes(self):
+    def test_uint8_checkpoint_scales_keep_exponent_bytes(self):
         config = fp8.Fp8Config.from_config(
             {"quant_method": "mxfp8", "activation_scheme": "dynamic"}
         )
         weight = torch.arange(128).reshape(2, 64).to(torch.float8_e4m3fn)
         raw = torch.tensor([[0, 127], [128, 254]], dtype=torch.uint8)
-        for scales in (raw, raw.view(torch.float8_e8m0fnu)):
-            with self.subTest(dtype=scales.dtype):
-                layer = self._layer(config)
-                self.assertIsInstance(
-                    layer.quant_method, lm.NPUSerializedMXFP8LinearMethod
-                )
-                self.assertEqual(layer.weight.dtype, weight.dtype)
-                scale = layer.weight_scale_inv
-                self.assertEqual(scale.dtype, torch.uint8)
-                layer.weight.weight_loader(layer.weight, weight)
-                scale.weight_loader(scale, scales)
-                with self.assertRaisesRegex(ValueError, "MXFP8 scales"):
-                    scale.weight_loader(scale, raw.float())
-                layer.quant_method.process_weights_after_loading(layer)
-                self.assertTrue(
-                    torch.equal(
-                        layer.weight.T.view(torch.uint8), weight.view(torch.uint8)
-                    )
-                )
-                self.assertTrue(torch.equal(layer.weight_scale_inv, raw.unsqueeze(0)))
+        layer = self._layer(config)
+        self.assertIsInstance(layer.quant_method, lm.NPUSerializedMXFP8LinearMethod)
+        self.assertEqual(layer.weight.dtype, weight.dtype)
+        scale = layer.weight_scale_inv
+        self.assertEqual(scale.dtype, torch.uint8)
+        layer.weight.weight_loader(layer.weight, weight)
+        scale.weight_loader(scale, raw)
+        layer.quant_method.process_weights_after_loading(layer)
+        self.assertTrue(
+            torch.equal(layer.weight.T.view(torch.uint8), weight.view(torch.uint8))
+        )
+        self.assertTrue(torch.equal(layer.weight_scale_inv, raw.unsqueeze(0)))
 
     def test_tp8_qkv_scale_shards_replicate_kv_heads(self):
         config = fp8.Fp8Config.from_config(

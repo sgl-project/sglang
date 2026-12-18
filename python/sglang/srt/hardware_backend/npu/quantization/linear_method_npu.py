@@ -375,7 +375,7 @@ def npu_w8a8_mxfp8_linear(
 
 
 class NPUSerializedMXFP8LinearMethod(_NPULinearMethodBase):
-    """Load checkpoint E4M3 weights and UE8M0 weight_scale_inv on arch35."""
+    """Load E4M3 weights with UE8M0 scales stored as uint8 on arch35."""
 
     def create_weights(
         self,
@@ -390,17 +390,6 @@ class NPUSerializedMXFP8LinearMethod(_NPULinearMethodBase):
     ):
         from sglang.srt.layers.quantization.fp8 import Fp8LinearMethod
 
-        weight_loader = extra_weight_attrs["weight_loader"]
-
-        def load_param(param, loaded_weight, *args, **kwargs):
-            if getattr(param, "format_ue8m0", False):
-                # Copy E8M0 exponent bytes before TP sharding can cast them.
-                if loaded_weight.dtype == _get_float8_e8m0fnu_dtype():
-                    loaded_weight = loaded_weight.view(torch.uint8)
-                elif loaded_weight.dtype != torch.uint8:
-                    raise ValueError("Expected MXFP8 scales in uint8 or E8M0 format")
-            return weight_loader(param, loaded_weight, *args, **kwargs)
-
         Fp8LinearMethod.create_fp8_weight_(
             layer,
             block_quant=True,
@@ -412,7 +401,7 @@ class NPUSerializedMXFP8LinearMethod(_NPULinearMethodBase):
             input_size=input_size,
             output_size=output_size,
             params_dtype=params_dtype,
-            weight_loader=load_param,
+            weight_loader=extra_weight_attrs["weight_loader"],
             is_checkpoint_fp8_serialized=True,
             skip_block_quant_check=skip_block_quant_check,
         )
