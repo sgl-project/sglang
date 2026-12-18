@@ -33,7 +33,7 @@ def _rotary_embedding_kernel(
     BLOCK_HEADS: tl.constexpr,
     BLOCK_HS_HALF: tl.constexpr,
 ):
-    bt_idx = tl.program_id(0)
+    bt_idx = tl.program_id(0).to(tl.int64)
     head_block_idx = tl.program_id(1)
     token_idx = bt_idx % num_tokens
 
