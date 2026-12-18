@@ -463,6 +463,13 @@ def build_kv_cache(
             else token_to_kv_pool_allocator.page_size
         ),
         is_eagle=spec_algorithm.is_eagle(),
+        mamba_eagle_lookahead=(
+            get_disagg().glm_native_mtp_pd
+            or (
+                get_disagg().disaggregation_native_mtp_bootstrap
+                and get_disagg().disaggregation_mode == "decode"
+            )
+        ),
         tp_cache_group=get_dp_tp_group().cpu_group,
         attn_cp_cache_group=parallel.attn_cp_group.cpu_group,
         attn_tp_cache_group=parallel.attn_tp_group.cpu_group,
@@ -531,6 +538,10 @@ def build_kv_cache(
                 tree_cache=tree_cache,
                 draft_plan=hicache_draft_plan,
             )
+
+        from sglang.srt.disaggregation.native_mtp import register_hidden_hicache
+
+        register_hidden_hicache(tree_cache, token_to_kv_pool_allocator.get_kvcache())
 
     if retraction_backup == "host_pool":
         if not isinstance(tree_cache, UnifiedRadixCache):

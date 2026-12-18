@@ -23,10 +23,8 @@ logger = logging.getLogger(__name__)
 def handle_pd_disaggregation(server_args: ServerArgs) -> None:
     """Validate and normalize PD-disaggregation server args."""
     cfg = resolving_view(server_args)
-
-    # "mooncake_tcp" is mooncake with the TCP transport forced: set MC_FORCE_TCP
-    # so mooncake installs TcpTransport instead of RDMA, rewrite the backend to
-    # mooncake, and skip RDMA HCA selection. Must run before backend-name checks.
+    # Resolve the transport alias before validating native-MTP backend support.
+    # "mooncake_tcp" uses Mooncake's protocol with TCP instead of RDMA.
     if cfg.disaggregation_transfer_backend == "mooncake_tcp":
         os.environ.setdefault("MC_FORCE_TCP", "1")
         declare_resolution(
@@ -42,6 +40,57 @@ def handle_pd_disaggregation(server_args: ServerArgs) -> None:
         logger.info(
             "disaggregation transfer backend 'mooncake_tcp' -> mooncake "
             "with MC_FORCE_TCP=1 (TCP transport, no RDMA)"
+        )
+
+    if cfg.disaggregation_native_mtp_bootstrap:
+        from sglang.srt.disaggregation.native_mtp import validate_native_mtp_bootstrap
+
+        validate_native_mtp_bootstrap(cfg, model_config_of(server_args))
+        logger.info(
+            "GLM native PD MTP bootstrap configured for %s: prefill runs only "
+            "the target model; decode initializes draft KV from transferred "
+            "target hidden states and input embeddings and runs native EAGLE. "
+            "Prefill can run its local vision encoder without a draft worker. "
+            "Both peers require the v3 native-MTP state protocol.",
+            cfg.disaggregation_mode,
+        )
+
+    from sglang.srt.disaggregation.glm_mtp_pd import (
+        is_native_mtp_config,
+        validate_config,
+    )
+
+    if (
+        cfg.disaggregation_mode == "prefill"
+        and cfg.enable_dsa_cache_layer_split
+        and cfg.disaggregation_transfer_backend in ("nixl", "mooncake")
+    ):
+        model = model_config_of(server_args)
+        if "Glm5NextForConditionalGeneration" in (
+            model.hf_config.architectures or []
+        ) and not (
+            cfg.disaggregation_native_mtp_bootstrap or is_native_mtp_config(cfg, model)
+        ):
+            raise ValueError(
+                "GLM-5.3-Flash layer-split prefill requires native MTP "
+                "in this build. Use --speculative-algorithm EAGLE (or NEXTN), "
+                "--speculative-eagle-topk 1 and the same target/draft model on "
+                "BOTH prefill and decode workers. Match speculative steps and "
+                "draft-token counts on both peers. Target-only prefill needs "
+                "--disaggregation-native-mtp-bootstrap on both peers. NIXL PD transfer "
+                "and Mooncake HiCache storage can be used together."
+            )
+
+    if (
+        cfg.disaggregation_mode in ("prefill", "decode")
+        and cfg.disaggregation_transfer_backend in ("nixl", "mooncake")
+        and (cfg.speculative_algorithm or "").upper() in ("EAGLE", "NEXTN")
+        and not cfg.disaggregation_native_mtp_bootstrap
+        and is_native_mtp_config(cfg, model_config_of(server_args))
+    ):
+        validate_config(cfg)
+        declare_resolution(
+            server_args, "handle_pd_disaggregation", glm_native_mtp_pd=True
         )
 
     if cfg.disaggregation_decode_allocation_policy == "prefill_complete":
@@ -208,14 +257,20 @@ def handle_pd_disaggregation(server_args: ServerArgs) -> None:
 
 def _validate_prefill_complete(server_args: ServerArgs) -> None:
     cfg = resolving_view(server_args)
+    # Native GLM MTP has its own CP/layer/state topology validation above.
+    glm_nixl = cfg.glm_native_mtp_pd and cfg.disaggregation_transfer_backend == "nixl"
     unsupported = []
     if cfg.disaggregation_mode not in ("prefill", "decode"):
         unsupported.append("aggregated serving")
-    if cfg.disaggregation_transfer_backend != "mooncake":
-        unsupported.append("transfer backends other than Mooncake")
-    if cfg.pp_size != 1 or cfg.attn_cp_size != 1 or cfg.dcp_size != 1:
+    if cfg.disaggregation_transfer_backend not in ("mooncake", "nixl"):
+        unsupported.append("transfer backends other than Mooncake or NIXL")
+    if (
+        cfg.pp_size != 1
+        or cfg.dcp_size != 1
+        or (cfg.attn_cp_size != 1 and not glm_nixl)
+    ):
         unsupported.append("pipeline or attention context parallelism")
-    if cfg.tp_size != cfg.attn_dp_size:
+    if cfg.tp_size != cfg.attn_dp_size and not glm_nixl:
         unsupported.append("attention tensor parallelism greater than one")
     if cfg.decoupled_spec_role != "null":
         unsupported.append("decoupled speculation")

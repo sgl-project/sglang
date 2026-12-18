@@ -319,6 +319,15 @@ class IndexerKPool(MultiPlatformOp):
         if hasattr(pool, "invalidate_index_buffer_for_layer"):
             pool.invalidate_index_buffer_for_layer(layer_id)
 
+        # Every CP rank still participates in compression collectives. Only
+        # the layer owner may write the paged cache; other ranks have an empty
+        # local allocation and consume the owner's broadcast afterwards.
+        if hasattr(pool, "_is_layer_owned"):
+            write_cache = write_cache and pool._is_layer_owned(layer_id)
+        if not write_cache and not return_compressed:
+            # Compression inputs have already been gathered. A non-owner
+            # with no returned values has no local kernel work to perform.
+            return None
         buf = pool.get_index_k_with_scale_buffer(layer_id=layer_id)
         return kpool_softmax_rotate_write_cache(
             pool=pool,
@@ -355,7 +364,16 @@ class IndexerKPool(MultiPlatformOp):
         layer_id,
         metadata,
     ):
-        batch = key.shape[0]
+        # EAGLE eager draft metadata is planned before MLP-sync appends DP/TP
+        # padding rows. As in _get_topk_paged, only the metadata rows belong to
+        # requests. Keep its per-step lengths and exclude the padding from
+        # cache writes without shrinking the model's collective input buffers.
+        seq_lens = metadata.get_seqlens_int32()
+        batch = seq_lens.shape[0]
+        assert batch <= key.shape[0], (
+            f"KPool decode metadata batch size ({batch}) exceeds key batch size "
+            f"({key.shape[0]})"
+        )
         if batch == 0:
             return
 
@@ -365,13 +383,13 @@ class IndexerKPool(MultiPlatformOp):
 
         pool.kpool_decode_update_index_cache(
             layer_id=layer_id,
-            key=key,
-            slot_score=gate_score,
+            key=key[:batch],
+            slot_score=gate_score[:batch],
             ape=self.index_kpool_compress_ape,
             block_tables=metadata.get_page_table_64(),
             req_pool_indices=forward_batch.req_pool_indices[:batch],
             positions=positions[:batch],
-            seq_lens=metadata.get_seqlens_int32()[:batch],
+            seq_lens=seq_lens,
             out_cache_loc=forward_batch.out_cache_loc[:batch],
             round_scale=self.scale_fmt is not None,
         )
@@ -406,12 +424,15 @@ class IndexerKPool(MultiPlatformOp):
                 pool.invalidate_index_buffer_for_layer(layer_id)
 
             writes, tails = plan.writes, plan.tails
+            write_cache = write_cache and (
+                not hasattr(pool, "_is_layer_owned") or pool._is_layer_owned(layer_id)
+            )
             if writes.is_empty and tails.is_empty:
                 return None
 
             tail_k_buf, tail_score_buf = pool.get_compress_tail_buffers(layer_id)
             if os.environ.get("SGLANG_DSA_KPOOL_DEBUG_BOUNDS") == "1":
-                if not writes.is_empty:
+                if write_cache and not writes.is_empty:
                     active = torch.ones_like(writes.req, dtype=torch.bool)
                     if bool(active.any().item()):
                         active_req = writes.req[active]
@@ -470,7 +491,7 @@ class IndexerKPool(MultiPlatformOp):
                             f"{min_tail_chunk=}, {max_tail_chunk=}, "
                             f"{min_tail_req=}, {max_tail_req=}"
                         )
-            if not writes.is_empty:
+            if write_cache and not writes.is_empty:
                 buf = pool.get_index_k_with_scale_buffer(layer_id=layer_id)
                 kpool_assemble_softmax_rotate_write_cache(
                     pool=pool,

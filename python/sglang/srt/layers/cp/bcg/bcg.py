@@ -124,8 +124,20 @@ class PrefillCPBCGInput:
                 ),
             )
 
-    def allows_replay(self, batch_size, num_tokens, prefix_lens, contains_mm_inputs):
+    def allows_replay(
+        self,
+        batch_size,
+        num_tokens,
+        prefix_lens,
+        contains_mm_inputs,
+        *,
+        model_runner=None,
+        mm_inputs=None,
+    ):
         return True
+
+    def prepare_live_inputs(self, model_runner, forward_batch):
+        return {}
 
     def model_positions(self, forward_batch):
         # No override: retain the runner's existing model/mRoPE selection.
@@ -201,6 +213,8 @@ class PrefillCPBCGInput:
         *,
         static_num_tokens: int,
         capture: bool,
+        global_input_embeds: Optional[torch.Tensor] = None,
+        global_positions: Optional[torch.Tensor] = None,
     ) -> None:
         """Shard global prefill inputs into fixed-address CP-local buffers."""
         # Replay batches may reuse a ForwardBatch object whose metadata was
@@ -239,13 +253,33 @@ class PrefillCPBCGInput:
                 metadata.max_rank_len = [captured_local_tokens] * cp_size
 
         raw_tokens = int(forward_batch.extend_num_tokens)
-        global_positions = forward_batch.positions[:raw_tokens]
+        if global_positions is None:
+            global_positions = forward_batch.positions[:raw_tokens]
         is_first_pp_rank = runner.model_runner.pp_group.is_first_rank
         if is_first_pp_rank:
-            global_input_ids = forward_batch.input_ids[:raw_tokens]
-            global_input_embeds = runner.model_runner.model.get_input_embeddings()(
-                global_input_ids
+            if global_input_embeds is None:
+                global_input_ids = forward_batch.input_ids[:raw_tokens]
+                global_input_embeds = runner.model_runner.model.get_input_embeddings()(
+                    global_input_ids
+                )
+            if global_input_embeds.shape != (
+                raw_tokens,
+                self.input_embeds.shape[1],
+            ) or global_positions.shape != (raw_tokens,):
+                raise ValueError(
+                    "CP graph inputs must contain the unsharded live token rows"
+                )
+            from sglang.srt.disaggregation.native_mtp import (
+                enabled,
+                store_input_embeddings,
             )
+
+            if enabled():
+                store_input_embeddings(
+                    runner.model_runner.token_to_kv_pool,
+                    forward_batch.out_cache_loc[:raw_tokens],
+                    global_input_embeds,
+                )
             local_input_embeds, local_positions = cp_split_before_forward(
                 global_input_embeds,
                 global_positions,

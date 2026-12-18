@@ -54,6 +54,8 @@ class HiCacheStorageConfig:
 
     # Whole-page replication can differ from the target's attention layout.
     rank_replicated: Optional[bool] = None
+    # Rank-local composite state requires a rank-isolated storage namespace.
+    rank_local_state: bool = False
 
     def __post_init__(self):
         if self.dcp_size < 1 or not 0 <= self.dcp_rank < self.dcp_size:
@@ -90,6 +92,8 @@ class HiCacheStorageConfig:
         MLA uses one writer per DCP shard in the first DCP group; with DCP
         disabled, MLA uses TP rank 0 and non-MLA uses every TP rank.
         """
+        if self.rank_local_state:
+            return True
         if self.unified_suffixes is not None and self.attn_cp_rank != 0:
             return False
         return not self.is_rank_replicated or self.tp_rank == self.dcp_rank
@@ -139,6 +143,7 @@ class PoolName(str, Enum):
 
     # Draft KV pool
     DRAFT = "draft"
+    PD_MTP_HIDDEN = "pd_mtp_hidden"
     DRAFT_INDEXER = "draft_indexer"
     DRAFT_SWA = "draft_swa"
 

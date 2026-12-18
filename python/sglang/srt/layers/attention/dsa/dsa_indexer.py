@@ -778,7 +778,9 @@ class Indexer(DSANPUIndexerMixin, BaseFusedOp):
         if is_cp_active(forward_batch) or forward_batch.attn_cp_metadata is not None:
             return False
         # Layer-split needs a no-write fused mode for non-owners; fall back.
-        return not hasattr(get_token_to_kv_pool(), "_is_layer_owned")
+        pool = get_token_to_kv_pool()
+        full_pool = getattr(pool, "full_kv_pool", pool)
+        return not full_pool.layer_shard_enabled
 
     def _aiter_fused_fp8_rope_caches(
         self, device: torch.device, dtype: torch.dtype

@@ -102,6 +102,9 @@ def _estimate_hicache_bytes(
             "set --hicache-ratio or --hicache-size explicitly."
         )
     total = _pool_bytes(pool)
+    hidden_pool = getattr(pool, "pd_mtp_hidden_pool", None)
+    if hidden_pool is not None:
+        total += _pool_bytes(hidden_pool)
     if params.req_to_token_pool.holds_state_slots:
         total += _leaf_bytes(params.token_to_kv_pool_allocator.state.pool)
     drafts = params.mtp_draft_device_pools

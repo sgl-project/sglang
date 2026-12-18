@@ -50,10 +50,17 @@ from sglang.srt.disaggregation.utils import (
     compute_mamba_state_slice_byte_blocks,
     is_elided_entry,
     resolve_dcp_dst_entry_indices,
+    should_send_replicated_state,
     slice_dsa_tail_dst_ptrs_for_pp,
 )
 from sglang.srt.environ import envs
-from sglang.srt.runtime_context import get_device, get_schedule
+from sglang.srt.runtime_context import (
+    get_device,
+    get_disagg,
+    get_parallel,
+    get_schedule,
+    get_spec,
+)
 from sglang.srt.server_args import ServerArgs
 from sglang.srt.utils.aiter import pin_aiter_hip_runtime
 from sglang.srt.utils.common import run_with_deadline
@@ -376,6 +383,11 @@ class KVArgsRegisterInfo:
     staging_total_size: int = 0
     dst_state_data_lens: List[List[int]] = dataclasses.field(default_factory=list)
     dst_aux_item_lens: Optional[List[int]] = None
+    dst_speculative_algorithm: Optional[str] = None
+    dst_glm_mtp_schema: Optional[dict] = None
+    dst_native_mtp_bootstrap: bool = False
+    dst_native_mtp_schema: Optional[dict] = None
+    layout_error: Optional[str] = None
 
     @classmethod
     def from_zmq(cls, msg: List[bytes]):
@@ -436,6 +448,17 @@ class KVArgsRegisterInfo:
             dst_kv_item_len=dst_kv_item_len,
             dst_kv_item_lens=dst_kv_item_lens,
             dst_kv_layer_ids=dst_kv_layer_ids,
+            # v1.0 frames 0..25 stay unchanged; GLM extensions follow them.
+            dst_speculative_algorithm=msg[26].decode("ascii")
+            if len(msg) > 26
+            else None,
+            dst_native_mtp_bootstrap=len(msg) > 27 and msg[27] == b"1",
+            dst_native_mtp_schema=json.loads(msg[28])
+            if len(msg) > 28 and msg[28]
+            else None,
+            dst_glm_mtp_schema=json.loads(msg[29])
+            if len(msg) > 29 and msg[29]
+            else None,
             # msg[20:22] are the layer-id frames above; DCP trails them.
             dst_dcp_size=(
                 int(msg[22].decode("ascii")) if len(msg) > 22 and msg[22] != b"" else 1
@@ -736,6 +759,11 @@ class NixlKVManager(StagingManagerMixin, CommonKVManager):
             )
 
     def _prepared_state_component_indices(self, backend: str) -> frozenset[int]:
+        if get_disagg().disaggregation_native_mtp_bootstrap or getattr(
+            self.kv_args, "glm_mtp_schema", None
+        ):
+            # Owner-filtered DSA and heterogeneous KDA use explicit pairing.
+            return frozenset()
         if get_device().device != "cuda" or backend != "UCX":
             return frozenset()
         if self.pp_size != 1 or self.attn_cp_size != 1 or self.dcp_size != 1:
@@ -1537,6 +1565,7 @@ class NixlKVManager(StagingManagerMixin, CommonKVManager):
                 f"({n_dst}) than prefill ({n_src}); unexpected geometry"
             )
         if n_src == 0:
+            peer_info.dst_homogeneous_mem_kind = "VRAM"
             return
         assert self.src_mem_kind is not None
         src_mem_kind = self.src_mem_kind
@@ -1748,6 +1777,8 @@ class NixlKVManager(StagingManagerMixin, CommonKVManager):
                     self.validate_aux_buffers(
                         dst_info.dst_aux_ptrs, dst_info.dst_aux_item_lens
                     )
+                    if getattr(dst_info, "layout_error", None) is not None:
+                        raise ValueError(dst_info.layout_error)
                     decode_tp_size = dst_info.decode_tp_size
                     if self.kv_shard_state_peer_only:
                         # Every prefill rank checks, not only the state peer:
@@ -1765,6 +1796,13 @@ class NixlKVManager(StagingManagerMixin, CommonKVManager):
                     if (
                         len(kv_chunk.prefill_kv_indices) > 0
                         and self.kv_args.kv_data_ptrs
+                        and (
+                            (
+                                getattr(self.kv_args, "native_mtp_layer_split", False)
+                                or getattr(self.kv_args, "glm_mtp_layer_split", False)
+                            )
+                            or self._should_send_mtp_aux(decode_tp_size)
+                        )
                     ):
                         is_dcp_transfer = dst_info.requires_dcp_relayout
                         if is_dcp_transfer:
@@ -1960,14 +1998,15 @@ class NixlKVManager(StagingManagerMixin, CommonKVManager):
                             for state_xfer_handle in state_xfer_handles:
                                 handles.append(state_xfer_handle)
 
-                        aux_xfer_handle = self.send_aux(
-                            req.agent_name,
-                            kv_chunk.prefill_aux_index,
-                            dst_info.dst_aux_ptrs,
-                            dst_info.dst_aux_item_lens,
-                            req.dst_aux_index,
-                        )
-                        handles.append(aux_xfer_handle)
+                        if self._should_send_mtp_aux(decode_tp_size):
+                            aux_xfer_handle = self.send_aux(
+                                req.agent_name,
+                                kv_chunk.prefill_aux_index,
+                                dst_info.dst_aux_ptrs,
+                                dst_info.dst_aux_item_lens,
+                                req.dst_aux_index,
+                            )
+                            handles.append(aux_xfer_handle)
 
                 # Raise only once every handle of this batch settled, not on the
                 # first ERR: a sibling still in PROC keeps writing into the
@@ -2009,7 +2048,6 @@ class NixlKVManager(StagingManagerMixin, CommonKVManager):
                         and self.check_status(room) == KVPoll.Failed
                     )
                 ):
-                    self._staging_outstanding.pop(room, None)
                     self.transfer_infos.pop(room, None)
                     self.req_to_decode_prefix_len.pop(room, None)
                     if self.enable_staging and self._staging_ctx is not None:
@@ -2018,6 +2056,10 @@ class NixlKVManager(StagingManagerMixin, CommonKVManager):
                         for k in list(self._staging_ctx.prefetch_requested):
                             if k[0] == room:
                                 self._staging_ctx.prefetch_requested.discard(k)
+                    # Deferred allocation publishes Success from sender.clear().
+                    # Keep the worker visible until it can no longer erase a
+                    # recomputation's state for the same room.
+                    self._staging_outstanding.pop(room, None)
             except Exception as e:
                 # Catch all exceptions to prevent silently killing this
                 # worker thread, but still propagate via failure_exception().
@@ -2135,6 +2177,14 @@ class NixlKVManager(StagingManagerMixin, CommonKVManager):
         if decode_kv_args.requires_dcp_relayout:
             self._init_dcp_pack_buffers_once(decode_kv_args.dst_dcp_size)
         self.decode_kv_args_table[agent_name] = decode_kv_args
+        try:
+            self._validate_peer_metadata(decode_kv_args)
+        except (ValueError, RuntimeError, TypeError, KeyError, IndexError) as exc:
+            # Keep the control plane alive. The worker rejects every room for
+            # this peer before posting KV, state or metadata writes.
+            decode_kv_args.layout_error = str(exc)
+            logger.error("NIXL peer layout rejected: peer=%s %s", agent_name, exc)
+            return
         self.agent.add_remote_agent(decode_kv_args.agent_metadata)
         if self.disaggregation_mode == DisaggregationMode.PREFILL:
             self.check_peer_aux_buffer_count(
@@ -2143,12 +2193,87 @@ class NixlKVManager(StagingManagerMixin, CommonKVManager):
             self._prepare_payload_xfer(decode_kv_args)
             self._prepare_state_xfer(decode_kv_args)
 
+    def _validate_peer_metadata(self, peer_info: KVArgsRegisterInfo) -> None:
+        bootstrap = get_disagg().disaggregation_native_mtp_bootstrap
+        if bootstrap != getattr(peer_info, "dst_native_mtp_bootstrap", False):
+            raise ValueError("Native MTP bootstrap must be enabled on both PD peers")
+        if bootstrap:
+            from sglang.srt.disaggregation.native_mtp import validate_peer_state
+
+            validate_peer_state(self.kv_args, peer_info, self.state_tp_size)
+        schema = getattr(self.kv_args, "glm_mtp_schema", None)
+        if bootstrap and (
+            schema is not None
+            or getattr(peer_info, "dst_glm_mtp_schema", None) is not None
+        ):
+            raise ValueError("Target-only and symmetric MTP schemas cannot be mixed")
+        if (
+            schema is not None
+            or getattr(peer_info, "dst_glm_mtp_schema", None) is not None
+        ):
+            if schema is None or getattr(peer_info, "dst_glm_mtp_schema", None) is None:
+                raise ValueError(
+                    "GLM MTP split/DP requires matching P/D protocol versions"
+                )
+            from sglang.srt.disaggregation.glm_mtp_pd import validate_peer_state
+
+            validate_peer_state(self.kv_args, peer_info, self.state_tp_size)
+        cp_hybrid = (
+            get_parallel().enable_cp_tp_group_sharing and self.is_hybrid_mla_backend
+        )
+        if cp_hybrid or bootstrap or schema is not None:
+            local_spec = (get_spec().speculative_algorithm or "NONE").upper()
+            if peer_info.dst_speculative_algorithm is None:
+                raise ValueError(
+                    "GLM CP NIXL requires both P/D images to advertise the "
+                    "metadata schema; rebuild both roles from the PD branch"
+                )
+            if bootstrap:
+                if (
+                    local_spec != "NONE"
+                    or peer_info.dst_speculative_algorithm != "EAGLE"
+                ):
+                    raise ValueError(
+                        "Native MTP bootstrap requires target-only P and EAGLE D"
+                    )
+            elif peer_info.dst_speculative_algorithm != local_spec:
+                raise ValueError(
+                    "Legacy GLM CP NIXL handoff requires the same speculative "
+                    "algorithm on P/D: "
+                    f"prefill={local_spec}, decode={peer_info.dst_speculative_algorithm}. "
+                    "This is the legacy handoff, which transfers prefill draft "
+                    "KV and proposal/hidden states. For target-only GLM prefill "
+                    "and native EAGLE decode, enable "
+                    "--disaggregation-native-mtp-bootstrap on both peers "
+                    "and keep speculative flags only on decode. That mode "
+                    "supports a local prefill encoder and requires interleave "
+                    "CP=TP on prefill (DSA cache layer split is optional)."
+                )
+        remote_lens = peer_info.dst_aux_item_lens
+        if remote_lens is None:
+            if cp_hybrid or bootstrap or schema is not None:
+                raise ValueError("GLM CP NIXL peer is missing metadata item lengths")
+            return
+        if (
+            len(remote_lens) != len(peer_info.dst_aux_ptrs)
+            or list(self.kv_args.aux_item_lens) != remote_lens
+        ):
+            raise ValueError(
+                "NIXL metadata layout mismatch: "
+                f"prefill item lengths={self.kv_args.aux_item_lens}, "
+                f"decode item lengths={remote_lens}. Match speculative decoding, "
+                "hidden-state dtype/width, sampling-mask and checksum settings."
+            )
+
     def _reload_invalidated_peers(self, room_transfer_infos: Dict[str, Any]) -> None:
         # NIXL drops a peer's metadata after a remote-disconnect error and never
         # restores it; reload it from the registration we already hold.
         for agent_name in list(room_transfer_infos):
             peer_info = self.decode_kv_args_table.get(agent_name)
-            if peer_info is None:
+            if (
+                peer_info is None
+                or getattr(peer_info, "layout_error", None) is not None
+            ):
                 continue
             try:
                 if self.agent.check_remote_metadata(agent_name):
@@ -2404,6 +2529,8 @@ class NixlKVManager(StagingManagerMixin, CommonKVManager):
         dst_gpu_id: int,
         dst_mem_kind: str = "VRAM",
     ):
+        if not self.kv_args.kv_data_ptrs:
+            return None
         assert self.src_mem_kind is not None
         return self._send_kvcache_generic(
             peer_name=peer_name,
@@ -2910,6 +3037,36 @@ class NixlKVManager(StagingManagerMixin, CommonKVManager):
         self._post_xfer(xfer_handle, "KVSender failed to post transfer")
         return xfer_handle
 
+    def _should_send_mtp_aux(self, decode_tp_size: int) -> bool:
+        """Elect one writer for replicated target-only state."""
+        if getattr(self.kv_args, "glm_mtp_schema", None):
+            rank = self.kv_args.engine_rank % self.state_tp_size
+            if getattr(self.kv_args, "glm_mtp_layer_split", False):
+                # The final layer owner alone holds the draft seed.
+                return rank == self.state_tp_size - 1
+            return should_send_replicated_state(
+                src_attn_tp_size=self.state_tp_size,
+                dst_attn_tp_size=decode_tp_size,
+                local_tp_rank_in_group=rank,
+            )
+        if not (
+            getattr(self.kv_args, "native_mtp_dtype_signature", None)
+            or getattr(self.kv_args, "glm_mtp_schema", None)
+        ):
+            return True
+        rank = self.kv_args.engine_rank % self.state_tp_size
+        if (
+            getattr(self.kv_args, "native_mtp_layer_split", False)
+            or getattr(self.kv_args, "glm_mtp_layer_split", False)
+        ) or getattr(self.kv_args, "native_mtp_hidden_shard_size", 1) > 1:
+            # All CP owners connect to D; only aux/tails/unsplit KV are replicated.
+            return rank == 0
+        return should_send_replicated_state(
+            src_attn_tp_size=self.state_tp_size,
+            dst_attn_tp_size=decode_tp_size,
+            local_tp_rank_in_group=rank,
+        )
+
     def _send_slot_state(
         self,
         peer_name: str,
@@ -2920,7 +3077,28 @@ class NixlKVManager(StagingManagerMixin, CommonKVManager):
         src_indices: list[int],
         dst_indices: list[int],
         dst_gpu_id: int,
+        src_layer_ids: Optional[List[int]] = None,
+        dst_layer_ids: Optional[List[int]] = None,
     ):
+        if src_layer_ids is not None:
+            pairs = build_transfer_entry_pairs(
+                src_layer_ids,
+                dst_layer_ids or [],
+                len(src_data_ptrs),
+                len(dst_data_ptrs),
+            )
+            dst_data_ptrs = [dst_data_ptrs[j] for _, j in pairs]
+            dst_item_lens = [dst_item_lens[j] for _, j in pairs]
+            return self._send_paired_slot_state(
+                peer_name,
+                src_data_ptrs,
+                src_item_lens,
+                dst_data_ptrs,
+                dst_item_lens,
+                src_indices,
+                dst_indices,
+                dst_gpu_id,
+            )
         dst_data_ptrs = slice_dsa_tail_dst_ptrs_for_pp(
             src_data_ptrs,
             dst_data_ptrs,
@@ -2933,6 +3111,28 @@ class NixlKVManager(StagingManagerMixin, CommonKVManager):
             self.kv_args.prefill_start_layer,
             self.kv_args.prefill_end_layer,
         )
+        return self._send_paired_slot_state(
+            peer_name,
+            src_data_ptrs,
+            src_item_lens,
+            dst_data_ptrs,
+            dst_item_lens,
+            src_indices,
+            dst_indices,
+            dst_gpu_id,
+        )
+
+    def _send_paired_slot_state(
+        self,
+        peer_name,
+        src_data_ptrs,
+        src_item_lens,
+        dst_data_ptrs,
+        dst_item_lens,
+        src_indices,
+        dst_indices,
+        dst_gpu_id,
+    ):
         transfer_blocks = build_dsa_tail_transfer_blocks(
             src_data_ptrs,
             src_item_lens,
@@ -3124,6 +3324,9 @@ class NixlKVManager(StagingManagerMixin, CommonKVManager):
                 src_addrs.append((src_addr, bytes_to_send, self.kv_args.gpu_id))
                 dst_addrs.append((dst_addr, bytes_to_send, dst_gpu_id))
 
+        if not src_addrs:
+            return None
+
         src_descs = self.agent.get_xfer_descs(src_addrs, "VRAM")
         dst_descs = self.agent.get_xfer_descs(dst_addrs, "VRAM")
 
@@ -3232,6 +3435,57 @@ class NixlKVManager(StagingManagerMixin, CommonKVManager):
         dst_state_dim_per_tensor = dst_state_dim_per_tensor or []
         dst_state_layer_ids = dst_state_layer_ids or []
 
+        bootstrap = get_disagg().disaggregation_native_mtp_bootstrap
+        symmetric = bool(getattr(self.kv_args, "glm_mtp_schema", None))
+        split_mtp = bool(
+            (
+                getattr(self.kv_args, "native_mtp_layer_split", False)
+                or getattr(self.kv_args, "glm_mtp_layer_split", False)
+            )
+        )
+        if (
+            not (bootstrap or symmetric)
+            and get_parallel().enable_cp_tp_group_sharing
+            and self.is_hybrid_mla_backend
+            and StateType.MAMBA in state_types
+        ):
+            # CommonKVManager advertises CP rank r as TP rank r. Validate before
+            # either prepared or generic transfers can post a recurrent shard.
+            if self.state_tp_size != decode_tp_size:
+                raise RuntimeError(
+                    "GLM CP NIXL requires matching recurrent-state TP sizes"
+                )
+            if self.attn_cp_rank != decode_tp_rank:
+                raise RuntimeError("GLM CP NIXL connected mismatched state ranks")
+            for i, state_type in enumerate(state_types):
+                if state_type != StateType.MAMBA:
+                    continue
+                src_ptrs = _nth(src_state_data_ptrs, i)
+                dst_ptrs = _nth(dst_state_data_ptrs, i)
+                src_lens = _nth(src_state_item_lens, i)
+                dst_lens = _nth(dst_state_item_lens, i)
+                src_dims = _nth(src_state_dim_per_tensor, i)
+                dst_dims = _nth(dst_state_dim_per_tensor, i)
+                pairs = build_transfer_entry_pairs(
+                    _nth(src_state_layer_ids, i),
+                    _nth(dst_state_layer_ids, i),
+                    len(src_ptrs),
+                    len(dst_ptrs),
+                    allow_positional_fallback=self.pp_size == 1,
+                )
+                for si, di in pairs:
+                    if (
+                        si >= len(src_lens)
+                        or di >= len(dst_lens)
+                        or si >= len(src_dims)
+                        or di >= len(dst_dims)
+                        or src_lens[si] != dst_lens[di]
+                        or src_dims[si] != dst_dims[di]
+                    ):
+                        raise RuntimeError(
+                            f"GLM CP KDA state layout mismatch at {si}->{di}"
+                        )
+
         plan = self._prepared_state_plans.get(peer_name)
         if plan is not None:
             yield from self._send_prepared_states(
@@ -3276,8 +3530,20 @@ class NixlKVManager(StagingManagerMixin, CommonKVManager):
             dst_lids = dst_state_layer_ids[i] if i < len(dst_state_layer_ids) else []
 
             if st == StateType.MAMBA:
-                if self.state_tp_size != decode_tp_size:
-                    if 0 in src_dims:
+                if bootstrap or symmetric:
+                    # All layer owners connect to every D attention rank. Only
+                    # overlapping head partitions may write its recurrent state.
+                    src_rank = self.kv_args.engine_rank % self.state_tp_size
+                    dst_rank = decode_tp_rank % decode_tp_size
+                    if max(
+                        src_rank * decode_tp_size, dst_rank * self.state_tp_size
+                    ) >= min(
+                        (src_rank + 1) * decode_tp_size,
+                        (dst_rank + 1) * self.state_tp_size,
+                    ):
+                        continue
+                if bootstrap or symmetric or self.state_tp_size != decode_tp_size:
+                    if not (bootstrap or symmetric) and 0 in src_dims:
                         raise RuntimeError(
                             "Replicated Mamba PD state transfer currently requires "
                             "matching prefill/decode attention TP sizes"
@@ -3313,6 +3579,22 @@ class NixlKVManager(StagingManagerMixin, CommonKVManager):
                         dst_layer_ids=dst_lids,
                     )
             elif st == StateType.DSA_TAIL:
+                if symmetric and split_mtp:
+                    # Target tails are replicated. The last owner alone also
+                    # registers draft tails; their IDs occupy the draft band.
+                    rank = self.kv_args.engine_rank % self.state_tp_size
+                    selected = [
+                        j
+                        for j, lid in enumerate(src_lids)
+                        if rank == 0 or lid >= self.kv_args.glm_mtp_target_layers
+                    ]
+                    src_ptrs = [src_ptrs[j] for j in selected]
+                    src_lens = [src_lens[j] for j in selected]
+                    src_lids = [src_lids[j] for j in selected]
+                if (
+                    bootstrap or (symmetric and not split_mtp)
+                ) and not self._should_send_mtp_aux(decode_tp_size):
+                    continue
                 h = self._send_slot_state(
                     peer_name,
                     src_ptrs,
@@ -3322,8 +3604,53 @@ class NixlKVManager(StagingManagerMixin, CommonKVManager):
                     list(src_indices),
                     list(dst_indices),
                     dst_gpu_id,
+                    src_layer_ids=src_lids if (bootstrap or symmetric) else None,
+                    dst_layer_ids=dst_lids,
                 )
-            elif st == StateType.DSA:
+            elif (
+                st == StateType.PD_MTP_HIDDEN
+                and getattr(self.kv_args, "native_mtp_hidden_shard_size", 1) > 1
+            ):
+                from sglang.srt.disaggregation.native_mtp import (
+                    iter_hidden_transfer_blocks,
+                )
+
+                for blocks in iter_hidden_transfer_blocks(
+                    src_ptrs,
+                    src_lens,
+                    dst_ptrs,
+                    dst_lens,
+                    src_indices,
+                    dst_indices,
+                    page_size=self.kv_args.page_size,
+                    shard_size=self.kv_args.native_mtp_hidden_shard_size,
+                    shard_rank=self.kv_args.native_mtp_hidden_shard_rank,
+                ):
+                    if not blocks:
+                        continue
+                    src_descs = self.agent.get_xfer_descs(
+                        [(p, n, self.kv_args.gpu_id) for p, _, n in blocks], "VRAM"
+                    )
+                    dst_descs = self.agent.get_xfer_descs(
+                        [(p, n, dst_gpu_id) for _, p, n in blocks], "VRAM"
+                    )
+                    h = self.agent.initialize_xfer(
+                        "WRITE", src_descs, dst_descs, peer_name
+                    )
+                    if not h:
+                        raise RuntimeError(
+                            "Native MTP hidden failed to create transfer"
+                        )
+                    self._post_xfer(h, "Native MTP hidden failed to post transfer")
+                    yield h
+                continue
+            elif st in (StateType.DSA, StateType.PD_MTP_HIDDEN):
+                if (
+                    (bootstrap or symmetric)
+                    and (st == StateType.PD_MTP_HIDDEN or not split_mtp)
+                    and not self._should_send_mtp_aux(decode_tp_size)
+                ):
+                    continue
                 if len(src_indices) != len(dst_indices):
                     raise RuntimeError(
                         f"State index length mismatch at component {i}: "
@@ -3339,6 +3666,9 @@ class NixlKVManager(StagingManagerMixin, CommonKVManager):
                     dst_gpu_id=dst_gpu_id,
                     state_type=st,
                     force_flat=True,
+                    src_layer_ids=src_lids,
+                    dst_layer_ids=dst_lids,
+                    dst_item_lens=dst_lens,
                 )
             elif (
                 st == StateType.SWA
@@ -3541,69 +3871,73 @@ class NixlKVManager(StagingManagerMixin, CommonKVManager):
         self.register_deferred_ack_target(room_to_be_aborted, ack_target)
         self._maybe_ack_drained_abort(room_to_be_aborted)
 
+    def _run_bootstrap_listener(self):
+        """Receive decode registration, transfer metadata, and control messages."""
+        while True:
+            waiting_req_bytes = self.server_socket.recv_multipart()
+            logger.debug(
+                f"Received multipart with total byte size {sum(len(x) for x in waiting_req_bytes)}"
+            )
+
+            # Staging: decode reports consumption watermark back to prefill
+            if waiting_req_bytes[0] == b"WATERMARK":
+                if self.enable_staging:
+                    handle_watermark_msg(self._staging_ctx, waiting_req_bytes)
+                continue
+
+            # Staging: decode replies with allocated staging offset
+            if waiting_req_bytes[0] == b"STAGING_RSP":
+                if self.enable_staging:
+                    handle_staging_rsp(waiting_req_bytes, self.transfer_infos)
+                continue
+
+            # Deferred allocation registers decode before it has KV indices.
+            # Consume these unguarded control frames before NIXL metadata;
+            # ABORT must also reach the native drain/ACK handler below.
+            if self._handle_bootstrap_message(waiting_req_bytes):
+                continue
+
+            if self._handle_abort_notification(waiting_req_bytes):
+                continue
+
+            assert waiting_req_bytes[0] == GUARD, (
+                f"First message should be {GUARD}. Foreign traffic?"
+            )
+            waiting_req_bytes = waiting_req_bytes[1:]
+            room = waiting_req_bytes[0].decode("ascii")
+            agent_name = waiting_req_bytes[3].decode("ascii")
+            if room == "None":
+                # Register new peer and save KV base pointers.
+                self._add_remote_peer(KVArgsRegisterInfo.from_zmq(waiting_req_bytes))
+                logger.debug(f"Register KVArgs from {agent_name} successfully")
+                continue
+            room = int(room)
+            if room not in self.transfer_infos:
+                self.transfer_infos[room] = {}
+            self.transfer_infos[room][agent_name] = TransferInfo.from_zmq(
+                waiting_req_bytes
+            )
+            required_dst_info_num = self.transfer_infos[room][
+                agent_name
+            ].required_dst_info_num
+            logger.debug(f"got info {room=} {agent_name=} {required_dst_info_num=}")
+            if len(self.transfer_infos[room]) == required_dst_info_num:
+                self.resolve_kv_replica_factor(self.transfer_infos[room])
+                self.req_to_decode_prefix_len[room] = next(
+                    (
+                        info.decode_prefix_len
+                        for info in self.transfer_infos[room].values()
+                        if info.decode_prefix_len is not None
+                    ),
+                    0,
+                )
+                logger.debug(f"{room=} is bootstrapped")
+                self.update_status(room, KVPoll.WaitingForInput)
+
     def _start_bootstrap_thread(self):
-        def bootstrap_thread():
-            """This thread recvs transfer info from the decode engine"""
-            while True:
-                waiting_req_bytes = self.server_socket.recv_multipart()
-                logger.debug(
-                    f"Received multipart with total byte size {sum(len(x) for x in waiting_req_bytes)}"
-                )
-
-                # Staging: decode reports consumption watermark back to prefill
-                if waiting_req_bytes[0] == b"WATERMARK":
-                    if self.enable_staging:
-                        handle_watermark_msg(self._staging_ctx, waiting_req_bytes)
-                    continue
-
-                # Staging: decode replies with allocated staging offset
-                if waiting_req_bytes[0] == b"STAGING_RSP":
-                    if self.enable_staging:
-                        handle_staging_rsp(waiting_req_bytes, self.transfer_infos)
-                    continue
-
-                if self._handle_abort_notification(waiting_req_bytes):
-                    continue
-
-                assert waiting_req_bytes[0] == GUARD, (
-                    f"First message should be {GUARD}. Foreign traffic?"
-                )
-                waiting_req_bytes = waiting_req_bytes[1:]
-                room = waiting_req_bytes[0].decode("ascii")
-                agent_name = waiting_req_bytes[3].decode("ascii")
-                if room == "None":
-                    # Register new peer and save KV base pointers.
-                    self._add_remote_peer(
-                        KVArgsRegisterInfo.from_zmq(waiting_req_bytes)
-                    )
-                    logger.debug(f"Register KVArgs from {agent_name} successfully")
-                    continue
-                room = int(room)
-                if room not in self.transfer_infos:
-                    self.transfer_infos[room] = {}
-                self.transfer_infos[room][agent_name] = TransferInfo.from_zmq(
-                    waiting_req_bytes
-                )
-                required_dst_info_num = self.transfer_infos[room][
-                    agent_name
-                ].required_dst_info_num
-                logger.debug(f"got info {room=} {agent_name=} {required_dst_info_num=}")
-                if len(self.transfer_infos[room]) == required_dst_info_num:
-                    self.resolve_kv_replica_factor(self.transfer_infos[room])
-                    self.req_to_decode_prefix_len[room] = next(
-                        (
-                            info.decode_prefix_len
-                            for info in self.transfer_infos[room].values()
-                            if info.decode_prefix_len is not None
-                        ),
-                        0,
-                    )
-                    logger.debug(f"{room=} is bootstrapped")
-                    self.update_status(room, KVPoll.WaitingForInput)
-
         def bootstrap_thread_guarded():
             try:
-                bootstrap_thread()
+                self._run_bootstrap_listener()
             except Exception:
                 logger.exception(
                     "prefill bootstrap_thread died on engine_rank=%s; requests to "
@@ -3615,6 +3949,8 @@ class NixlKVManager(StagingManagerMixin, CommonKVManager):
         threading.Thread(target=bootstrap_thread_guarded).start()
 
     def build_receiver_registration_message(self) -> List[bytes]:
+        from sglang.srt.disaggregation.native_mtp import state_schema
+
         packed_kv_data_ptrs = b"".join(
             struct.pack("Q", ptr) for ptr in self.kv_args.kv_data_ptrs
         )
@@ -3688,6 +4024,14 @@ class NixlKVManager(StagingManagerMixin, CommonKVManager):
             str(self.dcp_rank).encode("ascii"),
             packed_state_data_lens,
             b"1" if self.kv_args.draft_rows_dcp_collapsed else b"0",
+            (get_spec().speculative_algorithm or "NONE").upper().encode("ascii"),
+            b"1" if get_disagg().disaggregation_native_mtp_bootstrap else b"0",
+            json.dumps(state_schema(self.kv_args)).encode("ascii")
+            if get_disagg().disaggregation_native_mtp_bootstrap
+            else b"",
+            json.dumps(self.kv_args.glm_mtp_schema).encode("ascii")
+            if self.kv_args.glm_mtp_schema is not None
+            else b"",
         ]
 
     def build_receiver_metadata_message(

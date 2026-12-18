@@ -1513,6 +1513,7 @@ class TestCPReplicatedStateTransfer(unittest.TestCase):
 
     def test_mooncake_uses_common_cp_state_policy(self):
         manager = object.__new__(MooncakeKVManager)
+        manager.kv_args = SimpleNamespace()
         manager.attn_cp_size = 8
         manager.attn_cp_rank = 3
         manager.is_hybrid_mla_backend = False
@@ -2156,6 +2157,14 @@ class _MemcpyNixlAgent:
 
 
 class TestHeteroTpSwaStateTransfer(CustomTestCase):
+    def setUp(self):
+        super().setUp()
+        runtime = get_context().override_server_args(
+            disaggregation_native_mtp_bootstrap=False
+        )
+        runtime.install()
+        self.addCleanup(runtime.restore)
+
     PAGE_SIZE = 2
     HEAD_BYTES = 4
     NUM_ENTRIES = 4  # K then V of two SWA layers

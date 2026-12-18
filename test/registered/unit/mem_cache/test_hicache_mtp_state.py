@@ -19,6 +19,14 @@ from sglang.test.ci.ci_register import register_cpu_ci
 register_cpu_ci(est_time=10, suite="base-a-test-cpu")
 
 
+@pytest.fixture(autouse=True)
+def runtime():
+    from sglang.srt.runtime_context import get_context
+
+    with get_context().override_server_args(disaggregation_native_mtp_bootstrap=False):
+        yield
+
+
 def _kv_pool(state_pool):
     """A KV pool whose router binds ``state_pool`` as the recurrent state."""
     return SimpleNamespace(

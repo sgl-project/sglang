@@ -498,7 +498,9 @@ class UnifiedTreeCore(UnifiedTreeCoreInterface):
         for slot in params.tree_slots:
             self._family_slot_ids.setdefault(slot.family, slot_ids[slot.component])
         self._independent_windows = windows_stand_alone(params.tree_slots)
-        self.is_eagle = params.is_eagle and TREE_STATE not in self._family_slot_ids
+        self.is_eagle = params.is_eagle and (
+            TREE_STATE not in self._family_slot_ids or params.mamba_eagle_lookahead
+        )
         self.enable_hicache = False
         self.is_host_memory_buffer_only = False
         self.enable_storage = False

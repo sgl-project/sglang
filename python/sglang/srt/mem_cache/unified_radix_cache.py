@@ -75,6 +75,7 @@ from sglang.srt.mem_cache.hybrid_cache.hybrid_cache_controller import (
     HybridCacheController,
     PPPrefetchDecision,
     PrefetchOperation,
+    prefetch_hit_vector,
 )
 from sglang.srt.mem_cache.kv.alloc.demand import KVDemand
 from sglang.srt.mem_cache.kv.alloc.id_space import IdSpaceKind
@@ -142,15 +143,15 @@ if TYPE_CHECKING:
     from sglang.srt.managers.cache_controller import HiCacheAck
     from sglang.srt.managers.schedule_batch import Req, ReqKvInfo
     from sglang.srt.mem_cache.cache_init_params import CacheInitParams
-    from sglang.srt.mem_cache.unified_cache.unified_tree_core_interface import (
-        BaseEvictionResult,
-    )
     from sglang.srt.mem_cache.hybrid_cache.hybrid_cache_controller import (
         PrefetchOperation,
     )
     from sglang.srt.mem_cache.pool_host import PoolEntry
-    from sglang.srt.server_args import ServerArgs
+    from sglang.srt.mem_cache.unified_cache.unified_tree_core_interface import (
+        BaseEvictionResult,
+    )
     from sglang.srt.models.unlimited_ocr_v2_support.document_reuse import DocReuse
+    from sglang.srt.server_args import ServerArgs
 
 from sglang.srt.utils.rank_consensus_checker import rank_consensus
 
@@ -237,6 +238,7 @@ class UnifiedRadixCache(BasePrefixCache):
         if is_cp_sharded_padded():
             self.logical_page_size *= get_cp_strategy().cp_size
         self.disable = params.disable
+        self.mamba_eagle_lookahead = params.mamba_eagle_lookahead
 
         if params.enable_metrics:
             self.init_metrics_collector()
@@ -1613,6 +1615,17 @@ class UnifiedRadixCache(BasePrefixCache):
         # instead of forking it, and the tree frees what the request still held.
         is_finished = req.finished()
         token_ids = req.full_untruncated_fill_ids[:up_to]
+        if self.mamba_eagle_lookahead:
+            # Keep the recurrent checkpoint at its true target-token depth.
+            # The extra key token names the draft slot's shifted embedding;
+            # it does not claim another target KV or recurrent-state step.
+            if len(req.full_untruncated_fill_ids) <= up_to:
+                # Do not attach a state at depth L to an L-1 key merely to
+                # manufacture lookahead. A future checkpoint can publish it.
+                if is_finished:
+                    for comp in self._components_tuple:
+                        comp.cleanup_after_caching_req(req, is_finished=True)
+                return
 
         if self.disable:
             if is_finished:
@@ -1646,9 +1659,14 @@ class UnifiedRadixCache(BasePrefixCache):
         for comp in self._components_tuple:
             effective_cache_len = comp.floor_cache_len(effective_cache_len)
 
+        key_tokens = (
+            req.full_untruncated_fill_ids[: effective_cache_len + 1]
+            if self.mamba_eagle_lookahead
+            else token_ids[:effective_cache_len]
+        )
         radix_key = RadixKey.from_req(
             req,
-            token_ids[:effective_cache_len],
+            key_tokens,
             is_bigram=self.tree_core.is_eagle,
         )
 
@@ -2625,6 +2643,7 @@ class UnifiedRadixCache(BasePrefixCache):
         prefix_keys: Optional[list[str]] = None,
         extra_key: Optional[str] = None,
         cache_salt: Optional[str] = None,
+        matched_prefix_tokens: Optional[list[int]] = None,
     ) -> int:
         """Probe L3 with the request namespace."""
         if (
@@ -2643,20 +2662,92 @@ class UnifiedRadixCache(BasePrefixCache):
         if len(prefetch_key) < self.prefetch_threshold:
             return 0
 
+        _, pool_transfers = self._build_prefetch_transfers(
+            last_host_node_id,
+            prefetch_key,
+            last_hash,
+            matched_prefix_tokens=matched_prefix_tokens,
+            extra_key=extra_key,
+            cache_salt=cache_salt,
+        )
         operation = PrefetchOperation(
             CacheRequestHandle("__storage_hit_query__", 0),
             prefetch_key,
             last_hash,
             prefix_keys,
+            pool_transfers=pool_transfers or None,
         )
         _, storage_hit_count = self.cache_controller._storage_hit_query(operation)
-        storage_hit_count_tensor = torch.tensor(storage_hit_count, dtype=torch.int)
-        self._all_reduce_attn_groups(
-            storage_hit_count_tensor, torch.distributed.ReduceOp.MIN
+        hits = prefetch_hit_vector(operation, storage_hit_count, self.page_size)
+        reduced = torch.tensor(hits, dtype=torch.int)
+        self._all_reduce_attn_groups(reduced, torch.distributed.ReduceOp.MIN)
+        if len(hits) > 1:
+            pages = max(i for i, present in enumerate(reduced.tolist()) if present)
+            return pages * self.page_size
+        return reduced.item() // self.page_size * self.page_size
+
+    def _build_prefetch_transfers(
+        self,
+        last_host_node_id: NodeId,
+        prefetch_key: RadixKey,
+        last_hash: Optional[str],
+        *,
+        matched_prefix_tokens: Optional[Sequence[int]] = None,
+        extra_key: Optional[str] = None,
+        cache_salt: Optional[str] = None,
+    ) -> tuple[dict[ComponentType, list[PoolTransfer]], list[PoolTransfer]]:
+        """Build the component and sidecar descriptors used by an L3 prefetch.
+
+        Keep these descriptors identical between the admission-time existence
+        probe and the later storage read. Otherwise decode may promise a KV-only
+        prefix that the hybrid prefetch must discard when a required state pool
+        (for example Mamba) is missing.
+        """
+        comp_xfers: dict[ComponentType, list[PoolTransfer]] = {}
+        for ct in self.tree_components:
+            if ct == BASE_COMPONENT_TYPE:
+                continue
+            prep = self.components[ct].prepare_prefetch(
+                last_host_node_id, prefetch_tokens=len(prefetch_key)
+            )
+            if prep.staging_tokens == 0:
+                continue
+            transfers = self.tree_core.build_hicache_transfers(
+                ct,
+                last_host_node_id,
+                CacheTransferPhase.PREFETCH,
+                token_ids=prefetch_key.token_ids,
+                prefetch_tokens=len(prefetch_key),
+                staging_tokens=prep.staging_tokens,
+                last_hash=last_hash,
+            )
+            if transfers:
+                comp_xfers[ct] = transfers
+
+        if (
+            self.host_memory_mode == "buffer_only"
+            and self.slot_id(TREE_TOKEN) is not None
+        ):
+            transfers = self.component_of(TREE_TOKEN).build_hicache_transfers(
+                None,
+                CacheTransferPhase.PREFETCH,
+                prefix_key=RadixKey(
+                    array("q", matched_prefix_tokens or ()),
+                    extra_key=extra_key,
+                    is_bigram=self.tree_core.is_eagle,
+                    cache_salt=cache_salt,
+                ),
+            )
+            if transfers:
+                comp_xfers[self.slot_id(TREE_TOKEN)] = transfers
+
+        kv_xfer = PoolTransfer(name=PoolName.KV, host_indices=None)
+        sidecar_xfers = self._build_sidecar_transfers(
+            CacheTransferPhase.PREFETCH, kv_xfer, comp_xfers
         )
-        storage_hit_count = storage_hit_count_tensor.item()
-        storage_hit_count -= storage_hit_count % self.page_size
-        return storage_hit_count
+        aux_xfers = [x for xfers in comp_xfers.values() for x in xfers]
+        aux_xfers.extend(sidecar_xfers)
+        return comp_xfers, aux_xfers
 
     @rank_consensus(same_params=["request.rid", "len(new_input_tokens)"])
     def prefetch_from_storage(
@@ -2748,48 +2839,14 @@ class UnifiedRadixCache(BasePrefixCache):
             if buffer_mode
             else self.inc_host_lock_ref(last_host_node_id).to_dec_params()
         )
-        comp_xfers: dict[ComponentType, list[PoolTransfer]] = {}
-        for ct in self.tree_components:
-            if ct == BASE_COMPONENT_TYPE:
-                continue
-            # Size the component's staging now; it is allocated at hit time,
-            # next to the KV staging, so the query holds no host memory.
-            prep = self.components[ct].prepare_prefetch(
-                last_host_node_id, prefetch_tokens=len(prefetch_key)
-            )
-            if prep.staging_tokens == 0:
-                continue
-            transfers = self.tree_core.build_hicache_transfers(
-                ct,
-                last_host_node_id,
-                CacheTransferPhase.PREFETCH,
-                token_ids=prefetch_key.token_ids,
-                prefetch_tokens=len(prefetch_key),
-                staging_tokens=prep.staging_tokens,
-                last_hash=last_hash,
-            )
-            if transfers:
-                comp_xfers[ct] = transfers
-        if buffer_mode and self.slot_id(TREE_TOKEN) is not None:
-            transfers = self.component_of(TREE_TOKEN).build_hicache_transfers(
-                None,
-                CacheTransferPhase.PREFETCH,
-                prefix_key=RadixKey(
-                    array("q", matched_prefix_tokens or ()),
-                    extra_key=extra_key,
-                    is_bigram=self.tree_core.is_eagle,
-                    cache_salt=cache_salt,
-                ),
-            )
-            if transfers:
-                comp_xfers[self.slot_id(TREE_TOKEN)] = transfers
-        kv_xfer = PoolTransfer(name=PoolName.KV, host_indices=None)
-        sidecar_xfers = self._build_sidecar_transfers(
-            CacheTransferPhase.PREFETCH, kv_xfer, comp_xfers
+        comp_xfers, aux_xfers = self._build_prefetch_transfers(
+            last_host_node_id,
+            prefetch_key,
+            last_hash,
+            matched_prefix_tokens=matched_prefix_tokens,
+            extra_key=extra_key,
+            cache_salt=cache_salt,
         )
-
-        aux_xfers = [x for xfers in comp_xfers.values() for x in xfers]
-        aux_xfers.extend(sidecar_xfers)
         submission = self.cache_controller.submit_prefetch(
             request,
             prefetch_key,

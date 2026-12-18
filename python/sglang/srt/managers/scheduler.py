@@ -1666,7 +1666,11 @@ class Scheduler(
             else:
                 draft_token_to_kv_pool = self.draft_worker.primary_draft_kv_pool
 
-        if self.spec_algorithm.carries_draft_hidden_states():
+        if get_disagg().disaggregation_native_mtp_bootstrap:
+            # Token state carries the full target hidden sequence. Neither
+            # peer uses auxiliary draft seeds in this mode.
+            disagg_hidden_size, disagg_hidden_states_dtype = 16, torch.float32
+        elif self.spec_algorithm.carries_draft_hidden_states():
             # Derive the rank-uniform PD wire schema from config because only the
             # last prefill PP stage owns a draft runner.
             draft_model_config = ModelConfig.from_server_args(

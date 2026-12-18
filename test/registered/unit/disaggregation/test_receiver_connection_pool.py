@@ -141,6 +141,12 @@ class TestReceiverConnectionPool(CustomTestCase):
 
 
 class TestReceiverControlMessages(CustomTestCase):
+    def setUp(self):
+        super().setUp()
+        from sglang.srt.runtime_context import get_context
+
+        self.enterContext(get_context().override_server_args())
+
     @classmethod
     def setUpClass(cls):
         super().setUpClass()
@@ -178,6 +184,7 @@ class TestReceiverControlMessages(CustomTestCase):
             engine_rank=0,
             gpu_id=0,
             draft_rows_dcp_collapsed=True,
+            glm_mtp_schema=None,
         )
         manager.agent = SimpleNamespace(
             name="nixl-peer", get_agent_metadata=lambda: b"agent-desc"
@@ -288,6 +295,8 @@ class TestReceiverControlMessages(CustomTestCase):
                 layer,
             ],
         }
+        expected["mooncake"].append(b"null")
+        expected["nixl"].extend([b"NONE", b"0", b"", b""])
         for backend, (enabled, exchange) in product(
             self.backends, ((False, False), (True, True), (False, True))
         ):

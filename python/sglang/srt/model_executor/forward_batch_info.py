@@ -250,6 +250,15 @@ def get_server_return_hidden_states_mode() -> CaptureHiddenMode:
     return CaptureHiddenMode.NULL
 
 
+def get_model_capture_hidden_states_mode() -> CaptureHiddenMode:
+    """Internal capture must not enable hidden-state responses in the API."""
+    from sglang.srt.disaggregation.native_mtp import enabled
+
+    if enabled():
+        return CaptureHiddenMode.FULL
+    return get_server_return_hidden_states_mode()
+
+
 def get_required_capture_hidden_mode(
     capture_hidden_mode: CaptureHiddenMode,
     spec_info: Optional[SpecInput],
@@ -948,7 +957,7 @@ class ForwardBatch(ForwardBatchDeepSeekMHAMixin):
                 if model_runner.is_draft_worker
                 else max(
                     batch.return_hidden_states_mode,
-                    get_server_return_hidden_states_mode(),
+                    get_model_capture_hidden_states_mode(),
                 )
             )
             capture_hidden_mode = get_required_capture_hidden_mode(

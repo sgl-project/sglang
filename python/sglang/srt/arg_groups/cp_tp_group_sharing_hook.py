@@ -83,8 +83,23 @@ def resolve_cp_tp_group_sharing(server_args: Any, model: Any) -> None:
                 "CP/TP group sharing only supports DFLASH or native MTP with top-k 1."
             )
 
+    glm_split_bootstrap = (
+        model.hf_config.architectures[0] == "Glm5NextForConditionalGeneration"
+        and cfg.disaggregation_mode == "prefill"
+        and cfg.disaggregation_transfer_backend in ("nixl", "mooncake")
+        and cfg.disaggregation_native_mtp_bootstrap
+        and cfg.speculative_algorithm is None
+    )
+    from sglang.srt.disaggregation.glm_mtp_pd import is_native_mtp_config
+
+    glm_split_mtp = cfg.disaggregation_mode == "prefill" and is_native_mtp_config(
+        cfg, model
+    )
     unsupported = {
-        "enable-dsa-cache-layer-split": cfg.enable_dsa_cache_layer_split,
+        "enable-dsa-cache-layer-split": (
+            cfg.enable_dsa_cache_layer_split
+            and not (glm_split_bootstrap or glm_split_mtp)
+        ),
         "dcp-size > 1": cfg.dcp_size > 1,
         "enable-mixed-chunk": cfg.enable_mixed_chunk,
         "moe-dp-size > 1": cfg.moe_dp_size > 1,
@@ -109,14 +124,26 @@ def resolve_cp_tp_group_sharing(server_args: Any, model: Any) -> None:
         if cfg.disaggregation_mode != "null":
             # Decode pairs with this prefill as plain TP whether it runs no
             # speculation or one of the algorithms the check above admits.
+            mooncake_dflash = (
+                cfg.disaggregation_transfer_backend == "mooncake"
+                and cfg.speculative_algorithm == "DFLASH"
+                and view.ep_size == 1
+            )
+            native_prefill = (
+                cfg.disaggregation_transfer_backend in ("nixl", "mooncake")
+                and (
+                    cfg.speculative_algorithm is None
+                    or cfg.speculative_algorithm.upper() in ("EAGLE", "NEXTN")
+                )
+                and view.moe_a2a_backend == "none"
+            )
             unsupported |= {
-                "disaggregation-mode decode": cfg.disaggregation_mode == "decode",
-                "disaggregation-transfer-backend != mooncake": (
-                    cfg.disaggregation_transfer_backend != "mooncake"
+                "disaggregation-mode decode": cfg.disaggregation_mode != "prefill",
+                "GLM CP PD transport/speculation combination": not (
+                    mooncake_dflash or native_prefill
                 ),
                 "pp-size > 1": cfg.pp_size > 1,
                 "dp-size > 1": cfg.dp_size > 1,
-                "ep-size > 1": view.ep_size > 1,
             }
     elif arch == "KimiK31ForConditionalGeneration":
         # Prefill only: the decode node serves TP (+ DCP).

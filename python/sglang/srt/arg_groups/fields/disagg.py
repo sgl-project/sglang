@@ -56,6 +56,17 @@ class Disagg(msgspec.Struct):
         Literal["null", "prefill", "decode"],
         'Only used for PD disaggregation. "prefill" for prefill-only server, and "decode" for decode-only server. If not specified, it is not PD disaggregated',
     ] = "null"
+    glm_native_mtp_pd: bool = False
+    disaggregation_native_mtp_bootstrap: A[
+        bool,
+        "GLM native MTP with target-only prefill: transfer target hidden states and input embeddings "
+        "and initialize draft KV on decode. Enable on both NIXL or Mooncake PD roles. "
+        "This does not enable MTP on prefill: omit all prefill speculative flags; "
+        "keep native EAGLE top-k 1 on decode. Prefill may retain its local vision encoder. "
+        "Requires PP=1 and prefill interleave CP=TP, with optional DSA cache layer split "
+        "(Mooncake also accepts plain TP prefill). "
+        "Both peers must use the v3 native-MTP state protocol.",
+    ] = False
     disaggregation_decode_allocation_policy: A[
         Literal["early", "prefill_complete"],
         "When to reserve per-request decode KV in disaggregated serving. "

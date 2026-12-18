@@ -4294,6 +4294,12 @@ class HybridLinearKVPool(KVCache):
         host_to_device_ratio: Optional[int] = None,
         use_fp4_indexer: bool = False,
         use_combined_kv_buffer: bool = False,
+        # DSA CP layer-split is implemented by the compact full-attention
+        # child pool.  Keep these arguments on the hybrid wrapper so the
+        # configurator can forward the shard assignment without passing an
+        # unknown keyword to HybridLinearKVPool itself.
+        layer_shard_rank: Optional[int] = None,
+        layer_shard_size: int = 1,
     ):
         self.size = size
         self.dtype = dtype
@@ -4374,6 +4380,14 @@ class HybridLinearKVPool(KVCache):
                 fp8_cast_on_write=fp8_cast_on_write,
                 **hisparse_kwargs,
                 use_fp4_indexer=use_fp4_indexer,
+                **(
+                    dict(
+                        layer_shard_rank=layer_shard_rank,
+                        layer_shard_size=layer_shard_size,
+                    )
+                    if layer_shard_rank is not None
+                    else {}
+                ),
             )
         else:
             MLAPoolClass = (
@@ -4392,7 +4406,7 @@ class HybridLinearKVPool(KVCache):
                 enable_memory_saver=enable_memory_saver,
                 **({"use_combined_kv_buffer": True} if use_combined_kv_buffer else {}),
             )
-        if isinstance(self.full_kv_pool, MHATokenToKVPool):
+        if isinstance(self.full_kv_pool, (MHATokenToKVPool, DSATokenToKVPool)):
             # Only the hybrid root knows the model IDs of its compact child.
             self.full_kv_pool.model_layer_ids = tuple(full_attention_layer_ids)
         self.full_attention_layer_id_mapping = {
@@ -4476,6 +4490,8 @@ class HybridLinearKVPool(KVCache):
     def get_kv_layer_ids(self):
         """Global layer ids aligned with the full-attention KV buffers."""
         layer_ids = list(self.full_attention_layer_id_mapping)
+        if getattr(self.full_kv_pool, "layer_shard_enabled", False):
+            layer_ids = [layer for layer in layer_ids if self._is_layer_owned(layer)]
         if self.use_mla and _is_npu and layer_ids:
             data_ptrs, _, _ = self.get_contiguous_buf_infos()
             return layer_ids * (len(data_ptrs) // len(layer_ids))
@@ -4531,6 +4547,13 @@ class HybridLinearKVPool(KVCache):
                 f"{layer_id=} not in full attention layers: {self.full_attention_layer_id_mapping.keys()}"
             )
         return self.full_attention_layer_id_mapping[layer_id]
+
+    def _is_layer_owned(self, layer_id: int) -> bool:
+        # Indexer kernels bypass the child pool's guarded setters. Their write
+        # gate must use compact DSA layer IDs before accessing an owned buffer.
+        layer_id = self._transfer_full_attention_id(layer_id)
+        owns_layer = getattr(self.full_kv_pool, "_is_layer_owned", None)
+        return owns_layer(layer_id) if owns_layer is not None else True
 
     def register_layer_transfer_counter(self, layer_transfer_counter: LayerDoneCounter):
         self.layer_transfer_counter = layer_transfer_counter
@@ -4669,6 +4692,9 @@ class HybridLinearKVPool(KVCache):
 
     def move_kv_cache(self, tgt_loc: torch.Tensor, src_loc: torch.Tensor):
         self.full_kv_pool.move_kv_cache(tgt_loc, src_loc)
+        hidden = getattr(self, "pd_mtp_hidden_pool", None)
+        if hidden is not None:
+            hidden.move_kv_cache(tgt_loc, src_loc)
 
     def get_cpu_copy(self, indices, mamba_indices=None, req_pool_index=None):
         kv_cpu = self.full_kv_pool.get_cpu_copy(indices, req_pool_index=req_pool_index)
@@ -4678,12 +4704,20 @@ class HybridLinearKVPool(KVCache):
             if mamba_indices is not None
             else None
         )
+        hidden = getattr(self, "pd_mtp_hidden_pool", None)
+        if hidden is not None:
+            return kv_cpu, mamba_cpu, hidden.get_cpu_copy(indices)
         return kv_cpu, mamba_cpu
 
     def load_cpu_copy(
         self, cache_cpu, indices, mamba_indices=None, req_pool_index=None
     ):
-        kv_cpu, mamba_cpu = cache_cpu
+        kv_cpu, mamba_cpu = cache_cpu[:2]
+        hidden = getattr(self, "pd_mtp_hidden_pool", None)
+        if hidden is not None:
+            if len(cache_cpu) != 3:
+                raise ValueError("PD MTP backup is missing target hidden states")
+            hidden.load_cpu_copy(cache_cpu[2], indices)
         self.full_kv_pool.load_cpu_copy(kv_cpu, indices, req_pool_index=req_pool_index)
         if mamba_cpu is not None and mamba_indices is not None:
             self.mamba_pool.load_cpu_copy(

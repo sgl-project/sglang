@@ -5217,6 +5217,9 @@ class DeepseekSparseAttnMultiStepBackend:
         forward_batch: ForwardBatch,
         in_capture: bool = False,
     ):
+        if not self.attn_backends:
+            return
+
         from sglang.srt.model_executor.forward_batch_info import build_inner_fb_view
 
         inner_fb = None

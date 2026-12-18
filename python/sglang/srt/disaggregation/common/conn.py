@@ -133,6 +133,7 @@ class PrefillServerInfo:
     kv_cache_dtype: Optional[str]
     follow_bootstrap_room: bool
     enable_dsa_cache_layer_split: bool = False
+    native_mtp_hidden_shard_size: int = 1
     dsv41_spec_layout: Optional[dict] = None
     spec_kv_layout: Optional[dict] = None
     kv_layout: Optional[str] = None
@@ -172,6 +173,7 @@ class PrefillServerInfo:
         self.follow_bootstrap_room = bool(self.follow_bootstrap_room)
         self.enable_dsa_cache_layer_split = bool(self.enable_dsa_cache_layer_split)
         self.stores_to_linker = bool(self.stores_to_linker)
+        self.native_mtp_hidden_shard_size = int(self.native_mtp_hidden_shard_size)
         self.prefill_http_port = (
             int(self.prefill_http_port) if self.prefill_http_port is not None else None
         )
@@ -357,7 +359,10 @@ class CommonKVManager(BaseKVManager):
         self.customized_info_enabled = (
             envs.SGLANG_DISAGG_CUSTOMIZED_INFO_MAX_BYTES.get() > 0
         )
-        self.exchange_aux_item_lens = self.customized_info_enabled or (
+        self.exchange_aux_item_lens = (
+            {StateType.MAMBA, StateType.DSA}.issubset(args.state_types)
+            or self.customized_info_enabled
+        ) or (
             get_disagg().disaggregation_max_top_logprobs_num
             != MetadataBuffers.DEFAULT_TOP_LOGPROBS_NUM
         )
@@ -467,10 +472,7 @@ class CommonKVManager(BaseKVManager):
         )
         self.deferred_bootstrap = None
         if self.defer_decode_allocation:
-            if any(state != StateType.DSA for state in args.state_types):
-                raise ValueError(
-                    "prefill_complete currently supports full-attention and DSA KV pools only"
-                )
+            self._validate_deferred_state_types(args)
             if disaggregation_mode == DisaggregationMode.PREFILL:
                 self.deferred_bootstrap = DeferredBootstrap(
                     envs.SGLANG_DISAGGREGATION_WAITING_TIMEOUT.get()
@@ -518,6 +520,7 @@ class CommonKVManager(BaseKVManager):
             self.session_pool_lock = threading.Lock()
             self.addr_to_rooms_tracker: Dict[str, Set[int]] = defaultdict(set)
             self.prefill_response_tracker: Dict[int, Set[int]] = {}
+            self.prefill_ready_tracker: Dict[int, Set[int]] = {}
             # Deferred KV release: room -> current generation and ranks that
             # ACKed. The generation rejects an old request's late ACK after room
             # reuse.
@@ -551,6 +554,22 @@ class CommonKVManager(BaseKVManager):
         else:
             raise ValueError(
                 f"Unsupported DisaggregationMode: {self.disaggregation_mode}"
+            )
+
+    def _validate_deferred_state_types(self, args: KVArgs) -> None:
+        allowed = {StateType.DSA}
+        if (
+            get_disagg().glm_native_mtp_pd
+            and get_disagg().disaggregation_transfer_backend == "nixl"
+            and args.glm_mtp_schema is not None
+        ):
+            # Retain the request's recurrent slot and open index-K tail until
+            # the existing native-MTP transfer (including draft state) drains.
+            allowed.update((StateType.MAMBA, StateType.DSA_TAIL))
+        if any(state not in allowed for state in args.state_types):
+            raise ValueError(
+                "prefill_complete supports full-attention/DSA KV pools or "
+                "NIXL GLM native MTP state pools"
             )
 
     def prepare_send_state_indices(
@@ -850,11 +869,11 @@ class CommonKVManager(BaseKVManager):
     def _notify_bootstrap(self, room: int, notification: BootstrapNotification) -> None:
         if notification is None:
             return
-        endpoint, failed = notification
+        endpoints, failed = notification
         # Use the normal status channel; readiness does not authorize writes.
         # No room-table lock is held while sending to a potentially dead peer.
         self.send_kv_status_message(
-            targets=[endpoint],
+            targets=endpoints,
             bootstrap_room=room,
             status=KVPoll.Failed if failed else KVPoll.WaitingForInput,
             failure_reason="Prefill bootstrap failed" if failed else None,
@@ -863,25 +882,35 @@ class CommonKVManager(BaseKVManager):
     def _handle_bootstrap_message(self, msg: List[bytes]) -> bool:
         if self.deferred_bootstrap is None or not msg:
             return False
-        if msg[0] not in (b"BOOTSTRAP", b"ABORT"):
+        if msg[0] == ABORT_TAG:
+            notification = AbortNotification.from_zmq(msg)
+            if notification is None:
+                return True
+            room = notification.room
+            # Legacy ABORT carries only the room. Retain cancellation even if
+            # it beats source creation, without requiring a return address.
+            self._notify_bootstrap(room, self.deferred_bootstrap.fail(room))
+            if (
+                room in self.request_status
+                and self.request_status[room] != KVPoll.Success
+            ):
+                self.update_status(room, KVPoll.Failed)
+            # The backend must also drain outstanding writes and send any ACK.
+            return False
+        if msg[0] != b"BOOTSTRAP":
             return False
         try:
             room = int(msg[1])
             endpoint = (msg[2].decode("ascii"), int(msg[3]))
+            expected_endpoints = int(msg[4]) if len(msg) > 4 else 1
         except (IndexError, ValueError, UnicodeDecodeError):
             logger.warning("Dropping malformed bootstrap control message")
             return True
-        if msg[0] == b"BOOTSTRAP":
-            self._notify_bootstrap(
-                room, self.deferred_bootstrap.register(room, endpoint)
-            )
-            return True
-        # Retain cancellation even if it beats source creation. Let the backend
-        # process ABORT normally as well, including ACK/draining after allocation.
-        self.deferred_bootstrap.fail(room)
-        if room in self.request_status and self.request_status[room] != KVPoll.Success:
-            self.update_status(room, KVPoll.Failed)
-        return False
+        self._notify_bootstrap(
+            room,
+            self.deferred_bootstrap.register(room, endpoint, expected_endpoints),
+        )
+        return True
 
     def record_failure(self, bootstrap_room: int, failure_reason: str):
         with self.failure_lock:
@@ -1102,9 +1131,14 @@ class CommonKVManager(BaseKVManager):
             logger.debug("Dropping late status for cleared room %s", bootstrap_room)
             return
         if status == KVPoll.WaitingForInput and self.defer_decode_allocation:
-            # The policy currently requires one authoritative prefill rank.
-            # Do not mix this notification into the transfer-success counter.
-            self.update_status(bootstrap_room, KVPoll.WaitingForInput)
+            # Readiness and transfer completion are separate barriers. Repeated
+            # ready frames must not stand in for a slower layer/state owner.
+            ready_ranks = self.prefill_ready_tracker.get(bootstrap_room)
+            expected = self.required_prefill_response_num_table.get(bootstrap_room)
+            if ready_ranks is not None and expected is not None:
+                ready_ranks.add(prefill_rank)
+                if len(ready_ranks) >= expected:
+                    self.update_status(bootstrap_room, KVPoll.WaitingForInput)
             return
         if status == KVPoll.Success:
             completed_ranks = self.prefill_response_tracker.get(bootstrap_room)
@@ -1641,7 +1675,24 @@ class CommonKVManager(BaseKVManager):
         """Compute TP/CP/PP rank mapping and store on the PrefillServerInfo object.
         Deterministic for a given (bootstrap_addr, decode engine) pair."""
         # TP rank mapping
-        if info.attn_cp_size == 1 and info.enable_kv_cache_sharding:
+        # Only MLA shards across attn-TP, so non-MLA never reads the sharding flag.
+        if (
+            self.is_hybrid_mla_backend
+            and (
+                info.enable_dsa_cache_layer_split
+                or getattr(info, "native_mtp_hidden_shard_size", 1) > 1
+            )
+            and info.attn_cp_size == 1
+        ):
+            # GLM CP/TP sharing advertises the CP owners as TP ranks. Each
+            # decode attention rank needs ALL hidden slices / DSA layers, including owners
+            # outside its recurrent-head overlap. The sender separately slices
+            # the KDA heads; DP groups repeat this mapping independently.
+            target_tp_rank = None
+            target_tp_ranks = list(range(info.attn_tp_size))
+            required_dst_info_num = self.attn_tp_size
+            required_prefill_response_num = info.attn_tp_size
+        elif info.attn_cp_size == 1 and info.enable_kv_cache_sharding:
             # KV pages striped over the registered TP ranks (MLA attn-TP, or CP-TP
             # group sharing's CP ranks): pull from all (None marks every real sender).
             assert self.attn_tp_size == info.attn_tp_size, (
@@ -1804,6 +1855,7 @@ class CommonKVManager(BaseKVManager):
             "spec_kv_layout": self.spec_kv_layout or None,
             "load_balance_method": get_parallel().load_balance_method,
             "enable_dsa_cache_layer_split": get_parallel().enable_dsa_cache_layer_split,
+            "native_mtp_hidden_shard_size": self.kv_args.native_mtp_hidden_shard_size,
             "enable_kv_cache_sharding": get_parallel().enable_kv_cache_sharding,
             "stores_to_linker": get_memory().enable_unified_cache_external_linker,
             # Self-register the HTTP API port so the decode can derive the PD
@@ -2650,9 +2702,9 @@ class CommonKVSender(BaseKVSender):
                 if key[0] == self.bootstrap_room:
                     staging_ctx.prefetch_requested.discard(key)
         if notification is not None:
-            endpoint, failed = notification
+            endpoints, failed = notification
             self.kv_mgr.send_kv_status_message(
-                targets=[endpoint],
+                targets=endpoints,
                 bootstrap_room=self.bootstrap_room,
                 status=KVPoll.Failed if failed else KVPoll.Success,
                 failure_reason="Prefill bootstrap failed" if failed else None,
@@ -2732,6 +2784,8 @@ class CommonKVReceiver(BaseKVReceiver):
             return
         self.kv_mgr.addr_to_rooms_tracker[self.bootstrap_addr].add(self.bootstrap_room)
         self.kv_mgr.prefill_response_tracker.setdefault(self.bootstrap_room, set())
+        if mgr.defer_decode_allocation:
+            mgr.prefill_ready_tracker[self.bootstrap_room] = set()
         self.kv_mgr.update_status(self.bootstrap_room, KVPoll.Bootstrapping)
 
     def init(self, prefill_dp_rank: int):
@@ -2758,9 +2812,18 @@ class CommonKVReceiver(BaseKVReceiver):
                 "Set --disaggregation-decode-allocation-policy identically on both roles."
             )
         elif policy == "prefill_complete" and (
-            info.attn_tp_size != 1 or info.attn_cp_size != 1 or info.pp_size != 1
+            info.pp_size != 1
+            or (
+                (info.attn_tp_size != 1 or info.attn_cp_size != 1)
+                and not (
+                    get_disagg().glm_native_mtp_pd
+                    and get_disagg().disaggregation_transfer_backend == "nixl"
+                )
+            )
         ):
-            reason = "prefill_complete requires peer attention TP1/CP1/PP1"
+            reason = (
+                "prefill_complete requires peer PP1 and TP1/CP1 or NIXL GLM native MTP"
+            )
         if reason is not None:
             self.kv_mgr.record_failure(self.bootstrap_room, reason)
             self.kv_mgr.update_status(self.bootstrap_room, KVPoll.Failed)
@@ -2803,6 +2866,7 @@ class CommonKVReceiver(BaseKVReceiver):
                             str(self.bootstrap_room).encode("ascii"),
                             self.kv_mgr.local_ip.encode("ascii"),
                             str(self.kv_mgr.rank_port).encode("ascii"),
+                            str(self.required_dst_info_num).encode("ascii"),
                         ]
                     )
         except zmq.ZMQError:
@@ -3160,6 +3224,8 @@ class CommonKVReceiver(BaseKVReceiver):
         self.kv_mgr.request_status.pop(self.bootstrap_room, None)
         self.kv_mgr.required_prefill_response_num_table.pop(self.bootstrap_room, None)
         self.kv_mgr.prefill_response_tracker.pop(self.bootstrap_room, None)
+        if self.kv_mgr.defer_decode_allocation:
+            self.kv_mgr.prefill_ready_tracker.pop(self.bootstrap_room, None)
         self.kv_mgr.addr_to_rooms_tracker[self.bootstrap_addr].discard(
             self.bootstrap_room
         )
@@ -3260,6 +3326,7 @@ class CommonKVBootstrapServer(BaseKVBootstrapServer):
         self.state_wire_by_stage: Dict[int, Optional[list]] = {}
         self.follow_bootstrap_room: Optional[bool] = None
         self.enable_dsa_cache_layer_split: Optional[bool] = None
+        self.native_mtp_hidden_shard_size: Optional[int] = None
         self.enable_kv_cache_sharding: Optional[bool] = None
         self.stores_to_linker: Optional[bool] = None
         self.prefill_http_port: Optional[int] = None
@@ -3430,6 +3497,20 @@ class CommonKVBootstrapServer(BaseKVBootstrapServer):
         if self.stores_to_linker is None:
             self.stores_to_linker = bool(data.get("stores_to_linker", False))
 
+        hidden_shards = int(data.get("native_mtp_hidden_shard_size", 1))
+        if hidden_shards not in (1, self.attn_tp_size) or (
+            hidden_shards > 1 and self.attn_cp_size != 1
+        ):
+            return web.Response(
+                text="Invalid native MTP hidden shard topology", status=400
+            )
+        if self.native_mtp_hidden_shard_size is None:
+            self.native_mtp_hidden_shard_size = hidden_shards
+        elif self.native_mtp_hidden_shard_size != hidden_shards:
+            return web.Response(
+                text="Inconsistent native MTP hidden shard topology", status=400
+            )
+
         if system_dp_size == 1:
             dp_group = attn_dp_rank
         else:
@@ -3499,6 +3580,7 @@ class CommonKVBootstrapServer(BaseKVBootstrapServer):
                     else True
                 ),
                 enable_dsa_cache_layer_split=bool(self.enable_dsa_cache_layer_split),
+                native_mtp_hidden_shard_size=self.native_mtp_hidden_shard_size or 1,
                 enable_kv_cache_sharding=bool(self.enable_kv_cache_sharding),
                 stores_to_linker=bool(self.stores_to_linker),
                 prefill_http_port=self.prefill_http_port,

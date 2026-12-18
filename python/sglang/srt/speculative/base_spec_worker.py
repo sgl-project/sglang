@@ -326,7 +326,12 @@ class BaseSpecWorker(ABC):
             return HiCacheDraftPlan(
                 mode=HiCacheDraftMode.FUSED, device_pools=draft_pools
             )
-        if _can_pack_hicache_mtp(spec_algorithm, draft_runners):
+        from sglang.srt.disaggregation.native_mtp import enabled as native_pd_bootstrap
+
+        if (
+            _can_pack_hicache_mtp(spec_algorithm, draft_runners)
+            and not native_pd_bootstrap()
+        ):
             _check_hicache_draft_dcp_layout(HiCacheDraftMode.PACKED, draft_pools)
             target_model_runner.mtp_draft_device_pools = draft_pools
             target_mamba_pool = (

@@ -44,6 +44,7 @@ class CacheConfig:
     dtype: torch.dtype = torch.bfloat16
     eviction_policy: str = "lru"
     is_eagle: bool = False
+    mamba_eagle_lookahead: bool = False
 
     @property
     def has_mamba(self) -> bool:

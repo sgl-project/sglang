@@ -963,6 +963,30 @@ class HiCacheController:
                 for layer_range in unified_plan.layer_ranges
                 for head_group in range(unified_plan.head_group_num)
             ]
+        from sglang.srt.disaggregation import glm_mtp_pd, native_mtp
+
+        mode = native_mtp if native_mtp.enabled() else glm_mtp_pd
+        enabled, storage_namespace, pool_dtype_signature = (
+            mode.enabled,
+            mode.storage_namespace,
+            mode.pool_dtype_signature,
+        )
+        rank_local_state = enabled()
+        if enabled():
+            from sglang.srt.runtime_context import get_disagg
+
+            model_name = storage_namespace(
+                model_name,
+                role=get_disagg().disaggregation_mode,
+                tp_size=parallel.attn_tp_size,
+                cp_size=parallel.attn_cp_size,
+                tp_rank=parallel.attn_tp_rank,
+                cp_rank=parallel.attn_cp_rank,
+                layer_split=parallel.enable_dsa_cache_layer_split,
+                dtype=pool_dtype_signature(
+                    self.mem_pool_device_allocator.get_kvcache()
+                ),
+            )
 
         return HiCacheStorageConfig(
             tp_rank=tp_rank,
@@ -973,6 +997,7 @@ class HiCacheController:
             attn_cp_size=attn_cp_size,
             is_mla_model=is_mla_model or is_compressed_mla_model,
             rank_replicated=is_rank_replicated,
+            rank_local_state=rank_local_state,
             enable_storage_metrics=self.enable_storage_metrics,
             is_page_first_layout=self.mem_pool_host.layout == "page_first",
             model_name=model_name,

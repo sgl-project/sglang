@@ -2851,6 +2851,11 @@ class TestHiCacheArgs(CustomTestCase):
                     disaggregation_decode_host_receive_threshold=threshold,
                     speculative_algorithm=algorithm,
                 )
+                # Native-MTP detection reads model metadata for EAGLE. Keep
+                # this general host-receive test independent of model downloads.
+                args._model_config = SimpleNamespace(
+                    hf_config=SimpleNamespace(architectures=["LlamaForCausalLM"])
+                )
                 handle_pd_disaggregation(args)
                 self.assertEqual(
                     resolution_result(args, "disaggregation_decode_retraction_backup"),
@@ -3951,6 +3956,201 @@ class TestSamplingBackendTokenOracleEnvGate(CustomTestCase):
         )
         self.assertIn("token_oracle", enabled_action.choices)
         self.assertNotIn("token_oracle", disabled_action.choices)
+
+
+class TestGlmLayerSplitPDArgs(CustomTestCase):
+    """Resolve symmetric MTP and explicit target-only bootstrap independently."""
+
+    def _args(self, **overrides):
+        fields = dict(
+            model_path="dummy",
+            tp_size=8,
+            ep_size=8,
+            attn_cp_size=8,
+            enable_prefill_cp=True,
+            cp_strategy="interleave",
+            enable_dsa_cache_layer_split=True,
+            disaggregation_mode="prefill",
+            disaggregation_transfer_backend="nixl",
+            speculative_algorithm="EAGLE",
+            speculative_num_steps=5,
+            speculative_eagle_topk=1,
+            speculative_num_draft_tokens=6,
+            enable_hierarchical_cache=True,
+            hicache_ratio=2.0,
+            hicache_storage_backend="mooncake",
+        )
+        fields.update(overrides)
+        args = ServerArgs(**fields)
+        args._model_config = SimpleNamespace(
+            hf_config=SimpleNamespace(
+                architectures=["Glm5NextForConditionalGeneration"]
+            )
+        )
+        return args
+
+    def test_symmetric_mtp_remains_available_without_bootstrap(self):
+        for backend in ("nixl", "mooncake"):
+            with self.subTest(backend=backend):
+                args = self._args(disaggregation_transfer_backend=backend)
+                handle_pd_disaggregation(args)
+                self.assertTrue(resolution_result(args, "glm_native_mtp_pd"))
+                self.assertFalse(
+                    resolution_result(args, "disaggregation_native_mtp_bootstrap")
+                )
+
+    def test_target_only_requires_explicit_bootstrap(self):
+        args = self._args(speculative_algorithm=None)
+        with self.assertRaisesRegex(ValueError, "disaggregation-native-mtp-bootstrap"):
+            handle_pd_disaggregation(args)
+
+    def test_bootstrap_does_not_silently_disable_prefill_mtp(self):
+        args = self._args(disaggregation_native_mtp_bootstrap=True)
+        with self.assertRaisesRegex(ValueError, "Remove --speculative-algorithm"):
+            handle_pd_disaggregation(args)
+        self.assertEqual(args.speculative_algorithm, "EAGLE")
+
+    def test_general_dsa_mooncake_does_not_require_glm_bootstrap(self):
+        args = self._args(disaggregation_transfer_backend="mooncake")
+        args._model_config.hf_config.architectures = ["DeepseekV32ForCausalLM"]
+        handle_pd_disaggregation(args)
+        self.assertFalse(resolution_result(args, "disaggregation_native_mtp_bootstrap"))
+
+    def test_mooncake_tcp_resolves_before_native_mtp_validation(self):
+        for role in ("prefill", "decode"):
+            with self.subTest(role=role), patch.dict(os.environ):
+                os.environ.pop("MC_FORCE_TCP", None)
+                prefill = role == "prefill"
+                args = self._args(
+                    disaggregation_native_mtp_bootstrap=True,
+                    disaggregation_transfer_backend="mooncake_tcp",
+                    disaggregation_ib_device="mlx5_0",
+                    disaggregation_mode=role,
+                    attn_cp_size=8 if prefill else 1,
+                    enable_prefill_cp=prefill,
+                    enable_dsa_cache_layer_split=prefill,
+                    speculative_algorithm=None if prefill else "EAGLE",
+                    speculative_num_steps=None if prefill else 5,
+                    speculative_eagle_topk=None if prefill else 1,
+                    speculative_num_draft_tokens=None if prefill else 6,
+                )
+                handle_pd_disaggregation(args)
+                self.assertTrue(
+                    resolution_result(args, "disaggregation_native_mtp_bootstrap")
+                )
+                self.assertEqual(
+                    resolution_result(args, "disaggregation_transfer_backend"),
+                    "mooncake",
+                )
+                self.assertIsNone(resolution_result(args, "disaggregation_ib_device"))
+                self.assertEqual(os.environ["MC_FORCE_TCP"], "1")
+                self.assertEqual(args.disaggregation_transfer_backend, "mooncake_tcp")
+
+    def _prefill_complete_args(self, role, **overrides):
+        prefill = role == "prefill"
+        fields = dict(
+            disaggregation_mode=role,
+            disaggregation_decode_allocation_policy="prefill_complete",
+            attn_dp_size=1 if prefill else 8,
+            attn_cp_size=8 if prefill else 1,
+            enable_prefill_cp=prefill,
+            enable_dsa_cache_layer_split=prefill,
+            enable_hierarchical_cache=False,
+            speculative_num_steps=3,
+            speculative_num_draft_tokens=4,
+            dsa_prefill_backend="tilelang",
+            dsa_decode_backend="tilelang",
+            kv_cache_dtype="bfloat16",
+            moe_runner_backend="deep_gemm",
+            mem_fraction_static=0.8,
+            max_running_requests=256,
+            hicache_storage_backend_extra_config='{"protocol":"rdma"}',
+        )
+        fields.update(overrides)
+        return self._args(**fields)
+
+    def test_prefill_complete_with_cp8_prefill_dp8_decode_and_native_eagle(self):
+        """Dormant Mooncake storage settings do not select the PD transport."""
+        for role in ("prefill", "decode"):
+            with self.subTest(role=role):
+                args = self._prefill_complete_args(role)
+                handle_pd_disaggregation(args)
+                self.assertTrue(resolution_result(args, "glm_native_mtp_pd"))
+                self.assertFalse(resolution_result(args, "enable_hierarchical_cache"))
+                self.assertEqual(
+                    resolution_result(args, "disaggregation_transfer_backend"), "nixl"
+                )
+                self.assertEqual(
+                    resolution_result(args, "hicache_storage_backend"), "mooncake"
+                )
+                self.assertEqual(
+                    resolution_result(args, "attn_dp_size"),
+                    1 if role == "prefill" else 8,
+                )
+                self.assertEqual(
+                    resolution_result(args, "optimistic_prefill_attempts"),
+                    1 if role == "prefill" else 0,
+                )
+
+    def test_prefill_complete_preserves_native_mtp_boundaries(self):
+        for role in ("prefill", "decode"):
+            for override, error in (
+                ({"enable_hierarchical_cache": True}, "HiCache"),
+                (
+                    {"disaggregation_transfer_backend": "mooncake"},
+                    "NIXL prefill_complete",
+                ),
+                ({"pp_size": 2}, "PP=1"),
+                ({"dcp_size": 2}, "DCP=1"),
+                ({"disaggregation_decode_host_receive_threshold": 0.5}, "host receive"),
+                ({"disaggregation_decode_enable_offload_kvcache": True}, "offload"),
+            ):
+                with self.subTest(role=role, override=override):
+                    with self.assertRaisesRegex(ValueError, error):
+                        handle_pd_disaggregation(
+                            self._prefill_complete_args(role, **override)
+                        )
+        with self.assertRaisesRegex(ValueError, "interleave CP=TP"):
+            handle_pd_disaggregation(
+                self._prefill_complete_args("prefill", cp_strategy="in-seq-split")
+            )
+        with self.assertRaisesRegex(ValueError, "decode requires CP=1"):
+            handle_pd_disaggregation(
+                self._prefill_complete_args("decode", attn_cp_size=8)
+            )
+        args = self._prefill_complete_args("decode", attn_dp_size=1)
+        args._model_config.hf_config.architectures = ["DeepseekV32ForCausalLM"]
+        with self.assertRaisesRegex(ValueError, "tensor parallelism"):
+            handle_pd_disaggregation(args)
+
+    def test_target_only_prefill_and_eagle_decode_keep_hicache(self):
+        for backend in ("nixl", "mooncake"):
+            for role in ("prefill", "decode"):
+                with self.subTest(backend=backend, role=role):
+                    prefill = role == "prefill"
+                    args = self._args(
+                        disaggregation_native_mtp_bootstrap=True,
+                        disaggregation_mode=role,
+                        disaggregation_transfer_backend=backend,
+                        attn_cp_size=8 if prefill else 1,
+                        enable_prefill_cp=prefill,
+                        enable_dsa_cache_layer_split=prefill,
+                        speculative_algorithm=None if prefill else "EAGLE",
+                        speculative_num_steps=None if prefill else 5,
+                        speculative_eagle_topk=None if prefill else 1,
+                        speculative_num_draft_tokens=None if prefill else 6,
+                    )
+                    handle_pd_disaggregation(args)
+                    self.assertTrue(
+                        resolution_result(args, "disaggregation_native_mtp_bootstrap")
+                    )
+                    self.assertEqual(
+                        resolution_result(args, "speculative_algorithm"),
+                        None if prefill else "EAGLE",
+                    )
+                    self.assertEqual(
+                        resolution_result(args, "hicache_storage_backend"), "mooncake"
+                    )
 
 
 class TestDeepEPv2Args(CustomTestCase):

@@ -23,6 +23,28 @@ from sglang.srt.model_executor.runner_backend_utils.tc_piecewise_cuda_graph impo
 from sglang.srt.runtime_context import get_parallel
 
 
+def supports_multimodal_prefill_cp_bcg(model_runner, mm_inputs) -> bool:
+    """Inspect metadata only; scheduler voting must not run the encoder."""
+    if model_runner is None or not mm_inputs:
+        return False
+    model = model_runner.model
+    if (
+        model_runner.is_draft_worker
+        or "Glm5NextForConditionalGeneration"
+        not in (model_runner.model_config.hf_config.architectures or [])
+        or getattr(model, "is_mrope_enabled", True)
+        or not callable(getattr(model, "prepare_cp_inputs", None))
+    ):
+        return False
+    # Defer scheduler imports until a worker checks a live batch.
+    from sglang.srt.multimodal.modality import Modality
+
+    items = [item for mm in mm_inputs if mm is not None for item in mm.mm_items]
+    return bool(items) and all(
+        item.modality in (Modality.IMAGE, Modality.VIDEO) for item in items
+    )
+
+
 def _indexer_with_kv(
     indexer, x, q_lora, positions, output, layer_id, kv_local, kv_output
 ):
@@ -59,6 +81,8 @@ bcg_indexer_with_kv = eager_on_graph(True)(_indexer_with_kv)
 
 
 class InterleaveCPBCGInput(PrefillCPBCGInput):
+    prepares_multimodal_inputs = True
+
     @classmethod
     def create(cls, runner):
         result = super().create(runner)
@@ -74,8 +98,39 @@ class InterleaveCPBCGInput(PrefillCPBCGInput):
         )
         return result
 
-    def allows_replay(self, batch_size, num_tokens, prefix_lens, contains_mm_inputs):
-        return batch_size > 0 and not contains_mm_inputs and prefix_lens is not None
+    def allows_replay(
+        self,
+        batch_size,
+        num_tokens,
+        prefix_lens,
+        contains_mm_inputs,
+        *,
+        model_runner=None,
+        mm_inputs=None,
+    ):
+        return (
+            batch_size > 0
+            and prefix_lens is not None
+            and (
+                not contains_mm_inputs
+                or supports_multimodal_prefill_cp_bcg(model_runner, mm_inputs)
+            )
+        )
+
+    def prepare_live_inputs(self, model_runner, forward_batch):
+        if not forward_batch.contains_mm_inputs():
+            return {}
+        if not supports_multimodal_prefill_cp_bcg(
+            model_runner, forward_batch.mm_inputs
+        ):
+            raise RuntimeError("Unsupported multimodal CP graph replay")
+        # Run the encoder on the live batch before installing static CP rows.
+        # Keep the global embedding side channel for native MTP bootstrap and
+        # symmetric EAGLE, including multimodal cache/offload bookkeeping.
+        embeds, positions, extra = model_runner.model.prepare_cp_inputs(forward_batch)
+        if extra:
+            raise ValueError("CP graph replay does not support extra multimodal inputs")
+        return {"global_input_embeds": embeds, "global_positions": positions}
 
     # GLM-5.3 Flash and Kimi-K3.1 (KDA hybrids) and the dense-DSA GLM MoE
     # family (GLM-5.2 / GLM-5.3 and their fine-tunes) share the interleave BCG
@@ -119,11 +174,33 @@ class InterleaveCPBCGInput(PrefillCPBCGInput):
     def model_positions(self, forward_batch):
         return self.positions[: self.live_local_tokens]
 
-    def prepare(self, runner, forward_batch, *, static_num_tokens, capture):
-        global_positions = forward_batch.positions
+    def prepare(
+        self,
+        runner,
+        forward_batch,
+        *,
+        static_num_tokens,
+        capture,
+        global_input_embeds=None,
+        global_positions=None,
+    ):
+        if (
+            global_input_embeds is None
+            and getattr(forward_batch, "mm_inputs", None)
+            and forward_batch.contains_mm_inputs()
+        ):
+            raise RuntimeError(
+                "CP graph replay requires prepared multimodal embeddings"
+            )
+        full_positions = forward_batch.positions
         out_cache_loc = forward_batch.out_cache_loc
         super().prepare(
-            runner, forward_batch, static_num_tokens=static_num_tokens, capture=capture
+            runner,
+            forward_batch,
+            static_num_tokens=static_num_tokens,
+            capture=capture,
+            global_input_embeds=global_input_embeds,
+            global_positions=global_positions,
         )
         metadata = forward_batch.attn_cp_metadata
         # KDA projections/reorders retain the captured shape. Eager KPool
@@ -137,7 +214,7 @@ class InterleaveCPBCGInput(PrefillCPBCGInput):
         forward_batch.out_cache_loc = out_cache_loc
         # KPool compresses consecutive global tokens; only the model argument
         # (DSA RoPE) is local. Do not replace ForwardBatch's global positions.
-        forward_batch.positions = global_positions
+        forward_batch.positions = full_positions
         ids = cp_interleave_input_ids(
             forward_batch.input_ids[: forward_batch.extend_num_tokens], forward_batch
         )

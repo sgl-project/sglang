@@ -1238,6 +1238,11 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
             isinstance(obj, EmbeddingReqInput) and obj.is_cross_encoder_request
         )
         if obj.input_embeds is not None:
+            if get_disagg().disaggregation_native_mtp_bootstrap:
+                raise ValueError(
+                    "Native PD MTP bootstrap does not accept API input_embeds; "
+                    "send text, images or videos through the multimodal processor"
+                )
             if not get_memory().disable_radix_cache:
                 raise ValueError(
                     "input_embeds is provided while disable_radix_cache is False. "

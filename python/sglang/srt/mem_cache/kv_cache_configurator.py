@@ -939,6 +939,9 @@ class KVCacheConfigurator:
             req_to_token_pool=req_to_token_pool,
             state=state,
         )
+        from sglang.srt.disaggregation.native_mtp import make_hidden_pool
+
+        token_to_kv_pool.pd_mtp_hidden_pool = make_hidden_pool(self, token_to_kv_pool)
 
         if self.kv_shard_rank is not None:
             # Hybrid pools stripe their inner full-attention pool.
@@ -2862,6 +2865,19 @@ class KVCacheConfigurator:
             extra_args["host_to_device_ratio"] = (
                 parse_hisparse_config().host_to_device_ratio
             )
+        if extra_args.get("use_dsa"):
+            from sglang.srt.layers.cp.utils import get_glm_dsa_cp_layer_shard_info
+
+            shard_rank, shard_size = get_glm_dsa_cp_layer_shard_info(self)
+            if shard_rank is not None:
+                from sglang.srt.mem_cache.dsa_cache_layer_split import (
+                    LayerSplitDSATokenToKVPool,
+                )
+
+                full_pool_class = LayerSplitDSATokenToKVPool
+                extra_args.update(
+                    layer_shard_rank=shard_rank, layer_shard_size=shard_size
+                )
         from sglang.srt.layers.attention.qsa.config import (
             parse_qsa_profile,
         )

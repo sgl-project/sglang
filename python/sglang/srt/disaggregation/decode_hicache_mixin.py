@@ -101,6 +101,7 @@ class DecodeHiCachePreallocMixin:
                     prefix_keys,
                     extra_key=req.extra_key,
                     cache_salt=req.cache_salt,
+                    matched_prefix_tokens=req.origin_input_ids[:matched_len],
                 )
 
         return DecodePrefixMatch(

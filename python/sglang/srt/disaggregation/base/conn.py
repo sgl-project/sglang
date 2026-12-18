@@ -25,6 +25,7 @@ class StateType(str, enum.Enum):
     # DSA kpool-compress tail: one per-request ring row. The indices encode
     # only the live subrange of that row for the current open pool.
     DSA_TAIL = "dsa_tail"
+    PD_MTP_HIDDEN = "pd_mtp_hidden"
     MINIMAX_INDEX_K = "minimax_index_k"
     MINIMAX_DENSE_KV = "minimax_dense_kv"
     # DeepSeek-V4 unified_kv SWA ring: addressed per-row by ring slot
@@ -137,6 +138,15 @@ class KVArgs:
     # Only used of npu, for decode total kv layers
     draft_kv_layers: int
     num_draft_entries: int = 0
+    glm_mtp_schema: Optional[dict] = None
+    glm_mtp_layer_split: bool = False
+    glm_mtp_target_layers: int = 0
+    native_mtp_dtype_signature: Optional[str] = None
+    native_mtp_tail_size: int = 0
+    native_mtp_layer_split: bool = False
+    native_mtp_hidden_row_bytes: int = 0
+    native_mtp_hidden_shard_size: int = 1
+    native_mtp_hidden_shard_rank: int = 0
 
 
 class KVPoll:

@@ -25,6 +25,9 @@ class CacheInitParams:
     page_size: int
 
     is_eagle: bool = False
+    # Native asymmetric PD: KDA checkpoints cover L target tokens while the
+    # draft KV at L-1 also depends on token L. Key L slots by L+1 raw tokens.
+    mamba_eagle_lookahead: bool = False
     tp_cache_group: Optional[torch.distributed.ProcessGroup] = None
     attn_cp_cache_group: Optional[torch.distributed.ProcessGroup] = None
     attn_tp_cache_group: Optional[torch.distributed.ProcessGroup] = None

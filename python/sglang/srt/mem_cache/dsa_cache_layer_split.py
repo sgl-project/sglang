@@ -81,13 +81,8 @@ class LayerSplitIndexKeyCache(IndexKeyCache):
         del self.remote_buffer
 
     def move(self, tgt_loc: torch.Tensor, src_loc: torch.Tensor) -> None:
-        if tgt_loc.numel() == 0:
-            return
-        tgt_loc_flat = tgt_loc.view(-1).long()
-        src_loc_flat = src_loc.view(-1).long()
-        for index_k in self.buffer:
-            if index_k.shape[0] != 0:
-                index_k[tgt_loc_flat] = index_k[src_loc_flat]
+        super().move(tgt_loc, src_loc)
+        self.remote_layer_id = None
 
     def get_buffer(self, layer_id: int) -> torch.Tensor:
         if self.pool.layer_transfer_counter is not None:
@@ -142,7 +137,7 @@ class LayerSplitIndexKeyCache(IndexKeyCache):
                 src_tensor=src_tensor,
             )
             self.remote_layer_id = layer_id
-        return self.remote_buffer
+        return self._kernel_view(self.remote_buffer)
 
     def state_buf_infos(self):
         owned_layer_ids = [

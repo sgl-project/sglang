@@ -15,10 +15,17 @@ from sglang.srt.disaggregation.decode_hicache_mixin import (
 from sglang.srt.managers.req_types import MultimodalDataItem, MultimodalInputs
 from sglang.srt.managers.schedule_batch import Req
 from sglang.srt.mem_cache.base_prefix_cache import CacheRequestHandle
+from sglang.srt.mem_cache.hicache_storage import (
+    PoolHitPolicy,
+    PoolName,
+    PoolTransferResult,
+    SidecarPoolSpec,
+)
 from sglang.srt.mem_cache.hybrid_cache.hybrid_cache_controller import (
     HybridCacheController,
 )
 from sglang.srt.mem_cache.radix_cache import RadixKey
+from sglang.srt.mem_cache.unified_cache.components import BASE_COMPONENT_TYPE
 from sglang.srt.mem_cache.unified_radix_cache import UnifiedRadixCache
 from sglang.srt.mem_cache.utils import get_storage_hash_str
 from sglang.srt.multimodal.modality import Modality
@@ -63,6 +70,9 @@ class TestDecodeHiCacheTreeCore(CustomTestCase):
 
         cache = UnifiedRadixCache.__new__(UnifiedRadixCache)
         cache.tree_core = SimpleNamespace(enable_storage=True, is_eagle=False)
+        cache.tree_components = (BASE_COMPONENT_TYPE,)
+        cache.host_memory_mode = "cache"
+        cache.sidecar_pool_specs = []
         cache.page_size = cache.prefetch_threshold = page
         cache._all_reduce_attn_groups = Mock()
         cache.prefix_device_indices = lambda req: torch.arange(page)
@@ -91,6 +101,44 @@ class TestDecodeHiCacheTreeCore(CustomTestCase):
                     harness, decode, match
                 )
                 self.assertEqual(result.l3_storage_hit_length, expected)
+
+        # A target-only prefix without the hidden rows cannot seed the draft.
+        cache.sidecar_pool_specs = [
+            SidecarPoolSpec(PoolName.PD_MTP_HIDDEN, PoolName.KV)
+        ]
+        controller.storage_backend.batch_exists_v2 = Mock(
+            return_value=PoolTransferResult(
+                kv_hit_pages=0, extra_pool_hit_pages={PoolName.PD_MTP_HIDDEN: 0}
+            )
+        )
+        decode = request([1, 2], "team-a")
+        cache.get_last_hash_value = lambda node: storage_keys(decode)[0]
+        result = DecodeHiCachePreallocMixin._build_decode_prefix_match(
+            harness, decode, match
+        )
+        self.assertEqual(result.l3_storage_hit_length, 0)
+        query = controller.storage_backend.batch_exists_v2
+        query.assert_called_once()
+        self.assertEqual(
+            [t.name for t in query.call_args.args[1]], [PoolName.PD_MTP_HIDDEN]
+        )
+
+        # A recurrent state may exist at one and three pages locally but at
+        # one and two on the peer. Only the one-page prefix is restorable.
+        cache.sidecar_pool_specs = [
+            SidecarPoolSpec(PoolName.MAMBA, PoolName.KV, PoolHitPolicy.TRAILING_PAGES)
+        ]
+        query.return_value = PoolTransferResult(
+            3, {PoolName.MAMBA: 3}, restorable_prefix_pages=[1, 3]
+        )
+
+        def intersect(hits, op):
+            self.assertEqual(op, torch.distributed.ReduceOp.MIN)
+            self.assertEqual(hits.tolist(), [1, 1, 0, 1])
+            hits[3] = 0
+
+        cache._all_reduce_attn_groups.side_effect = intersect
+        self.assertEqual(cache.query_storage_hit_length(1, list(range(3 * page))), page)
 
     def test_stale_prefetch_anchor_degrades_to_l2(self):
         tree_cache = SimpleNamespace(

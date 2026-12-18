@@ -123,8 +123,16 @@ class ScheduleBatchDisaggregationDecodeMixin:
     def process_prebuilt(
         self: ScheduleBatch,
         future_map: FutureMap,
+        *,
+        draft_input=None,
     ):
         """Assign the buffered last input id to schedule batch"""
+        from sglang.srt.disaggregation.native_mtp import enabled
+
+        if enabled() and draft_input is None:
+            raise RuntimeError(
+                "Native PD MTP requires a locally bootstrapped draft seed"
+            )
         last_tokens: List[int] = []
         for req in self.reqs:
             last_tokens.append(req.output_ids[-1])
@@ -155,11 +163,21 @@ class ScheduleBatchDisaggregationDecodeMixin:
             last_tokens, dtype=torch.int64, device=self.device
         )
 
-        spec_info = self.spec_algorithm.build_disagg_draft_input(
-            self,
-            last_tokens_tensor,
-            future_map,
-        )
+        if draft_input is not None:
+            spec_info = draft_input
+            if self.enable_overlap:
+                spec_info.future_dsa_topk_indices_available = (
+                    spec_info.dsa_topk_indices is not None
+                )
+                spec_info.future_indices = self.req_pool_indices
+                future_map.publish(self.req_pool_indices, self.seq_lens)
+                future_map.stash(
+                    self.req_pool_indices, RelayPayload.from_draft_input(spec_info)
+                )
+        else:
+            spec_info = self.spec_algorithm.build_disagg_draft_input(
+                self, last_tokens_tensor, future_map
+            )
         if spec_info is not None:
             self.spec_info = spec_info
         else:

@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import concurrent.futures
 import dataclasses
+import json
 import logging
 import os
 import struct
@@ -190,6 +191,7 @@ class KVArgsRegisterInfo:
     dcp_token_item_lens: Optional[List[int]] = None
     dst_draft_rows_dcp_collapsed: bool = False
     dst_kv_item_lens: List[int] = dataclasses.field(default_factory=list)
+    dst_mtp_metadata: Optional[dict] = None
     staging_base_ptr: int = 0
     staging_total_size: int = 0
     dst_aux_item_lens: Optional[List[int]] = None
@@ -247,6 +249,7 @@ class KVArgsRegisterInfo:
                 else []
             ),
             dst_draft_rows_dcp_collapsed=(len(msg) > 21 and msg[21] == b"1"),
+            dst_mtp_metadata=json.loads(msg[22]) if len(msg) > 22 and msg[22] else None,
             # Note: always put the staging field at the final
             staging=StagingRegisterInfo.from_zmq_fields(msg, 15, slot_ids_index=19),
         )
@@ -1104,6 +1107,21 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
             mismatch = self._kv_shard_peer_mismatch(registration_info.dst_attn_tp_size)
             if mismatch is not None:
                 return False, mismatch
+        from sglang.srt.disaggregation.mooncake.mtp import (
+            build_metadata,
+            validate_peer_metadata,
+        )
+
+        try:
+            if (
+                build_metadata(self.kv_args) is not None
+                or getattr(registration_info, "dst_mtp_metadata", None) is not None
+            ):
+                validate_peer_metadata(
+                    self.kv_args, registration_info, self.state_tp_size
+                )
+        except (ValueError, RuntimeError, TypeError, KeyError, IndexError) as exc:
+            return False, f"Mooncake GLM MTP peer rejected: {exc}"
         if (
             get_spec().speculative_algorithm == "DFLASH"
             # Bootstrap runs concurrently with temporary draft TP scopes.
@@ -1161,6 +1179,13 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
             )
         fully_checked = True
         for i, st in enumerate(state_types):
+            if (
+                st == StateType.PD_MTP_HIDDEN
+                and getattr(self.kv_args, "native_mtp_hidden_shard_size", 1) > 1
+            ):
+                # validate_peer_metadata checked the sharded P / full D strides.
+                # The generic equal-stride validator cannot describe this scatter.
+                continue
             if not self._is_generic_kvcache_state_type(st):
                 # Mamba, DSA tail and MiniMax send paths check their own layout.
                 continue
@@ -2195,9 +2220,54 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
             f"Received AUX_DATA for bootstrap_room {room} with length:{len(data)}"
         )
 
+    def _should_send_mtp_aux(self, info: KVArgsRegisterInfo) -> bool:
+        if getattr(self.kv_args, "glm_mtp_schema", None):
+            rank = self.kv_args.engine_rank % self.state_tp_size
+            if getattr(self.kv_args, "glm_mtp_layer_split", False):
+                # Only the final layer owner holds the draft seed. All owners
+                # still publish completion after their data writes finish.
+                return rank == self.state_tp_size - 1
+            return should_send_replicated_state(
+                src_attn_tp_size=self.state_tp_size,
+                dst_attn_tp_size=info.dst_attn_tp_size,
+                local_tp_rank_in_group=rank,
+            )
+        if not (
+            getattr(self.kv_args, "native_mtp_dtype_signature", None)
+            or getattr(self.kv_args, "glm_mtp_schema", None)
+        ):
+            return True
+        rank = self.kv_args.engine_rank % self.state_tp_size
+        if (
+            getattr(self.kv_args, "native_mtp_layer_split", False)
+            or getattr(self.kv_args, "glm_mtp_layer_split", False)
+        ) or getattr(self.kv_args, "native_mtp_hidden_shard_size", 1) > 1:
+            return rank == 0
+        # Unsplit CP/TP connects only overlapping recurrent head shards. Choose
+        # one replicated-state writer within that destination's source group.
+        return should_send_replicated_state(
+            src_attn_tp_size=self.state_tp_size,
+            dst_attn_tp_size=info.dst_attn_tp_size,
+            local_tp_rank_in_group=rank,
+        )
+
     def _get_dsa_cache_transfer_skip_flags(
         self, info: Optional[KVArgsRegisterInfo]
     ) -> Tuple[bool, bool]:
+        if getattr(self.kv_args, "native_mtp_layer_split", False) or getattr(
+            self.kv_args, "glm_mtp_layer_split", False
+        ):
+            # Each CP layer owner contributes distinct KV/index pages. KDA
+            # shards and replicated tails are selected in maybe_send_extra.
+            return False, False
+        if info is not None and (
+            getattr(self.kv_args, "native_mtp_dtype_signature", None)
+            or getattr(self.kv_args, "glm_mtp_schema", None)
+        ):
+            # Unsplit GLM KV is replicated over the physical CP/TP ranks;
+            # attn_tp_size alone is 1 under CP and cannot elect one writer.
+            # Keep every connected sender's KDA shard in maybe_send_extra.
+            return not self._should_send_mtp_aux(info), False
         skip_kv = False
         skip_state = False
 
@@ -2231,6 +2301,7 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
         return st in (
             StateType.SWA,
             StateType.DSA,
+            StateType.PD_MTP_HIDDEN,
             StateType.QSA_PENDING,
             StateType.QSA_COMPRESSED,
             StateType.SWA_RING,
@@ -2275,6 +2346,15 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
         target_rank_registration_info: Optional[KVArgsRegisterInfo] = None,
     ):
         rc = 0
+        split_mtp = bool(
+            (
+                getattr(self.kv_args, "native_mtp_layer_split", False)
+                or getattr(self.kv_args, "glm_mtp_layer_split", False)
+            )
+        )
+        all_cp_senders = (
+            split_mtp or getattr(self.kv_args, "native_mtp_hidden_shard_size", 1) > 1
+        )
         state_types = getattr(self.kv_args, "state_types", [])
         prefill_state_indices = align_window_tails(
             self.kv_args, prefill_state_indices, req.dst_state_indices
@@ -2341,6 +2421,16 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
             )
 
             if st == StateType.MAMBA:
+                if all_cp_senders:
+                    if target_rank_registration_info is None:
+                        raise RuntimeError("GLM Mooncake requires peer state metadata")
+                    src_rank = self.kv_args.engine_rank % self.state_tp_size
+                    dst_tp = target_rank_registration_info.dst_attn_tp_size
+                    dst_rank = target_rank_registration_info.dst_tp_rank % dst_tp
+                    if max(src_rank * dst_tp, dst_rank * self.state_tp_size) >= min(
+                        (src_rank + 1) * dst_tp, (dst_rank + 1) * self.state_tp_size
+                    ):
+                        continue
                 if (not src_dim_per_tensor or not dst_dim_per_tensor) and list(
                     src_item_lens
                 ) != list(dst_item_lens):
@@ -2352,9 +2442,9 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
                         "prefill and decode must both enable it and use equal "
                         "attention TP sizes."
                     )
-                if (
-                    target_rank_registration_info is not None
-                    and self.state_tp_size
+                if target_rank_registration_info is not None and (
+                    all_cp_senders
+                    or self.state_tp_size
                     != target_rank_registration_info.dst_attn_tp_size
                 ):
                     rc = (
@@ -2393,6 +2483,24 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
                         or rc
                     )
             elif st == StateType.DSA_TAIL:
+                if getattr(self.kv_args, "glm_mtp_schema", None) and split_mtp:
+                    rank = self.kv_args.engine_rank % self.state_tp_size
+                    selected = [
+                        j
+                        for j, lid in enumerate(src_state_layer_ids)
+                        if rank == 0 or lid >= self.kv_args.glm_mtp_target_layers
+                    ]
+                    src_data_ptrs = [src_data_ptrs[j] for j in selected]
+                    src_item_lens = [src_item_lens[j] for j in selected]
+                    src_state_layer_ids = [src_state_layer_ids[j] for j in selected]
+                elif getattr(
+                    self.kv_args, "glm_mtp_schema", None
+                ) and not self._should_send_mtp_aux(target_rank_registration_info):
+                    continue
+                if getattr(
+                    self.kv_args, "native_mtp_dtype_signature", None
+                ) and not self._should_send_mtp_aux(target_rank_registration_info):
+                    continue
                 rc = (
                     self._send_slot_state(
                         req,
@@ -2403,15 +2511,54 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
                         list(indices),
                         list(dst_indices),
                         st.value,
+                        src_layer_ids=src_state_layer_ids
+                        if (
+                            getattr(self.kv_args, "native_mtp_dtype_signature", None)
+                            or getattr(self.kv_args, "glm_mtp_schema", None)
+                        )
+                        else None,
+                        dst_layer_ids=dst_state_layer_ids,
                     )
                     or rc
                 )
+            elif (
+                st == StateType.PD_MTP_HIDDEN
+                and getattr(self.kv_args, "native_mtp_hidden_shard_size", 1) > 1
+            ):
+                from sglang.srt.disaggregation.native_mtp import (
+                    iter_hidden_transfer_blocks,
+                )
+
+                for blocks in iter_hidden_transfer_blocks(
+                    src_data_ptrs,
+                    src_item_lens,
+                    dst_data_ptrs,
+                    dst_item_lens,
+                    indices,
+                    dst_indices,
+                    page_size=self.kv_args.page_size,
+                    shard_size=self.kv_args.native_mtp_hidden_shard_size,
+                    shard_rank=self.kv_args.native_mtp_hidden_shard_rank,
+                ):
+                    rc = self._transfer_data(req.mooncake_session_id, blocks) or rc
             elif self._is_generic_kvcache_state_type(st):
                 if st in (StateType.DRAFT_RING, StateType.REQUEST_ROW) and not (
                     src_data_ptrs and dst_data_ptrs
                 ):
                     # A side without the draft (a PP stage, or a peer whose
                     # draft KV ring resolved off) registered empty slots.
+                    continue
+                if (
+                    st == StateType.PD_MTP_HIDDEN
+                    or (
+                        st == StateType.DSA
+                        and not split_mtp
+                        and (
+                            getattr(self.kv_args, "native_mtp_dtype_signature", None)
+                            or getattr(self.kv_args, "glm_mtp_schema", None)
+                        )
+                    )
+                ) and not self._should_send_mtp_aux(target_rank_registration_info):
                     continue
                 is_qwen4_qsa_state = st in (
                     StateType.QSA_PENDING,
@@ -2492,7 +2639,13 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
                     # truncating silently misaligns rows and corrupts KV.
                     # Paged SWA/DSA tolerate a 1-page drift -> keep the
                     # lenient truncation below.
-                    if self._requires_exact_state_index_match(st):
+                    if self._requires_exact_state_index_match(st) or (
+                        st in (StateType.DSA, StateType.PD_MTP_HIDDEN)
+                        and (
+                            getattr(self.kv_args, "native_mtp_dtype_signature", None)
+                            or getattr(self.kv_args, "glm_mtp_schema", None)
+                        )
+                    ):
                         raise RuntimeError(
                             f"{st.upper()} state index length mismatch: "
                             f"prefill={len(src_indices)}, dst={len(dst_indices_local)}"
@@ -2546,7 +2699,9 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
                         # MHA branch would compute zero layers and ship nothing
                         # (same reason as in `send_kvcache`).
                         force_flat=(
-                            is_replicated_state or get_memory().enable_unified_memory
+                            is_replicated_state
+                            or st in (StateType.DSA, StateType.PD_MTP_HIDDEN)
+                            or get_memory().enable_unified_memory
                         ),
                         src_layer_ids=src_state_layer_ids,
                         dst_layer_ids=dst_state_layer_ids,
@@ -2609,20 +2764,31 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
         src_indices: list[int],
         dst_indices: list[int],
         label: str,
+        src_layer_ids: Optional[List[int]] = None,
+        dst_layer_ids: Optional[List[int]] = None,
     ) -> int:
         try:
-            dst_ptrs = slice_dsa_tail_dst_ptrs_for_pp(
-                src_ptrs,
-                dst_ptrs,
-                self.kv_args.prefill_start_layer,
-                self.kv_args.prefill_end_layer,
-            )
-            dst_item_lens = slice_dsa_tail_dst_ptrs_for_pp(
-                src_ptrs,
-                dst_item_lens,
-                self.kv_args.prefill_start_layer,
-                self.kv_args.prefill_end_layer,
-            )
+            if src_layer_ids is not None:
+                pairs = build_transfer_entry_pairs(
+                    src_layer_ids, dst_layer_ids or [], len(src_ptrs), len(dst_ptrs)
+                )
+                src_ptrs = [src_ptrs[i] for i, _ in pairs]
+                src_item_lens = [src_item_lens[i] for i, _ in pairs]
+                dst_ptrs = [dst_ptrs[j] for _, j in pairs]
+                dst_item_lens = [dst_item_lens[j] for _, j in pairs]
+            else:
+                dst_ptrs = slice_dsa_tail_dst_ptrs_for_pp(
+                    src_ptrs,
+                    dst_ptrs,
+                    self.kv_args.prefill_start_layer,
+                    self.kv_args.prefill_end_layer,
+                )
+                dst_item_lens = slice_dsa_tail_dst_ptrs_for_pp(
+                    src_ptrs,
+                    dst_item_lens,
+                    self.kv_args.prefill_start_layer,
+                    self.kv_args.prefill_end_layer,
+                )
             transfer_blocks = build_dsa_tail_transfer_blocks(
                 src_ptrs,
                 src_item_lens,
@@ -3175,6 +3341,9 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
                                     target_rank_registration_info.dst_aux_item_lens,
                                 )
                                 if is_request_peer
+                                and self._should_send_mtp_aux(
+                                    target_rank_registration_info
+                                )
                                 else 0
                             )
                             if ret != 0:
@@ -3610,6 +3779,8 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
             self._run_one_probe_pass()
 
     def build_receiver_registration_message(self) -> List[bytes]:
+        from sglang.srt.disaggregation.mooncake.mtp import build_metadata
+
         session_id = self.get_session_id()
         packed_kv_data_ptrs = b"".join(
             struct.pack("Q", ptr) for ptr in self.kv_args.kv_data_ptrs
@@ -3682,6 +3853,7 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
                 *self.kv_args.kv_item_lens,
             ),
             b"1" if self.kv_args.draft_rows_dcp_collapsed else b"0",
+            json.dumps(build_metadata(self.kv_args)).encode("ascii"),
         ]
 
     def build_receiver_metadata_message(
