@@ -1,6 +1,7 @@
 use super::*;
+use crate::api_server::handlers::health_probe_request;
 use crate::message::finish_reason::{AbortReason, FinishKind, FinishReason};
-use crate::message::ids::Rid;
+use crate::message::ids::{HEALTH_CHECK_RID_PREFIX, Rid};
 use crate::message::request::{GenerationPolicy, into_requests};
 use crate::message::response::ChunkEvent;
 use sglang_api_types::api::v1 as api;
@@ -77,8 +78,17 @@ fn receive_body(
     headers: &http::HeaderMap,
 ) -> Vec<RequestRecord> {
     let snapshot = log.snapshot_body(body, None, headers);
-    let decoded: api::GenerateRequest = serde_json::from_value(body.clone()).unwrap();
-    let (requests, batch) = into_requests(decoded, &GenerationPolicy::default()).unwrap();
+    // A probe never comes in as a body: `into_requests` refuses its rid prefix.
+    let (requests, batch) = match body["rid"].as_str() {
+        Some(rid) if rid.starts_with(HEALTH_CHECK_RID_PREFIX) => (
+            vec![health_probe_request(Rid::from(rid.to_owned()), false)],
+            false,
+        ),
+        _ => {
+            let decoded: api::GenerateRequest = serde_json::from_value(body.clone()).unwrap();
+            into_requests(decoded, &GenerationPolicy::default()).unwrap()
+        }
+    };
     let received = ReceivedAs::Body {
         snapshot,
         started_at: None,
@@ -296,6 +306,8 @@ fn terminal_output_logs_finish_and_keeps_the_request() {
         message: Some("Abort in waiting queue".into()),
         status_code: Some(503),
         err_type: None,
+        error_frame: None,
+        extra: Default::default(),
     })));
     record.observe(&ResponseItem::Done(chunk(&rid, "b", &[2], Some(abort))));
 

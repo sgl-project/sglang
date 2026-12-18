@@ -10,14 +10,16 @@ MAX_SWAPS = 12
 MIN_GAIN = 0.005
 
 
-def plan_swaps(load: np.ndarray, num_local: int) -> list[tuple[int, int]]:
+def plan_swaps(
+    load: np.ndarray, num_local: int, max_swaps: int = MAX_SWAPS
+) -> list[tuple[int, int]]:
     """Greedy slot swaps lowering the heaviest rank's load; ``load`` is per physical slot (rank = slot // num_local).
     Deterministic: the same counts give the same swaps on every rank."""
     load = load.astype(np.int64).copy()
     ranks = load.size // num_local
     mean = load.sum() / ranks
     swaps = []
-    for _ in range(MAX_SWAPS):
+    for _ in range(max_swaps):
         rank_load = load.reshape(ranks, num_local).sum(1)
         a = int(np.argmax(rank_load))
         la = load[a * num_local : (a + 1) * num_local]
@@ -49,7 +51,9 @@ def plan_swaps(load: np.ndarray, num_local: int) -> list[tuple[int, int]]:
     return swaps
 
 
-def plan_swaps_joint(loads: np.ndarray, num_local: int) -> list[tuple[int, int]]:
+def plan_swaps_joint(
+    loads: np.ndarray, num_local: int, max_swaps: int = MAX_SWAPS
+) -> list[tuple[int, int]]:
     """``plan_swaps`` for several loads per slot (rows [k, slots]): a rank's cost is its largest load relative to that
     load's mean over ranks, and each swap lowers the heaviest rank's cost the most. Deterministic."""
     loads = loads.astype(np.float64)
@@ -57,7 +61,7 @@ def plan_swaps_joint(loads: np.ndarray, num_local: int) -> list[tuple[int, int]]
     means = loads.sum(1, keepdims=True) / ranks
     norm = loads / np.where(means > 0, means, 1.0)
     swaps = []
-    for _ in range(MAX_SWAPS):
+    for _ in range(max_swaps):
         rank_load = norm.reshape(-1, ranks, num_local).sum(2)  # [k, ranks]
         cost = rank_load.max(0)
         a = int(np.argmax(cost))
