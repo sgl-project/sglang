@@ -7,7 +7,7 @@ import weakref
 from contextlib import contextmanager
 from itertools import chain
 from types import SimpleNamespace
-from unittest.mock import Mock
+from unittest.mock import Mock, patch
 
 import pytest
 import torch
@@ -2323,6 +2323,86 @@ def test_warmup_tail_prefetch_oom_preserves_completed_phases(monkeypatch):
     )
     assert "request:cleanup:transformer" in peaks
     assert "idle" not in peaks
+
+
+def test_warmup_tail_prefetch_oom_still_reports_its_peaks_to_the_record(monkeypatch):
+    from sglang.multimodal_gen.runtime.managers import gpu_worker as gpu_worker_module
+    from sglang.multimodal_gen.runtime.managers.gpu_worker import GPUWorker
+
+    stats = {"alloc": 4, "res": 5, "live_alloc": 2, "live_res": 3}
+
+    def reset_peak_memory_stats():
+        stats["alloc"] = stats["live_alloc"]
+        stats["res"] = stats["live_res"]
+
+    _patch_cuda_warmup_platform(
+        monkeypatch,
+        max_memory_allocated=lambda: stats["alloc"],
+        max_memory_reserved=lambda: stats["res"],
+        memory_allocated=lambda: stats["live_alloc"],
+        memory_reserved=lambda: stats["live_res"],
+        reset_peak_memory_stats=reset_peak_memory_stats,
+    )
+    use = ComponentUse(
+        "denoise",
+        "transformer",
+        phase="denoise",
+        memory_intensive=True,
+        prefetch_after_request=True,
+    )
+    stage = _Stage(use)
+
+    def prefetch_for_use(*args, **kwargs):
+        # the restore that runs out of memory is the largest moment of all
+        stats["alloc"] = 30
+        stats["res"] = 36
+        raise torch.OutOfMemoryError("CUDA out of memory")
+
+    strategy = Mock()
+    strategy.finish_request.return_value = False
+    strategy.prefetch_for_use.side_effect = prefetch_for_use
+    pipeline = SimpleNamespace(
+        modules={"transformer": torch.nn.Linear(2, 2)},
+        _stage_name_mapping={"denoise": stage},
+        component_residency_strategies={},
+    )
+    server_args = _server_args()
+    manager = ComponentResidencyManager(pipeline, server_args)
+    manager.strategy_for = Mock(return_value=strategy)
+    manager.refresh_pipeline(pipeline)
+    batch = SimpleNamespace(is_warmup=True)
+    manager.begin_request([stage], batch, server_args)
+    manager.before_stage(stage, 0, batch, server_args)
+    manager.begin_stage()
+    stats["alloc"] = 20
+    stats["res"] = 24
+    manager.end_stage()
+    with pytest.raises(torch.OutOfMemoryError):
+        manager.finish_request()
+
+    worker = GPUWorker.__new__(GPUWorker)
+    worker._auto_residency_warmup_records = []
+    worker.pipeline = None
+    with patch.object(
+        gpu_worker_module,
+        "peek_global_component_residency_manager",
+        return_value=manager,
+    ):
+        worker._record_server_warmup_memory(
+            req=SimpleNamespace(metrics=None),
+            workload=(64, 64, 1, 1),
+            baseline_allocated_bytes=2,
+            baseline_reserved_bytes=3,
+            succeeded=False,
+        )
+
+    (record,) = worker._auto_residency_warmup_records
+    assert record.phase_peak_allocated_bytes["0:denoise:use:denoise"] == 20
+    # the failing prefetch never closed its own phase, so its peak reaches the
+    # record through the request reading instead of a phase of its own
+    assert record.peak_allocated_bytes == 30
+    assert record.peak_reserved_bytes == 36
+    assert "request:prefetch:denoise" not in record.phase_peak_allocated_bytes
 
 
 def _manager_for_stage(stage, modules):
