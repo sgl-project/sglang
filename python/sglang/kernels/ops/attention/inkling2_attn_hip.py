@@ -13,6 +13,7 @@ import triton
 import triton.language as tl
 
 from sglang.kernels.ops.attention.inkling2_attn import _sigmoid
+from sglang.kernels.ops.kvcache.paged_rows import head_offset
 
 LOG2E = 1.4426950408889634
 LOG2E_C = tl.constexpr(LOG2E)
@@ -50,13 +51,14 @@ def _prefix_tile(
     BN: tl.constexpr,
 ):
     offs_n = start_n + tl.arange(0, BN)
-    loc = tl.load(kv_indices + kv_start + offs_n, n_mask, other=0)
+    # int64: a page id times a page stride can pass 2**31.
+    loc = tl.load(kv_indices + kv_start + offs_n, n_mask, other=0).to(tl.int64)
     page, slot = loc // PAGE, loc % PAGE
     k = tl.load(
         K_Buf
         + page[None, :] * stride_kp
         + slot[None, :] * stride_kt
-        + kvh * stride_kh
+        + head_offset(kvh, stride_kh)
         + d[:, None],
         n_mask[None, :],
         other=0.0,
@@ -65,7 +67,7 @@ def _prefix_tile(
         V_Buf
         + page[:, None] * stride_vp
         + slot[:, None] * stride_vt
-        + kvh * stride_vh
+        + head_offset(kvh, stride_vh)
         + d[None, :],
         n_mask[:, None],
         other=0.0,
@@ -242,7 +244,7 @@ def rel_extend_attention(
     page_size=1,
 ):
     """q (tokens, heads, d); k_ext / v_ext (tokens, kv_heads, d); k_buf / v_buf the
-    paged cache (slots, kv_heads, d), viewed as (pages, page_size, kv_heads, d);
+    cache (slots, kv_heads, d) or (pages, page_size, kv_heads, d), read as the latter;
     rel_bias (tokens, heads, extent); o (tokens, heads, d); lse (tokens, heads), FP32."""
     tokens, heads, d = q.shape
     kv_heads = k_ext.shape[1]

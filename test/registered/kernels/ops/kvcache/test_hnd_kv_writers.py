@@ -106,7 +106,8 @@ def test_muse_spark_qk_norm_store(heads, head_dim, page, cache_dtype, backend):
 @pytest.mark.parametrize("heads,head_dim", [(1, 128), (4, 128), (8, 64)])
 @pytest.mark.parametrize("page", [64, 128])
 def test_set_kv_buffer_prefix_valid(heads, head_dim, page, pool_dtype, scale):
-    """DFlash draft commit: only rows < commit_len land, at the same slots in both layouts."""
+    """DFlash draft commit: only rows < commit_len land, at the same slots in slot
+    rows, HND pages and the K and V regions of (page, layer)-major pages."""
     torch.manual_seed(0)
     batch, draft_len = 9, 7
     store_dtype = torch.uint8 if pool_dtype == FP8 else pool_dtype
@@ -116,7 +117,12 @@ def test_set_kv_buffer_prefix_valid(heads, head_dim, page, pool_dtype, scale):
     k = _randn(batch * draft_len, heads, head_dim)
     v = _randn(batch * draft_len, heads, head_dim)
     caches = _caches(heads, head_dim, page, store_dtype)
-    for use_hnd, (k_cache, v_cache) in ((False, caches[:2]), (True, caches[2:])):
+    region = page * heads * head_dim
+    unit = torch.zeros(NUM_PAGES, 2 * region + 64, device="cuda", dtype=store_dtype)
+    paged = (NUM_PAGES, page, heads, head_dim)
+    lk, lv = unit[:, :region].view(paged), unit[:, region : 2 * region].view(paged)
+    layouts = ((False, caches[:2]), (True, caches[2:]), (False, (lk, lv)))
+    for use_hnd, (k_cache, v_cache) in layouts:
         pool = SimpleNamespace(
             k_buffer=[k_cache],
             v_buffer=[v_cache],
@@ -137,6 +143,9 @@ def test_set_kv_buffer_prefix_valid(heads, head_dim, page, pool_dtype, scale):
     nk, nv, hk, hv = caches
     _assert_same_bytes(nk, _as_nhd(hk))
     _assert_same_bytes(nv, _as_nhd(hv))
+    _assert_same_bytes(nk, lk.reshape(nk.shape))
+    _assert_same_bytes(nv, lv.reshape(nv.shape))
+    assert not unit[:, 2 * region :].view(torch.uint8).any()
     written = nk.flatten(1).view(torch.uint8).ne(0).any(-1)
     live = torch.arange(draft_len, device="cuda")[None, :] < commit[:, None]
     assert written[loc_2d[live]].all()

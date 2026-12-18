@@ -60,6 +60,8 @@ _BLOCK_SIZE_5D = 16
 
 
 class _FakeKVPool:
+    paged_kv_only = False
+
     def __init__(self, k_cache, v_cache):
         self.k_cache = k_cache
         self.v_cache = v_cache
