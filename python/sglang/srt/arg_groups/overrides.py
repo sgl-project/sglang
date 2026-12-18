@@ -2092,6 +2092,30 @@ def _a2a_ep_size(view: Any) -> dict:
     return {}
 
 
+# Arbitrary: long enough that only a request passed over for minutes ages, so
+# the caps leave shortest-prefill-first's order alone under normal load.
+DEFAULT_SHORTEST_PREFILL_AGE_CAP_S = 240.0
+
+
+@register_post_process
+def _shortest_prefill_age_cap_default(view: Any) -> dict:
+    """Cap waits under shortest-prefill-first unless the user set the cap, or
+    the aging factor bounds them, or the caps do not support the setup."""
+    if view.shortest_prefill_age_cap_s is not None:
+        return {}
+    if (
+        view.schedule_policy != "shortest-prefill-first"
+        or view.shortest_prefill_aging_factor
+        or view.pp_size > 1
+        or view.dllm_algorithm is not None
+    ):
+        return {"shortest_prefill_age_cap_s": 0.0}
+    cap = DEFAULT_SHORTEST_PREFILL_AGE_CAP_S
+    if view.shortest_prefill_hard_age_cap_s is not None:
+        cap = min(cap, view.shortest_prefill_hard_age_cap_s)
+    return {"shortest_prefill_age_cap_s": cap}
+
+
 @register_post_process
 def _pipeline_parallel_overlap_disable(view: Any) -> dict:
     if view.pp_size > 1:

@@ -301,6 +301,160 @@ class TestPrefillAdder(CustomTestCase):
                 if chunk_tokens == 512 and admitted == ["long"]:
                     self.assertEqual(result, AddReqResult.NO_TOKEN)
 
+    def test_incremental_probe_keeps_only_the_requests_it_admits(self):
+        """The probe that prices each joiner once judges every request as the
+        one-shot check judges it beside the requests admitted before; a refused
+        request takes no room, so a shorter one behind it still fits."""
+        self.create_shortest_prefill_adder()
+        self.mock_token_allocator.available_size.return_value = 5900
+        long_req = self.create_mock_req("long", priority=0, max_new_tokens=1)
+        long_req.full_untruncated_fill_ids = list(range(6100))
+        long_req.prefix_len = 1024
+        reqs = []
+        for rid, length in (("s1", 256), ("big", 1024), ("s2", 256), ("s3", 256)):
+            req = self.create_mock_req(rid, priority=0, max_new_tokens=1)
+            req.origin_input_ids = list(range(length))
+            reqs.append(req)
+        adder = self.create_adder(
+            self.create_running_batch(), page_size=64, rem_chunk_tokens=1024
+        )
+        probe = adder.committed_chunk_probe(long_req)
+        admitted, verdicts = [], []
+        for req in reqs:
+            expected = adder.admits_beside_committed_chunk(long_req, [*admitted, req])
+            verdicts.append(probe(req))
+            self.assertEqual(verdicts[-1], expected)
+            if expected:
+                admitted.append(req)
+        self.assertEqual(verdicts, [True, False, True, False])
+
+    def test_committed_chunk_probe_agrees_with_admission_beside_a_capped_chunk(self):
+        """Chunk sharing asks, before it caps a chunk, whether a joiner still fits
+        once the capped chunk holds its rest; the answer must match what admission
+        then decides, and asking must change no budget."""
+        self.create_shortest_prefill_adder()
+        # As above: the capped chunk holds 5185 and the 256-token request needs 321.
+        for available, fits in ((5400, False), (5505, False), (5507, True)):
+            with self.subTest(available=available):
+                self.mock_token_allocator.available_size.return_value = available
+                long_req = self.create_mock_req("long", priority=0, max_new_tokens=1)
+                long_req.full_untruncated_fill_ids = list(range(6100))
+                long_req.prefix_len = 1024
+                short = self.create_mock_req("short", priority=0, max_new_tokens=1)
+                # Waiting: its fill ids are built only when admission reaches it.
+                short.origin_input_ids = list(range(256))
+                adder = self.create_adder(
+                    self.create_running_batch(), page_size=64, rem_chunk_tokens=1024
+                )
+                budget = adder.memory_budget
+                before = (budget.total_offset, budget.current_offset)
+                self.assertEqual(
+                    adder.admits_beside_committed_chunk(long_req, [short]), fits
+                )
+                self.assertEqual((budget.total_offset, budget.current_offset), before)
+                adder.add_chunked_req(long_req, 512)
+                short.full_untruncated_fill_ids = list(range(256))
+                adder.add_one_req(
+                    short, has_chunked_req=True, truncation_align_size=None
+                )
+                self.assertEqual(short in adder.can_run_list, fits)
+
+    def test_committed_chunk_probe_prices_a_window_rest_at_the_pass_limit(self):
+        """A sliding-window pool holds a capped chunk's rest only up to the pass's
+        chunk limit, so the probe must not refuse a joiner by pricing the whole
+        rest's window rows; it must still refuse when the window is short."""
+        self.mock_tree_cache.supports_mamba.return_value = False
+        self.mock_tree_cache.supports_prefix_sharing.return_value = False
+        self.mock_tree_cache.transfers_in_flight.return_value = False
+        # Window 128, pass limit 1024: the capped chunk and its 19.5k rest hold
+        # 513 + 1025 window rows and the 100-token joiner needs 102 more;
+        # priced whole, the rest alone would need 20k.
+        for swa_available, fits in ((4000, True), (1000, False)):
+            with self.subTest(swa_available=swa_available):
+                allocator = self.mock_token_allocator
+                allocator.swa_available_size.return_value = swa_available
+                allocator.full_available_size.return_value = 1_000_000
+                allocator.available_size.return_value = 1_000_000
+                self.mock_tree_cache.sliding_window_size = 128
+                adder = self.create_adder(
+                    self.create_running_batch(), page_size=1, rem_chunk_tokens=1024
+                )
+                adder.is_hybrid_swa = True
+                adder.memory_budget = SWAPrefillBudget(allocator, self.mock_tree_cache)
+                long_req = self.create_mock_req("chunked", priority=0, max_new_tokens=1)
+                long_req.prefix_len = 0
+                long_req.full_untruncated_fill_ids = list(range(20000))
+                short = self.create_mock_req("short", priority=0, max_new_tokens=1)
+                short.origin_input_ids = list(range(100))
+                budget = adder.memory_budget
+                before = (budget.total_offset, budget.swa_offset)
+                self.assertEqual(
+                    adder.admits_beside_committed_chunk(long_req, [short]), fits
+                )
+                self.assertEqual((budget.total_offset, budget.swa_offset), before)
+                self.assertIs(adder.add_chunked_req(long_req, 512), long_req)
+                short.full_untruncated_fill_ids = list(range(100))
+                adder.add_one_req(
+                    short, has_chunked_req=True, truncation_align_size=None
+                )
+                self.assertEqual(short in adder.can_run_list, fits)
+
+    def test_committed_chunk_probe_on_a_shared_pool_takes_no_smaller_chunk(self):
+        """On a shared pool a request that never fits an empty pool may still be
+        admitted at a smaller chunk; the probe must not count that as room for a
+        joiner, or the chunk is capped and admission then refuses the joiner."""
+        adder = self.create_shared_adder(total_bytes=16384)
+        self.assertIsNotNone(adder.token_to_kv_pool_allocator.alloc(120))
+        long_req = self.create_shared_req("long")
+        long_req.full_untruncated_fill_ids = list(range(300))
+        long_req.prefix_len = 16
+        joiner = self.create_shared_req("joiner")
+        joiner.origin_input_ids = list(range(248))
+        joiner.prefix_len = 240
+        budget = adder.memory_budget
+        fits = adder.admits_beside_committed_chunk(long_req, [joiner])
+        self.assertFalse(budget.unschedulable)
+        self.assertIs(adder.add_chunked_req(long_req, 8), long_req)
+        joiner.full_untruncated_fill_ids = list(range(248))
+        adder.add_one_req(joiner, has_chunked_req=True, truncation_align_size=None)
+        self.assertEqual(joiner in adder.can_run_list, fits)
+
+    def test_committed_chunk_probe_prices_a_joiners_state_slot(self):
+        """On a hybrid model admission charges each joiner its own state slot;
+        the probe must too, or it caps the chunk for a joiner admission refuses."""
+        self.mock_tree_cache.supports_mamba.return_value = False
+        self.mock_tree_cache.supports_prefix_sharing.return_value = False
+        self.mock_tree_cache.transfers_in_flight.return_value = False
+        # A state slot costs 64 tokens; 1308 is short of the joiner's slot alone.
+        for available, fits in ((1308, False), (1364, False), (1372, True)):
+            with self.subTest(available=available):
+                self.mock_token_allocator.available_size.return_value = available
+                long_req = self.create_mock_req("long", priority=0, max_new_tokens=1)
+                long_req.full_untruncated_fill_ids = list(range(1200))
+                short = self.create_mock_req("short", priority=0, max_new_tokens=1)
+                short.origin_input_ids = list(range(100))
+                adder = self.create_adder(
+                    self.create_running_batch(), page_size=1, rem_chunk_tokens=1024
+                )
+                budget = adder.memory_budget
+                budget.has_state_slots = True
+                budget.state_slot_cost = 64
+                budget._state = MagicMock()
+                budget._state.slots.schedulable_available_size.return_value = 8
+                # The chunk holds its slot; the waiting request needs one.
+                budget._state.pending_request_slots.side_effect = lambda pool, req: int(
+                    req is short
+                )
+                self.assertEqual(
+                    adder.admits_beside_committed_chunk(long_req, [short]), fits
+                )
+                self.assertIs(adder.add_chunked_req(long_req, 512), long_req)
+                short.full_untruncated_fill_ids = list(range(100))
+                adder.add_one_req(
+                    short, has_chunked_req=True, truncation_align_size=None
+                )
+                self.assertEqual(short in adder.can_run_list, fits)
+
     def test_skipped_chunked_prefill_holds_its_rest_from_later_requests(self):
         self.create_shortest_prefill_adder()
         # The skipped rest holds 5185 tokens and the short request needs 321 more.
@@ -363,6 +517,8 @@ class TestPrefillAdder(CustomTestCase):
                     adder.chunk_budget(continuation),
                     adder.page_size,
                     processed_tokens=0,
+                    join_slots=8,
+                    kv_admits=lambda req: True,
                 )
                 self.assertIs(
                     adder.add_chunked_req(continuation, chunk_tokens), continuation

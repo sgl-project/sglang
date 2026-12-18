@@ -247,7 +247,13 @@ class TestUniboostChunkLimit(UniboostTestBase):
         chunked.prefix_len = 0
         with patch.object(PrefillAdder, "_replay_len", return_value=0):
             return planner.next_chunk_tokens(
-                chunked, waiting_queue, 8192, 16, processed_tokens=0
+                chunked,
+                waiting_queue,
+                8192,
+                16,
+                processed_tokens=0,
+                join_slots=8,
+                kv_admits=lambda req: True,
             )
 
     def test_reserves_budget_for_requests_ranked_ahead(self):
@@ -335,6 +341,8 @@ class TestUniboostWithPriority(UniboostTestBase):
                 8192,
                 16,
                 processed_tokens=0,
+                join_slots=8,
+                kv_admits=lambda req: True,
             )
         self.assertEqual(limit, 8192)
 

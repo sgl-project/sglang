@@ -159,6 +159,7 @@ class TestAllPPLoras(CustomTestCase):
             schedule_planner=mock.Mock(
                 spec=SchedulePlanner,
                 bounded_lpm_active=bounded_active,
+                needs_consensus_clock=False,
                 calc_priority=lambda waiting, *args, **kwargs: list(waiting),
                 admission_candidates=mock.Mock(side_effect=iter),
                 allows_admission=mock.Mock(return_value=True),

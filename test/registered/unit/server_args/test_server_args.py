@@ -74,6 +74,7 @@ from sglang.srt.arg_groups.memory_hook import (
     finalize_prefill_token_budget,
     handle_gpu_memory_settings,
 )
+from sglang.srt.arg_groups.model_override_base import resolving_view
 from sglang.srt.arg_groups.model_path_hook import handle_load_format
 from sglang.srt.arg_groups.moe_hook import (
     handle_a2a_moe,
@@ -6371,6 +6372,106 @@ class TestRustServerPrefillReplicaDp(CustomTestCase):
                 envs.SGLANG_RUST_SERVER.override(rust_server),
             ):
                 args(**kwargs).check_server_args()
+
+
+class TestPrefillChunkShareArgs(CustomTestCase):
+    def check(self, **kwargs):
+        args = ServerArgs(
+            model_path="dummy",
+            served_model_name="dummy",
+            page_size=1,
+            chunked_prefill_size=4096,
+            **kwargs,
+        )
+        args.resolve_once()
+        args.check_server_args()
+        return resolving_view(args)
+
+    def test_rejected_before_the_scheduler_starts(self):
+        """The engine checks the flag up front, not after each scheduler has
+        loaded the model and built its schedule policy."""
+        for kwargs in (
+            dict(prefill_chunk_share_min_tokens=-1),
+            dict(
+                prefill_chunk_share_min_tokens=1024,
+                schedule_policy="shortest-prefill-first",
+                shortest_prefill_age_cap_s=0.0,
+            ),
+            dict(prefill_chunk_share_min_tokens=1024, schedule_policy="uniboost"),
+        ):
+            with self.subTest(**kwargs), self.assertRaises(ValueError):
+                self.check(**kwargs)
+        self.check(prefill_chunk_share_min_tokens=1024)
+        # With the small class or age caps it is the chunked prompt's floor.
+        for tiers in (
+            dict(shortest_prefill_small_bypass_tokens=16384),
+            dict(shortest_prefill_age_cap_s=120.0),
+        ):
+            with self.subTest(**tiers):
+                self.check(
+                    prefill_chunk_share_min_tokens=1024,
+                    schedule_policy="shortest-prefill-first",
+                    **tiers,
+                )
+
+    def test_age_cap_defaults_on_only_under_shortest_prefill_first(self):
+        """Unset, the soft age cap bounds every wait under shortest-prefill-first,
+        within a hard cap set alone; it stays off where the caps would be
+        rejected, so a default setup never fails validation."""
+        spf = dict(schedule_policy="shortest-prefill-first")
+        for kwargs, cap in [
+            (spf, 240.0),
+            (dict(**spf, shortest_prefill_hard_age_cap_s=100.0), 100.0),
+            (dict(**spf, shortest_prefill_age_cap_s=0.0), 0.0),
+            (dict(**spf, prefill_chunk_share_min_tokens=1024), 240.0),
+            ({}, 0.0),
+            (dict(**spf, shortest_prefill_aging_factor=0.5), 0.0),
+            (dict(**spf, pp_size=2, disable_overlap_schedule=True), 0.0),
+            (dict(**spf, dllm_algorithm="LowConfidence"), 0.0),
+        ]:
+            with self.subTest(**kwargs):
+                self.assertEqual(self.check(**kwargs).shortest_prefill_age_cap_s, cap)
+
+    def test_tiers_rejected_where_they_do_not_apply(self):
+        """The validator is the only guard for these: the planner checks only the
+        schedule policy, and the ranker ignores an aging factor beside the tiers."""
+        spf = dict(schedule_policy="shortest-prefill-first")
+        small = dict(shortest_prefill_small_bypass_tokens=16384)
+        for kwargs, message in [
+            (small, "require --schedule-policy shortest-prefill-first"),
+            (
+                dict(**spf, **small, shortest_prefill_aging_factor=0.5),
+                "cannot be combined with --shortest-prefill-aging-factor",
+            ),
+            (
+                dict(**spf, **small, pp_size=2, disable_overlap_schedule=True),
+                "do not support pipeline parallelism",
+            ),
+            (
+                dict(**spf, **small, dllm_algorithm="LowConfidence"),
+                "do not support pipeline parallelism or --dllm-algorithm",
+            ),
+            (dict(**spf, shortest_prefill_small_bypass_tokens=-1), "must be >= 0"),
+            (
+                dict(
+                    **spf,
+                    shortest_prefill_age_cap_s=0.0,
+                    shortest_prefill_hard_age_cap_s=60.0,
+                ),
+                "requires --shortest-prefill-age-cap-s",
+            ),
+            (
+                dict(
+                    **spf,
+                    shortest_prefill_age_cap_s=120.0,
+                    shortest_prefill_hard_age_cap_s=60.0,
+                ),
+                "must be at least it",
+            ),
+        ]:
+            with self.subTest(**kwargs):
+                with self.assertRaisesRegex(ValueError, message):
+                    self.check(**kwargs)
 
 
 class TestUniBoostPriorityArgs(CustomTestCase):

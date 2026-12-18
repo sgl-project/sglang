@@ -317,6 +317,7 @@ class TestModelOverridableWhitelist(CustomTestCase):
                     "hicache_host_memory_mode",
                     "hicache_size",
                     "shared_experts_tp_size",
+                    "shortest_prefill_age_cap_s",
                 }
             ),
         )

@@ -45,13 +45,17 @@ from enum import Enum, auto
 from functools import lru_cache
 from typing import (
     TYPE_CHECKING,
+    Callable,
     Dict,
     List,
     Mapping,
     Optional,
+    Sequence,
     Tuple,
     Union,
 )
+
+import msgspec
 
 from sglang.srt.beam_search.batch_tail import beam_decode_budget
 from sglang.srt.dllm.config import DllmConfig
@@ -150,6 +154,27 @@ class AddReqResult(Enum):
     # No memory comes back for a request no chunk of which fits now
     # (`PrefillBudget.unschedulable`): it is aborted, not queued.
     UNSCHEDULABLE = auto()
+
+
+class _CommittedChunkCharge(msgspec.Struct, frozen=True):
+    """What a committed chunk and the requests beside it charge the memory check."""
+
+    extend: int
+    total: int
+    new_tokens: int
+    input_tokens: int
+    state_slots: int
+    request_rows: int
+
+    def plus(self, other: _CommittedChunkCharge) -> _CommittedChunkCharge:
+        return _CommittedChunkCharge(
+            extend=self.extend + other.extend,
+            total=self.total + other.total,
+            new_tokens=self.new_tokens + other.new_tokens,
+            input_tokens=self.input_tokens + other.input_tokens,
+            state_slots=self.state_slots + other.state_slots,
+            request_rows=self.request_rows + other.request_rows,
+        )
 
 
 @dataclass(frozen=True, slots=True)
@@ -1489,6 +1514,85 @@ class PrefillAdder:
         # Reserve request and load-back state slots before init_load_back binds
         # the request slot. Once loaded, only unallocated state remains pending.
         return total_tokens, self._state_slots_for_req(req, include_host_hit=True)
+
+    @capacity_decision
+    def admits_beside_committed_chunk(
+        self, chunked_req: Req, joiners: Sequence[Req]
+    ) -> bool:
+        """Whether `joiners` would still pass the memory check once
+        `chunked_req`'s whole rest and decode are committed, as a capped
+        continuing chunk commits them. Each is priced as `_prefill_charge` and
+        `_check_prefill_budget` price it, state slots and request rows included,
+        but in one check, so it estimates admission's one-by-one checks."""
+        charge = self._committed_chunk_charge(chunked_req)
+        for req in joiners:
+            charge = charge.plus(self._joiner_charge(req))
+        return self._admits_charge(charge)
+
+    def committed_chunk_probe(self, chunked_req: Req) -> Callable[[Req], bool]:
+        """`probe(req)` is `admits_beside_committed_chunk` for req and the
+        requests the probe admitted before it; it prices each request once."""
+        admitted = self._committed_chunk_charge(chunked_req)
+
+        @capacity_decision
+        def probe(req: Req) -> bool:
+            nonlocal admitted
+            charge = admitted.plus(self._joiner_charge(req))
+            if not self._admits_charge(charge):
+                return False
+            admitted = charge
+            return True
+
+        return probe
+
+    def _committed_chunk_charge(self, chunked_req: Req) -> _CommittedChunkCharge:
+        rest = len(chunked_req.full_untruncated_fill_ids) - chunked_req.prefix_len
+        chunk_total, state_slots = self._prefill_charge(chunked_req)
+        # The commit pages the rest.
+        extend = self.ceil_paged_tokens(rest)
+        return _CommittedChunkCharge(
+            extend=extend,
+            total=chunk_total - rest + extend,
+            new_tokens=self._swa_new_tokens(chunked_req),
+            input_tokens=len(chunked_req.full_untruncated_fill_ids),
+            state_slots=state_slots,
+            request_rows=self._request_rows_for_req(chunked_req),
+        )
+
+    def _joiner_charge(self, req: Req) -> _CommittedChunkCharge:
+        # A waiting request's fill ids are built only when admission reaches it.
+        prompt = len(req.origin_input_ids) + len(req.output_ids)
+        uncached = prompt - req.prefix_len
+        new_tokens = self._swa_new_tokens(req)
+        return _CommittedChunkCharge(
+            extend=uncached,
+            total=uncached
+            + new_tokens
+            + self.per_req_token_overhead
+            + self._request_slot_reserve_for_req(req, extend_input_len=uncached),
+            new_tokens=new_tokens,
+            input_tokens=prompt,
+            state_slots=self._state_slots_for_req(req, include_host_hit=True),
+            request_rows=self._request_rows_for_req(req),
+        )
+
+    def _admits_charge(self, charge: _CommittedChunkCharge) -> bool:
+        # A refusal records its verdict on the budget; a probe must not.
+        unschedulable = self.memory_budget.unschedulable
+        # At the pass's chunk limit, as the commit prices the rest's window rows;
+        # admitting at a smaller limit would cut a joiner, so it is a refusal.
+        admitted, _ = self.memory_budget.check_prefill(
+            extend_input_len=charge.extend,
+            total_tokens=charge.total,
+            max_new_tokens=charge.new_tokens,
+            input_tokens=charge.input_tokens,
+            chunk_limit=self.rem_chunk_tokens,
+            state_slots=charge.state_slots,
+            request_rows=charge.request_rows,
+            allow_smaller_chunk=False,
+        )
+        self.memory_budget.unschedulable = unschedulable
+        return admitted
 
     def _mamba_branch_cut(
         self,

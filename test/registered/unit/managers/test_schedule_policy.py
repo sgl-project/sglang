@@ -12,6 +12,10 @@ from sglang.srt.managers.schedule_policies.planner import (
     SchedulePlanner,
 )
 from sglang.srt.managers.schedule_policies.policy import SchedulePolicy
+from sglang.srt.managers.scheduler_components.prefill_admission import PrefillAdder
+from sglang.srt.managers.scheduler_components.shortest_prefill_tiers import (
+    ShortestPrefillTiers,
+)
 from sglang.srt.mem_cache.base_prefix_cache import InsertParams
 from sglang.srt.mem_cache.radix_cache import RadixCache, RadixKey
 from sglang.srt.multimodal.modality import Modality
@@ -34,6 +38,19 @@ def _make_req(rid, origin_input_text, origin_input_ids, sampling_params=None, **
         sampling_params,
         **kwargs,
     )
+
+
+def _kv_room(room):
+    """A KV probe that admits the first `room` requests it is asked about."""
+    admitted = []
+
+    def probe(req):
+        if len(admitted) == room:
+            return False
+        admitted.append(req)
+        return True
+
+    return probe
 
 
 def _make_planner(policy, *, tree_cache=None, priority=False, low_first=False, **kw):
@@ -186,6 +203,139 @@ class TestRankersAreReadOnly(_ServerArgsTestCase):
                         self.assertIs(value, snapshot[key], f"{req.rid}.{key}")
 
 
+class TestPrefillChunkShare(_ServerArgsTestCase):
+    def make_planner(self, share_min_tokens, *, schedule_policy="fcfs"):
+        return SchedulePlanner(
+            policy=schedule_policy,
+            tree_cache=RadixCache.create_simulated(),
+            enable_hierarchical_cache=False,
+            enable_priority_scheduling=False,
+            schedule_low_priority_values_first=False,
+            prefill_chunk_share_min_tokens=share_min_tokens,
+        )
+
+    def make_req(self, rid, uncached, *, cached=0):
+        req = _make_req(rid, "", list(range(uncached + cached)))
+        req.full_untruncated_fill_ids = req.origin_input_ids[:]
+        req.num_matched_prefix_tokens = cached
+        req.prefix_len = cached
+        return req
+
+    def make_cached_turn(self, planner, *, cached, new):
+        """A turn whose first `cached` tokens are in the prefix cache."""
+        import torch
+
+        history = array("q", range(cached))
+        planner.tree_cache.insert(
+            InsertParams(
+                key=RadixKey(token_ids=history, extra_key=None),
+                value=torch.empty(len(history), dtype=torch.bool),
+            )
+        )
+        return _make_req("turn", "", list(history) + list(range(-new, 0)))
+
+    def limit(self, planner, waiting, budget, *, join_slots=8, kv_admits=None):
+        return planner.next_chunk_tokens(
+            self.make_req("continuation", 300000),
+            waiting,
+            budget,
+            256,
+            processed_tokens=0,
+            join_slots=join_slots,
+            kv_admits=kv_admits or (lambda req: True),
+        )
+
+    def test_long_waiter_is_passed_over_not_a_stop(self):
+        """In queue order, a cold prompt ahead of a short turn does not keep the
+        turn out of the continuing chunk's batch."""
+        planner = self.make_planner(1024)
+        waiting = [self.make_req("cold", 200000), self.make_req("turn", 1500)]
+        self.assertEqual(self.limit(planner, waiting, 4096), 2560)
+
+    def test_continuation_keeps_the_page_rounded_minimum(self):
+        planner = self.make_planner(1000)
+        for budget, waiting, expected in [
+            # The second request would leave the continuation under 1024 tokens.
+            (4096, [self.make_req("a", 2000), self.make_req("b", 2000)], 2048),
+            # Mixed decode rows leave a budget off the page grid.
+            (4090, [self.make_req("a", 3000)], 4090),
+            (4090, [self.make_req("a", 2500)], 1280),
+        ]:
+            with self.subTest(budget=budget, waiting=[r.rid for r in waiting]):
+                self.assertEqual(self.limit(planner, waiting, budget), expected)
+
+    def test_reservation_is_bounded_by_the_requests_that_can_join(self):
+        """With no request slot or KV left to admit anyone, the chunk keeps the
+        whole pass; otherwise it reserves for at most that many requests."""
+        planner = self.make_planner(1024)
+        waiting = [self.make_req("a", 500), self.make_req("b", 500)]
+        for join_slots, expected in [(0, 4096), (1, 3584), (2, 3072)]:
+            with self.subTest(join_slots=join_slots):
+                self.assertEqual(
+                    self.limit(planner, waiting, 4096, join_slots=join_slots),
+                    expected,
+                )
+
+    def test_reservation_stops_where_the_kv_would_refuse_a_joiner(self):
+        """A capped chunk commits its unfinished rest to the KV budget; a request
+        the KV then refuses cannot join, so it reserves nothing, and admission
+        ends there, so neither does any request behind it."""
+        planner = self.make_planner(1024)
+        waiting = [self.make_req(rid, 500) for rid in "abc"]
+        for kv_room, expected in [(0, 4096), (1, 3584), (2, 3072)]:
+            with self.subTest(kv_room=kv_room):
+                self.assertEqual(
+                    self.limit(
+                        planner,
+                        waiting,
+                        4096,
+                        kv_admits=_kv_room(kv_room),
+                    ),
+                    expected,
+                )
+
+    def test_cached_turn_is_sized_by_its_uncached_tail(self):
+        """FCFS never matches the waiting queue itself, so the reservation does:
+        a turn behind a long cached prefix fits by its new tokens alone."""
+        planner = self.make_planner(1024)
+        turn = self.make_cached_turn(planner, cached=100000, new=500)
+        self.assertEqual(turn.num_matched_prefix_tokens, 0)
+        self.assertEqual(self.limit(planner, [turn], 4096), 3584)
+        self.assertTrue(planner.fits_shared_chunk(turn, 512, 256))
+
+    def test_cached_turn_is_charged_its_encoder_replay_rows(self):
+        """Admission charges a hit up to 128 encoder replay rows beside the chunk;
+        the reservation and the join check must too, or the turn is admitted
+        into a pass with no room for its replay and ends admission."""
+        planner = self.make_planner(1024)
+        turn = self.make_cached_turn(planner, cached=100000, new=450)
+        with patch.object(
+            PrefillAdder,
+            "_replay_len",
+            staticmethod(lambda req, prefix_len: 128 if prefix_len else 0),
+        ):
+            # 512 page-ceiled new tokens plus 128 replay rows.
+            self.assertEqual(self.limit(planner, [turn], 8192), 7424)
+            self.assertFalse(planner.fits_shared_chunk(turn, 512, 256))
+            self.assertTrue(planner.fits_shared_chunk(turn, 640, 256))
+
+    def test_off_by_default_and_rejected_where_it_does_not_apply(self):
+        planner = self.make_planner(0)
+        self.assertEqual(self.limit(planner, [self.make_req("turn", 512)], 4096), 4096)
+        self.assertTrue(
+            planner.fits_shared_chunk(self.make_req("cold", 200000), 0, 256)
+        )
+        for schedule_policy, share_min_tokens in [
+            # Both reserve room for shorter prefills themselves.
+            ("shortest-prefill-first", 1024),
+            ("uniboost", 1024),
+            ("fcfs", -1),
+        ]:
+            with self.subTest(policy=schedule_policy, share=share_min_tokens):
+                with self.assertRaises(ValueError):
+                    self.make_planner(share_min_tokens, schedule_policy=schedule_policy)
+
+
 class TestSchedulePolicyMediaIdentity(CustomTestCase):
     def test_in_batch_prefix_uses_complete_media_identity_and_caller_salt(self):
         planner = _make_planner("lpm")
@@ -211,6 +361,223 @@ class TestSchedulePolicyMediaIdentity(CustomTestCase):
             [req.rid for req in planner.calc_priority(waiting)],
             ["first", "different-image", "other-tenant", "duplicate"],
         )
+
+
+class TestShortestPrefillTiers(_ServerArgsTestCase):
+    """Shortest-prefill-first with a 16K small class and 120 s / 240 s age caps."""
+
+    def setUp(self):
+        super().setUp()
+        self.planner = self.make_planner()
+
+    def make_planner(
+        self, *, share_min_tokens=4096, schedule_policy=None, priority=False
+    ):
+        return SchedulePlanner(
+            policy=schedule_policy or "shortest-prefill-first",
+            tree_cache=RadixCache.create_simulated(),
+            enable_hierarchical_cache=True,
+            enable_priority_scheduling=priority,
+            schedule_low_priority_values_first=False,
+            prefill_chunk_share_min_tokens=share_min_tokens,
+            shortest_prefill_tiers=ShortestPrefillTiers.from_args(
+                small_tokens=16384, soft_age_s=120.0, hard_age_s=None
+            ),
+        )
+
+    def make_req(self, rid, uncached, *, entered=None, arrived=0, priority=None):
+        req = _make_req(rid, "", list(range(uncached)), priority=priority)
+        req.full_untruncated_fill_ids = req.origin_input_ids[:]
+        req.time_stats.wait_queue_entry_time = arrived
+        req.prefill_queue_clock = entered
+        return req
+
+    def rank(self, queue, now):
+        with patch.object(self.planner, "_compute_prefix_matches", return_value=set()):
+            return [r.rid for r in self.planner.calc_priority(queue, consensus_now=now)]
+
+    def test_admission_order_across_the_classes(self):
+        """Hard-aged oldest first, then small shortest first, then soft-aged
+        oldest first, then the rest shortest first; the hard cap defaults to
+        twice the soft one."""
+        now = 1000.0
+        queue = [
+            self.make_req("rest_long", 400000, entered=now - 10),
+            self.make_req("rest_mid", 40000, entered=now - 10),
+            self.make_req("soft_newer", 300000, entered=now - 130),
+            self.make_req("soft_older", 500000, entered=now - 200),
+            self.make_req("small_big", 16384, entered=now - 1),
+            self.make_req("small", 512, entered=now - 1),
+            self.make_req("hard_newer", 20000, entered=now - 250),
+            self.make_req("hard_older", 900000, entered=now - 400),
+        ]
+        self.assertEqual(
+            self.rank(queue, now),
+            [
+                "hard_older",
+                "hard_newer",
+                "small",
+                "small_big",
+                "soft_older",
+                "soft_newer",
+                "rest_mid",
+                "rest_long",
+            ],
+        )
+
+    def test_wait_accrues_from_the_first_ranking_pass(self):
+        """A request is stamped once, by the first pass that ranks it; restamping
+        every pass would keep its wait at zero and the age caps would never fire."""
+        long = self.make_req("long", 400000, arrived=0)
+        short = self.make_req("short", 40000, arrived=1)
+        self.assertEqual(self.rank([long, short], 1000.0), ["short", "long"])
+        self.assertEqual(long.prefill_queue_clock, 1000.0)
+        later = self.make_req("later", 20000, arrived=2)
+        self.assertEqual(
+            self.rank([long, short, later], 1121.0), ["long", "short", "later"]
+        )
+
+    def test_aged_chunk_still_shares_the_pass_with_the_small_class(self):
+        """A long prompt aged past the small class keeps at least the floor of each
+        pass and leaves the rest to small requests, not to other long ones."""
+        now = 1000.0
+        self.planner.ranker.clock_now = now
+        chunk = self.make_req("chunk", 300000, entered=now - 300)
+        waiting = [
+            self.make_req("small_a", 2000, entered=now),
+            self.make_req("rest", 20000, entered=now),
+            self.make_req("small_b", 3000, entered=now),
+            self.make_req("small_c", 9000, entered=now),
+        ]
+
+        def limit(join_slots=8, kv_admits=lambda req: True):
+            return self.planner.next_chunk_tokens(
+                chunk,
+                waiting,
+                16384,
+                64,
+                processed_tokens=0,
+                join_slots=join_slots,
+                kv_admits=kv_admits,
+            )
+
+        # 2048 + 3008 fit beside the 4096 floor of a 16384 pass; 9024 would not.
+        self.assertEqual(limit(), 16384 - 2048 - 3008)
+        self.assertFalse(self.planner.fits_shared_chunk(waiting[1], 5056, 64))
+        self.assertTrue(self.planner.fits_shared_chunk(waiting[2], 5056, 64))
+        # Nobody can join, or the KV refuses the first joiner: the pass stays whole.
+        self.assertEqual(limit(join_slots=0), 16384)
+        self.assertEqual(limit(kv_admits=lambda req: False), 16384)
+
+    def test_hard_aged_chunk_keeps_half_the_pass_without_a_floor(self):
+        """Unset, the floor is one page; a hard-aged prompt then keeps half of
+        each pass, or a stream of small requests holds it to one page a pass."""
+        now = 1000.0
+        planner = self.make_planner(share_min_tokens=0)
+        planner.ranker.clock_now = now
+        small = [self.make_req("small", 8000, entered=now)]
+        fits = [self.make_req("fits", 2000, entered=now)]
+
+        def limit(chunk, waiting):
+            return planner.next_chunk_tokens(
+                chunk,
+                waiting,
+                8192,
+                64,
+                processed_tokens=0,
+                join_slots=8,
+                kv_admits=lambda req: True,
+            )
+
+        hard = self.make_req("hard", 300000, entered=now - 300)
+        self.assertEqual(limit(hard, small), 8192)
+        self.assertEqual(limit(hard, fits), 8192 - 2048)
+        # A chunk the small class outranks keeps one page, as before.
+        fresh = self.make_req("fresh", 300000, entered=now)
+        self.assertEqual(limit(fresh, small), 192)
+
+    def test_shared_prefix_leader_is_the_member_admitted_first(self):
+        """Of requests sharing a prefix only the leader runs; a hard-aged member
+        must lead, or it waits behind the whole queue for a newer, shorter one."""
+        now = 1000.0
+        shared = list(range(64))
+        aged = _make_req("aged", "", shared + list(range(1000, 61000)))
+        newer = _make_req("newer", "", shared + list(range(100000, 140000)))
+        other = _make_req("other", "", list(range(200000, 250000)))
+        small = _make_req("small", "", list(range(300000, 300512)))
+        for req, entered in ((aged, now - 400), (newer, now - 5)):
+            req.prefill_queue_clock = entered
+        for arrived, req in enumerate([aged, newer, other, small]):
+            req.full_untruncated_fill_ids = req.origin_input_ids[:]
+            req.time_stats.wait_queue_entry_time = arrived
+        queue = self.planner.calc_priority(
+            [aged, newer, other, small], consensus_now=now
+        )
+        self.assertEqual(
+            [req.rid for req in queue], ["aged", "small", "other", "newer"]
+        )
+
+    def test_small_chunk_yields_only_to_shorter_small_requests(self):
+        """Within the small class the shortest goes first: a small prompt split at
+        the end of a pass is not capped for longer small requests, only for a
+        shorter one."""
+        now = 1000.0
+        self.planner.ranker.clock_now = now
+        chunk = self.make_req("chunk", 3000, entered=now)
+
+        def limit(waiting):
+            return self.planner.next_chunk_tokens(
+                chunk,
+                waiting,
+                8192,
+                64,
+                processed_tokens=0,
+                join_slots=8,
+                kv_admits=lambda req: True,
+            )
+
+        longer = [self.make_req(rid, 4000, entered=now) for rid in "ab"]
+        self.assertEqual(limit(longer), 8192)
+        self.assertEqual(limit([self.make_req("c", 1000, entered=now)]), 8192 - 1024)
+
+    def test_tiers_order_requests_within_a_priority(self):
+        """With priority scheduling the priority goes first and the tiers order
+        each priority; a hard-aged request does not pass a higher priority, in
+        the queue or in the room its chunk leaves to the small class."""
+        now = 1000.0
+        self.planner = self.make_planner(priority=True)
+        queue = [
+            self.make_req("low_hard", 300000, entered=now - 500, priority=0),
+            self.make_req("low_small", 500, entered=now, priority=0),
+            self.make_req("high_rest", 300000, entered=now, priority=1),
+            self.make_req("high_small", 500, entered=now, priority=1),
+        ]
+        self.assertEqual(
+            self.rank(queue, now), ["high_small", "high_rest", "low_hard", "low_small"]
+        )
+        chunk = self.make_req("high_hard", 300000, entered=now - 500, priority=1)
+
+        def limit(waiting):
+            return self.planner.next_chunk_tokens(
+                chunk,
+                waiting,
+                16384,
+                64,
+                processed_tokens=0,
+                join_slots=8,
+                kv_admits=lambda req: True,
+            )
+
+        self.assertEqual(
+            limit([self.make_req("low", 2000, entered=now, priority=0)]), 16384
+        )
+        self.assertEqual(
+            limit([self.make_req("high", 2000, entered=now, priority=1)]), 16384 - 2048
+        )
+
+    def test_rejected_where_it_does_not_apply(self):
+        with self.assertRaises(ValueError):
+            self.make_planner(schedule_policy="fcfs")
 
 
 class TestHrrn(CustomTestCase):
@@ -324,7 +691,13 @@ class TestShortestPrefillFirst(_ServerArgsTestCase):
 
         def limit(waiting, budget, planner=self.planner, processed_tokens=0):
             return planner.next_chunk_tokens(
-                continuation, waiting, budget, page, processed_tokens=processed_tokens
+                continuation,
+                waiting,
+                budget,
+                page,
+                processed_tokens=processed_tokens,
+                join_slots=8,
+                kv_admits=lambda req: True,
             )
 
         for works in ([512, 1024], [257], [3840]):
@@ -366,7 +739,16 @@ class TestForcedChunkSkip(_ServerArgsTestCase):
     def skips(self, planner, passes):
         chunked = _make_req("chunked", "", list(range(64)))
         return [
-            planner.next_chunk_tokens(chunked, [], 4096, 16, processed_tokens=0) == 0
+            planner.next_chunk_tokens(
+                chunked,
+                [],
+                4096,
+                16,
+                processed_tokens=0,
+                join_slots=8,
+                kv_admits=lambda req: True,
+            )
+            == 0
             for _ in range(passes)
         ]
 
@@ -470,6 +852,8 @@ class TestShortestPrefillFirstWithPriority(CustomTestCase):
                 4096,
                 256,
                 processed_tokens=0,
+                join_slots=8,
+                kv_admits=lambda req: True,
             ),
             4096,
         )
@@ -481,6 +865,8 @@ class TestShortestPrefillFirstWithPriority(CustomTestCase):
                 4096,
                 256,
                 processed_tokens=0,
+                join_slots=8,
+                kv_admits=lambda req: True,
             ),
             2048,
         )
