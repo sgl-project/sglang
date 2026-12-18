@@ -285,10 +285,8 @@ def test_gdn_chunk_cutedsl_pool_mode_matches_dense(state_dtype: torch.dtype):
 
 @pytest.mark.parametrize("state_dtype", [torch.bfloat16, torch.float32])
 def test_gdn_chunk_cutedsl_correlated_long_sequence_stable(state_dtype: torch.dtype):
-    """Regression test: correlated keys over many chunks with small decay and
-    high beta caused BF16 Newton-Schulz to cancel catastrophically and explode
-    the recurrence state to Inf/NaN. FP32 forward substitution keeps the
-    4,096-token (64-chunk) recurrence finite and close to the FP32 reference."""
+    """Correlated keys with slow decay and high beta must stay finite and
+    match the recurrent reference across many chunks."""
     torch.manual_seed(7)
     seq_len = 4096
     num_k_heads, num_v_heads = 4, 8
@@ -310,7 +308,6 @@ def test_gdn_chunk_cutedsl_correlated_long_sequence_stable(state_dtype: torch.dt
         torch.randn(1, seq_len, num_v_heads, head_v_dim, device="cuda", dtype=dtype)
         * 0.5
     )
-    # Slow decay and high beta (worst case for triangular inverse stability).
     g = -torch.rand(1, seq_len, num_v_heads, device="cuda", dtype=torch.float32) * 0.04
     beta = 0.85 + 0.12 * torch.rand(
         1, seq_len, num_v_heads, device="cuda", dtype=torch.float32
@@ -347,10 +344,14 @@ def test_gdn_chunk_cutedsl_correlated_long_sequence_stable(state_dtype: torch.dt
 
     assert torch.isfinite(actual_o).all()
     assert torch.isfinite(actual_state).all()
-    assert (actual_o.float() - ref_o.float()).abs().mean().item() < 5e-3
-    assert (
+    o_error = (actual_o.float() - ref_o.float()).abs()
+    state_error = (
         actual_state.float() - ref_state.to(actual_state.dtype).float()
-    ).abs().mean().item() < 1e-2
+    ).abs()
+    assert o_error.max().item() < 2e-3
+    assert o_error.mean().item() < 1e-4
+    assert state_error.max().item() < 2e-2
+    assert state_error.mean().item() < 1.2e-3
 
 
 if __name__ == "__main__":

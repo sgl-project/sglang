@@ -443,11 +443,8 @@ class Sm100ChunkUWKernel:
                 cute.arch.barrier(barrier_id=1, number_of_threads=128)
 
                 ##### Phase 3: matrix inverse #####
-                # Exact FP32 forward substitution for the four 16x16 diagonal
-                # blocks of (I + A)^(-1). BF16 Newton-Schulz suffers severe
-                # catastrophic cancellation on correlated keys (intermediate
-                # terms reach O(1e2..1e4) before cancelling to O(1)), making
-                # the multi-chunk recurrence unstable on long contexts.
+                # FP32 forward substitution for the 16x16 diagonal blocks;
+                # BF16-operand iterations cancel catastrophically on correlated keys.
                 zeros_f32 = cute.make_rmem_tensor(4, Float32)
                 zeros_f32.fill(0.0)
 
@@ -482,7 +479,7 @@ class Sm100ChunkUWKernel:
                     for r in cutlass.range_constexpr(16):
                         sAi[diag_base + r, diag_base + col] = BFloat16(ai_col[r])
                 cute.arch.sync_warp()
-                # Load the diagonal block back in ldmatrix layout for Phase 3b.
+                # Load the diagonal block back in ldmatrix layout for the off-diagonal MMAs.
                 cute.copy(ldsm_atom, sAi_ldsm[warp_id_, None, warp_id_], Ai_bf16)
                 cute.arch.barrier(barrier_id=1, number_of_threads=128)
 
