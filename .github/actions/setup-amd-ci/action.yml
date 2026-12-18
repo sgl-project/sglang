@@ -14,6 +14,10 @@ inputs:
     description: "Fetch sgl-router from the cache first, for PD tests; amd_ci_exec.sh maps its path into the container."
     required: false
     default: 'false'
+  optional_deps:
+    description: "Optional dependency groups for amd_ci_install_dependency.sh (e.g. diffusion)."
+    required: false
+    default: ''
 
 runs:
   using: composite
@@ -36,4 +40,4 @@ runs:
 
     - name: Install dependencies
       shell: bash
-      run: bash scripts/ci/amd/amd_ci_install_dependency.sh
+      run: bash scripts/ci/amd/amd_ci_install_dependency.sh ${{ inputs.optional_deps }}

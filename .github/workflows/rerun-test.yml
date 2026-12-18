@@ -5,7 +5,7 @@ on:
   workflow_dispatch:
     inputs:
       mode:
-        description: "Dispatch mode: cuda | multimodal_gen | cpu | npu | amd"
+        description: "Dispatch mode: cuda | multimodal_gen | cpu | npu | amd | amd_multimodal_gen"
         required: true
         type: choice
         options:
@@ -14,12 +14,13 @@ on:
           - cpu
           - npu
           - amd
+          - amd_multimodal_gen
       test_command:
         description: "Test command(s) to run, one per line (e.g. 'registered/core/test_srt_endpoint.py TestSRTEndpoint.test_simple_decode')"
         required: true
         type: string
       runs_on:
-        description: "GHA runner label (ignored for cpu)"
+        description: "GHA runner label (ignored for cpu; amd_multimodal_gen: linux-mi300-1gpu-sglang or linux-mi300-2gpu-sglang)"
         required: false
         type: string
         default: ""
@@ -501,8 +502,79 @@ jobs:
           EXEC_ENV: ${{ needs.prepare-partitions.outputs.exec_env }}
         run: bash trusted-ci/scripts/ci/run_rerun_tests.sh amd "${{ matrix.partition }}"
 
+  # The multimodal-gen tests in the AMD CI container, as pr-test-amd.yml's multimodal-gen-test-*-gpu-amd
+  # jobs run them: the rocm10 image with the diffusion extras, pytest in the ci_sglang container.
+  # Same trust model as rerun-test-amd: a fork's commit runs only after the token steps, without the
+  # Docker Hub secret.
+  rerun-test-amd-multimodal-gen:
+    name: rerun-test-amd-multimodal-gen (partition ${{ matrix.partition }})
+    needs: prepare-partitions
+    if: inputs.mode == 'amd_multimodal_gen'
+    strategy:
+      fail-fast: false
+      matrix: ${{ fromJson(needs.prepare-partitions.outputs.matrix) }}
+    runs-on: ${{ inputs.runs_on }}
+    timeout-minutes: 180
+    permissions:
+      contents: read
+      issues: write
+    env:
+      DOCKERHUB_AMD_USERNAME: ${{ inputs.pr_head_sha == '' && secrets.DOCKERHUB_AMD_USERNAME || '' }}
+      DOCKERHUB_AMD_TOKEN: ${{ inputs.pr_head_sha == '' && secrets.DOCKERHUB_AMD_TOKEN || '' }}
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.pr_head_sha || github.sha }}
+          persist-credentials: false
+
+      - name: Checkout trusted CI files
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ github.sha }}
+          path: trusted-ci
+          sparse-checkout: |
+            .github/actions
+            scripts/ci
+          persist-credentials: false
+
+      - name: Mark runner picked up
+        if: inputs.reply_comment_id != '' && inputs.reply_marker != ''
+        continue-on-error: true
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          python3 trusted-ci/scripts/ci/utils/update_rerun_test_status.py \
+            --comment-id "${{ inputs.reply_comment_id }}" \
+            --marker "${{ inputs.reply_marker }}" \
+            --status running \
+            --repo "${{ github.repository }}"
+
+      - uses: ./trusted-ci/.github/actions/check-maintenance
+
+      # The PR jobs run every multimodal-gen suite on rocm10 (pr-test-amd.yml's rocm_versions for a PR).
+      - uses: ./trusted-ci/.github/actions/setup-amd-ci
+        with:
+          rocm_version: rocm10
+          optional_deps: diffusion
+
+      # As the PR jobs: without the marker on a persistent /sgl-data, the server tests' cleanup
+      # deletes every cached model (test_server_utils.py).
+      - name: Set up the model caches
+        run: |
+          docker exec ci_sglang mkdir -p /sgl-data/miopen-cache /sgl-data/hf-cache/hub
+          if docker exec ci_sglang mountpoint -q /sgl-data 2>/dev/null; then
+            docker exec ci_sglang touch /sgl-data/hf-cache/.persistent_cache
+          fi
+
+      - name: Run test
+        timeout-minutes: 60
+        env:
+          TEST_COMMAND: ${{ matrix.test_command }}
+        run: bash trusted-ci/scripts/ci/run_rerun_tests.sh amd_multimodal_gen "${{ matrix.partition }}"
+
   write-back-result:
-    needs: [prepare-partitions, rerun-test-cuda, rerun-test-multimodal-gen, rerun-test-cpu, rerun-test-npu, rerun-test-amd]
+    needs: [prepare-partitions, rerun-test-cuda, rerun-test-multimodal-gen, rerun-test-cpu, rerun-test-npu, rerun-test-amd, rerun-test-amd-multimodal-gen]
     if: always() && inputs.reply_comment_id != '' && inputs.reply_marker != ''
     runs-on: ubuntu-latest
     permissions:
@@ -528,7 +600,8 @@ jobs:
              || "${{ needs.rerun-test-multimodal-gen.result }}" == "success" \
              || "${{ needs.rerun-test-cpu.result }}" == "success" \
              || "${{ needs.rerun-test-npu.result }}" == "success" \
-             || "${{ needs.rerun-test-amd.result }}" == "success" ]]; then
+             || "${{ needs.rerun-test-amd.result }}" == "success" \
+             || "${{ needs.rerun-test-amd-multimodal-gen.result }}" == "success" ]]; then
             STATUS=success
           else
             STATUS=failure

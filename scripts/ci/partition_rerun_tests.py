@@ -92,7 +92,7 @@ def _multimodal_estimates(root):
 
 
 def estimate_seconds(command, root, mode, runs_on="", suite=""):
-    if mode == "multimodal_gen":
+    if mode in ("multimodal_gen", "amd_multimodal_gen"):
         filename, _, selector = command.split()[0].partition("::")
         cases, standalone = _multimodal_estimates(root)
         case = re.search(r"\[([^\]]+)\]", selector)
