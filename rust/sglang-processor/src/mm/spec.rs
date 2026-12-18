@@ -19,9 +19,6 @@ pub enum MmDirFamily {
     /// Inkling and Inkling-Small (`inkling_mm_model`), which `InklingMultimodalProcessor`
     /// serves with PIL Lanczos whatever image processor SGLang loaded.
     Inkling,
-    /// Inkling 2 (`inkling2`, `inkling2_loop`), which `Inkling2MultimodalProcessor`
-    /// serves with SGLang's own fixed `Inkling2ImageProcessor`.
-    Inkling2,
     /// Nemotron 3.5 Super VL (`nemotron_h_omni`), which
     /// `NanoNemotronVLImageProcessor` serves with these server and config values.
     NemotronVl {
@@ -43,11 +40,6 @@ pub enum MmDirFamily {
     /// Kimi-K2.5 (`kimi_k25`) images, which `KimiK2_5VLImageProcessor` serves on
     /// its CPU path with the checkpoint's `KimiK25Processor`.
     KimiK25,
-    /// Kimi-K3 and K3.1 (`kimi_k3`, `kimi_k31`) images, which `KimiK3ImageProcessor`
-    /// serves on its CPU path with the checkpoint's `KimiK3Processor`.
-    KimiK3,
-    /// Gemma 4 (`gemma4`) images, which `Gemma4SGLangProcessor` serves.
-    Gemma4,
     /// Llama 4 (`llama4`) images, which `Mllama4ImageProcessor` serves.
     Llama4,
 }
@@ -80,24 +72,11 @@ pub fn spec_from_model_dir(
                 "missing_fps": "zero",
             },
         }),
-        MmDirFamily::Gemma4 => json!({"resample": resample}),
-        // `Inkling2ImageProcessor` hard-codes these and never reads processor_config.json;
-        // -101 is the renderer's placeholder (`inkling_tokenizer.IMAGE_TOKEN_ID`).
-        MmDirFamily::Inkling2 => json!({
-            "image_token_id": -101,
-            "patch_height": 40,
-            "patch_width": 40,
-            "image_mean": [0.48145466, 0.4578275, 0.40821073],
-            "image_std": [0.26862954, 0.2613026, 0.2757771],
-            "bfloat16": true,
-            "temporal_patch_size": 2,
-        }),
         // Python resizes these with one kernel under every `--image-processor-backend`,
         // so `resample` does not apply.
         MmDirFamily::Inkling
         | MmDirFamily::MuseSpark
         | MmDirFamily::KimiK25
-        | MmDirFamily::KimiK3
         | MmDirFamily::Llama4 => json!({}),
     };
     let Value::Object(patch) = patch else {
@@ -143,12 +122,9 @@ pub fn spec_from_model_dir(
         (MmDirFamily::MuseSpark, ProcessorSpec::MuseSparkOmni(spec)) => {
             (spec.video.clone()).map(|muse| VideoPolicy::AtSource(SourceFrames::Muse(muse)))
         }
-        (MmDirFamily::Gemma4, ProcessorSpec::Gemma4(_))
-        | (MmDirFamily::Inkling, ProcessorSpec::Inkling(_))
-        | (MmDirFamily::Inkling2, ProcessorSpec::Inkling2(_))
+        (MmDirFamily::Inkling, ProcessorSpec::Inkling(_))
         | (MmDirFamily::MuseSpark, ProcessorSpec::MuseSpark(_))
         | (MmDirFamily::KimiK25, ProcessorSpec::KimiK25(_))
-        | (MmDirFamily::KimiK3, ProcessorSpec::KimiK3(_))
         | (MmDirFamily::Llama4, ProcessorSpec::Llama4(_)) => None,
         _ => return Err(format!("{} does not hold a {family:?} checkpoint", dir.display()).into()),
     };
@@ -204,17 +180,13 @@ pub(super) fn binding(spec: &ProcessorSpec) -> Binding {
             ("patches", &["patches"]),
             ("vit_grid", &["n_vit_h", "n_vit_w"]),
         ]),
-        ProcessorSpec::KimiK25(_) | ProcessorSpec::KimiK3(_) => Some(&[
+        ProcessorSpec::KimiK25(_) => Some(&[
             ("grid_thws", &["image_grid_thw"]),
-            ("pixel_values", &["pixel_values"]),
-        ]),
-        ProcessorSpec::Gemma4(_) => Some(&[
-            ("pixel_position_ids", &["image_position_ids"]),
             ("pixel_values", &["pixel_values"]),
         ]),
         ProcessorSpec::MuseSpark(_) | ProcessorSpec::MuseSparkOmni(_) => None,
         // An empty map keeps every field under its own name.
-        ProcessorSpec::Inkling2(_) | ProcessorSpec::NemotronVl(_) => Some(&[]),
+        ProcessorSpec::NemotronVl(_) => Some(&[]),
         _ => Some(PIXELS),
     };
     Binding {

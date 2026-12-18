@@ -136,12 +136,12 @@ impl sglang_processor::TextTokenizer for VocabTokenizer {
     }
 }
 
-/// The processor's `muse-spark` MM fixture config under a stand-in for its gated
+/// The processor's Muse Spark Omni MM fixture config under a stand-in for its gated
 /// checkpoint template, which writes one `<|patch|>` per image part.
 pub(in crate::api_server::http) fn muse_spark() -> super::ChatFormatter {
     let config: serde_json::Value = serde_json::from_str(include_str!(concat!(
         env!("CARGO_MANIFEST_DIR"),
-        "/../sglang-processor/tests/fixtures/mm_parity/muse-spark/config.json"
+        "/../sglang-processor/tests/fixtures/mm_parity/muse-spark-open-816b-a42b-quark-mxfp4/config.json"
     )))
     .unwrap();
     let template = "{% for message in messages %}<|header_start|>{{ message.role }}<|header_end|>\
