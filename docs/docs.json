@@ -1274,6 +1274,7 @@
                   {
                     "group": "Diffusion",
                     "pages": [
+                      "docs/hardware-platforms/ascend-npus/diffusion/stable-diffusion-3-medium",
                       "docs/hardware-platforms/ascend-npus/diffusion/disaggregation"
                     ]
                   },
