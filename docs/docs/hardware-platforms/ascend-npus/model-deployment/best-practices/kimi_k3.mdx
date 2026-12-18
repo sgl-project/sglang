@@ -7,21 +7,21 @@ metatags:
 <Note>
 This page focuses on optimal configuration and benchmark results for Kimi-K3 on the Ascend NPU.
 
-On the A3 Series, each card has 2 dies, so `--tp-size` is twice the card count; with pipeline parallelism, `--tp-size` multiplied by `--pp-size` is the total die count; see [Ascend NPU Reference](/docs/hardware-platforms/ascend-npus/reference/glossary#hardware) for details.
+On the A3 Series, each card has 2 dies, so `--tp-size` is twice the card count within one deployment instance; with pipeline parallelism, `--tp-size` multiplied by `--pp-size` is the total die count for that instance; see [Cards, dies, and parallelism](/docs/hardware-platforms/ascend-npus/reference/glossary#cards-dies-and-parallelism) for details.
 </Note>
 
 ### High Throughput
 
 | Model | Hardware | Cards | Deploy Mode | Dataset | TPOT | TTFT | Quantization | Configuration |
 | --- | --- | --- | --- | --- | --- | --- | --- | --- |
-| Kimi-K3 | A3 Series Products | 32 | PD Mixed | 128k+1 | - | 20s | W4A8 INT8 | [Optimal Configuration](#kimi-k3-w4a8-32p-mix-in128k-out1-prefill-20s) |
-| Kimi-K3 | A3 Series Products | 32 | PD Mixed | 128k+1k (99% prefix cache hit rate) | 30.0ms | - | W4A8 INT8 | [Optimal Configuration](#kimi-k3-w4a8-32p-mix-in128k-out1k-decode-prefix-30-0ms) |
+| Kimi-K3 | A3 Series Products | 32 | PD Mixed | 128k+1 | - | 20s | W4A8 INT8 | [Optimal Configuration](#kimi-k3-w4a8-32cards-mix-in128k-out1-prefill-20s) |
+| Kimi-K3 | A3 Series Products | 32 | PD Mixed | 128k+1k (99% prefix cache hit rate) | 30.0ms | - | W4A8 INT8 | [Optimal Configuration](#kimi-k3-w4a8-32cards-mix-in128k-out1k-decode-prefix-30-0ms) |
 
 ## Optimal Configuration
 
 <a id="multi-node-pd-mixed" title="Referenced by external docs. Verify before removing."></a>
 
-### Kimi-K3 W4A8 32P MIX IN128K OUT1 PREFILL 20s
+### Kimi-K3 W4A8 32Cards MIX IN128K OUT1 PREFILL 20s
 
 **Model**: Kimi-K3
 
@@ -147,7 +147,7 @@ python -m sglang.benchmark.server_traffic \
     --random-range-ratio 1
 ```
 
-### Kimi-K3 W4A8 32P MIX IN128K OUT1K DECODE PREFIX 30.0ms
+### Kimi-K3 W4A8 32Cards MIX IN128K OUT1K DECODE PREFIX 30.0ms
 
 **Model**: Kimi-K3
 
@@ -274,7 +274,7 @@ done
 
 #### Benchmark
 
-The measured run used AISBench's prefix-cache mode (`repeat_rate = 0.99`, `--dp 4` client parallelism); the command below is the equivalent `server_traffic` `generated-shared-prefix` reproduction with a 99% shared prefix:
+The measured run used AISBench's prefix-cache mode; the command below is the equivalent `server_traffic` `generated-shared-prefix` reproduction with a 99% shared prefix:
 `--gsp-system-prompt-len 129761` = `int(131072 * 0.99)` is the shared prefix portion.
 `--gsp-question-len 1310` = `int(131072 * (1 - 0.99))` is the unique per-request suffix.
 `--gsp-num-groups 1` keeps all requests in one prefix group for maximum cache reuse.
