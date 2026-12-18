@@ -68,7 +68,7 @@ class TestPageUnifiedStorage(CustomTestCase):
             "kernel",
             "--hicache-mem-layout",
             "page_unified",
-            "--hicache-storage-key-scheme",
+            "--kv-storage-key-scheme",
             "unified",
             "--hicache-storage-backend",
             "file",
