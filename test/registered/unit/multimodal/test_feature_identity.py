@@ -1102,6 +1102,24 @@ class TestFeatureIdentity(CustomTestCase):
             single_threaded = structured_digest(value)
         self.assertEqual(structured_digest(value), single_threaded)
 
+    def test_leaf_hashes_use_a_bounded_thread_count(self):
+        """A per-request hash must not fan out to every core: small leaves stay on
+        one thread and large ones use the fixed cap."""
+        threads = {}
+        real = digest_module.blake3.blake3
+
+        def recording(data=b"", **kwargs):
+            threads[memoryview(data).nbytes] = kwargs.get("max_threads", 1)
+            return real(data, **kwargs)
+
+        recording.AUTO = real.AUTO
+        cut = digest_module._PARALLEL_HASH_MIN_BYTES
+        with patch.object(digest_module.blake3, "blake3", recording):
+            structured_digest(torch.zeros(cut - 1, dtype=torch.uint8))
+            structured_digest(torch.zeros(cut, dtype=torch.uint8))
+        self.assertEqual(threads[cut - 1], 1)
+        self.assertEqual(threads[cut], digest_module._PARALLEL_HASH_THREADS)
+
     def test_content_not_caller_hash_is_authoritative(self):
         a, b = _item(torch.zeros(8), hash=7), _item(torch.ones(8), hash=7)
         self.assertNotEqual(a.cache_key, b.cache_key)
@@ -1141,12 +1159,12 @@ class TestFeatureIdentity(CustomTestCase):
         with patch.object(mm_schedule, "embedding_cache", MultiModalStaticCache(4096)):
             for item in (a, b, a, b):
                 output = mm_schedule._get_chunked_embedding_by_item(
-                    encode, [item], 0, 1, torch.device("cpu"), owner=None
+                    encode, [item], 0, 1, torch.device("cpu")
                 )[0]
                 self.assertTrue(torch.equal(output, item.feature.reshape(1, 1)))
         with patch.object(mm_schedule, "embedding_cache", MultiModalStaticCache(4096)):
             reqs = [
-                mm_schedule.PerImageRequestInfo(i, [item], [(0, 0)], 0, 1, owner=None)
+                mm_schedule.PerImageRequestInfo(i, [item], [(0, 0)], 0, 1)
                 for i, item in enumerate((a, b, a))
             ]
             result = mm_schedule._batch_encode_per_image_misses(

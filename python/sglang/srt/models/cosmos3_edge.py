@@ -402,7 +402,7 @@ class Cosmos3EdgeForConditionalGeneration(ArceeForCausalLM):
                     for i, seq_len in enumerate(forward_batch.extend_seq_lens_cpu)
                     if forward_batch.mm_inputs[i] is not None
                 ]
-                rids = (
+                owner_rids = (
                     None
                     if forward_batch.rids is None
                     else [
@@ -418,7 +418,7 @@ class Cosmos3EdgeForConditionalGeneration(ArceeForCausalLM):
                     input_ids=input_ids,
                     input_embedding=self.get_input_embeddings(),
                     multimodal_model=self,
-                    rids=rids,
+                    owner_rids=owner_rids,
                 )
 
                 for mm_input in mm_inputs_list:

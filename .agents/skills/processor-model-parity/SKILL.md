@@ -16,7 +16,7 @@ serve the model's OpenAI requests through `/generate` (see "OpenAI layer").
 Chat rendering with media is mostly not covered here: `render_request` fails on
 media content parts, so hosts send those chats to the engine, and a text-only
 fixture records that rejection. The exceptions are a fixture with
-`"multimodal": true`, and MiniMax-M3's `render_request_with_images`, whose cases
+`"multimodal": true`, and MiniMax-M3's `render_request_with_media`, whose cases
 set `with_images: true` and record the image sources in placeholder order.
 
 Image preprocessing (`src/mm/`) has its own skill:
