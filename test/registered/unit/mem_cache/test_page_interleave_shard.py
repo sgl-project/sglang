@@ -1122,6 +1122,7 @@ class _GraftReq:
         self.kv_rotation_base = None
         self.lock = None
         self.finished_reason = None
+        self.finished_len = None
         self.session = None
         self.session_id = None
 

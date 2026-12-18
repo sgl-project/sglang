@@ -427,9 +427,12 @@ pub fn start(cfg: RuntimeConfig, http_layer: Option<HttpLayer>) -> Result<Runtim
     let (tokenizer_tx, tokenizer_rx) =
         flume::bounded::<crate::message::request::Request>(cfg.rust_server_args.stage_channel_cap);
     // Encoding → MM worker pool. Bounded like the other stage edges so a slow
-    // pool back-pressures instead of buffering unboundedly.
-    let (mm_worker_tx, mm_worker_rx) =
-        flume::bounded::<crate::message::request::Request>(cfg.rust_server_args.stage_channel_cap);
+    // pool back-pressures instead of buffering unboundedly; its own bound
+    // when `SGLANG_MM_QUEUE_CAPACITY` sets one.
+    let (mm_worker_tx, mm_worker_rx) = flume::bounded::<crate::message::request::Request>(
+        cfg.server_args
+            .mm_queue_capacity_or(cfg.rust_server_args.stage_channel_cap),
+    );
     let detokenizer_worker_num = cfg.server_args.detokenizer_worker_num;
     let mut detokenizer_tx = Vec::with_capacity(detokenizer_worker_num);
     let mut detokenizer_rx = Vec::with_capacity(detokenizer_worker_num);
@@ -590,6 +593,7 @@ pub fn start(cfg: RuntimeConfig, http_layer: Option<HttpLayer>) -> Result<Runtim
             enabled: local_mm,
             tx: mm_worker_tx,
         };
+        let family_high_water = cfg.server_args.mm_family_admission_high_water;
         let mut parts = Some((tok_manager_rx, to_scheduler_tx)); // moved into the single worker
         let shutdown_rx = shutdown_rx.clone();
         spawn_pool("to-scheduler", cpus, 1, &panics, &mut threads, |_| {
@@ -603,6 +607,7 @@ pub fn start(cfg: RuntimeConfig, http_layer: Option<HttpLayer>) -> Result<Runtim
                 mm.clone(),
                 shutdown_rx.clone(),
             )
+            .with_family_admission(family_high_water)
         });
     }
 

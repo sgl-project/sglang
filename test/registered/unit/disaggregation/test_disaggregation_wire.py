@@ -447,6 +447,16 @@ class TestDisaggregationWire(unittest.TestCase):
         self.assertEqual(manager.state_layout_rejections, {"decode": mismatch})
         self.assertIs(manager.decode_kv_args_table["decode"], bad)
 
+    def _validate_dflash_layout(self, manager, registration_info):
+        with get_context().override_server_args(
+            enable_unified_memory=False,
+            speculative_algorithm="DFLASH",
+        ):
+            fully_checked, reason = manager._validate_peer_state_layout(
+                registration_info
+            )
+        return fully_checked, reason
+
     def test_mooncake_dflash_tp_mismatch_allows_dcp_collapsed_mla_draft(self):
         for collapsed in (False, True):
             with self.subTest(collapsed=collapsed):
@@ -471,12 +481,9 @@ class TestDisaggregationWire(unittest.TestCase):
                     dst_dcp_size=1,
                     requires_dcp_relayout=False,
                 )
-                with get_context().override_server_args(
-                    enable_unified_memory=False, speculative_algorithm="DFLASH"
-                ):
-                    fully_checked, reason = manager._validate_peer_state_layout(
-                        registration_info
-                    )
+                fully_checked, reason = self._validate_dflash_layout(
+                    manager, registration_info
+                )
                 if collapsed:
                     self.assertTrue(fully_checked)
                     self.assertIsNone(reason)
@@ -513,13 +520,7 @@ class TestDisaggregationWire(unittest.TestCase):
             dst_dcp_size=1,
             requires_dcp_relayout=False,
         )
-        with get_context().override_server_args(
-            enable_unified_memory=False,
-            speculative_algorithm="DFLASH",
-        ):
-            fully_checked, reason = manager._validate_peer_state_layout(
-                registration_info
-            )
+        fully_checked, reason = self._validate_dflash_layout(manager, registration_info)
         self.assertTrue(fully_checked)
         self.assertIsNone(reason)
 
@@ -557,19 +558,40 @@ class TestDisaggregationWire(unittest.TestCase):
                     dst_dcp_size=1,
                     requires_dcp_relayout=False,
                 )
-                with get_context().override_server_args(
-                    enable_unified_memory=False,
-                    speculative_algorithm="DFLASH",
-                ):
-                    fully_checked, reason = manager._validate_peer_state_layout(
-                        registration_info
-                    )
+                fully_checked, reason = self._validate_dflash_layout(
+                    manager, registration_info
+                )
                 if rejected:
                     self.assertFalse(fully_checked)
                     self.assertIn("same attention TP size", reason)
                 else:
                     self.assertTrue(fully_checked)
                     self.assertIsNone(reason)
+
+    def _publish_decode_registration(self, manager, dst_lens, layer_ids, dst_tp):
+        manager.session_lock = threading.Lock()
+        manager.failed_sessions = set()
+        manager.session_failures = defaultdict(int)
+        manager.failed_session_probes = {}
+        manager.state_layout_rejections = {}
+        manager.state_strides_validated = set()
+        manager.decode_kv_args_table = {}
+        manager.transport = MooncakeTransport(engine=Mock())
+        manager._peers = {}
+        info = SimpleNamespace(
+            mooncake_session_id="decode",
+            dst_kv_ptrs=[0x2000 + i for i in range(len(dst_lens))],
+            dst_state_data_ptrs=[],
+            staging_base_ptr=0,
+            dst_kv_item_lens=dst_lens,
+            dst_kv_layer_ids=layer_ids,
+            dst_attn_tp_size=dst_tp,
+            requires_dcp_relayout=False,
+            dst_aux_ptrs=[],
+        )
+        with get_context().override_server_args(enable_unified_memory=False):
+            mismatch = manager._publish_peer_registration("decode", info)
+        return mismatch
 
     def test_mooncake_rejects_a_decode_kv_page_stride_at_registration(self):
         """A decode KV pool with another page stride is rejected at registration.
@@ -608,28 +630,9 @@ class TestDisaggregationWire(unittest.TestCase):
                 manager.is_hybrid_mla_backend = False
                 manager.attn_tp_size = src_tp
                 manager.pp_size = 2 if start else 1
-                manager.session_lock = threading.Lock()
-                manager.failed_sessions = set()
-                manager.session_failures = defaultdict(int)
-                manager.failed_session_probes = {}
-                manager.state_layout_rejections = {}
-                manager.state_strides_validated = set()
-                manager.decode_kv_args_table = {}
-                manager.transport = MooncakeTransport(engine=Mock())
-                manager._peers = {}
-                info = SimpleNamespace(
-                    mooncake_session_id="decode",
-                    dst_kv_ptrs=[0x2000 + i for i in range(len(dst_lens))],
-                    dst_state_data_ptrs=[],
-                    staging_base_ptr=0,
-                    dst_kv_item_lens=dst_lens,
-                    dst_kv_layer_ids=layer_ids,
-                    dst_attn_tp_size=dst_tp,
-                    requires_dcp_relayout=False,
-                    dst_aux_ptrs=[],
+                mismatch = self._publish_decode_registration(
+                    manager, dst_lens, layer_ids, dst_tp
                 )
-                with get_context().override_server_args(enable_unified_memory=False):
-                    mismatch = manager._publish_peer_registration("decode", info)
                 if not rejected:
                     self.assertIsNone(mismatch)
                     continue
@@ -690,28 +693,9 @@ class TestDisaggregationWire(unittest.TestCase):
                 manager.is_hybrid_mla_backend = False
                 manager.attn_tp_size = src_tp
                 manager.pp_size = 2 if len(src_lens) != len(dst_lens) else 1
-                manager.session_lock = threading.Lock()
-                manager.failed_sessions = set()
-                manager.session_failures = defaultdict(int)
-                manager.failed_session_probes = {}
-                manager.state_layout_rejections = {}
-                manager.state_strides_validated = set()
-                manager.decode_kv_args_table = {}
-                manager.transport = MooncakeTransport(engine=Mock())
-                manager._peers = {}
-                info = SimpleNamespace(
-                    mooncake_session_id="decode",
-                    dst_kv_ptrs=[0x2000 + i for i in range(len(dst_lens))],
-                    dst_state_data_ptrs=[],
-                    staging_base_ptr=0,
-                    dst_kv_item_lens=dst_lens,
-                    dst_kv_layer_ids=[],
-                    dst_attn_tp_size=dst_tp,
-                    requires_dcp_relayout=False,
-                    dst_aux_ptrs=[],
+                mismatch = self._publish_decode_registration(
+                    manager, dst_lens, [], dst_tp
                 )
-                with get_context().override_server_args(enable_unified_memory=False):
-                    mismatch = manager._publish_peer_registration("decode", info)
                 if rejected is None:
                     self.assertIsNone(mismatch)
                     continue
@@ -2716,13 +2700,7 @@ class TestMooncakeHiSparseSpecIndices(CustomTestCase):
                     ],
                 )
 
-    def test_non_last_pp_stage_takes_boundary_from_destination(self):
-        """A PP stage with no draft runner must use the receiver's boundary.
-
-        Only the last prefill PP stage owns a draft runner, so a non-last
-        stage registers num_draft_entries=0 while the destination's
-        registration still appends draft buffers.
-        """
+    def _non_last_stage_manager(self):
         manager = object.__new__(MooncakeKVManager)
         manager.kv_args = SimpleNamespace(
             mla_compression_ratios=None,
@@ -2738,6 +2716,16 @@ class TestMooncakeHiSparseSpecIndices(CustomTestCase):
         manager.enable_custom_mem_pool = False
         manager.max_transfer_batch_indices = 0
         manager.pp_size = 2
+        return manager
+
+    def test_non_last_pp_stage_takes_boundary_from_destination(self):
+        """A PP stage with no draft runner must use the receiver's boundary.
+
+        Only the last prefill PP stage owns a draft runner, so a non-last
+        stage registers num_draft_entries=0 while the destination's
+        registration still appends draft buffers.
+        """
+        manager = self._non_last_stage_manager()
         writes = Mock(return_value=0)
         # Decode registered 4 target entries plus 1 draft entry.
         dst_ptrs = [10000, 20000, 30000, 40000, 50000]
@@ -2770,21 +2758,7 @@ class TestMooncakeHiSparseSpecIndices(CustomTestCase):
 
     def test_non_last_pp_stage_without_peer_count_still_rejected(self):
         """A pre-field peer leaves the boundary unknown; keep the loud error."""
-        manager = object.__new__(MooncakeKVManager)
-        manager.kv_args = SimpleNamespace(
-            mla_compression_ratios=None,
-            prefill_start_layer=0,
-            prefill_end_layer=2,
-            kv_data_ptrs=[1000, 2000],
-            kv_item_lens=[100, 100],
-            kv_layer_ids=[],
-            num_draft_entries=0,
-        )
-        manager.is_mla_backend = True
-        manager.is_hybrid_mla_backend = False
-        manager.enable_custom_mem_pool = False
-        manager.max_transfer_batch_indices = 0
-        manager.pp_size = 2
+        manager = self._non_last_stage_manager()
         with patch(
             "sglang.srt.disaggregation.mooncake.conn.get_memory",
             return_value=SimpleNamespace(enable_unified_memory=False),
@@ -4257,6 +4231,14 @@ class TestEagleDsaSeedTransfer(CustomTestCase):
         torch.testing.assert_close(restored, tensor.detach())
         self.assertEqual(restored.device.type, "cpu")
 
+    def _sampling_mask_buffers(self, max_sampling_mask_tokens):
+        return MetadataBuffers(
+            size=1,
+            hidden_size=2,
+            hidden_states_dtype=torch.float32,
+            max_sampling_mask_tokens=max_sampling_mask_tokens,
+        )
+
     def test_sampling_mask_metadata_is_opt_in(self):
         """Disabled masks stay off the wire; enabled masks round-trip at capacity."""
         schemas = []
@@ -4265,12 +4247,7 @@ class TestEagleDsaSeedTransfer(CustomTestCase):
                 self.subTest(enabled=enabled),
                 envs.SGLANG_ENABLE_DISAGG_SAMPLING_MASK.override(enabled),
             ):
-                buffers = MetadataBuffers(
-                    size=1,
-                    hidden_size=2,
-                    hidden_states_dtype=torch.float32,
-                    max_sampling_mask_tokens=3,
-                )
+                buffers = self._sampling_mask_buffers(max_sampling_mask_tokens=3)
                 buffers.set_buf(
                     self._make_req(
                         None,
@@ -4299,12 +4276,7 @@ class TestEagleDsaSeedTransfer(CustomTestCase):
 
     def test_sampling_mask_selected_logprob_uses_first_metadata_slot(self):
         with envs.SGLANG_ENABLE_DISAGG_SAMPLING_MASK.override(True):
-            buffers = MetadataBuffers(
-                size=1,
-                hidden_size=2,
-                hidden_states_dtype=torch.float32,
-                max_sampling_mask_tokens=3,
-            )
+            buffers = self._sampling_mask_buffers(max_sampling_mask_tokens=3)
             buffers.set_buf(
                 self._make_req(
                     None,
@@ -4328,12 +4300,7 @@ class TestEagleDsaSeedTransfer(CustomTestCase):
                 self.subTest(sampling_logprobs_mode=mode),
                 envs.SGLANG_ENABLE_DISAGG_SAMPLING_MASK.override(True),
             ):
-                buffers = MetadataBuffers(
-                    size=1,
-                    hidden_size=2,
-                    hidden_states_dtype=torch.float32,
-                    max_sampling_mask_tokens=4,
-                )
+                buffers = self._sampling_mask_buffers(max_sampling_mask_tokens=4)
                 buffers.set_buf(
                     self._make_req(
                         None,
@@ -4391,12 +4358,7 @@ class TestEagleDsaSeedTransfer(CustomTestCase):
             envs.SGLANG_ENABLE_DISAGG_SAMPLING_MASK.override(True),
             envs.SGLANG_DISAGG_CUSTOMIZED_INFO_MAX_BYTES.override(4096),
         ):
-            buffers = MetadataBuffers(
-                size=1,
-                hidden_size=2,
-                hidden_states_dtype=torch.float32,
-                max_sampling_mask_tokens=4,
-            )
+            buffers = self._sampling_mask_buffers(max_sampling_mask_tokens=4)
             prefill_req = self._make_req(
                 None,
                 sampling_mask=[7, 8, 9],
@@ -4492,6 +4454,18 @@ class TestEagleDsaSeedTransfer(CustomTestCase):
             # eager on every DP rank -- not just the ranks missing the seed.
             self.assertFalse(draft_input.cuda_graph_compatible)
 
+    def _enable_eagle_decode(self):
+        override = get_context().override_server_args(
+            speculative_eagle_topk=1,
+            speculative_num_steps=5,
+            enable_multi_layer_eagle=False,
+            disable_overlap_schedule=True,
+            disaggregation_mode="decode",
+            enable_hisparse=False,
+        )
+        override.install()
+        self.addCleanup(override.restore)
+
     def test_pd_decode_fused_topk_remaps_wire_positions_to_local_slots(self):
         wire_positions = (
             torch.tensor([2, 0, -1], dtype=torch.int32),
@@ -4523,16 +4497,7 @@ class TestEagleDsaSeedTransfer(CustomTestCase):
             seq_lens=torch.tensor([4, 4], dtype=torch.int32),
             seq_lens_cpu=torch.tensor([4, 4], dtype=torch.int64),
         )
-        override = get_context().override_server_args(
-            speculative_eagle_topk=1,
-            speculative_num_steps=5,
-            enable_multi_layer_eagle=False,
-            disable_overlap_schedule=True,
-            disaggregation_mode="decode",
-            enable_hisparse=False,
-        )
-        override.install()
-        self.addCleanup(override.restore)
+        self._enable_eagle_decode()
 
         local_slots = [[309, 101, -1], [801, 990, -1]]
         unremapped = [[2, 0, -1], [1, 3, -1]]
@@ -4588,16 +4553,7 @@ class TestEagleDsaSeedTransfer(CustomTestCase):
             seq_lens=torch.tensor([4, 3], dtype=torch.int32),
             seq_lens_cpu=torch.tensor([4, 3], dtype=torch.int64),
         )
-        override = get_context().override_server_args(
-            speculative_eagle_topk=1,
-            speculative_num_steps=5,
-            enable_multi_layer_eagle=False,
-            disable_overlap_schedule=True,
-            disaggregation_mode="decode",
-            enable_hisparse=False,
-        )
-        override.install()
-        self.addCleanup(override.restore)
+        self._enable_eagle_decode()
 
         with (
             envs.SGLANG_DSA_FUSE_TOPK.override(True),

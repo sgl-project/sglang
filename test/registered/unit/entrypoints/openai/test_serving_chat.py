@@ -15,6 +15,7 @@ import copy
 import gc
 import itertools
 import json
+import sys
 import unittest
 import uuid
 from http import HTTPStatus
@@ -27,7 +28,7 @@ from tokenizers import models as tokenizer_models
 from tokenizers import pre_tokenizers
 from transformers import PreTrainedTokenizerFast
 from transformers.utils.chat_template_utils import _compile_jinja_template
-from xgrammar import Grammar
+from xgrammar import Grammar, StructuralTag
 from xgrammar.testing import _is_grammar_accept_string
 
 from sglang.srt.entrypoints.openai.chat_encoding_adapters import NativePrompt
@@ -54,6 +55,9 @@ from sglang.srt.entrypoints.openai.serving_chat import (
     normalize_tool_content,
 )
 from sglang.srt.entrypoints.openai.sse_utils import build_sse_content
+from sglang.srt.entrypoints.openai.tool_call_constraint_cache import (
+    ToolCallConstraintCache,
+)
 from sglang.srt.environ import envs
 from sglang.srt.function_call.function_call_parser import FunctionCallParser
 from sglang.srt.function_call.kimik3_format import TOOLS_CLOSE, TOOLS_OPEN
@@ -128,6 +132,73 @@ _WEATHER_TOOL = {
         },
     },
 }
+
+
+def _user_request(content="Hi?", **options):
+    return ChatCompletionRequest(
+        model="x", messages=[{"role": "user", "content": content}], **options
+    )
+
+
+def _addition_request():
+    return _user_request(
+        "What is 2+2?",
+        tools=[
+            {
+                "type": "function",
+                "function": {
+                    "name": "add",
+                    "description": "Add two numbers.",
+                    "parameters": {
+                        "type": "object",
+                        "properties": {
+                            "a": {"type": "integer"},
+                            "b": {"type": "integer"},
+                        },
+                        "required": ["a", "b"],
+                    },
+                },
+            }
+        ],
+    )
+
+
+def _weather_history_request(follow_up, *, stream):
+    return ChatCompletionRequest(
+        model="x",
+        messages=[
+            {"role": "user", "content": "What's the weather today in paris?"},
+            {
+                "role": "assistant",
+                "content": "Let me do some search first.",
+                "tool_calls": [
+                    {
+                        "id": "functions.get_weather:0",
+                        "type": "function",
+                        "function": {
+                            "name": "get_weather",
+                            "arguments": '{"city": "Paris"}',
+                        },
+                    }
+                ],
+            },
+            {
+                "role": "tool",
+                "content": "It's rainy in paris now.",
+                "tool_call_id": "functions.get_weather:0",
+            },
+            {
+                "role": "assistant",
+                "content": "It's rainy now.",
+            },
+            {
+                "role": "user",
+                "content": follow_up,
+            },
+        ],
+        tools=[{"type": "function", "function": {"name": "get_weather"}}],
+        stream=stream,
+    )
 
 
 def _spec_result(index):
@@ -347,6 +418,46 @@ class TestChatTemplateCache(CustomTestCase):
         self.tokenizer_manager.tokenizer.decode.assert_not_called()
 
 
+class TestToolCallConstraintCache(CustomTestCase):
+    def test_retained_bytes_stay_bounded_evicting_least_recently_used(self):
+        def tag(text):
+            return (
+                "structural_tag",
+                StructuralTag.model_validate(
+                    {"format": {"type": "const_string", "value": text}}
+                ),
+            )
+
+        entry = ToolCallConstraintCache(max_entries=8, max_bytes=1 << 20).put(
+            b"k", tag("x" * 1000)
+        )
+        size = sys.getsizeof(b"k") + sys.getsizeof(entry[1])
+        cache = ToolCallConstraintCache(max_entries=8, max_bytes=2 * size)
+        for key in (b"a", b"b"):
+            cache.put(key, tag("x" * 1000))
+        cache.get(b"a")
+        cache.put(b"c", tag("x" * 1000))
+
+        self.assertIsNotNone(cache.get(b"a"))
+        self.assertIsNone(cache.get(b"b"))
+        self.assertIsNotNone(cache.get(b"c"))
+        oversized = cache.put(b"d", tag("x" * 4000))
+        self.assertIsInstance(oversized[1], str)
+        self.assertIsNone(cache.get(b"d"))
+
+    def test_ebnf_constraints_are_cached_and_byte_bounded(self):
+        grammar = 'root ::= "' + ("x" * 1000) + '"'
+        size = sys.getsizeof(b"k") + sys.getsizeof(grammar)
+        for kind in ("ebnf", "full_assistant_ebnf"):
+            with self.subTest(kind=kind):
+                cache = ToolCallConstraintCache(max_entries=8, max_bytes=size)
+                self.assertEqual(cache.put(b"k", (kind, grammar)), (kind, grammar))
+                self.assertEqual(cache.get(b"k"), (kind, grammar))
+                oversized = (kind, grammar + "x")
+                self.assertEqual(cache.put(b"big", oversized), oversized)
+                self.assertIsNone(cache.get(b"big"))
+
+
 class TestPythonChatTemplateSegments(CustomTestCase):
     def setUp(self):
         super().setUp()
@@ -434,12 +545,7 @@ class ServingChatTestCase(CustomTestCase):
             with self.subTest(model_type=model_type):
                 self.tm.model_config.hf_config.model_type = model_type
                 chat = OpenAIServingChat(self.tm, self.template_manager)
-                request = ChatCompletionRequest(
-                    model="x",
-                    messages=[{"role": "user", "content": "Hi"}],
-                    input_ids=[1],
-                    skip_special_tokens=True,
-                )
+                request = _user_request("Hi", input_ids=[1], skip_special_tokens=True)
                 chat._process_messages(request, is_multimodal=False)
                 self.assertEqual(request.skip_special_tokens, skip_special_tokens)
 
@@ -483,21 +589,10 @@ class ServingChatTestCase(CustomTestCase):
         self.tm.tokenizer.reset_mock()
 
         # frequently reused requests
-        self.basic_req = ChatCompletionRequest(
-            model="x",
-            messages=[{"role": "user", "content": "Hi?"}],
-            session_id="session-1",
-            temperature=0.7,
-            max_tokens=100,
-            stream=False,
+        self.basic_req = _user_request(
+            session_id="session-1", temperature=0.7, max_tokens=100, stream=False
         )
-        self.stream_req = ChatCompletionRequest(
-            model="x",
-            messages=[{"role": "user", "content": "Hi?"}],
-            temperature=0.7,
-            max_tokens=100,
-            stream=True,
-        )
+        self.stream_req = _user_request(temperature=0.7, max_tokens=100, stream=True)
 
         self.fastapi_request = Mock(spec=Request)
         self.fastapi_request.headers = {}
@@ -956,11 +1051,7 @@ class ServingChatTestCase(CustomTestCase):
             for request_stop in ("x", ["x", "y"]):
                 with self.subTest(template=template_name, stop=request_stop):
                     self.template_manager.chat_template_name = template_name
-                    request = ChatCompletionRequest(
-                        model="x",
-                        messages=[{"role": "user", "content": "Hi?"}],
-                        stop=request_stop,
-                    )
+                    request = _user_request(stop=request_stop)
                     result = self.chat._apply_conversation_template(
                         request, is_multimodal=False
                     )
@@ -975,11 +1066,7 @@ class ServingChatTestCase(CustomTestCase):
 
         def render(template, chat_template_kwargs):
             self.template_manager.chat_template_name = template
-            request = ChatCompletionRequest(
-                model="x",
-                messages=[{"role": "user", "content": "Hi?"}],
-                chat_template_kwargs=chat_template_kwargs,
-            )
+            request = _user_request(chat_template_kwargs=chat_template_kwargs)
             return self.chat._apply_conversation_template(
                 request, is_multimodal=False
             ).prompt
@@ -1627,11 +1714,7 @@ class ServingChatTestCase(CustomTestCase):
             ("<assistant><think>So", False),
         ):
             with self.subTest(prompt=prompt):
-                request = ChatCompletionRequest(
-                    model="x",
-                    messages=[{"role": "user", "content": "Weather?"}],
-                    tools=[strict],
-                )
+                request = _user_request("Weather?", tools=[strict])
                 if rejected:
                     with self.assertRaisesRegex(ValueError, "skip the reasoning"):
                         self._convert_rendered_as(prompt, request)
@@ -1698,9 +1781,8 @@ class ServingChatTestCase(CustomTestCase):
                 with self.subTest(reasoning_parser=reasoning_parser, stream=stream):
                     adapted, request = self._convert_rendered_as(
                         "<assistant>",
-                        ChatCompletionRequest(
-                            model="x",
-                            messages=[{"role": "user", "content": "Weather?"}],
+                        _user_request(
+                            "Weather?",
                             tools=[_WEATHER_TOOL],
                             tool_choice="required",
                             stream=stream,
@@ -1731,9 +1813,8 @@ class ServingChatTestCase(CustomTestCase):
                 with self.subTest(reasoning_parser=reasoning_parser, stream=stream):
                     adapted, request = self._convert_rendered_as(
                         "<assistant>",
-                        ChatCompletionRequest(
-                            model="x",
-                            messages=[{"role": "user", "content": "Weather?"}],
+                        _user_request(
+                            "Weather?",
                             tools=[_WEATHER_TOOL],
                             tool_choice="auto",
                             response_format={"type": "json_object"},
@@ -1823,13 +1904,8 @@ class ServingChatTestCase(CustomTestCase):
                     self.assertIsNone(adapted.input_ids)
 
     def test_chat_applies_pd_header_overrides(self):
-        request = ChatCompletionRequest(
-            model="x",
-            messages=[{"role": "user", "content": "Hi?"}],
-            rid="body-rid",
-            routed_dp_rank=3,
-            disagg_prefill_dp_rank=4,
-            priority=5,
+        request = _user_request(
+            rid="body-rid", routed_dp_rank=3, disagg_prefill_dp_rank=4, priority=5
         )
         self.fastapi_request.headers = {
             "x-override-rid": "header-rid",
@@ -1871,21 +1947,12 @@ class ServingChatTestCase(CustomTestCase):
 
     def test_convert_to_internal_request_rejects_stream_token_ids(self):
         for field in ("return_prompt_token_ids", "return_token_ids"):
-            req = ChatCompletionRequest(
-                model="x",
-                messages=[{"role": "user", "content": "Hi?"}],
-                stream=True,
-                **{field: True},
-            )
+            req = _user_request(stream=True, **{field: True})
             with self.subTest(field=field), self.assertRaisesRegex(ValueError, field):
                 self.chat._convert_to_internal_request(req, self.fastapi_request)
 
     def test_validate_request_rejects_sampling_mask_without_meta_info(self):
-        req = ChatCompletionRequest(
-            model="x",
-            messages=[{"role": "user", "content": "Hi?"}],
-            return_sampling_mask=True,
-        )
+        req = _user_request(return_sampling_mask=True)
 
         self.assertEqual(
             self.chat._validate_request(req),
@@ -1897,12 +1964,7 @@ class ServingChatTestCase(CustomTestCase):
         kills the scheduler."""
         for top_logprobs, ok in ((32001, False), (0, True), (32000, True)):
             with self.subTest(top_logprobs=top_logprobs):
-                req = ChatCompletionRequest(
-                    model="x",
-                    messages=[{"role": "user", "content": "Hi?"}],
-                    logprobs=True,
-                    top_logprobs=top_logprobs,
-                )
+                req = _user_request(logprobs=True, top_logprobs=top_logprobs)
                 error = self.chat._validate_request(req)
                 if ok:
                     self.assertIsNone(error)
@@ -1913,12 +1975,7 @@ class ServingChatTestCase(CustomTestCase):
                     )
 
     def test_convert_to_internal_request_rejects_stream_return_meta_info(self):
-        req = ChatCompletionRequest(
-            model="x",
-            messages=[{"role": "user", "content": "Hi?"}],
-            stream=True,
-            return_meta_info=True,
-        )
+        req = _user_request(stream=True, return_meta_info=True)
 
         with self.assertRaisesRegex(
             ValueError, "return_meta_info is not supported with streaming"
@@ -1927,9 +1984,7 @@ class ServingChatTestCase(CustomTestCase):
 
     def test_convert_to_internal_request_input_ids_bypasses_template(self):
         self.tm.tokenizer = None
-        req = ChatCompletionRequest(
-            model="x",
-            messages=[{"role": "user", "content": "Hi?"}],
+        req = _user_request(
             input_ids=[101, 102, 103],
             stop=["STOP"],
             return_prompt_token_ids=True,
@@ -1958,10 +2013,7 @@ class ServingChatTestCase(CustomTestCase):
             toggle_param="thinking", default_enabled=False
         )
         self.chat.reasoning_parser = "deepseek-v3"
-        request = ChatCompletionRequest(
-            model="x",
-            messages=[{"role": "user", "content": "What is 2+2?"}],
-        )
+        request = _user_request("What is 2+2?")
         rendered = MessageProcessingResult(
             prompt="prompt",
             prompt_ids=[1, 2, 3],
@@ -1985,10 +2037,8 @@ class ServingChatTestCase(CustomTestCase):
         self.tm.tokenizer.apply_chat_template.return_value = [1, 2, 3]
         self.chat.default_chat_template_kwargs = {"enable_thinking": False}
 
-        req = ChatCompletionRequest(
-            model="x",
-            messages=[{"role": "user", "content": "What is 2+2?"}],
-            chat_template_kwargs={"enable_thinking": True},
+        req = _user_request(
+            "What is 2+2?", chat_template_kwargs={"enable_thinking": True}
         )
 
         self.chat._process_messages(req, is_multimodal=False)
@@ -2025,12 +2075,7 @@ class ServingChatTestCase(CustomTestCase):
             with self.subTest(prompt=prompt):
                 adapted, _ = self._convert_rendered_as(
                     prompt,
-                    ChatCompletionRequest(
-                        model="x",
-                        messages=[{"role": "user", "content": "hi"}],
-                        tools=[_WEATHER_TOOL],
-                        tool_choice="required",
-                    ),
+                    _user_request("hi", tools=[_WEATHER_TOOL], tool_choice="required"),
                 )
                 params = adapted.sampling_params
 
@@ -2051,11 +2096,7 @@ class ServingChatTestCase(CustomTestCase):
         keeps main's unframed grammar instead of a frame the model was not told."""
         self.template_manager.chat_template_name = None
         self.tm.tokenizer.apply_chat_template.return_value = [1, 2, 3]
-        req = ChatCompletionRequest(
-            model="x",
-            messages=[{"role": "user", "content": "hi"}],
-            response_format={"type": "json_object"},
-        )
+        req = _user_request("hi", response_format={"type": "json_object"})
         for parser, template, passes_format, frame in (
             ("muse", "{{ response_format }}", True, None),
             ("muse", "{{ messages }}", True, ANSWER_FRAME_OFF),
@@ -2181,27 +2222,7 @@ class ServingChatTestCase(CustomTestCase):
         self.template_manager.chat_template_name = None
         self.template_manager.jinja_template_content_format = "string"
 
-        req = ChatCompletionRequest(
-            model="x",
-            messages=[{"role": "user", "content": "What is 2+2?"}],
-            tools=[
-                {
-                    "type": "function",
-                    "function": {
-                        "name": "add",
-                        "description": "Add two numbers.",
-                        "parameters": {
-                            "type": "object",
-                            "properties": {
-                                "a": {"type": "integer"},
-                                "b": {"type": "integer"},
-                            },
-                            "required": ["a", "b"],
-                        },
-                    },
-                }
-            ],
-        )
+        req = _addition_request()
 
         self.chat._process_messages(req, is_multimodal=False)
 
@@ -2217,41 +2238,64 @@ class ServingChatTestCase(CustomTestCase):
         self.tm.tokenizer.apply_chat_template.return_value = [1, 2, 3]
         self.chat.tool_call_parser = "glm47"
 
-        req = ChatCompletionRequest(
-            model="x",
-            messages=[{"role": "user", "content": "What is 2+2?"}],
-        )
+        req = _user_request("What is 2+2?")
 
         processed = self.chat._process_messages(req, is_multimodal=False)
 
         self.assertIsNone(processed.tool_call_constraint)
+
+    def test_glm47_full_assistant_opt_out_preserves_required_fallback(self):
+        self.chat.tool_call_parser = "glm47"
+        tool = {
+            "type": "function",
+            "function": {
+                "name": "weather",
+                "parameters": {"type": "object", "properties": {}},
+            },
+        }
+        named = ToolChoice(function=ToolChoiceFuncName(name="weather"))
+        for enabled in (True, False):
+            for tools, choice in (
+                ([], "none"),
+                ([tool], "none"),
+                ([tool], "auto"),
+                ([tool], "required"),
+                ([tool], named),
+            ):
+                with (
+                    self.subTest(enabled=enabled, tools=bool(tools), choice=choice),
+                    envs.SGLANG_ENABLE_GLM47_FULL_ASSISTANT_CONSTRAINT.override(
+                        enabled
+                    ),
+                    patch(
+                        "sglang.srt.function_call.glm47_moe_detector._glm47_native_structural_tag_available",
+                        return_value=False,
+                    ),
+                ):
+                    request = ChatCompletionRequest(
+                        model="x",
+                        messages=[{"role": "user", "content": "Weather?"}],
+                        input_ids=[1, 2, 3],
+                        tools=tools,
+                        tool_choice=choice,
+                    )
+                    processed = self.chat._process_messages(
+                        request, is_multimodal=False
+                    )
+                    constraint = processed.tool_call_constraint
+                    if enabled and tools and choice != "none":
+                        self.assertEqual(constraint[0], "full_assistant_ebnf")
+                    elif choice == "required" or isinstance(choice, ToolChoice):
+                        self.assertEqual(constraint[0], "json_schema")
+                    else:
+                        self.assertIsNone(constraint)
 
     def test_jinja_tool_schema_fallback_to_flat_function(self):
         """Fallback to function-only schema when template rejects OpenAI wrapper."""
         self.template_manager.chat_template_name = None
         self.template_manager.jinja_template_content_format = "string"
 
-        req = ChatCompletionRequest(
-            model="x",
-            messages=[{"role": "user", "content": "What is 2+2?"}],
-            tools=[
-                {
-                    "type": "function",
-                    "function": {
-                        "name": "add",
-                        "description": "Add two numbers.",
-                        "parameters": {
-                            "type": "object",
-                            "properties": {
-                                "a": {"type": "integer"},
-                                "b": {"type": "integer"},
-                            },
-                            "required": ["a", "b"],
-                        },
-                    },
-                }
-            ],
-        )
+        req = _addition_request()
 
         self.tm.tokenizer.apply_chat_template.side_effect = [
             RuntimeError("template expects flat tools format"),
@@ -2271,6 +2315,210 @@ class ServingChatTestCase(CustomTestCase):
             second_tools, [tool.function.model_dump() for tool in req.tools]
         )
 
+    def test_cached_tool_call_constraint_rebuilds_on_any_build_input_change(self):
+        """A cached tool-call constraint equals a cold build, and changing any
+        tool field or request setting the build reads must rebuild it."""
+        self.chat.tool_call_parser = "qwen3_coder"
+        tool = {
+            "type": "function",
+            "function": {
+                "name": "get_weather",
+                "description": "Weather lookup",
+                "parameters": {
+                    "type": "object",
+                    "properties": {"city": {"type": "string", "maxLength": 32}},
+                    "required": ["city"],
+                },
+                "strict": True,
+            },
+        }
+
+        def body(tool=tool, **fields):
+            return {
+                "model": "x",
+                "messages": [{"role": "user", "content": "hi"}],
+                "input_ids": [1, 2, 3],
+                "tools": [tool],
+                **fields,
+            }
+
+        def changed(path, value):
+            changed_tool = copy.deepcopy(tool)
+            *parents, leaf = path
+            node = changed_tool
+            for key in parents:
+                node = node[key]
+            node[leaf] = value
+            return changed_tool
+
+        def constraint(chat, request_body):
+            request = ChatCompletionRequest(**copy.deepcopy(request_body))
+            result = chat._process_messages(request, is_multimodal=False)
+            return request.to_sampling_params(
+                stop=[],
+                model_generation_config={},
+                tool_call_constraint=result.tool_call_constraint,
+            ).get("structural_tag")
+
+        def cold(request_body):
+            chat = OpenAIServingChat(self.tm, self.template_manager)
+            chat.tool_call_parser = self.chat.tool_call_parser
+            chat.reasoning_parser = self.chat.reasoning_parser
+            chat._reasoning_detector = self.chat._reasoning_detector
+            return constraint(chat, request_body)
+
+        tool_changes = {
+            "type": changed(("type",), "custom"),
+            "defer_loading": changed(("defer_loading",), True),
+            "function.name": changed(("function", "name"), "get_time"),
+            "function.description": changed(("function", "description"), "Other"),
+            "function.parameters": changed(
+                ("function", "parameters", "properties", "city", "maxLength"), 8
+            ),
+            "function.strict": changed(("function", "strict"), False),
+            "function.defer_loading": changed(("function", "defer_loading"), True),
+            "function.key_order": {
+                "type": "function",
+                "function": dict(reversed(list(tool["function"].items()))),
+            },
+        }
+        self.assertEqual(
+            set(tool_changes),
+            {name for name in Tool.model_fields if name != "function"}
+            | {f"function.{name}" for name in Function.model_fields},
+        )
+        variants = {
+            name: body(changed_tool) for name, changed_tool in tool_changes.items()
+        }
+        variants["tool_choice"] = body(
+            tool_choice={"type": "function", "function": {"name": "get_weather"}}
+        )
+        variants["parallel_tool_calls"] = body(parallel_tool_calls=False)
+
+        with patch.object(
+            FunctionCallParser,
+            "get_structure_constraint",
+            autospec=True,
+            side_effect=FunctionCallParser.get_structure_constraint,
+        ) as build:
+            first = constraint(self.chat, body())
+            self.assertEqual(constraint(self.chat, body()), first)
+            self.assertEqual(build.call_count, 1)
+            self.assertEqual(first, cold(body()))
+
+            for name, request_body in variants.items():
+                with self.subTest(changed=name):
+                    calls = build.call_count
+                    self.assertEqual(
+                        constraint(self.chat, request_body), cold(request_body)
+                    )
+                    self.assertEqual(build.call_count, calls + 2)
+            with self.subTest(changed="tool strict level"):
+                with envs.SGLANG_TOOL_STRICT_LEVEL.override(2):
+                    calls = build.call_count
+                    constraint(self.chat, body())
+                    self.assertEqual(build.call_count, calls + 1)
+            with self.subTest(changed="reasoning detector"):
+                self.chat.reasoning_parser = "qwen3"
+                self.chat._reasoning_detector = ReasoningParser(
+                    model_type="qwen3", stream_reasoning=True
+                ).detector
+                stripped = constraint(self.chat, body())
+                self.assertNotEqual(stripped, first)
+                self.assertEqual(stripped, cold(body()))
+
+    def test_glm47_full_assistant_ebnf_cached_and_keyed_on_all_inputs(self):
+        """GLM-4.7 EBNF caches identical requests, splits on inputs, and isolates flag toggles."""
+        self.chat.tool_call_parser = "glm47"
+        tools = [
+            _WEATHER_TOOL,
+            {"type": "function", "function": {"name": "get_time"}},
+        ]
+
+        def constraint_for(chat, **fields):
+            req = _user_request("hi", input_ids=[1, 2, 3], tools=tools, **fields)
+            return chat._process_messages(req, is_multimodal=False).tool_call_constraint
+
+        def cold(**fields):
+            chat = OpenAIServingChat(self.tm, self.template_manager)
+            chat.tool_call_parser = "glm47"
+            return constraint_for(chat, **fields)
+
+        with (
+            envs.SGLANG_ENABLE_GLM47_FULL_ASSISTANT_CONSTRAINT.override(True),
+            patch.object(
+                FunctionCallParser,
+                "get_structure_constraint",
+                autospec=True,
+                side_effect=FunctionCallParser.get_structure_constraint,
+            ) as build,
+        ):
+            first = constraint_for(self.chat)
+            self.assertEqual(first[0], "full_assistant_ebnf")
+            self.assertIsInstance(first[1], str)
+            self.assertEqual(constraint_for(self.chat), first)
+            self.assertEqual(build.call_count, 1)
+            self.assertEqual(first, cold())
+
+            variants = {
+                "required": {"tool_choice": "required"},
+                "named": {
+                    "tool_choice": ToolChoice(
+                        function=ToolChoiceFuncName(name="get_weather")
+                    )
+                },
+                "thinking_false": {"chat_template_kwargs": {"enable_thinking": False}},
+                "parallel_false": {"parallel_tool_calls": False},
+            }
+            for name, fields in variants.items():
+                with self.subTest(variant=name):
+                    calls = build.call_count
+                    built = constraint_for(self.chat, **fields)
+                    self.assertEqual(built[0], "full_assistant_ebnf")
+                    self.assertNotEqual(built, first)
+                    self.assertEqual(build.call_count, calls + 1)
+                    self.assertEqual(constraint_for(self.chat, **fields), built)
+                    self.assertEqual(build.call_count, calls + 1)
+                    self.assertEqual(built, cold(**fields))
+
+        req_kwargs = {
+            "tool_choice": "required",
+            "chat_template_kwargs": {"enable_thinking": False},
+        }
+        with patch(
+            "sglang.srt.function_call.glm47_moe_detector._glm47_native_structural_tag_available",
+            return_value=False,
+        ):
+            with envs.SGLANG_ENABLE_GLM47_FULL_ASSISTANT_CONSTRAINT.override(True):
+                auto_on = constraint_for(self.chat, tool_choice="auto")
+                req_on = constraint_for(self.chat, **req_kwargs)
+                self.assertEqual(auto_on[0], "full_assistant_ebnf")
+                self.assertEqual(req_on[0], "full_assistant_ebnf")
+            with envs.SGLANG_ENABLE_GLM47_FULL_ASSISTANT_CONSTRAINT.override(False):
+                self.assertIsNone(constraint_for(self.chat, tool_choice="auto"))
+                self.assertEqual(
+                    constraint_for(self.chat, **req_kwargs)[0], "json_schema"
+                )
+            with envs.SGLANG_ENABLE_GLM47_FULL_ASSISTANT_CONSTRAINT.override(True):
+                self.assertEqual(constraint_for(self.chat, tool_choice="auto"), auto_on)
+                self.assertEqual(constraint_for(self.chat, **req_kwargs), req_on)
+
+    def test_unconstrained_auto_tool_choice_stays_unkeyed(self):
+        """Auto mode on non-GLM parsers (including parses_required_natively) skips keying."""
+        for parser_name in ("qwen", "qwen4"):
+            with self.subTest(tool_call_parser=parser_name):
+                self.chat.tool_call_parser = parser_name
+                req = _user_request(
+                    "hi", input_ids=[1, 2, 3], tools=[_WEATHER_TOOL], tool_choice="auto"
+                )
+                with patch(
+                    "sglang.srt.entrypoints.openai.serving_chat.tool_call_constraint_key"
+                ) as key_fn:
+                    processed = self.chat._process_messages(req, is_multimodal=False)
+                self.assertIsNone(processed.tool_call_constraint)
+                self.assertEqual(key_fn.call_count, 0)
+                self.assertEqual(len(self.chat._tool_call_constraint_cache._entries), 0)
+
     def test_xgrammar_tag_omits_reasoning_when_parser_owns_it(self):
         """ReasonerGrammarBackend owns the thinking prefix when a parser is set."""
         self.template_manager.chat_template_name = None
@@ -2284,9 +2532,8 @@ class ServingChatTestCase(CustomTestCase):
         self.chat.tool_call_parser = "kimi_k2"
         self.tm.tokenizer.apply_chat_template.return_value = [1, 2, 3]
 
-        req = ChatCompletionRequest(
-            model="x",
-            messages=[{"role": "user", "content": "What is 2+2?"}],
+        req = _user_request(
+            "What is 2+2?",
             tools=[
                 {
                     "type": "function",
@@ -2312,6 +2559,7 @@ class ServingChatTestCase(CustomTestCase):
         ) as parser_cls:
             parser_cls.ToolCallParserEnum = FunctionCallParser.ToolCallParserEnum
             parser = parser_cls.return_value
+            parser.uses_full_assistant_constraint.return_value = False
             parser.get_structure_constraint.return_value = ("structural_tag", "tag")
 
             self.chat._process_messages(req, is_multimodal=False)
@@ -2450,11 +2698,7 @@ class ServingChatTestCase(CustomTestCase):
             conv_mock.return_value = conv_ins
 
             # First request with additional stop string
-            req1 = ChatCompletionRequest(
-                model="x",
-                messages=[{"role": "user", "content": "First request"}],
-                stop=["CUSTOM_STOP"],
-            )
+            req1 = _user_request("First request", stop=["CUSTOM_STOP"])
 
             # Call the actual _apply_conversation_template method (not mocked)
             result1 = self.chat._apply_conversation_template(req1, is_multimodal=False)
@@ -2612,41 +2856,7 @@ class ServingChatTestCase(CustomTestCase):
         self.chat.tool_call_parser = "kimi_k2"
 
         # Prepare request with tool calls history
-        req = ChatCompletionRequest(
-            model="x",
-            messages=[
-                {"role": "user", "content": "What's the weather today in paris?"},
-                {
-                    "role": "assistant",
-                    "content": "Let me do some search first.",
-                    "tool_calls": [
-                        {
-                            "id": "functions.get_weather:0",
-                            "type": "function",
-                            "function": {
-                                "name": "get_weather",
-                                "arguments": '{"city": "Paris"}',
-                            },
-                        }
-                    ],
-                },
-                {
-                    "role": "tool",
-                    "content": "It's rainy in paris now.",
-                    "tool_call_id": "functions.get_weather:0",
-                },
-                {
-                    "role": "assistant",
-                    "content": "It's rainy now.",
-                },
-                {
-                    "role": "user",
-                    "content": "What about LA and Tokyo?",
-                },
-            ],
-            tools=[{"type": "function", "function": {"name": "get_weather"}}],
-            stream=False,
-        )
+        req = _weather_history_request("What about LA and Tokyo?", stream=False)
 
         # Mock FunctionCallParser.parse_non_stream to return one tool call
         with patch(
@@ -2734,18 +2944,7 @@ class ServingChatTestCase(CustomTestCase):
         """A structural-tag parser owns the output format, so a missing tool
         call must not be pushed through the json_schema array fallback."""
         self.chat.tool_call_parser = "kimi_k3"
-        tools = [
-            {
-                "type": "function",
-                "function": {
-                    "name": "get_weather",
-                    "parameters": {
-                        "type": "object",
-                        "properties": {"city": {"type": "string"}},
-                    },
-                },
-            }
-        ]
+        tools = [copy.deepcopy(_WEATHER_TOOL)]
         texts = {
             "prose": "<|open|>response<|sep|>I'll check that.<|close|>response<|sep|>",
             "empty": "",
@@ -2778,18 +2977,7 @@ class ServingChatTestCase(CustomTestCase):
         """A tools section cut off before its closing tag parses to zero calls
         without raising; the sync path used to drop it with no log at all."""
         self.chat.tool_call_parser = "kimi_k3"
-        tools = [
-            {
-                "type": "function",
-                "function": {
-                    "name": "get_weather",
-                    "parameters": {
-                        "type": "object",
-                        "properties": {"city": {"type": "string"}},
-                    },
-                },
-            }
-        ]
+        tools = [copy.deepcopy(_WEATHER_TOOL)]
         truncated = TOOLS_OPEN + '<|open|>call tool="get_weather" index="1"<|sep|>'
         for choice in ("auto", "required"):
             with self.subTest(tool_choice=choice):
@@ -2814,18 +3002,7 @@ class ServingChatTestCase(CustomTestCase):
         """Parsers without a structural tag keep the JSON array fallback, but a
         non-array payload degrades instead of raising an opaque TypeError."""
         self.chat.tool_call_parser = "glm"
-        tools = [
-            {
-                "type": "function",
-                "function": {
-                    "name": "get_weather",
-                    "parameters": {
-                        "type": "object",
-                        "properties": {"city": {"type": "string"}},
-                    },
-                },
-            }
-        ]
+        tools = [copy.deepcopy(_WEATHER_TOOL)]
         cases = [
             (
                 '[{"name": "get_weather", "parameters": {"city": "Paris"}}]',
@@ -2883,9 +3060,8 @@ class ServingChatTestCase(CustomTestCase):
         ):
             for response_format in conflicting:
                 with self.subTest(tool_choice=tool_choice, rf=response_format["type"]):
-                    request = ChatCompletionRequest(
-                        model="x",
-                        messages=[{"role": "user", "content": "hi"}],
+                    request = _user_request(
+                        "hi",
                         tools=tools,
                         tool_choice=tool_choice,
                         response_format=response_format,
@@ -2901,9 +3077,8 @@ class ServingChatTestCase(CustomTestCase):
     def test_auto_tool_choice_keeps_response_format_without_raising(self):
         """ "auto" means the model need not call a tool, so dropping the
         tool-call constraint still leaves a satisfiable request."""
-        request = ChatCompletionRequest(
-            model="x",
-            messages=[{"role": "user", "content": "hi"}],
+        request = _user_request(
+            "hi",
             tools=[{"type": "function", "function": {"name": "get_weather"}}],
             tool_choice="auto",
             response_format={"type": "json_object"},
@@ -2922,41 +3097,7 @@ class ServingChatTestCase(CustomTestCase):
         self.chat.tool_call_parser = "kimi_k2"
 
         # Prepare request with tool calls history
-        req = ChatCompletionRequest(
-            model="x",
-            messages=[
-                {"role": "user", "content": "What's the weather today in paris?"},
-                {
-                    "role": "assistant",
-                    "content": "Let me do some search first.",
-                    "tool_calls": [
-                        {
-                            "id": "functions.get_weather:0",
-                            "type": "function",
-                            "function": {
-                                "name": "get_weather",
-                                "arguments": '{"city": "Paris"}',
-                            },
-                        }
-                    ],
-                },
-                {
-                    "role": "tool",
-                    "content": "It's rainy in paris now.",
-                    "tool_call_id": "functions.get_weather:0",
-                },
-                {
-                    "role": "assistant",
-                    "content": "It's rainy now.",
-                },
-                {
-                    "role": "user",
-                    "content": "What about LA?",
-                },
-            ],
-            tools=[{"type": "function", "function": {"name": "get_weather"}}],
-            stream=True,
-        )
+        req = _weather_history_request("What about LA?", stream=True)
 
         # Patch FunctionCallParser used inside _process_tool_call_stream
         with patch(
@@ -3006,9 +3147,8 @@ class ServingChatTestCase(CustomTestCase):
     def test_tool_call_stream_keeps_generation_order_within_a_delta(self):
         """Text after a call in the same delta is sent after that call."""
         self.chat.tool_call_parser = "glm47"
-        req = ChatCompletionRequest(
-            model="x",
-            messages=[{"role": "user", "content": "Weather in Paris?"}],
+        req = _user_request(
+            "Weather in Paris?",
             tools=[{"type": "function", "function": {"name": "get_weather"}}],
             stream=True,
         )
@@ -3047,16 +3187,7 @@ class ServingChatTestCase(CustomTestCase):
             messages=[{"role": "user", "content": "test"}],
             tools=[
                 {"type": "function", "function": {"name": "get_date"}},
-                {
-                    "type": "function",
-                    "function": {
-                        "name": "get_weather",
-                        "parameters": {
-                            "type": "object",
-                            "properties": {"city": {"type": "string"}},
-                        },
-                    },
-                },
+                copy.deepcopy(_WEATHER_TOOL),
             ],
             stream=True,
         )
@@ -3214,14 +3345,8 @@ class ServingChatTestCase(CustomTestCase):
 
         self.tm.generate_request.return_value = _mock_generate_abort()
 
-        req = ChatCompletionRequest(
-            model="x",
-            messages=[{"role": "user", "content": "Hi?"}],
-            temperature=0.7,
-            max_tokens=100,
-            stream=True,
-            logprobs=True,
-            top_logprobs=5,
+        req = _user_request(
+            temperature=0.7, max_tokens=100, stream=True, logprobs=True, top_logprobs=5
         )
 
         with patch(
@@ -3310,9 +3435,7 @@ class ServingChatTestCase(CustomTestCase):
 
         self.tm.generate_request.return_value = _mock_generate()
 
-        req = ChatCompletionRequest(
-            model="x",
-            messages=[{"role": "user", "content": "Hi?"}],
+        req = _user_request(
             max_tokens=100,
             n=2,
             stream=True,
@@ -3321,17 +3444,7 @@ class ServingChatTestCase(CustomTestCase):
             return_output_ids_in_sglext=True,
         )
 
-        with patch(
-            "sglang.srt.entrypoints.openai.serving_chat.generate_chat_conv"
-        ) as conv_mock:
-            conv_ins = Mock()
-            conv_ins.get_prompt.return_value = "Test prompt"
-            conv_mock.return_value = conv_ins
-
-            adapted_request, _ = self.chat._convert_to_internal_request(
-                req, self.fastapi_request
-            )
-            chunks = self._run_chat_stream(adapted_request, req)
+        chunks = self._stream_with_mock_prompt(req)
 
         error_idx = next(i for i, c in enumerate(chunks) if "error" in c)
         after_error = self._parse_chunks(chunks[error_idx + 1 :])
@@ -3351,9 +3464,7 @@ class ServingChatTestCase(CustomTestCase):
     def test_truncated_response_template_call_keeps_stop_without_arguments(self):
         self.chat.tool_call_parser = "response_template"
         self.tm.tokenizer.response_template = _RESPONSE_TEMPLATE
-        request = ChatCompletionRequest(
-            model="x",
-            messages=[{"role": "user", "content": "Hi?"}],
+        request = _user_request(
             stream=True,
             tools=[
                 {
@@ -3406,6 +3517,19 @@ class ServingChatTestCase(CustomTestCase):
         self.assertEqual(arguments, "")
         self.assertEqual(finish["finish_reason"], "stop")
         self.assertEqual(finish["matched_stop"], "CUSTOM_STOP")
+
+    def _stream_with_mock_prompt(self, req):
+        with patch(
+            "sglang.srt.entrypoints.openai.serving_chat.generate_chat_conv"
+        ) as conv_mock:
+            conv_ins = Mock()
+            conv_ins.get_prompt.return_value = "Test prompt"
+            conv_mock.return_value = conv_ins
+
+            adapted_request, _ = self.chat._convert_to_internal_request(
+                req, self.fastapi_request
+            )
+            return self._run_chat_stream(adapted_request, req)
 
     def _run_chat_stream(self, adapted_request, req):
         async def run_stream():
@@ -3469,12 +3593,7 @@ class ServingChatTestCase(CustomTestCase):
         self.tm.generate_request.return_value = generate()
 
     def _assert_streaming_created_is_stable(self):
-        req = ChatCompletionRequest(
-            model="x",
-            messages=[{"role": "user", "content": "Hi?"}],
-            stream=True,
-            stream_options={"include_usage": True},
-        )
+        req = _user_request(stream=True, stream_options={"include_usage": True})
 
         with patch(
             "sglang.srt.entrypoints.openai.serving_chat.time.time",
@@ -3564,13 +3683,7 @@ class ServingChatTestCase(CustomTestCase):
             content, 0, 2
         ).model_dump()
 
-        req = ChatCompletionRequest(
-            model="x",
-            messages=[{"role": "user", "content": "Hi?"}],
-            stream=True,
-            logprobs=True,
-            separate_reasoning=True,
-        )
+        req = _user_request(stream=True, logprobs=True, separate_reasoning=True)
 
         with patch.object(self.chat, "_process_reasoning_stream") as proc_mock:
             proc_mock.return_value = ("Let me think", "")
@@ -3617,9 +3730,7 @@ class ServingChatTestCase(CustomTestCase):
             content, 0, 1
         ).model_dump()
 
-        req = ChatCompletionRequest(
-            model="x",
-            messages=[{"role": "user", "content": "Hi?"}],
+        req = _user_request(
             tools=[{"type": "function", "function": {"name": "get_weather"}}],
             stream=True,
             logprobs=True,
@@ -3668,23 +3779,9 @@ class ServingChatTestCase(CustomTestCase):
 
         self.tm.generate_request.return_value = _mock_generate()
 
-        req = ChatCompletionRequest(
-            model="x",
-            messages=[{"role": "user", "content": "Hi?"}],
-            stream=True,
-            logprobs=True,
-        )
+        req = _user_request(stream=True, logprobs=True)
 
-        with patch(
-            "sglang.srt.entrypoints.openai.serving_chat.generate_chat_conv"
-        ) as conv_mock:
-            conv_ins = Mock()
-            conv_ins.get_prompt.return_value = "Test prompt"
-            conv_mock.return_value = conv_ins
-            adapted_request, _ = self.chat._convert_to_internal_request(
-                req, self.fastapi_request
-            )
-            chunks = self._run_chat_stream(adapted_request, req)
+        chunks = self._stream_with_mock_prompt(req)
 
         parsed = self._parse_chunks(chunks)
         empty_logprob_chunks = [
@@ -3702,13 +3799,8 @@ class ServingChatTestCase(CustomTestCase):
         )
 
     def test_non_streaming_meta_info_omits_response_level_routed_experts(self):
-        req = ChatCompletionRequest(
-            model="x",
-            messages=[{"role": "user", "content": "Hi?"}],
-            max_tokens=100,
-            n=2,
-            return_meta_info=True,
-            return_routed_experts=True,
+        req = _user_request(
+            max_tokens=100, n=2, return_meta_info=True, return_routed_experts=True
         )
         ret = [
             {
@@ -3746,9 +3838,7 @@ class ServingChatTestCase(CustomTestCase):
         self.assertEqual(serialized_response.count('"routed_experts"'), 2)
 
     def test_non_streaming_meta_info_preserves_cache_and_spec_in_sglext(self):
-        req = ChatCompletionRequest(
-            model="x",
-            messages=[{"role": "user", "content": "Hi?"}],
+        req = _user_request(
             max_tokens=100,
             n=2,
             return_meta_info=True,
@@ -3797,13 +3887,7 @@ class ServingChatTestCase(CustomTestCase):
         self.assertEqual(serialized_response.count('"routed_experts"'), 2)
 
     def test_parallel_sampling_returns_spec_details_per_choice(self):
-        req = ChatCompletionRequest(
-            model="x",
-            messages=[{"role": "user", "content": "Hi?"}],
-            max_tokens=100,
-            n=2,
-            return_spec_tokens_details=True,
-        )
+        req = _user_request(max_tokens=100, n=2, return_spec_tokens_details=True)
         ret = [_spec_result(index) for index in range(2)]
 
         response = self.chat._build_chat_response(req, ret, 1234567890)
@@ -3852,12 +3936,8 @@ class ServingChatTestCase(CustomTestCase):
             _mock_generate_with_cached_tokens_details()
         )
 
-        req = ChatCompletionRequest(
-            model="x",
-            messages=[{"role": "user", "content": "Hi?"}],
-            max_tokens=100,
-            stream=True,
-            return_cached_tokens_details=True,
+        req = _user_request(
+            max_tokens=100, stream=True, return_cached_tokens_details=True
         )
 
         with patch(
@@ -3871,16 +3951,7 @@ class ServingChatTestCase(CustomTestCase):
                 req, self.fastapi_request
             )
 
-            async def run_stream():
-                chunks = []
-                async for chunk in self.chat._generate_chat_stream(
-                    adapted_request, req, self.fastapi_request
-                ):
-                    chunks.append(chunk)
-                return chunks
-
-        loop = get_or_create_event_loop()
-        chunks = loop.run_until_complete(run_stream())
+        chunks = self._run_chat_stream(adapted_request, req)
 
         sglext_chunks = []
         for chunk in chunks:
@@ -3921,12 +3992,8 @@ class ServingChatTestCase(CustomTestCase):
         ]
 
     def test_non_streaming_ids_emit_sglext(self):
-        req = ChatCompletionRequest(
-            model="x",
-            messages=[{"role": "user", "content": "Hi?"}],
-            n=2,
-            return_input_ids_in_sglext=True,
-            return_output_ids_in_sglext=True,
+        req = _user_request(
+            n=2, return_input_ids_in_sglext=True, return_output_ids_in_sglext=True
         )
 
         response = self.chat._build_chat_response(
@@ -3949,9 +4016,7 @@ class ServingChatTestCase(CustomTestCase):
                 return_input_ids=True, return_output_ids=True
             ),
         )
-        req = ChatCompletionRequest(
-            model="x", messages=[{"role": "user", "content": "Hi?"}]
-        )
+        req = _user_request()
 
         response = self.chat._build_chat_response(
             req, self._output_ids_ret([5, 6, 7]), 123
@@ -3966,10 +4031,7 @@ class ServingChatTestCase(CustomTestCase):
             "x-sglext-return-input-ids": "1",
             "x-sglext-return-output-ids": "1",
         }
-        req = ChatCompletionRequest(
-            model="x",
-            messages=[{"role": "user", "content": "Hi?"}],
-        )
+        req = _user_request()
         processed_messages = MessageProcessingResult(
             "Test prompt",
             [1, 2, 3],
@@ -4033,9 +4095,7 @@ class ServingChatTestCase(CustomTestCase):
 
         self.tm.generate_request.return_value = _mock_generate()
 
-        req = ChatCompletionRequest(
-            model="x",
-            messages=[{"role": "user", "content": "Hi?"}],
+        req = _user_request(
             max_tokens=100,
             stream=True,
             return_input_ids_in_sglext=True,
@@ -4043,17 +4103,7 @@ class ServingChatTestCase(CustomTestCase):
             return_cached_tokens_details=cached_tokens_details is not None,
         )
 
-        with patch(
-            "sglang.srt.entrypoints.openai.serving_chat.generate_chat_conv"
-        ) as conv_mock:
-            conv_ins = Mock()
-            conv_ins.get_prompt.return_value = "Test prompt"
-            conv_mock.return_value = conv_ins
-
-            adapted_request, _ = self.chat._convert_to_internal_request(
-                req, self.fastapi_request
-            )
-            chunks = self._run_chat_stream(adapted_request, req)
+        chunks = self._stream_with_mock_prompt(req)
 
         if return_raw:
             return chunks
@@ -4155,25 +4205,11 @@ class ServingChatTestCase(CustomTestCase):
 
         self.tm.generate_request.return_value = _mock_generate()
 
-        req = ChatCompletionRequest(
-            model="x",
-            messages=[{"role": "user", "content": "Hi?"}],
-            max_tokens=100,
-            stream=True,
-            return_output_ids_in_sglext=True,
+        req = _user_request(
+            max_tokens=100, stream=True, return_output_ids_in_sglext=True
         )
 
-        with patch(
-            "sglang.srt.entrypoints.openai.serving_chat.generate_chat_conv"
-        ) as conv_mock:
-            conv_ins = Mock()
-            conv_ins.get_prompt.return_value = "Test prompt"
-            conv_mock.return_value = conv_ins
-
-            adapted_request, _ = self.chat._convert_to_internal_request(
-                req, self.fastapi_request
-            )
-            chunks = self._run_chat_stream(adapted_request, req)
+        chunks = self._stream_with_mock_prompt(req)
 
         return [c for c in self._parse_chunks(chunks) if "sglext" in c]
 
@@ -4218,13 +4254,8 @@ class ServingChatTestCase(CustomTestCase):
                 yield _spec_result(index)
 
         self.tm.generate_request.return_value = mock_generate()
-        req = ChatCompletionRequest(
-            model="x",
-            messages=[{"role": "user", "content": "Hi?"}],
-            max_tokens=100,
-            n=2,
-            stream=True,
-            return_spec_tokens_details=True,
+        req = _user_request(
+            max_tokens=100, n=2, stream=True, return_spec_tokens_details=True
         )
 
         parsed = self._parse_chunks(self._run_chat_stream(Mock(), req))
@@ -4251,11 +4282,7 @@ class ServingChatTestCase(CustomTestCase):
             },
             "index": 0,
         }
-        req = ChatCompletionRequest(
-            model="x",
-            messages=[{"role": "user", "content": "Hi?"}],
-            stream=True,
-        )
+        req = _user_request(stream=True)
 
         async def _collect():
             chunks = []
@@ -4346,13 +4373,7 @@ class ServingChatTestCase(CustomTestCase):
 
         self.tm.generate_request.return_value = _mock_generate_incremental()
 
-        req = ChatCompletionRequest(
-            model="x",
-            messages=[{"role": "user", "content": "Hi?"}],
-            temperature=0.7,
-            max_tokens=100,
-            stream=True,
-        )
+        req = _user_request(temperature=0.7, max_tokens=100, stream=True)
 
         with patch(
             "sglang.srt.entrypoints.openai.serving_chat.generate_chat_conv"
@@ -4365,16 +4386,7 @@ class ServingChatTestCase(CustomTestCase):
                 req, self.fastapi_request
             )
 
-            async def run_stream():
-                chunks = []
-                async for chunk in self.chat._generate_chat_stream(
-                    adapted_request, req, self.fastapi_request
-                ):
-                    chunks.append(chunk)
-                return chunks
-
-        loop = get_or_create_event_loop()
-        chunks = loop.run_until_complete(run_stream())
+        chunks = self._run_chat_stream(adapted_request, req)
 
         # Extract content deltas from SSE chunks
         deltas = []
@@ -4600,12 +4612,7 @@ class ServingChatTestCase(CustomTestCase):
         self.chat.reasoning_parser = "qwen3"
         self.template_manager.force_reasoning = False
 
-        req = ChatCompletionRequest(
-            model="x",
-            messages=[{"role": "user", "content": "Hi?"}],
-            stream=False,
-            separate_reasoning=True,
-        )
+        req = _user_request(stream=False, separate_reasoning=True)
         ret = [
             {
                 "text": "<think>\nLet me think\n</think>\n\nThe answer is 42.\n",
@@ -4635,13 +4642,9 @@ class ServingChatTestCase(CustomTestCase):
             toggle_param="enable_thinking", default_enabled=True
         )
 
-        enabled_by_default = ChatCompletionRequest(
-            model="x", messages=[{"role": "user", "content": "Hi?"}]
-        )
-        disabled_explicitly = ChatCompletionRequest(
-            model="x",
-            messages=[{"role": "user", "content": "Hi?"}],
-            chat_template_kwargs={"enable_thinking": False},
+        enabled_by_default = _user_request()
+        disabled_explicitly = _user_request(
+            chat_template_kwargs={"enable_thinking": False}
         )
 
         self.assertTrue(self.chat._get_reasoning_from_request(enabled_by_default))
@@ -4654,14 +4657,8 @@ class ServingChatTestCase(CustomTestCase):
             toggle_param="thinking", default_enabled=False
         )
 
-        disabled_by_default = ChatCompletionRequest(
-            model="x", messages=[{"role": "user", "content": "Hi?"}]
-        )
-        enabled_explicitly = ChatCompletionRequest(
-            model="x",
-            messages=[{"role": "user", "content": "Hi?"}],
-            chat_template_kwargs={"thinking": True},
-        )
+        disabled_by_default = _user_request()
+        enabled_explicitly = _user_request(chat_template_kwargs={"thinking": True})
 
         self.assertFalse(self.chat._get_reasoning_from_request(disabled_by_default))
         self.assertTrue(self.chat._get_reasoning_from_request(enabled_explicitly))
@@ -4831,25 +4828,17 @@ class ServingChatTestCase(CustomTestCase):
 
     def test_fallback_enable_thinking_mode_default_on(self):
         self._setup_fallback("qwen3")
-        req_default = ChatCompletionRequest(
-            model="x", messages=[{"role": "user", "content": "Hi?"}]
-        )
+        req_default = _user_request()
         self.assertTrue(self.chat._get_reasoning_from_request(req_default))
 
-        req_disabled = ChatCompletionRequest(
-            model="x",
-            messages=[{"role": "user", "content": "Hi?"}],
-            chat_template_kwargs={"enable_thinking": False},
-        )
+        req_disabled = _user_request(chat_template_kwargs={"enable_thinking": False})
         self.assertFalse(self.chat._get_reasoning_from_request(req_disabled))
 
     def test_fallback_no_detector_returns_false(self):
         self.chat.reasoning_parser = "qwen3"
         self.chat._reasoning_detector = None
         self.template_manager.reasoning_config = None
-        req = ChatCompletionRequest(
-            model="x", messages=[{"role": "user", "content": "Hi?"}]
-        )
+        req = _user_request()
         self.assertFalse(self.chat._get_reasoning_from_request(req))
 
     # --- poolside_v1 (Laguna-XS.2) regression tests ---
