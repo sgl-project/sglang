@@ -16,6 +16,7 @@ from sglang.kernels.ops.attention import (
     inkling2_rel_verify_mxfp8_sm120,
 )
 from sglang.kernels.ops.gemm import bf16_fp32, hopper_bf16_gemv
+from sglang.kernels.ops.layernorm import norm as rmsnorm_ops
 from sglang.kernels.ops.moe import inkling2_moe_lowm_sm120
 from sglang.test.ci.ci_register import register_cpu_ci
 
@@ -176,6 +177,78 @@ def test_inkling2_rel_verify_mxfp8_is_sm120_sm121_only(fake_arch, arch, expected
     if not expected:
         with pytest.raises(RuntimeError, match="SM120 or SM121"):
             inkling2_rel_verify_mxfp8_sm120._require_sm12x()
+
+
+def test_rmsnorm_schedule_tile_invariants_and_arch_split():
+    """Every supported hidden size must satisfy RMSNormTile's C++ static_asserts on both
+    16 B (SM89/SM90) and 32 B (SM100) schedules, 16 B must avoid register-pressure blowups
+    at D = 3072..16384, and 32 B must preserve SM100 schedules."""
+    dtype_bytes = 2
+    for vec_bytes in (16, 32):
+        vec_elems = vec_bytes // dtype_bytes
+        for dim in range(32, 16385, 16):
+            assert rmsnorm_ops.is_supported_rmsnorm_hidden_size(dim)
+            num_vecs = dim // vec_elems
+            for fused_add in (False, True):
+                dec, pref, thr = rmsnorm_ops._schedule_rmsnorm_for_vec_bytes(
+                    dim, dtype_bytes, fused_add, vec_bytes
+                )
+                assert thr > 0
+                for sched in (dec, pref):
+                    t, r = sched.threads_per_row, sched.rows_per_cta
+                    assert sched.vec_bytes == vec_bytes
+                    assert t % 32 == 0 or (32 % t == 0 and (t & (t - 1)) == 0)
+                    assert (t * r) % 32 == 0 and t * r <= 1024
+                    vecs_per_thread = -(-num_vecs // t)
+                    assert vecs_per_thread <= 16
+
+    # 16 B derived bounds: aligned 512-multiple rows through D=8192 stay at <= 2 vecs/thread
+    # with exact alignment (no 256-thread clamp at D=5120/7168, no B200 64-thread leak at D=3072),
+    # D=16384 stays at <= 4 vecs/thread, and D <= 256 / plain D=512 stay barrier-free (<= 1 warp).
+    for dim in (512, 1024, 1536, 2048, 3072, 4096, 5120, 6144, 7168, 8192):
+        num_vecs = dim // 8
+        for fused_add in (False, True):
+            dec, pref, _ = rmsnorm_ops._schedule_rmsnorm_for_vec_bytes(
+                dim, dtype_bytes, fused_add, 16
+            )
+            for sched in (dec, pref):
+                assert num_vecs % sched.threads_per_row == 0
+                assert num_vecs // sched.threads_per_row <= 2
+    for fused_add in (False, True):
+        dec, pref, _ = rmsnorm_ops._schedule_rmsnorm_for_vec_bytes(
+            16384, dtype_bytes, fused_add, 16
+        )
+        assert dec.threads_per_row == 512 and pref.threads_per_row == 512
+        dec256, pref256, _ = rmsnorm_ops._schedule_rmsnorm_for_vec_bytes(
+            256, dtype_bytes, fused_add, 16
+        )
+        assert dec256 == pref256 == rmsnorm_ops.RMSNormSchedule(16, 32, 4)
+    dec512, pref512, _ = rmsnorm_ops._schedule_rmsnorm_for_vec_bytes(
+        512, dtype_bytes, False, 16
+    )
+    assert dec512 == pref512 == rmsnorm_ops.RMSNormSchedule(16, 32, 4)
+
+    # 32 B SM100 schedules remain unchanged (including B200 overrides and 256/512 caps).
+    assert rmsnorm_ops._schedule_rmsnorm_for_vec_bytes(3072, 2, False, 32) == (
+        rmsnorm_ops.RMSNormSchedule(32, 192, 1),
+        rmsnorm_ops.RMSNormSchedule(32, 64, 1),
+        512,
+    )
+    assert rmsnorm_ops._schedule_rmsnorm_for_vec_bytes(7168, 2, False, 32) == (
+        rmsnorm_ops.RMSNormSchedule(32, 224, 1),
+        rmsnorm_ops.RMSNormSchedule(32, 224, 1),
+        512,
+    )
+    assert rmsnorm_ops._schedule_rmsnorm_for_vec_bytes(16384, 2, False, 32) == (
+        rmsnorm_ops.RMSNormSchedule(32, 256, 1),
+        rmsnorm_ops.RMSNormSchedule(32, 256, 1),
+        512,
+    )
+    assert rmsnorm_ops._schedule_rmsnorm_for_vec_bytes(16384, 2, True, 32) == (
+        rmsnorm_ops.RMSNormSchedule(32, 512, 1),
+        rmsnorm_ops.RMSNormSchedule(32, 512, 1),
+        512,
+    )
 
 
 if __name__ == "__main__":
