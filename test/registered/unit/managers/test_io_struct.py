@@ -143,6 +143,7 @@ class TestTokenizedReqInputMsgpack(unittest.TestCase):
                 "UpdateWeightsFromDistributedReqInput",
                 "UpdateWeightsFromTensorReqInput",
                 "UpdateWeightsFromIPCReqInput",
+                "UpdateWeightsFromModelExpressReqInput",
                 "BeginWeightUpdateReqInput",
                 "EndWeightUpdateReqInput",
                 "PluginWeightUpdateReqInput",

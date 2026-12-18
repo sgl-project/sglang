@@ -188,7 +188,8 @@ impl RelayedEffect {
             | "UpdateWeightsFromIPCReqInput"
             | "BeginWeightUpdateReqInput"
             | "EndWeightUpdateReqInput"
-            | "PluginWeightUpdateReqInput" => Self::WeightUpdate,
+            | "PluginWeightUpdateReqInput"
+            | "UpdateWeightsFromModelExpressReqInput" => Self::WeightUpdate,
             _ => Self::None,
         }
     }

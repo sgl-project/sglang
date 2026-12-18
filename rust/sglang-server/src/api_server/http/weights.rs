@@ -24,8 +24,8 @@ use crate::api_server::handlers::{
 };
 use crate::api_server::http::auth::DeclaredRoute;
 use crate::message::io_struct::{
-    DiskWeightUpdate, DistributedWeightUpdate, IpcWeightUpdate, PluginWeightUpdate,
-    TensorWeightUpdate, WeightsSendGroup, WeightsUpdateGroup, WireBytes,
+    DiskWeightUpdate, DistributedWeightUpdate, IpcWeightUpdate, ModelExpressWeightUpdate,
+    PluginWeightUpdate, TensorWeightUpdate, WeightsSendGroup, WeightsUpdateGroup, WireBytes,
 };
 
 pub(super) fn routes() -> Router<Arc<AppState>> {
@@ -47,6 +47,10 @@ pub(super) fn routes() -> Router<Arc<AppState>> {
         .declared_route("/begin_weight_update", post(begin_weight_update))
         .declared_route("/end_weight_update", post(end_weight_update))
         .declared_route("/plugin_weight_update", post(plugin_weight_update))
+        .declared_route(
+            "/update_weights_from_modelexpress",
+            post(update_weights_from_modelexpress),
+        )
         .declared_route("/load_lora_adapter", post(load_lora_adapter))
         .declared_route(
             "/load_lora_adapter_from_tensors",
@@ -466,6 +470,41 @@ async fn end_weight_update(State(state): State<Arc<AppState>>) -> Response {
     update_response(state.core.end_weight_update().await)
 }
 
+/// Python's `UpdateWeightsFromModelExpressReqInput` body; not in the proto API.
+#[derive(serde::Deserialize)]
+struct ModelExpressRequest {
+    weight_version: String,
+    #[serde(default = "default_true")]
+    flush_cache: bool,
+    #[serde(default)]
+    torch_empty_cache: bool,
+}
+
+fn default_true() -> bool {
+    true
+}
+
+/// `POST /update_weights_from_modelexpress` — Python's `{success, message}`.
+async fn update_weights_from_modelexpress(
+    State(state): State<Arc<AppState>>,
+    body: Result<Json<ModelExpressRequest>, JsonRejection>,
+) -> Response {
+    let request = match self::body(body) {
+        Ok(request) => request,
+        Err(message) => return native_error(StatusCode::BAD_REQUEST, &message, false),
+    };
+    update_response(
+        state
+            .core
+            .update_weights_from_modelexpress(ModelExpressWeightUpdate {
+                weight_version: request.weight_version,
+                flush_cache: request.flush_cache,
+                torch_empty_cache: request.torch_empty_cache,
+            })
+            .await,
+    )
+}
+
 /// `POST /plugin_weight_update` — Python's `{success, message,
 /// received_tensor_counts}`.
 async fn plugin_weight_update(
@@ -824,6 +863,22 @@ mod tests {
         assert_eq!(items[6].as_bool(), Some(true));
 
         let (status, body, items) = call(
+            "/update_weights_from_modelexpress",
+            r#"{"weight_version": "v3"}"#,
+            serde_json::json!({"success": true, "message": "ok"}),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(body, serde_json::json!({"success": true, "message": "ok"}));
+        assert_eq!(
+            items[0].as_str(),
+            Some("UpdateWeightsFromModelExpressReqInput")
+        );
+        assert_eq!(items[3].as_str(), Some("v3"));
+        assert_eq!(items[4].as_bool(), Some(true));
+        assert_eq!(items[5].as_bool(), Some(false));
+
+        let (status, body, items) = call(
             "/update_weights_from_ipc",
             r#"{"zmq_handles": {"0": "ipc:///a"}}"#,
             serde_json::json!({"success": true, "message": "ok"}),
@@ -867,6 +922,14 @@ mod tests {
             ("/update_weights_from_disk", r#"{"load_format": "auto"}"#),
             ("/begin_weight_update", r#"{"selector": "sideways"}"#),
             ("/update_weights_from_ipc", r#"{}"#),
+            (
+                "/update_weights_from_modelexpress",
+                r#"{"flush_cache": false}"#,
+            ),
+            (
+                "/update_weights_from_modelexpress",
+                r#"{"weight_version": ""}"#,
+            ),
         ] {
             let (state, intake_rx) = test_state();
             let response = routes()

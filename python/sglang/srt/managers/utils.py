@@ -23,8 +23,10 @@ from sglang.srt.mem_cache.kv_weight_version_tracker import KvWeightVersionRecord
 from sglang.srt.model_executor.forward_batch_info import PPProxyTensors
 from sglang.srt.runtime_context import (
     get_memory,
+    get_parallel,
     get_serving,
     get_spec,
+    is_control_broadcast_local,
     max_speculative_num_draft_tokens,
 )
 from sglang.srt.speculative.spec_info import SpeculativeAlgorithm
@@ -712,6 +714,24 @@ def msgpack_decode_explained(data: bytes) -> Any:
                 if 1 <= idx <= len(fields):
                     msg = f"{msg[: m.start()]}$.{fields[idx - 1]}{msg[m.end() :]}"
         raise MsgpackDecodeError(rid, msg) from e
+
+
+def modelexpress_topology_rejection() -> Optional[str]:
+    """Why this server's topology cannot take a ModelExpress refit, or None.
+
+    Startup-determined and rank-uniform. Attention DP keeps dp_size at 1 (its
+    groups are attn_dp_size) and is validated only with control requests
+    broadcast over the whole TP group; independent data-parallel replicas are
+    not validated yet.
+    """
+    parallel = get_parallel()
+    if parallel.pp_size > 1:
+        return "ModelExpress does not support pipeline parallelism"
+    if parallel.dp_size > 1:
+        return "ModelExpress does not support data-parallel replicas (dp_size > 1)"
+    if is_control_broadcast_local():
+        return "ModelExpress does not support attention data parallelism with local control broadcast"
+    return None
 
 
 def compute_num_reserved_tokens() -> int:

@@ -9,9 +9,10 @@ use crate::message::io_struct::{
     BeginWeightUpdateReqInput, ControlRequest, DestroyWeightsUpdateGroupReqInput, DiskWeightUpdate,
     DistributedWeightUpdate, EndWeightUpdateReqInput, GetWeightsByNameReqInput,
     InitWeightsSendGroupForRemoteInstanceReqInput, InitWeightsUpdateGroupReqInput, IpcWeightUpdate,
-    PluginWeightUpdate, PluginWeightUpdateReqInput, SendWeightsToRemoteInstanceReqInput,
-    TensorWeightUpdate, UpdateWeightFromDiskReqInput, UpdateWeightsFromDistributedReqInput,
-    UpdateWeightsFromIPCReqInput, UpdateWeightsFromTensorReqInput, WeightsSendGroup,
+    ModelExpressWeightUpdate, PluginWeightUpdate, PluginWeightUpdateReqInput,
+    SendWeightsToRemoteInstanceReqInput, TensorWeightUpdate, UpdateWeightFromDiskReqInput,
+    UpdateWeightsFromDistributedReqInput, UpdateWeightsFromIPCReqInput,
+    UpdateWeightsFromModelExpressReqInput, UpdateWeightsFromTensorReqInput, WeightsSendGroup,
     WeightsUpdateGroup,
 };
 
@@ -306,6 +307,30 @@ impl CoreHandle {
                 ControlRequest::EndWeightUpdateReqInput(EndWeightUpdateReqInput::new(
                     Rid::new().to_string(),
                 ))
+            })
+            .await?;
+        Ok(merge_update(&outcomes))
+    }
+
+    /// Pull the trainer's published weights through ModelExpress on every
+    /// rank; the scheduler applies the topology checks and records the version.
+    pub(crate) async fn update_weights_from_modelexpress(
+        &self,
+        update: ModelExpressWeightUpdate,
+    ) -> Result<WeightUpdateOutcome, CoreError> {
+        if update.weight_version.is_empty() {
+            return Err(CoreError::InvalidArgument(
+                "missing field `weight_version`".into(),
+            ));
+        }
+        let outcomes: Vec<WeightUpdateOutcome> = self
+            .weight_update("update-weights-from-modelexpress", false, &|| {
+                ControlRequest::UpdateWeightsFromModelExpressReqInput(
+                    UpdateWeightsFromModelExpressReqInput::new(
+                        Rid::new().to_string(),
+                        update.clone(),
+                    ),
+                )
             })
             .await?;
         Ok(merge_update(&outcomes))

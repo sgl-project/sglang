@@ -120,6 +120,10 @@ pub(crate) struct InternalState {
     pub(crate) step_time_dict: Option<BTreeMap<u64, Vec<f64>>>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(crate) rust_mm_transport: Option<BTreeMap<String, u64>>,
+    /// dp * tp * pp of this engine; RL frameworks such as miles size an
+    /// external engine from it.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) world_size: Option<u64>,
     /// The embedded server's own startup timings, which `/server_info`
     /// reports at the top level as `startup_time`.
     #[serde(skip_serializing)]

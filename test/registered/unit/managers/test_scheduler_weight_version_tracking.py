@@ -754,6 +754,9 @@ class TestWeightWritesWaitForLaunchedForward(_WeightUpdaterManagerTestBase):
         ):
             getattr(target.weight_updater, name).side_effect = record_write(name)
         manager = self._manager(target, session=session)
+        manager.tp_worker.update_weights_from_modelexpress = lambda recv_req: (
+            self.log.append("write modelexpress") or (True, "ok")
+        )
         scheduler = SimpleNamespace(
             schedule_stream=_RecordingStream("schedule", self.log),
             forward_stream=_RecordingStream("forward", self.log),
@@ -764,6 +767,11 @@ class TestWeightWritesWaitForLaunchedForward(_WeightUpdaterManagerTestBase):
         )
         manager.scheduler = scheduler
         return manager
+
+    def _update_from_modelexpress(self, manager):
+        # the handler's topology checks read sizes this base does not publish
+        with get_parallel().override(pp_size=1, dp_size=1, attn_dp_enabled=False):
+            return manager.update_weights_from_modelexpress(_request())
 
     def test_weight_writes_wait_for_the_forward_launched_before_the_update(self):
         """An in_place pause can leave the last launched forward reading the weights;
@@ -786,6 +794,10 @@ class TestWeightWritesWaitForLaunchedForward(_WeightUpdaterManagerTestBase):
                 lambda m: m.plugin_weight_update(
                     PluginWeightUpdateReqInput(handler="ici")
                 ),
+            ),
+            "modelexpress": (
+                False,
+                self._update_from_modelexpress,
             ),
         }
         for path, (session, call) in calls.items():

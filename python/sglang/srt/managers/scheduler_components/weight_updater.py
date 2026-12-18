@@ -57,6 +57,8 @@ from sglang.srt.managers.io_struct import (
     UpdateWeightsFromDistributedReqOutput,
     UpdateWeightsFromIPCReqInput,
     UpdateWeightsFromIPCReqOutput,
+    UpdateWeightsFromModelExpressReqInput,
+    UpdateWeightsFromModelExpressReqOutput,
     UpdateWeightsFromTensorReqInput,
     UpdateWeightsFromTensorReqOutput,
 )
@@ -66,6 +68,7 @@ from sglang.srt.managers.scheduler_components.request_list import (
     ListKind,
     assert_empty,
 )
+from sglang.srt.managers.utils import modelexpress_topology_rejection
 from sglang.srt.model_executor.model_runner_components.weight_updater import (
     unwrap_local_serialized_tensors,
 )
@@ -156,7 +159,7 @@ class SchedulerWeightUpdaterManager:
         # Edge-trigger weight_load_duration_seconds at the end of each
         # update_weights_from_* call. Engine is paused during the update so
         # the periodic log_stats path can't carry this.
-        # `source` distinguishes disk vs distributed vs tensor vs ipc.
+        # `source` distinguishes disk vs distributed vs tensor vs ipc vs modelexpress.
         t0 = time.perf_counter()
         try:
             yield
@@ -225,6 +228,33 @@ class SchedulerWeightUpdaterManager:
                 logger.error(message)
             return UpdateWeightFromDiskReqOutput(
                 success=success, message=message, num_paused_requests=0
+            )
+
+    def update_weights_from_modelexpress(
+        self, recv_req: UpdateWeightsFromModelExpressReqInput
+    ):
+        if error := modelexpress_topology_rejection():
+            return UpdateWeightsFromModelExpressReqOutput(success=False, message=error)
+        if self.draft_worker is not None and self.draft_worker.weight_update_runners():
+            return UpdateWeightsFromModelExpressReqOutput(
+                success=False, message="ModelExpress does not support draft models"
+            )
+        if error := self._weight_update_error(
+            "update_weights_from_modelexpress", "target"
+        ):
+            return UpdateWeightsFromModelExpressReqOutput(success=False, message=error)
+        with self._observe_weight_load("modelexpress"):
+            self.scheduler.wait_for_launched_forward()
+            success, message = self.tp_worker.update_weights_from_modelexpress(recv_req)
+            if success:
+                self.record_weight_version_after_update(recv_req.weight_version)
+                success, message = self.flush_cache_after_weight_update(
+                    recv_req, success, message
+                )
+            if not success:
+                logger.error(message)
+            return UpdateWeightsFromModelExpressReqOutput(
+                success=success, message=message
             )
 
     def init_weights_update_group(self, recv_req: InitWeightsUpdateGroupReqInput):
