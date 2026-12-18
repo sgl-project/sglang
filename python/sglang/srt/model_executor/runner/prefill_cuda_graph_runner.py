@@ -2390,6 +2390,7 @@ class PrefillCudaGraphRunner(BaseCudaGraphRunner):
             top_logprobs_nums=forward_batch.top_logprobs_nums,
             input_candidate_selectors=forward_batch.input_candidate_selectors,
             token_ids_logprobs=forward_batch.token_ids_logprobs,
+            input_logprob_temperatures=forward_batch.input_logprob_temperatures,
             multi_item_delimiter_indices=forward_batch.multi_item_delimiter_indices,
             extend_num_tokens=forward_batch.extend_num_tokens,
             extend_input_logprob_token_ids_gpu=forward_batch.extend_input_logprob_token_ids_gpu,

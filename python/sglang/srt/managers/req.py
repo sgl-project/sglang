@@ -109,6 +109,7 @@ class ReqLogprob:
     top_logprobs_num: int
     token_ids_logprob: Optional[List[int]]
     token_ids_logprob_rows: Optional[List[List[int]]] = None
+    input_logprob_temperature: float = 1.0
     # Chooses the top_logprobs_num candidates of each input position in place
     # of top-k (InputLogprobProcessor.select_input_candidates); set by a
     # _create_generation_req override. Output positions keep top-k.
@@ -382,6 +383,7 @@ class Req(ReqDllmMixin):
         filler_seed: Optional[int] = None,
         *,
         bidir_prefix_len: int = -1,
+        input_logprob_temperature: float = 1.0,
     ):
         # Input and output info
         self.rid = rid
@@ -634,6 +636,7 @@ class Req(ReqDllmMixin):
         self.logprob = ReqLogprob(
             top_logprobs_num=top_logprobs_num,
             token_ids_logprob=token_ids_logprob,
+            input_logprob_temperature=input_logprob_temperature,
         )
         self.return_sampling_mask = return_sampling_mask
         self.sampling_logprobs_mode = sampling_logprobs_mode
