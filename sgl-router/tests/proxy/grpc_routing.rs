@@ -1015,6 +1015,35 @@ async fn an_engine_rejection_of_a_lowered_completion_keeps_its_status() {
     }
 }
 
+/// A stream that fails before its first OpenAI chunk answers with the
+/// failure's status, not a 200 whose body breaks: as the engine's first
+/// reply, or after replies that carry no output.
+#[tokio::test]
+async fn a_lowered_stream_failing_before_its_first_chunk_is_an_error_response() {
+    for empty_replies in [0, 1] {
+        let engine = MockEngine::default()
+            .stream(
+                "Generate",
+                move |_: tonic::Request<proto::GenerateRequest>| {
+                    let empty = proto::GenerateStreamItem { item: None };
+                    let failure = Err(Status::unavailable("engine gone"));
+                    stream::iter(vec![Ok(empty); empty_replies].into_iter().chain([failure]))
+                        .boxed()
+                },
+            )
+            .start()
+            .await;
+        let workers = [(WorkerMode::Plain, "http://127.0.0.1:1", Some(engine))];
+        let request = json!({"model": MODEL, "prompt": "hi", "stream": true});
+
+        let (status, body) = complete(&workers, Default::default(), request).await;
+
+        assert_eq!(status, 502);
+        let response: Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(response["error"]["message"], "engine gone");
+    }
+}
+
 /// A rejection is retried on another worker, whose stream the same response
 /// builder then answers from.
 #[tokio::test]

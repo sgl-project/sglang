@@ -1,5 +1,6 @@
 //! Response pieces shared by the OpenAI endpoints, shaped as Python serializes them.
 
+use std::collections::btree_map::Entry;
 use std::collections::{BTreeMap, HashMap};
 
 use serde_json::{Map, Value, json};
@@ -373,13 +374,15 @@ pub(super) fn fold_stream(
             }
             Err(error) => (error.index.unwrap_or(0), Err(error)),
         };
-        match (choices.remove(&index), frame) {
-            (Some(Ok(earlier)), Ok(frame)) => {
-                choices.insert(index, Ok(join_frames(earlier, frame, incremental)));
+        match choices.entry(index) {
+            Entry::Vacant(choice) => _ = choice.insert(frame),
+            Entry::Occupied(mut choice) => {
+                // A choice's first error stands.
+                if let Ok(earlier) = choice.get_mut() {
+                    let earlier = std::mem::take(earlier);
+                    *choice.get_mut() = frame.map(|frame| join_frames(earlier, frame, incremental));
+                }
             }
-            // A choice's first error stands.
-            (Some(Err(error)), _) => _ = choices.insert(index, Err(error)),
-            (_, frame) => _ = choices.insert(index, frame),
         }
     }
     choices.into_values().collect()
@@ -393,7 +396,9 @@ fn join_frames(
     incremental: bool,
 ) -> GenerateResponse {
     if incremental {
-        later.text.insert_str(0, &earlier.text);
+        let mut text = earlier.text;
+        text.push_str(&later.text);
+        later.text = text;
         if let Some(mut ids) = earlier.output_ids {
             ids.ids
                 .extend(later.output_ids.take().unwrap_or_default().ids);

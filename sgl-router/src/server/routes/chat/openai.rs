@@ -4,8 +4,10 @@
 //! The OpenAI response to a request served through the engine's `/generate`.
 
 use crate::proxy::grpc::GrpcResponse;
+use crate::server::error::ApiError;
 use axum::body::Body;
 use axum::http::{header, HeaderValue, Response, StatusCode};
+use axum::response::IntoResponse;
 use bytes::{Bytes, BytesMut};
 use futures::{stream, Stream, StreamExt};
 use serde_json::Value;
@@ -126,12 +128,12 @@ pub(super) async fn respond_grpc(
     let mut responder = responder.take().expect("OpenAI responder");
     // As over HTTP, the status is decided by the first OpenAI chunk.
     let mut first = Vec::new();
-    let mut failed = None;
     let mut ended = false;
-    while first.is_empty() && failed.is_none() && !ended {
+    while first.is_empty() && !ended {
         match outputs.next().await {
             None => (first, ended) = (responder.stream_end(), true),
-            Some(Err(status)) => failed = Some(status),
+            // Nothing was sent yet, so the failure is still the response's status.
+            Some(Err(status)) => return ApiError::UpstreamGrpc(status).into_response(),
             Some(Ok(output)) => match responder.stream_data(output) {
                 Ok(events) => first = events,
                 Err(reply) => return json_response(reply),
@@ -140,7 +142,7 @@ pub(super) async fn respond_grpc(
     }
     // The end of the reply is the engine's `[DONE]`. Dropping an unfinished
     // reply aborts the engine request, as at an abort or error over HTTP.
-    let pending = (!ended && failed.is_none()).then_some((outputs, responder));
+    let pending = (!ended).then_some((outputs, responder));
     let rest = stream::unfold(pending, |pending| async move {
         let (mut outputs, mut responder) = pending?;
         if responder.done() {
@@ -158,9 +160,7 @@ pub(super) async fn respond_grpc(
         Some((stream::iter(events.collect::<Vec<_>>()), pending))
     })
     .flatten();
-    let events = stream::iter(first.into_iter().map(|event| Ok(Bytes::from(event))))
-        .chain(stream::iter(failed.map(Err)))
-        .chain(rest);
+    let events = stream::iter(first.into_iter().map(|event| Ok(Bytes::from(event)))).chain(rest);
     let mut response = Response::new(Body::from_stream(events));
     response.headers_mut().insert(
         header::CONTENT_TYPE,
