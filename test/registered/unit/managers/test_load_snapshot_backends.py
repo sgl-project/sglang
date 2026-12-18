@@ -389,6 +389,7 @@ def build_rust_loads_fixture() -> dict:
             kv_transfer_speed_gb_s=12.5,
             decode_host_pool_blocked=1,
             decode_host_staged_landed_reqs=6,
+            prefill_bootstrap_reserved_reqs=13,
         ),
         queues=QueueMetrics(
             waiting=3, grammar=1, paused=0, retracted=2, prealloc_ready=4
