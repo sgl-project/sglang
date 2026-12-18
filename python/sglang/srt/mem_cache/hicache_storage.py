@@ -955,14 +955,8 @@ class HiCacheStorageFailureInjector(HiCacheStorage):
 
 
 _FILE_PAGE_HASH = re.compile(r"[0-9a-f]{64}(?=[_.])")
-# Match the longest sidecar name first so ".indexer_scale" is not split
-# into ".indexer" and a "_scale..." suffix.
-_FILE_POOL_PATTERN = "|".join(
-    sorted((re.escape(pool.value) for pool in PoolName), key=len, reverse=True)
-)
-_FILE_PAGE_TAIL = re.compile(
-    rf"(?:\.(?:{_FILE_POOL_PATTERN}|window(?:_\d+)?))?(?P<suffix>_.*)"
-)
+_FILE_POOL_NAMES = frozenset(PoolName)
+_FILE_WINDOW_POOL = re.compile(r"window(?:_\d+)?")
 
 
 def _matches_file_page_suffix(stem: str, suffixes: tuple[str, ...]) -> bool:
@@ -970,11 +964,33 @@ def _matches_file_page_suffix(stem: str, suffixes: tuple[str, ...]) -> bool:
     if digest is None:
         # Plain keys may contain underscores, so their boundary is ambiguous.
         return stem.endswith(suffixes)
-    match = _FILE_PAGE_TAIL.fullmatch(stem, digest.end())
-    return match is not None and match["suffix"] in suffixes
+    tail = stem[digest.end() :]
+    if tail.startswith("_"):
+        return tail in suffixes
+    if not tail.endswith(suffixes):
+        return False
+
+    # ".indexer_scale_foo" can mean indexer + scale_foo or indexer_scale + foo.
+    # Check every possible boundary before testing the local suffix. Even a
+    # single writer cannot recover ownership from an ambiguous filename.
+    suffix = None
+    for separator in re.finditer("_", tail):
+        pool = tail[1 : separator.start()]
+        if pool in _FILE_POOL_NAMES or _FILE_WINDOW_POOL.fullmatch(pool):
+            if suffix is not None:
+                return False
+            suffix = tail[separator.start() :]
+    return suffix is not None and suffix in suffixes
 
 
 class HiCacheFile(HiCacheStorage):
+    """Store HiCache pages as individual files.
+
+    Startup skips legacy sidecars with ambiguous pool/model boundaries when
+    seeding the metadata cache and accounting for ``max_size``. Use separate
+    roots for models whose sidecar paths collide on direct lookup.
+    """
+
     def _init_config_suffix(self, storage_config: HiCacheStorageConfig) -> None:
         """Derive the per-deployment key suffix from the storage config."""
         self._unified_suffixes = None
