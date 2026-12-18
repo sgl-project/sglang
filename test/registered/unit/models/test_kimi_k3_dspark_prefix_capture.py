@@ -349,13 +349,20 @@ class TestDSparkCaptureStreamFromDraftConfig(CustomTestCase):
                 entry, spec_name="k31-sparse-verify"
             )
 
-    def test_target_without_stream_choice_warns_when_the_draft_requires_one(self):
-        """A target that cannot select a stream must warn for a Speculators export
-        (implicit prefix) but stay silent for a draft that requires no stream."""
+    def test_target_without_stream_choice_warns_only_for_a_non_prefix_stream(self):
+        """A target that cannot select a stream already captures prefix, so it must
+        stay silent for a Speculators export but warn for an explicit attn_res."""
         model = SimpleNamespace()
         for draft, warns in (
-            ({"model_type": "qwen3", "speculators_model_type": "dspark"}, True),
+            ({"model_type": "qwen3", "speculators_model_type": "dspark"}, False),
             ({"model_type": "qwen3"}, False),
+            (
+                {
+                    "model_type": "qwen3",
+                    "dflash_config": {"aux_hidden_stream": "attn_res"},
+                },
+                True,
+            ),
         ):
             with (
                 self.subTest(draft=draft),

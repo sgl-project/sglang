@@ -55,9 +55,10 @@ def configure_dspark_aux_stream(
     if isinstance(model, _SupportsDSparkAuxStream):
         model.set_dspark_aux_hidden_stream(draft_hf_config)
         return
-    # Drafts that require no particular stream keep the target's own capture silently.
+    # Targets without a setter capture layer outputs, the prefix stream; only another
+    # required stream (an explicit attn_res) goes unserved.
     stream = required_dspark_aux_hidden_stream(draft_hf_config.to_dict())
-    if stream is not None:
+    if stream is not None and stream != "prefix":
         logger.warning(
             "Model %s cannot select a DSPARK aux hidden stream; the draft requires "
             "the %r stream, so its hidden states may not match what it was trained on",
