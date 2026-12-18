@@ -620,7 +620,7 @@ class TestPluginWeightUpdate(_WeightUpdaterManagerTestBase):
 
 class TestReleaseMemoryOccupation(_WeightUpdaterManagerTestBase):
     def test_sync_before_each_pause(self):
-        kv = ["release_queue", "sync", "kv_cache", "flush"]
+        kv = ["release_queue", "scheduler_sync", "sync", "kv_cache", "flush"]
         weights = ["export", "barrier", "sync", "weights"]
         graph = ["sync", "cuda_graph"]
         for tags, expected in (
@@ -653,15 +653,17 @@ class TestReleaseMemoryOccupation(_WeightUpdaterManagerTestBase):
                 ):
                     export.side_effect = lambda model: events.append("export")
                     barrier.side_effect = lambda: events.append("barrier")
-                    for module in (device, release_device):
-                        module.return_value.synchronize.side_effect = lambda: (
-                            events.append("sync")
-                        )
+                    device.return_value.synchronize.side_effect = lambda: events.append(
+                        "sync"
+                    )
+                    release_device.return_value.synchronize.side_effect = lambda: (
+                        events.append("scheduler_sync")
+                    )
                     result = manager.release_memory_occupation(
                         ReleaseMemoryOccupationReqInput(tags=tags)
                     )
                 self.assertTrue(result.success)
-                self.assertEqual(events, expected + ["sync", "barrier"])
+                self.assertEqual(events, expected + ["scheduler_sync", "barrier"])
 
     def test_disabled_saver_delegates_without_sync(self):
         backend = Mock(enabled=False)
