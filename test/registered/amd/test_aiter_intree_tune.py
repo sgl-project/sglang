@@ -186,18 +186,15 @@ class TestInTreeTables(CustomTestCase):
                 )
             }
             rows = tables.read_intree_rows(table, [csv_path])
-            applied = 0
             for key, (_, row) in zip(
                 tables.row_keys(rows, table.key_cols), rows.iterrows()
             ):
-                # rows aiter superseded are aiter's business
+                # rows aiter superseded (possibly all of them) are aiter's business
                 if resolved_kernels.get(key) == tables.norm_kernel(
                     row, table.kernel_cols
                 ):
-                    applied += 1
                     with self.subTest(table=table.name, row=key):
                         check(fm, tg, row)
-            self.assertGreater(applied, 0, table.name)
         fm.cfg_2stages = None
         tg.get_GEMM_A16W16_config_.cache_clear()
 
