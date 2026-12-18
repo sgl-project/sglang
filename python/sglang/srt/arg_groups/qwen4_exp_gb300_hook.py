@@ -793,6 +793,8 @@ _RUBIN_PREFILL_DEFAULTS = {
 # measured PD points (DEP4: tp 4, attn-dp 4, ep 4, V2.3 stack). Q10: the greedy-only draft keys (DRAFT_BF16_TOP1) are
 # not here and the greedy draft fast path stays off. The recipe keeps host, transfer and benchmark settings, except
 # the two PD timeouts and the QPF source dir that the PD decode servers of C940 / C680 / C375 ran with.
+# SGLANG_USE_ATTN_TP_NGRAM stays off: each rank pins its TP shard of the PLE table. A full per-rank table needs the
+# node's shared /dev/shm copy, whose movable pages the GPU gather read back as all-ones (D crash, 12-18).
 _RUBIN_DP_DEFAULTS = {
     "SGLANG_FLASHINFER_TACTIC_PIN_FILE": _RUBIN_DP_MOE_TACTIC_PIN_FILE,
     "FLASHINFER_ROUTING_FORCE_BLOCK_PER_TOKEN": "0",
@@ -1011,7 +1013,6 @@ _RUBIN_DP_DEFAULTS = {
     "SGLANG_SPEC_ROW_ARGMAX": "0",
     "SGLANG_TRTL16_PREALLOC_NO_SYNC": "1",
     "SGLANG_TRTLLM_MOE_SM107_PDL_EP": "1",
-    "SGLANG_USE_ATTN_TP_NGRAM": "1",
     "SGLANG_X_HC_EXTEND_MIN_ROWS": "33",
 }
 

@@ -270,6 +270,13 @@ class TestQwen4ExpRubinEnvDefaults(CustomTestCase):
             declared = getattr(server_args, "_resolved_overrides", [])
             self.assertFalse(any("gc_threshold" in fields for _, fields in declared), declared)
 
+    def test_rubin_pd_decode_keeps_the_ple_table_tp_sharded(self):
+        # Each DEP4 decode rank pins its TP shard of the PLE table; the full per-rank table needs the shared /dev/shm one.
+        env = _rubin_defaults(_pd_server("decode"))
+        self.assertNotIn("SGLANG_USE_ATTN_TP_NGRAM", env)
+        with patch.dict(os.environ, env, clear=True):
+            self.assertFalse(envs.SGLANG_USE_ATTN_TP_NGRAM.get())
+
     def test_rubin_tp1_decode_extra_slots_need_cap1_and_keep_an_explicit_value(self):
         server_args = SimpleNamespace()
         env = _rubin_defaults(_server(1, 2, "decode"), server_args)
