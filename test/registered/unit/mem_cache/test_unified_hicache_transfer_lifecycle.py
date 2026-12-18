@@ -700,8 +700,8 @@ class TestSwaLoadBackReservation(_UnifiedHiCacheCase):
         self.cache.sanity_check()
 
 
-class TestLoadBackAdmission(_UnifiedHiCacheCase):
-    """PrefillAdder load-back admission over the real cache and shared budget."""
+class _LoadBackCase(_UnifiedHiCacheCase):
+    """Admits a request that matches host-only KV, as the scheduler does."""
 
     def _adder(self, num_mixed_decode_tokens: int = 0):
         running = mock.MagicMock()
@@ -762,6 +762,10 @@ class TestLoadBackAdmission(_UnifiedHiCacheCase):
             core.get_component_host_lock_ref(node, FULL),
             core.get_component_host_lock_ref(node, self.window_slot),
         )
+
+
+class TestLoadBackAdmission(_LoadBackCase):
+    """PrefillAdder load-back admission over the real cache and shared budget."""
 
     def _host_pressure(self):
         """A host-only match, a host pool with almost no room, and an unbacked
@@ -1037,6 +1041,228 @@ class TestLoadBackAdmission(_UnifiedHiCacheCase):
             )
         self.assertEqual(self.allocator.verify_byte_accounting(), [])
         self.cache.sanity_check()
+
+
+class TestCapturedRowsFollowTheKv(_LoadBackCase):
+    """Routed-experts rows are indexed by device KV slot; HiCache moves the KV between
+    device and host slots, so the rows must move with it (R3 routing replay)."""
+
+    LAYERS, TOPK = 2, 3
+
+    def setUp(self):
+        super().setUp()
+        # Indexed by token id, which tops out below the allocator's whole range.
+        buffer = torch.zeros((4096, self.LAYERS, self.TOPK), dtype=torch.int32)
+        self.capturer = SimpleNamespace(
+            host_cache=SimpleNamespace(
+                buffer=buffer,
+                num_layers=self.LAYERS,
+                topk_size=self.TOPK,
+                name="routed_experts",
+            )
+        )
+        for target, value in (
+            (
+                "sglang.srt.state_capturer.routed_experts.get_global_experts_capturer",
+                self.capturer,
+            ),
+            (
+                "sglang.srt.state_capturer.indexer_topk.get_global_indexer_capturer",
+                None,
+            ),
+        ):
+            patcher = mock.patch(target, return_value=value)
+            patcher.start()
+            self.addCleanup(patcher.stop)
+
+    def _routing(self, ids, seed):
+        g = torch.Generator().manual_seed(seed)
+        rows = torch.randint(
+            1,
+            1 << 20,
+            (len(ids), self.LAYERS, self.TOPK),
+            generator=g,
+            dtype=torch.int32,
+        )
+        self.capturer.host_cache.buffer[ids.to(torch.int64)] = rows
+        return rows
+
+    def _host_only(self, write_policy):
+        """A node with routing, backed up and evicted from the device; its device
+        slots then serve another request, which overwrites their routing."""
+        self._cache(write_policy=write_policy, tokens=64)
+        tokens = list(range(1, 17))
+        # The forward writes the routing before the node is inserted (and, under
+        # write-through, backed up).
+        ids = self.allocator.alloc(len(tokens))
+        self.rows.seed(ids, 100)
+        routing = self._routing(ids, seed=1)
+        self.cache.insert(InsertParams(key=RadixKey(array("q", tokens)), value=ids))
+        if write_policy == "write_through":
+            self.cache.flush_pending_backups()
+            self.cache.writing_check()
+        self.cache.evict(EvictParams(num_tokens=len(tokens)))
+        self.capturer.host_cache.buffer[ids.to(torch.int64)] = -1
+        return tokens, routing
+
+    def _load_back(self, tokens):
+        req = self._request(tokens + list(range(17, 25)))
+        verdict = self._adder().add_one_req(
+            req, has_chunked_req=False, truncation_align_size=None
+        )
+        self.assertIs(verdict, AddReqResult.CONTINUE)
+        self.cache.ready_to_load_host_cache()
+        self.cache.loading_check()
+        return req
+
+    def test_the_carry_store_is_allocated_with_the_host_pool(self):
+        self._cache(write_policy="write_through", tokens=64)
+
+        store = self.capturer._hicache_carry.store
+        self.assertEqual(store.shape[0], self.controller.mem_pool_host.size)
+
+    def test_a_host_hit_loads_the_routing_its_tokens_produced(self):
+        for write_policy in ("write_back", "write_through"):
+            with self.subTest(write_policy=write_policy):
+                tokens, routing = self._host_only(write_policy)
+
+                req = self._load_back(tokens)
+
+                loaded = self.cache.prefix_device_indices(req)[: len(tokens)]
+                self.assertTrue(
+                    torch.equal(
+                        self.capturer.host_cache.buffer[loaded.to(torch.int64)], routing
+                    )
+                )
+                self.cache.sanity_check()
+
+    def test_a_failed_on_allocated_queues_no_write_and_returns_the_host_slots(self):
+        self._cache(write_policy="write_through", tokens=64)
+        ids = self.allocator.alloc(2 * PAGE)
+        host = self.controller.mem_pool_host
+        free_before, queued_before = (
+            host.available_size(),
+            len(self.controller.write_queue),
+        )
+
+        def carry(host_indices):
+            raise RuntimeError("carry failed")
+
+        with self.assertRaisesRegex(RuntimeError, "carry failed"):
+            self.controller.write(device_indices=ids, on_allocated=carry)
+
+        self.assertEqual(host.available_size(), free_before)
+        self.assertEqual(len(self.controller.write_queue), queued_before)
+        self.allocator.free(ids)
+
+    def test_a_failed_carry_load_frees_the_rows_and_leaves_no_lock(self):
+        tokens, _ = self._host_only("write_back")
+        req = self._request(tokens + list(range(17, 25)))
+        node = req.best_match_node
+        locks_before = self._locks(node)
+        free_before = self.allocator.full_available_size()
+
+        with mock.patch(
+            "sglang.srt.state_capturer.hicache_carry.load",
+            side_effect=RuntimeError("carry failed"),
+        ):
+            with self.assertRaisesRegex(RuntimeError, "carry failed"):
+                self._adder().add_one_req(
+                    req, has_chunked_req=False, truncation_align_size=None
+                )
+
+        self.assertEqual(self._locks(node), locks_before)
+        self.assertEqual(self.allocator.full_available_size(), free_before)
+        self.assertFalse(self.controller.load_queue)
+        self.assertEqual(self.allocator.verify_byte_accounting(), [])
+        self.cache.sanity_check()
+
+    def _finished(self, prompt, output, ids):
+        """A request whose stop token's slot was committed by the overlap overshoot."""
+        tokens = prompt + output
+        (row,) = self.req_to_token_pool.alloc_rows(1)
+        self.req_to_token_pool.req_to_token[row, : len(ids)] = ids
+        req = mock.MagicMock(spec=Req)
+        req.rid = "finished"
+        req.extra_key = req.cache_salt = req.session_id = req.session = None
+        req.kv_rotation_base = None
+        req.priority = 0
+        req.skip_radix_cache_insert = False
+        req.swa_branching_seqlen = None
+        req.lock = None
+        req.origin_input_ids = array("q", prompt)
+        req.output_ids = array("q", output)
+        req.output_ids_through_stop = array("q", output)
+        req.full_untruncated_fill_ids = array("q", tokens)
+        req.extend_end = len(tokens)
+        req.get_fill_ids.return_value = array("q", tokens)
+        req.finished.return_value = True
+        req.finished_reason = "stop"
+        req.owned_kv_len.return_value = len(ids)
+        req.kv = ReqKvInfo(
+            req_pool_idx=row,
+            kv_committed_len=len(ids),
+            kv_allocated_len=len(ids),
+            cache_protected_len=0,
+            mamba_pool_idx=None,
+        )
+        return req
+
+    def test_a_finished_requests_stop_token_page_is_not_backed_up(self):
+        """Overlap forwards the stop token once more and commits its slot before that
+        forward writes its routing. A page ending in the stop token is left out of the
+        finish checkpoint, so write-through never backs up its unwritten row."""
+        from sglang.srt.mem_cache.common import release_kv_cache
+
+        self._cache(write_policy="write_through", tokens=64)
+        prompt, output = list(range(1, 6)), list(range(6, 9))  # 8 tokens, 2 pages
+        ids = self.allocator.alloc(len(prompt) + len(output))
+        self.rows.seed(ids, 100)
+        self._routing(ids[:-1], seed=3)  # the stop token's row is not written yet
+
+        # The request-row registry is the scheduler's; the tree's checkpoint is the subject.
+        with mock.patch("sglang.srt.mem_cache.common.kv_storage_of"):
+            release_kv_cache(
+                self._finished(prompt, output, ids), self.cache, checkpoint=True
+            )
+        self.cache.flush_pending_backups()
+        self.cache.writing_check()
+
+        match = self._match(prompt + output)
+        self.assertEqual(match.device_prefix_len, PAGE)
+        self.assertEqual(self.allocator.verify_byte_accounting(), [])
+        self.cache.sanity_check()
+
+    def test_a_retracted_requests_routing_comes_back_with_its_kv(self):
+        self._cache(write_policy="write_through", tokens=64)
+        seqlen = 2 * PAGE + 1
+        ids = self.allocator.alloc(seqlen - 1)
+        self.req_to_token_pool.req_to_token[0, : len(ids)] = ids
+        req = SimpleNamespace(
+            rid="retracted",
+            seqlen=seqlen,
+            kv=ReqKvInfo(cache_protected_len=0, mamba_pool_idx=None),
+        )
+        req.kv.req_pool_idx = 0
+        routing = self._routing(ids, seed=2)
+
+        backup = self.cache.backup_kv_cache(req)
+        self.assertIsNotNone(backup)
+        self.allocator.free(ids)
+        self.capturer.host_cache.buffer[ids.to(torch.int64)] = -1
+        holder = self.allocator.alloc(
+            len(ids)
+        )  # the old slots, taken by another request
+        new_ids = self.allocator.alloc(len(ids))
+        self.req_to_token_pool.req_to_token[0, : len(new_ids)] = new_ids
+        self.cache.restore_kv_cache(req, backup)
+
+        self.assertTrue(
+            torch.equal(
+                self.capturer.host_cache.buffer[new_ids.to(torch.int64)], routing
+            )
+        )
+        self.allocator.free(holder)
 
 
 class TestWritePolicySwitch(_UnifiedHiCacheCase):

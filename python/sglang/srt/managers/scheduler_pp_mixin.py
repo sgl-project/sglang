@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import dataclasses
 import logging
 import time
 from collections import defaultdict, deque
@@ -54,6 +55,7 @@ from sglang.srt.sampling.sampling_observer_pp import (
     add_auxiliary_output_to_pp_tensors,
     pop_auxiliary_output_from_pp_tensors,
 )
+from sglang.srt.state_capturer.base import TopkCaptureOutput
 from sglang.srt.state_capturer.routed_experts import (
     PP_ROUTED_EXPERTS_KEY,
     returned_routed_experts_output,
@@ -135,11 +137,19 @@ def _pp_can_skip_output_comm(batch: ScheduleBatch) -> bool:
     )
 
 
-def _pp_routed_experts_slots(result: GenerationBatchResult) -> Optional[torch.Tensor]:
+def _pp_routed_experts_source(
+    result: GenerationBatchResult,
+) -> Optional[TopkCaptureOutput]:
+    """This stage's routed-experts output, kept for the output that comes back:
+    its slots say where the returned rows belong, and its HiCache carry id passes
+    to the returned output, which is the one that writes them."""
     output = result.routed_experts_output
     if output is None or output.host_cache is None:
         return None
-    return output.out_cache_loc
+    # Only the slots and the carry id: the rows come back from the last stage.
+    return dataclasses.replace(
+        output, topk=None, carry_output_id=output.take_carry_output_id()
+    )
 
 
 def _pp_snapshot_forward_batch(batch: ScheduleBatch) -> Optional[ScheduleBatch]:
@@ -179,8 +189,9 @@ class PPBatchMetadata:
     verify_out_cache_loc: Optional[torch.Tensor] = None
     # Rank-local; never sent over the wire.
     fpm_timing: Optional[FpmTiming] = None
-    # First stage only: where the routed experts that come back belong.
-    routed_experts_slots: Optional[torch.Tensor] = None
+    # First stage only: the output whose slots the routed experts that come back
+    # are written to, and whose HiCache carry id the returned output takes over.
+    routed_experts_source: Optional[TopkCaptureOutput] = None
     # The step's launch record, which its processed result carries.
     forward_launch: Optional[ForwardLaunch] = None
     # Rank-local: the unified pool's record of this forward, retired when its
@@ -1707,7 +1718,7 @@ class SchedulerPPMixin:
             can_run_cuda_graph=mb_metadata.can_run_cuda_graph,
             fpm_timing=mb_metadata.fpm_timing,
             routed_experts_output=returned_routed_experts_output(
-                rows=routed_experts_rows, slots=mb_metadata.routed_experts_slots
+                rows=routed_experts_rows, source=mb_metadata.routed_experts_source
             ),
             forward_launch=mb_metadata.forward_launch,
             unified_forward_done=mb_metadata.unified_forward_done,
@@ -2275,7 +2286,7 @@ class SchedulerPPMixin:
                     fwd_batch=_pp_snapshot_forward_batch(cur_batch),
                     verify_out_cache_loc=result.spec_verify_out_cache_loc,
                     fpm_timing=result.fpm_timing,
-                    routed_experts_slots=_pp_routed_experts_slots(result),
+                    routed_experts_source=_pp_routed_experts_source(result),
                     forward_launch=result.forward_launch,
                     unified_forward_done=result.unified_forward_done,
                     forward_done=event,

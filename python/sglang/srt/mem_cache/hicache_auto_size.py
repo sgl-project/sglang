@@ -90,6 +90,18 @@ def _draft_bytes(target, draft) -> int:
     return total
 
 
+def _carry_bytes(params: CacheInitParams) -> int:
+    """The routing carry keeps one row per host KV slot, so it scales like the KV."""
+    from sglang.srt.state_capturer import hicache_carry
+
+    per_token = hicache_carry.host_bytes_per_token()
+    if not per_token:
+        return 0
+    allocator = params.token_to_kv_pool_allocator
+    tokens = getattr(allocator, "size_full", None)
+    return per_token * (allocator.size if tokens is None else tokens)
+
+
 def _estimate_hicache_bytes(
     params: CacheInitParams, draft_plan: HiCacheDraftPlan | None
 ) -> int:
@@ -101,7 +113,7 @@ def _estimate_hicache_bytes(
             f"HiCache auto-sizing does not support {type(pool).__name__}; "
             "set --hicache-ratio or --hicache-size explicitly."
         )
-    total = _pool_bytes(pool)
+    total = _pool_bytes(pool) + _carry_bytes(params)
     if params.req_to_token_pool.holds_state_slots:
         total += _leaf_bytes(params.token_to_kv_pool_allocator.state.pool)
     drafts = params.mtp_draft_device_pools

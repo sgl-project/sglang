@@ -145,6 +145,7 @@ from sglang.srt.runtime_context import (
     get_parallel,
 )
 from sglang.srt.session.streaming_session import StreamingSession, is_virtual_node
+from sglang.srt.state_capturer import hicache_carry
 from sglang.srt.utils.common import ceil_align
 from sglang.srt.utils.device import get_device_module
 from sglang.srt.utils.poll_timer import PollTimer
@@ -731,6 +732,8 @@ class UnifiedRadixCache(BasePrefixCache):
         # Tag HiCache enablement on the TreeCore.
         if self.cache_controller is not None:
             self.tree_core.set_hicache_enabled()
+            # Up front and checked against free host memory, not on first backup.
+            hicache_carry.allocate(self.cache_controller.mem_pool_host.size)
             if self.supports_swa():
                 swa = self.component_of(TREE_WINDOW)
                 self.tree_core.has_swa_host_pool = swa._swa_kv_pool_host is not None
@@ -2480,6 +2483,9 @@ class UnifiedRadixCache(BasePrefixCache):
             copy_events = self._copy_retraction_backup(
                 operation, num_tokens=req.seqlen - 1
             )
+            hicache_carry.backup(
+                device_indices, host_indices, self.cache_controller.mem_pool_host.size
+            )
         except Exception:
             self.discard_kv_cache_backup(backup)
             raise
@@ -2633,6 +2639,7 @@ class UnifiedRadixCache(BasePrefixCache):
             kv_host_indices=backup.host_indices,
         )
         assert resolved is not None or not restored_transfers
+        hicache_carry.load(backup.host_indices, device_indices)
 
         operation = CacheOperation(
             backup.host_indices,
@@ -2897,6 +2904,9 @@ class UnifiedRadixCache(BasePrefixCache):
             node_id=node_id,
             extra_pools=aux_xfers or None,
             flush=False,
+            on_allocated=lambda host_indices: hicache_carry.backup(
+                device_value, host_indices, self.cache_controller.mem_pool_host.size
+            ),
             **optional_kwargs,
         )
 
@@ -3051,13 +3061,20 @@ class UnifiedRadixCache(BasePrefixCache):
         # Load H→D
         aux_xfers = [x for xfers in comp_xfers.values() for x in xfers]
         aux_xfers.extend(sidecar_xfers)
-        device_indices = self.cache_controller.load(
-            host_indices=kv_xfer.host_indices,
-            node_id=node_id,
-            extra_pools=aux_xfers or None,
-        )
-
-        self.dec_lock_ref(node_id, ancestor_lock_params)
+        try:
+            device_indices = self.cache_controller.load(
+                host_indices=kv_xfer.host_indices,
+                node_id=node_id,
+                extra_pools=aux_xfers or None,
+                on_allocated=lambda device: hicache_carry.load(
+                    kv_xfer.host_indices, device
+                ),
+            )
+        except Exception:
+            self.dec_host_lock_ref(node_id, host_anchor_params)
+            raise
+        finally:
+            self.dec_lock_ref(node_id, ancestor_lock_params)
         if device_indices is None:
             self.dec_host_lock_ref(node_id, host_anchor_params)
             return False

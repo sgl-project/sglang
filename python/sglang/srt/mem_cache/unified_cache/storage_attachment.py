@@ -24,6 +24,7 @@ from sglang.srt.observability.metrics_collector import (
     StorageMetricsCollector,
     resolve_collector_class,
 )
+from sglang.srt.state_capturer import hicache_carry
 
 if TYPE_CHECKING:
     from sglang.srt.mem_cache.unified_radix_cache import UnifiedRadixCache
@@ -92,6 +93,12 @@ class StorageAttachment:
                 False,
                 "HiCache is not initialized (no cache controller); "
                 "launch with --enable-hierarchical-cache to attach a backend.",
+            )
+        if hicache_carry.capture_enabled():
+            return (
+                False,
+                "--enable-return-routed-experts and --enable-return-indexer-topk "
+                "do not support a HiCache storage backend.",
             )
 
         # Write-back can retain auxiliary host rows without FULL, or backed

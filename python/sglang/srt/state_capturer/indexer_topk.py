@@ -19,6 +19,7 @@ from sglang.srt.runtime_context import (
     get_schedule,
     is_scheduler_io_rank,
 )
+from sglang.srt.state_capturer import hicache_carry
 from sglang.srt.state_capturer.base import BaseTopkCapturer
 from sglang.srt.utils.device import is_hip
 
@@ -109,6 +110,8 @@ def set_global_indexer_capturer(capturer: Optional[IndexerTopkCapturer]):
 
 
 def destroy_global_indexer_capturer():
+    # Its in-flight outputs will never be finalized.
+    hicache_carry.reset()
     if (capturer := get_resources().indexer_capturer) is not None:
         capturer.destroy()
     get_resources().indexer_capturer = None

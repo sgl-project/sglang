@@ -31,6 +31,7 @@ from sglang.srt.runtime_context import (
     get_schedule,
     is_scheduler_io_rank,
 )
+from sglang.srt.state_capturer import hicache_carry
 from sglang.srt.state_capturer.base import BaseTopkCapturer, TopkCaptureOutput
 from sglang.srt.state_capturer.routed_experts_codec import (
     ZSTD,
@@ -291,16 +292,18 @@ def merge_relayed_routed_experts(
 def returned_routed_experts_output(
     *,
     rows: Optional[torch.Tensor],
-    slots: Optional[torch.Tensor],
+    source: Optional[TopkCaptureOutput],
 ) -> Optional[TopkCaptureOutput]:
-    """Rows the last pipeline stage sent back, at the KV slots the first stage
-    recorded at launch; only the rank with the host cache records slots."""
-    if slots is None:
+    """Rows the last pipeline stage sent back, at the KV slots the first stage's
+    ``source`` output recorded at launch; only the rank with the host cache keeps
+    a source. The returned output takes over its HiCache carry id."""
+    if source is None:
         return None
     output = TopkCaptureOutput(
-        out_cache_loc=slots,
+        out_cache_loc=source.out_cache_loc,
         topk=rows,
         host_cache=get_global_experts_capturer().host_cache,
+        carry_output_id=source.take_carry_output_id(),
     )
     output.map_device_tensors(async_d2h)
     return output
@@ -317,6 +320,8 @@ def set_global_experts_capturer(capturer: Optional[RoutedExpertsCapturer]):
 
 
 def destroy_global_experts_capturer():
+    # Its in-flight outputs will never be finalized.
+    hicache_carry.reset()
     if (capturer := get_resources().experts_capturer) is not None:
         capturer.destroy()
     get_resources().experts_capturer = None
