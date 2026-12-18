@@ -981,7 +981,15 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
         can_retract = (
             bool(running)
             and get_disagg().disaggregation_decode_retraction_backup == "cpu_tensor"
-            and (allocator.state is None or allocator.state.backs_up_state)
+            # An in-flight forward can advance recurrent state past the
+            # last token that resume will replay.
+            and (
+                allocator.state is None
+                or (
+                    allocator.state.backs_up_state
+                    and not get_schedule().launches_before_result
+                )
+            )
             and not retraction_needs_rebootstrap(allocator)
             and all(
                 req.input_embeds is None

@@ -28,7 +28,7 @@ from sglang.srt.managers.scheduler_components.request_list import (
     ListKind,
     move,
 )
-from sglang.srt.runtime_context import get_disagg, publish, reset_context
+from sglang.srt.runtime_context import get_disagg, get_schedule, publish, reset_context
 from sglang.srt.server_args import ServerArgs
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.scheduler_test_utils import FakeReq, decode_queue, leaving_retirer
@@ -546,8 +546,13 @@ class TestDeferredDestinationPublish(CustomTestCase):
         self.assertEqual(queue.move_preallocated(dst), ([second], []))
 
     def test_growth_follows_live_owners_and_safe_retraction(self):
-        from sglang.test.unified_allocator_fixtures import build_swa_pool
+        from sglang.test.unified_allocator_fixtures import (
+            build_mamba_pool,
+            build_swa_pool,
+            setup_allocator_context,
+        )
 
+        setup_allocator_context()
         candidate = _decode_req(_PollingReceiver())
         queue = _deferring_queue([candidate])
         queue.token_to_kv_pool_allocator = build_swa_pool(page_size=4)
@@ -575,11 +580,17 @@ class TestDeferredDestinationPublish(CustomTestCase):
             disaggregation_decode_retraction_backup="cpu_tensor"
         ):
             self.assertEqual(pending(), 24)
-            candidate.req.input_embeds = [[1.0]]
-            self.assertEqual(pending(), 84)
-            runners[-1].kv.req_pool_idx = None
-            runners[-1].kv.mark_kv_released()
-            self.assertEqual(pending(), 56)
+            _, queue.token_to_kv_pool_allocator = build_mamba_pool(page_size=4)
+            with get_schedule().override(launches_before_result=True):
+                self.assertEqual(pending(), 84)
+            with get_schedule().override(launches_before_result=False):
+                self.assertEqual(pending(), 24)
+
+                candidate.req.input_embeds = [[1.0]]
+                self.assertEqual(pending(), 84)
+                runners[-1].kv.req_pool_idx = None
+                runners[-1].kv.mark_kv_released()
+                self.assertEqual(pending(), 56)
 
     def test_prebuilt_reserve_cannot_discount_a_shared_request(self):
         """A negative prebuilt reserve could admit a request larger than the pool."""

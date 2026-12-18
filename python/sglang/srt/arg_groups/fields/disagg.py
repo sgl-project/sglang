@@ -136,7 +136,9 @@ class Disagg(msgspec.Struct):
     ] = None
     num_reserved_decode_tokens: A[
         int,
-        "Number of decode tokens that will have memory reserved when adding new request to the running batch.",
+        "Decode tokens reserved per request with fixed PD admission. "
+        "Separate pools use this value. Unified pools that reserve remaining "
+        "decode demand ignore it, even when set explicitly.",
     ] = 512
     disaggregation_decode_extra_slots: A[
         Optional[int],
