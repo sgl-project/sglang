@@ -754,9 +754,20 @@ class Qwen2MoeSparseMoeBlock(nn.Module):
         return True
 
     def _forward_shared_experts(
-        self, hidden_states: torch.Tensor, apply_gate: bool = True
+        self, hidden_states: torch.Tensor, apply_gate: bool = True, fold_gate_x=None
     ):
         shared_output = None
+        if fold_gate_x is not None:  # BF16_COMBINE=2: sigmoid(x . w_gate) folded into the SwiGLU (gated output)
+            from sglang.srt.layers.moe.moe_runner.nvfp4_cute_prefill_trtllm import gated_silu_mul
+
+            if self._mrg_gu is not None:
+                gu, self._mrg_gu = self._mrg_gu.contiguous(), None
+            else:
+                gu, _ = self.shared_expert.gate_up_proj(hidden_states)
+            shared_output, _ = self.shared_expert.down_proj(
+                gated_silu_mul(gu, fold_gate_x.contiguous(), self.shared_expert_gate.weight.squeeze(0))
+            )
+            return shared_output
         if self.shared_expert is not None:
             if self._mrg_gu is not None:
                 # Strided slice of the merged router+gate_up GEMM; act needs contiguous.
@@ -1079,6 +1090,45 @@ class Qwen2MoeSparseMoeBlock(nn.Module):
             shared_output,
         )
 
+    def _q38_bf16_combine_mode(self, hidden_states, fused_finalize, ordered_finalize_sink) -> str:
+        """SGLANG_Q38_MOE_PREFILL_BF16_COMBINE (ROOFP M1, Q11) for this call: "", "1" or "2" (see the runner)."""
+        if not (
+            fused_finalize
+            and ordered_finalize_sink is None
+            and self.tp_size == 1
+            and self.shared_expert is not None
+            and not _SGLANG_EXPERIMENTAL_LORA_OPTI
+        ):
+            return ""
+        from sglang.srt.layers.moe.moe_runner import nvfp4_cute_prefill_trtllm as ncpt
+
+        mode = ncpt.bf16_combine_wanted(hidden_states.shape[0])
+        if mode == "2" and (
+            self.shared_expert._enable_silu_fp4_quant_fusion or not hasattr(self.shared_expert, "gate_up_proj")
+        ):
+            mode = "1"
+        return mode
+
+    def _q38_arm_bf16_combine(self, mode, hidden_states, shared_output, stream):
+        """The gated shared output (mode 1: an init pass here; mode 2: already gated) becomes the routed GEMM2's
+        BF16 reduce target, handed over with an event on the shared stream."""
+        if not mode:
+            return
+        from sglang.srt.layers.moe.moe_runner import nvfp4_cute_prefill_trtllm as ncpt
+
+        out = shared_output
+        if mode == "1":
+            out = fused_gate_sigmoid_mul(hidden_states, self.shared_expert_gate.weight.squeeze(0), shared_output)
+        ready = torch.cuda.Event()
+        ready.record(stream)
+        ncpt.arm_bf16_combine(out, ready)
+
+    @staticmethod
+    def _q38_bf16_combined() -> bool:
+        from sglang.srt.layers.moe.moe_runner import nvfp4_cute_prefill_trtllm as ncpt
+
+        return ncpt.disarm_bf16_combine()
+
     # Import-time selection keeps the disabled entry and launch body stock.
     if _Q38C_EXTEND_PATH:
         def forward_normal_dual_stream(
@@ -1166,10 +1216,14 @@ class Qwen2MoeSparseMoeBlock(nn.Module):
                     or _extend_fused_finalize_gate(hidden_states.shape[0])
                 )
             )
+            bf16_combine = self._q38_bf16_combine_mode(
+                hidden_states, fused_finalize, ordered_finalize_sink
+            )
             shared_output = (
                 self._forward_shared_experts(
                     self._shared_expert_input(hidden_states),
                     apply_gate=not use_fused_gate,
+                    fold_gate_x=hidden_states if bf16_combine == "2" else None,
                 )
                 if self.shared_expert is not None
                 else None
@@ -1190,6 +1244,7 @@ class Qwen2MoeSparseMoeBlock(nn.Module):
                     stage_shared_expert_add(shared_output, current_stream)
                     staged = True
             # ===== END TO BE REFACTORED ====
+            self._q38_arm_bf16_combine(bf16_combine, hidden_states, shared_output, current_stream)
 
             with torch.cuda.stream(self.alt_stream):
                 if ordered_finalize_sink is not None:
@@ -1212,6 +1267,8 @@ class Qwen2MoeSparseMoeBlock(nn.Module):
                     )
 
             current_stream.wait_stream(self.alt_stream)
+            if bf16_combine and self._q38_bf16_combined():
+                return router_output, None
 
             if fused_finalize and not isinstance(router_output, torch.Tensor):
                 for tensor in (
@@ -1220,15 +1277,20 @@ class Qwen2MoeSparseMoeBlock(nn.Module):
                     router_output.expanded_idx_to_permuted_idx,
                 ):
                     tensor.record_stream(current_stream)
+                # BF16_COMBINE=2 not consumed (another runner ran): shared_output is already gated, so the finalize
+                # takes a zero shared term and the gated output is added after.
+                folded = bf16_combine == "2"
                 final_hidden_states = fused_moe_finalize_gate_sigmoid_mul_add(
                     hidden_states,
                     self.shared_expert_gate.weight.squeeze(0),
-                    shared_output,
+                    torch.zeros_like(shared_output) if folded else shared_output,
                     router_output.gemm2_out,
                     router_output.expanded_idx_to_permuted_idx,
                     router_output.expert_weights,
                     max_registers=_fused_finalize_max_registers(hidden_states.shape[0]),
                 )
+                if folded:
+                    final_hidden_states += shared_output
                 return final_hidden_states, None
 
             if staged and unstage_shared_expert_add() is None:
@@ -1317,10 +1379,14 @@ class Qwen2MoeSparseMoeBlock(nn.Module):
                 and self.shared_expert is not None
                 and hidden_states.shape[0] <= _FUSED_FINALIZE_GATE_MAX_TOKENS
             )
+            bf16_combine = self._q38_bf16_combine_mode(
+                hidden_states, fused_finalize, ordered_finalize_sink
+            )
             shared_output = (
                 self._forward_shared_experts(
                     self._shared_expert_input(hidden_states),
                     apply_gate=not use_fused_gate,
+                    fold_gate_x=hidden_states if bf16_combine == "2" else None,
                 )
                 if self.shared_expert is not None
                 else None
@@ -1341,6 +1407,7 @@ class Qwen2MoeSparseMoeBlock(nn.Module):
                     stage_shared_expert_add(shared_output, current_stream)
                     staged = True
             # ===== END TO BE REFACTORED ====
+            self._q38_arm_bf16_combine(bf16_combine, hidden_states, shared_output, current_stream)
 
             with torch.cuda.stream(self.alt_stream):
                 if ordered_finalize_sink is not None:
@@ -1363,6 +1430,8 @@ class Qwen2MoeSparseMoeBlock(nn.Module):
                     )
 
             current_stream.wait_stream(self.alt_stream)
+            if bf16_combine and self._q38_bf16_combined():
+                return router_output, None
 
             if fused_finalize and not isinstance(router_output, torch.Tensor):
                 for tensor in (
@@ -1371,14 +1440,19 @@ class Qwen2MoeSparseMoeBlock(nn.Module):
                     router_output.expanded_idx_to_permuted_idx,
                 ):
                     tensor.record_stream(current_stream)
+                # BF16_COMBINE=2 not consumed (another runner ran): shared_output is already gated, so the finalize
+                # takes a zero shared term and the gated output is added after.
+                folded = bf16_combine == "2"
                 final_hidden_states = fused_moe_finalize_gate_sigmoid_mul_add(
                     hidden_states,
                     self.shared_expert_gate.weight.squeeze(0),
-                    shared_output,
+                    torch.zeros_like(shared_output) if folded else shared_output,
                     router_output.gemm2_out,
                     router_output.expanded_idx_to_permuted_idx,
                     router_output.expert_weights,
                 )
+                if folded:
+                    final_hidden_states += shared_output
                 return final_hidden_states, None
 
             if staged and unstage_shared_expert_add() is None:
