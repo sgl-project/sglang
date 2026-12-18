@@ -422,10 +422,10 @@ class TestBiasedGroupedTopK(CustomTestCase):
 
 
 class TestMoEGateFp32LogitsXPU(CustomTestCase):
-    """MoEGate with bf16 weights must return fp32 router logits on XPU; bf16 logits
-    tie near-equal experts and flip top-k."""
+    """MoEGate with bf16 or fp16 weights must return fp32 router logits on XPU;
+    half-precision logits tie near-equal experts and flip top-k."""
 
-    def test_bf16_gate_returns_fp32_logits(self):
+    def test_half_precision_gate_returns_fp32_logits(self):
         from types import SimpleNamespace
 
         from sglang.srt.models.deepseek_v2 import MoEGate
@@ -435,23 +435,24 @@ class TestMoEGateFp32LogitsXPU(CustomTestCase):
         config = SimpleNamespace(
             n_routed_experts=num_experts, hidden_size=hidden, topk_method="noaux_tc"
         )
-        gate = MoEGate(config=config, quant_config=None)
-        weight = torch.randn(num_experts, hidden, device=device) * 0.01
-        # x has 1.0 in its first two columns, so experts 0 and 1 score 1 + 2^-9 and 1.0:
-        # distinct in fp32, equal after bf16 rounding (bf16 spacing at 1.0 is 2^-7).
-        weight[:2, :2] = torch.tensor([[1.0, 2.0**-9], [1.0, 0.0]], device=device)
-        gate.weight = torch.nn.Parameter(weight.to(torch.bfloat16), requires_grad=False)
+        # Score gap between experts 0 and 1, below the dtype's spacing at 1.0
+        # (bf16 2^-7, fp16 2^-10): distinct in fp32, tied after rounding.
+        for dtype, gap in ((torch.bfloat16, 2.0**-9), (torch.float16, 2.0**-12)):
+            gate = MoEGate(config=config, quant_config=None)
+            weight = torch.randn(num_experts, hidden, device=device) * 0.01
+            weight[:2, :2] = torch.tensor([[1.0, gap], [1.0, 0.0]], device=device)
+            gate.weight = torch.nn.Parameter(weight.to(dtype), requires_grad=False)
 
-        for num_tokens in (1, 64):
-            x = torch.zeros(num_tokens, hidden, dtype=torch.bfloat16, device=device)
-            x[:, :2] = 1.0
-            with get_context().override_server_args():
-                logits = gate(x)
-            self.assertEqual(logits.dtype, torch.float32)
-            ref = x.float() @ gate.weight.float().t()
-            torch.testing.assert_close(logits, ref, rtol=1e-5, atol=1e-5)
-            self.assertTrue(bool((logits[:, 0] > logits[:, 1]).all()))
-            self.assertTrue(bool((logits.topk(1, dim=-1).indices == 0).all()))
+            for num_tokens in (1, 64):
+                x = torch.zeros(num_tokens, hidden, dtype=dtype, device=device)
+                x[:, :2] = 1.0
+                with get_context().override_server_args():
+                    logits = gate(x)
+                self.assertEqual(logits.dtype, torch.float32)
+                ref = x.float() @ gate.weight.float().t()
+                torch.testing.assert_close(logits, ref, rtol=1e-5, atol=1e-5)
+                self.assertTrue(bool((logits[:, 0] > logits[:, 1]).all()))
+                self.assertTrue(bool((logits.topk(1, dim=-1).indices == 0).all()))
 
 
 if __name__ == "__main__":
