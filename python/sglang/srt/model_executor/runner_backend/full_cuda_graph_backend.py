@@ -18,7 +18,7 @@ torch.cuda.CUDAGraph per shape.
 from __future__ import annotations
 
 import logging
-from contextlib import AbstractContextManager, contextmanager
+from contextlib import AbstractContextManager, contextmanager, nullcontext
 from functools import partial
 from typing import TYPE_CHECKING, Any, Callable, Dict, Optional
 
@@ -266,6 +266,7 @@ class FullCudaGraphBackend(BaseGraphBackend):
         with (
             graph_pool_capture_scope(),
             graph_ctx(cuda_graph=graph, pool=self._pool, stream=self._capture_stream),
+            SKIPPABLE.capturing() if keep_graph else nullcontext(),
         ):
             self._precarve.mint()
             out = forward_fn()

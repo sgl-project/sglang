@@ -121,12 +121,36 @@ class DsparkDraftSampler:
         self._tp_sync = tp_sync
         self.sampling_params_table = sampling_params_table
         self._force_greedy = ForceGreedy(device)
-        self.params = (
-            buffers.params
-            if buffers is not None
-            else _make_draft_params(self.max_bs, device)
-        )
-        adopted = None if buffers is None or greedy_draft else buffers.step_logits
+        adopted = None
+        if buffers is None:
+            self.params = _make_draft_params(self.max_bs, device)
+        else:
+            assert buffers.greedy_draft == greedy_draft, "Draft buffer mode mismatch"
+            self.params = buffers.params
+            for name, tensor, dtype in (
+                ("temperatures", self.params.temperatures, torch.float32),
+                ("greedy_mask", self.params.greedy_mask, torch.bool),
+                ("step_temperatures", self.params.step_temperatures, torch.float32),
+            ):
+                assert tensor.shape == (self.max_bs,), f"Invalid draft {name} shape"
+                assert tensor.dtype == dtype, f"Invalid draft {name} dtype"
+                assert tensor.device == self.out.device, f"Invalid draft {name} device"
+                assert tensor.is_contiguous(), f"Draft {name} must be contiguous"
+            if not greedy_draft:
+                adopted = buffers.step_logits
+                assert adopted is not None, "Sampling drafts require step logits"
+                assert adopted.shape == (
+                    self.max_bs,
+                    self.gamma,
+                    _step_logits_width(self.model, self.sharded_accept),
+                ), "Invalid draft step logits shape"
+                assert adopted.dtype == self.markov_head.step_logits_dtype(
+                    torch.bfloat16
+                ), "Invalid draft step logits dtype"
+                assert adopted.device == self.out.device, (
+                    "Invalid draft step logits device"
+                )
+                assert adopted.is_contiguous(), "Draft step logits must be contiguous"
         bound_strategy = bind_dspark_draft_strategy(
             draft_model=self.model,
             gamma=self.gamma,
@@ -311,6 +335,7 @@ def _make_draft_params(max_bs: int, device) -> DraftParams:
 def _alloc_step_logits(
     model, max_bs: int, gamma: int, sharded_accept: bool, device
 ) -> torch.Tensor:
+    # Temperature-0 rows may be left unwritten, while mixed accept reads them.
     return torch.zeros(
         (max_bs, gamma, _step_logits_width(model, sharded_accept)),
         dtype=model.markov_head.step_logits_dtype(torch.bfloat16),

@@ -152,7 +152,12 @@ class TestSkippableGraphNodes(CustomTestCase):
                 return_value=SimpleNamespace(cuda_stream=99),
             ),
         ):
-            with mgr.region("sampled"):
+            with mgr.region("sampled") as skippable:
+                self.assertFalse(skippable)
+                nodes.append(_FakeNode(15, 1))
+
+            with mgr.capturing(), mgr.region("sampled") as skippable:
+                self.assertTrue(skippable)
                 nodes.append(_FakeNode(11, 1))
                 nodes.append(_FakeNode(12, 4))  # event record: skipped
                 nodes.append(_FakeNode(13, 2))
@@ -176,7 +181,7 @@ class TestSkippableGraphNodes(CustomTestCase):
 
             # Address reuse with a new capture_id drops stale node lists.
             fake_rt._capture_id = 2
-            with mgr.region("sampled"):
+            with mgr.capturing(), mgr.region("sampled"):
                 nodes.append(_FakeNode(14, 3))
             self.assertEqual([int(n) for n in mgr._nodes[100]["sampled"]], [14])
 
@@ -185,10 +190,32 @@ class TestSkippableGraphNodes(CustomTestCase):
             self.assertNotIn(100, mgr._capture_id)
             self.assertEqual(mgr._state, {})
 
+    def test_invalid_capture_preserves_region_body_exception(self):
+        mgr = SkippableGraphNodes()
+        fake_rt = _FakeCudaRt(graph_handle=0, capture_id=1, nodes=[])
+        with (
+            mock.patch.object(skippable_module, "rt", fake_rt),
+            mock.patch.object(skippable_module, "_NODE_KINDS", (1,)),
+            mock.patch.object(
+                skippable_module, "checkCudaErrors", return_value=(2, 1, 0)
+            ),
+            mock.patch("torch.cuda.is_available", return_value=True),
+            mock.patch("torch.cuda.is_current_stream_capturing", return_value=True),
+            mock.patch(
+                "torch.cuda.current_stream",
+                return_value=SimpleNamespace(cuda_stream=99),
+            ),
+            mgr.capturing(),
+        ):
+            with self.assertRaisesRegex(RuntimeError, "original capture error"):
+                with mgr.region() as skippable:
+                    self.assertFalse(skippable)
+                    raise RuntimeError("original capture error")
+
     def test_full_cuda_graph_backend_wires_keep_graph_apply_and_forget(self):
         backend = _make_backend()
         fake_graph = _FakeGraph(raw=300, graph_exec=400)
-        fake_skippable = mock.Mock(keep_graph=True, supported=True)
+        fake_skippable = mock.MagicMock(keep_graph=True, supported=True)
         shape = ShapeKey(size=4)
 
         with (
@@ -202,6 +229,7 @@ class TestSkippableGraphNodes(CustomTestCase):
         ):
             backend.capture_one(shape, lambda: "ok")
             graph_cls.assert_called_once_with(keep_graph=True)
+            fake_skippable.capturing.assert_called_once_with()
             self.assertTrue(fake_graph.instantiated)
 
             out = backend.replay(shape, SimpleNamespace())

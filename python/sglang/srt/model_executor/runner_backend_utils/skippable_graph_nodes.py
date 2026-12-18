@@ -4,7 +4,8 @@ from __future__ import annotations
 
 import contextlib
 import logging
-from typing import Dict, List, Tuple
+from contextvars import ContextVar
+from typing import Dict, Iterator, List, Tuple
 
 import torch
 
@@ -45,6 +46,7 @@ class SkippableGraphNodes:
     def __init__(self) -> None:
         self.keep_graph: bool = False
         self.enabled: Dict[str, bool] = {}
+        self._capturing = ContextVar("skippable_graph_capture", default=False)
         self._nodes: Dict[int, Dict[str, List]] = {}
         # Guard against CUDA raw graph handle address reuse across recaptures.
         self._capture_id: Dict[int, int] = {}
@@ -55,28 +57,39 @@ class SkippableGraphNodes:
         return bool(_NODE_KINDS) and torch.cuda.is_available()
 
     @contextlib.contextmanager
-    def region(self, group: str = DEFAULT):
-        if not self.supported or not torch.cuda.is_current_stream_capturing():
-            yield
-            return
+    def capturing(self) -> Iterator[None]:
+        """Allow skippable regions during a backend's kept-graph capture."""
+        token = self._capturing.set(True)
         try:
-            info = checkCudaErrors(
-                rt.cudaStreamGetCaptureInfo(torch.cuda.current_stream().cuda_stream)
-            )
-            status, capture_id, graph = info[0], int(info[1]), info[2]
-            if (
-                status != rt.cudaStreamCaptureStatus.cudaStreamCaptureStatusActive
-                or not graph
-                or int(graph) == 0
-            ):
-                yield
-                return
-            before = {int(n) for n in _graph_nodes(graph)}
-        except (RuntimeError, IndexError):
-            logger.warning("Cannot read the capture graph; the region stays on.")
             yield
+        finally:
+            self._capturing.reset(token)
+
+    @contextlib.contextmanager
+    def region(self, group: str = DEFAULT) -> Iterator[bool]:
+        """Yield whether this region can be toggled on replay."""
+        before = None
+        if (
+            self._capturing.get()
+            and self.supported
+            and torch.cuda.is_current_stream_capturing()
+        ):
+            try:
+                info = checkCudaErrors(
+                    rt.cudaStreamGetCaptureInfo(torch.cuda.current_stream().cuda_stream)
+                )
+                status, capture_id, graph = info[0], int(info[1]), info[2]
+                if (
+                    status == rt.cudaStreamCaptureStatus.cudaStreamCaptureStatusActive
+                    and graph
+                    and int(graph)
+                ):
+                    before = {int(n) for n in _graph_nodes(graph)}
+            except (RuntimeError, IndexError):
+                logger.warning("Cannot read the capture graph; the region stays on.")
+        yield before is not None
+        if before is None:
             return
-        yield
         added = [
             n
             for n in _graph_nodes(graph)
