@@ -6,8 +6,7 @@ mod video;
 use dynamo_multimodal::audio::decode::{
     self as audio, DecodeLimits as AudioDecodeLimits, decode_wav_pcm16,
 };
-use dynamo_multimodal::engine_fields::{EngineField, FieldLayout, rename};
-use dynamo_multimodal::image::decode::DecodeLimits;
+use dynamo_multimodal::image::decode::{DecodeLimits, decode_rgb_exif_transposed};
 use dynamo_multimodal::image::resize::Resample;
 use dynamo_multimodal::processor::{
     DecodedMedia, Geometry, MmFamilyProcessor, Modality, NamedTensors, PositionOutput,
@@ -92,8 +91,6 @@ impl MmProcessor {
             max_pixels: Some(PIL_DECOMPRESSION_BOMB_PIXELS),
             ..DecodeLimits::default()
         };
-        let knobs = spec::sglang_knobs(&spec);
-        let spec = spec.merge_patch(&knobs).map_err(mm_error)?;
         Ok(Self {
             binding: spec::binding(&spec),
             family: build_processor(spec).map_err(mm_error)?,
@@ -242,7 +239,7 @@ impl MmProcessor {
             if merges && modality == Modality::Video {
                 geometries[slot] = item.geometry.clone();
             }
-            let (feature, aux) = self.model_inputs(item).map_err(mm_error)?;
+            let (feature, aux) = self.model_inputs(item);
             outputs[slot] = Some(MmOutputItem {
                 modality,
                 feature,
@@ -272,41 +269,34 @@ impl MmProcessor {
         })
     }
 
-    /// One item's feature and model kwargs as SGLang passes them. Engine fields are
-    /// lowered to a batch of one item, and their float field is the feature.
-    fn model_inputs(&self, item: ProcessedItem) -> Result<(Tensor, NamedTensors), MmError> {
-        let Some(names) = &self.binding.names else {
-            return Ok((item.feature, NamedTensors::new()));
-        };
-        let (mut feature, mut kwargs) = (None, NamedTensors::new());
-        for EngineField {
-            name,
-            mut value,
-            layout,
-            ..
-        } in rename(self.family.engine_fields(item)?, names)?
-        {
-            if layout == FieldLayout::Batched {
-                value.shape.insert(0, 1);
-            }
-            if !matches!(value.data, TensorData::I64(_)) {
-                if feature.replace(value).is_some() {
-                    return Err(MmError::internal(format!("a second float field {name:?}")));
+    /// One item's feature and model kwargs as SGLang passes them.
+    fn model_inputs(&self, item: ProcessedItem) -> (Tensor, NamedTensors) {
+        let kwargs = (item.aux.into_iter())
+            .map(|(name, mut value)| {
+                match self.binding.grids.iter().find(|(own, _)| *own == name) {
+                    Some((_, sglang)) => {
+                        value.shape.insert(0, 1);
+                        (sglang.to_string(), value)
+                    }
+                    None => (name, value),
                 }
-            } else {
-                kwargs.push((name.into_owned(), value));
-            }
-        }
-        let feature = feature.ok_or_else(|| MmError::internal("no float engine field"))?;
-        Ok((feature, kwargs))
+            })
+            .collect();
+        (item.feature, kwargs)
     }
 
-    /// SGLang's loader: the EXIF orientation where [`spec::sglang_knobs`] sets it, then
-    /// `convert("RGB")`, or GLM's `smart_rgb_conversion`, which also composites alpha.
+    /// SGLang's loader: the EXIF orientation where [`spec::Binding`] sets it, then
+    /// `convert("RGB")`; else the family's own decode, such as GLM's `smart_rgb_conversion`.
     fn decode_image(&self, bytes: &[u8]) -> Result<MmDecoded, ProcessorError> {
-        let media = (self.family)
-            .decode_image(bytes, &self.limits)
-            .map_err(mm_error)?;
+        let media = if self.binding.exif_transpose {
+            let (rgb, height, width) =
+                decode_rgb_exif_transposed(bytes, &self.limits).map_err(mm_error)?;
+            DecodedMedia::Image { rgb, height, width }
+        } else {
+            (self.family)
+                .decode_image(bytes, &self.limits)
+                .map_err(mm_error)?
+        };
         Ok(MmDecoded {
             media,
             hash: content_hash_bytes(bytes),

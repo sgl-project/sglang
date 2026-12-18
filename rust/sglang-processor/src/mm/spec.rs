@@ -3,10 +3,9 @@
 
 use std::path::Path;
 
-use dynamo_multimodal::engine_fields::FieldNames;
 use dynamo_multimodal::models::qwen_vl::Resampler;
 use dynamo_multimodal::registry::{MediaSettings, ModalitySettings, ProcessorSpec};
-use serde_json::{Map, Value, json};
+use serde_json::{Value, json};
 
 use super::{SourceFrames, VideoPolicy, mm_error};
 use crate::ProcessorError;
@@ -131,74 +130,42 @@ pub fn spec_from_model_dir(
     Ok((spec, video))
 }
 
-/// SGLang's fixed knobs for `spec`'s family, as a merge patch on the spec;
-/// every other knob keeps the spec's value.
-pub(super) fn sglang_knobs(spec: &ProcessorSpec) -> Map<String, Value> {
-    match spec {
-        // `apply_exif_orientation`; every other family decodes as its own processor does.
-        ProcessorSpec::QwenVl(_)
-        | ProcessorSpec::DeepseekV41(_)
-        | ProcessorSpec::KimiK25(_)
-        | ProcessorSpec::NemotronVl(_)
-        | ProcessorSpec::MuseSpark(_)
-        | ProcessorSpec::MuseSparkOmni(_) => {
-            Map::from_iter([("exif_transpose".into(), true.into())])
-        }
-        _ => Map::new(),
-    }
-}
-
 /// How SGLang's items take one family's tensors.
 pub(super) struct Binding {
-    /// SGLang's names for the family's engine fields; `None`: the processed tensors,
-    /// whose shape SGLang's items keep where the engine fields flatten them.
-    pub names: Option<FieldNames>,
+    /// Each grid's `(aux name, SGLang's name)`; SGLang's items hold a grid as a batch of one.
+    pub grids: &'static [(&'static str, &'static str)],
     /// One SGLang item per feature run, as Python's Llama 4 items.
     pub split_runs: bool,
     /// One SGLang item for all of a request's videos, as Python's Nemotron item.
     pub merge_videos: bool,
+    /// `apply_exif_orientation`: decode as `exif_transpose(...).convert("RGB")`, where
+    /// every other family decodes as its own processor does.
+    pub exif_transpose: bool,
 }
 
-/// SGLang's binding for `spec`: the float field is the feature, and the named
-/// integer fields are model kwargs under SGLang's names.
+/// SGLang's binding for `spec`: the feature as the family makes it, and the aux
+/// tensors as model kwargs.
 pub(super) fn binding(spec: &ProcessorSpec) -> Binding {
-    type Names = &'static [(&'static str, &'static [&'static str])];
-    const PIXELS: Names = &[("pixel_values", &["pixel_values"])];
-    const GRIDS: Names = &[
-        ("image_grid_thw", &["image_grid_thw"]),
-        ("pixel_values", &["pixel_values"]),
-        ("pixel_values_videos", &["pixel_values_videos"]),
-        ("video_grid_thw", &["video_grid_thw"]),
+    const GRIDS: &[(&str, &str)] = &[
+        ("image_grid_thw", "image_grid_thw"),
+        ("video_grid_thw", "video_grid_thw"),
     ];
-    let names: Option<Names> = match spec {
-        ProcessorSpec::QwenVl(_) | ProcessorSpec::Glm5NextImage(_) => Some(GRIDS),
-        ProcessorSpec::Qwen3Asr(_) => Some(&[
-            ("feature_attention_mask", &["feature_attention_mask"]),
-            ("input_audio_features", &["input_audio_features"]),
-        ]),
-        ProcessorSpec::DeepseekV41(_) => Some(&[
-            ("patches", &["patches"]),
-            ("vit_grid", &["n_vit_h", "n_vit_w"]),
-        ]),
-        ProcessorSpec::KimiK25(_) => Some(&[
-            ("grid_thws", &["image_grid_thw"]),
-            ("pixel_values", &["pixel_values"]),
-        ]),
-        ProcessorSpec::MuseSpark(_) | ProcessorSpec::MuseSparkOmni(_) => None,
-        // An empty map keeps every field under its own name.
-        ProcessorSpec::NemotronVl(_) => Some(&[]),
-        _ => Some(PIXELS),
-    };
     Binding {
-        names: names.map(|names| {
-            (names.iter())
-                .map(|(own, sglang)| {
-                    let sglang = sglang.iter().map(|name| name.to_string()).collect();
-                    (own.to_string(), sglang)
-                })
-                .collect()
-        }),
+        grids: match spec {
+            ProcessorSpec::QwenVl(_) | ProcessorSpec::Glm5NextImage(_) => GRIDS,
+            ProcessorSpec::KimiK25(_) => &[("grid_thws", "image_grid_thw")],
+            _ => &[],
+        },
         split_runs: matches!(spec, ProcessorSpec::Llama4(_)),
         merge_videos: matches!(spec, ProcessorSpec::NemotronVl(_)),
+        exif_transpose: matches!(
+            spec,
+            ProcessorSpec::QwenVl(_)
+                | ProcessorSpec::DeepseekV41(_)
+                | ProcessorSpec::KimiK25(_)
+                | ProcessorSpec::NemotronVl(_)
+                | ProcessorSpec::MuseSpark(_)
+                | ProcessorSpec::MuseSparkOmni(_)
+        ),
     }
 }
