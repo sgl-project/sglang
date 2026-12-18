@@ -1923,11 +1923,9 @@ def test_web_tool_config_keeps_per_tool_policy_under_the_operator_cap():
     }
     tools = _browse_request(tools=[search, fetch]).tools
     config = extract_responses_web_tool_config(tools, set())
-    assert config.allowed_domains_for("search") == ["a.com"]
-    assert config.allowed_domains_for("fetch") == ["b.com"]
     # A page only web_fetch is barred from must not empty web_search's results.
-    assert config.blocked_domains_for("search") == ["x.com"]
-    assert config.blocked_domains_for("fetch") == ["y.com"]
+    assert config.domains_for("search") == (["a.com"], ["x.com"])
+    assert config.domains_for("fetch") == (["b.com"], ["y.com"])
     assert extract_responses_web_tool_config(tools[1:], set()).search_tool_name is None
     with envs.SGLANG_WEB_SEARCH_MAX_CALLS.override(1):
         caps = [WebToolConfig(max_tool_calls=n).max_calls for n in (2, 0, None)]
