@@ -313,7 +313,9 @@ def _halo_memory_format(reference: torch.Tensor) -> torch.memory_format:
 
 
 def _halo_p2p_memory_format(reference: torch.Tensor) -> torch.memory_format:
-    # Gloo requires default-contiguous buffers, not channels-last contiguity.
+    # CPU tensors are communicated through the Gloo backend (the only CPU
+    # backend used here), whose P2P ops reject channels-last buffers with
+    # "input tensor has to be contiguous". Other devices keep their layout.
     if reference.device.type == "cpu":
         return torch.contiguous_format
     return _halo_memory_format(reference)
@@ -407,11 +409,14 @@ def halo_exchange(
             )
         )
 
-    # Restore x's layout on the small halo slices so the concat (and the following
-    # conv) keeps x's memory format instead of reordering the whole tensor.
-    x_format = _halo_memory_format(x)
-    top_halo = recv_top_buf.contiguous(memory_format=x_format)
-    bottom_halo = recv_bottom_buf.contiguous(memory_format=x_format)
+    top_halo, bottom_halo = recv_top_buf, recv_bottom_buf
+    if x.device.type == "cpu":
+        # Restore x's layout on the small halo slices so the concat (and the
+        # following conv) keeps x's memory format. CPU only; other devices are
+        # unchanged.
+        x_format = _halo_memory_format(x)
+        top_halo = recv_top_buf.contiguous(memory_format=x_format)
+        bottom_halo = recv_bottom_buf.contiguous(memory_format=x_format)
     return (
         torch.concat([top_halo, x, bottom_halo], dim=-2),
         recv_top_buf,
