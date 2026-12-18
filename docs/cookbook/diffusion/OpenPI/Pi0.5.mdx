@@ -5,31 +5,48 @@ metatags:
 tag: dVLA
 modalities: [action]
 use_cases: [robotics]
+highlights: ["OpenPI / LeRobot", "flow matching action", "robot edge"]
 ---
 
-<div className="not-prose" style={{display: "flex", flexWrap: "wrap", gap: "6px", margin: "8px 0 30px"}}>
-  <span style={{display: "inline-block", padding: "4px 9px", borderRadius: "999px", background: "#eef2ff", color: "#3730a3", fontSize: "12px", fontWeight: 750}}>dVLA</span>
-  <span style={{display: "inline-block", padding: "4px 9px", borderRadius: "999px", background: "#eef2ff", color: "#3730a3", fontSize: "12px", fontWeight: 750}}>OpenPI / LeRobot</span>
-  <span style={{display: "inline-block", padding: "4px 9px", borderRadius: "999px", background: "#eef2ff", color: "#3730a3", fontSize: "12px", fontWeight: 750}}>flow matching action</span>
-  <span style={{display: "inline-block", padding: "4px 9px", borderRadius: "999px", background: "#eef2ff", color: "#3730a3", fontSize: "12px", fontWeight: 750}}>robot edge</span>
-</div>
+<div className="not-prose sgc-recipe-tags"><a href="/cookbook/browse/by-modality#action">Action</a><a href="/cookbook/browse/by-modality?tag=vla">VLA</a><span>OpenPI / LeRobot</span><span>flow matching action</span><span>robot edge</span></div>
 
-## 1. Model Introduction
+import { Deployment } from "/src/snippets/_deployment.jsx";
+import { config } from "/src/snippets/configs/lerobot/pi05.jsx";
+
+## 1. Quick start
+
+<a id="2-installation" />
+
+Install [SGLang Diffusion from source](/docs/sglang-diffusion/installation). Both checkpoints need the [PaliGemma tokenizer](https://huggingface.co/google/paligemma-3b-pt-224). Accept its terms and run `hf auth login` on the server before startup to avoid an HTTP 401.
+
+```bash Command
+pip install 'sglang[diffusion] @ git+https://github.com/sgl-project/sglang.git#subdirectory=python'
+```
+
+<Deployment config={config} />
+
+<a id="1-model-introduction" />
+
+## 2. Model capabilities
 
 Pi0.5 is an OpenPI / LeRobot diffusion Vision-Language-Action (dVLA) policy. It consumes camera images, a language instruction, and robot state, then returns a continuous action chunk for robot control.
 
-SGLang serves Pi0.5 through the native `multimodal_gen` runtime. The implementation uses a SigLIP/PaliGemma prefix encoder and a Gemma action expert: the prefix is encoded once, then the action expert runs the flow-matching denoising loop. This is not a token decode workload, so the Pi0.5 path does not use the LLM sampler, logits processor, token streaming, paged decode KV cache, or a separate SRT serving engine.
-
-The SigLIP vision tower, PaliGemma language stack, and action expert are all SGLang-native modules. Transformers is used for checkpoint configuration and tokenization, not for the runtime neural network.
-
-The prefix encoder covers both stages of observation encoding: SigLIP turns resized camera pixels into continuous patch embeddings, then the PaliGemma transformer jointly encodes those patches with tokenized task/state inputs and produces per-layer prefix K/V. At flow timestep `t`, the action expert projects the noisy continuous action chunk `x_t` into action embeddings. Its queries attend to both the fixed prefix K/V and the current action K/V, while the timestep follows a separate sinusoidal-MLP path and conditions every action-expert layer through AdaRMSNorm gates.
-
-Supported public checkpoints:
+Choose `pi05_base` for three camera views and a 32-value state. For LIBERO, send only `image` and `image2` with an eight-value state. The policy fills the unused camera slot. Both return 50 actions, but their action widths differ.
 
 | Checkpoint | Cameras | State Dim | Output Action Dim | Action Horizon | Denoise Steps |
 | --- | --- | ---: | ---: | ---: | ---: |
 | `lerobot/pi05_base` | `base_0_rgb`, `left_wrist_0_rgb`, `right_wrist_0_rgb` | 32 | 32 | 50 | 10 |
 | `lerobot/pi05_libero_base` | `image`, `image2`, one empty camera | 8 | 7 | 50 | 10 |
+
+<Accordion title="How Pi0.5 encodes the observation">
+
+SGLang encodes each observation once and reuses the prefix across all ten flow-matching steps. The Gemma action expert denoises continuous actions rather than decoding tokens.
+
+The SigLIP vision tower, PaliGemma language stack, and action expert are all SGLang-native modules. Transformers is used for checkpoint configuration and tokenization, not for the runtime neural network.
+
+The prefix encoder covers both stages of observation encoding: SigLIP turns resized camera pixels into continuous patch embeddings, then the PaliGemma transformer jointly encodes those patches with tokenized task/state inputs and produces per-layer prefix K/V. At flow timestep `t`, the action expert projects the noisy continuous action chunk `x_t` into action embeddings. Its queries attend to both the fixed prefix K/V and the current action K/V, while the timestep follows a separate sinusoidal-MLP path and conditions every action-expert layer through AdaRMSNorm gates.
+
+</Accordion>
 
 References:
 
@@ -37,39 +54,7 @@ References:
 - [lerobot/pi05_base](https://huggingface.co/lerobot/pi05_base)
 - [LeRobot Pi0.5 docs](https://huggingface.co/docs/lerobot/en/pi05)
 
-## 2. Installation
-
-Install SGLang with the diffusion extra. Pi0.5 lives in `multimodal_gen`, and the extra includes the runtime dependencies used by the policy server.
-
-```bash Command
-git clone https://github.com/sgl-project/sglang.git
-cd sglang
-pip install -e "python[diffusion]"
-```
-
-For general environment setup, see the [SGLang Diffusion installation guide](/docs/sglang-diffusion/installation).
-
-Both Pi0.5 checkpoints use the tokenizer from [google/paligemma-3b-pt-224](https://huggingface.co/google/paligemma-3b-pt-224). Before the first download, accept the access terms on that page and run `hf auth login` on the serving host with an account that has access. The Pi0.5 weights are public, but an unauthenticated tokenizer download returns HTTP 401 and the server cannot start.
-
 ## 3. Model Deployment
-
-Serve the base Pi0.5 policy:
-
-```bash Command
-sglang serve lerobot/pi05_base \
-  --model-type diffusion \
-  --host 127.0.0.1 \
-  --port 30000
-```
-
-Serve the LIBERO checkpoint:
-
-```bash Command
-sglang serve lerobot/pi05_libero_base \
-  --model-type diffusion \
-  --host 127.0.0.1 \
-  --port 30000
-```
 
 On Intel Xeon CPUs:
 
@@ -93,16 +78,7 @@ These registered LeRobot checkpoints dispatch to the native `multimodal_gen` Pi0
 
 ### 3.1 Serving Several Robots
 
-When several robots share one GPU, let concurrent requests run together:
-
-```bash Command
-sglang serve lerobot/pi05_base \
-  --model-type diffusion \
-  --batching-max-size 8 \
-  --batching-delay-ms 0 \
-  --host 127.0.0.1 \
-  --port 30000
-```
+For concurrent requests, select **Several robots** in the Server tab. This sets `--batching-max-size 8 --batching-delay-ms 0` without adding a wait for the batch to fill.
 
 Requests that arrive while the GPU is busy share one prefix pass and one action denoise. Each request keeps its own prompt length, and the denoise replays one CUDA graph per batch size. On one RTX 5090 serving four robots that each send an observation every 180 ms (3 cameras, 10 steps), the median response latency was 135-151 ms with these flags, against 211 ms when grouped batches denoised with padded prefixes. Grouped actions are not bit-identical to single-request actions; a lone request still takes the single-request path.
 
@@ -118,6 +94,7 @@ Requests that arrive while the GPU is busy share one prefix pass and one action 
 | `parameters.num_inference_steps` | integer, optional | Flow-matching denoise steps. Defaults to `10`. |
 | `parameters.action_horizon` | integer, optional | Output action horizon. Defaults to the checkpoint config. |
 | `parameters.action_dim` | integer, optional | Internal padded action dimension. Defaults to the checkpoint config. |
+| `parameters.rtc_guidance` | object, optional | Guide the next action chunk with the unexecuted part of the previous chunk. |
 | `runtime.return_timing` | boolean, optional | Return stage timing fields. Defaults to `true`. |
 | `runtime.prefix_cache` | boolean or `"auto"`, optional | Enable exact full-prefix lookup for this request when the server has `enable_global_prefix_cache=true`. Defaults to `"auto"`. |
 | `runtime.cuda_graph` | boolean or `"auto"`, optional | Enable the available prefix and action-denoise CUDA graph paths for this request. Defaults to `"auto"`. |
@@ -168,6 +145,18 @@ actions = data["data"][0]["action"]["values"]
 print(len(actions), len(actions[0]))
 print(data.get("timings"))
 ```
+
+**Real-time chunking (RTC)** lets the controller keep executing actions while it waits for the next chunk. For example, if you have executed four rows, have at least two left and expect to execute two more during inference, refresh the observation and add this to the next request:
+
+```python
+payload["parameters"] = {
+    "rtc_guidance": {"actions": actions[4:], "inference_delay": 2}
+}
+```
+
+Pass only these two fields. Use 1 to `action_horizon` finite rows in the space and width returned by the API, without padding to `action_dim`. The integer `inference_delay` counts rows, not milliseconds, and must be between zero and the number of supplied rows, inclusive.
+
+RTC requires non-segmented execution. Omit `runtime.deadline_ms` and leave `runtime.allow_dynamic_batching` unset or set it to `false`.
 
 The same `/v1/actions/generations` endpoint also accepts `Content-Type: application/msgpack` and can return msgpack when `Accept: application/msgpack` is set. For msgpack clients, send numpy arrays directly using the `pack_numpy_payload` helper from the websocket example below. Msgpack requests default to numpy action output on the server side; set `runtime.output_format` to `"list"` only when a client explicitly needs nested Python lists.
 
@@ -301,7 +290,7 @@ asyncio.run(main())
 - Request-local `PrefixContext` is always reused across all denoise steps in one request. The prefix K/V is not cloned per step.
 - The optional global prefix cache is a bounded exact-match LRU. It is disabled by default because changing robot frames rarely hit it and enabling it prevents unrelated misses from entering grouped prefix execution. Set `enable_global_prefix_cache=true` for repeated observations, retries, or multiple policy calls over the same camera/state sample; `runtime.prefix_cache` can then disable lookup per request.
 - Partial-prefix reuse is not supported because Pi0.5 combines image and tokenized task/state inputs under full attention. Changing any input can change every deeper-layer prefix K/V tensor. The exact key hashes resized and normalized pixels before SigLIP, plus effective token IDs, token masks, camera masks, model revision, dtype, and parallel layout. Tensor content hashing reuses SRT's CPU/CUDA implementation; hashing the pre-SigLIP input lets an exact hit skip both the vision encoder and prefix transformer.
-- CUDA graph capture targets single-request prefix encoding and one action-denoise step. The lossless default keeps exact prompt lengths and one resident prefix graph. Prefix and action graph residency are independently bounded by `prefix_cuda_graph_max_entries` (default `1`) and `action_cuda_graph_max_entries` (default `4`). Without prompt buckets, unseen signatures run eagerly after the cache reaches capacity, avoiding capture churn. The denoise signature includes whether prefix attention is full or masked, plus batch size, prefix length, action horizon, action dim, dtype, and parallel layout. Mask-aware action graphs rebuild position IDs from the current request mask inside the captured graph. With action SP enabled, the denoise bucket uses the local action shard length and rank-specific position offset.
+- CUDA graph capture targets single-request prefix encoding and one action-denoise step. The lossless default keeps exact prompt lengths and one resident prefix graph. Prefix and action graph residency are independently bounded by `prefix_cuda_graph_max_entries` (default `1`) and `action_cuda_graph_max_entries` (default `16`). Each action graph serves one exact prompt length, and the discretized robot state moves that length, so a robot cycles through several of them; 16 graphs held every length seen in closed-loop tests (8 to 12), at about 120 MiB of reserved memory each on an RTX 5090. The 16GB edge config below keeps one. Without prompt buckets, an unseen prefix signature runs eagerly once the prefix cache is full. A full action cache evicts its least recently used graph and captures the new signature instead, because a capture costs less than an eager 10-step denoise. The denoise signature includes whether prefix attention is full or masked, plus batch size, prefix length, action horizon, action dim, dtype, and parallel layout. Mask-aware action graphs rebuild position IDs from the current request mask inside the captured graph. With action SP enabled, the denoise bucket uses the local action shard length and rank-specific position offset.
 - `prompt_token_buckets` optionally right-pads prompt tokens to fixed sizes such as `[32, 64, 128, 200]`, allowing nearby prompt lengths to reuse both graphs. In this mode the bounded graph caches use LRU replacement and reset evicted CUDA graphs; prompts beyond the largest configured bucket stay exact-length and eager. This is opt-in because padding changes GPU reduction shapes: an H200 sweep over lengths around all four boundaries was structurally correct and bounded to four prefix/action graphs, but non-boundary prompts differed from the exact-length path by up to `0.09589` in normalized action space over five denoise steps. Validate closed-loop policy quality before enabling it; empty buckets preserve the numerically lossless path.
 
 An opt-in four-bucket serving config is:
@@ -559,3 +548,9 @@ The following checks were run on H100 GPUs with the native SGLang Pi0.5 path:
 | OpenPI comparison status | Official OpenPI GCS `pi05_base` is a JAX checkpoint; converted PyTorch eager was validated without `torch.compile`. On 80GB H100, ALOHA OpenPI PyTorch eager was about `125-130 ms` single and about `164 ms / 4` in the direct-model batch path. Current SGLang Python grouped measured `52.4 ms` single and `91.9 ms / 4`; JAX OpenPI was `53.0 ms` single and `59.5 ms / 2` in a short check. |
 
 Run a full HTTP or websocket smoke test in your robot deployment environment before using the policy in a closed-loop controller.
+
+## 9. Run in ComfyUI
+
+import { ComfyUISupport } from "/src/snippets/diffusion/comfyui-support.jsx";
+
+<ComfyUISupport model="action" />
