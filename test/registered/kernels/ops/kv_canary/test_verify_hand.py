@@ -80,16 +80,16 @@ def _stamp_head(
     slot_idx: int,
     token: int = 42,
     position: int = 0,
-    prev_hash: int | None = None,
+    prefix_hash: int | None = None,
     real_kv_hash: int = 0,
 ) -> None:
-    """``stamp_pair`` with ``prev_hash`` defaulting to ``chain_anchor_signed()`` (the chain-head value)."""
+    """``stamp_pair`` with ``prefix_hash`` defaulting to ``chain_anchor_signed()`` (the chain-head value)."""
     stamp_pair(
         buf_pair,
         slot_idx=slot_idx,
         token=token,
         position=position,
-        prev_hash=chain_anchor_signed() if prev_hash is None else prev_hash,
+        prefix_hash=chain_anchor_signed() if prefix_hash is None else prefix_hash,
         real_kv_hash=real_kv_hash,
     )
 
@@ -151,7 +151,7 @@ def _run_both_verify_no_rkv(
 class _VerifySingleSlotInput:
     token: int = 42
     position: int = 0
-    stored_prev_hash_signed: int
+    stored_prefix_hash_signed: int
     stored_real_kv_hash_signed: int = 0
     real_kv_sources: tuple[RealKvSource, ...] = ()
     real_kv_hash_mode: consts.RealKvHashMode = consts.RealKvHashMode.NONE
@@ -164,7 +164,7 @@ def _run_verify_single_slot_byte_equal(case: _VerifySingleSlotInput) -> None:
         slot_idx=1,
         token=case.token,
         position=case.position,
-        prev_hash=case.stored_prev_hash_signed,
+        prefix_hash=case.stored_prefix_hash_signed,
         real_kv_hash=case.stored_real_kv_hash_signed,
     )
     sources_cuda = case.real_kv_sources
@@ -232,8 +232,8 @@ def _stamp_clean_kv_chain(
 
 class TestChain:
     def test_chain_head_anchor(self) -> None:
-        """``prev_slot_idx == -1`` → kernel uses ``splitmix64(consts.CANARY_CHAIN_ANCHOR)`` as the expected prev_hash."""
-        # Step 1: stamp slot 5 such that stored.prev_hash already equals splitmix64(consts.CANARY_CHAIN_ANCHOR).
+        """``prev_slot_idx == -1`` → kernel uses ``splitmix64(consts.CANARY_CHAIN_ANCHOR)`` as the expected prefix_hash."""
+        # Step 1: stamp slot 5 such that stored.prefix_hash already equals splitmix64(consts.CANARY_CHAIN_ANCHOR).
         buf_pair = _buf_pair()
         _stamp_head(buf_pair, slot_idx=5)
 
@@ -271,28 +271,28 @@ class TestChain:
         slot_indices = [1, 2, 3, 4, 5]
         real_kv_hashes = [0, 0, 0, 0, 0]
 
-        # Step 1: compute the expected stored prev_hash sequence in pure Python via splitmix64.
-        expected_prev_hashes_u64: list[int] = []
+        # Step 1: compute the expected stored prefix_hash sequence in pure Python via splitmix64.
+        expected_prefix_hashes_u64: list[int] = []
         running = splitmix64(consts.CANARY_CHAIN_ANCHOR)
         for token, position, real_kv_hash in zip(tokens, positions, real_kv_hashes):
-            expected_prev_hashes_u64.append(running)
+            expected_prefix_hashes_u64.append(running)
             running = splitmix64_mix3(running, token, position)
-        expected_prev_hashes_signed = [
-            to_signed_int64(h) for h in expected_prev_hashes_u64
+        expected_prefix_hashes_signed = [
+            to_signed_int64(h) for h in expected_prefix_hashes_u64
         ]
 
-        # Step 2: stamp each slot manually with the hardcoded expected prev_hash.
+        # Step 2: stamp each slot manually with the hardcoded expected prefix_hash.
         buf_pair = _buf_pair()
         cuda_buf, _ = buf_pair
-        for slot_idx, token, position, prev_hash in zip(
-            slot_indices, tokens, positions, expected_prev_hashes_signed
+        for slot_idx, token, position, prefix_hash in zip(
+            slot_indices, tokens, positions, expected_prefix_hashes_signed
         ):
             stamp_pair(
                 buf_pair,
                 slot_idx=slot_idx,
                 token=token,
                 position=position,
-                prev_hash=prev_hash,
+                prefix_hash=prefix_hash,
             )
 
         # Step 3: verify the 5-step chain — no violation expected and the ref vs CUDA state byte-equal.
@@ -306,18 +306,20 @@ class TestChain:
 
         assert _n_violations(cuda_log) == 0
 
-        # Step 4: also independently confirm the *stored* prev_hash at each slot matches the hardcoded sequence.
-        for slot_idx, expected_signed in zip(slot_indices, expected_prev_hashes_signed):
-            _, _, stored_prev_hash, _ = read_slot_fields(
+        # Step 4: also independently confirm the *stored* prefix_hash at each slot matches the hardcoded sequence.
+        for slot_idx, expected_signed in zip(
+            slot_indices, expected_prefix_hashes_signed
+        ):
+            _, _, stored_prefix_hash, _ = read_slot_fields(
                 canary_buf=cuda_buf, slot_idx=slot_idx
             )
-            assert stored_prev_hash == expected_signed
+            assert stored_prefix_hash == expected_signed
 
     def test_chain_advance_formula_matches_spec(self) -> None:
         """Ref impl agrees with the chained splitmix64 chain-step formula.
 
         The chain step folds each of the 3 inputs into the accumulator sequentially via
-        ``acc = splitmix64(acc ^ next)``, starting from ``splitmix64(prev_hash)``. ``splitmix64_mix3``
+        ``acc = splitmix64(acc ^ next)``, starting from ``splitmix64(prefix_hash)``. ``splitmix64_mix3``
         must produce the same result as the explicit chain. ``real_kv_hash`` is intentionally NOT
         part of the chain hash — see ``compute_slot_hash`` for the radix-folding rationale.
         """
@@ -328,37 +330,39 @@ class TestChain:
             (0x123, 1, 1),
             (0xFFFFFFFFFFFFFFFF, 0xFFFF, 0xFFFF),
         ]
-        for prev_hash, token, position in cases:
+        for prefix_hash, token, position in cases:
             u64_mask = (1 << 64) - 1
-            h = splitmix64(prev_hash & u64_mask)
+            h = splitmix64(prefix_hash & u64_mask)
             h = splitmix64(h ^ (token & u64_mask))
             expected = splitmix64(h ^ (position & u64_mask))
 
             actual = (
                 splitmix64_mix3(
-                    prev_hash & u64_mask, token & u64_mask, position & u64_mask
+                    prefix_hash & u64_mask, token & u64_mask, position & u64_mask
                 )
                 & u64_mask
             )
             assert actual == expected, (
-                f"chain advance mismatch: prev={prev_hash:#x} token={token:#x} pos={position:#x} "
+                f"chain advance mismatch: prev={prefix_hash:#x} token={token:#x} pos={position:#x} "
                 f"expected={expected:#x} actual={actual:#x}"
             )
 
     def test_chain_head_anchored_on_constant(self) -> None:
-        """prev_slot==-1 + stored prev_hash != splitmix64(ANCHOR) → CHAIN_HASH bit set."""
+        """prev_slot==-1 + stored prefix_hash != splitmix64(ANCHOR) → CHAIN_HASH bit set."""
         buf_pair = _buf_pair()
         slot_idx = 5
-        _stamp_head(buf_pair, slot_idx=slot_idx, prev_hash=to_signed_int64(0xDEADBEEF))
+        _stamp_head(
+            buf_pair, slot_idx=slot_idx, prefix_hash=to_signed_int64(0xDEADBEEF)
+        )
 
         plan_pair = _plan_pair_single(slot_idx=slot_idx, position=0)
         cuda_log, _ = run_verify_diff(buf_pair=buf_pair, plan_pair=plan_pair)
         assert _n_violations(cuda_log) == 1
         assert _fail_bits(cuda_log) & consts.FailReason.VERIFY_CHAIN_HASH_MISMATCH
 
-    def test_chain_head_prev_hash_equals_splitmix64_anchor_random_50(self) -> None:
+    def test_chain_head_prefix_hash_equals_splitmix64_anchor_random_50(self) -> None:
         random.seed(0)
-        expected_prev_hash_signed = to_signed_int64(
+        expected_prefix_hash_signed = to_signed_int64(
             splitmix64(consts.CANARY_CHAIN_ANCHOR)
         )
 
@@ -373,7 +377,7 @@ class TestChain:
                 slot_idx=slot_idx,
                 token=token,
                 position=position,
-                prev_hash=expected_prev_hash_signed,
+                prefix_hash=expected_prefix_hash_signed,
             )
 
             plan_pair = _plan_pair_single(slot_idx=slot_idx, position=position)
@@ -388,7 +392,7 @@ class TestChain:
     def test_prev_slot_padding_skips_chain_check_arbitrary_stored_hash(self) -> None:
         """prev_slot_idx == TOKEN_TO_KV_SLOT_PADDING → chain check is skipped, regardless of stored chain hash."""
         buf_pair = _buf_pair()
-        # Stamp slot 5 with an arbitrary (non-anchor, non-derivable) prev_hash. Without the skip,
+        # Stamp slot 5 with an arbitrary (non-anchor, non-derivable) prefix_hash. Without the skip,
         # the kernel would compute expected_chain_hash from slot 0's canary (all zeros = 0) and
         # flag VERIFY_CHAIN_HASH_MISMATCH on every such row.
         stamp_pair(
@@ -396,7 +400,7 @@ class TestChain:
             slot_idx=5,
             token=42,
             position=0,
-            prev_hash=to_signed_int64(0xDEADBEEFCAFEBABE),
+            prefix_hash=to_signed_int64(0xDEADBEEFCAFEBABE),
         )
 
         plan_pair = _plan_pair_single(
@@ -413,7 +417,7 @@ class TestChain:
             slot_idx=7,
             token=11,
             position=0,
-            prev_hash=to_signed_int64(0x12345678),
+            prefix_hash=to_signed_int64(0x12345678),
         )
 
         # Plan claims position 99 — chain check is skipped (prev=padding) but position must still fire.
@@ -451,7 +455,7 @@ class TestViolationField:
             slot_idx=2,
             token=999,
             position=1,
-            prev_hash=0,
+            prefix_hash=0,
         )
 
         plan_pair = make_verify_plan_pair(
@@ -491,8 +495,8 @@ class TestViolationField:
             _fail_bits(cuda_log), consts.FailReason.VERIFY_POSITION_MISMATCH
         )
 
-    def test_violation_prev_hash_mismatch(self) -> None:
-        """Stored prev_hash differs from predecessor-derived expectation → CHAIN_HASH bit."""
+    def test_violation_prefix_hash_mismatch(self) -> None:
+        """Stored prefix_hash differs from predecessor-derived expectation → CHAIN_HASH bit."""
         cuda_buf, ref_buf = _buf_pair()
         slot_indices = [1, 2]
         tokens = [10, 20]
@@ -505,13 +509,13 @@ class TestViolationField:
             slot_indices=slot_indices,
         )
 
-        # Step: corrupt slot 2's stored prev_hash with a bogus signed int64.
+        # Step: corrupt slot 2's stored prefix_hash with a bogus signed int64.
         stamp_pair(
             (cuda_buf, ref_buf),
             slot_idx=2,
             token=20,
             position=1,
-            prev_hash=0x1234567812345678,
+            prefix_hash=0x1234567812345678,
         )
 
         plan_pair = make_verify_plan_pair(
@@ -556,7 +560,7 @@ class TestViolationField:
             _fail_bits(cuda_log), consts.FailReason.VERIFY_REAL_KV_HASH_MISMATCH
         )
 
-    @pytest.mark.parametrize("bit_to_trigger", ["POSITION", "PREV_HASH", "REAL_KV"])
+    @pytest.mark.parametrize("bit_to_trigger", ["POSITION", "PREFIX_HASH", "REAL_KV"])
     @pytest.mark.parametrize("injection_position", ["head", "mid", "last"])
     @pytest.mark.parametrize("ring_state", ["open", "full"])
     def test_violation_bit_injection_position_ring_state_matrix(
@@ -576,7 +580,7 @@ class TestViolationField:
 
         expected_bit = {
             "POSITION": consts.FailReason.VERIFY_POSITION_MISMATCH,
-            "PREV_HASH": consts.FailReason.VERIFY_CHAIN_HASH_MISMATCH,
+            "PREFIX_HASH": consts.FailReason.VERIFY_CHAIN_HASH_MISMATCH,
             "REAL_KV": consts.FailReason.VERIFY_REAL_KV_HASH_MISMATCH,
         }[bit_to_trigger]
 
@@ -622,7 +626,7 @@ class TestViolationField:
                     slot_idx=corrupt_slot,
                     token=stored_token,
                     position=stored_pos + 99,
-                    prev_hash=stored_prev,
+                    prefix_hash=stored_prev,
                     real_kv_hash=stored_rkv,
                 )
             else:
@@ -635,7 +639,7 @@ class TestViolationField:
                     slot_idx=corrupt_slot,
                     token=stored_token,
                     position=stored_pos,
-                    prev_hash=flipped_prev,
+                    prefix_hash=flipped_prev,
                     real_kv_hash=stored_rkv,
                 )
 
@@ -942,7 +946,7 @@ class TestRealKvHash:
                 slot_idx=slot_idx,
                 token=token,
                 position=position,
-                prev_hash=signed_prev,
+                prefix_hash=signed_prev,
                 real_kv_hash=to_signed_int64(rkv),
             )
             running = splitmix64_mix3(running, token, position)
@@ -1296,7 +1300,7 @@ class TestLayoutAndScheduling:
             slot_idx=0,
             token=999,
             position=123,
-            prev_hash=to_signed_int64(0xDEADBEEF),
+            prefix_hash=to_signed_int64(0xDEADBEEF),
             real_kv_hash=0,
         )
         plan = make_verify_plan(
@@ -1343,7 +1347,7 @@ class TestLayoutAndScheduling:
             slot_idx=slot_idx,
             token=42,
             position=1,
-            prev_hash=to_signed_int64(0x1234),
+            prefix_hash=to_signed_int64(0x1234),
             real_kv_hash=0,
         )
         plan = make_verify_plan(
@@ -1434,7 +1438,7 @@ class TestLayoutAndScheduling:
                 slot_idx=slot_idx,
                 token=token,
                 position=position,
-                prev_hash=signed_prev,
+                prefix_hash=signed_prev,
                 real_kv_hash=to_signed_int64(rkv),
             )
             running = splitmix64_mix3(running, token, position)
@@ -1880,7 +1884,7 @@ class TestBoundarySweep:
         """Sweep token boundary values; assert CUDA vs ref state byte-equal."""
         _run_verify_single_slot_byte_equal(
             _VerifySingleSlotInput(
-                token=token_val, stored_prev_hash_signed=chain_anchor_signed()
+                token=token_val, stored_prefix_hash_signed=chain_anchor_signed()
             )
         )
 
@@ -1892,12 +1896,12 @@ class TestBoundarySweep:
         """Sweep position boundary values; assert CUDA vs ref state byte-equal."""
         _run_verify_single_slot_byte_equal(
             _VerifySingleSlotInput(
-                position=position_val, stored_prev_hash_signed=chain_anchor_signed()
+                position=position_val, stored_prefix_hash_signed=chain_anchor_signed()
             )
         )
 
     @pytest.mark.parametrize(
-        "prev_hash_val",
+        "prefix_hash_val",
         [
             pytest.param(0, id="zero"),
             pytest.param(None, id="splitmix64_of_zero"),
@@ -1905,15 +1909,15 @@ class TestBoundarySweep:
             pytest.param(0x8000000000000000, id="sign_bit"),
         ],
     )
-    def test_prev_hash_boundary_byte_equal_sweep(
-        self, prev_hash_val: int | None
+    def test_prefix_hash_boundary_byte_equal_sweep(
+        self, prefix_hash_val: int | None
     ) -> None:
-        """Sweep prev_hash boundary values; assert CUDA vs ref state byte-equal."""
-        if prev_hash_val is None:
-            prev_hash_val = splitmix64(0)
+        """Sweep prefix_hash boundary values; assert CUDA vs ref state byte-equal."""
+        if prefix_hash_val is None:
+            prefix_hash_val = splitmix64(0)
         _run_verify_single_slot_byte_equal(
             _VerifySingleSlotInput(
-                stored_prev_hash_signed=to_signed_int64(prev_hash_val)
+                stored_prefix_hash_signed=to_signed_int64(prefix_hash_val)
             )
         )
 
@@ -1926,7 +1930,7 @@ class TestBoundarySweep:
         sources_cuda = make_real_kv_sources(count=1, device=_DEVICE)
         _run_verify_single_slot_byte_equal(
             _VerifySingleSlotInput(
-                stored_prev_hash_signed=chain_anchor_signed(),
+                stored_prefix_hash_signed=chain_anchor_signed(),
                 stored_real_kv_hash_signed=to_signed_int64(stored_rkv_val),
                 real_kv_sources=sources_cuda,
                 real_kv_hash_mode=consts.RealKvHashMode.PARTIAL,

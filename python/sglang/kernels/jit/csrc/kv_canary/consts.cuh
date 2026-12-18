@@ -21,7 +21,7 @@ constexpr int64_t kUnboundRow = -2;
 constexpr int kCanaryFieldsPerSlot = 4;
 constexpr int kCanaryFieldToken = 0;
 constexpr int kCanaryFieldPosition = 1;
-constexpr int kCanaryFieldPrevHash = 2;
+constexpr int kCanaryFieldPrefixHash = 2;
 constexpr int kCanaryFieldRealKvHash = 3;
 
 constexpr uint64_t kCanaryInfoSamplingDigestSalt = 1ULL;

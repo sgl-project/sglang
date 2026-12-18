@@ -104,7 +104,7 @@ def mock_model_server_env(
 ) -> dict[str, str]:
     """Return env overrides for popen_launch_server in mock-model + canary mode.
     ``token_check_enabled`` compares each verified row's token with the request's
-    tokens; it checks eager forwards only, as graphs capture no request tokens."""
+    tokens. Both eager and replayed forwards see the current packed history."""
     env = {
         "SGLANG_KV_CANARY_ENABLE_WRITE_INPUT_ASSERT": (
             "1" if input_check_enabled else "0"

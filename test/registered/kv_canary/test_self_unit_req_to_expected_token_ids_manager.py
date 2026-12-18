@@ -8,7 +8,7 @@ import torch
 
 from sglang.srt.kv_canary.req_to_expected_token_ids_manager import (
     compute_req_all_ids_info,
-    populate_req_to_expected_token_ids,
+    stage_history,
 )
 from sglang.test.ci.ci_register import (
     register_amd_ci,
@@ -17,7 +17,6 @@ from sglang.test.ci.ci_register import (
 )
 from sglang.test.kv_canary.fixtures import (
     DEFAULT_DEVICE,
-    DEFAULT_DEVICE_MODULE,
     make_forward_batch,
 )
 from sglang.test.test_utils import CustomTestCase
@@ -63,17 +62,14 @@ class TestComputeReqAllIdsInfo(CustomTestCase):
         self.assertEqual(lens.device, torch.device("cpu"))
 
 
-class TestPopulateReqToExpectedTokenIds(CustomTestCase):
+class TestStageHistory(CustomTestCase):
     def setUp(self) -> None:
         self.device = DEFAULT_DEVICE
+        self.history = torch.empty(12, dtype=torch.int64, device=self.device)
+        self.offsets = torch.empty(4, dtype=torch.int64, device=self.device)
 
-    def _make_pool(self, *, max_reqs: int, max_context_len: int) -> torch.Tensor:
-        return torch.full(
-            (max_reqs, max_context_len),
-            -999,
-            dtype=torch.int32,
-            device=self.device,
-        )
+    def stage(self, fb):
+        stage_history(forward_batch=fb, history=self.history, offsets=self.offsets)
 
     def _fb_with_snapshot(
         self,
@@ -93,87 +89,32 @@ class TestPopulateReqToExpectedTokenIds(CustomTestCase):
         fb.req_all_ids_lens = torch.tensor(lens, dtype=torch.int64, pin_memory=True)
         return fb
 
-    def test_no_op_when_snapshot_is_none(self) -> None:
-        """Cuda-graph capture's dry-run leaves snapshot fields as None; manager must early-return."""
-        fb = make_forward_batch(self.device, bs=2)
-        pool = self._make_pool(max_reqs=4, max_context_len=8)
-        original = pool.clone()
-        populate_req_to_expected_token_ids(
-            forward_batch=fb, req_to_verify_expected_tokens=pool
-        )
-        DEFAULT_DEVICE_MODULE.synchronize()
-        self.assertTrue(torch.equal(pool, original))
-
-    def test_no_op_when_pool_is_none(self) -> None:
-        """When the validator is off the device pool is None; manager must early-return without touching anything."""
-        fb = self._fb_with_snapshot(req_pool_indices=[1], lens=[3], flat=[10, 20, 30])
-        populate_req_to_expected_token_ids(
-            forward_batch=fb, req_to_verify_expected_tokens=None
-        )
-
-    def test_no_op_when_bs_zero(self) -> None:
-        """Empty batch (bs == 0) must early-return; no kernel launch."""
-        fb = make_forward_batch(
-            self.device,
-            bs=0,
-            req_pool_indices=torch.zeros(0, dtype=torch.int64, device=self.device),
-            seq_lens=torch.zeros(0, dtype=torch.int32, device=self.device),
-        )
-        fb.req_all_ids_flat = torch.zeros(0, dtype=torch.int64, pin_memory=True)
-        fb.req_all_ids_lens = torch.zeros(0, dtype=torch.int64, pin_memory=True)
-        pool = self._make_pool(max_reqs=4, max_context_len=8)
-        original = pool.clone()
-        populate_req_to_expected_token_ids(
-            forward_batch=fb, req_to_verify_expected_tokens=pool
-        )
-        DEFAULT_DEVICE_MODULE.synchronize()
-        self.assertTrue(torch.equal(pool, original))
-
-    def test_raises_when_lens_length_mismatches_batch_size(self) -> None:
-        """req_all_ids_lens length must equal forward_batch batch size; mismatch indicates a corrupted snapshot."""
+    def test_packed_history_uses_lane_order_and_preserves_wide_ids(self):
+        wide = 2**60 + 7
         fb = self._fb_with_snapshot(
-            req_pool_indices=[1, 2], lens=[3], flat=[10, 20, 30]
+            req_pool_indices=[3, 1], lens=[2, 3], flat=[wide, 2, 3, 4, 5]
         )
-        pool = self._make_pool(max_reqs=4, max_context_len=8)
-        with self.assertRaisesRegex(RuntimeError, "req_all_ids_lens length"):
-            populate_req_to_expected_token_ids(
-                forward_batch=fb, req_to_verify_expected_tokens=pool
-            )
+        self.stage(fb)
+        self.assertEqual(self.history[:5].tolist(), [wide, 2, 3, 4, 5])
+        self.assertEqual(self.offsets.tolist(), [0, 2, 5, 5])
+        self.stage(self._fb_with_snapshot(req_pool_indices=[2], lens=[1], flat=[6]))
+        self.assertEqual(self.offsets.tolist(), [0, 1, 1, 1])
+        self.assertEqual(self.history[0].item(), 6)
+        self.stage(self._fb_with_snapshot(req_pool_indices=[], lens=[], flat=[]))
+        self.assertEqual(self.offsets.tolist(), [0] * 4)
+        self.stage(fb)
+        fb.req_all_ids_flat = fb.req_all_ids_lens = None
+        self.stage(fb)
+        self.assertEqual(self.offsets.tolist(), [0] * 4)
 
-    def test_raises_when_cumsum_does_not_match_flat_numel(self) -> None:
-        """cumsum(lens) must equal flat.numel(); inconsistent snapshot raises."""
-        fb = self._fb_with_snapshot(
-            req_pool_indices=[1, 2], lens=[3, 4], flat=[10, 20, 30, 40]
-        )
-        pool = self._make_pool(max_reqs=4, max_context_len=8)
-        with self.assertRaisesRegex(RuntimeError, "snapshot inconsistent"):
-            populate_req_to_expected_token_ids(
-                forward_batch=fb, req_to_verify_expected_tokens=pool
-            )
-
-    def test_happy_path_scatters_each_req_into_its_pool_row(self) -> None:
-        """Scatter populates pool[rp, :len_r] = req_r's flattened tokens; other rows untouched."""
-        fb = self._fb_with_snapshot(
-            req_pool_indices=[1, 3],
-            lens=[3, 2],
-            flat=[10, 20, 30, 40, 50],
-        )
-        pool = self._make_pool(max_reqs=5, max_context_len=8)
-        original = pool.clone()
-        populate_req_to_expected_token_ids(
-            forward_batch=fb, req_to_verify_expected_tokens=pool
-        )
-        DEFAULT_DEVICE_MODULE.synchronize()
-
-        pool_cpu = pool.cpu()
-        self.assertEqual(pool_cpu[1, :3].tolist(), [10, 20, 30])
-        self.assertEqual(pool_cpu[3, :2].tolist(), [40, 50])
-        # Other rows must be left at their pre-scatter sentinel.
-        for untouched in (0, 2, 4):
-            self.assertTrue(
-                torch.equal(pool_cpu[untouched], original[untouched].cpu()),
-                f"row {untouched} was unexpectedly modified",
-            )
+    def test_bad_snapshot_cannot_cross_lanes_or_exceed_staging(self):
+        for lens, count in (([1], 1), ([2, 1], 2), ([-1, 2], 1), ([5, 8], 13)):
+            with self.subTest(lens=lens), self.assertRaises(ValueError):
+                self.stage(
+                    self._fb_with_snapshot(
+                        req_pool_indices=[1, 2], lens=lens, flat=[5] * count
+                    )
+                )
 
 
 if __name__ == "__main__":

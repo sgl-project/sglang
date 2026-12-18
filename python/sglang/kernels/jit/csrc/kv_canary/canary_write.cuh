@@ -72,7 +72,7 @@ struct WriteTile {
 
 // Thread 0's walk along one request's chain.
 struct ChainState {
-  uint64_t prev_hash;
+  uint64_t prefix_hash;
   int64_t prev_position;
   bool assert_position;
   int64_t entries_written;
@@ -92,7 +92,7 @@ SGL_DEVICE void load_tile_row(const WriteKernelParams& p, WriteTile& tile, uint3
     if (slot >= 0) {
       tile.stored_token[i] = canary_load_field<PAGED>(p.labels, slot, kCanaryFieldToken);
       tile.stored_position[i] = canary_load_field<PAGED>(p.labels, slot, kCanaryFieldPosition);
-      tile.stored_chain_hash[i] = canary_load_field<PAGED>(p.labels, slot, kCanaryFieldPrevHash);
+      tile.stored_chain_hash[i] = canary_load_field<PAGED>(p.labels, slot, kCanaryFieldPrefixHash);
     }
   }
 }
@@ -132,7 +132,7 @@ SGL_DEVICE void check_seal(const WriteKernelParams& p, const WriteTile& tile, ui
 }
 
 // A required row the plan could not resolve: a new row, or the seed of a request's new rows.
-SGL_DEVICE void report_unbound_row(const WriteKernelParams& p, int64_t position, int64_t token, uint64_t prev_hash) {
+SGL_DEVICE void report_unbound_row(const WriteKernelParams& p, int64_t position, int64_t token, uint64_t prefix_hash) {
   record_violation(
       p.violation_sink,
       ViolationRow{
@@ -140,7 +140,7 @@ SGL_DEVICE void report_unbound_row(const WriteKernelParams& p, int64_t position,
           /* position = */ position,
           /* stored_token = */ token,
           /* expected_token = */ token,
-          /* stored_chain_hash = */ static_cast<int64_t>(prev_hash),
+          /* stored_chain_hash = */ static_cast<int64_t>(prefix_hash),
           /* expected_aux = */ 0,
           /* fail_reason_bits = */ static_cast<int64_t>(FailReason::kWriteRowUnbound),
       });
@@ -170,7 +170,7 @@ SGL_DEVICE void stamp_row(const WriteKernelParams& p, const WriteTile& tile, uin
               /* position = */ position,
               /* stored_token = */ token,
               /* expected_token = */ expected_token,
-              /* stored_chain_hash = */ static_cast<int64_t>(chain.prev_hash),
+              /* stored_chain_hash = */ static_cast<int64_t>(chain.prefix_hash),
               /* expected_aux = expected_position */ expected_position,
               /* fail_reason_bits = */ static_cast<int64_t>(mismatch_bits),
           });
@@ -187,7 +187,7 @@ SGL_DEVICE void stamp_row(const WriteKernelParams& p, const WriteTile& tile, uin
               /* position = */ position,
               /* stored_token = */ token,
               /* expected_token = */ token,
-              /* stored_chain_hash = */ static_cast<int64_t>(chain.prev_hash),
+              /* stored_chain_hash = */ static_cast<int64_t>(chain.prefix_hash),
               /* expected_aux = expected_position */ expected_position_chain,
               /* fail_reason_bits = */ static_cast<int64_t>(FailReason::kWritePositionMismatch),
           });
@@ -197,7 +197,7 @@ SGL_DEVICE void stamp_row(const WriteKernelParams& p, const WriteTile& tile, uin
 
   canary_store_field<PAGED>(p.labels, slot, kCanaryFieldToken, token);
   canary_store_field<PAGED>(p.labels, slot, kCanaryFieldPosition, position);
-  canary_store_field<PAGED>(p.labels, slot, kCanaryFieldPrevHash, static_cast<int64_t>(chain.prev_hash));
+  canary_store_field<PAGED>(p.labels, slot, kCanaryFieldPrefixHash, static_cast<int64_t>(chain.prefix_hash));
   // With no sources, clear the fingerprint in the serial stamp. A fake PD
   // prefix can reuse padding row 0 for every token in a tile.
   if (p.num_sources == 0) {
@@ -240,10 +240,10 @@ __global__ void canary_write_kernel(const WriteKernelParams __grid_constant__ p)
     const int64_t seed_slot_idx = p.write_seed_slot_indices[r];
     // An unbound seed chains the new rows from the anchor, as compute_slot_hash does for any
     // negative row; the next forward skips their first chain link with it.
-    chain.prev_hash = compute_slot_hash<PAGED>(p.labels, seed_slot_idx);
+    chain.prefix_hash = compute_slot_hash<PAGED>(p.labels, seed_slot_idx);
     if constexpr (!SEAL) {
       if (seed_slot_idx == kUnboundRow) {
-        report_unbound_row(p, p.positions[entry_start] - 1, -1, chain.prev_hash);
+        report_unbound_row(p, p.positions[entry_start] - 1, -1, chain.prefix_hash);
       }
     }
     // Assumes eagle topk=1 (linear chain). Under topk>1 target_verify would be a tree and
@@ -267,19 +267,19 @@ __global__ void canary_write_kernel(const WriteKernelParams __grid_constant__ p)
         if (tile.slot[i] < 0) {
           if constexpr (!SEAL) {
             if (tile.slot[i] == kUnboundRow) {
-              report_unbound_row(p, tile.position[i], tile.token[i], chain.prev_hash);
+              report_unbound_row(p, tile.position[i], tile.token[i], chain.prefix_hash);
             }
           }
           continue;
         }
         ++chain.entries_written;
         if constexpr (SEAL) {
-          check_seal(p, tile, i, static_cast<int64_t>(chain.prev_hash));
+          check_seal(p, tile, i, static_cast<int64_t>(chain.prefix_hash));
         } else {
           stamp_row<PAGED>(p, tile, i, chain);
         }
-        chain.prev_hash = splitmix64_mix3(
-            chain.prev_hash, static_cast<uint64_t>(tile.token[i]), static_cast<uint64_t>(tile.position[i]));
+        chain.prefix_hash = splitmix64_mix3(
+            chain.prefix_hash, static_cast<uint64_t>(tile.token[i]), static_cast<uint64_t>(tile.position[i]));
       }
     }
 

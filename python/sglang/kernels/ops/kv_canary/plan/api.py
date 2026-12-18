@@ -24,32 +24,47 @@ def launch_canary_plan_kernels(
     prefix_lens: torch.Tensor,
     extend_seq_lens: torch.Tensor,
     req_to_token: torch.Tensor,
+    out_cache_loc: torch.Tensor,
+    write_rows_out: torch.Tensor,
     swa_window_size: int,
-    full_to_swa_index_mapping: Optional[torch.Tensor],
+    id_table: Optional[torch.Tensor],
+    id_table_unit: int,
+    num_label_rows: int,
     verify_capacity: int,
     req_to_verify_expected_tokens: Optional[torch.Tensor],
     req_to_verify_expected_tokens_valid_lens: Optional[torch.Tensor],
     kv_token_id_vs_position_offset: int,
 ) -> None:
-    """Fill verify_plan_out + write_plan_out from normalized canary plan inputs.
+    """Resolve one band's rows for a forward: fill verify_plan_out, write_plan_out and write_rows_out
+    from normalized canary plan inputs. The head, tail and canary info read these, never the request
+    or id table, so a scheduler that rewrites those tables after this returns cannot change what they
+    check.
+
+    **Resolving an id.** A request-table id names this band's label row
+    ``id_table[id // id_table_unit] * id_table_unit + id % id_table_unit`` (the id itself when
+    ``id_table`` is None). An id outside the table, a table entry <= 0 (the padding row: a window's
+    evicted rows, a page map's sink) or a row outside ``[1, num_label_rows)`` resolves to none.
 
     For each req r with req_pool_indices[r] != 0 (0 = padding sentinel):
 
     - **Verify entries**: one per pos in [window_start, prefix_lens[r]), where window_start = max(0,
-      prefix_lens[r] - swa_window_size) if SWA else 0. slot_idx = req_to_token[req_pool_indices[r], pos]
-      (SWA-translated via full_to_swa_index_mapping if non-None); prev_slot_idx =
-      req_to_token[req_pool_indices[r], pos-1] for pos > 0, else -1. (SWA windows do NOT reset the chain —
-      the writer chains across the entire prefix; sweep verify within an SWA window dereferences the real
-      predecessor for chain-link reconstruction.) Expected-token gather: when
-      ``req_to_verify_expected_tokens`` is supplied, ``expected_input_id =
+      prefix_lens[r] - swa_window_size) if SWA else 0. slot_idx = the row of
+      req_to_token[req_pool_indices[r], pos], or UNBOUND_ROW when it resolves to none, which the verify
+      kernel reports. prev_slot_idx = the row of req_to_token[req_pool_indices[r], pos-1] for pos > 0
+      (SWA windows do NOT reset the chain), 0 when it resolves to none (the evicted row before a window,
+      or a required row its own entry reports; the chain check is skipped), -1 at pos 0 (the anchor).
+      Expected-token gather: when ``req_to_verify_expected_tokens`` is supplied, ``expected_input_id =
       req_to_verify_expected_tokens[rp, pos + kv_token_id_vs_position_offset]`` when ``0 <= pos +
       kv_token_id_vs_position_offset < req_to_verify_expected_tokens_valid_lens[r]``, else the ``-1``
       sentinel (which the verify kernel treats as "skip token-id check").
     - **Write metadata** (when extend_seq_lens[r] > 0): contribute extend_seq_lens[r] to the per-req
-      write count (for write_offsets cumsum). Per-req chain seed = req_to_token[req_pool_indices[r],
-      prefix_lens[r]-1] (SWA-translated), or -1 if prefix_lens[r] == 0. Per-token write data
-      (input_ids / positions / out_cache_loc) is NOT materialized here — launch_canary_write_kernel
-      reads it directly from ForwardBatch via write_offsets.
+      write count (for write_offsets cumsum). Per-req chain seed = the row of
+      req_to_token[req_pool_indices[r], prefix_lens[r]-1] (UNBOUND_ROW when it resolves to none, which
+      the head's write kernel reports), or -1 if prefix_lens[r] == 0. Token ids and positions are NOT
+      materialized here — launch_canary_write_kernel reads them from the forward's inputs via
+      write_offsets.
+    - **New rows**: write_rows_out[i] = the row of out_cache_loc[i] for every write entry i, or
+      UNBOUND_ROW, which the head reports and neither pass writes.
 
     Args:
         verify_plan_out: Pre-allocated VerifyPlan; filled in-place.
@@ -57,13 +72,16 @@ def launch_canary_plan_kernels(
         req_pool_indices: Per-row ReqToTokenPool row index, shape [bs], int64. 0 is the padding sentinel.
         prefix_lens: Per-req prefix length already written before this step, shape [bs], int64.
         extend_seq_lens: Per-req tokens being written this step, shape [bs], int64.
-        req_to_token: ReqToTokenPool.req_to_token; full-pool slot index table, shape [max_reqs, max_seq_len],
-            int32.
+        req_to_token: ReqToTokenPool.req_to_token; request-table ids, shape [max_reqs, max_seq_len], int32.
+        out_cache_loc: Request-table ids of the rows this forward writes, flattened across reqs in
+            write_offsets order, shape [num_tokens], int64.
+        write_rows_out: Output label row per write entry, shape [>= num_tokens], int64.
         swa_window_size: 0 for the FULL canary group; positive window length for the SWA group.
-        full_to_swa_index_mapping: SWA LUT, shape [full_pool_size + 1], int64, or None. Required (non-None) iff
-            swa_window_size > 0. Used to translate verify slot indices and chain-seed slot indices at plan time.
-            Loaded element-typed via Triton ``tl.load``; intermediate translated slot values are int64 inside the
-            kernel and stored in the int64 plan schema.
+        id_table: The band's id table, shape [table_len], int64, or None when its rows are the ids.
+            Required (non-None) iff swa_window_size > 0.
+        id_table_unit: Request-table ids per table entry: 1 for a window table, the page size for a
+            page map.
+        num_label_rows: The band's label rows; a resolved row must fall in [1, num_label_rows).
         verify_capacity: Length of verify_plan_out.verify_*; on overflow the offsets kernel clears
             verify_enable and plan_entries skips the scatter.
         req_to_verify_expected_tokens: Optional source-of-truth token pool, shape [max_reqs, max_context_len],
@@ -80,21 +98,17 @@ def launch_canary_plan_kernels(
     Implementation:
         - Two sub-kernels launched in sequence:
           1. Triton ``_plan_offsets_kernel`` (1-D grid ``(1,)``, single program over all ``bs`` reqs):
-             reads req_pool_indices[r], prefix_lens[r], extend_seq_lens[r] for each r; computes
-             verify_count = (prefix_lens - window_start) and write_count = extend_seq_lens (both 0 if rp == 0
-             padding); gathers seed_slot_full = req_to_token[rp, prefix_lens - 1] (or -1 if prefix_lens == 0),
-             SWA-translates seed_slot via full_to_swa_index_mapping[seed_slot_full] if non-None; runs
-             block-level cumsum (``tl.cumsum``) to produce verify_offsets[_PLAN_BS_BLOCK_SIZE + 1] and
-             write_plan_out.write_offsets[write_req_capacity + 1] in-place; scatters write_seed slots; writes
-             scalar totals ``verify_plan_out.verify_num_valid`` and ``write_plan_out.write_num_valid_reqs``.
+             computes verify_count = (prefix_lens - window_start) and write_count = extend_seq_lens (both
+             0 if rp == 0 padding), resolves each req's seed row, runs block-level cumsum
+             (``tl.cumsum``) to produce verify_offsets[_PLAN_BS_BLOCK_SIZE + 1] and
+             write_plan_out.write_offsets[write_req_capacity + 1] in-place; scatters write_seed slots;
+             writes scalar totals ``verify_plan_out.verify_num_valid`` and
+             ``write_plan_out.write_num_valid_reqs``.
           2. CUDA ``plan_entries_persistent_kernel`` (1-D persistent grid sized to ``num_sms *
              kBlocksPerSm`` blocks of ``kBlockSize`` threads), wrapped by Python
-             ``launch_plan_entries_kernel``: each thread grid-strides over ``tid ∈ [0, total_verify)``,
-             locates its owning req via ``find_req_id`` (binary search on verify_offsets), computes
-             out_position = window_start[req_id] + (tid - verify_offsets[req_id]), gathers slot =
-             req_to_token[rp, out_position] (SWA-translated when ``HAS_SWA_LUT``), prev_slot =
-             req_to_token[rp, out_position - 1] when out_position > 0 (also translated) else -1, and
-             scatters (slot, position, prev_slot) into verify_plan_out at flat index tid.
+             ``launch_plan_entries_kernel``: grid-strides over the write entries, resolving each new
+             row, then over ``tid ∈ [0, total_verify)``, locating each entry's req via ``find_req_id``
+             (binary search on verify_offsets) and resolving its row and predecessor.
         - All output tensors are addressed at addresses baked into the cuda-graph capture.
 
     Calling contract:
@@ -108,13 +122,18 @@ def launch_canary_plan_kernels(
     :func:`sglang.kernels.ops.kv_canary.plan_ref.launch_canary_plan_kernels_torch_reference`; both the Triton
     offsets kernel and the CUDA JIT entries kernel must match byte-for-byte.
     """
-    # SWA plans are meaningless without the full->swa LUT (entries would carry
-    # untranslated full-pool slots), so this is a cross-backend contract, not a
-    # CUDA-only guard. Enforce it before dispatching: the torch reference does not
-    # re-check, so leaving it below the early-return would silently skip it.
-    if swa_window_size > 0 and full_to_swa_index_mapping is None:
+    # SWA plans are meaningless without the window's id table (entries would carry
+    # full-pool ids), so this is a cross-backend contract, not a CUDA-only guard.
+    # Enforce it before dispatching: the torch reference does not re-check, so
+    # leaving it below the early-return would silently skip it.
+    if swa_window_size > 0 and id_table is None:
         raise ValueError(
-            "kv-canary: launch_canary_plan_kernels requires full_to_swa_index_mapping when swa_window_size > 0"
+            "kv-canary: launch_canary_plan_kernels requires id_table when swa_window_size > 0"
+        )
+    if int(write_rows_out.shape[0]) < int(out_cache_loc.shape[0]):
+        raise ValueError(
+            f"kv-canary: write_rows_out holds {int(write_rows_out.shape[0])} rows for "
+            f"{int(out_cache_loc.shape[0])} tokens"
         )
 
     if use_torch_reference(verify_plan_out.verify_slot_indices.device):
@@ -129,8 +148,12 @@ def launch_canary_plan_kernels(
             prefix_lens=prefix_lens,
             extend_seq_lens=extend_seq_lens,
             req_to_token=req_to_token,
+            out_cache_loc=out_cache_loc,
+            write_rows_out=write_rows_out,
             swa_window_size=swa_window_size,
-            full_to_swa_index_mapping=full_to_swa_index_mapping,
+            id_table=id_table,
+            id_table_unit=id_table_unit,
+            num_label_rows=num_label_rows,
             verify_capacity=verify_capacity,
             req_to_verify_expected_tokens=req_to_verify_expected_tokens,
             req_to_verify_expected_tokens_valid_lens=req_to_verify_expected_tokens_valid_lens,
@@ -145,9 +168,9 @@ def launch_canary_plan_kernels(
             f"got bs={bs}. Bump _PLAN_BS_BLOCK_SIZE if real workloads need this."
         )
     device = verify_plan_out.verify_slot_indices.device
-    verify_offsets_scratch = torch.empty(
-        _PLAN_BS_BLOCK_SIZE + 1, dtype=torch.int64, device=device
-    )
+    verify_offsets_scratch = verify_plan_out.offsets
+    if verify_offsets_scratch is None:
+        verify_offsets_scratch = torch.empty(bs + 1, dtype=torch.int64, device=device)
 
     plan_verify_capacity = int(verify_plan_out.verify_slot_indices.shape[0])
     if verify_capacity != plan_verify_capacity:
@@ -163,7 +186,9 @@ def launch_canary_plan_kernels(
         prefix_lens=prefix_lens,
         extend_seq_lens=extend_seq_lens,
         req_to_token=req_to_token,
-        full_to_swa_index_mapping=full_to_swa_index_mapping,
+        id_table=id_table,
+        id_table_unit=id_table_unit,
+        num_label_rows=num_label_rows,
         out_verify_offsets_scratch=verify_offsets_scratch,
         out_write_offsets=write_plan_out.write_offsets,
         out_write_seed_slot_indices=write_plan_out.write_seed_slot_indices,
@@ -178,15 +203,20 @@ def launch_canary_plan_kernels(
         req_pool_indices=req_pool_indices,
         prefix_lens=prefix_lens,
         req_to_token=req_to_token,
-        full_to_swa_index_mapping=full_to_swa_index_mapping,
+        id_table=id_table,
+        id_table_unit=id_table_unit,
+        num_label_rows=num_label_rows,
         verify_offsets_scratch=verify_offsets_scratch,
         verify_enable=verify_plan_out.enable,
         req_to_verify_expected_tokens=req_to_verify_expected_tokens,
         req_to_verify_expected_tokens_valid_lens=req_to_verify_expected_tokens_valid_lens,
+        write_offsets=write_plan_out.write_offsets,
+        out_cache_loc=out_cache_loc,
         out_verify_slot_indices=verify_plan_out.verify_slot_indices,
         out_verify_expected_tokens=verify_plan_out.verify_expected_tokens,
         out_verify_expected_positions=verify_plan_out.verify_expected_positions,
         out_verify_prev_slot_indices=verify_plan_out.verify_prev_slot_indices,
+        out_write_rows=write_rows_out,
         kv_token_id_vs_position_offset=int(kv_token_id_vs_position_offset),
         swa_window_size=int(swa_window_size),
     )

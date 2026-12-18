@@ -9,6 +9,7 @@ import triton.language as tl
 from sglang.kernels.ops.kv_canary.consts import (
     REQ_POOL_IDX_PADDING,
     TOKEN_TO_KV_SLOT_PADDING,
+    UNBOUND_ROW,
 )
 from sglang.kernels.ops.kv_canary.plan.utils import (
     _compute_window_start,
@@ -18,8 +19,8 @@ from sglang.kernels.ops.kv_canary.plan.utils import (
     _require_len,
     _require_min_len,
     _require_same_device,
-    _resolve_swa_lut,
-    _swa_translate_tile,
+    _resolve_id_table,
+    _resolve_rows_tile,
 )
 from sglang.kernels.ops.kv_canary.verify import _assert_contiguous
 
@@ -35,7 +36,9 @@ def launch_plan_offsets_kernel(
     prefix_lens: torch.Tensor,
     extend_seq_lens: torch.Tensor,
     req_to_token: torch.Tensor,
-    full_to_swa_index_mapping: Optional[torch.Tensor],
+    id_table: Optional[torch.Tensor],
+    id_table_unit: int,
+    num_label_rows: int,
     out_verify_offsets_scratch: torch.Tensor,
     out_write_offsets: torch.Tensor,
     out_write_seed_slot_indices: torch.Tensor,
@@ -46,8 +49,8 @@ def launch_plan_offsets_kernel(
     verify_capacity: int,
 ) -> None:
     bs = int(req_pool_indices.shape[0])
-    lut_tensor, lut_len, has_swa_lut = _resolve_swa_lut(
-        full_to_swa_index_mapping, out_verify_offsets_scratch.device
+    table_tensor, table_len, has_id_table = _resolve_id_table(
+        id_table, out_verify_offsets_scratch.device
     )
     req_to_token_stride0 = int(req_to_token.stride(0))
     write_offsets_len = int(out_write_offsets.shape[0])
@@ -58,7 +61,7 @@ def launch_plan_offsets_kernel(
         prefix_lens=prefix_lens,
         extend_seq_lens=extend_seq_lens,
         req_to_token=req_to_token,
-        lut_tensor=lut_tensor,
+        table_tensor=table_tensor,
         out_verify_offsets_scratch=out_verify_offsets_scratch,
         out_write_offsets=out_write_offsets,
         out_write_seed_slot_indices=out_write_seed_slot_indices,
@@ -67,8 +70,10 @@ def launch_plan_offsets_kernel(
         out_write_num_valid_reqs=out_write_num_valid_reqs,
         bs=bs,
         req_to_token_stride0=req_to_token_stride0,
-        lut_len=lut_len,
-        has_swa_lut=has_swa_lut,
+        table_len=table_len,
+        has_id_table=has_id_table,
+        id_table_unit=id_table_unit,
+        num_label_rows=num_label_rows,
         write_offsets_len=write_offsets_len,
         write_req_capacity=write_req_capacity,
         verify_capacity=verify_capacity,
@@ -79,7 +84,7 @@ def launch_plan_offsets_kernel(
         prefix_lens,
         extend_seq_lens,
         req_to_token,
-        lut_tensor,
+        table_tensor,
         out_verify_offsets_scratch,
         out_write_offsets,
         out_write_seed_slot_indices,
@@ -88,15 +93,18 @@ def launch_plan_offsets_kernel(
         out_write_num_valid_reqs,
         bs,
         req_to_token_stride0,
-        lut_len,
+        table_len,
+        int(id_table_unit),
+        int(num_label_rows),
         BS_BLOCK=_PLAN_BS_BLOCK_SIZE,
         SWA_WINDOW=int(swa_window_size),
-        HAS_SWA_LUT=has_swa_lut,
+        HAS_ID_TABLE=has_id_table,
         WRITE_OFFSETS_LEN=write_offsets_len,
         WRITE_REQ_CAPACITY=write_req_capacity,
         VERIFY_CAPACITY=verify_capacity,
         REQ_POOL_IDX_PADDING=REQ_POOL_IDX_PADDING,
         TOKEN_TO_KV_SLOT_PADDING=TOKEN_TO_KV_SLOT_PADDING,
+        UNBOUND_ROW=UNBOUND_ROW,
     )
 
 
@@ -106,7 +114,7 @@ def _validate_offsets_kernel_inputs(
     prefix_lens: torch.Tensor,
     extend_seq_lens: torch.Tensor,
     req_to_token: torch.Tensor,
-    lut_tensor: torch.Tensor,
+    table_tensor: torch.Tensor,
     out_verify_offsets_scratch: torch.Tensor,
     out_write_offsets: torch.Tensor,
     out_write_seed_slot_indices: torch.Tensor,
@@ -115,8 +123,10 @@ def _validate_offsets_kernel_inputs(
     out_write_num_valid_reqs: torch.Tensor,
     bs: int,
     req_to_token_stride0: int,
-    lut_len: int,
-    has_swa_lut: bool,
+    table_len: int,
+    has_id_table: bool,
+    id_table_unit: int,
+    num_label_rows: int,
     write_offsets_len: int,
     write_req_capacity: int,
     verify_capacity: int,
@@ -125,7 +135,7 @@ def _validate_offsets_kernel_inputs(
     _assert_contiguous(prefix_lens, "prefix_lens")
     _assert_contiguous(extend_seq_lens, "extend_seq_lens")
     _assert_contiguous(req_to_token, "req_to_token")
-    _assert_contiguous(lut_tensor, "lut_tensor")
+    _assert_contiguous(table_tensor, "id_table")
     _assert_contiguous(out_verify_offsets_scratch, "out_verify_offsets_scratch")
     _assert_contiguous(out_write_offsets, "out_write_offsets")
     _assert_contiguous(out_write_seed_slot_indices, "out_write_seed_slot_indices")
@@ -137,7 +147,7 @@ def _validate_offsets_kernel_inputs(
     _require_dtype(prefix_lens, "prefix_lens", torch.int64)
     _require_dtype(extend_seq_lens, "extend_seq_lens", torch.int64)
     _require_dtype(req_to_token, "req_to_token", torch.int32)
-    _require_dtype(lut_tensor, "lut_tensor", torch.int64)
+    _require_dtype(table_tensor, "id_table", torch.int64)
     _require_dtype(
         out_verify_offsets_scratch, "out_verify_offsets_scratch", torch.int64
     )
@@ -169,26 +179,24 @@ def _validate_offsets_kernel_inputs(
         raise ValueError(
             f"kv-canary: req_to_token_stride0 must be positive, got {req_to_token_stride0}"
         )
-    if lut_len < 0:
-        raise ValueError(f"kv-canary: lut_len must be non-negative, got {lut_len}")
-    if not isinstance(has_swa_lut, bool):
+    if id_table_unit < 1:
         raise ValueError(
-            f"kv-canary: has_swa_lut must be bool, got {type(has_swa_lut).__name__}"
+            f"kv-canary: id_table_unit must be positive, got {id_table_unit}"
         )
-    if has_swa_lut and lut_len <= 0:
-        raise ValueError("kv-canary: lut_len must be positive when has_swa_lut is True")
-    if not has_swa_lut and lut_len != 0:
-        raise ValueError("kv-canary: lut_len must be 0 when has_swa_lut is False")
+    if num_label_rows < 1:
+        raise ValueError(
+            f"kv-canary: num_label_rows must be positive, got {num_label_rows}"
+        )
 
     _require_len(req_pool_indices, "req_pool_indices", bs)
     _require_len(prefix_lens, "prefix_lens", bs)
     _require_len(extend_seq_lens, "extend_seq_lens", bs)
     _require_2d(req_to_token, "req_to_token")
-    _require_min_len(lut_tensor, "lut_tensor", max(lut_len, 1))
+    _require_min_len(table_tensor, "id_table", max(table_len, 1))
     _require_min_len(
         out_verify_offsets_scratch,
         "out_verify_offsets_scratch",
-        _PLAN_BS_BLOCK_SIZE + 1,
+        bs + 1,
     )
     _require_len(out_write_offsets, "out_write_offsets", write_offsets_len)
     _require_len(
@@ -199,7 +207,7 @@ def _validate_offsets_kernel_inputs(
     _require_len(out_verify_num_valid, "out_verify_num_valid", 1)
     _require_len(out_verify_enable, "out_verify_enable", 1)
     _require_len(out_write_num_valid_reqs, "out_write_num_valid_reqs", 1)
-    _require_1d(lut_tensor, "lut_tensor")
+    _require_1d(table_tensor, "id_table")
 
     if write_offsets_len != write_req_capacity + 1:
         raise ValueError(
@@ -224,7 +232,7 @@ def _validate_offsets_kernel_inputs(
             (prefix_lens, "prefix_lens"),
             (extend_seq_lens, "extend_seq_lens"),
             (req_to_token, "req_to_token"),
-            (lut_tensor, "lut_tensor"),
+            (table_tensor, "id_table"),
             (out_write_offsets, "out_write_offsets"),
             (out_write_seed_slot_indices, "out_write_seed_slot_indices"),
             (out_verify_num_valid, "out_verify_num_valid"),
@@ -241,7 +249,7 @@ def _plan_offsets_kernel(
     prefix_lens_ptr,
     extend_seq_lens_ptr,
     req_to_token_ptr,
-    full_to_swa_lut_ptr,
+    id_table_ptr,
     # Output pointers.
     out_verify_offsets_ptr,
     out_write_offsets_ptr,
@@ -252,16 +260,19 @@ def _plan_offsets_kernel(
     # Runtime sizes.
     bs,
     req_to_token_stride0,
-    swa_lut_len,
+    id_table_len,
+    id_table_unit,
+    num_label_rows,
     # Compile-time constants.
     BS_BLOCK: tl.constexpr,
     SWA_WINDOW: tl.constexpr,
-    HAS_SWA_LUT: tl.constexpr,
+    HAS_ID_TABLE: tl.constexpr,
     WRITE_OFFSETS_LEN: tl.constexpr,
     WRITE_REQ_CAPACITY: tl.constexpr,
     VERIFY_CAPACITY: tl.constexpr,
     REQ_POOL_IDX_PADDING: tl.constexpr,
     TOKEN_TO_KV_SLOT_PADDING: tl.constexpr,
+    UNBOUND_ROW: tl.constexpr,
 ):
     bs_offs = tl.arange(0, BS_BLOCK)  # [BS_BLOCK]
     bs_mask = bs_offs < bs  # [BS_BLOCK] bool
@@ -312,18 +323,21 @@ def _plan_offsets_kernel(
         bs_offs,
         bs_mask,
         req_to_token_ptr,
-        full_to_swa_lut_ptr,
+        id_table_ptr,
         out_write_offsets_ptr,
         out_write_seed_slot_indices_ptr,
         out_write_num_valid_reqs_ptr,
         bs,
         req_to_token_stride0,
-        swa_lut_len,
+        id_table_len,
+        id_table_unit,
+        num_label_rows,
         BS_BLOCK,
-        HAS_SWA_LUT,
+        HAS_ID_TABLE,
         WRITE_OFFSETS_LEN,
         WRITE_REQ_CAPACITY,
         TOKEN_TO_KV_SLOT_PADDING,
+        UNBOUND_ROW,
     )
 
 
@@ -373,22 +387,26 @@ def _plan_write_offsets(
     bs_offs,
     bs_mask,
     req_to_token_ptr,
-    full_to_swa_lut_ptr,
+    id_table_ptr,
     out_write_offsets_ptr,
     out_write_seed_slot_indices_ptr,
     out_write_num_valid_reqs_ptr,
     bs,
     req_to_token_stride0,
-    swa_lut_len,
+    id_table_len,
+    id_table_unit,
+    num_label_rows,
     BS_BLOCK: tl.constexpr,
-    HAS_SWA_LUT: tl.constexpr,
+    HAS_ID_TABLE: tl.constexpr,
     WRITE_OFFSETS_LEN: tl.constexpr,
     WRITE_REQ_CAPACITY: tl.constexpr,
     TOKEN_TO_KV_SLOT_PADDING: tl.constexpr,
+    UNBOUND_ROW: tl.constexpr,
 ):
     has_write_contribution = has_prefix & (write_lens > 0)  # [BS_BLOCK] bool
 
-    # Seed slot per req. prefix_lens == 0 means no prefix → -1 sentinel. Padding row → no write contribution
+    # Seed row per req: the label row of the last prefix token, UNBOUND_ROW when it resolves to none.
+    # prefix_lens == 0 means no prefix → -1 sentinel. Padding row → no write contribution
     # → -1 sentinel either way; we also mask write_lens onto seed below to match the ref's "no write → -1".
     safe_prefix_pos = tl.where(prefix_lens > 0, prefix_lens - 1, 0)  # [BS_BLOCK]
     stride_i64 = req_to_token_stride0  # scalar
@@ -398,15 +416,16 @@ def _plan_write_offsets(
         other=TOKEN_TO_KV_SLOT_PADDING,
     )
 
-    if HAS_SWA_LUT:
-        seed_translated = _swa_translate_tile(  # [BS_BLOCK]
-            seed_full,
-            has_prefix,
-            full_to_swa_lut_ptr,
-            swa_lut_len,
-        )
-    else:
-        seed_translated = seed_full
+    seed_translated = _resolve_rows_tile(  # [BS_BLOCK]
+        seed_full,
+        has_prefix,
+        id_table_ptr,
+        id_table_len,
+        id_table_unit,
+        num_label_rows,
+        HAS_ID_TABLE,
+        UNBOUND_ROW,
+    )
 
     # Reqs with no write contribution should expose seed = -1 (ref's _seed_slot is masked by write_lens > 0).
     minus_one = tl.full((BS_BLOCK,), -1, dtype=seed_translated.dtype)  # [BS_BLOCK]

@@ -7,19 +7,21 @@ import triton
 import triton.language as tl
 
 
-def _resolve_swa_lut(
-    lut: Optional[torch.Tensor], device: torch.device
+def _resolve_id_table(
+    id_table: Optional[torch.Tensor], device: torch.device
 ) -> tuple[torch.Tensor, int, bool]:
-    """Return the (tensor, length, has_lut) triple to launch the plan kernel with.
+    """Return the (tensor, length, has_table) triple to launch the plan kernel with.
 
-    Triton requires a valid tensor pointer at every kernel-arg slot even when ``HAS_SWA_LUT`` is False, so
-    when the caller passes ``None`` we substitute a one-element sentinel tensor and set ``lut_len=0``;
-    the kernel's constexpr branch guarantees no dereference happens. Dtype matches the production LUT
-    (int64) so Triton ``tl.load`` element typing stays consistent.
+    Triton requires a valid tensor pointer at every kernel-arg slot even when ``HAS_ID_TABLE`` is False, so
+    when the caller passes ``None`` we substitute a one-element sentinel tensor and set the length to 0;
+    the kernel's constexpr branch guarantees no dereference happens. An empty table keeps its length 0,
+    which leaves every id outside it, over the same sentinel.
     """
-    if lut is not None:
-        return lut, int(lut.shape[0]), True
-    return torch.zeros(1, dtype=torch.int64, device=device), 0, False
+    if id_table is None:
+        return torch.zeros(1, dtype=torch.int64, device=device), 0, False
+    if id_table.shape[0] == 0:
+        return torch.zeros(1, dtype=torch.int64, device=device), 0, True
+    return id_table, int(id_table.shape[0]), True
 
 
 def _require_dtype(tensor: torch.Tensor, name: str, dtype: torch.dtype) -> None:
@@ -83,15 +85,28 @@ def _compute_window_start(prefix_lens, SWA_WINDOW: tl.constexpr):
 
 
 @triton.jit
-def _swa_translate_tile(raw, mask, lut_ptr, lut_len):
-    """SWA-translate a tile of slot indices. Sentinels (raw < 0) are passed through unchanged.
-
-    ``lut_len`` is the LUT's length (Python int from the host wrapper); when 0 the LUT is unused (the caller
-    will only enter this branch when HAS_SWA_LUT is True, so lut_len is always > 0 in practice).
-    """
-    sentinel = raw < 0
-    safe = tl.where(sentinel, 0, raw)
-    if lut_len > 0:
-        safe = tl.where(safe >= lut_len, lut_len - 1, safe)
-    xlat = tl.load(lut_ptr + safe, mask=mask & (~sentinel), other=0)
-    return tl.where(sentinel, raw, xlat)
+def _resolve_rows_tile(
+    raw,
+    mask,
+    table_ptr,
+    table_len,
+    table_unit,
+    num_label_rows,
+    HAS_ID_TABLE: tl.constexpr,
+    UNBOUND_ROW: tl.constexpr,
+):
+    """A tile of request-table ids resolved to the band's label rows, as resolve_row in
+    canary_plan_entries.cuh: ``table[id // unit] * unit + id % unit``, or UNBOUND_ROW for an id outside
+    the table (any id, for an empty one), a table entry <= 0, or a row outside ``[1, num_label_rows)``.
+    An entry past ``(num_label_rows - 1) // unit`` is unbound before the multiply, which could wrap."""
+    ids = raw.to(tl.int64)
+    if HAS_ID_TABLE:
+        in_table = (ids >= 0) & (ids // table_unit < table_len)
+        safe = tl.where(in_table, ids, 0)
+        entry = tl.load(table_ptr + safe // table_unit, mask=mask & in_table, other=0)
+        bound = in_table & (entry > 0) & (entry <= (num_label_rows - 1) // table_unit)
+        safe_entry = tl.where(bound, entry, 0)
+        rows = tl.where(bound, safe_entry * table_unit + safe % table_unit, UNBOUND_ROW)
+    else:
+        rows = ids
+    return tl.where((rows > 0) & (rows < num_label_rows), rows, UNBOUND_ROW)

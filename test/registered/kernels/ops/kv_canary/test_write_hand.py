@@ -191,7 +191,7 @@ class TestSeedSlot:
         self.buf_pair = _make_default_buf_pair()
 
     def test_seed_slot_idx_negative_uses_anchor(self) -> None:
-        """``seed_slot_idx == -1`` → initial ``running_prev_hash`` is ``splitmix64(consts.CANARY_CHAIN_ANCHOR)``."""
+        """``seed_slot_idx == -1`` → initial ``running_prefix_hash`` is ``splitmix64(consts.CANARY_CHAIN_ANCHOR)``."""
         _run_write(
             buf_pair=self.buf_pair,
             input_ids=[42],
@@ -199,15 +199,15 @@ class TestSeedSlot:
             out_cache_loc=[3],
         )
 
-        stored_token, stored_position, stored_prev_hash, _ = read_slot_fields(
+        stored_token, stored_position, stored_prefix_hash, _ = read_slot_fields(
             canary_buf=self.buf_pair[0], slot_idx=3
         )
         assert stored_token == 42
         assert stored_position == 0
-        assert stored_prev_hash == chain_anchor_signed()
+        assert stored_prefix_hash == chain_anchor_signed()
 
     def test_seed_slot_idx_loads_predecessor(self) -> None:
-        """``seed_slot_idx >= 0`` → load 3 fields (token, position, prev_hash) from ``canary_buf[seed]`` and splitmix64_mix3-advance into prev_hash."""
+        """``seed_slot_idx >= 0`` → load 3 fields (token, position, prefix_hash) from ``canary_buf[seed]`` and splitmix64_mix3-advance into prefix_hash."""
         # Step: pre-stamp slot 7 with a known chain link.
         seed_token, seed_position = 100, 4
         seed_prev_signed = to_signed_int64(splitmix64(consts.CANARY_CHAIN_ANCHOR))
@@ -216,7 +216,7 @@ class TestSeedSlot:
             slot_idx=7,
             token=seed_token,
             position=seed_position,
-            prev_hash=seed_prev_signed,
+            prefix_hash=seed_prev_signed,
         )
 
         _run_write(
@@ -227,18 +227,18 @@ class TestSeedSlot:
             seed_slot_indices=[7],
         )
 
-        expected_prev_hash = splitmix64_mix3(
+        expected_prefix_hash = splitmix64_mix3(
             splitmix64(consts.CANARY_CHAIN_ANCHOR), seed_token, seed_position
         )
-        _, _, stored_prev_hash, _ = read_slot_fields(
+        _, _, stored_prefix_hash, _ = read_slot_fields(
             canary_buf=self.buf_pair[0], slot_idx=2
         )
-        assert stored_prev_hash == to_signed_int64(expected_prev_hash)
+        assert stored_prefix_hash == to_signed_int64(expected_prefix_hash)
 
     def test_seed_slot_chain_link_continuous(self) -> None:
-        """After write, ``slot[0].prev_hash`` is consistent with verify's chain reconstruction from seed."""
+        """After write, ``slot[0].prefix_hash`` is consistent with verify's chain reconstruction from seed."""
         # Step 1: write a chain from seed slot=7 → newly written slot=2. Then run verify with prev=7 and
-        # assert no violation — i.e., slot[2].prev_hash is splitmix64_mix3(seed.prev_hash, seed.token, seed.position).
+        # assert no violation — i.e., slot[2].prefix_hash is splitmix64_mix3(seed.prefix_hash, seed.token, seed.position).
         cuda_buf = self.buf_pair[0]
         seed_token, seed_position = 11, 0
         seed_prev_signed = to_signed_int64(splitmix64(consts.CANARY_CHAIN_ANCHOR))
@@ -247,7 +247,7 @@ class TestSeedSlot:
             slot_idx=7,
             token=seed_token,
             position=seed_position,
-            prev_hash=seed_prev_signed,
+            prefix_hash=seed_prev_signed,
         )
 
         _run_write(
@@ -288,13 +288,15 @@ class TestSeedSlot:
         buf_pair = (cuda_buf, ref_buf)
         seed_token = 7
         seed_position = 10
-        seed_prev_hash_signed = to_signed_int64(splitmix64(consts.CANARY_CHAIN_ANCHOR))
+        seed_prefix_hash_signed = to_signed_int64(
+            splitmix64(consts.CANARY_CHAIN_ANCHOR)
+        )
         stamp_pair(
             buf_pair,
             slot_idx=42,
             token=seed_token,
             position=seed_position,
-            prev_hash=seed_prev_hash_signed,
+            prefix_hash=seed_prefix_hash_signed,
         )
 
         predecessor_advance = splitmix64_mix3(
@@ -306,10 +308,10 @@ class TestSeedSlot:
         real_kv = [0, 0, 0, 0, 0]
         out_cache_loc = [0, 1, 2, 3, 4]
 
-        expected_prev_hashes: list[int] = []
+        expected_prefix_hashes: list[int] = []
         running = predecessor_advance
         for t, p, r in zip(tokens, positions, real_kv):
-            expected_prev_hashes.append(running)
+            expected_prefix_hashes.append(running)
             running = splitmix64_mix3(running, t, p)
 
         cuda_log, _ = _run_write(
@@ -322,14 +324,14 @@ class TestSeedSlot:
         )
 
         for slot_idx, expected_token, expected_position, expected_prev_u64 in zip(
-            out_cache_loc, tokens, positions, expected_prev_hashes
+            out_cache_loc, tokens, positions, expected_prefix_hashes
         ):
-            stored_token, stored_position, stored_prev_hash, stored_real_kv_hash = (
+            stored_token, stored_position, stored_prefix_hash, stored_real_kv_hash = (
                 read_slot_fields(canary_buf=cuda_buf, slot_idx=slot_idx)
             )
             assert stored_token == expected_token
             assert stored_position == expected_position
-            assert stored_prev_hash == to_signed_int64(expected_prev_u64)
+            assert stored_prefix_hash == to_signed_int64(expected_prev_u64)
             assert stored_real_kv_hash == 0
 
         assert int(cuda_log.write_index[0].item()) == 0
@@ -340,13 +342,13 @@ class TestSeedSlot:
         seed_token = 7
         seed_position = 1
         seed_real_kv = 0
-        expected_seed_prev_hash = splitmix64(consts.CANARY_CHAIN_ANCHOR)
+        expected_seed_prefix_hash = splitmix64(consts.CANARY_CHAIN_ANCHOR)
         stamp_pair(
             self.buf_pair,
             slot_idx=seed_slot,
             token=seed_token,
             position=seed_position,
-            prev_hash=to_signed_int64(expected_seed_prev_hash),
+            prefix_hash=to_signed_int64(expected_seed_prefix_hash),
             real_kv_hash=to_signed_int64(seed_real_kv),
         )
 
@@ -354,7 +356,7 @@ class TestSeedSlot:
         new_token = 13
         new_position = 2
         expected_running = splitmix64_mix3(
-            expected_seed_prev_hash, seed_token, seed_position
+            expected_seed_prefix_hash, seed_token, seed_position
         )
 
         _run_write(
@@ -369,7 +371,7 @@ class TestSeedSlot:
         assert new_stored[0] == new_token
         assert new_stored[1] == new_position
         assert new_stored[2] == to_signed_int64(expected_running), (
-            f"new slot prev_hash {new_stored[2]} != expected {to_signed_int64(expected_running)}"
+            f"new slot prefix_hash {new_stored[2]} != expected {to_signed_int64(expected_running)}"
         )
 
 
@@ -393,14 +395,14 @@ class TestChain:
         out_cache_loc = [0, 1, 2, 3, 4]
         real_kv_hashes = [0, 0, 0, 0, 0]
 
-        # Step 1: compute the expected stored prev_hash sequence in pure Python via splitmix64.
-        expected_prev_hashes_u64: list[int] = []
+        # Step 1: compute the expected stored prefix_hash sequence in pure Python via splitmix64.
+        expected_prefix_hashes_u64: list[int] = []
         running = splitmix64(consts.CANARY_CHAIN_ANCHOR)
         for token, position, real_kv_hash in zip(tokens, positions, real_kv_hashes):
-            expected_prev_hashes_u64.append(running)
+            expected_prefix_hashes_u64.append(running)
             running = splitmix64_mix3(running, token, position)
-        expected_prev_hashes_signed = [
-            to_signed_int64(h) for h in expected_prev_hashes_u64
+        expected_prefix_hashes_signed = [
+            to_signed_int64(h) for h in expected_prefix_hashes_u64
         ]
 
         _run_write(
@@ -412,18 +414,18 @@ class TestChain:
 
         # Step 2: verify every slot's stored 4 fields match the hardcoded expected sequence.
         for slot_idx, expected_token, expected_position, expected_prev_signed in zip(
-            out_cache_loc, tokens, positions, expected_prev_hashes_signed
+            out_cache_loc, tokens, positions, expected_prefix_hashes_signed
         ):
-            stored_token, stored_position, stored_prev_hash, stored_real_kv_hash = (
+            stored_token, stored_position, stored_prefix_hash, stored_real_kv_hash = (
                 read_slot_fields(canary_buf=self.buf_pair[0], slot_idx=slot_idx)
             )
             assert stored_token == expected_token
             assert stored_position == expected_position
-            assert stored_prev_hash == expected_prev_signed
+            assert stored_prefix_hash == expected_prev_signed
             assert stored_real_kv_hash == 0
 
     def test_chain_advances_with_real_kv_hash_all(self) -> None:
-        """ALL mode + 2 sources + 5-step chain: stored prev_hash recoverable from seed."""
+        """ALL mode + 2 sources + 5-step chain: stored prefix_hash recoverable from seed."""
         cuda_buf = self.buf_pair[0]
         sources_cuda = make_real_kv_sources(
             count=2,
@@ -453,7 +455,7 @@ class TestChain:
                 canary_buf=cuda_buf, slot_idx=slot_idx
             )[2:]
             assert stored_prev_signed == to_signed_int64(running), (
-                f"slot {slot_idx}: stored prev_hash != recomputed chain step"
+                f"slot {slot_idx}: stored prefix_hash != recomputed chain step"
             )
             running = splitmix64_mix3(running, token, position)
 

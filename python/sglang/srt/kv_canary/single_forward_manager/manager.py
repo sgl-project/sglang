@@ -6,26 +6,29 @@ from typing import TYPE_CHECKING, Optional
 
 import torch
 
+from sglang.kernels.ops.kv_canary.label_rows import num_label_rows
 from sglang.kernels.ops.kv_canary.verify import CanaryLaunchTag, CanaryPass, VerifyPlan
 from sglang.kernels.ops.kv_canary.write import WritePlan
 from sglang.srt.kv_canary.config import CanaryConfig
 from sglang.srt.kv_canary.endpoint import CanaryEndpoint
 from sglang.srt.kv_canary.expected_inputs import ExpectedInputs
-from sglang.srt.kv_canary.plan_input import PlanInput
 from sglang.srt.kv_canary.req_to_expected_token_ids_manager import (
-    populate_req_to_expected_token_ids,
+    stage_history,
 )
 from sglang.srt.kv_canary.runner.enable_warner import CanaryEnableWarner
 from sglang.srt.kv_canary.runner.kernel_launcher import (
+    ForwardInputs,
+    forward_inputs,
     invoke_plan,
     launch_endpoints_per_forward,
 )
 from sglang.srt.kv_canary.runner.swa_divergence import SwaDivergenceReporter
 from sglang.srt.kv_canary.single_forward_manager.data import (
+    ForwardWorkspace,
     PostOpsInsideGraphOutputBuffer,
 )
 from sglang.srt.kv_canary.state import CanaryDeviceState
-from sglang.srt.kv_canary.storage.api import CanaryBand
+from sglang.srt.kv_canary.storage.api import CanaryBand, PoolKind
 from sglang.srt.kv_canary.token_oracle.oracle_manager import TokenOracleManager
 from sglang.srt.utils.phase_checker import SimplePhaseChecker
 
@@ -52,6 +55,9 @@ def _torch_reduce_minimum(tensors: list[torch.Tensor]) -> torch.Tensor:
 class _PreOpsMaybeInsideGraphOutput:
     verify_plans: tuple[VerifyPlan, ...]
     write_plans: tuple[WritePlan, ...]
+    # Per band, the label row of each new token as resolved before the forward.
+    write_rows: tuple[torch.Tensor, ...]
+    inputs: ForwardInputs
     expected_inputs: ExpectedInputs
 
 
@@ -68,14 +74,15 @@ class SingleForwardManager:
         endpoints: tuple[CanaryEndpoint, ...],
         req_to_token_pool: ReqToTokenPool,
         swa_window_size: int,
-        per_forward_verify_capacity: int,
-        per_forward_write_req_capacity: int,
-        per_forward_write_entry_capacity: int,
+        workspace: ForwardWorkspace,
         d2h_stream: torch.Stream,
         token_oracle_manager: Optional[TokenOracleManager],
         swa_divergence_report: Optional[SwaDivergenceReporter],
         is_eagle_draft_decode: bool,
+        fills_last_written_rows: bool = False,
     ) -> None:
+        """``fills_last_written_rows``: fill the workspace's
+        ``last_written_rows`` before each forward, for canary info."""
         self._config = config
         self._device = device
         self._device_state = device_state
@@ -89,13 +96,19 @@ class SingleForwardManager:
             swa_divergence_report
         )
         self._is_eagle_draft_decode: bool = is_eagle_draft_decode
+        self._num_label_rows = tuple(num_label_rows(band.labels) for band in bands)
+        self._info_band_index = (
+            next(i for i, band in enumerate(bands) if band.kind is PoolKind.FULL)
+            if fills_last_written_rows
+            else None
+        )
 
-        self._write_req_capacity = per_forward_write_req_capacity
-        self._write_entry_capacity = per_forward_write_entry_capacity
-        self._verify_capacity = per_forward_verify_capacity
+        self._workspace = workspace
+        self._write_req_capacity = int(workspace.plan_input.req_pool_indices.shape[0])
+        self._write_entry_capacity = int(workspace.expected_inputs.tokens.shape[0])
 
         self._enable_warner = CanaryEnableWarner(
-            verify_capacity=self._verify_capacity,
+            verify_capacity=int(workspace.verify_plans[0].verify_slot_indices.shape[0]),
             d2h_stream=d2h_stream,
         )
 
@@ -112,6 +125,20 @@ class SingleForwardManager:
                 else tuple(swa_divergence_report.verify_total_count_device.shape)
             ),
             device=device,
+        )
+
+    @staticmethod
+    def allocation_bytes(
+        *, num_tags: int, swa_verify_total_count_shape: tuple[int, ...] | None
+    ) -> int:
+        """The device bytes a manager allocates beside the shared workspace and
+        device state: its phase checker and its post-ops output buffer."""
+        return SimplePhaseChecker.allocation_bytes() + (
+            PostOpsInsideGraphOutputBuffer.allocation_bytes(
+                num_kernel_tags=num_tags,
+                num_slot_tags=num_tags,
+                swa_verify_total_count_shape=swa_verify_total_count_shape,
+            )
         )
 
     @property
@@ -144,9 +171,10 @@ class SingleForwardManager:
             )
 
         if self._config.enable_verify_token_assert:
-            populate_req_to_expected_token_ids(
+            stage_history(
                 forward_batch=maybe_inaccurate_forward_batch,
-                req_to_verify_expected_tokens=self._device_state.req_to_verify_expected_tokens,
+                history=self._device_state.history,
+                offsets=self._workspace.plan_input.history_offsets,
             )
 
     def pre_ops_maybe_inside_graph(
@@ -158,24 +186,10 @@ class SingleForwardManager:
             caller_name="SingleForwardManager.pre_ops_maybe_inside_graph",
         )
 
-        verify_plans = tuple(
-            VerifyPlan.allocate(
-                verify_capacity=self._verify_capacity, device=self._device
-            )
-            for _ in self._bands
-        )
-        write_plans = tuple(
-            WritePlan.allocate(
-                write_req_capacity=self._write_req_capacity, device=self._device
-            )
-            for _ in self._bands
-        )
-        expected_inputs = ExpectedInputs.allocate(
-            capacity=self._write_entry_capacity, device=self._device
-        )
-        plan_input = PlanInput.allocate(
-            bs_capacity=self._write_req_capacity, device=self._device
-        )
+        verify_plans = self._workspace.verify_plans
+        write_plans = self._workspace.write_plans
+        expected_inputs = self._workspace.expected_inputs
+        plan_input = self._workspace.plan_input
 
         enable_write_input_assert = self._should_enable_write_input_assert_for_launch(
             forward_batch
@@ -194,6 +208,10 @@ class SingleForwardManager:
             )
 
         plan_input.fill_from_forward_batch(forward_batch=forward_batch)
+        inputs = forward_inputs(forward_batch)
+        write_rows = tuple(
+            rows[: inputs.out_cache_loc.shape[0]] for rows in self._workspace.write_rows
+        )
 
         violation_log = self._device_state.violation_log
         num_tokens = int(forward_batch.positions.shape[0])
@@ -206,10 +224,12 @@ class SingleForwardManager:
                 plan_input=plan_input,
                 verify_plan=verify_plan,
                 write_plan=write_plan,
+                write_rows=write_rows[group_idx],
                 group=group,
+                num_label_rows=self._num_label_rows[group_idx],
                 req_to_token=self._req_to_token_pool.req_to_token,
+                out_cache_loc=inputs.out_cache_loc,
                 swa_window_size=self._swa_window_size,
-                req_to_verify_expected_tokens=self._device_state.req_to_verify_expected_tokens,
             )
             if self._swa_divergence_report is not None:
                 self._swa_divergence_report.observe_after_invoke_plan(
@@ -222,18 +242,48 @@ class SingleForwardManager:
                 tag_filter=_is_head_tag,
                 verify_plan=verify_plan,
                 write_plan=write_plan,
-                forward_batch=forward_batch,
+                write_rows=write_rows[group_idx],
+                inputs=inputs,
                 expected_inputs=expected_inputs_slice,
                 violation_log=violation_log,
                 real_kv_hash_mode=self._config.real_kv_hash_mode,
                 enable_write_input_assert=enable_write_input_assert,
                 enable_verify_token_assert=self._config.enable_verify_token_assert,
             )
+        self._snapshot_last_written_rows(
+            write_plans=write_plans,
+            write_rows=write_rows,
+            batch_size=int(forward_batch.batch_size),
+        )
 
         return _PreOpsMaybeInsideGraphOutput(
             verify_plans=verify_plans,
             write_plans=write_plans,
+            write_rows=write_rows,
+            inputs=inputs,
             expected_inputs=expected_inputs,
+        )
+
+    def _snapshot_last_written_rows(
+        self,
+        *,
+        write_plans: tuple[WritePlan, ...],
+        write_rows: tuple[torch.Tensor, ...],
+        batch_size: int,
+    ) -> None:
+        if self._info_band_index is None:
+            return
+        band = self._info_band_index
+        # Request r's entries end at write_offsets[r + 1]; a request without any
+        # is padding, which nothing samples.
+        last_entries = (write_plans[band].write_offsets[1 : batch_size + 1] - 1).clamp_(
+            min=0
+        )
+        torch.index_select(
+            write_rows[band],
+            0,
+            last_entries,
+            out=self._workspace.last_written_rows[:batch_size],
         )
 
     def post_ops_maybe_inside_graph(
@@ -260,7 +310,8 @@ class SingleForwardManager:
                 tag_filter=_is_tail_tag,
                 verify_plan=pre_ops_output.verify_plans[group_idx],
                 write_plan=pre_ops_output.write_plans[group_idx],
-                forward_batch=forward_batch,
+                write_rows=pre_ops_output.write_rows[group_idx],
+                inputs=pre_ops_output.inputs,
                 expected_inputs=expected_inputs_slice,
                 violation_log=violation_log,
                 real_kv_hash_mode=self._config.real_kv_hash_mode,

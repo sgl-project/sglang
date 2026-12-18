@@ -23,9 +23,9 @@ if TYPE_CHECKING:
 class WritePlan:
     """Write plan consumed by launch_canary_write_kernel: per-token slot indices + per-req metadata.
 
-    The plan stores offsets and a chain seed per request. The caller translates SWA write
-    slots before launch. A nonnegative slot selects a row, -1 skips an entry, and an unbound
-    row is reported by the head. The plan kernel translates the seed slot.
+    The forward plan resolves new slots and the seed of each request once.
+    HEAD and TAIL consume the same physical rows. A required unbound row
+    is reported by HEAD.
 
     Req r's write entries occupy flat indices [write_offsets[r], write_offsets[r+1]). seed_slot_idx == -1 means
     K_req_old == 0 (anchor on CANARY_CHAIN_ANCHOR).
@@ -34,8 +34,9 @@ class WritePlan:
         write_offsets: Exclusive prefix-sum offsets indexing into ForwardBatch's input_ids / positions /
             out_cache_loc, shape [write_req_capacity + 1], int64. write_offsets[0] == 0;
             write_offsets[write_num_valid_reqs[0]] == total_write_entries.
-        write_seed_slot_indices: Chain-seed slot per write req, shape [write_req_capacity], int64. Already
-            SWA-translated. -1 = no prefix (chain anchors on CANARY_CHAIN_ANCHOR).
+        write_seed_slot_indices: Chain-seed row per write req, shape [write_req_capacity], int64, as the
+            plan resolved it. -1 = no prefix (chain anchors on CANARY_CHAIN_ANCHOR); ``UNBOUND_ROW`` = a
+            prefix whose last row resolves to none (reported, then anchored the same way).
         write_num_valid_reqs: Active write-req count, shape [1], int32. launch_canary_write_kernel skips blocks
             with block_id >= write_num_valid_reqs[0].
     """
@@ -96,7 +97,7 @@ def launch_canary_write_kernel(
 
     ``seal`` selects the pass (see :class:`~sglang.kernels.ops.kv_canary.verify.CanaryPass`). The head
     writes each row as below, with no sources, so ``real_kv_hash = 0``; the tail seals it instead: it
-    records a violation for a row whose stored (token, position, prev_hash) is not the one the chain
+    records a violation for a row whose stored (token, position, prefix_hash) is not the one the chain
     step below computes, then stores only ``real_kv_hash``. A seal skips the write-time input
     asserts, which the head ran on the same inputs.
 
@@ -104,22 +105,24 @@ def launch_canary_write_kernel(
     shared memory. Thread 0 advances the chain in order. Threads fold the KV bytes in parallel.
     Block r walks entries ``[plan.write_offsets[r], plan.write_offsets[r+1])``. Per chain step ``i``:
 
-    - ``slot`` = ``out_cache_loc[i]`` (caller-pre-translated for SWA groups; entries set to -1 are skipped).
+    - ``slot`` = ``out_cache_loc[i]``, the entry's label row as the plan resolved it. ``UNBOUND_ROW`` (a
+      new row with none) is reported by the head as ``WRITE_ROW_UNBOUND`` and skipped by both passes;
+      -1 is skipped silently.
     - ``token / position`` = ``input_ids[i] / positions[i]``.
     - ``real_kv_hash`` = ``real_kv_fold_sources(real_kv_sources, slot)`` if ``real_kv_hash_mode != NONE`` else 0.
-    - Store ``(token, position, running_prev_hash, real_kv_hash)`` in the slot's label row.
-    - Advance ``running_prev_hash = splitmix64_mix3(prev, token, position)``, where
+    - Store ``(token, position, running_prefix_hash, real_kv_hash)`` in the slot's label row.
+    - Advance ``running_prefix_hash = splitmix64_mix3(prev, token, position)``, where
       splitmix64_mix3 folds each input via ``acc = splitmix64(acc ^ next)`` starting from ``splitmix64(prev)``.
       ``real_kv_hash`` is intentionally not folded into the chain — see ``compute_slot_hash`` in
       ``csrc/kv_canary/canary_common.cuh`` for the radix-folding rationale.
 
-    Initial ``running_prev_hash`` when ``seed_slot_idx >= 0``: load (token, position, prev_hash) from
+    Initial ``running_prefix_hash`` when ``seed_slot_idx >= 0``: load (token, position, prefix_hash) from
     the seed slot's label row and set
-    ``running_prev_hash = splitmix64_mix3(seed.prev_hash, seed.token, seed.position)``
+    ``running_prefix_hash = splitmix64_mix3(seed.prefix_hash, seed.token, seed.position)``
     (i.e. apply the same advance step that produced ``seed``'s successor — this keeps slot[0]'s stored
-    ``prev_hash`` consistent with the chain link). Else
-    ``running_prev_hash = splitmix64(CANARY_CHAIN_ANCHOR)``. ``write_seed_slot_indices`` is already
-    SWA-translated by the plan kernel; ``CANARY_CHAIN_ANCHOR`` is hardcoded module-level (no runtime seed).
+    ``prefix_hash`` consistent with the chain link). Else
+    ``running_prefix_hash = splitmix64(CANARY_CHAIN_ANCHOR)``. ``write_seed_slot_indices`` is already
+    resolved by the plan kernel; ``CANARY_CHAIN_ANCHOR`` is hardcoded module-level (no runtime seed).
 
     Write-time input verification (caller-driven, kernel is oracle-agnostic): when
     ``enable_write_input_assert`` is True the kernel additionally compares ``input_ids[i]`` against
@@ -142,11 +145,11 @@ def launch_canary_write_kernel(
             Flattened across reqs in plan.write_offsets order; tail beyond
             plan.write_offsets[plan.write_num_valid_reqs[0]] is cuda-graph padding.
         positions: ForwardBatch.positions; sequence positions of input_ids, shape [num_tokens_padded], int64.
-        out_cache_loc: Per-token canary slot index, shape [num_tokens_padded], int64. The caller is
-            responsible for translating ForwardBatch.out_cache_loc into the canary's index space for SWA
-            groups (typically a host-side LUT gather in the endpoint); FULL groups pass it through
-            unchanged. A -1 entry signals skip-this-token (used for SWA out-of-window slots or padding).
-            The kernel does not consult any LUT.
+        out_cache_loc: Per-token label row, shape [num_tokens_padded], int64, as
+            ``launch_canary_plan_kernels`` resolves ForwardBatch.out_cache_loc into the band's rows.
+            ``UNBOUND_ROW`` marks a new row with none, which the head reports; a -1 entry is skipped.
+            The kernel does not consult any table. An ``UNBOUND_ROW`` seed is reported by the head
+            too, and the request's new rows chain from the anchor.
         enable_write_input_assert: bool toggle. False = expected_input_* tensors must be None. True = compare
             each chain step's actual (token, position) against the caller-supplied expected tensors below.
         expected_input_tokens: Expected token id per write entry, shape [num_tokens_padded], int64. Only read
@@ -164,9 +167,9 @@ def launch_canary_write_kernel(
         - Per block, early-exit on r >= plan.write_num_valid_reqs[0]. Else load entry_start = plan.write_offsets[r],
           entry_count = plan.write_offsets[r+1] - entry_start, seed_slot_idx = plan.write_seed_slot_indices[r] into
           registers.
-        - Initialize running_prev_hash: if seed_slot_idx >= 0, load (token, position, prev_hash) from
-          the seed label and set running_prev_hash = splitmix64_mix3(prev_hash, token, position);
-          else running_prev_hash = splitmix64(kCanaryChainAnchor).
+        - Initialize running_prefix_hash: if seed_slot_idx >= 0, load (token, position, prefix_hash) from
+          the seed label and set running_prefix_hash = splitmix64_mix3(prefix_hash, token, position);
+          else running_prefix_hash = splitmix64(kCanaryChainAnchor).
         - Serial chain loop `for j in range(entry_count)`:
               i = entry_start + j;
               slot = out_cache_loc[i];  // caller-pre-translated; the kernel never consults a LUT
@@ -177,8 +180,8 @@ def launch_canary_write_kernel(
               if enable_write_input_assert:
                   if token != expected_input_tokens[i] or position != expected_input_positions[i]:
                       record_violation();  // chain still advances on the ACTUAL (token, position) below
-              store (token, position, running_prev_hash, real_kv_hash) in the slot's label row;
-              running_prev_hash = splitmix64_mix3(running_prev_hash, token, position);
+              store (token, position, running_prefix_hash, real_kv_hash) in the slot's label row;
+              running_prefix_hash = splitmix64_mix3(running_prefix_hash, token, position);
         - All chain state lives in the block's single thread's registers. No shared memory, no cross-block
           coordination.
         - record_violation() identical to verify (atomicAdd + atomic-write).

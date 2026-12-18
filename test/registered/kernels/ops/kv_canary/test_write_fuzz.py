@@ -152,7 +152,7 @@ def _draw_random_write_inputs(rng: random.Random) -> WriteFuzzInputs:
                 slot_idx=seed_slot,
                 token=0,
                 position=start - 1,
-                prev_hash=0,
+                prefix_hash=0,
             )
     positions = torch.tensor(positions_list, dtype=torch.int64, device=_DEVICE)
     out_cache_loc = torch.tensor(out_cache_loc_list, dtype=torch.int64, device=_DEVICE)

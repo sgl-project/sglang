@@ -132,27 +132,27 @@ def _format_violation(
 
     has_token_check = bool(bits_int & int(_TOKEN_BITS))
     if is_write:
-        running_prev_hash = int(stored_chain_hash) & u64_mask
+        running_prefix_hash = int(stored_chain_hash) & u64_mask
         body = [
             (
                 f"  actual:   token_id={int(stored_token)}   position={int(position)} "
-                f"prev_hash={running_prev_hash:#018x}"
+                f"prefix_hash={running_prefix_hash:#018x}"
             ),
             (
                 f"  expected: token_id={int(expected_token)}   position={int(expected_aux)}"
             ),
         ]
     else:
-        stored_prev_hash = int(stored_chain_hash) & u64_mask
-        expected_prev_hash = int(expected_aux) & u64_mask
+        stored_prefix_hash = int(stored_chain_hash) & u64_mask
+        expected_prefix_hash = int(expected_aux) & u64_mask
         stored_body = (
             f"  stored:   token_id={int(stored_token)}   position={int(position)} "
-            f"prev_hash={stored_prev_hash:#018x}"
+            f"prefix_hash={stored_prefix_hash:#018x}"
         )
         expected_body = (
-            f"  expected: token_id={int(expected_token)} prev_hash={expected_prev_hash:#018x}"
+            f"  expected: token_id={int(expected_token)} prefix_hash={expected_prefix_hash:#018x}"
             if has_token_check
-            else f"  expected: prev_hash={expected_prev_hash:#018x}"
+            else f"  expected: prefix_hash={expected_prefix_hash:#018x}"
         )
         body = [stored_body, expected_body]
 

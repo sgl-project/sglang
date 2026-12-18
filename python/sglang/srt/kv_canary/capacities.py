@@ -4,9 +4,7 @@ import math
 from dataclasses import dataclass
 
 from sglang.kernels.ops.kv_canary.verify import VerifyPlan
-from sglang.kernels.ops.kv_canary.write import WritePlan
-from sglang.srt.kv_canary.expected_inputs import ExpectedInputs
-from sglang.srt.kv_canary.plan_input import PlanInput
+from sglang.srt.kv_canary.single_forward_manager.data import ForwardWorkspace
 from sglang.srt.runtime_context import (
     get_exec,
     get_schedule,
@@ -122,12 +120,10 @@ class CanaryLaunchCapacities:
         )
 
     def per_forward_workspace_bytes(self, *, num_bands: int) -> int:
-        return (
-            num_bands
-            * (
-                VerifyPlan.allocation_bytes(self.per_forward_verify_capacity)
-                + WritePlan.allocation_bytes(self.per_forward_write_req_capacity)
-            )
-            + ExpectedInputs.allocation_bytes(self.per_forward_write_entry_capacity)
-            + PlanInput.allocation_bytes(self.per_forward_write_req_capacity)
+        return num_bands * VerifyPlan.forward_bytes(
+            self.per_forward_verify_capacity, self.per_forward_write_req_capacity
+        ) + ForwardWorkspace.request_bytes(
+            num_bands=num_bands,
+            write_req_capacity=self.per_forward_write_req_capacity,
+            write_entry_capacity=self.per_forward_write_entry_capacity,
         )

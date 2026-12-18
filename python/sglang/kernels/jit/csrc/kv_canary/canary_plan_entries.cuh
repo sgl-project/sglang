@@ -9,73 +9,87 @@
 #include <dlpack/dlpack.h>
 #include <tvm/ffi/container/tensor.h>
 
+#include "canary_offsets.cuh"
+#include "consts.cuh"
 #include <cstdint>
 
 namespace sglang {
+
+using canary::kTokenToKvSlotPadding;
+using canary::kUnboundRow;
 
 struct PlanEntriesParams {
   // Inputs.
   const int64_t* __restrict__ req_pool_indices;               // [bs_padded] int64
   const int64_t* __restrict__ prefix_lens;                    // [bs_padded] int64
   const int32_t* __restrict__ req_to_token;                   // [max_reqs, max_seq_len] int32
-  const int64_t* __restrict__ full_to_swa_lut;                // [lut_len] int64, may be nullptr when !HAS_SWA_LUT
+  const int64_t* __restrict__ id_table;                       // [id_table_len] int64, nullptr when !HAS_ID_TABLE
   const int64_t* __restrict__ verify_offsets_scratch;         // [bs_padded + 1] int64 (cumulative prefix sum)
   const int32_t* __restrict__ verify_enable;                  // [1] int32 — 0 ⇒ skip scatter entirely
   const int32_t* __restrict__ req_to_verify_expected_tokens;  // [max_reqs, max_context_len] int32, may be nullptr
   const int64_t* __restrict__ req_to_verify_expected_tokens_valid_lens;  // [bs_padded] int64 per-req snapshot length;
                                                                          // nullptr iff pool is null
+  const int64_t* __restrict__ write_offsets;  // [>= bs_padded + 1] int64, filled by the offsets kernel
+  const int64_t* __restrict__ out_cache_loc;  // [num_tokens] int64 request-table ids of the new rows
   // Outputs.
-  int64_t* __restrict__ out_verify_slot_indices;        // [verify_capacity] int64
+  void* __restrict__ out_verify_slot_indices;           // [verify_capacity] int64
   int64_t* __restrict__ out_verify_expected_tokens;     // [verify_capacity] int64
   int64_t* __restrict__ out_verify_expected_positions;  // [verify_capacity] int64
   int64_t* __restrict__ out_verify_prev_slot_indices;   // [verify_capacity] int64
+  int64_t* __restrict__ out_write_rows;                 // [>= num_tokens] int64
   // Sizes / strides.
   int32_t bs_padded;
   int64_t verify_capacity;  // out_verify_*[verify_capacity]; scatter is clamped to this length.
+  int64_t num_tokens;       // out_cache_loc[num_tokens]; out_write_rows holds at least as many
   int64_t req_to_token_stride0;
   int64_t req_to_verify_expected_tokens_stride0;
+  int64_t id_table_len;
+  int64_t id_table_unit;                   // request-table ids per table entry: 1 for a window table, P for a page map
+  int64_t num_label_rows;                  // the band's label rows; row 0 is the padding row
   int32_t kv_token_id_vs_position_offset;  // 0 for target pools; +1 for EAGLE draft.
   int32_t swa_window_size;
 };
 
-// Binary search for the largest req_id such that verify_offsets[req_id] <= tid. Pre-condition: tid is
-// strictly less than verify_offsets[bs_padded] = total_verify; bs_padded >= 1; verify_offsets[0] = 0.
-SGL_DEVICE int32_t find_req_id(const int64_t* __restrict__ verify_offsets, int32_t bs_padded, int64_t tid) {
-  int32_t lo = 0;
-  int32_t hi = bs_padded;  // exclusive upper bound; verify_offsets[hi] > tid
-  while (hi - lo > 1) {
-    const int32_t mid = (lo + hi) >> 1;
-    if (verify_offsets[mid] <= tid) {
-      lo = mid;
-    } else {
-      hi = mid;
+// The band's label row of a request-table id, table[id / unit] * unit + id % unit through the band's
+// table, or kUnboundRow: an id outside the table (any id, for an empty one), a table entry <= 0 (the
+// padding row: a window's evicted rows, a page map's sink) or a row outside [1, num_label_rows). An
+// entry past (num_label_rows - 1) / unit is unbound before the multiply, which could wrap.
+template <bool HAS_ID_TABLE>
+SGL_DEVICE int64_t resolve_row(const PlanEntriesParams& p, int64_t id) {
+  int64_t row = id;
+  if constexpr (HAS_ID_TABLE) {
+    if (id < 0 || id / p.id_table_unit >= p.id_table_len) {
+      return kUnboundRow;
     }
+    const int64_t entry = p.id_table[id / p.id_table_unit];
+    if (entry <= 0 || entry > (p.num_label_rows - 1) / p.id_table_unit) {
+      return kUnboundRow;
+    }
+    row = entry * p.id_table_unit + id % p.id_table_unit;
   }
-  return lo;
+  return row > 0 && row < p.num_label_rows ? row : kUnboundRow;
 }
 
-// Translate raw slot value via the SWA LUT. Sentinel passthrough (-1 stays -1). Clamp slot to
-// ``lut_len - 1`` defensively; in practice the caller never produces out-of-range slots.
-SGL_DEVICE int64_t swa_translate(const int64_t* __restrict__ lut, int64_t lut_len, int64_t raw_slot) {
-  if (raw_slot < 0) {
-    return raw_slot;
-  }
-  int64_t safe = raw_slot;
-  if (lut_len > 0 && safe >= lut_len) {
-    safe = lut_len - 1;
-  }
-  return lut[safe];
-}
-
-// Persistent grid; one thread = one verify entry (with stride). Template parameter HAS_SWA_LUT switches
-// the SWA-translate path off entirely in the FULL pool variant.
+// Persistent grid; one thread = one verify entry, then one new row (with stride). HAS_ID_TABLE
+// switches the id translation off for a band whose rows are the request table's ids.
 // HAS_VERIFY_EXPECTED_TOKEN_POOL toggles the source-of-truth token gather; when off, every active entry
 // writes the ``-1`` sentinel so the verify kernel skips the token-mismatch check.
-template <bool HAS_SWA_LUT, bool HAS_VERIFY_EXPECTED_TOKEN_POOL>
-__global__ void plan_entries_persistent_kernel(
-    const PlanEntriesParams __grid_constant__ params,
-    int64_t lut_len  // only meaningful when HAS_SWA_LUT
-) {
+//
+// Every row is resolved here, before the forward, so the passes after it never read the request or
+// window table: a required row that resolves to nothing becomes kUnboundRow, which the verify and
+// write kernels report. Position 0 anchors its chain (-1); any other predecessor that resolves to
+// nothing is skipped (0): the evicted row before a window, or a required row its own entry reports.
+template <bool HAS_ID_TABLE, bool HAS_VERIFY_EXPECTED_TOKEN_POOL, bool COMPACT>
+__global__ void plan_entries_persistent_kernel(const PlanEntriesParams __grid_constant__ params) {
+  const int64_t tid_start = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+  const int64_t stride = static_cast<int64_t>(gridDim.x) * blockDim.x;
+
+  const int64_t total_write = params.write_offsets[params.bs_padded];
+  const int64_t num_write_rows = total_write < params.num_tokens ? total_write : params.num_tokens;
+  for (int64_t i = tid_start; i < num_write_rows; i += stride) {
+    params.out_write_rows[i] = resolve_row<HAS_ID_TABLE>(params, params.out_cache_loc[i]);
+  }
+
   const int64_t total_verify = params.verify_offsets_scratch[params.bs_padded];
   if (total_verify <= 0) {
     return;
@@ -102,9 +116,6 @@ __global__ void plan_entries_persistent_kernel(
 #endif
   }
 
-  const int64_t tid_start = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
-  const int64_t stride = static_cast<int64_t>(gridDim.x) * blockDim.x;
-
   const int32_t swa_window = params.swa_window_size;
   const int64_t req_to_token_stride0 = params.req_to_token_stride0;
 
@@ -121,26 +132,26 @@ __global__ void plan_entries_persistent_kernel(
     const int64_t window_start = (swa_window > 0) ? (prefix_len - swa_window > 0 ? prefix_len - swa_window : 0) : 0;
     const int64_t out_position = window_start + entry_idx;
 
-    // 3) Gather slot + prev_slot via req_to_token.
+    // 3) Gather slot + prev_slot via req_to_token and resolve them to the band's label rows.
     const int64_t row_base = rp * req_to_token_stride0;
     const int32_t slot_raw = params.req_to_token[row_base + out_position];
-    int64_t out_slot;
-    if constexpr (HAS_SWA_LUT) {
-      out_slot = swa_translate(params.full_to_swa_lut, lut_len, static_cast<int64_t>(slot_raw));
-    } else {
-      out_slot = static_cast<int64_t>(slot_raw);
+    const int64_t out_slot = resolve_row<HAS_ID_TABLE>(params, static_cast<int64_t>(slot_raw));
+
+    int64_t out_prev_slot = -1;
+    if (out_position > 0 && (!COMPACT || entry_idx == 0)) {
+      const int32_t prev_raw = params.req_to_token[row_base + out_position - 1];
+      const int64_t prev_slot = resolve_row<HAS_ID_TABLE>(params, static_cast<int64_t>(prev_raw));
+      out_prev_slot = prev_slot == kUnboundRow ? kTokenToKvSlotPadding : prev_slot;
     }
 
-    int64_t out_prev_slot;
-    if (out_position > 0) {
-      const int32_t prev_raw = params.req_to_token[row_base + out_position - 1];
-      if constexpr (HAS_SWA_LUT) {
-        out_prev_slot = swa_translate(params.full_to_swa_lut, lut_len, static_cast<int64_t>(prev_raw));
-      } else {
-        out_prev_slot = static_cast<int64_t>(prev_raw);
+    if constexpr (COMPACT) {
+      // Interior links are adjacent in this snapshot, even across page boundaries.
+      static_cast<int32_t*>(params.out_verify_slot_indices)[tid] = static_cast<int32_t>(out_slot);
+      if (entry_idx == 0) {
+        params.out_verify_expected_positions[req_id] = window_start;
+        params.out_verify_prev_slot_indices[req_id] = out_prev_slot;
       }
-    } else {
-      out_prev_slot = -1;
+      continue;
     }
 
     int64_t out_expected_input_id = -1;
@@ -155,14 +166,14 @@ __global__ void plan_entries_persistent_kernel(
     }
 
     // 4) Scatter. out_idx == tid since verify_offsets[req_id] + entry_idx == tid by construction.
-    params.out_verify_slot_indices[tid] = out_slot;
+    static_cast<int64_t*>(params.out_verify_slot_indices)[tid] = out_slot;
     params.out_verify_expected_tokens[tid] = out_expected_input_id;
     params.out_verify_expected_positions[tid] = out_position;
     params.out_verify_prev_slot_indices[tid] = out_prev_slot;
   }
 }
 
-template <bool HAS_SWA_LUT, bool HAS_VERIFY_EXPECTED_TOKEN_POOL>
+template <bool HAS_ID_TABLE, bool HAS_VERIFY_EXPECTED_TOKEN_POOL, bool COMPACT>
 struct PlanEntriesKernel {
   static constexpr int kBlockSize = 128;
   static constexpr int kBlocksPerSm = 8;
@@ -176,15 +187,20 @@ struct PlanEntriesKernel {
   run(const tvm::ffi::TensorView req_pool_indices,
       const tvm::ffi::TensorView prefix_lens,
       const tvm::ffi::TensorView req_to_token,
-      const tvm::ffi::Optional<tvm::ffi::TensorView> full_to_swa_index_mapping,
+      const tvm::ffi::Optional<tvm::ffi::TensorView> id_table,
       const tvm::ffi::TensorView verify_offsets_scratch,
       const tvm::ffi::TensorView verify_enable,
       const tvm::ffi::Optional<tvm::ffi::TensorView> req_to_verify_expected_tokens,
       const tvm::ffi::Optional<tvm::ffi::TensorView> req_to_verify_expected_tokens_valid_lens,
+      const tvm::ffi::TensorView write_offsets,
+      const tvm::ffi::TensorView out_cache_loc,
       const tvm::ffi::TensorView out_verify_slot_indices,
       const tvm::ffi::TensorView out_verify_expected_tokens,
       const tvm::ffi::TensorView out_verify_expected_positions,
       const tvm::ffi::TensorView out_verify_prev_slot_indices,
+      const tvm::ffi::TensorView out_write_rows,
+      int64_t id_table_unit,
+      int64_t num_label_rows,
       int32_t kv_token_id_vs_position_offset,
       int32_t swa_window_size) {
     using namespace host;
@@ -194,7 +210,10 @@ struct PlanEntriesKernel {
     SymbolicSize Ncap = {"verify_capacity"};
     SymbolicSize Nmax_reqs = {"max_reqs"};
     SymbolicSize Nmax_seq_len = {"max_seq_len"};
-    SymbolicSize Nlut = {"lut_len"};
+    SymbolicSize Nlut = {"id_table_len"};
+    SymbolicSize Nwrite_offsets = {"write_offsets_len"};
+    SymbolicSize Ntokens = {"num_tokens"};
+    SymbolicSize Nwrite_rows = {"write_row_capacity"};
     SymbolicSize Npool_rows = {"req_to_verify_expected_tokens_rows"};
     SymbolicSize Npool_cols = {"req_to_verify_expected_tokens_cols"};
     SymbolicDevice device_;
@@ -213,20 +232,43 @@ struct PlanEntriesKernel {
         .with_dtype<int32_t>()
         .with_device<kDLGPU>(device_)
         .verify(verify_enable);
-    TensorMatcher({Ncap})  //
-        .with_dtype<int64_t>()
-        .with_device<kDLGPU>(device_)
-        .verify(out_verify_slot_indices)
-        .verify(out_verify_expected_tokens)
-        .verify(out_verify_expected_positions)
-        .verify(out_verify_prev_slot_indices);
+    if constexpr (COMPACT) {
+      static_assert(!HAS_VERIFY_EXPECTED_TOKEN_POOL);
+      RuntimeCheck(num_label_rows - 1 <= INT32_MAX, "canary slot does not fit int32");
+      TensorMatcher({Ncap}).with_dtype<int32_t>().with_device<kDLGPU>(device_).verify(out_verify_slot_indices);
+      TensorMatcher({Nbs})
+          .with_dtype<int64_t>()
+          .with_device<kDLGPU>(device_)
+          .verify(out_verify_expected_positions)
+          .verify(out_verify_prev_slot_indices);
+    } else {
+      TensorMatcher({Ncap})
+          .with_dtype<int64_t>()
+          .with_device<kDLGPU>(device_)
+          .verify(out_verify_slot_indices)
+          .verify(out_verify_expected_tokens)
+          .verify(out_verify_expected_positions)
+          .verify(out_verify_prev_slot_indices);
+    }
     TensorMatcher({Nmax_reqs, Nmax_seq_len})  //
         .with_dtype<int32_t>()
         .with_device<kDLGPU>(device_)
         .verify(req_to_token);
-    RuntimeCheck(
-        full_to_swa_index_mapping.has_value() == HAS_SWA_LUT,
-        "full_to_swa_index_mapping presence does not match HAS_SWA_LUT specialization");
+    TensorMatcher({Nwrite_offsets})  //
+        .with_dtype<int64_t>()
+        .with_device<kDLGPU>(device_)
+        .verify(write_offsets);
+    TensorMatcher({Ntokens})  //
+        .with_dtype<int64_t>()
+        .with_device<kDLGPU>(device_)
+        .verify(out_cache_loc);
+    TensorMatcher({Nwrite_rows})  //
+        .with_dtype<int64_t>()
+        .with_device<kDLGPU>(device_)
+        .verify(out_write_rows);
+    RuntimeCheck(id_table.has_value() == HAS_ID_TABLE, "id_table presence does not match HAS_ID_TABLE specialization");
+    RuntimeCheck(id_table_unit >= 1, "id_table_unit must be positive");
+    RuntimeCheck(num_label_rows >= 1, "num_label_rows must be positive");
     RuntimeCheck(
         req_to_verify_expected_tokens.has_value() == HAS_VERIFY_EXPECTED_TOKEN_POOL,
         "req_to_verify_expected_tokens presence does not match HAS_VERIFY_EXPECTED_TOKEN_POOL specialization");
@@ -235,11 +277,11 @@ struct PlanEntriesKernel {
           req_to_verify_expected_tokens_valid_lens.has_value(),
           "req_to_verify_expected_tokens_valid_lens must be set when req_to_verify_expected_tokens is set");
     }
-    if constexpr (HAS_SWA_LUT) {
+    if constexpr (HAS_ID_TABLE) {
       TensorMatcher({Nlut})  //
           .with_dtype<int64_t>()
           .with_device<kDLGPU>(device_)
-          .verify(full_to_swa_index_mapping.value());
+          .verify(id_table.value());
     }
     if constexpr (HAS_VERIFY_EXPECTED_TOKEN_POOL) {
       TensorMatcher({Npool_rows, Npool_cols})  //
@@ -252,17 +294,19 @@ struct PlanEntriesKernel {
           .verify(req_to_verify_expected_tokens_valid_lens.value());
     }
     RuntimeCheck(Nscratch.unwrap() >= Nbs.unwrap() + 1, "verify_offsets_scratch length must be >= bs_padded + 1");
+    RuntimeCheck(Nwrite_offsets.unwrap() >= Nbs.unwrap() + 1, "write_offsets length must be >= bs_padded + 1");
+    RuntimeCheck(Nwrite_rows.unwrap() >= Ntokens.unwrap(), "out_write_rows must hold a row per token");
 
     const int64_t bs_padded = Nbs.unwrap();
     if (bs_padded <= 0) {
       return;
     }
 
-    const int64_t* lut_ptr = nullptr;
-    int64_t lut_len = 0;
-    if constexpr (HAS_SWA_LUT) {
-      lut_ptr = static_cast<const int64_t*>(full_to_swa_index_mapping.value().data_ptr());
-      lut_len = static_cast<int64_t>(Nlut.unwrap());
+    const int64_t* id_table_ptr = nullptr;
+    int64_t id_table_len = 0;
+    if constexpr (HAS_ID_TABLE) {
+      id_table_ptr = static_cast<const int64_t*>(id_table.value().data_ptr());
+      id_table_len = static_cast<int64_t>(Nlut.unwrap());
     }
 
     const int32_t* expected_token_ids_ptr = nullptr;
@@ -279,19 +323,26 @@ struct PlanEntriesKernel {
         .req_pool_indices = static_cast<const int64_t*>(req_pool_indices.data_ptr()),
         .prefix_lens = static_cast<const int64_t*>(prefix_lens.data_ptr()),
         .req_to_token = static_cast<const int32_t*>(req_to_token.data_ptr()),
-        .full_to_swa_lut = lut_ptr,
+        .id_table = id_table_ptr,
         .verify_offsets_scratch = static_cast<const int64_t*>(verify_offsets_scratch.data_ptr()),
         .verify_enable = static_cast<const int32_t*>(verify_enable.data_ptr()),
         .req_to_verify_expected_tokens = expected_token_ids_ptr,
         .req_to_verify_expected_tokens_valid_lens = req_to_verify_expected_tokens_valid_lens_ptr,
-        .out_verify_slot_indices = static_cast<int64_t*>(out_verify_slot_indices.data_ptr()),
+        .write_offsets = static_cast<const int64_t*>(write_offsets.data_ptr()),
+        .out_cache_loc = static_cast<const int64_t*>(out_cache_loc.data_ptr()),
+        .out_verify_slot_indices = out_verify_slot_indices.data_ptr(),
         .out_verify_expected_tokens = static_cast<int64_t*>(out_verify_expected_tokens.data_ptr()),
         .out_verify_expected_positions = static_cast<int64_t*>(out_verify_expected_positions.data_ptr()),
         .out_verify_prev_slot_indices = static_cast<int64_t*>(out_verify_prev_slot_indices.data_ptr()),
+        .out_write_rows = static_cast<int64_t*>(out_write_rows.data_ptr()),
         .bs_padded = static_cast<int32_t>(bs_padded),
         .verify_capacity = static_cast<int64_t>(Ncap.unwrap()),
+        .num_tokens = static_cast<int64_t>(Ntokens.unwrap()),
         .req_to_token_stride0 = static_cast<int64_t>(Nmax_seq_len.unwrap()),
         .req_to_verify_expected_tokens_stride0 = expected_token_ids_stride0,
+        .id_table_len = id_table_len,
+        .id_table_unit = id_table_unit,
+        .num_label_rows = num_label_rows,
         .kv_token_id_vs_position_offset = kv_token_id_vs_position_offset,
         .swa_window_size = swa_window_size,
     };
@@ -304,7 +355,7 @@ struct PlanEntriesKernel {
     const dim3 block(kBlockSize);
 
     LaunchKernel(grid, block, device)(
-        plan_entries_persistent_kernel<HAS_SWA_LUT, HAS_VERIFY_EXPECTED_TOKEN_POOL>, params, lut_len);
+        plan_entries_persistent_kernel<HAS_ID_TABLE, HAS_VERIFY_EXPECTED_TOKEN_POOL, COMPACT>, params);
   }
 };
 

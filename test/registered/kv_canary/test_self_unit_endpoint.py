@@ -31,7 +31,7 @@ register_cuda_ci(est_time=13, stage="extra-a", runner_config="1-gpu-small")
 register_amd_ci(est_time=20, suite="extra-a-test-1-gpu-small-amd")
 
 
-def _make_endpoint(*, device, kernel_kind=CanaryLaunchTag.HEAD_FULL, swa_lut=None):
+def _make_endpoint(*, device, kernel_kind=CanaryLaunchTag.HEAD_FULL):
     canary_buf = torch.zeros(4, CANARY_SLOT_BYTES, dtype=torch.uint8, device=device)
     slot_view = torch.zeros(1, dtype=torch.int64, device=device)
     kernel_view = torch.zeros(1, dtype=torch.int64, device=device)
@@ -39,7 +39,6 @@ def _make_endpoint(*, device, kernel_kind=CanaryLaunchTag.HEAD_FULL, swa_lut=Non
     return CanaryEndpoint(
         kernel_kind=kernel_kind,
         canary_buf=canary_buf,
-        full_to_swa_index_mapping=swa_lut,
         real_kv_sources=(),
         slot_run_counter_view=slot_view,
         kernel_run_counter_view=kernel_view,
@@ -57,7 +56,7 @@ def _make_kernel_args(device):
         violation_log=log,
         input_ids=torch.zeros(1, dtype=torch.int64, device=device),
         positions=torch.zeros(1, dtype=torch.int64, device=device),
-        out_cache_loc=torch.zeros(1, dtype=torch.int64, device=device),
+        write_rows=torch.zeros(1, dtype=torch.int64, device=device),
         enable_write_input_assert=False,
         enable_verify_token_assert=False,
         expected_inputs=ExpectedInputs.allocate(capacity=1, device=device),
@@ -123,7 +122,7 @@ class TestSelfUnitEndpoint(CustomTestCase):
                 write_plan=args.write_plan,
                 input_ids=args.input_ids,
                 positions=args.positions,
-                out_cache_loc=args.out_cache_loc,
+                write_rows=args.write_rows,
                 enable_write_input_assert=args.enable_write_input_assert,
                 enable_verify_token_assert=args.enable_verify_token_assert,
                 expected_inputs=args.expected_inputs,
@@ -190,7 +189,7 @@ class TestSelfUnitEndpoint(CustomTestCase):
                     write_plan=args.write_plan,
                     input_ids=args.input_ids,
                     positions=args.positions,
-                    out_cache_loc=args.out_cache_loc,
+                    write_rows=args.write_rows,
                     enable_write_input_assert=False,
                     enable_verify_token_assert=False,
                     expected_inputs=args.expected_inputs,
@@ -248,8 +247,10 @@ class TestSelfUnitEndpoint(CustomTestCase):
         self.assertEqual(captured_rings[0], captured_rings[1])
         self.assertEqual(captured_rings[0], shared_log.violation_ring.data_ptr())
 
-    def test_swa_endpoint_pre_translates_out_cache_loc(self):
-        """Verify SWA endpoints translate cache locations before write launch."""
+    def test_endpoints_write_the_rows_resolve_gave_them(self):
+        """The plan resolved each band's new rows before the forward; an endpoint
+        that indexed the window table again would write other rows, ones the
+        scheduler may have reassigned since."""
         captured: list[torch.Tensor] = []
         with (
             patch.object(
@@ -261,96 +262,25 @@ class TestSelfUnitEndpoint(CustomTestCase):
                 lambda **kwargs: captured.append(kwargs["out_cache_loc"]),
             ),
         ):
-            # LUT maps full slot i → swa slot (i + 100) so we can verify the gather happened.
-            lut = torch.arange(8, dtype=torch.int64, device=self.device) + 100
-            swa_ep = _make_endpoint(
-                device=self.device,
-                kernel_kind=CanaryLaunchTag.HEAD_SWA,
-                swa_lut=lut,
-            )
-            full_ep = _make_endpoint(
-                device=self.device,
-                kernel_kind=CanaryLaunchTag.HEAD_FULL,
-                swa_lut=None,
-            )
             args = _make_kernel_args(self.device)
-
-            swa_ep.launch_per_forward(
-                verify_plan=args.verify_plan,
-                write_plan=args.write_plan,
-                input_ids=args.input_ids,
-                positions=args.positions,
-                out_cache_loc=args.out_cache_loc,
-                enable_write_input_assert=args.enable_write_input_assert,
-                enable_verify_token_assert=args.enable_verify_token_assert,
-                expected_inputs=args.expected_inputs,
-                violation_log=args.violation_log,
-                real_kv_hash_mode=args.real_kv_hash_mode,
-            )
-            full_ep.launch_per_forward(
-                verify_plan=args.verify_plan,
-                write_plan=args.write_plan,
-                input_ids=args.input_ids,
-                positions=args.positions,
-                out_cache_loc=args.out_cache_loc,
-                enable_write_input_assert=args.enable_write_input_assert,
-                enable_verify_token_assert=args.enable_verify_token_assert,
-                expected_inputs=args.expected_inputs,
-                violation_log=args.violation_log,
-                real_kv_hash_mode=args.real_kv_hash_mode,
-            )
-        # SWA call: out_cache_loc was rewritten via lut gather (so identity-shifted by +100 here).
-        expected_swa = lut[args.out_cache_loc]
-        self.assertTrue(torch.equal(captured[0], expected_swa))
-        # FULL call: out_cache_loc keeps the same values and dtype.
-        self.assertIs(captured[1], args.out_cache_loc)
-
-    def test_swa_endpoint_trailing_sentinel_row_yields_skip(self):
-        """Verify SWA sentinel cache rows become write-skip markers."""
-        captured: list[torch.Tensor] = []
-        with (
-            patch.object(
-                endpoint_module, "launch_canary_verify_kernel", lambda **kwargs: None
-            ),
-            patch.object(
-                endpoint_module,
-                "launch_canary_write_kernel",
-                lambda **kwargs: captured.append(kwargs["out_cache_loc"]),
-            ),
-        ):
-            # 8 in-window rows + 1 trailing sentinel row at index 8.
-            lut = torch.arange(8, dtype=torch.int64, device=self.device)
-            lut = torch.cat(
-                [lut, torch.tensor([-1], dtype=torch.int64, device=self.device)]
-            )
-            swa_ep = _make_endpoint(
-                device=self.device, kernel_kind=CanaryLaunchTag.HEAD_SWA, swa_lut=lut
-            )
-            args = _make_kernel_args(self.device)
-            # Point out_cache_loc at the trailing-sentinel-row index — this is how sglang signals
-            # "this token is out-of-window for the SWA group" pre-cleanup, and the new host gather must
-            # produce -1 here.
-            args.out_cache_loc.fill_(8)
-
-            swa_ep.launch_per_forward(
-                verify_plan=args.verify_plan,
-                write_plan=args.write_plan,
-                input_ids=args.input_ids,
-                positions=args.positions,
-                out_cache_loc=args.out_cache_loc,
-                enable_write_input_assert=args.enable_write_input_assert,
-                enable_verify_token_assert=args.enable_verify_token_assert,
-                expected_inputs=args.expected_inputs,
-                violation_log=args.violation_log,
-                real_kv_hash_mode=args.real_kv_hash_mode,
-            )
-
-        self.assertTrue(
-            torch.equal(
-                captured[0],
-                torch.tensor([-1], dtype=torch.int64, device=self.device),
-            )
-        )
+            for kernel_kind in (CanaryLaunchTag.HEAD_SWA, CanaryLaunchTag.TAIL_FULL):
+                _make_endpoint(
+                    device=self.device, kernel_kind=kernel_kind
+                ).launch_per_forward(
+                    verify_plan=args.verify_plan,
+                    write_plan=args.write_plan,
+                    input_ids=args.input_ids,
+                    positions=args.positions,
+                    write_rows=args.write_rows,
+                    enable_write_input_assert=args.enable_write_input_assert,
+                    enable_verify_token_assert=args.enable_verify_token_assert,
+                    expected_inputs=args.expected_inputs,
+                    violation_log=args.violation_log,
+                    real_kv_hash_mode=args.real_kv_hash_mode,
+                )
+        self.assertEqual(len(captured), 2)
+        for rows in captured:
+            self.assertIs(rows, args.write_rows)
 
 
 if __name__ == "__main__":

@@ -34,7 +34,6 @@ class CanaryEndpoint:
 
     kernel_kind: CanaryLaunchTag
     canary_buf: torch.Tensor
-    full_to_swa_index_mapping: Optional[torch.Tensor]
     real_kv_sources: tuple[RealKvSource, ...]
     slot_run_counter_view: torch.Tensor
     kernel_run_counter_view: torch.Tensor
@@ -47,7 +46,7 @@ class CanaryEndpoint:
         write_plan: WritePlan,
         input_ids: torch.Tensor,
         positions: torch.Tensor,
-        out_cache_loc: torch.Tensor,
+        write_rows: torch.Tensor,
         enable_write_input_assert: bool,
         enable_verify_token_assert: bool,
         expected_inputs: ExpectedInputs,
@@ -74,11 +73,7 @@ class CanaryEndpoint:
             write_plan=write_plan,
             input_ids=input_ids,
             positions=positions,
-            write_rows=(
-                self.full_to_swa_index_mapping[out_cache_loc]
-                if self.full_to_swa_index_mapping is not None
-                else out_cache_loc
-            ),
+            write_rows=write_rows,
             # The head checks the inputs; the tail sees the same ones.
             expected_inputs=(
                 expected_inputs
@@ -210,9 +205,6 @@ def build_endpoints_from_group(
             CanaryEndpoint(
                 kernel_kind=tag,
                 canary_buf=group.labels,
-                full_to_swa_index_mapping=(
-                    group.id_translation.table if group.id_translation else None
-                ),
                 # The head stamps identity only; the tail seals the fingerprint.
                 real_kv_sources=(
                     () if canary_pass is CanaryPass.HEAD else group.real_kv_sources
