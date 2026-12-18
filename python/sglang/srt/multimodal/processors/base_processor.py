@@ -273,6 +273,7 @@ class BaseMultimodalProcessor(MultimodalProcessorMixin, ABC):
     # Opt-in for scheduler-side EPD prompt rebuilds (`get_mm_data`) to reuse
     # pre-tokenized `input_ids` without changing non-EPD `process_mm_data_async`.
     prefer_tokenized_epd_input = False
+    generates_input_ids_from_raw_prompt = False
     # Set by processors that already build input_ids from the request's own
     # tokens, so the retokenize-avoidance rebuild below has nothing to add.
     preserve_processor_input_ids = False
