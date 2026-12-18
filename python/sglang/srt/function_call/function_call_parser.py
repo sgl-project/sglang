@@ -54,7 +54,6 @@ from sglang.srt.function_call.kimik3_format import (
     TOOLS_OPEN,
     partial_suffix_len,
     strip_partial_marker_suffix,
-    strip_response_wrappers,
 )
 from sglang.srt.function_call.lfm2_detector import Lfm2Detector
 from sglang.srt.function_call.ling3_detector import Ling3Detector
@@ -82,6 +81,92 @@ from sglang.srt.function_call.zyphra_xml_detector import ZyphraXmlDetector
 from sglang.srt.parser.response_template import ResponseTemplateToolDetector
 
 logger = logging.getLogger(__name__)
+
+_JSON_PRIMITIVE_CHARS = frozenset("0123456789-+eE.truefalsn")
+
+
+class _KimiAnswerFramingTrimmer:
+    """Strips Kimi-K3 closing response/message framing strictly after the root
+    JSON answer value ends, leaving any marker text inside JSON strings intact."""
+
+    def __init__(self) -> None:
+        self._mode: Literal[
+            "leading_ws", "structured", "string", "primitive", "after_json"
+        ] = "leading_ws"
+        self._depth = 0
+        self._in_string = False
+        self._escape = False
+        self._tail_buf = ""
+
+    def _emit_after_json(self, tail: str, *, finished: bool) -> str:
+        buf = self._tail_buf + tail
+        buf = buf.replace(RESPONSE_CLOSE, "").replace(MESSAGE_CLOSE, "")
+        if finished:
+            self._tail_buf = ""
+            return strip_partial_marker_suffix(buf)
+        holdback = partial_suffix_len(buf, [RESPONSE_CLOSE, MESSAGE_CLOSE])
+        if holdback:
+            self._tail_buf = buf[-holdback:]
+            return buf[:-holdback]
+        self._tail_buf = ""
+        return buf
+
+    def feed(self, text: str, *, finished: bool = False) -> str:
+        if self._mode == "after_json":
+            return self._emit_after_json(text, finished=finished)
+
+        for idx, ch in enumerate(text):
+            if self._mode == "leading_ws":
+                if ch in " \t\r\n":
+                    continue
+                if ch in "{[":
+                    self._mode = "structured"
+                    self._depth = 1
+                elif ch == '"':
+                    self._mode = "string"
+                elif ch in _JSON_PRIMITIVE_CHARS:
+                    self._mode = "primitive"
+                else:
+                    self._mode = "after_json"
+                    return text[:idx] + self._emit_after_json(
+                        text[idx:], finished=finished
+                    )
+            elif self._mode == "structured":
+                if self._in_string:
+                    if self._escape:
+                        self._escape = False
+                    elif ch == "\\":
+                        self._escape = True
+                    elif ch == '"':
+                        self._in_string = False
+                elif ch == '"':
+                    self._in_string = True
+                elif ch in "{[":
+                    self._depth += 1
+                elif ch in "}]":
+                    self._depth -= 1
+                    if self._depth == 0:
+                        self._mode = "after_json"
+                        return text[: idx + 1] + self._emit_after_json(
+                            text[idx + 1 :], finished=finished
+                        )
+            elif self._mode == "string":
+                if self._escape:
+                    self._escape = False
+                elif ch == "\\":
+                    self._escape = True
+                elif ch == '"':
+                    self._mode = "after_json"
+                    return text[: idx + 1] + self._emit_after_json(
+                        text[idx + 1 :], finished=finished
+                    )
+            elif self._mode == "primitive":
+                if ch not in _JSON_PRIMITIVE_CHARS:
+                    self._mode = "after_json"
+                    return text[:idx] + self._emit_after_json(
+                        text[idx:], finished=finished
+                    )
+        return text
 
 
 class FunctionCallParser:
@@ -164,6 +249,7 @@ class FunctionCallParser:
             "undecided" if answer_or_tools else None
         )
         self._answer_branch_buf = ""
+        self._kimi_answer_trimmer: Optional[_KimiAnswerFramingTrimmer] = None
         detector_class = self.ToolCallParserEnum.get(tool_call_parser)
         if detector_class:
             kwargs = {}
@@ -236,28 +322,19 @@ class FunctionCallParser:
         ):
             head = text.lstrip()
             if head.startswith(RESPONSE_OPEN):
-                return strip_response_wrappers(head)
-            text = text.removesuffix(MESSAGE_CLOSE).removesuffix(RESPONSE_CLOSE)
-            return strip_partial_marker_suffix(text)
+                text = head[len(RESPONSE_OPEN) :]
+            return _KimiAnswerFramingTrimmer().feed(text, finished=True)
         return text
 
     def _emit_answer_chunk(self, text: str, *, finished: bool = False) -> str:
         """Emit an answer-branch stream chunk, stripping Kimi-K3 outer closing
-        markers (and holding back partial marker suffixes) when no reasoning
-        parser stripped them upstream."""
+        markers strictly after the JSON value ends when no reasoning parser
+        stripped them upstream."""
         if not isinstance(self.detector, KimiK3Detector):
             return text
-        buf = self._answer_branch_buf + text
-        buf = buf.replace(RESPONSE_CLOSE, "").replace(MESSAGE_CLOSE, "")
-        if finished:
-            self._answer_branch_buf = ""
-            return strip_partial_marker_suffix(buf)
-        holdback = partial_suffix_len(buf, [RESPONSE_CLOSE, MESSAGE_CLOSE])
-        if holdback:
-            self._answer_branch_buf = buf[-holdback:]
-            return buf[:-holdback]
-        self._answer_branch_buf = ""
-        return buf
+        if self._kimi_answer_trimmer is None:
+            self._kimi_answer_trimmer = _KimiAnswerFramingTrimmer()
+        return self._kimi_answer_trimmer.feed(text, finished=finished)
 
     def has_tool_call(self, text: str) -> bool:
         """

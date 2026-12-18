@@ -5935,37 +5935,54 @@ class AutoToolsJsonResponseFormatTestCase(unittest.TestCase):
 
     def test_kimik3_answer_stream_and_non_stream_strip_outer_markers(self):
         tools = [Tool(**self.TOOL)]
-        payload = '{"count": 1, "note": "<|open|>tools<|sep|>"}'
-        framed = f"<|open|>response<|sep|>{payload}<|close|>response<|sep|><|close|>message<|sep|>"
-        # Non-streaming without --reasoning-parser kimi_k3
-        parser = FunctionCallParser(tools, "kimi_k3", answer_or_tools=True)
-        self.assertFalse(parser.has_tool_call(framed))
-        self.assertEqual(parser.strip_answer_outer_markers(framed), payload)
-        # Streaming split across marker boundaries without --reasoning-parser kimi_k3
-        for chunks in (
-            list(framed),
-            [
-                "<|open|>resp",
-                'onse<|sep|>{"count": 1, ',
-                '"note": "<|open|>tools<|sep|>"}<|clo',
-                "se|>response<|s",
-                "ep|><|close|>mes",
-                "sage<|sep|>",
-            ],
-            [payload],  # Already stripped upstream by --reasoning-parser kimi_k3
-        ):
-            with self.subTest(chunks=len(chunks)):
-                sp = FunctionCallParser(tools, "kimi_k3", answer_or_tools=True)
-                out_text, out_calls = "", []
-                for piece in chunks:
-                    for normal, seg_calls in sp.parse_stream_segments(piece):
-                        out_text += normal
-                        out_calls.extend(seg_calls)
-                end_text, end_calls = sp.parse_stream_end()
-                out_text += end_text
-                out_calls.extend(end_calls)
-                self.assertEqual(out_calls, [])
-                self.assertEqual(out_text, payload)
+        cases = (
+            '{"count": 1, "note": "<|open|>tools<|sep|>", "n": "<|close|>response<|sep|>", "m": "<|close|>message<|sep|>"}',
+            '"<|close|>response<|sep|>"',
+            "42",
+        )
+        for payload in cases:
+            framed = f"<|open|>response<|sep|>{payload}<|close|>response<|sep|><|close|>message<|sep|>"
+            unframed_tail = f"{payload}<|close|>response<|sep|>"
+            # Non-streaming without --reasoning-parser kimi_k3
+            parser = FunctionCallParser(tools, "kimi_k3", answer_or_tools=True)
+            self.assertFalse(parser.has_tool_call(framed))
+            self.assertEqual(parser.strip_answer_outer_markers(framed), payload)
+            self.assertEqual(parser.strip_answer_outer_markers(unframed_tail), payload)
+            # Streaming split across marker boundaries without --reasoning-parser kimi_k3
+            for label, chunks in (
+                ("1-char", list(framed)),
+                (
+                    "boundary",
+                    [
+                        "<|open|>resp",
+                        f"onse<|sep|>{payload}<|clo",
+                        "se|>response<|s",
+                        "ep|><|close|>mes",
+                        "sage<|sep|>",
+                    ],
+                ),
+                (
+                    "truncated-close-token",
+                    ["<|open|>response<|sep|>", payload, "<|close|>"],
+                ),
+                (
+                    "truncated-close-resp",
+                    ["<|open|>response<|sep|>", payload, "<|close|>response"],
+                ),
+                ("pre-stripped", [payload]),
+            ):
+                with self.subTest(payload=payload[:20], label=label):
+                    sp = FunctionCallParser(tools, "kimi_k3", answer_or_tools=True)
+                    out_text, out_calls = "", []
+                    for piece in chunks:
+                        for normal, seg_calls in sp.parse_stream_segments(piece):
+                            out_text += normal
+                            out_calls.extend(seg_calls)
+                    end_text, end_calls = sp.parse_stream_end()
+                    out_text += end_text
+                    out_calls.extend(end_calls)
+                    self.assertEqual(out_calls, [])
+                    self.assertEqual(out_text, payload)
 
     def test_or_grammar_accepts_post_think_leading_whitespace_before_json(self):
         import xgrammar as xgr
