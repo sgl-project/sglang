@@ -357,7 +357,11 @@ async fn run_manager(
                     &kv_index,
                     &introspector,
                     &mut pending,
-                    |w| w.model_ids.is_empty() || w.lacks_bootstrap_port(),
+                    |w| {
+                        w.model_ids.is_empty()
+                            || w.lacks_bootstrap_port()
+                            || w.server_info_missing()
+                    },
                 );
             }
             _ = port_retry.tick() => {
@@ -922,6 +926,9 @@ async fn register_one(
         openai: info.openai.map(Arc::new),
         grpc_port: info.grpc_port,
         supports_inline_system: info.supports_inline_system,
+        prefill_answers_alone: info.prefill_answers_alone,
+        media_url_policy: info.media_url_policy,
+        server_info_missing: info.server_info_missing,
     };
     if let Err(e) = registry.add_with_cb(spec, cb, profile) {
         // Mixed PD + plain on the same model is rejected at registration

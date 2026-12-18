@@ -1,16 +1,24 @@
 # SPDX-License-Identifier: Apache-2.0
 from __future__ import annotations
 
+import math
 import os
-import shutil
 from contextlib import ExitStack
-from urllib.parse import urlparse
-from urllib.request import urlopen
 
 import PIL.Image
 import torch
 from diffusers.models.modeling_outputs import AutoencoderKLOutput
 from torchvision import transforms
+
+from sglang.srt.multimodal.media_budget import (
+    MediaBudgetExceeded,
+    charge_media_bytes,
+    check_decoded_bytes,
+)
+from sglang.srt.multimodal.media_io import (
+    media_url_timeout,
+    open_remote_media,
+)
 
 try:
     import soundfile as sf
@@ -46,7 +54,6 @@ from sglang.multimodal_gen.runtime.utils.precision import (
 logger = init_logger(__name__)
 V = StageValidators
 
-# Per blocking socket operation, as urlopen applies it; matches vision.py's video download.
 _REMOTE_INPUT_TIMEOUT_S = 60
 
 
@@ -97,23 +104,24 @@ class WanS2VBeforeDenoisingStage(PipelineStage):
             raise ValueError(f"Wan S2V expects {field_name} as a non-empty string")
         if value.lower().startswith(("http://", "https://")):
             directory = files.enter_context(temporary_media_directory())
-            suffix = (
-                os.path.splitext(urlparse(value).path)[1]
-                or {
-                    "image_path": ".jpg",
-                    "audio_path": ".wav",
-                    "pose_video_path": ".mp4",
-                }[field_name]
-            )
+            suffix = {
+                "image_path": ".jpg",
+                "audio_path": ".wav",
+                "pose_video_path": ".mp4",
+            }[field_name]
             path = os.path.join(directory, "input" + suffix)
             with (
-                urlopen(value, timeout=_REMOTE_INPUT_TIMEOUT_S) as response,
+                open_remote_media(
+                    value, media_url_timeout(_REMOTE_INPUT_TIMEOUT_S)
+                ) as (_, chunks),
                 open(path, "xb") as output,
             ):
-                shutil.copyfileobj(response, output)
+                for chunk in chunks:
+                    output.write(chunk)
             return path
         if not os.path.exists(value):
             raise FileNotFoundError(f"{field_name} not found: {value}")
+        charge_media_bytes(os.stat(value).st_size)
         return value
 
     def _generate_seed_and_generator(self, batch: Req) -> None:
@@ -261,7 +269,6 @@ class WanS2VBeforeDenoisingStage(PipelineStage):
         original_fps = vr.get_avg_fps()
         total_frames = len(vr)
         interval = max(1, round(original_fps / self.transformer.fps))
-        required_span = (infer_frames - 1) * interval
         start_frame = 0
         sampled_indices = []
         for i in range(infer_frames):
@@ -269,6 +276,7 @@ class WanS2VBeforeDenoisingStage(PipelineStage):
             if idx >= total_frames:
                 break
             sampled_indices.append(idx)
+        check_decoded_bytes(len(sampled_indices) * math.prod(vr[0].shape))
         pose_seq = vr.get_batch(sampled_indices).asnumpy()
         resize = transforms.Resize(min(height, width))
         crop = transforms.CenterCrop((height, width))
@@ -294,9 +302,11 @@ class WanS2VBeforeDenoisingStage(PipelineStage):
         if sf is None:
             return None, None
         try:
-            audio_np, sample_rate = sf.read(
-                audio_path, dtype="float32", always_2d=False
-            )
+            with sf.SoundFile(audio_path) as stream:
+                check_decoded_bytes(stream.frames * stream.channels * 4)
+                audio_np, sample_rate = stream.read(dtype="float32"), stream.samplerate
+        except MediaBudgetExceeded:
+            raise
         except Exception as exc:  # pragma: no cover
             logger.warning("Failed to load source audio for output muxing: %s", exc)
             return None, None

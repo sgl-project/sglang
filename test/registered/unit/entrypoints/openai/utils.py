@@ -46,6 +46,7 @@ class MockTokenizerManager:
     SERVED_MODEL_NAME = "x"
 
     def __init__(self, *, is_multimodal: bool = False):
+        self.mm_processor = None
         self.model_config = Mock(is_multimodal=is_multimodal, context_len=4096)
         self.model_config.get_default_sampling_params.return_value = {}
         self.model_config.hf_config = Mock(
@@ -71,6 +72,8 @@ class MockTokenizerManager:
         self.tokenizer.chat_template = None
         self.tokenizer.bos_token_id = 1
         self.num_reserved_tokens = 0
+        self.max_req_len = 4096
+        self.max_req_input_len = 4090
         self.generate_request = Mock()
         self.create_abort_task = Mock()
 

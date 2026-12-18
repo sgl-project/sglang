@@ -38,6 +38,10 @@ from sglang.srt.layers.quantization.modelslim.schemes.modelslim_qk_mxfp8_dynamic
 )
 from sglang.srt.layers.quantization.unquant import UnquantizedLinearMethod
 from sglang.srt.utils import apply_module_patch
+from sglang.srt.utils.device import is_npu
+
+if is_npu():
+    from sgl_kernel_npu.operators import norm as npu_norm_ops
 
 if TYPE_CHECKING:
     from sglang.srt.layers.moe import MoeRunnerConfig
@@ -88,7 +92,7 @@ def npu_wrapper_rmsnorm_forward(func):
             )
             return out.to(x.dtype), residual_out
 
-        out = torch.ops.npu.npu_rms_norm(x, self.weight.data, self.variance_epsilon)[0]
+        out = npu_norm_ops.rms_norm(x, self.weight.data, self.variance_epsilon)[0]
         out = out + self.bias
         return out.to(x.dtype)
 
@@ -182,10 +186,12 @@ class ModelSlimConfig(QuantizationConfig):
     """
 
     supports_kimi_k3_quantized_latent_projections = True
+    needs_hf_config_for_sidecar = True
 
     # Hardcoded compatibility for models missing an MLA fusion declaration.
     _HARDCODED_PACKED_MODULES = {
         "fused_qkv_a_proj_with_mqa": ["q_a_proj", "kv_a_proj_with_mqa"],
+        "wqkv_a": ["wq_a", "wkv"],
     }
     # Legacy vision aliases: runtime path fragment -> checkpoint path fragment.
     # Apply only within the matching vision scope and when the description exists.
@@ -216,9 +222,10 @@ class ModelSlimConfig(QuantizationConfig):
 
             is_dsv4 = is_deepseek_v4(hf_config)
         if is_dsv4:
-            from sglang.srt.models.deepseek_v4 import DeepseekV4ForCausalLM
+            from sglang.srt.model_loader.deepseek_v4_names import (
+                remap_weight_name_to_dpsk_hf_format as remap,
+            )
 
-            remap = DeepseekV4ForCausalLM.remap_weight_name_to_dpsk_hf_format
             quant_config = {
                 (remap(k) if isinstance(k, str) else k): v
                 for k, v in quant_config.items()
@@ -292,6 +299,29 @@ class ModelSlimConfig(QuantizationConfig):
         if scheme_class is None:
             raise ValueError(f"Unsupported ModelSlim KV quant_type: {quant_type!r}")
         return scheme_class
+
+    def get_engram_table_dtype(
+        self, layer_id: int, num_embeddings: int, dim: int, default: torch.dtype
+    ) -> torch.dtype:
+        if not is_npu():
+            return default
+        from sglang.srt.layers.quantization.modelslim.engram import table_dtype
+
+        modules = (
+            self.quant_description.get("optional", {})
+            .get("embedding_storage", {})
+            .get("modules", {})
+        )
+        return table_dtype(
+            modules.get(f"layers.{layer_id}.engram.embed"), num_embeddings, dim, default
+        )
+
+    @staticmethod
+    def load_engram_gate_basis(config, model: torch.nn.Module) -> None:
+        if is_npu():
+            from sglang.srt.layers.quantization.modelslim.engram import load_gate_basis
+
+            load_gate_basis(config, model)
 
     def get_modelslim_kv_scheme(self, prefix):
         if self.requested_kv_cache_dtype in ("auto", "bf16", "bfloat16"):
@@ -810,13 +840,32 @@ class ModelSlimConfig(QuantizationConfig):
                 a mapping group is invalid, or the declared scheme is unsupported.
         """
 
+        layer_prefix = prefix or ""
         # Mapper aliases are already in quant_description. Check whole and split names.
         quant_prefixes = self._resolve_linear_quant_prefixes(
             prefix, output_sizes=getattr(layer, "output_sizes", None)
         )
+        if (
+            prefix.endswith(".wqkv_a")
+            and len(quant_prefixes) > 1
+            and self.quant_description[quant_prefixes[0] + ".weight"] != "FLOAT"
+        ):
+            # The target loader joins weight rows, not ModelSlim scales/offsets.
+            raise ValueError(
+                f"Cannot fuse separately quantized ModelSlim projections for {prefix}. "
+                "Set SGLANG_OPT_FUSE_WQA_WKV=0 or use a pre-fused checkpoint."
+            )
         prefix = quant_prefixes[
             0
         ]  # All components were checked to use the same scheme.
+        proj_name = (
+            ".".join(
+                "*" if part.isdigit() else part for part in layer_prefix.split(".")
+            )
+            if layer_prefix
+            else ""
+        )
+        target_suffix = f" for {proj_name}" if proj_name else ""
 
         linear_quant_schemes = [
             ("W4A4_DYNAMIC", ModelSlimW4A4Int4),
@@ -842,11 +891,12 @@ class ModelSlimConfig(QuantizationConfig):
             return None
         scheme_name = self.quant_description[key]
         if scheme_name == "FLOAT":
+            logger.info_once(f"Using unquantized (FLOAT){target_suffix}")
             return None
 
         for supported_name, scheme_class in linear_quant_schemes:
             if scheme_name == supported_name:
-                logger.info_once(f"Using {scheme_class.__name__}")
+                logger.info_once(f"Using {scheme_class.__name__}{target_suffix}")
                 return scheme_class(quant_config=self.quant_description, prefix=prefix)
 
         raise ValueError(
@@ -957,6 +1007,45 @@ class ModelSlimConfig(QuantizationConfig):
         logger.info_once(f"Using {type(w2_scheme).__name__} for W2")
 
         return w13_scheme, w2_scheme
+
+    def should_split_merged_linear(
+        self, merged_prefix: str, prefixes: list[str]
+    ) -> bool:
+        """Keep explicitly heterogeneous checkpoint projections separate.
+
+        A missing entry is not evidence of mixed precision: leave it to the
+        existing fused-layer checks rather than silently treating it as FLOAT.
+        Reject mixed packed and split descriptions explicitly so callers cannot
+        bypass the fused-layer layout validation.
+        """
+        direct = self._resolve_quant_prefix(merged_prefix)
+        whole_quant_prefix = (
+            direct if direct + ".weight" in self.quant_description else None
+        )
+        if whole_quant_prefix is None:
+            whole_quant_prefix = self._resolve_legacy_vision_quant_prefix(merged_prefix)
+
+        components = [self._resolve_quant_prefix(prefix) for prefix in prefixes]
+        schemes = [
+            self.quant_description.get(component + ".weight")
+            for component in components
+        ]
+        present_components = [
+            component + ".weight"
+            for component, scheme in zip(components, schemes)
+            if scheme is not None
+        ]
+        if (
+            whole_quant_prefix is not None
+            and present_components
+            and components != [whole_quant_prefix]
+        ):
+            raise ValueError(
+                f"Ambiguous ModelSlim layout for {merged_prefix}: whole tensor "
+                f"{whole_quant_prefix}.weight and component tensors "
+                f"{present_components} are both described"
+            )
+        return all(scheme is not None for scheme in schemes) and len(set(schemes)) > 1
 
     def _is_moe_layer_skipped(self, prefix: str) -> bool:
         """Return whether all expert projections are explicitly unquantized."""

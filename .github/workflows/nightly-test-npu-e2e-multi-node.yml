@@ -56,9 +56,10 @@ on:
         description: image for pods
         default: "swr.cn-southwest-2.myhuaweicloud.com/base_image/dockerhub/lmsysorg/sglang:main-cann9.2.0-a3"
       prefill_decode_deployment:
-        required: true
+        required: false
         type: string
-        description: "The deployment of prefill and decode nodes. ['separation', 'mix']"
+        default: ''
+        description: "The deployment of prefill and decode nodes. ['separation', 'mix']. Empty reads the test case's NPU_TEST_RESOURCE_INFO mapping, which then also supplies the node counts."
       transformers_version:
         required: false
         type: string
@@ -231,6 +232,23 @@ jobs:
             fi
           done
 
+      - name: Resolve case name
+        id: case_name
+        if: always()
+        run: |
+          # Shared by Run test, Collect node logs and Upload metrics artifact.
+          # Keep it a separate (successful) step: this containerised runner
+          # drops a step's outputs when that step fails, and reusing Run test's
+          # output on failure left the upload path as the shared perf/ dir.
+          test_case="${{ inputs.test_case }}"
+          tc_name=${test_case##*/}
+          tc_name=${tc_name%.*}
+          if [ -z "${tc_name}" ]; then
+            echo "Cannot derive the case name from test_case='${{ inputs.test_case }}'" >&2
+            exit 1
+          fi
+          echo "name=${tc_name}" >> "$GITHUB_OUTPUT"
+
       - name: Run test
         id: run_test
         timeout-minutes: 300
@@ -244,9 +262,7 @@ jobs:
           echo "Source code path: ${sglang_source_path}"
 
           test_case="${{ inputs.test_case }}"
-          tc_name=${test_case##*/}
-          tc_name=${tc_name%.*}
-          echo "name=${tc_name}" >> "$GITHUB_OUTPUT"
+          tc_name="${{ steps.case_name.outputs.name }}"
 
           if [ ! -f "${sglang_source_path}/${test_case}" ]; then
             echo "The testcase does not exit: ${sglang_source_path}/${test_case}"
@@ -284,6 +300,10 @@ jobs:
             kube_job_type=multi-pd-separation
           elif [ "$prefill_decode_deployment" = "mix" ];then
             kube_job_type=multi-pd-mix
+          elif [ -z "$prefill_decode_deployment" ];then
+            # Case-level topology: the runner reads NPU_TEST_RESOURCE_INFO from
+            # the test case and derives the job type and node counts.
+            echo "Deployment topology is read from the test case"
           else
             echo "Unsupported deployment type: ${prefill_decode_deployment}"
             exit 1
@@ -298,9 +318,12 @@ jobs:
             --metrics-data-file ${sglang_test_results_output_path} \
             --test-case ${test_case} \
             --kube-name-space ${NAMESPACE} \
-            --kube-job-type ${kube_job_type} \
             --kube-job-name-prefix ${KUBE_JOB_NAME} \
             --run-id ${{ github.run_id }}"
+
+          if [ -n "${kube_job_type}" ];then
+            CMD="${CMD} --kube-job-type ${kube_job_type}"
+          fi
 
           container_patches="${CONTAINER_PATCH_DIRS:-}"
           if [ -n "${container_patches}" ]; then
@@ -345,7 +368,7 @@ jobs:
               --router-size ${{ inputs.router_size }}"
           elif [ "$prefill_decode_deployment" = "mix" ];then
             CMD="${CMD} --node-size ${{ inputs.node_size }}"
-          else
+          elif [ -n "$prefill_decode_deployment" ];then
             echo "Unsupported deployment type: ${prefill_decode_deployment}"
             exit 1
           fi
@@ -370,9 +393,7 @@ jobs:
         if: ${{ always() && steps.run_test.outcome != 'success' }}
         continue-on-error: true
         run: |
-          tc_name="${{ inputs.test_case }}"
-          tc_name="${tc_name##*/}"
-          tc_name="${tc_name%.*}"
+          tc_name="${{ steps.case_name.outputs.name }}"
 
           collected=0
           for out_dir in /root/.cache/tests/output/*-${{ github.run_id }}-${{ github.run_attempt }}/*/${{ inputs.test_type }}/${tc_name}; do
@@ -404,7 +425,7 @@ jobs:
         with:
           name: npu-metrics-${{ inputs.test_config_name }}-attempt-${{ github.run_attempt }}
           path: |
-            /root/.cache/tests/output/*-${{ github.run_id }}-${{ github.run_attempt }}/*/${{ inputs.test_type }}/${{ steps.run_test.outputs.name }}
+            /root/.cache/tests/output/*-${{ github.run_id }}-${{ github.run_attempt }}/*/${{ inputs.test_type }}/${{ steps.case_name.outputs.name }}
             /root/.cache/tests/output/*-${{ github.run_id }}-${{ github.run_attempt }}/*/${{ inputs.test_type }}/commit_id
           if-no-files-found: ignore
           retention-days: 7
@@ -425,7 +446,7 @@ jobs:
               sleep 30
               kubectl get pods | grep "${pod_name_prefix}" | awk '{print $1}' | xargs kubectl delete pod -n $NAMESPACE || true
             else
-              echo "No sglang job exist, start test case..."
+              echo "No sglang job exist, finish test."
               break
             fi
           done

@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import os
 import pickle
+import re
 from collections import defaultdict
 from collections.abc import Callable, Iterable
 from concurrent.futures import ThreadPoolExecutor
@@ -14,6 +15,7 @@ import torch
 import torch.distributed as dist
 from safetensors import safe_open
 from torch import nn
+from transformers import Qwen3_5TextConfig
 
 from sglang.multimodal_gen.configs.models.dits.magi2 import (
     Magi2PreviewArchConfig,
@@ -26,12 +28,19 @@ from sglang.multimodal_gen.configs.models.vaes.magi2 import (
     Magi2TurboVAEConfig,
     Magi2VideoVAEConfig,
 )
+from sglang.multimodal_gen.runtime.distributed import get_sp_group
 from sglang.multimodal_gen.runtime.loader.component_loaders.component_loader import (
     ComponentLoader,
+)
+from sglang.multimodal_gen.runtime.loader.component_loaders.text_encoder_loader import (
+    TextEncoderLoader,
 )
 from sglang.multimodal_gen.runtime.loader.utils import (
     get_param_names_mapping,
     set_default_torch_dtype,
+)
+from sglang.multimodal_gen.runtime.managers.memory_managers.layerwise_offload import (
+    LayerwiseOffloadableModuleMixin,
 )
 from sglang.multimodal_gen.runtime.models.dits.magi2_layers import Magi2ModalityRMSNorm
 from sglang.multimodal_gen.runtime.models.dits.magi2_preview import Magi2PreviewDiT
@@ -145,6 +154,107 @@ def _read_weight_map(checkpoint_dir: str) -> dict[str, str]:
         )
     with safe_open(single_path, framework="pt") as handle:
         return {name: single_path for name in handle.keys()}  # noqa: SIM118
+
+
+_LAYER_KEY = re.compile(r"^block\.layers\.(\d+)\.(.+)$")
+
+
+def _checkpoint_shapes(checkpoint_dir: str) -> dict[str, tuple[int, ...]]:
+    """Tensor shapes from the safetensors headers; no tensor data is read."""
+    by_file: dict[str, list[str]] = defaultdict(list)
+    for name, path in _read_weight_map(checkpoint_dir).items():
+        by_file[path].append(name)
+    shapes: dict[str, tuple[int, ...]] = {}
+    for path, names in by_file.items():
+        with safe_open(path, framework="pt") as handle:
+            for name in names:
+                shapes[name] = tuple(handle.get_slice(name).get_shape())
+    return shapes
+
+
+def infer_magi2_arch(shapes: dict[str, tuple[int, ...]]) -> dict[str, object]:
+    """The arch fields a MAGI-2 DiT checkpoint pins down through its tensor shapes.
+
+    Hyperparameters that no weight carries (top-k, route scale, Sinkhorn
+    iterations, RoPE span, block-window radii, VAE stride) are not covered."""
+    layers: dict[int, dict[str, tuple[int, ...]]] = defaultdict(dict)
+    for name, shape in shapes.items():
+        match = _LAYER_KEY.match(name)
+        if match:
+            layers[int(match.group(1))][match.group(2)] = shape
+    if not layers:
+        raise ValueError("MAGI-2 DiT checkpoint has no block.layers.* tensors")
+    hidden = layers[0]["attention.linear_qkv.weight"][1]
+    widths = {i: t["attention.pre_norm.weight"][0] for i, t in layers.items()}
+    # Multi-modality layers carry one norm (and projection) per modality.
+    mm_layers = tuple(sorted(i for i, w in widths.items() if w != hidden))
+    plain = layers[next(i for i in sorted(layers) if i not in mm_layers)]
+    head_dim = plain["attention.q_norm.weight"][0]
+    heads = plain["attention.linear_g.weight"][0]
+    arch: dict[str, object] = {
+        "num_layers": len(layers),
+        "hidden_size": hidden,
+        "head_dim": head_dim,
+        "num_attention_heads": heads,
+        "num_query_groups": (
+            plain["attention.linear_qkv.weight"][0] // head_dim - heads
+        )
+        // 2,
+        "mm_layers": mm_layers,
+        "num_modality": max(widths.values()) // hidden,
+        "residual_stream_dim": shapes["pre_adapter.video_embedder.weight"][0],
+        "rope_bands": shapes["pre_adapter.rope.bands"][0],
+        "video_in_channels": shapes["pre_adapter.video_embedder.weight"][1],
+        "audio_in_channels": shapes["pre_adapter.audio_embedder.weight"][1],
+        "text_in_channels": shapes["pre_adapter.text_embedder.weight"][1],
+    }
+    if "attention.sinks" in plain:
+        arch["sink_token_num"] = plain["attention.sinks"][0]
+    if "mhc_bias_pre_attn" in plain:
+        arch["num_stream"] = plain["mhc_bias_pre_attn"][0]
+    if mm_layers:
+        dense = layers[mm_layers[0]]["mlp.down_proj.weight"][1]
+        arch["dense_intermediate_size"] = dense
+        arch["ffn_hidden_size"] = dense
+    elif "mlp.down_proj.weight" in plain:
+        arch["ffn_hidden_size"] = plain["mlp.down_proj.weight"][1]
+    moe = next((t for t in layers.values() if "mlp.moe_mlp.W_gate" in t), None)
+    if moe is not None:
+        total, moe_head_dim, inter = moe["mlp.moe_mlp.W_gate"]
+        moe_heads = hidden // moe_head_dim
+        arch.update(
+            moe_num_heads=moe_heads,
+            moe_num_experts=total // moe_heads,
+            moe_expert_intermediate_size=inter,
+            moe_shared_expert_intermediate_size=moe["mlp.shared_expert_fc1.weight"][0]
+            // 2,
+            moe_modality_expert_intermediate_size=moe[
+                "mlp.modality_specific_shared_expert_fc1.weight"
+            ][0]
+            // (2 * arch["num_modality"]),
+        )
+    return arch
+
+
+def check_magi2_arch(arch_config, checkpoint_dir: str) -> None:
+    """Fail before building the model when the arch config disagrees with the
+    checkpoint's shapes, naming every field that differs."""
+    inferred = infer_magi2_arch(_checkpoint_shapes(checkpoint_dir))
+    mismatched = [
+        f"{field}: config {getattr(arch_config, field)!r}, checkpoint {value!r}"
+        for field, value in inferred.items()
+        if hasattr(arch_config, field)
+        and _as_tuple(getattr(arch_config, field)) != _as_tuple(value)
+    ]
+    if mismatched:
+        raise ValueError(
+            f"{type(arch_config).__name__} does not match the checkpoint at "
+            f"{checkpoint_dir}:\n  " + "\n  ".join(mismatched)
+        )
+
+
+def _as_tuple(value):
+    return tuple(value) if isinstance(value, (list, tuple)) else value
 
 
 def _target_name(source_name: str, mapping_fn) -> str:
@@ -397,6 +507,7 @@ def load_magi2_preview_dit(
     max_workers: int = 8,
 ) -> Magi2PreviewDiT:
     arch: Magi2PreviewArchConfig = config.arch_config
+    check_magi2_arch(arch, component_path)
     shard = Magi2ExpertShard.from_group(
         ep_group=ep_group,
         num_heads=arch.moe_num_heads,
@@ -435,6 +546,7 @@ def load_magi2_refiner_dit(
 ) -> Magi2RefinerDiT:
     """No experts, so the refiner is replicated on every rank and the shard degenerates to a full read."""
     arch: Magi2RefinerArchConfig = config.arch_config
+    check_magi2_arch(arch, component_path)
     attention = Magi2BlockGridAttention(
         num_heads=arch.num_attention_heads,
         head_dim=arch.head_dim,
@@ -651,25 +763,52 @@ def load_magi2_tokenizer(*, component_path: str):
     return tokenizer
 
 
-def load_magi2_text_encoder(
-    *, component_path: str, device: torch.device, param_dtype: torch.dtype
-):
-    """``AutoModel`` here resolves the multimodal wrapper, so the text model is named explicitly (magi2_core/model/qwen35.py:250)."""
-    try:
-        from transformers import Qwen3_5TextModel
-    except ImportError as e:
-        raise RuntimeError(
-            "MAGI-2's text encoder needs a transformers build providing "
-            "Qwen3_5TextModel; AutoModel would silently load a different "
-            "module and a different hidden state"
-        ) from e
+class _Magi2TextEncoderStandIn(LayerwiseOffloadableModuleMixin, nn.Module):
+    """Fills the text encoder slot on ranks that never encode; the source rank broadcasts the embeddings."""
 
-    text_encoder = Qwen3_5TextModel.from_pretrained(
-        component_path, torch_dtype=param_dtype
+    layer_names = ["layers"]
+
+    def __init__(self) -> None:
+        super().__init__()
+        # Layerwise offload rejects a component with no stack to manage, so this
+        # rank keeps a one-weight layer instead of the encoder's 64.
+        self.layers = nn.ModuleList([nn.Linear(1, 1, bias=False)])
+
+    def forward(self, *args, **kwargs):
+        raise RuntimeError(
+            "MAGI-2 runs its text encoder on the sequence-parallel source rank only"
+        )
+
+
+def load_magi2_text_encoder(
+    *,
+    component_path: str,
+    server_args: ServerArgs,
+    component_name: str,
+    param_dtype: torch.dtype,
+):
+    """Qwen3.5's text stack as SGLang's native encoder, so residency can stream it onto the GPU."""
+    if get_sp_group().rank_in_group != 0:
+        return _Magi2TextEncoderStandIn()
+
+    config = server_args.pipeline_config.text_encoder_configs[0]
+    with open(os.path.join(component_path, "config.json")) as f:
+        # The checkpoint is Qwen3_5ForConditionalGeneration; only its text model encodes.
+        config.arch_config.text_config = Qwen3_5TextConfig(
+            **json.load(f)["text_config"]
+        )
+    config.post_diffusers_config_update()
+    # Only this rank encodes, so the encoder may not join a collective spanning
+    # the others (the conditioning cache all-reduces over its fold group).
+    config.parallel_folding_mode = None
+
+    return TextEncoderLoader().load_model(
+        component_path,
+        config,
+        server_args,
+        dtype=str(param_dtype).removeprefix("torch."),
+        component_name=component_name,
     )
-    text_encoder = text_encoder.to(device).eval()
-    text_encoder.requires_grad_(False)
-    return text_encoder
 
 
 def build_expert_parallel_group(server_args: ServerArgs) -> dist.ProcessGroup | None:
@@ -753,18 +892,11 @@ class Magi2RefinerDiTLoader(_Magi2WeightsLoader):
 class Magi2TextEncoderLoader(_Magi2WeightsLoader):
     expected_library = "transformers"
 
-    @staticmethod
-    def target_device(component_starts_on_cpu: bool) -> torch.device:
-        # Magi2TextEncodingStage runs the forward on the CPU under any residency,
-        # and as a plain transformers module the encoder cannot be layer-streamed.
-        return torch.device("cpu")
-
     def load_customized(self, component_model_path, server_args, component_name):
         return load_magi2_text_encoder(
             component_path=component_model_path,
-            device=self.target_device(
-                server_args.should_start_component_on_cpu(component_name)
-            ),
+            server_args=server_args,
+            component_name=component_name,
             param_dtype=resolve_component_precision(server_args, component_name),
         )
 

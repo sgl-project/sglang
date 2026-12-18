@@ -1,16 +1,18 @@
 ---
 title: FireRed-Image-Edit
-tag: NEW
 description: "Deploy FireRed-Image-Edit 1.0 and 1.1 with SGLang Diffusion for general-purpose and multi-image editing."
 metatags:
     description: "Serve FireRed-Image-Edit 1.0 and 1.1 for identity-preserving, multi-image, text-style, and photo-restoration edits with SGLang Diffusion."
+modalities: [image]
+use_cases: [image-generation]
+capabilities: [image-editing]
+highlights: ["multi-image edit", "identity consistency", "Qwen-Image-Edit architecture", "40 steps"]
 ---
 
-import { DiffusionModelTags } from '/src/snippets/diffusion/model-tags.jsx';
+<div className="not-prose sgc-recipe-tags"><a href="/cookbook/browse/by-modality#image">Image</a><a href="/cookbook/browse/by-modality?tag=i2i">I2I</a><a href="/cookbook/browse/by-modality?tag=image-editing">Image Editing</a><span>multi-image edit</span><span>identity consistency</span><span>Qwen-Image-Edit architecture</span><span>40 steps</span></div>
+
 import { Deployment } from '/src/snippets/_deployment.jsx';
 import { config } from '/src/snippets/configs/FireRedTeam/firered-image-edit.jsx';
-
-<DiffusionModelTags tags={["image editing", "multi-image edit", "identity consistency", "Qwen-Image-Edit architecture", "40 steps"]} />
 
 ## 1. Quick start
 

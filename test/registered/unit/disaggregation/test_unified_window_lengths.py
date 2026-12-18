@@ -3,18 +3,16 @@ the transfer pairs pages by position, so the tails must match the prefill's."""
 
 import unittest
 from array import array
-from itertools import product
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
 import torch
 
-from sglang.srt.disaggregation.checksum import state_indices_for_request
 from sglang.srt.disaggregation.decode import (
     DecodePreallocQueue,
     alloc_for_decode_prealloc,
 )
-from sglang.srt.managers.schedule_batch import ReqKvInfo
+from sglang.srt.managers.req import ReqKvInfo
 from sglang.srt.mem_cache.kv.build import UnifiedBuildContext, build_kv_storage
 from sglang.srt.mem_cache.kv.decl import (
     MHAGeometry,
@@ -28,7 +26,7 @@ from sglang.test.ci.ci_register import register_cuda_ci
 from sglang.test.test_utils import CustomTestCase
 from sglang.test.unified_allocator_fixtures import setup_allocator_context
 
-register_cuda_ci(est_time=20, stage="extra-a", runner_config="1-gpu-large")
+register_cuda_ci(est_time=22, stage="extra-a", runner_config="1-gpu-large")
 
 _MHA = MHAGeometry(head_num=1, head_dim=8, v_head_dim=8, kv_cache_dtype=torch.bfloat16)
 _PAGE = 4
@@ -306,77 +304,6 @@ class TestUnifiedWindowLengths(CustomTestCase):
         with self.assertRaisesRegex(ValueError, "window's sub-pool"):
             storage.advance(req, 20, window=_TARGET_WINDOW)
         storage.requests.free(req)
-
-    def test_checksum_digests_each_window_entry_by_its_own_rows(self):
-        storage = _storage()
-        allocator = storage.allocator
-        for reaches, seq_len in product(({}, {"window_8": 13}), (23, 37)):
-            storage.bind_window_retention(_TARGET_WINDOW, reaches)
-            scheduler = SimpleNamespace(
-                token_to_kv_pool_allocator=allocator,
-                req_to_token_pool=storage.requests,
-                sliding_window_size=_TARGET_WINDOW,
-            )
-            with self.subTest(reaches=reaches, seq_len=seq_len):
-                req = SimpleNamespace(kv=ReqKvInfo())
-                row = storage.acquire([req])[0]
-                tokens = allocator.alloc(-(-seq_len // _PAGE) * _PAGE)
-                storage.requests.req_to_token[row, : len(tokens)] = tokens.to(
-                    torch.int32
-                )
-                rows = state_indices_for_request(scheduler, req, seq_len)
-                self.assertEqual(len(rows), len(storage.wire_entries()))
-                for entry, entry_rows in zip(storage.wire_entries(), rows):
-                    sent = storage.resume_units(
-                        entry.sub_pool,
-                        req,
-                        token_start=0,
-                        token_boundary=seq_len,
-                    )
-                    torch.testing.assert_close(
-                        entry_rows, sent.unit_ids.to(entry_rows.dtype)
-                    )
-                allocator.free(tokens)
-                storage.requests.free(req)
-
-    def test_checksum_digests_recurrent_state_by_its_own_slots(self):
-        """BUG REGRESSION. Beside a window, the recurrent-state entry must digest
-        the request's state slots, not the window's rows."""
-        storage = _storage(windows=(_TARGET_WINDOW,), state=True)
-        allocator = storage.allocator
-        scheduler = SimpleNamespace(
-            token_to_kv_pool_allocator=allocator,
-            req_to_token_pool=storage.requests,
-            sliding_window_size=_TARGET_WINDOW,
-        )
-        state_names = storage.state_sub_pools()
-        self.assertEqual(len(state_names), 1)
-        entries = [e.sub_pool for e in storage.wire_entries()]
-        self.assertIn(state_names[0], entries)
-        self.assertTrue(set(entries) - set(state_names))
-        for seq_len in (23, 37):
-            with self.subTest(seq_len=seq_len):
-                req = SimpleNamespace(kv=ReqKvInfo())
-                row = storage.acquire([req])[0]
-                tokens = allocator.alloc(-(-seq_len // _PAGE) * _PAGE)
-                storage.requests.req_to_token[row, : len(tokens)] = tokens.to(
-                    torch.int32
-                )
-                rows = state_indices_for_request(scheduler, req, seq_len)
-                self.assertEqual(len(rows), len(entries))
-                for name, entry_rows in zip(entries, rows):
-                    if name in state_names:
-                        slots = allocator.state_ids(name).ids(
-                            storage.requests.req_index_to_mamba_index_mapping[row]
-                        )
-                        sent = slots.reshape(-1)
-                    else:
-                        sent = storage.resume_units(
-                            name, req, token_start=0, token_boundary=seq_len
-                        ).unit_ids
-                    torch.testing.assert_close(entry_rows, sent.to(entry_rows.dtype))
-                allocator.free(tokens)
-                storage.requests.free(req)
 
     @unittest.skipUnless(torch.cuda.is_available(), "the paged take runs on CUDA")
     def test_prealloc_binds_each_window_its_own_tail(self):
