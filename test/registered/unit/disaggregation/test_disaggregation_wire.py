@@ -2339,6 +2339,40 @@ class TestHeteroTpSwaStateTransfer(CustomTestCase):
                         total_heads=total_heads,
                     )
 
+    def test_head_slice_ranges_are_shared_only_by_matching_geometry(self):
+        prefill = object.__new__(CommonKVManager)
+        prefill.attn_tp_size = 4
+        prefill.pp_size = 1
+        prefill.kv_args = SimpleNamespace(
+            engine_rank=0,
+            page_size=2,
+            total_kv_head_num=16,
+            prefill_start_layer=0,
+            swa_kv_cache_layout="nhd",
+        )
+        copies = prefill._get_mha_head_slice_copies(
+            src_keys=[10, 11, 12, 13],
+            src_item_lens=[16, 32, 16, 32],
+            dst_keys=[20, 21, 22, 23],
+            dst_item_lens=[8, 16, 8, 16],
+            src_page_indices=[1, 3],
+            dst_page_indices=[4, 2],
+            dst_attn_tp_size=8,
+            dst_tp_rank=1,
+        )
+        self.assertEqual(
+            [(copy.src, copy.dst) for copy in copies],
+            [(10, 20), (11, 21), (12, 22), (13, 23)],
+        )
+        self.assertIs(copies[0].ranges, copies[2].ranges)
+        self.assertIs(copies[1].ranges, copies[3].ranges)
+        self.assertFalse(copies[0].ranges.flags.writeable)
+        np.testing.assert_array_equal(
+            copies[0].ranges,
+            [[20, 32, 4], [28, 36, 4], [52, 16, 4], [60, 20, 4]],
+        )
+        np.testing.assert_array_equal(copies[1].ranges, copies[0].ranges * 2)
+
     def test_unsliceable_layouts_are_rejected(self):
         prefill = object.__new__(CommonKVManager)
         prefill.attn_tp_size = 2
@@ -2359,10 +2393,10 @@ class TestHeteroTpSwaStateTransfer(CustomTestCase):
             prefill.kv_args.swa_kv_cache_layout = layout
             with self.subTest(message=message):
                 with self.assertRaisesRegex(RuntimeError, message):
-                    prefill._get_mha_head_slice_blocks(
-                        src_ptrs=[0x1000 * i for i in range(len(src_item_lens))],
+                    prefill._get_mha_head_slice_copies(
+                        src_keys=list(range(len(src_item_lens))),
                         src_item_lens=src_item_lens,
-                        dst_ptrs=[0x9000 * i for i in range(len(dst_item_lens))],
+                        dst_keys=list(range(len(dst_item_lens))),
                         dst_item_lens=dst_item_lens,
                         src_page_indices=np.array([1]),
                         dst_page_indices=np.array([2]),

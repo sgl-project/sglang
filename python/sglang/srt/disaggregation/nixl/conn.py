@@ -3212,14 +3212,13 @@ class NixlKVManager(StagingManagerMixin, CommonKVManager):
         src_keys: Sequence[BufferKey],
         dst_keys: Sequence[BufferKey],
     ) -> List[Handle]:
-        # Zero pointers make the helper's addresses offsets into each entry.
-        blocks = self._get_mha_head_slice_blocks(
-            src_ptrs=[0] * len(src_keys),
+        copies = self._get_mha_head_slice_copies(
+            src_keys=src_keys,
             src_item_lens=src_state_item_lens,
-            dst_ptrs=[0] * len(dst_keys),
+            dst_keys=dst_keys,
             dst_item_lens=dst_state_item_lens,
-            src_page_indices=np.asarray(prefill_swa_page_indices),
-            dst_page_indices=np.asarray(dst_swa_page_indices),
+            src_page_indices=prefill_swa_page_indices,
+            dst_page_indices=dst_swa_page_indices,
             dst_attn_tp_size=decode_tp_size,
             dst_tp_rank=decode_tp_rank,
         )
@@ -3227,22 +3226,6 @@ class NixlKVManager(StagingManagerMixin, CommonKVManager):
             "Using SWA state head-slice transfer for different attention TP sizes: "
             f"prefill={self.attn_tp_size}, decode={decode_tp_size}."
         )
-        # Head-slice blocks follow the K-then-V entry order.
-        src_k, src_v, dst_k, dst_v, _ = self.get_mha_kv_ptrs_with_pp(
-            list(range(len(src_keys))),
-            list(range(len(dst_keys))),
-        )
-        copies = []
-        for src_entry, dst_entry, (src_offsets, dst_offsets, length) in zip(
-            src_k + src_v, dst_k + dst_v, blocks, strict=True
-        ):
-            ranges = np.empty((src_offsets.size, 3), dtype=np.uint64)
-            ranges[:, 0] = src_offsets
-            ranges[:, 1] = dst_offsets
-            ranges[:, 2] = length
-            copies.append(
-                Copy(src=src_keys[src_entry], dst=dst_keys[dst_entry], ranges=ranges)
-            )
         return _require_posted(
             self._transfer_copies(peer_name, copies),
             create_msg="Failed to create SWA state slice transfer",

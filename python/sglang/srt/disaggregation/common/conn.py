@@ -13,6 +13,7 @@ from typing import (
     List,
     Literal,
     Optional,
+    Sequence,
     Set,
     Tuple,
     Union,
@@ -81,6 +82,7 @@ from sglang.srt.disaggregation.common.negotiation import (
 from sglang.srt.disaggregation.common.utils import AuxDataCodec, TransferKVChunk
 from sglang.srt.disaggregation.mode import DisaggregationMode
 from sglang.srt.disaggregation.pp_consensus_store import PPConsensusStore
+from sglang.srt.disaggregation.transport.base import BufferKey, Copy
 from sglang.srt.disaggregation.utils import (
     ABORT_REASON_DECODE,
     ABORT_REASON_REQUEST,
@@ -2452,17 +2454,17 @@ class CommonKVManager(BaseKVManager):
         layers_current_pp_stage = len(src_k_ptrs)
         return src_k_ptrs, src_v_ptrs, dst_k_ptrs, dst_v_ptrs, layers_current_pp_stage
 
-    def _get_mha_head_slice_blocks(
+    def _get_mha_head_slice_copies(
         self,
-        src_ptrs: List[int],
+        src_keys: Sequence[BufferKey],
         src_item_lens: List[int],
-        dst_ptrs: List[int],
+        dst_keys: Sequence[BufferKey],
         dst_item_lens: List[int],
-        src_page_indices: npt.NDArray[np.int32],
-        dst_page_indices: npt.NDArray[np.int32],
+        src_page_indices: Sequence[int] | npt.NDArray[np.int32],
+        dst_page_indices: Sequence[int] | npt.NDArray[np.int32],
         dst_attn_tp_size: int,
         dst_tp_rank: int,
-    ) -> List[Tuple[npt.NDArray[np.uint64], npt.NDArray[np.uint64], int]]:
+    ) -> List[Copy]:
         # The pairing below places both lists by the KV list's stage offset, which
         # misplaces sliding-window state, and no PP prefill has run this path.
         if self.pp_size > 1:
@@ -2482,26 +2484,26 @@ class CommonKVManager(BaseKVManager):
             resolve_total_kv_heads,
         )
 
-        src_k_ptrs, src_v_ptrs, dst_k_ptrs, dst_v_ptrs, num_layers = (
-            self.get_mha_kv_ptrs_with_pp(src_ptrs, dst_ptrs)
+        src_k, src_v, dst_k, dst_v, num_layers = self.get_mha_kv_ptrs_with_pp(
+            list(range(len(src_keys))), list(range(len(dst_keys)))
         )
         _, _, dst_k_lens, dst_v_lens, _ = self.get_mha_kv_ptrs_with_pp(
             src_item_lens, dst_item_lens
         )
         entries = list(
             zip(
-                src_k_ptrs + src_v_ptrs,
-                dst_k_ptrs + dst_v_ptrs,
+                src_k + src_v,
+                dst_k + dst_v,
                 src_item_lens,
                 dst_k_lens + dst_v_lens,
             )
         )
         # A single page-envelope region (unified memory) has no per-layer K/V
         # split to slice heads from.
-        if len(entries) != len(src_ptrs) or 2 * num_layers != len(src_ptrs):
+        if len(entries) != len(src_keys) or 2 * num_layers != len(src_keys):
             raise RuntimeError(
                 "Head-sliced PD transfer needs matching per-layer K/V buffers: "
-                f"prefill has {len(src_ptrs)} entries, decode has {len(dst_ptrs)}"
+                f"prefill has {len(src_keys)} entries, decode has {len(dst_keys)}"
             )
         if len(src_page_indices) != len(dst_page_indices):
             raise RuntimeError(
@@ -2524,35 +2526,43 @@ class CommonKVManager(BaseKVManager):
         src_pages = np.asarray(src_page_indices, dtype=np.uint64)[:, None]
         dst_pages = np.asarray(dst_page_indices, dtype=np.uint64)[:, None]
 
-        blocks = []
-        for src_ptr, dst_ptr, src_item_len, dst_item_len in entries:
-            head_len = src_item_len // (page_size * src_heads)
-            # Both peers must hold whole heads of one size, or this state is
-            # sharded differently from total_kv_head_num.
-            if (
-                head_len * page_size * src_heads != src_item_len
-                or head_len * page_size * dst_heads != dst_item_len
-            ):
-                raise RuntimeError(
-                    f"KV item lengths (prefill={src_item_len}, decode={dst_item_len}) "
-                    f"do not split into {src_heads} and {dst_heads} heads of "
-                    f"{total_kv_heads} total with page_size={page_size}"
+        copies = []
+        ranges_by_item_lens = {}
+        for src_entry, dst_entry, src_item_len, dst_item_len in entries:
+            item_lens = (src_item_len, dst_item_len)
+            ranges = ranges_by_item_lens.get(item_lens)
+            if ranges is None:
+                head_len = src_item_len // (page_size * src_heads)
+                # Both peers must hold whole heads of one size, or this state is
+                # sharded differently from total_kv_head_num.
+                if (
+                    head_len * page_size * src_heads != src_item_len
+                    or head_len * page_size * dst_heads != dst_item_len
+                ):
+                    raise RuntimeError(
+                        f"KV item lengths (prefill={src_item_len}, decode={dst_item_len}) "
+                        f"do not split into {src_heads} and {dst_heads} heads of "
+                        f"{total_kv_heads} total with page_size={page_size}"
+                    )
+                # Offsets are relative to each registration. Layers with the same
+                # geometry can share one range array even when their buffer keys differ.
+                ranges = np.empty((len(src_pages), page_size, 3), dtype=np.uint64)
+                ranges[..., 0] = (
+                    src_pages * np.uint64(src_item_len)
+                    + tokens * np.uint64(src_heads * head_len)
+                    + np.uint64(src_head_start * head_len)
                 )
-            # Each page item is [page_size, heads, head_dim]: one block per token.
-            src_addrs = (
-                np.uint64(src_ptr)
-                + src_pages * np.uint64(src_item_len)
-                + tokens * np.uint64(src_heads * head_len)
-                + np.uint64(src_head_start * head_len)
-            )
-            dst_addrs = (
-                np.uint64(dst_ptr)
-                + dst_pages * np.uint64(dst_item_len)
-                + tokens * np.uint64(dst_heads * head_len)
-                + np.uint64(dst_head_start * head_len)
-            )
-            blocks.append((src_addrs.ravel(), dst_addrs.ravel(), num_heads * head_len))
-        return blocks
+                ranges[..., 1] = (
+                    dst_pages * np.uint64(dst_item_len)
+                    + tokens * np.uint64(dst_heads * head_len)
+                    + np.uint64(dst_head_start * head_len)
+                )
+                ranges[..., 2] = num_heads * head_len
+                ranges = ranges.reshape(-1, 3)
+                ranges.setflags(write=False)
+                ranges_by_item_lens[item_lens] = ranges
+            copies.append(Copy(src_keys[src_entry], dst_keys[dst_entry], ranges))
+        return copies
 
     def get_mla_kv_ptrs_with_pp(
         self,
