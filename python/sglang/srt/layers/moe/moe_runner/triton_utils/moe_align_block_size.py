@@ -42,6 +42,7 @@ def moe_align_block_size(
     *,
     return_inactive_prefix_count: bool = False,
     pad_expert_ids: bool = False,
+    allow_single_cta: bool = True,
 ) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
     """
     Aligns the token distribution across experts to be compatible with block
@@ -102,7 +103,7 @@ def moe_align_block_size(
         from sglang.srt.lora.trtllm_lora_temp.environ import lora_envs
 
         use_lora_jit = lora_envs.SGLANG_OPT_USE_JIT_KERNEL_MOE_ALIGN.get()
-        if use_lora_jit and num_experts <= 8191:
+        if use_lora_jit and num_experts <= 8191 and allow_single_cta:
             from sglang.kernels.ops.lora.moe.virtual_experts import (
                 _align_block_size_jit,
             )
@@ -137,7 +138,7 @@ def moe_align_block_size(
     )
 
     pairwise_available = _is_cuda and not (ignore_invalid_expert or pad_expert_ids)
-    if _is_cuda:
+    if _is_cuda and allow_single_cta:
         threads = select_single_cta_threads(
             topk_ids.numel(),
             num_experts + 1,
@@ -173,10 +174,8 @@ def moe_align_block_size(
         return sorted_ids, expert_ids, num_tokens_post_pad
 
     # ===== TO BE REFACTORED ====
-    cumsum_buffer = torch.empty(
-        (num_experts + 2,), dtype=torch.int32, device=topk_ids.device
-    )
-    if (
+    small_batch_no_cumsum = topk_ids.numel() < 1024 and num_experts + 1 <= 64
+    use_jit_align = (
         return_inactive_prefix_count
         or pad_expert_ids
         or use_lora_jit
@@ -185,7 +184,13 @@ def moe_align_block_size(
             and not ignore_invalid_expert
             and num_experts + 1 > _CUDA_DEFAULT_MAX_BUCKETS
         )
-    ):
+    )
+    cumsum_buffer = (
+        None
+        if use_jit_align and small_batch_no_cumsum
+        else torch.empty((num_experts + 2,), dtype=torch.int32, device=topk_ids.device)
+    )
+    if use_jit_align:
         from sglang.kernels.ops.moe.moe_align import (
             moe_align_block_size as jit_moe_align_block_size,
         )
@@ -201,8 +206,10 @@ def moe_align_block_size(
             True,
             write_inactive_prefix_count=return_inactive_prefix_count,
             pad_expert_ids=pad_expert_ids,
-            # More buckets than one block has threads: the check above already ruled it out.
-            try_single_cta=num_experts + 1 <= _CUDA_DEFAULT_MAX_BUCKETS,
+            # Skip single-CTA when disallowed or when buckets exceed one CTA.
+            try_single_cta=(
+                allow_single_cta and num_experts + 1 <= _CUDA_DEFAULT_MAX_BUCKETS
+            ),
         )
     # ===== END TO BE REFACTORED ====
     else:

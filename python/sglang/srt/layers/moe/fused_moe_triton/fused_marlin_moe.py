@@ -585,11 +585,20 @@ def fused_marlin_moe(
             topk_ids, block_size_m, return_inactive_prefix_count=True
         )
     else:
+        # Reassigning tokens across M-blocks can change MXFP4 Marlin's
+        # BF16 output even with fixed inputs.
+        prefer_legacy_small_batch = (
+            is_mxfp4_marlin
+            and expert_map is None
+            and global_num_experts + 1 <= 64
+            and topk_ids.numel() < 1024
+        )
         sorted_token_ids, expert_ids, num_tokens_post_padded = moe_align_block_size(
             topk_ids,
             block_size_m,
             global_num_experts,
             return_inactive_prefix_count=expert_map is None,
+            allow_single_cta=not prefer_legacy_small_batch,
         )
 
     if workspace is None:
