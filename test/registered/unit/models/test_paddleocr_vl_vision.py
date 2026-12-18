@@ -221,10 +221,6 @@ def test_packed_2d_position_ids_match_per_image_reference():
     assert max_grid_size == int(expected.max()) + 1
 
 
-if __name__ == "__main__":
-    raise SystemExit(pytest.main([__file__, "-v"]))
-
-
 @pytest.mark.parametrize(
     "cuda, capability, expected",
     [
@@ -245,3 +241,7 @@ def test_vision_attention_backend_prefers_sdpa_on_sm8x(
     monkeypatch.setattr(paddleocr_vl, "is_cuda", lambda: cuda)
     monkeypatch.setattr(paddleocr_vl, "get_device_capability", lambda: capability)
     assert paddleocr_vl._vision_attention_backend() == expected
+
+
+if __name__ == "__main__":
+    raise SystemExit(pytest.main([__file__, "-v"]))
