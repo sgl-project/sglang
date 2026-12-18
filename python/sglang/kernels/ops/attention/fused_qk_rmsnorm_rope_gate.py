@@ -32,6 +32,9 @@ def _pdl_supported() -> bool:
 
 _ENABLE_PDL = _pdl_supported()
 _Q38C_QSA_PDL_FIX = os.environ.get("SGLANG_Q38C_QSA_PDL_FIX", "0") == "1"
+# PKERN7: on the prefill rows path, return the gate as a strided [T, H, D] view of q_gate instead of copying it
+# (fused_sigmoid_mul reads a 3-D strided gate; same values, so bitwise). Default off.
+_GATE_INPLACE = os.environ.get("SGLANG_Q38_QK_GATE_INPLACE", "0") == "1"
 
 
 @triton.jit
@@ -238,15 +241,24 @@ def fused_qk_gemma_rmsnorm_rope_gate(
 
     q_out = torch.empty(T, q_size, dtype=q_gate.dtype, device=q_gate.device)
     k_out = torch.empty(T, kv_size, dtype=k.dtype, device=k.device)
+    rows_path = kv_write is None and _qk_rows.ENABLED and _qk_rows.applies(
+        q_gate, k, positions, T, head_dim, rotary_dim, has_gate
+    )
+    if rows_path and _GATE_INPLACE:
+        _qk_rows.launch(
+            q_gate=q_gate, k=k, q_out=q_out, k_out=k_out, gate_out=q_out, q_weight=q_weight,
+            k_weight=k_weight, cos_sin_cache=cos_sin_cache, positions=positions,
+            mrope_axis_map=mrope_axis_map, eps=eps, num_q_heads=num_q_heads,
+            num_kv_heads=num_kv_heads, gate_copy=False,
+        )
+        return q_out, k_out, q_gate.view(T, num_q_heads, 2 * head_dim)[:, :, head_dim:]
     gate_out = (
         torch.empty(T, num_q_heads, head_dim, dtype=q_gate.dtype, device=q_gate.device)
         if has_gate
         else q_out
     )
 
-    if kv_write is None and _qk_rows.ENABLED and _qk_rows.applies(
-        q_gate, k, positions, T, head_dim, rotary_dim, has_gate
-    ):
+    if rows_path:
         # Prefill-sized calls: the same outputs from row-tiled programs.
         def run_rows():
             _qk_rows.launch(

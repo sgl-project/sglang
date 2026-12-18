@@ -1808,7 +1808,10 @@ class Qwen3_5AttentionDecoderLayer(nn.Module):
         seq_len = hidden_states.shape[0]
         q = q_out.view(seq_len, -1)
         k = k_out.view(seq_len, -1)
-        gate = gate_out.view(seq_len, -1) if gate_out is not None else None
+        if gate_out is not None and not gate_out.is_contiguous():
+            gate = gate_out  # [T, H, D] strided view of q_gate (SGLANG_Q38_QK_GATE_INPLACE); fused_sigmoid_mul reads it
+        else:
+            gate = gate_out.view(seq_len, -1) if gate_out is not None else None
         return q, k, v, gate
 
     def forward_prepare_native(self, positions, hidden_states):

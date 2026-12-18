@@ -246,6 +246,7 @@ if _HAS_GLUON:
         ROWS: gl.constexpr,
         NUM_WARPS: gl.constexpr,
         WEIGHT_SHIFT: gl.constexpr = 1.0,
+        GATE_COPY: gl.constexpr = True,
     ):
         # Programs [0, q_programs) take Q heads (with the gate), the rest K heads.
         pid = gl.program_id(0)
@@ -271,7 +272,7 @@ if _HAS_GLUON:
                 ROTARY_DIM,
                 HALF_ROTARY,
                 EPS,
-                True,
+                GATE_COPY,
                 MROPE,
                 ROWS,
                 NUM_WARPS,
@@ -394,8 +395,10 @@ def launch(
     eps,
     num_q_heads,
     num_kv_heads,
+    gate_copy=True,
 ):
-    """Fill ``q_out``, ``k_out`` and ``gate_out`` as the stock kernel does."""
+    """Fill ``q_out``, ``k_out`` and ``gate_out`` as the stock kernel does; with ``gate_copy=False`` gate_out is
+    not written (the caller reads the gate in place from q_gate)."""
     num_tokens = q_gate.shape[0]
     mrope = positions.dim() == 2
     q_rows = num_tokens * num_q_heads
@@ -433,5 +436,6 @@ def launch(
         MROPE=mrope,
         ROWS=_ROWS,
         NUM_WARPS=_NUM_WARPS,
+        GATE_COPY=gate_copy,
         num_warps=_NUM_WARPS,
     )
