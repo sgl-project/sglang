@@ -1532,12 +1532,14 @@ const run = async () => {
         const heading = document.querySelector(".sgd-builder-section-heading");
         const overflow = heading ? heading.scrollWidth - heading.clientWidth : 99;
         const navTablists = document.querySelectorAll('nav[role="tablist"]').length;
+        const activeOutTab = document.querySelector('.sgd-builder-output-tabs button[data-selected="true"]');
+        const tabRadius = activeOutTab ? getComputedStyle(activeOutTab).borderBottomLeftRadius : null;
         document.documentElement.style.zoom = "";
-        return { tocHidden, caW, overflow, navTablists };
+        return { tocHidden, caW, overflow, navTablists, tabRadius };
       });
       record(
-        "Diffusion Builder zoom 1.5 (Round-5): right TOC hides, wide main content, zero heading clip and zero <nav role=tablist>",
-        diffZoomR5.tocHidden && diffZoomR5.caW >= 600 && diffZoomR5.overflow <= 1 && diffZoomR5.navTablists === 0,
+        "Diffusion Builder zoom 1.5 (Round-5): right TOC hides, wide main content, flat tab underline, zero heading clip and zero <nav role=tablist>",
+        diffZoomR5.tocHidden && diffZoomR5.caW >= 600 && diffZoomR5.overflow <= 1 && diffZoomR5.navTablists === 0 && diffZoomR5.tabRadius === "0px",
         JSON.stringify(diffZoomR5),
       );
 

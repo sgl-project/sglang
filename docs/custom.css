@@ -4410,7 +4410,7 @@ html.dark .sgd-builder-output-index,
   margin-bottom: -1px;
   padding: 0;
   border: 0;
-  border-radius: 4px;
+  border-radius: 0;
   border-top: 2px solid transparent;
   border-bottom: 2px solid transparent;
   background: transparent;
