@@ -10,9 +10,17 @@ import torch
 import triton
 
 from sglang.srt.runtime_context import get_exec
-from sglang.srt.utils import get_device_name, is_gfx95_supported, is_hip, is_xpu
+from sglang.srt.utils import (
+    get_device_name,
+    get_device_sm,
+    is_cuda,
+    is_gfx95_supported,
+    is_hip,
+    is_xpu,
+)
 
 logger = logging.getLogger(__name__)
+_is_cuda = is_cuda()
 _is_hip = is_hip()
 _is_gfx95 = _is_hip and is_gfx95_supported()
 _is_xpu = is_xpu()
@@ -33,6 +41,20 @@ def _get_cuda_shared_memory_per_block_optin() -> Optional[int]:
 def _use_low_smem_fp8_default() -> bool:
     smem_limit = _get_cuda_shared_memory_per_block_optin()
     return smem_limit is not None and smem_limit < _LOW_SMEM_FP8_DEFAULT_CUTOFF_BYTES
+
+
+@functools.lru_cache(maxsize=None)
+def _get_cuda_device_sm() -> int:
+    return get_device_sm()
+
+
+def _supports_scaled_moe_default() -> bool:
+    # Triton lowers tl.dot on pre-Ampere CUDA (e.g. SM75/T4) to scalar FMA
+    # loops, where 64x128/128x128 tiles spill heavily to local memory. Keep
+    # the scaled tile heuristic on ROCm and SM80+ CUDA (all >= 99 KiB SMEM).
+    if _is_hip:
+        return True
+    return _is_cuda and _get_cuda_device_sm() >= 80
 
 
 def get_config_file_name(
@@ -284,21 +306,74 @@ def get_default_config(
                 "num_warps": 4,
                 "num_stages": 2 if _is_hip else 3,
             }
-    else:
-        config = {
-            "BLOCK_SIZE_M": 64,
-            "BLOCK_SIZE_N": 64,
-            "BLOCK_SIZE_K": 32,
-            "GROUP_SIZE_M": 8,
+        return config
+    if (
+        not is_marlin
+        and block_shape is None
+        and dtype in (None, "int8_w8a8")
+        and _supports_scaled_moe_default()
+    ):
+        # General defaults for unquantized bf16/fp16 and per-channel int8_w8a8.
+        # Each expert processes roughly tokens_per_expert tokens, so tile sizes
+        # and warp count scale with per-expert load rather than raw batch M.
+        # Thresholds leave ~25% headroom for routing skew so experts do not
+        # spill into an extra M-block and re-read weights.
+        tokens_per_expert = (M * topk) / max(E, 1)
+        if tokens_per_expert <= 10:
+            block_m = 16
+        elif tokens_per_expert <= 24:
+            block_m = 32
+        elif tokens_per_expert <= 48:
+            block_m = 64
+        else:
+            block_m = 128
+
+        is_int8 = dtype == "int8_w8a8"
+        block_n = 64 if block_m <= 32 else 128
+        block_k = 128 if is_int8 or block_m <= 32 else 64
+        num_warps = 4 if block_m <= 32 else 8
+
+        # Group adjacent M-blocks for L2 weight reuse once experts span
+        # multiple M-blocks. Fine-grained MoEs (E > 32) span unrelated experts
+        # under moderate group sizes, so defer grouping until >= 8 M-blocks.
+        m_blocks_per_expert = tokens_per_expert / block_m
+        if m_blocks_per_expert >= (4 if E <= 32 else 8):
+            group_m = 16
+        elif E <= 32 and m_blocks_per_expert >= 2:
+            group_m = 8
+        else:
+            group_m = 1
+
+        if _is_hip:
+            num_stages = 2
+        elif M <= 32 and block_m == 16:
+            num_stages = 4
+        else:
+            num_stages = 3
+
+        return {
+            "BLOCK_SIZE_M": block_m,
+            "BLOCK_SIZE_N": block_n,
+            "BLOCK_SIZE_K": block_k,
+            "GROUP_SIZE_M": group_m,
+            "num_warps": num_warps,
+            "num_stages": num_stages,
         }
-        # A heuristic: fused marlin works faster with this config for small M
-        if M <= E or (is_marlin and M <= 32):
-            config = {
-                "BLOCK_SIZE_M": 16,
-                "BLOCK_SIZE_N": 32,
-                "BLOCK_SIZE_K": 64,
-                "GROUP_SIZE_M": 1,
-            }
+
+    config = {
+        "BLOCK_SIZE_M": 64,
+        "BLOCK_SIZE_N": 64,
+        "BLOCK_SIZE_K": 32,
+        "GROUP_SIZE_M": 8,
+    }
+    # A heuristic: fused marlin works faster with this config for small M
+    if M <= E or (is_marlin and M <= 32):
+        config = {
+            "BLOCK_SIZE_M": 16,
+            "BLOCK_SIZE_N": 32,
+            "BLOCK_SIZE_K": 64,
+            "GROUP_SIZE_M": 1,
+        }
     return config
 
 
