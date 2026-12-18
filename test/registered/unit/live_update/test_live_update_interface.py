@@ -1,10 +1,14 @@
 """Contracts the live_update interfaces fix for the parts that implement them."""
 
+import json
+import os
+import runpy
 import subprocess
 import sys
 import tempfile
 import unittest
 from pathlib import Path
+from unittest.mock import Mock, patch
 
 from sglang.srt.live_update import recorder
 from sglang.srt.live_update.manager import (
@@ -117,6 +121,43 @@ class TestLiveUpdateInterface(CustomTestCase):
         ):
             decoded = msgspec.convert(msgspec.to_builtins(obj), cls)
             self.assertEqual(decoded, obj)
+
+    def test_cuda_graph_demo_batching_and_failed_flush(self):
+        script = (
+            Path(__file__).resolve().parents[4]
+            / "scripts/playground/live_update_cuda_graph_demo.py"
+        )
+        flag = "enable_tokenizer_batch_encode"
+        with tempfile.TemporaryDirectory() as out:
+            argv = [str(script), "--out-dir", out, "--tp-size", "2"]
+            for options, expected in [
+                ({}, True),
+                ({flag: False}, False),
+                ({"enable_dynamic_batch_tokenizer": True}, None),
+                ({"dp_size": 2}, None),
+                ({"attn_dp_size": 2}, None),
+                ({"dwdp_size": 2}, None),
+            ]:
+                args = argv + ["--engine-kwargs", json.dumps(options)]
+                with (
+                    self.subTest(options=options),
+                    patch.dict(os.environ),
+                    patch.object(sys, "argv", args),
+                    patch("sglang.Engine", new_callable=Mock) as engine,
+                ):
+                    llm = engine.return_value
+                    llm.flush_cache.return_value = Mock(success=False, message="busy")
+                    llm.generate.side_effect = AssertionError(
+                        "generated after failed flush"
+                    )
+                    with self.assertRaisesRegex(RuntimeError, "busy"):
+                        runpy.run_path(str(script), run_name="__main__")
+                    kwargs = engine.call_args.kwargs
+                    if expected is None:
+                        self.assertNotIn(flag, kwargs)
+                    else:
+                        self.assertIs(kwargs[flag], expected)
+                    llm.shutdown.assert_called_once_with()
 
     def test_recorder_loads_without_importing_sglang(self):
         """An sglang import in recorder.py runs engine code before recording starts."""
