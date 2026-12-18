@@ -154,6 +154,8 @@ class TestQwen4ExpRubinEnvDefaults(CustomTestCase):
                 env = _rubin_defaults(_server(4, max_running_requests))
                 self.assertEqual(env.get("SGLANG_GREEDY_DRAFT_FASTPATH"), "0")
                 self.assertEqual(env.get("SGLANG_SPEC_ROW_ARGMAX"), "0")
+                # Synthetic-acceptance-only pre-draw: also "1" in the GB300 _TP set.
+                self.assertEqual(env.get("SGLANG_PERFLL_HOST_SIM_PREDRAW"), "0")
         for cfg in (_server(1, 128), _pd_server("decode")):
             env = _rubin_defaults(cfg)
             self.assertEqual(env.get("SGLANG_SPEC_ROW_ARGMAX"), "0")

@@ -447,6 +447,9 @@ _RUBIN_TP_DEFAULTS = {
     # merged extend + draft graph, G3 fold, RS-mode graph coverage. Same draft tokens as the stock path when RS is off.
     "SGLANG_Q10_SDS": "1",
     "SGLANG_SPEC_ROW_ARGMAX": "0",
+    # The forced-acceptance pre-draw runs only under synthetic acceptance (SIMULATE_ACC_LEN > 0), so it could only
+    # help the synthetic measurement mode; the GB300 _TP set turns it on.
+    "SGLANG_PERFLL_HOST_SIM_PREDRAW": "0",
     "SGLANG_ENABLE_GDN_PREFILL_SPARSE_CHECKPOINTS": "0",
     # The GB300 _TP set turns the SM107 small-M BF16 route pack on. Rubin TEP was measured without it (the route
     # module refused FlashInfer's split-K source), so it stays off; the non-bitwise classes are not checked here.
