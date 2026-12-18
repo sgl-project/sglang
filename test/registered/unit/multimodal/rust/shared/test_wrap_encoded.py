@@ -17,6 +17,7 @@ from sglang.test.test_utils import CustomTestCase, maybe_stub_sgl_kernel
 
 maybe_stub_sgl_kernel()
 
+from sglang.srt.environ import envs
 from sglang.srt.managers.req_types import (
     MultimodalDataItem,
     MultimodalProcessorOutput,
@@ -46,9 +47,10 @@ class TestMetadataContract(CustomTestCase):
 
     def test_worker_to_scheduler(self):
         features = np.arange(4, dtype=np.float32).reshape(2, 2)
-        result = RustMmProcessor.wrap_encoded(
-            None, {"mm.meta": self.rust_metadata(), "mm.feature.0": features}
-        )
+        with envs.SGLANG_MM_PRECOMPUTE_HASH.override(False):
+            result = RustMmProcessor.wrap_encoded(
+                None, {"mm.meta": self.rust_metadata(), "mm.feature.0": features}
+            )
         self.assertEqual(result.im_token_id, 42)
         (item,) = result.mm_items
         self.assertEqual(item.hash, (1 << 64) - 1)
@@ -144,7 +146,8 @@ class TestWrapEncoded(CustomTestCase):
         return output, features
 
     def test_wraps_and_slices_native_buffers(self):
-        output, features = self.build()
+        with envs.SGLANG_MM_PRECOMPUTE_HASH.override(False):
+            output, features = self.build()
         self.assertEqual(
             [tuple(item.feature.shape) for item in output.mm_items], [(4, 6), (1, 6)]
         )
