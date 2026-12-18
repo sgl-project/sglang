@@ -156,6 +156,20 @@ def _reqs(rids):
 
 
 class TestMove(CustomTestCase):
+    def test_duplicate_wrappers_are_rejected_before_moving_requests(self):
+        """Two wrappers for one request would leave a phantom queue entry after removal."""
+        (req,) = _reqs("a")
+        src = KeyedReqList(ListKind.DECODING)
+        dst = IndexedReqList(ListKind.PD_RELEASING, req_of=lambda item: item[0])
+        move([req], src)
+
+        with self.assertRaisesRegex(RuntimeError, "a appears more than once"):
+            move([(req, "first"), (req, "second")], dst)
+
+        self.assertEqual(list(src), [req])
+        self.assertIs(req.owner_list, src)
+        self.assertEqual(len(dst), 0)
+
     def test_move_wraps_into_a_wrapper_list_and_keeps_its_index(self):
         a, b, c, d = _reqs("abcd")
         src = KeyedReqList(ListKind.PREFILL_LAUNCHED)

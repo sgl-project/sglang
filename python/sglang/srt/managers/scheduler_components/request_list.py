@@ -232,18 +232,24 @@ class IndexedReqList(ReqList):
 def move(items: Iterable, dst: ReqList, *, at: Optional[int] = None) -> None:
     """Move requests into `dst` in one step, out of the list each is in, if
     any. `items` are what `dst` holds: its wrappers for a list that wraps
-    requests, else the requests. `at` inserts them before that position of an
-    `IndexedReqList` instead of at the back."""
+    requests, else the requests. Each request may appear only once. `at`
+    inserts them before that position of an `IndexedReqList` instead of at
+    the back."""
     items = list(items)
     if not items:
         return
     if at is not None and not isinstance(dst, IndexedReqList):
         raise TypeError(f"{dst.kind.name} has no positions to insert at")
     by_owner: Dict[ReqList, List[Req]] = {}
+    seen_req_ids: set[int] = set()
     for item in items:
         req = dst.req_of(item)
         if req.owner_list is dst:
             raise RuntimeError(f"Request {req.rid} is already in {dst.kind.name}")
+        req_id = id(req)
+        if req_id in seen_req_ids:
+            raise RuntimeError(f"Request {req.rid} appears more than once in move")
+        seen_req_ids.add(req_id)
         if req.owner_list is not None:
             by_owner.setdefault(req.owner_list, []).append(req)
     for owner, reqs in by_owner.items():
