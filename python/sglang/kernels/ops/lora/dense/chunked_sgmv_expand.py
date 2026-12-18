@@ -4,7 +4,10 @@ import torch
 import triton
 import triton.language as tl
 
-from sglang.kernels.ops.lora.dense.lora_tuning_config import get_lora_expand_config
+from sglang.kernels.ops.lora.dense.lora_tuning_config import (
+    get_lora_expand_config,
+    get_lora_launch_kwargs,
+)
 from sglang.srt.lora.utils import LoRABatchInfo, csgmv_segment_grid_size
 from sglang.srt.utils import cached_triton_kernel
 
@@ -236,14 +239,8 @@ def chunked_sgmv_lora_expand_forward(
     else:
         output = base_output
 
-    # Optional launch params from tuned config
-    extra_kwargs = {}
-    if "num_warps" in config:
-        extra_kwargs["num_warps"] = config["num_warps"]
-    if "num_stages" in config:
-        extra_kwargs["num_stages"] = config["num_stages"]
-    if "maxnreg" in config:
-        extra_kwargs["maxnreg"] = config["maxnreg"]
+    # Launch options from the tuned config that this Triton backend accepts
+    extra_kwargs = get_lora_launch_kwargs(config)
 
     _chunked_lora_expand_kernel[grid](
         x=x,
