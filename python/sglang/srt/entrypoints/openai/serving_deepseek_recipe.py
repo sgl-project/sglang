@@ -94,8 +94,9 @@ class DeepSeekRecipeChatEncodingAdapter:
         # recipe parses the output once a DeepSeek parser is configured; other
         # parsers keep the text path.
         reasoning_name, tool_name = ADAPTER_OUTPUT_PARSERS[chat_encoding_spec]
+        self._tool_parser_enabled = tool_call_parser == tool_name
         self._token_output = (
-            reasoning_parser == reasoning_name or tool_call_parser == tool_name
+            reasoning_parser == reasoning_name or self._tool_parser_enabled
         )
         if self._token_output and (
             reasoning_parser not in (None, reasoning_name)
@@ -409,6 +410,18 @@ class DeepSeekRecipeChatEncodingAdapter:
         self, request: ChatCompletionRequest
     ) -> DeepSeekRecipeOutputParser:
         response_format = request.response_format
+        parse_json_output = (
+            response_format is not None
+            and response_format.type in JSON_RESPONSE_FORMATS
+        )
+        # If a request disables its declared tools, consume any DSML the model
+        # still emits. A JSON answer can contain those spellings as data.
+        suppress_calls = (
+            self._tool_parser_enabled
+            and request.tool_choice == "none"
+            and not parse_json_output
+            and bool(self._hooks.effective_tools(request))
+        )
         continued = (
             _trailing_assistant_turn(
                 _null_content_as_empty(
@@ -431,15 +444,14 @@ class DeepSeekRecipeChatEncodingAdapter:
                 continued=continued,
             ),
             parse_tool_calls=request.task is None
-            and self._hooks.tool_call_parsing_active(request),
-            parse_json_output=response_format is not None
-            and response_format.type in JSON_RESPONSE_FORMATS,
+            and (suppress_calls or self._hooks.tool_call_parsing_active(request)),
+            parse_json_output=parse_json_output,
             separate_reasoning=self._separate_reasoning and request.separate_reasoning,
             stream_reasoning=request.stream_reasoning,
             stop=_stop_strings(request.stop),
             callable_names=(
                 _native_callable_names(request.tools or [], request.tool_choice)
-                if request._drops_unlisted_tool_calls
+                if suppress_calls or request._drops_unlisted_tool_calls
                 else None
             ),
         )
