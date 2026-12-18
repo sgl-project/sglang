@@ -270,9 +270,7 @@ class Gemma4Detector(BaseFormatDetector):
         self.parsed_pos: int = 0
         self.is_inside_tool_call: bool = False
         self.current_func_name: Optional[str] = None
-        # Whether a call was already parsed in the current block. Before
-        # that, a body that is not "call:..." makes the opening marker a
-        # literal mention; after it, junk before the end token is skipped.
+        # Before a call is parsed, a non-"call:" body makes the marker literal.
         self.call_parsed_in_block: bool = False
 
     @staticmethod
@@ -291,11 +289,8 @@ class Gemma4Detector(BaseFormatDetector):
             inner = text[
                 start + len(TOOL_CALL_START) : end if end != -1 else None
             ].lstrip(" \n\t")
-            # Only a body starting with "call:" (or an unclosed prefix of
-            # it, cut off by max_tokens) opens a tool call block. Anything
-            # else is a literal mention of the marker in prose: keep it as
-            # text and resume scanning after it, so a real call later in
-            # the response is still found.
+            # Only "call:..." (or its unclosed prefix) opens a block;
+            # otherwise the marker is literal text.
             is_tool_call = inner.startswith("call:") or (
                 end == -1 and "call:".startswith(inner)
             )
@@ -396,11 +391,7 @@ class Gemma4Detector(BaseFormatDetector):
                 else:
                     # Inside tool call block
 
-                    # Check for TOOL_CALL_END first. Before any call was
-                    # parsed in this block, an empty block is a literal
-                    # mention of both markers, as in detect_and_parse:
-                    # emit the opening marker and leave the end token to
-                    # be emitted as normal text outside the block.
+                    # An empty block before any call is a literal mention.
                     if current_slice.startswith(self.tool_call_end_token):
                         if not self.current_func_name and (
                             not self.call_parsed_in_block
@@ -415,14 +406,8 @@ class Gemma4Detector(BaseFormatDetector):
                         continue
 
                     if not self.current_func_name and (not self.call_parsed_in_block):
-                        # Mirror _extract_tool_calls: only a body starting
-                        # with "call:" opens a tool call. Wait while the
-                        # body could still become "call:..." or the end
-                        # token; anything else makes the opening marker
-                        # literal text, and scanning resumes after it so
-                        # a real call later in the response is still
-                        # found. Leading whitespace is not consumed yet,
-                        # so it is preserved if the marker is literal.
+                        # Same rule as _extract_tool_calls; whitespace stays
+                        # unconsumed for a literal marker.
                         body = current_slice.lstrip(" \n\t")
                         if not body:
                             break
@@ -458,9 +443,7 @@ class Gemma4Detector(BaseFormatDetector):
                         self.is_inside_tool_call = False
                         continue
                     elif not self.current_func_name:
-                        # A call was already parsed in this block: skip
-                        # junk (including whitespace) before the end
-                        # token, while still allowing another call.
+                        # Skip junk after a parsed call, allowing another call.
                         if current_slice[0] in (" ", "\n", "\t"):
                             self.parsed_pos += 1
                             continue
@@ -540,10 +523,7 @@ class Gemma4Detector(BaseFormatDetector):
         if not self.is_inside_tool_call:
             text = self._buffer
         elif not self.current_func_name and not self.call_parsed_in_block:
-            # Held only because the body could still become "call:..."
-            # or the end token. A truncated call (or bare marker) is
-            # dropped, as in detect_and_parse; anything else, such as a
-            # partial end token, was a literal mention of the marker.
+            # Drop a truncated call; release a held literal mention.
             body = self._buffer.lstrip(" \n\t")
             if body and not body.startswith("call:") and (not "call:".startswith(body)):
                 text = TOOL_CALL_START + self._buffer
