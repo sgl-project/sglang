@@ -40,6 +40,7 @@ from .common import (
     resolve_runai_obj_uri,
 )
 from .mistral_utils import (
+    is_bare_tekken_checkpoint,
     is_mistral_common_tokenizer,
     is_mistral_model,
     load_mistral_config,
@@ -510,6 +511,24 @@ def _get_processor(
             )
         else:
             raise
+    except OSError:
+        # Bare-tekken Mistral3 repos (e.g. Mistral-Small-3.2) ship no HF processor files.
+        if config.model_type != "mistral3" or not is_bare_tekken_checkpoint(
+            tokenizer_name, revision
+        ):
+            raise
+        logger.info(
+            "No HF processor files for bare-tekken %s; building PixtralProcessor "
+            "from config.json",
+            tokenizer_name,
+        )
+        processor = wrap_as_pixtral(
+            get_tokenizer(
+                tokenizer_name, trust_remote_code=trust_remote_code, revision=revision
+            ),
+            config,
+            spatial_merge_size=config.spatial_merge_size,
+        )
 
     processor = _apply_image_processor_backend(
         processor,
