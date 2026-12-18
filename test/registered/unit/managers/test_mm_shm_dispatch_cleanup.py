@@ -1902,5 +1902,36 @@ async def test_dispatch_trace_span_covers_shm_wrapping_and_closes_on_cancel():
         assert writer.budget.held_bytes == 0
 
 
+@pytest.mark.parametrize("reuse_rid", [False, True])
+@_async_test
+async def test_stream_closed_while_waiting_for_budget_skips_dispatch(reuse_rid):
+    """A request suspended in ``ShmByteBudget.acquire`` resumes after its stream
+    closed, and after the RID was handed to a new request."""
+    with _writer_ctx(64, fake_shm=True) as (manager, writer, created):
+        manager._dispatch_to_scheduler = Mock()
+        holder = writer.budget.try_acquire(64)
+        assert holder is not None
+
+        req = _request(torch.ones(16))
+        task = asyncio.create_task(manager._send_one_request(req))
+        for _ in range(10):
+            await asyncio.sleep(0)
+        assert not task.done(), "expected the request to wait for budget"
+
+        del manager.rid_to_state[req.rid]
+        if reuse_rid:
+            manager.rid_to_state[req.rid] = SimpleNamespace(
+                dispatched=False, abort_sent=False
+            )
+        holder.release()
+        await asyncio.wait_for(task, 3)
+
+        manager._dispatch_to_scheduler.assert_not_called()
+        assert all(ptr.unlinked for ptr in created)
+        assert writer.budget.held_bytes == 0
+        if reuse_rid:
+            assert not manager.rid_to_state[req.rid].dispatched
+
+
 if __name__ == "__main__":
     sys.exit(pytest.main([__file__, "-v"]))
