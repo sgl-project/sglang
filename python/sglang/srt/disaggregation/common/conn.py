@@ -118,16 +118,8 @@ from sglang.srt.utils.network import (
 
 logger = logging.getLogger(__name__)
 
-# Connect budget for the retract rebootstrap ``/generate`` POST. The read
-# budget stays at ``waiting_timeout`` because a full prefix recompute is slow,
-# but an unreachable prefill has to surface in seconds, not minutes. The
-# effective budget is ``min(...)``-capped at ``waiting_timeout`` so an operator
-# who sets a tighter ``SGLANG_DISAGGREGATION_WAITING_TIMEOUT`` keeps their
-# bound. urllib3 also applies the connect timeout to request writes; we accept
-# that deliberately: a prefill that cannot absorb the recompute body within the
-# connect budget is unresponsive by this change's own standard. In practice the
-# write phase almost never trips it — ``sendall`` returns once the bytes reach
-# the local kernel send buffer, which absorbs even a long-context ~1 MB payload.
+# Connect budget for the retract rebootstrap POST: an unreachable prefill must
+# fail in seconds, not waiting_timeout (urllib3 also applies it to body writes).
 REBOOTSTRAP_CONNECT_TIMEOUT_S = 5.0
 
 

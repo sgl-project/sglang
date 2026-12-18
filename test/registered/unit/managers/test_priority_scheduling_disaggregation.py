@@ -627,8 +627,6 @@ class TestCommonKVManagerPrefillRecompute(unittest.TestCase):
         }
 
     def test_run_splits_connect_and_read_timeout(self):
-        # An unreachable prefill must fail within the short connect budget; the
-        # read budget still has to cover a full prefix recompute.
         from sglang.srt.disaggregation.common.conn import (
             REBOOTSTRAP_CONNECT_TIMEOUT_S,
         )
@@ -647,15 +645,11 @@ class TestCommonKVManagerPrefillRecompute(unittest.TestCase):
             (REBOOTSTRAP_CONNECT_TIMEOUT_S, mgr.waiting_timeout),
         )
         self.assertLess(REBOOTSTRAP_CONNECT_TIMEOUT_S, mgr.waiting_timeout)
-        # Keep the original one-shot JSON body; urllib3 sends it under the
-        # connect budget, which the local kernel send buffer absorbs.
+        # The one-shot JSON body is deliberate; no streaming workaround.
         self.assertEqual(kwargs["json"], self._payload())
         self.assertNotIn("data", kwargs)
 
     def test_run_connect_budget_never_exceeds_waiting_timeout(self):
-        # SGLANG_DISAGGREGATION_WAITING_TIMEOUT tighter than the connect
-        # default must stay the overall bound: an unreachable prefill may not
-        # hold an executor worker longer than the operator's setting.
         from sglang.srt.disaggregation.common.conn import (
             REBOOTSTRAP_CONNECT_TIMEOUT_S,
         )
