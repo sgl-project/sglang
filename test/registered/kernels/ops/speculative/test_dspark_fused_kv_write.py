@@ -4,6 +4,8 @@ register_cuda_ci(est_time=20, stage="base-b-kernel-unit", runner_config="1-gpu-s
 register_amd_ci(est_time=15, stage="base-a-jit-kernel-unit", runner_config="amd")
 
 import unittest
+from types import SimpleNamespace
+from unittest.mock import Mock
 
 import torch
 
@@ -11,7 +13,10 @@ from sglang.kernels.ops.speculative.dspark.fused_kv_write import (
     fused_kv_norm_rope_write,
 )
 from sglang.srt.layers.layernorm import GemmaRMSNorm
+from sglang.srt.layers.quantization.unquant import UnquantizedLinearMethod
 from sglang.srt.layers.rotary_embedding import get_rope
+from sglang.srt.models.dflash import DFlashAttention
+from sglang.srt.models.dspark import DSparkDraftMixin
 from sglang.test.test_utils import CustomTestCase
 
 DEVICE = torch.device("cuda")
@@ -94,6 +99,84 @@ class TestFusedKvNormRopeWrite(CustomTestCase):
 
     def test_full_rope_interleaved(self):
         self._run(rotary_dim=HEAD_DIM, is_neox_style=False)
+
+
+def _radix_attn(*, k_scale=None, v_scale=None, k_scale_float=None, v_scale_float=None):
+    return SimpleNamespace(
+        layer_id=0,
+        k_scale=k_scale,
+        v_scale=v_scale,
+        k_scale_float=k_scale_float,
+        v_scale_float=v_scale_float,
+    )
+
+
+def _pool(*, view, k_buf, v_buf):
+    return SimpleNamespace(
+        layer_router=SimpleNamespace(
+            layer=lambda lid: SimpleNamespace(owner=True, view=view),
+            read=lambda lid: SimpleNamespace(key=lambda: k_buf, value=lambda: v_buf),
+        )
+    )
+
+
+def _draft(*, attn, norm):
+    return SimpleNamespace(
+        layers=[SimpleNamespace(self_attn=attn)],
+        _fused_k_norm_weights=lambda: [1.0 + norm.weight.float()],
+        _stacked_ctx_kv_cache=False,
+    )
+
+
+class TestFusedKvWriteLayout(CustomTestCase):
+    def setUp(self):
+        self.rope = get_rope(
+            HEAD_DIM,
+            rotary_dim=HEAD_DIM,
+            max_position=MAX_POS,
+            base=10_000_000,
+            is_neox_style=True,
+        ).to(DEVICE)
+        self.norm = GemmaRMSNorm(HEAD_DIM, eps=EPS).to(DEVICE)
+        self.bf16_k = torch.zeros(
+            POOL, HEADS, HEAD_DIM, device=DEVICE, dtype=torch.bfloat16
+        )
+        self.bf16_v = torch.zeros_like(self.bf16_k)
+
+    def _dflash_draft(self, *, v_scale):
+        attn = Mock(spec=DFlashAttention)
+        attn.head_dim = HEAD_DIM
+        attn.kv_size = KV
+        attn.q_size = KV
+        attn.v_scale = v_scale
+        attn.rotary_emb = self.rope
+        attn.k_norm = self.norm
+        attn.qkv_proj = SimpleNamespace(
+            weight=torch.zeros(3 * KV, HEAD_DIM, device=DEVICE, dtype=torch.bfloat16),
+            bias=None,
+            quant_method=UnquantizedLinearMethod(),
+        )
+        attn.attn = _radix_attn()
+        return _draft(attn=attn, norm=self.norm)
+
+    def test_v_scaled_dflash_attention_skips_fused_and_stacked_paths(self):
+        """Both fast paths store unscaled V, so a pre-scaled V must use kv_proj_only."""
+        bf16_pool = _pool(view=object(), k_buf=self.bf16_k, v_buf=self.bf16_v)
+        unscaled = self._dflash_draft(v_scale=None)
+        self.assertIsNotNone(
+            DSparkDraftMixin._fused_kv_write_layout(
+                unscaled, bf16_pool, project=lambda x: x
+            )
+        )
+        self.assertIsNotNone(DSparkDraftMixin._stacked_ctx_kv_params(unscaled))
+
+        v_scaled = self._dflash_draft(v_scale=2.0)
+        self.assertIsNone(
+            DSparkDraftMixin._fused_kv_write_layout(
+                v_scaled, bf16_pool, project=lambda x: x
+            )
+        )
+        self.assertIsNone(DSparkDraftMixin._stacked_ctx_kv_params(v_scaled))
 
 
 if __name__ == "__main__":

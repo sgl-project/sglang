@@ -25,7 +25,11 @@ from sglang.srt.layers.quantization.unquant import (
 )
 from sglang.srt.mem_cache.memory_pool import KVWriteLoc, layer_window_locs
 from sglang.srt.model_loader.weight_utils import default_weight_loader
-from sglang.srt.models.dflash import DFlashDraftModel, DFlashMLAAttention
+from sglang.srt.models.dflash import (
+    DFlashAttention,
+    DFlashDraftModel,
+    DFlashMLAAttention,
+)
 from sglang.srt.runtime_context import get_parallel, get_spec
 from sglang.srt.speculative.dflash_utils import can_dflash_slice_qkv_weight
 from sglang.srt.speculative.dspark_components.dspark_config import (
@@ -895,6 +899,9 @@ class DSparkDraftMixin:
             attn = layer.self_attn
             if attn.head_dim != head_dim or attn.kv_size != kv_size:
                 return None
+            # kv_proj_only scales V by the outer v_scale; the fused kernel stores raw V.
+            if isinstance(attn, DFlashAttention) and attn.v_scale is not None:
+                return None
             if attn.rotary_emb is not rotary and not torch.equal(
                 attn.rotary_emb.cos_sin_cache, rotary.cos_sin_cache
             ):
@@ -951,6 +958,10 @@ class DSparkDraftMixin:
             attn = layer.self_attn
             can_slice, _ = can_dflash_slice_qkv_weight(attn.qkv_proj)
             if not can_slice or eps not in (None, attn.k_norm.variance_epsilon):
+                self._stacked_ctx_kv_cache = None
+                return None
+            # The stacked projection skips the V scaling kv_proj_only applies.
+            if isinstance(attn, DFlashAttention) and attn.v_scale is not None:
                 self._stacked_ctx_kv_cache = None
                 return None
             eps = attn.k_norm.variance_epsilon
