@@ -649,7 +649,9 @@ class MuseSpark1xAttention(nn.Module):
             q, k = self.rotary_emb(positions, q, k)
         output = self.attn(q, k, v, forward_batch, save_kv_cache=kv_store is None)
         if rows is not None:
-            output, o_gate = output[rows], o_gate[rows]
+            output = output[rows]
+            if o_gate is not None:
+                o_gate = o_gate[rows]
         output = self._fused_o_norm_gate(output, o_gate)
         output, _ = self.o_proj(output)
         return output
@@ -1627,7 +1629,12 @@ class MuseSpark1xModel(nn.Module):
         # Layer indices whose output residual stream feeds the DFLASH draft context.
         self.layers_to_capture: List[int] = []
         self.rows_out = None
-        if self.hopper_kernels:
+        self._fuse_final_norm = self.hopper_kernels or (
+            is_cuda()
+            and get_device_capability()[0] == 10
+            and self.operator_dtype == torch.bfloat16
+        )
+        if self._fuse_final_norm:
             last = self.layers[-1]
             last._sp_ag_next, last._fused_ffn_boundary = (
                 None,
@@ -1672,8 +1679,16 @@ class MuseSpark1xModel(nn.Module):
         )
         aux_hidden_states = []
         last = len(self.layers) - 1
+        # Under breakable prefill CUDA graph capture on Blackwell, breaking out
+        # to eager `_last_layer` for non-SP buckets drains the host queue. Keep
+        # Layer 61 inside the graph for non-SP captured buckets, and enable
+        # `_last_layer` when SP is active or running eagerly.
+        capturing = glue._capturing() or get_flags().dp.capturing_prefill_graph
+        use_tail = self._fuse_final_norm and (
+            self.hopper_kernels or sp_active or not capturing
+        )
         tail = (
-            hopper
+            use_tail
             and forward_batch.forward_mode in (ForwardMode.EXTEND, ForwardMode.MIXED)
             and last not in self.layers_to_capture
         )
@@ -1700,7 +1715,7 @@ class MuseSpark1xModel(nn.Module):
                 sp_active,
                 layernorm_sp.sp_num_tokens(),
             )
-        elif hopper:
+        elif self._fuse_final_norm:
             hidden_states = attn_input  # final norm applied by the last layer
         else:
             norm_input = stream.to(self.operator_dtype)
@@ -1835,12 +1850,14 @@ class MuseSparkTextForCausalLM(nn.Module):
             aux_hidden_states = layernorm_sp.sp_exit_gather(
                 aux_hidden_states, num_tokens=num_tokens
             )
+        lm = self.model.language_model
         # Omni prefill calls the language model with materialized embeddings and
         # ``input_ids=None``. The generic logits processor cannot infer the full
         # token count in that form, so close the SP region here using the
         # replicated embedding length before it indexes last-token positions.
         if (
-            input_ids is None
+            lm.rows_out is None
+            and input_ids is None
             and input_embeds is not None
             and layernorm_sp.runs_sp(forward_batch.forward_mode, input_embeds.shape[0])
         ):
@@ -1848,7 +1865,6 @@ class MuseSparkTextForCausalLM(nn.Module):
                 hidden_states, num_tokens=input_embeds.shape[0]
             )
             get_forward().set("sp_active", False)
-        lm = self.model.language_model
         if lm.rows_out is not None and forward_batch.forward_mode in (
             ForwardMode.EXTEND,
             ForwardMode.MIXED,
