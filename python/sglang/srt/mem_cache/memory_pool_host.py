@@ -285,7 +285,9 @@ class DeepSeekV4PagedHostPool(HiSparseHostPoolMixin, HostKVCache):
         self.page_size = slot_page_size
         self.size = num_host_pages * slot_page_size
         self.layout = layout
-        self.size_per_token = item_bytes
+        self.size_per_token = (
+            self.layer_num * item_bytes + slot_page_size - 1
+        ) // slot_page_size
         self.start_layer = 0
         self.end_layer = self.layer_num
         self.lock = threading.RLock()
@@ -458,10 +460,10 @@ class DeepSeekV4PagedHostPool(HiSparseHostPoolMixin, HostKVCache):
         return host_indices.numel() > 0
 
     def get_size_per_token(self):
-        return self.item_bytes
+        return self.size_per_token
 
     def get_ksize_per_token(self):
-        return self.item_bytes
+        return self.size_per_token
 
     def init_kv_buffer(self):
         return self.kv_buffer
@@ -836,7 +838,9 @@ class DeepSeekV4StateHostPool(HostKVCache):
         self.device_page_views = []
         self.gpu_device = device
         self._bind_state_buffers()
-        self.size_per_token = self.state_page_bytes
+        self.size_per_token = (
+            self.layer_num * self.state_page_bytes + swa_page_size - 1
+        ) // swa_page_size
 
         if layout == "layer_first":
             mapping_lengths = [num_host_pages * self.state_page_bytes] * self.layer_num
@@ -998,10 +1002,10 @@ class DeepSeekV4StateHostPool(HostKVCache):
         return layer_buffer.view(dtype).view(shape)
 
     def get_size_per_token(self):
-        return self.state_page_bytes
+        return self.size_per_token
 
     def get_ksize_per_token(self):
-        return self.state_page_bytes
+        return self.size_per_token
 
     def init_kv_buffer(self):
         return self.kv_buffer
