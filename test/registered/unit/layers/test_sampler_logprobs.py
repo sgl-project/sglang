@@ -47,19 +47,34 @@ def _make_sampling_info(
     sampling_seeds=None,
     device: str = "cpu",
     all_unit_temperature: bool = False,
+    top_p: float = 1.0,
+    top_k: int | None = None,
 ):
+    need_top_p = top_p < 1.0
+    need_top_k = top_k is not None
     return SimpleNamespace(
         facts=SamplingFacts(
             all_greedy=is_all_greedy,
             any_greedy=is_all_greedy,
             all_unit_temperature=all_unit_temperature,
+            need_top_p=need_top_p,
+            need_top_k=need_top_k,
+            need_min_p=False,
         ),
         is_all_greedy=is_all_greedy,
         temperatures=torch.full(
             (batch_size, 1), temperature, dtype=torch.float32, device=device
         ),
-        need_top_p_sampling=False,
-        need_top_k_sampling=False,
+        top_ps=torch.full((batch_size,), top_p, dtype=torch.float32, device=device),
+        top_ks=torch.full(
+            (batch_size,),
+            top_k if top_k is not None else 1_000_000,
+            dtype=torch.int32,
+            device=device,
+        ),
+        min_ps=torch.zeros((batch_size,), dtype=torch.float32, device=device),
+        need_top_p_sampling=need_top_p,
+        need_top_k_sampling=need_top_k,
         need_min_p_sampling=False,
         sampling_mask_batch_indices=None,
         sampling_support_logprobs_capture_indices=None,
@@ -574,6 +589,142 @@ class TestFastOutputLogprobsCUDA(unittest.TestCase):
             )
 
             mock_log_softmax.assert_not_called()
+
+    def test_cuda_spec_heterogeneous_topk_and_token_ids(self):
+        device = "cuda"
+        torch.manual_seed(13)
+        bs, vocab, width = 4, 4096, 3
+        temp = 0.7
+        spec_logits = (
+            torch.randn((bs * width, vocab), device=device, dtype=torch.float32) * 4.0
+        )
+        accept_tokens = torch.randint(0, vocab, (bs * width,), device=device)
+        ref_spec = torch.nn.functional.log_softmax(spec_logits / temp, dim=-1)
+        top_ks = [0, 3, 5, 10]  # non-uniform and > FUSED_TOPK_MAX_K (8)
+        probe_ids = [[0, 3], None, [], [1, 2, 4]]
+
+        batch = SimpleNamespace(
+            seq_lens=torch.ones(bs, device=device, dtype=torch.int64),
+            sampling_info=_make_sampling_info(
+                bs, temperature=temp, is_all_greedy=False, device=device
+            ),
+            top_logprobs_nums=top_ks,
+            token_ids_logprobs=probe_ids,
+        )
+        spec_out = LogitsProcessorOutput(next_token_logits=None)
+        with mock.patch.object(
+            torch.nn.functional,
+            "log_softmax",
+            wraps=torch.nn.functional.log_softmax,
+        ) as mock_log_softmax:
+            compute_spec_logprobs(
+                batch, spec_out, spec_logits.clone(), accept_tokens, width, inplace=True
+            )
+            mock_log_softmax.assert_not_called()
+
+        expected_tok = ref_spec.gather(1, accept_tokens.view(-1, 1)).view(bs, width)
+        torch.testing.assert_close(
+            spec_out.next_token_logprobs, expected_tok, rtol=1e-5, atol=1e-5
+        )
+        expanded_ks = [k for k in top_ks for _ in range(width)]
+        expanded_probes = [ids for ids in probe_ids for _ in range(width)]
+        self.assertEqual(len(spec_out.next_token_top_logprobs_val), bs * width)
+        self.assertEqual(len(spec_out.next_token_token_ids_logprobs_val), bs * width)
+        for row, (k, tids) in enumerate(zip(expanded_ks, expanded_probes, strict=True)):
+            self.assertEqual(spec_out.next_token_top_logprobs_val[row].numel(), k)
+            if k > 0:
+                ref_vals, ref_idx = ref_spec[row].topk(k)
+                self.assertEqual(
+                    spec_out.next_token_top_logprobs_idx[row].tolist(),
+                    ref_idx.tolist(),
+                )
+                torch.testing.assert_close(
+                    spec_out.next_token_top_logprobs_val[row],
+                    ref_vals,
+                    rtol=1e-5,
+                    atol=1e-5,
+                )
+            expected_ids = [] if not tids else tids
+            self.assertEqual(
+                spec_out.next_token_token_ids_logprobs_idx[row], expected_ids
+            )
+            if expected_ids:
+                torch.testing.assert_close(
+                    spec_out.next_token_token_ids_logprobs_val[row],
+                    ref_spec[row, expected_ids],
+                    rtol=1e-5,
+                    atol=1e-5,
+                )
+            else:
+                self.assertEqual(
+                    spec_out.next_token_token_ids_logprobs_val[row].numel(), 0
+                )
+
+    def test_cuda_truncated_top_p_top_k_skips_log_softmax(self):
+        device = "cuda"
+        torch.manual_seed(29)
+        bs, vocab = 4, 4096
+        temp = 0.7
+        logits = torch.randn((bs, vocab), device=device, dtype=torch.float32) * 4.0
+        ref_scaled = torch.nn.functional.log_softmax(logits / temp, dim=-1)
+        top_ks = [0, 5, 12, 3]
+        probe_ids = [[0, 7], None, [], [1, 2]]
+        info = _make_sampling_info(
+            bs,
+            temperature=temp,
+            is_all_greedy=False,
+            device=device,
+            top_p=0.95,
+            top_k=50,
+        )
+        positions = torch.zeros(bs, dtype=torch.int64, device=device)
+        fake_exec = SimpleNamespace(kernel=SimpleNamespace(sampling_backend="pytorch"))
+
+        with (
+            mock.patch.object(sampler_module, "get_exec", return_value=fake_exec),
+            mock.patch.object(
+                torch.nn.functional,
+                "log_softmax",
+                wraps=torch.nn.functional.log_softmax,
+            ) as mock_log_softmax,
+        ):
+            out = LogitsProcessorOutput(next_token_logits=logits.clone())
+            torch.cuda.manual_seed(101)
+            tokens = _make_sampler(enable_deterministic=False).forward(
+                out,
+                info,
+                return_logprob=True,
+                top_logprobs_nums=top_ks,
+                token_ids_logprobs=probe_ids,
+                positions=positions,
+            )
+            mock_log_softmax.assert_not_called()
+
+            no_lp_out = LogitsProcessorOutput(next_token_logits=logits.clone())
+            torch.cuda.manual_seed(101)
+            no_lp_tokens = _make_sampler(enable_deterministic=False).forward(
+                no_lp_out,
+                info,
+                return_logprob=False,
+                top_logprobs_nums=[0] * bs,
+                token_ids_logprobs=[None] * bs,
+                positions=positions,
+            )
+
+        self.assertTrue(torch.equal(tokens, no_lp_tokens))
+        torch.testing.assert_close(
+            out.next_token_logprobs,
+            ref_scaled[torch.arange(bs, device=device), tokens],
+            rtol=1e-5,
+            atol=1e-5,
+        )
+        for row, k in enumerate(top_ks):
+            self.assertEqual(out.next_token_top_logprobs_val[row].numel(), k)
+            if k > 0:
+                ref_vals, _ = ref_scaled[row].topk(k)
+                torch.testing.assert_close(
+                    out.next_token_top_logprobs_val[row], ref_vals, rtol=1e-5, atol=1e-5
+                )
 
     def test_cuda_deterministic_and_escape_hatch_keep_log_softmax(self):
         device = "cuda"
