@@ -2472,7 +2472,8 @@ class TritonAttnBackend(AttentionBackend):
             dtype=torch.float32,
         )
 
-        # Select the replicated K/V heads matching this rank's Q shard.
+        # Select the replicated K/V heads matching this rank's Q shard without
+        # mutating k/v so the prefix stage keeps full k_buffer head count.
         if k.numel() > 0:
             if layer.tp_k_head_num > 1:
                 kv_head_start = (
@@ -2482,14 +2483,17 @@ class TritonAttnBackend(AttentionBackend):
                     (group.rank_in_group + 1) * layer.tp_k_head_num // group.world_size,
                     kv_head_start + 1,
                 )
-                k = k[:, kv_head_start:kv_head_end]
-                v = v[:, kv_head_start:kv_head_end]
+                k_local = k[:, kv_head_start:kv_head_end]
+                v_local = v[:, kv_head_start:kv_head_end]
+            else:
+                k_local = k
+                v_local = v
 
             empty_kv_indptr = torch.zeros_like(kv_indptr)
             self.extend_attention_fwd(
                 q_local,
-                k.contiguous(),
-                v.contiguous(),
+                k_local.contiguous(),
+                v_local.contiguous(),
                 current_out,
                 k_buffer,
                 v_buffer,
