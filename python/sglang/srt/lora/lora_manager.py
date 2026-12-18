@@ -1321,6 +1321,14 @@ class LoRAManager:
 
         if use_lora_moe_runner:
             modules = list(self.base_model.modules())
+            # Reject a partial state dict before any earlier layer is changed.
+            for module in modules:
+                if (
+                    isinstance(module, FusedMoEWithLoRA)
+                    and module.source_scales_released
+                ):
+                    module.guard_fixed_weights(self.base_model)
+                    break
             if any(isinstance(module, FusedMoE) for module in modules) and not any(
                 isinstance(module, FusedMoEWithLoRA) for module in modules
             ):

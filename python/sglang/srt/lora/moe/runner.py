@@ -24,6 +24,7 @@ from sglang.kernels.ops.lora.moe.lora_b import (
     run_lora_b,
     used_slot_list,
 )
+from sglang.srt.environ import envs
 from sglang.srt.layers.moe.utils import get_moe_runner_backend
 from sglang.srt.lora.moe.base_gemm_provider import select_provider_cls
 from sglang.srt.lora.moe.base_gemm_provider.base import (
@@ -210,6 +211,59 @@ class MoeLoraRunner:
         )
         return " and ".join(reasons) or None
 
+    def release_source_scales(self, layer: FusedMoE) -> bool:
+        """Drop raw E8M0 only after binding both projections and all row layouts."""
+        from sglang.srt.lora.moe.quant_info import MoeLoraMxfp4A16QuantInfo
+        from sglang.srt.runtime_context import (
+            get_context,
+            get_exec,
+            get_model,
+            remote_instance_transfer_engine_enabled,
+        )
+
+        if not all(
+            p.contract.quant_info_cls is MoeLoraMxfp4A16QuantInfo
+            for p in self.providers.values()
+        ) or not set(_BASE_ONLY_ROWS.values()).issubset(self.providers):
+            return False
+
+        requested = envs.SGLANG_LORA_MXFP4_RELEASE_SCALES.get()
+        if requested is False:
+            return False
+        ctx = get_context()
+        if requested is None and not all(
+            ctx.is_config_namespace_published(ns) for ns in ("exec", "model")
+        ):
+            return False
+        # No existing exports, snapshots, or owners of the original addresses.
+        cfg = get_exec()
+        model = get_model()
+        if (
+            model.load_format
+            not in ("auto", "safetensors", "fastsafetensors", "pt", "npcache", "dummy")
+            or model.weight_cache_mode != "off"
+            or remote_instance_transfer_engine_enabled()
+            or cfg.moe.elastic_ep_backend is not None
+            or cfg.features.enable_memory_saver
+            or cfg.features.enable_weights_cpu_backup
+            or cfg.offload.cpu_offload_gb > 0
+            or cfg.offload.offload_group_size > 0
+        ):
+            if requested:
+                raise ValueError("Releasing MXFP4 scales requires fixed local weights")
+            return False
+
+        names = ("w13_weight_scale_inv", "w2_weight_scale_inv")
+        if not all(
+            isinstance(getattr(layer, k, None), torch.nn.Parameter) for k in names
+        ):
+            if requested:
+                raise ValueError("Expected original MXFP4 scale parameters")
+            return False
+        for name in names:
+            setattr(layer, name, None)
+        return True
+
     @classmethod
     def from_layer(
         cls,
@@ -238,7 +292,6 @@ class MoeLoraRunner:
         )
         plans = {}
         variants = []
-        base_rows = _BASE_ONLY_ROWS.values()
         if physical_rank is not None:
             architecture = architecture_for_capability(major)
             act_scale = (
@@ -274,7 +327,11 @@ class MoeLoraRunner:
                 raise ValueError(
                     f"the shared finalizes are capped at rank 256, got {physical_rank}"
                 )
-            base_rows = (sel.base_gemm_rows for sel in variants)
+        base_rows = [sel.base_gemm_rows for sel in variants]
+        if physical_rank is None or (family == "mxfp4" and vendor == "cutedsl_w4a16"):
+            # Without the raw scales, metadata-free calls use the packed provider
+            # for both phases, even when a custom plan binds only one layout.
+            base_rows.extend(_BASE_ONLY_ROWS.values())
         quant_infos: dict[type, object] = {}
         bound_providers: dict[type[MoeBaseProvider], MoeBaseProvider] = {}
         providers: dict[str, MoeBaseProvider] = {}

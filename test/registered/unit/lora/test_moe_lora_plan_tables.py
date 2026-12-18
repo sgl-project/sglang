@@ -110,6 +110,49 @@ def test_decode_down_a_override(override_table):
     assert width() == 64
 
 
+@pytest.mark.parametrize("layout", ["route_major", "expert_major"])
+def test_fixed_mxfp4_single_layout(override_table, monkeypatch, layout):
+    from unittest.mock import Mock
+
+    import torch
+
+    from sglang.srt.environ import envs
+    from sglang.srt.layers.moe.utils import MoeRunnerBackend
+    from sglang.srt.lora.moe import runner
+
+    data, write = override_table
+    for row in (*data["scenarios"], *data["fallback"]):
+        row["base_gemm_rows"] = layout
+    write()
+    layer = Mock(hidden_size=5120, num_local_experts=192, intermediate_size=2304)
+    layer.moe_runner_config = Mock(activation="silu", top_k=6, swiglu_limit=None)
+    layer.w2_weight.device.type = "cuda"
+    monkeypatch.setattr(torch.cuda, "get_device_capability", lambda _: (10, 3))
+    monkeypatch.setattr(runner.MoeLoraRunner, "_admit", lambda _: "mxfp4")
+    monkeypatch.setattr(
+        runner, "get_moe_runner_backend", lambda: MoeRunnerBackend.LORA_CUTEDSL
+    )
+
+    # Exercise the real schedule and provider lookup without CUDA initialization.
+    provider = runner.select_provider_cls(layout, "mxfp4", "cutedsl_w4a16")
+
+    def bind(self, info):
+        self.quant_info, self._gate_up_slices = info, 2
+
+    convert = Mock(return_value=layer)
+    monkeypatch.setattr(provider.contract.quant_info_cls, "from_layer", convert)
+    monkeypatch.setattr(provider, "__init__", bind)
+    with envs.SGLANG_LORA_MOE_W4A16.override(True):
+        bound = runner.MoeLoraRunner.from_layer(
+            layer, physical_rank=64, is_shared_outer=True
+        )
+    assert bound.providers["route_major"] is bound.providers["expert_major"]
+    assert all(
+        v.base_gemm_rows == layout for p in bound.plans.values() for v in p.variants
+    )
+    convert.assert_called_once_with(layer)
+
+
 def test_small_w4a16_plan(override_table):
     data, write = override_table
 

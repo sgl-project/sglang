@@ -1854,6 +1854,8 @@ class Envs:
     SGLANG_LORA_MOE_CONFIG_DIR = EnvStr(None)
     # Opt in to BF16 activations for lora_cutedsl MXFP4 and NVFP4 experts.
     SGLANG_LORA_MOE_W4A16 = EnvBool(False)
+    # Auto for fixed W4A16 weights. Set 0 to keep raw scales, 1 to require fixed weights.
+    SGLANG_LORA_MXFP4_RELEASE_SCALES = EnvBool(None)
     # Per-file overrides for dense LoRA plan tables.
     SGLANG_LORA_DENSE_CONFIG_DIR = EnvStr(None)
     # Root of the csgmv_configs tuning tables; defaults to the packaged directory.

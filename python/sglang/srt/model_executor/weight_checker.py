@@ -276,12 +276,14 @@ class WeightChecker:
 
     def _model_state(self):
         model = self._get_model()
+        ignored_buffers = set()
+        # Check every module before yielding any weights for an in-place reset.
+        for module in model.modules():
+            if reason := getattr(module, "_weight_check_error", None):
+                raise RuntimeError(reason)
+            for name in getattr(module, "_weight_checker_ignored_buffers", ()):
+                ignored_buffers.add(module.get_buffer(name))
         yield from model.named_parameters()
-        ignored_buffers = {
-            module.get_buffer(name)
-            for module in model.modules()
-            for name in getattr(module, "_weight_checker_ignored_buffers", ())
-        }
         for name, buffer in model.named_buffers():
             if buffer not in ignored_buffers:
                 yield name, buffer
