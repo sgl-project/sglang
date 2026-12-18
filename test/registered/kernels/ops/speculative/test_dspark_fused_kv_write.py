@@ -188,6 +188,7 @@ class TestFusedKvNormRopeWrite(CustomTestCase):
             k_scaled = k[committed].float() / k_scales[layer]
             got_k = got_k[committed].float()
             # Out of range by a clear margin: both paths must clamp to +-FP8 max.
+            # Clamp removal is invisible on MI355X (the HW cast saturates); this pins +-max.
             saturated = k_scaled.abs() > fp8_max * 1.125
             if k_scales[layer] < 0.01:
                 self.assertTrue(saturated.any())

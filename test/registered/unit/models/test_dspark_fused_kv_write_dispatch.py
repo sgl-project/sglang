@@ -6,6 +6,9 @@ from unittest.mock import Mock, patch
 
 import torch
 
+from sglang.kernels.ops.speculative.dspark.fused_kv_write import (
+    supports_fused_kv_write_dtype,
+)
 from sglang.srt.models.dspark import DSparkDraftMixin, FusedKvWriteBundle
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase
@@ -51,7 +54,10 @@ class TestWriteTargetHiddenKvDtypeGate(CustomTestCase):
             layer_router=SimpleNamespace(layer=lambda lid: self.routes[lid])
         )
         self.hidden = torch.randn(ROWS, 2 * KV)
-        self.cache_loc_2d = torch.arange(ROWS).view(BS, WIDTH)
+        # Disjoint ranges so a write reading the wrong location source cannot pass.
+        self.positions = torch.arange(ROWS) + 100
+        self.cache_loc = torch.arange(ROWS) + 200
+        self.cache_loc_2d = (torch.arange(ROWS) + 300).view(BS, WIDTH)
         self.commit_lens = torch.tensor([3, 1], dtype=torch.int32)
 
     def _write(self, bundle, *, prefix_write):
@@ -68,8 +74,8 @@ class TestWriteTargetHiddenKvDtypeGate(CustomTestCase):
                 draft,
                 target_hidden=self.hidden,
                 pool=self.pool,
-                positions=torch.arange(ROWS),
-                cache_loc=torch.arange(ROWS),
+                positions=self.positions,
+                cache_loc=self.cache_loc,
                 cache_loc_2d=self.cache_loc_2d if prefix_write else None,
                 commit_lens=self.commit_lens if prefix_write else None,
                 target_hidden_is_projected=True,
@@ -82,6 +88,7 @@ class TestWriteTargetHiddenKvDtypeGate(CustomTestCase):
         fused.assert_called_once()
         args, kwargs = fused.call_args
         self.assertTrue(torch.equal(args[0], self.hidden + 1))
+        self.assertIs(args[4], self.positions)
         self.assertTrue(torch.equal(args[5], self.cache_loc_2d.reshape(-1)))
         self.assertIs(kwargs["commit_lens"], self.commit_lens)
         self.assertEqual(kwargs["locs_row_width"], WIDTH)
@@ -102,6 +109,7 @@ class TestWriteTargetHiddenKvDtypeGate(CustomTestCase):
             route.store.assert_called_once()
             args = route.store.call_args.args
             self.assertIs(args[0], self.radix[i])
+            self.assertIs(args[1].loc, self.cache_loc)
             self.assertTrue(torch.equal(args[2], self.k_all[i]))
             self.assertTrue(torch.equal(args[3], self.v_all[i]))
             self.assertEqual(args[4:6], (0.5, 2.0))
@@ -109,12 +117,31 @@ class TestWriteTargetHiddenKvDtypeGate(CustomTestCase):
     def test_bf16_unmasked_write_stays_fused(self):
         fused = self._write(_bundle(torch.bfloat16), prefix_write=False)
         fused.assert_called_once()
-        kwargs = fused.call_args.kwargs
+        args, kwargs = fused.call_args
+        self.assertIs(args[4], self.positions)
+        self.assertIs(args[5], self.cache_loc)
         self.assertIsNone(kwargs["commit_lens"])
         self.assertIsNone(kwargs["locs_row_width"])
         self.assertEqual(kwargs["kv_cache_dtype"], torch.bfloat16)
         for route in self.routes:
             route.store.assert_not_called()
+
+
+class TestFusedKvWriteFp8PlatformGate(CustomTestCase):
+    """FP8 stays ROCm-only: on CUDA an FP8 bundle would disable the verify side-stream overlap."""
+
+    def test_fp8_accepted_on_rocm_and_rejected_on_cuda(self):
+        cuda = torch.device("cuda")
+        for hip, expected in (("7.0", True), (None, False)):
+            for dtype in (torch.float8_e4m3fn, torch.float8_e4m3fnuz):
+                with (
+                    self.subTest(hip=hip, dtype=dtype),
+                    patch.object(torch.version, "hip", hip),
+                ):
+                    self.assertEqual(
+                        supports_fused_kv_write_dtype(dtype, cuda), expected
+                    )
+                    self.assertTrue(supports_fused_kv_write_dtype(torch.bfloat16, cuda))
 
 
 if __name__ == "__main__":
