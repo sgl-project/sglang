@@ -215,7 +215,7 @@ def test_routing_metadata_matches_fused_routing(
     if tuned:
         with monkeypatch.context() as mp:
             _fast_profile_first_valid(mp)
-            with autotune(True):
+            with autotune(True, tuning_buckets=(m,)):
                 assert _populate(packed, local, views[local], per_token) is None
                 trtllm_fp4_block_scale_routed_moe(**kwargs)
     chosen = _record_fp4_tactics(monkeypatch)
