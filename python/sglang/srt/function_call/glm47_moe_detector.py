@@ -305,6 +305,7 @@ class Glm47MoeDetector(BaseFormatDetector):
       <tool_call>get_weather<arg_key>city</arg_key><arg_value>北京</arg_value><arg_key>date</arg_key><arg_value>2024-06-27</arg_value></tool_call><tool_call>get_weather<arg_key>city</arg_key><arg_value>上海</arg_value><arg_key>date</arg_key><arg_value>2024-06-27</arg_value></tool_call>
     """
 
+    _preserve_raw_strings = False
     _STREAMING_PARTIAL_PATTERN = re.compile(
         r"<tool_call>(.*?)(?:(<arg_key.*?))?(?:(</tool_call>)|$)", re.DOTALL
     )
@@ -890,6 +891,9 @@ class Glm47MoeDetector(BaseFormatDetector):
         for arg_key, arg_value in pairs:
             arg_key = arg_key.strip()
             arg_type = get_argument_type(func_name, arg_key, tools, known_arguments)
+            if self._preserve_raw_strings and arg_type == "string":
+                arguments[arg_key] = arg_value
+                continue
             parsed_value, is_good_json = parse_arguments(
                 arg_value, arg_type or "string"
             )
@@ -954,6 +958,8 @@ class Glm47MoeDetector(BaseFormatDetector):
 class HydraDetector(Glm47MoeDetector):
     """Hydra always prefills <think>, including for an empty reasoning block."""
 
+    # Hydra's template serializes only non-string arguments as JSON.
+    _preserve_raw_strings = True
     reasoning_handled = False
 
     def get_structural_tag_name(self) -> str:
@@ -975,7 +981,7 @@ class HydraDetector(Glm47MoeDetector):
         tag = super().get_structural_tag(
             tools, tool_choice, not self.reasoning_handled, parallel_tool_calls
         )
-        if tag is None or tool_choice == "auto":
+        if tag is None:
             return tag
 
         from xgrammar.structural_tag import (
@@ -984,9 +990,25 @@ class HydraDetector(Glm47MoeDetector):
             SequenceFormat,
             TagFormat,
             TagsWithSeparatorFormat,
+            TriggeredTagsFormat,
         )
 
         body = tag.format if self.reasoning_handled else tag.format.elements[-1]
+        if tool_choice == "auto":
+            if not isinstance(body, TriggeredTagsFormat):
+                return tag
+            # Hydra renders text only before the first call.
+            body.stop_after_first = True
+            if parallel_tool_calls:
+                rest = TagsWithSeparatorFormat(
+                    tags=body.tags, separator="", at_least_one=False
+                )
+                if self.reasoning_handled:
+                    tag.format = SequenceFormat(elements=[body, rest])
+                else:
+                    tag.format.elements.append(rest)
+            return tag
+
         # The template emits assistant content before the first required call.
         # Consume the opening marker once, then dispatch on the tool name.
         tags = [body] if isinstance(body, TagFormat) else body.tags

@@ -3096,6 +3096,7 @@ class TestHydra(unittest.TestCase):
             for case in (
                 ("auto", 0, "Sunny", "", "low", True),
                 ("auto", 1, "Checking", "Plan", "high", False),
+                ("auto", 2, "Checking", "Plan", "high", True),
                 ("required", 2, "Checking", "Plan", "max", True),
                 ("required", 1, "", "", "high", False),
                 ("named", 1, "Checking", "Plan", "low", False),
@@ -3130,7 +3131,7 @@ class TestHydra(unittest.TestCase):
                 "function": {**tools[0]["function"], "name": "forecast"},
             }
         )
-        args = {"city": "北京"}
+        args = {"city": '"北京"' if count == 1 else "北京"}
         call = {"type": "function", "function": {"name": "weather", "arguments": args}}
         reply = {
             "role": "assistant",
@@ -3165,7 +3166,7 @@ class TestHydra(unittest.TestCase):
         )
         kind, tag = parser.get_structure_constraint(
             ToolChoice(**named) if choice == "named" else choice,
-            parallel_tool_calls=count > 1,
+            parallel_tool_calls=count != 1,
         )
         assert kind == "structural_tag"
         if handled:
@@ -3203,6 +3204,11 @@ class TestHydra(unittest.TestCase):
                 assert not _is_grammar_accept_string(
                     grammar, suffix.replace(">city<", ">wrong<")
                 )
+            if choice == "auto":
+                assert not _is_grammar_accept_string(grammar, suffix + "after")
+                if count > 1:
+                    between = suffix.replace("</tool_call>", "</tool_call>between", 1)
+                    assert not _is_grammar_accept_string(grammar, between)
             if count == 1:
                 assert not _is_grammar_accept_string(
                     grammar, suffix + suffix[suffix.index("<tool_call>") :]
