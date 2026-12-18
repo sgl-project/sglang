@@ -292,7 +292,7 @@ class TestMooncakeTeardownNoThreadLeak(unittest.TestCase):
     """teardown() must stop+join the transfer workers it started, so a P->D->P
     flip loop does not leak transfer threads per cycle."""
 
-    def test_teardown_joins_transfer_workers(self):
+    def _manager(self):
         m = MooncakeKVManager.__new__(MooncakeKVManager)
         m.disaggregation_mode = DisaggregationMode.PREFILL
         m._stopped = False
@@ -306,12 +306,17 @@ class TestMooncakeTeardownNoThreadLeak(unittest.TestCase):
         m._socket_cache = {}
         m._monitor_cache = {}
         m.transport = MagicMock()
+        m._tp_up_scratch = MagicMock()
         m.request_status = MagicMock(spec=PPConsensusStore)
         # Built from KVArgs' own annotations: teardown walks several ptr/len
         # pairs, and hardcoding them here goes stale every time one is added.
         from sglang.srt.disaggregation.base.conn import KVArgs
 
         m.kv_args = SimpleNamespace(**{name: [] for name in KVArgs.__annotations__})
+        return m
+
+    def test_teardown_joins_transfer_workers(self):
+        m = self._manager()
         for i, (q, ex) in enumerate(zip(m.transfer_queues, m.executors)):
             t = threading.Thread(
                 target=m.transfer_worker, args=(q, ex, None, i), daemon=True
@@ -331,6 +336,74 @@ class TestMooncakeTeardownNoThreadLeak(unittest.TestCase):
         self.assertEqual(m.transfer_queues, [])
         self.assertEqual(m.executors, [])
         m.request_status.close.assert_called_once_with()
+        # The gather scratch is registered with the engine, not the transport.
+        m._tp_up_scratch.close.assert_called_once_with()
+
+    def test_teardown_pins_the_gather_scratch_of_a_worker_that_outlives_the_join(self):
+        """A worker still running after the join may read its gather scratch, so it
+        stays registered and allocated after the manager is discarded."""
+        from sglang.srt.disaggregation.mooncake import tp_up_gather
+
+        class _ShortJoinThread(threading.Thread):
+            # Shortens teardown's 3 s join; the worker is held either way.
+            def join(self, timeout=None):
+                super().join(timeout=0.05)
+
+        def _buffer(size, device, gpu_id, custom_mem_pool=None):
+            return MagicMock(
+                get_ptr=MagicMock(return_value=0x1000),
+                get_size=MagicMock(return_value=size),
+            )
+
+        m = self._manager()
+        engine = MagicMock()
+        engine.try_register.return_value = True
+        pool = tp_up_gather.GatherScratchPool(engine=engine, gpu_id=0)
+        m._tp_up_scratch = pool
+        holding, release = threading.Event(), threading.Event()
+        seen = {}
+
+        def worker():
+            # Hold the scratch mid-send across teardown, then ask for a larger one.
+            seen["scratch"] = pool.get(64)
+            holding.set()
+            release.wait(10)
+            seen["pinned"] = any(
+                s is seen["scratch"] for s in tp_up_gather._PINNED_SCRATCH
+            )
+            try:
+                pool.get(tp_up_gather.STATE_SCRATCH_MIN_BYTES * 2)
+            except RuntimeError as e:
+                seen["regrow"] = e
+
+        pinned = len(tp_up_gather._PINNED_SCRATCH)
+        t = _ShortJoinThread(target=worker, daemon=True)
+        with (
+            patch(
+                "sglang.srt.disaggregation.common.staging_handler._get_custom_mem_pool",
+                return_value=(None, None),
+            ),
+            patch(
+                "sglang.srt.disaggregation.common.staging_buffer.StagingBuffer",
+                side_effect=_buffer,
+            ),
+        ):
+            try:
+                t.start()
+                self.assertTrue(holding.wait(10))
+                m._worker_threads = [t]
+                MooncakeKVManager.teardown(m)
+                self.assertTrue(t.is_alive())
+                release.set()
+                threading.Thread.join(t, timeout=10)
+                self.assertFalse(t.is_alive())
+                self.assertTrue(seen["pinned"])
+                self.assertRegex(str(seen["regrow"]), "torn down")
+                engine.batch_deregister.assert_not_called()
+                engine.try_register.assert_called_once()
+            finally:
+                release.set()
+                del tp_up_gather._PINNED_SCRATCH[pinned:]
 
 
 @unittest.skipUnless(_HAS_MOONCAKE, "mooncake not importable in this environment")

@@ -326,6 +326,7 @@ class TestHipPrefillGraphTailSwitch(CustomTestCase):
                     extend_lens=[300] * num_reqs,
                     extend_logprob_start_lens=None,
                     return_logprob=False,
+                    encoder_swa_reset=None,
                     reqs=[
                         SimpleNamespace(
                             return_hidden_states_mode=CaptureHiddenMode.NULL

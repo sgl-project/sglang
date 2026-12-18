@@ -350,11 +350,7 @@ def select_trtllm_routed_body(
     method = layer.quant_method
     if not (
         isinstance(method, Mxfp4MoEMethod)
-        and method.use_flashinfer
-        and not method.use_marlin
-        and method._fi_kernel == "trtllm_sm100"
-        and method.flashinfer_mxfp4_moe_precision == "default"
-        and method.moe_runner_config.activation == "situ"
+        and method.uses_trtllm_situ_routed()
         and method.hidden_size == x.shape[-1]
     ) or _flashinfer_lacks_sm107_moe_fixes(x.device):
         return None
@@ -1165,9 +1161,11 @@ def fused_experts_none_to_flashinfer_trtllm_fp8(
         else hidden_states.dtype
     )
     topk_output = dispatch_output.topk_output
-    if TopKOutputChecker.format_is_bypassed(topk_output) and (
-        topk_output.num_token_non_padded is not None
-        or topk_output.expert_location_dispatch_info is not None
+    # A padding bound alone keeps the in-kernel router: padded rows stay on this rank
+    # and the caller drops their outputs.
+    if (
+        TopKOutputChecker.format_is_bypassed(topk_output)
+        and topk_output.needs_select_experts
     ):
         topk_output = topk_output.to_standard()
     materialized_topk = not use_routed_topk and TopKOutputChecker.format_is_standard(
@@ -1412,9 +1410,119 @@ class FlashInferTrtllmGenMxfp4MoeQuantInfo(MoeQuantInfo):
 
     hidden_size: int
     flashinfer_mxfp4_moe_precision: str
-    routing_bias: Optional[torch.Tensor] = None
     # CUDA MXFP4 decode MoE kernels usable for this layer (cuda_mxfp4_decode_moe_supported)
     use_cuda_mxfp4_decode_moe: bool = False
+
+
+# MXFP8 activations: one UE8M0 scale per 32 elements; byte 127 encodes 1.0.
+_MXFP8_BLOCK_SIZE = 32
+_UE8M0_ONE = 127
+_TRTLLM_FP4_MOE_OP = "flashinfer::trtllm_fp4_block_scale_moe"
+
+
+# Shared by the runtime SiTU routed call and its prefill autotune:
+# the autotuner keys tactics on these arguments, so both must pass the same ones.
+def _situ_routed_moe_kwargs(
+    quant_info: FlashInferTrtllmGenMxfp4MoeQuantInfo,
+) -> dict[str, Any]:
+    from flashinfer.tllm_enums import ActivationType, RoutingMethodType
+
+    return dict(
+        routing_bias=None,
+        gemm1_weights=quant_info.w13_weight,
+        gemm1_weights_scale=quant_info.w13_weight_scale,
+        gemm1_bias=None,
+        gemm1_alpha=quant_info.gemm1_alpha,
+        gemm1_beta=quant_info.gemm1_clamp_limit,
+        gemm1_clamp_limit=None,
+        gemm2_weights=quant_info.w2_weight,
+        gemm2_weights_scale=quant_info.w2_weight_scale,
+        gemm2_bias=None,
+        output1_scale_scalar=None,
+        output1_scale_gate_scalar=None,
+        output2_scale_scalar=None,
+        num_experts=quant_info.global_num_experts,
+        n_group=None,
+        topk_group=None,
+        intermediate_size=quant_info.intermediate_size_per_partition,
+        local_expert_offset=quant_info.local_expert_offset,
+        local_num_experts=quant_info.local_num_experts,
+        routed_scaling_factor=None,
+        routing_method_type=RoutingMethodType.TopK.value,
+        activation_type=ActivationType.Situ.value,
+    )
+
+
+def _dummy_situ_routed_inputs(
+    quant_info: FlashInferTrtllmGenMxfp4MoeQuantInfo, *, num_tokens: int, top_k: int
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+    device = quant_info.w13_weight.device
+    # Fixed seed: every TP rank must tune on identical routing.
+    rng = torch.Generator(device=device).manual_seed(0)
+    expert_ids = torch.topk(
+        torch.rand(
+            num_tokens, quant_info.global_num_experts, generator=rng, device=device
+        ),
+        top_k,
+        dim=1,
+    ).indices.to(torch.int32)
+    weights = torch.full(
+        (num_tokens, top_k), 1.0 / top_k, dtype=torch.bfloat16, device=device
+    )
+    # Packed routing: expert id in the high 16 bits, bf16 weight bits in the low 16.
+    packed_topk = (expert_ids << 16) | (
+        weights.view(torch.int16).to(torch.int32) & 0xFFFF
+    )
+    hidden_size = quant_info.hidden_size
+    hidden_states = torch.zeros(
+        num_tokens, hidden_size, dtype=torch.float8_e4m3fn, device=device
+    )
+    hidden_states_scale = torch.full(
+        (num_tokens, hidden_size // _MXFP8_BLOCK_SIZE),
+        _UE8M0_ONE,
+        dtype=torch.uint8,
+        device=device,
+    ).view(torch.float8_e4m3fn)
+    output = torch.empty(num_tokens, hidden_size, dtype=torch.bfloat16, device=device)
+    return packed_topk, hidden_states, hidden_states_scale, output
+
+
+def situ_routed_moe_autotune_skipped() -> bool:
+    from sglang.srt.model_executor.runner.flashinfer_autotune import (
+        get_flashinfer_autotune_skip_ops,
+    )
+
+    return _TRTLLM_FP4_MOE_OP in get_flashinfer_autotune_skip_ops()
+
+
+# Call inside an active FlashInfer autotune context. Packed and (ids,
+# weights) routing share one tactic key, so a single call covers every routing form.
+def tune_situ_routed_moe(
+    quant_info: FlashInferTrtllmGenMxfp4MoeQuantInfo, *, num_tokens: int, top_k: int
+) -> bool:
+    from flashinfer.fused_moe import trtllm_fp4_block_scale_routed_moe
+
+    if situ_routed_moe_autotune_skipped():
+        return False
+    packed_topk, hidden_states, hidden_states_scale, output = _dummy_situ_routed_inputs(
+        quant_info, num_tokens=num_tokens, top_k=top_k
+    )
+    trtllm_fp4_block_scale_routed_moe(
+        topk_ids=packed_topk,
+        hidden_states=hidden_states,
+        hidden_states_scale=hidden_states_scale,
+        top_k=top_k,
+        # The runtime call's bucket ceiling, so the tuned buckets are the ones it reads.
+        tune_max_num_tokens=next_power_of_2(num_tokens),
+        output=output,
+        do_finalize=True,
+        enable_pdl=trtllm_moe_enable_pdl(num_tokens),
+        # Profile every tactic from the workspace the prefill worker reserves for the
+        # runtime call instead of per-call scratch; FlashInfer allocates any overflow.
+        workspace_buffer=get_resources().buffers.get(_MXFP4_MOE_WORKSPACE),
+        **_situ_routed_moe_kwargs(quant_info),
+    )
+    return True
 
 
 def _cuda_mxfp4_decode_moe_mismatch(
@@ -1570,13 +1678,18 @@ def reserve_trtllm_mxfp4_moe_workspace(
         return
     if get_disagg().disaggregation_mode == "decode":
         return
+    # No-combine experts (Ergo) skip FlashInfer's finalize, which is the only
+    # step that takes this workspace, so it would only shrink the KV pool.
+    if layer.moe_runner_config.no_combine:
+        return
     prefill_tokens = max_prefill_buffer_tokens() or get_schedule().max_prefill_tokens
     max_num_tokens = next_power_of_2(prefill_tokens * deployment_attn_dp_size())
-    activation_type = (
-        ActivationType.Situ
-        if layer.moe_runner_config.activation == "situ"
-        else ActivationType.Swiglu
-    )
+    # The launcher sizes the first projection by this activation: non-gated
+    # ReLU2 (Ergo) has one row block per expert, the gated ones two.
+    activation_type = {
+        "situ": ActivationType.Situ,
+        "relu2": ActivationType.Relu2,
+    }.get(layer.moe_runner_config.activation, ActivationType.Swiglu)
     num_bytes = trtllm_fused_moe_workspace_size(
         max_num_tokens=max_num_tokens,
         hidden_size=hidden_size,
@@ -1602,6 +1715,94 @@ def reserve_trtllm_mxfp4_moe_workspace(
         f"trtllm-gen MXFP4 MoE workspace reserved: {num_bytes / (1 << 30):.2f} GiB "
         f"for {max_num_tokens} tokens"
     )
+
+
+def _run_trtllm_mxfp4_relu2(
+    x_quant: torch.Tensor,
+    x_scale: torch.Tensor,
+    topk_output,
+    quant_info: FlashInferTrtllmGenMxfp4MoeQuantInfo,
+    runner_config: MoeRunnerConfig,
+    hidden_size: int,
+) -> StandardCombineInput:
+    from flashinfer.fused_moe import trtllm_fp4_block_scale_routed_moe
+    from flashinfer.tllm_enums import ActivationType, RoutingMethodType
+
+    from sglang.srt.layers.moe.token_dispatcher.standard import StandardCombineInput
+
+    routing = _get_routing_for_flashinfer_routed(topk_output)
+    top_k = _routing_top_k(routing)
+    num_tokens = x_quant.shape[0]
+    deferred = runner_config.no_combine
+    if num_tokens == 0:
+        # FlashInfer infers the scale layout by dividing by the scale's element
+        # count, so an empty batch returns empty results without the kernel.
+        rows = x_quant.new_empty((0, hidden_size), dtype=torch.bfloat16)
+        if not deferred:
+            return StandardCombineInput(hidden_states=rows)
+        if runner_config.no_combine_rows:
+            return StandardCombineInput(
+                hidden_states=rows,
+                route_index=x_quant.new_empty((0, top_k), dtype=torch.int32),
+            )
+        return StandardCombineInput(hidden_states=rows.view(0, top_k, hidden_size))
+    output = (
+        None
+        if deferred
+        else torch.empty(
+            num_tokens, hidden_size, dtype=torch.bfloat16, device=x_quant.device
+        )
+    )
+    result = trtllm_fp4_block_scale_routed_moe(
+        topk_ids=routing,
+        routing_bias=None,
+        hidden_states=x_quant,
+        hidden_states_scale=x_scale,
+        gemm1_weights=quant_info.w13_weight,
+        gemm1_weights_scale=quant_info.w13_weight_scale,
+        gemm1_bias=None,
+        gemm1_alpha=None,
+        gemm1_beta=None,
+        gemm1_clamp_limit=None,
+        gemm2_weights=quant_info.w2_weight,
+        gemm2_weights_scale=quant_info.w2_weight_scale,
+        gemm2_bias=None,
+        output1_scale_scalar=None,
+        output1_scale_gate_scalar=None,
+        output2_scale_scalar=None,
+        num_experts=quant_info.global_num_experts,
+        top_k=top_k,
+        n_group=None,
+        topk_group=None,
+        intermediate_size=quant_info.intermediate_size_per_partition,
+        local_expert_offset=quant_info.local_expert_offset,
+        local_num_experts=quant_info.local_num_experts,
+        routed_scaling_factor=None,
+        routing_method_type=RoutingMethodType.TopK.value,
+        activation_type=ActivationType.Relu2.value,
+        tune_max_num_tokens=next_power_of_2(num_tokens),
+        output=output,
+        do_finalize=not deferred,
+        enable_pdl=trtllm_moe_enable_pdl(num_tokens),
+        # flashinfer rejects workspace_buffer with do_finalize=False.
+        workspace_buffer=(
+            None if deferred else get_resources().buffers.get(_MXFP4_MOE_WORKSPACE)
+        ),
+    )
+    if not deferred:
+        return StandardCombineInput(hidden_states=output)
+    gemm2_out, _, expanded_idx_to_permuted_idx = result[:3]
+    rows = gemm2_out.view(-1, gemm2_out.shape[-1])
+    if rows.shape[-1] != hidden_size:
+        rows = rows[:, :hidden_size].contiguous()
+    route_index = expanded_idx_to_permuted_idx.view(-1)[: num_tokens * top_k].view(
+        num_tokens, top_k
+    )
+    if runner_config.no_combine_rows:
+        return StandardCombineInput(hidden_states=rows, route_index=route_index)
+    gathered = rows[route_index.clamp_min(0).to(torch.int64)]
+    gathered.masked_fill_((route_index < 0).unsqueeze(-1), 0)
+    return StandardCombineInput(hidden_states=gathered)
 
 
 def _fused_experts_flashinfer_mxfp4_sm100_trtllm_gen(
@@ -1651,12 +1852,17 @@ def _fused_experts_flashinfer_mxfp4_sm100_trtllm_gen(
         f"unsupported topk format: {topk_output.format}"
     )
     if is_standard:
-        assert runner_config.activation == "situ", (
-            "standard topk output only wired for the situ path"
+        assert runner_config.activation in ("situ", "relu2"), (
+            "standard topk output only wired for the situ and relu2 paths"
         )
         top_k = topk_output.topk_ids.shape[1]
         router_logits = None
     else:
+        # SiTU (Kimi-K3) computes its top-k in FP32 in SGLang (kimi_k3.py forces
+        # STANDARD) and passes only the selected experts to this runner.
+        assert runner_config.activation != "situ", (
+            "SiTU MXFP4 MoE needs precomputed (standard) top-k"
+        )
         top_k = topk_output.topk_config.top_k
         router_logits = topk_output.router_logits
 
@@ -1681,6 +1887,17 @@ def _fused_experts_flashinfer_mxfp4_sm100_trtllm_gen(
                 runner_config,
                 None,
             )
+        )
+
+    if runner_config.activation == "relu2" and not runner_config.is_gated:
+        assert is_standard, "relu2 experts take the caller's standard top-k"
+        return _run_trtllm_mxfp4_relu2(
+            x_quant,
+            x_scale,
+            topk_output,
+            quant_info,
+            runner_config,
+            origin_hidden_states_dim,
         )
 
     num_tokens = x_quant.shape[0]
@@ -1715,9 +1932,7 @@ def _fused_experts_flashinfer_mxfp4_sm100_trtllm_gen(
         return StandardCombineInput(hidden_states=symm_output)
 
     if runner_config.activation == "situ":
-        from flashinfer import trtllm_fp4_block_scale_moe
         from flashinfer.fused_moe import trtllm_fp4_block_scale_routed_moe
-        from flashinfer.tllm_enums import ActivationType, RoutingMethodType
 
         from sglang.srt.layers.moe import route_quant_handoff
 
@@ -1751,104 +1966,45 @@ def _fused_experts_flashinfer_mxfp4_sm100_trtllm_gen(
                 return StandardCombineInput(hidden_states=result)
             return StandardCombineInput(hidden_states=symm_output)
 
-        if is_standard:
-            routing = (
-                prepared_packed_topk
-                if prepared_packed_topk is not None
-                else _get_routing_for_flashinfer_routed(topk_output)
-            )
-            routed_top_k = _routing_top_k(routing)
+        routing = (
+            prepared_packed_topk
+            if prepared_packed_topk is not None
+            else _get_routing_for_flashinfer_routed(topk_output)
+        )
+        routed_top_k = _routing_top_k(routing)
 
-            defer_finalize = _deferred_finalize_enabled.get()
-            result = trtllm_fp4_block_scale_routed_moe(
-                topk_ids=routing,
-                routing_bias=None,
-                hidden_states=x_quant,
-                hidden_states_scale=x_scale,
-                gemm1_weights=quant_info.w13_weight,
-                gemm1_weights_scale=quant_info.w13_weight_scale,
-                gemm1_bias=None,
-                gemm1_alpha=quant_info.gemm1_alpha,
-                gemm1_beta=quant_info.gemm1_clamp_limit,
-                gemm1_clamp_limit=None,
-                gemm2_weights=quant_info.w2_weight,
-                gemm2_weights_scale=quant_info.w2_weight_scale,
-                gemm2_bias=None,
-                output1_scale_scalar=None,
-                output1_scale_gate_scalar=None,
-                output2_scale_scalar=None,
-                num_experts=quant_info.global_num_experts,
-                top_k=routed_top_k,
-                n_group=None,
-                topk_group=None,
-                intermediate_size=quant_info.intermediate_size_per_partition,
-                local_expert_offset=quant_info.local_expert_offset,
-                local_num_experts=quant_info.local_num_experts,
-                routed_scaling_factor=None,
-                routing_method_type=RoutingMethodType.TopK.value,
-                activation_type=ActivationType.Situ.value,
-                tune_max_num_tokens=next_power_of_2(x_quant.shape[0]),
-                output=symm_output,
-                do_finalize=not defer_finalize,
-                enable_pdl=trtllm_moe_enable_pdl(x_quant.shape[0]),
-                # flashinfer rejects workspace_buffer with do_finalize=False.
-                workspace_buffer=(
-                    None
-                    if defer_finalize
-                    else get_resources().buffers.get(_MXFP4_MOE_WORKSPACE)
-                ),
-            )
-            if defer_finalize:
-                gemm2_out, topk_weights, expanded_idx = result
-                result = FlashInferTrtllmDeferredFinalizeOutput(
-                    gemm2_out=gemm2_out,
-                    expert_weights=topk_weights,
-                    expanded_idx_to_permuted_idx=expanded_idx,
-                    top_k=routed_top_k,
-                )
-                return StandardCombineInput(hidden_states=result)
-            # The finalized kernel writes to its explicit output argument. Do
-            # not propagate the FFI return tensor: some SiTU runner versions
-            # return a distinct wrapper/allocation even though symm_output
-            # contains the published result. Returning the destination makes
-            # the pointer contract explicit for K3's zero-copy latent buffer.
-            return StandardCombineInput(hidden_states=symm_output)
-
-        trtllm_fp4_block_scale_moe(
-            routing_logits=router_logits.to(torch.bfloat16).contiguous(),
-            routing_bias=quant_info.routing_bias,
+        defer_finalize = _deferred_finalize_enabled.get()
+        result = trtllm_fp4_block_scale_routed_moe(
+            topk_ids=routing,
             hidden_states=x_quant,
             hidden_states_scale=x_scale,
-            gemm1_weights=quant_info.w13_weight,
-            gemm1_weights_scale=quant_info.w13_weight_scale,
-            gemm1_bias=None,
-            gemm1_alpha=quant_info.gemm1_alpha,
-            gemm1_beta=quant_info.gemm1_clamp_limit,
-            gemm1_clamp_limit=None,
-            gemm2_weights=quant_info.w2_weight,
-            gemm2_weights_scale=quant_info.w2_weight_scale,
-            gemm2_bias=None,
-            output1_scale_scalar=None,
-            output1_scale_gate_scalar=None,
-            output2_scale_scalar=None,
-            num_experts=quant_info.global_num_experts,
-            top_k=top_k,
-            n_group=topk_output.topk_config.num_expert_group,
-            topk_group=topk_output.topk_config.topk_group,
-            intermediate_size=quant_info.intermediate_size_per_partition,
-            routed_scaling_factor=(
-                topk_output.topk_config.routed_scaling_factor or 1.0
-            ),
-            routing_method_type=RoutingMethodType.DeepSeekV3.value,
-            activation_type=ActivationType.Situ.value,
-            norm_topk_prob=topk_output.topk_config.renormalize,
-            local_expert_offset=quant_info.local_expert_offset,
-            local_num_experts=quant_info.local_num_experts,
+            top_k=routed_top_k,
             tune_max_num_tokens=next_power_of_2(x_quant.shape[0]),
             output=symm_output,
+            do_finalize=not defer_finalize,
             enable_pdl=trtllm_moe_enable_pdl(x_quant.shape[0]),
-            workspace_buffer=get_resources().buffers.get(_MXFP4_MOE_WORKSPACE),
+            # flashinfer rejects workspace_buffer with do_finalize=False.
+            workspace_buffer=(
+                None
+                if defer_finalize
+                else get_resources().buffers.get(_MXFP4_MOE_WORKSPACE)
+            ),
+            **_situ_routed_moe_kwargs(quant_info),
         )
+        if defer_finalize:
+            gemm2_out, topk_weights, expanded_idx = result
+            result = FlashInferTrtllmDeferredFinalizeOutput(
+                gemm2_out=gemm2_out,
+                expert_weights=topk_weights,
+                expanded_idx_to_permuted_idx=expanded_idx,
+                top_k=routed_top_k,
+            )
+            return StandardCombineInput(hidden_states=result)
+        # The finalized kernel writes to its explicit output argument. Do
+        # not propagate the FFI return tensor: some SiTU runner versions
+        # return a distinct wrapper/allocation even though symm_output
+        # contains the published result. Returning the destination makes
+        # the pointer contract explicit for K3's zero-copy latent buffer.
         return StandardCombineInput(hidden_states=symm_output)
 
     from flashinfer import trtllm_fp4_block_scale_moe
@@ -1919,6 +2075,14 @@ class FlashInferTrtllmFp4MoeQuantInfo(MoeQuantInfo):
     gemm1_clamp_limit: Optional[torch.Tensor] = None
 
 
+class Nvfp4RoutedInputPreQuant(NamedTuple):
+    """Pre-quantized NVFP4 routed-MoE activations produced on a side stream."""
+
+    x_q: torch.Tensor
+    x_sf: torch.Tensor
+    ready: torch.cuda.Event
+
+
 class Nvfp4PerTokenInputPreQuant(NamedTuple):
     """``quantize_nvfp4_per_token_input`` of the routed input, made ahead of the
     MoE call. ``ready`` is recorded on the producing stream; the consumer waits on
@@ -1968,6 +2132,8 @@ def quantize_nvfp4_per_token_input(
 def quantize_hidden_states_fp4(
     hidden_states: torch.Tensor,
     input_scale_quant: torch.Tensor,
+    *,
+    enable_pdl: Optional[bool] = None,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """
     Quantize hidden states to FP4 for TRTLLM MoE.
@@ -1986,6 +2152,7 @@ def quantize_hidden_states_fp4(
         16,  # sf_vec_size
         False,  # use_ue8m0
         False,  # is_sf_swizzled_layout
+        enable_pdl=enable_pdl,
     )
 
     seq_len, hidden_size = hidden_states.shape
@@ -2055,6 +2222,8 @@ def fused_experts_none_to_flashinfer_trtllm_fp4(
 
     # Quantize hidden states to FP4
     hidden_states_scale = dispatch_output.hidden_states_scale
+    pre_quant = getattr(dispatch_output, "hidden_states_pre_quant", None)
+    input_ready: Optional[torch.cuda.Event] = None
     per_token_scale = None
     unpadded_hidden_size = hidden_states.shape[-1]
     hidden_pad = 0
@@ -2070,6 +2239,12 @@ def fused_experts_none_to_flashinfer_trtllm_fp4(
         # the dispatcher, so pass them through unchanged.
         hs_fp4 = hidden_states
         hs_scale_linear = hidden_states_scale
+    elif (
+        hidden_pad == 0
+        and not quant_info.use_per_token_activation
+        and isinstance(pre_quant, Nvfp4RoutedInputPreQuant)
+    ):
+        hs_fp4, hs_scale_linear, input_ready = pre_quant
     elif quant_info.use_per_token_activation:
         pre_quant = dispatch_output.hidden_states_pre_quant
         if isinstance(pre_quant, Nvfp4PerTokenInputPreQuant):
@@ -2146,13 +2321,18 @@ def fused_experts_none_to_flashinfer_trtllm_fp4(
             symmetric=hidden_pad == 0,
         )
 
+    routing = (
+        _get_routing_for_flashinfer_routed(topk_output) if use_routed_topk else None
+    )
     # FlashInfer's small-batch finalize sums the top-k outputs in a different order
-    # from its large-batch finalize (flashinfer-ai/flashinfer#8831), so a token's
-    # output would depend on its batch size. In deterministic mode, take the
-    # unsummed outputs and sum them in one fixed order at every batch size. Only
-    # the pre-routed call: its routing weights already carry any routed scaling.
+    # from its large-batch finalize when top_k > 8 (flashinfer-ai/flashinfer#8831;
+    # flashinfer-ai/flashinfer#10182 fixed top_k <= 8), so a token's output would
+    # depend on its batch size. In deterministic mode, take the unsummed outputs
+    # and sum them in one fixed order at every batch size. Only the pre-routed
+    # call: its routing weights already carry any routed scaling.
     finalize_in_order = (
         use_routed_topk
+        and _routing_top_k(routing) > 8
         and not defer_finalize
         and hidden_pad == 0
         and symm_output.dtype == torch.bfloat16
@@ -2163,7 +2343,6 @@ def fused_experts_none_to_flashinfer_trtllm_fp4(
     flashinfer_finalize = not (defer_finalize or finalize_in_order)
 
     if use_routed_topk:
-        routing = _get_routing_for_flashinfer_routed(topk_output)
         moe_kwargs = dict(
             topk_ids=routing,
             routing_bias=None,
@@ -2197,6 +2376,8 @@ def fused_experts_none_to_flashinfer_trtllm_fp4(
             enable_pdl=trtllm_moe_enable_pdl(hs_fp4.shape[0]),
         )
         moe_kwargs["output"] = symm_output
+        if input_ready is not None:
+            torch.cuda.current_stream().wait_event(input_ready)
         result = trtllm_fp4_block_scale_routed_moe(**moe_kwargs)
         if defer_finalize:
             result = _make_deferred_finalize_output(
@@ -2254,7 +2435,8 @@ def fused_experts_none_to_flashinfer_trtllm_fp4(
             enable_pdl=trtllm_moe_enable_pdl(hs_fp4.shape[0]),
         )
         moe_kwargs["output"] = symm_output
-
+        if input_ready is not None:
+            torch.cuda.current_stream().wait_event(input_ready)
         result = trtllm_fp4_block_scale_moe(**moe_kwargs)
         if defer_finalize:
             result = _make_deferred_finalize_output(result, top_k=topk_config.top_k)
