@@ -976,6 +976,7 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
             # A decode with a staging buffer expects every TP-up room staged.
             and not peer.staging_base_ptr
             and not peer.staging_total_size
+            and not tp_up_gather.direct_kv_pin_cap_reached()
         )
 
     def _state_stride_mismatch(

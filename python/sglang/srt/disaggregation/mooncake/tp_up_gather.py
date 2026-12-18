@@ -26,6 +26,9 @@ STATE_SCRATCH_MIN_BYTES = 64 << 20
 # Scratch one direct KV gather fills before it sends, so a long prompt needs a
 # bounded scratch. Measured on GB300 (Muse Spark PD); retune freely.
 DIRECT_KV_BATCH_BYTES = 128 << 20
+# Pinned scratch at which TP-up KV takes the per-token path;
+# each failed direct write pins a batch scratch. Arbitrary; retune freely.
+DIRECT_KV_MAX_PINNED_BYTES = 8 * DIRECT_KV_BATCH_BYTES
 # Fresh RDMA scratch allocations tried before giving up on stale overlaps.
 _MAX_SCRATCH_ALLOCATIONS = 4
 
@@ -68,6 +71,17 @@ def _pin(scratch, reason: str) -> None:
         count,
         total / 2**20,
     )
+    if total - scratch.get_size() < DIRECT_KV_MAX_PINNED_BYTES <= total:
+        logger.warning(
+            "TP-up gather pinned %.0f MB; TP-up KV now takes the per-token path",
+            total / 2**20,
+        )
+
+
+def direct_kv_pin_cap_reached() -> bool:
+    with _PINNED_SCRATCH_LOCK:
+        total = sum(s.get_size() for s in _PINNED_SCRATCH)
+    return total >= DIRECT_KV_MAX_PINNED_BYTES
 
 
 class StateSendFailure(enum.IntEnum):

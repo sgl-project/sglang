@@ -3046,6 +3046,37 @@ class TestHeteroTpSwaStateTransfer(CustomTestCase):
                     )
                     self.assertEqual(prefill._writes_kv_direct_to(peer), direct)
 
+    def test_failed_direct_kv_writes_stop_at_the_pinned_scratch_cap(self):
+        """A failed write pins its scratch for the process lifetime;
+        once failures pin the cap, later TP-up KV takes the per-token path."""
+        prefill = self._direct_kv_prefill(
+            src_rank=0, prefill_tp=1, total_heads=4, src_ptrs=[0], src_item=64
+        )
+        prefill._tp_up_direct_write = True
+        prefill._gathers_tp_up_state = True
+        prefill.is_mla_backend = prefill.is_hybrid_mla_backend = False
+        peer = SimpleNamespace(
+            dst_attn_tp_size=2, staging_base_ptr=0, staging_total_size=0
+        )
+        pool = tp_up_gather.GatherScratchPool(engine=Mock(), gpu_id=0)
+        batch = tp_up_gather.DIRECT_KV_BATCH_BYTES
+        with (
+            get_context().override_server_args(enable_unified_memory=False),
+            patch.object(tp_up_gather, "_PINNED_SCRATCH", []),
+        ):
+            pinned = 0
+            while pinned < tp_up_gather.DIRECT_KV_MAX_PINNED_BYTES:
+                self.assertTrue(prefill._writes_kv_direct_to(peer))
+                scratch = SimpleNamespace(
+                    get_ptr=lambda p=pinned: p, get_size=lambda: batch
+                )
+                self.assertEqual(
+                    pool.send("decode", scratch, [(0, 0, 1)], Mock(return_value=-1)),
+                    -1,
+                )
+                pinned += batch
+            self.assertFalse(prefill._writes_kv_direct_to(peer))
+
     def test_direct_tp_up_kv_write_failure_modes(self):
         """An unsupported layout takes the per-token path, a local gather error
         or a page-count mismatch fails only the request, and a sticky CUDA fault
