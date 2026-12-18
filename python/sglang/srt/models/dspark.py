@@ -180,19 +180,6 @@ def _lm_head_route(
     return _LmHeadRoute.DENSE
 
 
-def lm_head_logits_dtype(
-    lm_head: nn.Module, *, hidden_dtype: torch.dtype, hidden_device: torch.device
-) -> Optional[torch.dtype]:
-    """The dtype project_through_lm_head returns for non-empty hidden rows (zero
-    rows always take the dense matmul); None for a quant method's apply, whose
-    output dtype is not established."""
-    route = _lm_head_route(lm_head, hidden_device=hidden_device, has_rows=True)
-    if route is _LmHeadRoute.QUANT:
-        return None
-    # _fp8_lm_head_matmul and _mxfp8_lm_head_matmul cast back to the hidden dtype.
-    return lm_head.weight.dtype if route is _LmHeadRoute.DENSE else hidden_dtype
-
-
 def project_through_lm_head(hidden: torch.Tensor, lm_head: nn.Module) -> torch.Tensor:
     """Project draft hidden states through the target head; a quantized head
     stores `weight` packed, so it needs its own kernel instead of a matmul."""
@@ -773,12 +760,7 @@ class DSparkDraftMixin:
         elif not _markov_w2_shard_layout_fits(lm_head.shard_indices):
             reason = "added vocab rows or a non-4-aligned vocab shard"
         else:
-            logits_dtype = lm_head_logits_dtype(
-                lm_head,
-                hidden_dtype=self._backbone_hidden_dtype(),
-                hidden_device=self.markov_head.markov_w1.weight.device,
-            )
-            reason = "a quantized lm_head whose logits dtype is not established"
+            logits_dtype, reason = self._lm_head_logits_dtype(lm_head)
         if logits_dtype is None:
             log_info_on_rank0(
                 logger,
@@ -786,12 +768,33 @@ class DSparkDraftMixin:
             )
         return logits_dtype
 
-    def _backbone_hidden_dtype(self) -> torch.dtype:
-        # forward() feeds the backbone embed_tokens output, cast to
-        # _embed_cast_dtype when configure_embed_dtype set one.
-        if self._embed_cast_dtype is not None:
-            return self._embed_cast_dtype
-        return self.embed_tokens.weight.dtype
+    def _lm_head_logits_dtype(
+        self, lm_head: nn.Module
+    ) -> Tuple[Optional[torch.dtype], str]:
+        """The dtype project_through_lm_head returns for non-empty hidden rows, or
+        None and the reason it is not established."""
+        route = _lm_head_route(
+            lm_head,
+            hidden_device=self.markov_head.markov_w1.weight.device,
+            has_rows=True,
+        )
+        if route is _LmHeadRoute.QUANT:
+            return None, "a quantized lm_head whose logits dtype is not established"
+        if route is _LmHeadRoute.DENSE:
+            return lm_head.weight.dtype, ""
+        # _fp8_lm_head_matmul and _mxfp8_lm_head_matmul cast back to the hidden dtype.
+        hidden_dtype = self._backbone_activation_dtype()
+        if hidden_dtype is None:
+            return None, "an fp8/mxfp8 lm_head without an established hidden dtype"
+        return hidden_dtype, ""
+
+    def _backbone_activation_dtype(self) -> Optional[torch.dtype]:
+        # forward() casts the embed_tokens output to layers[0].input_layernorm's
+        # dtype when they differ (configure_embed_dtype), so the backbone input
+        # runs in that norm's dtype, which stands in for the backbone output dtype.
+        # Without that norm nothing ties the embedding storage dtype to activations.
+        norm = getattr(self.layers[0], "input_layernorm", None) if self.layers else None
+        return None if norm is None else norm.weight.dtype
 
     def forward_embed(self, input_ids: torch.Tensor) -> torch.Tensor:
         # Embeds with the shared target embedding INSIDE the draft graph

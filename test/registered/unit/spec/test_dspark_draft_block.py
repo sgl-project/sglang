@@ -349,6 +349,7 @@ class TestDSparkDraftModelVocabParallelHip(CustomTestCase):
         draft_cls=DSparkDraftModel,
         hidden_size=4,
         markov_dtype=None,
+        with_input_layernorm=True,
     ):
         """markov_dtype None casts the whole draft to bf16; otherwise only the
         Markov head moves, and the backbone keeps the default (fp32) dtype."""
@@ -363,6 +364,8 @@ class TestDSparkDraftModelVocabParallelHip(CustomTestCase):
         with patch.object(draft_cls, "decoder_layer_cls") as layer_cls:
             layer_cls.return_value = torch.nn.Module()
             layer_cls.return_value.self_attn = torch.nn.Identity()
+            if with_input_layernorm:
+                layer_cls.return_value.input_layernorm = torch.nn.LayerNorm(hidden_size)
             draft = draft_cls(config)
         if markov_dtype is None:
             return draft.to(torch.bfloat16)
@@ -502,46 +505,46 @@ class TestDSparkDraftModelVocabParallelHip(CustomTestCase):
         self.assertIsNone(draft.markov_head.vocab_shard)
         self.assertIs(draft._base_logits_gatherer, _MULTIMEM)
 
+    def _attach_dtype_case(self, *, spec, weight_dtype, embed_dtype, norm_dtype):
+        draft = self._make_stub_draft(
+            vocab_size=16, hidden_size=16, markov_dtype=torch.bfloat16
+        )
+        draft.layers[0].input_layernorm.to(norm_dtype)
+        lm_head = self._make_stub_lm_head(
+            rank=1,
+            tp_size=2,
+            org_vocab_size=16,
+            org_per_rank=8,
+            weight_dtype=weight_dtype,
+            hidden_size=16,
+        )
+        gather_dtypes = self._attach(draft, lm_head, spec=spec, embed_dtype=embed_dtype)
+        return draft, lm_head, gather_dtypes
+
     def test_tp_shard_gather_dtype_matches_real_step_logits(self):
         """The W2 gather carries base_logits + bias, so its dtype must be the
-        promotion of the real projection and bias dtypes. The backbone hidden
-        dtype is the embedding's, set by the test independently of the draft."""
+        promotion of the real projection and bias dtypes. forward() runs the
+        backbone in layers[0].input_layernorm's dtype, set here by the test."""
         fp8_spec = SimpleNamespace(speculative_dspark_lm_head_dtype="fp8")
-        # name: (spec, lm_head weight dtype, hidden dtype, expected gather dtype)
+        f32, bf16 = torch.float32, torch.bfloat16
+        # name: (spec, lm_head weight, embedding, input_layernorm = hidden, expected)
         cases = {
             # The fp8 lm_head matmul returns the hidden dtype.
-            "fp8_fp32_hidden": (fp8_spec, torch.bfloat16, torch.float32, torch.float32),
-            "fp8_bf16_hidden": (
-                fp8_spec,
-                torch.bfloat16,
-                torch.bfloat16,
-                torch.bfloat16,
-            ),
+            "fp8_fp32_hidden": (fp8_spec, bf16, f32, f32, f32),
+            "fp8_bf16_hidden": (fp8_spec, bf16, bf16, bf16, bf16),
+            # fp32 embedding storage is cast to the bf16 norm dtype before layer 0.
+            "fp8_embed_cast": (fp8_spec, bf16, f32, bf16, bf16),
             # The dense matmul returns the weight dtype, whatever the hidden dtype.
-            "dense_fp32_hidden": (
-                _DENSE_LM_HEAD_SPEC,
-                torch.bfloat16,
-                torch.float32,
-                torch.bfloat16,
-            ),
+            "dense_fp32_hidden": (_DENSE_LM_HEAD_SPEC, bf16, f32, f32, bf16),
         }
-        for name, (spec, weight_dtype, hidden_dtype, expected) in cases.items():
+        for name, (spec, weight, embed, hidden_dtype, expected) in cases.items():
             with self.subTest(name):
-                draft = self._make_stub_draft(
-                    vocab_size=16, hidden_size=16, markov_dtype=torch.bfloat16
+                draft, lm_head, gather_dtypes = self._attach_dtype_case(
+                    spec=spec,
+                    weight_dtype=weight,
+                    embed_dtype=embed,
+                    norm_dtype=hidden_dtype,
                 )
-                lm_head = self._make_stub_lm_head(
-                    rank=1,
-                    tp_size=2,
-                    org_vocab_size=16,
-                    org_per_rank=8,
-                    weight_dtype=weight_dtype,
-                    hidden_size=16,
-                )
-                gather_dtypes = self._attach(
-                    draft, lm_head, spec=spec, embed_dtype=hidden_dtype
-                )
-
                 # CPU _scaled_mm takes per-tensor scales only, so project one vocab row.
                 one_row_head = SimpleNamespace(
                     quant_method=None, weight=lm_head.weight[:1]
@@ -555,6 +558,23 @@ class TestDSparkDraftModelVocabParallelHip(CustomTestCase):
                 real_dtype = torch.promote_types(logits.dtype, bias.dtype)
                 self.assertEqual(real_dtype, expected)
                 self.assertEqual(gather_dtypes, [expected])
+
+    def test_fp8_lm_head_without_input_layernorm_falls_back(self):
+        """Without layers[0].input_layernorm the embedding storage dtype says
+        nothing about the hidden dtype the fp8 lm_head matmul returns."""
+        draft = self._make_stub_draft(
+            vocab_size=16,
+            hidden_size=16,
+            markov_dtype=torch.bfloat16,
+            with_input_layernorm=False,
+        )
+        lm_head = self._make_stub_lm_head(
+            rank=1, tp_size=2, org_vocab_size=16, org_per_rank=8, hidden_size=16
+        )
+        fp8_spec = SimpleNamespace(speculative_dspark_lm_head_dtype="fp8")
+        self.assertEqual(self._attach(draft, lm_head, spec=fp8_spec), [])
+        self.assertIsNone(draft.markov_head.vocab_shard)
+        self.assertIs(draft._base_logits_gatherer, _MULTIMEM)
 
     def test_reattach_drops_previous_layout(self):
         draft = self._make_stub_draft(vocab_size=12)
