@@ -82,6 +82,48 @@ def test_qwen4_hc_mix_eager_rebind(inputs):
     assert torch.equal(b, ref[8:16])
 
 
+@pytest.mark.parametrize("rows, num_streams", [(8, 2), (24, 4)])
+def test_qwen4_hc_mix_multi_stream(inputs, monkeypatch, rows, num_streams):
+    x, layer = inputs
+    # Make a non-default stream the first caller, independent of test order.
+    monkeypatch.setattr(hc_mix, "_sm90_eager_owner", {}, raising=False)
+    current = torch.cuda.current_stream()
+    streams = [torch.cuda.Stream() for _ in range(num_streams)]
+    owner = streams[0]
+    inputs_by_stream = [x[i : i + rows].clone() for i in range(num_streams)]
+    persistent = hc_mix._sm90_eager
+    calls = []
+
+    def checked_launch(*args):
+        # Fail before a second grid can deadlock on shared barrier counters.
+        assert torch.cuda.current_stream() == owner
+        calls.append(args[-1])
+        return persistent(*args)
+
+    monkeypatch.setattr(hc_mix, "_sm90_eager", checked_launch)
+    owner.wait_stream(current)
+    with torch.cuda.stream(owner):
+        reference = _mix(layer, x[:32]).clone()
+    assert len(calls) == 1
+    assert calls[0] is not hc_mix._get_counters(x.device)
+
+    for stream in streams:
+        stream.wait_stream(current)
+    outputs = []
+    for step in range(4):
+        for i, stream in enumerate(streams):
+            slot = (i + step) % num_streams
+            with torch.cuda.stream(stream):
+                outputs.append((slot, _mix(layer, inputs_by_stream[slot])))
+
+    for stream in streams:
+        current.wait_stream(stream)
+    assert len(calls) == 5
+    assert all(counters is calls[0] for counters in calls)
+    for slot, out in outputs:
+        assert torch.equal(out, reference[slot : slot + rows])
+
+
 def test_qwen4_hc_mix_dispatch_limits(inputs, monkeypatch):
     x, layer = inputs
     down = layer.input_mix_weight_down.weight

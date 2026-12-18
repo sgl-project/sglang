@@ -10,6 +10,7 @@ from __future__ import annotations
 import torch
 import triton
 import triton.language as tl
+from triton.runtime import driver
 
 from sglang.kernels.arch import current_arch
 from sglang.kernels.ops.diffusion.common.fast_launch import replay_launches
@@ -80,7 +81,9 @@ def _sm90_mix_up(hidden, up, x, out, rows, M: tl.constexpr):
     tl.store(out + m[:, None] * 2048 + j[None, :], mixed, mask=m[:, None] < rows)
 
 
-def _sm90_mix(x: torch.Tensor, down: torch.Tensor, up: torch.Tensor) -> torch.Tensor:
+def _sm90_mix(
+    x: torch.Tensor, down: torch.Tensor, up: torch.Tensor
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
     rows = x.shape[0]
     m = 16 if rows <= 16 else 32
     n = 32 if m == 16 else 64
@@ -90,7 +93,11 @@ def _sm90_mix(x: torch.Tensor, down: torch.Tensor, up: torch.Tensor) -> torch.Te
     _sm90_mix_down[(32, 256 // n)](x, down, parts, rows, m, n, num_warps=m // 8)
     _sm90_mix_activate[(m * 4,)](parts, hidden, m, num_warps=8)
     _sm90_mix_up[(64,)](hidden, up, x, out, rows, m, num_warps=8)
-    return out
+    # Launch replay must rebind both scratch buffers on every call.
+    return out, parts, hidden
+
+
+_sm90_mix_other_stream = replay_launches(_sm90_mix)
 
 
 @triton.jit
@@ -239,6 +246,7 @@ def _hc_mix_persistent_kernel(
 
 
 _counters_cache = {}
+_sm90_eager_owner = {}
 
 
 def _get_counters(device: torch.device) -> torch.Tensor:
@@ -306,11 +314,27 @@ def fused_hc_mix(
         and hs == 2048
         and _sm90_mix_supported(hyper_input_normed, w_down, w_up)
     ):
-        # Three launches lower GPU time when captured together. Use one
-        # persistent launch in eager mode to limit host dispatch overhead.
+        # Captured work and non-owner streams use per-call scratch. Only
+        # one stream may run the persistent kernel with these grid barriers.
         if torch.cuda.is_current_stream_capturing():
-            return _sm90_mix(hyper_input_normed, w_down, w_up)
-        counters = _get_counters(hyper_input_normed.device)
+            return _sm90_mix(hyper_input_normed, w_down, w_up)[0]
+        device = hyper_input_normed.device
+        owner = _sm90_eager_owner.get(device)
+        if owner is None:
+            stream = torch.cuda.current_stream(device)
+            # Keep a private counter buffer on a single stream for the lifetime
+            # of the specialization, even if two host threads initialize it.
+            owner = _sm90_eager_owner.setdefault(
+                device,
+                (
+                    stream,
+                    torch.zeros(3, dtype=torch.int32, device=device),
+                    driver.active.get_current_stream,
+                ),
+            )
+        owner_stream, counters, current_stream = owner
+        if current_stream(device.index) != owner_stream.cuda_stream:
+            return _sm90_mix_other_stream(hyper_input_normed, w_down, w_up)[0]
         return _sm90_eager(hyper_input_normed, w_down, w_up, counters)[0]
     lowrank = w_down.shape[0]
     rows_pad = 16
