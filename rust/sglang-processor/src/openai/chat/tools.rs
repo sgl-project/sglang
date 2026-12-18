@@ -167,6 +167,10 @@ pub(super) enum ToolConstraint {
 }
 
 impl RequestTools {
+    pub(super) fn is_auto(&self) -> bool {
+        self.choice == ToolChoice::Auto
+    }
+
     /// `None` when the request has no tools or `tool_choice` turns them off.
     pub(super) fn parse(raw: &Map<String, Value>) -> Result<Option<Self>, Unsupported> {
         let choice = ToolChoice::parse(raw.get("tool_choice"))?;

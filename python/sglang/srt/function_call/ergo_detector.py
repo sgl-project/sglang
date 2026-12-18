@@ -27,6 +27,9 @@ class ErgoDetector(BaseFormatDetector):
 
     has_tool_call = detect_and_parse = structure_info = _no_text
 
+    def supports_json_answer_or_tools(self) -> bool:
+        return False
+
     def get_auto_tool_call_structural_tag(
         self, tools=None, thinking_mode=False, parallel_tool_calls=True
     ):

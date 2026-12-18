@@ -5778,5 +5778,218 @@ class KimiK3ThinkingTestCase(unittest.TestCase):
                 self.assertIn("invalid thinking", self.chat._validate_request(request))
 
 
+class AutoToolsJsonResponseFormatTestCase(unittest.TestCase):
+    TOOL = {
+        "type": "function",
+        "function": {
+            "name": "list_files",
+            "parameters": {
+                "type": "object",
+                "properties": {"path": {"type": "string"}},
+                "required": ["path"],
+            },
+        },
+    }
+    RESPONSE_FORMAT = {
+        "type": "json_schema",
+        "json_schema": {
+            "name": "files",
+            "schema": {
+                "type": "object",
+                "properties": {
+                    "count": {"type": "integer"},
+                    "note": {"type": "string"},
+                },
+                "required": ["count"],
+                "additionalProperties": False,
+            },
+        },
+    }
+
+    def _make_chat(
+        self, tool_call_parser, *, grammar_backend="xgrammar", reasoning_parser=None
+    ):
+        reset_context()
+        self.addCleanup(reset_context)
+        init_parser = None if tool_call_parser == "deepseekv41" else tool_call_parser
+        publish(
+            ServerArgs(
+                model_path="dummy",
+                tool_call_parser=init_parser,
+                reasoning_parser=reasoning_parser,
+                grammar_backend=grammar_backend,
+                default_chat_template_kwargs=None,
+            ),
+            role="tokenizer",
+        )
+        tm = _MockTokenizerManager()
+        tm.server_args.tool_call_parser = init_parser
+        tm.server_args.reasoning_parser = reasoning_parser
+        tm.server_args.grammar_backend = grammar_backend
+        tm.chat_template_name = None
+        tm.tokenizer.apply_chat_template = Mock(return_value="prompt")
+        tm.tokenizer.get_vocab = Mock(return_value={})
+        template_manager = _MockTemplateManager()
+        template_manager.chat_template_name = None
+        template_manager.jinja_template_content_format = "string"
+        chat = OpenAIServingChat(tm, template_manager)
+        chat.tool_call_parser = tool_call_parser
+        chat.reasoning_parser = reasoning_parser
+        if tool_call_parser == "kimi_k3":
+            _use_chat_encoding(chat, "kimi_k3")
+            tm.tokenizer.apply_chat_template = Mock(return_value=[1, 2, 3])
+        return chat
+
+    def test_standard_parsers_compose_or_structural_tag_for_auto_tools_and_json_schema(
+        self,
+    ):
+        for parser_name in ("glm47", "deepseekv41", "qwen3_coder", "hermes", "kimi_k3"):
+            with self.subTest(parser=parser_name):
+                chat = self._make_chat(parser_name)
+                req = ChatCompletionRequest(
+                    model="x",
+                    messages=[{"role": "user", "content": "list /tmp"}],
+                    tools=[self.TOOL],
+                    tool_choice="auto",
+                    response_format=self.RESPONSE_FORMAT,
+                )
+                adapted, _ = chat._convert_to_internal_request(req)
+                sp = adapted.sampling_params
+                self.assertNotIn("json_schema", sp)
+                self.assertIn("structural_tag", sp)
+                tag = json.loads(sp["structural_tag"])
+                self.assertEqual(tag["format"]["type"], "or")
+
+    def test_fallback_for_ambiguous_parser_non_xgrammar_and_required_conflict(self):
+        for parser_name, backend in (
+            ("llama3", "xgrammar"),
+            ("deepseekv31", "xgrammar"),
+            ("mistral", "xgrammar"),
+            ("hermes", "llguidance"),
+        ):
+            with self.subTest(parser=parser_name, backend=backend):
+                chat = self._make_chat(parser_name, grammar_backend=backend)
+                req = ChatCompletionRequest(
+                    model="x",
+                    messages=[{"role": "user", "content": "list /tmp"}],
+                    tools=[self.TOOL],
+                    tool_choice="auto",
+                    response_format=self.RESPONSE_FORMAT,
+                )
+                adapted, _ = chat._convert_to_internal_request(req)
+                self.assertIn("json_schema", adapted.sampling_params)
+                self.assertNotIn("structural_tag", adapted.sampling_params)
+
+        chat = self._make_chat("hermes")
+        req_required = ChatCompletionRequest(
+            model="x",
+            messages=[{"role": "user", "content": "list /tmp"}],
+            tools=[self.TOOL],
+            tool_choice="required",
+            response_format=self.RESPONSE_FORMAT,
+        )
+        with self.assertRaises(ValueError):
+            chat._convert_to_internal_request(req_required)
+
+    def test_quoted_tool_tag_in_json_answer_stays_content_non_stream_and_stream(self):
+        chat = self._make_chat("glm47")
+        req = ChatCompletionRequest(
+            model="x",
+            messages=[{"role": "user", "content": "summarize"}],
+            tools=[self.TOOL],
+            tool_choice="auto",
+            response_format=self.RESPONSE_FORMAT,
+        )
+        chat._convert_to_internal_request(req)
+        self.assertTrue(req._answer_or_tools_constrained)
+        payload = '{"count": 1, "note": "<tool_call>list_files<arg_key>path</arg_key><arg_value>/tmp</arg_value></tool_call>"}'
+
+        calls, text, _ = chat._process_tool_calls(
+            payload,
+            req.tools,
+            {"type": "stop", "matched": None},
+            "auto",
+            answer_or_tools=req._answer_or_tools_constrained,
+        )
+        self.assertIsNone(calls)
+        self.assertEqual(text, payload)
+
+        parser = FunctionCallParser(req.tools, "glm47", answer_or_tools=True)
+        out_text = ""
+        out_calls = []
+        for piece in (
+            "  ",
+            '{"count": 1, "note": "',
+            "<tool_call>list_files<arg_key>path</arg_key>",
+            "<arg_value>/tmp</arg_value></tool_call>",
+            '"}',
+        ):
+            for normal, seg_calls in parser.parse_stream_segments(piece):
+                out_text += normal
+                out_calls.extend(seg_calls)
+        end_text, end_calls = parser.parse_stream_end()
+        out_text += end_text
+        out_calls.extend(end_calls)
+        self.assertEqual(out_calls, [])
+        self.assertEqual(out_text, "  " + payload)
+
+    def test_kimik3_answer_stream_and_non_stream_strip_outer_markers(self):
+        tools = [Tool(**self.TOOL)]
+        payload = '{"count": 1, "note": "<|open|>tools<|sep|>"}'
+        framed = f"<|open|>response<|sep|>{payload}<|close|>response<|sep|><|close|>message<|sep|>"
+        # Non-streaming without --reasoning-parser kimi_k3
+        parser = FunctionCallParser(tools, "kimi_k3", answer_or_tools=True)
+        self.assertFalse(parser.has_tool_call(framed))
+        self.assertEqual(parser.strip_answer_outer_markers(framed), payload)
+        # Streaming split across marker boundaries without --reasoning-parser kimi_k3
+        for chunks in (
+            list(framed),
+            [
+                "<|open|>resp",
+                'onse<|sep|>{"count": 1, ',
+                '"note": "<|open|>tools<|sep|>"}<|clo',
+                "se|>response<|s",
+                "ep|><|close|>mes",
+                "sage<|sep|>",
+            ],
+            [payload],  # Already stripped upstream by --reasoning-parser kimi_k3
+        ):
+            with self.subTest(chunks=len(chunks)):
+                sp = FunctionCallParser(tools, "kimi_k3", answer_or_tools=True)
+                out_text, out_calls = "", []
+                for piece in chunks:
+                    for normal, seg_calls in sp.parse_stream_segments(piece):
+                        out_text += normal
+                        out_calls.extend(seg_calls)
+                end_text, end_calls = sp.parse_stream_end()
+                out_text += end_text
+                out_calls.extend(end_calls)
+                self.assertEqual(out_calls, [])
+                self.assertEqual(out_text, payload)
+
+    def test_or_grammar_accepts_post_think_leading_whitespace_before_json(self):
+        import xgrammar as xgr
+        from xgrammar.testing import _is_grammar_accept_string
+
+        tools = [Tool(**self.TOOL)]
+        schema = json.dumps(
+            {
+                "type": "object",
+                "properties": {"sum": {"type": "integer"}},
+                "required": ["sum"],
+                "additionalProperties": False,
+            }
+        )
+        for parser_name in ("hermes", "glm47"):
+            with self.subTest(parser=parser_name):
+                parser = FunctionCallParser(tools, parser_name)
+                kind, tag = parser.get_answer_structure_constraint(schema)
+                self.assertEqual(kind, "structural_tag")
+                grammar = xgr.Grammar.from_structural_tag(tag)
+                self.assertTrue(_is_grammar_accept_string(grammar, '{"sum": 42}'))
+                self.assertTrue(_is_grammar_accept_string(grammar, '\n\n{"sum": 42}'))
+                self.assertFalse(_is_grammar_accept_string(grammar, "\n\nHello world"))
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)
