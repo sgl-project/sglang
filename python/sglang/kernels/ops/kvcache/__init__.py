@@ -11,7 +11,7 @@ from typing import TYPE_CHECKING, Optional
 
 from sglang.kernels.registry import register_op
 from sglang.kernels.selector import get_kernel
-from sglang.kernels.spec import KernelBackend
+from sglang.kernels.spec import CUDA_ONLY, KernelBackend
 
 if TYPE_CHECKING:
     import torch
@@ -74,3 +74,13 @@ register_op(
     KernelBackend.TRITON,
     module="dsv4_fp4_index_k_cache",
 )
+
+# SM90 NVFP4 page layout (read by attention.sm90_nvfp4_paged_decode): writer and gather.
+for _fn in ("store_pages", "gather_pages"):
+    register_op(
+        f"kvcache.sm90_nvfp4_{_fn}",
+        KernelBackend.JIT,
+        CUDA_ONLY,
+        target=f"sglang.kernels.ops.kvcache.sm90_nvfp4_pages:{_fn}",
+    )
+del _fn
