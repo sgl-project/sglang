@@ -109,8 +109,8 @@ def parse_arguments(json_value):
             return json_value, False
 
 
-def _convert_param_value(key: str, val_text: str, props: dict) -> object:
-    arg_type = infer_type_from_json_schema(props.get(key, {}))
+def _convert_param_value(val_text: str, schema: dict) -> object:
+    arg_type = infer_type_from_json_schema(schema)
     if arg_type is None or arg_type == "string":
         return val_text
     parsed_val, _ = parse_arguments(val_text)
@@ -142,6 +142,11 @@ def _parse_function_block(
     )
     props = get_schema_properties(params)
     required = set(params.get("required") or ())
+    # Without matching patterns we cannot tell which keys are additional.
+    additional = (
+        None if params.get("patternProperties") else params.get("additionalProperties")
+    )
+    extra_schema = additional if isinstance(additional, dict) else {}
     decoded = _decoded_xml_params(text[start:end_pos])
     pos_in_body = pos
 
@@ -167,7 +172,10 @@ def _parse_function_block(
                 )
                 continue
 
-            if props and key not in props and key not in required:
+            if key not in props and (
+                additional is False
+                or (additional is None and props and key not in required)
+            ):
                 logger.warning(
                     "Ignoring unknown param '%s' in tool call '%s'",
                     key,
@@ -176,7 +184,9 @@ def _parse_function_block(
                 continue
 
             val_text = _parameter_text(val_text, decoded.get(key))
-            arguments[key] = _convert_param_value(key, val_text, props)
+            arguments[key] = _convert_param_value(
+                val_text, props.get(key, extra_schema)
+            )
             continue
 
         if text.startswith(PARAM_OPEN, pos_in_body):
@@ -203,8 +213,8 @@ def _parse_function_block(
 class MiniCPM5Detector(BaseFormatDetector):
     """
     MiniCPM <function>/<param> tool calls scanned in order: a </function>
-    inside CDATA does not close the call, unknown params are dropped, and
-    calls missing a required param are dropped.
+    inside CDATA does not close the call. Explicit additionalProperties controls
+    extra params. Calls missing a required param are dropped.
 
     Expected format example (multiple calls allowed):
       <function name="get_weather"><param name="city">北京</param><param name="date">2024-06-27</param></function>
