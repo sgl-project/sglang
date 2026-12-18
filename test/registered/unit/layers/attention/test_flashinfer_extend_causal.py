@@ -28,10 +28,16 @@ _SPECULATIVE = (
 )
 
 
+class _FlashInferMaskState(FlashInferAttnBackend):
+    """Only the state the mask and plan decisions read; the real constructor
+    builds FlashInfer workspaces and wrappers on the GPU."""
+
+    def __init__(self, *, allow_bidirectional: bool):
+        self.allow_bidirectional_attention_in_extend = allow_bidirectional
+
+
 def _backend(*, allow_bidirectional: bool):
-    backend = FlashInferAttnBackend.__new__(FlashInferAttnBackend)
-    backend.allow_bidirectional_attention_in_extend = allow_bidirectional
-    return backend
+    return _FlashInferMaskState(allow_bidirectional=allow_bidirectional)
 
 
 def _gate(
@@ -363,16 +369,24 @@ class TestFlashInferWindowLayerForward(CustomTestCase):
         )
 
 
+class _TRTLLMMaskState(TRTLLMHAAttnBackend):
+    """Only the state the bidirectional mask decisions read; the real
+    constructor sizes TRT-LLM workspaces on the GPU."""
+
+    def __init__(self, *, fits: bool, plan, allow_bidirectional: bool):
+        self.allow_bidirectional_attention_in_extend = allow_bidirectional
+        self.bidirectional_window_size = 511
+        self.forward_metadata = trtllm_mha_backend.TRTLLMMHAMetadata(
+            bidirectional_window_fits=fits, bidirectional_window_wrapper=plan
+        )
+
+
 class TestTRTLLMBidirectionalWindow(CustomTestCase):
     @staticmethod
     def _backend(*, fits: bool, plan=None, allow_bidirectional=True):
-        backend = TRTLLMHAAttnBackend.__new__(TRTLLMHAAttnBackend)
-        backend.allow_bidirectional_attention_in_extend = allow_bidirectional
-        backend.bidirectional_window_size = 511
-        backend.forward_metadata = trtllm_mha_backend.TRTLLMMHAMetadata(
-            bidirectional_window_fits=fits, bidirectional_window_wrapper=plan
+        return _TRTLLMMaskState(
+            fits=fits, plan=plan, allow_bidirectional=allow_bidirectional
         )
-        return backend
 
     def test_window_layer_is_bidirectional_when_every_request_fits(self):
         """TRT-LLM prefill ran EmbeddingGemma's local layers causally, so on a
