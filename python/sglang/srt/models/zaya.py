@@ -1691,6 +1691,8 @@ class ZayaForCausalLM(nn.Module):
         self.logits_processor = _ZayaLogitsProcessor(config)
         self._loaded_expert_ids: dict[str, set[int]] = {}
         self._loaded_tidar_params: set[str] = set()
+        self._loaded_params: Optional[set[str]] = None
+        self._seen_ckpt_keys: Optional[set[str]] = None
 
     def get_attention_sliding_window_size(self) -> Optional[int]:
         return self.config.get_attention_sliding_window_size()
@@ -1766,8 +1768,25 @@ class ZayaForCausalLM(nn.Module):
     )
 
     def is_unused_checkpoint_weight(self, name: str) -> bool:
-        # AR-only checkpoints may package the draft heads in a separate shard.
-        return self.diffusion_output_layer is None and name in self._TIDAR_HEAD_PARAMS
+        # AR-only checkpoints or non-final PP stages skip dedicated draft-head shards.
+        return name in self._TIDAR_HEAD_PARAMS and (
+            not self.config.has_tidar_heads or not self.pp_group.is_last_rank
+        )
+
+    @property
+    def tracks_skipped_checkpoint_weights(self) -> bool:
+        return (
+            self.pp_group.world_size > 1
+            and self.config.has_tidar_heads
+            and not self.pp_group.is_last_rank
+        )
+
+    def record_skipped_checkpoint_weights(self, names: Iterable[str]) -> None:
+        """Record header-verified skipped draft-head keys during a full PP load."""
+        if self._seen_ckpt_keys is not None:
+            for name in names:
+                if name in self._TIDAR_HEAD_PARAMS:
+                    self._seen_ckpt_keys.add(name)
 
     @staticmethod
     def _validate_expert_tensor(
@@ -2000,138 +2019,315 @@ class ZayaForCausalLM(nn.Module):
             return
         self._validate_param_shape(ckpt_name, param, loaded_weight)
 
-    def load_weights(self, weights: Iterable[tuple[str, torch.Tensor]]) -> set[str]:
-        is_sequence = isinstance(weights, (list, tuple))
-        if self.config.checkpoint_format == "native":
-            weights = _native_weights_to_legacy(
-                weights,
-                num_native_layers=self.config.num_hidden_layers // 2,
-                num_experts=self.config.num_experts,
-            )
-            if is_sequence:
-                weights = list(weights)
-
-        params_dict = dict(self.named_parameters())
-        buffers_dict = dict(self.named_buffers())
-        for key, buf in buffers_dict.items():
-            params_dict.setdefault(key, buf)
-
-        fused_moe_modules: dict[str, nn.Module] = {}
-        for name, module in self.named_modules():
-            if isinstance(module, ZayaBlock):
-                fused_moe_modules[f"{name}.experts"] = module.experts
-
-        loaded_params: set[str] = set()
-        expected_experts = int(self.config.num_experts)
-
-        # Pre-validate sequence update buckets before mutating any live weight.
-        if is_sequence:
-            for ckpt_name, loaded_weight in weights:
-                self._prevalidate_weight_entry(
-                    ckpt_name,
-                    loaded_weight,
-                    params_dict,
-                    fused_moe_modules,
-                    expected_experts,
+    def _expected_global_checkpoint_keys(self) -> set[str]:
+        cfg = self.config
+        keys: set[str] = {
+            "model.embed_tokens.weight",
+            "model.final_norm.weight",
+        }
+        if cfg.normalization == "LayerNorm":
+            keys.add("model.final_norm.bias")
+        if cfg.scale_residual_merge:
+            keys.update(
+                (
+                    "model.res_scale.hidden_states_scale",
+                    "model.res_scale.hidden_states_bias",
+                    "model.res_scale.residual_scale",
+                    "model.res_scale.residual_bias",
                 )
+            )
+        if not cfg.tie_word_embeddings:
+            keys.add("lm_head.weight")
+        if cfg.lm_head_bias:
+            keys.add("lm_head.bias")
+        if cfg.has_tidar_heads:
+            keys.update(self._TIDAR_HEAD_PARAMS)
+        for layer_id in range(int(cfg.num_hidden_layers)):
+            lp = f"model.layers.{layer_id}"
+            keys.add(f"{lp}.input_norm.weight")
+            if cfg.normalization == "LayerNorm":
+                keys.add(f"{lp}.input_norm.bias")
+            if cfg.scale_residual_merge:
+                keys.add(f"{lp}.res_scale.hidden_states_scale")
+                keys.add(f"{lp}.res_scale.hidden_states_bias")
+                if layer_id != 0:
+                    keys.add(f"{lp}.res_scale.residual_scale")
+                    keys.add(f"{lp}.res_scale.residual_bias")
+            if layer_id % 2 == 0:
+                qkv = f"{lp}.self_attn.qkv"
+                keys.update(
+                    (
+                        f"{qkv}.linear_q.weight",
+                        f"{qkv}.linear_k.weight",
+                        f"{qkv}.val_proj1.weight",
+                        f"{qkv}.val_proj2.weight",
+                        f"{qkv}.conv_qk.0.weight",
+                        f"{qkv}.conv_qk.0.bias",
+                        f"{qkv}.conv_qk.1.weight",
+                        f"{qkv}.conv_qk.1.bias",
+                        f"{qkv}.temp",
+                        f"{lp}.self_attn.o_proj.weight",
+                    )
+                )
+                if cfg.attention_bias:
+                    keys.update(
+                        (
+                            f"{qkv}.linear_q.bias",
+                            f"{qkv}.linear_k.bias",
+                            f"{qkv}.val_proj1.bias",
+                            f"{qkv}.val_proj2.bias",
+                            f"{lp}.self_attn.o_proj.bias",
+                        )
+                    )
+            else:
+                rtr = f"{lp}.zaya_block.router"
+                keys.update(
+                    (
+                        f"{rtr}.down_proj.weight",
+                        f"{rtr}.down_proj.bias",
+                        f"{rtr}.rmsnorm_eda.weight",
+                        f"{rtr}.router_mlp.0.weight",
+                        f"{rtr}.router_mlp.0.bias",
+                        f"{rtr}.router_mlp.2.weight",
+                        f"{rtr}.router_mlp.2.bias",
+                        f"{rtr}.router_mlp.4.weight",
+                        f"{rtr}.balancing_biases",
+                    )
+                )
+                if cfg.zaya_use_eda and layer_id != 1:
+                    keys.add(f"{rtr}.router_states_scale")
+        return keys
 
-        for ckpt_name, loaded_weight in weights:
-            if ckpt_name == "lm_head.weight" and self.config.tie_word_embeddings:
-                continue
-            if (
-                ckpt_name == "model.embed_tokens.weight"
-                and self.config.tie_word_embeddings
-                and self.pp_group.is_last_rank
-                and not self.pp_group.is_first_rank
-                and "lm_head.weight" in params_dict
-            ):
-                param = params_dict["lm_head.weight"]
+    def load_weights(self, weights: Iterable[tuple[str, torch.Tensor]]) -> set[str]:
+        tracking_full_load = self._loaded_params is not None
+        track_global_keys = tracking_full_load and self.pp_group.world_size > 1
+        seen_keys: Optional[set[str]] = (
+            self._seen_ckpt_keys if track_global_keys else None
+        )
+        try:
+            is_sequence = isinstance(weights, (list, tuple))
+            if self.config.checkpoint_format == "native":
+                weights = _native_weights_to_legacy(
+                    weights,
+                    num_native_layers=self.config.num_hidden_layers // 2,
+                    num_experts=self.config.num_experts,
+                )
+                if is_sequence:
+                    weights = list(weights)
+
+            params_dict = dict(self.named_parameters())
+            buffers_dict = dict(self.named_buffers())
+            for key, buf in buffers_dict.items():
+                params_dict.setdefault(key, buf)
+
+            fused_moe_modules: dict[str, nn.Module] = {}
+            for name, module in self.named_modules():
+                if isinstance(module, ZayaBlock):
+                    fused_moe_modules[f"{name}.experts"] = module.experts
+
+            loaded_params: set[str] = (
+                self._loaded_params if tracking_full_load else set()
+            )
+            expected_experts = int(self.config.num_experts)
+
+            # Pre-validate sequence update buckets before mutating any live weight.
+            if is_sequence:
+                for ckpt_name, loaded_weight in weights:
+                    self._prevalidate_weight_entry(
+                        ckpt_name,
+                        loaded_weight,
+                        params_dict,
+                        fused_moe_modules,
+                        expected_experts,
+                    )
+
+            for ckpt_name, loaded_weight in weights:
+                if seen_keys is not None and self._EXPERT_RE.match(ckpt_name) is None:
+                    seen_keys.add(ckpt_name)
+                if ckpt_name == "lm_head.weight" and self.config.tie_word_embeddings:
+                    continue
+                if (
+                    ckpt_name == "model.embed_tokens.weight"
+                    and self.config.tie_word_embeddings
+                    and self.pp_group.is_last_rank
+                    and not self.pp_group.is_first_rank
+                    and "lm_head.weight" in params_dict
+                ):
+                    param = params_dict["lm_head.weight"]
+                    weight_loader = param.__dict__.get(
+                        "weight_loader", default_weight_loader
+                    )
+                    weight_loader(param, loaded_weight)
+                    loaded_params.add("lm_head.weight")
+                    continue
+                if "rotary_emb" in ckpt_name or self.is_unused_checkpoint_weight(
+                    ckpt_name
+                ):
+                    continue
+
+                match = self._EXPERT_RE.match(ckpt_name)
+                if match is not None:
+                    experts_prefix, expert_id, kind = match.groups()
+                    expert_id = int(expert_id)
+                    self._validate_expert_tensor(
+                        ckpt_name, expert_id, kind, loaded_weight, expected_experts
+                    )
+                    suffix = "w13_weight" if kind == "linear_fc1" else "w2_weight"
+                    param_name = f"{experts_prefix}.{suffix}"
+                    moe_module = fused_moe_modules.get(experts_prefix)
+                    if moe_module is None:
+                        if track_global_keys:
+                            self._loaded_expert_ids.setdefault(param_name, set()).add(
+                                expert_id
+                            )
+                        continue  # layer belongs to another PP stage
+                    param = params_dict[param_name]
+                    if kind == "linear_fc1":
+                        gate, up = loaded_weight.chunk(2, dim=0)
+                        shards = (("w1", gate), ("w3", up))
+                    else:
+                        shards = (("w2", loaded_weight),)
+                    for shard_id, shard in shards:
+                        moe_module.weight_loader(
+                            param,
+                            shard,
+                            ckpt_name,
+                            shard_id=shard_id,
+                            expert_id=expert_id,
+                        )
+                    self._loaded_expert_ids.setdefault(param_name, set()).add(expert_id)
+                    loaded_params.add(param_name)
+                    continue
+
+                if ckpt_name not in params_dict:
+                    logger.warning(
+                        "WARNING: checkpoint key %s has no matching parameter",
+                        ckpt_name,
+                    )
+                    continue
+
+                param = params_dict[ckpt_name]
                 weight_loader = param.__dict__.get(
                     "weight_loader", default_weight_loader
                 )
                 weight_loader(param, loaded_weight)
-                loaded_params.add("lm_head.weight")
-                continue
-            if "rotary_emb" in ckpt_name or self.is_unused_checkpoint_weight(ckpt_name):
-                continue
+                loaded_params.add(ckpt_name)
+                if ckpt_name in self._TIDAR_HEAD_PARAMS:
+                    self._loaded_tidar_params.add(ckpt_name)
 
-            match = self._EXPERT_RE.match(ckpt_name)
-            if match is not None:
-                experts_prefix, expert_id, kind = match.groups()
-                expert_id = int(expert_id)
-                self._validate_expert_tensor(
-                    ckpt_name, expert_id, kind, loaded_weight, expected_experts
-                )
-                moe_module = fused_moe_modules.get(experts_prefix)
-                if moe_module is None:
-                    continue  # layer belongs to another PP stage
-                suffix = "w13_weight" if kind == "linear_fc1" else "w2_weight"
-                param_name = f"{experts_prefix}.{suffix}"
-                param = params_dict[param_name]
-                if kind == "linear_fc1":
-                    gate, up = loaded_weight.chunk(2, dim=0)
-                    shards = (("w1", gate), ("w3", up))
-                else:
-                    shards = (("w2", loaded_weight),)
-                for shard_id, shard in shards:
-                    moe_module.weight_loader(
-                        param, shard, ckpt_name, shard_id=shard_id, expert_id=expert_id
-                    )
-                self._loaded_expert_ids.setdefault(param_name, set()).add(expert_id)
-                loaded_params.add(param_name)
-                continue
-
-            if ckpt_name not in params_dict:
-                logger.warning(
-                    "WARNING: checkpoint key %s has no matching parameter",
-                    ckpt_name,
-                )
-                continue
-
-            param = params_dict[ckpt_name]
-            weight_loader = param.__dict__.get("weight_loader", default_weight_loader)
-            weight_loader(param, loaded_weight)
-            loaded_params.add(ckpt_name)
-            if ckpt_name in self._TIDAR_HEAD_PARAMS:
-                self._loaded_tidar_params.add(ckpt_name)
-
-        self.post_load_weights()
-        return loaded_params
+            if tracking_full_load:
+                self._loaded_params = loaded_params
+                self._seen_ckpt_keys = seen_keys if track_global_keys else None
+            self.post_load_weights()
+            return loaded_params
+        except BaseException:
+            self._loaded_params = None
+            self._seen_ckpt_keys = None
+            self._loaded_expert_ids.clear()
+            self._loaded_tidar_params.clear()
+            raise
 
     def begin_full_weight_load(self) -> None:
         """Reset full-checkpoint completeness trackers before a full load."""
         self._loaded_expert_ids.clear()
         self._loaded_tidar_params.clear()
+        self._loaded_params = set()
+        self._seen_ckpt_keys = set() if self.pp_group.world_size > 1 else None
 
     def validate_loaded_weights(self) -> None:
-        """Verify full-checkpoint completeness for declared TiDAR heads and experts."""
-        if self.pp_group.is_last_rank and self.config.has_tidar_heads:
-            missing = [
-                name
-                for name in self._TIDAR_HEAD_PARAMS
-                if name not in self._loaded_tidar_params
-            ]
-            if missing:
-                raise ValueError(
-                    f"Incomplete TiDAR diffusion weights: missing {missing}"
-                )
-        expected_experts = int(self.config.num_experts)
-        # Include entirely absent projections, not just partially loaded ones.
-        names = set(self._loaded_expert_ids)
-        names.update(
-            name
-            for name, _ in self.named_parameters()
-            if name.endswith(
-                (".zaya_block.experts.w13_weight", ".zaya_block.experts.w2_weight")
+        """Verify full-checkpoint completeness for declared TiDAR heads, experts, dense params, and router biases."""
+        try:
+            loaded_params = (
+                self._loaded_params if self._loaded_params is not None else set()
             )
-        )
-        for name in sorted(names):
-            count = len(self._loaded_expert_ids.get(name, ()))
-            if count != expected_experts:
-                raise ValueError(
-                    f"Incomplete expert weights for {name!r}: "
-                    f"loaded {count} of {expected_experts} experts"
+            seen_ckpt_keys = self._seen_ckpt_keys
+            is_pp = self.pp_group.world_size > 1
+            if self.pp_group.is_last_rank and self.config.has_tidar_heads:
+                missing = [
+                    name
+                    for name in self._TIDAR_HEAD_PARAMS
+                    if name not in self._loaded_tidar_params
+                ]
+                if missing:
+                    raise ValueError(
+                        f"Incomplete TiDAR diffusion weights: missing {missing}"
+                    )
+            expected_experts = int(self.config.num_experts)
+            # Include entirely absent projections across local (and PP-remote) layers.
+            names = set(self._loaded_expert_ids)
+            names.update(
+                name
+                for name, _ in self.named_parameters()
+                if name.endswith(
+                    (".zaya_block.experts.w13_weight", ".zaya_block.experts.w2_weight")
                 )
+            )
+            if is_pp:
+                for layer_id in range(1, int(self.config.num_hidden_layers), 2):
+                    names.add(f"model.layers.{layer_id}.zaya_block.experts.w13_weight")
+                    names.add(f"model.layers.{layer_id}.zaya_block.experts.w2_weight")
+            for name in sorted(names):
+                count = len(self._loaded_expert_ids.get(name, ()))
+                if count != expected_experts:
+                    raise ValueError(
+                        f"Incomplete expert weights for {name!r}: "
+                        f"loaded {count} of {expected_experts} experts"
+                    )
+            online_fp8 = (
+                isinstance(self.quant_config, Fp8Config)
+                and not self.quant_config.is_checkpoint_fp8_serialized
+            )
+            missing_dense = []
+            for name, _ in self.named_parameters():
+                if name in loaded_params:
+                    continue
+                if name.endswith(
+                    (
+                        ".attn.q_scale",
+                        ".attn.k_scale",
+                        ".attn.v_scale",
+                    )
+                ):
+                    continue
+                if name == "model.layers.1.zaya_block.router.router_states_scale":
+                    continue
+                if online_fp8 and name.endswith(
+                    (
+                        ".weight_scale",
+                        ".weight_scale_inv",
+                        ".input_scale",
+                        ".w13_weight_scale",
+                        ".w2_weight_scale",
+                        ".w13_weight_scale_inv",
+                        ".w2_weight_scale_inv",
+                        ".w13_weight_scale1",
+                        ".w2_weight_scale1",
+                        ".w13_input_scale",
+                        ".w2_input_scale",
+                    )
+                ):
+                    continue
+                missing_dense.append(name)
+            for name, _ in self.named_buffers():
+                if (
+                    name.endswith(".zaya_block.router.balancing_biases")
+                    and name not in loaded_params
+                ):
+                    missing_dense.append(name)
+            if is_pp and seen_ckpt_keys is not None:
+                missing_set = set(missing_dense)
+                for req_key in sorted(self._expected_global_checkpoint_keys()):
+                    if req_key not in seen_ckpt_keys and req_key not in missing_set:
+                        missing_dense.append(req_key)
+            if missing_dense:
+                raise ValueError(
+                    f"Incomplete Zaya weights: missing {sorted(missing_dense)}"
+                )
+        finally:
+            self._loaded_params = None
+            self._seen_ckpt_keys = None
+            self._loaded_expert_ids.clear()
+            self._loaded_tidar_params.clear()
 
     def post_load_weights(self) -> None:
         for module in self.modules():

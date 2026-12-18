@@ -983,16 +983,24 @@ def download_safetensors_index_file_from_hf(
 def filter_safetensors_files_by_weight_name(
     hf_weights_files: List[str],
     is_unused_weight: Optional[Callable[[str], bool]],
+    skipped_weight_names: Optional[set[str]] = None,
 ) -> List[str]:
     """Keep shards containing at least one weight required by the model."""
     if is_unused_weight is None:
         return hf_weights_files
     kept = []
+    skipped_candidates: Optional[set[str]] = (
+        set() if skipped_weight_names is not None else None
+    )
     for path in hf_weights_files:
         with safetensors.safe_open(path, framework="pt") as weights:
             names = weights.keys()
             if any(not is_unused_weight(name) for name in names):
                 kept.append(path)
+            elif skipped_candidates is not None:
+                skipped_candidates.update(names)
+    if kept and skipped_weight_names is not None and skipped_candidates is not None:
+        skipped_weight_names.update(skipped_candidates)
     # Preserve the model's existing missing-weight validation on empty selection.
     return kept or hf_weights_files
 
