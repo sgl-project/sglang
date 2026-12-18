@@ -1,5 +1,3 @@
-# --- Imports added for the EAGLEDraftExtendCudaGraphRunner production
-# --- runner integration that lives below.
 from dataclasses import dataclass
 from types import SimpleNamespace
 from typing import Any, Callable
@@ -8,7 +6,6 @@ from unittest.mock import patch
 import torch
 from torch import nn
 
-from sglang.srt.configs.shared_experts import SharedExpertsConfig
 from sglang.srt.layers.logits_processor import LogitsProcessorOutput
 from sglang.srt.model_executor.forward_batch_info import ForwardBatch
 from sglang.srt.model_executor.forward_context import ForwardContext, forward_context
@@ -166,6 +163,17 @@ def _prepare_eagle_draft_extend_v2_batch(case, batch, *, device: str) -> None:
     )
 
 
+def _draft_extend_token_count(case) -> int:
+    if not case.forward_mode.is_draft_extend_v2():
+        raise ValueError("Draft-extend-v2 CUDA graph coverage expects DRAFT_EXTEND_V2.")
+    if len(set(case.input_lens)) != 1:
+        raise ValueError(
+            "Draft-extend-v2 CUDA graph coverage uses a fixed token count per request."
+        )
+
+    return case.input_lens[0]
+
+
 def _run_draft_extend_cuda_graph_case(
     testcase,
     case,
@@ -177,23 +185,17 @@ def _run_draft_extend_cuda_graph_case(
     fixture_inputs,
     make_capture_inputs,
     make_replay_inputs,
-    prepare_batch,
     prepare_inputs,
     run_forward,
     expected_output,
     build_kwargs: dict,
-    max_context_len: int,
-    dtype: torch.dtype,
-    device: str,
     capture_batch_size: int,
     atol: float,
     rtol: float,
-    max_num_tokens=None,
-    run_graph_eager: bool = True,
-    compare_replay_to_graph_eager: bool = True,
-    pad_style: str = "small_real",
-    pad_num_tokens_per_req: int | None = None,
+    pad_style: str,
+    pad_num_tokens_per_req: int,
 ):
+    device = build_kwargs["device"]
     adapter = SpeculativeCudaGraphAdapter(
         build_fixture=build_fixture,
         make_capture_case=make_capture_case,
@@ -202,7 +204,11 @@ def _run_draft_extend_cuda_graph_case(
         fixture_inputs=fixture_inputs,
         make_capture_inputs=make_capture_inputs,
         make_replay_inputs=make_replay_inputs,
-        prepare_batch=prepare_batch,
+        prepare_batch=lambda draft_case, batch: _prepare_eagle_draft_extend_v2_batch(
+            draft_case,
+            batch,
+            device=device,
+        ),
         prepare_inputs=prepare_inputs,
         run_forward=run_forward,
         expected_output=lambda fixture, draft_case, inputs, _state: expected_output(
@@ -211,9 +217,8 @@ def _run_draft_extend_cuda_graph_case(
             inputs,
             None,
         ),
-        max_num_tokens=max_num_tokens,
-        run_graph_eager=run_graph_eager,
-        compare_replay_to_graph_eager=compare_replay_to_graph_eager,
+        run_graph_eager=False,
+        compare_replay_to_graph_eager=False,
         atol=atol,
         rtol=rtol,
         pad_style=pad_style,
@@ -225,8 +230,8 @@ def _run_draft_extend_cuda_graph_case(
         adapter=adapter,
         build_kwargs=build_kwargs,
         capture_batch_size=capture_batch_size,
-        max_context_len=max_context_len,
-        dtype=dtype,
+        max_context_len=build_kwargs["max_context_len"],
+        dtype=build_kwargs["dtype"],
         device=device,
     )
 
@@ -243,14 +248,7 @@ def run_dense_draft_extend_v2_cuda_graph_case(
     cuda_graph_capture_batch_size: int = 4,
     pad_style: str = "small_real",
 ):
-    if not case.forward_mode.is_draft_extend_v2():
-        raise ValueError("Draft-extend-v2 CUDA graph coverage expects DRAFT_EXTEND_V2.")
-    if len(set(case.input_lens)) != 1:
-        raise ValueError(
-            "Draft-extend-v2 CUDA graph coverage uses a fixed token count per request."
-        )
-
-    num_tokens_per_req = case.input_lens[0]
+    num_tokens_per_req = _draft_extend_token_count(case)
     _run_draft_extend_cuda_graph_case(
         testcase,
         case,
@@ -275,11 +273,6 @@ def run_dense_draft_extend_v2_cuda_graph_case(
         fixture_inputs=dense_fixture_inputs,
         make_capture_inputs=make_dense_random_inputs,
         make_replay_inputs=make_dense_padded_replay_inputs,
-        prepare_batch=lambda draft_case, batch: _prepare_eagle_draft_extend_v2_batch(
-            draft_case,
-            batch,
-            device=device,
-        ),
         prepare_inputs=prepare_dense_runner_inputs,
         run_forward=run_dense_forward,
         expected_output=expected_dense_output_from_inputs,
@@ -290,14 +283,9 @@ def run_dense_draft_extend_v2_cuda_graph_case(
             dtype=dtype,
             device=device,
         ),
-        max_context_len=max_context_len,
-        dtype=dtype,
-        device=device,
         capture_batch_size=cuda_graph_capture_batch_size,
         atol=DENSE_ATOL,
         rtol=DENSE_RTOL,
-        run_graph_eager=False,
-        compare_replay_to_graph_eager=False,
         pad_style=pad_style,
         pad_num_tokens_per_req=num_tokens_per_req,
     )
@@ -316,14 +304,7 @@ def run_mla_draft_extend_v2_cuda_graph_case(
     cuda_graph_capture_batch_size: int = 4,
     pad_style: str = "small_real",
 ):
-    if not case.forward_mode.is_draft_extend_v2():
-        raise ValueError("Draft-extend-v2 CUDA graph coverage expects DRAFT_EXTEND_V2.")
-    if len(set(case.input_lens)) != 1:
-        raise ValueError(
-            "Draft-extend-v2 CUDA graph coverage uses a fixed token count per request."
-        )
-    num_tokens_per_req = case.input_lens[0]
-
+    num_tokens_per_req = _draft_extend_token_count(case)
     _run_draft_extend_cuda_graph_case(
         testcase,
         case,
@@ -342,11 +323,6 @@ def run_mla_draft_extend_v2_cuda_graph_case(
         fixture_inputs=mla_fixture_inputs,
         make_capture_inputs=make_mla_random_inputs,
         make_replay_inputs=make_mla_padded_replay_inputs,
-        prepare_batch=lambda draft_case, batch: _prepare_eagle_draft_extend_v2_batch(
-            draft_case,
-            batch,
-            device=device,
-        ),
         prepare_inputs=prepare_mla_runner_inputs,
         run_forward=run_mla_forward,
         expected_output=expected_mla_output_from_inputs,
@@ -358,34 +334,15 @@ def run_mla_draft_extend_v2_cuda_graph_case(
             dtype=dtype,
             device=device,
         ),
-        max_context_len=max_context_len,
-        dtype=dtype,
-        device=device,
         capture_batch_size=cuda_graph_capture_batch_size,
         atol=MLA_ATOL,
         rtol=MLA_RTOL,
-        run_graph_eager=False,
-        compare_replay_to_graph_eager=False,
         pad_style=pad_style,
         pad_num_tokens_per_req=num_tokens_per_req,
     )
 
 
-# ---------------------------------------------------------------------------
-# Production EAGLE draft-extend CUDA-graph runner integration
-# ---------------------------------------------------------------------------
-#
-# The shared `EagleDraftExtendCudaGraphRunnerAdapter` lifecycle wires
-# `EAGLEDraftExtendCudaGraphRunner` / `EAGLEDraftExtendV2CudaGraphRunner`
-# against per-backend fixtures. Per-backend wrappers below provide the
-# method-specific callbacks (model forward, draft-input synthesis,
-# replay-state setup, forward-batch factory, layout check).
-#
-# Decode-side production-runner code (EAGLEDraftCudaGraphRunner /
-# FrozenKVMTPCudaGraphRunner) lives in `speculative_draft_runner.py`.
-# Shared infrastructure (`EagleDraftRunnerSettings`, `_DummyTpGroup`,
-# `_TinyDraftModel`, `_seeded_rng`, `_configure_runner_for_eagle_draft`,
-# etc.) is imported from there.
+# Production EAGLE draft-extend graph runner. Decode uses speculative_draft_runner.
 
 
 def _assert_draft_extend_v2_outputs_close(actual, expected, settings) -> None:
@@ -682,7 +639,6 @@ class _EagleDraftExtendForward(nn.Module):
         device: str,
     ):
         super().__init__()
-        self.shared_experts_config = SharedExpertsConfig()
         self.module = module
         self.token_embed = nn.Embedding(
             vocab_size, hidden_size, dtype=dtype, device=device
@@ -730,7 +686,7 @@ class _EagleDraftExtendForward(nn.Module):
         )
 
 
-def _make_dense_draft_extend_model_forward(
+def _make_draft_extend_model_forward(
     fixture,
     settings: EagleDraftRunnerSettings,
 ):
@@ -740,36 +696,6 @@ def _make_dense_draft_extend_model_forward(
         vocab_size=settings.vocab_size,
         dtype=settings.dtype,
         device=settings.device,
-    )
-
-
-def _make_dense_draft_extend_inputs(
-    case: DenseAttentionCase,
-    settings: EagleDraftRunnerSettings,
-) -> dict[str, torch.Tensor]:
-    with _seeded_rng(6080 + len(case.name), device=settings.device):
-        return {
-            "hidden_states": torch.randn(
-                case.num_input_tokens,
-                settings.hidden_size,
-                dtype=settings.dtype,
-                device=settings.device,
-            ),
-        }
-
-
-def _prepare_dense_draft_extend_replay_state(
-    fixture,
-    case: DenseAttentionCase,
-    _draft_inputs,
-    settings: EagleDraftRunnerSettings,
-) -> None:
-    prepare_dense_runner_inputs(
-        fixture,
-        case,
-        fixture.forward_batch,
-        {"prefix_hidden": fixture.prefix_hidden},
-        max_context_len=settings.max_context_len,
     )
 
 
@@ -821,26 +747,118 @@ def _set_draft_extend_v2_prefix_lens(
     batch.seq_lens_sum = sum(seq_lens)
 
 
-def _make_dense_eagle_draft_extend_v2_forward_batch(
-    fixture,
-    case: DenseAttentionCase,
-    draft_inputs: dict[str, torch.Tensor],
-    settings: EagleDraftRunnerSettings,
-) -> ForwardBatch:
-    batch = _make_dense_forward_batch(
-        case,
-        fixture.runner,
-        max_context_len=settings.max_context_len,
-        device=settings.device,
+def _draft_extend_adapter(
+    *, build_fixture, prepare_inputs, make_batch, seed: int
+) -> EagleDraftExtendCudaGraphRunnerAdapter:
+    def make_draft_inputs(
+        case: DenseAttentionCase | MLAAttentionCase,
+        settings: EagleDraftRunnerSettings,
+    ) -> dict[str, torch.Tensor]:
+        with _seeded_rng(seed + len(case.name), device=settings.device):
+            return {
+                "hidden_states": torch.randn(
+                    case.num_input_tokens,
+                    settings.hidden_size,
+                    dtype=settings.dtype,
+                    device=settings.device,
+                ),
+            }
+
+    def prepare_replay_state(
+        fixture,
+        case: DenseAttentionCase | MLAAttentionCase,
+        _draft_inputs,
+        settings: EagleDraftRunnerSettings,
+    ) -> None:
+        prepare_inputs(
+            fixture,
+            case,
+            fixture.forward_batch,
+            {"prefix_hidden": fixture.prefix_hidden},
+            max_context_len=settings.max_context_len,
+        )
+
+    def make_forward_batch(
+        fixture,
+        case: DenseAttentionCase | MLAAttentionCase,
+        draft_inputs: dict[str, torch.Tensor],
+        settings: EagleDraftRunnerSettings,
+    ) -> ForwardBatch:
+        batch = make_batch(
+            case,
+            fixture.runner,
+            max_context_len=settings.max_context_len,
+            device=settings.device,
+        )
+        _set_draft_extend_v2_prefix_lens(batch, case, device=settings.device)
+        batch.spec_info = _make_eagle_draft_extend_input_for_production_runner(
+            case,
+            batch,
+            draft_inputs,
+            settings,
+        )
+        return batch
+
+    return EagleDraftExtendCudaGraphRunnerAdapter(
+        build_fixture=build_fixture,
+        make_model_forward=_make_draft_extend_model_forward,
+        make_draft_inputs=make_draft_inputs,
+        prepare_replay_state=prepare_replay_state,
+        make_forward_batch=make_forward_batch,
     )
-    _set_draft_extend_v2_prefix_lens(batch, case, device=settings.device)
-    batch.spec_info = _make_eagle_draft_extend_input_for_production_runner(
-        case,
-        batch,
-        draft_inputs,
-        settings,
+
+
+def _dense_draft_extend_adapter() -> EagleDraftExtendCudaGraphRunnerAdapter:
+    return _draft_extend_adapter(
+        build_fixture=build_dense_attention_fixture,
+        prepare_inputs=prepare_dense_runner_inputs,
+        make_batch=_make_dense_forward_batch,
+        seed=6080,
     )
-    return batch
+
+
+def _run_eagle_draft_extend_v2(
+    testcase,
+    case,
+    *,
+    adapter: EagleDraftExtendCudaGraphRunnerAdapter,
+    layout: dict,
+    speculative_num_steps: int | None,
+    speculative_num_draft_tokens: int | None,
+    **runner_kwargs,
+):
+    if not case.forward_mode.is_draft_extend_v2():
+        raise ValueError(
+            "EAGLE draft-extend-v2 CUDA graph runner coverage expects "
+            "DRAFT_EXTEND_V2 cases."
+        )
+    if len(set(case.input_lens)) != 1:
+        raise ValueError("DRAFT_EXTEND_V2 runner coverage uses fixed token counts.")
+
+    num_tokens_per_req = case.input_lens[0]
+    if speculative_num_steps is None:
+        speculative_num_steps = num_tokens_per_req - 1
+    if speculative_num_draft_tokens is None:
+        speculative_num_draft_tokens = num_tokens_per_req
+
+    settings = EagleDraftRunnerSettings(
+        speculative_num_steps=speculative_num_steps,
+        speculative_num_draft_tokens=speculative_num_draft_tokens,
+        **runner_kwargs,
+    )
+    run_eagle_draft_extend_cuda_graph_runner_case(
+        testcase,
+        case,
+        adapter=adapter,
+        build_kwargs=dict(
+            **layout,
+            hidden_size=settings.hidden_size,
+            max_context_len=settings.max_context_len,
+            dtype=settings.dtype,
+            device=settings.device,
+        ),
+        settings=settings,
+    )
 
 
 def run_dense_eagle_draft_extend_v2_cuda_graph_runner_case(
@@ -858,21 +876,11 @@ def run_dense_eagle_draft_extend_v2_cuda_graph_runner_case(
     dtype: torch.dtype = DEFAULT_DTYPE,
     device: str = DEFAULT_DEVICE,
 ):
-    if not case.forward_mode.is_draft_extend_v2():
-        raise ValueError(
-            "EAGLE draft-extend-v2 CUDA graph runner coverage expects "
-            "DRAFT_EXTEND_V2 cases."
-        )
-    if len(set(case.input_lens)) != 1:
-        raise ValueError("DRAFT_EXTEND_V2 runner coverage uses fixed token counts.")
-
-    num_tokens_per_req = case.input_lens[0]
-    if speculative_num_steps is None:
-        speculative_num_steps = num_tokens_per_req - 1
-    if speculative_num_draft_tokens is None:
-        speculative_num_draft_tokens = num_tokens_per_req
-
-    settings = EagleDraftRunnerSettings(
+    _run_eagle_draft_extend_v2(
+        testcase,
+        case,
+        adapter=_dense_draft_extend_adapter(),
+        layout=dict(head_dim=head_dim),
         topk=topk,
         speculative_num_steps=speculative_num_steps,
         speculative_num_draft_tokens=speculative_num_draft_tokens,
@@ -885,92 +893,6 @@ def run_dense_eagle_draft_extend_v2_cuda_graph_runner_case(
         atol=DENSE_ATOL,
         rtol=DENSE_RTOL,
     )
-    adapter = EagleDraftExtendCudaGraphRunnerAdapter(
-        build_fixture=build_dense_attention_fixture,
-        make_model_forward=_make_dense_draft_extend_model_forward,
-        make_draft_inputs=_make_dense_draft_extend_inputs,
-        prepare_replay_state=_prepare_dense_draft_extend_replay_state,
-        make_forward_batch=_make_dense_eagle_draft_extend_v2_forward_batch,
-        assert_outputs_close=_assert_draft_extend_v2_outputs_close,
-    )
-    run_eagle_draft_extend_cuda_graph_runner_case(
-        testcase,
-        case,
-        adapter=adapter,
-        build_kwargs=dict(
-            head_dim=head_dim,
-            hidden_size=hidden_size,
-            max_context_len=max_context_len,
-            dtype=dtype,
-            device=device,
-        ),
-        settings=settings,
-    )
-
-
-def _make_mla_draft_extend_model_forward(
-    fixture,
-    settings: EagleDraftRunnerSettings,
-):
-    return _EagleDraftExtendForward(
-        module=fixture.actual_module,
-        hidden_size=settings.hidden_size,
-        vocab_size=settings.vocab_size,
-        dtype=settings.dtype,
-        device=settings.device,
-    )
-
-
-def _make_mla_draft_extend_inputs(
-    case: MLAAttentionCase,
-    settings: EagleDraftRunnerSettings,
-) -> dict[str, torch.Tensor]:
-    with _seeded_rng(7080 + len(case.name), device=settings.device):
-        return {
-            "hidden_states": torch.randn(
-                case.num_input_tokens,
-                settings.hidden_size,
-                dtype=settings.dtype,
-                device=settings.device,
-            ),
-        }
-
-
-def _prepare_mla_draft_extend_replay_state(
-    fixture,
-    case: MLAAttentionCase,
-    _draft_inputs,
-    settings: EagleDraftRunnerSettings,
-) -> None:
-    prepare_mla_runner_inputs(
-        fixture,
-        case,
-        fixture.forward_batch,
-        {"prefix_hidden": fixture.prefix_hidden},
-        max_context_len=settings.max_context_len,
-    )
-
-
-def _make_mla_eagle_draft_extend_v2_forward_batch(
-    fixture,
-    case: MLAAttentionCase,
-    draft_inputs: dict[str, torch.Tensor],
-    settings: EagleDraftRunnerSettings,
-) -> ForwardBatch:
-    batch = _make_mla_forward_batch(
-        case,
-        fixture.runner,
-        max_context_len=settings.max_context_len,
-        device=settings.device,
-    )
-    _set_draft_extend_v2_prefix_lens(batch, case, device=settings.device)
-    batch.spec_info = _make_eagle_draft_extend_input_for_production_runner(
-        case,
-        batch,
-        draft_inputs,
-        settings,
-    )
-    return batch
 
 
 def run_mla_eagle_draft_extend_v2_cuda_graph_runner_case(
@@ -989,21 +911,16 @@ def run_mla_eagle_draft_extend_v2_cuda_graph_runner_case(
     dtype: torch.dtype = MLA_DEFAULT_DTYPE,
     device: str = MLA_DEFAULT_DEVICE,
 ):
-    if not case.forward_mode.is_draft_extend_v2():
-        raise ValueError(
-            "EAGLE draft-extend-v2 CUDA graph runner coverage expects "
-            "DRAFT_EXTEND_V2 cases."
-        )
-    if len(set(case.input_lens)) != 1:
-        raise ValueError("DRAFT_EXTEND_V2 runner coverage uses fixed token counts.")
-
-    num_tokens_per_req = case.input_lens[0]
-    if speculative_num_steps is None:
-        speculative_num_steps = num_tokens_per_req - 1
-    if speculative_num_draft_tokens is None:
-        speculative_num_draft_tokens = num_tokens_per_req
-
-    settings = EagleDraftRunnerSettings(
+    _run_eagle_draft_extend_v2(
+        testcase,
+        case,
+        adapter=_draft_extend_adapter(
+            build_fixture=build_mla_attention_fixture,
+            prepare_inputs=prepare_mla_runner_inputs,
+            make_batch=_make_mla_forward_batch,
+            seed=7080,
+        ),
+        layout=dict(kv_lora_rank=kv_lora_rank, qk_rope_head_dim=qk_rope_head_dim),
         topk=topk,
         speculative_num_steps=speculative_num_steps,
         speculative_num_draft_tokens=speculative_num_draft_tokens,
@@ -1015,26 +932,4 @@ def run_mla_eagle_draft_extend_v2_cuda_graph_runner_case(
         device=device,
         atol=MLA_ATOL,
         rtol=MLA_RTOL,
-    )
-    adapter = EagleDraftExtendCudaGraphRunnerAdapter(
-        build_fixture=build_mla_attention_fixture,
-        make_model_forward=_make_mla_draft_extend_model_forward,
-        make_draft_inputs=_make_mla_draft_extend_inputs,
-        prepare_replay_state=_prepare_mla_draft_extend_replay_state,
-        make_forward_batch=_make_mla_eagle_draft_extend_v2_forward_batch,
-        assert_outputs_close=_assert_draft_extend_v2_outputs_close,
-    )
-    run_eagle_draft_extend_cuda_graph_runner_case(
-        testcase,
-        case,
-        adapter=adapter,
-        build_kwargs=dict(
-            kv_lora_rank=kv_lora_rank,
-            qk_rope_head_dim=qk_rope_head_dim,
-            hidden_size=hidden_size,
-            max_context_len=max_context_len,
-            dtype=dtype,
-            device=device,
-        ),
-        settings=settings,
     )

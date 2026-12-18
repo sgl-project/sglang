@@ -1,8 +1,7 @@
 """Benchmark the decode-size FP8 activation quant fusion of Qwen3.8-Flash-Next (TP1) on gfx950.
 
-Two call sites, each a chain of distinct layers (own inputs and weights) captured in one CUDA graph:
+The GDN call site, a chain of distinct layers (own inputs and weights) captured in one CUDA graph:
   gdn   gated RMSNorm (48 heads x 128, sigmoid gate) -> out_proj [2560, 6144]; 36 layers, those of a verify step
-  attn  output gate (24 heads x 256)                 -> o_proj   [2560, 6144]; 12 layers
 
 Arms (the call site as it is with the gate off, and with it on):
   separate  the producer writes BF16; apply_fp8_linear quantizes it per token, then the GEMM
@@ -11,7 +10,8 @@ Arms (the call site as it is with the gate off, and with it on):
 
 Each timing is CUDA events around one graph replay after a 512 MB write (cold L2), arms interleaved with a
 rotating start; the table gives medians of the per-repetition ratios. The kernels of each arm are counted from
-the profiler, and the arms' GEMM outputs must be bitwise equal or the run fails.
+the profiler ("not captured" when its profiled replays recorded no kernel), and the arms' GEMM outputs must be
+bitwise equal or the run fails.
 
   python test/manual/kernels/bench_decode_fp8_quant_fuse.py --out bench.json
 """
@@ -29,7 +29,6 @@ from sglang.kernels.ops.attention.fla.layernorm_gated import (
     quant_heads_num_warps,
     rms_norm_gated,
 )
-from sglang.kernels.ops.elementwise.elementwise import fused_sigmoid_mul
 from sglang.srt.layers.quantization.fp8_utils import (
     apply_fp8_linear,
     use_aiter_bpreshuffle_gemm,
@@ -37,11 +36,10 @@ from sglang.srt.layers.quantization.fp8_utils import (
 
 HIDDEN = 2560
 GDN_HEADS, GDN_DIM = 48, 128
-ATTN_HEADS, ATTN_DIM = 24, 256
-K = 6144  # GDN_HEADS * GDN_DIM == ATTN_HEADS * ATTN_DIM
-LAYERS = {"gdn": 36, "attn": 12}
-# verify rows of 12 and 44 requests of 4 tokens; the attention gate also runs on the 12 and 44 draft rows
-TOKENS = {"gdn": (48, 176), "attn": (12, 44, 48, 176)}
+K = GDN_HEADS * GDN_DIM
+LAYERS = {"gdn": 36}
+# verify rows of 12 and 44 requests of 4 tokens
+TOKENS = {"gdn": (48, 176)}
 SWEEP = (1, 4, 16, 22, 256, 384, 512, 1024, 2048)
 ARMS = ("separate", "fused", "repeat")
 FLUSH_BYTES = 512 * 2**20
@@ -83,22 +81,6 @@ def gdn_layers(tokens, count):
     ]
 
 
-def attn_layers(tokens, count):
-    g = torch.Generator(device="cuda").manual_seed(1)
-
-    def rand(*shape, scale):
-        return (torch.randn(*shape, device="cuda", generator=g) * scale).bfloat16()
-
-    return [
-        (
-            rand(tokens, K, scale=0.5),
-            rand(tokens, K, scale=2.0),
-            linear_weights(HIDDEN, K, 100 + i),
-        )
-        for i in range(count)
-    ]
-
-
 def gdn_separate(x, z, w, weights):
     norm = rms_norm_gated(
         x=x,
@@ -126,17 +108,8 @@ def gdn_fused(x, z, w, weights):
     return linear(pair, weights)
 
 
-def attn_separate(a, gate, weights):
-    return linear(fused_sigmoid_mul(a, gate), weights)
-
-
-def attn_fused(a, gate, weights):
-    return linear(fused_sigmoid_mul(a, gate, quant=True), weights)
-
-
 SITES = {
     "gdn": (gdn_layers, gdn_separate, gdn_fused),
-    "attn": (attn_layers, attn_separate, attn_fused),
 }
 
 _flush = None
@@ -163,8 +136,8 @@ def capture(fn, layers):
 
 
 def kernel_counts(graph, replays=3):
-    """Launches per kernel name in one replay. The profiler can drop events but not invent them, so the most
-    seen over a few profiled replays."""
+    """Launches per kernel name in one replay, or None when no profiled replay recorded a kernel. The profiler
+    can drop events but not invent them, so the most seen over a few profiled replays."""
     counts = {}
     for _ in range(replays):
         with profile(activities=[ProfilerActivity.CUDA]) as prof:
@@ -182,7 +155,14 @@ def kernel_counts(graph, replays=3):
             k: max(counts.get(k, 0), seen.get(k, 0))
             for k in counts.keys() | seen.keys()
         }
-    return counts
+    return counts or None
+
+
+def quant_launches(counts):
+    """The per-token quant launches in *counts*, or None when the profiler recorded no kernel."""
+    if counts is None:
+        return None
+    return sum(n for k, n in counts.items() if "per_token_group_quant" in k)
 
 
 def bench_site(site, tokens, reps, warmup):
@@ -216,10 +196,7 @@ def bench_site(site, tokens, reps, warmup):
                 times[arm].append(start.elapsed_time(end) * 1000.0)
     ratio = lambda a, b: statistics.median(x / y for x, y in zip(times[a], times[b]))
     kernels = {arm: kernel_counts(graphs[arm]) for arm in ("separate", "fused")}
-    quants = {
-        arm: sum(n for k, n in c.items() if "per_token_group_quant" in k)
-        for arm, c in kernels.items()
-    }
+    quants = {arm: quant_launches(c) for arm, c in kernels.items()}
     return {
         "layers": count,
         "us_per_call": {arm: statistics.median(t) / count for arm, t in times.items()},
@@ -255,10 +232,14 @@ def main():
                 continue
             r = results[f"{site}/{t}"] = bench_site(site, t, args.reps, args.warmup)
             us = r["us_per_call"]
+            quants = {
+                arm: "not captured" if n is None else n
+                for arm, n in r["quant_launches_per_replay"].items()
+            }
             print(
                 f"{site:5s} t={t:5d}  separate {us['separate']:7.2f}  fused {us['fused']:7.2f} us/call"
                 f"  fused/separate {r['fused_over_separate']:.4f}  A/A {r['repeat_over_separate']:.4f}"
-                f"  quant launches per replay {r['quant_launches_per_replay']}",
+                f"  quant launches per replay {quants}",
                 flush=True,
             )
     with open(args.out, "w") as f:

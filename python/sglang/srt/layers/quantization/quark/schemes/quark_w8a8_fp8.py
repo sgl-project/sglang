@@ -6,7 +6,6 @@ import torch
 from torch.nn import Parameter
 
 from sglang.kernels.ops.quantization.fp8_kernel import is_fp8_fnuz
-from sglang.srt.environ import envs
 from sglang.srt.layers.parameter import (
     ChannelQuantScaleParameter,
     ModelWeightParameter,
@@ -22,12 +21,13 @@ from sglang.srt.layers.quantization.quark.schemes import QuarkLinearScheme
 from sglang.srt.layers.quantization.utils import requantize_with_max_scale
 from sglang.srt.layers.utils.common import set_weight_attrs
 from sglang.srt.utils import is_hip
+from sglang.srt.utils.aiter import use_aiter
 
 __all__ = ["QuarkW8A8Fp8"]
 
 _is_fp8_fnuz = is_fp8_fnuz()
 _is_hip = is_hip()
-_use_aiter = envs.SGLANG_USE_AITER.get() and _is_hip
+_use_aiter = use_aiter()
 if _use_aiter:
     from aiter.ops.shuffle import shuffle_weight
 
@@ -195,7 +195,7 @@ class QuarkW8A8Fp8(QuarkLinearScheme):
         # [N, 1]) is gated off the aiter fused RMSNorm+quant kernel upstream by
         # _is_block_scale_fp8, so the per-token quant happens in apply_fp8_linear.
         # The one exception is the per-token (fp8, scale [M, 1]) pair that the
-        # Qwen3.5 / Qwen4 producers send on aiter (_fp8_tuple_input).
+        # Qwen3.5 producers send on aiter (_fp8_tuple_input).
         input_scale = layer.input_scale
         if isinstance(x, tuple) and _use_aiter:
             x, input_scale = x
