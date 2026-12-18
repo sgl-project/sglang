@@ -15,17 +15,34 @@ def _latent_rmsnorm_kernel(
     L: tl.constexpr,
     R: tl.constexpr,
     P: tl.constexpr,
+    buf_ptrs=None,
+    pe_ptr=None,
+    loc_ptr=None,
+    lens_ptr=None,
+    W: tl.constexpr = 0,
 ):
     row = tl.program_id(0)
     layer = tl.program_id(1)
+    if buf_ptrs is not None:
+        if row % W >= tl.load(lens_ptr + row // W):
+            return
+        slot = tl.load(loc_ptr + row).to(tl.int64)
+        if slot == 0:
+            return
     cols = tl.arange(0, R)
     x = tl.load(lat_ptr + (row * L + layer) * (R + P) + cols).to(tl.float32)
     rstd = tl.rsqrt(tl.sum(x * x, axis=0) / R + eps)
     w = tl.load(w_ptr + layer * R + cols).to(tl.float32)
-    tl.store(
-        out_ptr + (layer * n + row) * R + cols,
-        (x * rstd * w).to(out_ptr.dtype.element_ty),
-    )
+    # Round through the original activation dtype before converting to FP8.
+    y = (x * rstd * w).to(lat_ptr.dtype.element_ty)
+    if buf_ptrs is None:
+        tl.store(out_ptr + (layer * n + row) * R + cols, y)
+    else:
+        buf = tl.load(buf_ptrs + layer).to(tl.pointer_type(tl.float8e4nv))
+        dst = buf + slot * (R + P)
+        tl.store(dst + cols, y)
+        rope = tl.arange(0, P)
+        tl.store(dst + R + rope, tl.load(pe_ptr + (row * L + layer) * P + rope))
 
 
 def stacked_latent_rmsnorm(
@@ -41,82 +58,25 @@ def stacked_latent_rmsnorm(
     return out
 
 
-@triton.jit
-def _ctx_kv_write_fp8_kernel(
-    buf_ptrs,  # [L] int64 addresses of the layers' fp8 KV buffers
-    k_nope_ptr,  # [L, n, R]
-    k_pe_ptr,  # layer l, row i at l * pe_layer_stride + i * pe_row_stride
-    loc2d_ptr,  # [bs, W]
-    commit_ptr,  # [bs]
-    n,
-    pe_layer_stride,
-    pe_row_stride,
-    buffer_stride,
-    W: tl.constexpr,
-    R: tl.constexpr,
-    P: tl.constexpr,
-    BLOCK: tl.constexpr,
-):
-    # set_mla_kv_buffer_fp8_quant_kernel (BLOCK 128) for every layer, at
-    # set_mla_kv_buffer_prefix_valid's locs: column j of row b is written while
-    # j < commit_lens[b]; the rest, like the reserved slot 0, is skipped.
-    row = tl.program_id(0)
-    blk = tl.program_id(1)
-    layer = tl.program_id(2).to(tl.int64)
-    b = row // W
-    j = row % W
-    commit = tl.load(commit_ptr + b)
-    loc = tl.load(loc2d_ptr + b * W + j).to(tl.int64)
-    loc = tl.where(j < commit, loc, 0)
-    if loc != 0:
-        dst = tl.load(buf_ptrs + layer).to(tl.pointer_type(tl.float8e4nv))
-        base = blk * BLOCK
-        offs = base + tl.arange(0, BLOCK)
-        mask = offs < R + P
-        nope_row = k_nope_ptr + (layer * n + row) * R
-        pe_row = k_pe_ptr + layer * pe_layer_stride + row * pe_row_stride
-        if base + BLOCK <= R:
-            src = tl.load(nope_row + offs, mask=mask, other=0.0)
-        elif base >= R:
-            src = tl.load(pe_row + (offs - R), mask=mask, other=0.0)
-        else:
-            is_nope = offs < R
-            src_nope = tl.load(nope_row + offs, mask=mask & is_nope, other=0.0)
-            src_pe = tl.load(pe_row + (offs - R), mask=mask & ~is_nope, other=0.0)
-            src = tl.where(is_nope, src_nope, src_pe)
-        tl.store(dst + loc * buffer_stride + offs, src, mask=mask)
-
-
-def write_ctx_kv_fp8(
-    buf_ptrs: torch.Tensor,
-    buffer_stride: int,
-    k_nope: torch.Tensor,
-    k_pe: torch.Tensor,
-    cache_loc_2d: torch.Tensor,
-    commit_lens: torch.Tensor,
-) -> None:
-    """k_nope [L, n, R] contiguous, k_pe [n, L, P] or [L, n, P] (unit last stride)
-    viewed as [L, n, P]; rows i = b * W + j of cache_loc_2d [bs, W]."""
-    L, n, R = k_nope.shape
-    P = k_pe.shape[-1]
-    W = cache_loc_2d.shape[1]
-    assert k_nope.is_contiguous() and k_pe.stride(-1) == 1
-    assert cache_loc_2d.is_contiguous() and n == cache_loc_2d.numel()
-    if n == 0:
-        return
-    BLOCK = 128
-    _ctx_kv_write_fp8_kernel[(n, triton.cdiv(R + P, BLOCK), L)](
-        buf_ptrs,
-        k_nope,
-        k_pe,
-        cache_loc_2d,
-        commit_lens,
-        n,
-        k_pe.stride(0),
-        k_pe.stride(1),
-        buffer_stride,
-        W=W,
-        R=R,
-        P=P,
-        BLOCK=BLOCK,
-    )
+def write_ctx_kv_fp8(buf_ptrs, lat, weight, eps, pe, loc, lens):
+    """Normalize and store committed rows directly in the draft pool's FP8 buffers."""
+    n, L, width = lat.shape
+    R = weight.shape[1]
+    assert lat.is_contiguous() and pe.is_contiguous()
+    assert n == loc.numel() and pe.shape == (n, L, width - R)
+    if n:
+        _latent_rmsnorm_kernel[(n, L)](
+            lat,
+            weight,
+            None,
+            n,
+            eps,
+            L=L,
+            R=R,
+            P=width - R,
+            buf_ptrs=buf_ptrs,
+            pe_ptr=pe,
+            loc_ptr=loc,
+            lens_ptr=lens,
+            W=loc.shape[1],
+        )

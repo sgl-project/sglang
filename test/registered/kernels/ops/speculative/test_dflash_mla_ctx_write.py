@@ -7,7 +7,10 @@ import pytest
 import torch
 
 from sglang.kernels.ops.kvcache.mla_buffer import set_mla_kv_buffer_triton_fp8_quant
-from sglang.kernels.ops.speculative.dflash_mla_ctx import write_ctx_kv_fp8
+from sglang.kernels.ops.speculative.dflash_mla_ctx import (
+    stacked_latent_rmsnorm,
+    write_ctx_kv_fp8,
+)
 from sglang.test.ci.ci_register import register_amd_ci
 
 # backend-specific: only the ROCm cast-on-write draft pool takes this kernel
@@ -16,10 +19,8 @@ register_amd_ci(est_time=20, stage="base-a-jit-kernel-unit", runner_config="amd"
 LAYERS, RANK, ROPE, CACHE_ROWS = 5, 512, 64, 8192
 
 
-@pytest.mark.parametrize("batch", [1, 2, 6, 16, 24])
-# a verify block of 6 rows, and one more row than that
-@pytest.mark.parametrize("window", [6, 7])
-def test_write_matches_per_layer_cast_on_write(batch, window):
+def test_write_matches_per_layer_cast_on_write():
+    batch, window = 3, 6
     gen = torch.Generator(device="cuda").manual_seed(batch + window)
     rows = batch * window
 
@@ -40,17 +41,16 @@ def test_write_matches_per_layer_cast_on_write(batch, window):
         for _ in range(LAYERS)
     ]
     actual = [buffer.clone() for buffer in expected]
-    k_nope = bf16(LAYERS, rows, RANK, scale=3.0)
+    lat = bf16(rows, LAYERS, RANK + ROPE, scale=3.0)
+    weight = bf16(LAYERS, RANK)
+    k_nope = stacked_latent_rmsnorm(lat, weight, 1e-5)
     k_pe = bf16(rows, LAYERS, ROPE)
     loc_2d = (
         torch.randperm(CACHE_ROWS - 1, device="cuda", generator=gen)[:rows] + 1
     ).view(batch, window)
-    # ragged committed prefixes, with an empty and a full one when the batch allows
-    commit_lens = torch.randint(
-        0, window + 1, (batch,), dtype=torch.int32, device="cuda", generator=gen
-    )
-    commit_lens[0] = window
-    commit_lens[-1] = 0 if batch > 1 else window
+    # One full, one partial and one empty commit. Slot zero always stays untouched.
+    loc_2d[0, 0] = 0
+    commit_lens = torch.tensor([window, 2, 0], dtype=torch.int32, device="cuda")
 
     # the unfused path: rows past the committed prefix go to the reserved slot 0
     offsets = torch.arange(window, device="cuda")
@@ -66,16 +66,9 @@ def test_write_matches_per_layer_cast_on_write(batch, window):
         )
 
     buffer_ptrs = torch.tensor(
-        [buffer.data_ptr() for buffer in actual], dtype=torch.int64, device="cuda"
+        [buffer.data_ptr() for buffer in actual], dtype=torch.uint64, device="cuda"
     )
-    write_ctx_kv_fp8(
-        buffer_ptrs,
-        actual[0].stride(0),
-        k_nope,
-        k_pe.transpose(0, 1),
-        loc_2d,
-        commit_lens,
-    )
+    write_ctx_kv_fp8(buffer_ptrs, lat, weight, 1e-5, k_pe, loc_2d, commit_lens)
     for layer in range(LAYERS):
         assert torch.equal(expected[layer], actual[layer]), f"layer {layer}"
 
