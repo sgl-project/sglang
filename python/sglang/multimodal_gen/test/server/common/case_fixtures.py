@@ -9,7 +9,13 @@ if TYPE_CHECKING:
 
 
 def diffusion_case_fixture(cases: Sequence[DiffusionTestCase]):
-    @pytest.fixture(params=cases, ids=lambda case: case.id)
+
+    params = [
+        pytest.param(case, marks=case.pytest_marks)
+        for case in cases
+    ]
+
+    @pytest.fixture(params=params, ids=lambda case: case.id)
     def case(self, request) -> DiffusionTestCase:
         return request.param
 
