@@ -1379,6 +1379,37 @@ class TestNixlHeteroTpReplicatedKV(CustomTestCase):
                 f"expected {expected[rank]} (modulo bug gives 0,1,0,1)",
             )
 
+    def test_both_sides_replicated_kv_heads_num_groups_is_one(self):
+        # When both prefill and decode replicate KV heads (e.g. total_kv_heads=2,
+        # prefill_tp=4, decode_tp=8), each prefill rank holds 1 head and each
+        # decode rank holds 1 head, so num_groups must be 1 (not 8//4//4 == 0).
+        mgr = self._make_manager()
+        mgr.attn_tp_size = 4
+        src_item_len = self.BYTES_PER_HEAD
+        region_len = self.NUM_SLOTS * src_item_len
+        mgr.kv_args.kv_head_num = 1
+        mgr.kv_args.kv_item_lens = [src_item_len, src_item_len]
+        mgr.kv_args.kv_data_lens = [region_len, region_len]
+        for rank in range(8):
+            decode_args = SimpleNamespace(
+                agent_name=f"decode_{rank}",
+                decode_tp_size=8,
+                decode_tp_rank=rank,
+                dst_kv_item_len=self.DST_KV_ITEM_LEN,
+                dst_kv_ptrs=[0x30000, 0x40000],
+                dst_num_slots=self.NUM_SLOTS,
+                gpu_id=0,
+            )
+            mgr._init_hetero_tp_prep_handle(
+                peer_name=f"decode_{rank}", decode_kv_args=decode_args
+            )
+            _dst_handle, _num_slots_dst, head_group_idx = mgr.prep_handles_slice_dst[
+                f"decode_{rank}"
+            ]
+            self.assertEqual(head_group_idx, 0)
+        _src_handle, num_groups, _num_ptr_pairs, _num_slots = mgr.prep_handle_slice_src
+        self.assertEqual(num_groups, 1)
+
 
 class ReloadFakeAgent:
     """NIXL remote metadata as on the NIXL 1.3.0 CI floor: each load starts a
