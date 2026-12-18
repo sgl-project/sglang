@@ -158,6 +158,10 @@ class SessionParams(msgspec.Struct, kw_only=True, array_like=True):
     # Token-level insertion point. When set, the new request's tokens are
     # spliced into the accumulated context at this position instead of being
     # appended at the end (i.e. ``context[:offset] + new_tokens``).
+    # A streaming session takes only a negative offset, which forks it: the
+    # request continues from finished turn `rid` (default: the latest) minus that
+    # many tokens of its output, sends only the tokens to add, and runs outside
+    # the session.
     offset: Optional[int] = None
     # Unsupported: a request that sets it is rejected. The field keeps the
     # positional (array_like) wire layout of the fields after it.
@@ -166,6 +170,11 @@ class SessionParams(msgspec.Struct, kw_only=True, array_like=True):
     # from the accumulated context so the new turn sees only the original input.
     # Not supported in streaming sessions.
     drop_previous_output: Optional[bool] = None
+    # Streaming sessions only: every turn, not just the first, puts the session's
+    # KV into the prefix cache. A turn under another cache namespace than the
+    # first (new media, another cache_salt) shares nothing. A hybrid model that
+    # cannot save its recurrent state at an exact depth aborts the request.
+    share_history: Optional[bool] = None
 
 
 # Type definitions for multimodal input data
@@ -357,6 +366,8 @@ class GenerateReqInput:
     # Runtime type: Optional[Union[PositionalEmbeds, List[Optional[PositionalEmbeds]]]]
     # Typed as Any to avoid Pydantic/FastAPI schema errors (PositionalEmbeds contains torch.Tensor).
     positional_embed_overrides: Any = None
+    # Nemotron Decision shared prefix length followed by question lengths.
+    decision_layout: Optional[Union[List[int], List[Optional[List[int]]]]] = None
 
     # For disaggregated inference
     bootstrap_host: Optional[Union[List[Optional[str]], str]] = None
@@ -512,6 +523,18 @@ class GenerateReqInput:
         if self.session_id is not None and self.session_params is not None:
             raise ValueError("session_id and session_params cannot both be set.")
         self._handle_parallel_sampling()
+        if self.decision_layout is not None:
+            if self.parallel_sample_num != 1:
+                raise ValueError("decision_layout does not support parallel sampling")
+            if not self.is_single and (
+                not isinstance(self.decision_layout, list)
+                or len(self.decision_layout) != self.batch_size
+                or any(
+                    layout is not None and not isinstance(layout, list)
+                    for layout in self.decision_layout
+                )
+            ):
+                raise ValueError("batched decision_layout needs one layout per input")
 
         if self.is_single:
             self._normalize_single_inputs()
@@ -1197,6 +1220,9 @@ class GenerateReqInput:
                 self.bidir_prefix_len[i] if self.bidir_prefix_len is not None else None
             ),
             positional_embed_overrides=self._get_positional_embed_overrides_item(i),
+            decision_layout=(
+                self.decision_layout[i] if self.decision_layout is not None else None
+            ),
             # If `__getitem__` is called, these bootstrap fields must be lists.
             bootstrap_host=(
                 self.bootstrap_host[i] if self.bootstrap_host is not None else None
@@ -1379,6 +1405,8 @@ class TokenizedGenerateReqInput(BaseReq, kw_only=True):
     # Internal PP handoff: where the part of that boundary PP0 found in the
     # external store starts; None when the boundary lies on device.
     external_cache_store_start: Optional[int] = None
+    # Append fields to preserve positional IPC compatibility with the Rust frontend.
+    decision_layout: Optional[List[int]] = None
 
     def wrap_pickle_fields(self):
         self.mm_inputs = wrap_object_fields_as_pickle(self.mm_inputs)
@@ -1871,6 +1899,7 @@ class RequestOutputStats(
     video_tokens: int
     # None when metrics are off, for embedding, or when the request's own are off.
     time_stats: Optional[SchedulerOutputTimeStats]
+    spec_target_only_ct: int = 0
 
 
 def flat_top_logprobs_layout(
@@ -2309,6 +2338,7 @@ class PauseGenerationReqInput(BaseReq, kw_only=True):
     """
 
     mode: Literal["abort", "retract", "in_place"] = "abort"
+    control_id: Optional[str] = None
 
 
 class ContinueGenerationReqInput(BaseReq, kw_only=True):
@@ -2318,6 +2348,7 @@ class ContinueGenerationReqInput(BaseReq, kw_only=True):
     # inference resumes, with no race against active streams. Set to
     # False to skip the empty_cache call.
     torch_empty_cache: bool = True
+    control_id: Optional[str] = None
 
 
 class TokenizerWorkerRegistrationReq(BaseReq, kw_only=True):
@@ -2330,6 +2361,7 @@ class PauseContinueBroadcastReq(BaseReq, kw_only=True):
     """Broadcast from router to all workers to set is_pause state."""
 
     is_pause: bool
+    control_id: Optional[str] = None
 
 
 class UpdateWeightFromDiskReqInput(BaseReq, kw_only=True):
@@ -2778,8 +2810,9 @@ class GetInternalStateReqOutput(BaseReq, kw_only=True):
 
 
 class SetInternalStateReq(BaseReq, kw_only=True):
-    # Only numeric scheduler knobs are accepted (see Scheduler.set_internal_state).
-    server_args: Dict[str, Union[int, float]]
+    # Only numeric scheduler knobs are accepted (see Scheduler.set_internal_state);
+    # None resets a knob that takes it, such as max_running_requests_cap.
+    server_args: Dict[str, Optional[Union[int, float]]]
 
 
 class SetInternalStateReqOutput(BaseReq, kw_only=True):
@@ -2813,7 +2846,7 @@ class ProfileReq(BaseReq, kw_only=True):
     # If it is set, profiling is automatically stopped after this step, and
     # the caller doesn't need to run stop_profile.
     num_steps: Optional[int] = None
-    # The activities to record. The choices are ["CPU", "GPU", "MEM", "RPD"]
+    # The activities to record. The choices are ["CPU", "GPU", "MEM", "CUDA_PROFILER", "ROCPROF", "RPD"]
     activities: Optional[List[str]] = None
     # Whether profile by stages (e.g., prefill and decode) separately
     profile_by_stage: bool = False
@@ -2992,6 +3025,10 @@ class UnloadLoRAAdapterReqInput(BaseReq, kw_only=True):
         )
 
 
+# Placeholder lora_path of a tensor-loaded adapter: it has no path to reload from.
+TENSOR_LORA_PATH = "__tensor__"
+
+
 class LoadLoRAAdapterFromTensorsReqInput(BaseReq, kw_only=True):
     lora_name: str
     # The PEFT adapter_config.json, already JSON — a tighter type would only add
@@ -3011,7 +3048,7 @@ class LoadLoRAAdapterFromTensorsReqInput(BaseReq, kw_only=True):
         return LoRARef(
             lora_id=self.lora_id,
             lora_name=self.lora_name,
-            lora_path="__tensor__",
+            lora_path=TENSOR_LORA_PATH,
             pinned=self.pinned,
         )
 
