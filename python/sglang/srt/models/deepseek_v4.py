@@ -5731,6 +5731,17 @@ class DeepseekV4ForCausalLM(
                 num_experts=self.config.n_routed_experts
             )
 
+        fast_lw = os.environ.get("SGLANG_FAST_LOAD_WEIGHTS") == "1"
+        expert_by_wname: dict[str, list] = {}
+        expert_fallback: list = []
+        if fast_lw:
+            for mapping_entry in expert_params_mapping:
+                wname = mapping_entry[1]
+                if isinstance(wname, str) and wname.startswith("experts."):
+                    expert_by_wname.setdefault(wname, []).append(mapping_entry)
+                else:
+                    expert_fallback.append(mapping_entry)
+
         cache_compressor_weight = {}
         COMPRESSOR_PART = ".compressor.w"
 
@@ -5761,7 +5772,48 @@ class DeepseekV4ForCausalLM(
             assert self.num_fused_shared_experts == 1
             log_info_on_rank0(logger, "Shared experts fusion optimization enabled.")
 
-        with concurrent.futures.ThreadPoolExecutor() as executor:
+        fl_workers = int(os.environ.get("SGLANG_FAST_LOAD_WORKERS", "0") or "0")
+        fl_batch = int(os.environ.get("SGLANG_FAST_LOAD_BATCH_FUTURES", "0") or "0")
+        orig_submit = globals()["maybe_executor_submit"]
+        pending_batch = []
+
+        def _run_batch(items):
+            for fn, fa, fk in items:
+                if fk:
+                    fn(*fa, **fk)
+                else:
+                    fn(*fa)
+
+        def maybe_executor_submit(
+            executor, futures, use_async, func, func_args=(), func_kwargs=None
+        ):
+            if fl_batch < 2 or not use_async:
+                return orig_submit(
+                    executor=executor,
+                    futures=futures,
+                    use_async=use_async,
+                    func=func,
+                    func_args=func_args,
+                    func_kwargs=func_kwargs,
+                )
+            lw = func_args[1] if len(func_args) >= 2 else None
+            if lw is not None and getattr(lw, "nbytes", 0) >= 16 * 1024 * 1024:
+                return orig_submit(
+                    executor=executor,
+                    futures=futures,
+                    use_async=True,
+                    func=func,
+                    func_args=func_args,
+                    func_kwargs=func_kwargs,
+                )
+            pending_batch.append((func, func_args, func_kwargs))
+            if len(pending_batch) >= fl_batch:
+                chunk = list(pending_batch)
+                pending_batch.clear()
+                futures.append(executor.submit(_run_batch, chunk))
+
+        ex_kwargs = {"max_workers": fl_workers} if fl_workers >= 2 else {}
+        with concurrent.futures.ThreadPoolExecutor(**ex_kwargs) as executor:
             futures = []
             weight_names = []
             for name, loaded_weight in weights:
@@ -5859,30 +5911,59 @@ class DeepseekV4ForCausalLM(
 
                     if "rotary_emb.inv_freq" in name:
                         continue
-                    for param_name, weight_name, shard_id in stacked_params_mapping:
-                        if weight_name not in name:
-                            continue
-                        if ("mlp.experts." in name) and name not in params_dict:
-                            continue
-                        name = name.replace(weight_name, param_name)
-                        if name.endswith(".bias") and name not in params_dict:
-                            continue
-                        if name not in params_dict and name.startswith("mtp"):
+                    skip_stacked = (
+                        fast_lw and ("mlp.experts." in name) and (name not in params_dict)
+                    )
+                    matched_stacked = False
+                    if not skip_stacked:
+                        for param_name, weight_name, shard_id in stacked_params_mapping:
+                            if weight_name not in name:
+                                continue
+                            if ("mlp.experts." in name) and name not in params_dict:
+                                continue
+                            name = name.replace(weight_name, param_name)
+                            if name.endswith(".bias") and name not in params_dict:
+                                continue
+                            if name not in params_dict and name.startswith("mtp"):
+                                matched_stacked = True
+                                break
+                            param = params_dict[name]
+                            weight_loader = param.weight_loader
+                            maybe_executor_submit(
+                                executor=executor,
+                                futures=futures,
+                                use_async=use_async_loading,
+                                func=weight_loader,
+                                func_args=(param, loaded_weight, shard_id),
+                            )
+                            loaded_params.add(name)
+                            matched_stacked = True
                             break
-                        param = params_dict[name]
-                        weight_loader = param.weight_loader
-                        maybe_executor_submit(
-                            executor=executor,
-                            futures=futures,
-                            use_async=use_async_loading,
-                            func=weight_loader,
-                            func_args=(param, loaded_weight, shard_id),
-                        )
-                        loaded_params.add(name)
-                        break
-                    else:
+                    if not matched_stacked:
                         skip_unmaterialized_expert_param = False
-                        for mapping in expert_params_mapping:
+                        if fast_lw:
+                            eidx = name.find("experts.")
+                            if eidx != -1:
+                                d1 = name.find(".", eidx + 8)
+                                d2 = name.find(".", d1 + 1) if d1 != -1 else -1
+                                cand = (
+                                    expert_by_wname.get(name[eidx : d2 + 1])
+                                    if d2 != -1
+                                    else None
+                                )
+                                if cand is not None:
+                                    iter_expert_mappings = (
+                                        (cand + expert_fallback)
+                                        if expert_fallback
+                                        else cand
+                                    )
+                                else:
+                                    iter_expert_mappings = expert_fallback
+                            else:
+                                iter_expert_mappings = expert_fallback
+                        else:
+                            iter_expert_mappings = expert_params_mapping
+                        for mapping in iter_expert_mappings:
                             param_name, weight_name, expert_id, shard_id = mapping
                             if weight_name not in name:
                                 continue
@@ -5894,21 +5975,39 @@ class DeepseekV4ForCausalLM(
                                 continue
                             param = params_dict[resolved_name]
                             weight_loader = param.weight_loader
-                            maybe_executor_submit(
-                                executor=executor,
-                                futures=futures,
-                                use_async=use_async_loading,
-                                func=weight_loader,
-                                func_args=(
-                                    param,
-                                    loaded_weight,
-                                    resolved_name,
-                                ),
-                                func_kwargs={
-                                    "shard_id": shard_id,
-                                    "expert_id": expert_id,
-                                },
-                            )
+                            skip_nonlocal = False
+                            if fast_lw and expert_id is not None:
+                                wl_self = getattr(weight_loader, "__self__", None)
+                                if wl_self is not None and hasattr(
+                                    wl_self, "_weight_loader_expert_ids"
+                                ):
+                                    skip_nonlocal = (
+                                        next(
+                                            iter(
+                                                wl_self._weight_loader_expert_ids(
+                                                    param, expert_id
+                                                )
+                                            ),
+                                            None,
+                                        )
+                                        is None
+                                    )
+                            if not skip_nonlocal:
+                                maybe_executor_submit(
+                                    executor=executor,
+                                    futures=futures,
+                                    use_async=use_async_loading,
+                                    func=weight_loader,
+                                    func_args=(
+                                        param,
+                                        loaded_weight,
+                                        resolved_name,
+                                    ),
+                                    func_kwargs={
+                                        "shard_id": shard_id,
+                                        "expert_id": expert_id,
+                                    },
+                                )
                             loaded_params.add(resolved_name)
                             break
                         else:
@@ -6047,6 +6146,10 @@ class DeepseekV4ForCausalLM(
                     e.add_note(f"{name=} {loaded_weight.shape=}")
                     raise
 
+            if pending_batch:
+                chunk = list(pending_batch)
+                pending_batch.clear()
+                futures.append(executor.submit(_run_batch, chunk))
             for future in concurrent.futures.as_completed(futures):
                 future.result()
 
