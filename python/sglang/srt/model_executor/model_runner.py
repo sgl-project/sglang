@@ -914,6 +914,7 @@ class ModelRunner:
         )
         self.maybe_enable_batch_invariant_mode()
         self.configure_kv_cache_dtype()
+        # Select the target's stream before install_megakernel reads it.
         configure_dspark_aux_stream(
             model=self.model,
             dflash_use_aux_hidden_state=self.spec_aux_config.dflash_use_aux_hidden_state,

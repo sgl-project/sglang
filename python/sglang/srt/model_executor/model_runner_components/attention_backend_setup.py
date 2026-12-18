@@ -5,6 +5,7 @@ from typing import TYPE_CHECKING, Protocol, runtime_checkable
 
 import msgspec
 
+from sglang.srt.configs.speculators import required_dspark_aux_hidden_stream
 from sglang.srt.environ import envs
 from sglang.srt.kernel_plugins.nvidia.binding import configure_megakernel_aux
 from sglang.srt.layers.attention.attention_registry import (
@@ -49,19 +50,19 @@ class _SupportsDSparkAuxStream(Protocol):
 def configure_dspark_aux_stream(
     *, model, dflash_use_aux_hidden_state: bool, is_dspark: bool, draft_hf_config
 ) -> None:
-    """Select the target's DSPARK aux hidden stream; must run before install_megakernel."""
     if not (dflash_use_aux_hidden_state and is_dspark) or draft_hf_config is None:
         return
     if isinstance(model, _SupportsDSparkAuxStream):
         model.set_dspark_aux_hidden_stream(draft_hf_config)
         return
-    dflash_config = draft_hf_config.to_dict().get("dflash_config")
-    if isinstance(dflash_config, dict) and "aux_hidden_stream" in dflash_config:
+    # Drafts that require no particular stream keep the target's own capture silently.
+    stream = required_dspark_aux_hidden_stream(draft_hf_config.to_dict())
+    if stream is not None:
         logger.warning(
-            "Model %s has no DSPARK aux hidden stream choice; ignoring "
-            "dflash_config.aux_hidden_stream=%r",
+            "Model %s cannot select a DSPARK aux hidden stream; the draft requires "
+            "the %r stream, so its hidden states may not match what it was trained on",
             model.__class__.__name__,
-            dflash_config["aux_hidden_stream"],
+            stream,
         )
 
 

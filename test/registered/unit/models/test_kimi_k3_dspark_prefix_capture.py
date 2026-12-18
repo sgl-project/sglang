@@ -17,6 +17,7 @@ from sglang.srt.kernel_plugins.nvidia.kimi_k31_verify_dsa_binding import (
 )
 from sglang.srt.layers.layer_boundary.residual import attn_bank, attn_bank_hip
 from sglang.srt.layers.layer_boundary.residual.stream import ResidualStream
+from sglang.srt.model_executor.model_runner_components import attention_backend_setup
 from sglang.srt.model_executor.model_runner_components.attention_backend_setup import (
     configure_aux_hidden_state_capture,
     configure_dspark_aux_stream,
@@ -347,6 +348,26 @@ class TestDSparkCaptureStreamFromDraftConfig(CustomTestCase):
             nvidia_binding._tensor_verify_serves_aux_stream(
                 entry, spec_name="k31-sparse-verify"
             )
+
+    def test_target_without_stream_choice_warns_when_the_draft_requires_one(self):
+        """A target that cannot select a stream must warn for a Speculators export
+        (implicit prefix) but stay silent for a draft that requires no stream."""
+        model = SimpleNamespace()
+        for draft, warns in (
+            ({"model_type": "qwen3", "speculators_model_type": "dspark"}, True),
+            ({"model_type": "qwen3"}, False),
+        ):
+            with (
+                self.subTest(draft=draft),
+                patch.object(attention_backend_setup.logger, "warning") as warning,
+            ):
+                configure_dspark_aux_stream(
+                    model=model,
+                    dflash_use_aux_hidden_state=True,
+                    is_dspark=True,
+                    draft_hf_config=SimpleNamespace(to_dict=lambda d=draft: d),
+                )
+                self.assertEqual(warning.called, warns)
 
     def test_explicit_attn_res_overrides_the_speculators_default(self):
         """An explicit dflash_config.aux_hidden_stream wins over the speculators default."""

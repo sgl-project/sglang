@@ -24,6 +24,7 @@ from sglang.kernels.ops.attention.fla.fused_norm_gate import FusedRMSNormGated
 from sglang.srt.configs.kimi_k3 import KimiK3Config
 from sglang.srt.configs.kimi_linear import KimiLinearConfig
 from sglang.srt.configs.model_config import is_kimi_k31
+from sglang.srt.configs.speculators import required_dspark_aux_hidden_stream
 from sglang.srt.distributed import (
     divide,
     tensor_model_parallel_all_reduce,
@@ -252,20 +253,9 @@ _DSPARK_AUX_HIDDEN_STREAMS = ("attn_res", "prefix")
 
 
 def _dspark_aux_hidden_stream(draft_cfg: PretrainedConfig) -> str:
-    fields = draft_cfg.to_dict()
-    dflash_config = fields.get("dflash_config")
-    if dflash_config is None:
-        dflash_config = {}
-    elif not isinstance(dflash_config, dict):
-        raise ValueError(
-            f"dflash_config must be a JSON object, got {type(dflash_config).__name__}."
-        )
-    stream = dflash_config.get("aux_hidden_stream")
+    stream = required_dspark_aux_hidden_stream(draft_cfg.to_dict())
     if stream is None:
-        # A speculators export taps layer outputs, the prefix stream;
-        # its normalizer (configs/speculators.py) writes no dflash_config.
-        speculators = fields.get("speculators_model_type") == "dspark"
-        stream = "prefix" if speculators else "attn_res"
+        return "attn_res"
     if not isinstance(stream, str) or stream not in _DSPARK_AUX_HIDDEN_STREAMS:
         raise ValueError(
             f"Unknown dflash_config.aux_hidden_stream {stream!r}; "
