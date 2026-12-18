@@ -1797,6 +1797,90 @@ def test_eplb_gate_counts_sequence_parallel_blocks(
     assert int(gate.eplb_counts.sum()) == (rows * EPLB_TOPK if counted else 0)
 
 
+@pytest.mark.parametrize("below_min", [False, True])
+def test_eplb_counts_sequence_parallel_prefill_steps(monkeypatch, below_min):
+    """sp_moe on every rank of one sequence-parallel prefill step, each gate routing only its rank's block. In a
+    step of at least COUNT_MIN_TOKENS tokens every rank counts its block, and the ranks' counts sum to those of the
+    whole step, with the zero rows that pad a step of T % world != 0 tokens. A shorter step is counted nowhere,
+    although its padded rows reach COUNT_MIN_TOKENS: the gate gets the step's token count."""
+    from sglang.srt.models import inkling2_hip
+    from sglang.srt.models.inkling_common import inkling2_eplb as eplb
+    from sglang.srt.models.inkling_common import inkling2_moe_aiter, inkling2_sp_hip
+
+    # sp_moe's GPU kernels and collectives; none of them reads or writes the counts. The normed MoE input is the
+    # rank's block of the step's rows.
+    monkeypatch.setattr(
+        inkling2_hip,
+        "_normed_attn_res",
+        lambda state, blocks, partial, *_: [partial[0]],
+    )
+    monkeypatch.setattr(
+        inkling2_moe_aiter, "quantize_input", lambda experts, x: (x, x[:, :1])
+    )
+    monkeypatch.setattr(
+        inkling2_moe_aiter,
+        "forward",
+        lambda experts, x, weights, ids, *_, **__: torch.zeros(len(ids), EPLB_HIDDEN),
+    )
+    layers = SimpleNamespace(
+        all_gather_parts=lambda *parts: parts,
+        reduce_scatter=lambda sums, halo_rows: sums,
+    )
+    tokens = eplb.COUNT_MIN_TOKENS - 1 if below_min else eplb.COUNT_MIN_TOKENS + 3
+    meta = SimpleNamespace(
+        precomputed=dict(
+            si=torch.zeros(tokens, dtype=torch.int64),
+            safe_idx=None,
+            cache_mask=None,
+            cu=torch.tensor([0, tokens]),
+        ),
+        query_start_loc=torch.tensor([0, tokens], dtype=torch.int32),
+        cache_indices=torch.zeros(1, dtype=torch.int32),
+        track_conv_indices=None,
+    )
+    norm = SimpleNamespace(
+        weight=None, pre_weight=None, eps=1e-6, output_dtype=torch.float32
+    )
+    attn_res = SimpleNamespace(
+        is_block_boundary=lambda idx: False,
+        mlp_queries={0: None},
+        scaled_query=lambda kind, idx: None,
+    )
+    # Integer weights and rows give exact logits in any summation order, and distinct biases break ties, so a row
+    # routes the same in a rank's block as in the whole step.
+    weight = torch.randint(
+        -2, 3, (EPLB_EXPERTS, EPLB_HIDDEN), generator=torch.Generator().manual_seed(0)
+    ).float()
+    bias = torch.arange(EPLB_EXPERTS) / 1024
+    rows = torch.randint(
+        0, 3, (tokens, EPLB_HIDDEN), generator=torch.Generator().manual_seed(1)
+    ).float()
+    total = torch.zeros(EPLB_EXPERTS, dtype=torch.int32)
+    for rank in range(EPLB_WORLD):
+        gate = _counting_gate(monkeypatch, rank)
+        gate.weight.data.copy_(weight)
+        gate.bias.data.copy_(bias)
+        comms = SimpleNamespace(world=EPLB_WORLD, rank=rank, layers=layers)
+        sp = inkling2_sp_hip._build_step(comms, tokens, meta, None, None)
+        window = sp.window(rows)
+        layer = SimpleNamespace(
+            layer_id=0, mlp=SimpleNamespace(gate=gate, experts=None), mlp_norm=norm
+        )
+        state = SimpleNamespace(blocks=[], partial=window, attn_res=attn_res)
+        inkling2_hip.sp_moe(layer, state, window, sp)
+        assert int(gate.eplb_counts.sum()) == (0 if below_min else sp.shard * EPLB_TOPK)
+        total += gate.eplb_counts
+
+    if below_min:
+        assert sp.padded == eplb.COUNT_MIN_TOKENS
+        return
+    step = F.pad(rows, (0, 0, 0, sp.padded - tokens))
+    ids = ((step @ weight.T).sigmoid() + bias).topk(EPLB_TOPK, dim=1).indices
+    assert torch.equal(
+        total, torch.bincount(ids.flatten(), minlength=EPLB_EXPERTS).int()
+    )
+
+
 def test_eplb_load_weights_quiesces_before_reading_a_tensor():
     """A reload first settles the expert placement (finishes the move in flight, drops plans), before any tensor
     is read or written."""

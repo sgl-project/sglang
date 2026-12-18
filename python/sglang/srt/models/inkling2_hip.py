@@ -136,7 +136,8 @@ def sp_moe(layer, state, attention, sp):
         [_norm(layer.mlp_norm)],
     )[0]
     experts = layer.mlp.experts
-    weights, ids = layer.mlp.gate(normed)
+    # The step's token count: under --enable-eplb every rank counts its block (Inkling2Gate.forward).
+    weights, ids = layer.mlp.gate(normed, sp_tokens=sp.tokens)
     q, scale = inkling2_moe_aiter.quantize_input(experts, normed)
     q, scale, weights, ids = sp.gather_rows(q, scale, weights.float(), ids.int())
     sums = inkling2_moe_aiter.forward(
