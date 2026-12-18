@@ -1248,6 +1248,7 @@ class MiMoV2Model(nn.Module):
 
 
 class MiMoV2ForCausalLM(nn.Module, AudioEncoderMixin):
+    supports_vision_tower_skip = True
     # BitandBytes specific attributes
     default_bitsandbytes_target_modules = [
         ".gate_proj.",

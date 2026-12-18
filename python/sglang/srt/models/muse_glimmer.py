@@ -954,6 +954,7 @@ class MuseGlimmerForConditionalGeneration(MuseGlimmerForCausalLM):
     hf_to_sglang_mapper = _VENDOR_TO_SGLANG
     checkpoint_uses_vendor_names = True
     builds_vision_tower = True
+    supports_vision_tower_skip = True
 
     def __init__(
         self,

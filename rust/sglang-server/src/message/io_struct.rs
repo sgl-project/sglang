@@ -197,6 +197,7 @@ control_messages! {
         master_address: String,
         ports: String,
         group_name: String,
+        param_names: Option<Vec<String>>,
     }
 
     /// `/add_external_corpus`: Python's `AddExternalCorpusReqInput`, after
@@ -519,12 +520,19 @@ impl InitWeightsSendGroupForRemoteInstanceReqInput {
 }
 
 impl SendWeightsToRemoteInstanceReqInput {
-    pub fn new(rid: String, master_address: String, ports: String, group_name: String) -> Self {
+    pub fn new(
+        rid: String,
+        master_address: String,
+        ports: String,
+        group_name: String,
+        param_names: Option<Vec<String>>,
+    ) -> Self {
         Self {
             rid,
             master_address,
             ports,
             group_name,
+            param_names,
         }
     }
 }

@@ -125,6 +125,8 @@ class GlmOcrModelNextN(nn.Module):
 
 
 class GlmOcrForConditionalGenerationNextN(GlmOcrForConditionalGeneration):
+    supports_vision_tower_skip = False
+
     def __init__(
         self,
         config: PretrainedConfig,

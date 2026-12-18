@@ -120,6 +120,7 @@ class Gemma4MultimodalEmbedder(nn.Module):
 
 
 class Gemma4ForConditionalGeneration(PreTrainedModel):
+    supports_vision_tower_skip = True
     config_class = Gemma4Config
     """Gemma4 multimodal model for conditional generation."""
 

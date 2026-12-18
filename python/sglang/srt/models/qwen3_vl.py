@@ -1287,6 +1287,7 @@ def check_not_image_generation_head(name: str) -> None:
 
 class Qwen3VLForConditionalGeneration(nn.Module):
     supports_cuda_vmm_feature_transport = True
+    supports_vision_tower_skip = True
     # Vision attention, position embedding and rotary are per temporal patch, so
     # a long video is encoded one temporal patch per frame group. Read from this
     # class only: a subclass declares it once validated.

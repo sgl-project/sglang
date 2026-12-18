@@ -497,6 +497,8 @@ class Qwen3OmniMoeThinkerForConditionalGeneration(Qwen3VLMoeForConditionalGenera
 
 
 class Qwen3OmniMoeForConditionalGeneration(PreTrainedModel):
+    supports_vision_tower_skip = True
+
     def __init__(
         self,
         config: Qwen3VLMoeConfig,

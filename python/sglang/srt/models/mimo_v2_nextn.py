@@ -234,6 +234,8 @@ class MiMoV2ModelNextN(nn.Module):
 
 
 class MiMoV2MTP(MiMoV2ForCausalLM):
+    supports_vision_tower_skip = False
+
     def __init__(
         self,
         config: PretrainedConfig,

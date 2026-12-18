@@ -135,6 +135,7 @@ class Cosmos3EdgeVisionProjector(nn.Module):
 
 
 class Cosmos3EdgeForConditionalGeneration(ArceeForCausalLM):
+    supports_vision_tower_skip = True
     # Multimodal serving needs both text and vision subfolders. In
     # --language-model-only mode __init__ narrows this instance attribute to the
     # transformer shards so the vision files are not downloaded or loaded.

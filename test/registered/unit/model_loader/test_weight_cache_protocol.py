@@ -293,7 +293,7 @@ class TestLoadSpec(CustomTestCase):
 
     def test_every_model_and_quantization_field_changes_both_digests(self):
         class OtherModel:
-            pass
+            supports_vision_tower_skip = True
 
         self.enterContext(
             mock.patch(

@@ -77,6 +77,9 @@ message SendWeightsToRemoteInstanceRequest {
     (sglang.json.v1.field_json).null_policy = NULL_POLICY_RESETS_DEFAULT,
     (sglang.json.v1.field_json).default_string = "weight_send_group"
   ];
+  // Optional ordered parameter names requested by the receiver (e.g. pure PD
+  // decode skipping vision towers while loading from a full seed instance).
+  optional StringList param_names = 4;
 }
 
 // `{success, message}` as Python answers every group operation; HTTP 200 on

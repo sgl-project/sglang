@@ -943,6 +943,8 @@ class Step5ForCausalLM(nn.Module):
 
 
 class Step5ForConditionalGeneration(nn.Module):
+    supports_vision_tower_skip = True
+
     @classmethod
     def get_model_config_for_expert_location(
         cls, config: Step5VLConfig

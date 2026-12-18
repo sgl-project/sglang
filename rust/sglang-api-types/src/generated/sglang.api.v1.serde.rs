@@ -22177,6 +22177,9 @@ impl ::serde::Serialize for SendWeightsToRemoteInstanceRequest {
         if let Some(v) = &self.group_name {
             ::serde::ser::SerializeMap::serialize_entry(&mut map, "group_name", v)?;
         }
+        if let Some(v) = &self.param_names {
+            ::serde::ser::SerializeMap::serialize_entry(&mut map, "param_names", v)?;
+        }
         ::serde::ser::SerializeMap::end(map)
     }
 }
@@ -22196,6 +22199,7 @@ impl<'de> ::serde::Deserialize<'de> for SendWeightsToRemoteInstanceRequest {
                 let mut f_master_address = None;
                 let mut f_ports = None;
                 let mut f_group_name = None;
+                let mut f_param_names = None;
                 while let Some(key) = map.next_key::<::std::borrow::Cow<'_, str>>()? {
                     match key.as_ref() {
                         "master_address" => {
@@ -22220,6 +22224,12 @@ impl<'de> ::serde::Deserialize<'de> for SendWeightsToRemoteInstanceRequest {
                                     .unwrap_or_else(|| "weight_send_group".to_string()),
                             ));
                         }
+                        "param_names" => {
+                            if f_param_names.is_some() {
+                                return Err(::serde::de::Error::duplicate_field("param_names"));
+                            }
+                            f_param_names = Some(map.next_value::<Option<StringList>>()?);
+                        }
                         _ => {
                             map.next_value::<::serde::de::IgnoredAny>()?;
                         }
@@ -22230,6 +22240,7 @@ impl<'de> ::serde::Deserialize<'de> for SendWeightsToRemoteInstanceRequest {
                     ports: f_ports.unwrap_or_default(),
                     group_name: f_group_name
                         .unwrap_or_else(|| Some("weight_send_group".to_string())),
+                    param_names: f_param_names.flatten(),
                 })
             }
         }

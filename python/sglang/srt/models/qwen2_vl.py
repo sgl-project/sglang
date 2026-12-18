@@ -393,6 +393,7 @@ class Qwen2VisionTransformer(nn.Module):
 
 
 class Qwen2VLForConditionalGeneration(nn.Module):
+    supports_vision_tower_skip = True
     # BitandBytes specific attributes
     default_bitsandbytes_target_modules = [
         ".gate_proj.",

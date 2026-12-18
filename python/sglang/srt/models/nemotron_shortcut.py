@@ -780,6 +780,7 @@ class NemotronShortcutModel(nn.Module):
 
 
 class NemotronShortcutForConditionalGeneration(nn.Module):
+    supports_vision_tower_skip = True
     packed_modules_mapping = {"qkv_proj": ["q_proj", "k_proj", "v_proj"]}
 
     def __init__(

@@ -3672,42 +3672,79 @@ class RemoteInstanceModelLoader(BaseModelLoader):
         )
 
         named_params = list(model.named_parameters())
+        use_param_names = bool(
+            getattr(type(model), "supports_vision_tower_skip", False)
+        )
+        transfer_thread: Optional[threading.Thread] = None
+        transfer_errors: list[BaseException] = []
         if load_config.tp_rank == 0:
-            t = threading.Thread(
-                target=trigger_transferring_weights_request,
-                args=(
-                    load_config.remote_instance_weight_loader_seed_instance_ip,
-                    load_config.remote_instance_weight_loader_seed_instance_service_port,
-                    load_config.remote_instance_weight_loader_send_weights_group_ports,
-                    instance_ip,
-                    [name for name, _ in named_params],
-                ),
-            )
-            t.start()
+
+            def _trigger_transfer():
+                try:
+                    trigger_transferring_weights_request(
+                        load_config.remote_instance_weight_loader_seed_instance_ip,
+                        load_config.remote_instance_weight_loader_seed_instance_service_port,
+                        load_config.remote_instance_weight_loader_send_weights_group_ports,
+                        instance_ip,
+                        [name for name, _ in named_params] if use_param_names else None,
+                    )
+                except BaseException as exc:
+                    transfer_errors.append(exc)
+
+            transfer_thread = threading.Thread(target=_trigger_transfer)
+            transfer_thread.start()
 
         start_get_weights_tic = time.time()
-        with set_default_torch_dtype(model_config.dtype):
-            post_recv = getattr(model, "post_remote_instance_nccl_recv_tensor", None)
-            for name, tensor in named_params:
-                torch.distributed.broadcast(
-                    tensor.data,
-                    src=0,
-                    group=client._model_update_group,
-                )
-                if post_recv is not None:
-                    post_recv(name, tensor.data)
-            current_platform.synchronize()
+        try:
+            with set_default_torch_dtype(model_config.dtype):
+                if use_param_names:
+                    status_device = (
+                        named_params[0][1].device
+                        if named_params
+                        else device_config.device
+                    )
+                    status = torch.zeros(1, dtype=torch.int32, device=status_device)
+                    torch.distributed.broadcast(
+                        status,
+                        src=0,
+                        group=client._model_update_group,
+                    )
+                    if status.item() == 0:
+                        if transfer_thread is not None:
+                            transfer_thread.join(timeout=10)
+                        detail = f": {transfer_errors[0]}" if transfer_errors else ""
+                        raise RuntimeError(
+                            f"Seed instance rejected remote weight transfer{detail}"
+                        )
 
-            post_load_weights(model)
+                post_recv = getattr(
+                    model, "post_remote_instance_nccl_recv_tensor", None
+                )
+                for name, tensor in named_params:
+                    torch.distributed.broadcast(
+                        tensor.data,
+                        src=0,
+                        group=client._model_update_group,
+                    )
+                    if post_recv is not None:
+                        post_recv(name, tensor.data)
+                current_platform.synchronize()
+
+                post_load_weights(model)
+            if transfer_thread is not None:
+                transfer_thread.join()
+                if transfer_errors:
+                    raise transfer_errors[0]
+        finally:
+            # destroy the process group after loading weights
+            torch.distributed.distributed_c10d.destroy_process_group(
+                client._model_update_group
+            )
+            current_platform.empty_cache()
         end_get_weights_tic = time.time()
         logger.debug(
             f"finish getting all weights from remote instance, time used: {(end_get_weights_tic - start_get_weights_tic):.4f}s"
         )
-        # destroy the process group after loading weights
-        torch.distributed.distributed_c10d.destroy_process_group(
-            client._model_update_group
-        )
-        current_platform.empty_cache()
 
     def load_model_from_remote_instance_by_transfer_engine(
         self, model, transfer_engine, seed_url, tp_rank

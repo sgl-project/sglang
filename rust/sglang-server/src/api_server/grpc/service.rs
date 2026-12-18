@@ -491,6 +491,7 @@ impl SglangService for GrpcService {
                     request
                         .group_name
                         .unwrap_or_else(|| "weight_send_group".into()),
+                    request.param_names.map(|list| list.items),
                 )
                 .await,
         )

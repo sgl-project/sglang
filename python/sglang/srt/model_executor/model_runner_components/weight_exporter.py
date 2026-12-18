@@ -98,6 +98,38 @@ class WeightExporter:
         current_platform.empty_cache()
         return success, message
 
+    @staticmethod
+    def _resolve_requested_params(
+        model: Any, param_names: list[str]
+    ) -> tuple[list[tuple[str, torch.nn.Parameter]], list[str]]:
+        params_dict: dict[str, torch.nn.Parameter] = {}
+        # LoRA wrappers (e.g. FusedMoEWithLoRA and quantized linears) expose
+        # non-weight/bias base parameters under `*.base_layer.*`, whereas
+        # receivers load before LoRAManager wraps the model.
+        base_layer_fallback: dict[str, torch.nn.Parameter] = {}
+        for seed_name, param in model.named_parameters():
+            params_dict[seed_name] = param
+            if ".base_layer." in seed_name:
+                base_layer_fallback.setdefault(
+                    seed_name.replace(".base_layer.", "."), param
+                )
+            elif seed_name.startswith("base_layer."):
+                base_layer_fallback.setdefault(
+                    seed_name.removeprefix("base_layer."), param
+                )
+
+        resolved: list[tuple[str, torch.nn.Parameter]] = []
+        missing: list[str] = []
+        for name in param_names:
+            param = params_dict.get(name)
+            if param is None:
+                param = base_layer_fallback.get(name)
+            if param is None:
+                missing.append(name)
+            else:
+                resolved.append((name, param))
+        return resolved, missing
+
     def send_weights_to_remote_instance(
         self,
         master_address,
@@ -137,14 +169,26 @@ class WeightExporter:
                 model, "prepare_remote_instance_nccl_send_tensor", None
             )
             if param_names is not None:
-                params_dict = dict(model.named_parameters())
-                missing = [name for name in param_names if name not in params_dict]
+                named_params, missing = self._resolve_requested_params(
+                    model, param_names
+                )
+                first_param = next(model.parameters(), None)
+                status_device = (
+                    first_param.device
+                    if first_param is not None
+                    else torch.device("npu" if is_npu() else "cuda", self.gpu_id)
+                )
+                status = torch.tensor(
+                    [0 if missing else 1],
+                    dtype=torch.int32,
+                    device=status_device,
+                )
+                torch.distributed.broadcast(status, src=0, group=send_group)
                 if missing:
                     raise ValueError(
                         f"Seed instance is missing {len(missing)} requested "
                         f"parameter(s) (e.g. {missing[:5]})"
                     )
-                named_params = [(name, params_dict[name]) for name in param_names]
             else:
                 named_params = model.named_parameters()
             for name, weights in named_params:
