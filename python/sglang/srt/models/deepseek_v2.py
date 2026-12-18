@@ -251,6 +251,10 @@ _use_aiter = use_aiter()
 _use_aiter_bpreshuffle_gfx95 = use_aiter_bpreshuffle_gfx95()
 _use_aiter_gfx95 = use_aiter_gfx95()
 if _use_aiter:
+    from sglang.kernels.ops.layernorm.dsr1_norm_quant_gfx942 import (
+        takes_quantized_input,
+    )
+if _use_aiter:
     from sglang.srt.layers.rocm_linear_utils import aiter_dsv3_router_gemm
 
 if _use_aiter_gfx95:
@@ -3251,7 +3255,7 @@ class DeepseekV2DecoderLayer(nn.Module):
 
     def _detect_gfx95_quant_format(self) -> str:
         if not _is_gfx95_supported:
-            return ""
+            return self._detect_dsr1_norm_quant_gfx942()
         proj = getattr(self.self_attn, "fused_qkv_a_proj_with_mqa", None)
         weight = getattr(proj, "weight", None)
         if weight is None:
@@ -3269,6 +3273,14 @@ class DeepseekV2DecoderLayer(nn.Module):
                 return "fp8_pending"
             return "fp8" if _is_block_scale_fp8(proj) else ""
         return ""
+
+    def _detect_dsr1_norm_quant_gfx942(self) -> str:
+        proj = getattr(self.self_attn, "fused_qkv_a_proj_with_mqa", None)
+        if not (_use_aiter and _is_hip and getattr(proj, "weight", None) is not None):
+            return ""
+        if not hasattr(proj, "aiter_bpreshuffled"):
+            return "fp8_pending"
+        return "fp8_dsr1_gfx942" if takes_quantized_input(proj) else ""
 
     def _resolve_gfx95_quant_format(self) -> str:
         """Re-evaluate after weights are loaded if still pending."""
