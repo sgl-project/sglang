@@ -31,7 +31,7 @@ export const config = {
   ],
   nodesOptions: [
     { id: "single",  label: "Single Node" },
-    { id: "multi-2", label: "Multi-Nodes" },
+    { id: "multi-2", label: "Multi-Node" },
   ],
 
   // Eval set rendered in the benchmark card, keyed to per-cell `accuracy` in
@@ -101,7 +101,7 @@ export const config = {
         { id: "tp", label: "TP", values: [
           null, 4, 8,
           { value: 16, disable: { nodes: ["single"] },
-            disableReason: "TP=16 requires 16 ranks — switch the Deploy panel's Nodes to Multi-Nodes first." },
+            disableReason: "TP=16 requires 16 ranks — switch the Deploy panel's Nodes to Multi-Node first." },
         ]},
       ],
     },
@@ -186,7 +186,7 @@ export const config = {
         { id: null,       label: "Auto" },
         { id: "file",     label: "File" },
         { id: "mooncake", label: "Mooncake" },
-        { id: "nixl",     label: "NiXL" },
+        { id: "nixl",     label: "NIXL" },
       ],
       writePolicies: [
         { id: "auto",          label: "Auto" },
