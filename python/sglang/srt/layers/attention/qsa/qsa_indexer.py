@@ -37,6 +37,7 @@ from sglang.srt.layers.linear import ReplicatedLinear
 from sglang.srt.layers.quantization.unquant import UnquantizedLinearMethod
 from sglang.srt.layers.rotary_embedding.utils import apply_rotary_emb
 from sglang.srt.layers.utils.multi_platform import MultiPlatformOp
+from sglang.srt.model_executor.forward_mode import ForwardMode
 from sglang.srt.utils import is_npu
 from sglang.srt.utils.device import is_gfx95_supported
 
@@ -55,6 +56,19 @@ def _qsa_prefill_row_chunk_size(rows: int, keys: int, heads: int) -> int:
     max_padded_rows = max(block_q, _QSA_PREFILL_LOGITS_BUDGET_BYTES // bytes_per_row)
     max_padded_rows = max(block_q, max_padded_rows // block_q * block_q)
     return min(rows, max_padded_rows)
+
+
+def _get_ratio4_prefill(ratio, topk):
+    if not _is_npu or (ratio, topk) != (4, 512):
+        return None
+
+    from sgl_kernel_npu.operators import indexer
+
+    from sglang.srt.hardware_backend.npu.utils import is_npu_arch22
+
+    if is_npu_arch22():
+        return getattr(indexer, "lightning_indexer_ratio4_prefill", None)
+    return None
 
 
 class QSAIndexer(MultiPlatformOp):
@@ -77,6 +91,7 @@ class QSAIndexer(MultiPlatformOp):
         self.token_topk = int(config.indexer_budget)
         self.compress_ratio = int(config.indexer_compress_ratio)
         self.block_topk = self.token_topk // self.compress_ratio
+        self._ratio4_prefill = _get_ratio4_prefill(self.compress_ratio, self.block_topk)
         if rotary_emb is None:
             raise ValueError("QSAIndexer must reuse its Qwen4-Exp attention RoPE")
         self.rotary_emb = rotary_emb
@@ -870,6 +885,25 @@ class QSAIndexer(MultiPlatformOp):
         row_sequence_lengths = sequence_lengths.index_select(
             0, query_sequence_ids.long()
         )
+        ratio4_prefill = getattr(self, "_ratio4_prefill", None)
+        if (
+            layout is None
+            and ratio4_prefill is not None
+            and forward_mode == ForwardMode.EXTEND
+            and len(indexer_metadata.prefill_sequence_lengths_cpu or ()) == 1
+            and not is_batch_invariant_mode_enabled()
+            # The host length must stay live across replays.
+            and not torch.npu.is_current_stream_capturing()
+        ):
+            (length,) = indexer_metadata.prefill_sequence_lengths_cpu
+            blocks = ratio4_prefill(q, compressed_keys, sequence_length=length)
+            return expand_qsa_block_indices(
+                blocks,
+                query_positions,
+                row_sequence_lengths,
+                self.compress_ratio,
+                self.token_topk,
+            )
         selected = self.select_prefill_tokens(
             q,
             compressed_keys,
