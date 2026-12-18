@@ -31,6 +31,7 @@ from sglang.srt.mem_cache.memory_pool import ReqToTokenPool
 from sglang.srt.mem_cache.radix_cache import RadixKey
 from sglang.srt.mem_cache.static_kv_storage import kv_storage_of
 from sglang.srt.runtime_context import get_serving, get_spec
+from sglang.srt.state_capturer import hicache_carry
 from sglang.srt.utils.common import ceil_align
 
 if TYPE_CHECKING:
@@ -416,7 +417,10 @@ def release_kv_cache(req: Req, tree_cache: BasePrefixCache, *, checkpoint: bool)
         )
         # The fill-id array lags output_ids until the next prepare_for_decode.
         req.refresh_fill_ids()
-        tree_cache.checkpoint(req, up_to=owned_kv_len)
+        tree_cache.checkpoint(
+            req,
+            up_to=hicache_carry.finished_checkpoint_len(req, tree_cache, owned_kv_len),
+        )
     # The protected prefix is not this req's to free.
     tree_cache.free_kv_row(req.kv, [(req.kv.cache_protected_len, owned_kv_len)])
     tree_cache.unlock(req.lock)
