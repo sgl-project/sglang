@@ -592,14 +592,14 @@ class MiniMaxM3VLProcessor(MediaArtifactCacheMixin, BaseMultimodalProcessor):
         input_ids: Sequence[int],
         artifacts: Sequence[TensorMediaArtifact],
     ) -> MultimodalProcessorOutput:
-        grids = [
-            artifact.model_specific_data["image_grid_thw"].reshape(-1)
-            for artifact in artifacts
-        ]
         replacements = {
             self.IM_TOKEN_ID: [
-                self._encode_media_text(self._image_placeholder_text(grid))
-                for grid in grids
+                [
+                    self.IM_START_TOKEN_ID,
+                    *([self.IM_TOKEN_ID] * artifact.num_tokens),
+                    self.IM_END_TOKEN_ID,
+                ]
+                for artifact in artifacts
             ]
         }
         expanded_ids = expand_media_tokens(
@@ -637,11 +637,10 @@ class MiniMaxM3VLProcessor(MediaArtifactCacheMixin, BaseMultimodalProcessor):
         images: Optional[List[Any]],
     ) -> List[MultimodalDataItem]:
         for item in mm_items:
-            if (
-                isinstance(item.feature, torch.Tensor)
-                and item.feature.is_floating_point()
-            ):
-                item.feature = item.feature.to(self.feature_dtype)
+            if isinstance(item.feature, torch.Tensor):
+                item.feature = self._cast_feature_dtype(item.feature)
+        if hasattr(self, "processor_fingerprint"):
+            self._bind_cache_namespaces(mm_items)
         return mm_items
 
     def process_mm_data(
@@ -754,13 +753,20 @@ class MiniMaxM3VLProcessor(MediaArtifactCacheMixin, BaseMultimodalProcessor):
             and not audio_data
             and not any(self._is_preprocessed_input(item) for item in image_data)
         ):
+            input_ids = self.tokenize_image_prompt(input_text)
+            if self.IM_START_TOKEN_ID not in input_ids:
+                placeholder_count = input_ids.count(self.IM_TOKEN_ID)
+                if placeholder_count != len(image_data):
+                    raise ValueError(
+                        "More media placeholders than supplied media"
+                        if placeholder_count > len(image_data)
+                        else "Supplied media is missing a matching placeholder"
+                    )
             artifacts = await self.prepare_media_artifacts(
                 image_data,
                 content_hashes=getattr(request_obj, "mm_content_hashes", None),
             )
-            return self.compose_image_artifacts(
-                self.tokenize_image_prompt(input_text), artifacts
-            )
+            return self.compose_image_artifacts(input_ids, artifacts)
         return await self._process_mm_data_uncached(
             image_data, audio_data, input_text, request_obj, **kwargs
         )

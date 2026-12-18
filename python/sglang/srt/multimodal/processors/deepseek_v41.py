@@ -13,7 +13,7 @@ from sglang.srt.managers.req_types import MultimodalDataItem, MultimodalProcesso
 from sglang.srt.models.deepseek_v4 import DeepseekV4ForCausalLM
 from sglang.srt.multimodal.deepseek_v41_image_processing import (
     GPU_PLAN_KEY,
-    image_token_types,
+    num_image_tokens,
     patchify_image,
     patchify_image_rust,
     prepare_image_gpu,
@@ -75,22 +75,7 @@ class DeepseekV41ImageProcessor(MediaArtifactCacheMixin, BaseMultimodalProcessor
 
     def preprocess_fingerprint_payload(self):
         payload = super().preprocess_fingerprint_payload()
-        payload.update(
-            {
-                "dsv41_preprocess_backend": self.preprocess_backend,
-                "vision_patch_size": getattr(self.hf_config, "vision_patch_size", None),
-                "vision_max_wh_ratio": getattr(
-                    self.hf_config, "vision_max_wh_ratio", None
-                ),
-                "vision_min_pixels": getattr(self.hf_config, "vision_min_pixels", None),
-                "vision_downsample_ratio": getattr(
-                    self.hf_config, "vision_downsample_ratio", None
-                ),
-                "vision_max_n_token": getattr(
-                    self.hf_config, "vision_max_n_token", None
-                ),
-            }
-        )
+        payload["dsv41_preprocess_backend"] = self.preprocess_backend
         return payload
 
     def _preprocess_single_image(
@@ -106,7 +91,7 @@ class DeepseekV41ImageProcessor(MediaArtifactCacheMixin, BaseMultimodalProcessor
         metadata: dict[str, Any] = {"n_vit_h": h, "n_vit_w": w}
         if plan is not None:
             metadata[GPU_PLAN_KEY] = plan
-        return patches, metadata, len(image_token_types(lh, lw))
+        return patches, metadata, num_image_tokens(lh, lw)
 
     def prepare_artifact_batch(
         self,
@@ -117,19 +102,9 @@ class DeepseekV41ImageProcessor(MediaArtifactCacheMixin, BaseMultimodalProcessor
         artifacts: list[TensorMediaArtifact] = []
         for entry in entries:
             patches, metadata, num_tokens = self._preprocess_single_image(entry.media)
-            feature_hash = self.compute_media_identity(
-                feature=patches,
-                metadata=metadata,
-                modality=Modality.IMAGE,
-            )
             artifacts.append(
-                TensorMediaArtifact(
-                    content_digest=entry.content_digest,
-                    artifact_key=entry.artifact_key,
-                    feature_hash=feature_hash,
-                    feature=patches,
-                    model_specific_data=metadata,
-                    num_tokens=num_tokens,
+                self.build_tensor_artifact(
+                    entry, feature=patches, metadata=metadata, num_tokens=num_tokens
                 )
             )
         return artifacts
@@ -221,6 +196,7 @@ class DeepseekV41ImageProcessor(MediaArtifactCacheMixin, BaseMultimodalProcessor
                     model_specific_data=metadata,
                 )
             )
+        self._bind_cache_namespaces(items)
         return MultimodalProcessorOutput(
             input_ids=tokens,
             mm_items=self._prepare_mm_items_for_transport(items),

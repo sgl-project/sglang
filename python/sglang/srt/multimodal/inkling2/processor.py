@@ -7,7 +7,7 @@ from typing import Any
 import torch
 
 from sglang.srt.managers.req_types import MultimodalDataItem, MultimodalProcessorOutput
-from sglang.srt.multimodal.cache import MediaSnapshot, resolve_multimodal_item_hash
+from sglang.srt.multimodal.cache import MediaSnapshot
 from sglang.srt.multimodal.encoder_preprocessing import EncoderPreprocessOutput
 from sglang.srt.multimodal.inkling2 import Inkling2ImageProcessor
 from sglang.srt.multimodal.media_artifacts import (
@@ -108,9 +108,9 @@ class Inkling2MultimodalProcessor(MediaArtifactCacheMixin, BaseMultimodalProcess
         return snapshot.data
 
     def _split_preprocessed_images(
-        self, images: Sequence[Any]
+        self, images: Sequence[Any], image_processor: Inkling2ImageProcessor
     ) -> list[tuple[torch.Tensor, dict[str, torch.Tensor], int]]:
-        features = self.image_processor.preprocess(list(images))
+        features = image_processor.preprocess(list(images))
         results: list[tuple[torch.Tensor, dict[str, torch.Tensor], int]] = []
         patch_offset = 0
         for index, num_tokens_raw in enumerate(features["num_tokens"]):
@@ -130,21 +130,14 @@ class Inkling2MultimodalProcessor(MediaArtifactCacheMixin, BaseMultimodalProcess
             results.append((patches, metadata, num_tokens))
         return results
 
-    @staticmethod
-    def _build_uncached_item(
-        patches: torch.Tensor,
-        metadata: dict[str, torch.Tensor],
-        offsets: list[tuple[int, int]] | None = None,
-    ) -> MultimodalDataItem:
-        return MultimodalDataItem(
-            modality=Modality.IMAGE,
-            feature=patches,
-            hash=resolve_multimodal_item_hash(
-                feature=[patches, metadata["vision_grid_thw"]]
-            ),
-            offsets=offsets,
-            model_specific_data=metadata,
-        )
+    def _validate_image_placeholders(
+        self, input_ids: Sequence[int], image_count: int
+    ) -> None:
+        count = sum(1 for token in input_ids if token == self.IMAGE_TOKEN_ID)
+        if count != image_count:
+            raise ValueError(
+                f"Image placeholder count {count} does not match image count {image_count}"
+            )
 
     def prepare_artifact_batch(
         self,
@@ -154,27 +147,20 @@ class Inkling2MultimodalProcessor(MediaArtifactCacheMixin, BaseMultimodalProcess
     ) -> list[TensorMediaArtifact]:
         if not entries:
             return []
-        preprocessed = self._split_preprocessed_images(
-            [entry.media for entry in entries]
+        image_processor = (
+            processor.image_processor
+            if processor is not None and hasattr(processor, "image_processor")
+            else self.image_processor
         )
-        artifacts: list[TensorMediaArtifact] = []
-        for entry, (patches, metadata, num_tokens) in zip(entries, preprocessed):
-            # Match assemble() + finalize_cache_identities(): MultimodalDataItem.__post_init__
-            # derives the unbound identity from the 256-bit hash, then bind_processor_fingerprint()
-            # scopes it to self.processor_fingerprint.
-            unbound_item = self._build_uncached_item(patches, metadata)
-            unbound_item.bind_processor_fingerprint(self.processor_fingerprint)
-            artifacts.append(
-                TensorMediaArtifact(
-                    content_digest=entry.content_digest,
-                    artifact_key=entry.artifact_key,
-                    feature_hash=int.from_bytes(unbound_item.identity, "big"),
-                    feature=patches,
-                    model_specific_data=metadata,
-                    num_tokens=num_tokens,
-                )
+        preprocessed = self._split_preprocessed_images(
+            [entry.media for entry in entries], image_processor
+        )
+        return [
+            self.build_tensor_artifact(
+                entry, feature=patches, metadata=metadata, num_tokens=num_tokens
             )
-        return artifacts
+            for entry, (patches, metadata, num_tokens) in zip(entries, preprocessed)
+        ]
 
     def compose_image_artifacts(
         self,
@@ -196,13 +182,9 @@ class Inkling2MultimodalProcessor(MediaArtifactCacheMixin, BaseMultimodalProcess
 
     def assemble(self, input_ids: list[int], image_data=None):
         images = list(image_data or [])
-        count = input_ids.count(self.IMAGE_TOKEN_ID)
-        if count != len(images):
-            raise ValueError(
-                f"Image placeholder count {count} does not match image count {len(images)}"
-            )
+        self._validate_image_placeholders(input_ids, len(images))
         preprocessed = self._split_preprocessed_images(
-            [_resolve_image(image) for image in images]
+            [_resolve_image(image) for image in images], self.image_processor
         )
         output, offsets = self.expand_image_placeholders(
             input_ids,
@@ -210,7 +192,12 @@ class Inkling2MultimodalProcessor(MediaArtifactCacheMixin, BaseMultimodalProcess
             [num_tokens for _, _, num_tokens in preprocessed],
         )
         items = [
-            self._build_uncached_item(patches, metadata, offsets=[offset])
+            MultimodalDataItem(
+                modality=Modality.IMAGE,
+                feature=patches,
+                offsets=[offset],
+                model_specific_data=metadata,
+            )
             for (patches, metadata, _), offset in zip(preprocessed, offsets)
         ]
         return MultimodalProcessorOutput(
@@ -280,11 +267,7 @@ class Inkling2MultimodalProcessor(MediaArtifactCacheMixin, BaseMultimodalProcess
         cache = getattr(self, "mm_preprocess_cache", None)
         if cache is not None and cache.enabled and image_data:
             images = list(image_data)
-            count = input_ids_list.count(self.IMAGE_TOKEN_ID)
-            if count != len(images):
-                raise ValueError(
-                    f"Image placeholder count {count} does not match image count {len(images)}"
-                )
+            self._validate_image_placeholders(input_ids_list, len(images))
             artifacts = await self.prepare_media_artifacts(
                 images,
                 content_hashes=getattr(request_obj, "mm_content_hashes", None),

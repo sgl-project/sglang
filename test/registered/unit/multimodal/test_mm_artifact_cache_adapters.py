@@ -67,11 +67,10 @@ class _StubTokenizer:
             ids.append(self.bos_token_id)
         i = 0
         while i < len(text):
-            matched = None
-            for tok, tid in self._special.items():
-                if text.startswith(tok, i):
-                    matched = (tok, tid)
-                    break
+            matched = next(
+                ((tok, tid) for tok, tid in self._special.items() if text.startswith(tok, i)),
+                None,
+            )
             if matched is not None:
                 ids.append(matched[1])
                 i += len(matched[0])
@@ -83,9 +82,7 @@ class _StubTokenizer:
     def decode(self, ids: list[int], skip_special_tokens: bool = False) -> str:
         return "".join(self._id_to_tok.get(i, "x") for i in ids)
 
-    def __call__(
-        self, text, return_tensors=None, add_special_tokens=True, **kwargs
-    ):
+    def __call__(self, text, return_tensors=None, add_special_tokens=True, **kwargs):
         ids = self.encode(text, add_special_tokens=add_special_tokens)
         if return_tensors == "pt":
             return {"input_ids": torch.tensor([ids], dtype=torch.long)}
@@ -100,8 +97,7 @@ class _StubImageProcessor:
     def __call__(self, images, return_tensors="pt", **kwargs):
         if not isinstance(images, list):
             images = [images]
-        grids = []
-        chunks = []
+        grids, chunks = [], []
         for img in images:
             w, h = img.size
             gh = max(
@@ -180,7 +176,39 @@ class _DummyConfig(SimpleNamespace):
         }
 
 
-def _finalize(proc, out: MultimodalProcessorOutput) -> MultimodalProcessorOutput:
+def _run_model(
+    proc, model: str, images: list, *, prefix: str = "hi ", placeholders: int | None = None
+) -> MultimodalProcessorOutput:
+    n = len(images) if placeholders is None else placeholders
+    if model == "m3":
+        coro = proc.process_mm_data_async(
+            image_data=images,
+            audio_data=None,
+            input_text=prefix + " ".join("]<]image[>[" for _ in range(n)),
+            request_obj=SimpleNamespace(video_data=None, audio_data=None),
+        )
+    elif model == "glm4v":
+        coro = proc.process_mm_data_async(
+            image_data=images,
+            input_text=prefix + " ".join("<|image|>" for _ in range(n)),
+            request_obj=SimpleNamespace(video_data=None, audio_data=None),
+        )
+    elif model == "inkling2":
+        ids = [11] + [tok for _ in range(n) for tok in (INKLING_IMAGE_TOKEN_ID, 22)]
+        coro = proc.process_mm_data_async(
+            image_data=images,
+            request_obj=SimpleNamespace(input_ids=ids, video_data=None),
+        )
+    elif model == "dsv41":
+        ids = [10] + [tok for _ in range(n) for tok in (3001, 20)]
+        coro = proc.process_mm_data_async(
+            image_data=images,
+            input_text=ids,
+            request_obj=SimpleNamespace(),
+        )
+    else:
+        raise ValueError(f"Unknown model: {model}")
+    out = asyncio.run(coro)
     proc.finalize_cache_identities(out)
     for item in out.mm_items:
         item.set_pad_value()
@@ -241,23 +269,6 @@ def _make_model(
                 )
                 proc = MiniMaxM3VLProcessor(hf_cfg, server_args, hf_proc, "default")
                 proc.bind_model_dtype(torch.bfloat16)
-
-                def _run(images, prefix="hi "):
-                    prompt = prefix + " ".join("]<]image[>[" for _ in images)
-                    return _finalize(
-                        proc,
-                        asyncio.run(
-                            proc.process_mm_data_async(
-                                image_data=images,
-                                audio_data=None,
-                                input_text=prompt,
-                                request_obj=SimpleNamespace(
-                                    video_data=None, audio_data=None
-                                ),
-                            )
-                        ),
-                    )
-
             elif model == "glm4v":
                 tok = _StubTokenizer(
                     {
@@ -272,9 +283,7 @@ def _make_model(
                     bos_token_id=bos_token_id,
                 )
                 hf_proc = _StubHfProcessor(
-                    tok,
-                    _StubImageProcessor(patch_size=14, merge_size=2),
-                    "<|image|>",
+                    tok, _StubImageProcessor(patch_size=14, merge_size=2), "<|image|>"
                 )
                 hf_cfg = _DummyConfig(
                     model_type="glm4v",
@@ -293,22 +302,6 @@ def _make_model(
                 )
                 proc = Glm4vImageProcessor(hf_cfg, server_args, hf_proc, "default")
                 proc.bind_model_dtype(torch.bfloat16)
-
-                def _run(images, prefix="hi "):
-                    prompt = prefix + " ".join("<|image|>" for _ in images)
-                    return _finalize(
-                        proc,
-                        asyncio.run(
-                            proc.process_mm_data_async(
-                                image_data=images,
-                                input_text=prompt,
-                                request_obj=SimpleNamespace(
-                                    video_data=None, audio_data=None
-                                ),
-                            )
-                        ),
-                    )
-
             elif model == "inkling2":
                 tok = _StubTokenizer({"<img/>": INKLING_IMAGE_TOKEN_ID})
                 hf_proc = SimpleNamespace(
@@ -322,23 +315,6 @@ def _make_model(
                 proc = Inkling2MultimodalProcessor(
                     hf_cfg, server_args, hf_proc, "default"
                 )
-
-                def _run(images, prefix=None):
-                    ids = [11]
-                    for _ in images:
-                        ids.extend([INKLING_IMAGE_TOKEN_ID, 22])
-                    return _finalize(
-                        proc,
-                        asyncio.run(
-                            proc.process_mm_data_async(
-                                image_data=images,
-                                request_obj=SimpleNamespace(
-                                    input_ids=ids, video_data=None
-                                ),
-                            )
-                        ),
-                    )
-
             elif model == "dsv41":
                 tok = _StubTokenizer({"<image>": 3001})
                 hf_cfg = _DummyConfig(
@@ -352,25 +328,9 @@ def _make_model(
                     vision_max_n_token=256,
                 )
                 proc = DeepseekV41ImageProcessor(hf_cfg, server_args, tok, "default")
-
-                def _run(images, prefix=None):
-                    ids = [10]
-                    for _ in images:
-                        ids.extend([3001, 20])
-                    return _finalize(
-                        proc,
-                        asyncio.run(
-                            proc.process_mm_data_async(
-                                image_data=images,
-                                input_text=ids,
-                                request_obj=SimpleNamespace(),
-                            )
-                        ),
-                    )
-
             else:
                 raise ValueError(f"Unknown model: {model}")
-            yield proc, _run
+            yield proc, lambda imgs, **kw: _run_model(proc, model, imgs, **kw)
         finally:
             if proc is not None:
                 proc.shutdown()
@@ -428,6 +388,15 @@ def test_cache_off_on_full_parity(model: str):
     _assert_outputs_equal(off_single, cold)
     _assert_outputs_equal(off_single, hit)
     _assert_outputs_equal(off_pair, partial)
+
+
+@pytest.mark.parametrize("model", ["m3", "glm4v", "inkling2", "dsv41"])
+def test_placeholder_mismatch_fails_before_caching(model: str):
+    img = _png_data_url(84, 42, (20, 80, 180))
+    with _make_model(model, cache_mb=64) as (proc, run):
+        with pytest.raises(ValueError):
+            run([ImageData(url=img)], placeholders=0)
+        assert len(proc.mm_preprocess_cache) == 0
 
 
 def test_m3_max_long_side_pixel_isolates_cache_keys():

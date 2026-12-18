@@ -1448,8 +1448,9 @@ class BaseMultimodalProcessor(MultimodalProcessorMixin, ABC):
         """
         return resolve_hf_image_token_counts(self._processor, images)
 
-    @staticmethod
+    @classmethod
     def _expand_input_ids(
+        cls,
         original_ids: List[int],
         counts: List[int],
         placeholder_token_id: Optional[int],
@@ -1464,25 +1465,10 @@ class BaseMultimodalProcessor(MultimodalProcessorMixin, ABC):
         """
         if placeholder_token_id is None:
             raise ValueError("placeholder_token_id is not set for this processor")
-
-        num_placeholders = sum(
-            1 for token_id in original_ids if token_id == placeholder_token_id
+        expanded_ids, _ = cls.expand_image_placeholders(
+            original_ids, placeholder_token_id, counts
         )
-        if num_placeholders != len(counts):
-            raise ValueError(
-                f"prompt has {num_placeholders} image placeholder token(s) but "
-                f"{len(counts)} image(s) were provided"
-            )
-
-        rebuilt: List[int] = []
-        next_image_idx = 0
-        for token_id in original_ids:
-            if token_id == placeholder_token_id:
-                rebuilt.extend([placeholder_token_id] * counts[next_image_idx])
-                next_image_idx += 1
-            else:
-                rebuilt.append(token_id)
-        return rebuilt
+        return expanded_ids
 
     def process_and_combine_mm_data(
         self,
@@ -1718,9 +1704,7 @@ class BaseMultimodalProcessor(MultimodalProcessorMixin, ABC):
                 output.input_ids, output.mm_items
             )
 
-    def tokenize_image_prompt(
-        self, input_text: Union[str, Sequence[int]]
-    ) -> List[int]:
+    def tokenize_image_prompt(self, input_text: Union[str, Sequence[int]]) -> List[int]:
         """Tokenize a raw prompt while preserving pre-tokenized IDs and BOS rules."""
         if not isinstance(input_text, str):
             return list(input_text)

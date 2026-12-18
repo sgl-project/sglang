@@ -7,6 +7,7 @@ from typing import List, Optional, Tuple, Union
 import numpy as np
 import torch
 from transformers import ProcessorMixin
+from transformers.image_processing_utils import BaseImageProcessor
 
 from sglang.srt.layers.rotary_embedding import MRotaryEmbedding
 from sglang.srt.managers.req_types import MultimodalProcessorOutput
@@ -645,11 +646,28 @@ class Glm4vImageProcessor(MediaArtifactCacheMixin, SGLangBaseProcessor):
         if not entries:
             return []
         processor, _ = self._resolve_processor(processor)
-        result = processor.image_processor(
-            images=[entry.media for entry in entries],
-            return_tensors="pt",
-            **(self.image_config or {}),
-        )
+        image_kwargs = dict(self.image_config or {})
+        processor_device = None
+        if (
+            isinstance(processor.image_processor, BaseImageProcessor)
+            and not self.disable_fast_image_processor
+        ):
+            processor_device = self._fast_image_processor_device(processor)
+            if processor_device is not None:
+                image_kwargs["device"] = processor_device
+        images = [
+            entry.media.cpu()
+            if processor_device is None
+            and isinstance(entry.media, torch.Tensor)
+            and entry.media.device.type != "cpu"
+            else entry.media
+            for entry in entries
+        ]
+        with self._temporary_fast_processor_cuda_pool(processor_device):
+            result = processor.image_processor(
+                images=images, return_tensors="pt", **image_kwargs
+            )
+            self._move_processor_output_to_cpu(result)
         return self.build_image_grid_artifacts(
             entries,
             result,
@@ -661,19 +679,7 @@ class Glm4vImageProcessor(MediaArtifactCacheMixin, SGLangBaseProcessor):
         self,
         input_ids: Sequence[int],
         artifacts: Sequence[TensorMediaArtifact],
-    ) -> Optional[MultimodalProcessorOutput]:
-        placeholder_count = sum(
-            1 for token_id in input_ids if token_id == self.IM_TOKEN_ID
-        )
-        if placeholder_count == 0:
-            raise ValueError(
-                f"Received {len(artifacts)} image(s), but the prompt has no "
-                f"{self.IMAGE_TOKEN} placeholder. Check the chat template or "
-                "input token IDs."
-            )
-        if placeholder_count != len(artifacts):
-            return None
-
+    ) -> MultimodalProcessorOutput:
         expanded_ids, offsets = self.expand_image_placeholders(
             input_ids,
             self.IM_TOKEN_ID,
@@ -719,15 +725,20 @@ class Glm4vImageProcessor(MediaArtifactCacheMixin, SGLangBaseProcessor):
             and not getattr(request_obj, "audio_data", None)
             and not any(self._is_preprocessed_input(item) for item in image_data)
         ):
-            artifacts = await self.prepare_media_artifacts(
-                image_data,
-                content_hashes=getattr(request_obj, "mm_content_hashes", None),
-            )
-            composed = self.compose_image_artifacts(
-                self.tokenize_image_prompt(input_text), artifacts
-            )
-            if composed is not None:
-                return composed
+            input_ids = self.tokenize_image_prompt(input_text)
+            placeholder_count = input_ids.count(self.IM_TOKEN_ID)
+            if placeholder_count == 0:
+                raise ValueError(
+                    f"Received {len(image_data)} image(s), but the prompt has no "
+                    f"{self.IMAGE_TOKEN} placeholder. Check the chat template or "
+                    "input token IDs."
+                )
+            if placeholder_count == len(image_data):
+                artifacts = await self.prepare_media_artifacts(
+                    image_data,
+                    content_hashes=getattr(request_obj, "mm_content_hashes", None),
+                )
+                return self.compose_image_artifacts(input_ids, artifacts)
         # Bare base64 video must use SGLang's decoder because HF treats it as a path-like string.
         video_urls, video_configs = split_glm_video_items(request_obj.video_data)
         video_processor = getattr(self._processor, "video_processor", None)

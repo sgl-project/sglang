@@ -24,7 +24,6 @@ media, a prompt-specific ``MultimodalDataItem``, or a ViT embedding-cache entry.
 from __future__ import annotations
 
 import asyncio
-import uuid
 from collections.abc import Callable, Mapping, Sequence
 from concurrent.futures import Future
 from copy import deepcopy
@@ -47,7 +46,6 @@ from sglang.srt.multimodal.cache import (
     parse_content_hash,
     snapshot_media,
 )
-from sglang.srt.multimodal.cache.digest import structured_digest
 from sglang.srt.multimodal.cache.identity import resolve_multimodal_item_identity
 from sglang.srt.multimodal.media_budget import (
     decoding_admitted_media,
@@ -271,6 +269,30 @@ class MediaArtifactCacheMixin:
         )
         return int.from_bytes(identity, "big")
 
+    def build_tensor_artifact(
+        self,
+        entry: MediaArtifactInput,
+        *,
+        feature: torch.Tensor,
+        metadata: dict[str, Any],
+        num_tokens: int,
+        modality: Modality = Modality.IMAGE,
+    ) -> TensorMediaArtifact:
+        """Construct a TensorMediaArtifact with canonical media identity."""
+        feature_hash = self.compute_media_identity(
+            feature=feature,
+            metadata=metadata,
+            modality=modality,
+        )
+        return TensorMediaArtifact(
+            content_digest=entry.content_digest,
+            artifact_key=entry.artifact_key,
+            feature_hash=feature_hash,
+            feature=feature,
+            model_specific_data=metadata,
+            num_tokens=num_tokens,
+        )
+
     def build_mm_item(
         self,
         artifact: TensorMediaArtifact,
@@ -287,7 +309,7 @@ class MediaArtifactCacheMixin:
             processor_fingerprint=self.processor_fingerprint,
         )
         if envs.SGLANG_MM_SKIP_COMPUTE_HASH.get():
-            item.set_identity(structured_digest(("uncached-mm", uuid.uuid4().bytes)))
+            item.set_pad_value()
         else:
             item.set_identity(artifact.feature_hash.to_bytes(32, "big"))
         return item
@@ -322,19 +344,11 @@ class MediaArtifactCacheMixin:
             feature = part.contiguous()
             if cast_feature is not None:
                 feature = cast_feature(feature)
-            model_specific_data = {"image_grid_thw": grid.unsqueeze(0)}
-            feature_hash = self.compute_media_identity(
-                feature=feature,
-                metadata=model_specific_data,
-                modality=Modality.IMAGE,
-            )
             artifacts.append(
-                TensorMediaArtifact(
-                    content_digest=entry.content_digest,
-                    artifact_key=entry.artifact_key,
-                    feature_hash=feature_hash,
+                self.build_tensor_artifact(
+                    entry,
                     feature=feature,
-                    model_specific_data=model_specific_data,
+                    metadata={"image_grid_thw": grid.unsqueeze(0)},
                     num_tokens=int(grid[0] * grid[1] * grid[2]) // merge_area,
                 )
             )
@@ -815,6 +829,7 @@ class MediaArtifactCacheMixin:
                 previous = previous_metadata.get(missed.key)
                 if (
                     previous is not None
+                    and not envs.SGLANG_MM_SKIP_COMPUTE_HASH.get()
                     and previous.feature_hash != artifact.feature_hash
                 ):
                     raise RuntimeError(
