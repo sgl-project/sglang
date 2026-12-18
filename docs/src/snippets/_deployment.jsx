@@ -2610,7 +2610,9 @@ export const Deployment = ({ config, benchmarks, agenticLink }) => {
       color: isDark ? "#FDBA74" : "#C2410C",
       fontWeight: 600,
       textDecoration: "underline",
-      textUnderlineOffset: "2px",
+      textUnderlineOffset: "0.34em",
+      textDecorationThickness: "1px",
+      textDecorationSkipInk: "none",
     };
     let last = 0;
     for (let m; (m = re.exec(text)); last = m.index + m[0].length) {
@@ -3460,7 +3462,7 @@ export const Deployment = ({ config, benchmarks, agenticLink }) => {
                     <span className="sgd-builder-choice-dot" aria-hidden="true" />
                     <span className="sgd-builder-hw-line">
                       <strong>{cleanBuilderText(item.label)}</strong>
-                      <small>{cleanBuilderText(item.subtitle)}</small>
+                      {cleanBuilderText(item.subtitle) ? <small>{cleanBuilderText(item.subtitle)}</small> : null}
                     </span>
                   </button>
                 );
@@ -3568,7 +3570,7 @@ export const Deployment = ({ config, benchmarks, agenticLink }) => {
                             role="combobox"
                             aria-haspopup="listbox"
                             aria-expanded={isOpen}
-                            aria-controls={menuId}
+                            aria-controls={isOpen ? menuId : undefined}
                             aria-labelledby={labelId}
                             aria-activedescendant={isOpen ? `${menuId}-opt-${topologyActiveIdx}` : undefined}
                             onClick={() => {
@@ -3874,6 +3876,8 @@ export const Deployment = ({ config, benchmarks, agenticLink }) => {
                 <button
                   type="button"
                   role="tab"
+                  id={`${DEPLOYMENT_COMPONENT_ID}-serve-tab-${mode}`}
+                  aria-controls={`${DEPLOYMENT_COMPONENT_ID}-serve-panel`}
                   aria-selected={activeRunMode === mode}
                   data-selected={activeRunMode === mode ? "true" : "false"}
                   key={mode}
@@ -3906,7 +3910,12 @@ export const Deployment = ({ config, benchmarks, agenticLink }) => {
               </label>
             </div>
           )}
-          <div className="sgd-builder-code">
+          <div
+            className="sgd-builder-code"
+            role={serve && runModes.length > 1 ? "tabpanel" : undefined}
+            id={serve && runModes.length > 1 ? `${DEPLOYMENT_COMPONENT_ID}-serve-panel` : undefined}
+            aria-labelledby={serve && runModes.length > 1 ? `${DEPLOYMENT_COMPONENT_ID}-serve-tab-${activeRunMode}` : undefined}
+          >
             <pre
               className={expanded ? "is-expanded" : ""}
               ref={bindOverflowX(`builder-${type}`)}
@@ -3952,7 +3961,7 @@ export const Deployment = ({ config, benchmarks, agenticLink }) => {
         style={{ scrollMarginTop: "104px" }}
         aria-label={`${config.modelName} command builder`}
       >
-        <nav className="sgd-builder-scope-tabs" role="tablist" aria-label="Command builder scope">
+        <div className="sgd-builder-scope-tabs" role="tablist" aria-label="Command builder scope">
           {["base", "serve", "request"].map((scope, idx, scopes) => (
             <button
               type="button"
@@ -3978,7 +3987,7 @@ export const Deployment = ({ config, benchmarks, agenticLink }) => {
               <span>{scopeLabel[scope]}</span>
             </button>
           ))}
-        </nav>
+        </div>
 
         <div className="sgd-builder-main" data-scope={builderScope}>
           <div
@@ -4279,6 +4288,8 @@ export const Deployment = ({ config, benchmarks, agenticLink }) => {
                           if (btns && btns[nextIdx]) btns[nextIdx].focus();
                         }}
                         role="tab"
+                        id={`${DEPLOYMENT_COMPONENT_ID}-run-tab-${mode}`}
+                        aria-controls={`${DEPLOYMENT_COMPONENT_ID}-run-panel`}
                         aria-selected={activeRunMode === mode}
                       >
                         <span>{mode === "docker" ? "Docker" : "Python"}</span>
@@ -4316,7 +4327,13 @@ export const Deployment = ({ config, benchmarks, agenticLink }) => {
                 )}
               </div>
             </div>
-            <pre className="sg-cmd-pre" style={s.commandPre}>{command}</pre>
+            <pre
+              className="sg-cmd-pre"
+              role={runModes.length > 1 ? "tabpanel" : undefined}
+              id={runModes.length > 1 ? `${DEPLOYMENT_COMPONENT_ID}-run-panel` : undefined}
+              aria-labelledby={runModes.length > 1 ? `${DEPLOYMENT_COMPONENT_ID}-run-tab-${activeRunMode}` : undefined}
+              style={s.commandPre}
+            >{command}</pre>
             {cell && cell.warn && (
               <div style={s.mtpWarn}>
                 <span style={s.mtpWarnIcon} aria-hidden="true">{renderUiIcon("warning")}</span>
@@ -4398,7 +4415,9 @@ export const Deployment = ({ config, benchmarks, agenticLink }) => {
               color: isDark ? "#FDBA74" : "#C2410C",
               fontWeight: 600,
               textDecoration: "underline",
-              textUnderlineOffset: "2px",
+              textUnderlineOffset: "0.34em",
+              textDecorationThickness: "1px",
+              textDecorationSkipInk: "none",
               textDecorationColor: "currentColor",
             }}>
               {note.label}
@@ -4445,7 +4464,7 @@ export const Deployment = ({ config, benchmarks, agenticLink }) => {
               gap: "4px",
             }}
           >
-            <span style={{ textDecoration: "underline", textUnderlineOffset: "2px" }}>Open the Playground</span>
+            <span style={{ textDecoration: "underline", textUnderlineOffset: "0.34em", textDecorationThickness: "1px", textDecorationSkipInk: "none" }}>Open the Playground</span>
             {renderUiIcon("arrow-right", 12)}
           </button>
         </div>
@@ -4479,15 +4498,33 @@ export const Deployment = ({ config, benchmarks, agenticLink }) => {
               cursor: "pointer",
               fontSize: "12px",
               fontWeight: 600,
-              lineHeight: "1.45",
+              lineHeight: "1.55",
               textAlign: "left",
               display: "inline",
             }}
           >
-            <span style={{ textDecoration: "underline", textUnderlineOffset: "2px" }}>Jump to the Agentic Long-Context</span>{" "}
-            <span style={{ display: "inline-flex", alignItems: "center", gap: "4px", whiteSpace: "nowrap", verticalAlign: "baseline" }}>
-              <span style={{ textDecoration: "underline", textUnderlineOffset: "2px" }}>section</span>
-              {renderUiIcon("arrow-right", 12)}
+            <span
+              style={{
+                textDecoration: "underline",
+                textUnderlineOffset: "0.34em",
+                textDecorationThickness: "1px",
+                textDecorationSkipInk: "none",
+              }}
+            >
+              Jump to the Agentic Long-Context{" "}
+              <span style={{ whiteSpace: "nowrap" }}>
+                section
+                <span
+                  style={{
+                    display: "inline-flex",
+                    alignItems: "center",
+                    verticalAlign: "-0.15em",
+                    marginLeft: "4px",
+                  }}
+                >
+                  {renderUiIcon("arrow-right", 12)}
+                </span>
+              </span>
             </span>
           </button>
         </div>
@@ -4681,6 +4718,7 @@ export const Deployment = ({ config, benchmarks, agenticLink }) => {
                         <button
                           key={a.key}
                           type="button"
+                          aria-pressed={a.key === selAcc.key}
                           style={{ ...s.benchChip, ...(a.key === selAcc.key ? s.benchChipActive : {}) }}
                           onClick={() => setBenchAcc(a.key)}
                         >
@@ -4723,6 +4761,7 @@ export const Deployment = ({ config, benchmarks, agenticLink }) => {
                         <button
                           key={c}
                           type="button"
+                          aria-pressed={c === selConc}
                           style={{ ...s.benchChip, ...(c === selConc ? s.benchChipActive : {}) }}
                           onClick={() => setBenchConc(c)}
                         >
