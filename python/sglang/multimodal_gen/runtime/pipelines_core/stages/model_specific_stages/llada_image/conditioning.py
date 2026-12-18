@@ -353,6 +353,7 @@ class LLaDAImageTextEncoderRunner:
             model_config=self.worker.model_config,
             spec_algorithm=SpeculativeAlgorithm.NONE,
             dllm_config=None,
+            device=self.model_runner.device,
         )
         try:
             batch.prepare_for_extend()
