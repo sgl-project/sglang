@@ -832,6 +832,12 @@ class Fp8LinearMethod(LinearMethodBase):
     def process_weights_after_loading_block_quant(self, layer: Module) -> None:
         # Per layer, not on self: a DCP q_b_proj replica shares this method.
         layer.small_m_w8a16 = False
+        if getattr(layer, "_dwdp_managed_weight", False):
+            # Dense DWDP aliases layer.weight to a shared rotating gather slot that
+            # is unpopulated at load time; leave slot storage and scales untouched.
+            if hasattr(layer, "_block_fp8_bf16_weight"):
+                layer._block_fp8_bf16_weight = None
+            return
         if self.use_npu_block_fp8:
             # G-B consumes checkpoint-layout E4M3 weights and FP32 scales.
             return

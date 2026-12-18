@@ -216,7 +216,18 @@ class ShardStore:
     def finish_load(self) -> None:
         if self.dummy_load and not any(self._loaded):
             g = torch.Generator(device=self.device).manual_seed(1234 + self.group_rank)
-            self.shard.uniform_(-1e-3, 1e-3, generator=g)
+            if self.dtype in (torch.float8_e4m3fn, torch.float8_e4m3fnuz):
+                # PyTorch has no uniform_ kernel for FP8 dtypes; fill in bounded
+                # float32 chunks so peak extra memory stays small.
+                chunk_elems = 1 << 22  # 4M elements = 16 MB float32 buffer
+                total = self.shard.numel()
+                for offset in range(0, total, chunk_elems):
+                    n = min(chunk_elems, total - offset)
+                    buf = torch.empty(n, dtype=torch.float32, device=self.device)
+                    buf.uniform_(-1e-3, 1e-3, generator=g)
+                    self.shard[offset : offset + n].copy_(buf.to(self.dtype))
+            else:
+                self.shard.uniform_(-1e-3, 1e-3, generator=g)
             for u, layout in enumerate(self.layouts):
                 self._loaded[u] = {
                     j: [(0, pc.rows)] for j, pc in enumerate(layout.pieces)

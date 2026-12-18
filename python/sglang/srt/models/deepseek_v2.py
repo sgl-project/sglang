@@ -84,6 +84,7 @@ from sglang.srt.layers.aux_hidden_states import (
     AuxHiddenStateAccumulator,
     AuxHiddenStatePacker,
 )
+from sglang.srt.layers.communication.dense_dwdp import DenseDwdp
 from sglang.srt.layers.cp.cp_decode_attn_tp import (
     can_defer_cp_decode_attn_tp,
     configure_cp_decode_attn_tp,
@@ -780,6 +781,7 @@ class DeepseekV2MoE(nn.Module):
         is_deepseek_v4: bool = False,
         vl_correction_bias: bool = False,
         reduce_results: bool = True,
+        dense_dwdp: Optional[DenseDwdp] = None,
     ):
         super().__init__()
         self.moe_a2a_backend = get_moe_a2a_backend()
@@ -1034,6 +1036,19 @@ class DeepseekV2MoE(nn.Module):
                 prefix=add_prefix("shared_experts", prefix),
                 parallel_group="replicated" if _shared_expert_use_tp1 else "tp",
             )
+            if (
+                dense_dwdp is not None
+                and dense_dwdp.shared is not None
+                and _shared_expert_use_tp1
+            ):
+                dense_dwdp.shared.register(
+                    layer_id,
+                    owner=self.shared_experts,
+                    projs=(
+                        ("gate_up_proj", "col", self.shared_experts.gate_up_proj),
+                        ("down_proj", "row", self.shared_experts.down_proj),
+                    ),
+                )
             # Flags must be set before weight load so
             # process_weights_after_loading sees them and builds the
             # [Up, Gate]-interleaved weight + scale.
@@ -2461,6 +2476,7 @@ class DeepseekV2AttentionMLA(
         sliding_window_size: int = -1,
         enable_flashindexer: bool = False,
         is_nope_layer: bool = False,
+        dense_dwdp: Optional[DenseDwdp] = None,
     ) -> None:
         super().__init__()
         self.layer_id = layer_id
@@ -2728,6 +2744,15 @@ class DeepseekV2AttentionMLA(
         self.init_mla_forward()
         self.init_mla_fused_rope_rocm_forward()
         self.init_mla_fused_rope_cpu_forward()
+
+        if dense_dwdp is not None and dense_dwdp.mla is not None:
+            par = get_parallel()
+            mla_projs = [("o_proj", "row", self.o_proj)]
+            if self.has_q_b_proj and not (par.dcp_enabled and par.dcp_replicate_q_proj):
+                mla_projs.append(("q_b_proj", "col", self.q_b_proj))
+            if self.indexer is not None and hasattr(self.indexer, "wq_b"):
+                mla_projs.append(("indexer.wq_b", "replicated", self.indexer.wq_b))
+            dense_dwdp.mla.register(layer_id, owner=self, projs=mla_projs)
 
     @contextmanager
     def maybe_use_decode_attn_tp(self, forward_batch: ForwardBatch):
@@ -3077,6 +3102,7 @@ class DeepseekV2DecoderLayer(nn.Module):
         alt_stream: Optional[torch.cuda.Stream] = None,
         skip_rope: bool = False,
         build_stages: bool = True,
+        dense_dwdp: Optional[DenseDwdp] = None,
     ) -> None:
         super().__init__()
         self.moe_a2a_backend = get_moe_a2a_backend()
@@ -3121,6 +3147,7 @@ class DeepseekV2DecoderLayer(nn.Module):
             alt_stream=alt_stream,
             skip_rope=skip_rope,
             is_nextn=is_nextn,
+            **({"dense_dwdp": dense_dwdp} if dense_dwdp is not None else {}),
         )
         if not hasattr(config, "q_lora_rank") and envs.SGLANG_USE_AG_AFTER_QLORA.get():
             raise ValueError(
@@ -3140,6 +3167,7 @@ class DeepseekV2DecoderLayer(nn.Module):
                 alt_stream=alt_stream,
                 is_nextn=is_nextn,
                 reduce_results=False,
+                **({"dense_dwdp": dense_dwdp} if dense_dwdp is not None else {}),
             )
         else:
             mlp_parallel_group = "replicated" if is_dense_ffn_fully_dp() else "tp"
@@ -3155,6 +3183,23 @@ class DeepseekV2DecoderLayer(nn.Module):
                 allow_fused_down=False,
                 enable_silu_fp8_down_fusion=self.enable_silu_fp8_down_fusion,
             )
+            dense_mlp_family = (
+                dense_dwdp.get_family("dense_mlp") if dense_dwdp is not None else None
+            )
+            if dense_mlp_family is not None and mlp_parallel_group == "replicated":
+                dense_mlp_family.register(
+                    layer_id,
+                    owner=self.mlp,
+                    projs=(
+                        ("gate_up_proj", "col", self.mlp.gate_up_proj),
+                        ("down_proj", "row", self.mlp.down_proj),
+                    ),
+                )
+        self._dense_dwdp = (
+            dense_dwdp
+            if dense_dwdp is not None and dense_dwdp.needs_layer_hook(layer_id)
+            else None
+        )
         # Start the next layer's layer-split KV broadcast after the MoE when the
         # MoE kernel cannot overlap another collective; otherwise before it.
         self.prefetch_kv_after_mlp = (
@@ -3306,6 +3351,9 @@ class DeepseekV2DecoderLayer(nn.Module):
         next_full_attention_layer_id: Optional[int] = None,
     ) -> torch.Tensor:
         hidden_states_orig = residual_access.buffer(hidden_states)
+        dwdp = getattr(self, "_dense_dwdp", None)
+        if dwdp is not None:
+            dwdp.on_layer_start(self.layer_id)
         hidden_states = self.attn_boundary.prepare(
             hidden_states,
             forward_batch,
@@ -3340,6 +3388,8 @@ class DeepseekV2DecoderLayer(nn.Module):
             )
 
         hidden_states = self.attn_boundary.finish(hidden_states, forward_batch)
+        if dwdp is not None:
+            dwdp.on_attn_end(self.layer_id)
         hidden_states = self.ffn_boundary.prepare(hidden_states, forward_batch)
 
         if isinstance(self.mlp, DeepseekV2MLP):
@@ -3495,6 +3545,40 @@ class DeepseekV2Model(nn.Module):
             else None
         )
 
+        self.dense_dwdp: Optional[DenseDwdp] = None
+        parallel = get_parallel()
+        if parallel.dense_dwdp_size is not None:
+            num_layers = config.num_hidden_layers
+            moe_layers = [
+                l
+                for l in range(num_layers)
+                if self.decoder_layer_cls._is_layer_sparse(config, l, is_nextn=False)
+            ]
+            dense_layers = [
+                l
+                for l in range(num_layers)
+                if not self.decoder_layer_cls._is_layer_sparse(
+                    config, l, is_nextn=False
+                )
+            ]
+            shard_shared = (
+                (config.n_shared_experts or 0) > 0
+                and get_num_fused_shared_experts() == 0
+                and DenseDwdp.saves_memory(len(moe_layers), parallel.dense_dwdp_size)
+            )
+            self.dense_dwdp = DenseDwdp(
+                group_size=parallel.dense_dwdp_size,
+                mla_layers=list(range(num_layers)),
+                shared_expert_layers=moe_layers if shard_shared else (),
+                dummy_load=get_model().load_format == "dummy",
+            )
+            if (
+                dense_layers
+                and is_dense_ffn_fully_dp()
+                and DenseDwdp.saves_memory(len(dense_layers), parallel.dense_dwdp_size)
+            ):
+                self.dense_dwdp.register_family("dense_mlp", dense_layers)
+
         self.layers, self.start_layer, self.end_layer = make_pp_layers(
             config.num_hidden_layers,
             lambda idx, prefix: self.decoder_layer_cls(
@@ -3504,6 +3588,11 @@ class DeepseekV2Model(nn.Module):
                 prefix=prefix,
                 alt_stream=self.alt_stream,
                 skip_rope=config.qk_rope_head_dim == 0,
+                **(
+                    {"dense_dwdp": self.dense_dwdp}
+                    if self.dense_dwdp is not None
+                    else {}
+                ),
             ),
             prefix=add_prefix("layers", prefix),
             offloader_kwargs=dict(
@@ -3538,6 +3627,12 @@ class DeepseekV2Model(nn.Module):
         )
 
         local_layer_ids = list(range(self.start_layer, self.end_layer))
+        if self.dense_dwdp is not None:
+            self.dense_dwdp.build()
+            for li in local_layer_ids:
+                self.layers[li]._dense_dwdp = (
+                    self.dense_dwdp if self.dense_dwdp.needs_layer_hook(li) else None
+                )
         self.next_full_attention_layer_id = dict(
             zip(local_layer_ids, local_layer_ids[1:])
         )
@@ -3989,6 +4084,15 @@ class DeepseekV2ForCausalLM(nn.Module, DeepseekV2WeightLoaderMixin):
 
     def load_weights(self, weights: Iterable[Tuple[str, torch.Tensor]], is_nextn=False):
         self.do_load_weights(weights, is_nextn)
+
+    def post_load_weights(
+        self,
+        is_nextn: bool = False,
+        weight_names: Optional[Iterable[str]] = None,
+    ) -> None:
+        if not is_nextn and getattr(self.model, "dense_dwdp", None) is not None:
+            self.model.dense_dwdp.finish_load()
+        super().post_load_weights(is_nextn=is_nextn, weight_names=weight_names)
 
     def get_embed_and_head(self):
         return self.model.embed_tokens.weight, self.lm_head.weight

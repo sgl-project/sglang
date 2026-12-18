@@ -352,6 +352,26 @@ def handle_shared_experts_dwdp(server_args: Any):
         )
 
 
+_DENSE_DWDP_EXTRA_ARCHS = frozenset(
+    {
+        "DeepseekV2ForCausalLM",
+        "DeepseekV3ForCausalLM",
+        "DeepseekV32ForCausalLM",
+    }
+)
+
+
+def _supports_dense_dwdp(hf_config: Any, *, flag: str) -> bool:
+    from sglang.srt.configs.model_config import is_kimi_k3
+
+    if is_kimi_k3(hf_config):
+        return True
+    if flag == "--dense-dwdp-size":
+        archs = getattr(hf_config, "architectures", None) or ()
+        return bool(archs and archs[0] in _DENSE_DWDP_EXTRA_ARCHS)
+    return False
+
+
 def _validate_dwdp(server_args: Any, *, flag: str, size: int) -> int:
     cfg = resolving_view(server_args)
     if cfg.disaggregation_mode != "prefill":
@@ -387,13 +407,22 @@ def _validate_dwdp(server_args: Any, *, flag: str, size: int) -> int:
             f"{cfg.weight_cache_mode}: cached weights skip the shard loaders."
         )
     if parse_connector_type(cfg.model_path) == ConnectorType.INSTANCE:
-        raise ValueError(f"{flag} requires a Kimi-K3 model configuration.")
-    from sglang.srt.configs.model_config import is_kimi_k3
-
+        raise ValueError(f"{flag} requires a supported model configuration.")
     hf_config = model_config_of(server_args).hf_config
-    if not is_kimi_k3(hf_config):
+    if not _supports_dense_dwdp(hf_config, flag=flag):
+        supported = (
+            "Kimi-K3 and DeepSeek-V2/V3/V3.2"
+            if flag == "--dense-dwdp-size"
+            else "Kimi-K3"
+        )
         raise ValueError(
-            f"{flag} is only supported for Kimi-K3 (got {hf_config.architectures[0]})."
+            f"{flag} is only supported for {supported} "
+            f"(got {hf_config.architectures[0]})."
+        )
+    if cfg.enable_two_batch_overlap:
+        raise ValueError(
+            f"{flag} does not support --enable-two-batch-overlap: rotating layer "
+            "slots cannot overlap across interleaved micro-batches."
         )
     graph = cfg.cuda_graph_config
     for phase in ("prefill", "decode"):
