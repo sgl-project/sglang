@@ -276,6 +276,9 @@ class LightningIndexerMetadata:
         )
         self.residual.copy_(lengths % compress_ratio)
         self.valid.copy_(self.topk_columns < (visible // compress_ratio)[:, None])
+        # arch35 requires a schedule. On arch22, only the fast path uses it,
+        # which requires the number of query heads to be a multiple of 8.
+        # This model has only 4 indexer heads, so generating it would be wasted work.
         if is_npu_arch35():
             schedule = lightning_indexer_v2_metadata(
                 self.profile.n_heads,
