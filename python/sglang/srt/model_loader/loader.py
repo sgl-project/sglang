@@ -44,6 +44,7 @@ import huggingface_hub
 import numpy as np
 import torch
 
+from sglang.srt.beam_search.trie_config import TRIE_OUTPUT_HEAD_FILENAME
 from sglang.srt.constants import GIB_BYTES
 from sglang.srt.kernel_plugins.amd.binding import (
     monokernel_weights_iterator,
@@ -116,6 +117,7 @@ DEFAULT_GPU_MEMORY_FRACTION_FOR_CALIBRATION = (
     0.8  # Reserve 20% GPU memory headroom for ModelOpt calibration
 )
 from sglang.srt.environ import envs
+from sglang.srt.hf_transformers.common import check_gguf_file
 from sglang.srt.layers.utils.common import set_weight_attrs
 from sglang.srt.model_loader.weight_utils import (
     CheckpointFilePrefetchHandle,
@@ -485,6 +487,20 @@ class _FullWeightLoadValidatedModel(Protocol):
     def validate_loaded_weights(self) -> None: ...
 
 
+def _load_validated_weights(
+    model: nn.Module,
+    weights: Iterable[Tuple[str, torch.Tensor]],
+    *,
+    validate_complete: bool = True,
+) -> None:
+    validate = validate_complete and isinstance(model, _FullWeightLoadValidatedModel)
+    if validate:
+        model.begin_full_weight_load()
+    model.load_weights(weights)
+    if validate:
+        model.validate_loaded_weights()
+
+
 class DefaultModelLoader(BaseModelLoader):
     """Model loader that can load different file types from disk."""
 
@@ -662,7 +678,11 @@ class DefaultModelLoader(BaseModelLoader):
 
         hf_weights_files: List[str] = []
         for pattern in allow_patterns:
-            hf_weights_files += glob.glob(os.path.join(hf_folder, pattern))
+            hf_weights_files = [
+                path
+                for path in glob.glob(os.path.join(hf_folder, pattern))
+                if os.path.basename(path) != TRIE_OUTPUT_HEAD_FILENAME
+            ]
             if len(hf_weights_files) > 0:
                 if pattern.endswith(".safetensors"):
                     use_safetensors = True
@@ -1225,14 +1245,7 @@ class DefaultModelLoader(BaseModelLoader):
             )
 
         weights = monokernel_weights_iterator(model=model, weights=weights)
-        validate = validate_complete and isinstance(
-            model, _FullWeightLoadValidatedModel
-        )
-        if validate:
-            model.begin_full_weight_load()
-        model.load_weights(weights)
-        if validate:
-            model.validate_loaded_weights()
+        _load_validated_weights(model, weights, validate_complete=validate_complete)
         if (is_nvfp4_online or is_modelopt_fp4_online) and target_device.type == "cuda":
             torch.cuda.synchronize()
             torch.cuda.empty_cache()
@@ -3215,7 +3228,7 @@ class BitsAndBytesModelLoader(BaseModelLoader):
             model_config.model_path, model_config.revision, pre_quant, load_8bit
         )
 
-        model.load_weights(qweight_iterator)
+        _load_validated_weights(model, qweight_iterator)
 
         current_platform.empty_cache()
 
@@ -3309,6 +3322,21 @@ class BitsAndBytesModelLoader(BaseModelLoader):
                 self._load_weights(model_config, model)
 
         return model.eval()
+
+
+class LiLiCorrGGUFModelLoader(DefaultModelLoader):
+    """Load LiLiCorr GGUF weights through the existing ModelOpt NVFP4 methods."""
+
+    def download_model(self, model_config: ModelConfig) -> None:
+        if not os.path.isfile(model_config.model_path):
+            raise ValueError("LiLiCorr GGUF loading requires a local file")
+
+    def _get_all_weights(self, model_config: ModelConfig, model: nn.Module):
+        from sglang.srt.hf_transformers.lilicorr_gguf import lilicorr_gguf_weights
+
+        yield from lilicorr_gguf_weights(
+            model_config.model_path, model_config.hf_config
+        )
 
 
 class GGUFModelLoader(BaseModelLoader):
@@ -3438,7 +3466,7 @@ class GGUFModelLoader(BaseModelLoader):
         with set_default_torch_dtype(model_config.dtype):
             with target_device:
                 model = _initialize_model(model_config, self.load_config, quant_config)
-            model.load_weights(weights)
+            _load_validated_weights(model, weights)
 
             for _, module in model.named_modules():
                 quant_method = getattr(module, "quant_method", None)
@@ -3784,7 +3812,7 @@ class RemoteModelLoader(BaseModelLoader):
 
         target_device = torch.device(device_config.device)
         with set_default_torch_dtype(model_config.dtype):
-            model.load_weights(self._get_weights_iterator_fs(client))
+            _load_validated_weights(model, self._get_weights_iterator_fs(client))
 
             for _, module in model.named_modules():
                 quant_method = getattr(module, "quant_method", None)
@@ -3854,7 +3882,7 @@ def load_model_with_cpu_quantization(
         )
 
         if not isinstance(self, DummyModelLoader):
-            model.load_weights(self._get_all_weights(model_config, model))
+            _load_validated_weights(model, self._get_all_weights(model_config, model))
 
         for _, module in model.named_modules():
             quant_method = getattr(module, "quant_method", None)
@@ -4361,7 +4389,8 @@ class RunaiModelStreamerLoader(BaseModelLoader):
             hf_weights_files = [
                 path
                 for path in list_safetensors(path=search_path)
-                if fnmatch.fnmatch(os.path.basename(path), os.path.basename(pattern))
+                if os.path.basename(path) != TRIE_OUTPUT_HEAD_FILENAME
+                and fnmatch.fnmatch(os.path.basename(path), os.path.basename(pattern))
             ]
             if hf_weights_files:
                 break
@@ -4535,6 +4564,14 @@ def get_model_loader(
     if model_config and model_config.quantization in ["auto-round-int8"]:
         logger.info("Using IncModelLoader due to AutoRound quantization config.")
         return IncModelLoader(load_config)
+
+    if (
+        model_config is not None
+        and load_config.load_format in (LoadFormat.AUTO, LoadFormat.GGUF)
+        and model_config.hf_config.architectures == ["LiLiCorrDraftModel"]
+        and check_gguf_file(model_config.model_path)
+    ):
+        return LiLiCorrGGUFModelLoader(load_config)
 
     modelopt_config = load_config.modelopt_config
     modelopt_workflow_requested = modelopt_config is not None and any(
