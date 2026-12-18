@@ -7,7 +7,7 @@ import torch
 
 from sglang.kernels.ops import diffusion as diffusion_ops
 from sglang.kernels.ops.diffusion import BitExactFusionGate
-from sglang.multimodal_gen.runtime.models.dits import sana_wm_components as wm
+from sglang.multimodal_gen.runtime.models.dits.sana_blocks import attention as wm
 from sglang.test.ci.ci_register import register_cuda_ci
 from sglang.test.test_utils import CustomTestCase
 
