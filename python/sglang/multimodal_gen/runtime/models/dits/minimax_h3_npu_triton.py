@@ -1,106 +1,94 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Ascend NPU Triton-Ascend fused DiT kernels for MiniMax-H3.
+"""Ascend NPU Triton-Ascend fused QKV/RoPE/Ulysses-pack kernel for MiniMax-H3.
 
-All kernels are guarded by runtime detection of ``triton`` with the Ascend
-backend and fall back cleanly when unavailable.
+The kernel is guarded by runtime detection of ``triton`` with the Ascend
+backend and falls back cleanly when unavailable.
 """
 
 from __future__ import annotations
 
 import torch
 
-from sglang.multimodal_gen.runtime.layers.attention.backends.laser_attn_triton import (
-    _HAS_TRITON,
-    _require_num_vectorcores,
-    can_use_npu_triton,
-)
+from sglang.multimodal_gen.runtime.utils.logging_utils import init_logger
 
-if _HAS_TRITON:
+logger = init_logger(__name__)
+
+try:
     import triton
     import triton.language as tl
+    from triton.runtime import driver as _triton_driver
 
-    @triton.jit
-    def _rms_norm_indexed_scale_shift_kernel(
-        x_ptr,
-        weight_ptr,
-        shift_ptr,
-        scale_ptr,
-        indices_ptr,
-        out_ptr,
-        rows,
-        stride_x_row,
-        stride_shift_row,
-        stride_scale_row,
-        stride_indices,
-        HIDDEN_SIZE: tl.constexpr,
-        EPS: tl.constexpr,
-    ):
-        lane = tl.arange(0, HIDDEN_SIZE)
-        pid = tl.program_id(0)
-        num_progs = tl.num_programs(0)
-        w = tl.load(weight_ptr + lane).to(tl.float32)
+    _HAS_TRITON = True
+except ImportError:  # pragma: no cover - non-Triton environments
+    triton = None  # type: ignore[assignment]
+    tl = None  # type: ignore[assignment]
+    _triton_driver = None
+    _HAS_TRITON = False
 
-        for row_id in range(pid, rows, num_progs):
-            idx = tl.load(indices_ptr + row_id * stride_indices)
-            x = tl.load(x_ptr + row_id * stride_x_row + lane).to(tl.float32)
-            mean_sq = tl.sum(x * x, axis=0) / HIDDEN_SIZE
-            normed = x * tl.rsqrt(mean_sq + EPS) * w
-            sc = tl.load(scale_ptr + idx * stride_scale_row + lane).to(tl.float32)
-            sh = tl.load(shift_ptr + idx * stride_shift_row + lane).to(tl.float32)
-            tl.store(
-                out_ptr + row_id * HIDDEN_SIZE + lane,
-                (normed * (1.0 + sc) + sh).to(tl.bfloat16),
-            )
+# Only cache positive vector-core counts; transient driver failures must not
+# permanently disable Triton kernels for the process lifetime.
+_VECTORCORE_CACHE: dict[int, int] = {}
 
-    @triton.jit
-    def _indexed_gate_rms_norm_scale_shift_kernel(
-        res_ptr,
-        branch_ptr,
-        gate_ptr,
-        weight_ptr,
-        shift_ptr,
-        scale_ptr,
-        indices_ptr,
-        res_out_ptr,
-        mod_out_ptr,
-        rows,
-        stride_res_row,
-        stride_res_out_row,
-        stride_branch_row,
-        stride_gate_row,
-        stride_shift_row,
-        stride_scale_row,
-        stride_indices,
-        HIDDEN_SIZE: tl.constexpr,
-        EPS: tl.constexpr,
-    ):
-        lane = tl.arange(0, HIDDEN_SIZE)
-        pid = tl.program_id(0)
-        num_progs = tl.num_programs(0)
-        w = tl.load(weight_ptr + lane).to(tl.float32)
 
-        for row_id in range(pid, rows, num_progs):
-            idx = tl.load(indices_ptr + row_id * stride_indices)
-            r = tl.load(res_ptr + row_id * stride_res_row + lane).to(tl.float32)
-            b = tl.load(branch_ptr + row_id * stride_branch_row + lane).to(tl.float32)
-            g = tl.load(gate_ptr + idx * stride_gate_row + lane).to(tl.float32)
-            # Match CUDA #50391 and unfused BF16 residual rounding: round
-            # gate * branch and the residual sum to BF16 before RMSNorm so
-            # norm statistics use the exact stored BF16 residual.
-            gated = (g * b).to(tl.bfloat16).to(tl.float32)
-            updated_bf16 = (r + gated).to(tl.bfloat16)
-            tl.store(
-                res_out_ptr + row_id * stride_res_out_row + lane,
-                updated_bf16,
-            )
+def _get_num_vectorcores(device_index: int) -> int:
+    cached = _VECTORCORE_CACHE.get(device_index)
+    if cached is not None:
+        return cached
+    if not _HAS_TRITON or _triton_driver is None:
+        return 0
+    try:
+        props = _triton_driver.active.utils.get_device_properties(device_index)
+        num_cores = max(0, int(props.get("num_vectorcore", 0)))
+    except Exception as exc:
+        logger.warning_once(
+            "Failed to query Triton-Ascend vector cores on NPU %d (%s); "
+            "falling back to non-Triton ops.",
+            device_index,
+            exc,
+        )
+        return 0
+    if num_cores > 0:
+        _VECTORCORE_CACHE[device_index] = num_cores
+    else:
+        logger.warning_once(
+            "Triton-Ascend reported 0 vector cores on NPU %d; "
+            "falling back to non-Triton ops.",
+            device_index,
+        )
+    return num_cores
 
-            updated = updated_bf16.to(tl.float32)
-            mean_sq = tl.sum(updated * updated, axis=0) / HIDDEN_SIZE
-            normed = updated * tl.rsqrt(mean_sq + EPS) * w
-            sc = tl.load(scale_ptr + idx * stride_scale_row + lane).to(tl.float32)
-            sh = tl.load(shift_ptr + idx * stride_shift_row + lane).to(tl.float32)
-            mod = normed * (1.0 + sc) + sh
-            tl.store(mod_out_ptr + row_id * HIDDEN_SIZE + lane, mod.to(tl.bfloat16))
+
+def _require_num_vectorcores(device: torch.device) -> int:
+    idx = device.index if device.index is not None else torch.npu.current_device()
+    num_cores = _get_num_vectorcores(idx)
+    if num_cores <= 0:
+        raise RuntimeError(
+            f"Triton-Ascend vector cores are unavailable on device {device}."
+        )
+    return num_cores
+
+
+def can_use_npu_triton(device: torch.device | None = None) -> bool:
+    """Return True when Triton-Ascend can launch vector kernels on ``device``."""
+    if not (hasattr(torch, "npu") and torch.npu.is_available()):
+        return False
+    if device is not None and device.type != "npu":
+        return False
+    if not _HAS_TRITON:
+        logger.warning_once(
+            "Triton-Ascend is not installed; falling back to PyTorch/torch_npu "
+            "ops for MiniMax-H3 fused kernels."
+        )
+        return False
+    idx = (
+        device.index
+        if device is not None and device.index is not None
+        else torch.npu.current_device()
+    )
+    return _get_num_vectorcores(idx) > 0
+
+
+if _HAS_TRITON:
 
     @triton.jit
     def _split_qkv_norm_rope_pack_2d_kernel(
@@ -241,166 +229,6 @@ if _HAS_TRITON:
             )
 
 
-# Whole-row FP32 fusion keeps ~5-6 live vectors in Ascend's 192 KB Vector Core UB;
-# 7168 stays safely below UB overflow while covering MiniMax-H3's 5376 hidden size.
-_MAX_NPU_TRITON_HIDDEN_SIZE = 7168
-
-
-def can_use_npu_triton_rms_norm_indexed_scale_shift(
-    x: torch.Tensor,
-    weight: torch.Tensor | None,
-    shift: torch.Tensor,
-    scale: torch.Tensor,
-) -> bool:
-    """Return True when inputs satisfy ``npu_triton_rms_norm_indexed_scale_shift``."""
-    return (
-        x.device.type == "npu"
-        and x.dtype == shift.dtype == scale.dtype == torch.bfloat16
-        and x.stride(-1) == shift.stride(-1) == scale.stride(-1) == 1
-        and x.shape[-1] <= _MAX_NPU_TRITON_HIDDEN_SIZE
-        and weight is not None
-        and weight.is_contiguous()
-        and weight.device == x.device
-        and can_use_npu_triton(x.device)
-    )
-
-
-def npu_triton_rms_norm_indexed_scale_shift(
-    x: torch.Tensor,
-    weight: torch.Tensor,
-    shift: torch.Tensor,
-    scale: torch.Tensor,
-    indices: torch.Tensor,
-    eps: float,
-) -> torch.Tensor:
-    """Fused RMSNorm + indexed ``(1 + scale) * norm + shift`` on Ascend NPU."""
-    if x.dtype != torch.bfloat16:
-        raise ValueError("npu_triton_rms_norm_indexed_scale_shift requires bfloat16 x")
-    if not (
-        x.stride(-1) == 1
-        and weight.is_contiguous()
-        and shift.stride(-1) == 1
-        and scale.stride(-1) == 1
-    ):
-        raise ValueError(
-            "npu_triton_rms_norm_indexed_scale_shift requires contiguous inner dim"
-        )
-    rows, hidden = x.shape
-    out = torch.empty((rows, hidden), device=x.device, dtype=x.dtype)
-    if rows == 0:
-        return out
-    num_cores = _require_num_vectorcores(x.device)
-    _rms_norm_indexed_scale_shift_kernel[(min(num_cores, rows),)](
-        x,
-        weight,
-        shift,
-        scale,
-        indices,
-        out,
-        rows,
-        x.stride(0),
-        shift.stride(0),
-        scale.stride(0),
-        indices.stride(0),
-        HIDDEN_SIZE=hidden,
-        EPS=eps,
-    )
-    return out
-
-
-def can_use_npu_triton_indexed_gate_rms_norm_scale_shift(
-    residual: torch.Tensor,
-    branch: torch.Tensor,
-    gate: torch.Tensor,
-    weight: torch.Tensor | None,
-    shift: torch.Tensor,
-    scale: torch.Tensor,
-) -> bool:
-    """Return True when inputs satisfy ``npu_triton_indexed_gate_rms_norm_scale_shift``."""
-    return (
-        residual.device.type == "npu"
-        and residual.dtype
-        == branch.dtype
-        == gate.dtype
-        == shift.dtype
-        == scale.dtype
-        == torch.bfloat16
-        and residual.stride(-1)
-        == branch.stride(-1)
-        == gate.stride(-1)
-        == shift.stride(-1)
-        == scale.stride(-1)
-        == 1
-        and residual.shape[-1] <= _MAX_NPU_TRITON_HIDDEN_SIZE
-        and weight is not None
-        and weight.is_contiguous()
-        and weight.device == residual.device
-        and can_use_npu_triton(residual.device)
-    )
-
-
-def npu_triton_indexed_gate_rms_norm_scale_shift(
-    residual: torch.Tensor,
-    branch: torch.Tensor,
-    gate: torch.Tensor,
-    weight: torch.Tensor,
-    shift: torch.Tensor,
-    scale: torch.Tensor,
-    indices: torch.Tensor,
-    eps: float,
-    *,
-    inplace_residual: bool = True,
-) -> tuple[torch.Tensor, torch.Tensor]:
-    """Fused ``res = res + gate[idx] * branch`` + RMSNorm + indexed affine."""
-    if residual.dtype != torch.bfloat16:
-        raise ValueError(
-            "npu_triton_indexed_gate_rms_norm_scale_shift requires bfloat16 residual"
-        )
-    if not (
-        residual.stride(-1) == 1
-        and branch.stride(-1) == 1
-        and gate.stride(-1) == 1
-        and weight.is_contiguous()
-        and shift.stride(-1) == 1
-        and scale.stride(-1) == 1
-    ):
-        raise ValueError(
-            "npu_triton_indexed_gate_rms_norm_scale_shift requires contiguous inner dim"
-        )
-    rows, hidden = residual.shape
-    res_out = (
-        residual
-        if inplace_residual
-        else torch.empty((rows, hidden), device=residual.device, dtype=residual.dtype)
-    )
-    mod_out = torch.empty((rows, hidden), device=residual.device, dtype=residual.dtype)
-    if rows == 0:
-        return res_out, mod_out
-    num_cores = _require_num_vectorcores(residual.device)
-    _indexed_gate_rms_norm_scale_shift_kernel[(min(num_cores, rows),)](
-        residual,
-        branch,
-        gate,
-        weight,
-        shift,
-        scale,
-        indices,
-        res_out,
-        mod_out,
-        rows,
-        residual.stride(0),
-        res_out.stride(0),
-        branch.stride(0),
-        gate.stride(0),
-        shift.stride(0),
-        scale.stride(0),
-        indices.stride(0),
-        HIDDEN_SIZE=hidden,
-        EPS=eps,
-    )
-    return res_out, mod_out
-
-
 def can_use_npu_triton_split_qkv_norm_rope_pack(
     qkv: torch.Tensor,
     q_weight: torch.Tensor | None,
@@ -497,10 +325,6 @@ def npu_triton_split_qkv_norm_rope_pack(
 
 __all__ = [
     "can_use_npu_triton",
-    "can_use_npu_triton_indexed_gate_rms_norm_scale_shift",
-    "can_use_npu_triton_rms_norm_indexed_scale_shift",
     "can_use_npu_triton_split_qkv_norm_rope_pack",
-    "npu_triton_indexed_gate_rms_norm_scale_shift",
-    "npu_triton_rms_norm_indexed_scale_shift",
     "npu_triton_split_qkv_norm_rope_pack",
 ]
