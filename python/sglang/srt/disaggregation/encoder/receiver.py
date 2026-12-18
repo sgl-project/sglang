@@ -1086,7 +1086,7 @@ class WaitingMMRequestBase(ABC):
             recv_embedding,
             **self.recv_embedding_data.get_mm_extra_meta(),
         )
-        indices = getattr(self.recv_req, "token_indices_to_pool", None)
+        indices = self.recv_req.token_indices_to_pool
         if indices is not None:
             seq_len = len(mm_inputs.input_ids)
             if (
