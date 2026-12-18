@@ -81,6 +81,64 @@ def resolve_spec_aux_hidden_state_config(
     return config
 
 
+def _first_architecture(model_config: Any) -> Optional[str]:
+    archs = getattr(getattr(model_config, "hf_config", None), "architectures", None)
+    return archs[0] if archs else None
+
+
+def validate_native_mtp_draft_config(
+    *,
+    target_model_config: ModelConfig,
+    draft_model_config: ModelConfig,
+) -> int:
+    """Validate that the target checkpoint resolves to a native MTP/NextN draft."""
+    target_arch = _first_architecture(target_model_config)
+    draft_arch = _first_architecture(draft_model_config)
+    if draft_arch is None or draft_arch == target_arch:
+        raise ValueError(
+            "--enable-return-mtp-hidden-states requires a target model with a "
+            f"native MTP/NextN architecture; {target_arch!r} has no native MTP "
+            "draft mapping."
+        )
+
+    for cfg in (
+        getattr(target_model_config, "hf_text_config", None),
+        getattr(target_model_config, "hf_config", None),
+    ):
+        if cfg is None:
+            continue
+        for attr in ("mtp_num_hidden_layers", "num_nextn_predict_layers"):
+            val = getattr(cfg, attr, None)
+            if val is not None and int(val) <= 0:
+                raise ValueError(
+                    "--enable-return-mtp-hidden-states requires at least 1 native "
+                    f"MTP layer, but target config has {attr}={val}."
+                )
+
+    num_layers = getattr(draft_model_config, "num_nextn_predict_layers", None)
+    if num_layers is None:
+        for cfg in (
+            getattr(draft_model_config, "hf_text_config", None),
+            getattr(draft_model_config, "hf_config", None),
+            getattr(target_model_config, "hf_text_config", None),
+            getattr(target_model_config, "hf_config", None),
+        ):
+            if cfg is not None:
+                val = getattr(cfg, "mtp_num_hidden_layers", None)
+                if val is not None:
+                    num_layers = val
+                    break
+    if num_layers is None:
+        num_layers = getattr(draft_model_config, "num_hidden_layers", None) or 1
+    num_layers = int(num_layers)
+    if num_layers <= 0:
+        raise ValueError(
+            "--enable-return-mtp-hidden-states resolved invalid MTP layer count "
+            f"{num_layers} for draft architecture {draft_arch!r}."
+        )
+    return num_layers
+
+
 def _resolve_capture_only_aux_hidden_state(
     *,
     config: SpecAuxHiddenStateConfig,
@@ -88,13 +146,24 @@ def _resolve_capture_only_aux_hidden_state(
     spec_algorithm: SpeculativeAlgorithm,
     is_draft_worker: bool,
 ) -> None:
-    """--enable-return-aux-hidden-states: aux capture on a target without a draft.
+    """--enable-return-aux-hidden-states: target aux capture (standalone or with NEXTN).
 
-    No draft layer counts are set, so the KV pool reserves nothing for a draft.
+    No DFLASH/DSPARK/EAGLE3 draft layer counts are set here; when coexisting with
+    NEXTN, ``_resolve_eagle_aux_hidden_state`` sizes the NEXTN draft KV pool.
     """
     features = get_exec().features
     method = features.aux_hidden_state_capture
-    if method is None or is_draft_worker or not spec_algorithm.is_none():
+    is_coexisting_nextn = (
+        method in ("dflash", "dspark")
+        and spec_algorithm.is_eagle()
+        and not spec_algorithm.is_eagle3()
+        and not spec_algorithm.is_frozen_kv_mtp()
+    )
+    if (
+        method is None
+        or is_draft_worker
+        or not (spec_algorithm.is_none() or is_coexisting_nextn)
+    ):
         return
     layer_ids = features.return_aux_hidden_state_layer_ids
     if layer_ids is not None:
@@ -156,6 +225,21 @@ def _resolve_eagle_aux_hidden_state(
         model_revision=get_spec().speculative_draft_model_revision,
         is_draft_model=True,
     )
+    validated_mtp_layers: Optional[int] = None
+    if get_exec().features.enable_return_mtp_hidden_states:
+        if (
+            spec_algorithm.is_eagle3()
+            or spec_algorithm.is_frozen_kv_mtp()
+            or spec_algorithm.is_standalone()
+        ):
+            raise ValueError(
+                "--enable-return-mtp-hidden-states requires a native MTP/NextN "
+                f"draft model, got speculative algorithm {spec_algorithm.name}."
+            )
+        validated_mtp_layers = validate_native_mtp_draft_config(
+            target_model_config=model_config,
+            draft_model_config=draft_mode_config,
+        )
     if draft_mode_config.num_nextn_predict_layers is not None:
         config.draft_kv_num_layers = int(draft_mode_config.num_nextn_predict_layers)
     elif draft_path:
@@ -177,6 +261,11 @@ def _resolve_eagle_aux_hidden_state(
         config.eagle_draft_num_layers = int(num_nextn_predict_layers)
     elif draft_path:
         config.eagle_draft_num_layers = config.draft_kv_num_layers
+    elif validated_mtp_layers is not None:
+        if config.draft_kv_num_layers is None:
+            config.draft_kv_num_layers = validated_mtp_layers
+            config.draft_model_config = draft_mode_config
+        config.eagle_draft_num_layers = validated_mtp_layers
     else:
         return
 

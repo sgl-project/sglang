@@ -186,6 +186,25 @@ class TestLayerNormSPValidation(CustomTestCase):
         with self.assertRaisesRegex(ValueError, "speculative"):
             validate_layernorm_sp(**{**self.VALID, "speculative_algorithm": "EAGLE3"})
 
+    def test_rejects_aux_hidden_state_capture_without_sp_gather(self):
+        with self.assertRaisesRegex(ValueError, "--enable-return-aux-hidden-states"):
+            validate_layernorm_sp(
+                **{
+                    **self.VALID,
+                    "architecture": "Qwen4ExpForConditionalGeneration",
+                    "aux_hidden_state_capture": "dflash",
+                }
+            )
+
+    def test_allows_aux_hidden_state_capture_on_kimi_k3(self):
+        validate_layernorm_sp(
+            **{
+                **self.VALID,
+                "architecture": "KimiK3ForConditionalGeneration",
+                "aux_hidden_state_capture": "dflash",
+            }
+        )
+
     def test_rejects_pipeline_parallelism(self):
         with self.assertRaisesRegex(ValueError, "pipeline"):
             validate_layernorm_sp(**{**self.VALID, "pp_size": 2})
