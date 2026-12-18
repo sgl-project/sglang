@@ -425,12 +425,19 @@ def test_measure_h2d_bandwidth_reports_rates_it_timed():
     Positive rates alone cannot tell those apart: the fallbacks are 24 and
     8 GiB/s, so a probe that timed nothing and returned `H2DBandwidth()`
     would pass. A median of timed copies never lands on either constant.
+    Pageable copies are the slower kind, which also catches timing one kind
+    twice or reading the two back in the wrong order. The range spans PCIe 3
+    to NVLink-C2C, so it catches a unit slip rather than a slow machine.
     """
     bandwidth = measure_h2d_bandwidth(num_bytes=16 * 1024**2, repeats=2)
 
-    assert bandwidth.pinned_bytes_per_second > 0
-    assert bandwidth.pageable_bytes_per_second > 0
     assert bandwidth != DEFAULT_H2D_BANDWIDTH
+    assert bandwidth.pageable_cost_multiplier() > 1
+    for rate in (
+        bandwidth.pinned_bytes_per_second,
+        bandwidth.pageable_bytes_per_second,
+    ):
+        assert GIB_BYTES < rate < 2000 * GIB_BYTES
 
 
 class TestEstimateLayerwiseLayerUses:
