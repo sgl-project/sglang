@@ -457,9 +457,12 @@ class FullComponent(TreeComponent):
             offset = 0
             for n in loaded:
                 cd = n.component_data[ct]
+                was_evicted = cd.value is None
                 n_len = len(cd.host_value)
                 cd.value = device_indices[offset : offset + n_len].clone()
                 offset += n_len
+                if was_evicted and n.parent is not None:
+                    n.parent.device_child_count += 1
                 # Full uses leaf sets, not LRU. A value materialized under
                 # lock is protected; the last release moves it to evictable.
                 ledger = self.reclaimable_value_len(n)
@@ -467,7 +470,10 @@ class FullComponent(TreeComponent):
                     self.tree_core.component_protected_size_[ct] += ledger
                 else:
                     self.tree_core.component_evictable_size_[ct] += ledger
+            for n in loaded:
                 self.tree_core._update_evictable_leaf_sets(n)
+            if loaded and loaded[0].parent is not None:
+                self.tree_core._update_evictable_leaf_sets(loaded[0].parent)
 
             self.tree_core._update_evictable_leaf_sets(node)
 
