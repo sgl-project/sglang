@@ -20,6 +20,7 @@ from sglang.srt.eplb.expert_location import (
     get_global_expert_location_metadata,
 )
 from sglang.srt.eplb.expert_location_updater import ExpertLocationUpdater
+from sglang.srt.eplb.tage_bank import TokenClockedTageBank
 from sglang.srt.runtime_context import get_exec, get_model, get_parallel
 
 if TYPE_CHECKING:
@@ -57,6 +58,7 @@ class EPLBManager:
         self._rebalance_num_iterations = get_exec().moe.eplb_rebalance_num_iterations
         self._rebalance_disabled_reason = None
         self._rebalance_disabled_logged = False
+        self._tage_bank = TokenClockedTageBank()
 
         # Otherwise, the circular buffer will contain stale data. If the case is needed, it can be implemented.
         assert (
@@ -84,11 +86,13 @@ class EPLBManager:
     def disable_rebalance(self, reason: str):
         self._rebalance_disabled_reason = reason
         self._rebalance_disabled_logged = False
+        self._tage_bank.reset()
         self.reset_generator()
 
     def enable_rebalance(self):
         self._rebalance_disabled_reason = None
         self._rebalance_disabled_logged = False
+        self._tage_bank.reset()
         self.reset_generator()
 
     # can be more complex if needed
@@ -137,6 +141,8 @@ class EPLBManager:
         average_utilization_rate_over_window = dump_record_output[
             "average_utilization_rate_over_window"
         ]
+        if envs.SGLANG_EPLB_TAGE_BANK.get():
+            logical_count = self._tage_bank.update(logical_count)
 
         # Check whether rebalancing is needed
         if not self._check_rebalance_needed(average_utilization_rate_over_window):
