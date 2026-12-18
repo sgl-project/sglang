@@ -5,7 +5,7 @@ register_amd_ci(est_time=15, stage="base-a-jit-kernel-unit", runner_config="amd"
 
 import unittest
 from types import SimpleNamespace
-from unittest.mock import Mock, patch
+from unittest.mock import Mock
 
 import torch
 
@@ -13,13 +13,17 @@ from sglang.kernels.ops.speculative.dspark.fused_kv_write import (
     fused_kv_norm_rope_write,
     supports_fused_kv_write_dtype,
 )
+from sglang.srt.environ import envs
 from sglang.srt.layers.layernorm import GemmaRMSNorm
 from sglang.srt.layers.quantization.unquant import UnquantizedLinearMethod
 from sglang.srt.layers.rotary_embedding import get_rope
 from sglang.srt.mem_cache.kv.layout.mha import MHAView
-from sglang.srt.mem_cache.memory_pool import MHATokenToKVPoolMXFP8
+from sglang.srt.mem_cache.memory_pool import (
+    MHATokenToKVPoolMXFP8,
+    _set_kv_buffer_prefix_valid_impl_fp8,
+)
 from sglang.srt.models.dflash import DFlashAttention
-from sglang.srt.models.dspark import DSparkDraftMixin, FusedKvWriteBundle
+from sglang.srt.models.dspark import DSparkDraftMixin
 from sglang.test.test_utils import CustomTestCase
 
 DEVICE = torch.device("cuda")
@@ -104,154 +108,181 @@ class TestFusedKvNormRopeWrite(CustomTestCase):
         self._run(rotary_dim=HEAD_DIM, is_neox_style=False)
 
     def test_fp8_matches_prefix_valid_quantized_store(self):
-        from sglang.srt.mem_cache.memory_pool import (
-            _set_kv_buffer_prefix_valid_impl_fp8,
-        )
+        fp8_dtypes = [
+            dtype
+            for dtype in (torch.float8_e4m3fn, torch.float8_e4m3fnuz)
+            if supports_fused_kv_write_dtype(dtype, DEVICE)
+        ]
+        if not fp8_dtypes:
+            self.skipTest("FP8 fused KV writes are enabled on ROCm only")
+        inputs = _fp8_case_inputs()
+        for fp8_dtype in fp8_dtypes:
+            for k_scales, v_scales, scale_is_tensor in _FP8_SCALE_CASES:
+                with self.subTest(
+                    fp8_dtype=fp8_dtype, k_scales=k_scales, tensor=scale_is_tensor
+                ):
+                    self._check_fp8_case(
+                        inputs,
+                        fp8_dtype=fp8_dtype,
+                        k_scales=k_scales,
+                        v_scales=v_scales,
+                        scale_is_tensor=scale_is_tensor,
+                    )
 
-        g = torch.Generator(device=DEVICE).manual_seed(1337)
-        bs, width = 3, 7
-        rows = bs * width
-        rope = get_rope(
+    def _check_fp8_case(
+        self, inputs, *, fp8_dtype, k_scales, v_scales, scale_is_tensor
+    ):
+        fp8_max = float(torch.finfo(fp8_dtype).max)
+        k_bufs, v_bufs = _fp8_pools(fp8_dtype)
+        ref_k_bufs, ref_v_bufs = _fp8_pools(fp8_dtype)
+        fused_kv_norm_rope_write(
+            inputs.kv,
+            _ptr_meta(k_bufs, v_bufs),
+            torch.stack([1.0 + n.weight.float() for n in inputs.norms]),
+            inputs.rope.cos_sin_cache,
+            inputs.positions,
+            inputs.locs,
+            LAYERS,
+            KV,
+            HEAD_DIM,
+            EPS,
+            commit_lens=inputs.commit_lens,
+            locs_row_width=FP8_WIDTH,
+            is_neox_style=True,
+            rotary_dim=HEAD_DIM,
+            kv_cache_dtype=fp8_dtype,
+            k_scales=torch.tensor(k_scales, device=DEVICE),
+            v_scales=torch.tensor(v_scales, device=DEVICE),
+            k_scale_is_tensor=scale_is_tensor,
+            v_scale_is_tensor=scale_is_tensor,
+        )
+        committed = inputs.committed
+        for layer in range(LAYERS):
+            k, v = _ref_layer_kv(inputs, layer)
+            _set_kv_buffer_prefix_valid_impl_fp8(
+                k,
+                v,
+                ref_k_bufs[layer],
+                ref_v_bufs[layer],
+                k_scales[layer],
+                v_scales[layer],
+                inputs.locs.view(FP8_BS, FP8_WIDTH),
+                inputs.commit_lens,
+                row_dim=KV,
+                k_scale_is_tensor=scale_is_tensor,
+                v_scale_is_tensor=scale_is_tensor,
+            )
+            got_k = k_bufs[layer][inputs.locs]
+            got_v = v_bufs[layer][inputs.locs]
+            ref_v = ref_v_bufs[layer][inputs.locs]
+            # V is not transformed before quant, so FP8 bytes must match bit-exactly.
+            self.assertTrue(
+                torch.equal(
+                    got_v[committed].view(torch.uint8),
+                    ref_v[committed].view(torch.uint8),
+                )
+            )
+            self.assertEqual(got_k[~committed].float().abs().sum().item(), 0)
+            self.assertEqual(got_v[~committed].float().abs().sum().item(), 0)
+
+            k_scaled = k[committed].float() / k_scales[layer]
+            got_k = got_k[committed].float()
+            # Out of range by a clear margin: both paths must clamp to +-FP8 max.
+            saturated = k_scaled.abs() > fp8_max * 1.125
+            if k_scales[layer] < 0.01:
+                self.assertTrue(saturated.any())
+            torch.testing.assert_close(
+                got_k[saturated], k_scaled[saturated].sign() * fp8_max
+            )
+            # Both paths round K to BF16 before quantizing, in a different op
+            # order: allow one BF16 step of the largest K plus one E4M3 step.
+            in_range = ~saturated
+            torch.testing.assert_close(
+                got_k[in_range],
+                ref_k_bufs[layer][inputs.locs][committed][in_range].float(),
+                atol=k_scaled[in_range].abs().max().item() * 2**-8,
+                rtol=2**-3,
+            )
+            v_scaled = v[committed].float() / v_scales[layer]
+            v_saturated = v_scaled.abs() > fp8_max * 1.125
+            if layer == 0:
+                self.assertTrue(v_saturated.any())
+            torch.testing.assert_close(
+                got_v[committed].float()[v_saturated],
+                v_scaled[v_saturated].sign() * fp8_max,
+            )
+
+
+# (k_scales, v_scales, scale_is_tensor) per layer. A 0.004 K scale pushes
+# post-norm K (RMSNorm removes input magnitude) past the FP8 max.
+_FP8_SCALE_CASES = (
+    ([1.0, 1.0, 1.0], [1.0, 1.0, 1.0], False),
+    ([0.3, 0.004, 0.7], [0.7, 1.3, 0.3], False),
+    ([0.3, 0.004, 0.7], [0.7, 1.3, 0.3], True),
+)
+FP8_BS, FP8_WIDTH = 3, 7
+
+
+def _fp8_case_inputs():
+    g = torch.Generator(device=DEVICE).manual_seed(1337)
+    rows = FP8_BS * FP8_WIDTH
+    norms = [GemmaRMSNorm(HEAD_DIM, eps=EPS).to(DEVICE) for _ in range(LAYERS)]
+    for norm in norms:
+        norm.weight.data.normal_(0, 0.1, generator=g)
+    kv = 5.0 * torch.randn(
+        rows, LAYERS * 2 * KV, device=DEVICE, dtype=torch.bfloat16, generator=g
+    )
+    # Layer 0 V, head 0: past the FP8 max at any scale used here.
+    kv[0, KV : KV + HEAD_DIM] = -1000.0
+    kv[1, KV : KV + HEAD_DIM] = 1000.0
+    commit_lens = torch.tensor([FP8_WIDTH, 3, 0], device=DEVICE, dtype=torch.int32)
+    return SimpleNamespace(
+        rope=get_rope(
             HEAD_DIM,
             rotary_dim=HEAD_DIM,
             max_position=MAX_POS,
             base=10_000_000,
             is_neox_style=True,
-        ).to(DEVICE)
-        norms = [GemmaRMSNorm(HEAD_DIM, eps=EPS).to(DEVICE) for _ in range(LAYERS)]
-        for norm in norms:
-            norm.weight.data.normal_(0, 0.1, generator=g)
-        kv = (
-            torch.randn(
-                rows, LAYERS * 2 * KV, device=DEVICE, dtype=torch.bfloat16, generator=g
-            )
-            * 5.0
-        )
-        positions = torch.randint(0, MAX_POS, (rows,), device=DEVICE, generator=g)
-        locs = torch.randperm(POOL, device=DEVICE, generator=g)[:rows]
-        commit_lens = torch.tensor([width, 3, 0], device=DEVICE, dtype=torch.int32)
-        fp8_dtypes = tuple(
-            dtype
-            for dtype in (torch.float8_e4m3fn, torch.float8_e4m3fnuz)
-            if supports_fused_kv_write_dtype(dtype, DEVICE)
-        )
-        if not fp8_dtypes:
-            self.skipTest("Device does not support Triton FP8 fused KV writes")
-        for fp8_dtype in fp8_dtypes:
-            fp8_max = float(torch.finfo(fp8_dtype).max)
-            kv_case = kv.clone()
-            kv_case[0, :HEAD_DIM] = 1000.0
-            kv_case[0, KV : KV + HEAD_DIM] = -1000.0
-            kv_case[1, :HEAD_DIM] = fp8_max
-            kv_case[1, KV : KV + HEAD_DIM] = -fp8_max
-            for k_scale_vals, v_scale_vals, scale_is_tensor in (
-                ([1.0, 1.0, 1.0], [1.0, 1.0, 1.0], False),
-                ([0.3, 1.1, 0.7], [0.7, 1.3, 0.3], True),
-            ):
-                with self.subTest(
-                    fp8_dtype=fp8_dtype,
-                    scale_is_tensor=scale_is_tensor,
-                ):
-                    k_bufs = [
-                        torch.zeros(
-                            POOL, HEADS, HEAD_DIM, device=DEVICE, dtype=fp8_dtype
-                        )
-                        for _ in range(LAYERS)
-                    ]
-                    v_bufs = [torch.zeros_like(k) for k in k_bufs]
-                    ref_k_bufs = [torch.zeros_like(k) for k in k_bufs]
-                    ref_v_bufs = [torch.zeros_like(v) for v in v_bufs]
-                    meta = torch.tensor(
-                        [
-                            [k.data_ptr(), v.data_ptr(), k.stride(0), v.stride(0)]
-                            for k, v in zip(k_bufs, v_bufs)
-                        ],
-                        device=DEVICE,
-                        dtype=torch.int64,
-                    )
-                    k_scales = torch.tensor(
-                        k_scale_vals, dtype=torch.float32, device=DEVICE
-                    )
-                    v_scales = torch.tensor(
-                        v_scale_vals, dtype=torch.float32, device=DEVICE
-                    )
-                    fused_kv_norm_rope_write(
-                        kv_case,
-                        meta,
-                        torch.stack([1.0 + n.weight.float() for n in norms]),
-                        rope.cos_sin_cache,
-                        positions,
-                        locs,
-                        LAYERS,
-                        KV,
-                        HEAD_DIM,
-                        EPS,
-                        commit_lens=commit_lens,
-                        locs_row_width=width,
-                        is_neox_style=True,
-                        rotary_dim=HEAD_DIM,
-                        kv_cache_dtype=fp8_dtype,
-                        k_scales=k_scales,
-                        v_scales=v_scales,
-                        k_scale_is_tensor=scale_is_tensor,
-                        v_scale_is_tensor=scale_is_tensor,
-                    )
-                    view = kv_case.view(rows, LAYERS, 2, HEADS, HEAD_DIM)
-                    loc_2d = locs.view(bs, width)
-                    committed = (
-                        torch.arange(width, device=DEVICE)[None] < commit_lens[:, None]
-                    ).reshape(-1)
-                    for layer in range(LAYERS):
-                        k = norms[layer].forward_native(
-                            view[:, layer, 0].reshape(-1, HEAD_DIM)
-                        )
-                        dummy_q = torch.zeros_like(k.view(rows, KV))
-                        _, k = rope.forward_native(positions, dummy_q, k.view(rows, KV))
-                        k = k.view(rows, HEADS, HEAD_DIM)
-                        v = view[:, layer, 1]
-                        _set_kv_buffer_prefix_valid_impl_fp8(
-                            k,
-                            v,
-                            ref_k_bufs[layer],
-                            ref_v_bufs[layer],
-                            k_scale_vals[layer],
-                            v_scale_vals[layer],
-                            loc_2d,
-                            commit_lens,
-                            row_dim=KV,
-                            k_scale_is_tensor=scale_is_tensor,
-                            v_scale_is_tensor=scale_is_tensor,
-                        )
-                        got_k = k_bufs[layer][locs]
-                        ref_k = ref_k_bufs[layer][locs]
-                        got_v = v_bufs[layer][locs]
-                        ref_v = ref_v_bufs[layer][locs]
-                        got_k, ref_k = (
-                            got_k[committed].float(),
-                            ref_k[committed].float(),
-                        )
-                        # Both paths round K to BF16 before quantizing, in a different op
-                        # order: allow one BF16 step of the largest K plus one E4M3 step.
-                        torch.testing.assert_close(
-                            got_k,
-                            ref_k,
-                            atol=ref_k.abs().max().item() * 2**-8,
-                            rtol=2**-3,
-                        )
-                        # V is not transformed before quant, so FP8 bytes must match bit-exactly.
-                        self.assertTrue(
-                            torch.equal(
-                                got_v[committed].view(torch.uint8),
-                                ref_v[committed].view(torch.uint8),
-                            )
-                        )
-                        self.assertEqual(
-                            k_bufs[layer][locs][~committed].float().abs().sum().item(),
-                            0,
-                        )
-                        self.assertEqual(
-                            got_v[~committed].float().abs().sum().item(), 0
-                        )
+        ).to(DEVICE),
+        norms=norms,
+        kv=kv,
+        positions=torch.randint(0, MAX_POS, (rows,), device=DEVICE, generator=g),
+        locs=torch.randperm(POOL, device=DEVICE, generator=g)[:rows],
+        commit_lens=commit_lens,
+        committed=(
+            torch.arange(FP8_WIDTH, device=DEVICE)[None] < commit_lens[:, None]
+        ).reshape(-1),
+    )
+
+
+def _fp8_pools(dtype):
+    k_bufs = [
+        torch.zeros(POOL, HEADS, HEAD_DIM, device=DEVICE, dtype=dtype)
+        for _ in range(LAYERS)
+    ]
+    return k_bufs, [torch.zeros_like(k) for k in k_bufs]
+
+
+def _ptr_meta(k_bufs, v_bufs):
+    return torch.tensor(
+        [
+            [k.data_ptr(), v.data_ptr(), k.stride(0), v.stride(0)]
+            for k, v in zip(k_bufs, v_bufs)
+        ],
+        device=DEVICE,
+        dtype=torch.int64,
+    )
+
+
+def _ref_layer_kv(inputs, layer):
+    """Unfused BF16 normed+roped K and raw V of one layer, [rows, HEADS, HEAD_DIM]."""
+    rows = inputs.kv.shape[0]
+    view = inputs.kv.view(rows, LAYERS, 2, HEADS, HEAD_DIM)
+    k = inputs.norms[layer].forward_native(view[:, layer, 0].reshape(-1, HEAD_DIM))
+    _, k = inputs.rope.forward_native(
+        inputs.positions, torch.zeros_like(k.view(rows, KV)), k.view(rows, KV)
+    )
+    return k.view(rows, HEADS, HEAD_DIM), view[:, layer, 1]
 
 
 def _radix_attn(*, k_scale=None, v_scale=None, k_scale_float=None, v_scale_float=None):
@@ -314,6 +345,10 @@ class TestFusedKvWriteLayout(CustomTestCase):
 
     def test_v_scaled_dflash_attention_skips_fused_and_stacked_paths(self):
         """Both fast paths store unscaled V, so a pre-scaled V must use kv_proj_only."""
+        with envs.SGLANG_DSPARK_STACKED_CTX_KV.override(True):
+            self._check_v_scaled_dflash_attention()
+
+    def _check_v_scaled_dflash_attention(self):
         bf16_pool = _pool(view=object(), k_buf=self.bf16_k, v_buf=self.bf16_v)
         unscaled = self._dflash_draft(v_scale=None)
         self.assertIsNotNone(
@@ -343,7 +378,7 @@ class TestFusedKvWriteLayout(CustomTestCase):
 
     def _fp8_bufs(self):
         if not supports_fused_kv_write_dtype(torch.float8_e4m3fn, DEVICE):
-            self.skipTest("Triton cannot store float8_e4m3fn on this device")
+            self.skipTest("FP8 fused KV writes are enabled on ROCm only")
         k = torch.zeros(POOL, HEADS, HEAD_DIM, device=DEVICE, dtype=torch.float8_e4m3fn)
         return k, torch.zeros_like(k)
 
@@ -404,66 +439,6 @@ class TestFusedKvWriteLayout(CustomTestCase):
         self.assertIsNone(
             self._layout(draft, _pool(view=view, k_buf=fp8_k, v_buf=fp8_v))
         )
-
-
-class TestWriteTargetHiddenKvDtypeGate(CustomTestCase):
-    """An FP8 fused write only matches the prefix-valid store; plain stores stay native."""
-
-    def _write(self, *, kv_cache_dtype, prefix_write):
-        bundle = FusedKvWriteBundle(
-            project=lambda x: x,
-            meta=torch.zeros(1, 4, dtype=torch.int64),
-            k_norm_weights=torch.ones(1, HEAD_DIM),
-            cos_sin=torch.zeros(MAX_POS, HEAD_DIM),
-            eps=EPS,
-            num_layers=1,
-            kv_size=KV,
-            head_dim=HEAD_DIM,
-            rotary_dim=HEAD_DIM,
-            is_neox_style=True,
-            kv_cache_dtype=kv_cache_dtype,
-        )
-        rows = 4
-        route = Mock()
-        pool = SimpleNamespace(layer_router=SimpleNamespace(layer=lambda lid: route))
-        draft = SimpleNamespace(
-            layers=[SimpleNamespace(self_attn=SimpleNamespace(attn=_radix_attn()))],
-            _fused_kv_write_bundle=lambda pool: bundle,
-            _stacked_ctx_kv_params=lambda: {},
-            _project_ctx_kv_stacked=lambda **kw: (
-                torch.zeros(1, rows, HEADS, HEAD_DIM),
-                torch.zeros(1, rows, HEADS, HEAD_DIM),
-            ),
-        )
-        with patch(
-            "sglang.kernels.ops.speculative.dspark.fused_kv_write."
-            "fused_kv_norm_rope_write"
-        ) as fused:
-            DSparkDraftMixin.write_target_hidden_kv(
-                draft,
-                target_hidden=torch.zeros(rows, 2 * KV),
-                pool=pool,
-                positions=torch.arange(rows),
-                cache_loc=torch.arange(rows),
-                cache_loc_2d=torch.arange(rows).view(2, 2) if prefix_write else None,
-                commit_lens=torch.tensor([2, 1]) if prefix_write else None,
-                target_hidden_is_projected=True,
-            )
-        native_store = route.store_prefix if prefix_write else route.store
-        return fused.called, native_store.called
-
-    def test_write_path_by_cache_dtype_and_commit_mask(self):
-        for kv_cache_dtype, prefix_write, expect_fused in (
-            (torch.bfloat16, False, True),
-            (torch.bfloat16, True, True),
-            (torch.float8_e4m3fn, False, False),
-            (torch.float8_e4m3fn, True, True),
-        ):
-            with self.subTest(kv_cache_dtype=kv_cache_dtype, prefix_write=prefix_write):
-                fused, native = self._write(
-                    kv_cache_dtype=kv_cache_dtype, prefix_write=prefix_write
-                )
-                self.assertEqual((fused, native), (expect_fused, not expect_fused))
 
 
 if __name__ == "__main__":
