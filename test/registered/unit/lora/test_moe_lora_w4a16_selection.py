@@ -369,5 +369,26 @@ def test_group_size_32_scales_rejected_after_postload():
         MoeLoraNvFp4A16QuantInfo.from_layer(small_k)
 
 
+@pytest.mark.parametrize(
+    "experts,first_16", [(48, 9), (96, 16), (192, 32), (384, 64), (128, 22)]
+)
+def test_w4a16_tactic(experts, first_16):
+    from sglang.srt.lora.moe.base_gemm_provider.cutedsl_w4a16 import (
+        CuteDslMxfp4W4A16Provider,
+        CuteDslNvFp4W4A16Provider,
+    )
+
+    for cls in (CuteDslMxfp4W4A16Provider, CuteDslNvFp4W4A16Provider):
+        p = cls.__new__(cls)
+        p.quant_info = SimpleNamespace(num_local_experts=experts)
+        # FlashInfer get_max_num_tiles. Graph sizing requires monotone rows.
+        p._get_max_num_tiles = lambda n, k, e, t: min(n * k, (n * k + (t - 1) * e) // t)
+        rows = [p.stage_rows(n, 6)[0] for n in range(1, 257)]
+        assert rows == sorted(rows)
+        assert p._tiling(first_16 - 1, 6)[0][0][1] == 8
+        assert p._tiling(first_16, 6)[0][0][1] == 16
+        assert p._tiling(4 * experts // 6 + 1, 6)[0][0][1] == 32
+
+
 if __name__ == "__main__":
     raise SystemExit(pytest.main([__file__, "-v"]))

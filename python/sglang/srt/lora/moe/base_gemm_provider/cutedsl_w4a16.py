@@ -228,7 +228,12 @@ class CuteDslNvFp4W4A16Provider(MoeBaseProvider):
     def _tiling(self, num_tokens: int, top_k: int) -> tuple[GemmTactic, int]:
         """The tactic and its tile capacity for any routing of the pairs."""
         experts = self.quant_info.num_local_experts
-        tactic = tactic_for(expected_rows_per_expert(num_tokens * top_k, experts))
+        pairs = num_tokens * top_k
+        m = expected_rows_per_expert(pairs, experts)
+        # At exactly one pair per expert, prefer 16-row tiles above eight rows.
+        if num_tokens > 8 and pairs == experts:
+            m = 2
+        tactic = tactic_for(m)
         return tactic, self._get_max_num_tiles(num_tokens, top_k, experts, tactic[0][1])
 
     def stage_rows(self, num_tokens: int, top_k: int) -> tuple[int, ...]:
