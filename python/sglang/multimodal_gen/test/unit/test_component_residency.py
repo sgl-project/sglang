@@ -1,6 +1,8 @@
+import ast
 import gc
 import inspect
 import sys
+import textwrap
 import weakref
 from contextlib import contextmanager
 from itertools import chain
@@ -1952,10 +1954,47 @@ def test_every_residency_strategy_reports_its_cleanup_outcome():
         if finish_request is None:
             continue
         annotation = inspect.signature(finish_request).return_annotation
+        where = f"{strategy_class.__name__}.finish_request"
         assert annotation is bool or annotation == "bool", (
-            f"{strategy_class.__name__}.finish_request must report whether the "
-            f"component stayed on the device, got {annotation!r}"
+            f"{where} must report whether the component stayed on the device, "
+            f"got {annotation!r}"
         )
+        body = ast.parse(textwrap.dedent(inspect.getsource(finish_request))).body[0]
+        for node in _own_returns(body):
+            assert node.value is not None, (
+                f"{where} returns no value at line {node.lineno} of its source, "
+                "which the manager reads as a preload that did not happen"
+            )
+        assert _always_returns(body.body), (
+            f"{where} can reach its end without returning, which Python turns into None"
+        )
+
+
+def _own_returns(node):
+    """The function's own return statements, not a nested function's."""
+    for child in ast.iter_child_nodes(node):
+        if isinstance(child, (ast.FunctionDef, ast.AsyncFunctionDef, ast.Lambda)):
+            continue
+        if isinstance(child, ast.Return):
+            yield child
+        yield from _own_returns(child)
+
+
+def _always_returns(statements) -> bool:
+    if not statements:
+        return False
+    last = statements[-1]
+    if isinstance(last, (ast.Return, ast.Raise)):
+        return True
+    if isinstance(last, ast.If):
+        return _always_returns(last.body) and _always_returns(last.orelse)
+    if isinstance(last, ast.With):
+        return _always_returns(last.body)
+    if isinstance(last, ast.Try):
+        handled = all(_always_returns(h.body) for h in last.handlers)
+        body = _always_returns(last.body) or _always_returns(last.orelse)
+        return _always_returns(last.finalbody) or (handled and body)
+    return False
 
 
 @pytest.mark.parametrize("entered_phase", [True, False])
