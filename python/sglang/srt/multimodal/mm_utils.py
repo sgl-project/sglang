@@ -45,6 +45,10 @@ from sglang.srt.multimodal.transport.cuda_ipc import (
     DP_ENCODER_RANK_KEY,
     CudaIpcTensorTransportProxy,
 )
+from sglang.srt.multimodal.transport.host_copy import (
+    MIN_STAGED_H2D_BYTES,
+    copy_to_device,
+)
 from sglang.srt.runtime_context import get_mm, get_parallel
 from sglang.srt.utils import flatten_nested_list
 
@@ -119,7 +123,10 @@ def materialize_multimodal_features(
     offset = 0
     for feature in features:
         length = feature.shape[0]
-        output[offset : offset + length].copy_(feature, non_blocking=True)
+        if feature.nbytes < MIN_STAGED_H2D_BYTES:
+            output[offset : offset + length].copy_(feature, non_blocking=True)
+        else:
+            copy_to_device(dst=output[offset : offset + length], src=feature)
         offset += length
     return output
 

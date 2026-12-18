@@ -1,10 +1,11 @@
 ---
-title: Autoregressive Model Benchmark Documentation
+title: Autoregressive Model Benchmarks
+sidebarTitle: Autoregressive Models
 metatags:
     description: "Benchmark LLM and VLM serving throughput and latency with sglang.benchmark.server_traffic - supports SGLang, vLLM, and multiple datasets."
 ---
 
-`sglang.benchmark.server_traffic` is a command-line tool designed to benchmark the online serving throughput and latency of Large Language Models (LLMs) and Vision Language Models(VLMs). It supports various backends (`SGLang`, `vLLM`, etc.) and offers flexible configurations for request rates, dataset types, and profiling.
+`sglang.benchmark.server_traffic` is a command-line tool designed to benchmark the online serving throughput and latency of Large Language Models (LLMs) and Vision-Language Models (VLMs). It supports various backends (`SGLang`, `vLLM`, etc.) and offers flexible configurations for request rates, dataset types, and profiling.
 
 ## 1. Quick Start
 
@@ -220,7 +221,7 @@ Controls how fast requests are sent to the server.
 
 #### 2.6.1 Image / Multi-modal
 
-Only applicable when --dataset-name is set to image.
+Only applicable when `--dataset-name` is set to `image`.
 
 - `--image-count`: Number of images per request.
 - `--image-resolution`: Resolution (e.g., 1080p, 4k, or custom 1080x1920).
@@ -242,7 +243,7 @@ Used to simulate multi-LoRA serving scenarios.
 
 Tools for deep performance analysis.
 
-- `--profile`: Enables Torch Profiler (Requires `SGLANG_TORCH_PROFILER_DIR` env var on server).
+- `--profile`: Enables Torch Profiler (requires `SGLANG_TORCH_PROFILER_DIR` env var on server).
 - `--plot-throughput`: Generates throughput/concurrency plots (requires `termplotlib` and `gnuplot`).
 - `--profile-activities`: Activities to profile (CPU, GPU, CUDA_PROFILER).
 - `--profile-num-steps`: Number of steps to profile.
@@ -256,7 +257,9 @@ For benchmarking Prefill-Decode (PD) separated architectures.
 - `--profile-prefill-url`: URL(s) of prefill workers for profiling.
 - `--profile-decode-url`: URL(s) of decode workers for profiling.
 
-<span style={{color:"red"}}>Note</span>: In PD mode, `prefill` and `decode` must be profiled separately.
+<Note>
+In PD mode, `prefill` and `decode` must be profiled separately.
+</Note>
 
 ### 2.7 Specialized Datasets
 

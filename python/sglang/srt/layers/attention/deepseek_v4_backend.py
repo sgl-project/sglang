@@ -8,7 +8,6 @@ from dataclasses import dataclass, field
 from typing import (
     TYPE_CHECKING,
     Any,
-    Callable,
     Dict,
     List,
     Literal,
@@ -30,6 +29,7 @@ from sglang.kernels.ops.attention.dsv4.attn_metadata_kernels import (
     ExpandPrefillCausally,
     late_layer_tail_layout,
     late_layer_tail_lens,
+    refresh_dspark_draft_block_metadata_inplace,
 )
 from sglang.kernels.ops.attention.dsv4.decode_attention_sm100 import (
     can_use_swapab_attention,
@@ -107,7 +107,6 @@ from sglang.srt.layers.attention.graph_utils import (
     padded_extend_real_tokens,
     real_rows_scope,
 )
-from sglang.srt.layers.attention.graph_variants import DSV41_EARLY_VERIFY_VARIANTS
 from sglang.srt.layers.attention.verify_mask import (
     VerifyMask,
     maybe_create_verify_mask,
@@ -144,8 +143,8 @@ from sglang.srt.model_executor.runner_backend_utils.tc_piecewise_cuda_graph impo
     get_tc_piecewise_forward_context,
     is_in_tc_piecewise_cuda_graph,
 )
-from sglang.srt.model_executor.runner_utils.forked_metadata_prep import (
-    join_in_graph_metadata_prep,
+from sglang.srt.models.deepseek_common.decoder_swa_bounded_replay import (
+    rebind_eager_tail_moe_counts,
 )
 from sglang.srt.runtime_context import (
     get_exec,
@@ -1323,18 +1322,6 @@ class DSV4RawDecodeMetadata:
         self.out_cache_loc.copy_(other.out_cache_loc)
 
 
-def _replan_topk_in_graph(metadata) -> None:
-    from sglang.kernels.ops.attention.dsv4 import plan_topk_v2
-
-    for indexer in (
-        metadata.indexer_metadata,
-        metadata.c1_indexer_metadata,
-        metadata.c2_indexer_metadata,
-    ):
-        if indexer is not None and indexer.use_topk_v2:
-            plan_topk_v2(indexer.compressed_seq_lens, out=indexer.topk_metadata)
-
-
 class _GraphBucket(enum.Enum):
     DECODE_OR_IDLE = "decode_or_idle"
     TARGET_VERIFY = "target_verify"
@@ -1354,8 +1341,6 @@ class _GraphBucket(enum.Enum):
 class DeepseekV4AttnBackend(
     AttentionBackend, C4IndexerBackendMixin, CompressorBackendMixin
 ):
-    pre_kv_store_hook = None
-    builds_verify_metadata_early = False
     draft_metadata_glued = False
     use_captured_forward_metadata_for_breakable_cuda_graph: bool = True
     supports_prefill_cuda_graph_max_context_size: bool = True
@@ -1385,9 +1370,6 @@ class DeepseekV4AttnBackend(
     ):
         super().__init__()
         self.model_runner = model_runner
-        # Run at every KV store-location read; the DSpark deferred draft KV store
-        # joins its forked write there (SGLANG_DSPARK_DEFER_CONTEXT_KV).
-        self.pre_kv_store_hook: Optional[Callable[[], None]] = None
         self.encoder_replay = False
         self.encoder_row_floor = None
         self.device = torch.device(model_runner.device)
@@ -1551,31 +1533,10 @@ class DeepseekV4AttnBackend(
         # block's extend lengths come from device constants, one per batch size.
         self.draft_metadata_glued = False
         self._draft_extend_lens: Dict[Tuple[int, ...], torch.Tensor] = {}
-        # Set by the target verify runner that stages this metadata early: the replay
-        # prep then builds the full metadata and the verify graph records none.
-        self.builds_verify_metadata_early = False
-        # Ids of the captured verify metadata built that way; the bucket keeps them alive.
-        self._early_verify_metadata_ids: set = set()
 
     def _move_to_device(self, x: List[int]) -> torch.Tensor:
         pin_tensor = torch.tensor(x, dtype=torch.int32, pin_memory=True)
         return pin_tensor.to(self.device, non_blocking=True)
-
-    def glue_target_verify_metadata(self) -> str:
-        # The static target verify prep reads the runner's slots and own buffers only;
-        # host lengths, online c128 MTP, trtllm, a request window and CP are unaudited.
-        for bad, why in (
-            (self.is_draft_runner, "a draft runner"),
-            (self.needs_cpu_seq_lens, "host sequence lengths"),
-            (self.trtllm_attn, "trtllm-gen attention"),
-            (self.online_c128_mtp.enabled(), "online c128 MTP"),
-            (read_ragged_verify_mode() is not RaggedVerifyMode.STATIC, "ragged verify"),
-            (self.token_to_kv_pool.request_window is not None, "a request window"),
-            (get_parallel().attn_cp_size != 1, "context parallelism"),
-        ):
-            if bad:
-                return why
-        return ""
 
     def glue_draft_metadata(self) -> str:
         # The draft block prep is host-free (host inputs follow from bs, CPU lengths
@@ -2310,6 +2271,8 @@ class DeepseekV4AttnBackend(
                 )
                 forward_batch.global_num_token_non_padded = bound
                 forward_batch.num_token_non_padded = bound
+        elif tail.cp_metadata is None:
+            rebind_eager_tail_moe_counts(forward_batch, tail.extend_seq_lens_cpu)
         tail_core = tail_metadata.core_attn_metadata
         self.forward_metadata = tail_metadata
         if self.token_to_kv_pool.request_window is not None:
@@ -2672,11 +2635,6 @@ class DeepseekV4AttnBackend(
             skip_low_ratio_indexer,
         )
 
-        # Replay prep built this in full except the indexer top-k plans, which the graph
-        # records like the in-graph upgrade (the prep's copy diverged at long context).
-        if id(self.forward_metadata) in self._early_verify_metadata_ids:
-            _replan_topk_in_graph(self.forward_metadata)
-            return
         # Upgrade Raw->Full so compress + core_attn + indexer materialization is
         # recorded inside the cuda graph.
         if isinstance(self.forward_metadata, DSV4RawVerifyMetadata):
@@ -2779,67 +2737,68 @@ class DeepseekV4AttnBackend(
                 if self.trtllm_attn:
                     metadata.core_attn_metadata.init_trtllm_sparse_buffers()
 
-    def enable_early_verify_metadata(self) -> None:
-        """Called by the target verify runner whose own predicate stages the metadata
-        early, so capture and replay agree on which metadata object the graph reads."""
-        self.builds_verify_metadata_early = True
-        logger.info("Target verify metadata built outside the verify graph.")
-
-    def _uses_early_verify_metadata(self, *, ragged_layout) -> bool:
-        """Whether this prep builds the full verify metadata: only for an early
-        variant; the others keep their in-graph upgrade."""
-        if not self.builds_verify_metadata_early or ragged_layout is not None:
-            return False
-        from sglang.srt.model_executor.runner_utils.capture_mode import (
-            get_capture_attention_variant,
-            skip_low_ratio_indexer,
-        )
-
-        early = get_capture_attention_variant() in DSV41_EARLY_VERIFY_VARIANTS
-        # Only the in-graph upgrade fills the all-position indices of such a variant.
-        assert not (early and any(map(skip_low_ratio_indexer, self.low_ratios))), (
-            "early verify metadata does not fill candidate_all indices"
-        )
-        return early
-
-    def _install_early_verify_metadata(
-        self, *, graph_key, raw_metadata: DSV4RawVerifyMetadata, out_cache_loc
-    ) -> None:
-        """Build what ``init_forward_metadata_in_graph`` records for target verify and
-        copy it into the metadata the early variant's graph was captured with."""
-        graph_key = (graph_key, "early")
-        # Graph-backed, like the in-graph build it replaces: one indexer call per layer,
-        # no free-memory row chunking (a chunked schedule would be rebound, not copied).
-        metadata = self.make_forward_metadata_from_raw_verify(
-            raw_metadata=raw_metadata,
-            online_c128_state_slot_offset=self.online_c128_mtp.state_slot_offset(),
-            graph_backed=True,
-        )
-        # The full build leaves the SWA write locations to the in-graph op it replaces.
-        pool = self.token_to_kv_pool
-        swa_out_cache_loc = (
-            pool.translate_loc_from_full_to_swa(out_cache_loc).to(torch.int32)
-            if pool.request_window is None and pool.swa_req_ring_size is None
-            else None
-        )
-        self.tail_forward_metadata = None
-        bucket_metadata = self.cuda_graph_metadata_of_bucket_and_bs[
+    def _try_refresh_dspark_draft_block_metadata_inplace(
+        self,
+        *,
+        bs: int,
+        block_size: int,
+        req_pool_indices: torch.Tensor,
+        seq_lens: torch.Tensor,
+        out_cache_loc: torch.Tensor,
+    ) -> bool:
+        """Refresh captured DSpark draft-block metadata in place in one Triton launch."""
+        captured = self.cuda_graph_metadata_of_bucket_and_bs[
             _GraphBucket.TARGET_VERIFY
-        ]
-        captured = bucket_metadata.get(graph_key)
+        ].get(bs)
         if captured is None:
-            metadata.core_attn_metadata.swa_out_cache_loc = swa_out_cache_loc
-            bucket_metadata[graph_key] = metadata
-            self._early_verify_metadata_ids.add(id(metadata))
-            self.forward_metadata = metadata
-            return
-        # copy_ assigns swa_out_cache_loc; the verify graphs read the captured tensor.
-        captured_swa_out_cache_loc = captured.core_attn_metadata.swa_out_cache_loc
-        captured.copy_(metadata)
-        if captured_swa_out_cache_loc is not None:
-            captured_swa_out_cache_loc.copy_(swa_out_cache_loc)
-        captured.core_attn_metadata.swa_out_cache_loc = captured_swa_out_cache_loc
+            return False
+        pool = self.token_to_kv_pool
+        num_tokens_block = block_size * bs
+        core = captured.core_attn_metadata
+        if not (
+            not self.trtllm_attn
+            and not self.online_c128_mtp.enabled()
+            and not self.needs_cpu_seq_lens
+            and get_parallel().attn_cp_size == 1
+            and pool.request_window is None
+            and pool.swa_req_ring_size is None
+            and bs > 0
+            and block_size > 0
+            and out_cache_loc.dim() == 1
+            and out_cache_loc.shape[0] <= num_tokens_block
+            and self.req_to_token.is_cuda
+            and all(
+                t.is_cuda and t.is_contiguous()
+                for t in (seq_lens, req_pool_indices, out_cache_loc)
+            )
+            and (
+                captured.indexer_metadata,
+                captured.c1_indexer_metadata,
+                captured.c2_indexer_metadata,
+                captured.c4_compress_metadata,
+                captured.c128_compress_metadata,
+            )
+            == (None,) * 5
+            and core.page_table.shape == (num_tokens_block, 1)
+        ):
+            return False
+
+        self.online_c128_mtp.clear()
+        refresh_dspark_draft_block_metadata_inplace(
+            req_to_token=self.req_to_token,
+            req_pool_indices=req_pool_indices,
+            seq_lens=seq_lens,
+            out_cache_loc=out_cache_loc,
+            raw_out_loc=core.raw_out_loc,
+            seq_lens_casual=core.seq_lens_casual,
+            positions_casual=core.positions_casual,
+            page_table=core.page_table,
+            block_size=block_size,
+            page_size=self.page_size,
+        )
+        captured.sparse_prefill_cache = None
         self.forward_metadata = captured
+        return True
 
     def _dspark_seq_lens_casual(
         self, *, seq_lens: torch.Tensor, block_size: int
@@ -2915,11 +2874,15 @@ class DeepseekV4AttnBackend(
                 req_pool_indices,
                 seq_lens,
             )
-            out_cache_loc_padded = torch.nn.functional.pad(
-                out_cache_loc,
-                pad=(0, bs - len(out_cache_loc)),
-                mode="constant",
-                value=0,
+            out_cache_loc_padded = (
+                torch.nn.functional.pad(
+                    out_cache_loc,
+                    pad=(0, bs - len(out_cache_loc)),
+                    mode="constant",
+                    value=0,
+                )
+                if len(out_cache_loc) < bs
+                else out_cache_loc[:bs]
             )
             temp_metadata = self.init_forward_metadata_decode(
                 max_seq_len=chosen_max_seq_len,
@@ -2931,11 +2894,23 @@ class DeepseekV4AttnBackend(
             block_size = self.speculative_num_draft_tokens - 1
             num_tokens_block = block_size * bs
             assert out_cache_loc is not None
-            out_cache_loc_padded = torch.nn.functional.pad(
-                out_cache_loc,
-                pad=(0, num_tokens_block - len(out_cache_loc)),
-                mode="constant",
-                value=0,
+            if not in_capture and self._try_refresh_dspark_draft_block_metadata_inplace(
+                bs=bs,
+                block_size=block_size,
+                req_pool_indices=req_pool_indices,
+                seq_lens=seq_lens,
+                out_cache_loc=out_cache_loc,
+            ):
+                return
+            out_cache_loc_padded = (
+                torch.nn.functional.pad(
+                    out_cache_loc,
+                    pad=(0, num_tokens_block - len(out_cache_loc)),
+                    mode="constant",
+                    value=0,
+                )
+                if len(out_cache_loc) < num_tokens_block
+                else out_cache_loc[:num_tokens_block]
             )
             self.online_c128_mtp.prepare_forward(
                 actual_forward_mode,
@@ -2979,11 +2954,15 @@ class DeepseekV4AttnBackend(
                 f"({num_tokens_v}), got {len(out_cache_loc)}; the decode graph "
                 "runner does not yet route token-keyed ragged captures."
             )
-            out_cache_loc_padded = torch.nn.functional.pad(
-                out_cache_loc,
-                pad=(0, num_tokens_v - len(out_cache_loc)),
-                mode="constant",
-                value=0,
+            out_cache_loc_padded = (
+                torch.nn.functional.pad(
+                    out_cache_loc,
+                    pad=(0, num_tokens_v - len(out_cache_loc)),
+                    mode="constant",
+                    value=0,
+                )
+                if len(out_cache_loc) < num_tokens_v
+                else out_cache_loc
             )
             online_c128_state_slot_offset = self.online_c128_mtp.prepare_forward(
                 actual_forward_mode,
@@ -3001,15 +2980,6 @@ class DeepseekV4AttnBackend(
                 online_c128_state_slot_offset=online_c128_state_slot_offset,
                 ragged_layout=ragged_layout,
             )
-            if self._uses_early_verify_metadata(ragged_layout=ragged_layout):
-                self._install_early_verify_metadata(
-                    graph_key=graph_key,
-                    raw_metadata=temp_metadata,
-                    out_cache_loc=out_cache_loc_padded,
-                )
-                if in_capture:
-                    self._current_capture_raw = None
-                return
         elif bucket == _GraphBucket.DRAFT_EXTEND:
             self.online_c128_mtp.prepare_forward(
                 actual_forward_mode,
@@ -4030,6 +4000,14 @@ class DeepseekV4AttnBackend(
             proj = compressor.project_fused(x) if projected is None else projected
             out_loc = core.c2_out_loc
 
+        # A prefill graph break passes only live rows, while the KV and
+        # index-K locations in the shared metadata still span the bucket.
+        raw_out_loc = core.raw_out_loc
+        if extend_offsets is not None and raw_out_loc.shape[0] > pos.shape[0]:
+            raw_out_loc = raw_out_loc[: pos.shape[0]]
+            if out_loc is not None:
+                out_loc = out_loc[: pos.shape[0]]
+
         indexer = layer.indexer
         owns_k = indexer is not None and indexer.owns_k
         split_index_k = owns_k and pool.low_ratio_index_k_is_split(layer_id)
@@ -4046,7 +4024,7 @@ class DeepseekV4AttnBackend(
                 freqs_cis=freqs_cis,
                 pos=pos,
                 req=req,
-                raw_out_loc=core.raw_out_loc,
+                raw_out_loc=raw_out_loc,
                 out_loc=out_loc,
                 kv_cache=kv_cache,
                 index_k_cache=index_k_cache,
@@ -4065,7 +4043,7 @@ class DeepseekV4AttnBackend(
                 proj,
                 compressor.norm.weight.data,
                 pos,
-                core.raw_out_loc,
+                raw_out_loc,
                 compressor.norm.eps,
                 freqs_cis,
                 kv_cache,
@@ -4082,7 +4060,7 @@ class DeepseekV4AttnBackend(
                 compressor.norm.weight.data,
                 pos,
                 req,
-                core.raw_out_loc,
+                raw_out_loc,
                 compressor.norm.eps,
                 freqs_cis,
                 kv_cache,
@@ -4501,9 +4479,6 @@ class DeepseekV4AttnBackend(
         """Idle never trusts its metadata, which may be stale or unset: it writes
         the request window's idle layout, or translates the zero-padded
         out_cache_loc to the dummy slot."""
-        join_in_graph_metadata_prep()
-        if self.pre_kv_store_hook is not None:
-            self.pre_kv_store_hook()
         out_cache_loc = forward_batch.out_cache_loc
         window = self.token_to_kv_pool.request_window
         if forward_batch.forward_mode.is_idle():

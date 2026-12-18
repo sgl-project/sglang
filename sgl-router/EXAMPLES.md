@@ -138,7 +138,7 @@ engine is busy.
   --affinity-load-factor 1.5 --affinity-load-gap 4
 ```
 
-Use `--affinity-balanced-by running-requests`. The default `prefill-tokens` (factor 2,
+Use `--affinity-balanced-by running-requests`. The default `prefill-tokens` (factor 4,
 gap 1024 tokens) barely moves on cache hits, because a cached request adds little
 pending prefill to its owner, even while the owner is overloaded with decode.
 
