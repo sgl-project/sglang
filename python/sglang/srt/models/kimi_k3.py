@@ -266,8 +266,7 @@ def _dspark_aux_hidden_stream(draft_cfg: PretrainedConfig) -> str:
         # its normalizer (configs/speculators.py) writes no dflash_config.
         speculators = fields.get("speculators_model_type") == "dspark"
         stream = "prefix" if speculators else "attn_res"
-    stream = str(stream)
-    if stream not in _DSPARK_AUX_HIDDEN_STREAMS:
+    if not isinstance(stream, str) or stream not in _DSPARK_AUX_HIDDEN_STREAMS:
         raise ValueError(
             f"Unknown dflash_config.aux_hidden_stream {stream!r}; "
             f"expected one of {_DSPARK_AUX_HIDDEN_STREAMS}."
@@ -4012,8 +4011,7 @@ class KimiK3LinearModel(nn.Module):
         hidden_states: torch.Tensor,
         forward_batch: ForwardBatch,
     ) -> torch.Tensor:
-        """Stream value after `layer_idx` on the bank path: `prefix` returns the
-        residual snapshot; `attn_res` returns the next consumer's weighted mixture."""
+        # prefix: the residual snapshot; attn_res: the next consumer's weighted mixture.
         hidden_states = residual_batch.snapshot(hidden_states, forward_batch)
         # A prefix draft reads the stream rows themselves, on every row.
         if self.dspark_aux_hidden_stream == "prefix":
@@ -4866,8 +4864,8 @@ class KimiK3ForConditionalGeneration(nn.Module):
 
     def set_dspark_aux_hidden_stream(self, draft_hf_config: PretrainedConfig) -> None:
         if self.language_model is None:
-            raise AttributeError(
-                "DSPARK layer capture is not available in encoder-only mode"
+            raise ValueError(
+                "DSPARK aux hidden stream is not available in encoder-only mode"
             )
         self.language_model.set_dspark_aux_hidden_stream(draft_hf_config)
 
