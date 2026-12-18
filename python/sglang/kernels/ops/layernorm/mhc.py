@@ -1129,9 +1129,12 @@ def mhc_pre(
                 # Caller must pass n_splits_pre dividing 56 so that
                 # (14336//n_splits_pre) % 256 == 0 (e.g. n_splits_pre=8 -> 1792).
                 hidden_block = 256
+            elif hc_hidden_size == 20480:
+                # 20480 = 4 * 5120 (DeepSeek-V4.1-Flash). 20480 / 128 = 160.
+                hidden_block = 128
             else:
                 raise NotImplementedError(
-                    f"mhc_pre splitk kernel only supports hc_hidden_size in {{16384, 28672, 14336}}, "
+                    f"mhc_pre splitk kernel only supports hc_hidden_size in {{16384, 28672, 14336, 20480}}, "
                     f"got {hc_hidden_size}"
                 )
             kernel_0 = mhc_pre_gemm_sqrsum_splitk_kernel(
