@@ -5,7 +5,7 @@ register_amd_ci(est_time=15, stage="base-a-jit-kernel-unit", runner_config="amd"
 
 import unittest
 from types import SimpleNamespace
-from unittest.mock import Mock
+from unittest.mock import Mock, patch
 
 import torch
 
@@ -16,8 +16,10 @@ from sglang.kernels.ops.speculative.dspark.fused_kv_write import (
 from sglang.srt.layers.layernorm import GemmaRMSNorm
 from sglang.srt.layers.quantization.unquant import UnquantizedLinearMethod
 from sglang.srt.layers.rotary_embedding import get_rope
+from sglang.srt.mem_cache.kv.layout.mha import MHAView
+from sglang.srt.mem_cache.memory_pool import MHATokenToKVPoolMXFP8
 from sglang.srt.models.dflash import DFlashAttention
-from sglang.srt.models.dspark import DSparkDraftMixin
+from sglang.srt.models.dspark import DSparkDraftMixin, FusedKvWriteBundle
 from sglang.test.test_utils import CustomTestCase
 
 DEVICE = torch.device("cuda")
@@ -220,16 +222,21 @@ class TestFusedKvNormRopeWrite(CustomTestCase):
                             k_scale_is_tensor=scale_is_tensor,
                             v_scale_is_tensor=scale_is_tensor,
                         )
-                        got_k = k_bufs[layer][locs].float()
-                        ref_k = ref_k_bufs[layer][locs].float()
+                        got_k = k_bufs[layer][locs]
+                        ref_k = ref_k_bufs[layer][locs]
                         got_v = v_bufs[layer][locs]
                         ref_v = ref_v_bufs[layer][locs]
+                        got_k, ref_k = (
+                            got_k[committed].float(),
+                            ref_k[committed].float(),
+                        )
+                        # Both paths round K to BF16 before quantizing, in a different op
+                        # order: allow one BF16 step of the largest K plus one E4M3 step.
                         torch.testing.assert_close(
-                            # FP8 E4M3 has 3 mantissa bits (1 ULP = 0.125 relative).
-                            got_k[committed],
-                            ref_k[committed],
-                            atol=0.13,
-                            rtol=0.13,
+                            got_k,
+                            ref_k,
+                            atol=ref_k.abs().max().item() * 2**-8,
+                            rtol=2**-3,
                         )
                         # V is not transformed before quant, so FP8 bytes must match bit-exactly.
                         self.assertTrue(
@@ -238,134 +245,13 @@ class TestFusedKvNormRopeWrite(CustomTestCase):
                                 ref_v[committed].view(torch.uint8),
                             )
                         )
-                        self.assertEqual(got_k[~committed].abs().sum().item(), 0)
+                        self.assertEqual(
+                            k_bufs[layer][locs][~committed].float().abs().sum().item(),
+                            0,
+                        )
                         self.assertEqual(
                             got_v[~committed].float().abs().sum().item(), 0
                         )
-
-    def test_layout_handles_non_dflash_attention_and_rejects_mxfp8_pool(self):
-        from sglang.srt.layers.quantization.unquant import UnquantizedLinearMethod
-        from sglang.srt.mem_cache.kv.layout.mha import MHAView
-        from sglang.srt.mem_cache.memory_pool import MHATokenToKVPoolMXFP8
-        from sglang.srt.models.dflash import DFlashAttention
-        from sglang.srt.models.dspark import DSparkDraftMixin
-
-        rope = get_rope(
-            HEAD_DIM,
-            rotary_dim=HEAD_DIM,
-            max_position=MAX_POS,
-            base=10_000_000,
-            is_neox_style=True,
-        ).to(DEVICE)
-        norm = GemmaRMSNorm(HEAD_DIM, eps=EPS).to(DEVICE)
-        # Non-DFlashAttention (e.g. DSparkMiniMaxAttention) has no outer v_scale.
-        attn = SimpleNamespace(
-            head_dim=HEAD_DIM,
-            kv_size=KV,
-            rotary_emb=rope,
-            k_norm=norm,
-            attn=SimpleNamespace(
-                layer_id=0,
-                k_scale=None,
-                v_scale=None,
-                k_scale_float=None,
-                v_scale_float=None,
-            ),
-        )
-        dummy = SimpleNamespace(
-            layers=[SimpleNamespace(self_attn=attn)],
-            _fused_k_norm_weights=lambda: [1.0 + norm.weight.float()],
-        )
-
-        bf16_k = torch.zeros(POOL, HEADS, HEAD_DIM, device=DEVICE, dtype=torch.bfloat16)
-        bf16_v = torch.zeros_like(bf16_k)
-        plain_view = object()
-        bf16_pool = SimpleNamespace(
-            layer_router=SimpleNamespace(
-                layer=lambda lid: SimpleNamespace(owner=True, view=plain_view),
-                read=lambda lid: SimpleNamespace(
-                    key=lambda: bf16_k, value=lambda: bf16_v
-                ),
-            )
-        )
-        bf16_bundle = DSparkDraftMixin._fused_kv_write_layout(
-            dummy, bf16_pool, project=lambda x: x
-        )
-        self.assertIsNotNone(bf16_bundle)
-        self.assertEqual(bf16_bundle.kv_cache_dtype, torch.bfloat16)
-
-        fp8_k = torch.zeros(
-            POOL, HEADS, HEAD_DIM, device=DEVICE, dtype=torch.float8_e4m3fn
-        )
-        fp8_v = torch.zeros_like(fp8_k)
-        mxfp8_view = Mock(spec=MHAView, is_mxfp8=True, is_quantized_kv_cache=False)
-        mxfp8_pool = SimpleNamespace(
-            layer_router=SimpleNamespace(
-                layer=lambda lid: SimpleNamespace(owner=True, view=mxfp8_view),
-                read=lambda lid: SimpleNamespace(
-                    key=lambda: fp8_k, value=lambda: fp8_v
-                ),
-            )
-        )
-        self.assertIsNone(
-            DSparkDraftMixin._fused_kv_write_layout(
-                dummy, mxfp8_pool, project=lambda x: x
-            )
-        )
-
-        legacy_mxfp8 = Mock(spec=MHATokenToKVPoolMXFP8)
-        legacy_mxfp8_pool = SimpleNamespace(
-            layer_router=SimpleNamespace(
-                layer=lambda lid: SimpleNamespace(owner=True, view=legacy_mxfp8),
-                read=lambda lid: SimpleNamespace(
-                    key=lambda: fp8_k, value=lambda: fp8_v
-                ),
-            )
-        )
-        self.assertIsNone(
-            DSparkDraftMixin._fused_kv_write_layout(
-                dummy, legacy_mxfp8_pool, project=lambda x: x
-            )
-        )
-
-        def _make_dflash_dummy(v_scale):
-            dflash_attn = Mock(spec=DFlashAttention)
-            dflash_attn.head_dim = HEAD_DIM
-            dflash_attn.kv_size = KV
-            dflash_attn.q_size = KV
-            dflash_attn.v_scale = v_scale
-            dflash_attn.rotary_emb = rope
-            dflash_attn.k_norm = norm
-            dflash_attn.qkv_proj = SimpleNamespace(
-                weight=torch.zeros(
-                    3 * KV, HEAD_DIM, device=DEVICE, dtype=torch.bfloat16
-                ),
-                bias=None,
-                quant_method=UnquantizedLinearMethod(),
-            )
-            dflash_attn.attn = SimpleNamespace(
-                layer_id=0,
-                k_scale=None,
-                v_scale=None,
-                k_scale_float=None,
-                v_scale_float=None,
-            )
-            return SimpleNamespace(
-                layers=[SimpleNamespace(self_attn=dflash_attn)],
-                _fused_k_norm_weights=lambda: [1.0 + norm.weight.float()],
-                _stacked_ctx_kv_cache=False,
-            )
-
-        unscaled_dummy = _make_dflash_dummy(None)
-        self.assertIsNotNone(DSparkDraftMixin._stacked_ctx_kv_params(unscaled_dummy))
-
-        v_scaled_dummy = _make_dflash_dummy(2.0)
-        self.assertIsNone(
-            DSparkDraftMixin._fused_kv_write_layout(
-                v_scaled_dummy, bf16_pool, project=lambda x: x
-            )
-        )
-        self.assertIsNone(DSparkDraftMixin._stacked_ctx_kv_params(v_scaled_dummy))
 
 
 def _radix_attn(*, k_scale=None, v_scale=None, k_scale_float=None, v_scale_float=None):
@@ -444,6 +330,140 @@ class TestFusedKvWriteLayout(CustomTestCase):
             )
         )
         self.assertIsNone(DSparkDraftMixin._stacked_ctx_kv_params(v_scaled))
+
+    def _plain_attn(self, radix_attn):
+        # DSparkMiniMaxAttention-like: no outer DFlash v_scale attribute.
+        return SimpleNamespace(
+            head_dim=HEAD_DIM,
+            kv_size=KV,
+            rotary_emb=self.rope,
+            k_norm=self.norm,
+            attn=radix_attn,
+        )
+
+    def _fp8_bufs(self):
+        if not supports_fused_kv_write_dtype(torch.float8_e4m3fn, DEVICE):
+            self.skipTest("Triton cannot store float8_e4m3fn on this device")
+        k = torch.zeros(POOL, HEADS, HEAD_DIM, device=DEVICE, dtype=torch.float8_e4m3fn)
+        return k, torch.zeros_like(k)
+
+    def _layout(self, draft, pool):
+        return DSparkDraftMixin._fused_kv_write_layout(draft, pool, project=lambda x: x)
+
+    def test_bf16_pool_ignores_layer_scales(self):
+        """A bf16 pool stores K/V unscaled, so even an unresolvable device scale is fine."""
+        device_scale = torch.tensor(0.5, device=DEVICE)
+        draft = _draft(
+            attn=self._plain_attn(_radix_attn(k_scale=device_scale)), norm=self.norm
+        )
+        pool = _pool(view=object(), k_buf=self.bf16_k, v_buf=self.bf16_v)
+        bundle = self._layout(draft, pool)
+        self.assertIsNotNone(bundle)
+        self.assertEqual(bundle.kv_cache_dtype, torch.bfloat16)
+        self.assertIsNone(bundle.k_scales)
+
+    def test_plain_fp8_pool_resolves_host_and_device_scales(self):
+        fp8_k, fp8_v = self._fp8_bufs()
+        radix = _radix_attn(
+            k_scale=torch.tensor(0.5, device=DEVICE), k_scale_float=0.5, v_scale=2.0
+        )
+        draft = _draft(attn=self._plain_attn(radix), norm=self.norm)
+        view = Mock(spec=MHAView, is_mxfp8=False, is_quantized_kv_cache=False)
+        bundle = self._layout(draft, _pool(view=view, k_buf=fp8_k, v_buf=fp8_v))
+        self.assertIsNotNone(bundle)
+        self.assertEqual(bundle.kv_cache_dtype, torch.float8_e4m3fn)
+        self.assertEqual(bundle.k_scales.tolist(), [0.5])
+        self.assertEqual(bundle.v_scales.tolist(), [2.0])
+        self.assertTrue(bundle.k_scale_is_tensor)
+        self.assertFalse(bundle.v_scale_is_tensor)
+
+    def test_fp8_pool_rejects_views_with_scale_sidecars(self):
+        fp8_k, fp8_v = self._fp8_bufs()
+        draft = _draft(attn=self._plain_attn(_radix_attn()), norm=self.norm)
+        for name, view in (
+            (
+                "mxfp8_view",
+                Mock(spec=MHAView, is_mxfp8=True, is_quantized_kv_cache=False),
+            ),
+            (
+                "quantized_view",
+                Mock(spec=MHAView, is_mxfp8=False, is_quantized_kv_cache=True),
+            ),
+            ("legacy_mxfp8_pool", Mock(spec=MHATokenToKVPoolMXFP8)),
+            ("unknown_view", object()),
+        ):
+            with self.subTest(view=name):
+                pool = _pool(view=view, k_buf=fp8_k, v_buf=fp8_v)
+                self.assertIsNone(self._layout(draft, pool))
+
+    def test_fp8_pool_rejects_device_scale_without_host_value(self):
+        fp8_k, fp8_v = self._fp8_bufs()
+        radix = _radix_attn(k_scale=torch.tensor(0.5, device=DEVICE))
+        draft = _draft(attn=self._plain_attn(radix), norm=self.norm)
+        view = Mock(spec=MHAView, is_mxfp8=False, is_quantized_kv_cache=False)
+        self.assertIsNone(
+            self._layout(draft, _pool(view=view, k_buf=fp8_k, v_buf=fp8_v))
+        )
+
+
+class TestWriteTargetHiddenKvDtypeGate(CustomTestCase):
+    """An FP8 fused write only matches the prefix-valid store; plain stores stay native."""
+
+    def _write(self, *, kv_cache_dtype, prefix_write):
+        bundle = FusedKvWriteBundle(
+            project=lambda x: x,
+            meta=torch.zeros(1, 4, dtype=torch.int64),
+            k_norm_weights=torch.ones(1, HEAD_DIM),
+            cos_sin=torch.zeros(MAX_POS, HEAD_DIM),
+            eps=EPS,
+            num_layers=1,
+            kv_size=KV,
+            head_dim=HEAD_DIM,
+            rotary_dim=HEAD_DIM,
+            is_neox_style=True,
+            kv_cache_dtype=kv_cache_dtype,
+        )
+        rows = 4
+        route = Mock()
+        pool = SimpleNamespace(layer_router=SimpleNamespace(layer=lambda lid: route))
+        draft = SimpleNamespace(
+            layers=[SimpleNamespace(self_attn=SimpleNamespace(attn=_radix_attn()))],
+            _fused_kv_write_bundle=lambda pool: bundle,
+            _stacked_ctx_kv_params=lambda: {},
+            _project_ctx_kv_stacked=lambda **kw: (
+                torch.zeros(1, rows, HEADS, HEAD_DIM),
+                torch.zeros(1, rows, HEADS, HEAD_DIM),
+            ),
+        )
+        with patch(
+            "sglang.kernels.ops.speculative.dspark.fused_kv_write."
+            "fused_kv_norm_rope_write"
+        ) as fused:
+            DSparkDraftMixin.write_target_hidden_kv(
+                draft,
+                target_hidden=torch.zeros(rows, 2 * KV),
+                pool=pool,
+                positions=torch.arange(rows),
+                cache_loc=torch.arange(rows),
+                cache_loc_2d=torch.arange(rows).view(2, 2) if prefix_write else None,
+                commit_lens=torch.tensor([2, 1]) if prefix_write else None,
+                target_hidden_is_projected=True,
+            )
+        native_store = route.store_prefix if prefix_write else route.store
+        return fused.called, native_store.called
+
+    def test_write_path_by_cache_dtype_and_commit_mask(self):
+        for kv_cache_dtype, prefix_write, expect_fused in (
+            (torch.bfloat16, False, True),
+            (torch.bfloat16, True, True),
+            (torch.float8_e4m3fn, False, False),
+            (torch.float8_e4m3fn, True, True),
+        ):
+            with self.subTest(kv_cache_dtype=kv_cache_dtype, prefix_write=prefix_write):
+                fused, native = self._write(
+                    kv_cache_dtype=kv_cache_dtype, prefix_write=prefix_write
+                )
+                self.assertEqual((fused, native), (expect_fused, not expect_fused))
 
 
 if __name__ == "__main__":
