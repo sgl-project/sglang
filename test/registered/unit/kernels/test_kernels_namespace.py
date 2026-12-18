@@ -74,6 +74,8 @@ def test_platform_detection_distinguishes_musa_cuda_alias(
     )
     if musa_available is not None:
         torch.musa = SimpleNamespace(is_available=lambda: musa_available)
+    # detect(use_cache=False) still writes the fake platform into the process cache.
+    monkeypatch.setattr("sglang.kernels.spec._DETECTED_PLATFORM", None)
     monkeypatch.setitem(sys.modules, "torch", torch)
     assert PlatformInfo.detect(use_cache=False).device_type == expected_device
 

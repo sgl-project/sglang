@@ -251,14 +251,15 @@ class DllmFlashAttention:
 
     @cache
     def _supports_layer(self, layer, dtype):
-        kv = self.backend.kv_layers.read(layer.layer_id)
-        buffers = (kv.key(), kv.value())
+        buffers = self.backend.kv_layers.read(layer.layer_id).kv_rows()
         return (
             layer.qk_head_dim == layer.v_head_dim
             and layer.qk_head_dim in (256, 512)
             and dtype in (torch.float16, torch.bfloat16)
             and all(
-                buffer.ndim == 3 and buffer.dtype == dtype and buffer.stride(-1) == 1
+                buffer.ndim in (3, 4)
+                and buffer.dtype == dtype
+                and buffer.stride(-1) == 1
                 for buffer in buffers
             )
         )

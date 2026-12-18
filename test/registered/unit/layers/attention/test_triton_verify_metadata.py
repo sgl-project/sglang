@@ -197,6 +197,7 @@ def test_graph_draft_extend_uses_the_runner_width(stamped_width, width):
 
 def _make_extend_backend(batch_size, *, deterministic, backend_cls=TritonAttnBackend):
     backend = backend_cls.__new__(backend_cls)
+    backend.full_cg_extend_buffers = None
     backend.device = torch.device("cpu")
     backend.dcp_size = 1
     backend.enable_deterministic = deterministic
@@ -207,7 +208,9 @@ def _make_extend_backend(batch_size, *, deterministic, backend_cls=TritonAttnBac
     backend._use_dflash_draft_verify = False
     backend.window_write_sub_pools = ()
     layer_kv = SimpleNamespace(
-        key=lambda: torch.zeros((1, 1, 4)), value=lambda: torch.zeros((1, 1, 4))
+        key=lambda: torch.zeros((1, 1, 4)),
+        value=lambda: torch.zeros((1, 1, 4)),
+        kv_rows=lambda: (torch.zeros((1, 1, 4)), torch.zeros((1, 1, 4))),
     )
     # The window layer's KV lives in the full sub-pool; its one rail reads it.
     backend.token_to_kv_pool = SimpleNamespace(
