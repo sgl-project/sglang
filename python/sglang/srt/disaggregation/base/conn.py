@@ -72,6 +72,8 @@ class KVArgs:
     kv_cache_dtype_str: str
     # KV byte layout both PD roles must share; None for pools with only one.
     kv_layout: Optional[str] = None
+    # Target DSA latent row encoding, independent of padding between host pages.
+    dsa_kv_format: Optional[str] = None
     host_kv_data_ptrs: Optional[List[int]] = None
     host_kv_data_lens: Optional[List[int]] = None
     host_kv_item_lens: Optional[List[int]] = None
@@ -266,6 +268,17 @@ class BaseKVSender(ABC):
 
     def reset_for_resend(self) -> None:
         pass
+
+    def prefetch_send_indices(self, seq_len: int) -> None:
+        """The scheduler is queuing the host copies of the indices this
+        request's last send takes, before the forward that computes its KV up
+        to ``seq_len`` launches. A sender that copies indices of its own at
+        send time may queue those copies here, on the same stream; the event
+        recorded after this call covers them."""
+
+    def drop_prefetched_send_indices(self) -> None:
+        """The request's rows may have changed since prefetch_send_indices:
+        the send copies its indices again."""
 
     @abstractmethod
     def get_transfer_metric(self) -> KVTransferMetric:

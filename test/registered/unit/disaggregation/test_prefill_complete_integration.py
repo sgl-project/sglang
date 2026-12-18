@@ -142,6 +142,7 @@ class TestAllocationIntegration(CustomTestCase):
         mgr.deferred_bootstrap = DeferredBootstrap(8) if ip == "prefill" else None
         mgr.enable_trace = False
         mgr.enable_staging = False
+        mgr.enable_room_queue_sharding = False
         mgr.is_dummy_cp_rank = False
         mgr._staging_outstanding = {}
         mgr._staging_lock = threading.Lock()
@@ -636,6 +637,7 @@ class TestAllocationIntegration(CustomTestCase):
             pending_bootstrap=True,
             prefill_attempt_count=1,
             skip_radix_cache_insert=False,
+            kv=SimpleNamespace(),
         )
         scheduler = self.inflight_scheduler([req])
         scheduler.req_to_token_pool = SimpleNamespace(available_size=lambda: 0)
@@ -696,6 +698,7 @@ class TestAllocationIntegration(CustomTestCase):
             finish_outside_step=Mock(),
             return_logprob=False,
             origin_input_ids=[1, 2],
+            kv=SimpleNamespace(row_rebound=None),
             metadata_buffer_index=0,
             time_stats=Mock(),
         )

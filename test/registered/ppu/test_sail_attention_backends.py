@@ -21,15 +21,12 @@ register_ppu_ci(est_time=1200, suite="extra-test-1-gpu-ppu")
 class SailModelMixin(BasicAPIContractMixin, BasicDecodeCorrectnessMixin):
     attention_backend: str
     model_env: str
+    default_model: str
     served_model_name = "sail-model-sanity"
 
     @classmethod
     def setUpClass(cls):
-        cls.model = os.environ.get(cls.model_env)
-        if not cls.model:
-            raise RuntimeError(
-                f"Set {cls.model_env} to a complete local model checkpoint"
-            )
+        cls.model = os.environ.get(cls.model_env) or cls.default_model
 
         cls.base_url = DEFAULT_URL_FOR_TEST
         cls.process = popen_launch_server(
@@ -77,11 +74,13 @@ class SailModelMixin(BasicAPIContractMixin, BasicDecodeCorrectnessMixin):
 class TestSailFA3Model(SailModelMixin, CustomTestCase):
     attention_backend = "fa3"
     model_env = "SGLANG_TEST_FA3_MODEL"
+    default_model = "meta-llama/Llama-3.1-8B-Instruct"
 
 
 class TestSailFlashMLAModel(SailModelMixin, CustomTestCase):
     attention_backend = "flashmla"
     model_env = "SGLANG_TEST_MLA_MODEL"
+    default_model = "deepseek-ai/DeepSeek-Coder-V2-Lite-Instruct"
 
 
 if __name__ == "__main__":
