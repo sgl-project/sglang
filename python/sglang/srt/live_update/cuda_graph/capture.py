@@ -8,13 +8,13 @@ from typing import Callable, Optional, Sequence
 import torch
 
 from sglang.srt.live_update.cuda_graph import arguments, driver, rank, topology
-from sglang.srt.live_update.cuda_graph.registry import (
+from sglang.srt.live_update.cuda_graph.recording import (
     OpSite,
     _argument_signature,
-    get_registry,
     materialize_value,
     scratch_value,
 )
+from sglang.srt.live_update.cuda_graph.registry import get_registry
 from sglang.srt.live_update.cuda_graph.spec import (
     GraphUpdateRefused,
     KernelCommunication,

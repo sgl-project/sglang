@@ -66,6 +66,23 @@ PLAN = rpc._kernel_plan(PARAMS)
 
 
 class TestGraphCoordination(CustomTestCase):
+    def test_registry_adapter_and_recording_share_dispatch_and_sites(self):
+        from sglang.srt.live_update.cuda_graph import recording, region_record, registry
+
+        # Adapters import the decorator from registry; verification reads it
+        # through recording and must recognize the same specialization.
+        dispatch = registry.RegionDispatch("silu", static=True)
+
+        @dispatch
+        def launcher(x):
+            return x
+
+        self.assertIs(recording.region_dispatch(launcher), dispatch)
+        self.assertIs(registry.OpSite, recording.OpSite)
+        self.assertIs(registry.TensorMeta, recording.TensorMeta)
+        self.assertIs(registry.region_barrier, region_record.region_barrier)
+        self.assertIs(registry.upload_region_table, region_record.upload_region_table)
+
     def test_private_copy_mapping_only_authorizes_removal_in_original_site(self):
         src = TensorMeta(100, (16,), (1,), torch.float32, 0)
         dst = replace(src, ptr=500, shape=(32,))

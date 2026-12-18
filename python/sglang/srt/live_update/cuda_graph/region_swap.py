@@ -17,17 +17,16 @@ from sglang.srt.live_update.cuda_graph.capture import (
     _same_bytes,
     capture_op_params,
 )
-from sglang.srt.live_update.cuda_graph.registry import (
-    OpSite,
+from sglang.srt.live_update.cuda_graph.recording import OpSite, region_dispatch
+from sglang.srt.live_update.cuda_graph.region_record import (
     _capture_region,
-    get_registry,
     region_copy_binding,
-    region_dispatch,
     region_nodes,
     region_signature,
     region_site,
     schedule_trace,
 )
+from sglang.srt.live_update.cuda_graph.registry import get_registry
 from sglang.srt.live_update.cuda_graph.spec import (
     GraphUpdateRefused,
     RegionSwap,

@@ -32,6 +32,8 @@ from sglang.srt.live_update.cuda_graph.planner import (
     launch_coverage_error,
     plan_graph_update,
 )
+from sglang.srt.live_update.cuda_graph.recording import OpSite
+from sglang.srt.live_update.cuda_graph.region_record import region_nodes, schedule_trace
 from sglang.srt.live_update.cuda_graph.region_swap import (
     capture_region_templates,
     region_launch,
@@ -39,10 +41,7 @@ from sglang.srt.live_update.cuda_graph.region_swap import (
 from sglang.srt.live_update.cuda_graph.registry import (
     GraphEntry,
     GraphRegistry,
-    OpSite,
     get_registry,
-    region_nodes,
-    schedule_trace,
     stage_inventory,
 )
 from sglang.srt.live_update.cuda_graph.spec import (

@@ -15,16 +15,18 @@ the lighter work in place:
 
 Modules:
 
-    spec.py      the types exchanged: GraphAction, KernelRef, Launch, KernelSwap, OpSwap, RegionSwap, GraphPlan
-    planner.py   plan_graph_update(): the rule from a live-update Plan and the rank's inventory to a GraphPlan
-    registry.py  GraphRegistry: template copies made at capture end, executable installs, the capture decorator
-    driver.py    the CUDA driver calls on templates and executables
-    arguments.py kernel ABI checks, owned argument buffers and per-site pointer rebinding
-    topology.py  node ordering, dependency edits and replacement of linear node chains
-    updater.py   CudaGraphUpdater: apply, verify and undo a GraphPlan on the registered graphs
-    step.py      GraphStep: local plans, adapter coverage, rollback history and build release
-    rank.py      cross-rank preflight, collective synchronization, plan votes and apply rollback
-    rpc.py       the development entry through Engine.collective_rpc until the /live_update route lands
+    spec.py          types exchanged by the planner, independent of torch and the CUDA driver
+    planner.py       plan_graph_update(): the rule from a live-update Plan and the rank's inventory to a GraphPlan
+    recording.py     rank-local call sites, frozen arguments and non-owning tensor views
+    region_record.py region recording, memory bindings, boundary checks and schedule signatures
+    registry.py      graph lifetime, capture hooks, inventory and executable installs; adapter import path
+    driver.py        the CUDA driver calls on templates and executables
+    arguments.py     kernel ABI checks, owned argument buffers and per-site pointer rebinding
+    topology.py      node ordering, dependency edits and replacement of linear node chains
+    updater.py       CudaGraphUpdater: apply, verify and undo a GraphPlan on the registered graphs
+    step.py          GraphStep: local plans, adapter coverage, rollback history and build release
+    rank.py          cross-rank preflight, collective synchronization, plan votes and apply rollback
+    rpc.py           the development entry through Engine.collective_rpc until the /live_update route lands
 
 Probing and verification:
 
