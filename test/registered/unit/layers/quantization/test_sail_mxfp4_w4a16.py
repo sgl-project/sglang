@@ -398,6 +398,98 @@ class TestSailMxfp4W4a16(CustomTestCase):
                     {"dispatcher_output_dtype": expected, "is_channel_quant": False},
                 )
 
+    def test_fp8_config_routes_fp4_experts_to_mxfp4_on_sail(self):
+        from sglang.srt.layers.moe.fused_moe_triton import layer as layer_module
+        from sglang.srt.layers.quantization import fp8 as fp8_module
+
+        cfg = fp8_module.Fp8Config(
+            is_checkpoint_fp8_serialized=True,
+            weight_block_size=[128, 128],
+            is_fp4_experts=True,
+        )
+        layer = object.__new__(layer_module.FusedMoE)
+        sentinel = object()
+        with (
+            patch.object(fp8_module, "_is_sail", True),
+            patch.object(fp8_module, "_is_cuda", True),
+            patch.object(fp8_module, "_is_hip", False),
+            patch.object(fp8_module, "_is_xpu", False),
+            patch.object(fp8_module, "is_npu_arch35", return_value=False),
+            patch.object(
+                fp8_module,
+                "get_moe_runner_backend",
+                return_value=MoeRunnerBackend.AUTO,
+            ),
+            patch.object(fp8_module, "Fp8MoEMethod", return_value=object()),
+            patch.object(mxfp4, "Mxfp4MoEMethod", return_value=sentinel) as ctor,
+        ):
+            method = cfg.get_quant_method(layer, prefix="model.layers.0.mlp.experts")
+        self.assertIs(method, sentinel)
+        ctor.assert_called_once_with(prefix="model.layers.0.mlp.experts")
+
+    def test_sail_flash_mla_sparse_fwd_pads_topk_to_128(self):
+        from sglang.srt.hardware_backend.sail.attention import flash_mla as sail_fm
+
+        seen_indices = []
+
+        def fake_sparse_fwd(q, kv, indices, sm_scale, **kwargs):
+            seen_indices.append(indices)
+            return q, kv, indices
+
+        q = torch.empty((2, 16, 512), dtype=torch.bfloat16)
+        kv = torch.empty((16, 1, 576), dtype=torch.bfloat16)
+        with (
+            patch.object(sail_fm, "_import_error", None),
+            patch.object(
+                sail_fm,
+                "_flashmla",
+                SimpleNamespace(flash_mla_sparse_fwd=fake_sparse_fwd),
+            ),
+        ):
+            for width, expected in ((0, 128), (64, 128), (128, 128), (130, 256)):
+                seen_indices.clear()
+                idx = torch.zeros((2, 1, width), dtype=torch.int32)
+                sail_fm.flash_mla_sparse_fwd(q, kv, idx, sm_scale=1.0)
+                padded = seen_indices[0]
+                self.assertEqual(padded.shape[-1], expected)
+                if expected > width:
+                    self.assertTrue((padded[..., width:] == -1).all().item())
+
+    def test_sail_tf32_hc_prenorm_gemm_single_split_and_guards(self):
+        from sglang.srt.layers.deep_gemm_wrapper import entrypoint as dg_ep
+
+        calls = []
+        fake_dg = SimpleNamespace(
+            tf32_hc_prenorm_gemm=lambda *args, **kwargs: calls.append((args, kwargs))
+        )
+        x = torch.empty((4, 64), dtype=torch.bfloat16)
+        fn = torch.empty((8, 64), dtype=torch.float32)
+        out_2d = torch.empty((4, 8), dtype=torch.float32)
+        sqr_1d = torch.empty((4,), dtype=torch.float32)
+        out_3d = torch.empty((1, 4, 8), dtype=torch.float32)
+        sqr_2d = torch.empty((1, 4), dtype=torch.float32)
+        with (
+            patch.object(dg_ep, "_is_sail", True),
+            patch.object(dg_ep, "deep_gemm", fake_dg, create=True),
+        ):
+            dg_ep.tf32_hc_prenorm_gemm(x, fn, out_2d, sqr_1d, num_splits=None)
+            dg_ep.tf32_hc_prenorm_gemm(x, fn, out_3d, sqr_2d, num_splits=1)
+            with self.assertRaises(ValueError):
+                dg_ep.tf32_hc_prenorm_gemm(x, fn, out_3d, sqr_2d, num_splits=4)
+            with self.assertRaises(ValueError):
+                dg_ep.tf32_hc_prenorm_gemm(
+                    x, fn, torch.empty((4, 4, 8), dtype=torch.float32), sqr_2d, 1
+                )
+        self.assertEqual(len(calls), 2)
+        self.assertEqual([c[1]["num_splits"] for c in calls], [1, 1])
+
+        with (
+            patch.object(dg_ep, "_is_sail", True),
+            patch.object(dg_ep, "deep_gemm", SimpleNamespace(), create=True),
+            self.assertRaises(NotImplementedError),
+        ):
+            dg_ep.tf32_hc_prenorm_gemm(x, fn, out_3d, sqr_2d, num_splits=1)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -133,6 +133,9 @@ def flash_mla_with_kvcache(
     )
 
 
+_SAIL_SPARSE_TOPK_ALIGN = 128
+
+
 def flash_mla_sparse_fwd(
     q: torch.Tensor,
     kv: torch.Tensor,
@@ -148,6 +151,18 @@ def flash_mla_sparse_fwd(
     """
     if _import_error is not None:
         raise _IMPORT_ERROR from _import_error
+
+    # FlashMLA-for-sail asserts params.topk % (2 * B_TOPK) == 0 (128 on ZW-M890P).
+    # Pad unaligned or empty sparse index widths with -1 invalid slots.
+    topk_width = indices.shape[-1]
+    rem = topk_width % _SAIL_SPARSE_TOPK_ALIGN
+    if topk_width == 0 or rem != 0:
+        pad = (
+            _SAIL_SPARSE_TOPK_ALIGN
+            if topk_width == 0
+            else _SAIL_SPARSE_TOPK_ALIGN - rem
+        )
+        indices = torch.nn.functional.pad(indices, (0, pad), value=-1)
 
     return _flashmla.flash_mla_sparse_fwd(
         q,

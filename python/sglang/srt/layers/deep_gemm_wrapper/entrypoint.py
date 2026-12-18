@@ -307,10 +307,20 @@ def tf32_hc_prenorm_gemm(
     if x.shape[0] == 0:
         return
     if _is_sail:
-        raise NotImplementedError(
-            "This SAIL adaptation does not enable the DeepGEMM TF32 MHC contract; "
-            "please use the existing TileLang/PyTorch MHC path."
-        )
+        if not callable(getattr(deep_gemm, "tf32_hc_prenorm_gemm", None)):
+            raise NotImplementedError(
+                "Installed SAIL DeepGEMM does not expose tf32_hc_prenorm_gemm; "
+                "please use the existing TileLang/PyTorch MHC path."
+            )
+        # SAIL DeepGEMM tf32_hc_prenorm_gemm asserts d.sizes() == {1, m, n} or {m, n}.
+        if (num_splits is not None and num_splits != 1) or (
+            out.ndim == 3 and out.shape[0] != 1
+        ):
+            raise ValueError(
+                f"SAIL DeepGEMM tf32_hc_prenorm_gemm only supports num_splits=1 "
+                f"(got num_splits={num_splits}, out.shape={tuple(out.shape)})."
+            )
+        num_splits = 1
     deep_gemm.tf32_hc_prenorm_gemm(x, fn, out, sqrsum, num_splits=num_splits)
 
 
