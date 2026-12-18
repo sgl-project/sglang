@@ -403,6 +403,57 @@ class TestAnthropicServing(unittest.TestCase):
         self.assertEqual(anthropic_response.usage.output_tokens, 2)
         self.assertEqual(anthropic_response.usage.cache_read_input_tokens, 4)
 
+    @staticmethod
+    def _video(data="YQ==", **source):
+        base = {"type": "base64", "media_type": "video/mp4", "data": data}
+        return {"type": "video", "source": {**base, **source}}
+
+    def test_user_video_and_tool_result_keep_order(self):
+        text = {"type": "text", "text": "between"}
+        result = {
+            "type": "tool_result",
+            "tool_use_id": "call_1",
+            "content": [self._video(), text, self._video("Yg==")],
+        }
+        request = self._anthropic_request(
+            messages=[{"role": "user", "content": [result, self._video("Yw==")]}]
+        )
+        chat = self._serving()._convert_to_chat_completion_request(request)
+        tool, user = chat.messages
+        self.assertEqual(
+            (tool.role, tool.tool_call_id, user.role), ("tool", "call_1", "user")
+        )
+        first, middle, second = tool.content
+        (last,) = user.content
+        self.assertEqual(middle.text, "between")
+        self.assertEqual(
+            [part.video_url.url for part in (first, second, last)],
+            ["data:video/mp4;base64," + data for data in ("YQ==", "Yg==", "Yw==")],
+        )
+
+    def test_video_rejects_invalid_data_and_conflicting_sources(self):
+        for source in (
+            {"data": ""},
+            {"data": " \t\n"},
+            {"media_type": "video/webm"},
+            {"file_id": "f"},
+        ):
+            with self.subTest(source=source), self.assertRaises(ValueError):
+                AnthropicMessage(role="user", content=[self._video(**source)])
+
+    def test_video_outside_user_content_is_rejected(self):
+        video = self._video()
+        result = {"type": "tool_result", "content": [video]}
+        for role in ("assistant", "system"):
+            for block in (video, result):
+                with self.subTest(role=role, block=block["type"]):
+                    with self.assertRaisesRegex(ValueError, "Video is only allowed"):
+                        AnthropicMessage(role=role, content=[block])
+        with self.assertRaisesRegex(ValueError, "search_result content"):
+            AnthropicMessage(
+                role="user", content=[{"type": "search_result", "content": [video]}]
+            )
+
     def test_tool_result_search_result_content_is_flattened(self):
         request = AnthropicMessagesRequest.model_validate(
             {
@@ -927,6 +978,44 @@ class TestAnthropicServing(unittest.TestCase):
                 self.assertRaises(ValueError),
             ):
                 self._anthropic_request(output_config={"format": output_format})
+
+    def test_count_tokens_expands_video_and_releases_unused_features(self):
+        serving = self._serving()
+        chat = serving.openai_serving_chat
+        manager = chat.tokenizer_manager
+        request = AnthropicCountTokensRequest(
+            model="test-model", messages=[{"role": "user", "content": [self._video()]}]
+        )
+        obj = SimpleNamespace(
+            input_ids=[1, 2], video_data=["clip"], image_data=None, audio_data=None
+        )
+        result = SimpleNamespace(
+            mm_items=[object()], input_ids=[1, 2], padded_input_ids=[1, 3, 3, 3, 2]
+        )
+        chat._convert_to_internal_request = lambda req, raw: (obj, req)
+        chat._reported_prompt_tokens = lambda meta: meta["prompt_tokens"] - 1
+        released = []
+
+        async def process(**kwargs):
+            self.assertIs(kwargs["request_obj"], obj)
+            self.assertEqual(kwargs["input_text"], obj.input_ids)
+            return result
+
+        manager.mm_processor = SimpleNamespace(process_mm_data_async=process)
+        manager.mm_needs_remote_encoder = False
+        manager._validate_mm_limits = lambda req: self.assertIs(req, obj)
+        manager._cancel_cuda_ipc_features = lambda items: released.append(
+            items[0].mm_inputs
+        )
+
+        response = asyncio.run(serving.handle_count_tokens(request, object()))
+        self.assertEqual(json.loads(response.body), {"input_tokens": 4})
+        self.assertEqual(released, [result])
+
+        result.input_ids = result.padded_input_ids = None
+        response = asyncio.run(serving.handle_count_tokens(request, object()))
+        self.assertEqual(response.status_code, 400)
+        self.assertEqual(released, [result, result])
 
     def test_count_tokens_renders_output_config_like_messages(self):
         rendered = []
