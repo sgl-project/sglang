@@ -91,7 +91,7 @@ def _unsupported_derived_weight_cache_error(
             if reason is not None:
                 return reason
             quant_method = getattr(module, "quant_method", None)
-            if getattr(quant_method, "online_int8", False):
+            if getattr(quant_method, "online_int8", False) is True:
                 return (
                     "Online weight updates are not supported with experts_int8: "
                     "replacing INT8 weight bytes without recomputing their "

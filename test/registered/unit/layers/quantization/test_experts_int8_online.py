@@ -1,6 +1,6 @@
 import unittest
 from types import SimpleNamespace
-from unittest.mock import Mock, patch
+from unittest.mock import MagicMock, Mock, patch
 
 import torch
 
@@ -325,10 +325,28 @@ class ExpertsInt8OnlineQuantTest(CustomTestCase):
 
         model = torch.nn.Module()
         model.quant_method = SimpleNamespace(online_int8=True)
-        reason = _unsupported_derived_weight_cache_error(model)
+        with patch(
+            "sglang.kernels.ops.gemm.bf16_fp32.hpc_bf16xfp32_gemm_enabled",
+            return_value=False,
+        ):
+            reason = _unsupported_derived_weight_cache_error(model)
         self.assertIn(
             "Online weight updates are not supported with experts_int8", reason
         )
+
+    def test_weight_update_guard_ignores_mock_quant_method(self):
+        from sglang.srt.model_executor.model_runner_components.weight_updater import (
+            _unsupported_derived_weight_cache_error,
+        )
+
+        model = torch.nn.Module()
+        model.quant_method = MagicMock()
+        with patch(
+            "sglang.kernels.ops.gemm.bf16_fp32.hpc_bf16xfp32_gemm_enabled",
+            return_value=False,
+        ):
+            reason = _unsupported_derived_weight_cache_error(model)
+        self.assertIsNone(reason)
 
     def test_finalize_is_idempotent(self):
         method = UnquantizedFusedMoEMethod(online_int8=True)
