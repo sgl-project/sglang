@@ -414,7 +414,7 @@ class TestAscendKDAExtendKernel(CustomTestCase):
         ssm_states = torch.zeros(4, heads, dim, dim)
         return q, k, v, g, beta, ssm_states, num_sequences
 
-    def _run(self, cache_indices, return_intermediate_states):
+    def _run(self, cache_indices, return_intermediate_states, layer_states=None):
         (
             q,
             k,
@@ -424,8 +424,10 @@ class TestAscendKDAExtendKernel(CustomTestCase):
             ssm_states,
             num_sequences,
         ) = self._kernel_inputs()
+        if layer_states is not None:
+            ssm_states = layer_states
         out = torch.zeros(6, 2, 4)
-        final_state = torch.ones(num_sequences, 2, 4, 4)
+        final_state = torch.ones(num_sequences, 2, 4, 4, device=ssm_states.device)
         chunk_states = torch.zeros(2, 2, 4, 4)
         outputs = [out, final_state] + [None] * 8 + [chunk_states]
         query_start_loc = torch.tensor([0, 3, 6], dtype=torch.int32)
@@ -447,6 +449,18 @@ class TestAscendKDAExtendKernel(CustomTestCase):
                 return_intermediate_states=return_intermediate_states,
             )
         return result, fwd, ssm_states
+
+    def test_extend_gathers_from_later_layer_view(self):
+        device = "npu" if hasattr(torch, "npu") and torch.npu.is_available() else "cpu"
+        original = torch.arange(3 * 4 * 2 * 4 * 4).reshape(3, 4, 2, 4, 4).bfloat16()
+        pool = original.to(device, copy=True)
+        indices = torch.tensor([3, -1], device=device, dtype=torch.int32)
+        _, fwd, _ = self._run(indices, False, layer_states=pool[2])
+        torch.testing.assert_close(
+            fwd.call_args.kwargs["initial_state"].cpu(), original[2, [3, 0]].float()
+        )
+        original[2, 3].fill_(1)
+        torch.testing.assert_close(pool.cpu(), original)
 
     def test_extend_scatters_final_state_and_returns_out(self):
         result, fwd, ssm_states = self._run(
