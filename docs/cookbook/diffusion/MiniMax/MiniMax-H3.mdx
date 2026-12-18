@@ -582,6 +582,30 @@ MiniMax-H3 uses the asynchronous OpenAI-compatible video endpoint. Choose a
 generation mode below, submit a job, poll its status, and then download the
 completed MP4.
 
+### Sampler selection
+
+The base MiniMax-H3 checkpoint accepts `"sampler": "euler"` (the default) or
+`"sampler": "res_multistep"` as a top-level field in `/v1/videos` requests.
+For example, add these fields to a T2VA request:
+
+```json
+{
+  "sampler": "res_multistep",
+  "num_inference_steps": 20
+}
+```
+
+RES multistep uses the current and previous denoised estimates to provide a
+second-order sampling option. Video and audio use separate request-local
+histories and their respective sigma schedules, with one DiT evaluation per
+step. Euler retains its existing update operations.
+
+RES can reduce the number of steps needed to approach an Euler reference;
+quality must be checked for the intended prompts and settings. It does not
+reduce the number of model evaluations at the same step count. Distilled
+checkpoints, stochastic re-noising, and rollout remain restricted to Euler
+because RES has not been validated for those sampling contracts.
+
 <Tabs>
 
 <Tab title="T2VA">

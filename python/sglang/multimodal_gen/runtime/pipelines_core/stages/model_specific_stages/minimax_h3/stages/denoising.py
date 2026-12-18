@@ -974,6 +974,11 @@ class MiniMaxH3DenoisingStage(DenoisingStage):
                 )
                 batch.rollout_trajectory_data = RolloutTrajectoryData()
             renoise_generator = None
+            sampler = getattr(batch.sampling_params, "sampler", "euler")
+            if sampler == "res_multistep" and (
+                self.stochastic_sampling or model.final_layer._pdd_heads is not None
+            ):
+                raise ValueError("RES sampling requires the base MiniMax H3 checkpoint")
             if self.stochastic_sampling:
                 # The plan carries this output's own seed after output expansion
                 # (42 is latent preparation's default). A device generator keeps
@@ -1036,6 +1041,7 @@ class MiniMaxH3DenoisingStage(DenoisingStage):
                     ),
                     rollout_ctx=rollout_ctx,
                     renoise_generator=renoise_generator,
+                    sampler=sampler,
                     on_denoised=on_denoised if previewer is not None else None,
                 )
                 if rollout_ctx is not None:
