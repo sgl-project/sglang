@@ -1967,7 +1967,7 @@ class OpenAIServingChat(OpenAIServingBase):
 
             # Before the server defaults, so a request alias outranks them.
             request.chat_template_kwargs = thinking_kwargs_as_thinking(
-                request.chat_template_kwargs
+                request.chat_template_kwargs, request.reasoning_effort
             )
         if self.default_chat_template_kwargs:
             ctk = dict(request.chat_template_kwargs or {})

@@ -217,6 +217,35 @@ class TestHandlerRequestSemantics(CustomTestCase):
                         )
                         self.assertEqual(processed.require_reasoning, thinking)
 
+    def test_reasoning_effort_none_turns_thinking_off(self):
+        """`reasoning_effort="none"`, top-level or in `chat_template_kwargs`, closes
+        the thinking block ahead of the template's thinking toggles."""
+        from sglang.srt.entrypoints.openai.protocol import ChatCompletionRequest
+        from sglang.srt.environ import envs
+
+        think_start = self._token("<think>")
+        cases = [
+            ({"reasoning_effort": "none"}, {}),
+            ({"reasoning_effort": "none"}, {"thinking": True}),
+            ({"reasoning_effort": "none"}, {"thinking_mode": "thinking"}),
+            ({"reasoning_effort": "none"}, {"enable_thinking": True}),
+            ({}, {"reasoning_effort": "none"}),
+            ({}, {"reasoning_effort": "none", "thinking": True}),
+            ({}, {"reasoning_effort": "none", "thinking_mode": "thinking"}),
+        ]
+        with envs.SGLANG_DEFAULT_THINKING.override(True):
+            chat = _serving(self, self.tokenizer)
+            for fields, kwargs in cases:
+                with self.subTest(**fields, chat_template_kwargs=kwargs):
+                    request = ChatCompletionRequest(
+                        messages=[{"role": "user", "content": "hi"}],
+                        chat_template_kwargs=dict(kwargs),
+                        **fields,
+                    )
+                    processed = chat._process_messages(request, False)
+                    self.assertNotEqual(processed.prompt_ids[-1], think_start)
+                    self.assertFalse(processed.require_reasoning)
+
     def test_logprob_bytes_are_the_token_bytes(self):
         """The vocabulary is byte-level even though its first ids are special tokens,
         also behind fastokens' backend, whose decoder carries no type, and when the
