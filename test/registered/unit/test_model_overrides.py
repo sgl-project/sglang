@@ -2001,6 +2001,29 @@ class TestGoldenModelOverrides(_IsolatedPublish):
                     moe_runner_backend="flashinfer_trtllm",
                 )
 
+            # Inkling bypasses FusedMoE.forward for unquantized BF16 experts and
+            # reads w13_weight directly in checkpoint order, so auto stays off BI
+            # and explicit flashinfer_batch_invariant is rejected.
+            inkling_extra = {**moe_extra, "local_layer_ids": [0]}
+            inkling_det = self._construct(
+                "InklingForConditionalGeneration",
+                "qwen3_moe",
+                config_extra=inkling_extra,
+                enable_deterministic_inference=True,
+            )
+            self.assertEqual(self._resolved(inkling_det, "moe_runner_backend"), "auto")
+            with self.assertRaisesRegex(
+                ValueError,
+                "does not support architecture 'InklingForConditionalGeneration'",
+            ):
+                self._construct(
+                    "InklingForConditionalGeneration",
+                    "qwen3_moe",
+                    config_extra=inkling_extra,
+                    enable_deterministic_inference=True,
+                    moe_runner_backend="flashinfer_batch_invariant",
+                )
+
             # Explicit flashinfer_batch_invariant rejects invalid combinations.
             for bad_kwargs, err in (
                 (

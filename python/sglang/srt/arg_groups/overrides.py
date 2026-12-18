@@ -1362,24 +1362,44 @@ def _deterministic_allreduce_fusion_disable(view: Any) -> dict:
     return {}
 
 
+_FLASHINFER_BI_MOE_UNSUPPORTED_ARCHS = frozenset(
+    {
+        # InklingMoE._forward_routed bypasses FusedMoE.forward for unquantized
+        # BF16 experts and passes experts.w13_weight straight to moe_tp_forward,
+        # which expects checkpoint row order rather than BI's 8-row interleave.
+        "InklingForConditionalGeneration",
+        "InklingForConditionalGenerationMTP",
+        # Inkling2 uses Inkling2Experts rather than FusedMoE.
+        *INKLING2_ARCHS,
+    }
+)
+
+
 def _lora_targets_moe_experts(view: Any) -> bool:
     if not (view.enable_lora or (view.enable_lora is None and view.lora_paths)):
         return False
-    from sglang.srt.arg_groups.lora_hook import _adapter_paths
-    from sglang.srt.lora.lora_config import (
-        get_normalized_target_modules,
-        load_adapter_config,
+    from sglang.srt.arg_groups.lora_hook import resolve_lora_targets
+
+    return bool(
+        resolve_lora_targets(view)
+        & {"all", "gate_up_proj", "down_proj", "w1", "w2", "w3"}
     )
 
-    if view.lora_target_modules:
-        names = get_normalized_target_modules(view.lora_target_modules)
-    else:
-        names = set()
-        for path in _adapter_paths(view.lora_paths):
-            names |= get_normalized_target_modules(
-                load_adapter_config(path).get("target_modules") or []
-            )
-    return bool(names & {"all", "gate_up_proj", "down_proj", "w1", "w2", "w3"})
+
+def _flashinfer_bi_moe_unsupported_arch(view: Any) -> Optional[str]:
+    from sglang.srt.connector import ConnectorType
+    from sglang.srt.utils.common import parse_connector_type
+
+    if parse_connector_type(view.model_path) == ConnectorType.INSTANCE:
+        return None
+    try:
+        architectures = model_config_of(view).hf_config.architectures or ()
+    except Exception:
+        return None
+    for arch in architectures:
+        if arch in _FLASHINFER_BI_MOE_UNSUPPORTED_ARCHS:
+            return arch
+    return None
 
 
 def _flashinfer_bi_moe_platform_reason() -> Optional[str]:
@@ -1477,6 +1497,7 @@ def _deterministic_moe_runner_backend(view: Any) -> dict:
         and view.ep_size == 1
         and not view.enable_eplb
         and _flashinfer_bi_moe_platform_reason() is None
+        and _flashinfer_bi_moe_unsupported_arch(view) is None
         and not _lora_targets_moe_experts(view)
         and _is_bi_moe_candidate_model(view)
     ):

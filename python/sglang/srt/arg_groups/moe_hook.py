@@ -216,6 +216,7 @@ def handle_moe_kernel_config(server_args: Any):
             _SUPPORTED_BI_MOE_QUANTIZATIONS,
             _effective_moe_quantization,
             _flashinfer_bi_moe_platform_reason,
+            _flashinfer_bi_moe_unsupported_arch,
             _lora_targets_moe_experts,
         )
 
@@ -228,6 +229,12 @@ def handle_moe_kernel_config(server_args: Any):
         if platform_reason is not None:
             raise ValueError(
                 f"--moe-runner-backend flashinfer_batch_invariant {platform_reason}."
+            )
+        unsupported_arch = _flashinfer_bi_moe_unsupported_arch(view)
+        if unsupported_arch is not None:
+            raise ValueError(
+                "--moe-runner-backend flashinfer_batch_invariant does not support "
+                f"architecture {unsupported_arch!r}."
             )
         effective_quant = _effective_moe_quantization(view)
         if effective_quant not in _SUPPORTED_BI_MOE_QUANTIZATIONS:
