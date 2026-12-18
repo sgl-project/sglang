@@ -21,3 +21,9 @@ pub mod api {
         include!("generated/sglang.api.v1.tonic.rs");
     }
 }
+
+pub mod ipc {
+    pub mod v1 {
+        include!("generated/sglang.ipc.v1.rs");
+    }
+}

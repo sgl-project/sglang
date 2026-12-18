@@ -3,7 +3,9 @@ wrapping contracts — tensors are zero-copy views over the Rust-owned buffers, 
 pad values come from worker-precomputed hashes, since the scheduler loop must
 never hash features. Synthetic buffers, so this needs no Rust extension."""
 
+import base64
 import unittest
+from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch
 
@@ -30,6 +32,49 @@ register_cpu_ci(est_time=2, suite="base-a-test-cpu")
 
 # The input ids each drained request carries.
 INPUT_LEN = 7
+
+
+class TestMetadataContract(CustomTestCase):
+    @staticmethod
+    def rust_metadata():
+        # the Rust encoder checks this same frame byte for byte
+        fixture = (
+            Path(__file__).resolve().parents[6]
+            / "rust/sglang-api-types/testdata/mm_meta.b64"
+        )
+        return base64.b64decode(fixture.read_bytes())
+
+    def test_worker_to_scheduler(self):
+        features = np.arange(4, dtype=np.float32).reshape(2, 2)
+        result = RustMmProcessor.wrap_encoded(
+            None, {"mm.meta": self.rust_metadata(), "mm.feature.0": features}
+        )
+        self.assertEqual(result.im_token_id, 42)
+        (item,) = result.mm_items
+        self.assertEqual(item.hash, (1 << 64) - 1)
+        self.assertEqual(item.identity, bytes([7] * 32))
+        self.assertEqual(item.offsets, [(1, 4)])
+        self.assertEqual(item.feature.data_ptr(), features.ctypes.data)
+
+    def test_invalid_metadata_fails_before_buffer_access(self):
+        for update in (
+            {"identity": [1]},
+            {"identity": [256] * 32},
+            {"hash": -1},
+            {"offsets": [[1, -1]]},
+            {"modality": "unknown"},
+            {"model_specific_data": {"image_grid_thw": "grid"}},
+            {"unknown": 1},
+        ):
+            meta = msgspec.msgpack.decode(self.rust_metadata())
+            meta["items"][0].update(update)
+            with (
+                self.subTest(update=update),
+                self.assertRaises(msgspec.ValidationError),
+            ):
+                RustMmProcessor.wrap_encoded(
+                    None, {"mm.meta": msgspec.msgpack.encode(meta)}
+                )
 
 
 class TestWrapEncoded(CustomTestCase):
