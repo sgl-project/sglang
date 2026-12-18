@@ -2522,7 +2522,6 @@ class TestDeepseekV4HybridNvfp4MoeRunner(CustomTestCase):
 
     def test_hybrid_runner_follows_the_architecture(self):
         for arch, runner in (
-            ("sm90", "marlin"),
             ("sm100", "flashinfer_trtllm_routed"),
             ("sm110", "flashinfer_cutlass"),
             ("sm120", "flashinfer_cutlass"),
@@ -2534,8 +2533,10 @@ class TestDeepseekV4HybridNvfp4MoeRunner(CustomTestCase):
         overrides = self._overrides("sm90", hybrid=False)
         self.assertEqual(overrides["moe_runner_backend"], "flashinfer_mxfp4")
 
-    def test_other_platforms_keep_auto(self):
-        self.assertNotIn("moe_runner_backend", self._overrides("other"))
+    def test_non_blackwell_platforms_keep_auto(self):
+        for arch in ("sm90", "other"):
+            with self.subTest(arch=arch):
+                self.assertNotIn("moe_runner_backend", self._overrides(arch))
 
     def test_explicit_backend_is_respected(self):
         overrides = self._overrides("sm120", moe_runner_backend="marlin")

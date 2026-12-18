@@ -85,8 +85,6 @@ def _deepseek_v4_overrides(server_args: Any, hf_config: Any) -> dict:
                 runner = "flashinfer_trtllm_routed"
             elif platform.is_sm110 or platform.is_sm120:
                 runner = "flashinfer_cutlass"
-            elif platform.is_sm90:
-                runner = "marlin"
             else:
                 return overrides
             overrides["moe_runner_backend"] = runner
