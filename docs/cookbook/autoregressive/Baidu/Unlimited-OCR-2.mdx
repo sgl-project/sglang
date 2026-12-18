@@ -183,22 +183,22 @@ Pass `images_config.image_mode` per request; when it is omitted SGLang uses `gun
     <tr>
       <td style={{padding: "9px 12px"}}><code>tiny</code>, <code>small</code></td>
       <td style={{padding: "9px 12px"}}>Lowest prefill cost for simple pages.</td>
-      <td style={{padding: "9px 12px"}}><code>--uocr-doc-page-window</code></td>
+      <td style={{padding: "9px 12px"}}><code>{"--uocr-doc-page-window"}</code></td>
     </tr>
     <tr>
       <td style={{padding: "9px 12px"}}><code>base</code></td>
       <td style={{padding: "9px 12px"}}>One global view per page; the model card's multi-page setting.</td>
-      <td style={{padding: "9px 12px"}}><code>--uocr-doc-page-window</code></td>
+      <td style={{padding: "9px 12px"}}><code>{"--uocr-doc-page-window"}</code></td>
     </tr>
     <tr>
       <td style={{padding: "9px 12px"}}><code>large</code></td>
       <td style={{padding: "9px 12px"}}>Higher-resolution global view.</td>
-      <td style={{padding: "9px 12px"}}><code>--uocr-doc-page-window</code></td>
+      <td style={{padding: "9px 12px"}}><code>{"--uocr-doc-page-window"}</code></td>
     </tr>
     <tr>
       <td style={{padding: "9px 12px"}}><code>gundam</code></td>
       <td style={{padding: "9px 12px"}}>Default. Global view plus dynamic tiles for dense pages.</td>
-      <td style={{padding: "9px 12px"}}><code>--uocr-doc-page-window</code></td>
+      <td style={{padding: "9px 12px"}}><code>{"--uocr-doc-page-window"}</code></td>
     </tr>
   </tbody>
 </table>

@@ -70,6 +70,7 @@ from sglang.srt.arg_groups.mamba_hook import (
     handle_mamba_backend,
 )
 from sglang.srt.arg_groups.memory_hook import (
+    adjust_mem_fraction_for_vlm,
     finalize_prefill_token_budget,
     handle_gpu_memory_settings,
 )
@@ -5915,6 +5916,41 @@ class TestKvCacheShardingCompatibility(CustomTestCase):
 
                     with self.assertRaisesRegex(ValueError, error):
                         handle_kv_cache_sharding(args, 80 * 1024)
+
+
+class TestVlmMemFractionReserve(CustomTestCase):
+    """Without post-capture sizing, a VLM's fraction reserves memory for its
+    vision tower; one whose config the estimate cannot read gets nothing."""
+
+    GPU_MEM = 275040  # B300, MiB
+
+    def _adjust(self, hf_config, post_capture=False):
+        return adjust_mem_fraction_for_vlm(
+            0.905,
+            SimpleNamespace(hf_config=hf_config),
+            post_capture,
+            self.GPU_MEM,
+        )
+
+    def test_flattened_vision_tower_gets_the_fixed_reserve(self):
+        # DeepSeek-V4.1 keeps its vision tower in top-level fields, with no
+        # vision_config; it used to keep the text-only fraction.
+        dsv41 = SimpleNamespace(vision_n_layers=32, vision_dim=1024)
+        self.assertAlmostEqual(self._adjust(dsv41), 0.905 - 8 * 1024 / self.GPU_MEM)
+        self.assertAlmostEqual(
+            self._adjust(dsv41, post_capture=True), 0.905 - 8 * 1024 / self.GPU_MEM
+        )
+
+    def test_unchanged_without_a_vision_tower(self):
+        self.assertEqual(self._adjust(SimpleNamespace(vision_n_layers=0)), 0.905)
+        self.assertEqual(self._adjust(SimpleNamespace()), 0.905)
+
+    def test_vision_config_keeps_the_size_based_estimate(self):
+        vision_config = SimpleNamespace(num_hidden_layers=32, hidden_size=1024)
+        self.assertAlmostEqual(
+            self._adjust(SimpleNamespace(vision_config=vision_config)),
+            0.905 * 0.95 * (1.0 - 0.1 * (32 / 24 - 1.0)),
+        )
 
 
 class TestDcpKvEventContract(CustomTestCase):

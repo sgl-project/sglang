@@ -98,6 +98,17 @@ pub async fn fetch_event_config(
     worker_url: &str,
     client: &reqwest::Client,
 ) -> Result<Option<EventConfig>> {
+    Ok(fetch_event_config_with_mode(worker_url, client)
+        .await?
+        .map(|(cfg, _)| cfg))
+}
+
+/// Like [`fetch_event_config`], also reporting whether `/server_info` declared
+/// `disaggregation_mode = "decode"`.
+pub(super) async fn fetch_event_config_with_mode(
+    worker_url: &str,
+    client: &reqwest::Client,
+) -> Result<Option<(EventConfig, bool)>> {
     let parsed =
         Url::parse(worker_url).map_err(|e| anyhow!("invalid worker_url {worker_url}: {e}"))?;
     if parsed.host_str().is_none() {
@@ -112,6 +123,10 @@ pub async fn fetch_event_config(
     // token bigrams, except on hybrid (Mamba/linear-attention) models.
     let is_bigram = classify_bigram(body.speculative_algorithm.as_deref(), worker_url)
         && !body.uses_mamba_radix_cache;
+    let is_decode = body
+        .disaggregation_mode
+        .as_deref()
+        .is_some_and(|m| m.eq_ignore_ascii_case("decode"));
 
     let block = match body.kv_events {
         Some(b) => b,
@@ -124,7 +139,10 @@ pub async fn fetch_event_config(
         }
     };
 
-    Ok(Some(resolve_event_config(block, worker_url, is_bigram)))
+    Ok(Some((
+        resolve_event_config(block, worker_url, is_bigram),
+        is_decode,
+    )))
 }
 
 /// Issue the `/server_info` request with bounded retry on transient errors
@@ -201,6 +219,9 @@ struct ServerInfoResponse {
     /// under EAGLE.
     #[serde(default)]
     uses_mamba_radix_cache: bool,
+    /// PD role reported by SGLang (`"prefill"`, `"decode"`, `"null"`).
+    #[serde(default)]
+    disaggregation_mode: Option<String>,
 }
 
 /// Whether a worker's `/server_info` `speculative_algorithm` means it hashes KV
