@@ -1796,7 +1796,12 @@ class MuseSparkTextForCausalLM(nn.Module):
             config, logit_scale=config.output_multiplier
         )
         self.capture_aux_hidden_states = False
+        self._dflash_aux_projector = None
         bind_hopper_post_load_hook(self)
+
+    def set_dflash_aux_projector(self, projector) -> None:
+        """Bind a row-local DFLASH target-hidden projector to run before SP gather."""
+        self._dflash_aux_projector = projector
 
     def forward(
         self,
@@ -1822,8 +1827,11 @@ class MuseSparkTextForCausalLM(nn.Module):
             # FULL capture also needs the entry-scatter padding removed.
             # Pack while sequence-sharded so the logits processor does not
             # duplicate the full replicated draft context with torch.cat.
-            # Release the tap list before allocating the gathered output.
+            # When the draft holds replicated fc weights, project [M/TP, K*H] ->
+            # [M/TP, H] row-locally before sp_exit_gather.
             aux_hidden_states = pack_aux_hidden_states(aux_hidden_states)
+            if self._dflash_aux_projector is not None:
+                aux_hidden_states = self._dflash_aux_projector(aux_hidden_states)
             aux_hidden_states = layernorm_sp.sp_exit_gather(
                 aux_hidden_states, num_tokens=num_tokens
             )
