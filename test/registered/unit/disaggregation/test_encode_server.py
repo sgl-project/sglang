@@ -639,5 +639,43 @@ class TestMooncakeRegistration(CustomTestCase):
         self.assertIs(ctx.exception.__cause__, backend_error)
 
 
+class TestEncoderWorkerPlugins(CustomTestCase):
+    def test_workers_load_general_plugins_before_serving(self):
+        events = []
+
+        def load_plugins():
+            events.append("load_plugins")
+
+        async def run_worker(*args):
+            events.append("run")
+
+        with (
+            patch.object(encoder_server, "load_plugins", load_plugins),
+            patch.object(encoder_server, "publish"),
+            patch.object(encoder_server, "run_encoder", run_worker),
+        ):
+            encoder_server.launch_encoder(
+                server_args=None, schedule_path=None, dist_init_method=None, rank=1
+            )
+        self.assertEqual(events, ["load_plugins", "run"])
+
+        events.clear()
+        with (
+            patch.object(encoder_runtime, "load_plugins", load_plugins),
+            patch.object(encoder_runtime, "publish"),
+            patch.object(encoder_runtime, "configure_logger"),
+            patch.object(encoder_runtime, "run_dp_worker", run_worker),
+        ):
+            encoder_runtime.launch_dp_worker(
+                server_args=None,
+                dp_rank=0,
+                gpu_id=0,
+                dispatch_path=None,
+                release_path=None,
+                result_path=None,
+            )
+        self.assertEqual(events, ["load_plugins", "run"])
+
+
 if __name__ == "__main__":
     unittest.main()

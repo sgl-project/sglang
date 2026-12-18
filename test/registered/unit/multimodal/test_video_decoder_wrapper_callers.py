@@ -21,7 +21,7 @@ from sglang.srt.multimodal.processors import ernie45_vl
 from sglang.srt.multimodal.processors.base_processor import BaseMultimodalProcessor
 from sglang.srt.multimodal.processors.gemma4 import Gemma4SGLangProcessor
 from sglang.srt.utils import video_decoder
-from sglang.srt.utils.video_decoder import VideoDecoderWrapper
+from sglang.srt.utils.video_decoder import TorchCodecBackend, VideoDecoderWrapper
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase
 
@@ -31,9 +31,10 @@ register_cpu_ci(est_time=3, suite="base-a-test-cpu")
 class _InMemoryVideo(VideoDecoderWrapper):
     """The wrapper's public API over in-memory NHWC uint8 frames."""
 
-    def __init__(self, frames: np.ndarray, fps: float):
+    def __init__(self, frames: np.ndarray, fps: float, device: str = "cpu"):
         self._frames = frames
         self._fps = fps
+        self._backend = SimpleNamespace(device=device, close=lambda: None)
 
     def __len__(self):
         return len(self._frames)
@@ -112,14 +113,10 @@ class TestVideoDecoderWrapperCallers(CustomTestCase):
 class TestQwenVLCpuFallback(CustomTestCase):
     """preprocess_video_sync retries decode and resize on CPU after GPU OOM."""
 
-    def setUp(self):
-        self.enterContext(patch.object(video_decoder, "_BACKEND", "torchcodec"))
-
     def _make_cuda_vr(self, device="cuda"):
         """A VideoDecoderWrapper-like object configured for CUDA that fails once."""
-        vr = _InMemoryVideo(_frames(16, 28, 56), fps=8.0)
+        vr = _InMemoryVideo(_frames(16, 28, 56), fps=8.0, device=device)
         vr._source = b"fake-video-bytes"
-        vr._tc_kwargs = {"dimension_order": "NHWC", "device": device}
         vr._num_decode_threads = 1
         return vr
 
@@ -206,6 +203,7 @@ class TestQwenVLCpuFallback(CustomTestCase):
         gc.disable()
         self.addCleanup(gc.enable)
         vr = self._make_cuda_vr(device="cpu")
+        backend = TorchCodecBackend.__new__(TorchCodecBackend)
         refs = {}
 
         class _Frame:
@@ -213,9 +211,6 @@ class TestQwenVLCpuFallback(CustomTestCase):
                 self.index = index
 
         class _FakeDecoder:
-            def __init__(self, *args, **kwargs):
-                pass
-
             def get_frames_at(self, chunk):
                 frames = []
                 for index in chunk:
@@ -227,7 +222,7 @@ class TestQwenVLCpuFallback(CustomTestCase):
                 return SimpleNamespace(data=frames)
 
         def parallel_decode(indices):
-            return VideoDecoderWrapper._parallel_decode(vr, indices, 4)
+            return backend._parallel_decode(indices, 4)
 
         vr.get_frames_as_tensor = parallel_decode
         vr.on_cpu = Mock(return_value=_InMemoryVideo(_frames(16, 28, 56), fps=8.0))
@@ -236,7 +231,7 @@ class TestQwenVLCpuFallback(CustomTestCase):
 
         with (
             patch.object(VideoDecoderWrapper, "decodes_on_cuda", True),
-            patch.object(video_decoder, "VideoDecoder", _FakeDecoder, create=True),
+            patch.object(backend, "_open", _FakeDecoder),
             # A MagicMock would record the failed exception in its call args
             # and pin the very references this test asserts are released.
             patch(
@@ -261,22 +256,10 @@ class TestQwenVLCpuFallback(CustomTestCase):
 
     def test_decode_error_non_cuda_decoder(self):
         vr = _InMemoryVideo(_frames(16, 28, 56), fps=8.0)
-        vr._tc_kwargs = {"dimension_order": "NHWC"}
         vr.get_frames_as_tensor = lambda idx: (_ for _ in ()).throw(
             RuntimeError("corrupted video")
         )
         with self.assertRaises(RuntimeError):
-            self._run(vr, True)
-
-    def test_decode_error_decord_backend(self):
-        vr = _InMemoryVideo(_frames(16, 28, 56), fps=8.0)
-        vr.get_frames_as_tensor = lambda idx: (_ for _ in ()).throw(
-            RuntimeError("corrupted video")
-        )
-        with (
-            patch.object(video_decoder, "_BACKEND", "decord"),
-            self.assertRaises(RuntimeError),
-        ):
             self._run(vr, True)
 
     def test_decode_error_non_memory_re_raises(self):
@@ -341,9 +324,8 @@ class TestQwenVLCpuFallback(CustomTestCase):
         frames = _frames(16, 28, 56)
 
         def make_vr(fails_once):
-            vr = _InMemoryVideo(frames, fps=8.0)
+            vr = _InMemoryVideo(frames, fps=8.0, device="cuda")
             vr._source = b"fake-video-bytes"
-            vr._tc_kwargs = {"dimension_order": "NHWC", "device": "cuda"}
             if fails_once:
                 attempts = []
 

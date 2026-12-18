@@ -2187,6 +2187,8 @@ class Envs:
     # For pre-tokenized (list[int]) multimodal prompts,
     # preserve the user's original tokens to avoid retokenization drift.
     SGLANG_MM_AVOID_RETOKENIZE = EnvBool(True)
+    # auto (torchcodec, else decord), torchcodec, decord, or a plugin-registered name.
+    SGLANG_VIDEO_DECODER_BACKEND = EnvStr("auto")
 
     # ===================================================================
     # Unlimited-OCR v2

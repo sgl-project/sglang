@@ -66,6 +66,7 @@ from sglang.srt.multimodal.media_io import configure_worker_media_policy
 from sglang.srt.multimodal.modality import Modality
 from sglang.srt.observability.metrics_collector import EncoderMetricsCollector
 from sglang.srt.platforms import current_platform
+from sglang.srt.plugins import load_plugins
 from sglang.srt.runtime_context import (
     assert_published,
     get_device,
@@ -2504,6 +2505,7 @@ async def _handle_encoder_worker_request(encoder: MMEncoder, request):
 
 
 def launch_encoder(server_args, schedule_path, dist_init_method, rank):
+    load_plugins()
     publish(server_args, role="encoder")
     try:
         asyncio.run(run_encoder(server_args, schedule_path, dist_init_method, rank))

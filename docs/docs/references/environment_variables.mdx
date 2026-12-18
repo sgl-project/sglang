@@ -504,6 +504,7 @@ MPS and does not read them.
 | `SGLANG_MM_SKIP_COMPUTE_HASH` | Skip computing multimodal-item hashes. | `false` |
 | `SGLANG_FORCE_MM_KV_NAMESPACE` | Name every media identity of a request in its KV namespace, so requests share KV only with identical media lists. | `false` |
 | `SGLANG_MM_AVOID_RETOKENIZE` | For pre-tokenized (list[int]) multimodal prompts, preserve the user's original tokens to avoid retokenization drift. | `true` |
+| `SGLANG_VIDEO_DECODER_BACKEND` | Library that decodes video inputs: `auto` takes torchcodec when it is importable and decord otherwise; `torchcodec` or `decord` force one; any other value names a [backend registered by a plugin](/docs/hardware-platforms/plugin#video-decoder-backends). | `auto` |
 | `SGLANG_VIT_ENABLE_CUDA_GRAPH` | Capture the vision encoder (ViT) in a CUDA graph. | `false` |
 | `SGLANG_USE_IPC_POOL_HANDLE_CACHE` | When CUDA IPC multimodal feature transport is selected, reuse mappings to its existing bounded pool. This does not enable CUDA IPC transport or reserve another pool. | `true` |
 | `SGLANG_MM_FEATURE_CACHE_MB` | Size (MB) of the multimodal feature cache. | `1024` |
