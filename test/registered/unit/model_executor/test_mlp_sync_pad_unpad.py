@@ -462,6 +462,40 @@ class TestDraftScopeMlpSync(CustomTestCase):
         self._assert_token_rows(fb, rows=9)
         torch.testing.assert_close(fb.mm_input_embeds[6:], torch.zeros(3, self.HIDDEN))
 
+    def test_post_forward_mlp_sync_allows_none_next_token_logits(self):
+        for mode in (ForwardMode.DECODE, ForwardMode.EXTEND):
+            with self.subTest(mode=mode):
+                fb = ForwardBatch(
+                    forward_mode=mode,
+                    batch_size=2,
+                    input_ids=torch.tensor([1, 2]),
+                    req_pool_indices=torch.tensor([0, 1]),
+                    seq_lens=torch.tensor([1, 1]),
+                    out_cache_loc=torch.tensor([0, 1]),
+                    seq_lens_sum=2,
+                    positions=torch.tensor([0, 0]),
+                    _original_forward_mode=mode,
+                    _original_batch_size=1,
+                    _original_num_tokens=1,
+                    is_extend_in_batch=(mode == ForwardMode.EXTEND),
+                    global_num_tokens_cpu=[1, 2],
+                    global_num_tokens_for_logprob_cpu=[1, 2],
+                    global_num_tokens_gpu=torch.tensor([1, 2], dtype=torch.int32),
+                )
+                logits_output = SimpleNamespace(
+                    next_token_logits=None,
+                    hidden_states=torch.ones(2, 4),
+                    last_hidden_states=None,
+                    mm_input_embeds=None,
+                )
+                with (
+                    get_flags().dp.override(enabled=True),
+                    get_parallel().override(tp_rank=0, attn_tp_rank=0, attn_dp_rank=0),
+                ):
+                    fb.post_forward_mlp_sync_batch(logits_output)
+                self.assertIsNone(logits_output.next_token_logits)
+                self.assertEqual(logits_output.hidden_states.shape, (1, 4))
+
 
 if __name__ == "__main__":
     unittest.main()

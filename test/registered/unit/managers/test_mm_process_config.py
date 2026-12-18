@@ -549,5 +549,197 @@ class TestDoubleBosGuard(CustomTestCase):
         self.assertEqual(call_kwargs.get("add_special_tokens"), False)
 
 
+class TestResolveImageTokenCountsAndMergeSize(CustomTestCase):
+    def test_merge_size_validation_runs_before_transport_allocation(self):
+        from sglang.srt.multimodal.processors.base_processor import (
+            BaseMultimodalProcessor,
+        )
+        from sglang.srt.multimodal.token_space_mm_process.serving_processor import (
+            TokenSpaceSGLangProcessor,
+        )
+
+        override = get_context().override_server_args(
+            mm_process_config={"image": {"merge_size": 3}},
+            mm_feature_transport="cpu",
+            allowed_media_domains=[],
+        )
+        override.install()
+        self.addCleanup(override.restore)
+
+        hf_config = SimpleNamespace(vision_config=SimpleNamespace(spatial_merge_size=2))
+        hf_processor = SimpleNamespace(
+            image_processor=SimpleNamespace(merge_size=2, patch_size=16),
+            tokenizer=MagicMock(),
+        )
+        server_args = MagicMock()
+        server_args.base_gpu_id = 0
+        with (
+            patch.object(BaseMultimodalProcessor, "__abstractmethods__", set()),
+            patch(
+                "sglang.srt.multimodal.processors.base_processor.MultimodalFeatureTransport"
+            ) as legacy_transport,
+            self.assertRaisesRegex(ValueError, "merge_size"),
+        ):
+            BaseMultimodalProcessor(
+                hf_config=hf_config,
+                server_args=server_args,
+                _processor=hf_processor,
+                transport_mode=None,
+            )
+        legacy_transport.assert_not_called()
+
+        class DummyStrategy:
+            pass
+
+        class DummySpec:
+            def __init__(self, _hf_config):
+                self.video_preprocessing_device = None
+
+        ts_cls = TokenSpaceSGLangProcessor.for_strategy_and_serving_spec(
+            DummyStrategy, DummySpec
+        )
+        with (
+            patch(
+                "sglang.srt.multimodal.token_space_mm_process.serving_processor.MultimodalFeatureTransport"
+            ) as ts_transport,
+            self.assertRaisesRegex(ValueError, "merge_size"),
+        ):
+            ts_cls(
+                hf_config=hf_config,
+                server_args=server_args,
+                _processor=hf_processor,
+            )
+        ts_transport.assert_not_called()
+
+    def test_resolve_hf_image_token_counts_honors_config_and_no_resize(self):
+        from PIL import Image
+        from transformers.models.qwen2_vl.image_processing_qwen2_vl import (
+            Qwen2VLImageProcessor,
+        )
+
+        from sglang.srt.multimodal.serving_preprocessing import (
+            resolve_hf_image_token_counts,
+        )
+
+        class FakeProcessor:
+            image_token = "<|image_pad|>"
+
+            def __init__(self):
+                self.image_processor = Qwen2VLImageProcessor(
+                    patch_size=16,
+                    merge_size=2,
+                    size={"shortest_edge": 65536, "longest_edge": 1638400},
+                )
+                self.image_processor.patchify = lambda x: x
+
+            def replace_image_token(self, image_inputs, idx):
+                merge_sq = self.image_processor.merge_size**2
+                t, h, w = image_inputs["image_grid_thw"][idx]
+                return self.image_token * int(t * h * w // merge_sq)
+
+            def _get_num_multimodal_tokens(self, image_sizes, **kwargs):
+                max_p = kwargs.get("max_pixels") or kwargs.get("size", {}).get(
+                    "longest_edge", self.image_processor.size["longest_edge"]
+                )
+                return SimpleNamespace(
+                    num_image_tokens=[max(1, max_p // 1024) for _ in image_sizes]
+                )
+
+        proc = FakeProcessor()
+        img_grid = Image.new("RGB", (64, 96))
+        img_off_grid = Image.new("RGB", (65, 96))
+
+        counts = resolve_hf_image_token_counts(
+            proc,
+            [img_grid],
+            image_config={"size": {"shortest_edge": 1024, "longest_edge": 4096}},
+            spatial_merge_size=2,
+        )
+        self.assertEqual(counts, [4])
+
+        for no_resize_val in (False, None):
+            with self.subTest(do_resize=no_resize_val):
+                counts = resolve_hf_image_token_counts(
+                    proc,
+                    [img_grid],
+                    image_config={"do_resize": no_resize_val},
+                    spatial_merge_size=2,
+                )
+                self.assertEqual(counts, [6])
+
+        with self.assertRaisesRegex(ValueError, "do_resize disabled"):
+            resolve_hf_image_token_counts(
+                proc,
+                [img_off_grid],
+                image_config={"do_resize": False},
+                spatial_merge_size=2,
+            )
+
+        with self.assertRaisesRegex(ValueError, "merge_size"):
+            resolve_hf_image_token_counts(
+                proc,
+                [img_grid],
+                image_config={"merge_size": 4},
+                spatial_merge_size=2,
+            )
+
+        from sglang.srt.multimodal.token_space_mm_process.serving_processor import (
+            TokenSpaceSGLangProcessor,
+        )
+        from sglang.srt.runtime_context import get_context
+
+        class DummyStrategy:
+            mm_feature_fields = {}
+
+            def __init__(self, _hf_config, _processor, *, mm_process_config=None):
+                self.image_config = (mm_process_config or {}).get("image", {})
+                self.mm_token_expansion_params = {"spatial_merge_size": 2}
+
+        class DummySpec:
+            def __init__(self, _hf_config):
+                self.video_preprocessing_device = None
+                self.auto_mm_io_worker_num = 1
+
+            def build_mm_tokens(self, _processor):
+                return None
+
+        proc.tokenizer = MagicMock()
+        hf_config = SimpleNamespace(vision_config=SimpleNamespace(spatial_merge_size=2))
+        server_args = SimpleNamespace(base_gpu_id=0)
+        ts_cls = TokenSpaceSGLangProcessor.for_strategy_and_serving_spec(
+            DummyStrategy, DummySpec
+        )
+        for img_cfg, expected_default, expected_counts in (
+            ({}, True, [1600]),
+            ({"do_resize": False}, False, [6]),
+            ({"size": {"shortest_edge": 1024, "longest_edge": 4096}}, False, [4]),
+        ):
+            with self.subTest(token_space_image_config=img_cfg):
+                override = get_context().override_server_args(
+                    mm_process_config={"image": img_cfg},
+                    mm_feature_transport="cpu",
+                    allowed_media_domains=[],
+                )
+                override.install()
+                ts_proc = None
+                try:
+                    ts_proc = ts_cls(
+                        hf_config=hf_config,
+                        server_args=server_args,
+                        _processor=proc,
+                        skip_mm_pool=True,
+                    )
+                    self.assertIs(
+                        ts_proc._use_default_image_token_counts, expected_default
+                    )
+                    self.assertEqual(
+                        ts_proc.resolve_image_token_counts([img_grid]), expected_counts
+                    )
+                finally:
+                    if ts_proc is not None:
+                        ts_proc.shutdown()
+                    override.restore()
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -19,9 +19,13 @@ from sglang.srt.multimodal.processors.processor_config import MultimodalProcesso
 from sglang.srt.multimodal.serving_preprocessing import (
     apply_npu_image_preprocess_patches,
     fast_image_processor_device,
+    get_vision_spatial_merge_size,
+    normalize_spatial_merge_size,
     preprocessing_competes_with_the_scheduler,
     resolve_auto_mm_processor_worker_num,
     resolve_hf_image_token_counts,
+    uses_default_hf_image_token_counts,
+    validate_image_merge_size,
 )
 from sglang.srt.multimodal.token_space_mm_process.processor import (
     TokenSpaceProcessor,
@@ -88,6 +92,12 @@ class TokenSpaceSGLangProcessor:
         self._serving_spec = self._serving_spec_class(hf_config)
         self._server_args = server_args
         mm = get_mm()
+        validate_image_merge_size(
+            _processor,
+            (mm.mm_process_config or {}).get("image", {}),
+            get_vision_spatial_merge_size(hf_config),
+            require_saved_merge_size=TokenSpaceProcessor.require_saved_image_merge_size,
+        )
         self._video_preprocessing_device = (mm.mm_process_config or {}).get(
             "video_preprocessing_device", self._serving_spec.video_preprocessing_device
         )
@@ -154,6 +164,12 @@ class TokenSpaceSGLangProcessor:
         self.mm_tokens = self._serving_spec.build_mm_tokens(_processor)
         self._image_device = self._serving_image_processor_device()
         self._processor_fingerprint = None
+        self._use_default_image_token_counts = uses_default_hf_image_token_counts(
+            self._core._processor, self._core.strategy.image_config
+        )
+        self._spatial_merge_size = normalize_spatial_merge_size(
+            self._core.strategy.mm_token_expansion_params.get("spatial_merge_size")
+        )
 
     def normalize_chat_messages(self, messages, template_kwargs):
         return self._serving_spec.normalize_chat_messages(
@@ -334,7 +350,28 @@ class TokenSpaceSGLangProcessor:
 
     def resolve_image_token_counts(self, images: list) -> list[int]:
         """Per-image expanded token counts, from the HF processor's own helper."""
-        return resolve_hf_image_token_counts(self._core._processor, images)
+        if self._use_default_image_token_counts:
+            image_sizes = [
+                (
+                    tuple(image.shape[-2:])
+                    if isinstance(image, torch.Tensor)
+                    else (image.height, image.width)
+                )
+                for image in images
+            ]
+            return [
+                int(count)
+                for count in self._core._processor._get_num_multimodal_tokens(
+                    image_sizes=image_sizes
+                ).num_image_tokens
+            ]
+        return resolve_hf_image_token_counts(
+            self._core._processor,
+            images,
+            self._core.strategy.image_config,
+            spatial_merge_size=self._spatial_merge_size,
+            require_saved_merge_size=self._core.require_saved_image_merge_size,
+        )
 
     def clear_preprocess_cache(self) -> None:
         """No preprocess cache to clear; token-space output is never cached."""

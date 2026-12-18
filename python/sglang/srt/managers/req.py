@@ -1757,6 +1757,7 @@ class Req(ReqDllmMixin):
                 self.extra_key.split("|", 2)[2] or None
             )
         self.bidir_prefix_len = -1
+        self.token_indices_to_pool = None
         self.return_logprob = False
         self.logprob_start_len = -1
         self.routed_experts_start_len = 0

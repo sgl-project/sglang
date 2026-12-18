@@ -360,6 +360,93 @@ class TestDPBalanceStats(CustomTestCase):
         adapter.drop_sync_wait_carry()
         self.assertEqual(carry.seconds, 0.0)
 
+    def test_pooled_prefill_sizes_logprob_tokens_and_votes_eager(self):
+        reqs = [
+            SimpleNamespace(rid="r0", seqlen=12, token_indices_to_pool=[3, 7, 11]),
+            SimpleNamespace(rid="r1", seqlen=9, token_indices_to_pool=[4, 8]),
+        ]
+        batch = SimpleNamespace(
+            forward_mode=ForwardMode.EXTEND,
+            batch_size=lambda: len(reqs),
+            spec_info=None,
+            reqs=reqs,
+            seq_lens_cpu=None,
+            dp_balance_stats=None,
+            is_prefill_only=True,
+            extend_num_tokens=21,
+            extend_lens=[12, 9],
+            extend_logprob_start_lens=[0, 0],
+            return_logprob=True,
+            prefix_lens=[0, 0],
+            multimodal_inputs=None,
+            input_embeds=None,
+            replace_embeds=None,
+            has_bidir_reqs=False,
+            encoder_swa_reset=None,
+        )
+        tbo_preparer = Mock()
+        tbo_preparer.prepare_all_gather.return_value = (
+            True,
+            ForwardMode.EXTEND.value,
+        )
+        tbo_preparer.compute_output.return_value = (None, ForwardMode.EXTEND)
+
+        def fake_exchange(output, local, group, **_):
+            output.copy_(torch.stack([local, local]).flatten())
+
+        with (
+            envs.SGLANG_SCHEDULER_SKIP_ALL_GATHER.override(False),
+            patch.object(dp_attn, "_ENABLE_METRICS_DP_ATTENTION", False),
+            patch.object(dp_attn, "TboDPAttentionPreparer", return_value=tbo_preparer),
+            patch.object(dp_attn, "world_dp_gather_enabled", return_value=False),
+            patch.object(
+                dp_attn,
+                "get_parallel",
+                return_value=SimpleNamespace(
+                    num_dp_ranks=2,
+                    attn_tp_size=1,
+                    attn_cp_size=1,
+                    tp_group=SimpleNamespace(
+                        device_group=_DEVICE_GROUP,
+                        device="cpu",
+                        cpu_group=_CPU_GROUP,
+                        active_ranks_cpu=torch.ones(2, dtype=torch.int64),
+                    ),
+                ),
+            ),
+            patch.object(dp_attn, "check_cuda_graph_backend", return_value=False),
+            patch.object(
+                dp_attn,
+                "get_schedule",
+                return_value=SimpleNamespace(
+                    runs_ahead_of_forwards=False,
+                    disable_overlap_schedule=True,
+                ),
+            ),
+            patch.object(dp_attn, "exchange_sync_rows", side_effect=fake_exchange),
+            patch.object(
+                dp_attn, "_local_prefill_cuda_graph_vote", return_value=True
+            ) as vote,
+        ):
+            result = dp_attn.prepare_mlp_sync_batch_raw(
+                batch,
+                model_runner=SimpleNamespace(
+                    prefill_cuda_graph_runner=object(),
+                    spec_algorithm=SpeculativeAlgorithm.NONE,
+                    model_config=object(),
+                    attn_backend=SimpleNamespace(folds_encoder_swa_replay=False),
+                ),
+                get_idle_batch=Mock(
+                    side_effect=AssertionError("local batch must not be replaced")
+                ),
+                disable_cuda_graph=False,
+                require_mlp_tp_gather=True,
+                offload_tags=set(),
+            )
+        self.assertEqual(result.global_num_tokens_for_logprob, [5, 5])
+        self.assertFalse(result.can_run_dp_prefill_cuda_graph)
+        vote.assert_not_called()
+
 
 class TestPrefillCudaGraphVote(CustomTestCase):
     def _vote(self, mode, *, mm=None):

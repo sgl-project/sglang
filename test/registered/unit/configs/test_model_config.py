@@ -7,6 +7,8 @@ from tempfile import TemporaryDirectory
 from types import SimpleNamespace
 from unittest import mock
 
+import torch
+from safetensors.torch import save_file
 from transformers import (
     Cohere2Config,
     Gemma2Config,
@@ -234,11 +236,51 @@ class TestExternalModelConfig(CustomTestCase):
 
 
 class TestDecisionCheckpointConfig(CustomTestCase):
-    def _checkpoint(self, directory, **decision):
-        Qwen3_5Config(architectures=["Qwen3_5Model"]).save_pretrained(directory)
-        decision = {"format_version": 1, "codes": ["A"], "token_ids": [32], **decision}
+    _JOINT_V3 = {
+        "version": 3,
+        "template": "joint-question-inline-readout-v1",
+        "marker": "<|fim_suffix|>",
+        "readout_offset": 0,
+        "max_questions": None,
+        "max_length": None,
+        "usage": "nonpadding_joint_sequence_including_template_and_image_positions",
+    }
+    _JOINT_V4 = {
+        "version": 4,
+        "template": "joint-chunked-readout-v1",
+        "marker": "<|fim_suffix|>",
+        "separator": "<|fim_middle|>",
+        "readout_offset": 0,
+        "max_questions": None,
+        "max_length": None,
+        "usage": "nonpadding_joint_sequence_including_template_and_image_positions",
+    }
+
+    def _checkpoint(
+        self,
+        directory,
+        *,
+        tie_word_embeddings=False,
+        joint=None,
+        **decision,
+    ):
+        Qwen3_5Config(
+            architectures=["Qwen3_5Model"],
+            tie_word_embeddings=tie_word_embeddings,
+            text_config={"tie_word_embeddings": tie_word_embeddings},
+        ).save_pretrained(directory)
+        decision = {
+            "format_version": 1,
+            "codes": ["A"],
+            "token_ids": [32],
+            "temperature": 1.0,
+            **decision,
+        }
         with open(os.path.join(directory, "decision_config.json"), "w") as f:
             json.dump(decision, f)
+        if joint is not None:
+            with open(os.path.join(directory, "joint_config.json"), "w") as f:
+                json.dump(joint, f)
 
     def test_attention_mode_reaches_the_text_config(self):
         """A noncausal decision checkpoint must not be served with causal full attention."""
@@ -257,13 +299,115 @@ class TestDecisionCheckpointConfig(CustomTestCase):
                 else:
                     self.assertIs(config.hf_text_config.is_causal, False)
 
+    def test_format_version_2_loads_protocol_v3_and_v4_and_unties_lm_head(self):
+        """Protocol v3 and v4 checkpoints load joint_config and untie tied backbones."""
+        for name, joint in (("v3", self._JOINT_V3), ("v4", self._JOINT_V4)):
+            with self.subTest(protocol=name), TemporaryDirectory() as checkpoint:
+                self._checkpoint(
+                    checkpoint,
+                    tie_word_embeddings=True,
+                    joint=joint,
+                    format_version=2,
+                    attention_mode="noncausal_full_attention",
+                    temperature=1.35,
+                )
+                config = ModelConfig(model_path=checkpoint)
+                self.assertEqual(config.decision_config["joint_config"], joint)
+                self.assertIs(config.hf_text_config.is_causal, False)
+                self.assertIs(config.hf_config.tie_word_embeddings, False)
+                self.assertIs(config.hf_text_config.tie_word_embeddings, False)
+
     def test_unsupported_decision_fields_are_refused(self):
-        """An attention mode or pooling the server does not honor must not be served."""
-        for decision in ({"attention_mode": "bidirectional"}, {"pooling": "mean"}):
-            with self.subTest(decision=decision), TemporaryDirectory() as checkpoint:
-                self._checkpoint(checkpoint, **decision)
+        """Unsupported format versions, fields, protocols, or bounds must fail closed."""
+        cases = (
+            ("bad_attention", {"attention_mode": "bidirectional"}, None),
+            ("bad_pooling", {"pooling": "mean"}, None),
+            ("bad_version", {"format_version": 3}, None),
+            ("bool_version", {"format_version": True}, None),
+            (
+                "v2_causal",
+                {"format_version": 2, "attention_mode": "causal"},
+                self._JOINT_V3,
+            ),
+            (
+                "v2_missing_joint",
+                {"format_version": 2, "attention_mode": "noncausal_full_attention"},
+                None,
+            ),
+            (
+                "v2_unknown_protocol",
+                {"format_version": 2, "attention_mode": "noncausal_full_attention"},
+                {**self._JOINT_V4, "version": 5},
+            ),
+            (
+                "v2_extra_joint_key",
+                {"format_version": 2, "attention_mode": "noncausal_full_attention"},
+                {**self._JOINT_V4, "unexpected": 1},
+            ),
+            (
+                "v2_missing_separator",
+                {"format_version": 2, "attention_mode": "noncausal_full_attention"},
+                {k: v for k, v in self._JOINT_V4.items() if k != "separator"},
+            ),
+            ("zero_temp", {"temperature": 0}, None),
+            ("bool_temp", {"temperature": True}, None),
+            ("nan_temp", {"temperature": float("nan")}, None),
+            ("dup_codes", {"codes": ["A", "A"], "token_ids": [32, 33]}, None),
+            ("dup_ids", {"codes": ["A", "B"], "token_ids": [32, 32]}, None),
+            ("bool_id", {"codes": ["A"], "token_ids": [True]}, None),
+            ("len_mismatch", {"codes": ["A", "B"], "token_ids": [32]}, None),
+        )
+        for name, decision, joint in cases:
+            with self.subTest(case=name), TemporaryDirectory() as checkpoint:
+                self._checkpoint(checkpoint, joint=joint, **decision)
                 with self.assertRaisesRegex(ValueError, "is not supported"):
                     load_decision_config(checkpoint, None)
+
+        with TemporaryDirectory() as checkpoint:
+            self._checkpoint(checkpoint, token_ids=[9999999])
+            with self.assertRaisesRegex(ValueError, "token_ids"):
+                ModelConfig(model_path=checkpoint)
+
+    def test_decision_readout_validates_shape_and_skips_missing_lm_head(self):
+        from sglang.srt.models.qwen3_5 import Qwen3_5ForConditionalGeneration
+
+        with TemporaryDirectory() as checkpoint:
+            self._checkpoint(checkpoint, codes=["A", "B"], token_ids=[1, 3])
+            save_file(
+                {"weight": torch.zeros((1, 4), dtype=torch.bfloat16)},
+                os.path.join(checkpoint, "readout.safetensors"),
+            )
+            fake_lm_head = SimpleNamespace(
+                org_vocab_size=8,
+                embedding_dim=4,
+                weight=torch.zeros((8, 4), dtype=torch.bfloat16),
+                weight_loader=mock.Mock(),
+            )
+            model = SimpleNamespace(lm_head=fake_lm_head)
+            with (
+                mock.patch(
+                    "sglang.srt.models.qwen3_5.get_model",
+                    return_value=SimpleNamespace(model_path=checkpoint, revision=None),
+                ),
+                self.assertRaisesRegex(ValueError, "readout.safetensors weight shape"),
+            ):
+                Qwen3_5ForConditionalGeneration._load_decision_readout(model)
+
+            save_file(
+                {"weight": torch.ones((2, 4), dtype=torch.bfloat16)},
+                os.path.join(checkpoint, "readout.safetensors"),
+            )
+            with mock.patch(
+                "sglang.srt.models.qwen3_5.get_model",
+                return_value=SimpleNamespace(model_path=checkpoint, revision=None),
+            ):
+                Qwen3_5ForConditionalGeneration._load_decision_readout(model)
+            fake_lm_head.weight_loader.assert_called_once()
+            loaded_head = fake_lm_head.weight_loader.call_args.args[1]
+            self.assertEqual(tuple(loaded_head.shape), (8, 4))
+            self.assertEqual(loaded_head[1].sum().item(), 4.0)
+            self.assertEqual(loaded_head[3].sum().item(), 4.0)
+            self.assertEqual(loaded_head[0].sum().item(), 0.0)
 
 
 class TestDefaultContextLength(CustomTestCase):
