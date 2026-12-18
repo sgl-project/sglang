@@ -844,6 +844,21 @@ def _checkpoint_python_chat_template(server_args, template):
     return resolve_python_chat_template(config, template)
 
 
+_QWEN4_MODEL_TYPES = ("qwen4", "qwen4_moe")
+
+
+def _is_qwen4_checkpoint(config) -> bool:
+    text_config = getattr(config, "text_config", config)
+    return any(
+        value in _QWEN4_MODEL_TYPES
+        for value in (
+            getattr(config, "model_type", None),
+            getattr(text_config, "model_type", None),
+            getattr(text_config, "source_model_type", None),
+        )
+    )
+
+
 def _architecture_auto_parsers(server_args, needs: Tuple[str, ...]) -> Dict[str, str]:
     """The parsers the model architecture implies, for the fields still on auto."""
     from sglang.srt.entrypoints.openai.chat_encoding import is_deepseek_v41_arch
@@ -882,6 +897,8 @@ def _architecture_auto_parsers(server_args, needs: Tuple[str, ...]) -> Dict[str,
         reasoning_parser, tool_call_parser = "minimax-m3", "minimax-m3"
     elif arch == "MiniMaxM2ForCausalLM" or model_type == "minimax_m2":
         reasoning_parser, tool_call_parser = "minimax", "minimax-m2"
+    elif _is_qwen4_checkpoint(config):
+        reasoning_parser, tool_call_parser = "qwen3", "qwen3_coder"
     else:
         return {}
 

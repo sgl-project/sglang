@@ -116,7 +116,7 @@ def _rope_tail_fake_quant_fp4_kernel(
 
 def rope_tail_fake_quant_fp4(
     x: torch.Tensor,
-    freqs: torch.Tensor,
+    freqs: Optional[torch.Tensor],
     rope_dim: int,
     inverse: bool = False,
     block_size: int = 32,
@@ -127,7 +127,8 @@ def rope_tail_fake_quant_fp4(
     """RoPE and FP4 round-trip: per-16 E4M3 for compressed KV, per-32 UE8M0 otherwise.
 
     x: [T, ..., D] contiguous in the last dim; freqs: complex [T, rope_dim // 2], or with
-    positions ([T] int) the whole table that row t reads at positions[t].
+    positions ([T] int) the whole table that row t reads at positions[t]; None with
+    rope_dim 0 for the round-trip alone.
     """
     x = x.contiguous()
     if compressed_kv:
@@ -141,7 +142,11 @@ def rope_tail_fake_quant_fp4(
     if rows == 0:
         return out
     rows_per_token = rows // x.shape[0]
-    f_real = torch.view_as_real(freqs.contiguous()).contiguous()
+    if freqs is None:
+        assert rope_dim == 0 and positions is None
+        f_real = x2
+    else:
+        f_real = torch.view_as_real(freqs.contiguous()).contiguous()
     if positions is not None:
         assert positions.dim() == 1 and positions.shape[0] == x.shape[0], (
             positions.shape,

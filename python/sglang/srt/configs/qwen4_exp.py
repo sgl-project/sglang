@@ -1,3 +1,6 @@
+import copy
+from typing import Optional
+
 from transformers import PretrainedConfig
 
 from sglang.srt.configs.qwen3_next import Qwen3NextConfig
@@ -35,6 +38,7 @@ class Qwen4ExpTextConfig(Qwen3NextConfig):
         ple_offload_dir=None,
         ple_embedding_dtype=None,
         index_share_for_mtp_iteration=True,
+        kv_fp4_quant=False,
         rope_parameters=None,
         layer_types=None,
         **kwargs,
@@ -78,6 +82,7 @@ class Qwen4ExpTextConfig(Qwen3NextConfig):
         self.ple_embedding_dtype = ple_embedding_dtype
         # Draft decode steps reuse the draft-extend indexer top-k (IndexShare).
         self.index_share_for_mtp_iteration = index_share_for_mtp_iteration
+        self.kv_fp4_quant = kv_fp4_quant
 
     @property
     def layers_block_type(self):
@@ -170,3 +175,51 @@ class Qwen4ExpConfig(PretrainedConfig):
             self.text_config, "rope_parameters", {}
         )
         super().__init__(**kwargs, tie_word_embeddings=tie_word_embeddings)
+
+
+class _Qwen4ConfigAlias(Qwen4ExpConfig):
+    @classmethod
+    def from_dict(cls, config_dict, **kwargs):
+        normalized = normalize_qwen4_config_dict(
+            {**config_dict, "model_type": cls.model_type}
+        )
+        return Qwen4ExpConfig.from_dict(normalized, **kwargs)
+
+
+class Qwen4MoeConfig(_Qwen4ConfigAlias):
+    model_type = "qwen4_moe"
+
+
+class Qwen4Config(_Qwen4ConfigAlias):
+    model_type = "qwen4"
+
+
+QWEN4_MODEL_TYPES = (Qwen4MoeConfig.model_type, Qwen4Config.model_type)
+_QWEN4_ARCHITECTURES = {
+    "Qwen4MoeForConditionalGeneration": "Qwen4ExpForConditionalGeneration",
+    "Qwen4ForConditionalGeneration": "Qwen4ExpForConditionalGeneration",
+}
+
+
+def normalize_qwen4_config_dict(config_dict: dict) -> Optional[dict]:
+    model_type = config_dict.get("model_type")
+    if model_type not in QWEN4_MODEL_TYPES:
+        return None
+    normalized = copy.deepcopy(config_dict)
+    normalized["model_type"] = Qwen4ExpConfig.model_type
+    normalized["architectures"] = [
+        _QWEN4_ARCHITECTURES.get(arch, arch)
+        for arch in normalized.get("architectures") or []
+    ]
+    text_config = normalized.get("text_config")
+    if isinstance(text_config, dict):
+        text_config["model_type"] = Qwen4ExpTextConfig.model_type
+    else:
+        text_config = normalized
+    text_config.setdefault("kv_fp4_quant", True)
+    if model_type == "qwen4" and not text_config.get("num_experts"):
+        text_config["num_experts"] = None
+    vision_config = normalized.get("vision_config")
+    if isinstance(vision_config, dict):
+        vision_config["model_type"] = Qwen4ExpVisionConfig.model_type
+    return normalized
