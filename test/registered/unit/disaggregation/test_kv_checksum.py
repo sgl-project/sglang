@@ -124,6 +124,7 @@ class TestKvLayoutSignature(unittest.TestCase):
                 page_size=1,
                 kv_cache_dtype_str="bf16",
                 kv_layout=None,
+                model_identity=None,
                 swa_kv_cache_layout=None,
                 state_types=[StateType.SWA],
                 kv_item_lens=[64, 64],
