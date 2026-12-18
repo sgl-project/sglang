@@ -41,12 +41,7 @@ from torch.multiprocessing.reductions import StorageWeakRef
 from sglang.srt.utils import cuda_vmm_utils
 from sglang.srt.weight_cache import ipc_loader, transport
 from sglang.srt.weight_cache.daemon import WeightCacheDaemon
-from sglang.srt.weight_cache.protocol import (
-    PROTOCOL_VERSION,
-    CacheConfig,
-    recv_msg,
-    send_msg,
-)
+from sglang.srt.weight_cache.protocol import PROTOCOL_VERSION, recv_msg, send_msg
 from sglang.srt.weight_cache.transport import (
     VMM_FD_BACKEND,
     TorchIpcTransportBackend,
@@ -63,7 +58,7 @@ from sglang.srt.weight_cache.vmm_layout import (
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase
 
-register_cpu_ci(est_time=10, suite="base-a-test-cpu")
+register_cpu_ci(est_time=6, suite="base-a-test-cpu")
 
 CPU = torch.device("cpu")
 GRANULARITY = 4096
@@ -105,14 +100,18 @@ def _host_vmm(free_bytes=1 << 40):
     free device memory."""
     with (
         mock.patch.object(cuda_vmm_utils, "VmmReservation", _HostReservation),
-        mock.patch.object(
-            cuda_vmm_utils, "tensor_from_pointer", _cpu_tensor_from_pointer
-        ),
+        mock.patch.object(transport, "tensor_from_pointer", _cpu_tensor_from_pointer),
         mock.patch("torch.cuda.synchronize"),
         mock.patch("torch.cuda.empty_cache") as empty_cache,
         mock.patch("torch.cuda.mem_get_info", return_value=(free_bytes, free_bytes)),
     ):
         yield empty_cache
+
+
+def setUpModule():
+    force_cuda_vmm = mock.patch.object(transport, "is_hip", return_value=False)
+    force_cuda_vmm.start()
+    unittest.addModuleCleanup(force_cuda_vmm.stop)
 
 
 def _open_fd_count() -> int:
@@ -168,31 +167,8 @@ class _TinyModel(torch.nn.Module):
         )
 
 
-def _cache_config() -> CacheConfig:
-    return CacheConfig(
-        model_path="tiny",
-        model_arch="TinyModel",
-        tp_size=1,
-        tp_rank=0,
-        pp_size=1,
-        pp_rank=0,
-        dp_size=1,
-        ep_size=1,
-        moe_dp_size=1,
-        moe_dp_rank=0,
-        moe_ep_rank=0,
-        attn_dp_size=1,
-        enable_dp_lm_head=False,
-        attn_cp_size=1,
-        moe_dense_tp_size=None,
-        moe_a2a_backend="none",
-        quant_method="",
-        quant_config_hash="",
-        dtype="torch.float32",
-        revision="",
-        device_capability="",
-        torch_version="2.0.0",
-    )
+# The daemon serves a request whose LoadSpec dict equals its own.
+_CACHE_CONFIG = {"checkpoint_id": "tiny", "tp_rank": 0}
 
 
 def _make_daemon(model, backend) -> WeightCacheDaemon:
@@ -203,7 +179,7 @@ def _make_daemon(model, backend) -> WeightCacheDaemon:
     daemon.transport_name = backend.name
     daemon.transport_backend = backend
     daemon.state_entries = {}
-    daemon.config = _cache_config()
+    daemon.config = _CACHE_CONFIG
     daemon.preloaded_weights_bytes = 0
     return daemon
 
@@ -392,7 +368,7 @@ class TestVmmExportAndImport(CustomTestCase):
                 mock.patch.object(backend, "_export_fds", return_value=exported),
                 mock.patch.object(client, "_map_imported", side_effect=fake_map),
                 mock.patch.object(
-                    cuda_vmm_utils, "tensor_from_pointer", _cpu_tensor_from_pointer
+                    transport, "tensor_from_pointer", _cpu_tensor_from_pointer
                 ),
             ):
                 backend.send_fetch_state_response(
@@ -431,6 +407,42 @@ class TestVmmExportAndImport(CustomTestCase):
         client.close()
         backend.close()
         self.assertEqual(reservation.close_calls, 1)
+
+    def test_aiter_bf16_shuffle_marker_survives_parameter_binding(self):
+        from sglang.srt.configs.load_config import LoadConfig, LoadFormat
+
+        def model_on(device):
+            model = torch.nn.Module()
+            for name in ("w13_weight", "w2_weight", "dense"):
+                weight = torch.arange(4, dtype=torch.bfloat16, device=device)
+                model.register_parameter(name, torch.nn.Parameter(weight))
+            return model
+
+        owner = model_on(CPU)
+        owner.w13_weight.is_shuffled = True
+        owner.dense.is_shuffled = True  # unrelated parameter metadata stays local
+        backend = VmmFdTransportBackend(device=CPU, granularity=GRANULARITY)
+        daemon = _make_daemon(owner, backend)
+        del owner
+
+        loader = ipc_loader.WeightCacheModelLoader(
+            load_config=LoadConfig(load_format=LoadFormat.IPC_CACHE)
+        )
+        loader._transport_backend = backend
+        with _host_vmm():
+            daemon._export_state(preserve_aiter_shuffle=True)
+            model = loader._bind_entries(model_on("meta"), daemon.state_entries)
+        try:
+            self.assertTrue(model.w13_weight.is_shuffled)
+            self.assertFalse(hasattr(model.w2_weight, "is_shuffled"))
+            self.assertFalse(hasattr(model.dense, "is_shuffled"))
+            for weight in model.parameters():
+                torch.testing.assert_close(
+                    weight, torch.arange(4, dtype=torch.bfloat16)
+                )
+        finally:
+            ipc_loader._LOADED_MODEL_TRANSPORTS.remove(backend)
+            backend.close()
 
     def test_cached_buffer_owner_is_released_before_packing(self):
         from sglang.srt.layers.rotary_embedding import factory
@@ -479,6 +491,12 @@ class TestVmmExportAndImport(CustomTestCase):
         with (
             mock.patch.object(
                 transformers_backend, "_TRANSFORMERS_MOE_LAYERS", registry
+            ),
+            mock.patch.object(
+                _TinyModel,
+                "release_moe_layer_registry",
+                transformers_backend.MoEMixin.release_moe_layer_registry,
+                create=True,
             ),
             _host_vmm(),
         ):
@@ -800,7 +818,7 @@ class TestAttachAfterAFailedAttach(CustomTestCase):
                 cuda_vmm_utils, "_get_cuda_driver", return_value=self.driver
             ),
             mock.patch.object(
-                cuda_vmm_utils, "tensor_from_pointer", _cpu_tensor_from_pointer
+                transport, "tensor_from_pointer", _cpu_tensor_from_pointer
             ),
         ):
             patcher.start()
@@ -856,7 +874,7 @@ class TestAttachAfterAFailedAttach(CustomTestCase):
         request = {
             "type": "fetch_state",
             "protocol_version": PROTOCOL_VERSION,
-            "config": _cache_config().to_dict(),
+            "config": _CACHE_CONFIG,
         }
         send_msg(client_sock, request)
         if break_off == "after_request":
@@ -939,6 +957,40 @@ class TestAttachAfterAFailedAttach(CustomTestCase):
 
 
 class TestLoadedModelKeepsItsMappings(CustomTestCase):
+    def test_failed_load_keeps_mappings_after_installing_a_parameter(self):
+        from sglang.srt.configs.load_config import LoadConfig, LoadFormat
+
+        loader = ipc_loader.WeightCacheModelLoader(
+            load_config=LoadConfig(load_format=LoadFormat.IPC_CACHE)
+        )
+        backend = loader._transport_backend = mock.Mock(spec=TorchIpcTransportBackend)
+        backend.import_tensor.side_effect = [
+            torch.full((3, 2), 3.0),
+            RuntimeError("failed to import bias"),
+        ]
+        skeleton = torch.nn.Linear(2, 3, device="meta")
+        model_config = SimpleNamespace(
+            dtype=torch.float32, quantization=None, hf_config=SimpleNamespace()
+        )
+        with (
+            mock.patch.object(ipc_loader, "_LOADED_MODEL_TRANSPORTS", []) as retained,
+            mock.patch.object(ipc_loader, "_initialize_model", return_value=skeleton),
+            mock.patch(
+                "sglang.srt.model_loader.loader._get_quantization_config",
+                return_value=None,
+            ),
+            mock.patch.object(
+                loader,
+                "_fetch_from_cache",
+                return_value={"entries": {"weight": {}, "bias": {}}},
+            ),
+        ):
+            with self.assertRaisesRegex(RuntimeError, "failed to import bias"):
+                loader.load_model(model_config=model_config, device_config=None)
+            backend.close.assert_not_called()
+            self.assertIn(backend, retained)
+            self.assertEqual(skeleton.weight.sum().item(), 18.0)
+
     def test_a_parameter_outliving_the_model_stays_mapped(self):
         """The imported tensors do not own the transport's mappings, and a
         parameter can outlive the model object, so the loader must not release
@@ -959,15 +1011,9 @@ class TestLoadedModelKeepsItsMappings(CustomTestCase):
         )
         backend = loader._transport_backend = _Recording()
         meta_model = torch.nn.Linear(2, 3, bias=False, device="meta")
-        with mock.patch.object(
-            ipc_loader, "_initialize_model", return_value=meta_model
-        ):
-            model = loader._load_zero_copy_mode(
-                SimpleNamespace(dtype=torch.float32),
-                None,
-                {"weight": {"shape": [3, 2], "is_param": True}},
-                None,
-            )
+        model = loader._bind_entries(
+            meta_model, {"weight": {"shape": [3, 2], "is_param": True}}
+        )
         weight = model.weight
         del model, meta_model
         gc.collect()

@@ -11,6 +11,7 @@ import torch
 from sglang.multimodal_gen.configs.pipeline_configs.base import PipelineConfig
 from sglang.multimodal_gen.configs.task_type import DataType
 from sglang.multimodal_gen.runtime.distributed import (
+    get_decode_parallel_group_coordinator,
     get_replica_group,
     model_parallel_is_initialized,
 )
@@ -50,15 +51,57 @@ def can_encode_while_decoding(
     )
 
 
-def streamed_video_output_path(
-    batch: Req, server_args: ServerArgs, batch_size: int
+def output_rank_video_path(
+    batch: Req,
+    server_args: ServerArgs,
+    batch_size: int,
+    *,
+    device: torch.device | None = None,
 ) -> str | None:
-    """Where the output rank can write the MP4 during the decode, if anywhere."""
+    """Where the output rank can write the MP4 during the decode, on every rank."""
     if not can_encode_while_decoding(batch, server_args, batch_size):
         return None
+    save_file_path = batch.output_file_path(1, 0)
+    if device is not None:
+        from sglang.multimodal_gen.runtime.entrypoints.utils import CudaVideoEncoder
+
+        if not CudaVideoEncoder.can_open(
+            save_file_path,
+            device=device,
+            output_compression=batch.output_compression,
+        ):
+            return None
+    return save_file_path
+
+
+def streamed_video_output_path(
+    batch: Req,
+    server_args: ServerArgs,
+    batch_size: int,
+    *,
+    device: torch.device | None = None,
+) -> str | None:
+    """Where the output rank can write the MP4 during the decode, if anywhere."""
     if model_parallel_is_initialized() and get_replica_group().rank_in_group != 0:
         return None
-    return batch.output_file_path(1, 0)
+    return output_rank_video_path(batch, server_args, batch_size, device=device)
+
+
+def output_rank_saved(saved: bool) -> bool:
+    """The output rank's ``saved``, on every VAE decode rank.
+
+    Every rank of the decode group calls it exactly when the output rank streams.
+    """
+    if not model_parallel_is_initialized():
+        return saved
+    group = get_decode_parallel_group_coordinator()
+    if group.world_size == 1:
+        return saved
+    decision = torch.tensor([int(saved)], dtype=torch.int32)
+    torch.distributed.broadcast(
+        decision, src=get_replica_group().first_rank, group=group.cpu_group
+    )
+    return bool(decision.item())
 
 
 class EncodeWhileDecoding:
