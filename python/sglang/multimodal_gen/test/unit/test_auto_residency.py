@@ -15,6 +15,7 @@ from sglang.multimodal_gen.configs.task_type import ModelTaskType
 from sglang.multimodal_gen.runtime.managers.memory_managers import auto_residency
 from sglang.multimodal_gen.runtime.managers.memory_managers.auto_residency import (
     ACTIVATION_EXTRAPOLATION_MARGIN,
+    DEFAULT_H2D_BANDWIDTH,
     GIB_BYTES,
     MAX_LAYERWISE_COMPONENT_TARGETS,
     MAX_LAYERWISE_PIN_TARGETS,
@@ -418,10 +419,18 @@ class TestEstimateDefaultWorkloadTiming:
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="needs a CUDA device")
-def test_measure_h2d_bandwidth_times_both_copy_kinds():
+def test_measure_h2d_bandwidth_reports_rates_it_timed():
+    """The probe must report what it timed, not the fallback constants.
+
+    Positive rates alone cannot tell those apart: the fallbacks are 24 and
+    8 GiB/s, so a probe that timed nothing and returned `H2DBandwidth()`
+    would pass. A median of timed copies never lands on either constant.
+    """
     bandwidth = measure_h2d_bandwidth(num_bytes=16 * 1024**2, repeats=2)
+
     assert bandwidth.pinned_bytes_per_second > 0
     assert bandwidth.pageable_bytes_per_second > 0
+    assert bandwidth != DEFAULT_H2D_BANDWIDTH
 
 
 class TestEstimateLayerwiseLayerUses:
@@ -623,14 +632,15 @@ _MAIN_TIMING_AT = {
     ],
 )
 def test_one_step_count_per_shape_matches_the_ratio_scaling_on_main(
-    monkeypatch, target_units, steps, expected_uses
+    target_units, steps, expected_uses
 ):
     """Expected values are origin/main's output before the step-count fit.
 
     Runtime re-planning only has ordinary warmups, one step count per shape,
-    so this path must stay bit-identical.
+    so this path must stay bit-identical. These estimates therefore still
+    pass against main; the debug log that marks the fallback is a separate
+    test, so that this one keeps saying only "nothing moved".
     """
-    messages = _debug_messages(monkeypatch)
     records = _single_step_count_records()
     kwargs = dict(
         records=records, target_units=target_units, target_num_inference_steps=steps
@@ -645,6 +655,17 @@ def test_one_step_count_per_shape_matches_the_ratio_scaling_on_main(
         "text_encoder": ("TextEncodingStage",),
         "transformer": ("DenoisingStage",),
     }
+
+
+def test_one_step_count_per_shape_logs_the_fallback_once_per_estimator(monkeypatch):
+    """Both estimators say they fell back, which main does not do."""
+    messages = _debug_messages(monkeypatch)
+    records = _single_step_count_records()
+    kwargs = dict(records=records, target_units=None, target_num_inference_steps=50)
+
+    estimate_layerwise_layer_uses(**kwargs)
+    estimate_default_workload_timing(**kwargs)
+
     assert sum("two step counts" in message for message in messages) == 2
 
 
