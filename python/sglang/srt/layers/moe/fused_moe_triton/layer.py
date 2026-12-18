@@ -1263,7 +1263,11 @@ class FusedMoE(torch.nn.Module):
 
     def stored_checkpoint_expert_ids(self) -> Optional[FrozenSet[int]]:
         """Ids of the checkpoint's routed experts whose weights this rank stores,
-        or None if that is all of them or the loader must read all of them."""
+        or None if that is all of them or the loader must read all of them.
+
+        The other experts' tensors may reach ``weight_loader`` as views of the
+        mapped checkpoint, which it drops or copies; keeping one would keep its
+        whole shard mapped."""
         params = list(self.parameters(recurse=False))
         if not params or isinstance(self.quant_method, KTEPWrapperMethod):
             return None

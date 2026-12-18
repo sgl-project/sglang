@@ -387,6 +387,14 @@ class BaseModelLoader(ABC):
         raise NotImplementedError
 
 
+_SAFETENSORS_ITERATOR_FORMATS = (
+    LoadFormat.AUTO,
+    LoadFormat.SAFETENSORS,
+    LoadFormat.MISTRAL,
+    LoadFormat.FLASH_RL,
+)
+
+
 def _validate_default_loader_extra_config(
     *, extra_config: dict, load_format: LoadFormat
 ) -> None:
@@ -395,19 +403,17 @@ def _validate_default_loader_extra_config(
         # options, so newer versions can add parameters without a SGLang update.
         return
 
-    allowed_keys = {"enable_multithread_load", "num_threads", "load_only_local_experts"}
-    if not isinstance(extra_config.get("load_only_local_experts", True), bool):
-        raise ValueError(
-            "load_only_local_experts in --model-loader-extra-config must be a boolean"
-        )
-    if load_format in (
-        LoadFormat.AUTO,
-        LoadFormat.SAFETENSORS,
-        LoadFormat.MISTRAL,
-        LoadFormat.FLASH_RL,
-    ):
+    allowed_keys = {"enable_multithread_load", "num_threads"}
+    if load_format in _SAFETENSORS_ITERATOR_FORMATS:
         # Only the buffered multithreaded safetensors iterator honors it.
         allowed_keys.add("max_inflight_bytes")
+        # Only the safetensors iterators honor it.
+        allowed_keys.add("load_only_local_experts")
+        if not isinstance(extra_config.get("load_only_local_experts", True), bool):
+            raise ValueError(
+                "load_only_local_experts in --model-loader-extra-config must be a "
+                "boolean"
+            )
     if load_format == LoadFormat.FASTSAFETENSORS:
         allowed_keys.add("enable_gds")
         if "enable_gds" in extra_config and not isinstance(
@@ -813,8 +819,10 @@ class DefaultModelLoader(BaseModelLoader):
         """Selects the tensors of routed experts other ranks store, which the
         safetensors iterators then hand over unread. Draft models read all."""
         extra_config = self.load_config.model_loader_extra_config
-        if model_config.is_draft_model or not extra_config.get(
-            "load_only_local_experts", True
+        if (
+            model_config.is_draft_model
+            or self.load_config.load_format not in _SAFETENSORS_ITERATOR_FORMATS
+            or not extra_config.get("load_only_local_experts", True)
         ):
             return None
         return other_rank_experts(model)
@@ -845,19 +853,15 @@ class DefaultModelLoader(BaseModelLoader):
         model: nn.Module,
     ) -> Generator[Tuple[str, torch.Tensor], None, None]:
 
+        defer_read = self._other_rank_experts(model, model_config)
         primary_weights = DefaultModelLoader.Source.init_new(model_config, model)
-        yield from self._get_weights_iterator(
-            primary_weights,
-            defer_read=self._other_rank_experts(model, model_config),
-        )
+        yield from self._get_weights_iterator(primary_weights, defer_read=defer_read)
 
         secondary_weights = cast(
             Iterable[DefaultModelLoader.Source], getattr(model, "secondary_weights", ())
         )
         for source in secondary_weights:
-            yield from self._get_weights_iterator(
-                source, defer_read=self._other_rank_experts(model, model_config)
-            )
+            yield from self._get_weights_iterator(source, defer_read=defer_read)
 
     def resolve_model_weights(
         self,
@@ -977,13 +981,14 @@ class DefaultModelLoader(BaseModelLoader):
         """Load real checkpoint values into a capture-ready model."""
 
         def weights_iterator():
+            defer_read = self._other_rank_experts(model, model_config)
             for resolved_source in resolved_sources:
                 yield from self._get_weights_iterator(
                     resolved_source.source,
                     resolved_source=resolved_source,
                     startup_prefetch_started=True,
                     startup_prefetch_active=startup_prefetch_active,
-                    defer_read=self._other_rank_experts(model, model_config),
+                    defer_read=defer_read,
                 )
 
         with set_default_torch_dtype(model_config.dtype):

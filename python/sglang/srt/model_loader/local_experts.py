@@ -5,6 +5,8 @@ rank's loader goes through every tensor of every shard and leaves the MoE layers
 to drop the experts they do not store. The safetensors iterators hand the
 tensors selected here over unread, as views of the mapped file. A wrong guess
 costs only speed: a weight loader that uses such a view reads its bytes then.
+That assumes weight loaders copy or drop the tensors they get: a view kept
+alive keeps its whole shard mapped.
 """
 
 import logging
@@ -54,10 +56,14 @@ def other_rank_experts(model: nn.Module) -> Optional[OtherRankExperts]:
     read_all: Set[int] = set()
     for name, module in model.named_modules():
         stored_ids = getattr(module, "stored_checkpoint_expert_ids", None)
-        match = _MODULE_LAYER.search(name + ".")
-        if stored_ids is None or match is None:
+        if stored_ids is None:
             continue
-        layer = int(match.group(1))
+        # The checkpoint names carry the same `layers.N` as the module names;
+        # `layer_id` need not equal it, so it is only the fallback.
+        match = _MODULE_LAYER.search(name + ".")
+        layer = int(match.group(1)) if match else getattr(module, "layer_id", None)
+        if not isinstance(layer, int):
+            continue
         ids = stored_ids()
         if ids is None:
             read_all.add(layer)

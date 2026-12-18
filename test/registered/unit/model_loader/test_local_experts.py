@@ -12,7 +12,7 @@ import safetensors.torch
 import torch
 from torch import nn
 
-from sglang.srt.configs.load_config import LoadConfig
+from sglang.srt.configs.load_config import LoadConfig, LoadFormat
 from sglang.srt.model_loader import weight_utils
 from sglang.srt.model_loader.loader import DefaultModelLoader
 from sglang.srt.model_loader.local_experts import (
@@ -265,6 +265,84 @@ class OtherRankExpertsTest(CustomTestCase):
         self.assertIsNotNone(enabled._other_rank_experts(model, target))
         self.assertIsNone(enabled._other_rank_experts(model, draft))
         self.assertIsNone(disabled._other_rank_experts(model, target))
+
+    def test_only_safetensors_formats_accept_the_key(self):
+        config = {"load_only_local_experts": False}
+        DefaultModelLoader(
+            LoadConfig(
+                load_format=LoadFormat.SAFETENSORS, model_loader_extra_config=config
+            )
+        )
+        for load_format in (LoadFormat.FASTSAFETENSORS, LoadFormat.PT):
+            with self.subTest(load_format=load_format):
+                with self.assertRaisesRegex(ValueError, "load_only_local_experts"):
+                    DefaultModelLoader(
+                        LoadConfig(
+                            load_format=load_format, model_loader_extra_config=config
+                        )
+                    )
+                loader = DefaultModelLoader(LoadConfig(load_format=load_format))
+                self.assertIsNone(
+                    loader._other_rank_experts(
+                        _model(frozenset({0, 1})), SimpleNamespace(is_draft_model=False)
+                    )
+                )
+
+    def test_loader_builds_the_selector_once_for_every_source(self):
+        loader = DefaultModelLoader(LoadConfig())
+        model = _model(frozenset({0, 1}))
+        model.secondary_weights = (object(), object())
+        model_config = SimpleNamespace(is_draft_model=False, dtype=torch.float32)
+        passed = []
+
+        def weights(source, **kwargs):
+            passed.append(kwargs["defer_read"])
+            return iter(())
+
+        loader_module = "sglang.srt.model_loader.loader"
+        with (
+            patch(
+                f"{loader_module}.other_rank_experts", wraps=other_rank_experts
+            ) as build,
+            patch.object(DefaultModelLoader.Source, "init_new", return_value=object()),
+            patch.object(
+                DefaultModelLoader, "_get_weights_iterator", side_effect=weights
+            ),
+            patch.object(
+                DefaultModelLoader,
+                "load_weights_and_postprocess",
+                side_effect=lambda model, weights, device: list(weights),
+            ),
+        ):
+            list(loader._get_all_weights(model_config, model))
+            loader.commit_model_weights(
+                model=model,
+                model_config=model_config,
+                resolved_sources=tuple(
+                    SimpleNamespace(source=object()) for _ in range(3)
+                ),
+                target_device=torch.device("cpu"),
+                startup_prefetch_active=False,
+            )
+        self.assertEqual(build.call_count, 2)
+        self.assertEqual(len(passed), 6)
+        self.assertIsNotNone(passed[0])
+        self.assertTrue(all(p is passed[0] for p in passed[:3]))
+        self.assertTrue(all(p is passed[3] for p in passed[3:]))
+
+    def test_layer_id_keys_a_layer_whose_module_name_has_no_index(self):
+        model = nn.Module()
+        model.blocks = nn.ModuleList([_Moe(frozenset({0, 1}))])
+        model.blocks[0].layer_id = 1
+        guess = other_rank_experts(model)
+        self.assertTrue(guess("model.layers.1.mlp.experts.2.w1.weight"))
+        self.assertFalse(guess("model.layers.1.mlp.experts.1.w1.weight"))
+
+        named = _model(frozenset({0, 1}))
+        named.layers[1].moe0.layer_id = 7
+        guess = other_rank_experts(named)
+        self.assertTrue(guess("model.layers.1.mlp.experts.2.w1.weight"))
+        self.assertFalse(guess("model.layers.7.mlp.experts.2.w1.weight"))
 
 
 if __name__ == "__main__":

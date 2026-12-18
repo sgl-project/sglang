@@ -1395,7 +1395,8 @@ def _safetensors_items(
 ) -> Iterator[Tuple[str, torch.Tensor]]:
     """Yield every tensor of a safetensors file. The ones ``defer_read``
     selects are views of the mapped file, so their bytes come off the disk
-    only if the caller uses them."""
+    only if the caller uses them. Each view keeps the whole file mapped while
+    it lives, so callers must copy or drop such a tensor, not keep it."""
     if defer_read is not None:
         with open(st_file, "rb") as file:
             # safe_open takes a path. /dev/fd/N names the file opened here even
