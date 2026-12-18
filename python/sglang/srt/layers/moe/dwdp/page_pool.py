@@ -1,5 +1,5 @@
 # Adapted from NVIDIA TensorRT-LLM (https://github.com/NVIDIA/TensorRT-LLM)
-"""Double-buffered pool of local VMM pages backing the remote regions of the composite VA."""
+"""N-slot buffered pool of local VMM pages backing the remote regions of the composite VA."""
 
 from __future__ import annotations
 
@@ -111,16 +111,23 @@ class PagePool:
         for handles in self._page_handles:
             for h in handles:
                 check_drv(cuda.cuMemRelease(h), "cuMemRelease")
-        self._page_handles = [[], []]
+        self._page_handles = [[] for _ in self._slot_sizes]
 
 
 def compute_slot_sizes(
     layouts: Dict[int, Dict[str, PageAlignedLayout]],  # noqa: F821
     buffer_slot_assignments: Dict[int, int],
+    num_slots: int = 2,
 ) -> List[int]:
-    slot_sizes = [0, 0]
+    if num_slots < 2:
+        raise ValueError(f"num_slots must be >= 2, got {num_slots}")
+    slot_sizes = [0] * num_slots
     for layer_idx, weight_layouts in layouts.items():
-        slot = buffer_slot_assignments.get(layer_idx, layer_idx % 2)
+        slot = buffer_slot_assignments.get(layer_idx, layer_idx % num_slots)
+        if not 0 <= slot < num_slots:
+            raise ValueError(
+                f"Slot assignment ({slot}) for layer {layer_idx} must be in [0, {num_slots})"
+            )
         total = sum(lo.pre_size + lo.post_size for lo in weight_layouts.values())
         slot_sizes[slot] = max(slot_sizes[slot], total)
     return slot_sizes
