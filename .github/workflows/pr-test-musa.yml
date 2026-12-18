@@ -82,6 +82,9 @@ jobs:
               - "python/sglang/multimodal_gen/runtime/platforms/musa.py"
               - "python/sglang/multimodal_gen/test/unit/musa/layers/test_musa_rmsnorm.py"
               - "python/sglang/multimodal_gen/test/unit/musa/layers/test_musa_silu_and_mul.py"
+              - "python/sglang/multimodal_gen/test/unit/test_image_edit_requests.py"
+              - "python/sglang/multimodal_gen/test/unit/test_longcat_image_edit_config.py"
+              - "python/sglang/multimodal_gen/test/unit/test_qwen_image_edit_multi_output.py"
               - "python/sglang/multimodal_gen/test/server/musa/run_suite.py"
               - "python/sglang/multimodal_gen/test/server/musa/**"
               - "scripts/ci/musa/**"
@@ -204,6 +207,13 @@ jobs:
         run: |
           pytest python/sglang/multimodal_gen/test/unit/musa/layers/test_musa_rmsnorm.py
           pytest python/sglang/multimodal_gen/test/unit/musa/layers/test_musa_silu_and_mul.py
+
+      - name: Run multimodal gen image edit unit tests
+        timeout-minutes: 30
+        run: |
+          pytest python/sglang/multimodal_gen/test/unit/test_image_edit_requests.py
+          pytest python/sglang/multimodal_gen/test/unit/test_longcat_image_edit_config.py
+          pytest python/sglang/multimodal_gen/test/unit/test_qwen_image_edit_multi_output.py
 
 # =============================================== sgl-kernel ====================================================
   sgl-kernel-unit-test-musa:
