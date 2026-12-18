@@ -8,9 +8,9 @@ image and `agg-variants.yaml` in this directory, with no overlays or mounts.
 | Part | Content |
 |---|---|
 | Base | `nvidia/ergo-optimization` b8d2b216b9 = the PR #2019 image source: ergo-rel-vy 182cf847d8, a license-only commit, and the image build (DeepGEMM d66c3ad + patches 0001-0004 in `/dg`) |
-| Decode-step commits | 182cf847d8..0a842dbf0b of `vramd-kern-wf` (19 commits). Each one adds a knob and every knob is default off. The CC 24 and CC 48 points turn on the S3G set. Python tree = that branch tip + the license commit's comment/header changes, nothing else |
+| Decode-step commits | 182cf847d8..0a842dbf0b of `vramd-kern-wf` (19 commits). Each one adds a knob and every knob is default off. The CC 20, 24, 28, 48, 64 (`c64_s3g`) and 80 points turn on the S3G set. Python tree = that branch tip + the license commit's comment/header changes, nothing else |
 | DeepGEMM 0005 | `docker/ergo/deepgemm/dg-0.2.9/0005-mega-moe-small-m-gc-evict-ld0.patch`: small-M bits 9, 6, 13 (evict-first weights), 12 (`comm_ld0`), plus `DG_MEGA_MOE_EVICT_FIRST_MAX_TOKENS` and `DG_MEGA_MOE_SMALL_M_BLOCK_M`, all default off. Same code as the measured DeepGEMM fb9733a; only comments differ (internal names removed). Also on GitLab `liqiangl/DeepGEMM` branch `ergo-rv2-0005` |
-| Host-KV NUMA hook | `docker/ergo/l1_interleave/sitecustomize.py`, installed at `/opt/ergo/l1_interleave` and first on the image's default `PYTHONPATH`. It does nothing unless `HOSTMEM_L1_INTERLEAVE` is set. Its code is byte-identical to the hook the CC 64 / 96 / 160 points ran with |
+| Host-KV NUMA hook | `docker/ergo/l1_interleave/sitecustomize.py`, installed at `/opt/ergo/l1_interleave` and first on the image's default `PYTHONPATH`. It does nothing unless `HOSTMEM_L1_INTERLEAVE` is set. Its code is byte-identical to the hook the CC 64 / 80 / 96 / 160 points ran with |
 
 ## Points
 
@@ -20,16 +20,26 @@ Ergo precision policy (BF16 Q, FP8 global KV, BF16 SWA and draft KV).
 | CC | Override | x | tok/s/GPU | M tok/$ | TTFT p90 (s) | E2E p90 (s) | Measured on | Code used | Gate |
 |---|---|---|---|---|---|---|---|---|---|
 | 2 | `override_tep4_c2` | 607.7 | 7,710 | 7.69 | 0.73 | 8.42 | Rhea 311943 | vy afeb23c7a7 (no rv2-only code) | gated |
-| 24 | `override_tp8_hicache_c24` | 450.6 | 24,663 | 24.59 | 0.31 | 4.97 | Hecate 1659213 | S3G (sglang 182cf847d8..d1bc61c645) + C1 (DeepGEMM 0005) | NOT gated yet (gate_kc pending) |
-| 48 | `override_tp8_hicache_c48` | 343.8 | 47,200 | 47.07 | 0.44 | 6.55 | Hecate 1659214 | S3G (sglang 182cf847d8..d1bc61c645) + C1 (DeepGEMM 0005) | NOT gated yet (gate_kc pending) |
-| 64 | `override_tp8_hicache_c64` | 230.3 | 62,620 | 62.45 | 0.49 | 8.73 | Hecate 1653746 | vy 182cf847d8 + l1_interleave | gated |
+| 20 | `override_tp8_hicache_c20` | 480.4 | 19,733 | 19.68 | 0.28 | 4.69 | Hecate 1659959 | S3G + C1 | gated (gate_kc_rv2) |
+| 24 | `override_tp8_hicache_c24` | 450.6 | 24,663 | 24.59 | 0.31 | 4.97 | Hecate 1659213 | S3G + C1 | gated (gate_kc_rv2) |
+| 28 | `override_tp8_hicache_c28` | 399.3 | 28,174 | 28.10 | 0.22 | 5.14 | Hecate 1659960 | S3G + C1 | gated (gate_kc_rv2) |
+| 48 | `override_tp8_hicache_c48` | 343.8 | 47,200 | 47.07 | 0.44 | 6.55 | Hecate 1659214 | S3G + C1 | gated (gate_kc_rv2) |
+| 64 | `override_tp8_hicache_c64` | 230.3 | 62,620 | 62.45 | 0.49 | 8.73 | Hecate 1653746 | vy 182cf847d8 + l1_interleave | gated; superseded by `c64_s3g` |
+| 64 | `override_tp8_hicache_c64_s3g` | 235.1 | 62,997 | 62.82 | 0.47 | 8.38 | Hecate 1660186 | S3G + C1 + l1_interleave | gated (gate_kc_rv2) |
+| 80 | `override_tp8_hicache_c80` | 195.6 | 72,713 | 72.51 | 0.83 | 10.67 | Hecate 1660191 | S3G + C1 + l1_interleave | gated (gate_kc_rv2) |
 | 96 | `override_tp8_hicache_c96` | 168.2 | 80,247 | 80.03 | 1.19 | 12.34 | Hecate 1656004 | vy 182cf847d8 + l1_interleave | gated |
 | 160 | `override_tp8_hicache_c160` | 102.5 | 111,361 | 111.05 | 3.28 | 21.54 | Hecate 342016 (jhinkle-1) | vy 182cf847d8 + l1_interleave | gated |
+
+S3G = sglang 182cf847d8..d1bc61c645 knobs (the measured runs used overlay d1bc61c645; it differs from this branch's
+python only by license/docs text and the default-off `SGLANG_OPT_ERGO_QKV_GEMM_EPILOGUE_MAX_M`, unset in every point).
+C1 = DeepGEMM 0005 small-M bits 12819 + `DG_MEGA_MOE_EVICT_FIRST_MAX_TOKENS` 256 + `DG_MEGA_MOE_SMALL_M_BLOCK_M` 32.
+gate_kc_rv2 = the S3G + C1 stack on the rv2 image (CC 48 server, real AL): GSM8K 1273/1319 = 0.9651 (threshold 0.965),
+real AL 4.0745 vs golden 4.07, precision policy check PASS.
 
 How each override was made: the point's srt-slurm lock (what ran), minus keys that only describe the cluster or the
 harness, laid over PR #2019's current base. The removed keys are cache directories, `PYTHONPATH`, sbatch
 deadline/exclude, node guard setup scripts, served model name, draft path, and `SGLANG_SIMULATE_ACC_*`. A check merges
-base + override and compares the result with each lock: env and args are equal for all six points. The CC 2
+base + override and compares the result with each lock: env and args are equal for all ten overrides. The CC 2
 override sets `stream-interval: 1` because the current base sets 20 and the measured CC 2 server used SGLang's default.
 
 ## Running a point
@@ -47,8 +57,18 @@ override sets `stream-interval: 1` because the current base sets 20 and the meas
         worker: { num-worker: 1, gpus-per-worker: 4, tp: 4, ep: 4, dp-attn: false }
       - spec-decoding: draft_model
         kv-offloading: dram
+        conc-list: [20]
+        srt-recipe: agg-variants.yaml:override_tp8_hicache_c20
+        worker: { num-worker: 1, gpus-per-worker: 8, tp: 8, ep: 8, dp-attn: false }
+      - spec-decoding: draft_model
+        kv-offloading: dram
         conc-list: [24]
         srt-recipe: agg-variants.yaml:override_tp8_hicache_c24
+        worker: { num-worker: 1, gpus-per-worker: 8, tp: 8, ep: 8, dp-attn: false }
+      - spec-decoding: draft_model
+        kv-offloading: dram
+        conc-list: [28]
+        srt-recipe: agg-variants.yaml:override_tp8_hicache_c28
         worker: { num-worker: 1, gpus-per-worker: 8, tp: 8, ep: 8, dp-attn: false }
       - spec-decoding: draft_model
         kv-offloading: dram
@@ -58,7 +78,12 @@ override sets `stream-interval: 1` because the current base sets 20 and the meas
       - spec-decoding: draft_model
         kv-offloading: dram
         conc-list: [64]
-        srt-recipe: agg-variants.yaml:override_tp8_hicache_c64
+        srt-recipe: agg-variants.yaml:override_tp8_hicache_c64_s3g
+        worker: { num-worker: 1, gpus-per-worker: 8, tp: 8, ep: 8, dp-attn: false }
+      - spec-decoding: draft_model
+        kv-offloading: dram
+        conc-list: [80]
+        srt-recipe: agg-variants.yaml:override_tp8_hicache_c80
         worker: { num-worker: 1, gpus-per-worker: 8, tp: 8, ep: 8, dp-attn: false }
       - spec-decoding: draft_model
         kv-offloading: dram
@@ -77,9 +102,22 @@ The InferenceX synthetic-acceptance wrapper sets the forced acceptance length. M
 
 ## Status
 
-- CC 24 and CC 48 have not been gated yet. The S3G set alone passed its gate (GSM8K 1282/1319, real AL 4.133). The
-  DeepGEMM 0005 bits (C1) need their own GSM8K + real AL gate before upload.
-- No point has run on an rv2-built image yet. Re-run each point and its gate on the rv2 image before it replaces a
-  PR #2019 point.
+- Gates: CC 2, 64 (`c64`), 96 and 160 passed their gates on the code they ran. The S3G + C1 points (CC 20, 24, 28, 48,
+  64 `c64_s3g`, 80) are covered by gate_kc_rv2, run on the rv2 image itself.
+- Reruns on the rv2 image (registry digest sha256:75eefb17..., this branch at f692da6273, recipes from this file, no
+  overlays or mounts), change vs the measured point:
+
+  | CC | Override | x | tok/s/GPU | TTFT p90 | E2E p90 |
+  |---|---|---|---|---|---|
+  | 2 | `c2` | 601.9 (-1.0 %) | 7,638 (-0.9 %) | 1.10 s (+51 %) | 9.04 s (+7.4 %) |
+  | 24 | `c24` | 441.0 (-2.1 %) | 24,599 (-0.3 %) | 0.34 s (+7 %) | 5.00 s (+0.7 %) |
+  | 48 | `c48` | 339.3 (-1.3 %) | 47,121 (-0.2 %) | 0.43 s (-2 %) | 6.55 s (0.0 %) |
+  | 64 | `c64` | 223.9 (-2.8 %) | 62,345 (-0.4 %) | 0.53 s (+9 %) | 9.20 s (+5.4 %) |
+  | 96 | `c96` | 166.8 (-0.8 %) | 80,176 (-0.1 %) | 1.32 s (+11 %) | 12.60 s (+2.1 %) |
+  | 160 | `c160` | 104.5 (+2.0 %) | 112,016 (+0.6 %) | 3.14 s (-4 %) | 20.98 s (-2.6 %) |
+
+  Throughput reproduces within 1 %. The CC 2 TTFT p90 rise is under investigation (the measured point ran on Rhea; the
+  code between its commit and this branch only adds default-off knobs). CC 20, 28, 64 `c64_s3g` and 80 have not been
+  rerun from this file on the rv2 image yet.
 - PR #2019's own points (CC 1, 24, 36, 52, 112, 176) set only vy knobs. Every knob rv2 adds is default off, so those
   points should run unchanged. Confirm on the rv2 image.
