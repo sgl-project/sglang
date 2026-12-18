@@ -82,7 +82,7 @@ class TestFusedMoeFakeShapes(CustomTestCase):
         from sglang.srt.layers.moe.moe_runner.triton_utils import fused_moe
 
         for real, fake in (
-            (marlin.fused_marlin_moe, marlin._fused_marlin_moe_fake),
+            (marlin.fused_marlin_moe, marlin._fake_fused_marlin_moe),
             (fused_moe.outplace_fused_experts, fused_moe._outplace_fused_experts_fake),
         ):
             with self.subTest(op=real.__name__):
