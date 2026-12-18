@@ -423,6 +423,13 @@ class Envs:
     SGLANG_ENABLE_REQUEST_DECOMPRESSION = EnvBool(False)
     # Override parsed request fields from headers.
     SGLANG_ENABLE_REQUEST_HEADER_OVERRIDES = EnvBool(False)
+    # /generate reads a body's `input_ids` straight into array('q') with one C pass
+    # over the ids' bytes (numpy) instead of building a Python int per id and
+    # walking them in the validator and the contract check; ~2x faster request
+    # admission for 100k-token prompts (entrypoints/fast_input_ids.py). Bodies the
+    # fast reader does not take (text, malformed ids) go the stock way. Off until
+    # validated more widely.
+    SGLANG_FAST_INPUT_IDS = EnvBool(False)
     # Name prefix of the usage accounting response headers on the kimi_k3 chat
     # surface (<prefix>-Prompt-Tokens, <prefix>-Cached-Tokens). Empty: not sent.
     SGLANG_USAGE_HEADER_PREFIX = EnvStr("")

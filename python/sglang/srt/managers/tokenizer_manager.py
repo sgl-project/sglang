@@ -1665,6 +1665,10 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
             input_ids = obj.input_ids
         elif obj.input_ids is not None:
             input_ids = obj.input_ids
+            if contains_mm_input and isinstance(input_ids, array):
+                # SGLANG_FAST_INPUT_IDS read the ids into array('q'); the
+                # multimodal processors expect the prompt as a list.
+                input_ids = input_ids.tolist()
         else:
             if self.tokenizer is None:
                 raise ValueError(
