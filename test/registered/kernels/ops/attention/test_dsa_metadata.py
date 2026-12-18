@@ -1,7 +1,9 @@
 import unittest
+from unittest import mock
 
 import torch
 
+from sglang.kernels.ops.attention.dsa import metadata as dsa_metadata
 from sglang.kernels.ops.attention.dsa.metadata import (
     fused_dsa_decode_metadata,
     fused_dsa_draft_extend_metadata,
@@ -47,6 +49,17 @@ def _make_req_to_token(
 
 def _assert_equal(actual: torch.Tensor, expected: torch.Tensor, name: str) -> None:
     torch.testing.assert_close(actual, expected, rtol=0, atol=0, msg=name)
+
+
+def _v2p_reference(vals: torch.Tensor, v2p, physical_page_size: int) -> torch.Tensor:
+    if v2p is None:
+        return vals.to(torch.int32)
+    vals_i64 = vals.to(torch.int64)
+    page = vals_i64 // physical_page_size
+    keep = (vals_i64 >= 0) & (page < v2p.shape[0])
+    phys = v2p[torch.where(keep, page, torch.zeros_like(page))]
+    ids = (phys * physical_page_size + vals_i64 % physical_page_size).clamp(min=0)
+    return torch.where(keep, ids, torch.zeros_like(ids)).to(torch.int32)
 
 
 @unittest.skipUnless(torch.cuda.is_available(), "CUDA is required for this test.")
@@ -551,6 +564,133 @@ class TestDSAMetadataKernels(CustomTestCase):
             max_total_len=bs,
             static_extend_len=True,
         )
+
+    def test_decode_page_stepped_without_wide_table(self):
+        dev = self.device
+        i32 = dict(dtype=torch.int32, device=dev)
+        seq_vals = [0, 1, 63, 64, 65, 8192, 8193, 16385, 20000]
+        bs = len(seq_vals)
+        seq_lens = torch.tensor(seq_vals, dtype=torch.int64, device=dev)
+        req_pool_indices = torch.arange(bs, dtype=torch.int64, device=dev) * 2 + 1
+        expected_cache = seq_lens.to(torch.int32)
+        expected_dsa = _dsa_seqlens(expected_cache, 2048)
+
+        for page_size, max_len in ((64, 0), (64, 130), (64, 16385), (512, 131073)):
+            width = max(max_len, 1)
+            req_to_token = _make_req_to_token(bs * 2 + 2, width, dev)
+            num_v_pages = max(
+                1, (int(req_to_token.max().item()) + page_size) // page_size
+            )
+            v2p_perm = (
+                (torch.arange(num_v_pages, dtype=torch.int64, device=dev) * 7 + 3)
+                % num_v_pages
+            ).contiguous()
+            n_pages = (width + page_size - 1) // page_size
+
+            for v2p in (None, v2p_perm):
+                with self.subTest(
+                    page_size=page_size, max_len=max_len, has_v2p=v2p is not None
+                ):
+                    cache_seqlens = torch.empty(bs, **i32)
+                    cu_seqlens_k = torch.empty(bs + 1, **i32)
+                    dsa_cache_seqlens = torch.empty(bs, **i32)
+                    dsa_cu_seqlens_k = torch.empty(bs + 1, **i32)
+                    real_page_table = torch.full((bs, n_pages), -7, **i32)
+                    grids = []
+                    orig_kernel = dsa_metadata._fused_dsa_decode_metadata_kernel
+
+                    class _GridSpy:
+                        def __getitem__(self, grid):
+                            grids.append(grid)
+                            return orig_kernel[grid]
+
+                    with mock.patch.object(
+                        dsa_metadata, "_fused_dsa_decode_metadata_kernel", _GridSpy()
+                    ):
+                        fused_dsa_decode_metadata(
+                            seq_lens=seq_lens,
+                            req_pool_indices=req_pool_indices,
+                            req_to_token=req_to_token,
+                            cache_seqlens=cache_seqlens,
+                            cu_seqlens_k=cu_seqlens_k,
+                            page_table_1=None,
+                            dsa_cache_seqlens=dsa_cache_seqlens,
+                            dsa_cu_seqlens_k=dsa_cu_seqlens_k,
+                            real_page_table=real_page_table,
+                            bs=bs,
+                            max_len=max_len,
+                            dsa_index_topk=2048,
+                            physical_page_size=page_size,
+                            v2p=v2p,
+                        )
+
+                    unit_span = 128 * page_size
+                    expected_blocks = (max_len + unit_span - 1) // unit_span
+                    self.assertEqual(grids, [(1 + bs * expected_blocks,)])
+                    _assert_equal(cache_seqlens, expected_cache, "cache_seqlens")
+                    _assert_equal(
+                        cu_seqlens_k, _cu_seqlens(expected_cache), "cu_seqlens_k"
+                    )
+                    _assert_equal(dsa_cache_seqlens, expected_dsa, "dsa_cache_seqlens")
+                    _assert_equal(
+                        dsa_cu_seqlens_k, _cu_seqlens(expected_dsa), "dsa_cu_seqlens_k"
+                    )
+                    if max_len == 0:
+                        continue
+                    live_len = torch.minimum(
+                        expected_cache, torch.tensor(max_len, **i32)
+                    )
+                    pages = torch.arange(n_pages, dtype=torch.int64, device=dev)
+                    live_pages = (pages.view(1, -1) * page_size) < live_len.view(-1, 1)
+                    tok = req_to_token[req_pool_indices][:, pages * page_size]
+                    expected_real = _v2p_reference(tok, v2p, page_size) // page_size
+                    _assert_equal(
+                        real_page_table[live_pages],
+                        expected_real[live_pages],
+                        "page-stepped real_page_table",
+                    )
+
+    def test_decode_int64_offset_no_overflow(self):
+        # 2048 * 1_048_576 == 2**31 overflows signed int32 if req_idx stays int32.
+        dev = self.device
+        i32 = dict(dtype=torch.int32, device=dev)
+        row_idx = 2048
+        req_to_token = torch.empty(
+            (row_idx + 1, 1_048_576), dtype=torch.uint8, device=dev
+        )
+        req_to_token[row_idx, :64] = 64
+        req_to_token[row_idx, 64:128] = 192
+
+        seq_lens = torch.tensor([128], dtype=torch.int64, device=dev)
+        req_pool_indices = torch.tensor([row_idx], **i32)
+        expected_real = torch.tensor([[1, 3]], **i32)
+        expected_wide = torch.cat(
+            [torch.full((1, 64), 64, **i32), torch.full((1, 64), 192, **i32)], dim=1
+        )
+
+        for with_wide in (False, True):
+            with self.subTest(with_wide=with_wide):
+                page_table_1 = torch.empty((1, 128), **i32) if with_wide else None
+                real_page_table = torch.empty((1, 2), **i32)
+                fused_dsa_decode_metadata(
+                    seq_lens=seq_lens,
+                    req_pool_indices=req_pool_indices,
+                    req_to_token=req_to_token,
+                    cache_seqlens=torch.empty(1, **i32),
+                    cu_seqlens_k=torch.empty(2, **i32),
+                    page_table_1=page_table_1,
+                    dsa_cache_seqlens=torch.empty(1, **i32),
+                    dsa_cu_seqlens_k=torch.empty(2, **i32),
+                    real_page_table=real_page_table,
+                    bs=1,
+                    max_len=128,
+                    dsa_index_topk=64,
+                    physical_page_size=64,
+                )
+                _assert_equal(real_page_table, expected_real, "int64 real_page_table")
+                if with_wide:
+                    _assert_equal(page_table_1, expected_wide, "int64 page_table_1")
+        del req_to_token
 
 
 if __name__ == "__main__":
