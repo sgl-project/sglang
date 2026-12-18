@@ -164,8 +164,9 @@ class TestResolveMHADraftKVRing(CustomTestCase):
     def test_on_for_a_sliding_mha_draft(self):
         cases = {
             "trtllm_mha": _mha_args(),
-            "fa3": _mha_args(speculative_draft_attention_backend="fa3"),
-            "fa4": _mha_args(speculative_draft_attention_backend="fa4"),
+            "trtllm_mha 128-token pages": _mha_args(page_size=128),
+            "fa3": _mha_args(speculative_draft_attention_backend="fa3", page_size=256),
+            "fa4": _mha_args(speculative_draft_attention_backend="fa4", page_size=256),
             "fa3 prefill over nixl": _mha_args(
                 speculative_draft_attention_backend="fa3",
                 disaggregation_mode="prefill",
@@ -189,12 +190,28 @@ class TestResolveMHADraftKVRing(CustomTestCase):
             with self.subTest(name), _switch():
                 self.assertTrue(self._resolve(args))
 
+    def test_trtllm_mha_disables_default_ring_for_split_pages(self):
+        with _switch(None):
+            self.assertFalse(self._resolve(_mha_args(page_size=256)))
+
+    def test_trtllm_mha_rejects_explicit_ring_for_split_pages(self):
+        with (
+            _switch(),
+            self.assertRaisesRegex(
+                ValueError,
+                "SGLANG_ENABLE_DFLASH_DRAFT_KV_RING=1, but trtllm_mha splits "
+                "256-token pages into 64-token kernel pages",
+            ),
+        ):
+            self._resolve(_mha_args(page_size=256))
+
     def test_mha_rejected_by_launch_flags_without_loading_the_draft(self):
         cases = {
             "dcp": _mha_args(dcp_size=8),
             "attn cp": _mha_args(attn_cp_size=2),
             "dp attention": _mha_args(attn_dp_size=2),
             "draft window": _mha_args(speculative_draft_window_size=512),
+            "split pages": _mha_args(page_size=256),
         }
         for name, args in cases.items():
             with self.subTest(name), _switch():
@@ -290,6 +307,7 @@ class TestResolveDSparkDraftKVRing(CustomTestCase):
         cases = {
             "switched off": (False, _dspark_args(ml4), True),
             "dcp": (None, _dspark_args(ml4, dcp_size=2), True),
+            "split pages": (None, _dspark_args(ml4, page_size=256), True),
             "dp attention": (None, _dspark_args(ml4, attn_dp_size=2), True),
             "not sm100": (None, _dspark_args(ml4), False),
             "flashinfer": (
@@ -312,6 +330,11 @@ class TestResolveDSparkDraftKVRing(CustomTestCase):
                 )
         with _switch(True), self.assertRaisesRegex(ValueError, "context-parallel"):
             self._resolve(_dspark_args(ml4, dcp_size=2), None)
+        with (
+            _switch(True),
+            self.assertRaisesRegex(ValueError, "splits 256-token pages"),
+        ):
+            self._resolve(_dspark_args(ml4, page_size=256), None)
         with _switch(True), self.assertRaisesRegex(ValueError, "SM100"):
             self._resolve(_dspark_args(ml4), None, sm100=False)
 

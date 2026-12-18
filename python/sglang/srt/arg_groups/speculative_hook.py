@@ -1448,6 +1448,7 @@ def _draft_kv_ring_unsupported_reason(
     return draft_kv_ring_unsupported_reason(
         load_draft_hf_config,
         draft_backend=draft_backend,
+        page_size=cfg.page_size,
         disaggregation_mode=cfg.disaggregation_mode,
         disaggregation_transfer_backend=cfg.disaggregation_transfer_backend,
         disaggregation_decode_host_receive_threshold=(
