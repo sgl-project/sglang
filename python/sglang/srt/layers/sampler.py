@@ -482,7 +482,22 @@ class Sampler(nn.Module):
                             batch_rows=capture_rows,
                         )
             elif backend == "pytorch":
-                # A slower fallback implementation with torch native operations.
+                facts = sampling_info.facts
+                if (
+                    facts.need_min_p
+                    and not facts.need_top_k
+                    and not facts.need_top_p
+                    and sampling_info.sampling_seeds is None
+                    and not return_sampling_mask
+                ):
+                    # Min-p alone only needs a row maximum. Seeded draws hash
+                    # sorted ranks and mask capture consumes sorted weights.
+                    cutoff = probs.amax(dim=-1) * sampling_info.min_ps
+                    # Keep the original probabilities for returned logprobs.
+                    weights = probs.masked_fill(probs < cutoff[:, None], 0)
+                    tokens = torch.multinomial(weights, num_samples=1)
+                    return tokens.view(-1).to(torch.int32), None
+
                 sample_result = top_k_top_p_min_p_sampling_from_probs_torch(
                     probs,
                     sampling_info.top_ks,
