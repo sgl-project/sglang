@@ -1371,6 +1371,8 @@ class _ExclusiveL3Suite:
         # Host-only again, the page is written back ahead of host eviction.
         self._pause_writes(False)
         _tick_until(self.cache, lambda: self._stored_pages(chain) == 2)
+        # The write pins its node on host until its ack is drained.
+        self._settle_writes()
         self.cache.evict_host(_SEQ)
         self.assertEqual(_match(self.cache, _seq(0)).host_hit_length, 0)
         self.assertEqual(self._lost_tokens(), 0)
