@@ -33,7 +33,7 @@ def fused_qkvzba_split_reshape_cat_kernel(
     HEAD_QK: tl.constexpr,
     HEAD_V: tl.constexpr,
 ):
-    i_bs, i_qk = tl.program_id(0), tl.program_id(1)
+    i_bs, i_qk = tl.program_id(0).to(tl.int64), tl.program_id(1)
     QKVZ_DIM_T: tl.constexpr = HEAD_QK * 2 + NUM_HEADS_V // NUM_HEADS_QK * HEAD_V * 2
     BA_DIM_T: tl.constexpr = NUM_HEADS_V // NUM_HEADS_QK * 2
     QKV_DIM_T: tl.constexpr = HEAD_QK * 2 + NUM_HEADS_V // NUM_HEADS_QK * HEAD_V
@@ -182,7 +182,7 @@ def fused_qkvzba_split_reshape_cat_contiguous_kernel(
     HEAD_V: tl.constexpr,
     V_POW2: tl.constexpr,
 ):
-    i_bs, i_qk = tl.program_id(0), tl.program_id(1)
+    i_bs, i_qk = tl.program_id(0).to(tl.int64), tl.program_id(1)
 
     V_PER_GROUP: tl.constexpr = NUM_HEADS_V // NUM_HEADS_QK
 
