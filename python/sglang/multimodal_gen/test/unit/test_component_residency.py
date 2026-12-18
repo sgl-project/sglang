@@ -2398,11 +2398,20 @@ def test_warmup_tail_prefetch_oom_still_reports_its_peaks_to_the_record(monkeypa
 
     (record,) = worker._auto_residency_warmup_records
     assert record.phase_peak_allocated_bytes["0:denoise:use:denoise"] == 20
-    # the failing prefetch never closed its own phase, so its peak reaches the
-    # record through the request reading instead of a phase of its own
     assert record.peak_allocated_bytes == 30
     assert record.peak_reserved_bytes == 36
-    assert "request:prefetch:denoise" not in record.phase_peak_allocated_bytes
+    # the planner reads a failed record phase by phase, so the moment that ran
+    # out of memory has to name the components it was holding: left to the
+    # request-level reading it arrives as request:untracked, whose layout is
+    # scanned after the rollback and is empty
+    assert record.phase_peak_allocated_bytes["request:prefetch:denoise"] == 30
+    assert record.phase_active_components["request:prefetch:denoise"] == (
+        "transformer",
+    )
+    assert record.phase_prefetched_components["request:prefetch:denoise"] == (
+        "transformer",
+    )
+    assert "request:untracked" not in record.phase_peak_allocated_bytes
 
 
 def _manager_for_stage(stage, modules):

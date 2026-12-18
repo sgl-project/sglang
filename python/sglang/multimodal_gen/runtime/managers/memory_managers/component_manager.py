@@ -897,6 +897,12 @@ class ComponentResidencyManager:
                     int(device_module.memory_allocated()),
                     reserved_bytes=int(device_module.memory_reserved()),
                 )
+        except Exception:
+            # the phase that ran out of memory never reached its own boundary,
+            # and it is the phase the planner most needs to see
+            if self._track_warmup_memory:
+                self._record_warmup_phase_peak()
+            raise
         finally:
             if self._track_warmup_memory:
                 self._completed_warmup_phase_peaks = dict(self._warmup_phase_peaks)
