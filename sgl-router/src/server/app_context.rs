@@ -126,11 +126,6 @@ impl AppContext {
         router_inflight_load: Arc<RouterInflightLoadRegistry>,
     ) -> Self {
         let metrics = MetricsRegistry::new();
-        // Wire the per-worker active-load gauge so `sgl_router_active_load`
-        // mirrors the live counter on every register / drop / sweep.
-        // Without this, the metric is permanently 0 in production even
-        // though the chat handler is faithfully calling `register`.
-        router_inflight_load.attach_metrics(Arc::clone(&metrics));
         // The metrics registry is built after the policy registry, so attach
         // it here for policies that emit their own counters.
         policies.attach_metrics(Arc::clone(&metrics));

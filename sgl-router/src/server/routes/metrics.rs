@@ -50,6 +50,7 @@ pub async fn metrics(State(ctx): State<Arc<AppContext>>) -> impl IntoResponse {
                 // underflow would wrap usize and render as a nonsensical
                 // negative gauge; clamp to a large positive ceiling instead.
                 inflight: i64::try_from(w.router_inflight_load()).unwrap_or(i64::MAX),
+                active_load: ctx.router_inflight_load.active_load(&w.id),
             }
         })
         .collect();
@@ -660,7 +661,11 @@ mod tests {
         let body = std::str::from_utf8(&body).unwrap();
         // Every metric family should at least carry its HELP/TYPE lines.
         assert!(body.contains("# TYPE sgl_router_requests_total counter"));
+        assert!(body.contains(
+            "# HELP sgl_router_active_load Per-worker active load (prefill_tokens or decode_blocks)."
+        ));
         assert!(body.contains("# TYPE sgl_router_active_load gauge"));
+        assert!(!body.contains("sgl_router_active_load{"));
     }
 
     #[tokio::test]
@@ -727,5 +732,92 @@ mod tests {
         assert!(
             body.contains(r#"sgl_router_worker_inflight_requests{worker_url="http://p0:30000"} 0"#)
         );
+    }
+
+    #[tokio::test]
+    async fn retired_worker_requests_cannot_overwrite_active_load() {
+        use crate::discovery::{WorkerId, WorkerSpec};
+        use crate::state::load_monitor::router_inflight_load::{
+            MockClock, RouterInflightLoadRegistry,
+        };
+        use std::time::{Duration, Instant};
+
+        let clock = Arc::new(MockClock::new(Instant::now()));
+        let mut stub = AppContext::stub();
+        stub.router_inflight_load =
+            RouterInflightLoadRegistry::new(clock.clone(), Duration::from_secs(1));
+        let ctx = Arc::new(stub);
+        let load = &ctx.router_inflight_load;
+        let url = "http://reused:30000";
+        let add_worker = |id: &WorkerId| {
+            ctx.registry
+                .add(WorkerSpec {
+                    id: id.clone(),
+                    url: url.into(),
+                    ..Default::default()
+                })
+                .unwrap();
+        };
+        let original = WorkerId("original".into());
+        add_worker(&original);
+        let finishing = load.register(original.clone(), 10, 1);
+        let expiring = load.register(original.clone(), 20, 2);
+        clock.advance(Duration::from_secs(2));
+
+        ctx.registry.remove(&original);
+        load.forget_worker(&original);
+        let replacement = WorkerId("replacement".into());
+        add_worker(&replacement);
+        let live = load.register(replacement.clone(), 30, 3);
+
+        let app = crate::server::app::build_router(Arc::clone(&ctx));
+        let scrape = || async {
+            let response = app
+                .clone()
+                .oneshot(
+                    Request::builder()
+                        .uri("/metrics")
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(response.status(), StatusCode::OK);
+            let body = response.into_body().collect().await.unwrap().to_bytes();
+            String::from_utf8(body.to_vec()).unwrap()
+        };
+        let assert_load = |body: String, prefill_tokens: usize, decode_blocks: usize| {
+            for (kind, expected) in [
+                ("prefill_tokens", prefill_tokens),
+                ("decode_blocks", decode_blocks),
+            ] {
+                let label =
+                    format!("sgl_router_active_load{{worker_url=\"{url}\",kind=\"{kind}\"}}");
+                let samples: Vec<_> = body
+                    .lines()
+                    .filter(|line| line.starts_with(&label))
+                    .collect();
+                assert_eq!(samples, vec![format!("{label} {expected}")]);
+            }
+        };
+        assert_load(scrape().await, 30, 3);
+        drop(finishing);
+        assert_load(scrape().await, 30, 3);
+        assert_eq!(load.sweep_stale(), 1);
+        assert!(expiring.cancel_token().is_cancelled());
+        drop(expiring);
+        assert_load(scrape().await, 30, 3);
+        drop(live);
+        assert_load(scrape().await, 0, 0);
+
+        let current_expiring = load.register(replacement.clone(), 40, 4);
+        assert_load(scrape().await, 40, 4);
+        clock.advance(Duration::from_secs(2));
+        assert_eq!(load.sweep_stale(), 1);
+        assert!(current_expiring.cancel_token().is_cancelled());
+        assert_load(scrape().await, 0, 0);
+
+        ctx.registry.remove(&replacement);
+        assert!(!scrape().await.contains("sgl_router_active_load{"));
     }
 }
