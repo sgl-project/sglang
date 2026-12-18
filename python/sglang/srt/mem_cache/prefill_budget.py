@@ -19,6 +19,7 @@ Selection checks do not mutate cache state. Shared-pool load preparation
 realizes the selected reservation before a host transfer pins device rows.
 """
 
+import math
 from contextlib import nullcontext
 from types import MappingProxyType
 from typing import (
@@ -49,6 +50,7 @@ from sglang.srt.mem_cache.kv.alloc.demand import (
     KVDemand,
     RunningWindowPricing,
     chunk_granule,
+    decode_estimate_tokens,
     demand_inputs,
     largest_fitting_chunk,
     running_window_pricing,
@@ -1401,6 +1403,93 @@ class ChainPrefillBudget(PrefillBudget):
         for name, _ in self.windows:
             self.window_offsets[name] += committed.window_tokens[name]
             self.window_current_offsets[name] += now.window_tokens[name]
+
+    def _decode_target(self, req, limit: int) -> KVDemand:
+        return self.request_demand(
+            len(req.origin_input_ids), limit, purpose=DemandPurpose.DECODE_PREALLOC
+        )
+
+    def decode_reservation(self, req, take: KVDemand, prefix_len: int = 0) -> KVDemand:
+        """The take and future decode together. Only the device prefix is paid."""
+        limit = req.sampling_params.max_new_tokens
+        if limit <= max(1, len(req.output_ids)):
+            return take
+        target = self._decode_target(req, limit)
+        return KVDemand(
+            target.full_tokens - prefix_len,
+            target.window_tokens,
+            take.state_slots,
+            take.request_rows,
+        )
+
+    def reserve_decode(self, req) -> None:
+        """A transfer, waiting or just admitted request already owns its take."""
+        limit = req.sampling_params.max_new_tokens
+        if limit <= max(1, len(req.output_ids)):
+            return
+        target = self._decode_target(req, limit)
+        allocated = self.ceil_paged_tokens(req.kv.kv_allocated_len)
+        self.total_offset += max(0, target.full_tokens - allocated)
+        for name, tokens in target.window_tokens.items():
+            held = allocated - req.kv.get_evicted_seqlen(name)
+            self.window_offsets[name] += max(0, tokens - held)
+
+    def reserve_running_decode(self, reqs, ratio: Optional[float]) -> None:
+        """Estimate retractable growth and keep enough for any one survivor."""
+        if ratio is None:
+            for req in reqs:
+                self.reserve_decode(req)
+            return
+        floor = 0
+        window_floor = self._no_window_tokens()
+        released = 0
+        released_windows = self._no_window_tokens()
+        for req in reqs:
+            params = req.sampling_params
+            limit = params.max_new_tokens
+            produced = max(1, len(req.output_ids))
+            if limit <= produced:
+                continue
+            target = self._decode_target(req, limit)
+            estimate = target
+            if not params.ignore_eos:
+                remaining = decode_estimate_tokens(limit - produced)
+                predicted = max(
+                    params.min_new_tokens, produced + math.ceil(remaining * ratio)
+                )
+                if predicted < limit:
+                    estimate = self._decode_target(req, predicted)
+
+            kv = req.kv
+            allocated = self.ceil_paged_tokens(kv.kv_allocated_len)
+            private = max(0, allocated - kv.cache_protected_len)
+            released += private
+            floor = max(floor, target.full_tokens - allocated + private)
+            self.total_offset += max(0, estimate.full_tokens - allocated)
+            for name, tokens in target.window_tokens.items():
+                # Only unshared tails use this pricing. Retired pages are gone.
+                held = allocated - kv.get_evicted_seqlen(name)
+                released_windows[name] += held
+                window_floor[name] = max(window_floor[name], tokens)
+                self.window_offsets[name] += max(0, estimate.window_tokens[name] - held)
+        self.hold_at_least(
+            floor - released,
+            {
+                name: tokens - released_windows[name]
+                for name, tokens in window_floor.items()
+            },
+        )
+
+    def reserve_restore(self, full_tokens: int) -> None:
+        # The preallocated length includes the gap a host restore still owes.
+        self.total_offset += full_tokens
+
+    def reserve_retracted(self, demand: KVDemand) -> None:
+        self.total_offset += demand.full_tokens
+        for name, tokens in demand.window_tokens.items():
+            self.window_offsets[name] += tokens
+        self.pending_state_slots += demand.state_slots
+        self.pending_request_rows += demand.request_rows
 
     def hold_at_least(self, full_tokens: int, window_tokens: Mapping[str, int]) -> None:
         for name in window_tokens:

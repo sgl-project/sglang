@@ -20,12 +20,14 @@ from sglang.srt.mem_cache.base_prefix_cache import (
     IncLockRefResult,
     TreeLock,
 )
+from sglang.srt.mem_cache.capacity import create_prefill_budget
 from sglang.srt.mem_cache.kv.alloc.demand import (
     DemandPurpose,
     KVDemand,
     WindowRetirement,
     demand_inputs,
     largest_fitting_chunk,
+    request_demand,
 )
 from sglang.srt.mem_cache.kv.build import UnifiedBuildContext, build_kv_storage
 from sglang.srt.mem_cache.kv.decl import (
@@ -592,6 +594,111 @@ class TestDecodeCeiling(CustomTestCase):
         )
         queue.request_retirer = MagicMock()
         return queue
+
+    def test_handoff_and_resume_share_one_decode_endpoint(self):
+        storage = _storage(windows=(7,), full_tokens=128, window_tokens=64)
+        queue = self._queue(storage)
+        queue.pp_size = 1
+        queue.tree_cache = _tree_cache(window=7)
+        queue._uses_swa_tail_prealloc = lambda: True
+        queue._use_decode_demand = queue._supports_decode_demand()
+        self.assertTrue(queue._use_decode_demand)
+        queue.tree_cache.supports_prefix_sharing.return_value = True
+        self.assertFalse(queue._supports_decode_demand())
+        queue.tree_cache.supports_prefix_sharing.return_value = False
+        window = storage.allocator.target_window_pool()
+        req = _req("resume", 17, max_new_tokens=31)
+        req.origin_input_ids = list(range(17))
+        with patch(
+            "sglang.srt.mem_cache.prefill_budget.window_retirement",
+            return_value=WindowRetirement(0, 1, 8, shares_prefixes=False),
+        ):
+            budget = create_prefill_budget(storage.allocator, queue.tree_cache)
+            target = request_demand(
+                17,
+                31,
+                windows={window: 7},
+                page_size=4,
+                prefill_retire_lag=0,
+                decode_retire_lag=1,
+                eviction_interval=8,
+                shares_prefixes=False,
+                decode_only=True,
+            )
+            self.assertEqual(target.full_tokens, 48)
+            self.assertEqual(target.window_tokens[window], 20)
+            for outputs in (0, 1, 2, 4, 5, 16, 30):
+                req.output_ids = list(range(outputs))
+                self.assertFalse(queue._check_if_req_exceed_kv_capacity(req))
+                self.assertEqual(queue._decode_reservation(budget, req, 0), target)
+            req.output_ids = []
+            for limit in (0, 1):
+                req.sampling_params.max_new_tokens = limit
+                take = queue._decode_reservation(budget, req, 0)
+                self.assertEqual(take, KVDemand(20, {window: 12}))
+
+    def test_device_prefix_and_restore_are_each_counted_once(self):
+        from sglang.srt.disaggregation.decode import DecodeRequest
+        from sglang.srt.disaggregation.decode_hicache_mixin import DecodePrefixMatch
+        from sglang.srt.managers.scheduler_components.request_list import ListKind
+        from sglang.test.scheduler_test_utils import decode_queue
+
+        storage = _storage(state=True)
+        queue = self._queue(storage)
+        queue.tree_cache = _tree_cache()
+        queue.scheduler.enable_decode_hicache = True
+        queue.scheduler.running_batch = SimpleNamespace(reqs=[])
+        queue.scheduler.last_batch = None
+        queue.scheduler.waiting_queue = []
+        queue.retracted_queue = []
+        req = _req("prefix", 12, max_new_tokens=12)
+        req.origin_input_ids = list(range(12))
+        req.owner_list = None
+        item = DecodeRequest(req=req, kv_receiver=MagicMock())
+        item.prefix_match = DecodePrefixMatch(torch.arange(4), 4, 0, None)
+        queue.transfer_queue = SimpleNamespace(
+            queue=decode_queue(ListKind.PD_RECEIVING, [item])
+        )
+        budget = create_prefill_budget(storage.allocator, queue.tree_cache)
+        self.assertEqual(
+            queue._decode_reservation(budget, req, 0, prefix_len=4).full_tokens, 20
+        )
+        req.kv.req_pool_idx = 0
+        req.kv.allocate_prealloc(12)
+
+        def remaining():
+            return queue._decode_budget(count_retracted=True).total_offset
+
+        # Four restore rows are still due alongside twelve decode rows.
+        self.assertEqual(remaining(), 16)
+        item.hicache_restore_lock = object()
+        self.assertEqual(remaining(), 12)
+        req.output_ids = [1]
+        self.assertEqual(remaining(), 12)
+
+    def test_running_reservations_preserve_uncapped_completion(self):
+        storage = _storage(state=True)
+        tree = _tree_cache()
+        first, second = [_req(str(i), 8, max_new_tokens=8193) for i in range(2)]
+        for req in (first, second):
+            req.origin_input_ids = list(range(8))
+            req.output_ids = [1]
+            req.kv.allocate_prealloc(8)
+            req.sampling_params.min_new_tokens = 0
+
+        def held(ratio):
+            budget = create_prefill_budget(storage.allocator, tree)
+            budget.reserve_running_decode([first, second], ratio)
+            return budget.total_offset
+
+        # One survivor can use the eight rows held by the other request.
+        self.assertEqual(held(0.25), 8196 - 8)
+        second.kv.protect_prefix(8)
+        self.assertEqual(held(0.25), 8196)
+        self.assertEqual(held(None), 2 * 8196)
+        first.sampling_params.ignore_eos = True
+        second.sampling_params.min_new_tokens = 8193
+        self.assertEqual(held(0.25), 2 * 8196)
 
     def test_ceiling_prices_the_state_slots_a_request_takes(self):
         """BUG REGRESSION. The decode ceiling prices a fresh request's state slots,

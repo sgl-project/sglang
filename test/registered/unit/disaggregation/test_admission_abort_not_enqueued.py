@@ -106,6 +106,7 @@ def _decode_queue(sched):
         scheduler=sched,
         request_retirer=sched.request_retirer,
         token_to_kv_pool_allocator=MagicMock(),
+        _use_decode_demand=False,
         retracted_queue=IndexedReqList(ListKind.PD_RETRACTED),
         _check_if_req_exceed_kv_capacity=MagicMock(return_value=False),
         _create_receiver_and_enqueue=MagicMock(

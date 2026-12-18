@@ -294,9 +294,14 @@ def request_demand(
     held_window_tokens: Optional[Mapping[str, int]] = None,
     credited_window_tokens: Optional[Mapping[str, int]] = None,
     shares_prefixes: bool = True,
+    decode_only: bool = False,
 ) -> KVDemand:
     """What one request still needs to place ``input_tokens`` prompt tokens in
     chunks of at most ``chunk_size`` and then decode ``max_new_tokens``.
+
+    With ``decode_only``, price the whole ordinary decode from the original
+    prompt and output limit. Prefill supplies the first sample. The remaining
+    writes and the one-row allocation lead end at the requested length.
 
     The token sub-pool takes the page-ceiled prompt, the decode, the rows a
     decode step allocates ahead (``decode_retire_lag``, the decode-ahead) and
@@ -341,6 +346,26 @@ def request_demand(
     retention = max(eviction_interval, checkpoint_interval) if decodes else 0
     ahead = decode_retire_lag if decodes else 0
     rows = input_tokens + max_new_tokens
+    if decode_only:
+        # The decode capacity check precedes retirement. Allow one more
+        # step than the post-retirement bound, including after a resume.
+        full = ceil_align(rows, page_size)
+        return KVDemand(
+            full,
+            {
+                name: min(
+                    full,
+                    retirement.kept_bound(
+                        window, page_size, ahead=ahead + 1, checkpoint_interval=0
+                    ),
+                )
+                if window
+                else full
+                for name, window in windows.items()
+            },
+            state_slots,
+            request_rows,
+        )
     last_chunk = input_tokens if chunk_size is None else min(input_tokens, chunk_size)
 
     def window_bound(name: str, window: Optional[int]) -> int:
@@ -479,8 +504,10 @@ DEMAND_RULES: Mapping[DemandPurpose, DemandRule] = {
         state_slots=StateSlots.PENDING,
         credits_evictable=False,
     ),
+    # A transfer must fit its entire decode. Running estimates, when safe,
+    # are applied before asking for the same endpoint.
     DemandPurpose.DECODE_PREALLOC: DemandRule(
-        estimates_decode=True,
+        estimates_decode=False,
         state_slots=StateSlots.PENDING,
         credits_evictable=True,
     ),
@@ -737,6 +764,7 @@ class DemandInputs(msgspec.Struct, frozen=True, kw_only=True):
             held_window_tokens=self.held_window_tokens,
             credited_window_tokens=self.credited_window_tokens,
             shares_prefixes=self.shares_prefixes,
+            decode_only=self.purpose is DemandPurpose.DECODE_PREALLOC,
         )
 
 

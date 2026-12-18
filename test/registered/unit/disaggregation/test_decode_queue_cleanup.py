@@ -467,6 +467,8 @@ def _deferring_queue(decode_reqs):
         enable_deferred_kv_release=False,
     )
     queue.tree_cache = MagicMock()
+    queue.tree_cache.window_checkpoint_interval.return_value = 0
+    queue.tree_cache.window_reprefill_tail_tokens.return_value = 0
     queue.tree_cache.full_evictable_size.return_value = 0
     queue.scheduler = MagicMock(
         enable_priority_scheduling=False,
@@ -483,6 +485,7 @@ def _decode_req(receiver):
         rid="deferred",
         origin_input_ids=[1] * 5,
         output_ids=[],
+        input_embeds=None,
         kv=ReqKvInfo(),
         finished_reason=None,
         sampling_params=SimpleNamespace(max_new_tokens=4),
@@ -506,6 +509,77 @@ class TestDeferredDestinationPublish(CustomTestCase):
             total_prefix_len=0,
             fill_len=4,
         )
+
+    def test_deferred_transfer_reserves_only_its_remaining_growth(self):
+        from sglang.test.unified_allocator_fixtures import build_swa_pool, largest_take
+
+        first, second = [_decode_req(_PollingReceiver()) for _ in range(2)]
+        second.req.rid = "next"
+        queue = _deferring_queue([first, second])
+        allocator = build_swa_pool(page_size=4)
+        window = allocator.target_window_pool()
+        queue.token_to_kv_pool_allocator = allocator
+        queue.token_to_kv_pool = allocator.get_kvcache()
+        queue.scheduler.last_batch = None
+        queue.scheduler.waiting_queue = []
+        queue.tree_cache.supports_prefix_sharing.return_value = False
+        queue.tree_cache.window_retain_size.return_value = 8
+        queue.tree_cache.window_evictable_size.return_value = 0
+        self.storage.window_tails = lambda length, **_: {window: length}
+        del queue._uses_swa_tail_prealloc
+        queue._use_decode_demand = queue._supports_decode_demand()
+        self.assertTrue(queue._use_decode_demand)
+
+        def take(req, *args):
+            req.kv.req_pool_idx = 1
+            req.kv.allocate_prealloc(5)
+            return allocator.alloc(8)[:5]
+
+        queue._pre_alloc.side_effect = take
+        # Each take binds eight rows but the nine-token endpoint needs twelve.
+        held = allocator.alloc(largest_take(allocator) - 20)
+        dst = queue.transfer_queue.queue
+        self.assertEqual(queue.move_preallocated(dst), ([first], []))
+        self.assertTrue(first.awaiting_publish)
+        self.assertEqual(queue.move_preallocated(dst), ([], []))
+        allocator.free(held[-4:])
+        self.assertEqual(queue.move_preallocated(dst), ([second], []))
+
+    def test_growth_follows_live_owners_and_safe_retraction(self):
+        from sglang.test.unified_allocator_fixtures import build_swa_pool
+
+        candidate = _decode_req(_PollingReceiver())
+        queue = _deferring_queue([candidate])
+        queue.token_to_kv_pool_allocator = build_swa_pool(page_size=4)
+        queue.tree_cache.supports_prefix_sharing.return_value = False
+        queue.tree_cache.window_retain_size.return_value = 8
+        queue.scheduler.new_token_ratio_tracker.current = 0.25
+        queue.scheduler.waiting_queue = []
+        queue.scheduler.last_batch = None
+        runners = [_decode_req(_PollingReceiver()).req for _ in range(3)]
+        queue.scheduler.running_batch.reqs = runners
+        for i, req in enumerate(runners):
+            req.output_ids = [1]
+            req.kv.req_pool_idx = i
+            req.kv.allocate_prealloc(5)
+            req.sampling_params = SimpleNamespace(
+                max_new_tokens=31,
+                ignore_eos=False,
+                min_new_tokens=0,
+            )
+
+        def pending():
+            return queue._decode_budget(count_retracted=False).total_offset
+
+        with get_disagg().override(
+            disaggregation_decode_retraction_backup="cpu_tensor"
+        ):
+            self.assertEqual(pending(), 24)
+            candidate.req.input_embeds = [[1.0]]
+            self.assertEqual(pending(), 84)
+            runners[-1].kv.req_pool_idx = None
+            runners[-1].kv.mark_kv_released()
+            self.assertEqual(pending(), 56)
 
     def test_prebuilt_reserve_cannot_discount_a_shared_request(self):
         """A negative prebuilt reserve could admit a request larger than the pool."""
