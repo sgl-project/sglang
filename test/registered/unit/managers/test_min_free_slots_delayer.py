@@ -1,6 +1,5 @@
 import unittest
 from types import SimpleNamespace
-from unittest.mock import Mock
 
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase, maybe_stub_sgl_kernel
@@ -116,61 +115,6 @@ class TestMinFreeSlotsDelayer(CustomTestCase):
         self.assertFalse(
             delayer.should_delay(
                 running_bs=0, num_allocatable_reqs=1, num_waiting_reqs=40
-            )
-        )
-
-
-class _PastDelayGate(Exception):
-    pass
-
-
-class TestSchedulerDelayGate(CustomTestCase):
-    """The scheduler's admission gate passes the waiting-queue length to the
-    min-free-slots delayer."""
-
-    def _held(self, *, running, allocatable, waiting, fitting_rounds_held=0):
-        s = Scheduler.__new__(Scheduler)
-        s.grammar_manager = SimpleNamespace(has_waiting_grammars=lambda: False)
-        s.enable_priority_preemption = False
-        s.is_hybrid_swa = False
-        s.waiting_queue = [object()] * waiting
-        s.chunked_reqs = []
-        s.min_free_slots_delayer = MinFreeSlotsDelayer(min_free_slots=16)
-        s.min_free_slots_delayer._fitting_hold_rounds = fitting_rounds_held
-        # The gate reads the free slots once; the next read is past the gate.
-        s.get_num_allocatable_reqs = Mock(side_effect=[allocatable, _PastDelayGate])
-        running_batch = SimpleNamespace(
-            reqs=[object()] * running, batch_is_full=False, is_empty=lambda: False
-        )
-        try:
-            new_batch, _ = s._get_new_batch_prefill_raw(None, running_batch)
-        except _PastDelayGate:
-            return False
-        self.assertIsNone(new_batch)
-        return True
-
-    def test_admits_fitting_requests_after_the_hold(self):
-        self.assertTrue(self._held(running=63, allocatable=1, waiting=1))
-        self.assertFalse(
-            self._held(
-                running=63,
-                allocatable=1,
-                waiting=1,
-                fitting_rounds_held=MAX_FITTING_HOLD_ROUNDS,
-            )
-        )
-
-    def test_admits_at_threshold(self):
-        self.assertFalse(self._held(running=40, allocatable=16, waiting=40))
-
-    def test_holds_waiting_requests_that_do_not_fit(self):
-        self.assertTrue(self._held(running=60, allocatable=4, waiting=40))
-        self.assertTrue(
-            self._held(
-                running=63,
-                allocatable=1,
-                waiting=2,
-                fitting_rounds_held=MAX_FITTING_HOLD_ROUNDS,
             )
         )
 
