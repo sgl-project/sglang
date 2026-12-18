@@ -20,6 +20,7 @@ from sglang.srt.arg_groups.overrides import (
     post_capture_kv_sizing_planned,
     record_post_capture_kv_sizing_plan,
 )
+from sglang.srt.distributed.pp_copy_engine import NUM_SLOTS as PP_COPY_ENGINE_NUM_SLOTS
 from sglang.srt.environ import envs
 from sglang.srt.model_executor.cuda_graph_config import Backend, Phase
 from sglang.srt.runtime_context import attn_dp_enabled_of, get_platform
@@ -299,6 +300,7 @@ def handle_mem_fraction_static(server_args: Any):
             # skip the graph/activation reserve; keep only the floor + parallel slack.
             reserved_mem = 1536
             reserved_mem += cfg.tp_size * cfg.pp_size / 8 * 1024
+            reserved_mem += reserve_for_pp_copy_engine_mb(server_args)
         else:
             # Tokens the activation working set scales with (per serving mode).
             if cfg.disaggregation_mode == "decode":
@@ -332,6 +334,7 @@ def handle_mem_fraction_static(server_args: Any):
                 reserved_mem = max(reserved_mem, 10 * 1024)
             # Reserve headroom for DeepEP all-to-all buffers on top of the floor.
             reserved_mem += reserve_for_deepep_a2a_mb(server_args)
+            reserved_mem += reserve_for_pp_copy_engine_mb(server_args)
             # XPU: oneDNN allocates scratch space for matmul when
             # M is not a power-of-2-aligned value (e.g. M=2100).  Reserve extra
             # headroom so non-aligned prefill lengths don't hit OOM.
@@ -443,6 +446,15 @@ def reserve_for_deepep_a2a_mb(server_args: Any) -> float:
         and resolved_view(server_args).moe_a2a_backend == "deepep"
     ):
         return 2 * 1024
+    return 0.0
+
+
+def reserve_for_pp_copy_engine_mb(server_args: Any) -> float:
+    # The PP copy-engine staging slots are symmetric memory that the scheduler
+    # allocates after KV-cache sizing, so no measurement sees them; reserve them.
+    cfg = resolving_view(server_args)
+    if cfg.pp_transport_backend == "copy_engine" and cfg.pp_size > 1:
+        return PP_COPY_ENGINE_NUM_SLOTS * cfg.pp_copy_engine_slot_mb
     return 0.0
 
 
