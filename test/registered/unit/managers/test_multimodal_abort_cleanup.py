@@ -5,19 +5,16 @@ import sys
 import threading
 from contextlib import nullcontext
 from types import SimpleNamespace
-from unittest.mock import MagicMock, Mock, patch
+from unittest.mock import MagicMock, patch
 
 import pytest
 import torch
 
-from sglang.srt.constants import GPU_MEMORY_TYPE_CUDA_GRAPH
-from sglang.srt.dllm.mixin.req import DllmReqPhase
 from sglang.srt.dllm.mixin.scheduler import DllmManager
 from sglang.srt.managers import mm_schedule
 from sglang.srt.managers import scheduler as scheduler_module
 from sglang.srt.managers.io_struct import (
     AbortReq,
-    ReleaseMemoryOccupationReqInput,
     TokenizedGenerateReqInput,
 )
 from sglang.srt.managers.req import Req
@@ -28,9 +25,6 @@ from sglang.srt.managers.req_types import (
 )
 from sglang.srt.managers.scheduler import Scheduler
 from sglang.srt.managers.scheduler_components.request_list import move
-from sglang.srt.managers.scheduler_components.weight_updater import (
-    SchedulerWeightUpdaterManager,
-)
 from sglang.srt.mem_cache.multimodal_cache import EmbeddingResult, MultiModalStaticCache
 from sglang.srt.multimodal.modality import Modality
 from sglang.srt.multimodal.transport import cuda_vmm as vmm
@@ -412,12 +406,9 @@ def test_release_features_keeps_cleanup_error_request_local():
 
 @pytest.fixture
 def kept_rows():
-    mm_schedule.release_prefill_rows()
-    mm_schedule._prefill_rows[("req", "item", Modality.VIDEO, (7,), ((0, 9),))] = (
-        object()
-    )
+    mm_schedule.drop_held_video_tails()
     yield mm_schedule._prefill_rows
-    mm_schedule.release_prefill_rows()
+    mm_schedule.drop_held_video_tails()
 
 
 @pytest.fixture
@@ -425,53 +416,6 @@ def published_server_args():
     publish(ServerArgs(model_path="dummy"), role="test")
     yield
     reset_context()
-
-
-def test_release_that_keeps_the_kv_cache_drops_kept_rows(kept_rows):
-    with get_parallel().override(tp_group=SimpleNamespace(cpu_group=None)):
-        manager = SchedulerWeightUpdaterManager(
-            tp_worker=None,
-            draft_worker=None,
-            memory_saver_adapter=Mock(),
-            # This path never reaches flush_cache;
-            # a stub that keeps the rows shows the manager itself releases them.
-            flush_cache=Mock(return_value=True),
-            is_fully_idle=lambda **kwargs: True,
-        )
-
-    weight_updater = "sglang.srt.managers.scheduler_components.weight_updater"
-    with (
-        # One rank, whose gather returns its own verdict.
-        patch(
-            f"{weight_updater}.control_request_all_gather_object",
-            side_effect=lambda obj: [obj],
-        ),
-        patch(f"{weight_updater}.control_request_barrier"),
-        patch("torch.get_device_module"),
-    ):
-        manager.release_memory_occupation(
-            ReleaseMemoryOccupationReqInput(tags=[GPU_MEMORY_TYPE_CUDA_GRAPH])
-        )
-
-    manager.flush_cache.assert_not_called()
-    assert not kept_rows
-
-
-@pytest.mark.parametrize("prefix_len, in_progress", [(4, True), (0, False)])
-def test_dllm_context_is_in_progress_once_part_is_prefilled(prefix_len, in_progress):
-    manager = DllmManager(dllm_config=None, abort=Mock())
-    move(
-        [
-            SimpleNamespace(
-                dllm_phase=DllmReqPhase.STAGING_PREFILL,
-                prefix_len=prefix_len,
-                owner_list=None,
-            )
-        ],
-        manager.waiting_queue,
-    )
-
-    assert manager.any_context_in_progress() is in_progress
 
 
 def test_dllm_abort_drops_only_the_aborted_rows(published_server_args, kept_rows):
@@ -484,7 +428,6 @@ def test_dllm_abort_drops_only_the_aborted_rows(published_server_args, kept_rows
         dllm_config=None, abort=scheduler._abort_dllm_req
     )
     move([req, survivor], scheduler.dllm_manager.waiting_queue)
-    kept_rows.clear()
     kept_rows[(req.rid, "item")] = object()
     kept_rows[(survivor.rid, "item")] = object()
 

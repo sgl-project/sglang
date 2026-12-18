@@ -1342,6 +1342,14 @@ def _held_tail(rid):
     mm_schedule._held_video_tails[rid] = mm_schedule._HeldVideoTail(
         item_key=b"k", group=0, chunk_start=1, epoch=0, rows=torch.zeros(1, HIDDEN)
     )
+    # Kept encoder rows share the tail's release points.
+    mm_schedule._prefill_rows[(rid, "item")] = mm_schedule._PrefillRows(
+        result=mm_schedule.EmbeddingResult(embedding=torch.zeros(1, HIDDEN))
+    )
+
+
+def _kept_rows_owners():
+    return {key[0] for key in mm_schedule._prefill_rows}
 
 
 def _abort_without_session(req):
@@ -1379,6 +1387,7 @@ def test_every_request_exit_releases_only_its_own_held_tail(request_exit):
     )
     request_exit(req)
     assert set(mm_schedule._held_video_tails) == {"other"}
+    assert _kept_rows_owners() == {"other"}
 
 
 def test_closing_a_session_releases_its_turns_held_tails():
@@ -1391,6 +1400,7 @@ def test_closing_a_session_releases_its_turns_held_tails():
     controller._has_live_readers.return_value = False
     SessionController._close(controller, "s")
     assert set(mm_schedule._held_video_tails) == {"other"}
+    assert _kept_rows_owners() == {"other"}
 
 
 def test_a_weight_update_drops_every_held_tail():
@@ -1401,6 +1411,7 @@ def test_a_weight_update_drops_every_held_tail():
     )
     assert mm_schedule._held_video_tails == {}
     assert mm_schedule._held_video_tail_epoch == epoch + 1
+    assert not mm_schedule._prefill_rows
 
 
 class _RecordingCache(mm_schedule.MultiModalStaticCache):

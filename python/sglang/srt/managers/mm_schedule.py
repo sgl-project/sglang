@@ -5,7 +5,7 @@ import logging
 import types
 from abc import ABC, abstractmethod
 from dataclasses import dataclass, field, replace
-from typing import Any, Callable, Dict, Hashable, Iterable, List, Optional, Tuple
+from typing import Any, Callable, Dict, Hashable, List, Optional, Tuple
 
 import msgspec
 import torch
@@ -36,7 +36,7 @@ host_offload_event: Optional[torch.cuda.Event] = None
 def init_mm_embedding_cache(max_size: int = 0, host_size: int = 0):
     global embedding_cache
     embedding_cache = MultiModalStaticCache(max_size, host_size)
-    release_prefill_rows()
+    _prefill_rows.clear()
 
 
 def clear_mm_embedding_cache() -> None:
@@ -351,20 +351,8 @@ class _PrefillRows(msgspec.Struct, frozen=True):
 
 # Keys start with the owning rid; otherwise a request with the same content,
 # at another prefill position, would consume or advance rows the owner still reads.
+# Released with the held video tails: release_held_video_tail, drop_held_video_tails.
 _prefill_rows: Dict[tuple, _PrefillRows] = {}
-
-
-def release_prefill_rows(rids: Optional[Iterable[str]] = None) -> None:
-    if rids is None:
-        _prefill_rows.clear()
-        return
-    owners = set(rids)
-    for key in [key for key in _prefill_rows if key[0] in owners]:
-        del _prefill_rows[key]
-
-
-def has_prefill_rows() -> bool:
-    return bool(_prefill_rows)
 
 
 def _rows_key(
@@ -863,12 +851,16 @@ _FRAME_GROUPS_PER_GRAPH_CALL = 4
 
 def release_held_video_tail(rid: str) -> None:
     _held_video_tails.pop(rid, None)
+    # The request's kept encoder rows end where its tail does.
+    for key in [key for key in _prefill_rows if key[0] == rid]:
+        del _prefill_rows[key]
 
 
 def drop_held_video_tails() -> None:
     global _held_video_tail_epoch
     _held_video_tails.clear()
     _held_video_tail_epoch += 1
+    _prefill_rows.clear()
 
 
 def _take_held_video_tail(
@@ -1262,7 +1254,6 @@ def _encode_frame_group_request(
             request.chunk_start,
             chunk_len,
             device,
-            owner=request.owner_rid,
             cache_fresh_rows=False,
         )
     )
