@@ -147,6 +147,23 @@ The cache stores the same NVFP4 numbers as on Blackwell (E2M1 codes, an E4M3 sca
 Some models do not tolerate a low-precision K cache. Qwen2-family models carry a large key bias in layer 0; with it, both `fp8_e4m3` and `nvfp4` K caches lose most of their GSM8K accuracy (Qwen2.5-7B-Instruct: 1.7% and 1.5%, against 89.5% with a BF16 KV cache). Check accuracy on your model before serving it with a quantized KV cache.
 </Warning>
 
+#### Static K mean
+
+For such models, `--kv-cache-k-mean-path` subtracts a static per-layer, per-KV-head channel mean from K before it is written to the cache. Every attention score of a query moves by the same amount, so softmax attention is unchanged, while the 4-bit codes no longer spend their range on the bias. Compute the mean once per model, then pass it to the server:
+
+```bash
+python3 -m sglang.srt.layers.quantization.kv_cache_k_mean \
+    --model-path Qwen/Qwen2.5-7B-Instruct \
+    --output qwen2.5-7b-instruct-k-mean.safetensors
+
+python3 -m sglang.launch_server \
+    --model-path Qwen/Qwen2.5-7B-Instruct \
+    --kv-cache-dtype nvfp4 \
+    --kv-cache-k-mean-path qwen2.5-7b-instruct-k-mean.safetensors
+```
+
+The tool runs the model with Hugging Face transformers over 8 x 2048 tokens of calibration text (wikitext-2 train by default, or `--text-file`) and averages the cached post-RoPE keys, skipping the first 4 positions of each sequence; the model must fit on one GPU. For a vision-language model (e.g. Qwen2.5-VL) it runs the language model on the text alone. Without a mean, the server logs a warning at startup when the model's key projection has a bias, as in the Qwen2 family. The option is supported with `--kv-cache-dtype nvfp4` on SM90 only.
+
 ### Scaling Factors
 
 FP8 quantization requires scaling factors to properly quantize and dequantize the KV cache.

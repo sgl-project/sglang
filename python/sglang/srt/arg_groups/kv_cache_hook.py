@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import logging
+import os
 from typing import Any, Iterable, Optional
 
 from sglang.srt.arg_groups.model_override_base import (
@@ -47,6 +48,7 @@ def handle_nvfp4_prefill_kv_dequant_dtype(server_args: Any) -> None:
                 "--prefill-kv-cache-dequant-dtype applies only with "
                 "--kv-cache-dtype=nvfp4."
             )
+        _reject_k_mean(cfg)
         if _SM90_NVFP4_BACKEND in _user_backends(server_args):
             raise ValueError(
                 "--attention-backend=sm90_nvfp4 reads only an NVFP4 KV cache; add "
@@ -57,6 +59,8 @@ def handle_nvfp4_prefill_kv_dequant_dtype(server_args: Any) -> None:
     if _on_sm90() or _SM90_NVFP4_BACKEND in _user_backends(server_args):
         _resolve_sm90_nvfp4_backends(server_args, cfg)
         return
+
+    _reject_k_mean(cfg)
 
     # NVFP4 decode runs only on trtllm_mha, which is not batch-invariant. This
     # runs after the deterministic backend check, so reject the combination here
@@ -169,6 +173,9 @@ def _resolve_sm90_nvfp4_backends(server_args: Any, cfg) -> None:
             "--kv-cache-dtype=nvfp4 on SM90 runs on the sm90_nvfp4 attention backend; "
             f"got {other}. Remove the attention backend options."
         )
+    k_mean = cfg.kv_cache_k_mean_path
+    if k_mean is not None and not os.path.isfile(k_mean):
+        raise ValueError(f"--kv-cache-k-mean-path: no such file: {k_mean}")
     declare_resolution(
         server_args,
         "_resolve_sm90_nvfp4_backends",
@@ -176,6 +183,14 @@ def _resolve_sm90_nvfp4_backends(server_args: Any, cfg) -> None:
         decode_attention_backend=_SM90_NVFP4_BACKEND,
     )
     logger.info("NVFP4 KV cache on SM90: sm90_nvfp4 attention backend, 64-token pages.")
+
+
+def _reject_k_mean(cfg) -> None:
+    if cfg.kv_cache_k_mean_path is not None:
+        raise ValueError(
+            "--kv-cache-k-mean-path applies only with --kv-cache-dtype=nvfp4 on SM90 "
+            "(the sm90_nvfp4 attention backend)."
+        )
 
 
 def _check_sm90_nvfp4_features(server_args: Any, cfg, uses_mla: bool) -> None:
