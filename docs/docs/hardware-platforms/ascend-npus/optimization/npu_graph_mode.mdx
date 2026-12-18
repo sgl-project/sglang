@@ -25,9 +25,19 @@ On Ascend:
 
 1. **Capture happens at startup** (and during scheduled warmup), for the discrete decode sizes / prefill token buckets you configured.
 2. **Replay** rebinds captured inputs and runs the recorded graph for a matching live batch.
-3. **Out-of-range batches fall back to eager** — they do **not** trigger a runtime recapture. If a live decode batch size was never captured (or failed alignment), you pay eager kernel-launch cost until you add that size and restart / re-warmup with an updated capture list.
+3. **Batch sizing:** if the live decode batch size is **≤** `max(captured bs)`, SGLang pads **upward** to the nearest captured bucket (`_pad_to_bucket` / `bisect_left`). If the live size is **>** `max(captured bs)`, that step falls back to **eager** — it does **not** trigger a runtime recapture. Add the size (or raise `--cuda-graph-max-bs-decode`) and restart / re-warmup to cover it.
 
 Treat “graph update stream exhaustion” / ACL Fill errors as a **capacity** problem from capturing too many graphs, not as a normal online recapture path. See [Troubleshooting](#troubleshooting-quick-reference).
+
+```mermaid
+flowchart LR
+  A[Server start / warmup] --> B[Capture configured decode bs / prefill buckets]
+  B --> C{Live batch}
+  C -->|bs in capture list after upward pad| D[Graph replay]
+  C -->|bs greater than max captured| E[Eager fallback]
+  E --> F[Restart with updated capture list if needed]
+  D --> G[Steady serving]
+```
 
 ## Enable and Configure
 
@@ -40,55 +50,25 @@ Typical tutorials document recommended decode capture sizes, for example:
 ```bash Command
 sglang serve \
   --model-path /path/to/model \
+  --device npu \
   --attention-backend ascend \
+  --host 127.0.0.1 --port 30000 \
   --cuda-graph-bs-decode 1 4 8 16
 ```
 
 ### Core flags
 
-<table>
-  <thead>
-    <tr><th>Flag</th><th>Purpose</th></tr>
-  </thead>
-  <tbody>
-    <tr>
-      <td><code>--cuda-graph-backend-decode=disabled</code></td>
-      <td>Disable decode-phase graph capture/replay (eager decode).</td>
-    </tr>
-    <tr>
-      <td><code>--cuda-graph-backend-prefill=disabled</code></td>
-      <td>Disable prefill-phase graph capture/replay (NPU default).</td>
-    </tr>
-    <tr>
-      <td><code>--cuda-graph-backend-prefill=breakable</code></td>
-      <td>Enable breakable prefill graphs (token-bucket capture). On NPU, <code>breakable</code> is the only supported prefill graph backend value.</td>
-    </tr>
-    <tr>
-      <td><code>--cuda-graph-bs-decode</code></td>
-      <td>Explicit list of decode batch sizes to capture, e.g. <code>1 4 8 16</code>.</td>
-    </tr>
-    <tr>
-      <td><code>--cuda-graph-bs-prefill</code></td>
-      <td>Explicit list of <strong>aggregate token buckets</strong> for breakable prefill capture (not request-count batch sizes).</td>
-    </tr>
-    <tr>
-      <td><code>--cuda-graph-max-bs-decode</code></td>
-      <td>Upper bound on captured decode batch sizes when auto-selecting sizes.</td>
-    </tr>
-    <tr>
-      <td><code>--disable-decode-cuda-graph</code></td>
-      <td>Convenience alias for <code>--cuda-graph-backend-decode=disabled</code> (common on PD prefill roles).</td>
-    </tr>
-    <tr>
-      <td><code>--disable-prefill-cuda-graph</code></td>
-      <td>Convenience alias for <code>--cuda-graph-backend-prefill=disabled</code> (common on PD decode roles).</td>
-    </tr>
-    <tr>
-      <td><code>--enable-profile-cuda-graph</code></td>
-      <td>Profile graph <strong>construction</strong>; traces land under <code>SGLANG_TORCH_PROFILER_DIR/graph_capture_profile/</code>.</td>
-    </tr>
-  </tbody>
-</table>
+| Flag | Default on NPU | Purpose |
+| --- | --- | --- |
+| `--cuda-graph-backend-decode` | `full` (decode graph on) | Set to `disabled` for eager decode. |
+| `--cuda-graph-backend-prefill` | `disabled` | Prefill graph off by default; set `breakable` to opt in. |
+| `--cuda-graph-backend-prefill=breakable` | opt-in | Breakable prefill graphs (token-bucket capture). On NPU, `breakable` is the only supported prefill graph backend value. |
+| `--cuda-graph-bs-decode` | auto / image defaults | Explicit list of decode batch sizes to capture, e.g. `1 4 8 16`. |
+| `--cuda-graph-bs-prefill` | unset until breakable | Explicit list of **aggregate token buckets** for breakable prefill capture (not request-count batch sizes). |
+| `--cuda-graph-max-bs-decode` | platform default | Upper bound on captured decode batch sizes when auto-selecting sizes. |
+| `--disable-decode-cuda-graph` | off | Convenience alias for `--cuda-graph-backend-decode=disabled` (common on PD prefill roles). |
+| `--disable-prefill-cuda-graph` | off | Convenience alias for `--cuda-graph-backend-prefill=disabled` (common on PD decode roles). |
+| `--enable-profile-cuda-graph` | off | Profile graph **construction**; traces land under `SGLANG_TORCH_PROFILER_DIR/graph_capture_profile/`. |
 
 <Info>
 `--disable-cuda-graph` was **removed** in SGLang 1.0 (listed in `REMOVED_FLAGS`); passing it aborts launch and tells you to use `--disable-decode-cuda-graph` / `--disable-prefill-cuda-graph` (or `--cuda-graph-backend-{decode,prefill}=disabled`). `--cuda-graph-bs` no longer exists — use `--cuda-graph-bs-decode` / `--cuda-graph-bs-prefill`.
@@ -101,12 +81,15 @@ sglang serve \
 3. Keep the decode list **short** (often on the order of ≤10 distinct sizes) to reduce capture time, memory, and stream pressure. This is operational guidance, not a hard product limit.
 4. When the actual decode batch size is below `max(captured bs)`, replay aligns **upward** to the next captured size. Eager fallback happens only when the actual batch size is **above** `max(captured bs)` — only then consider raising the maximum graph batch size (or adding that size to `--cuda-graph-bs-decode`) and restarting. Do not expect online recapture.
 
-Example for an 8B dense model on one card (illustrative only — prefer the model page list):
+Illustrative example for Qwen3-8B on **A3 Series** (prefer the model page list for production). A3 has **2 dies per card**; this smoke-style command uses a **single die** (`--tp-size 1`). For a full card use `--tp-size 2` (or follow the [Qwen3-8B Best Practices](/docs/hardware-platforms/ascend-npus/model-deployment/best-practices/qwen3_8b) TP guidance):
 
 ```bash Command
 sglang serve \
   --model-path /path/to/Qwen3-8B \
+  --device npu \
   --attention-backend ascend \
+  --tp-size 1 \
+  --host 127.0.0.1 --port 30000 \
   --max-running-requests 32 \
   --cuda-graph-bs-decode 1 2 4 8 16 32
 ```
@@ -122,7 +105,9 @@ Run a short functional smoke test with graphs disabled:
 ```bash Command
 sglang serve \
   --model-path /path/to/model \
+  --device npu \
   --attention-backend ascend \
+  --host 127.0.0.1 --port 30000 \
   --cuda-graph-backend-decode=disabled \
   --cuda-graph-backend-prefill=disabled
 ```

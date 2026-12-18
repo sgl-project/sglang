@@ -1,17 +1,33 @@
 ---
 title: "Deployment Best Practices Knowledge Base"
 metatags:
-  description: "Entry point for Ascend NPU deployment knowledge in SGLang: model catalog, sizing/quantization decision guidance, and links to tutorials and Best Practices."
+  description: "Entry point for Ascend NPU deployment knowledge in SGLang: model catalog, quantization guidance, and links to tutorials and Best Practices."
 ---
 
-This page is the **stable entry point** for Ascend NPU deployment knowledge in SGLang. It indexes model tutorials and Best Practices pages and gives cross-model decision guidance. **Full launch scripts, card counts, capture-size lists, and TPOT/throughput numbers live on the linked Best Practices pages when those pages exist** (they change with each validated image). If a model has a tutorial only, use that tutorial plus the decision guides below — do not invent Best Practices links. Prefer published pages over copying numbers from this index.
+This page is the **stable entry point** for Ascend NPU deployment knowledge in SGLang. It indexes model tutorials and Best Practices pages and gives cross-model decision guidance.
+
+<Note>
+**Full launch scripts, card counts, capture-size lists, and TPOT/throughput numbers live on the linked Best Practices pages** when those pages exist — they change with each validated image. If a model has a tutorial only, use that tutorial plus the decision guides below. Prefer published pages over inventing Best Practices links or copying volatile numbers into this index.
+</Note>
+
+```mermaid
+flowchart TD
+  A[New Ascend NPU deploy] --> B{Hardware?}
+  B -->|A3 Series| C[dies = 2 x cards → set --tp-size]
+  B -->|950PR/DT Series| D[Follow model page card/TP]
+  C --> E[Open Model Catalog row]
+  D --> E
+  E --> F[Copy Optimal Configuration from Best Practices / tutorial]
+  F --> G[Short --cuda-graph-bs-decode from that page]
+  G --> H[Smoke → Performance Testing → Profile if needed]
+```
 
 ## How to Use This Knowledge Base
 
 | If you need… | Start here |
 | --- | --- |
-| First-time environment setup | [Installation](/docs/hardware-platforms/ascend-npus/getting-started/installation) → [Quick Start](/docs/hardware-platforms/ascend-npus/getting-started/quick_start) |
-| Pick card count / deploy mode | [Hardware sizing map](#hardware-sizing-map) → then the model Best Practices table |
+| First-time environment setup | [Installation](/docs/hardware-platforms/ascend-npus/getting-started/installation) |
+| Pick card count / deploy mode | [Model catalog](#model-catalog) → the model's Best Practices / tutorial Optimal Configuration |
 | Choose quantization | [Quantization decision guide](#quantization-decision-guide) |
 | A specific model's launch commands | [Model catalog](#model-catalog) |
 | Graph mode tuning | [NPU Graph Mode](/docs/hardware-platforms/ascend-npus/optimization/npu_graph_mode) · [Parameter Tuning](/docs/hardware-platforms/ascend-npus/optimization/parameter_tuning#batching-graphs-and-memory) |
@@ -23,33 +39,15 @@ This page is the **stable entry point** for Ascend NPU deployment knowledge in S
 
 Use this order when standing up a new model on Ascend NPU:
 
-1. **Confirm hardware generation** — focus on **A3 Series Products** and **950PR/DT Series** (A5). On A3 Series each card has **2 dies**, so `--tp-size` is typically **2× card count**. See [Glossary — Hardware](/docs/hardware-platforms/ascend-npus/reference/glossary#hardware).
+1. **Confirm hardware generation** — focus on **A3 Series Products** and **950PR/DT Series**. On A3 Series each card has **2 dies**, so `--tp-size` is typically **2× card count**. See [Glossary — Hardware](/docs/hardware-platforms/ascend-npus/reference/glossary#hardware).
 2. **Pick deploy mode** — PD Mixed (simpler ops) vs PD Disaggregation (scale prefill/decode independently). Frontier MoE models often need PD Disaggregation for published low-latency points — confirm on the model page.
-3. **Start from the model NPU Best Practices / tutorial row** that matches your **dataset shape** and latency target — use NPU-validated flags only; do not transplant GPU launch flags.
+3. **Start from the model NPU Best Practices / tutorial row** that matches your **dataset shape** and latency target — use NPU-validated flags only; do not transplant GPU launch flags. Card counts, TP, and capture lists live on that page.
 4. **Choose quantization** with the [decision guide](#quantization-decision-guide), then verify the exact `--quantization` value on that Best Practices / tutorial page (omit `--quantization` for BF16/FP16 baselines).
 5. **Enable NPU Graph** with a **short** `--cuda-graph-bs-decode` list from the model page (prefill graphs stay off unless the page opts into breakable prefill token buckets). See [NPU Graph Mode](/docs/hardware-platforms/ascend-npus/optimization/npu_graph_mode).
 6. **Validate** with [Performance Testing](/docs/hardware-platforms/ascend-npus/evaluation/performance_testing) and, for correctness-sensitive changes, [Accuracy Evaluation](/docs/hardware-platforms/ascend-npus/evaluation/accuracy_evaluation).
 7. **Profile** only after functional smoke: [Performance Profiling](/docs/hardware-platforms/ascend-npus/optimization/profiling).
 
-## Hardware Sizing Map
-
-Use this as a **routing table** to the right Best Practices / tutorial page — not as a substitute for published card counts or TPOT rows.
-
-| Model | Typical platform | Deploy mode (common) | Where to get exact sizing |
-| --- | --- | --- | --- |
-| Qwen3-8B | A3 Series | PD Mixed | [Qwen3-8B Best Practices](/docs/hardware-platforms/ascend-npus/model-deployment/best-practices/qwen3_8b) |
-| Qwen3-30B-A3B | A3 Series | PD Mixed | [Qwen3-30B-A3B Best Practices](/docs/hardware-platforms/ascend-npus/model-deployment/best-practices/qwen3_30b_a3b) |
-| Qwen3-32B | A3 Series | PD Mixed | [Qwen3-32B Best Practices](/docs/hardware-platforms/ascend-npus/model-deployment/best-practices/qwen3_32b) |
-| Qwen3-235B-A22B | A3 Series | PD Mixed | [Qwen3-235B-A22B Best Practices](/docs/hardware-platforms/ascend-npus/model-deployment/best-practices/qwen3_235b_a22b) |
-| DeepSeek-R1 | A3 Series / 950PR/DT Series | PD Mixed or PD Disaggregation | [DeepSeek-R1 Best Practices](/docs/hardware-platforms/ascend-npus/model-deployment/best-practices/deepseek_r1) |
-| DeepSeek-V3.2 | A3 Series / 950PR/DT Series | PD Disaggregation | [DeepSeek-V3.2 Best Practices](/docs/hardware-platforms/ascend-npus/model-deployment/best-practices/deepseek_v3_2) |
-
-**Operational checklist before multi-node / PD runs:**
-
-| Item | Guidance |
-| --- | --- |
-| A3 TP math | Cards × 2 ≈ `--tp-size` unless the model page says otherwise |
-| Graph capture cardinality | Keep `--cuda-graph-bs-decode` short; see [FAQ § Graph mode Fill](/docs/hardware-platforms/ascend-npus/faq#2-graph-mode-aclnninplacefillscalar-error) if ACL Fill / stream errors appear |
+**Before multi-node / PD runs:** on A3, cards × 2 ≈ `--tp-size` unless the model page says otherwise; keep `--cuda-graph-bs-decode` short (see [FAQ § Graph mode Fill](/docs/hardware-platforms/ascend-npus/faq#2-graph-mode-aclnninplacefillscalar-error) for ACL Fill / stream errors).
 
 ## Quantization Decision Guide
 
@@ -66,7 +64,7 @@ Deep dive: [Quantization](/docs/hardware-platforms/ascend-npus/optimization/quan
 
 ## Model Catalog
 
-Each row links to the **tutorial** (deployment steps) and **best practices** (benchmark tables + recommended commands) as listed in `docs.json`. A dash means that page is not published yet.
+Each row links to the **tutorial** (deployment steps) and **best practices** (benchmark tables + recommended commands). A dash means that page is not published yet.
 
 | Model | Tutorial | Best Practices | Typical tags |
 | --- | :---: | :---: | --- |
@@ -90,11 +88,11 @@ Each row links to the **tutorial** (deployment steps) and **best practices** (be
 | Qwen3-30B-A3B | [✅](/docs/hardware-platforms/ascend-npus/model-deployment/tutorials/qwen3_30b_a3b) | [✅](/docs/hardware-platforms/ascend-npus/model-deployment/best-practices/qwen3_30b_a3b) | MoE |
 | Qwen3-235B-A22B | [✅](/docs/hardware-platforms/ascend-npus/model-deployment/tutorials/qwen3_235b_a22b) | [✅](/docs/hardware-platforms/ascend-npus/model-deployment/best-practices/qwen3_235b_a22b) | MoE, large scale |
 | Qwen3.5-35B-A3B | — | [✅](/docs/hardware-platforms/ascend-npus/model-deployment/best-practices/qwen3_5_35b_a3b) | MoE |
-| Qwen3.5-122B | — | [✅](/docs/hardware-platforms/ascend-npus/model-deployment/best-practices/qwen3_5_122b) | dense |
+| Qwen3.5-122B | — | [✅](/docs/hardware-platforms/ascend-npus/model-deployment/best-practices/qwen3_5_122b) | MoE |
 | Qwen3.5-397B-A17B | [✅](/docs/hardware-platforms/ascend-npus/model-deployment/tutorials/qwen3_5_397b) | [✅](/docs/hardware-platforms/ascend-npus/model-deployment/best-practices/qwen3_5_397b) | MoE |
 | Qwen3.6-27B | [✅](/docs/hardware-platforms/ascend-npus/model-deployment/tutorials/qwen3_6_27b) | [✅](/docs/hardware-platforms/ascend-npus/model-deployment/best-practices/qwen3_6_27b) | dense |
 | Qwen3.6-35B-A3B | [✅](/docs/hardware-platforms/ascend-npus/model-deployment/tutorials/qwen3_6_35b_a3b) | [✅](/docs/hardware-platforms/ascend-npus/model-deployment/best-practices/qwen3_6_35b_a3b) | MoE |
-| Qwen3-Next-80B-A3B-Instruct | [✅](/docs/hardware-platforms/ascend-npus/model-deployment/tutorials/qwen3_next_80b_a3b_instruct) | [✅](/docs/hardware-platforms/ascend-npus/model-deployment/best-practices/qwen3_next_80b_a3b_instruct) | MoE, Next |
+| Qwen3-Next-80B-A3B-Instruct | [✅](/docs/hardware-platforms/ascend-npus/model-deployment/tutorials/qwen3_next_80b_a3b_instruct) | [✅](/docs/hardware-platforms/ascend-npus/model-deployment/best-practices/qwen3_next_80b_a3b_instruct) | MoE |
 | Hy3 | [✅](/docs/hardware-platforms/ascend-npus/model-deployment/tutorials/hy3) | — | MoE |
 
 ## Cross-Cutting Best Practices
@@ -135,7 +133,7 @@ sglang serve \
   --tp-size <dies-or-cards-per-page> \
   --quantization <modelslim-or-omit> \
   --cuda-graph-bs-decode <short-list-from-page> \
-  --host 127.0.0.1 --port 6688
+  --host 127.0.0.1 --port 30000
 ```
 
 ## Common Issues Index
@@ -157,7 +155,7 @@ When adding a new model:
 
 1. Publish tutorial and/or Best Practices pages under `model-deployment/` and register them in `docs.json`.
 2. Add a row to the [Model catalog](#model-catalog) (use `—` when a page does not exist yet — never invent a link).
-3. If the model introduces a new sizing tier or quantization pattern, update [Hardware sizing map](#hardware-sizing-map) and [Quantization decision guide](#quantization-decision-guide) with **links**, not copied TPOT/card tables.
+3. If the model introduces a new quantization pattern, update the [Quantization decision guide](#quantization-decision-guide) with **links**, not copied TPOT/card tables. Exact sizing always stays on the model Best Practices / tutorial page.
 4. Keep terminology consistent with the [Glossary](/docs/hardware-platforms/ascend-npus/reference/glossary) and support pages.
 
 ## See Also
