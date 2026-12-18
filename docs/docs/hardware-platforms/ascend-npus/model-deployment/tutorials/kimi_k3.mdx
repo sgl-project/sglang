@@ -132,8 +132,9 @@ For the multi-node PD mixed deployment commands and benchmark data, see
 ## Functional verification
 
 The best-practice launch commands run the server in the foreground. Loading the weights and capturing graphs takes a
-few minutes. Once the logs print `The server is fired up and ready to roll!`, open another terminal (or another
-`docker exec -it ${NAME} bash` session) and invoke the model:
+few minutes. Once the logs print `The server is fired up and ready to roll!`, open another terminal on the host (or run
+`docker exec -it sglang-kimi-k3 bash` to enter another container session; replace the container name if you
+changed `NAME` during installation) and invoke the model:
 
 ```shell
 # ============================================================
