@@ -497,6 +497,7 @@ class UnifiedRadixCache(BasePrefixCache):
         # staging, not an L2 tier); resolved in init_hicache, which also
         # constructs the pipeline collaborator (None = cache mode).
         self.host_memory_mode = "cache"
+        self._hicache_caching_enabled = False
         self.buffer_pipeline: Optional[BufferModePipeline] = None
         # Session of the insert whose actions are being applied (see ``insert``).
         self.insert_session_id: Optional[str] = None
@@ -668,8 +669,15 @@ class UnifiedRadixCache(BasePrefixCache):
 
         self.tree_core.kv_events.record_all_cleared()
 
-    def init_hicache(self, server_args: ServerArgs, params: CacheInitParams) -> None:
+    def init_hicache(
+        self,
+        server_args: ServerArgs,
+        params: CacheInitParams,
+        *,
+        enable_hicache_caching: bool = True,
+    ) -> None:
         """Initialize HiCache infrastructure."""
+        self._hicache_caching_enabled = enable_hicache_caching
         self.host_memory_mode = get_memory().hicache_host_memory_mode
         # Several windows rebind on a miss instead of branching.
         self._heals_storage_swa_gap = (
@@ -728,8 +736,9 @@ class UnifiedRadixCache(BasePrefixCache):
             storage_prefetch_threshold=storage_prefetch_threshold,
         )
         self._init_storage_kv_events()
-        # Tag HiCache enablement on the TreeCore.
-        if self.cache_controller is not None:
+        # Tag HiCache enablement on the TreeCore only when HiCache L2 caching is
+        # actually enabled (not for backup-only host_pool retraction).
+        if self.cache_controller is not None and self._hicache_caching_enabled:
             self.tree_core.set_hicache_enabled()
             if self.supports_swa():
                 swa = self.component_of(TREE_WINDOW)
@@ -1691,6 +1700,7 @@ class UnifiedRadixCache(BasePrefixCache):
         return (
             self.host_memory_mode == "cache"
             and self.cache_controller is not None
+            and self._hicache_caching_enabled
             and self.cache_controller.write_policy == "write_through"
         )
 
