@@ -107,6 +107,32 @@ def test_quarot_selection(tmp_path):
         plan.validate_draft(8, None)
 
 
+def test_minimax_vocab_reads_only_original_tables(tmp_path):
+    embed = "language_model.model.embed_tokens.weight"
+    head = "language_model.lm_head.weight"
+    weights = {
+        embed: torch.ones(8, 4, dtype=torch.bfloat16),
+        head: torch.full((8, 4), 2, dtype=torch.bfloat16),
+    }
+    mapping = {embed: "embed.safetensors", head: "head.safetensors"}
+    for key, tensor in weights.items():
+        save_file({key: tensor}, tmp_path / mapping[key])
+    # Only the shards containing the two original tables need to be present.
+    mapping["model.embed_tokens.weight"] = "unrelated.safetensors"
+    index = tmp_path / "model.safetensors.index.json"
+    index.write_text(json.dumps({"weight_map": mapping}))
+    plan = dspark_quarot.build_dspark_quarot_config(**_quarot_args(tmp_path))
+    tables = dict(dspark_quarot.minimax_draft_vocab(plan, 8))
+    prefix = "language_model.model.dspark."
+    torch.testing.assert_close(tables[prefix + "embed_tokens.weight"], weights[embed])
+    torch.testing.assert_close(tables[prefix + "lm_head.weight"], weights[head])
+
+    del mapping[head]
+    index.write_text(json.dumps({"weight_map": mapping}))
+    with pytest.raises(ValueError, match="Missing language_model.lm_head.weight"):
+        list(dspark_quarot.minimax_draft_vocab(plan, 8))
+
+
 @pytest.mark.parametrize("local", [False, True])
 def test_minimax_draft_checkpoint_vocabulary(tmp_path, local):
     config = SimpleNamespace(

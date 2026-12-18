@@ -4,7 +4,6 @@ The configuration lives only around one draft construction. FC conversion is a
 load-time candidate, not an exact inverse for a non-orthogonal stored Q.
 """
 
-import json
 import logging
 import time
 from contextlib import contextmanager
@@ -194,11 +193,16 @@ def _rotation_path(target_path: Path, description: dict, width: int) -> Path:
 
 def minimax_draft_vocab(config: DSparkQuaRotConfig, vocab_size: int):
     """Read only the original MiniMax tables. The target LM head also folds gamma."""
+    from sglang.srt.model_loader.weight_utils import (
+        read_safetensors_tensor,
+        read_safetensors_weight_map,
+    )
+
     root = config.original_model_path
     if root is None:
         raise ValueError("Expected the original MiniMax model directory")
     index = root / "model.safetensors.index.json"
-    mapping = json.loads(index.read_text(encoding="utf-8"))["weight_map"]
+    mapping = read_safetensors_weight_map(index)
     for name, key in (
         ("embed_tokens.weight", "language_model.model.embed_tokens.weight"),
         ("lm_head.weight", "language_model.lm_head.weight"),
@@ -208,8 +212,7 @@ def minimax_draft_vocab(config: DSparkQuaRotConfig, vocab_size: int):
         path = (root / mapping[key]).resolve(strict=True)
         if not path.is_relative_to(root):
             raise ValueError(f"Invalid MiniMax checkpoint member for {key}")
-        with safe_open(str(path), framework="pt", device="cpu") as reader:
-            table = reader.get_tensor(key)
+        table = read_safetensors_tensor(path, key)
         if (
             table.shape != (vocab_size, config.hidden_size)
             or table.dtype != torch.bfloat16
