@@ -860,13 +860,14 @@ class ComponentResidencyManager:
                 prepared = strategy.finish_request(
                     module, use, self.state, preferred=preferred
                 )
-                if self._track_warmup_memory and will_prepare:
-                    if self._preload_materialized(prepared, module):
-                        self._warmup_phase_layout = WarmupPhasePeak(
-                            active_components=self._warmup_active_components((use,)),
-                            allocated_bytes=0,
-                            used_components=_sorted_names((component_name,)),
-                        )
+                # every strategy reports what it left on the device, so a
+                # preload that was skipped or rolled back holds nothing
+                if self._track_warmup_memory and will_prepare and prepared:
+                    self._warmup_phase_layout = WarmupPhasePeak(
+                        active_components=self._warmup_active_components((use,)),
+                        allocated_bytes=0,
+                        used_components=_sorted_names((component_name,)),
+                    )
                 self._empty_cache_after_large_release(
                     use, strategy, module, was_on_supported_device
                 )
@@ -913,17 +914,6 @@ class ComponentResidencyManager:
                     "prefetch %s for the next request",
                     use.component_name,
                 )
-
-    def _preload_materialized(self, prepared: bool | None, module: nn.Module) -> bool:
-        """What a strategy's finish_request left on the device."""
-        if prepared is not None:
-            return prepared
-        # a strategy that reports nothing is read off the device instead of
-        # assumed to have succeeded; layerwise holds only its window, so there
-        # is nothing to read and the preload is taken at its word
-        return is_layerwise_offloaded_module(
-            module
-        ) or self._module_on_supported_device(module)
 
     def _warmup_active_components(
         self, active_uses: Sequence[ComponentUse] = ()

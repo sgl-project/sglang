@@ -1,4 +1,5 @@
 import gc
+import inspect
 import sys
 import weakref
 from contextlib import contextmanager
@@ -38,6 +39,7 @@ from sglang.multimodal_gen.runtime.managers.memory_managers.component_residency 
 )
 from sglang.multimodal_gen.runtime.managers.memory_managers.component_residency_strategies import (
     ComponentOffloadStrategy,
+    ComponentResidencyStrategy,
     ResidentStrategy,
     SnapshotOffloadStrategy,
 )
@@ -1927,36 +1929,75 @@ def test_warmup_cleanup_layout_reflects_actual_preload_outcome(monkeypatch, outc
         assert peaks["idle"] == WarmupPhasePeak(("vae",), 2, reserved_bytes=3)
 
 
-@pytest.mark.parametrize("left_on_device", [True, False])
-def test_warmup_cleanup_layout_reads_an_unreported_preload(monkeypatch, left_on_device):
+def test_every_residency_strategy_reports_its_cleanup_outcome():
+    from sglang.multimodal_gen.runtime.pipelines.ltx_2_pipeline import (
+        LTX2TwoStageResidencyStrategy,
+    )
+
+    def subclasses(cls):
+        for sub in cls.__subclasses__():
+            yield sub
+            yield from subclasses(sub)
+
+    # the manager reads the returned bool; a subclass that returns None would
+    # silently record a skipped preload as materialized
+    assert LTX2TwoStageResidencyStrategy in set(subclasses(ComponentResidencyStrategy))
+    for strategy_class in (
+        ComponentResidencyStrategy,
+        *subclasses(ComponentResidencyStrategy),
+    ):
+        if not strategy_class.__module__.startswith("sglang.multimodal_gen.runtime"):
+            continue
+        finish_request = strategy_class.__dict__.get("finish_request")
+        if finish_request is None:
+            continue
+        annotation = inspect.signature(finish_request).return_annotation
+        assert annotation is bool or annotation == "bool", (
+            f"{strategy_class.__name__}.finish_request must report whether the "
+            f"component stayed on the device, got {annotation!r}"
+        )
+
+
+@pytest.mark.parametrize("entered_phase", [True, False])
+def test_ltx2_two_stage_cleanup_outcome_reaches_the_warmup_record(
+    entered_phase, monkeypatch
+):
+    from sglang.multimodal_gen.runtime.pipelines.ltx_2_pipeline import (
+        LTX2TwoStageResidencyStrategy,
+    )
+
     _patch_cuda_warmup_platform(monkeypatch)
-    text_encoder = torch.nn.Linear(2, 2)
-    use = ComponentUse("encode", "text_encoder", preferred_ready_after_request=True)
+    transformer_2 = torch.nn.Linear(2, 2)
+    use = ComponentUse("denoise", "transformer_2", preferred_ready_after_request=True)
     stage = _Stage(use)
     pipeline = SimpleNamespace(
-        modules={"text_encoder": text_encoder},
-        _stage_name_mapping={"encode": stage},
+        modules={"transformer_2": transformer_2},
+        _stage_name_mapping={"denoise": stage},
         component_residency_strategies={},
     )
     server_args = _server_args()
     manager = ComponentResidencyManager(pipeline, server_args)
-    # LTX-2's two-stage strategy is one of these: it reports no outcome
-    strategy = Mock()
-    strategy.finish_request = Mock(return_value=None)
-    manager.strategy_for = Mock(return_value=strategy)
-    monkeypatch.setattr(
-        manager, "_module_device", lambda module: "cuda" if left_on_device else "cpu"
+    # stage2 is the phase of transformer_2; enter_phase only switches to it
+    # when the controller can, and leaves the active phase alone when it cannot
+    controller = SimpleNamespace(_active_phase="stage1")
+    strategy = LTX2TwoStageResidencyStrategy(controller)
+    strategy.enter_phase = Mock(
+        side_effect=lambda phase: (
+            setattr(controller, "_active_phase", phase) if entered_phase else None
+        )
     )
+    strategy.finish_use = Mock()
+    manager.strategy_for = Mock(return_value=strategy)
     manager.refresh_pipeline(pipeline)
     batch = SimpleNamespace(is_warmup=True)
     manager.begin_request([stage], batch, server_args)
     manager.before_stage(stage, 0, batch, server_args)
-    manager._uses_seen["text_encoder"] = use
-    manager._modules_seen["text_encoder"] = text_encoder
+    manager._uses_seen["transformer_2"] = use
+    manager._modules_seen["transformer_2"] = transformer_2
     manager.finish_request()
 
-    cleanup = manager.take_warmup_phase_peaks()["request:cleanup:text_encoder"]
-    assert cleanup.used_components == (("text_encoder",) if left_on_device else ())
+    cleanup = manager.take_warmup_phase_peaks()["request:cleanup:transformer_2"]
+    assert cleanup.used_components == (("transformer_2",) if entered_phase else ())
 
 
 def test_warmup_includes_shared_components_in_stage_use_timeline(monkeypatch):
