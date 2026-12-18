@@ -213,19 +213,43 @@ class KTEPWrapperMethod(FusedMoEMethodBase):
         # 2. Initialize KT wrapper for CPU experts
         # CPU experts: num_gpu_experts to num_experts-1
         if self.tp_rank == 0:
+            import inspect
+
+            extra_kt_kwargs = {}
+            kt_sig = inspect.signature(KTMoEWrapper.__new__).parameters
+            moe_cfg = getattr(layer, "moe_runner_config", None)
+            if moe_cfg is not None:
+                if "is_gated" in kt_sig:
+                    extra_kt_kwargs["is_gated"] = bool(
+                        getattr(moe_cfg, "is_gated", True)
+                    )
+                if "activation" in kt_sig:
+                    extra_kt_kwargs["activation"] = str(
+                        getattr(moe_cfg, "activation", "silu")
+                    )
+                clamp_val = getattr(moe_cfg, "gemm1_clamp_limit", None)
+                if "swiglu_limit" in kt_sig and clamp_val is not None:
+                    extra_kt_kwargs["swiglu_limit"] = float(clamp_val)
+            if "gpu_experts_mask" in kt_sig:
+                mask = torch.zeros(num_experts, dtype=torch.bool)
+                if self.num_gpu_experts > 0:
+                    mask[: self.num_gpu_experts] = True
+                extra_kt_kwargs["gpu_experts_mask"] = mask
+            else:
+                extra_kt_kwargs["num_gpu_experts"] = self.num_gpu_experts
             self.wrapper = KTMoEWrapper(
                 layer_idx=self.kt_config.layer_idx,
                 num_experts=num_experts,
                 num_experts_per_tok=num_experts_per_tok,
                 hidden_size=hidden_size,
                 moe_intermediate_size=intermediate_size_full,
-                num_gpu_experts=self.num_gpu_experts,
                 cpuinfer_threads=self.kt_config.cpuinfer_threads,
                 threadpool_count=self.kt_config.threadpool_count,
                 weight_path=self.kt_config.weight_path,
                 chunked_prefill_size=self.kt_config.chunked_prefill_size,
                 method=self.kt_config.method,
                 max_deferred_experts_per_token=layer_max_deferred,
+                **extra_kt_kwargs,
             )
 
     def process_weights_after_loading(self, layer: torch.nn.Module) -> None:
@@ -247,11 +271,15 @@ class KTEPWrapperMethod(FusedMoEMethodBase):
                 get_global_expert_location_metadata,
             )
 
-            physical_to_logical_map_cpu = (
-                get_global_expert_location_metadata()
-                .physical_to_logical_map_cpu[self.kt_config.layer_idx]
-                .contiguous()
-            )
+            meta = get_global_expert_location_metadata()
+            if meta is not None:
+                physical_to_logical_map_cpu = meta.physical_to_logical_map_cpu[
+                    self.kt_config.layer_idx
+                ].contiguous()
+            else:
+                physical_to_logical_map_cpu = torch.arange(
+                    self.global_num_experts, dtype=torch.int64
+                )
             self.wrapper.load_weights(physical_to_logical_map_cpu)
 
     def create_moe_runner(
@@ -289,8 +317,8 @@ class KTEPWrapperMethod(FusedMoEMethodBase):
             layer: The MoE layer module
             dispatch_output: Dispatched tokens and routing information
         """
-        assert self.moe_runner_config.activation == "silu", (
-            "Only SiLU activation is supported."
+        assert self.moe_runner_config.activation in ("silu", "relu2"), (
+            f"Unsupported KT activation: {self.moe_runner_config.activation!r}"
         )
 
         if self.tp_rank != 0 or self.wrapper is None:
@@ -299,6 +327,12 @@ class KTEPWrapperMethod(FusedMoEMethodBase):
         x = dispatch_output.hidden_states
         topk_output = dispatch_output.topk_output
         topk_weights, topk_ids, _ = topk_output
+        if not getattr(layer, "should_fuse_routed_scaling_factor_in_topk", True):
+            routed_scale = getattr(
+                self.moe_runner_config, "routed_scaling_factor", None
+            )
+            if routed_scale is not None and float(routed_scale) != 1.0:
+                topk_weights = topk_weights * float(routed_scale)
 
         # Submit forward task to CPU (non-blocking)
         self.wrapper.submit_forward(
@@ -358,23 +392,26 @@ class KTEPWrapperMethod(FusedMoEMethodBase):
         if self.tp_rank == 0:
             self.submit(layer, dispatch_output)
 
-        # Step 2: Prepare GPU computation by masking CPU expert IDs
-        # CPU expert IDs (>= num_gpu_experts) are set to -1 so GPU kernel skips them
-        topk_ids = topk_output.topk_ids
-        masked_topk_ids = mask_cpu_expert_ids(topk_ids, self.num_gpu_experts)
+        if self.num_gpu_experts > 0:
+            # Step 2: Prepare GPU computation by masking CPU expert IDs
+            # CPU expert IDs (>= num_gpu_experts) are set to -1 so GPU kernel skips them
+            topk_ids = topk_output.topk_ids
+            masked_topk_ids = mask_cpu_expert_ids(topk_ids, self.num_gpu_experts)
 
-        # Create modified dispatch output for GPU computation
-        masked_topk_output = topk_output._replace(topk_ids=masked_topk_ids)
-        masked_dispatch_output = dispatch_output._replace(
-            topk_output=masked_topk_output
-        )
+            # Create modified dispatch output for GPU computation
+            masked_topk_output = topk_output._replace(topk_ids=masked_topk_ids)
+            masked_dispatch_output = dispatch_output._replace(
+                topk_output=masked_topk_output
+            )
 
-        # Step 3: Execute GPU expert computation (any quantization method)
-        # This runs in parallel with CPU computation
-        gpu_combine_input = self.gpu_method.apply(layer, masked_dispatch_output)
+            # Step 3: Execute GPU expert computation (any quantization method)
+            # This runs in parallel with CPU computation
+            gpu_combine_input = self.gpu_method.apply(layer, masked_dispatch_output)
+            output = gpu_combine_input.hidden_states
+        else:
+            output = torch.zeros_like(x)
 
         # Step 4: Synchronize CPU results and merge with GPU results
-        output = gpu_combine_input.hidden_states
         if self.tp_rank == 0:
             cpu_output = self.sync(x)
             output = output + cpu_output

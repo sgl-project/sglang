@@ -987,6 +987,17 @@ def load_mistral_config(
     parser = MistralConfigParser()
     config_dict, config = parser.parse(local_path)
     if config_dict.get("architectures") == ["MistralLarge5ForConditionalGeneration"]:
+        if getattr(config, "torch_dtype", None) is None:
+            config.torch_dtype = "bfloat16"
+        tc = config.get_text_config()
+        if getattr(tc, "torch_dtype", None) is None:
+            tc.torch_dtype = "bfloat16"
+        vc = getattr(config, "vision_config", None)
+        if vc is not None:
+            from transformers import PixtralVisionConfig
+
+            vc_dict = vc.to_dict() if hasattr(vc, "to_dict") else dict(vc)
+            config.vision_config = PixtralVisionConfig(**vc_dict)
         return config
 
     with tempfile.NamedTemporaryFile(mode="w+", suffix=".json") as f:

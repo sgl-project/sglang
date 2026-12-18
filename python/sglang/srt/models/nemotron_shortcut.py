@@ -1368,6 +1368,21 @@ class MistralLarge5ForConditionalGeneration(NemotronShortcutForConditionalGenera
                     continue
                 if ".__gdp_in_proj." in mapped:
                     base, part = mapped.split(".__gdp_in_proj.", 1)
+                    # Mistral checkpoints pack GDP wv/wk/w_beta head-major [H, n_hh, D];
+                    # NemotronShortcutGDPMixer expects householder-major [n_hh, H, D].
+                    n_hh = self.text_config.gdp_num_householder
+                    if n_hh > 1 and part in (
+                        "attention.wv.weight",
+                        "attention.wk.weight",
+                        "attention.w_beta.weight",
+                    ):
+                        n_heads = self.text_config.gdp_num_heads
+                        tensor = (
+                            tensor.view(n_heads, n_hh, -1, *tensor.shape[1:])
+                            .transpose(0, 1)
+                            .contiguous()
+                            .reshape(tensor.shape)
+                        )
                     bucket = pending_in_proj.setdefault(base, {})
                     bucket[part] = tensor
                     if len(bucket) == len(_ML5_GDP_IN_PROJ_ORDER):
@@ -1379,6 +1394,18 @@ class MistralLarge5ForConditionalGeneration(NemotronShortcutForConditionalGenera
                     continue
                 if ".__gdp_conv." in mapped:
                     base, part = mapped.split(".__gdp_conv.", 1)
+                    n_hh = self.text_config.gdp_num_householder
+                    if n_hh > 1 and part in (
+                        "attention.v_conv1d.weight",
+                        "attention.k_conv1d.weight",
+                    ):
+                        n_heads = self.text_config.gdp_num_heads
+                        tensor = (
+                            tensor.view(n_heads, n_hh, -1, *tensor.shape[1:])
+                            .transpose(0, 1)
+                            .contiguous()
+                            .reshape(tensor.shape)
+                        )
                     bucket = pending_conv.setdefault(base, {})
                     bucket[part] = tensor
                     if len(bucket) == len(_ML5_GDP_CONV_ORDER):

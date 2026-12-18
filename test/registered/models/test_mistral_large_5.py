@@ -308,10 +308,9 @@ class TestMistralLarge5(unittest.TestCase):
     def test_gdp_torch_fallback_prefill_matches_decode(self):
         from types import SimpleNamespace
 
-        import torch.nn.functional as F
-
         from sglang.srt.layers.attention.linear.gdp_backend import (
             gdp_decode_torch,
+            gdp_gates,
             gdp_prefill_torch,
         )
 
@@ -327,8 +326,13 @@ class TestMistralLarge5(unittest.TestCase):
             dt_bias=torch.zeros(n_heads, dtype=torch.float32),
         )
 
-        alpha = -torch.exp(layer.A_log) * F.softplus(a + layer.dt_bias)
-        beta = torch.sigmoid(b).reshape(seq_len * n_hh, n_heads)
+        alpha, beta = gdp_gates(
+            A_log=layer.A_log,
+            dt_bias=layer.dt_bias,
+            a=a,
+            b=b,
+            num_householder=n_hh,
+        )
 
         state_prefill = torch.zeros((2, n_heads, hv, hk), dtype=torch.float32)
         out_prefill = gdp_prefill_torch(

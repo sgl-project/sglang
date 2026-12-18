@@ -211,14 +211,14 @@ def _gdp_step_torch(
     q_n: torch.Tensor,
     k_n: torch.Tensor,
     v_f: torch.Tensor,
-    g_f: torch.Tensor,
+    alpha_f: torch.Tensor,
     beta_f: torch.Tensor,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """One Gated DeltaProduct token update in FP32.
     S: [B, H, V, K], q_n: [B, H, K], k_n: [B, n, H, K], v_f: [B, n, H, V],
-    g_f: [B, H], beta_f: [B, n, H].
+    alpha_f: [B, H] (linear-space decay exp(log_alpha) in (0, 1]), beta_f: [B, n, H].
     """
-    S = S * torch.exp(g_f).unsqueeze(-1).unsqueeze(-1)
+    S = S * alpha_f.unsqueeze(-1).unsqueeze(-1)
     n = k_n.shape[1]
     for j in range(n):
         kj = k_n[:, j]  # [B, H, K]
@@ -258,11 +258,12 @@ def gdp_decode_torch(
     q_n = F.normalize(query[valid].float(), p=2, dim=-1) * (head_k_dim**-0.5)
     k_n = F.normalize(key[valid].float(), p=2, dim=-1)
     v_f = value[valid].float()
-    g_f = -torch.exp(layer.A_log.float()) * F.softplus(
-        a[valid].float() + layer.dt_bias.float()
+    alpha_f = torch.exp(
+        -torch.exp(layer.A_log.float())
+        * F.softplus(a[valid].float() + layer.dt_bias.float())
     )
     beta_f = torch.sigmoid(b[valid].float().view(-1, key.shape[1], num_heads))
-    S_new, o_f = _gdp_step_torch(S, q_n, k_n, v_f, g_f, beta_f)
+    S_new, o_f = _gdp_step_torch(S, q_n, k_n, v_f, alpha_f, beta_f)
     ssm_states[idx] = S_new.to(ssm_states.dtype)
     out[valid] = o_f.to(query.dtype)
     return out
