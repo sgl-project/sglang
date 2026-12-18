@@ -17,6 +17,7 @@ from types import SimpleNamespace
 
 import pytest
 
+from sglang.multimodal_gen.runtime.platforms import current_platform
 from sglang.multimodal_gen.test.partitioning import PartitionItem, assign_partition
 from sglang.multimodal_gen.test.runner import diffusion_suite_runner as run_suite
 from sglang.multimodal_gen.test.runner.diffusion_suite_runner import (
@@ -25,6 +26,10 @@ from sglang.multimodal_gen.test.runner.diffusion_suite_runner import (
 )
 from sglang.multimodal_gen.test.server.gpu_cases import (
     CUDA_STANDALONE_FILES,
+    ONE_GPU_5090_CANARY_CASE_IDS,
+    ONE_GPU_5090_CASES,
+    ONE_GPU_CASES,
+    ONE_GPU_XPU_CASE_IDS,
     PARAMETRIZED_CASE_GROUPS,
     STANDALONE_FILES,
     TWO_GPU_CASES,
@@ -81,6 +86,49 @@ def test_ci_plan_preserves_registered_standalone_files(tmp_path, suite):
         for filename in partition["standalone_files"]
     ]
     assert sorted(scheduled) == sorted(CUDA_STANDALONE_FILES[suite])
+
+
+def test_5090_canaries_excluded_from_cuda_1_gpu_only(tmp_path):
+    """CUDA H100 1-gpu excludes 5090 canaries while keeping ONE_GPU_CASES intact."""
+    all_1gpu_ids = {case.id for case in ONE_GPU_CASES}
+    canary_ids = set(ONE_GPU_5090_CANARY_CASE_IDS)
+    assert canary_ids <= all_1gpu_ids
+    assert set(ONE_GPU_XPU_CASE_IDS) <= all_1gpu_ids
+    assert canary_ids <= {case.id for case in ONE_GPU_5090_CASES}
+
+    suite_1gpu_ids, _ = _expected_work("1-gpu")
+    if current_platform.is_cuda():
+        assert canary_ids.isdisjoint(suite_1gpu_ids)
+        assert sorted(suite_1gpu_ids) == sorted(all_1gpu_ids - canary_ids)
+    else:
+        assert canary_ids <= set(suite_1gpu_ids)
+
+    repo_root = Path(__file__).resolve().parents[5]
+    env = {**os.environ, "GITHUB_OUTPUT": str(tmp_path / "outputs")}
+    env.pop("DIFFUSION_PR_FILES", None)
+    result = subprocess.run(
+        [
+            sys.executable,
+            str(
+                repo_root / "scripts/ci/utils/diffusion/compute_diffusion_partitions.py"
+            ),
+        ],
+        env=env,
+        check=True,
+        capture_output=True,
+        text=True,
+    )
+    plan = next(
+        json.loads(line.removeprefix("plan-1gpu="))
+        for line in result.stdout.splitlines()
+        if line.startswith("plan-1gpu=")
+    )
+    planned_ids = [
+        case_id for partition in plan["partitions"] for case_id in partition["case_ids"]
+    ]
+    assert canary_ids.isdisjoint(planned_ids)
+    if current_platform.is_cuda():
+        assert sorted(planned_ids) == sorted(suite_1gpu_ids)
 
 
 def test_assign_partition_covers_every_item_once():

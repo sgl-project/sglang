@@ -1612,6 +1612,14 @@ def _select_5090_canary_cases(case_ids: tuple[str, ...]) -> list[DiffusionTestCa
     ]
 
 
+def _exclude_5090_canary_cases(
+    cases: list[DiffusionTestCase],
+    canary_case_ids: tuple[str, ...],
+) -> list[DiffusionTestCase]:
+    canary_id_set = set(canary_case_ids)
+    return [case for case in cases if case.id not in canary_id_set]
+
+
 def _make_5090_h3_consumer_budget_case() -> DiffusionTestCase:
     """MiniMax-H3 on a pretend 12 GiB card with a pretend 32 GiB host.
 
@@ -1690,6 +1698,16 @@ if not current_platform.is_hip():
 
 ONE_GPU_5090_CASES = _select_5090_canary_cases(ONE_GPU_5090_CANARY_CASE_IDS)
 ONE_GPU_5090_CASES.append(_make_5090_h3_consumer_budget_case())
+
+# On CUDA, the 1-gpu-5090 lane already runs ONE_GPU_5090_CANARY_CASE_IDS with
+# calibrated 5090 perf & consistency baselines, so skip them in the H100 1-gpu
+# suite. Keep ONE_GPU_CASES intact for AMD ROCm, XPU, component accuracy, and
+# direct test_server_1_gpu.py parametrization.
+ONE_GPU_H100_CASES = (
+    _exclude_5090_canary_cases(ONE_GPU_CASES, ONE_GPU_5090_CANARY_CASE_IDS)
+    if current_platform.is_cuda()
+    else ONE_GPU_CASES
+)
 
 
 # Intel Arc Pro B60 has 24 GiB of XPU memory, so only sub-~5B-parameter
@@ -1790,7 +1808,7 @@ FILE_SUITES = {
 
 PARAMETRIZED_CASE_GROUPS = {
     "1-gpu": [
-        ("test_server_1_gpu.py", ONE_GPU_CASES),
+        ("test_server_1_gpu.py", ONE_GPU_H100_CASES),
     ],
     "1-gpu-5090": [
         ("test_server_1_gpu_5090.py", ONE_GPU_5090_CASES),

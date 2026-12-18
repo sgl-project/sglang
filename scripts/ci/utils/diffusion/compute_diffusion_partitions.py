@@ -348,10 +348,7 @@ def main():
     requested_case_ids = set(args.case_ids or [])
     if requested_case_ids:
         known_case_ids = {
-            case.case_id
-            for suite_name, suite_info in suites.items()
-            if suite_name in SUITE_OUTPUT_NAMES
-            for case in suite_info.cases
+            case.case_id for suite_info in suites.values() for case in suite_info.cases
         }
         unknown_case_ids = sorted(requested_case_ids - known_case_ids)
         if unknown_case_ids:
