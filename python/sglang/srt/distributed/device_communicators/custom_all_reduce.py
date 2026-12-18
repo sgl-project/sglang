@@ -27,12 +27,22 @@ from sglang.srt.utils import (
     is_cuda,
     is_hip,
     is_musa,
+    is_sail,
     log_info_on_rank0,
 )
 
 _is_cuda = is_cuda()
 _is_hip = is_hip()
 _is_musa = is_musa()
+_is_sail = is_sail()
+
+# Empirically measured ZW-M890P (SDK 2.2.0 / Driver 2.2.2) CUDA-Graph PCCL crossover bytes per world_size.
+# At ws=8, PCCL beats CustomAllreduce from 56KB upward (11.4 vs 12.2us); at ws=4, CAR wins up to 112KB (2.80x at 14KB).
+_SAIL_CUSTOM_AR_MAX_SIZE = {
+    2: 1536 * 1024,
+    4: 128 * 1024,
+    8: 32 * 1024,
+}
 
 logger = logging.getLogger(__name__)
 
@@ -99,6 +109,10 @@ class CustomAllreduce:
             return  # fail to get nvlink status
 
         self.group = group
+        if _is_sail:
+            max_size = min(
+                max_size, _SAIL_CUSTOM_AR_MAX_SIZE.get(world_size, 256 * 1024)
+            )
         self.max_size = max_size
         self.rank = rank
         self.world_size = world_size
@@ -489,7 +503,7 @@ def _use_custom_all_reduce_v2(group: ProcessGroup, device: torch.device) -> bool
     """Whether dispatch tries CustomAllReduceV2 before the platform default."""
     use_v2 = envs.SGLANG_OPT_USE_CUSTOM_ALL_REDUCE_V2
     if _is_cuda:
-        return use_v2.get()
+        return not _is_sail and use_v2.get()
     if not _is_hip:
         return False
     if use_v2.is_set():
