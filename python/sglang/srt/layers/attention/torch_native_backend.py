@@ -229,6 +229,18 @@ class TorchNativeAttnBackend(AttentionBackend):
                 start_kv = 0
                 end_kv = start_kv + seq_len_kv
 
+            trim_window = (
+                query.device.type == "cpu"
+                and not self.use_sliding_window_kv_pool
+                and encoder_lens is None
+                and not causal
+                and not is_cross_attn
+                and sliding_window_size is not None
+                and sliding_window_size >= 0
+                and seq_len_kv > sliding_window_size + 1
+            )
+            if trim_window:
+                start_kv = end_kv - sliding_window_size - 1
             per_req_query = query[:, start_q:end_q, :]
 
             # get key and value from cache. per_req_tokens contains the kv cache
@@ -246,7 +258,11 @@ class TorchNativeAttnBackend(AttentionBackend):
 
             attn_mask = None
             is_causal = causal
-            if sliding_window_size is not None and sliding_window_size > -1:
+            if (
+                not trim_window
+                and sliding_window_size is not None
+                and sliding_window_size > -1
+            ):
                 attn_mask = self._make_sliding_window_mask(
                     q_len=seq_len_q,
                     kv_len=seq_len_kv,
