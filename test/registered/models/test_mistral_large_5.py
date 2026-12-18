@@ -1,4 +1,3 @@
-
 # Copyright 2026 SGLang Team
 # Licensed under the Apache License, Version 2.0 (the "License");
 """Unit tests for Mistral Large 5 / NemoChonk support on Nemotron Shortcut."""
@@ -515,6 +514,49 @@ class TestMistralLarge5(unittest.TestCase):
             ),
         ).hidden_states
         self.assertEqual(out_zero.abs().max().item(), 0.0)
+
+    @unittest.skipUnless(torch.cuda.is_available(), "CUDA required")
+    def test_mxfp8_decode_gemv_matches_fp32_dequant_and_cuda_graph(self):
+        from sglang.srt.layers.quantization.fp8 import _mxfp8_decode_gemv
+
+        torch.manual_seed(11)
+        device = "cuda:0"
+        for M, K, N, has_bias in [(1, 3072, 4096, False), (4, 768, 3072, True)]:
+            w = (torch.randn(N, K, device=device) * 0.5).to(torch.float8_e4m3fn)
+            s_u8 = torch.randint(
+                122, 127, (N, K // 32), dtype=torch.uint8, device=device
+            )
+            bias = (
+                torch.randn(N, dtype=torch.bfloat16, device=device) * 0.1
+                if has_bias
+                else None
+            )
+            x = torch.randn(M, K, dtype=torch.bfloat16, device=device) * 0.2
+
+            out = _mxfp8_decode_gemv(x, w, s_u8, bias)
+            w_f = w.float().view(N, K // 32, 32)
+            sc = (s_u8.to(torch.int32) << 23).view(torch.float32).unsqueeze(-1)
+            ref = torch.matmul(x.float(), (w_f * sc).view(N, K).t())
+            if bias is not None:
+                ref = ref + bias.float()
+            self.assertLess(
+                (out.float() - ref.to(torch.bfloat16).float()).abs().max().item(), 1e-2
+            )
+
+        # Verify CUDA graph capture/replay succeeds without host syncs.
+        w = (torch.randn(128, 256, device=device) * 0.5).to(torch.float8_e4m3fn)
+        s_u8 = torch.randint(
+            122, 127, (128, 256 // 32), dtype=torch.uint8, device=device
+        )
+        x = torch.randn(1, 256, dtype=torch.bfloat16, device=device) * 0.2
+        _ = _mxfp8_decode_gemv(x, w, s_u8, None)
+        torch.cuda.synchronize()
+        g = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(g):
+            out_g = _mxfp8_decode_gemv(x, w, s_u8, None)
+        g.replay()
+        torch.cuda.synchronize()
+        self.assertEqual(out_g.shape, (1, 128))
 
 
 if __name__ == "__main__":
