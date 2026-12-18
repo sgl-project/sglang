@@ -1629,7 +1629,7 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
         return disagg.encoder_transfer_backend in [
             "zmq_to_scheduler",
             "mooncake",
-        ] and not getattr(obj, "need_wait_for_mm_inputs", False)
+        ] and not (isinstance(obj, GenerateReqInput) and obj.need_wait_for_mm_inputs)
 
     async def _tokenize_one_request(
         self,
@@ -1682,11 +1682,7 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
             if (
                 self.mm_processor
                 and contains_mm_input
-                and getattr(
-                    self.mm_processor,
-                    "generates_input_ids_from_raw_prompt",
-                    False,
-                )
+                and self.mm_processor.generates_input_ids_from_raw_prompt
                 and self._will_process_mm_in_tokenizer(obj)
             ):
                 input_ids = None
@@ -2523,7 +2519,7 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
                 f"prompt positions, got {indices!r}."
             )
         if (
-            getattr(self, "mm_processor", None) is not None
+            self.mm_processor is not None
             and obj.contains_mm_input()
             and not self._will_process_mm_in_tokenizer(obj)
         ):
