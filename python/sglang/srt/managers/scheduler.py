@@ -4244,6 +4244,8 @@ class Scheduler(
 
         # initialize before returning
         self.init_req_max_new_tokens(req)
+        if req.sampling_params.max_new_tokens == 0:
+            req.return_sampling_mask = False
 
         # Validate prompt length
         error_msg = validate_input_length(
