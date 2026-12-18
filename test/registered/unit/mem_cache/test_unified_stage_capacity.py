@@ -13,7 +13,7 @@ from sglang.test.unified_allocator_fixtures import (
     setup_allocator_context,
 )
 
-register_cpu_ci(est_time=15, suite="base-a-test-cpu")
+register_cpu_ci(est_time=2, suite="base-a-test-cpu")
 
 # One byte budget, two layer mixes: the first stage holds mostly full
 # attention, the second mostly recurrent state.
@@ -217,9 +217,11 @@ def _request_stage(
     s.tree_cache = NS(
         supports_prefix_sharing=lambda: True,
         window_checkpoint_interval=lambda: 0,
+        window_reprefill_tail_tokens=lambda req=None: 0,
         cache_controller=None,
     )
     s.enable_session_radix_cache = False
+    s.enable_unified_cache_external_linker = False
     s.model_config = NS(hf_eos_token_id={1}, vocab_size=128, token_id_vocab_size=128)
     s.metrics_reporter = NS(enable_metrics=False)
     s.tokenizer = s.dllm_config = None
