@@ -91,7 +91,7 @@ select_chat_formatter(&ChatFormatterOptions) -> (Option<ChatFormatter>, Option<S
 load_chat_formatter(tokenizer_config, model_path, model_type, chat_template) -> Result<ChatFormatter, TemplateError>
 ChatFormatter::from_tokenizer_config_with_options(config, model_type, hf_chat_template_name) -> Result<ChatFormatter, TemplateError>
 ChatFormatter::render_prompt(&dyn OAIChatLikeRequest) -> Result<RenderedPrompt, TemplateError>
-ChatFormatter::render_request(serde_json::Value, &default_kwargs) -> Result<(RenderedPrompt, String), TemplateError>  // Beam, DeepSeek-V4, V4.1, GLM-5.3, Kimi K3, Legacy, MiniMax-M3, Qwen3.8, StepFun
+ChatFormatter::render_request(serde_json::Value, &default_kwargs) -> Result<(RenderedPrompt, String), TemplateError>  // generic HF Jinja (`JinjaTemplate`), Beam, DeepSeek-V4, V4.1, GLM-5.3, Kimi K3, Legacy, MiniMax-M3, Qwen3.8, StepFun
 ChatFormatter::render_request_with_media(serde_json::Value, &default_kwargs) -> Result<MediaPrompt, TemplateError>  // MiniMax-M3
 ChatFormatter::media_placeholders() -> MediaPlaceholders  // MiniMax-M3
 ChatFormatter::render_template(&CreateChatCompletionRequest, &TemplateArgs) -> Result<(RenderedPrompt, String), TemplateError>
@@ -126,8 +126,8 @@ legacy conversation formatters. In contrast, `load_chat_formatter`
 (`loader.rs`) is the lower-level single-file loader over a `tokenizer_config.json`
 path without checkpoint directory discovery, `hf_chat_template_name`,
 `tool_call_parser`, `reasoning_parser`, or native encoder dispatch (though it
-still attaches `ModelReasoningHooks` from `model_type` to `LegacyFormatter` and
-records `compat_flatten_tool_content` on `HuggingFace`).
+still attaches `ModelReasoningHooks` from `model_type` to both `JinjaTemplate`
+and `LegacyFormatter`).
 
 Selection precedence mirrors Python's `TemplateManager` and
 `chat_encoding.resolve_chat_encoding_spec`:
@@ -143,9 +143,9 @@ Selection precedence mirrors Python's `TemplateManager` and
    added vocabulary (failing startup when the fast tokenizer is missing or lacks
    required tokens; config-selected DeepSeek-V4 / V4.1 checkpoints with a loaded
    tokenizer validate the same recipe tokens); `"deepseekv32"` selects Dynamo's
-   native DeepSeek-V3.2 compat formatter (`ChatFormatter::HuggingFace`,
+   native DeepSeek-V3.2 compat formatter (`ChatFormatter::HuggingFace { jinja: None, .. }`,
    declining `render_request`); `"kimi_k3"` selects `ChatFormatter::KimiK3`, or downgrades
-   to `ChatFormatter::HuggingFace` (declining `render_request` while
+   to `ChatFormatter::HuggingFace { jinja: None, .. }` (declining `render_request` while
    preserving content-format, tool-flattening, and response-template-parser flags) on a
    non-Kimi checkpoint that ships its own HF Jinja template.
 4. Otherwise `config.json` identity (`DeepseekV41`, `DeepseekV4`, `KimiK3`,
@@ -161,9 +161,9 @@ Selection precedence mirrors Python's `TemplateManager` and
 | MiniMax-M3, MiniMax-M3.1-Flash | `models/minimax_m3.rs` on the checkpoint's Jinja template, picked by `model_type` (`minimax_m3_vl`), or by the template without a `config.json` |
 | Qwen3.8 (Max, 27B, Flash-Next) | `models/qwen38.rs` on the checkpoint's Jinja template, picked by the template |
 | Step-3.5-Flash, Step-3.7-Flash, Step-5-Preview | `models/step3p5.rs` on the checkpoint's Jinja template, picked by the template |
-| DeepSeek V3.2, Inkling, other Dynamo native models | Dynamo native formatter (`ChatFormatter::HuggingFace`), with SGLang's thinking defaults |
+| DeepSeek V3.2, Inkling, other Dynamo native models | Dynamo native formatter (`ChatFormatter::HuggingFace { jinja: None, .. }`), with SGLang's thinking defaults |
+| Other HuggingFace Jinja templates | `JinjaTemplate` inside `ChatFormatter::HuggingFace { jinja: Some(_), .. }` |
 | Legacy / built-in conversation templates | `LegacyFormatter` via `load_chat_formatter` / `select_chat_formatter` |
-| Everything else | `load_chat_formatter` |
 
 `load_chat_formatter` (`loader.rs`) follows Python's `template_manager.py`
 order: a built-in name first; with no `--chat-template`, a legacy template
@@ -192,9 +192,10 @@ that control token, Harmony templates included.
 `render_request` (along with the multimodal entry points
 `render_request_with_media` and `encode_multimodal_request`) takes the SGLang
 request body, because DeepSeek-V4 and V4.1 read `task`, `continue_final_message`
-and the `reasoning` object, which `OAIChatLikeRequest` lacks, and GLM-5.3,
-MiniMax-M3, Qwen3.8 and StepFun build their template context from it as SGLang
-does. Before dispatching to an explicit model or legacy renderer, all three validate
+and the `reasoning` object, which `OAIChatLikeRequest` lacks, and generic
+HuggingFace Jinja templates (`JinjaTemplate`) as well as GLM-5.3, MiniMax-M3,
+Qwen3.8 and StepFun build their template context from it as SGLang does. Before
+dispatching to a strict Jinja or explicit model renderer, all three validate
 effective tool declarations (across request and `root`/`system`/`developer`
 message tools), `tool_choice`, and Draft 2020-12 tool `parameters` schemas —
 normalizing DB/ORM type aliases and stripping `$id`/`$anchor`/`$dynamicAnchor`
@@ -223,22 +224,27 @@ once, for the renderer, `TemplateArgs`, DeepSeek-V4/V4.1, and OpenAI lowering
 alike, normalizing `"off"` to `"none"` and validating tiers and `[0, 0.99]`
 numeric efforts (`ChatFormatter::normalize_tokenize_effort`,
 `ChatFormatter::validate_chat_effort`, and `ChatFormatter::validate_metadata_flags`
-expose the same front-door validators to hosts). Narrow model hooks
-(`ModelReasoningHooks`) handle model-specific rules for `minimax_m3_vl`,
-`gpt_oss`, and `gigachat4`. Explicit model renderers decline assistant
-`thinking`/`reasoning` content parts with `TemplateError::NeedsRenderFallback`
-so thinking history is never silently dropped. The SGLang additions hook in as follows:
+expose the same front-door validators to hosts). Generic `JinjaTemplate`
+rendering folds assistant `thinking`/`reasoning` content parts into
+`reasoning_content` (including empty strings via `Option<String>`), rejects
+malformed or non-assistant thinking parts with 400 (`TemplateError::Renderer`),
+declines tokenization kwargs (`TokenizationKwargMode::Decline`) and
+`-0`/Python-divergent floats, and applies narrow model hooks
+(`ModelReasoningHooks`) for `minimax_m3_vl`, `gpt_oss`, and `gigachat4`.
+Explicit model renderers decline assistant `thinking`/`reasoning` content parts
+with `TemplateError::NeedsRenderFallback` so thinking history is never silently
+dropped. The SGLang additions hook in as follows:
 
 | Code | Mirrors | Hook |
 |---|---|---|
 | `thinking.rs`, `thinking/default_filters.rs` | `parser/template_detection.py` | Reads the Jinja template's thinking toggle and its default (`detect_reasoning_mode`, `legacy_template_toggle`, `preprocess_hf_jinja`, and AST-based guarded default-assignment inspection); `resolve_thinking` writes that default into the kwargs before rendering. |
-| `template.rs` | `entrypoints/openai/serving_chat.py`, `parser/jinja_template_utils.py` | Shared `TemplateArgs` and `template_reasoning_args`, trailing-assistant continuation handling, and legacy reasoning prefix checks. |
+| `template.rs` | `entrypoints/openai/serving_chat.py`, `parser/jinja_template_utils.py` | Strict generic HuggingFace Jinja rendering (`JinjaTemplate`), shared `TemplateArgs` and `template_reasoning_args`, folded assistant thinking parts, trailing-assistant continuation handling, and legacy reasoning prefix checks. |
 | `legacy/` | `parser/conversation.py`, `parser/reasoning_parser.py` | Replaces Dynamo: a native port of `Conversation.get_prompt()`, built-in templates, model-path inference, and `PrefixPolicy` checkpoint-assisted reasoning prefix detection for `--reasoning-parser`. |
 | `models/beam.rs` | `entrypoints/openai/serving_chat.py`, `parser/beam.py`, `parser/response_template.py`, `parser/template_detection.py` (`_is_beam`), `function_call/beam_detector.py` | Picked by the template (`<|channel|>` + `<rfl:parameter`). Validates `tool_choice`, `reasoning_effort`, and `chat_template_kwargs`, preserves Beam-1.0 messages (including `root` and `latest_reminder` roles, name-only tool results, and parsed tool arguments), and renders with Dynamo's Jinja formatter. Media, `-0` in tool arguments or schemas, tool arguments nested beyond serde_json's recursion limit, and `bos_token`/`eos_token`/`unk_token` kwargs are left to the engine. |
 | `models/deepseek_v4.rs` | `entrypoints/openai/serving_deepseek_recipe.py`, `parser/deepseek_recipe_renderer.py` | Replaces the OAI formatter. It applies SGLang's request semantics (thinking, request and default effort, the env effort, V4.1 numeric budgets, the final assistant turn, `task`, the handler's tool dumps) around deepseek-recipe's Chat Completions conversion and V4 / V4.1 encodings. Media is left to the engine. |
 | `models/pydantic_dump.rs` | `protocol.py`, `serving_chat.py` (`_validate_request`) | Shared Draft 2020-12 tool `parameters` schema validation (with zero-clone fast path and configurable regex policy), `tool_choice` and declaration checks, and the message (`engine_message`), tool-call, and `Tool.model_dump()` dumps shared across `TemplateArgs` and explicit model renderers. |
 | `models/schema_types.rs` | `function_call/utils.py` (`normalize_json_schema_types`) | Normalizes DB/ORM tool JSON Schema `type` aliases (e.g. `varchar`, `Int32`, `bool`, `list[str]`) and checks whether normalization is needed (`needs_type_normalization`) for the zero-clone validation fast path. |
-| `models/template_context.rs` | `serving_chat.py` (`_apply_jinja_template`) | Shared Jinja kwargs validation (`validate_jinja_kwargs`, `prepare_model_jinja_args`), tool dumps (`template_tools`), text/number checks (`has_negative_zero`, `prints_unlike_python`), `render_model_jinja`, and `preserve_messages` so Dynamo's rewrites never reach preserved templates; `models/mod.rs` also hosts narrow `ModelReasoningHooks`. |
+| `models/template_context.rs` | `serving_chat.py` (`_apply_jinja_template`) | Shared Jinja kwargs validation (`TokenizationKwargMode`, `validate_jinja_kwargs`, `prepare_model_jinja_args`), tool dumps (`template_tools`), text/number checks (`has_negative_zero`, `prints_unlike_python`), `render_model_jinja`, and `preserve_messages` / `preserve_jinja_context` so Dynamo's rewrites never reach preserved templates; `models/mod.rs` also hosts narrow `ModelReasoningHooks`. |
 | `models/glm53.rs` | `serving_chat.py` (`_process_messages`, `_apply_jinja_template`), `template_detection.py` | Picked by the template (`_is_glm53`). Builds the template context SGLang builds (message and tool dumps, parsed tool arguments, kwargs over the effort, server defaults), then renders it with Dynamo's Jinja formatter, text parts concatenated as the template does. Media, a `chat_template` kwarg, `-0` and U+001C..U+001F in assistant content are left to the engine. |
 | `models/kimi_k25.rs` | the Kimi K2.5 checkpoint's tool encoder | Adds `tools_ts_str` (TypeScript tool declarations) to the kwargs before the Jinja render. |
 | `models/kimi_k3.rs` | `serving_chat.py` (`_prepare_kimi_k3_messages`, `_encode_messages`), the checkpoint's `encoding_k3.py` | Replaces the OAI formatter's request handling. It prepares the messages, tools, thinking effort, `tool_choice` and `response_format` as SGLang does, then calls Dynamo's `KimiK3Formatter`. Shapes Dynamo renders differently are left to the engine. |
@@ -276,8 +282,9 @@ add a model, follow the
 [`processor-model-parity`](../../.agents/skills/processor-model-parity/SKILL.md)
 skill.
 `legacy-bos.json` includes an offline tokenizer (`tests/fixtures/tiny-chat/`)
-and full expected IDs; pinned Kimi K3 cases additionally exercise the real
-checkpoint tokenizer (`tests/scripts/cache_chat_tokenizers.sh`).
+and full expected IDs; `qwen3.5-9b.json` exercises generic strict `JinjaTemplate`
+rendering; pinned Kimi K3 and Qwen3.5 cases additionally exercise real
+checkpoint tokenizers (`tests/scripts/cache_chat_tokenizers.sh`).
 `tests/fixtures/selection_parity.json` (generated by
 `tests/scripts/generate_selection_parity.py`, verified by
 `tests/selection_parity.rs`) records Python prompts and token IDs for checkpoint

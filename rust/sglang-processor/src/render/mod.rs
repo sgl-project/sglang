@@ -40,7 +40,7 @@ pub(crate) use self::models::{
     deepseek_v4_task,
 };
 pub use self::selection::{ChatFormatterOptions, select_chat_formatter};
-pub use self::template::TemplateArgs;
+pub use self::template::{JinjaTemplate, TemplateArgs};
 use self::thinking::ThinkingPolicy;
 pub use self::thinking::ThinkingTemplates;
 pub use crate::reasoning::{requested_effort, requested_thinking};
@@ -79,11 +79,12 @@ pub enum ChatFormatter {
         /// The template's own errors for a developer turn, which Dynamo would
         /// render as a system turn instead.
         developer_errors: DeveloperErrors,
-        /// Preserved text-part flattening flag for HuggingFace compatibility
-        /// rendering (true when the template uses the string content format).
+        jinja: Option<JinjaTemplate>,
+        /// Preserved text-part flattening flag when strict Jinja rendering is
+        /// disabled (true when the template uses the string content format).
         compat_flatten_text_parts: bool,
-        /// Preserved `flattens_tool_content()` hook for HuggingFace compatibility
-        /// rendering so models like GigaChat4 keep tool text part lists.
+        /// Preserved `flattens_tool_content()` hook when strict Jinja rendering
+        /// is disabled so models like GigaChat4 keep tool text part lists.
         compat_flatten_tool_content: bool,
         /// Whether `--reasoning-parser` uses a response template (`beam` / `response_template`).
         response_template_parser: bool,
@@ -273,11 +274,12 @@ impl ChatFormatter {
     /// Validates effective tool declarations, Draft 2020-12 tool `parameters`
     /// schemas (declining unverified schema regexes), and `tool_choice` before
     /// dispatching; callers that need full chat-field validation first can use
-    /// [`Self::validate_chat_input`]. Beam, DeepSeek-V4, V4.1, GLM-5.3,
-    /// Kimi K3, Legacy, MiniMax-M3, Qwen3.8 and StepFun render this way;
-    /// `HuggingFace` and Kimi K2.5 decline with
-    /// [`TemplateError::NeedsRenderFallback`] and use [`Self::render_prompt`]
-    /// or [`Self::render_template`].
+    /// [`Self::validate_chat_input`]. Generic HuggingFace Jinja templates
+    /// (`HuggingFace { jinja: Some(_), .. }`), Beam, DeepSeek-V4, V4.1,
+    /// GLM-5.3, Kimi K3, Legacy, MiniMax-M3, Qwen3.8 and StepFun render this
+    /// way; downgraded/native `HuggingFace { jinja: None, .. }` and Kimi K2.5
+    /// decline with [`TemplateError::NeedsRenderFallback`] and use
+    /// [`Self::render_prompt`] or [`Self::render_template`].
     pub fn render_request(
         &self,
         request: Value,
@@ -287,7 +289,7 @@ impl ChatFormatter {
         if let Some(messages) = request["messages"].as_array()
             && !matches!(
                 self,
-                ChatFormatter::HuggingFace { .. } | ChatFormatter::KimiK25 { .. }
+                ChatFormatter::HuggingFace { jinja: None, .. } | ChatFormatter::KimiK25 { .. }
             )
         {
             self::models::validate_tools_only(&request, messages, false)?;
@@ -354,6 +356,13 @@ impl ChatFormatter {
                 default_kwargs,
             )
             .map(text),
+            ChatFormatter::HuggingFace {
+                formatter,
+                jinja: Some(jinja),
+                ..
+            } => jinja
+                .render(formatter, &request, default_kwargs)
+                .map_err(RenderError::from),
             ChatFormatter::Legacy(_) => {
                 return self.render_legacy_request(&request, default_kwargs);
             }

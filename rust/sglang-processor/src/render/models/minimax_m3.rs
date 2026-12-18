@@ -301,7 +301,7 @@ fn python_floats(value: &mut Value) -> Result<(), RenderError> {
 
 /// `_canonicalize_tool_message_order(sort_text_runs=True)`: each run of tool results
 /// after an assistant's tool calls, sorted into call order when the ids pair one to one.
-fn canonical_tool_order(messages: Vec<Value>) -> Vec<Value> {
+pub(super) fn canonical_tool_order(messages: Vec<Value>) -> Vec<Value> {
     let mut canonical = Vec::with_capacity(messages.len());
     let mut messages = messages.into_iter().peekable();
     while let Some(message) = messages.next() {
