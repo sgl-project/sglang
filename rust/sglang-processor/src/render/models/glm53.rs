@@ -86,11 +86,13 @@ fn template_message(message: Value) -> Result<Value, RenderError> {
     if let Some(parts) = message["content"].as_array() {
         let parts = parts
             .iter()
-            .filter(|part| !matches!(part["type"].as_str(), Some("thinking" | "reasoning")))
             .map(|part| match part["type"].as_str() {
                 Some("text") => Ok(json!({"type": "text", "text": part["text"]})),
                 Some("tool_reference") => {
                     Ok(json!({"type": "tool_reference", "name": part["name"]}))
+                }
+                Some("thinking" | "reasoning") => {
+                    Err(RenderError::Declined("thinking content parts".into()))
                 }
                 _ => Err(RenderError::Declined("GLM-5.3 media".into())),
             })
@@ -143,5 +145,24 @@ mod tests {
             formatter.unwrap(),
             ChatFormatter::HuggingFace { .. }
         ));
+    }
+
+    #[test]
+    fn off_effort_normalizes_to_none_in_model_jinja_context() {
+        let template = "[gMASK]<sop>Reasoning Effort: <tool_call><arg_key><arg_value>\
+            {{ reasoning_effort }}|{{ thinking }}";
+        let formatter =
+            ChatFormatter::from_tokenizer_config(&json!({"chat_template": template})).unwrap();
+        let request = json!({
+            "messages": [{"role": "user", "content": "Hi"}],
+            "reasoning_effort": "off",
+        });
+        let (prompt, _) = formatter
+            .render_request(request, &std::collections::HashMap::new())
+            .unwrap();
+        assert_eq!(
+            prompt.into_text(),
+            "[gMASK]<sop>Reasoning Effort: <tool_call><arg_key><arg_value>none|False"
+        );
     }
 }

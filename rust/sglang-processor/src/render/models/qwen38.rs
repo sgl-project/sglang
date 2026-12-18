@@ -13,10 +13,8 @@ use super::template_context::{
     decline_reserved_kwargs, join_text_parts, prepare_model_jinja_args, prints_unlike_python,
     render_model_jinja, template_tools,
 };
+use crate::chat_protocol::is_media_part_type;
 use crate::render::RenderError;
-
-const MEDIA_PARTS: &[&str] = &["image_url", "video_url", "audio_url", "input_audio"];
-
 /// What the template raises on a developer turn, which Dynamo would fold into
 /// the system turn.
 pub(crate) const DEVELOPER_ERROR: &str = "Unexpected message role.";
@@ -102,9 +100,15 @@ fn template_message(message: Value, content_parts: bool) -> Result<Value, Render
     };
     if parts
         .iter()
-        .any(|part| MEDIA_PARTS.contains(&part["type"].as_str().unwrap_or_default()))
+        .any(|part| part["type"].as_str().is_some_and(is_media_part_type))
     {
         return Err(RenderError::Declined("Qwen3.8 media".into()));
+    }
+    if parts
+        .iter()
+        .any(|part| matches!(part["type"].as_str(), Some("thinking" | "reasoning")))
+    {
+        return Err(RenderError::Declined("thinking content parts".into()));
     }
     // Strings keep only text parts, parts lists also tool references; strings and a
     // tool result's text parts join with spaces.

@@ -16,9 +16,9 @@ use super::template_context::{
 };
 use crate::chat_protocol::is_media_part_type;
 use crate::py::{py_truthy, python_float, python_json_compact};
+use crate::reasoning::normalized_request_effort;
 use crate::render::RenderError;
 use crate::render::media::MediaRef;
-use crate::render::reasoning::requested_effort;
 
 /// `serving_chat._M3_THINKING_TYPES`.
 const THINKING_TYPES: &[&str] = &["adaptive", "enabled", "disabled"];
@@ -163,10 +163,13 @@ fn validate(request: &Value, messages: &[Value]) -> Result<(), String> {
     }
     // The request's own effort (`reasoning_effort`, or the kwargs one when that is
     // unset) must be in the enum; a server default outside it is dropped instead.
-    let effort = requested_effort(request)
-        .or_else(|| request["chat_template_kwargs"].get("reasoning_effort"))
-        .filter(|effort| !effort.is_null());
-    if let Some(effort) = effort.filter(|effort| {
+    let effort = normalized_request_effort(request)?.or_else(|| {
+        request["chat_template_kwargs"]
+            .get("reasoning_effort")
+            .filter(|effort| !effort.is_null())
+            .cloned()
+    });
+    if let Some(effort) = effort.as_ref().filter(|effort| {
         !effort
             .as_str()
             .is_some_and(|effort| REASONING_EFFORTS.contains(&effort))
@@ -735,5 +738,41 @@ mod tests {
             render_images(&formatter, in_a_tool),
             Err(TemplateError::NeedsRenderFallback { .. })
         ));
+    }
+
+    #[test]
+    fn off_effort_normalizes_to_none_before_validation() {
+        let formatter = checkpoint("{{ messages[0].content }}");
+        for request in [
+            json!({"messages": [{"role": "user", "content": "Hi"}], "reasoning_effort": "off"}),
+            json!({"messages": [{"role": "user", "content": "Hi"}], "reasoning": {"effort": "off"}}),
+            json!({"messages": [{"role": "user", "content": "Hi"}], "thinking": {"type": "enabled", "effort": "off"}}),
+        ] {
+            match render(&formatter, request.clone()) {
+                Err(TemplateError::Renderer { message }) => {
+                    assert!(
+                        message.contains("got 'none'."),
+                        "{request}: expected normalized 'none' in error, got: {message}"
+                    );
+                }
+                other => panic!("{request}: expected Renderer error, got {other:?}"),
+            }
+        }
+        let numeric =
+            json!({"messages": [{"role": "user", "content": "Hi"}], "reasoning_effort": "0.5"});
+        match render(&formatter, numeric) {
+            Err(TemplateError::Renderer { message }) => {
+                assert!(message.contains("got 0.5."), "{message}");
+            }
+            other => panic!("expected numeric effort error, got {other:?}"),
+        }
+        let bogus =
+            json!({"messages": [{"role": "user", "content": "Hi"}], "reasoning_effort": "bogus"});
+        match render(&formatter, bogus) {
+            Err(TemplateError::Renderer { message }) => {
+                assert!(message.contains("invalid reasoning effort"), "{message}");
+            }
+            other => panic!("expected invalid effort error, got {other:?}"),
+        }
     }
 }
