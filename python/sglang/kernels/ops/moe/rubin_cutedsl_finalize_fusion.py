@@ -207,7 +207,6 @@ class Sm107BlockScaledContiguousGroupedGemmFinalizeFusionKernel:
         # row_local_sync (unfused store): each epilogue thread writes and copies only its own sC row, so its own
         # wait_group.read(0) already orders the next tile's write of that row; the 4-warp barrier is dropped.
         self.row_local_sync = row_local_sync
-        assert not (row_local_sync and use_fused_finalize)
         # tile256_meta: 128-row tiles over moe_sort(tile_tokens_dim=256) metadata. Tile v reads unit v // 2's
         # expert and row limit and is skipped when it starts at or past that limit (the empty half of a unit).
         self.tile256_meta = tile256_meta
@@ -226,8 +225,9 @@ class Sm107BlockScaledContiguousGroupedGemmFinalizeFusionKernel:
         self.store_warp = int(store_warp)
         assert self.store_warp in (0, 1, 2, 4)
         assert not store_warp or (row_local_sync and early_idx and c_stages == 2)
-        assert c_stages in (1, 2) and (c_stages == 1 or (row_local_sync and not use_fused_finalize))
-        assert not early_idx or not use_fused_finalize
+        # PKERN5: the fused BF16 reduce takes the same row-local / early-index / 2-stage / store-warp path (the
+        # reduce replaces the row copy; per-row values unchanged).
+        assert c_stages in (1, 2) and (c_stages == 1 or row_local_sync)
         assert not early_idx or mma_tiler[0] // (2 if mma_inst_shape[0] == 256 else 1) == 128, "one row per thread"
         # B (the weights) in trtllm-gen's shuffle_matrix_a row order (epilogue_tile_m 128): B row 32b + 8 * (i % 4)
         # + i // 4 is output column 32b + i. The epilogue puts the columns back in order; the mainloop is unchanged.
@@ -1680,7 +1680,10 @@ class Sm107BlockScaledContiguousGroupedGemmFinalizeFusionKernel:
                     # Compute row indices for this m-iteration
                     # Each thread handles row: tile_m_start + m_iter_idx * 128 + epi_tidx
                     permuted_row = tile_m_start + m_iter_idx * 128 + epi_tidx
-                    expanded_idx = permuted_idx_to_expanded_idx[permuted_row]
+                    if cutlass.const_expr(self.early_idx):
+                        expanded_idx = pre_e
+                    else:
+                        expanded_idx = permuted_idx_to_expanded_idx[permuted_row]
                     is_valid_row = permuted_row < tile_info[4]
 
                     # Compute token info and scaled alpha for this row
@@ -1762,7 +1765,7 @@ class Sm107BlockScaledContiguousGroupedGemmFinalizeFusionKernel:
                             elif cutlass.const_expr(self.c_dtype == cutlass.BFloat16):
                                 blk_reduce_bf16(
                                     scatter_out_offset,
-                                    sC[sC_row, None, 0],
+                                    sC[sC_row, None, cst],
                                     cutlass.Int32(self.copy_size),
                                 )
                             elif cutlass.const_expr(self.c_dtype == cutlass.Float32):
@@ -1828,11 +1831,18 @@ class Sm107BlockScaledContiguousGroupedGemmFinalizeFusionKernel:
                         for j in cutlass.range_constexpr(rpt):
                             e = sIdx[ss * 128 + lane + rstep * j]
                             if e >= 0:
-                                blk_copy(
-                                    cute.domain_offset((e, cn, 0), c),
-                                    sC[lane + rstep * j, None, ss],
-                                    cutlass.Int32(self.copy_size),
-                                )
+                                if cutlass.const_expr(self.use_fused_finalize):
+                                    blk_reduce_bf16(
+                                        cute.domain_offset((e // self.topK, cn, 0), c),
+                                        sC[lane + rstep * j, None, ss],
+                                        cutlass.Int32(self.copy_size),
+                                    )
+                                else:
+                                    blk_copy(
+                                        cute.domain_offset((e, cn, 0), c),
+                                        sC[lane + rstep * j, None, ss],
+                                        cutlass.Int32(self.copy_size),
+                                    )
                     cute.arch.cp_async_bulk_commit_group()
                     cute.arch.cp_async_bulk_wait_group(0, read=True)
                     sw_pipeline.consumer_release(sw_w)
