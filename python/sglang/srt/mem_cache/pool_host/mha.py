@@ -39,6 +39,7 @@ from sglang.kernels.ops.kvcache.hicache import (
     use_hicache_tma_kernel,
 )
 from sglang.srt.environ import envs
+from sglang.srt.layers.dcp.layout import maybe_dcp_kernel_indices
 from sglang.srt.mem_cache.device_pool_info import (
     IndexKeyBufferInfo,
     IndexKeyLayout,
@@ -225,6 +226,8 @@ class MHATokenToKVPoolHost(HostKVCache):
         page_unified_layout: PageUnifiedLayout | None = None,
         host_token_capacity: int | None = None,
         io_backend: str = "kernel",
+        dcp_size: int = 1,
+        dcp_rank: int = 0,
     ):
         self.io_backend = io_backend
         if _is_xpu:
@@ -307,6 +310,8 @@ class MHATokenToKVPoolHost(HostKVCache):
             allocator_type=allocator_type,
             pool_label=pool_label,
             host_token_capacity=host_token_capacity,
+            dcp_size=dcp_size,
+            dcp_rank=dcp_rank,
         )
         # HND host pages hold device page bytes: key them apart from NHD in L3.
         if buffer_info.buffers.layout == KVBufferLayout.HND:
@@ -568,6 +573,14 @@ class MHATokenToKVPoolHost(HostKVCache):
     ):
         if not is_draft and not 0 <= layer_id < self.target_layer_num:
             return
+        host_indices = maybe_dcp_kernel_indices(
+            host_indices, self.dcp_size, self.dcp_rank
+        )
+        device_indices = maybe_dcp_kernel_indices(
+            device_indices, self.dcp_size, self.dcp_rank
+        )
+        if host_indices.numel() == 0:
+            return
         host_layer_id = layer_id
 
         if io_backend != "kernel_ascend":
@@ -732,6 +745,14 @@ class MHATokenToKVPoolHost(HostKVCache):
     def backup_from_device_all_layer(
         self, device_pool, host_indices, device_indices, io_backend
     ):
+        host_indices = maybe_dcp_kernel_indices(
+            host_indices, self.dcp_size, self.dcp_rank
+        )
+        device_indices = maybe_dcp_kernel_indices(
+            device_indices, self.dcp_size, self.dcp_rank
+        )
+        if host_indices.numel() == 0:
+            return
         if io_backend == "kernel_ascend":
             # NPU pools use contiguous multi-layer tensors and intentionally do
             # not build the CUDA-style k_data_ptrs/v_data_ptrs arrays.
