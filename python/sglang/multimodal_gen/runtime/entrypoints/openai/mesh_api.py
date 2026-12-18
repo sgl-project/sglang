@@ -1,10 +1,12 @@
 import asyncio
 import os
 import time
-from typing import Any, Dict, List, Literal, Optional
+from contextlib import ExitStack
+from typing import Annotated, Any, Dict, List, Literal, Optional
 
 from fastapi import (
     APIRouter,
+    Depends,
     File,
     Form,
     HTTPException,
@@ -33,11 +35,15 @@ from sglang.multimodal_gen.runtime.entrypoints.openai.utils import (
     process_generation_batch,
     save_first_input_image,
     save_image_to_path,
+    temp_dir_if_disabled,
 )
 from sglang.multimodal_gen.runtime.entrypoints.utils import prepare_request
 from sglang.multimodal_gen.runtime.pipelines_core.schedule_batch import Req
 from sglang.multimodal_gen.runtime.server_args import get_global_server_args
-from sglang.multimodal_gen.runtime.utils.logging_utils import init_logger
+from sglang.multimodal_gen.runtime.utils.logging_utils import (
+    init_logger,
+    log_generation_failure,
+)
 
 logger = init_logger(__name__)
 router = APIRouter(prefix="/v1/meshes", tags=["meshes"])
@@ -83,9 +89,7 @@ def _build_sampling_params_from_request(
     )
 
 
-def _mesh_job_from_sampling(
-    request_id: str, req: MeshGenerationsRequest, sampling: SamplingParams
-) -> Dict[str, Any]:
+def _queued_job(request_id: str, req: MeshGenerationsRequest) -> Dict[str, Any]:
     return {
         "id": request_id,
         "object": "mesh",
@@ -94,11 +98,12 @@ def _mesh_job_from_sampling(
         "progress": 0,
         "created_at": int(time.time()),
         "format": _normalize_format(req.output_format),
-        "file_path": os.path.abspath(sampling.output_file_path()),
     }
 
 
-async def _dispatch_job_async(job_id: str, batch: Req) -> None:
+async def _dispatch_job_async(
+    job_id: str, batch: Req, *, output_persistent: bool = True
+) -> None:
     from sglang.multimodal_gen.runtime.scheduler_client import async_scheduler_client
 
     try:
@@ -110,6 +115,8 @@ async def _dispatch_job_async(job_id: str, batch: Req) -> None:
         file_size = os.path.getsize(save_file_path)
 
         cloud_url = await cloud_storage.upload_and_cleanup(save_file_path)
+        if not output_persistent and not cloud_url:
+            raise RuntimeError("Mesh output was not published")
 
         update_fields: Dict[str, Any] = {
             "status": "completed",
@@ -124,12 +131,12 @@ async def _dispatch_job_async(job_id: str, batch: Req) -> None:
         )
         await MESH_STORE.update_fields(job_id, update_fields)
     except Exception as e:
-        logger.exception("Mesh job %s failed", job_id)
+        log_generation_failure(logger, "Mesh", job_id, e)
         await MESH_STORE.update_fields(
             job_id,
             {
                 "status": "failed",
-                "error": {"message": str(e)},
+                "error": {"message": "Mesh generation failed"},
                 "file_path": None,
                 "url": None,
                 "file_size_bytes": None,
@@ -137,9 +144,15 @@ async def _dispatch_job_async(job_id: str, batch: Req) -> None:
         )
 
 
+async def _mesh_resources():
+    with ExitStack() as resources:
+        yield resources
+
+
 @router.post("", response_model=MeshResponse)
 async def create_mesh(
     request: Request,
+    resources: Annotated[ExitStack, Depends(_mesh_resources)],
     image: Optional[List[UploadFile]] = File(None),
     image_array: Optional[List[UploadFile]] = File(None, alias="image[]"),
     url: Optional[List[str]] = Form(None),
@@ -156,6 +169,14 @@ async def create_mesh(
     content_type = request.headers.get("content-type", "").lower()
     request_id = generate_request_id()
     server_args = get_global_server_args()
+    output_persistent = server_args.output_path is not None
+    if not output_persistent and not cloud_storage.is_enabled():
+        raise HTTPException(
+            400, "Mesh output requires an output directory or object storage"
+        )
+    uploads_dir = resources.enter_context(
+        temp_dir_if_disabled(server_args.input_save_path)
+    )
 
     input_path = None
 
@@ -170,7 +191,6 @@ async def create_mesh(
                 detail="Field 'image' or 'url' is required for mesh generation",
             )
 
-        uploads_dir = os.path.join("outputs", "uploads")
         try:
             input_path = await save_first_input_image(
                 image_list, request_id, uploads_dir
@@ -202,8 +222,6 @@ async def create_mesh(
 
             if payload.get("input_image"):
                 img_src = payload.pop("input_image")
-                uploads_dir = os.path.join("outputs", "uploads")
-                os.makedirs(uploads_dir, exist_ok=True)
                 input_path = await save_image_to_path(
                     img_src,
                     os.path.join(uploads_dir, f"{request_id}_input_image"),
@@ -229,14 +247,22 @@ async def create_mesh(
         # this route builds its params through the same `SamplingParams` validation,
         # so it must not surface the same input as a 500.
         raise HTTPException(status_code=400, detail=str(exc)) from exc
+    sampling_params.output_path = resources.enter_context(
+        temp_dir_if_disabled(server_args.output_path)
+    )
     batch = prepare_request(
         server_args=server_args,
         sampling_params=sampling_params,
     )
 
-    job = _mesh_job_from_sampling(request_id, req, sampling_params)
+    job = _queued_job(request_id, req)
     await MESH_STORE.upsert(request_id, job)
-    asyncio.create_task(_dispatch_job_async(request_id, batch))
+    task = asyncio.create_task(
+        _dispatch_job_async(request_id, batch, output_persistent=output_persistent)
+    )
+    # Ownership passes to the job, even if it is cancelled before its first await.
+    owned = resources.pop_all()
+    task.add_done_callback(lambda _: owned.close())
     return MeshResponse(**job)
 
 

@@ -1,13 +1,19 @@
 import os
 import unittest
 from types import SimpleNamespace
+from unittest.mock import patch
 
 import torch
 
-from sglang.test.ci.ci_register import register_cpu_ci, register_cuda_ci
+from sglang.test.ci.ci_register import (
+    register_amd_ci,
+    register_cpu_ci,
+    register_cuda_ci,
+)
 
 register_cuda_ci(est_time=10, stage="base-b", runner_config="1-gpu-small")
-register_cpu_ci(est_time=10, suite="base-a-test-cpu")
+register_cpu_ci(est_time=3, suite="base-a-test-cpu")
+register_amd_ci(est_time=15, stage="base-b", runner_config="1-gpu-small-amd")
 
 _TRITON_OK = torch.cuda.is_available() or os.environ.get("TRITON_INTERPRET") == "1"
 
@@ -107,6 +113,7 @@ class TestDraftSamplerVerifyIds(unittest.TestCase):
     """The folded draft tail writes [anchor | draft tokens], as the eager concat."""
 
     def test_tail_writes_verify_ids(self):
+        from sglang.srt.speculative.dspark_components.dspark_draft import DraftParams
         from sglang.srt.speculative.dspark_components.dspark_draft_sampler import (
             DsparkDraftSampler,
         )
@@ -119,6 +126,17 @@ class TestDraftSamplerVerifyIds(unittest.TestCase):
         s.verify_ids = torch.full((max_bs, gamma + 1), -1, dtype=torch.int64)
         s.confidence_out = None
         s.acceptance_estimator = None
+        s.sampling_params_table = SimpleNamespace(
+            values=torch.zeros(0),  # a CPU table keeps the eager resolve path
+            temperatures=lambda slots: torch.ones(slots.shape[0]),
+            top_ks=lambda slots: torch.ones(slots.shape[0], dtype=torch.int32),
+        )
+        s._force_greedy = SimpleNamespace(flag=torch.zeros(1, dtype=torch.bool))
+        s.params = DraftParams(
+            temperatures=torch.ones(max_bs),
+            greedy_mask=torch.ones(max_bs, dtype=torch.bool),
+            step_temperatures=torch.zeros(max_bs),
+        )
         draft = torch.arange(bs * gamma, dtype=torch.int64).view(bs, gamma) + 100
 
         def step(model_hidden, anchor):
@@ -129,7 +147,11 @@ class TestDraftSamplerVerifyIds(unittest.TestCase):
             run=lambda **kw: step(kw["model_hidden"], kw["anchor_tokens"])
         )
         input_ids = torch.arange(bs * gamma, dtype=torch.int64) * 3
-        s(torch.zeros(bs * gamma, hidden), input_ids)
+        s(
+            torch.zeros(bs * gamma, hidden),
+            input_ids,
+            torch.zeros(bs, dtype=torch.int64),
+        )
         anchor = input_ids.view(bs, gamma)[:, :1]
         self.assertTrue(
             torch.equal(s.verify_ids[:bs], torch.cat([anchor, draft], dim=1))
@@ -137,120 +159,57 @@ class TestDraftSamplerVerifyIds(unittest.TestCase):
         self.assertTrue(bool((s.verify_ids[bs:] == -1).all()))
 
 
-class TestInGraphBlockAcceptLens(unittest.TestCase):
-    """The in-graph accept's block_accept_lens equals the worker's eager
-    commit_lens + cap_trim_lens."""
+class TestFusedRelayBonusGather(unittest.TestCase):
+    """_bonus_before_publish and _take_bonus_tokens gate when the bonus gather can
+    fuse into the schedule-stream seq_lens gather behind publish_ready."""
 
-    def test_matches_eager_sum(self):
-        from sglang.srt.speculative.dspark_components.dspark_verify import (
-            AcceptOuts,
-            build_accept_outs,
-        )
-        from sglang.srt.speculative.spec_tp_sync import SpecTpSyncSite
-
-        bs, gamma = 4, 5
-        tp_sync = type("S", (), {"sync": lambda self, site, t: None})()
-        kw = dict(
-            correct_len=torch.tensor([0, 2, 5, 3]),
-            bonus=torch.tensor([7, 8, 9, 10]),
-            cap_trim_lens=torch.tensor([0, 1, 0, 2], dtype=torch.int32),
-            prefix_lens=torch.tensor([10, 20, 30, 40]),
-            draft_tokens=torch.arange(bs * gamma).view(bs, gamma),
-            gamma=gamma,
-            verify_num_draft_tokens=gamma + 1,
-            tp_sync=tp_sync,
-            sync_site=list(SpecTpSyncSite)[0],
-        )
-        eager = build_accept_outs(**kw)
-        out = AcceptOuts(
-            correct_len=torch.zeros(bs, dtype=torch.int64),
-            bonus=torch.zeros(bs, dtype=torch.int64),
-            cap_trim_lens=torch.zeros(bs, dtype=torch.int32),
-            commit_lens=torch.zeros(bs, dtype=torch.int32),
-            new_seq_lens=torch.zeros(bs, dtype=torch.int64),
-            out_tokens=torch.zeros(bs, gamma + 1, dtype=torch.int64),
-        )
-        block = torch.full((bs,), -1, dtype=torch.int32)
-        build_accept_outs(**kw, out=out, block_accept_lens_out=block)
-        expected = eager.commit_lens + eager.cap_trim_lens
-        self.assertTrue(torch.equal(block, expected.to(torch.int32)))
-
-
-class TestPostFoldRelay(unittest.TestCase):
-    """SGLANG_OPT_DSV41_DSPARK_POST_FOLD: the static verify graph scatters new seq
-    lens and bonus into slot-indexed buffers the FutureMap adopts; the host skips
-    its scatter only for the exact tensors the worker marks as relayed."""
-
-    def tearDown(self):
+    def test_bonus_before_publish_and_take_bonus_tokens(self):
         from sglang.srt.managers import overlap_utils
+        from sglang.srt.runtime_context import get_context
+        from sglang.srt.speculative.spec_info import SpeculativeAlgorithm
 
-        overlap_utils._offered_relay = None
+        device = torch.device(_device())
+        pool = SimpleNamespace(req_to_token=torch.zeros(10, 1, device=device))
+        relay = overlap_utils.FutureRelayBuffers(req_pool_size=10, device=device)
+        with patch.object(overlap_utils, "_offered_relay", relay):
+            fm = overlap_utils.FutureMap(
+                device=device,
+                spec_algo=SpeculativeAlgorithm.NONE,
+                req_to_token_pool=pool,
+            )
+        fm.publish_ready = object()
+        batch = SimpleNamespace(prefill_input_ids_cpu=None)
+        idx = torch.tensor([3, 7], device=device)
+        marked_bonus = torch.tensor([-1, -1], device=device)
 
-    def test_graph_scatter_feeds_the_adopted_future_map(self):
-        from types import SimpleNamespace
-
-        from sglang.srt.managers import overlap_utils
-        from sglang.srt.speculative.dspark_components.dspark_verify import (
-            DsparkVerifyEpilogue,
-        )
-
-        pool_size = 10
-        epi = DsparkVerifyEpilogue(
-            max_bs=4,
-            verify_num_draft_tokens=6,
-            device="cpu",
-            tp_sync=type("S", (), {"sync": lambda self, site, t: None})(),
-            commit_ctx=SimpleNamespace(
-                resolve_req_to_token=lambda: torch.zeros(pool_size, 8)
-            ),
-            post_fold=True,
-        )
-        # A warmup scatter builds and offers the relay; the FutureMap adopts it
-        # (which resets it to -1 in CI) before any live step scatters.
-        epi._scatter_future_relay(torch.tensor([0, 0, 0, 0]), 4)
-        relay = epi.future_relay
-        self.assertIs(overlap_utils._offered_relay, relay)
-
-        fm = overlap_utils.FutureMap.__new__(overlap_utils.FutureMap)
-        # Deferred relays arrive in R7; production initializes this in __init__.
-        fm._deferred_relay = None
-        fm.needs_confidence_relay = False
-        fm.spec_algo = SimpleNamespace(is_some=lambda: False, is_ngram=lambda: False)
-        fm._adopt_relay(relay)
-        self.assertTrue(relay.adopted)
-
-        epi.new_seq_lens_buf.copy_(torch.tensor([50, 60, 7, 7]))
-        epi.bonus_buf.copy_(torch.tensor([500, 600, 9, 9]))
-        # Two live rows; the padded rows index the dummy slot 0.
-        epi._scatter_future_relay(torch.tensor([3, 7, 0, 0]), 4)
-        self.assertEqual(fm.new_seq_lens_buf[[3, 7]].tolist(), [50, 60])
-        self.assertEqual(fm.output_tokens_buf[[3, 7]].tolist(), [500, 600])
-
-        # The worker-marked tensor skips the host scatter, once.
-        marked = torch.tensor([-1, -1])
-        relay.published_seq_lens = marked
-        fm.publish(torch.tensor([3, 7]), marked)
-        self.assertEqual(fm.new_seq_lens_buf[[3, 7]].tolist(), [50, 60])
-        self.assertIsNone(relay.published_seq_lens)
-        # Any other tensor (an eager accept) still scatters.
-        fm.publish(torch.tensor([3, 7]), torch.tensor([51, 61]))
-        self.assertEqual(fm.new_seq_lens_buf[[3, 7]].tolist(), [51, 61])
-
-        fm._maybe_init_forward_bufs = lambda payload: None
-        fm._maybe_init_dsa_topk_indices_buf = lambda payload: None
-        fm.need_topk = fm.need_hidden_states = False
-        fm.draft_probs_buf = fm.dsa_topk_indices_buf = None
-        marked_bonus = torch.tensor([-1, -1])
         relay.published_bonus = marked_bonus
-        fm.stash(
-            torch.tensor([3, 7]), overlap_utils.RelayPayload(bonus_tokens=marked_bonus)
-        )
-        self.assertEqual(fm.output_tokens_buf[[3, 7]].tolist(), [500, 600])
-        fm.stash(
-            torch.tensor([3, 7]),
-            overlap_utils.RelayPayload(bonus_tokens=torch.tensor([501, 601])),
-        )
-        self.assertEqual(fm.output_tokens_buf[[3, 7]].tolist(), [501, 601])
+        fm.stash(idx, overlap_utils.RelayPayload(bonus_tokens=marked_bonus))
+        self.assertTrue(fm._bonus_before_publish)
+        with get_context().override_server_args(disable_overlap_schedule=False):
+            self.assertTrue(fm._gathers_bonus_with_seq_lens(batch))
+        with get_context().override_server_args(disable_overlap_schedule=True):
+            self.assertFalse(fm._gathers_bonus_with_seq_lens(batch))
+
+        eager_bonus = torch.tensor([501, 601], device=device)
+        fm.stash(idx, overlap_utils.RelayPayload(bonus_tokens=eager_bonus))
+        self.assertFalse(fm._bonus_before_publish)
+
+        relay.published_bonus = marked_bonus
+        fm.stash(idx, overlap_utils.RelayPayload(bonus_tokens=marked_bonus))
+        self.assertTrue(fm._bonus_before_publish)
+        fm.stash_bonus_tokens(idx, torch.tensor([502, 602], device=device))
+        self.assertFalse(fm._bonus_before_publish)
+
+        pregathered = torch.tensor([999, 888], device=device)
+        fm._pregathered_bonus = (idx, pregathered)
+        self.assertIs(fm._take_bonus_tokens(idx), pregathered)
+        self.assertIsNone(fm._pregathered_bonus)
+
+        fm._pregathered_bonus = (idx, pregathered)
+        taken = fm._take_bonus_tokens(idx.clone())
+        self.assertIsNot(taken, pregathered)
+        self.assertEqual(taken.tolist(), [502, 602])
+        self.assertIsNone(fm._pregathered_bonus)
 
 
 if __name__ == "__main__":

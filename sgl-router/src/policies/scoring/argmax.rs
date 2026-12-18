@@ -52,14 +52,19 @@ impl Selector for Argmax {
             );
             band = (0..workers.len()).collect();
         }
-        let min_load = band
-            .iter()
-            .map(|&i| workers[i].router_inflight_load())
-            .min()?;
-        let tied: Vec<usize> = band
-            .into_iter()
-            .filter(|&i| workers[i].router_inflight_load() == min_load)
-            .collect();
+        // Read each load once: it changes under concurrent requests.
+        let mut min_load = usize::MAX;
+        let mut tied = Vec::new();
+        for i in band {
+            let load = workers[i].router_inflight_load();
+            if load < min_load {
+                min_load = load;
+                tied.clear();
+            }
+            if load == min_load {
+                tied.push(i);
+            }
+        }
         let k = self.rotor.fetch_add(1, Ordering::Relaxed) % tied.len();
         Some(tied[k])
     }
