@@ -435,7 +435,6 @@ def _deferring_queue(decode_reqs):
     queue._resolve_pending_reqs = MagicMock()
     queue._update_handshake_waiters = MagicMock()
     queue._uses_swa_tail_prealloc = MagicMock(return_value=False)
-    queue._uses_swa_reservation = MagicMock(return_value=False)
     queue.req_to_token_pool = MagicMock()
     queue.req_to_token_pool.available_size.return_value = 4
     queue.req_to_token_pool.holds_state_slots = False
@@ -508,83 +507,61 @@ class TestDeferredDestinationPublish(CustomTestCase):
             fill_len=4,
         )
 
-    def test_shared_preallocation_waits_for_capacity_then_transfers(self):
-        """The first ready request used to crash before the shared budget could
-        decide whether the request should wait or enter the transfer queue."""
-        decode_req = _decode_req(_PollingReceiver())
-        queue = _deferring_queue([decode_req])
-        dst = queue.transfer_queue.queue
-        allocator = queue.token_to_kv_pool_allocator
-        allocator.pools_share_memory = True
-        allocator.mamba_allocator = None
-        allocator.has_window_pool = False
-        allocator.pricing_key = lambda: capacity
-        allocator.admits = lambda demand, **kwargs: demand.full_tokens <= capacity
+    def test_prebuilt_reserve_cannot_discount_a_shared_request(self):
+        """A negative prebuilt reserve could admit a request larger than the pool."""
+        from sglang.test.unified_allocator_fixtures import build_swa_pool, largest_take
+
+        item = _decode_req(_PollingReceiver())
+        queue = _deferring_queue([item])
+        allocator = build_swa_pool()
+        queue.token_to_kv_pool_allocator = allocator
+        queue.num_reserved_decode_tokens = -2
+        queue.scheduler.last_batch = SimpleNamespace(
+            reqs=[object()], forward_mode=SimpleNamespace(is_prebuilt=lambda: True)
+        )
+        queue.tree_cache.window_evictable_size.return_value = 0
+        self.storage.retained_window_lengths = lambda: {
+            allocator.target_window_pool(): 8
+        }
 
         # Five input tokens and four requested output tokens.
-        capacity = 8
+        held = allocator.alloc(largest_take(allocator) - 8)
+        dst = queue.transfer_queue.queue
         self.assertEqual(queue.move_preallocated(dst), ([], []))
-        self.assertEqual(list(queue.queue.items()), [decode_req])
-        self.assertEqual(list(dst.items()), [])
-        self.assertIsNone(decode_req.req.kv.req_pool_idx)
+        self.assertEqual(list(queue.queue.items()), [item])
+        self.assertIsNone(item.req.kv.req_pool_idx)
 
-        capacity = 9
-        self.assertEqual(queue.move_preallocated(dst), ([decode_req], []))
-        self.assertEqual(list(queue.queue.items()), [])
-        self.assertEqual(list(dst.items()), [decode_req])
-        self.assertTrue(decode_req.awaiting_publish)
+        allocator.free(held[-1:])
+        self.assertEqual(queue.move_preallocated(dst), ([item], []))
+        self.assertEqual(list(dst.items()), [item])
 
-    def test_one_budget_per_device_candidate_across_prefix_matches(self):
-        # The middle request reboots without a radix lookup. It still needs
-        # the device take and pending restore from the first match.
-        for tail in (True, False):
-            with (
-                self.subTest(tail=tail),
-                get_disagg().override(disaggregation_decode_enable_radix_cache=True),
-            ):
-                items = [_decode_req(_PollingReceiver()) for _ in range(3)]
-                for i, item in enumerate(items):
-                    item.req.rid = str(i)
-                items[0].req.lock = object()
-                items[1].is_rebootstrap = True
-                q = _deferring_queue(items)
-                q.scheduler.enable_decode_hicache = True
-                q._uses_swa_tail_prealloc.return_value = tail
-                q.token_to_kv_pool_allocator.pools_share_memory = True
-                q.token_to_kv_pool_allocator.window_pool_names = lambda: ("swa",)
-                q._uses_swa_reservation.return_value = True
-                q._window_tails = lambda length: {"swa": length}
-                q._reclaim_prealloc_capacity = MagicMock(return_value=None)
-                q._match_prefix_and_lock = MagicMock(
-                    side_effect=[
-                        DecodePrefixMatch(torch.arange(1), 2, 0, None),
-                        DecodePrefixMatch(
-                            torch.empty(0, dtype=torch.int64), 0, 0, None
-                        ),
-                    ]
-                )
-                builds = []
+    def test_rebootstrap_respects_pending_restore(self):
+        from sglang.srt.mem_cache.allocator.token import TokenToKVPoolAllocator
 
-                def budget(*, extra_reserved_reqs=0, restore_tokens=0, **kwargs):
-                    builds.append(
-                        (
-                            q._match_prefix_and_lock.call_count,
-                            extra_reserved_reqs,
-                            restore_tokens,
-                        )
-                    )
-                    return SimpleNamespace(admits=lambda demand: True)
+        first = _decode_req(_PollingReceiver())
+        retry = _decode_req(_PollingReceiver())
+        first.req.lock = object()
+        retry.req.rid = "retry"
+        retry.is_rebootstrap = True
+        queue = _deferring_queue([first, retry])
+        queue.scheduler.enable_decode_hicache = True
+        queue.scheduler.tp_worker.is_hybrid_swa = False
+        queue.num_reserved_decode_tokens = 2
+        queue.token_to_kv_pool_allocator = TokenToKVPoolAllocator(
+            12, torch.bfloat16, "cpu", None, False
+        )
+        queue.tree_cache.evictable_size.return_value = 0
+        queue._match_prefix_and_lock = MagicMock(
+            return_value=DecodePrefixMatch(torch.arange(1), 2, 0, None)
+        )
 
-                q._admission_budget = budget
-                self.assertEqual(
-                    q.move_preallocated(q.transfer_queue.queue), (items, [])
-                )
-                # A tail uses the post-lock window state even on a lookup miss.
-                # Other shared windows keep the pre-match growth reservation.
-                self.assertEqual(
-                    builds,
-                    [(1 if tail else 0, 0, 0), (1, 1, 2), (2 if tail else 1, 2, 2)],
-                )
+        # The retry needs nine tokens beside two decode and two restore tokens.
+        dst = queue.transfer_queue.queue
+        with get_disagg().override(disaggregation_decode_enable_radix_cache=True):
+            self.assertEqual(queue.move_preallocated(dst), ([first], []))
+            self.assertEqual(list(queue.queue.items()), [retry])
+            first.hicache_restore_lock = object()
+            self.assertEqual(queue.move_preallocated(dst), ([retry], []))
 
     def test_deferred_destination_keeps_its_metadata_slot_until_published(self):
         # The transfer queue frees the metadata slot of any request it fails, so

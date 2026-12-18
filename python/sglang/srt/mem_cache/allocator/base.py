@@ -202,10 +202,8 @@ class BaseTokenToKVPoolAllocator(abc.ABC):
 
         The budgets are what the owner and each window (by sub-pool name) have
         left once decode headroom and retraction are reserved. Separate buffers
-        check each side against its own budget, which already holds what
-        ``evictable`` could free; state slots live in a pool of their own. A
-        pool cutting every side from one buffer admits on its prefill budget
-        instead (`ChainPrefillBudget.admits`).
+        include eviction credit in each budget and keep state slots in a
+        separate pool. Shared pools use `ChainPrefillBudget.admits`.
         """
         demand = demand.checked(self.window_pool_names())
         budgets = window_budget_tokens or {}

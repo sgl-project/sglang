@@ -204,8 +204,6 @@ CLIP_MAX_NEW_TOKEN = envs.SGLANG_CLIP_MAX_NEW_TOKENS_ESTIMATION.get()
 
 
 class _SeparatePoolPreallocBudget(msgspec.Struct, frozen=True):
-    """Separate pools can express their remaining capacity in tokens."""
-
     allocator: BaseTokenToKVPoolAllocator
     tree_cache: BasePrefixCache
     full_tokens: int
@@ -696,8 +694,6 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
         )
 
     def _admits_on_prefill_budget(self) -> bool:
-        """Whether the pools share one memory, so preallocations are admitted on a
-        prefill budget holding the pending work (`_admission_budget`)."""
         from sglang.srt.mem_cache.capacity import shares_memory
 
         return shares_memory(self.token_to_kv_pool_allocator)
@@ -726,10 +722,7 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
     def _prealloc_reservation_fits(
         self, demand: KVDemand, *, budget: _PreallocBudget
     ) -> bool:
-        """Check the reservation without reclaiming any rows."""
-        return budget.admits(
-            demand.checked(self.token_to_kv_pool_allocator.window_pool_names())
-        )
+        return budget.admits(demand)
 
     @capacity_decision
     def _admit_preallocation(
@@ -740,7 +733,6 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
         state_slots: int,
         budget: _PreallocBudget,
     ) -> bool:
-        """Check the full reservation, then reclaim only the rows needed now."""
         if not self._prealloc_reservation_fits(admission, budget=budget):
             return False
         allocator = self.token_to_kv_pool_allocator
@@ -903,11 +895,10 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
         extra_reserved_reqs: int = 0,
         restore_tokens: int = 0,
     ) -> _PreallocBudget:
-        """Reserve pending work once, then price it in the allocator's units."""
         allocator = self.token_to_kv_pool_allocator
         shared = self._admits_on_prefill_budget()
         n_active = self._active_req_count(extra_reserved_reqs)
-        active = self._active_reserved_tokens(n_active)
+        active = self.num_reserved_decode_tokens * n_active
         single = self._need_space_for_single_req(retractable_tokens)
         prebuilt_n = self._prebuilt_req_count()
         retracted, retracted_windows = (
@@ -950,13 +941,11 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
                 )
 
         if shared:
-            # A fresh budget starts at zero. Floor only the combined holds
-            # so a negative reserve cannot discount the candidate's demand.
+            # Floor the sum so a negative hold cannot discount the next request.
             budget = create_prefill_budget(allocator, self.tree_cache)
             budget.hold_at_least(pending, pending_windows)
             return budget
 
-        # Separate pools subtract the signed holds from their own limits.
         return _SeparatePoolPreallocBudget(
             allocator,
             self.tree_cache,
@@ -971,7 +960,6 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
     def _separate_pool_full_capacity(self) -> int:
         allocator = self.token_to_kv_pool_allocator
         if self.scheduler.enable_hisparse:
-            # HiSparse takes logical indices only.
             logical = allocator.logical_attn_allocator
             if self._uses_swa_tail_prealloc() and hasattr(
                 logical, "full_available_size"
@@ -1435,12 +1423,7 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
             reserved=True,
             state_slots=self._state_slots(req, DemandPurpose.CEILING),
         )
-        if self._admits_on_prefill_budget():
-            ceiling_fits = allocator.admits(
-                demand.checked(allocator.window_pool_names()), empty_pool=True
-            )
-        else:
-            ceiling_fits = allocator.prealloc_ceiling_fits(demand)
+        ceiling_fits = allocator.prealloc_ceiling_fits(demand)
         if ceiling_fits is False:
             message = (
                 f"Request {req.rid} exceeds the unified KV byte budget: "
@@ -1955,9 +1938,8 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
                 get_disagg().disaggregation_decode_enable_radix_cache
                 and not decode_req.is_rebootstrap
             )
-            # A prefix lock changes separate-pool limits and SWA tail holds.
-            # Other shared windows keep their pre-match growth reservation
-            # and read live eviction credit when checking the candidate.
+            # Price separate pools and SWA tails after locking the prefix.
+            # Other shared pools read live eviction credit at admission.
             if use_decode_radix_cache and (
                 uses_swa_tail_prealloc or not self._admits_on_prefill_budget()
             ):
@@ -2118,8 +2100,7 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
                 self._reset_window_floors(decode_req.req)
             decode_req.prefix_match = prefix_match
             hisparse_req_budget -= 1
-            # The next device candidate must see the rounded take and any
-            # new restore debt. It may also lock a prefix before pricing.
+            # The next candidate must account for page rounding and pending restores.
             budget = None
             if prefix_match is not None:
                 reserved_restore_tokens += prefix_match.restore_token_count
@@ -2977,25 +2958,15 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
             stats.retracted_tokens = (full_tokens, window_tokens)
         return full_tokens, window_tokens
 
-    def _active_reserved_tokens(
-        self, n_active: Optional[int] = None, extra_reserved_reqs: int = 0
-    ) -> int:
-        if n_active is None:
-            n_active = self._active_req_count(extra_reserved_reqs)
-        return self.num_reserved_decode_tokens * n_active
-
     def _prebuilt_req_count(self) -> int:
-        """The requests of a prebuilt extend that just finished: if
-        `move_preallocated` runs next, that batch is in no queue."""
+        # A just-finished prebuilt batch is temporarily absent from every queue.
         last_batch = self.scheduler.last_batch
         if last_batch and last_batch.forward_mode.is_prebuilt():
             return len(last_batch.reqs)
         return 0
 
     def _window_evictable_size(self, name: str) -> int:
-        """Window ``name``'s evictable tokens, as decode headroom counts them."""
-        # Per-request window ring: cached prefixes still report evictable
-        # window tokens, but evicting them frees no ring space.
+        # Evicting cached prefixes frees no space in per-request rings.
         if is_swa_req_ring(self.token_to_kv_pool_allocator):
             return 0
         return self.tree_cache.window_evictable_size(name)
@@ -3008,10 +2979,7 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
         reserved_tokens: int,
         prebuilt_n: int,
     ) -> Tuple[int, int]:
-        """What a window retaining ``window_size`` tokens and holding ``used``
-        reserves for the active requests' decode and a just-prebuilt batch's."""
-        # A window stops growing once a request's footprint reaches its
-        # retained length: cap the linear reservation by that headroom.
+        # A request stops growing its window once it reaches the retained length.
         reserved = min(reserved_tokens, max(0, n_active * window_size - used))
         prebuilt_reserved = min(
             self.num_reserved_decode_tokens * prebuilt_n,
@@ -3024,8 +2992,6 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
         need_single_req: int,
         retractable_window_tokens: Optional[Dict[str, int]],
     ) -> Dict[str, int]:
-        """What each window sub-pool keeps free so a running request can
-        finish, by name (`_need_space_for_single_req`)."""
         names = self.token_to_kv_pool_allocator.window_pool_names()
         running = self.scheduler.running_batch.reqs
         if retractable_window_tokens is None or not running:

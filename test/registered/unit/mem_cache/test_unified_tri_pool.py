@@ -29,7 +29,11 @@ from sglang.srt.managers.scheduler_components.pool_stats_observer import (
     kv_mamba_slots,
 )
 from sglang.srt.mem_cache.base_prefix_cache import evictable_by_sub_pool
-from sglang.srt.mem_cache.capacity import check_decode_capacity, create_prefill_budget
+from sglang.srt.mem_cache.capacity import (
+    admit_preallocation,
+    check_decode_capacity,
+    create_prefill_budget,
+)
 from sglang.srt.mem_cache.kv.alloc.band import FloatBand
 from sglang.srt.mem_cache.kv.alloc.chain import (
     ChainAllocator,
@@ -1545,14 +1549,27 @@ class TestPreallocIsPricedOnTheSharedGrid(_PoolTestCase):
             window_reprefill_tail_tokens=lambda: 0,
         )
 
-    def _fits_beside(self, allocator, demand, full_held=0, window_held=0):
-        """Whether ``demand`` is admitted on a budget holding back
-        ``full_held`` and ``window_held`` tokens for other work."""
+    def test_shared_pool_rejects_scalar_preallocation(self):
+        """A fitting take must not bypass joint admission of a larger reservation."""
+        _, allocator, _, _ = self._build()
+        tree = self._empty_tree()
+        page = allocator.page_size
+        take = token_demand(allocator, page, page)
+        admission = token_demand(allocator, allocator.size_full + page, page)
+        limits = dict(evictable={}, full_budget_tokens=admission.full_tokens)
+        with self.assertRaises(TypeError):
+            allocator.prealloc_fits(admission, **limits)
+        with self.assertRaises(TypeError):
+            admit_preallocation(tree, allocator, admission, take, **limits)
+
+    def test_pending_holds_cannot_mask_invalid_demand(self):
+        _, allocator, _, _ = self._build()
         budget = create_prefill_budget(allocator, self._empty_tree())
-        budget.commit(
-            KVDemand(full_held, {allocator.target_window_pool(): window_held})
-        )
-        return budget.admits(demand)
+        budget.hold_at_least(4, {allocator.target_window_pool(): 4})
+        with self.assertRaises(ValueError):
+            budget.admits(token_demand(allocator, -1, 4))
+        with self.assertRaises(ValueError):
+            budget.admits(KVDemand(4, {}))
 
     def test_a_pair_each_side_can_host_alone_is_still_refused(self):
         # page_size 1 leaves no slack between the per-side and joint views;
@@ -1562,23 +1579,15 @@ class TestPreallocIsPricedOnTheSharedGrid(_PoolTestCase):
         full_demand = largest_take(allocator, owner)
         swa_demand = largest_take(allocator, window)
         self.assertGreater(min(full_demand, swa_demand), 0)
-        # Each side alone has room for its own half ...
+        # Each demand fits alone, but both draw on the same bytes.
         self.assertTrue(allocator.units_fit({owner: full_demand // 4}))
         self.assertTrue(allocator.units_fit({window: swa_demand // 4}))
-        # ... yet the two draw on the same bytes, so the grid refuses the pair,
-        # with a budget holding nothing back.
-        self.assertFalse(
-            allocator.ensure_capacity(token_demand(allocator, full_demand, swa_demand))
-        )
-        self.assertFalse(
-            self._fits_beside(
-                allocator, token_demand(allocator, full_demand, swa_demand)
-            )
-        )
+        demand = token_demand(allocator, full_demand, swa_demand)
+        budget = create_prefill_budget(allocator, self._empty_tree())
+        self.assertFalse(allocator.ensure_capacity(demand))
+        self.assertFalse(budget.admits(demand))
 
     def test_the_scheduler_budget_still_binds(self):
-        # What a budget holds back for running requests is charged beside the
-        # request on both sides at once.
         _, allocator, _, _ = self._build()
         page_size = allocator.page_size
         owner, (window,), _ = allocator.sub_pool_roles()
@@ -1586,7 +1595,9 @@ class TestPreallocIsPricedOnTheSharedGrid(_PoolTestCase):
         request = token_demand(allocator, page_size, page_size)
 
         def fits(full_held, window_held):
-            return self._fits_beside(allocator, request, full_held, window_held)
+            budget = create_prefill_budget(allocator, self._empty_tree())
+            budget.hold_at_least(full_held, {window: window_held})
+            return budget.admits(request)
 
         held = 2 * page_size
         self.assertTrue(fits(held, held))

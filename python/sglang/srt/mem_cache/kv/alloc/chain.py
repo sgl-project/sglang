@@ -1057,6 +1057,10 @@ class ChainAllocator(BaseTokenToKVPoolAllocator):
         snapshot = reclaimed_snapshot(snapshot, reclaim, empty_pool=empty_pool)
         return feasible(snapshot, {n: d for n, d in demands.items() if d > 0})
 
+    def prealloc_ceiling_fits(self, demand: KVDemand) -> bool | None:
+        demand = demand.checked(self.window_pool_names())
+        return self.admits(demand, empty_pool=True)
+
     def window_capacity_and_available(self, sub_pool: str) -> Tuple[int, int]:
         """Window ``sub_pool``'s tokens held plus its estimated availability, and that
         estimate. Observers only."""
@@ -1069,6 +1073,9 @@ class ChainAllocator(BaseTokenToKVPoolAllocator):
             if window.sub_pool_name == sub_pool:
                 return window
         raise KeyError(f"no window sub-pool {sub_pool!r}")
+
+    def prealloc_fits(self, demand: KVDemand, **budgets) -> bool:
+        raise TypeError("Shared memory requires ChainPrefillBudget.admits")
 
     def prealloc_shortfall(self, demand: KVDemand) -> str | None:
         """None when a preallocation of ``demand`` fits now, else the shortfall;

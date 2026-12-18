@@ -249,10 +249,9 @@ def admit_preallocation(
     full_budget_tokens: int,
     window_budget_tokens: Optional[Mapping[str, int]] = None,
 ) -> bool:
-    """Check ``admission`` against separate pool budgets and reclaim for ``take``.
+    """Admit on separate pools and reclaim only the rows needed now.
 
-    Shared pools must admit on their prefill budget first, then call
-    ``reclaim_for_prealloc`` for the rows to take.
+    Shared pools call ``ChainPrefillBudget.admits`` before ``reclaim_for_prealloc``.
     """
     return discipline(allocator).admit_preallocation(
         tree_cache,

@@ -1920,16 +1920,11 @@ class TestDeclaredParts(CustomTestCase):
 
         def fits_beside(full_reserved, swa_reserved):
             budget = create_prefill_budget(a, cache)
-            budget.commit(
-                KVDemand(full_reserved, {a.target_window_pool(): swa_reserved})
-            )
+            budget.hold_at_least(full_reserved, {a.target_window_pool(): swa_reserved})
             return budget.admits(token_demand(a, 400, 16))
 
-        # A budget holding nothing back admits the request.
         self.assertTrue(fits_beside(0, 0))
-        # Pending requests and decode headroom are held on the budget.
-        # They must still be charged to the joint byte demand, not just compared
-        # with this request's individual token counts.
+        # Pending and incoming requests compete for the same bytes.
         self.assertFalse(
             a.admits(KVDemand(full_budget, demand_windows(a, full_budget, 16)))
         )
@@ -2497,9 +2492,8 @@ class TestDeclaredParts(CustomTestCase):
             (need - 1, swa_budget),
             (full_budget, need - 1),
         ):
-            # A pass's budget holds back the rest for other requests.
             pending = create_prefill_budget(a, cache)
-            pending.commit(KVDemand(full_budget - full, {target: swa_budget - swa}))
+            pending.hold_at_least(full_budget - full, {target: swa_budget - swa})
             self.assertEqual(
                 queue._prealloc_reservation_fits(
                     token_demand(a, need, need), budget=pending

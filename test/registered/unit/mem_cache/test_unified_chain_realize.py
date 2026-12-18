@@ -1013,16 +1013,13 @@ class TestDecodePreallocationTakesItsStateSlots(CustomTestCase):
                         queue = self._queue(allocator)
                         slots = queue._pending_state_slots(req)
                         self.assertEqual(slots, 1)
-                        # A pass holding nothing back for other work.
-                        budgets = dict(
-                            budget=create_prefill_budget(allocator, queue.tree_cache)
-                        )
+                        budget = create_prefill_budget(allocator, queue.tree_cache)
                         alone = queue._prealloc_reservation_fits(
-                            token_demand(allocator, tokens, tokens), **budgets
+                            token_demand(allocator, tokens, tokens), budget=budget
                         )
                         if not queue._prealloc_reservation_fits(
                             token_demand(allocator, tokens, tokens, state_slots=slots),
-                            **budgets,
+                            budget=budget,
                         ):
                             split_admits += alone
                             continue

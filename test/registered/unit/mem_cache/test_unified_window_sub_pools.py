@@ -144,7 +144,6 @@ class TestDraftWindowFusesByLifetime(CustomTestCase):
 
 
 def _tree(*, evictable):
-    """A prefix tree that could evict ``evictable`` tokens of every sub-pool."""
     return SimpleNamespace(
         full_evictable_size=lambda: evictable,
         window_evictable_size=lambda name: evictable,
@@ -165,11 +164,10 @@ class TestEveryWindowBudget(CustomTestCase):
         return storage.allocator
 
     def _fits(self, allocator, held_back):
-        """A one-page request beside what a budget holds back in each window."""
         page = allocator.page_size
         names = allocator.window_pool_names()
         budget = create_prefill_budget(allocator, _tree(evictable=0))
-        budget.commit(KVDemand(0, held_back))
+        budget.hold_at_least(0, held_back)
         return budget.admits(KVDemand(page, dict.fromkeys(names, page), 0))
 
     def _room(self, allocator, window):
@@ -236,7 +234,6 @@ class TestSharedBytesServeEitherSide(CustomTestCase):
         # More owner tokens than evicting the owner's own entries frees.
         demand = KVDemand(held + held // 2, {window: 4}, 0)
         self.assertTrue(allocator.admits(demand, evictable=evictable))
-        # A budget holding nothing back admits it too.
         self.assertTrue(
             create_prefill_budget(allocator, _tree(evictable=held)).admits(demand)
         )
