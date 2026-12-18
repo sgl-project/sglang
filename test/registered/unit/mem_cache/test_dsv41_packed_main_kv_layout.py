@@ -162,7 +162,6 @@ class TestDSV41PackedMainKVLayout(CustomTestCase):
 
     def test_outer_pool_uses_polymorphic_legacy_accessors(self):
         from sglang.srt.mem_cache.deepseek_v4_memory_pool import (
-            DeepSeekV4TokenToKVPool,
             DeepSeekV41PackedMainKVPool,
         )
 
@@ -176,16 +175,18 @@ class TestDSV41PackedMainKVLayout(CustomTestCase):
                 self.last_layer_id = layer_id
                 return sentinel
 
-        packed_pool = object.__new__(LegacyCompatiblePackedPool)
-        outer_pool = object.__new__(DeepSeekV4TokenToKVPool)
-        outer_pool.layer_transfer_counter = None
-        outer_pool.layer_mapping = {7: (1, 3, packed_pool)}
+        with patch(
+            "sglang.srt.mem_cache.deepseek_v4_memory_pool.DeepSeekV41PackedMainKVPool",
+            LegacyCompatiblePackedPool,
+        ):
+            outer_pool = self.make_outer_pool(kv_source_layers=[1, 3, 4])
+        packed_pool = outer_pool.kv_pools[1]
 
-        self.assertEqual(outer_pool.get_extra_key_bytes_per_token(7), 288)
-        self.assertIs(outer_pool.get_extra_key_buffer(7), sentinel)
-        self.assertEqual(packed_pool.last_layer_id, 3)
+        self.assertEqual(outer_pool.get_extra_key_bytes_per_token(4), 288)
+        self.assertIs(outer_pool.get_extra_key_buffer(4), sentinel)
+        self.assertEqual(packed_pool.last_layer_id, 1)
 
-    def test_outer_pool_preserves_source_sharing_and_typed_access(self):
+    def make_outer_pool(self, kv_source_layers=(1, 3)):
         from sglang.srt.mem_cache.deepseek_v4_memory_pool import (
             DeepSeekV4TokenToKVPool,
         )
@@ -201,7 +202,7 @@ class TestDSV41PackedMainKVLayout(CustomTestCase):
             1: make_dsv41_packed_main_kv_spec(256),
             2: make_dsv41_packed_main_kv_spec(128),
         }
-        pool = DeepSeekV4TokenToKVPool(
+        return DeepSeekV4TokenToKVPool(
             max_num_reqs=4,
             swa_size=512,
             c4_size=0,
@@ -220,11 +221,13 @@ class TestDSV41PackedMainKVLayout(CustomTestCase):
             device="cpu",
             enable_memory_saver=False,
             compression_ratios=[0, 2, 2, 1, 1],
-            kv_source_layers=[1, 3],
+            kv_source_layers=list(kv_source_layers),
             full_size=512,
             main_kv_layout_specs=specs,
         )
 
+    def test_outer_pool_preserves_source_sharing_and_typed_access(self):
+        pool = self.make_outer_pool()
         c2_source = pool.get_extra_key_view(1)
         c2_reader = pool.get_extra_key_view(2)
         c1_source = pool.get_extra_key_view(3)
