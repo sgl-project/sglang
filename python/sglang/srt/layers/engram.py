@@ -2050,9 +2050,10 @@ class Engram(nn.Module):
         """The rows the scheduler staged for this batch, else the table lookup."""
         staged = None if forward_batch is None else forward_batch.engram_staged_rows
         if staged is not None:
-            rows = self.embed.dequant_staged(
-                *staged[self.layer_hash_index], hash_ids.shape
-            )
+            entry = staged[self.layer_hash_index]
+            if hasattr(entry, "resolve"):
+                entry = entry.resolve()
+            rows = self.embed.dequant_staged(*entry, hash_ids.shape)
             if envs.SGLANG_DEBUG_ENGRAM_STAGING.get():
                 self._check_staged(rows, hash_ids, forward_batch, cp_all_tokens)
             return rows
