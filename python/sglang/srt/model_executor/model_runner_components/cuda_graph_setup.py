@@ -544,7 +544,9 @@ def capture_prefill_graph(
     # Offloaded experts plan slots and transfer events on the host each step, so a
     # captured graph cannot replay them.
     if get_exec().moe.enable_paged_experts and current_platform.is_npu():
-        logger.info("Disable prefill NPU graph because paged expert offload is enabled.")
+        logger.info(
+            "Disable prefill NPU graph because paged expert offload is enabled."
+        )
         if not model_runner.is_draft_worker:
             return result(eager_runner)
         return result(None)

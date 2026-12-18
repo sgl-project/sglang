@@ -97,7 +97,9 @@ class PagedExpertCache:
         self.resident: OrderedDict[int, int] = OrderedDict()
         self.staging: OrderedDict[int, int] = OrderedDict()
         self._free_resident = list(range(num_resident - 1, -1, -1))
-        self._free_staging = list(range(num_resident + num_staging - 1, num_resident - 1, -1))
+        self._free_staging = list(
+            range(num_resident + num_staging - 1, num_resident - 1, -1)
+        )
         # Initially experts 0..K-1 are resident (slots 0..K-1), as without prefetch.
         for expert in range(min(num_resident, num_experts)):
             slot = self._free_resident.pop()
@@ -137,7 +139,9 @@ class PagedExpertCache:
         distinct = _dedupe(int(e) for e in experts)
         for expert in distinct:
             if not 0 <= expert < self.num_experts:
-                raise ValueError(f"expert id {expert} out of range [0, {self.num_experts})")
+                raise ValueError(
+                    f"expert id {expert} out of range [0, {self.num_experts})"
+                )
         # Sort so the wave partition depends only on the routed expert set, not on the
         # cache's resident/staged state; results are then bitwise identical across
         # prefetch policies. Warm pages are protected from eviction until their wave.
@@ -163,7 +167,9 @@ class PagedExpertCache:
         self.pinned.update(wave)
         hits = tuple(e for e in wave if e in self.resident)
         staged = tuple(e for e in wave if e in self.staging)
-        misses = tuple(e for e in wave if e not in self.resident and e not in self.staging)
+        misses = tuple(
+            e for e in wave if e not in self.resident and e not in self.staging
+        )
         for e in hits:
             self.resident.move_to_end(e)
 
@@ -252,6 +258,7 @@ class PagedExpertCache:
         if self._free_staging:
             slot = self._free_staging.pop()
         else:
+
             def protect_filter(e: int) -> bool:
                 return e not in self.pinned and e not in self.resident
 
@@ -279,9 +286,7 @@ class PagedExpertCache:
             self.counters.useless_prefetches += 1
         self._free_staging.append(slot)
 
-    def plan_prefetch(
-        self, experts: Iterable[int], max_pages: int
-    ) -> PrefetchPlan:
+    def plan_prefetch(self, experts: Iterable[int], max_pages: int) -> PrefetchPlan:
         """Admit up to ``max_pages`` predicted experts into staging slots.
 
         Never evicts a resident expert, so a wrong prediction cannot disturb what compute
@@ -294,7 +299,11 @@ class PagedExpertCache:
                 break
             if not 0 <= expert < self.num_experts:
                 continue
-            if expert in self.resident or expert in self.staging or expert in self.pinned:
+            if (
+                expert in self.resident
+                or expert in self.staging
+                or expert in self.pinned
+            ):
                 continue
             if not self._free_staging:
                 victim = next((e for e in self.staging if e not in self.pinned), None)
@@ -330,7 +339,9 @@ class PagedExpertCache:
             "demand_hits": c.demand_hits,
             "demand_staged_hits": c.demand_staged_hits,
             "demand_misses": c.demand_misses,
-            "cache_hit_rate": (c.demand_hits + c.demand_staged_hits) / demand if demand else 0.0,
+            "cache_hit_rate": (c.demand_hits + c.demand_staged_hits) / demand
+            if demand
+            else 0.0,
             "prefetch_pages": c.prefetch_pages,
             "useful_prefetches": useful,
             "useless_prefetches": useless,
