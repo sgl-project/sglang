@@ -13,6 +13,7 @@ import os
 import queue
 import threading
 import time
+from contextlib import contextmanager
 from dataclasses import replace
 from pathlib import Path
 from typing import Any, Callable
@@ -21,6 +22,7 @@ import numpy as np
 import openai
 import pytest
 import requests
+from filelock import FileLock, Timeout
 from openai import OpenAI
 from PIL import ImageOps
 
@@ -146,6 +148,39 @@ def _key_frame_distances(
     return mean_abs_diffs, psnrs
 
 
+@contextmanager
+def _server_start_slot():
+    """Bound overlapping H100 server starts on runners sharing a host cache."""
+    cache = os.environ.get("SGLANG_DIFFUSION_CACHE_ROOT")
+    if not cache or os.environ.get("SUITE") != "base-b-diffusion-test-1-gpu-large":
+        yield
+        return
+
+    # Leave three of the four normal partitions free to load concurrently.
+    # The cache is a host mount; process exit releases the lock even on failure.
+    slots = [FileLock(Path(cache) / f"ci-start-{i}.lock") for i in range(3)]
+    start = time.monotonic()
+    while True:
+        for slot in slots:
+            try:
+                lease = slot.acquire(blocking=False)
+            except Timeout:
+                continue
+            with lease:
+                waited = time.monotonic() - start
+                if waited >= 0.25:
+                    logger.info("Waited %.1fs for a server startup slot", waited)
+                yield
+            return
+        if time.monotonic() - start > 120:
+            logger.warning(
+                "Server startup slots busy for 120s; proceeding without a slot"
+            )
+            yield
+            return
+        time.sleep(0.25)
+
+
 @pytest.fixture
 def diffusion_server(
     case: DiffusionTestCase, request: pytest.FixtureRequest
@@ -253,7 +288,9 @@ def diffusion_server(
         env_vars=env_vars,
     )
     try:
-        ctx = manager.start()
+        # admission is scheduling time, not part of the server's load measurement
+        with _server_start_slot():
+            ctx = manager.start()
         ctx.headroom_sampler = sampler
     except (RuntimeError, TimeoutError) as exc:
         # Auto-skip when the installed diffusers version lacks the required

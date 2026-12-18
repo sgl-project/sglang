@@ -235,7 +235,7 @@ def _run_standalone_file(
         target_dir / f"junit_results_{suite}_{Path(standalone_rel).stem}.xml"
     )
     start_time = time.perf_counter()
-    if standalone_rel in FILE_SUITES.get("component-accuracy", ()):
+    if standalone_rel.partition("::")[0] in FILE_SUITES.get("component-accuracy", ()):
         # The distributed reference comparisons must run on both ranks.
         exit_code = run_component_accuracy_files(
             [standalone_file], filter_expr=extra_filter
@@ -361,7 +361,7 @@ def write_execution_report(
 def run_component_accuracy_files(files, filter_expr=None, continue_on_error=False):
     exit_code = 0
     for file_path in files:
-        file_name = Path(file_path).name
+        file_name = Path(file_path).name.partition("::")[0]
         num_gpus = COMPONENT_ACCURACY_FILE_NUM_GPUS.get(file_name, 1)
         if num_gpus > 1:
             cmd = [
@@ -423,15 +423,15 @@ def _resolve_suite_files(
 ) -> list[str]:
     suite_files_abs = []
     for f_rel in suite_files_rel:
-        f_abs = target_dir / f_rel
-        if not f_abs.exists():
+        # Check the file on disk but pass the complete pytest node ID to the runner.
+        if not (target_dir / f_rel.partition("::")[0]).exists():
             msg = f"Test file {f_rel} not found in {target_dir}."
             if strict:
                 print(f"Error: {msg}")
                 sys.exit(1)
             print(f"Warning: {msg} Skipping.")
             continue
-        suite_files_abs.append(str(f_abs))
+        suite_files_abs.append(str(target_dir / f_rel))
     return suite_files_abs
 
 

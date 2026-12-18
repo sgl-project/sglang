@@ -29,6 +29,9 @@ from sglang.multimodal_gen.test.server.gpu_cases import (
     STANDALONE_FILES,
     TWO_GPU_CASES,
 )
+from sglang.multimodal_gen.test.single_test_file.component_accuracy import (
+    test_component_accuracy_1_gpu as accuracy_1gpu,
+)
 
 _H100_BASELINE_PATH = (
     Path(__file__).resolve().parents[1] / "server/perf_baselines/h100.json"
@@ -174,6 +177,30 @@ def test_sharded_component_accuracy_launches_all_ranks(monkeypatch, num_gpus):
         "-v",
         str(target_dir / rel),
     ]
+
+
+def test_component_targets_cover_full_file_once(monkeypatch):
+    (filename,) = run_suite.FILE_SUITES["component-accuracy-1-gpu"]
+    target_dir = Path(accuracy_1gpu.__file__).parents[2] / "server"
+    launched = []
+
+    def record(cmd):
+        launched.append(cmd[-1])
+        return 0
+
+    monkeypatch.setattr(run_suite.subprocess, "call", record)
+    for target in CUDA_STANDALONE_FILES["1-gpu"]:
+        if target.partition("::")[0] == filename:
+            run_suite._run_standalone_file("1-gpu", target, target_dir)
+
+    expected = [
+        f"{target_dir / filename}::{cls}::{method}"
+        for cls, obj in vars(accuracy_1gpu).items()
+        if cls.startswith("Test")
+        for method in dir(obj)
+        if method.startswith("test_")
+    ]
+    assert sorted(launched) == sorted(expected)
 
 
 def test_failing_cases_do_not_skip_the_shards_standalone_files(monkeypatch, tmp_path):
