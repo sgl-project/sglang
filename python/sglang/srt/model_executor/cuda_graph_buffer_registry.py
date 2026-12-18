@@ -59,6 +59,9 @@ if _SPEC_GLUE:
 # the verify runner's eager2 R3 region instead of flushing it (one R3 launch, no separate DtoD); same bytes.
 _ISL2_LAB_R3ONE = os.environ.get("SGLANG_ISL2_LAB_R3ONE", "0") == "1"
 _ISL2_LAB_R3ONE_LOGGED = set()
+# Post-fill hooks that read only ForwardBatch / FillContext values, never a region destination: under R3ONE they run
+# as plain stream ops before the region's launch instead of flushing it.
+_ISL2_NOREAD = ("num_token_non_padded", "global_num_tokens_gpu", "global_num_tokens_for_logprob_gpu")
 
 
 def _isl2_defer_post_fill(slot, forward_batch) -> bool:
@@ -591,6 +594,7 @@ class CudaGraphBufferRegistry:
         if _eager2.active() and any(
             s.enabled and s.buffer is not None and s.post_fill is not None and s.name not in skip_slots
             and s.name not in paired and s.name not in _isl2_done
+            and not (_ISL2_LAB_R3ONE and s.name in _ISL2_NOREAD)
             for s in self._slots.values()
         ):
             _eager2.flush()  # eager2 region R3: a hook may read what the region deferred
@@ -697,7 +701,11 @@ class CudaGraphBufferRegistry:
             slot.name for slot in post_fills
             if _ISL2_LAB_R3ONE and slot.name not in paired and _isl2_defer_post_fill(slot, forward_batch)
         }
-        if _eager2.active() and any(slot.name not in paired and slot.name not in _isl2_done for slot in post_fills):
+        if _eager2.active() and any(
+            slot.name not in paired and slot.name not in _isl2_done
+            and not (_ISL2_LAB_R3ONE and slot.name in _ISL2_NOREAD)
+            for slot in post_fills
+        ):
             _eager2.flush()  # eager2 region R3: a hook may read what the region deferred
         for slot in post_fills:
             if slot.name not in paired and slot.name not in _isl2_done:
