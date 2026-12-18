@@ -1,5 +1,5 @@
 import unittest
-from types import SimpleNamespace
+from types import MethodType, SimpleNamespace
 from unittest import mock
 
 from sglang.srt.distributed.device_communicators import pynccl_allocator
@@ -22,10 +22,15 @@ FAKE_DESCRIPTION = "comm=1 group=tp:0"
 
 class TestSymmMemRegistrationWatchdog(CustomTestCase):
     def test_deferred_registration_is_visible_during_actual_registration(self):
-        ctx = SymmetricMemoryContext.__new__(SymmetricMemoryContext)
-        ctx._comm_ptr = FAKE_CTX._comm_ptr
-        ctx.group_coordinator = FAKE_CTX.group_coordinator
-        ctx.is_graph_capture = True
+        ctx = SimpleNamespace(
+            _comm_ptr=FAKE_CTX._comm_ptr,
+            group_coordinator=FAKE_CTX.group_coordinator,
+            is_graph_capture=True,
+        )
+        # The deferred flush calls the stored context's own method.
+        ctx._register_segments_for_comm = MethodType(
+            SymmetricMemoryContext._register_segments_for_comm, ctx
+        )
         seen = []
 
         def register(comm_ptr):
