@@ -29,699 +29,15 @@ from __future__ import annotations
 
 from typing import Any
 
-from sglang.kernels.registry import register_kernel
-from sglang.kernels.spec import CapabilityRequirement, KernelBackend, KernelSpec
+from sglang.kernels import spec
+from sglang.kernels.registry import register_op
+from sglang.kernels.spec import CapabilityRequirement, KernelBackend
 
-_CUDA = frozenset({CapabilityRequirement.CUDA})
-_CUDA_SM90_PLUS = frozenset({CapabilityRequirement.cuda(min_sm=(9, 0))})
-_CUDA_SM100_PLUS = frozenset({CapabilityRequirement.cuda(min_sm=(10, 0))})
-_HIP = frozenset({CapabilityRequirement.HIP})
-_CUDA_SM10X = frozenset({CapabilityRequirement.cuda(min_sm=(10, 0), max_sm=(10, 9))})
-# Hopper (Gluon) and Blackwell datacenter kernels, nothing else.
-_CUDA_SM9X_SM10X = frozenset(
-    {CapabilityRequirement.cuda(min_sm=(9, 0), max_sm=(10, 9))}
-)
-
-# ---------------------------------------------------------------------------
-# Registry inventory.  Metadata only -- registering imports neither torch nor a
-# backend and triggers no JIT build.  Ops carrying several backends (e.g.
-# ``scale_residual_norm_scale_shift`` in Triton, CuTe-DSL and FlyDSL) are
-# inventory: callers name the one they want via ``select_kernel``.
-# ---------------------------------------------------------------------------
-_SPECS: tuple[tuple[str, KernelBackend, str, frozenset], ...] = (
-    (
-        "diffusion.rmsnorm_mean_square_bitexact",
-        KernelBackend.TRITON,
-        "norm.rmsnorm_cast_before_weight_bitexact:rmsnorm_mean_square_bitexact",
-        _CUDA,
-    ),
-    (
-        "diffusion.depthwise_conv3x3_bias_glu",
-        KernelBackend.KDA,
-        "sglang.kernels.kda_kernels.sana_depthwise_glu_triton:fused_depthwise_conv3x3_bias_glu",
-        _CUDA,
-    ),
-    (
-        "diffusion.fused_packed_swiglu_fp8_rowwise",
-        KernelBackend.TRITON,
-        "quantization.swiglu_fp8_rowwise_triton:fused_packed_swiglu_fp8_rowwise",
-        frozenset({CapabilityRequirement.cuda(min_sm=(8, 9))}),
-    ),
-    (
-        "diffusion.residual_gate_fp32",
-        KernelBackend.TRITON,
-        "modulate.residual_gate_fp32:residual_gate_fp32",
-        _CUDA,
-    ),
-    (
-        "diffusion.matrix_rope",
-        KernelBackend.TRITON,
-        "rope.matrix_rope:apply_matrix_rope",
-        _CUDA,
-    ),
-    (
-        "diffusion.fp8_rowwise",
-        KernelBackend.TRITON,
-        "quantization.fp8_rowwise_triton:fp8_rowwise",
-        frozenset({CapabilityRequirement.cuda(min_sm=(8, 9))}),
-    ),
-    (
-        "diffusion.gelu_tanh_cat",
-        KernelBackend.JIT,
-        "activation.gelu_tanh_cat_jit:fused_gelu_tanh_cat",
-        _CUDA,
-    ),
-    (
-        "diffusion.rmsnorm_cast_before_weight",
-        KernelBackend.TRITON,
-        "norm.rmsnorm_cast_before_weight_bitexact:rmsnorm_cast_before_weight_bitexact",
-        _CUDA,
-    ),
-    (
-        "diffusion.rmsnorm_cast_before_weight_scale",
-        KernelBackend.TRITON,
-        "norm.rmsnorm_cast_before_weight_bitexact:rmsnorm_cast_before_weight_scale_bitexact",
-        _CUDA,
-    ),
-    (
-        "diffusion.rmsnorm_cast_before_weight_modulate",
-        KernelBackend.TRITON,
-        "norm.rmsnorm_cast_before_weight_bitexact:rmsnorm_cast_before_weight_modulate_bitexact",
-        _CUDA,
-    ),
-    (
-        "diffusion.rmsnorm_cast_before_weight_rope",
-        KernelBackend.TRITON,
-        "norm.rmsnorm_cast_before_weight_bitexact:rmsnorm_cast_before_weight_rope_bitexact",
-        _CUDA,
-    ),
-    (
-        "diffusion.apply_group_norm_silu",
-        KernelBackend.TRITON,
-        "norm.group_norm_silu:apply_group_norm_silu",
-        _CUDA,
-    ),
-    (
-        "diffusion.group_norm_silu_4d",
-        KernelBackend.TRITON,
-        "norm.group_norm_silu_twopass_triton:group_norm_silu_4d",
-        _CUDA,
-    ),
-    (
-        "diffusion.group_norm_silu_rows",
-        KernelBackend.TRITON,
-        "norm.group_norm_silu_twopass_triton:group_norm_silu_rows",
-        _CUDA,
-    ),
-    (
-        "diffusion.wan_rmsnorm_silu",
-        KernelBackend.TRITON,
-        "norm.wan_rmsnorm_silu_triton:wan_rmsnorm_silu",
-        _CUDA,
-    ),
-    (
-        "diffusion.wan_norm_silu_post",
-        KernelBackend.JIT,
-        "norm.wan_norm_silu_post:wan_norm_silu_post",
-        _CUDA,
-    ),
-    (
-        "diffusion.rmsnorm_scale_shift",
-        KernelBackend.TRITON,
-        "norm.rmsnorm_scale_shift_bitexact:fused_rmsnorm_scale_shift_bitexact",
-        _CUDA,
-    ),
-    (
-        "diffusion.scale_residual_norm_scale_shift",
-        KernelBackend.KDA,
-        "sglang.kernels.kda_kernels.norm_scale_shift_jit:kda_scale_residual_norm_scale_shift",
-        _CUDA_SM100_PLUS,
-    ),
-    (
-        "diffusion.scale_residual_norm_scale_shift",
-        KernelBackend.TRITON,
-        "norm.rmsnorm_scale_shift_bitexact:fused_scale_residual_rmsnorm_scale_shift_bitexact",
-        _CUDA,
-    ),
-    (
-        "diffusion.scale_residual_norm_scale_shift",
-        KernelBackend.CUTE_DSL,
-        "norm.scale_residual_norm_cutedsl:fused_scale_residual_norm_scale_shift",
-        _CUDA,
-    ),
-    (
-        "diffusion.scale_residual_norm_scale_shift",
-        KernelBackend.FLYDSL,
-        "norm.fused_residual_norm_flydsl:flydsl_fused_residual_norm_scale_shift",
-        _HIP,
-    ),
-    (
-        "diffusion.scale_residual_norm_scale_shift_nvfp4",
-        KernelBackend.KDA,
-        "sglang.kernels.kda_kernels.norm_scale_shift_jit:try_fused_scale_residual_norm_scale_shift_nvfp4",
-        _CUDA,
-    ),
-    (
-        "diffusion.norm_scale_shift",
-        KernelBackend.KDA,
-        "sglang.kernels.kda_kernels.norm_scale_shift_jit:kda_norm_scale_shift",
-        _CUDA_SM100_PLUS,
-    ),
-    (
-        "diffusion.norm_scale_shift",
-        KernelBackend.CUTE_DSL,
-        "norm.scale_residual_norm_cutedsl:fused_norm_scale_shift",
-        _CUDA,
-    ),
-    (
-        "diffusion.norm_scale_shift",
-        KernelBackend.FLYDSL,
-        "norm.fused_residual_norm_flydsl:flydsl_norm_scale_shift",
-        _HIP,
-    ),
-    (
-        "diffusion.layernorm_modulate",
-        KernelBackend.KDA,
-        "sglang.kernels.kda_kernels.layernorm_modulate_triton:fused_layernorm_modulate",
-        _CUDA,
-    ),
-    (
-        "diffusion.qk_head_layernorm",
-        KernelBackend.KDA,
-        "sglang.kernels.kda_kernels.layernorm_modulate_triton:fused_qk_head_layernorm",
-        _CUDA,
-    ),
-    (
-        "diffusion.qk_rmsnorm_native",
-        KernelBackend.TRITON,
-        "norm.zimage_qk_rmsnorm_triton:zimage_qk_rmsnorm_native",
-        _CUDA,
-    ),
-    (
-        "diffusion.aten_rms_norm_rocm",
-        KernelBackend.TRITON,
-        "norm.aten_rms_norm_rocm_triton:aten_rms_norm_rocm",
-        _HIP,
-    ),
-    (
-        "diffusion.aten_rms_norm_neox_rope_qk_rocm",
-        KernelBackend.TRITON,
-        "norm.aten_rms_norm_rocm_triton:aten_rms_norm_neox_rope_qk_rocm",
-        _HIP,
-    ),
-    (
-        "diffusion.aten_head_rmsnorm",
-        KernelBackend.TRITON,
-        "norm.aten_head_rmsnorm_triton:aten_head_rmsnorm",
-        _HIP,
-    ),
-    (
-        "diffusion.conv1d_fp64acc",
-        KernelBackend.TRITON,
-        "conv.conv1d_fp64acc_triton:conv1d_fp64acc",
-        _HIP,
-    ),
-    (
-        "diffusion.conv1d_depthwise_fma",
-        KernelBackend.TRITON,
-        "conv.depthwise_conv1d_triton:conv1d_depthwise_fma",
-        _HIP,
-    ),
-    (
-        "diffusion.conv_transpose1d_depthwise",
-        KernelBackend.TRITON,
-        "conv.depthwise_conv1d_triton:conv_transpose1d_depthwise",
-        _HIP,
-    ),
-    (
-        "diffusion.rmsnorm_scale",
-        KernelBackend.TRITON,
-        "norm.native_bf16_rmsnorm_triton:rmsnorm_scale",
-        _CUDA,
-    ),
-    (
-        "diffusion.rmsnorm_tanh_residual",
-        KernelBackend.TRITON,
-        "norm.native_bf16_rmsnorm_triton:rmsnorm_tanh_residual",
-        _CUDA,
-    ),
-    (
-        "diffusion.modulate_scale_shift",
-        KernelBackend.JIT,
-        "modulate.modulate_scale_shift_jit:modulate_scale_shift",
-        _CUDA,
-    ),
-    (
-        "diffusion.residual_gate_add",
-        KernelBackend.KDA,
-        "sglang.kernels.kda_kernels.residual_gate_add_jit:residual_gate_add",
-        _CUDA,
-    ),
-    (
-        "diffusion.residual_gate_add2",
-        KernelBackend.JIT,
-        "modulate.residual_gate_add2_jit:residual_gate_add2",
-        _CUDA,
-    ),
-    (
-        "diffusion.flux3_fp8_linear",
-        KernelBackend.FLASHINFER,
-        "gemm.flux3_fp8_prims_ts:flux3_clustered_fp8_linear",
-        _CUDA_SM10X,
-    ),
-    (
-        "diffusion.flux3_fp8_linear_swiglu",
-        KernelBackend.FLASHINFER,
-        "gemm.flux3_fp8_prims_ts:flux3_fused_mlp_up",
-        _CUDA_SM10X,
-    ),
-    (
-        "diffusion.flux3_fp8_qkv_qknorm_rope",
-        KernelBackend.FLASHINFER,
-        "gemm.flux3_fp8_prims_ts:flux3_clustered_fp8_qkv_qknorm_rope",
-        _CUDA_SM10X,
-    ),
-    (
-        "diffusion.flux3_nvfp4_linear",
-        KernelBackend.FLASHINFER,
-        "gemm.flux3_nvfp4_prims_ts:flux3_nvfp4_linear",
-        _CUDA_SM10X,
-    ),
-    (
-        "diffusion.flux3_nvfp4_linear_swiglu",
-        KernelBackend.FLASHINFER,
-        "gemm.flux3_nvfp4_prims_ts:flux3_nvfp4_linear_swiglu",
-        _CUDA_SM10X,
-    ),
-    (
-        "diffusion.flux3_nvfp4_qkv_qknorm_rope",
-        KernelBackend.FLASHINFER,
-        "gemm.flux3_nvfp4_prims_ts:flux3_nvfp4_qkv_qknorm_rope",
-        _CUDA_SM10X,
-    ),
-    (
-        "diffusion.timestep_embedding",
-        KernelBackend.JIT,
-        "modulate.timestep_embedding_jit:timestep_embedding",
-        _CUDA,
-    ),
-    (
-        "diffusion.temb_table_slices",
-        KernelBackend.TRITON,
-        "modulate.wan_temb_table_slices_triton:fused_temb_table_slices",
-        _CUDA,
-    ),
-    (
-        "diffusion.ltx2_ada_values",
-        KernelBackend.TRITON,
-        "modulate.ltx2_ada_values_triton:ltx2_ada_values9",
-        _CUDA,
-    ),
-    (
-        "diffusion.head_gate_mul",
-        KernelBackend.TRITON,
-        "modulate.head_gate_triton:head_gate_mul",
-        _CUDA,
-    ),
-    (
-        "diffusion.fused_inplace_qknorm_rope",
-        KernelBackend.JIT,
-        "rope.qknorm_rope_jit:fused_inplace_qknorm_rope",
-        _CUDA,
-    ),
-    (
-        "diffusion.fused_rmsnorm_interleaved_rope",
-        KernelBackend.CUTE_DSL,
-        "rope.rmsnorm_interleaved_rope_cutedsl:fused_rmsnorm_interleaved_rope_",
-        _CUDA_SM90_PLUS,
-    ),
-    (
-        "diffusion.vsa_block_sparse_sm100",
-        KernelBackend.JIT,
-        "attention.vsa_block_sparse_sm100_jit:vsa_block_sparse_sm100",
-        frozenset({CapabilityRequirement.cuda(min_sm=(10, 0), max_sm=(10, 3))}),
-    ),
-    (
-        "diffusion.h3_vae_rmsnorm",
-        KernelBackend.TRITON,
-        "norm.h3_vae_fused_norm:h3_vae_rmsnorm",
-        _CUDA | _HIP,
-    ),
-    (
-        "diffusion.h3_vae_scale_add_rmsnorm",
-        KernelBackend.TRITON,
-        "norm.h3_vae_fused_norm:h3_vae_scale_add_rmsnorm",
-        _CUDA | _HIP,
-    ),
-    (
-        "diffusion.flux2_layernorm_modulate_fp8_quant",
-        KernelBackend.KDA,
-        "sglang.kernels.kda_kernels.layernorm_modulate_triton:fused_layernorm_modulate_fp8_quant_raw",
-        _CUDA,
-    ),
-    (
-        "diffusion.flux2_qkv_epilogue",
-        KernelBackend.KDA,
-        "sglang.kernels.kda_kernels.flux2_qkv_epilogue_jit:try_fused_flux2_qkv_epilogue",
-        _CUDA,
-    ),
-    (
-        "diffusion.flux2_token_cat_fp8",
-        KernelBackend.KDA,
-        "sglang.kernels.kda_kernels.flux2_token_cat_fp8_triton:try_flux2_token_cat_fp8",
-        _CUDA,
-    ),
-    (
-        "diffusion.qwen_qkv_epilogue",
-        KernelBackend.JIT,
-        "rope.qwen_qkv_epilogue_jit:try_fused_qwen_qkv_epilogue",
-        _CUDA_SM90_PLUS,
-    ),
-    (
-        "diffusion.ltx2_qknorm_split_rope",
-        KernelBackend.KDA,
-        "sglang.kernels.kda_kernels.ltx2_qknorm_split_rope_jit:ltx2_qknorm_split_rope_cuda",
-        _CUDA_SM100_PLUS,
-    ),
-    (
-        "diffusion.nomas_qk_norm_mrope",
-        KernelBackend.TRITON,
-        "rope.nomas_qk_norm_mrope_triton:fused_nomas_qk_norm_mrope",
-        _CUDA_SM100_PLUS,
-    ),
-    (
-        "diffusion.ltx25_decoder_rope",
-        KernelBackend.JIT,
-        "rope.ltx25_decoder_rope_jit:fused_ltx25_decoder_rope",
-        _CUDA,
-    ),
-    (
-        "diffusion.rope_rotate_half_fp32",
-        KernelBackend.TRITON,
-        "rope.rope_rotate_half_fp32:fused_rope_rotate_half_fp32",
-        _CUDA,
-    ),
-    (
-        "diffusion.rope_rotate_half",
-        KernelBackend.TRITON,
-        "rope.rope_rotate_half_bitexact:fused_rope_rotate_half_bitexact",
-        _CUDA,
-    ),
-    (
-        "diffusion.flux3_video_qknorm_rope",
-        KernelBackend.TRITON,
-        "rope.flux3_video_qknorm_rope_triton:flux3_video_qknorm_rope",
-        _CUDA,
-    ),
-    (
-        "diffusion.interleaved_rope_fp64",
-        KernelBackend.JIT,
-        "rope.interleaved_rope_fp64_jit:fused_interleaved_rope_fp64",
-        _CUDA,
-    ),
-    (
-        "diffusion.helios_qk_rope",
-        KernelBackend.JIT,
-        "rope.helios_qk_rope_jit:fused_inplace_helios_qk_rope",
-        _CUDA,
-    ),
-    (
-        "diffusion.complex_rope",
-        KernelBackend.TRITON,
-        "rope.complex_rope_triton:fused_complex_rope",
-        _CUDA,
-    ),
-    (
-        "diffusion.hunyuan_qkv_rope_pack",
-        KernelBackend.TRITON,
-        "rope.hunyuan_qkv_pack_triton:hunyuan_qkv_rope_pack",
-        _CUDA,
-    ),
-    (
-        "diffusion.joint_qkv_cat",
-        KernelBackend.TRITON,
-        "layout.joint_qkv_cat_triton:joint_qkv_cat",
-        _CUDA,
-    ),
-    (
-        "diffusion.silu_mul",
-        KernelBackend.TRITON,
-        "activation.silu_mul_bitexact:fused_silu_mul_bitexact",
-        _CUDA,
-    ),
-    (
-        "diffusion.silu_temporal_pad",
-        KernelBackend.KDA,
-        "sglang.kernels.kda_kernels.silu_temporal_pad:fused_silu_temporal_pad",
-        _CUDA,
-    ),
-    (
-        "diffusion.situ_softcap_mul",
-        KernelBackend.TRITON,
-        "activation.situ_softcap_mul_bitexact:fused_situ_softcap_mul_bitexact",
-        _CUDA,
-    ),
-    (
-        "diffusion.bias_silu",
-        KernelBackend.TRITON,
-        "activation.sana_conv_post_triton:fused_bias_silu",
-        _CUDA,
-    ),
-    (
-        "diffusion.bias_glu",
-        KernelBackend.TRITON,
-        "activation.sana_conv_post_triton:fused_bias_glu",
-        _CUDA,
-    ),
-    (
-        "diffusion.linear_gelu_tanh",
-        KernelBackend.AOT,
-        "sites.fused_linear_gelu_site:fused_linear_gelu_tanh",
-        _CUDA,
-    ),
-    (
-        "diffusion.sparse_linear_attn_fwd",
-        KernelBackend.TRITON,
-        "attention.sparse_linear_attn_triton:_attn_fwd",
-        _CUDA,
-    ),
-    (
-        "diffusion.bigdn",
-        KernelBackend.TRITON,
-        "attention.sana_wm_gdn_triton:fused_bigdn_func",
-        _CUDA,
-    ),
-    (
-        "diffusion.fused_qknorm_rope_out_of_place",
-        KernelBackend.JIT,
-        "rope.qknorm_rope_jit:fused_qknorm_rope_out_of_place",
-        _CUDA,
-    ),
-    (
-        "diffusion.qknorm_complex_rope_cuda",
-        KernelBackend.JIT,
-        "rope.qknorm_complex_rope_jit:qknorm_complex_rope_cuda",
-        _CUDA,
-    ),
-    (
-        "diffusion.qknorm_complex_rope_pack_",
-        KernelBackend.JIT,
-        "rope.qknorm_complex_rope_jit:qknorm_complex_rope_pack_",
-        _CUDA,
-    ),
-    (
-        "diffusion.channel_rmsnorm_finish_silu",
-        KernelBackend.JIT,
-        "norm.channel_rmsnorm_finish_silu_jit:channel_rmsnorm_finish_silu",
-        _CUDA,
-    ),
-    (
-        "diffusion.channel_rmsnorm_silu_nhwc",
-        KernelBackend.JIT,
-        "norm.channel_rmsnorm_silu_nhwc_jit:channel_rmsnorm_silu_nhwc",
-        _CUDA,
-    ),
-    (
-        "diffusion.bias_residual_add",
-        KernelBackend.JIT,
-        "norm.bias_residual_add_jit:bias_residual_add",
-        _CUDA,
-    ),
-    (
-        "diffusion.vdn_delta_factors",
-        KernelBackend.JIT,
-        "attention.vdn_delta_factors_jit:vdn_delta_factors",
-        _CUDA,
-    ),
-    (
-        "diffusion.vdn_temporal_conv_act",
-        KernelBackend.TRITON,
-        "attention.vdn_linear_branch_triton:vdn_temporal_conv_act",
-        _CUDA,
-    ),
-    (
-        "diffusion.vdn_silu_l2norm",
-        KernelBackend.TRITON,
-        "attention.vdn_linear_branch_triton:vdn_silu_l2norm",
-        _CUDA,
-    ),
-    (
-        "diffusion.vdn_frame_stats_prep",
-        KernelBackend.TRITON,
-        "attention.vdn_linear_branch_triton:vdn_frame_stats_prep",
-        _CUDA,
-    ),
-    (
-        "diffusion.vdn_gather_linear_state",
-        KernelBackend.TRITON,
-        "attention.vdn_linear_branch_triton:vdn_gather_linear_state",
-        _CUDA,
-    ),
-    (
-        "diffusion.vdn_linear_epilogue",
-        KernelBackend.TRITON,
-        "attention.vdn_linear_branch_triton:vdn_linear_epilogue",
-        _CUDA,
-    ),
-    (
-        "diffusion.indexed_scale_shift_mxfp8_",
-        KernelBackend.TRITON,
-        "modulate.indexed_scale_shift_mxfp8_triton:indexed_scale_shift_mxfp8_",
-        _CUDA,
-    ),
-    (
-        "diffusion.group_limited_topk",
-        KernelBackend.TRITON,
-        "routing.group_limited_topk_triton:group_limited_topk",
-        _CUDA,
-    ),
-    (
-        "diffusion.magi2_route_tokens",
-        KernelBackend.TRITON,
-        "routing.magi2_route_triton:magi2_route_tokens",
-        _CUDA,
-    ),
-    (
-        "diffusion.magi2_moe_bf16_ranked",
-        KernelBackend.TRITON,
-        "gemm.magi2_moe_triton:magi2_moe_bf16_ranked",
-        _CUDA_SM9X_SM10X,
-    ),
-    (
-        "diffusion.usp_merge_heads",
-        KernelBackend.JIT,
-        "layout.usp_relayout_jit:usp_merge_heads",
-        _CUDA,
-    ),
-    (
-        "diffusion.minimax_h3_vae_temporal_blend_write",
-        KernelBackend.JIT,
-        "layout.minimax_h3_vae_output_jit:minimax_h3_vae_temporal_blend_write",
-        _CUDA_SM100_PLUS,
-    ),
-    (
-        "diffusion.minimax_h3_vae_denorm_clamp",
-        KernelBackend.JIT,
-        "layout.minimax_h3_vae_output_jit:minimax_h3_vae_denorm_clamp",
-        _CUDA_SM100_PLUS,
-    ),
-    (
-        "diffusion.h3_vae_assemble_tiles",
-        KernelBackend.TRITON,
-        "layout.h3_vae_tile_assemble_triton:h3_vae_assemble_tiles",
-        frozenset({CapabilityRequirement.CUDA, CapabilityRequirement.HIP}),
-    ),
-    (
-        "diffusion.pack_qkv_destination_major",
-        KernelBackend.TRITON,
-        "layout.ulysses_qkv_triton:pack_qkv_destination_major",
-        _CUDA,
-    ),
-    (
-        "diffusion.copy_head_groups",
-        KernelBackend.TRITON,
-        "layout.head_group_copy_triton:copy_head_groups",
-        _CUDA,
-    ),
-    (
-        "diffusion.varlen_pack_qkv",
-        KernelBackend.TRITON,
-        "layout.varlen_pack_pad_triton:fused_pack_qkv",
-        _CUDA,
-    ),
-    (
-        "diffusion.varlen_pack_segmented_qkv",
-        KernelBackend.TRITON,
-        "layout.varlen_pack_pad_triton:fused_pack_segmented_qkv",
-        _CUDA,
-    ),
-    (
-        "diffusion.varlen_scatter_to_padded",
-        KernelBackend.TRITON,
-        "layout.varlen_pack_pad_triton:fused_scatter_to_padded",
-        _CUDA,
-    ),
-    (
-        "diffusion.causal_conv3d_cat_pad",
-        KernelBackend.KDA,
-        "sglang.kernels.kda_kernels.causal_conv3d_cat_pad_jit:fused_causal_conv3d_cat_pad_cuda",
-        _CUDA,
-    ),
-    (
-        "diffusion.causal_conv3d_cat_pad",
-        KernelBackend.TRITON,
-        "layout.causal_conv3d_cat_pad_triton:fused_causal_conv3d_cat_pad",
-        _CUDA,
-    ),
-    (
-        "diffusion.cat_pad_channels_last_3d",
-        KernelBackend.TRITON,
-        "layout.wan_causal_cache_triton:cat_pad_channels_last_3d",
-        _CUDA,
-    ),
-    (
-        "diffusion.dup_up3d_add",
-        KernelBackend.TRITON,
-        "layout.wan_causal_cache_triton:dup_up3d_add",
-        _CUDA,
-    ),
-    (
-        "diffusion.conv_bias_epilogue",
-        KernelBackend.TRITON,
-        "modulate.conv_bias_epilogue_triton:conv_bias_epilogue",
-        _CUDA,
-    ),
-    (
-        "diffusion.nearest_upsample_nhwc",
-        KernelBackend.TRITON,
-        "layout.nearest_upsample_nhwc_triton:nearest_upsample_nhwc",
-        _CUDA,
-    ),
-    (
-        "diffusion.flux2_token_cat_nvfp4",
-        KernelBackend.JIT,
-        "layout.flux2_token_cat_nvfp4_jit:try_flux2_token_cat_nvfp4",
-        _CUDA,
-    ),
-)
-
-for _op, _backend, _target, _caps in _SPECS:
-    register_kernel(
-        KernelSpec(
-            op=_op,
-            backend=_backend,
-            target=(
-                _target
-                if _target.startswith("sglang.")
-                else f"sglang.kernels.ops.diffusion.{_target}"
-            ),
-            capabilities=_caps,
-        )
-    )
+_CPU = frozenset({CapabilityRequirement.CPU})
 
 # ---------------------------------------------------------------------------
 # Public export table: symbol -> owning submodule.  Sorted by domain, module,
-# then symbol; a new public kernel belongs here and nowhere else.
+# then symbol. The registry and lazy imports share these module paths.
 # ---------------------------------------------------------------------------
 _EXPORTS: dict[str, str] = {
     "can_use_fused_packed_swiglu_fp8_rowwise": "quantization.swiglu_fp8_rowwise_triton",
@@ -774,9 +90,13 @@ _EXPORTS: dict[str, str] = {
     "channel_rmsnorm_finish_silu": "norm.channel_rmsnorm_finish_silu_jit",
     "can_use_channel_rmsnorm_silu_nhwc": "norm.channel_rmsnorm_silu_nhwc_jit",
     "channel_rmsnorm_silu_nhwc": "norm.channel_rmsnorm_silu_nhwc_jit",
+    "channel_rmsnorm_silu_nhwc_builders": "norm.channel_rmsnorm_silu_nhwc_jit",
     "is_channels_last_dense": "norm.channel_rmsnorm_silu_nhwc_jit",
     "bias_residual_add": "norm.bias_residual_add_jit",
+    "bias_residual_add_builder": "norm.bias_residual_add_jit",
     "can_use_bias_residual_add": "norm.bias_residual_add_jit",
+    "can_use_pixel_norm_silu": "norm.pixel_norm_silu_bitexact",
+    "pixel_norm_silu": "norm.pixel_norm_silu_bitexact",
     "can_use_fused_rmsnorm_modulation": "norm.rmsnorm_scale_shift_bitexact",
     "can_use_fused_rmsnorm_scale_shift": "norm.rmsnorm_scale_shift_bitexact",
     "fused_rmsnorm_scale_shift_bitexact": "norm.rmsnorm_scale_shift_bitexact",
@@ -789,8 +109,14 @@ _EXPORTS: dict[str, str] = {
     "try_fused_scale_residual_norm_scale_shift_fp8": "sglang.kernels.kda_kernels.norm_scale_shift_jit",
     "validate_scale_shift": "norm.scale_residual_norm_cutedsl",
     "try_fused_scale_residual_norm_scale_shift_nvfp4": "sglang.kernels.kda_kernels.norm_scale_shift_jit",
+    "apply_rms_weight_bf16": "norm.rmsnorm_cast_before_weight_bitexact",
     "can_use_rmsnorm_mean_square": "norm.rmsnorm_cast_before_weight_bitexact",
+    "lingbot_vla_rmsnorm": "norm.lingbot_vla_rmsnorm_triton",
     "rmsnorm_mean_square_bitexact": "norm.rmsnorm_cast_before_weight_bitexact",
+    "can_use_head_rmsnorm_fp32": "norm.head_rmsnorm_fp32_bitexact",
+    "head_rmsnorm_fp32_bitexact": "norm.head_rmsnorm_fp32_bitexact",
+    "can_use_rmsnorm_indexed_scale": "norm.rmsnorm_indexed_scale_bitexact",
+    "rmsnorm_indexed_scale_bitexact": "norm.rmsnorm_indexed_scale_bitexact",
     "can_use_rmsnorm_cast_before_weight": "norm.rmsnorm_cast_before_weight_bitexact",
     "can_use_rmsnorm_cast_before_weight_scale": "norm.rmsnorm_cast_before_weight_bitexact",
     "can_use_rmsnorm_cast_before_weight_modulate": "norm.rmsnorm_cast_before_weight_bitexact",
@@ -868,10 +194,12 @@ _EXPORTS: dict[str, str] = {
     "try_fused_qwen_qkv_epilogue": "rope.qwen_qkv_epilogue_jit",
     "can_use_fused_rope_rotate_half_fp32": "rope.rope_rotate_half_fp32",
     "fused_rope_rotate_half_fp32": "rope.rope_rotate_half_fp32",
+    "prepare_rmsnorm_rope_rotate_half_fp32": "rope.rope_rotate_half_fp32",
     "fused_rope_rotate_half_bitexact": "rope.rope_rotate_half_bitexact",
     "can_use_flux3_video_qknorm_rope": "rope.flux3_video_qknorm_rope_triton",
     "flux3_video_qknorm_rope": "rope.flux3_video_qknorm_rope_triton",
     "fused_interleaved_rope_fp64": "rope.interleaved_rope_fp64_jit",
+    "fused_relu_interleaved_rope_fp64": "rope.interleaved_rope_fp64_jit",
     "fused_inplace_helios_qk_rope": "rope.helios_qk_rope_jit",
     "apply_rotary_embedding": "rope.rotary_triton",
     "fused_complex_rope": "rope.complex_rope_triton",
@@ -883,6 +211,7 @@ _EXPORTS: dict[str, str] = {
     # Activation-function fusions
     "fused_bias_glu": "activation.sana_conv_post_triton",
     "fused_bias_silu": "activation.sana_conv_post_triton",
+    "sana_wm_spatial_glu": "sglang.kernels.kda_kernels.sana_wm_spatial_glu",
     "fused_depthwise_conv3x3_bias_glu": "sglang.kernels.kda_kernels.sana_depthwise_glu_triton",
     "fused_packed_silu_mul_bitexact": "activation.silu_mul_bitexact",
     "fused_silu_mul_bitexact": "activation.silu_mul_bitexact",
@@ -891,6 +220,7 @@ _EXPORTS: dict[str, str] = {
     "fused_situ_softcap_mul_bitexact": "activation.situ_softcap_mul_bitexact",
     # Diffusion attention kernels
     "cam_scan_bidi_chunkwise": "attention.sana_wm_gdn_chunkwise_triton",
+    "sana_wm_bidirectional_short_conv": "sglang.kernels.kda_kernels.sana_wm_temporal_k",
     "fused_bigdn_func": "attention.sana_wm_gdn_triton",
     "fused_qk_inv_rms": "attention.sana_wm_gdn_triton",
     "prepare_rope_tables": "attention.sana_wm_gdn_triton",
@@ -915,6 +245,8 @@ _EXPORTS: dict[str, str] = {
     "flux3_nvfp4_linear_swiglu_fp4": "gemm.flux3_nvfp4_prims_ts",
     "flux3_nvfp4_qkv_qknorm_rope": "gemm.flux3_nvfp4_prims_ts",
     "quantize_flux3_nvfp4_activation": "gemm.flux3_nvfp4_prims_ts",
+    "lingbot_vla_routed_experts": "gemm.lingbot_vla_moe_triton",
+    "try_winograd_conv3d": "conv.winograd_conv3d_triton",
     "magi2_moe_bf16_ranked": "gemm.magi2_moe_triton",
     "magi2_moe_ranked_supported": "gemm.magi2_moe_triton",
     # Data movement: bitwise identical to the aten chains they replace
@@ -922,6 +254,7 @@ _EXPORTS: dict[str, str] = {
     "fused_causal_conv3d_cat_pad_cuda": "sglang.kernels.kda_kernels.causal_conv3d_cat_pad_jit",
     "fused_causal_conv3d_cat_pad": "layout.causal_conv3d_cat_pad_triton",
     "pack_qkv_destination_major": "layout.ulysses_qkv_triton",
+    "pack_qkv_destination_major_cpu": "layout.ulysses_qkv_cpu",
     "copy_head_groups": "layout.head_group_copy_triton",
     "prebuild_copy_head_groups": "layout.head_group_copy_triton",
     "fused_qknorm_rope_out_of_place": "rope.qknorm_rope_jit",
@@ -988,6 +321,13 @@ _EXPORTS: dict[str, str] = {
     "try_sana_video_linear_attention": "sites.sana_video_linear_attention_site",
     "SANA_VIDEO2_SOFTMAX_ATTENTION": "sites.sana_video2_softmax_attention_site",
     "try_sana_video2_softmax_attention": "sites.sana_video2_softmax_attention_site",
+    "VIDU_S3_FUSED_OPS": "sites.vidu_s3_fused_site",
+    "vidu_refiner_residual_and_norm": "norm.vidu_s3_fused_triton",
+    "vidu_dense_rms_affine": "norm.vidu_s3_fused_triton",
+    "vidu_dense_residual_and_norm": "norm.vidu_s3_fused_triton",
+    "vidu_qkv_qk_rmsnorm_rope": "rope.vidu_s3_qkv_rope_triton",
+    "VIDU_S3_REFINER_SAGE_ATTENTION": "sites.vidu_s3_refiner_sage_attention_site",
+    "try_vidu_s3_refiner_sage_attention": "sites.vidu_s3_refiner_sage_attention_site",
     "QualityGatedFusion": "sites.quality_gate",
     # JIT C++/CUDA extensions (not kernels, not in the registry)
     "interpolate": "ext.hunyuan3d_rasterizer",
@@ -997,6 +337,342 @@ _EXPORTS: dict[str, str] = {
 }
 
 
+def _owner(module: str) -> str:
+    return module if module.startswith("sglang.") else f"{__name__}.{module}"
+
+
+def _register(
+    symbol: str,
+    backend: KernelBackend,
+    capabilities: frozenset[CapabilityRequirement],
+    *,
+    op: str | None = None,
+) -> None:
+    """Share the lazy export's target without importing its implementation."""
+    register_op(
+        f"diffusion.{op or symbol}",
+        backend,
+        capabilities,
+        target=f"{_owner(_EXPORTS[symbol])}:{symbol}",
+    )
+
+
+# Registry order is explicit. Callers select the backend for multi-backend ops.
+for _symbol in (
+    "lingbot_vla_rmsnorm",
+    "vidu_refiner_residual_and_norm",
+    "vidu_dense_rms_affine",
+    "vidu_dense_residual_and_norm",
+    "vidu_qkv_qk_rmsnorm_rope",
+):
+    _register(_symbol, KernelBackend.TRITON, spec.CUDA_ONLY)
+_register(
+    "lingbot_vla_routed_experts",
+    KernelBackend.TRITON,
+    frozenset({CapabilityRequirement.cuda(min_sm=(8, 0))}),
+)
+_register("rmsnorm_mean_square_bitexact", KernelBackend.TRITON, spec.CUDA_ONLY)
+_register(
+    "try_winograd_conv3d", KernelBackend.TRITON, spec.CUDA_ONLY, op="winograd_conv3d"
+)
+_register(
+    "fused_depthwise_conv3x3_bias_glu",
+    KernelBackend.KDA,
+    spec.CUDA_ONLY,
+    op="depthwise_conv3x3_bias_glu",
+)
+_register("sana_wm_spatial_glu", KernelBackend.KDA, spec.CUDA_ONLY)
+_register("fused_packed_swiglu_fp8_rowwise", KernelBackend.TRITON, spec.CUDA_SM89_PLUS)
+_register("residual_gate_fp32", KernelBackend.TRITON, spec.CUDA_ONLY)
+_register("apply_matrix_rope", KernelBackend.TRITON, spec.CUDA_ONLY, op="matrix_rope")
+_register("fp8_rowwise", KernelBackend.TRITON, spec.CUDA_SM89_PLUS)
+_register("fused_gelu_tanh_cat", KernelBackend.JIT, spec.CUDA_ONLY, op="gelu_tanh_cat")
+for _symbol in (
+    "apply_rms_weight_bf16",
+    "head_rmsnorm_fp32_bitexact",
+    "rmsnorm_indexed_scale_bitexact",
+):
+    _register(_symbol, KernelBackend.TRITON, spec.CUDA_ONLY)
+for _op in (
+    "rmsnorm_cast_before_weight",
+    "rmsnorm_cast_before_weight_scale",
+    "rmsnorm_cast_before_weight_modulate",
+    "rmsnorm_cast_before_weight_rope",
+):
+    _register(f"{_op}_bitexact", KernelBackend.TRITON, spec.CUDA_ONLY, op=_op)
+for _symbol in (
+    "apply_group_norm_silu",
+    "group_norm_silu_4d",
+    "group_norm_silu_rows",
+    "wan_rmsnorm_silu",
+):
+    _register(_symbol, KernelBackend.TRITON, spec.CUDA_ONLY)
+_register("wan_norm_silu_post", KernelBackend.JIT, spec.CUDA_ONLY)
+_register(
+    "fused_rmsnorm_scale_shift_bitexact",
+    KernelBackend.TRITON,
+    spec.CUDA_ONLY,
+    op="rmsnorm_scale_shift",
+)
+register_op(
+    "diffusion.scale_residual_norm_scale_shift",
+    KernelBackend.KDA,
+    spec.CUDA_SM100_PLUS,
+    target="sglang.kernels.kda_kernels.norm_scale_shift_jit:kda_scale_residual_norm_scale_shift",
+)
+_register(
+    "fused_scale_residual_rmsnorm_scale_shift_bitexact",
+    KernelBackend.TRITON,
+    spec.CUDA_ONLY,
+    op="scale_residual_norm_scale_shift",
+)
+_register(
+    "fused_scale_residual_norm_scale_shift",
+    KernelBackend.CUTE_DSL,
+    spec.CUDA_ONLY,
+    op="scale_residual_norm_scale_shift",
+)
+_register(
+    "flydsl_fused_residual_norm_scale_shift",
+    KernelBackend.FLYDSL,
+    spec.HIP_ONLY,
+    op="scale_residual_norm_scale_shift",
+)
+_register(
+    "try_fused_scale_residual_norm_scale_shift_nvfp4",
+    KernelBackend.KDA,
+    spec.CUDA_ONLY,
+    op="scale_residual_norm_scale_shift_nvfp4",
+)
+register_op(
+    "diffusion.norm_scale_shift",
+    KernelBackend.KDA,
+    spec.CUDA_SM100_PLUS,
+    target="sglang.kernels.kda_kernels.norm_scale_shift_jit:kda_norm_scale_shift",
+)
+_register(
+    "fused_norm_scale_shift",
+    KernelBackend.CUTE_DSL,
+    spec.CUDA_ONLY,
+    op="norm_scale_shift",
+)
+_register(
+    "flydsl_norm_scale_shift",
+    KernelBackend.FLYDSL,
+    spec.HIP_ONLY,
+    op="norm_scale_shift",
+)
+_register(
+    "fused_layernorm_modulate",
+    KernelBackend.KDA,
+    spec.CUDA_ONLY,
+    op="layernorm_modulate",
+)
+_register(
+    "fused_qk_head_layernorm", KernelBackend.KDA, spec.CUDA_ONLY, op="qk_head_layernorm"
+)
+_register(
+    "zimage_qk_rmsnorm_native",
+    KernelBackend.TRITON,
+    spec.CUDA_ONLY,
+    op="qk_rmsnorm_native",
+)
+for _symbol in (
+    "aten_rms_norm_rocm",
+    "aten_rms_norm_neox_rope_qk_rocm",
+    "aten_head_rmsnorm",
+    "conv1d_fp64acc",
+    "conv1d_depthwise_fma",
+    "conv_transpose1d_depthwise",
+):
+    _register(_symbol, KernelBackend.TRITON, spec.HIP_ONLY)
+_register("rmsnorm_scale", KernelBackend.TRITON, spec.CUDA_ONLY)
+_register("rmsnorm_tanh_residual", KernelBackend.TRITON, spec.CUDA_ONLY)
+_register("modulate_scale_shift", KernelBackend.JIT, spec.CUDA_ONLY)
+_register("residual_gate_add", KernelBackend.KDA, spec.CUDA_ONLY)
+_register("residual_gate_add2", KernelBackend.JIT, spec.CUDA_ONLY)
+for _op, _symbol in (
+    ("flux3_fp8_linear", "flux3_clustered_fp8_linear"),
+    ("flux3_fp8_linear_swiglu", "flux3_fused_mlp_up"),
+    ("flux3_fp8_qkv_qknorm_rope", "flux3_clustered_fp8_qkv_qknorm_rope"),
+):
+    _register(_symbol, KernelBackend.FLASHINFER, spec.CUDA_SM10X, op=_op)
+for _symbol in (
+    "flux3_nvfp4_linear",
+    "flux3_nvfp4_linear_swiglu",
+    "flux3_nvfp4_qkv_qknorm_rope",
+):
+    _register(_symbol, KernelBackend.FLASHINFER, spec.CUDA_SM10X)
+_register("timestep_embedding", KernelBackend.JIT, spec.CUDA_ONLY)
+_register(
+    "fused_temb_table_slices",
+    KernelBackend.TRITON,
+    spec.CUDA_ONLY,
+    op="temb_table_slices",
+)
+_register(
+    "ltx2_ada_values9", KernelBackend.TRITON, spec.CUDA_ONLY, op="ltx2_ada_values"
+)
+_register("head_gate_mul", KernelBackend.TRITON, spec.CUDA_ONLY)
+_register("fused_inplace_qknorm_rope", KernelBackend.JIT, spec.CUDA_ONLY)
+_register(
+    "fused_rmsnorm_interleaved_rope_",
+    KernelBackend.CUTE_DSL,
+    spec.CUDA_SM90_PLUS,
+    op="fused_rmsnorm_interleaved_rope",
+)
+_register(
+    "vsa_block_sparse_sm100",
+    KernelBackend.JIT,
+    spec.CUDA_SM100_TO_SM103,
+)
+_register("h3_vae_rmsnorm", KernelBackend.TRITON, spec.CUDA_OR_HIP)
+_register("h3_vae_scale_add_rmsnorm", KernelBackend.TRITON, spec.CUDA_OR_HIP)
+for _op, _symbol in (
+    ("flux2_layernorm_modulate_fp8_quant", "fused_layernorm_modulate_fp8_quant_raw"),
+    ("flux2_qkv_epilogue", "try_fused_flux2_qkv_epilogue"),
+    ("flux2_token_cat_fp8", "try_flux2_token_cat_fp8"),
+):
+    _register(_symbol, KernelBackend.KDA, spec.CUDA_ONLY, op=_op)
+_register(
+    "try_fused_qwen_qkv_epilogue",
+    KernelBackend.JIT,
+    spec.CUDA_SM90_PLUS,
+    op="qwen_qkv_epilogue",
+)
+_register(
+    "ltx2_qknorm_split_rope_cuda",
+    KernelBackend.KDA,
+    spec.CUDA_SM100_PLUS,
+    op="ltx2_qknorm_split_rope",
+)
+_register(
+    "fused_nomas_qk_norm_mrope",
+    KernelBackend.TRITON,
+    spec.CUDA_SM100_PLUS,
+    op="nomas_qk_norm_mrope",
+)
+_register(
+    "fused_ltx25_decoder_rope",
+    KernelBackend.JIT,
+    spec.CUDA_ONLY,
+    op="ltx25_decoder_rope",
+)
+_register(
+    "fused_rope_rotate_half_fp32",
+    KernelBackend.TRITON,
+    spec.CUDA_ONLY,
+    op="rope_rotate_half_fp32",
+)
+_register(
+    "fused_rope_rotate_half_bitexact",
+    KernelBackend.TRITON,
+    spec.CUDA_ONLY,
+    op="rope_rotate_half",
+)
+_register("flux3_video_qknorm_rope", KernelBackend.TRITON, spec.CUDA_ONLY)
+for _op, _symbol in (
+    ("interleaved_rope_fp64", "fused_interleaved_rope_fp64"),
+    ("relu_interleaved_rope_fp64", "fused_relu_interleaved_rope_fp64"),
+    ("helios_qk_rope", "fused_inplace_helios_qk_rope"),
+):
+    _register(_symbol, KernelBackend.JIT, spec.CUDA_ONLY, op=_op)
+_register("fused_complex_rope", KernelBackend.TRITON, spec.CUDA_ONLY, op="complex_rope")
+_register("hunyuan_qkv_rope_pack", KernelBackend.TRITON, spec.CUDA_ONLY)
+_register("joint_qkv_cat", KernelBackend.TRITON, spec.CUDA_ONLY)
+_register(
+    "fused_silu_mul_bitexact", KernelBackend.TRITON, spec.CUDA_ONLY, op="silu_mul"
+)
+_register(
+    "fused_silu_temporal_pad", KernelBackend.KDA, spec.CUDA_ONLY, op="silu_temporal_pad"
+)
+_register("sana_wm_bidirectional_short_conv", KernelBackend.KDA, spec.CUDA_SM10X)
+_register(
+    "fused_situ_softcap_mul_bitexact",
+    KernelBackend.TRITON,
+    spec.CUDA_ONLY,
+    op="situ_softcap_mul",
+)
+_register("fused_bias_silu", KernelBackend.TRITON, spec.CUDA_ONLY, op="bias_silu")
+_register("fused_bias_glu", KernelBackend.TRITON, spec.CUDA_ONLY, op="bias_glu")
+_register(
+    "fused_linear_gelu_tanh", KernelBackend.AOT, spec.CUDA_ONLY, op="linear_gelu_tanh"
+)
+_register(
+    "_attn_fwd", KernelBackend.TRITON, spec.CUDA_ONLY, op="sparse_linear_attn_fwd"
+)
+_register("fused_bigdn_func", KernelBackend.TRITON, spec.CUDA_ONLY, op="bigdn")
+for _symbol in (
+    "fused_qknorm_rope_out_of_place",
+    "qknorm_complex_rope_cuda",
+    "qknorm_complex_rope_pack_",
+    "channel_rmsnorm_finish_silu",
+    "channel_rmsnorm_silu_nhwc",
+    "bias_residual_add",
+):
+    _register(_symbol, KernelBackend.JIT, spec.CUDA_ONLY)
+_register("pixel_norm_silu", KernelBackend.TRITON, spec.CUDA_ONLY)
+_register("vdn_delta_factors", KernelBackend.JIT, spec.CUDA_ONLY)
+for _symbol in (
+    "vdn_temporal_conv_act",
+    "vdn_silu_l2norm",
+    "vdn_frame_stats_prep",
+    "vdn_gather_linear_state",
+    "vdn_linear_epilogue",
+    "indexed_scale_shift_mxfp8_",
+    "group_limited_topk",
+    "magi2_route_tokens",
+):
+    _register(_symbol, KernelBackend.TRITON, spec.CUDA_ONLY)
+_register("magi2_moe_bf16_ranked", KernelBackend.TRITON, spec.CUDA_SM9X_SM10X)
+_register("usp_merge_heads", KernelBackend.JIT, spec.CUDA_ONLY)
+_register(
+    "minimax_h3_vae_temporal_blend_write", KernelBackend.JIT, spec.CUDA_SM100_PLUS
+)
+_register("minimax_h3_vae_denorm_clamp", KernelBackend.JIT, spec.CUDA_SM100_PLUS)
+_register("h3_vae_assemble_tiles", KernelBackend.TRITON, spec.CUDA_OR_HIP)
+_register("pack_qkv_destination_major", KernelBackend.TRITON, spec.CUDA_ONLY)
+_register(
+    "pack_qkv_destination_major_cpu",
+    KernelBackend.AOT,
+    _CPU,
+    op="pack_qkv_destination_major",
+)
+_register("copy_head_groups", KernelBackend.TRITON, spec.CUDA_ONLY)
+for _op, _symbol in (
+    ("varlen_pack_qkv", "fused_pack_qkv"),
+    ("varlen_pack_segmented_qkv", "fused_pack_segmented_qkv"),
+    ("varlen_scatter_to_padded", "fused_scatter_to_padded"),
+):
+    _register(_symbol, KernelBackend.TRITON, spec.CUDA_ONLY, op=_op)
+del _op
+_register(
+    "fused_causal_conv3d_cat_pad_cuda",
+    KernelBackend.KDA,
+    spec.CUDA_ONLY,
+    op="causal_conv3d_cat_pad",
+)
+_register(
+    "fused_causal_conv3d_cat_pad",
+    KernelBackend.TRITON,
+    spec.CUDA_ONLY,
+    op="causal_conv3d_cat_pad",
+)
+for _symbol in (
+    "cat_pad_channels_last_3d",
+    "dup_up3d_add",
+    "conv_bias_epilogue",
+    "nearest_upsample_nhwc",
+):
+    _register(_symbol, KernelBackend.TRITON, spec.CUDA_ONLY)
+_register(
+    "try_flux2_token_cat_nvfp4",
+    KernelBackend.JIT,
+    spec.CUDA_ONLY,
+    op="flux2_token_cat_nvfp4",
+)
+
+
 def __getattr__(name: str) -> Any:
     """Resolve a public symbol to its submodule on first access (PEP 562)."""
     module = _EXPORTS.get(name)
@@ -1004,8 +680,7 @@ def __getattr__(name: str) -> Any:
         raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
     from importlib import import_module
 
-    owner = module if module.startswith("sglang.") else f"{__name__}.{module}"
-    value = getattr(import_module(owner), name)
+    value = getattr(import_module(_owner(module)), name)
     globals()[name] = value  # cache; later lookups skip __getattr__ entirely
     return value
 
