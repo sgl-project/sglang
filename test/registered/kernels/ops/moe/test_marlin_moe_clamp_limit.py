@@ -10,7 +10,10 @@ import pytest
 import torch
 import torch.nn.functional as F
 
-from sglang.srt.layers.moe.fused_moe_triton.fused_marlin_moe import fused_marlin_moe
+from sglang.srt.layers.moe.fused_moe_triton.fused_marlin_moe import (
+    fused_marlin_moe,
+    silu_clamp_mul_func,
+)
 from sglang.srt.layers.moe.moe_runner.base import MoeRunnerConfig
 from sglang.srt.layers.moe.moe_runner.marlin import fused_experts_none_to_marlin
 from sglang.srt.layers.moe.moe_runner.runner import MoeRunner
@@ -178,6 +181,28 @@ def _oai_reference(x, w13_ref, w2_ref, topk_weights, topk_ids, alpha):
             act = gate * torch.sigmoid(alpha * gate) * (up + 1.0)
             out[t] += topk_weights[t, r].float() * (act @ w2_ref[expert].T)
     return out, clamp_peak
+
+
+def test_silu_clamp_mul_func_writes_clamped_product_in_place():
+    for inference in (False, True):
+        for dtype in (torch.bfloat16, torch.float16, torch.float32):
+            for rows in (8, 64, 2048, 16384):
+                torch.manual_seed(rows)
+                x = (torch.randn(rows, 2 * INTERMEDIATE, dtype=dtype) * 8).contiguous()
+                x[:, :INTERMEDIATE].clamp_(min=-10.0, max=10.0)
+                with torch.inference_mode(inference):
+                    out = torch.empty(rows, INTERMEDIATE, dtype=dtype)
+                    ptr = out.data_ptr()
+                    silu_clamp_mul_func(out, x, CLAMP_LIMIT)
+                    gate = F.silu(x[:, :INTERMEDIATE]).clamp(max=CLAMP_LIMIT)
+                    up = x[:, INTERMEDIATE:].clamp(min=-CLAMP_LIMIT, max=CLAMP_LIMIT)
+                    ref = torch.empty_like(out)
+                    ref.copy_(gate * up)
+                    assert out.data_ptr() == ptr
+                    assert out.dtype == dtype and out.shape == (rows, INTERMEDIATE)
+                    assert torch.equal(out, ref)
+                    pre = F.silu(x[:, :INTERMEDIATE].clamp(max=CLAMP_LIMIT)) * up
+                    assert not torch.equal(out, pre)
 
 
 @_REQUIRES_MARLIN

@@ -297,7 +297,7 @@ def silu_clamp_mul_func(
     d = input.shape[1] // 2
     gate = F.silu(input[:, :d]).clamp(max=clamp_limit)
     up = input[:, d:].clamp(min=-clamp_limit, max=clamp_limit)
-    output.copy_(gate * up)
+    torch.mul(gate, up, out=output)
 
 
 def _use_nvfp4_moe_lowm_sm120(hidden_states: torch.Tensor) -> bool:
