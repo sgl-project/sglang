@@ -155,14 +155,17 @@ def prepare(*, rows, tile, maxt, quant_info, moe_kwargs, hidden_states):
         _miss(rows, ll, tk)
         return None  # the selected runner too: never built or compiled inside a capture
     rep = None
-    if _RB and pub and tk:
+    if _RB and ll and _TK and rows in TK_ROWS:  # eager calls never publish (no armed hcpf): compile rb there anyway
         from sglang.srt.layers.moe.moe_runner import q38_rb
 
         rep = q38_rb.get(quant_info.w13_weight)
+        if rep is None and not capturing and "rb-none" not in _seen:
+            _seen.add("rb-none")
+            logger.warning("Q38_MOE_RB on but no 512-expert copy for this layer's w13; EP engine")
         if rep is not None and not capturing:
             _runner(x.device, rows, maxt, ll, True, True, True).precompile(rep[0], rep[2], x.stride(0))
         rr = _R.get(_key(x.device.index, rows, maxt, ll, True, True, True)) if rep is not None else None
-        if rr is None or not rr.ready(rep[0]):
+        if not (pub and tk) or rr is None or not rr.ready(rep[0]):
             rep = None  # EP engine for this call
     return _runner(x.device, rows, maxt, ll, pub, tk, rep is not None), a, ll, pub, tk, rep
 
