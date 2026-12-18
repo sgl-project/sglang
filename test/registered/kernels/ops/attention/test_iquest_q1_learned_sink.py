@@ -2,7 +2,10 @@ import unittest
 
 import torch
 
-from sglang.srt.models.iquest_q1 import _apply_learned_sink
+from sglang.srt.models.iquest_q1 import (
+    _apply_learned_sink,
+    _apply_learned_sink_kernel,
+)
 from sglang.test.ci.ci_register import register_amd_ci, register_cuda_ci
 from sglang.test.test_utils import CustomTestCase
 
@@ -99,6 +102,38 @@ class TestIQuestQ1LearnedSink(CustomTestCase):
                     expected = _apply_learned_sink(q, sink, output, lse, 128**-0.5)
                     actual = compiled(q, sink, output, lse, 128**-0.5)
                     torch.testing.assert_close(actual, expected, rtol=0, atol=0)
+
+    def test_transposed_lse_does_not_recompile_per_token_count(self):
+        torch.manual_seed(23)
+        heads, kv_heads, head_dim = 6, 1, 128
+        scale = head_dim**-0.5
+        sink = torch.randn(kv_heads, head_dim, device="cuda", dtype=torch.bfloat16)
+
+        def compiled_count() -> int:
+            caches = getattr(_apply_learned_sink_kernel, "device_caches", None)
+            if caches is None:
+                return len(getattr(_apply_learned_sink_kernel, "cache", {}))
+            return sum(
+                len(c[0]) if isinstance(c, tuple) else len(c) for c in caches.values()
+            )
+
+        def run(tokens: int):
+            q = torch.randn(
+                tokens, heads, head_dim, device="cuda", dtype=torch.bfloat16
+            )
+            output = torch.randn_like(q)
+            lse = torch.randn(heads, tokens, device="cuda").T
+            actual = _apply_learned_sink(q, sink, output, lse, scale)
+            expected = _apply_learned_sink(q, sink, output, lse.contiguous(), scale)
+            torch.testing.assert_close(actual, expected, rtol=0, atol=0)
+
+        # Warm up both transposed and contiguous LSE layouts on the same tile size.
+        run(5)
+        before = compiled_count()
+        for tokens in (1, 11, 17, 29, 43, 61):
+            with self.subTest(tokens=tokens):
+                run(tokens)
+        self.assertEqual(compiled_count(), before)
 
 
 if __name__ == "__main__":
