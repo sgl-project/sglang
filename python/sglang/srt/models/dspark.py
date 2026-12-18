@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import enum
 import logging
 from abc import ABC, abstractmethod
 from typing import TYPE_CHECKING, Callable, Iterable, Optional, Tuple
@@ -39,6 +40,9 @@ from sglang.srt.utils.log_utils import log_info_on_rank0
 
 if TYPE_CHECKING:
     from sglang.srt.distributed.device_communicators.vocab_gather import VocabGather
+    from sglang.srt.layers.vocab_parallel_embedding import (
+        VocabParallelEmbeddingShardIndices,
+    )
 
 logger = logging.getLogger(__name__)
 
@@ -149,24 +153,56 @@ def gather_and_crop_vocab(
     return full_logits[..., : int(lm_head.org_vocab_size)]
 
 
-def project_through_lm_head(hidden: torch.Tensor, lm_head: nn.Module) -> torch.Tensor:
-    """Project draft hidden states through the target head; a quantized head
-    stores `weight` packed, so it needs its own kernel instead of a matmul."""
-    quant_method = lm_head.quant_method
-    if should_apply_lm_head_quant_method(lm_head, quant_method):
-        return quant_method.apply(lm_head, hidden, None)
+class _LmHeadRoute(enum.Enum):
+    QUANT = enum.auto()
+    FP8 = enum.auto()
+    MXFP8 = enum.auto()
+    DENSE = enum.auto()
+
+
+def _lm_head_route(
+    lm_head: nn.Module, *, hidden_device: torch.device, has_rows: bool
+) -> _LmHeadRoute:
+    if should_apply_lm_head_quant_method(lm_head, lm_head.quant_method):
+        return _LmHeadRoute.QUANT
     weight = lm_head.weight
     dtype = get_spec().speculative_dspark_lm_head_dtype
-    if dtype is not None and weight.is_floating_point() and hidden.shape[0] > 0:
+    if dtype is not None and weight.is_floating_point() and has_rows:
         if dtype == "fp8" and weight.shape[-1] % 16 == 0:
-            return _fp8_lm_head_matmul(hidden, lm_head)
+            return _LmHeadRoute.FP8
         if (
             dtype == "mxfp8"
-            and hidden.is_cuda
+            and hidden_device.type == "cuda"
             and weight.shape[-1] % 32 == 0
             and weight.shape[0] % 128 == 0
         ):
-            return _mxfp8_lm_head_matmul(hidden, lm_head)
+            return _LmHeadRoute.MXFP8
+    return _LmHeadRoute.DENSE
+
+
+def lm_head_logits_dtype(
+    lm_head: nn.Module, *, hidden_dtype: torch.dtype, hidden_device: torch.device
+) -> torch.dtype:
+    """The dtype project_through_lm_head returns for non-empty hidden rows."""
+    route = _lm_head_route(lm_head, hidden_device=hidden_device, has_rows=True)
+    # Quant methods' apply and the fp8/mxfp8 matmuls emit the activation dtype;
+    # only the dense matmul runs in the weight's dtype.
+    return lm_head.weight.dtype if route is _LmHeadRoute.DENSE else hidden_dtype
+
+
+def project_through_lm_head(hidden: torch.Tensor, lm_head: nn.Module) -> torch.Tensor:
+    """Project draft hidden states through the target head; a quantized head
+    stores `weight` packed, so it needs its own kernel instead of a matmul."""
+    route = _lm_head_route(
+        lm_head, hidden_device=hidden.device, has_rows=hidden.shape[0] > 0
+    )
+    if route is _LmHeadRoute.QUANT:
+        return lm_head.quant_method.apply(lm_head, hidden, None)
+    if route is _LmHeadRoute.FP8:
+        return _fp8_lm_head_matmul(hidden, lm_head)
+    if route is _LmHeadRoute.MXFP8:
+        return _mxfp8_lm_head_matmul(hidden, lm_head)
+    weight = lm_head.weight
     hidden = hidden.to(weight.dtype)
     if sm12x_bf16_lm_head_applies(x=hidden, weight=weight):
         return sm12x_bf16_lm_head(x=hidden, weight=weight)
@@ -245,11 +281,11 @@ class BaseDSparkMarkovHead(nn.Module, ABC):
     step_vocab_limit: Optional[int] = None
 
 
-def _markov_w2_shard_layout_fits(shard_indices) -> bool:
-    """Whether a TP-sharded markov_w2 can bias lm_head's local logits in place.
-
-    Philox draws run in quads of global token ids, and original and added vocab
-    rows are partitioned separately; the result is the same on every rank."""
+def _markov_w2_shard_layout_fits(
+    shard_indices: VocabParallelEmbeddingShardIndices,
+) -> bool:
+    # Philox draws run in quads of global token ids, and added vocab rows are
+    # partitioned apart from the original rows; the result is rank-uniform.
     return (
         shard_indices.num_added_elements_padded == 0
         and shard_indices.num_org_elements_padded % 4 == 0
@@ -278,9 +314,8 @@ class VanillaMarkov(BaseDSparkMarkovHead):
         base_logits_dtype: torch.dtype,
         prefer_nvlink: bool,
     ) -> None:
-        """Bias only this rank's lm_head vocab slice; each step then exchanges
-        per-block candidates instead of the base logits being gathered whole.
-        The caller checks _markov_w2_shard_layout_fits and the vocab size match."""
+        """Bias only this rank's lm_head vocab slice; each step exchanges
+        per-block candidates instead of gathering the base logits."""
         tp_size = int(lm_head.tp_size)
         per_partition = int(lm_head.num_embeddings_per_partition)
         # Follow lm_head's group: attn_tp_group under a DP lm_head.
@@ -682,7 +717,11 @@ class DSparkDraftMixin:
         if self._should_shard_markov_w2(lm_head):
             self.markov_head.configure_tp_shard(
                 lm_head=lm_head,
-                base_logits_dtype=self._base_logits_dtype(lm_head),
+                base_logits_dtype=lm_head_logits_dtype(
+                    lm_head,
+                    hidden_dtype=self.markov_head.markov_w1.weight.dtype,
+                    hidden_device=self.markov_head.markov_w1.weight.device,
+                ),
                 prefer_nvlink=envs.SGLANG_DSPARK_NVLINK_VOCAB_GATHER.get(),
             )
         elif (
@@ -716,16 +755,6 @@ class DSparkDraftMixin:
             f"DSpark markov_w2 TP-shard falls back to gathered base logits: {reason}.",
         )
         return False
-
-    def _base_logits_dtype(self, lm_head: nn.Module) -> torch.dtype:
-        # A quantized head stores packed weights, so only a projection shows the
-        # dtype its logits come out in.
-        probe = torch.zeros(
-            (1, int(self.config.hidden_size)),
-            dtype=self.markov_head.markov_w1.weight.dtype,
-            device=lm_head.weight.device,
-        )
-        return project_through_lm_head(probe, lm_head).dtype
 
     def forward_embed(self, input_ids: torch.Tensor) -> torch.Tensor:
         # Embeds with the shared target embedding INSIDE the draft graph

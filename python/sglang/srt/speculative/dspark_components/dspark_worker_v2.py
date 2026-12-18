@@ -162,7 +162,7 @@ def _draft_requires_dp_sync(draft_spec: DraftParallelSpec) -> bool:
     )
 
 
-def _should_use_sharded_accept(
+def should_use_sharded_accept(
     *,
     greedy_draft: bool,
     acceptance_estimator: Optional[OnlineAcceptanceEstimator],
@@ -466,7 +466,7 @@ class DSparkWorkerV2(BaseSpecWorker):
         )
         self._greedy_draft = envs.SGLANG_DSPARK_USE_GREEDY_DRAFT.get()
         markov_head = self.draft_model.markov_head
-        self._sharded_accept = _should_use_sharded_accept(
+        self._sharded_accept = should_use_sharded_accept(
             greedy_draft=self._greedy_draft,
             acceptance_estimator=self._acceptance_estimator,
             markov_head=markov_head,

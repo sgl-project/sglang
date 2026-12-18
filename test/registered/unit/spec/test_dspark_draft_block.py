@@ -17,6 +17,8 @@ from sglang.srt.models.dspark import (
     RNNHead,
     VanillaMarkov,
     gather_and_crop_vocab,
+    lm_head_logits_dtype,
+    project_through_lm_head,
 )
 from sglang.srt.sampling import sampling_params_pool as sp_pool
 from sglang.srt.sampling.sampling_batch_info import SamplingBatchInfo, SamplingFacts
@@ -31,7 +33,7 @@ from sglang.srt.speculative.dspark_components.dspark_draft import (
     sample_draft_block,
 )
 from sglang.srt.speculative.dspark_components.dspark_worker_v2 import (
-    _should_use_sharded_accept,
+    should_use_sharded_accept,
 )
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase
@@ -41,6 +43,19 @@ register_cpu_ci(est_time=3, suite="base-a-test-cpu")
 VOCAB, RANK, HIDDEN, BS, GAMMA = 211, 8, 16, 4, 5
 # Stands in for the multimem all-gather, which needs a symmetric-memory group.
 _MULTIMEM = object()
+# The runtime spec config with no DSpark fp8/mxfp8 lm_head override.
+_DENSE_LM_HEAD_SPEC = SimpleNamespace(speculative_dspark_lm_head_dtype=None)
+
+
+class _DequantLinearMethod:
+    """A CPU stand-in for a weight-only quantized lm_head method: it dequantizes
+    the stored weight and returns logits in the activation dtype."""
+
+    def apply(self, layer, x, bias):
+        weight = layer.weight.to(x.dtype) * layer.weight_scale.to(x.dtype)
+        return x @ weight.T
+
+
 # The draft batch's slots: each row reads the padding slot's greedy entry.
 SLOTS = torch.zeros(BS, dtype=torch.int64)
 
@@ -346,9 +361,11 @@ class TestDSparkDraftModelVocabParallelHip(CustomTestCase):
         org_per_rank,
         added_per_rank=0,
         weight_dtype=torch.bfloat16,
+        quant_method=None,
     ):
         per_partition = org_per_rank + added_per_rank
         return SimpleNamespace(
+            quant_method=quant_method,
             tp_size=tp_size,
             org_vocab_size=org_vocab_size,
             num_embeddings_per_partition=per_partition,
@@ -360,7 +377,8 @@ class TestDSparkDraftModelVocabParallelHip(CustomTestCase):
                 org_per_rank=org_per_rank,
                 added_per_rank=added_per_rank,
             ),
-            weight=torch.empty((per_partition, 4), dtype=weight_dtype),
+            weight=torch.ones((per_partition, 4)).to(weight_dtype),
+            weight_scale=torch.tensor(0.5),
         )
 
     def _attach(
@@ -370,7 +388,6 @@ class TestDSparkDraftModelVocabParallelHip(CustomTestCase):
         *,
         hip=True,
         shard_flag=True,
-        logits_dtype=torch.bfloat16,
     ):
         """Attach on a stub TP group; returns the dtypes the vocab gathers were built with."""
         gather_dtypes = []
@@ -378,9 +395,6 @@ class TestDSparkDraftModelVocabParallelHip(CustomTestCase):
         def make_gather(group, *, local_width, dtype, prefer_nvlink):
             gather_dtypes.append(dtype)
             return NcclVocabGather(group)
-
-        def project(hidden, lm_head):
-            return torch.zeros((hidden.shape[0], 1), dtype=logits_dtype)
 
         rank = lm_head.shard_indices.padded_org_vocab_start_index // (
             lm_head.shard_indices.num_org_elements_padded
@@ -393,7 +407,9 @@ class TestDSparkDraftModelVocabParallelHip(CustomTestCase):
                 return_value=SimpleNamespace(tp_group=tp_group),
             ),
             patch("sglang.srt.models.dspark.make_vocab_gather", make_gather),
-            patch("sglang.srt.models.dspark.project_through_lm_head", project),
+            patch(
+                "sglang.srt.models.dspark.get_spec", return_value=_DENSE_LM_HEAD_SPEC
+            ),
             patch(
                 "sglang.srt.models.dspark.MultimemAllGatherer", return_value=_MULTIMEM
             ),
@@ -460,10 +476,41 @@ class TestDSparkDraftModelVocabParallelHip(CustomTestCase):
             org_vocab_size=64,
             org_per_rank=8,
             weight_dtype=torch.float8_e4m3fn,
+            quant_method=_DequantLinearMethod(),
         )
-        gather_dtypes = self._attach(draft, lm_head, logits_dtype=torch.float32)
+        gather_dtypes = self._attach(draft, lm_head)
         self.assertEqual(draft.markov_head.vocab_shard.width, 8)
-        self.assertEqual(gather_dtypes, [torch.float32])
+        self.assertEqual(gather_dtypes, [torch.bfloat16])
+
+    def test_lm_head_logits_dtype_matches_real_projection(self):
+        """The dtype contract must track project_through_lm_head's dispatch: a
+        quantized head emits the hidden dtype, a dense head its weight dtype."""
+        hidden = torch.ones((2, 4), dtype=torch.float32)
+        heads = {
+            "quant": self._make_stub_lm_head(
+                rank=0,
+                tp_size=2,
+                org_vocab_size=16,
+                org_per_rank=8,
+                weight_dtype=torch.float8_e4m3fn,
+                quant_method=_DequantLinearMethod(),
+            ),
+            "dense": self._make_stub_lm_head(
+                rank=0, tp_size=2, org_vocab_size=16, org_per_rank=8
+            ),
+        }
+        expected = {"quant": torch.float32, "dense": torch.bfloat16}
+        with patch(
+            "sglang.srt.models.dspark.get_spec", return_value=_DENSE_LM_HEAD_SPEC
+        ):
+            for name, lm_head in heads.items():
+                with self.subTest(name):
+                    logits = project_through_lm_head(hidden, lm_head)
+                    contract = lm_head_logits_dtype(
+                        lm_head, hidden_dtype=hidden.dtype, hidden_device=hidden.device
+                    )
+                    self.assertEqual(logits.dtype, expected[name])
+                    self.assertEqual(contract, logits.dtype)
 
     def test_empty_padded_tail_shard_keeps_aligned_start(self):
         # vocab=51 padded to 64 at TP=8: rank 7 owns rows [51, 51), clamped start 51.
@@ -493,9 +540,10 @@ class TestDSparkDraftModelVocabParallelHip(CustomTestCase):
         self.assertEqual(picked.shape, (1,))
 
     def test_split_added_vocab_skips_shard_and_multimem_gather(self):
-        draft = self._make_stub_draft(vocab_size=51)
+        # A 4-aligned org shard, so only the added vocab rows disqualify it.
+        draft = self._make_stub_draft(vocab_size=8)
         lm_head = self._make_stub_lm_head(
-            rank=1, tp_size=32, org_vocab_size=51, org_per_rank=2, added_per_rank=2
+            rank=1, tp_size=2, org_vocab_size=8, org_per_rank=4, added_per_rank=4
         )
         self._attach(draft, lm_head)
         self.assertIsNone(draft.markov_head.vocab_shard)
@@ -548,40 +596,38 @@ class TestDSparkDraftModelVocabParallelHip(CustomTestCase):
             full = gather_and_crop_vocab(rank1_local, lm_head)
         self.assertEqual(full.tolist(), [list(range(6))])
 
-    def test_sharded_accept_off_for_cropped_target_or_recorder(self):
+
+class TestShouldUseShardedAccept(CustomTestCase):
+    def _use_sharded_accept(self, *, target_vocab_size, estimate_path=""):
         sharded_head = SimpleNamespace(vocab_shard=object(), vocab_size=201024)
-        accept_kwargs = dict(
-            greedy_draft=False, acceptance_estimator=None, markov_head=sharded_head
-        )
         with (
             patch(
                 "sglang.srt.speculative.dspark_components.dspark_worker_v2.is_hip",
                 return_value=True,
             ),
             envs.SGLANG_DSPARK_BLOCK_ACCEPT_ONLINE_INTERVAL.override(0),
+            envs.SGLANG_DSPARK_BLOCK_ACCEPT_ESTIMATE_PATH.override(estimate_path),
         ):
-            with envs.SGLANG_DSPARK_BLOCK_ACCEPT_ESTIMATE_PATH.override(""):
-                # Control: the negatives below differ from this case in one input.
-                self.assertTrue(
-                    _should_use_sharded_accept(
-                        **accept_kwargs, target_vocab_size=201024
-                    )
-                )
-                # A padded LM head (201024) over cropped target logits (200058)
-                # must disable sharded accept on every rank.
-                self.assertFalse(
-                    _should_use_sharded_accept(
-                        **accept_kwargs, target_vocab_size=200058
-                    )
-                )
-            with envs.SGLANG_DSPARK_BLOCK_ACCEPT_ESTIMATE_PATH.override(
-                "/tmp/rec.jsonl"
-            ):
-                self.assertFalse(
-                    _should_use_sharded_accept(
-                        **accept_kwargs, target_vocab_size=201024
-                    )
-                )
+            return should_use_sharded_accept(
+                greedy_draft=False,
+                acceptance_estimator=None,
+                markov_head=sharded_head,
+                target_vocab_size=target_vocab_size,
+            )
+
+    def test_off_for_cropped_target_vocab(self):
+        # A padded LM head (201024) over cropped target logits (200058) must
+        # disable sharded accept on every rank.
+        self.assertTrue(self._use_sharded_accept(target_vocab_size=201024))
+        self.assertFalse(self._use_sharded_accept(target_vocab_size=200058))
+
+    def test_off_while_recording_block_estimates(self):
+        self.assertTrue(self._use_sharded_accept(target_vocab_size=201024))
+        self.assertFalse(
+            self._use_sharded_accept(
+                target_vocab_size=201024, estimate_path="/tmp/rec.jsonl"
+            )
+        )
 
 
 if __name__ == "__main__":
