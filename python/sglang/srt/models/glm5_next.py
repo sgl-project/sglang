@@ -160,7 +160,10 @@ from sglang.srt.utils import (
     is_cuda,
     is_npu,
 )
-from sglang.srt.utils.aiter import use_aiter_gfx95
+from sglang.srt.utils.aiter import (
+    aiter_block_fp8_moe_applies_swiglu_limit,
+    use_aiter_gfx95,
+)
 from sglang.srt.utils.common import BumpAllocator, LazyValue
 from sglang.srt.utils.device import get_device_capability
 from sglang.srt.utils.log_utils import log_info_on_rank0
@@ -1913,6 +1916,13 @@ class Glm5NextForConditionalGeneration(nn.Module):
                         "HIP shared experts fusion requires routed and shared "
                         "experts to use the same block-FP8 layout."
                     )
+            # The separate shared expert clamps at swiglu_limit; fused into expert
+            # 288 it is clamped only by an AITER that applies the limit.
+            if parallel.tp_size == 2 and not aiter_block_fp8_moe_applies_swiglu_limit():
+                return (
+                    "HIP shared experts fusion of block-FP8 experts at TP2 requires "
+                    "an AITER build whose fused MoE applies swiglu_limit."
+                )
         return None
 
     @staticmethod

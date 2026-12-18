@@ -203,13 +203,20 @@ class TestGlm5NextGate(_FusionGateCase):
         base.update(kw)
         return SimpleNamespace(**base)
 
-    def _reason_on_gfx950(self, *, tp_size=4, config=None, quant=None, ep_size=1):
+    def _reason_on_gfx950(
+        self, *, tp_size=4, config=None, quant=None, ep_size=1, aiter_clamps=True
+    ):
         import sglang.srt.models.glm5_next as glm5_next
 
         self._seed()
         with (
             unittest.mock.patch.object(glm5_next, "_is_cuda", False),
             unittest.mock.patch.object(glm5_next, "_use_aiter_gfx95", True),
+            unittest.mock.patch.object(
+                glm5_next,
+                "aiter_block_fp8_moe_applies_swiglu_limit",
+                return_value=aiter_clamps,
+            ),
         ):
             return self._reason(
                 glm5_next.Glm5NextForConditionalGeneration,
@@ -262,21 +269,32 @@ class TestGlm5NextGate(_FusionGateCase):
 
     def test_hip_fusion_is_validated_at_tp2_tp4_and_tp8(self):
         """On gfx950 the gate admits TP2, TP4 and TP8 for block-FP8 and Quark
-        MXFP4 experts alike, and refuses other TP sizes."""
+        MXFP4 experts alike, and refuses other TP sizes. On an AITER whose
+        block-FP8 MoE ignores swiglu_limit, the shared expert would lose its
+        SiLU clamp once fused into expert 288, so the gate keeps it separate
+        for block FP8 at TP2."""
         formats = {
             "block-fp8": (self._config(), self._fp8()),
             "quark-mxfp4": (self._config(num_hidden_layers=45), self._quark()),
         }
         for name, (config, quant) in formats.items():
             for tp_size in (1, 2, 4, 8, 16):
-                with self.subTest(format=name, tp_size=tp_size):
-                    reason = self._reason_on_gfx950(
-                        tp_size=tp_size, config=config, quant=quant
-                    )
-                    if tp_size in (2, 4, 8):
-                        self.assertIsNone(reason)
-                    else:
-                        self.assertIn("TP2, TP4 and TP8", reason)
+                for aiter_clamps in (True, False):
+                    with self.subTest(
+                        format=name, tp_size=tp_size, aiter_clamps=aiter_clamps
+                    ):
+                        reason = self._reason_on_gfx950(
+                            tp_size=tp_size,
+                            config=config,
+                            quant=quant,
+                            aiter_clamps=aiter_clamps,
+                        )
+                        if tp_size not in (2, 4, 8):
+                            self.assertIn("TP2, TP4 and TP8", reason or "")
+                        elif name == "block-fp8" and tp_size == 2 and not aiter_clamps:
+                            self.assertIn("swiglu_limit", reason or "")
+                        else:
+                            self.assertIsNone(reason)
 
     def test_shared_checkpoint_weights_load_into_appended_expert_288(self):
         """Enabling fusion must not silently drop the separately named shared
