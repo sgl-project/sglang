@@ -46,6 +46,28 @@ STATES = (
 )
 
 
+class _StateDevice(MambaPool):
+    """A Mamba pool with only the buffers the storage layout reads."""
+
+    def __init__(self, layer_ids, temporal, conv):
+        self.mamba_layer_ids = layer_ids
+        self.mamba_cache = MambaPool.State(temporal=temporal, conv=conv)
+        self.conv_shard_groups = CONV_WIDTHS
+        self.conv_slice_axis = 0
+
+
+class _Controller(HiCacheController):
+    """Enough of a controller to derive unified storage config."""
+
+    def __init__(self, kv_device, kv_host, mem_pool_host):
+        self.page_size = PAGE
+        self.attn_cp_group = None
+        self.mem_pool_device = kv_device
+        self.storage_host_pool = kv_host
+        self.enable_storage_metrics = False
+        self.mem_pool_host = mem_pool_host
+
+
 class _HostPool:
     """The page interface the file backend uses: one byte row per key."""
 
@@ -111,13 +133,11 @@ def _rank(mla, tp_size, tp_rank, pp_size, pp_rank):
         step = width // tp_size
         blocks.append(STATES[1][rows, :, start + tp_rank * step :][:, :, :step])
         start += width
-    state_device = object.__new__(MambaPool)
-    state_device.mamba_layer_ids = linear
-    state_device.mamba_cache = MambaPool.State(
-        temporal=STATES[0][rows, :, tp_rank * state_heads :][:, :, :state_heads],
-        conv=[torch.cat(blocks, dim=2)],
+    state_device = _StateDevice(
+        linear,
+        STATES[0][rows, :, tp_rank * state_heads :][:, :, :state_heads],
+        [torch.cat(blocks, dim=2)],
     )
-    state_device.conv_shard_groups, state_device.conv_slice_axis = CONV_WIDTHS, 0
     (info,) = state_device.get_device_pool_infos()
     # --hicache-storage-state-partition 1: one state head per chunk.
     layout = build_mamba_page_unified_layout(
@@ -143,17 +163,17 @@ def _rank(mla, tp_size, tp_rank, pp_size, pp_rank):
         conv_state_shapes=[CONV],
     )
 
-    controller = object.__new__(HiCacheController)
-    controller.page_size, controller.attn_cp_group = PAGE, None
-    controller.mem_pool_device, controller.storage_host_pool = kv_device, kv_host
-    controller.enable_storage_metrics = False
     kv_entry = SimpleNamespace(host_pool=kv_host, device_pool=kv_device)
     state_entry = SimpleNamespace(host_pool=state_host, device_pool=state_device)
-    controller.mem_pool_host = SimpleNamespace(
-        layout="page_unified",
-        entries=[kv_entry, state_entry],
-        entry_map={PoolName.KV: kv_entry, PoolName.MAMBA: state_entry},
-        anchor_entry=kv_entry,
+    controller = _Controller(
+        kv_device,
+        kv_host,
+        SimpleNamespace(
+            layout="page_unified",
+            entries=[kv_entry, state_entry],
+            entry_map={PoolName.KV: kv_entry, PoolName.MAMBA: state_entry},
+            anchor_entry=kv_entry,
+        ),
     )
     memory = SimpleNamespace(
         hicache_storage_key_scheme="unified",
