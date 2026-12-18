@@ -351,6 +351,7 @@ def _use_triton_topk(logits: torch.Tensor, topk: int) -> bool:
         0 < logits.shape[0] <= MAX_ROWS
         and logits.dtype == torch.float32
         and logits.stride(1) == 1
+        and logits.shape[1] % 4 == 0  # collect's tail vector must stay in the row
         and logits.shape[0] * logits.stride(0) * 4 < 2**31
         and 0 < topk <= 2048
         and topk & (topk - 1) == 0  # the selector's output tile is tl.arange(0, topk)

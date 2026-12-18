@@ -63,5 +63,19 @@ def test_enabled_route_does_not_need_topk_v2(monkeypatch):
     assert out is sentinel
 
 
+def test_row_width_not_multiple_of_4_is_declined(monkeypatch):
+    """The collector loads 16-byte vectors up to the row's tail; an L-wide row with
+    L % 4 != 0 (eager page-size-1 decode) would read past the tensor."""
+    monkeypatch.setattr(dsa_topk_backend, "_is_hip", True)
+    monkeypatch.setenv("SGLANG_DSA_TOPK_TRITON", "1")
+    fake = types.ModuleType("triton_topk_transform")
+    fake.MAX_ROWS = 128
+    monkeypatch.setitem(
+        sys.modules, "sglang.kernels.ops.attention.dsa.triton_topk_transform", fake
+    )
+    assert dsa_topk_backend._use_triton_topk(torch.zeros(2, 4096), 2048) is True
+    assert dsa_topk_backend._use_triton_topk(torch.zeros(2, 4097), 2048) is False
+
+
 if __name__ == "__main__":
     sys.exit(pytest.main([__file__, "-v"]))
