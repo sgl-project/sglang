@@ -152,18 +152,18 @@ or an online acceptance estimator supported by the runtime.
     </tr>
     <tr>
       <td style={{ whiteSpace: "nowrap" }}><code>NODE_IPS</code></td>
-      <td>List the node's communication IP, for example <code>NODE_IPS=("192.168.25.209")</code>.</td>
-      <td>List all node communication IPs in the same order on every node, for example <code>NODE_IPS=("192.168.25.209" "192.168.25.212")</code>. Do not include port numbers.</td>
+      <td>List the node's communication IP, for example <code>NODE_IPS=("&lt;NODE_0_IP&gt;")</code>.</td>
+      <td>List all node communication IPs in the same order on every node, for example <code>NODE_IPS=("&lt;NODE_0_IP&gt;" "&lt;NODE_1_IP&gt;")</code>. Do not include port numbers.</td>
     </tr>
     <tr>
       <td style={{ whiteSpace: "nowrap" }}><code>NODE_RANK</code></td>
       <td>Set <code>NODE_RANK=0</code>.</td>
-      <td>Set the rank separately on each node according to its position in <code>NODE_IPS</code>. For the example above, use <code>NODE_RANK=0</code> on <code>192.168.25.209</code> and <code>NODE_RANK=1</code> on <code>192.168.25.212</code>.</td>
+      <td>Set the rank separately on each node according to its position in <code>NODE_IPS</code>. For the example above, use <code>NODE_RANK=0</code> on <code>&lt;NODE_0_IP&gt;</code> and <code>NODE_RANK=1</code> on <code>&lt;NODE_1_IP&gt;</code>.</td>
     </tr>
     <tr>
       <td style={{ whiteSpace: "nowrap" }}><code>HCCL_IF</code></td>
       <td>The single-node example uses <code>HCCL_IF="lo"</code>. To inspect available interfaces, run <code>ip -br addr</code>. To check the route to a peer, run <code>ip route get &lt;peer-node-ip&gt;</code>; use the interface shown after <code>dev</code> as <code>HCCL_IF</code>.</td>
-      <td>Set <code>HCCL_IF</code> separately on each node to its local interface for HCCL communication. For example, configure the interface on <code>192.168.25.209</code> on that node, and the interface on <code>192.168.25.212</code> on the other node. Interface names may be the same or different, depending on the cluster configuration.</td>
+      <td>Set <code>HCCL_IF</code> separately on each node to its local interface for HCCL communication. Configure the interface on <code>&lt;NODE_0_IP&gt;</code> on that node, and the interface on <code>&lt;NODE_1_IP&gt;</code> on the other node. Interface names may be the same or different, depending on the cluster configuration.</td>
     </tr>
     <tr>
       <td style={{ whiteSpace: "nowrap" }}><code>GLOO_SOCKET_IFNAME</code></td>
@@ -231,7 +231,7 @@ PORT=30000
 DIST_PORT=5567
 
 # Single-node example
-NODE_IPS=("192.168.25.209")
+NODE_IPS=("<NODE_0_IP>")
 NODE_RANK=0
 HCCL_IF="lo"
 NNODES="${#NODE_IPS[@]}"
@@ -354,7 +354,7 @@ PORT=30000
 DIST_PORT=5567
 
 # Single-node example
-NODE_IPS=("192.168.25.209")
+NODE_IPS=("<NODE_0_IP>")
 NODE_RANK=0
 HCCL_IF="lo"
 NNODES="${#NODE_IPS[@]}"
