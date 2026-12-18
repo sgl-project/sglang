@@ -4,13 +4,13 @@ description: Deploy GensPI Motubrain 2.0 world action policies over HTTP and Ope
 tag: WAM
 modalities: [action]
 use_cases: [robotics]
+highlights: ["robot policy", "HTTP + OpenPI WebSocket", "single GPU"]
 ---
 
-import { DiffusionModelTags } from "/src/snippets/diffusion/model-tags.jsx"
+<div className="not-prose sgc-recipe-tags"><a href="/cookbook/browse/by-modality#action">Action</a><a href="/cookbook/browse/by-modality?tag=wam">WAM</a><span>robot policy</span><span>HTTP + OpenPI WebSocket</span><span>single GPU</span></div>
+
 import { Deployment } from "/src/snippets/_deployment.jsx"
 import { config } from "/src/snippets/configs/GensPI/motubrain2.jsx"
-
-<DiffusionModelTags tags={["world action model", "robot policy", "HTTP + OpenPI WebSocket", "single GPU"]} />
 
 ## 1. Quick start
 
@@ -313,3 +313,9 @@ decoded_action, decoded_valid = tensors["decoded_action"], tensors["decoded_vali
 ### Validation boundaries
 
 In the initial integration PR, author-reported single-GPU NVIDIA B200 live HTTP parity replays matched native `motubrain2` inference byte for byte (regular actions and all four native outputs at seed 42) across local bundles of Distill (`24x25`), Base (`24x25`), and Base-AgileX-Piper (tested with a `24x16` robot profile) in both BF16 and standalone MXFP8 (`motubrain2[mxfp8]`), including Base-AgileX-Piper BF16 with `dit_cache_enabled` both `false` and `true`. Generated picker commands stay marked unverified pending public release of `motubrain2`, robot profiles, and PT3 stats, and H200/H100 serving, BF16 `torch.compile`, steady-state latency, and peak VRAM remain unmeasured.
+
+## 5. Run in ComfyUI
+
+import { ComfyUISupport } from "/src/snippets/diffusion/comfyui-support.jsx";
+
+<ComfyUISupport model="action" />

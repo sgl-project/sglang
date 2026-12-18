@@ -5,11 +5,11 @@ metatags:
     description: "Run SenseNova-U1.5-8B-MoT text-to-image generation with SGLang's native multimodal generation runtime."
 modalities: [image]
 use_cases: [image-generation]
+capabilities: [t2i, moe]
+highlights: ["Chinese typography", "poster layouts", "native pipeline"]
 ---
 
-import { DiffusionModelTags } from '/src/snippets/diffusion/model-tags.jsx';
-
-<DiffusionModelTags tags={["image", "text-to-image", "Chinese typography", "poster layouts", "native pipeline"]} />
+<div className="not-prose sgc-recipe-tags"><a href="/cookbook/browse/by-modality#image">Image</a><a href="/cookbook/browse/by-modality?tag=moe">MoE</a><a href="/cookbook/browse/by-modality?tag=t2i">T2I</a><span>Chinese typography</span><span>poster layouts</span><span>native pipeline</span></div>
 
 import { Deployment } from '/src/snippets/_deployment.jsx';
 import { config } from '/src/snippets/configs/SenseNova/sensenova-u15.jsx';

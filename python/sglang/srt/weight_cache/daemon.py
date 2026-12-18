@@ -240,6 +240,7 @@ class WeightCacheDaemon:
             world_size = tp_size * pp_size
             rank = tp_size * pp_rank + tp_rank
         """
+        from sglang.srt.distributed.bootstrap import _set_all_reduce_flags
         from sglang.srt.distributed.parallel_state import (
             init_distributed_environment,
             initialize_model_parallel,
@@ -252,6 +253,9 @@ class WeightCacheDaemon:
                 f"Distributed already initialized, skipping"
             )
             return
+
+        # Group construction must use the same collective backends as the client.
+        _set_all_reduce_flags()
 
         # Initialize distributed environment
         import torch.distributed as dist
@@ -365,7 +369,13 @@ class WeightCacheDaemon:
 
         # Refuse unsupported quant methods before creating distributed groups
         # or touching model weights.
-        check_ipc_quant_support(quant_method, quant_config, where="daemon")
+        check_ipc_quant_support(
+            quant_method,
+            quant_config,
+            where="daemon",
+            model_config=model_config,
+            device=current_platform.get_device(self.gpu_id),
+        )
         check_hip_vmm_support(self.transport_name, quant_method)
         # Refuse incompatible launch modes before creating distributed groups.
         if reason := weight_cache_incompatibility(

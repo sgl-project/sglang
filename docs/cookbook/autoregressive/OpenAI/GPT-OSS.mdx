@@ -3,7 +3,10 @@ title: GPT-OSS
 metatags:
     description: "Deploy GPT-OSS (20B/120B) with SGLang - configurable reasoning, full chain-of-thought, MXFP4 quantization for single GPU deployment."
 modalities: [text]
+capabilities: [moe, reasoning, tool-calling]
 ---
+
+<div className="not-prose sgc-recipe-tags"><a href="/cookbook/browse/by-modality#text">Text</a><a href="/cookbook/browse/by-modality?tag=moe">MoE</a><a href="/cookbook/browse/by-modality?tag=reasoning">Reasoning</a><a href="/cookbook/browse/by-modality?tag=tool-calling">Tool Calling</a></div>
 
 ## 1.Model Introduction
 
@@ -36,14 +39,15 @@ The GPT-OSS series comes in two sizes. Recommended starting configurations vary 
 
 **Interactive Command Generator**: Use the configuration selector below to automatically generate the appropriate deployment command for your hardware platform, model size, quantization method, and thinking capabilities.
 
-import { GPTOSSDeployment } from "/src/snippets/autoregressive/gpt-oss-deployment.jsx";
+import { Deployment } from "/src/snippets/_deployment.jsx";
+import { config } from "/src/snippets/configs/openai/gpt-oss.jsx";
 
-<GPTOSSDeployment />
+<Deployment config={config} />
 
 ### 3.2 Configuration Tips
 
-- **Native web search:** Set `EXA_API_KEY` in the SGLang server environment to enable built-in web search (Exa). No `--tool-server` is required, and requests are tagged with `x-exa-integration: sglang`.
-- **Web search defaults:** `numResults=10`, search `type="auto"`, and `contents.highlights=true`. Override with `SGLANG_EXA_NUM_RESULTS`, `SGLANG_EXA_SEARCH_TYPE`, and `SGLANG_EXA_INCLUDE_HIGHLIGHTS`.
+- **Native web search:** Opt in with `SGLANG_WEB_SEARCH_PROVIDER=epochal` or `=exa`; setting only `EPOCHAL_API_KEY` or `EXA_API_KEY` also selects that provider. [Epochal](https://epochal.com) serves a keyless free tier that is shared and rate-limited per IP, so `EPOCHAL_API_KEY` ([console.epochal.com/keys](https://console.epochal.com/keys)) is optional and only raises those limits; Exa requires `EXA_API_KEY` ([dashboard.exa.ai/api-keys](https://dashboard.exa.ai/api-keys)). Neither needs `--tool-server`, and a server that sets none of these never calls an external search API.
+- **Web search defaults:** `num_results=10` (override with `SGLANG_WEB_SEARCH_NUM_RESULTS`). Exa additionally takes `SGLANG_EXA_NUM_RESULTS`, `SGLANG_EXA_SEARCH_TYPE` (`auto`), and `SGLANG_EXA_INCLUDE_HIGHLIGHTS` (`true`), and its requests are tagged with `x-exa-integration: sglang`.
 - **Python tool:** Add `--tool-server demo` to enable the Python interpreter. Runs in a Docker sandbox by default; set `PYTHON_EXECUTION_BACKEND=UV` to run on the host (model-generated code executes locally — use with care).
 - **MCP tool servers:** For production, point SGLang at external MCP SSE servers with `--tool-server ip-1:port-1,ip-2:port-2`.
 - **Responses API:** GPT-OSS supports OpenAI's Responses API (`client.responses.create`) in addition to the standard Chat Completions API (see section 4.2.4).
@@ -435,14 +439,22 @@ The spec-v2 overlap scheduler is enabled by default. It improves performance by 
 
 #### 4.2.4 Responses API and Built-in Tools
 
-GPT-OSS supports the OpenAI Responses API with built-in tool use (web search and Python interpreter). Set `EXA_API_KEY` to enable native web search; add `--tool-server demo` only when you also want the Python tool:
+GPT-OSS supports the OpenAI Responses API with built-in tool use (web search and Python interpreter). Native web search is opt-in: select a provider on the server. Add `--tool-server demo` only when you also want the Python tool:
 
 ```shell Command
-export EXA_API_KEY=YOUR_EXA_KEY
-# Optional: server-side Exa tuning (defaults shown)
-export SGLANG_EXA_NUM_RESULTS=10
-export SGLANG_EXA_SEARCH_TYPE=auto
-export SGLANG_EXA_INCLUDE_HIGHLIGHTS=true
+# Native web search, Epochal: keyless, or EPOCHAL_API_KEY for higher rate limits
+export SGLANG_WEB_SEARCH_PROVIDER=epochal
+# export EPOCHAL_API_KEY=YOUR_EPOCHAL_KEY
+
+# Native web search, Exa: EXA_API_KEY alone also selects this provider
+# export SGLANG_WEB_SEARCH_PROVIDER=exa
+# export EXA_API_KEY=YOUR_EXA_KEY
+# export SGLANG_EXA_SEARCH_TYPE=auto
+# export SGLANG_EXA_INCLUDE_HIGHLIGHTS=true
+
+# Optional: result count for either provider (default shown)
+export SGLANG_WEB_SEARCH_NUM_RESULTS=10
+
 # Optional: run Python tool on host instead of Docker (model code executes locally)
 export PYTHON_EXECUTION_BACKEND=UV
 
@@ -481,7 +493,7 @@ response = client.responses.create(
 )
 print(response.output_text)
 
-# Web search (requires EXA_API_KEY on the SGLang server)
+# Web search (requires a web search provider configured on the SGLang server)
 response = client.responses.create(
     model="openai/gpt-oss-120b",
     instructions="You are a helpful assistant, you can search the web when needed.",

@@ -9,19 +9,17 @@ from __future__ import annotations
 
 from typing import TYPE_CHECKING, Optional
 
-from sglang.kernels.registry import register_kernel
+from sglang.kernels.registry import register_op
 from sglang.kernels.selector import get_kernel
-from sglang.kernels.spec import KernelBackend, KernelSpec
+from sglang.kernels.spec import KernelBackend
 
 if TYPE_CHECKING:
     import torch
 
-register_kernel(
-    KernelSpec(
-        op="kvcache.reshape_and_cache_flash",
-        backend=KernelBackend.TRITON,
-        target="sglang.kernels.ops.kvcache.cache_ops:launch_reshape_and_cache_flash",
-    )
+register_op(
+    "kvcache.reshape_and_cache_flash",
+    KernelBackend.TRITON,
+    target="sglang.kernels.ops.kvcache.cache_ops:launch_reshape_and_cache_flash",
 )
 
 
@@ -68,21 +66,11 @@ _TRITON_KERNELS = [
     ("mxfp8_dequant_paged", "mxfp8_dequant_paged"),
 ]
 for _mod, _fn in _TRITON_KERNELS:
-    register_kernel(
-        KernelSpec(
-            op=f"kvcache.{_fn}",
-            backend=KernelBackend.TRITON,
-            target=f"sglang.kernels.ops.kvcache.{_mod}:{_fn}",
-        )
-    )
+    register_op(f"kvcache.{_fn}", KernelBackend.TRITON, module=_mod)
 del _mod, _fn
 
-register_kernel(
-    KernelSpec(
-        op="kvcache.store_fp4_index_k_cache",
-        backend=KernelBackend.TRITON,
-        target=(
-            "sglang.kernels.ops.kvcache.dsv4_fp4_index_k_cache:store_fp4_index_k_cache"
-        ),
-    )
+register_op(
+    "kvcache.store_fp4_index_k_cache",
+    KernelBackend.TRITON,
+    module="dsv4_fp4_index_k_cache",
 )
