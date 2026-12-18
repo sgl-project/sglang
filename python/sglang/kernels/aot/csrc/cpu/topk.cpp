@@ -870,9 +870,6 @@ std::tuple<at::Tensor, at::Tensor> biased_grouped_topk_cpu(
       case 160:
         LAUNCH_BIASED_GROUPED_TOPK_KERNEL(160);
         break;
-      case 160:
-        LAUNCH_BIASED_GROUPED_TOPK_KERNEL(160, 8);
-        break;
       case 192:
         LAUNCH_BIASED_GROUPED_TOPK_KERNEL(192);
         break;
