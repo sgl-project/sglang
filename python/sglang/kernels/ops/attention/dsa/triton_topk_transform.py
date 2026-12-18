@@ -88,7 +88,8 @@ def _topk_est(
     b = tl.load(logits_ptr + r.to(tl.int64) * stride_l + p, mask=m, other=-1)
     key = _okey(b)
     ns = tl.sum(m.to(tl.int32), 0)
-    t = tl.maximum(1, tl.minimum((OVER * k * ns) // L, ns))
+    # Padded rows have L == 0: keep the divisor nonzero (they emit only -1).
+    t = tl.maximum(1, tl.minimum((OVER * k * ns) // tl.maximum(L, 1), ns))
     thr = 0
     if tl.sum((key >= 0).to(tl.int32), 0) < t:
         thr = -2147483648
@@ -148,8 +149,8 @@ def _topk_collect(
         L = gl.load(lengths_ptr + r)
         thr = gl.load(ctr_ptr + r * CSTR)
         idx = start + loc
-        # 16-byte-granular load mask (rows are 4-aligned and >= L wide, so the tail
-        # vector's extra elements are in-bounds); the exact `idx < L` gates selection.
+        # 16-byte-granular load mask: rows are >= L wide and a multiple of 4 wide (the
+        # host requires it), so the tail vector stays in bounds; `idx < L` gates selection.
         # Buffer base = the kernel argument (uniform), row folded into the 32-bit offset
         # (host asserts the logits fit in 2**31 bytes): a base derived from the reduced
         # `r` is not provably uniform and every buffer op becomes a waterfall loop.
@@ -355,7 +356,7 @@ def topk_transform_paged_triton(
     """Top-``topk`` of ``logits[row, :lengths[row]]`` mapped to physical KV slots
     ``page_table[row, p // page_size] * page_size + p % page_size``; ``-1`` padded.
 
-    ``logits`` fp32 ``[rows, >= max(lengths)]`` with unit column stride,
+    ``logits`` fp32 ``[rows, >= max(lengths)]``, a multiple of 4 wide, unit column stride,
     ``page_table`` int32 ``[rows, pages]``.  ``rows <= MAX_ROWS`` and
     ``rows * logits.stride(0) * 4 < 2**31`` (32-bit buffer offsets).
     """
@@ -363,6 +364,7 @@ def topk_transform_paged_triton(
     assert 0 < rows <= MAX_ROWS, rows
     assert page_size & (page_size - 1) == 0, page_size
     assert logits.dtype == torch.float32 and logits.stride(1) == 1
+    assert logits.shape[1] % 4 == 0, logits.shape  # collect loads 16-byte vectors
     li = logits.view(torch.int32)
     sl = li.stride(0)
     ctr, ckey, cidx = _estimate_and_collect(li, lengths, topk)

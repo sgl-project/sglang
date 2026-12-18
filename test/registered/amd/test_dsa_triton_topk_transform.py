@@ -88,6 +88,24 @@ class TestTritonTopkTransform(unittest.TestCase):
         logits = torch.randn(8, 4096, device=self.dev)
         self._check(logits, torch.tensor([1, 100, 2047, 2048, 7, 0 + 5, 30, 1000]))
 
+    def test_empty_rows_in_mixed_batch(self):
+        """Padded rows (length 0) return only -1 next to rows that sample."""
+        g = torch.Generator(device=self.dev).manual_seed(1)
+        logits = torch.randn(4, 100_000, device=self.dev, generator=g)
+        self._check(logits, torch.tensor([0, 100_000, 0, 30_000]))
+
+    def test_unaligned_row_tail_is_selected(self):
+        """Lengths with L % 4 != 0 in the last, partly valid 16-byte vector of a row:
+        the elements below L are still loaded and selected."""
+        g = torch.Generator(device=self.dev).manual_seed(2)
+        for width in (4100, 8192, 100_004):
+            with self.subTest(width=width):
+                logits = torch.randn(2, width, device=self.dev, generator=g)
+                lens = torch.tensor([width - 3, width - 1])
+                for r, n in enumerate(lens.tolist()):
+                    logits[r, n - 3 : n] = 100.0
+                self._check(logits, lens)
+
     def test_candidate_overflow_takes_exact_path(self):
         """A row whose sampled probes see only zeros while 5000 ones sit between
         them: the sampled threshold admits the whole row (> CAND candidates), and
