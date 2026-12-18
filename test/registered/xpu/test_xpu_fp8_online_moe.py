@@ -15,6 +15,7 @@ from sglang.srt.hardware_backend.xpu.quantization.fp8_online_moe import (
     XPUOnlineFp8MoEMethod,
 )
 from sglang.srt.layers.moe.fused_moe_triton.layer import FusedMoE
+from sglang.srt.layers.moe.utils import requires_global_experts
 from sglang.srt.layers.quantization.fp8 import Fp8Config, Fp8MoEMethod
 from sglang.srt.model_loader.weight_utils import initialize_dummy_weights
 from sglang.srt.utils import is_xpu
@@ -68,7 +69,9 @@ class _StubFusedMoE(torch.nn.Module):
 
     def weight_loader(self, param, loaded_weight, weight_name, shard_id, expert_id):
         """FusedMoE.weight_loader: global -> local expert (EP), then TP narrowing."""
-        for local_expert_id in self._weight_loader_expert_ids(param, expert_id):
+        for local_expert_id in self._weight_loader_expert_ids(
+            expert_id, require_global_experts=requires_global_experts(param)
+        ):
             self._load_model_weight_or_group_weight_scale(
                 shard_dim=SHARD_DIM[shard_id],
                 expert_data=param.data[local_expert_id],

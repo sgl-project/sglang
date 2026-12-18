@@ -2294,13 +2294,20 @@ class Mxfp4OnlineMoEMethod(Mxfp4MoEMethod):
                     w = _shard(w, 1 if sid == "w13" else 2, split)
                     return self.load_online_slab(layer, pn, slice(0, w.shape[0]), w)
                 for ge, ew in enumerate(w):
-                    if les := list(layer._weight_loader_expert_ids(param, ge)):
+                    # Only per-expert input scales keep every expert; these are weights.
+                    if les := list(
+                        layer._weight_loader_expert_ids(
+                            ge, require_global_experts=False
+                        )
+                    ):
                         sw = _shard(ew, 0 if sid == "w13" else 1, split)
                         for le in les:
                             self._quantize_expert_slice(layer, pn, le, sw, sid)
                 return
             sw = _shard(w, 0 if sid != "w2" else 1, split)
-            for le in layer._weight_loader_expert_ids(param, expert_id):
+            for le in layer._weight_loader_expert_ids(
+                expert_id, require_global_experts=False
+            ):
                 self._quantize_expert_slice(layer, pn, le, sw, sid)
 
         return _loader
