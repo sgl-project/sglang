@@ -298,9 +298,7 @@ class TestFusedKvNormRopeWrite(CustomTestCase):
             POOL, HEADS, HEAD_DIM, device=DEVICE, dtype=torch.float8_e4m3fn
         )
         fp8_v = torch.zeros_like(fp8_k)
-        mxfp8_view = MHAView.__new__(MHAView)
-        mxfp8_view.is_mxfp8 = True
-        mxfp8_view.is_quantized_kv_cache = False
+        mxfp8_view = Mock(spec=MHAView, is_mxfp8=True, is_quantized_kv_cache=False)
         mxfp8_pool = SimpleNamespace(
             layer_router=SimpleNamespace(
                 layer=lambda lid: SimpleNamespace(owner=True, view=mxfp8_view),
@@ -315,7 +313,7 @@ class TestFusedKvNormRopeWrite(CustomTestCase):
             )
         )
 
-        legacy_mxfp8 = MHATokenToKVPoolMXFP8.__new__(MHATokenToKVPoolMXFP8)
+        legacy_mxfp8 = Mock(spec=MHATokenToKVPoolMXFP8)
         legacy_mxfp8_pool = SimpleNamespace(
             layer_router=SimpleNamespace(
                 layer=lambda lid: SimpleNamespace(owner=True, view=legacy_mxfp8),
@@ -331,8 +329,7 @@ class TestFusedKvNormRopeWrite(CustomTestCase):
         )
 
         def _make_dflash_dummy(v_scale):
-            dflash_attn = DFlashAttention.__new__(DFlashAttention)
-            torch.nn.Module.__init__(dflash_attn)
+            dflash_attn = Mock(spec=DFlashAttention)
             dflash_attn.head_dim = HEAD_DIM
             dflash_attn.kv_size = KV
             dflash_attn.q_size = KV
