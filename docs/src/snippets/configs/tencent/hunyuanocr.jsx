@@ -60,7 +60,7 @@ export const config = {
     {
       match: { hw: "rtx4090" },
       nnodes: 1,
-      verificationStatus: "in-progress",
+      verificationStatus: "verified",
       env: [],
       flags: [
         "--model-path {{MODEL_NAME}}",
