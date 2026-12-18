@@ -7,12 +7,14 @@ activations.
 
 from __future__ import annotations
 
+import math
 import statistics
 import time
 from itertools import chain, product
 from typing import TYPE_CHECKING, Callable, Collection, Iterable, Mapping, Sequence
 
 import msgspec
+import torch
 import torch.nn as nn
 
 from sglang.multimodal_gen.runtime.managers.memory_managers.component_residency import (
@@ -32,6 +34,7 @@ from sglang.multimodal_gen.runtime.managers.memory_managers.layerwise_offload im
     estimate_layer_weight_bytes,
     is_layerwise_offloaded_module,
     iter_materialized_weights,
+    release_unused_pinned_memory,
 )
 from sglang.multimodal_gen.runtime.managers.memory_managers.layerwise_offload_components import (
     RESIDENCY_POLICIES,
@@ -117,6 +120,66 @@ def describe_error(error: BaseException) -> str:
     dropped by any truthiness filter)."""
     text = str(error)
     return f"{type(error).__name__}: {text}" if text else type(error).__name__
+
+
+class H2DBandwidth(msgspec.Struct, frozen=True):
+    """Host-to-device copy rates for the transfer model.
+
+    The defaults are the constants above, used until a measurement from
+    ``measure_h2d_bandwidth`` is passed in.
+    """
+
+    pinned_bytes_per_second: float = ESTIMATED_PINNED_H2D_BYTES_PER_SECOND
+    pageable_bytes_per_second: float = (
+        ESTIMATED_PINNED_H2D_BYTES_PER_SECOND / PAGEABLE_H2D_COST_MULTIPLIER
+    )
+
+    def pageable_cost_multiplier(self) -> float:
+        """Pinned-copy work of one pageable byte."""
+        return self.pinned_bytes_per_second / self.pageable_bytes_per_second
+
+    def transfer_ns(self, pinned_equivalent_bytes: float) -> int:
+        return int(
+            pinned_equivalent_bytes / self.pinned_bytes_per_second * 1_000_000_000
+        )
+
+
+DEFAULT_H2D_BANDWIDTH = H2DBandwidth()
+
+
+def measure_h2d_bandwidth(
+    device: torch.device | str | int | None = None,
+    *,
+    num_bytes: int = 256 * 1024**2,
+    repeats: int = 3,
+) -> H2DBandwidth:
+    """Time pinned and pageable host-to-device copies on a CUDA ``device``.
+
+    Each kind gets one untimed copy, then the median of ``repeats`` timed
+    copies. Pageable rates move with host memory contention, so the result
+    describes the host at the time of the call.
+    """
+    device = torch.device("cuda" if device is None else device)
+    destination = torch.empty(num_bytes, dtype=torch.uint8, device=device)
+    rates = []
+    try:
+        for pin_memory in (True, False):
+            source = torch.ones(num_bytes, dtype=torch.uint8, pin_memory=pin_memory)
+            destination.copy_(source, non_blocking=pin_memory)
+            torch.cuda.synchronize(device)
+            samples = []
+            for _ in range(repeats):
+                start = time.perf_counter()
+                destination.copy_(source, non_blocking=pin_memory)
+                torch.cuda.synchronize(device)
+                samples.append(num_bytes / (time.perf_counter() - start))
+            rates.append(statistics.median(samples))
+    finally:
+        source = None  # drop the pinned buffer before emptying the host cache
+        release_unused_pinned_memory()
+    return H2DBandwidth(
+        pinned_bytes_per_second=rates[0], pageable_bytes_per_second=rates[1]
+    )
 
 
 class WarmupMemoryRecord(msgspec.Struct, frozen=True):
@@ -260,6 +323,10 @@ class RankResidencyReport(msgspec.Struct, frozen=True):
     # future growth: the current placement was measured against the physical
     # budget and must not become retroactively infeasible after a rollback.
     planning_headroom_correction_bytes: int = 0
+    # Allocation ceilings fixed by the first successful calibration, kept
+    # apart from the card budget so a later probe cannot raise them.
+    peak_allocation_limit_bytes: int | None = None
+    phase_allocation_limit_bytes: dict[str, int] = {}
     target_workload_measured: bool = False
     observed_reserved_bytes: int = 0
     estimated_peak_bytes_by_phase: dict[str, int] = {}
@@ -382,13 +449,13 @@ def estimate_layerwise_layer_uses(
     target_units: int | None,
     target_num_inference_steps: int,
 ) -> dict[str, dict[str, tuple[int, ...]]]:
-    """Estimate per-request layer calls from the calibration forward.
+    """Estimate per-request layer calls from the calibration forwards.
 
-    A full-shape memory probe deliberately runs only a few denoise steps.
-    Stage-attributed calls use that stage's measured and target iteration
-    counts, so independent shape, paint, refiner, and chunk loops are not all
-    multiplied by one request-wide ratio. Legacy records retain the repeated
-    DiT-layer heuristic.
+    Calibration runs only a few denoise steps. When the largest measured shape
+    ran at two or more step counts, each layer's calls are fitted as
+    c(N) = a + b*N and read at the target N. Layers without two such points
+    scale each stage by its measured and target iteration counts, or by the
+    repeated DiT-layer heuristic for records without stage counts.
     """
     successful = [record for record in records if record.succeeded]
     if target_units is not None:
@@ -397,6 +464,9 @@ def estimate_layerwise_layer_uses(
         ]
         if covering:
             successful = covering
+    fitted = _fit_layerwise_layer_uses(
+        _same_shape_as_largest(successful), max(1, target_num_inference_steps)
+    )
 
     estimated: dict[str, dict[str, list[int]]] = {}
     for record in successful:
@@ -461,12 +531,87 @@ def estimate_layerwise_layer_uses(
                                 count * target_num_inference_steps + source_steps - 1
                             ) // source_steps
                     target[layer_index] = max(target[layer_index], scaled)
-    return {
+    scaled_layers = sorted(
+        f"{component_name}.{layer_name}"
+        for component_name, groups in estimated.items()
+        for layer_name in groups
+        if layer_name not in fitted.get(component_name, {})
+    )
+    if scaled_layers:
+        logger.debug(
+            "Layer calls of %s lack two step counts at the largest shape; "
+            "scaling them by iteration ratios instead of a fit",
+            ", ".join(scaled_layers),
+        )
+    estimates = {
         component_name: {
             layer_name: tuple(counts) for layer_name, counts in groups.items()
         }
         for component_name, groups in estimated.items()
     }
+    for component_name, groups in fitted.items():
+        estimates.setdefault(component_name, {}).update(groups)
+    return estimates
+
+
+def _same_shape_as_largest(
+    records: Sequence[WarmupMemoryRecord],
+) -> list[WarmupMemoryRecord]:
+    if not records:
+        return []
+    largest = max(records, key=WarmupMemoryRecord.workload_units)
+    shape = (largest.width, largest.height, largest.num_frames)
+    return [
+        record
+        for record in records
+        if (record.width, record.height, record.num_frames) == shape
+    ]
+
+
+def _affine_at(points: Mapping[int, float], target: int) -> float:
+    """Least-squares a + b*N through points keyed by step count, read at target."""
+    slope, intercept = statistics.linear_regression(list(points), list(points.values()))
+    return intercept + slope * target
+
+
+def _fit_layerwise_layer_uses(
+    series: Sequence[WarmupMemoryRecord], target_num_inference_steps: int
+) -> dict[str, dict[str, tuple[int, ...]]]:
+    """Fit each layer's calls over the step counts measured at one shape.
+
+    Fitting a layer's total equals summing per-stage fits: every stage's calls
+    are part of the total at the same step counts. Records repeated at one
+    step count keep the larger count.
+    """
+    points: dict[tuple[str, str], dict[int, tuple[int, ...]]] = {}
+    for record in series:
+        for component_name, groups in record.layerwise_layer_uses.items():
+            for layer_name, counts in groups.items():
+                by_steps = points.setdefault((component_name, layer_name), {})
+                previous = by_steps.get(record.num_inference_steps, counts)
+                if len(previous) == len(counts):
+                    by_steps[record.num_inference_steps] = tuple(
+                        map(max, previous, counts)
+                    )
+    fitted: dict[str, dict[str, tuple[int, ...]]] = {}
+    for (component_name, layer_name), by_steps in points.items():
+        lengths = {len(counts) for counts in by_steps.values()}
+        if len(by_steps) < 2 or len(lengths) != 1:
+            continue
+        fitted.setdefault(component_name, {})[layer_name] = tuple(
+            max(
+                0,
+                math.ceil(
+                    _affine_at(
+                        {steps: counts[index] for steps, counts in by_steps.items()},
+                        target_num_inference_steps,
+                    )
+                    - 1e-6
+                ),
+            )
+            for index in range(lengths.pop())
+        )
+    return fitted
 
 
 def _component_stages(
@@ -541,10 +686,12 @@ def estimate_default_workload_timing(
 ) -> tuple[int, dict[str, int], dict[str, tuple[str, ...]]]:
     """Estimate full-request and stage durations from the warmup workload.
 
-    Repeated stages scale by their own measured/default iteration counts. The
-    full-shape probe intentionally executes only a few steps, so using its raw
-    total would make every one-shot encoder transfer look important relative
-    to a long video request.
+    The full-shape probe intentionally executes only a few steps, so using its
+    raw total would make every one-shot encoder transfer look important
+    relative to a long video request. When the largest measured shape was
+    timed at two or more step counts, every stage and the untimed remainder
+    are fitted as T(N) = a + b*N. Otherwise repeated stages scale by their own
+    measured/default iteration counts.
     """
     successful = [record for record in records if record.succeeded]
     if not successful:
@@ -555,6 +702,17 @@ def estimate_default_workload_timing(
         ]
         if at_target:
             successful = at_target
+    series = [
+        record
+        for record in _same_shape_as_largest(successful)
+        if record.total_duration_ms > 0 and record.stage_duration_ms
+    ]
+    if len({record.num_inference_steps for record in series}) > 1:
+        return _fit_workload_timing(series, max(1, target_num_inference_steps))
+    logger.debug(
+        "Warmup timing lacks two step counts at the largest shape; scaling "
+        "stages by iteration ratios instead of a fit"
+    )
     representative = max(
         successful,
         key=lambda record: (
@@ -610,6 +768,68 @@ def estimate_default_workload_timing(
     )
 
 
+def _fit_workload_timing(
+    series: Sequence[WarmupMemoryRecord], target_num_inference_steps: int
+) -> tuple[int, dict[str, int], dict[str, tuple[str, ...]]]:
+    """Fit stage and untimed request time over step counts at one shape.
+
+    Records repeated at one step count keep the fastest, so a warm repeat
+    replaces a cold first request.
+    """
+    stage_points: dict[str, dict[int, float]] = {}
+    untracked_points: dict[int, float] = {}
+    component_stages: dict[str, set[str]] = {}
+    for record in series:
+        steps = record.num_inference_steps
+        for stage_name, duration_ms in record.stage_duration_ms.items():
+            by_steps = stage_points.setdefault(stage_name, {})
+            by_steps[steps] = min(duration_ms, by_steps.get(steps, duration_ms))
+        untracked_ms = max(
+            0.0, record.total_duration_ms - sum(record.stage_duration_ms.values())
+        )
+        untracked_points[steps] = min(
+            untracked_ms, untracked_points.get(steps, untracked_ms)
+        )
+        for component_name, stage_names in _component_stages(
+            record, timed_stage_names=set(record.stage_duration_ms)
+        ).items():
+            component_stages.setdefault(component_name, set()).update(stage_names)
+
+    single_point = sorted(
+        stage_name for stage_name, by_steps in stage_points.items() if len(by_steps) < 2
+    )
+    if single_point:
+        logger.debug(
+            "Stages %s were timed at one step count; keeping their measured duration",
+            ", ".join(single_point),
+        )
+    stage_duration_ns = {
+        stage_name: max(
+            0,
+            int(
+                (
+                    _affine_at(by_steps, target_num_inference_steps)
+                    if len(by_steps) > 1
+                    else min(by_steps.values())
+                )
+                * 1_000_000
+            ),
+        )
+        for stage_name, by_steps in stage_points.items()
+    }
+    untracked_ns = max(
+        0, int(_affine_at(untracked_points, target_num_inference_steps) * 1_000_000)
+    )
+    return (
+        sum(stage_duration_ns.values()) + untracked_ns,
+        stage_duration_ns,
+        {
+            component_name: tuple(sorted(stage_names))
+            for component_name, stage_names in component_stages.items()
+        },
+    )
+
+
 def estimate_candidate_latency_savings_ns(
     *,
     candidates: Iterable[ResidencyTarget],
@@ -617,6 +837,7 @@ def estimate_candidate_latency_savings_ns(
     stage_duration_ns: Mapping[str, int] | None = None,
     component_stages: Mapping[str, tuple[str, ...]] | None = None,
     repeated_components: Iterable[str] = (),
+    h2d_bandwidth: H2DBandwidth = DEFAULT_H2D_BANDWIDTH,
 ) -> dict[str, int]:
     """Estimate each complete placement relative to the measured one.
 
@@ -669,10 +890,8 @@ def estimate_candidate_latency_savings_ns(
             else component_stage_duration_ns or request_duration_ns
         )
         for candidate in component_candidates:
-            relative_savings_ns = int(
-                (candidate.h2d_bytes_per_request - current.h2d_bytes_per_request)
-                / ESTIMATED_PINNED_H2D_BYTES_PER_SECOND
-                * 1_000_000_000
+            relative_savings_ns = h2d_bandwidth.transfer_ns(
+                candidate.h2d_bytes_per_request - current.h2d_bytes_per_request
             )
             # A measured stage bounds how much latency a placement can remove,
             # but not how much an unmeasured mechanism can add. Clipping both
@@ -688,18 +907,12 @@ def estimate_candidate_latency_savings_ns(
             continue
         component_maximum_bytes = maximum_h2d_bytes[candidate.component_name]
         if component_maximum_bytes <= 0:
-            estimates[candidate.option_key()] = int(
+            estimates[candidate.option_key()] = h2d_bandwidth.transfer_ns(
                 candidate.h2d_bytes_per_request
-                / ESTIMATED_PINNED_H2D_BYTES_PER_SECOND
-                * 1_000_000_000
             )
             continue
 
-        transfer_upper_bound_ns = int(
-            component_maximum_bytes
-            / ESTIMATED_PINNED_H2D_BYTES_PER_SECOND
-            * 1_000_000_000
-        )
+        transfer_upper_bound_ns = h2d_bandwidth.transfer_ns(component_maximum_bytes)
         component_stage_duration_ns = sum(
             stage_duration_ns.get(stage_name, 0)
             for stage_name in component_stages.get(candidate.component_name, ())
@@ -732,11 +945,7 @@ def estimate_candidate_latency_savings_ns(
             remaining_transfer_bytes = max(
                 0, component_maximum_bytes - candidate.h2d_bytes_per_request
             )
-            remaining_transfer_ns = int(
-                remaining_transfer_bytes
-                / ESTIMATED_PINNED_H2D_BYTES_PER_SECOND
-                * 1_000_000_000
-            )
+            remaining_transfer_ns = h2d_bandwidth.transfer_ns(remaining_transfer_bytes)
             estimates[candidate.option_key()] = max(
                 0,
                 transfer_upper_bound_ns
@@ -1203,12 +1412,14 @@ def _layerwise_transfer_work_bytes(
     pinned_layers: tuple[tuple[int, ...], ...],
     uses_per_streamed_layer: int,
     layer_uses: tuple[tuple[int, ...], ...] | None = None,
+    pageable_cost_multiplier: float,
 ) -> int:
     """Relative transfer work for one request under a layerwise placement.
 
-    Pageable copies are weighted 2x: the CUDA driver stages them through an
-    internal pinned buffer and the copy cannot run ahead of compute. This is a
-    conservative ordering metric rather than a latency prediction.
+    Pageable bytes count ``pageable_cost_multiplier`` times: the CUDA driver
+    stages them through an internal pinned buffer and the copy cannot run
+    ahead of compute. This is a conservative ordering metric rather than a
+    latency prediction.
     """
     policies = _resolve_layerwise_policies(managers, residency_policies)
     resolved_uses = _resolve_layerwise_uses(
@@ -1216,7 +1427,7 @@ def _layerwise_transfer_work_bytes(
         layer_uses=layer_uses,
         fallback_uses=uses_per_streamed_layer,
     )
-    total = 0
+    pinned_total = pageable_total = 0
     for manager, resident_count, policy, pinned_indices, manager_uses in zip(
         managers, resident_layers, policies, pinned_layers, resolved_uses
     ):
@@ -1231,11 +1442,11 @@ def _layerwise_transfer_work_bytes(
         for layer_idx, weight_bytes in manager.layer_weight_bytes().items():
             observed_uses = manager_uses[layer_idx]
             uses = observed_uses if layer_idx in streamed else min(1, observed_uses)
-            transfer_multiplier = (
-                1 if layer_idx in pinned else PAGEABLE_H2D_COST_MULTIPLIER
-            )
-            total += uses * transfer_multiplier * weight_bytes
-    return total
+            if layer_idx in pinned:
+                pinned_total += uses * weight_bytes
+            else:
+                pageable_total += uses * weight_bytes
+    return pinned_total + round(pageable_cost_multiplier * pageable_total)
 
 
 def _resolve_layerwise_uses(
@@ -1894,6 +2105,7 @@ def _unconfigured_layerwise_targets(
     tune_residency_policy: bool,
     component_used: bool,
     layer_uses_by_name: Mapping[str, tuple[int, ...]] | None,
+    pageable_cost_multiplier: float,
 ) -> tuple[list[ResidencyTarget], int]:
     """Virtual layerwise frontier for a component still using coarse offload.
 
@@ -1932,9 +2144,10 @@ def _unconfigured_layerwise_targets(
         pinned_layers=empty_pins,
         uses_per_streamed_layer=uses_per_request,
         layer_uses=layer_uses,
+        pageable_cost_multiplier=pageable_cost_multiplier,
     )
     coarse_transfer_work = (
-        PAGEABLE_H2D_COST_MULTIPLIER * full_weight_bytes if component_used else 0
+        round(pageable_cost_multiplier * full_weight_bytes) if component_used else 0
     )
     coarse_savings = max(0, maximum_transfer_work - coarse_transfer_work)
     current_resident = current_mode == RESIDENT
@@ -1949,13 +2162,33 @@ def _unconfigured_layerwise_targets(
         if current_resident
         else max(layer_host_store_bytes, default=0)
     )
+    policy_frontiers = [
+        (
+            resident_layers,
+            _layerwise_policy_targets(
+                managers=managers,
+                resident_layers=resident_layers,
+                tune_policy=tune_residency_policy,
+            ),
+        )
+        for resident_layers in _layerwise_resident_targets(
+            managers, layer_uses=layer_uses
+        )
+    ]
+    # Same budget as the configured frontier. Every distinct layer size is a
+    # separate HostPin group, so a component with uneven layers would
+    # otherwise build a pin frontier too large to search at startup.
+    max_pin_targets = min(
+        MAX_LAYERWISE_PIN_TARGETS,
+        max(
+            1,
+            MAX_LAYERWISE_COMPONENT_TARGETS
+            // max(1, sum(len(policies) for _, policies in policy_frontiers)),
+        ),
+    )
     targets = []
-    for resident_layers in _layerwise_resident_targets(managers, layer_uses=layer_uses):
-        for policies in _layerwise_policy_targets(
-            managers=managers,
-            resident_layers=resident_layers,
-            tune_policy=tune_residency_policy,
-        ):
+    for resident_layers, policy_frontier in policy_frontiers:
+        for policies in policy_frontier:
             resident_bytes = sum(
                 manager.resident_weight_bytes(count, policy)
                 for manager, count, policy in zip(managers, resident_layers, policies)
@@ -1974,6 +2207,7 @@ def _unconfigured_layerwise_targets(
                     current_pinned_layers=empty_pins,
                     uses_per_streamed_layer=uses_per_request,
                     layer_uses=layer_uses,
+                    max_targets=max_pin_targets,
                 )
                 if allow_host_pin_reallocation
                 else [empty_pins]
@@ -1993,6 +2227,7 @@ def _unconfigured_layerwise_targets(
                     pinned_layers=pinned_layers,
                     uses_per_streamed_layer=uses_per_request,
                     layer_uses=layer_uses,
+                    pageable_cost_multiplier=pageable_cost_multiplier,
                 )
                 targets.append(
                     ResidencyTarget(
@@ -2087,6 +2322,7 @@ def collect_residency_targets(
     host_pin_headroom_bytes: int | None = None,
     request_duration_ns: int = 0,
     latency_upper_bound_ns_by_component: Mapping[str, int] | None = None,
+    h2d_bandwidth: H2DBandwidth = DEFAULT_H2D_BANDWIDTH,
 ) -> list[ResidencyTarget]:
     """Build bounded target-state frontiers for auto-managed components.
 
@@ -2101,6 +2337,7 @@ def collect_residency_targets(
     Other large layerwise frontiers retain bounded samples across device, host,
     transition-scratch, and transfer-utility tradeoffs.
     """
+    pageable_cost_multiplier = h2d_bandwidth.pageable_cost_multiplier()
     custom_names = set(custom_strategy_names)
     mixed_dtype_names = set(mixed_dtype_components)
     required_resident_names = set(required_resident_components)
@@ -2236,6 +2473,7 @@ def collect_residency_targets(
                         tune_residency_policy=tune_residency_policy,
                         component_used=component_used,
                         layer_uses_by_name=component_layer_uses,
+                        pageable_cost_multiplier=pageable_cost_multiplier,
                     )
                 )
             uses_per_request = (
@@ -2244,7 +2482,7 @@ def collect_residency_targets(
                 else int(component_used)
             )
             component_transfer_work = (
-                PAGEABLE_H2D_COST_MULTIPLIER * weight_bytes if component_used else 0
+                round(pageable_cost_multiplier * weight_bytes) if component_used else 0
             )
             candidates.extend(
                 [
@@ -2356,11 +2594,12 @@ def collect_residency_targets(
             pinned_layers=tuple(() for _ in managers),
             uses_per_streamed_layer=uses_per_request,
             layer_uses=layer_uses,
+            pageable_cost_multiplier=pageable_cost_multiplier,
         )
         full_weight_bytes = max(_module_weight_bytes(module), managed_weight_bytes)
         unmanaged_weight_bytes = max(0, full_weight_bytes - managed_weight_bytes)
         component_transfer_work = (
-            PAGEABLE_H2D_COST_MULTIPLIER * full_weight_bytes if component_used else 0
+            round(pageable_cost_multiplier * full_weight_bytes) if component_used else 0
         )
         maximum_transfer_work = max(
             layerwise_maximum_transfer_work, component_transfer_work
@@ -2372,11 +2611,7 @@ def collect_residency_targets(
             )
         pin_utility_cannot_saturate = (
             latency_upper_bound_ns > 0
-            and int(
-                maximum_transfer_work
-                / ESTIMATED_PINNED_H2D_BYTES_PER_SECOND
-                * 1_000_000_000
-            )
+            and h2d_bandwidth.transfer_ns(maximum_transfer_work)
             <= latency_upper_bound_ns
         )
 
@@ -2489,6 +2724,7 @@ def collect_residency_targets(
                     pinned_layers=target_pinned_layers,
                     uses_per_streamed_layer=uses_per_request,
                     layer_uses=layer_uses,
+                    pageable_cost_multiplier=pageable_cost_multiplier,
                 )
                 unpin_scratch, pin_scratch = _layerwise_host_transition_bytes(
                     managers=managers,
@@ -2667,7 +2903,7 @@ def _vram_reserve_bytes(budget_bytes: int, *, target_workload_measured: bool) ->
 def current_placement_reserve_shortfall_bytes(
     reports: Iterable[RankResidencyReport],
 ) -> int:
-    """Return the largest reserve deficit of the measured placement.
+    """Return the largest allocation or reserve deficit of the measured placement.
 
     This checks the placement that just executed without regenerating a
     candidate frontier or running the optimizer. It is therefore suitable for
@@ -2699,12 +2935,32 @@ def current_placement_reserve_shortfall_bytes(
         # must still leave the same reserve for the next request.
         realized_footprint = max(measured_peak, report.observed_reserved_bytes)
         shortfalls.append(realized_footprint + reserve - report.budget_bytes)
+        if report.peak_allocation_limit_bytes is not None:
+            shortfalls.append(measured_peak - report.peak_allocation_limit_bytes)
+        for phase_name, phase_peak in report.estimated_peak_bytes_by_phase.items():
+            phase_limit = report.phase_allocation_limit_bytes.get(
+                _phase_base_name(phase_name)
+            )
+            if phase_limit is not None:
+                shortfalls.append(phase_peak - phase_limit)
     return max(0, max(shortfalls, default=0))
+
+
+def _phase_base_name(phase_name: str) -> str:
+    return phase_name.split(":layout:", 1)[0]
+
+
+def _phase_allocation_limit(report: RankResidencyReport, phase_name: str) -> int | None:
+    return report.phase_allocation_limit_bytes.get(
+        _phase_base_name(phase_name), report.peak_allocation_limit_bytes
+    )
 
 
 def _binding_phase_constraints(
     report: RankResidencyReport,
     candidate_component_names: set[str],
+    *,
+    reserve_bytes: int,
 ) -> list[
     tuple[
         str,
@@ -2719,9 +2975,11 @@ def _binding_phase_constraints(
     """Keep the binding measured and conservative unobserved phases.
 
     Every candidate has the same device delta in phases with the same active
-    component set. The lower peaks are therefore provably redundant; removing
-    them reduces the exact optimizer's resource dimension without changing
-    its feasible placements. A short calibration may not reach a later
+    component set, so only the phase with the least remaining budget binds;
+    removing the others reduces the exact optimizer's resource dimension
+    without changing its feasible placements. The remaining budget includes a
+    frozen allocation limit, so a smaller peak can still bind. A short
+    calibration may not reach a later
     timestep-routed component (for example the second DiT in a two-stage
     denoiser), so give each unobserved candidate a synthetic phase at the
     measured request peak. This prevents permanent residents from being
@@ -2741,6 +2999,14 @@ def _binding_phase_constraints(
     )
     current_device_bytes = dict(report.current_device_weight_bytes_by_component)
     current_active_bytes = dict(report.current_active_weight_bytes_by_component)
+
+    def tightness(phase_name: str, peak: int) -> tuple[int, str]:
+        limit = report.budget_bytes - reserve_bytes
+        allocation_limit = _phase_allocation_limit(report, phase_name)
+        if allocation_limit is not None:
+            limit = min(limit, allocation_limit)
+        return peak - limit, phase_name
+
     for candidate in report.candidates:
         if (
             candidate.current_placement
@@ -2828,7 +3094,7 @@ def _binding_phase_constraints(
         measured = tuple(sorted(measured_components & candidate_component_names))
         layout = (present, measured, used, prefetched, full_weight_transitions)
         current = binding.get(layout)
-        if current is None or (phase_peak, phase_name) > (current[1], current[0]):
+        if current is None or tightness(phase_name, phase_peak) > tightness(*current):
             binding[layout] = (phase_name, phase_peak)
     observed_components = {
         component_name
@@ -2872,7 +3138,7 @@ def _binding_phase_constraints(
             ),
         )
         current = binding.get(layout)
-        if current is None or synthetic[1] > current[1]:
+        if current is None or tightness(*synthetic)[0] > tightness(*current)[0]:
             binding[layout] = synthetic
     return [
         (
@@ -3068,7 +3334,11 @@ def plan_auto_residency(*, reports: list[RankResidencyReport]) -> AutoResidencyP
 
     candidate_component_names = {candidate.component_name for candidate in candidates}
     phase_constraints = {
-        report.rank: _binding_phase_constraints(report, candidate_component_names)
+        report.rank: _binding_phase_constraints(
+            report,
+            candidate_component_names,
+            reserve_bytes=reserves_by_rank[report.rank],
+        )
         for report in reports
     }
     current_placement_reserve_shortfall = max(
@@ -3101,6 +3371,16 @@ def plan_auto_residency(*, reports: list[RankResidencyReport]) -> AutoResidencyP
                 - reserves_by_rank[report.rank]
                 - report.planning_headroom_correction_bytes
             )
+            allocation_limit = _phase_allocation_limit(
+                report, resource_name.removeprefix(f"gpu:rank{report.rank}:")
+            )
+            if allocation_limit is not None:
+                available = min(
+                    available,
+                    allocation_limit
+                    - phase_peak
+                    - report.planning_headroom_correction_bytes,
+                )
             # A successful measured placement remains a feasible zero-delta
             # baseline even when it consumed the reserve. An OOM placement is
             # different: preserving the negative shortfall forces the complete
@@ -3116,11 +3396,13 @@ def plan_auto_residency(*, reports: list[RankResidencyReport]) -> AutoResidencyP
     )
     if has_device_transition_options:
         for report in reports:
+            transition_limit = report.budget_bytes - reserves_by_rank[report.rank]
+            if report.peak_allocation_limit_bytes is not None:
+                transition_limit = min(
+                    transition_limit, report.peak_allocation_limit_bytes
+                )
             resource_budgets[f"gpu:rank{report.rank}:placement-transition"] = max(
-                0,
-                report.budget_bytes
-                - report.device_transition_allocated_bytes
-                - reserves_by_rank[report.rank],
+                0, transition_limit - report.device_transition_allocated_bytes
             )
     has_host_resources = any(
         candidate.pinned_host_delta_bytes != 0

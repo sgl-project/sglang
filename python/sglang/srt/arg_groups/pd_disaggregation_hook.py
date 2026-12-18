@@ -168,11 +168,10 @@ def handle_pd_disaggregation(server_args: ServerArgs) -> None:
             )
 
     elif cfg.disaggregation_mode == "prefill":
-        assert cfg.disaggregation_transfer_backend != "fake", (
-            "Prefill server does not support 'fake' as the transfer backend"
-        )
-
-        if envs.SGLANG_RUST_SERVER.get():
+        if cfg.disaggregation_transfer_backend == "fake":
+            if cfg.enable_pd_role_switch:
+                raise ValueError("Fake prefill does not support PD role switching.")
+        elif envs.SGLANG_RUST_SERVER.get():
             _alias_bootstrap_port_to_api_port(server_args)
 
     if cfg.disaggregation_mode in ("prefill", "decode"):
