@@ -6,11 +6,13 @@ from unittest.mock import Mock, patch
 import numpy as np
 import torch
 
+from sglang.srt.disaggregation.base.conn import KVArgs, StateType
 from sglang.srt.disaggregation.common.utils import (
     build_dcp_token_transfer_plan,
     dcp_pack_windows,
 )
 from sglang.srt.disaggregation.mode import DisaggregationMode
+from sglang.srt.disaggregation.mooncake.conn import MooncakeKVManager
 from sglang.srt.disaggregation.nixl.conn import NixlKVManager
 from sglang.srt.disaggregation.prefill import (
     SchedulerDisaggregationPrefillMixin,
@@ -19,7 +21,7 @@ from sglang.srt.disaggregation.prefill import (
 )
 from sglang.srt.disaggregation.utils import TransferBackend
 from sglang.test.ci.ci_register import register_cpu_ci
-from sglang.test.test_utils import CustomTestCase
+from sglang.test.test_utils import CustomTestCase, published_topology
 
 register_cpu_ci(est_time=2, suite="base-a-test-cpu")
 
@@ -190,6 +192,49 @@ class TestHostTensorIndicesEvent(CustomTestCase):
         sender.drop_prefetched_send_indices.assert_called_once_with()
 
 
+def _manager(case, rank, *, tp=2, hybrid=True, mooncake=False):
+    """Initialize a DCP rank with no live transport or background listeners."""
+    args = KVArgs()
+    args.engine_rank = rank
+    args.system_dp_rank = args.pp_rank = args.gpu_id = 0
+    args.kv_cache_dtype_str = "auto"
+    args.kv_item_lens = []
+    args.kv_data_ptrs = []
+    args.aux_data_ptrs = []
+    args.state_data_ptrs = []
+    args.state_item_lens = []
+    args.is_hybrid_mla_backend = hybrid
+    args.page_size = 4
+    cls = MooncakeKVManager if mooncake else NixlKVManager
+    with (
+        published_topology(
+            ranks=dict(world_rank=rank),
+            tp_size=tp,
+            dcp_size=2,
+            disaggregation_transfer_backend="mooncake" if mooncake else "nixl",
+        ) as server_args,
+        patch(
+            "sglang.srt.disaggregation.common.conn.get_local_ip_auto",
+            return_value="127.0.0.1",
+        ),
+        patch(
+            "sglang.srt.disaggregation.common.conn.get_zmq_socket_on_host",
+            return_value=(0, None),
+        ),
+        patch.object(cls, "register_buffer_to_engine"),
+        patch("sglang.srt.disaggregation.mooncake.conn.get_mooncake_transfer_engine"),
+        patch.object(MooncakeKVManager, "start_decode_thread"),
+        patch.object(NixlKVManager, "init_engine"),
+        patch.object(NixlKVManager, "_start_decode_listener_thread"),
+        patch.object(NixlKVManager, "_start_heartbeat_checker_thread"),
+    ):
+        mgr = cls(
+            args, DisaggregationMode.DECODE, server_args, is_mla_backend=not hybrid
+        )
+    case.addCleanup(mgr._zmq_ctx.term)
+    return mgr
+
+
 class TestTryDcpPack(CustomTestCase):
     def test_try_pack_uses_requested_region_and_dense_indices(self):
         """A gather must fit its rank region even when the total buffer has space."""
@@ -212,11 +257,10 @@ class TestTryDcpPack(CustomTestCase):
         )()
         src = np.array([1, 5, 9, 13], dtype=np.int64)
         pack_offset = 4 * item_len
-        mgr = object.__new__(NixlKVManager)
-        mgr.kv_args = SimpleNamespace(kv_data_ptrs=[kv.data_ptr()], num_draft_entries=0)
+        mgr = _manager(self, 1)
+        mgr.kv_args.kv_data_ptrs = [kv.data_ptr()]
         # Source rank 1 sends to decode ranks 1 and 3. Rank 3 uses the
         # second half of the pack, even though its global DCP rank is 3.
-        mgr.dcp_size, mgr.dcp_rank = 2, 1
         dst = SimpleNamespace(
             dst_dcp_rank=3, dst_dcp_size=4, dcp_token_item_lens=[item_len]
         )
@@ -414,31 +458,17 @@ class TestDcpMToNRelayout(CustomTestCase):
     def test_same_dcp_state_peer_cannot_duplicate_whole_pages(self):
         # Decode rank 0 needs heads from prefill 0..3, but only rank 0
         # owns its target KV. Even rank 2 has the same DCP rank as 0.
-        mgr = object.__new__(NixlKVManager)
-        mgr.attn_tp_size, mgr.dcp_size = 8, 2
-        mgr.is_mla_backend, mgr.is_hybrid_mla_backend = False, True
         peer = dict(dst_dcp_size=2, dst_dcp_rank=0, dst_tp_rank=0, dst_attn_tp_size=2)
         for rank in range(4):
-            mgr.dcp_rank = rank % 2
-            mgr.kv_args = SimpleNamespace(
-                engine_rank=rank,
-                page_size=4,
-                num_draft_entries=0,
-                draft_rows_dcp_collapsed=False,
-            )
+            mgr = _manager(self, rank, tp=8)
             self.assertEqual(mgr.requires_dcp_relayout(**peer), rank != 0)
             if rank:
                 self.assertTrue(mgr._build_dcp_plan([1], [3], **peer).empty())
 
     def test_draft_width_uses_each_pools_physical_rows(self):
-        mgr = object.__new__(NixlKVManager)
-        mgr.dcp_size = 2
-        mgr.kv_args = SimpleNamespace(
-            page_size=4,
-            num_draft_entries=1,
-            kv_item_lens=[32, 128],
-            draft_rows_dcp_collapsed=False,
-        )
+        mgr = _manager(self, 0)
+        mgr.kv_args.num_draft_entries = 1
+        mgr.kv_args.kv_item_lens = [32, 128]
         self.assertEqual(mgr.prepare_dcp_token_item_lens([32, 512], 8), [8, 16])
         with self.assertRaisesRegex(RuntimeError, "geometry"):
             mgr.prepare_dcp_token_item_lens([32, 513], 8)
@@ -448,21 +478,13 @@ class TestDcpMToNRelayout(CustomTestCase):
             mgr.prepare_dcp_token_item_lens([32, 1024], 8)
 
     def test_aux_and_ring_have_distinct_owners(self):
-        from sglang.srt.disaggregation.base.conn import StateType
-        from sglang.srt.disaggregation.common.conn import CommonKVManager
-
         peer = dict(dst_tp_rank=1, dst_attn_tp_size=8, dst_dcp_size=8)
         for is_hybrid, p_rank, exp_aux, exp_ring in (
             (False, 1, True, True),
             (True, 0, True, False),
             (True, 1, False, True),
         ):
-            mgr = object.__new__(CommonKVManager)
-            mgr.attn_tp_size = mgr.dcp_size = 2
-            mgr.dcp_rank = p_rank
-            mgr.is_mla_backend, mgr.is_hybrid_mla_backend = not is_hybrid, is_hybrid
-            mgr.aux_writer_tp = (2, p_rank)
-            mgr.kv_args = SimpleNamespace(engine_rank=p_rank, draft_kv_ring_paged=False)
+            mgr = _manager(self, p_rank, hybrid=is_hybrid)
             self.assertEqual(mgr._is_aux_writer(**peer), exp_aux)
             for state, expected in (
                 (StateType.CORRECTOR_RING, exp_aux),
@@ -474,21 +496,13 @@ class TestDcpMToNRelayout(CustomTestCase):
 
     def test_mooncake_draft_head_and_replica_have_different_owners(self):
         from sglang.srt.disaggregation.mooncake.buffers import MooncakeBufferKey
-        from sglang.srt.disaggregation.mooncake.conn import MooncakeKVManager
 
         # Decode rank 1 takes sliced draft heads from rank 0 and whole rows from rank 1.
         key = MooncakeBufferKey(0, 0)
         for p_rank, exp_sliced, exp_rep in ((0, 1, 0), (1, 0, 1)):
-            mc = object.__new__(MooncakeKVManager)
-            mc.attn_tp_size = mc.dcp_size = 2
-            mc.dcp_rank = p_rank
-            mc.is_mla_backend, mc.is_hybrid_mla_backend = False, True
-            mc.kv_args = SimpleNamespace(
-                engine_rank=p_rank,
-                page_size=2,
-                num_draft_entries=1,
-                draft_rows_dcp_collapsed=False,
-            )
+            mc = _manager(self, p_rank, mooncake=True)
+            mc.kv_args.page_size = 2
+            mc.kv_args.num_draft_entries = 1
             peer = dict(
                 dst_dcp_size=8, dst_dcp_rank=1, dst_tp_rank=1, dst_attn_tp_size=8
             )
@@ -509,9 +523,7 @@ class TestDcpMToNRelayout(CustomTestCase):
             self.assertEqual((len(c_rp), len(s_rp)), (exp_rep, 0))
 
     def test_nixl_kv_only_peer_posts_no_mamba_transfer(self):
-        nixl = object.__new__(NixlKVManager)
-        nixl.state_tp_size, nixl.pp_size = 2, 1
-        nixl.kv_args = SimpleNamespace(engine_rank=1)
+        nixl = _manager(self, 1)
         nixl._transfer_copies = Mock()
         self.assertEqual(
             nixl._send_mamba_state_slice(
