@@ -4,13 +4,14 @@ use dynamo_renderer::PromptFormatter;
 use serde_json::Value;
 
 use super::pydantic_dump::{
-    continues_final_message, engine_message, parse_tool_arguments, split_continuation,
+    continues_final_message, engine_message, parse_tool_arguments, split_jinja_continuation,
 };
 use super::template_context::{
     has_negative_zero, prepare_model_jinja_args, render_model_jinja, template_tools,
 };
 use crate::chat_protocol::is_media_part_type;
 use crate::render::RenderError;
+use crate::render::template::ChatInput;
 
 pub(crate) fn is_beam(template: &str) -> bool {
     template.contains("<|channel|>") && template.contains("<rfl:parameter")
@@ -21,7 +22,9 @@ pub(crate) fn render(
     message_context: &str,
     request: &Value,
     defaults: &HashMap<String, Value>,
+    input: ChatInput,
 ) -> Result<(String, String), RenderError> {
+    let format = input.format();
     let Some(messages) = request["messages"].as_array() else {
         return Err("messages must be an array".into());
     };
@@ -29,10 +32,11 @@ pub(crate) fn render(
         return Err("Messages cannot be empty.".into());
     }
     let continuing = continues_final_message(request)?;
-    let args = prepare_model_jinja_args(request, defaults, Default::default(), true)?;
-    let tools = template_tools(request)?;
+    let (args, kwargs_continuation) =
+        prepare_model_jinja_args(request, defaults, input, Default::default(), true)?;
+    let tools = template_tools(request, input)?;
     let mut messages = prepare_messages(messages)?;
-    let prefix = split_continuation(&mut messages, continuing);
+    let prefix = split_jinja_continuation(&mut messages, continuing, format);
     if messages.is_empty() {
         return Err("no messages to render".into());
     }
@@ -43,7 +47,15 @@ pub(crate) fn render(
     {
         return Err(RenderError::Declined("-0".into()));
     }
-    let prompt = render_model_jinja(formatter, Some(message_context), messages, tools, args)?;
+    let prompt = render_model_jinja(
+        formatter,
+        Some(message_context),
+        messages,
+        tools,
+        args,
+        format,
+        kwargs_continuation,
+    )?;
     Ok((prompt, prefix))
 }
 

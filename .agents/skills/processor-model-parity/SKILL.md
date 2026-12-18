@@ -57,20 +57,15 @@ renders the model:
   give the model a dedicated `ChatFormatter` variant and `render_request` arm, like
   DeepSeek-V4. If `selection.rs` already wires the model to a Dynamo
   `PromptFormatter`, replace that branch.
-- **Python calls `apply_chat_template`** (Jinja, spec `None`): standard HF Jinja
-  checkpoints render directly through generic `JinjaTemplate`
-  (`ChatFormatter::HuggingFace { jinja: Some(_), .. }` in `src/render/template.rs`)
-  with runtime fail-closed semantics, folded assistant `thinking`/`reasoning`
-  content parts (via `Option<String>` so empty thinking emits `reasoning_content: ""`),
-  and `TokenizationKwargMode::Decline`. Plug narrow model-specific
-  effort/tool-order rules into `ModelReasoningHooks` (`src/render/models/mod.rs`)
-  rather than branching on model names in generic code.
-  Only when a model needs a dedicated renderer variant (like GLM-5.3 in
-  `models/glm53.rs` or Qwen3.8 in `models/qwen38.rs`), pick it in
+- **Python calls `apply_chat_template` with standard SGLang Jinja rules** (Jinja, spec `None`, no model-specific context overrides): `ChatFormatter::HuggingFace` with its generic strict `JinjaTemplate` (`src/render/template.rs`, exposed via `prepare_chat` / `PreparedChat::encode`) already handles Draft 2020-12 tool schema validation, `apply_chat_template` kwargs checks (`TokenizationKwargMode::Decline`), folded assistant `thinking`/`reasoning` content parts (via `Option<String>` so empty thinking emits `reasoning_content: ""`), content-format detection, and `continue_final_message` parity (see `tests/fixtures/parity/shared-jinja.json` and `qwen3.5-9b.json`). Plug narrow model-specific effort/tool-order rules into `ModelReasoningHooks` (`src/render/models/mod.rs`) rather than branching on model names in generic code. Add parity cases without creating a new `ChatFormatter` variant.
+- **Python calls `apply_chat_template` with model-specific context/validation** (Jinja, spec `None`): give the model a
+  variant holding Dynamo's Jinja `PromptFormatter`, picked in
   `ChatFormatter::from_tokenizer_config` from the template text (as
-  `parser/template_detection.py` picks it) and reuse the shared Jinja helpers in
-  `src/render/models/template_context.rs` (`TokenizationKwargMode`,
-  `validate_jinja_kwargs`, `prepare_model_jinja_args`, `template_tools`,
+  `parser/template_detection.py` picks it, where it has a detector), and build the
+  template context that `_process_messages` and `_apply_jinja_template` build, like
+  GLM-5.3 (`models/glm53.rs`) and Qwen3.8 (`models/qwen38.rs`). Reuse the shared
+  Jinja helpers in `src/render/models/template_context.rs` (`validate_jinja_kwargs`,
+  `TokenizationKwargMode`, `prepare_model_jinja_args`, `template_tools`,
   `render_model_jinja`, `join_text_parts`, `has_negative_zero`,
   `prints_unlike_python`, `preserve_messages`, `preserve_jinja_context`) and
   `src/chat_protocol.rs` (`is_media_part_type`, `pydantic_bool`) instead of
@@ -195,9 +190,10 @@ renders the model:
   (`_append_assistant_prefix_to_prompt_ids`); legacy conversation templates encode
   the whole prompt with `add_special_tokens=True` (including any restored BOS).
   `tests/parity.rs` delegates both paths to `DynamoTokenizer::load` and
-  `TextTokenizer::encode_chat_with_special_tokens(&segments, prefix, formatter.adds_special_tokens_on_encode())`;
-  `render_prompt` returns the prefix as its own segment so hosts keep that
-  boundary. A template that prints `{{ bos_token }}` itself (StepFun) over a
+  `PreparedChat::encode` / `ChatFormatter::encode_chat_request` (which handles
+  legacy BOS and `PromptChunking::KimiK3` internally); `render_prompt` returns
+  the prefix as its own segment so hosts keep that boundary. A template that
+  prints `{{ bos_token }}` itself (StepFun) over a
   tokenizer that adds BOS (`add_bos_token`) shows the difference.
   (`continuation_bos`, `continuation_after_text`, StepFun's `continuation_starts_with_bos`,
   `legacy-bos.json`)
@@ -207,9 +203,10 @@ renders the model:
   (`invalid_tool_arguments`, `continuation_only`) If Dynamo rejects a shape Python accepts, say in the
   PR that hosts fall back to the engine for it.
 - **Known gaps**: when a mismatch is inside Dynamo and out of the processor's
-  reach, fix it upstream and mark the case `known_gap` with the reason. The test
-  reports the case without failing, and fails once it matches so the marker gets
-  removed. Check a newer Dynamo release first. (`tool_float_values`: Dynamo's `deepseek::common::to_json`)
+  reach, fix it upstream and mark the case `known_gap` with the reason.
+  `tests/parity.rs` requires `known_gap` cases to return `NeedsRenderFallback`
+  (failing if the case is unexpectedly accepted or errors differently) so gaps
+  stay explicit until fixed. Check a newer Dynamo release first. (`tool_float_values`: Dynamo's `deepseek::common::to_json`)
 
 ## Generating fixtures
 
@@ -220,18 +217,22 @@ with SGLang's own resolvers, passing an optional `chat_template_name` (for
 built-in legacy templates) to `TemplateManager.load_chat_template`. It then
 validates every case with `OpenAIServingChat._validate_request`, which rewrites
 tool schemas, and drives `OpenAIServingChat._convert_to_internal_request`
-through `_process_messages` (so model-specific effort normalization runs as on a
-live server), under the case's `default_chat_template_kwargs` (the server's
-`--default-chat-template-kwargs`), and writes:
+through `_process_messages` (or `OpenAIServingTokenize._tokenize_chat_request`
+for `tokenize` cases), under the case's `default_chat_template_kwargs` (the
+server's `--default-chat-template-kwargs`), and writes:
 - `prompt`, `token_count`, `token_sha256` (plus exact `token_ids` for local
-  `tokenizer_fixture` fixtures) for each case, or `error` when Python raises
-  (`name`, `request`, `default_chat_template_kwargs` and `known_gap` are kept as
-  written). An `AttributeError` aborts instead: the stub server lacks something,
-  so extend it;
+  `tokenizer_fixture` fixtures or short cached tokenizer cases) for each case,
+  or `error` when Python raises (preserving input fields `name`, `request`,
+  `default_chat_template_kwargs`, `known_gap`, `chat_template`, `with_images`,
+  `model_type`, `reasoning_parser`, `render_fallback`, `encode_only`, `tokenize`,
+  and writing `prompt_source` when prompt text is decoded from IDs). An
+  `AttributeError` aborts instead: the stub server lacks something, so extend it;
 - the fixture-level `config` (the `config.json` fields the processor reads, plus
   resolved overrides such as the effort profile), `bos_token_id`, and for a Jinja
   checkpoint its `chat_template` and the `special_tokens` its template context
-  carries (`bos_token`, `eos_token`, `unk_token`), so the test renders offline;
+  carries (`bos_token`, `eos_token`, `unk_token`, `pad_token`, `cls_token`,
+  `sep_token`, `mask_token`, `additional_special_tokens`), so the test renders
+  offline;
 - preserved fixture header metadata for CI/local tokenizer caching:
   `tokenizer_files` (relative paths within the pinned Hugging Face snapshot to
   fetch) and optional `tokenizer_file_sha256` (a map of file path to expected
@@ -255,8 +256,9 @@ When a new spec needs more, extend `serving_chat()` in the script (one place):
   example the chat encoding adapter (`_encoding_adapter`).
 
 A spec that tokenizes inside `apply_chat_template(tokenize=True)` (Kimi K3) is
-recorded by the template's text output. Its `render_request` returns the
-segments the checkpoint encodes, and `tests/parity.rs` encodes them one by one.
+recorded by the template's text output. Its `prepare_chat` sets
+`PromptChunking::KimiK3` on `PreparedChat`, and `PreparedChat::encode` /
+`ChatFormatter::encode_chat_request` chunks and encodes the segments internally.
 
 Checkpoint template discovery layouts, `--hf-chat-template-name`, and
 `tool_call_parser` overrides live in `tests/fixtures/selection_parity.json`,
