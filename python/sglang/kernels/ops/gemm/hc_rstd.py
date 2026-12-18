@@ -100,6 +100,31 @@ def warmup() -> None:
         _inject = Qwen4ExpHcInjectRstd()
 
 
+def prefill_read(
+    residual: torch.Tensor, site: Site, eps: float
+) -> tuple[torch.Tensor, torch.Tensor] | None:
+    """``(next_partials, mixed)`` of a read with no prepared norm (first layer, after a PLE add) as the K18 boundary
+    with a zero block and gate (the combine leaves the residual's values), so its write-back can take K18 too;
+    None below SGLANG_HC_FUSED_FIRST_MIN_ROWS."""
+    rows = residual.shape[0]
+    if not (FUSED_MIN_ROWS > 0 and rows >= FUSED_MIN_ROWS):
+        return None
+    from _sgl_hc_rstd_trt.modeling_v2.models.qwen4_exp.ops.hc.qwen4_exp_hc_first_fused import hc_first_fused
+    from _sgl_hc_rstd_trt.modeling_v2.models.qwen4_exp.ops.hc.qwen4_exp_hc_up_gate_mean_rstd import (
+        hc_up_gate_mean_rstd,
+    )
+
+    warmup()
+    block = residual.new_zeros((rows, residual.shape[1] // HC))
+    gate = torch.zeros((rows, HC), dtype=torch.float32, device=residual.device)
+    gate_next = torch.empty_like(gate)
+    combined, low, next_partials, rstd = hc_first_fused(
+        residual, block, gate, site.norm_weight, site.first, HC, LOWRANK, eps, gate_out=gate_next
+    )
+    _GATE_STASH[:] = [(next_partials, gate_next)]
+    return next_partials, hc_up_gate_mean_rstd(low, site.up_t, combined, rstd, site.norm_w1, HC)
+
+
 def prefill_boundary(
     block_output: torch.Tensor,
     residual: torch.Tensor,

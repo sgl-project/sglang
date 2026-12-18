@@ -2345,6 +2345,8 @@ class Qwen4ExpLayerExtensionMixin:
             or _hc_tep_pdl(residual.shape[0]),  # TEP: the in-proj / QKV GEMMs wait before reading the mix
             # L3 draftfix b: the same condition as _attn_combine's first2 (this read's write-back asks for First2)
             first2_lead=self._hc_norms is not None and self._hc_norms.first2 and self._hc_norms.next_norm is not None,
+            # PKERN5: an unprepared read whose write-back is _attn_combine's combine_and_normalize (hc_norms set).
+            **({"rstd_read": True} if self._hc_norms is not None else {}),
         )
         # L49: the FFN write-back must take the L1B route (next_norm carried), as the fold's read state is (hc', None, gate).
         qsa_fold = _L42_QSA_FOLD and "o_proj" in self._modules and not getattr(self, "_q38_mtp_is_nextn", False)

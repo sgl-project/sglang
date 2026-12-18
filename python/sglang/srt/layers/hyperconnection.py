@@ -70,6 +70,7 @@ _HC_RSTD_MIN_ROWS = (
 )
 _HC_RSTD_BUILT: list = []
 _HC_RSTD_LOGGED: list = []
+_HC_RSTD_READ_LOGGED: list = []
 
 _HC_ATTN_TP = os.environ.get("SGLANG_Q38_HC_ATTN_TP_GATE", "0") == "1"
 # L3 first2 (TRTGAP): at SM103 TEP and 1..16 rows, an L1B write-back whose next read is a gated mix runs TRT-LLM's
@@ -1187,12 +1188,14 @@ class GatedResidual(HyperConnectionBase):
         partials: Optional[torch.Tensor] = None,
         release: bool = False,
         first2_lead: bool = False,
+        rstd_read: bool = False,
     ) -> tuple[torch.Tensor, tuple[torch.Tensor, torch.Tensor, Optional[torch.Tensor]]]:
         """Mix the streams down for a block; return it and the write-back state.
 
         ``partials`` are this read's gate partials, prepared with
         ``normalized_input`` by the preceding ``combine_and_normalize``.
         ``first2_lead``: this read's write-back asks for First2 (hc_first2_lead).
+        ``rstd_read``: the caller's write-back takes ``combine_and_normalize`` with this read's next mix.
         """
         assert hyper_input.shape[-1] == self.hc_count * self.hidden_size
         if hyper_input.shape[0] == 0:
@@ -1200,6 +1203,37 @@ class GatedResidual(HyperConnectionBase):
                 (*hyper_input.shape[:-1], self.hidden_size), dtype=self.params_dtype
             )
             return mixed_input, (hyper_input, hyper_input, None)
+        # SGLANG_Q38_HC_RSTD_READ (default off, read per call; PKERN5): a read with no prepared norm (first layer,
+        # after a PLE add) runs as the K18 boundary with a zero block, so its write-back gets the [rows, hc] totals
+        # that admit K18 there too. Same rounding as the K18 reads (Q2).
+        if (
+            rstd_read
+            and normalized_input is None
+            and partials is None
+            and os.environ.get("SGLANG_Q38_HC_RSTD_READ", "0") == "1"
+            and _HC_RSTD_MIN_ROWS
+            and self._rstd_ok
+            and hyper_input.shape[0] >= _HC_RSTD_MIN_ROWS
+            and hyper_input.dtype == torch.bfloat16
+            and hyper_input.is_contiguous()
+            and self._ext_rows(hyper_input[:, : self.hidden_size], hyper_input, hyper_input, None)
+            and (self._rstd_site is not None or not torch.cuda.is_current_stream_capturing())
+        ):
+            from sglang.kernels.ops.gemm.hc_rstd import prefill_read, prepare_site
+
+            if self._rstd_site is None:
+                self._rstd_site = prepare_site(
+                    self.input_mix_weight_down.weight.data,
+                    self.block_inject_weight.weight.data,
+                    self.input_mix_weight_up.weight.data,
+                    self.hc_norm.weight.data,
+                )
+            read = prefill_read(hyper_input, self._rstd_site, self.hc_norm.variance_epsilon)
+            if read is not None:
+                if not _HC_RSTD_READ_LOGGED:
+                    _HC_RSTD_READ_LOGGED.append(True)
+                    logger.info("HC K18 read on (SGLANG_Q38_HC_RSTD_READ): first rows=%d", hyper_input.shape[0])
+                return read[1], (hyper_input, hyper_input.new_empty((0,)), read[0])
         premixed = self._premixed
         if premixed is not None:
             self._premixed = None
