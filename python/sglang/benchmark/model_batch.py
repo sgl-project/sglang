@@ -1101,6 +1101,11 @@ def main(server_args, bench_args):
 
         for proc in workers:
             proc.join()
+        for tp_rank, proc in enumerate(workers, start=local_rank_start):
+            if proc.exitcode != 0:
+                raise RuntimeError(
+                    f"Model batch worker on TP rank {tp_rank} exited with code {proc.exitcode}"
+                )
 
 
 def cli_main():
