@@ -7,7 +7,7 @@ metatags:
 <Note>
 This page focuses on optimal configuration and benchmark results for DeepSeek-V3.2 on the Ascend NPU. For environment setup, model weight download, feature configuration, and deployment instructions, etc., see the [DeepSeek-V3.2 Model Tutorial](/docs/hardware-platforms/ascend-npus/model-deployment/tutorials/deepseek_v3_2).
 
-On the A3 Series, each card has 2 dies, so `--tp-size` is twice the card count; see [Ascend NPU Reference](/docs/hardware-platforms/ascend-npus/reference/glossary#hardware) for details.
+On the A3 Series, each card has 2 dies, so `--tp-size` is twice the card count within one deployment instance; in PD disaggregation, each role (prefill or decode) has its own `--tp-size`, and the Cards column sums both roles; see [Cards, dies, and parallelism](/docs/hardware-platforms/ascend-npus/reference/glossary#cards-dies-and-parallelism) for details.
 </Note>
 
 <Warning>
@@ -19,20 +19,20 @@ The optimal configurations on this page are validated with the image `quay.io/as
 
 | Model | Hardware | Cards | Deploy Mode | Dataset | TPOT | Quantization | Configuration |
 | --- | --- | --- | --- | --- | --- | --- | --- |
-| DeepSeek-V3.2 | A3 Series Products | 32 | PD Disaggregation | 128k+1k | 26ms | W8A8 INT8 | [Optimal Configuration](#deepseek-v3-2-w8a8-1p1d-32p-in128k-out1k-26ms) |
-| DeepSeek-V3.2 | A3 Series Products | 32 | PD Disaggregation | 128k+1k | 26ms | W8A8 INT8 | [Optimal Configuration](#deepseek-v3-2-w8a8-1p1d-32p-in128k-out1k-bs8) |
+| DeepSeek-V3.2 | A3 Series Products | 32 | PD Disaggregation | 128k+1k | 26ms | W8A8 INT8 | [Optimal Configuration](#deepseek-v3-2-w8a8-1p1d-32cards-in128k-out1k-26ms) |
+| DeepSeek-V3.2 | A3 Series Products | 32 | PD Disaggregation | 128k+1k | 26ms | W8A8 INT8 | [Optimal Configuration](#deepseek-v3-2-w8a8-1p1d-32cards-in128k-out1k-bs8) |
 
 ### High Throughput
 
 | Model | Hardware | Cards | Deploy Mode | Dataset | TPOT | Quantization | Configuration |
 | --- | --- | --- | --- | --- | --- | --- | --- |
-| DeepSeek-V3.2 | A3 Series Products | 32 | PD Disaggregation | 128k+1k | 107ms | W8A8 INT8 | [Optimal Configuration](#deepseek-v3-2-w8a8-1p1d-32p-in128k-out1k-bs16) |
+| DeepSeek-V3.2 | A3 Series Products | 32 | PD Disaggregation | 128k+1k | 107ms | W8A8 INT8 | [Optimal Configuration](#deepseek-v3-2-w8a8-1p1d-32cards-in128k-out1k-bs16) |
 
 ## Optimal Configuration
 
 <a id="pd-disaggregation" title="Referenced by external docs. Verify before removing."></a>
 
-### DeepSeek-V3.2 W8A8 1P1D 32P IN128K OUT1K 26ms
+### DeepSeek-V3.2 W8A8 1P1D 32Cards IN128K OUT1K 26ms
 
 **Model**: DeepSeek-V3.2
 
@@ -112,7 +112,7 @@ do
         --disaggregation-bootstrap-port 8998 \
         --node-rank $i \
         --nnodes 2 \
-        --tp 32 \
+        --tp-size 32 \
         --watchdog-timeout 9000 \
         --mem-fraction-static 0.73 \
         --disable-radix-cache \
@@ -163,7 +163,7 @@ do
         --dist-init-addr ${D_IP[0]}:5000 \
         --node-rank $i \
         --nnodes 2 \
-        --tp 32 \
+        --tp-size 32 \
         --enable-dp-attention --dp-size 8 \
         --ep 32 \
         --moe-dense-tp-size 1 \
@@ -229,7 +229,7 @@ python -m sglang.benchmark.server_traffic \
     --seed 1
 ```
 
-### DeepSeek-V3.2 W8A8 1P1D 32P IN128K OUT1K BS16
+### DeepSeek-V3.2 W8A8 1P1D 32Cards IN128K OUT1K BS16
 
 **Model**: DeepSeek-V3.2
 
@@ -309,7 +309,7 @@ do
         --disaggregation-bootstrap-port 8998 \
         --node-rank $i \
         --nnodes 2 \
-        --tp 32 \
+        --tp-size 32 \
         --watchdog-timeout 9000 \
         --mem-fraction-static 0.73 \
         --disable-radix-cache \
@@ -360,7 +360,7 @@ do
         --dist-init-addr ${D_IP[0]}:5000 \
         --node-rank $i \
         --nnodes 2 \
-        --tp 32 \
+        --tp-size 32 \
         --enable-dp-attention --dp-size 8 \
         --ep 32 \
         --moe-dense-tp-size 1 \
@@ -425,7 +425,7 @@ python -m sglang.benchmark.server_traffic \
     --random-range-ratio 1
 ```
 
-### DeepSeek-V3.2 W8A8 1P1D 32P IN128K OUT1K BS8
+### DeepSeek-V3.2 W8A8 1P1D 32Cards IN128K OUT1K BS8
 
 **Model**: DeepSeek-V3.2
 
@@ -505,7 +505,7 @@ do
         --disaggregation-bootstrap-port 8998 \
         --node-rank $i \
         --nnodes 2 \
-        --tp 32 \
+        --tp-size 32 \
         --watchdog-timeout 9000 \
         --mem-fraction-static 0.73 \
         --disable-radix-cache \
@@ -556,7 +556,7 @@ do
         --dist-init-addr ${D_IP[0]}:5000 \
         --node-rank $i \
         --nnodes 2 \
-        --tp 32 \
+        --tp-size 32 \
         --enable-dp-attention --dp-size 8 \
         --ep 32 \
         --moe-dense-tp-size 1 \

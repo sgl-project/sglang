@@ -972,7 +972,11 @@ class SchedulerMetricsReporter:
             spec_cap_length = 0
             spec_block_accept_length = 0
         else:
-            spec_accept_length = self.spec_num_accept_tokens / self.spec_num_forward_ct
+            spec_accept_length = (
+                self.spec_num_accept_tokens / self.spec_num_forward_ct
+                if self.spec_num_forward_ct
+                else 0
+            )
             num_correct_drafts = self.spec_num_correct_drafts
             if get_spec().speculative_num_draft_tokens:
                 draft_per_round = get_spec().speculative_num_draft_tokens - 1
@@ -1356,11 +1360,14 @@ class SchedulerMetricsReporter:
             self.scheduler._fpm_publisher.set_idle(False)
         self._record_scheduler_time(is_idle=False, event_ns=event_ns)
 
-    def record_scheduler_idle(self) -> None:
-        """Start CPU-side idle at the current monotonic time."""
+    def record_scheduler_idle(self, event_ns: Optional[int] = None) -> None:
+        """Start CPU-side idle at event_ns (default: current monotonic time)."""
         if self.scheduler.enable_fpm:
             self.scheduler._fpm_publisher.set_idle(True)
-        self._record_scheduler_time(is_idle=True, event_ns=time.monotonic_ns())
+        self._record_scheduler_time(
+            is_idle=True,
+            event_ns=time.monotonic_ns() if event_ns is None else event_ns,
+        )
 
     def _record_scheduler_time(self, is_idle: bool, event_ns: int) -> None:
         if not (self.enable_metrics or ENABLE_METRICS_DEVICE_TIMER):
@@ -1453,6 +1460,9 @@ class SchedulerMetricsReporter:
             )
             self.stats.num_prefill_inflight_queue_reqs = QueueCount.from_reqs(
                 lists[ListKind.PD_SENDING], priority_enabled
+            )
+            self.stats.num_prefill_bootstrap_reserved_reqs = (
+                self.scheduler.disagg_prefill_bootstrap_queue.num_reserved_reqs
             )
 
     def _update_decode_queue_stats(self, priority_enabled: bool) -> None:
