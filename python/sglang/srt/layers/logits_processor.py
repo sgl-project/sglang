@@ -682,6 +682,22 @@ class LogitsProcessor(nn.Module):
             )
         self.use_attn_tp_group = get_parallel().enable_dp_lm_head
         self.use_tp_lm_head_all_to_all = get_parallel().enable_tp_lm_head_all_to_all
+        # Attention TP > 1 (SGLANG_LM_HEAD_A2A_ATTN_TP=1, admitted by
+        # overrides._dp_lm_head_validation): the all-to-all repeats each DP
+        # group's row block to the group's attention-TP ranks.
+        self._a2a_attn_dp_size = get_parallel().attn_dp_size
+        self._a2a_attn_tp_size = get_parallel().tp_size // max(
+            1, self._a2a_attn_dp_size
+        )
+        self._a2a_attn_tp = (
+            self.use_tp_lm_head_all_to_all and self._a2a_attn_tp_size > 1
+        )
+        _log_lm_head_a2a_attn_tp_once(
+            engaged=self._a2a_attn_tp,
+            flag=self.use_tp_lm_head_all_to_all,
+            attn_tp_size=self._a2a_attn_tp_size,
+            attn_dp_size=self._a2a_attn_dp_size,
+        )
         self.use_fp32_lm_head = get_exec().features.enable_fp32_lm_head or getattr(
             config, "enable_lm_head_fp32", False
         )
@@ -2162,9 +2178,12 @@ class LogitsProcessor(nn.Module):
         is_equal_padded_graph_layout = global_counts_cpu is None and (
             logits_metadata.global_num_tokens_for_logprob_gpu is not None
         )
+        # One count per DP rank: tp_size of them under pure DP attention,
+        # attn_dp_size under attention TP > 1.
+        num_dp = self._a2a_attn_dp_size if self._a2a_attn_tp else tp_size
         is_equal_eager_layout = (
             global_counts_cpu is not None
-            and len(global_counts_cpu) == tp_size
+            and len(global_counts_cpu) == num_dp
             and len(global_counts_cpu) > 0
             and all(count == global_counts_cpu[0] for count in global_counts_cpu)
         )
@@ -2172,11 +2191,19 @@ class LogitsProcessor(nn.Module):
             return False
 
         local_rows = local_hidden_states.shape[0]
-        return local_rows > 0 and logits.shape[0] == local_rows * tp_size
+        return local_rows > 0 and logits.shape[0] == local_rows * num_dp
 
     def _tp_lm_head_all_to_all(self, logits: torch.Tensor) -> torch.Tensor:
         """Exchange only the row block owned by each destination DP rank."""
         logits = logits.contiguous()
+        if self._a2a_attn_tp:
+            # Rows are DP-group-major ([attn_dp, rows, vocab shard]); TP rank
+            # d = dp_rank * attn_tp + attn_tp_rank, so destination d takes the
+            # block of its own DP group: repeat each block attn_tp times.
+            logits = _repeat_dp_row_blocks(
+                logits, self._a2a_attn_dp_size, self._a2a_attn_tp_size
+            )
+            _log_lm_head_a2a_attn_tp_used_once(tuple(logits.shape))
         all_to_all_output = torch.empty_like(logits)
         get_parallel().tp_group.all_to_all_single(
             all_to_all_output.view(-1), logits.view(-1)
@@ -2447,6 +2474,59 @@ class LogitsProcessor(nn.Module):
             input_token_ids_logprobs_idx=input_token_ids_logprobs_idx,
             mm_input_embeds=logits_metadata.mm_input_embeds,
         )
+
+
+def _repeat_dp_row_blocks(
+    logits: torch.Tensor, attn_dp_size: int, attn_tp_size: int
+) -> torch.Tensor:
+    """[attn_dp * rows, shard] -> [attn_dp * attn_tp * rows, shard]: each DP
+    group's row block once per attention-TP rank of that group, in TP-rank
+    order (tp_rank = dp_rank * attn_tp + attn_tp_rank)."""
+    rows = logits.shape[0] // attn_dp_size
+    return (
+        logits.view(attn_dp_size, 1, rows, logits.shape[1])
+        .expand(attn_dp_size, attn_tp_size, rows, logits.shape[1])
+        .reshape(attn_dp_size * attn_tp_size * rows, logits.shape[1])
+    )
+
+
+_LM_HEAD_A2A_ATTN_TP_LOGGED = set()
+
+
+def _log_lm_head_a2a_attn_tp_once(
+    *, engaged: bool, flag: bool, attn_tp_size: int, attn_dp_size: int
+) -> None:
+    """Rank 0, once: whether SGLANG_LM_HEAD_A2A_ATTN_TP engages."""
+    if not envs.SGLANG_LM_HEAD_A2A_ATTN_TP.get() or "init" in _LM_HEAD_A2A_ATTN_TP_LOGGED:
+        return
+    _LM_HEAD_A2A_ATTN_TP_LOGGED.add("init")
+    if get_parallel().tp_rank != 0:
+        return
+    if engaged:
+        logger.info(
+            "SGLANG_LM_HEAD_A2A_ATTN_TP engaged: TP LM-head all-to-all with "
+            "attention TP %d x DP %d (each DP group's logits rows go to its "
+            "attention-TP ranks only)",
+            attn_tp_size,
+            attn_dp_size,
+        )
+    else:
+        logger.info(
+            "SGLANG_LM_HEAD_A2A_ATTN_TP set but inactive: "
+            "enable_tp_lm_head_all_to_all=%s, attention TP %d x DP %d",
+            flag,
+            attn_tp_size,
+            attn_dp_size,
+        )
+
+
+def _log_lm_head_a2a_attn_tp_used_once(shape) -> None:
+    """Rank 0, once: the first exchange through the attention-TP path."""
+    if "used" in _LM_HEAD_A2A_ATTN_TP_LOGGED:
+        return
+    _LM_HEAD_A2A_ATTN_TP_LOGGED.add("used")
+    if get_parallel().tp_rank == 0:
+        logger.info("SGLANG_LM_HEAD_A2A_ATTN_TP: first exchange, send %s", shape)
 
 
 def _reassemble_tp_lm_head_all_to_all_output(

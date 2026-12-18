@@ -1903,10 +1903,17 @@ def _dp_lm_head_validation(view: Any) -> dict:
             "--enable-tp-lm-head-all-to-all uses a TP-sharded LM head and is "
             "incompatible with --enable-dp-lm-head."
         )
-        assert view.tp_size == view.attn_dp_size, (
+        # SGLANG_LM_HEAD_A2A_ATTN_TP=1 also admits attention TP > 1: the
+        # all-to-all then repeats each DP group's row block to that group's
+        # attention-TP ranks (logits_processor._tp_lm_head_all_to_all).
+        assert view.tp_size == view.attn_dp_size or (
+            envs.SGLANG_LM_HEAD_A2A_ATTN_TP.get()
+            and view.tp_size % view.attn_dp_size == 0
+        ), (
             "--enable-tp-lm-head-all-to-all currently requires tp_size == "
             f"attn_dp_size, got tp_size={view.tp_size}, "
-            f"attn_dp_size={view.attn_dp_size}."
+            f"attn_dp_size={view.attn_dp_size} (attention TP > 1 needs "
+            "SGLANG_LM_HEAD_A2A_ATTN_TP=1)."
         )
         assert view.attn_cp_size == 1, (
             "--enable-tp-lm-head-all-to-all currently requires "
