@@ -155,4 +155,25 @@ The InferenceX synthetic-acceptance wrapper sets the forced acceptance length. M
   checked against two exported runs to 0.001 %). The first CC 2 rerun's TTFT p90 is arrival-collision variance at MRR 1
   (11-13 % of requests wait for the other conversation; TTFT p90 of the requests that do not wait is 0.27 s in every
   run), as the repeat shows.
-- CC 74, 96 `c96_m96` and 168 `c168_t1` (added after the reruns above): reruns on the rv2 image pending.
+- The three points added after the reruns above:
+  - CC 74 `c74`: measured on the rv2 image itself (alias ergo-vr-rv2-f692da6273-reg = registry digest
+    sha256:75eefb17..., Hecate 1661324) with no code mounts and no `PYTHONPATH`; base + override equals its lock, so that
+    run is its reproduction (no rerun).
+  - CC 96 `c96_m96`: rerun on the rv2 image pending (Rhea job 363651).
+  - CC 168 `c168_t1`: rerun on the rv2 image pending (Rhea job 363652).
+
+  Checks run for `c96_m96` and `c168_t1`, which were measured on vy 182cf847d8 (12-18):
+  - Base + override env/args equal each point's lock (checked for all 13 overrides).
+  - Every SGLang and DeepGEMM env key in both locks is read by this branch's python or DeepGEMM 0001-0005, except
+    `SGLANG_OPT_ERGO_ROUTER_EARLY_TRIGGER` and `SGLANG_DSPARK_DRAFT_KV_WINDOW`, which neither vy 182cf847d8 nor this
+    branch reads (the `c160` and `c80` overrides carry them too).
+  - DeepGEMM: the measured runs mounted 83e3554 at `/dg`; its tree (cc0d7029e287) equals d66c3ad + this branch's
+    patches 0001-0004 applied with `git am`. The image adds 0005, whose bits these points leave off (MegaMoE small-M 19,
+    no `DG_MEGA_MOE_*` keys).
+  - Every knob rv2 adds to `environ.py` defaults to off (False / 0), except `SGLANG_OPT_ERGO_QKV_GEMM_EPILOGUE_MAX_M`
+    (16), whose default keeps the previous epilogue table. No rv2 commit reads the environment anywhere else. The
+    l1_interleave hook returns at once when `HOSTMEM_L1_INTERLEAVE` is unset (`c96_m96` leaves it unset).
+  - Siblings on the rv2 image: `c96` (the same vy Tier-1 set: GC-MoE 160, `COMMIT_PROJ_GREEN` 24 SMs,
+    `RELEASE_PREFILL_SWA`, 672-row gathers; only MRR / PDI / chunk / host pool differ) reran at tok/s/GPU -0.1 %
+    (x -0.8 %), and `c160` at +0.6 % (x +2.0 %), in the table above.
+  - The Tier-1 keys also run on the rv2 image in `c74` and in gate_kc_rv2's server (the CC 48 keys).
