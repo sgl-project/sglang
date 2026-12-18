@@ -1399,6 +1399,16 @@ class TestDaemonServesOnlyCheckpointLoads(CustomTestCase):
                 list_safetensors.assert_called_once_with(path=folder)
                 load_model.assert_called_once()
                 self.assertIn("weight", cache.state_entries)
+                self.assertEqual(cache.manifest.storages["weight"].sharing, "shared_ro")
+                self.assertEqual(
+                    cache.manifest.storages["weight"].nbytes, model.weight.nbytes
+                )
+                self.assertEqual(
+                    cache.manifest.spec_digest,
+                    msgspec.convert(cache.config, type=LoadSpec).digest(),
+                )
+                self.assertTrue(cache.manifest.version)
+                self.assertNotIn("entries", cache.manifest.source)
                 fingerprint = cache.config["weight_files"]
                 self.assertTrue(fingerprint)
                 unindexed.unlink()

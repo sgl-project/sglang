@@ -25,6 +25,7 @@ from unittest import mock
 from sglang.srt.distributed import parallel_state
 from sglang.srt.distributed.device_communicators.pynccl import PyNcclCommunicator
 from sglang.srt.weight_cache import daemon
+from sglang.srt.weight_cache.coordinator import RankMessage
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase
 
@@ -197,6 +198,29 @@ class TestReleaseNcclCommunicators(CustomTestCase):
 
 
 class TestDaemonEntryPoint(CustomTestCase):
+    def test_peer_failure_or_disagreement_stops_publication(self):
+        owner = object.__new__(daemon.WeightCacheDaemon)
+        owner.server_args = SimpleNamespace(weight_cache_timeout=7)
+        owner.transport_name = "torch_ipc"
+        group = mock.Mock()
+        with (
+            mock.patch.object(daemon.dist, "is_initialized", return_value=True),
+            mock.patch.object(daemon.dist, "get_world_size", return_value=2),
+            mock.patch.object(daemon, "resolving_view", lambda args: args),
+            mock.patch.object(
+                daemon, "get_parallel", return_value=SimpleNamespace(world_group=group)
+            ),
+            mock.patch.object(daemon.dist, "monitored_barrier"),
+        ):
+            for peer, reason in (
+                (RankMessage(error="export failed"), "rank 1: export failed"),
+                (RankMessage(agree=b"different"), "disagree"),
+            ):
+                with self.subTest(reason=reason):
+                    group.all_gather_object.side_effect = lambda local: [local, peer]
+                    with self.assertRaisesRegex(RuntimeError, reason):
+                        owner._sync_publication(RankMessage(agree=b"spec"))
+
     def _run(self, world_size, release_error=None):
         calls = []
 

@@ -46,7 +46,7 @@ import os
 import signal
 import socket
 import time
-from typing import TYPE_CHECKING, Any, Dict, List, Optional, Tuple
+from typing import TYPE_CHECKING, Any, Dict, List, Optional
 
 import msgspec
 import torch
@@ -64,6 +64,7 @@ from sglang.srt.runtime_context import (
     spawn_world_rank,
 )
 
+from .coordinator import RankMessage
 from .protocol import (
     PROTOCOL_VERSION,
     ProtocolVersionError,
@@ -80,6 +81,7 @@ from .protocol import (
     send_msg,
     weight_cache_incompatibility,
 )
+from .schema import SnapshotManifest
 from .transport import (
     TORCH_IPC_BACKEND,
     VMM_FD_BACKEND,
@@ -228,7 +230,8 @@ class WeightCacheDaemon:
 
         self.model = None
         self.config: Optional[Dict[str, Any]] = None  # this rank's LoadSpec, as a dict
-        # name -> transport-specific tensor entry metadata (shape/dtype/is_param + payload metadata)
+        self.manifest: Optional[SnapshotManifest] = None
+        # Transport handles are served separately from the read-only manifest.
         self.state_entries: Dict[str, Dict[str, Any]] = {}
         self.preloaded_weights_bytes = 0
         self.transport_backend = None
@@ -350,7 +353,7 @@ class WeightCacheDaemon:
         from sglang.srt.layers.quantization.fp8_utils import initialize_fp8_gemm_config
         from sglang.srt.layers.quantization.unquant import initialize_bf16_gemm_config
 
-        from .config import build_load_spec, path_checkpoint_id
+        from .ipc_loader import _IpcSnapshotLoader
 
         # Weight post-processing reads these process-wide kernel choices (such as
         # the AITER expert shuffle), so set them as the scheduler does before loading.
@@ -389,17 +392,6 @@ class WeightCacheDaemon:
         # avoids maintaining a second copy of the model-parallel hierarchy.
         self._init_distributed(server_args, model_config)
         self._initialize_eplb_expert_location_metadata(model_config)
-        # Describe the weights before loading them. Loading may mutate
-        # hf_config.quantization_config (e.g. via process_weights_after_loading),
-        # which would produce a different hash than what the engine computes
-        # from the original config.
-        self.config = msgspec.to_builtins(
-            build_load_spec(
-                model_config,
-                checkpoint_id=path_checkpoint_id(),
-                device=torch.device(current_platform.device_type, self.gpu_id),
-            )
-        )
 
         current_platform.empty_cache()
         memory_before_load = torch.cuda.memory_reserved(self.gpu_id)
@@ -417,19 +409,23 @@ class WeightCacheDaemon:
         )
         tic = time.perf_counter()
 
-        # Load model using DefaultModelLoader (includes TP sharding + quant post-process)
         from sglang.srt.model_loader.loader import resolve_model_shared_experts
         from sglang.srt.runtime_context import get_model
 
         # No runner selects this model's values: bind its layout for the build.
         shared_experts = resolve_model_shared_experts(model_config, load_config)
-        loader = get_model_loader(load_config=load_config, model_config=model_config)
+        loader = _IpcSnapshotLoader(
+            get_model_loader(load_config=load_config, model_config=model_config),
+            owner_backend=self.transport_backend,
+            owner_sync=self._sync_publication,
+        )
         with get_model().override(shared_experts=shared_experts):
             self.model = loader.load_model(
                 model_config=model_config,
                 device_config=DeviceConfig(current_platform.device_type, self.gpu_id),
             )
 
+        self.config = msgspec.to_builtins(loader.spec)
         elapsed = time.perf_counter() - tic
         logger.info(
             f"[WeightCacheDaemon gpu={self.gpu_id} tp_rank={self.tp_rank}] "
@@ -445,14 +441,10 @@ class WeightCacheDaemon:
             0, torch.cuda.memory_reserved(self.gpu_id) - memory_before_load
         )
 
-        # Export all parameters and buffers through the transport backend
-        self._export_state(
-            preserve_aiter_shuffle=(
-                self.transport_name == VMM_FD_BACKEND
-                and current_platform.is_rocm()
-                and not quant_method
-            )
-        )
+        if self.transport_name == VMM_FD_BACKEND:
+            self._release_model_for_packing()
+        self.manifest = loader.publish_snapshot()
+        self.state_entries = loader.publisher.entries
         if self.transport_name == VMM_FD_BACKEND:
             # The packed weights live in cuMemCreate allocations, which the
             # caching allocator does not count. Add them to what it still
@@ -465,7 +457,7 @@ class WeightCacheDaemon:
 
         logger.info(
             f"[WeightCacheDaemon gpu={self.gpu_id} tp_rank={self.tp_rank}] "
-            f"Exported {len(self.state_entries)} tensors "
+            f"Published snapshot version={self.manifest.version} with {len(self.state_entries)} tensors "
             f"(transport={self.transport_name}, "
             f"preloaded_weights_bytes={self.preloaded_weights_bytes})."
         )
@@ -496,85 +488,36 @@ class WeightCacheDaemon:
                         f"engine itself), or use --weight-cache-transport vmm_fd."
                     )
 
-    def _export_state(self, *, preserve_aiter_shuffle=False):
-        """Export model state entries through the selected transport backend."""
-        self.state_entries.clear()
-
-        # remove_duplicate=False so tied weights are recognized as parameters
-        # under every name. state_dict() below emits both tied keys, and with the
-        # deduped set the duplicate would be mis-registered as a buffer, not a
-        # parameter, on the client.
-        param_flags = {
-            name: (
-                preserve_aiter_shuffle
-                and name.rsplit(".", 1)[-1] in ("w13_weight", "w2_weight")
-                and getattr(param, "is_shuffled", False) is True
+    def _sync_publication(self, message: RankMessage) -> list[RankMessage]:
+        """Agree on one publication across the daemon's existing PP×TP world."""
+        peers = [message]
+        if dist.is_initialized() and dist.get_world_size() > 1:
+            _await_cluster_ready_to_serve(
+                timeout=resolving_view(self.server_args).weight_cache_timeout
             )
-            for name, param in self.model.named_parameters(remove_duplicate=False)
-        }
-        state_dict_names = set(self.model.state_dict().keys())
-
-        # Comprehensions below leave no loop variable behind: with vmm_fd, a
-        # leftover reference would keep its original alive while packing.
-
-        # Export all items from state_dict (parameters + persistent buffers)
-        state_tensors: Dict[str, Tuple[torch.Tensor, bool]] = {
-            name: (tensor.data, name in param_flags)
-            for name, tensor in self.model.state_dict().items()
-        }
-
-        # Also export non-persistent buffers (not in state_dict but needed
-        # for inference, e.g. rotary embedding cos_sin_cache)
-        state_tensors.update(
-            (name, (buf.data, False))
-            for name, buf in self.model.named_buffers()
-            if name not in state_dict_names
-        )
-        non_persistent_count = len(state_tensors) - len(state_dict_names)
-
-        if self.transport_name == VMM_FD_BACKEND:
-            # Packing consumes detached storage aliases. The daemon never runs
-            # the model, so release its object graph before moving any bytes.
-            if hasattr(self.model, "release_moe_layer_registry"):
-                self.model.release_moe_layer_registry()
-            self.model = None
-            from sglang.srt.layers.rotary_embedding.factory import _ROPE_DICT
-
-            # This process-wide cache also owns model buffers. The standalone
-            # daemon loads one model and does not need to construct another.
-            _ROPE_DICT.clear()
-            gc.collect()
-        self.state_entries = self.transport_backend.prepare_export(state_tensors)
-        if preserve_aiter_shuffle:
-            for name, entry in self.state_entries.items():
-                if param_flags.get(name):
-                    entry["aiter_shuffled"] = True
-
-        if self.transport_name == VMM_FD_BACKEND:
-            # vmm_fd entries carry no handle blob: a client maps the packed
-            # allocations, one fd each.
-            exported = (
-                f"{self.transport_backend.num_allocations} allocation(s), "
-                f"{self.transport_backend.exported_bytes / (1 << 30):.2f} GiB"
+            message = msgspec.structs.replace(
+                message,
+                agree=msgspec.msgpack.encode((self.transport_name, message.agree)),
             )
-        else:
-            # Approximate serialized metadata size (not payload-backed bytes).
-            # Only the handle blob carries real weight, so measure it directly:
-            # stringifying every entry would allocate a copy of all handles.
-            total_bytes = sum(
-                len(handle)
-                for handle in (
-                    entry.get("handle") for entry in self.state_entries.values()
+            peers = get_parallel().world_group.all_gather_object(message)
+        for rank, peer in enumerate(peers):
+            if peer.error is not None:
+                raise RuntimeError(
+                    f"Weight cache publication failed on rank {rank}: {peer.error}"
                 )
-                if isinstance(handle, (str, bytes, bytearray))
-            )
-            exported = f"metadata size ~{total_bytes / 1024 / 1024:.1f} MB"
-        logger.info(
-            f"[WeightCacheDaemon gpu={self.gpu_id}] "
-            f"Exported {len(self.state_entries)} tensors "
-            f"({non_persistent_count} non-persistent buffers), "
-            f"transport={self.transport_backend.name}, {exported}"
-        )
+        if any(peer.agree != message.agree for peer in peers):
+            raise RuntimeError("Weight cache ranks disagree on the publication")
+        return peers
+
+    def _release_model_for_packing(self):
+        """Drop all model references before VMM consumes the detached tensors."""
+        from sglang.srt.layers.rotary_embedding.factory import _ROPE_DICT
+
+        if hasattr(self.model, "release_moe_layer_registry"):
+            self.model.release_moe_layer_registry()
+        self.model = None
+        _ROPE_DICT.clear()
+        gc.collect()
 
     def _initialize_eplb_expert_location_metadata(self, model_config) -> None:
         """Build the same initial physical expert layout as the engine
@@ -753,6 +696,7 @@ class WeightCacheDaemon:
             del self.model
             self.model = None
         self.state_entries.clear()
+        self.manifest = None
         if self.transport_backend is not None:
             # Release any model references before closing transport resources.
             self.transport_backend.close()
