@@ -170,10 +170,15 @@ from sglang.srt.observability.scheduler_stage_metrics import (
 from sglang.srt.runtime_context import (
     get_device,
     get_disagg,
+    get_exec,
     get_memory,
     get_parallel,
     get_schedule,
     get_spec,
+)
+from sglang.srt.sampling.watermarking.runtime import (
+    pd_watermark_policy,
+    seed_pd_watermark,
 )
 from sglang.srt.utils import ceil_align, is_npu, rank_consensus_checker
 from sglang.srt.utils.device import async_h2d
@@ -892,6 +897,9 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
     def _init_kv_manager(self) -> CommonKVManager:
         kv_args_class = get_kv_class(self.transfer_backend, KVClassType.KVARGS)
         kv_args = kv_args_class()
+        kv_args.watermark_policy = pd_watermark_policy(
+            self.scheduler.tp_worker.model_runner.watermark
+        )
 
         attn_tp_size = get_parallel().attn_tp_size
         kv_args.engine_rank = self.tp_rank % (attn_tp_size)
@@ -1494,11 +1502,11 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
     def _init_receiver(self, decode_req: DecodeRequest, prefill_dp_rank: int) -> None:
         decode_req.awaiting_prefill_dp_rank = False
         decode_req.kv_receiver.init(prefill_dp_rank)
+        decode_req.req.disagg_prefill_dp_rank = prefill_dp_rank
         if (
             get_disagg().disaggregation_decode_allocation_policy == "prefill_complete"
             and decode_req.kv_receiver.conclude_state != KVPoll.Failed
         ):
-            decode_req.req.disagg_prefill_dp_rank = prefill_dp_rank
             # Deferred allocation cannot precede the recompute that makes its
             # source ready. Keep the existing leader election and error path.
             if decode_req.is_rebootstrap:
@@ -4269,13 +4277,17 @@ class SchedulerDisaggregationDecodeMixin:
             self.last_batch = batch
             self.invariant_checker.run(CheckPhase.BUSY, batch)
 
+    @staticmethod
+    def _nonblocking_admit_enabled() -> bool:
+        return (
+            envs.SGLANG_ENABLE_NV_MEGA_RUNTIME_OPTIMIZATION.get()
+            and envs.SGLANG_ENABLE_NV_MEGA_PDDEC_RUNTIME_OPTIMIZATION.get()
+        ) or envs.SGLANG_ENABLE_DISAGG_DECODE_NONBLOCKING_ADMIT.get()
+
     @torch.no_grad()
     def event_loop_overlap_disagg_decode(self: Scheduler):
         self.last_batch: Optional[ScheduleBatch] = None
-        defer_prealloc = (
-            envs.SGLANG_ENABLE_NV_MEGA_RUNTIME_OPTIMIZATION.get()
-            and envs.SGLANG_ENABLE_NV_MEGA_PDDEC_RUNTIME_OPTIMIZATION.get()
-        )
+        defer_prealloc = self._nonblocking_admit_enabled()
 
         no_span = contextlib.nullcontext()
 
@@ -4325,19 +4337,25 @@ class SchedulerDisaggregationDecodeMixin:
                 self.cur_batch_for_debug = batch
                 self._flush_staging_scatters()
 
+            prealloc_now = (
+                prealloc_deferred
+                and not self.disagg_decode_prealloc_queue.retracted_queue
+            )
+
             # Launch the current batch
             if batch:
                 with span("forward", self.forward_ct + 1):
                     batch_result = self.run_batch(batch)
                 # Allocation may read page indices back to the host. Submit it
-                # before the scheduler's WAR wait, after launching this forward.
-                if prealloc_deferred:
+                # before the scheduler's WAR wait, after launching this forward,
+                # unless batch selection retracted a request onto retracted_queue.
+                if prealloc_now:
                     self._preallocate_new_requests()
                 with span("queue_result", batch.forward_iter):
                     self._apply_war_barrier()
                     self.inflight_steps.push(InflightStep(batch.copy(), batch_result))
             else:
-                if prealloc_deferred:
+                if prealloc_now:
                     self._preallocate_new_requests()
                 self._sched_idled = True
 
@@ -4433,12 +4451,17 @@ class SchedulerDisaggregationDecodeMixin:
             # Reused FutureMap rows are seeded after the previous forward and
             # before the next one, without parking the host behind that forward.
             self.forward_stream.wait_stream(self.schedule_stream)
-            with self.forward_stream_ctx:
-                batch.process_prebuilt(self.future_map)
+        with self.forward_stream_ctx if nonblocking else contextlib.nullcontext():
+            if get_exec().features.enable_watermark:
+                seed_pd_watermark(
+                    self.tp_worker.model_runner.watermark,
+                    batch.reqs,
+                    self.sampling_params_pool.watermark_candidates_host,
+                )
+            batch.process_prebuilt(self.future_map)
+        if nonblocking:
             batch.req_pool_indices.record_stream(self.forward_stream)
             batch.seq_lens.record_stream(self.forward_stream)
-        else:
-            batch.process_prebuilt(self.future_map)
         if self.spec_algorithm.is_ngram() and self.draft_worker is not None:
             # No extend ran here, so the decode corpus has none of the prompt yet.
             self.draft_worker.insert_prompt_tails(batch)
@@ -4448,8 +4471,7 @@ class SchedulerDisaggregationDecodeMixin:
         # EAGLE's seed uses pinned async_h2d_stack already. Other seed paths,
         # host restores and grammar may read device results back to the host.
         return (
-            envs.SGLANG_ENABLE_NV_MEGA_RUNTIME_OPTIMIZATION.get()
-            and envs.SGLANG_ENABLE_NV_MEGA_PDDEC_RUNTIME_OPTIMIZATION.get()
+            self._nonblocking_admit_enabled()
             and get_schedule().launches_before_result
             and self.spec_algorithm.is_eagle()
             and not self.enable_hisparse
