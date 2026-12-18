@@ -450,9 +450,7 @@ def maybe_prefetch_next_full_attention_kv(
             prefetch_kv_buffer = getattr(full_pool, "prefetch_kv_buffer", None)
             if prefetch_kv_buffer is not None:
                 prefetch_kv_buffer(layer_id, used_bound=used_bound)
-            prefetch_index_k = getattr(
-                full_pool, "prefetch_index_k_buffer", None
-            )
+            prefetch_index_k = getattr(full_pool, "prefetch_index_k_buffer", None)
             if prefetch_index_k is not None:
                 prefetch_index_k(layer_id, used_bound=used_bound)
     else:
