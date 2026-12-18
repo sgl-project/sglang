@@ -6,6 +6,7 @@ use serde_json::Value;
 
 mod default_filters;
 use self::default_filters::DefaultFilters;
+pub(super) use self::default_filters::{PreprocessedJinja, preprocess_hf_jinja};
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub(super) enum ThinkingPolicy {
@@ -94,10 +95,6 @@ impl ThinkingTemplates {
         self.default
     }
 
-    pub(super) fn for_request(self, _tools_enabled: bool) -> ThinkingPolicy {
-        self.default
-    }
-
     pub(super) fn from_config(config: &Value) -> Self {
         let Some(template) = config.get("chat_template").and_then(Value::as_str) else {
             return Self::default();
@@ -110,7 +107,7 @@ impl ThinkingTemplates {
 
 /// Template rules checked before ordinary thinking toggles
 /// (`template_detection.py::REASONING_MODE_RULES` items 1..=6).
-fn fixed_checkpoint_policy(source: &str) -> Option<ThinkingPolicy> {
+pub(super) fn fixed_checkpoint_policy(source: &str) -> Option<ThinkingPolicy> {
     if always_thinks(source) || super::models::is_glm53(source) {
         Some(ThinkingPolicy::Always)
     } else if source.contains("reasoning_effort") && source.contains("[THINK]") {
@@ -187,6 +184,38 @@ fn detect_toggle_policy(
     None
 }
 
+/// `template_detection.py::REASONING_MODE_RULES` raw checkpoint toggle rules
+/// used by the legacy conversation path when inspecting the checkpoint's Jinja
+/// template, complementing `detect_reasoning_mode`.
+pub(super) fn legacy_template_toggle(template: &str) -> ThinkingPolicy {
+    let filters = DefaultFilters::parse(template);
+    if let Some(policy) = detect_toggle_policy(template, filters.as_ref()) {
+        return policy;
+    }
+    // Preserve the fallback only for unsupported syntax where a request
+    // variable may actually be the target of a default filter.
+    if filters.is_none()
+        && (contains_word(template, "enable_thinking") || contains_word(template, "thinking"))
+    {
+        return ThinkingPolicy::Always;
+    }
+    ThinkingPolicy::Unknown
+}
+
+fn contains_word(haystack: &str, word: &str) -> bool {
+    let is_word_char = |c: char| c.is_alphanumeric() || c == '_';
+    haystack.match_indices(word).any(|(idx, _)| {
+        let before_ok = haystack[..idx]
+            .chars()
+            .next_back()
+            .is_none_or(|c| !is_word_char(c));
+        let after_ok = haystack[idx + word.len()..]
+            .chars()
+            .next()
+            .is_none_or(|c| !is_word_char(c));
+        before_ok && after_ok
+    })
+}
 fn skip_ws(s: &str) -> &str {
     s.trim_start_matches(char::is_whitespace)
 }
@@ -778,6 +807,59 @@ mod tests {
             )),
             ThinkingPolicy::TemplateToggle {
                 key: "enable_thinking",
+                default_enabled: true,
+            }
+        );
+    }
+
+    #[test]
+    fn legacy_template_toggle_distinguishes_do_tags_from_malformed_block_tags() {
+        use super::legacy_template_toggle;
+
+        // `{% do %}` returns `PreprocessedJinja::DoTag` (matching Python's omitted `do`
+        // extension) without tripping the malformed-AST fail-closed fallback.
+        assert_eq!(
+            legacy_template_toggle("{% do items.append('x') %}{{ enable_thinking }}"),
+            ThinkingPolicy::Unknown
+        );
+
+        // Malformed rewritten block tags (`generation`, `break`, `continue`) and
+        // unclosed `generation` blocks must return `None` -> fail closed (`Always`)
+        // when `enable_thinking` or `thinking` appears as a whole word.
+        for malformed in [
+            "{% generation extra %}{{ enable_thinking }}{% endgeneration %}",
+            "{% break extra %}{{ enable_thinking }}",
+            "{% continue extra %}{{ thinking }}",
+            "{% generation %}{{ enable_thinking }}",
+            "{% if unclosed %}{{ thinking }}",
+        ] {
+            assert_eq!(
+                legacy_template_toggle(malformed),
+                ThinkingPolicy::Always,
+                "{malformed}"
+            );
+        }
+
+        // Substring matches (`enable_thinking_flag`, `rethinking`) do not count as whole words.
+        assert_eq!(
+            legacy_template_toggle(
+                "{% generation extra %}{{ enable_thinking_flag }} rethinking{% endgeneration %}"
+            ),
+            ThinkingPolicy::Unknown
+        );
+
+        // Valid templates return their parsed toggle policies.
+        assert_eq!(
+            legacy_template_toggle("{{ enable_thinking | default(false) }}"),
+            ThinkingPolicy::TemplateToggle {
+                key: "enable_thinking",
+                default_enabled: false,
+            }
+        );
+        assert_eq!(
+            legacy_template_toggle("{{ thinking | default(true) }}"),
+            ThinkingPolicy::TemplateToggle {
+                key: "thinking",
                 default_enabled: true,
             }
         );

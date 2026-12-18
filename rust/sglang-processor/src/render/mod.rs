@@ -29,10 +29,10 @@ pub use self::media::{
 pub(crate) use self::models::deepseek_v4_thinking;
 pub use self::models::{DeepSeekTokenizer, continues_final_message};
 use self::models::{
-    MINIMAX_M3_IMAGE_TOKEN, QWEN38_DEVELOPER_ERROR, deep_sort, encode_tools_to_typescript, is_beam,
-    is_glm53, is_minimax_m3, is_qwen38, is_step3p5, preserve_messages, prints_arguments_as_xml,
-    render_beam, render_deepseek_v4, render_glm53, render_kimi_k3, render_minimax_m3,
-    render_qwen38, render_step3p5, takes_content_parts,
+    MINIMAX_M3_IMAGE_TOKEN, MiniMaxM3RenderTarget, QWEN38_DEVELOPER_ERROR, deep_sort,
+    encode_tools_to_typescript, is_beam, is_glm53, is_minimax_m3, is_qwen38, is_step3p5,
+    preserve_messages, prints_arguments_as_xml, render_beam, render_deepseek_v4, render_glm53,
+    render_kimi_k3, render_minimax_m3, render_qwen38, render_step3p5, takes_content_parts,
 };
 #[cfg(feature = "openai")]
 pub(crate) use self::models::{
@@ -79,23 +79,33 @@ pub enum ChatFormatter {
         /// The template's own errors for a developer turn, which Dynamo would
         /// render as a system turn instead.
         developer_errors: DeveloperErrors,
+        /// Preserved text-part flattening flag for HuggingFace compatibility
+        /// rendering (true when the template uses the string content format).
+        compat_flatten_text_parts: bool,
+        /// Preserved `flattens_tool_content()` hook for HuggingFace compatibility
+        /// rendering so models like GigaChat4 keep tool text part lists.
+        compat_flatten_tool_content: bool,
+        /// Whether `--reasoning-parser` uses a response template (`beam` / `response_template`).
+        response_template_parser: bool,
     },
     KimiK25 {
         formatter: PromptFormatter,
         thinking: ThinkingTemplates,
+        response_template_parser: bool,
     },
     /// Beam's Jinja template, which `render_request` renders as SGLang does.
     Beam {
         formatter: PromptFormatter,
         /// Private context key, chosen not to collide with template variables.
         message_context: String,
+        response_template_parser: bool,
     },
     /// DeepSeek-V4 through deepseek-recipe, with the checkpoint tokenizer when known.
     DeepSeekV4(Option<Arc<DeepSeekTokenizer>>),
     /// DeepSeek-V4.1 through deepseek-recipe, with the checkpoint tokenizer when known.
     DeepSeekV41(Option<Arc<DeepSeekTokenizer>>),
     /// GLM-5.3's Jinja template, which `render_request` renders as SGLang does.
-    Glm53(PromptFormatter),
+    Glm53(PromptFormatter, bool, Option<bool>),
     /// Dynamo's K3 formatter: [`Self::render_prompt`] keeps Dynamo's request
     /// semantics, while [`Self::render_request`] follows SGLang's.
     KimiK3,
@@ -108,6 +118,7 @@ pub enum ChatFormatter {
         content_parts: Option<bool>,
         /// Private context key, chosen not to collide with template variables.
         message_context: String,
+        response_template_parser: bool,
     },
     /// Qwen3.8's Jinja template, which `render_request` renders as SGLang does.
     Qwen38 {
@@ -115,6 +126,7 @@ pub enum ChatFormatter {
         thinking: ThinkingTemplates,
         /// SGLang hands the template content parts lists rather than strings.
         content_parts: bool,
+        response_template_parser: bool,
     },
     /// StepFun's Jinja template (Step-3.5-Flash, Step-3.7-Flash, Step-5-Preview),
     /// which `render_request` renders as SGLang does.
@@ -125,6 +137,7 @@ pub enum ChatFormatter {
         content_parts: Option<bool>,
         /// Private context key, chosen not to collide with template variables.
         message_context: String,
+        response_template_parser: bool,
     },
     Legacy(Box<LegacyFormatter>),
 }
@@ -160,7 +173,7 @@ impl ChatFormatter {
                 })
             }
             ChatFormatter::Beam { formatter, .. }
-            | ChatFormatter::Glm53(formatter)
+            | ChatFormatter::Glm53(formatter, ..)
             | ChatFormatter::MiniMaxM3 { formatter, .. }
             | ChatFormatter::Qwen38 { formatter, .. }
             | ChatFormatter::Step3p5 { formatter, .. } => render_oai(formatter, request),
@@ -186,6 +199,7 @@ impl ChatFormatter {
                         args,
                         messages: None,
                         tools: None,
+                        add_generation_prompt: None,
                     },
                 )
             }
@@ -225,30 +239,32 @@ impl ChatFormatter {
     /// Validates effective tool declarations, Draft 2020-12 tool `parameters`
     /// schemas (declining unverified schema regexes), and `tool_choice` before
     /// dispatching; callers that need full chat-field validation first can use
-    /// [`Self::validate_chat_input`]. Beam, DeepSeek-V4, V4.1, GLM-5.3, Kimi K3,
-    /// Legacy, MiniMax-M3, Qwen3.8 and StepFun render this way; others use
-    /// [`Self::render_prompt`].
+    /// [`Self::validate_chat_input`]. Beam, DeepSeek-V4, V4.1, GLM-5.3,
+    /// Kimi K3, Legacy, MiniMax-M3, Qwen3.8 and StepFun render this way;
+    /// `HuggingFace` and Kimi K2.5 decline with
+    /// [`TemplateError::NeedsRenderFallback`] and use [`Self::render_prompt`]
+    /// or [`Self::render_template`].
     pub fn render_request(
         &self,
         request: Value,
         default_kwargs: &HashMap<String, Value>,
     ) -> Result<(RenderedPrompt, String), TemplateError> {
+        reject_input_ids_for_render(&request)?;
         if let Some(messages) = request["messages"].as_array()
             && !matches!(
                 self,
-                ChatFormatter::HuggingFace { .. }
-                    | ChatFormatter::KimiK25 { .. }
-                    | ChatFormatter::Legacy(_)
+                ChatFormatter::HuggingFace { .. } | ChatFormatter::KimiK25 { .. }
             )
         {
-            self::models::validate_tools_only(&request, messages, false).map_err(template_error)?;
+            self::models::validate_tools_only(&request, messages, false)?;
         }
         let text = |(prompt, prefix)| (RenderedPrompt::text(prompt), prefix);
-        match self {
+        let rendered = match self {
             ChatFormatter::Beam {
                 formatter,
                 message_context,
-            } => render_beam(formatter, message_context, request, default_kwargs).map(text),
+                ..
+            } => render_beam(formatter, message_context, &request, default_kwargs).map(text),
             // recipe renders a continued final message itself, so no prefix follows.
             ChatFormatter::DeepSeekV4(_) | ChatFormatter::DeepSeekV41(_) => {
                 let v41 = matches!(self, ChatFormatter::DeepSeekV41(_));
@@ -262,8 +278,8 @@ impl ChatFormatter {
                     })
                     .map_err(RenderError::Failed)
             }
-            ChatFormatter::Glm53(formatter) => {
-                render_glm53(formatter, request, default_kwargs).map(text)
+            ChatFormatter::Glm53(formatter, _, _) => {
+                render_glm53(formatter, &request, default_kwargs).map(text)
             }
             ChatFormatter::KimiK3 => render_kimi_k3(request, default_kwargs),
             ChatFormatter::MiniMaxM3 {
@@ -271,12 +287,15 @@ impl ChatFormatter {
                 xml_arguments,
                 content_parts,
                 message_context,
+                ..
             } => render_minimax_m3(
-                formatter,
-                *xml_arguments,
-                *content_parts,
-                message_context,
-                request,
+                MiniMaxM3RenderTarget {
+                    formatter,
+                    xml_arguments: *xml_arguments,
+                    content_parts: *content_parts,
+                    message_context,
+                },
+                &request,
                 default_kwargs,
                 None,
             )
@@ -285,7 +304,7 @@ impl ChatFormatter {
                 formatter,
                 content_parts,
                 ..
-            } => render_qwen38(formatter, *content_parts, request, default_kwargs).map(text),
+            } => render_qwen38(formatter, *content_parts, &request, default_kwargs).map(text),
             ChatFormatter::Step3p5 {
                 formatter,
                 content_parts,
@@ -295,20 +314,20 @@ impl ChatFormatter {
                 formatter,
                 *content_parts,
                 message_context,
-                request,
+                &request,
                 default_kwargs,
             )
             .map(text),
-            ChatFormatter::Legacy(legacy) => {
-                let continuing = continues_final_message(&request)
-                    .map_err(|message| TemplateError::Renderer { message })?;
-                return legacy
-                    .render_raw_with_continuation(&request, default_kwargs, continuing)
-                    .map(|prompt| (RenderedPrompt::text(prompt), String::new()));
+            ChatFormatter::Legacy(_) => {
+                return self.render_legacy_request(&request, default_kwargs);
             }
             _ => Err(RenderError::Declined("this formatter's requests".into())),
         }
-        .map_err(template_error)
+        .map_err(TemplateError::from)?;
+        validate_parser_continuation(
+            self.has_response_template_parser() && !rendered.1.is_empty(),
+        )?;
+        Ok(rendered)
     }
 
     /// Whether prompts from this formatter encode with tokenizer special tokens
@@ -349,26 +368,30 @@ impl ChatFormatter {
             xml_arguments,
             content_parts,
             message_context,
+            ..
         } = self
         else {
-            return Err(template_error(RenderError::Declined(
+            return Err(TemplateError::from(RenderError::Declined(
                 "this formatter's media".into(),
             )));
         };
+        reject_input_ids_for_render(&request)?;
         if let Some(messages) = request["messages"].as_array() {
-            self::models::validate_tools_only(&request, messages, false).map_err(template_error)?;
+            self::models::validate_tools_only(&request, messages, false)?;
         }
         let mut media = Vec::new();
         let (prompt, prefix) = render_minimax_m3(
-            formatter,
-            *xml_arguments,
-            *content_parts,
-            message_context,
-            request,
+            MiniMaxM3RenderTarget {
+                formatter,
+                xml_arguments: *xml_arguments,
+                content_parts: *content_parts,
+                message_context,
+            },
+            &request,
             default_kwargs,
             Some(&mut media),
-        )
-        .map_err(template_error)?;
+        )?;
+        validate_parser_continuation(self.has_response_template_parser() && !prefix.is_empty())?;
         Ok(MediaPrompt {
             prompt: RenderedPrompt::text(prompt),
             prefix,
@@ -432,7 +455,7 @@ impl ChatFormatter {
         if let Some(messages) = request["messages"].as_array()
             && let Err(error) = self::models::validate_tools_only(&request, messages, false)
         {
-            return Some(Err(template_error(error)));
+            return Some(Err(TemplateError::from(error)));
         }
         let encoded =
             render_deepseek_v4(v41, request, default_kwargs).and_then(|(prompt, images)| {
@@ -456,7 +479,7 @@ impl ChatFormatter {
             | ChatFormatter::KimiK25 { .. }
             | ChatFormatter::DeepSeekV4(_)
             | ChatFormatter::DeepSeekV41(_)
-            | ChatFormatter::Glm53(_)
+            | ChatFormatter::Glm53(..)
             | ChatFormatter::KimiK3
             | ChatFormatter::MiniMaxM3 { .. }
             | ChatFormatter::Qwen38 { .. }
@@ -469,7 +492,7 @@ impl ChatFormatter {
     /// templates).
     pub fn always_thinks(&self) -> bool {
         match self {
-            ChatFormatter::Beam { .. } | ChatFormatter::Glm53(_) => true,
+            ChatFormatter::Beam { .. } | ChatFormatter::Glm53(..) => true,
             ChatFormatter::HuggingFace { thinking, .. }
             | ChatFormatter::KimiK25 { thinking, .. }
             | ChatFormatter::Step3p5 { thinking, .. } => {
@@ -503,18 +526,18 @@ impl ChatFormatter {
     pub fn resolve_thinking(
         &self,
         args: &mut Option<HashMap<String, Value>>,
-        tools_enabled: bool,
+        _tools_enabled: bool,
         named_tool_choice: bool,
     ) -> Option<bool> {
         match self {
             ChatFormatter::HuggingFace { thinking, .. }
             | ChatFormatter::KimiK25 { thinking, .. }
             | ChatFormatter::Qwen38 { thinking, .. }
-            | ChatFormatter::Step3p5 { thinking, .. } => thinking
-                .for_request(tools_enabled)
-                .apply(args, named_tool_choice),
+            | ChatFormatter::Step3p5 { thinking, .. } => {
+                thinking.default_policy().apply(args, named_tool_choice)
+            }
             ChatFormatter::KimiK3 => ThinkingTemplates::native(true, true)
-                .for_request(tools_enabled)
+                .default_policy()
                 .apply(args, named_tool_choice),
             ChatFormatter::DeepSeekV4(_) | ChatFormatter::DeepSeekV41(_) => {
                 let enabled = deepseek_v4_thinking(
@@ -525,7 +548,7 @@ impl ChatFormatter {
                     .insert("thinking".into(), Value::Bool(enabled));
                 Some(enabled)
             }
-            ChatFormatter::Beam { .. } | ChatFormatter::Glm53(_) => Some(true),
+            ChatFormatter::Beam { .. } | ChatFormatter::Glm53(..) => Some(true),
             // M3 reads `thinking_mode`, which its reasoning parser resolves.
             ChatFormatter::MiniMaxM3 { .. } | ChatFormatter::Legacy(_) => None,
         }
@@ -558,7 +581,7 @@ impl ChatFormatter {
     ) -> Result<Vec<Value>, TemplateError> {
         let messages = Self::validate_chat_fields(request)?;
         self::models::validated_tools(request, messages, options.allow_unverified_schema_regex)
-            .map_err(template_error)
+            .map_err(TemplateError::from)
     }
 
     fn validate_chat_fields(request: &Value) -> Result<&[Value], TemplateError> {
@@ -625,6 +648,54 @@ impl ChatFormatter {
         }
         Ok(())
     }
+    pub(super) fn has_response_template_parser(&self) -> bool {
+        match self {
+            Self::HuggingFace {
+                response_template_parser,
+                ..
+            }
+            | Self::Beam {
+                response_template_parser,
+                ..
+            }
+            | Self::Glm53(_, response_template_parser, _)
+            | Self::KimiK25 {
+                response_template_parser,
+                ..
+            }
+            | Self::MiniMaxM3 {
+                response_template_parser,
+                ..
+            }
+            | Self::Qwen38 {
+                response_template_parser,
+                ..
+            }
+            | Self::Step3p5 {
+                response_template_parser,
+                ..
+            } => *response_template_parser,
+            _ => false,
+        }
+    }
+}
+
+fn reject_input_ids_for_render(request: &Value) -> Result<(), TemplateError> {
+    if !request["input_ids"].is_null() {
+        return Err(TemplateError::NeedsRenderFallback {
+            message: "rendering messages when input_ids are supplied".into(),
+        });
+    }
+    Ok(())
+}
+
+fn validate_parser_continuation(needs_prefix: bool) -> Result<(), TemplateError> {
+    if needs_prefix {
+        return Err(TemplateError::NeedsRenderFallback {
+            message: "the Python response template's assistant continuation prefix".into(),
+        });
+    }
+    Ok(())
 }
 
 fn has_developer_turn(request: &dyn OAIChatLikeRequest) -> bool {
@@ -657,6 +728,7 @@ struct TemplateArgsRequest<'a> {
     args: HashMap<String, Value>,
     messages: Option<minijinja::Value>,
     tools: Option<Option<Value>>,
+    add_generation_prompt: Option<bool>,
 }
 
 impl OAIChatLikeRequest for TemplateArgsRequest<'_> {
@@ -702,7 +774,8 @@ impl OAIChatLikeRequest for TemplateArgsRequest<'_> {
     }
 
     fn should_add_generation_prompt(&self) -> bool {
-        self.request.should_add_generation_prompt()
+        self.add_generation_prompt
+            .unwrap_or_else(|| self.request.should_add_generation_prompt())
     }
 
     fn chat_template_args(&self) -> Option<&HashMap<String, Value>> {
@@ -721,13 +794,6 @@ pub(crate) enum RenderError {
     Failed(String),
 }
 
-fn template_error(error: RenderError) -> TemplateError {
-    match error {
-        RenderError::Declined(message) => TemplateError::NeedsRenderFallback { message },
-        RenderError::Failed(message) => TemplateError::Renderer { message },
-    }
-}
-
 impl From<String> for RenderError {
     fn from(message: String) -> Self {
         Self::Failed(message)
@@ -737,6 +803,25 @@ impl From<String> for RenderError {
 impl From<&str> for RenderError {
     fn from(message: &str) -> Self {
         Self::Failed(message.to_owned())
+    }
+}
+
+impl From<RenderError> for TemplateError {
+    fn from(error: RenderError) -> Self {
+        match error {
+            RenderError::Declined(message) => Self::NeedsRenderFallback { message },
+            RenderError::Failed(message) => Self::Renderer { message },
+        }
+    }
+}
+
+impl From<TemplateError> for RenderError {
+    fn from(error: TemplateError) -> Self {
+        match error {
+            TemplateError::NeedsRenderFallback { message } => Self::Declined(message),
+            TemplateError::Renderer { message } => Self::Failed(message),
+            error => Self::Failed(error.to_string()),
+        }
     }
 }
 
@@ -860,7 +945,7 @@ mod tests {
             ),
             ("kimi_k3", ChatFormatter::KimiK3),
         ];
-        assert!(matches!(formatters[0].1, ChatFormatter::Glm53(_)));
+        assert!(matches!(formatters[0].1, ChatFormatter::Glm53(..)));
         assert!(matches!(formatters[1].1, ChatFormatter::Beam { .. }));
         assert!(matches!(
             formatters[2].1,
@@ -1291,6 +1376,25 @@ mod tests {
                 }
                 other => panic!("{req}: expected Renderer error, got {other:?}"),
             }
+        }
+    }
+
+    #[test]
+    fn legacy_render_request_validates_tools_and_tool_choice() {
+        let formatter = super::load_chat_formatter(None, None, None, Some("llama-2")).unwrap();
+        assert!(matches!(formatter, ChatFormatter::Legacy(_)));
+        let req = json!({
+            "messages": [{"role": "user", "content": "hi"}],
+            "tool_choice": "required",
+        });
+        match formatter.render_request(req, &HashMap::new()) {
+            Err(TemplateError::Renderer { message }) => {
+                assert!(
+                    message.contains("Tools cannot be empty if tool choice is set to required."),
+                    "unexpected error: {message}"
+                );
+            }
+            other => panic!("expected Renderer validation error, got {other:?}"),
         }
     }
 }

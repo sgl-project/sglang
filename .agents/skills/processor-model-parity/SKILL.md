@@ -57,14 +57,15 @@ renders the model:
   give the model a dedicated `ChatFormatter` variant and `render_request` arm, like
   DeepSeek-V4. If `selection.rs` already wires the model to a Dynamo
   `PromptFormatter`, replace that branch.
-- **Python calls `apply_chat_template`** (Jinja, spec `None`): give the model a
-  variant holding Dynamo's Jinja `PromptFormatter`, picked in
+- **Python calls `apply_chat_template`** (Jinja, spec `None`): plug narrow
+  model-specific effort/tool-order rules into `ModelReasoningHooks`
+  (`src/render/models/mod.rs`) rather than branching on model names in generic code.
+  When a model needs a dedicated renderer variant (like GLM-5.3 in
+  `models/glm53.rs` or Qwen3.8 in `models/qwen38.rs`), pick it in
   `ChatFormatter::from_tokenizer_config` from the template text (as
-  `parser/template_detection.py` picks it, where it has a detector), and build the
-  template context that `_process_messages` and `_apply_jinja_template` build, like
-  GLM-5.3 (`models/glm53.rs`) and Qwen3.8 (`models/qwen38.rs`). Reuse the shared
-  Jinja helpers in `src/render/models/template_context.rs`
-  (`prepare_model_jinja_args`, `template_tools`, `render_model_jinja`,
+  `parser/template_detection.py` picks it) and reuse the shared Jinja helpers in
+  `src/render/models/template_context.rs` (`validate_jinja_kwargs`,
+  `prepare_model_jinja_args`, `template_tools`, `render_model_jinja`,
   `join_text_parts`, `has_negative_zero`, `prints_unlike_python`,
   `preserve_messages`) and `src/chat_protocol.rs` (`is_media_part_type`,
   `pydantic_bool`) instead of duplicating kwargs validation or formatter tail code.
@@ -82,18 +83,22 @@ renders the model:
    - `protocol.py::ChatCompletionRequest.normalize_reasoning_inputs`: `reasoning`
      and `reasoning_effort` set the default `thinking` / `enable_thinking`.
      Reuse `render/reasoning.rs` for this rather than porting it again.
-   - `serving_chat._convert_to_internal_request`: `chat_template_kwargs.reasoning_effort`
-     replaces the request effort; server `--default-chat-template-kwargs` merge in.
+   - `serving_chat._prepare_reasoning_effort` + `_apply_request_defaults`:
+     explicit non-null `chat_template_kwargs.reasoning_effort` is preserved over
+     server `--default-chat-template-kwargs`, while server defaults override
+     top-level `reasoning_effort` and backfill unset effort. Callers use
+     `TemplateArgs::new` (or `render_request`).
    - `chat_encoding.resolve_chat_encoding_spec`: which branch renders the model
      (a spec such as `dsv41`, `dsv4`, `dsv32`, `kimi_k3`, `inkling`, `inkling2`,
      or `None` for Jinja). It reads `hf_config`, whether `tokenizer.chat_template`
      is present, and the server's `--tool-call-parser` (whereas checkpoint
      template discovery and `--hf-chat-template-name` live in
-     `TemplateManager.load_chat_template`, independent of
-     `resolve_chat_encoding_spec`). If the deployment depends on a parser
-     override, set `tool_call_parser` in the fixture and mirror Python's
-     precedence in `select_chat_formatter` (`ChatFormatterOptions` carries
-     `tool_call_parser` and `hf_chat_template_name`):
+     `TemplateManager.load_chat_template`, and `--reasoning-parser` configures
+     response-template continuation checks and legacy reasoning prefix policies).
+     If the deployment depends on a parser override, set `tool_call_parser` or
+     `reasoning_parser` in the fixture and mirror Python's precedence in
+     `select_chat_formatter` (`ChatFormatterOptions` carries `tool_call_parser`,
+     `reasoning_parser`, and `hf_chat_template_name`):
      - `select_chat_formatter` resolves the full checkpoint (directory template
        discovery, `hf_chat_template_name`, `tool_call_parser`, `config.json`
        identity, and native/fallback encoders), whereas `load_chat_formatter`
