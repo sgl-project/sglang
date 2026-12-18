@@ -96,6 +96,13 @@ struct RopeParams {
     }
   }
 
+  RopeParams(const at::Tensor& query, const std::optional<at::Tensor>& key, int64_t rotary_dim_)
+      : RopeParams(query, key.value_or(query), rotary_dim_, rotary_dim_) {
+    if (!key.has_value()) {
+      num_heads_kv = 0;
+    }
+  }
+
   inline int64_t rows() const {
     return batches * seqlen;
   }
@@ -129,6 +136,7 @@ struct SplitCosSinRow {
   const param_t* sin;
   int64_t cos_stride{1};
   int64_t sin_stride{1};
+  bool inverse{false};
 };
 
 // Already-indexed T/H/W cache rows for 2D mRoPE (no gathered buffer).
@@ -178,6 +186,36 @@ struct RotaryEmbedInternal<scalar_t, RotaryMode::Interleaved> {
     for (; d < size; d += 2) {
       float x = input[d], y = input[d + 1];
       float cos = cache[d >> 1], sin = cache[half_size + (d >> 1)];
+      out[d] = static_cast<scalar_t>(x * cos - y * sin);
+      out[d + 1] = static_cast<scalar_t>(y * cos + x * sin);
+    }
+  }
+
+  template <typename param_t>
+  static inline void
+  apply(scalar_t* __restrict__ out, const scalar_t* __restrict__ input, SplitCosSinRow<param_t> cache, int size) {
+    constexpr int kVecSize = 2 * at::vec::Vectorized<float>::size();
+
+    int d = 0;
+#pragma GCC unroll 4
+    for (; d <= size - kVecSize; d += kVecSize) {
+      auto [xy0, xy1] = load_float_vec2(input + d);
+      auto [x, y] = at::vec::deinterleave2(xy0, xy1);
+      auto [f0, f1] = load_float_vec2(cache.cos + d);
+      auto [cos, sin] = at::vec::deinterleave2(f0, f1);
+      if (cache.inverse) {
+        sin = sin.neg();
+      }
+      std::tie(xy0, xy1) = at::vec::interleave2(x * cos - y * sin, y * cos + x * sin);
+      store_float_vec2(out + d, xy0, xy1);
+    }
+    for (; d < size; d += 2) {
+      float x = static_cast<float>(input[d]), y = static_cast<float>(input[d + 1]);
+      float cos = static_cast<float>(cache.cos[d]);
+      float sin = static_cast<float>(cache.sin[d]);
+      if (cache.inverse) {
+        sin = -sin;
+      }
       out[d] = static_cast<scalar_t>(x * cos - y * sin);
       out[d + 1] = static_cast<scalar_t>(y * cos + x * sin);
     }
@@ -572,5 +610,234 @@ void multimodal_rotary_embedding_cpu(
         rotary_embedding_kernel_impl<scalar_t, RotaryMode::Interleaved, true>(q_ptr, k_ptr, q_ptr, k_ptr, p, cache_pos);
       }
     }
+  });
+}
+
+// query:     [batch_size, num_q_heads, rope_dim] or [batch_size, rope_dim]
+// key:       [batch_size, num_k_heads, rope_dim] optional
+// freqs_cis: [max_seq_len, rope_dim] float32 (interleaved cos/sin)
+// positions: [batch_size] int32 or int64
+void apply_rotary_emb_cpu(
+    at::Tensor& query,
+    std::optional<at::Tensor> key,
+    const at::Tensor& freqs_cis,
+    const at::Tensor& positions,
+    const bool inverse) {
+  CHECK_LAST_DIM_CONTIGUOUS_INPUT(query);
+  CHECK_INPUT(freqs_cis);
+  CHECK_INPUT(positions);
+
+  const auto input_dim = query.dim();
+  const auto input_dtype = query.scalar_type();
+  const int64_t batch_size = query.size(0);
+  const int64_t rotary_dim = query.size(-1);
+  TORCH_CHECK(input_dim == 2 || input_dim == 3);
+  TORCH_CHECK(rotary_dim % 2 == 0, "rotary_dim must be even");
+  if (key.has_value()) {
+    CHECK_EQ(key->dim(), input_dim);
+    CHECK_EQ(key->scalar_type(), input_dtype);
+    CHECK_EQ(key->size(0), batch_size);
+    CHECK_EQ(key->size(-1), rotary_dim);
+  }
+
+  CHECK_DIM(1, positions);
+  CHECK_EQ(positions.size(0), batch_size);
+  CHECK_DIM(2, freqs_cis);
+  CHECK_EQ(freqs_cis.size(1), rotary_dim);
+  CHECK_EQ(freqs_cis.scalar_type(), at::kFloat);
+
+  const RopeParams p{query, key, rotary_dim};
+  const float* freqs_ptr = freqs_cis.const_data_ptr<float>();
+
+  AT_DISPATCH_REDUCED_FLOATING_TYPES(input_dtype, "apply_rotary_emb_cpu", [&] {
+    scalar_t* q_ptr = query.data_ptr<scalar_t>();
+    scalar_t* k_ptr = key.has_value() ? key->data_ptr<scalar_t>() : nullptr;
+    AT_DISPATCH_INDEX_TYPES(positions.scalar_type(), "apply_rotary_emb_cpu_index", [&] {
+      const index_t* pos_ptr = positions.const_data_ptr<index_t>();
+      auto cache_pos = [=](int64_t token) -> SplitCosSinRow<float> {
+        const float* freqs_row = freqs_ptr + pos_ptr[token] * rotary_dim;
+        return {freqs_row, freqs_row + 1, 2, 2, inverse};
+      };
+      rotary_embedding_kernel_impl<scalar_t, RotaryMode::Interleaved, true>(q_ptr, k_ptr, q_ptr, k_ptr, p, cache_pos);
+    });
+  });
+}
+
+namespace {
+
+template <typename scalar_t>
+inline void rmsnorm_row_inplace(scalar_t* __restrict__ row, const float* __restrict__ weight, int64_t dim, float eps) {
+  using fVec = at::vec::Vectorized<float>;
+  constexpr int64_t kFVec = fVec::size();
+
+  fVec sum_v(0.0f);
+  int64_t d = 0;
+  if constexpr (std::is_same_v<scalar_t, float>) {
+#pragma GCC unroll 4
+    for (; d + kFVec <= dim; d += kFVec) {
+      fVec x = fVec::loadu(row + d);
+      sum_v = at::vec::fmadd(x, x, sum_v);
+    }
+  } else if constexpr (is_reduced_floating_point_v<scalar_t>) {
+    constexpr int64_t kBVec = 2 * kFVec;
+#pragma GCC unroll 4
+    for (; d + kBVec <= dim; d += kBVec) {
+      auto [x0, x1] = load_float_vec2(row + d);
+      sum_v = at::vec::fmadd(x0, x0, sum_v);
+      sum_v = at::vec::fmadd(x1, x1, sum_v);
+    }
+  }
+  double ss = static_cast<double>(vec_reduce_sum(sum_v));
+  for (; d < dim; ++d) {
+    const float v = static_cast<float>(row[d]);
+    ss += static_cast<double>(v) * static_cast<double>(v);
+  }
+  const float inv_rms = 1.0f / std::sqrt(static_cast<float>(ss / static_cast<double>(dim)) + eps);
+  const fVec inv_v(inv_rms);
+
+  d = 0;
+  if constexpr (std::is_same_v<scalar_t, float>) {
+#pragma GCC unroll 4
+    for (; d + kFVec <= dim; d += kFVec) {
+      (fVec::loadu(row + d) * inv_v * fVec::loadu(weight + d)).store(row + d);
+    }
+  } else if constexpr (is_reduced_floating_point_v<scalar_t>) {
+    constexpr int64_t kBVec = 2 * kFVec;
+#pragma GCC unroll 4
+    for (; d + kBVec <= dim; d += kBVec) {
+      auto [x0, x1] = load_float_vec2(row + d);
+      x0 = x0 * inv_v * fVec::loadu(weight + d);
+      x1 = x1 * inv_v * fVec::loadu(weight + d + kFVec);
+      store_float_vec2(row + d, x0, x1);
+    }
+  }
+  for (; d < dim; ++d) {
+    row[d] = static_cast<scalar_t>(static_cast<float>(row[d]) * inv_rms * weight[d]);
+  }
+}
+
+template <typename scalar_t>
+inline void rope_interleaved_row_inplace(
+    scalar_t* __restrict__ r_ptr, const float* __restrict__ f_row, int64_t rope_dim, bool inverse) {
+  if constexpr (is_reduced_floating_point_v<scalar_t>) {
+    SplitCosSinRow<float> cache{f_row, f_row + 1, 2, 2, inverse};
+    RotaryEmbedInternal<scalar_t, RotaryMode::Interleaved>::apply(r_ptr, r_ptr, cache, static_cast<int>(rope_dim));
+  } else {
+    using fVec = at::vec::Vectorized<float>;
+    constexpr int64_t kPairVec = 2 * fVec::size();
+    int64_t d = 0;
+    if constexpr (std::is_same_v<scalar_t, float>) {
+#pragma GCC unroll 4
+      for (; d + kPairVec <= rope_dim; d += kPairVec) {
+        auto [x, y] = at::vec::deinterleave2(fVec::loadu(r_ptr + d), fVec::loadu(r_ptr + d + fVec::size()));
+        auto [c, s] = at::vec::deinterleave2(fVec::loadu(f_row + d), fVec::loadu(f_row + d + fVec::size()));
+        if (inverse) {
+          s = s.neg();
+        }
+        auto [o0, o1] = at::vec::interleave2(x * c - y * s, y * c + x * s);
+        o0.store(r_ptr + d);
+        o1.store(r_ptr + d + fVec::size());
+      }
+    }
+    for (; d < rope_dim; d += 2) {
+      const float x = static_cast<float>(r_ptr[d]);
+      const float y = static_cast<float>(r_ptr[d + 1]);
+      const float c = f_row[d];
+      const float s = inverse ? -f_row[d + 1] : f_row[d + 1];
+      r_ptr[d] = static_cast<scalar_t>(x * c - y * s);
+      r_ptr[d + 1] = static_cast<scalar_t>(y * c + x * s);
+    }
+  }
+}
+
+template <typename scalar_t, typename index_t>
+void rmsnorm_rope_kernel_impl(
+    scalar_t* __restrict__ data_ptr,
+    const float* __restrict__ w_ptr,
+    const float* __restrict__ freqs_ptr,
+    const index_t* __restrict__ pos_ptr,
+    int64_t B,
+    int64_t H,
+    int64_t stride_b,
+    int64_t stride_h,
+    int64_t norm_dim,
+    int64_t rope_offset,
+    int64_t rope_dim,
+    float eps,
+    bool inverse) {
+  at::parallel_for(0, B * H, 0, [&](int64_t begin, int64_t end) {
+    for (int64_t idx = begin; idx < end; ++idx) {
+      const int64_t b = idx / H;
+      const int64_t h = idx % H;
+      scalar_t* row = data_ptr + b * stride_b + h * stride_h;
+      if (w_ptr) {
+        rmsnorm_row_inplace(row, w_ptr, norm_dim, eps);
+      }
+      rope_interleaved_row_inplace(row + rope_offset, freqs_ptr + pos_ptr[b] * rope_dim, rope_dim, inverse);
+    }
+  });
+}
+
+}  // anonymous namespace
+
+void rmsnorm_rope_cpu(
+    at::Tensor& input,
+    const std::optional<at::Tensor>& weight,
+    const at::Tensor& freqs_cis,
+    const at::Tensor& positions,
+    std::optional<double> eps,
+    bool inverse) {
+  CHECK_LAST_DIM_CONTIGUOUS_INPUT(input);
+  CHECK_INPUT(positions);
+  TORCH_CHECK(input.dim() == 2 || input.dim() == 3, "input must be 2D or 3D");
+
+  const int64_t B = input.size(0);
+  const int64_t H = (input.dim() == 3) ? input.size(1) : 1;
+  const int64_t D = input.size(-1);
+  if (B * H == 0) {
+    return;
+  }
+
+  at::Tensor freqs_real = freqs_cis.is_complex() ? at::view_as_real(freqs_cis).flatten(-2).to(at::kFloat).contiguous()
+                                                 : freqs_cis.to(at::kFloat).contiguous();
+  CHECK_DIM(2, freqs_real);
+  const int64_t rope_dim = freqs_real.size(1);
+  TORCH_CHECK(rope_dim % 2 == 0 && rope_dim <= D, "invalid rope_dim");
+  CHECK_DIM(1, positions);
+  CHECK_EQ(positions.size(0), B);
+
+  int64_t norm_dim = 0;
+  at::Tensor weight_f;
+  const float* w_ptr = nullptr;
+  if (weight.has_value()) {
+    norm_dim = weight->numel();
+    TORCH_CHECK(norm_dim == D || norm_dim == D - rope_dim, "invalid norm weight size");
+    weight_f = weight->to(at::kFloat).contiguous();
+    w_ptr = weight_f.const_data_ptr<float>();
+  }
+
+  const float eps_f = static_cast<float>(eps.value_or(1e-6));
+  const float* freqs_ptr = freqs_real.const_data_ptr<float>();
+  const int64_t stride_b = input.stride(0);
+  const int64_t stride_h = (input.dim() == 3) ? input.stride(1) : D;
+  const int64_t rope_offset = D - rope_dim;
+
+  AT_DISPATCH_FLOATING_TYPES_AND2(at::kBFloat16, at::kHalf, input.scalar_type(), "rmsnorm_rope_cpu", [&] {
+    AT_DISPATCH_INDEX_TYPES(positions.scalar_type(), "rmsnorm_rope_cpu_index", [&] {
+      rmsnorm_rope_kernel_impl<scalar_t, index_t>(
+          input.data_ptr<scalar_t>(),
+          w_ptr,
+          freqs_ptr,
+          positions.const_data_ptr<index_t>(),
+          B,
+          H,
+          stride_b,
+          stride_h,
+          norm_dim,
+          rope_offset,
+          rope_dim,
+          eps_f,
+          inverse);
+    });
   });
 }
