@@ -1190,6 +1190,7 @@ class OpenAIServingResponses(OpenAIServingChat):
             bootstrap_host=request.bootstrap_host,
             bootstrap_port=request.bootstrap_port,
             bootstrap_room=request.bootstrap_room,
+            routing_key=self.extract_routing_key(raw_request),
             routed_dp_rank=self.extract_routed_dp_rank_from_header(
                 raw_request, request.routed_dp_rank
             ),
@@ -4182,6 +4183,8 @@ class OpenAIServingResponses(OpenAIServingChat):
                 session_id=adapted_request.session_id,
                 extra_key=adapted_request.extra_key,
                 cache_salt=adapted_request.cache_salt,
+                routing_key=adapted_request.routing_key,
+                routed_dp_rank=adapted_request.routed_dp_rank,
                 return_logprob=adapted_request.return_logprob,
                 logprob_start_len=adapted_request.logprob_start_len,
                 top_logprobs_num=adapted_request.top_logprobs_num,
