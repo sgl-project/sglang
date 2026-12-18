@@ -17,6 +17,7 @@ import logging
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Optional
 
+import msgspec
 import torch
 
 from sglang.kernels.ops.attention.trtllm_mha_graph_metadata import (
@@ -62,7 +63,11 @@ from sglang.srt.layers.quantization.fp4_kv_cache_quant_method import (
 from sglang.srt.layers.radix_attention import AttentionType, RadixAttention
 from sglang.srt.mem_cache.kv.alloc.id_space import IdSpaceKind
 from sglang.srt.mem_cache.layout.paged_view import paged_kv_view
-from sglang.srt.mem_cache.memory_pool import KVWriteLoc, window_write_locs
+from sglang.srt.mem_cache.memory_pool import (
+    KVWriteLoc,
+    MHATokenToKVPool,
+    window_write_locs,
+)
 from sglang.srt.model_executor.forward_batch_info import ForwardBatch
 from sglang.srt.model_executor.forward_mode import ForwardMode
 from sglang.srt.runtime_context import (
@@ -181,6 +186,15 @@ def _trtllm_native_nvfp4_kv_buffer(token_to_kv_pool, layer_id: int):
         k_scale,
         v_scale,
     )
+
+
+class FusedKVWriteTarget(msgspec.Struct, frozen=True):
+    k_cache: torch.Tensor
+    v_cache: torch.Tensor
+    cache_loc: torch.Tensor
+    k_scale: torch.Tensor
+    v_scale: torch.Tensor
+    quantize_q: bool
 
 
 @dataclass
@@ -791,13 +805,19 @@ class TRTLLMHAAttnBackend(FlashInferAttnBackend):
             return model_output
         return output.to(self.q_data_type)
 
-    @staticmethod
-    def _kernel_page_size(model_runner: ModelRunner) -> int:
+    def _kernel_page_size(self, model_runner: ModelRunner) -> int:
         """Kernel page size: a page over 128 tokens is read as 64-token pages."""
         page_size = model_runner.page_size
         if page_size <= 128:
             return page_size
         assert page_size % 64 == 0, f"{page_size=} is not a multiple of 64"
+        if model_runner.is_draft_worker:
+            pool = model_runner.token_to_kv_pool
+            if self.is_nvfp4_kvcache or not isinstance(pool, MHATokenToKVPool):
+                raise ValueError(
+                    "trtllm_mha needs a plain, non-NVFP4 MHA KV cache to read "
+                    f"{page_size}-token draft pages as 64-token pages."
+                )
         if model_runner.runner_ids.is_translating:
             raise ValueError(
                 f"trtllm_mha cannot read {page_size}-token pages from a unified "
@@ -852,6 +872,11 @@ class TRTLLMHAAttnBackend(FlashInferAttnBackend):
     def set_draft_kv_ring(self, ring: DFlashDraftKVRing) -> None:
         if not ring.paged or self._swa_kv_pool is not None:
             raise ValueError("trtllm_mha reads only a paged ring on a plain MHA pool.")
+        if ring.sink_rows != self.page_size:
+            raise ValueError(
+                "trtllm_mha requires the draft KV ring and kernel to use the same "
+                "page size. Disable the DFlash draft KV ring for split draft pages."
+            )
         self._draft_kv_ring = ring
         self._ring_page_cols = (
             torch.arange(self.max_num_pages, device=self.device) % ring.pages_per_req
@@ -1434,6 +1459,39 @@ class TRTLLMHAAttnBackend(FlashInferAttnBackend):
             v_scale=(
                 layer.v_scale if layer.v_scale is not None else self._default_kv_scale
             ),
+        )
+
+    def fused_kv_write_target(
+        self, layer: RadixAttention, forward_batch: ForwardBatch
+    ) -> Optional[FusedKVWriteTarget]:
+        mode = forward_batch.forward_mode
+        if not (mode.is_decode() or mode.is_target_verify()):
+            return None
+        if is_cp_active(forward_batch) or self.data_type != torch.float8_e4m3fn:
+            return None
+        kv_dim = layer.tp_k_head_num * layer.head_dim
+        if layer.tp_v_head_num * layer.v_head_dim != kv_dim:
+            return None
+        k_cache, v_cache = self.kv_layers.read(layer.layer_id).kv()
+        for cache in (k_cache, v_cache):
+            if not cache.is_contiguous() or cache.dtype != self.data_type:
+                return None
+            if cache.dim() == 3:
+                if cache.shape[1:] != (layer.tp_k_head_num, layer.head_dim):
+                    return None
+            elif cache.dim() != 2 or cache.shape[1] != kv_dim:
+                return None
+        k_scale = layer.k_scale if layer.k_scale is not None else self._default_kv_scale
+        v_scale = layer.v_scale if layer.v_scale is not None else self._default_kv_scale
+        if k_scale.numel() != 1 or v_scale.numel() != 1:
+            return None
+        return FusedKVWriteTarget(
+            k_cache=k_cache.view(-1, kv_dim),
+            v_cache=v_cache.view(-1, kv_dim),
+            cache_loc=self._get_layer_cache_loc(layer, forward_batch),
+            k_scale=k_scale.to(torch.float32).reshape(1),
+            v_scale=v_scale.to(torch.float32).reshape(1),
+            quantize_q=not self.is_xqa_impl,
         )
 
     def init_forward_metadata_out_graph(
