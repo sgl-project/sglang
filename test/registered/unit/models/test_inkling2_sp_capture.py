@@ -2,9 +2,10 @@
 takes the SP path while the forward collects captures, and every rank returns the full-row path's final hidden and
 packed captures, bitwise. Without captures the SP path returns the final hidden alone, as before.
 
-CPU: each rank is a thread, PyNccl's all-gather an exchange between them, and the layers row-wise stand-ins, so a
-rank's window computes its rows as the full-row path does. The window layout is inkling2_sp_hip's own; the last
-rank's block pads (T % W != 0)."""
+CPU: each rank is a thread, PyNccl's all-gather an exchange between them. The model is built through its
+constructor from a tiny config; its layers, attention residual and norm are row-wise stand-ins, so a rank's window
+computes its rows as the full-row path does. The window layout is inkling2_sp_hip's own; the last rank's block pads
+(T % W != 0)."""
 
 import contextlib
 import threading
@@ -16,10 +17,15 @@ from unittest import mock
 import torch
 from torch import nn
 
+from sglang.srt.configs.inkling2 import Inkling2ModelConfig
 from sglang.srt.model_executor.forward_mode import ForwardMode
+from sglang.srt.model_loader.utils import set_default_torch_dtype
 from sglang.srt.models import inkling2
 from sglang.srt.models.inkling_common import inkling2_sp_hip
+from sglang.srt.runtime_context import reset_context
+from sglang.srt.server_args import ServerArgs
 from sglang.test.ci.ci_register import register_cpu_ci
+from sglang.test.parallel_groups import publish
 from sglang.test.test_utils import CustomTestCase
 
 register_cpu_ci(est_time=5, suite="base-a-test-cpu")
@@ -53,30 +59,47 @@ class _RankNccl:
         exchange.barrier.wait()  # every rank has read the blocks before the next gather writes them
 
 
-class _Layer:
+class _Layer(nn.Module):
     """Row-wise: the residual partial scaled and shifted by the layer's own constant."""
 
     def __init__(self, index):
+        super().__init__()
         self.index = index
         self.mlp = SimpleNamespace(experts=SimpleNamespace(aiter_moe=object()))
 
-    def __call__(self, state, positions, forward_batch):
+    def forward(self, state, positions, forward_batch):
         state.partial = state.partial * 0.5 + (self.index + 1)
 
 
-class _AttnRes:
+class _AttnRes(nn.Module):
     def compute_output(self, blocks, partial):
         return partial * 3
 
 
+class _Norm(nn.Module):
+    def forward(self, x):
+        return x - 1
+
+
 def _model(sp_prefill, layers_to_capture):
-    model = inkling2.Inkling2CausalLLM.__new__(inkling2.Inkling2CausalLLM)
-    nn.Module.__init__(model)
-    model.config = SimpleNamespace(loop_config=None)
-    model.layers = [_Layer(i) for i in range(LAYERS)]
-    model.attn_res = _AttnRes()
-    model.norm = lambda x: x - 1
-    model.lm_head = SimpleNamespace(weight=torch.empty(0, dtype=torch.bfloat16))
+    config = Inkling2ModelConfig(
+        hidden_size=HIDDEN,
+        num_hidden_layers=LAYERS,
+        num_attention_heads=2,
+        num_key_value_heads=1,
+        head_dim=4,
+        intermediate_size=HIDDEN,
+        n_routed_experts=2,
+        num_experts_per_tok=1,
+        n_layers_per_attn_res_block=1,
+        vocab_size=8,
+        padded_vocab_size=8,
+    )
+    # Captures take lm_head's dtype, as when the checkpoint loads in bfloat16.
+    with set_default_torch_dtype(torch.bfloat16):
+        model = inkling2.Inkling2CausalLLM(config, None, "")
+    model.layers = nn.ModuleList(_Layer(i) for i in range(LAYERS))
+    model.attn_res, model.norm = _AttnRes(), _Norm()
     model.layers_to_capture = list(layers_to_capture)
     model.sp_prefill = sp_prefill
     return model
@@ -103,6 +126,11 @@ _CONV_META = SimpleNamespace(
 
 
 class TestSpPrefillCaptures(CustomTestCase):
+    def setUp(self):
+        reset_context()
+        self.addCleanup(reset_context)
+        publish(ServerArgs(model_path="dummy", device="cpu", tp_size=1), role="test")
+
     def _run(self, world, layers_to_capture):
         x = torch.randn((TOKENS, HIDDEN), generator=torch.Generator().manual_seed(0))
         positions = torch.arange(TOKENS)
@@ -134,16 +162,12 @@ class TestSpPrefillCaptures(CustomTestCase):
                 )
                 for r in range(world)
             ]
+            # Built before any rank runs: construction sets the process-wide default dtype.
+            models = [_model(True, layers_to_capture) for _ in ranks]
             with ThreadPoolExecutor(world) as pool:
                 futures = [
-                    pool.submit(
-                        _model(True, layers_to_capture),
-                        None,
-                        positions,
-                        _batch(comms),
-                        x,
-                    )
-                    for comms in ranks
+                    pool.submit(model, None, positions, _batch(comms), x)
+                    for model, comms in zip(models, ranks)
                 ]
                 got = [f.result() for f in futures]
 
