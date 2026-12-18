@@ -18,7 +18,11 @@ def _separate(block, residual, normed, inject_weight, norm_weight, eps):
 @marker.parametrize("rows", [1, 2, 4, 8], [1, 8])
 @marker.benchmark("impl", ["separate", "fused"], gate=["fused"])
 def benchmark(rows: int, impl: str):
-    if torch.cuda.get_device_capability() != (9, 0):
+    if (
+        torch.version.cuda is None
+        or not torch.cuda.is_available()
+        or torch.cuda.get_device_capability() != (9, 0)
+    ):
         marker.skip("the fused kernel requires SM90")
     opts = dict(device="cuda", dtype=torch.bfloat16)
     block = torch.randn(rows, 2048, **opts)
