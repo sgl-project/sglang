@@ -1616,6 +1616,110 @@ mod tests {
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
+    /// When `--metrics-server-port` runs the Python parent metrics listener,
+    /// `MetricsConfig::mount_metrics_route` is `false`: the offset-0 Rust
+    /// listener stops mounting `/metrics` (404) while still flushing frontend
+    /// samples into `PROMETHEUS_MULTIPROC_DIR`.
+    #[test]
+    fn mount_metrics_route_toggle_gates_base_listener_and_keeps_flushing() {
+        use std::io::{Read, Write};
+
+        use crate::message::config::{MetricsConfig, should_mount_metrics_listener};
+
+        // Exercise the exact `lib.rs` listener-gating helper directly.
+        let probe_dir = std::env::temp_dir();
+        let default_cfg = MetricsConfig::for_dir(&probe_dir);
+        assert!(default_cfg.mount_metrics_route);
+        let disabled_cfg = MetricsConfig {
+            mount_metrics_route: false,
+            ..MetricsConfig::for_dir(&probe_dir)
+        };
+        assert!(should_mount_metrics_listener(None, Some(&default_cfg)));
+        assert!(should_mount_metrics_listener(Some(0), Some(&default_cfg)));
+        assert!(!should_mount_metrics_listener(Some(1), Some(&default_cfg)));
+        assert!(!should_mount_metrics_listener(None, Some(&disabled_cfg)));
+        assert!(!should_mount_metrics_listener(Some(0), Some(&disabled_cfg)));
+        assert!(!should_mount_metrics_listener(Some(1), Some(&disabled_cfg)));
+        assert!(should_mount_metrics_listener(None, None));
+        assert!(!should_mount_metrics_listener(Some(1), None));
+
+        for (mount_metrics_route, expected) in [(true, "200"), (false, "404")] {
+            // Exclusively create a brand-new multiproc_dir per leg (never
+            // pre-clean an existing path) so each leg owns an empty directory.
+            let base = std::env::temp_dir();
+            let pid = std::process::id();
+            let dir = (0u64..1000)
+                .find_map(|attempt| {
+                    let candidate = base.join(format!(
+                        "runtime-mount-metrics-route-{pid}-{mount_metrics_route}-{attempt}"
+                    ));
+                    match std::fs::create_dir(&candidate) {
+                        Ok(()) => Some(candidate),
+                        Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => None,
+                        Err(err) => panic!(
+                            "failed to create isolated multiproc dir {}: {err}",
+                            candidate.display()
+                        ),
+                    }
+                })
+                .expect("exhausted unique multiproc dir attempts");
+
+            let (addr, _) = free_loopback_addrs();
+            let mut cfg = test_config(addr, None);
+            let metrics_cfg = MetricsConfig {
+                mount_metrics_route,
+                ..MetricsConfig::for_dir(&dir)
+            };
+            cfg.rust_server_args.metrics_listener =
+                should_mount_metrics_listener(None, Some(&metrics_cfg));
+            cfg.server_args = Arc::new(ServerArgs {
+                metrics: Some(metrics_cfg),
+                ..test_server_args()
+            });
+            let rt = start(cfg, None).expect("start runtime");
+            let mut conn = std::net::TcpStream::connect(addr).expect("connect");
+            conn.write_all(b"GET /metrics HTTP/1.1\r\nHost: t\r\nConnection: close\r\n\r\n")
+                .unwrap();
+            let mut response = String::new();
+            conn.read_to_string(&mut response).unwrap();
+            if !mount_metrics_route {
+                // Verify the periodic frontend flush task writes fresh `.db` files
+                // into this leg's empty `multiproc_dir` even without `/metrics`.
+                let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+                let mut wrote_nonempty_db = false;
+                while std::time::Instant::now() < deadline {
+                    if std::fs::read_dir(&dir)
+                        .unwrap()
+                        .filter_map(Result::ok)
+                        .any(|e| {
+                            e.path().extension().and_then(|s| s.to_str()) == Some("db")
+                                && e.metadata().map(|m| m.len() > 0).unwrap_or(false)
+                        })
+                    {
+                        wrote_nonempty_db = true;
+                        break;
+                    }
+                    std::thread::sleep(std::time::Duration::from_millis(50));
+                }
+                assert!(
+                    wrote_nonempty_db,
+                    "expected periodic frontend flush to write non-empty .db file under {}",
+                    dir.display()
+                );
+            }
+            rt.request_shutdown();
+            let status = response.split(' ').nth(1).unwrap_or_default();
+            assert_eq!(
+                status, expected,
+                "mount_metrics_route={mount_metrics_route}"
+            );
+            for entry in std::fs::read_dir(&dir).unwrap().filter_map(Result::ok) {
+                let _ = std::fs::remove_file(entry.path());
+            }
+            let _ = std::fs::remove_dir(&dir);
+        }
+    }
+
     /// Regression: a >2MB body must reach the JSON layer and fail on its
     /// *content* (unknown field → 4xx), never on size (413).
     #[test]
