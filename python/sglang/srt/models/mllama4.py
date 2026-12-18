@@ -1,3 +1,4 @@
+import glob
 import json as json_lib
 import logging
 import math
@@ -511,6 +512,9 @@ class Llama4ForConditionalGeneration(nn.Module):
             index_file = os.path.join(model_path, "model.safetensors.index.json")
             if os.path.exists(index_file):
                 return self._check_vision_weights_in_index(index_file)
+            names = self._local_safetensors_names(model_path)
+            if names is not None:
+                return self._has_vision_weight_names(names)
 
         # For HuggingFace models, we need to check the actual checkpoint
         # The config might say it's multimodal, but the checkpoint might be text-only
@@ -527,38 +531,50 @@ class Llama4ForConditionalGeneration(nn.Module):
             if isinstance(index_file_path, str) and os.path.exists(index_file_path):
                 return self._check_vision_weights_in_index(index_file_path)
 
-            # Not cached yet: model init runs before the weights are downloaded,
-            # so on a cold cache the index is simply missing. Fetch just the
-            # (small) index file instead of wrongly assuming text-only.
-            from huggingface_hub import hf_hub_download
+            # Cold cache or single-file checkpoint (no index): read only the
+            # safetensors headers from the Hub instead of assuming from config.
+            from huggingface_hub import get_safetensors_metadata
 
-            index_file_path = hf_hub_download(
-                repo_id=model_path,
-                filename="model.safetensors.index.json",
-                revision=getattr(config, "_commit_hash", None),
+            metadata = get_safetensors_metadata(
+                model_path, revision=getattr(config, "_commit_hash", None)
             )
-            if isinstance(index_file_path, str) and os.path.exists(index_file_path):
-                return self._check_vision_weights_in_index(index_file_path)
+            return self._has_vision_weight_names(metadata.weight_map.keys())
         except Exception:
             # If we can't access the cache or the Hub, fall back to config-based detection
             pass
 
-        # Fallback: trust the config. Text-only checkpoints (e.g. modelopt fp8)
-        # are detected above via the index whenever it is reachable.
+        # Fallback: trust the config; load_weights disables vision if none load.
         return getattr(config, "vision_config", None) is not None
+
+    @staticmethod
+    def _local_safetensors_names(model_path: str) -> Optional[List[str]]:
+        """Tensor names from local *.safetensors headers, or None if there are none."""
+        files = glob.glob(os.path.join(model_path, "*.safetensors"))
+        if not files:
+            return None
+        from safetensors import safe_open
+
+        names = []
+        try:
+            for f in files:
+                with safe_open(f, framework="pt") as st:
+                    names.extend(st.keys())
+        except Exception:
+            return None  # unreadable (e.g. partial) file: use the other checks
+        return names
+
+    @staticmethod
+    def _has_vision_weight_names(names: Iterable[str]) -> bool:
+        vision_patterns = ["vision_model", "vision_tower", "multi_modal_projector"]
+        return any(p in n for n in names for p in vision_patterns)
 
     def _check_vision_weights_in_index(self, index_file: str) -> bool:
         """Check if the model.safetensors.index.json contains vision weights."""
         try:
             with open(index_file, "r") as f:
                 index_data = json_lib.load(f)
-
-            vision_patterns = ["vision_model", "vision_tower", "multi_modal_projector"]
-            weight_names = index_data.get("weight_map", {}).keys()
-            return any(
-                pattern in weight_name
-                for weight_name in weight_names
-                for pattern in vision_patterns
+            return self._has_vision_weight_names(
+                index_data.get("weight_map", {}).keys()
             )
         except (OSError, json_lib.JSONDecodeError, KeyError):
             return False
@@ -709,6 +725,17 @@ class Llama4ForConditionalGeneration(nn.Module):
 
             loaded_params.add(name)
             self._handle_default_weight(name, loaded_weight, params_dict)
+        if self.has_vision and not any(
+            "vision" in n or "multi_modal_projector" in n for n in loaded_params
+        ):
+            # Config fallback was wrong: never serve images from uninitialized weights.
+            logger.warning(
+                "No vision weights in checkpoint; disabling image input (text-only)."
+            )
+            self.has_vision = False
+            self.vision_model = None
+            self.multi_modal_projector = None
+            params_dict = dict(self.named_parameters())
         unloaded_params = params_dict.keys() - loaded_params
         if unloaded_params:
             logger.warning(
