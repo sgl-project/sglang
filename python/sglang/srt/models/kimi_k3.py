@@ -1646,8 +1646,8 @@ class KimiK3MoE(nn.Module):
         else:
             # MoEGate produces fp32 router logits on CUDA and XPU (via
             # linear_bf16_fp32 or tiny_gemm_bf16); other devices fall back to
-            # F.linear (bf16). The fp32 logits reach the radix router from
-            # moe_fused_gate.
+            # F.linear (bf16). On CUDA, the fp32 logits reach the radix router
+            # from moe_fused_gate.
             router_logits = self.gate(hidden_states)
             topk_output = self.topk(hidden_states, router_logits)
         if not ((_is_npu and self._sbo_shared_overlap) or shared_on_stream):
