@@ -1,4 +1,5 @@
-"""Copy disjoint physical page envelopes without a gathered KV temporary."""
+"""Copy disjoint physical page envelopes without a gathered KV temporary, and
+scatter staged rows into a band's entries past its sink."""
 
 from __future__ import annotations
 
@@ -21,28 +22,36 @@ def page_blocks(page_words, BLOCK: tl.constexpr):
 # their alignment would only compile more variants, and those mid-serving.
 @triton.jit(do_not_specialize_on_alignment=["src_pages", "dst_pages"])
 def _copy_pages_kernel(
-    buf,
+    dst_buf,
+    src_buf,
     src_pages,
     dst_pages,
     page_words,
     SRC_STRIDE: tl.constexpr,
     DST_STRIDE: tl.constexpr,
     BLOCK: tl.constexpr,
+    STAGED: tl.constexpr,
 ):
     pair = tl.program_id(0)
-    src = tl.load(src_pages + pair * SRC_STRIDE).to(tl.int64)
     dst = tl.load(dst_pages + pair * DST_STRIDE).to(tl.int64)
-    # A pair naming one page for both ends (a padded `sink -> sink` pair of a
-    # fixed-shape move) copies nothing.
-    if src != dst:
+    if STAGED:
+        # Pair i copies staged page i; a pair to the sink (page 0) copies nothing.
+        src = pair.to(tl.int64)
+        keep = dst > 0
+    else:
+        src = tl.load(src_pages + pair * SRC_STRIDE).to(tl.int64)
+        # A pair naming one page for both ends (a padded `sink -> sink` pair of a
+        # fixed-shape move) copies nothing.
+        keep = src != dst
+    if keep:
         # Grid Y is capped (`page_grid`); each program strides over the blocks.
         for blk in range(
             tl.program_id(1), page_blocks(page_words, BLOCK), tl.num_programs(1)
         ):
             offsets = blk * BLOCK + tl.arange(0, BLOCK)
             mask = offsets < page_words
-            values = tl.load(buf + src * page_words + offsets, mask=mask)
-            tl.store(buf + dst * page_words + offsets, values, mask=mask)
+            values = tl.load(src_buf + src * page_words + offsets, mask=mask)
+            tl.store(dst_buf + dst * page_words + offsets, values, mask=mask)
 
 
 _BLOCK = 2048
@@ -54,6 +63,12 @@ _MAX_GRID_Y = 65535
 def page_grid(count: int, page_words: int, block: int) -> tuple[int, int]:
     """``(count, blocks)`` launch grid for per-page kernels, grid Y capped."""
     return count, min(triton.cdiv(page_words, block), _MAX_GRID_Y)
+
+
+def _words(buf: torch.Tensor, page_bytes: int):
+    # Actual MHA/MLA pages are 8-byte aligned. Keep unaligned layouts valid.
+    wide = page_bytes % 8 == 0 and buf.storage_offset() % 8 == 0
+    return buf.view(torch.int64 if wide else torch.uint8), wide
 
 
 def copy_pages(
@@ -79,11 +94,10 @@ def copy_pages(
         env = raw[: num_pages * page_bytes].view(num_pages, page_bytes)
         env[dst_pages] = env[src_pages]
         return
-    # Actual MHA/MLA pages are 8-byte aligned. Keep unaligned layouts valid.
-    wide = page_bytes % 8 == 0 and raw.storage_offset() % 8 == 0
-    words = raw[: num_pages * page_bytes].view(torch.int64 if wide else torch.uint8)
+    words, wide = _words(raw[: num_pages * page_bytes], page_bytes)
     page_words = page_bytes // (8 if wide else 1)
     _copy_pages_kernel[page_grid(count, page_words, _BLOCK)](
+        words,
         words,
         src_pages,
         dst_pages,
@@ -91,4 +105,33 @@ def copy_pages(
         SRC_STRIDE=src_pages.stride(0),
         DST_STRIDE=dst_pages.stride(0),
         BLOCK=_BLOCK,
+        STAGED=False,
+    )
+
+
+def scatter_rows(dst: torch.Tensor, rows: torch.Tensor, src: torch.Tensor) -> None:
+    """``dst[rows[i]] = src[i]`` for every ``rows[i] > 0``, on the current
+    stream; row 0, the padding sink, is never written. ``dst`` and ``src`` are
+    contiguous ``uint8`` rows of one width on one CUDA device, ``rows`` a
+    contiguous 1-D id tensor there."""
+    count = rows.numel()
+    assert src.shape[0] == count and dst.shape[1:] == src.shape[1:]
+    if count == 0:
+        return
+    assert dst.dtype == src.dtype == torch.uint8
+    assert dst.is_contiguous() and src.is_contiguous() and rows.is_contiguous()
+    row_bytes = src[0].numel()
+    wide = row_bytes % 8 == 0 and all(t.storage_offset() % 8 == 0 for t in (dst, src))
+    word = torch.int64 if wide else torch.uint8
+    row_words = row_bytes // (8 if wide else 1)
+    _copy_pages_kernel[page_grid(count, row_words, _BLOCK)](
+        dst.view(-1).view(word),
+        src.view(-1).view(word),
+        rows,
+        rows,
+        row_words,
+        SRC_STRIDE=1,
+        DST_STRIDE=1,
+        BLOCK=_BLOCK,
+        STAGED=True,
     )

@@ -536,7 +536,7 @@ The Qwen team recommends different sampling settings for the two modes:
     <tr style={{borderBottom: "2px solid #d55816"}}>
       <th style={{textAlign: "left", padding: "10px 12px", fontWeight: 700}}>Parameter</th>
       <th style={{textAlign: "right", padding: "10px 12px", fontWeight: 700}}>Thinking (default)</th>
-      <th style={{textAlign: "right", padding: "10px 12px", fontWeight: 700}}>Non-thinking<br /><code>reasoning_effort="off"</code></th>
+      <th style={{textAlign: "right", padding: "10px 12px", fontWeight: 700}}>Non-thinking<br /><code>{"reasoning_effort=\"off\""}</code></th>
     </tr>
   </thead>
   <tbody>
