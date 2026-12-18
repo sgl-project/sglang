@@ -10,6 +10,7 @@ engine is faked (no device streams)."""
 import collections
 import contextlib
 import dataclasses
+import errno
 import json
 import logging
 import os
@@ -1601,6 +1602,30 @@ class _ExclusiveL3Suite:
         self.assertEqual(backend.batch_remove_v2(chain), 0)
         self.assertEqual(self._stored_pages(chain), 0)
         self.assertEqual(backend.batch_remove_v2(chain), 0)
+
+    def test_a_removal_counts_an_object_it_cannot_remove_and_removes_the_rest(self):
+        """An unlink error on the first page's first object is counted and the
+        rest of the batch is still removed; a retry removes that object."""
+        chain = self._store_seq0_in_l3_only(move_on_reload=True)
+        backend = self.cc.storage_backend
+        denied = os.path.join(
+            backend.file_path, f"{backend._get_component_keys(chain[0])[0]}.bin"
+        )
+        self.assertTrue(os.path.exists(denied))
+        remove = os.remove
+
+        def deny_one(path):
+            if path == denied:
+                raise PermissionError(errno.EACCES, "denied", path)
+            remove(path)
+
+        with mock.patch.object(os, "remove", side_effect=deny_one):
+            self.assertEqual(backend.batch_remove_v2(chain), 1)
+        self.assertTrue(os.path.exists(denied))
+        self.assertFalse(backend.exists(chain[1]))
+        self.assertEqual(backend.batch_remove_v2(chain), 0)
+        self.assertFalse(os.path.exists(denied))
+        self.assertEqual(self._stored_pages(chain), 0)
 
     def test_move_on_reload_needs_exclusive_l3_and_a_backend_that_removes(self):
         for build, patch, reason in (

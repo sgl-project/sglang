@@ -1418,6 +1418,7 @@ class HiCacheFile(HiCacheStorage):
                 for key in keys
                 for stem in self._get_component_keys(key, transfer.name)
             )
+        misses = 0
         for stem in stems:
             if self.metadata_cache is not None:
                 self.metadata_cache.remove(stem)
@@ -1425,7 +1426,9 @@ class HiCacheFile(HiCacheStorage):
                 os.remove(os.path.join(self.file_path, f"{stem}.bin"))
             except FileNotFoundError:
                 pass
-        return 0
+            except OSError:
+                misses += 1
+        return misses
 
     def _file_exists(self, key: str) -> bool:
         # Unified chunks may be shared with a differently sharded deployment,
