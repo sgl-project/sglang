@@ -27,6 +27,8 @@ PAD_SLOT_ID = -1
 # (sequence, chunk) pairs in these units.
 CAUSAL_CONV1D_FWD_BLOCK_M = 16
 
+_OutputSplitSize = Union[int, tuple[int, int, int]]
+
 
 @triton.jit(do_not_specialize=["num_cache_lines"])
 def _causal_conv1d_fwd_kernel(  # continuous batching
@@ -72,7 +74,8 @@ def _causal_conv1d_fwd_kernel(  # continuous batching
     BLOCK_M: tl.constexpr,
     BLOCK_N: tl.constexpr,
     USE_BLOCK_TABLE: tl.constexpr = False,
-    OUTPUT_SPLIT_SIZE: tl.constexpr = 0,
+    FIRST_PLANE_WIDTH: tl.constexpr = 0,  # Uniform plane width or Q width
+    K_WIDTH: tl.constexpr = 0,  # Nonzero only for Q/K/V planes
 ):
     conv_states_ptr = initial_states_ptr
     conv_state_indices_ptr = cache_indices_ptr
@@ -371,6 +374,24 @@ def _causal_conv1d_fwd_kernel(  # continuous batching
         if KERNEL_WIDTH >= 5:
             col3 = col3.to(tl.float32)
     mask_x_1d = idx_feats < dim
+    if FIRST_PLANE_WIDTH:
+        # Each plane spans the full token bucket, including graph padding.
+        # A feature block can straddle planes, so compute the pitch per lane.
+        if K_WIDTH:
+            q_end: tl.constexpr = FIRST_PLANE_WIDTH
+            k_end: tl.constexpr = q_end + K_WIDTH
+            in_q = idx_feats < q_end
+            in_v = idx_feats >= k_end
+            plane_start = tl.where(in_q, 0, tl.where(in_v, k_end, q_end))
+            plane_end = tl.where(in_q, q_end, tl.where(in_v, dim, k_end))
+            plane_width = plane_end - plane_start
+        else:
+            plane_width = FIRST_PLANE_WIDTH
+            plane_start = (idx_feats // plane_width) * plane_width
+        plane_offset = plane_start.to(tl.int64) * total_tokens + (
+            idx_feats - plane_start
+        )
+
     # Input rows are loaded 8 tokens ahead of use, from a ring the static unroll
     # turns into register renaming. The compiler cannot prove x and the output do
     # not alias, so it does not hoist a row's load above the previous token's store.
@@ -441,17 +462,8 @@ def _causal_conv1d_fwd_kernel(  # continuous batching
             output_token = (sequence_start_index + token_offset + idx_token).to(
                 tl.int64
             )
-            if OUTPUT_SPLIT_SIZE:
-                # Store each channel group as a contiguous [tokens, channels] plane.
-                # KDA can consume Q/K/V directly without three materialization copies.
-                o_ptrs = (
-                    o_ptr
-                    + (idx_feats // OUTPUT_SPLIT_SIZE).to(tl.int64)
-                    * total_tokens
-                    * OUTPUT_SPLIT_SIZE
-                    + output_token * OUTPUT_SPLIT_SIZE
-                    + idx_feats % OUTPUT_SPLIT_SIZE
-                )
+            if FIRST_PLANE_WIDTH:
+                o_ptrs = o_ptr + plane_offset + output_token * plane_width
             else:
                 o_ptrs = (
                     o_ptr + output_token * stride_o_token + idx_feats * stride_o_dim
@@ -511,7 +523,7 @@ def _causal_conv1d_fn_triton(
     pad_slot_id: int = PAD_SLOT_ID,
     validate_data=False,
     block_table: Optional[torch.Tensor] = None,
-    output_split_size: int = 0,
+    output_split_size: _OutputSplitSize = 0,
     **kwargs,
 ):
     """support varlen + continuous batching when x is 2D tensor
@@ -556,10 +568,10 @@ def _causal_conv1d_fn_triton(
         in this case, the kernel will not process entries at
         indices 0 and 3
 
-    output_split_size: channel width of each independently contiguous output
-        plane, or zero for the original layout. Must divide dim.
-    out: same shape as `x`, or (dim // output_split_size, cu_seq_len,
-        output_split_size) when output_split_size is nonzero.
+    output_split_size: zero preserves the input layout. A positive integer
+        splits dim into equal planes and returns (num_planes, cu_seq_len, width).
+        A (q, k, v) tuple of positive widths summing to dim returns a flat
+        buffer of contiguous (cu_seq_len, width) planes in Q, K, V order.
     """
     if isinstance(activation, bool) and activation:
         activation = "silu"
@@ -574,11 +586,20 @@ def _causal_conv1d_fn_triton(
 
     is_channel_last = (x.stride(0) == 1) & (x.stride(1) > 1)
     dim, cu_seqlen = x.shape
-    if output_split_size:
-        if output_split_size < 0 or dim % output_split_size:
+    first_plane_width = 0
+    k_width = 0
+    if isinstance(output_split_size, tuple):
+        q_width, k_width, v_width = output_split_size
+        if min(q_width, k_width, v_width) <= 0 or q_width + k_width + v_width != dim:
+            raise ValueError("QKV widths must be positive and sum to dim")
+        first_plane_width = q_width
+        out = o_ptr = x.new_empty((cu_seqlen * dim,))
+    elif output_split_size:
+        first_plane_width = output_split_size
+        if first_plane_width < 0 or dim % first_plane_width:
             raise ValueError("output_split_size must be positive and divide dim")
         out = o_ptr = torch.empty(
-            (dim // output_split_size, cu_seqlen, output_split_size),
+            (dim // first_plane_width, cu_seqlen, first_plane_width),
             dtype=x.dtype,
             device=x.device,
         )
@@ -615,12 +636,12 @@ def _causal_conv1d_fn_triton(
         stride_istate_dim = conv_states.stride(1)
         stride_istate_token = conv_states.stride(2)
         # assert stride_istate_dim == 1
-    if output_split_size:
+    if first_plane_width:
         # The plane pitch uses runtime total_tokens in the kernel; do not
         # specialize the launch on every ragged prefill's token count.
         stride_o_seq = 0
         stride_o_dim = 1
-        stride_o_token = output_split_size
+        stride_o_token = first_plane_width
     elif out.dim() == 2:
         stride_o_seq = 0
         stride_o_dim = out.stride(0)
@@ -708,7 +729,8 @@ def _causal_conv1d_fn_triton(
         BLOCK_M=CAUSAL_CONV1D_FWD_BLOCK_M,
         BLOCK_N=256,
         USE_BLOCK_TABLE=block_table is not None,
-        OUTPUT_SPLIT_SIZE=output_split_size,
+        FIRST_PLANE_WIDTH=first_plane_width,
+        K_WIDTH=k_width,
         num_stages=2,
         num_warps=2,
     )
@@ -794,7 +816,7 @@ class CausalConv1dOp(BaseFusedOp):
         pad_slot_id: int = PAD_SLOT_ID,
         validate_data=False,
         block_table: Optional[torch.Tensor] = None,
-        output_split_size: int = 0,
+        output_split_size: _OutputSplitSize = 0,
         **kwargs,
     ) -> torch.Tensor:
         return _causal_conv1d_fn_triton(
@@ -828,7 +850,7 @@ class CausalConv1dOp(BaseFusedOp):
         pad_slot_id: int = PAD_SLOT_ID,
         validate_data=False,
         block_table: Optional[torch.Tensor] = None,
-        output_split_size: int = 0,
+        output_split_size: _OutputSplitSize = 0,
         **kwargs,
     ) -> torch.Tensor:
         flydsl_conv = _flydsl_causal_conv1d()
@@ -896,7 +918,7 @@ def causal_conv1d_fn(
     pad_slot_id: int = PAD_SLOT_ID,
     validate_data=False,
     block_table: Optional[torch.Tensor] = None,
-    output_split_size: int = 0,
+    output_split_size: _OutputSplitSize = 0,
     **kwargs,
 ) -> torch.Tensor:
     return _CAUSAL_CONV1D_OP(
