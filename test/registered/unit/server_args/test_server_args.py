@@ -6440,7 +6440,7 @@ class TestDcpCommBackendDefault(CustomTestCase):
             self.assertEqual(self._resolved(dcp_size=4), "a2a")
 
     @override_platform(is_cuda=False, is_hip=False, is_xpu=False, is_npu=False)
-    def test_ag_rs_fallback(self):
+    def test_ag_rs_off_cuda(self):
         with patch(
             "sglang.srt.arg_groups.overrides.is_fi_a2a_supported", return_value=False
         ):
