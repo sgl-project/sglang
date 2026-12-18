@@ -179,13 +179,13 @@ class MLTimePredictor(InferTimePredictor):
     def _predict_bundle_features(
         self, bundle_state: tuple, features: list[float], is_decode: bool
     ) -> float:
-        (prefill_model, decode_model), _, _, _ = bundle_state
+        (prefill_model, decode_model), _, grouped, _ = bundle_state
         regressor = decode_model if is_decode else prefill_model
-        # Single-row tree inference suffers multi-millisecond OpenMP barrier
-        # overhead on many-core hosts unless restricted to 1 thread.
+        # Histogram trees incur an OpenMP barrier on many-core hosts. The
+        # DP regressor uses serial trees, so skip scanning thread pools per step.
         limit_ctx = (
             _threadpool_limits(limits=1)
-            if _threadpool_limits is not None
+            if _threadpool_limits is not None and not grouped
             else nullcontext()
         )
         with limit_ctx:
@@ -216,7 +216,7 @@ class MLTimePredictor(InferTimePredictor):
     def _predict_bundle_step(
         self, bundle_state: tuple, batches: tuple[ScheduleBatch, ...]
     ) -> float:
-        _, _, uses_step_features, is_decode_idx = bundle_state
+        (prefill, decode), _, uses_step_features, _ = bundle_state
         if not uses_step_features:
             duration = 0.0
             for batch in batches:
@@ -227,6 +227,8 @@ class MLTimePredictor(InferTimePredictor):
             return duration
         if not any(batch.reqs for batch in batches):
             return 0.0
+        is_decode = all(batch.is_decode() for batch in batches if batch.reqs)
+        model = decode if is_decode else prefill
         features = extract_step_features(
             [
                 (
@@ -235,11 +237,10 @@ class MLTimePredictor(InferTimePredictor):
                 )
                 for batch in batches
             ],
-            is_decode=all(batch.is_decode() for batch in batches if batch.reqs),
+            is_decode=is_decode,
+            cuda_graph_bs=getattr(model, "cuda_graph_bs", ()),
         )
-        return self._predict_bundle_features(
-            bundle_state, features, bool(features[is_decode_idx])
-        )
+        return self._predict_bundle_features(bundle_state, features, is_decode)
 
     def _ensure_fallback_bundle(self) -> Optional[tuple]:
         if self._bundle is None and self._fallback_database_path:

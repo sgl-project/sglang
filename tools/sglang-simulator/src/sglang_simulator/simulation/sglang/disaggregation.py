@@ -687,6 +687,29 @@ class C_PrefillBootstrapQueueHook(BaseHook):
         target.create_sender = wrapped_create_sender
 
 
+class C_DecodeRetractionHook(BaseHook):
+    """Keep the native cpu_tensor retraction lifecycle for simulated KV."""
+
+    HOOK_CLASS_NAME = "Req"
+    HOOK_MODULE_NAME = "sglang.srt.managers.req"
+
+    @classmethod
+    def hook(cls, target) -> None:
+        def offload_kv_cache(self, req_to_token_pool, token_to_kv_pool_allocator):
+            from sglang.srt.mem_cache.common import RetractionBackup
+
+            # KV and recurrent payloads live on meta. The scheduler still
+            # releases the slots and needs a backup marker to resume the request.
+            self.kv.retraction_backup = RetractionBackup()
+
+        def load_kv_cache(self, req_to_token_pool, token_to_kv_pool_allocator):
+            assert self.kv.retraction_backup is not None
+            self.kv.retraction_backup = None
+
+        target.offload_kv_cache = offload_kv_cache
+        target.load_kv_cache = load_kv_cache
+
+
 class C_DecodeReceiverHook(BaseHook):
     """Select FakeKVReceiver on a decode instance."""
 
