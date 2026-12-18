@@ -5179,6 +5179,7 @@ def _construct_common_kv_manager(
     kv_args = SimpleNamespace(
         kv_cache_dtype_str="bfloat16",
         kv_layout=None,
+        watermark_policy=None,
         kv_item_lens=[],
         state_item_lens=[],
         state_types=[],
