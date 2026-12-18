@@ -220,6 +220,17 @@ def has_routed_experts(model_config: Any) -> bool:
         return "moe" in text_config.layers_block_type
     if text_model_type in ("gemma4", "gemma4_text"):
         return bool(getattr(text_config, "enable_moe_block", False))
+    # A checkpoint that says `use_moe: false` is saying it builds no MoE layer,
+    # whatever counts it carries: ERNIE 4.5 VL reads this field ahead of its
+    # per-tower counts (models/ernie45_moe_vl.py:371) and returns not-an-MoE for
+    # every layer id. Only that family defines it on a config today.
+    for config in (text_config, model_config.hf_config):
+        if getattr(config, "use_moe", None) is False:
+            return False
+    # A single expert routes nothing, so the bar is "more than one" rather than
+    # "present": `models/hunyuan.py:57-64` already answers this question that
+    # way for both spellings, and a dense HunYuan config ships `num_experts: [1,
+    # 1]`.
     for config in (text_config, model_config.hf_config):
         for field in (
             "num_experts",
@@ -228,12 +239,12 @@ def has_routed_experts(model_config: Any) -> bool:
             "moe_num_experts",
         ):
             value = getattr(config, field, None)
-            if isinstance(value, int) and value > 0:
+            if isinstance(value, int) and value > 1:
                 return True
             # ERNIE 4.5 VL carries a per-tower count, not one number, and builds
             # both halves from it (models/ernie45_vl.py takes max(), [0] and [1]).
             if isinstance(value, (list, tuple)):
-                if any(isinstance(v, int) and v > 0 for v in value):
+                if any(isinstance(v, int) and v > 1 for v in value):
                     return True
     return False
 

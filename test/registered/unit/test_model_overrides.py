@@ -2857,8 +2857,10 @@ class TestErgoRocmGuards(CustomTestCase):
                 self._declare(**kw)
         with self.assertRaisesRegex(ValueError, "gfx950"):
             self._declare(gfx95=False)
-# Re-homed from test_mxfp8_moe_runner_backend.py, which #53964 dropped from the
-# per-commit CPU suite. The gate under test lives in arg_groups/overrides.py
+
+
+# Re-homed from test_mxfp8_moe_runner_backend.py, a ROCm-side file that
+# #53964 removed from the tree as a 90-line deletion. The gate under test lives in arg_groups/overrides.py
 # alongside the passes this file already covers.
 
 
@@ -2978,6 +2980,16 @@ class TestMxfp8TrtllmDeviceConstraint(CustomTestCase):
             # that only accepts an int reads it as a dense config.
             ("ernie45 vl list spelling", {"moe_num_experts": [64, 8]}, True),
             ("all-zero expert list", {"moe_num_experts": [0, 0]}, False),
+            # Round four: the threshold is "routes more than one expert", not
+            # "carries a number". A dense HunYuan ships [1, 1], and an ERNIE 4.5
+            # VL checkpoint can carry positive counts under `use_moe: false`.
+            ("single expert routes nothing", {"num_experts": 1}, False),
+            ("dense hunyuan per-tower ones", {"num_experts": [1, 1]}, False),
+            (
+                "ernie45 vl with use_moe false",
+                {"moe_num_experts": [8, 2], "use_moe": False},
+                False,
+            ),
             ("gemma4 without the moe block", {"model_type": "gemma4"}, False),
             (
                 "gemma4 with the moe block",
