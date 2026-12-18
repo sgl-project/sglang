@@ -14,6 +14,7 @@ from sglang.srt.arg_groups.overrides import resolution_result
 from sglang.srt.configs.model_config import AttentionArch
 from sglang.srt.environ import envs
 from sglang.srt.layers.attention import triton_backend, triton_draft_hip
+from sglang.srt.mem_cache.kv.router import PlainPoolRouter
 from sglang.srt.mem_cache.kv_cache_configurator import KVCacheConfigurator
 from sglang.srt.model_executor.cuda_graph_config import CudaGraphConfig, PhaseConfig
 from sglang.srt.model_executor.model_runner_components.spec_aux_hidden_state import (
@@ -32,13 +33,13 @@ from sglang.srt.speculative.dspark_components.dspark_draft_ring_hip import (
 )
 from sglang.srt.speculative.spec_info import SpeculativeAlgorithm
 from sglang.test.ci.ci_register import register_cpu_ci
-from sglang.test.kernels.triton_draft import make_triton_backend
-from sglang.test.test_utils import CustomTestCase
+from sglang.test.test_utils import CustomTestCase, published_topology
 
 register_cpu_ci(est_time=10, suite="base-a-test-cpu")
 
 POOL, WINDOW = 16, 64
 GQA_DRAFT = SimpleNamespace(
+    architectures=["DSparkDraftModel"],
     layer_types=["sliding_attention"] * 5,
     sliding_window=2048,
     num_hidden_layers=5,
@@ -48,6 +49,47 @@ GQA_DRAFT = SimpleNamespace(
         "aux_hidden_stream": "prefix",
     },
 )
+
+
+def _make_triton_backend(*, window):
+    pool = SimpleNamespace(
+        start_layer=0,
+        layer_num=1,
+        get_value_buffer=lambda layer: torch.empty(8, 2, 4),
+    )
+    pool.layer_router = PlainPoolRouter(pool, "full")
+    config = SimpleNamespace(
+        hf_config=SimpleNamespace(architectures=["DSparkDraftModel"]),
+        attention_arch=AttentionArch.MHA,
+        get_max_num_attention_heads=lambda: 4,
+        get_num_kv_heads=lambda tp, dcp: 2,
+        head_dim=4,
+        v_head_dim=4,
+        swa_v_head_dim=4,
+        is_encoder_decoder=False,
+    )
+    runner = SimpleNamespace(
+        model_config=config,
+        device="cpu",
+        gpu_id=0,
+        page_size=1,
+        is_draft_worker=False,
+        spec_algorithm=SpeculativeAlgorithm.NONE,
+        sliding_window_size=window,
+        token_to_kv_pool=pool,
+        token_to_kv_pool_allocator=None,
+        req_to_token_pool=SimpleNamespace(size=4, row_width=128, req_to_token=None),
+        runner_ids=SimpleNamespace(
+            window_sub_pools=(), is_translating=False, window_storage="full"
+        ),
+        decode_num_tokens_per_req=lambda: 2,
+    )
+    with (
+        published_topology(speculative_eagle_topk=1),
+        patch.object(triton_backend, "get_device_core_count", return_value=1),
+        patch.object(triton_backend, "mambaish_config", return_value=None),
+    ):
+        return triton_backend.TritonAttnBackend(model_runner=runner)
 
 
 def _reason(draft=GQA_DRAFT, verify_mode="static", **overrides):
@@ -261,17 +303,9 @@ class TestDSparkDraftKVRingHipUnit(CustomTestCase):
                 self.assertEqual(charged[-1], page_size)
                 self.assertEqual(ring_bytes, 1000 + page_size)
 
-    def test_dspark_draft_backend_skips_decode_partials(self):
-        """A DSpark draft never runs forward_decode, so its ROCm backend skips decode partials."""
-        backend = SimpleNamespace(use_mla=False, topk=1, dcp_size=1)
-        triton_draft_hip.init_draft_backend(
-            backend, SimpleNamespace(spec_algorithm=SpeculativeAlgorithm.DSPARK)
-        )
-        self.assertIs(backend.runs_decode, False)
-
     def test_worker_ring_reaches_the_backend_window_rails(self):
         """Worker backend init binds the ring so window rails read from the ring instead of pool slots."""
-        backend = make_triton_backend(window=WINDOW)
+        backend = _make_triton_backend(window=WINDOW)
         backend.window_lengths = {"swa": WINDOW}
         backend.window_kv_indptr = {"swa": torch.zeros(3, dtype=torch.int32)}
         ring = SimpleNamespace(
@@ -343,7 +377,7 @@ class TestDSparkDraftKVRingHipUnit(CustomTestCase):
 
     def test_ring_window_rails_is_none_without_a_ring(self):
         """A Triton backend without a bound GQA ring falls through to pool-slot rails."""
-        backend = make_triton_backend(window=WINDOW)
+        backend = _make_triton_backend(window=WINDOW)
         self.assertIsNone(backend.gqa_draft_kv_ring_hip)
         lens = torch.ones(1, dtype=torch.int32)
         self.assertIsNone(

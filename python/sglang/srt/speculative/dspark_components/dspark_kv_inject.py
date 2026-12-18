@@ -16,6 +16,7 @@ from sglang.srt.model_executor.forward_batch_info import (
     compute_position,
     compute_spec_mrope_positions,
 )
+from sglang.srt.speculative.dflash_draft_ring import DFlashDraftKVRing
 from sglang.srt.speculative.ragged_verify import RaggedVerifyLayout
 from sglang.srt.utils import is_pin_memory_available
 
@@ -58,7 +59,7 @@ class TargetHiddenKvInjector:
     ) -> None:
         self.draft_model = draft_model
         self.draft_model_runner = draft_model_runner
-        self.draft_kv_ring = None
+        self.draft_kv_ring: Optional[DFlashDraftKVRing] = None
         self.model_runner = model_runner
         self.device = device
         self.verify_num_draft_tokens = verify_num_draft_tokens

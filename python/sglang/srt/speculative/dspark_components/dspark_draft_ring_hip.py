@@ -3,12 +3,11 @@
 from __future__ import annotations
 
 import logging
-from typing import Any, Callable, Optional
+from typing import TYPE_CHECKING, Any, Callable, Optional
 
 from sglang.srt.environ import envs
 from sglang.srt.platforms import current_platform
 from sglang.srt.runtime_context import get_spec
-from sglang.srt.speculative.base_spec_worker import HiCacheDraftPlan
 from sglang.srt.speculative.dflash_draft_ring import (
     DFlashDraftKVRing,
     draft_kv_ring_rows_per_req_from_config,
@@ -19,11 +18,14 @@ from sglang.srt.speculative.dflash_utils import (
     parse_dflash_draft_config,
 )
 
+if TYPE_CHECKING:
+    from sglang.srt.server_args import ServerArgs
+
 logger = logging.getLogger(__name__)
 
 
 def resolve_rocm_dspark_draft_kv_ring(
-    server_args: Any, load_draft_hf_config: Callable[[Any], Any]
+    server_args: ServerArgs, load_draft_hf_config: Callable[[Any], Any]
 ) -> None:
     # The switch turns the ring on or fails the launch with the reason.
     # Runs after the draft backend is final; the draft config loads only if allowed.
@@ -90,7 +92,7 @@ def rocm_dspark_gqa_ring_unsupported_reason(
     if draft_window_size is not None:
         return "--speculative-draft-window-size keeps the compact draft table"
     draft_hf_config = load_draft_hf_config()
-    architectures = getattr(draft_hf_config, "architectures", None) or []
+    architectures = draft_hf_config.architectures
     if architectures and architectures[0] == "DSparkMiniMaxDraftModel":
         from sglang.srt.configs.minimax_vl import configure_minimax_m3_dspark
 
@@ -106,14 +108,16 @@ def rocm_dspark_gqa_ring_unsupported_reason(
     return None
 
 
-def build_dspark_draft_kv_ring(
+def maybe_build_dspark_draft_kv_ring(
     *,
     draft_hf_config,
     draft_pool,
     req_to_token_rows: int,
     device,
     log_rank_zero: bool,
-) -> DFlashDraftKVRing:
+) -> Optional[DFlashDraftKVRing]:
+    if not get_spec().speculative_dflash_draft_kv_ring:
+        return None
     # The resolver admits only GQA drafts, which run unsharded (dcp_size 1).
     ring = DFlashDraftKVRing(
         rows_per_req=draft_kv_ring_rows_per_req_from_config(draft_hf_config),
@@ -126,7 +130,7 @@ def build_dspark_draft_kv_ring(
     )
     if log_rank_zero:
         logger.info(
-            "DSPARK draft KV ring: %d rows per request (%d positions), "
+            "DSpark draft KV ring: %d rows per request (%d positions), "
             "%d req_to_token rows, draft pool %d rows.",
             ring.rows_per_req,
             ring.span,
@@ -134,50 +138,3 @@ def build_dspark_draft_kv_ring(
             draft_pool.size,
         )
     return ring
-
-
-def bind_dspark_draft_kv_ring(
-    *,
-    ring: Optional[DFlashDraftKVRing],
-    kv_injector,
-    proposer,
-) -> None:
-    kv_injector.draft_kv_ring = ring
-    proposer.draft_kv_ring = ring
-
-
-def build_worker_draft_kv_ring(worker) -> Optional[DFlashDraftKVRing]:
-    if not get_spec().speculative_dflash_draft_kv_ring:
-        return None
-    ring = build_dspark_draft_kv_ring(
-        draft_hf_config=worker.draft_model_runner.model_config.hf_config,
-        draft_pool=worker.draft_model_runner.token_to_kv_pool,
-        req_to_token_rows=worker.model_runner.req_to_token_pool.req_to_token.shape[0],
-        device=worker.device,
-        log_rank_zero=worker._target_tp_rank == 0,
-    )
-    bind_dspark_draft_kv_ring(
-        ring=ring, kv_injector=worker._kv_injector, proposer=worker._proposer
-    )
-    return ring
-
-
-def bind_worker_draft_kv_ring_to_backend(worker) -> None:
-    if worker.draft_kv_ring is not None:
-        worker.draft_model_runner.attn_backend.set_draft_kv_ring(worker.draft_kv_ring)
-
-
-def record_worker_draft_kv_ring_floors(worker, batch) -> None:
-    if worker.draft_kv_ring is not None:
-        worker.draft_kv_ring.record_floors(
-            batch.reqs,
-            batch.prefix_lens,
-            worker.model_runner.req_to_token_pool.req_generation,
-        )
-
-
-def worker_hicache_draft_plan(worker) -> Optional[HiCacheDraftPlan]:
-    # The ring's draft KV lives outside the HiCache pools; None keeps the base plan.
-    if worker.draft_kv_ring is not None:
-        return HiCacheDraftPlan()
-    return None

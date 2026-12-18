@@ -49,6 +49,7 @@ from sglang.srt.utils.invariants import Bucket, Invariant, NotNaN, expect
 if TYPE_CHECKING:
     from sglang.srt.models.dspark import BaseDSparkMarkovHead, VocabShard
     from sglang.srt.sampling.sampling_params_pool import SamplingParamsTable
+    from sglang.srt.speculative.dflash_draft_ring import DFlashDraftKVRing
 
 _is_npu = is_npu()
 
@@ -471,9 +472,6 @@ def sample_draft_block(
 
 
 class DraftBlockProposer:
-    # ROCm draft KV ring; None writes the draft KV to pool slots.
-    draft_kv_ring = None
-
     def __init__(
         self,
         *,
@@ -491,6 +489,8 @@ class DraftBlockProposer:
     ) -> None:
         self.draft_model = draft_model
         self.draft_model_runner = draft_model_runner
+        # ROCm draft KV ring; None writes the draft KV to pool slots.
+        self.draft_kv_ring: Optional[DFlashDraftKVRing] = None
         self._acceptance_estimator = acceptance_estimator
         self.gamma = gamma
         self.sample_from_anchor = bool(draft_model.sample_from_anchor)

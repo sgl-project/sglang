@@ -180,7 +180,7 @@ class TestDSparkRingWindowHip(CustomTestCase):
             )
 
     def test_window_reads_the_rows_the_ring_wrote(self):
-        """Reader and writer must agree across the ring seam and a partially accepted verify block."""
+        """Prefill and partially accepted verify writes must be what the window reads back across the ring seam."""
         window, block = 64, 6
         rows = draft_kv_ring_rows_per_req(
             window_left=window, block_size=block, dcp_size=1
@@ -194,10 +194,29 @@ class TestDSparkRingWindowHip(CustomTestCase):
             dcp_rank=0,
             pool=SimpleNamespace(maybe_get_custom_mem_pool=lambda: None),
         )
+        kv = torch.full((1 + POOL * rows,), -1, dtype=torch.int64, device="cuda")
+
+        def tag(slots, positions):
+            return slots.to(torch.int64) * 100_000 + positions.to(torch.int64)
+
         slots = torch.tensor([3, 9], dtype=torch.int64, device="cuda")
         seq_lens = torch.tensor([2 * rows + 17, 40], dtype=torch.int64, device="cuda")
+        # Prefill one chunk per request; the first is longer than the ring and wraps.
+        token_slots = torch.repeat_interleave(slots, seq_lens)
+        positions = torch.cat([torch.arange(int(n), device="cuda") for n in seq_lens])
+        prefill_locs = ring.extend_locs(
+            req_pool_indices=slots,
+            positions=positions,
+            extend_lens=seq_lens,
+            seq_ends=seq_lens,
+        )
+        kept = prefill_locs != 0
+        kv[prefill_locs[kept]] = tag(token_slots, positions)[kept]
+        # A verify block where only the first two tokens are accepted.
         block_pos = (seq_lens[:, None] + torch.arange(block, device="cuda")).reshape(-1)
         block_locs = ring.block_locs(slots, block_pos, block_size=block).view(2, block)
+        block_tags = tag(slots[:, None].expand(2, block), block_pos.view(2, block))
+        kv[block_locs[:, :2].reshape(-1)] = block_tags[:, :2].reshape(-1)
         seq_lens = seq_lens + 2
 
         indptr, indices, _, starts = fill_dspark_ring_window_buffer_hip(
@@ -213,10 +232,14 @@ class TestDSparkRingWindowHip(CustomTestCase):
         for b in range(2):
             read = indices[indptr[b] : indptr[b + 1]]
             positions = torch.arange(int(starts[b]), int(seq_lens[b]), device="cuda")
+            self.assertEqual(positions.numel(), min(window, int(seq_lens[b])))
             written = ring.locs(slots[b].repeat(positions.numel()), positions)
             self.assertTrue(torch.equal(read, written))
             self.assertEqual(read.unique().numel(), read.numel())
             self.assertTrue(torch.equal(read[-2:], block_locs[b, :2]))
+            self.assertTrue(
+                torch.equal(kv[read], tag(slots[b].expand_as(positions), positions))
+            )
 
     def test_ring_window_fill_rejects_malformed_inputs(self):
         """Strided, short, wrong-dtype, mismatched-device, or int32-overflow inputs must fail before launch."""
