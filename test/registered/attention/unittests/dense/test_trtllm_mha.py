@@ -9,6 +9,9 @@ import torch
 from sglang.srt.environ import envs
 from sglang.srt.layers.attention import trtllm_mha_backend
 from sglang.srt.layers.attention.trtllm_mha_decode_groups import DecodeGroupPlans
+from sglang.srt.layers.radix_attention import RadixAttention
+from sglang.srt.layers.rotary_embedding import RotaryEmbedding
+from sglang.srt.model_executor.forward_context import ForwardContext, forward_context
 from sglang.srt.model_executor.forward_mode import ForwardMode
 from sglang.srt.utils import is_flashinfer_available
 from sglang.srt.utils.device import (
@@ -278,6 +281,82 @@ class TestTRTLLMMHADenseAttentionBackendCorrectness(CustomTestCase):
             hidden_size=self.HIDDEN_SIZE,
             max_context_len=512,
         )
+
+    @unittest.skipUnless(
+        is_sm90_supported() or is_sm120_supported(),
+        "fmha_v2 prefill runs only on SM90/SM120",
+    )
+    def test_rope_store_on_a_head_major_pool_lands_on_the_token_row(self):
+        """Regression: the CUDA fused RoPE store took a static HND pool's
+        [pages, heads, page_size, dim] buffer as one row per page, while its
+        write ids are token slots, and its kernel aborted the forward."""
+        heads, head_dim, page_size = 2, self.FMHA_V2_HEAD_DIM, 4
+        case = DenseAttentionCase(
+            name="trtllm_mha_hnd_rope_store",
+            backend="trtllm_mha",
+            forward_mode=ForwardMode.EXTEND,
+            num_heads=2 * heads,
+            num_kv_heads=heads,
+            page_size=page_size,
+            prefix_lens=(2,),
+            extend_lens=(1,),
+        )
+        # The fused store serves bf16 pools only.
+        with envs.SGLANG_USE_HND_KVCACHE.override(True):
+            fixture = build_dense_attention_fixture(
+                self,
+                case,
+                head_dim=head_dim,
+                hidden_size=self.HIDDEN_SIZE,
+                max_context_len=128,
+                dtype=torch.bfloat16,
+                loc_layout="contiguous",
+            )
+        batch = fixture.forward_batch
+        # The new token is row 2 of page 1, the page after the padding page.
+        self.assertEqual(batch.out_cache_loc.tolist(), [page_size + 2])
+        pool = fixture.runner.token_to_kv_pool
+        rows = pool.get_key_buffer(0), pool.get_value_buffer(0)
+        # [pages, heads, page_size, dim]: every (page, head) of K and of V holds
+        # its own sentinel, exact in bf16.
+        for sign, buffer in zip((1, -1), rows):
+            pages = buffer.shape[0]
+            self.assertEqual(buffer.shape, (pages, heads, page_size, head_dim))
+            sentinels = sign * torch.arange(1, pages * heads + 1, device="cuda")
+            buffer.copy_(sentinels.view(pages, heads, 1, 1).expand(buffer.shape))
+        expected = [buffer.clone() for buffer in rows]
+
+        rope = RotaryEmbedding(
+            head_size=head_dim,
+            rotary_dim=head_dim,
+            max_position_embeddings=64,
+            base=10000,
+            is_neox_style=True,
+            dtype=torch.bfloat16,
+        ).to("cuda")
+        layer = RadixAttention(
+            num_heads=case.num_heads,
+            head_dim=head_dim,
+            scaling=head_dim**-0.5,
+            num_kv_heads=heads,
+            layer_id=0,
+            rotary_emb=rope,
+        )
+        q, k, v = (
+            torch.randn(1, n * head_dim, dtype=torch.bfloat16, device="cuda")
+            for n in (case.num_heads, heads, heads)
+        )
+        _, rotated_k = rope(batch.positions, q.clone(), k.clone())
+        expected[0][1, :, 2] = rotated_k.view(heads, head_dim)
+        expected[1][1, :, 2] = v.view(heads, head_dim)
+        with (
+            torch.no_grad(),
+            forward_context(ForwardContext(attn_backend=fixture.backend)),
+        ):
+            fixture.backend.init_forward_metadata(batch)
+            layer(q, k, v, batch, positions=batch.positions)
+        for name, got, want in zip("KV", rows, expected):
+            self.assertTrue(torch.equal(got, want), name)
 
     def test_runner_mode_eagle_draft_cuda_graph_runner_cases(self):
         for case, topk, num_draft_tokens in self.EAGLE_DRAFT_RUNNER_CASES:
