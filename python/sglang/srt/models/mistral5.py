@@ -67,8 +67,8 @@ from sglang.srt.layers.linear import (
     RowParallelLinear,
 )
 from sglang.srt.layers.logits_processor import LogitsProcessor
+from sglang.srt.layers.mistral5_kernels import clamped_relu2 as _fused_clamped_relu2
 from sglang.srt.layers.mistral5_kernels import (
-    clamped_relu2 as _fused_clamped_relu2,
     clamped_relu2_mxfp8,
     fused_indexer_q_quant,
     fused_sigmoid_bias_topk,
@@ -1200,11 +1200,18 @@ def route_logit_space(
 
 def _check_clamped_relu2_backend() -> None:
     backend = get_moe_runner_backend()
-    if backend.is_triton() or backend.is_deep_gemm() or backend.is_flashinfer_cutedsl():
+    if (
+        backend.is_triton()
+        or backend.is_deep_gemm()
+        or backend.is_flashinfer_cutedsl()
+        or backend.is_humming()
+        or backend.is_marlin()
+    ):
         return
     raise ValueError(
         "Mistral 5 routed experts use soft-clamped squared ReLU; launch with "
-        "--moe-runner-backend triton or --moe-runner-backend deep_gemm "
+        "--moe-runner-backend triton, deep_gemm, flashinfer_cutedsl, humming or "
+        "marlin "
         f"(got {backend})."
     )
 

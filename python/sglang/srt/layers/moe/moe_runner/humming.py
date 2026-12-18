@@ -176,7 +176,9 @@ class HummingRunnerCore(MoeRunnerCore):
         self.num_experts = config.num_local_experts
         self.global_num_experts = config.num_experts
         self.activation = config.activation
+        self.is_gated = config.is_gated
         self.swiglu_limit = config.swiglu_limit
+        self.gemm1_clamp_limit = config.gemm1_clamp_limit
         self.layer: torch.nn.Module | None = None
         self.humming_gemm_configs = {}
         HummingRunnerCore.runner_cores[id(self)] = self
@@ -282,7 +284,7 @@ class HummingRunnerCore(MoeRunnerCore):
                 "dtype": dtypes.torch_dtype_map.get(gate_up_dtype, torch.uint8),
             },
             "gate_up_output": {
-                "shape": (real_shape_m, N * 2),
+                "shape": (real_shape_m, N * 2 if self.is_gated else N),
                 "dtype": output_dtype,
             },
             "activation_output": {
@@ -363,6 +365,9 @@ class HummingRunnerCore(MoeRunnerCore):
         return buffers
 
     def apply_activation(self, inputs: torch.Tensor, outputs: torch.Tensor):
+        if not self.is_gated:
+            self._apply_non_gated_activation(inputs, outputs)
+            return
         if self.activation == "silu" and self.swiglu_limit is not None:
             from sglang.kernels.ops.moe.fused_moe_triton_kernels import (
                 act_and_mul_triton,
@@ -388,6 +393,18 @@ class HummingRunnerCore(MoeRunnerCore):
             gelu_and_mul(inputs, outputs)
         else:
             raise ValueError(f"Unsupported activation: {self.activation}")
+
+    def _apply_non_gated_activation(self, inputs: torch.Tensor, outputs: torch.Tensor):
+        if self.activation != "relu2":
+            raise ValueError(f"Unsupported non-gated activation: {self.activation}")
+        if self.gemm1_clamp_limit is None:
+            torch.square(torch.relu(inputs), out=outputs)
+            return
+        # Mistral 5: relu(c * tanh(x / c))^2, the soft clamp taken in FP32,
+        # the same ops as the Triton runner's relu2 branch.
+        c = self.gemm1_clamp_limit
+        clamped = (c * torch.tanh(inputs.float() / c)).to(inputs.dtype)
+        torch.square(torch.relu(clamped), out=outputs)
 
     def _prepare_input(
         self,
@@ -441,8 +458,8 @@ class HummingRunnerCore(MoeRunnerCore):
         expert_num_tokens: torch.Tensor,
         buffers: dict[str, torch.Tensor],
     ) -> tuple[torch.Tensor, torch.Tensor | None, torch.Tensor | None]:
-        num_experts, max_tokens, two_i = gate_up.shape
-        intermediate = two_i // 2
+        num_experts, max_tokens, gemm1_n = gate_up.shape
+        intermediate = gemm1_n // 2 if self.is_gated else gemm1_n
         w2_meta = self.layer.humming_metas["w2"]
         groups = intermediate // 128
         num_threads = intermediate // 8

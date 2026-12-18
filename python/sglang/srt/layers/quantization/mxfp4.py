@@ -437,6 +437,7 @@ class Mxfp4MoEMethod(FusedMoEMethodBase):
     def __init__(
         self,
         prefix: str,
+        humming_input_quant_config: Optional[dict] = None,
     ):
         super().__init__()
 
@@ -445,6 +446,9 @@ class Mxfp4MoEMethod(FusedMoEMethodBase):
         self.use_flashinfer = get_moe_runner_backend().is_flashinfer_mxfp4()
         self.use_marlin = get_moe_runner_backend().is_marlin()
         self.use_cutedsl = get_moe_runner_backend().is_flashinfer_cutedsl()
+        self.use_humming = get_moe_runner_backend().is_humming()
+        # The Humming activation format; None keeps BF16 (W4A16).
+        self.humming_input_quant_config = humming_input_quant_config
         # MXFP4 Marlin and CuTe-DSL sum routes without applying an output scale.
         self.fuse_routed_scaling_factor_in_topk = self.use_marlin or self.use_cutedsl
         # Weight layout, post-load processing and apply() must agree with the
@@ -591,6 +595,7 @@ class Mxfp4MoEMethod(FusedMoEMethodBase):
             or self.use_mega_moe
             or self.use_prims_ts
             or self.use_cutedsl
+            or self.use_humming
         ):
             # Every DeepGEMM flavor consumes the checkpoint layout directly
             # (packed e2m1 K-major + ue8m0 g32 scales); SAIL's grouped GEMM is
@@ -822,6 +827,19 @@ class Mxfp4MoEMethod(FusedMoEMethodBase):
             # Resolve MORI dtype overrides and build the EPv2 op before KV cache
             # sizing. No weight_dtype keeps bf16 dispatch, the validated default here.
             layer.dispatcher.set_quant_config({})
+
+        if self.use_humming:
+            from sglang.srt.layers.quantization.humming_utils import (
+                prepare_humming_moe_layer,
+            )
+
+            prepare_humming_moe_layer(
+                layer,
+                {"quant_method": "mxfp4"},
+                default_input_quant_config=self.humming_input_quant_config,
+            )
+            layer._mxfp4_backend = "humming"
+            return
 
         if self.use_deepgemm_mxfp4_w4a16_mma:
             from sglang.kernels.ops.quantization.sail_mxfp4 import (
@@ -1864,7 +1882,15 @@ class Mxfp4MoEMethod(FusedMoEMethodBase):
             moe_runner_backend.is_triton()
             or moe_runner_backend.is_marlin()
             or moe_runner_backend.is_deep_gemm()
+            or moe_runner_backend.is_humming()
         ):
+            if moe_runner_backend.is_humming() and moe_runner_config.is_gated:
+                # The Humming runner's gated activations do not implement the
+                # GPT-OSS alpha / limit SwiGLU.
+                raise NotImplementedError(
+                    "MXFP4 experts on --moe-runner-backend humming support "
+                    "non-gated activations only."
+                )
             self.runner = MoeRunner(moe_runner_backend, moe_runner_config)
         elif moe_runner_backend.is_flashinfer_prims_ts():
             from sglang.srt.layers.moe.moe_runner.flashinfer_prims_ts_plans import (
@@ -2045,6 +2071,11 @@ class Mxfp4MoEMethod(FusedMoEMethodBase):
             StandardCombineInput,
         )
         from sglang.srt.layers.moe.topk import TopKOutputChecker
+
+        if self.use_humming:
+            from sglang.srt.layers.moe.moe_runner.humming import HummingMoeQuantInfo
+
+            return self.runner.run(dispatch_output, HummingMoeQuantInfo(layer=layer))
 
         if self.use_cutedsl:
             from sglang.srt.layers.moe.moe_runner.flashinfer_cutedsl import (

@@ -49,8 +49,10 @@ def apply_mistral5_launch_defaults(server_args: Any) -> None:
 
     if is_attention_backend_not_set(cfg):
         # Mistral5DsaAttnBackend pairs DeepGEMM paged FP8 DSA indexer with
-        # FlashInfer TRT-LLM sparse MQA (head_dim=256, topk=2048).
-        defaults["attention_backend"] = "trtllm_mha"
+        # FlashInfer TRT-LLM sparse MQA (head_dim=256, topk=2048). Hopper has no
+        # TRT-LLM kernels: over FA3 the factory picks Mistral5DsaTritonBackend,
+        # which reads FA3's page table and runs the sparse MQA on Triton.
+        defaults["attention_backend"] = "fa3" if platform.is_sm90 else "trtllm_mha"
     if cfg.page_size is None:
         defaults["page_size"] = 64
 
@@ -65,23 +67,39 @@ def apply_mistral5_launch_defaults(server_args: Any) -> None:
         # Mistral 5 routed experts use MXFP4 + non-gated soft-clamped squared
         # ReLU (relu(16 * tanh(x / 16))^2). Prefer FlashInfer CuteDSL on SM100
         # Blackwell (B200/GB200/B300/GB300) when MXFP4 + none A2A + 128-aligned
-        # per-rank dimensions hold; fall back to Triton elsewhere.
+        # per-rank dimensions hold; on Hopper keep the experts 4-bit on Humming
+        # W4A8 (Triton dequantizes them to BF16, 4x the bytes: Flash then needs
+        # TP8); fall back to Triton elsewhere.
         moe_tp_size = max(1, (cfg.tp_size or 1) // max(1, cfg.ep_size or 1))
         moe_inter_per_rank = (
             getattr(text_config, "moe_intermediate_size", 0) // moe_tp_size
         )
         moe_latent = getattr(text_config, "moe_latent_size", 0)
-        if (
-            platform.is_sm100
-            and platform.has_flashinfer
-            and resolved_quantization in ("mistral5_mxfp4", "mxfp4")
-            and cfg.moe_a2a_backend in (None, "none")
-            and moe_inter_per_rank > 0
+        is_mxfp4 = resolved_quantization in ("mistral5_mxfp4", "mxfp4")
+        no_a2a = cfg.moe_a2a_backend in (None, "none")
+        # Both W4A8 paths quantize GEMM inputs in groups of 128 along K.
+        k_aligned = (
+            moe_inter_per_rank > 0
             and moe_inter_per_rank % 128 == 0
             and moe_latent > 0
             and moe_latent % 128 == 0
+        )
+        if (
+            platform.is_sm100
+            and platform.has_flashinfer
+            and is_mxfp4
+            and no_a2a
+            and k_aligned
         ):
             defaults["moe_runner_backend"] = "flashinfer_cutedsl"
+        elif (
+            platform.is_sm90
+            # Only Mistral5QuantConfig hands Humming the W4A8 input config.
+            and resolved_quantization == "mistral5_mxfp4"
+            and no_a2a
+            and k_aligned
+        ):
+            defaults["moe_runner_backend"] = "humming"
         else:
             defaults["moe_runner_backend"] = "triton"
 

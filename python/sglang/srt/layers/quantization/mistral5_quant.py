@@ -50,6 +50,14 @@ logger = logging.getLogger(__name__)
 
 _FP8_E4M3_MAX = 448.0
 _MXFP8_BLOCK_K = 32
+# Humming expert activations: FP8 E4M3 with an FP32 scale per 128 values, the
+# Hopper counterpart of the Blackwell W4A8 path's MXFP8 activations.
+_HUMMING_W4A8_INPUT = {
+    "a_dtype": "float8e4m3",
+    "input_scale_group_size": 128,
+    "input_scale_dtype": "float32",
+    "input_quant_mode": "dynamic_group",
+}
 
 # Module suffixes that carry ``.qscale_weight`` in Mistral 5 Nano checkpoints
 # (covers both SGLang model module names and native checkpoint names).
@@ -312,7 +320,9 @@ class Mistral5QuantConfig(Mxfp4Config):
         from sglang.srt.layers.moe.fused_moe_triton import FusedMoE
 
         if isinstance(layer, FusedMoE):
-            return Mxfp4MoEMethod(prefix=prefix)
+            return Mxfp4MoEMethod(
+                prefix=prefix, humming_input_quant_config=_HUMMING_W4A8_INPUT
+            )
         if isinstance(layer, LinearBase):
             if self.is_mxfp8_linear_prefix(prefix):
                 assert self._mxfp8_fp8_config is not None
