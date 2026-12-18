@@ -26,9 +26,19 @@ Ergo precision policy (BF16 Q, FP8 global KV, BF16 SWA and draft KV).
 | 48 | `override_tp8_hicache_c48` | 343.8 | 47,200 | 47.07 | 0.44 | 6.55 | Hecate 1659214 | S3G + C1 | gated (gate_kc_rv2) |
 | 64 | `override_tp8_hicache_c64` | 230.3 | 62,620 | 62.45 | 0.49 | 8.73 | Hecate 1653746 | vy 182cf847d8 + l1_interleave | gated; superseded by `c64_s3g` |
 | 64 | `override_tp8_hicache_c64_s3g` | 235.1 | 62,997 | 62.82 | 0.47 | 8.38 | Hecate 1660186 | S3G + C1 + l1_interleave | gated (gate_kc_rv2) |
+| 74 | `override_tp8_hicache_c74` | 212.2 | 68,453 | 68.26 | 0.71 | 10.11 | Hecate 1661324 | S3G + C1 + l1_interleave (run on the rv2 image) | gated (gate_kc_rv2) |
 | 80 | `override_tp8_hicache_c80` | 195.6 | 72,713 | 72.51 | 0.83 | 10.67 | Hecate 1660191 | S3G + C1 + l1_interleave | gated (gate_kc_rv2) |
 | 96 | `override_tp8_hicache_c96` | 168.2 | 80,247 | 80.03 | 1.19 | 12.34 | Hecate 1656004 | vy 182cf847d8 + l1_interleave | gated |
+| 96 | `override_tp8_hicache_c96_m96` | 166.0 | 80,226 | 80.00 | 0.74 | 12.56 | Hecate 1653742 | vy 182cf847d8, Tier-1 set | gated (gate_b6t1) |
 | 160 | `override_tp8_hicache_c160` | 102.5 | 111,361 | 111.05 | 3.28 | 21.54 | Hecate 342016 (jhinkle-1) | vy 182cf847d8 + l1_interleave | gated |
+| 168 | `override_tp8_hicache_c168_t1` | 92.5 | 115,352 | 115.03 | 2.88 | 22.30 | Hecate 344112 (jhinkle-1) | vy 182cf847d8 + l1_interleave, Tier-1 set | gated (Q3-Q5 gates) |
+
+Release set (8 points): CC 2, 20, 24, 48, 64 (`c64_s3g`), 74, 96 (`c96_m96`) and 168 (`c168_t1`). The other overrides
+(CC 28, 64 `c64`, 80, 96 `c96`, 160) stay in the file as reproducible alternates.
+Tier-1 set = GC-MoE LL 160 (`SGLANG_OPT_ERGO_GCMOE` 160, fence mode 2), NVLink logits / draft-vocab gather sized to 672
+verify rows, `SGLANG_OPT_DSPARK_COMMIT_PROJ_GREEN` (24 SMs) and `SGLANG_OPT_RELEASE_PREFILL_SWA`. The vy runs mounted
+DeepGEMM 83e3554 at `/dg`; its tree equals sgl-deep-gemm d66c3ad + patches 0001-0004, which this image carries (0005's
+bits stay off unless `SGLANG_OPT_ERGO_MEGA_MOE_SMALL_M` sets them; these points use 19).
 
 S3G = sglang 182cf847d8..d1bc61c645 knobs (the measured runs used overlay d1bc61c645; it differs from this branch's
 python only by license/docs text and the default-off `SGLANG_OPT_ERGO_QKV_GEMM_EPILOGUE_MAX_M`, unset in every point).
@@ -96,15 +106,32 @@ override sets `stream-interval: 1` because the current base sets 20 and the meas
         conc-list: [160]
         srt-recipe: agg-variants.yaml:override_tp8_hicache_c160
         worker: { num-worker: 1, gpus-per-worker: 8, tp: 8, ep: 8, dp-attn: false }
+      - spec-decoding: draft_model
+        kv-offloading: dram
+        conc-list: [74]
+        srt-recipe: agg-variants.yaml:override_tp8_hicache_c74
+        worker: { num-worker: 1, gpus-per-worker: 8, tp: 8, ep: 8, dp-attn: false }
+      - spec-decoding: draft_model
+        kv-offloading: dram
+        conc-list: [96]
+        srt-recipe: agg-variants.yaml:override_tp8_hicache_c96_m96
+        worker: { num-worker: 1, gpus-per-worker: 8, tp: 8, ep: 8, dp-attn: false }
+      - spec-decoding: draft_model
+        kv-offloading: dram
+        conc-list: [168]
+        srt-recipe: agg-variants.yaml:override_tp8_hicache_c168_t1
+        worker: { num-worker: 1, gpus-per-worker: 8, tp: 8, ep: 8, dp-attn: false }
 ```
 
 The InferenceX synthetic-acceptance wrapper sets the forced acceptance length. Most points were measured at golden AL
-4.07; CC 160 was measured at 3.96.
+4.07; CC 96 (`c96_m96`), 160 and 168 (block 6) were measured at 3.96.
 
 ## Status
 
 - Gates: CC 2, 64 (`c64`), 96 and 160 passed their gates on the code they ran. The S3G + C1 points (CC 20, 24, 28, 48,
-  64 `c64_s3g`, 80) are covered by gate_kc_rv2, run on the rv2 image itself.
+  64 `c64_s3g`, 74, 80) are covered by gate_kc_rv2, run on the rv2 image itself. CC 96 `c96_m96` (block 6 + Tier-1) is
+  covered by gate_b6t1 (GSM8K 1281/1319 = 0.9712, real AL 3.986 vs golden 3.96); CC 168 `c168_t1` by the Q3-Q5 gates
+  (GSM8K 0.9727).
 - Reruns on the rv2 image (registry digest sha256:75eefb17..., recipes from this file, no overlays or mounts), change
   vs the measured point. The first six used f692da6273's file, the last five 84fba8a111's (same image):
 
@@ -128,5 +155,4 @@ The InferenceX synthetic-acceptance wrapper sets the forced acceptance length. M
   checked against two exported runs to 0.001 %). The first CC 2 rerun's TTFT p90 is arrival-collision variance at MRR 1
   (11-13 % of requests wait for the other conversation; TTFT p90 of the requests that do not wait is 0.27 s in every
   run), as the repeat shows.
-- PR #2019's own points (CC 1, 24, 36, 52, 112, 176) set only vy knobs. Every knob rv2 adds is default off, so those
-  points should run unchanged. Confirm on the rv2 image.
+- CC 74, 96 `c96_m96` and 168 `c168_t1` (added after the reruns above): reruns on the rv2 image pending.

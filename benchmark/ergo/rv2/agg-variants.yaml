@@ -1082,3 +1082,290 @@ override_tp8_hicache_c80:
   benchmark:
     env:
       KV_OFFLOAD_DRAM_SIZE: 1536GB
+
+# c74: CC 74, Hecate 1661324, dashboard liqiangl-hecate/2026-12-18T06:19:08Z.
+#   Measured: x 212.2 tok/s/user (P90), 68,453 tok/s/GPU = 68.26 M tok/$ at $3.61/GPU-h, TTFT p90 0.71 s, E2E p90 10.11 s; forced AL 4.07; gated (gate_kc_rv2).
+#   Code: S3G + C1 + l1_interleave, measured on the rv2 image f692da6273.
+#   Host pool: 192 GB per rank x 8 ranks = 1536GB (decimal GB, as SGLang sizes it).
+#   HOSTMEM_L1_INTERLEAVE: the image's /opt/ergo/l1_interleave sitecustomize (on the default PYTHONPATH) interleaves the server's non-scheduler processes over NUMA nodes 0,1; schedulers keep their GPU-local membind.
+override_tp8_hicache_c74:
+  roles:
+    agg:
+      env:
+        SGLANG_OPT_DEEPGEMM_MEGA_MOE_LOCALIZE: '1'
+        NCCL_MIN_NCHANNELS: '64'
+        SGLANG_ERGO_MEGA_MOE_TOKENS_PER_RANK: '3840'
+        SGLANG_OPT_ERGO_MEGA_MOE_NUM_MAX_TOKENS_PER_RANK: '3840'
+        SGLANG_ERGO_MEGA_MOE_SEQ_PARALLEL: '1'
+        SGLANG_ERGO_PREFILL_REPLICATED_SHARED_EXPERT: '1'
+        SGLANG_TRTLLM_MHA_ENCODER_VERIFY_KV_SPLITS: '32'
+        SGLANG_TRTLLM_MHA_FULL_ATTN_KV_SPLITS: '32'
+        HOSTMEM_L1_INTERLEAVE: 0,1
+        SGLANG_HICACHE_SWA_HOST_RATIO: '0.08'
+        SGLANG_OPT_ERGO_AR_NORM_FUSION: '1'
+        SGLANG_OPT_ERGO_AR_NORM_TRIGGER_AFTER_PUSH: '1'
+        SGLANG_OPT_DFLASH_AR_NORM_FUSION: '1'
+        SGLANG_OPT_ERGO_ROUTER_GEMV_FLAT_SLICES_PER_CTA: '2'
+        SGLANG_OPT_ERGO_ROUTER_SIDE_STREAM: '1'
+        SGLANG_OPT_TRTLLM_MHA_PRIMS_TS_DRAFT: '0'
+        SGLANG_OPT_LOGITS_NVLINK_GATHER: '1'
+        SGLANG_OPT_ERGO_UP_RELU2_EPILOGUE: '1'
+        SGLANG_OPT_ERGO_UP_RELU2_EARLY_TRIGGER: '1'
+        SGLANG_OPT_ERGO_QKV_GEMM_EPILOGUE: '1'
+        SGLANG_OPT_ERGO_ROUTER_EARLY_TRIGGER: '1'
+        SGLANG_OPT_ERGO_MEGA_MOE_ROUTE_SIDE_STREAM: '1'
+        SGLANG_OPT_ERGO_AR_NORM_FUSION_MAX_TOKENS: '128'
+        SGLANG_OPT_ERGO_AR_NORM_TWO_SHOT_MIN_ROWS_ATTN: '17'
+        SGLANG_OPT_ERGO_AR_NORM_TWO_SHOT_TRIGGER_AFTER_PUSH: '1'
+        SGLANG_OPT_ERGO_AR_NORM_CLUSTER_ATTN_FROM_ROWS: '96:2'
+        SGLANG_OPT_ERGO_VR_QKV_WIDE_SPLITK: '1'
+        SGLANG_OPT_ERGO_MEGA_MOE_SMALL_M: '12819'
+        SGLANG_OPT_ERGO_MEGA_MOE_SMALL_M_MAX_ROWS: '96'
+        SGLANG_OPT_ERGO_SHARED_AR_SPLIT_PHASE: '1'
+        SGLANG_TRTLLM_MHA_PRIMS_TS_TARGET_SPLITS: '64'
+        SGLANG_OPT_LOGITS_NVLINK_GATHER_COLS_GRAPH_ALIAS: '1'
+        SGLANG_OPT_TRTLLM_MHA_PRIMS_TS_REDUCER: wide:trigger=1
+        SGLANG_OPT_LOGITS_NVLINK_GATHER_COLS: '672'
+        SGLANG_OPT_DSPARK_VOCAB_PARALLEL_DRAFT: '1'
+        SGLANG_OPT_ERGO_DRAFT_VOCAB_GATHER_ROWS: '672'
+        SGLANG_OPT_ERGO_PRIMS_TS_DRAFT_PLAN_BS: 3:32:16:6,8:32:8:6,14:32:16:6
+        SGLANG_OPT_ERGO_PREFILL_QK_ROPE_KV: '5'
+        SGLANG_OPT_ERGO_PREFILL_QK_ROPE_KV_ROWS: '2'
+        SGLANG_OPT_ERGO_SP_HEAD_PARALLEL_ATTN: peer
+        SGLANG_OPT_TRTLLM_MHA_PRIMS_TS_SWA_BF16_SPLITS: vts
+        SGLANG_OPT_TRTLLM_MHA_PRIMS_TS_SWA_TG_BS: vt
+        SGLANG_OPT_ERGO_VERIFY_QK_ROPE_KV_MIN_ROWS: '144'
+        SGLANG_OPT_ERGO_VERIFY_QK_ROPE_KV_ROWS: '1'
+        SGLANG_OPT_BQV_VERIFY: '1'
+        SGLANG_OPT_TRTLLM_MHA_PRIMS_TS_PADDED_ROWS: '1'
+        SGLANG_OPT_XK_EXTEND: '1'
+        SGLANG_OPT_ERGO_QKV_GEMM_EARLY_TRIGGER: '1'
+        SGLANG_OPT_ERGO_GCMOE: '128'
+        SGLANG_OPT_ERGO_GCMOE_FENCE_MODE: '2'
+        SGLANG_OPT_DSPARK_COMMIT_PROJ_GREEN: '1'
+        SGLANG_DSPARK_COMMIT_PROJ_GREEN_SMS: '24'
+        SGLANG_OPT_RELEASE_PREFILL_SWA: '1'
+        SGLANG_ERGO_TOKEN_CACHE_MAX_TOKENS: '40000000'
+        SGLANG_OPT_DSPARK_DRAFT_GRAPH_LOCAL_BS: '1'
+        SGLANG_OPT_ERGO_MEGA_MOE_ROUTE_SIDE_PRIORITY: '-1'
+        SGLANG_OPT_DSPARK_TP_CONTEXT_FC: '1'
+        SGLANG_OPT_DFLASH_AR_NORM_TWO_SHOT_MIN_ROWS: '17'
+        SGLANG_OPT_ERGO_DRAFT_VOCAB_GATHER_COLS: '1'
+        SGLANG_OPT_DSPARK_MARKOV_W1_GATHER: '1'
+        SGLANG_OPT_DSPARK_DRAFT_PARAMS_FUSED: '1'
+        SGLANG_OPT_LOGITS_GRAPH_ALIAS_NO_BUFFER_COPY: '1'
+        SGLANG_OPT_LOGITS_NVLINK_GATHER_COLS_FIRST: '1'
+        SGLANG_OPT_LOGITS_LM_HEAD_GATHER_PIPELINE: '4'
+        SGLANG_OPT_ERGO_MEGA_MOE_PRE_DISPATCH_OVERLAP: '1'
+        SGLANG_OPT_GRAMMAR_MASK_SIDE_COPY: '1'
+        SGLANG_OPT_GRAMMAR_BITMASK_BLOCK: '2048'
+        SGLANG_OPT_DSV41_DSPARK_MID_FOLD: '1'
+        SGLANG_OPT_DSV41_DSPARK_PREPARE_INPUTS_ONCE: '1'
+        SGLANG_OPT_DSV41_DSPARK_SKIP_PREFILLED_INPUTS: '1'
+        SGLANG_OPT_CUDA_GRAPH_FILL_FAST_PATH: '1'
+        SGLANG_OPT_SMALL_FIELD_COPY_VECTORIZED: '1'
+        SGLANG_OPT_SPEC_VERIFY_REUSE_STAGED_INPUTS: '1'
+        SGLANG_OPT_DFLASH_BATCHED_SMALL_COPY: '1'
+        DG_MEGA_MOE_EVICT_FIRST_MAX_TOKENS: '256'
+        DG_MEGA_MOE_SMALL_M_BLOCK_M: '32'
+      args:
+        tensor-parallel-size: 8
+        expert-parallel-size: 8
+        moe-runner-backend: deep_gemm
+        moe-a2a-backend: megamoe
+        mem-fraction-static: 0.9
+        swa-full-tokens-ratio: 0.015
+        chunked-prefill-size: 24576
+        max-prefill-tokens: 24576
+        prefill-max-requests: 12
+        speculative-dspark-block-size: 7
+        max-running-requests: 74
+        cuda-graph-max-bs-decode: 80
+        enable-prefill-delayer: true
+        prefill-delayer-queue-min-ratio: 0.1
+        prefill-delayer-max-delay-ms: 1500
+        prefill-decode-interval: 16
+        prefill-decode-interval-min-bs: 10
+        enable-hierarchical-cache: true
+        hicache-size: 192
+        hicache-io-backend: kernel
+        hicache-mem-layout: page_first
+        hicache-write-policy: write_back
+  benchmark:
+    env:
+      KV_OFFLOAD_DRAM_SIZE: 1536GB
+
+# c96m: CC 96, Hecate 1653742, dashboard liqiangl-hecate/2026-12-17T23:41:16Z.
+#   Measured: x 166.0 tok/s/user (P90), 80,226 tok/s/GPU = 80.00 M tok/$ at $3.61/GPU-h, TTFT p90 0.74 s, E2E p90 12.56 s; forced AL 3.96; gated (gate_b6t1).
+#   Code: vy 182cf847d8 (Tier-1 set: GC-MoE LL 160, COMMIT_PROJ_GREEN, RELEASE_PREFILL_SWA).
+#   Host pool: 190 GB per rank x 8 ranks = 1520GB (decimal GB, as SGLang sizes it).
+override_tp8_hicache_c96_m96:
+  roles:
+    agg:
+      env:
+        SGLANG_OPT_DEEPGEMM_MEGA_MOE_LOCALIZE: '1'
+        NCCL_MIN_NCHANNELS: '64'
+        SGLANG_ERGO_MEGA_MOE_TOKENS_PER_RANK: '3840'
+        SGLANG_OPT_ERGO_MEGA_MOE_NUM_MAX_TOKENS_PER_RANK: '3840'
+        SGLANG_ERGO_MEGA_MOE_SEQ_PARALLEL: '1'
+        SGLANG_ERGO_PREFILL_REPLICATED_SHARED_EXPERT: '1'
+        SGLANG_TRTLLM_MHA_ENCODER_VERIFY_KV_SPLITS: '32'
+        SGLANG_TRTLLM_MHA_FULL_ATTN_KV_SPLITS: '32'
+        SGLANG_OPT_ERGO_AR_NORM_FUSION: '1'
+        SGLANG_OPT_ERGO_AR_NORM_TRIGGER_AFTER_PUSH: '1'
+        SGLANG_OPT_DFLASH_AR_NORM_FUSION: '1'
+        SGLANG_OPT_ERGO_ROUTER_GEMV_FLAT_SLICES_PER_CTA: '2'
+        SGLANG_OPT_ERGO_ROUTER_SIDE_STREAM: '1'
+        SGLANG_OPT_TRTLLM_MHA_PRIMS_TS_DRAFT: '0'
+        SGLANG_OPT_LOGITS_NVLINK_GATHER: '1'
+        SGLANG_OPT_ERGO_UP_RELU2_EPILOGUE: '1'
+        SGLANG_OPT_ERGO_UP_RELU2_EARLY_TRIGGER: '1'
+        SGLANG_OPT_ERGO_QKV_GEMM_EPILOGUE: '1'
+        SGLANG_OPT_ERGO_ROUTER_EARLY_TRIGGER: '1'
+        SGLANG_OPT_ERGO_MEGA_MOE_ROUTE_SIDE_STREAM: '1'
+        SGLANG_OPT_ERGO_AR_NORM_FUSION_MAX_TOKENS: '128'
+        SGLANG_OPT_ERGO_AR_NORM_TWO_SHOT_MIN_ROWS_ATTN: '17'
+        SGLANG_OPT_ERGO_AR_NORM_TWO_SHOT_TRIGGER_AFTER_PUSH: '1'
+        SGLANG_OPT_ERGO_AR_NORM_CLUSTER_ATTN_FROM_ROWS: '96:2'
+        SGLANG_OPT_ERGO_VR_QKV_WIDE_SPLITK: '1'
+        SGLANG_OPT_ERGO_MEGA_MOE_SMALL_M: '19'
+        SGLANG_OPT_ERGO_MEGA_MOE_SMALL_M_MAX_ROWS: '96'
+        SGLANG_OPT_ERGO_SHARED_AR_SPLIT_PHASE: '1'
+        SGLANG_TRTLLM_MHA_PRIMS_TS_TARGET_SPLITS: '64'
+        SGLANG_OPT_LOGITS_NVLINK_GATHER_COLS_GRAPH_ALIAS: '1'
+        SGLANG_OPT_TRTLLM_MHA_PRIMS_TS_REDUCER: wide:trigger=1
+        SGLANG_OPT_LOGITS_NVLINK_GATHER_COLS: '672'
+        SGLANG_OPT_DSPARK_VOCAB_PARALLEL_DRAFT: '1'
+        SGLANG_OPT_ERGO_DRAFT_VOCAB_GATHER_ROWS: '672'
+        SGLANG_OPT_ERGO_PRIMS_TS_DRAFT_PLAN_BS: 3:32:16:6,8:32:8:6,14:32:16:6
+        SGLANG_OPT_ERGO_PREFILL_QK_ROPE_KV: '5'
+        SGLANG_OPT_ERGO_PREFILL_QK_ROPE_KV_ROWS: '2'
+        SGLANG_OPT_ERGO_SP_HEAD_PARALLEL_ATTN: peer
+        SGLANG_OPT_TRTLLM_MHA_PRIMS_TS_SWA_BF16_SPLITS: vts
+        SGLANG_OPT_TRTLLM_MHA_PRIMS_TS_SWA_TG_BS: vt
+        SGLANG_OPT_ERGO_VERIFY_QK_ROPE_KV_MIN_ROWS: '144'
+        SGLANG_OPT_ERGO_VERIFY_QK_ROPE_KV_ROWS: '1'
+        SGLANG_OPT_BQV_VERIFY: '1'
+        SGLANG_OPT_TRTLLM_MHA_PRIMS_TS_PADDED_ROWS: '1'
+        SGLANG_OPT_XK_EXTEND: '1'
+        SGLANG_OPT_ERGO_QKV_GEMM_EARLY_TRIGGER: '1'
+        SGLANG_OPT_ERGO_GCMOE: '160'
+        SGLANG_OPT_ERGO_GCMOE_FENCE_MODE: '2'
+        SGLANG_OPT_DSPARK_COMMIT_PROJ_GREEN: '1'
+        SGLANG_DSPARK_COMMIT_PROJ_GREEN_SMS: '24'
+        SGLANG_OPT_RELEASE_PREFILL_SWA: '1'
+        SGLANG_ERGO_TOKEN_CACHE_MAX_TOKENS: '40000000'
+      args:
+        tensor-parallel-size: 8
+        expert-parallel-size: 8
+        moe-runner-backend: deep_gemm
+        moe-a2a-backend: megamoe
+        mem-fraction-static: 0.91
+        swa-full-tokens-ratio: 0.05
+        speculative-dspark-block-size: 6
+        max-running-requests: 96
+        cuda-graph-max-bs-decode: 144
+        enable-prefill-delayer: true
+        prefill-delayer-queue-min-ratio: 0.1
+        prefill-delayer-max-delay-ms: 1500
+        prefill-decode-interval: 4
+        prefill-decode-interval-min-bs: 8
+        enable-hierarchical-cache: true
+        hicache-size: 190
+        hicache-io-backend: kernel
+        hicache-mem-layout: page_first
+        hicache-write-policy: write_back
+  benchmark:
+    env:
+      KV_OFFLOAD_DRAM_SIZE: 1520GB
+
+# c168t1: CC 168, Hecate 344112 (jhinkle-1), dashboard jhinkle-1/2026-12-16T16:57:08Z.
+#   Measured: x 92.5 tok/s/user (P90), 115,352 tok/s/GPU = 115.03 M tok/$ at $3.61/GPU-h, TTFT p90 2.88 s, E2E p90 22.30 s; forced AL 3.96; gated (Q3-Q5 gates).
+#   Code: vy 182cf847d8 + l1_interleave (Tier-1 set: GC-MoE LL 160, NVLink vocab gather 672, COMMIT_PROJ_GREEN).
+#   Host pool: 200 GB per rank x 8 ranks = 1600GB (decimal GB, as SGLang sizes it).
+#   HOSTMEM_L1_INTERLEAVE: the image's /opt/ergo/l1_interleave sitecustomize (on the default PYTHONPATH) interleaves the server's non-scheduler processes over NUMA nodes 0,1; schedulers keep their GPU-local membind.
+override_tp8_hicache_c168_t1:
+  roles:
+    agg:
+      env:
+        HOSTMEM_L1_INTERLEAVE: 0,1
+        NCCL_MIN_NCHANNELS: '64'
+        SGLANG_DSPARK_COMMIT_PROJ_GREEN_SMS: '24'
+        SGLANG_DSPARK_DRAFT_KV_WINDOW: '0'
+        SGLANG_ERGO_MEGA_MOE_SEQ_PARALLEL: '1'
+        SGLANG_ERGO_MEGA_MOE_TOKENS_PER_RANK: '3840'
+        SGLANG_ERGO_PREFILL_REPLICATED_SHARED_EXPERT: '1'
+        SGLANG_ERGO_TOKEN_CACHE_MAX_TOKENS: '40000000'
+        SGLANG_HICACHE_SWA_HOST_RATIO: '0.08'
+        SGLANG_OPT_BQV_VERIFY: '1'
+        SGLANG_OPT_DEEPGEMM_MEGA_MOE_LOCALIZE: '1'
+        SGLANG_OPT_DFLASH_AR_NORM_FUSION: '1'
+        SGLANG_OPT_DSPARK_COMMIT_PROJ_GREEN: '1'
+        SGLANG_OPT_DSPARK_VOCAB_PARALLEL_DRAFT: '1'
+        SGLANG_OPT_ERGO_AR_NORM_CLUSTER_ATTN_FROM_ROWS: '96:2'
+        SGLANG_OPT_ERGO_AR_NORM_FUSION: '1'
+        SGLANG_OPT_ERGO_AR_NORM_FUSION_MAX_TOKENS: '128'
+        SGLANG_OPT_ERGO_AR_NORM_TRIGGER_AFTER_PUSH: '1'
+        SGLANG_OPT_ERGO_AR_NORM_TWO_SHOT_MIN_ROWS_ATTN: '17'
+        SGLANG_OPT_ERGO_AR_NORM_TWO_SHOT_TRIGGER_AFTER_PUSH: '1'
+        SGLANG_OPT_ERGO_DRAFT_VOCAB_GATHER_ROWS: '672'
+        SGLANG_OPT_ERGO_GCMOE: '160'
+        SGLANG_OPT_ERGO_GCMOE_FENCE_MODE: '2'
+        SGLANG_OPT_ERGO_MEGA_MOE_NUM_MAX_TOKENS_PER_RANK: '3840'
+        SGLANG_OPT_ERGO_MEGA_MOE_ROUTE_SIDE_STREAM: '1'
+        SGLANG_OPT_ERGO_MEGA_MOE_SMALL_M: '19'
+        SGLANG_OPT_ERGO_MEGA_MOE_SMALL_M_MAX_ROWS: '96'
+        SGLANG_OPT_ERGO_PREFILL_QK_ROPE_KV: '5'
+        SGLANG_OPT_ERGO_PREFILL_QK_ROPE_KV_ROWS: '2'
+        SGLANG_OPT_ERGO_PRIMS_TS_DRAFT_PLAN_BS: 3:32:16:6,8:32:8:6,14:32:16:6
+        SGLANG_OPT_ERGO_QKV_GEMM_EARLY_TRIGGER: '1'
+        SGLANG_OPT_ERGO_QKV_GEMM_EPILOGUE: '1'
+        SGLANG_OPT_ERGO_ROUTER_EARLY_TRIGGER: '1'
+        SGLANG_OPT_ERGO_ROUTER_GEMV_FLAT_SLICES_PER_CTA: '2'
+        SGLANG_OPT_ERGO_ROUTER_SIDE_STREAM: '1'
+        SGLANG_OPT_ERGO_SHARED_AR_SPLIT_PHASE: '1'
+        SGLANG_OPT_ERGO_SP_HEAD_PARALLEL_ATTN: peer
+        SGLANG_OPT_ERGO_UP_RELU2_EARLY_TRIGGER: '1'
+        SGLANG_OPT_ERGO_UP_RELU2_EPILOGUE: '1'
+        SGLANG_OPT_ERGO_VERIFY_QK_ROPE_KV_MIN_ROWS: '144'
+        SGLANG_OPT_ERGO_VERIFY_QK_ROPE_KV_ROWS: '1'
+        SGLANG_OPT_ERGO_VR_QKV_WIDE_SPLITK: '1'
+        SGLANG_OPT_LOGITS_NVLINK_GATHER: '1'
+        SGLANG_OPT_LOGITS_NVLINK_GATHER_COLS: '672'
+        SGLANG_OPT_LOGITS_NVLINK_GATHER_COLS_GRAPH_ALIAS: '1'
+        SGLANG_OPT_RELEASE_PREFILL_SWA: '1'
+        SGLANG_OPT_TRTLLM_MHA_PRIMS_TS_DRAFT: '0'
+        SGLANG_OPT_TRTLLM_MHA_PRIMS_TS_PADDED_ROWS: '1'
+        SGLANG_OPT_TRTLLM_MHA_PRIMS_TS_REDUCER: wide:trigger=1
+        SGLANG_OPT_TRTLLM_MHA_PRIMS_TS_SWA_BF16_SPLITS: vts
+        SGLANG_OPT_TRTLLM_MHA_PRIMS_TS_SWA_TG_BS: vt
+        SGLANG_OPT_XK_EXTEND: '1'
+        SGLANG_TRTLLM_MHA_ENCODER_VERIFY_KV_SPLITS: '32'
+        SGLANG_TRTLLM_MHA_FULL_ATTN_KV_SPLITS: '32'
+        SGLANG_TRTLLM_MHA_PRIMS_TS_TARGET_SPLITS: '64'
+      args:
+        chunked-prefill-size: 30720
+        cuda-graph-max-bs-decode: 96
+        enable-hierarchical-cache: true
+        enable-prefill-delayer: true
+        expert-parallel-size: 8
+        hicache-io-backend: kernel
+        hicache-mem-layout: page_first
+        hicache-size: 200
+        hicache-write-policy: write_back
+        max-prefill-tokens: 30720
+        max-running-requests: 96
+        mem-fraction-static: 0.9
+        moe-a2a-backend: megamoe
+        moe-runner-backend: deep_gemm
+        prefill-decode-interval: 5
+        prefill-decode-interval-min-bs: 8
+        prefill-delayer-max-delay-ms: 1500
+        prefill-delayer-queue-min-ratio: 0.1
+        prefill-max-requests: 16
+        speculative-dspark-block-size: 6
+        swa-full-tokens-ratio: 0.015
+        tensor-parallel-size: 8
+  benchmark:
+    env:
+      KV_OFFLOAD_DRAM_SIZE: 1600GB
