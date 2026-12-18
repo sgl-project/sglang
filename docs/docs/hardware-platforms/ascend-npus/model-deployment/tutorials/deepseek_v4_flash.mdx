@@ -182,8 +182,8 @@ install the matching build and device kernels before following the Compact workf
 
 Prefill and decode run in the same instance. Select the script for your platform and run it inside the container.
 
-The DSpark examples below use one full 910(A3) node with 16 NPU dies (TP=16, DP Attention=16), or one full 950(A5)
-node with eight NPU devices (TP=8, DP Attention=8). Save the matching script and set `MODEL_PATH` to the local weights.
+The DSpark examples below use one full A3 Series node (910) with 16 dies (TP=16, DP Attention=16), or one full
+950PR/DT Series node (950) with eight dies (TP=8, DP Attention=8). Save the matching script and set `MODEL_PATH` to the local weights.
 SGLang uses Static verification by default. To enable Compact after profiling, set
 `SGLANG_RAGGED_VERIFY_MODE=compact` and pass `--speculative-dspark-sps-table-path` when restarting the matching script.
 
@@ -251,8 +251,8 @@ MODEL_PATH=/path/to/DeepSeek-V4-Flash-0731-w8a8 bash launch_dspark_a3.sh
   </Tab>
   <Tab title="950(A5)">
 
-Save as `launch_dspark_a5.sh`. The 950PR/DT Series (SoC name A5) exposes one NPU device per card. This example uses
-eight devices, port `8001`, `DEEPEP_HCCL_BUFFSIZE=1600`, and the `0731` checkpoint with
+Save as `launch_dspark_a5.sh`. The 950PR/DT Series (SoC name A5) exposes one die per card. This example uses
+eight dies, port `8001`, `DEEPEP_HCCL_BUFFSIZE=1600`, and the `0731` checkpoint with
 `SGLANG_DSV4_FP4_EXPERTS=True`. Set the checkpoint and SPS-table paths for your deployment. The CPU and sysctl
 commands require the privileged container or corresponding host permissions.
 
@@ -515,8 +515,9 @@ Static and Compact. Validate their combined configuration on the selected hardwa
 ## Functional verification
 
 The launch command runs the server in the foreground. Loading the weights and capturing graphs takes a few minutes.
-Once the logs print `The server is fired up and ready to roll!`, open another terminal (or another
-`docker exec -it ${NAME} bash` session) and invoke the model. The launch scripts set the served model name to
+Once the logs print `The server is fired up and ready to roll!`, open another terminal on the host (or run
+`docker exec -it sglang-deepseek-v4-flash bash` to enter another container session; replace the container name if you
+changed `NAME` during installation) and invoke the model. The launch scripts set the served model name to
 `deepseek-v4-flash`; set `HOST` and `PORT` for 910(A3) (`127.0.0.1:6688`) or 950(A5) (`127.0.0.1:8001`):
 
 ```shell
