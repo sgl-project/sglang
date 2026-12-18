@@ -459,7 +459,7 @@ def test_requantize_reaches_the_brute_force_error():
     ).any()  # some blocks take the lower exponent
 
 
-def _nvfp4_experts(seed):
+def _nvfp4_experts(seed, num=LOCAL_EXPERTS):
     """Synthetic NVFP4 experts in the checkpoint layout (w13 rows interleaved gate, up)."""
     g = torch.Generator(device="cuda").manual_seed(seed)
     out = {}
@@ -467,21 +467,35 @@ def _nvfp4_experts(seed):
         out[name + "_weight"] = torch.randint(
             0,
             256,
-            (LOCAL_EXPERTS, n, k // 2),
+            (num, n, k // 2),
             device="cuda",
             dtype=torch.uint8,
             generator=g,
         )
         out[name + "_scale"] = (
-            torch.rand(LOCAL_EXPERTS, n, k // 16, device="cuda", generator=g) * 2 + 0.25
+            torch.rand(num, n, k // 16, device="cuda", generator=g) * 2 + 0.25
         ).to(torch.float8_e4m3fn)
-        out[name + "_amax"] = (
-            torch.rand(LOCAL_EXPERTS, device="cuda", generator=g) + 0.5
-        )
+        out[name + "_amax"] = torch.rand(num, device="cuda", generator=g) + 0.5
         out[name + "_outer_scale_denominator"] = torch.full(
             (1,), 6.0 * 448.0 * 40.0, device="cuda"
         )
     return out
+
+
+def _true_mxfp4(ck):
+    """The MXFP4 weights (FP32, w13 rows [gate; up]) that the AITER path requantizes NVFP4 experts into."""
+    from sglang.srt.models.inkling_common.inkling2_moe_aiter import requantize
+
+    true = {}
+    for name, interleaved in (("w13", True), ("w2", False)):
+        codes, exps = requantize(
+            ck[name + "_weight"], ck[name + "_scale"], ck[name + "_amax"],
+            ck[name + "_outer_scale_denominator"], interleaved,
+        )  # fmt: skip
+        true[name] = torch.stack(
+            [_decode_mxfp4(codes[e], exps[e]) for e in range(codes.shape[0])]
+        )
+    return true
 
 
 def _mx_round_trip(rows, fp8):
@@ -511,7 +525,7 @@ def _reference(x, weights, ids, w13, w2, fp8=False, start=0):
     as AITER quantizes them and the routing weight applied after the down projection."""
     out = torch.zeros(x.shape[0], HIDDEN, device="cuda")
     xq = _mx_round_trip(x, fp8)
-    for e in range(LOCAL_EXPERTS):
+    for e in range(w13.shape[0]):
         tok, slot = (ids == start + e).nonzero(as_tuple=True)
         if tok.numel() == 0:
             continue
@@ -550,7 +564,7 @@ def _stand_in(ck, num_global=GLOBAL_EXPERTS, ep_rank=0):
         **{k: torch.nn.Parameter(v.clone(), requires_grad=False) for k, v in ck.items()},
         aiter_layout=True, aiter_moe=None, aiter_staged={},
         in_mfma_order=lambda name: False, gate_cap=GATE_CAP, up_cap=UP_CAP, num_global_experts=num_global,
-        ep_rank=ep_rank, ep_size=1,
+        ep_rank=ep_rank, ep_size=1, top_k=TOP_K,
     )  # fmt: skip
     inkling2_moe_hip.prepare_experts(experts)
     assert experts.aiter_moe is not None
@@ -588,23 +602,98 @@ def test_aiter_nvfp4_experts_match_fp32_reference(tokens, ep_rank):
     """NVFP4 experts on the AITER path against FP32 on the requantized weights and AITER's MXFP4 activation
     quantization; routes to other ranks' experts contribute nothing."""
     pytest.importorskip("aiter")
-    from sglang.srt.models.inkling_common.inkling2_moe_aiter import requantize
-
     ck = _nvfp4_experts(seed=1)
-    true = {}
-    for name, interleaved in (("w13", True), ("w2", False)):
-        codes, exps = requantize(
-            ck[name + "_weight"], ck[name + "_scale"], ck[name + "_amax"],
-            ck[name + "_outer_scale_denominator"], interleaved,
-        )  # fmt: skip
-        true[name] = torch.stack(
-            [_decode_mxfp4(codes[e], exps[e]) for e in range(LOCAL_EXPERTS)]
-        )
+    true = _true_mxfp4(ck)
     start = ep_rank * LOCAL_EXPERTS
     x, weights, ids = _routing(tokens, start)
     out = _run_aiter_experts(ck, x, weights, ids, ep_rank=ep_rank)
     rel = _rel(out, _reference(x, weights, ids, true["w13"], true["w2"], start=start))
     assert rel < REL_BOUND, rel
+
+
+STK_LOCAL_EXPERTS = 48  # one EP8 rank of Inkling-2-Small, the shape AITER's EMSORT stack kernel is tuned for
+
+
+@_needs_gfx950
+@pytest.mark.parametrize("tokens", [17, 33, 64])
+def test_emsort_stack_kernel_matches_fp32_reference(
+    monkeypatch, tmp_path, request, tokens
+):
+    """Where the installed AITER resolves ROCm/aiter#9625's one-stage EMSORT stack kernel for Inkling-2-Small's MXFP4
+    layers at EP8 (48 of 384 experts), bf16 rows of 17-64 tokens run it, with the ids shifted to this rank's experts
+    and no expert mask: other ranks' experts (below and above this rank's) contribute nothing, tokens without a local
+    expert get zero rows, and against the FP32 reference (both GEMM inputs MX-quantized, as _reference does) the output
+    is as accurate as the A4W4 path a server runs (with the in-tree fused-MoE rows installed, as model_runner installs
+    them) on the same layer and rows. The synthetic weights keep the activations far below the SiTUv2 caps, so this
+    does not check the kernel's fixed caps. Skips on an AITER without that kernel."""
+    pytest.importorskip("aiter")
+    import aiter.fused_moe as fused_moe
+    from aiter import dtypes
+    from aiter.jit.core import AITER_CONFIGS
+
+    from sglang.srt.models.inkling_common import inkling2_moe_aiter
+    from sglang.srt.utils.aiter_tuned_tables import TABLES, install_intree_table
+
+    table = next(t for t in TABLES if t.env == "AITER_CONFIG_FMOE")
+    saved = os.environ.pop(table.env, None)
+
+    def restore_env():  # install_intree_table sets the variable itself, out of monkeypatch's reach
+        if saved is None:
+            os.environ.pop(table.env, None)
+        else:
+            os.environ[table.env] = saved
+
+    request.addfinalizer(restore_env)
+    monkeypatch.setattr(fused_moe, "cfg_2stages", None)
+    fused_moe.get_2stage_cfgs.cache_clear()
+    install_intree_table(table, table.csv_paths(), out_dir=str(tmp_path))
+    request.addfinalizer(fused_moe.get_2stage_cfgs.cache_clear)
+    request.addfinalizer(type(AITER_CONFIGS).get_config_file.cache_clear)
+    ep_rank, num = 3, STK_LOCAL_EXPERTS
+    ck = _nvfp4_experts(seed=5, num=num)
+    experts = _stand_in(ck, ep_rank=ep_rank)
+    if experts.aiter_moe.stk is None:
+        pytest.skip(
+            "this AITER resolves no EMSORT stack kernel for these layers (ROCm/aiter#9625)"
+        )
+    calls, run = [], fused_moe.fused_moe
+    monkeypatch.setattr(
+        fused_moe, "fused_moe", lambda **kw: calls.append(kw) or run(**kw)
+    )
+    start = ep_rank * num
+    g = torch.Generator(device="cuda").manual_seed(tokens)
+    x = torch.randn(tokens, HIDDEN, device="cuda", generator=g).bfloat16()
+    others = torch.cat(
+        [
+            torch.arange(start, device="cuda"),
+            torch.arange(start + num, GLOBAL_EXPERTS, device="cuda"),
+        ]
+    )
+    other = others[
+        torch.rand(tokens, others.numel(), device="cuda", generator=g).argsort(-1)[
+            :, :TOP_K
+        ]
+    ]
+    local = (
+        start + torch.rand(tokens, num, device="cuda", generator=g).argsort(-1)[:, :4]
+    )
+    # the first quarter of the tokens routes to other ranks' experts only
+    no_local = torch.arange(tokens, device="cuda") < tokens // 4
+    ids = torch.where(
+        no_local[:, None], other, torch.cat([local, other[:, :4]], 1)
+    ).int()
+    weights = torch.rand(tokens, TOP_K, device="cuda", generator=g) + 0.05
+    out = inkling2_moe_aiter.forward(experts, x, weights, ids, combine=True)
+    (call,) = calls
+    assert call["quant_dtype_a"] == dtypes.bf16 and call["expert_mask"] is None
+    assert torch.isfinite(out).all() and not out[no_local].any()
+    monkeypatch.setattr(experts.aiter_moe, "stk", None)
+    a4w4 = inkling2_moe_aiter.forward(experts, x, weights, ids, combine=True)
+    assert calls[1]["expert_mask"] is not None
+    true = _true_mxfp4(ck)
+    ref = _reference(x, weights, ids, true["w13"], true["w2"], start=start)
+    # MI350X, on these inputs: the stack kernel's error is 1.00-1.03x the served A4W4 path's at 17, 33 and 64 tokens
+    assert _rel(out, ref) < 1.1 * _rel(a4w4, ref), (_rel(out, ref), _rel(a4w4, ref))
 
 
 def _mxfp8_experts(seed):

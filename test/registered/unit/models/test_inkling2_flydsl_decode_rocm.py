@@ -66,7 +66,7 @@ def _layer(ck, flydsl):
         **{k: torch.nn.Parameter(v.clone(), requires_grad=False) for k, v in ck.items()},
         aiter_layout=True, aiter_moe=None, aiter_staged={},
         in_mfma_order=lambda name: False, gate_cap=GATE_CAP, up_cap=UP_CAP, num_global_experts=GLOBAL_EXPERTS,
-        ep_rank=EP_RANK, ep_size=1,
+        ep_rank=EP_RANK, ep_size=1, top_k=8,
     )  # fmt: skip
     with envs.SGLANG_INKLING2_FLYDSL_DECODE.override(flydsl):
         inkling2_moe_hip.prepare_experts(experts)

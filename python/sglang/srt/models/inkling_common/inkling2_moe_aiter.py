@@ -7,9 +7,10 @@ and the result requantized to MXFP4 (e2m1 codes, one e8m0 exponent per 32 values
 FlyDSL weight and scale shuffles; MXFP8 experts keep their values and are regrouped and shuffled for the a8w8
 kernels. Activations are MX-quantized per row (MXFP4 for the NVFP4 layers, A4W4; MXFP8 otherwise), by AITER or, for
 decode batches, by the fused front (inkling2_aiter_front), so the numerics differ from the fake-quantized path in
-inkling2_moe_hip. Every EP rank runs all tokens on its own experts (expert_mask) and the outputs are all-reduced over
-EP in the dtypes of that path, FP32 up to BF16_COMBINE_MIN_TOKENS tokens and bf16 above; AITER's stage 2 already
-writes bf16, so the FP32 sum only avoids rounding between ranks' partial sums.
+inkling2_moe_hip. Every EP rank runs all tokens on its own experts (expert_mask, or ids shifted to them on AITER's
+EMSORT stack kernel) and the outputs are all-reduced over EP in the dtypes of that path, FP32 up to
+BF16_COMBINE_MIN_TOKENS tokens and bf16 above; AITER's stage 2 already writes bf16, so the FP32 sum only avoids
+rounding between ranks' partial sums.
 
 The experts take this path wherever it applies (applies()); the checkpoint then loads in its natural layout (no MFMA
 reorder), since the requantization reads it. A reload stages every expert tensor in checkpoint layout and
@@ -297,6 +298,7 @@ def prepare(experts):
         gate_mode="interleave" if fp8 else "separated", quant_dtype=_quant_dtype(fp8),
     )  # fmt: skip
     front = _front_state(experts, layout)
+    stk = _stk_state(experts, layout)
     for name, (weight, scales) in converted.items():
         getattr(experts, name + "_weight").data.copy_(weight)
         scale = getattr(experts, name + "_scale")
@@ -307,7 +309,7 @@ def prepare(experts):
         w13=layout.w13, w2=layout.w2,
         w13_scale=_scale_view(experts, "w13"), w2_scale=_scale_view(experts, "w2"),
         expert_mask=_expert_mask(experts), gate_mode=layout.gate_mode,
-        quant_dtype=layout.quant_dtype, front=front,
+        quant_dtype=layout.quant_dtype, front=front, stk=stk,
     )  # fmt: skip
     state.flydsl_decode = _flydsl_decode(experts, state)
     return state
@@ -557,15 +559,91 @@ def quantize_input(experts, rows):
     )  # fmt: skip
 
 
+# AITER's one-stage EMSORT stack kernel for MXFP4 experts (ROCm/aiter#9625): it takes the bf16 rows, routes them and
+# MXFP4-quantizes the rows and the SiTUv2 output inside, on the weights and scales prepare() writes. It reads the ids
+# as indices of the experts it is given and skips any id outside [0, local experts), negative ones included; fused_moe
+# refuses an expert mask with bf16 rows on MXFP4 weights. So the ids go in shifted by this rank's first expert (other
+# ranks' experts land outside the range), without a mask. Its SiTUv2 caps are fixed: AITER refuses a one-stage SiTUv2
+# row for other betas.
+STK_KERNEL = "emsort_vs_situv2_16x256_stk"
+STK_TOKENS = (17, 64)
+STK_CAPS = (4.0, 25.0)
+STK_DTYPE = torch.bfloat16  # the kernel's rows (fmoe_bf16_...), unquantized
+
+
+def _stk_state(experts, layout):
+    """The EMSORT stack kernel's key for this layer, or None (today's path: A4W4 for MXFP4 layers, A8W8 for MXFP8
+    layers). An MXFP4 layer with the kernel's caps gets one where AITER resolves the kernel for the layer's top-k and
+    STK_DTYPE rows at every padded token count in STK_TOKENS. The key holds that top-k and dtype, and this rank's first
+    expert; forward() runs only calls with that top-k and dtype on the kernel, so each call resolves as the lookup."""
+    if (
+        layout.gate_mode != "separated"
+        or (experts.gate_cap, experts.up_cap) != STK_CAPS
+    ):
+        return None
+    from aiter import ActivationType, QuantType
+    from aiter.fused_moe import (
+        GateMode,
+        _normalize_mxfp4_activation_params,
+        get_2stage_cfgs,
+        get_inter_dim,
+        get_padded_M,
+    )
+
+    num, model_dim, inter_dim = get_inter_dim(layout.w13.shape, layout.w2.shape)
+    beta, linear_beta, _ = _normalize_mxfp4_activation_params(
+        ActivationType.Situv2, experts.gate_cap, experts.up_cap, None
+    )
+    # fused_moe's own lookup for bf16 rows without a mask; AITER pins differ in which keywords the resolver takes
+    keywords = dict(
+        is_ep=False, has_stage1_bias=False, has_stage2_bias=False, situ_beta=beta, situ_linear_beta=linear_beta,
+        swiglu_limit=None, opus_weights_shuffled=True, gate_up_interleave=None, config_file=None,
+        input_dtype=STK_DTYPE, _has_input_activation_scales=False,
+    )  # fmt: skip
+    accepted = inspect.signature(get_2stage_cfgs).parameters
+    keywords = {key: value for key, value in keywords.items() if key in accepted}
+    buckets = sorted({get_padded_M(t) for t in range(STK_TOKENS[0], STK_TOKENS[1] + 1)})
+    names = {}
+    for bucket in buckets:
+        config = get_2stage_cfgs(
+            bucket, model_dim, inter_dim, num, experts.top_k, STK_DTYPE, STK_DTYPE, layout.quant_dtype,
+            QuantType.per_1x32, True, ActivationType.Situv2, False, 0, 0, True, GateMode(layout.gate_mode),
+            **keywords,
+        )  # fmt: skip
+        stage1 = getattr(config.stage1, "keywords", {}) if config.run_1stage else {}
+        names[bucket] = stage1.get("kernelName", "") or "a two-stage config"
+    if not all(STK_KERNEL in name for name in names.values()):
+        resolved = ", ".join(f"{name} at {bucket}" for bucket, name in names.items())
+        logger.info_once(
+            "Inkling2 MoE: MXFP4 expert layers keep AITER's A4W4 path at %d-%d tokens (AITER resolves %s)",
+            *STK_TOKENS, resolved,
+        )  # fmt: skip
+        return None
+    logger.info_once(
+        "Inkling2 MoE: MXFP4 expert layers at %d-%d tokens run AITER's %s", *STK_TOKENS, STK_KERNEL
+    )  # fmt: skip
+    return SimpleNamespace(
+        start=experts.ep_rank * num, topk=experts.top_k, dtype=STK_DTYPE
+    )
+
+
 def forward(experts, x, weights, ids, combine, *, quantized=None, reduce=True):
     """All tokens' expert output, reduced over EP; combine=False wraps it as combined rows (top_k 0).
     quantized=(q, scale) from quantize_input replaces x (then None): q (T, H / 2) fp4x2 or (T, H) fp8, scale
     (T, H / 32) e8m0, rows unsorted; AITER then only sorts the scales. reduce=False returns this rank's bf16
-    partial sums unreduced, for a caller that reduce-scatters them."""
+    partial sums unreduced, for a caller that reduce-scatters them. Rows of STK_TOKENS tokens run AITER's EMSORT
+    stack kernel where the layer has it and the call's top-k and dtype are its lookup's (_stk_state)."""
     from aiter import ActivationType, QuantType, dtypes
     from aiter.fused_moe import fused_moe
 
     state = experts.aiter_moe
+    stk = state.stk
+    if stk is not None and not (
+        quantized is None
+        and STK_TOKENS[0] <= x.shape[0] <= STK_TOKENS[1]
+        and (ids.shape[1], x.dtype) == (stk.topk, stk.dtype)
+    ):
+        stk = None
     if quantized is None:
         hidden, extra = x.contiguous(), {}
     else:
@@ -580,8 +658,8 @@ def forward(experts, x, weights, ids, combine, *, quantized=None, reduce=True):
         w1=state.w13,
         w2=state.w2,
         topk_weight=weights.float().contiguous(),
-        topk_ids=ids.int().contiguous(),
-        expert_mask=state.expert_mask,
+        topk_ids=ids.int().contiguous() if stk is None else ids.int() - stk.start,
+        expert_mask=state.expert_mask if stk is None else None,
         activation=ActivationType.Situv2,
         quant_type=QuantType.per_1x32,
         w1_scale=state.w13_scale,
@@ -589,7 +667,7 @@ def forward(experts, x, weights, ids, combine, *, quantized=None, reduce=True):
         beta=experts.gate_cap,
         linear_beta=experts.up_cap,
         gate_mode=state.gate_mode,
-        quant_dtype_a=state.quant_dtype,
+        quant_dtype_a=state.quant_dtype if stk is None else stk.dtype,
         **extra,
     )
     if not reduce:
