@@ -45,6 +45,7 @@ from sglang.srt.model_executor.runner_utils.pool import (
     get_or_create_global_graph_memory_pool,
     graph_pool_capture_scope,
     graph_pool_replay_scope,
+    sync_graph_pool_reader_events,
 )
 from sglang.srt.runtime_context import get_parallel
 from sglang.srt.utils.foundry_adapter import get_foundry_adapter
@@ -303,6 +304,7 @@ class FullCudaGraphBackend(BaseGraphBackend):
         return self._outputs[shape_key]
 
     def cleanup(self) -> None:
+        sync_graph_pool_reader_events()
         for graph in self._graphs.values():
             graph.reset()
         self._graphs.clear()

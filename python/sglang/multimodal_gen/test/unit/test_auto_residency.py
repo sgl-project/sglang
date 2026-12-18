@@ -9,17 +9,23 @@ import torch
 import torch.nn as nn
 
 from sglang.multimodal_gen.configs.pipeline_configs.longlive2 import LongLive2T2VConfig
+from sglang.multimodal_gen.configs.quantization.nunchaku import NunchakuSVDQuantArgs
 from sglang.multimodal_gen.configs.sample.sampling_params import SamplingParams
 from sglang.multimodal_gen.configs.task_type import ModelTaskType
+from sglang.multimodal_gen.runtime.managers.memory_managers import auto_residency
 from sglang.multimodal_gen.runtime.managers.memory_managers.auto_residency import (
     ACTIVATION_EXTRAPOLATION_MARGIN,
+    DEFAULT_H2D_BANDWIDTH,
     GIB_BYTES,
+    MAX_LAYERWISE_COMPONENT_TARGETS,
+    MAX_LAYERWISE_PIN_TARGETS,
     MAX_LAYERWISE_POLICY_TARGETS,
     MAX_LAYERWISE_RESIDENT_TARGETS,
     MIN_VRAM_RESERVE_BYTES,
     PAGEABLE_H2D_COST_MULTIPLIER,
     AutoResidencyPlan,
     DefaultWorkload,
+    H2DBandwidth,
     RankResidencyReport,
     ResidencyTarget,
     WarmupMemoryRecord,
@@ -36,6 +42,7 @@ from sglang.multimodal_gen.runtime.managers.memory_managers.auto_residency impor
     estimate_default_workload_timing,
     estimate_layerwise_layer_uses,
     estimate_workload_phase_peaks,
+    measure_h2d_bandwidth,
     measured_failed_workload_phase_peaks,
     plan_auto_residency,
     rank_candidates_by_h2d_savings,
@@ -112,6 +119,16 @@ def _record(
     )
 
 
+def _debug_messages(monkeypatch) -> list[str]:
+    messages: list[str] = []
+    monkeypatch.setattr(
+        auto_residency.logger,
+        "debug",
+        lambda message, *args: messages.append(message % args),
+    )
+    return messages
+
+
 class TestEstimateDefaultWorkloadTiming:
     @staticmethod
     def _timing(record, steps):
@@ -154,6 +171,54 @@ class TestEstimateDefaultWorkloadTiming:
             "text_encoder": ("TextEncodingStage",),
             "transformer": ("DenoisingStage",),
         }
+
+    def test_fits_stage_time_over_two_step_counts(self, monkeypatch):
+        messages = _debug_messages(monkeypatch)
+
+        def record(steps, step_ms=20):
+            stages = {"TextEncodingStage": 100, "CustomStage": 10 + step_ms * steps}
+            return _record(
+                num_inference_steps=steps,
+                total_duration_ms=sum(stages.values()) + 5,
+                stage_duration_ms=stages,
+                phase_active_components={
+                    "0:TextEncodingStage:use:text_encoder": ("text_encoder",),
+                    "1:CustomStage:use:custom_refiner": ("custom_refiner",),
+                },
+            )
+
+        # A cold first request at the same step count gives way to its repeat.
+        records = [record(2, step_ms=200), record(2), record(4)]
+        request_ns, stage_ns, component_stages = estimate_default_workload_timing(
+            records=records,
+            target_units=records[0].workload_units(),
+            target_num_inference_steps=50,
+        )
+
+        # No name or suffix marks CustomStage as repeated; the fit finds it.
+        assert stage_ns == {
+            "TextEncodingStage": 100_000_000,
+            "CustomStage": 1_010_000_000,
+        }
+        assert request_ns == 1_115_000_000
+        assert component_stages == {
+            "text_encoder": ("TextEncodingStage",),
+            "custom_refiner": ("CustomStage",),
+        }
+        assert not messages
+
+    def test_one_step_count_logs_the_ratio_fallback(self, monkeypatch):
+        messages = _debug_messages(monkeypatch)
+        record = _record(
+            num_inference_steps=2,
+            total_duration_ms=1_000,
+            stage_duration_ms={"DenoisingStage": 1_000},
+        )
+
+        _, stage_ns, _ = self._timing(record, 40)
+
+        assert stage_ns == {"DenoisingStage": 20_000_000_000}
+        assert any("two step counts" in message for message in messages)
 
     def test_uses_steady_step_instead_of_scaling_first_step_setup(self):
         record = _record(
@@ -335,6 +400,98 @@ class TestEstimateDefaultWorkloadTiming:
         assert transformer_ns > 400_000_000
         assert cold_ns < 0
 
+    @pytest.mark.parametrize(
+        "pinned_gib_per_second,expected_ns", [(24, 250_000_000), (12, 500_000_000)]
+    )
+    def test_savings_convert_bytes_at_the_measured_pinned_rate(
+        self, pinned_gib_per_second, expected_ns
+    ):
+        (savings_ns,) = self._savings(
+            [_candidate("text_encoder", weight_gib=6)],
+            request_ns=0,
+            stage_ns={},
+            component_stages={},
+            h2d_bandwidth=H2DBandwidth(
+                pinned_bytes_per_second=pinned_gib_per_second * GIB_BYTES
+            ),
+        )
+        assert savings_ns == expected_ns
+
+
+class _FixedClock:
+    """Hands out `perf_counter` readings from a list, so timings are fixed."""
+
+    def __init__(self, readings):
+        self._readings = iter(readings)
+
+    def perf_counter(self):
+        return next(self._readings)
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="needs a CUDA device")
+def test_measure_h2d_bandwidth_reports_rates_it_timed():
+    """The probe must report what it timed, not the fallback constants.
+
+    Positive rates alone cannot tell those apart: the fallbacks are 24 and
+    8 GiB/s, so a probe that timed nothing and returned `H2DBandwidth()`
+    would pass. A median of timed copies never lands on either constant.
+    The range spans PCIe 3 to NVLink-C2C, so it catches a unit slip rather
+    than a slow machine; how the two rates compare is not asserted here,
+    since that is the hardware's business.
+    """
+    bandwidth = measure_h2d_bandwidth(num_bytes=16 * 1024**2, repeats=2)
+
+    assert bandwidth != DEFAULT_H2D_BANDWIDTH
+    for rate in (
+        bandwidth.pinned_bytes_per_second,
+        bandwidth.pageable_bytes_per_second,
+    ):
+        assert GIB_BYTES < rate < 2000 * GIB_BYTES
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="needs a CUDA device")
+def test_measure_h2d_bandwidth_divides_the_bytes_by_the_time_it_measured(monkeypatch):
+    """Fixed timings, so this pins the arithmetic and not the hardware.
+
+    Pinned copies are the faster kind, but one of them can lose a scheduling
+    race on a shared runner, so the order they come out in is not something
+    to assert against a live machine.
+    """
+    num_bytes = 4 * 1024**2
+    monkeypatch.setattr(
+        auto_residency,
+        "time",
+        _FixedClock([0.0, 0.001, 0.0, 0.001, 0.0, 0.004, 0.0, 0.004]),
+    )
+
+    bandwidth = measure_h2d_bandwidth(num_bytes=num_bytes, repeats=2)
+
+    assert bandwidth.pinned_bytes_per_second == num_bytes / 0.001
+    assert bandwidth.pageable_bytes_per_second == num_bytes / 0.004
+    assert bandwidth.pageable_cost_multiplier() == 4
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="needs a CUDA device")
+def test_measure_h2d_bandwidth_copies_from_each_kind_of_host_buffer(monkeypatch):
+    """One warmup and two timed copies per kind, host to device each time.
+
+    The rates alone cannot show which buffer a copy read or which way it
+    went, so a probe that timed one kind twice, or timed a copy that never
+    crossed the bus, would read as an ordinary slow machine.
+    """
+    copies = []
+    copy_ = torch.Tensor.copy_
+
+    def record(self, source, *args, **kwargs):
+        copies.append((source.is_pinned(), self.device.type))
+        return copy_(self, source, *args, **kwargs)
+
+    monkeypatch.setattr(torch.Tensor, "copy_", record)
+
+    measure_h2d_bandwidth(num_bytes=4 * 1024**2, repeats=2)
+
+    assert copies == [(True, "cuda")] * 3 + [(False, "cuda")] * 3
+
 
 class TestEstimateLayerwiseLayerUses:
     @staticmethod
@@ -406,6 +563,170 @@ class TestEstimateLayerwiseLayerUses:
         # one untracked one-shot call + 50 shape calls + 30 paint calls
         assert uses["transformer"]["blocks"] == (81, 81)
         assert uses["transformer"]["one_shot"] == (2, 2)
+
+    def test_fits_calls_over_two_step_counts_at_one_shape(self, monkeypatch):
+        messages = _debug_messages(monkeypatch)
+        records = [
+            _record(
+                num_inference_steps=steps,
+                layerwise_layer_uses={
+                    "custom_refiner": {"blocks": (2 * steps + 1,), "head": (1,)}
+                },
+            )
+            for steps in (2, 4)
+        ]
+
+        uses = estimate_layerwise_layer_uses(
+            records=records,
+            target_units=records[0].workload_units(),
+            target_num_inference_steps=50,
+        )
+
+        # No DiT name or stage counts: the two points alone give c(N) = 2N + 1.
+        assert uses["custom_refiner"] == {"blocks": (101,), "head": (1,)}
+        assert not messages
+
+    def test_largest_shape_at_one_step_count_logs_the_ratio_fallback(self, monkeypatch):
+        messages = _debug_messages(monkeypatch)
+        records = [
+            _record(
+                width=1280,
+                num_inference_steps=2,
+                layerwise_layer_uses={"transformer": {"blocks": (6,)}},
+            ),
+            *(
+                _record(
+                    num_inference_steps=steps,
+                    layerwise_layer_uses={"transformer": {"blocks": (2 * steps,)}},
+                )
+                for steps in (2, 4)
+            ),
+        ]
+
+        uses = estimate_layerwise_layer_uses(
+            records=records, target_units=None, target_num_inference_steps=10
+        )
+
+        # The smaller shape's fit (20 calls) does not stand in for the largest.
+        assert uses["transformer"]["blocks"] == (30,)
+        assert any("transformer.blocks" in message for message in messages)
+
+
+def _single_step_count_records():
+    phases = {
+        "0:TextEncodingStage:use:text_encoder": ("text_encoder",),
+        "1:DenoisingStage:use:transformer": ("transformer",),
+    }
+    return [
+        # Warm and cold requests at the largest shape, both at 2 steps.
+        _record(
+            num_inference_steps=2,
+            total_duration_ms=1_200,
+            stage_duration_ms={"TextEncodingStage": 100, "DenoisingStage": 1_000},
+            step_duration_ms=(600, 200),
+            phase_active_components=phases,
+            layerwise_layer_uses={
+                "transformer": {"blocks": (6, 6), "token_refiner": (1, 1)},
+                "custom_refiner": {"blocks": (4,)},
+            },
+        ),
+        _record(
+            num_inference_steps=2,
+            total_duration_ms=3_000,
+            stage_duration_ms={"TextEncodingStage": 400, "DenoisingStage": 2_500},
+            phase_active_components=phases,
+            layerwise_layer_uses={
+                "transformer": {"blocks": (7, 6), "token_refiner": (1, 1)}
+            },
+        ),
+        # A smaller shape at 4 steps with declared per-stage iterations.
+        _record(
+            width=512,
+            height=512,
+            num_frames=1,
+            num_inference_steps=4,
+            total_duration_ms=500,
+            stage_duration_ms={"PaintStage": 300, "DecodingStage": 100},
+            stage_iterations={"PaintStage": (4, 30)},
+            phase_used_components={"0:PaintStage:use:paint_dit": ("paint_dit",)},
+            layerwise_layer_uses={"paint_dit": {"blocks": (9, 9), "head": (2, 2)}},
+            layerwise_layer_uses_by_stage={
+                "PaintStage": {"paint_dit": {"blocks": (4, 4), "head": (1, 1)}}
+            },
+        ),
+    ]
+
+
+_MAIN_TIMING_AT = {
+    50: (
+        63_000_000_000,
+        {"TextEncodingStage": 400_000_000, "DenoisingStage": 62_500_000_000},
+    ),
+    8: (
+        10_500_000_000,
+        {"TextEncodingStage": 400_000_000, "DenoisingStage": 10_000_000_000},
+    ),
+}
+
+
+@pytest.mark.parametrize(
+    "target_units,steps,expected_uses",
+    [
+        (
+            None,
+            50,
+            {
+                "transformer": {"blocks": (175, 150), "token_refiner": (1, 1)},
+                "custom_refiner": {"blocks": (4,)},
+                "paint_dit": {"blocks": (35, 35), "head": (2, 2)},
+            },
+        ),
+        (
+            832 * 480 * 17,
+            8,
+            {
+                "transformer": {"blocks": (28, 24), "token_refiner": (1, 1)},
+                "custom_refiner": {"blocks": (4,)},
+            },
+        ),
+    ],
+)
+def test_one_step_count_per_shape_matches_the_ratio_scaling_on_main(
+    target_units, steps, expected_uses
+):
+    """Expected values are origin/main's output before the step-count fit.
+
+    Runtime re-planning only has ordinary warmups, one step count per shape,
+    so this path must stay bit-identical. These estimates therefore still
+    pass against main; the debug log that marks the fallback is a separate
+    test, so that this one keeps saying only "nothing moved".
+    """
+    records = _single_step_count_records()
+    kwargs = dict(
+        records=records, target_units=target_units, target_num_inference_steps=steps
+    )
+
+    uses = estimate_layerwise_layer_uses(**kwargs)
+    request_ns, stage_ns, component_stages = estimate_default_workload_timing(**kwargs)
+
+    assert uses == expected_uses
+    assert (request_ns, stage_ns) == _MAIN_TIMING_AT[steps]
+    assert component_stages == {
+        "text_encoder": ("TextEncodingStage",),
+        "transformer": ("DenoisingStage",),
+    }
+
+
+def test_one_step_count_per_shape_logs_the_fallback_once_per_estimator(monkeypatch):
+    """Both estimators say they fell back, which main does not do."""
+    messages = _debug_messages(monkeypatch)
+    records = _single_step_count_records()
+    kwargs = dict(records=records, target_units=None, target_num_inference_steps=50)
+
+    estimate_layerwise_layer_uses(**kwargs)
+    estimate_default_workload_timing(**kwargs)
+
+    assert sum("two step counts" in message for message in messages) == 2
 
 
 class TestEstimateDefaultWorkloadPeak:
@@ -813,6 +1134,8 @@ def _report(
     budget_gib: float = 100,
     estimated_gib: float | None = 50,
     planning_headroom_correction_gib: int = 0,
+    peak_allocation_limit_gib: float | None = None,
+    phase_allocation_limits_gib: dict[str, float] | None = None,
     observed_reserved_gib: float = 0,
     candidates: list[ResidencyTarget] | None = None,
     skip_reason: str | None = None,
@@ -844,6 +1167,15 @@ def _report(
         planning_headroom_correction_bytes=(
             planning_headroom_correction_gib * GIB_BYTES
         ),
+        peak_allocation_limit_bytes=(
+            None
+            if peak_allocation_limit_gib is None
+            else int(peak_allocation_limit_gib * GIB_BYTES)
+        ),
+        phase_allocation_limit_bytes={
+            name: int(value * GIB_BYTES)
+            for name, value in (phase_allocation_limits_gib or {}).items()
+        },
         target_workload_measured=target_workload_measured,
         observed_reserved_bytes=observed_reserved_gib * GIB_BYTES,
         estimated_peak_bytes_by_phase={
@@ -981,6 +1313,144 @@ class TestResolveMeasuredDefaultWorkload:
 
 
 class TestPlanAutoResidency:
+    def test_smaller_phase_with_tighter_frozen_limit_remains_binding(self):
+        plan = plan_auto_residency(
+            reports=[
+                _report(
+                    budget_gib=180,
+                    estimated_gib=50,
+                    peak_allocation_limit_gib=50,
+                    phase_allocation_limits_gib={"encode": 50, "wide": 30, "tight": 20},
+                    phase_peaks_gib={"encode": 50, "wide": 29, "tight": 20},
+                    phase_components={
+                        "encode": ("encoder",),
+                        "wide": ("transformer",),
+                        "tight": ("transformer",),
+                    },
+                    candidates=[_candidate("encoder", weight_gib=1)],
+                )
+            ]
+        )
+        assert not plan.changes
+        assert plan.resource_budget_bytes["gpu:rank0:tight"] == 0
+
+    @pytest.mark.parametrize("suffix", ["", ":layout:0"])
+    def test_encoding_headroom_cannot_increase_a_cached_denoising_request(self, suffix):
+        plan = plan_auto_residency(
+            reports=[
+                _report(
+                    budget_gib=180,
+                    estimated_gib=30,
+                    peak_allocation_limit_gib=30,
+                    phase_allocation_limits_gib={"denoise": 20, "encode": 30},
+                    phase_peaks_gib={f"denoise{suffix}": 20, "encode": 30},
+                    phase_components={
+                        f"denoise{suffix}": ("transformer",),
+                        "encode": ("encoder",),
+                    },
+                    candidates=[_candidate("encoder", weight_gib=5)],
+                )
+            ]
+        )
+        assert not plan.changes
+
+    @pytest.mark.parametrize(
+        "report,expected_gib",
+        [
+            # A phase limit binds below the global allocation limit.
+            *(
+                (
+                    dict(
+                        estimated_gib=30,
+                        peak_allocation_limit_gib=30,
+                        phase_allocation_limits_gib={"denoise": 20},
+                        phase_peaks_gib={f"denoise{suffix}": 25},
+                    ),
+                    5,
+                )
+                for suffix in ("", ":layout:0")
+            ),
+            # The allocated limit is checked apart from the reserved pool.
+            *(
+                (
+                    dict(
+                        estimated_gib=allocated_gib,
+                        peak_allocation_limit_gib=20,
+                        observed_reserved_gib=30,
+                        target_workload_measured=True,
+                    ),
+                    expected_gib,
+                )
+                for allocated_gib, expected_gib in ((20, 0), (21, 1))
+            ),
+        ],
+    )
+    def test_validation_enforces_allocation_limits(self, report, expected_gib):
+        shortfall = current_placement_reserve_shortfall_bytes(
+            [_report(budget_gib=180, **report)]
+        )
+        assert shortfall == expected_gib * GIB_BYTES
+
+    @pytest.mark.parametrize(
+        "peak_gib,limit_gib,expected", [(30, 30, False), (20, 30, True)]
+    )
+    def test_allocated_peak_budget_limits_resident_promotions(
+        self, peak_gib, limit_gib, expected
+    ):
+        plan = plan_auto_residency(
+            reports=[
+                _report(
+                    budget_gib=180,
+                    estimated_gib=limit_gib,
+                    peak_allocation_limit_gib=limit_gib,
+                    phase_peaks_gib={"denoise": peak_gib, "encode": limit_gib},
+                    phase_components={
+                        "denoise": ("transformer",),
+                        "encode": ("encoder",),
+                    },
+                    candidates=[_candidate("encoder", weight_gib=5)],
+                )
+            ]
+        )
+        assert bool(plan.changes) is expected
+
+    def test_allocated_peak_budget_must_fit_every_rank(self):
+        plan = plan_auto_residency(
+            reports=[
+                _report(
+                    rank=rank,
+                    budget_gib=180,
+                    estimated_gib=peak,
+                    peak_allocation_limit_gib=30,
+                    candidates=[_candidate("encoder", weight_gib=5)],
+                )
+                for rank, peak in [(0, 10), (1, 30)]
+            ]
+        )
+        assert not plan.changes
+
+    def test_allocated_peak_budget_also_limits_materialization(self):
+        candidate = ResidencyTarget(
+            component_name="encoder",
+            residency_mode=COMPONENT_OFFLOAD,
+            target_residency_mode=RESIDENT,
+            target_resident_weight_bytes=5 * GIB_BYTES,
+            h2d_bytes_per_request=5 * GIB_BYTES,
+            device_transition_delta_bytes=5 * GIB_BYTES,
+        )
+        plan = plan_auto_residency(
+            reports=[
+                _report(
+                    budget_gib=180,
+                    estimated_gib=10,
+                    peak_allocation_limit_gib=20,
+                    device_transition_allocated_gib=19,
+                    candidates=[candidate],
+                )
+            ]
+        )
+        assert not plan.changes
+
     def test_rank_skip_reason_propagates(self):
         plan = plan_auto_residency(
             reports=[_report(), _report(rank=1, skip_reason="no measurements")]
@@ -2423,6 +2893,17 @@ class _FakeLazyLayerwiseDit(LayerwiseOffloadableModuleMixin, nn.Module):
         self.layerwise_offload_managers = [_FakeLayerwiseManager(tensors)]
 
 
+class _UnevenLazyLayerwiseDit(_FakeLazyLayerwiseDit):
+    """Lazy layerwise component whose layers differ in size."""
+
+    def __init__(self, num_layers: int):
+        nn.Module.__init__(self)
+        self.layers = nn.ModuleList(
+            nn.Linear(4, 4 + index) for index in range(num_layers)
+        )
+        self.layerwise_offload_managers = []
+
+
 def _manager(num_layers: int, prefix: str = "layers", **kwargs):
     return _FakeLayerwiseManager(
         {f"{prefix}.{index}.w": torch.zeros(16) for index in range(num_layers)},
@@ -2751,6 +3232,56 @@ class TestCollectResidencyTargets:
             and candidate.target_layerwise_resident_layers == (1,)
             for candidate in candidates
         )
+
+    @pytest.mark.parametrize("pageable_gib_per_second,multiplier", [(8, 3), (4, 6)])
+    def test_pageable_transfer_cost_follows_measured_bandwidth(
+        self, pageable_gib_per_second, multiplier
+    ):
+        dit = _FakeLayerwiseDit(
+            [_FakeLayerwiseManager({"layers.0.w": torch.zeros(1024)})]
+        )
+        candidates = self._collect(
+            "transformer",
+            dit,
+            LAYERWISE_OFFLOAD,
+            h2d_bandwidth=H2DBandwidth(
+                pinned_bytes_per_second=24 * GIB_BYTES,
+                pageable_bytes_per_second=pageable_gib_per_second * GIB_BYTES,
+            ),
+        )
+        resident = next(c for c in candidates if c.permanent_residency)
+        # All-pageable layers re-stream every step at the measured cost ratio.
+        assert resident.h2d_bytes_per_request == (
+            resident.target_resident_weight_bytes * 10 * multiplier
+        )
+
+    def test_lazy_layerwise_frontier_stays_bounded_for_uneven_layers(self):
+        """Layers of unequal size each form their own HostPin group.
+
+        The pin frontier grows by a factor per group. Without the configured
+        frontier's per-layout budget one layout here keeps 340 pin states, and
+        LTX-2's search outlasted the startup deadline.
+        """
+        candidates = self._collect(
+            "transformer",
+            _UnevenLazyLayerwiseDit(num_layers=14),
+            COMPONENT_OFFLOAD,
+            layerwise_tuning_of=_tuning(0.0),
+        )
+
+        layerwise = _targets_of(candidates, LAYERWISE_OFFLOAD)
+        assert layerwise
+        assert len(candidates) <= MAX_LAYERWISE_COMPONENT_TARGETS
+        pin_states: dict[tuple, set] = {}
+        for candidate in layerwise:
+            layout = (
+                candidate.target_layerwise_resident_layers,
+                candidate.target_layerwise_residency_policies,
+            )
+            pin_states.setdefault(layout, set()).add(
+                candidate.target_layerwise_pinned_layers
+            )
+        assert max(map(len, pin_states.values())) <= MAX_LAYERWISE_PIN_TARGETS
 
     def test_mechanism_mismatch_is_not_a_candidate(self):
         # A module the compile window manages layerwise while its configured
@@ -3639,6 +4170,31 @@ class TestAutoResidencySkipReason:
         monkeypatch.setattr(current_platform, "is_cuda", lambda: True)
         reason = self._skip_reason(self._base_args(**overrides))
         assert reason == PLANNER_UNAVAILABLE
+
+    @pytest.mark.parametrize(
+        "overrides, fixed",
+        [
+            ({"quantization": "fp8"}, {"transformer", "transformer_2"}),
+            ({"component_quantizations": {"image_encoder": "fp8"}}, {"image_encoder"}),
+            ({"transformer_weights_path": "/x.safetensors"}, set()),
+            ({"direct_gpu_weight_loading": True}, {"transformer", "transformer_2"}),
+            ({"nunchaku_config": SimpleNamespace()}, {"transformer", "transformer_2"}),
+            ({"nunchaku_config": NunchakuSVDQuantArgs()}, set()),
+            (
+                {"ltx2_two_stage_device_mode": "original"},
+                {"transformer", "transformer_2"},
+            ),
+            ({"ltx2_two_stage_device_mode": "resident"}, set()),
+        ],
+    )
+    def test_fixed_loading_components_are_excluded_individually(self, overrides, fixed):
+        from sglang.multimodal_gen.runtime.server_args.auto_tune import (
+            fixed_loading_residency_components,
+        )
+
+        names = ("transformer", "transformer_2", "image_encoder", "vae")
+        args = self._base_args(**overrides)
+        assert fixed_loading_residency_components(args, names) == fixed
 
     def test_cache_dit_excluded(self, monkeypatch):
         monkeypatch.delenv("SGLANG_DIFFUSION_DISABLE_AUTO_RESIDENCY", raising=False)
