@@ -227,10 +227,11 @@ class MooncakeTransferEngine(KVTransferEngine):
             # Default is "rdma"; set MOONCAKE_PROTOCOL=efa on AWS EFA hardware.
             protocol = envs.MOONCAKE_PROTOCOL.get()
 
-        def initialize_engine():
-            # Ascend Direct reads the device context of the deadline thread.
-            if use_ascend_transfer and is_npu():
-                get_device_module().set_device(self.gpu_id)
+        def _initialize() -> int:
+            from sglang.srt.disaggregation.common.utils import bind_thread_to_device
+
+            # run_with_deadline runs this on a new thread, which defaults to device 0.
+            bind_thread_to_device(self.gpu_id)
             return self.engine.initialize(
                 hostname,
                 "P2PHANDSHAKE",
@@ -239,7 +240,7 @@ class MooncakeTransferEngine(KVTransferEngine):
             )
 
         ret_value = run_with_deadline(
-            initialize_engine,
+            _initialize,
             timeout_s=envs.SGLANG_DISAGGREGATION_ENGINE_INIT_TIMEOUT.get(),
             what=f"Mooncake TransferEngine.initialize({hostname!r}, {protocol!r}, {device_name!r})",
         )
