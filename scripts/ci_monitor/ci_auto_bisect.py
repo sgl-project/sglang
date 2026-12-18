@@ -713,10 +713,11 @@ def extract_error_identifiers(error_signature: str, limit: int = 3) -> List[str]
 def get_pickaxe_commits(
     first_sha: str, last_sha: str, identifiers: List[str], last_pass_sha: str = ""
 ) -> Dict[str, List[str]]:
-    """Commits in range that add or remove each identifier (git log -S)."""
+    """Commits up to the first failure that add or remove each identifier (git log -S)."""
     if not first_sha or not last_sha or not identifiers:
         return {}
-    spec = _range_specs(first_sha, last_sha, last_pass_sha)[0]
+    # Ends at first_sha: a commit that landed after the first failure cannot have caused it.
+    spec = _range_specs(first_sha, first_sha, last_pass_sha)[0]
     hits: Dict[str, List[str]] = {}
     for ident in identifiers:
         try:
@@ -750,15 +751,18 @@ def apply_pickaxe_culprit(parsed: dict, pickaxe: Dict[str, List[str]]) -> dict:
     claimed = str(parsed.get("suspected_commit") or "")
     if claimed and (sha.startswith(claimed) or claimed.startswith(sha)):
         return {**parsed, "confidence": "high"}
-    note = f"Only {sha} adds or removes {', '.join(pickaxe)} in range"
+    idents = ", ".join(pickaxe)
+    note = f"Only {sha} adds or removes {idents} in range"
     if claimed:
         note += f" (Claude suspected {claimed})"
+    ref = f"{sha} (#{pr})" if pr else sha
     return {
         **parsed,
         "suspected_commit": sha,
         "suspected_pr": pr,
         "confidence": "high",
         "evidence_summary": f"{note}. {parsed.get('evidence_summary', '')}".strip(),
+        "recommended_fix": f"Fix or revert {ref}, the only commit in range that adds or removes {idents}.",
     }
 
 

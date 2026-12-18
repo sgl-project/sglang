@@ -242,6 +242,8 @@ class TestPickaxeCulprit(unittest.TestCase):
         self.assertEqual(out["suspected_pr"], 56577)
         self.assertEqual(out["confidence"], "high")
         self.assertIn("Claude suspected 0353a669", out["evidence_summary"])
+        self.assertNotIn("0353a669", out["recommended_fix"])
+        self.assertIn("67f95eeeb5 (#56577)", out["recommended_fix"])
 
     def test_agreeing_verdict_is_kept(self):
         out = bisect.apply_pickaxe_culprit(
@@ -259,6 +261,17 @@ class TestPickaxeCulprit(unittest.TestCase):
     def test_non_regression_verdict_is_kept(self):
         parsed = self._parsed(classification="flaky_test", suspected_commit=None)
         self.assertEqual(bisect.apply_pickaxe_culprit(parsed, self.PICKAXE), parsed)
+
+    def test_pickaxe_range_ends_at_first_failure(self):
+        with (
+            unittest.mock.patch.object(bisect, "resolve_sha", side_effect=lambda s: s),
+            unittest.mock.patch.object(bisect, "_git") as git,
+        ):
+            git.return_value = unittest.mock.Mock(returncode=0, stdout="")
+            bisect.get_pickaxe_commits("first", "last", ["some_name"], "pass")
+            bisect.get_pickaxe_commits("first", "last", ["some_name"])
+        specs = [c.args[0][-1] for c in git.call_args_list]
+        self.assertEqual(specs, ["pass..first", "first~1..first"])
 
     def test_same_commit_under_two_identifiers_is_unique(self):
         line = "cccc333 change (#3)"
