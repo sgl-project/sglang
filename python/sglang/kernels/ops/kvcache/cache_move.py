@@ -69,7 +69,7 @@ def set_kv_buffer_prefix_valid_tiled(
 
 
 @triton.jit
-def _saturate_to_fp8_range(val, FP8_MAX: tl.constexpr, DTYPE: tl.constexpr):
+def tl_saturate_to_fp8_range(val, FP8_MAX: tl.constexpr, DTYPE: tl.constexpr):
     """Clamp into the FP8 range, leaving NaN untouched.
 
     Mirrors ``saturate_to_fp8_range`` on the eager side. Comparisons against
@@ -147,7 +147,7 @@ def set_kv_buffer_prefix_valid_tiled_fp8(
         # Eager host-scalar division multiplies by a rounded FP32 reciprocal.
         k_val = k_val * tl.div_rn(1.0, k_scale)
     k_val = k_val.to(src_k_ptr.dtype.element_ty)
-    k_val = _saturate_to_fp8_range(k_val, FP8_MAX, src_k_ptr.dtype.element_ty)
+    k_val = tl_saturate_to_fp8_range(k_val, FP8_MAX, src_k_ptr.dtype.element_ty)
     k_val = k_val.to(dst_k_ptr.dtype.element_ty)
 
     v_val = tl.load(src_v_row_ptr, mask=mask_elem, other=0).to(tl.float32)
@@ -157,7 +157,7 @@ def set_kv_buffer_prefix_valid_tiled_fp8(
     else:
         v_val = v_val * tl.div_rn(1.0, v_scale)
     v_val = v_val.to(src_v_ptr.dtype.element_ty)
-    v_val = _saturate_to_fp8_range(v_val, FP8_MAX, src_v_ptr.dtype.element_ty)
+    v_val = tl_saturate_to_fp8_range(v_val, FP8_MAX, src_v_ptr.dtype.element_ty)
     v_val = v_val.to(dst_v_ptr.dtype.element_ty)
 
     tl.store(dst_k_row_ptr, k_val, mask=mask_elem)

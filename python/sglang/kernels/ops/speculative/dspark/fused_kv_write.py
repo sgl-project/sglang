@@ -4,7 +4,7 @@ import torch
 import triton
 import triton.language as tl
 
-from sglang.kernels.ops.kvcache.cache_move import _saturate_to_fp8_range
+from sglang.kernels.ops.kvcache.cache_move import tl_saturate_to_fp8_range
 
 _TORCH_TO_TL_DST_DTYPE = {
     torch.bfloat16: tl.bfloat16,
@@ -43,7 +43,7 @@ def _quantize_bf16_to_fp8(
     else:
         val = val * tl.div_rn(1.0, scale)
     val = val.to(tl.bfloat16)
-    val = _saturate_to_fp8_range(val, FP8_MAX, tl.bfloat16)
+    val = tl_saturate_to_fp8_range(val, FP8_MAX, tl.bfloat16)
     return val.to(DST_DTYPE)
 
 
@@ -183,6 +183,10 @@ def fused_kv_norm_rope_write(
     rotary_dim (default head_dim) rotates only the leading dims; the rest are
     normed and stored unrotated. k_norm_weights are the multipliers the norm
     applies, so a Gemma (1 + w) norm passes 1 + w.
+
+    An FP8 kv_cache_dtype divides K/V by the per-layer float32 k_scales /
+    v_scales [num_layers] and saturates like set_kv_buffer_prefix_valid_tiled_fp8;
+    *_scale_is_tensor selects that kernel's rounding for a device-tensor scale.
     """
     T = kv.shape[0]
     if T == 0:
@@ -195,6 +199,7 @@ def fused_kv_norm_rope_write(
     is_fp8 = kv_cache_dtype != torch.bfloat16
     if not is_fp8:
         fp8_max = 0.0
+        # The kernel reads the scale pointers only when IS_FP8; any device tensor fills the slot.
         k_scales_arg = kv
         v_scales_arg = kv
     else:
@@ -202,11 +207,16 @@ def fused_kv_norm_rope_write(
             raise ValueError(
                 "FP8 fused_kv_norm_rope_write requires k_scales and v_scales."
             )
-        if k_scales.numel() != num_layers or v_scales.numel() != num_layers:
-            raise ValueError(
-                f"k_scales/v_scales must have {num_layers} entries, got "
-                f"{k_scales.numel()} and {v_scales.numel()}."
-            )
+        for name, scales in (("k_scales", k_scales), ("v_scales", v_scales)):
+            if scales.dtype != torch.float32 or scales.device != kv.device:
+                raise ValueError(
+                    f"{name} must be float32 on {kv.device}, got "
+                    f"{scales.dtype} on {scales.device}."
+                )
+            if scales.numel() != num_layers:
+                raise ValueError(
+                    f"{name} must have {num_layers} entries, got {scales.numel()}."
+                )
         fp8_max = float(torch.finfo(kv_cache_dtype).max)
         k_scales_arg = k_scales.contiguous()
         v_scales_arg = v_scales.contiguous()

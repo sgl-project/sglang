@@ -10,6 +10,9 @@ import torch.nn.functional as F
 from torch import nn
 
 from sglang.kernels.ops.memory.ptr_table import make_ptr_table
+from sglang.kernels.ops.speculative.dspark.fused_kv_write import (
+    supports_fused_kv_write_dtype,
+)
 from sglang.srt.distributed.communication_op import tensor_model_parallel_all_gather
 from sglang.srt.distributed.device_communicators.triton_symm_mem_ag import (
     MultimemAllGatherer,
@@ -23,7 +26,13 @@ from sglang.srt.layers.quantization.unquant import (
     sm12x_bf16_lm_head,
     sm12x_bf16_lm_head_applies,
 )
-from sglang.srt.mem_cache.memory_pool import KVWriteLoc, layer_window_locs
+from sglang.srt.mem_cache.kv.layout.mha import MHAView
+from sglang.srt.mem_cache.memory_pool import (
+    KVWriteLoc,
+    MHATokenToKVPool,
+    layer_scale_to_float,
+    layer_window_locs,
+)
 from sglang.srt.model_loader.weight_utils import default_weight_loader
 from sglang.srt.models.dflash import (
     DFlashAttention,
@@ -137,6 +146,80 @@ class FusedKvWriteBundle(msgspec.Struct, frozen=True):
     v_scales: Optional[torch.Tensor] = None
     k_scale_is_tensor: bool = False
     v_scale_is_tensor: bool = False
+
+
+class _Fp8LayerScales(msgspec.Struct, frozen=True):
+    k: float
+    v: float
+    k_on_device: bool
+    v_on_device: bool
+
+
+def _fused_kv_buffer_dtype(
+    k_buf: torch.Tensor, v_buf: torch.Tensor, *, num_heads: int, head_dim: int
+) -> Optional[torch.dtype]:
+    """Shared K/V dtype when both buffers fit the fused kernel's [loc, head, dim] store."""
+    if k_buf.dtype != v_buf.dtype:
+        return None
+    for buf in (k_buf, v_buf):
+        if not supports_fused_kv_write_dtype(buf.dtype, buf.device):
+            return None
+        if buf.shape[1:] != (num_heads, head_dim):
+            return None
+        if buf.stride(1) != head_dim or buf.stride(2) != 1:
+            return None
+    return k_buf.dtype
+
+
+def _is_plain_fp8_view(view) -> bool:
+    # MXFP8 and quantized KV pools keep per-block scale sidecars the fused kernel cannot write.
+    if isinstance(view, MHAView):
+        return not (view.is_mxfp8 or view.is_quantized_kv_cache)
+    return type(view) is MHATokenToKVPool and not view.is_quantized_kv_cache
+
+
+def _fused_fp8_layer_scales(radix_attn) -> Optional[_Fp8LayerScales]:
+    """Host K/V scales of one layer; None when a scale has no host-side value."""
+    k_scale, v_scale = radix_attn.k_scale, radix_attn.v_scale
+    k = (
+        1.0
+        if k_scale is None
+        else layer_scale_to_float(k_scale, radix_attn.k_scale_float)
+    )
+    v = (
+        1.0
+        if v_scale is None
+        else layer_scale_to_float(v_scale, radix_attn.v_scale_float)
+    )
+    if k is None or v is None:
+        return None
+    return _Fp8LayerScales(
+        k=k,
+        v=v,
+        k_on_device=isinstance(k_scale, torch.Tensor) and k_scale.is_cuda,
+        v_on_device=isinstance(v_scale, torch.Tensor) and v_scale.is_cuda,
+    )
+
+
+def _fp8_bundle_scale_fields(
+    scales: list[_Fp8LayerScales], *, device: torch.device
+) -> Optional[dict]:
+    """FusedKvWriteBundle scale fields; None when layers mix host and device scales."""
+    # One launch covers every layer, so the scale rounding mode must be uniform.
+    k_on_device = {s.k_on_device for s in scales}
+    v_on_device = {s.v_on_device for s in scales}
+    if len(k_on_device) != 1 or len(v_on_device) != 1:
+        return None
+    return dict(
+        k_scales=torch.tensor(
+            [s.k for s in scales], dtype=torch.float32, device=device
+        ),
+        v_scales=torch.tensor(
+            [s.v for s in scales], dtype=torch.float32, device=device
+        ),
+        k_scale_is_tensor=k_on_device.pop(),
+        v_scale_is_tensor=v_on_device.pop(),
+    )
 
 
 # DSpark confidence is a per-token score that must stay in [0, 1].
@@ -900,20 +983,8 @@ class DSparkDraftMixin:
             return None
         eps = attn0.k_norm.variance_epsilon
         kv_cache_dtype: Optional[torch.dtype] = None
-        k_scale_vals: list[float] = []
-        v_scale_vals: list[float] = []
-        k_scale_is_tensor: Optional[bool] = None
-        v_scale_is_tensor: Optional[bool] = None
+        fp8_scales: list[_Fp8LayerScales] = []
         meta_rows = []
-        from sglang.kernels.ops.speculative.dspark.fused_kv_write import (
-            supports_fused_kv_write_dtype,
-        )
-        from sglang.srt.mem_cache.kv.layout.mha import MHAView
-        from sglang.srt.mem_cache.memory_pool import (
-            MHATokenToKVPool,
-            _resolve_fused_scale,
-        )
-
         for layer in layers:
             attn = layer.self_attn
             if attn.head_dim != head_dim or attn.kv_size != kv_size:
@@ -929,72 +1000,35 @@ class DSparkDraftMixin:
                 return None
             if attn.k_norm.variance_epsilon != eps:
                 return None
-            layer_route = pool.layer_router.layer(attn.attn.layer_id)
-            view = layer_route.view
             k_buf = pool.layer_router.read(attn.attn.layer_id).key()
             v_buf = pool.layer_router.read(attn.attn.layer_id).value()
-            nh = kv_size // head_dim
-            for buf in (k_buf, v_buf):
-                if not supports_fused_kv_write_dtype(buf.dtype, buf.device):
-                    return None
-                if kv_cache_dtype is None:
-                    kv_cache_dtype = buf.dtype
-                elif buf.dtype != kv_cache_dtype:
-                    return None
-                if buf.shape[1:] != (nh, head_dim):
-                    return None
-                if buf.stride(1) != head_dim or buf.stride(2) != 1:
-                    return None
+            buf_dtype = _fused_kv_buffer_dtype(
+                k_buf, v_buf, num_heads=kv_size // head_dim, head_dim=head_dim
+            )
+            if buf_dtype is None or kv_cache_dtype not in (None, buf_dtype):
+                return None
+            kv_cache_dtype = buf_dtype
+            # A bf16 pool stores K/V unscaled (set_kv_buffer applies k/v scales
+            # only when quantizing), so layer scales gate only the FP8 write.
             if kv_cache_dtype != torch.bfloat16:
-                # Exclude block-scaled (MXFP8) and quantized KV pool subclasses
-                # that store sidecar per-block scales alongside E4M3 payloads.
-                if isinstance(view, MHAView):
-                    if view.is_mxfp8 or view.is_quantized_kv_cache:
-                        return None
-                elif type(view) is MHATokenToKVPool:
-                    if view.is_quantized_kv_cache:
-                        return None
-                else:
-                    return None
-                raw_k = attn.attn.k_scale
-                raw_v = attn.attn.v_scale
-                k_s = (
-                    1.0
-                    if raw_k is None
-                    else _resolve_fused_scale(raw_k, raw_k, attn.attn.k_scale_float)
+                view = pool.layer_router.layer(attn.attn.layer_id).view
+                scales = (
+                    _fused_fp8_layer_scales(attn.attn)
+                    if _is_plain_fp8_view(view)
+                    else None
                 )
-                v_s = (
-                    1.0
-                    if raw_v is None
-                    else _resolve_fused_scale(raw_v, raw_v, attn.attn.v_scale_float)
-                )
-                if k_s is None or v_s is None:
+                if scales is None:
                     return None
-                k_is_t = isinstance(raw_k, torch.Tensor) and raw_k.is_cuda
-                v_is_t = isinstance(raw_v, torch.Tensor) and raw_v.is_cuda
-                if k_scale_is_tensor is None:
-                    k_scale_is_tensor = k_is_t
-                    v_scale_is_tensor = v_is_t
-                elif k_scale_is_tensor != k_is_t or v_scale_is_tensor != v_is_t:
-                    return None
-                k_scale_vals.append(k_s)
-                v_scale_vals.append(v_s)
+                fp8_scales.append(scales)
             meta_rows.append(
                 [k_buf.data_ptr(), v_buf.data_ptr(), k_buf.stride(0), v_buf.stride(0)]
             )
         device = k_norm_weights[0].device
-        if kv_cache_dtype is None:
-            return None
-        k_scales = (
-            torch.tensor(k_scale_vals, dtype=torch.float32, device=device)
-            if kv_cache_dtype != torch.bfloat16
-            else None
-        )
-        v_scales = (
-            torch.tensor(v_scale_vals, dtype=torch.float32, device=device)
-            if kv_cache_dtype != torch.bfloat16
-            else None
-        )
+        scale_fields = {}
+        if kv_cache_dtype != torch.bfloat16:
+            scale_fields = _fp8_bundle_scale_fields(fp8_scales, device=device)
+            if scale_fields is None:
+                return None
         # k_buf/v_buf data_ptr() can set the top bit on XPU (USM addresses),
         # which dtype=torch.int64 rejects while unpacking; pack unsigned and view.
         return FusedKvWriteBundle(
@@ -1009,10 +1043,7 @@ class DSparkDraftMixin:
             rotary_dim=rotary_dim,
             is_neox_style=rotary.is_neox_style,
             kv_cache_dtype=kv_cache_dtype,
-            k_scales=k_scales,
-            v_scales=v_scales,
-            k_scale_is_tensor=bool(k_scale_is_tensor),
-            v_scale_is_tensor=bool(v_scale_is_tensor),
+            **scale_fields,
         )
 
     def _stacked_ctx_kv_params(self) -> Optional[dict]:
