@@ -41,22 +41,9 @@ def _mega_moe_ops():
     return mega_moe, get_symm_buffer_for_mega_moe
 
 
-def _get_symm_buffer(layer, x, config, state, quant_mode, quant_dtype):
-    """Return the process group's symmetric EP buffer, creating it once.
-
-    The provider registers peermem once per process group, so a group owns
-    exactly one buffer: the dispatcher unifies the prefill/decode capacity and
-    the expert and quantization geometry is fixed at model load. The group is
-    therefore the buffer identity. The resolved buffer is memoized on the
-    layer's dispatcher so the forward path does not rebuild it per layer.
-    """
-    dispatcher = getattr(layer, "dispatcher", None)
-    buffer = getattr(dispatcher, "_mega_moe_symm_buffer", None)
-    if buffer is not None:
-        return buffer
-
-    _, get_symm_buffer_for_mega_moe = _mega_moe_ops()
-
+def _get_symm_buffer(x, config, state, quant_mode, quant_dtype):
+    # A dispatcher can change its routing width between phases.
+    # Validate every call against the provider's one-buffer-per-group contract.
     buffers = get_buffer(_BUFFER_NAME, dict)
     topk = state.topk_ids.shape[1]
     capacity = state.buffer_capacity
@@ -72,6 +59,7 @@ def _get_symm_buffer(layer, x, config, state, quant_mode, quant_dtype):
     )
     entry = buffers.get(state.group)
     if entry is None:
+        _, get_symm_buffer_for_mega_moe = _mega_moe_ops()
         # The CANN provider looks up an initialized HCCL communicator.
         backend = state.group._get_backend(x.device)
         rank = torch.distributed.get_rank(state.group)
@@ -86,8 +74,6 @@ def _get_symm_buffer(layer, x, config, state, quant_mode, quant_dtype):
                 "MegaMoE layers sharing an EP group require identical symmetric "
                 f"buffer parameters. Registered {registered_geometry}, got {geometry}."
             )
-    if dispatcher is not None:
-        dispatcher._mega_moe_symm_buffer = buffer
     return buffer
 
 
@@ -319,7 +305,7 @@ def run_mega_moe(
         topk_weights=weights,
         l1_weights=w13,
         l2_weights=w2,
-        sym_buffer=_get_symm_buffer(layer, x, config, state, quant_mode, quant_dtype),
+        sym_buffer=_get_symm_buffer(x, config, state, quant_mode, quant_dtype),
         l1_weights_sf=s13,
         l2_weights_sf=s2,
         l1_bias=b13,
