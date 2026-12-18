@@ -302,23 +302,14 @@ def _k31_gb_best(best: Any, default: Any) -> Callable[[], Any]:
     )
 
 
-def _amd_k31_runtime_enabled() -> bool:
-    return envs.SGLANG_ENABLE_AMD_MONO_RUNTIME_K31_OPTIMIZATION.get() and _default_hip()
-
-
-def _default_on_with_k31_master() -> bool:
-    """Follow the Kimi K3.1 runtime master of either GB300 or MI35x."""
-    return (
-        envs.SGLANG_ENABLE_NV_MEGA_RUNTIME_K31_GB_OPTIMIZATION.get()
-        or _amd_k31_runtime_enabled()
-    )
-
-
-def _default_on_with_mega_or_amd_k31_master() -> bool:
-    """Follow the NVIDIA megakernel runtime master or the Kimi K3.1 MI35x master."""
-    return (
-        envs.SGLANG_ENABLE_NV_MEGA_RUNTIME_OPTIMIZATION.get()
-        or _amd_k31_runtime_enabled()
+def _with_amd_k31(nv_preset: EnvBool) -> Callable[[], bool]:
+    """Also enable this default under the Kimi K3.1 runtime preset on HIP."""
+    return lambda: (
+        nv_preset.get()
+        or (
+            envs.SGLANG_ENABLE_AMD_MONO_RUNTIME_K31_OPTIMIZATION.get()
+            and _default_hip()
+        )
     )
 
 
@@ -2038,7 +2029,7 @@ class Envs:
     # inputs are unchanged, and skip the replay-time input_ids / positions copies that the
     # same-stream pre-planned load_batch already made.
     SGLANG_OPT_SPEC_VERIFY_REUSE_STAGED_INPUTS = EnvBool(
-        _default_on_with_mega_or_amd_k31_master
+        _with_amd_k31(SGLANG_ENABLE_NV_MEGA_RUNTIME_OPTIMIZATION)
     )
     # The post-verify graphs' per-round input load as one small_field_copy launch that also
     # reads the injected acceptance length from its pinned host slot (bit-identical); needs
@@ -2105,7 +2096,9 @@ class Envs:
         SGLANG_ENABLE_NV_MEGA_RUNTIME_K31_GB_OPTIMIZATION.get
     )
     # Build the DFLASH Mamba commit indices in one kernel on preallocated buffers.
-    SGLANG_OPT_DFLASH_COMMIT_METADATA = EnvBool(_default_on_with_k31_master)
+    SGLANG_OPT_DFLASH_COMMIT_METADATA = EnvBool(
+        _with_amd_k31(SGLANG_ENABLE_NV_MEGA_RUNTIME_K31_GB_OPTIMIZATION)
+    )
     # Replay the DFLASH aux graph on a side stream over the draft prep.
     SGLANG_OPT_DFLASH_AUX_OVERLAP = EnvBool(
         SGLANG_ENABLE_NV_MEGA_RUNTIME_K31_GB_OPTIMIZATION.get
@@ -2122,7 +2115,9 @@ class Envs:
         SGLANG_ENABLE_NV_MEGA_RUNTIME_K31_GB_OPTIMIZATION.get
     )
     # Batch DFLASH decode's small device copies into one SM kernel.
-    SGLANG_OPT_DFLASH_BATCHED_SMALL_COPY = EnvBool(_default_on_with_k31_master)
+    SGLANG_OPT_DFLASH_BATCHED_SMALL_COPY = EnvBool(
+        _with_amd_k31(SGLANG_ENABLE_NV_MEGA_RUNTIME_K31_GB_OPTIMIZATION)
+    )
     SGLANG_ENABLE_LILICORR_SAMPLING = EnvBool(False)
     SGLANG_LILICORR_REQUIRE_SAMPLING = EnvBool(False)
     SGLANG_RAGGED_VERIFY_MODE = EnvStr("static")

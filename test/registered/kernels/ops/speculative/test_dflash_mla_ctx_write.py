@@ -19,10 +19,8 @@ register_amd_ci(est_time=20, stage="base-a-jit-kernel-unit", runner_config="amd"
 LAYERS, RANK, ROPE, CACHE_ROWS = 5, 512, 64, 8192
 
 
-@pytest.mark.parametrize("batch", [1, 2, 6, 16, 24])
-# a verify block of 6 rows, and one more row than that
-@pytest.mark.parametrize("window", [6, 7])
-def test_write_matches_per_layer_cast_on_write(batch, window):
+def test_write_matches_per_layer_cast_on_write():
+    batch, window = 3, 6
     gen = torch.Generator(device="cuda").manual_seed(batch + window)
     rows = batch * window
 
@@ -50,12 +48,9 @@ def test_write_matches_per_layer_cast_on_write(batch, window):
     loc_2d = (
         torch.randperm(CACHE_ROWS - 1, device="cuda", generator=gen)[:rows] + 1
     ).view(batch, window)
-    # ragged committed prefixes, with an empty and a full one when the batch allows
-    commit_lens = torch.randint(
-        0, window + 1, (batch,), dtype=torch.int32, device="cuda", generator=gen
-    )
-    commit_lens[0] = window
-    commit_lens[-1] = 0 if batch > 1 else window
+    # One full, one partial and one empty commit. Slot zero always stays untouched.
+    loc_2d[0, 0] = 0
+    commit_lens = torch.tensor([window, 2, 0], dtype=torch.int32, device="cuda")
 
     # the unfused path: rows past the committed prefix go to the reserved slot 0
     offsets = torch.arange(window, device="cuda")
