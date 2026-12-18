@@ -5,7 +5,6 @@
 import functools
 import inspect
 import logging
-import os
 
 import aiter
 import torch
@@ -13,6 +12,7 @@ import triton
 import triton.language as tl
 from aiter.jit.core import ENABLE_CK as _AITER_ENABLE_CK
 
+from sglang.multimodal_gen import envs
 from sglang.multimodal_gen.runtime.layers.attention.backends.attention_backend import (
     AttentionBackend,
     AttentionImpl,
@@ -36,7 +36,7 @@ if USE_AITER_GFX1250:
     # module it never calls, or fails here on an aiter that predates it.
     from aiter.ops.flydsl.fmha_kernels import flydsl_flash_attn_batch_fwd
 
-_use_fp8_attn = os.environ.get("SGLANG_DIFFUSION_AITER_FP8_ATTN", "0") == "1"
+_use_fp8_attn = envs.SGLANG_DIFFUSION_AITER_FP8_ATTN
 _fp8_dtype = torch.float8_e4m3fn
 
 # fmha_fwd_hd128_fp8_gfx950 ASM kernel. Support full MHA with q/k/v head_dim == 128 -- e.g., Wan 2.2 self- and cross-attention.
@@ -266,7 +266,7 @@ _MHA_V4 = _load_mha_v4()
 # BF16 head-dim-128 dense attention on ROCm (Wan2.2 A14B). It is off by default
 # because its output differs from fmha v3 at BF16 rounding, and a 40-step Wan2.2 run
 # has not matched the default path yet.
-_ROCM_MHA_V4_ENABLED = os.environ.get("SGLANG_ROCM_MHA_V4", "0") == "1"
+_ROCM_MHA_V4_ENABLED = envs.SGLANG_ROCM_MHA_V4
 
 # fmha v3 and MHA v4 run one 256-row query tile per CU per wave. When the last
 # wave holds only a few tiles (Pika H3 Flex 5 s on 8 GPUs: 7 heads x 148 tiles
