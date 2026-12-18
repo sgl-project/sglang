@@ -12,6 +12,7 @@ import logging
 from typing import Optional
 
 import torch
+import torch.distributed as dist
 from torch.distributed import ProcessGroup
 
 from sglang.kernels.ops.communication import tlx as tlx_comm
@@ -21,24 +22,14 @@ logger = logging.getLogger(__name__)
 
 
 class TlxAllReduce:
-    def __init__(self, group: ProcessGroup):
-        self.max_bytes = envs.SGLANG_TLX_ALLREDUCE_MAX_BYTES.get()
-        # The staging buffer holds two banks of max_bytes; the vendored class also maps its two-stage buffers.
+    def __init__(self, group: ProcessGroup, max_bytes: int):
+        self.max_bytes = max_bytes
+        # Two staging banks of at least 64 KiB, as tlx_allreduce.CustomAllReduce sizes them.
         self._state = tlx_comm.make_all_reduce_state(
-            group, max_bytes=max(self.max_bytes, 64 * 1024)
+            group, max_bytes=max(max_bytes, 64 * 1024)
         )
         self.world_size = self._state.world_size
         self.disabled = False
-
-    @staticmethod
-    def supported(world_size: int, device: torch.device) -> bool:
-        """2, 4 or 8 ranks, and what the kernel's per-program barrier needs: gfx950, TLX, and a Triton that keeps its
-        volatile spin loop (``collectives_supported``). Identical on every rank of one installation.
-        """
-        return (
-            world_size in tlx_comm.ALL_REDUCE_WORLD_SIZES
-            and tlx_comm.collectives_supported(device)
-        )
 
     def should_all_reduce(self, inp: torch.Tensor) -> bool:
         return not self.disabled and tlx_comm.all_reduce_supported(inp, self.max_bytes)
@@ -50,22 +41,62 @@ class TlxAllReduce:
         self._state.close()
 
 
+def _local_blocker(device: torch.device) -> Optional[str]:
+    """Why this rank cannot run the kernel, or None. Never raises: a rank that raised here would leave its peers
+    waiting in the eligibility exchange."""
+    try:
+        if not tlx_comm.collectives_supported(device):
+            return (
+                "needs gfx950 and TLX that keeps volatile spin loops "
+                "(uTLX 3.9.0.post8 or later, or fbtriton)"
+            )
+    except Exception as e:  # noqa: BLE001
+        return f"support check failed: {e}"
+    return None
+
+
+def _group_blockers(
+    group: ProcessGroup, device: torch.device, max_bytes: int
+) -> list[str]:
+    """Why the group cannot run the kernel; the same list on every rank. Collective over ``group``."""
+    from sglang.srt.distributed.parallel_state import in_the_same_node_as
+
+    # Already agreed across the group: the result is all-reduced.
+    blockers = (
+        []
+        if all(in_the_same_node_as(group, source_rank=0))
+        else ["ranks span more than one node"]
+    )
+    views = [None] * dist.get_world_size(group)
+    dist.all_gather_object(views, (_local_blocker(device), max_bytes), group=group)
+    blockers += [f"rank {rank}: {why}" for rank, (why, _) in enumerate(views) if why]
+    if len({size for _, size in views}) > 1:
+        blockers.append("SGLANG_TLX_ALLREDUCE_MAX_BYTES differs across ranks")
+    return blockers
+
+
 def maybe_create_tlx_all_reduce(
     group: ProcessGroup, device: torch.device, world_size: int
 ) -> Optional[TlxAllReduce]:
+    """A TLX all-reduce on every rank of ``group``, or None on every rank. Collective over ``group`` (a CPU group)
+    when ``SGLANG_USE_TLX_ALLREDUCE`` is set, which every rank of one server inherits."""
     if not envs.SGLANG_USE_TLX_ALLREDUCE.get():
         return None
-    if not TlxAllReduce.supported(world_size, device):
-        if world_size in tlx_comm.ALL_REDUCE_WORLD_SIZES:
-            logger.warning(
-                "SGLANG_USE_TLX_ALLREDUCE needs gfx950 and TLX that keeps volatile spin loops "
-                "(uTLX 3.9.0.post8 or later, or fbtriton); using aiter"
-            )
+    if world_size not in tlx_comm.ALL_REDUCE_WORLD_SIZES:
+        return None
+    max_bytes = envs.SGLANG_TLX_ALLREDUCE_MAX_BYTES.get()
+    blockers = _group_blockers(group, device, max_bytes)
+    if blockers:
+        logger.warning(
+            f"[AR] SGLANG_USE_TLX_ALLREDUCE: using aiter on every rank: {'; '.join(blockers)}"
+        )
         return None
     try:
-        comm = TlxAllReduce(group)
-    except Exception as e:  # noqa: BLE001  (no TLX all-reduce: aiter / NCCL stay in charge)
-        logger.warning(f"[AR] TLX all-reduce setup failed, using aiter: {e}")
+        comm = TlxAllReduce(group, max_bytes)
+    except Exception as e:  # noqa: BLE001  (raised on every rank: the setup agrees on its outcome)
+        logger.warning(
+            f"[AR] TLX all-reduce setup failed on the group, using aiter on every rank: {e}"
+        )
         return None
     logger.info(
         f"[AR] TLX one-stage all-reduce for bf16 messages up to {comm.max_bytes} bytes"
