@@ -374,7 +374,9 @@ def _has_full_attn_layers(model_runner: ModelRunner) -> bool:
     layer_types = getattr(hf_text_config, "layer_types", None)
     if layer_types:
         num_layers = getattr(hf_text_config, "num_hidden_layers", None)
-        if isinstance(num_layers, int) and 0 < num_layers <= len(layer_types):
+        if isinstance(num_layers, int):
+            if not 0 < num_layers <= len(layer_types):
+                return True
             layer_types = layer_types[:num_layers]
         return not all(lt == "sliding_attention" for lt in layer_types)
     return True
@@ -1079,6 +1081,7 @@ class FlashInferAttnBackend(AttentionBackend):
             and spec_info is not None
             and spec_info.spec_input_type == SpecInputType.DFLASH_VERIFY
             and getattr(spec_info, "custom_mask", None) is None
+            and seq_lens_cpu is not None
             and self.prefill_backend == "fa2"
             and self.dispatch_reason in (None, WrapperDispatch.SLIDING_WINDOW)
         ):

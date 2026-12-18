@@ -197,6 +197,16 @@ class TestFlashInferAllSwaAndFastPrefillPlanCPU(CustomTestCase):
         )
         self.assertFalse(_has_full_attn_layers(cfg_sliced))
 
+        cfg_incomplete = SimpleNamespace(
+            model=None,
+            model_config=SimpleNamespace(
+                hf_text_config=SimpleNamespace(
+                    num_hidden_layers=3, layer_types=["sliding_attention"] * 2
+                )
+            ),
+        )
+        self.assertTrue(_has_full_attn_layers(cfg_incomplete))
+
         # Conservative default when neither model nor layer_types is available.
         cfg_unknown = SimpleNamespace(
             model=None,
@@ -254,13 +264,16 @@ class TestFlashInferAllSwaAndFastPrefillPlanCPU(CustomTestCase):
                 self.assertEqual(called, expected_ids)
 
     def test_init_forward_metadata_out_graph_installs_fast_plans_selectively(self):
-        for has_full_attn, custom_mask, expected_fast in [
-            (False, None, [True, False]),
-            (True, None, [True, True]),
-            (False, torch.ones(8, dtype=torch.bool), [False, False]),
+        for has_full_attn, custom_mask, host_lens, expected_fast in [
+            (False, None, True, [True, False]),
+            (True, None, True, [True, True]),
+            (False, torch.ones(8, dtype=torch.bool), True, [False, False]),
+            (False, None, False, [False, False]),
         ]:
             with self.subTest(
-                has_full_attn=has_full_attn, has_mask=custom_mask is not None
+                has_full_attn=has_full_attn,
+                has_mask=custom_mask is not None,
+                host_lens=host_lens,
             ):
                 backend = FlashInferAttnBackend.__new__(FlashInferAttnBackend)
                 backend.dispatch_reason = WrapperDispatch.SLIDING_WINDOW
@@ -282,7 +295,9 @@ class TestFlashInferAllSwaAndFastPrefillPlanCPU(CustomTestCase):
                     batch_size=2,
                     req_pool_indices=torch.tensor([0, 1], dtype=torch.int32),
                     seq_lens=torch.tensor([16, 1], dtype=torch.int32),
-                    seq_lens_cpu=torch.tensor([24, 1], dtype=torch.int32),
+                    seq_lens_cpu=(
+                        torch.tensor([24, 1], dtype=torch.int32) if host_lens else None
+                    ),
                     seq_lens_sum=25,
                     encoder_lens=None,
                     forward_mode=ForwardMode.TARGET_VERIFY,
