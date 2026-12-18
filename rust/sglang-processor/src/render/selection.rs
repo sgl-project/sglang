@@ -664,7 +664,7 @@ mod tests {
         ));
         let request = serde_json::json!({"messages": [{"role": "user", "content": "red"}]});
         assert!(matches!(
-            kimi_on_jinja.render_request(request.clone(), &Default::default()),
+            kimi_on_jinja.prepare_chat(&request, &Default::default()),
             Err(TemplateError::NeedsRenderFallback { ref message })
                 if message.contains("this formatter's requests")
         ));
@@ -700,7 +700,7 @@ mod tests {
             "unexpected deepseekv32 prompt: {ds_v32_prompt:?}"
         );
         assert!(matches!(
-            formatter.render_request(request, &Default::default()),
+            formatter.prepare_chat(&request, &Default::default()),
             Err(TemplateError::NeedsRenderFallback { ref message })
                 if message.contains("this formatter's requests")
         ));
@@ -803,8 +803,8 @@ mod tests {
             "unexpected inkling prompt: {inkling_prompt:?}"
         );
         assert!(matches!(
-            inkling.render_request(
-                serde_json::json!({"messages": [{"role": "user", "content": "hi"}]}),
+            inkling.prepare_chat(
+                &serde_json::json!({"messages": [{"role": "user", "content": "hi"}]}),
                 &Default::default(),
             ),
             Err(TemplateError::NeedsRenderFallback { ref message })

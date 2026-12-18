@@ -12,11 +12,11 @@ use serde_json::{Value, json};
 use super::models::{
     BorrowedTemplateRequest, ModelReasoningHooks, TokenizationKwargMode, continues_final_message,
     engine_message, normalize_tools, parse_tool_arguments, prints_unlike_python,
-    split_continuation, tool_model_dump, validate_jinja_kwargs,
+    split_jinja_continuation, tool_model_dump, validate_jinja_kwargs,
 };
 use super::{
-    ChatFormatter, RenderError, TemplateArgsRequest, TemplateError, reject_input_ids_for_render,
-    render_oai, requested_thinking, validate_parser_continuation,
+    ChatFormatter, PreparedChat, RenderError, TemplateArgsRequest, TemplateError,
+    reject_input_ids_for_render, render_oai, requested_thinking, validate_parser_continuation,
 };
 use crate::chat_protocol::thinking_part_text;
 use crate::reasoning::normalized_request_effort;
@@ -53,6 +53,28 @@ fn deferred_reasoning_body(body: &Value) -> Value {
     Value::Object(slim)
 }
 
+#[derive(Clone, Copy)]
+pub(in crate::render) enum ChatInput {
+    Chat,
+    Tokenize(bool),
+    ValidatedTokenize,
+}
+
+impl ChatInput {
+    pub(in crate::render) fn normalize_schema(self, parameters: &mut Value) {
+        if !matches!(self, Self::ValidatedTokenize) {
+            super::models::normalize_json_schema_types(parameters);
+        }
+    }
+
+    pub(in crate::render) fn format(self) -> Option<bool> {
+        match self {
+            Self::Chat | Self::ValidatedTokenize => None,
+            Self::Tokenize(add_generation_prompt) => Some(add_generation_prompt),
+        }
+    }
+}
+
 impl TemplateArgs {
     /// Resolve `chat_template_kwargs`, thinking toggles, and `reasoning_effort`
     /// matching `_prepare_reasoning_effort` + `_apply_request_defaults`:
@@ -64,7 +86,7 @@ impl TemplateArgs {
             reasoning: template_reasoning_args(body, defaults, ModelReasoningHooks::default()),
             deferred: Some(Box::new((deferred_reasoning_body(body), defaults.clone()))),
             continuing: continues_final_message(body),
-            tools: jinja_tools(body),
+            tools: jinja_tools(body, ChatInput::Chat),
         }
     }
 
@@ -72,6 +94,7 @@ impl TemplateArgs {
     pub(super) fn from_request(
         body: &Value,
         defaults: &HashMap<String, Value>,
+        input: ChatInput,
         hooks: ModelReasoningHooks,
     ) -> Result<Self, TemplateError> {
         let reasoning = template_reasoning_args(body, defaults, hooks)?;
@@ -79,7 +102,7 @@ impl TemplateArgs {
             reasoning: Ok(reasoning),
             deferred: None,
             continuing: continues_final_message(body),
-            tools: jinja_tools(body),
+            tools: jinja_tools(body, input),
         })
     }
 
@@ -209,6 +232,7 @@ impl JinjaTemplate {
         formatter: &PromptFormatter,
         body: &Value,
         defaults: &HashMap<String, Value>,
+        input: ChatInput,
     ) -> Result<(RenderedPrompt, String), TemplateError> {
         let error = |message: &str| TemplateError::Renderer {
             message: message.into(),
@@ -222,15 +246,18 @@ impl JinjaTemplate {
             kwargs.entry("reasoning_effort".into()).or_insert(effort);
         }
         let continuing = continues_final_message(body).map_err(|message| error(&message))?;
-        let tools = match jinja_tools(body).map_err(|message| error(&message))? {
+        let format = input.format();
+        let add_generation_prompt = format.unwrap_or(true);
+        let tools = match jinja_tools(body, input).map_err(|message| error(&message))? {
             Some(Value::Array(items)) => Some(items),
             _ => None,
         };
         kwargs.entry("documents".into()).or_insert(Value::Null);
-        validate_jinja_kwargs(
+        let continue_in_template = validate_jinja_kwargs(
             body,
             defaults,
             &mut kwargs,
+            add_generation_prompt,
             TokenizationKwargMode::Decline,
             false,
         )?;
@@ -250,13 +277,16 @@ impl JinjaTemplate {
         let mut messages = messages
             .into_iter()
             .map(|message| {
-                prepare_jinja_message(message, self.content_parts, hooks.flattens_tool_content())
+                prepare_jinja_message(
+                    message,
+                    self.content_parts,
+                    hooks.flattens_tool_content(),
+                    input,
+                )
             })
             .collect::<Result<Vec<_>, _>>()?;
-        let continuation = split_continuation(&mut messages, continuing);
-        if messages.is_empty() {
-            return Err(error("no messages to render"));
-        }
+        let continuation = split_jinja_continuation(&mut messages, continuing, format);
+        let final_text = mark_jinja_continuation(&mut messages, continue_in_template)?;
         if messages
             .iter()
             .chain(tools.iter().flatten())
@@ -281,9 +311,9 @@ impl JinjaTemplate {
             messages: &[],
             tools: tools.as_deref(),
             args: &kwargs,
-            add_generation_prompt: true,
+            add_generation_prompt,
         };
-        let prompt = match render_oai(formatter, &request) {
+        let mut prompt = match render_oai(formatter, &request) {
             Ok(rendered) => rendered.into_text(),
             Err(first_err) => {
                 // Mirror `serving_chat.py`: retry once with flat function-only tools
@@ -301,7 +331,7 @@ impl JinjaTemplate {
                         messages: &[],
                         tools: Some(&flat_tools),
                         args: &kwargs,
-                        add_generation_prompt: true,
+                        add_generation_prompt,
                     };
                     render_oai(formatter, &flat_request)?.into_text()
                 } else {
@@ -309,6 +339,7 @@ impl JinjaTemplate {
                 }
             }
         };
+        finish_jinja_continuation(&mut prompt, final_text)?;
         Ok((RenderedPrompt::text(prompt), continuation))
     }
 }
@@ -317,10 +348,11 @@ fn prepare_jinja_message(
     mut message: Value,
     content_parts: Option<bool>,
     flatten_tool_content: bool,
+    input: ChatInput,
 ) -> Result<Value, TemplateError> {
     if let Some(Value::Array(tools)) = message.get("tools") {
         let dumped =
-            normalize_tools(tools).map_err(|message| TemplateError::Renderer { message })?;
+            normalize_tools(tools, input).map_err(|message| TemplateError::Renderer { message })?;
         message["tools"] = Value::Array(dumped);
     }
     let error = |message: &str| TemplateError::Renderer {
@@ -392,11 +424,76 @@ fn prepare_jinja_message(
     Ok(message)
 }
 
+fn mark_final_content(content: &mut Value, marker: &str) -> Result<String, TemplateError> {
+    let text = if let Some(parts) = content.as_array_mut() {
+        parts.iter_mut().rev().find_map(|part| part.get_mut("text"))
+    } else {
+        Some(content)
+    };
+    let text = text
+        .filter(|text| text.is_string())
+        .ok_or_else(|| TemplateError::Renderer {
+            message: "continue_final_message requires text in the last message".into(),
+        })?;
+    let original = text.as_str().unwrap_or_default().to_owned();
+    *text = format!("{original}{marker}").into();
+    Ok(original)
+}
+
+const END_MARKER: &str = "CONTINUE_FINAL_MESSAGE_TAG ";
+
+fn mark_jinja_continuation(
+    messages: &mut [Value],
+    continuing: bool,
+) -> Result<Option<String>, TemplateError> {
+    let last = messages.last_mut().ok_or_else(|| TemplateError::Renderer {
+        message: "no messages to render".into(),
+    })?;
+    continuing
+        .then(|| mark_final_content(&mut last["content"], END_MARKER))
+        .transpose()
+}
+
+/// Apply the Transformers `continue_final_message` marker in explicit Jinja mode
+/// after `validate_jinja_kwargs` checked kwarg compatibility.
+pub(in crate::render) fn explicit_jinja_continuation(
+    format: Option<bool>,
+    continuing: bool,
+    messages: &mut [Value],
+) -> Result<Option<String>, RenderError> {
+    if format.is_none() {
+        return Ok(None);
+    }
+    mark_jinja_continuation(messages, continuing).map_err(RenderError::from)
+}
+
+pub(in crate::render) fn finish_jinja_continuation(
+    prompt: &mut String,
+    final_text: Option<String>,
+) -> Result<(), RenderError> {
+    let Some(final_text) = final_text else {
+        return Ok(());
+    };
+    // Transformers' render_jinja_template removes the suffix after the marker.
+    let pos = prompt
+        .rfind(END_MARKER.trim_end())
+        .filter(|&pos| prompt[..pos].contains(final_text.trim()))
+        .ok_or("final message does not appear in the rendered chat")?;
+    let end = if prompt[pos..].starts_with(END_MARKER) {
+        pos
+    } else {
+        prompt[..pos].trim_end().len()
+    };
+    prompt.truncate(end);
+    Ok(())
+}
+
 impl ChatFormatter {
     pub(super) fn render_legacy_request(
         &self,
         body: &Value,
         defaults: &HashMap<String, Value>,
+        input: ChatInput,
     ) -> Result<(RenderedPrompt, String), TemplateError> {
         let Self::Legacy(legacy) = self else {
             return Err(TemplateError::NeedsRenderFallback {
@@ -427,8 +524,9 @@ impl ChatFormatter {
                 message: "the Python legacy reasoning prefix".into(),
             });
         }
+        let add_generation_prompt = input.format().unwrap_or(true);
         legacy
-            .render_raw_with_continuation(body, defaults, continuing)
+            .render_raw_with_continuation(body, defaults, continuing, add_generation_prompt)
             .map(|prompt| (RenderedPrompt::text(prompt), String::new()))
     }
 
@@ -442,6 +540,115 @@ impl ChatFormatter {
             Self::MiniMaxM3 { .. } => ModelReasoningHooks::from_model_type(Some("minimax_m3_vl")),
             _ => ModelReasoningHooks::default(),
         }
+    }
+
+    /// Prepare a typed compatibility render, with the same encoding mode as
+    /// the request path.
+    pub fn prepare_chat_compat(
+        &self,
+        request: &CreateChatCompletionRequest,
+        body: &Value,
+        defaults: &HashMap<String, Value>,
+    ) -> Result<PreparedChat, TemplateError> {
+        self.prepare_typed(request, body, defaults, ChatInput::Chat, false)
+    }
+
+    /// Prepare a typed compatibility render for `/v1/tokenize` with explicit
+    /// `add_generation_prompt` and `add_special_tokens`.
+    pub fn prepare_chat_format_compat(
+        &self,
+        request: &CreateChatCompletionRequest,
+        body: &Value,
+        defaults: &HashMap<String, Value>,
+        add_generation_prompt: bool,
+        add_special_tokens: bool,
+    ) -> Result<PreparedChat, TemplateError> {
+        self.validate_chat_format_mode(body, add_generation_prompt, true)?;
+        let mut prepared = self.prepare_typed(
+            request,
+            body,
+            defaults,
+            ChatInput::Tokenize(add_generation_prompt),
+            false,
+        )?;
+        prepared.add_special_tokens = add_special_tokens;
+        Ok(prepared)
+    }
+
+    pub(super) fn prepare_typed(
+        &self,
+        request: &CreateChatCompletionRequest,
+        body: &Value,
+        defaults: &HashMap<String, Value>,
+        input: ChatInput,
+        is_multimodal: bool,
+    ) -> Result<PreparedChat, TemplateError> {
+        if !self.allows_compat_fallback() {
+            return Err(TemplateError::NeedsRenderFallback {
+                message: "this formatter does not support typed compatibility rendering".into(),
+            });
+        }
+        if let Some(message) = super::models::request_chat_template_error(body, Some(defaults)) {
+            return Err(TemplateError::Renderer {
+                message: message.into(),
+            });
+        }
+        self.effective_hooks()
+            .validate_chat_request(body)
+            .map_err(RenderError::Failed)?;
+        reject_input_ids_for_render(body)?;
+        let (mut kwargs, effort) = template_reasoning_args(body, defaults, self.effective_hooks())?;
+        if !matches!(self, Self::Legacy(_)) {
+            let tokenization_mode =
+                if matches!(self, Self::HuggingFace { .. } | Self::KimiK25 { .. }) {
+                    TokenizationKwargMode::Decline
+                } else {
+                    TokenizationKwargMode::Strip
+                };
+            let continue_in_template = validate_jinja_kwargs(
+                body,
+                defaults,
+                &mut kwargs,
+                input.format().unwrap_or(true),
+                tokenization_mode,
+                false,
+            )?;
+            if continue_in_template {
+                return Err(TemplateError::NeedsRenderFallback {
+                    message: "chat_template_kwargs.continue_final_message".into(),
+                });
+            }
+        }
+        let continuing =
+            continues_final_message(body).map_err(|message| TemplateError::Renderer { message })?;
+        let tools = if self.uses_jinja_tools() {
+            jinja_tools(body, input).map_err(|message| TemplateError::Renderer { message })?
+        } else {
+            None
+        };
+        let (prompt, continuation) = self.render_template_parts(
+            request,
+            kwargs,
+            effort,
+            continuing,
+            tools.as_ref(),
+            input.format(),
+        )?;
+        let mut prepared = PreparedChat::new(prompt, continuation);
+        prepared.add_special_tokens = matches!(self, Self::Legacy(_)) && !is_multimodal;
+        Ok(prepared)
+    }
+
+    fn uses_jinja_tools(&self) -> bool {
+        matches!(
+            self,
+            ChatFormatter::HuggingFace { .. }
+                | ChatFormatter::Beam { .. }
+                | ChatFormatter::Glm53 { .. }
+                | ChatFormatter::MiniMaxM3 { .. }
+                | ChatFormatter::Qwen38 { .. }
+                | ChatFormatter::Step3p5 { .. }
+        )
     }
 
     pub(super) fn text_part_flattening(&self) -> (bool, bool) {
@@ -483,6 +690,30 @@ impl ChatFormatter {
                 message: message.clone(),
             })
             .copied()?;
+        let tools = if self.uses_jinja_tools() {
+            Some(
+                args.tools
+                    .as_ref()
+                    .map_err(|message| TemplateError::Renderer {
+                        message: message.clone(),
+                    })?
+                    .as_ref(),
+            )
+        } else {
+            None
+        };
+        self.render_template_parts(request, kwargs, effort, continuing, tools.flatten(), None)
+    }
+
+    fn render_template_parts(
+        &self,
+        request: &CreateChatCompletionRequest,
+        kwargs: HashMap<String, Value>,
+        effort: Option<Value>,
+        continuing: bool,
+        tools: Option<&Value>,
+        format: Option<bool>,
+    ) -> Result<(RenderedPrompt, String), TemplateError> {
         if let ChatFormatter::Legacy(formatter) = self {
             let continuing_assistant = continuing
                 && matches!(
@@ -508,38 +739,20 @@ impl ChatFormatter {
             _ => prepare_typed_messages(
                 request,
                 continuing,
+                format,
                 response_template_parser,
                 flatten_text_parts,
                 flatten_tool_text_parts,
             )?,
         }
         .unzip();
-        let jinja = matches!(
-            self,
-            ChatFormatter::HuggingFace { .. }
-                | ChatFormatter::Beam { .. }
-                | ChatFormatter::Glm53 { .. }
-                | ChatFormatter::MiniMaxM3 { .. }
-                | ChatFormatter::Qwen38 { .. }
-                | ChatFormatter::Step3p5 { .. }
-        );
-        let tools = if jinja {
-            Some(
-                args.tools
-                    .as_ref()
-                    .map_err(|message| TemplateError::Renderer {
-                        message: message.clone(),
-                    })?
-                    .clone(),
-            )
-        } else {
-            None
-        };
+        let tools = self.uses_jinja_tools().then_some(tools);
         let request = TemplateArgsRequest {
             request,
             args: merge_effort_into_kwargs(kwargs, effort),
             messages,
             tools,
+            add_generation_prompt: format,
         };
         let prompt = self.render_prompt(&request)?;
         Ok((prompt, continuation.unwrap_or_default()))
@@ -548,13 +761,13 @@ impl ChatFormatter {
 
 /// The tools Python's Jinja path hands the template: the request's (only the
 /// named one under a named `tool_choice`, none under `"none"`), as `Tool.model_dump()`.
-fn jinja_tools(body: &Value) -> Result<Option<Value>, String> {
+fn jinja_tools(body: &Value, input: ChatInput) -> Result<Option<Value>, String> {
     let Some(tools) = body["tools"].as_array() else {
         return Ok(None);
     };
     let dumped = tools
         .iter()
-        .map(tool_model_dump)
+        .map(|tool| tool_model_dump(tool, input))
         .collect::<Result<Vec<_>, _>>()?;
     if matches!(&body["tool_choice"], Value::String(choice) if choice == "none") {
         return Ok(None);
@@ -568,10 +781,11 @@ fn jinja_tools(body: &Value) -> Result<Option<Value>, String> {
 }
 
 /// Normalize text part lists as `jinja_template_utils.py` does, and apply
-/// [`split_continuation`] on a trailing assistant turn.
+/// [`split_jinja_continuation`] on a trailing assistant turn.
 fn prepare_typed_messages(
     request: &CreateChatCompletionRequest,
     continuing: bool,
+    format: Option<bool>,
     response_template_parser: bool,
     flatten_text_parts: bool,
     flatten_tool_text_parts: bool,
@@ -630,7 +844,7 @@ fn prepare_typed_messages(
     {
         *content = "".into();
     }
-    let prefix = split_continuation(&mut messages, continuing);
+    let prefix = split_jinja_continuation(&mut messages, continuing, format);
     // `apply_chat_template` fails on an empty conversation.
     if messages.is_empty() {
         return Err(TemplateError::Renderer {
@@ -1506,8 +1720,13 @@ mod tests {
             "messages": [{"role": "user", "content": "Hi"}],
             "reasoning_effort": "none",
         });
-        let from_req_args =
-            TemplateArgs::from_request(&req_none, &defaults, formatter.effective_hooks()).unwrap();
+        let from_req_args = TemplateArgs::from_request(
+            &req_none,
+            &defaults,
+            ChatInput::Chat,
+            formatter.effective_hooks(),
+        )
+        .unwrap();
         let typed_none: CreateChatCompletionRequest =
             serde_json::from_value(req_none.clone()).unwrap();
         let expected_none = formatter
@@ -1680,6 +1899,7 @@ mod tests {
             json!({"role": "user", "content": [{"type": "text", "text": "hi"}]}),
             None,
             true,
+            super::ChatInput::Chat,
         ) {
             Err(TemplateError::NeedsRenderFallback { ref message })
                 if message == "parts-list content with an unknown Jinja content format" => {}
@@ -1768,5 +1988,190 @@ mod tests {
                 .into_text(),
             "UNSET|NONE:Hi"
         );
+    }
+
+    #[test]
+    fn explicit_jinja_continuation_handles_parts_trim_missing_model_jinja_and_compat_decline() {
+        let none = HashMap::new();
+
+        // OpenAI-parts template: marks trailing text part and truncates closing tag.
+        let parts_fmt = jinja(
+            "{% for m in messages %}<{{ m.role }}>{% for p in m.content %}{{ p.text }}{% endfor %}</{{ m.role }}>{% endfor %}",
+        );
+        let parts_req = json!({
+            "messages": [
+                {"role": "user", "content": [{"type": "text", "text": "Hi"}]},
+                {"role": "assistant", "content": [{"type": "text", "text": "Hel"}]},
+            ],
+            "chat_template_kwargs": {"continue_final_message": true},
+        });
+        let prepared = parts_fmt
+            .prepare_chat_format(&parts_req, &none, false, false, Default::default())
+            .unwrap();
+        assert_eq!(prepared.prompt.as_str(), "<user>Hi</user><assistant>Hel");
+        assert!(prepared.continuation.is_empty());
+
+        // Empty content parts array -> 400.
+        let empty_parts = json!({
+            "messages": [
+                {"role": "user", "content": [{"type": "text", "text": "Hi"}]},
+                {"role": "assistant", "content": []},
+            ],
+            "chat_template_kwargs": {"continue_final_message": true},
+        });
+        assert!(matches!(
+            parts_fmt.prepare_chat_format(&empty_parts, &none, false, false, Default::default()),
+            Err(TemplateError::Renderer { ref message })
+                if message == "continue_final_message requires text in the last message"
+        ));
+
+        // `| trim` strips END_MARKER's trailing space; `finish_jinja_continuation` trims trailing
+        // whitespace before `pos`, whereas a non-trimming template preserves trailing space.
+        let trim_fmt = jinja(
+            "{% for m in messages %}<{{ m.role }}>{{ m.content | trim }}</{{ m.role }}>{% endfor %}",
+        );
+        let plain_fmt = jinja(
+            "{% for m in messages %}<{{ m.role }}>{{ m.content }}</{{ m.role }}>{% endfor %}",
+        );
+        let trailing_space_req = json!({
+            "model": "m",
+            "messages": [
+                {"role": "user", "content": "Hi"},
+                {"role": "assistant", "content": "Hel "},
+            ],
+            "chat_template_kwargs": {"continue_final_message": true},
+        });
+        let trimmed = trim_fmt
+            .prepare_chat_format(&trailing_space_req, &none, false, false, Default::default())
+            .unwrap();
+        assert_eq!(trimmed.prompt.as_str(), "<user>Hi</user><assistant>Hel");
+        let untrimmed = plain_fmt
+            .prepare_chat_format(&trailing_space_req, &none, false, false, Default::default())
+            .unwrap();
+        assert_eq!(untrimmed.prompt.as_str(), "<user>Hi</user><assistant>Hel ");
+
+        let str_req = json!({
+            "model": "m",
+            "messages": [
+                {"role": "user", "content": "Hi"},
+                {"role": "assistant", "content": "Hel"},
+            ],
+            "chat_template_kwargs": {"continue_final_message": true},
+        });
+
+        // Static message-dropping template -> 400 "final message does not appear".
+        let dropping = jinja("STATIC_ONLY");
+        assert!(matches!(
+            dropping.prepare_chat_format(&str_req, &none, false, false, Default::default()),
+            Err(TemplateError::Renderer { ref message })
+                if message == "final message does not appear in the rendered chat"
+        ));
+
+        // Model-Jinja (`Glm53`) explicit continuation truncates after the final message.
+        let glm53 = ChatFormatter::from_tokenizer_config(&json!({
+            "chat_template": "{#- [gMASK]<sop> Reasoning Effort: <tool_call> <arg_key> <arg_value> -#}{% for m in messages %}<{{ m.role }}>{{ m.content }}</{{ m.role }}>{% endfor %}"
+        }))
+        .unwrap();
+        assert!(matches!(glm53, ChatFormatter::Glm53 { .. }));
+        let glm_prepared = glm53
+            .prepare_chat_format(&str_req, &none, false, false, Default::default())
+            .unwrap();
+        assert_eq!(
+            glm_prepared.prompt.as_str(),
+            "<user>Hi</user><assistant>Hel"
+        );
+
+        // `prepare_chat_format_compat` declines `chat_template_kwargs.continue_final_message`.
+        let typed: CreateChatCompletionRequest = serde_json::from_value(str_req.clone()).unwrap();
+        assert!(matches!(
+            trim_fmt.prepare_chat_format_compat(&typed, &str_req, &none, false, false),
+            Err(TemplateError::NeedsRenderFallback { ref message })
+                if message == "chat_template_kwargs.continue_final_message"
+        ));
+    }
+
+    #[test]
+    fn kimi_k25_explicit_format_declines_after_validation() {
+        let req = json!({"messages": [{"role": "user", "content": "Hi"}]});
+        let ChatFormatter::HuggingFace {
+            formatter: inner,
+            thinking,
+            ..
+        } = jinja("{{ messages[0].content }}")
+        else {
+            panic!("expected HuggingFace formatter");
+        };
+        let kimi_k25 = ChatFormatter::KimiK25 {
+            formatter: inner,
+            thinking,
+            response_template_parser: false,
+        };
+        assert!(matches!(
+            kimi_k25.validate_chat_format(&req, &HashMap::new(), true, Default::default()),
+            Err(TemplateError::NeedsRenderFallback { message })
+                if message.contains("explicit formatting")
+        ));
+        assert!(matches!(
+            kimi_k25.prepare_chat_format(&req, &HashMap::new(), true, false, Default::default()),
+            Err(TemplateError::NeedsRenderFallback { message })
+                if message.contains("explicit formatting")
+        ));
+    }
+
+    #[test]
+    fn prepare_chat_format_compat_honors_generation_prompt_and_guards_mode() {
+        let formatter = jinja(
+            "{% for m in messages %}<{{ m.role }}>{{ m.content }}{% endfor %}\
+             {% if add_generation_prompt %}<assistant>{% endif %}",
+        );
+        let body = json!({"model": "m", "messages": trailing("Hel".into())});
+        let request: CreateChatCompletionRequest = serde_json::from_value(body.clone()).unwrap();
+        let no_gen = formatter
+            .prepare_chat_format_compat(&request, &body, &HashMap::new(), false, true)
+            .unwrap();
+        assert!(no_gen.add_special_tokens);
+        assert_eq!(no_gen.into_text(), "<user>Hi<assistant>Hel");
+
+        let with_gen = formatter
+            .prepare_chat_format_compat(&request, &body, &HashMap::new(), true, false)
+            .unwrap();
+        assert!(!with_gen.add_special_tokens);
+        assert_eq!(with_gen.into_text(), "<user>Hi<assistant>Hel<assistant>");
+
+        // Explicit `add_generation_prompt=false` conflicts with `continue_final_message=true`.
+        let conflict = json!({
+            "model": "m",
+            "messages": trailing("Hel".into()),
+            "continue_final_message": true,
+        });
+        let conflict_req: CreateChatCompletionRequest =
+            serde_json::from_value(conflict.clone()).unwrap();
+        assert!(matches!(
+            formatter.prepare_chat_format_compat(
+                &conflict_req,
+                &conflict,
+                &HashMap::new(),
+                false,
+                false,
+            ),
+            Err(TemplateError::Renderer { message })
+                if message.contains("continue_final_message needs add_generation_prompt")
+        ));
+
+        // Legacy and native formatters reject explicit `add_generation_prompt` even on compat.
+        let legacy = crate::load_chat_formatter(None, None, None, Some("chatml")).unwrap();
+        for unsupported in [legacy, ChatFormatter::KimiK3] {
+            assert!(matches!(
+                unsupported.prepare_chat_format_compat(
+                    &request,
+                    &body,
+                    &HashMap::new(),
+                    false,
+                    false,
+                ),
+                Err(TemplateError::Renderer { message })
+                    if message.contains("add_generation_prompt is supported only with a Jinja")
+            ));
+        }
     }
 }

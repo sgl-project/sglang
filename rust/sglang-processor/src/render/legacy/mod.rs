@@ -251,6 +251,7 @@ impl LegacyFormatter {
         body: &Value,
         default_kwargs: &std::collections::HashMap<String, Value>,
         continuing: bool,
+        add_generation_prompt: bool,
     ) -> Result<String, TemplateError> {
         let mut system_message = self.spec.system_message.clone();
         let mut messages: Vec<(String, String)> = Vec::new();
@@ -329,7 +330,7 @@ impl LegacyFormatter {
             &system_message,
             &mut messages,
             continuing,
-            true,
+            add_generation_prompt,
             enable_thinking.as_deref(),
         )
     }
@@ -1788,6 +1789,7 @@ mod tests {
             args: enable_defaults.clone(),
             messages: None,
             tools: None,
+            add_generation_prompt: None,
         };
         match formatter.render_prompt(&prompt_enabled) {
             Err(TemplateError::NeedsRenderFallback { ref message })
@@ -1799,6 +1801,7 @@ mod tests {
             args: null_defaults,
             messages: None,
             tools: None,
+            add_generation_prompt: None,
         };
         assert_eq!(
             formatter.render_prompt(&prompt_null).unwrap().as_str(),

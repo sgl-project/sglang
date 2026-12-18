@@ -7,13 +7,14 @@ use dynamo_renderer::PromptFormatter;
 use serde_json::{Value, json};
 
 use super::pydantic_dump::{
-    continues_final_message, engine_message, parse_tool_arguments, split_continuation,
+    continues_final_message, engine_message, parse_tool_arguments, split_jinja_continuation,
 };
 use super::template_context::{
     has_negative_zero, join_text_parts, prepare_model_jinja_args, render_model_jinja,
     template_tools,
 };
 use crate::render::RenderError;
+use crate::render::template::ChatInput;
 
 /// `template_detection._is_glm53`: GLM-4.5's prompt and tool-call format, with a
 /// `Reasoning Effort:` header in place of the `enable_thinking` toggle.
@@ -37,9 +38,12 @@ pub(crate) fn render(
     message_context: &str,
     request: &Value,
     defaults: &HashMap<String, Value>,
+    input: ChatInput,
 ) -> Result<(String, String), RenderError> {
-    let args = prepare_model_jinja_args(request, defaults, Default::default(), false)?;
-    let tools = template_tools(request)?;
+    let format = input.format();
+    let (args, kwargs_continuation) =
+        prepare_model_jinja_args(request, defaults, input, Default::default(), false)?;
+    let tools = template_tools(request, input)?;
     let Some(messages) = request["messages"].as_array() else {
         return Err("messages must be an array".into());
     };
@@ -48,7 +52,7 @@ pub(crate) fn render(
         .map(template_message)
         .collect::<Result<Vec<_>, _>>()?;
     let continuing = continues_final_message(request)?;
-    let prefix = split_continuation(&mut messages, continuing);
+    let prefix = split_jinja_continuation(&mut messages, continuing, format);
     // `apply_chat_template` fails on an empty conversation.
     if messages.is_empty() {
         return Err("no messages to render".into());
@@ -71,7 +75,15 @@ pub(crate) fn render(
             "U+001C..U+001F in assistant content".into(),
         ));
     }
-    let prompt = render_model_jinja(formatter, Some(message_context), messages, tools, args)?;
+    let prompt = render_model_jinja(
+        formatter,
+        Some(message_context),
+        messages,
+        tools,
+        args,
+        format,
+        kwargs_continuation,
+    )?;
     Ok((prompt, prefix))
 }
 
@@ -192,6 +204,7 @@ mod tests {
             args: std::collections::HashMap::from([("__sglang_glm53_messages".into(), json!([]))]),
             messages: None,
             tools: None,
+            add_generation_prompt: None,
         };
         assert_eq!(
             formatter.render_prompt(&request).unwrap().as_str(),
