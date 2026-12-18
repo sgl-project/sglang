@@ -418,14 +418,26 @@ class TestBatchInvariantOps(CustomTestCase):
                             )
                             self._assert_batch_invariant_results(difflist, dtype, name)
 
-    def _test_bmm_batch_invariance(self, B, M, K, N, dtype):
+    def _test_bmm_batch_invariance(
+        self, B, M, K, N, dtype, b_transposed=False, amplitude=100
+    ):
         """
         Test that BMM operations produce identical results for:
         - Method 1: BMM with subset of batches
         - Method 2: BMM with all batches, then slice
         """
-        a = torch.linspace(-100, 100, B * M * K, dtype=dtype).reshape(B, M, K)
-        b = torch.linspace(-100, 100, B * K * N, dtype=dtype).reshape(B, K, N)
+        lo, hi = -amplitude, amplitude
+        a = torch.linspace(lo, hi, B * M * K, dtype=dtype).reshape(B, M, K)
+        if b_transposed:
+            # Same values, swapped strides: callers reach aten::bmm with a
+            # transposed view, and the kernel must not need B contiguous.
+            b = (
+                torch.linspace(lo, hi, B * N * K, dtype=dtype)
+                .reshape(B, N, K)
+                .transpose(1, 2)
+            )
+        else:
+            b = torch.linspace(lo, hi, B * K * N, dtype=dtype).reshape(B, K, N)
 
         # Method 1: BMM with subset (first 2 batches)
         subset_size = min(2, B)
@@ -439,11 +451,15 @@ class TestBatchInvariantOps(CustomTestCase):
         diff = (out1 - out2).abs().max()
         return diff.item()
 
-    def _run_bmm_multiple_iterations(self, iters, B, M, K, N, dtype):
+    def _run_bmm_multiple_iterations(
+        self, iters, B, M, K, N, dtype, b_transposed=False, amplitude=100
+    ):
         """Run multiple BMM iterations and collect diff statistics"""
         difflist = []
         for _ in range(iters):
-            diff = self._test_bmm_batch_invariance(B, M, K, N, dtype)
+            diff = self._test_bmm_batch_invariance(
+                B, M, K, N, dtype, b_transposed=b_transposed, amplitude=amplitude
+            )
             difflist.append(diff)
         return difflist
 
@@ -501,6 +517,39 @@ class TestBatchInvariantOps(CustomTestCase):
                         with set_batch_invariant_mode(True):
                             difflist = self._run_bmm_multiple_iterations(
                                 iters=5, B=B, M=M, K=K, N=N, dtype=dtype
+                            )
+                            self._assert_batch_invariant_results(difflist, dtype, name)
+
+    def test_bmm_dtypes_and_layouts(self):
+        """BMM must launch and stay batch-invariant for every supported dtype,
+        with B contiguous and with B a transposed view.
+
+        Parts with 64 KB of shared memory could not launch these kernels at all:
+        the 3-stage tiles need 96-144 KB.
+        """
+        # (B, M, K, N); the second is the shape reported on gfx928 in #48968.
+        test_cases = [
+            ("BMM-Layout-1", 4, 8, 64, 128),
+            ("BMM-Layout-2", 8, 127, 64, 127),
+        ]
+
+        for name, B, M, K, N in test_cases:
+            for dtype in (torch.float32, torch.float16, torch.bfloat16):
+                for b_transposed in (False, True):
+                    with self.subTest(
+                        name=name, dtype=dtype, b_transposed=b_transposed
+                    ):
+                        with set_batch_invariant_mode(True):
+                            difflist = self._run_bmm_multiple_iterations(
+                                iters=3,
+                                B=B,
+                                M=M,
+                                K=K,
+                                N=N,
+                                dtype=dtype,
+                                b_transposed=b_transposed,
+                                # K * amplitude^2 must stay inside fp16's range.
+                                amplitude=4,
                             )
                             self._assert_batch_invariant_results(difflist, dtype, name)
 
