@@ -486,9 +486,12 @@ def _glm5_next_hf_fixture(proc, media):
     images = [object() for _ in grids[_I]]
     mm_out = BaseMultiModalProcessorOutput("prompt", images=images, videos=frames)
     proc.load_mm_data = AsyncMock(return_value=mm_out)
+    proc._encode_image_prompt = Mock(return_value=ids)
     proc.process_mm_data = Mock(return_value=ret)
     req = _NS(video_data=["fixture"] * len(frames))
-    return asyncio.run(proc.process_mm_data_async(images, "prompt", req)), ret, offsets
+    with MediaThreadPool(max_workers=1) as proc.io_executor:
+        out = asyncio.run(proc.process_mm_data_async(images, "prompt", req))
+    return out, ret, offsets
 
 
 def _rope(proc, input_ids, ret, mask=None):
