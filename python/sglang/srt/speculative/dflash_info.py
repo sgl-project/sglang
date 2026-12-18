@@ -122,20 +122,22 @@ class DFlashVerifyInput(SpecInput):
             write_cols=self.iteration_cols,
         )
 
+        from sglang.srt.layers.cp.dp_attn_tp_graphs import (
+            active_decode_graph_runner,
+        )
+
+        graph_runner = active_decode_graph_runner(
+            target_worker.model_runner, verify_forward_batch
+        )
         can_run_cuda_graph = bool(
-            target_worker.model_runner.decode_cuda_graph_runner
-            and target_worker.model_runner.decode_cuda_graph_runner.can_run_graph(
-                verify_forward_batch
-            )
+            graph_runner and graph_runner.can_run_graph(verify_forward_batch)
         )
         if _is_npu or defer_metadata_init:
             # DP padding can change the live rows and graph eligibility.
             # ModelRunner owns planning after final batch preparation.
             return verify_forward_batch, can_run_cuda_graph
         elif can_run_cuda_graph:
-            target_worker.model_runner.decode_cuda_graph_runner.load_batch(
-                verify_forward_batch
-            )
+            graph_runner.load_batch(verify_forward_batch)
         elif not batch.forward_mode.is_idle():
             target_worker.model_runner.attn_backend.init_forward_metadata(
                 verify_forward_batch

@@ -181,6 +181,7 @@ from sglang.srt.managers.io_struct import (
     DestroyWeightsUpdateGroupReqInput,
     DetachHiCacheStorageReqInput,
     DetachHiCacheStorageReqOutput,
+    DpTpSwitchReqInput,
     DumperControlReqInput,
     DumperControlReqOutput,
     EndWeightUpdateReqInput,
@@ -2315,6 +2316,7 @@ class Scheduler(
                 (UnloadLoRAAdapterReqInput, self.unload_lora_adapter),
                 (PauseGenerationReqInput, self.pause_generation),
                 (ContinueGenerationReqInput, self.continue_generation),
+                (DpTpSwitchReqInput, self.handle_dp_tp_switch),
                 (ConfigureLoggingReq, self.configure_logging),
                 (ScaleElasticEPReqInput, self.handle_scale_elastic_ep),
                 (DumperControlReqInput, self.handle_dumper_control),
@@ -2468,6 +2470,8 @@ class Scheduler(
                 self._record_scheduler_state_for_paused_engine()
                 continue
 
+            self._maybe_dp_tp_switch()
+
             # Get the next batch to run
             plan = self.get_next_batch_to_run(
                 running_batch=self.running_batch, last_batch=self.last_batch
@@ -2511,6 +2515,8 @@ class Scheduler(
             if self.pause_state.paused:
                 self._record_scheduler_state_for_paused_engine()
                 continue
+
+            self._maybe_dp_tp_switch()
 
             process_last_batch_early = self.should_process_last_batch_early(
                 self.last_batch
@@ -2690,13 +2696,23 @@ class Scheduler(
             self._flush_linker_ingress_batch()
 
         # Skip health check when server is busy — ongoing requests already carry health info.
-        if is_health_check_generate_req(recv_req) and not self.is_fully_idle(
-            for_health_check=True
-        ):
-            self.return_health_check_ipcs.append(
-                getattr(recv_req, "http_worker_ipc", None)
+        if is_health_check_generate_req(recv_req):
+            from sglang.srt.layers.cp.cp_decode_attn_tp import (
+                dp_decode_attn_tp_requested,
             )
-            return
+
+            # While the DP-TP TP slice view is active, a 1-token health probe
+            # would show up as new waiting work only on its owner rank: it
+            # would force exit_tp (idle probes) or break the replicated-batch
+            # invariant if scheduled in TP. Acknowledge it like the busy path
+            # without enqueueing/scheduling it.
+            if dp_decode_attn_tp_requested() or not self.is_fully_idle(
+                for_health_check=True
+            ):
+                self.return_health_check_ipcs.append(
+                    getattr(recv_req, "http_worker_ipc", None)
+                )
+                return
 
         if vmm_errors is not None and any(vmm_errors):
             self._dispatch_tokenized_mm_requests(recv_req, vmm_errors)
@@ -5103,6 +5119,10 @@ class Scheduler(
 
         if self.dllm_config is not None:
             new_batch = self.get_new_batch_dllm(running_batch, staged)
+        elif self._dp_tp_hold_prefill_for_guard():
+            # Hold new prefills until the async TP guard exits the view next
+            # iteration; a single-rank prefill would break the replicated batch.
+            new_batch = None
         elif self._should_defer_prefill(running_batch):
             new_batch = None
             self._negotiate_prefill_delayer_while_deferring()
@@ -5988,6 +6008,11 @@ class Scheduler(
             for req in batch.reqs
             if req.inflight_steps > 0
             and req.beam_group is None
+            # enter_tp may have marked this in-flight result to be dropped
+            # (rewound by the DP<->TP switch). It will not commit the predicted
+            # finishing token, so filtering the req out here would lose it:
+            # the dropped result never sets finished and no next step remains.
+            and not getattr(req, "_dp_tp_drop_next_step", 0)
             and req.next_output_finishes_by_length()
         ]
 
@@ -6908,8 +6933,118 @@ class Scheduler(
         self._publish_pending_elastic_scale(model_runner)
 
     @scheduler_stage_method(SCHEDULER_STAGE_IDLE)
+    def _init_dp_tp_prep_host_pool(self):
+        """Pre-register the reusable DP->TP staging host buffer while idle.
+
+        cudaHostRegister on ~1.5GB blocks CUDA launches for ~177ms; doing it
+        once here keeps the cost out of the decode/switch critical path.
+        """
+        if getattr(self, "_dp_tp_prep_host_pool_tried", False):
+            return
+        self._dp_tp_prep_host_pool_tried = True
+        try:
+            if not envs.SGLANG_DP_DECODE_ATTN_TP.get():
+                return
+            pools, _page_sizes = self._dp_tp_switch_kv_pools()
+            if not pools:
+                return
+            max_tokens = int(
+                getattr(self.model_config, "context_len", 0)
+                or getattr(self.server_args, "context_length", 0)
+                or 8192
+            )
+            from sglang.srt.managers.dp_tp_switch_enter import init_prep_host_pool
+
+            t0 = time.perf_counter()
+            pool = init_prep_host_pool(self, pools, max_tokens)
+            if pool is not None:
+                logger.info(
+                    "[enter_tp_prep] persistent host staging pool registered: capacity=%.1fMB "
+                    "bytes_per_token=%.1f init=%.1fms",
+                    pool["capacity"] / (1024.0 * 1024.0),
+                    pool.get("bytes_per_token", 0.0),
+                    (time.perf_counter() - t0) * 1000.0,
+                )
+        except Exception:  # noqa: BLE001
+            logger.debug("[enter_tp_prep] host staging pool init failed", exc_info=True)
+
+    @scheduler_stage_method(SCHEDULER_STAGE_IDLE)
+    def _warmup_dp_tp_plan_ops(self):
+        """Warm the GPU kernels used by non-PageAligned finish planning.
+
+        The first TARGET_VERIFY/TP switch plans SwaMapped/SwaPageRing/ReqScoped
+        regions on the scheduler thread; lazy CUDA module loading there was
+        measured at ~1.1s inside the quiesced finish window. Running one dummy
+        save/load plan per non-PageAligned region while idle pays that warm-up
+        before any request arrives (hidden from the switch).
+        """
+        if getattr(self, "_dp_tp_plan_warmed", False):
+            return
+        self._dp_tp_plan_warmed = True
+        try:
+            if not envs.SGLANG_DP_DECODE_ATTN_TP.get():
+                return
+            pools, _page_sizes = self._dp_tp_switch_kv_pools()
+            if not pools:
+                return
+            from sglang.srt.managers.dp_tp_switch_enter import _swa_page_plan
+            from sglang.srt.mem_cache.kv_region import (
+                KVRegion,
+                PageAligned,
+                RequestCtx,
+                SwaMapped,
+            )
+
+            t_warm = time.perf_counter()
+            for region in pools.values():
+                if not isinstance(region, KVRegion):
+                    continue
+                if isinstance(region.addressing, PageAligned):
+                    continue
+                try:
+                    dev = region.tensors[0].device
+                    page_size = int(
+                        getattr(
+                            region.addressing,
+                            "page_size",
+                            getattr(region.addressing, "swa_page_size", 16),
+                        )
+                        or 16
+                    )
+                    n_tok = max(2, page_size * 2)
+                    if isinstance(region.addressing, SwaMapped):
+                        # Exercise the exact helper used by prep/finalize
+                        # (CPU slot list -> GPU tensor -> mapping gather -> CPU).
+                        _swa_page_plan(
+                            region,
+                            [0] * n_tok,
+                        )
+                    else:
+                        ctx = RequestCtx(
+                            token_indices=torch.tensor(
+                                [0] * n_tok, dtype=torch.int64, device=dev
+                            ),
+                            req_pool_idx=0,
+                        )
+                        _rows, side = region.addressing.save_plan(ctx)
+                        region.addressing.load_plan(ctx, side)
+                        if side is not None:
+                            side.tolist()
+                except Exception:  # noqa: BLE001
+                    continue
+            if torch.cuda.is_available():
+                torch.cuda.synchronize()
+            logger.info(
+                "[dp_tp_switch] plan warmup done in %.1fms",
+                (time.perf_counter() - t_warm) * 1000.0,
+            )
+        except Exception:  # noqa: BLE001
+            logger.debug("[dp_tp_switch] plan warmup failed", exc_info=True)
+
     def on_idle(self):
         """Idle housekeeping: guard, check, metrics, reset, sleep."""
+        self._init_dp_tp_prep_host_pool()
+        self._warmup_dp_tp_plan_ops()
         self.dp_attn_adapter.drop_sync_wait_carry()
         self.deferred_responses.stream_released()
         # Flush any health-check signal deferred while the engine was busy.
@@ -6954,7 +7089,35 @@ class Scheduler(
         if self.enable_unified_memory:
             self.token_to_kv_pool_allocator.flush_opportunistic()
 
-        self.invariant_checker.run(CheckPhase.IDLE)
+        # A DP->TP shadow may still be in `last_batch` when `exit_tp` runs
+        # (overlap); its KV is released only after it leaves that batch. Flush
+        # here and skip the invariant while any remain.
+        if getattr(self, "_dp_tp_shadow_pending", None):
+            from sglang.srt.managers.dp_tp_switch_enter import flush_shadow_release
+
+            flush_shadow_release(self)
+        from sglang.srt.layers.cp.cp_decode_attn_tp import (
+            dp_decode_attn_tp_requested,
+        )
+
+        # Freed pages wait on an in-flight forward (ForwardSteps pending
+        # ledger) before joining the free list. The idle pool census is only
+        # meaningful once no recorded forward is unprocessed; running it while
+        # a forward (e.g. the prefill that overlapped our deferred shadow free)
+        # is still pending reports those pages as a false leak.
+        from sglang.srt.mem_cache.kv.alloc.forward_steps import forward_steps_of
+
+        _fwd_steps = forward_steps_of(
+            getattr(self, "token_to_kv_pool_allocator", None)
+        )
+        forward_pending = bool(_fwd_steps is not None and _fwd_steps.in_flight())
+        shadow_pending = (
+            bool(getattr(self, "_dp_tp_shadow_pending", None))
+            or dp_decode_attn_tp_requested()
+            or forward_pending
+        )
+        if not shadow_pending:
+            self.invariant_checker.run(CheckPhase.IDLE)
         self.gc_controller.on_idle(self.forward_ct)
 
         # metrics every 30s
@@ -7654,6 +7817,498 @@ class Scheduler(
         ):
             self.disagg_decode_prealloc_queue.enqueue_held_rebootstrap()
         self.pause_state.resume()
+
+    def _dp_tp_record_gloo(self, name, total_s):
+        if os.environ.get("SGLANG_DP_TP_PROFILE", "0") != "1":
+            return
+        prof = getattr(self, "_dp_tp_gloo_prof", None)
+        if prof is None:
+            prof = self._dp_tp_gloo_prof = {}
+        st = prof.setdefault(name, [0.0, 0])
+        st[0] += total_s
+        st[1] += 1
+        if st[1] % 100 == 0:
+            logger.info(
+                "[dp_tp_profile] gloo %s n=%d total_ms=%.2f avg_us=%.1f",
+                name,
+                st[1],
+                st[0] * 1000.0,
+                st[0] / st[1] * 1e6,
+            )
+
+    def _init_dp_tp_shm_guard(self):
+        """Set up the single-node shared-memory TP guard barrier (or False).
+
+        Per-TP-iteration gloo all-reduce costs 0.3-0.5ms CPU and sits on the
+        idle-TP new-request critical path. On a single node all scheduler
+        processes can instead rendezvous through a tiny /dev/shm file (~60us).
+        Multi-node falls back to the gloo collective.
+        """
+        import socket
+        import struct
+        import uuid
+
+        host = socket.gethostname()
+        try:
+            hosts = self.tp_group.all_gather_object(host)
+        except Exception:  # noqa: BLE001
+            self._dp_tp_shm_guard = False
+            return False
+        if (
+            not os.path.isdir("/dev/shm")
+            or len(hosts) != int(self.tp_group.world_size or 1)
+            or any(h != host for h in hosts)
+        ):
+            self._dp_tp_shm_guard = False
+            return False
+
+        world = int(self.tp_group.world_size or 1)
+        rank = int(getattr(self.tp_group, "rank_in_group", 0))
+        uid = uuid.uuid4().hex if rank == 0 else None
+        ids = self.tp_group.all_gather_object(uid)
+        uid = next((x for x in ids if x), None)
+        if uid is None:
+            self._dp_tp_shm_guard = False
+            return False
+        path = f"/dev/shm/sgl_dp_tp_guard_{uid}"
+        lock_path = path + ".lock"
+        size = 64 + 2 * world * 16
+        if rank == 0:
+            fd0 = os.open(path, os.O_CREAT | os.O_TRUNC | os.O_RDWR, 0o600)
+            os.ftruncate(fd0, size)
+            os.close(fd0)
+            lfd0 = os.open(lock_path, os.O_CREAT | os.O_TRUNC | os.O_RDWR, 0o600)
+            os.close(lfd0)
+        self.tp_group.barrier()
+        fd = os.open(path, os.O_RDWR)
+        lfd = os.open(lock_path, os.O_RDWR)
+        if rank == 0:
+            os.pwrite(fd, struct.pack("<qq", 0, 0), 0)
+        self.tp_group.barrier()
+        if rank == 0:
+            for p in (path, lock_path):
+                try:
+                    os.unlink(p)
+                except OSError:
+                    pass
+        state = {
+            "fd": fd,
+            "lfd": lfd,
+            "path": path,
+            "lock_path": lock_path,
+            "rank": rank,
+            "world": world,
+        }
+        self._dp_tp_shm_guard = state
+        return state
+
+    def _dp_tp_shm_exchange(self, v0, v1):
+        """One single-node barrier round exchanging two int64 values per rank.
+
+        Returns ``(sum(v0), sum(v1))``.  Uses the same double-buffered
+        /dev/shm phase protocol as the TP guard; ~60us on 4 ranks vs 0.3-0.5ms
+        gloo and never touches the MLP-sync cpu_group.
+        """
+        import fcntl
+        import struct
+        import time as _time
+
+        state = self._dp_tp_shm_guard
+        fd = state["fd"]
+        lfd = state["lfd"]
+        rank = state["rank"]
+        world = state["world"]
+        fcntl.flock(lfd, fcntl.LOCK_EX)
+        try:
+            count, phase = struct.unpack("<qq", os.pread(fd, 16, 0))
+            old_phase = phase
+            os.pwrite(
+                fd,
+                struct.pack("<qq", int(v0), int(v1)),
+                64 + old_phase * world * 16 + rank * 16,
+            )
+            count += 1
+            if count >= world:
+                count = 0
+                phase = 1 - old_phase
+            os.pwrite(fd, struct.pack("<qq", count, phase), 0)
+        finally:
+            fcntl.flock(lfd, fcntl.LOCK_UN)
+        while True:
+            _, cur_phase = struct.unpack("<qq", os.pread(fd, 16, 0))
+            if cur_phase != old_phase:
+                break
+            _time.sleep(0.00002)
+        raw = os.pread(fd, world * 16, 64 + old_phase * world * 16)
+        vals = struct.unpack(f"<{2 * world}q", raw)
+        return sum(vals[0::2]), sum(vals[1::2])
+
+    def _dp_tp_shm_guard_step(self, waiting):
+        """One barrier round exchanging local waiting bits; returns any waiting."""
+        _, waiting_sum = self._dp_tp_shm_exchange(0, 1 if waiting else 0)
+        return waiting_sum > 0
+
+    def _dp_tp_sync_control_sum(self, vals, group, name):
+        """Same-iteration control all-reduce (TP guard / auto DP+prep polling).
+
+        Running synchronously before get_next_batch_to_run both lets the TP
+        guard exit before admitting a new prefill and keeps the control sum
+        strictly ordered with the DP-attention MLP-sync collectives on the same
+        cpu_group. The CPU gloo round-trip runs while the previous forward is
+        in flight on the GPU.
+        """
+        t0 = time.perf_counter()
+        torch.distributed.all_reduce(
+            vals,
+            op=torch.distributed.ReduceOp.SUM,
+            group=group,
+        )
+        self._dp_tp_record_gloo(name, time.perf_counter() - t0)
+        return vals
+
+    def _dp_tp_hold_prefill_for_guard(self) -> bool:
+        if not self.waiting_queue:
+            return False
+        from sglang.srt.layers.cp.cp_decode_attn_tp import (
+            dp_decode_attn_tp_requested,
+        )
+
+        return dp_decode_attn_tp_requested()
+
+    def _maybe_dp_tp_switch(self):
+        """Automatically switch DP<->TP decode views on long-tail traffic.
+
+        Each rank observes the same global live/waiting state via a synchronous
+        control all-reduce and runs the same deterministic trigger state machine
+        so all ranks enter quiesce together. Synchronous control sums stay
+        ordered with DP-attention MLP-sync collectives on the same cpu_group.
+        """
+        # Deferred enter_tp (see handle_dp_tp_switch): the previous iteration's
+        # result has been applied on every rank by now, so owner and shadows
+        # snapshot the same (rid, seqlen).
+        #
+        # Do NOT return: a request ingested earlier in THIS iteration is about to
+        # be admitted with the view already on but its KV only on the owner, so
+        # the sliced o_proj would mix two requests' head shards. Falling through
+        # lets the new-work guard below exit TP first.
+        if getattr(self, "_dp_tp_switch_deferred", False):
+            self._dp_tp_switch_deferred = False
+            from sglang.srt.managers.dp_tp_switch_enter import enter_tp
+
+            summary = enter_tp(self, None, None, pools_fn=self._dp_tp_switch_kv_pools)
+            logger.info("[dp_tp_switch enter_tp] %s", summary)
+
+        if (self.tp_group.world_size or 1) <= 1:
+            return
+
+        # Only release point for shadows: flush each iteration; they are freed
+        # once they leave `last_batch` (avoids use-after-free under overlap).
+        from sglang.srt.managers.dp_tp_switch_enter import flush_shadow_release
+
+        if getattr(self, "_dp_tp_shadow_pending", None):
+            _t_flush = time.perf_counter()
+            _freed_shadow = flush_shadow_release(self)
+            _flush_ms = (time.perf_counter() - _t_flush) * 1000.0
+            if _freed_shadow:
+                logger.info(
+                    "[dp_tp_switch] deferred shadow KV release: %d requests (%.2fms)",
+                    _freed_shadow,
+                    _flush_ms,
+                )
+            elif os.environ.get("SGLANG_DP_TP_PROFILE", "0") == "1":
+                logger.info(
+                    "[dp_tp_profile] deferred flush_shadow pending last_batch: %.2fms pending=%d",
+                    _flush_ms,
+                    len(getattr(self, "_dp_tp_shadow_pending", []) or []),
+                )
+
+        from sglang.srt.layers.cp.cp_decode_attn_tp import (
+            dp_decode_attn_tp_requested,
+        )
+
+        group = self.tp_group.cpu_group
+
+        # In-flight preparation for automatic DP->TP switch: the KV prefix copy
+        # runs on a background stream/thread while the DP view keeps decoding.
+        prep = getattr(self, "_dp_tp_enter_prep", None)
+        if prep is not None:
+            from sglang.srt.managers.dp_tp_switch_enter import (
+                abort_enter_tp_prepare,
+                finish_enter_tp_prepare,
+            )
+            from sglang.srt.layers.cp.cp_decode_attn_tp import (
+                dp_decode_attn_tp_requested as _prep_in_tp,
+            )
+
+            tp_world = int(self.tp_group.world_size or 1)
+            trigger = getattr(self, "_dp_tp_switch_trigger", None)
+            # Keep this poll synchronous and off the MLP-sync gloo group: a
+            # pipelined gloo all-reduce interleaved with DP-attention MLP-sync
+            # gather/broadcast on the same cpu_group deadlocked at 55K prep.
+            shm_guard = getattr(self, "_dp_tp_shm_guard", None)
+            if shm_guard is None:
+                shm_guard = self._init_dp_tp_shm_guard()
+            if shm_guard:
+                done_sum, err_sum = self._dp_tp_shm_exchange(
+                    1 if prep.done() else 0,
+                    1 if prep.error() is not None else 0,
+                )
+            else:
+                vals = torch.tensor(
+                    [
+                        1 if prep.done() else 0,
+                        1 if prep.error() is not None else 0,
+                    ],
+                    dtype=torch.int64,
+                )
+                self._dp_tp_sync_control_sum(vals, group, "enter_tp_prep_ready")
+                done_sum = int(vals[0].item())
+                err_sum = int(vals[1].item())
+            if err_sum > 0:
+                summary = abort_enter_tp_prepare(self, prep, reason="prep_error")
+                self._dp_tp_enter_prep = None
+                if trigger is not None:
+                    trigger.cancel_pending_enter()
+                logger.info(
+                    "[dp_tp_switch auto] action=to_tp_prep_abort live=%d %s",
+                    len(prep.req_slots),
+                    summary,
+                )
+                return
+            if done_sum == tp_world and prep.done() and prep.error() is None:
+                summary = finish_enter_tp_prepare(self, prep)
+                self._dp_tp_enter_prep = None
+                ok = not (
+                    summary.get("aborted") or summary.get("skipped")
+                ) and bool(_prep_in_tp())
+                if not ok and trigger is not None:
+                    trigger.cancel_pending_enter()
+                logger.info(
+                    "[dp_tp_switch auto] action=%s live=%d %s",
+                    "to_tp_prepared" if ok else "to_tp_prep_failed",
+                    int(summary.get("live", -1)),
+                    summary,
+                )
+                return
+            return
+
+        # Checked every iteration while the TP view is on: requests are assigned
+        # per rank, so one rank receiving new work makes the batches diverge and
+        # the sliced o_proj all-reduce hangs. The guard all-reduce is pipelined
+        # one iteration behind; this iteration launches it and holds incoming
+        # prefills in waiting_queue (see get_next_batch_to_run), next iteration
+        # consumes the global result and exits TP before admitting prefills.
+        if dp_decode_attn_tp_requested():
+            trigger = getattr(self, "_dp_tp_switch_trigger", None)
+            if trigger is not None:
+                trigger.on_tp_iteration()
+            from sglang.srt.managers.dp_tp_switch_enter import exit_tp
+
+            # Same-iteration guard: if any rank has a waiting prefill, exit TP
+            # now and let get_next_batch_to_run admit it in THIS iteration. The
+            # previous pipelined guard returned here after launching the
+            # all-reduce, which cost every arriving request one extra TP decode
+            # iteration (~6-9ms at 55K) before exit_tp even ran. The gloo sum
+            # runs on CPU while the previously launched GPU forward is in flight.
+            local_waiting = 1 if len(self.waiting_queue) > 0 else 0
+            shm_guard = getattr(self, "_dp_tp_shm_guard", None)
+            if shm_guard is None:
+                shm_guard = self._init_dp_tp_shm_guard()
+            if shm_guard:
+                any_waiting = self._dp_tp_shm_guard_step(local_waiting)
+            else:
+                vals = torch.tensor(
+                    [len(self.running_batch.reqs), local_waiting],
+                    dtype=torch.int64,
+                )
+                self._dp_tp_sync_control_sum(vals, group, "guard_prefill")
+                any_waiting = int(vals[1].item()) > 0
+            if any_waiting:
+                logger.info(
+                    "[dp_tp_switch] new global work while in TP view, exiting TP: %s",
+                    exit_tp(self),
+                )
+                if shm_guard:
+                    # Second barrier: every rank has flipped the view/dropped
+                    # shadows before the waiting rank admits the new prefill.
+                    self._dp_tp_shm_guard_step(0)
+                # Guard-triggered exits bypass the trigger state machine; keep it
+                # in sync so the next observe starts from the DP state.
+                if trigger is not None:
+                    trigger.on_guard_exit()
+            return
+
+        # Automatic trigger logic; the guard above always runs.
+        auto_enabled = envs.SGLANG_DP_TP_AUTO_SWITCH.get()
+        auto_override = getattr(self, "_dp_tp_auto_switch_override", None)
+        if auto_override is not None:
+            auto_enabled = auto_override
+        if not auto_enabled:
+            return
+
+        if getattr(self, "_dp_tp_switch_trigger", None) is None:
+            from sglang.srt.managers.dp_tp_switch_trigger import DpTpSwitchTrigger
+
+            self._dp_tp_switch_trigger = DpTpSwitchTrigger()
+        trigger = self._dp_tp_switch_trigger
+
+        local_live = len(self.running_batch.reqs)
+        local_waiting = 1 if len(self.waiting_queue) > 0 else 0
+        shm_guard = getattr(self, "_dp_tp_shm_guard", None)
+        if shm_guard is None:
+            shm_guard = self._init_dp_tp_shm_guard()
+        if shm_guard:
+            live, waiting_sum = self._dp_tp_shm_exchange(local_live, local_waiting)
+            had_prefill = waiting_sum > 0
+        else:
+            vals = torch.tensor([local_live, local_waiting], dtype=torch.int64)
+            # Multi-node fallback: must not overlap MLP-sync gloo collectives.
+            self._dp_tp_sync_control_sum(vals, group, "live_and_prefill")
+            live = int(vals[0].item())
+            had_prefill = int(vals[1].item()) > 0
+        action = trigger.observe(live, had_prefill)
+        if action is None:
+            return
+
+        from sglang.srt.managers.dp_tp_switch_trigger import TO_TP
+
+        if action == TO_TP:
+            live_cur = live
+            waiting_cur = had_prefill
+            if waiting_cur or not (0 < live_cur <= trigger.cfg.max_live_seqs):
+                trigger.cancel_pending_enter()
+                return
+            from sglang.srt.managers.dp_tp_switch_enter import (
+                start_enter_tp_prepare,
+            )
+
+            prep, summary = start_enter_tp_prepare(
+                self, None, None, pools_fn=self._dp_tp_switch_kv_pools
+            )
+            if prep is not None:
+                self._dp_tp_enter_prep = prep
+                logger.info(
+                    "[dp_tp_switch auto] action=to_tp_prepare live=%d %s",
+                    live_cur,
+                    summary,
+                )
+                return
+            logger.info(
+                "[dp_tp_switch auto] action=%s live=%d %s",
+                action,
+                live_cur,
+                summary,
+            )
+            trigger.in_tp = False
+            trigger._enter_run = 0
+            trigger._exit_run = 0
+            return
+        from sglang.srt.managers.dp_tp_switch_enter import exit_tp
+
+        logger.info(
+            "[dp_tp_switch auto] action=%s live=%d %s", action, live, exit_tp(self)
+        )
+
+    def handle_dp_tp_switch(self, recv_req: DpTpSwitchReqInput):
+        """Handle a runtime DP<->TP switch control command.
+
+        The command is broadcast to every scheduler over the control channel, so
+        all ranks enter the quiesce barrier together. ``dry_run`` verifies the
+        quiesce path without switching.
+        """
+        from sglang.srt.managers.dp_tp_switch_scheduler import (
+            make_quiesce,
+            make_resume,
+        )
+
+        if recv_req.mode in ("enable_auto", "disable_auto"):
+            self._dp_tp_auto_switch_override = recv_req.mode == "enable_auto"
+            if self._dp_tp_auto_switch_override:
+                self._dp_tp_switch_trigger = None
+            logger.info(
+                "[dp_tp_switch] auto override=%s",
+                self._dp_tp_auto_switch_override,
+            )
+            return
+
+        if recv_req.mode == "dry_run":
+            quiesce, resume = make_quiesce(self), make_resume(self)
+            try:
+                quiesce()
+                logger.info(
+                    "[dp_tp_switch dry_run] quiesced: global_rank=%d running=%d "
+                    "waiting=%d paused=%s",
+                    self.tp_group.rank,
+                    len(self.running_batch.reqs),
+                    len(self.waiting_queue),
+                    self._engine_paused,
+                )
+            finally:
+                resume()
+            return
+
+        # enter_tp / exit_tp need KV pool handles for replication.
+        if recv_req.mode == "enter_tp":
+            # Control messages are handled before this iteration applies the
+            # previous batch's result. Switching here would snapshot the owner
+            # one token behind and leave the shadows permanently short. Defer to
+            # the next iteration so every rank has applied its pending result.
+            self._dp_tp_switch_deferred = True
+            logger.info("[dp_tp_switch] enter_tp deferred to next iteration")
+            return
+        from sglang.srt.managers.dp_tp_switch_enter import exit_tp
+
+        logger.info("[dp_tp_switch exit_tp] %s", exit_tp(self))
+
+    def _dp_tp_switch_kv_pools(self):
+        """Return ``(pools, page_sizes)`` for target and draft KV sub-pools."""
+        from sglang.srt.mem_cache.dp_tp_kv_pools import (
+            KvPoolError,
+            extract_kv_pools,
+            extract_kv_regions,
+        )
+
+        try:
+            regions = extract_kv_regions(self.tp_worker.model_runner)
+            if regions is not None:
+                pools = dict(regions)
+                page_sizes = {k: None for k in regions}
+            else:
+                pools, page_sizes = extract_kv_pools(self.tp_worker.model_runner)
+        except KvPoolError as e:
+            logger.error("[dp_tp_switch] KV sub-pool extraction failed, refusing switch: %s", e)
+            return None, None
+
+        # The speculative draft shares slot ids with the target pool, so its
+        # KV must be replicated as well in the sliced view.
+        draft_worker = getattr(self, "draft_worker", None)
+        draft_runner = (
+            getattr(draft_worker, "draft_model_runner", None)
+            if draft_worker is not None
+            else None
+        )
+        if draft_runner is not None:
+            try:
+                draft_regions = extract_kv_regions(draft_runner)
+                if draft_regions is not None:
+                    draft_pools = dict(draft_regions)
+                    draft_page_sizes = {k: None for k in draft_regions}
+                else:
+                    draft_pools, draft_page_sizes = extract_kv_pools(
+                        draft_runner, auto_discover=True
+                    )
+            except KvPoolError as e:
+                logger.error("[dp_tp_switch] draft KV sub-pool extraction failed, refusing switch: %s", e)
+                return None, None
+            for name, bufs in draft_pools.items():
+                key = "draft::" + name
+                pools[key] = bufs
+                page_sizes[key] = draft_page_sizes[name]
+            logger.info(
+                "[dp_tp_switch] included draft KV sub-pools: %s",
+                sorted("draft::" + n for n in draft_pools),
+            )
+        return pools, page_sizes
 
     def handle_scale_elastic_ep(
         self, recv_req: ScaleElasticEPReqInput

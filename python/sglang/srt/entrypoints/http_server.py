@@ -169,6 +169,7 @@ from sglang.srt.managers.io_struct import (
     ConfigureLoggingReq,
     ContinueGenerationReqInput,
     DestroyWeightsUpdateGroupReqInput,
+    DpTpSwitchReqInput,
     DumperControlReqInput,
     EmbeddingReqInput,
     EndWeightUpdateReqInput,
@@ -1903,6 +1904,19 @@ async def separate_reasoning_request(
         response_data["blocks"] = blocks
 
     return ORJSONResponse(content=response_data, status_code=200)
+
+
+@app.post("/dp_tp_switch")
+async def dp_tp_switch(obj: Annotated[DpTpSwitchReqInput, Body()], request: Request):
+    """Runtime DP<->TP switch for decode attention (mode=dry_run only verifies quiesce)."""
+    await _global_state.tokenizer_manager.dp_tp_switch(obj)
+    return ORJSONResponse(
+        content={
+            "message": f"dp_tp_switch dispatched (mode={obj.mode}).",
+            "status": "ok",
+        },
+        status_code=200,
+    )
 
 
 @app.post("/pause_generation")

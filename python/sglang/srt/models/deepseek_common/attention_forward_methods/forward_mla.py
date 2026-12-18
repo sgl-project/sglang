@@ -1025,7 +1025,18 @@ class DeepseekMLAForwardMixin:
         if self.current_attention_backend in FORWARD_ABSORB_CORE_ATTENTION_BACKENDS:
             extra_args = {}
             if getattr(self, "learnable_sink_param", None) is not None:
-                extra_args["attn_sink"] = self.learnable_sink_param
+                sink = self.learnable_sink_param
+                # DP<->TP decode view: this rank runs one head shard, so the
+                # per-head sink must follow the shard.
+                from sglang.srt.layers.cp.cp_decode_attn_tp import (
+                    get_cp_decode_attn_tp_ctx,
+                )
+
+                _ctx = get_cp_decode_attn_tp_ctx()
+                if _ctx.use_decode_attn_tp and _ctx.decode_tp_size > 1:
+                    _n = sink.shape[0] // _ctx.decode_tp_size
+                    sink = sink[_ctx.decode_tp_rank * _n : (_ctx.decode_tp_rank + 1) * _n]
+                extra_args["attn_sink"] = sink
             if q_pe is not None and self._fuse_rope_for_trtllm_mla(forward_batch):
                 extra_args.update(
                     cos_sin_cache=self.rotary_emb.cos_sin_cache,

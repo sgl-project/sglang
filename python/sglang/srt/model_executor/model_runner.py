@@ -1560,6 +1560,11 @@ class ModelRunner:
             )
 
         prebuild_deepep_v2_buffer(model=self.model)
+        if not self.is_draft_worker and capture_decode_cuda_graph:
+            # Startup path (scheduler calls init_cuda_graphs, not
+            # init_decode_cuda_graph): also pre-capture the small-batch
+            # DP-axis sliced decode graphs.
+            self._init_dp_attn_tp_decode_cuda_graph()
 
     @_in_model_scope
     def init_routed_experts_capturer(self):
@@ -2032,11 +2037,23 @@ class ModelRunner:
 
     @_in_model_scope
     def init_decode_cuda_graph(self):
+        from sglang.srt.layers.cp.cp_decode_attn_tp import (
+            dp_decode_attn_tp_requested,
+            set_dp_decode_attn_tp,
+        )
+
         release_decode_cuda_graph(
             decode_runner=self.decode_cuda_graph_runner, eager_runner=self.eager_runner
         )
         self.decode_cuda_graph_runner = None
-        capture = capture_decode_graph(model_runner=self)
+        # The normal graph must be the full-head path: if the flag is already on,
+        # capturing it sliced would silently serve wrong numbers after a flip back.
+        _saved_flag = dp_decode_attn_tp_requested()
+        set_dp_decode_attn_tp(False)
+        try:
+            capture = capture_decode_graph(model_runner=self)
+        finally:
+            set_dp_decode_attn_tp(_saved_flag)
         self.decode_cuda_graph_runner = capture.runner
         self.graph_memory_usage = replace_graph_memory_usage(
             self.graph_memory_usage,
@@ -2055,6 +2072,62 @@ class ModelRunner:
         self.decode_cuda_graph_capture_bs = list(
             getattr(self.decode_cuda_graph_runner, "capture_bs", []) or []
         )
+        self._init_dp_attn_tp_decode_cuda_graph()
+
+    def _init_dp_attn_tp_decode_cuda_graph(self):
+        """Pre-capture small-batch decode graphs for the DP-axis sliced view.
+
+        Replay picks between the normal and alt graph sets by the switch state
+        (``pick_decode_graph_runner``); when the switch is on and the alt set
+        cannot serve the batch, replay falls back to eager, never to the
+        full-head normal graph.
+        """
+        from sglang.srt.layers.cp.cp_decode_attn_tp import (
+            dp_decode_attn_tp_requested,
+            set_dp_decode_attn_tp,
+        )
+        from sglang.srt.layers.cp.dp_attn_tp_graphs import pre_capture_buckets
+
+        self.decode_cuda_graph_runner_dp_attn_tp = None
+        if not envs.SGLANG_DP_DECODE_ATTN_TP.get():
+            return
+        if envs.SGLANG_DP_ATTN_TP_SKIP_PRECAPTURE.get():
+            logger.info(
+                "DP decode attention TP: SGLANG_DP_ATTN_TP_SKIP_PRECAPTURE=1, skip alt pre-capture"
+            )
+            return
+
+        cfg = get_exec().graph.cuda_graph_config
+        sub = pre_capture_buckets(list(cfg.decode.bs or []))
+        if not sub:
+            logger.info("DP decode attention TP: no small bucket to pre-capture")
+            return
+
+        old_bs = cfg.decode.bs
+        _saved_flag = dp_decode_attn_tp_requested()
+        set_dp_decode_attn_tp(True)
+        cfg.decode.bs = sub
+        try:
+            t0 = time.perf_counter()
+            capture = capture_decode_graph(model_runner=self)
+            self.decode_cuda_graph_runner_dp_attn_tp = capture.runner
+            logger.info(
+                "DP decode attention TP: pre-captured %d buckets %s in %.2f s, mem=%.2f GB",
+                len(sub),
+                sub,
+                time.perf_counter() - t0,
+                capture.memory_usage_gb,
+            )
+        except Exception as e:
+            logger.warning(
+                "DP decode attention TP: pre-capture failed, will fall back to eager: %s",
+                e,
+                exc_info=True,
+            )
+            self.decode_cuda_graph_runner_dp_attn_tp = None
+        finally:
+            cfg.decode.bs = old_bs
+            set_dp_decode_attn_tp(_saved_flag)
 
     def recapture_decode_cuda_graph(self):
         # A spec worker that captures its draft's graphs inside the draft
@@ -2429,10 +2502,33 @@ class ModelRunner:
                 if self.device == "cpu"
                 else forward_batch.forward_mode.is_cuda_graph
             )
+            # Pick the graph set matching the DP-axis switch state. On the sliced
+            # view the alt set must be used; if it cannot serve the batch we fall
+            # back to eager, never to the full-head normal graph.
+            from sglang.srt.layers.cp.cp_decode_attn_tp import (
+                dp_decode_attn_tp_requested,
+            )
+            from sglang.srt.layers.cp.dp_attn_tp_graphs import (
+                pick_decode_graph_runner,
+            )
+
+            _dp_attn_tp_on = bool(
+                not self.is_draft_worker
+                and (
+                    dp_decode_attn_tp_requested()
+                    or envs.SGLANG_DP_DECODE_ATTN_TP_FORCE.get()
+                )
+            )
+            _graph_runner = pick_decode_graph_runner(
+                self.decode_cuda_graph_runner,
+                getattr(self, "decode_cuda_graph_runner_dp_attn_tp", None),
+                _dp_attn_tp_on,
+                forward_batch,
+            )
             can_run_graph = bool(
                 mode_check()
-                and self.decode_cuda_graph_runner
-                and self.decode_cuda_graph_runner.can_run_graph(forward_batch)
+                and _graph_runner
+                and _graph_runner.can_run_graph(forward_batch)
             )
 
             if (
@@ -2452,7 +2548,7 @@ class ModelRunner:
 
             # Replay cuda graph if applicable
             if can_run_graph:
-                ret = self.decode_cuda_graph_runner.execute(
+                ret = _graph_runner.execute(
                     forward_batch,
                     pp_proxy_tensors=pp_proxy_tensors,
                 )

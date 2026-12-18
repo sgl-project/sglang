@@ -3531,17 +3531,40 @@ class DeepseekV4AttnBackend(
         held.late_layer_tail = fresh.late_layer_tail
         return held
 
+    def _cg_metadata_registries_dict(self) -> Dict[bool, Any]:
+        regs = getattr(self, "_cg_metadata_registries", None)
+        if regs is None:
+            regs = {False: None, True: None}
+            self._cg_metadata_registries = regs
+        return regs
+
+    @property
+    def cuda_graph_metadata_of_bucket_and_bs(self):
+        from sglang.srt.layers.cp.cp_decode_attn_tp import (
+            dp_decode_attn_tp_requested,
+        )
+
+        regs = self._cg_metadata_registries_dict()
+        chosen = regs[bool(dp_decode_attn_tp_requested())]
+        if chosen is None:
+            # The sliced graph set was not captured (feature off / skipped
+            # pre-capture): only the full-head set exists.
+            chosen = regs[False]
+        if chosen is None:
+            chosen = {bucket: {} for bucket in _GraphBucket}
+            regs[False] = chosen
+        return chosen
+
     def init_cuda_graph_state(self, max_bs: int, max_num_tokens: int) -> None:
-        self.cuda_graph_metadata_of_bucket_and_bs: Dict[
-            _GraphBucket,
-            Dict[
-                int,
-                Union[
-                    DSV4Metadata,
-                    DSV4RawDecodeMetadata,
-                    DSV4RawVerifyMetadata,
-                ],
-            ],
+        from sglang.srt.layers.cp.cp_decode_attn_tp import (
+            dp_decode_attn_tp_requested,
+        )
+
+        # Reset only the view being captured (normal capture runs with the flag
+        # forced off, alt capture with it on), so the other view's metadata
+        # registry and static buffers stay alive for its captured graph.
+        self._cg_metadata_registries_dict()[
+            bool(dp_decode_attn_tp_requested())
         ] = {bucket: {} for bucket in _GraphBucket}
         self.draft_extend_num_tokens_per_req = (
             max_num_tokens // max_bs if max_bs > 0 else 1

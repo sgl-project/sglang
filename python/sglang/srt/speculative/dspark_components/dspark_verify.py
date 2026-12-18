@@ -167,11 +167,13 @@ class TargetVerifyExecutor:
         self._simulated_num_correct_drafts = simulated_num_correct_drafts
         # SGLANG_SIMULATE_ACC_LEN: every TP rank draws the same correct length and
         # bonus seed from the server seed, whatever else reads the process RNG.
+        self._sim_rand_seed = int(target_worker.random_seed)
         self._simulated_acc_len_rng = (
-            simulated_acc_len_generator(target_worker.random_seed)
+            simulated_acc_len_generator(self._sim_rand_seed)
             if simulated_num_correct_drafts is not None
             else None
         )
+        self._tp_sim_rng_gen = -1
         self._simulated_bonus_seed: Optional[int] = None
         self._commit_proj_stream: Optional[torch.cuda.Stream] = None
         self._commit_proj_done: Optional[torch.cuda.Event] = None
@@ -311,6 +313,22 @@ class TargetVerifyExecutor:
         before the target verify, so the folded accept in the graph applies them too."""
         if self._simulated_num_correct_drafts is None:
             return
+        # The per-rank CPU RNG state diverges across a live DP->TP switch (the
+        # owner decoded before the shadows adopted).  Restart the generator from
+        # the shared server seed on entry to the shared TP view so every rank
+        # draws the same sequence locally, without an extra collective.
+        from sglang.srt.layers.cp.cp_decode_attn_tp import (
+            dp_decode_attn_tp_active,
+            dp_decode_attn_tp_generation,
+        )
+
+        if dp_decode_attn_tp_active():
+            gen = dp_decode_attn_tp_generation()
+            if self._tp_sim_rng_gen != gen:
+                self._simulated_acc_len_rng = simulated_acc_len_generator(
+                    self._sim_rand_seed
+                )
+                self._tp_sim_rng_gen = gen
         rng = self._simulated_acc_len_rng
         simulated_acc_len = sample_simulated_acc_len(
             self._simulate_acc_len, SIMULATE_ACC_METHOD, self.gamma + 1, generator=rng
@@ -328,6 +346,15 @@ class TargetVerifyExecutor:
     ) -> None:
         """Run a dummy target-verify forward so an idle DP rank joins the
         token-keyed collective ops of the busy ranks' verify step."""
+        # Under the runtime DP->TP decode view every rank runs the shared batch,
+        # so no rank is idle and this dummy verify would only drive the target
+        # through a TARGET_VERIFY batch on decode-shaped graphs.
+        from sglang.srt.layers.cp.cp_decode_attn_tp import (
+            dp_decode_attn_tp_active,
+        )
+
+        if dp_decode_attn_tp_active():
+            return
         device = self.model_runner.device
         if self.verify_epilogue is not None:
             self.verify_epilogue.begin_step(None, armed=False)

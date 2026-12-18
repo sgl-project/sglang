@@ -192,7 +192,21 @@ class SchedulerWeightUpdaterManager:
             refresh()
 
     def record_weight_version_after_update(self, weight_version: Optional[str]) -> None:
+        self._refresh_decode_attn_tp_slices()
         self.scheduler.record_weight_version_change(new_version=weight_version)
+
+    @staticmethod
+    def _refresh_decode_attn_tp_slices() -> None:
+        # The DP->TP view serves cached per-rank slices of the attention weights;
+        # refresh them so the next switch uses the new policy.
+        from sglang.srt.layers.cp.cp_decode_attn_tp import get_cp_decode_attn_tp_ctx
+
+        ctx = get_cp_decode_attn_tp_ctx()
+        if ctx.is_enabled and ctx._slice_cache:
+            n = ctx.refresh_slices()
+            logger.info(
+                "[decode_attn_tp] refreshed %d sliced tensors after weight update", n
+            )
 
     def update_weights_from_disk(self, recv_req: UpdateWeightFromDiskReqInput):
         """In-place update of the weights from disk."""

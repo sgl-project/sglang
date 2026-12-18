@@ -2095,6 +2095,142 @@ class DeepSeekV4TokenToKVPool(BaseSWAKVPool):
         assert self.online_c128_mtp_pending_seq_lens is not None
         return self.online_c128_mtp_pending_seq_lens
 
+    def iter_kv_regions(self):
+        """Describe every buffer holding per-request state plus how to address it.
+
+        Used by the runtime DP<->TP switch to replicate KV (and per-request
+        compress state) without guessing page arithmetic per sub-pool.
+        """
+        from sglang.srt.mem_cache.kv_region import (
+            KVRegion,
+            PageAligned,
+            ReqScoped,
+            SwaMapped,
+            SwaPageRing,
+        )
+
+        if self._unified_kv:
+            raise NotImplementedError(
+                "DSV4 unified_kv packs the SWA ring and the compressed region into "
+                "one buffer; KV regions address them separately."
+            )
+        assert self.full_to_swa_index_mapping is not None, (
+            "full_to_swa_index_mapping is registered by the allocator"
+        )
+        regions = []
+        if getattr(self, "swa_kv_pool", None) is not None:
+            tensors = tuple(
+                t for t in self.swa_kv_pool.kv_buffer if t is not None and t.shape[0] > 0
+            )
+            if tensors:
+                regions.append(
+                    KVRegion(
+                        name="swa_kv",
+                        tensors=tensors,
+                        addressing=SwaMapped(
+                            mapping=self.full_to_swa_index_mapping,
+                            page_size=int(self.swa_kv_pool.page_size),
+                        ),
+                    )
+                )
+        for name, pool, ratio in (
+            ("c4_kv", getattr(self, "c4_kv_pool", None), 4),
+            ("c128_kv", getattr(self, "c128_kv_pool", None), 128),
+        ):
+            if pool is None:
+                continue
+            tensors = tuple(
+                t for t in pool.kv_buffer if t is not None and t.shape[0] > 0
+            )
+            if not tensors:
+                continue
+            stride = ratio * int(pool.page_size)
+            assert self.page_size % stride == 0, (
+                f"{name} row spans {stride} tokens, which must divide the model "
+                f"page_size {self.page_size}"
+            )
+            regions.append(
+                KVRegion(
+                    name=name,
+                    tensors=tensors,
+                    addressing=PageAligned(stride=stride),
+                )
+            )
+        idx_pool = getattr(self, "c4_indexer_kv_pool", None)
+        if idx_pool is not None:
+            idx_bufs = idx_pool.index_k_with_scale_buffer
+            tensors = tuple(
+                t for t in (idx_bufs or []) if t is not None and t.shape[0] > 0
+            )
+            if tensors:
+                stride = 4 * int(idx_pool.page_size)
+                assert self.page_size % stride == 0, (
+                    f"c4_indexer_kv row spans {stride} tokens, which must divide "
+                    f"the model page_size {self.page_size}"
+                )
+                regions.append(
+                    KVRegion(
+                        name="c4_indexer_kv",
+                        tensors=tensors,
+                        addressing=PageAligned(stride=stride),
+                    )
+                )
+        for name, pools in (
+            ("c4_state", self.compress_state_pools),
+            ("c4_indexer_state", self.indexer_compress_state_pools),
+        ):
+            live = [p for p in pools if p is not None and p.ratio != 128]
+            if not live:
+                continue
+            ring_size = live[0].ring_size
+            swa_page_size = live[0].swa_page_size
+            assert all(
+                p.ring_size == ring_size and p.swa_page_size == swa_page_size
+                for p in live
+            ), f"{name} pools must share ring geometry to share one region"
+            regions.append(
+                KVRegion(
+                    name=name,
+                    tensors=tuple(p.kv_score_buffer.kv_score for p in live),
+                    addressing=SwaPageRing(
+                        mapping=self.full_to_swa_index_mapping,
+                        swa_page_size=swa_page_size,
+                        ring_size=ring_size,
+                    ),
+                )
+            )
+        c128_pools = [
+            p for p in self.compress_state_pools if p is not None and p.ratio == 128
+        ]
+        if c128_pools:
+            if ONLINE_C128:
+                addressing = ReqScoped(rows_per_req=1, block_rows=1, block_tokens=128)
+            else:
+                ring_size = self.get_ring_size(128)
+                assert ring_size % 128 == 0, (
+                    f"C128 ring_size must be 128-aligned, got {ring_size}"
+                )
+                addressing = ReqScoped(
+                    rows_per_req=ring_size, block_rows=128, block_tokens=128
+                )
+            regions.append(
+                KVRegion(
+                    name="c128_state",
+                    tensors=tuple(p.kv_score_buffer.kv_score for p in c128_pools),
+                    addressing=addressing,
+                    reset_before_load=self.clear_request_scoped_state,
+                )
+            )
+        if self.online_c128_mtp_pending_seq_lens is not None:
+            regions.append(
+                KVRegion(
+                    name="online_c128_mtp_pending_seq_lens",
+                    tensors=(self.online_c128_mtp_pending_seq_lens,),
+                    addressing=ReqScoped(),
+                )
+            )
+        return regions
+
     def clear_c4_req_states(self, req_pool_indices: Sequence[int]) -> None:
         if not self._unified_kv or not req_pool_indices:
             return

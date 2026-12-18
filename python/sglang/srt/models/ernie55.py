@@ -27,11 +27,10 @@ MLA, DSA, VHA, mHC, SiTU, ``wo_a``/``wo_b``).
 
 from __future__ import annotations
 
+from contextlib import contextmanager, nullcontext
 from typing import Iterable, Optional, Tuple, Union
 
 import torch
-from torch import nn
-
 from sglang.kernels.ops.activation.multimax import multimax
 from sglang.kernels.ops.attention.dsv4 import fused_q_norm_rope, fused_rope_inplace
 from sglang.kernels.ops.attention.postmix_fp8_wo_a import postmix_fp8_wo_a_quant
@@ -84,6 +83,7 @@ from sglang.srt.layers.logits_processor import (
     extend_reads_input_logprobs,
 )
 from sglang.srt.layers.moe.ep_moe.layer import get_moe_impl_class
+from sglang.srt.layers.moe.ernie55_low_latency_moe import Ernie5_5LowLatencyMoE
 from sglang.srt.layers.moe.topk import TopK, TopKOutputFormat
 from sglang.srt.layers.moe.utils import get_moe_a2a_backend
 from sglang.srt.layers.quantization.base_config import QuantizationConfig
@@ -123,6 +123,7 @@ from sglang.srt.models.deepseek_v4 import (
 )
 from sglang.srt.runtime_context import get_exec, get_model, get_parallel
 from sglang.srt.utils import BumpAllocator, is_cuda
+from torch import nn
 
 
 def check_supported_deployment(config: Ernie5_5_MoeConfig) -> None:
@@ -155,6 +156,38 @@ def check_supported_deployment(config: Ernie5_5_MoeConfig) -> None:
 
 def _heads_are_split() -> bool:
     return get_parallel().attn_tp_size > 1
+
+
+def _dp_tp_low_latency_attention_enabled() -> bool:
+    """Build the low-latency attention classes for the DP->TP sliced view.
+
+    Under DP attention the linears are replicated (attn_tp_size == 1) and the
+    runtime switch slices them across the DP group during decode, which is the
+    same layout the low-latency kernels were written for (16 local heads).
+    """
+    par = get_parallel()
+    attn_dp = getattr(par, "attn_dp_size", 1)
+    return bool(
+        envs.SGLANG_DP_DECODE_ATTN_TP.get()
+        and attn_dp > 1
+        and attn_dp == getattr(par, "tp_size", attn_dp)
+        and getattr(par, "attn_cp_size", 1) == 1
+    )
+
+
+def _dp_tp_low_latency_slice_active() -> bool:
+    """Whether this forward is running the DP->TP sliced decode view.
+
+    Used to route the remaining non-MoE helper kernels (hc_head collapse,
+    skinny lm_head) through the low-latency implementations without changing
+    the normal DP view's graph. The flag is part of the capture-time state, so
+    the alt TP graphs bake in the low-latency branch and the normal graphs keep
+    the stock branch.
+    """
+    from sglang.srt.layers.cp.cp_decode_attn_tp import get_cp_decode_attn_tp_ctx
+
+    ctx = get_cp_decode_attn_tp_ctx()
+    return bool(ctx.is_enabled and ctx.use_decode_attn_tp)
 
 
 def logits_rows(forward_batch: ForwardBatch) -> Optional[torch.Tensor]:
@@ -219,6 +252,30 @@ class VhaPostMix(nn.Module):
 
     def forward(self, o: torch.Tensor) -> torch.Tensor:
         # o: [T, ...] with trailing dims flattening to num_heads * d.
+        from sglang.srt.layers.cp.cp_decode_attn_tp import get_cp_decode_attn_tp_ctx
+
+        ctx = get_cp_decode_attn_tp_ctx()
+        if ctx.use_decode_attn_tp and ctx.decode_tp_size > 1 and not self.sharded:
+            # Sliced decode view: this rank holds one contiguous shard of the
+            # heads. The mix is dense across all heads, so gather, apply the
+            # full mix, and keep the local rows.
+            local_heads = self.num_heads // ctx.decode_tp_size
+            # Community passes [T, local_heads, head_dim]; the internal tree
+            # flattened the trailing dims. reshape(-1) accepts both.
+            heads = o.reshape(o.shape[0], local_heads, -1)
+            t, nh, hd = heads.shape
+            group = get_parallel().tp_group
+            xin = heads.transpose(0, 1).contiguous()  # [nh, T, hd]
+            gathered = torch.empty(
+                nh * ctx.decode_tp_size, t, hd, dtype=heads.dtype, device=heads.device
+            )
+            group.all_gather_into_tensor(gathered, xin)
+            full = gathered.view(ctx.decode_tp_size, nh, t, hd).permute(
+                2, 0, 1, 3
+            ).reshape(t, ctx.decode_tp_size * nh, hd)
+            mixed = torch.matmul(self.mix, full)
+            lo = ctx.decode_tp_rank * nh
+            return mixed[:, lo : lo + nh, :].reshape(o.shape)
         heads = o.reshape(o.shape[0], self.num_heads, -1)
         if not self.sharded:
             return torch.matmul(self.mix, heads).reshape(o.shape)
@@ -252,6 +309,28 @@ class Ernie5_5HcHead(nn.Module):
         """``[T, hc_mult, hidden]`` -> ``[T, hidden]``."""
         if x.shape[0] == 0:
             return x.new_empty((0, self.hidden_size))
+        if (
+            envs.SGLANG_ERNIE55_LOW_LATENCY_DECODE.get()
+            or _dp_tp_low_latency_slice_active()
+        ):
+            from sglang.kernels.ops.layernorm.ernie55_hc_head import (
+                can_use_hc_head_cluster,
+                fused_hc_head_cluster,
+            )
+            from sglang.srt.layers.quantization.ernie55_low_latency_gemm import (
+                Ernie5_5LowLatencyGemm,
+            )
+
+            if can_use_hc_head_cluster(x, Ernie5_5LowLatencyGemm.max_tokens()):
+                return fused_hc_head_cluster(
+                    x,
+                    self.fn,
+                    self.scale,
+                    self.base,
+                    norm_eps=self.norm_eps,
+                    hc_eps=self.hc_eps,
+                    eps_outside_sqrt=True,
+                )
         return fused_hc_head(
             x,
             self.fn,
@@ -334,7 +413,11 @@ class Ernie5_5HcaAttention(Ernie5_5GatedQMixin, MQALayer):
         return self._gated_q_norm_rope(q, positions, q_out)
 
     def _project_wo_a(self, o, *, positions, **kwargs):
-        if not self._postmix_in_quant:
+        from sglang.srt.layers.cp.cp_decode_attn_tp import get_cp_decode_attn_tp_ctx
+
+        # The fused quant consumes a full-head mix; under the sliced decode view
+        # the postmix gathers the local head shards itself, so use the plain path.
+        if not self._postmix_in_quant or get_cp_decode_attn_tp_ctx().use_decode_attn_tp:
             # The mix is over heads and the inverse RoPE rotates every head the
             # same way, so mixing before the parent's inverse RoPE is equivalent.
             return super()._project_wo_a(self.postmix(o), positions=positions, **kwargs)
@@ -359,6 +442,24 @@ class Ernie5_5HcaAttention(Ernie5_5GatedQMixin, MQALayer):
     def _project_wo_b(self, o, defer_all_reduce: bool = False):
         o = fused_sigmoid_mul(o.flatten(1), self._take_gate(), round_sigmoid=True)
         return super()._project_wo_b(o, defer_all_reduce)
+
+    @contextmanager
+    def maybe_use_decode_attn_tp(self, forward_batch: ForwardBatch):
+        # The q_up/gate split point of the merged wq_b output shrinks with the
+        # head slice; the parent context manager restores it in its finally.
+        from sglang.srt.layers.cp.cp_decode_attn_tp import get_cp_decode_attn_tp_ctx
+
+        ctx = get_cp_decode_attn_tp_ctx()
+        orig_q_up_local_size = self.q_up_local_size
+        with super().maybe_use_decode_attn_tp(forward_batch):
+            if ctx.use_decode_attn_tp and ctx.decode_tp_size > 1:
+                self.q_up_local_size = orig_q_up_local_size // ctx.decode_tp_size
+                try:
+                    yield
+                finally:
+                    self.q_up_local_size = orig_q_up_local_size
+            else:
+                yield
 
 
 class Ernie5_5MlaAttention(DeepseekV2AttentionMLA):
@@ -416,6 +517,8 @@ class Ernie5_5MlaAttention(DeepseekV2AttentionMLA):
         )
         self.postmix = VhaPostMix(self.num_local_heads, self.num_heads)
         self._gate: Optional[torch.Tensor] = None
+        # Decode head slicing must also shard the per-head gate projection.
+        self._decode_attn_tp_extra = [self.gate_proj]
 
     def q_b_proj_forward(self, q_lora: torch.Tensor) -> torch.Tensor:
         # The only hook that receives the normalized q-LoRA latent the gate reads.
@@ -513,7 +616,10 @@ class Ernie5_5Moe(nn.Module):
         self.alt_stream = alt_stream
         self.layer_id = layer_id
         self.config = config
-        self._shared_sharded = low_latency_moe_enabled(quant_config)
+        self._shared_sharded = (
+            low_latency_moe_enabled(quant_config)
+            or Ernie5_5LowLatencyMoE.enabled(quant_config)
+        )
         self.num_experts = config.n_routed_experts
         latent_size = config.moe_latent_size
         self.latent_size = latent_size
@@ -582,7 +688,10 @@ class Ernie5_5Moe(nn.Module):
         if self._use_mega_moe:
             # Each checkpoint (target, or a separate MTP draft) carries its own pair.
             check_mega_moe_situ_betas(config)
-        self._low_latency_moe = bind_low_latency_moe(self)
+        if low_latency_moe_enabled(quant_config):
+            self._low_latency_moe = bind_low_latency_moe(self)
+        else:
+            self._low_latency_moe = Ernie5_5LowLatencyMoE(self)
 
     def _route(self, hidden_states, gating_output, topk, renormalize):
         # gating_output is the raw [T, 2E] gate|gate_1 GEMM output.
@@ -785,6 +894,23 @@ class Ernie5_5DecoderLayer(nn.Module):
             return build_low_latency_attention(
                 config, layer_id, quant_config, prefix, alt_streams
             )
+        low_latency_env = envs.SGLANG_ERNIE55_LOW_LATENCY_DECODE.get()
+        dp_tp_ll = _dp_tp_low_latency_attention_enabled()
+        if low_latency_env or dp_tp_ll:
+            from sglang.srt.models import ernie55_low_latency_attention as low_latency
+
+            if layer_id in config.mla_layer_ids:
+                # The DP-slice view routes MLA through the same low-latency
+                # kernels as HCA decode (FP4 fused DSA indexer, swapab MLA,
+                # mHC chain partial reduce). The stock fallback inside
+                # Ernie5_5LowLatencyMlaAttention handles shapes/modes outside
+                # the low-latency path.
+                return low_latency.Ernie5_5LowLatencyMlaAttention(
+                    config, layer_id, quant_config, prefix, alt_streams
+                )
+            return low_latency.Ernie5_5LowLatencyHcaAttention(
+                config, layer_id, quant_config, prefix, alt_streams
+            )
         if layer_id in config.mla_layer_ids:
             return Ernie5_5MlaAttention(
                 config,
@@ -913,10 +1039,14 @@ class Ernie5_5DecoderLayer(nn.Module):
             self.hc_attn_base,
             self.input_layernorm,
         )
-        if isinstance(self.self_attn, Ernie5_5MlaAttention):
-            x = self.self_attn(positions, x, forward_batch, zero_allocator)
-        else:
-            x = self.self_attn(x, positions, forward_batch)
+        # mHC bypasses the DeepseekV2 decoder layer, so the decode head-slicing
+        # context must be entered here explicitly.
+        attn_ctx = getattr(self.self_attn, "maybe_use_decode_attn_tp", None)
+        with (attn_ctx(forward_batch) if attn_ctx is not None else nullcontext()):
+            if isinstance(self.self_attn, Ernie5_5MlaAttention):
+                x = self.self_attn(positions, x, forward_batch, zero_allocator)
+            else:
+                x = self.self_attn(x, positions, forward_batch)
         if out_rows is not None:
             x, hidden_states = x[out_rows], hidden_states[out_rows]
             post, comb = post[out_rows], comb[out_rows]
@@ -954,11 +1084,20 @@ class Ernie5_5Model(nn.Module):
             self.embed_tokens = PPMissingLayer()
         # Shared by every layer, sized as MQALayer's: the HCA prepare uses [:3],
         # the shared-expert overlap [0].
-        self.alt_streams = (
-            [torch.cuda.Stream() for _ in range(5)]
-            if envs.SGLANG_OPT_USE_MULTI_STREAM_OVERLAP.get()
-            else None
-        )
+        if envs.SGLANG_OPT_USE_MULTI_STREAM_OVERLAP.get():
+            hipri_cmp = (
+                envs.SGLANG_ERNIE55_LOW_LATENCY_DECODE.get()
+                and envs.SGLANG_ERNIE55_HCA_CMP_HIPRI.get()
+                and not envs.SGLANG_ERNIE55_HCA_CMP_SPLIT.get()
+            )
+            self.alt_streams = [
+                torch.cuda.Stream(priority=-1)
+                if (i == 1 and hipri_cmp)
+                else torch.cuda.Stream()
+                for i in range(5)
+            ]
+        else:
+            self.alt_streams = None
         # FlashIndexer gates only the target's MLA indexers; the MTP draft keeps all heads.
         enable_flashindexer = get_exec().kernel.enable_flashindexer
         # Out-of-stage slots are PPMissingLayer, so global layer ids stay indices.
@@ -984,6 +1123,20 @@ class Ernie5_5Model(nn.Module):
             self.mhc_chain = bind_low_latency_mhc(
                 self.layers, range(self.start_layer, self.end_layer)
             )
+        elif envs.SGLANG_ERNIE55_LOW_LATENCY_DECODE.get() or _dp_tp_low_latency_attention_enabled():
+            from sglang.srt.layers.quantization.ernie55_low_latency_gemm import (
+                Ernie5_5LowLatencyGemm,
+            )
+
+            Ernie5_5LowLatencyGemm.register_hooks()
+            from sglang.srt.models.ernie55_low_latency_mhc import (
+                Ernie5_5LowLatencyMhcChain,
+            )
+
+            if Ernie5_5LowLatencyMhcChain.supported():
+                self.mhc_chain = Ernie5_5LowLatencyMhcChain(
+                    self.layers, range(self.start_layer, self.end_layer)
+                )
 
     def forward(
         self,
@@ -1017,7 +1170,24 @@ class Ernie5_5Model(nn.Module):
         captures = self.dspark_layers_to_capture or ()
         aux_hidden_states = []
         layers = range(self.start_layer, self.end_layer)
-        if self.mhc_chain is not None:
+        use_mhc_chain = self.mhc_chain is not None
+        if use_mhc_chain and not envs.SGLANG_ERNIE55_LOW_LATENCY_DECODE.get():
+            # DP-slice view: the chain's fused all-reduce may only run while the
+            # decode attention-TP slice context is active (TP view decode). DP
+            # view keeps the normal decoder loop (full-head stock attention).
+            from sglang.srt.layers.cp.cp_decode_attn_tp import (
+                dp_decode_attn_tp_mode_ok,
+                dp_decode_attn_tp_requested,
+                get_cp_decode_attn_tp_ctx,
+            )
+
+            ctx = get_cp_decode_attn_tp_ctx()
+            use_mhc_chain = bool(
+                ctx.is_enabled
+                and dp_decode_attn_tp_requested()
+                and dp_decode_attn_tp_mode_ok(forward_batch.forward_mode)
+            )
+        if use_mhc_chain:
             hidden_states = self.mhc_chain.forward(
                 positions,
                 hidden_states,
@@ -1059,7 +1229,47 @@ class Ernie5_5LogitsProcessor(LogitsProcessor):
     def _compute_lm_head(
         self, hidden_states, lm_head, embedding_bias=None, *, out=None
     ):
-        x = super()._compute_lm_head(hidden_states, lm_head, embedding_bias, out=out)
+        x = None
+        if (
+            (
+                envs.SGLANG_ERNIE55_LOW_LATENCY_DECODE.get()
+                or _dp_tp_low_latency_slice_active()
+            )
+            and envs.SGLANG_ERNIE55_SKINNY_LM_HEAD.get()
+            and embedding_bias is None
+            and out is None
+            and hidden_states.dim() == 2
+            and hidden_states.dtype == torch.bfloat16
+            and envs.SGLANG_ERNIE55_SKINNY_LM_HEAD_MIN_M.get()
+            <= hidden_states.shape[0]
+            <= 32
+            and not getattr(self, "use_fp32_lm_head", False)
+            and getattr(self, "rl_on_policy_target", None) is None
+            and not (hasattr(lm_head, "set_lora") and hasattr(lm_head, "apply_lora"))
+        ):
+            from sglang.srt.layers.logits_processor import (
+                should_apply_lm_head_quant_method,
+                use_intel_amx_backend,
+            )
+
+            weight = getattr(lm_head, "weight", None)
+            if (
+                isinstance(weight, torch.Tensor)
+                and weight.dtype == torch.bfloat16
+                and not should_apply_lm_head_quant_method(
+                    lm_head, getattr(lm_head, "quant_method", None)
+                )
+                and not use_intel_amx_backend(lm_head)
+            ):
+                from sglang.kernels.ops.gemm.ernie55_skinny_gemm import (
+                    skinny_linear_bf16,
+                )
+
+                x = skinny_linear_bf16(hidden_states, weight, torch.bfloat16)
+        if x is None:
+            x = super()._compute_lm_head(
+                hidden_states, lm_head, embedding_bias, out=out
+            )
         return multimax(x, self.multimax_ranges, self.multimax_ts)
 
 

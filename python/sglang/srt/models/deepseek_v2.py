@@ -2741,7 +2741,8 @@ class DeepseekV2AttentionMLA(
         ctx = get_cp_decode_attn_tp_ctx()
         with ctx.maybe_use_decode_attn_tp(
             forward_batch,
-            [self.q_b_proj, self.o_proj],
+            [self.q_b_proj, self.o_proj]
+            + list(getattr(self, "_decode_attn_tp_extra", ())),
             tensor_attrs=tensor_attrs,
             radix_attn=self.attn_mqa,
             defer_all_reduce=self.defer_cp_decode_attn_tp,

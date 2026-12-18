@@ -15,6 +15,9 @@ from sglang.srt.layers.attention.dsa.dsa_indexer import (
     _index_k_dcp,
     _index_k_write_targets,
 )
+from sglang.srt.layers.dcp.layout import dsa_shards_index_k
+from sglang.srt.model_executor.forward_context import get_token_to_kv_pool
+from sglang.srt.utils import is_cuda
 from sglang.srt.layers.attention.dsa.paged_mqa_logits_backend import (
     DSAPagedMQALogitsBackend,
 )
@@ -43,8 +46,19 @@ class Fp4Indexer(Indexer):
         self.paged_mqa_logits_backend = DSAPagedMQALogitsBackend.DEEPGEMM
 
     def _can_use_dsa_indexer_fusion(self, config, is_neox_style: bool) -> bool:
-        # The fused Q/K kernels write FP8.
-        return False
+        # FP4 writes its own fused K norm/rope/store kernel and a bf16 fused Q
+        # kernel that the FP4 logits path quantizes; both cover the same RoPE
+        # layouts as the FP8 fused kernels.
+        if not super()._can_use_dsa_indexer_fusion(config, is_neox_style):
+            return False
+        return bool(
+            is_cuda()
+            and config is not None
+            and self.head_dim == 128
+            and self.rope_head_dim == 64
+            and getattr(config, "index_k_norm_type", "layer") != "rms"
+            and self.apply_hadamard == self.fused_indexer_hadamard
+        )
 
     def _quantize_query(self, query: torch.Tensor, act_quant):
         return query, None
@@ -52,8 +66,105 @@ class Fp4Indexer(Indexer):
     def _fused_q_quant(
         self, q: torch.Tensor, weights_raw: torch.Tensor, positions: torch.Tensor
     ) -> Tuple[torch.Tensor, torch.Tensor]:
-        # Reached from the merged no-RoPE K / head-gate GEMM only, whose gate is BF16.
-        return q, indexer_head_gate(weights_raw, self.softmax_scale)
+        if self.skip_rope:
+            # Reached from the merged no-RoPE K / head-gate GEMM only, whose gate is BF16.
+            return q, indexer_head_gate(weights_raw, self.softmax_scale)
+        from sglang.kernels.ops.attention.dsa.indexer_q import (
+            fused_q_indexer_rope_first_bf16,
+        )
+
+        return fused_q_indexer_rope_first_bf16(
+            q.contiguous(),
+            weights_raw,
+            self.softmax_scale * self.n_heads**-0.5,
+            self._indexer_cos_sin_cache,
+            positions,
+            hadamard=self.fused_indexer_hadamard,
+            neox_style=self.is_neox_style,
+        )
+
+    def _fused_k_prepare_and_store(
+        self,
+        key_raw: torch.Tensor,
+        positions: torch.Tensor,
+        forward_batch: ForwardBatch,
+        layer_id: int,
+        act_quant,
+        out_cache_loc: torch.Tensor | None = None,
+    ) -> None:
+        if out_cache_loc is None:
+            out_cache_loc = forward_batch.out_cache_loc
+        if self.skip_rope:
+            self._store_index_k_cache(
+                forward_batch=forward_batch,
+                layer_id=layer_id,
+                key=self.k_norm(key_raw),
+                act_quant=act_quant,
+                out_cache_loc=out_cache_loc,
+            )
+            return
+        from sglang.kernels.ops.attention.dsa.indexer_k import (
+            fused_k_indexer_norm_rope,
+            fused_k_indexer_norm_rope_store_fp4,
+        )
+
+        pool = get_token_to_kv_pool()
+        if hasattr(pool, "invalidate_index_buffer_for_layer"):
+            pool.invalidate_index_buffer_for_layer(layer_id)
+        if hasattr(pool, "_is_layer_owned") and not pool._is_layer_owned(layer_id):
+            return
+        page_size = pool.index_page_size
+        can_fused_store = (
+            is_cuda()
+            and out_cache_loc is not None
+            and not dsa_shards_index_k()
+            and out_cache_loc.dtype == torch.int64
+            and page_size > 0
+            and (page_size & (page_size - 1)) == 0
+            and self.k_norm.weight.dtype == torch.float32
+            and getattr(self.k_norm, "bias", None) is not None
+            and self.k_norm.bias.dtype == torch.float32
+        )
+        if can_fused_store:
+            targets = list(_index_k_write_targets(pool, layer_id, out_cache_loc))
+            can_fused_store = bool(targets) and all(
+                loc.dtype == torch.int64 and loc.is_contiguous() for _, loc, _ in targets
+            )
+            if can_fused_store:
+                for buf, loc, rows in targets:
+                    key = key_raw if rows is None else key_raw.index_select(0, rows)
+                    pos = positions if rows is None else positions.index_select(0, rows)
+                    fused_k_indexer_norm_rope_store_fp4(
+                        key,
+                        buf,
+                        loc,
+                        self.k_norm.weight,
+                        self.k_norm.bias,
+                        self.k_norm.variance_epsilon,
+                        self._indexer_cos_sin_cache,
+                        pos,
+                        page_size,
+                        hadamard=self.fused_indexer_hadamard,
+                        neox_style=self.is_neox_style,
+                    )
+                return
+        key = fused_k_indexer_norm_rope(
+            key_raw,
+            self.k_norm.weight,
+            self.k_norm.bias,
+            self.k_norm.variance_epsilon,
+            self._indexer_cos_sin_cache,
+            positions,
+            hadamard=self.fused_indexer_hadamard,
+            neox_style=self.is_neox_style,
+        )
+        self._store_index_k_cache(
+            forward_batch=forward_batch,
+            layer_id=layer_id,
+            key=key,
+            act_quant=act_quant,
+            out_cache_loc=out_cache_loc,
+        )
 
     @torch.compile(dynamic=True)
     def _get_logits_head_gate_fp32(self, x, q_scale):
@@ -64,6 +175,15 @@ class Fp4Indexer(Indexer):
     @torch.compile(dynamic=True)
     def _apply_q_scale_and_softmax_scale(self, weights: torch.Tensor, q_scale):
         return weights.unsqueeze(-1).float() * self.softmax_scale
+
+    def _scale_head_gates(
+        self, weights_raw: torch.Tensor, q_scale: torch.Tensor | None
+    ) -> torch.Tensor:
+        # FP4 query quantization carries its own block scale; the head gate has
+        # only the n_heads**-0.5 and softmax scale factors.
+        return (
+            weights_raw.float() * self.n_heads**-0.5
+        ).unsqueeze(-1) * self.softmax_scale
 
     def _quantize_fp4(self, q: torch.Tensor) -> Tuple[torch.Tensor, torch.Tensor]:
         q_fp4, q_sf = quantize_fp4_indexer_tensor(q, rne=True)

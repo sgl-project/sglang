@@ -175,6 +175,43 @@ class Ernie5_5TokenToKVPool(DeepSeekV4TokenToKVPool):
             else _StageLocalLayerCounter(layer_transfer_counter, self._stage_start)
         )
 
+    def iter_kv_regions(self):
+        """Base regions plus the MLA latent sub-pool (and its DSA index-K).
+
+        The MLA layers' token-indexed latent buffer is addressed directly by the
+        full-pool token slots (stride 1); the index-K cache is paged at the
+        sub-pool's 64-token page size.
+        """
+        from sglang.srt.mem_cache.kv_region import KVRegion, PageAligned
+
+        regions = list(super().iter_kv_regions())
+        mla = self.mla_kv_pool
+        latent = tuple(
+            t for t in mla.kv_buffer if t is not None and t.shape[0] > 0
+        )
+        if latent:
+            regions.append(
+                KVRegion(
+                    name="mla_kv",
+                    tensors=latent,
+                    addressing=PageAligned(stride=1),
+                )
+            )
+        index_k = tuple(
+            t
+            for t in (mla.index_k_with_scale_buffer or [])
+            if t is not None and t.shape[0] > 0
+        )
+        if index_k:
+            regions.append(
+                KVRegion(
+                    name="mla_index_k",
+                    tensors=index_k,
+                    addressing=PageAligned(stride=int(mla.page_size)),
+                )
+            )
+        return regions
+
     def _mla_page_regions(self) -> list[tuple[PoolName, int, torch.Tensor, int]]:
         """``(pool name, layer_id, buffer, bytes per main page)``: every latent
         buffer, then every index-K one, each in layer order.
