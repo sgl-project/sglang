@@ -231,6 +231,51 @@ _Q38_PLE_VERIFY_PREPARE_BATCHED = get_bool_env_var(
 )
 # Opt-in, read once: pass the attention output gate to the QSA pool-decode merge.
 _QSA_POOL_MERGE_GATE = get_bool_env_var("SGLANG_ENABLE_QSA_POOL_MERGE_GATE", "False")
+# PKERN8: the attention output gate fused with o_proj's FP8D per-token quant, bit-identical.
+_Q38_GATE_QUANT = os.environ.get("SGLANG_Q38_GATE_QUANT", "0") == "1"
+_Q38_GATE_QUANT_LOGGED = set()
+
+
+def _q38_gate_quant(o_proj, attn_output, gate, head_dim):
+    """(codes, scales) = FP8D quant_act(fused_sigmoid_mul(attn_output, gate)) in one launch for o_proj's FP8
+    path, or None when o_proj would not take it for these rows."""
+    if not _Q38_GATE_QUANT or o_proj.__dict__.get("_q38_fp8d") is None or o_proj.bias is not None:
+        return None
+    from sglang.srt.layers.quantization import q38_fp8d
+
+    if not q38_fp8d.rows_ok(attn_output):
+        return None
+    if gate.dim() == 2:
+        if not gate.is_contiguous():
+            return None
+        gate = gate.view(gate.shape[0], -1, head_dim)
+    from sglang.kernels.ops.attention import qsa_gate_quant as gq
+
+    if not gq.supported(attn_output, gate):
+        return None
+    capturing = torch.cuda.is_current_stream_capturing()
+    if capturing not in _Q38_GATE_QUANT_LOGGED:
+        _Q38_GATE_QUANT_LOGGED.add(capturing)
+        logger.info("Q38_GATE_QUANT engaged (%s): %d rows", "captured" if capturing else "eager", attn_output.shape[0])
+    return gq.sigmoid_mul_quant_fp8(attn_output, gate)
+
+
+def _q38_gate_quant_warm(model):
+    """JIT-compile the fused gate quant at load (as FP8D does its quant), not in the first prefill capture."""
+    if not _Q38_GATE_QUANT:
+        return
+    for m in model.modules():
+        if getattr(m, "is_qsa", False) and m.o_proj.__dict__.get("_q38_fp8d") is not None:
+            from sglang.kernels.ops.attention import qsa_gate_quant as gq
+            from sglang.srt.layers.quantization import q38_fp8d
+
+            a = torch.zeros(q38_fp8d.MIN_ROWS, m.num_heads * m.head_dim, dtype=torch.bfloat16,
+                            device=m.o_proj._q38_fp8d[0].device)
+            gq.sigmoid_mul_quant_fp8(a, a.view(a.shape[0], m.num_heads, m.head_dim))
+            torch.cuda.synchronize()
+            return
+
+
 # QSA4 K14F: MTP draft decode hands the output gate to the K14 merge (the backend says if it applied it).
 _QSA4_K14F = get_bool_env_var("SGLANG_QSA4_K14F", "False")
 # Rubin TEP (is_sm107_tep): the draft extend and the MTP draft decode hand the output gate to the pool path's merge
@@ -3275,6 +3320,9 @@ class Qwen4ExpAttentionDecoderLayer(
             gate = gate.index_select(0, forward_batch.spec_info.select_index.to(torch.int64))
         if gate is not None and not gate_applied:
             if attn_output.is_cuda:
+                fused = _q38_gate_quant(self.o_proj, attn_output, gate, self.head_dim)
+                if fused is not None:
+                    return self.o_proj(fused)[0]
                 # The strided 3D gate view feeds the kernel directly, so the
                 # gate reshape copy disappears along with the sigmoid + mul.
                 attn_output = fused_sigmoid_mul(attn_output, gate, inplace=True)
@@ -4248,6 +4296,7 @@ class Qwen4ExpForConditionalGeneration(Qwen3VLForConditionalGeneration):
         from sglang.srt.layers.quantization import q38_fp8d
 
         q38_fp8d.attach(self)
+        _q38_gate_quant_warm(self)
 
         if _l71_meta is not None:
             object.__setattr__(_l71_meta, "_load_l2p", None)
