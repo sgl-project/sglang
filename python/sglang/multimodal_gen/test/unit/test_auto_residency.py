@@ -3623,6 +3623,24 @@ class TestApplyAndRollback:
         assert manager.resident_layers == 2
         assert manager.residency_policy == RESIDENCY_POLICY_LEADING
 
+    def test_finalize_checks_every_group_before_releasing_any_host_store(self):
+        """A module left half-disabled keeps all of its host stores.
+
+        Those stores are what a rollback restores from, so finalizing has to
+        be all-or-nothing: releasing the disabled groups and only then finding
+        an enabled one would leave a module that can neither serve nor roll back.
+        """
+        disabled, enabled = (_manager(2, prefix=name) for name in ("first", "second"))
+        disabled.enabled = False
+        module = _FakeLayerwiseDit([disabled, enabled])
+
+        with pytest.raises(RuntimeError) as raised:
+            module.finalize_resident_layerwise_placement()
+
+        assert disabled.release_host_stores_calls == 0
+        assert module.layerwise_offload_managers == [disabled, enabled]
+        assert "while offload is enabled" in str(raised.value)
+
     def test_mid_failure_rolls_back_already_applied_promotions(self):
         manager = _manager(1)
         args = _StubResidencyArgs()
