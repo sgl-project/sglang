@@ -1611,7 +1611,7 @@ class GDNAttnBackend(MambaAttnBackendBase):
     def _split_prefill_qkv(
         layer: RadixLinearAttention, mixed_qkv: torch.Tensor, use_fused: bool = True
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-        """CUDA graph prefill always allows the fused split for supported widths."""
+        """Split packed convolution output when the convolution did not split Q/K/V."""
         if (
             use_fused
             and layer.q_dim + layer.k_dim + layer.v_dim <= MAX_FUSED_QKV_SPLIT_DIM
@@ -1695,7 +1695,10 @@ class GDNAttnBackend(MambaAttnBackendBase):
                 track_dst=meta.track_dst,
                 num_tokens=meta.num_logical_tokens,
             )
-        mixed_qkv = causal_conv1d_fn_triton(
+        # CUDA writes contiguous Q/K/V planes at the full bucket capacity.
+        # HIP needs packed input for the same fused prepare as eager prefill.
+        qkv_widths = (layer.q_dim, layer.k_dim, layer.v_dim) if is_cuda() else None
+        conv_out = causal_conv1d_fn_triton(
             mixed_qkv.transpose(0, 1),
             layer.conv_weights,
             layer.bias,
@@ -1706,16 +1709,26 @@ class GDNAttnBackend(MambaAttnBackendBase):
             has_initial_state=meta.has_initial_state,
             activation=layer.activation,
             block_table=meta.conv_block_table,
-        ).transpose(0, 1)
+            output_split_size=qkv_widths or 0,
+        )
         prepared = None
         if is_hip():
             prepared = self._fused_prefill_prepare(
-                layer, mixed_qkv, a, b, strided_target_verify_qkv=False
+                layer, conv_out.transpose(0, 1), a, b, strided_target_verify_qkv=False
             )
         if prepared is not None:
             query, key, value, g, beta = prepared
         else:
-            query, key, value = self._split_prefill_qkv(layer, mixed_qkv)
+            if qkv_widths is not None:
+                tokens = mixed_qkv.shape[0]
+                q, k, v = conv_out.split([tokens * width for width in qkv_widths])
+                query = q.view(1, tokens, layer.num_q_heads, layer.head_q_dim)
+                key = k.view(1, tokens, layer.num_k_heads, layer.head_k_dim)
+                value = v.view(1, tokens, layer.num_v_heads, layer.head_v_dim)
+            else:
+                query, key, value = self._split_prefill_qkv(
+                    layer, conv_out.transpose(0, 1)
+                )
             g, beta = self._prefill_gates(layer, a, b)
         # As in eager forward_extend: a snapshot-capable kernel writes each tracked
         # row's FP32 chunk-boundary state, not the per-chunk states h.
