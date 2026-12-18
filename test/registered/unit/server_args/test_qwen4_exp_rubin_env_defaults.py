@@ -25,6 +25,7 @@ def _server(tp_size, max_running_requests, disaggregation_mode="null", extra_slo
         enable_dp_attention=False,
         tp_size=tp_size,
         max_running_requests=max_running_requests,
+        gc_threshold=None,
     )
 
 
@@ -234,6 +235,26 @@ class TestQwen4ExpRubinEnvDefaults(CustomTestCase):
             server_args._resolved_overrides,
             [("apply_qwen4_exp_gb300_env_defaults", {"disaggregation_decode_extra_slots": 16})],
         )
+
+    def test_rubin_pd_decode_takes_the_measured_gc_threshold(self):
+        # The DEP4 PD decode server (_DP): the main-process GC thresholds of the measured C940 / C680 / C375 decodes.
+        server_args = SimpleNamespace()
+        _rubin_defaults(_pd_server("decode"), server_args)
+        self.assertEqual(
+            server_args._resolved_overrides,
+            [("apply_qwen4_exp_gb300_env_defaults", {"gc_threshold": [50000, 50, 1000]})],
+        )
+        # An explicit --gc-threshold wins; aggregated DP attention, PD prefill, TEP, T and the c80 decode keep theirs.
+        explicit = _pd_server("decode")
+        explicit.gc_threshold = [700, 10, 10]
+        agg_dp = _pd_server("decode")
+        agg_dp.disaggregation_mode = "null"
+        self.assertEqual(hook._layout(agg_dp), hook._DP)
+        for cfg in (explicit, agg_dp, _pd_server("prefill"), _server(4, 1), _server(1, 128), _server(1, 1, "decode")):
+            server_args = SimpleNamespace()
+            _rubin_defaults(cfg, server_args)
+            declared = getattr(server_args, "_resolved_overrides", [])
+            self.assertFalse(any("gc_threshold" in fields for _, fields in declared), declared)
 
     def test_rubin_tp1_decode_extra_slots_need_cap1_and_keep_an_explicit_value(self):
         server_args = SimpleNamespace()

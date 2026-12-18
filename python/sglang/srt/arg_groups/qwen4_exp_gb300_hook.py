@@ -1164,6 +1164,9 @@ _RUBIN_TP1_DECODE_DEFAULTS = {
 # _TP1_DECODE at --max-running-requests 1: 16 extra decode slots, so a D at cap 1 can receive up to 16 requests from
 # the prefill while it decodes one (the PD default reserves 2).
 _RUBIN_TP1_DECODE_C1_EXTRA_SLOTS = 16
+# _DP as a PD decode server: the main process's GC thresholds of the measured C940 / C680 / C375 decode servers. Their
+# in-flight prompt-id lists reach the 1 s SGLANG_GC_FREEZE_INTERVAL_S freeze before a young collection walks them.
+_RUBIN_DP_DECODE_GC_THRESHOLD = (50000, 50, 1000)
 
 # Rubin takes only the layouts named here; _TP also takes the GB300 _TP values below its own.
 _RUBIN_LAYOUT_DEFAULTS = {
@@ -1247,6 +1250,17 @@ def apply_qwen4_exp_gb300_env_defaults(server_args: Any) -> None:
             server_args,
             "apply_qwen4_exp_gb300_env_defaults",
             disaggregation_decode_extra_slots=_RUBIN_TP1_DECODE_C1_EXTRA_SLOTS,
+        )
+    if (
+        rubin
+        and layout == _DP
+        and cfg.disaggregation_mode == "decode"
+        and cfg.gc_threshold is None
+    ):
+        declare_resolution(
+            server_args,
+            "apply_qwen4_exp_gb300_env_defaults",
+            gc_threshold=list(_RUBIN_DP_DECODE_GC_THRESHOLD),
         )
     if not rubin or layout == _TP:
         sets += [defaults for layouts, defaults in _GB300_ENV_DEFAULTS if layout in layouts]
