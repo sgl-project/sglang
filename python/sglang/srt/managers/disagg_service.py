@@ -18,6 +18,8 @@ def start_disagg_service():
     # Start kv bootstrap server on prefill
     disagg_mode = DisaggregationMode(get_disagg().disaggregation_mode)
     transfer_backend = TransferBackend(get_disagg().disaggregation_transfer_backend)
+    if transfer_backend is TransferBackend.FAKE:
+        return None
 
     # With role switching, run bootstrap on every instance (not just prefill) so
     # one flipped to prefill already has it; it isn't rebuilt on flip.
