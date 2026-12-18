@@ -201,7 +201,7 @@ First, use the `npu-smi info` command to check the NPU memory usage.
 
 If the NPUs are occupied by other processes, use `--base-gpu-id` to specify the starting device index.
 
-If the NPUs are not occupied, you can use `--tp` to deploy across multiple devices, or reduce the KV cache memory usage by increasing the `--mem-fraction-static` value. For detailed tuning guidance, see [Hyperparameter Tuning](/docs/advanced_features/hyperparameter_tuning).
+If the NPUs are not occupied, you can use `--tp-size` to deploy across multiple devices, or increase the `--mem-fraction-static` value to allocate more memory to the KV cache pool. For detailed tuning guidance, see [Hyperparameter Tuning](/docs/advanced_features/hyperparameter_tuning).
 
 ## 5. How to update sgl-kernel-npu
 
@@ -333,7 +333,7 @@ model-weights or cache mounts from the original command, and drop `-e ASCEND_VIS
 NAME=sglang
 IMAGE=swr.cn-southwest-2.myhuaweicloud.com/base_image/dockerhub/lmsysorg/sglang:cann9.2.0-a3-B060
 
-# A full A3 Series node exposes /dev/davinci0 through /dev/davinci15 (ids are DIE-level)
+# A full A3 Series node exposes /dev/davinci0 through /dev/davinci15 (one id per die)
 docker run -itd --shm-size=16g --name "$NAME" \
 --privileged=true --net=host \
 -v /var/queue_schedule:/var/queue_schedule \
