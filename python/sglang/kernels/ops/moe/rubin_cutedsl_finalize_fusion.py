@@ -187,6 +187,9 @@ class Sm107BlockScaledContiguousGroupedGemmFinalizeFusionKernel:
         use_fused_finalize: bool = True,
         b_rows_shuffled_blk32: bool = False,
         row_local_sync: bool = False,
+        tile256_meta: bool = False,
+        early_idx: bool = False,
+        c_stages: int = 1,
     ):
         # flashinfer dispatcher compatibility: the pre-sync kernel took
         # `enable_pdl`; the TRT-LLM version has no PDL path, so the value is
@@ -204,6 +207,19 @@ class Sm107BlockScaledContiguousGroupedGemmFinalizeFusionKernel:
         # wait_group.read(0) already orders the next tile's write of that row; the 4-warp barrier is dropped.
         self.row_local_sync = row_local_sync
         assert not (row_local_sync and use_fused_finalize)
+        # tile256_meta: 128-row tiles over moe_sort(tile_tokens_dim=256) metadata. Tile v reads unit v // 2's
+        # expert and row limit and is skipped when it starts at or past that limit (the empty half of a unit).
+        self.tile256_meta = tile256_meta
+        assert not tile256_meta or (mma_tiler[0] == 128 and not raster_along_m)
+        # early_idx (unfused expanded-row store, 128-row CTA tiles): load each row's expanded index before waiting
+        # for the accumulator, so the row copies issue without a dependent global load after the smem fill.
+        self.early_idx = early_idx
+        # c_stages 2 (unfused expanded-row store with row_local_sync): two C staging buffers; a tile's row copies
+        # drain from one while the next tile's rows are written to the other (wait_group.read 1 instead of 0).
+        self.c_stages = c_stages
+        assert c_stages in (1, 2) and (c_stages == 1 or (row_local_sync and not use_fused_finalize))
+        assert not early_idx or not use_fused_finalize
+        assert not early_idx or mma_tiler[0] // (2 if mma_inst_shape[0] == 256 else 1) == 128, "one row per thread"
         # B (the weights) in trtllm-gen's shuffle_matrix_a row order (epilogue_tile_m 128): B row 32b + 8 * (i % 4)
         # + i // 4 is output column 32b + i. The epilogue puts the columns back in order; the mainloop is unchanged.
         self.b_rows_shuffled_blk32 = b_rows_shuffled_blk32
@@ -283,6 +299,7 @@ class Sm107BlockScaledContiguousGroupedGemmFinalizeFusionKernel:
         smem_capacity: int,
         occupancy: int,
         with_breuse: bool,
+        c_stages: int = 1,
     ) -> Tuple[int, int, int, int]:
         """Compute the number of stages for A/B/C/tile_info operands."""
         # ACC stages
@@ -291,7 +308,7 @@ class Sm107BlockScaledContiguousGroupedGemmFinalizeFusionKernel:
         num_acc_stage = 1 if (with_breuse and mma_tiler_mnk[1] in {192, 256}) else 2
 
         # Default C stages and tile info stages (5 elements now: bidx, bidy, bidz, valid, mn_limit)
-        num_c_stage = 1  # Thinking about it
+        num_c_stage = c_stages
         num_tile_stage = 2
 
         # Calculate smem layout and size for one stage
@@ -432,6 +449,7 @@ class Sm107BlockScaledContiguousGroupedGemmFinalizeFusionKernel:
             self.smem_capacity,
             self.occupancy,
             self.enable_breuse,
+            self.c_stages,
         )
 
         # Compute A/B/SFA/SFB/C shared memory layout
@@ -1154,6 +1172,8 @@ class Sm107BlockScaledContiguousGroupedGemmFinalizeFusionKernel:
             )
 
             num_valid_tiles = num_non_exiting_tiles[0]
+            if cutlass.const_expr(self.tile256_meta):
+                num_valid_tiles = num_valid_tiles * 2
 
             if cutlass.const_expr(self.raster_along_m):
                 while work_tile.is_valid_tile:
@@ -1192,22 +1212,29 @@ class Sm107BlockScaledContiguousGroupedGemmFinalizeFusionKernel:
                     tile_idx = mma_tile_coord_m
 
                     if tile_idx < num_valid_tiles:
-                        expert_idx = tile_idx_to_group_idx[tile_idx]
-                        mn_limit = tile_idx_to_mn_limit[tile_idx]
-                        tile_info_pipeline.producer_acquire(tile_info_producer_state)
-                        with cute.arch.elect_one():
-                            sInfo[(0, tile_info_producer_state.index)] = cur_tile_coord[0]
-                            sInfo[(1, tile_info_producer_state.index)] = cur_tile_coord[1]
-                            sInfo[(2, tile_info_producer_state.index)] = expert_idx
-                            sInfo[(3, tile_info_producer_state.index)] = cutlass.Int32(
-                                work_tile.is_valid_tile
-                            )
-                            sInfo[(4, tile_info_producer_state.index)] = mn_limit
-                        cute.arch.fence_proxy("async.shared", space="cta")
+                        meta_idx = tile_idx
+                        if cutlass.const_expr(self.tile256_meta):
+                            meta_idx = tile_idx // 2
+                        expert_idx = tile_idx_to_group_idx[meta_idx]
+                        mn_limit = tile_idx_to_mn_limit[meta_idx]
+                        if cutlass.const_expr(self.tile256_meta):
+                            if tile_idx * 128 >= mn_limit:
+                                expert_idx = cutlass.Int32(-1)
+                        if expert_idx >= 0:
+                            tile_info_pipeline.producer_acquire(tile_info_producer_state)
+                            with cute.arch.elect_one():
+                                sInfo[(0, tile_info_producer_state.index)] = cur_tile_coord[0]
+                                sInfo[(1, tile_info_producer_state.index)] = cur_tile_coord[1]
+                                sInfo[(2, tile_info_producer_state.index)] = expert_idx
+                                sInfo[(3, tile_info_producer_state.index)] = cutlass.Int32(
+                                    work_tile.is_valid_tile
+                                )
+                                sInfo[(4, tile_info_producer_state.index)] = mn_limit
+                            cute.arch.fence_proxy("async.shared", space="cta")
 
-                        self.sched_sync_barrier.arrive_and_wait()
-                        tile_info_pipeline.producer_commit(tile_info_producer_state)
-                        tile_info_producer_state.advance()
+                            self.sched_sync_barrier.arrive_and_wait()
+                            tile_info_pipeline.producer_commit(tile_info_producer_state)
+                            tile_info_producer_state.advance()
                     else:
                         is_continue = cutlass.Boolean(0)
 
@@ -1572,7 +1599,11 @@ class Sm107BlockScaledContiguousGroupedGemmFinalizeFusionKernel:
             tile_info_pipeline.consumer_release(tile_info_consumer_state)
             tile_info_consumer_state.advance()
 
+            c_si = cutlass.Int32(0)
             while is_valid_tile:
+                cst = 0
+                if cutlass.const_expr(self.c_stages == 2):
+                    cst = c_si
                 mma_tile_coord_mnl = (
                     tile_info[0] // cute.size(tiled_mma.thr_id.shape),
                     tile_info[1],
@@ -1584,6 +1615,10 @@ class Sm107BlockScaledContiguousGroupedGemmFinalizeFusionKernel:
 
                 # Compute base row index for this tile
                 tile_m_start = tile_info[0] * self.cta_tile_shape_mnk[0]
+                pre_e = cutlass.Int32(-1)
+                if cutlass.const_expr(self.early_idx):
+                    if tile_m_start + epi_tidx < tile_info[4]:
+                        pre_e = permuted_idx_to_expanded_idx[tile_m_start + epi_tidx]
 
                 # Get accumulator stage index
                 acc_stage_index = acc_consumer_state.index
@@ -1649,7 +1684,7 @@ class Sm107BlockScaledContiguousGroupedGemmFinalizeFusionKernel:
                                 tiled_copy_r2s,
                                 # TODO: check if there is a better way to index and make same rank
                                 tRS_rC[None, 0, 0],
-                                tRS_sC_grouped[(None, (m_iter_idx, n_iter_idx), 0)],
+                                tRS_sC_grouped[(None, (m_iter_idx, n_iter_idx), cst)],
                             )
 
                         cute.arch.fence_proxy("async.shared", space="cta")
@@ -1666,7 +1701,10 @@ class Sm107BlockScaledContiguousGroupedGemmFinalizeFusionKernel:
                     is_valid_row = permuted_row < tile_info[4]
 
                     if is_valid_row:
-                        expanded_idx = permuted_idx_to_expanded_idx[permuted_row]
+                        if cutlass.const_expr(self.early_idx):
+                            expanded_idx = pre_e
+                        else:
+                            expanded_idx = permuted_idx_to_expanded_idx[permuted_row]
                         # Fused: accumulate into the token's row. Unfused: each
                         # expanded slot is written by exactly one permuted row.
                         output_idx = expanded_idx
@@ -1681,7 +1719,7 @@ class Sm107BlockScaledContiguousGroupedGemmFinalizeFusionKernel:
                         if cutlass.const_expr(not self.use_fused_finalize):
                             blk_copy(
                                 scatter_out_offset,
-                                sC[sC_row, None, 0],
+                                sC[sC_row, None, cst],
                                 cutlass.Int32(self.copy_size),
                             )
                         elif cutlass.const_expr(self.c_dtype == cutlass.BFloat16):
@@ -1705,9 +1743,11 @@ class Sm107BlockScaledContiguousGroupedGemmFinalizeFusionKernel:
                 # The next tile reuses sC. Finish the async reductions' reads
                 # before any epilogue thread overwrites its shared rows.
                 cute.arch.cp_async_bulk_commit_group()
-                cute.arch.cp_async_bulk_wait_group(0, read=True)
+                cute.arch.cp_async_bulk_wait_group(self.c_stages - 1, read=True)
                 if cutlass.const_expr(not self.row_local_sync):
                     self.epilog_sync_barrier.arrive_and_wait()
+                if cutlass.const_expr(self.c_stages == 2):
+                    c_si = c_si ^ 1
                 # ============================================================
                 # END OF NEW CODE
                 # ============================================================
@@ -1721,6 +1761,8 @@ class Sm107BlockScaledContiguousGroupedGemmFinalizeFusionKernel:
                 tile_info_pipeline.consumer_release(tile_info_consumer_state)
                 tile_info_consumer_state.advance()
 
+            if cutlass.const_expr(self.c_stages == 2):
+                cute.arch.cp_async_bulk_wait_group(0, read=True)
             # Dealloc tensor memory
             tmem.relinquish_alloc_permit()
             self.epilog_sync_barrier.arrive_and_wait()

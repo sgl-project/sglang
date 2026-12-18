@@ -165,6 +165,32 @@ def _fc1_kernel_cls():
     return Fc1OnTrtllmLayout
 
 
+@functools.cache
+def acc2_kernel_cls(base):
+    """`base` (a Rubin FC1 kernel class) with a true two-stage TMEM accumulator (2 x 256 columns) instead of the
+    N=256 "overlap" mode, so a tile's MMAs need not wait for the previous tile's epilogue drain."""
+
+    class Acc2(base):
+        def __init__(self, *args, **kwargs):
+            super().__init__(*args, **kwargs)
+            self.use_overlap_accum = False
+
+        # _setup_attributes assigns 4 SFA TMEM stages; 2 is what fits next to 512 accumulator columns.
+        @property
+        def num_sfa_tmem_stage(self):
+            return 1 if self.enable_breuse else 2
+
+        @num_sfa_tmem_stage.setter
+        def num_sfa_tmem_stage(self, value):
+            pass
+
+    Acc2.__name__ = Acc2.__qualname__ = base.__name__ + "Acc2"
+    return Acc2
+
+
+# GEMM1 tactic for SGLANG_Q38_MOE_PREFILL_T256: 2-CTA M 256 tiles on the 256-row sort.
+T256_TACTIC = dict(tile=256, mma_tiler=(256, 256, 256), mma_inst=(256, 256, 128), cluster=(2, 1))
+
 # Compiled kernels by tactic (problem sizes are runtime arguments).
 _FC1_KERNELS: dict = {}
 _FC2_KERNELS: dict = {}
@@ -185,8 +211,12 @@ def fc1(
     mma_tiler: tuple,
     mma_inst: tuple,
     cluster: tuple,
+    acc2: bool = False,
 ) -> tuple[torch.Tensor, torch.Tensor]:
-    """Gather GEMM1 + SwiGLU + NVFP4 quant: ([permuted_m, I/2] uint8 FP4, its scales in the MMA layout)."""
+    """Gather GEMM1 + SwiGLU + NVFP4 quant: ([permuted_m, I/2] uint8 FP4, its scales in the MMA layout).
+
+    acc2: two-stage TMEM accumulator (acc2_kernel_cls); same MMAs and epilogue math, bit-identical output.
+    """
     import cuda.bindings.driver as cuda
     import cutlass
     import cutlass.cute as cute
@@ -222,10 +252,10 @@ def fc1(
     )
     sizes = (orig_m, permuted_m, n, k, num_experts)
     stream = cuda.CUstream(torch.cuda.current_stream().cuda_stream)
-    key = (tile, mma_tiler, mma_inst, cluster, top_k, enable_pdl)
+    key = (tile, mma_tiler, mma_inst, cluster, top_k, enable_pdl, acc2)
     compiled = _FC1_KERNELS.get(key)
     if compiled is None:
-        cls = _fc1_kernel_cls()
+        cls = acc2_kernel_cls(_fc1_kernel_cls()) if acc2 else _fc1_kernel_cls()
         if (n // 2) % 64 or not cls.can_implement(
             a_dtype=fp4, b_dtype=fp4, sf_dtype=sf, sf_vec_size=sf_vec, c_dtype=fp4,
             mma_inst_shape=mma_inst, mma_tiler=mma_tiler, cluster_shape_mn=cluster,
@@ -274,6 +304,9 @@ def fc2(
     cluster: tuple,
     fused_finalize: bool = False,
     row_local_sync: bool = False,
+    tile256_meta: bool = False,
+    early_idx: bool = False,
+    c_stages: int = 1,
 ) -> None:
     """GEMM2 storing each permuted row, alpha-scaled, to its expanded (token, slot) row of `out` (non-PDL).
 
@@ -281,6 +314,8 @@ def fc2(
     (order-dependent BF16 accumulation; `out` must be zeroed or hold the addend).
     row_local_sync: unfused store without the per-tile 4-warp epilogue barrier (each thread waits on its own
     row's copy); bit-identical rows (KPF2).
+    tile256_meta: the metadata comes from moe_sort(tile_tokens_dim=256) while the tiles stay 128 rows (tile=128);
+    each tile reads its 256-row unit's expert and limit, and empty halves are skipped. Same rows as the 128 sort.
     """
     import cuda.bindings.driver as cuda
     import cutlass
@@ -314,7 +349,7 @@ def fc2(
     )
     sizes = (permuted_m, n, k, num_experts, num_tokens, top_k)
     stream = cuda.CUstream(torch.cuda.current_stream().cuda_stream)
-    key = (tile, mma_tiler, mma_inst, cluster, top_k, fused_finalize, row_local_sync)
+    key = (tile, mma_tiler, mma_inst, cluster, top_k, fused_finalize, row_local_sync, tile256_meta, early_idx, c_stages)
     compiled = _FC2_KERNELS.get(key)
     if compiled is None:
         # The vendored epilogue copies whole N tiles; the unshuffle works on whole 32-column blocks.
@@ -334,6 +369,9 @@ def fc2(
             use_fused_finalize=fused_finalize,
             b_rows_shuffled_blk32=True,
             row_local_sync=row_local_sync,
+            tile256_meta=tile256_meta,
+            early_idx=early_idx,
+            c_stages=c_stages,
         )
         compiled = cute.compile(
             kernel.wrapper,
@@ -366,6 +404,18 @@ def run_routed_experts(dispatch_output, quant_info, weights: TrtllmLayoutPrefill
     top_k = ncp.TOP_K
     pdl = trtllm_moe_enable_pdl(m)
     tactic = dict(tile=ncp._TILE, mma_tiler=ncp._MMA_TILER, mma_inst=ncp._MMA_INST, cluster=ncp._CLUSTER)
+    # SGLANG_Q38_MOE_PREFILL_T256 (default 0, read per call for the same-server A/B rig): 1 = sort into 256-row
+    # units, GEMM1 2-CTA (M 256) with the two-stage accumulator, GEMM2 128-row tiles on the 256-unit metadata;
+    # 2 = the same with GEMM2 2-CTA too (pair it with SGLANG_Q38_MOE_PREFILL_FC2_NB=1: without it GEMM2 is slower).
+    # Each output row is the same products in the same order as the 128-row path, so the rows are bit-identical.
+    t256 = os.environ.get("SGLANG_Q38_MOE_PREFILL_T256", "0")
+    # Below SGLANG_Q38_MOE_PREFILL_T256_MIN tokens (default 16384) the 256-row units cost more padding than they
+    # save (8K: +9 µs per layer), so the call keeps the 128-row path.
+    if m < int(os.environ.get("SGLANG_Q38_MOE_PREFILL_T256_MIN", "16384")):
+        t256 = "0"
+    fc1_tactic = dict(T256_TACTIC, acc2=True) if t256 in ("1", "2") else tactic
+    # SGLANG_Q38_MOE_PREFILL_FC2_NB (default off), read per call so the same-server A/B rig can flip it
+    nb = os.environ.get("SGLANG_Q38_MOE_PREFILL_FC2_NB", "0") == "1"
 
     # Before the first kernel of the call: a lazily built index or buffer must precede the non-PDL GEMM2.
     identity = ncp._identity_index(m * top_k, router_logits.device)
@@ -383,7 +433,7 @@ def run_routed_experts(dispatch_output, quant_info, weights: TrtllmLayoutPrefill
         top_k=top_k,
         local_expert_offset=0,
         num_local_experts=ncp.NUM_EXPERTS,
-        tile_tokens_dim=ncp._TILE,
+        tile_tokens_dim=T256_TACTIC["tile"] if t256 in ("1", "2") else ncp._TILE,
         enable_pdl=pdl,
     )
     if interleave:
@@ -398,7 +448,7 @@ def run_routed_experts(dispatch_output, quant_info, weights: TrtllmLayoutPrefill
         num_non_exiting_tiles=num_tiles,
         top_k=top_k,
         enable_pdl=pdl,
-        **tactic,
+        **fc1_tactic,
     )
     fc2(
         a=inter,
@@ -410,9 +460,14 @@ def run_routed_experts(dispatch_output, quant_info, weights: TrtllmLayoutPrefill
         permuted_idx_to_expanded_idx=permuted_to_expanded,
         token_final_scales=scales_f32,
         out=expanded,
-        # SGLANG_Q38_MOE_PREFILL_FC2_NB (default off), read per call so the same-server A/B rig can flip it
-        row_local_sync=os.environ.get("SGLANG_Q38_MOE_PREFILL_FC2_NB", "0") == "1",
-        **tactic,
+        row_local_sync=nb,
+        tile256_meta=t256 == "1",
+        # SGLANG_Q38_MOE_PREFILL_FC2_EIDX (default off, read per call): expanded-row index loaded before the
+        # accumulator wait instead of after the smem fill (same values and copies).
+        early_idx=os.environ.get("SGLANG_Q38_MOE_PREFILL_FC2_EIDX", "0") == "1",
+        # SGLANG_Q38_MOE_PREFILL_FC2_C2 (default off, read per call; needs FC2_NB=1): two C staging buffers.
+        c_stages=2 if os.environ.get("SGLANG_Q38_MOE_PREFILL_FC2_C2", "0") == "1" and nb else 1,
+        **(T256_TACTIC if t256 == "2" else tactic),
     )
     ncp._log_once("trtllm-engaged", logging.INFO, "%s engaged: first call rows=%d pdl=%s", ENV, m, pdl)
     if is_deferred_finalize_enabled():
