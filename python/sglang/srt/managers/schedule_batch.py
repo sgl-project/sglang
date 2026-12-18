@@ -769,11 +769,7 @@ class ScheduleBatch(ScheduleBatchDisaggregationDecodeMixin):
                 if has_bidir_reqs is None
                 else has_bidir_reqs
             ),
-            device=(
-                token_to_kv_pool_allocator.get_kvcache().device
-                if isinstance(token_to_kv_pool_allocator, NoKVPrefillCapacity)
-                else req_to_token_pool.device
-            ),
+            device=req_to_token_pool.device,
             spec_algorithm=spec_algorithm,
             return_hidden_states=return_hidden_states_mode.need_capture(),
             return_hidden_states_mode=return_hidden_states_mode,
