@@ -6,7 +6,7 @@ import os
 import shlex
 import sys
 
-from sglang.cli.interactive import (
+from sglang.cli.guide import (
     recipes_for_this_machine,
     run_guide,
     try_resolve_model,

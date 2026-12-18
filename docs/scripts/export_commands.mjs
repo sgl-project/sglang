@@ -56,7 +56,7 @@ const exportedConfigs = [...pagesByConfig]
 // `sglang serve <org>/<name>` keys the Guide; a local directory or a single GGUF file does not.
 const HF_MODEL = /^[\w.-]+\/[\w.-]+$/;
 
-// GPUs one replica takes, from the flags after `sglang serve`; test_serve_backends.py
+// GPUs one replica takes, from the flags after `sglang serve`; test_guide.py
 // cross-checks it against ServerArgs.
 const gpuCount = (flags) => {
   const size = (...names) => {
