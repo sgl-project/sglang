@@ -43,7 +43,9 @@ def apply_nemotron_shortcut_launch_defaults(server_args: Any) -> None:
     if is_mistral_large_5:
         defaults.update(_mistral_large_5_defaults(cfg, text_config))
     if cfg.speculative_algorithm is not None:
-        defaults.update(_mtp_defaults(cfg, text_config))
+        defaults.update(
+            _mtp_defaults(cfg, text_config, is_mistral_large_5=is_mistral_large_5)
+        )
     if defaults:
         declare_resolution(server_args, "nemotron_shortcut_launch_defaults", **defaults)
         logger.info("Nemotron Shortcut launch defaults: %s", defaults)
@@ -80,14 +82,17 @@ def _mistral_large_5_defaults(cfg: Any, text_config: Any) -> dict:
     return defaults
 
 
-def _mtp_defaults(cfg: Any, text_config: Any) -> dict:
-    """The MTP head ships in the target checkpoint, unquantized, with one
-    repeated layer trained for num_nextn_predict_layers chain steps."""
+def _mtp_defaults(cfg: Any, text_config: Any, *, is_mistral_large_5: bool) -> dict:
+    """The MTP head ships in the target checkpoint with one repeated layer
+    trained for num_nextn_predict_layers chain steps; its experts are BF16
+    (Nemotron Shortcut) or MXFP4 (Mistral 5)."""
     defaults = {}
     if cfg.speculative_draft_model_path is None:
         defaults["speculative_draft_model_path"] = cfg.model_path
     if cfg.speculative_moe_runner_backend is None:
-        defaults["speculative_moe_runner_backend"] = "triton"
+        defaults["speculative_moe_runner_backend"] = (
+            "flashinfer_cutedsl" if is_mistral_large_5 else "triton"
+        )
     if (
         cfg.speculative_num_steps is None
         and cfg.speculative_eagle_topk is None

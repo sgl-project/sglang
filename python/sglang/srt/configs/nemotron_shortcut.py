@@ -41,6 +41,7 @@ from sglang.srt.configs.mamba_utils import (
 )
 from sglang.srt.configs.mistral_large_5 import (
     MISTRAL_LARGE_5_ARCH,
+    MISTRAL_LARGE_5_MTP_ARCH,
     is_mistral_large_5_text_config,
 )
 
@@ -182,8 +183,8 @@ def sdsa_index_head_dim(hf_config: PretrainedConfig) -> Optional[int]:
 
 
 def uses_sparse_mqa(hf_config: PretrainedConfig) -> bool:
-    """Whether sparse MQA serves this model's attention: Mistral 5
-    (layers/attention/sparse_mqa_backend.py)."""
+    """Whether sparse MQA serves this model's attention: Mistral 5, target and
+    MTP draft (layers/attention/sparse_mqa_backend.py)."""
     return isinstance(hf_config, PretrainedConfig) and is_mistral_large_5_text_config(
         hf_config.get_text_config()
     )
@@ -229,7 +230,7 @@ register_linear_attn_model(
         backend_class_name=(
             "sglang.srt.layers.attention.linear.gdp_backend.GDPAttnBackend"
         ),
-        arch_names=[MISTRAL_LARGE_5_ARCH],
+        arch_names=[MISTRAL_LARGE_5_ARCH, MISTRAL_LARGE_5_MTP_ARCH],
         uses_mamba_radix_cache=True,
         support_mamba_cache=True,
         support_mamba_cache_extra_buffer=True,

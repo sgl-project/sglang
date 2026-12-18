@@ -358,13 +358,14 @@ class TestLaunchDefaults(CustomTestCase):
         *,
         ckpt_quant="modelopt_mixed",
         model_type="nemotron4_text",
+        nextn=2,
         env=None,
         **flags,
     ):
         model_config = SimpleNamespace(
             hf_text_config=SimpleNamespace(
                 model_type=model_type,
-                num_nextn_predict_layers=2,
+                num_nextn_predict_layers=nextn,
                 lm_head_in_fp32=True,
                 dsa_fp8_kv_cache=True,
             ),
@@ -432,18 +433,32 @@ class TestLaunchDefaults(CustomTestCase):
         self.assertEqual(declared, {})
         self.assertEqual(self._apply(model_type="other"), ({}, None))
 
-    def test_mistral_large_5_serves_its_mxfp4_experts_and_fp32_logits(self):
-        # The checkpoint computes the unembedding logits in FP32.
+    def test_mistral_large_5_serves_its_mxfp4_head_and_fp32_logits(self):
+        # Mistral 5's MTP experts are MXFP4 like the target's, and its
+        # checkpoint computes the unembedding logits in FP32.
         declared, per_token = self._apply(
-            ckpt_quant="mistral5_mx", model_type="mistral_large_5_text"
+            ckpt_quant="mistral5_mx",
+            model_type="mistral_large_5_text",
+            nextn=3,
+            speculative_algorithm="EAGLE",
         )
         self.assertEqual(declared["quantization"], "mistral5_mx")
         self.assertEqual(declared["moe_runner_backend"], "flashinfer_cutedsl")
+        self.assertEqual(
+            declared["speculative_moe_runner_backend"], "flashinfer_cutedsl"
+        )
         self.assertTrue(declared["enable_fp32_lm_head"])
         # Sparse MQA reads fp8_ds_mla rows and 64-token index-key pages.
         self.assertEqual(declared["attention_backend"], "sparse_mqa")
         self.assertEqual(declared["kv_cache_dtype"], "fp8_e4m3")
         self.assertEqual(declared["page_size"], 64)
+        self.assertEqual(
+            (
+                declared["speculative_num_steps"],
+                declared["speculative_num_draft_tokens"],
+            ),
+            (3, 4),
+        )
         # MXFP4 experts take MXFP8 activations, not per-token NVFP4 scales.
         self.assertIsNone(per_token)
 

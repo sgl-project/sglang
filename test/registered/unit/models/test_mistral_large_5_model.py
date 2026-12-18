@@ -361,9 +361,9 @@ class TestWeightMapper(CustomTestCase):
             if n.endswith(".weight_scale") and ".experts." not in n
         }
         qscales = sum(n.endswith(".qscale_weight") for n in CHECKPOINT)
-        # The draft serves dense attention: its indexer wq_b is not loaded.
-        self.assertEqual(len(scaled), qscales - 1)
-        self.assertNotIn("mtp.block.self_attn.indexer.wq_b.weight", draft)
+        self.assertEqual(len(scaled), qscales)
+        # The draft's sparse attention runs its own indexer.
+        self.assertIn("mtp.block.self_attn.indexer.wq_b.weight", draft)
 
     def test_missing_or_unknown_tensors_fail_loudly(self):
         config = _load()

@@ -703,18 +703,24 @@ class ShortcutMoELayer(nn.Module):
 
 
 class NemotronShortcutMoEAttentionLayer(nn.Module):
-    """Attention then latent MoE on a plain residual: the MTP block. Routed and
-    shared experts both read the post-attention state; the attention is dense."""
+    """Attention then latent MoE on a plain residual: the MTP block; the
+    attention is dense (Nemotron Shortcut) or sparse MQA with the block's own
+    indexer (Mistral 5). The shared experts read the post-attention state, and
+    so do the routed experts unless ``shortcut``, where they read the block
+    input through their own norm."""
 
-    def __init__(self, config, layer_id, quant_config, prefix):
+    def __init__(self, config, layer_id, quant_config, prefix, shortcut=False):
         super().__init__()
+        self.shortcut_input_layernorm = (
+            RMSNorm(config.hidden_size, eps=config.rms_norm_eps) if shortcut else None
+        )
         self.input_layernorm = RMSNorm(config.hidden_size, eps=config.rms_norm_eps)
         self.self_attn = NemotronShortcutAttention(
             config,
             layer_id,
             quant_config,
             prefix=add_prefix("self_attn", prefix),
-            use_indexer=False,
+            use_indexer=is_mistral_large_5_text_config(config),
         )
         self.pre_moe_layernorm = RMSNorm(config.hidden_size, eps=config.rms_norm_eps)
         self.moe = NemotronShortcutMoE(
@@ -724,12 +730,19 @@ class NemotronShortcutMoEAttentionLayer(nn.Module):
     def forward(
         self, hidden_states: torch.Tensor, forward_batch: ForwardBatch
     ) -> torch.Tensor:
+        routed_input = (
+            None
+            if self.shortcut_input_layernorm is None
+            else self.shortcut_input_layernorm(hidden_states)
+        )
         if not forward_batch.forward_mode.is_idle():
             hidden_states = hidden_states + self.self_attn(
                 self.input_layernorm(hidden_states), forward_batch
             )
         moe_input = self.pre_moe_layernorm(hidden_states)
-        return hidden_states + self.moe(moe_input, moe_input, forward_batch)
+        if routed_input is None:
+            routed_input = moe_input
+        return hidden_states + self.moe(routed_input, moe_input, forward_batch)
 
 
 class NemotronShortcutTextModel(nn.Module):

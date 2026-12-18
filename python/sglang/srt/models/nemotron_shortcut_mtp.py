@@ -55,6 +55,7 @@ class NemotronShortcutMTPLayer(nn.Module):
         config: PretrainedConfig,
         quant_config: Optional[QuantizationConfig],
         prefix: str,
+        shortcut: bool = False,
     ):
         super().__init__()
         hidden = config.hidden_size
@@ -69,7 +70,7 @@ class NemotronShortcutMTPLayer(nn.Module):
         )
         # The draft worker's KV pool holds this one attention layer as layer 0.
         self.block = NemotronShortcutMoEAttentionLayer(
-            config, 0, quant_config, add_prefix("block", prefix)
+            config, 0, quant_config, add_prefix("block", prefix), shortcut=shortcut
         )
         self.final_layernorm = RMSNorm(hidden, eps=config.rms_norm_eps)
 

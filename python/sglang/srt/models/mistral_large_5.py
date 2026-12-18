@@ -10,8 +10,8 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
-"""Mistral 5 (NemoChonk): the Nemotron Shortcut text stack, loaded from
-Mistral-native checkpoints (``consolidated-*.safetensors``).
+"""Mistral 5 (NemoChonk): the Nemotron Shortcut text stack and MTP head,
+loaded from Mistral-native checkpoints (``consolidated-*.safetensors``).
 
 The checkpoint's names are mapped onto the Nemotron Shortcut module tree. Its
 GDP projections are head-major ([heads, householder, dim]) and are reordered
@@ -36,10 +36,14 @@ from sglang.srt.configs.mistral_large_5 import (
     mistral_large_5_layer_index,
 )
 from sglang.srt.configs.nemotron_shortcut import gdp_key_dim, gdp_value_dim
+from sglang.srt.layers.dp_attention import is_dp_attention_enabled
 from sglang.srt.layers.logits_processor import LogitsProcessor
 from sglang.srt.layers.quantization import QuantizationConfig
 from sglang.srt.layers.utils.common import add_prefix
-from sglang.srt.layers.vocab_parallel_embedding import ParallelLMHead
+from sglang.srt.layers.vocab_parallel_embedding import (
+    ParallelLMHead,
+    VocabParallelEmbedding,
+)
 from sglang.srt.model_executor.forward_batch_info import ForwardBatch
 from sglang.srt.models.nemotron_shortcut import (
     NemotronShortcutModel,
@@ -49,6 +53,7 @@ from sglang.srt.models.nemotron_shortcut import (
     nemotron_shortcut_expert_params_mapping,
     warn_unloaded_params,
 )
+from sglang.srt.models.nemotron_shortcut_mtp import NemotronShortcutMTPLayer
 from sglang.srt.runtime_context import get_parallel
 
 logger = logging.getLogger(__name__)
@@ -208,9 +213,6 @@ class MistralLarge5WeightMapper:
         if not name.startswith(_MTP_LAYER):
             return None
         tail = name.removeprefix(_MTP_LAYER)
-        # The draft attention is dense: its indexer is not served.
-        if tail.startswith("attention.indexer."):
-            return None
         return f"mtp.block.{map_block_tensor(tail, 'shortcut_moe_attn')}"
 
     def _map_gdp(self, layer_id: int, tail: str):
@@ -341,4 +343,99 @@ def _load_mistral_large_5_weights(
     warn_unloaded_params(params_dict, loaded)
 
 
-EntryClass = [MistralLarge5ForConditionalGeneration]
+# ---------------------------------------------------------------------------
+# MTP draft
+# ---------------------------------------------------------------------------
+
+
+class MistralLarge5MTP(nn.Module):
+    """The checkpoint's one MTP layer, repeated for every draft step; its
+    attention is sparse MQA with the layer's own indexer, as the target's."""
+
+    packed_modules_mapping = {"qkv_proj": ["q_proj", "k_proj", "v_proj"]}
+
+    def __init__(
+        self,
+        *,
+        config: PretrainedConfig,
+        quant_config: Optional[QuantizationConfig] = None,
+        prefix: str = "",
+    ):
+        super().__init__()
+        text_config = config.get_text_config()
+        self.config = config
+        self.text_config = text_config
+        self.quant_config = quant_config
+        self.image_token_id = config.image_token_index
+        self.embed_tokens = VocabParallelEmbedding(
+            text_config.vocab_size,
+            text_config.hidden_size,
+            # Must match the target's layout: set_embed_and_head shares its weight.
+            use_attn_tp_group=is_dp_attention_enabled(),
+            prefix=add_prefix("embed_tokens", prefix),
+        )
+        self.mtp = NemotronShortcutMTPLayer(
+            text_config,
+            quant_config,
+            prefix=add_prefix("mtp", prefix),
+            shortcut=text_config.mtp_shortcut_moe,
+        )
+        # Adopted from the target in set_lm_head_from_target.
+        self.lm_head: Optional[nn.Module] = None
+        self.logits_processor = LogitsProcessor(text_config)
+
+    @torch.no_grad()
+    def forward(
+        self,
+        input_ids: torch.Tensor,
+        positions: torch.Tensor,
+        forward_batch: ForwardBatch,
+        input_embeds: Optional[torch.Tensor] = None,
+        **kwargs,
+    ):
+        if self.lm_head is None:
+            raise RuntimeError("Mistral 5 MTP needs the target's lm_head (EAGLE v2).")
+        if input_embeds is None:
+            # Image positions hold per-image pad ids past the vocabulary.
+            input_ids = torch.where(
+                input_ids >= self.text_config.vocab_size,
+                self.image_token_id,
+                input_ids,
+            )
+            input_embeds = self.embed_tokens(input_ids)
+        hidden_states = self.mtp(
+            input_embeds, forward_batch.spec_info.hidden_states, forward_batch
+        )
+        return self.logits_processor(
+            input_ids, hidden_states, self.lm_head, forward_batch
+        )
+
+    def get_embed_and_head(self):
+        return self.embed_tokens.weight, None
+
+    def set_embed_and_head(self, embed, head):
+        del self.embed_tokens.weight
+        self.embed_tokens.weight = embed
+        torch.cuda.empty_cache()
+
+    def set_lm_head_from_target(self, target_lm_head: nn.Module) -> None:
+        self.lm_head = target_lm_head
+
+    def load_weights(self, weights: Iterable[tuple[str, torch.Tensor]]) -> None:
+        params_dict = {
+            name: param
+            for name, param in self.named_parameters()
+            # Shared with the target in set_embed_and_head.
+            if not name.startswith("embed_tokens.")
+        }
+        _load_mistral_large_5_weights(
+            self,
+            weights,
+            params_dict=params_dict,
+            mapper=MistralLarge5WeightMapper(
+                self.text_config, self.quant_config, mtp=True
+            ),
+        )
+
+
+EntryClass = [MistralLarge5ForConditionalGeneration, MistralLarge5MTP]

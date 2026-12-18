@@ -299,6 +299,42 @@ class SparseMqaAttnBackend(AttentionBackend):
         return slots
 
 
+class SparseMqaMultiStepDraftBackend:
+    """Per-step sparse MQA backends of a chain MTP draft. The steps need no
+    metadata: each reads its rows off the forward batch the draft worker
+    advances."""
+
+    def __init__(
+        self, model_runner: ModelRunner, topk: int, speculative_num_steps: int
+    ):
+        if topk != 1:
+            raise NotImplementedError(
+                "Mistral 5 MTP supports chain drafts only (--speculative-eagle-topk 1)."
+            )
+        _check_supported_deployment()
+        self.attn_backends = [
+            SparseMqaAttnBackend(model_runner) for _ in range(speculative_num_steps - 1)
+        ]
+        self.token_to_kv_pool = model_runner.token_to_kv_pool
+
+    def init_forward_metadata(self, forward_batch: ForwardBatch):
+        pass
+
+    def init_cuda_graph_state(self, max_bs: int, max_num_tokens: int):
+        pass
+
+    def init_forward_metadata_out_graph(
+        self, forward_batch: ForwardBatch, in_capture: bool = False
+    ):
+        pass
+
+    def init_forward_metadata_in_graph(self, forward_batch: ForwardBatch):
+        pass
+
+    def get_cuda_graph_seq_len_fill_value(self):
+        return 1
+
+
 def query_rows(forward_batch: ForwardBatch, num_rows: int) -> SparseMqaRows:
     """Rows of a decode, target-verify or (draft) extend forward. Positions are
     token indices (NoPE), so a row has position + 1 causal keys; draft decode
