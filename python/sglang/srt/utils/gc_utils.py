@@ -80,7 +80,10 @@ def freeze_gc(context: str, gc_threshold: Optional[Sequence[int]] = None):
 
 
 def _describe(obj) -> str:
-    if isinstance(obj, types.FunctionType):
+    # Avoid isinstance(): a dead weakref.proxy in gc.garbage dereferences its
+    # referent on __class__ lookup and raises ReferenceError. FunctionType is
+    # not subclassable, so exact type comparison is equivalent and safe.
+    if type(obj) is types.FunctionType:
         return f"function {obj.__module__}.{obj.__qualname__}"
     return type(obj).__qualname__
 
@@ -94,10 +97,12 @@ def refreeze_gc(context: str) -> collections.Counter:
     debug = gc.get_debug()
     gc.set_debug(debug | gc.DEBUG_SAVEALL)
     try:
-        gc.collect()
+        try:
+            gc.collect()
+        finally:
+            gc.set_debug(debug)
+        frozen_garbage = collections.Counter(map(_describe, gc.garbage[saved:]))
     finally:
-        gc.set_debug(debug)
-    frozen_garbage = collections.Counter(map(_describe, gc.garbage[saved:]))
-    del gc.garbage[saved:]
+        del gc.garbage[saved:]
     freeze_gc(context)
     return frozen_garbage
