@@ -2,7 +2,7 @@ export const benchmarks = [
 
   // ── H200 (8×H200, tp 8, sglang 0.5.15.post1, random ISL=8192/OSL=1024) ──
   // tokens_per_sec_per_gpu = (input+output) tok/s/GPU = output_tok_s / 8 * (8192+1024)/1024
-  // TTFT/TPOT are mean values from bench_serving.
+  // TTFT/TPOT are mean values from server_traffic.
 
   {
     match: { hw: "h200", variant: "default", quant: "bf16", strategy: "high-throughput", nodes: "single" },
@@ -129,7 +129,7 @@ export const benchmarks = [
 
   // ── GB300 (4×GB300, tp 4, sglang 0.5.15.post1, random ISL=8192/OSL=1024) ──
   // tokens_per_sec_per_gpu = output_tok_s / 4 * (8192+1024)/1024
-  // TTFT/TPOT are median values from bench_serving.
+  // TTFT/TPOT are median values from server_traffic.
 
   {
     match: { hw: "gb300", variant: "default", quant: "bf16", strategy: "high-throughput", nodes: "single" },
