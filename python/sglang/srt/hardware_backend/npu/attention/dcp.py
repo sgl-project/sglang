@@ -35,14 +35,15 @@ def can_replicate_q_with_mla_preprocess(m) -> bool:
 
     if not m.has_q_b_proj:
         return False
-    qkv_a, q_b = m.fused_qkv_a_proj_with_mqa, m.q_b_proj
+    q_b = m.q_b_proj
+    if is_modelslim_mxfp8(q_b):
+        return True
+    qkv_a = m.fused_qkv_a_proj_with_mqa
     if isinstance(q_b.quant_method, UnquantizedLinearMethod):
         return (
             q_b.weight.dtype in (torch.bfloat16, torch.float16)
             and qkv_a.weight.dtype == q_b.weight.dtype
         )
-    if is_modelslim_mxfp8(q_b):
-        return is_modelslim_mxfp8(qkv_a)
     return is_modelslim_dynamic_int8(qkv_a) and is_modelslim_dynamic_int8(q_b)
 
 

@@ -221,7 +221,6 @@ class TestNpuDcpReplicatedQ(CustomTestCase):
         )
 
         self.hf_config.index_topk = 2048
-        self.layer.fused_qkv_a_proj_with_mqa = SimpleNamespace(scheme=self.proj.scheme)
         weight = torch.arange(6 * 128).to(torch.uint8).view(6, 128)
         scale = torch.arange(24, dtype=torch.uint8).view(6, 4)
         self.proj.input_size = 128
@@ -230,9 +229,6 @@ class TestNpuDcpReplicatedQ(CustomTestCase):
         self.proj.weight_scale = scale
         self.proj.scheme.process_weights_after_loading(self.proj)
 
-        self._prepare(mlapo=True)
-        self.group.all_gather.assert_not_called()
-        self.layer.fused_qkv_a_proj_with_mqa.scheme = self.proj.scheme
         for mlapo in (False, True):
             with self.subTest(mlapo=mlapo):
                 self.layer.q_b_proj_qrep = None
