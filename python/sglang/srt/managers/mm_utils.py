@@ -1870,16 +1870,21 @@ def wrap_shm_features(
     *,
     pending_handles: Optional[list] = None,
     written: Optional[Iterator] = None,
+    force_inline: bool = False,
 ):
     """
     Wrap multimodal features in SHM pointers, or compact inline CPU storage.
 
     ``written`` yields, in ``shm_feature_writes`` order, the results of
-    ``try_wrap_shm`` already run for this request's tensors.
+    ``try_wrap_shm`` already run for this request's tensors. ``force_inline``
+    skips shared memory allocation and compacts CPU features for inline
+    transport while preserving crop-free placeholder compaction.
     """
-    use_shm = _uses_shm_transport()
+    use_shm = not force_inline and _uses_shm_transport()
 
     def wrap_one(tensor, precomputed_hash):
+        if force_inline:
+            return _compact_inline_tensors(tensor)
         if written is not None:
             pointer = next(written)
             return _compact_inline_tensors(tensor) if pointer is None else pointer
@@ -1889,7 +1894,9 @@ def wrap_shm_features(
 
     if obj.mm_inputs:
         inline_memo = {}
-        wrap_model_data = use_shm and _wraps_model_specific_data(obj.mm_inputs)
+        wrap_model_data = _uses_shm_transport() and _wraps_model_specific_data(
+            obj.mm_inputs
+        )
         for item in obj.mm_inputs.mm_items:
             item_hash = item.hash
             if item.feature is not None:

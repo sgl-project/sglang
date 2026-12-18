@@ -45,6 +45,7 @@ from typing import (
     Iterable,
     List,
     Optional,
+    Sequence,
     Set,
     Tuple,
     Type,
@@ -113,6 +114,8 @@ from sglang.srt.managers.embedding_truncation import (
 )
 from sglang.srt.managers.io_struct import (
     TENSOR_LORA_PATH,
+    AbortBroadcastReq,
+    AbortConsumedReq,
     AbortReq,
     ActiveRanksOutput,
     BaseBatchReq,
@@ -139,6 +142,7 @@ from sglang.srt.managers.io_struct import (
     ScaleElasticEPReqInput,
     ScaleElasticEPReqOutput,
     SessionParams,
+    ShmWaiterTrackReq,
     ShutdownReq,
     TokenizedEmbeddingReqInput,
     TokenizedGenerateReqInput,
@@ -199,6 +203,7 @@ from sglang.srt.multimodal.transport.feature_transport import (
 from sglang.srt.multimodal.transport.memory_pool import InactivePoolLeaseError
 from sglang.srt.multimodal.transport.shm_writer import (
     ShmBudgetLease,
+    ShmBudgetRejectedError,
     ShmFeatureWriter,
 )
 from sglang.srt.observability.cpu_monitor import start_cpu_monitor_thread
@@ -734,6 +739,22 @@ class HealthCheckRids:
         return len(self._minted)
 
 
+_UOCR_DOC_AFTER_KEY = "uocr_doc_after"
+
+
+def _uocr_doc_after_rid(tokenized_obj) -> Optional[str]:
+    if not isinstance(tokenized_obj, TokenizedGenerateReqInput):
+        return None
+    sampling_params = tokenized_obj.sampling_params
+    if sampling_params is None:
+        return None
+    custom_params = sampling_params.custom_params
+    if not isinstance(custom_params, dict):
+        return None
+    after = custom_params.get(_UOCR_DOC_AFTER_KEY)
+    return after if isinstance(after, str) and after else None
+
+
 class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
     """TokenizerManager is a process that tokenizes the text."""
 
@@ -759,6 +780,15 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
     unsent_to_ranks: Optional[UnsentToRanks] = None
     # None writes features on the event loop, without a /dev/shm budget.
     shm_feature_writer: Optional[ShmFeatureWriter] = None
+    disaggregation_mode: DisaggregationMode = DisaggregationMode.NULL
+    load_snapshot_reader = None
+    tokenizer_ipc_name: Optional[str] = None
+    enable_priority_scheduling: bool = False
+    default_priority_value: int = 0
+    _predecessor_waiters: Optional[
+        Dict[str, list[tuple[str, asyncio.Future[bool]]]]
+    ] = None
+    _pending_predecessors: Optional[set[str]] = None
 
     def set_server_stop_hook(self, hook: Callable[[], None]) -> None:
         self._server_stop_hook = hook
@@ -1312,6 +1342,7 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
         self._result_dispatcher = TypeBasedDispatcher(
             [
                 (AbortReq, self._handle_abort_req),
+                (AbortBroadcastReq, self._handle_abort_broadcast),
                 (OpenSessionReqOutput, self._handle_open_session_req_output),
                 (
                     UpdateWeightFromDiskReqOutput,
@@ -1462,6 +1493,7 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
         state = self.rid_to_state.pop(rid, None)
         if state is not None:
             state.release_shm_feature_lease()
+        self._notify_dispatch_waiters(rid)
 
     def _count_unsent(self, states: Iterable[ReqState]) -> None:
         """Count the newly accepted requests ``states`` in ``unsent_to_ranks``
@@ -2946,18 +2978,209 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
             or bool(self.crash_dump_folder)
         )
 
+    def expect_predecessor_dispatch(self, rid: str) -> None:
+        """Record that ``rid`` is expected to dispatch before any dependent window."""
+        state = self.rid_to_state.get(rid)
+        if state is not None and state.dispatched:
+            return
+        if self._pending_predecessors is None:
+            self._pending_predecessors = set()
+        self._pending_predecessors.add(rid)
+
+    def clear_predecessor_dispatch(self, rid: str) -> None:
+        """Clear a pending predecessor expectation and wake any dependent windows."""
+        self._notify_dispatch_waiters(rid)
+
+    def _notify_dispatch_waiters(self, rid: str) -> None:
+        if self._pending_predecessors is not None:
+            self._pending_predecessors.discard(rid)
+        if self._predecessor_waiters is None:
+            return
+        waiters = self._predecessor_waiters.pop(rid, None)
+        if not waiters:
+            return
+        for _waiter_rid, fut in waiters:
+            if not fut.done():
+                fut.set_result(True)
+
+    def _cancel_predecessor_waiters(self, rids: set[str]) -> None:
+        if self._predecessor_waiters is None or not rids:
+            return
+        empty_preds = []
+        for pred_rid, waiters in self._predecessor_waiters.items():
+            kept = []
+            for waiter_rid, fut in waiters:
+                if waiter_rid in rids:
+                    if not fut.done():
+                        fut.set_result(False)
+                else:
+                    kept.append((waiter_rid, fut))
+            if kept:
+                self._predecessor_waiters[pred_rid] = kept
+            else:
+                empty_preds.append(pred_rid)
+        for pred_rid in empty_preds:
+            self._predecessor_waiters.pop(pred_rid, None)
+
+    def _predecessor_still_undispatched(self, after_rid: str) -> bool:
+        if (
+            self._pending_predecessors is not None
+            and after_rid in self._pending_predecessors
+        ):
+            return True
+        pred = self.rid_to_state.get(after_rid)
+        return pred is not None and not pred.dispatched
+
+    async def _wait_for_predecessor_dispatch(self, after_rid: str, rid: str) -> bool:
+        """Wait until ``after_rid`` has dispatched or ended before claiming SHM budget."""
+        loop = asyncio.get_running_loop()
+        while self._predecessor_still_undispatched(after_rid):
+            state = self.rid_to_state.get(rid)
+            if state is not None and state.abort_sent:
+                return False
+            fut: asyncio.Future[bool] = loop.create_future()
+            entry = (rid, fut)
+            if self._predecessor_waiters is None:
+                self._predecessor_waiters = {}
+            self._predecessor_waiters.setdefault(after_rid, []).append(entry)
+            try:
+                ok = await fut
+            except BaseException:
+                waiters = self._predecessor_waiters.get(after_rid)
+                if waiters is not None and entry in waiters:
+                    waiters.remove(entry)
+                    if not waiters:
+                        self._predecessor_waiters.pop(after_rid, None)
+                raise
+            if not ok:
+                return False
+        return True
+
+    def _scheduler_waiting_reqs(self) -> int:
+        reader = self.load_snapshot_reader
+        if reader is None:
+            return 0
+        return sum(snap.num_waiting_reqs for snap in reader.read_all())
+
+    def _shm_queue_admission_kwargs(self, state: Optional[ReqState]) -> dict:
+        try:
+            schedule = get_schedule()
+            max_queued = schedule.max_queued_requests
+            enable_priority = schedule.enable_priority_scheduling
+            low_priority_first = schedule.schedule_low_priority_values_first
+        except ValueError:
+            max_queued = None
+            enable_priority = self.enable_priority_scheduling
+            low_priority_first = False
+        if max_queued is not None:
+            try:
+                worker_num = max(1, get_serving().tokenizer_worker_num)
+            except ValueError:
+                worker_num = 1
+            max_queued = 0 if max_queued <= 0 else max(1, max_queued // worker_num)
+        timeout_s = envs.SGLANG_REQ_WAITING_TIMEOUT.get()
+        priority = self.default_priority_value
+        if isinstance(state, ReqState) and isinstance(state.obj, GenerateReqInput):
+            if state.obj.priority is not None:
+                priority = state.obj.priority
+        return {
+            "max_queued": max_queued,
+            "existing_queued": (
+                self._scheduler_waiting_reqs() if max_queued is not None else 0
+            ),
+            "priority": priority,
+            "enable_priority_scheduling": enable_priority,
+            "schedule_low_priority_values_first": low_priority_first,
+            "timeout_s": timeout_s if timeout_s > 0 else None,
+        }
+
+    def _shm_waiter_hooks(self, rids: Sequence[str]):
+        ipc_name = self.tokenizer_ipc_name
+        tracked = [rid for rid in rids if rid]
+        if ipc_name is None or not tracked:
+            return None, None, lambda: None
+        active = False
+
+        def on_wait_start() -> None:
+            nonlocal active
+            active = True
+            for rid in tracked:
+                self._dispatch_to_scheduler(
+                    ShmWaiterTrackReq(rid=rid, http_worker_ipc=ipc_name, active=True)
+                )
+
+        def on_wait_end(admitted: bool) -> None:
+            nonlocal active
+            if active and not admitted:
+                active = False
+                for rid in tracked:
+                    self._dispatch_to_scheduler(
+                        ShmWaiterTrackReq(
+                            rid=rid, http_worker_ipc=ipc_name, active=False
+                        )
+                    )
+
+        def clear_tracked() -> None:
+            nonlocal active
+            if active:
+                active = False
+                for rid in tracked:
+                    self._dispatch_to_scheduler(
+                        ShmWaiterTrackReq(
+                            rid=rid, http_worker_ipc=ipc_name, active=False
+                        )
+                    )
+
+        return on_wait_start, on_wait_end, clear_tracked
+
+    def _reject_before_dispatch(
+        self,
+        rid: str,
+        state: Optional[ReqState],
+        *,
+        message: str,
+        status_code: HTTPStatus = HTTPStatus.SERVICE_UNAVAILABLE,
+    ) -> None:
+        if state is not None:
+            self._release_unsent(state)
+            state.time_stats.trace_ctx.abort(abort_info={"reason": message})
+        dispatch_ready = self.encoder_dispatch_ready.pop(rid, None)
+        if dispatch_ready is not None:
+            dispatch_ready.set()
+        self._notify_dispatch_waiters(rid)
+        self._handle_abort_req(
+            AbortReq(
+                rid=rid,
+                abort_message=message,
+                finished_reason={
+                    "type": "abort",
+                    "status_code": status_code,
+                    "message": message,
+                },
+            )
+        )
+
     async def _send_one_request(
         self,
         tokenized_obj: Union[TokenizedGenerateReqInput, TokenizedEmbeddingReqInput],
+        *,
+        preacquired_shm_lease: Optional[ShmBudgetLease] = None,
+        force_inline_shm: bool = False,
     ):
         prepared_mm_items = []
         prepared_embeds = []
         pending_handles = []
-        shm_lease = None
+        shm_lease = preacquired_shm_lease
         lease_attached = False
         dispatched = False
         state = self.rid_to_state.get(tokenized_obj.rid)
         dispatch_ready = self.encoder_dispatch_ready.get(tokenized_obj.rid)
+        time_stats = tokenized_obj.time_stats
+        dispatch_span_started = False
+        dispatch_span_finished = False
+        on_wait_start, on_wait_end, clear_tracked_waiter = self._shm_waiter_hooks(
+            (tokenized_obj.rid,)
+        )
 
         def mark_dispatched():
             nonlocal dispatched
@@ -2972,26 +3195,61 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
             )
             if self._skip_dispatch_if_aborted(tokenized_obj.rid):
                 return
+            after_rid = _uocr_doc_after_rid(tokenized_obj)
+            if (
+                after_rid is not None
+                and self.shm_feature_writer is not None
+                and preacquired_shm_lease is None
+                and not force_inline_shm
+            ):
+                if not await self._wait_for_predecessor_dispatch(
+                    after_rid, tokenized_obj.rid
+                ):
+                    self._skip_dispatch_if_aborted(tokenized_obj.rid)
+                    return
+                if self._skip_dispatch_if_aborted(tokenized_obj.rid):
+                    return
+            time_stats.set_api_server_dispatch_time()
+            dispatch_span_started = True
             if self.shm_feature_writer is None:
-                wrap_shm_features(tokenized_obj, pending_handles=pending_handles)
-            else:
-                shm_lease = await self.shm_feature_writer.write(
+                wrap_shm_features(
                     tokenized_obj,
                     pending_handles=pending_handles,
-                    rid=tokenized_obj.rid,
-                    is_aborted=lambda: state is not None and state.abort_sent,
+                    force_inline=force_inline_shm,
                 )
+            else:
+                try:
+                    shm_lease = await self.shm_feature_writer.write(
+                        tokenized_obj,
+                        pending_handles=pending_handles,
+                        rid=tokenized_obj.rid,
+                        is_aborted=lambda: state is not None and state.abort_sent,
+                        preacquired_lease=preacquired_shm_lease,
+                        block_on_budget=(
+                            self.disaggregation_mode != DisaggregationMode.DECODE
+                        ),
+                        force_inline=force_inline_shm,
+                        on_wait_start=on_wait_start,
+                        on_wait_end=on_wait_end,
+                        **self._shm_queue_admission_kwargs(state),
+                    )
+                except ShmBudgetRejectedError as exc:
+                    self._reject_before_dispatch(
+                        tokenized_obj.rid,
+                        state,
+                        message=exc.message,
+                        status_code=exc.status_code,
+                    )
+                    return
             if self._skip_dispatch_if_aborted(tokenized_obj.rid):
                 return
             prepared_embeds = self.positional_embeds_transport.prepare_for_dispatch(
                 (tokenized_obj,)
             )
-            tokenized_obj.time_stats.set_api_server_dispatch_time()
             if (hook := self.canary_info_hook) is not None:
                 hook.on_request_dispatched(
                     rid_to_state=self.rid_to_state, tokenized_obj=tokenized_obj
                 )
-            time_stats = tokenized_obj.time_stats
             tokenized_obj.wrap_pickle_fields()
             if state is not None:
                 # Counted as sent from here (``_dispatch_to_scheduler``).
@@ -3003,7 +3261,8 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
             send_future = self._dispatch_to_scheduler(tokenized_obj)
             try:
                 tokenized_obj.time_stats = time_stats
-                tokenized_obj.time_stats.set_api_server_dispatch_finish_time()
+                time_stats.set_api_server_dispatch_finish_time()
+                dispatch_span_finished = True
             finally:
                 await await_zmq_send(
                     send_future,
@@ -3013,7 +3272,11 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
                     ),
                 )
         finally:
+            if dispatch_span_started and not dispatch_span_finished:
+                tokenized_obj.time_stats = time_stats
+                time_stats.set_api_server_dispatch_finish_time()
             if not dispatched:
+                clear_tracked_waiter()
                 for pointer in pending_handles:
                     pointer.close_and_unlink()
                 if shm_lease is not None:
@@ -3074,6 +3337,7 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
         dispatch_ready = self.encoder_dispatch_ready.pop(rid, None)
         if dispatch_ready is not None:
             dispatch_ready.set()
+        self._notify_dispatch_waiters(rid)
         return True
 
     def _cancel_cuda_ipc_features(self, tokenized_objs) -> None:
@@ -3170,6 +3434,7 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
             if self.encoder_dispatch_ready.get(rid) is dispatch_ready:
                 del self.encoder_dispatch_ready[rid]
             dispatch_ready.set()
+        self._notify_dispatch_waiters(rid)
 
     async def _send_batch_request(
         self,
@@ -3484,6 +3749,19 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
                     )
                 yield out
 
+    async def _send_and_wait_one_response(
+        self,
+        tmp_obj: Union[GenerateReqInput, EmbeddingReqInput],
+        tokenized_obj: Union[TokenizedGenerateReqInput, TokenizedEmbeddingReqInput],
+        state: ReqState,
+        request: Optional[fastapi.Request],
+    ):
+        await self._send_with_disconnect_monitor(
+            self._send_one_request(tokenized_obj), tmp_obj, request
+        )
+        async for response in self._wait_one_response(tmp_obj, request, state=state):
+            yield response
+
     async def _handle_batch_request(
         self,
         obj: Union[GenerateReqInput, EmbeddingReqInput],
@@ -3491,6 +3769,7 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
         request_states: Dict[str, ReqState],
     ):
         batch_size = obj.batch_size
+        is_stream = hasattr(obj, "stream") and obj.stream
 
         generators = []
         rids = []
@@ -3517,13 +3796,113 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
                         )
                     )
                     rids.append(tmp_obj.rid)
+            elif (
+                envs.SGLANG_ENABLE_COLOCATED_BATCH_GEN.get()
+                and self.shm_feature_writer is not None
+            ):
+                # Reserve the whole guarded batch's SHM budget before BLOCK so
+                # a batch larger than the budget cannot deadlock waiting for
+                # earlier guarded requests that the scheduler holds until UNBLOCK.
+                batch_items = []
+                for i in range(batch_size):
+                    tmp_obj = obj[i]
+                    tokenized_obj = await self._tokenize_one_request(tmp_obj)
+                    state = self.rid_to_state[tmp_obj.rid]
+                    if tmp_obj.return_prompt_token_ids:
+                        state.prompt_token_ids = list(tokenized_obj.input_ids)
+                    batch_items.append((tmp_obj, tokenized_obj, state))
+                batch_rids = [tok.rid for _, tok, _ in batch_items]
+                on_wait_start, on_wait_end, clear_tracked_waiter = (
+                    self._shm_waiter_hooks(batch_rids)
+                )
+                first_state = batch_items[0][2] if batch_items else None
+                batch_leases: Optional[list[Optional[ShmBudgetLease]]] = None
+                force_inline = False
+                rejected = False
+                try:
+                    (
+                        batch_leases,
+                        force_inline,
+                    ) = await self._send_with_disconnect_monitor(
+                        self.shm_feature_writer.acquire_batch(
+                            [tok for _, tok, _ in batch_items],
+                            rids=batch_rids,
+                            block_on_budget=(
+                                self.disaggregation_mode != DisaggregationMode.DECODE
+                            ),
+                            on_wait_start=on_wait_start,
+                            on_wait_end=on_wait_end,
+                            **self._shm_queue_admission_kwargs(first_state),
+                        ),
+                        obj,
+                        request,
+                    )
+                except ShmBudgetRejectedError as exc:
+                    rejected = True
+                    for tmp_obj, tokenized_obj, state in batch_items:
+                        self._reject_before_dispatch(
+                            tokenized_obj.rid,
+                            state,
+                            message=exc.message,
+                            status_code=exc.status_code,
+                        )
+                        generators.append(
+                            self._wait_one_response(tmp_obj, request, state=state)
+                        )
+                        rids.append(tmp_obj.rid)
+                if not rejected:
+                    if batch_leases is None and not force_inline:
+                        for tmp_obj, tokenized_obj, state in batch_items:
+                            self._skip_dispatch_if_aborted(tokenized_obj.rid)
+                            generators.append(
+                                self._wait_one_response(tmp_obj, request, state=state)
+                            )
+                            rids.append(tmp_obj.rid)
+                    else:
+                        consumed = 0
+                        try:
+                            with input_blocker_guard_region(
+                                dispatch_to_scheduler=self._dispatch_to_scheduler,
+                            ):
+                                for idx, (tmp_obj, tokenized_obj, state) in enumerate(
+                                    batch_items
+                                ):
+                                    lease = (
+                                        batch_leases[idx]
+                                        if batch_leases is not None
+                                        else None
+                                    )
+                                    consumed = idx + 1
+                                    await self._send_with_disconnect_monitor(
+                                        self._send_one_request(
+                                            tokenized_obj,
+                                            preacquired_shm_lease=lease,
+                                            force_inline_shm=force_inline,
+                                        ),
+                                        tmp_obj,
+                                        request,
+                                    )
+                                    generators.append(
+                                        self._wait_one_response(
+                                            tmp_obj, request, state=state
+                                        )
+                                    )
+                                    rids.append(tmp_obj.rid)
+                        finally:
+                            if batch_leases is not None:
+                                for leftover in batch_leases[consumed:]:
+                                    if leftover is not None:
+                                        leftover.release()
+                            if consumed < len(batch_items):
+                                clear_tracked_waiter()
             else:
                 # Sequential tokenization and processing
+                use_colocated_blocker = envs.SGLANG_ENABLE_COLOCATED_BATCH_GEN.get()
                 with (
                     input_blocker_guard_region(
                         dispatch_to_scheduler=self._dispatch_to_scheduler,
                     )
-                    if envs.SGLANG_ENABLE_COLOCATED_BATCH_GEN.get()
+                    if use_colocated_blocker
                     else nullcontext()
                 ):
                     for i in range(batch_size):
@@ -3532,12 +3911,23 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
                         state = self.rid_to_state[tmp_obj.rid]
                         if tmp_obj.return_prompt_token_ids:
                             state.prompt_token_ids = list(tokenized_obj.input_ids)
-                        await self._send_with_disconnect_monitor(
-                            self._send_one_request(tokenized_obj), tmp_obj, request
-                        )
-                        generators.append(
-                            self._wait_one_response(tmp_obj, request, state=state)
-                        )
+                        if (
+                            is_stream
+                            and not use_colocated_blocker
+                            and self.shm_feature_writer is not None
+                        ):
+                            generators.append(
+                                self._send_and_wait_one_response(
+                                    tmp_obj, tokenized_obj, state, request
+                                )
+                            )
+                        else:
+                            await self._send_with_disconnect_monitor(
+                                self._send_one_request(tokenized_obj), tmp_obj, request
+                            )
+                            generators.append(
+                                self._wait_one_response(tmp_obj, request, state=state)
+                            )
                         rids.append(tmp_obj.rid)
         else:
             # FIXME: When using batch and parallel_sample_num together, the perf is not optimal.
@@ -3641,19 +4031,25 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
 
             for i, samples in enumerate(sample_requests):
                 for tmp_obj, tokenized_obj, state in samples:
-                    await self._send_with_disconnect_monitor(
-                        self._send_one_request(tokenized_obj), tmp_obj, request
-                    )
-                    generators.append(
-                        self._wait_one_response(tmp_obj, request, state=state)
-                    )
+                    if is_stream and self.shm_feature_writer is not None:
+                        generators.append(
+                            self._send_and_wait_one_response(
+                                tmp_obj, tokenized_obj, state, request
+                            )
+                        )
+                    else:
+                        await self._send_with_disconnect_monitor(
+                            self._send_one_request(tokenized_obj), tmp_obj, request
+                        )
+                        generators.append(
+                            self._wait_one_response(tmp_obj, request, state=state)
+                        )
                     rids.append(tmp_obj.rid)
 
                 if objs[i].rid in initial_req_states:
                     initial_req_states[objs[i].rid].time_stats.set_finished_time()
 
         # Wait for all requests
-        is_stream = hasattr(obj, "stream") and obj.stream
         if not is_stream:
             outputs = await self._collect_batch_responses(generators)
             yield outputs
@@ -3741,12 +4137,12 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
                     aborted_rids.add(pending_rid)
             if self.shm_feature_writer is not None and aborted_rids:
                 self.shm_feature_writer.budget.cancel_waiters(aborted_rids)
-        elif (
-            state is not None
-            and not state.dispatched
-            and self.shm_feature_writer is not None
-        ):
-            self.shm_feature_writer.budget.cancel_waiters({rid})
+            if aborted_rids:
+                self._cancel_predecessor_waiters(aborted_rids)
+        elif state is not None and not state.dispatched:
+            if self.shm_feature_writer is not None:
+                self.shm_feature_writer.budget.cancel_waiters({rid})
+            self._cancel_predecessor_waiters({rid})
         if self.enable_metrics:
             # TODO: also use custom_labels from the request
             self.metrics_collector.observe_one_aborted_request(
@@ -3810,6 +4206,35 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
             await future
         finally:
             self._pause_continue_waiters.pop(control_id, None)
+
+    def _handle_abort_broadcast(self, obj: AbortBroadcastReq) -> None:
+        """Cancel matching local undispatched waiters notified by MultiTokenizerRouter."""
+        aborted_rids: set[str] = set()
+        if obj.abort_all:
+            for pending_rid, pending in self.rid_to_state.items():
+                if (
+                    not pending.dispatched
+                    and not pending.waiting_at_pause_gate
+                    and not pending.abort_sent
+                ):
+                    pending.abort_sent = True
+                    aborted_rids.add(pending_rid)
+        elif obj.rid:
+            for pending_rid, pending in self.rid_to_state.items():
+                if (
+                    not pending.dispatched
+                    and not pending.abort_sent
+                    and pending_rid.startswith(obj.rid)
+                ):
+                    pending.abort_sent = True
+                    aborted_rids.add(pending_rid)
+        if not aborted_rids:
+            return
+        if self.shm_feature_writer is not None:
+            self.shm_feature_writer.budget.cancel_waiters(aborted_rids)
+        self._cancel_predecessor_waiters(aborted_rids)
+        if not obj.abort_all and self.tokenizer_ipc_name is not None:
+            self._dispatch_to_scheduler(AbortConsumedReq(rids=sorted(aborted_rids)))
 
     def _handle_pause_continue_broadcast(self, obj: PauseContinueBroadcastReq):
         """Called from handle_loop when a broadcast arrives from the router."""
@@ -4340,6 +4765,7 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
 
                 self._release_lora_once(state)
                 state.release_shm_feature_lease()
+                self._notify_dispatch_waiters(rid)
 
             if out_dict is not None:
                 state.out_list.append(out_dict)
@@ -5201,6 +5627,7 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
 
         self._release_lora_once(state)
         state.release_shm_feature_lease()
+        self._notify_dispatch_waiters(recv_obj.rid)
 
         state.out_list.append(out)
         state.event.set()
@@ -5669,6 +6096,7 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
             dispatch_ready = self.encoder_dispatch_ready.pop(rid, None)
             if dispatch_ready is not None:
                 dispatch_ready.set()
+            self._notify_dispatch_waiters(rid)
 
     def _forward_encoder_dispatch_error(self, error: EncoderDispatchErrorReq) -> None:
         if error.rid in self.rid_to_state:

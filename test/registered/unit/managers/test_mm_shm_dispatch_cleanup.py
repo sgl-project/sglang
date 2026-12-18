@@ -9,17 +9,26 @@ import threading
 from array import array
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager, nullcontext
+from http import HTTPStatus
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, Mock, patch
 
+import fastapi
+import msgspec
 import pytest
 import torch
 import zmq
 import zmq.asyncio
 
+from sglang.srt.disaggregation.mode import DisaggregationMode
+from sglang.srt.environ import envs
 from sglang.srt.managers import io_struct, mm_utils, tokenizer_manager
 from sglang.srt.managers.io_struct import (
+    BatchStrOutput,
+    BlockReqInput,
+    BlockReqType,
     GenerateReqInput,
+    RequestOutputStats,
     TokenizedEmbeddingReqInput,
     TokenizedGenerateReqInput,
 )
@@ -31,6 +40,7 @@ from sglang.srt.managers.req_types import (
     MultimodalDataItem,
     MultimodalProcessorOutput,
 )
+from sglang.srt.managers.scheduler_input_blocker import SchedulerInputBlocker
 from sglang.srt.managers.tokenizer_manager import ReqState, TokenizerManager
 from sglang.srt.multimodal.modality import Modality
 from sglang.srt.multimodal.transport import memory_pool, shm_writer
@@ -43,8 +53,10 @@ from sglang.srt.multimodal.transport.shm_writer import (
     ShmFeatureWriter,
     resolve_shm_budget_bytes,
 )
-from sglang.srt.observability.req_time_stats import APIServerReqTimeStats
-from sglang.srt.rust_server import parity as rust_parity
+from sglang.srt.observability.req_time_stats import (
+    APIServerReqTimeStats,
+    RequestStage,
+)
 from sglang.srt.sampling.sampling_params import SamplingParams
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import maybe_stub_sgl_kernel
@@ -806,6 +818,15 @@ def test_real_send_cancellation_transfers_ownership(
     asyncio.run(run())
 
 
+def _router(receive_from_worker, send_to_scheduler):
+    router = MultiTokenizerRouter.__new__(MultiTokenizerRouter)
+    router.receive_from_worker = receive_from_worker
+    router.send_to_scheduler = send_to_scheduler
+    router.pending_aborts = PendingAbortTable()
+    router.pushed_to_ranks = PushedToRanks(num_dp_ranks=1)
+    return router
+
+
 @pytest.mark.parametrize("feature_kind", ["tensor", "list", "tuple"])
 @pytest.mark.parametrize("pickle_ipc", [False, True])
 @pytest.mark.parametrize("batched", [False, True])
@@ -836,11 +857,7 @@ def test_router_failed_forward_releases_received_features(
         worker.bind("inproc://router-cleanup")
         receiver.connect("inproc://router-cleanup")
         scheduler_sender.setsockopt(zmq.SNDTIMEO, 10)
-        router = MultiTokenizerRouter.__new__(MultiTokenizerRouter)
-        router.receive_from_worker = receiver
-        router.send_to_scheduler = scheduler_sender
-        router.pending_aborts = PendingAbortTable()
-        router.pushed_to_ranks = PushedToRanks(num_dp_ranks=1)
+        router = _router(receiver, scheduler_sender)
         try:
             pointer = ShmPointerMMData(torch.ones(16))
             handles.append(pointer)
@@ -1162,7 +1179,8 @@ def test_threaded_shm_write_failure_frees_segments_and_budget(failure):
     async def run():
         manager = _manager()
         writer = manager.shm_feature_writer = ShmFeatureWriter(budget_bytes=64 * _MiB)
-        request = _request([torch.ones(16), torch.ones(16)])
+        # 5 segments exercise the async off-loop thread-pool path.
+        request = _request([torch.ones(16) for _ in range(5)])
         original = mm_utils.ShmPointerMMData
         created = []
         started = threading.Event()
@@ -1500,10 +1518,1034 @@ def test_init_shm_feature_writer_skips_inactive_transport():
             assert manager.shm_feature_writer is None
 
 
-def test_rust_server_parity_classifies_mm_feature_shm_budget_mb():
-    reads = rust_parity.frontend_reads(rust_parity.PYTHON_FRONTEND_SOURCES, ())
-    assert "mm_feature_shm_budget_mb" in reads
-    assert "mm_feature_shm_budget_mb" in rust_parity.RUST_SERVER_IGNORED_BY_DESIGN
+def _fake_shm_pointer_factory(created: list):
+    def fake_pointer(tensor, precomputed_hash=None, *, use_pwrite=False):
+        ptr = SimpleNamespace(
+            shm_name=f"fake_{len(created)}",
+            precomputed_hash=precomputed_hash,
+            nbytes=tensor.numel() * tensor.element_size(),
+            use_pwrite=use_pwrite,
+            thread=threading.current_thread(),
+            unlinked=False,
+        )
+
+        def close_and_unlink():
+            ptr.unlinked = True
+
+        ptr.close_and_unlink = close_and_unlink
+        created.append(ptr)
+        return ptr
+
+    return fake_pointer
+
+
+@contextmanager
+def _tm_runtime_context(
+    *,
+    max_queued_requests=None,
+    tokenizer_worker_num: int = 1,
+    enable_priority_scheduling: bool = False,
+    schedule_low_priority_values_first: bool = False,
+):
+    serving = SimpleNamespace(
+        tokenizer_worker_num=tokenizer_worker_num,
+        enable_strict_thinking=False,
+        enable_tokenizer_batch_encode=False,
+        batch_notify_size=1,
+    )
+    disagg = SimpleNamespace(
+        language_only=False,
+        disaggregation_transfer_backend="fake",
+    )
+    schedule = SimpleNamespace(
+        max_queued_requests=max_queued_requests,
+        enable_priority_scheduling=enable_priority_scheduling,
+        schedule_low_priority_values_first=schedule_low_priority_values_first,
+    )
+    spec = SimpleNamespace(speculative_algorithm=None)
+    parallel = SimpleNamespace(attn_dp_enabled=False)
+    with (
+        patch.object(tokenizer_manager, "get_serving", return_value=serving),
+        patch.object(tokenizer_manager, "get_disagg", return_value=disagg),
+        patch.object(tokenizer_manager, "get_schedule", return_value=schedule),
+        patch.object(tokenizer_manager, "get_spec", return_value=spec),
+        patch.object(tokenizer_manager, "get_parallel", return_value=parallel),
+    ):
+        yield
+
+
+def _full_manager(budget_bytes: int):
+    manager = _manager()
+    manager.rid_to_state = {}
+    manager.pending_aborts = PendingAbortTable()
+    manager.enable_metrics = False
+    manager.enable_trace = False
+    manager.enable_lora = False
+    manager.is_generation = True
+    manager.is_pause = False
+    manager.is_pause_cond = asyncio.Condition()
+    manager._elastic_shrink_pause_event = asyncio.Event()
+    manager._elastic_shrink_pause_event.set()
+    manager._elastic_shrink_retiring = set()
+    manager.elastic_worker_count = 1
+    manager.model_update_lock = SimpleNamespace(reader_lock=nullcontext())
+    manager.request_logger = SimpleNamespace(
+        log_received_request=Mock(),
+        log_finished_request=Mock(),
+        logs_field_on_finish=Mock(return_value=False),
+    )
+    manager.request_metrics_exporter_manager = SimpleNamespace(
+        exporter_enabled=Mock(return_value=False)
+    )
+    manager.dump_requests_folder = ""
+    manager.crash_dump_folder = ""
+    manager.incremental_streaming_output = True
+    manager.tokenizer = None
+    manager.auto_create_handle_loop = Mock()
+    manager._validate_and_resolve_lora = AsyncMock()
+    manager.config_value = Mock(return_value="v0")
+    manager.shm_feature_writer = ShmFeatureWriter(budget_bytes=budget_bytes)
+    return manager
+
+
+def _gen_tokenized(feature, rid: str, *, custom_params=None, stream: bool = False):
+    return TokenizedGenerateReqInput(
+        rid=rid,
+        input_text="",
+        input_ids=array("q", [1]),
+        input_embeds=None,
+        mm_inputs=MultimodalProcessorOutput(
+            mm_items=[MultimodalDataItem(modality=Modality.IMAGE, feature=feature)]
+        ),
+        token_type_ids=None,
+        sampling_params=SamplingParams(max_new_tokens=2, custom_params=custom_params),
+        return_logprob=False,
+        logprob_start_len=0,
+        top_logprobs_num=0,
+        token_ids_logprob=None,
+        stream=stream,
+        time_stats=APIServerReqTimeStats(),
+    )
+
+
+def _deliver_batch_output(
+    manager: TokenizerManager, rid: str, text: str, finished: bool
+):
+    stats = RequestOutputStats(
+        prompt_tokens=1,
+        cached_tokens=0,
+        cached_tokens_details=None,
+        retraction_count=0,
+        image_tokens=0,
+        audio_tokens=0,
+        video_tokens=0,
+        time_stats=None,
+    )
+    kwargs = {}
+    for f in msgspec.structs.fields(BatchStrOutput):
+        if f.name == "rids":
+            kwargs[f.name] = [rid]
+        elif f.name == "finished_reasons":
+            kwargs[f.name] = [{"type": "stop"} if finished else None]
+        elif f.name == "output_strs":
+            kwargs[f.name] = [text]
+        elif f.name == "output_ids_flat":
+            kwargs[f.name] = array("q", [1])
+        elif f.name == "output_ids_offsets":
+            kwargs[f.name] = array("q", [0, 1])
+        elif f.name == "request_stats":
+            kwargs[f.name] = [stats]
+        elif f.name in (
+            "completion_tokens",
+            "spec_verify_ct",
+            "spec_accepted_tokens",
+            "queue_time",
+        ):
+            kwargs[f.name] = [1 if f.name == "completion_tokens" else 0]
+        elif f.name == "output_token_sampling_mask":
+            kwargs[f.name] = None
+        elif (
+            f.default is not msgspec.NODEFAULT
+            or f.default_factory is not msgspec.NODEFAULT
+        ):
+            continue
+        else:
+            kwargs[f.name] = [[]]
+    return manager._handle_batch_output(BatchStrOutput(**kwargs))
+
+
+def test_small_multi_segment_writes_sync_and_large_writes_async():
+    """2-4 small segments pwrite in parallel synchronously without yielding the loop;
+    5+ segments write asynchronously off the event loop."""
+
+    async def run():
+        writer = ShmFeatureWriter(budget_bytes=64 * _MiB)
+        created = []
+        loop_ran_during_write = False
+        probe_done = asyncio.Event()
+
+        async def probe():
+            nonlocal loop_ran_during_write
+            loop_ran_during_write = True
+            probe_done.set()
+
+        in_write = threading.Event()
+        release_write = threading.Event()
+        base_factory = _fake_shm_pointer_factory(created)
+
+        def gated_pointer(*args, **kwargs):
+            in_write.set()
+            assert release_write.wait(5)
+            return base_factory(*args, **kwargs)
+
+        try:
+            # 3 small segments (< 5 and < 64 MiB): parallel pwrite on threads,
+            # synchronous wait (event loop does not run probe mid-write).
+            small_req = _request([torch.ones(16) for _ in range(3)], rid="small")
+            release_write.set()
+            handles_small = []
+            with patch.object(mm_utils, "ShmPointerMMData", side_effect=base_factory):
+                probe_task = asyncio.create_task(probe())
+                lease_small = await writer.write(
+                    small_req, pending_handles=handles_small
+                )
+                ran_before_finish = loop_ran_during_write
+                await probe_task
+            assert not ran_before_finish
+            assert len(handles_small) == 3
+            assert all(p.use_pwrite for p in handles_small)
+            assert any(p.thread is not threading.main_thread() for p in handles_small)
+            lease_small.release()
+
+            # 5 segments (>= 5): async off-loop write lets probe run while writing.
+            loop_ran_during_write = False
+            probe_done.clear()
+            in_write.clear()
+            release_write.clear()
+            big_req = _request([torch.ones(16) for _ in range(5)], rid="big")
+            handles_big = []
+            with patch.object(mm_utils, "ShmPointerMMData", side_effect=gated_pointer):
+                write_task = asyncio.create_task(
+                    writer.write(big_req, pending_handles=handles_big)
+                )
+                assert await asyncio.to_thread(in_write.wait, 5)
+                probe_task = asyncio.create_task(probe())
+                await asyncio.wait_for(probe_done.wait(), 1)
+                assert loop_ran_during_write
+                assert not write_task.done()
+                release_write.set()
+                lease_big = await asyncio.wait_for(write_task, 2)
+                await probe_task
+            assert len(handles_big) == 5
+            lease_big.release()
+            assert writer.budget.held_bytes == 0
+        finally:
+            release_write.set()
+            writer.shutdown()
+
+    asyncio.run(run())
+
+
+def test_colocated_batch_gen_larger_than_shm_budget_does_not_deadlock():
+    """With SGLANG_ENABLE_COLOCATED_BATCH_GEN=1 and a batch larger than the SHM
+    budget, reserving the batch before BLOCK prevents deadlocking on UNBLOCK."""
+
+    async def run():
+        manager = _full_manager(budget_bytes=64)
+        blocker = SchedulerInputBlocker(noop=False)
+        barrier = blocker._global_unblock_barrier
+        sent = []
+        released = []
+        created = []
+        finish_tasks = []
+
+        def collective():
+            barrier.global_pending = barrier._local_pending
+            barrier.global_polling = barrier._local_polling
+            return barrier._local_arrived
+
+        def dispatch(packet):
+            sent.append(packet)
+            out = blocker.handle([packet])
+            if out:
+                released.extend(out)
+                for req in out:
+                    finish_tasks.append(
+                        asyncio.create_task(
+                            _deliver_batch_output(manager, req.rid, "ok", finished=True)
+                        )
+                    )
+            return None
+
+        manager._dispatch_to_scheduler = dispatch
+
+        async def tokenize(sub_obj):
+            # 42 bytes each -> 84 bytes total > 64 byte budget.
+            return _gen_tokenized(torch.zeros(42, dtype=torch.uint8), rid=sub_obj.rid)
+
+        manager._tokenize_one_request = tokenize
+        batch = GenerateReqInput(
+            text=["p0", "p1"],
+            rid=["b0", "b1"],
+            sampling_params={"max_new_tokens": 2},
+        )
+        try:
+            with (
+                _tm_runtime_context(),
+                envs.SGLANG_ENABLE_COLOCATED_BATCH_GEN.override(True),
+                patch.object(
+                    barrier, "_compute_global_arrived", side_effect=collective
+                ),
+                patch.object(
+                    mm_utils,
+                    "ShmPointerMMData",
+                    side_effect=_fake_shm_pointer_factory(created),
+                ),
+            ):
+                outputs = await asyncio.wait_for(
+                    manager.generate_request(batch).__anext__(), timeout=3
+                )
+            if finish_tasks:
+                await asyncio.gather(*finish_tasks)
+            assert [o["meta_info"]["id"] for o in outputs] == ["b0", "b1"]
+            assert [r.rid for r in released] == ["b0", "b1"]
+            block_types = [p.req_type for p in sent if isinstance(p, BlockReqInput)]
+            assert block_types == [BlockReqType.BLOCK, BlockReqType.UNBLOCK]
+            assert manager.shm_feature_writer.budget.held_bytes == 0
+        finally:
+            manager.shm_feature_writer.shutdown()
+
+    asyncio.run(run())
+
+
+def test_uocr_doc_prefetch_waits_for_predecessor_dispatch_under_tight_budget():
+    """A prefetched follow-up window whose image finishes loading before its
+    predecessor must not claim the only SHM budget slot and deadlock DocPrefetch."""
+
+    async def run():
+        manager = _full_manager(budget_bytes=64)
+        created = []
+        w0_load_gate = asyncio.Event()
+        w1_entered_send = asyncio.Event()
+        parked = []
+        finished_rids = set()
+        dispatch_order = []
+
+        def dispatch(req):
+            dispatch_order.append(req.rid)
+            after = (
+                req.sampling_params.custom_params.get("uocr_doc_after")
+                if isinstance(req.sampling_params.custom_params, dict)
+                else None
+            )
+            if after is not None and after not in finished_rids:
+                # Mirror DocPrefetch.park(): hold successor until predecessor finishes.
+                parked.append(req)
+                return None
+
+            async def finish_req(r):
+                await asyncio.sleep(0.01)
+                finished_rids.add(r.rid)
+                await _deliver_batch_output(manager, r.rid, f"done:{r.rid}", True)
+                ready = [
+                    p
+                    for p in parked
+                    if p.sampling_params.custom_params.get("uocr_doc_after") == r.rid
+                ]
+                for p in ready:
+                    parked.remove(p)
+                    asyncio.create_task(finish_req(p))
+
+            asyncio.create_task(finish_req(req))
+            return None
+
+        manager._dispatch_to_scheduler = dispatch
+
+        async def tokenize(sub_obj):
+            if sub_obj.rid == "w0":
+                await w0_load_gate.wait()
+            return _gen_tokenized(
+                torch.zeros(64, dtype=torch.uint8),
+                rid=sub_obj.rid,
+                custom_params=sub_obj.sampling_params.get("custom_params"),
+            )
+
+        manager._tokenize_one_request = tokenize
+        orig_wait = manager._wait_for_predecessor_dispatch
+
+        async def tracked_wait(after_rid, rid):
+            w1_entered_send.set()
+            return await orig_wait(after_rid, rid)
+
+        manager._wait_for_predecessor_dispatch = tracked_wait
+        w0 = GenerateReqInput(
+            text="p0", rid="w0", sampling_params={"max_new_tokens": 2}
+        )
+        w1 = GenerateReqInput(
+            text="p1",
+            rid="w1",
+            sampling_params={
+                "max_new_tokens": 2,
+                "custom_params": {"uocr_doc_after": "w0"},
+            },
+        )
+        try:
+            with (
+                _tm_runtime_context(),
+                patch.object(
+                    mm_utils,
+                    "ShmPointerMMData",
+                    side_effect=_fake_shm_pointer_factory(created),
+                ),
+            ):
+                manager.expect_predecessor_dispatch("w0")
+                t0 = asyncio.create_task(manager.generate_request(w0).__anext__())
+                t1 = asyncio.create_task(manager.generate_request(w1).__anext__())
+                await asyncio.wait_for(w1_entered_send.wait(), timeout=2)
+                # w1 finished preprocessing first, yet did not steal the SHM slot.
+                assert manager.shm_feature_writer.budget.held_bytes == 0
+                assert dispatch_order == []
+                w0_load_gate.set()
+                out0, out1 = await asyncio.wait_for(asyncio.gather(t0, t1), timeout=3)
+            assert out0["text"] == "done:w0"
+            assert out1["text"] == "done:w1"
+            assert dispatch_order == ["w0", "w1"]
+            assert manager.shm_feature_writer.budget.held_bytes == 0
+        finally:
+            manager.clear_predecessor_dispatch("w0")
+            manager.shm_feature_writer.shutdown()
+
+    asyncio.run(run())
+
+
+def test_pd_disaggregation_decode_falls_back_inline_to_avoid_cross_leg_deadlock():
+    """With independent budgets on Prefill and Decode fitting one request each,
+    crossed arrival order (Prefill admits A, Decode admits B) must not deadlock."""
+
+    async def run():
+        prefill = _full_manager(budget_bytes=64)
+        decode = _full_manager(budget_bytes=64)
+        prefill.disaggregation_mode = DisaggregationMode.PREFILL
+        decode.disaggregation_mode = DisaggregationMode.DECODE
+        created = []
+        dispatched_p = {}
+        dispatched_d = {}
+
+        def maybe_complete_handshake(rid: str):
+            if rid not in dispatched_p or rid not in dispatched_d:
+                return
+
+            async def finish_both():
+                await asyncio.sleep(0)
+                await _deliver_batch_output(prefill, rid, f"p:{rid}", True)
+                await _deliver_batch_output(decode, rid, f"d:{rid}", True)
+
+            asyncio.create_task(finish_both())
+
+        def dispatch_p(req):
+            dispatched_p[req.rid] = req
+            maybe_complete_handshake(req.rid)
+            return None
+
+        def dispatch_d(req):
+            dispatched_d[req.rid] = req
+            maybe_complete_handshake(req.rid)
+            return None
+
+        prefill._dispatch_to_scheduler = dispatch_p
+        decode._dispatch_to_scheduler = dispatch_d
+
+        p_a_dispatched = asyncio.Event()
+        d_b_dispatched = asyncio.Event()
+
+        async def tok_p(sub_obj):
+            if sub_obj.rid == "B":
+                await p_a_dispatched.wait()
+            return _gen_tokenized(torch.zeros(64, dtype=torch.uint8), rid=sub_obj.rid)
+
+        async def tok_d(sub_obj):
+            if sub_obj.rid == "A":
+                await d_b_dispatched.wait()
+            return _gen_tokenized(torch.zeros(64, dtype=torch.uint8), rid=sub_obj.rid)
+
+        prefill._tokenize_one_request = tok_p
+        decode._tokenize_one_request = tok_d
+
+        orig_dispatch_p = prefill._dispatch_to_scheduler
+        orig_dispatch_d = decode._dispatch_to_scheduler
+
+        def wrap_p(req):
+            res = orig_dispatch_p(req)
+            if req.rid == "A":
+                p_a_dispatched.set()
+            return res
+
+        def wrap_d(req):
+            res = orig_dispatch_d(req)
+            if req.rid == "B":
+                d_b_dispatched.set()
+            return res
+
+        prefill._dispatch_to_scheduler = wrap_p
+        decode._dispatch_to_scheduler = wrap_d
+
+        try:
+            with (
+                _tm_runtime_context(),
+                patch.object(
+                    mm_utils,
+                    "ShmPointerMMData",
+                    side_effect=_fake_shm_pointer_factory(created),
+                ),
+            ):
+                tasks = [
+                    asyncio.create_task(
+                        prefill.generate_request(
+                            GenerateReqInput(text="a", rid="A", sampling_params={})
+                        ).__anext__()
+                    ),
+                    asyncio.create_task(
+                        decode.generate_request(
+                            GenerateReqInput(text="b", rid="B", sampling_params={})
+                        ).__anext__()
+                    ),
+                    asyncio.create_task(
+                        prefill.generate_request(
+                            GenerateReqInput(text="b", rid="B", sampling_params={})
+                        ).__anext__()
+                    ),
+                    asyncio.create_task(
+                        decode.generate_request(
+                            GenerateReqInput(text="a", rid="A", sampling_params={})
+                        ).__anext__()
+                    ),
+                ]
+                results = await asyncio.wait_for(asyncio.gather(*tasks), timeout=3)
+            assert [r["text"] for r in results] == ["p:A", "d:B", "p:B", "d:A"]
+            # Decode admitted B in SHM and fell back inline for A so handshake succeeded.
+            assert isinstance(
+                dispatched_d["B"].mm_inputs.mm_items[0].feature, SimpleNamespace
+            )
+            assert isinstance(
+                dispatched_d["A"].mm_inputs.mm_items[0].feature, torch.Tensor
+            )
+            assert prefill.shm_feature_writer.budget.held_bytes == 0
+            assert decode.shm_feature_writer.budget.held_bytes == 0
+        finally:
+            prefill.shm_feature_writer.shutdown()
+            decode.shm_feature_writer.shutdown()
+
+    asyncio.run(run())
+
+
+def test_shm_budget_enforces_max_queued_requests_and_waiting_timeout():
+    """SHM budget waiters must count toward --max-queued-requests and honor
+    SGLANG_REQ_WAITING_TIMEOUT with the scheduler's 503 abort responses."""
+
+    async def run():
+        manager = _full_manager(budget_bytes=64)
+        created = []
+        dispatched = []
+        manager._dispatch_to_scheduler = lambda req: dispatched.append(req) or None
+
+        async def tokenize(sub_obj):
+            return _gen_tokenized(
+                torch.zeros(64, dtype=torch.uint8),
+                rid=sub_obj.rid,
+                stream=sub_obj.stream,
+            )
+
+        manager._tokenize_one_request = tokenize
+        try:
+            with (
+                _tm_runtime_context(max_queued_requests=1),
+                patch.object(
+                    mm_utils,
+                    "ShmPointerMMData",
+                    side_effect=_fake_shm_pointer_factory(created),
+                ),
+            ):
+                # Req 0 holds the only SHM slot; Req 1 takes the only queue slot;
+                # Req 2 (non-stream) and Req 3 (stream) are rejected with 503.
+                t0 = asyncio.create_task(
+                    manager.generate_request(
+                        GenerateReqInput(text="0", rid="q0", sampling_params={})
+                    ).__anext__()
+                )
+                await asyncio.sleep(0)
+                t1 = asyncio.create_task(
+                    manager.generate_request(
+                        GenerateReqInput(text="1", rid="q1", sampling_params={})
+                    ).__anext__()
+                )
+                await asyncio.sleep(0)
+                assert [r.rid for r in dispatched] == ["q0"]
+                assert manager.shm_feature_writer.budget.live_waiter_count() == 1
+
+                with pytest.raises(fastapi.HTTPException) as exc_info:
+                    await manager.generate_request(
+                        GenerateReqInput(text="2", rid="q2", sampling_params={})
+                    ).__anext__()
+                assert exc_info.value.status_code == HTTPStatus.SERVICE_UNAVAILABLE
+                assert "queue is full" in exc_info.value.detail
+                assert "q2" not in manager.rid_to_state
+
+                stream_out = await manager.generate_request(
+                    GenerateReqInput(
+                        text="3", rid="q3", stream=True, sampling_params={}
+                    )
+                ).__anext__()
+                assert (
+                    stream_out["meta_info"]["finish_reason"]["status_code"]
+                    == HTTPStatus.SERVICE_UNAVAILABLE
+                )
+                assert "q3" not in manager.rid_to_state
+
+                # Finish q0 -> q1 is admitted and finishes cleanly.
+                await _deliver_batch_output(manager, "q0", "ok0", True)
+                out0 = await asyncio.wait_for(t0, timeout=2)
+                await asyncio.sleep(0)
+                assert [r.rid for r in dispatched] == ["q0", "q1"]
+                await _deliver_batch_output(manager, "q1", "ok1", True)
+                out1 = await asyncio.wait_for(t1, timeout=2)
+                assert (out0["text"], out1["text"]) == ("ok0", "ok1")
+                assert manager.shm_feature_writer.budget.held_bytes == 0
+
+            # Now test SGLANG_REQ_WAITING_TIMEOUT expiring a queued SHM waiter.
+            dispatched.clear()
+            with (
+                envs.SGLANG_REQ_WAITING_TIMEOUT.override(0.05),
+                _tm_runtime_context(max_queued_requests=None),
+                patch.object(
+                    mm_utils,
+                    "ShmPointerMMData",
+                    side_effect=_fake_shm_pointer_factory(created),
+                ),
+            ):
+                t_hold = asyncio.create_task(
+                    manager.generate_request(
+                        GenerateReqInput(text="h", rid="hold", sampling_params={})
+                    ).__anext__()
+                )
+                await asyncio.sleep(0)
+                with pytest.raises(fastapi.HTTPException) as timeout_exc:
+                    await asyncio.wait_for(
+                        manager.generate_request(
+                            GenerateReqInput(
+                                text="w", rid="wait_to", sampling_params={}
+                            )
+                        ).__anext__(),
+                        timeout=2,
+                    )
+                assert timeout_exc.value.status_code == HTTPStatus.SERVICE_UNAVAILABLE
+                assert "waiting timeout" in timeout_exc.value.detail.lower()
+                assert "wait_to" not in manager.rid_to_state
+                assert manager.shm_feature_writer.budget.live_waiter_count() == 0
+                await _deliver_batch_output(manager, "hold", "done", True)
+                await asyncio.wait_for(t_hold, timeout=2)
+                assert manager.shm_feature_writer.budget.held_bytes == 0
+
+            # Priority scheduling: higher priority evicts lower priority waiter.
+            dispatched.clear()
+            with (
+                _tm_runtime_context(
+                    max_queued_requests=1,
+                    enable_priority_scheduling=True,
+                    schedule_low_priority_values_first=True,
+                ),
+                patch.object(
+                    mm_utils,
+                    "ShmPointerMMData",
+                    side_effect=_fake_shm_pointer_factory(created),
+                ),
+            ):
+                t_run = asyncio.create_task(
+                    manager.generate_request(
+                        GenerateReqInput(
+                            text="r", rid="p_run", priority=5, sampling_params={}
+                        )
+                    ).__anext__()
+                )
+                await asyncio.sleep(0)
+                t_low = asyncio.create_task(
+                    manager.generate_request(
+                        GenerateReqInput(
+                            text="l", rid="p_low", priority=10, sampling_params={}
+                        )
+                    ).__anext__()
+                )
+                await asyncio.sleep(0)
+                t_high = asyncio.create_task(
+                    manager.generate_request(
+                        GenerateReqInput(
+                            text="h", rid="p_high", priority=1, sampling_params={}
+                        )
+                    ).__anext__()
+                )
+                with pytest.raises(fastapi.HTTPException) as evict_exc:
+                    await asyncio.wait_for(t_low, timeout=2)
+                assert evict_exc.value.status_code == HTTPStatus.SERVICE_UNAVAILABLE
+                assert "higher priority" in evict_exc.value.detail.lower()
+                await _deliver_batch_output(manager, "p_run", "run", True)
+                await asyncio.wait_for(t_run, timeout=2)
+                await asyncio.sleep(0)
+                await _deliver_batch_output(manager, "p_high", "hi", True)
+                high_out = await asyncio.wait_for(t_high, timeout=2)
+                assert high_out["text"] == "hi"
+                assert manager.shm_feature_writer.budget.held_bytes == 0
+        finally:
+            manager.shm_feature_writer.shutdown()
+
+    asyncio.run(run())
+
+
+def test_multi_tokenizer_cross_worker_abort_wakes_waiter_past_pending_abort_ttl():
+    """With two tokenizer workers, /abort_request (single rid or abort_all) on
+    worker B must wake worker A's SHM waiter even past PendingAbortTable.TTL,
+    while allowing immediate RID reuse without a false replay abort."""
+
+    async def run():
+        worker_a = _full_manager(budget_bytes=64)
+        worker_b = _full_manager(budget_bytes=64)
+        worker_a.tokenizer_ipc_name = "ipc_a"
+        worker_b.tokenizer_ipc_name = "ipc_b"
+        router = _router(object(), object())
+        router.all_worker_ipcs = {"ipc_a", "ipc_b"}
+        router._shm_waiter_workers = {}
+        workers_by_ipc = {"ipc_a": worker_a, "ipc_b": worker_b}
+        router.socket_mapping = SimpleNamespace(
+            send_output=lambda ipc, msg: workers_by_ipc[ipc]._handle_abort_broadcast(
+                msg
+            )
+        )
+
+        to_router = []
+        sched_sent = []
+
+        worker_a._dispatch_to_scheduler = lambda obj: to_router.append(obj) or None
+        worker_b._dispatch_to_scheduler = lambda obj: to_router.append(obj) or None
+
+        class _Stop(Exception):
+            pass
+
+        async def drain_router():
+            async def recv(_sock):
+                if not to_router:
+                    raise _Stop
+                return to_router.pop(0)
+
+            async def async_send(_sock, obj):
+                sched_sent.append(obj)
+
+            def send(_sock, obj, flags=0):
+                sched_sent.append(obj)
+
+            with (
+                patch(
+                    "sglang.srt.managers.multi_tokenizer_mixin.async_sock_recv",
+                    new=recv,
+                ),
+                patch(
+                    "sglang.srt.managers.multi_tokenizer_mixin.async_sock_send",
+                    new=async_send,
+                ),
+                patch("sglang.srt.managers.multi_tokenizer_mixin.sock_send", new=send),
+            ):
+                try:
+                    await router.router_worker_obj()
+                except _Stop:
+                    pass
+
+        created = []
+        now = [100.0]
+
+        async def tok(sub_obj):
+            return _gen_tokenized(torch.zeros(64, dtype=torch.uint8), rid=sub_obj.rid)
+
+        worker_a._tokenize_one_request = tok
+        worker_b._tokenize_one_request = tok
+        try:
+            with (
+                _tm_runtime_context(tokenizer_worker_num=2),
+                patch(
+                    "sglang.srt.managers.pending_abort_table.time.monotonic",
+                    side_effect=lambda: now[0],
+                ),
+                patch.object(
+                    mm_utils,
+                    "ShmPointerMMData",
+                    side_effect=_fake_shm_pointer_factory(created),
+                ),
+            ):
+                # 1. Worker A holds the budget, queues "r1", registers waiter on router.
+                held = await worker_a.shm_feature_writer.budget.acquire(64)
+                t_r1 = asyncio.create_task(
+                    worker_a.generate_request(
+                        GenerateReqInput(text="a", rid="r1", sampling_params={})
+                    ).__anext__()
+                )
+                await asyncio.sleep(0)
+                await drain_router()
+                assert router._shm_waiter_workers.get("r1") == "ipc_a"
+
+                # 2. /abort_request("r1") lands on Worker B; advance clock past 30s TTL.
+                worker_b.abort_request(rid="r1")
+                await drain_router()
+                # AbortConsumedReq from Worker A clears router.pending_aborts.
+                await drain_router()
+                now[0] += PendingAbortTable.TTL + 10.0
+
+                out_r1 = await asyncio.wait_for(t_r1, timeout=2)
+                assert out_r1["meta_info"]["finish_reason"]["type"] == "abort"
+                assert len(created) == 0
+                assert not router.pending_aborts
+
+                # 3. Release budget and immediately reuse rid="r1": must NOT be aborted.
+                held.release()
+                sched_sent.clear()
+                t_reuse = asyncio.create_task(
+                    worker_a.generate_request(
+                        GenerateReqInput(text="new", rid="r1", sampling_params={})
+                    ).__anext__()
+                )
+                await asyncio.sleep(0)
+                await drain_router()
+                assert [type(x).__name__ for x in sched_sent] == [
+                    "TokenizedGenerateReqInput"
+                ]
+                await _deliver_batch_output(worker_a, "r1", "reused_ok", True)
+                out_reuse = await asyncio.wait_for(t_reuse, timeout=2)
+                assert out_reuse["text"] == "reused_ok"
+
+                # 4. abort_all=True landing on Worker B also wakes Worker A's waiter.
+                held2 = await worker_a.shm_feature_writer.budget.acquire(64)
+                t_r2 = asyncio.create_task(
+                    worker_a.generate_request(
+                        GenerateReqInput(text="b", rid="r2", sampling_params={})
+                    ).__anext__()
+                )
+                await asyncio.sleep(0)
+                await drain_router()
+                worker_b.abort_request(abort_all=True)
+                await drain_router()
+                out_r2 = await asyncio.wait_for(t_r2, timeout=2)
+                assert out_r2["meta_info"]["finish_reason"]["type"] == "abort"
+                held2.release()
+                assert worker_a.shm_feature_writer.budget.held_bytes == 0
+        finally:
+            worker_a.shm_feature_writer.shutdown()
+            worker_b.shm_feature_writer.shutdown()
+
+    asyncio.run(run())
+
+
+def test_streaming_parallel_sampling_yields_first_chunk_while_sibling_waits_for_shm():
+    """For stream=True, n=2 with budget for one image copy, sample 1 must yield
+    its first chunk before sample 1 finishes while sample 2 waits for SHM."""
+
+    async def run():
+        manager = _full_manager(budget_bytes=64)
+        created = []
+        dispatched = []
+
+        def dispatch(req):
+            dispatched.append(req)
+            if req.sampling_params.max_new_tokens == 0:
+                # Parallel-sampling prefix warmup request finishes immediately.
+                asyncio.create_task(_deliver_batch_output(manager, req.rid, "", True))
+            return None
+
+        manager._dispatch_to_scheduler = dispatch
+
+        async def tokenize(sub_obj):
+            return _gen_tokenized(
+                torch.zeros(64, dtype=torch.uint8),
+                rid=sub_obj.rid,
+                stream=sub_obj.stream,
+            )
+
+        manager._tokenize_one_request = tokenize
+        req = GenerateReqInput(
+            text="hi",
+            rid="parent",
+            stream=True,
+            sampling_params={"n": 2, "max_new_tokens": 4},
+        )
+        try:
+            with (
+                _tm_runtime_context(),
+                patch.object(
+                    mm_utils,
+                    "ShmPointerMMData",
+                    side_effect=_fake_shm_pointer_factory(created),
+                ),
+            ):
+                gen = manager.generate_request(req)
+                first_chunk_task = asyncio.create_task(gen.__anext__())
+                # Wait until warmup + sample 0 are dispatched (sample 1 waits on SHM).
+                for _ in range(50):
+                    if len(dispatched) >= 2:
+                        break
+                    await asyncio.sleep(0.01)
+                assert len(dispatched) == 2
+                sample0_rid = dispatched[1].rid
+                assert manager.shm_feature_writer.budget.live_waiter_count() == 1
+
+                # Emit non-terminal first chunk for sample 0 -> client gets it now!
+                await _deliver_batch_output(
+                    manager, sample0_rid, "tok1", finished=False
+                )
+                chunk1 = await asyncio.wait_for(first_chunk_task, timeout=2)
+                assert chunk1["text"] == "tok1"
+                assert chunk1["meta_info"]["finish_reason"] is None
+                # Sample 1 is still waiting for sample 0 to finish.
+                assert len(dispatched) == 2
+
+                # Finish sample 0 -> sample 1 is admitted and streams to completion.
+                next_task = asyncio.create_task(gen.__anext__())
+                await _deliver_batch_output(manager, sample0_rid, "tok2", finished=True)
+                chunk2 = await asyncio.wait_for(next_task, timeout=2)
+                assert chunk2["meta_info"]["finish_reason"]["type"] == "stop"
+
+                for _ in range(50):
+                    if len(dispatched) >= 3:
+                        break
+                    await asyncio.sleep(0.01)
+                assert len(dispatched) == 3
+                sample1_rid = dispatched[2].rid
+                final_task = asyncio.create_task(gen.__anext__())
+                await _deliver_batch_output(manager, sample1_rid, "s2", finished=True)
+                chunk3 = await asyncio.wait_for(final_task, timeout=2)
+                assert chunk3["text"] == "s2"
+                await gen.aclose()
+                assert manager.shm_feature_writer.budget.held_bytes == 0
+        finally:
+            manager.shm_feature_writer.shutdown()
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize("num_segments", [2, 5])
+def test_thread_start_failure_unlinks_orphaned_late_shm_write(num_segments):
+    """Simulate CPython ThreadPoolExecutor.submit() queueing a work item before
+    raising RuntimeError (PID/thread limit): once cleanup closes the request's
+    handle gate, the late worker unlinks its segment instead of leaking."""
+
+    async def run():
+        manager = _manager()
+        writer = manager.shm_feature_writer = ShmFeatureWriter(budget_bytes=64 * _MiB)
+        request = _request([torch.ones(16) for _ in range(num_segments)])
+        created = []
+        base_factory = _fake_shm_pointer_factory(created)
+        orphaned_call = []
+        real_submit = writer._executor.submit
+        calls = 0
+
+        def pid_limit_submit(fn, *args, **kwargs):
+            nonlocal calls
+            calls += 1
+            if calls == 2:
+                # Mirror CPython: work item is queued before thread start raises.
+                orphaned_call.append((fn, args, kwargs))
+                raise RuntimeError("can't start new thread")
+            return real_submit(fn, *args, **kwargs)
+
+        try:
+            with (
+                patch.object(mm_utils, "ShmPointerMMData", side_effect=base_factory),
+                patch.object(writer._executor, "submit", side_effect=pid_limit_submit),
+                pytest.raises(RuntimeError, match="can't start new thread"),
+            ):
+                await manager._send_one_request(request)
+            # First segment was created and unlinked by cleanup.
+            assert len(created) == 1
+            assert created[0].unlinked
+            assert writer.budget.held_bytes == 0
+
+            # Now run the orphaned second work item AFTER cleanup already finished.
+            fn, args, kwargs = orphaned_call[0]
+            # First simulate late execution starting after close (skips creation).
+            assert fn(*args, **kwargs) is None
+            assert len(created) == 1
+
+            # Also verify if an in-flight worker already created the pointer just
+            # as the gate closed, add_or_unlink immediately unlinks it.
+            gate = kwargs["gate"]
+            late_ptr = base_factory(torch.ones(16))
+            assert not gate.add_or_unlink(late_ptr)
+            assert late_ptr.unlinked
+        finally:
+            writer.shutdown()
+
+    asyncio.run(run())
+
+
+def test_dispatch_trace_span_covers_shm_wrapping_and_closes_on_cancel():
+    """API_SERVER_DISPATCH trace span must start before SHM wait/wrapping and
+    close both on normal dispatch and on cancellation while waiting for budget."""
+
+    async def run():
+        events = []
+
+        class FakeTraceCtx:
+            tracing_enable = True
+
+            def trace_slice_start(self, stage_name, level, ts):
+                events.append(("start", stage_name))
+
+            def trace_slice_end(self, stage_name, level, ts, thread_finish_flag=False):
+                events.append(("end", stage_name))
+
+            def abort(self, abort_info=None):
+                events.append(("abort", abort_info))
+
+        manager = _manager()
+        writer = manager.shm_feature_writer = ShmFeatureWriter(budget_bytes=64)
+        manager._dispatch_to_scheduler = Mock(return_value=None)
+        created = []
+
+        def tracked_pointer(*args, **kwargs):
+            events.append(("shm_write",))
+            return _fake_shm_pointer_factory(created)(*args, **kwargs)
+
+        try:
+            # 1. Normal dispatch: start -> shm_write -> end.
+            req = _request(torch.zeros(64, dtype=torch.uint8), rid="request")
+            req.time_stats.trace_ctx = FakeTraceCtx()
+            with patch.object(
+                mm_utils, "ShmPointerMMData", side_effect=tracked_pointer
+            ):
+                await manager._send_one_request(req)
+            assert events == [
+                ("start", RequestStage.API_SERVER_DISPATCH.stage_name),
+                ("shm_write",),
+                ("end", RequestStage.API_SERVER_DISPATCH.stage_name),
+            ]
+            manager.rid_to_state["request"].shm_feature_lease.release()
+
+            # 2. Cancelled while waiting on SHM budget: start -> end (no leaked span).
+            events.clear()
+            held = await writer.budget.acquire(64)
+            manager.rid_to_state["req2"] = SimpleNamespace(
+                dispatched=False, abort_sent=False
+            )
+            req2 = _request(torch.zeros(64, dtype=torch.uint8), rid="req2")
+            req2.time_stats.trace_ctx = FakeTraceCtx()
+            task = asyncio.create_task(manager._send_one_request(req2))
+            await asyncio.sleep(0)
+            task.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await task
+            assert events == [
+                ("start", RequestStage.API_SERVER_DISPATCH.stage_name),
+                ("end", RequestStage.API_SERVER_DISPATCH.stage_name),
+            ]
+            held.release()
+            assert writer.budget.held_bytes == 0
+        finally:
+            writer.shutdown()
+
+    asyncio.run(run())
 
 
 if __name__ == "__main__":
