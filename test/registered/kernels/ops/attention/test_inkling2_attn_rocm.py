@@ -503,6 +503,52 @@ def test_rel_verify_gate_sink_in_combine(batch, ext):
         assert torch.equal(a, b)
 
 
+def test_long_kv_verify_deep_pipeline_is_bitwise_equal():
+    """With the long-KV split on, the deeper load pipeline for long split programs
+    changes the load schedule only: o and lse equal the default loop's, bitwise."""
+    from sglang.kernels.ops.attention.inkling2_attn_hip import rel_verify_attention
+    from sglang.srt.environ import envs
+    from sglang.srt.utils import is_gfx95_supported
+
+    if not is_gfx95_supported():
+        pytest.skip("the long-KV verify split is gfx950's")
+    torch.manual_seed(0)
+    ext = 8
+    prefixes = [140000, 3000, 70000, 140000, 5000, 90000]
+    batch = len(prefixes)
+    pool = sum(prefixes) + 7
+    k_buf = torch.randn(pool, HKV, D, device="cuda").bfloat16()
+    v_buf = torch.randn_like(k_buf)
+    kv_indices = torch.randperm(pool, device="cuda")[: sum(prefixes)].long()
+    kv_indptr = torch.tensor(
+        [0, *torch.tensor(prefixes).cumsum(0).tolist()],
+        device="cuda",
+        dtype=torch.int32,
+    )
+    qo_indptr = torch.arange(0, batch * ext + 1, ext, device="cuda", dtype=torch.int32)
+    tokens = batch * ext
+    q = torch.randn(tokens, H, D, device="cuda").bfloat16()
+    k_ext = torch.randn(tokens, HKV, D, device="cuda").bfloat16()
+    v_ext = torch.randn_like(k_ext)
+    bias = torch.randn(tokens, H, 1024, device="cuda").bfloat16()
+
+    def run(lstages):
+        o = torch.empty_like(q)
+        lse = torch.empty(tokens, H, device="cuda")
+        with (
+            envs.SGLANG_OPT_INKLING2_ROCM_VERIFY_LONG_KV.override(True),
+            envs.SGLANG_OPT_INKLING2_ROCM_VERIFY_LONG_KV_LSTAGES.override(lstages),
+        ):
+            rel_verify_attention(
+                q, k_ext, v_ext, k_buf, v_buf, bias, o, lse, qo_indptr, kv_indptr,
+                kv_indices, ext, D**-0.5,
+            )  # fmt: skip
+        return o, lse
+
+    for a, b in zip(run(4), run(0)):
+        assert torch.equal(a, b)
+
+
 @pytest.mark.parametrize("bs", [1, 64])
 @pytest.mark.parametrize("dtype", [torch.int32, torch.int64])
 @pytest.mark.parametrize("window", [None, 4096])

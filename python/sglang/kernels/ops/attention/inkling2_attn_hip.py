@@ -319,6 +319,8 @@ def _rel_verify_split(
     S_BASE: tl.constexpr = 32,
     TARGET: tl.constexpr = 8192,
     SKEW: tl.constexpr = False,
+    LSTAGES: tl.constexpr = 0,
+    LMIN: tl.constexpr = 64,
 ):
     """One split of the prefix keys (split 0 also takes the extend's own keys) for all
     query heads of one KV head: rows are (head, query) pairs, row = g * LP + i."""
@@ -367,13 +369,34 @@ def _rel_verify_split(
     if WINDOW < 0:
         far_end = tl.maximum(prefix - EXTENT + 1, 0) // BN * BN
         far_end = tl.minimum(far_end, prefix // BN * BN)
-    for start_n in range(s0, tl.minimum(s1, far_end), BN):
-        qk, v = _prefix_tile(
-            q, K_Buf, V_Buf, kv_indices, kv_start, start_n, kvh, d,
-            stride_kp, stride_kt, stride_kh, stride_vp, stride_vt, stride_vh,
-            tl.full((BN,), True, tl.int1), PAGE, BN,
-        )  # fmt: skip
-        acc, m_i, l_i = _tile_update(qk * scale_log2, v, acc, m_i, l_i)
+    far_hi = tl.minimum(s1, far_end)
+    if LSTAGES > 0:
+        # Programs with at least LMIN far tiles stream them with a deeper load
+        # pipeline; shorter ones keep the default loop.
+        if far_hi - s0 >= LMIN * BN:
+            for start_n in tl.range(s0, far_hi, BN, num_stages=LSTAGES):
+                qk, v = _prefix_tile(
+                    q, K_Buf, V_Buf, kv_indices, kv_start, start_n, kvh, d,
+                    stride_kp, stride_kt, stride_kh, stride_vp, stride_vt, stride_vh,
+                    tl.full((BN,), True, tl.int1), PAGE, BN,
+                )  # fmt: skip
+                acc, m_i, l_i = _tile_update(qk * scale_log2, v, acc, m_i, l_i)
+        else:
+            for start_n in range(s0, far_hi, BN):
+                qk, v = _prefix_tile(
+                    q, K_Buf, V_Buf, kv_indices, kv_start, start_n, kvh, d,
+                    stride_kp, stride_kt, stride_kh, stride_vp, stride_vt, stride_vh,
+                    tl.full((BN,), True, tl.int1), PAGE, BN,
+                )  # fmt: skip
+                acc, m_i, l_i = _tile_update(qk * scale_log2, v, acc, m_i, l_i)
+    else:
+        for start_n in range(s0, far_hi, BN):
+            qk, v = _prefix_tile(
+                q, K_Buf, V_Buf, kv_indices, kv_start, start_n, kvh, d,
+                stride_kp, stride_kt, stride_kh, stride_vp, stride_vt, stride_vh,
+                tl.full((BN,), True, tl.int1), PAGE, BN,
+            )  # fmt: skip
+            acc, m_i, l_i = _tile_update(qk * scale_log2, v, acc, m_i, l_i)
 
     near_start = tl.maximum(s0, far_end)
     if WINDOW >= 0:
@@ -641,6 +664,12 @@ def rel_verify_attention(
         base_splits = splits
         splits = 128
         t2_kw = dict(T2=True, S_BASE=base_splits, SKEW=batch % 2 == 0)
+        lstages = envs.SGLANG_OPT_INKLING2_ROCM_VERIFY_LONG_KV_LSTAGES.get()
+        if lstages > 0:
+            t2_kw.update(
+                LSTAGES=lstages,
+                LMIN=envs.SGLANG_OPT_INKLING2_ROCM_VERIFY_LONG_KV_LMIN.get(),
+            )
         t2_combine_kw = dict(kv_indptr=kv_indptr, T2=True, S_BASE=base_splits)
     kb = k_buf.view(-1, page_size, kv_heads, d)
     vb = v_buf.view(-1, page_size, kv_heads, d)
