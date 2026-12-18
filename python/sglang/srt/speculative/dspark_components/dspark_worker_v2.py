@@ -1255,6 +1255,7 @@ class DSparkWorkerV2(BaseSpecWorker):
                     draft_bsg=self._proposer.last_vp_draft_bsg,
                     greedy_draft=self._greedy_draft,
                     sharded_accept=self._sharded_accept,
+                    vp_shard=self._vp_shard,
                 )
             return self._decode_idle_result(on_publish=on_publish)
 

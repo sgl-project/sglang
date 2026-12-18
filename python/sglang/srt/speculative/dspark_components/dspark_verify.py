@@ -35,7 +35,6 @@ from sglang.kernels.ops.speculative.dspark.simulated_bonus import (
 )
 from sglang.srt.configs.model_execution import draft_model_scope
 from sglang.srt.environ import envs
-from sglang.srt.layers.dp_attention import lm_head_vp_spans_replicas
 from sglang.srt.layers.logits_processor import LogitsProcessorOutput
 from sglang.srt.layers.vocab_parallel_embedding import lm_head_vp_group
 from sglang.srt.managers.overlap_utils import (
@@ -56,6 +55,7 @@ from sglang.srt.speculative.dspark_components.dspark_kv_inject import (
 )
 from sglang.srt.speculative.dspark_components.dspark_planner import VerifyWindow
 from sglang.srt.speculative.dspark_components.dspark_vp_shard import (
+    DsparkVpShard,
     accept_vp_shards,
     resolve_verify_shards,
 )
@@ -347,6 +347,7 @@ class TargetVerifyExecutor:
         draft_bsg: int = 0,
         greedy_draft: bool = False,
         sharded_accept: bool = False,
+        vp_shard: DsparkVpShard | None = None,
     ) -> None:
         """Run a dummy target-verify forward so an idle DP rank joins the
         token-keyed collective ops of the busy ranks' verify step."""
@@ -393,9 +394,9 @@ class TargetVerifyExecutor:
             forward_batch=verify_forward_batch,
             is_verify=True,
         )
-        vp_group = lm_head_vp_group()
-        if vp_group is None or not lm_head_vp_spans_replicas():
+        if vp_shard is None or not vp_shard.spans_replicas:
             return
+        vp_group = vp_shard.group
         vp_size = vp_group.world_size
         logits_output = target_out.logits_output if target_out is not None else None
         shard_meta = logits_output.vocab_slice if logits_output is not None else None
