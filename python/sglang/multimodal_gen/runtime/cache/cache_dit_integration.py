@@ -107,6 +107,15 @@ def _patch_cache_dit_similarity():
         parallelized: bool = False,
         prefix: str = "Fn",
     ) -> bool:
+        controller = getattr(self, "_adaptive_rdt", None)
+        if (
+            controller is not None
+            and controller.current_g is not None
+            and controller.current_scale is not None
+            and torch.is_tensor(controller.B)
+        ):
+            return (controller.B < controller.rdt).item()
+
         if not parallelized:
             return _original_similarity(
                 self,
@@ -134,15 +143,6 @@ def _patch_cache_dit_similarity():
             )
 
         # Adapted from https://github.com/vipshop/cache-dit/blob/main/src/cache_dit/caching/cache_contexts/cache_manager.py#L495-L523
-        controller = getattr(self, "_adaptive_rdt", None)
-        if (
-            controller is not None
-            and controller.current_g is not None
-            and controller.current_scale is not None
-            and torch.is_tensor(controller.B)
-        ):
-            return (controller.B < controller.rdt).item()
-
         condition_thresh = self.get_important_condition_threshold()
         if condition_thresh > 0.0:
             raw_diff = (t1 - t2).abs()
@@ -596,13 +596,39 @@ def enable_cache_on_transformer(
             "Please provide it in CacheDitConfig."
         )
 
-    if hasattr(transformer, "_adaptive_rdt"):
-        disable_cache_on_transformer(transformer)
-
     # Native forward contracts take precedence over cache-dit's family-name matching.
     custom_adapter = _build_custom_block_adapter(
         transformer, has_separate_cfg=has_separate_cfg
     )
+    adaptive_rdt = config.enable_taylorseer and envs.SGLANG_CACHE_DIT_ADAPTIVE_RDT.get()
+    if adaptive_rdt:
+        blocks = getattr(transformer, "blocks", None)
+        if (
+            custom_adapter is None
+            or custom_adapter.forward_pattern != ForwardPattern.Pattern_3
+            or custom_adapter.blocks is not blocks
+            or blocks is None
+            or has_separate_cfg
+        ):
+            raise ValueError(
+                "Adaptive RDT requires a single-stream Pattern_3 adapter using "
+                "transformer.blocks without separate CFG passes. "
+                "Disable SGLANG_CACHE_DIT_ADAPTIVE_RDT for this adapter."
+            )
+        if not (
+            config.Fn_compute_blocks > 0
+            and config.Bn_compute_blocks >= 0
+            and config.Fn_compute_blocks + config.Bn_compute_blocks < len(blocks)
+        ):
+            raise ValueError(
+                "Adaptive RDT requires Fn > 0, Bn >= 0, and a nonempty middle group."
+            )
+
+    if hasattr(transformer, "_adaptive_rdt"):
+        disable_cache_on_transformer(transformer)
+        custom_adapter = _build_custom_block_adapter(
+            transformer, has_separate_cfg=has_separate_cfg
+        )
     if custom_adapter is None and not BlockAdapterRegister.is_supported(transformer):
         transformer_cls_name = transformer.__class__.__name__
         raise ValueError(
@@ -673,8 +699,10 @@ def enable_cache_on_transformer(
         )
 
     parallelism_config = _build_parallelism_config(sp_group, tp_group)
-    if parallelism_config is not None or (
-        dist.is_initialized() and dist.get_world_size() > 1
+    if (
+        adaptive_rdt
+        or parallelism_config is not None
+        or (dist.is_initialized() and dist.get_world_size() > 1)
     ):
         _patch_cache_dit_similarity()
 
@@ -697,7 +725,7 @@ def enable_cache_on_transformer(
         parallelism_config=None,
     )
 
-    if config.enable_taylorseer and envs.SGLANG_CACHE_DIT_ADAPTIVE_RDT.get():
+    if adaptive_rdt:
         blocks = transformer.blocks
         fn = config.Fn_compute_blocks
         bn = config.Bn_compute_blocks
@@ -754,7 +782,7 @@ def enable_cache_on_transformer(
 
             context_manager._sglang_tp_sp_group = tp_sp_group
             if hasattr(transformer, "_adaptive_rdt"):
-                controller.tp_sp_group = context_manager._sglang_tp_sp_group
+                controller.tp_sp_group = tp_sp_group or sp_group or tp_group
 
     if joint_cfg_decision and get_classifier_free_guidance_world_size() > 1:
         context_manager = getattr(transformer, "_context_manager", None)
