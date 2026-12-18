@@ -602,6 +602,41 @@ def compact_verify_max_top_k(batch: ScheduleBatch) -> Optional[int]:
     return max(top_ks)
 
 
+_BF16_WIDEN_BUF: list = []
+
+
+def widen_bf16_verify_logits(batch: ScheduleBatch, logits_output, max_top_k: Optional[int]) -> None:
+    """SGLANG_Q38_VERIFY_BF16_TOPK: the verify logits stay BF16 only for a batch on LOGIT_TOPK's compact
+    branch with nothing else reading them; any other batch gets them widened to FP32 here (exact), in a
+    persistent buffer so post-verify graph keys stay stable."""
+    logits = logits_output.next_token_logits
+    if logits is None or logits.dtype != torch.bfloat16 or batch.forward_mode.is_idle():
+        return
+    from sglang.srt.speculative.uno_utils import logit_topk_applies
+
+    si = batch.sampling_info
+    if (
+        max_top_k is not None
+        and not si.is_all_greedy
+        and _can_use_sparse_uno_tree_target_sampling(max_top_k, si)
+        and logit_topk_applies(logits, max_top_k)
+        and si.acc_additive_penalties is None
+        and si.acc_scaling_penalties is None
+        and si.logit_bias is None
+        and not si.has_watermark_candidates
+        and not batch.has_grammar
+        and not batch.return_logprob
+        and not envs.SGLANG_SANITIZE_NAN_LOGITS.get()
+    ):
+        return
+    from sglang.kernels.ops.activation.softcap import cast_to_float32_logits
+
+    rows, vocab = logits.shape
+    if not _BF16_WIDEN_BUF or _BF16_WIDEN_BUF[0].shape[0] < rows or _BF16_WIDEN_BUF[0].shape[1] != vocab:
+        _BF16_WIDEN_BUF[:] = [torch.empty((max(rows, 256), vocab), dtype=torch.float32, device=logits.device)]
+    logits_output.next_token_logits = cast_to_float32_logits(logits, _BF16_WIDEN_BUF[0][:rows])
+
+
 def _target_argmax(
     logits: torch.Tensor,
     vocab_shard: Optional[VocabShard],

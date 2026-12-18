@@ -134,6 +134,11 @@ _HEAD_SHARD_PEER_ROWS = int(os.environ.get("SGLANG_Q38_HEAD_SHARD_PEER_ROWS", "3
 _HEAD_SHARD_LOGITS = os.environ.get("SGLANG_Q38_HEAD_SHARD_LOGITS", "1") == "1"
 _head_shard_peer = None
 _draft_shard_top1_seen = set()
+# SGLANG_Q38_VERIFY_BF16_TOPK (default off): a target verify returns its BF16 logits without the FP32 copy;
+# run_eagle_verify widens them (exactly) unless the batch takes LOGIT_TOPK's compact branch, whose top-k reads
+# BF16 directly with the same ids and values (Q1).
+_VERIFY_BF16_TOPK = os.environ.get("SGLANG_Q38_VERIFY_BF16_TOPK", "0") == "1"
+
 
 def _get_head_shard_peer(dim: int, vocab: int):
     """One peer buffer set per process (target and draft heads share it; calls are serial).
@@ -1440,6 +1445,15 @@ class LogitsProcessor(nn.Module):
             and logits.is_cuda
             and logits.dtype in (torch.float16, torch.bfloat16)
         )
+        if (
+            _VERIFY_BF16_TOPK
+            and logits_metadata.forward_mode.is_target_verify()
+            and not logits_metadata.extend_return_logprob
+            and logits.dtype == torch.bfloat16
+            and not self.final_logit_softcapping
+            and self.logit_scale is None
+        ):
+            return logits[:, : self.vocab_size] if logits.shape[-1] > self.vocab_size else logits
         logits = self._copy_logits_to_buffer(
             logits,
             logits_metadata,

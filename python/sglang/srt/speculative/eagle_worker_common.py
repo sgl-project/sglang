@@ -15,6 +15,7 @@ from sglang.kernels.ops.speculative.eagle import (
     prepare_verify_commit_outputs,
 )
 from sglang.srt.environ import envs
+from sglang.srt.layers.logits_processor import _VERIFY_BF16_TOPK
 from sglang.srt.layers.logprob_processor import compute_spec_logprobs
 from sglang.srt.managers.utils import GenerationBatchResult
 from sglang.srt.mem_cache.deepseek_v4_memory_pool import DeepSeekV4TokenToKVPool
@@ -32,6 +33,7 @@ from sglang.srt.speculative.eagle_utils import (
     build_tree_kernel_efficient,
     eagle_prepare_for_verify,
     eagle_sample,
+    widen_bf16_verify_logits,
 )
 from sglang.srt.speculative.spec_utils import (
     GrammarTree,
@@ -745,6 +747,8 @@ def run_eagle_verify(
     if after_target_forward is not None and not batch.forward_mode.is_idle():
         # SGLANG_Q38_EAGER_EH: work that only needs the verify outputs, queued before the sampling tail
         after_target_forward(logits_output)
+    if _VERIFY_BF16_TOPK:
+        widen_bf16_verify_logits(batch, logits_output, uno_target_max_top_k)
 
     kvcache = token_to_kv_pool_allocator.get_kvcache()
     clears_c128 = isinstance(kvcache, DeepSeekV4TokenToKVPool)
