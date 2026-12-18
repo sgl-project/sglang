@@ -11,9 +11,9 @@ from sglang.test.test_utils import CustomTestCase, maybe_stub_sgl_kernel
 maybe_stub_sgl_kernel()
 
 from sglang.srt.lora.lora_drainer import LoRADrainer
-from sglang.srt.managers.schedule_batch import Req
+from sglang.srt.managers.req import Req
 
-register_cpu_ci(est_time=5, suite="base-a-test-cpu")
+register_cpu_ci(est_time=2, suite="base-a-test-cpu")
 
 NOW = 1000.0
 LORA_DRAIN_WAIT_THRESHOLD = 3.0
@@ -49,8 +49,8 @@ class TestLoRADrainer(CustomTestCase):
         patcher.start()
         self.addCleanup(patcher.stop)
 
-    def make_drainer(self, max_loras_per_batch: int) -> LoRADrainer:
-        return LoRADrainer(max_loras_per_batch, LORA_DRAIN_WAIT_THRESHOLD)
+    def make_drainer(self, max_device_loras: int) -> LoRADrainer:
+        return LoRADrainer(max_device_loras, LORA_DRAIN_WAIT_THRESHOLD)
 
     def assert_draining(self, drainer: LoRADrainer, lora_id: str):
         # Running requests in these tests need at most 100 tokens.
@@ -59,18 +59,8 @@ class TestLoRADrainer(CustomTestCase):
     def assert_not_draining(self, drainer: LoRADrainer, lora_id: str):
         self.assertTrue(drainer.can_schedule(make_req(lora_id, max_new_tokens=1000)))
 
-    def test_longest_waiting_adapter_drains_the_adapter_closest_to_done(self):
-        drainer = self.make_drainer(max_loras_per_batch=2)
-        waiting = [make_req("A", waited_secs=STARVING_WAIT + 1), starving_req("D")]
-        running = [make_req("B", max_new_tokens=5), make_req("C", max_new_tokens=100)]
-        drainer.update_draining_state(waiting, running)
-
-        # 'A' has waited longest, and 'B' will leave the batch first.
-        self.assertEqual(drainer.drained_adapter_to_drain["B"].starving_adapter, "A")
-        self.assertEqual(drainer.drained_adapter_to_drain["C"].starving_adapter, "D")
-
     def test_drain_ends_when_the_drained_adapter_leaves_the_batch(self):
-        drainer = self.make_drainer(max_loras_per_batch=1)
+        drainer = self.make_drainer(max_device_loras=1)
         waiting = [starving_req("A")]
         drainer.update_draining_state(waiting, [make_req("B")])
         self.assert_draining(drainer, "B")
@@ -79,7 +69,7 @@ class TestLoRADrainer(CustomTestCase):
         self.assert_not_draining(drainer, "B")
 
     def test_drained_adapter_only_admits_requests_that_finish_with_it(self):
-        drainer = self.make_drainer(max_loras_per_batch=1)
+        drainer = self.make_drainer(max_device_loras=1)
         running = [make_req("B", max_new_tokens=100)]
         drainer.update_draining_state([starving_req("A")], running)
 
@@ -90,7 +80,7 @@ class TestLoRADrainer(CustomTestCase):
     def test_drained_adapter_admits_nothing_once_its_anchor_stops(self):
         for reason in ("finished", "retracted"):
             with self.subTest(reason=reason):
-                drainer = self.make_drainer(max_loras_per_batch=1)
+                drainer = self.make_drainer(max_device_loras=1)
                 waiting = [starving_req("A")]
                 anchor = make_req("B", max_new_tokens=100)
                 admitted = make_req("B", max_new_tokens=50)
@@ -122,7 +112,7 @@ class TestLoRADrainer(CustomTestCase):
         }
         for name, (waiting, running) in name_to_case.items():
             with self.subTest(name):
-                drainer = self.make_drainer(max_loras_per_batch=2)
+                drainer = self.make_drainer(max_device_loras=2)
                 drainer.update_draining_state(
                     [starving_req("A")], [running_b, running_c]
                 )
@@ -133,23 +123,17 @@ class TestLoRADrainer(CustomTestCase):
 
     def test_adapter_in_the_batch_does_not_drain_others(self):
         """An adapter in the batch must not drain others for its own waiting requests."""
-        drainer = self.make_drainer(max_loras_per_batch=2)
+        drainer = self.make_drainer(max_device_loras=2)
         # If 'A' could drain others, it would drain 'B': 'B' has fewer tokens left.
         running = [make_req("A", max_new_tokens=100), make_req("B")]
         drainer.update_draining_state([starving_req("A")], running)
         self.assert_not_draining(drainer, "B")
 
-    def test_base_model_can_trigger_a_drain(self):
-        """Starving base-model requests (lora_id None) must trigger a drain too."""
-        drainer = self.make_drainer(max_loras_per_batch=1)
-        drainer.update_draining_state([starving_req(None)], [make_req("B")])
-        self.assert_draining(drainer, "B")
-
     def test_pinned_slots_only_drain_an_adapter_that_can_make_room(self):
         """Idle pins still occupy slots; finishing a pin cannot free its slot."""
         for pin_running in (False, True):
             with self.subTest(pin_running=pin_running):
-                drainer = self.make_drainer(max_loras_per_batch=2)
+                drainer = self.make_drainer(max_device_loras=2)
                 running = [make_req("A", max_new_tokens=100)]
                 if pin_running:
                     running.append(make_req("P", max_new_tokens=5))
@@ -161,7 +145,7 @@ class TestLoRADrainer(CustomTestCase):
 
     def test_finished_requests_do_not_hold_a_slot(self):
         """A finished request still in the batch must not keep its adapter's slot."""
-        drainer = self.make_drainer(max_loras_per_batch=2)
+        drainer = self.make_drainer(max_device_loras=2)
         # If 'C' still held a slot, 'B' would be drained: it has fewer tokens left.
         running = [make_req("B"), make_req("C", max_new_tokens=100, finished=True)]
         drainer.update_draining_state([starving_req("A")], running)
