@@ -2,8 +2,8 @@
 
 from sglang.kernels import spec
 from sglang.kernels.fused_op import register_cuda_fused_op
-from sglang.kernels.registry import register_op
-from sglang.kernels.spec import CapabilityRequirement, KernelBackend
+from sglang.kernels.registry import register_kernel, register_op
+from sglang.kernels.spec import CapabilityRequirement, KernelBackend, KernelSpec
 
 # Triton / TileLang kernels migrated from srt/layers top-level strays
 # (RFC #29630, Phase 2.5); registered for inventory.
