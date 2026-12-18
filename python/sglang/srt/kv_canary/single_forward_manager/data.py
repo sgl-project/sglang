@@ -1,7 +1,6 @@
 from __future__ import annotations
 
-import math
-from dataclasses import dataclass, replace
+from dataclasses import replace
 
 import msgspec
 import torch
@@ -21,6 +20,7 @@ class ForwardWorkspace(msgspec.Struct, frozen=True, kw_only=True):
     verify_plans: tuple[VerifyPlan, ...]
     write_plans: tuple[WritePlan, ...]
     observations: torch.Tensor
+    saved_inputs: torch.Tensor
     # Per band, the label row of each new token, as the plan resolves it before
     # the forward; the head and the tail both write these rows.
     write_rows: tuple[torch.Tensor, ...]
@@ -35,7 +35,7 @@ class ForwardWorkspace(msgspec.Struct, frozen=True, kw_only=True):
         cls,
         *,
         num_bands: int,
-        verify_capacity: int,
+        verify_capacity: int | tuple[int, ...],
         history: torch.Tensor | None = None,
         token_shifts: tuple[int, ...] | None = None,
         write_req_capacity: int,
@@ -51,7 +51,9 @@ class ForwardWorkspace(msgspec.Struct, frozen=True, kw_only=True):
         return cls(
             verify_plans=tuple(
                 VerifyPlan.for_forward(
-                    capacity=verify_capacity,
+                    capacity=verify_capacity
+                    if isinstance(verify_capacity, int)
+                    else verify_capacity[i],
                     lanes=write_req_capacity,
                     history=history,
                     history_offsets=plan_input.history_offsets,
@@ -60,6 +62,9 @@ class ForwardWorkspace(msgspec.Struct, frozen=True, kw_only=True):
                 for i in range(num_bands)
             ),
             observations=observations,
+            saved_inputs=torch.empty(
+                (2, write_entry_capacity), device=device, dtype=torch.int64
+            ),
             write_plans=tuple(
                 replace(
                     WritePlan.allocate(
@@ -98,77 +103,7 @@ class ForwardWorkspace(msgspec.Struct, frozen=True, kw_only=True):
             * (WritePlan.allocation_bytes(write_req_capacity) + 16 * write_req_capacity)
             + num_bands * write_entry_capacity * torch.int64.itemsize
             + write_req_capacity * torch.int64.itemsize
+            + 2 * write_entry_capacity * torch.int64.itemsize
             + ExpectedInputs.allocation_bytes(write_entry_capacity)
             + PlanInput.allocation_bytes(write_req_capacity)
         )
-
-
-@dataclass(frozen=True, slots=True, kw_only=True)
-class PostOpsInsideGraphOutputBuffer:
-    verify_plan_enable: torch.Tensor
-    kernel_run_counters: torch.Tensor
-    slot_run_counters: torch.Tensor
-    violation_write_index: torch.Tensor
-    swa_verify_total_count: torch.Tensor | None
-
-    @classmethod
-    def allocate(
-        cls,
-        *,
-        num_kernel_tags: int,
-        num_slot_tags: int,
-        swa_verify_total_count_shape: tuple[int, ...] | None,
-        device: torch.device,
-    ) -> PostOpsInsideGraphOutputBuffer:
-        return cls(
-            verify_plan_enable=torch.zeros(1, dtype=torch.int32, device=device),
-            kernel_run_counters=torch.zeros(
-                num_kernel_tags, dtype=torch.int64, device=device
-            ),
-            slot_run_counters=torch.zeros(
-                num_slot_tags, dtype=torch.int64, device=device
-            ),
-            violation_write_index=torch.zeros(1, dtype=torch.int32, device=device),
-            swa_verify_total_count=(
-                None
-                if swa_verify_total_count_shape is None
-                else torch.zeros(
-                    swa_verify_total_count_shape, dtype=torch.int32, device=device
-                )
-            ),
-        )
-
-    @staticmethod
-    def allocation_bytes(
-        *,
-        num_kernel_tags: int,
-        num_slot_tags: int,
-        swa_verify_total_count_shape: tuple[int, ...] | None,
-    ) -> int:
-        """The device bytes `allocate` takes for these sizes."""
-        int32, int64 = torch.int32.itemsize, torch.int64.itemsize
-        swa = (
-            0
-            if swa_verify_total_count_shape is None
-            else math.prod(swa_verify_total_count_shape) * int32
-        )
-        return 2 * int32 + (num_kernel_tags + num_slot_tags) * int64 + swa
-
-    def copy_from(
-        self,
-        *,
-        verify_plan_enable: torch.Tensor,
-        kernel_run_counters: torch.Tensor,
-        slot_run_counters: torch.Tensor,
-        violation_write_index: torch.Tensor,
-        swa_verify_total_count: torch.Tensor | None,
-    ) -> None:
-        self.verify_plan_enable.copy_(verify_plan_enable)
-        self.kernel_run_counters.copy_(kernel_run_counters)
-        self.slot_run_counters.copy_(slot_run_counters)
-        self.violation_write_index.copy_(violation_write_index)
-        assert (self.swa_verify_total_count is not None) == (
-            swa_verify_total_count is not None
-        )
-        if self.swa_verify_total_count is not None:
-            self.swa_verify_total_count.copy_(swa_verify_total_count)

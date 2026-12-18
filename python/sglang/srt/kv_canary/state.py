@@ -41,7 +41,13 @@ class ViolationLog:
     violation_write_index: torch.Tensor
 
     @classmethod
-    def allocate(cls, *, ring_capacity: int, device: torch.device) -> ViolationLog:
+    def allocate(
+        cls,
+        *,
+        ring_capacity: int,
+        device: torch.device,
+        violation_write_index: torch.Tensor | None = None,
+    ) -> ViolationLog:
         if ring_capacity <= 0:
             raise ValueError(
                 f"kv-canary: ViolationLog ring_capacity must be positive, got {ring_capacity}"
@@ -50,7 +56,11 @@ class ViolationLog:
             violation_ring=torch.zeros(
                 ring_capacity, VIOLATION_FIELDS, dtype=torch.int64, device=device
             ),
-            violation_write_index=torch.zeros(1, dtype=torch.int32, device=device),
+            violation_write_index=(
+                torch.zeros(1, dtype=torch.int32, device=device)
+                if violation_write_index is None
+                else violation_write_index
+            ),
         )
 
 
@@ -95,13 +105,16 @@ class CanaryDeviceState:
         num_tags: int,
         req_to_token_alloc_size: Optional[int] = None,
         req_to_token_row_width: Optional[int] = None,
+        violation_write_index: torch.Tensor | None = None,
     ) -> CanaryDeviceState:
         if num_tags <= 0:
             raise ValueError(
                 f"kv-canary: CanaryDeviceState num_tags must be positive, got {num_tags}"
             )
         violation_log = ViolationLog.allocate(
-            ring_capacity=config.ring_capacity, device=device
+            ring_capacity=config.ring_capacity,
+            device=device,
+            violation_write_index=violation_write_index,
         )
         kernel_run_counters = torch.zeros(num_tags, dtype=torch.int64, device=device)
         slot_run_counters = torch.zeros(num_tags, dtype=torch.int64, device=device)
@@ -125,4 +138,26 @@ class CanaryDeviceState:
             slot_run_counters=slot_run_counters,
             enable_chain_position_assert=enable_chain_position_assert,
             history=history,
+        )
+
+    @staticmethod
+    def allocation_bytes(
+        *,
+        config: CanaryConfig,
+        num_tags: int,
+        req_to_token_alloc_size: int,
+        req_to_token_row_width: int,
+    ) -> int:
+        """What ``allocate`` takes with these arguments."""
+        expected_tokens = (
+            req_to_token_alloc_size * req_to_token_row_width * torch.int64.itemsize
+            if config.enable_verify_token_assert
+            else 0
+        )
+        return (
+            config.ring_capacity * VIOLATION_FIELDS * torch.int64.itemsize
+            + torch.int32.itemsize
+            + 2 * num_tags * torch.int64.itemsize
+            + torch.int32.itemsize
+            + expected_tokens
         )

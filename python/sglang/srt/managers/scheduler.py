@@ -758,10 +758,24 @@ class Scheduler(
         self.emit_metrics_constants()
 
         self._prefix_checker = None
+        self._canary_managers = ()
         if (c := self.tp_worker.model_runner.canary_manager) is not None:
             from sglang.srt.kv_canary.prefix import PrefixChecker
 
             c.attach_radix_cache(self.tree_cache)
+            drafts = (
+                self.draft_worker._draft_model_runners()
+                if self.draft_worker is not None
+                else ()
+            )
+            self._canary_managers = (
+                c,
+                *(
+                    runner.canary_manager
+                    for runner in drafts
+                    if runner.canary_manager is not None
+                ),
+            )
             if self.is_generation:
                 self._prefix_checker = PrefixChecker(
                     c, (get_parallel().pp_rank, get_parallel().tp_rank)
@@ -6945,6 +6959,11 @@ class Scheduler(
         # O(queue) get_loads for both sinks; the fully-idle publish runs
         # post-flush below.
         fully_idle = self.is_fully_idle()
+        if fully_idle:
+            if getattr(self, "_prefix_checker", None) is not None:
+                self._prefix_checker.drain()
+            for manager in getattr(self, "_canary_managers", ()):
+                manager.drain()
         if not fully_idle:
             self.metrics_reporter.record_scheduler_active(time.monotonic_ns())
             now = time.monotonic()

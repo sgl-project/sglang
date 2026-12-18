@@ -2292,6 +2292,12 @@ def post_capture_kv_sizing_planned(server_args: Any) -> bool:
         return False
     if cfg.device != "cuda":
         return False
+    # The KV canary checks every forward once its runner is initialized, and
+    # the post-capture probe runs real forwards after that; its labels and
+    # verify workspace are sized beside a pool sized before capture
+    # (`size_pool_beside_canary`). Keep pre-capture sizing while it is on.
+    if cfg.kv_canary != "none":
+        return False
     if cfg.dcp_size != 1 and not cfg.enable_unified_memory:
         return False
     if (

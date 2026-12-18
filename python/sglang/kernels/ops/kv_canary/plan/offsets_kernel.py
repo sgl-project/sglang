@@ -112,7 +112,7 @@ def launch_plan_offsets_kernel(
         table_len,
         int(id_table_unit),
         int(num_label_rows),
-        BS_BLOCK=_PLAN_BS_BLOCK_SIZE,
+        BS_BLOCK=triton.next_power_of_2(max(1, bs)),
         SWA_WINDOW=int(swa_window_size),
         HAS_ID_TABLE=has_id_table,
         WRITE_OFFSETS_LEN=write_offsets_len,
@@ -499,3 +499,49 @@ def _plan_write_offsets(
     )
 
     tl.store(out_write_num_valid_reqs_ptr, tl.full((), bs, tl.int32))
+
+
+@triton.jit
+def _snapshot_decode_kernel(
+    req,
+    ids,
+    positions,
+    plan_req,
+    prefix,
+    extend,
+    saved_ids,
+    saved_pos,
+    bs,
+    capacity,
+    BLOCK: tl.constexpr,
+):
+    i = tl.program_id(0) * BLOCK + tl.arange(0, BLOCK)
+    live = i < bs
+    row = tl.load(req + i, mask=live, other=0)
+    pos = tl.load(positions + i, mask=live, other=0)
+    token = tl.load(ids + i, mask=live, other=0)
+    tl.store(plan_req + i, row, mask=i < capacity)
+    tl.store(prefix + i, pos, mask=i < capacity)
+    tl.store(extend + i, live.to(tl.int64), mask=i < capacity)
+    tl.store(saved_ids + i, token, mask=live)
+    tl.store(saved_pos + i, pos, mask=live)
+
+
+def snapshot_decode(
+    req, ids, positions, plan_req, prefix, extend, saved_ids, saved_pos
+):
+    """Copy a dense decode batch once. Position doubles as the prefix length."""
+    capacity = plan_req.numel()
+    _snapshot_decode_kernel[(triton.cdiv(capacity, 256),)](
+        req,
+        ids,
+        positions,
+        plan_req,
+        prefix,
+        extend,
+        saved_ids,
+        saved_pos,
+        req.numel(),
+        capacity,
+        BLOCK=256,
+    )

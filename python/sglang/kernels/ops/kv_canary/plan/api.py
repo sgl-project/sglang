@@ -179,7 +179,8 @@ def launch_canary_plan_kernels(
             f"verify_plan_out.verify_slot_indices.shape[0]={plan_verify_capacity}"
         )
 
-    write_plan_out.write_offsets.zero_()
+    if write_plan_out.write_offsets.shape[0] > bs + 1:
+        write_plan_out.write_offsets[bs + 1 :].zero_()
 
     launch_plan_offsets_kernel(
         req_pool_indices=req_pool_indices,

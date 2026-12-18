@@ -9,6 +9,7 @@ from sglang.kernels.ops.kv_canary.consts import (
     RealKvHashMode,
 )
 from sglang.kernels.ops.kv_canary.plan import launch_canary_plan_kernels
+from sglang.kernels.ops.kv_canary.plan.offsets_kernel import snapshot_decode
 from sglang.kernels.ops.kv_canary.verify import (
     CanaryLaunchTag,
     VerifyPlan,
@@ -39,12 +40,59 @@ class ForwardInputs(msgspec.Struct, frozen=True, kw_only=True):
     out_cache_loc: torch.Tensor
 
 
-def forward_inputs(forward_batch: ForwardBatch) -> ForwardInputs:
+def forward_inputs(
+    forward_batch: ForwardBatch,
+    saved_inputs: torch.Tensor | None = None,
+    plan: PlanInput | None = None,
+) -> ForwardInputs:
+    """Save the original tokens and positions, filling the plan when requested."""
+    if plan is not None:
+        req, ids, pos = (
+            forward_batch.req_pool_indices,
+            forward_batch.input_ids,
+            forward_batch.positions,
+        )
+        n = req.numel()
+        # One graph node for the small copies and padding clears. The general
+        # path also handles staged batches with unequal token and row counts.
+        if (
+            forward_batch.forward_mode.is_decode()
+            and saved_inputs is not None
+            and req.is_cuda
+            and 0 < n <= min(plan.req_pool_indices.numel(), saved_inputs.shape[1])
+            and all(
+                x is not None
+                and x.shape == (n,)
+                and x.is_contiguous()
+                and x.device == req.device
+                and x.dtype in _BOUNDARY_INT_DTYPES
+                for x in (req, ids, pos)
+            )
+        ):
+            tokens, positions = saved_inputs[0, :n], saved_inputs[1, :n]
+            snapshot_decode(
+                req,
+                ids,
+                pos,
+                plan.req_pool_indices,
+                plan.prefix_lens,
+                plan.extend_seq_lens,
+                tokens,
+                positions,
+            )
+            return ForwardInputs(
+                input_ids=tokens,
+                positions=positions,
+                out_cache_loc=_canonicalize_boundary_int64(
+                    forward_batch.out_cache_loc, _OUT_LOC
+                ),
+            )
+        plan.fill_from_forward_batch(forward_batch=forward_batch)
     return ForwardInputs(
         # Copies: a forward may rewrite them in place (multimodal placeholder
         # ids, Gemma's positions), and the tail checks what the head stamped.
-        input_ids=_snapshot_int64(forward_batch.input_ids, _INPUT_IDS),
-        positions=_snapshot_int64(forward_batch.positions, _POSITIONS),
+        input_ids=_snapshot_int64(forward_batch.input_ids, _INPUT_IDS, saved_inputs, 0),
+        positions=_snapshot_int64(forward_batch.positions, _POSITIONS, saved_inputs, 1),
         out_cache_loc=_canonicalize_boundary_int64(
             forward_batch.out_cache_loc, _OUT_LOC
         ),
@@ -162,13 +210,17 @@ def launch_endpoints_sweep(
         )
 
 
-def _snapshot_int64(tensor: torch.Tensor | None, name: str) -> torch.Tensor | None:
+def _snapshot_int64(
+    tensor: torch.Tensor | None, name: str, saved: torch.Tensor | None, index: int
+) -> torch.Tensor | None:
     if tensor is None:
         return None
     _require_boundary_int_dtype(tensor, name)
-    return tensor.to(
-        dtype=torch.int64, memory_format=torch.contiguous_format, copy=True
-    )
+    if saved is None:
+        return tensor.to(
+            dtype=torch.int64, memory_format=torch.contiguous_format, copy=True
+        )
+    return saved[index, : tensor.numel()].copy_(tensor)
 
 
 def _canonicalize_boundary_int64(

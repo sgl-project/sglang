@@ -112,6 +112,32 @@ class TestSelfUnitPlanInput(CustomTestCase):
         self.assertEqual(plan.prefix_lens[:3].tolist(), [3, 6, 0])
         self.assertEqual(plan.extend_seq_lens[:3].tolist(), [1, 1, 1])
 
+    def test_decode_snapshot_matches_plan_with_tail_padding(self):
+        from sglang.srt.kv_canary.runner.kernel_launcher import forward_inputs
+
+        plan = PlanInput.allocate(bs_capacity=257, device=self.device)
+        saved = torch.empty((2, 5), dtype=torch.int64, device=self.device)
+        for dtype in (torch.int32, torch.int64):
+            fb = make_forward_batch(self.device, is_extend=False)
+            fb.input_ids = torch.tensor([7, 8], dtype=dtype, device=self.device)
+            fb.positions = fb.positions.to(dtype)
+            expected = PlanInput.allocate(bs_capacity=257, device=self.device)
+            expected.fill_from_forward_batch(forward_batch=fb)
+            for x in (plan.req_pool_indices, plan.prefix_lens, plan.extend_seq_lens):
+                x.fill_(-777)
+            plan.history_offsets.fill_(11)
+            snapshot = forward_inputs(fb, saved, plan)
+            fb.positions.zero_()
+            fb.input_ids.zero_()
+            fb.req_pool_indices.zero_()
+            self.assertEqual(snapshot.input_ids.tolist(), [7, 8])
+            self.assertEqual(
+                snapshot.positions.tolist(), expected.prefix_lens[:2].tolist()
+            )
+            for key in ("prefix_lens", "extend_seq_lens", "req_pool_indices"):
+                self.assertTrue(torch.equal(getattr(plan, key), getattr(expected, key)))
+            self.assertTrue(torch.all(plan.history_offsets == 11))
+
     def test_replay_fill_preserves_live_history(self):
         plan = _make_static_plan_input(bs_capacity=4, device=self.device)
         plan.history_offsets.copy_(torch.tensor([0, 7, 16, 16, 16], device=self.device))
