@@ -168,8 +168,9 @@ class _SharedMemory:
         return allocator.prealloc_shortfall(demand)
 
     def admit_preallocation(self, tree_cache, allocator, admission, take, **budgets):
-        # The caller's prefill budget admitted it (`ChainPrefillBudget.admits`).
-        return self.reclaim_for_prealloc(tree_cache, allocator, take) is None
+        raise TypeError(
+            "Shared memory requires ChainPrefillBudget.admits before reclaim_for_prealloc"
+        )
 
     def reclaim_for_load_back(self, tree_cache, allocator, demand):
         return self.reclaim_for_prealloc(tree_cache, allocator, demand)
@@ -248,9 +249,11 @@ def admit_preallocation(
     full_budget_tokens: int,
     window_budget_tokens: Optional[Mapping[str, int]] = None,
 ) -> bool:
-    """Whether a decode-node preallocation is admitted (``admission``, crediting
-    what the cache could evict) and its rows (``take``) can be taken now; an
-    admission that credits eviction reclaims before the take."""
+    """Check ``admission`` against separate pool budgets and reclaim for ``take``.
+
+    Shared pools must admit on their prefill budget first, then call
+    ``reclaim_for_prealloc`` for the rows to take.
+    """
     return discipline(allocator).admit_preallocation(
         tree_cache,
         allocator,

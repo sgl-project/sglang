@@ -415,6 +415,38 @@ class TestAdmissionBudgetHoldsTheScalarReservations(CustomTestCase):
                         break
         self.assertEqual(verdicts, {True, False})
 
+    def test_shared_preallocation_requires_budget_admission(self):
+        """An eight-row take used to bypass a reservation that could not fit
+        when passed directly to the scalar admission API on shared memory."""
+        from sglang.srt.mem_cache.capacity import (
+            admit_preallocation,
+            create_prefill_budget,
+        )
+
+        storage = _storage(windows=(8,))
+        allocator = storage.allocator
+        tree = _tree_cache()
+        q = _decode_queue(storage, tail_prealloc=True, tree_cache=tree)
+        req = SimpleNamespace(origin_input_ids=[0] * 8, output_ids=[], kv=ReqKvInfo())
+        (window,) = allocator.window_pool_names()
+        take = KVDemand(8, {window: 8})
+        admission = KVDemand(512, {window: 8})
+        budget = create_prefill_budget(allocator, tree)
+        self.assertTrue(q._admit_preallocation(req, take, state_slots=0, budget=budget))
+        self.assertFalse(
+            q._admit_preallocation(req, admission, state_slots=0, budget=budget)
+        )
+        with self.assertRaisesRegex(TypeError, "reclaim_for_prealloc"):
+            admit_preallocation(
+                tree,
+                allocator,
+                admission,
+                take,
+                evictable=evictable_by_sub_pool(tree, allocator),
+                full_budget_tokens=0,
+                window_budget_tokens={window: 0},
+            )
+
     def test_resume_admits_the_same_requests(self):
         """Each resume is priced beside what the scalar budgets, recomputed
         after every take, held for the requests resumed before it."""

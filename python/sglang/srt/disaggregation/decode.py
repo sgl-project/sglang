@@ -128,7 +128,12 @@ from sglang.srt.mem_cache.base_prefix_cache import (
     evictable_by_sub_pool,
     window_sub_pool_of,
 )
-from sglang.srt.mem_cache.capacity import capacity_decision, create_prefill_budget
+from sglang.srt.mem_cache.capacity import (
+    admit_preallocation,
+    capacity_decision,
+    create_prefill_budget,
+    reclaim_for_prealloc,
+)
 from sglang.srt.mem_cache.common import (
     RetractionBackup,
     finish_restore_kv_cache,
@@ -734,9 +739,8 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
         """Admit ``req``'s preallocation and make its rows takeable: the
         allocator reclaims whatever its admission credited. Over a shared
         memory, ``budget`` admits it (`_admission_budget`)."""
-        if self._admits_on_prefill_budget() and not self._prealloc_reservation_fits(
-            admission, budget=budget
-        ):
+        shared = self._admits_on_prefill_budget()
+        if shared and not self._prealloc_reservation_fits(admission, budget=budget):
             return False
         allocator = self.token_to_kv_pool_allocator
         full_len = pre_alloc_fill_len(req)
@@ -746,8 +750,8 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
             reserved=False,
             state_slots=state_slots,
         )
-        from sglang.srt.mem_cache.capacity import admit_preallocation
-
+        if shared:
+            return reclaim_for_prealloc(self.tree_cache, allocator, take) is None
         return admit_preallocation(
             self.tree_cache,
             allocator,
@@ -776,8 +780,6 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
     def _reclaim_prealloc_capacity(
         self, demand: KVDemand, req_id: str
     ) -> Optional[str]:
-        from sglang.srt.mem_cache.capacity import reclaim_for_prealloc
-
         shortfall = reclaim_for_prealloc(
             self.tree_cache, self.token_to_kv_pool_allocator, demand
         )
@@ -1842,8 +1844,6 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
         if uses_swa_reservation:
             retractable_window_tokens = self._running_window_retractable_tokens()
         reserved_restore_tokens = self._hicache_pending_restore_tokens()
-        # Over a shared memory, rebuilt where the scalar budgets are recomputed
-        # (their full side reads no pool state, so it is not after a match).
         admission_budget = partial(
             self._admission_budget,
             count_retracted=True,
@@ -2007,9 +2007,8 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
                 required_alloc_tokens = self._required_alloc_tokens(
                     fill_len=fill_len, prefix_len=prefix_len
                 )
-                # Matching may lock previously-evictable radix pages, so refresh
-                # the admission budget against the post-lock pool state before we
-                # decide whether this request still fits.
+                # A match can change evictable rows. The shared budget reads
+                # them at admission, but tail reservations use them at build time.
                 if budget is not None:
                     if uses_swa_tail_prealloc:
                         budget = admission_budget(
