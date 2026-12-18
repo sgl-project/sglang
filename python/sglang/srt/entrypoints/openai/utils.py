@@ -13,6 +13,7 @@ from sglang.srt.entrypoints.openai.protocol import (
     SpecTokensDetails,
     StreamOptions,
 )
+from sglang.srt.tokenizer.byte_level import _build_byte_decoder
 
 logger = logging.getLogger(__name__)
 
@@ -26,23 +27,6 @@ _BYTE_DECODER: dict[str, int] = {}
 # Tokenizer-level cache: once verified, we know whether *all* tokens from a
 # given tokenizer can safely use the byte decoder. Avoids per-token checks.
 _BYTE_LEVEL_VERDICTS: dict[int, bool] = {}
-
-
-def _build_byte_decoder() -> dict[str, int]:
-    bs = (
-        list(range(ord("!"), ord("~") + 1))
-        + list(range(ord(chr(0xA1)), ord(chr(0xAC)) + 1))
-        + list(range(ord(chr(0xAE)), ord(chr(0xFF)) + 1))
-    )
-    cs = bs[:]
-    n = 0
-    for b in range(2**8):
-        if b not in bs:
-            bs.append(b)
-            cs.append(2**8 + n)
-            n += 1
-    cs = [chr(c) for c in cs]
-    return dict(zip(cs, bs))
 
 
 def _is_byte_level_decoder(decoder) -> bool:
