@@ -585,6 +585,15 @@ class TestCliGuide(CustomTestCase):
                     _launch_argv(command_argv(recipe["command"])),
                 )
 
+    def test_a40_detection_excludes_vgpu_profiles(self):
+        """A vGPU can have less memory than the verified A40 recipe needs."""
+        for device, expected in (
+            ("NVIDIA A40", ("a40",)),
+            ("NVIDIA A40-4Q", ()),
+        ):
+            with self.subTest(device=device):
+                self.assertEqual(interactive._hardware_ids(device), expected)
+
     def test_dry_run_prints_without_launching(self):
         recipe = _recipe(QWEN, "h200", "low-latency")
         for answers in (None, []):

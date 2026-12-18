@@ -285,6 +285,9 @@ def _hardware_ids(device_name: str | None) -> tuple[str, ...]:
         if name == "A100":
             if _A100_80GB_RE.search(upper) and not _MIG_RE.search(upper):
                 return hardware
+        elif name == "NVIDIA A40":
+            if upper == name:
+                return hardware
         elif name in upper:
             return hardware
     return ()
