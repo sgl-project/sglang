@@ -5589,6 +5589,72 @@ class DeepseekV4ForCausalLM(
                 self_attn.indexer.compressor.apply_ape_hotfix()
             self_attn.refresh_attn_sink_cache()
             layer.refresh_mhc_norm_weight_cache()
+        if (
+            os.environ.get("SGLANG_OPT_FOLD_STATIC_EPLB_INTO_GATE") == "1"
+            and not get_exec().moe.enable_eplb
+            and get_exec().moe.init_expert_location != "trivial"
+        ):
+            from sglang.srt.eplb.expert_location import (
+                get_global_expert_location_metadata,
+            )
+
+            meta = get_global_expert_location_metadata()
+            if (
+                meta is not None
+                and meta.num_physical_experts == meta.num_logical_experts
+            ):
+                folded_layers = getattr(meta, "_folded_gate_layers", None)
+                if folded_layers is None:
+                    folded_layers = set()
+                    meta._folded_gate_layers = folded_layers
+                for layer_id in range(self.model.start_layer, self.model.end_layer):
+                    if layer_id in folded_layers:
+                        continue
+                    mlp = getattr(self.model.layers[layer_id], "mlp", None)
+                    gate = getattr(mlp, "gate", None)
+                    topk_cfg = getattr(getattr(mlp, "topk", None), "topk_config", None)
+                    if (
+                        gate is None
+                        or topk_cfg is None
+                        or getattr(topk_cfg, "use_grouped_topk", True)
+                        or gate.weight.shape[0] != meta.num_logical_experts
+                    ):
+                        continue
+                    perm_cpu = meta.physical_to_logical_map_cpu[layer_id].tolist()
+                    if sorted(perm_cpu) != list(range(meta.num_logical_experts)):
+                        raise ValueError(
+                            f"Layer {layer_id} physical_to_logical_map is not a 1-to-1 permutation"
+                        )
+                    perm = meta.physical_to_logical_map[layer_id].to(
+                        device=gate.weight.device, dtype=torch.long
+                    )
+                    with torch.no_grad():
+                        gate.weight.data.copy_(gate.weight.data.index_select(0, perm))
+                        if getattr(gate, "e_score_correction_bias", None) is not None:
+                            gate.e_score_correction_bias.data.copy_(
+                                gate.e_score_correction_bias.data.index_select(
+                                    0, perm.to(device=gate.e_score_correction_bias.device)
+                                )
+                            )
+                        if (
+                            getattr(gate, "e_score_correction_bias_vl", None)
+                            is not None
+                        ):
+                            gate.e_score_correction_bias_vl.data.copy_(
+                                gate.e_score_correction_bias_vl.data.index_select(
+                                    0,
+                                    perm.to(
+                                        device=gate.e_score_correction_bias_vl.device
+                                    ),
+                                )
+                            )
+                    topk_cfg._correction_bias_dtype_cache = None
+                    topk_cfg._correction_bias_cache_key = None
+                    folded_layers.add(layer_id)
+                logger.info(
+                    "Folded static 1-to-1 EPLB permutation into MoEGate on %d layers",
+                    len(folded_layers),
+                )
         layers = self.model.layers
         for i, layer in enumerate(layers):
             if isinstance(layer, DeepseekV4PlatformDecoderLayer):
