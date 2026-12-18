@@ -53,7 +53,7 @@ from sglang.srt.hardware_backend.npu.sparsity_driven_kv_offload.config import (
     get_sparse_kv_offload_mode,
     get_sparsity_driven_kv_offload_sparse_context_len,
 )
-from sglang.srt.hardware_backend.npu.utils import is_npu_arch35
+from sglang.srt.hardware_backend.npu.utils import is_npu_arch22, is_npu_arch35
 from sglang.srt.layers.attention.base_attn_backend import AttentionBackend
 from sglang.srt.layers.attention.dsa.dsa_token_shard import (
     dsa_token_shard_cumulative_key_lens,
@@ -582,6 +582,9 @@ class AscendAttnBackend(AttentionBackend):
                 model_runner.token_to_kv_pool.full_to_swa_index_mapping
             )
             self.sliding_window_size = model_runner.sliding_window_size
+            self.configured_sliding_window_size = (
+                model_runner.model_config.sliding_window_size
+            )
         self.use_sliding_window_kv_pool = (
             isinstance(self.token_to_kv_pool, SWAKVPool)
             and self.token_to_kv_pool.swa_layer_nums > 0
@@ -4767,23 +4770,40 @@ class AscendAttnBackend(AttentionBackend):
                         )
                     block_size = self.page_size
 
-                    if sinks is not None:
-                        mask = self.fia_mask
-                    else:
-                        max_model_len = block_tables.shape[-1] * block_size
-                        mask = self.ascend_attn_mask_builder.get_swa_mask(
-                            self.forward_metadata.seq_lens,
-                            max_model_len,
-                            layer.sliding_window_size,
-                        )
+                    pre_tokens = layer.sliding_window_size
+                    # A model window getter may already exclude the query token.
+                    if sinks is None and (
+                        pre_tokens != self.sliding_window_size
+                        or pre_tokens + 1 != self.configured_sliding_window_size
+                    ):
+                        pre_tokens -= 1
 
-                    attn_out, _ = fused_infer_attention_score_v2(
-                        q.view(
+                    use_swa_mask = layer.sliding_window_size != -1
+                    use_tnd = False
+                    if sinks is None and is_npu_arch22():
+                        # Single-query BSND reads the compressed band mask as
+                        # dense. Keep BSND only when all pages fit the window.
+                        use_swa_mask = (
+                            block_tables.shape[1] * block_size > pre_tokens + 1
+                        )
+                        use_tnd = use_swa_mask
+
+                    batch_size = len(self.forward_metadata.seq_lens)
+                    if use_tnd:
+                        query = q.view(-1, layer.tp_q_head_num, layer.qk_head_dim)
+                        # TND uses cumulative Q lengths even with paged KV.
+                        q_lens = list(range(1, batch_size + 1))
+                    else:
+                        query = q.view(
                             forward_batch.batch_size,
                             -1,
                             layer.tp_q_head_num,
                             layer.qk_head_dim,
-                        ),
+                        )
+                        q_lens = [1] * batch_size
+
+                    attn_out, _ = fused_infer_attention_score_v2(
+                        query,
                         k_cache.view(
                             -1, self.page_size, layer.tp_k_head_num * layer.qk_head_dim
                         ),
@@ -4792,15 +4812,15 @@ class AscendAttnBackend(AttentionBackend):
                         ),
                         num_query_heads=layer.tp_q_head_num,
                         num_key_value_heads=layer.tp_k_head_num,
-                        input_layout="BSND",
+                        input_layout="TND" if use_tnd else "BSND",
                         block_size=block_size,
-                        atten_mask=(mask if layer.sliding_window_size != -1 else None),
-                        sparse_mode=4 if layer.sliding_window_size != -1 else 0,
+                        atten_mask=self.fia_mask if use_swa_mask else None,
+                        sparse_mode=4 if use_swa_mask else 0,
                         softmax_scale=layer.scaling,
                         block_table=block_tables,
-                        actual_seq_qlen=[1] * len(self.forward_metadata.seq_lens),
+                        actual_seq_qlen=q_lens,
                         actual_seq_kvlen=actual_seq_len_kv,
-                        pre_tokens=layer.sliding_window_size,
+                        pre_tokens=pre_tokens,
                         next_tokens=0,
                         learnable_sink=sinks,
                     )
