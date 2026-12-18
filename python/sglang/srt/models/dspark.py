@@ -738,8 +738,6 @@ class DSparkDraftMixin:
     def _markov_w2_shard_base_logits_dtype(
         self, lm_head: nn.Module
     ) -> Optional[torch.dtype]:
-        """The base logits dtype for the W2 TP-shard gather; None falls back to
-        gathered base logits."""
         lm_vocab_size = int(lm_head.org_vocab_size)
         if not is_hip():
             # Unchanged off ROCm, where DSparkMiniMaxDraftModel shards: every
@@ -771,8 +769,8 @@ class DSparkDraftMixin:
     def _lm_head_logits_dtype(
         self, lm_head: nn.Module
     ) -> Tuple[Optional[torch.dtype], str]:
-        """The dtype project_through_lm_head returns for non-empty hidden rows, or
-        None and the reason it is not established."""
+        # project_through_lm_head's dtype for non-empty rows; None plus a reason
+        # when it is not established.
         route = _lm_head_route(
             lm_head,
             hidden_device=self.markov_head.markov_w1.weight.device,
@@ -789,10 +787,9 @@ class DSparkDraftMixin:
         return hidden_dtype, ""
 
     def _backbone_activation_dtype(self) -> Optional[torch.dtype]:
-        # forward() casts the embed_tokens output to layers[0].input_layernorm's
-        # dtype when they differ (configure_embed_dtype), so the backbone input
-        # runs in that norm's dtype, which stands in for the backbone output dtype.
-        # Without that norm nothing ties the embedding storage dtype to activations.
+        # forward() casts embeddings to layers[0].input_layernorm's dtype, which
+        # stands in for the backbone output dtype; without it nothing is established.
+        # getattr as in configure_embed_dtype: DSparkMiniMaxLayer has no input_layernorm.
         norm = getattr(self.layers[0], "input_layernorm", None) if self.layers else None
         return None if norm is None else norm.weight.dtype
 

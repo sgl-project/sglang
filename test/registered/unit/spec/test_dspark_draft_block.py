@@ -559,6 +559,27 @@ class TestDSparkDraftModelVocabParallelHip(CustomTestCase):
                 self.assertEqual(real_dtype, expected)
                 self.assertEqual(gather_dtypes, [expected])
 
+    def test_dense_lm_head_without_input_layernorm_shards_in_weight_dtype(self):
+        """A dense head's logits dtype is its weight's, so the missing draft
+        activation dtype must not block sharding."""
+        draft = self._make_stub_draft(
+            vocab_size=16,
+            hidden_size=16,
+            markov_dtype=torch.bfloat16,
+            with_input_layernorm=False,
+        )
+        lm_head = self._make_stub_lm_head(
+            rank=1,
+            tp_size=2,
+            org_vocab_size=16,
+            org_per_rank=8,
+            weight_dtype=torch.float16,
+            hidden_size=16,
+        )
+        # promote(fp16 weight, bf16 bias) = fp32.
+        self.assertEqual(self._attach(draft, lm_head), [torch.float32])
+        self.assertEqual(draft.markov_head.vocab_shard.width, 8)
+
     def test_fp8_lm_head_without_input_layernorm_falls_back(self):
         """Without layers[0].input_layernorm the embedding storage dtype says
         nothing about the hidden dtype the fp8 lm_head matmul returns."""
