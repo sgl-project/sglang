@@ -20,6 +20,7 @@ if TYPE_CHECKING:
 _SUPPORTED_INPUT_DTYPES = (torch.bfloat16, torch.float16, torch.float32)
 _SUPPORTED_OUTPUT_DTYPES = (torch.float8_e4m3fn, torch.int8)
 _SUPPORTED_GROUP_SIZES = (16, 32, 64, 128, 256)
+_V2_SUPPORTED_GROUP_SIZES = (16, 32, 64, 128)
 
 
 @cache_once
@@ -101,6 +102,56 @@ def _infer_scale_layout(
     raise ValueError(f"Unsupported output_s dtype {output_s.dtype}")
 
 
+def _run_v2_fp32_ue8m0_fallback(
+    input: torch.Tensor,
+    output_q: torch.Tensor,
+    output_s: torch.Tensor,
+    group_size: int,
+    *,
+    fuse_silu_and_mul: bool = False,
+    masked_m: Optional[torch.Tensor] = None,
+) -> None:
+    """Run v2 FP32 UE8M0 quantization, staging non-contiguous views safely.
+
+    v2 assumes contiguous output_q and treats column-major UE8M0 scales
+    (stride(-2) < stride(-1)) as packed uint8-in-int32, so stage any
+    non-contiguous or column-major output buffers and copy back into place.
+    """
+    from sglang.kernels.ops.quantization.per_token_group_quant_8bit_v2 import (
+        per_token_group_quant_8bit_v2,
+    )
+
+    copy_q = not output_q.is_contiguous()
+    v2_q = (
+        torch.empty(output_q.shape, device=output_q.device, dtype=output_q.dtype)
+        if copy_q
+        else output_q
+    )
+    copy_s = (
+        not output_s.is_contiguous()
+        or output_s.stride(-1) != 1
+        or (output_s.ndim >= 2 and output_s.stride(-2) < output_s.stride(-1))
+    )
+    v2_s = (
+        torch.empty(output_s.shape, device=output_s.device, dtype=torch.float32)
+        if copy_s
+        else output_s
+    )
+    per_token_group_quant_8bit_v2(
+        input,
+        v2_q,
+        v2_s,
+        group_size,
+        scale_ue8m0=True,
+        fuse_silu_and_mul=fuse_silu_and_mul,
+        masked_m=masked_m,
+    )
+    if copy_q:
+        output_q.copy_(v2_q)
+    if copy_s:
+        output_s.copy_(v2_s)
+
+
 @register_custom_op(
     op_name="per_token_group_quant",
     mutates_args=["output_q", "output_s"],
@@ -123,33 +174,33 @@ def _per_token_group_quant_custom_op(
         scale_ue8m0
         and output_s.dtype == torch.float32
         and output_s.ndim == 2
-        and output_s.is_contiguous()
+        and input.is_contiguous()
         and not fuse_silu_and_mul
         and masked_m is None
         and sorted_token_ids is None
     ):
-        # Contiguity ignores singleton strides. Give both launchers a row-major
-        # view of the same FP32 storage so v2 cannot mistake it for packed scales.
-        scale_strides = (max(output_s.shape[1], 1), 1)
-        if output_s.stride() != scale_strides:
-            output_s = output_s.as_strided(output_s.shape, scale_strides)
-        # Query the input device at execution time: no import-time CUDA/NVML
-        # dependency and no device/pointer introspection in Dynamo tracing.
-        if (
-            torch.cuda.get_device_capability(input.device)[0] != 9
-            or input.data_ptr() % 32
+        needs_v2_align = bool(
+            input.data_ptr() % 32 or (input.stride(-2) * input.element_size()) % 32
+        )
+        if output_s.is_contiguous():
+            # Contiguity ignores singleton strides. Give both launchers a row-major
+            # view of the same FP32 storage so v2 cannot mistake it for packed scales.
+            scale_strides = (max(output_s.shape[1], 1), 1)
+            if output_s.stride() != scale_strides:
+                output_s = output_s.as_strided(output_s.shape, scale_strides)
+            # Query the input device at execution time: no import-time CUDA/NVML
+            # dependency and no device/pointer introspection in Dynamo tracing.
+            if group_size in _V2_SUPPORTED_GROUP_SIZES and (
+                torch.cuda.get_device_capability(input.device)[0] != 9
+                or needs_v2_align
+                or input.dtype == torch.float16
+            ):
+                _run_v2_fp32_ue8m0_fallback(input, output_q, output_s, group_size)
+                return
+        elif group_size in _V2_SUPPORTED_GROUP_SIZES and (
+            needs_v2_align or input.dtype == torch.float16
         ):
-            from sglang.kernels.ops.quantization.per_token_group_quant_8bit_v2 import (
-                per_token_group_quant_8bit_v2,
-            )
-
-            per_token_group_quant_8bit_v2(
-                input,
-                output_q,
-                output_s,
-                group_size,
-                scale_ue8m0=True,
-            )
+            _run_v2_fp32_ue8m0_fallback(input, output_q, output_s, group_size)
             return
     num_groups = output_q.shape[-1] // group_size
     row_major, aligned = _infer_scale_layout(output_s, scale_ue8m0, num_groups)
