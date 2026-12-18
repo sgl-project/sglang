@@ -841,7 +841,10 @@ def eagle_sample(
     if vocab_shard is not None and not _sharded_sampling_applies(
         verify_input=verify_input,
         facts=sampling_info.facts,
-        return_logprob=batch.return_logprob,
+        return_logprob=(
+            batch.return_logprob
+            or sampling_info.sampling_mask_batch_indices is not None
+        ),
         has_local_keys=local_keys is not None,
     ):
         logits = logits_output.gather_vocab_shard()
