@@ -23,13 +23,28 @@ struct StoreKVCacheParams {
   int64_t stride_k_bytes;
   int64_t stride_v_bytes;
   // Independent slot strides: head_dim != v_head_dim gives K and V different row widths.
+  // A paged cache steps its pages by these and its rows within a page by row_stride_*.
   int64_t stride_k_cache_bytes;
   int64_t stride_v_cache_bytes;
+  int64_t page_size;
+  int64_t row_stride_k_cache_bytes;
+  int64_t row_stride_v_cache_bytes;
   int64_t stride_indices;
   uint32_t batch_size;
   int64_t size_limit;
   int64_t reserved_skip_index;
 };
+
+// Byte offset of token `index`'s row: index * stride for a flat cache, or
+// (index / page_size) * stride + (index % page_size) * row_stride for a paged one.
+template <bool kPaged>
+SGL_DEVICE int64_t cache_row_offset(int64_t index, int64_t stride, int64_t page_size, int64_t row_stride) {
+  if constexpr (kPaged) {
+    return (index / page_size) * stride + (index % page_size) * row_stride;
+  } else {
+    return index * stride;
+  }
+}
 
 /**
  * \brief Kernel to store key-value pairs into the KV cache.
@@ -39,9 +54,10 @@ struct StoreKVCacheParams {
  * \tparam kNumThreads Threads cooperating on one KV item; a multiple of the
  *         warp size. The block shape is chosen at launch, independently.
  * \tparam kUsePDL Whether to use PDL feature.
+ * \tparam kPaged Whether the caches are paged: rows step a row stride within a page.
  * \tparam TLoc The data type of the indices (`int32_t` or `int64_t`).
  */
-template <int64_t kKBytes, int64_t kVBytes, uint32_t kNumThreads, bool kUsePDL, typename TLoc>
+template <int64_t kKBytes, int64_t kVBytes, uint32_t kNumThreads, bool kUsePDL, bool kPaged, typename TLoc>
 __global__ void store_kvcache_kernel(const __grid_constant__ StoreKVCacheParams params) {
   using namespace device;
   static_assert(kNumThreads % kWarpThreads == 0, "TODO: support sub-warp copy for small items");
@@ -57,7 +73,9 @@ __global__ void store_kvcache_kernel(const __grid_constant__ StoreKVCacheParams 
 
   const auto& [
     k_input, v_input, k_cache, v_cache, indices, // ptr
-    stride_k, stride_v, stride_k_cache, stride_v_cache, stride_indices, batch_size, // size
+    stride_k, stride_v, stride_k_cache, stride_v_cache, // size
+    page_size, row_stride_k_cache, row_stride_v_cache, // paged caches only
+    stride_indices, batch_size, // size
     size_limit, reserved_skip_index // bounds and reserved sink
   ] = params;
   if (item_id >= batch_size) return;
@@ -74,17 +92,21 @@ __global__ void store_kvcache_kernel(const __grid_constant__ StoreKVCacheParams 
   PDLTriggerSecondary<kUsePDL>();
   assert(index >= 0 && index < size_limit);
   if (index != reserved_skip_index) {
-    const auto k_dst = pointer::offset(k_cache, index * stride_k_cache, split_id * kKSplitBytes);
-    const auto v_dst = pointer::offset(v_cache, index * stride_v_cache, split_id * kVSplitBytes);
+    const auto k_row = cache_row_offset<kPaged>(index, stride_k_cache, page_size, row_stride_k_cache);
+    const auto v_row = cache_row_offset<kPaged>(index, stride_v_cache, page_size, row_stride_v_cache);
+    const auto k_dst = pointer::offset(k_cache, k_row, split_id * kKSplitBytes);
+    const auto v_dst = pointer::offset(v_cache, v_row, split_id * kVSplitBytes);
     warp::store_bytes<kKSplitBytes, WARP_UNIFORM_16B>(k_dst, k);
     warp::store_bytes<kVSplitBytes, WARP_UNIFORM_16B>(v_dst, v);
   }
 }
 
-template <int64_t kKBytes, int64_t kVBytes, uint32_t kNumThreads, bool kUsePDL>
+// A paged cache is passed as each page's first row, `page_size` rows of `k_row_stride` /
+// `v_row_stride` elements apart.
+template <int64_t kKBytes, int64_t kVBytes, uint32_t kNumThreads, bool kUsePDL, bool kPaged>
 struct StoreKVCacheKernel {
   template <typename T>
-  static constexpr auto store_kernel = store_kvcache_kernel<kKBytes, kVBytes, kNumThreads, kUsePDL, T>;
+  static constexpr auto store_kernel = store_kvcache_kernel<kKBytes, kVBytes, kNumThreads, kUsePDL, kPaged, T>;
 
   static void
   run(const tvm::ffi::TensorView k,
@@ -93,7 +115,10 @@ struct StoreKVCacheKernel {
       const tvm::ffi::TensorView v_cache,
       const tvm::ffi::TensorView indices,
       const int64_t size_limit,
-      const int64_t reserved_skip_index) {
+      const int64_t reserved_skip_index,
+      const int64_t page_size,
+      const int64_t k_row_stride,
+      const int64_t v_row_stride) {
     using namespace host;
     auto B = SymbolicSize{"batch_size"};
     auto DK = SymbolicSize{"k_element_size"};
@@ -147,6 +172,11 @@ struct StoreKVCacheKernel {
     const auto device = device_.unwrap();
     CHECK_HOST(kKBytes == dtype_size * DK.unwrap());
     CHECK_HOST(kVBytes == dtype_size * DV.unwrap());
+    CHECK_HOST(kPaged == (page_size > 1)) << "store_cache: page_size=" << page_size << " with kPaged=" << kPaged;
+    if constexpr (kPaged) {
+      CHECK_HOST((k_row_stride * dtype_size) % kAlignK == 0 && (v_row_stride * dtype_size) % kAlignV == 0)
+          << "store_cache: row strides " << k_row_stride << ", " << v_row_stride << " are not aligned";
+    }
 
     if (batch_size == 0) return;
 
@@ -160,6 +190,9 @@ struct StoreKVCacheKernel {
         .stride_v_bytes = v.stride(0) * dtype_size,
         .stride_k_cache_bytes = k_cache.stride(0) * dtype_size,
         .stride_v_cache_bytes = v_cache.stride(0) * dtype_size,
+        .page_size = page_size,
+        .row_stride_k_cache_bytes = k_row_stride * dtype_size,
+        .row_stride_v_cache_bytes = v_row_stride * dtype_size,
         .stride_indices = indices.stride(0),
         .batch_size = batch_size,
         .size_limit = size_limit,
