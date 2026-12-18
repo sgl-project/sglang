@@ -1,10 +1,12 @@
-"""The CDNA SUB_K-tiled sparse prefill must attend exactly as the untiled kernel does."""
+"""The gfx942 / gfx950 SUB_K-tiled sparse prefill must attend exactly as the untiled kernel does."""
+
+import sys
 
 import pytest
 import torch
 
 from sglang.kernels.ops.attention.minimax_sparse.prefill import topk_sparse
-from sglang.srt.utils import is_gfx95_supported, is_gfx942_supported
+from sglang.srt.utils import is_gfx942_supported
 from sglang.test.ci.ci_register import register_amd_ci
 
 register_amd_ci(est_time=30, suite="base-b-test-1-gpu-small-amd")
@@ -14,8 +16,7 @@ BLOCK = 128
 TOPK = 8
 
 pytestmark = pytest.mark.skipif(
-    not (torch.cuda.is_available() and (is_gfx95_supported() or is_gfx942_supported())),
-    reason="SUB_K tiling is CDNA-only",
+    not topk_sparse._SPARSE_SUBTILE_ARCH, reason="SUB_K tiling is gfx942 / gfx950 only"
 )
 
 
@@ -59,6 +60,25 @@ def _inputs(seq_lens=(513, 1300), prefix_lens=(0, 257), num_q_heads=16, head_dim
     return q, k, v, meta
 
 
+def _reference(q, k, v, meta):
+    """fp32 softmax over each query's selected, causally visible tokens."""
+    out = torch.empty(q.shape, dtype=torch.float32, device=DEVICE)
+    r2t, tidx = meta["req_to_token"], meta["topk_idx"][0]
+    cu = meta["cu_seqlens"].tolist()
+    for b, prefix in enumerate(meta["prefix_lens"].tolist()):
+        for j in range(cu[b + 1] - cu[b]):
+            row = cu[b] + j
+            blocks = tidx[row][tidx[row] >= 0].long()
+            toks = (
+                blocks[:, None] * BLOCK + torch.arange(BLOCK, device=DEVICE)
+            ).flatten()
+            slots = r2t[b, toks[toks <= prefix + j]].long()
+            kk, vv = k[slots, 0].float(), v[slots, 0].float()
+            scores = q[row].float() @ kk.T * q.shape[-1] ** -0.5
+            out[row] = torch.softmax(scores, dim=-1) @ vv
+    return out
+
+
 def _run(q, k, v, meta):
     return topk_sparse.flash_prefill_with_gqa_share_sparse(
         q=q, k_cache=k, v_cache=v, sink=None, **meta
@@ -76,9 +96,10 @@ def test_subk_tiled_prefill_matches_untiled(monkeypatch, fp8_kv):
     monkeypatch.setattr(topk_sparse, "_sparse_subk", lambda block_size_k: 0)
     untiled = _run(q, k, v, meta)
     torch.testing.assert_close(tiled.float(), untiled.float(), atol=2e-2, rtol=2e-2)
+    # SUB_K is not in the autotune key, so both runs share one config; check it too.
+    ref = _reference(q, k, v, meta)
+    torch.testing.assert_close(tiled.float(), ref, atol=2e-2, rtol=2e-2)
 
 
 if __name__ == "__main__":
-    import sys
-
     sys.exit(pytest.main([__file__, "-v", "-s"]))

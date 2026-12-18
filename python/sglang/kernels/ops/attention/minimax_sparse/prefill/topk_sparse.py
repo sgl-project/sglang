@@ -17,13 +17,13 @@ from ..common.utils import (
     unit_scale,
 )
 
-# CDNA archs the sub-tiled MFMA configs and SUB_K tiling were measured on.
-_CDNA_SPARSE_TUNED = is_gfx95_supported() or is_gfx942_supported()
+# Archs that use SUB_K tiling and the 16x16 MFMA configs (gfx942, gfx950).
+_SPARSE_SUBTILE_ARCH = is_gfx95_supported() or is_gfx942_supported()
 
 
 def _sparse_subk(block_size_k: int) -> int:
     """Sub-tile only the measured 128-token block; keep other widths unchanged."""
-    return 64 if _CDNA_SPARSE_TUNED and block_size_k == 128 else 0
+    return 64 if _SPARSE_SUBTILE_ARCH and block_size_k == 128 else 0
 
 
 @triton.heuristics(
@@ -43,7 +43,6 @@ def _sparse_subk(block_size_k: int) -> int:
     }
 )
 @triton.autotune(
-    # The additional configs apply on gfx95 and gfx942; other archs keep the original set.
     configs=[
         # CDNA sub-tiled MFMA configs; NVIDIA's Triton rejects these launch kwargs.
         *(
@@ -59,7 +58,7 @@ def _sparse_subk(block_size_k: int) -> int:
                     num_stages=1,
                 ),
             ]
-            if _CDNA_SPARSE_TUNED
+            if _SPARSE_SUBTILE_ARCH
             else []
         ),
         *[
