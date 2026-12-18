@@ -8,7 +8,6 @@ import threading
 import time
 from collections import defaultdict
 from contextlib import nullcontext
-from functools import lru_cache, partial
 from typing import (
     Dict,
     List,
@@ -26,7 +25,6 @@ import requests
 import torch.distributed as dist
 import zmq
 from aiohttp import web
-from urllib3.connectionpool import HTTPConnectionPool
 
 from sglang.srt.disaggregation.base.conn import (
     BaseKVBootstrapServer,
@@ -125,99 +123,12 @@ logger = logging.getLogger(__name__)
 # but an unreachable prefill has to surface in seconds, not minutes. The
 # effective budget is ``min(...)``-capped at ``waiting_timeout`` so an operator
 # who sets a tighter ``SGLANG_DISAGGREGATION_WAITING_TIMEOUT`` keeps their
-# bound. urllib3 also uses its connect timeout for request writes, so the
-# dedicated connection below restores ``waiting_timeout`` immediately after
-# connection establishment and before any headers or body bytes are sent.
+# bound. urllib3 also applies the connect timeout to request writes; we accept
+# that deliberately: a prefill that cannot absorb the recompute body within the
+# connect budget is unresponsive by this change's own standard. In practice the
+# write phase almost never trips it — ``sendall`` returns once the bytes reach
+# the local kernel send buffer, which absorbs even a long-context ~1 MB payload.
 REBOOTSTRAP_CONNECT_TIMEOUT_S = 5.0
-
-
-class _RebootstrapConnectionMixin:
-    """Use the short timeout for dialing, not for request body writes."""
-
-    connected_timeout: Optional[float] = None
-
-    def request(self, *args, **kwargs):
-        # Establish a new connection while self.timeout still holds the connect
-        # budget. Reused connections skip this step. In either case, restore the
-        # normal I/O budget before urllib3 sends request headers or body data.
-        if self.sock is None:
-            self.connect()
-        if self.connected_timeout is not None:
-            self.timeout = self.connected_timeout
-            self.sock.settimeout(self.connected_timeout)
-        return super().request(*args, **kwargs)
-
-
-class _RebootstrapConnectionPoolMixin:
-    def __init__(self, *args, connected_timeout=None, **kwargs):
-        self.connected_timeout = connected_timeout
-        super().__init__(*args, **kwargs)
-
-    def _new_conn(self):
-        conn = super()._new_conn()
-        conn.connected_timeout = self.connected_timeout
-        return conn
-
-
-@lru_cache(maxsize=None)
-def _rebootstrap_pool_cls(base_pool_cls: type) -> type:
-    """Add the rebootstrap timeout handling to a pool manager's http pool class.
-
-    The pool class depends on how the request is routed: plain HTTP or an HTTP
-    proxy uses ``HTTPConnectionPool``, while a SOCKS proxy uses urllib3's SOCKS
-    pool, whose connection takes ``_socks_options`` and dials the proxy.
-    Deriving from whatever class the manager already holds keeps that
-    connection logic and only changes when the write timeout takes effect.
-    """
-    if issubclass(base_pool_cls, _RebootstrapConnectionPoolMixin):
-        return base_pool_cls
-    base_conn_cls = base_pool_cls.ConnectionCls
-    conn_cls = type(
-        f"_Rebootstrap{base_conn_cls.__name__}",
-        (_RebootstrapConnectionMixin, base_conn_cls),
-        {},
-    )
-    return type(
-        f"_Rebootstrap{base_pool_cls.__name__}",
-        (_RebootstrapConnectionPoolMixin, base_pool_cls),
-        {"ConnectionCls": conn_cls},
-    )
-
-
-_RebootstrapHTTPConnectionPool = _rebootstrap_pool_cls(HTTPConnectionPool)
-_RebootstrapHTTPConnection = _RebootstrapHTTPConnectionPool.ConnectionCls
-
-
-class _RebootstrapHTTPAdapter(requests.adapters.HTTPAdapter):
-    def __init__(self, connected_timeout, *args, **kwargs):
-        self.connected_timeout = connected_timeout
-        super().__init__(*args, **kwargs)
-
-    def _configure_pool_manager(self, manager):
-        # Wrap every scheme: the prefill URL is http-only, but ProxyManager
-        # keys the pool by the proxy's own scheme, so an https:// forward
-        # proxy dials through the manager's https pool.
-        scheme_map = {}
-        for scheme, base_pool_cls in manager.pool_classes_by_scheme.items():
-            # requests caches proxy managers, so a manager may already carry
-            # the partial installed by an earlier call.
-            if isinstance(base_pool_cls, partial):
-                base_pool_cls = base_pool_cls.func
-            scheme_map[scheme] = partial(
-                _rebootstrap_pool_cls(base_pool_cls),
-                connected_timeout=self.connected_timeout,
-            )
-        # Replace the scheme map rather than mutating urllib3's global default.
-        manager.pool_classes_by_scheme = scheme_map
-
-    def init_poolmanager(self, *args, **kwargs):
-        super().init_poolmanager(*args, **kwargs)
-        self._configure_pool_manager(self.poolmanager)
-
-    def proxy_manager_for(self, proxy, **kwargs):
-        manager = super().proxy_manager_for(proxy, **kwargs)
-        self._configure_pool_manager(manager)
-        return manager
 
 
 # Reuse a keep-alive session per bootstrap_addr for decode-side bootstrap queries
@@ -1875,7 +1786,6 @@ class CommonKVManager(BaseKVManager):
         session = getattr(self._prefill_recompute_sessions, "session", None)
         if session is None:
             session = requests.Session()
-            session.mount("http://", _RebootstrapHTTPAdapter(self.waiting_timeout))
             self._prefill_recompute_sessions.session = session
         return session
 
