@@ -59,9 +59,8 @@ class CanaryConfig:
             violations propagate to host as RuntimeError after the next D2H pump.
         ring_capacity: Violation ring capacity (rows in ViolationLog.violation_ring). Sized generously;
             overflow only drops detail beyond row N, the monotonic counter still grows.
-        sweep_interval: 0 disables sweep entirely; positive N means every N-th forward step the runner
-            additionally walks all radix-tree-held slots (overlap with per-forward HEAD/TAIL is harmless
-            redundancy) and verifies them.
+        sweep_interval: 0 disables sweeps. Every N forward steps, a positive interval
+            checks one chunk of radix-cache rows. A full pass may take several chunks.
         real_kv_hash_mode: RealKvHashMode (NONE / PARTIAL / ALL). Uniform across head/tail/sweep launches;
             PARTIAL (first 16B, hard cap) is cheap enough for production defaults.
         enable_write_input_assert: bool. True = launch_canary_write_kernel additionally compares

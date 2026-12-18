@@ -193,14 +193,14 @@ class Observability(msgspec.Struct):
     kv_canary: A[
         str,
         Arg(
-            help="KV cache canary mode. 'none' disables the canary (default). 'log' prints them while the server keeps running (production-safe). 'raise' fails the server on the first detected mismatch (CI lane).",
+            help="KV cache canary mode. 'none' disables checks (default). 'log' reports violations and continues serving. 'raise' raises an error when a violation is reported.",
             choices=["none", "log", "raise"],
         ),
     ] = "none"
     kv_canary_real_data: str = "none"
     kv_canary_sweep_interval: A[
         int,
-        "Every N forward steps, run a full-pool sweep.",
+        "Check one chunk of cached rows every N forward steps. Zero disables sweeps.",
     ] = 0
 
     # -------------------------------------------------------------------------
