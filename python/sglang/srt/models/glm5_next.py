@@ -38,10 +38,16 @@ from sglang.srt.layers.attention import vision_utils
 from sglang.srt.layers.attention.vision import VisionAttention
 from sglang.srt.layers.aux_hidden_states import AuxHiddenStateList
 from sglang.srt.layers.conv import Conv2dLayer
-from sglang.srt.layers.dp_attention import is_dp_attention_enabled
+from sglang.srt.layers.cp import interleave as _cp_interleave
+from sglang.srt.layers.dp_attention import (
+    attn_cp_all_gather_into_tensor,
+    is_dp_attention_enabled,
+)
 from sglang.srt.layers.layer_boundary import (
     PLAIN_RESIDUAL_OPS,
     AttentionInputs,
+    BatchVariant,
+    Layout,
     MHCState,
     SumGroup,
     TokenAxis,
@@ -51,8 +57,18 @@ from sglang.srt.layers.layer_boundary import (
     get_attn_tp_context,
     is_dense_ffn_fully_dp,
 )
+from sglang.srt.layers.layer_boundary.layout import (
+    CpTransportPolicy,
+    resolve_cp_transport_policy,
+    token_axis_sizes,
+)
 from sglang.srt.layers.layer_boundary.residual import access as residual_access
 from sglang.srt.layers.layer_boundary.residual import batch as residual_batch
+from sglang.srt.layers.layer_boundary.row_transport import (
+    ComputeTransport,
+    RowTransport,
+    TransportRows,
+)
 from sglang.srt.layers.layernorm import RMSNorm
 from sglang.srt.layers.linear import (
     ColumnParallelBatchedLinear,
@@ -820,17 +836,33 @@ class Glm5NextLinearAttention(nn.Module):
         self.o_norm = FusedRMSNormGated(
             self.head_dim, eps=rms_norm_eps, activation="sigmoid"
         )
-        self.o_proj = RowParallelLinear(
-            projection_size,
-            self.hidden_size,
-            bias=False,
-            quant_config=(
-                fp8_online_config if "o_proj" in fp8_modules else quant_config
-            ),
-            prefix=f"{prefix}.o_proj",
-            reduce_results=reduce_results,
-            parallel_group=head_parallel_group,
+        self._projection_size = projection_size
+        self._local_proj_size = divide(projection_size, head_shard_size)
+        self._o_proj_alltoall = bool(
+            kwargs.get("o_proj_alltoall", False) and head_shard_size > 1
         )
+        if self._o_proj_alltoall:
+            self.o_proj = ReplicatedLinear(
+                projection_size,
+                self.hidden_size,
+                bias=False,
+                quant_config=(
+                    fp8_online_config if "o_proj" in fp8_modules else quant_config
+                ),
+                prefix=f"{prefix}.o_proj",
+            )
+        else:
+            self.o_proj = RowParallelLinear(
+                projection_size,
+                self.hidden_size,
+                bias=False,
+                quant_config=(
+                    fp8_online_config if "o_proj" in fp8_modules else quant_config
+                ),
+                prefix=f"{prefix}.o_proj",
+                reduce_results=reduce_results,
+                parallel_group=head_parallel_group,
+            )
 
         conv_weights = self.qkv_conv1d.weight.squeeze(1)
         bias = self.qkv_conv1d.bias
@@ -955,21 +987,13 @@ class Glm5NextLinearAttention(nn.Module):
         if forward_batch.forward_mode.is_idle():
             return hidden_states
 
-        from sglang.srt.layers.cp.interleave import (
-            _use_interleave_rows,
-            cp_interleave_to_sequence_order,
-            cp_interleave_to_sequence_order_and_split,
-            cp_sequence_to_interleave_order,
-            is_interleave_extend,
-        )
-
         gathered_rows = hidden_states.shape[0]
-        interleave_extend = is_interleave_extend(forward_batch)
+        interleave_extend = _cp_interleave.is_interleave_extend(forward_batch)
         if (
             self.do_fuse_qkvbfg
             and interleave_extend
             and forward_batch.attn_cp_metadata.gather_index is None
-            and _use_interleave_rows(hidden_states)
+            and _cp_interleave._use_interleave_rows(hidden_states)
             and hidden_states.ndim == 2
         ):
             # Run the row-wise input projection in rank-major order, then reorder
@@ -977,14 +1001,16 @@ class Glm5NextLinearAttention(nn.Module):
             fused_states = self.fused_qkvbfg_a_proj(hidden_states)
             if fused_states.stride(-1) != 1:
                 fused_states = fused_states.contiguous()
-            mixed_qkv, beta, fg_a_states = cp_interleave_to_sequence_order_and_split(
-                fused_states, forward_batch, self.split_sizes
+            mixed_qkv, beta, fg_a_states = (
+                _cp_interleave.cp_interleave_to_sequence_order_and_split(
+                    fused_states, forward_batch, self.split_sizes
+                )
             )
             forget_gate, g_proj_states = self.fused_fg_b_proj(
                 fg_a_states.view(-1, 2, self.head_dim).transpose(0, 1)
             )
         else:
-            hidden_states = cp_interleave_to_sequence_order(
+            hidden_states = _cp_interleave.cp_interleave_to_sequence_order(
                 hidden_states, forward_batch
             )
 
@@ -1027,6 +1053,43 @@ class Glm5NextLinearAttention(nn.Module):
             core_attn_out = self.o_norm(core_attn_out, norm_gate)
         core_attn_out = core_attn_out.squeeze(0).flatten(-2)
 
+        if getattr(self, "_o_proj_alltoall", False):
+            cp_size = get_parallel().attn_cp_size
+            local_proj = self._local_proj_size
+            if not core_attn_out.is_contiguous():
+                core_attn_out = core_attn_out.contiguous()
+            if interleave_extend:
+                if gathered_rows == 0:
+                    return core_attn_out.new_empty((0, self.hidden_size))
+                send_buf = _cp_interleave.cp_sequence_to_interleave_order(
+                    core_attn_out, forward_batch, gathered_rows
+                )
+                if not send_buf.is_contiguous():
+                    send_buf = send_buf.contiguous()
+                recv_buf = torch.empty_like(send_buf)
+                get_parallel().attn_cp_group.all_to_all_single(recv_buf, send_buf)
+                local_rows = gathered_rows // cp_size
+                local_attn_out = (
+                    recv_buf.view(cp_size, local_rows, local_proj)
+                    .transpose(0, 1)
+                    .reshape(local_rows, self._projection_size)
+                    .contiguous()
+                )
+                return self.o_proj(local_attn_out)[0]
+            # Non-CP / BatchVariant.ORDINARY fallback (warmup, short extend, decode):
+            num_tokens = core_attn_out.shape[0]
+            if num_tokens == 0:
+                return core_attn_out.new_empty((0, self.hidden_size))
+            head_gathered = core_attn_out.new_empty((cp_size * num_tokens, local_proj))
+            attn_cp_all_gather_into_tensor(head_gathered, core_attn_out)
+            full_attn_out = (
+                head_gathered.view(cp_size, num_tokens, local_proj)
+                .transpose(0, 1)
+                .reshape(num_tokens, self._projection_size)
+                .contiguous()
+            )
+            return self.o_proj(full_attn_out)[0]
+
         if (
             interleave_extend
             and getattr(self.o_proj, "bias", None) is None
@@ -1036,14 +1099,80 @@ class Glm5NextLinearAttention(nn.Module):
             # smaller [total, local_proj] tensor before projecting to hidden_size.
             if not core_attn_out.is_contiguous():
                 core_attn_out = core_attn_out.contiguous()
-            core_attn_out = cp_sequence_to_interleave_order(
+            core_attn_out = _cp_interleave.cp_sequence_to_interleave_order(
                 core_attn_out, forward_batch, gathered_rows
             )
             return self.o_proj(core_attn_out)[0]
 
-        return cp_sequence_to_interleave_order(
+        return _cp_interleave.cp_sequence_to_interleave_order(
             self.o_proj(core_attn_out)[0], forward_batch, gathered_rows
         )
+
+
+def _kda_cp_o_proj_alltoall_supported() -> bool:
+    """Whether KDA interleave-CP AllToAll o_proj applies on NPU."""
+    if not (envs.SGLANG_OPT_GLM53_KDA_O_PROJ_ALLTOALL.get() and is_npu()):
+        return False
+    p = get_parallel()
+    return bool(
+        p.enable_prefill_cp
+        and p.cp_strategy == "interleave"
+        and p.attn_cp_size > 1
+        and p.attn_tp_size == 1
+        and not p.enable_cp_decode_attn_tp
+        and not p.enable_attn_tp_input_scattered
+        and not layernorm_sp.layernorm_sp_enabled()
+        and linear_attn_parallel_group() == "tp"
+        and linear_attn_tp_size() == p.attn_cp_size
+        and resolve_cp_transport_policy() is CpTransportPolicy.ATTN_CP_EQUAL
+    )
+
+
+def _kda_cp_row_transport(bind: Optional[Any] = None) -> RowTransport:
+    """Declare KDA prefill CP and ORDINARY transport rows when o_proj runs locally via AllToAll."""
+    cp_axes = token_axis_sizes(cp_active=True)
+    cp_source = Layout.sharded_over(
+        TokenAxis.ATTN_DP, TokenAxis.ATTN_CP, axis_sizes=cp_axes
+    )
+    cp_compute = Layout.sharded_over(TokenAxis.ATTN_DP, axis_sizes=cp_axes)
+    ord_axes = token_axis_sizes(cp_active=False)
+    ord_attn = Layout.sharded_over(
+        TokenAxis.ATTN_DP, TokenAxis.ATTN_CP, axis_sizes=ord_axes
+    )
+    rows = dict.fromkeys(BatchVariant)
+    rows[BatchVariant.CONTEXT_PARALLEL] = TransportRows(
+        cp_source, cp_compute, cp_source, None
+    )
+    rows[BatchVariant.ORDINARY] = TransportRows(ord_attn, ord_attn, ord_attn, None)
+    return RowTransport(rows, bind)
+
+
+class _KdaCpTransportBind:
+    def __call__(self, hidden_states, forward_batch, context, rows, overlapped):
+        return _KdaCpTransport(hidden_states, forward_batch, rows)
+
+
+class _KdaCpTransport(ComputeTransport):
+    """Gather KDA CP inputs; AllToAll o_proj handles output scatter locally."""
+
+    def __init__(
+        self,
+        hidden_states: torch.Tensor,
+        forward_batch: ForwardBatch,
+        rows: TransportRows,
+    ):
+        self.rows = rows
+        self.sum_in_return = False
+        if forward_batch.forward_mode.is_idle() or rows.source == rows.compute:
+            self.input = hidden_states
+        else:
+            self.input = _cp_interleave.attn_cp_interleave_gather(hidden_states)
+
+    def return_output(self, output: torch.Tensor) -> torch.Tensor:
+        return output
+
+    def release(self) -> None:
+        self.input = None
 
 
 class Glm5NextDecoderLayer(nn.Module):
@@ -1057,6 +1186,7 @@ class Glm5NextDecoderLayer(nn.Module):
         prefix: str = "",
         alt_stream: Optional[torch.cuda.Stream] = None,
         cp_moe_fp8_transport: bool = False,
+        kda_cp_o_proj_alltoall: bool = False,
     ) -> None:
         super().__init__()
         self.hidden_size = config.hidden_size
@@ -1080,6 +1210,7 @@ class Glm5NextDecoderLayer(nn.Module):
                 prefix=f"{prefix}.self_attn",
                 rms_norm_eps=config.rms_norm_eps,
                 reduce_results=False,
+                o_proj_alltoall=kda_cp_o_proj_alltoall,
             )
         else:
             self.self_attn = DeepseekV2AttentionMLA(
@@ -1182,6 +1313,7 @@ class Glm5NextDecoderLayer(nn.Module):
             mhc=mhc,
             cp_moe_fp8_transport=cp_moe_fp8_transport,
             moe=self.mlp,
+            kda_cp_o_proj_alltoall=kda_cp_o_proj_alltoall,
         )
         self.attn_boundary, self.ffn_boundary = append_stages(
             (
@@ -1206,6 +1338,7 @@ class Glm5NextDecoderLayer(nn.Module):
         mhc=None,
         cp_moe_fp8_transport=False,
         moe=None,
+        kda_cp_o_proj_alltoall=False,
     ):
         """The attention and FFN stages the layer at ``layer_id`` declares:
         the model's shared declaration function (see make_layers), which the
@@ -1224,14 +1357,18 @@ class Glm5NextDecoderLayer(nn.Module):
             row_transport = cp_moe_fp8_row_transport(
                 CpMoeFp8Bind(moe) if moe is not None else None
             )
+        is_kda = config.is_kda_layer(layer_id)
+        attn_row_transport = None
+        if is_kda and kda_cp_o_proj_alltoall:
+            attn_row_transport = _kda_cp_row_transport(_KdaCpTransportBind())
         return (
             declare_attn(
                 read=residual.attn_readout,
                 update=residual.attn_update,
                 tp_group=SumGroup.TP
-                if config.is_kda_layer(layer_id)
-                and linear_attn_parallel_group() == "tp"
+                if is_kda and linear_attn_parallel_group() == "tp"
                 else SumGroup.ATTN_TP,
+                row_transport=attn_row_transport,
             ),
             declare_ffn(
                 sparse=sparse,
@@ -1548,6 +1685,7 @@ class Glm5NextModel(nn.Module):
         )
 
         cp_moe_fp8_transport = cp_moe_fp8_transport_supported()
+        kda_cp_o_proj_alltoall = _kda_cp_o_proj_alltoall_supported()
         self.layers, self.start_layer, self.end_layer = make_pp_layers(
             config.num_hidden_layers,
             lambda idx, prefix: Glm5NextDecoderLayer(
@@ -1557,10 +1695,14 @@ class Glm5NextModel(nn.Module):
                 prefix=prefix,
                 alt_stream=self.alt_stream,
                 cp_moe_fp8_transport=cp_moe_fp8_transport,
+                kda_cp_o_proj_alltoall=kda_cp_o_proj_alltoall,
             ),
             prefix=add_prefix("layers", prefix),
             stage_facts=lambda idx: Glm5NextDecoderLayer.stage_facts(
-                config, idx, cp_moe_fp8_transport=cp_moe_fp8_transport
+                config,
+                idx,
+                cp_moe_fp8_transport=cp_moe_fp8_transport,
+                kda_cp_o_proj_alltoall=kda_cp_o_proj_alltoall,
             ),
         )
         if self.pp_group.is_last_rank:

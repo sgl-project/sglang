@@ -1480,6 +1480,10 @@ class Envs:
     # per-token activations). Any of o_proj and the fused input projection qkv_proj,
     # f_a_proj, g_a_proj (together; b_proj rides along).
     SGLANG_OPT_GLM53_KDA_PTPC_MODULES = EnvTuple(tuple())
+    # Experimental NPU interleave-CP optimization for GLM-5.3-Flash KDA layers:
+    # replace KDA RowParallelLinear o_proj + ReduceScatter with head-dim AllToAll
+    # and a replicated local o_proj.
+    SGLANG_OPT_GLM53_KDA_O_PROJ_ALLTOALL = EnvBool(False)
     SGLANG_QUANT_ALLOW_DOWNCASTING = EnvBool(False)
     # HIP: convert only MXFP8 dense linears to block-fp8; fused MoE stays MX 1x32,
     # since the block-scale MoE kernel lacks SwiGLU-OAI
