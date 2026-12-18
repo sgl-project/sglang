@@ -633,6 +633,8 @@ class HiCacheController:
         deadline = time.monotonic() + STORAGE_STOP_JOIN_S
         for thread in threads:
             thread.join(timeout=max(0.0, deadline - time.monotonic()))
+            if thread is self.prefetch_io_aux_thread:
+                self.prefetch_sync_queue.put_nowait(None)
 
     def _stop_storage_threads(self):
         """Stop storage prefetch/backup threads and drain internal queues.
