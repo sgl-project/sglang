@@ -89,6 +89,15 @@ class _PoolTestCase(CustomTestCase):
 
 
 class TestSamplerParams(_PoolTestCase):
+    def test_write_caps_top_k_past_int32(self):
+        """A top_k past int32 that skipped SamplingParams must not raise
+        OverflowError in write() (that killed the scheduler)."""
+        pool = SamplingParamsPool(
+            num_rows=NUM_ROWS, vocab_size=VOCAB_SIZE, device=DEVICE
+        )
+        pool.write([_req(3, top_k=2**31)])
+        self.assertEqual(_gather(pool, [3]).top_ks.flatten().tolist(), [TOP_K_ALL])
+
     def test_gather_reads_each_slot_in_batch_order(self):
         pool = SamplingParamsPool(
             num_rows=NUM_ROWS, vocab_size=VOCAB_SIZE, device=DEVICE
