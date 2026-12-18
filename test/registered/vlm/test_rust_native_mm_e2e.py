@@ -49,7 +49,7 @@ def solid_image_data_url(fmt):
 
 
 def media_fetch_is_proxied(url):
-    # Mirrors the proxy guard of http_get in rust/sglang-mm/src/common/fetch.rs,
+    # Mirrors the proxy guard of http_get in rust/sglang-media-fetch/src/lib.rs,
     # for a hostname URL without a port, which no port or CIDR entry can match.
     parsed = urllib.parse.urlsplit(url)
     scheme_key = f"{parsed.scheme}_proxy"
@@ -130,9 +130,10 @@ class TestRustServerMm(CustomTestCase):
     def test_unsupported_format_is_rejected(self):
         # An undecodable format must be rejected, never silently answered, and
         # must not crash the server. PCX is the probe because feature unification
-        # in the server binary (dynamo-parsers → openai-harmony) widens
-        # sglang-mm's jpeg/png/webp/gif/bmp set to every image-crate default, so
-        # the probe has to be a format the image crate does not know at all.
+        # in the server binary (dynamo-parsers -> openai-harmony) widens the
+        # png/webp/gif/bmp set of dynamo-multimodal's image decoder to every
+        # image-crate default, so the probe has to be a format the image crate
+        # does not know at all.
         response = requests.post(
             DEFAULT_URL_FOR_TEST + "/generate",
             json={

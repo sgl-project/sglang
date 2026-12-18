@@ -23,7 +23,7 @@ use std::net::SocketAddr;
 use std::sync::Arc;
 
 use serde::{Deserialize, Serialize};
-use sglang_mm::common::fetch::MediaPolicy;
+use sglang_media_fetch::MediaPolicy;
 
 /// Python's `--grpc-response-timeout-secs` default.
 pub const DEFAULT_GRPC_RESPONSE_TIMEOUT_SECS: u64 = 300;
@@ -1506,7 +1506,7 @@ impl ServerArgs {
             .map_err(|e| format!("invalid preferred_sampling_params: {e}"))?;
         }
         // A malformed media byte budget stops startup, not the first media request.
-        sglang_mm::driver::max_request_bytes()?;
+        sglang_media_fetch::max_request_bytes()?;
         // The only checks of these two: past here they are trusted.
         let high_water = self.mm_family_admission_high_water;
         if high_water != 0.0 && !(high_water > 0.0 && high_water < 1.0) {

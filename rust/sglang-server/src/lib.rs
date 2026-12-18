@@ -54,7 +54,7 @@ pub use message::sampling::SamplingParams;
 pub use message::types::TokenIds;
 pub use multi_modality::encoded::{
     DescriptorIdentity, FeatureDtype, MRope, MmEncodedEntry, MmEncodedItem, MmMetaValue,
-    MmModality, MmTokenIds, feature_digest,
+    MmModality, MmTokenIds, Tensor, TensorData, feature_digest,
 };
 pub use multi_modality::payload::{
     ResolvedMediaWork, resolve_media_work, resolve_media_work_with_budget,
@@ -62,8 +62,7 @@ pub use multi_modality::payload::{
 pub use multi_modality::worker::{
     MediaError, MmProcessOutput, MmProcessor, MmRequestInfo, OffloadFuture, OffloadRequest,
 };
-pub use sglang_mm::common::fetch::ByteBudget as MediaByteBudget;
-pub use sglang_mm::pipeline::{Tensor, TensorData};
+pub use sglang_media_fetch::ByteBudget as MediaByteBudget;
 pub use tokenizer_manager::channel::PushedCounters;
 
 use std::sync::Arc;
