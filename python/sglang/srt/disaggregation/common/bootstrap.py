@@ -23,6 +23,7 @@ class BootstrapRoom(msgspec.Struct):
     ready: bool = False
     ready_notified: list[Endpoint] = []
     failed: bool = False
+    cancelled_by_decode: bool = False
     expires_at: float = 0.0
     # The transfer succeeded and decode has been told; the owner has not
     # released the room yet.
@@ -161,8 +162,17 @@ class DeferredBootstrap:
             endpoints = state.next_endpoints if state.concluded else state.endpoints
             if endpoint not in endpoints:
                 return False
+            if not state.failed and not state.concluded:
+                state.cancelled_by_decode = True
             state.failed = True
             return True
+
+    def cancelled_by_decode(self, room: int) -> bool:
+        with self.lock:
+            state = self.rooms.get(room)
+            if state is None or state.owner is None:
+                return False
+            return state.cancelled_by_decode
 
     def close(
         self, room: int, owner: object, *, success: bool = False

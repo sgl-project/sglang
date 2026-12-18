@@ -1460,6 +1460,7 @@ class TestAllocationIntegration(CustomTestCase):
         self.assertEqual(status, KVPoll.Failed)
         self.assertEqual(list(self.wire), [])
         self.assertEqual(sender.poll(), KVPoll.Failed)
+        self.assertTrue(sender.failed_by_requested_abort())
         with self.assertRaises(KVTransferError):
             sender.failure_exception()
         self.assertTrue(table.rooms[1].failed)

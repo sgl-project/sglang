@@ -126,6 +126,7 @@ class TestDeferredBootstrap(unittest.TestCase):
         self.table.conclude(1)
         self.assertIsNone(self.table.register(1, self.endpoint))
         self.table.cancel(1, self.endpoint)
+        self.assertFalse(self.table.cancelled_by_decode(1))
         self.table.close(1, self.owner, success=True)
         self.assertTrue(self.table.open(1, object()).failed)
 
@@ -151,6 +152,7 @@ class TestDeferredBootstrap(unittest.TestCase):
         self.assertEqual(self.table.register(1, other), ([other], True))
         self.assertFalse(self.table.cancel(1, other))
         self.assertFalse(self.table.rooms[1].failed)
+        self.assertFalse(self.table.cancelled_by_decode(1))
         self.assertEqual(self.table.complete(1, self.owner), ([self.endpoint], False))
 
     def test_rejected_abort_cannot_claim_a_reused_room(self):

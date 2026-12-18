@@ -1467,6 +1467,8 @@ class CommonKVManager(BaseKVManager):
         ):
             # cancel() marks only the room table; fail the request too, before
             # this worker's cleanup lets the scheduler latch Success.
+            if self.deferred_bootstrap.cancelled_by_decode(bootstrap_room):
+                self.record_failure(bootstrap_room, ABORT_REASON_DECODE)
             self.update_status(bootstrap_room, KVPoll.Failed)
             return KVPoll.Failed
         self.send_kv_status_message(
