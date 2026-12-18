@@ -1752,7 +1752,7 @@ class TestResponseBeforeSendResumes(CustomTestCase):
                 if check_timing:
                     self.assertFalse(future.done())
                     for req in requests:
-                        req.unwrap_pickle_fields()
+                        req.decode_ipc_fields()
                         state = tm.rid_to_state[req.rid]
                         self.assertFalse(state.dispatched)
                         self.assertIsNot(req.time_stats, state.time_stats)
@@ -2854,7 +2854,7 @@ class TestLoRARequestLifecycle(CustomTestCase):
             if isinstance(packet, AbortReq):
                 tm._handle_abort_req(packet)
             else:
-                packet.unwrap_pickle_fields()
+                packet.decode_ipc_fields()
                 self.assertEqual(packet.lora_id, "adapter")
                 if packet.sampling_params.max_new_tokens == 0:
                     responders.append(

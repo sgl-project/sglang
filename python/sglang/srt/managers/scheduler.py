@@ -2791,12 +2791,9 @@ class Scheduler(
             if sender is not None:
                 from sglang.srt.managers.io_struct import (
                     ElasticControlOutput,
-                    wrap_as_pickle,
                 )
 
-                output = ElasticControlOutput(
-                    sender_dp_rank=sender, payload=wrap_as_pickle(output)
-                )
+                output = ElasticControlOutput(sender_dp_rank=sender, payload=output)
             self.ipc_channels.send_to_tokenizer.send_output(output, recv_req)
 
     @staticmethod

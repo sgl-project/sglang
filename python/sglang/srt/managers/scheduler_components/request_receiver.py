@@ -290,12 +290,12 @@ class SchedulerRequestReceiver:
 
         for req in recv_reqs:
             if isinstance(req, (TokenizedGenerateReqInput, TokenizedEmbeddingReqInput)):
-                req.unwrap_pickle_fields()
+                req.decode_ipc_fields()
             elif isinstance(
                 req, (BatchTokenizedGenerateReqInput, BatchTokenizedEmbeddingReqInput)
             ):
                 for sub_req in req:
-                    sub_req.unwrap_pickle_fields()
+                    sub_req.decode_ipc_fields()
 
     def _apply_mm_receiver(self, recv_reqs: List) -> List:
         # Process MM requests under EPD-disaggregation mode

@@ -56,13 +56,13 @@ from sglang.srt.managers.io_struct import (
     TokenizerWorkerRegistrationReq,
     async_sock_recv,
     async_sock_send,
+    decode_customized_info,
+    encode_customized_info,
     flatten_output_ids,
     row_output_ids,
     sock_recv,
     sock_send,
     tokenized_requests,
-    unwrap_from_pickle,
-    wrap_as_pickle,
 )
 from sglang.srt.managers.load_snapshot import (
     PushedToRanks,
@@ -143,7 +143,7 @@ def _extract_field_by_index(
 
     should_wrap_result = field_name == "customized_info"
     if should_wrap_result:
-        field = unwrap_from_pickle(field)
+        field = decode_customized_info(field)
         if field is None:
             return None
 
@@ -155,7 +155,7 @@ def _extract_field_by_index(
             else:
                 new_field[k] = [None] if should_wrap_result else None
         if should_wrap_result:
-            return wrap_as_pickle(new_field) if new_field else None
+            return encode_customized_info(new_field) if new_field else None
         return new_field
 
     if check_length:
@@ -163,7 +163,7 @@ def _extract_field_by_index(
             return None
 
     new_field = [field[index]]
-    return wrap_as_pickle(new_field) if should_wrap_result else new_field
+    return encode_customized_info(new_field) if should_wrap_result else new_field
 
 
 def _extract_output_ids_by_indices(
@@ -197,7 +197,7 @@ def _extract_field_by_indices(
 
     should_wrap_result = field_name == "customized_info"
     if should_wrap_result:
-        field = unwrap_from_pickle(field)
+        field = decode_customized_info(field)
         if field is None:
             return None
 
@@ -212,7 +212,7 @@ def _extract_field_by_indices(
             selected = [values[index] for index in indices]
             new_field[key] = selected
         if should_wrap_result:
-            return wrap_as_pickle(new_field) if new_field else None
+            return encode_customized_info(new_field) if new_field else None
         return new_field
 
     # Same as _extract_field_by_index: a field too short for every index (e.g.
@@ -223,7 +223,7 @@ def _extract_field_by_indices(
         raise _CannotSplitBatch(f"{field_name} cannot provide index {max_index}")
 
     selected = [field[index] for index in indices]
-    return wrap_as_pickle(selected) if should_wrap_result else selected
+    return encode_customized_info(selected) if should_wrap_result else selected
 
 
 # Per-request fields that may be shorter than rids; the rest must match rids or
