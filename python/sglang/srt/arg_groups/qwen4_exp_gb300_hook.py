@@ -6,14 +6,15 @@ environment does not already name it, and only on SM103, so every other device
 keeps its defaults. SGLANG_QWEN4_EXP_GB300_DEFAULTS=0 turns the whole set off.
 Rubin (SM107) takes its own set for the layouts in _RUBIN_LAYOUT_DEFAULTS (the TP/EP decode
 set first, plus _RUBIN_TP_C1_DEFAULTS at --max-running-requests 1, then the GB300 _TP values; the
-aggregated TP1, PD prefill and DP-attention decode sets alone); _DP_SMALL keeps the values its recipe names.
+aggregated TP1, PD prefill, PD decode on one GPU (_RUBIN_TP1_DECODE_DEFAULTS, not the aggregated _TP1 set)
+and DP-attention decode sets alone); _DP_SMALL keeps the values its recipe names.
 """
 
 import logging
 import os
 from typing import Any
 
-from sglang.srt.arg_groups.overrides import resolving_view
+from sglang.srt.arg_groups.overrides import declare_resolution, resolving_view
 from sglang.srt.configs.model_config import is_qwen4_exp
 from sglang.srt.connector import ConnectorType, parse_connector_type
 from sglang.srt.utils.hf_transformers_utils import get_config
@@ -25,6 +26,7 @@ _PREFILL = "prefill"  # PD prefill worker
 _DP = "dp"  # decode with DP attention
 _DP_SMALL = "dp_small"  # decode with DP attention, at most 16 running requests per rank
 _TP = "tp"  # decode over TP/EP without DP attention
+_TP1_DECODE = "tp1_decode"  # Rubin only: PD decode worker on one GPU (GB300 serves it as _TP1)
 # Per-rank running requests up to which a DP-attention decode runs the small-batch set.
 _SMALL_BATCH_PER_RANK = 16
 # Per-rank running requests up to which a DP-attention decode above the small-batch set also takes the
@@ -1001,10 +1003,168 @@ _RUBIN_DP_DEFAULTS = {
     "SGLANG_X_HC_EXTEND_MIN_ROWS": "33",
 }
 
+# Rubin PD decode worker on one GPU (_TP1_DECODE): the MK TP1 decode of the measured c80 1P7D point, in its compliant
+# form. Q10 and the failed logprob probe keep the greedy-only MK_MTP and the low-M BF16 route classes off; the recipe
+# keeps only host, transfer-timeout and KV-dtype settings.
+_RUBIN_TP1_DECODE_MOE_TACTIC_PIN_FILE = os.path.join(
+    os.path.dirname(os.path.dirname(os.path.abspath(__file__))),
+    "layers", "moe", "tactic_pins", "nvl72", "agg-decode-moe.json.py",
+)
+_RUBIN_TP1_DECODE_DEFAULTS = {
+    "FLASHINFER_ROUTING_FORCE_BLOCK_PER_TOKEN": "0",
+    "MC_FORCE_MNNVL": "1",
+    "Q38_ATTN_CORE_V1": "1",
+    "Q38_ATTN_GATE_V2": "1",
+    "Q38_GDN_COMMIT_BV32": "1",
+    "Q38_GDN_FRONT": "1",
+    "Q38_GDN_INPROJ_CONV": "1",
+    "Q38_GDN_NORM_EARLY": "1",
+    "Q38_GDN_OUTPROJ_BATCHSPLIT": "1",
+    "Q38_GDN_PDL": "1",
+    "Q38_GDN_STATE_PREFETCH": "1",
+    "Q38_MTP_STEP_INPUT_FOLD": "1",
+    "Q38_QSA_PDL_INDEX": "1",
+    "Q38_SHARED_OUT": "1",
+    "SGLANG_CAUSAL_CONV1D_FWD_CONFIG": "8,256,2,2",
+    "SGLANG_ENABLE_EAGLE_POST_VERIFY_CUDA_GRAPH": "1",
+    "SGLANG_ENABLE_GDN_PREFILL_SPARSE_CHECKPOINTS": "0",
+    "SGLANG_ENABLE_GDN_VERIFY_CONV_RETILE": "1",
+    "SGLANG_ENABLE_GDN_VERIFY_NORM_RETILE": "1",
+    "SGLANG_ENABLE_MROPE_TEXT_DEVICE_POSITIONS": "1",
+    "SGLANG_ENABLE_MULTI_CTA_VERIFY_SAMPLING": "1",
+    "SGLANG_ENABLE_Q38_FUSED_ROUTING": "1",
+    "SGLANG_ENABLE_Q38_PLE_VERIFY_PREPARE_BATCHED": "1",
+    "SGLANG_ENABLE_QSA_MTP_CAPTURE_BATCHED": "1",
+    "SGLANG_ENABLE_QSA_MTP_LOOKUP_BATCHED": "1",
+    "SGLANG_ENABLE_QSA_POOL_MERGE_GATE": "1",
+    "SGLANG_ENABLE_QSA_PREFILL_FAST_SELECT": "1",
+    "SGLANG_ENABLE_QSA_PREFILL_HOST_PATH": "1",
+    "SGLANG_ENABLE_QSA_PREFILL_SCALE_FOLD": "1",
+    "SGLANG_ENABLE_QSA_TMA_PREFILL": "1",
+    "SGLANG_ENABLE_QSA_UNION_PREFILL": "1",
+    "SGLANG_ENABLE_QWEN_MOE_PREFILL_AUTOTUNE": "1",
+    "SGLANG_ENABLE_SM107_BF16_SMALLM_NONBITWISE_LOWM_ROUTES": "0",
+    "SGLANG_ENABLE_SM107_BF16_SMALLM_NONBITWISE_ROUTES": "0",
+    "SGLANG_ENABLE_SM107_BF16_SMALLM_ROUTES": "1",
+    "SGLANG_ENABLE_SM107_SHARED_EXPERT_FUSED_ACT": "1",
+    "SGLANG_FLASHINFER_TACTIC_PIN_FILE": _RUBIN_TP1_DECODE_MOE_TACTIC_PIN_FILE,
+    "SGLANG_GDN_CP_K9": "1",
+    "SGLANG_GDN_FUSED_VERIFY_GLUE": "1",
+    "SGLANG_GDN_FUSED_VERIFY_GLUE_MAX_BS": "8",
+    "SGLANG_GDN_PREFILL_ALPHA_FUSED": "1",
+    "SGLANG_GDN_PREFILL_GNORM_CUDA": "1",
+    "SGLANG_GDN_PREFILL_SM107": "1",
+    "SGLANG_GDN_PREFILL_SYNC_FREE_METADATA": "1",
+    "SGLANG_GDN_TILED_COMMIT": "1",
+    "SGLANG_GREEDY_DRAFT_FASTPATH": "0",
+    "SGLANG_HC_FUSED_COMBINE_MAX_ROWS": "128",
+    "SGLANG_HC_FUSED_FIRST_MIN_ROWS": "1024",
+    "SGLANG_HC_RSTD_PREFILL_MIN_ROWS": "1024",
+    "SGLANG_HICACHE_BATCH_COPY_THRESHOLD": "4096",
+    "SGLANG_HICACHE_HOST_MEMORY_RESERVE_GB": "5",
+    "SGLANG_HICACHE_LOAD_BACK_DEVICE_ORDERED": "1",
+    "SGLANG_HICACHE_MAMBA_SLOT_STATE_ASYNC": "1",
+    "SGLANG_HICACHE_WRITE_BACK_DEVICE_ORDERED": "1",
+    "SGLANG_HICACHE_WRITE_BACK_RELEASE_FENCE": "1",
+    "SGLANG_K46_EXPAND": "1",
+    "SGLANG_K46_MTP_FP8_TACTIC": "128,7",
+    "SGLANG_K46_PLE_TAIL": "1",
+    "SGLANG_K46_QSA_ROPE_NOSYNC": "1",
+    "SGLANG_MOE_FINALIZE_GATE_COLUMN_CHUNK": "1024",
+    "SGLANG_MOONCAKE_CUSTOM_MEM_POOL": "True",
+    "SGLANG_PERFLL_GLUE_META_SPLIT": "1",
+    "SGLANG_PERFLL_HOST_D2H_RING": "1",
+    "SGLANG_PERFLL_HOST_DECODE_ALLOC": "1",
+    "SGLANG_PERFLL_HOST_ENV_FREEZE": "1",
+    "SGLANG_PERFLL_HOST_FIELD_COPY": "1",
+    "SGLANG_PERFLL_HOST_FILL_PLAN": "1",
+    "SGLANG_PERFLL_HOST_GRAPH_INPUTS": "1",
+    "SGLANG_PERFLL_HOST_HC_PIGGYBACK": "1",
+    "SGLANG_PERFLL_HOST_INDEX_OPS": "1",
+    "SGLANG_PERFLL_HOST_JIT_INDEX": "1",
+    "SGLANG_PERFLL_HOST_LINK_SPIN": "1",
+    "SGLANG_PERFLL_HOST_OUT_POOL": "1",
+    "SGLANG_PERFLL_HOST_PIN_MAIN": "1",
+    "SGLANG_PERFLL_HOST_RESULT_COPY": "1",
+    "SGLANG_PERFLL_HOST_SAMPLING_COPY": "1",
+    "SGLANG_PERFLL_HOST_SB_SNAPSHOT": "1",
+    "SGLANG_PERFLL_HOST_SIM_PREDRAW": "1",
+    "SGLANG_PERFLL_HOST_WAIT_EVENTS": "1",
+    "SGLANG_PERFLL_HOST_ZMQ_EVENTS": "1",
+    "SGLANG_PERFLL_STEP2": "3",
+    "SGLANG_PERFLL_STEP5A": "1",
+    "SGLANG_PERFLL_STEP5A_BONUS_I64": "1",
+    "SGLANG_PERFLL_STEP5A_DRAFT_LOCS": "1",
+    "SGLANG_PERFLL_STEP5A_SEQ_LENS": "1",
+    "SGLANG_PERFPF_GDN_GRAPH_FLASHINFER": "1",
+    "SGLANG_PERFPF_SCHED_GC_FREEZE": "1",
+    "SGLANG_PERFPF_SPF_AGE_CAP": "1",
+    "SGLANG_PERFPF_SPF_AGE_ROUNDS": "8",
+    "SGLANG_PERFPF_SPF_CHUNK_MIN_PCT": "50",
+    "SGLANG_PLE_COMPRESS": "1",
+    "SGLANG_PLE_COMPRESS_WARPS": "8",
+    "SGLANG_PLE_FUSED_VERIFY_CONV": "1",
+    "SGLANG_PLE_GATHER_PROGRAMS": "64",
+    "SGLANG_PLE_GATHER_ROWS": "32",
+    "SGLANG_PLE_PINNED_HUGEPAGE": "1",
+    "SGLANG_PLE_PREFILL_FUSED_GATE": "1",
+    "SGLANG_PLUGINS": "q38_shared_down_tgv",
+    "SGLANG_PST_SPEC_EXTEND_LAYOUT": "1",
+    "SGLANG_Q35MF_BK_VEC_COPY": "1",
+    "SGLANG_Q35MF_COMMIT_CUDA": "1",
+    "SGLANG_Q35MF_DRAFT_SHARED_METADATA": "1",
+    "SGLANG_Q35MF_EDGE_CHAIN_TREE": "1",
+    "SGLANG_Q35MF_EDGE_PACKED_VERIFY_BCAST": "1",
+    "SGLANG_Q35MF_EDGE_SPARSE_VERIFY_SAMPLING": "1",
+    "SGLANG_Q35MF_FUSED_ACCEPT": "1",
+    "SGLANG_Q35MF_MKH_N3B": "1",
+    "SGLANG_Q35MF_MKH_N3C": "1",
+    "SGLANG_Q35MF_SPEC_RELAY_BYPASS": "1",
+    "SGLANG_Q38C_EXTEND_FASTPATH": "1",
+    "SGLANG_Q38C_GDN_FRONT12": "1",
+    "SGLANG_Q38C_HC_CLUSTER_M4ONLY": "1",
+    "SGLANG_Q38C_LOOKUP_NATIVE": "1",
+    "SGLANG_Q38C_MK_GDN": "1",
+    "SGLANG_Q38C_MK_MTP": "0",
+    "SGLANG_Q38C_MK_QSA": "1",
+    "SGLANG_Q38C_QSA_PDL_FIX": "1",
+    "SGLANG_Q38C_SCORE_Q4": "1",
+    "SGLANG_Q38C_SCORE_Q4_N16": "1",
+    "SGLANG_Q38C_TOPK_ZERO_START": "1",
+    "SGLANG_Q38_HC_SMALLM16": "1",
+    "SGLANG_Q38_LMHEAD_DIE_LOCAL": "1",
+    "SGLANG_Q38_QKV_T32": "0",
+    "SGLANG_Q38_TP1_LOWM_ROUTES": "0",
+    "SGLANG_QSA_GROUPED_SCORE": "1",
+    "SGLANG_QSA_PREFILL_FAST_SELECT_TOPK": "onepass",
+    "SGLANG_QSA_PREFILL_FAST_SELECT_WIDE_LOGITS_MB": "1024",
+    "SGLANG_QSA_PREFILL_PACK_MAX_MB": "2048",
+    "SGLANG_QSA_PREFILL_TOPK_BRIDGE_DIRECT": "1",
+    "SGLANG_QSA_QPF": "1",
+    "SGLANG_QSA_QPF_SRC_DIR": "/tmp/sglang-qsa-qpf",
+    "SGLANG_QSA_SPLIT_TOPK": "1",
+    "SGLANG_QSA_UNION_PREFILL_OUT_ALIAS": "1",
+    "SGLANG_QSA_UNION_PREFILL_RESCALE_LOG2": "64",
+    "SGLANG_QSA_UNION_PREFILL_ROWTILE": "1",
+    "SGLANG_QWEN_MOE_FUSED_FINALIZE_GATE_MAX_TOKENS": "16384",
+    "SGLANG_QWEN_MOE_NVFP4_PREQUANT_OVERLAP": "1",
+    "SGLANG_QWEN_MOE_PREFILL_CUTE_TRTLLM": "1",
+    "SGLANG_S8_CHUNK_PAGE_ALIGN": "1",
+    "SGLANG_SPEC_ROW_ARGMAX": "0",
+    "SGLANG_X_HC_EXTEND_MIN_ROWS": "33",
+}
+# _TP1_DECODE at --max-running-requests 1: the QSA KV prestore, plus 16 extra decode slots (below) so a D at cap 1
+# can receive up to 16 requests from the prefill while it decodes one (the PD default reserves 2).
+_RUBIN_TP1_DECODE_C1_DEFAULTS = {
+    "SGLANG_QSA_QPF_KV_PRESTORE": "1",
+}
+_RUBIN_TP1_DECODE_C1_EXTRA_SLOTS = 16
+
 # Rubin takes only the layouts named here; _TP also takes the GB300 _TP values below its own.
 _RUBIN_LAYOUT_DEFAULTS = {
     _TP: _RUBIN_TP_DEFAULTS,
     _TP1: _RUBIN_TP1_DEFAULTS,
+    _TP1_DECODE: _RUBIN_TP1_DECODE_DEFAULTS,
     _PREFILL: _RUBIN_PREFILL_DEFAULTS,
     _DP: _RUBIN_DP_DEFAULTS,
 }
@@ -1026,6 +1186,11 @@ def _layout(cfg: Any) -> str:
     if _dp_size(cfg) > 1:
         return _DP_SMALL if _per_rank_requests(cfg) <= _SMALL_BATCH_PER_RANK else _DP
     return _TP if cfg.tp_size > 1 else _TP1
+
+
+def _rubin_layout(cfg: Any) -> str:
+    layout = _layout(cfg)
+    return _TP1_DECODE if layout == _TP1 and cfg.disaggregation_mode == "decode" else layout
 
 
 def _dp_size(cfg: Any) -> int:
@@ -1061,12 +1226,20 @@ def apply_qwen4_exp_gb300_env_defaults(server_args: Any) -> None:
     if os.environ.get(_MASTER_SWITCH, "1") == "0":
         logger.info(f"Qwen4-Exp GB300 environment defaults: off ({_MASTER_SWITCH}=0).")
         return
-    layout = _layout(cfg)
+    layout = _rubin_layout(cfg) if rubin else _layout(cfg)
     if rubin and layout not in _RUBIN_LAYOUT_DEFAULTS:
         return
     sets = [_RUBIN_LAYOUT_DEFAULTS[layout]] if rubin else []
     if rubin and layout == _TP and _per_rank_requests(cfg) <= 1:
         sets.append(_RUBIN_TP_C1_DEFAULTS)
+    if rubin and layout == _TP1_DECODE and _per_rank_requests(cfg) <= 1:
+        sets.append(_RUBIN_TP1_DECODE_C1_DEFAULTS)
+        if cfg.disaggregation_decode_extra_slots is None:
+            declare_resolution(
+                server_args,
+                "apply_qwen4_exp_gb300_env_defaults",
+                disaggregation_decode_extra_slots=_RUBIN_TP1_DECODE_C1_EXTRA_SLOTS,
+            )
     if not rubin or layout == _TP:
         sets += [defaults for layouts, defaults in _GB300_ENV_DEFAULTS if layout in layouts]
     if not rubin and layout == _DP and _per_rank_requests(cfg) <= _MID_BATCH_PER_RANK:

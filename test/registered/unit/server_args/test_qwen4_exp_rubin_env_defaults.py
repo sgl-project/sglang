@@ -12,13 +12,14 @@ from sglang.test.test_utils import CustomTestCase
 register_cpu_ci(est_time=5, suite="base-a-test-cpu")
 
 
-def _server(tp_size, max_running_requests, disaggregation_mode="null"):
+def _server(tp_size, max_running_requests, disaggregation_mode="null", extra_slots=None):
     return SimpleNamespace(
         model_path="qwen4-exp",
         trust_remote_code=True,
         revision=None,
         model_config_parser=None,
         disaggregation_mode=disaggregation_mode,
+        disaggregation_decode_extra_slots=extra_slots,
         attn_dp_size=1,
         dp_size=1,
         enable_dp_attention=False,
@@ -35,7 +36,7 @@ def _pd_server(mode):
     return cfg
 
 
-def _rubin_defaults(cfg):
+def _rubin_defaults(cfg, server_args=None):
     with (
         patch.dict(os.environ, {}, clear=True),
         patch.object(hook, "resolving_view", return_value=cfg),
@@ -45,7 +46,7 @@ def _rubin_defaults(cfg):
         patch("sglang.srt.utils.is_sm103", return_value=False),
         patch("sglang.srt.utils.is_sm107", return_value=True),
     ):
-        hook.apply_qwen4_exp_gb300_env_defaults(SimpleNamespace())
+        hook.apply_qwen4_exp_gb300_env_defaults(server_args or SimpleNamespace())
         return dict(os.environ)
 
 
@@ -107,9 +108,10 @@ class TestQwen4ExpRubinEnvDefaults(CustomTestCase):
             (4, 1, "null"),
             (4, 8, "null"),
             (1, None, "prefill"),
+            (1, 1, "decode"),
         ):
             cfg = _server(tp_size, max_running_requests, mode)
-            layouts.add(hook._layout(cfg))
+            layouts.add(hook._rubin_layout(cfg))
             with self.subTest(
                 tp_size=tp_size, max_running_requests=max_running_requests, mode=mode
             ):
@@ -195,6 +197,46 @@ class TestQwen4ExpRubinEnvDefaults(CustomTestCase):
             with self.subTest(tp_size=4, max_running_requests=max_running_requests):
                 env = _rubin_defaults(_server(4, max_running_requests))
                 self.assertFalse(set(stack) & set(env))
+
+    def test_rubin_tp1_decode_takes_the_compliant_c80_set(self):
+        # The c80 1P7D decode worker (TP1, cap 1): its own set, not the aggregated _TP1 one.
+        cfg = _server(1, 1, "decode")
+        self.assertEqual(hook._layout(cfg), hook._TP1)  # GB300 keeps serving it as _TP1
+        self.assertEqual(hook._rubin_layout(cfg), hook._TP1_DECODE)
+        server_args = SimpleNamespace()
+        env = _rubin_defaults(cfg, server_args)
+        self.assertEqual(env.get("SGLANG_Q38C_MK_GDN"), "1")
+        self.assertEqual(env.get("SGLANG_Q38_LMHEAD_DIE_LOCAL"), "1")
+        self.assertEqual(env.get("SGLANG_QSA_QPF_KV_PRESTORE"), "1")
+        self.assertNotIn("SGLANG_QSA_FP8_POOL_VERIFY", env)  # aggregated _TP1 only
+        # Q10, and the low-M route classes that failed the forward-logprob probe.
+        for name in (
+            "SGLANG_GREEDY_DRAFT_FASTPATH",
+            "SGLANG_Q38C_MK_MTP",
+            "SGLANG_SPEC_ROW_ARGMAX",
+            "SGLANG_ENABLE_SM107_BF16_SMALLM_NONBITWISE_ROUTES",
+            "SGLANG_ENABLE_SM107_BF16_SMALLM_NONBITWISE_LOWM_ROUTES",
+            "SGLANG_Q38_TP1_LOWM_ROUTES",
+            "SGLANG_Q38_QKV_T32",
+        ):
+            self.assertEqual(env.get(name), "0", name)
+        for name in ("Q38_MTP_FULL_INPUT_FOLD", "Q38_MTP_POSTVERIFY_FUSED_ACCEPT", "SGLANG_Q38C_LOOP_GLUE"):
+            self.assertNotIn(name, env)
+        self.assertEqual(
+            server_args._resolved_overrides,
+            [("apply_qwen4_exp_gb300_env_defaults", {"disaggregation_decode_extra_slots": 16})],
+        )
+
+    def test_rubin_tp1_decode_cap1_set_needs_cap1_and_keeps_explicit_slots(self):
+        server_args = SimpleNamespace()
+        env = _rubin_defaults(_server(1, 2, "decode"), server_args)
+        self.assertEqual(env.get("SGLANG_Q38C_MK_GDN"), "1")
+        self.assertNotIn("SGLANG_QSA_QPF_KV_PRESTORE", env)
+        self.assertFalse(hasattr(server_args, "_resolved_overrides"))
+        server_args = SimpleNamespace()
+        env = _rubin_defaults(_server(1, 1, "decode", extra_slots=4), server_args)
+        self.assertEqual(env.get("SGLANG_QSA_QPF_KV_PRESTORE"), "1")
+        self.assertFalse(hasattr(server_args, "_resolved_overrides"))
 
 
 if __name__ == "__main__":
