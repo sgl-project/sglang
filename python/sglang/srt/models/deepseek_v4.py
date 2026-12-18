@@ -16,6 +16,7 @@ from typing import (
     List,
     NamedTuple,
     Optional,
+    Sequence,
     Set,
     Tuple,
     Union,
@@ -5244,33 +5245,111 @@ class DeepseekV4ForCausalLM(
     def pad_input_ids(self, input_ids: array, mm_inputs) -> array:
         return pad_mm_tokens(input_ids, mm_inputs)
 
+    @staticmethod
+    def _plan_sharded_vit_items(
+        item_shapes: Sequence[Tuple[int, int]],
+        downsample_ratio: int,
+        world_size: int,
+    ) -> Tuple[List[List[int]], List[int]]:
+        """Assign images across CP/TP ranks by descending patch count (LPT)."""
+        r = downsample_ratio
+        span_lens = [
+            len(image_token_types((h + r - 1) // r, (w + r - 1) // r))
+            for h, w in item_shapes
+        ]
+        per_rank_items: List[List[int]] = [[] for _ in range(world_size)]
+        rank_loads = [0] * world_size
+        ordered_indices = sorted(
+            range(len(item_shapes)),
+            key=lambda idx: (-item_shapes[idx][0] * item_shapes[idx][1], idx),
+        )
+        for idx in ordered_indices:
+            target_rank = min(
+                range(world_size), key=lambda rank: (rank_loads[rank], rank)
+            )
+            per_rank_items[target_rank].append(idx)
+            rank_loads[target_rank] += item_shapes[idx][0] * item_shapes[idx][1]
+        return per_rank_items, span_lens
+
+    def _encode_single_image_span(
+        self, item, device: torch.device, dtype: torch.dtype
+    ) -> torch.Tensor:
+        h, w = int(item.n_vit_h), int(item.n_vit_w)
+        pixels = torch.as_tensor(item.feature, device=device)
+        plan = item.model_specific_data.get(GPU_PLAN_KEY)
+        patches = (
+            materialize_image_gpu(pixels, plan).to(dtype)
+            if plan is not None
+            else pixels.to(dtype)
+        )
+        features = self.aligner(self.vision(patches, h, w), h, w)
+        r = self.config.vision_downsample_ratio
+        types = image_token_types((h + r - 1) // r, (w + r - 1) // r).to(device)
+        span = torch.empty(
+            (len(types), self.config.hidden_size), device=device, dtype=dtype
+        )
+        span[types == 0] = self.image_start
+        span[types == 1] = features.to(dtype)
+        span[types == 2] = self.image_newline
+        span[types == 3] = self.image_end
+        return span
+
     def get_image_feature(self, items):
         """Return complete spans for the shared MM cache and chunk scheduler."""
+        if not items:
+            return []
 
-        spans = []
         device, dtype = self.image_start.device, self.image_start.dtype
+        # Reconstruct IPC handles uniformly on all ranks so consumer counts match.
         for item in items:
             item.reconstruct(device.index)
-            h, w = int(item.n_vit_h), int(item.n_vit_w)
-            pixels = torch.as_tensor(item.feature, device=device)
-            plan = item.model_specific_data.get(GPU_PLAN_KEY)
-            patches = (
-                materialize_image_gpu(pixels, plan).to(dtype)
-                if plan is not None
-                else pixels.to(dtype)
-            )
-            features = self.aligner(self.vision(patches, h, w), h, w)
-            r = self.config.vision_downsample_ratio
-            types = image_token_types((h + r - 1) // r, (w + r - 1) // r).to(device)
-            span = torch.empty(
-                (len(types), self.config.hidden_size), device=device, dtype=dtype
-            )
-            span[types == 0] = self.image_start
-            span[types == 1] = features.to(dtype)
-            span[types == 2] = self.image_newline
-            span[types == 3] = self.image_end
-            spans.append(span)
-        return spans
+
+        parallel = get_parallel()
+        shard_group = (
+            parallel.attn_cp_group
+            if parallel.attn_cp_size > 1
+            else parallel.attn_tp_group
+        )
+        world_size = (
+            getattr(shard_group, "world_size", 1) if shard_group is not None else 1
+        )
+        if len(items) <= 1 or world_size <= 1:
+            return [
+                self._encode_single_image_span(item, device, dtype) for item in items
+            ]
+
+        item_shapes = [(int(item.n_vit_h), int(item.n_vit_w)) for item in items]
+        per_rank_items, span_lens = self._plan_sharded_vit_items(
+            item_shapes,
+            self.config.vision_downsample_ratio,
+            world_size,
+        )
+        rank = shard_group.rank_in_group
+        max_rank_tokens = max(
+            (sum(span_lens[idx] for idx in indices) for indices in per_rank_items),
+            default=0,
+        )
+
+        local_buf = torch.zeros(
+            (max_rank_tokens, self.config.hidden_size), device=device, dtype=dtype
+        )
+        write_offset = 0
+        for idx in per_rank_items[rank]:
+            span = self._encode_single_image_span(items[idx], device, dtype)
+            span_len = span_lens[idx]
+            local_buf[write_offset : write_offset + span_len].copy_(span)
+            write_offset += span_len
+
+        gathered = shard_group.all_gather(local_buf, dim=0)
+        spans: List[Optional[torch.Tensor]] = [None] * len(items)
+        for src_rank, indices in enumerate(per_rank_items):
+            read_offset = src_rank * max_rank_tokens
+            for idx in indices:
+                span_len = span_lens[idx]
+                # Clone so per-item MM cache entries do not pin the gathered buffer.
+                spans[idx] = gathered[read_offset : read_offset + span_len].clone()
+                read_offset += span_len
+        return [span for span in spans if span is not None]
 
     def _prepare_mm_embeddings(self, input_ids, forward_batch):
         # Keep scheduler hash IDs intact: the shared embedder clamps its input in place.
