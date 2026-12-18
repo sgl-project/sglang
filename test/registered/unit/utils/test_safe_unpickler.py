@@ -14,7 +14,7 @@ from sglang.srt.utils.serialization import (
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase
 
-register_cpu_ci(est_time=11, suite="base-a-test-cpu")
+register_cpu_ci(est_time=3, suite="base-a-test-cpu")
 
 
 class TestSafeUnpickler(CustomTestCase):
@@ -108,6 +108,26 @@ class TestSafeUnpickler(CustomTestCase):
         for payload in (current, pre_move):
             with self.subTest(payload=payload):
                 self.assertIs(safe_pickle_loads(payload), Modality.IMAGE)
+
+    def test_modality_round_trips_under_default_and_highest_protocols(self):
+        from enum import Enum
+        from unittest.mock import patch
+
+        from sglang.srt.multimodal.modality import Modality
+
+        # Simulate CPython 3.11.0-3.11.4's name-based Enum.__reduce_ex__
+        # (reduces to (getattr, (cls, name))) so modern Python CI also catches
+        # any regression if Modality.__reduce_ex__ is removed.
+        def _cpython_311_0_to_4_reduce_ex(self, proto):
+            return getattr, (type(self), self.name)
+
+        with patch.object(Enum, "__reduce_ex__", _cpython_311_0_to_4_reduce_ex):
+            for modality in Modality.all():
+                for protocol in (2, pickle.DEFAULT_PROTOCOL, pickle.HIGHEST_PROTOCOL):
+                    with self.subTest(modality=modality, protocol=protocol):
+                        payload = pickle.dumps(modality, protocol=protocol)
+                        self.assertNotIn(b"getattr", payload)
+                        self.assertIs(safe_pickle_loads(payload), modality)
 
 
 if __name__ == "__main__":

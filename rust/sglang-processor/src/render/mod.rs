@@ -23,14 +23,16 @@ mod thinking;
 use self::legacy::LegacyFormatter;
 use self::loader::DeveloperErrors;
 pub use self::loader::load_chat_formatter;
-pub use self::media::extract_images;
+pub use self::media::{
+    MediaKind, MediaPlaceholders, MediaPrompt, MediaRef, extract_images, extract_videos,
+};
 pub(crate) use self::models::deepseek_v4_thinking;
 pub use self::models::{DeepSeekTokenizer, continues_final_message};
 use self::models::{
-    QWEN38_DEVELOPER_ERROR, deep_sort, encode_tools_to_typescript, is_glm53, is_minimax_m3,
-    is_qwen38, is_step3p5, preserve_messages, prints_arguments_as_xml, render_deepseek_v4,
-    render_glm53, render_kimi_k3, render_minimax_m3, render_qwen38, render_step3p5,
-    takes_content_parts,
+    MINIMAX_M3_IMAGE_TOKEN, QWEN38_DEVELOPER_ERROR, deep_sort, encode_tools_to_typescript, is_beam,
+    is_glm53, is_minimax_m3, is_qwen38, is_step3p5, preserve_messages, prints_arguments_as_xml,
+    render_beam, render_deepseek_v4, render_glm53, render_kimi_k3, render_minimax_m3,
+    render_qwen38, render_step3p5, takes_content_parts,
 };
 #[cfg(feature = "openai")]
 pub(crate) use self::models::{
@@ -72,6 +74,12 @@ pub enum ChatFormatter {
     KimiK25 {
         formatter: PromptFormatter,
         thinking: ThinkingTemplates,
+    },
+    /// Beam's Jinja template, which `render_request` renders as SGLang does.
+    Beam {
+        formatter: PromptFormatter,
+        /// Private context key, chosen not to collide with template variables.
+        message_context: String,
     },
     /// DeepSeek-V4 through deepseek-recipe, with the checkpoint tokenizer when known.
     DeepSeekV4(Option<Arc<DeepSeekTokenizer>>),
@@ -142,7 +150,8 @@ impl ChatFormatter {
                     message: QWEN38_DEVELOPER_ERROR.to_owned(),
                 })
             }
-            ChatFormatter::Glm53(formatter)
+            ChatFormatter::Beam { formatter, .. }
+            | ChatFormatter::Glm53(formatter)
             | ChatFormatter::MiniMaxM3 { formatter, .. }
             | ChatFormatter::Qwen38 { formatter, .. }
             | ChatFormatter::Step3p5 { formatter, .. } => render_oai(formatter, request),
@@ -205,8 +214,8 @@ impl ChatFormatter {
     /// `chat_template_kwargs`, returning the prompt and the
     /// `continue_final_message` prefix SGLang tokenizes separately.
     /// The body must be one SGLang's `ChatCompletionRequest` accepts; it is not
-    /// re-validated. Only DeepSeek-V4, V4.1, GLM-5.3, Kimi K3, MiniMax-M3, Qwen3.8
-    /// and StepFun render this way; others use [`Self::render_prompt`].
+    /// re-validated. Only Beam, DeepSeek-V4, V4.1, GLM-5.3, Kimi K3, MiniMax-M3,
+    /// Qwen3.8 and StepFun render this way; others use [`Self::render_prompt`].
     pub fn render_request(
         &self,
         request: Value,
@@ -214,6 +223,10 @@ impl ChatFormatter {
     ) -> Result<(RenderedPrompt, String), TemplateError> {
         let text = |(prompt, prefix)| (RenderedPrompt::text(prompt), prefix);
         match self {
+            ChatFormatter::Beam {
+                formatter,
+                message_context,
+            } => render_beam(formatter, message_context, request, default_kwargs).map(text),
             // recipe renders a continued final message itself, so no prefix follows.
             ChatFormatter::DeepSeekV4(_) | ChatFormatter::DeepSeekV41(_) => {
                 let v41 = matches!(self, ChatFormatter::DeepSeekV41(_));
@@ -243,6 +256,7 @@ impl ChatFormatter {
                 message_context,
                 request,
                 default_kwargs,
+                None,
             )
             .map(text),
             ChatFormatter::Qwen38 {
@@ -265,9 +279,60 @@ impl ChatFormatter {
             .map(text),
             _ => Err(RenderError::Declined("this formatter's requests".into())),
         }
-        .map_err(|error| match error {
-            RenderError::Declined(message) => TemplateError::NeedsRenderFallback { message },
-            RenderError::Failed(message) => TemplateError::Renderer { message },
+        .map_err(template_error)
+    }
+
+    /// Placeholder tokens this formatter emits in
+    /// [`Self::render_request_with_media`], by modality. All fields are `None`
+    /// for formatters that decline media.
+    pub fn media_placeholders(&self) -> MediaPlaceholders {
+        match self {
+            ChatFormatter::MiniMaxM3 {
+                content_parts: Some(true),
+                ..
+            } => MediaPlaceholders {
+                image: Some(MINIMAX_M3_IMAGE_TOKEN),
+                ..MediaPlaceholders::default()
+            },
+            _ => MediaPlaceholders::default(),
+        }
+    }
+
+    /// Render an SGLang chat request body with its supported media parts as
+    /// placeholders, returning the prompt, continuation prefix, media items in
+    /// placeholder order, and placeholder tokens.
+    pub fn render_request_with_media(
+        &self,
+        request: Value,
+        default_kwargs: &HashMap<String, Value>,
+    ) -> Result<MediaPrompt, TemplateError> {
+        let ChatFormatter::MiniMaxM3 {
+            formatter,
+            xml_arguments,
+            content_parts,
+            message_context,
+        } = self
+        else {
+            return Err(template_error(RenderError::Declined(
+                "this formatter's media".into(),
+            )));
+        };
+        let mut media = Vec::new();
+        let (prompt, prefix) = render_minimax_m3(
+            formatter,
+            *xml_arguments,
+            *content_parts,
+            message_context,
+            request,
+            default_kwargs,
+            Some(&mut media),
+        )
+        .map_err(template_error)?;
+        Ok(MediaPrompt {
+            prompt: RenderedPrompt::text(prompt),
+            prefix,
+            media,
+            placeholders: self.media_placeholders(),
         })
     }
 
@@ -339,6 +404,7 @@ impl ChatFormatter {
     pub fn stop_strs(&self) -> Option<OneOrMany<String>> {
         match self {
             ChatFormatter::HuggingFace { .. }
+            | ChatFormatter::Beam { .. }
             | ChatFormatter::KimiK25 { .. }
             | ChatFormatter::DeepSeekV4(_)
             | ChatFormatter::DeepSeekV41(_)
@@ -351,11 +417,11 @@ impl ChatFormatter {
         }
     }
 
-    /// Whether the template always reasons, as `template_detection` resolves
-    /// GLM-5.3's (`glm53_always_think`) and the Jinja templates it detects.
+    /// Whether the template always reasons (Beam, GLM-5.3, and detected Jinja
+    /// templates).
     pub fn always_thinks(&self) -> bool {
         match self {
-            ChatFormatter::Glm53(_) => true,
+            ChatFormatter::Beam { .. } | ChatFormatter::Glm53(_) => true,
             ChatFormatter::HuggingFace { thinking, .. }
             | ChatFormatter::KimiK25 { thinking, .. }
             | ChatFormatter::Step3p5 { thinking, .. } => {
@@ -411,8 +477,7 @@ impl ChatFormatter {
                     .insert("thinking".into(), Value::Bool(enabled));
                 Some(enabled)
             }
-            // `template_detection`'s `glm53_always_think`.
-            ChatFormatter::Glm53(_) => Some(true),
+            ChatFormatter::Beam { .. } | ChatFormatter::Glm53(_) => Some(true),
             // M3 reads `thinking_mode`, which its reasoning parser resolves.
             ChatFormatter::MiniMaxM3 { .. } | ChatFormatter::Legacy(_) => None,
         }
@@ -511,6 +576,13 @@ pub(crate) enum RenderError {
     Declined(String),
     /// An invalid request, or one the template rejects.
     Failed(String),
+}
+
+fn template_error(error: RenderError) -> TemplateError {
+    match error {
+        RenderError::Declined(message) => TemplateError::NeedsRenderFallback { message },
+        RenderError::Failed(message) => TemplateError::Renderer { message },
+    }
 }
 
 impl From<String> for RenderError {

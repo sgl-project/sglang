@@ -12,7 +12,7 @@ from sglang.test.ci.ci_register import register_cuda_ci
 from sglang.test.test_marlin_utils import awq_marlin_quantize, marlin_quantize
 from sglang.test.test_utils import CustomTestCase
 
-register_cuda_ci(est_time=242, stage="base-b", runner_config="1-gpu-small")
+register_cuda_ci(est_time=91, stage="base-b", runner_config="1-gpu-small")
 
 set_global_server_args_for_scheduler(ServerArgs(model_path="dummy"))
 
@@ -148,6 +148,10 @@ def marlin_moe_generate_valid_test_cases():
     for case in all_combinations:
         if is_valid(*case):
             cases.append(case)
+    # End-to-end Marlin alignment with the production top-8 router shape.
+    cases.append(
+        (16, 128, 256, 128, 8, torch.bfloat16, 128, False, scalar_types.uint4, True)
+    )
     return cases
 
 
@@ -157,6 +161,59 @@ class TestFusedMarlinMoe(CustomTestCase):
         if not torch.cuda.is_available():
             raise unittest.SkipTest("This test requires a CUDA device.")
         torch.set_default_device("cuda")
+
+    def test_fp8_w8a16_moe(self):
+        from types import SimpleNamespace
+
+        from sglang.srt.layers.quantization.marlin_utils_fp8 import (
+            prepare_moe_fp8_layer_for_marlin,
+        )
+        from sglang.srt.lora.moe.base_gemm_provider.marlin import (
+            MarlinFp8PairProvider,
+        )
+        from sglang.srt.lora.moe.quant_info import MoeLoraFp8MarlinQuantInfo
+
+        if torch.cuda.get_device_capability()[0] < 9:
+            self.skipTest("FP8 Marlin MoE requires SM90 or newer")
+
+        dim, experts = 128, 2
+        rng = torch.Generator(device="cuda").manual_seed(3)
+        w13 = torch.randn(experts, 2 * dim, dim, generator=rng).to(torch.float8_e4m3fn)
+        w2 = torch.randn(experts, dim, dim, generator=rng).to(torch.float8_e4m3fn)
+        layer = SimpleNamespace(
+            w13_weight=w13,
+            w2_weight=w2,
+            w13_weight_scale=torch.full((experts, 2 * dim, 1), 0.125),
+            w2_weight_scale=torch.full((experts, dim, 1), 0.0625),
+            hidden_size=dim,
+            intermediate_size_per_partition=dim,
+            num_local_experts=experts,
+            moe_runner_config=SimpleNamespace(
+                is_gated=True, activation="silu", apply_router_weight_on_input=False
+            ),
+        )
+        prepare_moe_fp8_layer_for_marlin(
+            layer, [1, 128], torch.bfloat16, scales="weight_scale"
+        )
+        provider = MarlinFp8PairProvider(MoeLoraFp8MarlinQuantInfo.from_layer(layer))
+        x = torch.randn(3, dim, generator=rng, dtype=torch.bfloat16)
+        ids = torch.tensor([[0], [1], [1]], dtype=torch.int32)
+        state = provider.prepare(x, ids, 1)
+        gateup = x.new_zeros(provider.gateup_out_shape(state))
+        provider.gateup(state, gateup)
+        out = x.new_zeros(provider.down_out_shape(state))
+        provider.down(state, SiluAndMul()(gateup), out)
+
+        ref = torch_experts(
+            x,
+            w13.bfloat16() * 0.125,
+            w2.bfloat16() * 0.0625,
+            x.new_ones(ids.shape),
+            ids,
+        )
+        self.assertLess(
+            float((out.float() - ref.float()).norm() / ref.float().norm()), 0.02
+        )
 
     def test_fused_marlin_moe(self):
         test_cases = marlin_moe_generate_valid_test_cases()
@@ -298,6 +355,9 @@ class TestFusedMarlinMoe(CustomTestCase):
                 from sglang.srt.layers.moe.topk import fused_topk_torch_native
 
                 topk_weights, topk_ids = fused_topk_torch_native(a, score, topk, False)
+                if e == 128:
+                    # Match the production router dtype for medium-batch alignment.
+                    topk_ids = topk_ids.to(torch.int32)
 
                 torch_output = torch_moe(
                     a,
@@ -405,7 +465,7 @@ class TestFusedMarlinMoe(CustomTestCase):
                     marlin_output, torch_output, atol=5e-2, rtol=0
                 )
 
-    def test_fused_marlin_moe_expert_parallelism(self):
+    def _run_expert_parallelism_test(self, *, remote_routes: bool = False):
         m_list = [1, 16, 128]
         e_list = [8, 16]
 
@@ -435,7 +495,10 @@ class TestFusedMarlinMoe(CustomTestCase):
                     w2_full = torch.randn((e, k, n), device="cuda", dtype=dtype) / 20
 
                     score = torch.randn((m, e), device="cuda", dtype=dtype)
-                    score[:, e_ids] += 10.0
+                    if remote_routes:
+                        score[0, e_ids] = -100.0
+                    else:
+                        score[:, e_ids] += 10.0
 
                     w1 = w1_full[e_ids]
                     w2 = w2_full[e_ids]
@@ -481,6 +544,12 @@ class TestFusedMarlinMoe(CustomTestCase):
                     topk_weights, topk_ids = fused_topk_torch_native(
                         a, score, topk, False
                     )
+                    if remote_routes:
+                        marlin_topk_ids = e_map[topk_ids].to(torch.int32)
+                        self.assertTrue((marlin_topk_ids == -1).any())
+                        self.assertTrue((marlin_topk_ids[0] == -1).all())
+                    else:
+                        marlin_topk_ids = topk_ids
 
                     w_ref1_full = w1_full.clone()
                     w_ref2_full = w2_full.clone()
@@ -505,7 +574,7 @@ class TestFusedMarlinMoe(CustomTestCase):
                         scales2,
                         score,
                         topk_weights,
-                        topk_ids,
+                        marlin_topk_ids,
                         global_num_experts=e,
                         expert_map=e_map,
                         num_bits=4,
@@ -515,6 +584,19 @@ class TestFusedMarlinMoe(CustomTestCase):
                     torch.testing.assert_close(
                         marlin_output, torch_output, atol=5e-2, rtol=0
                     )
+                    if remote_routes:
+                        torch.testing.assert_close(
+                            marlin_output[0],
+                            torch.zeros_like(marlin_output[0]),
+                            atol=0,
+                            rtol=0,
+                        )
+
+    def test_fused_marlin_moe_expert_parallelism(self):
+        self._run_expert_parallelism_test(remote_routes=False)
+
+    def test_fused_marlin_moe_expert_parallelism_remote_routes(self):
+        self._run_expert_parallelism_test(remote_routes=True)
 
 
 if __name__ == "__main__":
