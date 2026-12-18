@@ -276,6 +276,74 @@ void _micro_gemm(
   }
 }
 
+#if defined(CPU_CAPABILITY_AMX_FP8) && defined(CPUBLAS_BRGEMM_F8F8F32) && defined(_tile_dphf8ps)
+constexpr int kSmallM = 4;
+
+template <int act_quant_mode, int wei_quant_mode>
+void small_m_fp8(
+    const at::Float8_e4m3fn* a,
+    const at::Float8_e4m3fn* b,
+    const float* a_scales,
+    const float* b_scales,
+    const float* bias,
+    at::BFloat16* out,
+    int64_t M,
+    int64_t N,
+    int64_t K) {
+  constexpr bool grouped = wei_quant_mode == PER_GROUP;
+  const int64_t groups = grouped ? K / 128 : 1;
+  const int64_t group_k = grouped ? 128 : K;
+  const uint8_t rows = static_cast<uint8_t>(M);
+  // Tiles 0/1 accumulate M x 16, tile 2 holds M x 64 activations, tiles 3/4 hold VNNI4 weights.
+  struct alignas(64) TileConfig {
+    uint8_t palette = 1;
+    uint8_t reserved[15] = {};
+    uint16_t colsb[16] = {64, 64, 64, 64, 64};
+    uint8_t tile_rows[16];
+  };
+  const TileConfig config{.tile_rows = {rows, rows, rows, 16, 16}};
+  parallel_for(N / BLOCK_N, [&](int begin, int end) {
+    if (begin >= end) {
+      return;
+    }
+    alignas(64) float partial[kSmallM * BLOCK_N];
+    alignas(64) float sum[kSmallM * BLOCK_N];
+    _tile_loadconfig(&config);
+    for (int nc = begin; nc < end; ++nc) {
+      const int64_t n = nc * BLOCK_N;
+      const auto* scales = b_scales + n * groups;
+      for (int64_t g = 0; g < groups; ++g) {
+        _tile_zero(0);
+        _tile_zero(1);
+        for (int64_t k = g * group_k; k < (g + 1) * group_k; k += 64) {
+          const auto* w = b + n * K + k * BLOCK_N;
+          _tile_loadd(2, a + k, K);
+          _tile_loadd(3, w, 128);
+          _tile_loadd(4, w + 64, 128);
+          _tile_dphf8ps(0, 2, 3);
+          _tile_dphf8ps(1, 2, 4);
+        }
+        _tile_stored(0, partial, 128);
+        _tile_stored(1, partial + 16, 128);
+        if constexpr (grouped) {
+          const float* scale = scales + g * BLOCK_N;
+          if (g == 0) {
+            _accumulate_result<false, BLOCK_N, act_quant_mode, PER_GROUP>(
+                sum, partial, nullptr, scale, M, BLOCK_N, BLOCK_N);
+          } else {
+            _accumulate_result<true, BLOCK_N, act_quant_mode, PER_GROUP>(
+                sum, partial, nullptr, scale, M, BLOCK_N, BLOCK_N);
+          }
+        }
+      }
+      store_out<at::BFloat16, BLOCK_N, act_quant_mode, wei_quant_mode>(
+          grouped ? sum : partial, out + n, M, N, a_scales, scales, bias ? bias + n : nullptr);
+    }
+    _tile_release();
+  });
+}
+#endif
+
 template <typename out_dtype, bool cpublas_can_pack, int act_quant_mode, int wei_quant_mode>
 void _float8_linear_impl(
     const at::Tensor& input,
@@ -329,6 +397,19 @@ void _float8_linear_impl(
     TORCH_CHECK(bias.value().dim() == 1 && bias.value().numel() == N, "Float8 linear: bias must have shape [N]");
   }
   const float* bias_ptr = bias.has_value() ? bias.value().data_ptr<float>() : nullptr;
+
+#if defined(CPU_CAPABILITY_AMX_FP8) && defined(CPUBLAS_BRGEMM_F8F8F32) && defined(_tile_dphf8ps)
+  if constexpr (
+      cpublas_can_pack && std::is_same_v<out_dtype, at::BFloat16> && act_quant_mode != PER_GROUP &&
+      wei_quant_mode != PER_TENSOR) {
+    // For small decode batches, avoid a BRGEMM call per N block and scale group.
+    if (M <= kSmallM && K % 64 == 0 && (wei_quant_mode == PER_ROW || (block_k == 128 && group_size == 128)) &&
+        has_amx_fp8()) {
+      return small_m_fp8<act_quant_mode, wei_quant_mode>(
+          a_ptr, b_ptr, a_scales_ptr, b_scales_ptr, bias_ptr, c_ptr, M, N, K);
+    }
+  }
+#endif
 
   int64_t block_size = block_m * block_n;
   int64_t num_thread = at::get_num_threads();

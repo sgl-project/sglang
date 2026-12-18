@@ -372,7 +372,24 @@ class TestGemm(CustomTestCase):
                 torch.bfloat16,
             )
 
-    @parametrize(M=[0, 1, 11, 130], N=[128, 224], K=[512, 1024], has_bias=[False, True])
+    def test_fp8_w8a8_small_m_row_scales(self):
+        # Three 64-byte K tiles and distinct channel scales expose tile stride errors.
+        weight = torch.randint(-8, 9, (96, 192)).to(torch.float8_e4m3fn)
+        scales = torch.arange(1, 97, dtype=torch.float32) / 128
+        packed, ps = torch.ops.sgl_kernel.float8_linear_prepack_cpu(weight, scales)
+        x = torch.randint(-8, 9, (4, 192)).to(weight.dtype)
+        bias = torch.arange(96, dtype=torch.float32)
+        scale = torch.tensor(0.125)
+        ref = (x.float() @ weight.float().T * scale * scales + bias).bfloat16()
+        for rows in (1, 2, 3, 4):
+            out = torch.ops.sgl_kernel.float8_linear_cpu(
+                x[:rows], scale, packed, ps, bias, torch.bfloat16
+            )
+            torch.testing.assert_close(out, ref[:rows], atol=0, rtol=0)
+
+    @parametrize(
+        M=[0, 1, 4, 11, 130], N=[128, 224], K=[512, 1024], has_bias=[False, True]
+    )
     def test_fp8_w8a8_gemm(self, M, N, K, has_bias):
         # dynamic per-row activation quantization, 128-wide block weight scales
         weight = (torch.randn(N, K) * 8).to(torch.float8_e4m3fn)
