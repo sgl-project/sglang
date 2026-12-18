@@ -28,11 +28,12 @@ from sglang.srt.lora.lora_drainer import LoRADrainer
 from sglang.srt.lora.lora_manager import LoRAManager
 from sglang.srt.lora.mem_pool import EMPTY_SLOT, LoRAMemoryPool
 from sglang.srt.lora.utils import LoRAType
-from sglang.srt.managers.schedule_policy import AddReqResult, SchedulePolicy
+from sglang.srt.managers.schedule_policies.planner import SchedulePlanner
 from sglang.srt.managers.scheduler import Scheduler
 from sglang.srt.managers.scheduler_components.metrics_reporter import (
     SchedulerMetricsReporter,
 )
+from sglang.srt.managers.scheduler_components.prefill_admission import AddReqResult
 from sglang.srt.managers.scheduler_components.request_list import (
     IndexedReqList,
     KeyedReqList,
@@ -55,14 +56,14 @@ def _batch(*reqs):
 
 def _lora_manager(slots):
     pool = LoRAMemoryPool.__new__(LoRAMemoryPool)
-    pool.max_loras_per_batch = slots
+    pool.max_device_loras = slots
     pool.uid_to_buffer_id = {}
     pool.buffer_id_to_uid = [EMPTY_SLOT] * slots
     pool.eviction_policy = get_eviction_policy("lru")
     pool.load_lora_weight_to_buffer = lambda *_args: None
 
     manager = LoRAManager.__new__(LoRAManager)
-    manager.max_loras_per_batch = slots
+    manager.max_device_loras = slots
     manager.memory_pool = pool
     manager.num_pinned_loras = 0
     manager.loras = {}
@@ -132,7 +133,12 @@ class TestAllPPLoras(CustomTestCase):
 
         # Stop after LoRA admission setup, before allocating or running a prefill.
         adder = SimpleNamespace(
-            can_run_list=[], preempt_list=[], budget_state=lambda: AddReqResult.OTHER
+            can_run_list=[],
+            preempt_list=[],
+            counted_reqs=[],
+            chunked_req_waits=False,
+            budget_state=lambda: AddReqResult.OTHER,
+            memory_budget=SimpleNamespace(has_state_slots=False),
         )
         scheduler = Scheduler.__new__(Scheduler)
         scheduler.__dict__.update(
@@ -140,7 +146,7 @@ class TestAllPPLoras(CustomTestCase):
             mbs=[first, second],
             running_reqs=KeyedReqList(ListKind.DECODING),
             waiting_queue=waiting_queue,
-            lora_drainer=LoRADrainer(max_loras_per_batch=2, max_wait_time_secs=3),
+            lora_drainer=LoRADrainer(max_device_loras=2, max_wait_time_secs=3),
             enable_lora=True,
             enable_lora_overlap_loading=False,
             enable_priority_preemption=False,
@@ -150,9 +156,9 @@ class TestAllPPLoras(CustomTestCase):
             is_mixed_chunk=False,
             dllm_config=None,
             grammar_manager=SimpleNamespace(has_waiting_grammars=lambda: False),
-            policy=mock.Mock(
-                spec=SchedulePolicy,
-                _bounded_active=bounded_active,
+            schedule_planner=mock.Mock(
+                spec=SchedulePlanner,
+                bounded_lpm_active=bounded_active,
                 calc_priority=lambda waiting, *args, **kwargs: list(waiting),
                 admission_candidates=mock.Mock(side_effect=iter),
                 allows_admission=mock.Mock(return_value=True),
@@ -203,13 +209,15 @@ class TestAllPPLoras(CustomTestCase):
             )
 
         if bounded_active:
-            self.assertEqual(scheduler.policy.admission_candidates.call_count, 4)
-            self.assertEqual(scheduler.policy.allows_admission.call_count, 4)
+            self.assertEqual(
+                scheduler.schedule_planner.admission_candidates.call_count, 4
+            )
+            self.assertEqual(scheduler.schedule_planner.allows_admission.call_count, 4)
         else:
-            scheduler.policy.admission_candidates.assert_not_called()
-            scheduler.policy.allows_admission.assert_not_called()
+            scheduler.schedule_planner.admission_candidates.assert_not_called()
+            scheduler.schedule_planner.allows_admission.assert_not_called()
         # The exhausted pass budget stops before any temporary LoRA skip.
-        scheduler.policy.mark_admission_skipped.assert_not_called()
+        scheduler.schedule_planner.mark_admission_skipped.assert_not_called()
 
 
 class TestFetchKeepsLiveAdapters(CustomTestCase):
@@ -248,7 +256,7 @@ def _stage_pool(layers, embed_tokens=False, lm_head=False, added_tokens_size=0):
     with get_parallel().override(tp_size=1, tp_rank=0, attn_tp_size=1):
         return LoRAMemoryPool(
             base_hf_config=config,
-            max_loras_per_batch=1,
+            max_device_loras=1,
             dtype=torch.float32,
             max_lora_rank=RANK,
             target_modules={"o_proj", "embed_tokens", "lm_head"},
