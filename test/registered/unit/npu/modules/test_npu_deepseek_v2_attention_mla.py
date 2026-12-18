@@ -571,11 +571,18 @@ class TestDcpQProjection(CustomTestCase):
         group = MagicMock(world_size=2)
         group.all_gather.side_effect = lambda x, dim: torch.cat([x, peer], dim=dim)
         backend = SimpleNamespace(uses_dcp_partial_attention=MagicMock())
-        modes = (ForwardMode.DECODE, ForwardMode.TARGET_VERIFY)
         # Keep replicas loaded in the disabled case to isolate the runtime flag.
-        cases = ("replicate", "disabled", "unprepared", "local")
-        for dsa, mode, case in product((False, True), modes, cases):
-            backend.uses_dcp_partial_attention.return_value = case != "local"
+        cases = (
+            (ForwardMode.DECODE, "replicate"),
+            (ForwardMode.TARGET_VERIFY, "replicate"),
+            (ForwardMode.DECODE, "disabled"),
+            (ForwardMode.TARGET_VERIFY, "unprepared"),
+            (ForwardMode.EXTEND, "prefill"),
+        )
+        for dsa, (mode, case) in product((False, True), cases):
+            # Without a gathered prefix, DSA prefill still needs a Q all-gather.
+            partial_attention = dsa or case != "prefill"
+            backend.uses_dcp_partial_attention.return_value = partial_attention
             prepared = case != "unprepared"
             m.q_b_proj_qrep_weight = weight if prepared else None
             m.w_kc_qrep = torch.stack([kc, 2 * kc]) if prepared else None
@@ -606,9 +613,10 @@ class TestDcpQProjection(CustomTestCase):
             ):
                 result = prepare(m, torch.arange(_TOKENS), x, batch, None, False)
                 self.assertEqual(
-                    group.all_gather.call_count, int(case in ("disabled", "unprepared"))
+                    group.all_gather.call_count,
+                    int(partial_attention and case != "replicate"),
                 )
-                heads = m.num_local_heads if case == "local" else pe.size(1)
+                heads = pe.size(1) if partial_attention else m.num_local_heads
                 torch.testing.assert_close(result[0], pe[:, :heads])
                 torch.testing.assert_close(result[2], expected[:, :heads])
 

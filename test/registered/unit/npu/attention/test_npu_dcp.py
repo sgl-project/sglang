@@ -220,7 +220,9 @@ class TestNpuDcpReplicatedQ(CustomTestCase):
             ModelSlimMXFP8Scheme,
         )
 
-        self.hf_config.index_topk = 2048
+        self.hf_config = SimpleNamespace(
+            architectures=["KimiK31ForConditionalGeneration"], index_topk=2048
+        )
         weight = torch.arange(6 * 128).to(torch.uint8).view(6, 128)
         scale = torch.arange(24, dtype=torch.uint8).view(6, 4)
         self.proj.input_size = 128
@@ -246,14 +248,16 @@ class TestNpuDcpReplicatedQ(CustomTestCase):
                     check_stride=True,
                 )
 
-    def test_mla_preprocess_dynamic_int8_requires_matching_projections(self):
+    def test_mla_preprocess_skips_only_mismatched_int8_layer(self):
         self.hf_config.index_topk = 2048
-        self.layer.fused_qkv_a_proj_with_mqa = SimpleNamespace(scheme=None)
-        self._prepare(mlapo=True)
-        self.group.all_gather.assert_not_called()
+        skipped = SimpleNamespace(**vars(self.layer))
+        skipped.fused_qkv_a_proj_with_mqa = SimpleNamespace(scheme=None)
+        self.layer.fused_qkv_a_proj_with_mqa = SimpleNamespace(scheme=self.proj.scheme)
+        self.model.modules.return_value = [skipped, self.layer]
 
-        self.layer.fused_qkv_a_proj_with_mqa.scheme = self.proj.scheme
         self._prepare(mlapo=True)
+        self.assertIsNone(skipped.w_kc_qrep)
+        self.assertEqual(self.group.all_gather.call_count, 3)  # Q, scale, and KC
         self.assertIsNotNone(self.layer.q_b_proj_qrep)
         self.assertIsNotNone(self.layer.w_kc_qrep)
 
