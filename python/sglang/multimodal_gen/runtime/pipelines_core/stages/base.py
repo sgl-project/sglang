@@ -17,11 +17,13 @@ from enum import Enum, auto
 import torch
 from tqdm.auto import tqdm
 
+from sglang.multimodal_gen.configs.sample.sampling_params import SamplingParams
 from sglang.multimodal_gen.runtime.disaggregation.roles import RoleType
 from sglang.multimodal_gen.runtime.distributed.parallel_state import (
     get_world_rank,
     world_group_is_initialized,
 )
+from sglang.multimodal_gen.runtime.loader.utils import VAE_COMPONENT_TYPES
 from sglang.multimodal_gen.runtime.managers.memory_managers.component_manager import (
     ComponentUse,
 )
@@ -33,6 +35,7 @@ from sglang.multimodal_gen.runtime.managers.request_cancel import (
     is_request_cancel_enabled,
     raise_if_cancelled,
 )
+from sglang.multimodal_gen.runtime.models.vaes.seamless import use_vae_seamless
 from sglang.multimodal_gen.runtime.pipelines_core.schedule_batch import Req
 from sglang.multimodal_gen.runtime.pipelines_core.stages.dedup import StageDedupMixin
 from sglang.multimodal_gen.runtime.pipelines_core.stages.validators import (
@@ -446,7 +449,8 @@ class PipelineStage(StageDedupMixin, ABC):
                         MAX_REQUEST_BYTES,
                     )
                 ) as budget:
-                    result = self.forward(batch, server_args)
+                    with self._vae_seamless_scope(batch, server_args):
+                        result = self.forward(batch, server_args)
                     batch.media_bytes_remaining = budget.remaining
         finally:
             if warmup_metrics is not None:
@@ -463,6 +467,27 @@ class PipelineStage(StageDedupMixin, ABC):
             raise
 
         return result
+
+    def supports_vae_seamless(self, server_args: ServerArgs) -> bool:
+        """Whether this stage honors vae_seamless.
+
+        The shared image-VAE encode and decode stages do; another encoder or
+        decoder stage that runs a VAE its own way would leave the seam in.
+        """
+        # a denoiser declares the VAE too, but does not produce the image with it
+        return self.role_affinity == RoleType.DENOISER or not any(
+            use.component_name in VAE_COMPONENT_TYPES
+            for use in self.component_uses(server_args)
+        )
+
+    def _vae_seamless_scope(self, batch: Req, server_args: ServerArgs):
+        params = batch.sampling_params
+        value = params.vae_seamless if isinstance(params, SamplingParams) else None
+        if value is not None and not self.supports_vae_seamless(server_args):
+            raise ValueError(
+                f"{type(self).__name__} does not support vae_seamless={value!r}"
+            )
+        return use_vae_seamless(value)
 
     @abstractmethod
     def forward(
