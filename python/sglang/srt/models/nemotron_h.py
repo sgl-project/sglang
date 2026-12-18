@@ -192,6 +192,9 @@ class _PrefillSharedExpertCall:
 
     def launch(self, module, hidden_states) -> None:
         main_stream = torch.cuda.current_stream()
+        # Record inside the eager break so the event orders after any segment
+        # boundary copy into the break arena before the side stream reads it.
+        self.ready.record(main_stream)
         with torch.cuda.stream(self.stream):
             if self.graph is None:
                 # BCG warmup follows the same dependencies, without capture.
@@ -213,11 +216,15 @@ def _capture_prefill_shared_expert(module, hidden_states, call) -> None:
         call.ready.wait()
         call.output = module(hidden_states)
         call.done.record()
-    # The ready record belongs to the preceding main-stream graph. Do not
-    # replay here: that graph has only been captured, not launched yet.
+    # Do not replay here: launch records ready on the main stream right before
+    # replaying this side-stream graph.
 
 
-@eager_on_graph(True, on_capture=_capture_prefill_shared_expert)
+@eager_on_graph(
+    True,
+    on_capture=_capture_prefill_shared_expert,
+    read_only=("hidden_states",),
+)
 def _launch_prefill_shared_expert(module, hidden_states, call) -> None:
     # BCG retains this call, its graph, events and output until graph cleanup.
     # A replay launches on the same explicit stream for every layer.
@@ -454,7 +461,6 @@ class NemotronHMoE(nn.Module):
         # per executable. Keep each graph linear and launch shared experts on
         # one explicit stream, preserving overlap with the routed experts.
         call = _PrefillSharedExpertCall(_get_or_create_alt_stream(self.device_module))
-        call.ready.record()
         _launch_prefill_shared_expert(self.shared_experts, hidden_states, call)
         shared_output = call.output
         router_logits = torch.mm(

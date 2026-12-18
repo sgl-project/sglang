@@ -1354,7 +1354,20 @@ class DeepseekMLAForwardMixin:
             and get_attn_backend().data_type == torch.float8_e4m3fn
         )
 
-    @eager_on_graph
+    @eager_on_graph(
+        read_only=(
+            "q_nope_t",
+            "w_kc",
+            "k_nope",
+            "q_pe",
+            "k_pe",
+            "cos_sin_cache",
+            "llama_4_scaling",
+            "topk_indices",
+        ),
+        write_only=("attn_output_buf",),
+        scratch=("q_nope_out_buf", "q_nope_out_view"),
+    )
     def _eager_bmm_attention(
         self,
         q_nope_t: torch.Tensor,

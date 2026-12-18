@@ -226,5 +226,7 @@ def _dsa_indexer_prefill_on_capture(
 
 
 bcg_dsa_indexer_prefill_split = eager_on_graph(
-    True, on_capture=_dsa_indexer_prefill_on_capture
+    True,
+    on_capture=_dsa_indexer_prefill_on_capture,
+    read_only=("x", "q_lora", "positions"),
 )(pcg_dsa_indexer_prefill_split)

@@ -14,12 +14,13 @@
 """Breakable CUDA Graph: capture a region as a sequence of
 torch.cuda.CUDAGraph segments separated by eager break points.
 
-Each segment is a real torch.cuda.CUDAGraph. Its destructor calls
-releasePool on the shared mempool, so the pool's use_count tracks how
-many segments are alive; the pool stays pinned as long as any segment graph
-is alive. This lets weak_ref_tensor views of intermediate pool-allocated
-tensors remain valid across replays, so a break's output allocated in the
-captured region needs no other owner.
+Each segment is a real torch.cuda.CUDAGraph sharing the supplied mempool so
+pool-allocated intermediates can be reused across segments. When a
+``SharedBreakArena`` is supplied (used by multi-bucket CUDA/HIP runners),
+pool-allocated break arguments are copied through aligned slices of an external
+scratch slab instead of being weakly referenced, preventing later bucket
+captures from reassigning or clobbering active break inputs while keeping
+scratch overhead bounded to a single break.
 """
 
 import functools
@@ -27,7 +28,7 @@ import threading
 import warnings
 from contextlib import AbstractContextManager, contextmanager
 from contextvars import ContextVar
-from typing import TYPE_CHECKING, Any, Callable, Iterator, Optional
+from typing import TYPE_CHECKING, Any, Callable, Iterable, Iterator, Optional
 
 import torch
 
@@ -36,6 +37,13 @@ try:
 except ImportError:
     rt = None
 
+from sglang.srt.model_executor.runner_backend_utils.breakable_cuda_graph.break_arena import (
+    BreakBridge,
+    BreakDirectionSpec,
+    PoolSegmentTracker,
+    SharedBreakArena,
+    get_break_arena_sizer,
+)
 from sglang.srt.model_executor.runner_backend_utils.breakable_cuda_graph.capture_recorder import (
     BreakableCaptureRecorder,
 )
@@ -276,14 +284,25 @@ def eager_on_graph(
     enable: Optional[bool] = None,
     output_factory: Optional[Callable] = None,
     pass_output: bool = False,
+    read_only: Optional[Iterable[str]] = None,
+    write_only: Optional[Iterable[str]] = None,
+    scratch: Optional[Iterable[str]] = None,
 ):
     """Record an eager call between captured segments.
 
     The capture pass records the call without running it; ``on_capture``, if
     given, runs at that point for host setup a later captured segment reads.
-    Tensor arguments keep their capture-time identity and are held weakly, so a
-    buffer allocated outside the captured region needs an owner that outlives
-    the graph. Request-specific state is read inside the body when it runs.
+    When capturing with a ``SharedBreakArena``, pool-allocated tensor arguments
+    are copied through aligned slices of the external scratch arena and
+    non-pool tensors are retained strongly. Without an arena (standalone
+    captures or non-CUDA backends), tensor arguments are held weakly. Request-
+    specific state is read inside the body when it runs.
+
+    Optional direction hints (``read_only``, ``write_only``, ``scratch``) name
+    parameters whose bridged pool storages can elide the post-break OUT copy,
+    the pre-break IN copy, or both (while still allocating arena storage for
+    ``scratch`` buffers used only inside the break). Omitted parameters default
+    to bidirectional (IN and OUT copies). Aliased storages merge directions.
 
     Use ``fn.run_eager(...)`` to call the body inside an existing eager region.
     This explicit entry bypasses graph segmentation and ``on_capture``; methods
@@ -304,6 +323,13 @@ def eager_on_graph(
         return lambda inner: inner
 
     def decorator(inner: Callable):
+        direction_spec = BreakDirectionSpec.from_callable(
+            inner,
+            read_only=read_only,
+            write_only=write_only,
+            scratch=scratch,
+        )
+
         def run(*args, **kwargs) -> None:
             out = inner(*args, **kwargs)
             assert out is None, (
@@ -315,8 +341,14 @@ def eager_on_graph(
         def wrapper(*args, **kwargs):
             capture = get_breakable_capture_recorder()
             if capture is None:
+                sizer = get_break_arena_sizer()
                 if output_factory is not None:
-                    return inner(*args, **kwargs)
+                    result = inner(*args, **kwargs)
+                    if sizer is not None:
+                        sizer.record_break(args, kwargs, output=result)
+                    return result
+                if sizer is not None:
+                    sizer.record_break(args, kwargs)
                 run(*args, **kwargs)
                 return
 
@@ -324,6 +356,44 @@ def eager_on_graph(
             output = (
                 output_factory(*args, **kwargs) if output_factory is not None else None
             )
+
+            prepare_bridge = getattr(capture, "prepare_break_bridge", None)
+            bridge: Optional[BreakBridge] = (
+                prepare_bridge(
+                    raw_args=args,
+                    raw_kwargs=kwargs,
+                    raw_output=output,
+                    has_output=output_factory is not None,
+                    pass_output=pass_output,
+                    direction_spec=direction_spec,
+                )
+                if prepare_bridge is not None
+                else None
+            )
+            if bridge is not None:
+                capture.end_current_segment()
+                if on_capture is not None:
+                    on_capture(*bridge.bridged_args, **bridge.bridged_kwargs)
+                if output_factory is None:
+                    capture.register_eager_call(
+                        functools.partial(
+                            run, *bridge.bridged_args, **bridge.bridged_kwargs
+                        )
+                    )
+                else:
+                    captured_args = bridge.bridged_args
+                    captured_kwargs = bridge.bridged_kwargs
+                    captured_output = bridge.bridged_output
+
+                    def replay_fn():
+                        new_out = inner(*captured_args, **captured_kwargs)
+                        _copy_into_output(captured_output, new_out)
+
+                    capture.register_eager_call(replay_fn)
+                capture.begin_next_segment()
+                bridge.record_out_copies()
+                return output
+
             if pass_output:
                 kwargs = dict(kwargs, out=output)
 
@@ -333,9 +403,8 @@ def eager_on_graph(
             if on_capture is not None:
                 on_capture(*args, **kwargs)
 
-            # Weak-ref captured inputs produced by graph segments. Their storage
-            # is pinned by the segment CUDAGraphs' mempool use-count, so Python
-            # refs do not need to keep every intermediate alive.
+            # Weak-ref captured inputs produced by graph segments when no
+            # SharedBreakArena is attached (standalone captures / non-CUDA).
             captured_args = tuple(capture.retain_for_replay(a) for a in args)
             captured_kwargs = {
                 k: capture.retain_for_replay(v) for k, v in kwargs.items()
@@ -426,18 +495,29 @@ class BreakableCUDAGraphCapture:
         stream: torch.Stream | None = None,
         capture_error_mode: str = "global",
         segment_capture: Optional[Callable[..., AbstractContextManager]] = None,
+        *,
+        break_arena: Optional[SharedBreakArena] = None,
     ):
         assert isinstance(cuda_graph, BreakableCUDAGraph), (
             "cuda_graph must be a BreakableCUDAGraph"
         )
         self.cuda_graph = cuda_graph
         self._pool = pool if pool is not None else (0, 0)
+        if break_arena is not None and self._pool == (0, 0):
+            raise ValueError(
+                "BreakableCUDAGraphCapture requires an explicit graph pool when "
+                "break_arena is provided"
+            )
         self._stream = stream
         self._capture_error_mode = capture_error_mode
         # A torch.cuda.graph-compatible context factory that captures each
         # segment, such as the memory saver's pauseable capture; None calls
         # capture_begin/capture_end directly.
         self._segment_capture = segment_capture
+        self._break_arena = break_arena
+        self._pool_tracker: Optional[PoolSegmentTracker] = (
+            PoolSegmentTracker(self._pool) if break_arena is not None else None
+        )
         self._segment_ctx: Optional[AbstractContextManager] = None
         self._stream_ctx = None
         self._capture_recorder_ctx = None
@@ -448,6 +528,8 @@ class BreakableCUDAGraphCapture:
         self._arc_capture_ctx = None
 
     def __enter__(self):
+        if self._break_arena is not None:
+            self._break_arena.begin_capture()
         _install_wait_stream_hook()
         if self._stream is not None:
             self._stream_ctx = get_device_module().stream(self._stream)
@@ -486,6 +568,44 @@ class BreakableCUDAGraphCapture:
 
     def retain_for_replay(self, value: Any) -> Any:
         return _weak_ref_if_tensor(value)
+
+    def prepare_break_bridge(
+        self,
+        *,
+        raw_args: tuple[Any, ...],
+        raw_kwargs: dict[str, Any],
+        raw_output: Any,
+        has_output: bool,
+        pass_output: bool,
+        direction_spec: BreakDirectionSpec,
+    ) -> Optional[BreakBridge]:
+        if self._break_arena is None:
+            return None
+        assert self._pool_tracker is not None
+        # Join forked side streams before recording IN copies so any producer
+        # on a side stream finishes writing before the arena copy reads it.
+        self._join_forked_streams()
+        bridge = self._break_arena.bridge_break(
+            self._pool_tracker,
+            raw_args=raw_args,
+            raw_kwargs=raw_kwargs,
+            raw_output=raw_output,
+            has_output=has_output,
+            pass_output=pass_output,
+            direction_spec=direction_spec,
+        )
+        bridge.record_in_copies()
+        return bridge
+
+    def _join_forked_streams(self) -> None:
+        main_stream = get_current_stream()
+        forked = _forked_streams_var.get()
+        if forked:
+            assert _original_wait_stream is not None
+            for side in list(forked):
+                if _is_stream_capturing(side):
+                    _original_wait_stream(main_stream, side)
+            forked.clear()
 
     def _begin_new_segment(self) -> None:
         graph_cls = _device_graph_cls()
@@ -531,14 +651,7 @@ class BreakableCUDAGraphCapture:
 
     def _end_current_segment(self, exc_info=None) -> None:
         # Auto-join any side streams forked during this segment but not joined.
-        main_stream = get_current_stream()
-        forked = _forked_streams_var.get()
-        if forked:
-            assert _original_wait_stream is not None
-            for side in list(forked):
-                if _is_stream_capturing(side):
-                    _original_wait_stream(main_stream, side)
-            forked.clear()
+        self._join_forked_streams()
         if self._arc_capture_ctx is not None:
             ctx = self._arc_capture_ctx
             self._arc_capture_ctx = None

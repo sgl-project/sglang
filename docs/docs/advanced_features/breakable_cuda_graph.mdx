@@ -162,6 +162,18 @@ Launch final CUDA graph segment
 
 The non-graph functions are invoked with the same tensor references as capture time. Since these references point to the CUDA graph's static input/output buffers, they see updated values on each replay.
 
+### Shared break arena
+
+When multi-bucket CUDA/HIP runners (`BreakableCudaGraphBackend`, `RowBucketGraphRunner`) capture several bucket graphs into one shared graph memory pool, pool-allocated tensors passed across an `@eager_on_graph` boundary are bridged through a single external `uint8` scratch slab (`SharedBreakArena`) allocated outside the graph pool:
+
+1. Before ending segment `i`, the graph copies required pool-allocated inputs into 512-byte-aligned slices of the scratch slab.
+2. The eager break runs on strongly-referenced views into the scratch slab (preserving strides and storage aliasing) plus strongly-referenced external tensors (weights and static inputs), holding no weak references into the graph pool.
+3. After starting segment `i + 1`, the graph copies written slices back into the original pool storages.
+
+Because segments and breaks run sequentially on one stream, all breaks across all layers and buckets reuse one slab sized during eager warmup (`BreakArenaSizer`) to the peak single break.
+
+You can pass optional `read_only`, `write_only`, and `scratch` parameter-name iterables to `@eager_on_graph` to skip post-break OUT copies, pre-break IN copies, or both for bridged pool storages. Omitted parameters default to bidirectional copies, and aliased storages merge directions.
+
 ### Outputs
 
 A non-graph function writes its results into buffers its caller allocated before the break, so the downstream graph segments read the same addresses at every replay. Host-side results go into a holder object the caller owns. Without an `output_factory`, a function that returns a value fails with an assertion. Every captured shape is warmed up before capture, so lazy setup (JIT compilation, buffers sized by the first run) happens outside capture.
@@ -204,6 +216,10 @@ For typical use cases with a small number of graph breaks, the overhead is negli
     <tr>
       <td style={{padding: "9px 12px", fontWeight: 500, backgroundColor: "rgba(255,255,255,0.02)"}}><code>python/sglang/srt/model_executor/runner_backend_utils/breakable_cuda_graph/breakable_cuda_graph.py</code></td>
       <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}>Core implementation: <code>eager_on_graph</code>, <code>BreakableCUDAGraph</code>, <code>BreakableCUDAGraphCapture</code></td>
+    </tr>
+    <tr>
+      <td style={{padding: "9px 12px", fontWeight: 500, backgroundColor: "rgba(255,255,255,0.02)"}}><code>python/sglang/srt/model_executor/runner_backend_utils/breakable_cuda_graph/break_arena.py</code></td>
+      <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}>External scratch arena (<code>SharedBreakArena</code>, <code>BreakArenaSizer</code>, <code>PoolSegmentTracker</code>) and copy direction hints</td>
     </tr>
     <tr>
       <td style={{padding: "9px 12px", fontWeight: 500, backgroundColor: "rgba(255,255,255,0.02)"}}><code>python/sglang/srt/model_executor/runner_backend_utils/breakable_cuda_graph/cuda_utils.py</code></td>

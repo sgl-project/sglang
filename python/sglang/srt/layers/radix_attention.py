@@ -257,7 +257,21 @@ class RadixAttention(nn.Module):
             q, k, v, self, forward_batch, save_kv_cache, **kwargs
         )
 
-    @eager_on_graph
+    @eager_on_graph(
+        read_only=(
+            "q",
+            "k",
+            "v",
+            "q_rope",
+            "k_rope",
+            "topk_indices",
+            "cos_sin_cache",
+            "idx_q",
+            "head_cls",
+            "llama_4_scaling",
+        ),
+        write_only=("output", "idx_output"),
+    )
     def _eager_attention(
         self,
         q,

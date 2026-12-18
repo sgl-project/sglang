@@ -59,6 +59,8 @@ def _kpool_indexer_prefill_with_output(
     output[num_logical:].fill_(-1)
 
 
-bcg_kpool_indexer_prefill_with_output = eager_on_graph(True)(
-    _kpool_indexer_prefill_with_output
-)
+bcg_kpool_indexer_prefill_with_output = eager_on_graph(
+    True,
+    read_only=("x", "q_lora", "positions"),
+    write_only=("output",),
+)(_kpool_indexer_prefill_with_output)

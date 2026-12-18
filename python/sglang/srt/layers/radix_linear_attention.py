@@ -156,7 +156,7 @@ class RadixLinearAttention(nn.Module):
             b=b,
         )
 
-    @eager_on_graph
+    @eager_on_graph(read_only=("mixed_qkv", "a", "b"), write_only=("output",))
     def _eager_linear_attention(self, mixed_qkv, a, b, output):
         forward_batch = get_forward_batch()
         _linear_attention_with_output_impl(mixed_qkv, a, b, output, self, forward_batch)

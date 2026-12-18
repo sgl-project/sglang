@@ -39,8 +39,12 @@ from sglang.srt.model_executor.runner_backend.cuda_graph_dedup_mixin import (
 from sglang.srt.model_executor.runner_backend_utils.breakable_cuda_graph import (
     BreakableCUDAGraph,
     BreakableCUDAGraphCapture,
+    BreakArenaSizer,
+    SharedBreakArena,
+    collect_excluded_storage_ptrs,
     eager_on_graph,
     enable_breakable_cuda_graph,
+    measure_break_arena,
 )
 from sglang.srt.model_executor.runner_backend_utils.hicache_graph_events import (
     HiCacheGraphEvents,
@@ -54,7 +58,7 @@ from sglang.srt.model_executor.runner_utils.pool import (
     sync_graph_pool_reader_events,
 )
 from sglang.srt.runtime_context import get_parallel
-from sglang.srt.utils import is_cuda, is_npu, is_xpu
+from sglang.srt.utils import is_cuda, is_hip, is_npu, is_xpu
 from sglang.srt.utils.torch_memory_saver_adapter import TorchMemorySaverAdapter
 
 if TYPE_CHECKING:
@@ -63,6 +67,15 @@ if TYPE_CHECKING:
         BaseCudaGraphRunner,
     )
     from sglang.srt.model_executor.runner.shape_key import ShapeKey
+
+
+def _can_use_break_arena(device_module: Any) -> bool:
+    return (
+        device_module is torch.cuda
+        and (is_cuda() or is_hip())
+        and torch.cuda.is_available()
+        and hasattr(torch.cuda, "memory_snapshot")
+    )
 
 
 class BreakableCudaGraphBackend(DedupedCudaGraphMixin, BaseBreakableGraphBackend):
@@ -101,10 +114,14 @@ class BreakableCudaGraphBackend(DedupedCudaGraphMixin, BaseBreakableGraphBackend
             )
         self._shared_output_buffer: Optional[Any] = None
         self._precarve = GraphPoolPrecarve()
+        self._use_break_arena = _can_use_break_arena(self._device_module)
+        self._break_arena: Optional[SharedBreakArena] = None
+        self._arena_exclude_ptrs: frozenset[int] = frozenset()
         self._memory_saver_adapter: Optional[Any] = TorchMemorySaverAdapter.create(
             enable=enable_memory_saver and envs.SGLANG_MEMORY_SAVER_CUDA_GRAPH.get()
         )
         self._segment_capture: Optional[Callable[..., Any]] = None
+        self._arena_memory_saver_region: Optional[Callable[..., Any]] = None
         if (
             self._memory_saver_adapter is not None
             and self._memory_saver_adapter.enabled
@@ -121,12 +138,30 @@ class BreakableCudaGraphBackend(DedupedCudaGraphMixin, BaseBreakableGraphBackend
                 # replays read capture-time state from the pool, so a pause must back it up
                 enable_cpu_backup=True,
             )
+            self._arena_memory_saver_region = partial(
+                self._memory_saver_adapter.region,
+                tag=GPU_MEMORY_TYPE_CUDA_GRAPH,
+                # Arena contents are ephemeral per-break scratch and need no CPU backup.
+                enable_cpu_backup=False,
+            )
 
     @contextmanager
     def capture_session(self, stream: torch.cuda.Stream):
         if self._pool is None:
             self._pool = get_or_create_global_graph_memory_pool(self._device_module)
         set_graph_pool_id(self._pool)
+        if (
+            self._use_break_arena
+            and not self._debug_eager
+            and self._pool is not None
+            and self._pool != (0, 0)
+        ):
+            if self._break_arena is None:
+                device = torch.device("cuda", torch.cuda.current_device())
+                self._break_arena = SharedBreakArena(device=device)
+            self._arena_exclude_ptrs = collect_excluded_storage_ptrs(
+                getattr(self._model_runner, "model", None)
+            )
         self._capture_stream = stream
         self._shared_output_buffer = None
         self.begin_cuda_graph_capture()
@@ -147,13 +182,30 @@ class BreakableCudaGraphBackend(DedupedCudaGraphMixin, BaseBreakableGraphBackend
         post_warmup_hook: Optional[Callable[[], None]] = None,
     ) -> None:
         warmup_out = None
-        for _ in range(2):
+        use_arena = self._break_arena is not None and not self._debug_eager
+        sizer: Optional[BreakArenaSizer] = None
+        for warmup_idx in range(2):
             self._device_module.synchronize()
             self._tp_group.barrier()
-            with self._precarve.measure():
-                warmup_out = forward_fn()
+            if warmup_idx == 1 and use_arena:
+                exclude_ptrs = self._arena_exclude_ptrs | collect_excluded_storage_ptrs(
+                    self._shared_output_buffer, capture_inputs
+                )
+                sizer = BreakArenaSizer(exclude_ptrs=exclude_ptrs)
+                with self._precarve.measure(), measure_break_arena(sizer):
+                    warmup_out = forward_fn()
+            else:
+                with self._precarve.measure():
+                    warmup_out = forward_fn()
             if post_warmup_hook is not None:
                 post_warmup_hook()
+
+        if use_arena and sizer is not None:
+            assert self._break_arena is not None
+            self._break_arena.ensure_capacity(
+                sizer.required_bytes(self._break_arena.mode),
+                memory_saver_region=self._arena_memory_saver_region,
+            )
 
         graph = BreakableCUDAGraph(
             self.deduped_cuda_graph, hicache_graph_events=self._hicache_graph_events
@@ -179,6 +231,7 @@ class BreakableCudaGraphBackend(DedupedCudaGraphMixin, BaseBreakableGraphBackend
                 pool=self._pool,
                 stream=self._capture_stream,
                 segment_capture=self._segment_capture,
+                break_arena=self._break_arena if use_arena else None,
             ),
         ):
             self._precarve.mint()
@@ -328,5 +381,9 @@ class BreakableCudaGraphBackend(DedupedCudaGraphMixin, BaseBreakableGraphBackend
         self._graphs.clear()
         self._outputs.clear()
         self._capture_inputs.clear()
+        if self._break_arena is not None:
+            self._break_arena.clear()
+            self._break_arena = None
+        self._arena_exclude_ptrs = frozenset()
         self._pool = None
         self._shared_output_buffer = None

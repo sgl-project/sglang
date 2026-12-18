@@ -32,6 +32,9 @@ from sglang.srt.model_executor.forward_context import (
 from sglang.srt.model_executor.runner_backend_utils.breakable_cuda_graph import (
     BreakableCUDAGraph,
     BreakableCUDAGraphCapture,
+    BreakArenaSizer,
+    SharedBreakArena,
+    measure_break_arena,
 )
 from sglang.srt.model_executor.runner_utils.pool import (
     get_or_create_global_graph_capture_stream,
@@ -40,6 +43,7 @@ from sglang.srt.model_executor.runner_utils.pool import (
     graph_pool_replay_scope,
 )
 from sglang.srt.runtime_context import get_parallel, get_schedule
+from sglang.srt.utils import is_cuda, is_hip
 
 if TYPE_CHECKING:
     from sglang.srt.model_executor.forward_batch_info import ForwardBatch
@@ -121,6 +125,7 @@ class RowBucketGraphRunner:
         # into the same buffers (sized by the largest bucket so far) instead of
         # each keeping its own.
         self._outputs: dict[tuple, List[Optional[torch.Tensor]]] = {}
+        self._break_arena: Optional[SharedBreakArena] = None
         self._warm = False
         self.capture_seconds = 0.0
         self.capture_bytes = 0
@@ -349,15 +354,32 @@ class RowBucketGraphRunner:
         set_graph_pool_id(pool)
         tp_group = get_parallel().tp_group
         graph = BreakableCUDAGraph()
+        use_arena = (
+            (is_cuda() or is_hip())
+            and torch.cuda.is_available()
+            and hasattr(torch.cuda, "memory_snapshot")
+            and pool is not None
+            and pool != (0, 0)
+        )
+        if use_arena and self._break_arena is None:
+            self._break_arena = SharedBreakArena(
+                device=torch.device("cuda", torch.cuda.current_device())
+            )
+        sizer: Optional[BreakArenaSizer] = None
         with graph_capture(stream=get_or_create_global_graph_capture_stream()) as ctx:
             # Captured mid-step: return the step's free cache before the warmups'
             # scratch lands on top of it.
             torch.cuda.empty_cache()
             # The warmups run eagerly; their KV writes repeat the replay's.
-            for _ in range(2):
+            for warmup_idx in range(2):
                 torch.cuda.synchronize()
                 tp_group.barrier()
-                warmup_outputs = body()
+                if warmup_idx == 1 and use_arena:
+                    sizer = BreakArenaSizer()
+                    with measure_break_arena(sizer):
+                        warmup_outputs = body()
+                else:
+                    warmup_outputs = body()
             shared = self._outputs.get(output_key)
             if shared is None or _write_shared(warmup_outputs, shared, dry_run=True):
                 # A larger bucket grows the shared buffers; the graphs captured
@@ -372,6 +394,11 @@ class RowBucketGraphRunner:
             # The warmups' scratch stays cached on the capture stream, which no eager
             # step reuses; release it before this graph grows the pool on top of it.
             torch.cuda.empty_cache()
+            if use_arena and sizer is not None:
+                assert self._break_arena is not None
+                self._break_arena.ensure_capacity(
+                    sizer.required_bytes(self._break_arena.mode)
+                )
             with (
                 graph_pool_capture_scope(),
                 BreakableCUDAGraphCapture(
@@ -380,6 +407,7 @@ class RowBucketGraphRunner:
                     stream=ctx.stream,
                     # Captured while serving: other threads may use CUDA meanwhile.
                     capture_error_mode="thread_local",
+                    break_arena=self._break_arena if use_arena else None,
                 ),
             ):
                 outputs = _write_shared(body(), self._outputs[output_key])

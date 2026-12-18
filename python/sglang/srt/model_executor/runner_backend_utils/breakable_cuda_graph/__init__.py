@@ -2,6 +2,7 @@
 
 Public API (also reachable via the deeper module paths):
   - BreakableCUDAGraph, BreakableCUDAGraphCapture — capture/replay
+  - SharedBreakArena, BreakArenaSizer, measure_break_arena — external break scratch arena
   - eager_on_graph — decorator that marks a callable as a graph break
   - break_graph — helper that inserts a bare graph break
   - enable_breakable_cuda_graph — context that flips the Breakable runtime flag
@@ -10,6 +11,12 @@ Public API (also reachable via the deeper module paths):
 
 """
 
+from sglang.srt.model_executor.runner_backend_utils.breakable_cuda_graph.break_arena import (  # noqa: F401
+    BreakArenaSizer,
+    SharedBreakArena,
+    collect_excluded_storage_ptrs,
+    measure_break_arena,
+)
 from sglang.srt.model_executor.runner_backend_utils.breakable_cuda_graph.breakable_cuda_graph import (  # noqa: F401
     BreakableCUDAGraph,
     BreakableCUDAGraphCapture,
