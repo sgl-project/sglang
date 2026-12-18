@@ -3,7 +3,7 @@
 Deterministic inference on gfx950 runs compressed-tensors channel-wise FP8 linears
 through a batch-invariant Triton GEMM and moves the automatic MoE runner choice from
 AITER's fused MoE to the Triton runner. Nothing changes on other devices or in
-normal mode, and an explicitly requested runner is kept.
+normal mode; there, an explicit AITER runner or an all-to-all dispatcher is refused.
 """
 
 from sglang.test.ci.ci_register import register_cpu_ci
@@ -64,8 +64,11 @@ class TestChannelExpertsRunner(CustomTestCase):
         use_aiter=True,
         strategy=QuantizationStrategy.CHANNEL,
         batch_invariant=False,
+        a2a_none=True,
     ):
-        a2a = SimpleNamespace(supports_aiter=lambda: True)
+        a2a = SimpleNamespace(
+            supports_aiter=lambda: True, is_none=lambda: a2a_none, value="mori"
+        )
         with (
             mock.patch.object(moe_module, "_use_aiter", use_aiter),
             mock.patch.object(moe_module, "_is_sail", False),
@@ -95,10 +98,24 @@ class TestChannelExpertsRunner(CustomTestCase):
             self._runner(MoeRunnerBackend.AUTO, batch_invariant=True),
             MoeRunnerBackend.TRITON,
         )
-        # An explicitly requested runner is kept.
         self.assertEqual(
-            self._runner(MoeRunnerBackend.AITER, batch_invariant=True),
-            MoeRunnerBackend.AITER,
+            self._runner(MoeRunnerBackend.TRITON, batch_invariant=True),
+            MoeRunnerBackend.TRITON,
+        )
+
+    def test_deterministic_mode_refuses_batch_variant_setups(self):
+        """An explicit AITER runner would stay batch-variant, and an all-to-all
+        dispatcher has no Triton pre-permute: both must fail at startup."""
+        with self.assertRaisesRegex(ValueError, "moe-runner-backend aiter"):
+            self._runner(MoeRunnerBackend.AITER, batch_invariant=True)
+        with self.assertRaisesRegex(ValueError, "moe-a2a-backend is mori"):
+            self._runner(MoeRunnerBackend.AUTO, batch_invariant=True, a2a_none=False)
+        # Normal mode keeps both.
+        self.assertEqual(
+            self._runner(MoeRunnerBackend.AITER), MoeRunnerBackend.AITER
+        )
+        self.assertEqual(
+            self._runner(MoeRunnerBackend.AUTO, a2a_none=False), MoeRunnerBackend.AITER
         )
 
     def test_other_strategies_are_unchanged(self):

@@ -3746,9 +3746,14 @@ def apply_fp8_channel_linear_batch_invariant(
         input_2d = input.view(-1, input.shape[-1])
         output_dtype = input.dtype
         output_shape = [*input.shape[:-1], weight.shape[1]]
+        if input_2d.shape[0] == 0:
+            # DP-attention idle ranks run zero-token forwards; triton_scaled_mm needs M > 0.
+            return input.new_empty(output_shape, dtype=output_dtype)
         q_input, x_scale = per_token_group_quant_fp8(
             input_2d, group_size=input_2d.shape[1]
         )
+    if q_input.shape[0] == 0:
+        return q_input.new_empty(output_shape, dtype=output_dtype)
     block_m, block_n, block_k, num_warps = _batch_invariant_fp8_channel_tile(
         weight.shape[1]
     )
