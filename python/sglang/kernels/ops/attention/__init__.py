@@ -227,6 +227,12 @@ for _mod, _fn, _backend, _caps in [
 ]:
     register_op(f"attention.{_fn}", _backend, _caps, module=_mod)
 del _mod, _fn, _backend, _caps
+register_op(
+    "attention.fill_dspark_ring_window_buffer_hip",
+    KernelBackend.TRITON,
+    spec.HIP_ONLY,
+    module="dspark_ring_window_hip",
+)
 # Called through ops.attention.kda_fused_decode_gfx950, which checks for gfx950.
 register_op(
     "attention.kda_decode_gfx950",
