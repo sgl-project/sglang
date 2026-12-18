@@ -15,7 +15,7 @@ pytest.importorskip("humming")
 
 from sglang.srt.layers.moe.moe_runner import humming  # noqa: E402
 
-register_cpu_ci(est_time=4, suite="base-a-test-cpu")
+register_cpu_ci(est_time=2, suite="base-a-test-cpu")
 
 
 @pytest.fixture

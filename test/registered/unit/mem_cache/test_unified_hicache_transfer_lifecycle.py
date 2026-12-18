@@ -73,7 +73,7 @@ from sglang.test.unified_allocator_fixtures import (
     chain_snapshot,
 )
 
-register_cpu_ci(est_time=3, suite="base-a-test-cpu")
+register_cpu_ci(est_time=2, suite="base-a-test-cpu")
 
 # Device of the test pools; stream waits are recorded on its device module.
 _DEVICE = "cpu"

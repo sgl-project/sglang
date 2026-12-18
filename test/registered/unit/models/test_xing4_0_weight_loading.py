@@ -19,7 +19,7 @@ from sglang.srt.configs.xing4_0 import Xing4_0Config  # noqa: E402
 from sglang.srt.models.xing4_0 import Xing4_0ForCausalLM  # noqa: E402
 from sglang.srt.runtime_context import get_parallel  # noqa: E402
 
-register_cpu_ci(est_time=10, suite="base-a-test-cpu")
+register_cpu_ci(est_time=7, suite="base-a-test-cpu")
 
 
 def _tiny_config() -> Xing4_0Config:

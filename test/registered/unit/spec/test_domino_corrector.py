@@ -18,7 +18,7 @@ from sglang.srt.speculative.domino_corrector import (
 from sglang.srt.speculative.domino_utils import corrector_pool_size
 from sglang.test.ci.ci_register import register_cpu_ci
 
-register_cpu_ci(est_time=2, suite="base-a-test-cpu")
+register_cpu_ci(est_time=3, suite="base-a-test-cpu")
 
 
 def _rotate(x, positions):

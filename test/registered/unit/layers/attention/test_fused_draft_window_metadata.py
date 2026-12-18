@@ -74,7 +74,7 @@ _kit._parallel_override.__exit__(None, None, None)
 # Draft tokens per request in a target verify.
 _VERIFY = 4
 
-register_cuda_ci(est_time=12, stage="base-b", runner_config="1-gpu-small")
+register_cuda_ci(est_time=16, stage="base-b", runner_config="1-gpu-small")
 register_amd_ci(est_time=20, stage="base-b", runner_config="1-gpu-small-amd")
 
 

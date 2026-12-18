@@ -7,7 +7,7 @@ from sglang.srt.function_call.minimax_m2 import MinimaxM2Detector
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase
 
-register_cpu_ci(1.0, "base-a-test-cpu")
+register_cpu_ci(2, "base-a-test-cpu")
 
 TOOL_CALL_START = "<minimax:tool_call>"
 TOOL_CALL_END = "</minimax:tool_call>"

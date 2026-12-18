@@ -17,7 +17,7 @@ from sglang.srt.layers.attn_tp_push_comm import _AttnTpPushComm
 from sglang.test.ci.ci_register import register_cuda_ci
 from sglang.test.kernels.utils import multigpu_pytest_main
 
-register_cuda_ci(est_time=60, stage="extra-b", runner_config="4-gpu-b200")
+register_cuda_ci(est_time=28, stage="extra-b", runner_config="4-gpu-b200")
 
 HIDDEN = 1024
 MAX_ROWS = 512

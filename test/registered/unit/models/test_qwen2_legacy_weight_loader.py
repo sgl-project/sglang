@@ -13,7 +13,7 @@ maybe_stub_sgl_kernel()
 
 from sglang.srt.models.qwen2 import Qwen2ForCausalLM  # noqa: E402
 
-register_cpu_ci(est_time=10, suite="base-a-test-cpu")
+register_cpu_ci(est_time=2, suite="base-a-test-cpu")
 
 
 def _load(params: dict[str, torch.nn.Parameter], name: str) -> None:

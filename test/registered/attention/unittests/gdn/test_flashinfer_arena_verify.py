@@ -12,7 +12,7 @@ import torch
 from sglang.test.ci.ci_register import register_cuda_ci
 from sglang.test.test_utils import CustomTestCase
 
-register_cuda_ci(est_time=180, stage="base-b", runner_config="1-gpu-large")
+register_cuda_ci(est_time=117, stage="base-b", runner_config="1-gpu-large")
 
 # Qwen3-Next at TP1.
 H, HV, K, V = 16, 32, 128, 128

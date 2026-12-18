@@ -18,7 +18,7 @@ from sglang.srt.models.nemotron_labs_diffusion import (  # noqa: E402
     NemotronLabsDiffusionAttention,
 )
 
-register_cpu_ci(est_time=5, suite="base-a-test-cpu")
+register_cpu_ci(est_time=2, suite="base-a-test-cpu")
 
 
 class Projection(nn.Linear):

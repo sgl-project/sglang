@@ -11,7 +11,7 @@ from PIL import Image
 from sglang.test.ci.ci_register import register_cuda_ci
 from sglang.test.server_fixtures.default_fixture import DefaultServerBase
 
-register_cuda_ci(est_time=65, stage="base-b", runner_config="1-gpu-small")
+register_cuda_ci(est_time=68, stage="base-b", runner_config="1-gpu-small")
 
 
 def _image_turn(color):

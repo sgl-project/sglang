@@ -25,7 +25,7 @@ from sglang.srt.mem_cache.memory_pool import MambaPool
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase
 
-register_cpu_ci(est_time=3, suite="base-a-test-cpu")
+register_cpu_ci(est_time=2, suite="base-a-test-cpu")
 
 _KDA = "sglang.srt.layers.attention.linear.kda_backend"
 # Kimi-Linear-shaped KDA state: per layer a [HV, V, K] fp32 recurrent state and

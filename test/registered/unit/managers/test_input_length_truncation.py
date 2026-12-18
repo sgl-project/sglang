@@ -11,7 +11,7 @@ from types import SimpleNamespace
 from sglang.srt.managers.utils import validate_input_length
 from sglang.test.ci.ci_register import register_cpu_ci
 
-register_cpu_ci(est_time=7, suite="base-a-test-cpu")
+register_cpu_ci(est_time=9, suite="base-a-test-cpu")
 
 CLS, SEP = 101, 102
 MAX_LEN = 8

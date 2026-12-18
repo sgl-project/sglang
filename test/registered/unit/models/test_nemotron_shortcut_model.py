@@ -47,7 +47,7 @@ from sglang.srt.multimodal.processors.nemotron_shortcut import (  # noqa: E402
 
 _MODEL = "sglang.srt.models.nemotron_shortcut"
 
-register_cpu_ci(est_time=20, suite="base-a-test-cpu")
+register_cpu_ci(est_time=3, suite="base-a-test-cpu")
 
 
 # The checkpoint's normalized block vocabulary, one of each plus a repeat.

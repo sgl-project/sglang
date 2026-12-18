@@ -39,7 +39,7 @@ from sglang.srt.managers.multi_tokenizer_mixin import (
     _send_output_to_tokenizer_workers,
 )
 
-register_cpu_ci(est_time=3, suite="base-a-test-cpu")
+register_cpu_ci(est_time=2, suite="base-a-test-cpu")
 
 
 def _request_stats(prompt_tokens, cached_tokens, cached_tokens_details=None):

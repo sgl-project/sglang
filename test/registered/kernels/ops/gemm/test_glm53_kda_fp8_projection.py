@@ -40,9 +40,9 @@ from sglang.test.test_utils import CustomTestCase
 # the path of a Hopper GPU without tuned tables. H200 and H20, which have tuned
 # tables, run in extra-b. The test uses one GPU, but H200 and H20 runners come
 # only as 8-GPU pools.
-register_cuda_ci(est_time=30, stage="base-b", runner_config="1-gpu-large")
-register_cuda_ci(est_time=30, stage="extra-b", runner_config="8-gpu-h200")
-register_cuda_ci(est_time=30, stage="extra-b", runner_config="8-gpu-h20")
+register_cuda_ci(est_time=20, stage="base-b", runner_config="1-gpu-large")
+register_cuda_ci(est_time=15, stage="extra-b", runner_config="8-gpu-h200")
+register_cuda_ci(est_time=36, stage="extra-b", runner_config="8-gpu-h20")
 
 HIDDEN, HEADS, HEAD_DIM = 4096, 64, 128
 PREFIX = "model.layers.0.self_attn"

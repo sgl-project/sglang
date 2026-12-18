@@ -35,7 +35,7 @@ from sglang.test.test_utils import (
     resolve_test_model_snapshot,
 )
 
-register_cuda_ci(est_time=60, stage="extra-a", runner_config="1-gpu-small")
+register_cuda_ci(est_time=57, stage="extra-a", runner_config="1-gpu-small")
 register_amd_ci(est_time=43, suite="extra-a-test-1-gpu-small-amd")
 register_cpu_ci(est_time=54, suite="extra-test-cpu-intel")
 

@@ -24,7 +24,7 @@ from sglang.srt.mem_cache.kv.decl import MHAGeometry
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.unified_allocator_fixtures import arena_of, draft_part
 
-register_cpu_ci(est_time=3, suite="base-a-test-cpu")
+register_cpu_ci(est_time=2, suite="base-a-test-cpu")
 
 import unittest
 from types import SimpleNamespace

@@ -21,7 +21,7 @@ try:
 except ImportError:
     get_vision_position_ids = get_vision_window_index = None
 
-register_cpu_ci(est_time=5, suite="base-a-test-cpu")
+register_cpu_ci(est_time=2, suite="base-a-test-cpu")
 
 # (t, h, w) patch grids: images and videos, square and not, several per request
 GRIDS = [

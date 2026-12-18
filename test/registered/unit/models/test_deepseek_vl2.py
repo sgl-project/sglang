@@ -12,7 +12,7 @@ maybe_stub_sgl_kernel()
 from sglang.srt.configs.deepseekvl2 import DeepseekVL2MlpProjectorConfig
 from sglang.srt.models.deepseek_vl2 import DeepseekVL2MlpProjector
 
-register_cpu_ci(est_time=5, suite="base-a-test-cpu")
+register_cpu_ci(est_time=2, suite="base-a-test-cpu")
 
 
 class TestDeepseekVL2MlpProjector(CustomTestCase):

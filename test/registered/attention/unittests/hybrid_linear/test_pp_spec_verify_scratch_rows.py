@@ -58,7 +58,7 @@ from sglang.test.kits.attention_unittest.runner_modes.speculative_target_verify_
 )
 from sglang.test.test_utils import CustomTestCase
 
-register_cuda_ci(est_time=20, stage="base-b", runner_config="1-gpu-small")
+register_cuda_ci(est_time=15, stage="base-b", runner_config="1-gpu-small")
 
 _DRAFT_TOKENS = 3
 _POOL_SIZE = 4  # request rows 1..4; scratch row 0 belongs to no request

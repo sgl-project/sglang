@@ -8,7 +8,7 @@ from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.function_call_fixtures import function_tool
 from sglang.test.test_utils import CustomTestCase
 
-register_cpu_ci(2, "base-a-test-cpu")
+register_cpu_ci(3, "base-a-test-cpu")
 
 
 class TestPoolsideV1Detector(CustomTestCase):

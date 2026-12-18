@@ -14,7 +14,7 @@ from sglang.srt.models.ernie55 import Ernie5_5Moe
 from sglang.srt.models.ernie55_dspark import Ernie5_5DSparkAttention
 from sglang.test.ci.ci_register import register_cpu_ci
 
-register_cpu_ci(est_time=1, suite="base-a-test-cpu")
+register_cpu_ci(est_time=2, suite="base-a-test-cpu")
 
 
 class TestErnie55LowLatencyBinding(unittest.TestCase):
