@@ -55,11 +55,15 @@ class TestJitCudaHomeResolution(CustomTestCase):
             patch.object(
                 toolchain.subprocess, "check_output", return_value=_NVCC_12_8
             ) as probe,
+            self.assertLogs(toolchain.logger, level="WARNING") as logs,
         ):
             self.assertEqual(self._run_cuda_home(), pip_root)
             probe.assert_called_once_with(
                 ["/usr/local/cuda/bin/nvcc", "--version"], text=True
             )
+        self.assertTrue(
+            any("CUDA 12.x" in msg and pip_root in msg for msg in logs.output)
+        )
 
     def test_prefers_pip_toolkit_when_path_nvcc_major_mismatches(self):
         pip_root = "/venv/lib/python3.11/site-packages/nvidia/cu13"

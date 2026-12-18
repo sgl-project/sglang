@@ -98,7 +98,7 @@ def cuda_home() -> str:
             torch_major = int(torch.version.cuda.split(".")[0])
             system_major = _probe_nvcc_major(system_root)
             if system_major is not None and system_major != torch_major:
-                logger.info(
+                logger.warning(
                     "System CUDA toolkit at %s (CUDA %d.x) does not match "
                     "PyTorch CUDA %s; JIT builds use the pip toolkit at %s",
                     system_root,
