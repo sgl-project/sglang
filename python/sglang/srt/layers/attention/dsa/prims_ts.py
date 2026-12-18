@@ -108,6 +108,9 @@ class PrimsTSSparseMLA:
 
         start = time.perf_counter()
         last_rows = _plan_capacity(max_rows) or max_rows
+        self._precompile(
+            heads=heads, max_rows=min(last_rows, _EXACT_PLAN_MAX_ROWS), width=width
+        )
         rows = 1
         while rows <= last_rows:
             _, args, kwargs = self._plan_args(rows=rows, heads=heads, width=width)
@@ -121,6 +124,35 @@ class PrimsTSSparseMLA:
             last_rows,
             time.perf_counter() - start,
         )
+
+    def _precompile(self, *, heads: int, max_rows: int, width: int) -> None:
+        """Compile the exact-row kernels in parallel GPU-less workers, so the
+        plan() calls of prepare() load them from disk. Packed capacities share
+        these kernels at the shapes measured; any other compiles in plan().
+        Needs flashinfer-ai/flashinfer#10730; without it plan() compiles serially."""
+        try:
+            from flashinfer.attention.prims_ts import (
+                precompile_prims_ts_sparse_mla_decode,
+            )
+        except ImportError:
+            return
+        _, args, kwargs = self._plan_args(rows=1, heads=heads, width=width)
+        try:
+            compiled = precompile_prims_ts_sparse_mla_decode(
+                args[0], heads, range(1, max_rows + 1), **kwargs
+            )
+        except Exception:
+            logger.warning(
+                "Prims-TS sparse MLA: parallel precompile failed; compiling serially",
+                exc_info=True,
+            )
+            return
+        if compiled:
+            logger.info(
+                "Prims-TS sparse MLA: precompiled %d %d-head kernels in parallel",
+                compiled,
+                heads,
+            )
 
     def _wrapper(self, *, rows: int, heads: int, width: int):
         from flashinfer.attention.prims_ts import BatchSparseMLADecodePagedTSWrapper
