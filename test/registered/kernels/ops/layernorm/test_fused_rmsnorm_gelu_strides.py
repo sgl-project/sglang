@@ -92,10 +92,10 @@ def test_fused_rmsnorm_strided_views(layout, hidden_dim, dtype):
 
 
 def test_fused_rmsnorm_post_add_strided_weight():
-    """Post-add reads the matching contiguous row even on the strided weight path."""
+    """Post-add respects the residual strides on the strided weight path."""
     torch.manual_seed(2)
     x = torch.randn(7, 513, device="cuda", dtype=torch.bfloat16)
-    residual = torch.randn_like(x)
+    residual = torch.randn(7, 1026, device="cuda", dtype=x.dtype)[:, 1::2]
     weight = torch.randn(1026, device="cuda", dtype=x.dtype)[::2]
     expected = (_ref_rmsnorm(x, weight, EPS).float() + residual.float()).to(x.dtype)
     out = fused_rmsnorm(x, weight, EPS, inplace=True, post_add=residual)
