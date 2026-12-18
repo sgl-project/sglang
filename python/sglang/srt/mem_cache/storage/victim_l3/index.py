@@ -1,5 +1,5 @@
-"""Bookkeeping of the victim L3 tier: write pacing, the remote block arena and
-the index of stored objects. Nothing here moves bytes."""
+"""Bookkeeping of the victim L3 tier: write pacing,
+the remote block arena and the index of stored objects. Nothing here moves bytes."""
 
 from __future__ import annotations
 
@@ -12,8 +12,8 @@ BLOCK_BYTES = 2 << 20
 
 
 class Pacer:
-    """Bytes-per-second pacing that delays and never refuses; up to burst_s
-    worth of rate goes out at once."""
+    """Bytes-per-second pacing that delays and never refuses;
+    up to burst_s worth of rate goes out at once."""
 
     def __init__(self, rate_bps: float, burst_s: float = 0.25):
         self.rate = float(rate_bps)
@@ -52,10 +52,10 @@ class Segment:
 
 
 class BlockArena:
-    """Fixed-size blocks over this rank's segments. The free stack interleaves
-    segments, so an op's blocks spread round-robin over the lenders' NICs.
-    Blocks of a segment that is down are parked until it is back. Callers hold
-    the index lock."""
+    """Fixed-size blocks over this rank's segments. The free stack interleaves segments,
+    so an op's blocks spread round-robin over the lenders' NICs.
+    Blocks of a segment that is down are parked until it is back.
+    Callers hold the index lock."""
 
     def __init__(self, segments: list[Segment], block: int = BLOCK_BYTES):
         self.block = block
@@ -155,10 +155,11 @@ class _Rows:
 
 
 class OpIndex:
-    """What L3 holds, kept off the cyclic GC: object key -> row over numpy
-    records, per-op arrays, and an op-granular LRU (doubly linked, coldest
-    first). An object key is (pool name, page key); an op is the objects one
-    write stored together. Callers hold the backend's index lock."""
+    """What L3 holds, kept off the cyclic GC: object key -> row over numpy records,
+    per-op arrays, and an op-granular LRU (doubly linked, coldest first).
+    An object key is (pool name, page key);
+    an op is the objects one write stored together.
+    Callers hold the backend's index lock."""
 
     def __init__(self, max_ops: int, obj_cap: int = 1 << 16):
         self.max_ops = m = max(1, int(max_ops))
@@ -230,8 +231,9 @@ class OpIndex:
     # Commit and evict
 
     def commit(self, *, blocks: np.ndarray, keys: tuple, offs, fps) -> int:
-        """Make an op visible whole; returns its id. Every resource is taken
-        before any key is published, so a raise leaves the index unchanged."""
+        """Make an op visible whole; returns its id.
+        Every resource is taken before any key is published,
+        so a raise leaves the index unchanged."""
         if self.free_top <= 0:
             raise RuntimeError("no free op slot")
         rows = self.rows.take_many(len(keys))
@@ -267,9 +269,9 @@ class OpIndex:
         return blocks
 
     def pick_victim(self, now: float, scan: int) -> tuple[int, Optional[str]]:
-        """(op, why): among the `scan` coldest unpinned ops a broken one, else
-        the coldest past its keep window, else the coldest still in it; past the
-        scan window any unpinned op. (-1, None) when every op is pinned."""
+        """(op, why): among the `scan` coldest unpinned ops a broken one,
+        else the coldest past its keep window, else the coldest still in it;
+        past the scan window any unpinned op. (-1, None) when every op is pinned."""
         o, n, first, first_kept = int(self.next[self.H]), 0, -1, -1
         while o != self.H and n < scan:
             if self.pins[o] == 0:

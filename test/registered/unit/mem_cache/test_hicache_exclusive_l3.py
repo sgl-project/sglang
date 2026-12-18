@@ -211,8 +211,8 @@ def _build_cache(
     storage_backend: str | None = "file",
     storage_extra_config: dict | None = None,
 ):
-    """A FULL-only cache on ``tree_core_backend`` with the ``storage_backend``
-    L3 (the file backend in ``storage_dir`` by default; none if it is None),
+    """A FULL-only cache on ``tree_core_backend`` with the ``storage_backend`` L3,
+    the file backend in ``storage_dir`` by default (none if it is None),
     a staged L2 engine, mocked metrics and spied storage writes.
     ``storage_extra_config`` is merged into the backend's extra config.
     Returns the cache, its device allocator and the write spy."""
@@ -825,9 +825,9 @@ _LENDER_RESERVED = 4096
 
 
 class _InProcessLender(VictimTransport):
-    """A victim_l3 lender whose memory is a CPU tensor, published in
-    ``registry`` and reached through this in-process transport in place of
-    the RDMA engine."""
+    """A victim_l3 lender whose memory is a CPU tensor,
+    published in ``registry``,
+    and reached through this in-process transport in place of the RDMA engine."""
 
     name = "local"
     device = "local0"
@@ -845,7 +845,9 @@ class _InProcessLender(VictimTransport):
             reserved=_LENDER_RESERVED,
             engines={self.device: "s0"},
         )
-        atomic_write_json(lender_path(registry, "h", 0), info)
+        atomic_write_json(
+            path=lender_path(registry=registry, host="h", socket_id=0), obj=info
+        )
 
     def register(self, ptr, size):
         return None
@@ -863,10 +865,14 @@ class _InProcessLender(VictimTransport):
         return 0
 
     def write(self, session, local_ptrs, remote_ptrs, sizes):
-        return self._io(local_ptrs, remote_ptrs, sizes, write=True)
+        return self._io(
+            local_ptrs=local_ptrs, remote_ptrs=remote_ptrs, sizes=sizes, write=True
+        )
 
     def read(self, session, local_ptrs, remote_ptrs, sizes):
-        return self._io(local_ptrs, remote_ptrs, sizes, write=False)
+        return self._io(
+            local_ptrs=local_ptrs, remote_ptrs=remote_ptrs, sizes=sizes, write=False
+        )
 
 
 def _host_page_bytes(host_pool, indices) -> bytes:
@@ -875,8 +881,8 @@ def _host_page_bytes(host_pool, indices) -> bytes:
 
 
 def _fill_host_pages(host_pool, indices, *, seed: int | None):
-    """Random bytes, or zeros with ``seed`` None, into the host pages of
-    ``indices``: the staged D2H copy models no bytes."""
+    """Random bytes, or zeros with ``seed`` None, into the host pages of ``indices``:
+    the staged D2H copy models no bytes."""
     ptrs, sizes = host_pool.get_page_buffer_meta(indices)
     gen = None if seed is None else torch.Generator().manual_seed(seed)
     for p, n in zip(ptrs, sizes):
@@ -888,15 +894,16 @@ def _fill_host_pages(host_pool, indices, *, seed: int | None):
 
 
 class TestExclusiveL3OnVictimL3(CustomTestCase):
-    """The victim_l3 backend under exclusive L3, written and read by HiCache's
-    own storage threads, with the lender's memory in process."""
+    """The victim_l3 backend under exclusive L3,
+    written and read by HiCache's own storage threads,
+    with the lender's memory in process."""
 
     def _build(self, *, n_blocks: int):
         cleanup = contextlib.ExitStack()
         self.addCleanup(cleanup.close)
         registry = tempfile.mkdtemp(prefix="victim-l3-registry-")
         self.addCleanup(shutil.rmtree, registry, ignore_errors=True)
-        lender = _InProcessLender(registry, n_blocks)
+        lender = _InProcessLender(registry=registry, n_blocks=n_blocks)
         cleanup.enter_context(
             mock.patch.object(
                 victim_l3_store,
@@ -915,7 +922,7 @@ class TestExclusiveL3OnVictimL3(CustomTestCase):
             "put_mbps_cap": 0,
         }
         self.cache, self.allocator, _ = _build_cache(
-            cleanup,
+            cleanup=cleanup,
             tree_core_backend="python",
             storage_dir=registry,
             storage_backend="victim_l3",
@@ -926,48 +933,62 @@ class TestExclusiveL3OnVictimL3(CustomTestCase):
         self.assertTrue(self.backend.enabled)
         self.host_pool = self.cc.storage_host_pool
         nodes = [
-            _insert(self.cache, self.allocator, _seq(i))
+            _insert(cache=self.cache, allocator=self.allocator, tokens=_seq(i))
             for i in range(_DEVICE_SEQS + 2)
         ]
         # The two oldest nodes are on host only; the first tick writes them.
         return nodes[:2]
 
     def _host_indices(self, node):
-        return node_host_value(self.cache, node, ComponentType.FULL)
+        return node_host_value(
+            cache=self.cache, node_id=node, component_type=ComponentType.FULL
+        )
 
     def _prefetch_from_root(self, tokens):
-        handle = CacheRequestHandle(f"prefetch-{tokens[0]}", 0)
+        handle = CacheRequestHandle(rid=f"prefetch-{tokens[0]}", attempt_id=0)
         self.cache.prefetch_from_storage(
-            handle, self.cache.root_node_handle(), array("q", tokens), None, None
+            request=handle,
+            last_host_node_id=self.cache.root_node_handle(),
+            new_input_tokens=array("q", tokens),
         )
-        _tick_until(self.cache, lambda: self.cache.check_prefetch_progress(handle))
+        _tick_until(
+            cache=self.cache,
+            predicate=lambda: self.cache.check_prefetch_progress(handle),
+        )
 
     def _write_and_evict_host(self, host_nodes) -> bytes:
-        """Fill both host nodes with random bytes, let the exclusive L3 write
-        them, evict them from host and zero the freed pages; returns sequence
-        0's bytes as written."""
+        """Fill both host nodes with random bytes, let the exclusive L3 write them,
+        evict them from host and zero the freed pages;
+        returns sequence 0's bytes as written."""
         for seed, node in enumerate(host_nodes):
-            _fill_host_pages(self.host_pool, self._host_indices(node), seed=seed)
-        want = _host_page_bytes(self.host_pool, self._host_indices(host_nodes[0]))
+            _fill_host_pages(
+                host_pool=self.host_pool, indices=self._host_indices(node), seed=seed
+            )
+        want = _host_page_bytes(
+            host_pool=self.host_pool, indices=self._host_indices(host_nodes[0])
+        )
         freed = [self._host_indices(node) for node in host_nodes]
-        _tick_until(self.cache, lambda: not self.cache.ongoing_backup)
+        _tick_until(cache=self.cache, predicate=lambda: not self.cache.ongoing_backup)
         self.cache.evict_host(2 * _SEQ)
-        self.assertEqual(_match(self.cache, _seq(0)).host_hit_length, 0)
+        self.assertEqual(_match(cache=self.cache, tokens=_seq(0)).host_hit_length, 0)
         for indices in freed:
-            _fill_host_pages(self.host_pool, indices, seed=None)
+            _fill_host_pages(host_pool=self.host_pool, indices=indices, seed=None)
         return want
 
     def test_a_page_written_ahead_of_host_eviction_reads_back_bit_for_bit(self):
-        """The oldest host node goes to lender memory through the exclusive
-        L3 write, and after host eviction a root lookup loads it back equal
-        to the evicted pages. Catches victim_l3 missing from HiCache's
-        zero-copy backends (every write refused) and page offset or staging
-        errors on a real host pool."""
+        """The oldest host node goes to lender memory through the exclusive L3 write;
+        after host eviction, a root lookup loads it back equal to the evicted pages.
+        Catches victim_l3 missing from HiCache's zero-copy backends,
+        where every write is refused,
+        and page offset or staging errors on a real host pool."""
         want = self._write_and_evict_host(self._build(n_blocks=4))
         self._prefetch_from_root(_seq(0))
-        node = _match(self.cache, _seq(0)).last_host_node
+        node = _match(cache=self.cache, tokens=_seq(0)).last_host_node
         self.assertEqual(
-            _host_page_bytes(self.host_pool, self._host_indices(node)), want
+            _host_page_bytes(
+                host_pool=self.host_pool, indices=self._host_indices(node)
+            ),
+            want,
         )
 
 

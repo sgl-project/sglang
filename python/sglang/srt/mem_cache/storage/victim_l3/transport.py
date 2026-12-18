@@ -42,18 +42,19 @@ _ENGINE_INIT_LOCK = threading.Lock()
 
 
 class MooncakeVictimTransport(VictimTransport):
-    """One Mooncake TransferEngine on one RDMA device, rail-matched to the
-    lenders' engine on the same device."""
+    """One Mooncake TransferEngine on one RDMA device,
+    rail-matched to the lenders' engine on the same device."""
 
     name = "mooncake-rdma"
 
     def __init__(self, local_ip: str, device: str):
         from mooncake.engine import TransferEngine
 
-        # Host DRAM cannot use Mooncake's NVLink transport, which
-        # MC_FORCE_MNNVL=1 (set for the P->D KV path) would select. The engine
-        # picks its transport in initialize(), so the variable is hidden for
-        # that call only, under a lock, and restored at once.
+        # Host DRAM cannot use Mooncake's NVLink transport,
+        # which MC_FORCE_MNNVL=1 (set for the P->D KV path) would select.
+        # The engine picks its transport in initialize(),
+        # so the variable is hidden for that call only, under a lock,
+        # and restored at once.
         with _ENGINE_INIT_LOCK:
             saved = os.environ.pop("MC_FORCE_MNNVL", None)
             had_auto_disc = "MC_MS_AUTO_DISC" in os.environ

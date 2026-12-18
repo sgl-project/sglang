@@ -1,10 +1,10 @@
 """
 Unit tests for the victim_l3 HiCache storage backend (decode-node DRAM tier).
 
-The backend runs against an in-process transport whose "lender" is a CPU
-tensor, and against small host pools that hand out page pointers the way
-HostKVCache.get_page_buffer_meta does. Writes and reads are the calls
-HiCache's backup and prefetch threads make.
+The backend runs against an in-process transport whose "lender" is a CPU tensor,
+and against small host pools that hand out page pointers,
+the way HostKVCache.get_page_buffer_meta does.
+Writes and reads are the calls HiCache's backup and prefetch threads make.
 
 These are pure CPU tests; they do not launch a server or need CUDA.
 Run with:
@@ -83,10 +83,22 @@ class LocalTransport(VictimTransport):
         return 0
 
     def write(self, session, local_ptrs, remote_ptrs, sizes):
-        return self._io(session, local_ptrs, remote_ptrs, sizes, True)
+        return self._io(
+            session=session,
+            local_ptrs=local_ptrs,
+            remote_ptrs=remote_ptrs,
+            sizes=sizes,
+            write=True,
+        )
 
     def read(self, session, local_ptrs, remote_ptrs, sizes):
-        return self._io(session, local_ptrs, remote_ptrs, sizes, False)
+        return self._io(
+            session=session,
+            local_ptrs=local_ptrs,
+            remote_ptrs=remote_ptrs,
+            sizes=sizes,
+            write=False,
+        )
 
 
 def make_lender(n_blocks, transport, host="h"):
@@ -110,9 +122,9 @@ def make_lender(n_blocks, transport, host="h"):
 
 
 class _HostPool:
-    """Pages of page_size slots; component c of every page lives in its own
-    buffer, so a page's components are never adjacent in memory (as in a
-    layer-first host pool)."""
+    """Pages of page_size slots; component c of every page lives in its own buffer,
+    so a page's components are never adjacent in memory,
+    as in a layer-first host pool."""
 
     def __init__(self, n_pages, page_size, page_bytes, n_comps):
         self.page_size = page_size
@@ -149,13 +161,13 @@ class _HostPool:
         """Allocate n_pages and fill them with random bytes: (indices, bytes)."""
         idx = self.alloc(n_pages * self.page_size)
         data = torch.randint(0, 256, (n_pages, self.page_bytes), dtype=torch.uint8)
-        self.write_pages(self.pages_of(idx), data)
+        self.write_pages(pages=self.pages_of(idx), data=data)
         return idx, data
 
 
 def _make_backend(n_blocks=8, hybrid=True, expect_enabled=True, slot=0, **conf):
     transport = LocalTransport()
-    lender, lend = make_lender(n_blocks, transport)
+    lender, lend = make_lender(n_blocks=n_blocks, transport=transport)
     section = {
         "pd_devices": ["pd0"],
         "put_staging_mib": 1,
@@ -179,16 +191,20 @@ def _make_backend(n_blocks=8, hybrid=True, expect_enabled=True, slot=0, **conf):
         extra_config={"victim_l3": section},
         logical_page_size=PAGE,
     )
-    backend = VictimL3Storage(cfg, transport=transport, lenders=[lender], slot=slot)
+    backend = VictimL3Storage(
+        storage_config=cfg, transport=transport, lenders=[lender], slot=slot
+    )
     if not expect_enabled:
         return backend
     assert backend.enabled, backend._disabled_reason
-    kv = _HostPool(64, PAGE, PAGE_BYTES, n_comps=2)
+    kv = _HostPool(n_pages=64, page_size=PAGE, page_bytes=PAGE_BYTES, n_comps=2)
     backend.register_mem_pool_host(kv)
     state = None
     if hybrid:
-        state = _HostPool(32, 1, STATE_BYTES, n_comps=1)
-        backend.register_mem_host_pool_v2(state, PoolName.MAMBA)
+        state = _HostPool(n_pages=32, page_size=1, page_bytes=STATE_BYTES, n_comps=1)
+        backend.register_mem_host_pool_v2(
+            host_pool=state, host_pool_name=PoolName.MAMBA
+        )
     backend.on_host_pools_registered()
     return backend, kv, state, lend, transport
 
@@ -203,118 +219,125 @@ def _mamba(keys, host_indices=None):
 
 
 def _put_kv(backend, kv, keys):
-    """Back up fresh pages under keys, as the backup thread does: returns the
-    bytes written."""
+    """Back up fresh pages under keys, as the backup thread does:
+    returns the bytes written."""
     idx, data = kv.fill(len(keys))
-    assert backend.batch_set_v1(keys, idx) == [True] * len(keys)
+    assert backend.batch_set_v1(keys=keys, host_indices=idx) == [True] * len(keys)
     return data
 
 
 def _put_state(backend, state, key):
     slot, data = state.fill(1)
-    assert backend.batch_set_v2([_mamba([key], slot)]) == {PoolName.MAMBA: [True]}
+    assert backend.batch_set_v2([_mamba(keys=[key], host_indices=slot)]) == {
+        PoolName.MAMBA: [True]
+    }
     return data
 
 
 def _read_kv(backend, kv, keys):
     dst = kv.alloc(len(keys) * PAGE)
-    return backend.batch_get_v1(keys, dst), kv.read_pages(kv.pages_of(dst))
+    return backend.batch_get_v1(keys=keys, host_indices=dst), kv.read_pages(
+        kv.pages_of(dst)
+    )
 
 
 class TestVictimL3Storage(unittest.TestCase):
     def test_round_trip_restores_kv_and_state_bytes(self):
-        """Pages and a state read into other host pages equal what was backed
-        up, bit for bit: guards stream offsets, block extents, staging tiling
-        and the order of a page's components."""
+        """Pages and a state read into other host pages equal what was backed up,
+        bit for bit: guards stream offsets, block extents,
+        staging tiling and the order of a page's components."""
         backend, kv, state, _, _ = _make_backend()
         keys = ["a0", "a1", "a2"]
-        want_kv = _put_kv(backend, kv, keys)
-        want_state = _put_state(backend, state, keys[-1])
-        hit = backend.batch_exists_v2(keys, [_mamba(keys[-1:])])
+        want_kv = _put_kv(backend=backend, kv=kv, keys=keys)
+        want_state = _put_state(backend=backend, state=state, key=keys[-1])
+        hit = backend.batch_exists_v2(keys=keys, pool_transfers=[_mamba(keys[-1:])])
         self.assertEqual(hit.kv_hit_pages, 3)
-        got, got_kv = _read_kv(backend, kv, keys)
+        got, got_kv = _read_kv(backend=backend, kv=kv, keys=keys)
         self.assertEqual(got, [True] * 3)
         self.assertTrue(torch.equal(got_kv, want_kv))
         dst_s = state.alloc(1)
-        out = backend.batch_get_v2([_mamba(keys[-1:], dst_s)])
+        out = backend.batch_get_v2([_mamba(keys=keys[-1:], host_indices=dst_s)])
         self.assertEqual(out[PoolName.MAMBA], [True])
         self.assertTrue(torch.equal(state.read_pages(dst_s.tolist()), want_state))
 
     def test_a_held_key_is_not_written_again_and_new_keys_get_their_own_pages(
         self,
     ):
-        """A write that repeats held keys stores only the new ones, each from
-        its own host page: catches a rewrite of held keys and new keys staged
-        from the wrong pages."""
+        """A write that repeats held keys stores only the new ones,
+        each from its own host page:
+        catches a rewrite of held keys and new keys staged from the wrong pages."""
         backend, kv, _, _, _ = _make_backend(hybrid=False)
-        first = _put_kv(backend, kv, ["b0", "b1"])
+        first = _put_kv(backend=backend, kv=kv, keys=["b0", "b1"])
         put_bytes = backend._stats["put_bytes"]
-        second = _put_kv(backend, kv, ["b0", "b1", "b2"])
+        second = _put_kv(backend=backend, kv=kv, keys=["b0", "b1", "b2"])
         self.assertEqual(backend._stats["put_bytes"] - put_bytes, PAGE_BYTES)
-        got, got_kv = _read_kv(backend, kv, ["b0", "b1", "b2"])
+        got, got_kv = _read_kv(backend=backend, kv=kv, keys=["b0", "b1", "b2"])
         self.assertEqual(got, [True] * 3)
         self.assertTrue(torch.equal(got_kv[:2], first))
         self.assertTrue(torch.equal(got_kv[2], second[2]))
 
     def test_trailing_state_decides_the_restorable_prefix(self):
-        """KV of four pages with a state stored only after the second: a
-        lookup that needs the state at its last page can resume after page 2
+        """KV of four pages with a state stored only after the second:
+        a lookup that needs the state at its last page can resume after page 2,
         and no later. Catches pools sharing one key space."""
         backend, kv, state, _, _ = _make_backend()
         keys = ["c0", "c1", "c2", "c3"]
-        _put_kv(backend, kv, keys)
-        _put_state(backend, state, "c1")
-        hit = backend.batch_exists_v2(keys, [_mamba(keys[-1:])])
+        _put_kv(backend=backend, kv=kv, keys=keys)
+        _put_state(backend=backend, state=state, key="c1")
+        hit = backend.batch_exists_v2(keys=keys, pool_transfers=[_mamba(keys[-1:])])
         self.assertEqual(hit.kv_hit_pages, 2)
         self.assertEqual(hit.restorable_prefix_pages, [2])
 
     def test_a_state_larger_than_one_write_chunk_round_trips(self):
-        """A state object larger than chunk_mib (a Kimi-Linear-48B KDA state
-        is about 41 MiB against the 32 MiB default) but within the staging is
-        stored in a write of its own, found by a lookup and read back bit for
-        bit. Catches a writer that fits zero objects into a chunk and refuses
-        every such state, which leaves no restorable prefix at all."""
+        """A state object larger than chunk_mib but within the staging,
+        such as a 41 MiB Kimi-Linear-48B KDA state against the 32 MiB default,
+        is stored in a write of its own, found by a lookup and read back bit for bit.
+        Catches a writer that fits zero objects into a chunk,
+        and so refuses every such state,
+        which leaves no restorable prefix at all."""
         mib = 1 << 20
         backend, kv, _, _, _ = _make_backend(
             n_blocks=8, put_staging_mib=4, get_staging_mib=4, chunk_mib=2
         )
-        big = _HostPool(4, 1, 3 * mib, n_comps=1)
-        backend.register_mem_host_pool_v2(big, PoolName.MAMBA)
+        big = _HostPool(n_pages=4, page_size=1, page_bytes=3 * mib, n_comps=1)
+        backend.register_mem_host_pool_v2(host_pool=big, host_pool_name=PoolName.MAMBA)
         keys = ["s0", "s1"]
-        _put_kv(backend, kv, keys)
+        _put_kv(backend=backend, kv=kv, keys=keys)
         slot, want = big.fill(1)
         self.assertEqual(
-            backend.batch_set_v2([_mamba(keys[-1:], slot)]), {PoolName.MAMBA: [True]}
+            backend.batch_set_v2([_mamba(keys=keys[-1:], host_indices=slot)]),
+            {PoolName.MAMBA: [True]},
         )
-        hit = backend.batch_exists_v2(keys, [_mamba(keys[-1:])])
+        hit = backend.batch_exists_v2(keys=keys, pool_transfers=[_mamba(keys[-1:])])
         # The state sits at the last page only: the prefix of both pages.
         self.assertEqual(hit.restorable_prefix_pages, [2])
         dst = big.alloc(1)
-        out = backend.batch_get_v2([_mamba(keys[-1:], dst)])
+        out = backend.batch_get_v2([_mamba(keys=keys[-1:], host_indices=dst)])
         self.assertEqual(out[PoolName.MAMBA], [True])
         self.assertTrue(torch.equal(big.read_pages(dst.tolist()), want))
 
     def test_fingerprint_mismatch_reads_as_miss(self):
-        """Lender bytes that changed under a stored op (for example a restarted
-        lender) must read as a miss and never reach the host pages."""
+        """Lender bytes that changed under a stored op, as after a lender restart,
+        must read as a miss and never reach the host pages."""
         backend, kv, _, lend, _ = _make_backend(hybrid=False)
-        _put_kv(backend, kv, ["d0"])
+        _put_kv(backend=backend, kv=kv, keys=["d0"])
         self.assertEqual(backend.batch_exists(["d0"]), 1)
         lend[RESERVED : RESERVED + BLOCK_BYTES] = torch.randint(
             0, 256, (BLOCK_BYTES,), dtype=torch.uint8
         )
-        got, got_kv = _read_kv(backend, kv, ["d0"])
+        got, got_kv = _read_kv(backend=backend, kv=kv, keys=["d0"])
         self.assertEqual(got, [False])
         self.assertEqual(int(got_kv.sum()), 0)
         self.assertEqual(backend.batch_exists(["d0"]), 0)
 
     def test_lender_error_withdraws_every_op_on_it(self):
-        """After a transfer error on a lender, no op with a block there is
-        offered again, even once the lender answers again."""
+        """After a transfer error on a lender,
+        no op with a block there is offered again,
+        even once the lender answers again."""
         backend, kv, _, _, transport = _make_backend(hybrid=False)
-        _put_kv(backend, kv, ["e0", "e1"])
+        _put_kv(backend=backend, kv=kv, keys=["e0", "e1"])
         transport.dead.add("s0")
-        got, _ = _read_kv(backend, kv, ["e0", "e1"])
+        got, _ = _read_kv(backend=backend, kv=kv, keys=["e0", "e1"])
         self.assertEqual(got, [False, False])
         transport.dead.clear()
         backend.segments[0].down_t = 0.0
@@ -323,14 +346,16 @@ class TestVictimL3Storage(unittest.TestCase):
         self.assertEqual(backend.batch_exists(["e0", "e1"]), 0)
 
     def test_failed_write_stores_nothing_and_returns_its_blocks(self):
-        """A write that fails is reported as failed, publishes nothing and
-        gives its blocks back: after two failed writes, four one-block writes
-        still fit in four blocks."""
+        """A write that fails is reported as failed,
+        publishes nothing and gives its blocks back: after two failed writes,
+        four one-block writes still fit in four blocks."""
         backend, kv, _, _, transport = _make_backend(n_blocks=4, hybrid=False)
         transport.dead.add("s0")
         for key in ("f0", "f1"):
             idx, _ = kv.fill(1)
-            self.assertEqual(backend.batch_set_v1([key], idx), [False])
+            self.assertEqual(
+                backend.batch_set_v1(keys=[key], host_indices=idx), [False]
+            )
             self.assertEqual(backend.batch_exists([key]), 0)
             transport.dead.clear()
             backend.segments[0].down_t = 0.0
@@ -339,37 +364,37 @@ class TestVictimL3Storage(unittest.TestCase):
         transport.dead.clear()
         keys = [f"g{i}" for i in range(4)]
         for key in keys:
-            _put_kv(backend, kv, [key])
+            _put_kv(backend=backend, kv=kv, keys=[key])
         self.assertEqual([backend.batch_exists([k]) for k in keys], [1, 1, 1, 1])
 
     def test_full_tier_evicts_least_recent_and_read_ops_first(self):
-        """With one block per write and four blocks, a fifth write evicts the
-        oldest; a write that was read is back in the host tier, so it goes
-        before the older unread writes (exclusive tiering)."""
+        """With one block per write and four blocks, a fifth write evicts the oldest;
+        a write that was read is back in the host tier,
+        so it goes before the older unread writes (exclusive tiering)."""
         backend, kv, _, _, _ = _make_backend(n_blocks=4, hybrid=False, read_keep_s=0.0)
         keys = [f"h{i}" for i in range(6)]
         for k in keys[:5]:
-            _put_kv(backend, kv, [k])
+            _put_kv(backend=backend, kv=kv, keys=[k])
         held = [backend.batch_exists([k]) for k in keys[:5]]
         self.assertEqual(held, [0, 1, 1, 1, 1])
-        got, _ = _read_kv(backend, kv, [keys[3]])
+        got, _ = _read_kv(backend=backend, kv=kv, keys=[keys[3]])
         self.assertEqual(got, [True])
-        _put_kv(backend, kv, [keys[5]])
+        _put_kv(backend=backend, kv=kv, keys=[keys[5]])
         held = [backend.batch_exists([k]) for k in keys]
         self.assertEqual(held, [0, 1, 1, 0, 1, 1])
 
     def test_slots_are_claimed_exclusively(self):
         """Ranks sharing the lenders must never write the same slice."""
         with tempfile.TemporaryDirectory() as d:
-            self.assertEqual(claim_slot(d, 2, "rank-a"), 0)
-            self.assertEqual(claim_slot(d, 2, "rank-b"), 1)
+            self.assertEqual(claim_slot(registry=d, sharers=2, ident="rank-a"), 0)
+            self.assertEqual(claim_slot(registry=d, sharers=2, ident="rank-b"), 1)
             with self.assertRaises(RuntimeError):
-                claim_slot(d, 2, "rank-c")
+                claim_slot(registry=d, sharers=2, ident="rank-c")
 
     def test_close_frees_the_slot_for_a_restarted_server(self):
-        """A closed backend must not leave its slot claimed: the next server on the
-        same registry gets the slot and an enabled tier, and a rank never drops a
-        claim it does not hold."""
+        """A closed backend must not leave its slot claimed:
+        the next server on the same registry gets the slot and an enabled tier,
+        and a rank never drops a claim it does not hold."""
         with tempfile.TemporaryDirectory() as d:
             first = _make_backend(slot=None, registry=d, sharers=1)[0]
             first.close()
@@ -377,12 +402,12 @@ class TestVictimL3Storage(unittest.TestCase):
             self.assertEqual(second.slot, 0)
             release_slot(registry=d, slot=0, ident="another-rank")
             with self.assertRaises(RuntimeError):
-                claim_slot(d, 1, "rank-c")
+                claim_slot(registry=d, sharers=1, ident="rank-c")
 
     def test_an_exited_holder_slot_is_taken_over_once(self):
-        """A killed server leaves its claims behind. On restart, exactly one rank
-        takes over a claim whose holder on this host has exited; a live holder or a
-        holder on another host keeps its slot."""
+        """A killed server leaves its claims behind. On restart,
+        exactly one rank takes over a claim whose holder on this host has exited;
+        a live holder or a holder on another host keeps its slot."""
         child = subprocess.Popen([sys.executable, "-c", "pass"])
         child.wait()
         host = socket.gethostname()
@@ -402,18 +427,26 @@ class TestVictimL3Storage(unittest.TestCase):
                 if marker:
                     open(f"{path}.takeover-{child.pid}", "w").close()
                 if taken:
-                    self.assertEqual(claim_slot(d, 1, me), 0)
+                    self.assertEqual(claim_slot(registry=d, sharers=1, ident=me), 0)
                     with open(path) as f:
                         self.assertEqual(f.read(), me)
                 with self.assertRaises(RuntimeError):
-                    claim_slot(d, 1, me)
+                    claim_slot(registry=d, sharers=1, ident=me)
 
     def test_arena_never_hands_out_a_block_twice(self):
-        """Random alloc / release with one segment down: live blocks never
-        overlap, no block of a down segment is handed out, and its parked
-        blocks come back once it is up."""
+        """Random alloc / release with one segment down: live blocks never overlap,
+        no block of a down segment is handed out,
+        and its parked blocks come back once it is up."""
         segs = [
-            Segment(i, f"l{i}", f"s{i}", (i + 1) << 40, 16 * BLOCK_BYTES, 0, b"")
+            Segment(
+                idx=i,
+                lender=f"l{i}",
+                session=f"s{i}",
+                base=(i + 1) << 40,
+                length=16 * BLOCK_BYTES,
+                token_addr=0,
+                token=b"",
+            )
             for i in range(2)
         ]
         arena = BlockArena(segs)
@@ -424,7 +457,7 @@ class TestVictimL3Storage(unittest.TestCase):
             if live and rng.random() < 0.4:
                 arena.release(live.pop(rng.randrange(len(live))))
                 continue
-            got = arena.alloc(rng.randint(1, 4), seg_ok)
+            got = arena.alloc(count=rng.randint(1, 4), seg_ok=seg_ok)
             if got is None:
                 continue
             self.assertTrue((arena.seg[got] == 0).all())
@@ -436,7 +469,7 @@ class TestVictimL3Storage(unittest.TestCase):
             arena.release(b)
         seg_ok[1] = True
         arena.unpark(1)
-        everything = arena.alloc(32, seg_ok)
+        everything = arena.alloc(count=32, seg_ok=seg_ok)
         self.assertIsNotNone(everything)
         self.assertEqual(sorted(everything.tolist()), list(range(32)))
 
@@ -464,8 +497,9 @@ class TestVictimL3Storage(unittest.TestCase):
             VictimL3Config.from_extra_config({"victim_l3": {"registry_dir": "/x"}})
 
     def test_the_server_cli_accepts_the_backend(self):
-        """A backend registered with the factory but left out of the
-        --hicache-storage-backend choices cannot be selected at launch."""
+        """A backend registered with the factory,
+        but left out of the --hicache-storage-backend choices,
+        cannot be selected at launch."""
         parser = argparse.ArgumentParser()
         ServerArgs.add_cli_args(parser)
         args = parser.parse_args(

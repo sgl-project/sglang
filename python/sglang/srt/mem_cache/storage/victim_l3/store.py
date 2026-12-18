@@ -1,22 +1,24 @@
 """HiCache storage backend "victim_l3": host KV pages kept in decode-node DRAM.
 
-Prefill side. HiCache writes host pages here through its normal storage
-backup: batch_set_v1 for KV pages and batch_set_v2 for sidecar pools such as
-Mamba state. With ``--hicache-storage-backup-policy on_host_evict`` that write
-covers the host leaves host eviction takes next, so the tier holds what host
-memory drops rather than a second copy of it. HiCache keeps those host pages
-locked until the write returns. A write copies the objects into pinned
-staging, writes them with RDMA into this rank's blocks of lender memory and
-then publishes them in an in-process index. When the blocks run out, the
-least recently used writes are dropped.
+Prefill side. HiCache writes host pages here through its normal storage backup:
+batch_set_v1 for KV pages, and batch_set_v2 for sidecar pools such as Mamba state.
+With ``--hicache-storage-backup-policy on_host_evict``,
+that write covers the host leaves host eviction takes next,
+so the tier holds what host memory drops rather than a second copy of it.
+HiCache keeps those host pages locked until the write returns.
+A write copies the objects into pinned staging,
+writes them with RDMA into this rank's blocks of lender memory,
+and then publishes them in an in-process index.
+When the blocks run out, the least recently used writes are dropped.
 
-Reads go through HiCache's prefetch path (``batch_exists_v2``, then
-``batch_get_v1`` / ``batch_get_v2`` into host pages). A transfer error or a
-fingerprint mismatch reads as a miss, so the prefix is recomputed.
+Reads go through HiCache's prefetch path:
+``batch_exists_v2``, then ``batch_get_v1`` / ``batch_get_v2`` into host pages.
+A transfer error or a fingerprint mismatch reads as a miss,
+so the prefix is recomputed.
 
-Decode side: lender processes (``lender.py``) allocate host memory on each
-socket, register it with their RDMA devices and publish themselves in a
-registry directory that the prefill ranks read.
+Decode side: lender processes (``lender.py``) allocate host memory on each socket,
+register it with their RDMA devices,
+and publish themselves in a registry directory that the prefill ranks read.
 """
 
 from __future__ import annotations
@@ -81,9 +83,9 @@ def _key_hashes(keys, salt: int) -> np.ndarray:
 def _fingerprints(
     buf: np.ndarray, offs: np.ndarray, size: int, key_hashes: np.ndarray
 ) -> np.ndarray:
-    """uint32 identity check of the objects buf[off : off + size]: their first
-    and last bytes mixed with their key and size. The writer and the reader of
-    an object are the same process, so hash() agrees."""
+    """uint32 identity check of the objects buf[off : off + size]:
+    their first and last bytes mixed with their key and size.
+    The writer and the reader of an object are the same process, so hash() agrees."""
     k = min(_FP_EDGE, size)
     cols = np.arange(k, dtype=np.int64)
     head = buf[offs[:, None] + cols].astype(np.uint64)
@@ -109,8 +111,8 @@ def _coalesce(comps) -> list:
 
 
 def _parallel_copy(pairs, executor, nworkers: int, min_split: int = 8 << 20) -> None:
-    """memmove every (dst, src, nbytes); ctypes releases the GIL, so large
-    batches are split across the executor's threads."""
+    """memmove every (dst, src, nbytes); ctypes releases the GIL,
+    so large batches are split across the executor's threads."""
     total = sum(n for _, _, n in pairs)
     if executor is None or total < min_split:
         for dst, src, n in pairs:
@@ -146,8 +148,8 @@ def _alloc_staging(nbytes: int) -> torch.Tensor:
 class VictimL3Storage(HiCacheStorage):
     """HiCache storage backend for the decode-node DRAM tier.
 
-    Each rank writes into its own slice of every lender and keeps its own
-    index, so every rank backs up its pages, MLA ranks included.
+    Each rank writes into its own slice of every lender and keeps its own index,
+    so every rank backs up its pages, MLA ranks included.
     """
 
     requires_rank_local_backup = True
@@ -163,7 +165,7 @@ class VictimL3Storage(HiCacheStorage):
     ):
         self.cfg = storage_config
         self.conf = c = VictimL3Config.from_extra_config(storage_config.extra_config)
-        self.pacer = Pacer(c.put_mbps_cap * 1e6, c.pace_burst_s)
+        self.pacer = Pacer(rate_bps=c.put_mbps_cap * 1e6, burst_s=c.pace_burst_s)
         self.chunk_bytes = max(BLOCK_BYTES, c.chunk_mib << 20)
 
         # The index and arena are shared by the backup and prefetch threads.
@@ -196,7 +198,7 @@ class VictimL3Storage(HiCacheStorage):
         self._claim_ident: Optional[str] = None
 
         try:
-            self._connect(lenders, slot)
+            self._connect(lenders=lenders, slot=slot)
         except Exception as e:  # noqa: BLE001  (fail soft: no tier)
             self._disabled_reason = f"connect failed: {e!r}"
         if self._disabled_reason is None:
@@ -237,16 +239,17 @@ class VictimL3Storage(HiCacheStorage):
             return
         try:
             for t in (self._put_stage, self._get_stage):
-                self.transport.register(t.data_ptr(), t.numel())
+                self.transport.register(ptr=t.data_ptr(), size=t.numel())
         except Exception as e:  # noqa: BLE001
             self._disabled_reason = f"staging registration failed: {e!r}"
 
     def _check_path_split(self) -> str:
-        """Describe the P->D and L3 paths; "SHARED ..." when the L3 device is
-        one of the named P->D devices (the tier then stays off unless allowed).
-        With no P->D devices named there is nothing to compare: a server
-        without PD disaggregation has no P->D transfer, and a prefill server
-        that wants the check names its devices in pd_devices."""
+        """Describe the P->D and L3 paths;
+        "SHARED ..." when the L3 device is one of the named P->D devices,
+        and the tier then stays off unless allowed.
+        With no P->D devices named there is nothing to compare:
+        a server without PD disaggregation has no P->D transfer,
+        and a prefill server that wants the check names its devices in pd_devices."""
         dev = self.transport.device
         if os.environ.get("MC_FORCE_MNNVL", "0") == "1":
             return f"pd=mnnvl l3=rdma:{dev}"
@@ -302,9 +305,9 @@ class VictimL3Storage(HiCacheStorage):
         self.slot, self.sharers = slot, sharers
         if self.transport is None:
             gpu = torch.cuda.current_device() if torch.cuda.is_available() else 0
-            device = self._pick_device(gpu, lenders)
+            device = self._pick_device(local_gpu=gpu, lenders=lenders)
             local_ip = c.local_ip or route_ip(lenders[0].ip)
-            self.transport = MooncakeVictimTransport(local_ip, device)
+            self.transport = MooncakeVictimTransport(local_ip=local_ip, device=device)
         device = self.transport.device
         for lender in lenders:
             session = lender.engines.get(device)
@@ -320,13 +323,13 @@ class VictimL3Storage(HiCacheStorage):
             start = lender.base + lender.reserved + slot * per
             self.segments.append(
                 Segment(
-                    len(self.segments),
-                    f"{lender.host}:{lender.socket}",
-                    session,
-                    start,
-                    per,
-                    lender.base,
-                    bytes.fromhex(lender.token),
+                    idx=len(self.segments),
+                    lender=f"{lender.host}:{lender.socket}",
+                    session=session,
+                    base=start,
+                    length=per,
+                    token_addr=lender.base,
+                    token=bytes.fromhex(lender.token),
                 )
             )
         if not self.segments:
@@ -377,7 +380,7 @@ class VictimL3Storage(HiCacheStorage):
         host_indices: torch.Tensor,
         extra_info: Optional[HiCacheStorageExtraInfo] = None,
     ) -> List[bool]:
-        return self._put(_KV, list(keys), host_indices)
+        return self._put(pool_name=_KV, keys=list(keys), host_indices=host_indices)
 
     def batch_set_v2(
         self,
@@ -390,14 +393,17 @@ class VictimL3Storage(HiCacheStorage):
             if t.host_indices is None or not keys:
                 out[t.name] = [False] * len(keys)
                 continue
-            out[t.name] = self._put(str(t.name), keys, t.host_indices)
+            out[t.name] = self._put(
+                pool_name=str(t.name), keys=keys, host_indices=t.host_indices
+            )
         return out
 
     def _put(
         self, pool_name: str, keys: List[str], host_indices: torch.Tensor
     ) -> List[bool]:
-        """Store each key's object of this pool; True for keys the tier holds
-        afterwards. Keys it already holds are not written again."""
+        """Store each key's object of this pool;
+        True for keys the tier holds afterwards.
+        Keys it already holds are not written again."""
         result = [False] * len(keys)
         pool = self.registered_pools.get(pool_name)
         if self._disabled_reason is not None or pool is None or not keys:
@@ -405,7 +411,13 @@ class VictimL3Storage(HiCacheStorage):
         self._maybe_revive()
         try:
             with self._put_lock:
-                self._put_locked(pool_name, pool, keys, host_indices, result)
+                self._put_locked(
+                    pool_name=pool_name,
+                    pool=pool,
+                    keys=keys,
+                    host_indices=host_indices,
+                    result=result,
+                )
         except Exception:  # noqa: BLE001
             self._note_error("put")
         return result
@@ -446,9 +458,18 @@ class VictimL3Storage(HiCacheStorage):
         new_keys = [keys[i] for i in new]
         committed = False
         try:
-            fps = self._stage_and_write(pool_name, new_keys, ptrs, sizes, per, blocks)
+            fps = self._stage_and_write(
+                pool_name=pool_name,
+                keys=new_keys,
+                ptrs=ptrs,
+                sizes=sizes,
+                per=per,
+                blocks=blocks,
+            )
             if fps is not None:
-                committed = self._commit([objs[i] for i in new], size, blocks, fps)
+                committed = self._commit(
+                    objs=[objs[i] for i in new], size=size, blocks=blocks, fps=fps
+                )
         finally:
             if not committed:
                 with self._ix_lock:
@@ -464,13 +485,13 @@ class VictimL3Storage(HiCacheStorage):
         now = time.monotonic()
         with self._ix_lock:
             for _ in range(self._ix.n_live + 2):
-                blocks = self.arena.alloc(need, self._seg_ok)
+                blocks = self.arena.alloc(count=need, seg_ok=self._seg_ok)
                 if blocks is not None:
                     return blocks
-                o, why = self._ix.pick_victim(now, self.conf.evict_scan)
+                o, why = self._ix.pick_victim(now=now, scan=self.conf.evict_scan)
                 if o < 0:
                     return None
-                self._evict_locked(o, why)
+                self._evict_locked(o=o, why=why)
         return None
 
     def _evict_locked(self, o: int, why: str) -> None:
@@ -481,9 +502,10 @@ class VictimL3Storage(HiCacheStorage):
     def _stage_and_write(
         self, pool_name, keys, ptrs, sizes, per, blocks
     ) -> Optional[np.ndarray]:
-        """Copy the objects through the put staging into op-stream offsets
-        [i * size, (i + 1) * size) of blocks; returns their fingerprints, or
-        None when an object does not fit or a write fails."""
+        """Copy the objects through the put staging,
+        into op-stream offsets [i * size, (i + 1) * size) of blocks;
+        returns their fingerprints,
+        or None when an object does not fit or a write fails."""
         size = self._obj_bytes[pool_name]
         if size > self._put_stage.numel():
             self._stats["put_bad_shape"] += 1  # one object larger than the staging
@@ -506,17 +528,20 @@ class VictimL3Storage(HiCacheStorage):
                 for p, z in _coalesce(comps):
                     moves.append((dst, p, z))
                     dst += z
-            if not self._gather_into_stage(moves, (b - a) * size):
+            if not self._gather_into_stage(moves=moves, size=(b - a) * size):
                 self._stats["put_bad_shape"] += 1
                 return None
             offs = np.arange(b - a, dtype=np.int64) * size
             fps[a:b] = _fingerprints(
-                self._put_np, offs, size, _key_hashes(keys[a:b], salt)
+                buf=self._put_np,
+                offs=offs,
+                size=size,
+                key_hashes=_key_hashes(keys=keys[a:b], salt=salt),
             )
             delay = self.pacer.delay((b - a) * size)
             if delay > 0:
                 time.sleep(delay)
-            if not self._write_range(blocks, a * size, (b - a) * size):
+            if not self._write_range(blocks=blocks, off=a * size, n=(b - a) * size):
                 return None
         return fps
 
@@ -542,17 +567,17 @@ class VictimL3Storage(HiCacheStorage):
         """Write the first n staged bytes to op-stream bytes [off, off + n)."""
         by_seg: dict = {}
         local = self._put_stage.data_ptr()
-        for seg, raddr, take in self.arena.extents(blocks, off, n):
+        for seg, raddr, take in self.arena.extents(blocks=blocks, off=off, n=n):
             lp, rp, zz = by_seg.setdefault(seg, ([], [], []))
             lp.append(local)
             rp.append(raddr)
             zz.append(take)
             local += take
         for seg, (lp, rp, zz) in by_seg.items():
-            rc = self._transfer(seg, lp, rp, zz, write=True)
+            rc = self._transfer(seg=seg, lp=lp, rp=rp, zz=zz, write=True)
             if rc != 0:
                 self._stats["write_fail"] += 1
-                self._segment_error(seg, f"write rc={rc}")
+                self._segment_error(seg=seg, what=f"write rc={rc}")
                 return False
         self._stats["put_bytes"] += n
         return True
@@ -563,8 +588,12 @@ class VictimL3Storage(HiCacheStorage):
         session = self.segments[seg].session
         try:
             if write:
-                return self.transport.write(session, lp, rp, zz)
-            return self.transport.read(session, lp, rp, zz)
+                return self.transport.write(
+                    session=session, local_ptrs=lp, remote_ptrs=rp, sizes=zz
+                )
+            return self.transport.read(
+                session=session, local_ptrs=lp, remote_ptrs=rp, sizes=zz
+            )
         except Exception:  # noqa: BLE001
             self._note_error("write" if write else "read")
             return -8
@@ -587,9 +616,9 @@ class VictimL3Storage(HiCacheStorage):
     # Lender health
 
     def _segment_error(self, seg: int, what: str) -> None:
-        """A lender that errors is taken out with every op that has a block on
-        it (a restarted lender must never serve stale bytes); it is probed
-        again after seg_retry_s."""
+        """A lender that errors is taken out with every op that has a block on it,
+        since a restarted lender must never serve stale bytes;
+        it is probed again after seg_retry_s."""
         with self._ix_lock:
             self.segments[seg].errors += 1
             self._stats["seg_errors"] += 1
@@ -603,7 +632,7 @@ class VictimL3Storage(HiCacheStorage):
                     if self._ix.pins[o]:
                         self._ix.bad[o] = 1  # its reader fails; evicted first later
                     else:
-                        self._evict_locked(o, "seg_down")
+                        self._evict_locked(o=o, why="seg_down")
                     dropped += 1
         logger.warning(
             "victim_l3: lender %s down (%s); %d ops dropped",
@@ -631,7 +660,10 @@ class VictimL3Storage(HiCacheStorage):
             with self._get_lock:
                 dst = self._get_stage.data_ptr()
                 rc = self.transport.read(
-                    seg.session, [dst], [seg.token_addr], [len(seg.token)]
+                    session=seg.session,
+                    local_ptrs=[dst],
+                    remote_ptrs=[seg.token_addr],
+                    sizes=[len(seg.token)],
                 )
                 ok = rc == 0 and ctypes.string_at(dst, len(seg.token)) == seg.token
             if ok:
@@ -658,10 +690,10 @@ class VictimL3Storage(HiCacheStorage):
     def batch_exists(
         self, keys: List[str], extra_info: Optional[HiCacheStorageExtraInfo] = None
     ) -> int:
-        return self._held(_KV, keys)
+        return self._held(pool_name=_KV, keys=keys)
 
     def exists(self, key: str) -> bool:
-        return self._held(_KV, [key]) == 1
+        return self._held(pool_name=_KV, keys=[key]) == 1
 
     def batch_exists_v2(
         self,
@@ -669,18 +701,30 @@ class VictimL3Storage(HiCacheStorage):
         pool_transfers: Optional[List[PoolTransfer]] = None,
         extra_info: Optional[HiCacheStorageExtraInfo] = None,
     ) -> PoolTransferResult:
-        kv_pages = self._held(_KV, keys)
+        kv_pages = self._held(pool_name=_KV, keys=keys)
         hit_count: dict = {PoolName.KV: kv_pages} if kv_pages else {}
         restorable = list(range(1, kv_pages + 1))
         for transfer in pool_transfers or []:
             if not restorable:
                 break
             restorable = self._restorable_for_pool(
-                transfer, keys, kv_pages, restorable, hit_count
+                transfer=transfer,
+                keys=keys,
+                kv_pages=kv_pages,
+                restorable=restorable,
+                hit_count=hit_count,
             )
         if not restorable:
-            return PoolTransferResult(0, hit_count, [])
-        return PoolTransferResult(restorable[-1], hit_count, restorable)
+            return PoolTransferResult(
+                kv_hit_pages=0,
+                extra_pool_hit_pages=hit_count,
+                restorable_prefix_pages=[],
+            )
+        return PoolTransferResult(
+            kv_hit_pages=restorable[-1],
+            extra_pool_hit_pages=hit_count,
+            restorable_prefix_pages=restorable,
+        )
 
     def _restorable_for_pool(
         self, transfer, keys, kv_pages, restorable, hit_count
@@ -711,7 +755,7 @@ class VictimL3Storage(HiCacheStorage):
         host_indices: torch.Tensor,
         extra_info: Optional[HiCacheStorageExtraInfo] = None,
     ) -> List[bool]:
-        return self._get_into(_KV, keys, host_indices)
+        return self._get_into(pool_name=_KV, keys=keys, host_indices=host_indices)
 
     def batch_get_v2(
         self,
@@ -724,12 +768,15 @@ class VictimL3Storage(HiCacheStorage):
             if t.host_indices is None or not keys:
                 out[t.name] = [False] * len(keys)
                 continue
-            out[t.name] = self._get_into(str(t.name), keys, t.host_indices)
+            out[t.name] = self._get_into(
+                pool_name=str(t.name), keys=keys, host_indices=t.host_indices
+            )
         return out
 
     def _locate(self, pool_name: str, keys: List[str]) -> list:
-        """(key, op, stream offset, bytes, fingerprint) for the leading run of
-        held keys; pins each op (caller holds the index lock)."""
+        """For the leading run of held keys,
+        (key, op, stream offset, bytes, fingerprint) of each;
+        pins each op (caller holds the index lock)."""
         ix, plan = self._ix, []
         size = self._obj_bytes.get(pool_name, 0)
         for k in keys:
@@ -752,7 +799,7 @@ class VictimL3Storage(HiCacheStorage):
         if self._disabled_reason or self._ix is None or not keys or pool is None:
             return result
         with self._ix_lock:
-            plan = self._locate(pool_name, keys)
+            plan = self._locate(pool_name=pool_name, keys=keys)
         if not plan:
             return result
         ok = [False] * len(plan)
@@ -762,22 +809,29 @@ class VictimL3Storage(HiCacheStorage):
             idx = host_indices.reshape(-1)[: span * len(plan)]
             ptrs, sizes = pool.get_page_buffer_meta(idx)
             self._read_plan(
-                plan, ptrs, sizes, len(ptrs) // len(plan), pool_name, ok, bad_ops
+                plan=plan,
+                ptrs=ptrs,
+                sizes=sizes,
+                per=len(ptrs) // len(plan),
+                pool_name=pool_name,
+                ok=ok,
+                bad_ops=bad_ops,
             )
         except Exception:  # noqa: BLE001
             self._note_error("get")
         ok_n = 0
         while ok_n < len(plan) and ok[ok_n]:
             ok_n += 1
-        self._finish_read(plan, ok_n, bad_ops)
+        self._finish_read(plan=plan, ok_n=ok_n, bad_ops=bad_ops)
         for i in range(ok_n):
             result[i] = True
         self._stats["hits"] += ok_n
         return result
 
     def _finish_read(self, plan: list, ok_n: int, bad_ops: set) -> None:
-        """Unpin; ops that served a read move to the cold end after a short
-        keep window (exclusive tiering: what was read is back in the host tier)."""
+        """Unpin the ops that served a read;
+        they move to the cold end after a short keep window,
+        since in exclusive tiering what was read is back in the host tier."""
         now = time.monotonic()
         with self._ix_lock:
             ix = self._ix
@@ -786,16 +840,16 @@ class VictimL3Storage(HiCacheStorage):
             for o in {p[1] for p in plan[:ok_n]}:
                 if ix.live[o]:
                     ix.reads[o] += 1
-                    ix.demote(o, now + self.conf.read_keep_s)
+                    ix.demote(o=o, keep_until=now + self.conf.read_keep_s)
             for o in bad_ops:
                 if ix.live[o]:
                     ix.bad[o] = 1  # never served again; evicted first
 
     def _read_failed(self, seg: int, rc: int) -> None:
-        """A failed batch can return while sibling transfers still land in the
-        destination: hold the staging before it is reused."""
+        """Hold the staging before it is reused:
+        a failed batch can return while sibling transfers still land in it."""
         self._stats["get_fail"] += 1
-        self._segment_error(seg, f"read rc={rc}")
+        self._segment_error(seg=seg, what=f"read rc={rc}")
         if self.conf.read_fail_hold_s > 0:
             time.sleep(self.conf.read_fail_hold_s)
 
@@ -811,7 +865,7 @@ class VictimL3Storage(HiCacheStorage):
                     j += 1
                 if j == pos:
                     return  # an object larger than the staging: miss
-                if not self._read_into_stage(plan[pos:j], base):
+                if not self._read_into_stage(items=plan[pos:j], base=base):
                     return
                 off, pairs = 0, []
                 for i in range(pos, j):
@@ -821,10 +875,10 @@ class VictimL3Storage(HiCacheStorage):
                     )
                     d = [(int(p), int(z)) for p, z in comps]
                     got = _fingerprints(
-                        self._get_np,
-                        np.array([off], np.int64),
-                        size,
-                        _key_hashes([k], salt),
+                        buf=self._get_np,
+                        offs=np.array([off], np.int64),
+                        size=size,
+                        key_hashes=_key_hashes(keys=[k], salt=salt),
                     )
                     if sum(z for _, z in d) != size or int(got[0]) != fp:
                         self._stats["get_fp_mismatch"] += 1
@@ -836,7 +890,9 @@ class VictimL3Storage(HiCacheStorage):
                         src += z
                     off += size
                     ok[i] = True
-                _parallel_copy(pairs, self._get_executor, self._get_threads)
+                _parallel_copy(
+                    pairs=pairs, executor=self._get_executor, nworkers=self._get_threads
+                )
                 if not all(ok[pos:j]):
                     return
                 pos = j
@@ -845,16 +901,18 @@ class VictimL3Storage(HiCacheStorage):
         by_seg: dict = {}
         off = 0
         for _, o, soff, size, _ in items:
-            for seg, raddr, take in self.arena.extents(self._ix.blocks[o], soff, size):
+            for seg, raddr, take in self.arena.extents(
+                blocks=self._ix.blocks[o], off=soff, n=size
+            ):
                 lp, rp, zz = by_seg.setdefault(seg, ([], [], []))
                 lp.append(base + off)
                 rp.append(raddr)
                 zz.append(take)
                 off += take
         for seg, (lp, rp, zz) in by_seg.items():
-            rc = self._transfer(seg, lp, rp, zz, write=False)
+            rc = self._transfer(seg=seg, lp=lp, rp=rp, zz=zz, write=False)
             if rc != 0:
-                self._read_failed(seg, rc)
+                self._read_failed(seg=seg, rc=rc)
                 return False
         return True
 
@@ -880,7 +938,7 @@ class VictimL3Storage(HiCacheStorage):
         with self._ix_lock:
             for o in self._ix.lru_order():
                 if not self._ix.pins[o]:
-                    self._evict_locked(o, "clear")
+                    self._evict_locked(o=o, why="clear")
 
     def close(self) -> None:
         if self._get_executor is not None:

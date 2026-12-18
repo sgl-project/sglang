@@ -1,17 +1,18 @@
-"""Decode-node lenders for the victim_l3 tier.
+r"""Decode-node lenders for the victim_l3 tier.
 
-A lender is one process per socket, started by the launcher next to the
-decode server. It allocates host memory bound to its socket, registers it with
-each listed RDMA device and publishes itself in the registry directory. It
-exits when its parent exits or when its memory guard trips; the prefill ranks
-then see transfer errors and drop its blocks.
+A lender is one process per socket, started by the launcher next to the decode server.
+It allocates host memory bound to its socket,
+registers it with each listed RDMA device,
+and publishes itself in the registry directory.
+It exits when its parent exits or when its memory guard trips;
+the prefill ranks then see transfer errors and drop its blocks.
 
     python -m sglang.srt.mem_cache.storage.victim_l3.lender \
         --gib 64 --socket 0 --registry /shared/victim-l3 [--late]
 
-With --late the lender allocates only after the launcher creates
-<registry>/go-<hostname>, so that the lend does not overlap the decode
-server's weight-load memory peak; write that file once decode reports ready.
+With --late, the lender allocates only after <registry>/go-<hostname> exists,
+so that the lend does not overlap the decode server's weight-load memory peak;
+the launcher writes that file once decode reports ready.
 """
 
 from __future__ import annotations
@@ -144,7 +145,7 @@ def _wait_for_go(registry: str, parent: int) -> bool:
 def _allocate(size: int, node: int) -> tuple[mmap.mmap, int, bool]:
     mm = mmap.mmap(-1, size, flags=mmap.MAP_PRIVATE | mmap.MAP_ANONYMOUS)
     base = ctypes.addressof(ctypes.c_char.from_buffer(mm))
-    bound = _mbind(base, size, node)
+    bound = _mbind(addr=base, length=size, node=node)
     try:
         mm.madvise(mmap.MADV_HUGEPAGE)
     except (AttributeError, OSError):
@@ -211,16 +212,16 @@ def lender_main(argv=None) -> int:
     if cpus:
         os.sched_setaffinity(0, cpus)
     parent = a.parent_pid or os.getppid()
-    if a.late and not _wait_for_go(a.registry, parent):
+    if a.late and not _wait_for_go(registry=a.registry, parent=parent):
         return 0
     size = int(a.gib * 2**30) & ~(2**21 - 1)
     t0 = time.time()
-    mm, base, bound = _allocate(size, a.socket)
+    mm, base, bound = _allocate(size=size, node=a.socket)
     token = os.urandom(16)
     ctypes.memmove(base, token, len(token))
     devices = [d for d in a.devices.split(",") if d] or _active_rdma_devices()
     ip = a.ip or _lender_ip()
-    engines, keep = _start_engines(ip, devices, base, size)
+    engines, keep = _start_engines(ip=ip, devices=devices, base=base, size=size)
     if not engines:
         logger.error("victim_l3 lender: no engine came up; exiting")
         return 3
@@ -237,8 +238,8 @@ def lender_main(argv=None) -> int:
         engines=engines,
         pid=os.getpid(),
     )
-    path = lender_path(a.registry, host, a.socket)
-    atomic_write_json(path, info)
+    path = lender_path(registry=a.registry, host=host, socket_id=a.socket)
+    atomic_write_json(path=path, obj=info)
     logger.info(
         "victim_l3 lender up: host=%s socket=%d GiB=%.1f mbind=%s touch_s=%.1f engines=%s id=%s",
         host,
@@ -258,7 +259,10 @@ def lender_main(argv=None) -> int:
                 logger.info("victim_l3 lender: parent %d gone; exiting", parent)
                 break
             why = _memory_guard(
-                _meminfo_mib(), a.min_avail_gib, a.max_swap_grow_mib, swap0
+                meminfo=_meminfo_mib(),
+                min_avail_gib=a.min_avail_gib,
+                max_swap_grow_mib=a.max_swap_grow_mib,
+                swap0=swap0,
             )
             low = low + 1 if why else 0
             if low >= 2:

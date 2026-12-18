@@ -15,9 +15,9 @@ class LenderInfo(msgspec.Struct):
     socket: int
     base: int
     size: int
-    # Bytes at the start of the lender's memory that ranks never write: the
-    # first len(token) bytes hold the token a rank reads back to confirm that
-    # a failed lender is the same process again.
+    # Bytes at the start of the lender's memory that ranks never write;
+    # the first len(token) bytes hold the token a rank reads back,
+    # to confirm that a failed lender is the same process again.
     reserved: int = 4096
     token: str = ""
     # RDMA device -> transfer engine session ("ip:port").
@@ -100,9 +100,10 @@ def _take_over_claim(path: str, ident: str) -> bool:
 
 
 def claim_slot(registry: str, sharers: int, ident: str) -> int:
-    """Claim the lowest free slot with an exclusive file create; with none free,
-    take over one held by an exited process on this host. Every rank that
-    shares the lenders (prefill workers x PP stages x TP ranks) holds one slot,
+    """Claim the lowest free slot with an exclusive file create;
+    with none free, take over one held by an exited process on this host.
+    Every rank that shares the lenders holds one slot,
+    counting prefill workers x PP stages x TP ranks,
     and slot i owns the i-th 1/sharers of each lender."""
     for slot in range(sharers):
         if _create_claim(path=_claim_path(registry=registry, slot=slot), ident=ident):
@@ -116,8 +117,9 @@ def claim_slot(registry: str, sharers: int, ident: str) -> int:
 
 
 def release_slot(registry: str, slot: int, ident: str) -> None:
-    """Drop this rank's claim so a restarted server on the same registry can
-    take the slot; a claim now held by another rank is left alone."""
+    """Drop this rank's claim,
+    so a restarted server on the same registry can take the slot;
+    a claim now held by another rank is left alone."""
     path = _claim_path(registry=registry, slot=slot)
     if _read_claim(path) == ident:
         os.unlink(path)
