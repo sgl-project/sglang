@@ -81,6 +81,7 @@ from sglang.srt.utils.aiter import use_aiter
 from sglang.srt.utils.device import (
     async_d2h,
     is_cpu,
+    is_gfx95_supported,
     is_gfx1250_supported,
     is_hip,
     is_npu,
@@ -94,7 +95,7 @@ if TYPE_CHECKING:
 logger = logging.getLogger(__name__)
 
 _is_npu = is_npu()
-_is_hip = is_hip()
+_is_gfx95 = is_hip() and is_gfx95_supported()
 _is_cpu = is_cpu()
 # On gfx1250, torch.mm for a bf16 lm_head is slower than aiter's GEMM.
 _use_aiter_lm_head = use_aiter() and is_gfx1250_supported()
@@ -643,10 +644,10 @@ class LogitsProcessor(nn.Module):
             and self.final_logit_softcapping < 0
         ):
             self.final_logit_softcapping = None
-        # A draft's plain TP gather on HIP is all-gather + movedim copy + fp32 cast;
-        # _gather_softcap_fused does the last two in one pass.
+        # A draft's plain TP gather is all-gather + movedim copy + fp32 cast;
+        # _gather_softcap_fused does the last two in one pass. Validated on gfx950.
         self.fuse_plain_gather_cast = (
-            self.is_draft and _is_hip and not self.final_logit_softcapping
+            self.is_draft and _is_gfx95 and not self.final_logit_softcapping
         )
 
         self.return_full_logits = return_full_logits

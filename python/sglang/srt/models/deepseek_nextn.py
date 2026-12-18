@@ -56,13 +56,13 @@ from sglang.srt.models.deepseek_common.utils import enable_nextn_moe_bf16_cast_t
 from sglang.srt.models.deepseek_v2 import DeepseekV2DecoderLayer, DeepseekV3ForCausalLM
 from sglang.srt.runtime_context import get_exec, get_model, get_parallel, get_spec
 from sglang.srt.speculative.eagle_info import EagleDraftExtendInput
-from sglang.srt.utils import BumpAllocator, is_cuda, is_hip, is_npu
+from sglang.srt.utils import BumpAllocator, is_cuda, is_gfx95_supported, is_hip, is_npu
 
 logger = logging.getLogger(__name__)
 
 
 _is_cuda = is_cuda()
-_is_hip = is_hip()
+_is_gfx95 = is_hip() and is_gfx95_supported()
 _is_npu = is_npu()
 
 
@@ -276,7 +276,7 @@ class DeepseekModelNextN(nn.Module):
                 self.enorm.variance_epsilon,
             )
         elif (
-            _is_hip
+            _is_gfx95
             and input_embeds.dtype in (torch.float16, torch.bfloat16)
             and input_embeds.dim() == 2
             and input_embeds.stride(1) == 1
