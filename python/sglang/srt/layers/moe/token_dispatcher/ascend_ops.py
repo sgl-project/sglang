@@ -151,9 +151,6 @@ class _MegaMoEState:
     # registers peermem per process group, so a second buffer on the same group
     # makes the MegaMoE tiling fail with "Failed to get peermem base".
     buffer_capacity: int
-    phase: str = "prefill"
-    prefill_capacity: Optional[int] = None
-    decode_capacity: Optional[int] = None
 
 
 AscendOpsForwardState = _MC2State | _AllGatherState | _AllToAllVState | _MegaMoEState
@@ -331,9 +328,6 @@ class AscendOpsDispatcher(BaseDispatcher):
                 topk_ids,
                 topk_weights,
                 buffer_capacity=self._fused_buffer_capacity,
-                phase=phase,
-                prefill_capacity=getattr(self, "_fused_prefill_capacity", None),
-                decode_capacity=getattr(self, "_fused_decode_capacity", None),
             ),
         )
 

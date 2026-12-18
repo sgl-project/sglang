@@ -15,13 +15,12 @@ register_cpu_ci(est_time=2, suite="base-a-test-cpu")
 
 
 @contextmanager
-def reserve_environment(
-    *, override=6, arch35=True, backend=MoeA2ABackend.ASCEND_OPS, prefill="fused_op"
+def workspace_environment(
+    *, arch35=True, backend=MoeA2ABackend.ASCEND_OPS, prefill="fused_op"
 ):
     group = Mock()
     buffers = {}
     with (
-        envs.SGLANG_NPU_A5_MEGAMOE_WORKSPACE_GIB.override(override),
         patch(
             "sglang.srt.hardware_backend.npu.utils.is_npu_arch35", return_value=arch35
         ),
@@ -45,32 +44,12 @@ def reserve_environment(
 
 
 class TestStartupReserve(CustomTestCase):
-    def test_explicit_override_only_until_provider_allocation(self):
-        with reserve_environment() as (group, buffers):
-            model = Mock()
-            self.assertEqual(
-                mega_moe.prepare_arch35_workspace(
-                    model, "cpu", allow_preallocation=True
-                ),
-                6,
-            )
-            buffers[mega_moe._BUFFER_NAME] = {group: object()}
-            self.assertEqual(
-                mega_moe.prepare_arch35_workspace(
-                    model, "cpu", allow_preallocation=True
-                ),
-                0,
-            )
-            model.modules.assert_not_called()
-
     def test_provider_allocation_uses_loaded_geometry(self):
         import sglang.srt.layers.quantization  # noqa: F401
         from sglang.srt.hardware_backend.npu.quantization import moe_methods
         from sglang.srt.layers.moe.token_dispatcher import ascend_ops
 
-        override = envs.SGLANG_NPU_A5_MEGAMOE_WORKSPACE_GIB
-        with reserve_environment() as (group, buffers):
-            override.clear()
+        with workspace_environment() as (group, buffers):
             group._get_backend.return_value.get_hccl_comm_name.return_value = "ep"
             config = SimpleNamespace(
                 num_experts=256, hidden_size=6144, intermediate_size_per_partition=2048
@@ -107,20 +86,8 @@ class TestStartupReserve(CustomTestCase):
                 patch.object(torch.distributed, "get_rank", return_value=0),
             ):
                 device = torch.device("cpu")
-                self.assertEqual(
-                    mega_moe.prepare_arch35_workspace(
-                        model, device, allow_preallocation=False
-                    ),
-                    0,
-                )
-                model.modules.assert_not_called()
-                self.assertEqual(
-                    mega_moe.prepare_arch35_workspace(
-                        model, device, allow_preallocation=True
-                    ),
-                    0,
-                )
-                allocate.assert_called_once()
+                mega_moe.prepare_arch35_workspace(model, device)
+                mega_moe.prepare_arch35_workspace(model, device)
             allocate.assert_called_once_with(
                 group,
                 num_experts=256,
@@ -133,28 +100,16 @@ class TestStartupReserve(CustomTestCase):
                 dispatch_quant_out_dtype=296,
             )
 
-    def test_negative_override_is_rejected(self):
-        with (
-            reserve_environment(override=-1),
-            self.assertRaisesRegex(ValueError, "nonnegative"),
+    def test_skips_preallocation_without_arch35_fused_ascend_ops(self):
+        for case in (
+            dict(arch35=False),
+            dict(backend=MoeA2ABackend.DEEPEP),
+            dict(prefill="allgather"),
         ):
-            mega_moe.prepare_arch35_workspace(None, "cpu", allow_preallocation=True)
-
-    def test_off_without_arch35_fused_ascend_ops(self):
-        cases = (
-            dict(override=0),
-            dict(override=6, arch35=False),
-            dict(override=6, backend=MoeA2ABackend.DEEPEP),
-            dict(override=6, prefill="allgather"),
-        )
-        for case in cases:
-            with self.subTest(**case), reserve_environment(**case):
-                self.assertEqual(
-                    mega_moe.prepare_arch35_workspace(
-                        None, "cpu", allow_preallocation=True
-                    ),
-                    0,
-                )
+            with self.subTest(**case), workspace_environment(**case):
+                model = Mock()
+                mega_moe.prepare_arch35_workspace(model, "cpu")
+                model.modules.assert_not_called()
 
 
 class TestRankLocalPrefillCapacity(CustomTestCase):
@@ -180,7 +135,7 @@ class TestRankLocalPrefillCapacity(CustomTestCase):
                     mixed=mixed,
                     resident=resident,
                 ),
-                reserve_environment() as (group, buffers),
+                workspace_environment() as (group, buffers),
             ):
                 ep = SimpleNamespace(
                     device_group=group,

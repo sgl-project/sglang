@@ -1482,17 +1482,10 @@ class Envs:
     # DCP extend on NPU: above this many new tokens the prefix KV is gathered
     # whatever the bytes say, as the query path's fp32 merge grows with them.
     SGLANG_NPU_DCP_EXTEND_QUERY_GATHER_MAX_TOKENS = EnvInt(4096)
-    # Largest aggregate output of one NPU attention-TP AllGather. Larger tensors
-    # are gathered in row chunks. <= 0 disables the bound.
-    SGLANG_NPU_ATTN_TP_ALLGATHER_MAX_BYTES = EnvInt(192 * 1024 * 1024)
-    # Diagnostic fallback: run every NPU ReduceScatter as AllReduce + the
-    # rank's slice (same sum, padding and row order, more communication). It
-    # tells a ReduceScatter fault (EI0006) from the surrounding collectives.
+    # Overrides the automatic Arch35 EP fallback for large ReduceScatter inputs.
     SGLANG_NPU_REDUCESCATTER_ALLREDUCE_FALLBACK = EnvBool(False)
     # Enable int4x2 weights loading
     SGLANG_NPU_W4A4_NEW_PACKING = EnvBool(False)
-    SGLANG_NPU_A5_MEGAMOE_WORKSPACE_GIB = EnvInt(0)
-    SGLANG_NPU_TRACE_MEGAMOE_WORKSPACE = EnvBool(False)
     # Opt in to fused MHA KV writes. Disabled by default because ScatterPa
     # can increase memory usage during NPU compiled graph capture.
     SGLANG_NPU_USE_SCATTER_PA_KV_CACHE = EnvBool(False)

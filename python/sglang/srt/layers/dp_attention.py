@@ -59,6 +59,9 @@ if TYPE_CHECKING:
 
 logger = logging.getLogger(__name__)
 
+# Leave headroom below the observed ~260 MiB HCCL AllGather hang on Ascend 950DT.
+_NPU_ATTN_TP_ALLGATHER_MAX_BYTES = 256 * 1024 * 1024
+
 if TYPE_CHECKING:
     from sglang.srt.model_executor.forward_batch_info import ForwardBatch
 
@@ -1507,20 +1510,6 @@ def dp_reduce_scatterv_async(
     return ev
 
 
-def _npu_collective_chunk_rows(
-    local_rows: int, row_bytes: int, world_size: int, max_bytes: int
-) -> int:
-    """Per-rank rows that keep one AllGather within ``max_bytes``.
-
-    The gather carries every rank's copy of a row, so the bound is on the
-    aggregate gathered size, not the per-rank send size.
-    """
-    aggregate_row_bytes = world_size * row_bytes
-    if max_bytes <= 0 or aggregate_row_bytes == 0:
-        return local_rows
-    return max(1, min(local_rows, max_bytes // aggregate_row_bytes))
-
-
 def attn_tp_reduce_scatter_tensor(output: torch.Tensor, input: torch.Tensor):
     if push_reduce_scatter_tensor(output, input):
         return output
@@ -1536,15 +1525,7 @@ def attn_tp_all_reduce(input: torch.Tensor):
 
 
 def attn_tp_all_gather_into_tensor(output: torch.Tensor, input: torch.Tensor):
-    """Attention-TP AllGather with bounded NPU collective sizes.
-
-    The output keeps the standard rank-major layout:
-    [rank0 rows, rank1 rows, ..., rankN rows]
-
-    Only NPU chunks. Each HCCL collective is limited to
-    SGLANG_NPU_ATTN_TP_ALLGATHER_MAX_BYTES of aggregate output: Ascend 950DT
-    hangs a large AllGather (AicpuAllGatherSoleMeshConcur) above ~260 MiB.
-    """
+    """Gather attention-TP rows in rank-major order."""
     if push_all_gather_into_tensor(output, input):
         return output
 
@@ -1555,11 +1536,10 @@ def attn_tp_all_gather_into_tensor(output: torch.Tensor, input: torch.Tensor):
         return group.all_gather_into_tensor(output, input)
 
     original = output
-    max_bytes = envs.SGLANG_NPU_ATTN_TP_ALLGATHER_MAX_BYTES.get()
     tp_size = parallel.attn_tp_size
     local_rows = input.shape[0] if input.ndim else 0
 
-    if max_bytes <= 0 or tp_size <= 1 or local_rows == 0:
+    if tp_size <= 1 or local_rows == 0 or input.numel() == 0:
         group.all_gather_into_tensor(output, input)
         return output
 
@@ -1590,15 +1570,10 @@ def attn_tp_all_gather_into_tensor(output: torch.Tensor, input: torch.Tensor):
             f"tp_size={tp_size}"
         )
 
-    row_bytes = input[0].numel() * input.element_size()
-    chunk_rows = _npu_collective_chunk_rows(local_rows, row_bytes, tp_size, max_bytes)
+    aggregate_row_bytes = tp_size * math.prod(input.shape[1:]) * input.element_size()
+    chunk_rows = max(1, _NPU_ATTN_TP_ALLGATHER_MAX_BYTES // aggregate_row_bytes)
 
-    target = (
-        output
-        if output.shape[0] == expected_rows
-        else output.narrow(0, 0, expected_rows)
-    )
-
+    target = output.narrow(0, 0, expected_rows)
     if chunk_rows >= local_rows:
         group.all_gather_into_tensor(target, input)
         return original
@@ -1610,22 +1585,15 @@ def attn_tp_all_gather_into_tensor(output: torch.Tensor, input: torch.Tensor):
         device=input.device,
     )
 
+    target = target.unflatten(0, (tp_size, local_rows))
     for start in range(0, local_rows, chunk_rows):
         n_rows = min(chunk_rows, local_rows - start)
-
-        local_chunk = input.narrow(0, start, n_rows)
-        if not local_chunk.is_contiguous():
-            local_chunk = local_chunk.contiguous()
-
+        local_chunk = input.narrow(0, start, n_rows).contiguous()
         gathered = scratch.narrow(0, 0, tp_size * n_rows)
-
         group.all_gather_into_tensor(gathered, local_chunk)
-
-        # Reconstruct the original rank-major layout.
-        for rank in range(tp_size):
-            dst = target.narrow(0, rank * local_rows + start, n_rows)
-            src = gathered.narrow(0, rank * n_rows, n_rows)
-            dst.copy_(src)
+        target[:, start : start + n_rows].copy_(
+            gathered.unflatten(0, (tp_size, n_rows))
+        )
 
     return original
 

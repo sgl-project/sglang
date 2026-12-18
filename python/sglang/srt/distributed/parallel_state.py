@@ -318,34 +318,44 @@ def npu_reduce_scatter_as_all_reduce(
     input: torch.Tensor,
     sizes: Optional[List[int]] = None,
 ) -> bool:
-    """Run one NPU ReduceScatter as AllReduce + this rank's slice.
-
-    Diagnostic fallback for the Ascend ReduceScatter fault
-    (``Communication_Error_Get_Socket``, EI0006): the result keeps the SUM,
-    padding and row order of the collective, at the cost of the full tensor on
-    every rank. Returns False when the fallback is off or the shapes do not
-    split, so the caller runs the ordinary collective.
-    """
-    if not _is_npu or not envs.SGLANG_NPU_REDUCESCATTER_ALLREDUCE_FALLBACK.get():
+    """Work around HCCL EI0006 by reducing the full input before slicing."""
+    if not _is_npu or group.world_size <= 1:
         return False
 
-    rows = output.shape[0] if output.ndim else 0
-    if sizes is not None:
-        offset = sum(sizes[: group.rank_in_group])
-    else:
-        if group.world_size <= 1 or input.shape[0] != rows * group.world_size:
+    fallback = envs.SGLANG_NPU_REDUCESCATTER_ALLREDUCE_FALLBACK
+    if fallback.is_set():
+        if not fallback.get():
             return False
+    else:
+        if input.numel() * input.element_size() <= 128 * 1024 * 1024:
+            return False
+        from sglang.srt.hardware_backend.npu.utils import is_npu_arch35
+
+        # The affected collective can run on attention TP while MoE uses EP.
+        if not is_npu_arch35() or get_parallel().moe_ep_size <= 1:
+            return False
+
+    if sizes is None:
+        if input.numel() != output.numel() * group.world_size:
+            return False
+        # reduce_scatter_single also accepts an explicit leading rank dimension.
+        rows = output.numel()
         offset = rows * group.rank_in_group
-    if offset + rows > input.shape[0]:
-        return False
+    else:
+        rows = output.shape[0]
+        offset = sum(sizes[: group.rank_in_group])
+        if offset + rows > input.shape[0]:
+            return False
 
     print_info_once(
         "NPU ReduceScatter runs as AllReduce + slice "
         "(SGLANG_NPU_REDUCESCATTER_ALLREDUCE_FALLBACK)"
     )
     # all_reduce sums in place; the caller still owns ``input``.
-    reduced = group.all_reduce(input.contiguous().clone())
-    output.copy_(reduced.narrow(0, offset, rows))
+    reduced = group.all_reduce(input.clone(memory_format=torch.contiguous_format))
+    if sizes is None:
+        reduced = reduced.view(-1)
+    output.copy_(reduced.narrow(0, offset, rows).view_as(output))
     return True
 
 

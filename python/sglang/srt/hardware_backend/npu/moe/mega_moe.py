@@ -3,14 +3,11 @@
 from __future__ import annotations
 
 import logging
-import os
-import sys
 from typing import TYPE_CHECKING
 
 import torch
 import torch.nn.functional as F
 
-from sglang.srt.environ import envs
 from sglang.srt.runtime_context import get_buffer, get_parallel, get_resources
 from sglang.srt.utils.device import is_npu
 
@@ -158,8 +155,8 @@ def configure_arch35_prefill_capacity(model, *, eager_prefill: bool) -> None:
             dispatcher.use_rank_local_prefill_capacity(width)
 
 
-def prepare_arch35_workspace(model, device, *, allow_preallocation: bool) -> int:
-    """Allocate the W4A4 EP buffer before profiling or return a manual GiB reserve."""
+def prepare_arch35_workspace(model, device) -> None:
+    """Allocate the resident W4A4 EP buffer before profiling free HBM."""
     from sglang.srt.hardware_backend.npu.utils import is_npu_arch35
     from sglang.srt.layers.moe.utils import (
         get_moe_a2a_backend,
@@ -171,18 +168,11 @@ def prepare_arch35_workspace(model, device, *, allow_preallocation: bool) -> int
         and get_moe_ascend_ops_config().uses_fused_op
         and is_npu_arch35()
     ):
-        return 0
-
-    override = envs.SGLANG_NPU_A5_MEGAMOE_WORKSPACE_GIB
-    reserve = override.get()
-    if reserve < 0:
-        raise ValueError("SGLANG_NPU_A5_MEGAMOE_WORKSPACE_GIB must be nonnegative")
+        return
 
     group = get_parallel().moe_ep_group.device_group
     if group in get_resources().buffers.get(_BUFFER_NAME, {}):
-        return 0
-    if override.is_set() or not allow_preallocation:
-        return reserve
+        return
 
     from sglang.srt.hardware_backend.npu.quantization.dtype_utils import (
         _get_float4_e2m1fn_x2_dtype,
@@ -214,8 +204,7 @@ def prepare_arch35_workspace(model, device, *, allow_preallocation: bool) -> int
             size = getattr(buffer, "ccl_buffer_size", None)
             if size is not None:
                 logger.info("Arch35 W4A4 MegaMoE provider buffer: %d bytes", size)
-            break
-    return 0
+            return
 
 
 def prepare_mega_moe_arch22_weights(
@@ -439,42 +428,6 @@ def run_mega_moe(
         quant_mode,
         quant_dtype,
     )
-    trace = False
-    if (
-        envs.SGLANG_NPU_TRACE_MEGAMOE_WORKSPACE.get()
-        and not torch.npu.is_current_stream_capturing()
-    ):
-        traced = get_buffer("ascend_ops_mega_moe_workspace_traces", set)
-        trace_key = (state.group, state.phase, rows, state.buffer_capacity)
-        trace = trace_key not in traced
-        if trace:
-            traced.add(trace_key)
-            trace_stream = torch.npu.current_stream()
-            trace_stream.synchronize()
-            allocated_before = torch.npu.memory_allocated(x.device)
-            free_before = torch.npu.mem_get_info()[0]
-            torch.npu.reset_peak_memory_stats(x.device)
-            provider = sys.modules.get("cann_ops_transformer")
-            parallel = get_parallel()
-            geometry, _ = get_buffer(_BUFFER_NAME, dict)[state.group]
-            logger.info(
-                "MegaMoE workspace phase=%s local_m=%d padded_m=%d prefill_capacity=%s "
-                "decode_capacity=%s ep=%d dcp=%d geometry=%s symmetric_bytes=%s "
-                "free_hbm_bytes=%d sdk=%s provider=%s torch_npu=%s",
-                state.phase,
-                rows,
-                x.shape[0],
-                state.prefill_capacity,
-                state.decode_capacity,
-                parallel.moe_ep_size,
-                parallel.dcp_size,
-                geometry,
-                getattr(sym_buffer, "ccl_buffer_size", None),
-                free_before,
-                os.environ.get("ASCEND_HOME_PATH"),
-                getattr(provider, "__file__", None),
-                getattr(sys.modules.get("torch_npu"), "__version__", None),
-            )
     output, _ = mega_moe(
         x=x,
         topk_ids=ids,
@@ -490,16 +443,4 @@ def run_mega_moe(
         **_activation_args(config),
         **weight_types,
     )
-    if trace:
-        trace_stream.synchronize()
-        peak = torch.npu.max_memory_allocated(x.device)
-        logger.info(
-            "MegaMoE workspace phase=%s local_m=%d shared_capacity=%d "
-            "torch_peak_bytes=%d torch_peak_delta_bytes=%d",
-            state.phase,
-            rows,
-            state.buffer_capacity,
-            peak,
-            peak - allocated_before,
-        )
     return output[:rows]

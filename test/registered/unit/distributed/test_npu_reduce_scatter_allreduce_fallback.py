@@ -1,18 +1,14 @@
-"""CPU tests for the NPU ReduceScatter-as-AllReduce fallback.
-
-``npu_reduce_scatter_as_all_reduce`` (``distributed/parallel_state.py``) replaces
-one ReduceScatter by an AllReduce of a private copy followed by this rank's
-slice. The fake group checks the slice each rank receives, that the caller's
-input stays intact, and when the fallback leaves the collective alone.
-"""
+"""Check that the HCCL workaround preserves SUM, layout and input ownership."""
 
 import unittest
+from types import SimpleNamespace
 from unittest import mock
 
 import torch
 
 import sglang.srt.distributed.parallel_state as parallel_state
 from sglang.srt.environ import envs
+from sglang.srt.hardware_backend.npu import utils as npu_utils
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase
 
@@ -48,11 +44,7 @@ class _Group:
 def _fallback(group, output, tensor, sizes=None, *, enabled=True, is_npu=True):
     with (
         mock.patch.object(parallel_state, "_is_npu", is_npu),
-        mock.patch.object(
-            envs.SGLANG_NPU_REDUCESCATTER_ALLREDUCE_FALLBACK,
-            "get",
-            return_value=enabled,
-        ),
+        envs.SGLANG_NPU_REDUCESCATTER_ALLREDUCE_FALLBACK.override(enabled),
         mock.patch.object(parallel_state, "print_info_once"),
     ):
         return parallel_state.npu_reduce_scatter_as_all_reduce(
@@ -62,33 +54,26 @@ def _fallback(group, output, tensor, sizes=None, *, enabled=True, is_npu=True):
 
 class TestNpuReduceScatterAllReduceFallback(CustomTestCase):
     def test_equal_chunks_match_reduce_scatter(self):
-        """Each rank gets its rows of the SUM, and the caller keeps its input.
-
-        The attention output feeds the shared experts after this boundary.
-        """
         rows, width = 5, 3
         partials, reference = _partials(4 * rows, width)
-        strided = [p.t().contiguous().t() for p in partials]
+        layouts = (
+            partials,
+            [p.t().contiguous().t() for p in partials],
+            [p.view(4, rows, width) for p in partials],
+        )
 
-        for layout, inputs in (("contiguous", partials), ("strided", strided)):
-            saved = [p.clone() for p in inputs]
+        for inputs in layouts:
             for rank in range(4):
-                with self.subTest(layout=layout, rank=rank):
-                    output = torch.full((rows, width), -1.0)
+                with self.subTest(shape=inputs[rank].shape, rank=rank):
+                    tensor = inputs[rank]
+                    saved = tensor.clone()
+                    output = torch.empty((rows, width))
                     group = _Group(rank, inputs)
-                    self.assertTrue(_fallback(group, output, inputs[rank]))
-                    # One AllReduce of a dense private copy, then this rank's rows.
-                    self.assertEqual(
-                        [tuple(t.shape) for t in group.inputs], [(4 * rows, width)]
-                    )
-                    self.assertTrue(
-                        torch.equal(output, reference[rank * rows : (rank + 1) * rows])
-                    )
-                    self.assertTrue(torch.equal(inputs[rank], saved[rank]))
-                    self.assertNotEqual(
-                        group.inputs[0].untyped_storage().data_ptr(),
-                        inputs[rank].untyped_storage().data_ptr(),
-                    )
+                    self.assertTrue(_fallback(group, output, tensor))
+                    self.assertEqual(len(group.inputs), 1)
+                    self.assertTrue(group.inputs[0].is_contiguous())
+                    torch.testing.assert_close(output, reference.split(rows)[rank])
+                    torch.testing.assert_close(tensor, saved)
 
     def test_unequal_sizes_follow_prefix_offsets(self):
         sizes, width = [1, 3, 2, 4], 2
@@ -123,6 +108,28 @@ class TestNpuReduceScatterAllReduceFallback(CustomTestCase):
                 self.assertEqual(group.inputs, [])
                 self.assertTrue(torch.equal(output, torch.full((rows, width), -1.0)))
 
+    def test_automatic_fallback_requires_arch35_ep_and_large_input(self):
+        limit = 128 * 1024 * 1024
+        for arch35, ep_size, size, expected in (
+            (True, 8, limit, False),
+            (True, 8, limit + 2, True),
+            (True, 1, limit + 2, False),
+            (False, 8, limit + 2, False),
+        ):
+            with (
+                self.subTest(arch35=arch35, ep_size=ep_size, size=size),
+                mock.patch.object(npu_utils, "is_npu_arch35", return_value=arch35),
+                mock.patch.object(
+                    parallel_state,
+                    "get_parallel",
+                    return_value=SimpleNamespace(moe_ep_size=ep_size),
+                ),
+            ):
+                tensor = torch.empty(size, device="meta", dtype=torch.uint8)
+                output = torch.empty_like(tensor[: size // 2])
+                group = _Group(0, [tensor, tensor])
+                self.assertEqual(_fallback(group, output, tensor, enabled=""), expected)
+
     def test_group_methods_route_to_the_fallback(self):
         """Both ReduceScatter entries of ``GroupCoordinator`` take the fallback."""
         rows, width = 5, 3
@@ -133,11 +140,7 @@ class TestNpuReduceScatterAllReduceFallback(CustomTestCase):
             group = _Group(rank, partials)
             with (
                 mock.patch.object(parallel_state, "_is_npu", True),
-                mock.patch.object(
-                    envs.SGLANG_NPU_REDUCESCATTER_ALLREDUCE_FALLBACK,
-                    "get",
-                    return_value=True,
-                ),
+                envs.SGLANG_NPU_REDUCESCATTER_ALLREDUCE_FALLBACK.override(True),
                 mock.patch.object(parallel_state, "print_info_once"),
             ):
                 returned = parallel_state.GroupCoordinator._reduce_scatter_tensor(
