@@ -1201,4 +1201,10 @@ test("Cross-component universal visual regression gate enforces container querie
   assert.match(popularSrc, /minWidth:\s*"24px",\s*minHeight:\s*"24px"/);
   assert.doesNotMatch(indexMdx, /buttons\.github\.io\/buttons\.js/);
   assert.match(indexMdx, /sg-home-gh-row/);
+  assert.match(indexMdx, /strokeWidth="1\.15"[\s\S]{0,120}M7\.53 2\.72/);
+  assert.match(indexMdx, /strokeWidth="1\.15"[\s\S]{0,120}M4\.45 2\.75/);
+  assert.match(popularSrc, /width="12" height="12" viewBox="0 0 16 16"[\s\S]{0,220}M9\.75 4\.25 6 8l3\.75 3\.75/);
+  assert.match(communitySrc, /width="14" height="14" viewBox="0 0 24 24" fill="currentColor"/);
+  const specBundleSupported = readFileSync(new URL("cookbook/specbundle/supported_models.mdx", root), "utf8");
+  assert.doesNotMatch(specBundleSupported, /\u{1F917}/u);
 });

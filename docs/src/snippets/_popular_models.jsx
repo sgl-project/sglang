@@ -80,8 +80,8 @@ export const PopularModels = ({
           aria-label="Previous model"
           style={navButtonStyle}
         >
-          <svg width="10" height="10" viewBox="0 0 12 12" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" style={{ display: "block" }} aria-hidden="true">
-            <path d="M7.75 2.5 4.25 6l3.5 3.5" />
+          <svg width="12" height="12" viewBox="0 0 16 16" fill="none" stroke="currentColor" strokeWidth="1.65" strokeLinecap="round" strokeLinejoin="round" style={{ display: "block" }} aria-hidden="true">
+            <path d="M9.75 4.25 6 8l3.75 3.75" />
           </svg>
         </button>
         <span style={{ display: "inline-flex", alignItems: "center", gap: "0px" }}>
@@ -128,8 +128,8 @@ export const PopularModels = ({
           aria-label="Next model"
           style={navButtonStyle}
         >
-          <svg width="10" height="10" viewBox="0 0 12 12" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" style={{ display: "block" }} aria-hidden="true">
-            <path d="M4.25 2.5 7.75 6l-3.5 3.5" />
+          <svg width="12" height="12" viewBox="0 0 16 16" fill="none" stroke="currentColor" strokeWidth="1.65" strokeLinecap="round" strokeLinejoin="round" style={{ display: "block" }} aria-hidden="true">
+            <path d="M6.25 4.25 10 8l-3.75 3.75" />
           </svg>
         </button>
       </span>

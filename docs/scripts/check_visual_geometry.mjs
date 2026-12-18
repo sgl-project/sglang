@@ -1277,18 +1277,31 @@ const run = async () => {
         const moreBtn = document.querySelector('#page-context-menu > button[aria-label="More actions"]');
         const cr = copyBtn && copyBtn.getBoundingClientRect();
         const mr = moreBtn && moreBtn.getBoundingClientRect();
-        const ghBtns = document.querySelectorAll(".sg-home-gh-btn").length;
+        const ghBtns = [...document.querySelectorAll(".sg-home-gh-btn")];
+        const ghSvgs = ghBtns.map((b) => {
+          const svg = b.querySelector("svg");
+          const p = svg && svg.querySelector("path");
+          return {
+            sw: svg ? svg.getAttribute("stroke-width") : null,
+            hasPath: Boolean(p && (p.getAttribute("d") || "").length > 20),
+          };
+        });
         const popCarousel = document.querySelector('.sg-popular-models[role="region"]');
         return {
           copyH: cr ? +cr.height.toFixed(1) : 0,
           moreH: mr ? +mr.height.toFixed(1) : 0,
-          ghBtns,
+          ghBtns: ghBtns.length,
+          ghSvgs,
           hasCarouselRegion: Boolean(popCarousel),
         };
       });
       record(
-        "Home & Global Chrome (Round-4): Copy page split height parity, clean GitHub buttons, carousel region",
-        homeErrors.length === 0 && Math.abs(homeR4.copyH - homeR4.moreH) <= 0.5 && homeR4.ghBtns === 2 && homeR4.hasCarouselRegion,
+        "Home & Global Chrome (Round-4): Copy page split height parity, V5 GitHub buttons, carousel region",
+        homeErrors.length === 0 &&
+          Math.abs(homeR4.copyH - homeR4.moreH) <= 0.5 &&
+          homeR4.ghBtns === 2 &&
+          homeR4.ghSvgs.every((s) => s.sw === "1.15" && s.hasPath) &&
+          homeR4.hasCarouselRegion,
         JSON.stringify({ ...homeR4, pageErrors: homeErrors.length }),
       );
 
@@ -1319,11 +1332,13 @@ const run = async () => {
         const pw = document.querySelector("#content-area .prose").getBoundingClientRect().width;
         const tbl = document.querySelector(".prose table");
         const tr = tbl && tbl.querySelector("tr");
-        return { pw: Math.round(pw), trW: tr ? Math.round(tr.getBoundingClientRect().width) : 0 };
+        const tofuEmojiCount = ([...document.querySelectorAll(".prose table a")]
+          .filter((a) => (a.textContent || "").includes("\u{1F917}")).length);
+        return { pw: Math.round(pw), trW: tr ? Math.round(tr.getBoundingClientRect().width) : 0, tofuEmojiCount };
       });
       record(
-        "SpecBundle Supported Models (Round-4): raw HTML tables span full prose width without shrink-wrap gap",
-        sbTablesR4.trW >= sbTablesR4.pw - 2,
+        "SpecBundle Supported Models (Round-4): full-width raw HTML tables and zero tofu emoji links",
+        sbTablesR4.trW >= sbTablesR4.pw - 2 && sbTablesR4.tofuEmojiCount === 0,
         JSON.stringify(sbTablesR4),
       );
 
