@@ -275,6 +275,15 @@ def test_xpu_candidate_blocks_ignore_logits_past_length():
             set(r) - {-1} for r in want.tolist()
         ], garbage
 
+    num_blocks = (width + block_size - 1) // block_size
+    all_blocks = select_candidate_block_ids(
+        unset.to(DEVICE), lengths.to(DEVICE), num_blocks, block_size
+    )
+    ids = torch.arange(num_blocks, dtype=torch.int32, device=DEVICE).expand(rows, -1)
+    visible_blocks = (lengths.to(DEVICE) + block_size - 1) // block_size
+    expected = torch.where(ids < visible_blocks, ids, -1)
+    assert torch.equal(all_blocks, expected)
+
 
 def test_xpu_sparse_candidate_consumer_matches_dense(monkeypatch):
     """Scoring only the published blocks must pick the same positions as the dense

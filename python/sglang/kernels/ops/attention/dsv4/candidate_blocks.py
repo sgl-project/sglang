@@ -245,6 +245,10 @@ def select_candidate_block_ids(
             .reshape(-1)
             .contiguous()
         )
+        nblocks = ((lengths + block_size - 1) // block_size).clamp(0, num_blocks)
+        if count == num_blocks:
+            ids = torch.arange(num_blocks, dtype=torch.int32, device=logits.device)
+            return torch.where(ids[None, :] < nblocks[:, None], ids[None, :], -1)
         block_scores = torch.empty(
             (rows, num_blocks), dtype=torch.float32, device=logits.device
         )
@@ -260,17 +264,9 @@ def select_candidate_block_ids(
             triton.next_power_of_2(block_size),
             128,
         )
-        candidates = (
-            torch.arange(num_blocks, dtype=torch.int32, device=logits.device)
-            .expand(rows, -1)
-            .contiguous()
+        return xpu_topk_among_blocks(block_scores, nblocks, None, count).to(
+            torch.int32
         )
-        block_lengths = torch.full(
-            (rows,), num_blocks, dtype=torch.int64, device=logits.device
-        )
-        return xpu_topk_among_blocks(
-            block_scores, block_lengths, candidates, count, 1
-        ).to(torch.int32)
     padding = -width % block_size
     scores = F.pad(logits, (0, padding), value=-torch.inf) if padding else logits
     scores = scores.unflatten(-1, (-1, block_size)).amax(dim=-1)

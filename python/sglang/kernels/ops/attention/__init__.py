@@ -185,12 +185,10 @@ del _mod, _fn
 
 # XPU DeepSeek-V4.1 low-ratio compressor; no XPU capability requirement exists yet.
 for _fn in ("low_ratio_c2_pool_norm", "compress_finish"):
-    register_kernel(
-        KernelSpec(
-            op=f"attention.{_fn}",
-            backend=KernelBackend.TRITON,
-            target=f"sglang.kernels.ops.attention.dsv4.low_ratio_compress_xpu:{_fn}",
-        )
+    register_op(
+        f"attention.{_fn}",
+        KernelBackend.TRITON,
+        target=f"sglang.kernels.ops.attention.dsv4.low_ratio_compress_xpu:{_fn}",
     )
 del _fn
 
