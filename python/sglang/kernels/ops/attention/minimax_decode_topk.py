@@ -21,7 +21,9 @@ import torch
 
 from sglang.kernels.jit.utils import (
     cache_once,
+    get_rocm_wave_size,
     is_arch_support_pdl,
+    is_hip_runtime,
     load_jit,
     make_cpp_args,
 )
@@ -31,6 +33,14 @@ if TYPE_CHECKING:
 
 # Must match TopKTrait::kMaxNumBlocks in minimax_decode_topk.cuh.
 _MAX_NUM_BLOCKS = 16384
+
+
+def _wave_cflags() -> list[str]:
+    # The ROCm select path in minimax_decode_topk.cuh runs on physical waves,
+    # whose width the compiler reports to the device pass only.
+    if not is_hip_runtime():
+        return []
+    return [f"-DSGL_MINIMAX_WAVE_SIZE={get_rocm_wave_size()}"]
 
 
 @cache_once
@@ -47,6 +57,7 @@ def _jit_module(seq_dtype: torch.dtype) -> Module:
                 f"minimax_decode_topk_page_table<{args}>",
             ),
         ],
+        extra_cuda_cflags=_wave_cflags(),
     )
 
 
@@ -59,6 +70,7 @@ def _jit_module_early_release(seq_dtype: torch.dtype) -> Module:
         *args,
         cuda_files=["minimax/minimax_decode_topk.cuh"],
         cuda_wrappers=[("minimax_decode_topk", f"minimax_decode_topk<{args}>")],
+        extra_cuda_cflags=_wave_cflags(),
     )
 
 
