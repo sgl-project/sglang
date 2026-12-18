@@ -27,6 +27,7 @@ from sglang.srt.models.inkling2 import (
 from sglang.srt.models.inkling2_vision import Inkling2VisionEncoder
 from sglang.srt.models.inkling_common import inkling2_moe as moe
 from sglang.srt.models.inkling_common.inkling2_attn import (
+    SLICED_QKVR_CUDA_MIN_TOKENS,
     SLICED_QKVR_MIN_TOKENS,
     AttentionSources,
     Inkling2Attention,
@@ -1063,9 +1064,8 @@ def _assert_cuda_3slice_prefill(target, attn, specs, biases, monkeypatch):
             assert not attn._can_slice_qkvr_prefill(
                 sources=src_min, weight=w_cuda, bias=None, v_lo=4, q_lo=8
             )
-        with override_platform(is_sm120=True), monkeypatch.context() as mp:
-            mp.setattr(attn.kvqr, "forward", _fail_forward)
-            actual = attn._project_sources(src_min)
+        from sglang.srt.layers.quantization.unquant import Bf16GemmBackend
+
         w_cuda_ref = {
             name: w.to(device="cuda", dtype=torch.bfloat16)
             for name, w in int_weights.items()
@@ -1079,9 +1079,81 @@ def _assert_cuda_3slice_prefill(target, attn, specs, biases, monkeypatch):
             tp_size=2,
             active_biases=set(),
         )
-        assert all(t.stride() == (w_cuda.shape[0], 1) for t in actual)
-        for got, want in zip(actual, expected, strict=True):
-            assert torch.equal(got, want)
+        for plat_kwargs, backend in (
+            ({"is_cuda": True, "is_sm120": True}, Bf16GemmBackend.AUTO),
+            ({"is_cuda": True, "is_sm120": True}, Bf16GemmBackend.TORCH),
+        ):
+            with override_platform(**plat_kwargs), monkeypatch.context() as mp:
+                mp.setattr(
+                    "sglang.srt.models.inkling_common.inkling2_attn.get_bf16_gemm_backend",
+                    lambda b=backend: b,
+                )
+                mp.setattr(attn.kvqr, "forward", _fail_forward)
+                actual = attn._project_sources(src_min)
+            assert all(t.stride() == (w_cuda.shape[0], 1) for t in actual)
+            for got, want in zip(actual, expected, strict=True):
+                assert torch.equal(got, want)
+
+        m_dc = SLICED_QKVR_CUDA_MIN_TOKENS
+        xq_dc = torch.randint(
+            -1, 2, (m_dc, 16), generator=torch.Generator().manual_seed(720)
+        ).to(device="cuda", dtype=torch.bfloat16)
+        xk_dc = torch.randint(
+            -1, 2, (m_dc, 16), generator=torch.Generator().manual_seed(721)
+        ).to(device="cuda", dtype=torch.bfloat16)
+        xv_dc = torch.randint(
+            -1, 2, (m_dc, 16), generator=torch.Generator().manual_seed(722)
+        ).to(device="cuda", dtype=torch.bfloat16)
+        src_dc = AttentionSources(xq_dc, xk_dc, xv_dc)
+        src_dc_below = AttentionSources(
+            xq_dc[: m_dc - 1], xk_dc[: m_dc - 1], xv_dc[: m_dc - 1]
+        )
+        expected_dc = _reference_project_sources(
+            src_dc,
+            specs,
+            w_cuda_ref,
+            biases,
+            tp_rank=1,
+            tp_size=2,
+            active_biases=set(),
+        )
+        for backend in (Bf16GemmBackend.AUTO, Bf16GemmBackend.TORCH):
+            with (
+                override_platform(is_cuda=True, is_sm120=False),
+                monkeypatch.context() as mp,
+            ):
+                mp.setattr(
+                    "sglang.srt.models.inkling_common.inkling2_attn.get_bf16_gemm_backend",
+                    lambda b=backend: b,
+                )
+                mp.setattr(attn.kvqr, "forward", _fail_forward)
+                actual_dc = attn._project_sources(src_dc)
+            assert all(t.stride() == (w_cuda.shape[0], 1) for t in actual_dc)
+            for got, want in zip(actual_dc, expected_dc, strict=True):
+                assert torch.equal(got, want)
+
+        for src_case, plat_kwargs, backend in (
+            (src_min, {"is_cuda": True, "is_sm120": False}, Bf16GemmBackend.AUTO),
+            (src_dc_below, {"is_cuda": True, "is_sm120": False}, Bf16GemmBackend.TORCH),
+            (src_dc, {"is_cuda": False, "is_sm120": False}, Bf16GemmBackend.AUTO),
+            (src_dc, {"is_cuda": True, "is_sm120": False}, Bf16GemmBackend.CUTEDSL),
+            (src_dc, {"is_cuda": True, "is_sm120": False}, Bf16GemmBackend.GEMV),
+        ):
+            calls = []
+            orig_forward = attn.kvqr.forward
+
+            def _record_forward(*args, _orig=orig_forward, _calls=calls, **kwargs):
+                _calls.append(args[0].shape[0])
+                return _orig(*args, **kwargs)
+
+            with override_platform(**plat_kwargs), monkeypatch.context() as mp:
+                mp.setattr(
+                    "sglang.srt.models.inkling_common.inkling2_attn.get_bf16_gemm_backend",
+                    lambda b=backend: b,
+                )
+                mp.setattr(attn.kvqr, "forward", _record_forward)
+                attn._project_sources(src_case)
+            assert calls == [3 * src_case.q.shape[0]]
     with torch.enable_grad():
         assert not attn._can_slice_qkvr_prefill(
             sources=AttentionSources(xq_c.clone().requires_grad_(True), xk_c, xv_c),

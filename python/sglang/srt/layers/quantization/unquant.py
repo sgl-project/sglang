@@ -234,6 +234,9 @@ class Bf16GemmBackend(Enum):
     def is_gemv(self) -> bool:
         return self == Bf16GemmBackend.GEMV
 
+    def is_torch(self) -> bool:
+        return self == Bf16GemmBackend.TORCH
+
 
 _BF16_GEMM_BACKEND: Optional[Bf16GemmBackend] = None
 _cutedsl_bf16_gemm = None

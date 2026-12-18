@@ -80,6 +80,8 @@ QKVR_PROJECTION_NAMES = (
 )
 # Cold-L2 3-slice vs stacked-3M crossover on SM12x.
 SLICED_QKVR_MIN_TOKENS = 256
+# Higher SM count on non-SM120 datacenter CUDA GPUs (e.g. SM100) raises the 3-slice crossover.
+SLICED_QKVR_CUDA_MIN_TOKENS = 1024
 
 
 def wave_fill_splits(tiles, sms, max_splits=128, min_fill=0.9):
@@ -551,7 +553,8 @@ class Inkling2Attention(nn.Module):
         projected, _ = self.kvqr(x)
         return self._split_qkvr(projected)
 
-    def _can_use_qkvr_fast_path(self) -> bool:
+    def _can_use_qkvr_fast_path(self, *, allow_torch_backend: bool = False) -> bool:
+        backend = get_bf16_gemm_backend()
         return not (
             type(self.kvqr) is not MergedColumnParallelLinear
             or type(self.kvqr.quant_method) is not UnquantizedLinearMethod
@@ -570,16 +573,25 @@ class Inkling2Attention(nn.Module):
             or torch.compiler.is_compiling()
             or is_batch_invariant_mode_enabled()
             or get_exec().deterministic.enable_deterministic_inference
-            or not get_bf16_gemm_backend().is_auto()
+            or not (backend.is_auto() or (allow_torch_backend and backend.is_torch()))
         )
 
-    def _can_slice_qkvr_prefill(self, *, sources, weight, bias, v_lo, q_lo) -> bool:
+    def _can_slice_qkvr_prefill(
+        self,
+        *,
+        sources,
+        weight,
+        bias,
+        v_lo,
+        q_lo,
+        min_tokens: int = SLICED_QKVR_MIN_TOKENS,
+    ) -> bool:
         q, k, v = sources.q, sources.k, sources.v
         return (
             bias is None
             and q.is_cuda
             and q.ndim == 2
-            and q.shape[0] >= SLICED_QKVR_MIN_TOKENS
+            and q.shape[0] >= min_tokens
             and k.shape == q.shape
             and v.shape == q.shape
             and weight.ndim == 2
@@ -621,15 +633,23 @@ class Inkling2Attention(nn.Module):
             and len({id(sources.q), id(sources.k), id(sources.v)}) == 3
             and type(self.kvqr) is MergedColumnParallelLinear
         ):
-            if get_platform().is_sm120 and self._can_use_qkvr_fast_path():
+            platform = get_platform()
+            if platform.is_cuda and self._can_use_qkvr_fast_path(
+                allow_torch_backend=True
+            ):
                 v_lo = self.split_sizes[QKVR_SHARD_K]
                 q_lo = v_lo + self.split_sizes[QKVR_SHARD_V]
                 weight = self.kvqr.weight
                 bias = self.kvqr.bias
-                if get_is_capture_mode() and (
-                    forward_mode is None
-                    or forward_mode.is_decode()
-                    or forward_mode.is_target_verify()
+                if (
+                    platform.is_sm120
+                    and get_bf16_gemm_backend().is_auto()
+                    and get_is_capture_mode()
+                    and (
+                        forward_mode is None
+                        or forward_mode.is_decode()
+                        or forward_mode.is_target_verify()
+                    )
                 ):
                     from sglang.kernels.ops.gemm.sm12x_bf16_gemv import (
                         sm12x_bf16_gemv_3src,
@@ -651,12 +671,18 @@ class Inkling2Attention(nn.Module):
                             **gemv_kwargs, use_pdl=current_arch().is_sm(12, 0)
                         )
                         return self._split_qkvr(projected)
+                min_tokens = (
+                    SLICED_QKVR_MIN_TOKENS
+                    if platform.is_sm120
+                    else SLICED_QKVR_CUDA_MIN_TOKENS
+                )
                 if self._can_slice_qkvr_prefill(
                     sources=sources,
                     weight=weight,
                     bias=bias,
                     v_lo=v_lo,
                     q_lo=q_lo,
+                    min_tokens=min_tokens,
                 ):
                     projected = self._project_qkvr_3src_sliced(
                         sources=sources,
