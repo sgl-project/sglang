@@ -35,6 +35,37 @@ MOE_ALIGN_CASES = get_ci_test_range(
 )
 
 
+def _run_align_pair(
+    topk_ids, num_experts, block_size, *, pad_sorted_token_ids, prefill
+):
+    n = topk_ids.numel()
+    device = topk_ids.device
+    capacity = n + (num_experts + 1) * (block_size - 1)
+    if n < num_experts + 1:
+        capacity = n * block_size
+    # The kernel pads sorted_ids with int4 stores.
+    capacity = (capacity + 3) // 4 * 4
+
+    sorted_ids = torch.empty(capacity, dtype=torch.int32, device=device)
+    if prefill:
+        sorted_ids.fill_(n)
+    expert_ids = torch.zeros(capacity // block_size, dtype=torch.int32, device=device)
+    post_pad = torch.empty(1, dtype=torch.int32, device=device)
+    cumsum = torch.empty(num_experts + 2, dtype=torch.int32, device=device)
+
+    cuda = (sorted_ids, expert_ids, post_pad)
+    triton = (
+        torch.empty_like(sorted_ids).fill_(n),
+        torch.zeros_like(expert_ids),
+        torch.empty_like(post_pad),
+    )
+    moe_align_block_size(
+        topk_ids, num_experts + 1, block_size, *cuda, cumsum, pad_sorted_token_ids
+    )
+    moe_align_block_size_triton(topk_ids, num_experts + 1, block_size, *triton)
+    return cuda, triton
+
+
 @pytest.mark.parametrize(
     "block_size,num_tokens,topk,num_experts,pad_sorted_token_ids",
     MOE_ALIGN_CASES,
@@ -47,52 +78,15 @@ def test_moe_align_block_size_compare_implementations(
         :, :topk
     ].contiguous()
 
-    max_num_tokens_padded = topk_ids.numel() + (num_experts + 1) * (block_size - 1)
-    if topk_ids.numel() < num_experts + 1:
-        max_num_tokens_padded = topk_ids.numel() * block_size
-    # The kernel pads sorted_ids with int4 stores.
-    max_num_tokens_padded = (max_num_tokens_padded + 3) // 4 * 4
-
-    sorted_ids_cuda = torch.empty(
-        (max_num_tokens_padded,), dtype=torch.int32, device=topk_ids.device
-    )
-    if not pad_sorted_token_ids:
-        sorted_ids_cuda.fill_(topk_ids.numel())
-    max_num_m_blocks = max_num_tokens_padded // block_size
-    expert_ids_cuda = torch.zeros(
-        (max_num_m_blocks,), dtype=torch.int32, device=topk_ids.device
-    )
-    num_tokens_post_pad_cuda = torch.empty(
-        (1), dtype=torch.int32, device=topk_ids.device
-    )
-    cumsum_buffer = torch.empty(
-        num_experts + 2, dtype=torch.int32, device=topk_ids.device
-    )
-
-    sorted_ids_triton = torch.empty_like(sorted_ids_cuda)
-    sorted_ids_triton.fill_(topk_ids.numel())
-    expert_ids_triton = torch.zeros_like(expert_ids_cuda)
-    num_tokens_post_pad_triton = torch.empty_like(num_tokens_post_pad_cuda)
-
-    moe_align_block_size(
+    cuda, triton = _run_align_pair(
         topk_ids,
-        num_experts + 1,
+        num_experts,
         block_size,
-        sorted_ids_cuda,
-        expert_ids_cuda,
-        num_tokens_post_pad_cuda,
-        cumsum_buffer,
-        pad_sorted_token_ids,
+        pad_sorted_token_ids=pad_sorted_token_ids,
+        prefill=not pad_sorted_token_ids,
     )
-
-    moe_align_block_size_triton(
-        topk_ids,
-        num_experts + 1,
-        block_size,
-        sorted_ids_triton,
-        expert_ids_triton,
-        num_tokens_post_pad_triton,
-    )
+    sorted_ids_cuda, expert_ids_cuda, num_tokens_post_pad_cuda = cuda
+    sorted_ids_triton, expert_ids_triton, num_tokens_post_pad_triton = triton
 
     assert torch.allclose(expert_ids_cuda, expert_ids_triton, atol=0, rtol=0), (
         f"Expert IDs mismatch for block_size={block_size}, "
@@ -164,51 +158,11 @@ def test_moe_align_block_size_v2_large_num_experts(
         0, num_experts, (num_tokens, topk), dtype=torch.int32, device="cuda"
     )
 
-    max_num_tokens_padded = topk_ids.numel() + (num_experts + 1) * (block_size - 1)
-    if topk_ids.numel() < num_experts + 1:
-        max_num_tokens_padded = topk_ids.numel() * block_size
-    # The kernel pads sorted_ids with int4 stores.
-    max_num_tokens_padded = (max_num_tokens_padded + 3) // 4 * 4
-
-    sorted_ids_cuda = torch.empty(
-        (max_num_tokens_padded,), dtype=torch.int32, device=topk_ids.device
+    cuda, triton = _run_align_pair(
+        topk_ids, num_experts, block_size, pad_sorted_token_ids=True, prefill=True
     )
-    sorted_ids_cuda.fill_(topk_ids.numel())
-    max_num_m_blocks = max_num_tokens_padded // block_size
-    expert_ids_cuda = torch.zeros(
-        (max_num_m_blocks,), dtype=torch.int32, device=topk_ids.device
-    )
-    num_tokens_post_pad_cuda = torch.empty(
-        (1), dtype=torch.int32, device=topk_ids.device
-    )
-    cumsum_buffer = torch.empty(
-        num_experts + 2, dtype=torch.int32, device=topk_ids.device
-    )
-
-    sorted_ids_triton = torch.empty_like(sorted_ids_cuda)
-    sorted_ids_triton.fill_(topk_ids.numel())
-    expert_ids_triton = torch.zeros_like(expert_ids_cuda)
-    num_tokens_post_pad_triton = torch.empty_like(num_tokens_post_pad_cuda)
-
-    moe_align_block_size(
-        topk_ids,
-        num_experts + 1,
-        block_size,
-        sorted_ids_cuda,
-        expert_ids_cuda,
-        num_tokens_post_pad_cuda,
-        cumsum_buffer,
-        True,
-    )
-
-    moe_align_block_size_triton(
-        topk_ids,
-        num_experts + 1,
-        block_size,
-        sorted_ids_triton,
-        expert_ids_triton,
-        num_tokens_post_pad_triton,
-    )
+    sorted_ids_cuda, expert_ids_cuda, num_tokens_post_pad_cuda = cuda
+    sorted_ids_triton, expert_ids_triton, num_tokens_post_pad_triton = triton
 
     assert torch.equal(num_tokens_post_pad_cuda, num_tokens_post_pad_triton), (
         f"Num tokens post pad mismatch: CUDA={num_tokens_post_pad_cuda.item()}, "
