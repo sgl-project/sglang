@@ -647,7 +647,7 @@ _NO_SCHEDULER_TIME_STATS = SchedulerOutputTimeStats()
 def _scheduler_time_stats(
     request_stats: RequestOutputStats,
 ) -> SchedulerOutputTimeStats:
-    # Embedding requests, and requests whose own metrics are off, carry none.
+    # Embedding requests carry none.
     return request_stats.time_stats or _NO_SCHEDULER_TIME_STATS
 
 
@@ -1616,6 +1616,21 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
             )
         return input_ids, token_type_ids, special_tokens_mask
 
+    @staticmethod
+    def _will_process_mm_in_tokenizer(
+        obj: Union[GenerateReqInput, EmbeddingReqInput],
+    ) -> bool:
+        """Return True when TokenizerManager builds mm_inputs (and input_ids) locally."""
+        disagg = get_disagg()
+        if not disagg.language_only:
+            return True
+        if disagg.encoder_transfer_backend == "zmq_to_tokenizer":
+            return True
+        return disagg.encoder_transfer_backend in [
+            "zmq_to_scheduler",
+            "mooncake",
+        ] and not (isinstance(obj, GenerateReqInput) and obj.need_wait_for_mm_inputs)
+
     async def _tokenize_one_request(
         self,
         obj: Union[GenerateReqInput, EmbeddingReqInput],
@@ -1659,15 +1674,16 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
                 )
 
             # Avoid tokenizing a raw multimodal prompt when the processor will
-            # expand its placeholders and replace input_ids below.
+            # expand its placeholders and replace input_ids below. When
+            # --language-only EPD defers mm processing to the scheduler
+            # (zmq_to_scheduler / mooncake with need_wait_for_mm_inputs), keep
+            # the initial tokenization so DP routing and return_prompt_token_ids
+            # do not see input_ids=None.
             if (
                 self.mm_processor
                 and contains_mm_input
-                and getattr(
-                    self.mm_processor,
-                    "generates_input_ids_from_raw_prompt",
-                    False,
-                )
+                and self.mm_processor.generates_input_ids_from_raw_prompt
+                and self._will_process_mm_in_tokenizer(obj)
             ):
                 input_ids = None
             # For audio-only requests (e.g., Whisper), text may be empty.
@@ -2493,17 +2509,31 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
         # would ignore them.
         if obj.sampling_params.get("max_new_tokens") != 0:
             raise ValueError("token_indices_to_pool requires max_new_tokens=0.")
+        if (
+            not isinstance(indices, list)
+            or not indices
+            or any(type(i) is not int or i < 0 for i in indices)
+        ):
+            raise ValueError(
+                "token_indices_to_pool must be a non-empty list of non-negative "
+                f"prompt positions, got {indices!r}."
+            )
+        if (
+            self.mm_processor is not None
+            and obj.contains_mm_input()
+            and not self._will_process_mm_in_tokenizer(obj)
+        ):
+            # Multimodal placeholders have not been expanded yet; the scheduler
+            # validates the upper bound against the expanded input_ids in
+            # WaitingMMRequestBase._finish_assemble.
+            return
         if input_ids is not None:
             seq_len = len(input_ids)
         elif obj.input_embeds is not None:
             seq_len = len(obj.input_embeds)
         else:
             return
-        if (
-            not isinstance(indices, list)
-            or not indices
-            or any(type(i) is not int or not 0 <= i < seq_len for i in indices)
-        ):
+        if any(i >= seq_len for i in indices):
             raise ValueError(
                 "token_indices_to_pool must be a non-empty list of prompt "
                 f"positions in [0, {seq_len}), got {indices!r}."
@@ -3884,10 +3914,25 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
         freeze_gc("Tokenizer Manager", gc_threshold)
         return None
 
-    def create_abort_task(self, obj: GenerateReqInput):
-        # Abort the request if the client is disconnected.
+    def create_abort_task(
+        self,
+        obj: GenerateReqInput,
+        *,
+        live_request: Optional[Callable[[], Optional[GenerateReqInput]]] = None,
+    ):
+        # Abort the request if the client is disconnected. ``live_request``
+        # returns the generation a response running several of them in turn,
+        # such as the web-search loop, is on right now, or None when it is
+        # between turns or done: only a state that generation still owns is
+        # aborted, never a request the caller sent next under the same rid.
         async def abort_request():
             await asyncio.sleep(2)
+            if live_request is not None:
+                live = live_request()
+                state = self.rid_to_state.get(live.rid) if live is not None else None
+                if state is not None and state.obj is live:
+                    self.abort_request(live.rid)
+                return
             rids = [obj.rid] if obj.is_single else obj.rid
             for rid in rids:
                 if rid in self.rid_to_state:
@@ -3987,7 +4032,16 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
                 "num_retractions": request_stats.retraction_count,
             }
 
-            if self.enable_metrics:
+            # Scheduler timings are reported whether or not Prometheus
+            # metrics are enabled, matching the Rust frontend's terminal
+            # response. With metrics off, merge them only on the terminal
+            # row: the cached snapshot does not change between streamed
+            # rows, so rebuilding and sending it on every row is wasted
+            # work and bandwidth.
+            if self.enable_metrics or (
+                recv_obj.finished_reasons[i] is not None
+                and request_stats.time_stats is not None
+            ):
                 meta_info.update(_scheduler_time_stats(request_stats).to_meta_info())
 
             if getattr(state.obj, "return_logprob", False):
@@ -4219,7 +4273,9 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
                 meta_info["e2e_latency"] = state.time_stats.get_e2e_latency()
 
                 if get_spec().speculative_algorithm:
-                    self._calculate_spec_decoding_metrics(meta_info, recv_obj, i)
+                    self._calculate_spec_decoding_metrics(
+                        meta_info, recv_obj, i, request_stats
+                    )
                 if self.enable_metrics:
                     completion_tokens = (
                         recv_obj.completion_tokens[i]
@@ -4639,12 +4695,15 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
             BatchTokenIDOutput,
         ],
         i: int,
+        request_stats: RequestOutputStats,
     ) -> None:
         """Calculate speculative decoding metrics, such as acceptance rate and acceptance length metrics."""
         if not (
             hasattr(recv_obj, "spec_verify_ct")
-            and recv_obj.spec_verify_ct[i] > 0
+            and recv_obj.spec_verify_ct is not None
+            and len(recv_obj.spec_verify_ct) > i
             and hasattr(recv_obj, "spec_num_correct_drafts")
+            and recv_obj.spec_num_correct_drafts is not None
             and len(recv_obj.spec_num_correct_drafts) > i
         ):
             return
@@ -4655,6 +4714,7 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
 
         populate_spec_info(
             meta_info,
+            target_only_ct=request_stats.spec_target_only_ct,
             num_draft_tokens=get_spec().speculative_num_draft_tokens,
             completion_tokens=recv_obj.completion_tokens[i],
             verify_ct=recv_obj.spec_verify_ct[i],
@@ -5420,12 +5480,12 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
             unique_lora_paths = set(obj.lora_path)
 
         if (
-            get_lora().max_loaded_loras is not None
-            and len(unique_lora_paths) > get_lora().max_loaded_loras
+            get_lora().max_host_loras is not None
+            and len(unique_lora_paths) > get_lora().max_host_loras
         ):
             raise ValueError(
                 f"Received request with {len(unique_lora_paths)} unique loras requested "
-                f"but max loaded loras is {get_lora().max_loaded_loras}"
+                f"but --max-host-loras is {get_lora().max_host_loras}"
             )
 
         # Reload all existing LoRA adapters that have been dynamically unloaded
