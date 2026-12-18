@@ -490,7 +490,14 @@ class Qwen2MoeSparseMoeBlock(nn.Module):
             enable_qwen35_fp8_deferred_finalize=(
                 config.model_type == "qwen3_5_moe_text" and uses_cutedsl_ar_fusion()
             )
-            or self._q38_d6,
+            or self._q38_d6
+            # SGLANG_Q38_DRAFT_FP8_DFIN (MOED4 F7): on DEP decode the draft's FP8 experts hand their
+            # finalize to the fused DP reduce-scatter (qwen4_exp stages it when fin_rows_ok).
+            or (
+                is_nextn
+                and config.model_type == "qwen4_exp_text"
+                and os.environ.get("SGLANG_Q38_DRAFT_FP8_DFIN", "0") == "1"
+            ),
         )
         self.topk.bind_runner_backend(
             self.experts.runner_backend,
