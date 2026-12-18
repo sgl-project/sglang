@@ -336,6 +336,33 @@ See the [27B best practices](/docs/hardware-platforms/ascend-npus/model-deployme
 - Use a version-matched Ascend stack and check output quality with the [accuracy evaluation guide](/docs/hardware-platforms/ascend-npus/evaluation/accuracy_evaluation) before [performance testing](/docs/hardware-platforms/ascend-npus/evaluation/performance_testing). Successful checkpoint loading alone does not establish generation accuracy.
 </Note>
 
+### 3.4 Single-GPU FP8 Decode on Blackwell Workstation GPUs: Measured vs Roofline
+
+Qwen3.6-35B-A3B-FP8 at TP=1 on an RTX PRO 6000 Blackwell Max-Q (96 GB GDDR7, 1792 GB/s, 300 W) and on a DGX Spark (GB10, 128 GB unified LPDDR5X, 273 GB/s), with the default launch command and this benchmark:
+
+```bash Command
+python3 -m sglang.benchmark.server_traffic --backend sglang \
+  --dataset-name random --tokenize-prompt --random-input-len 1024 --random-output-len 256 \
+  --random-range-ratio 1 --num-prompts $((4 * C)) --request-rate inf --max-concurrency $C \
+  --seed 3535 --temperature 0 --warmup-requests $C --flush-cache
+```
+
+(`--num-prompts` is at least 32 and `--warmup-requests` at least 8.) The roofline is the decode tokens per second if each step only had to move its bytes at the GPU's peak bandwidth: the FP8 attention, GDN, shared-expert and LM-head weights (2.5 GB), the routed experts the batch touches (3.1 MB per expert per layer, 40 layers, uniform routing), and per request the BF16 KV cache plus the read and write of the FP32 GDN state (0.15 GB). Decode tokens per second is running requests / median ITL; output throughput includes prefill.
+
+| Concurrency | Max-Q output tok/s | Max-Q median ITL (ms) | Max-Q % of roofline | DGX Spark output tok/s | DGX Spark median ITL (ms) | DGX Spark % of roofline |
+|---|---|---|---|---|---|---|
+| 1 | 239 | 4.1 | 50% | 50 | 19.0 | 70% |
+| 4 | 600 | 6.3 | 62% | 115 | 32.2 | 79% |
+| 8 | 820 | 9.0 | 68% | 152 | 48.4 | 83% |
+| 16 | 1149 | 12.3 | 80% | 193 | 74.7 | 87% |
+| 32 | 1514 | 18.1 | 86% | 248 | 112.9 | 90% |
+| 64 | 1978 | 26.1 | 86% | 282 | 140.8 | 91% |
+
+- Decode is bound by memory bandwidth on both GPUs, not by FP8 compute: prefill and decode together use at most 7% (Max-Q) and 4% (DGX Spark) of FP8 peak. From 32 concurrent requests, decode runs at 86% (Max-Q) and 90-91% (DGX Spark) of peak bandwidth, at or above what a plain device copy reaches (82% and 84%), so a faster decode needs fewer bytes per step. Above the copy rate, the uniform-routing byte count is an upper bound: real routing touches fewer experts.
+- At low concurrency a fixed cost per step outside weight traffic (about 1.6 ms of 4.1 ms on the Max-Q and 3.6 ms of 19 ms on the DGX Spark) keeps decode at 50% and 70% of the roofline.
+- `max_running_requests` is capped by the FP32 GDN state cache: 76 on the Max-Q at `--mem-fraction-static 0.88` and 48 on the DGX Spark at `--mem-fraction-static 0.6`. Concurrency above the cap only queues, so time to first token grows while throughput stays flat. The startup log lists the flags that raise the cap.
+- On the DGX Spark, a 1024-token prefill reads nearly all experts, so time to first token rises quickly with concurrency (p95 above 1 s from 8 concurrent requests). Size concurrency with a TTFT SLO in mind.
+
 ## 4. Model Invocation
 
 Deploy Qwen3.6 with the following command (H200, all features enabled). Swap `--model-path` to `Qwen/Qwen3.6-27B-FP8` for the dense 27B variant — all other flags carry over:
