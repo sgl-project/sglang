@@ -64,15 +64,13 @@ def _decode_rows_per_request(
     them. Verify and draft-extend CUDA graphs lay out each request's rows back to
     back on its page-table row with non-decreasing lengths (graph_metadata.py) and
     the runners' padding requests last; eager batches score row by row."""
-    if not indexer_metadata.is_cuda_graph:
+    if not (is_target_verify or is_draft_extend) or not indexer_metadata.is_cuda_graph:
         return 1
     if is_target_verify:
         return int(forward_batch.spec_info.draft_token_num)
-    if is_draft_extend:
-        # Every draft-extend batch fills its whole window (prepare_for_draft_extend),
-        # and the graph runners replay only their captured width.
-        return int(forward_batch.spec_info.num_tokens_per_req)
-    return 1
+    # Every draft-extend batch fills its whole window (prepare_for_draft_extend),
+    # and the graph runners replay only their captured width.
+    return int(forward_batch.spec_info.num_tokens_per_req)
 
 
 class QSAIndexer(MultiPlatformOp):
