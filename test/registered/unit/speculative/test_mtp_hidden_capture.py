@@ -564,5 +564,163 @@ def test_select_target_hidden_states_for_draft_prefers_last_hidden_over_aux():
     assert _select_target_hidden_states_for_draft(out_plain) is last
 
 
+# --- Multi-stream HC target & draft adapters (Qwen4Exp & DeepSeek-V4) --------
+
+
+def test_select_target_hidden_states_prefers_mtp_target_hc_over_last_hidden():
+    aux = torch.randn(4, 12)
+    last = torch.randn(4, 4)
+    hc = torch.randn(4, 16)
+    out = LogitsProcessorOutput(
+        next_token_logits=None,
+        hidden_states=aux,
+        last_hidden_states=last,
+        mtp_target_hidden_states=hc,
+    )
+    assert _select_target_hidden_states_for_draft(out) is hc
+
+
+def test_dp_post_forward_mlp_sync_batch_unpads_mtp_target_hidden_states():
+    fb = ForwardBatch.__new__(ForwardBatch)
+    fb.forward_mode = ForwardMode.EXTEND
+    fb.capture_hidden_mode = CaptureHiddenMode.FULL
+    fb.batch_size = 2
+    fb._original_forward_mode = None
+    fb._original_batch_size = None
+    fb._original_num_tokens = 5
+    fb.seq_lens_sum = 5
+    fb.positions = torch.arange(8)
+    fb.seq_lens = torch.tensor([3, 2, 0])
+    fb.req_pool_indices = torch.arange(3)
+    fb.req_pool_indices_cpu = None
+    fb.seq_lens_cpu = None
+    fb.spec_info = None
+
+    logits_out = LogitsProcessorOutput(
+        next_token_logits=torch.randn(8, 16),
+        hidden_states=torch.randn(8, 12),
+        last_hidden_states=torch.randn(8, 4),
+        mtp_target_hidden_states=torch.randn(8, 16),
+    )
+    fb.post_forward_mlp_sync_batch(logits_out)
+
+    assert logits_out.hidden_states.shape == (5, 12)
+    assert logits_out.last_hidden_states.shape == (5, 4)
+    assert logits_out.mtp_target_hidden_states.shape == (5, 16)
+
+
+def test_qwen4_exp_mtp_keeps_contracted_full_states_on_last_hidden_and_hc_on_hidden():
+    from sglang.srt.models.qwen4_exp_mtp import Qwen4ExpForCausalLMMTP
+
+    stub = Qwen4ExpForCausalLMMTP.__new__(Qwen4ExpForCausalLMMTP)
+    stub.hc_count = 4
+    stub.hidden_size = 2
+
+    contracted = torch.randn(5, 2)
+    hc_states = torch.randn(5, 8)
+
+    fb_full = SimpleNamespace(
+        forward_mode=ForwardMode.EXTEND,
+        capture_hidden_mode=CaptureHiddenMode.FULL,
+        extend_seq_lens=torch.tensor([3, 2]),
+        spec_info=SimpleNamespace(select_index=None),
+    )
+    out_full = LogitsProcessorOutput(next_token_logits=None, hidden_states=contracted)
+    stub._set_hc_logits_hidden_states(out_full, hc_states, fb_full)
+    assert out_full.last_hidden_states is contracted
+    assert out_full.hidden_states.shape == (2, 8)
+    torch.testing.assert_close(out_full.hidden_states, hc_states[[2, 4]])
+
+    fb_last = SimpleNamespace(
+        forward_mode=ForwardMode.EXTEND,
+        capture_hidden_mode=CaptureHiddenMode.LAST,
+        extend_seq_lens=torch.tensor([3, 2]),
+        spec_info=SimpleNamespace(select_index=None),
+    )
+    out_last = LogitsProcessorOutput(next_token_logits=None, hidden_states=contracted)
+    stub._set_hc_logits_hidden_states(out_last, hc_states, fb_last)
+    assert out_last.last_hidden_states is None
+    torch.testing.assert_close(out_last.hidden_states, hc_states[[2, 4]])
+
+
+def test_deepseek_v4_nextn_keeps_contracted_full_states_on_last_hidden():
+    from sglang.srt.models.deepseek_v4_nextn import DeepseekV4ForCausalLMNextN
+
+    stub = DeepseekV4ForCausalLMNextN.__new__(DeepseekV4ForCausalLMNextN)
+    contracted = torch.randn(4, 2)
+    pre_hc_head = torch.randn(4, 8)
+    stub.model = lambda ids, pos, fb: (contracted, pre_hc_head)
+    stub.lm_head = None
+    stub.logits_processor = lambda ids, hs, head, fb, **kw: LogitsProcessorOutput(
+        next_token_logits=None,
+        hidden_states=kw["hidden_states_before_norm"],
+    )
+
+    ids = torch.zeros(4, dtype=torch.long)
+    pos = torch.arange(4, dtype=torch.long)
+
+    out_full = stub.forward(
+        ids, pos, SimpleNamespace(capture_hidden_mode=CaptureHiddenMode.FULL)
+    )
+    assert out_full.hidden_states is pre_hc_head
+    assert out_full.last_hidden_states is contracted
+
+    out_last = stub.forward(
+        ids, pos, SimpleNamespace(capture_hidden_mode=CaptureHiddenMode.LAST)
+    )
+    assert out_last.hidden_states is pre_hc_head
+    assert out_last.last_hidden_states is None
+
+
+def test_qwen4_exp_and_deepseek_v4_targets_expose_mtp_target_hidden_states():
+    from sglang.srt.models.deepseek_v4 import DeepseekV4ForCausalLM
+    from sglang.srt.models.qwen4_exp import Qwen4ExpForConditionalGeneration
+
+    qwen_stub = Qwen4ExpForConditionalGeneration.__new__(
+        Qwen4ExpForConditionalGeneration
+    )
+    qwen_stub.pp_group = SimpleNamespace(is_last_rank=True)
+    qwen_stub.capture_aux_hidden_states = True
+    qwen_stub.capture_hc_with_aux = False
+    qwen_stub.model = SimpleNamespace(last_hc_hidden_states=torch.randn(3, 8))
+    aux_packed = torch.randn(3, 6)
+    last_contracted = torch.randn(3, 2)
+    fb_full = SimpleNamespace(capture_hidden_mode=CaptureHiddenMode.FULL)
+
+    with patch(
+        "sglang.srt.models.qwen3_vl.Qwen3VLForConditionalGeneration.forward",
+        return_value=LogitsProcessorOutput(
+            next_token_logits=None,
+            hidden_states=aux_packed,
+            last_hidden_states=last_contracted,
+        ),
+    ):
+        out_qwen = qwen_stub.forward(
+            torch.zeros(3, dtype=torch.long), torch.arange(3), fb_full
+        )
+    assert out_qwen.hidden_states is aux_packed
+    assert out_qwen.last_hidden_states is last_contracted
+    assert out_qwen.mtp_target_hidden_states is qwen_stub.model.last_hc_hidden_states
+
+    dsv4_stub = DeepseekV4ForCausalLM.__new__(DeepseekV4ForCausalLM)
+    dsv4_stub.capture_aux_hidden_states = True
+    dsv4_stub.lm_head = None
+    dsv4_stub._get_dspark_prefill_tail = lambda _fb: None
+    pre_hc_head = torch.randn(3, 8)
+    dsv4_stub.logits_processor = lambda *_a, **_k: LogitsProcessorOutput(
+        next_token_logits=None,
+        hidden_states=aux_packed,
+        last_hidden_states=last_contracted,
+    )
+    out_dsv4 = dsv4_stub._postprocess_output(
+        ((last_contracted, pre_hc_head), aux_packed),
+        torch.zeros(3, dtype=torch.long),
+        fb_full,
+    )
+    assert out_dsv4.hidden_states is aux_packed
+    assert out_dsv4.last_hidden_states is last_contracted
+    assert out_dsv4.mtp_target_hidden_states is pre_hc_head
+
+
 if __name__ == "__main__":
     sys.exit(pytest.main([__file__, "-v"]))

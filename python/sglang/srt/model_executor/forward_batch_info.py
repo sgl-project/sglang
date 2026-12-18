@@ -2515,11 +2515,8 @@ class ForwardBatch(ForwardBatchDeepSeekMHAMixin):
                     :num_tokens
                 ]
 
-        # Full aux capture keeps both outputs on the same token rows.
-        if (
-            logits_output.hidden_states is not None
-            and logits_output.last_hidden_states is not None
-        ):
+        # Full capture keeps all token-level hidden outputs on the unpadded rows.
+        if logits_output.hidden_states is not None:
             num_full_rows = (
                 self._original_num_tokens
                 if (
@@ -2528,9 +2525,14 @@ class ForwardBatch(ForwardBatchDeepSeekMHAMixin):
                 )
                 else logits_output.hidden_states.shape[0]
             )
-            logits_output.last_hidden_states = logits_output.last_hidden_states[
-                :num_full_rows
-            ]
+            if logits_output.last_hidden_states is not None:
+                logits_output.last_hidden_states = logits_output.last_hidden_states[
+                    :num_full_rows
+                ]
+            if logits_output.mtp_target_hidden_states is not None:
+                logits_output.mtp_target_hidden_states = (
+                    logits_output.mtp_target_hidden_states[:num_full_rows]
+                )
 
     @property
     def can_run_tbo(self):

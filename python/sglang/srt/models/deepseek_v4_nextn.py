@@ -311,13 +311,16 @@ class DeepseekV4ForCausalLMNextN(DeepseekV4ForCausalLM):
         forward_batch: ForwardBatch,
     ) -> torch.Tensor:
         hidden_states, pre_hc_head = self.model(input_ids, positions, forward_batch)
-        return self.logits_processor(
+        logits_output = self.logits_processor(
             input_ids,
             hidden_states,
             self.lm_head,
             forward_batch,
             hidden_states_before_norm=pre_hc_head,
         )
+        if forward_batch.capture_hidden_mode.is_full():
+            logits_output.last_hidden_states = hidden_states
+        return logits_output
 
     def load_weights(self, weights: Iterable[Tuple[str, torch.Tensor]]):
         super().load_weights(weights, is_nextn=True)

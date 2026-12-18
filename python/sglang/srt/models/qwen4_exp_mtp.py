@@ -173,6 +173,8 @@ class Qwen4ExpForCausalLMMTP(Qwen3_5ForCausalLMMTP):
     ) -> None:
         if hc_hidden_states is None:
             return
+        if forward_batch.capture_hidden_mode.is_full():
+            logits_output.last_hidden_states = logits_output.hidden_states
 
         # The EAGLE v2 future map holds one hidden state per request;
         # reduce a token-shaped draft-extend HC tensor to its last token per request.
