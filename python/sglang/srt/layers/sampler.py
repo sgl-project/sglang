@@ -22,6 +22,8 @@ from sglang.srt.layers.logits_processor import (
 )
 from sglang.srt.layers.logprob_processor import (
     OutputLogprobProcessor,
+    _can_use_fast_output_logprobs,
+    _scale_logits_by_temperature,
 )
 from sglang.srt.layers.sampling_renorm import request_top_p_renorm
 from sglang.srt.runtime_context import get_exec, get_parallel, get_server_args
@@ -179,8 +181,19 @@ class Sampler(nn.Module):
         if _is_hip and logits.shape[0] == 0:
             return torch.empty((0,), dtype=torch.int64, device=logits.device)
 
+        fast_output_logprobs = (
+            return_logprob
+            and not self.enable_deterministic
+            and not self.use_ascend_backend
+            and self.rl_on_policy_target is None
+            and _can_use_fast_output_logprobs(
+                logprob_logits if logprob_logits is not None else logits,
+                enable_deterministic=False,
+            )
+        )
+
         target_logprobs = None
-        if logprob_logits is not None:
+        if return_logprob and logprob_logits is not None and not fast_output_logprobs:
             if sampling_info.facts.all_greedy or SGLANG_RETURN_ORIGINAL_LOGPROB:
                 target_logprobs = torch.nn.functional.log_softmax(
                     logprob_logits, dim=-1
@@ -189,7 +202,6 @@ class Sampler(nn.Module):
                 target_logprobs = torch.nn.functional.log_softmax(
                     logprob_logits / sampling_info.temperatures, dim=-1
                 )
-            target_logprobs.clamp_(min=torch.finfo(target_logprobs.dtype).min)
         sampling_mask_batch_indices = sampling_info.sampling_mask_batch_indices
         return_sampling_mask = sampling_mask_batch_indices is not None
         sampling_support_logprobs_capture_indices = (
@@ -209,7 +221,7 @@ class Sampler(nn.Module):
             _trace_e2e_sampler(
                 "greedy_returned", output_shape=tuple(batch_next_token_ids.shape)
             )
-            if return_logprob:
+            if return_logprob and not fast_output_logprobs:
                 original_logprobs = logprobs = torch.nn.functional.log_softmax(
                     logits, dim=-1
                 )
@@ -219,6 +231,7 @@ class Sampler(nn.Module):
             # If requested, cache original logprobs before temperature scaling.
             if (
                 return_logprob
+                and not fast_output_logprobs
                 and SGLANG_RETURN_ORIGINAL_LOGPROB
                 and target_logprobs is None
             ):
@@ -264,6 +277,7 @@ class Sampler(nn.Module):
                 # Standard path: do softmax and sample from probs.
                 need_log_softmax = (
                     return_logprob
+                    and not fast_output_logprobs
                     and logprobs_via_logsoftmax_kernel is None
                     and not SGLANG_RETURN_ORIGINAL_LOGPROB
                     and target_logprobs is None
@@ -280,6 +294,11 @@ class Sampler(nn.Module):
                             torch.nn.functional.log_softmax(logits, dim=-1)
                         )
                     logits[:] = torch.softmax(logits, dim=-1)
+                    probs = logits
+                elif fast_output_logprobs and logprob_logits is None:
+                    # Keep raw logits intact for single-pass row_logsumexp after
+                    # sampling while preserving the fused temperature draw.
+                    probs = sampler_softmax(logits, sampling_info.temperatures)
                 else:
                     if need_log_softmax:
                         # Derive returned logprobs from F.log_softmax on a separate
@@ -293,7 +312,7 @@ class Sampler(nn.Module):
                         )
                     # Temperature fused; the probs overwrite the logits in place.
                     sampler_softmax(logits, sampling_info.temperatures, out=logits)
-                probs = logits
+                    probs = logits
 
                 batch_next_token_ids, sampling_mask_capture = self._sample_from_probs(
                     probs,
@@ -303,6 +322,7 @@ class Sampler(nn.Module):
                 )
                 if (
                     return_logprob
+                    and not fast_output_logprobs
                     and not SGLANG_RETURN_ORIGINAL_LOGPROB
                     and target_logprobs is None
                 ):
@@ -311,16 +331,36 @@ class Sampler(nn.Module):
                 del probs
 
         if return_logprob:
-            if target_logprobs is not None:
-                logprobs = target_logprobs
-            elif SGLANG_RETURN_ORIGINAL_LOGPROB:
-                logprobs = original_logprobs
-            logprob_result = self.output_logprob_processor.compute_logprobs(
-                logprobs,
-                top_logprobs_nums,
-                token_ids_logprobs,
-                batch_next_token_ids,
-            )
+            if fast_output_logprobs:
+                source_logits = logprob_logits if logprob_logits is not None else logits
+                need_temp = (
+                    not sampling_info.facts.all_greedy
+                    and not SGLANG_RETURN_ORIGINAL_LOGPROB
+                    and not sampling_info.facts.all_unit_temperature
+                )
+                if need_temp:
+                    source_logits = _scale_logits_by_temperature(
+                        source_logits, sampling_info.temperatures, inplace=True
+                    )
+                logprob_result = (
+                    self.output_logprob_processor.compute_logprobs_from_logits(
+                        source_logits,
+                        top_logprobs_nums,
+                        token_ids_logprobs,
+                        batch_next_token_ids,
+                    )
+                )
+            else:
+                if target_logprobs is not None:
+                    logprobs = target_logprobs
+                elif SGLANG_RETURN_ORIGINAL_LOGPROB:
+                    logprobs = original_logprobs
+                logprob_result = self.output_logprob_processor.compute_logprobs(
+                    logprobs,
+                    top_logprobs_nums,
+                    token_ids_logprobs,
+                    batch_next_token_ids,
+                )
             logprob_result.write_output_to(logits_output)
 
         _trace_e2e_sampler("token_sync_enter")
@@ -786,6 +826,7 @@ class Sampler(nn.Module):
             top_logprobs_nums=top_logprobs_nums,
             token_ids_logprobs=token_ids_logprobs,
             preprocess_fn=preprocess_fn,
+            enable_deterministic=self.enable_deterministic,
         )
         if logprob_result is not None:
             logprob_result.write_output_to(logits_output)
@@ -1074,7 +1115,9 @@ def sampling_from_probs_torch(
             # distribution-validity assert that stall the decode critical path.
             q = torch.empty_like(probs, dtype=torch.float32).exponential_(1.0)
             q.clamp_min_(torch.finfo(torch.float32).tiny)
-            sampled_index = (probs.float() / q).argmax(dim=-1, keepdim=True)
+            # Reuse the local noise buffer to avoid a second [bs, vocab] fp32 allocation.
+            torch.div(probs, q, out=q)
+            sampled_index = q.argmax(dim=-1, keepdim=True)
         else:
             sampled_index = torch.multinomial(probs, num_samples=1)
     else:
