@@ -7,7 +7,7 @@ use dynamo_renderer::PromptFormatter;
 use serde_json::{Value, json};
 
 use super::pydantic_dump::{
-    continues_final_message, engine_message, parse_tool_arguments, split_continuation,
+    continues_final_message, engine_message, parse_tool_arguments, split_jinja_continuation,
 };
 use super::template_context::{
     join_text_parts, prepare_model_jinja_args, prints_unlike_python, render_model_jinja,
@@ -15,6 +15,7 @@ use super::template_context::{
 };
 use crate::chat_protocol::is_media_part_type;
 use crate::render::RenderError;
+use crate::render::template::ChatInput;
 /// What the template raises on a developer turn, which Dynamo would fold into
 /// the system turn.
 pub(crate) const DEVELOPER_ERROR: &str = "Unexpected message role.";
@@ -48,9 +49,12 @@ pub(crate) fn render(
     content_parts: bool,
     request: &Value,
     defaults: &HashMap<String, Value>,
+    input: ChatInput,
 ) -> Result<(String, String), RenderError> {
-    let args = prepare_model_jinja_args(request, defaults, Default::default(), false)?;
-    let tools = template_tools(request)?;
+    let format = input.format();
+    let (args, kwargs_continuation) =
+        prepare_model_jinja_args(request, defaults, input, Default::default(), false)?;
+    let tools = template_tools(request, input)?;
     let Some(messages) = request["messages"].as_array() else {
         return Err("messages must be an array".into());
     };
@@ -59,7 +63,7 @@ pub(crate) fn render(
         .map(|message| template_message(message, content_parts))
         .collect::<Result<Vec<_>, _>>()?;
     let continuing = continues_final_message(request)?;
-    let prefix = split_continuation(&mut messages, continuing);
+    let prefix = split_jinja_continuation(&mut messages, continuing, format);
     // The template raises on a later system turn, which Dynamo would demote to a user turn.
     if messages.iter().skip(1).any(|m| m["role"] == "system") {
         return Err("System message must be at the beginning.".into());
@@ -82,7 +86,15 @@ pub(crate) fn render(
             "numbers serde_json prints unlike Python".into(),
         ));
     }
-    let prompt = render_model_jinja(formatter, None, messages, tools, args)?;
+    let prompt = render_model_jinja(
+        formatter,
+        None,
+        messages,
+        tools,
+        args,
+        format,
+        kwargs_continuation,
+    )?;
     Ok((prompt, prefix))
 }
 

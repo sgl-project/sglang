@@ -10,7 +10,9 @@ use super::ModelReasoningHooks;
 use super::pydantic_dump::normalize_tools;
 use crate::py::py_truthy;
 use crate::render::RenderError;
-use crate::render::template::template_reasoning_args;
+use crate::render::template::{
+    ChatInput, explicit_jinja_continuation, finish_jinja_continuation, template_reasoning_args,
+};
 
 /// `apply_chat_template` arguments SGLang passes itself: as kwargs they fail the
 /// render with 400 (Python `ValueError` / `TypeError`).
@@ -50,13 +52,15 @@ pub(in crate::render) enum TokenizationKwargMode {
 
 /// Validate `chat_template_kwargs` against `apply_chat_template`'s reserved kwargs,
 /// continuation/mask flags, `documents`, template overrides, and tokenization args.
+/// Returns whether `continue_final_message` was truthy in `kwargs`.
 pub(in crate::render) fn validate_jinja_kwargs(
     request: &Value,
     defaults: &HashMap<String, Value>,
     kwargs: &mut HashMap<String, Value>,
+    add_generation_prompt: bool,
     tokenization_kwargs: TokenizationKwargMode,
     reject_context_tokens: bool,
-) -> Result<(), RenderError> {
+) -> Result<bool, RenderError> {
     if let Some(message) = request_chat_template_error(request, Some(defaults)) {
         return Err(RenderError::Failed(message.into()));
     }
@@ -72,7 +76,7 @@ pub(in crate::render) fn validate_jinja_kwargs(
     let mask = kwargs
         .remove("return_assistant_tokens_mask")
         .is_some_and(|value| py_truthy(&value));
-    if continuation {
+    if continuation && (add_generation_prompt || mask) {
         return Err(RenderError::Failed(
             "continue_final_message is incompatible with add_generation_prompt or an assistant mask"
                 .into(),
@@ -114,7 +118,7 @@ pub(in crate::render) fn validate_jinja_kwargs(
     {
         return Err(RenderError::Declined(format!("chat_template_kwargs.{key}")));
     }
-    Ok(())
+    Ok(continuation)
 }
 
 /// `serving_base.py::request_chat_template_error`: reject request-supplied
@@ -134,29 +138,35 @@ pub(in crate::render) fn request_chat_template_error(
 
 /// The kwargs SGLang's Jinja models render with: request kwargs over request
 /// effort, filled in by server defaults, validated via `validate_jinja_kwargs`.
+/// Returns `(args, kwargs_continue_final_message)`.
 pub(super) fn prepare_model_jinja_args(
     request: &Value,
     defaults: &HashMap<String, Value>,
+    input: ChatInput,
     hooks: ModelReasoningHooks,
     reject_context_tokens: bool,
-) -> Result<HashMap<String, Value>, RenderError> {
+) -> Result<(HashMap<String, Value>, bool), RenderError> {
     let (mut kwargs, effort) = template_reasoning_args(request, defaults, hooks)?;
-    validate_jinja_kwargs(
+    let continuation = validate_jinja_kwargs(
         request,
         defaults,
         &mut kwargs,
+        input.format().unwrap_or(true),
         TokenizationKwargMode::Strip,
         reject_context_tokens,
     )?;
     if let Some(effort) = effort {
         kwargs.entry("reasoning_effort".into()).or_insert(effort);
     }
-    Ok(kwargs)
+    Ok((kwargs, continuation))
 }
 
 /// `_process_messages`: the request tools as `Tool.model_dump()` gives them; only
 /// the named tool for a named `tool_choice`, and none for `"none"`.
-pub(super) fn template_tools(request: &Value) -> Result<Option<Vec<Value>>, String> {
+pub(super) fn template_tools(
+    request: &Value,
+    input: ChatInput,
+) -> Result<Option<Vec<Value>>, String> {
     let choice = &request["tool_choice"];
     let Some(raw_tools) = request["tools"]
         .as_array()
@@ -167,7 +177,7 @@ pub(super) fn template_tools(request: &Value) -> Result<Option<Vec<Value>>, Stri
     if choice == "none" {
         return Ok(None);
     }
-    let mut tools = normalize_tools(raw_tools)?;
+    let mut tools = normalize_tools(raw_tools, input)?;
     if choice.is_object() {
         tools.retain(|tool| tool["function"]["name"] == choice["function"]["name"]);
     }
@@ -262,33 +272,39 @@ fn wrap_context(config: &mut Value, name: &str, bindings: impl FnOnce(&str) -> S
     context
 }
 
-/// Render a model-specific Jinja prompt with optional preserved message context.
+/// Render a model-specific Jinja prompt with optional preserved message context
+/// and Transformers `continue_final_message` handling.
 pub(super) fn render_model_jinja(
     formatter: &PromptFormatter,
     message_context: Option<&str>,
-    messages: Vec<Value>,
+    mut messages: Vec<Value>,
     tools: Option<Vec<Value>>,
     mut args: HashMap<String, Value>,
+    format: Option<bool>,
+    kwargs_continuation: bool,
 ) -> Result<String, RenderError> {
+    let final_text = explicit_jinja_continuation(format, kwargs_continuation, &mut messages)?;
+    let add_generation_prompt = format.unwrap_or(true);
     let PromptFormatter::OAI(formatter) = formatter;
-    let prompt = match message_context {
+    let mut prompt = match message_context {
         Some(context) => {
             args.insert(context.into(), Value::Array(messages));
             formatter.render(&BorrowedTemplateRequest {
                 messages: &[],
                 tools: tools.as_deref(),
                 args: &args,
-                add_generation_prompt: true,
+                add_generation_prompt,
             })
         }
         None => formatter.render(&BorrowedTemplateRequest {
             messages: &messages,
             tools: tools.as_deref(),
             args: &args,
-            add_generation_prompt: true,
+            add_generation_prompt,
         }),
     }
     .map_err(|error| format!("{error:#}"))?;
+    finish_jinja_continuation(&mut prompt, final_text)?;
     Ok(prompt)
 }
 

@@ -8,13 +8,14 @@ use dynamo_renderer::PromptFormatter;
 use serde_json::{Value, json};
 
 use super::pydantic_dump::{
-    continues_final_message, engine_message, parse_tool_arguments, split_continuation,
+    continues_final_message, engine_message, parse_tool_arguments, split_jinja_continuation,
 };
 use super::template_context::{
     has_negative_zero, prepare_model_jinja_args, render_model_jinja, template_tools,
 };
 use crate::chat_protocol::is_media_part_type;
 use crate::render::RenderError;
+use crate::render::template::ChatInput;
 
 /// StepFun's templates (Step-3.5-Flash, Step-3.7-Flash, Step-5-Preview):
 /// Qwen3-Coder's tool-call format, tool results in a `tool_response` turn, and
@@ -38,7 +39,9 @@ pub(crate) fn render(
     message_context: &str,
     request: &Value,
     defaults: &HashMap<String, Value>,
+    input: ChatInput,
 ) -> Result<(String, String), RenderError> {
+    let format = input.format();
     let Some(messages) = request["messages"].as_array() else {
         return Err("messages must be an array".into());
     };
@@ -46,8 +49,9 @@ pub(crate) fn render(
     if messages.is_empty() {
         return Err("Messages cannot be empty.".into());
     }
-    let args = prepare_model_jinja_args(request, defaults, Default::default(), true)?;
-    let tools = template_tools(request)?;
+    let (args, kwargs_continuation) =
+        prepare_model_jinja_args(request, defaults, input, Default::default(), true)?;
+    let tools = template_tools(request, input)?;
     let mut messages: Vec<Value> = messages.iter().map(engine_message).collect();
     for message in &mut messages {
         parse_tool_arguments(message)?;
@@ -57,7 +61,7 @@ pub(crate) fn render(
         .map(|message| template_message(message, content_parts))
         .collect::<Result<Vec<_>, _>>()?;
     let continuing = continues_final_message(request)?;
-    let prefix = split_continuation(&mut messages, continuing);
+    let prefix = split_jinja_continuation(&mut messages, continuing, format);
     // `apply_chat_template` fails on an empty conversation.
     if messages.is_empty() {
         return Err("no messages to render".into());
@@ -69,7 +73,15 @@ pub(crate) fn render(
     {
         return Err(RenderError::Declined("-0".into()));
     }
-    let prompt = render_model_jinja(formatter, Some(message_context), messages, tools, args)?;
+    let prompt = render_model_jinja(
+        formatter,
+        Some(message_context),
+        messages,
+        tools,
+        args,
+        format,
+        kwargs_continuation,
+    )?;
     Ok((prompt, prefix))
 }
 

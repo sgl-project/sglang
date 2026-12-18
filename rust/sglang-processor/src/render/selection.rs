@@ -668,7 +668,7 @@ mod tests {
         ));
         let request = serde_json::json!({"messages": [{"role": "user", "content": "red"}]});
         assert!(matches!(
-            kimi_on_jinja.render_request(request.clone(), &Default::default()),
+            kimi_on_jinja.prepare_chat(&request, &Default::default()),
             Err(TemplateError::NeedsRenderFallback { ref message })
                 if message.contains("this formatter's requests")
         ));
@@ -695,7 +695,7 @@ mod tests {
             ChatFormatter::HuggingFace { jinja: None, .. }
         ));
         assert!(matches!(
-            formatter.render_request(request, &Default::default()),
+            formatter.prepare_chat(&request, &Default::default()),
             Err(TemplateError::NeedsRenderFallback { ref message })
                 if message.contains("this formatter's requests")
         ));
@@ -771,8 +771,8 @@ mod tests {
             ChatFormatter::HuggingFace { jinja: None, .. }
         ));
         assert!(matches!(
-            inkling.render_request(
-                serde_json::json!({"messages": [{"role": "user", "content": "hi"}]}),
+            inkling.prepare_chat(
+                &serde_json::json!({"messages": [{"role": "user", "content": "hi"}]}),
                 &Default::default(),
             ),
             Err(TemplateError::NeedsRenderFallback { ref message })

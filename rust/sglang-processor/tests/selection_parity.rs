@@ -13,10 +13,9 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 
 use serde_json::Value;
 use sglang_processor::dynamo_protocols::types::CreateChatCompletionRequest;
-use sglang_processor::dynamo_tokenizers::EncodeSegment;
 use sglang_processor::{
-    ChatFormatter, ChatFormatterOptions, DynamoTokenizer, TemplateArgs, TemplateError,
-    TextTokenizer, resolve_tokenizer_file, select_chat_formatter,
+    ChatFormatterOptions, DynamoTokenizer, TemplateError, resolve_tokenizer_file,
+    select_chat_formatter,
 };
 
 fn unique_temp_dir(tag: &str) -> PathBuf {
@@ -35,29 +34,6 @@ fn typed_request(request: &Value) -> CreateChatCompletionRequest {
     let mut body = request.clone();
     body["model"] = "test".into();
     serde_json::from_value(body).unwrap()
-}
-
-fn encode_rendered(
-    formatter: &ChatFormatter,
-    request: &Value,
-    defaults: &HashMap<String, Value>,
-    tokenizer: &DynamoTokenizer,
-) -> Vec<i32> {
-    let (prompt, continuation) =
-        if matches!(formatter, ChatFormatter::HuggingFace { jinja: None, .. }) {
-            formatter
-                .render_template(
-                    &typed_request(request),
-                    &TemplateArgs::new(request, defaults),
-                )
-                .unwrap()
-        } else {
-            formatter.render_request(request.clone(), defaults).unwrap()
-        };
-    let segments = prompt
-        .encode_segments()
-        .unwrap_or_else(|| vec![EncodeSegment::new(prompt.as_str(), true)]);
-    tokenizer.encode_chat(&segments, &continuation).unwrap()
 }
 
 /// Verify `tool_call_parser` override against Python-generated token IDs
@@ -128,15 +104,13 @@ fn tool_call_parser_override_matches_python_ids_and_fallbacks() {
     })
     .0
     .unwrap();
-    let default_ids = encode_rendered(&ds_default, &request, &defaults, &ds_tokenizer);
+    let default_ids = ds_default
+        .encode_chat_request(&request, &defaults, &ds_tokenizer)
+        .unwrap();
     assert_expected_ids(&default_ids, &ds_case["default"], "deepseek_v4 default");
-    let v4_ids: Vec<i32> = ds_v4
-        .encode_request(request.clone(), &defaults)
-        .unwrap()
-        .unwrap()
-        .into_iter()
-        .map(|id| id as i32)
-        .collect();
+    let v4_ids = ds_v4
+        .encode_chat_request(&request, &defaults, &ds_tokenizer)
+        .unwrap();
     assert_expected_ids(&v4_ids, &ds_case["deepseekv4"], "deepseek_v4 override");
     std::fs::remove_dir_all(&ds_dir).unwrap();
 
@@ -151,11 +125,15 @@ fn tool_call_parser_override_matches_python_ids_and_fallbacks() {
     .0
     .unwrap();
     assert!(matches!(
-        kimi_on_tiny.render_request(request.clone(), &defaults),
+        kimi_on_tiny.prepare_chat(&request, &defaults),
         Err(TemplateError::NeedsRenderFallback { ref message })
             if message.contains("this formatter's requests")
     ));
-    let compat_ids = encode_rendered(&kimi_on_tiny, &request, &defaults, &tiny_tokenizer);
+    let compat_ids = kimi_on_tiny
+        .prepare_chat_compat(&typed_request(&request), &request, &defaults)
+        .unwrap()
+        .encode(&tiny_tokenizer)
+        .unwrap();
     assert_expected_ids(&compat_ids, &ds_case["default"], "kimi_k3 compat on tiny");
 
     let dsv32_on_tiny = select_chat_formatter(&ChatFormatterOptions {
@@ -166,7 +144,7 @@ fn tool_call_parser_override_matches_python_ids_and_fallbacks() {
     .0
     .unwrap();
     assert!(matches!(
-        dsv32_on_tiny.render_request(request.clone(), &defaults),
+        dsv32_on_tiny.prepare_chat(&request, &defaults),
         Err(TemplateError::NeedsRenderFallback { ref message })
             if message.contains("this formatter's requests")
     ));
@@ -221,7 +199,9 @@ fn tool_call_parser_override_matches_python_ids_and_fallbacks() {
         .0
         .unwrap();
         let kimi_tok = DynamoTokenizer::load(neutral_src, None).unwrap();
-        let ids = encode_rendered(&kimi_fmt, &kimi_case["request"], &defaults, &kimi_tok);
+        let ids = kimi_fmt
+            .encode_chat_request(&kimi_case["request"], &defaults, &kimi_tok)
+            .unwrap();
         std::fs::remove_dir_all(&neutral_dir).unwrap();
         assert_expected_ids(&ids, kimi_case, "kimi_k3 neutral override");
     } else {
@@ -278,21 +258,13 @@ fn checkpoint_template_layouts_match_python_prompts_and_ids() {
         })
         .0
         .unwrap();
-        let (prompt, continuation) = formatter
-            .render_template(
-                &typed_request(&case["request"]),
-                &TemplateArgs::new(&case["request"], &defaults),
-            )
-            .unwrap();
+        let prepared = formatter.prepare_chat(&case["request"], &defaults).unwrap();
         assert_eq!(
-            prompt.as_str(),
+            prepared.prompt.as_str(),
             case["prompt"].as_str().unwrap(),
             "{layout}"
         );
-        let segments = prompt
-            .encode_segments()
-            .unwrap_or_else(|| vec![EncodeSegment::new(prompt.as_str(), true)]);
-        let ids = tokenizer.encode_chat(&segments, &continuation).unwrap();
+        let ids = prepared.encode(&tokenizer).unwrap();
         assert_expected_ids(&ids, case, layout);
         std::fs::remove_dir_all(&dir).unwrap();
     }
