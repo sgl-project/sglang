@@ -244,6 +244,7 @@ def _compute_model_num_layers(
     if model_config.hf_config.architectures[0] in (
         "MiMoV2MTP",
         "Step3p5MTP",
+        "Step5MTP",
         "InklingForConditionalGenerationMTP",
     ):
         return 1
