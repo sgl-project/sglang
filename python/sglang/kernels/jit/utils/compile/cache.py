@@ -382,10 +382,14 @@ def _refresh(
     return current, changed
 
 
-def find_prebuilt(*, scope: pathlib.Path, module_name: str) -> Optional[pathlib.Path]:
+def find_prebuilt(
+    *, scope: pathlib.Path, module_name: str, touch: bool = True
+) -> Optional[pathlib.Path]:
     """The leaf whose recorded dependencies still hash to its own name, if any.
 
-    Newest leaves are examined first, so the common case costs one read.
+    Newest leaves are examined first, so the common case costs one read. With
+    ``touch`` false the hit leaf's mtime is left alone (a packaged root is never
+    written).
     """
     try:
         leaves = sorted(
@@ -422,16 +426,98 @@ def find_prebuilt(*, scope: pathlib.Path, module_name: str) -> Optional[pathlib.
             # Bookkeeping only, so it must never turn a hit into a failure: the
             # cache root can be a read-only mount, and a prune racing the
             # is_file() above leaves nothing here to touch.
-            try:
-                os.utime(leaf, None)
-            except OSError:
-                pass
+            if touch:
+                try:
+                    os.utime(leaf, None)
+                except OSError:
+                    pass
             return candidate
 
     if reason:
         log = logger.info if envs.SGLANG_JIT_CACHE_DEBUG.get() else logger.debug
         log("Rebuilding JIT module %s: %s changed", module_name, reason[0])
     return None
+
+
+# ---------------------------------------------------------------------------
+# Packaged (read-only) roots
+# ---------------------------------------------------------------------------
+
+#: Entry-point group of installed packages that ship prebuilt JIT modules. Each
+#: entry point loads a callable returning a directory laid out like the cache
+#: root (``<target>/<module_name>/build-<build_key>/deps-<deps_key>/``).
+PREBUILT_ENTRY_POINT_GROUP = "sglang.jit_prebuilt"
+
+_packaged_roots: Optional[Tuple[pathlib.Path, ...]] = None
+
+
+def clear_packaged_roots() -> None:
+    """Forget the resolved packaged roots (tests; a process resolves them once)."""
+    global _packaged_roots
+    _packaged_roots = None
+
+
+def packaged_roots() -> Tuple[pathlib.Path, ...]:
+    global _packaged_roots
+    if _packaged_roots is None:
+        _packaged_roots = _resolve_packaged_roots()
+    return _packaged_roots
+
+
+def _resolve_packaged_roots() -> Tuple[pathlib.Path, ...]:
+    """Read-only roots searched after the cache root: the directories in
+    ``SGLANG_JIT_PREBUILT_DIRS`` (``os.pathsep``-separated), then those the
+    ``sglang.jit_prebuilt`` entry points of installed packages name.
+
+    A packaged leaf is used exactly like a cache leaf -- only when its recorded
+    dependencies re-hash to its own name against the files installed now -- and
+    nothing is ever written under these roots: a miss builds into the cache root.
+    """
+    roots: List[pathlib.Path] = []
+    for item in (envs.SGLANG_JIT_PREBUILT_DIRS.get() or "").split(os.pathsep):
+        if item:
+            roots.append(pathlib.Path(item).expanduser())
+    try:
+        from importlib.metadata import entry_points
+
+        found = entry_points(group=PREBUILT_ENTRY_POINT_GROUP)
+    except Exception as error:  # noqa: BLE001 -- metadata problems must not break loads
+        logger.warning("Cannot list %s entry points: %s", PREBUILT_ENTRY_POINT_GROUP, error)
+        found = ()
+    for entry_point in sorted(found, key=lambda ep: ep.name):
+        try:
+            roots.append(pathlib.Path(entry_point.load()()))
+        except Exception as error:  # noqa: BLE001 -- a broken package is skipped
+            logger.warning(
+                "Ignoring prebuilt JIT package %s: %s", entry_point.name, error
+            )
+    roots = [root for root in roots if root.is_dir()]
+    if roots:
+        logger.info(
+            "Prebuilt JIT modules are looked up in %s after %s",
+            ", ".join(str(root) for root in roots),
+            cache_root(),
+        )
+    return tuple(roots)
+
+
+def find_packaged(*, scope: pathlib.Path, module_name: str) -> Optional[pathlib.Path]:
+    """The valid leaf for ``scope`` (a cache-root build directory) in a packaged
+    root, if any; packaged leaves are never touched."""
+    try:
+        relative = scope.relative_to(cache_root())
+    except ValueError:
+        return None
+    for root in packaged_roots():
+        found = find_prebuilt(scope=root / relative, module_name=module_name, touch=False)
+        if found is not None:
+            return found
+    return None
+
+
+def is_packaged(path: pathlib.Path) -> bool:
+    """Whether ``path`` lies under a packaged root (never to be modified)."""
+    return any(root in path.parents for root in packaged_roots())
 
 
 # ---------------------------------------------------------------------------

@@ -233,8 +233,11 @@ def load_jit(
                 # so the rebuild below lands on this exact name and publishing
                 # it would find the directory already there and keep the broken
                 # one -- leaving every later process to fail twice and rebuild
-                # for nothing. We hold the lock, so drop it now.
-                shutil.rmtree(prebuilt.parent, ignore_errors=True)
+                # for nothing. We hold the lock, so drop it now -- unless it is a
+                # packaged leaf, which is never modified (the build below lands in
+                # the cache root, which is searched first).
+                if not cache.is_packaged(prebuilt):
+                    shutil.rmtree(prebuilt.parent, ignore_errors=True)
 
         # Build into a private staging directory, then publish it by renaming.
         # Building in place would let another process observe a leaf that exists
@@ -266,10 +269,17 @@ def _find_prebuilt(*, spec: BuildSpec, scope: pathlib.Path) -> pathlib.Path | No
     Returns None unconditionally under `SGLANG_JIT_FORCE_RECOMPILE`, which is
     what makes the compiler run again. Both lookups go through here, so the flag
     cannot take effect on the fast path and not on the one behind the lock.
+
+    The cache root is searched first, then the read-only packaged roots
+    (`cache.packaged_roots`): a packaged build is reused under the same
+    self-verifying rule, and a miss in both builds into the cache root.
     """
     if envs.SGLANG_JIT_FORCE_RECOMPILE.get():
         return None
-    return cache.find_prebuilt(scope=scope, module_name=spec.module_name)
+    found = cache.find_prebuilt(scope=scope, module_name=spec.module_name)
+    if found is None:
+        found = cache.find_packaged(scope=scope, module_name=spec.module_name)
+    return found
 
 
 @contextlib.contextmanager

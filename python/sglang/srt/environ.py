@@ -1749,6 +1749,10 @@ class Envs:
     # JIT kernel build cache. None = unset, resolving to ~/.cache/sglang/jit;
     # point it at a persistent mount to share builds across CI jobs.
     SGLANG_JIT_CACHE_DIR = EnvStr(None)
+    # Read-only trees of prebuilt JIT modules (os.pathsep-separated), searched after
+    # the cache above and before any compile; installed packages add theirs through
+    # the "sglang.jit_prebuilt" entry-point group. Never written to.
+    SGLANG_JIT_PREBUILT_DIRS = EnvStr(None)
     # The CUDA target of a JIT module whose load_jit names no cuda_arch_policy:
     # "specific" (the local GPU's arch-specific target, e.g. sm_103a) or
     # "family" (its family target, e.g. sm_100f: one build for 10.0 and 10.3).

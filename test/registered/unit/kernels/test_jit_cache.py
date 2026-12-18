@@ -349,6 +349,123 @@ def test_missing_library_is_not_a_hit(tmp_path):
 
 
 # --------------------------------------------------------------------------
+# Packaged (read-only) roots
+# --------------------------------------------------------------------------
+
+
+def _no_entry_points(monkeypatch):
+    """Packages installed in the test environment must not add packaged roots."""
+    import importlib.metadata
+
+    monkeypatch.setattr(importlib.metadata, "entry_points", lambda group=None: [])
+
+
+@pytest.fixture
+def roots(tmp_path, monkeypatch):
+    """A cache root and a packaged root, the latter named by SGLANG_JIT_PREBUILT_DIRS;
+    returns (cache scope, packaged scope) for one build directory."""
+    _no_entry_points(monkeypatch)
+    cache_dir, packaged = tmp_path / "cache", tmp_path / "packaged"
+    relative = pathlib.Path("sm103a") / "m" / f"{cache._BUILD_KEY_PREFIX}{'a' * 16}"
+    (cache_dir / relative).mkdir(parents=True)
+    (packaged / relative).mkdir(parents=True)
+    monkeypatch.setenv("SGLANG_JIT_CACHE_DIR", str(cache_dir))
+    monkeypatch.setenv("SGLANG_JIT_PREBUILT_DIRS", str(packaged))
+    cache.clear_packaged_roots()
+    yield cache_dir / relative, packaged / relative
+    cache.clear_packaged_roots()
+
+
+def test_a_packaged_leaf_serves_a_cache_miss(tmp_path, roots):
+    scope, packaged_scope = roots
+    dep = _write(tmp_path / "dep.h", "// v1")
+    leaf = _publish_leaf(packaged_scope, [dep])
+    assert cache.find_prebuilt(scope=scope, module_name="m") is None
+    assert cache.find_packaged(scope=scope, module_name="m") == leaf / "m.so"
+    assert cache.is_packaged(leaf / "m.so")
+
+
+def test_a_packaged_leaf_is_verified_like_a_cache_leaf(tmp_path, roots):
+    """A dependency changed since the package was built: a miss, so the module
+    builds into the cache root."""
+    scope, packaged_scope = roots
+    dep = _write(tmp_path / "dep.h", "// v1")
+    _publish_leaf(packaged_scope, [dep])
+    dep.write_text("// v2")
+    cache.clear_digest_cache()
+    assert cache.find_packaged(scope=scope, module_name="m") is None
+
+
+def test_a_packaged_hit_never_touches_the_package(tmp_path, roots, monkeypatch):
+    scope, packaged_scope = roots
+    dep = _write(tmp_path / "dep.h", "// v1")
+    _publish_leaf(packaged_scope, [dep])
+    touched = []
+    monkeypatch.setattr(cache.os, "utime", lambda *a, **k: touched.append(a))
+    assert cache.find_packaged(scope=scope, module_name="m") is not None
+    assert touched == []
+
+
+def test_the_loader_prefers_the_cache_root_then_the_package(tmp_path, roots):
+    from sglang.kernels.jit.utils.compile import loader
+
+    scope, packaged_scope = roots
+    dep = _write(tmp_path / "dep.h", "// v1")
+    spec = _spec()
+    spec = msgspec.structs.replace(spec, module_args=("m",))
+    packaged = _publish_leaf(packaged_scope, [dep], module_name=spec.module_name)
+    assert loader._find_prebuilt(spec=spec, scope=scope) == packaged / f"{spec.module_name}.so"
+    own = _publish_leaf(scope, [dep], module_name=spec.module_name)
+    assert loader._find_prebuilt(spec=spec, scope=scope) == own / f"{spec.module_name}.so"
+
+
+def test_force_recompile_skips_the_package_too(tmp_path, roots, monkeypatch):
+    from sglang.kernels.jit.utils.compile import loader
+
+    scope, packaged_scope = roots
+    dep = _write(tmp_path / "dep.h", "// v1")
+    spec = msgspec.structs.replace(_spec(), module_args=("m",))
+    _publish_leaf(packaged_scope, [dep], module_name=spec.module_name)
+    monkeypatch.setenv("SGLANG_JIT_FORCE_RECOMPILE", "1")
+    assert loader._find_prebuilt(spec=spec, scope=scope) is None
+
+
+def test_entry_points_name_packaged_roots(tmp_path, monkeypatch):
+    packaged = tmp_path / "pkg"
+    packaged.mkdir()
+
+    class _EntryPoint:
+        name = "test-pack"
+
+        def load(self):
+            return lambda: str(packaged)
+
+    import importlib.metadata
+
+    monkeypatch.delenv("SGLANG_JIT_PREBUILT_DIRS", raising=False)
+    monkeypatch.setattr(
+        importlib.metadata,
+        "entry_points",
+        lambda group=None: [_EntryPoint()] if group == cache.PREBUILT_ENTRY_POINT_GROUP else [],
+    )
+    cache.clear_packaged_roots()
+    try:
+        assert cache.packaged_roots() == (packaged,)
+    finally:
+        cache.clear_packaged_roots()
+
+
+def test_a_missing_packaged_root_is_ignored(tmp_path, monkeypatch):
+    _no_entry_points(monkeypatch)
+    monkeypatch.setenv("SGLANG_JIT_PREBUILT_DIRS", str(tmp_path / "absent"))
+    cache.clear_packaged_roots()
+    try:
+        assert cache.packaged_roots() == ()
+    finally:
+        cache.clear_packaged_roots()
+
+
+# --------------------------------------------------------------------------
 # Commit-side guards
 # --------------------------------------------------------------------------
 
