@@ -47,6 +47,9 @@ from sglang.multimodal_gen.configs.pipeline_configs.ideogram import (
 from sglang.multimodal_gen.configs.pipeline_configs.lingbot_video_moe import (
     LingBotVideoMoEPipelineConfig,
 )
+from sglang.multimodal_gen.configs.pipeline_configs.lingbot_vla_v2 import (
+    LingBotVLA2PipelineConfig,
+)
 from sglang.multimodal_gen.configs.pipeline_configs.lingbot_world import (
     LingBotWorldCausalDMDConfig,
     LingBotWorldV2CausalDMDConfig,
@@ -122,6 +125,7 @@ __all__ = [
     "LingBotWorldCausalDMDConfig",
     "LingBotWorldV2CausalDMDConfig",
     "LingBotVideoMoEPipelineConfig",
+    "LingBotVLA2PipelineConfig",
     "FastH3PipelineConfig",
     "MiniMaxH3PipelineConfig",
 ]

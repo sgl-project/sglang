@@ -7,26 +7,26 @@ metatags:
 <Note>
 This page focuses on optimal configuration and benchmark results for Qwen3.6-27B on the Ascend NPU. For environment setup, model weight download, feature configuration, and deployment instructions, etc., see the [Qwen3.6-27B Model Tutorial](/docs/hardware-platforms/ascend-npus/model-deployment/tutorials/qwen3_6_27b).
 
-On the A3 Series, each card has 2 dies, so `--tp-size` is twice the card count; see [Ascend NPU Reference](/docs/hardware-platforms/ascend-npus/reference/glossary#hardware) for details.
+On the A3 Series, each card has 2 dies, so `--tp-size` is twice the card count within one deployment instance; see [Cards, dies, and parallelism](/docs/hardware-platforms/ascend-npus/reference/glossary#cards-dies-and-parallelism) for details.
 </Note>
 
 ### High Throughput
 
 | Model | Hardware | Cards | Deploy Mode | Dataset | TPOT | Quantization | Configuration |
 | --- | --- | --- | --- | --- | --- | --- | --- |
-| Qwen3.6-27B | A3 Series Products | 1 | PD Mixed | 1024x1024 (30)+1024 | 50ms | BF16 | [Optimal Configuration](#qwen3-6-27b-1p-in1024x1024-30-out1024-50ms) |
-| Qwen3.6-27B | A3 Series Products | 1 | PD Mixed | 1080p_30+256 | 50ms | BF16 | [Optimal Configuration](#qwen3-6-27b-1p-in1080p-30-out256-50ms) |
-| Qwen3.6-27B | A3 Series Products | 1 | PD Mixed | 64k+1k (90% prefix cache hit rate) | 50ms | BF16 | [Optimal Configuration](#qwen3-6-27b-1p-in64k-out1k-prefix90-50ms) |
-| Qwen3.6-27B | A3 Series Products | 1 | PD Mixed | 3.5k+1.5k | 50ms | W8A8 INT8 | [Optimal Configuration](#qwen3-6-27b-w8a8-1p-in3k5-out1k5-50ms) |
-| Qwen3.6-27B | A3 Series Products | 1 | PD Mixed | 64k+1k | 50ms | W8A8 INT8 | [Optimal Configuration](#qwen3-6-27b-w8a8-1p-in64k-out1k-50ms) |
-| Qwen3.6-27B | A3 Series Products | 2 | PD Mixed | 128k+1k | 50ms | W8A8 INT8 | [Optimal Configuration](#qwen3-6-27b-w8a8-2p-in128k-out1k-50ms) |
-| Qwen3.6-27B | A3 Series Products | 2 | PD Mixed | 16k+1k | 50ms | W8A8 INT8 | [Optimal Configuration](#qwen3-6-27b-w8a8-2p-in16k-out1k-50ms) |
+| Qwen3.6-27B | A3 Series Products | 1 | PD Mixed | 1024x1024 (30)+1024 | 50ms | BF16 | [Optimal Configuration](#qwen3-6-27b-1card-in1024x1024-30-out1024-50ms) |
+| Qwen3.6-27B | A3 Series Products | 1 | PD Mixed | 1080p_30+256 | 50ms | BF16 | [Optimal Configuration](#qwen3-6-27b-1card-in1080p-30-out256-50ms) |
+| Qwen3.6-27B | A3 Series Products | 1 | PD Mixed | 64k+1k (90% prefix cache hit rate) | 50ms | BF16 | [Optimal Configuration](#qwen3-6-27b-1card-in64k-out1k-prefix90-50ms) |
+| Qwen3.6-27B | A3 Series Products | 1 | PD Mixed | 3.5k+1.5k | 50ms | W8A8 INT8 | [Optimal Configuration](#qwen3-6-27b-w8a8-1card-in3k5-out1k5-50ms) |
+| Qwen3.6-27B | A3 Series Products | 1 | PD Mixed | 64k+1k | 50ms | W8A8 INT8 | [Optimal Configuration](#qwen3-6-27b-w8a8-1card-in64k-out1k-50ms) |
+| Qwen3.6-27B | A3 Series Products | 2 | PD Mixed | 128k+1k | 50ms | W8A8 INT8 | [Optimal Configuration](#qwen3-6-27b-w8a8-2cards-in128k-out1k-50ms) |
+| Qwen3.6-27B | A3 Series Products | 2 | PD Mixed | 16k+1k | 50ms | W8A8 INT8 | [Optimal Configuration](#qwen3-6-27b-w8a8-2cards-in16k-out1k-50ms) |
 
 ## Optimal Configuration
 
 <a id="single-node-pd-mixed" title="Referenced by external docs. Verify before removing."></a>
 
-### Qwen3.6-27B 1P IN1024X1024 30 OUT1024 50ms
+### Qwen3.6-27B 1Card IN1024X1024 30 OUT1024 50ms
 
 **Model**: Qwen3.6-27B
 
@@ -66,9 +66,6 @@ unset ASCEND_LAUNCH_BLOCKING
 
 source /usr/local/Ascend/ascend-toolkit/set_env.sh
 source /usr/local/Ascend/nnal/atb/set_env.sh
-# Optional vendor op packages.
-source /usr/local/Ascend/ascend-toolkit/latest/opp/vendors/customize/bin/set_env.bash 2>/dev/null || true
-source /usr/local/Ascend/ascend-toolkit/latest/opp/vendors/custom_transformer/bin/set_env.bash 2>/dev/null || true
 
 export ASCEND_USE_FIA=1
 export GLOO_SOCKET_IFNAME=lo
@@ -116,7 +113,7 @@ python3 -m sglang.launch_server \
 We tested it based on the `IMAGE` dataset with 1024x1024 resolution.
 
 ```bash Command
-python -m sglang.benchmark.serving \
+python -m sglang.benchmark.server_traffic \
     --dataset-name image \
     --backend sglang-oai-chat \
     --host 127.0.0.1 \
@@ -131,7 +128,7 @@ python -m sglang.benchmark.serving \
     --seed 1
 ```
 
-### Qwen3.6-27B 1P IN1080P 30 OUT256 50ms
+### Qwen3.6-27B 1Card IN1080P 30 OUT256 50ms
 
 **Model**: Qwen3.6-27B
 
@@ -169,9 +166,6 @@ unset ASCEND_LAUNCH_BLOCKING
 
 source /usr/local/Ascend/ascend-toolkit/set_env.sh
 source /usr/local/Ascend/nnal/atb/set_env.sh
-# Optional vendor op packages.
-source /usr/local/Ascend/ascend-toolkit/latest/opp/vendors/customize/bin/set_env.bash 2>/dev/null || true
-source /usr/local/Ascend/ascend-toolkit/latest/opp/vendors/custom_transformer/bin/set_env.bash 2>/dev/null || true
 
 export ASCEND_USE_FIA=1
 export GLOO_SOCKET_IFNAME=lo
@@ -220,7 +214,7 @@ python3 -m sglang.launch_server \
 We tested it based on the `IMAGE` dataset with 1920x1080 resolution.
 
 ```bash Command
-python -m sglang.benchmark.serving \
+python -m sglang.benchmark.server_traffic \
     --dataset-name image \
     --backend sglang-oai-chat \
     --host 127.0.0.1 \
@@ -236,7 +230,7 @@ python -m sglang.benchmark.serving \
     --seed 1
 ```
 
-### Qwen3.6-27B 1P IN64K OUT1K PREFIX90 50ms
+### Qwen3.6-27B 1Card IN64K OUT1K PREFIX90 50ms
 
 **Model**: Qwen3.6-27B
 
@@ -274,9 +268,6 @@ unset ASCEND_LAUNCH_BLOCKING
 
 source /usr/local/Ascend/ascend-toolkit/set_env.sh
 source /usr/local/Ascend/nnal/atb/set_env.sh
-# Optional vendor op packages.
-source /usr/local/Ascend/ascend-toolkit/latest/opp/vendors/customize/bin/set_env.bash 2>/dev/null || true
-source /usr/local/Ascend/ascend-toolkit/latest/opp/vendors/custom_transformer/bin/set_env.bash 2>/dev/null || true
 
 export ASCEND_USE_FIA=1
 export GDN_ATTN_BACKEND_TRITON=1
@@ -315,13 +306,13 @@ python3 -m sglang.launch_server \
 
 #### Benchmark
 
-We tested it based on the `generated-shared-prefix` dataset with 90% cache hit (`repeat_rate = 0.9`):
+We tested it based on the `generated-shared-prefix` dataset with 90% cache hit:
 `--gsp-system-prompt-len 57600` = `int(64000 * 0.9)` is the shared prefix portion.
 `--gsp-question-len 6399` = `int(64000 * (1 - 0.9))` is the unique per-request suffix.
 `--gsp-num-groups 1` keeps all requests in one prefix group for maximum cache reuse.
 
 ```bash Command
-python -m sglang.benchmark.serving \
+python -m sglang.benchmark.server_traffic \
     --dataset-name generated-shared-prefix \
     --backend sglang \
     --host 127.0.0.1 \
@@ -338,7 +329,7 @@ python -m sglang.benchmark.serving \
     --warmup-requests 1
 ```
 
-### Qwen3.6-27B W8A8 1P IN3K5 OUT1K5 50ms
+### Qwen3.6-27B W8A8 1Card IN3K5 OUT1K5 50ms
 
 **Model**: Qwen3.6-27B
 
@@ -376,9 +367,6 @@ unset ASCEND_LAUNCH_BLOCKING
 
 source /usr/local/Ascend/ascend-toolkit/set_env.sh
 source /usr/local/Ascend/nnal/atb/set_env.sh
-# Optional vendor op packages.
-source /usr/local/Ascend/ascend-toolkit/latest/opp/vendors/customize/bin/set_env.bash 2>/dev/null || true
-source /usr/local/Ascend/ascend-toolkit/latest/opp/vendors/custom_transformer/bin/set_env.bash 2>/dev/null || true
 
 export ASCEND_USE_FIA=1
 export GLOO_SOCKET_IFNAME=lo
@@ -424,7 +412,7 @@ python3 -m sglang.launch_server \
 We tested it based on the `RANDOM` dataset.
 
 ```bash Command
-python -m sglang.benchmark.serving \
+python -m sglang.benchmark.server_traffic \
     --dataset-name random \
     --backend sglang \
     --host 127.0.0.1 \
@@ -437,7 +425,7 @@ python -m sglang.benchmark.serving \
     --seed 1
 ```
 
-### Qwen3.6-27B W8A8 1P IN64K OUT1K 50ms
+### Qwen3.6-27B W8A8 1Card IN64K OUT1K 50ms
 
 **Model**: Qwen3.6-27B
 
@@ -475,9 +463,6 @@ unset ASCEND_LAUNCH_BLOCKING
 
 source /usr/local/Ascend/ascend-toolkit/set_env.sh
 source /usr/local/Ascend/nnal/atb/set_env.sh
-# Optional vendor op packages.
-source /usr/local/Ascend/ascend-toolkit/latest/opp/vendors/customize/bin/set_env.bash 2>/dev/null || true
-source /usr/local/Ascend/ascend-toolkit/latest/opp/vendors/custom_transformer/bin/set_env.bash 2>/dev/null || true
 
 export GLOO_SOCKET_IFNAME=lo
 export HCCL_OP_EXPANSION_MODE=AIV
@@ -517,7 +502,7 @@ python3 -m sglang.launch_server \
 We tested it based on the `RANDOM` dataset.
 
 ```bash Command
-python -m sglang.benchmark.serving \
+python -m sglang.benchmark.server_traffic \
     --dataset-name random \
     --backend sglang \
     --host 127.0.0.1 \
@@ -529,7 +514,7 @@ python -m sglang.benchmark.serving \
     --random-range-ratio 1
 ```
 
-### Qwen3.6-27B W8A8 2P IN128K OUT1K 50ms
+### Qwen3.6-27B W8A8 2Cards IN128K OUT1K 50ms
 
 **Model**: Qwen3.6-27B
 
@@ -567,9 +552,6 @@ unset ASCEND_LAUNCH_BLOCKING
 
 source /usr/local/Ascend/ascend-toolkit/set_env.sh
 source /usr/local/Ascend/nnal/atb/set_env.sh
-# Optional vendor op packages.
-source /usr/local/Ascend/ascend-toolkit/latest/opp/vendors/customize/bin/set_env.bash 2>/dev/null || true
-source /usr/local/Ascend/ascend-toolkit/latest/opp/vendors/custom_transformer/bin/set_env.bash 2>/dev/null || true
 
 export ASCEND_USE_FIA=1
 export GLOO_SOCKET_IFNAME=lo
@@ -611,7 +593,7 @@ python3 -m sglang.launch_server \
 We tested it based on the `RANDOM` dataset.
 
 ```bash Command
-python -m sglang.benchmark.serving \
+python -m sglang.benchmark.server_traffic \
     --dataset-name random \
     --backend sglang \
     --host 127.0.0.1 \
@@ -624,7 +606,7 @@ python -m sglang.benchmark.serving \
     --seed 1
 ```
 
-### Qwen3.6-27B W8A8 2P IN16K OUT1K 50ms
+### Qwen3.6-27B W8A8 2Cards IN16K OUT1K 50ms
 
 **Model**: Qwen3.6-27B
 
@@ -662,9 +644,6 @@ unset ASCEND_LAUNCH_BLOCKING
 
 source /usr/local/Ascend/ascend-toolkit/set_env.sh
 source /usr/local/Ascend/nnal/atb/set_env.sh
-# Optional vendor op packages.
-source /usr/local/Ascend/ascend-toolkit/latest/opp/vendors/customize/bin/set_env.bash 2>/dev/null || true
-source /usr/local/Ascend/ascend-toolkit/latest/opp/vendors/custom_transformer/bin/set_env.bash 2>/dev/null || true
 
 export ASCEND_USE_FIA=1
 export GDN_ATTN_BACKEND_TRITON=1
@@ -708,7 +687,7 @@ python3 -m sglang.launch_server \
 We tested it based on the `RANDOM` dataset.
 
 ```bash Command
-python -m sglang.benchmark.serving \
+python -m sglang.benchmark.server_traffic \
     --dataset-name random \
     --backend sglang \
     --host 127.0.0.1 \
