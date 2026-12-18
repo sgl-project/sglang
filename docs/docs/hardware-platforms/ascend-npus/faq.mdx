@@ -603,3 +603,273 @@ main as of 2026-11-30 completed after installing `python3-dev`, with the
 produced wheel passing its torch-library check. If you use a non-system Python (venv/conda), install the dev
 headers for that exact interpreter instead (a conda `python=3.11` ships its
 own headers, while the system `python3-dev` does not help a 3.11 venv).
+
+## 15. How to check the installed CANN, driver, torch_npu, and sgl-kernel-npu versions
+
+### Solution
+
+Collect the versions before reporting an NPU issue; most startup and accuracy
+problems on Ascend are caused by mixing packages from different CANN releases.
+
+```bash
+# CANN toolkit and driver (paths are for the default installation prefix)
+cat /usr/local/Ascend/ascend-toolkit/latest/version.cfg 2>/dev/null || true
+cat /usr/local/Ascend/driver/version.info 2>/dev/null || true
+
+# PyTorch / torch_npu and the visible devices
+python3 -c "import torch, torch_npu; print('torch', torch.__version__); print('torch_npu', torch_npu.__version__); print('devices', torch.npu.device_count())"
+
+# Device and firmware information
+npu-smi info
+
+# sgl-kernel-npu and SGLang packages
+python3 -m pip list | grep -iE 'sglang|sgl[-_]kernel|torch[-_]npu'
+```
+
+Make sure the Python environment, CANN toolkit, and `torch_npu` wheel belong to
+the same release line, and mention all of the output above when opening an
+issue.
+
+## 16. `ImportError: libascendcl.so: cannot open shared object file` when importing torch_npu
+
+### Error message
+
+```text
+ImportError: libascendcl.so: cannot open shared object file: No such file or directory
+```
+
+### Cause
+
+The CANN environment script was not sourced in the current shell (or in the
+container entrypoint), so the dynamic loader cannot find the Ascend runtime
+libraries.
+
+### Solution
+
+Source the matching CANN `set_env.sh` before starting Python or SGLang:
+
+```bash
+source /usr/local/Ascend/ascend-toolkit/set_env.sh
+python3 -c "import torch, torch_npu; print(torch_npu.__version__)"
+```
+
+If you use a non-default CANN installation prefix, source the `set_env.sh`
+under that prefix instead. Verify with `echo $ASCEND_HOME_PATH` and
+`ldd $(python3 -c "import torch_npu, os; print(os.path.join(os.path.dirname(torch_npu.__file__), 'lib', 'libtorch_npu.so'))") | grep 'not found'`
+that no Ascend libraries are missing.
+
+## 17. `npu-smi info` works, but PyTorch reports zero NPU devices
+
+### Cause
+
+The container or shell does not expose the device nodes, or
+`ASCEND_RT_VISIBLE_DEVICES` / `ASCEND_VISIBLE_DEVICES` is set to an invalid or
+empty list. In some containers the `--device` flags are also missing.
+
+### Solution
+
+1. Confirm the devices exist on the host and inside the container:
+
+   ```bash
+   ls -l /dev/davinci* /dev/davinci_manager /dev/devmm_svm /dev/hisi_hdc
+   npu-smi info
+   ```
+
+2. Check the visibility variables and make sure they only reference existing
+   device IDs:
+
+   ```bash
+   echo "ASCEND_RT_VISIBLE_DEVICES=${ASCEND_RT_VISIBLE_DEVICES:-<unset>}"
+   export ASCEND_RT_VISIBLE_DEVICES=0
+   python3 -c "import torch, torch_npu; print(torch.npu.device_count(), torch.npu.is_available())"
+   ```
+
+3. When starting a container, pass the required device nodes and the Ascend
+   runtime volumes from the official Ascend container instructions; starting a
+   container without them will make `torch.npu` see no devices.
+
+## 18. HCCL or GLOO timeout when starting a multi-node / multi-rank server
+
+### Error message
+
+```text
+RuntimeError: HCCL error ... connection timeout
+```
+
+or a GLOO timeout while waiting for the distributed store.
+
+### Cause
+
+The distributed process group bound to the wrong network interface (for
+example a docker bridge or a management NIC that cannot reach the other
+nodes), or a firewall blocks the HCCL/GLOO ports.
+
+### Solution
+
+1. Find the data-plane interface that can reach the other node
+   (`ip -brief addr`), then export it before launching every rank:
+
+   ```bash
+   export HCCL_SOCKET_IFNAME=eth0        # replace with the actual data-plane NIC
+   export GLOO_SOCKET_IFNAME=eth0
+   export HCCL_CONNECT_TIMEOUT=1200      # seconds, optional for slow fabrics
+   ```
+
+2. Make sure `--dist-init-addr` (or the equivalent `--host`/`--port`) points to
+   a reachable IP of rank 0, and that the same `--nnodes`, `--node-rank`, and
+   `--dist-init-addr` are passed on all nodes.
+
+3. Check that the HCCL/GLOO ports are open between nodes. Run a small
+   `torch.distributed` all-reduce first to isolate the network from SGLang.
+
+## 19. `Address already in use` when starting the server or distributed init
+
+### Error message
+
+```text
+OSError: [Errno 98] Address already in use
+```
+
+### Cause
+
+A previous SGLang process is still running, or the HTTP port / distributed
+init port is occupied by another process on the same host.
+
+### Solution
+
+```bash
+# Find the process listening on the HTTP port (default 30000)
+ss -ltnp | grep 30000 || lsof -i :30000
+
+# Stop the old process (verify the PID first)
+kill <PID>
+
+# Or start on another HTTP port
+python3 -m sglang.launch_server ... --port 30001
+```
+
+For multi-node launches, also make sure the `--dist-init-addr` port is not
+reused by another job on rank 0. In containers, confirm the old container was
+not left running with the same published port.
+
+## 20. `ModuleNotFoundError: No module named 'sgl_kernel_npu'` after upgrading SGLang
+
+### Cause
+
+SGLang imports `sgl_kernel_npu` on Ascend for NPU-specific kernels, but the
+package is either not installed in the active Python environment or was built
+for a different `torch`/`torch_npu`/Python combination.
+
+### Solution
+
+Install `sgl-kernel-npu` into the same environment that runs SGLang, using the
+architecture flag that matches the target device (A2/A3 vs. A5-class devices),
+then verify the import:
+
+```bash
+python3 -c "import sgl_kernel_npu; print(sgl_kernel_npu.__file__)"
+```
+
+If the import works in a new shell but not in the service environment, check
+that the service uses the same Python (`which python3`, `python3 -m pip show sgl-kernel-npu`).
+Do not mix a wheel built for a different CANN or `torch_npu` version; rebuild
+it against the current environment when upgrading CANN.
+
+## 21. Running SGLang with a local model in an offline environment
+
+### Cause
+
+On machines without internet access, `from_pretrained` tries to reach
+Hugging Face and fails during startup or tokenizer loading.
+
+### Solution
+
+1. Download the model and tokenizer on a machine with network access and copy
+   the whole directory (including `config.json`, tokenizer files, and weights)
+   to the NPU server.
+2. Point SGLang to the local directory with `--model-path /path/to/model`, and
+   disable Hugging Face network calls:
+
+   ```bash
+   export HF_HUB_OFFLINE=1
+   export TRANSFORMERS_OFFLINE=1
+   python3 -m sglang.launch_server --model-path /path/to/model --device npu ...
+   ```
+
+3. If the model uses custom modeling code, add `--trust-remote-code` only when
+   you have reviewed the repository files. Verify the path is readable by the
+   user running the container.
+
+## 22. Out-of-NPU-memory or KV-cache allocation failure during startup or long-context serving
+
+### Error message
+
+```text
+RuntimeError: NPU out of memory
+```
+
+or the server exits while allocating the KV cache for a long context.
+
+### Solution
+
+Reduce peak memory with explicit SGLang limits instead of relying on default
+heuristics:
+
+```bash
+python3 -m sglang.launch_server --model-path <model> --device npu \
+  --mem-fraction-static 0.80 \
+  --max-total-tokens 32768 \
+  --chunked-prefill-size 8192 \
+  --max-running-requests 16
+```
+
+Start by lowering `--mem-fraction-static` (for example from 0.85 to 0.75–0.80),
+then cap `--max-total-tokens` or `--max-running-requests` if long prompts still
+trigger OOM. Check `npu-smi info` first to make sure no unrelated process is
+holding device memory. If the model itself does not fit, use a smaller
+precision or tensor-parallel size supported by the model.
+
+## 23. High CPU usage / slow host-side preprocessing with many ranks
+
+### Cause
+
+Every TP/DP rank starts its own OpenMP and tokenizer thread pools, which can
+oversubscribe the host CPU on multi-card servers and slow down request
+scheduling.
+
+### Solution
+
+Limit host thread pools before launching all ranks, for example:
+
+```bash
+export OMP_NUM_THREADS=1
+export MKL_NUM_THREADS=1
+export TOKENIZERS_PARALLELISM=false
+```
+
+You can also cap the number of data-loader workers and client-side concurrency
+if the bottleneck is request preprocessing. Increase these values back only
+after checking CPU utilization (`top`/`htop`) and confirming the NPU is the
+actual bottleneck.
+
+## 24. How to collect Ascend logs for a bug report
+
+### Solution
+
+Reproduce the failure with Ascend logging enabled and attach the collected
+directory to the issue:
+
+```bash
+export ASCEND_SLOG_PRINT_TO_STDOUT=1       # also print logs to stdout/terminal
+export ASCEND_GLOBAL_LOG_LEVEL=3           # ERROR level; use 1 for INFO when debugging
+export ASCEND_PROCESS_LOG_PATH=/tmp/ascend_logs
+mkdir -p "$ASCEND_PROCESS_LOG_PATH"
+# run the failing command, then collect logs
+tar -czf ascend_logs_$(date +%Y%m%d_%H%M%S).tar.gz -C "$ASCEND_PROCESS_LOG_PATH" .
+```
+
+Without `ASCEND_PROCESS_LOG_PATH`, plogs are usually under
+`~/ascend/log/debug/plog` (or `/root/ascend/log/debug/plog` for root). Include
+the full SGLang command line, the version output from FAQ #15, `npu-smi info`,
+the relevant plog files, and the timestamp of the failure. Remove model paths
+or tokens before posting logs publicly.
