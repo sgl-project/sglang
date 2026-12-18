@@ -47,7 +47,7 @@ from sglang.srt.layers.dp_attention import (
     get_local_dp_buffer,
     is_dp_attention_enabled,
 )
-from sglang.srt.layers.layer_boundary.exit import select_dp_return
+from sglang.srt.layers.layer_boundary.exit import select_moe_dp_return
 from sglang.srt.layers.layernorm import RMSNorm
 from sglang.srt.layers.linear import (
     ColumnParallelLinear,
@@ -64,7 +64,6 @@ from sglang.srt.layers.moe.utils import (
     current_moe_backends,
     get_moe_a2a_backend,
     get_moe_runner_backend,
-    should_use_dp_reduce_scatterv,
 )
 from sglang.srt.layers.quantization import QuantizationConfig
 from sglang.srt.layers.radix_attention import RadixAttention
@@ -610,22 +609,9 @@ def _return_dp_latent(
     forward_batch: ForwardBatch,
     boundary_reduction: str,
 ) -> None:
-    """Sum the partial latent over the TP group and hand each DP rank its rows.
-
-    The reduce-scatter is the one the stage boundary selects for this batch
-    (equal split or variable split over the per-rank row counts); when it
-    selects none, reduce fully and take this rank's rows. Idle ranks (0 rows)
-    join the collective all the same.
-    """
+    """Reduce the partial latent over TP into this rank's rows; idle ranks must call it too."""
     parallel = get_parallel()
-    reduce_scatterv = boundary_reduction in ("rsv", "rs+rsv")
-    dp_return = select_dp_return(
-        forward_batch,
-        may_reduce_scatter=boundary_reduction in ("rs", "rs+rsv")
-        and parallel.tp_size == parallel.attn_dp_size,
-        may_reduce_scatterv=reduce_scatterv,
-        reduce_scatterv=reduce_scatterv and should_use_dp_reduce_scatterv(),
-    )
+    dp_return = select_moe_dp_return(forward_batch, boundary_reduction)
     if dp_return is not None:
         dp_return(local, partial, forward_batch)
     else:

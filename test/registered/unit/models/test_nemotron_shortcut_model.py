@@ -16,6 +16,9 @@ from sglang.test.test_utils import CustomTestCase, maybe_stub_sgl_kernel
 
 maybe_stub_sgl_kernel()
 
+from sglang.srt.arg_groups.boundary_reduction import (  # noqa: E402
+    model_boundary_reduction,
+)
 from sglang.srt.configs import all_configs  # noqa: E402,F401  registers the layout
 from sglang.srt.configs.linear_attn_model_registry import (  # noqa: E402
     get_linear_attn_config,
@@ -29,9 +32,6 @@ from sglang.srt.configs.nemotron_shortcut import (  # noqa: E402
 )
 from sglang.srt.layers.attention.linear.gdp_backend import (  # noqa: E402
     build_gdp_track_plan,
-)
-from sglang.srt.arg_groups.boundary_reduction import (  # noqa: E402
-    model_boundary_reduction,
 )
 from sglang.srt.layers.moe.utils import MoeA2ABackend  # noqa: E402
 from sglang.srt.models.nemotron_shortcut import (  # noqa: E402
@@ -359,8 +359,7 @@ class TestReturnDpLatent(CustomTestCase):
         )
         with (
             patch(f"{_MODEL}.get_parallel", return_value=parallel),
-            patch(f"{_MODEL}.should_use_dp_reduce_scatterv", lambda: True),
-            patch(f"{_MODEL}.select_dp_return", lambda fb, **kw: chosen),
+            patch(f"{_MODEL}.select_moe_dp_return", lambda fb, mode: chosen),
             patch(f"{_MODEL}.dp_scatter", lambda **kw: calls.append("scatter")),
         ):
             _return_dp_latent(torch.zeros(0, 8), torch.zeros(0, 8), None, mode)
@@ -370,39 +369,6 @@ class TestReturnDpLatent(CustomTestCase):
         self.assertEqual(self._run("rsv", "rsv"), ["rsv"])
         self.assertEqual(self._run("rs", "rs"), ["rs"])
         self.assertEqual(self._run("rs", None), ["ar", "scatter"])
-
-    def test_flag_value_maps_to_selector_arguments(self):
-        seen = {}
-
-        def selector(fb, **kw):
-            seen.update(kw)
-
-        parallel = _parallel(
-            attn_tp_size=1,
-            attn_dp_size=4,
-            tp_group=SimpleNamespace(all_reduce=lambda t: t),
-        )
-        for mode, rs, rsv in (
-            ("rs", True, False),
-            ("rsv", False, True),
-            ("rs+rsv", True, True),
-        ):
-            with (
-                self.subTest(mode=mode),
-                patch(f"{_MODEL}.get_parallel", return_value=parallel),
-                patch(f"{_MODEL}.should_use_dp_reduce_scatterv", lambda: True),
-                patch(f"{_MODEL}.select_dp_return", selector),
-                patch(f"{_MODEL}.dp_scatter", lambda **kw: None),
-            ):
-                _return_dp_latent(torch.zeros(0, 8), torch.zeros(0, 8), None, mode)
-            self.assertEqual(
-                (
-                    seen["may_reduce_scatter"],
-                    seen["may_reduce_scatterv"],
-                    seen["reduce_scatterv"],
-                ),
-                (rs, rsv, rsv),
-            )
 
 
 class TestDpMoeReduceScatter(CustomTestCase):

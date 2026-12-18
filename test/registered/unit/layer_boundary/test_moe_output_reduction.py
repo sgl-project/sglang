@@ -139,6 +139,7 @@ class TestReplicatedMoeOutput(CustomTestCase):
 class TestModelsWithExplicitDpCompletion(CustomTestCase):
     def test_direct_dp_exits_publish_their_selected_sum(self):
         from sglang.srt.layers import dp_attention
+        from sglang.srt.layers.layer_boundary import exit as boundary_exit
         from sglang.srt.layers.layer_boundary import ops
         from sglang.srt.layers.layer_boundary.layout import Layout, SumGroup, TokenAxis
         from sglang.srt.layers.layer_boundary.residual.add_norm import PLAIN_ADD
@@ -212,7 +213,7 @@ class TestModelsWithExplicitDpCompletion(CustomTestCase):
                                 moe_transport, "is_cp_active", return_value=False
                             ),
                             patch.object(
-                                moe_transport,
+                                boundary_exit,
                                 "should_use_dp_reduce_scatterv",
                                 return_value=use_rsv,
                             ),
