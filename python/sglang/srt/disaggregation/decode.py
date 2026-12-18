@@ -486,8 +486,8 @@ class HybridMambaDecodeReqToTokenPool(HybridReqToTokenPool):
         )
 
     def clear(self):
+        self.state.clear()
         self.free_slots = list(range(1, self._alloc_size))
-        self.state.slots.clear()
 
 
 @dataclass
