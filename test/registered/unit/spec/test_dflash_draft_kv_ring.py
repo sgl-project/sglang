@@ -83,7 +83,7 @@ class TestResolveDraftKVRing(CustomTestCase):
                 self.assertTrue(self._resolve(args))
 
     def test_on_under_pd(self):
-        for backend in ("mooncake", "nixl"):
+        for backend in ("mooncake", "nixl", "mori"):
             with self.subTest(backend=backend), _switch():
                 args = _args(
                     disaggregation_mode="decode",
@@ -93,9 +93,6 @@ class TestResolveDraftKVRing(CustomTestCase):
 
     def test_rejected_by_launch_flags_without_loading_the_draft(self):
         cases = {
-            "prefill over mori": _args(
-                disaggregation_mode="prefill", disaggregation_transfer_backend="mori"
-            ),
             "decode host receive": _args(
                 disaggregation_mode="decode",
                 disaggregation_decode_host_receive_threshold=0.5,
@@ -178,6 +175,9 @@ class TestResolveMHADraftKVRing(CustomTestCase):
             "attn cp": _mha_args(attn_cp_size=2),
             "dp attention": _mha_args(attn_dp_size=2),
             "draft window": _mha_args(speculative_draft_window_size=512),
+            "pd over mori": _mha_args(
+                disaggregation_mode="decode", disaggregation_transfer_backend="mori"
+            ),
         }
         for name, args in cases.items():
             with self.subTest(name), _switch():
