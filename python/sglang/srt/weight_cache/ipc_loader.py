@@ -19,7 +19,7 @@ import msgspec
 import torch
 import torch.nn as nn
 
-from sglang.srt.configs.load_config import LoadConfig
+from sglang.srt.configs.load_config import LoadConfig, LoadFormat
 from sglang.srt.model_loader.loader import (
     BaseModelLoader,
     _initialize_model,
@@ -118,7 +118,7 @@ class WeightCacheModelLoader(BaseModelLoader):
 
         In daemon mode, raises RuntimeError if the daemon is unavailable
         (fallback to disk loading would cause OOM on shared GPUs).
-        In client mode, falls back to DefaultModelLoader.
+        In client mode, falls back to disk loading.
         """
         self.preloaded_weights_bytes = 0
         tic = time.perf_counter()
@@ -691,9 +691,8 @@ class WeightCacheModelLoader(BaseModelLoader):
             sock.close()
 
     def _fallback_load(self, model_config, device_config) -> nn.Module:
-        """Fall back to DefaultModelLoader for disk-based loading."""
-        from sglang.srt.configs.load_config import LoadConfig
-        from sglang.srt.model_loader.loader import DefaultModelLoader
+        """Restore the requested disk loader after a client cache miss."""
+        from sglang.srt.model_loader.loader import DefaultModelLoader, get_model_loader
 
         fallback_config = LoadConfig(
             load_format=self._fallback_load_format,
@@ -702,8 +701,15 @@ class WeightCacheModelLoader(BaseModelLoader):
             tp_rank=self.load_config.tp_rank,
             load_group=self.load_config.load_group,
         )
-        loader_cls = self._fallback_loader_cls or DefaultModelLoader
-        fallback = loader_cls(fallback_config)
+        if self._fallback_loader_cls is not None:
+            fallback = self._fallback_loader_cls(fallback_config)
+        elif fallback_config.load_format in (
+            LoadFormat.SHARDED_STATE,
+            LoadFormat.PRESHARDED,
+        ):
+            fallback = get_model_loader(fallback_config, model_config)
+        else:
+            fallback = DefaultModelLoader(fallback_config)
         return fallback.load_model(
             model_config=model_config, device_config=device_config
         )
