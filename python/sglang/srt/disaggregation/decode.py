@@ -598,7 +598,6 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
         self.pp_rank = parallel.pp_rank
         self.pp_size = parallel.pp_size
         self.num_reserved_decode_tokens = num_reserved_decode_tokens
-        self.transfer_backend = transfer_backend
         # Queue for requests pending pre-allocation
         self.queue = IndexedReqList(
             ListKind.PD_PREALLOC,
@@ -627,9 +626,7 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
                 "SGLANG_DISAGG_STAGING_BUFFER is designed for non-MLA models "
                 "(e.g. GQA, MHA). MLA models should not set this flag."
             )
-        self.kv_manager = self._init_kv_manager()
-        if self.enable_staging:
-            self.transfer_queue._init_staging_handler(self.kv_manager)
+        self.start_kv_transport(transfer_backend)
 
         if (
             self.scheduler.tp_worker.is_hybrid_swa
@@ -888,6 +885,12 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
             full_len + self.num_reserved_decode_tokens,
             {name: tokens + window_reserved for name, tokens in windows.items()},
         )
+
+    def start_kv_transport(self, backend: TransferBackend) -> None:
+        self.transfer_backend = backend
+        self.kv_manager = self._init_kv_manager()
+        if self.enable_staging and backend != TransferBackend.FAKE:
+            self.transfer_queue._init_staging_handler(self.kv_manager)
 
     def _init_kv_manager(self) -> CommonKVManager:
         kv_args_class = get_kv_class(self.transfer_backend, KVClassType.KVARGS)
@@ -4128,7 +4131,11 @@ class DecodeTransferQueue(DecodeHiCacheTransferMixin):
         )
 
     def _unregister_staging_room(self, room: int) -> None:
-        if self.enable_staging and self.staging_handler.is_staging_room(room):
+        if (
+            self.enable_staging
+            and self.staging_handler is not None
+            and self.staging_handler.is_staging_room(room)
+        ):
             self.staging_handler.unregister_decode_req(room)
 
     def _do_release(self, decode_req: DecodeRequest, idx: int) -> None:

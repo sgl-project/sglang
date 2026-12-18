@@ -678,7 +678,6 @@ class PrefillBootstrapQueue:
             page_size=self.scheduler.token_to_kv_pool_allocator.page_size,
             shard_size=self.scheduler.kv_shard_widening,
         )
-        self.transfer_backend = transfer_backend
         # The PP loop runs pp_size + pp_async_batch_depth rounds deep; the poll
         # forwards must stay un-waited that long or they lock the ranks together.
         self.pp_poll_send_window = PPSyncSendWindow(
@@ -710,12 +709,12 @@ class PrefillBootstrapQueue:
                     f"chunked_prefill_size that is a multiple of page_size "
                     f"({page_size}); got {chunked_prefill_size}."
                 )
-            if self.pp_size > 1 and self.transfer_backend != TransferBackend.MOONCAKE:
+            if self.pp_size > 1 and transfer_backend != TransferBackend.MOONCAKE:
                 raise RuntimeError(
                     "SGLANG_DISAGG_STAGING_BUFFER with pp_size > 1 is only "
                     "supported by Mooncake."
                 )
-        self.kv_manager = self._init_kv_manager()
+        self.start_kv_transport(transfer_backend)
         kv_storage_of(
             self.scheduler.req_to_token_pool, self.scheduler.token_to_kv_pool_allocator
         ).set_network_waiter(_send_waiter(self.scheduler))
@@ -728,6 +727,10 @@ class PrefillBootstrapQueue:
             )
         else:
             self.scheduler.kv_checksum_computer = None
+
+    def start_kv_transport(self, backend: TransferBackend) -> None:
+        self.transfer_backend = backend
+        self.kv_manager = self._init_kv_manager()
 
     def _init_kv_manager(self) -> CommonKVManager:
         kv_args_class = get_kv_class(self.transfer_backend, KVClassType.KVARGS)
