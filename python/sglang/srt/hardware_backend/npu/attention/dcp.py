@@ -23,6 +23,12 @@ def is_modelslim_dynamic_int8(proj) -> bool:
     return isinstance(scheme, ModelSlimW8A8Int8) and scheme.is_dynamic
 
 
+def is_modelslim_mxfp8(proj) -> bool:
+    from sglang.srt.layers.quantization.modelslim.schemes import ModelSlimMXFP8Scheme
+
+    return isinstance(getattr(proj, "scheme", None), ModelSlimMXFP8Scheme)
+
+
 def can_replicate_q_with_mla_preprocess(m) -> bool:
     """Check whether MLA preprocessing can use replicated Q for this layer."""
     from sglang.srt.layers.quantization.unquant import UnquantizedLinearMethod
@@ -35,21 +41,33 @@ def can_replicate_q_with_mla_preprocess(m) -> bool:
             q_b.weight.dtype in (torch.bfloat16, torch.float16)
             and qkv_a.weight.dtype == q_b.weight.dtype
         )
+    if is_modelslim_mxfp8(q_b):
+        return is_modelslim_mxfp8(qkv_a)
     return is_modelslim_dynamic_int8(qkv_a) and is_modelslim_dynamic_int8(q_b)
 
 
 def gather_modelslim_q_proj(proj, group) -> torch.nn.Module:
-    """Gather a dynamic INT8 projection and its per-output-channel scales."""
+    """Gather a ModelSlim projection and its quantization scales."""
     from sglang.srt.hardware_backend.npu.utils import npu_format_cast
+
+    replica = torch.nn.Module()
+    replica.input_size = proj.input_size
+    replica.scheme = proj.scheme
+    replica.quant_method = proj.quant_method
+    if is_modelslim_mxfp8(proj):
+        # Gather output rows as bytes, then restore the transposed matmul views.
+        weight = proj.weight.data.T.view(torch.uint8)
+        scale = proj.weight_scale_inv.data.transpose(0, 1)
+        weight = group.all_gather(weight, dim=0).view(proj.weight.dtype).T
+        scale = group.all_gather(scale, dim=0).transpose(0, 1)
+        replica.register_buffer("weight", weight, persistent=False)
+        replica.register_buffer("weight_scale_inv", scale, persistent=False)
+        return replica
 
     # ProcessGroupHCCL restores ND before gathering the [in, out] weights.
     # clone() clears the 3-D storage descriptor left by the gather's reshape.
     weight = group.all_gather(proj.weight.data, dim=1).clone()
     scale = group.all_gather(proj.weight_scale.data, dim=0)
-    replica = torch.nn.Module()
-    replica.input_size = proj.input_size
-    replica.scheme = proj.scheme
-    replica.quant_method = proj.quant_method
     replica.register_buffer("weight", npu_format_cast(weight), persistent=False)
     replica.register_buffer("weight_scale", scale, persistent=False)
     # Only the scale can alias its shard. QuantMatmulWeightNz rejects column

@@ -216,6 +216,41 @@ class TestNpuDcpReplicatedQ(CustomTestCase):
         self.assertEqual(self.layer.w_kc.data_ptr(), kc.data_ptr())
         torch.testing.assert_close(self.layer.w_kc_qrep, torch.cat([kc + 32, kc]))
 
+    def test_modelslim_mxfp8_preserves_weight_and_paired_scale_layout(self):
+        from sglang.srt.layers.quantization.modelslim.schemes import (
+            ModelSlimMXFP8Scheme,
+        )
+
+        self.hf_config.index_topk = 2048
+        self.layer.fused_qkv_a_proj_with_mqa = SimpleNamespace(scheme=self.proj.scheme)
+        weight = torch.arange(6 * 128).to(torch.uint8).view(6, 128)
+        scale = torch.arange(24, dtype=torch.uint8).view(6, 4)
+        self.proj.input_size = 128
+        self.proj.scheme = ModelSlimMXFP8Scheme()
+        self.proj.weight = weight.view(torch.float8_e4m3fn)
+        self.proj.weight_scale = scale
+        self.proj.scheme.process_weights_after_loading(self.proj)
+
+        self._prepare(mlapo=True)
+        self.group.all_gather.assert_not_called()
+        self.layer.fused_qkv_a_proj_with_mqa.scheme = self.proj.scheme
+        for mlapo in (False, True):
+            with self.subTest(mlapo=mlapo):
+                self.layer.q_b_proj_qrep = None
+                self._prepare(mlapo=mlapo)
+                replica = self.layer.q_b_proj_qrep
+                self.assertEqual(replica.weight.dtype, torch.float8_e4m3fn)
+                torch.testing.assert_close(
+                    replica.weight.view(torch.uint8),
+                    torch.cat([weight, weight + 32]).T,
+                    check_stride=True,
+                )
+                torch.testing.assert_close(
+                    replica.weight_scale_inv,
+                    torch.cat([scale, scale + 32]).view(12, 2, 2).transpose(0, 1),
+                    check_stride=True,
+                )
+
     def test_mla_preprocess_dynamic_int8_requires_matching_projections(self):
         self.hf_config.index_topk = 2048
         self.layer.fused_qkv_a_proj_with_mqa = SimpleNamespace(scheme=None)

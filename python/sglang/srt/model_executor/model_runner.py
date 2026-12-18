@@ -1506,7 +1506,10 @@ class ModelRunner:
             elif _is_block_fp8(qp):
                 m.q_b_proj_qrep = _gather_block_fp8_linear(qp, dcp_group)
             elif _is_npu:
-                if not npu_dcp.is_modelslim_dynamic_int8(qp):
+                if not (
+                    npu_dcp.is_modelslim_dynamic_int8(qp)
+                    or npu_dcp.is_modelslim_mxfp8(qp)
+                ):
                     continue
                 m.q_b_proj_qrep = npu_dcp.gather_modelslim_q_proj(qp, dcp_group)
             else:
