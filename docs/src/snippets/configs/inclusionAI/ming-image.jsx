@@ -25,11 +25,18 @@ export const config = {
       title: "Design checkpoint",
       scope: "base",
       default: "0.1",
+      showWhen: (s) => s.mode !== "layer",
       description:
         "Applies to Design generation and editing. Decomposition always uses Design-Layer 0.2.",
       options: [
         { id: "0.1", label: "Design 0.1" },
-        { id: "0.2", label: "Design 0.2" },
+        {
+          id: "0.2",
+          label: "Design 0.2",
+          soft: true,
+          softReason:
+            "Design 0.2 is validated on H20; the documented H200 recipe is unverified for it.",
+        },
       ],
     },
     {
