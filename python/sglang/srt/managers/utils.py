@@ -175,6 +175,9 @@ class GenerationBatchResult:
     # per row, the accepted tokens it sent (None for a row that left the batch).
     output_emitted: bool = False
     emitted_accept_tokens: Optional[List[Optional[List[int]]]] = None
+    # Row indices whose first prefill token was already streamed before
+    # speculative draft_extend (via emit_early_prefill_output).
+    early_prefill_emitted_rows: Optional[set[int]] = None
 
     # FIXME(lsyin): maybe move to a better place?
     # sync path: forward stream -> output processor

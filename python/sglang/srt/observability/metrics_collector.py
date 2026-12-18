@@ -2327,6 +2327,19 @@ class TokenizerMetricsCollector(_StatLoggerDIMixin):
                 his._buckets[i].inc(num_new_tokens)
                 break
 
+    def observe_inter_token_latency_batch(
+        self,
+        labels: Dict[str, str],
+        total_interval: float,
+        bucket_counts: Dict[int, int],
+    ):
+        """Batched Prometheus ITL update: 1 label lookup + 1 sum update + K bucket updates."""
+        his = self.histogram_inter_token_latency.labels(**labels)
+        his._sum.inc(total_interval)
+        buckets = his._buckets
+        for bucket_idx, count in bucket_counts.items():
+            buckets[bucket_idx].inc(count)
+
     def observe_one_aborted_request(self, labels: Dict[str, str]):
         self.num_aborted_requests_total.labels(**labels).inc(1)
 

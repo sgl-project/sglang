@@ -1328,6 +1328,7 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
                     state_type=st,
                     force_flat=(
                         st in _REPLICATED_STATE_TYPES
+                        or st == StateType.DSA
                         or get_memory().enable_unified_memory
                     ),
                     src_layer_ids=(
@@ -2844,7 +2845,21 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
                 )
                 # Identical on every prefill rank that writes one decode rank: one
                 # region per entry, no head slicing, one elected sender.
-                is_replicated_state = st in _REPLICATED_STATE_TYPES
+                # Non-MLA DSA index-K and MQA (total_kv_head_num == 1) block
+                # scales (e.g. Mistral 5 MQA-DSA) are replicated across
+                # attention-TP ranks as flat per-layer page buffers.
+                is_replicated_state = st in _REPLICATED_STATE_TYPES or (
+                    (
+                        st == StateType.DSA
+                        or (
+                            st == StateType.BLOCK_SCALE
+                            and getattr(self.kv_args, "total_kv_head_num", None) == 1
+                        )
+                    )
+                    and not self.is_mla_backend
+                    and not self.is_hybrid_mla_backend
+                    and not get_parallel().enable_kv_cache_sharding
+                )
                 has_heterogeneous_attn_tp = (
                     target_rank_registration_info is not None
                     and self.attn_tp_size
@@ -3012,7 +3027,9 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
                         # MHA branch would compute zero layers and ship nothing
                         # (same reason as in `send_kvcache`).
                         force_flat=(
-                            is_replicated_state or get_memory().enable_unified_memory
+                            is_replicated_state
+                            or st == StateType.DSA
+                            or get_memory().enable_unified_memory
                         ),
                         src_layer_ids=src_state_layer_ids,
                         dst_layer_ids=dst_state_layer_ids,

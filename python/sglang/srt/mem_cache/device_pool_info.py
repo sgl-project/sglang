@@ -73,6 +73,8 @@ class IndexKeyLayout(Enum):
     # their ue8m0 exponents are the PAGED_FP4_SCALES rows of the same page.
     PAGED_FP4_KEYS = "paged_fp4_keys"
     PAGED_FP4_SCALES = "paged_fp4_scales"
+    # Each buffer row is one page of per-token block-128 FP8 KV scales [P x 4 fp32].
+    PAGED_FP8_KV_SCALES = "paged_fp8_kv_scales"
     # Each buffer row is one key, [num_keys, head_num, head_dim] in the buffer dtype.
     KEY_ROWS = "key_rows"
 
@@ -88,6 +90,8 @@ class IndexKeyLayout(Enum):
             return key_count * 64
         if self is IndexKeyLayout.PAGED_FP4_SCALES:
             return key_count * 4
+        if self is IndexKeyLayout.PAGED_FP8_KV_SCALES:
+            return key_count * 16
         raise ValueError(f"unsupported index key layout {self}")
 
 
@@ -174,7 +178,10 @@ class IndexKeyBufferInfo(msgspec.Struct, frozen=True, kw_only=True):
                 )
 
     def page_views(self) -> tuple[torch.Tensor, ...]:
-        if self.key_layout is IndexKeyLayout.PAGED_FP8_KEYS_WITH_SCALES:
+        if self.key_layout in (
+            IndexKeyLayout.PAGED_FP8_KEYS_WITH_SCALES,
+            IndexKeyLayout.PAGED_FP8_KV_SCALES,
+        ):
             return self.buffers
         return tuple(
             buffer.view(torch.uint8).reshape(-1, self.page_bytes)

@@ -1266,17 +1266,20 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
             raise ValueError(
                 "Transfer backend does not support decode host KV destinations"
             )
-        # Staging buffer setup (only when heterogeneous TP staging is enabled)
-        if self.enable_staging and not self.is_mla_backend:
-            kv_pool_for_heads = self.token_to_kv_pool.layer_router.view(
-                IdSpaceKind.FULL
-            )
+        kv_pool_for_heads = (
+            self.token_to_kv_pool.layer_router.view(IdSpaceKind.FULL)
+            if not self.is_mla_backend
+            else None
+        )
+        if kv_pool_for_heads is not None:
             per_rank_kv_heads = getattr(kv_pool_for_heads, "head_num", 0)
             if per_rank_kv_heads > 0:
                 kv_args.kv_head_num = per_rank_kv_heads
                 kv_args.total_kv_head_num = (
                     self.scheduler.model_config.get_total_num_kv_heads()
                 )
+        # Staging buffer setup (only when heterogeneous TP staging is enabled)
+        if self.enable_staging and kv_pool_for_heads is not None:
             if hasattr(kv_manager, "set_kv_buffer_tensors"):
                 kv_pool = kv_pool_for_heads
                 staging_slots = build_staging_slot_metadata(

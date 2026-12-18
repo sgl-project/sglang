@@ -29,6 +29,7 @@ from sglang.srt.layers.quantization.gptq import (
 )
 from sglang.srt.layers.quantization.humming import HummingConfig
 from sglang.srt.layers.quantization.minimax_m3_nvfp4 import MiniMaxM3Nvfp4Config
+from sglang.srt.layers.quantization.mistral5_quant import Mistral5QuantConfig
 from sglang.srt.layers.quantization.mlx import MlxQuantizationConfig
 from sglang.srt.layers.quantization.modelopt_quant import (
     ModelOptFp4Config,
@@ -105,6 +106,7 @@ if is_cpu() or is_cuda() or _is_gfx95_supported or is_xpu():
     BASE_QUANTIZATION_METHODS.update(
         {
             "mxfp4": Mxfp4Config,
+            "mistral5_mxfp4": Mistral5QuantConfig,
         }
     )
 
@@ -166,6 +168,7 @@ CPU_QUANTIZATION_METHODS = {
     "awq": AWQCPUConfig,
     "gptq": CPUGPTQConfig,
     "mxfp4": Mxfp4Config,
+    "mistral5_mxfp4": Mistral5QuantConfig,
     "auto-round": AutoRoundConfig,
 }
 
