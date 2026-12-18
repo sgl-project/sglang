@@ -29,11 +29,14 @@ from sglang.test.test_utils import CustomTestCase
 
 
 def _moe_scheme(strategy):
-    scheme = moe_module.CompressedTensorsW8A8Fp8MoE.__new__(
-        moe_module.CompressedTensorsW8A8Fp8MoE
+    input_strategy = (
+        QuantizationStrategy.TOKEN
+        if strategy == QuantizationStrategy.CHANNEL
+        else QuantizationStrategy.TENSOR
     )
-    scheme.weight_quant = SimpleNamespace(strategy=strategy)
-    return scheme
+    return moe_module.CompressedTensorsW8A8Fp8MoE(
+        SimpleNamespace(strategy=strategy), SimpleNamespace(strategy=input_strategy)
+    )
 
 
 class TestBatchInvariantPredicate(CustomTestCase):
@@ -111,9 +114,7 @@ class TestChannelExpertsRunner(CustomTestCase):
         with self.assertRaisesRegex(ValueError, "moe-a2a-backend is mori"):
             self._runner(MoeRunnerBackend.AUTO, batch_invariant=True, a2a_none=False)
         # Normal mode keeps both.
-        self.assertEqual(
-            self._runner(MoeRunnerBackend.AITER), MoeRunnerBackend.AITER
-        )
+        self.assertEqual(self._runner(MoeRunnerBackend.AITER), MoeRunnerBackend.AITER)
         self.assertEqual(
             self._runner(MoeRunnerBackend.AUTO, a2a_none=False), MoeRunnerBackend.AITER
         )
@@ -127,11 +128,13 @@ class TestChannelExpertsRunner(CustomTestCase):
 
 class TestChannelLinearDispatch(CustomTestCase):
     def test_batch_invariant_channel_linear_takes_the_triton_gemm(self):
-        scheme = linear_module.CompressedTensorsW8A8Fp8.__new__(
-            linear_module.CompressedTensorsW8A8Fp8
+        scheme = linear_module.CompressedTensorsW8A8Fp8(
+            SimpleNamespace(
+                strategy=QuantizationStrategy.CHANNEL, block_structure=None
+            ),
+            is_static_input_scheme=False,
         )
-        scheme.weight_block_size = None
-        scheme.strategy = QuantizationStrategy.CHANNEL
+        # Set by process_weights_after_loading in deterministic mode on gfx950.
         scheme.batch_invariant_channel = True
         layer = SimpleNamespace(
             weight=torch.empty(8, 4), weight_scale=torch.ones(4, 1), input_scale=None
