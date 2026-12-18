@@ -101,15 +101,134 @@ def compute_row_log_normalizer(
     return row_max, row_log_sum
 
 
+def _can_use_fast_output_logprobs(
+    logits: torch.Tensor,
+    *,
+    enable_deterministic: Optional[bool] = None,
+) -> bool:
+    det = (
+        _deterministic_inference_enabled()
+        if enable_deterministic is None
+        else enable_deterministic
+    )
+    return (
+        logits.device.type == "cuda"
+        and logits.dtype in (torch.float16, torch.bfloat16, torch.float32)
+        and not det
+        and envs.SGLANG_ENABLE_FAST_INPUT_LOGPROBS.get()
+    )
+
+
+def _normalizer_and_topk(
+    logits: torch.Tensor,
+    max_k: int,
+) -> Tuple[
+    Tuple[torch.Tensor, torch.Tensor], Optional[Tuple[torch.Tensor, torch.Tensor]]
+]:
+    if logits.device.type == "cuda" and 0 < max_k <= logits.shape[1]:
+        from sglang.srt.layers.logsumexp import FUSED_TOPK_MAX_K, row_logsumexp_topk
+
+        if max_k <= FUSED_TOPK_MAX_K:
+            row_max, row_log_sum, top_vals, top_idx = row_logsumexp_topk(logits, max_k)
+            return (row_max, row_log_sum), (top_vals, top_idx)
+    return compute_row_log_normalizer(logits), None
+
+
+def _scale_logits_by_temperature(
+    logits: torch.Tensor,
+    temperatures: torch.Tensor,
+    *,
+    inplace: bool,
+) -> torch.Tensor:
+    # Only divide in place when dtype already matches fp32 temperatures.
+    if inplace and logits.dtype == torch.float32:
+        logits.div_(temperatures)
+        return logits
+    return logits / temperatures
+
+
+def _gather_decode_token_ids(
+    logprobs: torch.Tensor,
+    token_ids_logprobs_list: List[Optional[List[int]]],
+    *,
+    log_normalizer: Optional[Tuple[torch.Tensor, torch.Tensor]] = None,
+    clamp_min: Optional[float] = None,
+    no_copy_to_cpu: bool = False,
+):
+    lengths: List[int] = []
+    idxs: List[List[int]] = []
+    non_empty_rows: List[int] = []
+    non_empty_cols: List[List[int]] = []
+    for i, token_ids in enumerate(token_ids_logprobs_list):
+        if not token_ids:
+            lengths.append(0)
+            idxs.append([])
+        else:
+            lengths.append(len(token_ids))
+            idxs.append(token_ids)
+            non_empty_rows.append(i)
+            non_empty_cols.append(token_ids)
+
+    num_ids = sum(lengths)
+    out_dtype = torch.float32 if log_normalizer is not None else logprobs.dtype
+    if num_ids == 0:
+        if no_copy_to_cpu:
+            return [
+                logprobs.new_empty((0,), dtype=out_dtype)
+                for _ in token_ids_logprobs_list
+            ], idxs
+        return [[] for _ in token_ids_logprobs_list], idxs
+
+    device = logprobs.device
+    index = torch.empty(
+        (2, num_ids), dtype=torch.long, pin_memory=is_pin_memory_available(device)
+    )
+    non_empty_lens = [len(c) for c in non_empty_cols]
+    index[0] = torch.tensor(non_empty_rows, dtype=torch.long).repeat_interleave(
+        torch.tensor(non_empty_lens, dtype=torch.long), output_size=num_ids
+    )
+    index[1] = torch.from_numpy(
+        np.fromiter(
+            itertools.chain.from_iterable(non_empty_cols),
+            dtype=np.int64,
+            count=num_ids,
+        )
+    )
+    rows, columns = index.to(device, non_blocking=True).unbind(0)
+    values = logprobs[rows, columns]
+    if log_normalizer is not None:
+        row_max, row_log_sum = log_normalizer
+        values = (values.float() - row_max[rows]) - row_log_sum[rows]
+    if clamp_min is not None:
+        values.clamp_(min=clamp_min)
+    if no_copy_to_cpu:
+        # Separate empty tensors avoid holding views onto the gathered buffer.
+        splits = values.split(lengths)
+        vals = [
+            split if length > 0 else logprobs.new_empty((0,), dtype=out_dtype)
+            for split, length in zip(splits, lengths)
+        ]
+        return vals, idxs
+    flat = values.tolist()
+    ends = itertools.accumulate(lengths)
+    vals = [flat[end - length : end] for length, end in zip(lengths, ends)]
+    return vals, idxs
+
+
 def get_top_logprobs_raw(
     logprobs: torch.Tensor,
     top_logprobs_nums: List[int],
     stage: LogprobStage,
     extend_logprob_pruned_lens_cpu: Optional[List[int]] = None,
     no_copy_to_cpu: bool = False,
+    log_normalizer: Optional[Tuple[torch.Tensor, torch.Tensor]] = None,
+    precomputed_topk: Optional[Tuple[torch.Tensor, torch.Tensor]] = None,
+    clamp_min: Optional[float] = None,
 ):
     max_k = max(top_logprobs_nums)
-    values, indices = logprobs.topk(max_k, dim=-1)
+    values, indices = _top_logprobs(logprobs, max_k, log_normalizer, precomputed_topk)
+    if clamp_min is not None:
+        values.clamp_(min=clamp_min)
     if not no_copy_to_cpu:
         values = values.tolist()
         indices = indices.tolist()
@@ -140,12 +259,18 @@ def get_top_logprobs(
     logprobs: torch.Tensor,
     top_logprobs_nums: List[int],
     no_copy_to_cpu: bool = False,
+    log_normalizer: Optional[Tuple[torch.Tensor, torch.Tensor]] = None,
+    precomputed_topk: Optional[Tuple[torch.Tensor, torch.Tensor]] = None,
+    clamp_min: Optional[float] = None,
 ):
     return get_top_logprobs_raw(
         logprobs,
         top_logprobs_nums,
         stage=LogprobStage.DECODE,
         no_copy_to_cpu=no_copy_to_cpu,
+        log_normalizer=log_normalizer,
+        precomputed_topk=precomputed_topk,
+        clamp_min=clamp_min,
     )
 
 
@@ -155,54 +280,57 @@ def get_token_ids_logprobs_raw(
     stage: LogprobStage,
     extend_logprob_pruned_lens_cpu: Optional[List[int]] = None,
     no_copy_to_cpu: bool = False,
+    log_normalizer: Optional[Tuple[torch.Tensor, torch.Tensor]] = None,
+    clamp_min: Optional[float] = None,
 ):
+    if stage == LogprobStage.DECODE:
+        return _gather_decode_token_ids(
+            logprobs,
+            token_ids_logprobs_list,
+            log_normalizer=log_normalizer,
+            clamp_min=clamp_min,
+            no_copy_to_cpu=no_copy_to_cpu,
+        )
     vals, idxs = [], []
     pin_memory = is_pin_memory_available(logprobs.device)
-    if stage == LogprobStage.DECODE:
-        for i, token_ids in enumerate(token_ids_logprobs_list):
-            if token_ids is None:
-                # The CPU copy expects a tensor in every entry under no_copy_to_cpu.
-                # A new empty one does not keep the full logprobs alive like a view.
-                row = logprobs.new_empty((0,))
-                token_ids = []
-            else:
-                token_ids_tensor = torch.tensor(
-                    token_ids, dtype=torch.long, pin_memory=pin_memory
-                ).to(logprobs.device, non_blocking=True)
-                row = logprobs[i, token_ids_tensor]
-            vals.append(row if no_copy_to_cpu else row.tolist())
-            idxs.append(token_ids)
-    else:  # prefill
-        pt = 0
-        for i, (token_ids, pruned_len) in enumerate(
-            zip(token_ids_logprobs_list, extend_logprob_pruned_lens_cpu)
-        ):
-            if pruned_len <= 0:
-                vals.append([])
-                idxs.append([])
-                continue
-            if token_ids is None:
-                # The sequence's rows still occupy logprobs; step over them.
-                vals.append([])
-                idxs.append([])
-                pt += pruned_len
-                continue
-            token_ids_tensor = torch.tensor(
-                token_ids, dtype=torch.long, pin_memory=pin_memory
-            ).to(logprobs.device, non_blocking=True)
-            pos_logprobs = logprobs[pt : pt + pruned_len, token_ids_tensor]
-            vals.append(pos_logprobs if no_copy_to_cpu else pos_logprobs.tolist())
-            idxs.append([token_ids for _ in range(pruned_len)])
+    pt = 0
+    for i, (token_ids, pruned_len) in enumerate(
+        zip(token_ids_logprobs_list, extend_logprob_pruned_lens_cpu)
+    ):
+        if pruned_len <= 0:
+            vals.append([])
+            idxs.append([])
+            continue
+        if token_ids is None:
+            # The sequence's rows still occupy logprobs; step over them.
+            vals.append([])
+            idxs.append([])
             pt += pruned_len
+            continue
+        token_ids_tensor = torch.tensor(
+            token_ids, dtype=torch.long, pin_memory=pin_memory
+        ).to(logprobs.device, non_blocking=True)
+        pos_logprobs = logprobs[pt : pt + pruned_len, token_ids_tensor]
+        vals.append(pos_logprobs if no_copy_to_cpu else pos_logprobs.tolist())
+        idxs.append([token_ids for _ in range(pruned_len)])
+        pt += pruned_len
     return vals, idxs
 
 
-def get_token_ids_logprobs(logprobs, token_ids_logprobs, no_copy_to_cpu=False):
+def get_token_ids_logprobs(
+    logprobs,
+    token_ids_logprobs,
+    no_copy_to_cpu=False,
+    log_normalizer: Optional[Tuple[torch.Tensor, torch.Tensor]] = None,
+    clamp_min: Optional[float] = None,
+):
     return get_token_ids_logprobs_raw(
         logprobs,
         token_ids_logprobs,
         stage=LogprobStage.DECODE,
         no_copy_to_cpu=no_copy_to_cpu,
+        log_normalizer=log_normalizer,
+        clamp_min=clamp_min,
     )
 
 
@@ -478,42 +606,75 @@ def compute_spec_logprobs(
     gathered_logits: torch.Tensor,
     accept_tokens: torch.Tensor,
     width: int,
+    *,
+    inplace: bool = False,
 ):
     """The logprobs of a verify's accepted tokens, into ``logits_output``:
     ``gathered_logits`` [bs * width, vocab] holds the logits row of each
     token in ``accept_tokens`` [bs * width]."""
     bs = len(batch.seq_lens)
-
-    if (
-        batch.sampling_info.facts.all_greedy
+    facts = batch.sampling_info.facts
+    need_temp = not (
+        facts.all_greedy
         or envs.SGLANG_RETURN_ORIGINAL_LOGPROB.get()
-    ):
-        gathered_logprobs = torch.nn.functional.log_softmax(gathered_logits, dim=-1)
-    else:
-        temperatures = torch.repeat_interleave(
-            batch.sampling_info.temperatures,
-            width,
-            dim=0,
-        )
-        gathered_logprobs = torch.nn.functional.log_softmax(
-            gathered_logits / temperatures, dim=-1
-        )
-    gathered_logprobs.clamp_(min=torch.finfo(gathered_logprobs.dtype).min)
-
-    logits_output.next_token_logprobs = gathered_logprobs.gather(
-        1, accept_tokens.long().view(-1, 1)
-    ).view(bs, width)
+        or facts.all_unit_temperature
+    )
 
     top_k = batch.top_logprobs_nums[0] if batch.top_logprobs_nums else 0
-    if top_k > 0 and all(x == top_k for x in batch.top_logprobs_nums):
+    uniform_top = top_k > 0 and all(x == top_k for x in batch.top_logprobs_nums)
+    any_top = uniform_top or (
+        bool(batch.top_logprobs_nums) and any(x > 0 for x in batch.top_logprobs_nums)
+    )
+    max_k = top_k if uniform_top else (max(batch.top_logprobs_nums) if any_top else 0)
+
+    if _can_use_fast_output_logprobs(gathered_logits):
+        source = gathered_logits
+        if need_temp:
+            temperatures = torch.repeat_interleave(
+                batch.sampling_info.temperatures, width, dim=0
+            )
+            source = _scale_logits_by_temperature(
+                gathered_logits, temperatures, inplace=inplace
+            )
+        log_normalizer, precomputed_topk = _normalizer_and_topk(source, max_k)
+        row_max, row_log_sum = log_normalizer
+        clamp_min = torch.finfo(torch.float32).min
+        raw_selected = source.gather(1, accept_tokens.long().view(-1, 1)).squeeze(1)
+        logits_output.next_token_logprobs = (
+            ((raw_selected.float() - row_max) - row_log_sum)
+            .clamp_(min=clamp_min)
+            .view(bs, width)
+        )
+    else:
+        if need_temp:
+            temperatures = torch.repeat_interleave(
+                batch.sampling_info.temperatures, width, dim=0
+            )
+            source = torch.nn.functional.log_softmax(
+                gathered_logits / temperatures, dim=-1
+            )
+        else:
+            source = torch.nn.functional.log_softmax(gathered_logits, dim=-1)
+        log_normalizer = None
+        precomputed_topk = None
+        clamp_min = torch.finfo(source.dtype).min
+        logits_output.next_token_logprobs = (
+            source.gather(1, accept_tokens.long().view(-1, 1))
+            .clamp_(min=clamp_min)
+            .view(bs, width)
+        )
+
+    if uniform_top:
         # Every row asks for the same k: one [bs * width, k] pair, so the
         # result is copied to the host and converted to lists once per step
         # instead of once per row.
-        (
-            logits_output.next_token_top_logprobs_val,
-            logits_output.next_token_top_logprobs_idx,
-        ) = gathered_logprobs.topk(top_k, dim=-1)
-    elif batch.top_logprobs_nums and any(x > 0 for x in batch.top_logprobs_nums):
+        top_vals, top_idx = _top_logprobs(
+            source, top_k, log_normalizer, precomputed_topk
+        )
+        top_vals.clamp_(min=clamp_min)
+        logits_output.next_token_top_logprobs_val = top_vals
+        logits_output.next_token_top_logprobs_idx = top_idx
+    elif any_top:
         top_logprobs_nums_expanded = [
             num for num in batch.top_logprobs_nums for _ in range(width)
         ]
@@ -521,20 +682,31 @@ def compute_spec_logprobs(
             logits_output.next_token_top_logprobs_val,
             logits_output.next_token_top_logprobs_idx,
         ) = get_top_logprobs(
-            gathered_logprobs, top_logprobs_nums_expanded, no_copy_to_cpu=True
+            source,
+            top_logprobs_nums_expanded,
+            no_copy_to_cpu=True,
+            log_normalizer=log_normalizer,
+            precomputed_topk=precomputed_topk,
+            clamp_min=clamp_min,
         )
 
     if batch.token_ids_logprobs and any(
         x is not None for x in batch.token_ids_logprobs
     ):
         token_ids_logprobs_expanded = [
-            ids for ids in batch.token_ids_logprobs for _ in range(width)
+            ids
+            for ids in _drop_token_id_rows(batch.token_ids_logprobs)
+            for _ in range(width)
         ]
         (
             logits_output.next_token_token_ids_logprobs_val,
             logits_output.next_token_token_ids_logprobs_idx,
         ) = get_token_ids_logprobs(
-            gathered_logprobs, token_ids_logprobs_expanded, no_copy_to_cpu=True
+            source,
+            token_ids_logprobs_expanded,
+            no_copy_to_cpu=True,
+            log_normalizer=log_normalizer,
+            clamp_min=clamp_min,
         )
 
 
@@ -1057,28 +1229,88 @@ class OutputLogprobProcessor:
         token_ids_logprobs: List[List[int]],
         batch_next_token_ids: torch.Tensor,
     ) -> LogprobResult:
-        # clamp to avoid -inf values
-        logprobs.clamp_(min=torch.finfo(logprobs.dtype).min)
+        # Clamp only extracted entries instead of rewriting the full [bs, vocab] table.
+        clamp_min = torch.finfo(logprobs.dtype).min
 
         result = LogprobResult()
         if any(x > 0 for x in top_logprobs_nums):
             (
                 result.top_logprobs_val,
                 result.top_logprobs_idx,
-            ) = get_top_logprobs(logprobs, top_logprobs_nums, no_copy_to_cpu=True)
+            ) = get_top_logprobs(
+                logprobs,
+                top_logprobs_nums,
+                no_copy_to_cpu=True,
+                clamp_min=clamp_min,
+            )
 
         if any(x is not None for x in token_ids_logprobs):
             (
                 result.token_ids_logprobs_val,
                 result.token_ids_logprobs_idx,
             ) = get_token_ids_logprobs(
-                logprobs, _drop_token_id_rows(token_ids_logprobs), no_copy_to_cpu=True
+                logprobs,
+                _drop_token_id_rows(token_ids_logprobs),
+                no_copy_to_cpu=True,
+                clamp_min=clamp_min,
             )
 
         result.token_logprobs = logprobs[
             torch.arange(len(batch_next_token_ids), device=batch_next_token_ids.device),
             batch_next_token_ids,
-        ]
+        ].clamp_(min=clamp_min)
+        return result
+
+    def compute_logprobs_from_logits(
+        self,
+        logits: torch.Tensor,
+        top_logprobs_nums: List[int],
+        token_ids_logprobs: Optional[List[Optional[List[int]]]],
+        batch_next_token_ids: Optional[torch.Tensor],
+    ) -> LogprobResult:
+        """Compute decode/scoring logprobs directly from logits via per-row logsumexp."""
+        need_top = any(x > 0 for x in top_logprobs_nums)
+        max_k = max(top_logprobs_nums) if need_top else 0
+        log_normalizer, precomputed_topk = _normalizer_and_topk(logits, max_k)
+        clamp_min = torch.finfo(torch.float32).min
+
+        result = LogprobResult()
+        if need_top:
+            (
+                result.top_logprobs_val,
+                result.top_logprobs_idx,
+            ) = get_top_logprobs(
+                logits,
+                top_logprobs_nums,
+                no_copy_to_cpu=True,
+                log_normalizer=log_normalizer,
+                precomputed_topk=precomputed_topk,
+                clamp_min=clamp_min,
+            )
+
+        if token_ids_logprobs and any(x is not None for x in token_ids_logprobs):
+            (
+                result.token_ids_logprobs_val,
+                result.token_ids_logprobs_idx,
+            ) = get_token_ids_logprobs(
+                logits,
+                _drop_token_id_rows(token_ids_logprobs),
+                no_copy_to_cpu=True,
+                log_normalizer=log_normalizer,
+                clamp_min=clamp_min,
+            )
+
+        if batch_next_token_ids is not None:
+            row_max, row_log_sum = log_normalizer
+            raw = logits[
+                torch.arange(
+                    len(batch_next_token_ids), device=batch_next_token_ids.device
+                ),
+                batch_next_token_ids,
+            ]
+            result.token_logprobs = ((raw.float() - row_max) - row_log_sum).clamp_(
+                min=clamp_min
+            )
         return result
 
     def compute_logprobs_only(
@@ -1087,6 +1319,8 @@ class OutputLogprobProcessor:
         top_logprobs_nums: List[int],
         token_ids_logprobs: List[List[int]],
         preprocess_fn: Callable[[torch.Tensor], torch.Tensor],
+        *,
+        enable_deterministic: Optional[bool] = None,
     ) -> Optional[LogprobResult]:
         """
         Compute logprobs for requested token IDs without performing sampling.
@@ -1112,6 +1346,16 @@ class OutputLogprobProcessor:
 
         # Preprocess logits (custom processors and NaN handling)
         logits = preprocess_fn(next_token_logits)
+
+        if _can_use_fast_output_logprobs(
+            logits, enable_deterministic=enable_deterministic
+        ):
+            return self.compute_logprobs_from_logits(
+                logits,
+                top_logprobs_nums,
+                token_ids_logprobs if needs_token_ids_logprobs else None,
+                batch_next_token_ids=None,
+            )
 
         # Compute logprobs
         logprobs = torch.nn.functional.log_softmax(logits, dim=-1)
