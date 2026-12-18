@@ -23,6 +23,7 @@ import unittest.mock as mock
 from typing import Dict, Optional, Tuple
 
 import torch
+from transformers import OPTConfig
 
 
 class _FakeBaseLayerWithLoRA:
@@ -51,6 +52,7 @@ with mock.patch.dict(
     },
 ):
     from sglang.srt.lora.mem_pool import LoRAMemoryPool
+    from sglang.srt.lora.utils import get_default_hidden_dim
 
 _HF_CONFIG = dict(
     hidden_size=64,
@@ -515,6 +517,53 @@ class TestLenientAdapterLoad(unittest.TestCase):
         for buffer in (embed_a, embed_b, extra):
             self.assertFalse(buffer[0].any())
             self.assertTrue((buffer[1] == 7).all())
+
+
+class TestDefaultHiddenDimMHA(unittest.TestCase):
+    """MHA configs without `num_key_value_heads` (e.g. OPTConfig) fall back to
+    `num_attention_heads` when sizing `qkv_proj` LoRA buffers."""
+
+    def test_opt_config_qkv_proj_hidden_dim_and_pool_shapes(self):
+        cfg = OPTConfig(hidden_size=768, num_attention_heads=12, num_hidden_layers=12)
+        self.assertFalse(hasattr(cfg, "num_key_value_heads"))
+        self.assertEqual(get_default_hidden_dim("qkv_proj", cfg, 0), (768, 2304))
+        self.assertEqual(get_default_hidden_dim("o_proj", cfg, 0), (768, 768))
+
+        base_model = torch.nn.Module()
+        for attn_tp_size in (1, 2):
+            with self.subTest(attn_tp_size=attn_tp_size):
+                pool = _make_pool(
+                    tp_size=attn_tp_size,
+                    attn_tp_size=attn_tp_size,
+                    moe_tp_size=attn_tp_size,
+                    max_loras=2,
+                )
+                pool.base_hf_config = cfg
+                self.assertEqual(
+                    pool.get_lora_A_shape("qkv_proj", base_model, 16, 0),
+                    (2, 48, 768),
+                )
+                self.assertEqual(
+                    pool.get_lora_B_shape("qkv_proj", base_model, 16, 0),
+                    (2, 2304 // attn_tp_size, 16),
+                )
+
+    def test_explicit_none_kv_heads_and_head_dim_fallback(self):
+        mha_cfg = types.SimpleNamespace(
+            hidden_size=512,
+            num_attention_heads=8,
+            num_key_value_heads=None,
+            head_dim=None,
+        )
+        self.assertEqual(get_default_hidden_dim("qkv_proj", mha_cfg, 0), (512, 1536))
+
+        gqa_cfg = types.SimpleNamespace(
+            hidden_size=512,
+            num_attention_heads=8,
+            num_key_value_heads=2,
+            head_dim=64,
+        )
+        self.assertEqual(get_default_hidden_dim("qkv_proj", gqa_cfg, 0), (512, 768))
 
 
 if __name__ == "__main__":
