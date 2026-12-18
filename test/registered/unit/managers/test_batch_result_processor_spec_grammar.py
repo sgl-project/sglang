@@ -18,7 +18,7 @@ from sglang.srt.layers.logits_processor import (
     LogitsProcessorOutput,
     TokenCustomizedInfo,
 )
-from sglang.srt.managers.io_struct import row_output_ids, unwrap_from_pickle
+from sglang.srt.managers.io_struct import decode_customized_info, row_output_ids
 from sglang.srt.managers.req import Req
 from sglang.srt.managers.req_types import FINISH_ABORT
 from sglang.srt.managers.scheduler import Scheduler
@@ -658,7 +658,7 @@ class TestEmitDecodeOutput(CustomTestCase):
 
         [output] = split.outputs
         self.assertEqual(
-            unwrap_from_pickle(output.customized_info), {"probe": [[0.25, 0.5]]}
+            decode_customized_info(output.customized_info), {"probe": [[0.25, 0.5]]}
         )
         whole_auxiliary, split_auxiliary = auxiliary_outputs
         self.assertEqual(len(split_auxiliary.consumed), 1)

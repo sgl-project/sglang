@@ -100,7 +100,6 @@ from sglang.srt.managers.io_struct import (
     UpdateWeightsFromTensorReqOutput,
     UpdateWeightVersionReqInput,
     UpdateWeightVersionReqOutput,
-    unwrap_from_pickle,
 )
 from sglang.srt.managers.load_snapshot import LoadSnapshot
 from sglang.srt.platforms import current_platform
@@ -249,7 +248,7 @@ class TokenizerControlMixin:
     def _handle_elastic_control_reply(
         self: TokenizerManager, reply: ElasticControlOutput
     ):
-        payload = unwrap_from_pickle(reply.payload)
+        payload = reply.payload
         comm = self._control_communicator_by_type.get(type(payload))
         if comm is None:
             self._result_dispatcher(payload)

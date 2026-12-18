@@ -4,7 +4,6 @@ import torch
 
 from sglang.srt.managers.io_struct import (
     GetInternalStateReqOutput,
-    PickleWrapper,
     msgpack_decode,
     msgpack_encode,
 )
@@ -104,7 +103,7 @@ class TestDumpCrossesMsgpackIpc(CustomTestCase):
 
     `Scheduler.get_internal_state` stores `draft_worker.dump_info_records()` under
     `internal_state["dspark_info_record"]`, then ships the struct over the strict
-    msgpack IPC path (issue #29465). That path has no PickleWrapper fallback: any
+    msgpack IPC path (issue #29465). That path has no pickle fallback: any
     value that is not msgpack-native (a numpy scalar, a torch tensor, an
     un-converted `msgspec.Struct`) raises at encode time. The dumper's own tests
     assert record *values* -- and `assertEqual(np.int64(3), 3)` passes -- so a
@@ -129,7 +128,7 @@ class TestDumpCrossesMsgpackIpc(CustomTestCase):
         output = GetInternalStateReqOutput(internal_state=internal_state)
 
         decoded = msgpack_decode(msgpack_encode(output))
-        self.assertNotIsInstance(decoded, PickleWrapper)
+        self.assertIsInstance(decoded, GetInternalStateReqOutput)
         self.assertEqual(decoded, output)
 
 

@@ -34,7 +34,7 @@ from sglang.srt.managers.io_struct import (
     CachedTokensDetails,
     DetokenizeReleaseReq,
     RequestOutputStats,
-    wrap_as_pickle,
+    encode_customized_info,
 )
 from sglang.srt.managers.req import Req
 from sglang.srt.managers.req_types import BaseFinishReason
@@ -968,7 +968,7 @@ class _GenerationStreamAccumulator:
                 (
                     customized_info
                     if self.output_sink is OutputSink.RUST
-                    else wrap_as_pickle(customized_info)
+                    else encode_customized_info(customized_info)
                 )
                 if customized_info
                 else None

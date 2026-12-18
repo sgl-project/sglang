@@ -20,10 +20,10 @@ from sglang.srt.managers.incremental_detokenize import DetokenizeState
 from sglang.srt.managers.io_struct import (
     DetokenizeReleaseReq,
     RequestOutputStats,
+    decode_customized_info,
     msgpack_decode,
     msgpack_encode,
     row_output_ids,
-    unwrap_from_pickle,
 )
 from sglang.srt.managers.req import Req
 from sglang.srt.managers.req_types import FINISH_LENGTH
@@ -196,7 +196,7 @@ class TestOutputStreamerCustomizedInfo(unittest.TestCase):
         accumulator.accept(req=_FakeReq("r2", [30], customized_info={"other": [300]}))
 
         payload = accumulator.to_payload(dp_rank=0, is_idle_batch=False)
-        customized_info = unwrap_from_pickle(payload.customized_info)
+        customized_info = decode_customized_info(payload.customized_info)
 
         self.assertEqual(
             [list(row_output_ids(payload, i)) for i in range(3)],
@@ -232,7 +232,7 @@ class TestOutputStreamerCustomizedInfo(unittest.TestCase):
 
         payload = accumulator.to_payload(dp_rank=0, is_idle_batch=False)
         self.assertEqual(
-            unwrap_from_pickle(payload.customized_info),
+            decode_customized_info(payload.customized_info),
             {key: [[386.25]]},
         )
 
@@ -249,7 +249,7 @@ class TestOutputStreamerCustomizedInfo(unittest.TestCase):
         first = _accumulator(request_level_keys=frozenset({key}))
         first.accept(req=req)
         self.assertEqual(
-            unwrap_from_pickle(
+            decode_customized_info(
                 first.to_payload(dp_rank=0, is_idle_batch=False).customized_info
             ),
             {key: [[386.25]]},
@@ -282,7 +282,7 @@ class TestOutputStreamerCustomizedInfo(unittest.TestCase):
         terminal = _accumulator(request_level_keys=frozenset({key}))
         terminal.accept(req=req)
         self.assertEqual(
-            unwrap_from_pickle(
+            decode_customized_info(
                 terminal.to_payload(dp_rank=0, is_idle_batch=False).customized_info
             ),
             {key: [[386.25]]},
@@ -306,7 +306,7 @@ class TestOutputStreamerCustomizedInfo(unittest.TestCase):
 
         payload = accumulator.to_payload(dp_rank=0, is_idle_batch=False)
         self.assertEqual(
-            unwrap_from_pickle(payload.customized_info),
+            decode_customized_info(payload.customized_info),
             {key: [[], [386.25]]},
         )
 
@@ -353,7 +353,7 @@ class TestOutputStreamerCustomizedInfo(unittest.TestCase):
 
         self.assertEqual(len(outputs), 1)
         self.assertEqual(
-            unwrap_from_pickle(outputs[0].customized_info),
+            decode_customized_info(outputs[0].customized_info),
             {"request_info": [["r0"]]},
         )
 
@@ -390,7 +390,7 @@ class TestOutputStreamerCustomizedInfo(unittest.TestCase):
 
         self.assertEqual(outputs[0].rids, ["terminal"])
         self.assertEqual(
-            unwrap_from_pickle(outputs[0].customized_info),
+            decode_customized_info(outputs[0].customized_info),
             {"request_info": [["terminal"]]},
         )
 
@@ -427,7 +427,7 @@ class TestOutputStreamerCustomizedInfo(unittest.TestCase):
 
         self.assertEqual(outputs[0].rids, ["terminal"])
         self.assertEqual(
-            unwrap_from_pickle(outputs[0].customized_info),
+            decode_customized_info(outputs[0].customized_info),
             {"request_info": [["terminal"]]},
         )
 

@@ -189,11 +189,11 @@ class TestTokenizedReqInputMsgpack(unittest.TestCase):
 
     def _round_trip(self, req):
         with patch.object(io_struct, "_USE_PICKLE_IPC", False):
-            req.wrap_pickle_fields()
+            req.encode_ipc_fields()
             # The DP controller re-sends the decoded request before it is unwrapped.
             forwarded = msgpack_decode(msgpack_encode(req))
             decoded = msgpack_decode(msgpack_encode(forwarded))
-            decoded.unwrap_pickle_fields()
+            decoded.decode_ipc_fields()
         return decoded
 
     def _round_trip_mm_inputs(self, mm_inputs):
@@ -295,13 +295,15 @@ class TestTokenizedReqInputMsgpack(unittest.TestCase):
             ):
                 tx.bind("inproc://mm-test")
                 rx.connect("inproc://mm-test")
-                req.wrap_pickle_fields()
+                req.encode_ipc_fields()
                 io_struct.sock_send(tx, req)
                 received = io_struct.sock_recv(rx)
+                self.assertIsInstance(received.time_stats, io_struct.RequestTiming)
+                self.assertEqual(received.time_stats.source, "api")
                 codec = io_struct.request_batch_wire()
                 raw_batch = codec.dumps([received])
                 (relayed,) = codec.loads(np.frombuffer(raw_batch, dtype=np.uint8))
-                relayed.unwrap_pickle_fields()
+                relayed.decode_ipc_fields()
                 self.assertIsInstance(relayed.time_stats, APIServerReqTimeStats)
                 self.assertEqual(
                     relayed.mm_inputs.mm_items[0].model_specific_data["grid"],
@@ -1673,9 +1675,9 @@ class TestKvHintsTransport(CustomTestCase):
             stream=False,
             kv_hints=decode_kv_hints_envelope(copy.deepcopy(self.ENVELOPE)),
         )
-        tokenized.wrap_pickle_fields()
+        tokenized.encode_ipc_fields()
         decoded = msgpack_decode(msgpack_encode(tokenized))
-        decoded.unwrap_pickle_fields()
+        decoded.decode_ipc_fields()
 
         self.assertEqual(decoded.kv_hints, tokenized.kv_hints)
 

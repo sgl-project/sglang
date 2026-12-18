@@ -107,7 +107,7 @@ def test_async_dispatch_preserves_enqueue_future(pickle_ipc):
             manager.send_to_scheduler = sender
             request = _request(None)
             with patch.object(io_struct, "_USE_PICKLE_IPC", pickle_ipc):
-                request.wrap_pickle_fields()
+                request.encode_ipc_fields()
                 future = manager._dispatch_to_scheduler(request)
                 assert asyncio.isfuture(future)
                 await asyncio.wait_for(future, 3)
@@ -211,7 +211,7 @@ def test_cuda_ipc_cleanup_preserves_reused_pool_slots(
     manager.mm_processor = SimpleNamespace(cudaipc_mmfeature_pool=pool)
     request = _request(old)
     with patch.object(io_struct, "_USE_PICKLE_IPC", pickle_ipc):
-        request.wrap_pickle_fields()
+        request.encode_ipc_fields()
         manager._cancel_cuda_ipc_features([request])
         manager._cancel_cuda_ipc_features([request])
     assert pool.active_lease_count == int(reused)
@@ -251,7 +251,7 @@ def test_cuda_ipc_cleanup_deduplicates_shared_leases(
         patch.object(pool, "cancel_proxy", side_effect=cancel_and_recycle),
     ):
         for request in requests:
-            request.wrap_pickle_fields()
+            request.encode_ipc_fields()
         manager._cancel_cuda_ipc_features(requests)
     assert len(cancelled) == len(set(cancelled)) == 2
     assert pool.active_lease_count == 0
@@ -404,7 +404,7 @@ def test_parallel_cuda_ipc_cancel_after_warmup(
         async def wait_warmup(req, request, state):
             nonlocal unrelated_bytes
             received = await io_struct.async_sock_recv(receiver)
-            received.unwrap_pickle_fields()
+            received.decode_ipc_fields()
             mm_utils.unwrap_shm_features(received)
             assert torch.equal(received.mm_inputs.mm_items[0].feature, source)
             pool._pool._recycle_ready_leases_locked()
@@ -594,7 +594,7 @@ def test_cuda_ipc_dispatch_lease_ownership(
                     )
                     received = packet.batch if batched else [packet]
                     for request in received:
-                        request.unwrap_pickle_fields()
+                        request.decode_ipc_fields()
                         for offset, proxy in enumerate(
                             (
                                 request.mm_inputs.mm_items[0].feature,
@@ -841,7 +841,7 @@ def test_router_failed_forward_releases_received_features(
             with patch.object(io_struct, "_USE_PICKLE_IPC", pickle_ipc):
                 for request in requests:
                     mm_utils.wrap_shm_features(request, pending_handles=handles)
-                    request.wrap_pickle_fields()
+                    request.encode_ipc_fields()
                 packet = (
                     io_struct.BatchTokenizedEmbeddingReqInput(batch=requests)
                     if batched

@@ -228,8 +228,7 @@ def enc_hook(obj: object) -> object:
         )
     raise TypeError(
         f"Cannot msgpack encode object of type {type(obj)} with enc_hook. "
-        "Use an explicit PickleWrapper field via wrap_as_pickle(...) for "
-        "arbitrary payloads, or add a dedicated enc_hook/dec_hook branch "
+        "Add a dedicated enc_hook/dec_hook branch "
         "for this transport type."
     )
 
@@ -250,8 +249,7 @@ def dec_hook(tp: type, obj: object) -> object:
         return np.frombuffer(data, dtype=np.dtype(dtype)).copy().reshape(shape)
     raise TypeError(
         f"Cannot msgpack decode object of type {type(obj)} as {tp} with "
-        "dec_hook. Use an explicit PickleWrapper field via wrap_as_pickle(...) "
-        "and unwrap_from_pickle(...) for arbitrary payloads, or add a "
+        "dec_hook. Add a "
         "dedicated enc_hook/dec_hook branch for this transport type."
     )
 

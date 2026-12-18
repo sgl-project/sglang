@@ -49,10 +49,10 @@ from sglang.srt.managers.io_struct import (
     TokenizedEmbeddingReqInput,
     TokenizedGenerateReqInput,
     WorkerPortHandshake,
+    decode_time_stats,
+    encode_time_stats,
     sock_recv,
     sock_send,
-    unwrap_from_pickle,
-    wrap_as_pickle,
 )
 from sglang.srt.managers.load_snapshot import create_load_snapshot_reader
 from sglang.srt.managers.req import Req
@@ -416,11 +416,11 @@ class DataParallelController:
             self.refresh_load_budget()
 
         time_stats = DPControllerReqTimeStats.new_from_obj(
-            unwrap_from_pickle(req.time_stats)
+            decode_time_stats(req.time_stats)
         )
 
         time_stats.set_dp_dispatch_time()
-        req.time_stats = wrap_as_pickle(time_stats)
+        req.time_stats = encode_time_stats(time_stats)
         if is_health_check:
             self.dispatch_health_check(req)
         else:
@@ -599,7 +599,7 @@ class DataParallelController:
                 logger.debug(f"Received handshake from node {client_rank}")
 
                 # Send worker ports to client
-                sock_send(rep_socket, wrap_as_pickle(handshake))
+                sock_send(rep_socket, handshake)
                 connected_clients += 1
                 logger.debug(
                     f"Sent worker ports to {connected_clients}/{expected_clients} nodes"
@@ -632,7 +632,7 @@ class DataParallelController:
             logger.debug(f"Received handshake from node {client_rank}")
 
             # Send worker ports to client
-            sock_send(rep_socket, wrap_as_pickle(handshake))
+            sock_send(rep_socket, handshake)
             logger.debug(f"Sent worker ports to node {client_rank}")
 
     def _receive_ports_as_client(self, endpoint: str) -> WorkerPortHandshake:
@@ -646,7 +646,7 @@ class DataParallelController:
 
         try:
             # Send handshake with our node rank
-            sock_send(req_socket, wrap_as_pickle(str(node_rank)))
+            sock_send(req_socket, node_rank)
 
             # Receive worker ports
             handshake = sock_recv(req_socket)
