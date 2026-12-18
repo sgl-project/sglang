@@ -83,6 +83,7 @@ KEYS = {
                                       "_TILED_COMMIT_WARPS_SM107_TEP", lambda v: int(("4" if v is None else v) or 4))],
     "SGLANG_ISL2_LAB_META_LATE": [("sglang.srt.speculative.eagle_draft_extend_cuda_graph_runner",
                                    "_ISL2_LAB_META_LATE", _b())],
+    "SGLANG_ISL2_LAB_R3ONE": [("sglang.srt.model_executor.cuda_graph_buffer_registry", "_ISL2_LAB_R3ONE", _b())],
     # GLUE8: PLE prep / gather (1) and the hidden-independent PLE chain (2) on the PLE prefetch stream
     "SGLANG_GLUE8_PLE_EARLY": [("sglang.srt.models.qwen4_exp", "_GLUE8_PLE_EARLY",
                                 lambda v: int(("0" if v is None else v) or 0))],

@@ -55,6 +55,29 @@ if _SPEC_GLUE:
     from sglang.kernels.ops.memory import spec_glue
 
 
+# ISL2 lab (q38_ab key SGLANG_ISL2_LAB_R3ONE): the num_token_non_padded post-fill hook's plain device copy joins
+# the verify runner's eager2 R3 region instead of flushing it (one R3 launch, no separate DtoD); same bytes.
+_ISL2_LAB_R3ONE = os.environ.get("SGLANG_ISL2_LAB_R3ONE", "0") == "1"
+_ISL2_LAB_R3ONE_LOGGED = set()
+
+
+def _isl2_defer_post_fill(slot, forward_batch) -> bool:
+    if not (_ISL2_LAB_R3ONE and _eager2.active() and slot.name == "num_token_non_padded"):
+        return False
+    if getattr(forward_batch, "global_num_token_non_padded", None) is not None:
+        return False
+    src = getattr(forward_batch, "num_token_non_padded", None)
+    buf = slot.buffer
+    ok = (isinstance(src, torch.Tensor) and src.is_cuda and src.dtype == buf.dtype and src.numel() == buf.numel()
+          and _eager2.defer_copy([buf], [src.reshape(buf.shape)]))
+    if (ok, _ISL2_LAB_R3ONE) not in _ISL2_LAB_R3ONE_LOGGED:
+        _ISL2_LAB_R3ONE_LOGGED.add((ok, _ISL2_LAB_R3ONE))
+        import logging
+
+        logging.getLogger(__name__).info("ISL2_LAB_ENGAGED r3one deferred=%d", int(ok))
+    return ok
+
+
 def _grouped_foreach_copy_(dsts: List[torch.Tensor], srcs: List[torch.Tensor]) -> None:
     """Call torch._foreach_copy_ grouped by (dst_dtype, src_dtype) pairs
     (a single foreach call requires a uniform dtype pair)."""
@@ -560,9 +583,14 @@ class CudaGraphBufferRegistry:
             dst.copy_(src)
 
         # Phase 3: post-fill hooks (compute-then-write slots).
+        _isl2_done = {
+            s.name for s in self._slots.values()
+            if _ISL2_LAB_R3ONE and s.enabled and s.buffer is not None and s.post_fill is not None
+            and s.name not in skip_slots and s.name not in paired and _isl2_defer_post_fill(s, forward_batch)
+        }
         if _eager2.active() and any(
             s.enabled and s.buffer is not None and s.post_fill is not None and s.name not in skip_slots
-            and s.name not in paired
+            and s.name not in paired and s.name not in _isl2_done
             for s in self._slots.values()
         ):
             _eager2.flush()  # eager2 region R3: a hook may read what the region deferred
@@ -572,6 +600,7 @@ class CudaGraphBufferRegistry:
                 or slot.buffer is None
                 or slot.post_fill is None
                 or slot.name in skip_slots
+                or slot.name in _isl2_done
                 or slot.name in paired
             ):
                 continue
@@ -664,10 +693,14 @@ class CudaGraphBufferRegistry:
             _grouped_foreach_copy_(gpu_dsts, gpu_srcs)
         for dst, src in cpu_pairs:
             dst.copy_(src)
-        if _eager2.active() and any(slot.name not in paired for slot in post_fills):
+        _isl2_done = {
+            slot.name for slot in post_fills
+            if _ISL2_LAB_R3ONE and slot.name not in paired and _isl2_defer_post_fill(slot, forward_batch)
+        }
+        if _eager2.active() and any(slot.name not in paired and slot.name not in _isl2_done for slot in post_fills):
             _eager2.flush()  # eager2 region R3: a hook may read what the region deferred
         for slot in post_fills:
-            if slot.name not in paired:
+            if slot.name not in paired and slot.name not in _isl2_done:
                 slot.post_fill(slot.buffer, forward_batch, ctx)
 
     def extract_buffer(
