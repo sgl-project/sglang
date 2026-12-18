@@ -96,6 +96,7 @@ def _make_manager(pool_size: int, page_size: int = 1):
 
     req_to_token_pool = MagicMock()
     req_to_token_pool.req_to_token = req_to_token
+    req_to_token_pool.bookkeeping_req_to_token = req_to_token
 
     allocator = _RecordingAllocator(page_size)
     freed_indices = allocator.freed

@@ -120,6 +120,11 @@ class BaseTokenToKVPoolAllocator(abc.ABC):
         )
 
     @property
+    def index_device(self) -> torch.device:
+        """The device of the index tensors this allocator takes and hands out."""
+        return torch.device(self.device)
+
+    @property
     def has_window_pool(self) -> bool:
         """Whether a sliding-window pool sits beside the full-attention one,
         with the window allocation surface (`free_swa`, `swa_available_size`, ...)."""

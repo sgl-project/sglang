@@ -95,6 +95,11 @@ def _rust_fallback_reason(params: CacheInitParams) -> Optional[str]:
     )
     if device.type not in ("cpu", "cuda"):
         return f"the Rust TreeCore does not support device {device.type}"
+    if allocator is not None and (
+        getattr(allocator, "_host_index_state", None) is not None
+        or getattr(allocator, "index_device", device) != device
+    ):
+        return "the Rust TreeCore keeps device indices (use_host_indices is on)"
     mode = envs.SGLANG_RUST_BUILD_MODE.get()
     if sys.modules.get(_RUST_TREE_CORE_MODULE) is not None or mode not in (
         "auto",
@@ -125,13 +130,19 @@ def resolve_tree_core_backend(name: str, params: CacheInitParams) -> str:
 
     Explicit Rust selections use the same compatibility policy as the default.
     Build, import, and runtime failures remain errors when the toolchain is usable.
+    With host index bookkeeping on, only the built-in Python TreeCore applies.
     """
-    if name != "rust":
-        return name
-    reason = _rust_fallback_reason(params)
-    if reason is not None:
-        logger.info("Using the Python TreeCore: %s", reason)
-        return "python"
+    if name == "rust":
+        reason = _rust_fallback_reason(params)
+        if reason is not None:
+            logger.info("Using the Python TreeCore: %s", reason)
+            name = "python"
+    allocator = params.token_to_kv_pool_allocator
+    if name != "python" and getattr(allocator, "_host_index_state", None) is not None:
+        raise ValueError(
+            f"TreeCore backend {name!r} does not support host index bookkeeping; "
+            "use_host_indices needs the built-in Python TreeCore"
+        )
     return name
 
 

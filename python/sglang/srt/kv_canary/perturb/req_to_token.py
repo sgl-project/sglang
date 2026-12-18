@@ -31,6 +31,10 @@ def run(
     req_to_token_pool: ReqToTokenPool,
     warmup_gate: WarmupGate,
 ) -> None:
+    if config.req_to_token_prob > 0 and req_to_token_pool.req_to_token_host is not None:
+        raise NotImplementedError(
+            "kv_canary req_to_token perturbation does not support host indices"
+        )
     if not should_run_perturbation(
         perturb_name="req_to_token",
         probability=config.req_to_token_prob,

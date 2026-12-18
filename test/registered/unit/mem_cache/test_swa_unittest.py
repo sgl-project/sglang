@@ -399,7 +399,10 @@ class _RowCache:
     free_kv_row = BasePrefixCache.free_kv_row
 
     def __init__(self, allocator, row):
-        self.req_to_token_pool = SimpleNamespace(req_to_token=row.unsqueeze(0))
+        table = row.unsqueeze(0)
+        self.req_to_token_pool = SimpleNamespace(
+            req_to_token=table, bookkeeping_req_to_token=table
+        )
         self.token_to_kv_pool_allocator = allocator
         self.logical_page_size = allocator.page_size
         self.page_size = allocator.page_size
