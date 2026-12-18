@@ -428,6 +428,8 @@ async fn pump_learns_unigram_hashing_from_events_despite_eagle_guess() {
         crate::state::kv_events::prefix_provider::RankDepths {
             depths: vec![(3, 3)],
             preferred: None,
+            media_winners: vec![],
+            query_blocks: 3,
         }
     );
 }

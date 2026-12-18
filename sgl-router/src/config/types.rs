@@ -819,6 +819,24 @@ impl AffinityConfig {
     pub fn load_gap(&self) -> u64 {
         self.load_gap.unwrap_or(self.balanced_by.default_gap())
     }
+
+    /// Whether a prefix match of `matched_tokens` against a prompt of
+    /// `input_tokens` passes the cache-affinity hit thresholds. A match backed
+    /// by a remembered media placement (`remembered`) is exempt from the
+    /// absolute token floor, which counts routing tokens and none of the image
+    /// KV and vision encoding the placement stands for; the ratio floor still
+    /// applies.
+    pub fn is_cache_hit(&self, input_tokens: u64, matched_tokens: u64, remembered: bool) -> bool {
+        let ratio = matched_tokens as f64 / input_tokens.max(1) as f64;
+        matched_tokens > 0
+            && (remembered
+                || self
+                    .cache_affinity_min_matched_tokens
+                    .is_none_or(|min| matched_tokens >= min))
+            && self
+                .cache_affinity_min_match_ratio
+                .is_none_or(|min| ratio >= min)
+    }
 }
 
 /// Sticky routing settings; the CLI validates the header name and positive durations.
