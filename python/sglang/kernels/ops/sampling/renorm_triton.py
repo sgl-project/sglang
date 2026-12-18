@@ -119,17 +119,20 @@ def _top_p_pass_kernel(
         )
         mass = tl.sum(mass, axis=0)
         target = 1.0 - tl.load(top_ps_ptr + row)
-        # The first candidate reaching hi covers [lo, hi]; pick it if rounding
-        # leaves even the total row mass below target so lo never exceeds hi.
-        first = tl.min(
-            tl.where((mass >= target) | (cand == hi), j, FANOUT), axis=0
-        )
+        if PASS == 1:
+            # Keep the FANOUT sentinel when no candidate reaches target so
+            # short-mass rows gate the row-max lookup without an extra mass reduction.
+            first_match = tl.min(tl.where(mass >= target, j, FANOUT), axis=0)
+            first = tl.minimum(first_match, FANOUT - 1)
+        else:
+            # The first candidate reaching hi covers [lo, hi]; pick it if rounding
+            # leaves even the total row mass below target so lo never exceeds hi.
+            first = tl.min(tl.where((mass >= target) | (cand == hi), j, FANOUT), axis=0)
         prev_cand = tl.sum(tl.where(j == first - 1, cand, 0), axis=0)
         hi = tl.sum(tl.where(j == first, cand, 0), axis=0)
         lo = tl.where(first == 0, lo, prev_cand + 1)
         if PASS == 1:
-            total_mass = tl.sum(tl.where(j == FANOUT - 1, mass, 0.0), axis=0)
-            if total_mass < target:
+            if first_match == FANOUT:
                 row_max_key = tl.max(
                     tl.load(
                         tail_ptr + row * stride_row + t * FANOUT,
