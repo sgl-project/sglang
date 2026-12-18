@@ -258,7 +258,7 @@ def test_registry_resolves_image_release_paths(model_path, monkeypatch):
     monkeypatch.setattr(
         registry,
         "maybe_download_model_index",
-        lambda _: {"_class_name": "MiniMaxH3ImagePipeline"},
+        lambda _, *, revision=None: {"_class_name": "MiniMaxH3ImagePipeline"},
     )
     assert registry.get_non_diffusers_pipeline_name(model_path) is None
     info = registry.get_model_info(model_path, backend="sglang")
@@ -271,7 +271,9 @@ def test_registry_keeps_minimax_h3_cache_paths(monkeypatch):
     monkeypatch.setattr(
         registry,
         "maybe_download_model_index",
-        lambda _: pytest.fail("MiniMax-H3 is resolved without model_index.json"),
+        lambda _, *, revision=None: pytest.fail(
+            "MiniMax-H3 is resolved without model_index.json"
+        ),
     )
     path = "/cache/hub/models--MiniMaxAI--MiniMax-H3/snapshots/revision"
     assert registry.get_model_info(path, backend="sglang").pipeline_cls is (

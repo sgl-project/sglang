@@ -399,6 +399,7 @@ def _run_forced_splits(
         True,
         0,
         False,
+        0,
         num_warps=4,
         num_stages=3,
         launch_pdl=True,
@@ -813,7 +814,17 @@ def test_ue8m0_scale_edges():
 
 def test_dispatch_provenance_and_fallbacks():
     def _dispatch_counts(
-        q, kc, vc, pt, seq, bias, *, window_size_left, verify, k_scale, v_scale
+        q,
+        kc,
+        vc,
+        pt,
+        seq,
+        bias,
+        k_scale,
+        v_scale,
+        *,
+        window_size_left=None,
+        verify=True,
     ):
         counts = {"cuda": 0, "triton": 0}
         real_cuda = verify_sm120.rel_verify_mxfp8_partials_sm120
@@ -850,125 +861,39 @@ def test_dispatch_provenance_and_fallbacks():
         return counts
 
     q, kc, vc, pt, seq, bias, ks, vs, _, _ = _make_inputs([64], pt_cols=9, seed=4001)
-    assert _dispatch_counts(
-        q,
-        kc,
-        vc,
-        pt,
-        seq,
-        bias,
-        window_size_left=None,
-        verify=True,
-        k_scale=ks,
-        v_scale=vs,
-    ) == {"cuda": 1, "triton": 0}
-    assert _dispatch_counts(
-        q,
-        kc,
-        vc,
-        pt,
-        seq,
-        bias,
-        window_size_left=1023,
-        verify=True,
-        k_scale=ks,
-        v_scale=vs,
-    ) == {"cuda": 0, "triton": 1}
-    assert _dispatch_counts(
-        q,
-        kc,
-        vc,
-        pt[:, :8],
-        seq,
-        bias,
-        window_size_left=None,
-        verify=True,
-        k_scale=ks,
-        v_scale=vs,
-    ) == {"cuda": 0, "triton": 1}
-    assert _dispatch_counts(
-        q[:4],
-        kc,
-        vc,
-        pt,
-        seq,
-        bias[:4],
-        window_size_left=None,
-        verify=True,
-        k_scale=ks,
-        v_scale=vs,
-    ) == {"cuda": 0, "triton": 1}
-    assert _dispatch_counts(
-        q[:1],
-        kc,
-        vc,
-        pt,
-        seq,
-        bias[:1],
-        window_size_left=None,
-        verify=False,
-        k_scale=ks,
-        v_scale=vs,
-    ) == {"cuda": 0, "triton": 1}
-    assert _dispatch_counts(
-        q,
-        kc.to(torch.bfloat16),
-        vc.to(torch.bfloat16),
-        pt,
-        seq,
-        bias,
-        window_size_left=None,
-        verify=True,
-        k_scale=None,
-        v_scale=None,
-    ) == {"cuda": 0, "triton": 1}
+    cuda_only = {"cuda": 1, "triton": 0}
+    triton_only = {"cuda": 0, "triton": 1}
+    assert _dispatch_counts(q, kc, vc, pt, seq, bias, ks, vs) == cuda_only
+    assert (
+        _dispatch_counts(q, kc, vc, pt, seq, bias, ks, vs, window_size_left=1023)
+        == triton_only
+    )
+    assert _dispatch_counts(q, kc, vc, pt[:, :8], seq, bias, ks, vs) == triton_only
+    assert _dispatch_counts(q[:4], kc, vc, pt, seq, bias[:4], ks, vs) == triton_only
+    assert (
+        _dispatch_counts(q[:1], kc, vc, pt, seq, bias[:1], ks, vs, verify=False)
+        == triton_only
+    )
+    assert (
+        _dispatch_counts(
+            q, kc.to(torch.bfloat16), vc.to(torch.bfloat16), pt, seq, bias, None, None
+        )
+        == triton_only
+    )
     with patch.object(
         verify_sm120, "is_batch_invariant_mode_enabled", return_value=True
     ):
-        assert _dispatch_counts(
-            q,
-            kc,
-            vc,
-            pt,
-            seq,
-            bias,
-            window_size_left=None,
-            verify=True,
-            k_scale=ks,
-            v_scale=vs,
-        ) == {"cuda": 0, "triton": 1}
+        assert _dispatch_counts(q, kc, vc, pt, seq, bias, ks, vs) == triton_only
 
     q2, kc2, vc2, pt2, seq2, bias2, ks2, vs2, _, _ = _make_inputs(
         [64, 64], pt_cols=5, seed=4002
     )
-    assert _dispatch_counts(
-        q2,
-        kc2,
-        vc2,
-        pt2,
-        seq2,
-        bias2,
-        window_size_left=None,
-        verify=True,
-        k_scale=ks2,
-        v_scale=vs2,
-    ) == {"cuda": 1, "triton": 0}
+    assert _dispatch_counts(q2, kc2, vc2, pt2, seq2, bias2, ks2, vs2) == cuda_only
 
     q9, kc9, vc9, pt9, seq9, bias9, ks9, vs9, _, _ = _make_inputs(
         [64] * 9, pt_cols=8, seed=4003
     )
-    assert _dispatch_counts(
-        q9,
-        kc9,
-        vc9,
-        pt9,
-        seq9,
-        bias9,
-        window_size_left=None,
-        verify=True,
-        k_scale=ks9,
-        v_scale=vs9,
-    ) == {"cuda": 0, "triton": 1}
+    assert _dispatch_counts(q9, kc9, vc9, pt9, seq9, bias9, ks9, vs9) == triton_only
 
 
 class _DLDevice(ctypes.Structure):
@@ -1050,45 +975,27 @@ def test_host_validation_rejects_invalid_inputs():
     import tvm_ffi
 
     q, kc, vc, pt, seq, bias, ks, vs, _, _ = _make_inputs([64], pt_cols=8, seed=5001)
+
+    def launch(query=q, *, window_size_left=None, k_scale=ks):
+        verify_sm120.rel_verify_mxfp8_partials_sm120(
+            query,
+            kc,
+            vc,
+            pt,
+            seq,
+            bias,
+            SCALE,
+            window_size_left=window_size_left,
+            k_scale=k_scale,
+            v_scale=vs,
+        )
+
     with pytest.raises(ValueError, match="window_size_left"):
-        verify_sm120.rel_verify_mxfp8_partials_sm120(
-            q,
-            kc,
-            vc,
-            pt,
-            seq,
-            bias,
-            SCALE,
-            window_size_left=1023,
-            k_scale=ks,
-            v_scale=vs,
-        )
+        launch(window_size_left=1023)
     with pytest.raises(ValueError, match="k_scale"):
-        verify_sm120.rel_verify_mxfp8_partials_sm120(
-            q,
-            kc,
-            vc,
-            pt,
-            seq,
-            bias,
-            SCALE,
-            window_size_left=None,
-            k_scale=None,
-            v_scale=vs,
-        )
+        launch(k_scale=None)
     with pytest.raises(ValueError, match="ranks"):
-        verify_sm120.rel_verify_mxfp8_partials_sm120(
-            q.unsqueeze(0),
-            kc,
-            vc,
-            pt,
-            seq,
-            bias,
-            SCALE,
-            window_size_left=None,
-            k_scale=ks,
-            v_scale=vs,
-        )
+        launch(q.unsqueeze(0))
 
     kw = mxfp8_scale_words(ks, HEAD_DIM)
     vw = mxfp8_scale_words(vs, HEAD_DIM)
