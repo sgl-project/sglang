@@ -1,7 +1,9 @@
 from __future__ import annotations
 
+import array as _array_mod
 import struct
 from array import array
+from functools import lru_cache
 from typing import Sequence, Union
 
 import msgspec
@@ -17,6 +19,14 @@ _MSGPACK_EXT_SHM_POINTER_MM_DATA = 4
 _MSGPACK_EXT_MEDIA_VALUE = 7
 _MSGPACK_EXT_MM_INPUTS_ERROR = 8
 _MSGPACK_BUFFER_METADATA_SIZE = struct.Struct(">I")
+_EXT_ENCODER = msgspec.msgpack.Encoder()
+_EXT_DECODER = msgspec.msgpack.Decoder()
+# Exact wire prefix for _pack_buffer_ext(_MSGPACK_EXT_ARRAY, tc, raw):
+# 4-byte big-endian metadata length (2) + msgpack fixstr(1) (0xa1) + ASCII typecode.
+_ARRAY_EXT_PREFIX = b"\x00\x00\x00\x02\xa1"
+_ARRAY_EXT_HEADERS = {
+    tc: _ARRAY_EXT_PREFIX + tc.encode("ascii") for tc in _array_mod.typecodes
+}
 # Values that decode from msgpack IPC with the same type and contents.
 _MSGPACK_FAITHFUL_TYPES = frozenset(
     (
@@ -45,7 +55,7 @@ def _unpack_ext(data: memoryview) -> object:
 def _pack_buffer_ext(
     code: int, metadata: object, raw_data: memoryview
 ) -> msgspec.msgpack.Ext:
-    metadata_bytes = msgspec.msgpack.encode(metadata)
+    metadata_bytes = _EXT_ENCODER.encode(metadata)
     payload = bytearray(_MSGPACK_BUFFER_METADATA_SIZE.pack(len(metadata_bytes)))
     payload.extend(metadata_bytes)
     payload.extend(raw_data)
@@ -61,7 +71,7 @@ def _unpack_buffer_ext(data: memoryview) -> tuple[object, memoryview]:
     if raw_data_offset > len(data):
         raise msgspec.DecodeError("MessagePack buffer extension has invalid metadata")
 
-    metadata = msgspec.msgpack.decode(
+    metadata = _EXT_DECODER.decode(
         data[_MSGPACK_BUFFER_METADATA_SIZE.size : raw_data_offset]
     )
     return metadata, data[raw_data_offset:]
@@ -175,13 +185,20 @@ def _is_msgpack_faithful(value: object) -> bool:
     return _is_shm_pointer_mm_data(value)
 
 
+@lru_cache(maxsize=1)
+def _local_wire_codecs():
+    from sglang.srt.multimodal.wire import LocalDecoder, LocalEncoder
+
+    return LocalEncoder, LocalDecoder
+
+
 def encode_object_values(values: list) -> list:
     if all(map(_is_msgpack_faithful, values)):
         return values
-    from sglang.srt.multimodal.wire import LocalEncoder
+    local_encoder_cls, _ = _local_wire_codecs()
 
     # A single reference table keeps VMM owners shared across packed views.
-    encoder = LocalEncoder()
+    encoder = local_encoder_cls()
     return [
         v
         if _is_msgpack_faithful(v)
@@ -193,9 +210,9 @@ def encode_object_values(values: list) -> list:
 def decode_object_values(values: list) -> list:
     if not any(type(v) is msgspec.msgpack.Ext for v in values):
         return values
-    from sglang.srt.multimodal.wire import LocalDecoder
+    _, local_decoder_cls = _local_wire_codecs()
 
-    decoder = LocalDecoder()
+    decoder = local_decoder_cls()
     restored = []
     for v in values:
         if type(v) is msgspec.msgpack.Ext:
@@ -207,11 +224,14 @@ def decode_object_values(values: list) -> list:
 
 
 def enc_hook(obj: object) -> object:
-    if isinstance(obj, array):
+    if type(obj) is array or isinstance(obj, array):
+        header = _ARRAY_EXT_HEADERS.get(obj.typecode)
+        if header is not None:
+            return msgspec.msgpack.Ext(_MSGPACK_EXT_ARRAY, header + obj.tobytes())
         return _pack_buffer_ext(
             _MSGPACK_EXT_ARRAY, obj.typecode, memoryview(obj).cast("B")
         )
-    if isinstance(obj, torch.Tensor):
+    if type(obj) is torch.Tensor or isinstance(obj, torch.Tensor):
         tensor_dtype = _torch_dtype_name(obj.dtype)
         if _is_zero_stride_view(obj):
             # Keep constant broadcast views (e.g. crop-free placeholders) compact.
@@ -261,7 +281,7 @@ def enc_hook(obj: object) -> object:
 
 
 def dec_hook(tp: type, obj: object) -> object:
-    if isinstance(obj, tp):
+    if type(obj) is tp or isinstance(obj, tp):
         return obj
     if tp is array:
         typecode, raw_data = obj
@@ -283,15 +303,11 @@ def dec_hook(tp: type, obj: object) -> object:
 
 
 def ext_hook(code: int, data: memoryview) -> object:
-    if code not in (
-        _MSGPACK_EXT_ARRAY,
-        _MSGPACK_EXT_TORCH_TENSOR,
-        _MSGPACK_EXT_NP_ARRAY,
-        _MSGPACK_EXT_SHM_POINTER_MM_DATA,
-    ):
-        return msgspec.msgpack.Ext(code, bytes(data))
-
     if code == _MSGPACK_EXT_ARRAY:
+        if len(data) >= 6 and data[:5] == _ARRAY_EXT_PREFIX:
+            res = array(chr(data[5]))
+            res.frombytes(data[6:])
+            return res
         typecode, raw_data = _unpack_buffer_ext(data)
         res = array(typecode)
         res.frombytes(raw_data)
@@ -308,4 +324,4 @@ def ext_hook(code: int, data: memoryview) -> object:
         return np.frombuffer(raw_data, dtype=np.dtype(dtype)).copy().reshape(shape)
     if code == _MSGPACK_EXT_SHM_POINTER_MM_DATA:
         return _decode_shm_pointer_mm_data(_unpack_ext(data))
-    raise AssertionError(f"Unhandled known MessagePack extension code: {code}")
+    return msgspec.msgpack.Ext(code, bytes(data))

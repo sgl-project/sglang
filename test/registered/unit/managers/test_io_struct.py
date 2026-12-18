@@ -679,6 +679,45 @@ class TestTokenizedReqInputMsgpack(unittest.TestCase):
             "0000000d939102a5696e743136a363707501000200",
         )
 
+    def test_array_ext_wire_format_and_stats_fast_path(self):
+        from sglang.srt.observability.req_time_stats import APIServerReqTimeStats
+        from sglang.srt.utils.media_wire import encode_media
+        from sglang.srt.utils.msgpack_utils import _pack_buffer_ext
+
+        arr = array("q", [1, 42, -7])
+        fast_ext = enc_hook(arr)
+        legacy_ext = _pack_buffer_ext(1, "q", memoryview(arr).cast("B"))
+        self.assertEqual(fast_ext, legacy_ext)
+        self.assertEqual(ext_hook(1, memoryview(fast_ext.data)), arr)
+
+        with patch.object(io_struct, "uses_multimodal_ipc", return_value=True):
+            stats = APIServerReqTimeStats(created_time=12.5, first_token_time=13.25)
+            wrapped = io_struct.wrap_as_pickle(stats)
+            self.assertEqual(
+                wrapped.data,
+                encode_media(("stats", "APIServerReqTimeStats", stats.encode_json())),
+            )
+            restored = io_struct.unwrap_from_pickle(wrapped)
+            self.assertIsInstance(restored, APIServerReqTimeStats)
+            self.assertEqual(restored.encode_json(), stats.encode_json())
+
+            # Nested list/tuple state (e.g. tracing metadata) still falls back safely.
+            nested = {"disagg_mode": None, "enable_metrics": False, "tags": [1, (2, 3)]}
+            with patch.object(stats, "encode_json", return_value=nested):
+                wrapped_nested = io_struct.wrap_as_pickle(stats)
+            self.assertEqual(
+                wrapped_nested.data,
+                encode_media(("stats", "APIServerReqTimeStats", nested)),
+            )
+            restored_nested = io_struct.unwrap_from_pickle(wrapped_nested)
+            self.assertEqual(restored_nested.tags, [1, (2, 3)])
+
+            forged = io_struct.PickleWrapper(
+                encode_media(("stats", "NotATimeStats", {}))
+            )
+            with self.assertRaisesRegex(ValueError, "Invalid multimodal IPC field"):
+                io_struct.unwrap_from_pickle(forged)
+
     @unittest.skipUnless(torch.cuda.is_available(), "CUDA is not available")
     def test_empty_cpu_tensor_restore_ignores_default_device(self):
         previous_device = torch.get_default_device()

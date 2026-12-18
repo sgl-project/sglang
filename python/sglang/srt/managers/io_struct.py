@@ -79,7 +79,15 @@ from sglang.srt.utils.field_validators import (
     input_embeds_union_tag,
     validate_optional_list_i64_1d_2d,
 )
-from sglang.srt.utils.media_wire import MediaDecoder, encode_media
+from sglang.srt.utils.media_wire import (
+    MediaDecoder,
+)
+from sglang.srt.utils.media_wire import _decoder as _media_wire_decoder
+from sglang.srt.utils.media_wire import _encoder as _media_wire_encoder
+from sglang.srt.utils.media_wire import _Message as _MediaWireMessage
+from sglang.srt.utils.media_wire import (
+    encode_media,
+)
 from sglang.srt.utils.msgpack_utils import (
     _MSGPACK_EXT_MM_INPUTS_ERROR,
     dec_hook,
@@ -3134,6 +3142,27 @@ class WorkerPortHandshake:
     attn_cp_size: int
 
 
+_TIME_STATS_TYPES = {
+    APIServerReqTimeStats.__name__: APIServerReqTimeStats,
+    DPControllerReqTimeStats.__name__: DPControllerReqTimeStats,
+}
+_WRAPPER_RECORD_TYPES = (WorkerPortHandshake,)
+_PLAIN_STATS_SCALARS = (float, bool, str, bytes, type(None))
+
+
+def _is_plain_stats_value(value: object) -> bool:
+    t = type(value)
+    if t in _PLAIN_STATS_SCALARS:
+        return True
+    if t is int:
+        return -(2**63) <= value < 2**64
+    if t is dict:
+        return all(
+            type(k) is str and _is_plain_stats_value(v) for k, v in value.items()
+        )
+    return False
+
+
 def wrap_as_pickle(obj: object) -> object:
     if obj is None:
         return None
@@ -3141,12 +3170,24 @@ def wrap_as_pickle(obj: object) -> object:
         return obj
     if uses_multimodal_ipc():
         # Keep the positional wrapper layout used by the IPC structs.
-        if type(obj) in (APIServerReqTimeStats, DPControllerReqTimeStats):
-            return PickleWrapper(
-                encode_media(("stats", type(obj).__name__, obj.encode_json()))
-            )
+        obj_type = type(obj)
+        if obj_type is APIServerReqTimeStats or obj_type is DPControllerReqTimeStats:
+            state = obj.encode_json()
+            if _is_plain_stats_value(state):
+                return PickleWrapper(
+                    _media_wire_encoder.encode(
+                        _MediaWireMessage(
+                            1, ["tuple", ["stats", obj_type.__name__, state]]
+                        )
+                    )
+                )
+            return PickleWrapper(encode_media(("stats", obj_type.__name__, state)))
         if isinstance(obj, (BaseReq, BaseBatchReq)):
-            return PickleWrapper(encode_media(("message", msgpack_encode(obj))))
+            return PickleWrapper(
+                _media_wire_encoder.encode(
+                    _MediaWireMessage(1, ["tuple", ["message", msgpack_encode(obj)]])
+                )
+            )
         return PickleWrapper(encode_media(("data", obj)))
     return PickleWrapper(pickle.dumps(obj))
 
@@ -3156,24 +3197,33 @@ def unwrap_from_pickle(obj: Optional[object]) -> Optional[object]:
         return None
     if _USE_PICKLE_IPC and not uses_multimodal_ipc():
         return obj
-    if not isinstance(obj, PickleWrapper):
+    if type(obj) is not PickleWrapper and not isinstance(obj, PickleWrapper):
         # Already materialized: the embedded Rust server attaches in-process
         # objects (native-MM `mm_inputs`) without a pickle hop.
         return obj
     if uses_multimodal_ipc():
-        tag, *args = MediaDecoder((WorkerPortHandshake,)).decode(obj.data)
-        if tag == "stats":
-            name, state = args
-            cls = {
-                t.__name__: t for t in (APIServerReqTimeStats, DPControllerReqTimeStats)
-            }[name]
-            stats = object.__new__(cls)
-            stats.decode_json(state)
-            return stats
-        if tag == "message":
-            return _msgpack_decoder.decode(args[0])
-        if tag == "data":
-            return args[0]
+        raw = _media_wire_decoder.decode(obj.data).value
+        if type(raw) is list and len(raw) == 2 and raw[0] == "tuple":
+            items = raw[1]
+            if type(items) is list and items:
+                tag = items[0]
+                if tag == "stats" and len(items) == 3 and type(items[1]) is str:
+                    cls = _TIME_STATS_TYPES.get(items[1])
+                    if cls is None:
+                        raise ValueError("Invalid multimodal IPC field")
+                    raw_state = items[2]
+                    state = (
+                        raw_state
+                        if _is_plain_stats_value(raw_state)
+                        else MediaDecoder(_WRAPPER_RECORD_TYPES).unpack(raw_state)
+                    )
+                    stats = object.__new__(cls)
+                    stats.decode_json(state)
+                    return stats
+                if tag == "message" and len(items) == 2 and type(items[1]) is bytes:
+                    return _msgpack_decoder.decode(items[1])
+                if tag == "data" and len(items) == 2:
+                    return MediaDecoder(_WRAPPER_RECORD_TYPES).unpack(items[1])
         raise ValueError("Invalid multimodal IPC field")
     return pickle.loads(obj.data)
 
@@ -3233,6 +3283,7 @@ _struct_types = tuple(
 # as multiple str-like arms. Top-level strings use PickleWrapper; string fields
 # inside typed structs are still decoded by their struct schemas.
 _primitive_types = (int, float, bool, bytes)
+_ipc_top_level_types = (msgspec.Struct, *_primitive_types)
 _all_types = _struct_types + _primitive_types
 
 _msgpack_encoder = msgspec.msgpack.Encoder(enc_hook=enc_hook)
@@ -3257,7 +3308,7 @@ def hook_custom_types(*new_types: Type):
 
 
 def _maybe_wrap_pickle(obj: Any) -> Any:
-    if isinstance(obj, (msgspec.Struct, *_primitive_types)):
+    if isinstance(obj, _ipc_top_level_types):
         return obj
 
     raise TypeError(
@@ -3268,7 +3319,7 @@ def _maybe_wrap_pickle(obj: Any) -> Any:
 
 
 def _maybe_unwrap_pickle(obj: Any) -> Any:
-    if isinstance(obj, PickleWrapper):
+    if type(obj) is PickleWrapper:
         obj = (
             unwrap_from_pickle(obj) if uses_multimodal_ipc() else pickle.loads(obj.data)
         )

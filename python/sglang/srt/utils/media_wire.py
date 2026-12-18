@@ -21,6 +21,7 @@ class _Message(msgspec.Struct, forbid_unknown_fields=True):
     value: object
 
 
+_encoder = msgspec.msgpack.Encoder()
 _decoder = msgspec.msgpack.Decoder(_Message)
 _dtypes = {
     str(dtype): dtype
@@ -81,7 +82,7 @@ class MediaEncoder:
         self._memo = {}
 
     def encode(self, obj):
-        return msgspec.msgpack.encode(_Message(1, self.pack(obj)))
+        return _encoder.encode(_Message(1, self.pack(obj)))
 
     def pack(self, obj):
         cls = type(obj)
