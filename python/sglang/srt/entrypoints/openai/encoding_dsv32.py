@@ -279,32 +279,6 @@ def drop_thinking_messages(
     return messages_wo_thinking
 
 
-def _order_tool_results(messages: List[Dict[str, Any]], context_len: int) -> None:
-    # DSML omits IDs, so each result must occupy its invocation's position.
-    for index, message in enumerate(messages):
-        calls = message.get("tool_calls")
-        if message.get("role") != "assistant" or not calls:
-            continue
-
-        # Results already encoded in context must stay in place.
-        start = max(index + 1, context_len)
-        end = index + 1 + len(calls)
-        if end - start < 2 or end > len(messages):
-            continue
-        results = messages[start:end]
-        if any(result.get("role") != "tool" for result in results):
-            continue
-
-        call_ids = [call.get("id") for call in calls[-len(results) :]]
-        by_id = {result.get("tool_call_id"): result for result in results}
-        if (
-            None not in call_ids
-            and len(by_id) == len(results)
-            and by_id.keys() == set(call_ids)
-        ):
-            messages[start:end] = [by_id[call_id] for call_id in call_ids]
-
-
 def encode_messages(
     messages: List[Dict[str, Any]],
     thinking_mode: str,
@@ -314,7 +288,6 @@ def encode_messages(
 ) -> str:
     context = context if context else []
     full_messages = context + messages
-    _order_tool_results(full_messages, context_len=len(context))
 
     prompt = bos_token if add_default_bos_token and len(context) == 0 else ""
 
