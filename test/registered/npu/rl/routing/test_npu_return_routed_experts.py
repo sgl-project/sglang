@@ -169,6 +169,10 @@ class RoutedExpertsTestMixin:
                 )
 
 
+@unittest.skipUnless(
+    weights.case_available(CASE),
+    f"{CASE.id}: model config not found ({CASE.local_path})",
+)
 class TestNpuReturnRoutedExperts(RoutedExpertsTestMixin, CustomTestCase):
     tp_size = 2
     moe_a2a_backend = "none"
@@ -295,6 +299,10 @@ class TestNpuReturnRoutedExperts(RoutedExpertsTestMixin, CustomTestCase):
         )
 
 
+@unittest.skipUnless(
+    weights.case_available(CASE),
+    f"{CASE.id}: model config not found ({CASE.local_path})",
+)
 class TestNpuRoutedExpertsAttentionTP(RoutedExpertsTestMixin, CustomTestCase):
     tp_size = 4
     moe_a2a_backend = "ascend_ops"
