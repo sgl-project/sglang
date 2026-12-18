@@ -2,6 +2,7 @@
 
 mod video;
 
+use dynamo_multimodal::audio::decode::{DecodeLimits as AudioDecodeLimits, decode_wav_pcm16};
 use dynamo_multimodal::image::decode::{DecodeLimits, decode_rgb};
 use dynamo_multimodal::image::resize::Resample;
 use dynamo_multimodal::processor::{
@@ -85,6 +86,24 @@ impl MmProcessor {
     /// Expand an images-only prompt; see [`Self::process_media`].
     pub fn process(&self, input_ids: &[i32], images: &[&[u8]]) -> Result<MmOutput, ProcessorError> {
         self.process_media(input_ids, images, &[], &NoText)
+    }
+
+    /// Process one PCM16 WAV through the selected shared audio family.
+    pub fn process_audio(
+        &self,
+        input_ids: &[i32],
+        bytes: &[u8],
+        limits: &AudioDecodeLimits,
+    ) -> Result<MmOutput, ProcessorError> {
+        let decoded = decode_wav_pcm16(bytes, limits).map_err(mm_error)?;
+        self.expand(
+            input_ids,
+            std::iter::once(Ok(MmDecoded {
+                media: decoded,
+                hash: content_hash_bytes(bytes),
+            })),
+            &NoText,
+        )
     }
 
     /// Expand a prompt and preprocess its media, as Python's `process_mm_data_async`
@@ -304,12 +323,14 @@ fn tally(modalities: &[Modality]) -> String {
     parts.join(", ")
 }
 
-/// The images-only path's encoder: no image expansion has text in it.
+/// Used by image and audio expansions that only insert placeholder tokens.
 struct NoText;
 
 impl TextEncoder for NoText {
     fn encode(&self, _text: &str) -> dynamo_multimodal::Result<Vec<i32>> {
-        Err(MmError::internal("an image expansion asked for text"))
+        Err(MmError::internal(
+            "media expansion requested a text encoder but none was supplied",
+        ))
     }
 }
 

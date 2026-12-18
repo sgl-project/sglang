@@ -3,7 +3,7 @@
 import contextlib
 import unittest
 from itertools import product
-from types import SimpleNamespace
+from types import MethodType, SimpleNamespace
 from unittest import mock
 
 import torch
@@ -132,6 +132,10 @@ class TestSymmetricMemoryGraphCapture(CustomTestCase):
                             mock.patch("torch.cuda.CUDAGraph", return_value=object())
                         )
                         if module is breakable:
+                            # capture_one runs the retained capture in _capture_body.
+                            backend._capture_body = MethodType(
+                                backend_class._capture_body, backend
+                            )
                             stack.enter_context(
                                 mock.patch.object(
                                     module, "BreakableCUDAGraph", return_value=object()
