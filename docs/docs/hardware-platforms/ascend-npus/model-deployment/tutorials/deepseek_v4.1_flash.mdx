@@ -38,6 +38,8 @@ The following table summarizes the A3 and A5 script settings. For parameter deta
 | NPU graph decode batch sizes | `--cuda-graph-bs-decode 1 2 4 8 16 25` | `--cuda-graph-bs-decode 1 2 4 8 16 25` |
 | DSpark (Static) | Disabled by default (`ENABLE_DSPARK=1` to enable). Also sets draft-model quantization to `modelslim` and draft KV cache dtype to `bf16`. | Disabled by default (`ENABLE_DSPARK=1` to enable); optional arguments are included in the script. |
 | DSpark Compact | `ENABLE_DSPARK=1 SGLANG_RAGGED_VERIFY_MODE=compact` with `--speculative-dspark-sps-table-path`. See [DSpark Compact](#dspark-compact-optional). | `ENABLE_DSPARK=1 SGLANG_RAGGED_VERIFY_MODE=compact` with `--speculative-dspark-sps-table-path`. See [DSpark Compact](#dspark-compact-optional). |
+| Engram host offload | Optional. See [Engram host offload](#engram-host-offload). | Optional. See [Engram host offload](#engram-host-offload). |
+| Prefill context parallelism | Optional. See [CP usage](#prefill-context-parallelism). | Optional. See [CP usage](#prefill-context-parallelism). |
 
 ## Prerequisites
 
@@ -149,18 +151,18 @@ or an online acceptance estimator supported by the runtime.
     </tr>
     <tr>
       <td style={{ whiteSpace: "nowrap" }}><code>NODE_IPS</code></td>
-      <td>List the node's communication IP, for example <code>NODE_IPS=("192.168.25.209")</code>.</td>
-      <td>List all node communication IPs in the same order on every node, for example <code>NODE_IPS=("192.168.25.209" "192.168.25.212")</code>. Do not include port numbers.</td>
+      <td>List the node's communication IP, for example <code>NODE_IPS=("&lt;NODE_0_IP&gt;")</code>.</td>
+      <td>List all node communication IPs in the same order on every node, for example <code>NODE_IPS=("&lt;NODE_0_IP&gt;" "&lt;NODE_1_IP&gt;")</code>. Do not include port numbers.</td>
     </tr>
     <tr>
       <td style={{ whiteSpace: "nowrap" }}><code>NODE_RANK</code></td>
       <td>Set <code>NODE_RANK=0</code>.</td>
-      <td>Set the rank separately on each node according to its position in <code>NODE_IPS</code>. For the example above, use <code>NODE_RANK=0</code> on <code>192.168.25.209</code> and <code>NODE_RANK=1</code> on <code>192.168.25.212</code>.</td>
+      <td>Set the rank separately on each node according to its position in <code>NODE_IPS</code>. For the example above, use <code>NODE_RANK=0</code> on <code>&lt;NODE_0_IP&gt;</code> and <code>NODE_RANK=1</code> on <code>&lt;NODE_1_IP&gt;</code>.</td>
     </tr>
     <tr>
       <td style={{ whiteSpace: "nowrap" }}><code>HCCL_IF</code></td>
       <td>The single-node example uses <code>HCCL_IF="lo"</code>. To inspect available interfaces, run <code>ip -br addr</code>. To check the route to a peer, run <code>ip route get &lt;peer-node-ip&gt;</code>; use the interface shown after <code>dev</code> as <code>HCCL_IF</code>.</td>
-      <td>Set <code>HCCL_IF</code> separately on each node to its local interface for HCCL communication. For example, configure the interface on <code>192.168.25.209</code> on that node, and the interface on <code>192.168.25.212</code> on the other node. Interface names may be the same or different, depending on the cluster configuration.</td>
+      <td>Set <code>HCCL_IF</code> separately on each node to its local interface for HCCL communication. Configure the interface on <code>&lt;NODE_0_IP&gt;</code> on that node, and the interface on <code>&lt;NODE_1_IP&gt;</code> on the other node. Interface names may be the same or different, depending on the cluster configuration.</td>
     </tr>
     <tr>
       <td style={{ whiteSpace: "nowrap" }}><code>GLOO_SOCKET_IFNAME</code></td>
@@ -228,7 +230,7 @@ PORT=30000
 DIST_PORT=5567
 
 # Single-node example
-NODE_IPS=("192.168.25.209")
+NODE_IPS=("<NODE_0_IP>")
 NODE_RANK=0
 HCCL_IF="lo"
 NNODES="${#NODE_IPS[@]}"
@@ -351,7 +353,7 @@ PORT=30000
 DIST_PORT=5567
 
 # Single-node example
-NODE_IPS=("192.168.25.209")
+NODE_IPS=("<NODE_0_IP>")
 NODE_RANK=0
 HCCL_IF="lo"
 NNODES="${#NODE_IPS[@]}"
@@ -957,7 +959,7 @@ sgl-router \
     --port 6688
 ```
 
-### HiCache with Mooncake storage
+## HiCache with Mooncake storage
 
 This example configures HiCache with Mooncake storage as an L3 tier. Set `HICACHE_RATIO` for your workload, replace the IP placeholders and backend tag, and use a Mooncake-compatible SGLang/Ascend environment.
 
@@ -972,6 +974,110 @@ This example configures HiCache with Mooncake storage as an L3 tier. Set `HICACH
   --hicache-storage-backend-extra-config '{"master_server_address":"<IP>:50193","master_metrics_port":19193,"metadata_server":"P2PHANDSHAKE","protocol":"ascend","global_segment_size":"8gb","local_hostname":"<IP>","extra_backend_tag":"dsv41-a5-hicache-l3"}' \
   --hicache-storage-prefetch-policy timeout
 ```
+
+## Engram host offload
+
+Engram is a model component that retrieves embeddings for token sequences from hash tables.
+During inference, the model uses token-derived hash IDs to select rows from each Engram layer's
+table. It projects the retrieved embeddings and combines them with the layer's hidden states
+through a gating operation.
+
+By default, SGLang keeps the tables in NPU high-bandwidth memory (HBM). On Ascend A3 and A5,
+Engram host offload places the tables in a shared MemFabric pool in host memory. The NPUs fetch
+the rows needed for each lookup and perform the subsequent computation on the device. This
+reduces the HBM used by the tables and leaves more space for the KV cache. Host offload can
+be enabled independently of HiCache and Mooncake.
+
+### Prerequisites
+
+Install `memfabric-hybrid` with `Offload.join`, `Offload.synchronize`, and matching
+`acc_offload` kernels. The SGLang NPU Docker image pins `memfabric-hybrid==1.5.0.dev20261127`.
+If the wheel cannot find the matching kernels, set `MEMFABRIC_HYBRID_EXTEND_LIB_PATH`
+to the kernel library path. On A3, install an `sgl-kernel-npu` wheel that provides
+`embedding.mapped_engram_gather`.
+
+DeepSeek-V4.1-Flash has two Engram tables. A complete copy uses approximately 189 GiB
+on A3 and 184 GiB on A5 before pool alignment. Reserve additional host memory for
+alignment and model loading. Actual pool usage depends on the checkpoint and configuration.
+MXFP4 Engram tables do not support host offload. See the
+[Engram tables guide](/docs/advanced_features/engram#ascend-host-pools) for pool settings.
+
+### Enable host offload
+
+For a single-node deployment, ensure the default MemFabric store port (`8500`) is
+available. Configure the unified script for your node as described above, including
+`NODE_IPS`, `NODE_RANK`, `HCCL_IF`, and `GLOO_SOCKET_IFNAME`. Replace the model path
+with the checkpoint path inside your container. The scripts forward extra arguments
+to the server.
+
+<Tabs>
+  <Tab title="A3 Series">
+
+```bash
+MODEL_PATH=/path/to/DeepSeek-V4.1-Flash-1017-w4a8 \
+  bash launch_dsv41_a3.sh --engram-config '{"placement":"cpu","replication":"per_node"}'
+```
+
+  </Tab>
+  <Tab title="950PR/DT Series (A5)">
+
+```bash
+MODEL_PATH=/path/to/DeepSeek-V4.1-Flash-1017 \
+  bash launch_dsv41_a5.sh --engram-config '{"placement":"cpu","replication":"per_node"}'
+```
+
+  </Tab>
+</Tabs>
+
+`placement="cpu"` stores the tables in host memory. The example keeps a full copy
+on each node. After starting the server, check the startup logs for
+`[engram_offload]` messages containing `OFFLOAD mode engaged` and `pool chunk ready`.
+To return the tables to HBM, remove `--engram-config` and restart the server.
+
+## Prefill context parallelism
+
+Prefill context parallelism (CP) distributes prompt tokens across NPU ranks to share the
+prefill workload. The `interleave` strategy assigns newly extended tokens by their flattened
+index in the batch. With CP=2, rank 0 receives even indices and rank 1 receives odd indices.
+
+For DeepSeek-V4.1, SGLang automatically sets the attention CP size to
+`TP_SIZE / ATTN_DP_SIZE` when prefill CP is enabled.
+
+### Usage
+
+Add these options to the unified launch command to enable prefill CP with the
+`interleave` strategy:
+
+```bash
+--enable-prefill-cp \
+--cp-strategy interleave
+```
+
+Set `--attn-dp-size` to a divisor of `--tp-size` smaller than TP to get CP > 1.
+On a single A3 node, set `DP_SIZE=8` in the unified A3 script with `TP_SIZE=16`
+to obtain CP=2. On a single A5 node, set `DP_SIZE=4` with `TP_SIZE=8` to obtain CP=2.
+The scripts default to `DP_SIZE=TP_SIZE`, which gives CP=1. Check `attn_cp_size`
+in the startup log to confirm the resolved value.
+
+The Ascend DSV4 attention backend does not support breakable prefill graphs with
+CP or DCP. On a worker using CP or DCP, set `--cuda-graph-backend-prefill disabled`
+if the breakable prefill graph is enabled. Decode graphs can remain enabled.
+
+For Mooncake PD disaggregation, enable CP only on the **Prefill** worker. In the
+A5 PD script above, set `P_DP_SIZE=4` and keep `D_DP_SIZE=8`. In the Prefill
+command, replace `--attn-dp-size 8` with `--attn-dp-size "$P_DP_SIZE"` and add
+the following options. Replace
+`--disable-prefill-cuda-graph` if it is already present.
+
+```bash
+--enable-prefill-cp \
+--cp-strategy interleave \
+--cuda-graph-backend-prefill disabled
+```
+
+Keep `--tp-size 8 --attn-dp-size 8` on Decode (CP=1), or use
+`--attn-dp-size "$D_DP_SIZE"` to read the same value from the variable. When using DSpark with PD,
+set `SGLANG_RAGGED_VERIFY_MODE=static` and keep `--dcp-size 1` on both workers.
 
 ## Functional verification
 
