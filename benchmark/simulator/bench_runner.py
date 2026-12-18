@@ -108,11 +108,10 @@ class SGLangBenchmarkRunner(BaseBenchmarkRunner):
                 "total_request": len(dataset),  # Include the warmup requests.
                 "created_time": created_time,
             }
-            # The PD runner sets this on the decode pass; Decode waits for it.
-            if "kv_xfer_visible_s" in req.custom_params:
-                simulation_params["kv_xfer_visible_s"] = req.custom_params[
-                    "kv_xfer_visible_s"
-                ]
+            # The PD runner sets these on the decode pass; Decode waits for them.
+            for key in ("kv_xfer_visible_s", "kv_xfer_after_alloc"):
+                if key in req.custom_params:
+                    simulation_params[key] = req.custom_params[key]
 
             yield (req, simulation_params)
 

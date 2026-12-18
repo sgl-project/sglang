@@ -1,5 +1,6 @@
 """In-process benchmark runner for prefill/decode disaggregation."""
 
+import copy
 import heapq
 import math
 import random
@@ -8,6 +9,7 @@ from itertools import count
 from typing import Optional, Sequence, Union
 from urllib.parse import urlsplit
 
+import msgspec
 import numpy as np
 from sglang_simulator.compat import validate_pd_simulation_mode
 from sglang_simulator.dataset import BaseDataset, GenericRequest, SimpleDataset
@@ -18,7 +20,10 @@ from sglang_simulator.simulation.benchmark.routing_policy import (
     Worker,
 )
 from sglang_simulator.simulation.manager import ConfigManager
-from sglang_simulator.simulation.sglang.kv_waves import plan_kv_transfers
+from sglang_simulator.simulation.sglang.kv_waves import (
+    DECODE_ALLOCATION_POLICIES,
+    plan_kv_transfers,
+)
 from sglang_simulator.simulation.types import RequestStats
 from sglang_simulator.simulation.utils import calc_metrics
 from sglang_simulator.utils.logger import get_logger
@@ -217,6 +222,9 @@ class PDDisaggBenchmarkRunner(BaseBenchmarkRunner):
     Routing happens before both passes. When the router reads instance load
     and has no completion times, the workload runs ``routing_rounds`` times,
     each round routed with the completion times of the round before.
+
+    Every instance must share one ``disaggregation_decode_allocation_policy``,
+    as SGLang requires; it decides how prefill's chunks become KV sends.
     """
 
     def __init__(
@@ -233,6 +241,17 @@ class PDDisaggBenchmarkRunner(BaseBenchmarkRunner):
             raise ValueError("routing_rounds must be >= 1")
         prefill_args = _as_list(prefill_server_args)
         decode_args = _as_list(decode_server_args)
+        self.decode_allocation_policy = _shared_allocation_policy(
+            prefill_args + decode_args
+        )
+        if self.decode_allocation_policy == "prefill_complete":
+            for args in decode_args:
+                _check_prefill_complete_decode(args)
+            # SGLang defers allocation only over Mooncake or NIXL, but simulated
+            # decode runs on the fake transport. This runner models the deferral
+            # (KV plan and Decode transfer gate), so the decode instances run as
+            # `early`. Prefill keeps its policy and SGLang validates it as usual.
+            decode_args = [_as_early_decode(args) for args in decode_args]
         self.router = router if router is not None else PDRouter()
         base_dir = output_dir or SGLANG_SIMULATOR_OUTPUT_DIR
         self.prefill_runners = []
@@ -364,12 +383,18 @@ class PDDisaggBenchmarkRunner(BaseBenchmarkRunner):
                 for req in dataset
             },
             accelerator_bandwidth=None if nominal_gb is None else nominal_gb * 1e9,
+            decode_allocation_policy=self.decode_allocation_policy,
         )
         self.transfers = plan.transfers
+        # Under prefill_complete the handoff starts only once Decode has
+        # allocated, so a late allocation delays it (see the transfer gate).
+        deferred = self.decode_allocation_policy == "prefill_complete"
         for req in dataset:
             transfer = self.transfers.get(req.extra_args.get("rid"))
             if transfer is not None:
                 req.custom_params["kv_xfer_visible_s"] = transfer.visible_s
+                if deferred:
+                    req.custom_params["kv_xfer_after_alloc"] = True
         logger.info(
             "KV waves: annotated %d/%d requests on %d transfer queue(s); estimator=%s",
             len(self.transfers),
@@ -513,6 +538,7 @@ class PDDisaggBenchmarkRunner(BaseBenchmarkRunner):
                 for req, arrival in zip(dataset, arrivals):
                     req.custom_params["created_time"] = arrival
                     req.custom_params.pop("kv_xfer_visible_s", None)
+                    req.custom_params.pop("kv_xfer_after_alloc", None)
                 self.flush_cache()
             previous = self.routes
             self.route_requests(dataset, end_times)
@@ -621,3 +647,67 @@ def _as_list(server_args) -> list:
     if not server_args:
         raise ValueError("PD disaggregation needs at least one instance per role")
     return server_args
+
+
+def _shared_allocation_policy(server_args: Sequence) -> str:
+    """The one decode allocation policy every instance must be launched with."""
+    policies = {
+        getattr(args, "disaggregation_decode_allocation_policy", "early")
+        for args in server_args
+    }
+    if len(policies) != 1:
+        raise ValueError(
+            "Every PD instance needs the same "
+            f"disaggregation_decode_allocation_policy, got {sorted(policies)}"
+        )
+    (policy,) = policies
+    if policy not in DECODE_ALLOCATION_POLICIES:
+        raise ValueError(
+            f"PD simulation does not model decode allocation policy {policy!r}; "
+            f"expected one of {DECODE_ALLOCATION_POLICIES}"
+        )
+    return policy
+
+
+def _as_early_decode(args):
+    """A copy of decode ``args`` that runs with the ``early`` policy."""
+    if isinstance(args, msgspec.Struct):
+        return msgspec.structs.replace(
+            args, disaggregation_decode_allocation_policy="early"
+        )
+    args = copy.copy(args)
+    args.disaggregation_decode_allocation_policy = "early"
+    return args
+
+
+def _check_prefill_complete_decode(args) -> None:
+    """Reject the decode options SGLang rejects under prefill_complete.
+
+    Simulated decode instances run as ``early`` (see ``_as_early_decode``), so
+    SGLang's own check never sees them. Prefill keeps its policy and backend,
+    and SGLang checks it as usual.
+    """
+    unsupported = []
+    if getattr(args, "attn_cp_size", 1) != 1:
+        unsupported.append("attention context parallelism")
+    if getattr(args, "pp_size", 1) != 1:
+        unsupported.append("decode pipeline parallelism")
+    if getattr(args, "decoupled_spec_role", "null") != "null":
+        unsupported.append("decoupled speculation")
+    if getattr(args, "enable_pd_role_switch", False):
+        unsupported.append("runtime PD role switching")
+    if getattr(args, "encoder_only", False) or getattr(args, "language_only", False):
+        unsupported.append("encoder disaggregation")
+    if getattr(args, "enable_hisparse", False):
+        unsupported.append("HiSparse")
+    if getattr(args, "disaggregation_decode_host_receive_threshold", 1.0) < 1:
+        unsupported.append("decode host KV buffering")
+    if getattr(args, "disaggregation_decode_enable_radix_cache", False) or getattr(
+        args, "enable_hierarchical_cache", False
+    ):
+        unsupported.append("decode radix cache or decode HiCache")
+    if unsupported:
+        raise ValueError(
+            "--disaggregation-decode-allocation-policy prefill_complete does not "
+            "yet support " + ", ".join(unsupported)
+        )

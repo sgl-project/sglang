@@ -629,10 +629,16 @@ The run has two passes with a transfer step between them:
    each request's next eligible wave, which becomes eligible after its
    predecessor finishes. Cross-request order can therefore differ from strict
    production enqueue FIFO; this is a timing-model approximation, not a replay
-   of the worker queue.
+   of the worker queue. Under
+   `disaggregation_decode_allocation_policy="prefill_complete"`, prefill signals
+   readiness only after its final chunk and decode allocates before anything is
+   sent, so each request becomes one send of its whole prompt,
+   `bootstrap_alpha_s` after its prefill ends.
 3. The decode pass always starts each request at the end of its own prefill and holds
    it in the transfer queue until the part of the transfer that prefill did not
-   hide has elapsed.
+   hide has elapsed. Under `prefill_complete` nothing is sent before decode
+   allocates the request's KV, so a decode instance that is short of KV shifts
+   the whole planned handoff, not only the admission.
 
 `metrics` reports client-visible TTFT and TPOT across both passes, plus lists of
 per-instance metrics under `prefill` and `decode`; the prefill metrics include
@@ -663,9 +669,18 @@ Requirements:
   managers, senders and receivers inside the simulation process only and never
   initializes a Mooncake engine, so CPU PD simulation needs neither Mooncake nor
   GPU drivers.
-- Only the default `disaggregation_decode_allocation_policy="early"` is
-  supported; deferred allocation and bootstrap notification of
-  `prefill_complete` are not modelled and raise an error.
+- Every instance needs the same `disaggregation_decode_allocation_policy`, as
+  in SGLang. OFFLINE models `early` (the default) and `prefill_complete`;
+  BLOCKING supports only `early`, since its simulated bootstrap server has no
+  readiness notification. SGLang defers allocation only over Mooncake or NIXL,
+  so under `prefill_complete` the runner launches its decode instances as
+  `early` on the `fake` backend and models the deferral itself, after rejecting
+  the decode options SGLang rejects with `prefill_complete`. A decode server
+  launched directly with a deferred policy is rejected.
+- Because the decode pass starts at prefill end, the model does not hold decode
+  KV for `early` requests that are still waiting for or running prefill. Two
+  passes also cannot make prefill keep a request's KV while it waits for decode
+  to allocate.
 - The decode instance always uses the `fake` backend, so decode radix cache is
   unavailable and the whole prompt is transferred.
 
@@ -688,7 +703,7 @@ A send costs `alpha + bytes / bandwidth` plus a sampled excursion.
 | `network_profiles` | Path to a JSON file of profiles by name, or the mapping itself. A relative path is tried from the working directory, then from the configuration file's directory and its parents. Required with `network`. |
 | `alpha_us` | Per-send fixed cost. Default `0`. |
 | `bandwidth_gbps` | Effective bandwidth of one rank's share of a send. Default: the accelerator's nominal inter-node bandwidth. |
-| `bootstrap_alpha_s` | Time after arrival at which the decode bootstrap completes. Nothing is sent before it: earlier chunks are merged into the next send, and a prefill that finishes first waits for it. Default `0`, for a bootstrap that completes before a request's first batch. |
+| `bootstrap_alpha_s` | Time after arrival at which the decode bootstrap completes. Nothing is sent before it: earlier chunks are merged into the next send, and a prefill that finishes first waits for it. Under `prefill_complete` it is the readiness handshake after prefill ends instead. Default `0`, for a bootstrap that completes before a request's first batch. |
 | `excursion` | Delays above the alpha-beta line, in the profile format below. |
 | `max_inflight_waves` | Sends of different requests that may overlap in one transfer queue. Default `1`, as a Mooncake queue sends one chunk at a time. |
 | `transfer_queues` | Transfer queues per prefill instance (SGLang's `SGLANG_DISAGGREGATION_QUEUE_SIZE`). A request uses the queue Mooncake picks from its bootstrap room (a SplitMix64 hash modulo `transfer_queues`), so the requests of one decode instance spread over all queues. Default `4`. |

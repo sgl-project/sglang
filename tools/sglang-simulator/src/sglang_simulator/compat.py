@@ -105,6 +105,17 @@ def apply_simulator_server_args(target) -> None:
         overrides.update(CPU_ATTENTION_OVERRIDES)
     if mode == "decode":
         overrides.update(SIMULATOR_DECODE_OVERRIDES)
+        policy = _server_option(target, "disaggregation_decode_allocation_policy")
+        if policy is not None and policy != "early":
+            # SGLang defers decode allocation only over Mooncake or NIXL, but
+            # simulated decode runs on the fake transport. Only the OFFLINE PD
+            # benchmark models the deferral (in its KV plan and Decode transfer
+            # gate), and it launches its decode instances as `early` itself.
+            raise ValueError(
+                "Simulated decode runs on the fake transport and cannot defer KV "
+                f"allocation ({policy!r}); run deferred policies through the "
+                "OFFLINE PD benchmark (PDDisaggBenchmarkRunner)"
+            )
 
     if isinstance(target, dict):
         target.update(overrides)
