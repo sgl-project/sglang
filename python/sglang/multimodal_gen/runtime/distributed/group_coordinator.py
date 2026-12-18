@@ -95,6 +95,18 @@ def diffusion_all_reduce(tensor: torch.Tensor, group_name: str) -> torch.Tensor:
     return _groups[group_name]()._all_reduce_out_of_place(tensor)
 
 
+# Under compile, dist.all_to_all_single traces into a functional collective
+# whose host-side work (Work object, wait_tensor, events) costs more CPU than
+# the exchange itself on small Ulysses shards, once per attention layer.
+# Opaque like diffusion_all_reduce: the group's own NCCL all-to-all runs
+# inside the op.
+@register_custom_op(out_shape="tensor")
+def diffusion_ulysses_all_to_all(
+    tensor: torch.Tensor, group_name: str
+) -> torch.Tensor:
+    return _groups[group_name]()._ulysses_all_to_all_out_of_place(tensor)
+
+
 def _split_tensor_dict(
     tensor_dict: Dict[str, Union[torch.Tensor, Any]], prefix: str = ""
 ) -> Tuple[List[Tuple[str, Any]], List[torch.Tensor]]:
@@ -990,3 +1002,31 @@ class SequenceParallelGroupCoordinator(GroupCoordinator):
             # when Ring Attention is supported on CPU. The current SP handle
             # is only valid when ring_degree == 1.
             self.ulysses_shm_handle = self.shm_handle
+        # diffusion_ulysses_all_to_all reaches the group by name: only a group
+        # that owns its registry entry (not an over_group view, which shares
+        # its parent's name) and whose Ulysses group is the whole SP group
+        # (ring degree 1, so the group's communicator spans the Ulysses ranks)
+        # takes the op.
+        entry = _groups.get(self.unique_name)
+        self.ulysses_all_to_all_op_group = (
+            self.unique_name
+            if entry is not None and entry() is self and self.ring_world_size == 1
+            else None
+        )
+
+    def _ulysses_all_to_all_out_of_place(self, input_: torch.Tensor) -> torch.Tensor:
+        """Equal-split all-to-all over the Ulysses group into a new tensor.
+
+        Raw NCCL send/recv in one group on the current stream through the
+        group's pynccl communicator (created on first use, on every rank at
+        the same exchange); torch.distributed where there is none.
+        """
+        output = torch.empty_like(input_)
+        pynccl_comm = getattr(self.device_communicator, "pynccl_comm", None)
+        if pynccl_comm is not None and not pynccl_comm.disabled:
+            pynccl_comm.all_to_all_single(output, input_)
+        else:
+            torch.distributed.all_to_all_single(
+                output, input_, group=self.ulysses_group
+            )
+        return output
