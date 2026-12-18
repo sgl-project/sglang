@@ -119,9 +119,15 @@ def _draft_window(window):
 
 
 def _storage(
-    *, windows=(), state=False, full_tokens=64, window_tokens=64, fused_draft=None
+    *,
+    windows=(),
+    state=False,
+    full_tokens=64,
+    window_tokens=64,
+    fused_draft=None,
+    page_size=4,
 ):
-    """A storage of page 4: one FULL layer, a layer per window length (None
+    """A storage of ``page_size`` (4): one FULL layer, a layer per window length (None
     for one the model does not state), with ``state`` two state layers, and
     a ``fused_draft``'s bands."""
     setup_allocator_context()
@@ -139,7 +145,7 @@ def _storage(
         state_geometry=_STATE if state else None,
         checkpoint_interval=4 if state else None,
     )
-    plan = plan_kv_storage(decls, page_size=4, fused_draft=fused_draft)
+    plan = plan_kv_storage(decls, page_size=page_size, fused_draft=fused_draft)
     sized = size_plan(
         plan,
         KVSizingInputs(
@@ -222,6 +228,7 @@ def _req(rid, prompt, max_new_tokens=4):
     req.needs_host_load_back.return_value = False
     req.last_node = MagicMock()
     req.beam_group = None
+    req.session = None
     return req
 
 
@@ -256,9 +263,11 @@ class _AdderCase(CustomTestCase):
         req.prefix_len = req.extend_end
         return held
 
-    def _runs_alone(self, allocator, prompt, max_new):
+    def _runs_alone(self, allocator, prompt, max_new, *, ignore_eos=False):
         """Whether a lone request runs every chunk of its prompt."""
         req = _req("lone", prompt, max_new_tokens=max_new)
+        req.sampling_params.ignore_eos = ignore_eos
+        req.origin_input_ids = list(range(prompt))
         adder = self._adder(allocator)
         adder.add_one_req(req, has_chunked_req=False, truncation_align_size=None)
         if adder.can_run_list != [req]:
@@ -423,7 +432,15 @@ class TestMemoryClip(_AdderCase):
                             refused += 1
                         else:
                             accepted += 1
-                            self.assertTrue(self._runs_alone(allocator, prompt, limit))
+                            for ignore_eos in (False, True):
+                                self.assertTrue(
+                                    self._runs_alone(
+                                        _window_pool(4096),
+                                        prompt,
+                                        limit,
+                                        ignore_eos=ignore_eos,
+                                    )
+                                )
             self.assertGreater(accepted, 0)
             self.assertGreater(refused, 0)
 

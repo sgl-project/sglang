@@ -785,8 +785,10 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
 
     @capacity_decision
     def _prealloc_reservation_fits(
-        self, demand: KVDemand, *, budget: _PreallocBudget
+        self, demand: KVDemand, *, budget: _PreallocBudget, req: Optional[Req] = None
     ) -> bool:
+        if req is not None and self._use_decode_demand:
+            return budget.admits(demand, req=req)
         return budget.admits(demand)
 
     @capacity_decision
@@ -798,7 +800,7 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
         state_slots: int,
         budget: _PreallocBudget,
     ) -> bool:
-        if not self._prealloc_reservation_fits(admission, budget=budget):
+        if not self._prealloc_reservation_fits(admission, budget=budget, req=req):
             return False
         allocator = self.token_to_kv_pool_allocator
         full_len = pre_alloc_fill_len(req)
@@ -1019,9 +1021,10 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
         if count_retracted:
             for req in self.retracted_queue:
                 budget.reserve_retracted(
+                    req,
                     self._decode_reservation(
                         budget, req, self._pending_state_slots(req)
-                    )
+                    ),
                 )
         budget.reserve_restore(self._hicache_pending_restore_tokens())
         return budget
@@ -2184,7 +2187,9 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
                     retractable_window_tokens,
                     state_slots,
                 )
-            if not self._prealloc_reservation_fits(admission, budget=budget):
+            if not self._prealloc_reservation_fits(
+                admission, budget=budget, req=decode_req.req
+            ):
                 if prefix_match is not None and prefix_match.l1_prefix_len > 0:
                     self.tree_cache.unlock(decode_req.req.lock)
                     decode_req.req.lock = None
