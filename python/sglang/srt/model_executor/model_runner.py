@@ -1486,9 +1486,10 @@ class ModelRunner:
                 )
             ):
                 continue
-
             qp = m.q_b_proj if m.has_q_b_proj else m.q_proj
-            w_kc = m.w_kc if _is_npu else absorb_weight_16bit(m.w_kc, m.w_scale)
+            # q-replicate needs a 16-bit or per-tensor fp8 absorb weight;
+            # anything else keeps the per-layer Q all-gather.
+            w_kc = absorb_weight_16bit(m.w_kc, m.w_scale)
             if w_kc is None:
                 logger.warning("dcp_replicate_q_proj: skipping unsupported w_kc")
                 continue
@@ -1511,7 +1512,7 @@ class ModelRunner:
             else:
                 logger.warning("dcp_replicate_q_proj: skipping unsupported q-proj")
                 continue
-            m.w_kc_qrep = dcp_group.all_gather(w_kc.contiguous(), dim=0)
+            m.w_kc_qrep = dcp_group.all_gather(w_kc, dim=0)
             if not _is_npu:
                 w_vc = absorb_weight_16bit(m.w_vc, m.w_scale)
                 if w_vc is not None:
