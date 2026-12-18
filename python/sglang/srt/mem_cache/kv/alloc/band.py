@@ -38,6 +38,7 @@ from typing import (
     Generic,
     Hashable,
     List,
+    NamedTuple,
     Optional,
     Sequence,
     Set,
@@ -50,7 +51,11 @@ import numpy as np
 import torch
 from torch.profiler import record_function
 
-from sglang.kernels.ops.memory.page_pack import pack_pairs, remap_packed_pages
+from sglang.kernels.ops.memory.page_pack import (
+    pack_pairs,
+    packed_free_pages,
+    remap_packed_pages,
+)
 from sglang.kernels.ops.memory.virtual_slot import (
     alloc_bind_inplace,
     free_unbind_inplace,
@@ -106,6 +111,27 @@ _SIGNAL_HANDLERS_INSTALLED = False
 # The key a HiCache load fixes its reserved pages under, from reservation to
 # the submission of its H2D copy.
 _LOAD_RESERVATION = "load"
+
+
+class PinnedPages(NamedTuple):
+    """What unreleased network transfers keep in place in one end's span:
+    ``extent`` ``[first, end)``, anchored at the band's base and reaching its
+    farthest pinned page (None when they hold none of it), and the pending
+    pages among them. The planner and the pack read only that far side, while
+    the anchor keeps a pinned end distinct from an unpinned one. The pending
+    pages are the only pinned pages a device pack names, since its frontier
+    covers the extent and no live page outside it is touched by the network.
+
+    ``reader_ranges`` optionally carries ``(signal, lo, hi)`` half-open page
+    bounds within the band's span for each active `StreamTransfer` reader
+    (e.g. a HiCache D2H backup), read in the same device-to-host batch; when
+    present, `Band._move_packed_pages` fences only the intersection of each
+    reader with the vacated interval instead of fencing the whole vacated span
+    behind every active reader."""
+
+    extent: Optional[Tuple[int, int]] = None
+    pending: Tuple[int, ...] = ()
+    reader_ranges: Optional[Tuple[Tuple[object, int, int], ...]] = None
 
 
 class Release(enum.Enum):
@@ -220,16 +246,18 @@ class _CapacityField(Generic[_T]):
 class _AllocatorOperation:
     """One allocator operation over some bands (`allocator_operation`): which
     bands read ahead on the host, everything (``read``) or their free and
-    pending pages only (``geometry``), whether it moves pages, whether a
-    stream wait was queued, and which bands it takes pages from (``takes``,
-    by name; None when any may)."""
+    pending pages only (``geometry``), which pack on the device and so read
+    nothing ahead (``packed``), whether it moves pages, whether a stream
+    wait was queued, and which bands it takes pages from (``takes``, by
+    name; None when any may)."""
 
-    __slots__ = ("bands", "read", "geometry", "moves", "waited", "takes")
+    __slots__ = ("bands", "read", "geometry", "packed", "moves", "waited", "takes")
 
     def __init__(self, bands, moves: bool) -> None:
         self.bands = list(bands)
         self.read: Set[int] = set()
         self.geometry: Set[int] = set()
+        self.packed: Set[int] = set()
         self.moves = moves
         self.waited = False
         self.takes: Optional[Set[str]] = None
@@ -353,6 +381,64 @@ def _settled_for_recovery(bands, op):
             b._recovery_depth -= 1
 
 
+def network_pinned_pages(
+    bands, *, include_stream_readers: bool = False
+) -> Dict[str, PinnedPages]:
+    """Every end's pinned pages, by sub-pool name. One host read carries
+    every far side (and, with ``include_stream_readers``, every active
+    `StreamTransfer` reader's ``[lo, hi)`` span bounds), before any stream wait
+    of the operation; an end with neither reads nothing."""
+    prepared = [
+        (
+            band,
+            *band._pinned_far_side_on_device(),
+            *(
+                band._stream_reader_ranges_on_device()
+                if include_stream_readers
+                else ([], None)
+            ),
+        )
+        for band in bands
+    ]
+    parts = []
+    for band, far, _, _, reader_bounds in prepared:
+        if far is not None:
+            band._check_host_read("pinned network extents")
+            parts.append(far)
+        if reader_bounds is not None:
+            band._check_host_read("stream reader bounds")
+            parts.append(reader_bounds)
+    values: List[int] = (
+        (parts[0] if len(parts) == 1 else torch.cat(parts)).tolist() if parts else []
+    )
+    cursor = iter(values)
+    out = {}
+    for band, far_side, pending, reader_signals, reader_bounds in prepared:
+        first, end = band._span_range()
+        grow_up = band.grow_direction == "up"
+        far = next(cursor) if far_side is not None else (first if grow_up else end)
+        if pending:
+            far = max(far, pending[-1] + 1) if grow_up else min(far, pending[0])
+        extent = None
+        if grow_up and far > first:
+            extent = (first, far)
+        elif not grow_up and far < end:
+            extent = (far, end)
+        if include_stream_readers:
+            ranges: List[Tuple[object, int, int]] = []
+            if reader_bounds is not None:
+                for sig in reader_signals:
+                    r_lo = next(cursor)
+                    r_hi = next(cursor)
+                    if r_lo < r_hi:
+                        ranges.append((sig, r_lo, r_hi))
+            reader_ranges: Optional[Tuple[Tuple[object, int, int], ...]] = tuple(ranges)
+        else:
+            reader_ranges = None
+        out[band.sub_pool_name] = PinnedPages(extent, pending, reader_ranges)
+    return out
+
+
 def flush_deferred_free_group(
     allocator,
     pending_groups: Sequence[Optional[Sequence[torch.Tensor]]],
@@ -395,8 +481,9 @@ class Band:
         page_size: int = 1,
         shards_under_dcp: bool = False,
         need_sort: bool = False,
-        forward_stream: Optional[torch.cuda.Stream] = None,
+        forward_stream: Optional[torch.Stream] = None,
         lazy_compaction: bool = True,
+        pads_inside_sink: bool = False,
     ):
         band = arena.band(sub_pool_name)
         max_slots = arena.num_entries(sub_pool_name)
@@ -406,6 +493,7 @@ class Band:
         dcp_size = get_parallel().attn_dcp_size if shards_under_dcp else 1
         self.size = max_slots * dcp_size
         self.device = device
+        self.device_module = torch.get_device_module(self.device)
         self.need_sort = need_sort
         # None: free right away. A list: hold frees until free_group_end().
         self.free_group: Optional[List[torch.Tensor]] = None
@@ -468,6 +556,9 @@ class Band:
             unit_tokens=self.pool_page_size,
             shards_under_dcp=shards_under_dcp,
             device=device,
+            # A request band's padded rows use its last unit inside the sink,
+            # past the other bands' units 0 (`KVStoragePlan.sink_bytes`).
+            padding_unit=self.min_page_index - 1 if pads_inside_sink else 0,
         )
 
         # Chain neighbours: `low_peer` toward byte 0, `high_peer` toward
@@ -737,7 +828,7 @@ class Band:
         memory and without blocking: a pageable copy first synchronizes the
         stream, which after a forward wait parks the host until that forward
         ends."""
-        pinned = torch.device(self.device).type == "cuda"
+        pinned = torch.device(self.device).type in ("cuda", "xpu")
         return torch.tensor(host_ids, dtype=torch.int64, pin_memory=pinned).to(
             self.device, non_blocking=True
         )
@@ -762,23 +853,29 @@ class Band:
         self._before_wait()
         if signal_fired(event):
             return
-        wait_signals(event, network_waiter=self.network_waiter)
+        wait_signals(
+            event,
+            self.device_module.current_stream(),
+            network_waiter=self.network_waiter,
+        )
 
     def _before_wait(self) -> None:
         """Before a stream wait: every band of the current allocator operation
         that has not yet read ahead does (`_read_ahead`), once per operation,
         and the operation counts as waited; an operation that moves nothing
         reads only the geometry of the bands it takes from that a fence may
-        order. Without an operation, every chain band reads ahead. Called
-        whether or not the wait is then needed, so every rank reads at the
-        same points."""
+        order. A band the operation packs on the device reads nothing: the
+        pack clears the fences of its span, so a later take chooses no hole
+        on the host. Without an operation, every chain band reads ahead.
+        Called whether or not the wait is then needed, so every rank reads at
+        the same points."""
         op = self._operation
         if op is None:
             for band in self._chain_bands():
                 band._read_ahead()
             return
         for band in op.bands:
-            if id(band) in op.read:
+            if id(band) in op.read or id(band) in op.packed:
                 continue
             if op.moves:
                 band._read_ahead()
@@ -913,10 +1010,6 @@ class Band:
     # Waits on the host for network transfers a move cannot avoid; shared by
     # every band of a chain (`ChainAllocator.set_network_waiter`).
     network_waiter: Optional[NetworkWaiter] = None
-
-    # Whether a transfer was ever recorded on this band (`record_transfer`): a
-    # host copy or a network engine, whose pages only a host read names.
-    records_transfers: bool = False
 
     def cap_available(self, tokens: int) -> int:
         if self.max_live_tokens is None:
@@ -1822,7 +1915,7 @@ class Band:
             return False
         step, event = key
         self._pending_until_retire = self._pending_until_retire.add(
-            step, event, freed_p_pages, int(freed_p_pages.shape[0])
+            step, event, freed_p_pages, int(freed_p_pages.shape[0]), steps.copies
         )
         self._pending_host = None
         return True
@@ -1870,12 +1963,13 @@ class Band:
         keys = tuple(e for e in events if e is not None)
         if keys and not signal_fired(keys):
             # Whether they fired decides only whether a wait is queued.
-            wait_signals(keys)
+            wait_signals(keys, self.device_module.current_stream())
         if len(keys) < len(events) and (
-            self.forward_stream is not None and torch.device(self.device).type == "cuda"
+            self.forward_stream is not None
+            and torch.device(self.device).type in ("cuda", "xpu")
         ):
             # Recorded without an event: the forward is enqueued.
-            torch.cuda.current_stream().wait_stream(self.forward_stream)
+            self.device_module.current_stream().wait_stream(self.forward_stream)
         if prepared_holes is not None:
             self._set_free_pages(
                 torch.cat([self._free_phys_pages, *chunks]), host=prepared_holes
@@ -1956,8 +2050,7 @@ class Band:
         return v_moved
 
     def _count_move_batch(self) -> None:
-        """Count a page-move batch that may have moved a held receive row,
-        on every path that rebinds moved pages."""
+        """Count a page-move batch that may have moved a held receive row."""
         if not self.holds_fixed and self.usage.holds_receive_rows():
             # A held receive row may be among the pages moved.
             self.held_row_moves += 1
@@ -2002,15 +2095,34 @@ class Band:
         # (it skips the kernel for one element).
         sink = torch.zeros(2, dtype=torch.int64, device=self.device)
         self._move_pages(sink, sink)
-        # A device pack's pair selection and remap (`pack_on_device`) over a
-        # span already packed: every pair is padded, and no entry changes.
+        # A device pack's pair selection, remap and free-list rebuild
+        # (`pack_on_device`) over a span whose one live page is already in
+        # place and whose pending page leaves a hole: every pair is padded,
+        # and no entry changes.
         grow_up = self.grow_direction == "up"
         packed = torch.tensor(
-            [0, 0, -1, -1] if grow_up else [-1, -1, 0, 0], device=self.device
+            [0, -1, -1, -1] if grow_up else [-1, -1, -1, 0], device=self.device
         )
-        src, dst = pack_pairs(packed, first=0, end=4, packed_end=2, grow_up=grow_up)
+        pending = torch.tensor([1 if grow_up else 2], device=self.device)
+        packed_end = 3 if grow_up else 1
+        src, dst = pack_pairs(
+            packed,
+            first=0,
+            end=4,
+            packed_end=packed_end,
+            grow_up=grow_up,
+            live=1,
+            pending=pending,
+        )
         remap_packed_pages(
             src, dst, self.ids.virtual_to_physical, self.ids.physical_to_virtual
+        )
+        packed_free_pages(
+            packed,
+            first=0 if grow_up else packed_end,
+            end=packed_end if grow_up else 4,
+            count=1,
+            pending=pending,
         )
         # The commit's p2v check; its page-table gather and writes are the ones
         # alloc and free run, so they are warm before any compaction can exist.
@@ -2018,11 +2130,11 @@ class Band:
         # A hole take's sort and reversal (`_take_free_pages_from_end`).
         torch.sort(sink)
         sink.flip(0)
-        torch.cuda.current_stream().synchronize()
+        self.device_module.current_stream().synchronize()
 
     # -- lazy compaction primitives --
 
-    def set_latest_forward_done_event(self, event: Optional[torch.cuda.Event]) -> None:
+    def set_latest_forward_done_event(self, event: Optional[torch.Event]) -> None:
         """Record the most-recent forward's `forward_done` event; pending pages
         are reused only after its retirement. None = no in-flight forward.
         """
@@ -2032,7 +2144,7 @@ class Band:
 
     def set_inflight_forward(
         self,
-        forward_done: torch.cuda.Event,
+        forward_done: torch.Event,
         written_virtual: Optional[torch.Tensor],
         *,
         writes_unknown: bool = False,
@@ -2062,21 +2174,19 @@ class Band:
         call it before any stream wait, or the read parks the host. One id set at
         a time, not concatenated: a kernel's first launch loads its module, which
         waits for the running forwards."""
-        # Forward write ids are WIDENED virtual ids under DCP; collapse them. A
-        # widened page covers the same page, so non-owned ids fold in.
-        if widened and self.shards_under_dcp:
-            dcp_size = get_parallel().attn_dcp_size
-            if dcp_size > 1:
-                ids = ids // dcp_size
-        # Negative ids (an empty tracking slot) translate to the sink. Ids a
-        # host copy was handed may live on the host; translate on the device.
-        phys_tokens = self.ids.translate(ids.to(self.ids.virtual_to_physical.device))
+        # Ids a host copy was handed may live on the host; translate on the device.
+        pages = Band._pages_on_device(
+            self,
+            ids.to(self.ids.virtual_to_physical.device),
+            unit_tokens=None,
+            widened=widened,
+        )
         if self.pool_page_size > 1:
-            phys_tokens = (phys_tokens // self.pool_page_size).unique()
+            pages = pages.unique()
         Band._check_host_read(self, "pages named by ids")
-        return set(phys_tokens.tolist())  # syncs the stream
+        return set(pages.tolist())  # syncs the stream
 
-    def _inflight_write_sets(self) -> List[Tuple[torch.cuda.Event, Optional[Set[int]]]]:
+    def _inflight_write_sets(self) -> List[Tuple[torch.Event, Optional[Set[int]]]]:
         """Each unretired forward with the physical PAGE ids it writes in this
         band (None when unknown), oldest first. Pays a bs-sized D2H sync per
         forward; call it before any stream wait, or the read parks the host.
@@ -2128,7 +2238,6 @@ class Band:
         not ``copy``."""
         if ids is None or len(ids) == 0:
             return
-        self.records_transfers = True
         self.usage.record_transfer(
             signal,
             ids,
@@ -2170,11 +2279,17 @@ class Band:
         cover. Reads a device tensor on the host (a stream sync)."""
         if isinstance(units, torch.Tensor):
             self._check_host_read("pages of units")
-            units = units.tolist()
+            units = units.cpu().numpy()
         rows = self.pool_page_size
+        units = np.asarray(units, dtype=np.int64).reshape(-1)
+        if unit_tokens <= rows:
+            # A unit spans one page, or two across a page boundary.
+            first = units * unit_tokens // rows
+            last = ((units + 1) * unit_tokens - 1) // rows
+            return set(np.union1d(first, last).tolist())
         return {
             page
-            for unit in np.asarray(units).reshape(-1).tolist()
+            for unit in units.tolist()
             for page in range(
                 unit * unit_tokens // rows, ((unit + 1) * unit_tokens - 1) // rows + 1
             )
@@ -2207,7 +2322,7 @@ class Band:
     def _wait_writers(
         self,
         srcs: Sequence[int],
-        write_sets: List[Tuple[torch.cuda.Event, Optional[Set[int]]]],
+        write_sets: List[Tuple[torch.Event, Optional[Set[int]]]],
         transfer_sets=(),
     ) -> None:
         """Order a copy of ``srcs`` after the newest unfinished forward that
@@ -2319,6 +2434,128 @@ class Band:
             for use in self.usage.transfers()
         )
 
+    def _pages_on_device(
+        self, ids: torch.Tensor, *, unit_tokens: Optional[int], widened: bool
+    ) -> torch.Tensor:
+        """The physical pages ``ids`` name, in the coordinate they were
+        recorded in, without reading any of them on the host; a physical unit
+        that covers fewer pages than another pads with -1."""
+        if unit_tokens is None:
+            if widened and self.shards_under_dcp:
+                dcp_size = get_parallel().attn_dcp_size
+                if dcp_size > 1:
+                    ids = ids // dcp_size
+            pages = self.ids.translate(ids)
+            return pages // self.pool_page_size if self.pool_page_size > 1 else pages
+        rows = self.pool_page_size
+        if unit_tokens == rows:
+            return ids
+        first = ids * unit_tokens // rows
+        last = ((ids + 1) * unit_tokens - 1) // rows
+        offsets = torch.arange(-(-unit_tokens // rows) + 1, device=ids.device)
+        pages = first[:, None] + offsets
+        return torch.where(offsets <= (last - first)[:, None], pages, -1).reshape(-1)
+
+    def _uses_bound_pages_on_device(
+        self, uses: Sequence[object]
+    ) -> Tuple[torch.Tensor, torch.Tensor]:
+        """Resolve ``uses`` to physical pages on the band's device and a boolean
+        mask keeping bound pages inside ``[first, end)``. Each ``(unit_tokens,
+        widened, device, dtype)`` group is concatenated before staging so decode
+        receives pay one pinned H2D copy per group rather than one per request."""
+        first, end = self._span_range()
+        device = self.ids.physical_to_virtual.device
+        grouped: Dict[
+            Tuple[Optional[int], bool, torch.device, torch.dtype], List[torch.Tensor]
+        ] = {}
+        for use in uses:
+            ids = torch.as_tensor(use.ids).reshape(-1)
+            grouped.setdefault(
+                (use.unit_tokens, use.widened, ids.device, ids.dtype), []
+            ).append(ids)
+        parts = []
+        for (unit_tokens, widened, _, _), grouped_ids in grouped.items():
+            ids = grouped_ids[0] if len(grouped_ids) == 1 else torch.cat(grouped_ids)
+            if ids.device.type == "cpu" and device.type == "cuda":
+                ids = ids.pin_memory()
+            if ids.device != device or ids.dtype != torch.int64:
+                ids = ids.to(device, torch.int64, non_blocking=True)
+            parts.append(
+                self._pages_on_device(ids, unit_tokens=unit_tokens, widened=widened)
+            )
+        pages = parts[0] if len(parts) == 1 else torch.cat(parts)
+        bound = self.ids.physical_to_virtual[pages.clamp(0, self.num_pages)] >= 0
+        keep = (pages >= first) & (pages < end) & bound
+        return pages, keep
+
+    def _pinned_far_side_on_device(
+        self,
+    ) -> Tuple[Optional[torch.Tensor], Tuple[int, ...]]:
+        """The far side of the bound pages of the span that unreleased network
+        transfers touch, as a one-entry device tensor (the base when they hold
+        none, None when there is no such transfer), and the pending pages of
+        the span that they hold. Holes and pages pending until their step is
+        processed are unbound, so they drop out as they do from
+        `network_rows`; logical releases alone decide it."""
+        first, end = self._span_range()
+        pending = tuple(
+            sorted(p for p in self.usage.network_held_pending() if first <= p < end)
+        )
+        net_uses = [
+            use
+            for use in self.usage.transfers()
+            if use.release is not None and not use.release.released
+        ]
+        if not net_uses:
+            return None, pending
+        pages, keep = self._uses_bound_pages_on_device(net_uses)
+        far = (
+            torch.where(keep, pages + 1, first).max()
+            if self.grow_direction == "up"
+            else torch.where(keep, pages, end).min()
+        )
+        return far.reshape(1), pending
+
+    def _stream_reader_uses(self) -> List[object]:
+        """Unpruned `StreamTransfer` read uses on this band. Visibility is
+        rank-local (events fire asynchronously per GPU), so callers may use this
+        only to tighten local stream fences, never to decide layout."""
+        return [
+            use
+            for use in self.usage.transfers()
+            if isinstance(use.signal, StreamTransfer)
+            and use.release is None
+            and not use.writes
+        ]
+
+    def has_stream_readers(self) -> bool:
+        """Whether any unpruned `StreamTransfer` reader (e.g. a HiCache D2H
+        backup) is recorded on this rank's band."""
+        return bool(self._stream_reader_uses())
+
+    def _stream_reader_ranges_on_device(
+        self,
+    ) -> Tuple[List[object], Optional[torch.Tensor]]:
+        """For each unpruned `StreamTransfer` reader signal on this band, the
+        tight ``[lo, hi)`` page bounds over bound pages in ``[first, end)``
+        that it reads, as a flat ``[2 * n]`` int64 device tensor (``lo >= hi``
+        when it reads none). Used only to tighten local GPU stream fences."""
+        first, end = self._span_range()
+        by_signal: Dict[int, Tuple[object, List[object]]] = {}
+        for use in self._stream_reader_uses():
+            by_signal.setdefault(id(use.signal), (use.signal, []))[1].append(use)
+        if not by_signal:
+            return [], None
+        signals: List[object] = []
+        bounds: List[torch.Tensor] = []
+        for sig, uses in by_signal.values():
+            signals.append(sig)
+            pages, keep = self._uses_bound_pages_on_device(uses)
+            lo = torch.where(keep, pages, end).min()
+            hi = torch.where(keep, pages + 1, first).max()
+            bounds.append(torch.stack((lo, hi)))
+        return signals, torch.cat(bounds)
+
     def _maybe_emit_stats(self) -> None:
         """Env-gated periodic stats emit (at most once per interval) at `_flush` end.
         Disabled unless `SGLANG_LOG_LAZY_COMPACTION_STATS=1`.
@@ -2387,22 +2624,25 @@ class Band:
         except Exception:
             pass
 
-    def _drain_pending_reuse(self, *, urgent: bool) -> None:
+    def _drain_pending_reuse(
+        self, *, urgent: bool, keep: Set[int] = frozenset()
+    ) -> None:
         """Move ready pending pages back into `_free_phys_pages`: those whose
-        readers retired, and every one when urgent. The stream waits each one's
-        events -- a stream-side dependency, not a host block (a retired forward
-        can still be running its tail) -- except, when not urgent, a host copy
-        still reading them: their bytes are fenced instead, so only a write
-        into them waits it; an urgent drain waits for the network transfers
-        still reading one on the host, once for all of them. No watermark /
-        `live_page_count` change.
+        readers retired, and every one when urgent, but never a fixed or
+        ``keep`` page. The stream waits each one's events -- a stream-side
+        dependency, not a host block (a retired forward can still be running
+        its tail) -- except, when not urgent, a host copy still reading them:
+        their bytes are fenced instead, so only a write into them waits it;
+        an urgent drain waits for the network transfers still reading one on
+        the host, once for all of them. No watermark / `live_page_count`
+        change.
         """
         self._stats_n_drain_calls += 1
         if not self.usage.has_pending():
             return
         with record_function("Band._drain_pending_reuse"):
             ready = self.usage.take_ready_vacated(
-                urgent=urgent, keep=self.fixed_pages()
+                urgent=urgent, keep=self.fixed_pages() | keep
             )
             waits = []
             for use in ready:
@@ -2499,15 +2739,21 @@ class Band:
             )
         return all_cpu
 
-    def _absorb_boundary_holes(self, all_cpu: List[int]) -> Tuple[int, List[int]]:
+    def _absorb_boundary_holes(
+        self,
+        all_cpu: List[int],
+        *,
+        keep_extent: Optional[Tuple[int, int]] = None,
+    ) -> Tuple[int, List[int]]:
         """Retreat the watermark past free pages ALREADY contiguous with it, slice
         them off `_free_phys_pages`, return ``(new_watermark, interior_holes_cpu)``.
         ``all_cpu`` is the sorted-ascending snapshot.
 
-        The watermark never retreats past a fixed page, free or not: the band's
-        extent keeps covering its fixed pages, as every plan assumes. An urgent
-        pass then keeps the holes between the packed end and the farthest fixed
-        page as holes, so none of them leaves both the span and the free list.
+        The watermark never retreats past a fixed page or inside ``keep_extent``,
+        free or not: the band's extent keeps covering its fixed/kept pages, as
+        every plan assumes. An urgent pass then keeps the holes between the
+        packed end and the farthest fixed/kept page as holes, so none of them
+        leaves both the span and the free list.
         """
         M = len(all_cpu)
         wm = self.watermark_physical
@@ -2518,13 +2764,19 @@ class Band:
                 n < M
                 and all_cpu[M - 1 - n] == wm - 1 - n
                 and all_cpu[M - 1 - n] not in fixed
+                and (keep_extent is None or wm - 1 - n >= keep_extent[1])
             ):
                 n += 1
             new_wm = wm - n
             holes_cpu = all_cpu[: M - n]
             self._set_free_pages(self._free_phys_pages[: M - n], host=holes_cpu)
         else:
-            while n < M and all_cpu[n] == wm + 1 + n and all_cpu[n] not in fixed:
+            while (
+                n < M
+                and all_cpu[n] == wm + 1 + n
+                and all_cpu[n] not in fixed
+                and (keep_extent is None or wm + 1 + n < keep_extent[0])
+            ):
                 n += 1
             new_wm = wm + n
             holes_cpu = all_cpu[n:]
@@ -2543,8 +2795,14 @@ class Band:
         if ev is not None:
             self._wait_on_stream(ev)
             self.usage.retire_all()
+        else:
+            # Retiring prunes the ledger; with no forward to retire, a pack
+            # would otherwise wait and fence stream copies that already ended.
+            self.usage.prune()
 
-    def _flush(self, *, urgent: bool) -> int:
+    def _flush(
+        self, *, urgent: bool, keep_extent: Optional[Tuple[int, int]] = None
+    ) -> int:
         """One batched compaction pass; returns the number of survivor moves.
 
         Two hazards per survivor: a WRITE race (an unfinished forward overwrites
@@ -2608,7 +2866,9 @@ class Band:
             all_cpu = self._sorted_free_pages_host(after_wait=settled)
 
             # `holes_cpu` = interior holes; `_free_phys_pages == holes_cpu` after.
-            new_wm, holes_cpu = self._absorb_boundary_holes(all_cpu)
+            new_wm, holes_cpu = self._absorb_boundary_holes(
+                all_cpu, keep_extent=keep_extent
+            )
 
             latest_event = self.usage.latest_forward
 
@@ -2616,16 +2876,19 @@ class Band:
             # from the base, or past the farthest fixed page if that is farther.
             # Every survivor beyond it moves into a hole below it; none is fixed.
             fixed = self.fixed_pages()
-            if self.grow_direction == "up":
-                live = new_wm - self.min_page_index - len(holes_cpu)
-                packed_end = self.min_page_index + live
-                if fixed:
-                    packed_end = max(packed_end, max(fixed) + 1)
-            else:
-                live = self.num_pages - (new_wm + 1) - len(holes_cpu)
-                packed_end = self.num_pages - live
-                if fixed:
-                    packed_end = min(packed_end, min(fixed))
+            first, end = self._span_range()
+            extent = (min(fixed), max(fixed) + 1) if fixed else None
+            if keep_extent is not None:
+                k_lo = max(first, keep_extent[0])
+                k_hi = min(end, keep_extent[1])
+                if k_lo < k_hi:
+                    extent = (
+                        (min(extent[0], k_lo), max(extent[1], k_hi))
+                        if extent is not None
+                        else (k_lo, k_hi)
+                    )
+            packed = self._packed_span(end - first - len(holes_cpu), extent)
+            packed_end = packed[1] if self.grow_direction == "up" else packed[0]
 
             # Single-pass FULL-PACK (urgent only): every interior hole is filled
             # and the frontier retreats past the vacated survivors, which are
@@ -2815,7 +3078,7 @@ class Band:
         self,
         srcs: List[int],
         dsts: List[int],
-        latest_event: Optional[torch.cuda.Event],
+        latest_event: Optional[torch.Event],
         released_fired: List[Tuple[torch.Tensor, List[int]]],
         *,
         fence: bool = False,
@@ -2889,85 +3152,174 @@ class Band:
                         batch=group_t,
                     )
 
-    def flush_for_allocation(self) -> int:
+    def flush_for_allocation(
+        self, *, keep_extent: Optional[Tuple[int, int]] = None
+    ) -> int:
         """Public urgent flush used by peer allocation-pressure recovery. It
         settles the band's pending pages first (`settle_pending_for_recovery`)."""
         with record_function("Band.flush_for_allocation"):
             with settle_pending_for_recovery((self,)):
-                return self._flush(urgent=True)
+                return self._flush(urgent=True, keep_extent=keep_extent)
 
     def can_pack_on_device(self) -> bool:
         """Whether `pack_on_device` may pack this band, decided from logical
-        state alone: an end that compacts lazily, with no fixed page, no
-        transfer ever recorded, and every unfinished forward ended by the
-        latest one."""
+        state alone: an end that compacts lazily, with no fixed page, and
+        every unfinished forward ended by the latest one. Transfers do not
+        refuse it (`pack_on_device`)."""
         return (
             self.grow_direction != "float"
             and self.lazy_compaction
             and self.min_page_index >= 1
             and not self.usage.fixed
-            and not self.records_transfers
             and (self.usage.latest_forward is not None or not self.usage.forwards())
         )
 
-    def pack_on_device(self) -> None:
+    def _packed_span(
+        self, occupied: int, extent: Optional[Tuple[int, int]] = None
+    ) -> Tuple[int, int]:
+        """The span packing ``occupied`` pages against the base leaves, its
+        frontier past ``extent`` when that is farther. The host flush, the
+        device pack and the chain's check of a flush all read it here."""
+        first, end = self._span_range()
+        if self.grow_direction == "up":
+            packed = first + occupied
+            return first, max(packed, extent[1]) if extent else packed
+        packed = end - occupied
+        return (min(packed, extent[0]) if extent else packed), end
+
+    @_band_operation
+    def pack_on_device(self, pinned: Optional[PinnedPages] = None) -> None:
         """Pack the live pages against the band's base, as an urgent flush
-        does, but with no page id read on the host: the pairs and the remap
-        are fixed-shape device work sized from the live count, and the
-        frontier moves to the packed end that count gives. The stream first
-        waits the latest forward, so no copy races a forward and no vacated
-        page needs a fence; it then settles the pending pages. The pairs are
-        the ones a host flush makes, so every rank lays the band out alike.
-        Only for a band that `can_pack_on_device`."""
+        does with the network rows fixed in place, but with no page id read
+        on the host. The frontier covers the pinned extent, so no live page
+        outside it is one the network touches and the kernel needs only the
+        pinned pending pages.
+
+        A stream copy decides no part of the layout: the
+        stream waits the latest forward, the drained pages'
+        readers, every stream writer and the span's fences, while stream
+        readers fence the vacated interval. The pairs are a host flush's, so
+        ranks agree. Only for a band that `can_pack_on_device`."""
         with record_function("Band.pack_on_device"):
             assert self.can_pack_on_device(), (
                 f"{self.sub_pool_name}: a device pack needs a lazy end with no "
-                "fixed page and no recorded transfer"
+                "fixed page"
             )
+            self._operation.packed.add(id(self))
+            if pinned is None:
+                pinned = network_pinned_pages(
+                    (self,), include_stream_readers=not self._operation.waited
+                )[self.sub_pool_name]
             self._settle_inflight_forward()
             self.settle_pending()
             self._assert_ready_for_geometry("a device pack", on_host=False)
-            # Pages vacated under a forward that has now ended: free like any
-            # page the physical-to-virtual table leaves unbound.
-            self.usage.take_ready_vacated(urgent=True)
-            first, end = self._span_range()
-            live = self.live_page_count
-            grow_up = self.grow_direction == "up"
-            packed_end = first + live if grow_up else end - live
-            if live and end - first > live:
-                self._move_packed_pages(first, end, packed_end, grow_up)
-            # A host copy of the pages a use names was taken before the move.
-            for use in self.usage.uses:
-                if use.unit_tokens is None:
-                    use.host_pages = None
-            self.watermark_physical = packed_end if grow_up else packed_end - 1
-            self._set_free_pages(
-                torch.empty(0, dtype=torch.int64, device=self.device), host=[]
+            self._drain_pending_reuse(urgent=True, keep=set(pinned.pending))
+            # The holes, when the caller read them ahead: the free list the
+            # settle and drain left. The drain kept exactly the pinned pending
+            # pages, because `network_held_pending` and the drain both take a
+            # vacated use whole. A reservation take names its pages from the
+            # copy the pack leaves, so it must not read behind the waits below.
+            host_holes = (
+                sorted(self._host_free.to_list())
+                if self._host_free is not None
+                else None
             )
+            first, end = self._span_range()
+            grow_up = self.grow_direction == "up"
+            occupied = self.live_page_count + len(pinned.pending)
+            packed = self._packed_span(occupied, pinned.extent)
+            packed_end = packed[1] if grow_up else packed[0]
+            holes = packed[1] - packed[0] - occupied
+            pending = self._to_device(list(pinned.pending)) if pinned.pending else None
+            # The pack clears its span's fences whether or not a page moves:
+            # `_before_wait` skips this band's geometry on that guarantee, so
+            # a later take must not find a fence ordering its holes.
+            self._wait_clearance(
+                self._range_clearance(first, end, (Consumer.SCHEDULE_COPY,))
+            )
+            if packed != (first, end) and self.live_page_count:
+                # Pinned receive rows stay where they are, as a relief that
+                # fixed them would leave them, so this batch moves no held row.
+                self._move_packed_pages(packed_end, pending, pinned.reader_ranges)
+            self.watermark_physical = packed_end if grow_up else packed_end - 1
+            free = packed_free_pages(
+                self.ids.physical_to_virtual,
+                first=packed[0],
+                end=packed[1],
+                count=holes,
+                pending=pending,
+            )
+            host = None
+            if host_holes is not None:
+                # The moves fill the holes nearest the base, so the ones the
+                # packed span keeps are the rest of its holes in order.
+                inside = [p for p in host_holes if packed[0] <= p < packed[1]]
+                host = inside[len(inside) - holes :] if grow_up else inside[:holes]
+            self._set_free_pages(free, host=host, ascending=True)
+            self._free_phys_sorted = free
             self._pending_host = []
             self._stats_n_flush_calls += 1
             self._stats_n_device_packs += 1
-            # The frontier moves from ``end - first`` pages to the live count.
-            self._stats_n_pages_absorbed += end - first - live
+            self._stats_n_pages_absorbed += (end - first) - (packed[1] - packed[0])
             self._maybe_emit_stats()
 
     def _move_packed_pages(
-        self, first: int, end: int, packed_end: int, grow_up: bool
+        self,
+        packed_end: int,
+        pending: Optional[torch.Tensor],
+        reader_ranges: Optional[Sequence[Tuple[object, int, int]]] = None,
     ) -> None:
-        """Copy the live pages of span ``[first, end)`` past ``packed_end``
-        into its free pages before it (`pack_pairs`), and rebind them."""
+        """Copy the span's live pages past ``packed_end`` into its free pages
+        before it (`pack_pairs`), and rebind them. The stream first waits
+        every stream writer; each stream reader fences only its overlap with
+        the vacated interval when ``reader_ranges`` is supplied, else the whole
+        vacated interval."""
+        first, end = self._span_range()
+        grow_up = self.grow_direction == "up"
         p2v = self.ids.physical_to_virtual
         src, dst = pack_pairs(
-            p2v, first=first, end=end, packed_end=packed_end, grow_up=grow_up
+            p2v,
+            first=first,
+            end=end,
+            packed_end=packed_end,
+            grow_up=grow_up,
+            live=self.live_page_count,
+            pending=pending,
         )
-        # The free pages may still meet fences of earlier moves.
-        self._wait_clearance(
-            self._range_clearance(first, end, (Consumer.SCHEDULE_COPY,))
-        )
-        self._count_move_batch()
+        stream = [
+            use
+            for use in self.usage.transfers()
+            if isinstance(use.signal, StreamTransfer) and use.release is None
+        ]
+        writers = tuple(use.signal for use in stream if use.writes)
+        if writers:
+            self._wait_on_stream(writers)
         self._move_pages(src, dst)
         moved = remap_packed_pages(src, dst, self.ids.virtual_to_physical, p2v)
         self._inverse_history.append((src, dst, moved))
+        # A host copy of the pages a use names was taken before the move.
+        for use in self.usage.uses:
+            if use.unit_tokens is None:
+                use.host_pages = None
+        vac_lo, vac_hi = (packed_end, end) if grow_up else (first, packed_end)
+        if reader_ranges is not None:
+            for sig, r_lo, r_hi in reader_ranges:
+                lo = max(r_lo, vac_lo)
+                hi = min(r_hi, vac_hi)
+                if lo < hi:
+                    self.usage.vacate(
+                        sig,
+                        [(lo, hi)],
+                        page_bytes=self.entry_bytes_per_page,
+                    )
+        else:
+            readers = tuple(use.signal for use in stream if not use.writes)
+            if readers:
+                self.usage.vacate(
+                    readers[0] if len(readers) == 1 else readers,
+                    [(vac_lo, vac_hi)],
+                    page_bytes=self.entry_bytes_per_page,
+                )
 
     def flush_opportunistic(self) -> int:
         """Public, non-urgent flush at quiescent points; never blocks
@@ -3627,7 +3979,9 @@ class FloatBand(Band):
         out.extend(self._capacity_memo_violations())
         return out
 
-    def _flush(self, *, urgent: bool) -> int:
+    def _flush(
+        self, *, urgent: bool, keep_extent: Optional[Tuple[int, int]] = None
+    ) -> int:
         """Boundary absorption only -- never data movement. For a float the
         `_free_phys_pages` entries are INTERIOR HOLES, reusable assets by design,
         not a compaction backlog; relocation happens on demand, when a planned
