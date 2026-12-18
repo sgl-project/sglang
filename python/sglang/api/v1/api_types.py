@@ -1514,7 +1514,7 @@ class GenerateRequest(msgspec.Struct, kw_only=True, frozen=True):
     logprob_start_len: Optional[Int64OrList] = None
     top_logprobs_num: Optional[Int64OrList] = None
     token_ids_logprob: Optional[TokenIdsOrList] = None
-    return_hidden_states: Optional[BoolOrStringOrList] = None
+    legacy_return_hidden_states: Optional[BoolOrList] = None
     return_text_in_logprobs: Optional[bool] = None
     bootstrap_host: Optional[OptionalStringOrList] = None
     bootstrap_port: Optional[OptionalInt64OrList] = None
@@ -1545,6 +1545,7 @@ class GenerateRequest(msgspec.Struct, kw_only=True, frozen=True):
     return_sampling_mask: Optional[BoolOrList] = None
     modalities: Optional[OptionalStringList] = None
     encoder_handoff: Optional[Any] = None
+    return_hidden_states: Optional[BoolOrStringOrList] = None
 
     @classmethod
     def from_json_value(cls, value: Any) -> "GenerateRequest":
@@ -1637,7 +1638,7 @@ class GenerateMetaInfo(msgspec.Struct, kw_only=True, frozen=True):
     input_top_logprobs: List[NullableTopLogprobs] = []
     output_token_ids_logprobs: List[NullableTopLogprobs] = []
     input_token_ids_logprobs: List[NullableTopLogprobs] = []
-    hidden_states: Optional[HiddenStates] = None
+    legacy_hidden_states: List[HiddenStateRow] = []
     e2e_latency: Optional[float] = None
     cached_tokens: int = 0
     reasoning_tokens: int = 0
@@ -1649,6 +1650,7 @@ class GenerateMetaInfo(msgspec.Struct, kw_only=True, frozen=True):
     video_tokens: Optional[int] = None
     cached_tokens_details: Optional[CachedTokensDetails] = None
     dp_rank: Optional[int] = None
+    hidden_states: Optional[HiddenStates] = None
 
     @classmethod
     def from_json_value(cls, value: Any) -> "GenerateMetaInfo":
@@ -7101,8 +7103,8 @@ def decode_GenerateRequest(value: Any) -> GenerateRequest:
             kw["top_logprobs_num"] = None if x is None else decode_Int64OrList(x)
         elif key == "token_ids_logprob":
             kw["token_ids_logprob"] = None if x is None else decode_TokenIdsOrList(x)
-        elif key == "return_hidden_states":
-            kw["return_hidden_states"] = None if x is None else decode_BoolOrStringOrList(x)
+        elif key == "legacy_return_hidden_states":
+            kw["legacy_return_hidden_states"] = None if x is None else decode_BoolOrList(x)
         elif key == "return_text_in_logprobs":
             kw["return_text_in_logprobs"] = None if x is None else _expect_bool(x, expected="a boolean")
         elif key == "bootstrap_host":
@@ -7163,6 +7165,8 @@ def decode_GenerateRequest(value: Any) -> GenerateRequest:
             kw["modalities"] = None if x is None else decode_OptionalStringList(x)
         elif key == "encoder_handoff":
             kw["encoder_handoff"] = x
+        elif key == "return_hidden_states":
+            kw["return_hidden_states"] = None if x is None else decode_BoolOrStringOrList(x)
     return GenerateRequest(**kw)
 
 
@@ -7186,8 +7190,8 @@ def encode_GenerateRequest(v: GenerateRequest) -> Dict[str, Any]:
         d["top_logprobs_num"] = encode_Int64OrList(v.top_logprobs_num)
     if v.token_ids_logprob is not None:
         d["token_ids_logprob"] = encode_TokenIdsOrList(v.token_ids_logprob)
-    if v.return_hidden_states is not None:
-        d["return_hidden_states"] = encode_BoolOrStringOrList(v.return_hidden_states)
+    if v.legacy_return_hidden_states is not None:
+        d["legacy_return_hidden_states"] = encode_BoolOrList(v.legacy_return_hidden_states)
     if v.return_text_in_logprobs is not None:
         d["return_text_in_logprobs"] = v.return_text_in_logprobs
     if v.bootstrap_host is not None:
@@ -7246,6 +7250,8 @@ def encode_GenerateRequest(v: GenerateRequest) -> Dict[str, Any]:
         d["modalities"] = encode_OptionalStringList(v.modalities)
     if v.encoder_handoff is not None:
         d["encoder_handoff"] = v.encoder_handoff
+    if v.return_hidden_states is not None:
+        d["return_hidden_states"] = encode_BoolOrStringOrList(v.return_hidden_states)
     return d
 
 
@@ -7494,8 +7500,8 @@ def decode_GenerateMetaInfo(value: Any) -> GenerateMetaInfo:
             kw["output_token_ids_logprobs"] = [] if x is None else [decode_NullableTopLogprobs(e) for e in _expect_seq(x, expected="a sequence")]
         elif key == "input_token_ids_logprobs":
             kw["input_token_ids_logprobs"] = [] if x is None else [decode_NullableTopLogprobs(e) for e in _expect_seq(x, expected="a sequence")]
-        elif key == "hidden_states":
-            kw["hidden_states"] = None if x is None else decode_HiddenStates(x)
+        elif key == "legacy_hidden_states":
+            kw["legacy_hidden_states"] = [] if x is None else [decode_HiddenStateRow(e) for e in _expect_seq(x, expected="a sequence")]
         elif key == "e2e_latency":
             kw["e2e_latency"] = None if x is None else _expect_float(x, expected="f64")
         elif key == "cached_tokens":
@@ -7518,6 +7524,8 @@ def decode_GenerateMetaInfo(value: Any) -> GenerateMetaInfo:
             kw["cached_tokens_details"] = None if x is None else decode_CachedTokensDetails(x)
         elif key == "dp_rank":
             kw["dp_rank"] = None if x is None else _expect_uint(x, expected="u32")
+        elif key == "hidden_states":
+            kw["hidden_states"] = None if x is None else decode_HiddenStates(x)
     return GenerateMetaInfo(**kw)
 
 
@@ -7539,8 +7547,8 @@ def encode_GenerateMetaInfo(v: GenerateMetaInfo) -> Dict[str, Any]:
         d["output_token_ids_logprobs"] = [encode_NullableTopLogprobs(e) for e in v.output_token_ids_logprobs]
     if v.input_token_ids_logprobs:
         d["input_token_ids_logprobs"] = [encode_NullableTopLogprobs(e) for e in v.input_token_ids_logprobs]
-    if v.hidden_states is not None:
-        d["hidden_states"] = encode_HiddenStates(v.hidden_states)
+    if v.legacy_hidden_states:
+        d["legacy_hidden_states"] = [encode_HiddenStateRow(e) for e in v.legacy_hidden_states]
     if v.e2e_latency is not None:
         d["e2e_latency"] = float(v.e2e_latency)
     d["cached_tokens"] = v.cached_tokens
@@ -7559,6 +7567,8 @@ def encode_GenerateMetaInfo(v: GenerateMetaInfo) -> Dict[str, Any]:
         d["video_tokens"] = v.video_tokens
     d["cached_tokens_details"] = None if v.cached_tokens_details is None else encode_CachedTokensDetails(v.cached_tokens_details)
     d["dp_rank"] = v.dp_rank
+    if v.hidden_states is not None:
+        d["hidden_states"] = encode_HiddenStates(v.hidden_states)
     return d
 
 

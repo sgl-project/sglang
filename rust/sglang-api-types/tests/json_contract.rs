@@ -401,3 +401,62 @@ fn get_server_info_instance_id_is_wire_compatible() {
     let legacy_reader = LegacyGetServerInfoResponse::decode(bytes.as_slice()).unwrap();
     assert_eq!(legacy_reader.version, "0.5.0");
 }
+
+/// A client that knows only field 10 as `BoolOrList` and field 11 as rows still round-trips;
+/// an answer on field 23 reads there as no rows.
+#[test]
+fn legacy_hidden_states_fields_keep_the_old_wire() {
+    use prost::Message;
+
+    #[derive(Clone, PartialEq, ::prost::Message)]
+    struct OldGenerateRequest {
+        #[prost(message, optional, tag = "10")]
+        return_hidden_states: Option<BoolOrList>,
+    }
+    #[derive(Clone, PartialEq, ::prost::Message)]
+    struct OldGenerateMetaInfo {
+        #[prost(message, repeated, tag = "11")]
+        hidden_states: Vec<HiddenStateRow>,
+    }
+
+    // An explicit `false` is encoded too: the oneof keeps its presence.
+    for value in [
+        bool_or_list::Value::One(false),
+        bool_or_list::Value::One(true),
+        bool_or_list::Value::Many(BoolList {
+            items: vec![false, true],
+        }),
+    ] {
+        let old = OldGenerateRequest {
+            return_hidden_states: Some(BoolOrList { value: Some(value) }),
+        };
+        let bytes = old.encode_to_vec();
+        assert!(!bytes.is_empty());
+        let decoded = GenerateRequest::decode(bytes.as_slice()).unwrap();
+        assert_eq!(
+            decoded.legacy_return_hidden_states,
+            old.return_hidden_states
+        );
+        assert_eq!(decoded.return_hidden_states, None);
+    }
+
+    let row = |values: &[f64]| HiddenStateRow {
+        values: values.to_vec(),
+    };
+    let answer = GenerateMetaInfo {
+        legacy_hidden_states: vec![row(&[0.5, 0.25, -1.0, 2.0]), row(&[4.0, 8.0])],
+        ..Default::default()
+    };
+    let old = OldGenerateMetaInfo::decode(answer.encode_to_vec().as_slice()).unwrap();
+    assert_eq!(old.hidden_states, answer.legacy_hidden_states);
+
+    // Field 23 is unknown to such a client: no rows, not the new shape misread as rows.
+    let new = GenerateMetaInfo {
+        hidden_states: Some(HiddenStates {
+            value: Some(hidden_states::Value::Last(row(&[1.0]))),
+        }),
+        ..Default::default()
+    };
+    let old = OldGenerateMetaInfo::decode(new.encode_to_vec().as_slice()).unwrap();
+    assert!(old.hidden_states.is_empty());
+}

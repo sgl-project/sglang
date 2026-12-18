@@ -360,9 +360,10 @@ impl CoreHandle {
         Some(metrics.start_request(request, created_at))
     }
 
-    /// Each of a client's requests, before any media prefetch: the DP rank it
-    /// names ([`Self::check_routed_dp_rank`]), its `return_hidden_states`
-    /// against the server's mode, then the launch's
+    /// Each of a client's requests, before any media prefetch:
+    /// the DP rank it names ([`Self::check_routed_dp_rank`]),
+    /// its `return_hidden_states` against the server's mode,
+    /// a `"last"` without a bootstrap host on a prefill server, then the launch's
     /// [`crate::GenerateValidator`]; the first refusal is the error.
     fn validate(&self, requests: &[GenerateRequest]) -> Result<(), CoreError> {
         requests.iter().try_for_each(|request| {
@@ -374,10 +375,22 @@ impl CoreHandle {
         // Python `TokenizerManager._validate_one_request` takes the highest
         // mode of a batch, so one item above the server's mode refuses them all.
         let server_mode = self.inner.metadata.return_hidden_states_mode;
+        // A prefill server answers a request without a bootstrap host itself,
+        // and `process_batch_result_disagg_prefill` collects no hidden states.
+        const PREFILL_LAST_REFUSAL: &str = "return_hidden_states \"last\" needs a bootstrap host on a prefill server: a request without one is answered by the prefill server, which collects no hidden states.";
+        let prefill = self.inner.metadata.disaggregation_mode
+            == crate::message::config::DisaggregationMode::Prefill;
         for request in requests {
             if let Some(message) = server_mode.refusal(request.return_hidden_states) {
                 tracing::warn!(rid = %request.rid, error = %message, "rejected request");
                 return Err(CoreError::InvalidArgument(message.into()));
+            }
+            if prefill
+                && request.bootstrap_host.is_none()
+                && request.return_hidden_states == crate::message::config::HiddenStatesMode::Last
+            {
+                tracing::warn!(rid = %request.rid, error = PREFILL_LAST_REFUSAL, "rejected request");
+                return Err(CoreError::InvalidArgument(PREFILL_LAST_REFUSAL.into()));
             }
         }
         let Some(validator) = &self.inner.generate_validator else {
@@ -2195,6 +2208,63 @@ mod tests {
         assert!(calls.is_ok());
         accept_intake(intake_rx.recv_async().await.unwrap());
         accept_intake(intake_rx.recv_async().await.unwrap());
+    }
+
+    /// On a prefill server, `"last"` without a bootstrap host is refused before submission;
+    /// with a bootstrap host, or for `true`, the request is submitted.
+    #[tokio::test]
+    async fn prefill_server_refuses_last_without_a_bootstrap_host() {
+        use crate::message::config::HiddenStatesMode::{Full, Last};
+        let (intake_tx, intake_rx) = flume::unbounded();
+        let handle = CoreHandle::new(
+            intake_tx,
+            flume::unbounded().0,
+            CoreConfig {
+                response_capacity: 8,
+                response_activity: Default::default(),
+                thread_panics: Default::default(),
+                startup_ready: true,
+                is_disaggregation: true,
+                mm_limits: Vec::new(),
+                multimodal: false,
+                peer_endpoints: Vec::new(),
+                metadata: CoreMetadata {
+                    return_hidden_states_mode: Full,
+                    disaggregation_mode: DisaggregationMode::Prefill,
+                    ..Default::default()
+                },
+                metrics: None,
+                request_log: None,
+                generate_validator: None,
+                abort_hook: None,
+            },
+        );
+        let request = |mode, bootstrap_host: Option<&str>| GenerateRequest {
+            return_hidden_states: mode,
+            bootstrap_host: bootstrap_host.map(str::to_owned),
+            ..Default::default()
+        };
+        let error = handle
+            .generate(request(Last, None), ReceivedAs::without_headers())
+            .await
+            .err()
+            .expect("refused");
+        assert_eq!(error.kind(), CoreErrorKind::InvalidArgument);
+        assert!(
+            error.to_string().contains("needs a bootstrap host"),
+            "{error}"
+        );
+        assert!(
+            intake_rx.try_recv().is_err(),
+            "nothing refused was submitted"
+        );
+        for (mode, host) in [(Last, Some("10.0.0.1")), (Full, None)] {
+            let call = handle
+                .generate(request(mode, host), ReceivedAs::without_headers())
+                .await;
+            assert!(call.is_ok(), "{mode:?} {host:?}");
+            accept_intake(intake_rx.recv_async().await.unwrap());
+        }
     }
 
     /// Python's `routed_dp_rank` check, then the listener's own: under DP a

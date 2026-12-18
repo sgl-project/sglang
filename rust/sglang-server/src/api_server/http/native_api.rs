@@ -308,7 +308,7 @@ const SCHEMA_META_INFO_KEYS: &[&str] = &[
     "input_top_logprobs",
     "output_token_ids_logprobs",
     "input_token_ids_logprobs",
-    "hidden_states",
+    "legacy_hidden_states",
     "e2e_latency",
     "cached_tokens",
     "reasoning_tokens",
@@ -320,6 +320,7 @@ const SCHEMA_META_INFO_KEYS: &[&str] = &[
     "video_tokens",
     "cached_tokens_details",
     "dp_rank",
+    "hidden_states",
 ];
 
 /// A repeated key has been logged once.
@@ -3418,7 +3419,7 @@ mod tests {
             input_top_logprobs: vec![Default::default()],
             output_token_ids_logprobs: vec![Default::default()],
             input_token_ids_logprobs: vec![Default::default()],
-            hidden_states: Some(Default::default()),
+            legacy_hidden_states: vec![Default::default()],
             e2e_latency: Some(0.0),
             cached_tokens: 0,
             reasoning_tokens: 0,
@@ -3430,6 +3431,7 @@ mod tests {
             video_tokens: Some(1),
             cached_tokens_details: Some(Default::default()),
             dp_rank: Some(0),
+            hidden_states: Some(Default::default()),
         };
         let keys: Vec<String> = serde_json::to_value(&every)
             .unwrap()

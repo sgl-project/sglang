@@ -61,6 +61,27 @@ pub fn return_hidden_states_contract_error(v: &api::BoolOrStringOrList) -> Optio
     found.then_some(HIDDEN_STATES_MODE_ERROR)
 }
 
+/// The refusal of `legacy_return_hidden_states` anywhere but the gRPC service,
+/// which alone moves it to `return_hidden_states`.
+pub const LEGACY_RETURN_HIDDEN_STATES_ERROR: &str = "legacy_return_hidden_states is for gRPC clients built before return_hidden_states moved to field 42; send return_hidden_states.";
+
+/// The `return_hidden_states` value that asks for what `legacy_return_hidden_states` asks.
+pub fn from_legacy_return_hidden_states(v: api::BoolOrList) -> api::BoolOrStringOrList {
+    use api::bool_or_list::Value as Legacy;
+    use api::bool_or_string_or_list::Value;
+    let flag = |flag| api::BoolOrString {
+        value: Some(api::bool_or_string::Value::Flag(flag)),
+    };
+    api::BoolOrStringOrList {
+        value: v.value.map(|v| match v {
+            Legacy::One(one) => Value::One(flag(one)),
+            Legacy::Many(list) => Value::Many(api::BoolOrStringList {
+                items: list.items.into_iter().map(flag).collect(),
+            }),
+        }),
+    }
+}
+
 /// `return_hidden_states` per item: `false`, `true` (every position) or `"last"`.
 pub fn return_hidden_states_or_list(
     v: api::BoolOrStringOrList,

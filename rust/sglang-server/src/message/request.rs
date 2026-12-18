@@ -150,6 +150,7 @@ pub fn into_requests(
         top_logprobs_num,
         token_ids_logprob,
         return_hidden_states,
+        legacy_return_hidden_states,
         return_text_in_logprobs,
         bootstrap_host,
         bootstrap_port,
@@ -196,6 +197,13 @@ pub fn into_requests(
         // accepts it.
         routed_experts_start_len: _,
     } = req;
+    // The gRPC service moves it to `return_hidden_states` before this point;
+    // anywhere else (an HTTP body) it is refused.
+    if legacy_return_hidden_states.is_some() {
+        return Err(Error::Validation(
+            wire::LEGACY_RETURN_HIDDEN_STATES_ERROR.into(),
+        ));
+    }
     // Python's `SessionParams(**obj.session_params)`: an object with these
     // fields only, and never alongside the top-level `session_id`.
     let session_params = session_params
@@ -1790,6 +1798,17 @@ mod tests {
             contract_error(r#"{"text": ["a", "b"], "return_hidden_states": [true, "last"]}"#),
             None
         );
+    }
+
+    /// `legacy_return_hidden_states` is the gRPC service's to translate;
+    /// in a body that reaches normalization (HTTP), it is refused.
+    #[test]
+    fn legacy_return_hidden_states_is_refused_here() {
+        for value in ["true", "false", "[true]"] {
+            let body = format!(r#"{{"text": "hi", "legacy_return_hidden_states": {value}}}"#);
+            let err = requests(&body).unwrap_err().to_string();
+            assert_eq!(err, wire::LEGACY_RETURN_HIDDEN_STATES_ERROR);
+        }
     }
 
     /// Client-supplied rid semantics mirror Python's `_normalize_batch`: a

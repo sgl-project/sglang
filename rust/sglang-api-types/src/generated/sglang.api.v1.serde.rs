@@ -7559,8 +7559,12 @@ impl ::serde::Serialize for GenerateRequest {
         if let Some(v) = &self.token_ids_logprob {
             ::serde::ser::SerializeMap::serialize_entry(&mut map, "token_ids_logprob", v)?;
         }
-        if let Some(v) = &self.return_hidden_states {
-            ::serde::ser::SerializeMap::serialize_entry(&mut map, "return_hidden_states", v)?;
+        if let Some(v) = &self.legacy_return_hidden_states {
+            ::serde::ser::SerializeMap::serialize_entry(
+                &mut map,
+                "legacy_return_hidden_states",
+                v,
+            )?;
         }
         if let Some(v) = &self.return_text_in_logprobs {
             ::serde::ser::SerializeMap::serialize_entry(&mut map, "return_text_in_logprobs", v)?;
@@ -7670,6 +7674,9 @@ impl ::serde::Serialize for GenerateRequest {
                     .unwrap_or(::serde_json::Value::Null),
             )?;
         }
+        if let Some(v) = &self.return_hidden_states {
+            ::serde::ser::SerializeMap::serialize_entry(&mut map, "return_hidden_states", v)?;
+        }
         ::serde::ser::SerializeMap::end(map)
     }
 }
@@ -7695,7 +7702,7 @@ impl<'de> ::serde::Deserialize<'de> for GenerateRequest {
                 let mut f_logprob_start_len = None;
                 let mut f_top_logprobs_num = None;
                 let mut f_token_ids_logprob = None;
-                let mut f_return_hidden_states = None;
+                let mut f_legacy_return_hidden_states = None;
                 let mut f_return_text_in_logprobs = None;
                 let mut f_bootstrap_host = None;
                 let mut f_bootstrap_port = None;
@@ -7726,6 +7733,7 @@ impl<'de> ::serde::Deserialize<'de> for GenerateRequest {
                 let mut f_return_sampling_mask = None;
                 let mut f_modalities = None;
                 let mut f_encoder_handoff = None;
+                let mut f_return_hidden_states = None;
                 while let Some(key) = map.next_key::<::std::borrow::Cow<'_, str>>()? {
                     match key.as_ref() {
                         "rid" => {
@@ -7791,14 +7799,14 @@ impl<'de> ::serde::Deserialize<'de> for GenerateRequest {
                             }
                             f_token_ids_logprob = Some(map.next_value::<Option<TokenIdsOrList>>()?);
                         }
-                        "return_hidden_states" => {
-                            if f_return_hidden_states.is_some() {
+                        "legacy_return_hidden_states" => {
+                            if f_legacy_return_hidden_states.is_some() {
                                 return Err(::serde::de::Error::duplicate_field(
-                                    "return_hidden_states",
+                                    "legacy_return_hidden_states",
                                 ));
                             }
-                            f_return_hidden_states =
-                                Some(map.next_value::<Option<BoolOrStringOrList>>()?);
+                            f_legacy_return_hidden_states =
+                                Some(map.next_value::<Option<BoolOrList>>()?);
                         }
                         "return_text_in_logprobs" => {
                             if f_return_text_in_logprobs.is_some() {
@@ -8020,6 +8028,15 @@ impl<'de> ::serde::Deserialize<'de> for GenerateRequest {
                                     .map(|v| v.to_string()),
                             );
                         }
+                        "return_hidden_states" => {
+                            if f_return_hidden_states.is_some() {
+                                return Err(::serde::de::Error::duplicate_field(
+                                    "return_hidden_states",
+                                ));
+                            }
+                            f_return_hidden_states =
+                                Some(map.next_value::<Option<BoolOrStringOrList>>()?);
+                        }
                         _ => {
                             map.next_value::<::serde::de::IgnoredAny>()?;
                         }
@@ -8035,7 +8052,7 @@ impl<'de> ::serde::Deserialize<'de> for GenerateRequest {
                     logprob_start_len: f_logprob_start_len.flatten(),
                     top_logprobs_num: f_top_logprobs_num.flatten(),
                     token_ids_logprob: f_token_ids_logprob.flatten(),
-                    return_hidden_states: f_return_hidden_states.flatten(),
+                    legacy_return_hidden_states: f_legacy_return_hidden_states.flatten(),
                     return_text_in_logprobs: f_return_text_in_logprobs.flatten(),
                     bootstrap_host: f_bootstrap_host.flatten(),
                     bootstrap_port: f_bootstrap_port.flatten(),
@@ -8066,6 +8083,7 @@ impl<'de> ::serde::Deserialize<'de> for GenerateRequest {
                     return_sampling_mask: f_return_sampling_mask.flatten(),
                     modalities: f_modalities.flatten(),
                     encoder_handoff: f_encoder_handoff.flatten(),
+                    return_hidden_states: f_return_hidden_states.flatten(),
                 })
             }
         }
@@ -8761,8 +8779,12 @@ impl ::serde::Serialize for GenerateMetaInfo {
                 &self.input_token_ids_logprobs,
             )?;
         }
-        if let Some(v) = &self.hidden_states {
-            ::serde::ser::SerializeMap::serialize_entry(&mut map, "hidden_states", v)?;
+        if !self.legacy_hidden_states.is_empty() {
+            ::serde::ser::SerializeMap::serialize_entry(
+                &mut map,
+                "legacy_hidden_states",
+                &self.legacy_hidden_states,
+            )?;
         }
         if let Some(v) = &self.e2e_latency {
             ::serde::ser::SerializeMap::serialize_entry(&mut map, "e2e_latency", v)?;
@@ -8809,6 +8831,9 @@ impl ::serde::Serialize for GenerateMetaInfo {
             &self.cached_tokens_details,
         )?;
         ::serde::ser::SerializeMap::serialize_entry(&mut map, "dp_rank", &self.dp_rank)?;
+        if let Some(v) = &self.hidden_states {
+            ::serde::ser::SerializeMap::serialize_entry(&mut map, "hidden_states", v)?;
+        }
         ::serde::ser::SerializeMap::end(map)
     }
 }
@@ -8835,7 +8860,7 @@ impl<'de> ::serde::Deserialize<'de> for GenerateMetaInfo {
                 let mut f_input_top_logprobs = None;
                 let mut f_output_token_ids_logprobs = None;
                 let mut f_input_token_ids_logprobs = None;
-                let mut f_hidden_states = None;
+                let mut f_legacy_hidden_states = None;
                 let mut f_e2e_latency = None;
                 let mut f_cached_tokens = None;
                 let mut f_reasoning_tokens = None;
@@ -8847,6 +8872,7 @@ impl<'de> ::serde::Deserialize<'de> for GenerateMetaInfo {
                 let mut f_video_tokens = None;
                 let mut f_cached_tokens_details = None;
                 let mut f_dp_rank = None;
+                let mut f_hidden_states = None;
                 while let Some(key) = map.next_key::<::std::borrow::Cow<'_, str>>()? {
                     match key.as_ref() {
                         "id" => {
@@ -8937,11 +8963,16 @@ impl<'de> ::serde::Deserialize<'de> for GenerateMetaInfo {
                                     .unwrap_or_default(),
                             );
                         }
-                        "hidden_states" => {
-                            if f_hidden_states.is_some() {
-                                return Err(::serde::de::Error::duplicate_field("hidden_states"));
+                        "legacy_hidden_states" => {
+                            if f_legacy_hidden_states.is_some() {
+                                return Err(::serde::de::Error::duplicate_field(
+                                    "legacy_hidden_states",
+                                ));
                             }
-                            f_hidden_states = Some(map.next_value::<Option<HiddenStates>>()?);
+                            f_legacy_hidden_states = Some(
+                                map.next_value::<Option<Vec<HiddenStateRow>>>()?
+                                    .unwrap_or_default(),
+                            );
                         }
                         "e2e_latency" => {
                             if f_e2e_latency.is_some() {
@@ -9020,6 +9051,12 @@ impl<'de> ::serde::Deserialize<'de> for GenerateMetaInfo {
                             }
                             f_dp_rank = Some(map.next_value::<Option<u32>>()?);
                         }
+                        "hidden_states" => {
+                            if f_hidden_states.is_some() {
+                                return Err(::serde::de::Error::duplicate_field("hidden_states"));
+                            }
+                            f_hidden_states = Some(map.next_value::<Option<HiddenStates>>()?);
+                        }
                         _ => {
                             map.next_value::<::serde::de::IgnoredAny>()?;
                         }
@@ -9036,7 +9073,7 @@ impl<'de> ::serde::Deserialize<'de> for GenerateMetaInfo {
                     input_top_logprobs: f_input_top_logprobs.unwrap_or_default(),
                     output_token_ids_logprobs: f_output_token_ids_logprobs.unwrap_or_default(),
                     input_token_ids_logprobs: f_input_token_ids_logprobs.unwrap_or_default(),
-                    hidden_states: f_hidden_states.flatten(),
+                    legacy_hidden_states: f_legacy_hidden_states.unwrap_or_default(),
                     e2e_latency: f_e2e_latency.flatten(),
                     cached_tokens: f_cached_tokens.unwrap_or_default(),
                     reasoning_tokens: f_reasoning_tokens.unwrap_or_default(),
@@ -9048,6 +9085,7 @@ impl<'de> ::serde::Deserialize<'de> for GenerateMetaInfo {
                     video_tokens: f_video_tokens.flatten(),
                     cached_tokens_details: f_cached_tokens_details.flatten(),
                     dp_rank: f_dp_rank.flatten(),
+                    hidden_states: f_hidden_states.flatten(),
                 })
             }
         }

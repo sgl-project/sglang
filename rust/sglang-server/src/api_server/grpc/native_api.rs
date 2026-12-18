@@ -10,6 +10,7 @@ use tonic::{Code, Status};
 use super::service::ResponseStream;
 use crate::api_server::core::{CoreError, CoreErrorKind, CoreEvent, CoreOutput};
 use crate::api_server::handlers::{CoreCall, recv_indexed};
+use crate::message::wire::from_legacy_return_hidden_states;
 
 pub(super) struct StreamOptions {
     /// `stream` as sent: false folds each item to its one terminal frame.
@@ -20,6 +21,49 @@ pub(super) struct StreamOptions {
     pub with_index: bool,
     pub response_timeout: Duration,
     pub created_at: Instant,
+    /// The request set `legacy_return_hidden_states`, so its answer goes on field 11.
+    pub legacy_hidden_states: bool,
+}
+
+/// Moves `legacy_return_hidden_states` into `return_hidden_states`;
+/// true when the request set it.
+pub(super) fn take_legacy_return_hidden_states(
+    request: &mut api::GenerateRequest,
+) -> Result<bool, Status> {
+    let Some(legacy) = request.legacy_return_hidden_states.take() else {
+        return Ok(false);
+    };
+    if request.return_hidden_states.is_some() {
+        return Err(Status::invalid_argument(
+            "set return_hidden_states or legacy_return_hidden_states, not both",
+        ));
+    }
+    request.return_hidden_states = Some(from_legacy_return_hidden_states(legacy));
+    Ok(true)
+}
+
+/// Moves a frame's hidden states to field 11 in the shape old clients read,
+/// one row per item with a prefill matrix flattened into one row.
+fn to_legacy_hidden_states(meta: &mut api::GenerateMetaInfo) {
+    use api::{hidden_state_item::Value as Item, hidden_states::Value};
+    let Some(value) = meta.hidden_states.take().and_then(|states| states.value) else {
+        return;
+    };
+    meta.legacy_hidden_states = match value {
+        Value::Items(items) => items
+            .items
+            .into_iter()
+            .filter_map(|item| item.value)
+            .map(|item| match item {
+                Item::Vector(row) => row,
+                Item::Matrix(matrix) => api::HiddenStateRow {
+                    values: matrix.rows.into_iter().flat_map(|row| row.values).collect(),
+                },
+            })
+            .collect(),
+        // Never reached: field 10 takes booleans only, which never ask for `"last"`.
+        Value::Last(row) => vec![row],
+    };
 }
 
 /// Multiplex the admitted calls into one `GenerateStreamItem` stream, the
@@ -79,7 +123,7 @@ pub(super) fn generate_stream(
                         }
                         if options.incremental {
                             let delta = delta.with_cumulative_counts(acc);
-                            yield Ok(frame_item(delta, &public_ids[i], index(i), None));
+                            yield Ok(frame_item(delta, &public_ids[i], index(i), None, options.legacy_hidden_states));
                         } else {
                             coalesced = true;
                         }
@@ -104,12 +148,12 @@ pub(super) fn generate_stream(
                 } else {
                     std::mem::take(acc)
                 };
-                yield Ok(frame_item(output, &public_ids[i], index(i), e2e_latency));
+                yield Ok(frame_item(output, &public_ids[i], index(i), e2e_latency, options.legacy_hidden_states));
             } else {
                 if coalesced {
                     // An intermediate cumulative frame has to clone: the
                     // accumulated output stays behind for the next one.
-                    yield Ok(frame_item(acc.clone(), &public_ids[i], index(i), None));
+                    yield Ok(frame_item(acc.clone(), &public_ids[i], index(i), None, options.legacy_hidden_states));
                 }
                 pending.push(recv_indexed(i, call));
             }
@@ -126,13 +170,14 @@ fn frame_item(
     public_id: &str,
     index: Option<u32>,
     e2e_latency: Option<f64>,
+    legacy_hidden_states: bool,
 ) -> api::GenerateStreamItem {
+    let mut frame = output.frame(public_id, index, e2e_latency);
+    if legacy_hidden_states && let Some(meta) = frame.meta_info.as_mut() {
+        to_legacy_hidden_states(meta);
+    }
     api::GenerateStreamItem {
-        item: Some(api::generate_stream_item::Item::Frame(output.frame(
-            public_id,
-            index,
-            e2e_latency,
-        ))),
+        item: Some(api::generate_stream_item::Item::Frame(frame)),
     }
 }
 
@@ -210,5 +255,87 @@ mod tests {
         for (error, expected) in cases {
             assert_eq!(status(error).code(), expected);
         }
+    }
+
+    /// Field 10 is read as `return_hidden_states`;
+    /// a request that sets both fields is refused.
+    #[test]
+    fn legacy_return_hidden_states_is_taken_into_the_new_field() {
+        use crate::message::config::HiddenStatesMode::{Full, Null};
+        use crate::message::request::{GenerationPolicy, into_requests};
+        let parse = |body: &str| serde_json::from_str::<api::GenerateRequest>(body).unwrap();
+        let modes = |body: &str| {
+            let mut request = parse(body);
+            assert!(take_legacy_return_hidden_states(&mut request).unwrap());
+            let (requests, _) = into_requests(request, &GenerationPolicy::default()).unwrap();
+            requests
+                .iter()
+                .map(|r| r.return_hidden_states)
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(
+            modes(r#"{"text": "hi", "legacy_return_hidden_states": false}"#),
+            [Null]
+        );
+        assert_eq!(
+            modes(r#"{"text": "hi", "legacy_return_hidden_states": true}"#),
+            [Full]
+        );
+        assert_eq!(
+            modes(r#"{"text": ["a", "b"], "legacy_return_hidden_states": [false, true]}"#),
+            [Null, Full]
+        );
+        let mut both = parse(
+            r#"{"text": "hi", "legacy_return_hidden_states": true, "return_hidden_states": "last"}"#,
+        );
+        assert_eq!(
+            take_legacy_return_hidden_states(&mut both)
+                .unwrap_err()
+                .code(),
+            Code::InvalidArgument
+        );
+        let mut neither = parse(r#"{"text": "hi", "return_hidden_states": true}"#);
+        assert!(!take_legacy_return_hidden_states(&mut neither).unwrap());
+    }
+
+    /// The answer to a field-10 request is one row per item on field 11,
+    /// with a prefill matrix flattened into one row.
+    #[test]
+    fn legacy_hidden_states_flatten_each_item_to_one_row() {
+        use crate::message::response::{
+            ChunkExtras, HIDDEN_ROW_MATRIX_FIRST, HIDDEN_ROW_MATRIX_NEXT, HIDDEN_ROW_VECTOR,
+        };
+        let row = |values: &[f64]| api::HiddenStateRow {
+            values: values.to_vec(),
+        };
+        // Two prefill tokens, then one decode step.
+        let meta = |legacy| {
+            let output = CoreOutput {
+                extras: Some(Box::new(ChunkExtras {
+                    hidden_val: vec![0.5, 0.25, -1.0, 2.0, 4.0, 8.0],
+                    hidden_lens: vec![2, 2, 2],
+                    hidden_kinds: vec![
+                        HIDDEN_ROW_MATRIX_FIRST,
+                        HIDDEN_ROW_MATRIX_NEXT,
+                        HIDDEN_ROW_VECTOR,
+                    ],
+                    ..Default::default()
+                })),
+                ..Default::default()
+            };
+            match frame_item(output, "rid", None, None, legacy).item {
+                Some(api::generate_stream_item::Item::Frame(frame)) => frame.meta_info.unwrap(),
+                other => panic!("not a frame: {other:?}"),
+            }
+        };
+        let legacy = meta(true);
+        assert_eq!(legacy.hidden_states, None);
+        assert_eq!(
+            legacy.legacy_hidden_states,
+            [row(&[0.5, 0.25, -1.0, 2.0]), row(&[4.0, 8.0])]
+        );
+        let current = meta(false);
+        assert!(current.hidden_states.is_some());
+        assert!(current.legacy_hidden_states.is_empty());
     }
 }

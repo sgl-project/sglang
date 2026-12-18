@@ -1240,10 +1240,10 @@ pub struct GenerateRequest {
     pub top_logprobs_num: ::core::option::Option<Int64OrList>,
     #[prost(message, optional, tag = "9")]
     pub token_ids_logprob: ::core::option::Option<TokenIdsOrList>,
-    /// true: every position. false: none. "last": the final position's
-    /// vector only. The schema takes any string; the server checks it.
+    /// Sent by gRPC clients built before field 42, booleans only;
+    /// answered on GenerateMetaInfo field 11. HTTP refuses this key.
     #[prost(message, optional, tag = "10")]
-    pub return_hidden_states: ::core::option::Option<BoolOrStringOrList>,
+    pub legacy_return_hidden_states: ::core::option::Option<BoolOrList>,
     #[prost(bool, optional, tag = "11")]
     pub return_text_in_logprobs: ::core::option::Option<bool>,
     /// PD bootstrap columns: a batch mixes bootstrapped and plain requests, so
@@ -1333,6 +1333,10 @@ pub struct GenerateRequest {
     /// its receive address there. Requires unexpanded input_ids and a rid.
     #[prost(string, optional, tag = "41")]
     pub encoder_handoff: ::core::option::Option<::prost::alloc::string::String>,
+    /// true: every position. false: none. "last": the final position's
+    /// vector only. The schema takes any string; the server checks it.
+    #[prost(message, optional, tag = "42")]
+    pub return_hidden_states: ::core::option::Option<BoolOrStringOrList>,
 }
 /// Per-request Unlimited-OCR options. The processor owns mode validation and
 /// defaults: an absent image_mode uses "gundam", an empty prefix adds no tokens.
@@ -1518,8 +1522,10 @@ pub struct GenerateMetaInfo {
     pub output_token_ids_logprobs: ::prost::alloc::vec::Vec<NullableTopLogprobs>,
     #[prost(message, repeated, tag = "10")]
     pub input_token_ids_logprobs: ::prost::alloc::vec::Vec<NullableTopLogprobs>,
-    #[prost(message, optional, tag = "11")]
-    pub hidden_states: ::core::option::Option<HiddenStates>,
+    /// Set only for a `legacy_return_hidden_states` request, never on HTTP;
+    /// one row per item, with a prefill matrix flattened into one row.
+    #[prost(message, repeated, tag = "11")]
+    pub legacy_hidden_states: ::prost::alloc::vec::Vec<HiddenStateRow>,
     /// Seconds from normalized-request acceptance to the terminal output; only
     /// on the terminal frame.
     #[prost(double, optional, tag = "12")]
@@ -1553,6 +1559,8 @@ pub struct GenerateMetaInfo {
     /// frame; null when the server runs without data parallelism.
     #[prost(uint32, optional, tag = "22")]
     pub dp_rank: ::core::option::Option<u32>,
+    #[prost(message, optional, tag = "23")]
+    pub hidden_states: ::core::option::Option<HiddenStates>,
 }
 #[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
 pub struct WeightVersionSpan {
