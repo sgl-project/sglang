@@ -3,12 +3,15 @@
 from __future__ import annotations
 
 import logging
+import os
+import sys
 from typing import TYPE_CHECKING
 
 import torch
 import torch.nn.functional as F
 
-from sglang.srt.runtime_context import get_buffer, get_resources
+from sglang.srt.environ import envs
+from sglang.srt.runtime_context import get_buffer, get_parallel, get_resources
 from sglang.srt.utils.device import is_npu
 
 if is_npu():
@@ -88,15 +91,80 @@ def destroy_mega_moe_buffers() -> None:
             del buffers[key]
 
 
-def prepare_arch35_workspace(model, device, *, allow_preallocation: bool) -> int:
-    """Allocate the W4A4 EP buffer before profiling or return a manual GiB reserve."""
-    from sglang.srt.environ import envs
+def configure_arch35_prefill_capacity(model, *, eager_prefill: bool) -> None:
+    """Use the MoE input bound only if every fused FFN in the EP group proves it."""
     from sglang.srt.hardware_backend.npu.utils import is_npu_arch35
     from sglang.srt.layers.moe.utils import (
         get_moe_a2a_backend,
         get_moe_ascend_ops_config,
     )
-    from sglang.srt.runtime_context import get_parallel
+    from sglang.srt.runtime_context import get_schedule
+
+    if not (
+        eager_prefill
+        and get_moe_a2a_backend().is_ascend_ops()
+        and get_moe_ascend_ops_config().prefill == "fused_op"
+        and is_npu_arch35()
+    ):
+        return
+
+    parallel = get_parallel()
+    width = parallel.attn_tp_size
+    schedule = get_schedule()
+    if not (
+        width > 1
+        and parallel.dcp_size == width == parallel.moe_ep_size
+        and parallel.attn_cp_size == 1
+        and not parallel.attn_dp_enabled
+        and parallel.moe_tp_size == 1
+        and parallel.moe_ep_group.ranks == parallel.attn_tp_group.ranks
+        and schedule.chunked_prefill_size
+        and schedule.chunked_prefill_size > 0
+        and not schedule.enable_mixed_chunk
+    ):
+        return
+
+    from sglang.srt.layers.layer_boundary.layout import TokenAxis
+    from sglang.srt.layers.moe.token_dispatcher.ascend_ops import AscendOpsDispatcher
+
+    group = parallel.moe_ep_group.device_group
+    if group in get_resources().buffers.get(_BUFFER_NAME, {}):
+        return
+    dispatchers = set()
+    sliced_dispatchers = set()
+    for layer in model.modules():
+        dispatcher = getattr(layer, "dispatcher", None)
+        if isinstance(dispatcher, AscendOpsDispatcher) and dispatcher.ep_group is group:
+            dispatchers.add(dispatcher)
+        boundary = getattr(layer, "ffn_boundary", None)
+        if boundary is None:
+            continue
+        experts = getattr(getattr(layer, "mlp", None), "experts", None)
+        dispatcher = getattr(experts, "dispatcher", None)
+        if (
+            isinstance(dispatcher, AscendOpsDispatcher)
+            and dispatcher.moe_ascend_ops_config.prefill == "fused_op"
+            and boundary.plan.paths
+            and all(
+                TokenAxis.ATTN_TP in path.entry.input_rows.sharded
+                for path in boundary.plan.paths.values()
+            )
+        ):
+            sliced_dispatchers.add(dispatcher)
+
+    # The normal boundary and #56741's local projection both feed these slices.
+    if dispatchers and dispatchers <= sliced_dispatchers:
+        for dispatcher in dispatchers:
+            dispatcher.use_rank_local_prefill_capacity(width)
+
+
+def prepare_arch35_workspace(model, device, *, allow_preallocation: bool) -> int:
+    """Allocate the W4A4 EP buffer before profiling or return a manual GiB reserve."""
+    from sglang.srt.hardware_backend.npu.utils import is_npu_arch35
+    from sglang.srt.layers.moe.utils import (
+        get_moe_a2a_backend,
+        get_moe_ascend_ops_config,
+    )
 
     if not (
         get_moe_a2a_backend().is_ascend_ops()
@@ -362,21 +430,58 @@ def run_mega_moe(
         state.buffer_capacity,
         is_arch35,
     )
+    sym_buffer = _get_symm_buffer(
+        x.device,
+        config,
+        state.group,
+        state.buffer_capacity,
+        ids.shape[1],
+        quant_mode,
+        quant_dtype,
+    )
+    trace = False
+    if (
+        envs.SGLANG_NPU_TRACE_MEGAMOE_WORKSPACE.get()
+        and not torch.npu.is_current_stream_capturing()
+    ):
+        traced = get_buffer("ascend_ops_mega_moe_workspace_traces", set)
+        trace_key = (state.group, state.phase, rows, state.buffer_capacity)
+        trace = trace_key not in traced
+        if trace:
+            traced.add(trace_key)
+            trace_stream = torch.npu.current_stream()
+            trace_stream.synchronize()
+            allocated_before = torch.npu.memory_allocated(x.device)
+            free_before = torch.npu.mem_get_info()[0]
+            torch.npu.reset_peak_memory_stats(x.device)
+            provider = sys.modules.get("cann_ops_transformer")
+            parallel = get_parallel()
+            geometry, _ = get_buffer(_BUFFER_NAME, dict)[state.group]
+            logger.info(
+                "MegaMoE workspace phase=%s local_m=%d padded_m=%d prefill_capacity=%s "
+                "decode_capacity=%s ep=%d dcp=%d geometry=%s symmetric_bytes=%s "
+                "free_hbm_bytes=%d sdk=%s provider=%s torch_npu=%s",
+                state.phase,
+                rows,
+                x.shape[0],
+                state.prefill_capacity,
+                state.decode_capacity,
+                parallel.moe_ep_size,
+                parallel.dcp_size,
+                geometry,
+                getattr(sym_buffer, "ccl_buffer_size", None),
+                free_before,
+                os.environ.get("ASCEND_HOME_PATH"),
+                getattr(provider, "__file__", None),
+                getattr(sys.modules.get("torch_npu"), "__version__", None),
+            )
     output, _ = mega_moe(
         x=x,
         topk_ids=ids,
         topk_weights=weights,
         l1_weights=w13,
         l2_weights=w2,
-        sym_buffer=_get_symm_buffer(
-            x.device,
-            config,
-            state.group,
-            state.buffer_capacity,
-            ids.shape[1],
-            quant_mode,
-            quant_dtype,
-        ),
+        sym_buffer=sym_buffer,
         l1_weights_sf=s13,
         l2_weights_sf=s2,
         l1_bias=b13,
@@ -385,4 +490,16 @@ def run_mega_moe(
         **_activation_args(config),
         **weight_types,
     )
+    if trace:
+        trace_stream.synchronize()
+        peak = torch.npu.max_memory_allocated(x.device)
+        logger.info(
+            "MegaMoE workspace phase=%s local_m=%d shared_capacity=%d "
+            "torch_peak_bytes=%d torch_peak_delta_bytes=%d",
+            state.phase,
+            rows,
+            state.buffer_capacity,
+            peak,
+            peak - allocated_before,
+        )
     return output[:rows]

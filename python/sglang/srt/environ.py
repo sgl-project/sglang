@@ -1483,6 +1483,7 @@ class Envs:
     # Enable int4x2 weights loading
     SGLANG_NPU_W4A4_NEW_PACKING = EnvBool(False)
     SGLANG_NPU_A5_MEGAMOE_WORKSPACE_GIB = EnvInt(0)
+    SGLANG_NPU_TRACE_MEGAMOE_WORKSPACE = EnvBool(False)
     # Opt in to fused MHA KV writes. Disabled by default because ScatterPa
     # can increase memory usage during NPU compiled graph capture.
     SGLANG_NPU_USE_SCATTER_PA_KV_CACHE = EnvBool(False)

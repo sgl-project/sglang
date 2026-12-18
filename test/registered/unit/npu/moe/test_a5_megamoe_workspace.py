@@ -29,8 +29,9 @@ def reserve_environment(
             "sglang.srt.layers.moe.utils.get_moe_ascend_ops_config",
             return_value=AscendOpsConfig(prefill=prefill),
         ),
-        patch(
-            "sglang.srt.runtime_context.get_parallel",
+        patch.object(
+            mega_moe,
+            "get_parallel",
             return_value=SimpleNamespace(
                 moe_ep_group=SimpleNamespace(device_group=group)
             ),
@@ -62,6 +63,7 @@ class TestStartupReserve(unittest.TestCase):
             model.modules.assert_not_called()
 
     def test_provider_allocation_uses_loaded_geometry_and_is_reused(self):
+        import sglang.srt.layers.quantization  # noqa: F401
         from sglang.srt.hardware_backend.npu.quantization import moe_methods
         from sglang.srt.layers.moe.token_dispatcher import ascend_ops
 
@@ -156,6 +158,140 @@ class TestStartupReserve(unittest.TestCase):
                     ),
                     0,
                 )
+
+
+class TestRankLocalPrefillCapacity(unittest.TestCase):
+    def test_bound_requires_sliced_rows_in_every_fused_ffn_variant(self):
+        from sglang.srt.layers.layer_boundary.layout import TokenAxis
+        from sglang.srt.layers.moe.moe_runner.base import MoeRunnerConfig
+        from sglang.srt.layers.moe.token_dispatcher import ascend_ops
+
+        cases = (
+            (16384, 4096, True, False, False, 2048, 4096),
+            (32768, 4096, True, False, False, 4096, 4096),
+            (32769, 8192, True, False, False, 4097, 8192),
+            (32768, 4096, False, False, False, 32768, 32768),
+            (32768, 4096, True, True, False, 32768, 32768),
+            (32768, 4096, True, False, True, 32768, 32768),
+        )
+        for full, decode, sliced, mixed, resident, prefill, shared in cases:
+            with (
+                self.subTest(
+                    full=full,
+                    decode=decode,
+                    sliced=sliced,
+                    mixed=mixed,
+                    resident=resident,
+                ),
+                reserve_environment() as (group, buffers),
+            ):
+                ep = SimpleNamespace(
+                    device_group=group,
+                    world_size=8,
+                    rank_in_group=0,
+                    ranks=list(range(8)),
+                )
+                parallel = SimpleNamespace(
+                    moe_ep_group=ep,
+                    attn_tp_group=ep,
+                    tp_group=ep,
+                    attn_tp_size=8,
+                    dcp_size=8,
+                    moe_ep_size=8,
+                    attn_cp_size=1,
+                    attn_dp_enabled=False,
+                    moe_tp_size=1,
+                )
+                config = MoeRunnerConfig(
+                    num_experts=256,
+                    num_local_experts=32,
+                    top_k=8,
+                    hidden_size=6144,
+                    is_gated=True,
+                )
+                with (
+                    patch.object(ascend_ops, "get_parallel", return_value=parallel),
+                    patch.object(mega_moe, "get_parallel", return_value=parallel),
+                    patch.object(
+                        ascend_ops, "max_prefill_buffer_tokens", return_value=full
+                    ),
+                    patch(
+                        "sglang.srt.runtime_context.get_schedule",
+                        return_value=SimpleNamespace(
+                            chunked_prefill_size=full,
+                            enable_mixed_chunk=mixed,
+                        ),
+                    ),
+                    patch.object(
+                        ascend_ops, "is_dp_attention_enabled", return_value=False
+                    ),
+                    envs.SGLANG_DEEPEP_NUM_MAX_DISPATCH_TOKENS_PER_RANK.override(
+                        decode
+                    ),
+                ):
+                    dispatcher = ascend_ops.AscendOpsDispatcher(
+                        config, AscendOpsConfig(prefill="fused_op", decode="fused_op")
+                    )
+                    experts = SimpleNamespace(dispatcher=dispatcher)
+                    sliced_path = SimpleNamespace(
+                        entry=SimpleNamespace(
+                            input_rows=SimpleNamespace(sharded={TokenAxis.ATTN_TP})
+                        )
+                    )
+                    alternate_path = (
+                        sliced_path
+                        if sliced
+                        else SimpleNamespace(
+                            entry=SimpleNamespace(
+                                input_rows=SimpleNamespace(sharded=set())
+                            )
+                        )
+                    )
+                    layer = SimpleNamespace(
+                        mlp=SimpleNamespace(experts=experts),
+                        ffn_boundary=SimpleNamespace(
+                            plan=SimpleNamespace(
+                                paths={
+                                    "ordinary": sliced_path,
+                                    "fallback": alternate_path,
+                                }
+                            )
+                        ),
+                    )
+                    model = SimpleNamespace(modules=lambda: (layer, experts))
+                    if resident:
+                        buffers[mega_moe._BUFFER_NAME] = {group: object()}
+                    mega_moe.configure_arch35_prefill_capacity(
+                        model, eager_prefill=True
+                    )
+                    self.assertEqual(dispatcher._fused_prefill_capacity, prefill)
+                    self.assertEqual(dispatcher._fused_buffer_capacity, shared)
+
+                    for is_prefill, capacity in ((True, prefill), (False, decode)):
+                        empty_ids = torch.empty((0, 8), dtype=torch.int32)
+                        weights = torch.empty((0, 8))
+                        empty = torch.empty((0, 1))
+                        result = dispatcher._dispatch_fused_op(
+                            empty, weights, empty_ids, is_prefill
+                        )
+                        self.assertEqual(result.forward_state.buffer_capacity, shared)
+                        self.assertEqual(
+                            result.forward_state.phase,
+                            "prefill" if is_prefill else "decode",
+                        )
+                        padded, _, _, _ = mega_moe._prepare_inputs(
+                            empty, empty_ids, weights, shared, is_arch35=True
+                        )
+                        self.assertEqual(padded.shape[0], 1)
+                        with self.assertRaisesRegex(
+                            ValueError, f"capacity of {capacity}"
+                        ):
+                            dispatcher._dispatch_fused_op(
+                                torch.empty((capacity + 1, 1)),
+                                weights,
+                                empty_ids,
+                                is_prefill,
+                            )
 
 
 if __name__ == "__main__":

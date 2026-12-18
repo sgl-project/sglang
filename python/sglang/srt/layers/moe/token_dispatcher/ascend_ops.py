@@ -151,6 +151,9 @@ class _MegaMoEState:
     # registers peermem per process group, so a second buffer on the same group
     # makes the MegaMoE tiling fail with "Failed to get peermem base".
     buffer_capacity: int
+    phase: str = "prefill"
+    prefill_capacity: Optional[int] = None
+    decode_capacity: Optional[int] = None
 
 
 AscendOpsForwardState = _MC2State | _AllGatherState | _AllToAllVState | _MegaMoEState
@@ -221,6 +224,7 @@ class AscendOpsDispatcher(BaseDispatcher):
             self._fused_prefill_capacity = (
                 prefill_capacity if is_arch35 else min(prefill_capacity, 4096)
             )
+            self._fused_full_prefill_capacity = self._fused_prefill_capacity
         if self.moe_ascend_ops_config.decode == "fused_op":
             decode_capacity = envs.SGLANG_DEEPEP_NUM_MAX_DISPATCH_TOKENS_PER_RANK.get()
             if decode_capacity <= 0 or (not is_arch35 and decode_capacity > 4096):
@@ -234,6 +238,9 @@ class AscendOpsDispatcher(BaseDispatcher):
         # One shared EP buffer for both phases. The provider registers peermem
         # per process group, so creating a second buffer on the same group makes
         # the MegaMoE tiling fail with "Failed to get peermem base".
+        self._update_fused_buffer_capacity()
+
+    def _update_fused_buffer_capacity(self) -> None:
         self._fused_buffer_capacity = max(
             capacity
             for capacity in (
@@ -242,6 +249,14 @@ class AscendOpsDispatcher(BaseDispatcher):
             )
             if capacity
         )
+
+    def use_rank_local_prefill_capacity(self, width: int) -> None:
+        # The boundary pads to attention TP before splitting; compact rows may
+        # be uneven or empty, but cannot exceed the padded slice.
+        self._fused_prefill_capacity = (
+            self._fused_full_prefill_capacity + width - 1
+        ) // width
+        self._update_fused_buffer_capacity()
 
     def set_quant_config(self, quant_config: dict) -> None:
         """Store quantization settings used by the routing kernels."""
@@ -299,8 +314,8 @@ class AscendOpsDispatcher(BaseDispatcher):
         num_tokens = hidden_states.shape[0]
         dp_rows = get_dp_global_num_tokens() if is_dp_attention_enabled() else None
         max_rows = max(num_tokens, max(dp_rows or (), default=0))
+        phase = "prefill" if is_prefill else "decode"
         if max_rows > capacity:
-            phase = "prefill" if is_prefill else "decode"
             raise ValueError(
                 f"ascend_ops fused_op {phase} received up to {max_rows} tokens "
                 f"per rank, exceeding the MegaMoE capacity of {capacity}"
@@ -318,6 +333,9 @@ class AscendOpsDispatcher(BaseDispatcher):
                 topk_ids,
                 topk_weights,
                 buffer_capacity=self._fused_buffer_capacity,
+                phase=phase,
+                prefill_capacity=getattr(self, "_fused_prefill_capacity", None),
+                decode_capacity=getattr(self, "_fused_decode_capacity", None),
             ),
         )
 
