@@ -1,5 +1,4 @@
-"""The cli lane runs for a PR that only regenerates python/sglang/cli/_commands/,
-and not beside base-a-test-cpu, which already runs the same files."""
+"""Scoped CPU lanes run only when base-a-test-cpu does not cover their files."""
 
 import importlib.util
 import unittest
@@ -23,11 +22,11 @@ path_routing = _load(
     "path_routing", ROOT / "python" / "sglang" / "test" / "ci" / "path_routing.py"
 )
 
-LANE = "cli-test-cpu"
+LANES = {"cli-test-cpu", "diffusion-test-cpu"}
 COMMAND_FILE = "python/sglang/cli/_commands/Cloudflare--clef.json"
 
 
-class TestCliLane(unittest.TestCase):
+class TestCpuLanes(unittest.TestCase):
     def test_command_files_gate_the_lane_alone(self):
         filters = path_routing.load_filters()
         routes = [
@@ -37,6 +36,37 @@ class TestCliLane(unittest.TestCase):
         ]
         self.assertEqual(routes, ["cookbook_commands"])
 
+    def test_diffusion_cpu_files_do_not_trigger_gpu_jobs(self):
+        filters = path_routing.load_filters()
+        amd_filters = path_routing.load_filters(".github/workflows/pr-test-amd.yml")
+        cpu_files = sorted((ROOT / "test/registered/unit/diffusion").rglob("test_*.py"))
+        self.assertTrue(cpu_files)
+        for path in cpu_files:
+            rel = path.relative_to(ROOT).as_posix()
+            routes = {
+                name
+                for name, globs in filters.items()
+                if path_routing.matcher(globs)(rel)
+            }
+            self.assertEqual(routes, {"all_paths", "multimodal_gen"})
+            amd_routes = {
+                name
+                for name, globs in amd_filters.items()
+                if path_routing.matcher(globs)(rel)
+            }
+            self.assertEqual(amd_routes, set())
+        amd_main = path_routing.matcher(amd_filters["main_package"])
+        self.assertTrue(
+            amd_main("test/registered/e2e/diffusion/test_diffusion_unit.py")
+        )
+        self.assertTrue(
+            amd_main("test/registered/unit/sampling/test_sampling_params.py")
+        )
+        self.assertTrue(
+            amd_main("test/registered/unit/multimodal_gen/test_flux3_swiglu_fp8.py")
+        )
+        self.assertFalse(amd_main("test/registered/unit/README.md"))
+
     def test_lane_runs_only_when_base_a_test_cpu_does_not(self):
         tests = compute_partitions.collect_tests(
             compute_partitions.discover_files(str(ROOT)), sanity_check=False
@@ -44,16 +74,16 @@ class TestCliLane(unittest.TestCase):
         lanes = [
             lane
             for lane in compute_partitions.load_lanes(WORKFLOWS / "pr-test.yml")
-            if lane["name"] == LANE
+            if lane["name"] in LANES
         ]
-        self.assertEqual([lane["suites"] for lane in lanes], [["base-a-test-cpu"]])
         partitions = compute_partitions.compute_lane_partitions(
             tests, str(ROOT), lanes, main_package=False
         )
-        self.assertEqual(partitions[LANE]["suites"], "base-a-test-cpu")
-        self.assertEqual(partitions[LANE]["size"], 1)
-        self.assertNotIn(
-            LANE,
+        self.assertEqual(set(partitions), LANES)
+        for lane in LANES:
+            self.assertEqual(partitions[lane]["suites"], "base-a-test-cpu")
+            self.assertEqual(partitions[lane]["size"], 1)
+        self.assertFalse(
             compute_partitions.compute_lane_partitions(
                 tests, str(ROOT), lanes, main_package=True
             ),
