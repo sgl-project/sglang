@@ -291,6 +291,7 @@ class UnifiedRadixCache(BasePrefixCache):
             and self.linker_attachment is None
         )
 
+    hicache_mamba_l3_snapshot_interval: int = 0
     # Unlimited-OCR v2 split-document KV reuse; None for every other model.
     uocr_doc_reuse: Optional[DocReuse] = None
     # Whether eviction walks every component in one joint LRU order; set from the
@@ -670,6 +671,9 @@ class UnifiedRadixCache(BasePrefixCache):
 
     def init_hicache(self, server_args: ServerArgs, params: CacheInitParams) -> None:
         """Initialize HiCache infrastructure."""
+        self.hicache_mamba_l3_snapshot_interval = (
+            get_memory().hicache_mamba_l3_snapshot_interval
+        )
         self.host_memory_mode = get_memory().hicache_host_memory_mode
         # Several windows rebind on a miss instead of branching.
         self._heals_storage_swa_gap = (
@@ -993,6 +997,17 @@ class UnifiedRadixCache(BasePrefixCache):
                     assert not result.cache_actions
                     if self.linker is not None and not result.rotation_tail_declined:
                         self.linker.publish_inserted_kv(result.last_device_node)
+                    if (
+                        not result.rotation_tail_declined
+                        and self.hicache_mamba_l3_snapshot_interval
+                        and params.mamba_storage_prompt_boundary
+                        and result.last_device_node is not None
+                        and self.tree_core.promote_mamba_storage_boundary(
+                            result.last_device_node,
+                            self.hicache_mamba_l3_snapshot_interval,
+                        )
+                    ):
+                        self.write_backup_storage(result.last_device_node)
                     return result
                 step = self.tree_core.resume_insert()
         finally:
@@ -3165,9 +3180,16 @@ class UnifiedRadixCache(BasePrefixCache):
     def write_backup_storage(self, node_id: NodeId) -> None:
         if not self.enable_storage or self.cache_controller is None:
             return
-        spec = self.tree_core.build_storage_backup_spec(
-            node_id, self.hicache_storage_pass_prefix_keys
-        )
+        if self.hicache_mamba_l3_snapshot_interval:
+            spec = self.tree_core.build_storage_backup_spec(
+                node_id,
+                self.hicache_storage_pass_prefix_keys,
+                self.hicache_mamba_l3_snapshot_interval,
+            )
+        else:
+            spec = self.tree_core.build_storage_backup_spec(
+                node_id, self.hicache_storage_pass_prefix_keys
+            )
         if spec is None:
             return
 
