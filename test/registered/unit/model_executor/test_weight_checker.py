@@ -288,6 +288,13 @@ class TestPostprocessTensors(CustomTestCase):
             [("model.rotary_emb.inv_freq", False, RawComparable(t))],
         )
 
+    def test_skips_mrope_axis_map(self):
+        t = torch.arange(4)
+        _assert_entries_close(
+            _build_check_entries({"model.layers.3.rotary_emb.axis_map": t}, set()),
+            [("model.layers.3.rotary_emb.axis_map", False, RawComparable(t))],
+        )
+
     def test_substring_match_not_endswith(self):
         # Pattern can appear anywhere in the name, not just at the end.
         t = torch.randn(4)

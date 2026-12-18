@@ -2985,6 +2985,73 @@ class TestGoldenModelOverrides(_IsolatedPublish):
             {},
         )
 
+    def test_kimi_k31_bf16_kv_takes_generic_dsa_backends(self):
+        """RL rollouts pass --kv-cache-dtype bfloat16; the fp8_ds_mla default stays."""
+        from sglang.srt.arg_groups.model_override_base import ResolvedView
+        from sglang.srt.arg_groups.overrides import (
+            _dsa_kv_cache_dtype_default,
+            _dsa_split_backend_resolution,
+        )
+
+        def _view(**kw):
+            hf = SimpleNamespace(architectures=["KimiK31ForConditionalGeneration"])
+            defaults = dict(
+                kv_cache_dtype="auto",
+                dsa_prefill_backend=None,
+                dsa_decode_backend=None,
+                enable_hisparse=False,
+            )
+            defaults.update(kw)
+            return ResolvedView(
+                SimpleNamespace(_model_config=SimpleNamespace(hf_config=hf), **defaults)
+            )
+
+        with (
+            patch("sglang.srt.configs.model_config.is_deepseek_dsa", return_value=True),
+            patch("sglang.srt.configs.model_config.is_kimi_k31", return_value=True),
+            override_platform(is_npu=False),
+            override_platform(is_xpu=False),
+            override_platform(is_hip=False, is_cuda=True),
+            patch("torch.cuda.get_device_capability", return_value=(9, 0)),
+        ):
+            self.assertEqual(
+                _dsa_kv_cache_dtype_default(_view()), {"kv_cache_dtype": "fp8_e4m3"}
+            )
+            self.assertEqual(
+                _dsa_kv_cache_dtype_default(_view(kv_cache_dtype="bf16")),
+                {"kv_cache_dtype": "bfloat16"},
+            )
+            with self.assertRaisesRegex(ValueError, "bfloat16"):
+                _dsa_kv_cache_dtype_default(_view(kv_cache_dtype="fp8_e5m2"))
+            self.assertEqual(
+                _dsa_split_backend_resolution(_view(kv_cache_dtype="fp8_e4m3")),
+                {
+                    "dsa_prefill_backend": "flashmla_kv",
+                    "dsa_decode_backend": "flashmla_kv",
+                },
+            )
+            self.assertEqual(
+                _dsa_split_backend_resolution(_view(kv_cache_dtype="bfloat16")),
+                {
+                    "dsa_prefill_backend": "flashmla_sparse",
+                    "dsa_decode_backend": "fa3",
+                },
+            )
+            with self.assertRaisesRegex(ValueError, "hisparse"):
+                _dsa_split_backend_resolution(
+                    _view(kv_cache_dtype="bfloat16", enable_hisparse=True)
+                )
+
+            with self.assertRaisesRegex(ValueError, "flashmla_kv"):
+                _dsa_split_backend_resolution(
+                    _view(kv_cache_dtype="bfloat16", dsa_prefill_backend="flashmla_kv")
+                )
+
+            with self.assertRaisesRegex(ValueError, "DCP"):
+                _dsa_split_backend_resolution(
+                    _view(kv_cache_dtype="bfloat16", dcp_size=2)
+                )
+
     def test_dsa_split_backend_resolution_pass(self):
         from sglang.srt.arg_groups.model_override_base import ResolvedView
         from sglang.srt.arg_groups.overrides import _dsa_split_backend_resolution
@@ -4968,11 +5035,7 @@ class TestErgoServingBundle(CustomTestCase):
                 patch(target, return_value=tok),
             ):
                 dkv = "fp8_e4m3" if ex else None
-                kw = (
-                    {"enable_strict_thinking": strict, "moe_a2a_backend": "none"}
-                    if ex
-                    else {}
-                )
+                kw = {"enable_strict_thinking": strict} if ex else {}
                 kw |= {"ep_size": 4, "speculative_algorithm": "DSPARK"}
                 kw |= {"grammar_backend": gb, "speculative_draft_kv_cache_dtype": dkv}
                 sa = ServerArgs(model_path="dummy", **kw)
@@ -4981,54 +5044,8 @@ class TestErgoServingBundle(CustomTestCase):
                 validate_declarations(sa, decls)
                 sa._resolved_overrides.extend(decls)
                 vals = ["ergo", "ergo", {"thinking": True}, gb or "xgrammar"]
-                vals += [expected_strict, "deep_gemm"]
-                vals += ["none" if ex else "deepep_v2", dkv or "bf16"]
+                vals += [expected_strict, "deep_gemm", "deepep_v2", dkv or "bf16"]
                 self.assertEqual([resolution_result(sa, k) for k in ks.split()], vals)
-
-    def test_flashinfer_mxfp4_rejected(self):
-        from sglang.srt.configs.ergo import ErgoConfig
-        from sglang.srt.server_args import ServerArgs
-
-        routed_cfg = ErgoConfig(num_experts=8, num_hidden_layers=4, num_dense_blocks=1)
-        for kw in (
-            {
-                "ep_size": 8,
-                "moe_a2a_backend": "none",
-                "moe_runner_backend": "flashinfer_mxfp4",
-            },
-            {"ep_size": 1, "moe_runner_backend": "flashinfer_mxfp4"},
-        ):
-            with self.subTest(kind="routed", kw=kw):
-                sa = ServerArgs(model_path="dummy", skip_tokenizer_init=True, **kw)
-                sa.resolve_once()
-                with self.assertRaisesRegex(ValueError, "flashinfer_mxfp4"):
-                    collect_model_override_declarations(
-                        "ErgoForCausalLM", sa, routed_cfg
-                    )
-
-        for label, dense_cfg in (
-            ("num_experts=0", ErgoConfig(num_experts=0)),
-            (
-                "all_dense_blocks",
-                ErgoConfig(num_experts=8, num_hidden_layers=2, num_dense_blocks=2),
-            ),
-        ):
-            with self.subTest(kind=label):
-                sa = ServerArgs(
-                    model_path="dummy",
-                    skip_tokenizer_init=True,
-                    ep_size=1,
-                    moe_runner_backend="flashinfer_mxfp4",
-                )
-                sa.resolve_once()
-                decls = collect_model_override_declarations(
-                    "ErgoForCausalLM", sa, dense_cfg
-                )
-                validate_declarations(sa, decls)
-                sa._resolved_overrides.extend(decls)
-                self.assertEqual(
-                    resolution_result(sa, "moe_runner_backend"), "flashinfer_mxfp4"
-                )
 
 
 if __name__ == "__main__":

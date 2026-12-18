@@ -895,6 +895,7 @@ class DeepseekSparseAttnBackend(
         self._trtllm_fused_q = (
             _is_cuda
             and kimi_k31
+            and model_runner.kv_cache_dtype == torch.float8_e4m3fn
             and (
                 uses_raw_fp8_dsa_kv_layout(self.dsa_prefill_impl)
                 or uses_raw_fp8_dsa_kv_layout(self.dsa_decode_impl)
@@ -3434,13 +3435,9 @@ class DeepseekSparseAttnBackend(
         need_padding = num_heads % required_padding != 0
 
         if need_padding:
-            assert use_small_heads or required_padding % num_heads == 0, (
-                f"num_heads {num_heads} cannot be padded to {required_padding}. "
-                f"TP size may be too large for this model."
-            )
-
-            # Pad q to required size
-            q_padded = q_all.new_zeros((num_tokens, required_padding, head_dim))
+            # Zero heads up to the next multiple, e.g. Kimi-K3.1's 96 heads at TP8 (12 -> 64)
+            padded_heads = -(-num_heads // required_padding) * required_padding
+            q_padded = q_all.new_zeros((num_tokens, padded_heads, head_dim))
             q_padded[:, :num_heads, :] = q_all
             q_input = q_padded
         else:
@@ -3448,10 +3445,10 @@ class DeepseekSparseAttnBackend(
 
         sink_input = attn_sink
         if need_padding and attn_sink is not None:
-            key = (attn_sink.data_ptr(), required_padding)
+            key = (attn_sink.data_ptr(), padded_heads)
             sink_input = self._sink_pad_cache.get(key)
             if sink_input is None:
-                sink_input = attn_sink.new_zeros(required_padding)
+                sink_input = attn_sink.new_zeros(padded_heads)
                 self._sink_pad_cache[key] = sink_input
             sink_input[:num_heads].copy_(attn_sink)
 
@@ -4162,7 +4159,19 @@ class DeepseekSparseAttnBackend(
             return out
 
         # Use FA3 for SM90 (Hopper/H200)
-        return flash_attn_varlen_func(
+        # MLP-sync padding follows the real Q and KV rows. Nonfinite padded KV values in FA3's
+        # final tile would contaminate real outputs even with a zero attention weight, and FA3
+        # requires q.shape[0] == cu_seqlens_q[-1] so boundary blocks do not corrupt the last real
+        # query or leave padded output rows uninitialized.
+        padded_q_rows = 0
+        if self.plans_padded_extend_rows:
+            num_k_rows = int(forward_batch.seq_lens_cpu.sum())
+            k, v = k[:num_k_rows], v[:num_k_rows]
+            real = forward_batch.global_num_token_non_padded_cpu
+            if real is not None and 0 < real < q.shape[0]:
+                padded_q_rows = q.shape[0] - real
+                q = q[:real]
+        out = flash_attn_varlen_func(
             q=q,
             k=k,
             v=v,
@@ -4173,6 +4182,11 @@ class DeepseekSparseAttnBackend(
             softmax_scale=layer.scaling,
             causal=causal,
         )
+        if padded_q_rows:
+            full = out.new_zeros((out.shape[0] + padded_q_rows, *out.shape[1:]))
+            full[: out.shape[0]] = out
+            return full
+        return out
 
     def _forward_tilelang(
         self,

@@ -38,11 +38,11 @@ from sglang.srt.lora.lora_config import LoRAConfig
 from sglang.srt.lora.lora_registry import LoRARef
 from sglang.srt.lora.mem_pool import LoRAMemoryPool
 from sglang.srt.lora.utils import (
-    _KNOWN_LORA_TARGET_MODULES,
     DSA_INDEXER_LORA_NAMES,
     EMBEDDING_NAMES,
     LoRAType,
     auto_detect_lora_target_modules,
+    get_known_lora_target_modules,
     get_normalized_target_modules,
     get_target_module_name,
     is_routed_only_fused_moe,
@@ -114,12 +114,19 @@ class LoRAManager:
                 "across DP ranks or disable overlap loading"
             )
         # LoRA routing knows only DP-local and TP-global token layouts. A wider
-        # attention TP/CP group can scatter one DP rank's tokens across ranks.
+        # attention TP/CP group can scatter one DP rank's tokens across ranks,
+        # unless the model declares its LoRA inputs stay whole under attention TP.
+        inputs_whole = getattr(base_model, "lora_inputs_whole_under_attn_tp", None)
         if self.attn_dp_enabled and (
-            self.attn_tp_size != 1 or get_parallel().attn_cp_size != 1
+            get_parallel().attn_cp_size != 1
+            or (
+                self.attn_tp_size != 1
+                and not (inputs_whole is not None and inputs_whole())
+            )
         ):
             raise ValueError(
-                "LoRA with DP attention requires --attn-dp-size equal to --tp-size "
+                "LoRA with DP attention requires --attn-dp-size equal to --tp-size, "
+                "or a model whose LoRA inputs stay whole under attention TP "
                 f"(got attention TP size {self.attn_tp_size} and attention CP "
                 f"size {get_parallel().attn_cp_size})"
             )
@@ -934,7 +941,9 @@ class LoRAManager:
                 # Otherwise, infer target_modules from adapter configs.
                 self.target_modules.update(adapter_target_modules)
 
-        unsupported_targets = self.target_modules - _KNOWN_LORA_TARGET_MODULES
+        unsupported_targets = self.target_modules - get_known_lora_target_modules(
+            self.base_model
+        )
         if unsupported_targets:
             raise ValueError(
                 f"Unsupported normalized LoRA targets: {sorted(unsupported_targets)}"
