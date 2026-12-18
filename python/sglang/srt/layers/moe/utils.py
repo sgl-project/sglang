@@ -665,7 +665,8 @@ def draft_moe_backends(
     all-to-all comes with FP4 allgather off: draft MoE layers are unquantized.
     """
     view = base
-    if own_runner:
+    # The draft has no adapters and cannot use the target's LoRA runner.
+    if own_runner or base.runner_backend.is_lora():
         runner, explicit = draft_own_moe_runner_backend(base.runner_backend)
         view = msgspec.structs.replace(
             view, runner_backend=runner, runner_backend_explicit=explicit
