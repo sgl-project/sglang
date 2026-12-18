@@ -60,8 +60,8 @@ from sglang.srt.multimodal.serving_preprocessing import (
 )
 from sglang.srt.multimodal.transport.feature_transport import (
     MultimodalFeatureTransport,
-    move_feature_to_cpu,
 )
+from sglang.srt.multimodal.transport.host_copy import move_feature_to_cpu
 from sglang.srt.runtime_context import (
     get_exec,
     get_mm,
