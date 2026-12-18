@@ -405,8 +405,19 @@ class DeepseekScalingRotaryEmbedding(RotaryEmbedding):
             self.cos_sin_cache.copy_(
                 self._compute_cos_sin_cache(num_positions=self.cos_sin_cache.shape[0])
             )
-        self._aiter_cos_sin = None
-        self._cos_sin_cache_cast = None
+            # CUDA graphs captured earlier read the cast copies, so refresh them in place.
+            cast = self._cos_sin_cache_cast
+            if cast is not None and cast[0] is self.cos_sin_cache:
+                cast[1].copy_(self.cos_sin_cache)
+            else:
+                self._cos_sin_cache_cast = None
+            cached = self._aiter_cos_sin
+            if cached is not None and cached[0] is self.cos_sin_cache:
+                cos, sin = self.cos_sin_cache.chunk(2, dim=-1)
+                cached[1].copy_(cos.reshape(cached[1].shape))
+                cached[2].copy_(sin.reshape(cached[2].shape))
+            else:
+                self._aiter_cos_sin = None
 
     def _build_aiter_cos_sin(self, dtype: torch.dtype) -> None:
         # The kernel indexes cos/sin as contiguous [max_pos, rotary_dim / 2]

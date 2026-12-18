@@ -169,16 +169,26 @@ class TestDeepseekScalingRotaryEmbeddingHip(CustomTestCase):
         q = torch.randn(37, 16, 64, dtype=dtype, device=device)
         k = torch.randn(37, 1, 64, dtype=dtype, device=device)
         rope(positions=pos_ids, query=q.clone(), key=k.clone())
+        q_graph, k_graph = q.clone(), k.clone()
+        graph = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(graph):
+            rope(positions=pos_ids, query=q_graph, key=k_graph)
 
         rope.set_lerope_alpha(torch.rand(32, device=device) - 0.5)
         q_ref, k_ref = rope.forward_native(pos_ids, q.clone(), k.clone())
         q_out, k_out = rope(positions=pos_ids, query=q.clone(), key=k.clone())
-        torch.testing.assert_close(
-            q_out, q_ref.reshape(q_out.shape), atol=4e-2, rtol=1e-2
-        )
-        torch.testing.assert_close(
-            k_out, k_ref.reshape(k_out.shape), atol=4e-2, rtol=1e-2
-        )
+        q_graph.copy_(q)
+        k_graph.copy_(k)
+        graph.replay()
+        for out, ref in (
+            (q_out, q_ref),
+            (k_out, k_ref),
+            (q_graph, q_ref),
+            (k_graph, k_ref),
+        ):
+            torch.testing.assert_close(
+                out, ref.reshape(out.shape), atol=4e-2, rtol=1e-2
+            )
 
 
 @unittest.skipIf(not _use_aiter, reason="Requires AMD GPU plus SGLANG_USE_AITER=1")
