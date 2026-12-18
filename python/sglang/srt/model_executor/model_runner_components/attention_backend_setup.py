@@ -46,9 +46,23 @@ class _SupportsDSparkAuxStream(Protocol):
     def set_dspark_aux_hidden_stream(self, draft_hf_config) -> None: ...
 
 
-def configure_dspark_aux_stream(*, model, draft_hf_config) -> None:
-    if draft_hf_config is not None and isinstance(model, _SupportsDSparkAuxStream):
+def configure_dspark_aux_stream(
+    *, model, dflash_use_aux_hidden_state: bool, is_dspark: bool, draft_hf_config
+) -> None:
+    """Select the target's DSPARK aux hidden stream; must run before install_megakernel."""
+    if not (dflash_use_aux_hidden_state and is_dspark) or draft_hf_config is None:
+        return
+    if isinstance(model, _SupportsDSparkAuxStream):
         model.set_dspark_aux_hidden_stream(draft_hf_config)
+        return
+    dflash_config = draft_hf_config.to_dict().get("dflash_config")
+    if isinstance(dflash_config, dict) and "aux_hidden_stream" in dflash_config:
+        logger.warning(
+            "Model %s has no DSPARK aux hidden stream choice; ignoring "
+            "dflash_config.aux_hidden_stream=%r",
+            model.__class__.__name__,
+            dflash_config["aux_hidden_stream"],
+        )
 
 
 def configure_aux_hidden_state_capture(
@@ -59,7 +73,6 @@ def configure_aux_hidden_state_capture(
     dflash_use_aux_hidden_state: bool,
     dflash_target_layer_ids,
     is_dspark: bool,
-    draft_hf_config=None,
 ) -> None:
     """Configure auxiliary hidden state capture for speculative decoding.
 
@@ -76,7 +89,6 @@ def configure_aux_hidden_state_capture(
         model.set_eagle3_layers_to_capture(eagle_aux_hidden_state_layer_ids)
     if dflash_use_aux_hidden_state:
         if is_dspark and hasattr(model, "set_dspark_layers_to_capture"):
-            configure_dspark_aux_stream(model=model, draft_hf_config=draft_hf_config)
             model.set_dspark_layers_to_capture(dflash_target_layer_ids)
         elif hasattr(model, "set_dflash_layers_to_capture"):
             model.set_dflash_layers_to_capture(dflash_target_layer_ids)

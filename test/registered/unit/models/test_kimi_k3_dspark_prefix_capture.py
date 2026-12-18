@@ -19,6 +19,7 @@ from sglang.srt.layers.layer_boundary.residual import attn_bank, attn_bank_hip
 from sglang.srt.layers.layer_boundary.residual.stream import ResidualStream
 from sglang.srt.model_executor.model_runner_components.attention_backend_setup import (
     configure_aux_hidden_state_capture,
+    configure_dspark_aux_stream,
 )
 from sglang.srt.models import kimi_k3
 from sglang.srt.models.kimi_k3_amd import kimi_k3_hip
@@ -195,6 +196,24 @@ def _new_capture_owner() -> kimi_k3.KimiK3LinearForCausalLM:
         )
 
 
+def _configure_capture(owner, *, is_dspark: bool, draft_hf_config) -> None:
+    # The runner selects the stream before install_megakernel, then sets capture layers.
+    configure_dspark_aux_stream(
+        model=owner,
+        dflash_use_aux_hidden_state=True,
+        is_dspark=is_dspark,
+        draft_hf_config=draft_hf_config,
+    )
+    configure_aux_hidden_state_capture(
+        model=owner,
+        eagle_use_aux_hidden_state=False,
+        eagle_aux_hidden_state_layer_ids=None,
+        dflash_use_aux_hidden_state=True,
+        dflash_target_layer_ids=[3],
+        is_dspark=is_dspark,
+    )
+
+
 class TestDSparkCaptureStreamFromDraftConfig(CustomTestCase):
     def _set_capture(
         self,
@@ -222,12 +241,8 @@ class TestDSparkCaptureStreamFromDraftConfig(CustomTestCase):
                     if algorithm == "DSPARK"
                     else None
                 )
-                configure_aux_hidden_state_capture(
-                    model=owner,
-                    eagle_use_aux_hidden_state=False,
-                    eagle_aux_hidden_state_layer_ids=None,
-                    dflash_use_aux_hidden_state=True,
-                    dflash_target_layer_ids=[3],
+                _configure_capture(
+                    owner,
                     is_dspark=algorithm == "DSPARK",
                     draft_hf_config=draft_hf_config,
                 )
@@ -263,15 +278,7 @@ class TestDSparkCaptureStreamFromDraftConfig(CustomTestCase):
             "sglang.srt.hf_transformers.get_config",
             side_effect=AssertionError("reopened draft checkpoint"),
         ):
-            configure_aux_hidden_state_capture(
-                model=owner,
-                eagle_use_aux_hidden_state=False,
-                eagle_aux_hidden_state_layer_ids=None,
-                dflash_use_aux_hidden_state=True,
-                dflash_target_layer_ids=[3],
-                is_dspark=True,
-                draft_hf_config=draft_cfg,
-            )
+            _configure_capture(owner, is_dspark=True, draft_hf_config=draft_cfg)
         self.assertEqual(owner.model.dspark_aux_hidden_stream, "prefix")
 
     def test_parser_hands_the_prefix_stream_for_a_qwen3_dense_export(self):
@@ -326,15 +333,7 @@ class TestDSparkCaptureStreamFromDraftConfig(CustomTestCase):
                 "dflash_config": {"aux_hidden_stream": "prefix"},
             }
         )
-        configure_aux_hidden_state_capture(
-            model=owner,
-            eagle_use_aux_hidden_state=False,
-            eagle_aux_hidden_state_layer_ids=None,
-            dflash_use_aux_hidden_state=True,
-            dflash_target_layer_ids=[3],
-            is_dspark=False,
-            draft_hf_config=draft_cfg,
-        )
+        _configure_capture(owner, is_dspark=False, draft_hf_config=draft_cfg)
         self.assertEqual(owner.model.dspark_aux_hidden_stream, "attn_res")
 
     def test_malformed_stream_config_is_rejected(self):
