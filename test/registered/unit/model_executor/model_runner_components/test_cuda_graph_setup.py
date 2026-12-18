@@ -1,6 +1,7 @@
 import logging
 import sys
 from types import SimpleNamespace
+from unittest.mock import MagicMock
 
 import pytest
 
@@ -172,11 +173,10 @@ def test_release_graph_runners_frees_only_graph_runners(monkeypatch, caplog):
     )
 
     def graph_runner(runner_cls, name):
-        runner = object.__new__(runner_cls)
-        runner.backend = SimpleNamespace(
-            cleanup=lambda: events.append(f"cleanup {name}")
+        return MagicMock(
+            spec=runner_cls,
+            backend=SimpleNamespace(cleanup=lambda: events.append(f"cleanup {name}")),
         )
-        return runner
 
     decode = graph_runner(DecodeCudaGraphRunner, "decode")
     released = release_graph_runners(
@@ -199,7 +199,7 @@ def test_release_graph_runners_frees_only_graph_runners(monkeypatch, caplog):
     events.clear()
     with caplog.at_level(logging.WARNING, logger=cuda_graph_setup.logger.name):
         released = release_graph_runners(
-            runners=(object.__new__(EagerRunner), object.__new__(CPUGraphRunner), None)
+            runners=(MagicMock(spec=EagerRunner), MagicMock(spec=CPUGraphRunner), None)
         )
         assert caplog.records == []
         released += release_graph_runners(runners=(SimpleNamespace(runners=[]),))

@@ -1,8 +1,10 @@
 """Every spec worker lists the graph runners its init_cuda_graphs() captured, so
 graceful shutdown can free them before the communicators go away."""
 
+import inspect
 import unittest
-from types import SimpleNamespace
+from types import MethodType, SimpleNamespace
+from unittest.mock import MagicMock
 
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase, maybe_stub_sgl_kernel
@@ -15,6 +17,7 @@ from sglang.srt.speculative.adaptive_runtime_state import (
     AdaptiveController,
     SpecRuntimeState,
 )
+from sglang.srt.speculative.base_spec_worker import EagleDraftWorkerBase
 from sglang.srt.speculative.dflash_worker_v2 import DFlashWorkerV2
 from sglang.srt.speculative.dfly_worker_v2 import DFlyWorkerV2
 from sglang.srt.speculative.dspark_components.dspark_worker_v2 import DSparkWorkerV2
@@ -36,11 +39,16 @@ from sglang.srt.speculative.uno_worker_v2 import UnoWorkerV2
 
 
 def _bare(cls, **attrs):
-    # skip __init__: only the attributes the enumeration reads are set
-    obj = object.__new__(cls)
-    for name, value in attrs.items():
-        setattr(obj, name, value)
-    return obj
+    """A stand-in for a ``cls`` worker, whose constructor loads models: the
+    attributes its cuda_graph_runners() reads, with that method and the class's
+    draft_worker property evaluated on them. The spec makes a read of any other
+    instance attribute fail."""
+    worker = MagicMock(spec=cls, **attrs)
+    draft_worker = inspect.getattr_static(cls, "draft_worker", None)
+    if isinstance(draft_worker, property):
+        worker.draft_worker = draft_worker.fget(worker)
+    worker.cuda_graph_runners = MethodType(cls.cuda_graph_runners, worker)
+    return worker
 
 
 def _model_runner(prefill=None, decode=None):
@@ -198,7 +206,16 @@ class TestSpecCudaGraphRunners(CustomTestCase):
     def test_a_draft_worker_that_captured_nothing_lists_nothing(self):
         """The runner fields default to None, so a draft worker whose capture
         never set them does not fail shutdown."""
-        draft = _bare(EagleDraftWorker, draft_worker=_tp_worker(_model_runner()))
+        self.assertIsNone(EagleDraftWorkerBase.cuda_graph_runner)
+        self.assertIsNone(EagleDraftWorkerBase.cuda_graph_runner_for_draft_extend)
+        draft = _bare(
+            EagleDraftWorker,
+            draft_worker=_tp_worker(_model_runner()),
+            cuda_graph_runner=EagleDraftWorkerBase.cuda_graph_runner,
+            cuda_graph_runner_for_draft_extend=(
+                EagleDraftWorkerBase.cuda_graph_runner_for_draft_extend
+            ),
+        )
         worker = _bare(EAGLEWorkerV2, _draft_worker=draft, adaptive_controller=None)
 
         self.assertEqual(_captured(worker), [])
