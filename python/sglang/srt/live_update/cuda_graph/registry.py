@@ -24,6 +24,7 @@ from dataclasses import dataclass, field, replace
 from typing import Any, Callable, Iterable, Optional
 
 import torch
+from torch.utils._python_dispatch import TorchDispatchMode
 
 from sglang.srt.environ import envs
 from sglang.srt.live_update.cuda_graph import arguments, driver, rank, topology
@@ -83,6 +84,10 @@ class TensorMeta:
             return 0
         return 1 + sum((n - 1) * st for n, st in zip(self.shape, self.stride))
 
+    @property
+    def span_bytes(self) -> int:
+        return self.storage_numel() * self.dtype.itemsize
+
     def make_scratch(self) -> torch.Tensor:
         """Warm up on independent storage, even for in-place launchers."""
         device = f"cuda:{self.device_index}"
@@ -95,10 +100,8 @@ class TensorMeta:
         device = f"cuda:{self.device_index}"
         if self.ptr == 0 or 0 in self.shape:
             return torch.empty(self.shape, dtype=self.dtype, device=device)
-        nbytes = self.storage_numel() * self.dtype.itemsize
-
         # Zero-copy non-owning uint8 view at ``self.ptr`` -> reinterpreted as ``self.dtype`` with exact strides.
-        raw = torch.as_tensor(_CudaBuf(self.ptr, nbytes), device=device)
+        raw = torch.as_tensor(_CudaBuf(self.ptr, self.span_bytes), device=device)
         return raw.view(self.dtype).as_strided(self.shape, self.stride)
 
 
@@ -188,11 +191,12 @@ class _TableUpload:
     host: torch.Tensor
     dst: int
     device: int
+    as_output: bool = False
 
     @property
     def signature(self):
         digest = hashlib.sha256(self.host.view(torch.uint8).numpy()).hexdigest()
-        return str(self.host.dtype), self.host.numel(), digest
+        return self.as_output, str(self.host.dtype), self.host.numel(), digest
 
 
 _UPLOADS: ContextVar[Optional[list[_TableUpload]]] = ContextVar(
@@ -200,24 +204,89 @@ _UPLOADS: ContextVar[Optional[list[_TableUpload]]] = ContextVar(
 )
 
 
+def map_region_copies(fn: Callable) -> Callable:
+    """Track private D2D copies in the original region during capture only.
+
+    The fresh pad/clone/masked_fill results must not escape this function.
+    Both operands stay live through its return to prevent graph-pool reuse.
+    """
+
+    @functools.wraps(fn)
+    def wrapped(*args, **kwargs):
+        return fn(*args, **kwargs)
+
+    wrapped.__region_copy_mapping__ = True
+    return wrapped
+
+
+class _RegionCopies(TorchDispatchMode):
+    """Observe only out-of-place ATen operations with a fresh destination."""
+
+    def __init__(self):
+        super().__init__()
+        self.pairs = []
+        self._keep = []
+
+    def __torch_dispatch__(self, func, types, args=(), kwargs=None):
+        result = func(*args, **(kwargs or {}))
+        aten = torch.ops.aten
+        if func in (
+            aten.pad.default,
+            aten.constant_pad_nd.default,
+            aten.masked_fill.Scalar,
+            aten.clone.default,
+        ):
+            src = args[0]
+            if (
+                src.is_cuda
+                and src.layout == result.layout == torch.strided
+                and result.device == src.device
+                and src.dtype == result.dtype
+                and src.is_contiguous()
+                and result.is_contiguous()
+                and 0 < src.nbytes <= result.nbytes
+                and result.storage_offset() == 0
+                and result.nbytes == result.untyped_storage().nbytes()
+                and (
+                    src.data_ptr() + src.nbytes <= result.data_ptr()
+                    or result.data_ptr() + result.nbytes <= src.data_ptr()
+                )
+            ):
+                # Freeze at the operation, not at return (metadata can change
+                # in-place). The mode, never the site, owns the storage refs.
+                self.pairs.append(_freeze_value((src, result)))
+                self._keep.extend((src.untyped_storage(), result.untyped_storage()))
+        return result
+
+
 @contextlib.contextmanager
-def _capture_uploads():
+def _capture_region(fn):
     uploads = []
+    mode = (
+        _RegionCopies()
+        if getattr(fn, "__region_copy_mapping__", False) is True
+        else None
+    )
     token = _UPLOADS.set(uploads)
     try:
-        yield uploads
+        with mode if mode is not None else contextlib.nullcontext():
+            yield uploads, mode.pairs if mode is not None else ()
     finally:
         _UPLOADS.reset(token)
 
 
-def upload_region_table(host: torch.Tensor, device: torch.device) -> torch.Tensor:
+def upload_region_table(
+    host: torch.Tensor, device: torch.device, *, as_output: bool = False
+) -> torch.Tensor:
     """Upload a fixed, packed CPU lookup table in the reference region.
 
-    The returned buffer is private to this call. Do not return it, mutate it
-    or use it outside the region. Never infer constants from arbitrary H2D nodes.
+    By default the buffer is private: do not return it, mutate it or use it
+    outside the region. With as_output=True the upload must be the entire
+    region and its sole output. Never infer constants from arbitrary H2D nodes.
     """
     if (
-        host.device.type != "cpu"
+        type(as_output) is not bool
+        or host.device.type != "cpu"
         or host.layout != torch.strided
         or host.is_quantized
         or host.ndim != 1
@@ -239,7 +308,7 @@ def upload_region_table(host: torch.Tensor, device: torch.device) -> torch.Tenso
     # Own an immutable snapshot even if the caller supplied pinned memory.
     snapshot = torch.empty_like(host, pin_memory=True).copy_(host)
     buf = snapshot.to(device, non_blocking=True)
-    uploads.append(_TableUpload(snapshot, buf.data_ptr(), buf.device.index))
+    uploads.append(_TableUpload(snapshot, buf.data_ptr(), buf.device.index, as_output))
     return buf
 
 
@@ -258,6 +327,10 @@ class OpSite:
     upload: Optional[_TableUpload] = field(default=None, repr=False)
     child_signature: str = ""
     preserve_host_callbacks: bool = False
+    preserve_batch_mem_ops: bool = False
+    host_buffers: tuple[torch.Tensor, ...] = field(default=(), repr=False)
+    replaced: bool = False
+    private_copies: tuple[tuple[TensorMeta, TensorMeta], ...] = ()
 
     @property
     def node(self):
@@ -286,14 +359,14 @@ class OpSite:
 
     @property
     def table_bytes(self) -> int:
-        return (
-            0 if self.upload is None else (self.upload.host.nbytes + 255) // 256 * 256
-        )
+        if self.upload is None or self.upload.as_output:
+            return 0
+        return (self.upload.host.nbytes + 255) // 256 * 256
 
     def bind_workspace(self, row: torch.Tensor, scratch_bytes: int) -> OpSite:
         """Initialize the immutable tail once, outside capture, before any replay."""
         site = self.with_scratch(row[:scratch_bytes]) if scratch_bytes else self
-        if self.upload is None:
+        if not self.table_bytes:
             return site
         host = self.upload.host
         table = row[scratch_bytes : scratch_bytes + host.nbytes].view(host.dtype)
@@ -382,12 +455,89 @@ def _frozen_region_site(name, nodes, inputs, out):
     )
 
 
-def region_site(name: str, nodes: tuple, args: tuple, result: Any) -> OpSite:
+def region_site(
+    name: str, nodes: tuple, args: tuple, result: Any, *, copies=()
+) -> OpSite:
     """Freeze a static tensor region. No argument or return storage is retained."""
     outputs = result if isinstance(result, tuple) else (result,)
-    return _frozen_region_site(
+    site = _frozen_region_site(
         name, nodes, _region_tensors(args), _region_tensors(outputs)
     )
+    if copies:
+        site.private_copies = tuple(_private_copies(site, copies))
+    return site
+
+
+def _private_copies(site, copies):
+    def overlaps(a, b):
+        return a.ptr < b.ptr + b.span_bytes and b.ptr < a.ptr + a.span_bytes
+
+    # A returned clone (including a narrow view) is not private. Sources
+    # must be private or wholly within a single declared input.
+    outputs = site.kwargs["out"]
+    for src, dst in copies:
+        if src.device_index != site.args[0].device_index:
+            continue
+        if any(overlaps(dst, t) for t in (*site.args, *outputs)):
+            continue
+        if any(overlaps(src, t) for t in outputs) or any(
+            overlaps(src, t)
+            and not 0 <= src.ptr - t.ptr <= t.span_bytes - src.span_bytes
+            for t in site.args
+        ):
+            continue
+        yield src, dst
+
+
+def _host_boundaries(nodes, buffers, handoffs, barriers=()):
+    """Only retain exact, declared host transfers at their original graph positions."""
+    if not buffers:
+        return {}
+    declared = {}
+    for t in buffers:
+        if (
+            t.device.type != "cpu"
+            or t.layout != torch.strided
+            or not t.is_pinned()
+            or not t.is_contiguous()
+            or not t.numel()
+            or t.is_conj()
+            or t.is_neg()
+            or t.is_quantized
+        ):
+            raise ValueError("expected a contiguous pinned CPU buffer")
+        if any(
+            t.data_ptr() < ptr + size and ptr < t.data_ptr() + t.nbytes
+            for ptr, size in declared
+        ):
+            raise ValueError("overlapping host buffers")
+        declared[t.data_ptr(), t.nbytes] = t.dtype
+    interior = {n: handoffs[i + 1] for i, gap in enumerate(barriers) for n in gap}
+    result, used = {}, set()
+    for node in nodes:
+        if driver.node_kind(node) != "memcpy":
+            continue
+        transfer = driver.host_transfer(driver.memcpy_params(node))
+        if transfer is None:
+            continue
+        direction, host, device, size = transfer
+        boundary = interior.get(int(node), handoffs[0 if direction == "h2d" else -1])
+        dtype = declared.get((host, size))
+        if dtype is None or not any(
+            t.ptr == device
+            and t.span_bytes == size
+            and t.dtype == dtype
+            and t.device_index == torch.cuda.current_device()
+            for t in boundary
+        ):
+            raise ValueError(
+                "host transfer must match a declared buffer and region boundary"
+            )
+        result[int(node)] = direction
+        used.add((host, size))
+    if used != declared.keys():
+        raise ValueError("unused declared host buffer")
+    return result
 
 
 @dataclass
@@ -395,6 +545,8 @@ class _SegmentedRegion:
     names: tuple[str, ...]
     graph: object
     preserve_host_callbacks: bool
+    preserve_batch_mem_ops: bool
+    host_buffers: tuple[torch.Tensor, ...] = ()
     nodes: tuple = ()
     barriers: list[set[int]] = field(default_factory=list)
     handoffs: list[tuple[TensorMeta, ...]] = field(default_factory=list)
@@ -418,6 +570,10 @@ class _SegmentedRegion:
             self.nodes,
             self.barriers,
             preserve_host_callbacks=self.preserve_host_callbacks,
+            preserve_batch_mem_ops=self.preserve_batch_mem_ops,
+            preserved_copies=_host_boundaries(
+                self.nodes, self.host_buffers, self.handoffs, self.barriers
+            ),
         )
         sites = []
         for i, (name, nodes) in enumerate(zip(self.names, parts, strict=True)):
@@ -457,15 +613,31 @@ def region_barrier(*handoff: torch.Tensor):
 
 
 def region_copy_binding(site: OpSite, params, *, removing=False) -> tuple:
-    """Bind a linear D2D copy to non-overlapping spans in this site's boundary."""
-    src, dst, size = driver.linear_device_copy(params)
-    if abs(src - dst) < size:
+    """Bind a D2D copy, including both pitches and origins for rectangular copies."""
+    copy = driver.device_copy(params)
+    src, dst, size = copy.src, copy.dst, copy.width
+    read = copy.extent(copy.source)
+    write = copy.extent(copy.target)
+    if src < dst + write and dst < src + read:
         raise ValueError("overlapping region memcpy")
+    if removing and not site.replaced and not copy.source:
+        # Only the exact captured source and a bounded slice of its fresh
+        # destination can be discarded. Never import these pointers.
+        for before, after in site.private_copies:
+            if (
+                src == before.ptr
+                and size == before.span_bytes
+                and 0 <= dst - after.ptr <= after.span_bytes - size
+                and before.device_index
+                == after.device_index
+                == torch.cuda.current_device()
+            ):
+                return None, None, size
     tensors = (*site.args, *site.kwargs["out"])
     if "scratch" in site.kwargs:
         tensors += (site.kwargs["scratch"],)
 
-    def resolve(ptr, first):
+    def resolve(ptr, first, size):
         for slot in range(first, len(tensors)):
             t = tensors[slot]
             offset = ptr - t.ptr
@@ -476,7 +648,7 @@ def region_copy_binding(site: OpSite, params, *, removing=False) -> tuple:
                 return slot, offset
             if offset < length and offset + size > 0:
                 raise ValueError("region memcpy crosses a buffer boundary")
-        if removing and first == 0:
+        if removing and first == 0 and not copy.source:
             # A removed copy may read a graph-pool intermediate, e.g. clone
             # before masked_fill. Its source is never imported by the new graph.
             driver.check_local_allocation(ptr, size)
@@ -484,8 +656,11 @@ def region_copy_binding(site: OpSite, params, *, removing=False) -> tuple:
         raise ValueError("region memcpy outside allowed buffers")
 
     # Inputs are never copy destinations, even for stateful regions.
-    target = resolve(dst, len(site.args))
-    return resolve(src, 0), target, size
+    target = resolve(dst, len(site.args), write)
+    source = resolve(src, 0, read)
+    if copy.source:
+        return source, target, (size, copy.rows, copy.depth, copy.source, copy.target)
+    return source, target, size
 
 
 def _child_signature(site: OpSite, node) -> str:
@@ -504,7 +679,35 @@ def _child_signature(site: OpSite, node) -> str:
                 raise ValueError("unbound 64-bit argument in child graph")
         return k.func, k.launch, args
 
-    digest = topology.child_fingerprint(node, describe)
+    def describe_memory(kind, n):
+        # Child verification actually replays the original graph. It must
+        # never touch host storage or unbound graph-pool temporaries.
+        if kind == "memcpy":
+            src, dst, geometry = region_copy_binding(site, driver.memcpy_params(n))
+            bound.update((src[0], dst[0]))
+            return src, dst, geometry
+        p = driver.memset_params(n)
+        width = p.width * p.elementSize
+        if (
+            p.elementSize not in (1, 2, 4)
+            or not width
+            or not p.height
+            or int(p.dst) % p.elementSize
+            or (p.height > 1 and (p.pitch < width or p.pitch % p.elementSize))
+        ):
+            raise ValueError("invalid child memset geometry")
+        size = (p.height - 1) * p.pitch + width
+        for i, t in enumerate(site.kwargs["out"], len(site.args)):
+            offset = int(p.dst) - t.ptr
+            if (
+                0 <= offset <= t.span_bytes - size
+                and t.device_index == torch.cuda.current_device()
+            ):
+                bound.add(i)
+                return i, offset, p.elementSize, p.width, p.height, p.pitch, p.value
+        raise ValueError("child memset must fit a declared output")
+
+    digest = topology.child_fingerprint(node, describe, describe_memory=describe_memory)
     if len(bound) != len(slots):
         raise ValueError("child graph must bind every region input and output")
     return digest
@@ -516,12 +719,11 @@ def region_nodes(
     *,
     incident=None,
     site=None,
-    cached_table=False,
     preserve_boundaries=False,
 ) -> tuple:
     """Validate against the *finished* graph: later launches can add outgoing dependencies."""
     if site is not None and len(nodes) == 1 and driver.node_kind(nodes[0]) == "child":
-        if site.upload is not None:
+        if site.upload is not None or site.host_buffers:
             raise ValueError("a child cannot hide a region table upload")
         try:
             digest = _child_signature(site, nodes[0])
@@ -540,18 +742,26 @@ def region_nodes(
         region=site is not None,
         preserve_boundaries=preserve_boundaries,
         preserve_host_callbacks=site is not None and site.preserve_host_callbacks,
+        preserve_batch_mem_ops=site is not None and site.preserve_batch_mem_ops,
+        preserved_copies=(
+            _host_boundaries(nodes, site.host_buffers, (site.args, site.kwargs["out"]))
+            if preserve_boundaries and site is not None and site.host_buffers
+            else None
+        ),
     )
     if not ordered:
         raise ValueError("empty region")
-    _check_region_body(ordered, site, cached_table=cached_table)
+    _check_region_body(ordered, site)
     return tuple(ordered)
 
 
-def _check_region_body(ordered, site, *, cached_table=False):
+def _check_region_body(ordered, site):
     """Validate the payload after checking the complete chain's edges once."""
     upload = site.upload if site is not None else None
-    if upload is not None and not cached_table:
-        if len(ordered) < 2 or driver.node_kind(ordered[0]) != "memcpy":
+    if upload is not None and not site.replaced:
+        if driver.node_kind(ordered[0]) != "memcpy" or (
+            not upload.as_output and len(ordered) < 2
+        ):
             raise ValueError("expected a leading region table upload")
         if (
             upload.device != site.args[0].device_index
@@ -559,7 +769,19 @@ def _check_region_body(ordered, site, *, cached_table=False):
         ):
             raise ValueError("table upload must use the region device")
         size = upload.host.nbytes
-        for t in (*site.args, *site.kwargs["out"]):
+        outputs = site.kwargs["out"]
+        if upload.as_output:
+            if (
+                len(ordered) != 1
+                or len(outputs) != 1
+                or outputs[0].ptr != upload.dst
+                or outputs[0].dtype != upload.host.dtype
+                or outputs[0].shape != tuple(upload.host.shape)
+            ):
+                raise ValueError("fixed upload must be the sole region output")
+            # region_signature already checks input/output disjointness.
+            outputs = ()
+        for t in (*site.args, *outputs):
             if (
                 upload.dst < t.ptr + math.prod(t.shape) * t.dtype.itemsize
                 and t.ptr < upload.dst + size
@@ -571,7 +793,7 @@ def _check_region_body(ordered, site, *, cached_table=False):
     for i, node in enumerate(ordered):
         kind = driver.node_kind(node)
         if upload is not None:
-            if not cached_table and i == 0:
+            if not site.replaced and i == 0:
                 continue
             if kind != "kernel":
                 raise ValueError("expected only kernels after the region table upload")
@@ -678,6 +900,7 @@ class GraphRegistry:
         self._pending_sites: dict[int, list[OpSite | _SegmentedRegion]] = {}
         self._pending_errors: dict[int, dict[str, str]] = {}
         self._pending_tables: dict[int, list[torch.Tensor]] = {}
+        self._pending_host_buffers: dict[int, list[torch.Tensor]] = {}
 
     def arm(self) -> None:
         """Start copying templates; graphs captured before this have no copy and cannot be patched."""
@@ -722,6 +945,8 @@ class GraphRegistry:
         fn: Callable,
         *args,
         preserve_host_callbacks: bool = False,
+        preserve_batch_mem_ops: bool = False,
+        host_buffers: tuple[torch.Tensor, ...] = (),
         **kwargs,
     ) -> Any:
         """Record a positional tensor function returning one tensor or a flat tuple.
@@ -729,7 +954,10 @@ class GraphRegistry:
         The function may allocate its outputs. Any input mutations must be declared at verification.
         No communication, RNG or hidden side effects. Inputs stay alive until all outputs are produced.
         A tuple names successive computations separated by explicit ``region_barrier`` blocks.
-        Opt in only for unchanged callbacks with externally owned code and data.
+        Opt in only for unchanged callbacks or batch memory operations with
+        externally owned code and data that remain valid through undo.
+        Declare pinned CPU buffers for dynamic copies. Synchronize access
+        between replays and never resize or rebind their storage.
         """
         return self._record(
             name,
@@ -738,6 +966,8 @@ class GraphRegistry:
             kwargs,
             region=True,
             preserve_host_callbacks=preserve_host_callbacks,
+            preserve_batch_mem_ops=preserve_batch_mem_ops,
+            host_buffers=host_buffers,
         )
 
     def record_schedule(self, name: str, fn: Callable, *args, **kwargs) -> Any:
@@ -754,6 +984,8 @@ class GraphRegistry:
         region: bool,
         schedule_only: bool = False,
         preserve_host_callbacks: bool = False,
+        preserve_batch_mem_ops: bool = False,
+        host_buffers: tuple[torch.Tensor, ...] = (),
     ):
         if (
             self._suspended
@@ -768,13 +1000,22 @@ class GraphRegistry:
         before_ids = {int(n) for n in driver.nodes(cap_graph)}
         segmented = None
         if region and not schedule_only:
+            if host_buffers:
+                host_buffers = tuple(t.detach() for t in host_buffers)
+                self._pending_host_buffers.setdefault(int(cap_graph), []).extend(
+                    host_buffers
+                )
             if isinstance(op_id, tuple):
                 segmented = _SegmentedRegion(
-                    op_id, cap_graph, preserve_host_callbacks is True
+                    op_id,
+                    cap_graph,
+                    preserve_host_callbacks is True,
+                    preserve_batch_mem_ops is True,
+                    host_buffers=host_buffers,
                 )
             token = _SEGMENTS.set(segmented)
             try:
-                with _capture_uploads() as uploads:
+                with _capture_region(fn) as (uploads, copies):
                     out = fn(*args, **kwargs)
             finally:
                 _SEGMENTS.reset(token)
@@ -784,12 +1025,13 @@ class GraphRegistry:
                 )
         else:
             uploads = []
+            copies = ()
             out = fn(*args, **kwargs)
         added = [n for n in driver.nodes(cap_graph) if int(n) not in before_ids]
         if segmented is not None:
             segmented.nodes = tuple(added)
             try:
-                if kwargs or uploads or region_dispatch(fn) is not None:
+                if kwargs or uploads or copies or region_dispatch(fn) is not None:
                     raise ValueError(
                         "segmented regions require plain positional tensor calls"
                     )
@@ -805,11 +1047,15 @@ class GraphRegistry:
             try:
                 if kwargs:
                     raise ValueError("region inputs must be positional")
-                site = region_site(op_id, tuple(added), args, out)
+                site = region_site(op_id, tuple(added), args, out, copies=copies)
                 if uploads:
+                    if host_buffers:
+                        raise ValueError("cannot mix dynamic and fixed host transfers")
                     site.upload = uploads[0]
+                site.host_buffers = host_buffers
                 site.schedule_only = schedule_only
                 site.preserve_host_callbacks = preserve_host_callbacks is True
+                site.preserve_batch_mem_ops = preserve_batch_mem_ops is True
                 site.dispatch = region_dispatch(fn)
                 self._pending_sites.setdefault(int(cap_graph), []).append(site)
             except (ValueError, _Unfreezable) as exc:
@@ -843,6 +1089,9 @@ class GraphRegistry:
         tables = self._pending_tables.pop(int(raw), ())
         if tables:
             g._live_update_tables = tables
+        buffers = self._pending_host_buffers.pop(int(raw), ())
+        if buffers:
+            g._live_update_host_buffers = buffers
         if self._suspended or _GLOBAL_SUSPENDED:
             return
         template = driver.clone(raw)
@@ -884,7 +1133,9 @@ class GraphRegistry:
                     continue
             sites.append(
                 replace(
-                    site, nodes=tuple(driver.find_in_clone(n, template) for n in nodes)
+                    site,
+                    host_buffers=(),
+                    nodes=tuple(driver.find_in_clone(n, template) for n in nodes),
                 )
             )
         self._entries.append(
@@ -1110,7 +1361,11 @@ def recorded_op(op_id: str):
 
 
 def recorded_region(
-    name: str | tuple[str, ...], *, preserve_host_callbacks: bool = False
+    name: str | tuple[str, ...],
+    *,
+    preserve_host_callbacks: bool = False,
+    preserve_batch_mem_ops: bool = False,
+    host_buffers: tuple[torch.Tensor, ...] = (),
 ):
     """Record a region or a tuple of named segments separated by ``region_barrier``."""
 
@@ -1124,6 +1379,8 @@ def recorded_region(
                 fn,
                 *args,
                 preserve_host_callbacks=preserve_host_callbacks,
+                preserve_batch_mem_ops=preserve_batch_mem_ops,
+                host_buffers=host_buffers,
                 **kwargs,
             )
 

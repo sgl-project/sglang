@@ -68,7 +68,8 @@ from sglang.srt.live_update.plan import Plan
 logger = logging.getLogger(__name__)
 
 # Safe to skip only when counting CUfunctions, not when editing a chain.
-_NON_KERNEL_LEAVES = topology.BOUNDARY_KINDS | {"memset", "memcpy", "empty"}
+_CHILD_LEAVES = frozenset(("memset", "memcpy", "empty"))
+_NON_KERNEL_LEAVES = topology.BOUNDARY_KINDS | _CHILD_LEAVES
 
 
 @dataclass
@@ -502,7 +503,6 @@ class CudaGraphUpdater:
                                 site.nodes,
                                 incident=links,
                                 site=site,
-                                cached_table=old_scratch is not None,
                             )
                     except ValueError as exc:
                         raise GraphUpdateRefused(f"region {name}: {exc}") from exc
@@ -898,7 +898,7 @@ class CudaGraphUpdater:
                         raise GraphUpdateRefused(
                             f"cannot check child graph references: {exc}"
                         ) from exc
-                elif kind not in _NON_KERNEL_LEAVES or (depth and kind != "empty"):
+                elif kind not in (_CHILD_LEAVES if depth else _NON_KERNEL_LEAVES):
                     raise GraphUpdateRefused(f"cannot check references of {kind} node")
 
         for e in self.registry.entries():
@@ -1060,6 +1060,7 @@ class CudaGraphUpdater:
             sites = [
                 replace(
                     s,
+                    replaced=s.replaced or id(s) in overrides,
                     nodes=(
                         overrides[id(s)]
                         if id(s) in overrides

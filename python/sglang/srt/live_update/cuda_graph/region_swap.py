@@ -19,7 +19,7 @@ from sglang.srt.live_update.cuda_graph.capture import (
 )
 from sglang.srt.live_update.cuda_graph.registry import (
     OpSite,
-    _capture_uploads,
+    _capture_region,
     get_registry,
     region_copy_binding,
     region_dispatch,
@@ -97,6 +97,13 @@ def region_launch(
         return f"private:{src}:{dst}:{digest}"
     scratch = site.kwargs.get("scratch")
     table = site.kwargs.get("table")
+    fixed_output = site.upload is not None and site.upload.as_output
+    if fixed_output and (
+        len(chain) != 1
+        or chain[0].kind != "kernel"
+        or not chain[0].args_buf.bindings({site.upload.dst: 0})
+    ):
+        raise GraphUpdateRefused("fixed upload requires one kernel bound to its output")
     if site.child_signature and any(n.kind != "kernel" for n in chain):
         raise GraphUpdateRefused("replace a child graph with a flat kernel chain")
     if table is not None:
@@ -127,7 +134,9 @@ def region_launch(
                     p.blockDimZ,
                     p.sharedMemBytes,
                     node.args_buf.bindings(slots)
-                    if scratch is None and table is None and not site.child_signature
+                    if scratch is None
+                    and site.upload is None
+                    and not site.child_signature
                     else node.args_buf.normalized(slots, scratch=(start, end)),
                     driver.pdl_signature(node.incoming_pdl)
                     if node.incoming_pdl is not None
@@ -154,9 +163,11 @@ def region_launch(
             )
         else:
             raise GraphUpdateRefused(f"unsupported region node: {node.kind}")
-    if scratch is None:
+    if scratch is None and not fixed_output:
         return repr(launch)
     digest = hashlib.sha256(repr(launch).encode()).hexdigest()
+    if scratch is None:
+        return f"fixed-output:{digest}"
     return f"scratch:{scratch.shape[0]}:{digest}"
 
 
@@ -445,7 +456,9 @@ def verify_region_swap(
     With ``scratch_bytes``, the launcher additionally receives a private uint8 ``scratch``
     tensor. Every replay must initialize the bytes it reads, regardless of previous contents.
     A reference using ``upload_region_table`` supplies a read-only ``table=`` to the
-    replacement. The table belongs to the graph, not an evictable operator cache.
+    replacement unless ``as_output=True`` replaces the upload itself with a single
+    kernel writing ``out=``. Decorate the reference with ``map_region_copies`` to
+    track private D2D temporaries during verification and original capture.
 
     ``template_args`` or ``template_chain`` declares the ABI, not permission to
     reuse launches. Bind matching RegionDispatch annotations to both functions.
@@ -575,11 +588,13 @@ def _verify_region_launcher(
             with (
                 get_registry().suspended(),
                 torch.cuda.graph(g),
-                _capture_uploads() as uploads,
+                _capture_region(reference) as (uploads, copies),
             ):
                 result = reference(*args)
             raw = driver.as_graph(g.raw_cuda_graph())
-            site = region_site(swap.region, tuple(driver.nodes(raw)), args, result)
+            site = region_site(
+                swap.region, tuple(driver.nodes(raw)), args, result, copies=copies
+            )
             if uploads:
                 site.upload = uploads[0]
             nodes = site.nodes = region_nodes(raw, site.nodes, site=site)
@@ -599,6 +614,12 @@ def _verify_region_launcher(
             )
             expected = eager(*ref_args)
             want = expected if isinstance(expected, tuple) else (expected,)
+            if (
+                uploads
+                and site.upload.as_output
+                and (len(want) != 1 or not _same_bytes(want[0].cpu(), site.upload.host))
+            ):
+                raise ValueError("fixed upload differs from eager reference")
             for slot in tolerances:
                 if slot >= len(want) or not want[slot].is_floating_point():
                     raise ValueError(f"expected a floating output at slot {slot}")
@@ -623,7 +644,7 @@ def _verify_region_launcher(
                     raise ValueError("child graph differs from eager reference")
             canonical = _canonical_rows(want, unordered_rows)
             scratch = None
-            if swap.scratch_bytes or site.upload is not None:
+            if swap.scratch_bytes or site.table_bytes:
                 workspace = torch.empty(
                     swap.scratch_bytes + site.table_bytes,
                     dtype=torch.uint8,
@@ -676,7 +697,7 @@ def _verify_region_launcher(
                         outputs[unordered_rows[0]].fill_(-2)
                     driver.launch(executable, torch.cuda.current_stream().cuda_stream)
                     torch.cuda.synchronize()
-                    if site.upload is not None:
+                    if site.table_bytes:
                         cached = workspace[
                             swap.scratch_bytes : swap.scratch_bytes
                             + site.upload.host.nbytes

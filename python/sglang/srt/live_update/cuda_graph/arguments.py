@@ -65,6 +65,44 @@ def _bind_field(value, pointers, scratch):
     return b"".join(_bind_field(v, pointers, scratch) for v in value)
 
 
+_BF16_CLAMP = (
+    "_ZN2at6native29vectorized_elementwise_kernelILi8EZZZNS0_49_GLOBAL__N__"
+    "037c6ad9_16_TensorCompare_cu_71e06f4e19launch_clamp_scalarERNS_18TensorIteratorBase"
+    "EN3c106ScalarES6_NS0_6detail11ClampLimitsEENKUlvE_clEvENKUlvE10_clEvEUlNS5_"
+    "8BFloat16EE_St5arrayIPcLm2EELb0EEEviT0_T1_"
+)
+_BF16_MUL = (
+    "_ZN2at6native18elementwise_kernelILi128ELi4EZNS0_22gpu_kernel_impl_nocast"
+    "INS0_13BinaryFunctorIN3c108BFloat16ES5_S5_NS0_15binary_internal10MulFunctorIf"
+    "EEEEEEvRNS_18TensorIteratorBaseERKT_EUliE_EEviT1_"
+)
+_BF16_SUM = (
+    "_ZN2at6native13reduce_kernelILi128ELi4ENS0_8ReduceOpIN3c108BFloat16ENS0_"
+    "14func_wrapper_tIS4_ZNS0_11sum_functorIS4_fS4_EclERNS_14TensorIteratorEEUlffE_EE"
+    "jS4_Li4ELi8EEEEEvT1_"
+)
+_SM100_LAYOUTS = {
+    _BF16_CLAMP: ((0, 4), (8, 24), (32, 16)),
+    _BF16_MUL: ((0, 4), (8, 648)),
+    _BF16_SUM: ((0, 1048),),
+}
+
+
+def _clear_unused_offsets(raw: bytearray, base: int, arity: int) -> bool:
+    # ATen/cuda/detail/OffsetCalculator.cuh: get() reads only the first
+    # dims of sizes_[25] (three uint32s per divider) and strides_[25][arity].
+    dims = int.from_bytes(raw[base : base + 4], "little")
+    if not 0 < dims <= 25:
+        return False
+    sizes = base + 4
+    strides = sizes + 25 * 12
+    raw[sizes + dims * 12 : strides] = bytes((25 - dims) * 12)
+    raw[strides + dims * arity * 4 : strides + 25 * arity * 4] = bytes(
+        (25 - dims) * arity * 4
+    )
+    return True
+
+
 def _canonical_aten_buffers(name: str, bufs: tuple[bytes, ...]) -> tuple[bytes, ...]:
     """ATen 2.15 CUDA ABI only. Unknown specializations remain byte-exact.
 
@@ -79,10 +117,28 @@ def _canonical_aten_buffers(name: str, bufs: tuple[bytes, ...]) -> tuple[bytes, 
         # The stateless BF16 -> float conversion lambda is an empty C++ class.
         return bufs[0], b"\0", bufs[2]
 
+    if name == _BF16_CLAMP and tuple(map(len, bufs)) == (4, 24, 16):
+        # The reviewed sm_100 image reads ClampLimits and both FP32 bounds
+        # at c[0][0x388..0x393], then data[2] at 0x3a0. The host closure
+        # tail is not a device argument. Never clear either bound.
+        if int.from_bytes(bufs[1][:4], "little") > 2:
+            return bufs
+        return bufs[0], bufs[1][:12] + bytes(12), bufs[2]
+
+    if name == _BF16_MUL and tuple(map(len, bufs)) == (4, 648):
+        # CUDALoops.cuh gpu_kernel_impl_nocast: OffsetCalculator<3>,
+        # pointer alignment, data[3], functor. Keep both N and data intact.
+        raw = bytearray(bufs[1])
+        if not _clear_unused_offsets(raw, 0, 3):
+            return bufs
+        raw[604:608] = bytes(4)
+        raw[632:] = bytes(16)  # stateless MulFunctor, past data[2] at 0x5f8
+        return bufs[0], bytes(raw)
+
     prefix = "_ZN2at6native13reduce_kernelILi128ELi4ENS0_8ReduceOpIfNS0_"
     suffix = "jfLi4ELi4EEEEEvT1_"
     norm = name == prefix + "10NormTwoOpsIfffLb1EEE" + suffix
-    if not norm and name != prefix + "7MeanOpsIffffEE" + suffix:
+    if not norm and name != _BF16_SUM and name != prefix + "7MeanOpsIffffEE" + suffix:
         return bufs
     if len(bufs) != 1 or len(bufs[0]) != 1048:
         return bufs
@@ -95,21 +151,14 @@ def _canonical_aten_buffers(name: str, bufs: tuple[bytes, ...]) -> tuple[bytes, 
     # and output calculators, src, dst[2], workspaces, base, flags, noutputs.
     if word(8) != 4 or word(1044) != 1 or raw[64] > 1:
         return bufs
-    if norm:
-        raw[:4] = bytes(4)  # empty NormTwoOps + alignment; MeanOps has a live factor
+    if norm or name == _BF16_SUM:
+        # Empty NormTwoOps or stateless sum lambda + alignment. Both use
+        # an FP32 accumulator; the identity at offset 4 is live.
+        raw[:4] = bytes(4)
     raw[65:68] = bytes(3)
-    # ATen/cuda/detail/OffsetCalculator.cuh: only the first dims of
-    # sizes_[25] (three uint32s per divider) and strides_[25][arity] are read.
     for base, arity in ((72, 1), (476, 2)):
-        dims = word(base)
-        if not 0 < dims <= 25:
+        if not _clear_unused_offsets(raw, base, arity):
             return bufs
-        sizes = base + 4
-        strides = sizes + 25 * 12
-        raw[sizes + dims * 12 : strides] = bytes((25 - dims) * 12)
-        raw[strides + dims * arity * 4 : strides + 25 * arity * 4] = bytes(
-            (25 - dims) * arity * 4
-        )
     raw[980:984] = bytes(4)  # pointer alignment
     raw[1000:1008] = bytes(8)  # second destination unused for noutputs == 1
     raw[1042:1044] = bytes(2)  # alignment before noutputs
@@ -130,6 +179,10 @@ class OwnedArgs:
         bufs = tuple(
             ctypes.string_at(ptrs[i], size) for i, (_, size) in enumerate(layout)
         )
+        if canonicalize_aten and k.name in _SM100_LAYOUTS:
+            canonicalize_aten = layout == _SM100_LAYOUTS[k.name] and driver.func_attr(
+                k.func, "BINARY_VERSION"
+            ) in (100, 103)
         self._init_bytes(
             _canonical_aten_buffers(k.name, bufs) if canonicalize_aten else bufs
         )

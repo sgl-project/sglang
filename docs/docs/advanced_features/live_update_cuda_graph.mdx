@@ -94,8 +94,10 @@ requests recapture; static templates cannot select variants.
 
 On PyTorch `2.15.0+cu134`, scratch regions may opt into
 `RegionSwap(..., canonicalize_aten=True)` for the reviewed FP32 Mean/NormTwo
-reductions and BF16-to-FP32 conversion. These ATen kernels can carry different
-bytes in unused fields on every capture. The canary and live graph both
+reductions and BF16-to-FP32 conversion. BF16 scalar Clamp (including ReLU),
+broadcast Mul and Sum additionally require the reviewed SM 10.0/10.3
+specializations with matching parameter offsets and sizes. These ATen kernels
+can carry different bytes in unused fields on every capture. The canary and live graph both
 launch with those fields zeroed. Active dimensions, strides, scalars and
 pointers remain checked. Unrecognized kernels retain their original bytes;
 other PyTorch builds must leave this option disabled.
@@ -103,14 +105,39 @@ other PyTorch builds must leave this option disabled.
 ### Supported nodes in a replacement chain
 
 `OpSwap` and `RegionSwap` support kernels, memsets and empty dependency nodes
-in a linear chain. A verified `RegionSwap` can also replace a one-dimensional
-device-to-device memcpy on the current GPU. Both spans of a new copy must fit
+in a linear chain. A verified `RegionSwap` can also replace a linear or pitched
+2D/3D device-to-device memcpy on the current GPU. Both spans of a new copy must fit
 entirely in the site's declared input, output or scratch buffers. The destination must be
 an output or scratch, and the spans must not overlap. Verification binds the
 buffer slots, byte offsets and copy length, not the canary's addresses.
-An old copy being removed may also read a local graph-pool intermediate
+For pitched copies it also binds both origins, pitches, slice heights and the
+box dimensions. The entire span from each base through the last byte, including
+padding, must fit one buffer. CUDA arrays and peer transfers are not supported.
+An old **linear** copy being removed may also read a local graph-pool intermediate
 after checking its CUDA context and allocation bounds. Its address never
 enters the replacement.
+
+For a reference that creates **private intermediate copies**, pass the same
+decorated reference to `verify_region_swap` and `record_region`:
+
+```python
+from sglang.srt.live_update.cuda_graph.registry import map_region_copies
+
+@map_region_copies
+def reference(x):
+    padded = torch.nn.functional.pad(x, (4, 4))
+    return padded[4:-4].neg()
+```
+
+During the original capture only, this tracks fresh contiguous CUDA results of
+ATen pad, clone and scalar masked-fill. It holds both storages until the region
+returns, which can increase peak capture memory but prevents the allocator from
+reusing a temporary's address for an output. Do not let temporaries escape the
+region. Removal requires a full source copy into a bounded, non-overlapping
+slice of its paired private destination. Returning even a narrow view of that
+destination makes it subject to normal output bounds. The replacement cannot
+bind private addresses; use `scratch` for its own intermediates. Use a single
+unsegmented region and opt in before recording, not after capture.
 
 For a **fixed lookup table**, a `RegionSwap` can remove one leading host-to-device
 copy followed only by kernels. Before capturing the original graph, declare the
@@ -135,6 +162,37 @@ optional writable `scratch`. Undo restores the original upload from a pinned
 snapshot. Use a kernel-only launcher and byte-exact verification without mutable
 inputs, templates or private targets. An existing graph with an undeclared
 upload cannot opt in retroactively.
+
+If a **fixed upload is itself the entire output**, return
+`upload_region_table(host, x.device, as_output=True)` directly. The reference
+must contain just that one copy, returning the full vector without a cast or
+slice. The replacement takes `out=` (no `table=`) and must write it with one
+kernel. Its launch fingerprint includes literal argument bytes, so a change
+to inline constants cannot reuse a previous canary. The pinned snapshot is
+retained for undo, without creating a second device table. Never use this for
+host data that must change between replays.
+
+For **dynamic host data**, keep the transfer nodes in the original graph.
+Register each contiguous pinned CPU buffer at capture time:
+
+```python
+@recorded_region("stage", host_buffers=(incoming, outgoing))
+def stage(x):
+    x.copy_(incoming, non_blocking=True)
+    y = compute(x)
+    outgoing.copy_(y, non_blocking=True)
+    return y
+
+# Verify the pure computation, not stage(). Neither the canary nor the
+# replacement launcher should ever read or write these live host buffers.
+swap = verify_region_swap(spec, compute, replacement, [(sample,)])
+```
+
+Leading H2D must target a declared input; trailing D2H must read a declared
+output. Each linear transfer must match both buffers' addresses, byte counts
+and dtype exactly. The graph retains pinned storage through replay and undo.
+Update contents only after the previous replay has completed. Never resize
+the storage or reuse it concurrently. Do not combine this with a fixed table.
 
 `RegionSwap` also **preserves synchronization at the boundary** of a recorded
 linear region. Leading event or external semaphore waits and trailing event
@@ -163,6 +221,13 @@ must keep both alive until all replays and possible rollbacks have finished.
 Callbacks may not call CUDA APIs, refer to private intermediates of the
 replaced computation or depend on its implementation. Keep them out of both
 verification functions. Only normal replay should execute these side effects.
+
+To retain **BatchMemOp** nodes before or after the computation, set
+`preserve_batch_mem_ops=True` on `recorded_region` or `record_region`. The
+batch is opaque and stays at its original position; the update does not run,
+rewrite or rebind it. Keep flags and other external resources alive through
+undo. They must not refer to private temporaries of the replaced computation.
+`BatchMemOp` is distinct from batched memcpy and fabric copy nodes.
 
 For **synchronization or callbacks inside a linear region**, name each
 computation and mark the tensors passed across each group of side effects.
@@ -196,13 +261,16 @@ swaps = [
 works with an undecorated function. Use distinct names and one nonempty
 `region_barrier(*tensors)` between each pair of segments. The tensors are
 the complete output tuple of one segment and positional inputs of the next.
-Keep them live, unaliased and unchanged across the barrier. Each segment
+Keep them live and unaliased across the barrier. Each segment
 must satisfy the ordinary region contract on its own. Verify each changed
 segment against its pure reference, including representative intermediate
 values: matching the final result alone cannot verify a producer.
 
-Only event waits/records, external semaphore waits/signals and opted-in host
-callbacks may appear inside the block. The block marks existing nodes; it
+Event waits/records, external semaphore waits/signals, opted-in host callbacks,
+BatchMemOp and declared dynamic host copies may appear inside the block.
+Such copies must bind a handoff tensor. If H2D overwrites a handoff, supply
+post-upload samples to the consumer canary; otherwise leave the handoff
+unchanged. The block marks existing nodes; it
 does not issue synchronization itself. Keep their resources alive through
 undo and never include them in a canary or replacement launcher. Unmarked
 interior effects, empty segments, branches into the chain, changes to the
@@ -214,10 +282,15 @@ extend to `OpSwap`, schedule edits or isolated whole-graph `ReplayCheck`.
 child node in the region, leaving neighboring operations outside. For example,
 `A → Child(B → C) → D` can become `A → Fused → D`. The replacement must
 be a flat kernel chain. The original child can contain fork/join branches,
-empty dependency nodes and nested children up to eight levels deep, counting
+empty dependency nodes, bounded D2D copies, output memsets and nested children
+up to eight levels deep, counting
 the recorded child as level one. Each level must have one entry and one exit,
 ordinary dependencies and at least one computation. Only local, deterministic
 kernels are allowed. The caller must ensure concurrent branches are race-free.
+Child copies must bind declared input/output spans, with writes to outputs
+only. Memset geometry, fill values and copy locations are part of the child
+fingerprint. Host transfers, callbacks, synchronization nodes and private
+intermediate addresses remain unsupported inside a child.
 
 Use flat arguments: bind all inputs and outputs directly, pass small scalar
 literals or null pointers, and do not reference hidden buffers. Unknown nonzero

@@ -262,6 +262,8 @@ def node_kind(node) -> str:
         return "child"
     if t == cu.CUgraphNodeType.CU_GRAPH_NODE_TYPE_HOST:
         return "host"
+    if t == getattr(cu.CUgraphNodeType, "CU_GRAPH_NODE_TYPE_BATCH_MEM_OP", None):
+        return "batch_mem_op"
     return f"other ({t})"
 
 
@@ -314,13 +316,65 @@ def check_table_upload(p, src: int, dst: int, size: int) -> None:
         raise ValueError("region table upload descriptor mismatch")
 
 
-def linear_device_copy(p) -> tuple[int, int, int]:
-    """Return candidate addresses; the caller must bind both to known GPU buffers."""
+def host_transfer(p):
+    """Return direction, CPU address, GPU address and byte count, or None for D2D."""
+    host = cu.CUmemorytype.CU_MEMORYTYPE_HOST
+    device = cu.CUmemorytype.CU_MEMORYTYPE_DEVICE
+    kinds = p.srcMemoryType, p.dstMemoryType
+    if kinds == (device, device):
+        return None
+    _check_linear_copy(p)
+    if kinds == (host, device):
+        return "h2d", int(p.srcHost), int(p.dstDevice), int(p.WidthInBytes)
+    if kinds == (device, host):
+        return "d2h", int(p.dstHost), int(p.srcDevice), int(p.WidthInBytes)
+    raise ValueError("unsupported region transfer direction")
+
+
+@dataclass(frozen=True)
+class DeviceCopy:
+    src: int
+    dst: int
+    width: int
+    rows: int = 1
+    depth: int = 1
+    # X (bytes), Y, Z, row pitch (bytes), rows per slice.
+    source: tuple = ()
+    target: tuple = ()
+
+    def extent(self, layout: tuple) -> int:
+        """From the declared base through the last byte, including all gaps."""
+        if not layout:
+            return self.width
+        x, y, z, pitch, height = layout
+        if min(layout) < 0 or x + self.width > pitch:
+            raise ValueError("region memcpy exceeds row pitch")
+        if (z or self.depth > 1 or height) and y + self.rows > height:
+            raise ValueError("region memcpy exceeds slice height")
+        last_row = (z + self.depth - 1) * height + y + self.rows - 1
+        return last_row * pitch + x + self.width
+
+
+def device_copy(p) -> DeviceCopy:
+    """Decode a D2D descriptor. The caller must bind both full spans to known buffers."""
     device = cu.CUmemorytype.CU_MEMORYTYPE_DEVICE
     if p.srcMemoryType != device or p.dstMemoryType != device:
         raise ValueError("region memcpy requires device-to-device memory")
-    _check_linear_copy(p)
-    return int(p.srcDevice), int(p.dstDevice), int(p.WidthInBytes)
+    src, dst, width = int(p.srcDevice), int(p.dstDevice), int(p.WidthInBytes)
+    if min(src, dst, width, p.Height, p.Depth) <= 0 or p.srcLOD or p.dstLOD:
+        raise ValueError("invalid device memcpy dimensions or base")
+    if p.Height == p.Depth == 1:
+        _check_linear_copy(p)
+        return DeviceCopy(src, dst, width)
+    return DeviceCopy(
+        src,
+        dst,
+        width,
+        p.Height,
+        p.Depth,
+        (p.srcXInBytes, p.srcY, p.srcZ, p.srcPitch, p.srcHeight),
+        (p.dstXInBytes, p.dstY, p.dstZ, p.dstPitch, p.dstHeight),
+    )
 
 
 def check_local_allocation(ptr: int, size: int) -> None:

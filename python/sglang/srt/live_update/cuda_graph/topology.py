@@ -110,8 +110,8 @@ def chain_edges(graph, chains: Sequence) -> list:
     return groups
 
 
-_PREFIX = frozenset(("event_wait", "semaphore_wait", "host"))
-_SUFFIX = frozenset(("event_record", "semaphore_signal", "host"))
+_PREFIX = frozenset(("event_wait", "semaphore_wait", "host", "batch_mem_op", "h2d"))
+_SUFFIX = frozenset(("event_record", "semaphore_signal", "host", "batch_mem_op", "d2h"))
 BOUNDARY_KINDS = _PREFIX | _SUFFIX
 
 
@@ -123,12 +123,14 @@ def ordered_subgraph_nodes(
     region=False,
     preserve_boundaries=False,
     preserve_host_callbacks=False,
+    preserve_batch_mem_ops=False,
+    preserved_copies=None,
     internal_barriers: frozenset[int] = frozenset(),
 ) -> list:
     """Order a single-entry, single-exit linear chain.
 
-    Only original, recorded regions may leave waits, signals and explicitly
-    declared callbacks outside the edit. Validate the full chain first: never
+    Only original, recorded regions may leave waits, signals and declared
+    side effects outside the edit. Validate the full chain first: never
     move an interior side effect or side edge across a computation.
     """
     subset = list(subset)
@@ -138,9 +140,15 @@ def ordered_subgraph_nodes(
     boundaries = {}
     for n in subset:
         kind = driver.node_kind(n)
+        if kind == "memcpy" and preserved_copies:
+            kind = preserved_copies.get(int(n), kind)
         if region and preserve_boundaries and kind in BOUNDARY_KINDS:
             if kind == "host" and not preserve_host_callbacks:
                 raise ValueError("host callback requires preserve_host_callbacks=True")
+            if kind == "batch_mem_op" and not preserve_batch_mem_ops:
+                raise ValueError(
+                    "batch memory operation requires preserve_batch_mem_ops=True"
+                )
             boundaries[int(n)] = kind
         elif kind not in ("kernel", "memset", "empty") and not (
             region and kind == "memcpy"
@@ -189,12 +197,21 @@ def ordered_subgraph_nodes(
         ordered_ids = ordered_ids[start:end]
         if any(n in boundaries and n not in internal_barriers for n in ordered_ids):
             raise ValueError(
-                "only leading waits, trailing signals and boundary callbacks are supported"
+                "expected leading waits or H2D, trailing signals or D2H, "
+                "or explicitly preserved boundary operations; mark interior barriers"
             )
     return [by_id[nid] for nid in ordered_ids]
 
 
-def region_segments(graph, nodes, barriers, *, preserve_host_callbacks=False):
+def region_segments(
+    graph,
+    nodes,
+    barriers,
+    *,
+    preserve_host_callbacks=False,
+    preserve_batch_mem_ops=False,
+    preserved_copies=None,
+):
     """Partition one finished chain at explicit, nonempty groups of side effects.
 
     Validate the full chain before separating it. Checking the bodies in
@@ -207,6 +224,8 @@ def region_segments(graph, nodes, barriers, *, preserve_host_callbacks=False):
         region=True,
         preserve_boundaries=True,
         preserve_host_callbacks=preserve_host_callbacks,
+        preserve_batch_mem_ops=preserve_batch_mem_ops,
+        preserved_copies=preserved_copies,
         internal_barriers=marked,
     )
     positions = {int(n): i for i, n in enumerate(ordered)}
@@ -220,9 +239,13 @@ def region_segments(graph, nodes, barriers, *, preserve_host_callbacks=False):
         gap = ordered[first:end]
         if first <= start or {int(n) for n in gap} != group:
             raise ValueError("expected disjoint ordered barriers between computations")
-        if any(driver.node_kind(n) not in BOUNDARY_KINDS for n in gap):
+        if any(
+            driver.node_kind(n) not in BOUNDARY_KINDS
+            and not (preserved_copies and int(n) in preserved_copies)
+            for n in gap
+        ):
             raise ValueError(
-                "region barrier may only contain synchronization or callbacks"
+                "region barrier may only contain synchronization, callbacks or declared host transfers"
             )
         parts.append(tuple(ordered[start:first]))
         start = end
@@ -236,7 +259,11 @@ MAX_CHILD_DEPTH = 8
 
 
 def child_fingerprint(
-    node, describe: Callable[[driver.KernelNode], tuple], *, depth: int = 1
+    node,
+    describe: Callable[[driver.KernelNode], tuple],
+    *,
+    describe_memory: Optional[Callable] = None,
+    depth: int = 1,
 ) -> str:
     """Bind a whole child DAG without depending on driver handles or enumeration order."""
     if depth > MAX_CHILD_DEPTH:
@@ -269,12 +296,16 @@ def child_fingerprint(
         if kind == "kernel":
             value = describe(driver.kernel_node_at(n))
         elif kind == "child":
-            value = child_fingerprint(n, describe, depth=depth + 1)
+            value = child_fingerprint(
+                n, describe, describe_memory=describe_memory, depth=depth + 1
+            )
+        elif kind in ("memcpy", "memset") and describe_memory is not None:
+            value = describe_memory(kind, n)
         elif kind == "empty":
             value = None
         else:
             raise ValueError(f"unsupported child graph node: {kind}")
-        has_compute |= kind != "empty"
+        has_compute |= kind in ("kernel", "child")
         deps = sorted(hashes[p] for p in parents[key])
         digest = hashlib.sha256(repr((kind, value, deps)).encode()).hexdigest()
         if digest in seen:

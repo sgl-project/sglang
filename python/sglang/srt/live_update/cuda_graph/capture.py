@@ -298,6 +298,10 @@ class ReplayCheck:
         _require_local(self.communication)
         if rank.world_size() > 1:
             raise GraphUpdateRefused("whole-graph check requires a single rank")
+        if getattr(graph, "_live_update_host_buffers", ()):
+            raise GraphUpdateRefused(
+                "whole-graph check cannot replay dynamic host transfers"
+            )
         for node in driver.nodes(template):
             kind = driver.node_kind(node)
             if kind in ("memset", "memcpy", "empty"):

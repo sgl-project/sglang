@@ -66,13 +66,50 @@ PLAN = rpc._kernel_plan(PARAMS)
 
 
 class TestGraphCoordination(CustomTestCase):
+    def test_private_copy_mapping_only_authorizes_removal_in_original_site(self):
+        src = TensorMeta(100, (16,), (1,), torch.float32, 0)
+        dst = replace(src, ptr=500, shape=(32,))
+        site = OpSite(
+            "pad",
+            (),
+            (src,),
+            {"out": (replace(src, ptr=200),)},
+            private_copies=((src, dst),),
+        )
+        with (
+            patch.object(torch.cuda, "current_device", return_value=0) as device,
+            patch.object(
+                driver, "device_copy", return_value=driver.DeviceCopy(100, 564, 64)
+            ) as desc,
+        ):
+            region_copy_binding(site, None, removing=True)
+            with self.assertRaises(ValueError):
+                region_copy_binding(site, None)
+            with self.assertRaises(ValueError):
+                region_copy_binding(replace(site, replaced=True), None, removing=True)
+            device.return_value = 1
+            with self.assertRaises(ValueError):
+                region_copy_binding(site, None, removing=True)
+            device.return_value = 0
+            for invalid in (
+                (100, 565, 64),
+                (100, 499, 64),
+                (101, 500, 64),
+                (100, 500, 63),
+                (500, 100, 64),
+                (100, 100, 64),
+            ):
+                desc.return_value = driver.DeviceCopy(*invalid)
+                with self.assertRaises(ValueError):
+                    region_copy_binding(site, None, removing=True)
+
     def test_removed_copy_may_read_but_not_import_an_old_intermediate(self):
         src = TensorMeta(100, (16,), (1,), torch.float32, 0)
         site = OpSite("copy", (), (src,), {"out": (replace(src, ptr=200),)})
         with (
             patch.object(torch.cuda, "current_device", return_value=0),
             patch.object(
-                driver, "linear_device_copy", return_value=(500, 200, 64)
+                driver, "device_copy", return_value=driver.DeviceCopy(500, 200, 64)
             ) as desc,
             patch.object(driver, "check_local_allocation") as check,
         ):
@@ -81,7 +118,7 @@ class TestGraphCoordination(CustomTestCase):
             with self.assertRaisesRegex(ValueError, "outside allowed"):
                 region_copy_binding(site, None)
             for start, end in ((140, 200), (500, 100), (500, 800)):
-                desc.return_value = start, end, 48
+                desc.return_value = driver.DeviceCopy(start, end, 48)
                 with self.assertRaises(ValueError):
                     region_copy_binding(site, None, removing=True)
             check.assert_called_once()
@@ -102,8 +139,8 @@ class TestGraphCoordination(CustomTestCase):
                 patch.object(torch.cuda, "current_device", return_value=0),
                 patch.object(
                     driver,
-                    "linear_device_copy",
-                    return_value=(base + src, base + dst, size),
+                    "device_copy",
+                    return_value=driver.DeviceCopy(base + src, base + dst, size),
                 ),
             ):
                 return region_launch(site, [node])
@@ -131,6 +168,41 @@ class TestGraphCoordination(CustomTestCase):
                 launch(*copy)
         with self.assertRaisesRegex(GraphUpdateRefused, "current CUDA device"):
             launch(100, 200, 32, device=1)
+
+    def test_pitched_copy_binds_geometry_and_both_full_spans(self):
+        x = TensorMeta(100, (32,), (1,), torch.float32, 0)
+        site = OpSite("box", (), (x,), {"out": (replace(x, ptr=400),)})
+        layout = (0, 0, 0, 16, 4)
+        box = driver.DeviceCopy(100, 400, 8, 4, 2, layout, layout)
+        with (
+            patch.object(torch.cuda, "current_device", return_value=0),
+            patch.object(driver, "device_copy") as desc,
+        ):
+
+            def key(copy):
+                desc.return_value = copy
+                return region_launch(site, [CapturedNode("memcpy", None)])
+
+            for change in (
+                dict(rows=3),
+                dict(depth=1),
+                dict(width=4),
+                dict(source=(8, 0, 0, 16, 4)),
+                dict(target=(0, 0, 0, 12, 4)),
+            ):
+                self.assertNotEqual(key(box), key(replace(box, **change)))
+            for change in (
+                dict(src=109),
+                dict(dst=409),
+                dict(dst=100),
+                dict(src=900),
+                dict(source=(9, 0, 0, 16, 4)),
+                dict(target=(0, 1, 0, 16, 4)),
+                dict(source=(0, 0, 1, 16, 4)),
+                dict(target=(0, 0, 0, 16, 0)),
+            ):
+                with self.subTest(change=change), self.assertRaises(GraphUpdateRefused):
+                    key(replace(box, **change))
 
     def test_region_output_tolerance_only_accepts_bounded_finite_error(self):
         want = torch.tensor([0.0, 100.0])

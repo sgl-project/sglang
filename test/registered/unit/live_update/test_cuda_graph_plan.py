@@ -81,6 +81,7 @@ class TestTemplateArgs(CustomTestCase):
             changed = raw.copy()
             changed[pos] = 9
             self.assertEqual(canonical(changed), raw, pos)
+            self.assertEqual(canonical(changed, arguments._BF16_SUM), raw, pos)
             self.assertEqual(canonical(changed, name + "_other"), changed)
         for pos in (
             0,
@@ -104,12 +105,74 @@ class TestTemplateArgs(CustomTestCase):
             self.assertEqual(canonical(changed), changed, pos)
             if not pos:
                 self.assertEqual(canonical(changed, norm), raw)
+                self.assertEqual(canonical(changed, arguments._BF16_SUM), raw)
+            else:
+                self.assertEqual(canonical(changed, arguments._BF16_SUM), changed)
         for pos in (8, 72, 476, 1044):
             changed = raw.copy()
             changed[65] = 7
             changed[pos] = 30
             self.assertEqual(canonical(changed), changed)
         self.assertEqual(canonical(raw[:-1]), raw[:-1])
+
+    def test_bf16_mul_keeps_active_offsets_and_tensor_pointers(self):
+        raw = bytearray(648)
+        raw[0] = 2
+        count = (1024).to_bytes(4, "little")
+        canonical = arguments._canonical_aten_buffers
+        name = arguments._BF16_MUL
+        for pos in (28, 303, 328, 603, 604, 607, 632, 647):
+            changed = raw.copy()
+            changed[pos] = 17
+            args = count, bytes(changed)
+            self.assertEqual(canonical(name, args), (count, raw))
+            self.assertEqual(canonical(name + "_other", args), args)
+        for pos in (4, 27, 304, 327, 608, 616, 624, 631):
+            changed = raw.copy()
+            changed[pos] = 17
+            args = count, bytes(changed)
+            self.assertEqual(canonical(name, args), args)
+        raw[300] = 17
+        for dims in (0, 26):
+            raw[0] = dims
+            args = count, bytes(raw)
+            self.assertEqual(canonical(name, args), args)
+        raw[0] = 2
+        args = count, bytes(raw[:-1])
+        self.assertEqual(canonical(name, args), args)
+
+    def test_bf16_clamp_requires_reviewed_image_layout_and_limit_mode(self):
+        name = arguments._BF16_CLAMP
+        bounds = bytes(range(1, 9))
+        pointers = bytes(range(16))
+        bufs = (bytes(4), bytes(4) + bounds + b"x" * 12, pointers)
+        params = (ctypes.c_char_p * 3)(*bufs)
+        kernel = SimpleNamespace(
+            name=name,
+            func=1,
+            params=SimpleNamespace(kernelParams=ctypes.addressof(params)),
+        )
+        with (
+            patch.object(
+                driver, "param_layout", return_value=((0, 4), (8, 24), (32, 16))
+            ) as layout,
+            patch.object(driver, "func_attr", return_value=103) as arch,
+        ):
+
+            def read():
+                return arguments.OwnedArgs(kernel, canonicalize_aten=True).buffers
+
+            self.assertEqual(arguments.OwnedArgs(kernel).buffers, bufs)
+            self.assertEqual(
+                read(), (bytes(4), bytes(4) + bounds + bytes(12), pointers)
+            )
+            arch.return_value = 90
+            self.assertEqual(read(), bufs)
+            arch.return_value = 100
+            layout.return_value = ((0, 4), (4, 24), (32, 16))
+            self.assertEqual(read(), bufs)
+        invalid = (bufs[0], b"\x03" + bufs[1][1:], pointers)
+        self.assertEqual(arguments._canonical_aten_buffers(name, invalid), invalid)
 
     def test_variants_are_scoped_to_the_verified_signature_and_mode(self):
         swap = RegionSwap(
@@ -572,6 +635,64 @@ class TestGraphSplice(CustomTestCase):
                 [(0, 11), (11, 3), (5, 12), (12, 7), (7, 13), (13, 9)],
             )
 
+    def test_batch_mem_ops_need_explicit_preservation_and_interior_markers(self):
+        kinds = ("batch_mem_op", "kernel", "batch_mem_op", "kernel", "batch_mem_op")
+        links = [(i, i + 1, None) for i in range(4)]
+        with (
+            patch.object(driver, "node_kind", side_effect=kinds.__getitem__),
+            patch.object(driver, "edges", return_value=links),
+        ):
+            with self.assertRaisesRegex(ValueError, "preserve_batch_mem_ops"):
+                topology.region_segments(None, range(5), [{2}])
+            with self.assertRaisesRegex(ValueError, "leading"):
+                topology.ordered_subgraph_nodes(
+                    None,
+                    range(5),
+                    region=True,
+                    preserve_boundaries=True,
+                    preserve_batch_mem_ops=True,
+                )
+            self.assertEqual(
+                topology.region_segments(
+                    None, range(5), [{2}], preserve_batch_mem_ops=True
+                ),
+                [(1,), (3,)],
+            )
+            with self.assertRaisesRegex(ValueError, "unsupported"):
+                topology.ordered_subgraph_nodes(None, [0], region=True)
+
+    def test_host_transfers_have_direction_and_cannot_hide_unmarked_copies(self):
+        kinds = ("memcpy", "kernel", "memcpy", "kernel", "memcpy")
+        links = [(i, i + 1, None) for i in range(4)]
+        with (
+            patch.object(driver, "node_kind", side_effect=kinds.__getitem__),
+            patch.object(driver, "edges", return_value=links),
+        ):
+            copies = {0: "h2d", 2: "d2h", 4: "d2h"}
+            self.assertEqual(
+                topology.region_segments(
+                    None, range(5), [{2}], preserved_copies=copies
+                ),
+                [(1,), (3,)],
+            )
+            for invalid in (
+                copies | {0: "d2h"},
+                copies | {4: "h2d"},
+                {0: "h2d", 4: "d2h"},
+            ):
+                with self.assertRaises(ValueError):
+                    topology.region_segments(
+                        None, range(5), [{2}], preserved_copies=invalid
+                    )
+            with self.assertRaisesRegex(ValueError, "interior"):
+                topology.ordered_subgraph_nodes(
+                    None,
+                    range(5),
+                    region=True,
+                    preserve_boundaries=True,
+                    preserved_copies=copies,
+                )
+
     def test_region_barriers_cannot_hide_compute_or_side_edges(self):
         kinds = ("kernel", "event_record", "host", "kernel", "event_wait", "kernel")
         links = [(i, i + 1, None) for i in range(len(kinds) - 1)]
@@ -606,7 +727,7 @@ class TestGraphSplice(CustomTestCase):
             with self.subTest(edge=edge), self.assertRaises(ValueError):
                 split(valid, extra=[edge])
 
-    def test_copy_descriptor_requires_linear_device_memory(self):
+    def test_copy_descriptor_requires_device_memory_and_linear_table_uploads(self):
         cu = SimpleNamespace(
             CUmemorytype=SimpleNamespace(CU_MEMORYTYPE_HOST=1, CU_MEMORYTYPE_DEVICE=2)
         )
@@ -626,22 +747,35 @@ class TestGraphSplice(CustomTestCase):
             dstZ=0,
             srcLOD=0,
             dstLOD=0,
+            srcPitch=32,
+            dstPitch=24,
+            srcHeight=4,
+            dstHeight=3,
         )
         with patch.object(driver, "cu", cu):
             self.assertEqual(
-                driver.linear_device_copy(SimpleNamespace(**params)), (100, 200, 16)
+                driver.device_copy(SimpleNamespace(**params)),
+                driver.DeviceCopy(100, 200, 16),
             )
+            box = driver.device_copy(
+                SimpleNamespace(
+                    **(params | dict(Height=2, Depth=2, srcXInBytes=4, dstY=1))
+                )
+            )
+            self.assertEqual(box.extent(box.source), 180)
+            self.assertEqual(box.extent(box.target), 136)
             for change in (
                 dict(srcMemoryType=1),
                 dict(dstMemoryType=1),
-                dict(Height=2),
-                dict(Depth=2),
+                dict(Height=0),
+                dict(Depth=0),
+                dict(Depth=2, srcLOD=1),
                 dict(srcXInBytes=1),
                 dict(dstZ=1),
                 dict(WidthInBytes=0),
             ):
                 with self.subTest(change=change), self.assertRaises(ValueError):
-                    driver.linear_device_copy(SimpleNamespace(**(params | change)))
+                    driver.device_copy(SimpleNamespace(**(params | change)))
             upload = params | dict(srcMemoryType=1, srcHost=300)
             driver.check_table_upload(SimpleNamespace(**upload), 300, 200, 16)
             for change in (
