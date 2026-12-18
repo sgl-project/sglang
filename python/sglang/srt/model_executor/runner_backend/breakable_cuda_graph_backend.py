@@ -213,6 +213,17 @@ class BreakableCudaGraphBackend(DedupedCudaGraphMixin, BaseBreakableGraphBackend
                 stream=self._capture_stream,
                 segment_capture=self._segment_capture,
                 segment_graph_factory=segment_graph_factory,
+                # The two eager warmup iterations in capture_one() leave
+                # scratch cached on this stream; give it back before this
+                # shape's own pool tries to grow. row_bucket_graph_runner.py
+                # already does the equivalent around its own
+                # BreakableCUDAGraphCapture, for the same reason, and is left
+                # untouched by this flag. Set unconditionally here: when
+                # segment_graph_factory is set (Foundry's SAVE capture, which
+                # skips the warmup loop above and calls this method directly),
+                # BreakableCUDAGraphCapture itself skips the empty_cache()
+                # call regardless of this flag -- see its own comment.
+                empty_cache_before_capture=True,
             ),
         ):
             self._precarve.mint()
