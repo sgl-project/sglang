@@ -22,11 +22,10 @@ export const config = {
   },
 
   placeholders: {
-    HOST_IP:   { target: "command", label: "Bind host",         default: "0.0.0.0"         },
-    PORT:      { target: "command", label: "Bind port",         default: "30000"           },
-    HF_TOKEN:  { target: "command", label: "HF token (Docker)", default: "<your-hf-token>" },
-    CURL_HOST: { target: "curl",    label: "Server host",       default: "localhost"       },
-    CURL_PORT: { target: "curl",    label: "Server port",       default: "30000"           },
+    HOST_IP:   { target: "command", label: "Bind host",   default: "0.0.0.0"   },
+    PORT:      { target: "command", label: "Bind port",   default: "30000"     },
+    CURL_HOST: { target: "curl",    label: "Server host", default: "localhost" },
+    CURL_PORT: { target: "curl",    label: "Server port", default: "30000"     },
   },
 
   curl: `curl http://{{CURL_HOST}}:{{CURL_PORT}}/v1/chat/completions \
@@ -34,10 +33,11 @@ export const config = {
 -d '{ "model": "{{MODEL_NAME}}", "messages": [{"role":"user","content":"Hello"}] }'`,
 
   dockerImages: {
-    b200:   "lmsysorg/sglang:latest",
-    h200:   "lmsysorg/sglang:latest",
-    mi355x: "lmsysorg/sglang-rocm:v0.5.21-rocm724-mi35x-20261011",
+    b200: "lmsysorg/sglang:dev",
+    h200: "lmsysorg/sglang:dev",
   },
+
+  runModes: (s) => (s.hw === "mi355x" ? ["python"] : ["python", "docker"]),
 
   github: {
     cookbookModel: "Zyphra/ZAYA1.5-8B-Diffusion",

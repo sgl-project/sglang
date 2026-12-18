@@ -1591,46 +1591,28 @@ def require_mlp_tp_gather(*, moe_a2a_backend=None):
                 return True
         if (
             get_parallel().moe_dense_tp_size is None
-        ):  # TODO(ch-wan): some MoE models do not have dense layers
+            or not get_parallel().enable_dp_lm_head
+            or moe_a2a_backend.is_none()
+        ):
             return True
-        elif not get_parallel().enable_dp_lm_head:
+
+        # These paths use DP token counts for a uniform decode graph bucket,
+        # even when expert inputs stay local (#30242, #30432). FlashInfer and
+        # MORI EPv2 require fixed buffer geometry, MegaMoE shares capacity
+        # profiles, and bounded MORI sizes its receive buffer for peer fan-in.
+        # The LM head's captured row exchange also needs matching buckets.
+        if (
+            moe_a2a_backend.is_flashinfer()
+            or moe_a2a_backend.is_mori_epv2()
+            or moe_a2a_backend.is_flashinfer_megamoe()
+            or (moe_a2a_backend.is_mori() and envs.SGLANG_MORI_RECV_BOUND.get())
+            or lm_head_vp_spans_replicas()
+        ):
             return True
-        elif moe_a2a_backend.is_none():
-            return True
-        elif moe_a2a_backend.is_flashinfer() or moe_a2a_backend.is_mori_epv2():
-            # FlashInfer/MORI EPv2 A2A need a rank-invariant, DP-synchronized per-rank
-            # token count: MoeAlltoAll uses fixed-geometry buffers and the decode
-            # cuda-graph bucket must be identical across EP ranks, otherwise ranks
-            # replay different-sized graphs -> geometry mismatch -> illegal memory
-            # access (issue #30242). No literal MLP TP-gather happens here -- the
-            # MoE stays SCATTERED and the a2a op owns dispatch/combine -- but we
-            # reuse this flag's DP-sync bookkeeping (uniform global_num_tokens +
-            # max-based graph bucket). See #30432 re: the misleading flag name.
-            return True
-        elif moe_a2a_backend.is_flashinfer_megamoe():
-            # MegaMoE's capacity profiles require the same decode graph
-            # bucket on every EP rank. As for FlashInfer A2A above, this only
-            # enables DP-count bookkeeping; expert inputs remain local.
-            return True
-        elif moe_a2a_backend.is_mori() and envs.SGLANG_MORI_RECV_BOUND.get():
-            # Same bookkeeping, for the same reason. Bounding mori's receive
-            # buffer means baking a fan-in size into a captured graph, and the
-            # fan-in depends on what the *peers* send. Without a DP-synchronized
-            # bucket every rank buckets its own batch, so a rank on a narrow tier
-            # can be handed rows by a peer on a wider one; the only bound valid
-            # under that is the widest tier's, which is 4-16x looser than the
-            # batch actually being run and costs more in expert-GEMM tiles than
-            # the trim saves. With uniform buckets the per-tier fan-in is exact.
-            # Scoped to the opt-in gate so the default path is untouched.
-            return True
-        elif lm_head_vp_spans_replicas():
-            # The LM head's captured row exchange needs the same bucket on every replica.
-            return True
-        else:
-            return (
-                get_parallel().moe_dense_tp_size
-                > get_parallel().tp_size // get_parallel().num_dp_ranks
-            )
+        return (
+            get_parallel().moe_dense_tp_size
+            > get_parallel().tp_size // get_parallel().num_dp_ranks
+        )
     else:
         return False
 
