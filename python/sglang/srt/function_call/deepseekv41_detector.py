@@ -12,6 +12,7 @@ class DeepSeekV41Detector(DeepSeekV32Detector):
     tool_calls_block_name = " calls"
     invoke_tag_name = " invoke"
     parameter_tag_name = " parameter"
+    stream_tool_name_early: bool = True
 
     def get_structural_tag_name(self) -> Optional[str]:
         return "deepseek_v4_1"

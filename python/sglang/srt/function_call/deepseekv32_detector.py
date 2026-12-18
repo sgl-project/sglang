@@ -70,6 +70,10 @@ class DeepSeekV32Detector(BaseFormatDetector):
     Reference: DeepSeek V3.2 format specification
     """
 
+    # Stream a declared tool's name once `<invoke name="...">` is complete,
+    # ahead of its arguments, which still wait for the closing tag.
+    stream_tool_name_early: bool = False
+
     # Tag names after the DSML marker; subclasses override for newer formats.
     dsml_token = "｜DSML｜"
     tool_calls_block_name = "function_calls"
@@ -98,6 +102,8 @@ class DeepSeekV32Detector(BaseFormatDetector):
             rf"|>(?P<body>.*?)(?P<end>(?:</{invoke}>|$)))"
         )
         self.current_tool_id = -1
+        # Index whose name is on the wire and whose arguments are pending.
+        self._named_tool_id: int | None = None
 
     def has_tool_call(self, text: str) -> bool:
         """Check if the text contains a deepseek v32 format tool call."""
@@ -303,22 +309,46 @@ class DeepSeekV32Detector(BaseFormatDetector):
                 func_name, invoke_content, is_tool_end = self._unpack_invoke_match(
                     invoke_match
                 )
+                name_streamed = self._named_tool_id is not None
                 if not is_tool_end:
+                    if (
+                        self.stream_tool_name_early
+                        and not name_streamed
+                        and func_name in self._get_tool_indices(tools)
+                    ):
+                        # The name is complete and declared. Release the prose
+                        # ahead of the block and the name now; the arguments
+                        # still wait for the closing tag and full validation.
+                        if self.current_tool_id == -1:
+                            preamble = self._begin_tool_calls(
+                                current_text, invoke_match
+                            )
+                        self._ensure_tool_slot()
+                        all_calls.append(
+                            ToolCallItem(
+                                tool_index=self.current_tool_id,
+                                name=func_name,
+                                parameters="",
+                            )
+                        )
+                        # Empty, not "{}": _check_for_unstreamed_tool_args sends
+                        # the difference at finish, and an invoke that never
+                        # closes must not be completed as a zero-argument call.
+                        self.prev_tool_call_arr[self.current_tool_id] = {
+                            "name": func_name,
+                            "arguments": "",
+                        }
+                        self.streamed_args_for_tool[self.current_tool_id] = ""
+                        self._named_tool_id = self.current_tool_id
+                        # The released prose must not be scanned or sent again.
+                        self._buffer = current_text[invoke_match.start() :]
                     break
 
                 # Initialize state on the first complete invoke, malformed or
                 # not: the preamble is released once and the trailing DSML is
                 # withheld by finish() either way.
                 if self.current_tool_id == -1:
-                    self.current_tool_id = 0
-                    self.prev_tool_call_arr = []
-                    self.streamed_args_for_tool = []
-                    call_start = invoke_match.start()
-                    bot_pos = current_text.rfind(self.bot_token, 0, call_start)
-                    if bot_pos != -1:
-                        call_start = bot_pos
-                    # Same trailing-newline trim as detect_and_parse, so both agree.
-                    preamble = current_text[:call_start].removesuffix("\n\n")
+                    preamble = self._begin_tool_calls(current_text, invoke_match)
 
                 try:
                     current_params = self._parse_parameters_from_xml(invoke_content)
@@ -327,18 +357,22 @@ class DeepSeekV32Detector(BaseFormatDetector):
                     logger.warning(f"Dropping malformed DeepSeek invoke: {e}")
                     self._buffer = current_text[invoke_match.end() :]
                     current_text = self._buffer
+                    if name_streamed:
+                        # Its name is already on the wire, so the index cannot be
+                        # reused; the client keeps a call that has no arguments.
+                        logger.warning(
+                            f"DeepSeek invoke '{func_name}' was dropped after its "
+                            "name was streamed; no arguments were sent"
+                        )
+                        self._named_tool_id = None
+                        self.current_tool_id += 1
                     continue
 
-                # Ensure arrays are large enough for current tool
-                while len(self.prev_tool_call_arr) <= self.current_tool_id:
-                    self.prev_tool_call_arr.append({})
-                while len(self.streamed_args_for_tool) <= self.current_tool_id:
-                    self.streamed_args_for_tool.append("")
-
+                self._ensure_tool_slot()
                 all_calls.append(
                     ToolCallItem(
                         tool_index=self.current_tool_id,
-                        name=func_name,
+                        name=None if name_streamed else func_name,
                         parameters=current_params,
                     )
                 )
@@ -349,6 +383,7 @@ class DeepSeekV32Detector(BaseFormatDetector):
                     "name": func_name,
                     "arguments": current_params,
                 }
+                self._named_tool_id = None
 
                 # Remove the completed tool call from buffer and check for another.
                 self._buffer = current_text[invoke_match.end() :]
@@ -365,9 +400,41 @@ class DeepSeekV32Detector(BaseFormatDetector):
             self._buffer = ""
             if self.current_tool_id == -1:
                 preamble = self._text_before_dsml(current_text)
+            if self._named_tool_id is not None:
+                # The buffer holding the open invoke is gone; a later invoke
+                # must not be read as its continuation or reuse its index.
+                self._named_tool_id = None
+                self.current_tool_id += 1
             return StreamingParseResult(normal_text=preamble, calls=all_calls)
 
+    def _begin_tool_calls(self, text: str, invoke_match: "re.Match[str]") -> str:
+        """Start call bookkeeping at the first invoke and return the prose ahead
+        of its block."""
+        self.current_tool_id = 0
+        self.prev_tool_call_arr = []
+        self.streamed_args_for_tool = []
+        call_start = invoke_match.start()
+        bot_pos = text.rfind(self.bot_token, 0, call_start)
+        if bot_pos != -1:
+            call_start = bot_pos
+        # Same trailing-newline trim as detect_and_parse, so both agree.
+        return text[:call_start].removesuffix("\n\n")
+
+    def _ensure_tool_slot(self) -> None:
+        while len(self.prev_tool_call_arr) <= self.current_tool_id:
+            self.prev_tool_call_arr.append({})
+        while len(self.streamed_args_for_tool) <= self.current_tool_id:
+            self.streamed_args_for_tool.append("")
+
     def finish(self, tools: list[Tool]) -> StreamingParseResult:
+        if self._named_tool_id is not None:
+            name = self.prev_tool_call_arr[self._named_tool_id].get("name")
+            logger.warning(
+                f"DeepSeek invoke '{name}' never closed after its name was "
+                "streamed; no arguments were sent"
+            )
+            self._named_tool_id = None
+
         if not self._buffer:
             return StreamingParseResult()
 
