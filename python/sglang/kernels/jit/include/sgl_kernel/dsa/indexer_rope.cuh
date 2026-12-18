@@ -1,6 +1,7 @@
 #pragma once
 
 #include <sgl_kernel/math.cuh>
+#include <sgl_kernel/quantization/fp8.cuh>
 #include <sgl_kernel/utils.cuh>
 #include <sgl_kernel/vec.cuh>
 #include <sgl_kernel/warp.cuh>
@@ -74,6 +75,37 @@ SGL_DEVICE void hadamard_128(AlignedVector<float, 4>& data, int32_t lane_id) {
 #pragma unroll
   for (int i = 0; i < 4; ++i)
     data[i] *= scale;
+}
+
+
+// FP4 E2M1 round-to-nearest-even code, matching the Triton indexer quantizer
+// (`_fp4_e2m1_code_rne`): exact-boundary ties drop to the even code, and a
+// rounded-to-zero negative loses its sign.
+SGL_DEVICE uint8_t quantize_fp4_e2m1_rne(float x) {
+  const float ax = fminf(fabsf(x), 6.0f);
+  uint8_t idx = 0;
+  idx += (ax >= 0.25f);
+  idx += (ax >= 0.75f);
+  idx += (ax >= 1.25f);
+  idx += (ax >= 1.75f);
+  idx += (ax >= 2.5f);
+  idx += (ax >= 3.5f);
+  idx += (ax >= 5.0f);
+  const bool boundary =
+      (ax == 0.25f || ax == 0.75f || ax == 1.25f || ax == 1.75f || ax == 2.5f || ax == 3.5f || ax == 5.0f);
+  if (boundary && (idx & 1)) idx -= 1;
+  const uint8_t sign = (x < 0.0f && idx != 0) ? 8 : 0;
+  return static_cast<uint8_t>(idx | sign);
+}
+
+SGL_DEVICE uint8_t pack_fp4_pair_rne(float x, float y) {
+  return static_cast<uint8_t>(quantize_fp4_e2m1_rne(x) | (quantize_fp4_e2m1_rne(y) << 4));
+}
+
+// UE8M0 exponent of one 32-element FP4 indexer group: ceil_ue8m0(max(amax/6, 1e-4)).
+SGL_DEVICE int32_t fp4_index_pack_exponent(float amax) {
+  const int32_t exponent = fp8::cast_to_ue8m0(fmaxf(amax / 6.0f, 1.0e-4f));
+  return exponent < 1 ? 1 : (exponent > 254 ? 254 : exponent);
 }
 
 }  // namespace sglang::device::dsa_indexer

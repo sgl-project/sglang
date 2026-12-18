@@ -178,6 +178,9 @@ class DSparkWorkerV2(BaseSpecWorker):
     """Non-last PP stages run only the target; draft state belongs to the last stage."""
 
     _rejection_noise = None
+    _sim_draw_ahead = False
+    num_sim_draws_ahead = 0
+    _tp_view_spec_gen = -1
     _prepare_inputs_once = False
     num_folded_verify_ids_steps = 0
     num_relayed_in_graph_steps = 0
@@ -700,7 +703,19 @@ class DSparkWorkerV2(BaseSpecWorker):
         return getattr(self.target_worker, name)
 
     def _draft_context(self):
-        return draft_tp_context(self.draft_parallel_layout)
+        layout = self.draft_parallel_layout
+        # When the DP-axis sliced decode view is on, the draft's heads are split
+        # across the DP axis, so its o_proj must reduce over that (tp) group; the
+        # draft layout's own group would drop the partial heads.
+        from sglang.srt.layers.cp.cp_decode_attn_tp import dp_decode_attn_tp_active
+
+        if dp_decode_attn_tp_active() and layout.tp_group is not None:
+            from sglang.srt.runtime_context import get_parallel
+
+            import msgspec
+
+            layout = msgspec.structs.replace(layout, tp_group=get_parallel().tp_group)
+        return draft_tp_context(layout)
 
     def alloc_memory_pool(
         self,
@@ -1083,6 +1098,31 @@ class DSparkWorkerV2(BaseSpecWorker):
             new_seq_lens=next_draft_input.new_seq_lens,
         )
 
+    def _stage_target_verify_metadata(
+        self, *, batch: ScheduleBatch, verify_window, seq_lens_cpu
+    ) -> None:
+        """Right after the draft graph's launch; the sources are the tensors the verify
+        batch uses, and the side stream waits only for the head (_verify_inputs_ready)."""
+        from sglang.srt.layers.cp.dp_attn_tp_graphs import (
+            active_decode_graph_runner,
+        )
+
+        target_runner = active_decode_graph_runner(self.target_worker.model_runner)
+        if target_runner is None:
+            return
+        target_runner.stage_verify_metadata_early(
+            seq_lens=batch.seq_lens,
+            req_pool_indices=batch.req_pool_indices,
+            out_cache_loc=verify_window.verify_cache_loc,
+            positions=verify_window.positions_2d.reshape(-1),
+            max_seq_len=(
+                int(seq_lens_cpu.max())
+                if seq_lens_cpu is not None and seq_lens_cpu.numel() > 0
+                else None
+            ),
+            after=self._verify_inputs_ready,
+        )
+
     def _forward_decode(
         self,
         batch: ScheduleBatch,
@@ -1179,6 +1219,11 @@ class DSparkWorkerV2(BaseSpecWorker):
                 sampling_info = SamplingBatchInfo.greedy(
                     bs, vocab_size=sampling_info.vocab_size, device=device
                 )
+        self._sync_tp_view_spec_state()
+        if self._sim_draw_ahead:
+            self._begin_simulated_step_ahead(
+                bs=bs, simulate_bonus_sampling_info=simulate_bonus_sampling_info
+            )
         with self._draft_context(), self._observers.segment(InfoSegment.DRAFT):
             proposal = self._proposer.propose(
                 batch=batch,
@@ -1460,6 +1505,53 @@ class DSparkWorkerV2(BaseSpecWorker):
         if self.num_relayed_in_graph_steps == 1:
             logger.info("Seq lens and bonus relayed by the verify graph (first step).")
         return relay
+
+    def _sync_tp_view_spec_state(self) -> None:
+        """Align rank-local speculative counters on entry to the shared TP view.
+
+        In DP view each rank owns an independent request, so the owner rank's
+        draft noise and rejection counters advance without the shadow ranks.
+        Once the sliced TP view shares one batch, all ranks must draw from the
+        same counters (or their sampled draft/accept decisions diverge).  Reset
+        them to the same origin locally; no extra TP collective is needed.
+        """
+        from sglang.srt.layers.cp.cp_decode_attn_tp import (
+            dp_decode_attn_tp_active,
+            dp_decode_attn_tp_generation,
+        )
+
+        if not dp_decode_attn_tp_active():
+            return
+        gen = dp_decode_attn_tp_generation()
+        if self._tp_view_spec_gen == gen:
+            return
+        self._proposer.noise.offset.zero_()
+        if self._rejection_noise is not None:
+            counter = getattr(self._rejection_noise, "counter", None)
+            if counter is not None:
+                counter.zero_()
+        self._tp_view_spec_gen = gen
+
+    def _begin_simulated_step_ahead(self, *, bs: int, simulate_bonus_sampling_info):
+        """Issued before the draft launch (neither write depends on it); a step that
+        turns out not fold-eligible ignores the sim bonus buffers."""
+        executor = self._verify_executor
+        executor.begin_simulated_step()
+        epilogue = executor.verify_epilogue
+        if epilogue is not None and epilogue.simulate_fold:
+            epilogue.begin_sim_bonus(
+                bs,
+                (
+                    None
+                    if simulate_bonus_sampling_info is None
+                    else simulate_bonus_sampling_info.temperatures[:bs]
+                ),
+            )
+        self.num_sim_draws_ahead += 1
+        if self.num_sim_draws_ahead == 1:
+            logger.info(
+                "Simulated acceptance drawn ahead of the draft launch (first step)."
+            )
 
     def _block_accept_lens(self, *, accept, folded_accept: bool, bs: int):
         in_graph = (

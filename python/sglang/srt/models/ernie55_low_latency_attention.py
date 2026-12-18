@@ -22,9 +22,6 @@ import torch
 from sglang.kernels.ops.attention.dsa.append_window_to_topk import (
     append_window_to_topk,
 )
-from sglang.kernels.ops.attention.dsa.indexer_q import (
-    fused_q_indexer_rope_first_quant,
-)
 from sglang.kernels.ops.attention.ernie55.hca_qkv_prep import hca_qkv_prep
 from sglang.kernels.ops.attention.ernie55.swapab_attention import (
     PARTIAL_BLOCK,
@@ -103,6 +100,18 @@ def _precomputed_kv_score(compressor, kv_score):
         compressor.compute_kv_score = orig
 
 
+def _dp_tp_slice_mode_enabled() -> bool:
+    """Whether this process runs DP attention and will switch to the sliced TP view."""
+    par = get_parallel()
+    attn_dp = getattr(par, "attn_dp_size", 1)
+    return bool(
+        envs.SGLANG_DP_DECODE_ATTN_TP.get()
+        and attn_dp > 1
+        and attn_dp == getattr(par, "tp_size", attn_dp)
+        and getattr(par, "attn_cp_size", 1) == 1
+    )
+
+
 class Ernie5_5LowLatencyAttentionMixin:
     def _init_low_latency(
         self,
@@ -111,14 +120,18 @@ class Ernie5_5LowLatencyAttentionMixin:
         *,
         supported: bool,
     ) -> None:
+        par = get_parallel()
         group = get_tp_group()
         comm = group.ca_comm
         self._max_tokens = 0
+        self._dp_tp_ll_mode = _dp_tp_slice_mode_enabled() and par.attn_tp_size == 1
+        tp_wide = par.attn_tp_size == group.world_size
+        dp_slice = self._dp_tp_ll_mode and par.attn_dp_size == group.world_size
         if (
             supported
             and get_platform().is_sm100
             and self._gate_stream is not None
-            and get_parallel().attn_tp_size == group.world_size
+            and (tp_wide or dp_slice)
             and isinstance(comm, CustomAllReduceV2)
             and not comm.disabled
         ):
@@ -128,12 +141,27 @@ class Ernie5_5LowLatencyAttentionMixin:
                 // (push_elements_per_token * torch.bfloat16.itemsize),
             )
         if not self._max_tokens:
-            print_info_once(
-                f"ERNIE5.5 low-latency {type(self).__name__}: stock path "
-                "(needs SM100, multi-stream overlap and custom all-reduce v2 over attn TP; "
-                "MLA also needs an fp8 KV cache and DSA indexer fusion)"
-            )
+            if self._dp_tp_ll_mode:
+                print_info_once(
+                    f"ERNIE5.5 low-latency {type(self).__name__}: stock path for DP "
+                    f"slice view (supported={supported}, sm100="
+                    f"{get_platform().is_sm100}, gate_stream="
+                    f"{self._gate_stream is not None}, dp_slice={dp_slice}, "
+                    f"comm={type(comm).__name__}, "
+                    f"ca_disabled={getattr(comm, 'disabled', None)})"
+                )
+            else:
+                print_info_once(
+                    f"ERNIE5.5 low-latency {type(self).__name__}: stock path "
+                    "(needs SM100, multi-stream overlap and custom all-reduce v2 over attn TP; "
+                    "MLA also needs an fp8 KV cache and DSA indexer fusion)"
+                )
             return
+        if self._dp_tp_ll_mode:
+            print_info_once(
+                f"ERNIE5.5 low-latency {type(self).__name__}: DP slice view enabled "
+                f"(max_tokens={self._max_tokens})"
+            )
         qm = last_linear.quant_method
         process = qm.process_weights_after_loading
 
@@ -145,23 +173,37 @@ class Ernie5_5LowLatencyAttentionMixin:
 
     def _use_low_latency(self, x, forward_batch) -> bool:
         mode = forward_batch.forward_mode
-        return (
+        if not (
             get_is_capture_mode()
             and (mode.is_decode() or mode.is_target_verify())
             and 1 <= x.shape[0] <= self._max_tokens
-        )
+        ):
+            return False
+        if self._dp_tp_ll_mode:
+            from sglang.srt.layers.cp.cp_decode_attn_tp import (
+                get_cp_decode_attn_tp_ctx,
+            )
+
+            return get_cp_decode_attn_tp_ctx().use_decode_attn_tp
+        return True
 
     def _convert_weights(self) -> None:
         attn_tp_size = get_parallel().attn_tp_size
         u_local = self.postmix.vha_postmix_U.data
         v_local = self.postmix.vha_postmix_V.data
-        u_all = u_local.new_empty((attn_tp_size, *u_local.shape))
-        v_all = torch.empty_like(u_all)
-        attn_tp_all_gather_into_tensor(u_all, u_local.contiguous())
-        attn_tp_all_gather_into_tensor(v_all, v_local.contiguous())
-        num_heads = attn_tp_size * u_local.shape[0]
-        u_full = u_all.reshape(num_heads, -1).float()
-        v_full = v_all.reshape(num_heads, -1).float()
+        if attn_tp_size == 1:
+            # DP attention keeps the post-mix U/V replicated (full head axis).
+            num_heads = u_local.shape[0]
+            u_full = u_local.reshape(num_heads, -1).float()
+            v_full = v_local.reshape(num_heads, -1).float()
+        else:
+            u_all = u_local.new_empty((attn_tp_size, *u_local.shape))
+            v_all = torch.empty_like(u_all)
+            attn_tp_all_gather_into_tensor(u_all, u_local.contiguous())
+            attn_tp_all_gather_into_tensor(v_all, v_local.contiguous())
+            num_heads = attn_tp_size * u_local.shape[0]
+            u_full = u_all.reshape(num_heads, -1).float()
+            v_full = v_all.reshape(num_heads, -1).float()
         eye = torch.eye(num_heads, dtype=torch.float32, device=u_full.device)
         self._full_mix = (
             torch.addmm(eye, v_full, u_full.t()).to(torch.bfloat16).contiguous()
@@ -177,9 +219,15 @@ class Ernie5_5LowLatencyHcaAttention(
     def __init__(self, config, layer_id, quant_config, prefix, alt_streams=None):
         super().__init__(config, layer_id, quant_config, prefix, alt_streams)
         self._gate_stream = alt_streams[-1] if alt_streams else None
+        dp_slice = _dp_tp_slice_mode_enabled()
+        local_heads = (
+            self.n_local_heads // get_parallel().attn_dp_size
+            if dp_slice
+            else self.n_local_heads
+        )
         self._init_low_latency(
             self.wo_a,
-            self.n_local_heads * self.head_dim,
+            local_heads * self.head_dim,
             supported=self.wo_a_fp8 and self.fuse_wqa_wkv,
         )
 
@@ -192,26 +240,105 @@ class Ernie5_5LowLatencyHcaAttention(
             )
         return super().forward(x, positions, forward_batch, x_quant, defer_all_reduce)
 
+    def _prepare_dp_tp_slice(self, sms: int):
+        """Build this rank's sliced-view GEMM plans and post-mix from full weights."""
+        from sglang.srt.layers.cp.cp_decode_attn_tp import (
+            get_cp_decode_attn_tp_ctx,
+        )
+
+        ctx = get_cp_decode_attn_tp_ctx()
+        size, rank = ctx.decode_tp_size, ctx.decode_tp_rank
+        if size is None or rank is None:
+            raise RuntimeError("DP decode attention TP slice context is not enabled")
+        wq_w = ctx._slice_for(
+            self.wq_b.weight.data, self.wq_b, "weight", 0, "weight"
+        )
+        wq_s = ctx._slice_for(
+            self.wq_b.weight_scale_inv.data,
+            self.wq_b,
+            "weight_scale_inv",
+            0,
+            "scale",
+        )
+        k = int(wq_w.shape[1])
+        sfb = Ernie5_5LowLatencyGemm.block_scale_group32(
+            wq_s,
+            int(wq_w.shape[0]),
+            k,
+            self.wq_b.quant_method.weight_block_size,
+        )
+        local_q = self.q_up_local_size // size
+        q_w, q_sfb = wq_w[:local_q], sfb[:local_q]
+        gate_w, gate_sfb = wq_w[local_q:], sfb[local_q:]
+        q_plan = Ernie5_5LowLatencyGemm(
+            q_w,
+            q_sfb,
+            Ernie5_5LowLatencyGemm._build_sfb_swz(q_sfb, int(q_w.shape[0]), k),
+        )
+        gate_plan = Ernie5_5LowLatencyGemm(
+            gate_w,
+            gate_sfb,
+            Ernie5_5LowLatencyGemm._build_sfb_swz(
+                gate_sfb, int(gate_w.shape[0]), k
+            ),
+        )
+        wo_w = ctx._slice_for(
+            self.wo_a.weight.data, self.wo_a, "weight", 0, "weight"
+        )
+        wo_s = ctx._slice_for(
+            self.wo_a.weight_scale_inv.data,
+            self.wo_a,
+            "weight_scale_inv",
+            0,
+            "scale",
+        )
+        wo_a_sf = Ernie5_5LowLatencyGemm.block_scale_group32(
+            wo_s,
+            self.o_lora_rank,
+            int(wo_w.shape[1]),
+            self.wo_a.quant_method.weight_block_size,
+        )
+        swizzled_wo_a_sf = swizzle_scale_to_sfatom(wo_a_sf.flatten(0, -2)).view(
+            wo_a_sf.shape
+        )
+        local_heads = self.n_heads // size
+        rank_mix = torch.roll(
+            self._full_mix, -(rank * local_heads), dims=0
+        ).contiguous()
+        freqs = torch.view_as_real(self.freqs_cis).flatten(-2).contiguous().float()
+        return (
+            q_plan,
+            gate_plan,
+            sms * 15 // 19,
+            sms * 8 // 19,
+            freqs,
+            rank_mix,
+            swizzled_wo_a_sf,
+        )
+
     def _convert_weights(self) -> None:
         super()._convert_weights()
         wo_a = self.wo_a
         device = wo_a.weight.device
         sms = torch.cuda.get_device_properties(device).multi_processor_count
-        wo_a_sf = Ernie5_5LowLatencyGemm.block_scale_group32(
-            wo_a.weight_scale_inv.data,
-            self.o_lora_rank,
-            wo_a.weight.shape[1],
-            wo_a.quant_method.weight_block_size,
-        )
-        shift = self.attn_tp_rank * self.n_local_heads
-        self._prepared = (
-            *Ernie5_5LowLatencyGemm.split_rows(self.wq_b, self.q_up_local_size),
-            sms * 15 // 19,
-            sms * 8 // 19,
-            torch.view_as_real(self.freqs_cis).flatten(-2).contiguous().float(),
-            torch.roll(self._full_mix, -shift, dims=0).contiguous(),
-            swizzle_scale_to_sfatom(wo_a_sf.flatten(0, -2)).view(wo_a_sf.shape),
-        )
+        if self._dp_tp_ll_mode:
+            self._prepared = self._prepare_dp_tp_slice(sms)
+        else:
+            wo_a_sf = Ernie5_5LowLatencyGemm.block_scale_group32(
+                wo_a.weight_scale_inv.data,
+                self.o_lora_rank,
+                wo_a.weight.shape[1],
+                wo_a.quant_method.weight_block_size,
+            )
+            shift = self.attn_tp_rank * self.n_local_heads
+            self._prepared = (
+                *Ernie5_5LowLatencyGemm.split_rows(self.wq_b, self.q_up_local_size),
+                sms * 15 // 19,
+                sms * 8 // 19,
+                torch.view_as_real(self.freqs_cis).flatten(-2).contiguous().float(),
+                torch.roll(self._full_mix, -shift, dims=0).contiguous(),
+                swizzle_scale_to_sfatom(wo_a_sf.flatten(0, -2)).view(wo_a_sf.shape),
+            )
         if device not in self._late_sync:
             cap = max(Ernie5_5LowLatencyGemm.MAX_TOKENS, _LATE_SYNC_MIN_TOKENS)
             self._late_sync[device] = torch.zeros(
@@ -501,14 +628,25 @@ class Ernie5_5LowLatencyMlaAttention(
         if alt_streams:
             self._q_stream, self._k_stream = alt_streams[1], alt_streams[2]
             self._gate_stream = alt_streams[-1]
+        dp_slice = _dp_tp_slice_mode_enabled()
+        local_heads = (
+            self.num_local_heads // get_parallel().attn_dp_size
+            if dp_slice
+            else self.num_local_heads
+        )
         self._init_low_latency(
             self.q_b_proj,
-            self.num_local_heads * self.v_head_dim,
+            local_heads * self.v_head_dim,
             supported=self.kv_cache_dtype == "fp8_e4m3"
             and self.indexer.use_dsa_indexer_fusion,
         )
 
     def _get_q_stream(self, device):
+        # In the DP-slice view the shared alt stream is already captured and
+        # joined by the HCA layers; creating a separate stream during graph
+        # capture adds a graph stream without helping at 6-token verify sizes.
+        if _dp_tp_slice_mode_enabled():
+            return self._q_stream
         if (
             envs.SGLANG_ERNIE55_DSA_Q_LANE_DEFAULT_PRIO.get()
             and envs.SGLANG_ERNIE55_HCA_CMP_HIPRI.get()
@@ -549,11 +687,24 @@ class Ernie5_5LowLatencyMlaAttention(
             get_attn_tp_context().set_attn_inputs(
                 AttentionInputs(hidden_states, forward_batch, self.prepare_qkv_latent)
             )
+            # This method only runs with defer_all_reduce=True, so the chain
+            # owns the TP sum of o_proj's partial; keep the context manager's
+            # inline reduce off for that fallback.
+            o_proj = getattr(self, "o_proj", None)
+            prev_use_decode_attn_tp = (
+                getattr(o_proj, "use_decode_attn_tp", False)
+                if o_proj is not None
+                else None
+            )
+            if o_proj is not None:
+                o_proj.use_decode_attn_tp = False
             try:
                 out = DeepseekV2AttentionMLA.forward(
                     self, positions, hidden_states, forward_batch, zero_allocator
                 )
             finally:
+                if o_proj is not None:
+                    o_proj.use_decode_attn_tp = prev_use_decode_attn_tp
                 get_attn_tp_context().clear_attn_inputs()
         return AttnOutput(out[0])
 
@@ -624,6 +775,11 @@ class Ernie5_5LowLatencyMlaAttention(
         indexer = self.indexer
         kv_key = backend.kv_layers.read(self.attn_mqa.layer_id).key()
         use_flash_mla = self._can_use_flash_mla_extra(num_tokens, kv_key)
+        from sglang.srt.layers.cp.cp_decode_attn_tp import (
+            get_cp_decode_attn_tp_ctx,
+        )
+
+        ctx = get_cp_decode_attn_tp_ctx()
         current_stream = torch.cuda.current_stream()
         q_stream = self._get_q_stream(x.device)
         k_stream = self._k_stream
@@ -696,17 +852,11 @@ class Ernie5_5LowLatencyMlaAttention(
                 t.record_stream(current_stream)
             if topk_len_clamped is not None:
                 topk_len_clamped.record_stream(current_stream)
-        index_q_fp8, index_weights = fused_q_indexer_rope_first_quant(
-            index_q.contiguous(),
-            head_gate,
-            indexer.softmax_scale * indexer.n_heads**-0.5,
-            indexer._indexer_cos_sin_cache,
-            positions,
-            hadamard=indexer.fused_indexer_hadamard,
-            neox_style=indexer.is_neox_style,
+        index_q_for_topk, index_weights = indexer._fused_q_quant(
+            index_q.contiguous(), head_gate, positions
         )
         topk_indices = indexer._get_topk_paged(
-            forward_batch, self.layer_id, index_q_fp8, index_weights, index_meta
+            forward_batch, self.layer_id, index_q_for_topk, index_weights, index_meta
         )
         topk_indices = maybe_capture_indexer_topk(
             self.layer_id, _broadcast_indexer_topk_from_rank0(topk_indices)
@@ -719,6 +869,11 @@ class Ernie5_5LowLatencyMlaAttention(
         gate_stream.wait_stream(current_stream)
         with torch.cuda.stream(gate_stream):
             gate = self.gate_proj(q_quant)[0]
+        sink = self.learnable_sink_param.detach()
+        if ctx.use_decode_attn_tp and ctx.decode_tp_size > 1:
+            # DP<->TP decode view: the per-head sink follows this rank's shard.
+            n_sink = sink.shape[0] // ctx.decode_tp_size
+            sink = sink[ctx.decode_tp_rank * n_sink : (ctx.decode_tp_rank + 1) * n_sink]
         window_slots, window_lengths = window_rows
         if use_flash_mla and flash_meta is not None and topk_len_clamped is not None:
             flash_mla_with_kvcache = _get_flash_mla_extra_ops()[0]
@@ -734,7 +889,7 @@ class Ernie5_5LowLatencyMlaAttention(
                 causal=False,
                 is_fp8_kvcache=True,
                 indices=topk_indices.to(torch.int32).unsqueeze(1),
-                attn_sink=self.learnable_sink_param.detach(),
+                attn_sink=sink,
                 extra_k_cache=kv4d,
                 extra_indices_in_kvcache=window_slots.unsqueeze(1),
                 topk_length=topk_len_clamped,
@@ -753,9 +908,13 @@ class Ernie5_5LowLatencyMlaAttention(
                 pv_first=envs.SGLANG_ERNIE55_DSA_PV_FIRST.get(),
             )
             attn = swapab_combine_local(
-                partial, maximum, sums, self.learnable_sink_param.detach(), nt
+                partial, maximum, sums, sink, nt
             )
-        tp_rank = get_parallel().attn_tp_rank
+        tp_rank = (
+            ctx.decode_tp_rank
+            if ctx.use_decode_attn_tp and ctx.decode_tp_size > 1
+            else get_parallel().attn_tp_rank
+        )
         n_local, num_heads = self.num_local_heads, self.num_heads
         mix_local = self._full_mix[tp_rank * n_local : (tp_rank + 1) * n_local]
         rows, head_dim = attn.shape[0], self.v_head_dim
@@ -781,4 +940,5 @@ class Ernie5_5LowLatencyMlaAttention(
             o = sigmoid_gate_mul_group_quant(o, gate, use_swizzle=o_swz)
         except TypeError:
             o = sigmoid_gate_mul_group_quant(o, gate)
-        return self.o_proj(o)[0]
+        # The caller (mHC chain) owns the TP reduction of this AttnOutput.
+        return self.o_proj(o, skip_all_reduce=True)[0]

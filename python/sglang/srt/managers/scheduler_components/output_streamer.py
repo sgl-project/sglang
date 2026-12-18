@@ -241,6 +241,9 @@ class SchedulerOutputStreamer:
         skip_req: Optional[Req] = None,
     ):
         """Stream the output to detokenizer."""
+        reqs = [r for r in reqs if not getattr(r, "is_dp_tp_shadow", False)]
+        if not reqs:
+            return
         if self.defer_outputs:
             # The scheduler releases held requests after their work completes.
             reqs = [req for req in reqs if not req.defer_output]

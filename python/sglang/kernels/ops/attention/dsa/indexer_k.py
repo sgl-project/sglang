@@ -109,3 +109,51 @@ def fused_k_indexer_norm_rope_store(
         positions,
         float(eps),
     )
+
+@cache_once
+def _jit_k_indexer_norm_rope_store_fp4_module(
+    dtype: torch.dtype, page_size: int, hadamard: bool, neox_style: bool
+):
+    args = make_cpp_args(dtype, is_arch_support_pdl(), page_size, hadamard, neox_style)
+    return load_jit(
+        f"dpsk_v32_k_indexer_norm_rope_store_fp4_p{page_size}"
+        + _rope_suffix(hadamard, neox_style),
+        *args,
+        cuda_files=[_CUDA_FILE],
+        cuda_wrappers=[
+            ("forward", f"FusedKIndexerNormRopeStoreFp4Kernel<{args}>::forward"),
+        ],
+    )
+
+
+def fused_k_indexer_norm_rope_store_fp4(
+    k_input: torch.Tensor,
+    cache: torch.Tensor,
+    out_cache_loc: torch.Tensor,
+    weight: torch.Tensor,
+    bias: torch.Tensor,
+    eps: float,
+    cos_sin_cache: torch.Tensor,
+    positions: torch.Tensor,
+    page_size: int,
+    *,
+    hadamard: bool = False,
+    neox_style: bool = False,
+) -> None:
+    """FP4 indexer K + fused store: LayerNorm + RoPE (+ Hadamard) + E2M1 RNE
+    quant + 68-byte paged index-k cache write, in one launch. CUDA only."""
+    if not out_cache_loc.is_contiguous():
+        out_cache_loc = out_cache_loc.contiguous()
+    module = _jit_k_indexer_norm_rope_store_fp4_module(
+        k_input.dtype, page_size, hadamard, neox_style
+    )
+    module.forward(
+        k_input,
+        cache,
+        out_cache_loc,
+        weight,
+        bias,
+        cos_sin_cache,
+        positions,
+        float(eps),
+    )

@@ -113,6 +113,12 @@ class Ernie5_5DSparkAttention(Ernie5_5GatedQMixin, DSparkAttention):
         self._rank_mix: Optional[torch.Tensor] = None
         self._max_postmix_push_tokens: int = 0
 
+    def maybe_use_decode_attn_tp(self, forward_batch: ForwardBatch):
+        # The draft attention is not part of the DP-axis sliced target view.
+        from contextlib import nullcontext
+
+        return nullcontext()
+
     def prepare_low_latency_postmix(self) -> None:
         self._rank_mix = None
         self._max_postmix_push_tokens = 0
@@ -527,13 +533,23 @@ class Ernie5_5_MoeForCausalLMDSpark(nn.Module):
         else:
             x = input_embeds
         # The draft stages are not the target's layers the recorder counts.
-        with get_global_expert_distribution_recorder().disable_this_region():
-            stages = self.stages
-            if self.mhc_chain is not None:
-                x = self.mhc_chain.forward(positions, x, forward_batch, None)
-                stages = ()
-            for stage in stages:
-                x = stage(positions, x, forward_batch, None)
+        # The draft modules keep full heads/weights even when the target runs
+        # the DP-axis sliced view; keep the slice context off for this pass.
+        from sglang.srt.layers.cp.cp_decode_attn_tp import get_cp_decode_attn_tp_ctx
+
+        slice_ctx = get_cp_decode_attn_tp_ctx()
+        prev_use = slice_ctx.use_decode_attn_tp
+        slice_ctx.use_decode_attn_tp = False
+        try:
+            with get_global_expert_distribution_recorder().disable_this_region():
+                stages = self.stages
+                if self.mhc_chain is not None:
+                    x = self.mhc_chain.forward(positions, x, forward_batch, None)
+                    stages = ()
+                for stage in stages:
+                    x = stage(positions, x, forward_batch, None)
+        finally:
+            slice_ctx.use_decode_attn_tp = prev_use
         return LogitsProcessorOutput(next_token_logits=None, hidden_states=x)
 
     def _ensure_ll_lm_head_plan(self) -> Optional[Ernie5_5LowLatencyGemm]:

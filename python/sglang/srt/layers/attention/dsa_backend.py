@@ -2286,6 +2286,67 @@ class DeepseekSparseAttnBackend(
             token_to_batch_idx = split_per_token(token_to_batch_idx)
         return (ks, ke), token_to_batch_idx, ks_cpu
 
+    # Per-view CUDA graph state registries (full-head normal vs DP-axis sliced
+    # alt graphs). The two graph sets bake different static buffers/metadata;
+    # sharing one dict lets the second capture overwrite the first.
+    def _dsa_cg_view_key(self) -> bool:
+        from sglang.srt.layers.cp.cp_decode_attn_tp import (
+            dp_decode_attn_tp_requested,
+        )
+
+        return bool(dp_decode_attn_tp_requested())
+
+    def _dsa_cg_view_state(self) -> Dict:
+        regs = getattr(self, "_dsa_cg_view_regs", None)
+        if regs is None:
+            regs = {False: {}, True: {}}
+            self._dsa_cg_view_regs = regs
+        return regs[self._dsa_cg_view_key()]
+
+    def _dsa_cg_get(self, name: str, default=None):
+        cur = self._dsa_cg_view_state()
+        if name in cur:
+            return cur[name]
+        regs = getattr(self, "_dsa_cg_view_regs", None)
+        other = regs.get(not self._dsa_cg_view_key()) if regs else None
+        if other is not None and name in other:
+            return other[name]
+        return default
+
+    def _dsa_cg_set(self, name: str, value) -> None:
+        self._dsa_cg_view_state()[name] = value
+
+    @property
+    def decode_cuda_graph_metadata(self) -> Dict:
+        cur = self._dsa_cg_view_state()
+        if "decode_cuda_graph_metadata" not in cur:
+            regs = getattr(self, "_dsa_cg_view_regs", None)
+            other = regs.get(not self._dsa_cg_view_key()) if regs else None
+            if other is not None and "decode_cuda_graph_metadata" in other:
+                return other["decode_cuda_graph_metadata"]
+            cur["decode_cuda_graph_metadata"] = {}
+        return cur["decode_cuda_graph_metadata"]
+
+    @decode_cuda_graph_metadata.setter
+    def decode_cuda_graph_metadata(self, value: Dict) -> None:
+        self._dsa_cg_set("decode_cuda_graph_metadata", value)
+
+    @property
+    def _trtllm_q_pad_graph(self) -> Optional[torch.Tensor]:
+        return self._dsa_cg_get("_trtllm_q_pad_graph", None)
+
+    @_trtllm_q_pad_graph.setter
+    def _trtllm_q_pad_graph(self, value: Optional[torch.Tensor]) -> None:
+        self._dsa_cg_set("_trtllm_q_pad_graph", value)
+
+    @property
+    def _flashmla_kv_q_pad_graph(self) -> Optional[torch.Tensor]:
+        return self._dsa_cg_get("_flashmla_kv_q_pad_graph", None)
+
+    @_flashmla_kv_q_pad_graph.setter
+    def _flashmla_kv_q_pad_graph(self, value: Optional[torch.Tensor]) -> None:
+        self._dsa_cg_set("_flashmla_kv_q_pad_graph", value)
+
     def init_cuda_graph_state(self, max_bs: int, max_num_tokens: int):
         """Initialize CUDA graph state for the attention backend.
 

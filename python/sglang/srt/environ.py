@@ -552,6 +552,16 @@ class Envs:
     SGLANG_TEST_SCRIPTED_RUNTIME_SYS_PATH_ENTRY = EnvStr(None)
 
     # ===================================================================
+    # Runtime DP<->TP switch for decode attention (DP attention <-> TP heads)
+    # ===================================================================
+    SGLANG_DP_DECODE_ATTN_TP = EnvBool(False)
+    SGLANG_DP_DECODE_ATTN_TP_FORCE = EnvBool(False)
+    SGLANG_DP_TP_EXTEND = EnvBool(False)
+    SGLANG_DP_TP_AUTO_SWITCH = EnvBool(False)
+    SGLANG_DP_ATTN_TP_SKIP_PRECAPTURE = EnvBool(False)
+    SGLANG_DP_TP_KV_POOLS_ALLOW_SKIP = EnvBool(False)
+
+    # ===================================================================
     # Profiling, tracing, and metrics
     # ===================================================================
     SGLANG_PROFILE_WITH_STACK = EnvBool(True)

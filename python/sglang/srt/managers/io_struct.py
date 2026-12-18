@@ -2341,6 +2341,26 @@ class PauseGenerationReqInput(BaseReq, kw_only=True):
     control_id: Optional[str] = None
 
 
+class DpTpSwitchReqInput(BaseReq, kw_only=True):
+    """Runtime DP<->TP switch control command for decode attention.
+
+    mode:
+      * ``dry_run``       -- quiesce + barrier + report + resume, no switch.
+      * ``enter_tp``      -- DP -> TP switch.
+      * ``exit_tp``       -- TP -> DP switch.
+      * ``enable_auto``   -- benchmark/debug: enable automatic trigger.
+      * ``disable_auto``  -- benchmark/debug: disable automatic trigger.
+    """
+
+    mode: Literal[
+        "dry_run",
+        "enter_tp",
+        "exit_tp",
+        "enable_auto",
+        "disable_auto",
+    ] = "dry_run"
+
+
 class ContinueGenerationReqInput(BaseReq, kw_only=True):
     # Call torch.cuda.empty_cache() before un-pausing. Returns blocks
     # cached by the PyTorch allocator (left over from transient allocs

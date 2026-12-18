@@ -124,6 +124,7 @@ from sglang.srt.managers.io_struct import (
     BatchTokenizedGenerateReqInput,
     ConfigureLoggingReq,
     ContinueGenerationReqInput,
+    DpTpSwitchReqInput,
     ElasticDrainClearReq,
     ElasticScaleUpdateReq,
     EmbeddingReqInput,
@@ -3729,6 +3730,10 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
             self.is_pause = False
             await self._async_dispatch_to_scheduler(obj)
             self.is_pause_cond.notify_all()
+
+    async def dp_tp_switch(self, obj: DpTpSwitchReqInput):
+        """Forward the runtime DP<->TP switch command to every scheduler."""
+        await self._async_dispatch_to_scheduler(obj)
 
     async def _pause_continue_through_router(
         self, obj: Union[PauseGenerationReqInput, ContinueGenerationReqInput]

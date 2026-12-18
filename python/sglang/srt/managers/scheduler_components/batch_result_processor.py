@@ -1395,7 +1395,6 @@ class SchedulerBatchResultProcessor:
         num_uncommitted_tokens = 0
         if batch.spec_algorithm.is_none() and logits_output is not None:
             self.beam_coordinator.commit_decode(reqs_still_in_batch, batch.forward_iter)
-
         for i, req in enumerate(batch.reqs):
             req: Req
 
@@ -1429,6 +1428,30 @@ class SchedulerBatchResultProcessor:
 
             row_output_ids = output_ids[i]
             is_spec = not batch.spec_algorithm.is_none()
+
+            # enter_tp ran while this batch was in flight: drop the result so
+            # the owner stays aligned with adopted shadows.
+            if getattr(req, "_dp_tp_drop_next_step", 0):
+                req._dp_tp_drop_next_step = int(req._dp_tp_drop_next_step) - 1
+                _kv = getattr(req, "kv", None)
+                _orphan = getattr(req, "_dp_tp_orphaned_slot", None)
+                if _orphan is not None:
+                    req._dp_tp_orphaned_slot = None
+                    self.token_to_kv_pool_allocator.free(
+                        torch.tensor(
+                            [int(_orphan)],
+                            dtype=torch.int64,
+                            device=self.token_to_kv_pool_allocator.device,
+                        )
+                    )
+                if _kv is not None:
+                    _drop = len(row_output_ids)
+                    # Keep allocated/committed lengths consistent.
+                    for _f in ("kv_allocated_len", "kv_committed_len"):
+                        _v = getattr(_kv, _f, None)
+                        if _v:
+                            setattr(_kv, _f, max(0, int(_v) - _drop))
+                continue
 
             req.time_stats.set_last_decode_finish_time()
             sampling_mask_finish_reason = None
@@ -1890,11 +1913,19 @@ class SchedulerBatchResultProcessor:
             self._maybe_collect_routed_experts(req)
             self._maybe_collect_indexer_topk(req)
 
-            release = partial(self._release_finished_req, req, cache=True)
-            if release_ops is None:
-                release()
+            if getattr(req, "is_dp_tp_shadow", False):
+                # Shadow requests' KV is released only by the switch protocol.
+                from sglang.srt.managers.scheduler_components.request_retirer import (
+                    _leave_owner_list,
+                )
+
+                _leave_owner_list(req)
             else:
-                release_ops.append(release)
+                release = partial(self._release_finished_req, req, cache=True)
+                if release_ops is None:
+                    release()
+                else:
+                    release_ops.append(release)
 
             if not output_emitted:
                 req.time_stats.set_completion_time()

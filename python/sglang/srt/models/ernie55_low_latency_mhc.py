@@ -16,17 +16,24 @@
 from __future__ import annotations
 
 import inspect
+from contextlib import nullcontext
 
 import torch
+from sglang.srt.distributed.parallel_state import get_tp_group
 from sglang.srt.layers.quantization.ernie55_low_latency_gemm import (
     Ernie5_5LowLatencyGemm,
 )
 from sglang.srt.model_executor.runner_utils.capture_mode import get_is_capture_mode
 from sglang.srt.models.ernie55 import Ernie5_5MlaAttention, Ernie5_5Moe
-from sglang.srt.runtime_context import get_parallel
+from sglang.srt.runtime_context import get_parallel, get_platform
 from sglang.srt.utils import print_info_once
 
 _MHC_SUPPORTS_SWIZZLE: bool | None = None
+
+# fused_all_reduce_mhc uses 16-CTA clusters and allows at most 4 tokens per
+# cluster; on Blackwell 7 clusters are schedulable, so 28 tokens is the
+# fused-allreduce ceiling (attention/MoE kernels themselves go up to 32).
+_MHC_FUSED_ALLREDUCE_MAX_TOKENS = 28
 
 
 def _mhc_supports_swizzle() -> bool:
@@ -40,16 +47,46 @@ def _mhc_supports_swizzle() -> bool:
     return _MHC_SUPPORTS_SWIZZLE
 
 
+def _is_stock_mla(attn) -> bool:
+    """True for the stock MLA class (which cannot defer its wo_b reduce).
+
+    The low-latency MLA subclass accepts ``defer_all_reduce`` and returns
+    ``AttnOutput``; a plain stock MLA keeps its full path and is driven through
+    the unfused mHC branch in the chain.
+    """
+    if not isinstance(attn, Ernie5_5MlaAttention):
+        return False
+    from sglang.srt.models.ernie55_low_latency_attention import (
+        Ernie5_5LowLatencyMlaAttention,
+    )
+
+    return not isinstance(attn, Ernie5_5LowLatencyMlaAttention)
+
+
 class Ernie5_5LowLatencyMhcChain:
     _workspaces: dict = {}
 
     @staticmethod
     def supported() -> bool:
         par = get_parallel()
-        if par.attn_tp_size == par.tp_size > 1:
+        attn_tp = getattr(par, "attn_tp_size", 1)
+        tp = getattr(par, "tp_size", attn_tp)
+        if attn_tp == tp > 1:
             return True
+        if (
+            getattr(par, "attn_dp_size", 1) == tp > 1
+            and attn_tp == 1
+            and get_platform().is_sm100
+        ):
+            from sglang.srt.layers.cp.cp_decode_attn_tp import (
+                get_cp_decode_attn_tp_ctx,
+            )
+
+            if get_cp_decode_attn_tp_ctx().is_enabled:
+                return True
         print_info_once(
-            "ERNIE5.5 low-latency mHC chain: stock path (needs attn TP == TP > 1)"
+            "ERNIE5.5 low-latency mHC chain: stock path "
+            "(needs attn TP == TP > 1, or DP-slice decode attention TP)"
         )
         return False
 
@@ -60,7 +97,17 @@ class Ernie5_5LowLatencyMhcChain:
         self.layer_ids = list(layer_ids)
         hidden = self.layers[0].config.hidden_size
         if hidden not in self._workspaces:
-            group = get_parallel().attn_tp_group
+            par = get_parallel()
+            attn_tp = getattr(par, "attn_tp_size", None)
+            tp = getattr(par, "tp_size", None)
+            if attn_tp is not None and tp is not None and attn_tp == tp > 1:
+                group = par.attn_tp_group
+            elif attn_tp is None and hasattr(par, "attn_tp_group"):
+                group = par.attn_tp_group
+            else:
+                # DP-slice view reduces attention partials over the full TP
+                # group, which is the DP peer group (attn_dp_size == tp_size).
+                group = get_tp_group()
             self._workspaces[hidden] = get_workspace_for_mhc(
                 Ernie5_5LowLatencyGemm.max_tokens(),
                 hidden,
@@ -89,7 +136,13 @@ class Ernie5_5LowLatencyMhcChain:
             False,
         )
         for i, layer_id in enumerate(self.layer_ids):
-            allow_defer_moe = (i + 1 < len(self.layers)) and (layer_id not in captures)
+            # A stock MLA layer drives the unfused chain branch and cannot
+            # consume a deferred MoE partial; keep this layer's reduce inline.
+            allow_defer_moe = (
+                (i + 1 < len(self.layers))
+                and (layer_id not in captures)
+                and not _is_stock_mla(self.layers[i + 1].self_attn)
+            )
             x, residual, post, comb, moe_ar_deferred = self._layer(
                 i,
                 positions,
@@ -124,13 +177,19 @@ class Ernie5_5LowLatencyMhcChain:
     ):
         layer = self.layers[i]
         attn_hc, ffn_hc = self._hc_params(layer)
-        attn_fused = (get_is_capture_mode() or not self.draft) and (
-            1 <= residual.shape[0] <= Ernie5_5LowLatencyGemm.max_tokens()
+        stock_mla = _is_stock_mla(layer.self_attn)
+        fused_max_tokens = min(
+            Ernie5_5LowLatencyGemm.max_tokens(), _MHC_FUSED_ALLREDUCE_MAX_TOKENS
+        )
+        attn_fused = (
+            (get_is_capture_mode() or not self.draft)
+            and (1 <= residual.shape[0] <= fused_max_tokens)
+            and not stock_mla
         )
         moe_fused = x is not None and attn_fused
         defer_attn = moe_fused and not self.draft
         defer_ffn = attn_fused and not self.draft
-        attn_kwargs = {"defer_all_reduce": attn_fused}
+        attn_kwargs = {} if stock_mla else {"defer_all_reduce": attn_fused}
         if moe_fused:
             if isinstance(layer.self_attn, Ernie5_5MlaAttention):
                 attn_projs = (layer.self_attn.fused_qkv_a_proj_with_mqa,)
@@ -172,12 +231,14 @@ class Ernie5_5LowLatencyMhcChain:
             if x is not None:
                 residual = layer._hc_post(x, residual, post, comb)
             x, post, comb = layer._hc_pre(residual, *attn_hc)
-        if isinstance(layer.self_attn, Ernie5_5MlaAttention):
-            out = layer.self_attn(
-                positions, x, forward_batch, zero_allocator, **attn_kwargs
-            )
-        else:
-            out = layer.self_attn(x, positions, forward_batch, **attn_kwargs)
+        attn_ctx = getattr(layer.self_attn, "maybe_use_decode_attn_tp", None)
+        with (attn_ctx(forward_batch) if attn_ctx is not None else nullcontext()):
+            if isinstance(layer.self_attn, Ernie5_5MlaAttention):
+                out = layer.self_attn(
+                    positions, x, forward_batch, zero_allocator, **attn_kwargs
+                )
+            else:
+                out = layer.self_attn(x, positions, forward_batch, **attn_kwargs)
         ffn_quant = None
         if attn_fused:
             num_tokens = int(residual.shape[0])

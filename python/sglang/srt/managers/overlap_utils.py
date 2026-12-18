@@ -604,6 +604,11 @@ class FutureMap:
             # FIXME(lsyin): only prefill; not compatible with mixed mode
             return
         indices = draft_input.future_indices
+        if indices is None:
+            # A draft state built outside run_batch (e.g. by the DP->TP switch's
+            # batch rebuild) has no future map slot, so there is nothing to
+            # relay; the draft runs on the bonus tokens it already carries.
+            return
         if indices.shape[0] == 0:
             return
         if self.takes_deferred_relay(batch):

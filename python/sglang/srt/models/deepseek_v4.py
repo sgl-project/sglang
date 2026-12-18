@@ -1428,7 +1428,8 @@ class MqaAttentionBase(nn.Module):
         attn = self.attn_mqa if isinstance(self, MQALayer) else self.attn
         with ctx.maybe_use_decode_attn_tp(
             forward_batch,
-            [self.wq_b, self.wo_a, self.wo_b],
+            [self.wq_b, self.wo_a, self.wo_b]
+            + list(getattr(self, "_decode_attn_tp_extra", ())),
             radix_attn=attn,
         ):
             if ctx.use_decode_attn_tp:

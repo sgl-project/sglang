@@ -408,7 +408,12 @@ class Ernie5_5LowLatencyGemm:
         tc_out = self._try_tc(x, m, k, sm_count)
         if tc_out is not None:
             return tc_out
-        if m > self.HALOPS_LL_MAX_TOKENS:
+        # low_latency_mma_gemm keeps all of A (rows_a x K) resident in the
+        # SM100 shared-memory budget.  Large-K shapes such as the dense MLP
+        # down_proj (K=14336) fit only for the 8-row tier; route wider M to
+        # the general dense_gemm fallback instead of failing the kernel check.
+        rows_a = 8 if m <= 8 else self.HALOPS_LL_MAX_TOKENS
+        if m > self.HALOPS_LL_MAX_TOKENS or rows_a * k > 160 * 1024:
             dense_out = self._run_dense_gemm(x, m, k, sm_count)
             if dense_out is not None:
                 return dense_out
@@ -462,10 +467,56 @@ class Ernie5_5LowLatencyGemm:
             setattr(layer, cls.PLAN_ATTR, cls(weight, sfb, sfb_swz))
         return out
 
+    @staticmethod
+    def _dp_tp_slice_view_active() -> bool:
+        from sglang.srt.layers.cp.cp_decode_attn_tp import (
+            get_cp_decode_attn_tp_ctx,
+        )
+
+        return get_cp_decode_attn_tp_ctx().use_decode_attn_tp
+
+    @classmethod
+    def _plan_for_current_view(
+        cls,
+        layer: torch.nn.Module,
+        method,
+        plan: "Ernie5_5LowLatencyGemm",
+    ) -> "Ernie5_5LowLatencyGemm":
+        """Use the layer's own plan unless the DP->TP slice swapped its weights."""
+        weight = layer.weight.data
+        if (
+            weight.data_ptr() == plan.weight.data_ptr()
+            and weight.shape == plan.weight.shape
+        ):
+            return plan
+        scale = layer.weight_scale_inv.data
+        key = (
+            weight.data_ptr(),
+            tuple(weight.shape),
+            scale.data_ptr(),
+            tuple(scale.shape),
+            scale.dtype,
+        )
+        cache = getattr(layer, "_ll_dp_tp_sliced_plan_cache", None)
+        if cache is not None and cache[0] == key:
+            return cache[1]
+        n, k = int(weight.shape[0]), int(weight.shape[1])
+        sfb = cls.block_scale_group32(scale, n, k, method.weight_block_size)
+        sfb_swz = cls._build_sfb_swz(sfb, n, k)
+        sliced_plan = cls(weight, sfb, sfb_swz)
+        setattr(layer, "_ll_dp_tp_sliced_plan_cache", (key, sliced_plan))
+        return sliced_plan
+
     @classmethod
     def _apply(cls, original_fn, method, layer, x, bias=None):
         plan = getattr(layer, cls.PLAN_ATTR, None)
         if plan is None or bias is not None:
+            return original_fn(method, layer, x, bias)
+        if cls._dp_tp_slice_view_active():
+            plan = cls._plan_for_current_view(layer, method, plan)
+        elif not envs.SGLANG_ERNIE55_LOW_LATENCY_DECODE.get():
+            # Plans are created globally when the hooks are registered; the DP
+            # view of a DP->TP server must keep the stock linear path.
             return original_fn(method, layer, x, bias)
         a = x[0] if isinstance(x, tuple) else x
         m = a.numel() // a.shape[-1]
