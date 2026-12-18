@@ -18,6 +18,8 @@ from sglang.srt.arg_groups.overrides import resolution_result
 from sglang.srt.arg_groups.parallel_hook import handle_shared_experts_tp
 from sglang.srt.multimodal.media_io import (
     configure_media_url_security,
+    get_image_bytes,
+    media_url_security_config,
 )
 from sglang.srt.server_args import REMOVED_FLAGS, ServerArgs, reject_removed_kwargs
 from sglang.srt.utils.server_args_config_parser import ConfigArgumentMerger
@@ -60,6 +62,27 @@ class TestServerArgsAnnotatedCli(CustomTestCase):
             self.assertEqual(sa.media_url_max_file_size_mb, 32)
         finally:
             configure_media_url_security([], max_file_size_mb=64)
+
+    def test_local_media_requires_explicit_opt_in(self):
+        """A request can read a server-side image only after the operator opts in."""
+        self.addCleanup(configure_media_url_security, *media_url_security_config())
+        with tempfile.NamedTemporaryFile(suffix=".png") as image:
+            image.write(b"local image")
+            image.flush()
+            for flags in (
+                [],
+                ["--allowed-local-media-paths", image.name],
+                ["--no-allow-local-media-files"],
+            ):
+                with self.subTest(flags=flags):
+                    self._parse(flags)
+                    for source in (image.name, "file://" + image.name):
+                        with self.assertRaisesRegex(ValueError, "not allowed"):
+                            get_image_bytes(source)
+
+            self._parse(["--allow-local-media-files"])
+            for source in (image.name, "file://" + image.name):
+                self.assertEqual(get_image_bytes(source), b"local image")
 
     def test_media_url_security_args_reject_invalid_values(self):
         try:

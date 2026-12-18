@@ -325,7 +325,7 @@ class TestMediaURLSecurity(unittest.TestCase):
             )
 
     def test_local_media_disabled_when_domain_allowlist_configured(self):
-        configure_media_url_security(["127.0.0.1"], max_file_size_mb=64)
+        configure_media_url_security(["127.0.0.1"], allow_local_files=True)
         for input_target in ("/etc/hosts", "file:///etc/hosts"):
             with self.subTest(target=input_target):
                 with self.assertRaisesRegex(
@@ -338,7 +338,7 @@ class TestMediaURLSecurity(unittest.TestCase):
                     _normalize_video_input(input_target)
 
     def test_default_local_policy_retains_worker_config_shape(self):
-        configure_media_url_security(["example.com"], 7, 3.0, False)
+        configure_media_url_security(["example.com"], 7, 3.0)
         self.assertEqual(
             media_url_security_config(), (["example.com"], 7, 3.0, False, False)
         )
@@ -350,7 +350,7 @@ class TestMediaURLSecurity(unittest.TestCase):
                 f.write(b"sample-image-content")
 
             configure_media_url_security(
-                allowed_local_media_paths=[tmpdir], max_file_size_mb=64
+                allow_local_files=True, allowed_local_media_paths=[tmpdir]
             )
             configure_media_url_security(*media_url_security_config())
             self.assertEqual(get_image_bytes(file_path), b"sample-image-content")
@@ -383,7 +383,7 @@ class TestMediaURLSecurity(unittest.TestCase):
                 symlink_file = None
 
             configure_media_url_security(
-                allowed_local_media_paths=[tmpdir1], max_file_size_mb=64
+                allow_local_files=True, allowed_local_media_paths=[tmpdir1]
             )
 
             with self.assertRaisesRegex(ValueError, "not within allowed paths"):
@@ -400,7 +400,7 @@ class TestMediaURLSecurity(unittest.TestCase):
                     get_image_bytes(symlink_file)
 
     def test_local_media_rejects_special_device_files_and_directories(self):
-        configure_media_url_security([], max_file_size_mb=64)
+        configure_media_url_security(allow_local_files=True)
         for special_target in ("/dev/zero", "/dev/null", "file:///dev/zero", "/tmp"):
             if not os.path.exists(special_target):
                 continue
@@ -417,7 +417,9 @@ class TestMediaURLSecurity(unittest.TestCase):
                 f.write(b"x" * (1024 * 1024 + 1))
 
             configure_media_url_security(
-                allowed_local_media_paths=[tmpdir], max_file_size_mb=1
+                allow_local_files=True,
+                allowed_local_media_paths=[tmpdir],
+                max_file_size_mb=1,
             )
             with self.assertRaisesRegex(ValueError, "limit"):
                 get_image_bytes(oversized_file)
@@ -428,7 +430,9 @@ class TestMediaURLSecurity(unittest.TestCase):
             with open(test_file, "wb") as f:
                 f.write(b"test")
 
-            configure_media_url_security(allowed_local_media_paths=[])
+            configure_media_url_security(
+                allow_local_files=True, allowed_local_media_paths=[]
+            )
             with self.assertRaisesRegex(ValueError, "not within allowed paths"):
                 get_image_bytes(test_file)
 
@@ -439,13 +443,17 @@ class TestMediaURLSecurity(unittest.TestCase):
             img_path = os.path.join(tmpdir, "valid.png")
             Image.new("RGB", (10, 10), color="blue").save(img_path)
 
-            configure_media_url_security(allowed_local_media_paths=[tmpdir])
+            configure_media_url_security(
+                allow_local_files=True, allowed_local_media_paths=[tmpdir]
+            )
             loaded_img, _ = load_image(img_path)
             self.assertEqual((loaded_img.width, loaded_img.height), (10, 10))
             loaded_img2, _ = load_image(f"file://{img_path}")
             self.assertEqual((loaded_img2.width, loaded_img2.height), (10, 10))
 
-            configure_media_url_security(allowed_media_domains=["example.com"])
+            configure_media_url_security(
+                allowed_media_domains=["example.com"], allow_local_files=True
+            )
             with self.assertRaisesRegex(ValueError, "Local media access is disabled"):
                 load_image(img_path)
             with self.assertRaisesRegex(ValueError, "Local media access is disabled"):

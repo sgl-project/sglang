@@ -33,7 +33,9 @@ class TestLocalMediaPolicy(unittest.IsolatedAsyncioTestCase):
         Image.new("RGB", (2, 3)).save(self.image)
 
     async def test_vertex_request_uses_admitted_image(self):
-        configure_media_url_security(allowed_local_media_paths=[str(self.allowed)])
+        configure_media_url_security(
+            allow_local_files=True, allowed_local_media_paths=[str(self.allowed)]
+        )
         app = FastAPI()
         app.add_middleware(http_server._ServingHTTPMiddleware)
         app.include_router(http_server.vertex_router)
@@ -105,7 +107,9 @@ class TestLocalMediaPolicy(unittest.IsolatedAsyncioTestCase):
     async def test_video_job_owns_admitted_clip(self):
         source = self.allowed / "clip.mp4"
         source.write_bytes(b"synthetic clip for a mocked video reader")
-        configure_media_url_security(allowed_local_media_paths=[str(source)])
+        configure_media_url_security(
+            allow_local_files=True, allowed_local_media_paths=[str(source)]
+        )
         app = FastAPI()
         app.include_router(video_api.router)
         args = SimpleNamespace(
@@ -196,15 +200,15 @@ class TestLocalMediaPolicy(unittest.IsolatedAsyncioTestCase):
             finally:
                 await handoff.call_args.kwargs["resources"].aclose()
 
-    async def test_default_and_deny_policies(self):
-        configure_media_url_security()
+    async def test_local_access_and_deny_policies(self):
+        configure_media_url_security(allow_local_files=True)
         with request_media_scope():
             self.assertEqual(
                 Path(admit_media(str(self.image))).read_bytes(), self.image.read_bytes()
             )
         for config in (
-            {"allowed_local_media_paths": []},
-            {"allowed_media_domains": ["example.test"]},
+            {"allow_local_files": True, "allowed_local_media_paths": []},
+            {"allow_local_files": True, "allowed_media_domains": ["example.test"]},
             {
                 "allow_local_files": False,
                 "allowed_local_media_paths": [str(self.allowed)],

@@ -24,7 +24,7 @@ impl Default for MediaPolicy {
         Self {
             domains: Vec::new(),
             allow_private: false,
-            allow_local: true,
+            allow_local: false,
             max_file_bytes: MAX_FETCH_BYTES,
             timeout: None,
         }
@@ -419,7 +419,11 @@ mod tests {
 
     #[test]
     fn trusted_local_reader_rejects_non_regular_files() {
-        let err = fetch_with_policy("/dev/zero", &ByteBudget::new(1024), &MediaPolicy::default())
+        let policy = MediaPolicy {
+            allow_local: true,
+            ..Default::default()
+        };
+        let err = fetch_with_policy("/dev/zero", &ByteBudget::new(1024), &policy)
             .err()
             .unwrap();
         assert!(err.contains("not a regular file"), "{err}");
@@ -467,8 +471,17 @@ mod tests {
         std::fs::write(&path, [0u8; 1024]).unwrap();
         let src = path.display().to_string();
         let budget = ByteBudget::new(4 * 1024);
+        assert!(fetch_bytes_budgeted(&src, &budget).is_err());
+        assert!(fetch_bytes_budgeted(&format!("file://{src}"), &budget).is_err());
+        let policy = MediaPolicy {
+            allow_local: true,
+            ..Default::default()
+        };
         for _ in 0..4 {
-            assert_eq!(fetch_bytes_budgeted(&src, &budget).unwrap().len(), 1024);
+            assert_eq!(
+                fetch_with_policy(&src, &budget, &policy).unwrap().len(),
+                1024
+            );
         }
         std::fs::remove_file(&path).ok();
     }

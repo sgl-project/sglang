@@ -19,6 +19,10 @@ from sglang.test.test_utils import maybe_stub_sgl_kernel
 
 maybe_stub_sgl_kernel()
 
+from sglang.srt.multimodal.media_io import (  # noqa: E402
+    configure_media_url_security,
+    media_url_security_config,
+)
 from sglang.srt.multimodal.processors.qwen_vl import (  # noqa: E402
     QwenVLImageProcessor,
 )
@@ -88,6 +92,7 @@ def make_processor(case, config, image_processor_cls=None):
         allowed_media_domains=[],
         media_url_max_file_size_mb=64,
     )
+    case.addCleanup(configure_media_url_security, *media_url_security_config())
     # Left at the default backend, the fast image processor sends the tensor to
     # `cuda:<base_gpu_id>`, which a CPU-only host cannot do.
     publish(
@@ -101,6 +106,7 @@ def make_processor(case, config, image_processor_cls=None):
             mm_feature_transport=server_args.mm_feature_transport,
             mm_process_config=server_args.mm_process_config,
             allowed_media_domains=server_args.allowed_media_domains,
+            allow_local_media_files=True,
             image_processor_backend=server_args.image_processor_backend,
         ),
         role="tokenizer",

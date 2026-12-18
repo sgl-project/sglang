@@ -41,6 +41,8 @@ class TestRustMediaSourceLoading(CustomTestCase):
                 self.assertEqual(bytes(FETCH(source)), get_image_bytes(source))
 
     def test_file_sources(self):
+        self.addCleanup(configure_media_url_security, *media_url_security_config())
+        configure_media_url_security(allow_local_files=True)
         with tempfile.TemporaryDirectory() as directory:
             path = Path(directory) / "local image.png"
             path.write_bytes(self.DATA)
@@ -79,10 +81,10 @@ class TestRustMediaSourceLoading(CustomTestCase):
             path = Path(root) / "ordinary image.png"
             path.write_bytes(b"x" * (1 << 20))
             for loader in (FETCH, get_image_bytes):
-                configure_media_url_security(allow_local_files=False)
+                configure_media_url_security()
                 with self.assertRaises(ValueError):
                     loader(path.as_uri())
-                configure_media_url_security(max_file_size_mb=1)
+                configure_media_url_security(max_file_size_mb=1, allow_local_files=True)
                 self.assertEqual(len(loader(path.as_uri())), 1 << 20)
             with path.open("ab") as output:
                 output.write(b"x")
