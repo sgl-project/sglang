@@ -439,7 +439,6 @@ class TestMlxAuxiliaryStateRunnerCache(unittest.TestCase):
             device="cpu",
             enable_memory_saver=False,
         )
-        scheduler.enable_overlap = False
 
         original_use_mlx = scheduler_module.use_mlx
         scheduler_module.use_mlx = lambda: True
@@ -1176,7 +1175,7 @@ class TestMlxOverlapScheduler(unittest.TestCase):
         scheduler._on_step_launch = lambda batch: None
         scheduler._set_sampling_launch_state = lambda batch: None
         scheduler.waiting_queue = []
-        scheduler.result_queue = deque()
+        scheduler.mlx_pending_jobs = deque()
         scheduler.future_map = SimpleNamespace(
             takes_deferred_relay=lambda batch: False, flush_deferred_relay=lambda: None
         )
@@ -1192,7 +1191,6 @@ class TestMlxOverlapScheduler(unittest.TestCase):
             prefill_input_ids_cpu=torch.tensor([1, 2, 3], dtype=torch.int64),
             input_ids=None,
             mix_running_indices=None,
-            enable_overlap=True,
             spec_algorithm=SpeculativeAlgorithm.NONE,
             device="cpu",
             reqs=[],
@@ -1212,7 +1210,6 @@ class TestMlxOverlapScheduler(unittest.TestCase):
         tree_cache = object()
         processor = SchedulerBatchResultProcessor(
             is_generation=True,
-            disaggregation_mode=None,
             model_config=None,
             token_to_kv_pool_allocator=None,
             tree_cache=tree_cache,

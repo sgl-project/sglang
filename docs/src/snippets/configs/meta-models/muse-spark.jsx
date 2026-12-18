@@ -2,9 +2,9 @@
 // and select unified KV memory by strategy.
 // Deployment selects hardware, quantization, and strategy; further tuning lives
 // in Playground. NVIDIA uses FA4, MI355X uses Triton for DFlash draft attention.
-// Xeon keeps its CPU-engine INT4 recipe. H200 runs NVFP4 on one node with
-// Marlin W4A16 experts and BF16 at TP16 across two nodes; it has no
-// SP/MegaMoE (SM100-only kernels).
+// Xeon keeps its CPU-engine INT4 recipe. H200 runs NVFP4 on one node (Marlin
+// backend; Muse Spark swaps in its Hopper kernels on SM90) and BF16 at TP16
+// across two nodes; it has no layernorm SP/MegaMoE (SM100-only kernels).
 export const config = {
   modelName: "Muse Spark Open",
   supportedHardware: ["b300", "gb300", "b200", "h200", "mi355x", "xeon", "tpu7x"],
@@ -218,7 +218,7 @@ export const config = {
           {
             id: "on", label: "On", flags: ["--enable-layernorm-sp"],
             disable: { hw: ["h200"] },
-            disableReason: "Layernorm SP needs SM100 collective GEMM kernels; unavailable on H200.",
+            disableReason: "Layernorm SP needs SM100 collective GEMM kernels; on H200, Muse Spark NVFP4 runs its own Hopper prefill SP.",
           },
           { id: "off", label: "Off" },
         ],
@@ -240,7 +240,7 @@ export const config = {
         ],
       },
       {
-        id: "speculative", title: "Speculative Decoding",
+        id: "speculative", title: "Speculative",
         default: (s) => s.hw === "xeon" || s.strategy === "high-throughput" ? "off" : "dflash-v2",
         stripPrefixes: [
           "--speculative-algorithm", "--speculative-draft-model-path",
@@ -266,8 +266,8 @@ export const config = {
         showWhen: (s, values) => values.speculative === "dflash-v2",
         stripPrefixes: ["--speculative-draft-attention-backend"],
         options: [
-          { id: "fa4", label: "fa4", flags: ["--speculative-draft-attention-backend fa4"] },
-          { id: "triton", label: "triton", flags: ["--speculative-draft-attention-backend triton"] },
+          { id: "fa4", label: "FA4", flags: ["--speculative-draft-attention-backend fa4"] },
+          { id: "triton", label: "Triton", flags: ["--speculative-draft-attention-backend triton"] },
         ],
       },
       {
@@ -290,8 +290,8 @@ export const config = {
         stripPrefixes: ["--mm-feature-transport"],
         options: [
           // CPU preserves the inherited command without adding an override.
-          { id: "cpu", label: "cpu", flags: () => null },
-          { id: "cuda_ipc", label: "cuda ipc", flags: ["--mm-feature-transport cuda_ipc"] },
+          { id: "cpu", label: "CPU", flags: () => null },
+          { id: "cuda_ipc", label: "CUDA IPC", flags: ["--mm-feature-transport cuda_ipc"] },
         ],
       },
       {
@@ -300,7 +300,7 @@ export const config = {
         stripPrefixes: ["--kv-cache-dtype"],
         options: [
           { id: "fp8_e4m3", label: "fp8_e4m3", flags: ["--kv-cache-dtype fp8_e4m3"] },
-          { id: "bf16", label: "bf16", flags: ["--kv-cache-dtype bfloat16"] },
+          { id: "bf16", label: "BF16", flags: ["--kv-cache-dtype bfloat16"] },
         ],
       },
       {

@@ -17,6 +17,7 @@ from sglang.srt.layers.attention.qsa.qsa_indexer import QSAIndexer
 from sglang.srt.layers.attention.qsa.tp_shard import QSAPrefillTPLayout
 from sglang.srt.layers.attention.qwen_sparse_attn_backend import QwenSparseAttnBackend
 from sglang.srt.mem_cache.kv.router import PlainPoolRouter
+from sglang.srt.mem_cache.qsa_kv_pool import qsa_pending_ring_size
 from sglang.srt.model_executor.forward_mode import ForwardMode
 from sglang.srt.runtime_context import publish, reset_context
 from sglang.srt.server_args import ServerArgs
@@ -193,6 +194,7 @@ def test_qsa_graph_request_updates(mode, batch_size, heads, runtime_context):
     index_q = torch.ones(rows, 4, 128, device="npu", dtype=k.dtype)
     pool = SimpleNamespace(
         qsa_compress_ratio=4,
+        qsa_ring_size=qsa_pending_ring_size(4, 4),
         qsa_block_topk=512,
         qsa_index_kv_heads=1,
         qsa_index_head_dim=128,
