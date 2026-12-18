@@ -271,5 +271,156 @@ class TestPrefillGraphRankBarrierBreaks(CustomTestCase):
         self.assertFalse(get_flags().dp.every_rank_reaches_rank_barrier)
 
 
+class TestMaterializesDummyExtendNoHostSync(CustomTestCase):
+    """An idle DP rank materializing a MAX_LEN dummy extend must not call
+    ``torch.tensor(..., device=dev)``, whose pageable H2D copy triggers
+    ``cudaStreamSynchronize`` and breaks overlap scheduling."""
+
+    def test_idle_dummy_extend_uses_device_full_not_host_tensor(self):
+        dev = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+        batch = forward_batch_info.ForwardBatch(
+            forward_mode=ForwardMode.IDLE,
+            batch_size=0,
+            input_ids=torch.empty(0, dtype=torch.int64, device=dev),
+            req_pool_indices=torch.empty(0, dtype=torch.int64, device=dev),
+            seq_lens=torch.empty(0, dtype=torch.int32, device=dev),
+            orig_seq_lens=torch.empty(0, dtype=torch.int32, device=dev),
+            seq_lens_cpu=torch.empty(0, dtype=torch.int32),
+            out_cache_loc=torch.empty(0, dtype=torch.int64, device=dev),
+            seq_lens_sum=0,
+            positions=torch.empty(0, dtype=torch.int64, device=dev),
+            is_extend_in_batch=True,
+            can_run_dp_prefill_cuda_graph=True,
+            global_num_tokens_cpu=[0, 4096],
+            global_num_tokens_for_logprob_cpu=[0, 1],
+            global_num_tokens_gpu=torch.zeros(2, dtype=torch.int64, device=dev),
+            global_num_token_non_padded=torch.zeros((), dtype=torch.int32, device=dev),
+            global_num_token_non_padded_cpu=0,
+        )
+        prefill_runner = SimpleNamespace(
+            can_replay_dp_padding=lambda logical_counts, bucket_tokens: True,
+        )
+        model_runner = SimpleNamespace(
+            model_config=SimpleNamespace(),
+            is_draft_worker=False,
+            prefill_cuda_graph_runner=prefill_runner,
+            attn_tp_sequence_sharded=lambda n: False,
+            attn_backend=SimpleNamespace(
+                get_cpu_graph_seq_len_fill_value=lambda: 0,
+                get_cuda_graph_seq_len_fill_value=lambda: 0,
+                late_layer_num_tokens=lambda fb: None,
+            ),
+        )
+        device_tensor_calls = []
+        orig_tensor = torch.tensor
+
+        def spy_tensor(*args, **kwargs):
+            target = kwargs.get("device")
+            if target is not None and torch.device(target).type != "cpu":
+                device_tensor_calls.append((args, kwargs))
+            return orig_tensor(*args, **kwargs)
+
+        flags_ctx = mock.patch.object(
+            forward_batch_info,
+            "get_flags",
+            return_value=SimpleNamespace(
+                dp=SimpleNamespace(
+                    prefill_graph_has_dp_gather=True,
+                    max_len_with_idle=False,
+                )
+            ),
+        )
+        exec_ctx = mock.patch.object(
+            forward_batch_info,
+            "get_exec",
+            return_value=SimpleNamespace(
+                graph=SimpleNamespace(
+                    cuda_graph_config=SimpleNamespace(
+                        prefill=SimpleNamespace(bs=[512, 4096])
+                    )
+                )
+            ),
+        )
+        parallel = SimpleNamespace(
+            attn_tp_size=1,
+            attn_dp_size=2,
+            attn_dp_rank=0,
+            num_dp_ranks=2,
+            attn_dp_enabled=True,
+            tp_size=2,
+            tp_rank=0,
+            ep_join_rank_offset=0,
+        )
+        with (
+            flags_ctx,
+            exec_ctx,
+            mock.patch.object(
+                forward_batch_info, "get_parallel", return_value=parallel
+            ),
+            mock.patch(
+                "sglang.srt.layers.dp_attention.get_parallel", return_value=parallel
+            ),
+            mock.patch(
+                "sglang.srt.layers.dp_attention.get_flags",
+                return_value=SimpleNamespace(
+                    dp=SimpleNamespace(
+                        use_world_group_for_gather=False,
+                        joiner_skip_all_gather=False,
+                        scoped_gather_slot=None,
+                        max_len_with_idle=False,
+                    )
+                ),
+            ),
+            mock.patch(
+                "sglang.srt.layers.moe.utils.get_moe_a2a_backend",
+                return_value=MoeA2ABackend.MEGAMOE,
+            ),
+            mock.patch.object(
+                forward_batch_info, "_kernel_writes_metadata", return_value=False
+            ),
+            mock.patch.object(
+                forward_batch_info, "is_pin_memory_available", return_value=False
+            ),
+            mock.patch.object(
+                forward_batch_info,
+                "_mega_moe_materializes_idle_rank",
+                return_value=False,
+            ),
+            mock.patch.object(
+                forward_batch_info, "_dspark_fixed_block_alignment", return_value=None
+            ),
+            mock.patch.object(
+                forward_batch_info,
+                "_elastic_should_preserve_local_token_counts",
+                return_value=False,
+            ),
+            mock.patch.object(forward_batch_info, "mambaish_config", return_value=None),
+            mock.patch.object(
+                forward_batch_info, "set_dp_buffer_len_from_batch", lambda fb: None
+            ),
+            mock.patch.object(
+                forward_batch_info, "set_is_extend_in_batch", lambda flag: None
+            ),
+            mock.patch(
+                "sglang.srt.batch_overlap.two_batch_overlap.TboForwardBatchPreparer.prepare",
+                lambda **kwargs: None,
+            ),
+            mock.patch.object(torch, "tensor", side_effect=spy_tensor),
+        ):
+            batch.prepare_mlp_sync_batch(model_runner)
+
+        self.assertEqual(device_tensor_calls, [])
+        self.assertEqual(batch.forward_mode, ForwardMode.EXTEND)
+        self.assertEqual(batch._original_forward_mode, ForwardMode.IDLE)
+        self.assertEqual(batch.batch_size, 1)
+        self.assertEqual(batch.extend_seq_lens.tolist(), [4096])
+        self.assertEqual(batch.seq_lens.tolist(), [4096])
+        self.assertEqual(batch.orig_seq_lens.tolist(), [4096])
+        self.assertEqual(batch.extend_seq_lens_cpu, [4096])
+        self.assertEqual(batch.extend_prefix_lens_cpu, [0])
+        self.assertEqual(batch.global_num_token_non_padded.item(), 0)
+        self.assertEqual(batch.global_num_token_non_padded_cpu, 0)
+
+
 if __name__ == "__main__":
     unittest.main()
