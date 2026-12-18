@@ -911,6 +911,8 @@ class TestDflashDraftKvBudget(CustomTestCase):
         """The saturating FP8 store must never change the target's keys."""
         from dataclasses import replace
 
+        import torch
+
         from sglang.srt.environ import envs
         from sglang.srt.mem_cache import kv_cache_configurator, memory_pool
 
