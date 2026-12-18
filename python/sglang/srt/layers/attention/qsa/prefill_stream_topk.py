@@ -114,6 +114,16 @@ _K19_FBSKIP = os.environ.get("SGLANG_QSA_K19_FBSKIP", "0").strip() == "1"
 # row; faster on 32K-row calls, slower on 16K-row ones). Same output at either cfg.
 _K19_WIDE_MIN_ROWS = int(os.environ.get("SGLANG_QSA_K19_WIDE_MIN_ROWS", "0"))
 _K19_WIDE_CFG = (32, 4, 4)
+# SGLANG_QSA_K19_WIDE_SAMPLING="S,N[;S,N...]" (default off): a call uses the first pair with S below its default stride
+# and S * N covering its capacity, sampling every S-th key with up to N samples per row. A denser sample gives a tighter
+# floor, so fewer rows overflow the candidate segments and go to N2. The selected set is exact either way (N2 reselects
+# every row the floor select cannot prove).
+_K19_WIDE_SAMPLING = os.environ.get("SGLANG_QSA_K19_WIDE_SAMPLING", "")
+
+
+def _k19_wide_sampling():
+    v = _K19_WIDE_SAMPLING
+    return tuple(tuple(int(x) for x in p.split(",")) for p in v.split(";") if p.strip()) or None
 
 
 def _k19_now():
@@ -3468,8 +3478,9 @@ def _k19_find_top(hist: cute.Tensor, base, bins_per_lane: cutlass.Constexpr, nbi
 class FloorPrefillTopK:
     def __init__(self, query_group: int, epi_wgs: int, k_stages: int, mode: int, cap: int = _K19_CAND,
                  sample_stride: int = 16, sample_off: int = 3, z: float = 4.5, pair: bool = False,
-                 fuse_select: bool = False, append: int = 0):
+                 fuse_select: bool = False, append: int = 0, samples: int = _K19_SAMPLES):
         assert query_group in (8, 16, 32)
+        self.samples = samples
         # append & 1 (mode 5 only): ring staging of any-row-kept keys, see _stage_rows / _flush_ring
         self.append = append & 1 if mode == 5 and not pair else 0
         # append & 4: batched candidate loads in the fused select
@@ -3517,7 +3528,7 @@ class FloorPrefillTopK:
         self.ring_pairs = self.rows_per_wg // 2
         if self.append:
             # the ring lives in the sample buffer, dead between the floor and the select
-            assert self.epi_warps * self.ring * (self.ring_pairs * 8 + 4) <= query_group * _K19_SAMPLES * 2
+            assert self.epi_warps * self.ring * (self.ring_pairs * 8 + 4) <= query_group * samples * 2
 
     @cute.jit
     def __call__(
@@ -3630,7 +3641,7 @@ class FloorPrefillTopK:
         if cutlass.const_expr(self.mode in (4, 5)):
             samples = smem.allocate_tensor(
                 cutlass.Uint16,
-                cute.make_layout((self.query_group, _K19_SAMPLES), stride=(_K19_SAMPLES, 1)),
+                cute.make_layout((self.query_group, self.samples), stride=(self.samples, 1)),
                 16,
             )
             hist = smem.allocate_tensor(
@@ -3789,7 +3800,7 @@ class FloorPrefillTopK:
                     ubits = cutlass.Int32(cutlass.Uint32(packed))
                 else:
                     ubits = cutlass.Int32(cutlass.Uint32(packed >> cutlass.Uint64(32)))
-                if index < _K19_SAMPLES:
+                if index < self.samples:
                     value = cutlass.Uint16(0)
                     if block < frontiers[r]:
                         score_bits = _k19_mul_bits(ubits, _K19_SCALE_HEX)
@@ -3800,7 +3811,7 @@ class FloorPrefillTopK:
     def _floor_row(self, samples, hist, r, blocks, sample_base, lane, warp_idx):
         """u_min of the m-th largest truncated sample of row r (one warp)."""
         nvalid = (blocks - sample_base + self.sample_stride - 1) // self.sample_stride
-        nvalid = cutlass.min(nvalid, cutlass.Int32(_K19_SAMPLES))
+        nvalid = cutlass.min(nvalid, cutlass.Int32(self.samples))
         target = cutlass.min(_k19_rank_target(nvalid, blocks, self.z_hex), nvalid)
         vmin = cutlass.Int32(0xFFFF)
         vmax = cutlass.Int32(0)
@@ -4068,7 +4079,7 @@ class FloorPrefillTopK:
             n_samples = cutlass.Int32(0)
             if group_complete > sample_base:
                 n_samples = (group_complete - sample_base + self.sample_stride - 1) // self.sample_stride
-            n_samples = cutlass.min(n_samples, cutlass.Int32(_K19_SAMPLES))
+            n_samples = cutlass.min(n_samples, cutlass.Int32(self.samples))
             sample_subtiles = cute.ceil_div(n_samples, _MMA_M)
         full_subtiles = cutlass.Int32(0)
         if cutlass.const_expr(self.mode != 4):
@@ -4540,18 +4551,18 @@ _K19_COMPILED = {}
 def k19_compiled(query, keys, request_starts, complete, floors, counts, cand, selected, fallback,
                  query_group: int, epi_wgs: int, k_stages: int, mode: int,
                  sample_stride: int = 16, sample_off: int = 3, z: float = 4.5, pair: bool = None,
-                 fuse_select: bool = False, append: int = None):
+                 fuse_select: bool = False, append: int = None, samples: int = _K19_SAMPLES):
     """query / keys: uint8 views of e4m3 (see _operands); floors [rows] int32 (u_min bits);
     counts [rows, 4] int32; cand [rows, cap] int64 (4 segments of cap / 4)."""
     cap = int(cand.shape[1])
     pair = _K19_PAIR if pair is None else pair
     append = _K19_APPEND if append is None else append
     key = (query.device.index, query_group, epi_wgs, k_stages, mode, cap, sample_stride, sample_off, z, pair,
-           fuse_select, append)
+           fuse_select, append, samples)
     compiled = _K19_COMPILED.get(key)
     if compiled is None:
         op = FloorPrefillTopK(query_group, epi_wgs, k_stages, mode, cap, sample_stride, sample_off, z, pair,
-                              fuse_select, append)
+                              fuse_select, append, samples)
         compiled = cute.compile(
             op,
             _meta(query, 2),
@@ -4595,8 +4606,17 @@ def k19_sample_stride(capacity: int) -> int:
     return stride
 
 
+def k19_sampling(capacity: int, wide=None) -> tuple:
+    """(stride, samples per row) for a call; wide = ((S, N), ...) of SGLANG_QSA_K19_WIDE_SAMPLING or None."""
+    stride = k19_sample_stride(capacity)
+    for s, n in wide or ():
+        if s < stride and s * n >= capacity:
+            return s, n
+    return stride, _K19_SAMPLES
+
+
 def k19_select_blocks(query, keys, request_starts, complete, capacity, cfg=None, buffers=None,
-                      sample_cfg=None, fuse_select=None, compact=None, append=None, fbskip=None):
+                      sample_cfg=None, fuse_select=None, compact=None, append=None, fbskip=None, wide=False):
     """select_blocks' result via the floor selection: sample + floor, append, exact select, then N2 (skip_empty) on the
     rows that need an exact reselection. query / keys e4m3. buffers (tests): dict to receive the work tensors."""
     append_now, cfg_now, fbskip_now, wide_min_rows = _k19_now()
@@ -4616,7 +4636,7 @@ def k19_select_blocks(query, keys, request_starts, complete, capacity, cfg=None,
     pair = bool(cfg[3]) if len(cfg) > 3 else None
     rows = query.shape[0]
     device = query.device
-    stride = k19_sample_stride(capacity)
+    stride, samples = k19_sampling(capacity, _k19_wide_sampling() if wide is False else wide)
     q, k = _operands(query, keys)
     floors = torch.empty(rows, dtype=torch.int32, device=device)
     counts = torch.empty((rows, _K19_SEGS), dtype=torch.int32, device=device)
@@ -4640,11 +4660,11 @@ def k19_select_blocks(query, keys, request_starts, complete, capacity, cfg=None,
     if _K19_FUSED and sample_cfg is None:
         # one kernel: sample + floor, then append (and, with fuse_select, the exact select) per query group
         k19_compiled(*args, query_group, epi_wgs, k_stages, 5, stride, pair=pair, fuse_select=fuse_select,
-                     append=append)(*args, s0, s1)
+                     append=append, samples=samples)(*args, s0, s1)
     else:
         fuse_select = False
         sample_group, sample_wgs, sample_stages = sample_cfg or _K19_SAMPLE_CFG
-        k19_compiled(*args, sample_group, sample_wgs, sample_stages, 4, stride)(*args, s0, s1)
+        k19_compiled(*args, sample_group, sample_wgs, sample_stages, 4, stride, samples=samples)(*args, s0, s1)
         k19_compiled(*args, query_group, epi_wgs, k_stages, 2, pair=pair)(*args, s0, s1)
     if not fuse_select:
         k19_select_compiled(cand, counts, complete, floors, selected, fallback)(
@@ -4681,13 +4701,14 @@ def k19_warmup(device: torch.device) -> None:
     sample_group, sample_wgs, sample_stages = _K19_SAMPLE_CFG
     args = (q, k, i32, i32, i32, counts, cand, selected, i32)
     fbskip = _K19_FBSKIP and _K19_FUSED and _K19_FUSE_SELECT
-    for stride in (16, 32, 64):
+    wide = _k19_wide_sampling()
+    for stride, samples in ((16, _K19_SAMPLES), (32, _K19_SAMPLES), (64, _K19_SAMPLES)) + (wide or ()):
         if _K19_FUSED:
             for cfg in ((_K19_CFG[:3],) + ((_K19_WIDE_CFG,) if _K19_WIDE_MIN_ROWS > 0 else ())):
                 k19_compiled(*args, *cfg, 5, stride, fuse_select=_K19_FUSE_SELECT,
-                             append=_K19_APPEND | (256 if fbskip else 0))
+                             append=_K19_APPEND | (256 if fbskip else 0), samples=samples)
         else:
-            k19_compiled(*args, sample_group, sample_wgs, sample_stages, 4, stride)
+            k19_compiled(*args, sample_group, sample_wgs, sample_stages, 4, stride, samples=samples)
     if not _K19_FUSED:
         k19_compiled(*args, query_group, epi_wgs, k_stages, 2)
     if not (_K19_FUSED and _K19_FUSE_SELECT):
@@ -4842,7 +4863,7 @@ def _k38_record(query, keys, request_starts, complete, capacity, stride, counts,
     host.copy_(vals, non_blocking=True)
     done = torch.cuda.Event()
     done.record()
-    rec = {"n": n, "t": time.time(), "capacity": int(capacity), "stride": k19_sample_stride(capacity),
+    rec = {"n": n, "t": time.time(), "capacity": int(capacity), "stride": stride,
            "fb_ctas": k38_fallback_ctas(query.device)}
     st["pending"].append((rec, host, events, done))
     if _K38_DUMP and st["dumps"] < _K38_DUMP_MAX and n % _K38_DUMP_EVERY == 0 and query.shape[0] >= 4096:
