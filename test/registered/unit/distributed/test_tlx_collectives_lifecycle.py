@@ -230,26 +230,41 @@ def _teardown_worker(rank, port, rounds, failures):
         failures.put(f"rank {rank}: {traceback.format_exc()}")
 
 
-def _sp_teardown_worker(rank, port, rounds, failures):
+SP_WORLD = 4
+# Successive TP layouts of the same 4 processes: one group of 4, then two groups of 2, then two groups of 2 with
+# other members, so a workspace kept from a destroyed group would pull from the wrong peers or rank count.
+SP_LAYOUTS = ([[0, 1, 2, 3]], [[0, 1], [2, 3]], [[0, 2], [1, 3]])
+
+
+def _sp_teardown_worker(rank, port, failures):
     try:
         os.environ["SGLANG_USE_TLX_SP_COLLECTIVES"] = "1"
         os.environ["SGLANG_TLX_SP_WORKSPACE_MB"] = "8"
-        _init_world(rank, port)
+        torch.cuda.set_device(rank)
+        dist.init_process_group(
+            "nccl",
+            init_method=f"tcp://127.0.0.1:{port}",
+            rank=rank,
+            world_size=SP_WORLD,
+        )
         from sglang.srt.distributed import parallel_state as ps
         from sglang.srt.rocm_muse_spark import sequence_parallel as sp
 
         counts = {}
+        # Tagged with the global rank, so the gather shows which processes it read.
         shard = torch.full((64, 1024), rank + 1, device="cuda", dtype=torch.bfloat16)
-        ref = torch.cat([torch.full_like(shard, r + 1) for r in range(WORLD)])
         with _counting_hip(counts):
-            for i in range(rounds):
+            for i, layout in enumerate(SP_LAYOUTS):
                 group = ps.init_model_parallel_group(
-                    [list(range(WORLD))],
+                    layout,
                     local_rank=rank,
                     backend="nccl",
                     use_custom_allreduce=False,
                     group_name=f"tlx_sp_teardown_{i}",
                 )
+                parts = [torch.empty_like(shard) for _ in range(group.world_size)]
+                dist.all_gather(parts, shard, group=group.device_group)
+                ref = torch.cat(parts)
                 tp = types.SimpleNamespace(tp_group=group)
                 no_rccl = AssertionError("the gather fell back to RCCL")
                 with (
@@ -260,26 +275,27 @@ def _sp_teardown_worker(rank, port, rounds, failures):
                 ):
                     sp._make_tlx_workspace()
                     if sp._tlx_ws is None:
-                        failures.put(f"rank {rank}, round {i}: no SP workspace")
+                        failures.put(f"rank {rank}, layout {layout}: no SP workspace")
                         return
-                    if not torch.equal(sp.sp_gather(shard, ref.shape[0]), ref):
-                        failures.put(f"rank {rank}, round {i}: wrong TLX gather")
+                    got = sp.sp_gather(shard, ref.shape[0])
+                if not torch.equal(got, ref):
+                    failures.put(f"rank {rank}, layout {layout}: TLX gather != RCCL")
                 group.destroy()
                 if sp._tlx_ws is not None:
-                    failures.put(f"rank {rank}, round {i}: SP workspace kept")
+                    failures.put(f"rank {rank}, layout {layout}: SP workspace kept")
         _check_balanced(rank, counts, failures)
         dist.destroy_process_group()
     except Exception:
         failures.put(f"rank {rank}: {traceback.format_exc()}")
 
 
-def _run_ranks(target, *args):
+def _run_ranks(target, *args, world=WORLD):
     ctx = mp.get_context("spawn")
     failures = ctx.Queue()
     port = _open_port()
     procs = [
         ctx.Process(target=target, args=(rank, port, *args, failures))
-        for rank in range(WORLD)
+        for rank in range(world)
     ]
     for p in procs:
         p.start()
@@ -303,11 +319,11 @@ def _tlx_collectives_supported():
     return tlx_comm.collectives_supported(torch.device("cuda", 0))
 
 
-def _skip_unless_supported():
+def _skip_unless_supported(world=WORLD):
     if not is_hip():
-        pytest.skip("ROCm TLX all-reduce")
-    if torch.cuda.device_count() < WORLD:
-        pytest.skip(f"needs {WORLD} GPUs")
+        pytest.skip("ROCm TLX collectives")
+    if torch.cuda.device_count() < world:
+        pytest.skip(f"needs {world} GPUs")
     if not _tlx_collectives_supported():
         pytest.skip("needs gfx950 and a TLX that keeps volatile spin loops")
 
@@ -325,9 +341,10 @@ def test_group_destroy_frees_the_buffers():
 
 
 def test_group_destroy_frees_the_sp_workspace():
-    """The same for the sequence-parallel TLX workspace that the TP group's model creates at load."""
-    _skip_unless_supported()
-    _run_ranks(_sp_teardown_worker, 3)
+    """The same for the sequence-parallel TLX workspace that the TP group's model creates at load, and a TP group
+    re-created with another size or membership gathers from its own ranks, as RCCL does."""
+    _skip_unless_supported(SP_WORLD)
+    _run_ranks(_sp_teardown_worker, world=SP_WORLD)
 
 
 if __name__ == "__main__":
