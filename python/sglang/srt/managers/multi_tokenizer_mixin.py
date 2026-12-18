@@ -558,7 +558,9 @@ class MultiTokenizerRouter:
                     if self._shm_waiter_workers is None:
                         self._shm_waiter_workers = {}
                     if recv_obj.active:
-                        if self.pending_aborts.consume(rid):
+                        # The worker may dispatch before it sees the broadcast.
+                        # Keep the abort until acknowledged or replayed.
+                        if rid in self.pending_aborts:
                             self.socket_mapping.send_output(
                                 ipc_name, AbortBroadcastReq(rid=rid, abort_all=False)
                             )

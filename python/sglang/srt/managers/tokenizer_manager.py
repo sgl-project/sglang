@@ -3072,12 +3072,18 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
             max_queued = None
             enable_priority = self.enable_priority_scheduling
             low_priority_first = False
+        existing_queued = 0
         if max_queued is not None:
+            existing_queued = self._scheduler_waiting_reqs()
             try:
                 worker_num = max(1, get_serving().tokenizer_worker_num)
             except ValueError:
                 worker_num = 1
-            max_queued = 0 if max_queued <= 0 else max(1, max_queued // worker_num)
+            # Divide remaining queue capacity without rounding each worker
+            # up to one waiter when fewer slots than workers are free.
+            if worker_num > 1:
+                max_queued = max(0, max_queued - existing_queued) // worker_num
+                existing_queued = 0
         timeout_s = envs.SGLANG_REQ_WAITING_TIMEOUT.get()
         priority = self.default_priority_value
         if isinstance(state, ReqState) and isinstance(state.obj, GenerateReqInput):
@@ -3085,9 +3091,10 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
                 priority = state.obj.priority
         return {
             "max_queued": max_queued,
-            "existing_queued": (
-                self._scheduler_waiting_reqs() if max_queued is not None else 0
-            ),
+            "existing_queued": existing_queued,
+            # Decode can reserve KV before prefill. Neither leg may wait
+            # for SHM held by a request waiting on the other leg.
+            "block_on_budget": self.disaggregation_mode == DisaggregationMode.NULL,
             "priority": priority,
             "enable_priority_scheduling": enable_priority,
             "schedule_low_priority_values_first": low_priority_first,
@@ -3225,9 +3232,6 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
                         rid=tokenized_obj.rid,
                         is_aborted=lambda: state is not None and state.abort_sent,
                         preacquired_lease=preacquired_shm_lease,
-                        block_on_budget=(
-                            self.disaggregation_mode != DisaggregationMode.DECODE
-                        ),
                         force_inline=force_inline_shm,
                         on_wait_start=on_wait_start,
                         on_wait_end=on_wait_end,
@@ -3827,9 +3831,6 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
                         self.shm_feature_writer.acquire_batch(
                             [tok for _, tok, _ in batch_items],
                             rids=batch_rids,
-                            block_on_budget=(
-                                self.disaggregation_mode != DisaggregationMode.DECODE
-                            ),
                             on_wait_start=on_wait_start,
                             on_wait_end=on_wait_end,
                             **self._shm_queue_admission_kwargs(first_state),
@@ -3877,7 +3878,10 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
                                         self._send_one_request(
                                             tokenized_obj,
                                             preacquired_shm_lease=lease,
-                                            force_inline_shm=force_inline,
+                                            # A VMM miss may spill GPU features to CPU
+                                            # after reservation. Never wait inside BLOCK.
+                                            force_inline_shm=force_inline
+                                            or lease is None,
                                         ),
                                         tmp_obj,
                                         request,

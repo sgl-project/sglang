@@ -504,6 +504,12 @@ class ShmFeatureWriter:
             return None
         total_bytes = sum(t.numel() * t.element_size() for t, _ in writes)
         if preacquired_lease is not None:
+            # A mixed CPU/GPU request can spill more than it reserved.
+            # Reacquiring here would wait for a batch held until UNBLOCK.
+            if total_bytes > preacquired_lease.nbytes:
+                preacquired_lease.release()
+                wrap_shm_features(obj, force_inline=True)
+                return None
             lease: Optional[ShmBudgetLease] = preacquired_lease
         elif not block_on_budget:
             lease = self.budget.try_acquire(total_bytes)
