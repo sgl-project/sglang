@@ -1691,9 +1691,9 @@ class DecodeCudaGraphRunner(BaseCudaGraphRunner):
         early_staged = self._take_early_verify_metadata(
             forward_batch, raw_bs=raw_bs, bs=bs, is_ragged=is_ragged, key=glue_key
         )
-        # Rubin TEP: the verify replay's input copy, QSA metadata and mamba state indices as one launch
-        # (kernels/ops/speculative/eager2_prep.py region R3)
-        e2 = is_sm107_tep() and self._eager2_r3_ok(is_ragged=is_ragged, early_staged=early_staged)
+        # Rubin TEP, or SGLANG_Q38_EAGER2_R3 (DEP decode): the verify replay's input copy, QSA metadata and mamba
+        # state indices as one launch (kernels/ops/speculative/eager2_prep.py region R3)
+        e2 = (is_sm107_tep() or _eager2.R3) and self._eager2_r3_ok(is_ragged=is_ragged, early_staged=early_staged)
         if e2:
             _eager2.begin("R3")
         try:

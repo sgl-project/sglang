@@ -1836,15 +1836,15 @@ class ForwardBatch(ForwardBatchDeepSeekMHAMixin):
             return original
         return self.forward_mode
 
-    def prepare_mlp_sync_batch(self, model_runner: ModelRunner):
-        from sglang.srt.batch_overlap.two_batch_overlap import TboForwardBatchPreparer
+    def mlp_sync_padded_num_tokens(self, model_runner: ModelRunner) -> int:
+        """Token rows prepare_mlp_sync_batch pads this rank's forward to, for
+        planners that run before it (the eager multi-step draft plan)."""
+        global_num_tokens = self._mlp_sync_padding(model_runner)[0]
+        return global_num_tokens[dp_slot_in(global_num_tokens)]
 
-        assert self.global_num_tokens_cpu is not None
-        assert self.global_num_tokens_for_logprob_cpu is not None
-        if _L44_SC:
-            scalar_cache.unshare(self)  # the eager padding below writes these in place
-
-        self._original_batch_size = self.batch_size
+    def _mlp_sync_padding(self, model_runner: ModelRunner):
+        """Padded per-rank token counts, padding mode, gather buffer length and the
+        MegaMoE idle-row flag of this batch's MLP sync; reads only."""
         global_num_tokens = list(self.global_num_tokens_cpu)
         # MegaMoEv2 dispatch is rank-synchronous, so an idle rank still carries the
         # one row _run_mega_routed fabricates for it. HIP-only, False elsewhere.
@@ -1862,6 +1862,17 @@ class ForwardBatch(ForwardBatchDeepSeekMHAMixin):
         dp_padding_mode = DpPaddingMode.get_dp_padding_mode(
             self.is_extend_in_batch, global_num_tokens
         )
+        if (
+            not self.is_extend_in_batch
+            and min(global_num_tokens) == 0
+            and not dp_padding_mode.is_max_len()
+            and not model_runner.is_draft_worker
+            and model_runner.spec_algorithm.is_speculative()
+            and mambaish_config(model_runner.model_config) is not None
+        ):
+            # An idle rank's verify becomes a hybrid-SSM TARGET_VERIFY below and needs
+            # rows; SUM_LEN would give it none. Pad it as the decode graphs do.
+            dp_padding_mode = DpPaddingMode.MAX_LEN
         if _elastic_should_preserve_local_token_counts(
             model_runner=model_runner,
             dp_padding_mode=dp_padding_mode,
@@ -1899,12 +1910,6 @@ class ForwardBatch(ForwardBatchDeepSeekMHAMixin):
         if self.dp_spec_prefill_coordination_applied:
             # Preserve each rank's forward mode on coordinated steps.
             dp_padding_mode = DpPaddingMode.SUM_LEN
-        self.dp_padding_mode = dp_padding_mode
-        # Read once here, where dp_padding_mode is final: the idle-row branch
-        # below runs after another arm may have rewritten self.forward_mode.
-        materializes_dummy_extend = mega_moe_idle_materialize or (
-            self.is_extend_in_batch and dp_padding_mode.is_max_len()
-        )
 
         if dp_padding_mode.is_max_len():
             # when DP gather mode is all gather, we will use
@@ -1916,6 +1921,27 @@ class ForwardBatch(ForwardBatchDeepSeekMHAMixin):
             buffer_len = max_num_tokens * sync_group_size
         else:
             buffer_len = sum(global_num_tokens)
+        return global_num_tokens, dp_padding_mode, buffer_len, mega_moe_idle_materialize
+
+    def prepare_mlp_sync_batch(self, model_runner: ModelRunner):
+        from sglang.srt.batch_overlap.two_batch_overlap import TboForwardBatchPreparer
+
+        assert self.global_num_tokens_cpu is not None
+        assert self.global_num_tokens_for_logprob_cpu is not None
+        if _L44_SC:
+            scalar_cache.unshare(self)  # the eager padding below writes these in place
+
+        self._original_batch_size = self.batch_size
+        global_num_tokens, dp_padding_mode, buffer_len, mega_moe_idle_materialize = (
+            self._mlp_sync_padding(model_runner)
+        )
+        sync_group_size = len(global_num_tokens)
+        self.dp_padding_mode = dp_padding_mode
+        # Read once here, where dp_padding_mode is final: the idle-row branch
+        # below runs after another arm may have rewritten self.forward_mode.
+        materializes_dummy_extend = mega_moe_idle_materialize or (
+            self.is_extend_in_batch and dp_padding_mode.is_max_len()
+        )
 
         num_tokens = global_num_tokens[dp_slot_in(global_num_tokens)]
 

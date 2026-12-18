@@ -6,7 +6,8 @@ Regions:
   R2  draft decode runner: field copy + multi-step QSA draft metadata (mode 0, one job per step); SGLANG_Q38_EAGER2_R2,
       on by default for Rubin TEP decode
   R3  target verify runner: field copy + QSA row metadata (mode 1) + mamba replay state indices; on by default
-      for Rubin TEP decode, with the GDN track-index refresh as a field of the same launch
+      for Rubin TEP decode, with the GDN track-index refresh as a field of the same launch; SGLANG_Q38_EAGER2_R3
+      for DEP decode (no track-index field there)
 
 A runner opens a region (``begin``) around its input copies and metadata prep. Inside it the field copy
 (``defer_copy``), the QSA launchers (``defer_qsa`` / ``defer_draft_qsa``) and ``fused_replay_state_indices``
@@ -31,6 +32,7 @@ logger = logging.getLogger(__name__)
 
 R1 = os.environ.get("SGLANG_Q38_EAGER2_R1", "0") == "1"
 R2 = os.environ.get("SGLANG_Q38_EAGER2_R2", "0") == "1"
+R3 = os.environ.get("SGLANG_Q38_EAGER2_R3", "0") == "1"
 
 _MAX_COPY = 20
 _MAX_QSA = 4
@@ -59,7 +61,7 @@ def build() -> None:
     _module()
 
 
-if R1 or R2:
+if R1 or R2 or R3:
     build()
 
 
@@ -455,5 +457,5 @@ def flush() -> None:
         r.dsts, r.srcs, r.copy_desc, r.dst_key, r.qsa, r.mamba = [], [], [], (), [], None
 
 
-__all__ = ["R1", "R2", "build", "defer_tail_copy", "begin", "end", "active", "flush", "defer_copy", "defer_qsa", "defer_draft_qsa",
+__all__ = ["R1", "R2", "R3", "build", "defer_tail_copy", "begin", "end", "active", "flush", "defer_copy", "defer_qsa", "defer_draft_qsa",
            "defer_mamba", "STATS"]
