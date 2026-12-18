@@ -126,6 +126,9 @@ def _fuses_routed_scaling_factor_in_topk(quant_method, runner_backend) -> bool:
                 # when a quantization wrapper delegates to a layer-owned scheme.
                 runner_backend.is_flashinfer_trtllm()
                 or runner_backend.is_flashinfer_trtllm_routed()
+                # The mega kernel applies the routing weights as given; scaled
+                # weights save a multiply over its output in every layer.
+                or runner_backend.is_flashinfer_megamoe()
                 or isinstance(quant_method, Fp8MoEMethod)
                 and runner_backend.is_cutlass()
             )
