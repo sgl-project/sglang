@@ -193,6 +193,47 @@ def _ld_b32(addr: Int64, *, loc=None, ip=None) -> Int32:
     return Int32(_asm(T.i32(), [_i64(addr, loc, ip)], "ld.global.b32 $0, [$1];", "=r,l,~{memory}", loc=loc, ip=ip))
 
 
+#: FX: the packed-ids buffer's armed word (two 0x8000 halves: expert 32768 and a -0.0 weight, never a real word, which
+#: is >= 0: expert < 512, weight bits of a value >= +0.0)
+FX_MARKER = -2147450880
+
+
+@dsl_user_op
+def _poll_rlx_b32(addr: Int64, spin_ns: int, *, loc=None, ip=None) -> Int32:
+    """FX: the word at ``addr`` once it is not the marker (a real packed word is >= 0), by gpu-scope relaxed loads;
+    trap once ``spin_ns`` (trace-time int) has passed since the first miss."""
+    return Int32(
+        _asm(
+            T.i32(),
+            [_i64(addr, loc, ip)],
+            "{\n\t.reg .pred p;\n\t.reg .b64 t0, t1;\n\t"
+            "ld.relaxed.gpu.global.b32 $0, [$1];\n\tsetp.ge.s32 p, $0, 0;\n\t@p bra FX_DONE;\n\t"
+            "mov.u64 t0, %globaltimer;\n\t"
+            "FX_LOOP:\n\t"
+            "ld.relaxed.gpu.global.b32 $0, [$1];\n\tsetp.ge.s32 p, $0, 0;\n\t@p bra FX_DONE;\n\t"
+            "mov.u64 t1, %globaltimer;\n\tsub.u64 t1, t1, t0;\n\t"
+            f"setp.gt.u64 p, t1, {int(spin_ns)};\n\t@p trap;\n\tbra FX_LOOP;\n\t"
+            "FX_DONE:\n\t}",
+            "=r,l,~{memory}",
+            loc=loc,
+            ip=ip,
+        )
+    )
+
+
+@dsl_user_op
+def _ld_rlx_b32(addr: Int64, *, loc=None, ip=None) -> Int32:
+    """FX twin (fuzz power check only): one relaxed load, no poll."""
+    return Int32(_asm(T.i32(), [_i64(addr, loc, ip)], "ld.relaxed.gpu.global.b32 $0, [$1];", "=r,l,~{memory}",
+                      loc=loc, ip=ip))
+
+
+@dsl_user_op
+def _st_rlx_b32(addr: Int64, value: Int32, *, loc=None, ip=None) -> None:
+    _asm(None, [_i64(addr, loc, ip), _i32(value, loc, ip)], "st.relaxed.gpu.global.b32 [$0], $1;", "l,r,~{memory}",
+         loc=loc, ip=ip)
+
+
 @dsl_user_op
 def _cp_f32_bf16(src: Int64, dst: Int64, *, loc=None, ip=None) -> None:
     """L44: the FP32 routing weight at ``src`` stored as BF16 at ``dst`` (the DA body's finalize reads BF16 weights)."""
@@ -446,7 +487,16 @@ class MoeRouteFrontKernel:
     ``ids_in`` (with ``route_only``, not ``lean``): ``logits_ptr`` holds each token's routing, not its logits: a row
     of ``IDS_ROW_SLOTS`` 16-bit slots (experts, then their BF16 weight bits) that :func:`route_one_token` formed
     from the token's logits. Each routing warp stores them out and runs the same mask / pick statements, so the
-    experts, weights and tables are the bits the routing warps write from those logits."""
+    experts, weights and tables are the bits the routing warps write from those logits.
+
+    ``fx`` (MOED5 FX; with ``ids_in`` + ``packed32``, PDL, not ``lean``; the value is the poll bound in ns): no
+    dependency wait at entry. Each routing lane polls its pick's packed word (gpu-scope relaxed loads) until it is
+    not :data:`FX_MARKER`, re-arms it with the marker, and runs the same statements on it, so the table work
+    overlaps the pack's tail. A CTA releases its dependent (FC1 / D3) once its tokens have arrived and waits for
+    the grid dependency just before it exits, so this grid's completion still implies the pack's (D3's own wait
+    keeps covering the pack's NVFP4 rows). The buffer must be armed, and every word must be written by exactly one
+    pack launch before this launch (``pack_gather.PackGather(fx=)``); a poll past the bound traps.
+    ``fx_nopoll`` (tests only): the twin that reads each word once without polling."""
 
     @staticmethod
     def supports(**kw: Union[int, bool]) -> bool:
@@ -477,6 +527,8 @@ class MoeRouteFrontKernel:
         lean_wait: bool = False,
         ids32: bool = False,
         packed32: bool = False,
+        fx: int = 0,
+        fx_nopoll: bool = False,
     ) -> None:
         # L44: ids32 = ids_in over int32 [rows, top_k] expert ids (no weight slots; weights not written)
         self.ids32 = bool(ids32)
@@ -486,6 +538,12 @@ class MoeRouteFrontKernel:
             raise ValueError("ids32 and packed32 are exclusive")
         if ids_in and not route_only:
             raise ValueError("routed rows (ids_in) take the routing-only launch")
+        self.fx = int(fx)
+        self.fx_nopoll = bool(fx_nopoll)
+        if self.fx and not (ids_in and packed32 and route_only and use_pdl and not lean):
+            raise ValueError("fx polls packed ids: ids_in + packed32 + route_only, with PDL, not lean")
+        if self.fx_nopoll and not self.fx:
+            raise ValueError("fx_nopoll is the fx twin")
         if int(fast2) not in (0, 1, 2):
             raise ValueError(f"fast2={fast2!r} must be 0 / False, 1 / True or 2")
         err = _shape_error(
@@ -525,7 +583,7 @@ class MoeRouteFrontKernel:
         self.fast2 = int(fast2) if self.tpw >= 2 else 0
         # The release right after the kernel's first statement, the wait (the lean form releases at
         # its start already).
-        self.early = bool(early) and use_pdl and not lean
+        self.early = bool(early) and use_pdl and not lean and not self.fx
         # The lean form's release after the wait instead of at kernel start.
         self.lean_wait = bool(lean_wait) and use_pdl and lean
         self.quant_clusters = quant_clusters
@@ -712,7 +770,7 @@ class MoeRouteFrontKernel:
         # this CTA's tokens [c TPC, c TPC + n_tok)
         t_first = c * tpc
         n_tok = cutlass.min(Int32(tpc), Int32(self.num_rows) - t_first)
-        if const_expr(self.use_pdl and not self.early):
+        if const_expr(self.use_pdl and not self.early and not self.fx):
             _gdc_wait()
         cute.arch.sync_threads()
         my_sel = Int32(0)
@@ -733,6 +791,10 @@ class MoeRouteFrontKernel:
                         ids_tok,
                         lane,
                     )
+            if const_expr(self.fx):
+                # FX: this CTA's tokens have arrived; FC1 / D3 may be scheduled (its wait still holds its reads)
+                cute.arch.sync_threads()
+                _gdc_launch()
         elif const_expr(self.tpw == 1):
             # one token per warp; its ids / weights are stored after the cluster barrier (the barrier's release
             # then only waits for shared memory)
@@ -912,8 +974,11 @@ class MoeRouteFrontKernel:
                 )
         _cluster_wait_acquire()  # every peer has read this CTA's counts
         cute.arch.sync_threads()
-        if const_expr(self.use_pdl and not self.early):
+        if const_expr(self.use_pdl and not self.early and not self.fx):
             _gdc_launch()
+        if const_expr(self.fx):
+            # FX: this grid completes only after the pack (its predecessor) has, as with the entry wait
+            _gdc_wait()
 
     @cute.jit
     def _route_cta_lean(
@@ -1128,7 +1193,14 @@ class MoeRouteFrontKernel:
         if lane < top_k:
             o = Int64(t_first + tl) * Int64(top_k) + Int64(lane)
             if const_expr(self.packed32):
-                pk = _ld_b32(idw_ptr + o * Int64(4))
+                if const_expr(self.fx_nopoll):
+                    pk = _ld_rlx_b32(idw_ptr + o * Int64(4))
+                elif const_expr(self.fx):
+                    pk = _poll_rlx_b32(idw_ptr + o * Int64(4), self.fx)
+                else:
+                    pk = _ld_b32(idw_ptr + o * Int64(4))
+                if const_expr(self.fx):
+                    _st_rlx_b32(idw_ptr + o * Int64(4), Int32(FX_MARKER))
                 my_sel = pk >> Int32(16)
                 _st_b32(ids_ptr + o * Int64(4), my_sel)
                 _st_b16(wts_ptr + o * Int64(2), pk & Int32(0xFFFF))

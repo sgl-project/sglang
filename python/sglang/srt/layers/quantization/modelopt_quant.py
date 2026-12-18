@@ -2473,6 +2473,10 @@ class ModelOptNvFp4FusedMoEMethod(FusedMoEMethodBase):
 
         if k39_die_local.ENABLED and layer.trtllm_padded_hidden_size is None:
             k39_die_local.place_moe_layer(layer)
+        from sglang.srt.layers.moe.moe_runner import q38_d3_dep
+
+        if q38_d3_dep.ENABLED and layer.trtllm_padded_hidden_size is None:
+            q38_d3_dep.place_layer(layer)
         if nvfp4_cute_prefill_trtllm.ENABLED:
             nvfp4_cute_prefill_trtllm.attach(
                 layer,

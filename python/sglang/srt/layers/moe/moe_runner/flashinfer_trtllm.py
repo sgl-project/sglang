@@ -2225,11 +2225,12 @@ _L44_LOGGED: set = set()
 _L44_D2_ROWS = {int(r) for r in os.environ.get("SGLANG_Q38_MOE_ROUTE_FRONT_SMALL_ROWS", "").split(",") if r}
 _L44_R_ROWS = {int(r) for r in os.environ.get("SGLANG_Q38_MOE_ROUTE_FRONT_ROWS", "").split(",") if r}
 _L44_D2_CHECK = os.environ.get("SGLANG_L44_D2_CHECK", "") == "1"
+_D3_DEP = os.environ.get("SGLANG_Q38_D3_DEP", "0") == "1"  # q38_d3_dep: D3 FC1 + FC2 behind the front
 _L44_PIN: list = []
 
 
-def _l44_route_logits_front(rows, tile, num_local, packed=False):
-    key = ("rlog", rows, tile, num_local, packed)
+def _l44_route_logits_front(rows, tile, num_local, packed=False, fx=0):
+    key = ("rlog", rows, tile, num_local, packed) + ((("fx", fx),) if fx else ())
     if key in _L44_STATE:
         return _L44_STATE[key]
     if torch.cuda.is_current_stream_capturing():
@@ -2247,13 +2248,18 @@ def _l44_route_logits_front(rows, tile, num_local, packed=False):
                    threads=ROUTE_THREADS, lean=lean)
         if MoeRouteFrontKernel.supports(ids_in=packed, fast2=fast2, **cfg):
             extra = dict(packed32=True) if packed else {}
+            if fx:  # MOED5 FX: polls the FX pack's armed packed ids (no entry wait); non-lean only (ids_in)
+                if lean:
+                    continue
+                extra["fx"] = fx
             kern = MoeRouteFrontKernel(use_pdl=True, fast2=fast2, route_only=True, ids_in=packed, early=not lean,
                                        lean_wait=False, **extra, **cfg)
             z = cutlass.Int64(0)
             fn = cute.compile(kern, z, z, z, z, z, z, z, z, cutlass.Int32(0), cuda.CUstream(torch.cuda.current_stream().cuda_stream))
             break
     if fn is None:
-        logger.info("L44 front: shape not supported rows=%d tile=%d local=%d packed=%s", rows, tile, num_local, packed)
+        logger.info("L44 front: shape not supported rows=%d tile=%d local=%d packed=%s fx=%d", rows, tile, num_local,
+                    packed, fx)
     _L44_STATE[key] = fn
     return fn
 
@@ -2287,10 +2293,46 @@ def _l44_check_thread(dev):
                 c = _L44_STATE["chk"].tolist()
                 m = _L44_STATE["chk_max"].item()
                 wm = _L44_STATE["chk_wmax"].item()
+                l2 = _L44_STATE["chk_l2"].tolist()
+                nf = _L44_STATE["chk_nf"].tolist()
+                fb = _L44_STATE["chk_first"].tolist()
             logger.info("L44 D2 CHECK calls=%d rows=%d ids_rows_differ=%d weight_rows_differ=%d out_rows_differ=%d "
-                        "active_differ=%d out_maxabs=%.4g weight_maxabs=%.4g (thread)", c[0], c[1], c[2], c[3], c[4], c[5], m, wm)
+                        "active_differ=%d out_maxabs=%.4g weight_maxabs=%.4g out_rel_l2=%.3g nonfinite_rows mine_only=%d "
+                        "ref_only=%d both=%d ref_nf_valid_slot=%d ref_nf_masked_slot=%d first_bad call=%d rows=%d "
+                        "capturing=%d (thread)", c[0], c[1], c[2], c[3], c[4], c[5], m, wm,
+                        (l2[0] / l2[1]) ** 0.5 if l2[1] > 0 else 0.0, nf[0], nf[1], nf[2], nf[3], nf[4], fb[1], fb[2], fb[3])
 
     threading.Thread(target=loop, daemon=True, name="l44-check").start()
+
+
+def _l44_fin(g, w, e, rows, ref=False):
+    """Finalize as the served path does: a masked slot (e = -1) adds 0 (multiplying its gathered row by 0 turns NaN into NaN).
+    ref=True also returns rows whose valid slots gather a non-finite row, and rows only the old 0-multiply form made non-finite."""
+    e = e.reshape(rows, 10).long()
+    v = (e >= 0).unsqueeze(-1)
+    x = g[e.clamp(min=0)].float()
+    w = w.float().reshape(rows, 10).unsqueeze(-1)
+    out = torch.where(v, x * w, 0.0).sum(1)
+    if not ref:
+        return out
+    valid = (~x.isfinite().all(dim=-1) & v.squeeze(-1)).any(dim=1)
+    masked = ~(x * (w * v)).sum(1).isfinite().all(dim=1) & out.isfinite().all(dim=1)
+    return out, valid, masked
+
+
+def _l44_chk_out(a, b, rv, rm, rows):
+    """Finalized rows: non-finite rows by side (mine only / ref only / both), ref valid-slot / masked-slot non-finite rows and
+    the first call with either (call, rows, capturing; device-side so graph replays keep it); max abs and rel L2 over rows
+    finite on both."""
+    fa, fb = a.isfinite().all(dim=1), b.isfinite().all(dim=1)
+    _L44_STATE["chk_nf"] += torch.stack([(~fa & fb).sum(), (fa & ~fb).sum(), (~fa & ~fb).sum(), rv.sum(), rm.sum()])
+    f = _L44_STATE["chk_first"]
+    cur = torch.stack([torch.ones_like(f[0]), _L44_STATE["chk"][0], torch.full_like(f[0], rows),
+                       torch.full_like(f[0], int(torch.cuda.is_current_stream_capturing()))])
+    f.copy_(torch.where((f[0] == 0) & (rv | rm).any(), cur, f))
+    d = torch.where((fa & fb).unsqueeze(1), a - b, 0.0)
+    torch.maximum(_L44_STATE["chk_max"], d.abs().max(), out=_L44_STATE["chk_max"])
+    _L44_STATE["chk_l2"] += torch.stack([d.double().square().sum(), torch.where(fb.unsqueeze(1), b, 0.0).double().square().sum()])
 
 
 def _l44_check(kw, orig, logits, tids, tw, e2p, gemm2, tile, config, nl, off):
@@ -2299,6 +2341,9 @@ def _l44_check(kw, orig, logits, tids, tw, e2p, gemm2, tile, config, nl, off):
         _L44_STATE["chk"] = torch.zeros(6, dtype=torch.int64, device=logits.device)
         _L44_STATE["chk_max"] = torch.zeros((), dtype=torch.float32, device=logits.device)
         _L44_STATE["chk_wmax"] = torch.zeros((), dtype=torch.float32, device=logits.device)
+        _L44_STATE["chk_l2"] = torch.zeros(2, dtype=torch.float64, device=logits.device)
+        _L44_STATE["chk_nf"] = torch.zeros(5, dtype=torch.int64, device=logits.device)
+        _L44_STATE["chk_first"] = torch.zeros(4, dtype=torch.int64, device=logits.device)
         _l44_check_thread(logits.device)
     cnt = _L44_STATE["chk"]
     _L44_PIN.append([tile, config])
@@ -2314,12 +2359,8 @@ def _l44_check(kw, orig, logits, tids, tw, e2p, gemm2, tile, config, nl, off):
     w_bad = wd.gt(0).any(dim=1)
     torch.maximum(_L44_STATE["chk_wmax"], wd.max(), out=_L44_STATE["chk_wmax"])
 
-    def fin(g, w, e):
-        e = e.view(rows, 10).long()
-        return (g[e.clamp(min=0)].float() * (w.float() * (e >= 0)).unsqueeze(-1)).sum(1)
-
-    a = fin(gemm2, tw, e2p)
-    b = fin(ref[0] if isinstance(ref[0], torch.Tensor) else torch.from_dlpack(ref[0]), ref[1], ref[2])
+    a = _l44_fin(gemm2, tw, e2p, rows)
+    b, rv, rm = _l44_fin(ref[0] if isinstance(ref[0], torch.Tensor) else torch.from_dlpack(ref[0]), ref[1], ref[2], rows, ref=True)
     out_bad = (a != b).any(dim=1)
     act_f = torch.zeros(512, dtype=torch.int32, device=logits.device).index_add_(
         0, fid.reshape(-1), torch.ones(rows * 10, dtype=torch.int32, device=logits.device))[off:off + nl].gt(0).sum()
@@ -2327,7 +2368,36 @@ def _l44_check(kw, orig, logits, tids, tw, e2p, gemm2, tile, config, nl, off):
         0, rid.reshape(-1), torch.ones(rows * 10, dtype=torch.int32, device=logits.device))[off:off + nl].gt(0).sum()
     cnt += torch.stack([torch.ones((), dtype=torch.int64, device=logits.device), torch.full((), rows, dtype=torch.int64, device=logits.device),
                         ids_bad.sum(), w_bad.sum(), out_bad.sum(), (act_f != act_r).long()])
-    torch.maximum(_L44_STATE["chk_max"], (a - b).abs().max(), out=_L44_STATE["chk_max"])
+    _l44_chk_out(a, b, rv, rm, rows)
+
+
+def _l44_check_packed(kw, orig, tw, e2p, gemm2, tile, config):
+    """SGLANG_L44_D2_CHECK on the routed (packed ids) front: the stock routed call at the same tactic on the same
+    inputs; counts rows whose sorted weights or finalized outputs differ (ids are inside the packed words)."""
+    rows = tw.shape[0]
+    if "chk" not in _L44_STATE:
+        _L44_STATE["chk"] = torch.zeros(6, dtype=torch.int64, device=tw.device)
+        _L44_STATE["chk_max"] = torch.zeros((), dtype=torch.float32, device=tw.device)
+        _L44_STATE["chk_wmax"] = torch.zeros((), dtype=torch.float32, device=tw.device)
+        _L44_STATE["chk_l2"] = torch.zeros(2, dtype=torch.float64, device=tw.device)
+        _L44_STATE["chk_nf"] = torch.zeros(5, dtype=torch.int64, device=tw.device)
+        _L44_STATE["chk_first"] = torch.zeros(4, dtype=torch.int64, device=tw.device)
+        _l44_check_thread(tw.device)
+    _L44_PIN.append([tile, config])
+    try:
+        ref = orig(**kw)
+    finally:
+        _L44_PIN.pop()
+    as_t = lambda x: x if isinstance(x, torch.Tensor) else torch.from_dlpack(x)  # noqa: E731
+    rw = tw if ref[1] is None else as_t(ref[1])
+    wd = (tw.float().sort(dim=1).values - rw.float().view(rows, -1).sort(dim=1).values).abs()
+
+    a = _l44_fin(as_t(gemm2), tw, as_t(e2p), rows)
+    b, rv, rm = _l44_fin(as_t(ref[0]), rw, as_t(ref[2]), rows, ref=True)
+    one = torch.ones((), dtype=torch.int64, device=tw.device)
+    _L44_STATE["chk"] += torch.stack([one, one * rows, one * 0, wd.gt(0).any(dim=1).sum(), (a != b).any(dim=1).sum(), one * 0])
+    _l44_chk_out(a, b, rv, rm, rows)
+    torch.maximum(_L44_STATE["chk_wmax"], wd.max(), out=_L44_STATE["chk_wmax"])
 
 
 def _l44_front_moe(form, rows_set, tac, kw, src, orig):
@@ -2336,9 +2406,16 @@ def _l44_front_moe(form, rows_set, tac, kw, src, orig):
     rows = src.shape[0]
     nl, off = kw.get("local_num_experts"), kw.get("local_expert_offset", 0)
     fin = kw.get("do_finalize", True)
+    fx = 0
+    if packed:
+        from sglang.srt.layers.q38_dp import pack_gather as _pgx
+
+        fx = _pgx.FX_SPIN_NS if src.data_ptr() in _pgx.FX_PTRS else 0
     why = None
     if rows not in rows_set or rows not in tac:
         why = "rows"
+    elif fx and _L44_D2_CHECK:
+        why = "fx with the D2 check (it re-reads the routed ids)"
     elif not ((src.dtype == torch.int32 and tuple(src.shape) == (rows, 10)) if packed else
               (src.dtype == torch.bfloat16 and tuple(src.shape) == (rows, 512))):
         why = "input %s %s" % (src.dtype, tuple(src.shape))
@@ -2347,7 +2424,26 @@ def _l44_front_moe(form, rows_set, tac, kw, src, orig):
               and kw.get("per_token_scale") is None and kw["hidden_states"].dtype == torch.uint8
               and (not fin or kw.get("output") is not None)):
         why = "config"
-    elif torch.cuda.is_current_stream_capturing() and ("rlog", rows, tac[rows][0], nl, packed) not in _L44_STATE:
+    d3 = False
+    if packed and _D3_DEP and not fin:
+        from sglang.srt.layers.q38_dp import pack_gather as _pg
+
+        rk = _pg.RANKED.pop(src.data_ptr(), None)
+        if rk is not None:  # P': the pack ranked the picks; D3 builds its tables (no route front)
+            from sglang.srt.layers.moe.moe_runner import q38_d3_dep
+
+            if why is None and q38_d3_dep.ready_routed(kw, rows, nl):
+                gemm2, e2p = q38_d3_dep.run_routed(kw, rk[0], rk[2], rows, nl)
+                _l44_d2_count(rows, nl, off, 32, -1, form + " d3 route")
+                return [gemm2, rk[1], e2p]
+            _l44_ranked_drop(rk, rows, f"route not ready ({why})")
+    if why is None and _D3_DEP and not fin:
+        from sglang.srt.layers.moe.moe_runner import q38_d3_dep
+
+        rem = rows * 10
+        d3 = q38_d3_dep.ready(kw, rows, nl, min(nl, rem) + (rem - min(nl, rem)) // 32)
+    if why is None and torch.cuda.is_current_stream_capturing() and (
+            ("rlog", rows, 32 if d3 else tac[rows][0], nl, packed) + ((("fx", fx),) if fx else ())) not in _L44_STATE:
         why = "first use in capture"
     if why is not None:
         if why != "rows":
@@ -2358,8 +2454,8 @@ def _l44_front_moe(form, rows_set, tac, kw, src, orig):
 
     from sglang.srt.layers.moe.moe_runner.q38_fused_routing import _stock_runner
 
-    tile, config = tac[rows]
-    fn = _l44_route_logits_front(rows, tile, nl, packed)
+    tile, config = (32, -1) if d3 else tac[rows]  # D3 reads tile-32 tables (one tile = one virtual expert)
+    fn = _l44_route_logits_front(rows, tile, nl, packed, fx)
     if fn is None:
         return None
     dev = src.device
@@ -2384,6 +2480,20 @@ def _l44_front_moe(form, rows_set, tac, kw, src, orig):
         logits = src if not packed else torch.zeros((rows, 512), dtype=torch.bfloat16, device=dev)
         _L44_STATE[tkey] = (tab, tids, tw, md, e2p, out, logits)
     tab, tids, tw, md, e2p, out, dummy = _L44_STATE[tkey]
+    if d3:
+        import cuda.bindings.driver as cuda
+        import cutlass
+
+        z = cutlass.Int64(0)
+        fn(cutlass.Int64(src.data_ptr()), z, z, z, z, cutlass.Int64(tids.data_ptr()), cutlass.Int64(tw.data_ptr()),
+           cutlass.Int64(tab.data_ptr()), cutlass.Int32(off), cuda.CUstream(torch.cuda.current_stream().cuda_stream))
+        gemm2 = q38_d3_dep.run(kw, md, rows, nl)
+        _l44_d2_count(rows, nl, off, tile, config, form + " d3")
+        if _L44_D2_CHECK and packed:
+            _l44_check_packed(kw, orig, tw, e2p, gemm2, *tac[rows])
+        elif _L44_D2_CHECK:
+            _l44_check(kw, orig, src, tids, tw, e2p, gemm2, *tac[rows], nl, off)
+        return [gemm2, tw, e2p]
     mk = {k: v for k, v in kw.items() if k != "topk_ids"}
     mk.update(output=out, do_finalize=fin)
     if packed:
@@ -2430,6 +2540,8 @@ def _l44_front_moe(form, rows_set, tac, kw, src, orig):
         gemm2 = _l44_lowm(kw, md, _L44_STATE[wkey], gemm2, _L44_LOWM_TK[(tile, config)], wkey, form)
     if _L44_D2_CHECK and not packed:
         _l44_check(kw, orig, src, tids, tw, e2p, gemm2, tile, config, nl, off)
+    elif _L44_D2_CHECK:
+        _l44_check_packed(kw, orig, tw, e2p, gemm2, tile, config)
     return [gemm2, tw, e2p]
 
 
@@ -2612,12 +2724,33 @@ def _l44_d2_install():
         res = None
         if not args and isinstance(ids, torch.Tensor) and _L44_R_ROWS:
             res = _l44_front_moe("routed front", _L44_R_ROWS, _L44_R_TAC, kw, ids, orig_r)
+        if isinstance(ids, torch.Tensor):
+            from sglang.srt.layers.q38_dp import pack_gather as _pg
+
+            rk = _pg.RANKED.pop(ids.data_ptr(), None)
+            if rk is not None:
+                _l44_ranked_drop(rk, ids.shape[0], "not offered to the route front")
+            if ids.data_ptr() in _pg.FX_PTRS:
+                _pg.FX_PENDING[0] = None  # consumed: by the FX front (re-arms) or below
+            if res is None and ids.data_ptr() in _pg.FX_PTRS:
+                # MOED5 FX: no FX front took these ids; stock routing reads them, then they are re-armed for the next
+                # FX pack (an armed word left real would be read as the next layer's routing)
+                out = orig_r(*args, **kw)
+                ids.fill_(_pg._NZ_WORD)
+                _l44_not_taken(ids.shape[0], "FX ids re-armed after stock routing", "routed front")
+                return out
         return orig_r(*args, **kw) if res is None else res
 
     ffm.trtllm_fp4_block_scale_moe = trtllm_fp4_block_scale_moe
     ffm.trtllm_fp4_block_scale_routed_moe = trtllm_fp4_block_scale_routed_moe
     if _L44_D2_CHECK:
         _l44_pin_install()
+
+
+def _l44_ranked_drop(rk, rows, why):
+    """P': a ranked pack launch whose counts no D3 route call consumed; zero them for the next launch on that slot."""
+    rk[2].zero_()
+    _l44_not_taken(rows, "P' counts zeroed: " + why, "routed front")
 
 
 def _l44_not_taken(rows, why, form="route front"):
