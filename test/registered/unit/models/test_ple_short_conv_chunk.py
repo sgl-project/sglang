@@ -5,6 +5,7 @@ import unittest
 from types import SimpleNamespace
 from unittest.mock import patch
 
+import pytest
 import torch
 import torch.nn.functional as F
 
@@ -311,6 +312,100 @@ class TestPleShortConvIntegration(unittest.TestCase):
         self.assertEqual(calls, 0)
         self.assertTrue(torch.equal(_bits(got), _bits(ref)))
         self.assertTrue(torch.equal(_bits(state), _bits(state_ref)))
+
+
+class TestPlePrefillFold(unittest.TestCase):
+    """The Rubin PD prefill PLE fold: n-gram cummax unrolled and the weight scale as a scalar (CPU), and the conv
+    tail and gate chain kernels (CUDA)."""
+
+    def test_small_cummax_keeps_the_ngram_ids(self):
+        g = torch.Generator().manual_seed(5)
+        holder = SimpleNamespace(eos_token_id=7)
+        for rows, width in ((1, 1), (33, 3), (257, 8), (5, 9)):
+            tokens = torch.randint(0, 10, (rows, width), generator=g)
+            for n in (1, 2, 3):
+                with self.subTest(rows=rows, width=width, n=n):
+                    with patch.dict("os.environ", {"SGLANG_Q38_PLE_SMALL_CUMMAX": "0"}):
+                        want = model.Qwen4ExpNGramEmbedding._shift_right_ignore_eos(holder, tokens, n)
+                    with patch.dict("os.environ", {"SGLANG_Q38_PLE_SMALL_CUMMAX": "1"}):
+                        got = model.Qwen4ExpNGramEmbedding._shift_right_ignore_eos(holder, tokens, n)
+                    self.assertTrue(torch.equal(got, want))
+
+    def test_scale_scalar_is_the_tensor_product_and_default_off(self):
+        g = torch.Generator().manual_seed(6)
+        x = (torch.randn(4096, 64, generator=g) * 3).bfloat16()
+        for scale in (0.0625, 1.0, 0.33203125, 7.5):
+            embedding = SimpleNamespace(weight_scale=torch.tensor([scale], dtype=torch.bfloat16))
+            with patch.dict("os.environ", {"SGLANG_Q38_PLE_SCALE_SCALAR": "0"}):
+                self.assertIs(model._ple_scale(embedding), embedding.weight_scale)
+            with patch.dict("os.environ", {"SGLANG_Q38_PLE_SCALE_SCALAR": "1"}):
+                value = model._ple_scale(embedding)
+            self.assertIsInstance(value, float)
+            self.assertTrue(torch.equal(_bits(x * value), _bits(x * embedding.weight_scale)))
+
+    @pytest.mark.gpu
+    @unittest.skipUnless(torch.cuda.is_available(), "needs CUDA")
+    @torch.inference_mode()
+    def test_conv_tail_bits_match_conv_silu_and_k46_tail(self):
+        import triton
+
+        from sglang.srt.models import qwen4_exp_ple_fused as fused
+
+        dev, channels, ksize, dilation = torch.device("cuda"), 10240, 4, 3
+        state_len = (ksize - 1) * dilation
+        g = torch.Generator(device=dev).manual_seed(11)
+        for lens, total, valid_frac in (([4096], 4096, 1.0), ([2000, 151, 0, 900], 3200, 1.0),
+                                        ([1700, 33, 409], 2144, 0.97)):
+            with self.subTest(lens=lens, valid_frac=valid_frac):
+                tokens = sum(lens)
+                req = torch.cat([torch.full((n,), b, dtype=torch.int32) for b, n in enumerate(lens)]).to(dev)
+                off = torch.cat([torch.arange(n, dtype=torch.int32) for n in lens]).to(dev)
+                x = (torch.randn((tokens, channels), device=dev, generator=g) * 2).bfloat16()
+                state = (torch.randn((len(lens), channels, state_len), device=dev, generator=g) * 2).bfloat16()
+                weight = (torch.randn((channels, 1, ksize), device=dev, generator=g) * 0.5).bfloat16()
+                hidden = torch.randn((total, channels), device=dev, generator=g).bfloat16()
+                gated = torch.randn((tokens, channels), device=dev, generator=g).bfloat16()
+                valid = None if valid_frac >= 1 else torch.rand((tokens,), device=dev, generator=g) < valid_frac
+                want = torch.empty_like(hidden)
+                silu = F.silu(fused.fused_extend_conv(x, state, weight, req, off, dilation))
+                model._k46_ple_tail_kernel[(total, triton.cdiv(channels, 4096))](
+                    hidden, gated, silu, valid.view(torch.uint8) if valid is not None else hidden, want, tokens,
+                    N=channels, BLOCK=4096, HAS_VALID=valid is not None, num_warps=8,
+                )
+                got = torch.full_like(hidden, 7.0)
+                fused.fused_extend_conv_tail(x, state, weight, req, off, dilation, hidden, gated, valid, got)
+                self.assertTrue(torch.equal(_bits(got), _bits(want)))
+
+    @pytest.mark.gpu
+    @unittest.skipUnless(torch.cuda.is_available(), "needs CUDA")
+    @torch.inference_mode()
+    def test_gate_chain_norms_bitwise_and_gate_within_q2(self):
+        from sglang.kernels.ops.elementwise import qwen4_gate as qg
+        from sglang.kernels.ops.layernorm.grouped_gemma_rmsnorm import grouped_gemma_rmsnorm
+        from sglang.srt.models import qwen4_exp_ple_fused as fused
+
+        dev, group, hc, rows, eps = torch.device("cuda"), 2560, 4, 2048, 1e-6
+        if not qg.qwen4_gate_post_ready(dev):
+            self.skipTest("qwen4 gate post kernel not ready")
+        g = torch.Generator(device=dev).manual_seed(12)
+        key = (torch.randn((rows, hc * group), device=dev, generator=g) * 3).bfloat16()
+        query = (torch.randn((rows, hc * group), device=dev, generator=g) * 3).bfloat16()
+        value = torch.randn((rows, group), device=dev, generator=g).bfloat16()
+        wk, wq, wc = ((torch.randn(hc * group, device=dev, generator=g) * 0.1).bfloat16() for _ in range(3))
+        self.assertTrue(torch.equal(_bits(fused.gemma_norm_test(key, wk, eps)),
+                                    _bits(grouped_gemma_rmsnorm(key, wk, group, eps))))
+        kn = grouped_gemma_rmsnorm(key, wk, group, eps).view(rows, hc, group)
+        qn = grouped_gemma_rmsnorm(query, wq, group, eps).view(rows, hc, group)
+        gate = (kn * qn).sum(dim=-1, keepdim=True)
+        want_gv = qg.fused_qwen4_gate_post(gate, value)
+        want_x = grouped_gemma_rmsnorm(want_gv.flatten(-2), wc, group, eps)
+        divide = qg._POST_STATE["divide"]
+        gv, x = fused.fused_gate_chain(key, query, value, wk, wq, wc, eps, divide, *qg._post_consts(divide))
+        # Only the gate sum order differs from torch's reduce (Q2): a flipped gate changes one (row, stream) group.
+        flipped = (gv.view(rows, hc, group) != want_gv.view(rows, hc, group)).any(-1)
+        self.assertLessEqual(int(flipped.sum()), rows * hc // 1000 + 1)
+        same = ~flipped.unsqueeze(-1).expand(rows, hc, group).reshape(rows, hc * group)
+        self.assertTrue(torch.equal(_bits(x)[same], _bits(want_x)[same]))
 
 
 if __name__ == "__main__":

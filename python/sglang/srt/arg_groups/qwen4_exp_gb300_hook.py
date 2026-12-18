@@ -779,6 +779,13 @@ _RUBIN_PREFILL_DEFAULTS = {
     # K19 wide sampling of the measured PD prefill renders (a denser floor sample at stride 24 / 32; same
     # selected set), then the V2.1 prefill kernel stack shared with _TP1.
     "SGLANG_QSA_K19_WIDE_SAMPLING": "24,2048;32,2048",
+    # PLE layer of the measured PD prefill renders (the T server ran without them): conv + SiLU + K46 tail in one
+    # pass, the weight scale as a scalar, the 3-wide n-gram cummax unrolled (all bitwise), and the key / query norm,
+    # gate and conv norm in one kernel (gate sum order differs from torch's reduce, Q2).
+    "SGLANG_Q38_PLE_CONV_TAIL": "1",
+    "SGLANG_Q38_PLE_SCALE_SCALAR": "1",
+    "SGLANG_Q38_PLE_SMALL_CUMMAX": "1",
+    "SGLANG_Q38_PLE_GATE_CHAIN": "1",
     **_RUBIN_PREFILL_STACK,
 }
 

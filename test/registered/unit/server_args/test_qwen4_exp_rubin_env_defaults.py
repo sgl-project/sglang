@@ -201,6 +201,20 @@ class TestQwen4ExpRubinEnvDefaults(CustomTestCase):
                 env = _rubin_defaults(_server(4, max_running_requests))
                 self.assertFalse(set(stack) & set(env))
 
+    def test_pd_prefill_takes_the_ple_fold_and_t_does_not(self):
+        # The measured PD prefill renders served the PLE fold; the T c256 server and TEP decode ran without it.
+        fold = {
+            "SGLANG_Q38_PLE_CONV_TAIL": "1",
+            "SGLANG_Q38_PLE_SCALE_SCALAR": "1",
+            "SGLANG_Q38_PLE_SMALL_CUMMAX": "1",
+            "SGLANG_Q38_PLE_GATE_CHAIN": "1",
+        }
+        env = _rubin_defaults(_server(1, None, "prefill"))
+        self.assertEqual({k: env.get(k) for k in fold}, fold)
+        for cfg in (_server(1, 128), _server(4, 1), _server(1, 1, "decode"), _pd_server("decode")):
+            with self.subTest(layout=hook._rubin_layout(cfg)):
+                self.assertFalse(set(fold) & set(_rubin_defaults(cfg)))
+
     def test_rubin_tp1_decode_takes_the_compliant_c80_set(self):
         # The c80 1P7D decode worker (TP1, cap 1): its own set, not the aggregated _TP1 one.
         cfg = _server(1, 1, "decode")
