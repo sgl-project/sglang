@@ -232,6 +232,7 @@ from sglang.srt.runtime_context import (
     get_platform,
     get_spec,
 )
+from sglang.srt.scala import state as scala_state
 from sglang.srt.speculative.spec_info import SpeculativeAlgorithm
 from sglang.srt.utils import (
     BumpAllocator,
@@ -2827,16 +2828,32 @@ class DeepseekV2AttentionMLA(
         llama_4_scaling: Optional[torch.Tensor] = None,
         prev_topk_indices: Optional[torch.Tensor] = None,
     ):
-        s = self.forward_prepare(
-            positions=positions,
-            hidden_states=hidden_states,
-            forward_batch=forward_batch,
-            zero_allocator=zero_allocator,
-            input_on_attn_tp_slices=input_on_attn_tp_slices,
-            llama_4_scaling=llama_4_scaling,
-            prev_topk_indices=prev_topk_indices,
-        )
-        return self.forward_core(s)
+        if scala_state.get_runtime() is None:
+            s = self.forward_prepare(
+                positions=positions,
+                hidden_states=hidden_states,
+                forward_batch=forward_batch,
+                zero_allocator=zero_allocator,
+                input_on_attn_tp_slices=input_on_attn_tp_slices,
+                llama_4_scaling=llama_4_scaling,
+                prev_topk_indices=prev_topk_indices,
+            )
+            return self.forward_core(s)
+        # SCALA: one state consumer per layer, around every attention call the
+        # layer makes (chunked-prefix MHA calls RadixAttention more than once).
+        with scala_state.managed_state_consumer(
+            self.layer_id, decode=forward_batch.forward_mode.is_decode_or_idle()
+        ):
+            s = self.forward_prepare(
+                positions=positions,
+                hidden_states=hidden_states,
+                forward_batch=forward_batch,
+                zero_allocator=zero_allocator,
+                input_on_attn_tp_slices=input_on_attn_tp_slices,
+                llama_4_scaling=llama_4_scaling,
+                prev_topk_indices=prev_topk_indices,
+            )
+            return self.forward_core(s)
 
     def forward_prepare(
         self,

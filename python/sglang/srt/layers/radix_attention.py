@@ -43,6 +43,7 @@ from sglang.srt.model_executor.runner_utils.prefill_graph import (
     is_in_full_prefill_graph,
     is_in_prefill_graph_scope,
 )
+from sglang.srt.scala.state import get_runtime, has_managed_state_consumer
 
 if TYPE_CHECKING:
     from sglang.srt.layers.quantization.base_config import QuantizationConfig
@@ -164,6 +165,40 @@ class RadixAttention(nn.Module):
         positions: Optional[torch.Tensor] = None,
         **kwargs,
     ):
+        scala_runtime = get_runtime()
+        scala_decode = (
+            scala_runtime is not None and forward_batch.forward_mode.is_decode_or_idle()
+        )
+        owns_scala_state = (
+            scala_runtime is not None and not has_managed_state_consumer()
+        )
+        if owns_scala_state:
+            scala_runtime.begin_state_consumer(self.layer_id, decode=scala_decode)
+        output = self._forward_impl(
+            q,
+            k,
+            v,
+            forward_batch,
+            save_kv_cache,
+            key_value_num_tokens=key_value_num_tokens,
+            positions=positions,
+            **kwargs,
+        )
+        if owns_scala_state:
+            scala_runtime.end_state_consumer(self.layer_id, decode=scala_decode)
+        return output
+
+    def _forward_impl(
+        self,
+        q,
+        k,
+        v,
+        forward_batch: ForwardBatch,
+        save_kv_cache: bool = True,
+        key_value_num_tokens: Optional[int] = None,
+        positions: Optional[torch.Tensor] = None,
+        **kwargs,
+    ):
         if positions is not None:
             # Deferred: the fused-store module imports quantization, which imports this one.
             from sglang.srt.layers.attention.fused_set_kv_buffer import (
@@ -172,7 +207,8 @@ class RadixAttention(nn.Module):
             )
 
             if (
-                self.allow_fused_kv_store
+                get_runtime() is None
+                and self.allow_fused_kv_store
                 and self.rotary_emb.can_fuse_kv_store(self.head_dim)
                 and enable_fused_set_kv_buffer(forward_batch)
             ):

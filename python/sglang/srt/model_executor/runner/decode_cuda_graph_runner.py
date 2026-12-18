@@ -2147,6 +2147,10 @@ class DecodeCudaGraphRunner(BaseCudaGraphRunner):
                 )
             if shared_read_ends is SharedReadEnds.PRE_REPLAY:
                 self._publish_read_done(in_graph=False)
+            # SCALA enqueues the unit's transfer program here, after the batch is
+            # loaded and immediately before the single graph launch.
+            for pre_launch_hook in self.model_runner.pre_launch_hooks:
+                pre_launch_hook()
 
             output = self.backend.replay(self._replay_graph_key, forward_batch)
 

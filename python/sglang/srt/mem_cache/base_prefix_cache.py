@@ -126,6 +126,10 @@ class InsertParams:
     component_evicted_seqlens: dict[ComponentType, int] = dataclasses.field(
         default_factory=dict, kw_only=True
     )
+    # Host page owners of the key, one per key page (SCALA only).
+    scala_pages: Optional[Tuple[int, ...]] = dataclasses.field(
+        default=None, kw_only=True
+    )
     # The inserting request already inserted [0, here) (req.kv.cache_inserted_len);
     # only the nodes past it count a hit, so a request counts each node once.
     inserted_len: int = 0

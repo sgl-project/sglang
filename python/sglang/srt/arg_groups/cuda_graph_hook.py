@@ -526,6 +526,10 @@ def handle_cuda_graph_config(server_args: Any):
     cfg = resolving_view(server_args)
 
     parse_cuda_graph_config(server_args)
+    from sglang.srt.scala_server_args import configure_scala_cuda_graph
+
+    # Must sit between the parse (builds the lock set) and the cascade (honors it).
+    configure_scala_cuda_graph(server_args)
     apply_cuda_graph_compatibility(server_args)
     apply_deepep_adjustments(server_args)
     apply_cuda_graph_disaggregation_roles(server_args)

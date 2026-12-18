@@ -51,7 +51,7 @@ def _req(lora_id, finished=False):
 
 
 def _batch(*reqs):
-    return SimpleNamespace(reqs=list(reqs))
+    return SimpleNamespace(reqs=list(reqs), scala_decode_waits=False)
 
 
 def _lora_manager(slots):

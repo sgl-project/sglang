@@ -458,6 +458,10 @@ class NixlKVManager(StagingManagerMixin, CommonKVManager):
     enable_unified_memory: bool = False
     supported_versions = {0: (0, 0), 1: (1, 2)}
     wire_bodies = nixl_v1.BODIES
+    # Memory kind the state buffers are registered and read as; a manager whose
+    # recurrent state lives in host memory overrides it.
+    state_mem_kind: str = "VRAM"
+    transport_class: type[NixlTransport] = NixlTransport
 
     def __init__(
         self,
@@ -1901,6 +1905,11 @@ class NixlKVManager(StagingManagerMixin, CommonKVManager):
                 # Settle first; NIXL 1.3.0 undoes a reload when an old handle fails.
                 # room_transfer_infos survives the sender's clear() of this room.
                 self._reload_invalidated_peers(room_transfer_infos or {})
+            finally:
+                self._finish_transfer(kv_chunk)
+
+    def _finish_transfer(self, kv_chunk: TransferKVChunk) -> None:
+        """Runs once per dequeue of a chunk, also when the chunk was put back on the queue."""
 
     def init_engine(self):
         backend = envs.SGLANG_DISAGGREGATION_NIXL_BACKEND.get()
@@ -1951,7 +1960,7 @@ class NixlKVManager(StagingManagerMixin, CommonKVManager):
                         self.kv_args.engine_rank,
                         device_list,
                     )
-        self.transport = NixlTransport.create(
+        self.transport = self.transport_class.create(
             backend=backend,
             backend_params=backend_params,
             num_threads=num_threads,
@@ -1978,6 +1987,9 @@ class NixlKVManager(StagingManagerMixin, CommonKVManager):
             kv_mem_kinds=self.kv_args.kv_data_mem_kinds,
             gpu_id=self.kv_args.gpu_id,
         )
+        if self.state_mem_kind == "DRAM":
+            for state_keys in self._local_keys.state:
+                devices.update(dict.fromkeys(state_keys, -1))
         self.transport.register_all(
             [
                 Registration(key=key, ptr=ptr, length=lens[key], device=devices[key])
@@ -1985,6 +1997,15 @@ class NixlKVManager(StagingManagerMixin, CommonKVManager):
                 # A zero-pointer state tensor stays unregistered; nothing writes it.
                 if ptr != 0 or key.kind != BufferKind.STATE
             ]
+        )
+
+    def _peer_buffer_devices(
+        self, decode_kv_args: KVArgsRegisterInfo, keys: BufferKeys
+    ) -> Dict[BufferKey, int]:
+        return _buffer_devices(
+            keys=keys,
+            kv_mem_kinds=decode_kv_args.dst_kv_mem_kinds,
+            gpu_id=decode_kv_args.gpu_id,
         )
 
     def _import_peer(self, decode_kv_args: KVArgsRegisterInfo) -> PeerBuffers:
@@ -1996,11 +2017,7 @@ class NixlKVManager(StagingManagerMixin, CommonKVManager):
         )
         keys = BufferKeys.for_buffers(*ptrs)
         bases = dict(keys.pair(*ptrs))
-        devices = _buffer_devices(
-            keys=keys,
-            kv_mem_kinds=decode_kv_args.dst_kv_mem_kinds,
-            gpu_id=decode_kv_args.gpu_id,
-        )
+        devices = self._peer_buffer_devices(decode_kv_args, keys)
         if decode_kv_args.staging_base_ptr:
             bases[PEER_STAGING_KEY] = decode_kv_args.staging_base_ptr
             devices[PEER_STAGING_KEY] = decode_kv_args.gpu_id
@@ -3627,6 +3644,11 @@ class NixlKVManager(StagingManagerMixin, CommonKVManager):
             info.dst_port for info in self.transfer_infos[room].values()
         )
         shard_idx = session_port_sum % len(self.transfer_queues)
+        self._enqueue_transfer_chunk(kv_chunk, shard_idx)
+
+    def _enqueue_transfer_chunk(
+        self, kv_chunk: TransferKVChunk, shard_idx: int
+    ) -> None:
         self.transfer_queues[shard_idx].put(kv_chunk)
 
     def _handle_abort_notification(self, msg: List[bytes]) -> bool:

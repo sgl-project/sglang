@@ -1160,6 +1160,7 @@ class TestPrefillAdder(CustomTestCase):
             size_swa=size_swa,
         )
         self.mock_token_allocator.mock_add_spec(SWATokenToKVPoolAllocator)
+        self.mock_token_allocator.scala_ledger = None
         self.mock_token_allocator.pools_share_memory = False
         self.mock_token_allocator.has_window_pool = True
         self.mock_token_allocator.swa_req_ring = ring

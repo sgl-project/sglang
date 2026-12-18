@@ -17,6 +17,7 @@ from sglang.srt.managers.io_struct import (
     SetInternalStateReqOutput,
 )
 from sglang.srt.managers.scheduler_components.memory_usage import build_memory_usage
+from sglang.srt.mem_cache.allocator.base import scala_ledger_of
 from sglang.srt.runtime_context import get_context, get_exec, get_lora, get_parallel
 from sglang.srt.server_args import compute_world_size, redact_server_args_secrets
 from sglang.srt.utils.msgspec_utils import msgspec_to_builtins
@@ -62,6 +63,7 @@ class SchedulerInternalStateController:
             self._add_step_times,
             self._add_rust_server,
             self._add_env_vars,
+            self._add_scala,
         ):
             contribute(state)
         # A bound signal handler is not msgpack-serializable, and no reader
@@ -180,6 +182,21 @@ class SchedulerInternalStateController:
     def _add_env_vars(self, state: Dict[str, Any]) -> None:
         if envs.SGLANG_EXPOSE_OWN_ENV_VARS.get():
             state["env_vars"] = exportable_env_vars()
+
+    def _add_scala(self, state: Dict[str, Any]) -> None:
+        scheduler = self.scheduler
+        ledger = scala_ledger_of(scheduler.token_to_kv_pool_allocator)
+        if ledger is None:
+            return
+        scala_runtime = scheduler.tp_worker.model_runner.scala_runtime
+        if scala_runtime is None:
+            return
+        state["scala_transfer_stats"] = scala_runtime.stats.to_dict()
+        state["scala_arena_state"] = scala_runtime.arena_state.cpu().tolist()
+        state["scala_membership_stats"] = {
+            "snapshots": ledger.snapshots,
+            "page_rebuilds": ledger.page_rebuilds,
+        }
 
     # ------------------------------------------------------------------ update
 

@@ -1,0 +1,116 @@
+---
+title: "SCALA"
+metatags:
+    description: "Stream KV and recurrent state through reusable GPU layer buffers, keep selected Kimi layers resident, and configure NIXL disaggregation."
+---
+
+Use SCALA when context state limits how many tokens or concurrent requests
+you can fit in GPU memory. SCALA stores KV and recurrent state in pinned host
+memory and streams it through reusable GPU layer buffers on each forward pass.
+This saves GPU memory (HBM) at the cost of host memory and transfer bandwidth.
+Model weights stay on the GPU. SCALA is off by default.
+
+## Serving
+
+Use NVIDIA GPUs with the CUDA 12.8 or newer toolkit and compiler for the JIT
+transfer kernels. Reserve enough pinned host memory for all streamed layers.
+Use paged KV (`--page-size` greater than 1) and one pipeline stage. SCALA
+doesn't support speculative decoding, LoRA or external KV cache backends.
+
+For a single GPU, set `MODEL_PATH` to a local dense Qwen3 checkpoint and run:
+
+```bash
+python3 -m sglang.launch_server --model-path "$MODEL_PATH" \
+  --enable-scala --page-size 64 --chunked-prefill-size 4096 \
+  --max-running-requests 4
+```
+
+With this configuration, SCALA captures full decode CUDA graphs for batch
+sizes 1 through 4 without padding. Set `--max-running-requests` to your
+concurrency limit so SCALA can capture every required size. Let SCALA size
+the breakable prefill graphs to cover the entire chunk. If you disable
+chunking, capture must cover `--max-prefill-tokens` instead.
+
+### Supported models
+
+| Model | Tensor parallelism (TP) and [decode context parallelism (DCP)](/docs/advanced_features/dcp) |
+| --- | --- |
+| Dense Qwen3 and Qwen3.8-27B | TP1, DCP1 |
+| Kimi Linear 48B-A3B | DCP1, or TP2 with DCP2 |
+| Kimi K3 | DCP1, TP8 with DCP8, or TP16 with DCP2 or DCP16 |
+
+For Qwen3.8-27B and both Kimi models, use
+`--mamba-radix-cache-strategy extra_buffer` for prefix caching.
+With DCP greater than 1, Kimi uses eager prefill and full decode graphs.
+
+### Memory sizing
+
+Increasing `--max-total-tokens` increases host storage and can enlarge GPU
+layer buffers. To check GPU memory for context state, read
+`scala_transfer_stats.device_bytes` in `/server_info`. This includes resident
+state, streamed layer buffers and control words, but excludes weights,
+allocator metadata, graph buffers and workspaces.
+
+Qwen3.8-27B streams 48 Gated DeltaNet (GDN) layers through six buffers and
+16 grouped-query attention (GQA) layers through two. For `M` Mamba slots,
+each GDN buffer holds `M + 1` rows of 61,440 BF16 convolution bytes and
+3,145,728 FP32 temporal bytes each. Compared with two GDN buffers, budget
+`4 * (M + 1) * 3,207,168 + 16` extra bytes including control words
+(about 257 MiB at 20 slots).
+
+## Resident layers
+
+On Kimi, trade spare HBM for fewer transfers by adding
+`--scala-resident-layers` to a launch with `--enable-scala`. Pass unique,
+zero-based global layer IDs, not a count or an index within a layer type.
+You can mix KDA and MLA IDs. Placement stays fixed until restart.
+Omit the flag to stream all layers. Residency doesn't support ReplaySSM.
+
+| Model | Global IDs | MLA IDs | KDA IDs |
+| --- | --- | --- | --- |
+| Kimi Linear 48B-A3B | 0 through 26 | `3 7 11 15 19 23 26` | All other IDs |
+| Kimi K3 | 0 through 92 | Every fourth ID from 3 through 91, plus 92 | All other IDs |
+
+For example, add `--scala-resident-layers 1 4 6 9 12 14 17 20 22 25` to
+keep ten Kimi Linear KDA layers resident. The other ten KDA layers and
+all seven MLA layers stream.
+
+- **KDA:** Each resident layer keeps its complete recurrent pool in HBM,
+  including cached and checkpoint slots. Streaming any KDA layers requires
+  two additional layer buffers. At fixed capacity, keeping 19 of 20 layers
+  resident therefore costs more HBM than keeping all 20 resident.
+- **MLA:** Each resident layer keeps its token pages in a dedicated HBM
+  buffer without a host copy. Only streamed layers share the remaining
+  buffers. `SGLANG_SCALA_MLA_ARENA_COUNT` defaults to 2. Set it to 1 if
+  only one MLA layer streams. To keep every MLA layer resident, list its
+  IDs instead of increasing the buffer count.
+
+For Kimi K3, `--scala-resident-layers 3 11 19 27 35 43 51 59 67 75 83 91`
+keeps half the MLA layers resident and streams all KDA layers.
+
+## Disaggregated serving
+
+SCALA supports experimental [prefill and decode disaggregation](/docs/advanced_features/pd_disaggregation)
+with NIXL. Install NIXL on both servers. Use the same checkpoint, compatible
+page layouts and matching attention TP. Follow the linked guide to start
+the SGLang router. You don't need Dynamo.
+
+1. On the SCALA prefill server, add `--disaggregation-mode prefill --disaggregation-transfer-backend nixl`.
+2. On the native decode server, add `--disaggregation-mode decode --disaggregation-transfer-backend nixl` without `--enable-scala`.
+
+Stream all layers on the SCALA side. Don't enable HBM transfer staging,
+KV checksums or FP4-MX KV transfer. NIXL transfers each chunk across all
+layers, not one layer at a time.
+
+| Prefill DCP | Decode DCP | Transfer path |
+| --- | --- | --- |
+| 1 | 1 | Copy pages directly from host memory. |
+| 1 | N greater than 1 | For MLA or hybrid MLA, gather token rows in pinned host buffers for each decode rank. |
+| N greater than 1 | Same N | Copy physical pages directly between matching ranks. |
+
+Other DCP combinations, including a return from multiple ranks to one,
+aren't supported. The model restrictions above still apply.
+
+If you also enable SCALA on the decoder, add `--disable-radix-cache`,
+use CPU tensor retraction backups (the SCALA default) and leave decode
+KV cache offload disabled.

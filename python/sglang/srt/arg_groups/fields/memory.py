@@ -6,6 +6,7 @@ import json
 from typing import (
     Any,
     Dict,
+    List,
     Optional,
 )
 
@@ -101,6 +102,28 @@ class Memory(msgspec.Struct):
     radix_cache_backend: A[
         Optional[str],
         "Name of a radix-cache backend previously registered via register_radix_cache_backend. Omit this flag to use the built-in default cache selection chain.",
+    ] = None
+    enable_scala: A[
+        bool,
+        "Enable SCALA: canonical KV/recurrent state in pinned host memory streamed "
+        "through bounded HBM arenas (Qwen3 dense, Qwen3.8-27B, Kimi-Linear-48B).",
+    ] = False
+    scala_resident_layers: A[
+        Optional[List[int]],
+        Arg(
+            help="Keep selected Kimi layers' state in HBM under SCALA. A KDA ID keeps that "
+            "layer's complete native state pool resident, including checkpoints; an MLA ID "
+            "gives that layer its own native HBM arena (no canonical DRAM copy, no "
+            "transfers) while the other MLA layers stream through the shared arenas. "
+            "Requires --enable-scala. IDs are zero-based global model-layer IDs, not KDA "
+            "ordinals. Kimi Linear 48B-A3B: Valid KDA IDs: 0 1 2 4 5 6 8 9 10 12 13 14 16 17 "
+            "18 20 21 22 24 25; Valid MLA IDs: 3 7 11 15 19 23 26 (Kimi K3: MLA IDs 3 7 ... "
+            "91 92, KDA the rest). Example: --enable-scala --scala-resident-layers 1 4 6 9 12 "
+            "14 17 20 22 25. Omit to stream everything; list all KDA IDs to keep all KDA "
+            "resident, all MLA IDs to keep all MLA pages resident. Other models are not "
+            "supported by this option.",
+            nargs="+",
+        ),
     ] = None
 
     # -------------------------------------------------------------------------

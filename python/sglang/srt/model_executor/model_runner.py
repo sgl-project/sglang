@@ -153,7 +153,7 @@ from sglang.srt.mem_cache.allocator import BaseTokenToKVPoolAllocator
 from sglang.srt.mem_cache.kv.alloc.runner_ids import RunnerIds
 from sglang.srt.mem_cache.kv.decl import STATE_PART
 from sglang.srt.mem_cache.kv_cache_configurator import (
-    KVCacheConfigurator,
+    get_kv_cache_configurator_class,
 )
 from sglang.srt.mem_cache.kv_weight_version_tracker import KvWeightVersionRecord
 from sglang.srt.mem_cache.memory_pool import ReqToTokenPool
@@ -390,6 +390,10 @@ class ModelRunner:
     # Unlimited-OCR v2 only; see maybe_init_uocr_greedy_graph.
     uocr_greedy_graph: Optional[UocrGreedyGraph] = None
     canary_manager: Optional[CanaryManager] = None
+    # SCALA is off until _init_scala_runtime installs an engine. Class-level
+    # defaults, so a runner built without __init__ reads the disabled values.
+    scala_runtime = None
+    pre_launch_hooks = ()
 
     @property
     def sampling_observer(self) -> Optional[SamplingObserver]:
@@ -486,6 +490,8 @@ class ModelRunner:
         self.capture_head_hooks = []
         # A DecodeCudaGraphRunner subclass a megakernel runtime installs for its graphs.
         self.decode_graph_runner_cls = None
+        # Called as hook() right before the first decode graph launch of a forward.
+        self.pre_launch_hooks = []
         self.page_size = get_schedule().page_size
         self.req_to_token_pool = req_to_token_pool
         # Set with req_to_token_pool by alloc_memory_pool; a draft runner's is the
@@ -810,7 +816,7 @@ class ModelRunner:
         # the one a draft scope reports; the pool is allocated outside any scope,
         # so the PP width comes from the runner's own group.
         own_state = megakernel_state(self.model)
-        self.kv_cache_configurator = KVCacheConfigurator(
+        self.kv_cache_configurator = get_kv_cache_configurator_class(self.server_args)(
             device=self.device,
             gpu_id=self.gpu_id,
             attn_dp_size=get_parallel().attn_dp_size,
@@ -1217,11 +1223,32 @@ class ModelRunner:
         self.fused_sparse_kv_manager = None
         self.token_to_kv_pool_allocator = result.token_to_kv_pool_allocator
         self.memory_pool_config = result.memory_pool_config
+        self._init_scala_runtime()
         if self.is_hybrid_swa:
             self.full_max_total_num_tokens = result.full_max_total_num_tokens
             self.swa_max_total_num_tokens = result.swa_max_total_num_tokens
 
         self._init_post_memory_pool_components()
+
+    def _init_scala_runtime(self) -> None:
+        if not self.server_args.enable_scala:
+            return
+        from sglang.srt.scala.build import build_scala_engine
+        from sglang.srt.scala.state import install_runtime
+
+        self.scala_runtime = build_scala_engine(
+            hf_config=self.model_config.hf_config,
+            token_to_kv_pool=self.token_to_kv_pool,
+            req_to_token_pool=self.req_to_token_pool,
+            ledger=self.token_to_kv_pool_allocator.scala_ledger,
+            capture_batch_sizes=get_batch_sizes_to_capture(
+                self, self.decode_num_tokens_per_req()
+            )[0],
+            max_running_requests=self.max_running_requests,
+        )
+        self.capture_tail_hooks.append(self.scala_runtime.finish_decode_graph_capture)
+        self.pre_launch_hooks.append(self.scala_runtime.launch_unit)
+        install_runtime(self.scala_runtime)
 
     def _init_post_memory_pool_components(self):
         """Post-pool component wiring, split out of alloc_memory_pool so forks
@@ -2277,7 +2304,13 @@ class ModelRunner:
             ) as recorder_outputs,
             get_forward().scoped(forward_batch=forward_batch),
         ):
-            output = self._forward_raw(forward_batch, pp_proxy_tensors)
+            scala_runtime = self.scala_runtime
+            if scala_runtime is None:
+                output = self._forward_raw(forward_batch, pp_proxy_tensors)
+            else:
+                # One SCALA unit per forward: aborted if it raises, else finished.
+                with scala_runtime.unit_scope():
+                    output = self._forward_raw(forward_batch, pp_proxy_tensors)
             if self.enable_elastic_ep:
                 output = self._maybe_rebalance_after_rank_fault(
                     output, forward_batch, pp_proxy_tensors
@@ -2424,6 +2457,9 @@ class ModelRunner:
                 forward_batch=forward_batch,
             )
         with ctx_mgr:
+            # SCALA begins its unit at the dispatch point taken below, where it
+            # can still refuse a batch that will not replay the graph it needs.
+            scala_runtime = self.scala_runtime
             mode_check = (
                 forward_batch.forward_mode.is_cpu_graph
                 if self.device == "cpu"
@@ -2452,6 +2488,12 @@ class ModelRunner:
 
             # Replay cuda graph if applicable
             if can_run_graph:
+                if scala_runtime is not None:
+                    scala_runtime.begin_unit_checked(
+                        forward_batch,
+                        decode_can_run_graph=True,
+                        prefill_can_run_graph=False,
+                    )
                 ret = self.decode_cuda_graph_runner.execute(
                     forward_batch,
                     pp_proxy_tensors=pp_proxy_tensors,
@@ -2491,6 +2533,12 @@ class ModelRunner:
                     if forward_batch.forward_mode.is_target_verify()
                     else "extend"
                 )
+                if scala_runtime is not None:
+                    scala_runtime.begin_unit_checked(
+                        forward_batch,
+                        decode_can_run_graph=False,
+                        prefill_can_run_graph=True,
+                    )
                 # TODO: the timing here is too broad -- it also includes
                 # load_batch time. Move it into the prefill cuda graph runner
                 # to capture only the model.forward part.
@@ -2500,6 +2548,12 @@ class ModelRunner:
                     )
                 can_run_graph = True
             else:
+                if scala_runtime is not None:
+                    scala_runtime.begin_unit_checked(
+                        forward_batch,
+                        decode_can_run_graph=False,
+                        prefill_can_run_graph=False,
+                    )
                 # Eager: decode / extend / idle dispatched inside the runner.
                 ret = self.eager_runner.execute(
                     forward_batch, pp_proxy_tensors=pp_proxy_tensors

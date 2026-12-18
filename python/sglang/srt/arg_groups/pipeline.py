@@ -447,5 +447,13 @@ def run_resolution_pipeline(server_args: Any) -> None:
     from sglang.srt.arg_groups.validation_hook import validate_training_free_loop
 
     run_hook(validate_training_free_loop, server_args)
+    from sglang.srt.scala_server_args import (
+        apply_scala_prefill_buckets,
+        validate_scala_final_configuration,
+    )
+
+    # Bare calls: a plugin must not be able to replace the final validation.
+    apply_scala_prefill_buckets(server_args)
+    validate_scala_final_configuration(server_args)
 
     server_args._resolution_finished = True

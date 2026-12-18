@@ -562,6 +562,11 @@ class Envs:
     # capture steady-state full-admission decode steps instead of the ramp-up.
     SGLANG_PROFILE_BY_STAGE_DECODE_MIN_BS = EnvInt(0)
     SGLANG_ENABLE_NVTX_SCHEDULER = EnvBool(False)
+    # NVTX range per SCALA unit build; cudaProfilerStart at the first decode unit.
+    SGLANG_SCALA_ARENA_COUNT = EnvInt(2)
+    SGLANG_SCALA_MLA_ARENA_COUNT = EnvInt(2)
+    SGLANG_SCALA_PROFILE_NVTX = EnvBool(False)
+    SGLANG_SCALA_PROFILE_STOP_AFTER_UNITS = EnvInt(0)
     SGLANG_ENABLE_NVTX_OPERATIONS = EnvBool(False)
     SGLANG_ENABLE_NVTX_FORWARD = EnvBool(False)
     SGLANG_RECORD_STEP_TIME = EnvBool(False)

@@ -1281,6 +1281,14 @@ def get_kv_class(
             NixlKVSender,
         )
 
+        if class_type == KVClassType.MANAGER:
+            from sglang.srt.runtime_context import get_memory
+
+            if get_memory().enable_scala:
+                from sglang.srt.scala.nixl import ScalaNixlKVManager
+
+                return ScalaNixlKVManager
+
         class_mapping = {
             KVClassType.MANAGER: NixlKVManager,
             KVClassType.SENDER: NixlKVSender,

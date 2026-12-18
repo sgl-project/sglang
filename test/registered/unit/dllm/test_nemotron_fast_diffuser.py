@@ -788,6 +788,7 @@ class TestNemotronFastDiffuser(CustomTestCase):
                         queue_sched = SimpleNamespace(
                             **{
                                 **sched_stub.__dict__,
+                                "scala_prefill_graph": None,
                                 "enable_priority_scheduling": False,
                                 "abort_on_priority_when_disabled": False,
                                 "max_queued_requests": 1,

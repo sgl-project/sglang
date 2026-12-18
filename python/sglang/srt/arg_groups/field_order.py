@@ -614,5 +614,7 @@ POSITIONAL_FIELD_ORDER = (
     "mm_preprocessing_device",
     "_allow_legacy_dspine",
     "metrics_server_port",
+    "enable_scala",
+    "scala_resident_layers",
 )
 # fmt: on
