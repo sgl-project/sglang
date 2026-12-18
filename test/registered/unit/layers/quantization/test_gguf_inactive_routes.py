@@ -9,7 +9,10 @@ import torch
 from gguf import GGMLQuantizationType, dequantize, quantize
 
 from sglang.srt.layers.moe.moe_runner.base import MoeRunnerConfig
-from sglang.srt.layers.moe.token_dispatcher.standard import StandardDispatcher
+from sglang.srt.layers.moe.token_dispatcher.standard import (
+    StandardDispatcher,
+    StandardDispatchOutput,
+)
 from sglang.srt.layers.moe.topk import StandardTopKOutput, TopK
 from sglang.srt.layers.moe.utils import MoeA2ABackend, MoeRunnerBackend
 from sglang.srt.layers.quantization import gguf as gguf_runtime
@@ -108,6 +111,9 @@ class TestGgufInactiveRoutes(CustomTestCase):
                 layer.weight_loader(
                     layer.w2_qweight_type, qtype, "qweight_type", "w2", 0
                 )
+                layer.weight_loader(
+                    layer.w13_qweight_type, qtype, "qweight_type", "w1", 0
+                )
                 w13, w2 = layer.w13_qweight, layer.w2_qweight
 
                 def load(expert, gate_weight, up_weight, down_weight):
@@ -126,6 +132,23 @@ class TestGgufInactiveRoutes(CustomTestCase):
                 live = (w13.detach(), w2.detach())
                 for param in (w13, w2):
                     self.assertFalse(param.data_container or param.expert_data_map)
+                if size == 1 or first == last:
+                    hidden = torch.zeros((1, 32), dtype=torch.float16, device="cuda")
+                    ids = torch.zeros((1, 1), dtype=torch.int32, device="cuda")
+                    routes = StandardTopKOutput(
+                        torch.ones_like(ids, dtype=torch.float32), ids, None
+                    )
+                    dispatched = StandardDispatchOutput(hidden, None, routes)
+                    with patch.object(
+                        gguf_runtime,
+                        "select_gguf_moe",
+                        side_effect=AssertionError("selected in forward"),
+                    ):
+                        output = layer.quant_method.apply(
+                            layer, dispatched
+                        ).hidden_states
+                    if first == last:
+                        torch.testing.assert_close(output, hidden)
                 with self.assertRaisesRegex(ValueError, "expected"):
                     layer.weight_loader(w2, ~down[1, :, :36], "qweight", "w2", 1)
                 for old, expected in zip(live, (expected13, expected2)):
@@ -147,6 +170,63 @@ class TestGgufInactiveRoutes(CustomTestCase):
             hidden, gate_up, down, weights, ids, qtype, qtype, "silu"
         )
         torch.testing.assert_close(output, torch.zeros_like(hidden))
+
+    @torch.inference_mode()
+    def test_uneven_q2_k_tp_prefill(self):
+        # Q2_K has 256 channels per block. TP2 splits three blocks as one and two.
+        rng = np.random.default_rng(42)
+        q8, q2 = GGMLQuantizationType.Q8_0, GGMLQuantizationType.Q2_K
+        packed_up = quantize(rng.normal(0, 0.04, (2, 1536, 256)).astype(np.float32), q8)
+        # The GGUF Python library decodes Q2_K. Construct finite packed blocks
+        # with distinct payloads and FP16 super-block scales for its reference.
+        blocks = rng.integers(0, 256, (2, 256, 3, 84), dtype=np.uint8)
+        blocks[..., -4:] = np.array([0.003, 0.004], dtype=np.float16).view(np.uint8)
+        packed_down = blocks.reshape(2, 256, -1)
+        dense_up, dense_down = (
+            torch.from_numpy(dequantize(w, qt)).cuda()
+            for w, qt in ((packed_up, q8), (packed_down, q2))
+        )
+        gate, up = torch.from_numpy(packed_up).cuda().chunk(2, dim=1)
+        down = torch.from_numpy(blocks).cuda()
+        x = torch.from_numpy(rng.normal(0, 0.4, (80, 256)).astype(np.float16)).cuda()
+        ids = torch.arange(2, device="cuda", dtype=torch.int32)[:, None].repeat(1, 80).T
+        mix = torch.tensor([0.375, 0.625], device="cuda").expand_as(ids).contiguous()
+        reference = torch.zeros_like(x, dtype=torch.float32)
+        for expert in range(2):
+            g, u = (x.float() @ dense_up[expert].T).chunk(2, dim=-1)
+            reference += (
+                (torch.nn.functional.silu(g) * u)
+                @ dense_down[expert].T
+                * mix[:, expert, None]
+            )
+
+        native_mmq = gguf_runtime.ggml_moe_a8
+
+        def checked_mmq(inp, weight, *args):
+            if args[3] == q2:
+                self.assertEqual(inp.size(1), 512)
+                self.assertEqual(weight.size(-1), 2 * 84)
+            return native_mmq(inp, weight, *args)
+
+        combined = torch.zeros_like(reference)
+        for first, last in ((0, 1), (1, 3)):
+            rows = slice(first * 256, last * 256)
+            w13 = torch.cat((gate[:, rows], up[:, rows]), dim=1)
+            w2 = down[:, :, first:last].flatten(-2).contiguous()
+            with patch.object(
+                gguf_runtime, "ggml_moe_a8", side_effect=checked_mmq
+            ) as mmq:
+                combined += fused_moe_gguf(x, w13, w2, mix, ids, q8, q2, "silu").float()
+                self.assertEqual(mmq.call_count, 2)
+                passed_w2 = mmq.call_args.args[1]
+                if first == 0:
+                    torch.testing.assert_close(passed_w2[:, :, :84], w2)
+                    self.assertEqual(passed_w2[:, :, 84:].count_nonzero().item(), 0)
+                else:
+                    self.assertIs(passed_w2, w2)
+        self.assertLess(
+            ((combined - reference).norm() / reference.norm()).item(), 0.035
+        )
 
     def test_qwen3_cuda_routing_preserves_normalization(self):
         """GGUF must honor the model's selected-expert normalization on CUDA."""
