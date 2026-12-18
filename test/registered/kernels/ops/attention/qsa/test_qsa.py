@@ -31,6 +31,7 @@ from sglang.srt.layers.attention.qsa.sparse_attn import (
     qwen_sparse_fa2_cu_seqlens_triton,
     qwen_sparse_kv_extraction_compact_triton,
     sparse_gqa_fwd_interface_triton_ck,
+    sparse_gqa_packed_decode_triton,
     sparse_gqa_paged_prefill_triton,
 )
 from sglang.srt.layers.attention.qwen_sparse_attn_backend import (
@@ -48,6 +49,41 @@ COMPRESS_RATIO = 4
 TOKEN_TOPK = 2048
 BLOCK_TOPK = TOKEN_TOPK // COMPRESS_RATIO
 FINAL_TOPK = TOKEN_TOPK + COMPRESS_RATIO - 1
+
+
+def test_qsa_packed_decode_triton_matches_reference():
+    if not torch.cuda.is_available():
+        pytest.skip("CUDA required for the Triton decode kernel")
+
+    torch.manual_seed(11)
+    device = torch.device("cuda")
+    batch, num_q_heads, num_kv_heads, head_dim, topk = 2, 8, 2, 128, 64
+    q = torch.randn(batch, num_q_heads, head_dim, dtype=torch.bfloat16, device=device)
+    k = torch.randn(
+        batch * topk, num_kv_heads, head_dim, dtype=torch.bfloat16, device=device
+    )
+    v = torch.randn_like(k)
+    valid_counts = torch.tensor([37, 64], dtype=torch.int32, device=device)
+    relative = torch.arange(topk, dtype=torch.int32, device=device).expand(batch, -1)
+    indices = relative.masked_fill(relative >= valid_counts[:, None], -1).contiguous()
+    cu_q = torch.arange(batch + 1, dtype=torch.int32, device=device)
+    cu_k = torch.arange(0, batch * topk + 1, topk, dtype=torch.int32, device=device)
+    scale = head_dim**-0.5
+
+    actual = sparse_gqa_packed_decode_triton(
+        q, k, v, indices, cu_q, cu_k, valid_counts, scale
+    ).float()
+
+    qh = q.view(batch, num_kv_heads, num_q_heads // num_kv_heads, head_dim).float()
+    kh = k.view(batch, topk, num_kv_heads, head_dim).float()
+    vh = v.view(batch, topk, num_kv_heads, head_dim).float()
+    scores = torch.einsum("bhgd,bkhd->bhgk", qh, kh) * scale
+    mask = relative[:, None, None, :] >= valid_counts[:, None, None, None]
+    scores = scores.masked_fill(mask, float("-inf"))
+    weights = torch.softmax(scores, dim=-1)
+    expected = torch.einsum("bhgk,bkhd->bhgd", weights, vh)
+    expected = expected.reshape(batch, num_q_heads, head_dim)
+    torch.testing.assert_close(actual, expected, atol=2e-2, rtol=2e-2)
 
 
 def test_qsa_chunk_prefill_accepts_fp8_cached_prefix():
