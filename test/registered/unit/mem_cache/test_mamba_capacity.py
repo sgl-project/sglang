@@ -253,7 +253,8 @@ class TestMambaCapacity(unittest.TestCase):
         with patch(
             "sglang.srt.disaggregation.decode.get_disagg",
             return_value=SimpleNamespace(
-                disaggregation_decode_host_receive_threshold=1
+                disaggregation_decode_host_receive_threshold=1,
+                disaggregation_decode_enable_radix_cache=False,
             ),
         ):
             self.assertEqual(

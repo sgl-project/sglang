@@ -1517,15 +1517,10 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
         self, dst: ReqList, rids_to_check: Optional[List[str]] = None
     ) -> List[Req]:
         """Move the retracted requests that fit again into `dst`, and return them."""
-        # TODO refactor the scheduling part, reuse with the unified engine logic as much as possible
-
-        # allocate memory
-        resumed_reqs = []
         if not self.retracted_queue:
-            # Nothing to resume: skip the budget reads below.
-            return resumed_reqs
-        budget = self._admission_budget(count_retracted=False)
+            return []
 
+        resumed_reqs = []
         for req in self.retracted_queue:
             if rids_to_check is not None and req.rid not in rids_to_check:
                 continue
@@ -1533,6 +1528,9 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
             if self.req_to_token_pool.available_size() <= 0:
                 break
 
+            budget = self._admission_budget(
+                count_retracted=False, extra_reserved_reqs=len(resumed_reqs)
+            )
             if not ensure_mamba_capacity(
                 self.req_to_token_pool,
                 self.token_to_kv_pool_allocator.state,
@@ -1558,9 +1556,6 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
             self._pre_alloc(req)
             # Its ring and corrector window rows were not backed up.
             self._reset_window_floors(req)
-            budget = self._admission_budget(
-                count_retracted=False, extra_reserved_reqs=len(resumed_reqs)
-            )
 
             if get_schedule().launches_before_result:
                 # A request that finished last step can still have its forward in
@@ -1849,13 +1844,16 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
         if uses_swa_reservation:
             retractable_window_tokens = self._running_window_retractable_tokens()
         reserved_restore_tokens = self._hicache_pending_restore_tokens()
-        admission_budget = partial(
-            self._admission_budget,
-            count_retracted=True,
-            retractable_tokens=retractable_tokens,
-            retractable_window_tokens=retractable_window_tokens,
-        )
-        budget = admission_budget(restore_tokens=reserved_restore_tokens)
+
+        def admission_budget():
+            return self._admission_budget(
+                count_retracted=True,
+                retractable_tokens=retractable_tokens,
+                retractable_window_tokens=retractable_window_tokens,
+                extra_reserved_reqs=num_device_preallocated,
+                restore_tokens=reserved_restore_tokens,
+            )
+
         # Sort by priority before any index-based bookkeeping so that both the
         # abort-scan loop and the preallocation loop operate on the same order.
         queue = list(self.queue.items())
@@ -1914,6 +1912,7 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
 
         # Then, preallocate the remaining requests if possible
         self.host_pool_blocked = False
+        budget = None
         for i, decode_req in enumerate(queue):
             if rids_to_check is not None and decode_req.req.rid not in rids_to_check:
                 continue
@@ -1952,6 +1951,20 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
             if self.req_to_token_pool.available_size() <= 0:
                 break
 
+            use_decode_radix_cache = (
+                get_disagg().disaggregation_decode_enable_radix_cache
+                and not decode_req.is_rebootstrap
+            )
+            # A prefix lock changes separate-pool limits and SWA tail holds.
+            # Other shared windows keep their pre-match growth reservation
+            # and read live eviction credit when checking the candidate.
+            if use_decode_radix_cache and (
+                uses_swa_tail_prealloc or not self._admits_on_prefill_budget()
+            ):
+                budget = None
+            elif budget is None:
+                budget = admission_budget()
+
             # Reserve enough Mamba capacity for radix COW and tracking buffers
             # before prefix matching can bind state or lock cached entries.
             if not ensure_mamba_capacity(
@@ -1969,10 +1982,6 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
             # TODO: add new_token ratio
             fill_len = pre_alloc_fill_len(decode_req.req)
             prefix_match: Optional[DecodePrefixMatch] = None
-            use_decode_radix_cache = (
-                get_disagg().disaggregation_decode_enable_radix_cache
-                and not decode_req.is_rebootstrap
-            )
             if use_decode_radix_cache:
                 # Match prefix against decode's radix cache.
                 prefix_match = self._match_prefix_and_lock(decode_req.req)
@@ -1997,15 +2006,6 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
                 required_alloc_tokens = self._required_alloc_tokens(
                     fill_len=fill_len, prefix_len=prefix_len
                 )
-                # A lock changes separate-pool limits and tail reservations.
-                # Other shared budgets read live eviction credit at fit time.
-                if uses_swa_tail_prealloc or isinstance(
-                    budget, _SeparatePoolPreallocBudget
-                ):
-                    budget = admission_budget(
-                        extra_reserved_reqs=num_device_preallocated,
-                        restore_tokens=reserved_restore_tokens,
-                    )
             else:
                 prefix_indices = None
                 prefix_len = 0
@@ -2014,6 +2014,8 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
                     fill_len=fill_len, prefix_len=0
                 )
 
+            if budget is None:
+                budget = admission_budget()
             full_required_for_admission = self._required_admission_tokens(
                 decode_req.req, required_alloc_tokens, prefix_len, retractable_tokens
             )
@@ -2116,14 +2118,11 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
                 self._reset_window_floors(decode_req.req)
             decode_req.prefix_match = prefix_match
             hisparse_req_budget -= 1
-            # Recompute from actual pool state for the next queue entry.
-            # This accounts for page rounding and newly locked evictable cache.
+            # The next device candidate must see the rounded take and any
+            # new restore debt. It may also lock a prefix before pricing.
+            budget = None
             if prefix_match is not None:
                 reserved_restore_tokens += prefix_match.restore_token_count
-            budget = admission_budget(
-                extra_reserved_reqs=num_device_preallocated + 1,
-                restore_tokens=reserved_restore_tokens,
-            )
             decode_req.req.kv.protect_prefix(total_prefix_len)
 
             if self._defer_publish:

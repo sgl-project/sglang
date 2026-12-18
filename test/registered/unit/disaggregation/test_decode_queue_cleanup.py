@@ -534,6 +534,58 @@ class TestDeferredDestinationPublish(CustomTestCase):
         self.assertEqual(list(dst.items()), [decode_req])
         self.assertTrue(decode_req.awaiting_publish)
 
+    def test_one_budget_per_device_candidate_across_prefix_matches(self):
+        # The middle request reboots without a radix lookup. It still needs
+        # the device take and pending restore from the first match.
+        for tail in (True, False):
+            with (
+                self.subTest(tail=tail),
+                get_disagg().override(disaggregation_decode_enable_radix_cache=True),
+            ):
+                items = [_decode_req(_PollingReceiver()) for _ in range(3)]
+                for i, item in enumerate(items):
+                    item.req.rid = str(i)
+                items[0].req.lock = object()
+                items[1].is_rebootstrap = True
+                q = _deferring_queue(items)
+                q.scheduler.enable_decode_hicache = True
+                q._uses_swa_tail_prealloc.return_value = tail
+                q.token_to_kv_pool_allocator.pools_share_memory = True
+                q.token_to_kv_pool_allocator.window_pool_names = lambda: ("swa",)
+                q._uses_swa_reservation.return_value = True
+                q._window_tails = lambda length: {"swa": length}
+                q._reclaim_prealloc_capacity = MagicMock(return_value=None)
+                q._match_prefix_and_lock = MagicMock(
+                    side_effect=[
+                        DecodePrefixMatch(torch.arange(1), 2, 0, None),
+                        DecodePrefixMatch(
+                            torch.empty(0, dtype=torch.int64), 0, 0, None
+                        ),
+                    ]
+                )
+                builds = []
+
+                def budget(*, extra_reserved_reqs=0, restore_tokens=0, **kwargs):
+                    builds.append(
+                        (
+                            q._match_prefix_and_lock.call_count,
+                            extra_reserved_reqs,
+                            restore_tokens,
+                        )
+                    )
+                    return SimpleNamespace(admits=lambda demand: True)
+
+                q._admission_budget = budget
+                self.assertEqual(
+                    q.move_preallocated(q.transfer_queue.queue), (items, [])
+                )
+                # A tail uses the post-lock window state even on a lookup miss.
+                # Other shared windows keep the pre-match growth reservation.
+                self.assertEqual(
+                    builds,
+                    [(1 if tail else 0, 0, 0), (1, 1, 2), (2 if tail else 1, 2, 2)],
+                )
+
     def test_deferred_destination_keeps_its_metadata_slot_until_published(self):
         # The transfer queue frees the metadata slot of any request it fails, so
         # a deferred request must own one before joining the queue, and the
