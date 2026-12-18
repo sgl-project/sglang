@@ -764,13 +764,9 @@ class DsparkVerifyEpilogue:
             rows_per_request=self.stride,
         )
 
-    def sim_bonus(self, logits, bs: int, draft_sampler=None) -> torch.Tensor:
-        """The simulated row's bonus from the buffers begin_sim_bonus staged; graph-safe.
-        The greedy in-graph accepts (argmax draft) pass no ``draft_sampler``."""
-        return simulated_bonus_sample_graph(
-            **self._sim_bonus_args(logits, bs),
-            **_residual_sampler_args(draft_sampler, bs),
-        )
+    def sim_bonus(self, logits, bs: int) -> torch.Tensor:
+        """The simulated row's bonus from the buffers begin_sim_bonus staged; graph-safe."""
+        return simulated_bonus_sample_graph(**self._sim_bonus_args(logits, bs))
 
     def _commit_engram_history(
         self, candidates, req_pool_indices, accept_lens, verify_lens, gate
@@ -1081,27 +1077,6 @@ def build_block_accept(
     return accept
 
 
-def _residual_sampler_args(draft_sampler, bs: int) -> dict:
-    if draft_sampler is None:
-        return {}
-    if (
-        draft_sampler.greedy_draft
-        or draft_sampler.step_logits is None
-        or draft_sampler.sharded_accept
-    ):
-        print_warning_once(
-            "Simulated acceptance: no static draft step logits here; "
-            "the simulated bonus stays a plain target draw"
-        )
-        return {}
-    print_info_once("Simulated acceptance: residual stop token on (graph)")
-    return dict(
-        draft_logits=draft_sampler.step_logits[:bs],
-        # 0 on argmax rows, which keeps their bonus a target draw.
-        draft_temperatures=draft_sampler.params.step_temperatures[:bs],
-    )
-
-
 def _residual_draft_args(draft_block: Optional[DraftBlockResult], bs: int) -> dict:
     if (
         draft_block is None
@@ -1114,7 +1089,7 @@ def _residual_draft_args(draft_block: Optional[DraftBlockResult], bs: int) -> di
             "the simulated bonus stays a plain target draw"
         )
         return {}
-    print_info_once("Simulated acceptance: residual stop token on (eager)")
+    print_info_once("Simulated acceptance: residual stop token on")
     return dict(
         draft_logits=draft_block.corrected_logits[:bs],
         # 0 on argmax rows (greedy_mask), which keeps their bonus a target draw.
