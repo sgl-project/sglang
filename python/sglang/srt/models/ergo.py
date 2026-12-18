@@ -28,11 +28,20 @@ from sglang.srt.configs.ergo import ErgoConfig
 from sglang.srt.distributed.device_communicators.pynccl_allocator import (
     use_symmetric_memory,
 )
+from sglang.srt.environ import envs
 from sglang.srt.layers import layernorm_sp
 from sglang.srt.layers import linear as _lin
 from sglang.srt.layers import vocab_parallel_embedding as _vpe
 from sglang.srt.layers.aux_hidden_states import AuxHiddenStates, pack_aux_hidden_states
-from sglang.srt.layers.dp_attention import is_dp_attention_enabled
+from sglang.srt.layers.dp_attention import (
+    can_use_dp_reduce_scatter,
+    dp_gather_replicate,
+    dp_reduce_scatter_tensor,
+    dp_scatter,
+    get_global_dp_buffer,
+    get_local_dp_buffer,
+    is_dp_attention_enabled,
+)
 from sglang.srt.layers.logits_processor import LogitsProcessor
 from sglang.srt.layers.moe.ergo_mega_moe import (
     allocate_ergo_mega_moe_buffer,
@@ -589,6 +598,8 @@ class ErgoDenseFeedForward(nn.Module):
     ) -> torch.Tensor:
         if seq_shard is not None:
             hidden_states = seq_shard.gather(hidden_states)
+        if hidden_states.shape[0] == 0:
+            return hidden_states
         if self._gated:
             up_gate, _ = self.up_gate(hidden_states)
             up, gate = up_gate.chunk(2, dim=-1)
@@ -603,6 +614,9 @@ class ErgoDenseFeedForward(nn.Module):
 
 
 class ErgoMoEFeedForward(nn.Module):
+    dp_allreduce_ep: bool = False
+    use_mega_moe: bool = False
+
     def __init__(
         self,
         c: ErgoConfig,
@@ -617,14 +631,38 @@ class ErgoMoEFeedForward(nn.Module):
         # Per-expert norm precedes route reduction, so experts cannot shard across TP.
         if p.moe_tp_size != 1:
             raise ValueError("Ergo MoE requires --ep-size equal to --tp-size")
+        if p.dwdp_size > 1:
+            raise ValueError(
+                f"Ergo MoE does not support DWDP (got dwdp_size={p.dwdp_size})."
+            )
         h, ne, self.rms_norm_eps = c.hidden_size, c.num_experts, c.rms_norm_eps
         self.attn_tp_size, self.attn_tp_rank = p.attn_tp_size, p.attn_tp_rank
         self.allreduce_ep = p.moe_ep_size > 1 and get_moe_a2a_backend().is_none()
-        if self.allreduce_ep and self.attn_tp_size != p.moe_ep_size:
+        self.dp_allreduce_ep = self.allreduce_ep and is_dp_attention_enabled()
+        if (
+            self.allreduce_ep
+            and not self.dp_allreduce_ep
+            and self.attn_tp_size != p.moe_ep_size
+        ):
             raise ValueError(
                 "Ergo all-reduce EP (--moe-a2a-backend none) needs every EP rank "
                 "to hold all tokens: use attention TP over the whole EP group "
-                "(no attention DP)."
+                "or attention DP across the EP group."
+            )
+        if self.dp_allreduce_ep and (
+            p.attn_cp_size != 1 or p.attn_tp_size * p.attn_dp_size != p.moe_ep_size
+        ):
+            raise ValueError(
+                "Ergo all-reduce EP with attention DP requires "
+                "attn_cp_size == 1 and attn_tp_size * attn_dp_size == ep_size "
+                f"(got attn_cp_size={p.attn_cp_size}, "
+                f"attn_tp_size={p.attn_tp_size}, attn_dp_size={p.attn_dp_size}, "
+                f"ep_size={p.moe_ep_size})."
+            )
+        if self.dp_allreduce_ep and envs.SGLANG_SCHEDULER_SKIP_ALL_GATHER.get():
+            raise ValueError(
+                "Ergo all-reduce EP with attention DP requires scheduler all-gather "
+                "metadata (SGLANG_SCHEDULER_SKIP_ALL_GATHER is unsupported)."
             )
         self.use_mega_moe = use_ergo_mega_moe()
         if host_backed_weights:
@@ -696,11 +734,27 @@ class ErgoMoEFeedForward(nn.Module):
         d_kw = {"prefix": pf("shared_down_proj"), "use_dp_attention_reduce": sh_tp}
         self.shared_down_proj = _lin.RowParallelLinear(si, h, **d_kw, **s_kw)
         self.shared_expert_output_norm = ErgoNormScale((h,))
+        if (
+            isinstance(self.experts.quant_method, Mxfp4MoEMethod)
+            and self.experts.quant_method.use_marlin
+        ):
+            if h % 256 != 0 or c.moe_intermediate_size % 128 != 0:
+                raise ValueError(
+                    "Ergo MXFP4 with --moe-runner-backend marlin requires "
+                    "hidden_size divisible by 256 and moe_intermediate_size "
+                    f"divisible by 128 (got hidden_size={h}, "
+                    f"moe_intermediate_size={c.moe_intermediate_size})."
+                )
+            self._derived_weight_cache_error = (
+                "Ergo MXFP4 with --moe-runner-backend marlin repacks expert "
+                "weights and scales in place after loading and does not "
+                "support online weight updates."
+            )
 
     def _should_combine_shared(
         self, hidden_states: torch.Tensor, forward_batch: ForwardBatch
     ) -> bool:
-        if not self.shard_shared_expert or self.use_mega_moe:
+        if not self.shard_shared_expert or self.use_mega_moe or self.dp_allreduce_ep:
             return False
         # Preserve prefill reduction order.
         if not (
@@ -744,14 +798,19 @@ class ErgoMoEFeedForward(nn.Module):
         self, hidden_states: torch.Tensor, forward_batch: ForwardBatch
     ) -> tuple[torch.Tensor, torch.Tensor]:
         combine_shared = self._should_combine_shared(hidden_states, forward_batch)
-        shared, _ = self.shared_up_proj(hidden_states)
-        shared, _ = self.shared_down_proj(
-            relu2(shared, fast_math=False), skip_all_reduce=combine_shared
-        )
+        if hidden_states.shape[0] == 0:
+            shared = hidden_states
+        else:
+            shared, _ = self.shared_up_proj(hidden_states)
+            shared, _ = self.shared_down_proj(
+                relu2(shared, fast_math=False), skip_all_reduce=combine_shared
+            )
         if self.use_mega_moe:
             routed = forward_ergo_mega_moe(
                 self, hidden_states, forward_batch=forward_batch
             )
+        elif self.dp_allreduce_ep:
+            routed = self._forward_dp_allreduce_ep(hidden_states, forward_batch)
         elif self.allreduce_ep:
             routed = self._routed_experts(hidden_states)
             shared, routed = self._reduce_allreduce_ep(
@@ -813,6 +872,35 @@ class ErgoMoEFeedForward(nn.Module):
             self.rms_norm_eps,
             post_add=routed,
         ).to(hidden_states.dtype)
+
+    def _forward_dp_allreduce_ep(
+        self, hidden_states: torch.Tensor, forward_batch: ForwardBatch
+    ) -> torch.Tensor:
+        p = get_parallel()
+        tp_group = p.tp_group
+        global_hidden = get_global_dp_buffer(tp_group)
+        dp_gather_replicate(global_hidden, hidden_states, forward_batch)
+        routed = (
+            self._routed_experts(global_hidden)
+            if global_hidden.shape[0]
+            else global_hidden
+        )
+        local_group = tp_group if p.tp_size == p.attn_dp_size else p.attn_tp_group
+        local_routed = get_local_dp_buffer(local_group)
+        use_reduce_scatter = (
+            routed.shape[0] > 0
+            and forward_batch.dp_padding_mode is not None
+            and forward_batch.dp_padding_mode.is_max_len()
+            and can_use_dp_reduce_scatter()
+            and routed.shape[0] % p.tp_size == 0
+        )
+        if use_reduce_scatter:
+            dp_reduce_scatter_tensor(local_routed, routed)
+        else:
+            if routed.shape[0]:
+                routed = tp_group.all_reduce(routed)
+            dp_scatter(local_routed, routed, forward_batch)
+        return local_routed
 
     def allocate_mega_moe_buffer(self):
         if getattr(self.experts, "_has_host_backed_weights", False):
