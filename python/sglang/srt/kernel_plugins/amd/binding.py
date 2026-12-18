@@ -25,6 +25,8 @@ from sglang.kernels.plugin_kernels.amd.spec import (
     Plan,
     ShapeKey,
     StepMetadata,
+    amd_selections,
+    backend_of,
     find_spec,
     spec_registered,
 )
@@ -71,8 +73,10 @@ def msa_serves(architectures: Optional[Sequence[str]]) -> bool:
 
 def selected_monokernel(cfg: Any) -> Optional[tuple[str, str]]:
     """The (backend, flag) a monokernel may serve under this configuration."""
-    if cfg.enable_amd_monokernel:
-        return BACKEND, FLAG
+    implementation = cfg.enable_amd_monokernel
+    if implementation:
+        flag = FLAG if implementation is True else f"{FLAG} {implementation}"
+        return backend_of(implementation), flag
     if cfg.enable_nvidia_megakernel:
         return MSA_BACKEND, NVIDIA_FLAG
     return None
@@ -153,13 +157,23 @@ def monokernel_disable_reasons(
     if isa is None:
         return None, ["no GPU is visible"]
     hf_config = model_config.hf_config
+    archs, model_type = hf_config.architectures, getattr(hf_config, "model_type", None)
     spec, why = find_spec(
-        backend=backend,
-        architectures=hf_config.architectures,
-        isa=isa,
-        model_type=getattr(hf_config, "model_type", None),
+        backend=backend, architectures=archs, isa=isa, model_type=model_type
     )
     if spec is None:
+        prefix = f"{BACKEND}-"
+        if backend.startswith(prefix) and not spec_registered(
+            backend=backend, architectures=archs, model_type=model_type
+        ):
+            # no plugin has this named implementation for the model: name the ones it has
+            why = (
+                f"no installed plugin provides the {backend[len(prefix) :]!r} "
+                f"implementation for {list(archs or ())}"
+            )
+            selections = amd_selections(architectures=archs, model_type=model_type)
+            if selections:
+                why += f"; this model has: {', '.join(selections)}"
         return None, [why]
     reasons = [
         f"{f.value} is in use and the spec does not accept it"
