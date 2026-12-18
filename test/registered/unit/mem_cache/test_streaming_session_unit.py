@@ -565,3 +565,11 @@ def test_npu_mamba_checkpoint_on_page_rewind(
         cache.session.release_session("session-a")
     assert not cache.session.slots
     assert allocator.state_slots.free.call_count == (1 if empty else 2)
+
+
+if __name__ == "__main__":
+    import sys
+
+    import pytest
+
+    sys.exit(pytest.main([__file__, "-v"]))
