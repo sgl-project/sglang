@@ -1195,6 +1195,9 @@ class LogitsProcessor(nn.Module):
             pt, pruned_states_list, pruned_states_before_norm_list = 0, [], []
             is_packed_aux_hidden_states = isinstance(aux_hidden_states, torch.Tensor)
             aux_pruned_states_lists = None
+            capture_last_only = logits_metadata.capture_hidden_mode.is_last()
+            all_zero_start = True
+            last_token_indices = []
             if aux_hidden_states is not None:
                 aux_pruned_states_lists = (
                     []
@@ -1218,14 +1221,17 @@ class LogitsProcessor(nn.Module):
                 # We always need at least 1 token to sample because that's required
                 # by a caller.
                 assert extend_len > start_len
+                if start_len != 0:
+                    all_zero_start = False
                 pruned_states_list.append(
                     hidden_states[pt + start_len : pt + extend_len]
                 )
-                if hidden_states_before_norm is not None:
+                last_token_indices.append(pt + extend_len - 1)
+                if hidden_states_before_norm is not None and not capture_last_only:
                     pruned_states_before_norm_list.append(
                         hidden_states_before_norm[pt + start_len : pt + extend_len]
                     )
-                if aux_pruned_states_lists is not None:
+                if aux_pruned_states_lists is not None and not capture_last_only:
                     if is_packed_aux_hidden_states:
                         aux_pruned_states_lists.append(
                             aux_hidden_states[pt + start_len : pt + extend_len]
@@ -1249,10 +1255,46 @@ class LogitsProcessor(nn.Module):
                 )
                 input_logprob_indices_pt += extend_len - start_len
 
-            pruned_states = torch.cat(pruned_states_list)
-            if hidden_states_before_norm is not None:
+            is_full_contiguous = (
+                all_zero_start
+                and pt == hidden_states.shape[0]
+                and len(pruned_states_list) > 0
+                and hidden_states.is_contiguous()
+            )
+            pruned_states = (
+                hidden_states if is_full_contiguous else torch.cat(pruned_states_list)
+            )
+            last_idx_gpu = None
+            if capture_last_only and (
+                hidden_states_before_norm is not None or aux_hidden_states is not None
+            ):
+                # LAST capture only keeps one row per request. Prune the
+                # auxiliary / pre-norm tensors to those rows *before* cat and
+                # pack_aux_hidden_states, so the transient [T, K*H] copy never
+                # exists. When all requests start at 0 the slices already cover
+                # hidden_states contiguously, so sample_indices are the absolute
+                # last-token indices and can be reused (one H2D copy, not two).
+                last_idx_cpu = (
+                    sample_indices if is_full_contiguous else last_token_indices
+                )
+                last_idx_gpu = torch.tensor(
+                    last_idx_cpu,
+                    dtype=torch.int64,
+                    pin_memory=is_pin_memory_available(),
+                ).to(pruned_states.device, non_blocking=True)
+                if hidden_states_before_norm is not None:
+                    pruned_states_before_norm = hidden_states_before_norm[last_idx_gpu]
+                if aux_hidden_states is not None:
+                    aux_pruned_states = (
+                        aux_hidden_states[last_idx_gpu]
+                        if is_packed_aux_hidden_states
+                        else [hidden[last_idx_gpu] for hidden in aux_hidden_states]
+                    )
+            elif hidden_states_before_norm is not None:
                 pruned_states_before_norm = torch.cat(pruned_states_before_norm_list)
-            if aux_pruned_states_lists is not None:
+            if aux_pruned_states_lists is not None and not (
+                capture_last_only and aux_hidden_states is not None
+            ):
                 aux_pruned_states = (
                     torch.cat(aux_pruned_states_lists)
                     if is_packed_aux_hidden_states
@@ -1263,11 +1305,15 @@ class LogitsProcessor(nn.Module):
             logits_metadata.input_logprob_indices_cpu = input_logprob_indices
             # Build the index tensors via pinned host memory + non-blocking H2D
             # so the small copy doesn't drain the stream.
-            sample_indices = torch.tensor(
-                sample_indices,
-                dtype=torch.int64,
-                pin_memory=is_pin_memory_available(),
-            ).to(pruned_states.device, non_blocking=True)
+            sample_indices = (
+                last_idx_gpu
+                if is_full_contiguous and last_idx_gpu is not None
+                else torch.tensor(
+                    sample_indices,
+                    dtype=torch.int64,
+                    pin_memory=is_pin_memory_available(),
+                ).to(pruned_states.device, non_blocking=True)
+            )
             input_logprob_indices = torch.tensor(
                 input_logprob_indices,
                 dtype=torch.int64,
@@ -1309,21 +1355,28 @@ class LogitsProcessor(nn.Module):
                 if aux_hidden_states is not None:
                     assert aux_pruned_states is not None
                     aux_pruned_states = pack_aux_hidden_states(aux_pruned_states)
+                    # _get_pruned_states already keeps only the last row per
+                    # request in LAST mode; slice only for direct callers that
+                    # still pass one row per token (backward compatible).
                     hidden_states_to_store = (
                         aux_pruned_states[sample_indices]
                         if sample_indices is not None
+                        and aux_pruned_states.shape[0] != sample_indices.shape[0]
                         else aux_pruned_states
                     )
                 else:
                     hidden_states_to_store = (
                         pruned_states[sample_indices]
                         if sample_indices is not None
+                        and pruned_states.shape[0] != sample_indices.shape[0]
                         else pruned_states
                     )
                     if hidden_states_before_norm is not None:
                         hidden_states_to_store_before_norm = (
                             pruned_states_before_norm[sample_indices]
                             if sample_indices is not None
+                            and pruned_states_before_norm.shape[0]
+                            != sample_indices.shape[0]
                             else pruned_states_before_norm
                         )
             else:

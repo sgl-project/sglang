@@ -12,11 +12,14 @@ from types import SimpleNamespace
 
 import torch
 
+from sglang.srt.layers.aux_hidden_states import pack_aux_hidden_states
+from sglang.srt.layers.logits_processor import LogitsMetadata, LogitsProcessor
 from sglang.srt.layers.logprob_processor import (
     InputLogprobProcessor,
     compute_row_log_normalizer,
     get_token_ids_logprobs_chunk,
 )
+from sglang.srt.model_executor.forward_mode import CaptureHiddenMode, ForwardMode
 from sglang.srt.utils.device import is_pin_memory_available
 from sglang.test.ci.ci_register import register_cpu_ci, register_cuda_ci
 from sglang.test.logprob_test_utils import coverage_cases, finalized
@@ -424,6 +427,134 @@ class TestFastInputLogprobs(CustomTestCase):
                     last, truth[3:5, [1]].cpu(), rtol=1e-5, atol=1e-5
                 )
                 self.assertEqual(idxs, [[[0, 3]] * 2, [], [[1]] * 2])
+
+
+class TestLastCaptureAuxPruneBeforePack(CustomTestCase):
+    """LAST capture + input logprobs must prune aux/pre-norm to one row per
+    request before packing, and must not copy a fully contiguous pruned cat."""
+
+    H = 4
+
+    def _metadata(self, seq_lens, start_lens):
+        return LogitsMetadata(
+            forward_mode=ForwardMode.EXTEND,
+            capture_hidden_mode=CaptureHiddenMode.LAST,
+            extend_return_logprob=True,
+            extend_seq_lens_cpu=list(seq_lens),
+            extend_logprob_start_lens_cpu=list(start_lens),
+        )
+
+    def _last_idx(self, seq_lens):
+        ends, total = [], 0
+        for n in seq_lens:
+            total += n
+            ends.append(total - 1)
+        return torch.tensor(ends, dtype=torch.int64)
+
+    def test_contiguous_aux_only_no_cat_and_bit_exact(self):
+        seq_lens, start_lens = [5, 4, 3], [0, 0, 0]
+        total = sum(seq_lens)
+        for dtype in (torch.float32, torch.bfloat16, torch.float16):
+            with self.subTest(dtype=dtype):
+                torch.manual_seed(0)
+                hidden = torch.randn(total, self.H, dtype=dtype)
+                aux = [hidden + 10.0, hidden + 20.0, hidden + 30.0]
+                metadata = self._metadata(seq_lens, start_lens)
+                pruned, pruned_pre, aux_pruned, sample_indices, _, _ = (
+                    LogitsProcessor._get_pruned_states(
+                        None, hidden, None, aux, metadata
+                    )
+                )
+                # Full contiguous coverage must alias hidden_states (no [T, H] cat).
+                self.assertIs(pruned, hidden)
+                self.assertIsNone(pruned_pre)
+                expected = [layer[self._last_idx(seq_lens)] for layer in aux]
+                for got, ref in zip(aux_pruned, expected):
+                    self.assertTrue(torch.equal(got, ref))
+                stored = LogitsProcessor._get_hidden_states_to_store(
+                    None,
+                    hidden,
+                    None,
+                    aux,
+                    pruned,
+                    pruned_pre,
+                    aux_pruned,
+                    sample_indices,
+                    metadata,
+                )
+                self.assertTrue(torch.equal(stored, pack_aux_hidden_states(expected)))
+
+    def test_non_contiguous_packed_aux_and_before_norm_bit_exact(self):
+        seq_lens, start_lens = [6, 5, 4], [2, 0, 1]
+        total = sum(seq_lens)
+        last_idx = self._last_idx(seq_lens)
+        for dtype in (torch.float32, torch.bfloat16, torch.float16):
+            with self.subTest(dtype=dtype):
+                torch.manual_seed(2)
+                hidden = torch.randn(total, self.H, dtype=dtype)
+                before_norm = hidden + 100.0
+                layers = [hidden + 10.0, hidden + 20.0]
+                packed_aux = torch.cat(layers, dim=-1)
+                metadata = self._metadata(seq_lens, start_lens)
+                pruned, pruned_pre, aux_pruned, sample_indices, _, _ = (
+                    LogitsProcessor._get_pruned_states(
+                        None, hidden, before_norm, packed_aux, metadata
+                    )
+                )
+                self.assertEqual(pruned.shape[0], sum(seq_lens) - sum(start_lens))
+                self.assertTrue(torch.equal(pruned_pre, before_norm[last_idx]))
+                self.assertTrue(torch.equal(aux_pruned, packed_aux[last_idx]))
+                stored_aux = LogitsProcessor._get_hidden_states_to_store(
+                    None,
+                    hidden,
+                    before_norm,
+                    packed_aux,
+                    pruned,
+                    pruned_pre,
+                    aux_pruned,
+                    sample_indices,
+                    metadata,
+                )
+                self.assertTrue(torch.equal(stored_aux, packed_aux[last_idx]))
+                stored_pre = LogitsProcessor._get_hidden_states_to_store(
+                    None,
+                    hidden,
+                    before_norm,
+                    None,
+                    pruned,
+                    pruned_pre,
+                    None,
+                    sample_indices,
+                    metadata,
+                )
+                self.assertTrue(torch.equal(stored_pre, before_norm[last_idx]))
+
+    def test_non_contiguous_view_materializes_pruned_states(self):
+        seq_lens, start_lens = [4, 3], [0, 0]
+        base = torch.randn(sum(seq_lens) * 2, self.H)
+        hidden = base[::2]
+        self.assertFalse(hidden.is_contiguous())
+        pruned, _, _, _, _, _ = LogitsProcessor._get_pruned_states(
+            None, hidden, None, None, self._metadata(seq_lens, start_lens)
+        )
+        self.assertTrue(pruned.is_contiguous())
+        self.assertTrue(torch.equal(pruned, hidden))
+
+    def test_direct_unpruned_call_still_slices(self):
+        # Backward compat: callers may hand _get_hidden_states_to_store
+        # unpruned tensors; the shape guard must keep the old slicing.
+        total, bs = 7, 3
+        torch.manual_seed(3)
+        hidden = torch.randn(total, self.H)
+        aux = [hidden + 10.0, hidden + 20.0]
+        metadata = self._metadata([7], [0])
+        sample_indices = torch.tensor([0, 2, 6], dtype=torch.int64)
+        stored = LogitsProcessor._get_hidden_states_to_store(
+            None, hidden, None, aux, hidden, None, aux, sample_indices, metadata
+        )
+        expected = pack_aux_hidden_states([layer[sample_indices] for layer in aux])
+        self.assertEqual(stored.shape[0], bs)
+        self.assertTrue(torch.equal(stored, expected))
 
 
 if __name__ == "__main__":
