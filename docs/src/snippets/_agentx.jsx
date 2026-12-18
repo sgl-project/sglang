@@ -976,7 +976,7 @@ export const AgentX = ({ data: input }) => {
         )}
         {status === "derived" && (
           <ul style={S.list}>
-            <li>Derived from the verified launch ({routerLabel[cell.submitted]}, {KV_LABEL[point.kv].toLowerCase()}). {T.notRun || "SemiAnalysis did not run this combination"}.</li>
+            <li>Derived from the verified launch ({routerLabel[cell.submitted]}, {KV_LABEL[point.kv]}). {T.notRun || "SemiAnalysis did not run this combination"}.</li>
             {router !== cell.submitted && (
               <li>Router: re-rendered with {router === "dynamo" ? "srt-slurm's Dynamo frontend" : "sgl-router"}. Engine flags are unchanged, and only the launcher, routing, and router-specific flags differ.</li>
             )}

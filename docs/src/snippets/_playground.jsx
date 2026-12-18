@@ -1330,10 +1330,14 @@ export const Playground = ({ config }) => {
           flags = h.insertBeforeTail(flags, adds);
 
           // Role-specific serving port so the router's prefill / decode targets
-          // line up (and prefill+decode don't collide on a single host).
-          const servePort = PD_PORTS[mode].serve;
-          flags = flags.map((f) =>
-            f.split(/[\s=]/)[0] === "--port" ? `--port ${servePort}` : f);
+          // line up (and prefill+decode don't collide on a single host). When
+          // the base cell already carries this PD role, renderCommandLines
+          // applies the role port so untouched flags stay matched to baseCell.
+          if (sel.pdMode !== mode) {
+            const servePort = PD_PORTS[mode].serve;
+            flags = flags.map((f) =>
+              f.split(/[\s=]/)[0] === "--port" ? `--port ${servePort}` : f);
+          }
 
           // `stripEnv` drops BASE-CELL env keys the role re-values, so a role
           // that disagrees with the base on a key emits one assignment rather
@@ -2144,6 +2148,12 @@ export const Playground = ({ config }) => {
         `--nnodes ${nnodes}`,
         `--node-rank {{NODE_RANK}}`,
         `--dist-init-addr {{NODE0_IP}}:${distPort}`);
+    }
+    const effectivePdServePort = (pdMode && PD_PORTS[pdMode]) ? PD_PORTS[pdMode].serve
+      : (!cell.pd && !config.resolveRecipe && sel.pdMode && PD_PORTS[sel.pdMode])
+        ? PD_PORTS[sel.pdMode].serve : undefined;
+    if (effectivePdServePort !== undefined) {
+      f = f.map((x) => x.split(/[\s=]/)[0] === "--port" ? `--port ${effectivePdServePort}` : x);
     }
     let cmd;
     if (mode === "docker") {
@@ -3261,7 +3271,7 @@ export const Playground = ({ config }) => {
 
   // PD-Disagg router, if configured. When a PD role is active, cURL retargets
   // to the router port and a companion router block renders below the command.
-  const pdRouter = (baseCell && baseCell.pd && baseCell.router) || (pdMode !== "off"
+  const pdRouter = (baseCell && baseCell.pd && baseCell.router) || (pgPdRole
     && resolveRouter(config.playgroundFeatures
       && config.playgroundFeatures.pdDisagg, base)) || null;
   const curlPort = (pdRouter && pdRouter.port != null)
@@ -4120,13 +4130,7 @@ export const Playground = ({ config }) => {
                 {renderCopyLabel(routerCopied)}
               </button>
             </div>
-            <pre
-            className="sg-cmd-pre"
-            role="tabpanel"
-            id={`${DEPLOYMENT_COMPONENT_ID}-pg-panel`}
-            aria-labelledby={`${DEPLOYMENT_COMPONENT_ID}-pg-tab-${activeRunMode}`}
-            style={s.commandPre}
-          >{routerText}</pre>
+            <pre className="sg-cmd-pre" style={s.commandPre}>{routerText}</pre>
           </div>
         </div>
       )}
@@ -4163,13 +4167,7 @@ export const Playground = ({ config }) => {
                 {renderCopyLabel(curlCopied)}
               </button>
             </div>
-            <pre
-            className="sg-cmd-pre"
-            role="tabpanel"
-            id={`${DEPLOYMENT_COMPONENT_ID}-pg-panel`}
-            aria-labelledby={`${DEPLOYMENT_COMPONENT_ID}-pg-tab-${activeRunMode}`}
-            style={s.commandPre}
-          >{curlText}</pre>
+            <pre className="sg-cmd-pre" style={s.commandPre}>{curlText}</pre>
           </div>
           {pdRouter && (
             <p style={{ fontSize: 11, opacity: 0.85, marginTop: 8 }}>

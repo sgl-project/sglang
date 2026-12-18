@@ -1186,7 +1186,8 @@ test("Cross-component universal visual regression gate enforces container querie
   // trimmed ellipsis descender guard, Playground crash guard, focus rings, ARIA combobox/tablist semantics,
   // Home GitHub button hygiene, and WCAG AA brand palette.
   assert.match(cssSource, /\.prose \.base-ui-disable-scrollbar::-webkit-scrollbar,[\s\S]{0,160}display:\s*block !important;/);
-  assert.match(cssSource, /\.prose table:not\(\.sg-bench-table\):not\(\.not-prose table\) :is\(th, td\) code\s*\{[^}]*overflow-wrap:\s*anywhere !important;/);
+  assert.match(cssSource, /\.prose table:not\(\.sg-bench-table\):not\(\.not-prose table\) :is\(th, td\) code\s*\{[^}]*overflow-wrap:\s*break-word;[^}]*white-space:\s*inherit;/);
+  assert.match(cssSource, /@media \(max-width: 640px\)\s*\{\s*\.prose table:not\(\.sg-bench-table\):not\(\.not-prose table\) :is\(th, td\) code\s*\{[^}]*overflow-wrap:\s*anywhere !important;[^}]*white-space:\s*normal !important;/);
   assert.match(cssSource, /\.prose :where\(p, li, strong, em, a\):not\(\.not-prose \*\)\s*\{[^}]*overflow-wrap:\s*break-word;/);
   assert.match(cssSource, /\.sg-command-visualizer \.sg-command-select-value,[\s\S]{0,160}padding-block:\s*4px;\s*margin-block:\s*-4px;/);
   assert.match(cssSource, /\.sg-community-notes :where\(button, a\):focus-visible/);
@@ -1220,4 +1221,34 @@ test("Cross-component universal visual regression gate enforces container querie
   assert.match(deploymentSource, /Jump to the Agentic Long-Context\{" "\}\s*<span style=\{\{ whiteSpace: "nowrap" \}\}>\s*section/);
   assert.match(cssSource, /#page-context-menu > #page-context-menu-button\s*\{[^}]*display:\s*inline-flex !important;[^}]*align-items:\s*center !important;[^}]*height:\s*34px !important;[^}]*border-top-left-radius:\s*12px !important;/);
   assert.match(cssSource, /#page-context-menu > button:not\(#page-context-menu-button\)\s*\{[^}]*height:\s*34px !important;[^}]*border-top-right-radius:\s*12px !important;/);
+
+  // 9. Round-5 cross-domain gates: server_arguments CI coverage parity, unique Playground tabpanel ID,
+  // PD Unified/Decode logic, ARIA landmarks, Home noZoom, responsive table layout, WCAG AA/AAA tokens,
+  // SpecBundle alignment/nowrap, and popular-models platform parity.
+  const serverArgsMdx = readFileSync(new URL("docs/advanced_features/server_arguments.mdx", root), "utf8");
+  assert.doesNotMatch(serverArgsMdx, /<code>\{"--/);
+  assert.equal((playgroundSource.match(/id=\{`\$\{DEPLOYMENT_COMPONENT_ID\}-pg-panel`\}/g) || []).length, 1);
+  assert.match(playgroundSource, /const pgPdRole = pdMode === "prefill" \|\| pdMode === "decode"/);
+  assert.match(playgroundSource, /effectivePdServePort/);
+  assert.match(deploymentSource, /<div className="sgd-builder-scope-tabs" role="tablist"/);
+  assert.doesNotMatch(deploymentSource, /<nav className="sgd-builder-scope-tabs" role="tablist"/);
+  assert.match(specbundleSrc, /id="sg-sb-mode-title"/);
+  assert.match(specbundleSrc, /role="radiogroup"\s+aria-labelledby="sg-sb-mode-title"/);
+  assert.equal((indexMdx.match(/<img\s+noZoom\b/g) || []).length, 6);
+  assert.equal((specBundleSupported.match(/<col style=\{\{width: "65\.0%"\}\} \/>/g) || []).length, 7);
+  assert.equal((specBundleSupported.match(/<col style=\{\{width: "35\.0%"\}\} \/>/g) || []).length, 7);
+  assert.match(cssSource, /\.prose table:not\(\.sg-bench-table\):not\(\.not-prose table\):not\(\[data-table-wrapper\] table\):not\(:has\(tr > :nth-child\(3\)\)\)\s*\{[^}]*table-layout:\s*fixed !important;/);
+  assert.match(cssSource, /\.prose table:not\(\.sg-bench-table\):not\(\.not-prose table\):has\(tr > :nth-child\(3\)\) col\s*\{\s*width:\s*auto !important;\s*\}/);
+  assert.match(cssSource, /\.prose \.sg-muted-note\s*\{[^}]*color:\s*#525252;/);
+  assert.match(cssSource, /\.sgc-pill-count\s*\{[^}]*color:\s*#595959;/);
+  assert.match(cssSource, /\.sg-status-ok\s*\{\s*color:\s*#166534;\s*\}/);
+  assert.match(cssSource, /\.sg-status-tbd\s*\{\s*color:\s*#854d0e;\s*\}/);
+  assert.match(cssSource, /\.prose a\.sg-hf-link\s*\{[^}]*white-space:\s*nowrap;/);
+  assert.match(cssSource, /\.sg-mamba-calc code\s*\{[^}]*padding-block:\s*3px !important;/);
+  assert.match(cssSource, /\.sgd-builder-section-heading\s*\{[^}]*flex-wrap:\s*wrap;/);
+  assert.match(cssSource, /\.sg-command-visualizer\.sg-specbundle :not\(\.sg-checkbox-row\) > input\[type="checkbox"\]\s*\{[^}]*margin:\s*0 !important;/);
+  const popularModelsCfg = readFileSync(new URL("src/snippets/configs/popular-models.jsx", root), "utf8");
+  for (const expectedTag of ['"14 platforms"', '"5 platforms"', '"13 platforms"', '"7 platforms"', '"9 platforms"', '"10 platforms"', '"23 platforms"']) {
+    assert.ok(popularModelsCfg.includes(expectedTag), `popular-models.jsx missing ${expectedTag}`);
+  }
 });

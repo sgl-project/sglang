@@ -663,7 +663,7 @@ field defaults to the conservative answer.
     <tr>
       <td><code>get_group_coordinator_device(local_rank)</code></td>
       <td><code>{"torch.device(\"cpu\")"}</code></td>
-      <td>Device each <code>GroupCoordinator</code> binds to on this rank (e.g. <code>torch.device(f"mydev:{local_rank}")</code>). Without it, device collectives on an out-of-tree platform run against a CPU device.</td>
+      <td>Device each <code>GroupCoordinator</code> binds to on this rank (e.g. <code>{`torch.device(f"mydev:{local_rank}")`}</code>). Without it, device collectives on an out-of-tree platform run against a CPU device.</td>
     </tr>
   </tbody>
 </table>

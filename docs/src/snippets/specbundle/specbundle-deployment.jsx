@@ -274,8 +274,8 @@ export const SpecBundleDeployment = () => {
     <div style={containerStyle} className="not-prose sg-command-visualizer sg-specbundle">
       {displayOptions.mode && (
         <div style={{ ...standaloneCardStyle, alignItems: 'center' }} className="sg-specbundle-card">
-          <div style={titleStyle} className="sg-specbundle-label"><span>{displayOptions.mode.title}</span></div>
-          <div style={{ ...contentStyle, ...itemsStyle }}>
+          <div id="sg-sb-mode-title" style={titleStyle} className="sg-specbundle-label"><span>{displayOptions.mode.title}</span></div>
+          <div role="radiogroup" aria-labelledby="sg-sb-mode-title" style={{ ...contentStyle, ...itemsStyle }}>
             {displayOptions.mode.items.map(item => {
               const isChecked = values[displayOptions.mode.name] === item.id;
               return (

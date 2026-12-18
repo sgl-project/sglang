@@ -30,11 +30,11 @@ SERVER_ARGS=(
 sglang serve "${SERVER_ARGS[@]}"
 ```
 
-- **--model-path**: Path to the model or model ID.
-- **--served-model-name**: Stable model name exposed by the serving APIs. It defaults to `--model-id` when set, otherwise `--model-path`.
-- **--port**: HTTP port to listen on (default: `30000`).
-- **--api-key**: Require `Authorization: Bearer <key>` on every endpoint except the health, readiness, and metrics ones.
-- **--admin-api-key**: Unlock the admin endpoints (weight updates, LoRA loading, memory release and resume, profiling); they answer HTTP 403 until it is set. Defaults to `SGLANG_ADMIN_API_KEY`.
+- **`--model-path`**: Path to the model or model ID.
+- **`--served-model-name`**: Stable model name exposed by the serving APIs. It defaults to `--model-id` when set, otherwise `--model-path`.
+- **`--port`**: HTTP port to listen on (default: `30000`).
+- **`--api-key`**: Require `Authorization: Bearer <key>` on every endpoint except the health, readiness, and metrics ones.
+- **`--admin-api-key`**: Unlock the admin endpoints (weight updates, LoRA loading, memory release and resume, profiling). They answer HTTP 403 until it is set. Defaults to `SGLANG_ADMIN_API_KEY`.
 
 ### Served model name
 

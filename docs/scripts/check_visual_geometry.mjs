@@ -557,7 +557,7 @@ const run = async () => {
 
       // Check prose Markdown table header wrapping & Light-mode striping
       const mdTableCheck = await page.evaluate(() => {
-        const tbl = document.querySelector(".prose table:not(.sg-bench-table)");
+        const tbl = document.querySelector(".prose table:not(.sg-bench-table):has(tr > :nth-child(6))");
         if (!tbl) return null;
         const th = tbl.querySelector("thead th");
         const csTbl = getComputedStyle(tbl);
@@ -1268,9 +1268,10 @@ const run = async () => {
       // 11. ROUND-4 SITE-WIDE GATES (Copy page parity, Playground crash, descenders,
       //     Base-UI scrollbar display, raw tables, KaTeX, Home page, Gemma4 TOC, mobile prose)
       // =========================================================================
-      // Home page: zero hydration/runtime errors, Copy page split height parity (34px), clean GitHub buttons
+      // Home page: zero hydration/runtime errors, Copy page split height parity (34px), clean GitHub buttons, zero nested blog img buttons
       const homeErrors = [];
-      page.on("pageerror", (err) => homeErrors.push(err.message));
+      const onHomeError = (err) => homeErrors.push(err.message);
+      page.on("pageerror", onHomeError);
       await gotoPage(page, "/", false, "#content-area");
       const homeR4 = await page.evaluate(() => {
         const copyBtn = document.querySelector("#page-context-menu > #page-context-menu-button");
@@ -1296,6 +1297,7 @@ const run = async () => {
           };
         });
         const popCarousel = document.querySelector('.sg-popular-models[role="region"]');
+        const nestedBlogBtns = [...document.querySelectorAll("#content-area a button")].length;
         return {
           copyH: cr ? +cr.height.toFixed(1) : 0,
           moreH: mr ? +mr.height.toFixed(1) : 0,
@@ -1305,17 +1307,20 @@ const run = async () => {
           ghBtns: ghBtns.length,
           ghSvgs,
           hasCarouselRegion: Boolean(popCarousel),
+          nestedBlogBtns,
         };
       });
+      page.off("pageerror", onHomeError);
       record(
-        "Home & Global Chrome (Round-4): Copy page split height/radius/midline parity, V5 GitHub buttons, carousel region",
+        "Home & Global Chrome (Round-4/5): Copy page split parity, V5 GitHub buttons, carousel region, zero nested blog buttons",
         homeErrors.length === 0 &&
           Math.abs(homeR4.copyH - homeR4.moreH) <= 0.5 &&
           homeR4.copyRadius === homeR4.moreRadius &&
           homeR4.iconMidDelta <= 0.5 &&
           homeR4.ghBtns === 2 &&
           homeR4.ghSvgs.every((s) => s.sw === "1.15" && s.hasPath) &&
-          homeR4.hasCarouselRegion,
+          homeR4.hasCarouselRegion &&
+          homeR4.nestedBlogBtns === 0,
         JSON.stringify({ ...homeR4, pageErrors: homeErrors.length }),
       );
 
@@ -1474,6 +1479,146 @@ const run = async () => {
         "Mobile 320px Prose Wrapping (Round-4): zero page overflow across cpu_server, req_trace, attention_backend, lora, MiniMax-M2",
         Object.values(mobOverflows).every((ov) => ov <= 0),
         JSON.stringify(mobOverflows),
+      );
+
+      // =========================================================================
+      // 12. ROUND-5 CROSS-DOMAIN GATES (Server Arguments col width, zoom 1.5 TOC
+      //     clearance, Diffusion heading wrap, SpecBundle table & mobile nowrap,
+      //     Kimi-K3.1-Pro PD Unified/Decode & unique tabpanel ID, Mamba padding)
+      // =========================================================================
+      await page.setViewportSize({ width: 1440, height: 900 });
+      await gotoPage(page, "/docs/advanced_features/server_arguments", false, ".prose table");
+      const saR5 = await page.evaluate(() => {
+        const firstCell = document.querySelector(".prose table tbody td:first-child");
+        const emFlags = [...document.querySelectorAll(".prose table td code")].filter((c) => /—[a-z]/.test(c.textContent || "")).length;
+        return { col0W: firstCell ? Math.round(firstCell.getBoundingClientRect().width) : 0, emFlags };
+      });
+      record(
+        "Server Arguments (Round-5): desktop Col 0 >= 200px (zero mid-word wrap) and zero Smartypants flags",
+        saR5.col0W >= 200 && saR5.emFlags === 0,
+        JSON.stringify(saR5),
+      );
+
+      await gotoPage(page, "/docs/advanced_features/attention_backend", false, ".prose table");
+      await page.evaluate(() => {
+        document.documentElement.style.zoom = "1.5";
+      });
+      await page.waitForTimeout(100);
+      const attnZoomR5 = await page.evaluate(() => {
+        const toc = document.querySelector("#table-of-contents-content");
+        const tocLeft = toc ? toc.getBoundingClientRect().left : 9999;
+        const maxTableRight = Math.max(0, ...[...document.querySelectorAll(".prose table")].map((t) => t.getBoundingClientRect().right));
+        document.documentElement.style.zoom = "";
+        return { tocLeft: Math.round(tocLeft), maxTableRight: Math.round(maxTableRight) };
+      });
+      record(
+        "Attention Backend zoom 1.5 (Round-5): tables stay clear of right TOC rail",
+        attnZoomR5.maxTableRight <= attnZoomR5.tocLeft - 4,
+        JSON.stringify(attnZoomR5),
+      );
+
+      await gotoPage(page, "/cookbook/diffusion/MiniMax/MiniMax-H3", false, ".sgd-command-builder");
+      await page.evaluate(() => {
+        document.documentElement.style.zoom = "1.5";
+      });
+      await page.waitForTimeout(100);
+      const diffZoomR5 = await page.evaluate(() => {
+        const heading = document.querySelector(".sgd-builder-section-heading");
+        const overflow = heading ? heading.scrollWidth - heading.clientWidth : 99;
+        const navTablists = document.querySelectorAll('nav[role="tablist"]').length;
+        document.documentElement.style.zoom = "";
+        return { overflow, navTablists };
+      });
+      record(
+        "Diffusion Builder zoom 1.5 (Round-5): zero heading clip and zero <nav role=tablist>",
+        diffZoomR5.overflow <= 1 && diffZoomR5.navTablists === 0,
+        JSON.stringify(diffZoomR5),
+      );
+
+      await gotoPage(page, "/cookbook/specbundle/supported_models", false, ".prose table");
+      const sbAlignR5 = await page.evaluate(() => {
+        const col2Xs = [...document.querySelectorAll(".prose table thead th:nth-child(2)")].map((th) => th.getBoundingClientRect().left);
+        const drift = col2Xs.length >= 2 ? +(Math.max(...col2Xs) - Math.min(...col2Xs)).toFixed(2) : 99;
+        return { tableCount: col2Xs.length, col2Drift: drift };
+      });
+      await page.setViewportSize({ width: 390, height: 844 });
+      await page.waitForTimeout(100);
+      const sbMobR5 = await page.evaluate(() => {
+        const links = [...document.querySelectorAll(".prose a.sg-hf-link")];
+        const maxH = Math.max(0, ...links.map((a) => a.getBoundingClientRect().height));
+        const maxRects = Math.max(0, ...links.map((a) => a.getClientRects().length));
+        return { count: links.length, maxH: +maxH.toFixed(1), maxRects };
+      });
+      record(
+        "SpecBundle Supported Models (Round-5): 7 tables column-aligned (<=1px) and 390px single-line HF links",
+        sbAlignR5.tableCount === 7 && sbAlignR5.col2Drift <= 1 && sbMobR5.count === 15 && sbMobR5.maxH <= 28 && sbMobR5.maxRects <= 1,
+        JSON.stringify({ ...sbAlignR5, ...sbMobR5 }),
+      );
+
+      await page.setViewportSize({ width: 1280, height: 900 });
+      await gotoPage(page, "/cookbook/autoregressive/Qwen/Qwen3.8-27B", false, ".sg-mamba-calc");
+      const mambaPadR5 = await page.evaluate(() => {
+        const code = document.querySelector(".sg-mamba-calc code");
+        return { padTop: code ? parseFloat(getComputedStyle(code).paddingTop) : 0 };
+      });
+      record(
+        "Qwen3.8-27B Mamba Calculator 1280px (Round-5): inline padding:0 overridden for scrollbar clearance",
+        mambaPadR5.padTop >= 2.5,
+        JSON.stringify(mambaPadR5),
+      );
+
+      await page.setViewportSize({ width: 1440, height: 900 });
+      await gotoPage(page, "/cookbook/autoregressive/Moonshotai/Kimi-K3.1-Pro", false, "#deployment-configurator");
+      const kimiUnifiedR5 = await page.evaluate(() => {
+        const panelIds = document.querySelectorAll("#deployment-configurator-pg-panel").length;
+        const routerCards = [...document.querySelectorAll("#deployment-configurator .sg-command-card-header")]
+          .filter((el) => /PD Router/i.test(el.textContent || "")).length;
+        return { panelIds, routerCards };
+      });
+      const decodeRadio = page.locator('#deployment-configurator [role="radio"]').filter({ hasText: /^Decode$/ }).first();
+      await decodeRadio.click();
+      await page.waitForTimeout(160);
+      const kimiDecodeR5 = await page.evaluate(() => {
+        const panelIds = document.querySelectorAll("#deployment-configurator-pg-panel").length;
+        const pg = document.querySelector("[data-sg-playground]");
+        const panel = document.querySelector("#deployment-configurator-pg-panel");
+        const preText = panel?.textContent || "";
+        const highlightedDiffs = panel
+          ? [...panel.querySelectorAll("span, div")].filter((e) => e.style.background || e.style.borderLeft).length
+          : 99;
+        const hasVerified = Boolean(pg && /\bVerified\b/.test(pg.innerText || ""));
+        return {
+          panelIds,
+          hasPort30100: preText.includes("--port 30100"),
+          highlightedDiffs,
+          hasVerified,
+        };
+      });
+      record(
+        "Kimi-K3.1-Pro Playground PD (Round-5): unique tabpanel ID, Unified hides PD Router, Decode has --port 30100 with zero phantom diff",
+        kimiUnifiedR5.panelIds === 1 &&
+          kimiUnifiedR5.routerCards === 0 &&
+          kimiDecodeR5.panelIds === 1 &&
+          kimiDecodeR5.hasPort30100 &&
+          kimiDecodeR5.highlightedDiffs === 0 &&
+          kimiDecodeR5.hasVerified,
+        JSON.stringify({ unified: kimiUnifiedR5, decode: kimiDecodeR5 }),
+      );
+
+      await gotoPage(page, "/cookbook/specbundle/specbundle_usage", false, ".sg-specbundle");
+      const sbA11yR5 = await page.evaluate(() => {
+        const cb = document.querySelector('.sg-specbundle label.sg-checkbox-row > input[type="checkbox"]');
+        const rg = document.querySelector('.sg-specbundle [role="radiogroup"]');
+        const lblId = rg ? rg.getAttribute("aria-labelledby") : null;
+        return {
+          cbMarginTop: cb ? parseFloat(getComputedStyle(cb).marginTop) : 0,
+          hasRadiogroupLabel: Boolean(lblId && document.getElementById(lblId)),
+        };
+      });
+      record(
+        "SpecBundle Usage (Round-5): checkbox optical margin preserved and radiogroup aria-labelledby wired",
+        sbA11yR5.cbMarginTop > 0.5 && sbA11yR5.hasRadiogroupLabel,
+        JSON.stringify(sbA11yR5),
       );
 
       await ctx.close();

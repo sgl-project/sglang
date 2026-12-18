@@ -194,7 +194,7 @@ curl http://127.0.0.1:30000/generate \
   -d '{"text": "Hello", "sampling_params": {"max_new_tokens": 32}}'
 ```
 
-#### Method C: server_traffic --profile
+#### Method C: `server_traffic --profile`
 
 Use SGLang's built-in `server_traffic` with the `--profile` flag.
 **Automatically handles `/start_profile` and `/stop_profile`** — no manual API
@@ -307,7 +307,7 @@ python3 -m sglang.benchmark.server_traffic \
 Advanced options like `--profile-by-stage` are also supported. On Ascend NPU,
 trace flushing is asynchronous and may take a while — the CLI may occasionally
 block waiting for flush. If it times out, use Method B (API auto-stop) or
-Method C (server_traffic --profile) instead.
+Method C (`server_traffic --profile`) instead.
 </Note>
 
 **`sglang.profiler` CLI parameters:**

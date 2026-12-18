@@ -60,21 +60,32 @@
   overflow-y: auto !important;
 }
 
-.mdx-content [role="tablist"] {
-  scrollbar-width: thin !important;
+.mdx-content [role="tablist"]:not(.not-prose [role="tablist"]) {
+  scrollbar-width: auto !important;
 }
 
-.mdx-content [role="tablist"]::-webkit-scrollbar {
+@supports not selector(::-webkit-scrollbar) {
+  .mdx-content [role="tablist"]:not(.not-prose [role="tablist"]) {
+    scrollbar-width: thin !important;
+    scrollbar-color: rgba(0, 0, 0, 0.22) transparent !important;
+  }
+
+  :is(html.dark, [data-theme="dark"]) .mdx-content [role="tablist"]:not(.not-prose [role="tablist"]) {
+    scrollbar-color: rgba(255, 255, 255, 0.24) transparent !important;
+  }
+}
+
+.mdx-content [role="tablist"]:not(.not-prose [role="tablist"])::-webkit-scrollbar {
   display: block !important;
   height: 4px;
 }
 
-.mdx-content [role="tablist"]::-webkit-scrollbar-thumb {
+.mdx-content [role="tablist"]:not(.not-prose [role="tablist"])::-webkit-scrollbar-thumb {
   background: rgba(0, 0, 0, 0.22);
   border-radius: 999px;
 }
 
-:is(html.dark, [data-theme="dark"]) .mdx-content [role="tablist"]::-webkit-scrollbar-thumb {
+:is(html.dark, [data-theme="dark"]) .mdx-content [role="tablist"]:not(.not-prose [role="tablist"])::-webkit-scrollbar-thumb {
   background: rgba(255, 255, 255, 0.24);
 }
 
@@ -140,7 +151,7 @@
 }
 
 .prose table:not(.sg-bench-table):not(.not-prose table) {
-  width: 100%;
+  width: 100% !important;
   border-collapse: collapse;
   table-layout: auto !important;
 }
@@ -149,12 +160,21 @@
   min-width: 0 !important;
 }
 
-.prose table:not(.sg-bench-table):not(.not-prose table) col {
+.prose table:not(.sg-bench-table):not(.not-prose table):has(tr > :nth-child(3)) col {
   width: auto !important;
 }
 
 .prose table:not(.sg-bench-table):not(.not-prose table) thead tr {
   border-bottom: 2px solid #d55816;
+}
+
+.prose table:not(.sg-bench-table):not(.not-prose table) tbody tr {
+  background: transparent !important;
+  border-bottom: 1px solid rgba(0, 0, 0, 0.08) !important;
+}
+
+.prose table:not(.sg-bench-table):not(.not-prose table) tbody tr:last-child {
+  border-bottom: 0 !important;
 }
 
 .prose table:not(.sg-bench-table):not(.not-prose table) thead th {
@@ -186,8 +206,15 @@
 
 .prose table:not(.sg-bench-table):not(.not-prose table) :is(th, td) code {
   word-break: normal !important;
-  overflow-wrap: anywhere !important;
-  white-space: normal !important;
+  overflow-wrap: break-word;
+  white-space: inherit;
+}
+
+@media (max-width: 640px) {
+  .prose table:not(.sg-bench-table):not(.not-prose table) :is(th, td) code {
+    overflow-wrap: anywhere !important;
+    white-space: normal !important;
+  }
 }
 
 .prose table:not(.sg-bench-table):not(.not-prose table):has(tr > :nth-child(6)) :is(th, td) {
@@ -195,9 +222,19 @@
 }
 
 @media (min-width: 768px) {
-  .prose table:not(.sg-bench-table):not(.not-prose table):not([data-table-wrapper] table):not(:has(tr > :nth-child(5))) {
+  .prose table:not(.sg-bench-table):not(.not-prose table):has(tr > :nth-child(3)):not(:has(tr > :nth-child(5))) :is(th, td):first-child {
+    min-width: 200px !important;
+  }
+
+  .prose table:not(.sg-bench-table):not(.not-prose table):not([data-table-wrapper] table):not(:has(tr > :nth-child(3))) {
     display: table !important;
     width: 100% !important;
+    table-layout: fixed !important;
+  }
+
+  .prose table:not(.sg-bench-table):not(.not-prose table):not([data-table-wrapper] table):not(:has(tr > :nth-child(3))) :is(th, td) code {
+    overflow-wrap: anywhere;
+    white-space: normal;
   }
 }
 
@@ -206,6 +243,9 @@
 }
 
 /* Dark mode support for prose tables */
+:is(html.dark, [data-theme="dark"]) .prose table:not(.sg-bench-table):not(.not-prose table) tbody tr {
+  border-bottom-color: rgba(255, 255, 255, 0.1) !important;
+}
 :is(html.dark, [data-theme="dark"]) .prose table:not(.sg-bench-table):not(.not-prose table) thead th {
   background-color: rgba(255, 255, 255, 0.05) !important;
 }
@@ -216,6 +256,21 @@
 
 :is(html.dark, [data-theme="dark"]) .prose table:not(.sg-bench-table):not(.not-prose table) tbody tr:nth-child(even) td {
   background-color: rgba(255, 255, 255, 0.05) !important;
+}
+
+/* Muted inline benchmark / table footnotes (WCAG AA/AAA in both themes). */
+.prose .sg-muted-note {
+  font-size: 0.85em;
+  line-height: 1.55;
+  color: #525252;
+  margin: 0.5rem 0 1rem 0;
+}
+
+:is(html.dark, [data-theme="dark"]) .prose .sg-muted-note,
+:is(html.dark, [data-theme="dark"]) .prose div[style*="color: rgb(107, 114, 128)"],
+:is(html.dark, [data-theme="dark"]) .prose div[style*="color:#6b7280"],
+:is(html.dark, [data-theme="dark"]) .prose div[style*="color: #6b7280"] {
+  color: #a1a1a1 !important;
 }
 
 /* Cookbook directory and cards (/src/snippets/_model_directory.jsx). */
@@ -475,7 +530,7 @@ html.dark .sgc-dir-options,
 }
 
 .sgc-pill-count {
-  color: #737373;
+  color: #595959;
   font-size: 11.5px;
   font-weight: 500;
   line-height: 1.25;
@@ -585,6 +640,7 @@ html.dark .sgc-dir-options,
   border-bottom: 0 !important;
   text-decoration: none !important;
   vertical-align: middle;
+  white-space: nowrap;
 }
 
 .prose a.sg-hf-link::before {
@@ -601,7 +657,7 @@ html.dark .sgc-dir-options,
   text-underline-offset: 0.34em;
   text-decoration-thickness: 1px;
   text-decoration-skip-ink: none;
-  text-decoration-color: #d55816;
+  text-decoration-color: #b8440b;
 }
 
 :is(html.dark, [data-theme="dark"]) .prose a.sg-hf-link > span {
@@ -957,6 +1013,7 @@ html.dark .sgc-dir-options,
 
 .prose:has(.sgc-recipe-tags):has(.sgd-command-builder) {
   overflow-x: clip;
+  overflow-clip-margin: 44px;
   overflow-y: visible;
 }
 
@@ -1159,7 +1216,7 @@ html.dark .sg-command-visualizer input[type="range"],
 }
 
 .sg-mamba-calc code {
-  padding-block: 3px;
+  padding-block: 3px !important;
 }
 
 @supports not (text-box-trim: trim-both) {
@@ -1240,7 +1297,7 @@ html.dark .sg-specbundle label small,
   color: #ffffff !important;
 }
 
-.sg-command-visualizer.sg-specbundle input[type="checkbox"] {
+.sg-command-visualizer.sg-specbundle :not(.sg-checkbox-row) > input[type="checkbox"] {
   margin: 0 !important;
 }
 
@@ -3567,9 +3624,11 @@ html.dark .sgd-command-builder,
 
 .sgd-builder-section-heading {
   display: flex;
-  gap: 6px;
+  flex-wrap: wrap;
+  gap: 4px 6px;
   align-items: baseline;
   justify-content: space-between;
+  min-width: 0;
 }
 
 .sgd-builder-section-heading > span {
@@ -3591,6 +3650,8 @@ html.dark .sgd-command-builder,
   gap: 6px;
   align-items: baseline;
   justify-content: flex-end;
+  min-width: 0;
+  max-width: 100%;
 }
 
 .sgd-builder-section-meta > small.sgd-builder-resolved-val {
@@ -5329,11 +5390,11 @@ html.dark :not(pre) > code,
 
 /* Theme-aware WCAG AA status tokens for support matrices (e.g. Ascend quantization). */
 .sg-status-ok {
-  color: #15803d;
+  color: #166534;
 }
 
 .sg-status-tbd {
-  color: #a16207;
+  color: #854d0e;
 }
 
 .sg-status-wip {

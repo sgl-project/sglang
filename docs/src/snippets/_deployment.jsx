@@ -3961,7 +3961,7 @@ export const Deployment = ({ config, benchmarks, agenticLink }) => {
         style={{ scrollMarginTop: "104px" }}
         aria-label={`${config.modelName} command builder`}
       >
-        <nav className="sgd-builder-scope-tabs" role="tablist" aria-label="Command builder scope">
+        <div className="sgd-builder-scope-tabs" role="tablist" aria-label="Command builder scope">
           {["base", "serve", "request"].map((scope, idx, scopes) => (
             <button
               type="button"
@@ -3987,7 +3987,7 @@ export const Deployment = ({ config, benchmarks, agenticLink }) => {
               <span>{scopeLabel[scope]}</span>
             </button>
           ))}
-        </nav>
+        </div>
 
         <div className="sgd-builder-main" data-scope={builderScope}>
           <div
