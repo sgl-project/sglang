@@ -571,7 +571,7 @@ class TestFdfoOverlap(CustomTestCase):
         self.launch([retained], one_token=True)
         retained.kv.req_pool_idx = 1
 
-        adder = self._make_prefill_adder(available_size=4, rem_input_tokens=8)
+        adder = self._make_prefill_adder(available_size=3, rem_input_tokens=8)
         result = self.scheduler.process_dllm_staging_reqs(adder, [fresh, retained])
         self.assertEqual(result, AddReqResult.NO_TOKEN)
         self.assertEqual(adder.can_run_list, [retained])
@@ -579,7 +579,7 @@ class TestFdfoOverlap(CustomTestCase):
         self.assertEqual(adder.memory_budget.total_offset, 0)
         self.assertEqual(adder.memory_budget.current_offset, 0)
 
-        adder.memory_budget.allocator.available_size.return_value = 5
+        adder.memory_budget.allocator.available_size.return_value = 4
         self.assertEqual(adder.add_dllm_staging_req(fresh), AddReqResult.CONTINUE)
         self.assertEqual(fresh.extend_len, 4)
 

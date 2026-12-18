@@ -766,12 +766,11 @@ class PrefillAdder:
                 return 0
             if not reuses_kv:
                 need = self.ceil_paged_tokens(self.dllm_block_size)
-                if int(self.cur_rem_tokens) - self.page_size < need:
+                if int(self.cur_rem_tokens) < need:
                     return 0
                 if (
                     self.is_hybrid_swa
-                    and int(self.memory_budget.remaining_window_tokens) - self.page_size
-                    < need
+                    and int(self.memory_budget.remaining_window_tokens) < need
                 ):
                     return 0
             return self.dllm_block_size
