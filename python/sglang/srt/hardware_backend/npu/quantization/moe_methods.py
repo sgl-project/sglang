@@ -440,9 +440,13 @@ class NPUW4A4MXFP4MoEMethod(_NPUMoEMethodBase):
     ) -> None:
         self._validate_weight_prefix(layer, weight_prefix)
 
-        dispatcher = getattr(layer, "dispatcher", None)
-        config = getattr(dispatcher, "moe_ascend_ops_config", None)
-        fused = config is not None and config.uses_fused_op
+        # Only the ascend_ops dispatcher selects the MegaMoE weight layout.
+        from sglang.srt.layers.moe.utils import AscendOpsConfig
+
+        config = getattr(
+            getattr(layer, "dispatcher", None), "moe_ascend_ops_config", None
+        )
+        fused = isinstance(config, AscendOpsConfig) and config.uses_fused_op
         customize_dtype = None
         if fused:
             from sglang.srt.hardware_backend.npu.utils import is_npu_arch35
