@@ -383,6 +383,11 @@ class TestSyncTokenScoring(unittest.TestCase):
             engine.loop.close()
 
 
+class _IntakeScheduler(Scheduler):
+    def __init__(self) -> None:
+        pass
+
+
 class TestSWAMultiItemScoringIngressGuard(CustomTestCase):
     def setUp(self):
         self.addCleanup(restore_context, snapshot_context())
@@ -390,7 +395,7 @@ class TestSWAMultiItemScoringIngressGuard(CustomTestCase):
     def _make_intake_scheduler(
         self, *, min_positive_swa_window: int | None
     ) -> Scheduler:
-        scheduler = Scheduler.__new__(Scheduler)
+        scheduler = _IntakeScheduler()
         scheduler.enable_session_radix_cache = False
         scheduler.enable_unified_cache_external_linker = False
         scheduler.model_config = SimpleNamespace(

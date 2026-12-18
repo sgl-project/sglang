@@ -562,12 +562,16 @@ class TestRayAttentionDpPortArgs(CustomTestCase):
                     )
 
 
+class _InitInfoController(DataParallelController):
+    def __init__(self) -> None:
+        self._scheduler_init_info_lock = threading.Lock()
+        self._scheduler_init_infos = []
+
+
 class TestInitInfoReply(CustomTestCase):
     @staticmethod
     def _reply(*scheduler_infos):
-        controller = DataParallelController.__new__(DataParallelController)
-        controller._scheduler_init_info_lock = threading.Lock()
-        controller._scheduler_init_infos = []
+        controller = _InitInfoController()
         controller._record_scheduler_init_infos(list(scheduler_infos))
         return controller.get_init_info()
 

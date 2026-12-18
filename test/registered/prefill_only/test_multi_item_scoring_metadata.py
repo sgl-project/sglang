@@ -57,11 +57,14 @@ def _run(fb, enable_mis=True, min_positive_swa_window=None):
     return FlashInferAttnBackend._process_multi_item_scoring(backend, fb)
 
 
+class _DummyRadixAttention(RadixAttention):
+    def __init__(self, sliding_window_size: int) -> None:
+        torch.nn.Module.__init__(self)
+        self.sliding_window_size = sliding_window_size
+
+
 def _dummy_radix_module(sliding_window_size: int) -> RadixAttention:
-    mod = RadixAttention.__new__(RadixAttention)
-    torch.nn.Module.__init__(mod)
-    mod.sliding_window_size = sliding_window_size
-    return mod
+    return _DummyRadixAttention(sliding_window_size)
 
 
 class TestMISMetadataBuild(CustomTestCase):
