@@ -95,9 +95,10 @@ class RoutedExpertsForcing:
         max_tokens: int,
         host_table: torch.Tensor,
         pin_memory: bool,
+        directory: Optional[str] = None,
     ):
         self.layout = layout
-        self.store = HeldRoutesStore(max_tokens)
+        self.store = HeldRoutesStore(max_tokens, directory=directory)
         self.layer_ordinals = {
             layer_id: i for i, layer_id in enumerate(layout.moe_layer_ids)
         }
@@ -146,6 +147,7 @@ class RoutedExpertsForcing:
             max_tokens=get_exec().features.routed_experts_forcing_max_tokens,
             host_table=capturer.host_cache.buffer,
             pin_memory=is_pin_memory_available(),
+            directory=get_exec().features.routed_experts_forcing_dir,
         )
 
     def capability(self) -> dict:
@@ -234,7 +236,9 @@ class RoutedExpertsForcing:
             return
         slots = req_to_token[req.kv.req_pool_idx, start:end].to("cpu", torch.int64)
         rows = self.layout.narrow(self._host_table[slots].numpy())
-        state.held = state.held.extended(RouteSegment(start=start, routes=rows))
+        state.held = state.held.extended(
+            RouteSegment(start=start, routes=self.store.keep(rows))
+        )
         state.retract_snapshots += 1
 
     def commit_on_finish(self, req: Req) -> None:

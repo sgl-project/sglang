@@ -1,6 +1,7 @@
 """Routed-experts forcing with fake capture tables, and its forced top-k."""
 
 import contextlib
+import tempfile
 import unittest
 from array import array
 from types import SimpleNamespace
@@ -30,7 +31,11 @@ from sglang.srt.state_capturer.routed_experts_forcing import (
     gate_mirror_problem,
     set_global_routed_experts_forcing,
 )
-from sglang.srt.state_capturer.routed_experts_store import RouteLayout, RouteSegment
+from sglang.srt.state_capturer.routed_experts_store import (
+    FileRows,
+    RouteLayout,
+    RouteSegment,
+)
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase, enter_scope, published_topology
 
@@ -48,7 +53,7 @@ class _Engine:
     on the weight version and the position. Every computed position writes its
     routes at a fresh KV slot, as the capturer does; slots are never reused."""
 
-    def __init__(self):
+    def __init__(self, directory=None):
         self.host = torch.zeros((512, 3, 2), dtype=torch.int32)
         self.req_to_token = torch.zeros((8, 64), dtype=torch.int64)
         self.forcing = RoutedExpertsForcing(
@@ -56,6 +61,7 @@ class _Engine:
             max_tokens=10_000,
             host_table=self.host,
             pin_memory=False,
+            directory=directory,
         )
         self.version = 0
         self._next_slot = 0
@@ -212,6 +218,37 @@ class TestRoutedExpertsForcing(CustomTestCase):
                 "retract_snapshots": 0,
             },
         )
+
+    def test_directory_holds_retract_snapshots_and_commits(self):
+        """With a directory, a retract's snapshot and the committed turn are
+        forced from files."""
+        with tempfile.TemporaryDirectory() as directory:
+            engine = _Engine(directory=directory)
+            set_global_routed_experts_forcing(engine.forcing)
+            prompt = list(range(10, 16))
+            turn1, _ = engine.request("s", prompt, force_len=0)
+            engine.extend(turn1, 0, 6)
+            turn1.output_ids.append(99)
+            engine.decode(turn1, 3)
+            before = engine.rows(turn1, 0, 9)
+
+            engine.retract(turn1)
+            (snapshot,) = turn1.routed_experts_forcing_state.held.segments
+            self.assertIsInstance(snapshot.routes, FileRows)
+            engine.version = 1
+            self.assertEqual(int(engine.extend(turn1, 0, 10).mask.sum()), 9)
+            self.assertTrue(_same_sets(engine.rows(turn1, 0, 9), before))
+            engine.finish(turn1)
+            committed = engine.rows(turn1, 0, 9)
+
+            tokens = prompt + list(turn1.output_ids) + [7, 8]
+            turn2, refusal = engine.request("s", tokens, force_len=9)
+            self.assertIsNone(refusal)
+            for segment in turn2.routed_experts_forcing_state.held.segments:
+                self.assertIsInstance(segment.routes, FileRows)
+            engine.version = 2
+            self.assertEqual(int(engine.extend(turn2, 0, 12).mask.sum()), 9)
+            self.assertTrue(_same_sets(engine.rows(turn2, 0, 9), committed))
 
     def test_radix_namespace_composes_with_an_existing_extra_key(self):
         req = Req(

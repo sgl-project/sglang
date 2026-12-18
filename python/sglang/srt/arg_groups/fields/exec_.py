@@ -196,9 +196,17 @@ class ExecFeatures(msgspec.Struct):
     ] = False
     routed_experts_forcing_max_tokens: A[
         int,
-        "Maximum tokens of held routed experts per TP rank, in host memory; the "
-        "least recently used sessions are evicted first.",
+        "Maximum tokens of held routed experts per TP rank, in host memory or "
+        "--routed-experts-forcing-dir; the least recently used sessions are evicted "
+        "first.",
     ] = 4_000_000
+    routed_experts_forcing_dir: A[
+        Optional[str],
+        "Directory for the held routed experts instead of host memory. Each TP rank "
+        "keeps its rows in files of a subdirectory of its own and removes them as "
+        "they are released and when it exits. A killed process leaves its files, so "
+        "give each job a fresh directory and remove it with the job.",
+    ] = None
     enable_return_indexer_topk: A[
         bool,
         "Enable returning indexer topk indices of layers with indexer with "
