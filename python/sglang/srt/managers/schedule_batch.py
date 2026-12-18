@@ -94,6 +94,7 @@ from sglang.srt.model_executor.forward_batch_info import direct_load_back_ints_t
 from sglang.srt.model_executor.forward_mode import CaptureHiddenMode, ForwardMode
 from sglang.srt.multimodal.modality import Modality
 from sglang.srt.observability.metrics_collector import DPBalanceStats, DPCooperationInfo
+from sglang.srt.platforms import current_platform
 from sglang.srt.sampling.custom_logit_processor import has_first_row_only_processor
 from sglang.srt.sampling.sampling_batch_info import SamplingBatchInfo
 from sglang.srt.sampling.sampling_params_pool import SamplingRows
@@ -1578,6 +1579,30 @@ class ScheduleBatch(ScheduleBatchDisaggregationDecodeMixin):
             if selected_indices is None
             else [self.reqs[i] for i in selected_indices]
         )
+        if selected_indices is not None:
+            self._mem_capped_decode_steps = 1
+        elif self.spec_algorithm.is_none():
+            steps = current_platform.select_decode_steps(self)
+            if steps > 1:
+                needed_k = sum(
+                    ceil_align(req.kv.kv_allocated_len + steps, page_size)
+                    - ceil_align(req.kv.kv_allocated_len, page_size)
+                    for req in requests
+                ) + num_beam_member_rows(requests)
+                from sglang.srt.mem_cache.capacity import check_decode_capacity
+
+                if check_decode_capacity(
+                    self.tree_cache,
+                    self.token_to_kv_pool_allocator,
+                    num_tokens=needed_k,
+                    requests=requests,
+                    spec_algorithm=self.spec_algorithm,
+                ):
+                    self._mem_capped_decode_steps = None
+                    return needed_k
+                self._mem_capped_decode_steps = 1
+            else:
+                self._mem_capped_decode_steps = None
 
         allocated_lens, target_lens, _ = decode_alloc_targets(
             requests, page_size=page_size
@@ -1761,12 +1786,41 @@ class ScheduleBatch(ScheduleBatchDisaggregationDecodeMixin):
         if self.model_config.is_encoder_decoder:
             self.prepare_encoder_info_decode()
 
+        mem_capped = getattr(self, "_mem_capped_decode_steps", None)
+        self._mem_capped_decode_steps = None
+        steps = current_platform.select_decode_steps(self)
+        if mem_capped is not None:
+            steps = min(steps, mem_capped)
+        allocator = getattr(self, "token_to_kv_pool_allocator", None)
+        if steps > 1 and allocator is not None and self.tree_cache is not None:
+            from sglang.srt.mem_cache.capacity import check_decode_capacity
+
+            page_size = allocator.page_size
+            needed_k = sum(
+                ceil_align(req.kv.kv_allocated_len + steps, page_size)
+                - ceil_align(req.kv.kv_allocated_len, page_size)
+                for req in self.reqs
+            ) + num_beam_member_rows(self.reqs)
+            if not check_decode_capacity(
+                self.tree_cache,
+                allocator,
+                num_tokens=needed_k,
+                requests=self.reqs,
+                spec_algorithm=self.spec_algorithm,
+            ):
+                steps = 1
+        self.decode_steps = steps
+        self.decode_step0_snapshot = None
+        self.decode_step_plan = None
+        self.written_token_locs = None
+
         # Allocate memory (DSV4-NPU c{4,128}_state alloc lens are computed inside
         # the allocator, triggered from mem_cache/common.py.)
         self.out_cache_loc = alloc_for_decode(self, token_per_req=1)
 
         for req in self.reqs:
             req.decode_batch_idx += 1
+            req.inflight_decode_tokens = steps
 
         # New-tensor avoids racing model_worker_batch refs queued for
         # overlap forward.
@@ -1775,6 +1829,34 @@ class ScheduleBatch(ScheduleBatchDisaggregationDecodeMixin):
         self.orig_seq_lens = self.orig_seq_lens + 1
         # Sum is recomputed lazily by ForwardBatch.init_new.
         self.seq_lens_sum = None
+
+        if steps > 1:
+            step_seq_lens = [self.seq_lens]
+            step_seq_lens_cpu = [self.seq_lens_cpu]
+            step_orig_seq_lens = [self.orig_seq_lens]
+            step_locs = [self.out_cache_loc]
+            self.decode_step0_snapshot = (
+                self.seq_lens,
+                self.seq_lens_cpu,
+                self.orig_seq_lens,
+                self.out_cache_loc,
+            )
+            for _ in range(1, steps):
+                loc_s = alloc_for_decode(self, token_per_req=1)
+                self.seq_lens = self.seq_lens + 1
+                self.seq_lens_cpu = self.seq_lens_cpu + 1
+                self.orig_seq_lens = self.orig_seq_lens + 1
+                step_seq_lens.append(self.seq_lens)
+                step_seq_lens_cpu.append(self.seq_lens_cpu)
+                step_orig_seq_lens.append(self.orig_seq_lens)
+                step_locs.append(loc_s)
+            self.decode_step_plan = (
+                tuple(step_seq_lens),
+                tuple(step_seq_lens_cpu),
+                tuple(step_orig_seq_lens),
+                tuple(step_locs),
+            )
+            self.written_token_locs = torch.cat(step_locs, dim=0)
 
         if self.hisparse_coordinator is not None:
             self.hisparse_coordinator.map_last_loc_to_buffer(

@@ -1120,16 +1120,30 @@ class SchedulerBatchResultProcessor:
         if result.copy_done is not None:
             result.copy_done.synchronize()
         next_token_ids = result.next_token_ids
-        # CUDA workers return a tensor, MLX a host list[int].
+        is_ordinary_decode = (
+            batch.forward_mode.is_decode() and batch.spec_algorithm.is_none()
+        )
+        # CUDA workers return a 1D tensor, multi-step decode blocks return a
+        # 2D [batch, K] tensor, and MLX returns a host list[int].
         if torch.is_tensor(next_token_ids):
-            next_token_ids = next_token_ids.tolist()
+            if is_ordinary_decode and next_token_ids.ndim == 2:
+                next_token_ids = next_token_ids.reshape(-1).tolist()
+            else:
+                next_token_ids = next_token_ids.tolist()
+        elif (
+            is_ordinary_decode
+            and isinstance(next_token_ids, list)
+            and next_token_ids
+            and isinstance(next_token_ids[0], list)
+        ):
+            next_token_ids = [tok for row in next_token_ids for tok in row]
 
         output_ids = []
         grammar_rejected_rows = [False] * len(batch.reqs)
         if batch.forward_mode.is_decode():
             if batch.spec_algorithm.is_none():
-                accept_lens = [1] * len(batch.reqs)
-                stride = 1
+                stride = getattr(result, "num_non_draft_tokens_per_req", 1)
+                accept_lens = [stride] * len(batch.reqs)
             else:
                 accept_lens = result.accept_lens_cpu = result.accept_lens.tolist()
                 stride = _get_speculative_output_stride(result)
@@ -1813,6 +1827,7 @@ class SchedulerBatchResultProcessor:
         """Settle a row whose finish state is up to date. ``output_emitted`` is
         set for a row emit_decode_output already streamed: its completion time
         and customized info were taken there."""
+        req.inflight_decode_tokens = 1
         lazy = get_exec().mamba.enable_mamba_extra_buffer_lazy
         known_mamba_boundary = None
         completed_mamba_boundary = None
