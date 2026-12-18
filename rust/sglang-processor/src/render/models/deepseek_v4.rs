@@ -122,6 +122,11 @@ pub(crate) fn render(
     request: Value,
     defaults: &HashMap<String, Value>,
 ) -> Result<(RenderedPrompt, Vec<String>), String> {
+    if let Some(message) =
+        super::template_context::request_chat_template_error(&request, Some(defaults))
+    {
+        return Err(message.into());
+    }
     let thinking = thinking(&request, defaults);
     let (effort, budget) = effort(v41, &request, defaults)?;
     let task = task(&request)?;

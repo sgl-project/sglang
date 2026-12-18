@@ -1,6 +1,7 @@
 //! Native port of Python's `conversation.py` legacy chat templates.
 
 use std::borrow::Cow;
+use std::collections::HashMap;
 use std::path::Path;
 
 use dynamo_protocols::types::{
@@ -12,6 +13,7 @@ use dynamo_protocols::types::{
 use dynamo_renderer::OAIChatLikeRequest;
 use serde_json::Value;
 
+use super::thinking::{ThinkingPolicy, fixed_checkpoint_policy, legacy_template_toggle};
 use super::{OneOrMany, TemplateError, requested_thinking};
 
 mod builtins;
@@ -96,9 +98,135 @@ impl Default for LegacySpec {
 #[derive(Clone)]
 pub struct LegacyFormatter {
     pub(super) spec: LegacySpec,
+    reasoning: PrefixPolicy,
+    has_reasoning_parser: bool,
+    pub(super) model_hooks: super::models::ModelReasoningHooks,
+}
+
+/// The serving layer can append a reasoning opener after the conversation is
+/// rendered. Checkpoint detection overrides detector defaults in Python.
+#[derive(Clone, Copy, Default)]
+enum PrefixPolicy {
+    #[default]
+    Never,
+    Always,
+    Toggle {
+        key: &'static str,
+        default_enabled: bool,
+    },
+    Effort,
+    MiniMax,
+}
+
+impl PrefixPolicy {
+    fn for_parser(parser: &str, checkpoint: Option<&str>) -> Self {
+        // `reasoning_parser.py`: these detectors think internally and never
+        // require the opener from `_apply_conversation_template`.
+        match parser {
+            "deepseek-v3" | "deepseek-v4" | "deepseek-v41" | "dots" | "ergo" | "ernie55"
+            | "flint" | "gigachat4" | "glm45" | "interns1" | "iquest_q1" | "ling3" | "mimo"
+            | "minimax" | "nanbeige" | "poolside_v1" | "qwen3" | "qwen3-thinking" | "qwen4"
+            | "xing4_0" => {
+                return Self::Never;
+            }
+            "minimax-m3" => return Self::MiniMax,
+            // `serving_chat.py::_get_reasoning_from_request`: Hunyuan ignores
+            // checkpoint toggle defaults and uses effort/no_think rules; fail closed.
+            "hunyuan" => return Self::Always,
+            _ => {}
+        }
+        if let Some(source) = checkpoint {
+            match fixed_checkpoint_policy(source) {
+                Some(ThinkingPolicy::Always) => return Self::Always,
+                Some(ThinkingPolicy::ReasoningEffort) => return Self::Effort,
+                _ => {}
+            }
+            match legacy_template_toggle(source) {
+                ThinkingPolicy::TemplateToggle {
+                    key,
+                    default_enabled,
+                } => {
+                    return Self::Toggle {
+                        key,
+                        default_enabled,
+                    };
+                }
+                ThinkingPolicy::Always => return Self::Always,
+                _ => {}
+            }
+        }
+        // `_get_reasoning_from_request` falls back to the detector's own
+        // reasoning_default.
+        match parser {
+            "kimi_k2" | "kimi_k3" => Self::Toggle {
+                key: "thinking",
+                default_enabled: true,
+            },
+            "nemotron_3" | "granite_thinking_parser" => Self::Toggle {
+                key: "enable_thinking",
+                default_enabled: true,
+            },
+            "gemma4" | "response_template" => Self::Toggle {
+                key: "enable_thinking",
+                default_enabled: false,
+            },
+            "mistral" => Self::Effort,
+            _ => Self::Always,
+        }
+    }
 }
 
 impl LegacyFormatter {
+    pub(super) fn with_model_type(spec: LegacySpec, model_type: Option<&str>) -> Self {
+        Self {
+            spec,
+            reasoning: PrefixPolicy::Never,
+            has_reasoning_parser: false,
+            model_hooks: super::models::ModelReasoningHooks::from_model_type(model_type),
+        }
+    }
+
+    #[cfg(test)]
+    pub(super) fn new(spec: LegacySpec) -> Self {
+        Self::with_model_type(spec, None)
+    }
+
+    pub(super) fn configure_reasoning(&mut self, parser: &str, checkpoint: Option<&str>) {
+        self.reasoning = PrefixPolicy::for_parser(parser, checkpoint);
+        self.has_reasoning_parser = true;
+    }
+
+    pub(super) fn may_append_reasoning_prefix(
+        &self,
+        kwargs: &HashMap<String, Value>,
+        effort: Option<&Value>,
+    ) -> bool {
+        if self.spec.has_enable_thinking_suffix
+            && (self.has_reasoning_parser
+                || kwargs
+                    .get("enable_thinking")
+                    .is_some_and(|value| !value.is_null()))
+        {
+            return true;
+        }
+        match self.reasoning {
+            PrefixPolicy::Never => false,
+            PrefixPolicy::Always => true,
+            PrefixPolicy::Toggle {
+                key,
+                default_enabled: true,
+            } => kwargs.get(key) != Some(&Value::Bool(false)),
+            PrefixPolicy::Toggle {
+                key,
+                default_enabled: false,
+            } => kwargs.get(key) == Some(&Value::Bool(true)),
+            PrefixPolicy::Effort => effort.is_some_and(|value| value != "none"),
+            PrefixPolicy::MiniMax => kwargs
+                .get("thinking_mode")
+                .is_some_and(|value| value == "enabled"),
+        }
+    }
+
     pub(super) fn render(&self, request: &dyn OAIChatLikeRequest) -> Result<String, TemplateError> {
         let enable_thinking = request
             .chat_template_args()
@@ -1053,9 +1181,7 @@ mod tests {
             ]
         }))
         .unwrap();
-        LegacyFormatter { spec: spec(style) }
-            .render(&request)
-            .unwrap()
+        LegacyFormatter::new(spec(style)).render(&request).unwrap()
     }
 
     /// Every separator style renders exactly like Python's `Conversation.get_prompt()`.
@@ -1177,7 +1303,7 @@ mod tests {
         .unwrap();
         let mut spec = spec("LLAMA2");
         spec.system_message = String::new();
-        let rendered = LegacyFormatter { spec }.render(&request).unwrap();
+        let rendered = LegacyFormatter::new(spec).render(&request).unwrap();
         assert_eq!(rendered, "[INST] Hello ASSISTANT World|sep2|USER");
     }
 
@@ -1194,7 +1320,7 @@ mod tests {
             ]
         }))
         .unwrap();
-        let rendered = LegacyFormatter { spec }.render(&request).unwrap();
+        let rendered = LegacyFormatter::new(spec).render(&request).unwrap();
         assert_eq!(rendered, "USER: Hello|sep|ASSISTANT: World|sep|ASSISTANT:");
     }
 
@@ -1212,7 +1338,7 @@ mod tests {
             }]
         }))
         .unwrap();
-        let rendered = LegacyFormatter { spec }.render(&request).unwrap();
+        let rendered = LegacyFormatter::new(spec).render(&request).unwrap();
         assert_eq!(
             rendered,
             "sys|sep|USER\nx Audio 1: <|audio_bos|><|AUDIO|><|audio_eos|>\n y Audio 2: <|audio_bos|><|AUDIO|><|audio_eos|>\n|sep|ASSISTANT\n"
@@ -1232,7 +1358,7 @@ mod tests {
             }]
         }))
         .unwrap();
-        let rendered = LegacyFormatter { spec }.render(&request).unwrap();
+        let rendered = LegacyFormatter::new(spec).render(&request).unwrap();
         assert_eq!(
             rendered,
             "sysUSER: <|IMAGE_START|><|IMAGE_PLACEHOLDER|><|IMAGE_END|>What is this?\nASSISTANT: "
@@ -1251,7 +1377,7 @@ mod tests {
         // on a list / None) — error deliberately.
         let mut spec = spec("QWEN2_VL_EMBED");
         spec.stop_str = Some(OneOrMany::Many(vec!["a".into(), "b".into()]));
-        let error = LegacyFormatter { spec }.render(&request).unwrap_err();
+        let error = LegacyFormatter::new(spec).render(&request).unwrap_err();
         assert!(error.to_string().contains("stop_str"));
         // The built-in gme-qwen2-vl registers a single-string stop.
         let spec = builtin_template("gme-qwen2-vl").unwrap();
@@ -1296,9 +1422,7 @@ mod tests {
     /// roles are rejected.
     #[test]
     fn content_extraction_matches_python() {
-        let formatter = LegacyFormatter {
-            spec: spec("CHATML"),
-        };
+        let formatter = LegacyFormatter::new(spec("CHATML"));
         // User array content concatenates text parts.
         let request = serde_json::from_value::<CreateChatCompletionRequest>(serde_json::json!({
             "model": "test",
@@ -1373,11 +1497,9 @@ mod tests {
             ],
             ..Default::default()
         };
-        let rendered = LegacyFormatter {
-            spec: spec("ADD_COLON_SINGLE"),
-        }
-        .render(&request)
-        .unwrap();
+        let rendered = LegacyFormatter::new(spec("ADD_COLON_SINGLE"))
+            .render(&request)
+            .unwrap();
         assert_eq!(rendered, "sys|sep|USER: Hello|sep|ASSISTANT:");
     }
 
@@ -1613,5 +1735,79 @@ mod tests {
                 String::new()
             )
         );
+    }
+
+    #[test]
+    fn prefix_policy_matches_python_detectors_for_ergo_response_template_and_hunyuan() {
+        use serde_json::Value;
+        use std::collections::HashMap;
+
+        let legacy_with = |parser: &str, checkpoint: Option<&str>| {
+            let mut formatter = LegacyFormatter::new(builtin_template("chatml").unwrap());
+            formatter.configure_reasoning(parser, checkpoint);
+            formatter
+        };
+        let empty = HashMap::new();
+        let enable_true = HashMap::from([("enable_thinking".to_owned(), Value::Bool(true))]);
+        let enable_false = HashMap::from([("enable_thinking".to_owned(), Value::Bool(false))]);
+        let thinking_false = HashMap::from([("thinking".to_owned(), Value::Bool(false))]);
+        let minimax_enabled =
+            HashMap::from([("thinking_mode".to_owned(), Value::String("enabled".into()))]);
+
+        // `ergo` thinks internally -> Never appends a legacy prefix even with checkpoint toggles.
+        let ergo = legacy_with("ergo", Some("{{ enable_thinking | default(true) }}"));
+        assert!(!ergo.may_append_reasoning_prefix(&empty, None));
+        assert!(!ergo.may_append_reasoning_prefix(&enable_true, None));
+
+        // `response_template` defaults to explicit `enable_thinking` (false unless true),
+        // while a checkpoint template toggle still overrides the detector default.
+        let rt_plain = legacy_with("response_template", None);
+        assert!(!rt_plain.may_append_reasoning_prefix(&empty, None));
+        assert!(!rt_plain.may_append_reasoning_prefix(&enable_false, None));
+        assert!(rt_plain.may_append_reasoning_prefix(&enable_true, None));
+
+        let rt_ckpt = legacy_with(
+            "response_template",
+            Some("{{ enable_thinking | default(true) }}"),
+        );
+        assert!(rt_ckpt.may_append_reasoning_prefix(&empty, None));
+        assert!(!rt_ckpt.may_append_reasoning_prefix(&enable_false, None));
+
+        // `hunyuan` fails closed BEFORE checkpoint `default(false)` toggles so
+        // Hunyuan effort-driven reasoning is never silently omitted on legacy templates.
+        let hunyuan_toggle_false =
+            legacy_with("hunyuan", Some("{{ enable_thinking | default(false) }}"));
+        assert!(hunyuan_toggle_false.may_append_reasoning_prefix(&empty, None));
+        assert!(hunyuan_toggle_false.may_append_reasoning_prefix(&enable_false, None));
+        let hunyuan_plain = legacy_with("hunyuan", None);
+        assert!(hunyuan_plain.may_append_reasoning_prefix(&empty, None));
+
+        // Sanity-check representative existing policies.
+        let qwen3 = legacy_with("qwen3", Some("{{ enable_thinking | default(true) }}"));
+        assert!(!qwen3.may_append_reasoning_prefix(&enable_true, None));
+
+        let kimi = legacy_with("kimi_k2", None);
+        assert!(kimi.may_append_reasoning_prefix(&empty, None));
+        assert!(!kimi.may_append_reasoning_prefix(&thinking_false, None));
+
+        let nemotron = legacy_with("nemotron_3", None);
+        assert!(nemotron.may_append_reasoning_prefix(&empty, None));
+        assert!(!nemotron.may_append_reasoning_prefix(&enable_false, None));
+
+        let gemma4 = legacy_with("gemma4", None);
+        assert!(!gemma4.may_append_reasoning_prefix(&empty, None));
+        assert!(gemma4.may_append_reasoning_prefix(&enable_true, None));
+
+        let mistral = legacy_with("mistral", None);
+        assert!(!mistral.may_append_reasoning_prefix(&empty, None));
+        assert!(!mistral.may_append_reasoning_prefix(&empty, Some(&Value::String("none".into()))));
+        assert!(mistral.may_append_reasoning_prefix(&empty, Some(&Value::String("high".into()))));
+
+        let m3 = legacy_with("minimax-m3", Some("{{ enable_thinking | default(false) }}"));
+        assert!(!m3.may_append_reasoning_prefix(&empty, None));
+        assert!(m3.may_append_reasoning_prefix(&minimax_enabled, None));
+
+        let r1 = legacy_with("deepseek-r1", None);
+        assert!(r1.may_append_reasoning_prefix(&empty, None));
     }
 }

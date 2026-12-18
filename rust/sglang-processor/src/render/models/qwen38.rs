@@ -10,8 +10,8 @@ use super::pydantic_dump::{
     continues_final_message, engine_message, parse_tool_arguments, split_continuation,
 };
 use super::template_context::{
-    decline_reserved_kwargs, join_text_parts, prepare_model_jinja_args, prints_unlike_python,
-    render_model_jinja, template_tools,
+    join_text_parts, prepare_model_jinja_args, prints_unlike_python, render_model_jinja,
+    template_tools,
 };
 use crate::chat_protocol::is_media_part_type;
 use crate::render::RenderError;
@@ -46,20 +46,19 @@ pub(crate) fn takes_content_parts(template: &str) -> bool {
 pub(crate) fn render(
     formatter: &PromptFormatter,
     content_parts: bool,
-    mut request: Value,
+    request: &Value,
     defaults: &HashMap<String, Value>,
 ) -> Result<(String, String), RenderError> {
-    let args = prepare_model_jinja_args(&request, defaults, decline_reserved_kwargs)?;
-    let tools = template_tools(&request)?;
-    // Read before `messages` is taken out of the request.
-    let continuing = continues_final_message(&request)?;
-    let Some(Value::Array(messages)) = request.get_mut("messages").map(Value::take) else {
+    let args = prepare_model_jinja_args(request, defaults, Default::default(), false)?;
+    let tools = template_tools(request)?;
+    let Some(messages) = request["messages"].as_array() else {
         return Err("messages must be an array".into());
     };
     let mut messages = messages
-        .into_iter()
+        .iter()
         .map(|message| template_message(message, content_parts))
         .collect::<Result<Vec<_>, _>>()?;
+    let continuing = continues_final_message(request)?;
     let prefix = split_continuation(&mut messages, continuing);
     // The template raises on a later system turn, which Dynamo would demote to a user turn.
     if messages.iter().skip(1).any(|m| m["role"] == "system") {
@@ -90,8 +89,8 @@ pub(crate) fn render(
 /// The message SGLang's Jinja path hands the template: the pydantic dump without
 /// null fields, tool calls dumped, and content as
 /// `process_content_for_template_format` and `normalize_tool_content` leave it.
-fn template_message(message: Value, content_parts: bool) -> Result<Value, RenderError> {
-    let mut message = engine_message(&message);
+fn template_message(message: &Value, content_parts: bool) -> Result<Value, RenderError> {
+    let mut message = engine_message(message);
     if let Some(fields) = message.as_object_mut() {
         // Only request tools reach the template; Dynamo rejects message-level ones.
         fields.remove("tools");
@@ -210,7 +209,7 @@ mod tests {
         });
         assert!(matches!(
             formatter.render_request(body.clone(), &HashMap::new()),
-            Err(TemplateError::NeedsRenderFallback { .. })
+            Err(TemplateError::NeedsRenderFallback { ref message }) if message == "Qwen3.8 media"
         ));
         let request = serde_json::from_value(body.clone()).unwrap();
         let args = TemplateArgs::new(&body, &HashMap::new());
