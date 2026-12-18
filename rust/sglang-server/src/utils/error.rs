@@ -60,7 +60,7 @@ impl Error {
                 | Error::Detokenize(_)
                 | Error::Codec(_)
                 | Error::Internal(_)
-        )
+        ) || matches!(self, Error::Encode(MediaError::Status(abort)) if abort.http_status().is_server_error())
     }
 
     /// Why the client's request is at fault, as the client reads it, or `None`
@@ -70,6 +70,9 @@ impl Error {
         match self {
             Error::Validation(message) | Error::Encode(MediaError::Client(message)) => {
                 Some(message)
+            }
+            Error::Encode(MediaError::Status(abort)) if abort.http_status().is_client_error() => {
+                Some(abort.client_message())
             }
             _ => None,
         }

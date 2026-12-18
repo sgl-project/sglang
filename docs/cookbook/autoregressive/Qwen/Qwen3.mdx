@@ -40,9 +40,9 @@ The Qwen3 series offers models in various sizes and architectures, optimized for
 
 **Interactive Command Generator**: Use the configuration selector below to automatically generate the appropriate deployment command for your hardware platform, model size, quantization method, and thinking capabilities.
 
-import { Qwen3Deployment } from "/src/snippets/autoregressive/qwen3-deployment.jsx";
+import { config as qwen3Config } from "/src/snippets/configs/Qwen/qwen3.jsx";
 
-<Qwen3Deployment />
+<Deployment config={qwen3Config} />
 
 ### 3.2 Configuration Tips
 
