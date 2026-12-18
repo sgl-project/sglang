@@ -143,8 +143,8 @@ def sp_gather(shard: torch.Tensor, rows: int, push: bool = False) -> torch.Tenso
         and nbytes % 16 == 0
         and nbytes <= envs.SGLANG_TLX_SP_ALL_GATHER_MAX_BYTES.get()
     ):
-        staged = _symmetric_empty(shard.shape, shard)
-        if _tlx_ws.offset(staged) is not None:
+        staged = _workspace_view(shard.shape, shard)
+        if staged is not None:
             from sglang.kernels.ops.communication import tlx as tlx_comm
 
             staged.copy_(shard)
@@ -271,8 +271,8 @@ def sp_reduce_scatter(
         and full.numel() // world % 8 == 0
     ):
         # The expert output staged into the TLX workspace (one local copy) for the pulled reduce-scatter.
-        staged = _symmetric_empty(full.shape, full)
-        if _tlx_ws.offset(staged) is not None:
+        staged = _workspace_view(full.shape, full)
+        if staged is not None:
             from sglang.kernels.ops.communication import tlx as tlx_comm
 
             staged.copy_(full)
@@ -698,20 +698,32 @@ def _make_tlx_workspace() -> None:
         )
 
 
-def _symmetric_empty(shape, like: torch.Tensor, offset: int = 0) -> torch.Tensor:
-    """An uninitialized ``like``-typed tensor of ``shape``: a view of the TLX workspace's symmetric input at byte
-    ``offset`` when it fits (every rank picks the same view, as the pulled collectives need), else a fresh one."""
+def _workspace_view(shape, like: torch.Tensor, offset: int = 0) -> torch.Tensor | None:
+    """An uninitialized ``like``-typed view of ``shape`` of the TLX workspace's symmetric input at byte ``offset``
+    (every rank picks the same view, as the pulled collectives need), or None when there is no workspace or the
+    view would be empty, misaligned or past its end."""
     nbytes = math.prod(shape) * like.element_size()
-    if _tlx_ws is None or offset % 16 or offset + nbytes > 2 * _tlx_ws.max_numel:
-        return like.new_empty(shape)
+    if (
+        _tlx_ws is None
+        or nbytes == 0
+        or offset % 16
+        or offset + nbytes > 2 * _tlx_ws.max_numel
+    ):
+        return None
     raw = _tlx_ws.input(2 * _tlx_ws.max_numel, dtype=torch.uint8)
     return raw[offset : offset + nbytes].view(like.dtype).view(shape)
 
 
+def _symmetric_empty(shape, like: torch.Tensor, offset: int = 0) -> torch.Tensor:
+    """``_workspace_view``, else a fresh tensor: for a send buffer that every path fills."""
+    view = _workspace_view(shape, like, offset)
+    return like.new_empty(shape) if view is None else view
+
+
 def _pad_rows_symmetric(x: torch.Tensor, rows: int) -> torch.Tensor:
     """``_pad_rows`` into the TLX workspace when it fits, so the all-to-all after it sends without another copy."""
-    out = _symmetric_empty((rows, *x.shape[1:]), x)
-    if _tlx_ws is None or _tlx_ws.offset(out) is None:
+    out = _workspace_view((rows, *x.shape[1:]), x)
+    if out is None:
         return _pad_rows(x, rows)
     out[: x.shape[0]].copy_(x)
     out[x.shape[0] :].zero_()
