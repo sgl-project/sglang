@@ -37,11 +37,23 @@ const TOKENIZATION_KWARGS: &[&str] = &[
 /// as they override `apply_chat_template`'s special tokens in Python.
 const CONTEXT_TOKENS: &[&str] = &["bos_token", "eos_token", "unk_token"];
 
+/// How `validate_jinja_kwargs` handles `TOKENIZATION_KWARGS`.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(in crate::render) enum TokenizationKwargMode {
+    /// Generic HF templates cannot tell whether Python's tokenizer has a lossy
+    /// text round-trip (`apply_chat_template(tokenize=True)`), so decline them.
+    Decline,
+    /// Known non-lossy Jinja checkpoints call `apply_chat_template(tokenize=False)`,
+    /// which consumes these parameters without exposing them to Jinja.
+    Strip,
+}
+
 /// Validate `chat_template_kwargs` against `apply_chat_template`'s reserved kwargs,
 /// continuation/mask flags, `documents`, template overrides, and tokenization args.
 pub(in crate::render) fn validate_jinja_kwargs(
     request: &Value,
     kwargs: &mut HashMap<String, Value>,
+    tokenization_kwargs: TokenizationKwargMode,
     reject_context_tokens: bool,
 ) -> Result<(), RenderError> {
     if request["chat_template_kwargs"]
@@ -86,10 +98,20 @@ pub(in crate::render) fn validate_jinja_kwargs(
             "chat_template_kwargs.chat_template".into(),
         ));
     }
-    // Known non-lossy Jinja checkpoints call `apply_chat_template(tokenize=False)`,
-    // which consumes these parameters without exposing them to Jinja.
-    for key in TOKENIZATION_KWARGS {
-        kwargs.remove(*key);
+    match tokenization_kwargs {
+        TokenizationKwargMode::Decline => {
+            if let Some(key) = TOKENIZATION_KWARGS
+                .iter()
+                .find(|key| kwargs.contains_key(**key))
+            {
+                return Err(RenderError::Declined(format!("chat_template_kwargs.{key}")));
+            }
+        }
+        TokenizationKwargMode::Strip => {
+            for key in TOKENIZATION_KWARGS {
+                kwargs.remove(*key);
+            }
+        }
     }
     if reject_context_tokens
         && let Some(key) = CONTEXT_TOKENS.iter().find(|key| kwargs.contains_key(**key))
@@ -108,7 +130,12 @@ pub(super) fn prepare_model_jinja_args(
     reject_context_tokens: bool,
 ) -> Result<HashMap<String, Value>, RenderError> {
     let (mut kwargs, effort) = template_reasoning_args(request, defaults, hooks)?;
-    validate_jinja_kwargs(request, &mut kwargs, reject_context_tokens)?;
+    validate_jinja_kwargs(
+        request,
+        &mut kwargs,
+        TokenizationKwargMode::Strip,
+        reject_context_tokens,
+    )?;
     if let Some(effort) = effort {
         kwargs.entry("reasoning_effort".into()).or_insert(effort);
     }
@@ -198,6 +225,17 @@ pub(crate) fn preserve_messages(config: &mut Value, name: &str) -> String {
     wrap_context(config, name, |key| format!("{{% set messages = {key} %}}"))
 }
 
+/// The generic checkpoint context also replaces the three token variables
+/// that Dynamo defines even when the tokenizer does not have those tokens.
+pub(crate) fn preserve_jinja_context(config: &mut Value) -> String {
+    wrap_context(config, "__sglang_chat_context", |key| {
+        ["messages", "bos_token", "eos_token", "unk_token"]
+            .iter()
+            .map(|field| format!("{{% set {field} = {key}.{field} %}}"))
+            .collect()
+    })
+}
+
 fn wrap_context(config: &mut Value, name: &str, bindings: impl FnOnce(&str) -> String) -> String {
     let source = config["chat_template"].as_str().unwrap_or_default();
     let mut context = name.to_owned();
@@ -243,7 +281,7 @@ pub(super) fn render_model_jinja(
 }
 
 /// Borrowed template request for Dynamo's Jinja formatter. When messages travel
-/// in `args` under a [`preserve_messages`] key, pass `messages: &[]`.
+/// in `args` under a [`preserve_messages`] / [`preserve_jinja_context`] key, pass `messages: &[]`.
 pub(in crate::render) struct BorrowedTemplateRequest<'a> {
     pub messages: &'a [Value],
     pub tools: Option<&'a [Value]>,
