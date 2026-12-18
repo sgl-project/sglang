@@ -303,15 +303,18 @@ class TestDSparkCaptureStreamFromDraftConfig(CustomTestCase):
                 )
             )
             hooks = []
-            install = lambda: nvidia_binding._install_spec(
-                model=wrapper,
-                spec=spec,
-                hf_config=SimpleNamespace(architectures=["DSparkTarget"]),
-                capture_tail_hooks=hooks,
-                is_draft=False,
-                tokens=8,
-                tensor_verify=True,
-            )
+
+            def install():
+                nvidia_binding._install_spec(
+                    model=wrapper,
+                    spec=spec,
+                    hf_config=SimpleNamespace(architectures=["DSparkTarget"]),
+                    capture_tail_hooks=hooks,
+                    is_draft=False,
+                    tokens=8,
+                    tensor_verify=True,
+                )
+
             with (
                 self.subTest(stream=stream),
                 get_context().override_server_args(
