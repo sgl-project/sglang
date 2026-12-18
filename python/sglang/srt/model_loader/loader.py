@@ -1865,6 +1865,62 @@ class ShardedStateLoader(BaseModelLoader):
 
         return model.eval()
 
+    @staticmethod
+    def _validate_sharded_tensor_shape(
+        *,
+        key: str,
+        tensor_shape: torch.Size,
+        param_shape: torch.Size,
+        padded_weights: Dict[str, tuple[torch.Size, int, int]],
+        path: str,
+    ) -> None:
+        if tensor_shape == param_shape:
+            return
+        if key in padded_weights:
+            original_shape, _split_dim, _num_parts = padded_weights[key]
+            if tuple(tensor_shape) != tuple(original_shape):
+                raise ValueError(
+                    f"Unexpected processed shard shape {tuple(tensor_shape)} "
+                    f"for '{key}' from '{path}'; expected "
+                    f"{tuple(original_shape)} or {tuple(param_shape)}"
+                )
+            return
+        raise ValueError(
+            f"Shape mismatch when loading sharded tensor '{key}' "
+            f"from '{path}': checkpoint tensor has shape "
+            f"{tuple(tensor_shape)}, expected {tuple(param_shape)}."
+        )
+
+    @classmethod
+    def _preflight_sharded_state_files(
+        cls,
+        *,
+        filepaths: List[str],
+        state_dict: Dict[str, torch.Tensor],
+        padded_weights: Dict[str, tuple[torch.Size, int, int]],
+        skip_vision_weights: bool,
+    ) -> None:
+        from safetensors.torch import safe_open
+
+        remaining_state = dict(state_dict)
+        for path in filepaths:
+            with safe_open(path, framework="pt") as f:
+                for key in f.keys():  # noqa: SIM118
+                    if skip_vision_weights and key.startswith("vision_tower."):
+                        continue
+                    param = remaining_state[key]
+                    tensor_shape = torch.Size(f.get_slice(key).get_shape())
+                    cls._validate_sharded_tensor_shape(
+                        key=key,
+                        tensor_shape=tensor_shape,
+                        param_shape=param.shape,
+                        padded_weights=padded_weights,
+                        path=path,
+                    )
+                    remaining_state.pop(key)
+        if remaining_state:
+            raise ValueError(f"Missing keys {tuple(remaining_state)} in loaded state!")
+
     def _load_sharded_state_files(
         self,
         model: nn.Module,
@@ -1879,7 +1935,7 @@ class ShardedStateLoader(BaseModelLoader):
             local_model_path,
             self.pattern.format(rank=rank, part="*"),
         )
-        filepaths = glob.glob(pattern)
+        filepaths = sorted(glob.glob(pattern))
         if not filepaths:
             # TODO: support un-sharded checkpoints too
             raise ValueError(
@@ -1888,40 +1944,40 @@ class ShardedStateLoader(BaseModelLoader):
             )
         state_dict = self._filter_subtensors(model.state_dict())
         skip_vision_weights = _should_skip_vision_weights(model_config, state_dict)
+        # Preflight all shard headers (keys and shapes only; no tensor bytes
+        # are read) before the first in-place copy so a failed reload_weights()
+        # cannot leave earlier shards overwritten in the live model.
+        self._preflight_sharded_state_files(
+            filepaths=filepaths,
+            state_dict=state_dict,
+            padded_weights=padded_weights,
+            skip_vision_weights=skip_vision_weights,
+        )
         for path in filepaths:
             with safe_open(path, framework="pt") as f:
                 for key in f.keys():  # noqa: SIM118
                     if skip_vision_weights and key.startswith("vision_tower."):
                         continue
+                    param = state_dict[key]
                     tensor = f.get_tensor(key)
-                    if key in padded_weights and tensor.shape != state_dict[key].shape:
+                    self._validate_sharded_tensor_shape(
+                        key=key,
+                        tensor_shape=tensor.shape,
+                        param_shape=param.shape,
+                        padded_weights=padded_weights,
+                        path=path,
+                    )
+                    if key in padded_weights and tensor.shape != param.shape:
                         original_shape, split_dim, num_parts = padded_weights[key]
                         self._copy_padded_shard(
-                            destination=state_dict[key],
+                            destination=param,
                             source=tensor,
                             original_shape=original_shape,
                             split_dim=split_dim,
                             num_parts=num_parts,
                         )
-                        state_dict.pop(key)
-                        continue
-                    # If loading with LoRA enabled, additional padding may
-                    # be added to certain parameters. We only load into a
-                    # narrowed view of the parameter data.
-                    param_data = state_dict[key].data
-                    param_shape = state_dict[key].shape
-                    for dim, size in enumerate(tensor.shape):
-                        if size < param_shape[dim]:
-                            param_data = param_data.narrow(dim, 0, size)
-                    if tensor.shape != param_shape:
-                        logger.warning(
-                            "loading tensor of shape %s into "
-                            "parameter '%s' of shape %s",
-                            tensor.shape,
-                            key,
-                            param_shape,
-                        )
-                    param_data.copy_(tensor)
+                    else:
+                        param.data.copy_(tensor)
                     state_dict.pop(key)
         if state_dict:
             raise ValueError(f"Missing keys {tuple(state_dict)} in loaded state!")
@@ -2708,6 +2764,43 @@ class PreshardedModelLoader(DefaultModelLoader):
         with safe_open(full_path, framework="pt") as fh:
             return {key: fh.get_tensor(key) for key in stored_keys}
 
+    @staticmethod
+    def _validate_presharded_shape(
+        name: str,
+        tensor_shape: torch.Size,
+        param_shape: torch.Size,
+    ) -> None:
+        if tensor_shape != param_shape:
+            raise ValueError(
+                f"Presharded tensor shape mismatch for '{name}': "
+                f"dumped {tuple(tensor_shape)} vs expected parameter shape "
+                f"{tuple(param_shape)}. "
+                "Re-dump with matching quant/parallel config, or set "
+                "verify_on_load and check process_weights_after_loading."
+            )
+
+    @classmethod
+    def _preflight_presharded_files(
+        cls,
+        presharded_dir: str,
+        by_file: Dict[str, List[Dict[str, Any]]],
+        state_dict: Dict[str, torch.Tensor],
+    ) -> None:
+        from safetensors.torch import safe_open
+
+        for filename, items in by_file.items():
+            full_path = os.path.join(presharded_dir, filename)
+            with safe_open(full_path, framework="pt") as fh:
+                for r in items:
+                    tensor_slice = fh.get_slice(r["stored_key"])
+                    if r.get("is_extra") or r["name"] not in state_dict:
+                        continue
+                    cls._validate_presharded_shape(
+                        r["name"],
+                        torch.Size(tensor_slice.get_shape()),
+                        state_dict[r["name"]].shape,
+                    )
+
     def _apply_presharded_file(
         self,
         *,
@@ -2719,6 +2812,14 @@ class PreshardedModelLoader(DefaultModelLoader):
         loaded_param_keys: set,
         verify_hashes: List[Tuple[str, str]],
     ) -> None:
+        for r in items:
+            tensor = cached[r["stored_key"]]
+            if r.get("is_extra") or r["name"] not in state_dict:
+                continue
+            self._validate_presharded_shape(
+                r["name"], tensor.shape, state_dict[r["name"]].shape
+            )
+
         if self._verify_on_load:
             keys = list(cached.keys())
             n_workers = min(max(1, len(keys)), self._hash_num_threads)
@@ -2751,20 +2852,7 @@ class PreshardedModelLoader(DefaultModelLoader):
                 continue
             if r["name"] not in state_dict:
                 continue
-            param_data = state_dict[r["name"]].data
-            param_shape = state_dict[r["name"]].shape
-            for dim, size in enumerate(tensor.shape):
-                if size < param_shape[dim]:
-                    param_data = param_data.narrow(dim, 0, size)
-            if tensor.shape != param_data.shape:
-                raise ValueError(
-                    f"Presharded tensor shape mismatch for '{r['name']}': "
-                    f"dumped {tuple(tensor.shape)} vs parameter slice "
-                    f"{tuple(param_data.shape)} (full param {tuple(param_shape)}). "
-                    "Re-dump with matching quant/parallel config, or set "
-                    "verify_on_load and check process_weights_after_loading."
-                )
-            param_data.copy_(tensor)
+            state_dict[r["name"]].data.copy_(tensor)
             loaded_param_keys.add(r["name"])
 
         cached.clear()
@@ -2804,6 +2892,8 @@ class PreshardedModelLoader(DefaultModelLoader):
             by_file: Dict[str, List[Dict[str, Any]]] = collections.defaultdict(list)
             for r in reads:
                 by_file[r["filename"]].append(r)
+
+            self._preflight_presharded_files(presharded_dir, by_file, state_dict)
 
             loaded_param_keys: set = set()
             verify_hashes: List[Tuple[str, str]] = []
@@ -3784,20 +3874,14 @@ class RemoteModelLoader(BaseModelLoader):
         for key, tensor in weights_iterator:
             if skip_vision_weights and key.startswith("vision_tower."):
                 continue
-            # If loading with LoRA enabled, additional padding may
-            # be added to certain parameters. We only load into a
-            # narrowed view of the parameter data.
-            param_data = state_dict[key].data
-            param_shape = state_dict[key].shape
-            for dim, size in enumerate(tensor.shape):
-                if size < param_shape[dim]:
-                    param_data = param_data.narrow(dim, 0, size)
+            param = state_dict[key]
+            param_data = param.data
+            param_shape = param.shape
             if tensor.shape != param_shape:
-                logger.warning(
-                    "loading tensor of shape %s into parameter '%s' of shape %s",
-                    tensor.shape,
-                    key,
-                    param_shape,
+                raise ValueError(
+                    f"Shape mismatch when loading remote tensor '{key}': "
+                    f"checkpoint tensor has shape {tuple(tensor.shape)}, "
+                    f"expected {tuple(param_shape)}."
                 )
             param_data.copy_(tensor)
             state_dict.pop(key)

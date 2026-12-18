@@ -628,19 +628,24 @@ class TestModelOptFp8ProcessedShards(CustomTestCase):
                             value.float(), state[name].float(), rtol=0, atol=0
                         )
 
-    def test_unrelated_w13_keeps_existing_copy_behavior(self):
+    def test_unrelated_w13_does_not_trigger_modelopt_padding_copy(self):
         # The same names and shapes on a non-ModelOpt layer must not trigger
-        # projection-aware copying or change the existing padding contents.
+        # projection-aware copying; instead the shape mismatch must fail fast
+        # without modifying the existing parameter contents.
         model = torch.nn.Module()
         model.experts = torch.nn.Module()
         model.experts.w13_weight = torch.nn.Parameter(
             torch.full((2, 480, 16), -1.0), requires_grad=False
         )
         source = torch.arange(2 * 464 * 16).reshape(2, 464, 16).float()
-        loaded = self._load(model, {"experts.w13_weight": source})
-        expected = torch.full((2, 480, 16), -1.0)
-        expected[:, :464] = source
-        torch.testing.assert_close(loaded.experts.w13_weight, expected, rtol=0, atol=0)
+        with self.assertRaisesRegex(
+            ValueError,
+            r"Shape mismatch.*experts\.w13_weight.*\(2, 464, 16\).*\(2, 480, 16\)",
+        ):
+            self._load(model, {"experts.w13_weight": source})
+        torch.testing.assert_close(
+            model.experts.w13_weight, torch.full((2, 480, 16), -1.0), rtol=0, atol=0
+        )
 
     def test_presharded_factory_loads_checkpoint_then_reuses_processed_cache(self):
         """Both cold and cached startup must use the explicit presharded loader."""
