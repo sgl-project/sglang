@@ -117,6 +117,8 @@ class TopkCaptureOutput:
         self.topk = fn(self.topk)
 
     def finalize(self):
+        if self.host_cache is None or self.host_cache.buffer is None:
+            return
         self.host_cache.buffer[self.out_cache_loc] = self.topk
 
 
@@ -176,6 +178,8 @@ class BaseTopkCapturer:
         return self.host_cache is not None
 
     def capture(self, layer_id: int, topk_indices: torch.Tensor):
+        if self.device_cache is None:
+            return
         self.device_cache.capture(layer_id, topk_indices)
 
     def destroy(self):
@@ -251,6 +255,8 @@ class BaseTopkCapturer:
                 topk=slice_gpu.clone(),
                 host_cache=self.host_cache,
             )
+        if not self.has_host_cache or self.host_cache.buffer is None:
+            return None
         out_cache_loc_cpu = out_cache_loc.cpu()
         self.host_cache.buffer[out_cache_loc_cpu] = slice_gpu.cpu()
         return None
