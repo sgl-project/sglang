@@ -1008,8 +1008,8 @@ _RUBIN_DP_DEFAULTS = {
 }
 
 # Rubin PD decode worker on one GPU (_TP1_DECODE): the MK TP1 decode of the measured c80 1P7D point, in its compliant
-# form. Q10 and the failed logprob probe keep the greedy-only MK_MTP and the low-M BF16 route classes off; the recipe
-# keeps only host, transfer-timeout and KV-dtype settings.
+# form. Q10 and the failed logprob probe keep the greedy-only MK_MTP and the low-M BF16 route classes off; the MK QSA
+# score kernel and the QSA KV prestore are left out because neither engages with an FP8 KV pool and FP8 indexer.
 _RUBIN_TP1_DECODE_MOE_TACTIC_PIN_FILE = os.path.join(
     os.path.dirname(os.path.dirname(os.path.abspath(__file__))),
     "layers", "moe", "tactic_pins", "nvl72", "agg-decode-moe.json.py",
@@ -1134,7 +1134,6 @@ _RUBIN_TP1_DECODE_DEFAULTS = {
     "SGLANG_Q38C_LOOKUP_NATIVE": "1",
     "SGLANG_Q38C_MK_GDN": "1",
     "SGLANG_Q38C_MK_MTP": "0",
-    "SGLANG_Q38C_MK_QSA": "1",
     "SGLANG_Q38C_QSA_PDL_FIX": "1",
     "SGLANG_Q38C_SCORE_Q4": "1",
     "SGLANG_Q38C_SCORE_Q4_N16": "1",
@@ -1161,11 +1160,8 @@ _RUBIN_TP1_DECODE_DEFAULTS = {
     "SGLANG_SPEC_ROW_ARGMAX": "0",
     "SGLANG_X_HC_EXTEND_MIN_ROWS": "33",
 }
-# _TP1_DECODE at --max-running-requests 1: the QSA KV prestore, plus 16 extra decode slots (below) so a D at cap 1
-# can receive up to 16 requests from the prefill while it decodes one (the PD default reserves 2).
-_RUBIN_TP1_DECODE_C1_DEFAULTS = {
-    "SGLANG_QSA_QPF_KV_PRESTORE": "1",
-}
+# _TP1_DECODE at --max-running-requests 1: 16 extra decode slots, so a D at cap 1 can receive up to 16 requests from
+# the prefill while it decodes one (the PD default reserves 2).
 _RUBIN_TP1_DECODE_C1_EXTRA_SLOTS = 16
 
 # Rubin takes only the layouts named here; _TP also takes the GB300 _TP values below its own.
@@ -1240,14 +1236,17 @@ def apply_qwen4_exp_gb300_env_defaults(server_args: Any) -> None:
     sets = [_RUBIN_LAYOUT_DEFAULTS[layout]] if rubin else []
     if rubin and layout == _TP and _per_rank_requests(cfg) <= 1:
         sets.append(_RUBIN_TP_C1_DEFAULTS)
-    if rubin and layout == _TP1_DECODE and _per_rank_requests(cfg) <= 1:
-        sets.append(_RUBIN_TP1_DECODE_C1_DEFAULTS)
-        if cfg.disaggregation_decode_extra_slots is None:
-            declare_resolution(
-                server_args,
-                "apply_qwen4_exp_gb300_env_defaults",
-                disaggregation_decode_extra_slots=_RUBIN_TP1_DECODE_C1_EXTRA_SLOTS,
-            )
+    if (
+        rubin
+        and layout == _TP1_DECODE
+        and _per_rank_requests(cfg) <= 1
+        and cfg.disaggregation_decode_extra_slots is None
+    ):
+        declare_resolution(
+            server_args,
+            "apply_qwen4_exp_gb300_env_defaults",
+            disaggregation_decode_extra_slots=_RUBIN_TP1_DECODE_C1_EXTRA_SLOTS,
+        )
     if not rubin or layout == _TP:
         sets += [defaults for layouts, defaults in _GB300_ENV_DEFAULTS if layout in layouts]
     if not rubin and layout == _DP and _per_rank_requests(cfg) <= _MID_BATCH_PER_RANK:
