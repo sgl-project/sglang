@@ -833,9 +833,11 @@ curl -sS -X POST http://127.0.0.1:30000/v1/images/edits \
 - It only makes the VAE periodic. The diffusion model still sees the image
   with hard edges; ComfyUI's Seamless Tiling (model) node has no equivalent.
 - It works in the shared image-VAE encode and decode stages on one GPU. A
-  pipeline that runs its VAE in a stage of its own, a multi-GPU VAE decode, a
-  light decoder (`vae_decoder: "light"`) and streamed frame output reject the
-  request instead of returning an image with a seam.
+  stage that replaces those shared methods, a multi-GPU VAE encode or decode,
+  a light decoder (`vae_decoder: "light"`) and streamed frame output reject
+  the request instead of returning an image with a seam. LTX-2 audio-video,
+  MiniMax H3 and SANA streaming call their VAE directly and do not check the
+  option.
 
 Measured on one H100 with the Comfy Tatami basecolor and normal LoRAs on a
 1024x1024 texture that tiles. The seam ratio is the pixel step across the
