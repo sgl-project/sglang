@@ -43,6 +43,9 @@ class RouteBuilderFamily(str, Enum):
     STANDARD = "standard"
     # Build the shared route on the workspace side stream.
     PARALLEL_SHARED_OUTER = "parallel_shared_outer"
+    # For providers that opt in, build the routes on the gate/up side stream, beside
+    # the base stage; for the others this is PARALLEL_SHARED_OUTER.
+    BESIDE_BASE = "beside_base"
 
 
 class AFamily(str, Enum):
