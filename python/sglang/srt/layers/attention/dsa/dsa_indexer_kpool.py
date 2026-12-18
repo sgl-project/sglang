@@ -36,6 +36,7 @@ from sglang.srt.utils import (
     ceil_align,
     is_cuda,
     is_gfx95_supported,
+    is_gfx942_supported,
     is_gfx1250_supported,
     is_hip,
     is_npu,
@@ -74,6 +75,7 @@ from sglang.srt.runtime_context import get_device, get_exec
 logger = logging.getLogger(__name__)
 
 if TYPE_CHECKING:
+    from sglang.srt.layers.attention.dsa.dsa_indexer_hip import FlyDSLLogitsInputs
     from sglang.srt.mem_cache.memory_pool import DSATokenToKVPool
 
 
@@ -142,6 +144,9 @@ def _mqa_logits_row_chunks(
 
 
 class IndexerKPool(MultiPlatformOp):
+    # gfx942: the prefill logits inputs FlyDSL is built for at load; None: Triton
+    _flydsl_logits_inputs: Optional[FlyDSLLogitsInputs] = None
+
     def __init__(
         self,
         hidden_size: int,
@@ -252,6 +257,12 @@ class IndexerKPool(MultiPlatformOp):
         self.block_size = block_size
         self.scale_fmt = scale_fmt
         self.softmax_scale = self.head_dim**-0.5
+        if is_gfx942_supported():
+            from sglang.srt.layers.attention.dsa import dsa_indexer_hip
+
+            self._flydsl_logits_inputs = dsa_indexer_hip.kpool_flydsl_logits_inputs(
+                num_heads=self.n_heads, head_dim=self.head_dim
+            )
 
     @torch.compile(dynamic=True)
     def _get_logits_head_gate(self, x: torch.Tensor, q_scale: torch.Tensor):
@@ -1036,13 +1047,30 @@ class IndexerKPool(MultiPlatformOp):
         ends: torch.Tensor,
         *,
         clean_logits: bool,
+        flydsl_inputs: Optional[FlyDSLLogitsInputs] = None,
     ) -> torch.Tensor:
-        """Ragged MQA logits: DeepGEMM on CUDA, AITER's Triton kernel on ROCm."""
+        """Ragged MQA logits: DeepGEMM on CUDA; on ROCm AITER's Triton kernel,
+        or its FlyDSL one for inputs as ``flydsl_inputs`` (gfx942)."""
         if is_hip():
             from aiter.ops.triton.fp8_mqa_logits import fp8_mqa_logits
 
-            # above 2 GiB of fp32 logits the kernel miscompiles and abort()s the
-            # process (ROCm/aiter#5114); rows are independent, so block the queries
+            logits_fn = fp8_mqa_logits
+            if flydsl_inputs is not None:
+                from sglang.srt.layers.attention.dsa import dsa_indexer_hip
+
+                logits_fn = (
+                    dsa_indexer_hip.flydsl_prefill_logits_fn(
+                        inputs=flydsl_inputs,
+                        q=q_fp8,
+                        kv=k_fp8,
+                        weights=weights,
+                        ks=starts,
+                        ke=ends,
+                    )
+                    or fp8_mqa_logits
+                )
+            # above 2 GiB of fp32 logits the Triton kernel abort()s (ROCm/aiter#5114);
+            # rows are independent, so block the queries, FlyDSL's along with them
             num_q, num_k = q_fp8.shape[0], k_fp8.shape[0]
             rows_per_call = mqa_logits_rows_per_chunk(
                 num_rows=num_q,
@@ -1051,7 +1079,7 @@ class IndexerKPool(MultiPlatformOp):
                 budget_bytes=MQA_LOGITS_MAX_BYTES_ROCM,
             )
             if rows_per_call is None:
-                return fp8_mqa_logits(
+                return logits_fn(
                     q_fp8,
                     k_fp8,
                     k_scale,
@@ -1065,7 +1093,7 @@ class IndexerKPool(MultiPlatformOp):
             )
             for i in range(0, num_q, rows_per_call):
                 rows = slice(i, i + rows_per_call)
-                logits[rows] = fp8_mqa_logits(
+                logits[rows] = logits_fn(
                     q_fp8[rows],
                     k_fp8,
                     k_scale,
@@ -1259,6 +1287,7 @@ class IndexerKPool(MultiPlatformOp):
                     starts=logits_starts[rows],
                     ends=logits_ends[rows],
                     clean_logits=True,
+                    flydsl_inputs=self._flydsl_logits_inputs,
                 )
             topk_chunk = self._topk_from_kpool_logits(
                 logits=logits,
