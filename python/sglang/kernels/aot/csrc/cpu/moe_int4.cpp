@@ -2,6 +2,20 @@
 #include "gemm.h"
 #include "moe.h"
 
+// parallel_2d rounds threads down to even and cuts small-M blocks into an uneven grid; flatten [MB, NB] instead.
+template <typename func_t>
+inline void parallel_blocks(bool small_m, int64_t MB, int64_t NB, const func_t& f) {
+  if (small_m) {
+    at::parallel_for(0, MB * NB, 0, [&](int64_t begin, int64_t end) {
+      for (int64_t i = begin; i < end; ++i) {
+        f(i / NB, i / NB + 1, i % NB, i % NB + 1);
+      }
+    });
+  } else {
+    parallel_2d(MB, NB, f);
+  }
+}
+
 template <typename scalar_t>
 void fused_experts_int4_w4a8_kernel_impl(
     scalar_t* __restrict__ output,
@@ -58,11 +72,14 @@ void fused_experts_int4_w4a8_kernel_impl(
   // weight + compensation shape = [E, Nc, Kc, block_n * _block_k / 2 + block_n*sizeof(int32_t)]
   // scales/qzeros shape = [E, Nc, G, block_n]
 
+  // m_size <= M, so M <= 4 never takes the brgemm path and has no dequant cache.
+  const bool small_m = !can_use_brgemm<int8_t>(M);
+
   // The two output halves are kept separate for the gated activation.
-  parallel_2d(MB, NB, [&](int64_t mb0, int64_t mb_end, int64_t nb0, int64_t nb_end) {
+  parallel_blocks(small_m, MB, NB, [&](int64_t mb0, int64_t mb_end, int64_t nb0, int64_t nb_end) {
     // get local pointers
     int tid = get_thread_num();
-    int8_t* thread_weight_cache = dqB_tmp + tid * cache_size_per_thread;
+    int8_t* thread_weight_cache = small_m ? nullptr : dqB_tmp + tid * cache_size_per_thread;
     alignas(64) float As[BLOCK_M];
     uint8_t* __restrict__ A = A_tmp + tid * BLOCK_M * K;
     float* __restrict__ C0 = C_tmp + tid * 2 * BLOCK_M * BLOCK_N;
@@ -80,8 +97,8 @@ void fused_experts_int4_w4a8_kernel_impl(
       const bool use_brgemm = can_use_brgemm<int8_t>(m_size);
       is_brgemm_used = is_brgemm_used || use_brgemm;
       const bool do_dequant = mb == mb0 || expert_id != expert_ids[mb - 1];
-      int8_t* dqB_tmp1 = thread_weight_cache + nb_offset * 2 * K * BLOCK_N;
-      int8_t* dqB_tmp2 = dqB_tmp1 + K * BLOCK_N;
+      int8_t* dqB_tmp1 = use_brgemm ? thread_weight_cache + nb_offset * 2 * K * BLOCK_N : nullptr;
+      int8_t* dqB_tmp2 = use_brgemm ? dqB_tmp1 + K * BLOCK_N : nullptr;
 
       if (nb_offset == 0) {
         // 1.a load A [m_size, K]
@@ -108,7 +125,7 @@ void fused_experts_int4_w4a8_kernel_impl(
             Bs + nb * BLOCK_N * num_groups + kci / block_per_group * BLOCK_N /*scales_b*/,
             Bz + nb * BLOCK_N * num_groups + kci / block_per_group * BLOCK_N /*qzeros_b*/,
             compensation_ptr,
-            dqB_tmp1 + kci * _block_k * BLOCK_N,
+            use_brgemm ? dqB_tmp1 + kci * _block_k * BLOCK_N : nullptr,
             m_size,
             _block_k,
             K,
@@ -132,7 +149,7 @@ void fused_experts_int4_w4a8_kernel_impl(
             Bs + nb1 * BLOCK_N * num_groups + kci / block_per_group * BLOCK_N /*scales_b*/,
             Bz + nb1 * BLOCK_N * num_groups + kci / block_per_group * BLOCK_N /*qzeros_b*/,
             compensation_ptr,
-            dqB_tmp2 + kci * _block_k * BLOCK_N,
+            use_brgemm ? dqB_tmp2 + kci * _block_k * BLOCK_N : nullptr,
             m_size,
             _block_k,
             K,
@@ -176,9 +193,9 @@ void fused_experts_int4_w4a8_kernel_impl(
   Kc = IC / _block_k;
   const int64_t stride_e2 = NB2 * Kc * block_stride;
   // parallel on [MB2, NB2]
-  parallel_2d(MB2, NB2, [&](int64_t mb0, int64_t mb_end, int64_t nb0, int64_t nb_end) {
+  parallel_blocks(small_m, MB2, NB2, [&](int64_t mb0, int64_t mb_end, int64_t nb0, int64_t nb_end) {
     int tid = get_thread_num();
-    int8_t* thread_weight_cache = dqB_tmp + tid * cache_size_per_thread;
+    int8_t* thread_weight_cache = small_m ? nullptr : dqB_tmp + tid * cache_size_per_thread;
     float* __restrict__ C2 = C_tmp + tid * 2 * BLOCK_M * BLOCK_N;
     bool is_brgemm_used = false;
     loop_2d<int8_t>(mb0, mb_end, nb0, nb_end, BLOCK_N * IC, [&](int64_t mb, int64_t nb, int64_t nb_offset) {
@@ -191,7 +208,7 @@ void fused_experts_int4_w4a8_kernel_impl(
       // B shape [IC, n_size] in vnni format
       int32_t expert_id = expert_ids[mb];
       const bool do_dequant = mb == mb0 || expert_id != expert_ids[mb - 1];
-      int8_t* dqB_tmp1 = thread_weight_cache + nb_offset * IC * BLOCK_N;
+      int8_t* dqB_tmp1 = use_brgemm ? thread_weight_cache + nb_offset * IC * BLOCK_N : nullptr;
       const uint8_t* __restrict__ B = packed_w2 + expert_id * stride_e2;
 
       // Bz and Bs: [E, IC/gs, OC]
@@ -216,7 +233,7 @@ void fused_experts_int4_w4a8_kernel_impl(
             Bs + nb * BLOCK_N * num_groups + kci / block_per_group * BLOCK_N /*scales_b*/,
             Bz + nb * BLOCK_N * num_groups + kci / block_per_group * BLOCK_N /*zeros_b*/,
             compensation_ptr,
-            dqB_tmp1 + kci * _block_k * BLOCK_N,
+            use_brgemm ? dqB_tmp1 + kci * _block_k * BLOCK_N : nullptr,
             m_size,
             _block_k,
             IC,
