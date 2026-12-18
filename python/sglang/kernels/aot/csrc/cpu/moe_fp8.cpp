@@ -5,12 +5,10 @@
 template <typename scalar_t>
 void fused_experts_fp8_kernel_impl(
     scalar_t* __restrict__ output,
-    scalar_t* __restrict__ ic0,
     scalar_t* __restrict__ ic1,
     scalar_t* __restrict__ ic2,
     scalar_t* __restrict__ A_tmp,
     scalar_t* __restrict__ B_tmp,
-    float* __restrict__ C_tmp,
     const scalar_t* __restrict__ input,
     const at::Float8_e4m3fn* __restrict__ packed_w1,
     const at::Float8_e4m3fn* __restrict__ packed_w2,
@@ -37,9 +35,11 @@ void fused_experts_fp8_kernel_impl(
   constexpr int64_t BLOCK_M = block_size_m();
   constexpr int64_t BLOCK_N = block_size_n();
 
-  // stage 1: intermediate_cache0 = hidden_states @ w1
+  TORCH_CHECK(N % BLOCK_N == 0, "fused_experts_fp8_kernel_impl: N must be a multiple of ", BLOCK_N);
+
+  // stage 1: fused intermediate_cache1 = activation(hidden_states @ w1)
   const int64_t MB = div_up(num_tokens_post_pad, BLOCK_M);
-  const int64_t NB = div_up(2 * N, BLOCK_N);
+  const int64_t NB = N / BLOCK_N;
   int64_t scale_size_N = div_up(2 * N, block_size_N);
   int64_t scale_size_K = div_up(K, block_size_K);
   int64_t blocks_n_per_group = block_size_N / BLOCK_N;
@@ -52,31 +52,32 @@ void fused_experts_fp8_kernel_impl(
   int64_t avg_M = std::max(int64_t(1), M * topk / E);
   const bool use_brgemm = can_use_brgemm<at::Float8_e4m3fn>(avg_M);
 
-  int64_t B_tmp_size_per_thread = MAX_CACHE_BLOCK_SIZE * BLOCK_N * std::max(K, N);
+  const int64_t B_tmp_size_per_thread = moe_btmp_elems_per_thread<at::Float8_e4m3fn>(N, K);
 
   parallel_2d(MB, NB, [&](int64_t mb0, int64_t mb1, int64_t nb0, int64_t nb1) {
-    // get local pointers
     int tid = get_thread_num();
     scalar_t* __restrict__ A = A_tmp + tid * BLOCK_M * K;
+    scalar_t* __restrict__ B_thread = B_tmp + tid * B_tmp_size_per_thread;
+    alignas(64) float C0[BLOCK_M * BLOCK_N];
+    alignas(64) float C1[BLOCK_M * BLOCK_N];
 
-    loop_2d<at::Float8_e4m3fn>(mb0, mb1, nb0, nb1, BLOCK_N * K, [&](int64_t mb, int64_t nb, int64_t nb_offset) {
-      int64_t n_size = std::min(2 * N - nb * BLOCK_N, BLOCK_N);
+    loop_2d<at::Float8_e4m3fn>(mb0, mb1, nb0, nb1, 2 * BLOCK_N * K, [&](int64_t mb, int64_t nb, int64_t nb_offset) {
+      const int64_t nb_upper = nb;
+      const int64_t nb_lower = nb + NB;
+      const int64_t n_size = BLOCK_N;
 
-      // B shape [K, n_size] in vnni format
       int32_t expert_id = expert_ids[mb];
-      const at::Float8_e4m3fn* __restrict__ B = packed_w1 + expert_id * stride_e + nb * BLOCK_N * stride_n;
-      const float* __restrict__ Bs =
-          w1s + expert_id * scale_size_N * scale_size_K + (nb / blocks_n_per_group) * scale_size_K;
-      const float* __restrict__ B_bias = with_bias ? w1_bias + expert_id * 2 * N + nb * BLOCK_N : nullptr;
-
-      // do unpacking for the first row or a new expert
-      int32_t pre_expert_id = mb == 0 ? -1 : expert_ids[mb - 1];
-      bool do_unpack = (mb == mb0) || (expert_id != pre_expert_id);
+      const at::Float8_e4m3fn* __restrict__ B0 = packed_w1 + expert_id * stride_e + nb_upper * BLOCK_N * stride_n;
+      const at::Float8_e4m3fn* __restrict__ B1 = packed_w1 + expert_id * stride_e + nb_lower * BLOCK_N * stride_n;
+      const float* __restrict__ Bs0 =
+          w1s + expert_id * scale_size_N * scale_size_K + (nb_upper / blocks_n_per_group) * scale_size_K;
+      const float* __restrict__ Bs1 =
+          w1s + expert_id * scale_size_N * scale_size_K + (nb_lower / blocks_n_per_group) * scale_size_K;
+      const float* __restrict__ B0_bias = with_bias ? w1_bias + expert_id * 2 * N + nb_upper * BLOCK_N : nullptr;
+      const float* __restrict__ B1_bias = with_bias ? w1_bias + expert_id * 2 * N + nb_lower * BLOCK_N : nullptr;
 
       int64_t m_size = offsets[mb + 1] - offsets[mb];
-
       if (nb_offset == 0) {
-        // 1.a load A
         const int32_t* A_ids = sorted_ids + mb * BLOCK_M;
         for (int64_t m = 0; m < m_size; ++m) {
           int32_t index = A_ids[m] / topk;
@@ -84,24 +85,47 @@ void fused_experts_fp8_kernel_impl(
         }
       }
 
-      const int64_t offset = offsets[mb];
+      int32_t pre_expert_id = mb == 0 ? -1 : expert_ids[mb - 1];
+      bool do_unpack = (mb == mb0) || (expert_id != pre_expert_id);
+      scalar_t* __restrict__ Btmp0 = B_thread + nb_offset * 2 * BLOCK_N * K;
+      scalar_t* __restrict__ Btmp1 = Btmp0 + BLOCK_N * K;
+
       tinygemm_kernel<scalar_t>(
-          /*   A            */ A,
-          /*   B            */ B,
-          /*   C            */ ic0 + offset * 2 * N + nb * BLOCK_N,
-          /*   Btmp         */ B_tmp + tid * B_tmp_size_per_thread + nb_offset * BLOCK_N * K,
-          /*   Ctmp         */ C_tmp + tid * 2 * BLOCK_M * BLOCK_N,
-          /*   Bbias        */ B_bias,
-          /*   scale        */ Bs,
-          /*   M            */ m_size,
-          /*   N            */ n_size,
-          /*   K            */ K,
-          /*   lda          */ K,
-          /*   ldb          */ n_size,
-          /*   ldc          */ 2 * N,
-          /*   brg          */ use_brgemm,
-          /*   block_size_K */ block_size_K,
-          /*   do_unpack    */ do_unpack);
+          A,
+          B0,
+          C0,
+          Btmp0,
+          nullptr,
+          B0_bias,
+          Bs0,
+          m_size,
+          n_size,
+          K,
+          K,
+          n_size,
+          BLOCK_N,
+          use_brgemm,
+          block_size_K,
+          do_unpack);
+      tinygemm_kernel<scalar_t>(
+          A,
+          B1,
+          C1,
+          Btmp1,
+          nullptr,
+          B1_bias,
+          Bs1,
+          m_size,
+          n_size,
+          K,
+          K,
+          n_size,
+          BLOCK_N,
+          use_brgemm,
+          block_size_K,
+          do_unpack);
+
+      apply_moe_activation_tile(ic1 + offsets[mb] * N, C0, C1, m_size, N, nb, BLOCK_N, act_func, alpha, limit);
     });
 
     if (use_brgemm) {
@@ -109,27 +133,6 @@ void fused_experts_fp8_kernel_impl(
     }
   });
 
-  // stage 1.5: intermediate_cache1 = activation(intermediate_cache0)
-  if (act_func == CPUActMethod::silu_and_mul) {
-    at::parallel_for(0, M * topk, 0, [&](int64_t begin, int64_t end) {
-      for (int64_t m = begin; m < end; ++m) {
-        silu_and_mul_stub(ic1 + m * N, ic0 + m * 2 * N, ic0 + m * 2 * N + N, N);
-      }
-    });
-  } else if (act_func == CPUActMethod::gelu_and_mul) {
-    at::parallel_for(0, M * topk, 0, [&](int64_t begin, int64_t end) {
-      for (int64_t m = begin; m < end; ++m) {
-        gelu_and_mul_stub(ic1 + m * N, ic0 + m * 2 * N, ic0 + m * 2 * N + N, N);
-      }
-    });
-  } else if (act_func == CPUActMethod::swiglu) {
-    at::parallel_for(0, M * topk, 0, [&](int64_t begin, int64_t end) {
-      for (int64_t m = begin; m < end; ++m) {
-        clamp_sigmoid_and_mul_stub(ic1 + m * N, ic0 + m * 2 * N, N / 2, alpha, limit);
-        clamp_sigmoid_and_mul_stub(ic1 + m * N + N / 2, ic0 + m * 2 * N + N, N / 2, alpha, limit);
-      }
-    });
-  }
   // stage 2: intermediate_cache2 = intermediate_cache1 @ w2
   //   w2 : [E, K, N] as [E, OC, IC]
   const int64_t OC = K;  // rename K as OC
@@ -145,7 +148,7 @@ void fused_experts_fp8_kernel_impl(
   // parallel on [MB2, NB2]
   parallel_2d(MB2, NB2, [&](int64_t mb0, int64_t mb1, int64_t nb0, int64_t nb1) {
     int tid = get_thread_num();
-    alignas(64) scalar_t C[BLOCK_M * BLOCK_K];
+    alignas(64) float C[BLOCK_M * BLOCK_N];
 
     loop_2d<at::Float8_e4m3fn>(mb0, mb1, nb0, nb1, BLOCK_N * IC, [&](int64_t mb, int64_t nb, int64_t nb_offset) {
       int64_t m_size = offsets[mb + 1] - offsets[mb];
@@ -172,7 +175,7 @@ void fused_experts_fp8_kernel_impl(
           /*   B            */ B,
           /*   C            */ C,
           /*   Btmp         */ B_tmp + tid * B_tmp_size_per_thread + nb_offset * BLOCK_N * IC,
-          /*   Ctmp         */ C_tmp + tid * 2 * BLOCK_M * BLOCK_N,
+          /*   Ctmp         */ nullptr,
           /*   Bbias        */ B_bias,
           /*   scale        */ Bs,
           /*   M            */ m_size,
@@ -211,12 +214,10 @@ void fused_experts_fp8_kernel_impl(
 #define INSTANTIATE_MOE_FP8_TEMPLATE(TYPE)             \
   template void fused_experts_fp8_kernel_impl<TYPE>(   \
       TYPE* __restrict__ output,                       \
-      TYPE* __restrict__ ic0,                          \
       TYPE* __restrict__ ic1,                          \
       TYPE* __restrict__ ic2,                          \
       TYPE* __restrict__ A_tmp,                        \
       TYPE* __restrict__ B_tmp,                        \
-      float* __restrict__ C_tmp,                       \
       const TYPE* __restrict__ input,                  \
       const at::Float8_e4m3fn* __restrict__ packed_w1, \
       const at::Float8_e4m3fn* __restrict__ packed_w2, \
@@ -247,10 +248,8 @@ INSTANTIATE_MOE_FP8_TEMPLATE(at::Half);
 template <typename scalar_t>
 void shared_expert_fp8_kernel_impl(
     scalar_t* __restrict__ output,
-    scalar_t* __restrict__ ic0,
-    scalar_t* __restrict__ ic1,
+    scalar_t* __restrict__ ic,
     scalar_t* __restrict__ B_tmp,
-    float* __restrict__ C_tmp,
     const scalar_t* __restrict__ input,
     const at::Float8_e4m3fn* __restrict__ packed_w1,
     const at::Float8_e4m3fn* __restrict__ packed_w2,
@@ -266,59 +265,85 @@ void shared_expert_fp8_kernel_impl(
   constexpr int64_t BLOCK_M = block_size_m();
   constexpr int64_t BLOCK_N = block_size_n();
 
-  // stage 1: intermediate_cache0 = hidden_states @ w1
+  TORCH_CHECK(N % BLOCK_N == 0, "shared_expert_fp8_kernel_impl: N must be a multiple of ", BLOCK_N);
+
+  // stage 1: fused ic = silu(hidden_states @ w1)
   const int64_t MB = div_up(M, BLOCK_M);
-  const int64_t NB = div_up(2 * N, BLOCK_N);
+  const int64_t NB = N / BLOCK_N;
   int64_t scale_size_K = div_up(K, block_size_K);
   int64_t blocks_n_per_group = block_size_N / BLOCK_N;
 
   const bool use_brgemm = can_use_brgemm<at::Float8_e4m3fn>(M);
   const bool apply_scaling_factor = fused_experts_out != nullptr;
 
-  int64_t B_tmp_size_per_thread = MAX_CACHE_BLOCK_SIZE * BLOCK_N * std::max(K, N);
+  const int64_t B_tmp_size_per_thread = moe_btmp_elems_per_thread<at::Float8_e4m3fn>(N, K);
 
-  parallel_2d(MB, NB, [&](int64_t mb0, int64_t mb1, int64_t nb0, int64_t nb1) {
-    int tid = get_thread_num();
+  parallel_2d(
+      MB,
+      NB,
+      [&](int64_t mb0, int64_t mb1, int64_t nb0, int64_t nb1) {
+        int tid = get_thread_num();
+        scalar_t* __restrict__ B_thread = B_tmp + tid * B_tmp_size_per_thread;
+        alignas(64) float C0[BLOCK_M * BLOCK_N];
+        alignas(64) float C1[BLOCK_M * BLOCK_N];
 
-    loop_2d<at::Float8_e4m3fn>(mb0, mb1, nb0, nb1, BLOCK_N * K, [&](int64_t mb, int64_t nb, int64_t nb_offset) {
-      int64_t m_size = std::min(M - mb * BLOCK_M, BLOCK_M);
-      int64_t n_size = std::min(2 * N - nb * BLOCK_N, BLOCK_N);
+        loop_2d<at::Float8_e4m3fn>(mb0, mb1, nb0, nb1, 2 * BLOCK_N * K, [&](int64_t mb, int64_t nb, int64_t nb_offset) {
+          const int64_t nb_upper = nb;
+          const int64_t nb_lower = nb + NB;
+          int64_t m_size = std::min(M - mb * BLOCK_M, BLOCK_M);
+          const int64_t n_size = BLOCK_N;
 
-      // do unpacking for the first row
-      bool do_unpack = (mb == mb0);
+          // do unpacking for the first row
+          bool do_unpack = (mb == mb0);
 
-      tinygemm_kernel<scalar_t>(
-          /*   A            */ input + mb * BLOCK_M * K,
-          /*   B            */ packed_w1 + nb * BLOCK_N * K,
-          /*   C            */ ic0 + mb * BLOCK_M * 2 * N + nb * BLOCK_N,
-          /*   Btmp         */ B_tmp + tid * B_tmp_size_per_thread + nb_offset * BLOCK_N * K,
-          /*   Ctmp         */ C_tmp + tid * 2 * BLOCK_M * BLOCK_N,
-          /*   Bbias        */ nullptr,
-          /*   scale        */ w1s + (nb / blocks_n_per_group) * scale_size_K,
-          /*   M            */ m_size,
-          /*   N            */ n_size,
-          /*   K            */ K,
-          /*   lda          */ K,
-          /*   ldb          */ n_size,
-          /*   ldc          */ 2 * N,
-          /*   brg          */ use_brgemm,
-          /*   block_size_K */ block_size_K,
-          /*   do_unpack    */ do_unpack);
-    });
+          scalar_t* __restrict__ Btmp0 = B_thread + nb_offset * 2 * BLOCK_N * K;
+          scalar_t* __restrict__ Btmp1 = Btmp0 + BLOCK_N * K;
 
-    if (use_brgemm) {
-      at::native::cpublas::brgemm_release();
-    }
-  });
+          tinygemm_kernel<scalar_t>(
+              /*   A            */ input + mb * BLOCK_M * K,
+              /*   B            */ packed_w1 + nb_upper * BLOCK_N * K,
+              /*   C            */ C0,
+              /*   Btmp         */ Btmp0,
+              /*   Ctmp         */ nullptr,
+              /*   Bbias        */ nullptr,
+              /*   scale        */ w1s + (nb_upper / blocks_n_per_group) * scale_size_K,
+              /*   M            */ m_size,
+              /*   N            */ n_size,
+              /*   K            */ K,
+              /*   lda          */ K,
+              /*   ldb          */ n_size,
+              /*   ldc          */ BLOCK_N,
+              /*   brg          */ use_brgemm,
+              /*   block_size_K */ block_size_K,
+              /*   do_unpack    */ do_unpack);
+          tinygemm_kernel<scalar_t>(
+              /*   A            */ input + mb * BLOCK_M * K,
+              /*   B            */ packed_w1 + nb_lower * BLOCK_N * K,
+              /*   C            */ C1,
+              /*   Btmp         */ Btmp1,
+              /*   Ctmp         */ nullptr,
+              /*   Bbias        */ nullptr,
+              /*   scale        */ w1s + (nb_lower / blocks_n_per_group) * scale_size_K,
+              /*   M            */ m_size,
+              /*   N            */ n_size,
+              /*   K            */ K,
+              /*   lda          */ K,
+              /*   ldb          */ n_size,
+              /*   ldc          */ BLOCK_N,
+              /*   brg          */ use_brgemm,
+              /*   block_size_K */ block_size_K,
+              /*   do_unpack    */ do_unpack);
 
-  // stage 1.5: intermediate_cache1 = silu(intermediate_cache0)
-  at::parallel_for(0, M, 0, [&](int64_t begin, int64_t end) {
-    for (int64_t m = begin; m < end; ++m) {
-      silu_and_mul_stub(ic1 + m * N, ic0 + m * 2 * N, ic0 + m * 2 * N + N, N);
-    }
-  });
+          apply_moe_activation_tile(ic + mb * BLOCK_M * N, C0, C1, m_size, N, nb, BLOCK_N, CPUActMethod::silu_and_mul);
+        });
 
-  // stage 2: intermediate_cache2 = intermediate_cache1 @ w2
+        if (use_brgemm) {
+          at::native::cpublas::brgemm_release();
+        }
+      },
+      /*n_scale=*/2);
+
+  // stage 2: output = ic @ w2
   //   w2 : [K, N] as [OC, IC]
   const int64_t OC = K;  // rename K as OC
   const int64_t IC = N;  // rename N as IC
@@ -329,7 +354,7 @@ void shared_expert_fp8_kernel_impl(
   // parallel on [MB2, NB2]
   parallel_2d(MB2, NB2, [&](int64_t mb0, int64_t mb1, int64_t nb0, int64_t nb1) {
     int tid = get_thread_num();
-    alignas(64) scalar_t C[BLOCK_M * BLOCK_K];
+    alignas(64) float C[BLOCK_M * BLOCK_N];
 
     loop_2d<at::Float8_e4m3fn>(mb0, mb1, nb0, nb1, BLOCK_N * IC, [&](int64_t mb, int64_t nb, int64_t nb_offset) {
       int64_t m_size = std::min(M - mb * BLOCK_M, BLOCK_M);
@@ -340,11 +365,11 @@ void shared_expert_fp8_kernel_impl(
 
       // 2.a gemm: C = A @ B
       tinygemm_kernel<scalar_t>(
-          /*   A            */ ic1 + mb * BLOCK_M * N,
+          /*   A            */ ic + mb * BLOCK_M * N,
           /*   B            */ packed_w2 + nb * BLOCK_N * N,
           /*   C            */ C,
           /*   Btmp         */ B_tmp + tid * B_tmp_size_per_thread + nb_offset * BLOCK_N * IC,
-          /*   Ctmp         */ C_tmp + tid * 2 * BLOCK_M * BLOCK_N,
+          /*   Ctmp         */ nullptr,
           /*   Bbias        */ nullptr,
           /*   scale        */ w2s + (nb / blocks_n_per_group) * scale_size_K,
           /*   M            */ m_size,
@@ -366,20 +391,18 @@ void shared_expert_fp8_kernel_impl(
         add_mul_stub(out + m * K, C + m * BLOCK_N, fused_out_row, routed_scaling_factor, n_size);
       }
     });
-  });
 
-  if (use_brgemm) {
-    at::native::cpublas::brgemm_release();
-  }
+    if (use_brgemm) {
+      at::native::cpublas::brgemm_release();
+    }
+  });
 }
 
 #define INSTANTIATE_SHARED_EXPERT_FP8_TEMPLATE(TYPE)   \
   template void shared_expert_fp8_kernel_impl<TYPE>(   \
       TYPE* __restrict__ output,                       \
-      TYPE* __restrict__ ic0,                          \
-      TYPE* __restrict__ ic1,                          \
+      TYPE* __restrict__ ic,                           \
       TYPE* __restrict__ B_tmp,                        \
-      float* __restrict__ C_tmp,                       \
       const TYPE* __restrict__ input,                  \
       const at::Float8_e4m3fn* __restrict__ packed_w1, \
       const at::Float8_e4m3fn* __restrict__ packed_w2, \

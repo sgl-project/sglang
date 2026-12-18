@@ -82,10 +82,44 @@ void extend_attention_kernel_impl(
   // number of blocks along M
   int MB = div_up(max_len_extend, BLOCK_M);
 
-  // parallel on [batches, num_heads, BM]
-  at::parallel_for(0, batches * num_heads * MB, 0, [&](int begin, int end) {
+  // For pure causal prefill without prefix/tree_mask/sliding_window, workload grows with mb (triangular).
+  // Standard contiguous splitting over [batches * num_heads * MB] creates severe tail imbalance.
+  // We use Longest-Processing-Time (LPT) greedy assignment to balance work across all threads.
+  const bool use_balanced_schedule = is_causal && !is_cross_attn && !kv_from_cache &&
+      tree_mask == nullptr && sliding_window_size <= 0;
+  const int num_workers = at::get_num_threads();
+  std::vector<std::vector<int>> thread_jobs;
+  if (use_balanced_schedule && num_workers > 1 && MB > 1) {
+    thread_jobs.resize(num_workers);
+    std::vector<int> thread_loads(num_workers, 0);
+    for (int mb_idx = MB - 1; mb_idx >= 0; --mb_idx) {
+      const int tile_weight = (mb_idx + 1);
+      for (int b = 0; b < batches; ++b) {
+        for (int h = 0; h < num_heads; ++h) {
+          int min_w = 0;
+          for (int w = 1; w < num_workers; ++w) {
+            if (thread_loads[w] < thread_loads[min_w]) {
+              min_w = w;
+            }
+          }
+          const int global_tile_id = (b * num_heads + h) * MB + mb_idx;
+          thread_jobs[min_w].push_back(global_tile_id);
+          thread_loads[min_w] += tile_weight;
+        }
+      }
+    }
+  }
+
+  const int total_iterations = use_balanced_schedule && num_workers > 1 && MB > 1
+      ? num_workers
+      : batches * num_heads * MB;
+
+  // parallel on [batches, num_heads, BM] or balanced worker jobs
+  at::parallel_for(0, total_iterations, 0, [&](int begin, int end) {
     int bs{0}, head_id{0}, mb{0};
-    data_index_init(begin, bs, batches, head_id, num_heads, mb, MB);
+    if (!use_balanced_schedule || num_workers <= 1 || MB <= 1) {
+      data_index_init(begin, bs, batches, head_id, num_heads, mb, MB);
+    }
 
     int tid = at::get_thread_num();
     // s_i: [BLOCK_M, BLOCK_N]
@@ -107,7 +141,7 @@ void extend_attention_kernel_impl(
     alignas(64) float s_prime[BLOCK_M];
     alignas(64) float m_prime[BLOCK_M];
 
-    for (int i = begin; i < end; ++i) {
+    auto execute_tile = [&]() {
       // seq_len = prefix + extend
       int head_kv_id = head_id / num_groups;
       int seq_len = seq_lens[bs];
@@ -141,8 +175,7 @@ void extend_attention_kernel_impl(
       int m_size = std::min(BLOCK_M, seq_len_extend - m);
 
       if (m_size <= 0) {
-        data_index_step(bs, batches, head_id, num_heads, mb, MB);
-        continue;
+        return;
       }
 
       // get query
@@ -360,9 +393,20 @@ void extend_attention_kernel_impl(
         float s = 1 / s_prime[row];
         copy_stub<scalar_t>(out_ptr + row * o_strideM, v_prime + row * head_size_v, s, head_size_v);
       }
+    };
 
-      // move to the next index
-      data_index_step(bs, batches, head_id, num_heads, mb, MB);
+    if (use_balanced_schedule && num_workers > 1 && MB > 1) {
+      for (int idx = begin; idx < end; ++idx) {
+        for (int tile_id : thread_jobs[idx]) {
+          data_index_init(tile_id, bs, batches, head_id, num_heads, mb, MB);
+          execute_tile();
+        }
+      }
+    } else {
+      for (int i = begin; i < end; ++i) {
+        execute_tile();
+        data_index_step(bs, batches, head_id, num_heads, mb, MB);
+      }
     }
     at::native::cpublas::brgemm_release();
   });

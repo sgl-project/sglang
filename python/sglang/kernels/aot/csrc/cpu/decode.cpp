@@ -2,6 +2,7 @@
 #include "gemm.h"
 #include "vec.h"
 #include "vec_pack.h"
+#include "workspace.h"
 
 namespace {
 
@@ -268,6 +269,10 @@ struct tinygemm_kernel_nt<at::BFloat16, at::BFloat16, index_t, BLOCK_M, BLOCK_N>
     __m512 vc[ROWS * COLS];
     __m512 vscale = _mm512_set1_ps(scale);
 
+    for (int col = 0; col < COLS; ++col) {
+      TORCH_CHECK(indices[col] < max_tokens, "token index out of scope!");
+    }
+
     auto loadc = [&](auto i) { vc[i] = _mm512_setzero_ps(); };
     Unroll<ROWS * COLS>{}(loadc);
 
@@ -280,12 +285,11 @@ struct tinygemm_kernel_nt<at::BFloat16, at::BFloat16, index_t, BLOCK_M, BLOCK_N>
         va = (__m512bh)(_mm512_loadu_si512(A + row * lda + k));
       }
       if constexpr (row == 0) {
-        if constexpr (col + 1 < COLS) {
-          int64_t b_idx_prefetch = indices[col + 1];
+        if constexpr (col + 2 < COLS) {
+          int64_t b_idx_prefetch = indices[col + 2];
           _mm_prefetch(B + b_idx_prefetch * ldb + k, _MM_HINT_T0);
         }
         int64_t b_idx = indices[col];
-        TORCH_CHECK(b_idx < max_tokens, "token index out of scope!");
         vb[col] = (__m512bh)(_mm512_loadu_si512(B + b_idx * ldb + k));
       }
       vc[i] = _mm512_dpbf16_ps(vc[i], va, vb[col]);
@@ -301,7 +305,6 @@ struct tinygemm_kernel_nt<at::BFloat16, at::BFloat16, index_t, BLOCK_M, BLOCK_N>
       }
       if constexpr (row == 0) {
         int64_t b_idx = indices[col];
-        TORCH_CHECK(b_idx < max_tokens, "token index out of scope!");
         vb[col] = (__m512bh)(_mm512_maskz_loadu_epi16(mask, B + b_idx * ldb + k));
       }
       vc[i] = _mm512_dpbf16_ps(vc[i], va, vb[col]);
@@ -609,22 +612,25 @@ struct tinygemm_kernel_nn<at::BFloat16, index_t, BLOCK_M, BLOCK_N> {
         va = _mm512_set1_ps(A[row * lda + k]);
       }
       if constexpr (row == 0) {
-        if (k + 1 < K) {
-          int64_t b_idx_prefetch = indices[k + 1];
-          _mm_prefetch(B + b_idx_prefetch * ldb + col * 16, _MM_HINT_T0);
-        }
         int64_t b_idx = indices[k];
-        TORCH_CHECK(b_idx < max_tokens, "token index out of scope!");
 
         // for COLS = 2, 4, 6, 8 use 512 bit load
         // for COLS = 1, 3, 5, 7 use 256 bit load
         if constexpr (COLS % 2 == 0) {
           if constexpr (col % 2 == 0) {
+            if (k + 4 < K) {
+              int64_t b_idx_prefetch = indices[k + 4];
+              _mm_prefetch(B + b_idx_prefetch * ldb + col * 16, _MM_HINT_T0);
+            }
             __m512i b16 = _mm512_loadu_si512(reinterpret_cast<const __m512i*>(B + b_idx * ldb + col * 16));
             vb[col + 0] = CVT_BF16_TO_FP32(_mm512_extracti32x8_epi32(b16, 0));
             vb[col + 1] = CVT_BF16_TO_FP32(_mm512_extracti32x8_epi32(b16, 1));
           }
         } else {
+          if (k + 4 < K) {
+            int64_t b_idx_prefetch = indices[k + 4];
+            _mm_prefetch(B + b_idx_prefetch * ldb + col * 16, _MM_HINT_T0);
+          }
           __m256i b16 = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(B + b_idx * ldb + col * 16));
           vb[col] = CVT_BF16_TO_FP32(b16);
         }
@@ -632,6 +638,9 @@ struct tinygemm_kernel_nn<at::BFloat16, index_t, BLOCK_M, BLOCK_N> {
       vc[i] = _mm512_fmadd_ps(va, vb[col], vc[i]);
     };
 
+    for (int64_t k = 0; k < K; ++k) {
+      TORCH_CHECK(indices[k] < max_tokens, "token index out of scope!");
+    }
     for (int64_t k = 0; k < K; ++k) {
       Unroll<ROWS * COLS>{}(compute, k);
     }
@@ -1993,7 +2002,8 @@ void decode_attention_cpu(
         } else if (is_mla) {
           // MLA
           TORCH_CHECK(key.has_value() && value.has_value(), "MLA requires key and value tensors");
-          auto buffer = at::empty({num_threads, size_per_thread}, key.value().options());
+          cpu::Workspace ws;
+          scalar_t* buffer = ws.alloc<scalar_t>(num_threads * size_per_thread);
           decode_attention_mla_kernel_impl<scalar_t, packed_t, index_t, BLOCK_N>(
               output.data_ptr<scalar_t>(),
               attn_logits.data_ptr<float>(),
@@ -2005,7 +2015,7 @@ void decode_attention_cpu(
               req_to_token.data_ptr<index_t>(),
               req_pool_indices.data_ptr<int64_t>(),
               seq_lens.data_ptr<int64_t>(),
-              buffer.data_ptr<scalar_t>(),
+              buffer,
               sinks_tensor.data_ptr<scalar_t>(),
               num_seqs,
               num_heads,

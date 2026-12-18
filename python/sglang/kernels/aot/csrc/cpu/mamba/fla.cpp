@@ -1091,6 +1091,18 @@ inline at::vec::Vectorized<float> softplus(const at::vec::Vectorized<float>& x, 
   return Vec::blendv(Vec::blendv(log1pex, expx, mask_lo), x, mask_hi);
 }
 
+// Write the updated state back while DRAM is idle; left dirty, it is evicted inside the next GEMM's weight stream.
+#if defined(CPU_CAPABILITY_AVX512)
+__attribute__((target("clwb"))) inline void write_back_lines(float* p, int64_t numel) {
+  char* c = reinterpret_cast<char*>(p);
+  for (int64_t off = 0; off < numel * int64_t(sizeof(float)); off += 64) {
+    _mm_clwb(c + off);
+  }
+}
+#else
+inline void write_back_lines(float*, int64_t) {}
+#endif
+
 template <typename scalar_t, typename param_t>
 void fused_sigmoid_gating_delta_rule_update_kernel_impl(
     const scalar_t* __restrict__ q_ptr,
@@ -1131,7 +1143,8 @@ void fused_sigmoid_gating_delta_rule_update_kernel_impl(
   fVec scale_vec = fVec(scale);
   if (use_qk_l2norm_in_kernel) {
     float eps = 1e-5;
-    at::parallel_for(0, batch_size * seq_len * num_heads, 0, [&](int64_t begin, int64_t end) {
+    // 2 to 8 rows of 128 elements: serial beats forking the OpenMP team.
+    at::parallel_for(0, batch_size * seq_len * num_heads, parallel_grain(head_dim), [&](int64_t begin, int64_t end) {
       int64_t bi{0}, si{0}, ni{0};
       data_index_init(begin, bi, batch_size, si, seq_len, ni, num_heads);
       for (int64_t i = begin; i < end; ++i) {
@@ -1191,6 +1204,53 @@ void fused_sigmoid_gating_delta_rule_update_kernel_impl(
       float beta_val = 1 / (1 + std::exp(-b_ptr[bi * v_num_heads + ni]));
       fVec beta_vec = fVec(beta_val);
       int64_t dvi = 0;
+      // Sweep the state row-major over PB blocks at a time: sequential 512 B rows instead of 128 B pieces
+      // at a 512 B stride, and PB independent accumulators instead of one dependent chain.
+      constexpr int PB = 4;
+      for (; dvi + PB * VecSize <= v_head_dim; dvi += PB * VecSize) {
+        fVec acc[PB][2];
+        for (int j = 0; j < PB; ++j) {
+          acc[j][0] = fVec(float(0));
+          acc[j][1] = fVec(float(0));
+        }
+        for (int di = 0; di < head_dim; ++di) {
+          fVec k_val_vec = fVec(k_ptr[k_offset + di] * k_scale);
+          const float* sp = state_ptr + state_offset + di * v_head_dim + dvi;
+#pragma GCC unroll 4
+          for (int j = 0; j < PB; ++j) {
+            auto [state_vec0, state_vec1] = load_float_vec2(sp + j * VecSize);
+            acc[j][0] = acc[j][0] + state_vec0 * g_val_exp_vec * k_val_vec;
+            acc[j][1] = acc[j][1] + state_vec1 * g_val_exp_vec * k_val_vec;
+          }
+        }
+        fVec dt[PB][2];
+        for (int j = 0; j < PB; ++j) {
+          auto [v_vec0, v_vec1] = load_float_vec2(v_ptr + v_offset + dvi + j * VecSize);
+          dt[j][0] = (v_vec0 - acc[j][0]) * beta_vec;
+          dt[j][1] = (v_vec1 - acc[j][1]) * beta_vec;
+          acc[j][0] = fVec(float(0));
+          acc[j][1] = fVec(float(0));
+        }
+        for (int di = 0; di < head_dim; ++di) {
+          fVec q_vec = fVec(q_ptr[q_offset + di] * q_scale);
+          fVec k_vec = fVec(k_ptr[k_offset + di] * k_scale);
+          float* sp = state_ptr + state_offset + di * v_head_dim + dvi;
+#pragma GCC unroll 4
+          for (int j = 0; j < PB; ++j) {
+            auto [state_vec0, state_vec1] = load_float_vec2(sp + j * VecSize);
+            state_vec0 = state_vec0 * g_val_exp_vec + k_vec * dt[j][0];
+            state_vec1 = state_vec1 * g_val_exp_vec + k_vec * dt[j][1];
+            acc[j][0] = acc[j][0] + state_vec0 * q_vec * scale_vec;
+            acc[j][1] = acc[j][1] + state_vec1 * q_vec * scale_vec;
+            state_vec0.store(sp + j * VecSize);
+            state_vec1.store(sp + j * VecSize + fVecSize);
+          }
+        }
+        for (int j = 0; j < PB; ++j) {
+          bVec o_vec = at::vec::convert_from_float<scalar_t>(acc[j][0], acc[j][1]);
+          o_vec.store(o_ptr + o_offset + dvi + j * VecSize);
+        }
+      }
       for (; dvi <= v_head_dim - VecSize; dvi += VecSize) {
         fVec kv_mem_vec0 = fVec(float(0));
         fVec kv_mem_vec1 = fVec(float(0));
@@ -1237,6 +1297,7 @@ void fused_sigmoid_gating_delta_rule_update_kernel_impl(
         }
         o_ptr[o_offset + dvi] = o_val;
       }
+      write_back_lines(state_ptr + state_offset, head_dim * v_head_dim);
       data_index_step(bi, batch_size, si, seq_len, ni, v_num_heads);
     }
   });
