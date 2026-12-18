@@ -49,9 +49,10 @@ For the general SGLang installation guide (PyPI, source, Docker) see the [offici
 
 **Interactive Command Generator**: Use the configuration selector below to generate the appropriate deployment command. The `Variant` toggle switches between `openbmb/MiniCPM-V-4.6` (base) and `openbmb/MiniCPM-V-4.6-Thinking`. The `Reasoning Parser` and `Tool Call Parser` toggles add `--reasoning-parser qwen3` and `--tool-call-parser qwen3_coder` respectively; see §4.4 for usage details.
 
-import { MiniCPMV46Deployment } from '/src/snippets/autoregressive/minicpm-v-4_6-deployment.jsx'
+import { Deployment } from "/src/snippets/_deployment.jsx";
+import { config } from "/src/snippets/configs/openbmb/minicpm-v-4_6.jsx";
 
-<MiniCPMV46Deployment />
+<Deployment config={config} />
 
 ### 3.2 Configuration Tips
 
