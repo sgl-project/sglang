@@ -28,6 +28,10 @@ from sglang.srt.hardware_backend.npu.attention.dsv4_prefill_graph import (
     Dsv41PrefillGraphMetadata,
 )
 from sglang.srt.hardware_backend.npu.dsv4.dsv4_rope import Dsv4NpuRoPE, rope_cos_sin
+from sglang.srt.hardware_backend.npu.dsv4.dsv41_h128 import (
+    make_h128_basis,
+    quantize_h128,
+)
 from sglang.srt.hardware_backend.npu.utils import is_npu_arch35
 from sglang.srt.layers.cp.base import get_cp_strategy
 from sglang.srt.model_executor.cuda_graph_config import (
@@ -168,6 +172,57 @@ def _ds41_ops():
         quant_sparse_lightning_indexer_dsl=quant_sparse_lightning_indexer_dsl,
         quant_sparse_lightning_indexer_metadata_dsl=quant_sparse_lightning_indexer_metadata_dsl,
     )
+
+
+@functools.cache
+def _dsv41_a3_int8_ops():
+    from sgl_kernel_npu.operators.indexer import (
+        quant_lightning_indexer,
+        quant_lightning_indexer_metadata,
+    )
+    from sgl_kernel_npu.operators.indexer.quant_lightning_indexer import (
+        supports_candidate_indexer,
+    )
+    from sgl_kernel_npu.operators.utils.cann import detect_cann_version
+
+    if not supports_candidate_indexer() or not detect_cann_version().startswith("9.2."):
+        raise RuntimeError(
+            "DeepSeek-V4.1 INT8 indexing requires the arch22 CANN 9.2 vendor"
+        )
+    return SimpleNamespace(
+        indexer=quant_lightning_indexer,
+        indexer_metadata=quant_lightning_indexer_metadata,
+    )
+
+
+@functools.cache
+def _dsv41_g64_ops():
+    # Load the paired metadata and attention bindings from the isolated
+    # ops-transformer #19817 vendor. No fallback to a BF16 reconstruction.
+    try:
+        from sgl_kernel_npu._third_party.sgl_ops_transformer_g64 import (  # noqa: F401
+            ops,
+        )
+    except ImportError as exc:
+        raise ImportError(
+            "G64 KV needs the 910B MixedQuantSparseFlashMla mode 5 and "
+            "metadata bindings from ops-transformer #19817"
+        ) from exc
+    from sgl_kernel_npu.operators.utils.cann import detect_cann_version
+
+    if not detect_cann_version().startswith("9.2."):
+        raise RuntimeError("G64 attention requires the matching CANN 9.2 vendor")
+    native = torch.ops.cann_ops_transformer
+    return SimpleNamespace(
+        attention=native.mixed_quant_sparse_flash_mla,
+        metadata=native.mixed_quant_sparse_flash_mla_metadata,
+    )
+
+
+def _dsv41_arch22_reader(ratio):
+    if ratio in (1, 2) and envs.SGLANG_NPU_DSV41_G64_KV.get():
+        return _dsv41_g64_ops()
+    return _dsv41_a3_ops()
 
 
 @functools.cache
@@ -632,7 +687,6 @@ class CompressorAscendBackendMixin:
         x: torch.Tensor,
         forward_batch: ForwardBatch,
     ) -> None:
-
         ratio = compressor.ratio
         coff = 1 + int(compressor.overlap)
         device = x.device
@@ -1216,7 +1270,6 @@ class C4IndexerAscendBackendMixin:
     def _compute_q_npu(
         self, c4_indexer, q_lora: torch.Tensor, forward_batch: ForwardBatch
     ) -> torch.Tensor:
-
         positions = self._cp_local_positions(forward_batch)
         bs = q_lora.shape[0]
         q, _ = c4_indexer.wq_b(q_lora)
@@ -1547,8 +1600,7 @@ class LowRatioCompressAscendBackendMixin:
             cache_dtype=torch.float32,
         )
         if not is_npu_arch35():
-            # This checkpoint does not require FP4 rounding. Store ordinary
-            # BF16 index keys, using the same pre-RoPE compressed latent.
+            # Both A3 formats use the same pre-RoPE compressed latent.
             index_k = indexer.k_norm(indexer.wk(latent)).to(torch.bfloat16)
             Dsv4NpuRoPE.apply_rotary_mul_inplace(
                 index_k.view(-1, 1, indexer.index_head_dim),
@@ -1557,7 +1609,12 @@ class LowRatioCompressAscendBackendMixin:
                 sin.view(-1, 1, 1, sin.shape[-1]),
                 qk_nope_dim=indexer.index_head_dim - indexer.rope_head_dim,
             )
-            pool.set_compress_buffer(layer.layer_id, cache_index, index_k, None, True)
+            index_scale = None
+            if envs.SGLANG_NPU_DSV41_H128_INDEXER.get():
+                index_k, index_scale = quantize_h128(index_k, self._index_k_basis)
+            pool.set_compress_buffer(
+                layer.layer_id, cache_index, index_k, index_scale, True
+            )
             return
         ds41 = _ds41_ops()
         # Keep the NZ cast inside the traced region: hoisting it into a cached
@@ -1578,9 +1635,7 @@ class LowRatioCompressAscendBackendMixin:
         )
 
     def _dsv41_index_q(self, layer, x, q_lora, pos):
-        """Packed MXFP4 Q, its E8M0 scales and the head weights, for both
-        indexers (QLI and QSLI share the same Q side).
-        """
+        """Shared Q, optional scales and head weights for both indexer levels."""
 
         indexer = layer.indexer
         t = int(q_lora.shape[0])
@@ -1611,6 +1666,14 @@ class LowRatioCompressAscendBackendMixin:
             qk_nope_dim=indexer.index_head_dim - indexer.rope_head_dim,
         )
         if not is_npu_arch35():
+            if envs.SGLANG_NPU_DSV41_H128_INDEXER.get():
+                q_int8, q_scale = quantize_h128(q, self._index_q_basis)
+                weights = (
+                    (indexer.head_weights_raw(x).float() * indexer.head_weight_scale)
+                    .view(-1, indexer.n_heads)
+                    .to(torch.float16)
+                )
+                return q_int8, q_scale, weights
             return q, None, indexer.head_weights(x).view(-1, indexer.n_heads).float()
         q_packed, q_scale = npu_quant_ops.dynamic_mx_quant(
             q, dst_type=torch_npu.float4_e2m1fn_x2
@@ -1637,6 +1700,17 @@ class LowRatioCompressAscendBackendMixin:
         packed_dim = indexer.index_head_dim // 2
         q_packed, descale_q, w = self._dsv41_index_q(layer, x, q_lora, pos)
 
+        if not is_npu_arch35() and descale_q is not None:
+            selected, blocks = self._dsv41_a3_select(
+                layer,
+                q_packed,
+                descale_q,
+                w,
+                pos,
+                forward_batch,
+                mode=1 if candidate else 3,
+            )
+            return selected, (blocks, blocks.new_empty((0,))) if candidate else None
         k = pool.get_index_k(layer.layer_id)
         if not is_npu_arch35():
             kwargs = self._dsv41_a3_index_kwargs(forward_batch, ratio)
@@ -1721,19 +1795,92 @@ class LowRatioCompressAscendBackendMixin:
             return scored, None
         return scored, (candidate_indices, candidate_lengths)
 
-    def _dsv41_a3_index_kwargs(self, forward_batch, ratio):
-        seq_lens = self._dsv41_a3_kv_lengths(forward_batch)
-        return dict(
-            cu_seqlens_q=self.forward_metadata.actual_seq_lengths_q_pa,
+    def _dsv41_a3_select(
+        self,
+        layer,
+        q,
+        q_scale,
+        weights,
+        positions,
+        forward_batch,
+        *,
+        mode,
+        candidates=None,
+    ):
+        ratio = layer.compress_ratio
+        topk = self._dsv4_index_topk
+        if q.shape[0] == 0:
+            return (
+                torch.empty((0, topk), dtype=torch.int32, device=q.device),
+                torch.empty(
+                    (0, 1, layer.indexer.candidate_topk_blocks),
+                    dtype=torch.int32,
+                    device=q.device,
+                ),
+            )
+        metadata = self.forward_metadata.kernel_metadata[f"c{ratio}a_qli_metadata"]
+        k = self.token_to_kv_pool.get_index_k(layer.layer_id)
+        indices, _, blocks = _dsv41_a3_int8_ops().indexer(
+            q,
+            k,
+            weights,
+            q_scale,
+            self.token_to_kv_pool.get_index_scale(layer.layer_id).squeeze(-1),
+            topk,
+            2,
+            metadata=metadata,
+            candidate_mode=mode,
+            candidate_topk_index=candidates,
+            candidate_topk_blocks=layer.indexer.candidate_topk_blocks,
+            candidate_block_size=layer.indexer.candidate_block_size,
+            **self._dsv41_a3_index_kwargs(forward_batch, ratio),
+        )
+        # QLI may return score order. SMLA consumes chronological visible rows.
+        selected = indices.view(q.shape[0], topk)
+        visible = ((positions[: q.shape[0]] + 1) // ratio).unsqueeze(-1)
+        valid = (selected >= 0) & (selected < visible)
+        # INT32 sort runs on AICPU on A3. FP32 sort uses AICore and preserves
+        # integer indices exactly while the physical cache fits in 24 bits.
+        if k.shape[0] * k.shape[1] <= 1 << 24:
+            selected = selected.to(torch.float32)
+            sentinel = torch.finfo(torch.float32).max
+        else:
+            sentinel = torch.iinfo(torch.int32).max
+        selected = torch.where(valid, selected, sentinel).sort(dim=-1).values
+        selected = torch.where(selected == sentinel, -1, selected).to(torch.int32)
+        return selected, blocks
+
+    def _dsv41_a3_index_kwargs(
+        self, forward_batch, ratio, *, metadata=None, for_compute=True
+    ):
+        fm = self.forward_metadata if metadata is None else metadata
+        seq_lens = self._dsv41_a3_kv_lengths(forward_batch, metadata=fm)
+        kwargs = dict(
+            cu_seqlens_q=fm.actual_seq_lengths_q_pa,
             seqused_k=seq_lens // ratio,
             cmp_residual_k=seq_lens % ratio if ratio > 1 else None,
-            block_table=getattr(self.forward_metadata, f"c{ratio}_index_page_table").to(
-                torch.int32
-            ),
             layout_q="TND",
             layout_k="PA_BBND",
             mask_mode=3,
             cmp_ratio=ratio,
+        )
+
+        if for_compute:
+            kwargs["block_table"] = getattr(fm, f"c{ratio}_index_page_table").int()
+        return kwargs
+
+    def _dsv41_a3_qli_metadata(self, forward_batch, ratio, fm, bs):
+        # Prefill builds the dispatch table before the index page table exists.
+        return _dsv41_a3_int8_ops().indexer_metadata(
+            self._dsv4_index_n_heads,
+            1,
+            self._dsv4_index_head_dim,
+            self._dsv4_index_topk,
+            2,
+            batch_size=bs,
+            **self._dsv41_a3_index_kwargs(
+                forward_batch, ratio, metadata=fm, for_compute=False
+            ),
         )
 
     def _dsv41_index_qsli_topk(self, layer, x, q_lora, pos, forward_batch):
@@ -1762,6 +1909,18 @@ class LowRatioCompressAscendBackendMixin:
             )
         q_packed, descale_q, w = self._dsv41_index_q(layer, x, q_lora, pos)
         if not is_npu_arch35():
+            if descale_q is not None:
+                selected, _ = self._dsv41_a3_select(
+                    layer,
+                    q_packed,
+                    descale_q,
+                    w,
+                    pos,
+                    forward_batch,
+                    mode=2,
+                    candidates=candidate_indices,
+                )
+                return selected
             indices, _ = _dsv41_a3_ops().sparse_indexer(
                 q_packed,
                 self.token_to_kv_pool.get_index_k(layer.layer_id),
@@ -1851,21 +2010,28 @@ class LowRatioCompressAscendBackendMixin:
         lengths so it does not depend on the compress-metadata pass running
         first.
         """
-        if not is_npu_arch35():
-            # arch22 LI V2/V3 and SLI do not consume a metadata tensor.
-            return {}
         fm = self.forward_metadata
-        cu_seqlens_q = fm.actual_seq_lengths_q_pa
-        if cu_seqlens_q is None:
-            return {}
-        if kv_lens is None:
-            kv_lens = self._dsv41_qli_kv_lens(forward_batch)
-        out = self._dsv41_index_dispatch_metadata(
-            cu_seqlens_q=cu_seqlens_q,
-            kv_lens=kv_lens,
-            positions=forward_batch.positions.reshape(-1),
-            batch_size=int(forward_batch.batch_size),
-        )
+        if not is_npu_arch35():
+            if not envs.SGLANG_NPU_DSV41_H128_INDEXER.get():
+                return {}
+            out = {
+                f"c{ratio}a_qli_metadata": self._dsv41_a3_qli_metadata(
+                    forward_batch, ratio, fm, forward_batch.batch_size
+                )
+                for ratio in self._dsv41_low_ratios()
+            }
+        else:
+            cu_seqlens_q = fm.actual_seq_lengths_q_pa
+            if cu_seqlens_q is None:
+                return {}
+            if kv_lens is None:
+                kv_lens = self._dsv41_qli_kv_lens(forward_batch)
+            out = self._dsv41_index_dispatch_metadata(
+                cu_seqlens_q=cu_seqlens_q,
+                kv_lens=kv_lens,
+                positions=forward_batch.positions.reshape(-1),
+                batch_size=int(forward_batch.batch_size),
+            )
         kept: dict = {}
         for key, value in out.items():
             # aclgraph binds the address at capture: refresh in place.
@@ -2299,7 +2465,7 @@ class LowRatioCompressAscendBackendMixin:
         return forward_batch.seq_lens.to(torch.int32)
 
     def _dsv41_smla_schedule(self, forward_batch, ratio, batch_size, metadata):
-        return _dsv41_a3_ops().metadata(
+        return _dsv41_arch22_reader(ratio).metadata(
             self._dsv4_q_head_num,
             1,
             self._dsv4_head_dim,
@@ -2311,8 +2477,8 @@ class LowRatioCompressAscendBackendMixin:
         )
 
     def _dsv41_a3_attention_kwargs(self, forward_batch, ratio, *, metadata=None):
-        # Unlike MQSMLA, the BF16 A3 kernel derives causal windows and the
-        # compressed prefix from lengths, masks and the unfinished C2 pair.
+        # Both arch22 readers derive causal windows and the compressed
+        # prefix from lengths, masks and the unfinished C2 pair.
         seq_lens = self._dsv41_a3_kv_lengths(forward_batch, metadata=metadata)
         fm = self.forward_metadata if metadata is None else metadata
         return dict(
@@ -2320,6 +2486,11 @@ class LowRatioCompressAscendBackendMixin:
             seqused_ori_kv=seq_lens,
             seqused_cmp_kv=seq_lens // ratio if ratio else None,
             cmp_residual_kv=seq_lens % ratio if ratio > 1 else None,
+            **(
+                dict(quant_mode=5, rope_head_dim=64)
+                if ratio in (1, 2) and envs.SGLANG_NPU_DSV41_G64_KV.get()
+                else {}
+            ),
             cmp_ratio=ratio or 1,
             ori_mask_mode=4,
             cmp_mask_mode=3 if ratio else 0,
@@ -2374,7 +2545,16 @@ class LowRatioCompressAscendBackendMixin:
                         torch.int32
                     ),
                 )
-            attn_out, _ = _dsv41_a3_ops().attention(
+                if envs.SGLANG_NPU_DSV41_G64_KV.get():
+                    packed = kwargs["cmp_kv"]
+                    if packed.dtype != torch.int8 or packed.shape[-1] != 544:
+                        raise ValueError(
+                            "Expected G64 INT8 compressed history (544 bytes)"
+                        )
+                    if attention_q.dtype != torch.bfloat16:
+                        raise ValueError("G64 requires BF16 attention queries")
+                    kwargs["topk_value_mode"] = 1
+            attn_out, _ = _dsv41_arch22_reader(compress_ratio).attention(
                 attention_q,
                 ori_kv=pool.get_swa_buffer(layer.layer_id),
                 ori_block_table=fm.swa_page_table.to(torch.int32),
@@ -2761,7 +2941,7 @@ class LowRatioCompressAscendBackendMixin:
             # (aligned to 1024 by available AI Core counts, e.g. 1024 on A3 vs
             # 2048 on older releases). Probe once and size the persistent graph
             # buffer from the producer output instead of hardcoding 2048. Do not
-            # probe MQSMLA/QLI or allocate packed-index metadata on A3.
+            # probe MQSMLA on A3.
             probe_batch = (
                 forward_batch
                 if forward_batch is not None
@@ -2779,6 +2959,18 @@ class LowRatioCompressAscendBackendMixin:
                     self.graph_metadata[key] = buf
                 buf.copy_(probe)
                 metadata.kernel_metadata[f"{attention_type}_metadata"] = buf
+            if envs.SGLANG_NPU_DSV41_H128_INDEXER.get():
+                for ratio in self._dsv41_low_ratios():
+                    probe = self._dsv41_a3_qli_metadata(
+                        probe_batch, ratio, metadata, bs
+                    )
+                    key = f"kernel_metadata_c{ratio}a_qli"
+                    buf = self.graph_metadata.get(key)
+                    if buf is None or buf.shape != probe.shape:
+                        buf = torch.empty_like(probe)
+                        self.graph_metadata[key] = buf
+                    buf.copy_(probe)
+                    metadata.kernel_metadata[f"c{ratio}a_qli_metadata"] = buf
             return
         # Variable-size dispatch tables: probe one tensor per attention type.
         ds41 = _ds41_ops()
@@ -3133,10 +3325,19 @@ class DeepseekV4AscendAttnBackend(
                 try:
                     _dsv41_a3_ops()
                     _dsv41_a3_compressor_kernel()
+                    if envs.SGLANG_NPU_DSV41_G64_KV.get():
+                        _dsv41_g64_ops()
+                    if envs.SGLANG_NPU_DSV41_H128_INDEXER.get():
+                        _dsv41_a3_int8_ops()
+                        if self._dsv4_index_head_dim != 128:
+                            raise ValueError("H128 requires 128 Indexer dimensions")
+                        self._index_q_basis, self._index_k_basis = make_h128_basis(
+                            self.device
+                        )
                 except ImportError as exc:
                     raise ImportError(
-                        "DeepSeek-V4.1 on Ascend A3 requires sgl-kernel-npu built "
-                        "with the ops_transformer bundle for CANN 9.2.0. "
+                        "DeepSeek-V4.1 on Ascend arch22 requires sgl-kernel-npu built "
+                        "with the ops_transformer bundle for CANN 9.2.x. "
                         f"Failed to import an A3 operator: {exc}"
                     ) from exc
         self._dsv4_sliding_window_size = (
@@ -3743,6 +3944,14 @@ class DeepseekV4AscendAttnBackend(
         )
 
     def init_forward_metadata_in_graph(self, forward_batch: ForwardBatch) -> None:
+        if (
+            self._dsv4_has_low_ratio
+            and not is_npu_arch35()
+            and envs.SGLANG_NPU_DSV41_H128_INDEXER.get()
+        ):
+            # Refresh dispatch tables from device lengths inside the captured graph.
+            self._dsv41_index_kernel_metadata(forward_batch)
+            return
         fm = self.forward_metadata
         if not getattr(fm, "dsv41_verify_metadata_in_graph", False):
             return
@@ -4577,7 +4786,10 @@ class DeepseekV4AscendAttnBackend(
             self.forward_metadata = fm
             try:
                 self._dsv41_attention_kernel_metadata(ctx.forward_batch)
-                self._dsv41_index_kernel_metadata(ctx.forward_batch)
+                # Arch22 QLI refreshes inside the captured graph. Keep the
+                # existing pre-replay hook for other readers, including BF16.
+                if is_npu_arch35() or not envs.SGLANG_NPU_DSV41_H128_INDEXER.get():
+                    self._dsv41_index_kernel_metadata(ctx.forward_batch)
             finally:
                 self.forward_metadata = previous
             return

@@ -129,6 +129,37 @@ and Triton-Ascend dependencies. Compact also needs confidence estimates, supplie
 or an online acceptance estimator supported by the runtime.
 </Note>
 
+## Experimental INT8 caches on Ascend 910B
+
+For DeepSeek-V4.1 Flash on 910B, the C1/C2 history and Indexer K default to BF16.
+You can enable either INT8 format independently with the `dsv4` attention backend.
+The attention queries and sliding windows stay in BF16, including the DSpark window.
+
+Use CANN 9.2.x with a matching 910B build of `sgl-kernel-npu`. The stock images above
+may lack these experimental operators. Check the following dependencies before enabling them.
+
+- **G64 history** requires the 910B backport of [ops-transformer #19817](https://gitcode.com/cann/ops-transformer/pull/19817).
+  The `sgl_ops_transformer_g64` vendor must register both MixedQuantSparseFlashMla mode 5
+  and its metadata operator. Each 544-byte row holds 512 INT8 values including RoPE
+  and eight FP32 scales, one per 64 values.
+- **H128 indexing** requires the 910B candidate-mode QLI and QSLI operators from
+  [sgl-kernel-npu #1045](https://github.com/sgl-project/sgl-kernel-npu/pull/1045)
+  and a build that exposes `supports_candidate_indexer()`. A fixed pair of signed Hadamard
+  transforms mixes Indexer Q and K after RoPE. Each 128-value vector uses one FP16
+  scale. Only K and its scale are cached, using 130 bytes per row.
+
+Set the same environment on every prefill and decode worker before launch.
+
+```bash
+export SGLANG_NPU_DSV41_G64_KV=1
+export SGLANG_NPU_DSV41_H128_INDEXER=1
+```
+
+The native operators read the encoded pages directly. Missing bindings cause startup to fail.
+Restart all workers with fresh caches when changing formats. H128 v1 and untransformed
+INT8 keys have the same size but use different bases. Set either variable to `0` to
+restore BF16 for that cache. Check accuracy and latency with your workload.
+
 ## Online service deployment
 
 ### Unified deployment: single-node and multi-node

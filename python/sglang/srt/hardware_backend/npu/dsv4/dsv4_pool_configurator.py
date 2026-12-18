@@ -27,12 +27,11 @@ class DSV4NPUPoolConfigurator(DSV4PoolConfigurator):
         arch35 = is_npu_arch35()
         self._compressed_layout = None
         if any(r in NPUDSV4KVLayout.COMPRESSED_RATIOS for r in model_ratios):
-            self._compressed_layout = (
-                NPUDSV4KVLayout.V41_CMP_FP4 if arch35 else NPUDSV4KVLayout.V41_BF16
-            )
+            self._compressed_layout = NPUDSV4KVLayout.v41_compressed(arch35)
+        self._arch22_v41 = self._compressed_layout is not None and not arch35
         self._draft_swa_layers = 0
         if (
-            self._compressed_layout is NPUDSV4KVLayout.V41_BF16
+            self._arch22_v41
             and kvc.spec_algorithm.is_dspark()
             and not get_exec().features.enable_encoder_swa_bounded_replay
         ):
@@ -83,7 +82,7 @@ class DSV4NPUPoolConfigurator(DSV4PoolConfigurator):
     def _c2_state_bank_layout(
         self, num_req_slots: int, ring_size: int
     ) -> tuple[int, int]:
-        if self._compressed_layout is NPUDSV4KVLayout.V41_BF16:
+        if self._arch22_v41:
             from sglang.srt.hardware_backend.npu.dsv4.dsv4_kv_layout import (
                 get_a3_c2_state_bank_count,
             )
@@ -117,7 +116,7 @@ class DSV4NPUPoolConfigurator(DSV4PoolConfigurator):
                 ) * self.low_ratio_index_bytes
                 padding_bytes += (main_padding + index_padding) * num_layers
             # A3 V4.1 uses the unscaled physical padding budget.
-            if self._compressed_layout is NPUDSV4KVLayout.V41_BF16:
+            if self._arch22_v41:
                 return padding_bytes
 
         return padding_bytes * self._spec_infl
