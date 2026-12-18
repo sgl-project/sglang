@@ -61,7 +61,6 @@ def forward_mla_attention_npu(
                     forward_batch.forward_mode.is_decode()
                     or forward_batch.forward_mode.is_target_verify()
                 )
-                and module.w_vc is not None
                 and module.w_vc.dtype == torch.bfloat16
                 and module.v_head_dim < module.kv_lora_rank
             ):
