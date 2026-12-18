@@ -5,8 +5,8 @@ from typing import Dict, List, Tuple, TypedDict
 import torch
 
 from sglang.srt.hf_transformers import get_config
-from sglang.srt.layers.moe.moe_runner.triton_utils.fused_moe import get_config_dtype_str
 from sglang.srt.layers.moe.moe_runner.triton_utils.fused_moe_triton_config import (
+    get_config_dtype_str,
     get_config_file_name,
 )
 from sglang.srt.utils import is_gfx95_supported, is_hip
@@ -45,22 +45,19 @@ def get_model_config(
     ep_size: int = 1,
     disable_shared_experts_fusion: bool = False,
     topk_ids_dir: str = None,
+    *,
+    use_int4_w4a16: bool = False,
 ) -> Dict:
     config = get_config(model_name, trust_remote_code=True)
     architecture = config.architectures[0]
+    quant_config = getattr(config, "quantization_config", None) or {}
     block_shape = None
-    if (
-        hasattr(config, "quantization_config")
-        and "weight_block_size" in config.quantization_config
-    ):
-        block_shape = config.quantization_config["weight_block_size"]
+    if "weight_block_size" in quant_config:
+        block_shape = quant_config["weight_block_size"]
         assert len(block_shape) == 2
 
-    if (
-        hasattr(config, "quantization_config")
-        and "config_groups" in config.quantization_config
-    ):
-        config_groups = config.quantization_config["config_groups"]
+    if "config_groups" in quant_config:
+        config_groups = quant_config["config_groups"]
         # Get group_size from the first group's weights config
         first_group = next(iter(config_groups.values()), {})
         weights_config = first_group.get("weights", {})
@@ -206,6 +203,25 @@ def get_model_config(
     shard_intermediate_size = calculate_shard_intermediate_size(
         intermediate_size, tp_size, ep_size, is_gated
     )
+
+    if use_int4_w4a16 and block_shape is None:
+        # GPTQ and AWQ store group_size directly. Match MoeWNA16Method.create_weights
+        # on the local down projection, before gate/up stacking and int4 packing.
+        group_size = quant_config.get("group_size")
+        if type(group_size) is not int or group_size <= 0:
+            raise ValueError(
+                "int4_w4a16 requires a positive quantization_config.group_size"
+            )
+        down_size = (
+            shard_intermediate_size // 2 if is_gated else shard_intermediate_size
+        )
+        while hidden_size % group_size or down_size % group_size:
+            group_size //= 2
+            if group_size < 32:
+                raise ValueError(
+                    f"Cannot align W4A16 group_size to {hidden_size=} and {down_size=}"
+                )
+        block_shape = [0, group_size]
 
     # gfx942 (MI300X) remaps MXFP8 [1,32]->[128,128] at load; tune must match.
     # sm100/gfx95 run native [1,32] and must not remap (mirrors fp8.py).

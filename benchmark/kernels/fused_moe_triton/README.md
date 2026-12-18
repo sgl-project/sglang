@@ -185,7 +185,8 @@ Move these files to `sglang/srt/layers/moe/moe_runner/triton_utils/configs/trito
 - `--model`: HuggingFace model name or local path
 - `--tp-size`: Tensor parallelism size (default: 2)
 - `--ep-size`: Expert parallelism size (default: 1, can be combined with TP mode, ensure tp_size is divisible by ep_size)
-- `--dtype`: Data type (`auto`, `fp8_w8a8`, `int8_w8a16`, `int8_w8a8`)
+- `--dtype` selects `auto`, `fp8_w8a8`, `int8_w8a16`, `int8_w8a8`, or `int4_w4a16`.
+  For GPTQ and AWQ models with `int4_w4a16`, both tuners read `quantization_config.group_size` and adjust it to fit each expert shard as in serving.
 - `--batch-size`: Specific batch size for tuning (optional)
 - `--tune`: Enable tuning mode
 - `--per-channel-quant`: Enable per-channel quantization
