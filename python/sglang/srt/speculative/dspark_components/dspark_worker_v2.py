@@ -174,6 +174,30 @@ def _validate_dp_deepep_draft(draft_spec: DraftParallelSpec) -> None:
         )
 
 
+def _draft_graph_pool_scope(
+    *,
+    device: str,
+    capture_decode_cuda_graph: bool,
+    verify_mode: str,
+    draft_model_runner: "ModelRunner",
+    target_model_runner: "ModelRunner",
+):
+    if (
+        device == "npu"
+        and capture_decode_cuda_graph
+        and envs.SGLANG_NPU_SHARE_DSPARK_GRAPH_POOL.get()
+        and verify_mode == "static"
+    ):
+        # Only the matching draft may borrow this target's scratch.
+        return get_forward().scoped(
+            npu_dspark_graph_pair=(
+                draft_model_runner,
+                target_model_runner.decode_cuda_graph_runner,
+            )
+        )
+    return nullcontext()
+
+
 class DSparkWorkerV2(BaseSpecWorker):
     """Non-last PP stages run only the target; draft state belongs to the last stage."""
 
@@ -792,26 +816,16 @@ class DSparkWorkerV2(BaseSpecWorker):
                             make_draft_sampler_capture_hook(self._draft_sampler)
                         )
                 self._proposer.attach_draft_sampler(self._draft_sampler)
-            with self._draft_graph_pool_scope(capture_decode_cuda_graph):
+            with _draft_graph_pool_scope(
+                device=self.device,
+                capture_decode_cuda_graph=capture_decode_cuda_graph,
+                verify_mode=self._verify_planner.mode_value,
+                draft_model_runner=self.draft_model_runner,
+                target_model_runner=self.model_runner,
+            ):
                 self._draft_worker.init_cuda_graphs(
                     capture_decode_cuda_graph=capture_decode_cuda_graph
                 )
-
-    def _draft_graph_pool_scope(self, capture_decode_cuda_graph: bool):
-        if (
-            self.device == "npu"
-            and capture_decode_cuda_graph
-            and envs.SGLANG_NPU_SHARE_DSPARK_GRAPH_POOL.get()
-            and self._verify_planner.mode_value == "static"
-        ):
-            # Only the matching draft may borrow this target's scratch.
-            return get_forward().scoped(
-                npu_dspark_graph_pair=(
-                    self.draft_model_runner,
-                    self.model_runner.decode_cuda_graph_runner,
-                )
-            )
-        return nullcontext()
 
     def _maybe_build_draft_sampler(self):
         return maybe_build_draft_sampler(

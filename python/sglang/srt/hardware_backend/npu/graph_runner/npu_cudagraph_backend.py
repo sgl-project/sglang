@@ -445,12 +445,19 @@ class NPUCudaGraphBackend(BaseGraphBackend):
 
     @contextmanager
     def capture_session(self, stream):
-        if self._pool is None:
-            self._pool = self._select_capture_pool(stream)
-        set_graph_pool_id(self._pool)
-        self._capture_stream = stream
+        # A failed session may have replaced some previously captured shapes.
+        graphs, outputs = self._graphs.copy(), self._outputs.copy()
+        pool, replay_order = self._pool, self._replay_order
         try:
+            if self._pool is None:
+                self._pool = self._select_capture_pool(stream)
+            set_graph_pool_id(self._pool)
+            self._capture_stream = stream
             yield
+        except BaseException:
+            self._graphs, self._outputs = graphs, outputs
+            self._pool, self._replay_order = pool, replay_order
+            raise
         finally:
             self._capture_stream = None
 
