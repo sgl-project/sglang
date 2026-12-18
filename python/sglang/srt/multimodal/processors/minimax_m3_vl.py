@@ -4,6 +4,7 @@
 
 import itertools
 import math
+from collections.abc import Sequence
 from functools import cached_property
 from typing import Any, Dict, List, Optional, Tuple
 
@@ -16,6 +17,11 @@ from torchvision.transforms import InterpolationMode
 from sglang.srt.arg_groups.model_override_base import model_config_of
 from sglang.srt.managers.req_types import MultimodalDataItem, MultimodalProcessorOutput
 from sglang.srt.models.minimax_m3_vl import MiniMaxM3SparseForConditionalGeneration
+from sglang.srt.multimodal.media_artifacts import (
+    MediaArtifactCacheMixin,
+    MediaArtifactInput,
+    TensorMediaArtifact,
+)
 from sglang.srt.multimodal.media_io import ImageData, VideoData
 from sglang.srt.multimodal.modality import Modality
 from sglang.srt.multimodal.processors.base_processor import (
@@ -471,9 +477,10 @@ def _media_token_runs(input_ids: List[int], token_id: int) -> List[Tuple[int, in
     return runs
 
 
-class MiniMaxM3VLProcessor(BaseMultimodalProcessor):
+class MiniMaxM3VLProcessor(MediaArtifactCacheMixin, BaseMultimodalProcessor):
     pixel_values_in_model_dtype = True
     models = [MiniMaxM3SparseForConditionalGeneration]
+    artifact_modality = Modality.IMAGE
 
     gpu_image_decode = False
     # The tokenizer process shares GPU 0 with the scheduler; long videos
@@ -519,6 +526,7 @@ class MiniMaxM3VLProcessor(BaseMultimodalProcessor):
         self.VIDEO_TOKEN_ID = self._token_id(tokenizer, self.VIDEO_TOKEN)
         self.IM_START_TOKEN_ID = self._token_id(tokenizer, self.IMAGE_START_TOKEN)
         self.IM_END_TOKEN_ID = self._token_id(tokenizer, self.IMAGE_END_TOKEN)
+        self.video_config = self.video_config.copy()
         self.video_fps = self.video_config.pop("fps", None)
         self.video_frame_max_size = self.video_config.pop("frame_max_size", None)
         self.video_max_frames = self.video_config.pop("max_frames", None)
@@ -536,6 +544,92 @@ class MiniMaxM3VLProcessor(BaseMultimodalProcessor):
     def feature_dtype(self) -> torch.dtype:
         return model_config_of(self.server_args).dtype
 
+    def _cast_feature_dtype(self, tensor: torch.Tensor) -> torch.Tensor:
+        return tensor.to(self.feature_dtype) if tensor.is_floating_point() else tensor
+
+    def preprocess_fingerprint_payload(self) -> dict[str, Any]:
+        payload = super().preprocess_fingerprint_payload()
+        payload.update(
+            {
+                "video_config": {
+                    k: v
+                    for k, v in (self.video_config or {}).items()
+                    if k not in {"fps", "frame_max_size", "max_frames"}
+                },
+                "feature_dtype": str(self.feature_dtype),
+            }
+        )
+        return payload
+
+    def prepare_artifact_batch(
+        self,
+        entries: Sequence[MediaArtifactInput],
+        *,
+        processor=None,
+    ) -> list[TensorMediaArtifact]:
+        """Preprocess image cache misses without retaining prompt-specific state."""
+        if not entries:
+            return []
+        processor, _ = self._resolve_processor(processor)
+        resized = self._resize_images_for_request(
+            [entry.media for entry in entries],
+            [entry.preprocess_kwargs for entry in entries],
+        )
+        result = processor.image_processor(
+            images=resized,
+            return_tensors="pt",
+            **{**self.image_config, "do_resize": False},
+        )
+        return self.build_image_grid_artifacts(
+            entries,
+            result,
+            merge_size=self.spatial_merge_size,
+            cast_feature=self._cast_feature_dtype,
+        )
+
+    def compose_image_artifacts(
+        self,
+        input_ids: Sequence[int],
+        artifacts: Sequence[TensorMediaArtifact],
+    ) -> MultimodalProcessorOutput:
+        replacements = {
+            self.IM_TOKEN_ID: [
+                [
+                    self.IM_START_TOKEN_ID,
+                    *([self.IM_TOKEN_ID] * artifact.num_tokens),
+                    self.IM_END_TOKEN_ID,
+                ]
+                for artifact in artifacts
+            ]
+        }
+        expanded_ids = expand_media_tokens(
+            list(input_ids), replacements, im_start_id=self.IM_START_TOKEN_ID
+        )
+        offsets = _media_token_runs(expanded_ids, self.IM_TOKEN_ID)
+        if len(offsets) != len(artifacts):
+            raise ValueError(
+                f"Expected {len(artifacts)} image token span(s), found {len(offsets)}"
+            )
+
+        mm_items = [
+            self.build_mm_item(artifact, offsets=[offset])
+            for artifact, offset in zip(artifacts, offsets)
+        ]
+
+        padded_input_ids = MultimodalProcessorOutput.build_padded_input_ids(
+            expanded_ids, mm_items
+        )
+        mm_items = self._prepare_mm_items_for_transport(mm_items)
+        return MultimodalProcessorOutput(
+            input_ids=expanded_ids,
+            padded_input_ids=padded_input_ids,
+            mm_items=mm_items,
+            im_start_id=self.IM_START_TOKEN_ID,
+            im_end_id=self.IM_END_TOKEN_ID,
+            im_token_id=self.IM_TOKEN_ID,
+            video_token_id=self.VIDEO_TOKEN_ID,
+        )
+
     def _postprocess_mm_items_before_transport(
         self,
         mm_items: List[MultimodalDataItem],
@@ -543,11 +637,10 @@ class MiniMaxM3VLProcessor(BaseMultimodalProcessor):
         images: Optional[List[Any]],
     ) -> List[MultimodalDataItem]:
         for item in mm_items:
-            if (
-                isinstance(item.feature, torch.Tensor)
-                and item.feature.is_floating_point()
-            ):
-                item.feature = item.feature.to(self.feature_dtype)
+            if isinstance(item.feature, torch.Tensor):
+                item.feature = self._cast_feature_dtype(item.feature)
+        if hasattr(self, "processor_fingerprint"):
+            self._bind_cache_namespaces(mm_items)
         return mm_items
 
     def process_mm_data(
@@ -650,7 +743,42 @@ class MiniMaxM3VLProcessor(BaseMultimodalProcessor):
         input_text: str | list[int],
         request_obj,
         **kwargs,
-    ) -> dict:
+    ) -> MultimodalProcessorOutput:
+        cache = getattr(self, "mm_preprocess_cache", None)
+        if (
+            cache is not None
+            and cache.enabled
+            and image_data
+            and not request_obj.video_data
+            and not audio_data
+            and not any(self._is_preprocessed_input(item) for item in image_data)
+        ):
+            input_ids = self.tokenize_image_prompt(input_text)
+            if self.IM_START_TOKEN_ID not in input_ids:
+                placeholder_count = input_ids.count(self.IM_TOKEN_ID)
+                if placeholder_count != len(image_data):
+                    raise ValueError(
+                        "More media placeholders than supplied media"
+                        if placeholder_count > len(image_data)
+                        else "Supplied media is missing a matching placeholder"
+                    )
+            artifacts = await self.prepare_media_artifacts(
+                image_data,
+                content_hashes=getattr(request_obj, "mm_content_hashes", None),
+            )
+            return self.compose_image_artifacts(input_ids, artifacts)
+        return await self._process_mm_data_uncached(
+            image_data, audio_data, input_text, request_obj, **kwargs
+        )
+
+    async def _process_mm_data_uncached(
+        self,
+        image_data: Optional[list],
+        audio_data: Optional[list],
+        input_text: str | list[int],
+        request_obj,
+        **kwargs,
+    ) -> MultimodalProcessorOutput:
         video_data = request_obj.video_data
         base_output = await self.load_mm_data(
             prompt=input_text,

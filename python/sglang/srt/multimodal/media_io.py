@@ -1024,16 +1024,24 @@ def _fully_load_pil_image(image: Image.Image) -> Image.Image:
     return image
 
 
+def get_effective_exif_orientation(image: Image.Image) -> int:
+    """Return the effective EXIF Orientation tag (1..8), defaulting to 1."""
+    try:
+        orientation = image.getexif().get(ExifTags.Base.Orientation, 1)
+        return orientation if orientation in (2, 3, 4, 5, 6, 7, 8) else 1
+    except Exception:
+        return 1
+
+
 def _apply_exif_orientation(image: Image.Image) -> Image.Image:
     """Return ``image`` rotated/flipped upright per its EXIF Orientation tag.
 
     Returns ``image`` itself when no transform is needed. Malformed EXIF is
     treated as no rotation rather than failing an otherwise decodable image.
     """
+    if get_effective_exif_orientation(image) == 1:
+        return image
     try:
-        orientation = image.getexif().get(ExifTags.Base.Orientation, 1)
-        if orientation not in (2, 3, 4, 5, 6, 7, 8):
-            return image
         return ImageOps.exif_transpose(image)
     except Exception:
         return image

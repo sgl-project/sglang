@@ -2,7 +2,9 @@
 
 import asyncio
 import logging
+from collections.abc import Sequence
 from functools import partial
+from typing import Any
 
 import torch
 
@@ -11,10 +13,15 @@ from sglang.srt.managers.req_types import MultimodalDataItem, MultimodalProcesso
 from sglang.srt.models.deepseek_v4 import DeepseekV4ForCausalLM
 from sglang.srt.multimodal.deepseek_v41_image_processing import (
     GPU_PLAN_KEY,
-    image_token_types,
+    num_image_tokens,
     patchify_image,
     patchify_image_rust,
     prepare_image_gpu,
+)
+from sglang.srt.multimodal.media_artifacts import (
+    MediaArtifactCacheMixin,
+    MediaArtifactInput,
+    TensorMediaArtifact,
 )
 from sglang.srt.multimodal.modality import Modality
 from sglang.srt.multimodal.processors.base_processor import (
@@ -27,8 +34,9 @@ from sglang.srt.rust_extensions import load_rust_extension
 logger = logging.getLogger(__name__)
 
 
-class DeepseekV41ImageProcessor(BaseMultimodalProcessor):
+class DeepseekV41ImageProcessor(MediaArtifactCacheMixin, BaseMultimodalProcessor):
     models = [DeepseekV4ForCausalLM]
+    artifact_modality = Modality.IMAGE
     preserve_processor_input_ids = True
     prefer_tokenized_input = True
     gpu_image_decode = False
@@ -70,6 +78,61 @@ class DeepseekV41ImageProcessor(BaseMultimodalProcessor):
         payload["dsv41_preprocess_backend"] = self.preprocess_backend
         return payload
 
+    def _preprocess_single_image(
+        self, image
+    ) -> tuple[torch.Tensor, dict[str, Any], int]:
+        plan = None
+        if self.preprocess_backend == "gpu":
+            patches, plan, lh, lw = prepare_image_gpu(image, self.hf_config)
+            h = plan["height"] // plan["patch_size"]
+            w = plan["width"] // plan["patch_size"]
+        else:
+            patches, h, w, lh, lw = self.cpu_patchify(image, self.hf_config)
+        metadata: dict[str, Any] = {"n_vit_h": h, "n_vit_w": w}
+        if plan is not None:
+            metadata[GPU_PLAN_KEY] = plan
+        return patches, metadata, num_image_tokens(lh, lw)
+
+    def prepare_artifact_batch(
+        self,
+        entries: Sequence[MediaArtifactInput],
+        *,
+        processor=None,
+    ) -> list[TensorMediaArtifact]:
+        artifacts: list[TensorMediaArtifact] = []
+        for entry in entries:
+            patches, metadata, num_tokens = self._preprocess_single_image(entry.media)
+            artifacts.append(
+                self.build_tensor_artifact(
+                    entry, feature=patches, metadata=metadata, num_tokens=num_tokens
+                )
+            )
+        return artifacts
+
+    def compose_image_artifacts(
+        self,
+        input_ids: Sequence[int],
+        artifacts: Sequence[TensorMediaArtifact],
+    ) -> MultimodalProcessorOutput:
+        tokens, offsets = self.expand_image_placeholders(
+            input_ids,
+            self.image_token_id,
+            [artifact.num_tokens for artifact in artifacts],
+        )
+        items: list[MultimodalDataItem] = []
+        for artifact, offset in zip(artifacts, offsets):
+            item = self.build_mm_item(artifact, offsets=[offset])
+            if item.feature is not None and self.keep_mm_features_on_device:
+                item.feature = item.feature.to(
+                    torch.device("cuda", self.server_args.base_gpu_id)
+                )
+            items.append(item)
+        return MultimodalProcessorOutput(
+            input_ids=tokens,
+            mm_items=self._prepare_mm_items_for_transport(items),
+            im_token_id=self.image_token_id,
+        )
+
     async def process_mm_data_async(
         self, image_data, input_text, request_obj, *args, **kwargs
     ):
@@ -86,6 +149,19 @@ class DeepseekV41ImageProcessor(BaseMultimodalProcessor):
             )
         if is_tokenized:
             self.validate_mm_data(image_data)
+        cache = getattr(self, "mm_preprocess_cache", None)
+        if (
+            cache is not None
+            and cache.enabled
+            and image_data
+            and not any(self._is_preprocessed_input(item) for item in image_data)
+        ):
+            artifacts = await self.prepare_media_artifacts(
+                image_data,
+                content_hashes=getattr(request_obj, "mm_content_hashes", None),
+            )
+            return self.compose_image_artifacts(ids, artifacts)
+        if is_tokenized:
             base = await self.fast_load_mm_data(
                 input_text,
                 image_data=image_data,
@@ -105,23 +181,11 @@ class DeepseekV41ImageProcessor(BaseMultimodalProcessor):
                 tokens.append(token)
                 continue
             image = next(images)
-            plan = None
-            if self.preprocess_backend == "gpu":
-                patches, plan, lh, lw = await asyncio.to_thread(
-                    prepare_image_gpu, image, self.hf_config
-                )
-                h = plan["height"] // plan["patch_size"]
-                w = plan["width"] // plan["patch_size"]
-            else:
-                patches, h, w, lh, lw = await asyncio.to_thread(
-                    self.cpu_patchify, image, self.hf_config
-                )
+            patches, metadata, count = await asyncio.to_thread(
+                self._preprocess_single_image, image
+            )
             if self.keep_mm_features_on_device:
                 patches = patches.to(torch.device("cuda", self.server_args.base_gpu_id))
-            metadata = {"n_vit_h": h, "n_vit_w": w}
-            if plan is not None:
-                metadata[GPU_PLAN_KEY] = plan
-            count = len(image_token_types(lh, lw))
             start = len(tokens)
             tokens.extend([self.image_token_id] * count)
             items.append(
@@ -132,6 +196,7 @@ class DeepseekV41ImageProcessor(BaseMultimodalProcessor):
                     model_specific_data=metadata,
                 )
             )
+        self._bind_cache_namespaces(items)
         return MultimodalProcessorOutput(
             input_ids=tokens,
             mm_items=self._prepare_mm_items_for_transport(items),
