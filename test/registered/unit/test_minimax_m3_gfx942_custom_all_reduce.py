@@ -4,8 +4,10 @@ from sglang.test.ci.ci_register import register_cpu_ci
 
 register_cpu_ci(est_time=2, suite="base-a-test-cpu")
 
+import os
 import unittest
 from types import SimpleNamespace
+from unittest.mock import patch
 
 from sglang.srt.arg_groups.model_overrides import minimax_m3_hip
 from sglang.srt.runtime_context import override_platform
@@ -37,9 +39,10 @@ def _keeps_custom_all_reduce(
 
 class TestMiniMaxM3Gfx942CustomAllReduce(CustomTestCase):
     def test_m31_quark_keeps_custom_all_reduce_within_kv_heads(self):
-        for tp_size in (2, 4):
-            with self.subTest(tp_size=tp_size):
-                self.assertTrue(_keeps_custom_all_reduce(tp_size, M31_QUARK))
+        with patch.dict(os.environ, {}, clear=False):
+            for tp_size in (2, 4):
+                with self.subTest(tp_size=tp_size):
+                    self.assertTrue(_keeps_custom_all_reduce(tp_size, M31_QUARK))
 
     def test_attention_tp_past_kv_heads_keeps_nccl(self):
         self.assertFalse(_keeps_custom_all_reduce(8, M31_QUARK))
@@ -50,6 +53,46 @@ class TestMiniMaxM3Gfx942CustomAllReduce(CustomTestCase):
         self.assertFalse(
             _keeps_custom_all_reduce(2, M31_QUARK, quantization="quark_mxfp4")
         )
+
+    def test_m31_quark_sets_quick_reduce_int4_at_tp2_and_tp4(self):
+        for tp_size in (2, 4):
+            with self.subTest(tp_size=tp_size):
+                with patch.dict(os.environ, {}, clear=False):
+                    os.environ.pop("ROCM_QUICK_REDUCE_QUANTIZATION", None)
+                    os.environ.pop(
+                        "SGLANG_ENABLE_MINIMAX_M3_AMD_QUICK_REDUCE_INT4", None
+                    )
+                    self.assertTrue(_keeps_custom_all_reduce(tp_size, M31_QUARK))
+                    self.assertEqual(
+                        os.environ.get("ROCM_QUICK_REDUCE_QUANTIZATION"), "INT4"
+                    )
+
+    def test_m31_quark_respects_explicit_quick_reduce_level(self):
+        for preset in ("NONE", "INT8"):
+            with self.subTest(preset=preset):
+                with patch.dict(
+                    os.environ, {"ROCM_QUICK_REDUCE_QUANTIZATION": preset}, clear=False
+                ):
+                    self.assertTrue(_keeps_custom_all_reduce(2, M31_QUARK))
+                    self.assertEqual(
+                        os.environ.get("ROCM_QUICK_REDUCE_QUANTIZATION"), preset
+                    )
+
+    def test_m31_quark_quick_reduce_opt_out_env(self):
+        with patch.dict(
+            os.environ,
+            {"SGLANG_ENABLE_MINIMAX_M3_AMD_QUICK_REDUCE_INT4": "0"},
+            clear=False,
+        ):
+            os.environ.pop("ROCM_QUICK_REDUCE_QUANTIZATION", None)
+            self.assertTrue(_keeps_custom_all_reduce(2, M31_QUARK))
+            self.assertNotIn("ROCM_QUICK_REDUCE_QUANTIZATION", os.environ)
+
+    def test_m31_quark_tp8_does_not_set_quick_reduce_int4(self):
+        with patch.dict(os.environ, {}, clear=False):
+            os.environ.pop("ROCM_QUICK_REDUCE_QUANTIZATION", None)
+            self.assertTrue(_keeps_custom_all_reduce(8, M31_QUARK, attn_dp_size=2))
+            self.assertNotIn("ROCM_QUICK_REDUCE_QUANTIZATION", os.environ)
 
 
 if __name__ == "__main__":
