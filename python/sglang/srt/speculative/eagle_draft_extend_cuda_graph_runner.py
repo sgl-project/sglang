@@ -75,7 +75,7 @@ _SPEC_GLUE = os.environ.get("SGLANG_Q38_SPEC_GLUE", "0").lower() in ("1", "true"
 if _SPEC_GLUE:
     from sglang.kernels.ops.memory import spec_glue
 logger = logging.getLogger(__name__)
-_Q38C_EXTEND_TOP1_GRAPH = envs.SGLANG_GREEDY_DRAFT_FASTPATH.get()
+_Q38C_EXTEND_TOP1_GRAPH = envs.SGLANG_GREEDY_DRAFT_FASTPATH.get() or envs.SGLANG_Q10_SDS.get()
 # LLK3 I1b (read at each capture): 1 = the full-input tail takes the split partial argmax and
 # _publish finalizes it (no torch argmax); 2 = also keep the head's BF16 logits (no FP32 widening copy).
 _EXTEND_FOLD = int(os.environ.get("SGLANG_Q38_EXTEND_FOLD", "0") or 0)
@@ -93,6 +93,16 @@ def resolve_draft_extend_seq_len_fill_value(
     if dsa_index_kpool > 1:
         fill_value = max(fill_value, captured_req_width + dsa_index_kpool)
     return fill_value
+
+
+def _g4_rs_top1(ret):
+    """Q10H2: the merged next draft's inputs under rejection sampling, (q(d1) [1, 1], d1 [1, 1], q [1, V]) of the SDS
+    extend draw (LogitsProcessor._draft_shard_top1 under RS: next_token_logits holds q)."""
+    from sglang.srt.speculative.eagle_draft_cuda_graph_runner import G4Refused
+
+    if getattr(ret, "q10_sds", None) is None or ret.next_token_topk_ids is None:
+        raise G4Refused("rejection sampling without the SDS extend draw (sds_select refused)")
+    return ret.q10_sds[0].view(-1, 1), ret.next_token_topk_ids[:, :1], ret.next_token_logits
 
 
 @dataclass
@@ -147,6 +157,11 @@ class EAGLEDraftExtendCudaGraphRunner(DecodeCudaGraphRunner):
         self._q38c_extend_top1 = {}
         # Keys of the merged draft-extend + next-draft graphs (bs 1, one per arm)
         self._g4_keys = set()
+        # Q10B1 SDS under rejection sampling: static per-row (top_k, temperature) of the batch and the graph keys
+        # whose capture drew d1 with the sharded sampler
+        self._q10_buf = None
+        self._q10_keys = set()
+        self._g4_side = None
         # GLUE5: the draft extend's QSA metadata launch captured once (bs 1), and the composed launches
         self._g5_meta = None
         self._g5_meta_refused = False
@@ -335,7 +350,7 @@ class EAGLEDraftExtendCudaGraphRunner(DecodeCudaGraphRunner):
         # shape [max_bs]. Sharing by field name and shape would alias those
         # width-specific indices and can make a narrower graph gather OOB.
         # the inputs the post-verify graph writes in place (greedy draft fast path) stay out of the shared pool
-        staged = envs.SGLANG_GREEDY_DRAFT_FASTPATH.get() and is_sm107_tep()
+        staged = (envs.SGLANG_GREEDY_DRAFT_FASTPATH.get() or envs.SGLANG_Q10_SDS.get()) and is_sm107_tep()
         self.buffers.share_buffers(
             exclude=frozenset({"select_index"}) | (DRAFT_EXTEND_STAGED_INPUTS if staged else frozenset())
         )
@@ -559,6 +574,21 @@ class EAGLEDraftExtendCudaGraphRunner(DecodeCudaGraphRunner):
             key = self._make_graph_key(bs, attention_variant=attention_variant)
             self._q38c_extend_top1[key] = graph_top1
             logger.info("Q38C extend top1 graph active: %s", key)
+        # Q10B1 SDS (SGLANG_Q10_SDS read per capture arm in run_once): d1 drawn in the graph under rejection
+        # sampling, unseeded batches only (a seeded server keeps the stock eager sample_draft_proposal)
+        q10_ok = (
+            get_spec().speculative_use_rejection_sampling
+            and not served
+            and not full_frames
+            and self.eagle_worker.topk == 1
+            and self.eagle_worker.hot_token_id is None
+            and not get_exec().deterministic.enable_deterministic_inference
+        )
+        if q10_ok and self._q10_buf is None:
+            self._q10_buf = (
+                torch.ones((self.max_bs,), dtype=torch.int32, device=input_ids.device),
+                torch.ones((self.max_bs, 1), dtype=torch.float32, device=input_ids.device),
+            )
 
         def run_once():
             self.draft_extend_attn_backend.init_forward_metadata_in_graph(forward_batch)
@@ -581,6 +611,13 @@ class EAGLEDraftExtendCudaGraphRunner(DecodeCudaGraphRunner):
             hidden_states_backup = forward_batch.spec_info.hidden_states
             fold = _EXTEND_FOLD if full_frames else 0
             forward_batch._q38_extend_bf16 = fold >= 2
+            q10 = None
+            if q10_ok and envs.SGLANG_Q10_SDS.get():
+                from sglang.srt.speculative.q10_sds import SdsArgs
+
+                q10 = SdsArgs(self._q10_buf[0][:bs], self._q10_buf[1][:bs], None, None, 0, 0)
+                self._q10_keys.add(self._make_graph_key(bs, attention_variant=attention_variant))
+            forward_batch._q10_sds_args = q10
 
             ret = self.model_runner.model.forward(
                 forward_batch.input_ids,
@@ -588,6 +625,7 @@ class EAGLEDraftExtendCudaGraphRunner(DecodeCudaGraphRunner):
                 forward_batch,
             )
             forward_batch._q38_extend_bf16 = False
+            forward_batch._q10_sds_args = None
 
             # SGLANG_Q38_HEAD_SHARD: the argmax is already reduced to ids
             head_shard_ids = ret.next_token_topk_ids
@@ -667,6 +705,16 @@ class EAGLEDraftExtendCudaGraphRunner(DecodeCudaGraphRunner):
                 )
                 if graph_top1 is not None and attention_variant is None:
                     self._g4_capture(shape_key, run_once, graph_top1, post_warmup_hook)
+                elif (
+                    q10_ok
+                    and _Q38C_EXTEND_TOP1_GRAPH
+                    and bs == 1
+                    and attention_variant is None
+                    and type(self.model_runner.model).__name__ == "Qwen4ExpForCausalLMMTP"
+                ):
+                    # Q10H2: under rejection sampling the merge reads the SDS extend draw (q(d1), d1, q) inside the
+                    # same graph, so it needs no static top-1 buffers
+                    self._g4_capture(shape_key, run_once, None, post_warmup_hook)
 
     def _g4_capture(self, shape_key, run_once, top1, hook) -> None:
         """Greedy draft fast path: this bs-1 draft extend and the next round's draft as one graph, with the draft's
@@ -675,7 +723,7 @@ class EAGLEDraftExtendCudaGraphRunner(DecodeCudaGraphRunner):
 
         from sglang.srt.speculative.eagle_draft_cuda_graph_runner import G4Refused
 
-        if not (envs.SGLANG_GREEDY_DRAFT_FASTPATH.get() and is_sm107_tep()):
+        if not ((envs.SGLANG_GREEDY_DRAFT_FASTPATH.get() or envs.SGLANG_Q10_SDS.get()) and is_sm107_tep()):
             return
         key = replace(shape_key, variant_label="g4m")
         draft = self.eagle_worker.cuda_graph_runner
@@ -686,6 +734,15 @@ class EAGLEDraftExtendCudaGraphRunner(DecodeCudaGraphRunner):
             else "DeepEP" if self.deepep_adapter._captured_deepep_mode is not None
             else draft.g4_refusal()
         )
+        if not refusal and top1 is None:
+            # Q10H2 (rejection sampling): the merge reads the SDS extend draw in the same graph
+            refusal = (
+                "rejection sampling needs SGLANG_Q10_SDS=1"
+                if not envs.SGLANG_Q10_SDS.get()
+                else "rejection sampling needs the SDS extend draw"
+                if shape_key not in self._q10_keys
+                else None
+            )
         if refusal:
             logger.warning("Merged draft extend + draft graph refused at capture: %s", refusal)
             return
@@ -694,7 +751,7 @@ class EAGLEDraftExtendCudaGraphRunner(DecodeCudaGraphRunner):
         def merged():
             ret = run_once()
             meta()
-            return ret, run(top1, ret.hidden_states[:1])
+            return ret, run(top1 if top1 is not None else _g4_rs_top1(ret), ret.hidden_states[:1])
 
         def hooks():
             for h in (hook, draft_hook):
@@ -708,8 +765,8 @@ class EAGLEDraftExtendCudaGraphRunner(DecodeCudaGraphRunner):
             return
         self._g4_keys.add(key)
         logger.info(
-            "Merged draft extend + draft graph captured key=%s extend_rows=%d draft_passes=%d",
-            key, self.captured_req_width, draft.speculative_num_steps,
+            "Merged draft extend + draft graph captured key=%s extend_rows=%d draft_passes=%d rs=%d",
+            key, self.captured_req_width, draft.speculative_num_steps, top1 is None,
         )
 
     def _g5_capture_meta(self, fb_view) -> None:
@@ -737,6 +794,9 @@ class EAGLEDraftExtendCudaGraphRunner(DecodeCudaGraphRunner):
     def g5_key(self):
         """GLUE5: this round's merged (GLUE4) bs-1 key if captured, else None."""
         if self._g5_meta is None or not self._g4_keys:
+            return None
+        if self._q10_keys:
+            # Q10H2: under rejection sampling the merged draft reads (top_k, T) rows execute fills before its replay
             return None
         from dataclasses import replace
 
@@ -1174,6 +1234,21 @@ class EAGLEDraftExtendCudaGraphRunner(DecodeCudaGraphRunner):
                 raise RuntimeError(f"GLUE5: composed key {g5 or g5x} but this round takes {mkey}")
         elif mkey is not None and inputs_staged and self._g5_meta is None and not self._g5_meta_refused:
             self._g5_capture_meta(fb_view)
+        if self._q10_keys and mkey is not None and forward_batch.sampling_info.is_all_greedy:
+            # Q10H2: the merged draft is the sampled variant; an all-greedy RS round drafts with the greedy one
+            mkey = None
+        if self._q10_keys:
+            if shape_key in self._q10_keys:
+                # Q10B1 SDS: this graph draws d1 from the batch's (top_k, temperature) rows; Q10H2 with a merged
+                # (GLUE4) key: the next draft in it reads the draft runner's rows too, in the same launch
+                si = forward_batch.sampling_info
+                dsts = [self._q10_buf[0][:raw_bs], self._q10_buf[1][:raw_bs]]
+                srcs = [si.top_ks[:raw_bs], si.temperatures[:raw_bs]]
+                if mkey is not None:
+                    d = self.eagle_worker.cuda_graph_runner
+                    dsts += [d.top_ks[:raw_bs], d.temperatures[:raw_bs]]
+                    srcs = srcs * 2
+                torch._foreach_copy_(dsts, srcs)
         with device_timer_ctx(self.model_runner.device_timer, "eagle_draft_extend"):
             if g5 is not None or g5x is not None:
                 # GLUE5: the composed launch ran (or runs here) this draft extend and the next draft
@@ -1219,6 +1294,11 @@ class EAGLEDraftExtendCudaGraphRunner(DecodeCudaGraphRunner):
                 None
                 if out.next_token_topk_ids is None
                 else out.next_token_topk_ids[:raw_bs]
+            ),
+            q10_sds=(
+                None
+                if getattr(out, "q10_sds", None) is None
+                else (out.q10_sds[0][:raw_bs], out.q10_sds[1][:raw_bs])
             ),
         )
         out.q38_prepared_frames = full_frames

@@ -7,6 +7,8 @@ reproduce; any other batch runs SGLang's eager path."""
 from __future__ import annotations
 
 import logging
+import os
+import sys
 from types import SimpleNamespace
 from typing import TYPE_CHECKING, Any, Callable, Optional
 
@@ -42,6 +44,7 @@ _STAGED_SEQ_LENS = envs.SGLANG_PERFLL_STEP5A_SEQ_LENS.get()
 # TSEL2 S0 (SGLANG_TSEL2_PRESTAGE, Rubin TEP default): a replayable round's staging copy is enqueued before the
 # verify forward on a staging stream, so it runs during the verify instead of between the verify and post-verify graphs
 _PRESTAGE = envs.SGLANG_TSEL2_PRESTAGE.get()
+_H2_WHY: set = set()
 
 
 def simulated_acc_len_generator(seed: int) -> torch.Generator:
@@ -79,6 +82,9 @@ class EaglePostVerifyGraphs:
         self._full_keys: dict = {}
         # GLUE5 (worker-set): (batch, slot, main_done) -> composed launch for this round, or None
         self.g5_hook: Optional[Callable] = None
+        # Q10H2 (worker-set): the draft graphs' static draft-probs buffer, which an RS batch's graphs read in place
+        self.h2_probs: Optional[torch.Tensor] = None
+        self._h2_counts: dict = {}  # q38_ab arm -> [graph rounds with draft probs, other graph rounds, eager]
         if _BONUS_DTYPE is torch.int64:
             logger.info(
                 "PERF-LL step5a: the post-verify graph writes the bonus tokens as int64"
@@ -169,6 +175,8 @@ class EaglePostVerifyGraphs:
         key = self._key(
             batch, verify_input, logits_output, can_run_cuda_graph, max_top_k
         )
+        if self.h2_probs is not None and not batch.forward_mode.is_idle():
+            self._h2_count(key is not None, verify_input, batch)
         if key is None:
             return None
         if _PRESTAGE:
@@ -224,7 +232,10 @@ class EaglePostVerifyGraphs:
             or verify_input.topk != 1
             or batch.has_grammar
             or batch.hisparse_coordinator is not None
-            or verify_input.draft_probs is not None
+            or (
+                verify_input.draft_probs is not None
+                and not self._h2_takes(verify_input.draft_probs)
+            )
             or info.acc_additive_penalties is not None
             or info.acc_scaling_penalties is not None
             or info.logit_bias is not None
@@ -272,7 +283,47 @@ class EaglePostVerifyGraphs:
                     ),
                 )
             ),
+        ) + (
+            # Q10H2: an RS batch's draft probs, read in place from the draft graphs' static buffer
+            ()
+            if verify_input.draft_probs is None
+            else (verify_input.draft_probs.data_ptr(), tuple(verify_input.draft_probs.shape))
         )
+
+    def _h2_takes(self, draft_probs: torch.Tensor) -> bool:
+        """Q10H2: draft probs the graphs may read in place: a view at the start of the draft graphs' static buffer
+        (stable across rounds), with SGLANG_Q10_SDS on."""
+        base = self.h2_probs
+        return (
+            base is not None
+            and envs.SGLANG_Q10_SDS.get()
+            and draft_probs.data_ptr() == base.data_ptr()
+            and draft_probs.untyped_storage().data_ptr() == base.untyped_storage().data_ptr()
+            and draft_probs.is_contiguous()
+            and draft_probs.dtype == base.dtype
+            and draft_probs.shape[1:] == base.shape[1:]
+        )
+
+    def _h2_count(self, hit: bool, verify_input: Any, batch: ScheduleBatch) -> None:
+        """Q10H2 (RS servers): post-verify graph rounds with / without draft probs and eager rounds per q38_ab arm,
+        with the first reason for each eager kind."""
+        ab = sys.modules.get("sglang.srt.model_executor.runner_backend.q38_ab")
+        arm = ab._cur if ab is not None else 0
+        c = self._h2_counts.setdefault(arm, [0, 0, 0])
+        dp = verify_input.draft_probs
+        c[2 if not hit else 0 if dp is not None else 1] += 1
+        if not hit:
+            why = (
+                "draft probs not in the static buffer (or SGLANG_Q10_SDS off for this arm)"
+                if dp is not None and not self._h2_takes(dp)
+                else "another key condition (graph size, sampling options, seed, grammar, ...)"
+            )
+            if why not in _H2_WHY:
+                _H2_WHY.add(why)
+                logger.info("Q10H2 post-verify eager round: %s (all greedy %s)", why, batch.sampling_info.is_all_greedy)
+        n = sum(c)
+        if n in (1, 100) or n % 1000 == 0:
+            print(f"Q10H2_PV arm={arm} hit_rs {c[0]} hit {c[1]} eager {c[2]}", flush=True)
 
     def _make_slot(
         self,
@@ -284,6 +335,11 @@ class EaglePostVerifyGraphs:
     ) -> SimpleNamespace:
         from sglang.srt.runtime_context import mamba_track_grid
 
+        if verify_input.draft_probs is not None:
+            from sglang.srt.speculative import q10_sds
+
+            # Q10H2: this slot's graphs read the RS draft probs in place (one line per rank and batch size)
+            q10_sds.h2_engaged("pv", bs=len(batch.seq_lens))
         info = batch.sampling_info
         step2 = self._step2
         return SimpleNamespace(
@@ -332,6 +388,7 @@ class EaglePostVerifyGraphs:
                 )
             ),
             hidden=None if self._rs_d1 is None else logits_output.hidden_states,
+            draft_probs=verify_input.draft_probs,
         )
 
     def _extend_inputs_for(
@@ -522,7 +579,8 @@ def _sample(slot: SimpleNamespace, samp1_pending: Optional[dict] = None) -> tupl
         _q38_postverify_fused_accept=(
             _FUSED_BS1_ACCEPT and slot.num_requests == 1 and slot.is_all_greedy
         ),
-        draft_probs=None,
+        # None unless an RS batch's static draft probs (Q10H2)
+        draft_probs=slot.draft_probs,
     )
     return eagle_sample(
         verify_view,

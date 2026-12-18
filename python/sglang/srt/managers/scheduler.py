@@ -2153,7 +2153,7 @@ class Scheduler(
         )
         bind_publish = (
             getattr(self.draft_worker, "bind_perfll_publish", None)
-            if envs.SGLANG_GREEDY_DRAFT_FASTPATH.get() and is_sm107_tep()
+            if (envs.SGLANG_GREEDY_DRAFT_FASTPATH.get() or envs.SGLANG_Q10_SDS.get()) and is_sm107_tep()
             else None
         )
         if bind_publish is not None:

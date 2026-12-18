@@ -83,6 +83,8 @@ _SPEC_FEWER_LAUNCHES = _os.environ.get("SGLANG_Q38_SPEC_FEWER_LAUNCHES", "0") ==
 _SPEC_GLUE = _os.environ.get("SGLANG_Q38_SPEC_GLUE", "0").lower() in ("1", "true", "yes")
 if _SPEC_GLUE:
     from sglang.kernels.ops.memory import spec_glue
+# Q10H2: largest batch whose draft probs stack into the static buffer the post-verify graphs read in place
+_H2_MAX_BS = 8
 
 
 @dataclass
@@ -338,6 +340,20 @@ class EAGLEDraftCudaGraphRunner(DecodeCudaGraphRunner):
         # Inputs written outside this runner's fill stay private: the process-wide pool would
         # alias them to the draft extend's same-named buffers, which its replay refills in between.
         self.buffers.share_buffers(exclude=_private_inputs())
+        # Q10H2 (SGLANG_Q10_SDS booted on, rejection sampling): the draft forward stacks its proposal distributions
+        # into this static buffer (not the graph pool, not shared), so the worker needs no clone and the post-verify
+        # graphs read it in place; batch sizes up to _H2_MAX_BS take it
+        self._h2_probs = None
+        if get_spec().speculative_use_rejection_sampling and envs.SGLANG_Q10_SDS.get():
+            self._h2_probs = torch.zeros(
+                (
+                    min(self.max_bs, _H2_MAX_BS),
+                    self.speculative_num_steps,
+                    self.model_runner.model_config.vocab_size,
+                ),
+                dtype=torch.float32,
+                device=model_runner.device,
+            )
         # (raw_bs, field mask) -> (destination views, copy plan); None once refused.
         self._planned_inputs = {}
         # Capture-owned storage: no reuse across graph variants or requests.
@@ -609,6 +625,12 @@ class EAGLEDraftCudaGraphRunner(DecodeCudaGraphRunner):
         )
         self._q38_step_fold_slots[(size, stream_idx, variant_label, attention_variant)] = fold_slots
         forward_batch._q38_step_fold_slots = fold_slots
+        # Q10H2: draft_forward stacks into it when SGLANG_Q10_SDS is on for the arm being captured
+        forward_batch._q10h2_probs_out = (
+            self._h2_probs[:num_seqs]
+            if self._h2_probs is not None and num_seqs <= self._h2_probs.shape[0]
+            else None
+        )
         forward_batch._q38_full_frame = frame
         served = num_seqs in self.megakernel_served
 
@@ -683,7 +705,14 @@ class EAGLEDraftCudaGraphRunner(DecodeCudaGraphRunner):
                     capture_inputs=None,
                     post_warmup_hook=post_warmup_hook,
                 )
-        if num_seqs == 1 and not served and frame is None and variants == (None,) and attention_variant is None:
+        if (
+            num_seqs == 1
+            and not served
+            and frame is None
+            and (variants == (None,) or self._h2_probs is not None)
+            and attention_variant is None
+        ):
+            # Q10H2: under rejection sampling the merged draft is the sampled variant (g4_parts().run)
             self._g4_body = (run_once, forward_batch, post_warmup_hook)
 
     # -----------------------------------------------------------------
@@ -698,8 +727,10 @@ class EAGLEDraftCudaGraphRunner(DecodeCudaGraphRunner):
             return "DSA seed or gathered DP buffers"
         if self.buffers.rids_int is not None or self.buffers.bootstrap_room_ids_int is not None:
             return "rid / bootstrap inputs"
-        if self.buffers.draft_probs is not None or self.buffers.hidden_states is None:
-            return "draft probs or no hidden input"
+        if (
+            self.buffers.draft_probs is not None and (self._h2_probs is None or self.buffers.sampling_seed is not None)
+        ) or self.buffers.hidden_states is None:
+            return "draft probs without the Q10H2 static buffer, seeded rejection sampling, or no hidden input"
         if self.deepep_adapter._captured_deepep_mode is not None or self.pp_size != 1:
             return "DeepEP or pipeline parallel"
         if envs.SGLANG_PERFLL_STEP2.get() < 3:
@@ -760,13 +791,27 @@ class EAGLEDraftCudaGraphRunner(DecodeCudaGraphRunner):
                     f"{hidden.dtype} vs {tuple(sp.topk_p.shape)}/{tuple(sp.topk_index.shape)} "
                     f"{tuple(sp.hidden_states.shape)} {sp.hidden_states.dtype}"
                 )
+            rs = len(top1) > 2
+            if rs and (
+                sp.draft_probs is None or top1[2].shape != sp.draft_probs.shape or top1[2].dtype != sp.draft_probs.dtype
+            ):
+                raise G4Refused(
+                    f"draft probs layout: {tuple(top1[2].shape)} {top1[2].dtype} vs "
+                    f"{None if sp.draft_probs is None else (tuple(sp.draft_probs.shape), sp.draft_probs.dtype)}"
+                )
             saved = sp.topk_p, sp.topk_index, sp.hidden_states
             sp.topk_p, sp.topk_index, sp.hidden_states = top1[0], top1[1], hidden
+            if rs:
+                # Q10H2: top1 = (q(d1), d1, q) of the SDS extend draw; the sampled variant reads q in place
+                saved_rs = sp.draft_probs, fb.sampling_info.is_all_greedy
+                sp.draft_probs, fb.sampling_info.is_all_greedy = top1[2], False
             try:
                 with forward_context(ForwardContext(attn_backend=self.draft_attn_backend), forward_batch=fb):
                     return run_once()
             finally:
                 sp.topk_p, sp.topk_index, sp.hidden_states = saved
+                if rs:
+                    sp.draft_probs, fb.sampling_info.is_all_greedy = saved_rs
 
         return meta, run, hook
 
@@ -779,7 +824,13 @@ class EAGLEDraftCudaGraphRunner(DecodeCudaGraphRunner):
         stash, self._g4_stash = self._g4_stash, None
         if stash is None:
             return None
-        if staged is None or stash[0] is not staged or forward_batch.batch_size != 1:
+        if (
+            staged is None
+            or stash[0] is not staged
+            or forward_batch.batch_size != 1
+            # Q10H2: the merged draft is the sampled variant; an all-greedy RS round replays the greedy one
+            or (self._h2_probs is not None and self._sampling_variant(forward_batch) is not None)
+        ):
             self._g4_counts[1] += 1
             return None
         if forward_batch.seq_lens_cpu is not None:

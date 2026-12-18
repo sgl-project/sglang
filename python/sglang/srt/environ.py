@@ -2016,6 +2016,12 @@ class Envs:
     # Speculative-decoding fast paths that only serve greedy (top-1) drafting without rejection
     # sampling; each falls back to the stock path when the draft must return probabilities.
     SGLANG_GREEDY_DRAFT_FASTPATH = EnvBool(False)
+    # Q10 compliant draft fast paths (Rubin TEP default on; 0 = the stock draft path, the A/B off-switch): the MTP
+    # draft's sharded top-1 runs as the sharded draft sampler (SDS, which also draws probabilistic drafts under
+    # rejection sampling), with the extend top-1 graph, RS_D1 staging, the merged extend + draft graph, the G3
+    # position fold and the RS-mode graph coverage (Q10H2). The greedy-only paths stay behind
+    # SGLANG_GREEDY_DRAFT_FASTPATH.
+    SGLANG_Q10_SDS = EnvBool(False)
     # Qwen3.8 Rubin TEP: the MTP draft's routed FP8 MoE behind the one-launch decode front, through a FlashInfer
     # fused-MoE module built with its DA-body finalize guards removed. Off until its accuracy check passes.
     SGLANG_MTP_DRAFT_MOE_FRONT = EnvBool(False)

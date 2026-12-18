@@ -853,6 +853,9 @@ class ForwardBatch(ForwardBatchDeepSeekMHAMixin):
     # wrapper plans and view-context plans must keep this False — a
     # forward-path re-plan would clobber their metadata.
     forward_metadata_replan_equivalent: bool = False
+    # Q10B1 SDS: the draft decode point's q10_sds.SdsArgs under rejection sampling (set by the draft worker, read by
+    # LogitsMetadata). A field, so the runners' copies of the batch (eager registry, dataclasses.replace) carry it.
+    _q10_sds_args: Optional[object] = None
 
     def mark_forward_metadata_ready(self, replan_equivalent: bool = False):
         """Record that attention metadata was pre-planned for this batch.
