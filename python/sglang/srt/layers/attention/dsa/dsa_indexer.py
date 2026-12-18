@@ -148,7 +148,7 @@ _is_npu = is_npu()
 _is_xpu = is_xpu()
 
 if not _is_npu:
-    from sglang.kernels.ops.attention.dsa import (
+    from sglang.kernels.ops.attention.dsa.paged_mqa_logits import (
         aiter_paged_mqa_logits,
         cutedsl_paged_mqa_logits,
         deepgemm_paged_mqa_logits_native,
