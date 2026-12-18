@@ -586,6 +586,7 @@ class GroupCoordinator:
         self.ca_comm: Optional[Any] = None
         self.qr_comm: Optional[QuickAllReduce] = None
         self.tlx_ar_comm: Optional[Any] = None
+        self._on_destroy: List[Callable[[], None]] = []
 
         self.pcie_ipc_comm: Optional[Any] = None
         from sglang.srt.distributed.device_communicators.pcie_ipc_ar import (
@@ -2328,7 +2329,16 @@ class GroupCoordinator:
             torch.distributed.recv(tensor, self.ranks[src], self.device_group)
         return tensor
 
+    def on_destroy(self, close: Callable[[], None]) -> None:
+        """Run ``close`` at the start of ``destroy()``, while both process groups exist, latest first: for resources
+        bound to this group that its owner keeps outside it. ``close`` may be collective, so every rank registers the
+        same callbacks in the same order."""
+        self._on_destroy.append(close)
+
     def destroy(self):
+        callbacks, self._on_destroy = self._on_destroy, []
+        for close in reversed(callbacks):
+            close()
         # Must precede destroy_process_group(): FlashInfer's workspace
         # teardown collectives on the group it was built with.
         if self.pcie_ipc_comm is not None:

@@ -696,6 +696,14 @@ def _make_tlx_workspace() -> None:
         _tlx_ws = tlx_comm.make_workspace(
             envs.SGLANG_TLX_SP_WORKSPACE_MB.get() << 19, group.device_group
         )
+        group.on_destroy(_close_tlx_workspace)
+
+
+def _close_tlx_workspace() -> None:
+    """Release the TP group's workspace (raw HIP memory mapped into every peer). Collective, on the live group."""
+    global _tlx_ws
+    workspace, _tlx_ws = _tlx_ws, None
+    workspace.close()
 
 
 def _workspace_view(shape, like: torch.Tensor, offset: int = 0) -> torch.Tensor | None:

@@ -1,7 +1,8 @@
 """The TLX all-reduce (SGLANG_USE_TLX_ALLREDUCE) is set up on every rank of the group or on none: a setup failure
 or an unsupported device on one rank must make every rank fall back, in bounded time, with nothing left mapped,
-because a rank that kept TLX would spin forever waiting for a peer that fell back. Its buffers are raw HIP
-allocations outside PyTorch's allocator, so destroying the group must unmap and free them.
+because a rank that kept TLX would spin forever waiting for a peer that fell back. Its buffers, and those of the
+sequence-parallel TLX workspace (SGLANG_USE_TLX_SP_COLLECTIVES), are raw HIP allocations outside PyTorch's
+allocator, so destroying the TP group must unmap and free them.
 """
 
 import multiprocessing as mp
@@ -9,6 +10,7 @@ import os
 import socket
 import sys
 import traceback
+import types
 from unittest import mock
 
 import pytest
@@ -166,27 +168,47 @@ class _CountingHip:
         return call
 
 
+def _counting_hip(counts):
+    """Patch every HIP IPC workspace made inside it to count into ``counts``."""
+    from sglang.kernels.ops.communication.tlx_collectives_hip_ipc import (
+        HipIpcWorkspace,
+    )
+
+    init = HipIpcWorkspace.__init__
+
+    def counting_init(self, *args, **kwargs):
+        init(self, *args, **kwargs)
+        self._hip = _CountingHip(self._hip, counts)
+
+    return mock.patch.object(HipIpcWorkspace, "__init__", counting_init)
+
+
+def _check_balanced(rank, counts, failures):
+    allocs, frees = counts.get("hipExtMallocWithFlags", 0), counts.get("hipFree", 0)
+    opens = counts.get("hipIpcOpenMemHandle", 0)
+    closes = counts.get("hipIpcCloseMemHandle", 0)
+    if not (allocs == frees > 0 and opens == closes > 0):
+        failures.put(
+            f"rank {rank}: {allocs} allocations, {frees} frees, {opens} mappings, {closes} unmappings"
+        )
+
+
+def _init_world(rank, port):
+    torch.cuda.set_device(rank)
+    dist.init_process_group(
+        "nccl", init_method=f"tcp://127.0.0.1:{port}", rank=rank, world_size=WORLD
+    )
+
+
 def _teardown_worker(rank, port, rounds, failures):
     try:
         os.environ["SGLANG_USE_TLX_ALLREDUCE"] = "1"
-        torch.cuda.set_device(rank)
-        dist.init_process_group(
-            "nccl", init_method=f"tcp://127.0.0.1:{port}", rank=rank, world_size=WORLD
-        )
-        from sglang.kernels.ops.communication.tlx_collectives_hip_ipc import (
-            HipIpcWorkspace,
-        )
+        _init_world(rank, port)
         from sglang.srt.distributed import parallel_state as ps
 
         counts = {}
-        init = HipIpcWorkspace.__init__
-
-        def counting_init(self, *args, **kwargs):
-            init(self, *args, **kwargs)
-            self._hip = _CountingHip(self._hip, counts)
-
         x, ref = _inputs(rank)
-        with mock.patch.object(HipIpcWorkspace, "__init__", counting_init):
+        with _counting_hip(counts):
             for i in range(rounds):
                 group = ps.init_model_parallel_group(
                     [list(range(WORLD))],
@@ -202,13 +224,50 @@ def _teardown_worker(rank, port, rounds, failures):
                 if not torch.equal(group.tlx_ar_comm.all_reduce(x), ref):
                     failures.put(f"rank {rank}, round {i}: wrong TLX sum")
                 group.destroy()
-        allocs, frees = counts.get("hipExtMallocWithFlags", 0), counts.get("hipFree", 0)
-        opens = counts.get("hipIpcOpenMemHandle", 0)
-        closes = counts.get("hipIpcCloseMemHandle", 0)
-        if not (allocs == frees > 0 and opens == closes > 0):
-            failures.put(
-                f"rank {rank}: {allocs} allocations, {frees} frees, {opens} mappings, {closes} unmappings"
-            )
+        _check_balanced(rank, counts, failures)
+        dist.destroy_process_group()
+    except Exception:
+        failures.put(f"rank {rank}: {traceback.format_exc()}")
+
+
+def _sp_teardown_worker(rank, port, rounds, failures):
+    try:
+        os.environ["SGLANG_USE_TLX_SP_COLLECTIVES"] = "1"
+        os.environ["SGLANG_TLX_SP_WORKSPACE_MB"] = "8"
+        _init_world(rank, port)
+        from sglang.srt.distributed import parallel_state as ps
+        from sglang.srt.rocm_muse_spark import sequence_parallel as sp
+
+        counts = {}
+        shard = torch.full((64, 1024), rank + 1, device="cuda", dtype=torch.bfloat16)
+        ref = torch.cat([torch.full_like(shard, r + 1) for r in range(WORLD)])
+        with _counting_hip(counts):
+            for i in range(rounds):
+                group = ps.init_model_parallel_group(
+                    [list(range(WORLD))],
+                    local_rank=rank,
+                    backend="nccl",
+                    use_custom_allreduce=False,
+                    group_name=f"tlx_sp_teardown_{i}",
+                )
+                tp = types.SimpleNamespace(tp_group=group)
+                no_rccl = AssertionError("the gather fell back to RCCL")
+                with (
+                    mock.patch.object(sp, "get_parallel", return_value=tp),
+                    mock.patch.object(
+                        group, "all_gather_into_tensor", side_effect=no_rccl
+                    ),
+                ):
+                    sp._make_tlx_workspace()
+                    if sp._tlx_ws is None:
+                        failures.put(f"rank {rank}, round {i}: no SP workspace")
+                        return
+                    if not torch.equal(sp.sp_gather(shard, ref.shape[0]), ref):
+                        failures.put(f"rank {rank}, round {i}: wrong TLX gather")
+                group.destroy()
+                if sp._tlx_ws is not None:
+                    failures.put(f"rank {rank}, round {i}: SP workspace kept")
+        _check_balanced(rank, counts, failures)
         dist.destroy_process_group()
     except Exception:
         failures.put(f"rank {rank}: {traceback.format_exc()}")
@@ -263,6 +322,12 @@ def test_group_destroy_frees_the_buffers():
     all-reduce makes is freed and unmapped by GroupCoordinator.destroy."""
     _skip_unless_supported()
     _run_ranks(_teardown_worker, 3)
+
+
+def test_group_destroy_frees_the_sp_workspace():
+    """The same for the sequence-parallel TLX workspace that the TP group's model creates at load."""
+    _skip_unless_supported()
+    _run_ranks(_sp_teardown_worker, 3)
 
 
 if __name__ == "__main__":
