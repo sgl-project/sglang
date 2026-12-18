@@ -1,15 +1,17 @@
-"""Unit tests for srt/layers/quantization/fp8.py MoE runner ownership.
+"""Unit tests for srt/layers/quantization/fp8.py MoE runner ownership and selection.
 
 `--moe-runner-backend flashinfer_trtllm[_routed]` is a global setting, so
 `Fp8MoEMethod.process_weights_after_loading` must also require that this
 instance owns a MoeRunner before materializing the TRT-LLM SwiGLU params:
 the MxFP4 wrapper methods borrow an `Fp8MoEMethod` for weight loading only
-and never give it a `moe_runner_config` (issue #36264).
+and never give it a `moe_runner_config` (issue #36264). The file also covers
+platform-specific automatic runner selection.
 """
 
 import sys
 import types
 import unittest
+from contextlib import ExitStack
 from types import SimpleNamespace
 from unittest.mock import patch
 
@@ -109,6 +111,76 @@ class TestFp8MoERunnerOwnership(CustomTestCase):
         )
         # None stays None: a zero-filled tensor would not mean "no clamp".
         self.assertIsNone(layer._flashinfer_trtllm_gemm1_clamp_limit)
+
+
+class TestGfx1151AutoBlockFp8Moe(CustomTestCase):
+    def _resolve(
+        self,
+        *,
+        auto=True,
+        block_quant=True,
+        fp4=False,
+        mxfp8=False,
+        gfx1151=True,
+        int4=False,
+        a2a_none=True,
+    ):
+        configured = MoeRunnerBackend.AUTO if auto else MoeRunnerBackend.AITER
+        a2a = SimpleNamespace(
+            is_none=lambda: a2a_none, supports_aiter=lambda: True, value="mori"
+        )
+        method = Fp8MoEMethod(
+            Fp8Config(is_checkpoint_fp8_serialized=True, weight_block_size=[128, 128])
+        )
+        method.block_quant = block_quant
+        method.is_fp4_expert = fp4
+        method.use_mxfp8 = mxfp8
+        with ExitStack() as stack:
+            for name, value in (
+                ("_is_hip", True),
+                ("_use_aiter", True),
+                ("_is_gfx95_supported", False),
+                ("_is_gfx1250_supported", False),
+                ("_use_hip_int4", int4),
+            ):
+                stack.enter_context(patch.object(fp8_module, name, value))
+            stack.enter_context(
+                patch.object(fp8_module, "_is_gfx1151_supported", gfx1151)
+            )
+            stack.enter_context(
+                patch.object(
+                    fp8_module, "get_moe_runner_backend", return_value=configured
+                )
+            )
+            stack.enter_context(
+                patch.object(fp8_module, "get_moe_a2a_backend", return_value=a2a)
+            )
+            stack.enter_context(
+                patch.object(
+                    Fp8MoEMethod,
+                    "is_deepgemm_moe_runner_backend_enabled",
+                    return_value=False,
+                )
+            )
+            return method._resolve_moe_runner_backend()
+
+    def test_auto_block_fp8_uses_triton(self):
+        self.assertEqual(self._resolve(), MoeRunnerBackend.TRITON)
+
+    def test_explicit_aiter_is_respected(self):
+        self.assertEqual(self._resolve(auto=False), MoeRunnerBackend.AITER)
+
+    def test_other_expert_formats_and_dispatchers_keep_aiter(self):
+        for kwargs in (
+            {"block_quant": False},
+            {"fp4": True},
+            {"mxfp8": True},
+            {"int4": True},
+            {"gfx1151": False},
+            {"a2a_none": False},
+        ):
+            with self.subTest(**kwargs):
+                self.assertEqual(self._resolve(**kwargs), MoeRunnerBackend.AITER)
 
 
 class TestMxfp4RoutedScale(CustomTestCase):

@@ -164,6 +164,11 @@ _is_xpu = is_xpu()
 _is_fp8_fnuz = is_fp8_fnuz()
 _is_gfx942_supported = is_gfx942_supported()
 _is_gfx95_supported = is_gfx95_supported()
+_is_gfx1151_supported = (
+    _is_hip
+    and torch.cuda.is_available()
+    and "gfx1151" in torch.cuda.get_device_properties(0).gcnArchName
+)
 
 if _is_hip:
     from sglang.srt.layers.quantization import fp8_hip
@@ -1776,6 +1781,21 @@ def _rocm_deterministic_fp8_moe_on_triton() -> bool:
     return (
         get_exec().deterministic.enable_deterministic_inference
         and get_moe_runner_backend().is_auto()
+    )
+
+
+def _rocm_gfx1151_auto_block_fp8_moe_on_triton() -> bool:
+    """Whether auto mode avoids the reproduced AITER correctness failure on gfx1151.
+
+    An explicit runner selection is intentionally respected, including ``aiter``,
+    so the failing path remains available for debugging and AITER validation.
+    """
+    return (
+        _is_hip
+        and _use_aiter
+        and _is_gfx1151_supported
+        and get_moe_runner_backend().is_auto()
+        and get_moe_a2a_backend().is_none()
     )
 
 
@@ -3614,6 +3634,16 @@ class Fp8MoEMethod(FusedMoEMethodBase):
                 # aiter's only gfx1250 MoE kernel takes MXFP4 weights.
                 logger.warning_once(
                     "aiter has no FP8 MoE kernel on gfx1250; using the triton runner."
+                )
+                moe_runner_backend = MoeRunnerBackend.TRITON
+            elif _rocm_gfx1151_auto_block_fp8_moe_on_triton() and (
+                self.block_quant
+                and not (self.is_fp4_expert or self.use_mxfp8 or _use_hip_int4)
+            ):
+                logger.warning_once(
+                    "Using Triton for auto block-FP8 MoE on gfx1151 because the "
+                    "AITER path has produced incorrect outputs. Explicit "
+                    "--moe-runner-backend=aiter remains available for debugging."
                 )
                 moe_runner_backend = MoeRunnerBackend.TRITON
             elif (
