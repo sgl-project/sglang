@@ -8,7 +8,7 @@ image and `agg-variants.yaml` in this directory, with no overlays or mounts.
 | Part | Content |
 |---|---|
 | Base | `nvidia/ergo-optimization` b8d2b216b9 = the PR #2019 image source: ergo-rel-vy 182cf847d8, a license-only commit, and the image build (DeepGEMM d66c3ad + patches 0001-0004 in `/dg`) |
-| Decode-step commits | 19 commits on top of the vy code (b610ebff6b..36ab541e2f on this branch). Each one adds a knob and every knob is default off. The CC 20, 24, 28, 48, 64 (`c64_s3g`) and 80 points turn on the S3G set. Python tree = vy 182cf847d8 + these commits + the license commit's comment/header changes, nothing else |
+| Decode-step commits | 19 commits on top of the vy code (the commits after b8d2b216b9 that touch `python/`). Each one adds a knob and every knob is default off. The CC 20, 24, 28, 48, 64 (`c64_s3g`) and 80 points turn on the S3G set. Python tree = vy 182cf847d8 + these commits + the license commit's comment/header changes, nothing else |
 | DeepGEMM 0005 | `docker/ergo/deepgemm/dg-0.2.9/0005-mega-moe-small-m-gc-evict-ld0.patch`: small-M bits 9, 6, 13 (evict-first weights), 12 (`comm_ld0`), plus `DG_MEGA_MOE_EVICT_FIRST_MAX_TOKENS` and `DG_MEGA_MOE_SMALL_M_BLOCK_M`, all default off. Same code as the DeepGEMM build the measured points used; only comments differ |
 | Host-KV NUMA hook | `docker/ergo/l1_interleave/sitecustomize.py`, installed at `/opt/ergo/l1_interleave` and first on the image's default `PYTHONPATH`. It does nothing unless `HOSTMEM_L1_INTERLEAVE` is set. Its code is byte-identical to the hook the CC 64 / 80 / 96 / 160 points ran with |
 
@@ -132,8 +132,8 @@ The InferenceX synthetic-acceptance wrapper sets the forced acceptance length. M
   64 `c64_s3g`, 74, 80) are covered by the rv2-image gate, run on the rv2 image itself. CC 96 `c96_m96` (block 6 + Tier-1) is
   covered by the block-6 Tier-1 gate (GSM8K 1281/1319 = 0.9712, real AL 3.986 vs golden 3.96); CC 168 `c168_t1` by the vy release
   gates (GSM8K 0.9727).
-- Reruns on the rv2 image (built from this branch at f692da6273, recipes from this file, no overlays or mounts), change
-  vs the measured point. The first six used f692da6273's file, the last five 84fba8a111's (same image):
+- Reruns on the rv2 image (built from this branch; `python/` and `docker/` are unchanged since that build; recipes from this file, no overlays or mounts), change
+  vs the measured point. The first six used this file's first version, the last five its second (same image):
 
   | CC | Override | x | tok/s/GPU | TTFT p90 | E2E p90 |
   |---|---|---|---|---|---|
@@ -156,7 +156,7 @@ The InferenceX synthetic-acceptance wrapper sets the forced acceptance length. M
   (11-13 % of requests wait for the other conversation; TTFT p90 of the requests that do not wait is 0.27 s in every
   run), as the repeat shows.
 - The three points added after the reruns above:
-  - CC 74 `c74`: measured on the rv2 image itself (built from this branch at f692da6273) with no code mounts and no
+  - CC 74 `c74`: measured on the rv2 image itself (built from this branch) with no code mounts and no
     `PYTHONPATH`; base + override equals its lock, so that run is its reproduction (no rerun).
   - CC 96 `c96_m96` and CC 168 `c168_t1`: measured on vy 182cf847d8 with the 0001-0004 DeepGEMM build mounted at `/dg`
     (`c168_t1` also with the host-KV NUMA hook on `PYTHONPATH` and `HOSTMEM_L1_INTERLEAVE` 0,1). They count as rv2
@@ -208,7 +208,7 @@ The InferenceX synthetic-acceptance wrapper sets the forced acceptance length. M
     there, plus 0005, off as in (b)); and the host-KV NUMA hook at `/opt/ergo/l1_interleave`, first on `PYTHONPATH`.
     The hook's code is identical to the copy `c168_t1` ran with (only the license header and docstring differ), and it
     returns at once when `HOSTMEM_L1_INTERLEAVE` is unset (`c96_m96`).
-  - (d) rv2-only commits b610ebff6b..36ab541e2f (19 commits, one of them a revert of the commit before it; 20 Python /
+  - (d) rv2-only commits (the 19 commits after b8d2b216b9 that touch `python/`, one of them a revert of the commit before it; 20 Python /
     CUDA files, +829 / -38): diffed hunk by hunk, not inferred from reruns. Each change sits behind one of the 16 added
     knobs, all off by default (`SGLANG_OPT_ERGO_QKV_GEMM_EPILOGUE_MAX_M` 16 keeps the previous epilogue table), and
     neither lock sets any of them. With the knobs off:
