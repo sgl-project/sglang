@@ -766,8 +766,19 @@ class EAGLEDraftExtendCudaGraphRunner(DecodeCudaGraphRunner):
                 if h is not None:
                     h()
 
+        from sglang.srt.model_executor.runner_backend import q38_ab
+
+        arms = q38_ab.capture_arms(self, shape_key)
         try:
-            self.backend._capture_one(key, merged, hooks)
+            if arms is None:
+                self.backend._capture_one(key, merged, hooks)
+            else:
+                # q38_ab: one merged graph per arm, captured with that arm's env (replay maps the ab=0 key)
+                for i, akey in arms:
+                    q38_ab.apply(i)
+                    self.backend._capture_one(replace(akey, variant_label="g4m"), merged, hooks)
+                    logger.info("Q38_AB_G4_CAPTURE arm=%d key=%s", i, replace(akey, variant_label="g4m"))
+                q38_ab.apply(0)
         except G4Refused as e:
             logger.warning("Merged draft extend + draft graph refused at capture: %s", e)
             return

@@ -420,7 +420,12 @@ def replay_key(shape_key, graphs):
     if not ACTIVE or _cur == 0 or shape_key.ab:
         return shape_key
     k = replace(shape_key, ab=_cur)
-    return k if k in graphs else shape_key
+    hit = k in graphs
+    tag = ("replay", shape_key.variant_label, _cur, hit)
+    if tag not in _LOGGED:  # once per (graph label, arm): proves which arms replay their own graph
+        _LOGGED.add(tag)
+        logger.info("Q38_AB_REPLAY label=%s arm=%d own_graph=%s", shape_key.variant_label, _cur, hit)
+    return k if hit else shape_key
 
 
 def _pinned():

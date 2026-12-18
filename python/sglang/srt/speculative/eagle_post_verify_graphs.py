@@ -632,6 +632,7 @@ class _PostVerifyGraphs:
         """TSEL2 S0: run()'s turn flip, forced-length draw and _load for a key whose next slot is captured, on a
         staging stream ordered after everything enqueued so far (the producers of the inputs, the slot's last replay
         two rounds ago and its joined commit). The copy then overlaps the verify forward."""
+        key = _ab_key(key)
         self._drop_pre("stale")
         state = self._states.get(key)
         if state is None:
@@ -680,6 +681,7 @@ class _PostVerifyGraphs:
     def run(
         self, *, key: tuple, inputs: dict, make_slot: Callable, sim_max_len: int, g5=None
     ) -> Optional[tuple]:
+        key = _ab_key(key)
         pre = self._pre
         if pre is not None:
             pre = self._drop_pre("take" if pre[0] == key else "mismatch")
@@ -709,6 +711,7 @@ class _PostVerifyGraphs:
                 )
             slot = state.slots[turn] = make_slot(staged)
             slot.staged, slot.graph, slot.commit_graph = staged, None, None
+            slot.ab = key[-1] if _ab_active() else None
             slot.load_plan = (
                 SmallFieldCopyPlan(allow_pinned_src=True) if _ONE_LAUNCH_LOAD else None
             )
@@ -741,9 +744,9 @@ class _PostVerifyGraphs:
     def _replay(self, slot: SimpleNamespace, g5) -> tuple:
         if not getattr(slot, "replay_attested", False):
             logger.info(
-                "Q38_MTP_GRAPH_REPLAY bs=%d width=%d track=%s one_launch_load=%s",
+                "Q38_MTP_GRAPH_REPLAY bs=%d width=%d track=%s one_launch_load=%s ab=%s",
                 slot.num_requests, slot.tokens_per_request,
-                "track_indices" in slot.staged, slot.load_plan is not None,
+                "track_indices" in slot.staged, slot.load_plan is not None, getattr(slot, "ab", None),
             )
             slot.replay_attested = True
         # GLUE5: this graph, the commit event, the draft extend and the next draft as one launch
@@ -876,6 +879,19 @@ class _PostVerifyGraphs:
             "Captured the EAGLE post-verify graphs for batch size %d",
             slot.num_requests,
         )
+
+
+def _ab_active() -> bool:
+    mod = sys.modules.get("sglang.srt.model_executor.runner_backend.q38_ab")
+    return mod is not None and mod.ACTIVE
+
+
+def _ab_key(key: tuple) -> tuple:
+    """q38_ab (lab): the key plus the round's arm, so each arm warms, captures and replays its own post-verify and
+    commit graphs with its env applied (the arm is picked at the target-verify tick, before prestage and run)."""
+    if not _ab_active():
+        return key
+    return key + (sys.modules["sglang.srt.model_executor.runner_backend.q38_ab"]._cur,)
 
 
 def _partial_key(key: tuple) -> tuple:
