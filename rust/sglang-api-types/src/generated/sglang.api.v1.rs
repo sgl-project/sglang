@@ -3704,10 +3704,6 @@ pub struct SendWeightsToRemoteInstanceRequest {
     pub ports: ::prost::alloc::string::String,
     #[prost(string, optional, tag = "3")]
     pub group_name: ::core::option::Option<::prost::alloc::string::String>,
-    /// Optional ordered parameter names requested by the receiver (e.g. pure PD
-    /// decode skipping vision towers while loading from a full seed instance).
-    #[prost(message, optional, tag = "4")]
-    pub param_names: ::core::option::Option<StringList>,
 }
 /// `{success, message}` as Python answers every group operation; HTTP 200 on
 /// success, 400 otherwise.

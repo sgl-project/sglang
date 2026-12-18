@@ -568,6 +568,7 @@ def should_skip_vision_tower(config: Any = None) -> bool:
         return False
     if config is not None and getattr(config, "language_model_only", False):
         return True
+    # shortcut: positional NCCL remote_instance loading assumes symmetric seed/client roles (Decode->Decode and Prefill->Prefill stay aligned; heterogeneous Prefill->Decode NCCL transfer is deferred to a follow-up PR)
     return is_pure_pd_decode()
 
 

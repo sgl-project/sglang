@@ -251,7 +251,6 @@ async fn send_weights_to_remote_instance(
                 request
                     .group_name
                     .unwrap_or_else(|| "weight_send_group".into()),
-                request.param_names.map(|list| list.items),
             )
             .await,
     )

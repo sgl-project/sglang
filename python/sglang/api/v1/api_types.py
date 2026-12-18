@@ -3754,7 +3754,6 @@ class SendWeightsToRemoteInstanceRequest(msgspec.Struct, kw_only=True, frozen=Tr
     master_address: str = ""
     ports: str = ""
     group_name: Optional[str] = "weight_send_group"
-    param_names: Optional[StringList] = None
 
     @classmethod
     def from_json_value(cls, value: Any) -> "SendWeightsToRemoteInstanceRequest":
@@ -11477,8 +11476,6 @@ def decode_SendWeightsToRemoteInstanceRequest(value: Any) -> SendWeightsToRemote
             kw["ports"] = _expect_str(x, expected="a string")
         elif key == "group_name":
             kw["group_name"] = "weight_send_group" if x is None else _expect_str(x, expected="a string")
-        elif key == "param_names":
-            kw["param_names"] = None if x is None else decode_StringList(x)
     return SendWeightsToRemoteInstanceRequest(**kw)
 
 
@@ -11488,8 +11485,6 @@ def encode_SendWeightsToRemoteInstanceRequest(v: SendWeightsToRemoteInstanceRequ
     d["ports"] = v.ports
     if v.group_name is not None:
         d["group_name"] = v.group_name
-    if v.param_names is not None:
-        d["param_names"] = encode_StringList(v.param_names)
     return d
 
 

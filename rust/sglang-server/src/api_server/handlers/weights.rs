@@ -94,7 +94,6 @@ impl CoreHandle {
         master_address: String,
         ports: String,
         group_name: String,
-        param_names: Option<Vec<String>>,
     ) -> Result<WeightGroupOutcome, CoreError> {
         self.single_rank_group("send_weights_to_remote_instance", &|| {
             ControlRequest::SendWeightsToRemoteInstanceReqInput(
@@ -103,7 +102,6 @@ impl CoreHandle {
                     master_address.clone(),
                     ports.clone(),
                     group_name.clone(),
-                    param_names.clone(),
                 ),
             )
         })
@@ -749,7 +747,7 @@ mod tests {
             },
         );
         let error = two_ranks
-            .send_weights_to_remote_instance("h".into(), "1".into(), "g".into(), None)
+            .send_weights_to_remote_instance("h".into(), "1".into(), "g".into())
             .await
             .unwrap_err();
         assert_eq!(error.kind(), CoreErrorKind::InvalidArgument);
