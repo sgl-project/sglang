@@ -1154,7 +1154,9 @@ class TestAdmissionOverlap(CustomTestCase):
         schedule = SimpleNamespace(launches_before_result=True)
         with (
             patch("sglang.srt.disaggregation.decode.get_disagg", return_value=disagg),
-            patch("sglang.srt.disaggregation.decode.get_schedule", return_value=schedule),
+            patch(
+                "sglang.srt.disaggregation.decode.get_schedule", return_value=schedule
+            ),
         ):
             self.assertTrue(scope(dspark, batch))
             self.assertFalse(scope(_admit_scheduler("eagle"), batch))
