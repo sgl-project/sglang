@@ -6843,5 +6843,59 @@ class TestPagedExpertsNumResident(unittest.TestCase):
                 _paged_experts_num_resident(bad)
 
 
+class TestDeterministicNcclChannels(CustomTestCase):
+    """Batch-invariant TP all-reduce needs a single NCCL tree channel above two
+    ranks: with more than one channel the tree a row travels through follows the
+    message size and the row's offset, so a token's bits depend on which requests
+    share its batch. Two ranks are order-insensitive and keep the fast default."""
+
+    _NCCL_KEYS = ("NCCL_ALGO", "NCCL_MIN_NCHANNELS", "NCCL_MAX_NCHANNELS")
+    _CHANNELS_ENV = "SGLANG_DETERMINISTIC_NCCL_NCHANNELS"
+    _TOUCHED = _NCCL_KEYS + (_CHANNELS_ENV,)
+
+    def setUp(self):
+        saved = {key: os.environ.get(key) for key in self._TOUCHED}
+        for key in self._TOUCHED:
+            os.environ.pop(key, None)
+
+        def restore():
+            for key, value in saved.items():
+                if value is None:
+                    os.environ.pop(key, None)
+                else:
+                    os.environ[key] = value
+
+        self.addCleanup(restore)
+
+    def _apply(self, tp_size: int):
+        args = ServerArgs(
+            model_path="dummy",
+            tp_size=tp_size,
+            enable_deterministic_inference=True,
+        )
+        args._model_config = SimpleNamespace(
+            hf_config=SimpleNamespace(architectures=["Qwen3ForCausalLM"])
+        )
+        args._resolved_overrides = []
+        handle_deterministic_inference(args)
+        return os.environ["NCCL_MIN_NCHANNELS"], os.environ["NCCL_MAX_NCHANNELS"]
+
+    def test_two_ranks_keep_the_multi_channel_default(self):
+        self.assertEqual(self._apply(tp_size=2), ("8", "8"))
+
+    def test_more_than_two_ranks_pin_one_channel(self):
+        for tp_size in (4, 8):
+            with self.subTest(tp_size=tp_size):
+                self.assertEqual(self._apply(tp_size=tp_size), ("1", "1"))
+
+    def test_explicit_channel_count_wins_and_warns(self):
+        os.environ[self._CHANNELS_ENV] = "8"
+        with self.assertLogs(
+            "sglang.srt.arg_groups.attention_hook", level="WARNING"
+        ) as logs:
+            self.assertEqual(self._apply(tp_size=4), ("8", "8"))
+        self.assertTrue(any("not batch-invariant" in line for line in logs.output))
+
+
 if __name__ == "__main__":
     unittest.main()

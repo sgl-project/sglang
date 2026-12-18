@@ -706,6 +706,24 @@ def handle_multi_item_scoring(server_args: Any):
     )
 
 
+def deterministic_nccl_nchannels(tp_size: int) -> int:
+    """NCCL tree channel count that keeps a TP all-reduce batch-invariant.
+
+    A tree all-reduce splits the buffer across channels, so with more than one
+    channel the tree a row travels through depends on the buffer size and on the
+    row's offset: the same token reduced in a different batch gets a different
+    addition order and different bits. One channel keeps the tree fixed for every
+    size, which is what deterministic inference promises. Two ranks cannot show
+    the difference (a sum of two values is the same in either order), so they keep
+    the multi-channel default and its throughput. An explicit
+    SGLANG_DETERMINISTIC_NCCL_NCHANNELS always wins.
+    """
+    field = envs.SGLANG_DETERMINISTIC_NCCL_NCHANNELS
+    if field.is_set():
+        return field.get()
+    return 1 if tp_size > 2 else field.get()
+
+
 def handle_deterministic_inference(server_args: Any):
     from sglang.srt.arg_groups.choices import (
         RADIX_SUPPORTED_DETERMINISTIC_ATTENTION_BACKEND,
@@ -835,9 +853,21 @@ def handle_deterministic_inference(server_args: Any):
                 # Each channel carries a differently shaped tree and the
                 # channel count is picked from the message size, so a
                 # token's reduction order would follow the token count.
-                nchannels = str(envs.SGLANG_DETERMINISTIC_NCCL_NCHANNELS.get())
-                os.environ["NCCL_MIN_NCHANNELS"] = nchannels
-                os.environ["NCCL_MAX_NCHANNELS"] = nchannels
+                # More than one channel stays size- and offset-dependent even
+                # when the count is pinned, so TP>2 asks for a single channel.
+                nchannels = deterministic_nccl_nchannels(cfg.tp_size)
+                os.environ["NCCL_MIN_NCHANNELS"] = str(nchannels)
+                os.environ["NCCL_MAX_NCHANNELS"] = str(nchannels)
+                if cfg.tp_size > 2 and nchannels > 1:
+                    logger.warning(
+                        "Deterministic inference at TP size %d keeps %d NCCL tree channels, "
+                        "so the all-reduce reduction order still depends on the message size "
+                        "and on each row's offset: results are not batch-invariant. Set "
+                        "SGLANG_DETERMINISTIC_NCCL_NCHANNELS=1 for batch invariance at the "
+                        "cost of all-reduce throughput.",
+                        cfg.tp_size,
+                        nchannels,
+                    )
                 logger.warning(
                     "NCCL_ALGO is set to 'allreduce:tree', the NCCL channel count is pinned, and custom and symmetric-memory all reduce are disabled for deterministic inference when TP size > 1."
                 )
