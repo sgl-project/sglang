@@ -175,6 +175,16 @@ class CuteDslNvFp4W4A16Provider(MoeBaseProvider):
         )
         torch.cuda.synchronize(device)
 
+    def _tiling(self, num_tokens: int, top_k: int) -> tuple[GemmTactic, int]:
+        """The tactic and its tile capacity for any routing of the pairs."""
+        experts = self.quant_info.num_local_experts
+        tactic = tactic_for(expected_rows_per_expert(num_tokens * top_k, experts))
+        return tactic, self._get_max_num_tiles(num_tokens, top_k, experts, tactic[0][1])
+
+    def stage_rows(self, num_tokens: int, top_k: int) -> tuple[int, ...]:
+        tactic, tiles = self._tiling(num_tokens, top_k)
+        return (tiles * tactic[0][1],)
+
     def prepare(
         self,
         hidden_states: torch.Tensor,
@@ -185,9 +195,8 @@ class CuteDslNvFp4W4A16Provider(MoeBaseProvider):
         num_tokens = int(hidden_states.shape[0])
         num_pairs = topk_ids.numel()
         experts = self.quant_info.num_local_experts
-        tactic = tactic_for(expected_rows_per_expert(num_pairs, experts))
+        tactic, tiles = self._tiling(num_tokens, top_k)
         row_tile = tactic[0][1]
-        tiles = self._get_max_num_tiles(num_tokens, top_k, experts, row_tile)
         rows = tiles * row_tile
         device = hidden_states.device
 

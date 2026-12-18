@@ -1,4 +1,5 @@
 import unittest
+from types import SimpleNamespace
 
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase, maybe_stub_sgl_kernel
@@ -22,18 +23,12 @@ class TestResolveMinFreeSlots(CustomTestCase):
     def tearDown(self):
         rc.reset_context()
 
-    def test_admission_cap_lowers_the_dflash_default(self):
+    def test_small_admission_cap_disables_the_dflash_default(self):
         # A threshold at or above the cap is never met while a request runs,
         # so every admission would wait for the running batch to drain.
         for cap in (2, 3, 4, 7):
-            self.assertIsNone(
-                resolve_min_free_slots(
-                    None, 36, is_dflash_family=True, admission_cap=cap
-                )
-            )
-        self.assertEqual(
-            resolve_min_free_slots(None, 36, is_dflash_family=True, admission_cap=8), 2
-        )
+            self.assertIsNone(resolve_min_free_slots(None, cap, is_dflash_family=True))
+        self.assertEqual(resolve_min_free_slots(None, 8, is_dflash_family=True), 2)
 
     def test_set_internal_state_reresolves_min_free_slots(self):
         rc.reset_context()
@@ -44,6 +39,7 @@ class TestResolveMinFreeSlots(CustomTestCase):
         scheduler = Scheduler.__new__(Scheduler)
         scheduler.max_running_requests = 36
         scheduler.spec_algorithm = SpeculativeAlgorithm.DSPARK
+        scheduler.running_batch = SimpleNamespace(batch_is_full=False)
         scheduler.init_min_free_slots_delayer()
         self.assertEqual(scheduler.min_free_slots_delayer._min_free_slots, 4)
 
