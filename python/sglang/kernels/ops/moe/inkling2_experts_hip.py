@@ -17,6 +17,7 @@ import torch
 import triton
 import triton.language as tl
 
+from sglang.kernels.ops.gemm.inkling2_marlin_sm90 import _split_sum
 from sglang.kernels.ops.moe.inkling2_experts_sm90 import _ue8m0
 from sglang.kernels.ops.moe.inkling2_moe import _capped_swiglu
 from sglang.kernels.ops.moe.inkling2_route import ROUTE_MAX_IDS, route_metadata
@@ -628,14 +629,8 @@ def _swiglu_bf16(
     cols = tl.program_id(1) * BLOCK + tl.arange(0, BLOCK)
     mask = cols < N
     offs = row * 2 * N + 2 * cols
-    gate = tl.load(X + offs, mask, other=0)
-    up = tl.load(X + offs + 1, mask, other=0)
-    if SPLITS > 1:  # split-K partials: their sum in split order, as a BF16 reduce
-        for split in tl.static_range(1, SPLITS):
-            gate += tl.load(X + split * split_stride + offs, mask, other=0)
-            up += tl.load(X + split * split_stride + offs + 1, mask, other=0)
-        gate, up = gate.to(tl.bfloat16), up.to(tl.bfloat16)
-    gate, up = gate.to(tl.float32), up.to(tl.float32)
+    gate = _split_sum(X, offs, mask, split_stride, SPLITS, True).to(tl.float32)
+    up = _split_sum(X, offs + 1, mask, split_stride, SPLITS, True).to(tl.float32)
     y = _capped_swiglu(gate, up, tl.load(Gammas + row), GATE_CAP, UP_CAP)
     tl.store(Y + row * N + cols, y.to(tl.bfloat16), mask)
 
