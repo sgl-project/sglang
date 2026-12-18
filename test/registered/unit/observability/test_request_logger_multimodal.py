@@ -128,5 +128,36 @@ class TestRequestLoggerMultimodal(CustomTestCase):
         )
 
 
+class _SentinelTokenizer:
+    """Decodes every prompt to text holding an image placeholder literal."""
+
+    def decode(self, input_ids, skip_special_tokens=False):
+        return "<image>" + "-".join(str(token_id) for token_id in input_ids)
+
+
+class TestRequestLoggerKeepsRequestIntact(CustomTestCase):
+    def test_token_id_request_is_logged_with_text_but_not_given_one(self):
+        """With --log-requests at level 2 or above, a request sent as token ids
+        got its decoded text assigned to ``text``. Multimodal processing then
+        read the text instead of the ids, counted the decoded ``<image>``
+        literals as placeholders and failed the request with HTTP 400."""
+        cases = {
+            "single": ([1, 2, 3], "rid-0", "<image>1-2-3"),
+            "batch": ([[1, 2], [3]], ["rid-a", "rid-b"], ["<image>1-2", "<image>3"]),
+        }
+        for name, (input_ids, rid, decoded) in cases.items():
+            with self.subTest(name):
+                req = GenerateReqInput(
+                    input_ids=input_ids, image_data=IMAGE_URL, rid=rid
+                )
+                req.normalize_batch_and_arguments()
+                logger, target = _logger(level=2, fmt="json")
+                logger.log_received_request(req, _SentinelTokenizer())
+                (line,) = (json.loads(line) for line in _lines(target))
+                self.assertIsNone(req.text)
+                self.assertEqual(req.input_ids, input_ids)
+                self.assertEqual(line["obj"]["text"], decoded)
+
+
 if __name__ == "__main__":
     unittest.main()
