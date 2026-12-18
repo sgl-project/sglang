@@ -462,8 +462,6 @@ def forward_dsa_prepare_npu(
                 m.alt_stream.wait_stream(torch.npu.current_stream())
                 with torch.npu.stream(m.alt_stream):
                     q = m.q_b_proj(q_lora)[0].view(-1, m.num_local_heads, m.qk_head_dim)
-                    # record q to ensure memory space will not be released
-                    q.record_stream(m.alt_stream)
                     q_event = m.alt_stream.record_event()
             else:
                 q = m.q_b_proj(q_lora)[0].view(-1, m.num_local_heads, m.qk_head_dim)
@@ -472,9 +470,11 @@ def forward_dsa_prepare_npu(
                 [m.kv_lora_rank, m.qk_rope_head_dim], dim=-1
             )
             k_nope = m.kv_a_layernorm(k_nope)
-            # main stream waits for the completion of the event on the alt stream to ensure data dependency is complete
             if q_event is not None:
-                torch.npu.current_stream().wait_event(q_event)
+                forward_stream = torch.npu.current_stream()
+                forward_stream.wait_event(q_event)
+                # The split and projection below read the auxiliary-stream query.
+                q.record_stream(forward_stream)
         else:
             if (
                 fused_qkv_a_proj_out.shape[0] < 65535
@@ -555,7 +555,6 @@ def forward_dsa_prepare_npu(
                 topk_indices,
                 parallel.attn_dcp_size,
                 parallel.attn_dcp_rank,
-                interleave_size=forward_context.get_attn_backend().page_size,
             )
     else:
         topk_indices = prev_topk_indices
@@ -586,6 +585,10 @@ def prepare_dcp_extend_metadata_npu(
     NPU decode and short-tail extends gather the query and read rank-local
     metadata off the attention backend instead.
     """
+    # Draft KV is replicated and never uses this target KV gather plan.
+    if get_mla_dcp_backend(forward_context.get_attn_backend()).is_draft_worker:
+        return None
+
     # The gathered-KV operator path is bf16/fp16 only; any other KV dtype keeps
     # the query gather rather than raising there.
     if not m.use_dsa or kv_cache_dtype not in (torch.bfloat16, torch.float16):
@@ -606,9 +609,8 @@ def prepare_dcp_extend_metadata_npu(
         seq_lens_sum=seq_lens_sum,
         extend_prefix_lens_cpu=extend_prefix_lens_cpu,
         **planner_kwargs,
-        # NPU pools shard in page_size runs, and the gather reuses its own
-        # buffers rather than a context-sized dcp_kv_buffer per forward.
-        interleave_size=forward_context.get_attn_backend().page_size,
+        # Target KV is token-interleaved. The gather reuses its own buffers
+        # rather than a context-sized dcp_kv_buffer per forward.
         allocate_kv_buffer=False,
     )
     if metadata is None:
@@ -899,15 +901,7 @@ def npu_mla_preprocess(
                 [m.q_lora_rank, m.kv_lora_rank + m.qk_rope_head_dim], dim=-1
             )
             q_lora = m.q_a_layernorm(q)
-            forward_stream = torch.npu.current_stream()
-            forward_stream.wait_stream(m.alt_stream)
-            backend = get_mla_dcp_backend(forward_context.get_attn_backend())
-            if getattr(backend, "use_fused_sparse_kv", False) and (
-                not forward_batch.forward_mode.is_extend_without_speculative()
-            ):
-                # Keep the original query storage alive through forward-stream reads.
-                q_nope_out.record_stream(forward_stream)
-                q_pe.record_stream(forward_stream)
+            torch.npu.current_stream().wait_stream(m.alt_stream)
         else:
             (
                 q_pe,

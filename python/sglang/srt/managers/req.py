@@ -400,6 +400,9 @@ class Req(ReqDllmMixin):
         # SessionParams.share_history, unless the turn left its session's key
         # namespace (settled at match).
         self.shares_history = False
+        # A sessionless request (a fork) whose ids start with a streaming
+        # session's context it did not send.
+        self.inherits_session_context = False
         # media added by this turn, excluding the session's borrowed history
         self._session_mm_items: List[MultimodalDataItem] = []
         self.session_id = session_id
@@ -958,6 +961,8 @@ class Req(ReqDllmMixin):
             self.mm_video_tokens += video_tokens
         if self.session is not None:
             self._extend_session_image_inputs(image_inputs)
+        elif self.inherits_session_context:
+            self._append_mm_after_context(image_inputs)
         elif self.multimodal_inputs is None:
             self.multimodal_inputs = image_inputs
         else:
@@ -985,6 +990,7 @@ class Req(ReqDllmMixin):
         if items and (
             envs.SGLANG_FORCE_MM_KV_NAMESPACE.get()
             or self.session is not None
+            or self.inherits_session_context
             or self.session_id is not None
             or self.input_embeds is not None
             or self.positional_embed_overrides is not None
@@ -1027,6 +1033,11 @@ class Req(ReqDllmMixin):
         self._session_mm_items.extend(image_inputs.mm_items)
         # Padding can change token values without changing their count.
         self.full_untruncated_fill_ids = array("q")
+        self._append_mm_after_context(image_inputs)
+
+    def _append_mm_after_context(self, image_inputs):
+        """Append media after context this request did not send (a session's
+        history, or a fork's cut), continuing its positions."""
         if self.multimodal_inputs is not None:
             # Branches and aborted turns must leave the parent's metadata intact.
             self.multimodal_inputs = dataclasses.replace(self.multimodal_inputs)
@@ -1041,19 +1052,10 @@ class Req(ReqDllmMixin):
             )
             if prefix is None:
                 prefix = positions.new_empty((3, 0))
-            prefix = prefix[:, :prefix_len]
-            next_position = prefix.max() + 1 if prefix.numel() else 0
-            text_len = prefix_len - prefix.shape[1]
-            text_positions = (
-                torch.arange(
-                    text_len, dtype=positions.dtype, device=positions.device
-                ).expand(3, -1)
-                + next_position
-            )
             # Fill the reply/text gap, then shift the new turn's media coordinates.
-            positions = torch.cat(
-                [prefix, text_positions, positions + next_position + text_len], dim=1
-            )
+            prefix = MultimodalInputs.fit_mrope_positions(prefix, prefix_len)
+            next_position = prefix.max() + 1 if prefix.numel() else 0
+            positions = torch.cat([prefix, positions + next_position], dim=1)
 
         if self.multimodal_inputs is None:
             self.multimodal_inputs = image_inputs
@@ -1597,6 +1599,18 @@ class Req(ReqDllmMixin):
                 if mamba_pool is not None and self.kv.holds_mamba
                 else None
             ),
+            draft_cpu_tensors=tuple(
+                pool.get_cpu_copy(
+                    token_indices,
+                    mamba_indices=self.kv.mamba_pool_idx if owns_state else None,
+                    req_pool_index=self.kv.req_pool_idx,
+                )
+                for pool, owns_state in zip(
+                    token_to_kv_pool_allocator.cpu_retraction_draft_pools,
+                    token_to_kv_pool_allocator.cpu_retraction_draft_owns_state,
+                    strict=True,
+                )
+            ),
         )
 
     def load_kv_cache(self, req_to_token_pool, token_to_kv_pool_allocator):
@@ -1616,6 +1630,18 @@ class Req(ReqDllmMixin):
             mamba_indices=self.kv.mamba_pool_idx,
             req_pool_index=self.kv.req_pool_idx,
         )
+        for pool, owns_state, cpu_tensors in zip(
+            token_to_kv_pool_allocator.cpu_retraction_draft_pools,
+            token_to_kv_pool_allocator.cpu_retraction_draft_owns_state,
+            self.kv.retraction_backup.draft_cpu_tensors,
+            strict=True,
+        ):
+            pool.load_cpu_copy(
+                cpu_tensors,
+                token_indices,
+                mamba_indices=self.kv.mamba_pool_idx if owns_state else None,
+                req_pool_index=self.kv.req_pool_idx,
+            )
         self.kv.retraction_backup = None
 
     def build_rebootstrap_payload(self) -> dict:
