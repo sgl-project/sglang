@@ -198,8 +198,10 @@ def vllm_engine(name, venv):
     cmd = [venv / "bin/vllm", "serve", s1.SNAPSHOT, "--served-model-name", SERVED]
     cmd += ["--host", "127.0.0.1", "--port", PORT, "-tp", "1"]
     cmd += ["--limit-mm-per-prompt", '{"image":4,"video":0}', "--trust-remote-code"]
-    cmd += ["--gpu-memory-utilization", "0.9", "--max-model-len", "131072"]
-    cmd += ["--max-num-batched-tokens", "131072"]
+    # serve.sh uses 131072; a 24 GB card fits about 109k, so VLLM_MAX_LEN can lower it.
+    max_len = os.environ.get("VLLM_MAX_LEN", "131072")
+    cmd += ["--gpu-memory-utilization", "0.9", "--max-model-len", max_len]
+    cmd += ["--max-num-batched-tokens", max_len]
     env = {"HF_HUB_OFFLINE": "1", "TRANSFORMERS_OFFLINE": "1"}
     return Engine(name, cmd, env=env)
 
