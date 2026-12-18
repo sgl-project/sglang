@@ -221,3 +221,156 @@ def attn_res_fused(
         num_warps=min(16, max(4, block_n * block_h // (32 * _ELEMS_PER_THREAD))),
     )
     return tuple(out.unbind(0))
+
+
+@triton.jit
+def _attn_res_rows_kernel(
+    p0,
+    p1,
+    p2,
+    p3,
+    p4,
+    p5,
+    p6,
+    p7,
+    p8,
+    p9,
+    p10,
+    p11,
+    p12,
+    p13,
+    p14,
+    p15,
+    queries,  # [R, H] fp32, pre-scaled
+    out,  # [R, T, H] fp32
+    stride_src,
+    stride_q,
+    stride_out,  # T * H
+    eps,
+    H: tl.constexpr,
+    N: tl.constexpr,
+    BLOCK_N: tl.constexpr,
+    BLOCK_H: tl.constexpr,
+    BF16: tl.constexpr,
+    NORMALIZE_VALUES: tl.constexpr,
+):
+    token = tl.program_id(0).to(tl.int64)
+    row = tl.program_id(1).to(tl.int64)
+    offs_n = tl.arange(0, BLOCK_N)
+    valid_n = offs_n < N
+    addr = tl.full([BLOCK_N], p0, tl.int64)
+    addr = tl.where(offs_n == 1, p1, addr)
+    addr = tl.where(offs_n == 2, p2, addr)
+    addr = tl.where(offs_n == 3, p3, addr)
+    addr = tl.where(offs_n == 4, p4, addr)
+    addr = tl.where(offs_n == 5, p5, addr)
+    addr = tl.where(offs_n == 6, p6, addr)
+    addr = tl.where(offs_n == 7, p7, addr)
+    addr = tl.where(offs_n == 8, p8, addr)
+    addr = tl.where(offs_n == 9, p9, addr)
+    addr = tl.where(offs_n == 10, p10, addr)
+    addr = tl.where(offs_n == 11, p11, addr)
+    addr = tl.where(offs_n == 12, p12, addr)
+    addr = tl.where(offs_n == 13, p13, addr)
+    addr = tl.where(offs_n == 14, p14, addr)
+    addr = tl.where(offs_n == 15, p15, addr)
+    if BF16:
+        src = addr.to(tl.pointer_type(tl.bfloat16))
+    else:
+        src = addr.to(tl.pointer_type(tl.float32))
+    row_ptr = src + token * stride_src
+    src_mask = valid_n[:, None]
+    q_row = queries + row * stride_q
+
+    sumsq = tl.zeros([BLOCK_N], tl.float32)
+    dot = tl.zeros([BLOCK_N], tl.float32)
+    for chunk in tl.static_range(0, (H + BLOCK_H - 1) // BLOCK_H):
+        offs_h = chunk * BLOCK_H + tl.arange(0, BLOCK_H)
+        mask_h = offs_h < H
+        x = tl.load(
+            row_ptr[:, None] + offs_h[None, :],
+            mask=src_mask & mask_h[None, :],
+            other=0.0,
+        ).to(tl.float32)
+        sumsq += tl.sum(x * x, 1)
+        qv = tl.load(q_row + offs_h, mask=mask_h, other=0.0)
+        dot += tl.sum(x * qv[None, :], 1)
+
+    vnorm = tl.rsqrt(sumsq / H + eps)
+    logit = tl.where(valid_n, dot * vnorm, -float("inf"))
+    peak = tl.max(logit, 0)
+    prob = tl.exp(logit - peak)
+    prob = prob / tl.sum(prob, 0)
+    if NORMALIZE_VALUES:
+        prob = prob * vnorm
+
+    for chunk in tl.static_range(0, (H + BLOCK_H - 1) // BLOCK_H):
+        offs_h = chunk * BLOCK_H + tl.arange(0, BLOCK_H)
+        mask_h = offs_h < H
+        x = tl.load(
+            row_ptr[:, None] + offs_h[None, :],
+            mask=src_mask & mask_h[None, :],
+            other=0.0,
+        ).to(tl.float32)
+        y = tl.sum(prob[:, None] * x, 0)
+        tl.store(out + row * stride_out + token * H + offs_h, y, mask=mask_h)
+
+
+def attn_res_rows_fused(blocks, queries, *, normalize_values=False, eps=_EPS):
+    """All rows of ``queries`` in one grid=(tokens, rows) launch.
+
+    Every CTA keeps the baseline per-row math, so the output is bitwise
+    identical to calling ``attn_res_fused`` once per query row.
+    """
+    base = blocks[0]
+    if (
+        not base.is_cuda
+        or base.dtype not in (torch.bfloat16, torch.float32)
+        or queries.dtype != torch.float32
+        or not queries.is_contiguous()
+        or len(blocks) > _MAX_SOURCES
+    ):
+        return torch.stack(
+            [
+                attn_res_fused(
+                    blocks,
+                    None,
+                    queries[row : row + 1].contiguous(),
+                    normalize_values=normalize_values,
+                    eps=eps,
+                )[0]
+                for row in range(queries.shape[0])
+            ],
+            0,
+        )
+    tokens, width = base.shape
+    for block in blocks:
+        assert block.shape == base.shape and block.dtype == base.dtype
+        assert block.is_contiguous()
+    n = len(blocks)
+    out = torch.empty(
+        (queries.shape[0], tokens, width), dtype=torch.float32, device=base.device
+    )
+    if tokens == 0 or width == 0:
+        return out
+    block_n = triton.next_power_of_2(n)
+    block_h = min(1024, max(128, triton.next_power_of_2(width)))
+    addr = [int(b.data_ptr()) for b in blocks]
+    addr += [addr[-1]] * (_MAX_SOURCES - n)
+    _attn_res_rows_kernel[(tokens, queries.shape[0])](
+        *addr,
+        queries,
+        out,
+        base.stride(0),
+        queries.stride(0),
+        tokens * width,
+        eps,
+        H=width,
+        N=n,
+        BLOCK_N=block_n,
+        BLOCK_H=block_h,
+        BF16=base.dtype == torch.bfloat16,
+        NORMALIZE_VALUES=normalize_values,
+        num_warps=min(16, max(4, block_n * block_h // (32 * _ELEMS_PER_THREAD))),
+    )
+    return out
