@@ -86,6 +86,11 @@ class K31VerifyHostBinding:
         self.model = binding.model
         self.aux = None
         self.capture_layers = ()
+        # Set by the runner before install; the verify kernel taps only attn_res.
+        self.aux_hidden_stream = (
+            self.model.language_model.model.dspark_aux_hidden_stream
+        )
+        self.aux_stream_supported = self.aux_hidden_stream == "attn_res"
 
     def weights_view(self, context_length, *, query_width=8):
         # optional plugin: imported only when the megakernel is installed
@@ -285,19 +290,12 @@ class K31VerifyHostBinding:
         attach_verify_head(lm, [query_width * b for b in weights.request_batches])
         return weights
 
-    def supports_aux_stream(self) -> bool:
-        return self.model.language_model.model.dspark_aux_hidden_stream == "attn_res"
-
     def can_run_graph(self, built, forward_batch):
-        if not self.supports_aux_stream():
-            return False
         return forward_batch.forward_mode.is_target_verify() and covers_short_verify(
             forward_batch, built.query_width
         )
 
     def configure_aux(self, built, layer_ids):
-        if not self.supports_aux_stream():
-            return
         ids = tuple(int(i) for i in layer_ids)
         if not ids or len(set(ids)) != len(ids) or any(i < 0 or i >= 93 for i in ids):
             raise ValueError("K31 verify aux requires distinct target layer outputs")
@@ -361,8 +359,6 @@ class K31VerifyHostBinding:
         return VerifyPoolView(tuple(layers), int(pool.page_size), int(full.size))
 
     def plan(self, built, input_ids, forward_batch, *args, **kwargs):
-        if not self.supports_aux_stream():
-            return None
         if not forward_batch.forward_mode.is_target_verify():
             return None
         if kwargs.get("get_embedding", args[0] if args else False):

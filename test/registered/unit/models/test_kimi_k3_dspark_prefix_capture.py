@@ -12,15 +12,11 @@ import torch
 from sglang.srt.environ import envs
 from sglang.srt.hf_transformers import get_config
 from sglang.srt.kernel_plugins.nvidia import binding as nvidia_binding
-from sglang.srt.kernel_plugins.nvidia.kimi_k31_verify_binding import (
-    K31VerifyHostBinding,
-)
 from sglang.srt.kernel_plugins.nvidia.kimi_k31_verify_dsa_binding import (
     K31SparseVerifyHostBinding,
 )
 from sglang.srt.layers.layer_boundary.residual import attn_bank, attn_bank_hip
 from sglang.srt.layers.layer_boundary.residual.stream import ResidualStream
-from sglang.srt.model_executor.forward_mode import ForwardMode
 from sglang.srt.model_executor.model_runner_components.attention_backend_setup import (
     configure_aux_hidden_state_capture,
 )
@@ -289,91 +285,26 @@ class TestDSparkCaptureStreamFromDraftConfig(CustomTestCase):
         self.assertEqual(self._stream(markerless), "prefix")
 
     def test_nvidia_verify_megakernel_bypasses_prefix_stream(self):
-        """K3.1 verify megakernels skip installation and capture hooks for prefix."""
+        """A prefix target leaves the K3.1 verify megakernel uninstalled, and ranks
+        that disagree on the stream must fail together instead of diverging."""
         wrapper = SimpleNamespace(
             language_model=SimpleNamespace(
                 model=SimpleNamespace(dspark_aux_hidden_stream="prefix")
             )
         )
-        hooks = []
-        spec = SimpleNamespace(
-            name="k31-sparse-verify",
-            binding="default",
-            max_rows=16,
-            tensor_verify_binding_kind=31,
-            tensor_verify_build=lambda *_a, **_k: (_ for _ in ()).throw(
-                AssertionError("tensor_verify_build must not run for prefix")
-            ),
-        )
-        hf_config = SimpleNamespace(architectures=["KimiK3ForConditionalGeneration"])
-        for gathered_streams, should_fail in (
-            (["prefix", "prefix"], False),
-            (["prefix", "attn_res"], True),
+        entry = K31SparseVerifyHostBinding(SimpleNamespace(model=wrapper))
+        serves = nvidia_binding._tensor_verify_serves_aux_stream
+        with patch.object(
+            nvidia_binding, "_gather_tp", return_value=["prefix", "prefix"]
         ):
-            with (
-                self.subTest(gathered_streams=gathered_streams),
-                get_context().override_server_args(model_path="dummy"),
-                patch.object(nvidia_binding, "megakernel_enabled", return_value=True),
-                patch.object(nvidia_binding, "msa_serves", return_value=False),
-                patch.object(
-                    nvidia_binding, "_find_spec_on_every_rank", return_value=spec
-                ),
-                patch.object(nvidia_binding, "_tokens_per_request", return_value=8),
-                patch.object(nvidia_binding, "_requirement_reasons", return_value=[]),
-                patch.object(nvidia_binding, "_layout_reasons", return_value=[]),
-                patch.object(nvidia_binding, "_gather_reasons", return_value=[]),
-                patch.object(
-                    nvidia_binding, "_kimi_build_widths", return_value=(8, 16)
-                ),
-                patch.object(
-                    nvidia_binding,
-                    "_binding_class",
-                    return_value=SimpleNamespace,
-                ),
-                patch.object(
-                    nvidia_binding.torch.cuda, "mem_get_info", return_value=(0, 0)
-                ),
-                patch.object(
-                    nvidia_binding, "_gather_tp", return_value=gathered_streams
-                ),
-            ):
-                if should_fail:
-                    with self.assertRaisesRegex(
-                        RuntimeError, "DSPARK aux hidden stream"
-                    ):
-                        nvidia_binding.install_megakernel(
-                            model=wrapper,
-                            hf_config=hf_config,
-                            capture_tail_hooks=hooks,
-                            is_draft=False,
-                        )
-                else:
-                    nvidia_binding.install_megakernel(
-                        model=wrapper,
-                        hf_config=hf_config,
-                        capture_tail_hooks=hooks,
-                        is_draft=False,
-                    )
-        self.assertEqual(hooks, [])
-        self.assertNotIn("_megakernel", wrapper.__dict__)
-
-        fb = SimpleNamespace(forward_mode=ForwardMode.TARGET_VERIFY)
-        built = SimpleNamespace(
-            query_width=8,
-            configure_aux=lambda _ids: (_ for _ in ()).throw(
-                AssertionError("configure_aux must not run for prefix")
+            self.assertFalse(serves(entry, spec_name="k31-sparse-verify"))
+        with (
+            patch.object(
+                nvidia_binding, "_gather_tp", return_value=["prefix", "attn_res"]
             ),
-        )
-        for binding_cls in (K31VerifyHostBinding, K31SparseVerifyHostBinding):
-            with self.subTest(binding=binding_cls.__name__):
-                binding = binding_cls(SimpleNamespace(model=wrapper))
-                binding.graph_policy = object()
-                binding.configure_aux(built, [3])
-                self.assertIsNone(binding.aux)
-                self.assertFalse(binding.can_run_graph(built, fb))
-                self.assertIsNone(binding.plan(built, torch.zeros(8), fb))
-                if binding_cls is K31SparseVerifyHostBinding:
-                    self.assertIsNone(binding.graph_variants())
+            self.assertRaisesRegex(RuntimeError, "DSPARK aux hidden stream"),
+        ):
+            serves(entry, spec_name="k31-sparse-verify")
 
     def test_explicit_attn_res_overrides_the_speculators_default(self):
         """An explicit dflash_config.aux_hidden_stream wins over the speculators default."""

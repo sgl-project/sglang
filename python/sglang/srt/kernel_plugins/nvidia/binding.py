@@ -1368,21 +1368,8 @@ def install_megakernel(
     tensor_entry = None
     if tensor_verify:
         tensor_entry = _tensor_entry(spec.tensor_verify_binding_kind, binding)
-        from sglang.srt.kernel_plugins.nvidia.kimi_k31_verify_binding import (
-            K31VerifyHostBinding,
-        )
-
-        if isinstance(tensor_entry, K31VerifyHostBinding):
-            stream = tensor_entry.model.language_model.model.dspark_aux_hidden_stream
-            megakernel_agree(stream, what=f"DSPARK aux hidden stream for {spec.name}")
-            if not tensor_entry.supports_aux_stream():
-                logger.info(
-                    "NVIDIA megakernel: %s does not support the %r aux stream; "
-                    "keeping standard forward and CUDA graphs",
-                    spec.name,
-                    stream,
-                )
-                return
+        if not _tensor_verify_serves_aux_stream(tensor_entry, spec_name=spec.name):
+            return
         weights = tensor_entry.weights_view(
             int(get_model().context_length), query_width=tokens
         )
@@ -1604,6 +1591,7 @@ BINDING_KINDS: Mapping[str, type] = MappingProxyType(
 
 # Tensor-entry kind (a spec's tensor_verify_binding_kind or a build's
 # tensor_binding_kind) -> "module:class" of its host adapter, imported lazily.
+# A tensor-verify adapter exposes aux_hidden_stream and aux_stream_supported.
 TENSOR_ENTRY_KINDS: Mapping[int, str] = MappingProxyType(
     {
         31: "sglang.srt.kernel_plugins.nvidia.kimi_k31_verify_dsa_binding"
@@ -1618,6 +1606,20 @@ def _decode_entry_kind(built: BuiltMegakernel) -> int:
     return (
         built.tensor_binding_kind if isinstance(built, SupportsDecodeTensorEntry) else 0
     )
+
+
+def _tensor_verify_serves_aux_stream(tensor_entry: Any, *, spec_name: str) -> bool:
+    """Whether every rank's tensor-verify entry serves the target's aux hidden stream."""
+    stream = tensor_entry.aux_hidden_stream
+    megakernel_agree(stream, what=f"DSPARK aux hidden stream for {spec_name}")
+    if not tensor_entry.aux_stream_supported:
+        logger.info(
+            "NVIDIA megakernel: %s does not support the %r aux stream; "
+            "keeping standard forward and CUDA graphs",
+            spec_name,
+            stream,
+        )
+    return tensor_entry.aux_stream_supported
 
 
 def _tensor_entry(kind: int, binding: MegakernelBinding) -> Any:
