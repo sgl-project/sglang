@@ -125,6 +125,30 @@ class TestRangePageAllocator(unittest.TestCase):
         self.assertIsNone(allocator.allocate(num_tokens=2, page_size=2))
         self.assertEqual(allocator.free_pages, 0)
 
+    def test_free_pages_and_ranges_stay_consistent_under_churn(self):
+        allocator = RangePageAllocator(num_pages=64)
+        live = [
+            allocator.allocate(num_tokens=n, page_size=1)
+            for n in (3, 1, 4, 1, 5, 9, 2, 6)
+        ]
+        for runs in live[::2]:
+            allocator.free(runs)
+        live = live[1::2]
+        live.append(allocator.allocate(num_tokens=20, page_size=1))
+        allocator.free(live[0])
+        allocator.free(live[0])  # repeated free must not inflate the count
+
+        ranges = allocator.free_ranges
+        self.assertEqual(allocator.free_pages, sum(length for _, length in ranges))
+        self.assertEqual(ranges, sorted(ranges))
+        for (start, length), (next_start, _) in zip(ranges, ranges[1:]):
+            self.assertLess(start + length, next_start)
+
+        for runs in live:
+            allocator.free(runs)
+        self.assertEqual(allocator.free_ranges, [(0, 64)])
+        self.assertEqual(allocator.free_pages, 64)
+
 
 class TestEntryStateAndPins(unittest.TestCase):
     def test_ready_entry_with_pin_is_not_evictable(self):
