@@ -772,8 +772,7 @@ class TestMegaMoEFastPrepare(CustomTestCase):
     def test_provider_uses_fast_prepare_without_compact_index(self):
         fake_op, recorder, _ = self._run_layers(impl_env="cann_ops_transformer")
         kw = fake_op.call_args.kwargs
-        # The provider keeps sanitize skipping and the shared mask, but cannot
-        # drop the capacity padding because CompactIndex is ascendc-only.
+        # Provider skips sanitize but still pads (CompactIndex is ascendc-only).
         self.assertEqual(tuple(kw["x"].shape), (96, _HIDDEN))
         self.assertEqual(kw["x_active_mask"].shape, (96,))
         self.assertEqual(kw["x_active_mask"][:4].tolist(), [1, 1, 1, 1])
@@ -785,8 +784,7 @@ class TestMegaMoEFastPrepare(CustomTestCase):
     def test_bf16_skips_sanitize_without_compact_index(self):
         fake_op, recorder, _ = self._run_layers(quantized=False)
         kw = fake_op.call_args.kwargs
-        # BF16 has no int8-quantized routing, so CompactIndex must stay off and
-        # the capacity padding remains; sanitizing and mask construction are skipped.
+        # BF16 cannot use CompactIndex, so it still pads.
         self.assertEqual(tuple(kw["x"].shape), (96, _HIDDEN))
         self.assertEqual(kw["x_active_mask"].dtype, torch.int8)
         self.assertEqual(kw["x_active_mask"][:4].tolist(), [1, 1, 1, 1])

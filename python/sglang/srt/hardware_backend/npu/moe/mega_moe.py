@@ -279,15 +279,7 @@ def _can_fast_prepare(
     is_arch35: bool,
     num_token_non_padded: Optional[torch.Tensor],
 ) -> bool:
-    """Generic gate for the fast input-prep path.
-
-    The fast path trusts the router contract published by TopK
-    (``state.valid_topk_ids``): every row already has valid, distinct expert
-    ids and padded rows have zero weights. This holds for every NPU arch and
-    dtype, so the gate only checks the contract, shapes and runtime inputs.
-    Operator-specific capabilities (A3 CompactIndex) are checked separately
-    in ``_supports_compact_index_rows``.
-    """
+    """Check the TopK contract and shapes for the fast prep path."""
     if not state.valid_topk_ids or state.ep_size < 2:
         return False
     ids, weights = state.topk_ids, state.topk_weights
@@ -301,8 +293,7 @@ def _can_fast_prepare(
     if ids.shape[1] != weights.shape[1] or not (0 < ids.shape[1] <= config.num_experts):
         return False
     if num_token_non_padded is None:
-        # arch35 rejects x_active_mask and masks padded rows by zeroing x,
-        # which needs the real token count.
+        # arch35 needs the count to zero padded rows of x.
         return not is_arch35
     if num_token_non_padded.device != x.device or num_token_non_padded.numel() != 1:
         return False
@@ -319,12 +310,8 @@ def _supports_compact_index_rows(
     int4: bool,
     arch22_ascendc: bool,
 ) -> bool:
-    # Mirrors ConfigureA3CompactIndexWindow (mega_moe_tiling_arch22.cpp) and
-    # SupportsA3CompactIndexShape (mega_moe_tiling_a2a3.h, batched=False): A3
-    # CompactIndex requires int8-quantized routing from the vendored arch22
-    # ascendc implementation.
-    # Without CompactIndex, A3 legacy peermem offsets derive from local M, so M
-    # must stay padded to capacity to keep every EP rank's window layout identical.
+    # Mirrors ConfigureA3CompactIndexWindow / SupportsA3CompactIndexShape
+    # (batched=False). Legacy A3 offsets depend on local M and need capacity padding.
     return (
         not is_arch35
         and quantized
@@ -356,14 +343,8 @@ def _dummy_ids(topk: int, device: torch.device) -> torch.Tensor:
 
 
 def _mask_cache_for_current_forward() -> Optional[dict]:
-    """Return the active-row mask cache for the current forward invocation.
-
-    ForwardContext is re-created every time forward_context() wraps a batch
-    (including each graph-capture ``run_once()`` call), so its bound count
-    getter identifies one forward: layers within it share the cached mask,
-    while a new warmup/capture run recomputes the comparison so the captured
-    graph records it instead of reusing a tensor built during warmup.
-    """
+    """Mask cache scoped to the active ForwardContext (one per forward and per
+    graph-capture run_once())."""
     if not has_forward_context():
         return None
     owner = get_forward_context().moe_num_token_non_padded
@@ -385,10 +366,8 @@ def _get_active_mask(
     num_token_non_padded: torch.Tensor,
     dtype: torch.dtype = torch.int8,
 ) -> torch.Tensor:
-    # Computed once per forward invocation: during full-graph capture the
-    # comparison reads the static count buffer, so replay refreshes the shared
-    # mask while every MegaMoE layer reuses the same tensor with zero per-layer
-    # mask ops.
+    # Computed once per forward; replay refreshes the shared mask while all
+    # MegaMoE layers reuse it.
     cache = _mask_cache_for_current_forward()
     key = (
         rows,
@@ -420,8 +399,7 @@ def _prepare_inputs_fast(
     weights = state.topk_weights.float().contiguous()
 
     if is_arch35:
-        # arch35 takes the local row count and rejects x_active_mask; mask
-        # padded rows by zeroing x instead.
+        # arch35 rejects x_active_mask; zero padded rows of x instead.
         active = _get_active_mask(rows, num_token_non_padded, dtype=torch.bool)
         x = torch.where(active[:, None], x, 0)
         mask = None
@@ -491,8 +469,7 @@ def run_mega_moe(
             f"on {'arch35' if is_arch35 else 'arch22'}"
         )
 
-    # Only resolve the count when the contract gate can pass; the legacy prep
-    # path does not read it.
+    # Skip resolving the count when the fast-prep contract already fails.
     num_token_non_padded = (
         _resolve_num_token_non_padded()
         if state.valid_topk_ids and state.ep_size >= 2
