@@ -914,6 +914,7 @@ def register_fake_ops(tp_size: int):
             sizes[last_dim] = d
             return input.new_empty(sizes)
 
+    @register_cpu_compile_fake("fp8_per_tensor_scaled_mm_cpu")
     @register_cpu_compile_fake("int8_scaled_mm_with_quant")
     def _(
         mat1,
