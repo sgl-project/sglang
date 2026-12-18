@@ -1913,14 +1913,21 @@ def _web_tool_serving(*calls, backend, tool_call_parser="beam"):
 
 
 def test_web_tool_config_keeps_per_tool_policy_under_the_operator_cap():
-    """Each declared web tool keeps its own allowlist, and a request's
+    """Each declared web tool keeps its own filters, and a request's
     max_tool_calls can only lower SGLANG_WEB_SEARCH_MAX_CALLS, never raise it."""
-    search = {"type": "web_search", "filters": {"allowed_domains": ["a.com"]}}
-    fetch = {"type": "web_fetch", "filters": {"allowed_domains": ["b.com"]}}
+    filters = {"allowed_domains": ["a.com"], "blocked_domains": ["x.com"]}
+    search = {"type": "web_search", "filters": filters}
+    fetch = {
+        "type": "web_fetch",
+        "filters": {"allowed_domains": ["b.com"], "blocked_domains": ["y.com"]},
+    }
     tools = _browse_request(tools=[search, fetch]).tools
     config = extract_responses_web_tool_config(tools, set())
     assert config.allowed_domains_for("search") == ["a.com"]
     assert config.allowed_domains_for("fetch") == ["b.com"]
+    # A page only web_fetch is barred from must not empty web_search's results.
+    assert config.blocked_domains_for("search") == ["x.com"]
+    assert config.blocked_domains_for("fetch") == ["y.com"]
     assert extract_responses_web_tool_config(tools[1:], set()).search_tool_name is None
     with envs.SGLANG_WEB_SEARCH_MAX_CALLS.override(1):
         caps = [WebToolConfig(max_tool_calls=n).max_calls for n in (2, 0, None)]
@@ -1971,6 +1978,7 @@ def test_unservable_web_tool_requests_fail_before_any_turn():
         (_browse_request(), "chatml", "--chat-template"),
         (_browse_request(include=["message.output_text.logprobs"]), None, "logprobs"),
         (_browse_request(tool_choice="required", max_tool_calls=0), None, "required"),
+        (_browse_request(max_output_tokens=-1), None, "max_output_tokens"),
         (
             _browse_request(tools=[{**web_search, "external_web_access": False}]),
             None,

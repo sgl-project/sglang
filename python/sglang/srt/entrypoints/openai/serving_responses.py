@@ -365,6 +365,9 @@ class _WebToolState(msgspec.Struct):
     sampling_params: dict[str, Any] = {}
     # Whether a built-in call the model asked for was reported but never run.
     refused_call: bool = False
+    # This request's claim on its response id, held while the loop runs; None
+    # leaves the stored response of that id to whoever does own it.
+    stream_owner: Any = None
 
     def add_turn(self, meta_info: dict[str, Any]) -> int:
         """Add one turn's usage, returning the tokens it generated."""
@@ -2253,16 +2256,22 @@ class OpenAIServingResponses(OpenAIServingChat):
             )
         return None
 
-    def _store_history(self, request: ResponsesRequest, output: list) -> None:
-        """Store what a continuation of the response replays: the history and
-        stored calls the request continued, as it first read them, and `output`.
-        A response it continued while that one ran adds nothing on completing, and
-        an earlier response of the same id leaves nothing behind."""
+    def _snapshot_continued_history(self, request: ResponsesRequest) -> None:
+        """Read the history and stored calls this request continues, once, and
+        keep them on the request: a response it continues can finish while this
+        one runs, and that answer is not one this request ever saw."""
         if request._continued is None:
             request._continued = (
                 self._response_input_history(request),
                 self.call_store.get(request.previous_response_id) or {},
             )
+
+    def _store_history(self, request: ResponsesRequest, output: list) -> None:
+        """Store what a continuation of the response replays: the history and
+        stored calls the request continued, as it first read them, and `output`.
+        A response it continued while that one ran adds nothing on completing, and
+        an earlier response of the same id leaves nothing behind."""
+        self._snapshot_continued_history(request)
         history, calls = request._continued
         calls = dict(calls)
         definitions = {
@@ -4243,6 +4252,10 @@ class OpenAIServingResponses(OpenAIServingChat):
         # built-ins would only add a backend this request never reaches.
         if isinstance(request.effective_tool_choice(), dict):
             return None
+        # A request without a web tool reaches the ordinary path, which answers
+        # a malformed history itself: this scan must not raise ahead of it.
+        if not any(tool.type in RESPONSES_WEB_TOOL_TYPES for tool in request.tools):
+            return None
         return extract_responses_web_tool_config(
             request.tools,
             self._client_tool_names(request),
@@ -4261,8 +4274,20 @@ class OpenAIServingResponses(OpenAIServingChat):
         for item in self._history_items(request):
             if not isinstance(item, dict):
                 continue
-            for tool in item.get("tools") or []:
-                name = (tool.get("function") or {}).get("name")
+            tools = item.get("tools")
+            if not tools:
+                continue
+            if not isinstance(tools, list):
+                raise ValueError("an input message's 'tools' must be a list")
+            for tool in tools:
+                if not isinstance(tool, dict):
+                    raise ValueError("an input message's tools must be objects")
+                function = tool.get("function")
+                if function is not None and not isinstance(function, dict):
+                    raise ValueError(
+                        "an input message tool's 'function' must be an object"
+                    )
+                name = (function or {}).get("name")
                 if name:
                     names.add(name)
         return names
@@ -4285,6 +4310,13 @@ class OpenAIServingResponses(OpenAIServingChat):
             return self.create_error_response(
                 "built-in web tools are not supported in background mode",
                 param="background",
+            )
+        # A turn spends this budget directly, so a negative one is refused here
+        # rather than by the sampling params of a stream already under way.
+        if request.max_output_tokens is not None and request.max_output_tokens < 0:
+            return self.create_error_response(
+                "max_output_tokens must not be negative",
+                param="max_output_tokens",
             )
         if self.template_manager.chat_template_name is not None:
             return self.create_error_response(
@@ -4320,7 +4352,7 @@ class OpenAIServingResponses(OpenAIServingChat):
     ) -> Union[AsyncGenerator[str, None], ResponsesResponse, ORJSONResponse]:
         """Answer a request, running the built-in web tools between its turns."""
         first_request, hidden_tool_names = self._web_turn_inputs(
-            request, config, allow_builtins=bool(config.max_calls)
+            request, config, allow_builtins=bool(config.max_calls), continuation=False
         )
         try:
             messages = list(
@@ -4350,15 +4382,14 @@ class OpenAIServingResponses(OpenAIServingChat):
         if raw_request:
             raw_request.state.request_metadata = request_metadata
 
-        # Snapshot the history this request answers, as the ordinary path does:
-        # a response it continues can finish while the web calls run, and its
-        # answer is not one this request ever saw.
+        state = _WebToolState(created_time=int(time.time()))
+        # The history this request answers is read before generation, as the
+        # ordinary path does, but published with the response: a stream that
+        # fails must leave an id it does not own exactly as it found it.
         if self.enable_response_store and request.store:
             async with self.response_store_lock:
-                if not self._is_response_id_active(request.request_id):
-                    self._store_history(request, [])
+                self._snapshot_continued_history(request)
 
-        state = _WebToolState(created_time=int(time.time()))
         turns = self._web_tool_turns(
             request,
             raw_request,
@@ -4389,20 +4420,31 @@ class OpenAIServingResponses(OpenAIServingChat):
         config: WebToolConfig,
         *,
         allow_builtins: bool,
+        continuation: bool,
     ) -> tuple[ResponsesRequest, Optional[set[str]]]:
         """The request one turn runs, and the built-ins it hides from the prompt.
 
         A wrap-up turn hides the built-ins it has no budget for but still parses
-        their calls, which would otherwise leak as raw markup. Only a turn that
-        may still call one honors a forced choice: re-forcing it would make the
-        wrap-up turn call a tool again instead of answering, and its grammar
-        would force the very call this loop then refuses.
+        their calls, which would otherwise leak as raw markup. Only the first
+        turn honors a forced choice: re-forcing it would make a continuation call
+        a tool again instead of answering what the results already answer, and
+        its grammar would force the very call this loop then refuses. A first
+        turn with no web budget drops the built-ins instead of hiding them, so
+        the forced call its grammar builds is one the client can be given.
         """
         user_tools = [
             tool for tool in request.tools if tool.type not in RESPONSES_WEB_TOOL_TYPES
         ]
+        forces_client_tool = (
+            not allow_builtins
+            and not continuation
+            and request.tool_choice == "required"
+            and any(tool.type in ("function", "custom") for tool in user_tools)
+        )
+        if forces_client_tool:
+            return request.model_copy(update={"tools": user_tools}), None
         update: dict[str, Any] = {"tools": user_tools + _builtin_response_tools(config)}
-        if not allow_builtins:
+        if continuation or not allow_builtins:
             update["tool_choice"] = "auto"
         return (
             request.model_copy(update=update),
@@ -4436,7 +4478,7 @@ class OpenAIServingResponses(OpenAIServingChat):
             allow_builtins = turn < max_turns and not budget.exhausted(config)
             if turn:
                 turn_request, hidden_tool_names = self._web_turn_inputs(
-                    request, config, allow_builtins=allow_builtins
+                    request, config, allow_builtins=allow_builtins, continuation=True
                 )
                 prepared = None
             else:
@@ -4644,6 +4686,7 @@ class OpenAIServingResponses(OpenAIServingChat):
         request_metadata: RequestResponseMetadata,
     ) -> Union[ResponsesResponse, ORJSONResponse]:
         output_items = []
+        await self._claim_response_id(request, state)
         try:
             async for item in turns:
                 if not _is_pending_web_search(item):
@@ -4660,13 +4703,16 @@ class OpenAIServingResponses(OpenAIServingChat):
                 "Request %s: built-in web tools failed", request.request_id
             )
             return self.create_error_response(str(e))
-        return await self._finish_web_tool_response(
-            request,
-            state=state,
-            output_items=output_items,
-            tool_adapter=tool_adapter,
-            request_metadata=request_metadata,
-        )
+        else:
+            return await self._finish_web_tool_response(
+                request,
+                state=state,
+                output_items=output_items,
+                tool_adapter=tool_adapter,
+                request_metadata=request_metadata,
+            )
+        finally:
+            self._release_response_claim(request.request_id, state.stream_owner)
 
     async def _stream_web_tool_response(
         self,
@@ -4705,11 +4751,14 @@ class OpenAIServingResponses(OpenAIServingChat):
             status="in_progress",
             usage=None,
         ).model_dump()
-        for event_type in ("response.created", "response.in_progress"):
-            for frame in send_event(event_type, response=initial_response):
-                yield frame
-
         try:
+            # The claim is taken here, not where the generator was built: one the
+            # server never streams must leave the id to the next request.
+            await self._claim_response_id(request, state)
+            for event_type in ("response.created", "response.in_progress"):
+                for frame in send_event(event_type, response=initial_response):
+                    yield frame
+
             async for item in turns:
                 for event in _web_tool_item_events(
                     item,
@@ -4739,24 +4788,26 @@ class OpenAIServingResponses(OpenAIServingChat):
                 ),
                 "message": str(e),
             }
-            await self._store_web_tool_response(request, failed_response)
+            await self._store_web_tool_response(request, failed_response, state=state)
             for frame in send_event(
                 "response.failed", response=failed_response.model_dump()
             ):
                 yield frame
-            return
-
-        final_response = await self._finish_web_tool_response(
-            request,
-            state=state,
-            output_items=emitted_items,
-            tool_adapter=tool_adapter,
-            request_metadata=request_metadata,
-        )
-        for frame in send_event(
-            f"response.{final_response.status}", response=final_response.model_dump()
-        ):
-            yield frame
+        else:
+            final_response = await self._finish_web_tool_response(
+                request,
+                state=state,
+                output_items=emitted_items,
+                tool_adapter=tool_adapter,
+                request_metadata=request_metadata,
+            )
+            for frame in send_event(
+                f"response.{final_response.status}",
+                response=final_response.model_dump(),
+            ):
+                yield frame
+        finally:
+            self._release_response_claim(request.request_id, state.stream_owner)
 
     async def _finish_web_tool_response(
         self,
@@ -4797,24 +4848,49 @@ class OpenAIServingResponses(OpenAIServingChat):
         response.error = self._error_from_finish_reason(state.finish_reason) or (
             response.error
         )
-        await self._store_web_tool_response(request, response, history=response.output)
+        await self._store_web_tool_response(
+            request, response, state=state, history=response.output
+        )
         return response
+
+    async def _claim_response_id(
+        self, request: ResponsesRequest, state: _WebToolState
+    ) -> None:
+        """Claim this request's response id, unless another request is already
+        answering under it: only the holder stores a response or its history."""
+        if not (self.enable_response_store and request.store):
+            return
+        async with self.response_store_lock:
+            if not self._is_response_id_active(request.request_id):
+                state.stream_owner = object()
+                self._active_stream_owners[request.request_id] = state.stream_owner
 
     async def _store_web_tool_response(
         self,
         request: ResponsesRequest,
         response: ResponsesResponse,
         *,
+        state: _WebToolState,
         history: Optional[list] = None,
     ) -> None:
         """Keep a stored request's response retrievable, failed ones included,
-        unless it was cancelled while the web tools ran."""
-        if not (self.enable_response_store and request.store):
+        unless this request no longer holds that id, or the response under it was
+        cancelled or is one another request is still running."""
+        if state.stream_owner is None:
             return
         async with self.response_store_lock:
-            stored_response = self.response_store.get(response.id)
-            if stored_response is not None and stored_response.status == "cancelled":
+            owns = self._active_stream_owners.get(response.id) is state.stream_owner
+            stored = self.response_store.get(response.id)
+            if not owns or (
+                stored is not None
+                and stored.status in ("queued", "in_progress", "cancelled")
+            ):
                 return
             self.response_store[response.id] = response
             if history is not None:
                 self._store_history(request, history)
+
+    def _release_response_claim(self, request_id: str, owner: Any) -> None:
+        """Drop this request's claim on its response id once its loop is done."""
+        if owner is not None and self._active_stream_owners.get(request_id) is owner:
+            del self._active_stream_owners[request_id]
