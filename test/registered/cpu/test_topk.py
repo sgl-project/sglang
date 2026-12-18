@@ -179,12 +179,17 @@ class TestBiasedGroupedTopK(CustomTestCase):
         # M=34 ties two experts' scores under bf16 bias for E_num=160 (GLM-4.5's
         # routed expert count), sending them to different-but-equally-valid groups;
         # M=35 sidesteps that coincidental tie.
-        m_by_num_experts = {128: 34, 160: 35, 192: 34, 256: 34, 384: 34}
         for renormalize in [False]:
             for bias_dtype in [torch.float32, torch.bfloat16]:
                 for gating_dtype in [torch.float32, torch.bfloat16]:
                     for routed_scaling_factor in [None, 1.125]:
-                        for E_num, M in m_by_num_experts.items():
+                        for M, E_num in [
+                            (34, 128),
+                            (25, 160),
+                            (34, 192),
+                            (34, 256),
+                            (34, 384),
+                        ]:
                             self._run_single_test(
                                 M,
                                 E_num,
@@ -419,6 +424,7 @@ class TestTopK(CustomTestCase):
             self._run_single_test(123, 64, 6, renormalize, torch.bfloat16)
             self._run_single_test(123, 256, 4, renormalize, torch.bfloat16)
             self._run_single_test(123, 160, 6, renormalize, torch.bfloat16)
+            self._run_single_test(123, 192, 6, renormalize, torch.bfloat16)
             self._run_single_test(123, 2560, 8, renormalize, torch.bfloat16)
 
     def test_topk_softmax_mixed_input_dtypes(self):
@@ -552,7 +558,7 @@ class TestCustomTopK(CustomTestCase):
         """Biased scores must select experts while returned weights stay unbiased."""
         for num_tokens, num_experts, topk, with_bias, renormalize in itertools.product(
             [1, 17, 128],
-            [16, 128, 256, 384, 512],
+            [16, 128, 192, 256, 384, 512],
             [1, 2, 4, 8],
             [False, True],
             [False, True],
