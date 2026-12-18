@@ -1742,9 +1742,9 @@ def _handle_eagle_family(server_args: ServerArgs) -> None:
 
 def _handle_ngram(server_args: ServerArgs) -> None:
     cfg = resolving_view(server_args)
-    if cfg.device not in ("cuda", "cpu", "xpu"):
+    if cfg.device not in ("cuda", "cpu", "xpu", "npu"):
         raise ValueError(
-            "Ngram speculative decoding only supports CUDA, CPU, or XPU devices."
+            "Ngram speculative decoding only supports CUDA, CPU, XPU, or NPU devices."
         )
 
     _disable_overlap_schedule_for_cpu(server_args)
@@ -1811,7 +1811,30 @@ def _handle_ngram(server_args: ServerArgs) -> None:
     )
 
     view = resolved_view(server_args)
-    if (
+    if cfg.device == "npu":
+        if cfg.pp_size != 1 or cfg.attn_cp_size != 1 or cfg.dcp_size != 1:
+            raise ValueError(
+                "NGRAM on NPU does not support pipeline or context parallelism."
+            )
+        if cfg.speculative_use_rejection_sampling:
+            raise ValueError("NGRAM on NPU does not support chain rejection sampling.")
+
+        from sglang.srt.model_executor.cuda_graph_config import (
+            Backend,
+            Phase,
+            with_phase,
+        )
+
+        declare_resolution(
+            server_args,
+            "_handle_ngram",
+            cuda_graph_config=with_phase(
+                cfg.cuda_graph_config, Phase.PREFILL, backend=Backend.DISABLED
+            ),
+            disable_overlap_schedule=True,
+        )
+        logger.warning("NGRAM on NPU uses synchronous scheduling.")
+    elif (
         cfg.speculative_eagle_topk > 1
         and view.page_size > 1
         and view.attention_backend != "flashinfer"

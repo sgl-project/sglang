@@ -2,9 +2,14 @@
 //! and hand each request back with the expanded ids and the named feature
 //! buffers that ride the ring with it.
 
+use std::any::Any;
 use std::collections::BTreeMap;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::Arc;
+
+use futures::FutureExt;
+use futures::future::BoxFuture;
+use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 
 use sglang_mm::pipeline::{Tensor, TensorData};
 use sglang_processor::MmOutput;
@@ -14,12 +19,13 @@ use sglang_processor::dynamo_multimodal::processor::{self as dynamo, PositionOut
 use super::encoded::{MRope, MmEncodedEntry, MmEncodedItem, MmMeta, MmMetaValue, MmModality};
 use crate::message::buffers::{Buffer, BufferData, BufferStore, ExternalBuffer};
 use crate::message::config::MmSpec;
+use crate::message::finish_reason::AbortReason;
 use crate::message::multimodal::{MediaHints, MmItem};
 use crate::message::request::{MmData, Request, RequestKind};
 use crate::message::types::TokenIds;
 use crate::tokenizer_manager::to_scheduler::{Limits, input_length_error};
 use crate::tokenizer_manager::wiring::TmEvent;
-use crate::utils::error::Error;
+use crate::utils::error::{Error, QueueStage};
 use crate::utils::fsm::Event;
 use crate::utils::runtime::Runnable;
 use crate::utils::threads::ThreadPanics;
@@ -76,6 +82,11 @@ pub struct MmRequestInfo<'a> {
     /// [`crate::GenerateRequest::rid`] a [`crate::GenerateHook`] saw.
     pub runtime_rid: &'a str,
     pub bootstrap_room: Option<i64>,
+    /// The request's [`MmIngress::context`](crate::MmIngress::context) (a
+    /// body hook's or an in-process multimodal processing's
+    /// [`crate::MmRequestContext`]), for the hooks that do not get its
+    /// [`MmData`]; never decoded from a client's body.
+    pub context: Option<&'a (dyn Any + Send + Sync)>,
 }
 
 /// Client/server class of a media preparation or processing failure,
@@ -89,6 +100,10 @@ pub enum MediaError {
     /// A fault on the server side, e.g. a media backend that is down (500).
     #[error("{0}")]
     Server(String),
+    /// A failure the processor answers as a scheduler abort would: its
+    /// status, `err_type`, other keys and native stream `error_frame`.
+    #[error("{}", .0.client_message())]
+    Status(Arc<AbortReason>),
 }
 
 /// Multimodal processor shared by built-in and external implementations.
@@ -222,7 +237,69 @@ pub trait MmProcessor: Send + Sync {
     fn feature_publishers(&self) -> usize {
         0
     }
+
+    /// Whether native `/generate` request `parts` (a single POST or PUT that
+    /// no wrapper rewrote) keeps its body as received, for
+    /// [`MmIngress::received_body`](crate::MmIngress::received_body). Asked
+    /// only when the server was started with `keep_received_body`.
+    fn keeps_received_body(&self, _parts: &http::request::Parts) -> bool {
+        false
+    }
+
+    /// Whether this processor resolves the request's media itself (in
+    /// [`offload`](Self::offload)), so admission fetches none of it. Asked
+    /// after [`check_media_with_prompt`](Self::check_media_with_prompt).
+    fn resolves_media(&self, _mm: &MmData) -> bool {
+        false
+    }
+
+    /// How many [`offload`](Self::offload) futures may be in flight at once,
+    /// across the pool; past it a request fails as the pool's queue being
+    /// full. `None` (the default): this processor never offloads.
+    fn offload_limit(&self) -> Option<usize> {
+        None
+    }
+
+    /// Asynchronous work for one request, run on the API runtime before the
+    /// request is processed: `Ok(None)` processes it with
+    /// [`process`](Self::process), a future with
+    /// [`process_offloaded`](Self::process_offloaded) once the future
+    /// resolves, and `Err` fails the request at once, before it takes an
+    /// offload slot. Runs on the worker only when
+    /// [`offload_limit`](Self::offload_limit) is set. The future may be
+    /// dropped unpolled (the limit is reached) or mid-flight (the request is
+    /// cancelled), so it must do nothing that needs undoing before it is
+    /// first polled.
+    fn offload(&self, _request: OffloadRequest<'_>) -> Result<Option<OffloadFuture>, MediaError> {
+        Ok(None)
+    }
+
+    /// [`process`](Self::process) for a request whose
+    /// [`offload`](Self::offload) future resolved to `offloaded`.
+    fn process_offloaded(
+        &self,
+        _input_ids: TokenIds,
+        _mm: MmData,
+        _offloaded: Box<dyn Any + Send>,
+    ) -> Result<MmProcessOutput, MediaError> {
+        Err(MediaError::Server(
+            "the processor offloaded a request it cannot process".into(),
+        ))
+    }
 }
+
+/// What [`MmProcessor::offload`] gets for one request.
+pub struct OffloadRequest<'a> {
+    pub request: MmRequestInfo<'a>,
+    /// The unexpanded prompt ids.
+    pub input_ids: &'a [i64],
+    pub mm: &'a MmData,
+    /// The API runtime, which runs the returned future.
+    pub runtime: &'a tokio::runtime::Handle,
+}
+
+/// The future [`MmProcessor::offload`] returns.
+pub type OffloadFuture = BoxFuture<'static, Result<Box<dyn Any + Send>, MediaError>>;
 
 /// The built-in path: SGLang's pipeline (`sglang_processor::mm`) over the
 /// request's resolved media bytes.
@@ -403,6 +480,7 @@ fn encode_output(output: MmOutput) -> Result<MmProcessOutput, String> {
                 feature: tensor(item.feature)?,
                 hash: item.hash,
                 identity: None,
+                descriptor_identity: None,
                 offsets: item.offsets,
                 model_specific_data,
                 auxiliary_tensors,
@@ -683,17 +761,44 @@ fn process(
     mut mm: MmData,
 ) -> Result<Processed, Error> {
     let caller_hashes = std::mem::take(&mut mm.mm_hashes);
-    let mut output = ctx
+    let output = ctx
         .processor
         .process(input_ids, mm)
         .map_err(Error::Encode)?;
+    finish_processed(ctx, request, output, &caller_hashes)
+}
+
+/// [`process`] for a request whose offload future resolved to `offloaded`.
+fn process_offloaded(
+    ctx: &MmContext,
+    request: MmRequestInfo<'_>,
+    input_ids: TokenIds,
+    mut mm: MmData,
+    offloaded: Box<dyn Any + Send>,
+) -> Result<Processed, Error> {
+    let caller_hashes = std::mem::take(&mut mm.mm_hashes);
+    let output = ctx
+        .processor
+        .process_offloaded(input_ids, mm, offloaded)
+        .map_err(Error::Encode)?;
+    finish_processed(ctx, request, output, &caller_hashes)
+}
+
+/// A processor's output, checked, finalized and accepted as [`process`]
+/// describes.
+fn finish_processed(
+    ctx: &MmContext,
+    request: MmRequestInfo<'_>,
+    mut output: MmProcessOutput,
+    caller_hashes: &[String],
+) -> Result<Processed, Error> {
     output
         .result
         .validate(output.input_ids.len())
         .map_err(Error::Internal)?;
     apply_caller_hashes(
         output.result.items.iter_mut().map(|item| &mut item.hash),
-        &caller_hashes,
+        caller_hashes,
     );
     ctx.processor
         .finalize(&mut output.result)
@@ -754,15 +859,15 @@ fn complete(
 ) {
     let outcome =
         processed.and_then(|processed| guarded(panics, pool, || processed.into_buffers(ctx)));
-    let event = match (outcome, &mut req.kind) {
-        (Ok((input_ids, buffers)), RequestKind::Generate(g)) => {
+    let event = match (outcome, req.kind.generate_mut()) {
+        (Ok((input_ids, buffers)), Some(g)) => {
             tracing::debug!(rid = %req.rid, tokens = input_ids.len(), "mm: processed");
             g.input_ids = Some(input_ids);
             g.mm_buffers = buffers;
             Event::EncodeDone
         }
         // Only a generate request gets processed.
-        (Ok(_), _) => Event::Error(Error::Internal(
+        (Ok(_), None) => Event::Error(Error::Internal(
             "non-generate request in the mm pool".into(),
         )),
         // Intake logs the failure when it fails the request.
@@ -784,6 +889,10 @@ pub struct MmWiring {
     pub limits: Limits,
     /// The server's tokenizer, for the built-in pipeline's video timestamps.
     pub tokenizer: Option<Arc<sglang_processor::DynamoTokenizer>>,
+    /// The API runtime, which runs a processor's offload futures.
+    pub runtime: tokio::runtime::Handle,
+    /// The stage channels' capacity, which also caps the offloads in flight.
+    pub stage_channel_cap: usize,
 }
 
 /// The MM worker pool's name, its threads' prefix and its panics' label.
@@ -792,6 +901,9 @@ pub(crate) const MM_WORKER_POOL: &str = "mm-worker";
 /// The feature publisher pool's name, its threads' prefix and its panics'
 /// label.
 pub(crate) const MM_PUBLISHER_POOL: &str = "mm-publisher";
+
+/// The offloaded requests a worker takes back before it looks at a new one.
+const RESUME_BURST: usize = 4;
 
 /// One MM worker, spawned via `Runtime::start_mm_workers` (which owns the
 /// pinning policy for this pool — see its docs).
@@ -803,6 +915,9 @@ pub struct MmWorker {
     /// The feature publishers' queue, when the processor has publishers
     /// ([`MmProcessor::feature_publishers`]).
     publish_tx: Option<flume::Sender<Publication>>,
+    /// The pool's offloads, when the processor offloads
+    /// ([`MmProcessor::offload_limit`]).
+    offload: Option<OffloadLane>,
 }
 
 impl MmWorker {
@@ -818,6 +933,7 @@ impl MmWorker {
             ctx,
             panics,
             publish_tx: None,
+            offload: None,
         }
     }
 
@@ -829,6 +945,227 @@ impl MmWorker {
             ..self
         }
     }
+
+    /// Run the processor's offload futures on `lane`, shared by the pool.
+    pub(crate) fn offloading(self, lane: OffloadLane) -> Self {
+        Self {
+            offload: Some(lane),
+            ..self
+        }
+    }
+
+    /// Process one request and hand it on (see [`Self::hand_on`]).
+    fn serve(&self, mut req: Request) -> bool {
+        // A request is never dropped here: a kind this pool cannot serve
+        // goes back as `Failed`, so intake rejects it and releases its
+        // tracking entry instead of leaving the client hung.
+        let processed = if let Some(g) = req.kind.generate_mut() {
+            // Move the processor's inputs out: the unexpanded ids (always
+            // present by `Encoding`; the expanded ids replace them) and the
+            // media, so the processor owns the bytes without a copy. `text`
+            // stays for the scheduler header; nothing reads `mm` after this.
+            let input_ids = g.input_ids.take().unwrap_or_default();
+            let mm = g.mm.take().map(|m| *m).unwrap_or_default();
+            let context = mm.ingress.context().cloned();
+            let request = MmRequestInfo {
+                rid: req.rid.client_facing(),
+                runtime_rid: req.rid.as_str(),
+                bootstrap_room: g.bootstrap_room,
+                context: context.as_deref(),
+            };
+            guarded(&self.panics, MM_WORKER_POOL, || {
+                process(&self.ctx, request, input_ids, mm)
+            })
+        } else {
+            tracing::error!(rid = %req.rid, "mm pool received a non-generate request");
+            Err(Error::Internal(
+                "non-generate request in the mm pool".into(),
+            ))
+        };
+        self.hand_on(req, processed)
+    }
+
+    /// Return `req` as `Encoded` (see [`complete`]), or with publishers hand
+    /// a processed one to them, and they finish it. `false` once the
+    /// receiving side is gone: shutdown.
+    fn hand_on(&self, mut req: Request, processed: Result<Processed, Error>) -> bool {
+        let processed = match (processed, &self.publish_tx) {
+            (Ok(processed), Some(publish_tx)) => {
+                return publish_tx.send(Publication { req, processed }).is_ok();
+            }
+            (processed, _) => processed,
+        };
+        complete(&self.ctx, &self.panics, MM_WORKER_POOL, &mut req, processed);
+        self.tm_tx.send(TmEvent::Encoded(req)).is_ok()
+    }
+
+    /// [`Runnable::run`] for a processor that offloads: a request whose
+    /// offload future runs leaves the worker, which serves the next one
+    /// meanwhile, and comes back on the lane, a few at a time ahead of new
+    /// requests so neither starves. Once the mm channel closes, the worker
+    /// takes back the offloads still in flight and exits when none is left.
+    fn run_offloading(&self, lane: OffloadLane) {
+        let OffloadLane {
+            runtime,
+            permits,
+            resume_tx,
+            resume_rx,
+        } = lane;
+        loop {
+            for _ in 0..RESUME_BURST {
+                let Ok(resume) = resume_rx.try_recv() else {
+                    break;
+                };
+                if !self.resume(resume) {
+                    return;
+                }
+            }
+            // Only take the message here: a selector serving it would still
+            // hold the other channel's wake-up, which no idle worker then sees.
+            let work = flume::Selector::new()
+                .recv(&resume_rx, |resume| {
+                    Work::Resume(resume.expect("the worker holds a resume sender"))
+                })
+                .recv(&self.mm_rx, |req| req.map_or(Work::InputClosed, Work::New))
+                .wait();
+            let served = match work {
+                Work::Resume(resume) => self.resume(resume),
+                Work::New(req) => self.start_offload(req, &runtime, &permits, &resume_tx),
+                Work::InputClosed => break,
+            };
+            if !served {
+                return;
+            }
+        }
+        // The lane disconnects once every worker has dropped its sender and
+        // every offload in flight has come back.
+        drop(resume_tx);
+        while let Ok(resume) = resume_rx.recv() {
+            if !self.resume(resume) {
+                return;
+            }
+        }
+    }
+
+    /// Start `req`'s offload future on `runtime`, process it here when the
+    /// processor offloads none, or fail it when the processor refuses it,
+    /// holding no permit (see [`MmProcessor::offload`]).
+    fn start_offload(
+        &self,
+        mut req: Request,
+        runtime: &tokio::runtime::Handle,
+        permits: &Arc<Semaphore>,
+        resume_tx: &flume::Sender<Box<Resume>>,
+    ) -> bool {
+        // An in-process multimodal processing has no request end to bound an
+        // offload by: it is processed here, and any other kind fails there.
+        let RequestKind::Generate(g) = &mut req.kind else {
+            return self.serve(req);
+        };
+        let input_ids = g.input_ids.take().unwrap_or_default();
+        let mm = g.mm.take().map(|m| *m).unwrap_or_default();
+        if mm.cancellation.is_cancelled() {
+            return self.hand_on(req, Err(Error::Disconnected));
+        }
+        let bootstrap_room = g.bootstrap_room;
+        let context = mm.ingress.context().cloned();
+        let request = MmRequestInfo {
+            rid: req.rid.client_facing(),
+            runtime_rid: req.rid.as_str(),
+            bootstrap_room,
+            context: context.as_deref(),
+        };
+        let offload = guarded(&self.panics, MM_WORKER_POOL, || {
+            self.ctx
+                .processor
+                .offload(OffloadRequest {
+                    request,
+                    input_ids: &input_ids,
+                    mm: &mm,
+                    runtime,
+                })
+                .map_err(Error::Encode)
+        });
+        let future = match offload {
+            Ok(Some(future)) => future,
+            Ok(None) => {
+                let processed = guarded(&self.panics, MM_WORKER_POOL, || {
+                    process(&self.ctx, request, input_ids, mm)
+                });
+                return self.hand_on(req, processed);
+            }
+            Err(error) => return self.hand_on(req, Err(error)),
+        };
+        let Ok(permit) = permits.clone().try_acquire_owned() else {
+            return self.hand_on(req, Err(Error::QueueFull(QueueStage::Mm)));
+        };
+        let (cancel_tx, cancel_rx) = tokio::sync::oneshot::channel::<()>();
+        mm.cancellation.on_cancel(move || {
+            let _ = cancel_tx.send(());
+        });
+        let in_flight = InFlightOffload {
+            parts: Some(Box::new(Resume {
+                req,
+                input_ids,
+                mm,
+                bootstrap_room,
+                outcome: OffloadOutcome::Dropped,
+                permit,
+            })),
+            resume_tx: resume_tx.clone(),
+        };
+        runtime.spawn(async move {
+            let outcome = tokio::select! {
+                biased;
+                _ = cancel_rx => OffloadOutcome::Dropped,
+                resolved = AssertUnwindSafe(future).catch_unwind() => match resolved {
+                    Ok(result) => OffloadOutcome::Resolved(result),
+                    Err(payload) => OffloadOutcome::Panicked(payload),
+                },
+            };
+            in_flight.resume(outcome);
+        });
+        true
+    }
+
+    /// Finish an offloaded request on its future's outcome and hand it on.
+    /// A cancelled one goes back failed, for intake to drop.
+    fn resume(&self, resume: Box<Resume>) -> bool {
+        let Resume {
+            req,
+            input_ids,
+            mm,
+            bootstrap_room,
+            outcome,
+            permit: _permit,
+        } = *resume;
+        let cancelled = mm.cancellation.is_cancelled();
+        let processed = match outcome {
+            OffloadOutcome::Panicked(payload) => {
+                self.panics.record_request_panic(MM_WORKER_POOL, &*payload);
+                Err(match cancelled {
+                    true => Error::Disconnected,
+                    false => Error::Internal("media processing panicked".into()),
+                })
+            }
+            _ if cancelled => Err(Error::Disconnected),
+            OffloadOutcome::Dropped => Err(Error::Disconnected),
+            OffloadOutcome::Resolved(Err(error)) => Err(Error::Encode(error)),
+            OffloadOutcome::Resolved(Ok(offloaded)) => {
+                let context = mm.ingress.context().cloned();
+                let request = MmRequestInfo {
+                    rid: req.rid.client_facing(),
+                    runtime_rid: req.rid.as_str(),
+                    bootstrap_room,
+                    context: context.as_deref(),
+                };
+                guarded(&self.panics, MM_WORKER_POOL, || {
+                    process_offloaded(&self.ctx, request, input_ids, mm, offloaded)
+                })
+            }
+        };
+        self.hand_on(req, processed)
+    }
 }
 
 impl Runnable for MmWorker {
@@ -839,46 +1176,91 @@ impl Runnable for MmWorker {
     /// (see [`complete`]), and return the request as `Encoded`. With
     /// publishers, a processed request goes to them instead, and they finish
     /// it. A panic fails only its request (see [`guarded`]).
-    fn run(self) {
-        while let Ok(mut req) = self.mm_rx.recv() {
-            // A request is never dropped here: a kind this pool cannot serve
-            // goes back as `Failed`, so intake rejects it and releases its
-            // tracking entry instead of leaving the client hung.
-            let processed = if let RequestKind::Generate(g) = &mut req.kind {
-                // Move the processor's inputs out: the unexpanded ids (always
-                // present by `Encoding`; the expanded ids replace them) and the
-                // media, so the processor owns the bytes without a copy. `text`
-                // stays for the scheduler header; nothing reads `mm` after this.
-                let input_ids = g.input_ids.take().unwrap_or_default();
-                let mm = g.mm.take().map(|m| *m).unwrap_or_default();
-                let request = MmRequestInfo {
-                    rid: req.rid.client_facing(),
-                    runtime_rid: req.rid.as_str(),
-                    bootstrap_room: g.bootstrap_room,
-                };
-                guarded(&self.panics, MM_WORKER_POOL, || {
-                    process(&self.ctx, request, input_ids, mm)
-                })
-            } else {
-                tracing::error!(rid = %req.rid, "mm pool received a non-generate request");
-                Err(Error::Internal(
-                    "non-generate request in the mm pool".into(),
-                ))
-            };
-            let processed = match (processed, &self.publish_tx) {
-                (Ok(processed), Some(publish_tx)) => {
-                    if publish_tx.send(Publication { req, processed }).is_err() {
-                        return; // publishers gone: shutdown
-                    }
-                    continue;
-                }
-                (processed, _) => processed,
-            };
-            complete(&self.ctx, &self.panics, MM_WORKER_POOL, &mut req, processed);
-            if self.tm_tx.send(TmEvent::Encoded(req)).is_err() {
-                return; // to-scheduler gone: shutdown
+    fn run(mut self) {
+        if let Some(lane) = self.offload.take() {
+            return self.run_offloading(lane);
+        }
+        while let Ok(req) = self.mm_rx.recv() {
+            if !self.serve(req) {
+                return; // shutdown
             }
         }
+    }
+}
+
+/// The pool's offload futures in flight, bounded by `permits`, and the
+/// channel their requests come back on (see [`MmWorker::run_offloading`]).
+#[derive(Clone)]
+pub(crate) struct OffloadLane {
+    runtime: tokio::runtime::Handle,
+    permits: Arc<Semaphore>,
+    resume_tx: flume::Sender<Box<Resume>>,
+    resume_rx: flume::Receiver<Box<Resume>>,
+}
+
+impl OffloadLane {
+    pub(crate) fn new(runtime: tokio::runtime::Handle, limit: usize) -> Self {
+        let (resume_tx, resume_rx) = flume::unbounded();
+        Self {
+            runtime,
+            permits: Arc::new(Semaphore::new(limit)),
+            resume_tx,
+            resume_rx,
+        }
+    }
+}
+
+/// What a worker takes from its channels.
+enum Work {
+    Resume(Box<Resume>),
+    New(Request),
+    InputClosed,
+}
+
+/// An offloaded request back on the lane.
+pub(crate) struct Resume {
+    req: Request,
+    input_ids: TokenIds,
+    mm: MmData,
+    bootstrap_room: Option<i64>,
+    outcome: OffloadOutcome,
+    /// Released once the worker has finished the request.
+    permit: OwnedSemaphorePermit,
+}
+
+enum OffloadOutcome {
+    Resolved(Result<Box<dyn Any + Send>, MediaError>),
+    Panicked(Box<dyn Any + Send>),
+    /// Cancelled, or dropped with its task before it resolved.
+    Dropped,
+}
+
+/// An offloaded request while its future runs. However the task ends,
+/// dropped unpolled with the runtime included, the request goes back on the
+/// lane, so intake always answers it.
+struct InFlightOffload {
+    parts: Option<Box<Resume>>,
+    resume_tx: flume::Sender<Box<Resume>>,
+}
+
+impl InFlightOffload {
+    fn resume(mut self, outcome: OffloadOutcome) {
+        self.send(outcome);
+    }
+
+    fn send(&mut self, outcome: OffloadOutcome) {
+        if let Some(mut resume) = self.parts.take() {
+            resume.outcome = outcome;
+            // Unbounded, so it never blocks the runtime; it fails only once
+            // every worker has exited.
+            let _ = self.resume_tx.send(resume);
+        }
+    }
+}
+
+impl Drop for InFlightOffload {
+    fn drop(&mut self) {
+        self.send(OffloadOutcome::Dropped);
     }
 }
 
@@ -965,6 +1347,7 @@ mod tests {
                         },
                         hash: 7,
                         identity: None,
+                        descriptor_identity: None,
                         offsets: self.offsets.clone(),
                         model_specific_data: BTreeMap::from([(
                             "clip_index".to_owned(),
@@ -1153,6 +1536,7 @@ mod tests {
             },
             hash,
             identity: None,
+            descriptor_identity: None,
             offsets: vec![span],
             model_specific_data: BTreeMap::from([(
                 "image_grid_thw".to_owned(),
@@ -1545,6 +1929,7 @@ mod tests {
         rid: "r",
         runtime_rid: "r",
         bootstrap_room: None,
+        context: None,
     };
 
     #[test]
@@ -1675,7 +2060,7 @@ mod tests {
                 ..Default::default()
             },
         );
-        let error = result.err().expect("oversized inline audio was accepted");
+        let error = result.expect_err("oversized inline audio was accepted");
         assert!(
             error.to_string().contains("request media byte budget"),
             "{error}"
@@ -1753,6 +2138,7 @@ mod tests {
                     },
                     hash: parent_hash + 2,
                     identity: None,
+                    descriptor_identity: None,
                     offsets: vec![(1, self.final_end)],
                     model_specific_data: BTreeMap::new(),
                     auxiliary_tensors: BTreeMap::new(),
@@ -2230,6 +2616,332 @@ mod tests {
             matches!(req.state, RequestState::Failed(Error::Internal(_))),
             "{:?}",
             req.state
+        );
+    }
+
+    /// Offloads by the request's rid: `sync` processes in place; `refuse`
+    /// fails in `offload`, before any future; `ok` resolves at once;
+    /// `status` fails with its own status; `panic` panics in the future and
+    /// `offload-panic` before returning one; `pending` waits for `gate`;
+    /// `self-cancel` cancels its request, then resolves.
+    struct Offloading {
+        limit: usize,
+        gate: Arc<Semaphore>,
+        /// Each offload's rid, as it starts.
+        started: flume::Sender<String>,
+        /// The rids `process_offloaded` ran for.
+        resumed: std::sync::Mutex<Vec<String>>,
+        /// How many times `process` ran.
+        processed: std::sync::atomic::AtomicUsize,
+    }
+
+    /// A [`MediaError::Status`] answered with `status`.
+    fn status_error(status: u16, message: &str) -> MediaError {
+        MediaError::Status(Arc::new(AbortReason {
+            message: Some(message.into()),
+            status_code: Some(status),
+            err_type: None,
+            error_frame: None,
+            extra: Default::default(),
+        }))
+    }
+
+    impl Offloading {
+        fn new(limit: usize) -> (Arc<Self>, flume::Receiver<String>) {
+            let (started, started_rx) = flume::unbounded();
+            let processor = Arc::new(Self {
+                limit,
+                gate: Arc::new(Semaphore::new(0)),
+                started,
+                resumed: Default::default(),
+                processed: Default::default(),
+            });
+            (processor, started_rx)
+        }
+    }
+
+    impl Offloading {
+        fn encode(input_ids: TokenIds, mm: MmData) -> Result<MmProcessOutput, MediaError> {
+            ExternalProcessor {
+                shape: vec![1],
+                offsets: vec![(1, 1)],
+            }
+            .process(input_ids, mm)
+        }
+    }
+
+    impl MmProcessor for Offloading {
+        fn process(&self, input_ids: TokenIds, mm: MmData) -> Result<MmProcessOutput, MediaError> {
+            self.processed
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            Self::encode(input_ids, mm)
+        }
+
+        fn offload_limit(&self) -> Option<usize> {
+            Some(self.limit)
+        }
+
+        fn offload(
+            &self,
+            request: OffloadRequest<'_>,
+        ) -> Result<Option<OffloadFuture>, MediaError> {
+            let rid = request.request.rid.to_owned();
+            match rid.as_str() {
+                "offload-panic" => panic!("offload panicked"),
+                "sync" => return Ok(None),
+                "refuse" => return Err(status_error(409, "refused")),
+                _ => {}
+            }
+            self.started.send(rid.clone()).unwrap();
+            let gate = self.gate.clone();
+            let cancellation = request.mm.cancellation.clone();
+            Ok(Some(Box::pin(async move {
+                match rid.as_str() {
+                    "status" => Err(status_error(409, "taken")),
+                    "panic" => panic!("offload future panicked"),
+                    "pending" => {
+                        gate.acquire().await.unwrap().forget();
+                        Ok(Box::new(rid) as Box<dyn Any + Send>)
+                    }
+                    "self-cancel" => {
+                        cancellation.cancel();
+                        Ok(Box::new(rid) as _)
+                    }
+                    _ => Ok(Box::new(rid) as _),
+                }
+            })))
+        }
+
+        fn process_offloaded(
+            &self,
+            input_ids: TokenIds,
+            mm: MmData,
+            offloaded: Box<dyn Any + Send>,
+        ) -> Result<MmProcessOutput, MediaError> {
+            let rid = *offloaded.downcast::<String>().unwrap();
+            self.resumed.lock().unwrap().push(rid);
+            Self::encode(input_ids, mm)
+        }
+    }
+
+    /// An offloading worker, on its own thread, over a one-thread runtime.
+    fn offloading_worker(
+        processor: Arc<Offloading>,
+    ) -> (
+        flume::Sender<Request>,
+        flume::Receiver<TmEvent>,
+        std::thread::JoinHandle<()>,
+        tokio::runtime::Runtime,
+    ) {
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(1)
+            .build()
+            .unwrap();
+        let lane = OffloadLane::new(runtime.handle().clone(), processor.limit);
+        let ctx = Arc::new(MmContext::with_processor(processor, false));
+        let (mm_tx, mm_rx) = flume::unbounded::<Request>();
+        let (tm_tx, tm_rx) = flume::unbounded::<TmEvent>();
+        let worker = std::thread::spawn(move || {
+            MmWorker::new(mm_rx, tm_tx, ctx, Default::default())
+                .offloading(lane)
+                .run()
+        });
+        (mm_tx, tm_rx, worker, runtime)
+    }
+
+    /// An `Encoding` request with media, and its cancellation.
+    fn offload_req(rid: &str) -> (Request, crate::message::request::MmCancellation) {
+        let mut req = encoding_req(rid, vec![1, 2]);
+        let mm = MmData::default();
+        let cancellation = mm.cancellation.clone();
+        let RequestKind::Generate(g) = &mut req.kind else {
+            unreachable!()
+        };
+        g.mm = Some(Box::new(mm));
+        (req, cancellation)
+    }
+
+    fn returned(tm_rx: &flume::Receiver<TmEvent>) -> Request {
+        let TmEvent::Encoded(req) = tm_rx.recv().unwrap() else {
+            panic!("expected Encoded");
+        };
+        req
+    }
+
+    /// An offloaded request comes back through `process_offloaded`, finished
+    /// like a processed one; a processor that offloads none processes in
+    /// place. A failed future keeps its media failure; a panic in the future
+    /// or in `offload` fails only its request. The worker exits once the mm
+    /// channel closes and the offloads in flight are back.
+    #[test]
+    fn offloaded_requests_finish_on_the_worker() {
+        use crate::utils::fsm::RequestState;
+
+        let (processor, _started) = Offloading::new(8);
+        let (mm_tx, tm_rx, worker, _runtime) = offloading_worker(processor.clone());
+        let rids = ["sync", "ok", "status", "panic", "offload-panic"];
+        for rid in rids {
+            mm_tx.send(offload_req(rid).0).unwrap();
+        }
+        drop(mm_tx);
+        worker.join().unwrap();
+        let mut states: BTreeMap<String, RequestState> = tm_rx
+            .try_iter()
+            .map(|event| {
+                let TmEvent::Encoded(req) = event else {
+                    panic!("expected Encoded");
+                };
+                if matches!(req.state, RequestState::PreSendValidating) {
+                    let RequestKind::Generate(g) = &req.kind else {
+                        panic!("generate")
+                    };
+                    assert!(find(&g.mm_buffers, "mm.meta").is_some(), "{}", req.rid);
+                }
+                (req.rid.as_str().to_owned(), req.state)
+            })
+            .collect();
+        assert_eq!(states.len(), rids.len());
+        assert!(matches!(
+            states.remove("sync"),
+            Some(RequestState::PreSendValidating)
+        ));
+        assert!(matches!(
+            states.remove("ok"),
+            Some(RequestState::PreSendValidating)
+        ));
+        assert!(matches!(
+            states.remove("status"),
+            Some(RequestState::Failed(Error::Encode(MediaError::Status(abort))))
+                if abort.status_code == Some(409)
+        ));
+        for rid in ["panic", "offload-panic"] {
+            assert!(
+                matches!(
+                    states.remove(rid),
+                    Some(RequestState::Failed(Error::Internal(_)))
+                ),
+                "{rid}"
+            );
+        }
+        assert_eq!(*processor.resumed.lock().unwrap(), ["ok"]);
+        assert_eq!(
+            processor
+                .processed
+                .load(std::sync::atomic::Ordering::SeqCst),
+            1,
+            "only `sync` runs `process`"
+        );
+    }
+
+    /// An `offload` that refuses its request fails it at once with its own
+    /// error, even with every offload slot taken: it holds no permit and
+    /// never reaches `process`.
+    #[test]
+    fn a_refused_offload_fails_at_once_without_a_permit() {
+        use crate::utils::fsm::RequestState;
+
+        let (processor, started) = Offloading::new(1);
+        let (mm_tx, tm_rx, worker, _runtime) = offloading_worker(processor.clone());
+        mm_tx.send(offload_req("pending").0).unwrap();
+        assert_eq!(started.recv().unwrap(), "pending");
+        mm_tx.send(offload_req("refuse").0).unwrap();
+        let refused = returned(&tm_rx);
+        assert_eq!(refused.rid.as_str(), "refuse");
+        assert!(
+            matches!(
+                &refused.state,
+                RequestState::Failed(Error::Encode(error)) if *error == status_error(409, "refused")
+            ),
+            "{:?}",
+            refused.state
+        );
+        assert_eq!(
+            processor
+                .processed
+                .load(std::sync::atomic::Ordering::SeqCst),
+            0
+        );
+
+        processor.gate.add_permits(1);
+        let pending = returned(&tm_rx);
+        assert_eq!(pending.rid.as_str(), "pending");
+        assert!(matches!(pending.state, RequestState::PreSendValidating));
+        // The pending offload's permit is the only one, and it is back.
+        mm_tx.send(offload_req("ok").0).unwrap();
+        assert_eq!(started.recv().unwrap(), "ok");
+        assert!(matches!(
+            returned(&tm_rx).state,
+            RequestState::PreSendValidating
+        ));
+        drop(mm_tx);
+        worker.join().unwrap();
+        assert_eq!(*processor.resumed.lock().unwrap(), ["pending", "ok"]);
+    }
+
+    /// Past the limit, a request fails as the mm queue being full; the
+    /// permit is back once the worker finished the request holding it. A
+    /// request cancelled while its future runs comes back at once, and one
+    /// cancelled once its future resolved is not processed. An offload in
+    /// flight when the mm channel closes still comes back.
+    #[test]
+    fn offloads_are_bounded_cancellable_and_drained() {
+        use crate::utils::fsm::RequestState;
+
+        let (processor, started) = Offloading::new(1);
+        let (mm_tx, tm_rx, worker, _runtime) = offloading_worker(processor.clone());
+        mm_tx.send(offload_req("pending").0).unwrap();
+        assert_eq!(started.recv().unwrap(), "pending");
+        mm_tx.send(offload_req("ok").0).unwrap();
+        assert_eq!(started.recv().unwrap(), "ok");
+        let full = returned(&tm_rx);
+        assert_eq!(full.rid.as_str(), "ok");
+        assert!(
+            matches!(
+                full.state,
+                RequestState::Failed(Error::QueueFull(QueueStage::Mm))
+            ),
+            "{:?}",
+            full.state
+        );
+        processor.gate.add_permits(1);
+        let pending = returned(&tm_rx);
+        assert!(matches!(pending.state, RequestState::PreSendValidating));
+
+        mm_tx.send(offload_req("ok").0).unwrap();
+        assert!(matches!(
+            returned(&tm_rx).state,
+            RequestState::PreSendValidating
+        ));
+
+        let (req, cancellation) = offload_req("pending");
+        mm_tx.send(req).unwrap();
+        assert_eq!(started.recv().unwrap(), "ok");
+        assert_eq!(started.recv().unwrap(), "pending");
+        cancellation.cancel();
+        assert!(matches!(
+            returned(&tm_rx).state,
+            RequestState::Failed(Error::Disconnected)
+        ));
+
+        mm_tx.send(offload_req("self-cancel").0).unwrap();
+        assert!(matches!(
+            returned(&tm_rx).state,
+            RequestState::Failed(Error::Disconnected)
+        ));
+
+        mm_tx.send(offload_req("pending").0).unwrap();
+        assert_eq!(started.recv().unwrap(), "self-cancel");
+        assert_eq!(started.recv().unwrap(), "pending");
+        drop(mm_tx);
+        processor.gate.add_permits(1);
+        worker.join().unwrap();
+        assert!(matches!(
+            returned(&tm_rx).state,
+            RequestState::PreSendValidating
+        ));
+        assert_eq!(
+            *processor.resumed.lock().unwrap(),
+            ["pending", "ok", "pending"]
         );
     }
 
