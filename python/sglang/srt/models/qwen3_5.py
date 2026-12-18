@@ -147,6 +147,7 @@ from sglang.srt.models.qwen2_moe import (
 # Models
 from sglang.srt.models.qwen3_vl import Qwen3VLForConditionalGeneration
 from sglang.srt.runtime_context import (
+    get_exec,
     get_forward,
     get_lora,
     get_model,
