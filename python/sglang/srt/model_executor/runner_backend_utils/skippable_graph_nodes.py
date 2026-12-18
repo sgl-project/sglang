@@ -67,7 +67,12 @@ class SkippableGraphNodes:
 
     @contextlib.contextmanager
     def region(self, group: str = DEFAULT) -> Iterator[bool]:
-        """Yield whether this region can be toggled on replay."""
+        """Yield whether this region can be toggled on replay.
+
+        Regions for different groups in one capture must be disjoint. Do not
+        nest or overlap them, even on different streams of the same graph, so
+        each node is controlled by at most one group.
+        """
         before = None
         if (
             self._capturing.get()
