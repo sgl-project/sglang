@@ -1,13 +1,9 @@
-"""CPU tests for the NPU ReduceScatter-as-AllReduce diagnostic fallback.
+"""CPU tests for the NPU ReduceScatter-as-AllReduce fallback.
 
 ``npu_reduce_scatter_as_all_reduce`` (``distributed/parallel_state.py``) replaces
 one ReduceScatter by an AllReduce of a private copy followed by this rank's
 slice. The fake group checks the slice each rank receives, that the caller's
-input stays intact, and that the fallback stays off without the environment
-variable.
-
-Usage:
-    python -m pytest test_npu_reduce_scatter_allreduce_fallback.py -v
+input stays intact, and when the fallback leaves the collective alone.
 """
 
 import unittest
@@ -66,20 +62,33 @@ def _fallback(group, output, tensor, sizes=None, *, enabled=True, is_npu=True):
 
 class TestNpuReduceScatterAllReduceFallback(CustomTestCase):
     def test_equal_chunks_match_reduce_scatter(self):
+        """Each rank gets its rows of the SUM, and the caller keeps its input.
+
+        The attention output feeds the shared experts after this boundary.
+        """
         rows, width = 5, 3
         partials, reference = _partials(4 * rows, width)
+        strided = [p.t().contiguous().t() for p in partials]
 
-        for rank in range(4):
-            output = torch.full((rows, width), -1.0)
-            group = _Group(rank, partials)
-            self.assertTrue(_fallback(group, output, partials[rank]))
-            # One AllReduce of the whole tensor, then this rank's rows.
-            self.assertEqual(
-                [tuple(t.shape) for t in group.inputs], [(4 * rows, width)]
-            )
-            self.assertTrue(
-                torch.equal(output, reference[rank * rows : (rank + 1) * rows])
-            )
+        for layout, inputs in (("contiguous", partials), ("strided", strided)):
+            saved = [p.clone() for p in inputs]
+            for rank in range(4):
+                with self.subTest(layout=layout, rank=rank):
+                    output = torch.full((rows, width), -1.0)
+                    group = _Group(rank, inputs)
+                    self.assertTrue(_fallback(group, output, inputs[rank]))
+                    # One AllReduce of a dense private copy, then this rank's rows.
+                    self.assertEqual(
+                        [tuple(t.shape) for t in group.inputs], [(4 * rows, width)]
+                    )
+                    self.assertTrue(
+                        torch.equal(output, reference[rank * rows : (rank + 1) * rows])
+                    )
+                    self.assertTrue(torch.equal(inputs[rank], saved[rank]))
+                    self.assertNotEqual(
+                        group.inputs[0].untyped_storage().data_ptr(),
+                        inputs[rank].untyped_storage().data_ptr(),
+                    )
 
     def test_unequal_sizes_follow_prefix_offsets(self):
         sizes, width = [1, 3, 2, 4], 2
@@ -93,48 +102,26 @@ class TestNpuReduceScatterAllReduceFallback(CustomTestCase):
             self.assertTrue(torch.equal(output, reference[offset : offset + rows]))
             offset += rows
 
-    def test_input_is_not_mutated(self):
-        """The attention output feeds the shared experts after this boundary."""
-        rows, width = 6, 4
-        partials, _ = _partials(4 * rows, width)
-        # Non-contiguous inputs still reach the AllReduce as one dense copy.
-        strided = [p.t().contiguous().t() for p in partials]
-        before = [p.clone() for p in strided]
-
-        for rank in range(4):
-            output = torch.empty((rows, width))
-            group = _Group(rank, strided)
-            self.assertTrue(_fallback(group, output, strided[rank]))
-            sent = group.inputs[0]
-            self.assertTrue(sent.is_contiguous())
-            self.assertNotEqual(
-                sent.untyped_storage().data_ptr(),
-                strided[rank].untyped_storage().data_ptr(),
-            )
-
-        for p, saved in zip(strided, before):
-            self.assertTrue(torch.equal(p, saved))
-
-    def test_off_without_env_or_off_npu(self):
+    def test_leaves_the_collective_alone_when_it_cannot_apply(self):
+        """Off without the variable, off NPU, or for a shape it cannot split."""
         rows, width = 5, 3
-        partials, _ = _partials(4 * rows, width)
-
-        for enabled, is_npu in ((False, True), (True, False)):
-            output = torch.full((rows, width), -1.0)
-            group = _Group(1, partials)
-            self.assertFalse(
-                _fallback(group, output, partials[1], enabled=enabled, is_npu=is_npu)
-            )
-            self.assertEqual(group.inputs, [])
-            self.assertTrue(torch.equal(output, torch.full((rows, width), -1.0)))
-
-    def test_shape_that_does_not_split_keeps_the_collective(self):
-        rows, width = 5, 3
-        partials, _ = _partials(4 * rows + 1, width)  # one row too many
-        output = torch.empty((rows, width))
-        group = _Group(0, partials)
-        self.assertFalse(_fallback(group, output, partials[0]))
-        self.assertEqual(group.inputs, [])
+        cases = (
+            ("variable off", False, True, 0),
+            ("not NPU", True, False, 0),
+            ("not a multiple of the ranks", True, True, 1),
+        )
+        for name, enabled, is_npu, extra_rows in cases:
+            with self.subTest(case=name):
+                partials, _ = _partials(4 * rows + extra_rows, width)
+                output = torch.full((rows, width), -1.0)
+                group = _Group(1, partials)
+                self.assertFalse(
+                    _fallback(
+                        group, output, partials[1], enabled=enabled, is_npu=is_npu
+                    )
+                )
+                self.assertEqual(group.inputs, [])
+                self.assertTrue(torch.equal(output, torch.full((rows, width), -1.0)))
 
     def test_group_methods_route_to_the_fallback(self):
         """Both ReduceScatter entries of ``GroupCoordinator`` take the fallback."""

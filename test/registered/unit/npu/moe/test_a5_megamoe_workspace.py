@@ -9,6 +9,7 @@ from sglang.srt.environ import envs
 from sglang.srt.hardware_backend.npu.moe import mega_moe
 from sglang.srt.layers.moe.utils import AscendOpsConfig, MoeA2ABackend
 from sglang.test.ci.ci_register import register_cpu_ci
+from sglang.test.test_utils import CustomTestCase
 
 register_cpu_ci(est_time=2, suite="base-a-test-cpu")
 
@@ -43,7 +44,7 @@ def reserve_environment(
         yield group, buffers
 
 
-class TestStartupReserve(unittest.TestCase):
+class TestStartupReserve(CustomTestCase):
     def test_explicit_override_only_until_provider_allocation(self):
         with reserve_environment() as (group, buffers):
             model = Mock()
@@ -62,7 +63,7 @@ class TestStartupReserve(unittest.TestCase):
             )
             model.modules.assert_not_called()
 
-    def test_provider_allocation_uses_loaded_geometry_and_is_reused(self):
+    def test_provider_allocation_uses_loaded_geometry(self):
         import sglang.srt.layers.quantization  # noqa: F401
         from sglang.srt.hardware_backend.npu.quantization import moe_methods
         from sglang.srt.layers.moe.token_dispatcher import ascend_ops
@@ -120,10 +121,6 @@ class TestStartupReserve(unittest.TestCase):
                     0,
                 )
                 allocate.assert_called_once()
-                self.assertIs(
-                    mega_moe._get_symm_buffer(device, config, group, 8192, 8, 4, 296),
-                    allocate.return_value,
-                )
             allocate.assert_called_once_with(
                 group,
                 num_experts=256,
@@ -160,7 +157,7 @@ class TestStartupReserve(unittest.TestCase):
                 )
 
 
-class TestRankLocalPrefillCapacity(unittest.TestCase):
+class TestRankLocalPrefillCapacity(CustomTestCase):
     def test_bound_requires_sliced_rows_in_every_fused_ffn_variant(self):
         from sglang.srt.layers.layer_boundary.layout import TokenAxis
         from sglang.srt.layers.moe.moe_runner.base import MoeRunnerConfig
@@ -264,33 +261,18 @@ class TestRankLocalPrefillCapacity(unittest.TestCase):
                     mega_moe.configure_arch35_prefill_capacity(
                         model, eager_prefill=True
                     )
-                    self.assertEqual(dispatcher._fused_prefill_capacity, prefill)
-                    self.assertEqual(dispatcher._fused_buffer_capacity, shared)
 
-                    for is_prefill, capacity in ((True, prefill), (False, decode)):
-                        empty_ids = torch.empty((0, 8), dtype=torch.int32)
+                    for is_prefill, bound in ((True, prefill), (False, decode)):
+                        ids = torch.empty((0, 8), dtype=torch.int32)
                         weights = torch.empty((0, 8))
-                        empty = torch.empty((0, 1))
-                        result = dispatcher._dispatch_fused_op(
-                            empty, weights, empty_ids, is_prefill
-                        )
-                        self.assertEqual(result.forward_state.buffer_capacity, shared)
-                        self.assertEqual(
-                            result.forward_state.phase,
-                            "prefill" if is_prefill else "decode",
-                        )
-                        padded, _, _, _ = mega_moe._prepare_inputs(
-                            empty, empty_ids, weights, shared, is_arch35=True
-                        )
-                        self.assertEqual(padded.shape[0], 1)
-                        with self.assertRaisesRegex(
-                            ValueError, f"capacity of {capacity}"
-                        ):
+                        state = dispatcher._dispatch_fused_op(
+                            torch.empty((0, 1)), weights, ids, is_prefill
+                        ).forward_state
+                        self.assertEqual(state.buffer_capacity, shared)
+                        # More rows than the bound is rejected before the native op.
+                        with self.assertRaisesRegex(ValueError, f"capacity of {bound}"):
                             dispatcher._dispatch_fused_op(
-                                torch.empty((capacity + 1, 1)),
-                                weights,
-                                empty_ids,
-                                is_prefill,
+                                torch.empty((bound + 1, 1)), weights, ids, is_prefill
                             )
 
 

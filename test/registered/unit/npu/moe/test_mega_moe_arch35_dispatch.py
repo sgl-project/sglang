@@ -7,11 +7,12 @@ import torch
 from sglang.srt.hardware_backend.npu.moe import mega_moe
 from sglang.srt.layers.moe.moe_runner.base import MoeRunnerConfig
 from sglang.test.ci.ci_register import register_cpu_ci
+from sglang.test.test_utils import CustomTestCase
 
 register_cpu_ci(est_time=2, suite="base-a-test-cpu")
 
 
-class TestArch35MegaMoEDispatch(unittest.TestCase):
+class TestArch35MegaMoEDispatch(CustomTestCase):
     @patch("sglang.srt.hardware_backend.npu.utils.is_npu_arch35", return_value=True)
     @patch(
         "sglang.srt.hardware_backend.npu.quantization.dtype_utils._get_float4_e2m1fn_x2_dtype",
