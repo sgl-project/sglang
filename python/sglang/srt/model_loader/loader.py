@@ -62,6 +62,7 @@ from sglang.srt.runtime_context import (
     get_parallel,
     get_server_args,
     get_spec,
+    is_pure_pd_decode,
 )
 from sglang.srt.utils import get_available_gpu_memory
 
@@ -375,11 +376,38 @@ def _initialize_model(
     return model
 
 
+_SHARDED_VISION_WEIGHT_PREFIXES = (
+    "vision_tower.",
+    "mm_projector.",
+    "visual.",
+    "thinker.visual.",
+    "thinker.audio_tower.",
+    "embed_vision.",
+    "audio_tower.",
+    "embed_audio.",
+    "vision.",
+    "aligner.",
+    "image_start",
+    "image_end",
+    "image_newline",
+    "vision_model.",
+    "vit_large_projector.",
+    "model.vision_tower.",
+    "model.multi_modal_projector.",
+    "vision_adapter.",
+    "vision_projection.",
+    "perception_emb_norm.",
+    "audio_tokenizer.",
+    "input_local_transformer.",
+    "speech_embeddings.",
+)
+
+
 def _should_skip_vision_weights(
     model_config: ModelConfig, state_dict: Dict[str, torch.Tensor]
 ) -> bool:
-    return model_config.is_lm_only and not any(
-        key.startswith("vision_tower.") for key in state_dict
+    return (model_config.is_lm_only or is_pure_pd_decode()) and not any(
+        key.startswith(_SHARDED_VISION_WEIGHT_PREFIXES) for key in state_dict
     )
 
 
@@ -1891,7 +1919,9 @@ class ShardedStateLoader(BaseModelLoader):
         for path in filepaths:
             with safe_open(path, framework="pt") as f:
                 for key in f.keys():  # noqa: SIM118
-                    if skip_vision_weights and key.startswith("vision_tower."):
+                    if skip_vision_weights and key.startswith(
+                        _SHARDED_VISION_WEIGHT_PREFIXES
+                    ):
                         continue
                     tensor = f.get_tensor(key)
                     if key in padded_weights and tensor.shape != state_dict[key].shape:
@@ -3782,7 +3812,7 @@ class RemoteModelLoader(BaseModelLoader):
         state_dict = ShardedStateLoader._filter_subtensors(model.state_dict())
         skip_vision_weights = _should_skip_vision_weights(model_config, state_dict)
         for key, tensor in weights_iterator:
-            if skip_vision_weights and key.startswith("vision_tower."):
+            if skip_vision_weights and key.startswith(_SHARDED_VISION_WEIGHT_PREFIXES):
                 continue
             # If loading with LoRA enabled, additional padding may
             # be added to certain parameters. We only load into a

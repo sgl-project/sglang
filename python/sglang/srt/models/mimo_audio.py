@@ -26,6 +26,7 @@ from transformers.models.qwen2.modeling_qwen2 import Qwen2Model
 
 from sglang.srt.layers.attention.vision import VisionAttention
 from sglang.srt.layers.quantization.base_config import QuantizationConfig
+from sglang.srt.managers.mm_utils import require_vision_tower
 from sglang.srt.runtime_context import (
     get_model,
     get_parallel,
@@ -1264,6 +1265,9 @@ class AudioEncoderMixin:
         Each item.feature is either a mel tensor or a list of mel tensors
         (long audio split into chunks).
         """
+        require_vision_tower(
+            getattr(self, "audio_tokenizer", None), type(self).__name__
+        )
         all_mels = []
         for item in items:
             f = item.feature
