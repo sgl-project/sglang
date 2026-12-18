@@ -699,6 +699,7 @@ class Req(ReqDllmMixin):
 
         # Per-request count of verification forward passes.
         self.spec_verify_ct = 0
+        self.spec_target_only_ct = 0
 
         # Per-request count of accepted draft tokens (excludes the bonus token).
         self.spec_num_correct_drafts = 0
@@ -1597,6 +1598,7 @@ class Req(ReqDllmMixin):
                 token_indices,
                 mamba_indices=self.kv.mamba_pool_idx,
                 req_pool_index=self.kv.req_pool_idx,
+                kv=self.kv,
             ),
             mamba_cpu=(
                 mamba_pool.get_cpu_copy(self.kv.mamba_pool_idx.unsqueeze(0))
