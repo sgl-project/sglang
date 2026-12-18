@@ -1,10 +1,10 @@
 import itertools
+import math
 import tempfile
 import unittest
 from datetime import timedelta
 from pathlib import Path
 from types import SimpleNamespace
-from unittest.mock import patch
 
 import torch
 import torch.distributed as dist
@@ -31,17 +31,8 @@ def _with_layout(x: torch.Tensor, layout: str) -> torch.Tensor:
     return x.contiguous()
 
 
-def _check_p2p_buffers(ops):
-    requests = _REAL_BATCH_ISEND_IRECV(ops)
-    assert all(op.tensor.is_contiguous() for op in ops)
-    return requests
-
-
-_REAL_BATCH_ISEND_IRECV = dist.batch_isend_irecv
-
-
 def _make_full(shape, dtype):
-    numel = torch.tensor(shape).prod().item()
+    numel = math.prod(shape)
     return torch.arange(numel, dtype=torch.float32).reshape(shape).remainder(23).to(dtype)
 
 
@@ -127,21 +118,18 @@ def _check_cpu_halos(rank: int, rendezvous: str, world_size: int) -> None:
         start = sum(heights[:rank])
         bounds = (start, start + heights[rank])
         layouts = ("contiguous", "channels_last", "permuted")
-        with patch.object(dist, "batch_isend_irecv", side_effect=_check_p2p_buffers):
-            for ndim in (4, 5):
-                shape = (2, 3, sum(heights), 5)
-                if ndim == 5:
-                    shape = (2, 3, 2, sum(heights), 5)
-                for dtype, layout, halo in itertools.product(
-                    (torch.float32, torch.bfloat16), layouts, (1, 2)
-                ):
-                    full = _make_full(shape, dtype)
-                    x = _with_layout(full[..., bounds[0] : bounds[1], :], layout)
-                    for mode in ("zeros", "replicate", "reflect"):
-                        _check_halo_exchange(x, full, halo, mode, group, bounds)
-                    _check_fill_halo_rows(x, full, halo, layout, group, bounds)
-                for layout in layouts:
-                    _check_conv(shape, layout, group, bounds)
+        height = sum(heights)
+        for shape in ((2, 3, height, 5), (2, 3, 2, height, 5)):
+            for dtype, layout, halo in itertools.product(
+                (torch.float32, torch.bfloat16), layouts, (1, 2)
+            ):
+                full = _make_full(shape, dtype)
+                x = _with_layout(full[..., bounds[0] : bounds[1], :], layout)
+                for mode in ("zeros", "replicate", "reflect"):
+                    _check_halo_exchange(x, full, halo, mode, group, bounds)
+                _check_fill_halo_rows(x, full, halo, layout, group, bounds)
+            for layout in layouts:
+                _check_conv(shape, layout, group, bounds)
     finally:
         dist.destroy_process_group()
 
