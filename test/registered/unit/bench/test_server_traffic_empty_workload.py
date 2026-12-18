@@ -33,22 +33,13 @@ class TestBenchServingEmptyWorkload(unittest.IsolatedAsyncioTestCase):
                 self.assertRaisesRegex(ValueError, f"No requests.*{dataset_name}"),
             ):
                 await server_traffic.benchmark(
-                    backend="sglang",
                     api_url="",
                     base_url="",
                     model_id="dummy",
                     tokenizer=tokenizer,
                     input_requests=requests,
-                    request_rate=float("inf"),
-                    max_concurrency=None,
-                    disable_tqdm=True,
-                    lora_names=[],
-                    lora_request_distribution=None,
-                    lora_zipf_alpha=None,
                     extra_request_body={},
-                    profile=False,
-                    warmup_requests=0,
-                    args=TrafficArgs(dataset_name=dataset_name),
+                    args=TrafficArgs(dataset_name=dataset_name, warmup_requests=0),
                 )
 
 
