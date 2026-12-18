@@ -108,9 +108,23 @@ def _launch_one_pass(
     return y
 
 
+_launch_one_pass_replayed = replay_launches(_launch_one_pass)
+
+
+def _launch_one_pass_cuda(
+    x: torch.Tensor, w: torch.Tensor, eps: float = 1e-6
+) -> torch.Tensor:
+    # Materialize non-contiguous views that the packed-head kernel does not accept
+    # (e.g. packed FP16 Q/K or padded batches) outside the replay boundary so the
+    # copy is not rejected by the recorder on every call.
+    if not x.is_contiguous() and not _is_packed_head_view(x):
+        x = x.contiguous()
+    return _launch_one_pass_replayed(x, w, eps)
+
+
 # Only NVIDIA uses launch replay. Other Triton platforms keep their normal runner.
 _triton_one_pass_rms_norm_cuda = register_custom_op(
-    replay_launches(_launch_one_pass) if is_cuda() else _launch_one_pass,
+    _launch_one_pass_cuda if is_cuda() else _launch_one_pass,
     op_name="triton_one_pass_rms_norm_cuda",
     fake_impl=_fake_one_pass,
 )

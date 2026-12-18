@@ -59,6 +59,10 @@ from sglang.kernels.ops.diffusion.norm.rmsnorm_cast_before_weight_bitexact impor
 from sglang.kernels.ops.diffusion.norm.rmsnorm_indexed_scale_bitexact import (
     rmsnorm_indexed_scale_bitexact,
 )
+from sglang.kernels.ops.diffusion.norm.rmsnorm_onepass_triton import (
+    _is_packed_head_view,
+    triton_one_pass_rms_norm,
+)
 from sglang.kernels.ops.diffusion.norm.rmsnorm_scale_shift_bitexact import (
     fused_rmsnorm_scale_shift_bitexact,
     fused_scale_residual_rmsnorm_scale_shift_bitexact,
@@ -80,6 +84,7 @@ from sglang.kernels.ops.diffusion.rope.rope_rotate_half_bitexact import (
 )
 from sglang.kernels.ops.diffusion.rope.rope_rotate_half_fp32 import (
     fused_rope_rotate_half_fp32,
+    prepare_rmsnorm_rope_rotate_half_fp32,
 )
 from sglang.kernels.ops.diffusion.routing.group_limited_topk_triton import (
     _group_limited_topk_cuda,
@@ -103,16 +108,26 @@ def _bf16(*shape):
     return torch.randn(*shape, device="cuda", dtype=torch.bfloat16)
 
 
+def _fp16(*shape):
+    return torch.randn(*shape, device="cuda", dtype=torch.float16)
+
+
 def _fp32(*shape):
     return torch.randn(*shape, device="cuda", dtype=torch.float32)
 
 
-def _qkv_slices(tokens, heads):
+def _qkv_slices(tokens, heads, dtype=torch.bfloat16):
     """q and k of a fused qkv projection: strided tokens, packed heads."""
-    qkv = _bf16(1, tokens, 3 * heads * 128)
+    qkv = torch.randn(1, tokens, 3 * heads * 128, device="cuda", dtype=dtype)
     q = qkv[..., : heads * 128].unflatten(-1, (heads, 128))
     k = qkv[..., heads * 128 : 2 * heads * 128].unflatten(-1, (heads, 128))
     return q, k
+
+
+def _rmsnorm_rope_rotate_half_fp32(q, k, wq, wk, cos, sin, eps):
+    launch = prepare_rmsnorm_rope_rotate_half_fp32(q, k, wq, wk, cos, sin, eps)
+    assert launch is not None
+    return launch()
 
 
 WRAPPERS = {
@@ -279,6 +294,30 @@ WRAPPERS = {
             _fp32(128, 128),
         ),
     ),
+    "rmsnorm_rope_rotate_half_fp32": lambda: (
+        _rmsnorm_rope_rotate_half_fp32,
+        (
+            _bf16(1, 128, 16, 128),
+            _bf16(1, 128, 16, 128),
+            _bf16(128),
+            _bf16(128),
+            _fp32(128, 128),
+            _fp32(128, 128),
+            EPS,
+        ),
+    ),
+    "triton_one_pass_rms_norm_dense": lambda: (
+        triton_one_pass_rms_norm,
+        (_bf16(1, 64, 16, 128), _bf16(128), EPS),
+    ),
+    "triton_one_pass_rms_norm_packed_bf16": lambda: (
+        triton_one_pass_rms_norm,
+        (_qkv_slices(64, 32)[0], _bf16(128), EPS),
+    ),
+    "triton_one_pass_rms_norm_packed_fp16": lambda: (
+        triton_one_pass_rms_norm,
+        (_qkv_slices(64, 32, dtype=torch.float16)[0], _fp16(128), EPS),
+    ),
     "flux3_video_qknorm_rope": lambda: (
         flux3_video_qknorm_rope_triton.flux3_video_qknorm_rope,
         (
@@ -297,6 +336,57 @@ def test_inference_plan_does_not_skip_grad_check():
     args[0].requires_grad_()
     with torch.enable_grad(), pytest.raises(ValueError):
         fn(*args)
+
+    _, fused_args = WRAPPERS["rmsnorm_rope_rotate_half_fp32"]()
+    with torch.no_grad():
+        assert prepare_rmsnorm_rope_rotate_half_fp32(*fused_args)() is not None
+    with torch.enable_grad():
+        assert prepare_rmsnorm_rope_rotate_half_fp32(*fused_args) is None
+
+
+@torch.no_grad()
+@pytest.mark.parametrize(
+    "case",
+    ["packed_fp16_q", "packed_fp16_k", "batch_padded_bf16"],
+)
+def test_one_pass_rmsnorm_noncontiguous_replays_after_contiguous(monkeypatch, case):
+    def make_inputs():
+        if case == "packed_fp16_q":
+            qkv = torch.randn(1, 64, 48 * 128, device="cuda", dtype=torch.float16)
+            x = qkv[..., : 32 * 128].reshape(1, 64, 32, 128)
+        elif case == "packed_fp16_k":
+            qkv = torch.randn(1, 64, 48 * 128, device="cuda", dtype=torch.float16)
+            x = qkv[..., 32 * 128 : 40 * 128].reshape(1, 64, 8, 128)
+        else:
+            qkv = torch.randn(2, 35, 48, 128, device="cuda", dtype=torch.bfloat16)
+            x = qkv[:, 1:34, 32:40]
+        assert not x.is_contiguous() and not _is_packed_head_view(x)
+        w = torch.randn(128, device="cuda", dtype=x.dtype)
+        return qkv, x, w
+
+    _, x0, w0 = make_inputs()
+    triton_one_pass_rms_norm(x0, w0, EPS)  # records contiguous launch plan
+
+    qkv, x, w = make_inputs()
+    expected = _normal_path(monkeypatch, triton_one_pass_rms_norm, (x, w, EPS))
+    contiguous_ref = triton_one_pass_rms_norm(x.contiguous(), w, EPS)
+    assert torch.equal(expected, contiguous_ref)
+
+    # Subsequent strided calls must replay without entering Triton JIT dispatch.
+    monkeypatch.setattr(JITFunction, "run", _no_jit)
+    actual = triton_one_pass_rms_norm(x, w, EPS)
+    assert actual.is_contiguous()
+    assert torch.equal(actual, expected)
+
+    # CUDA graph capture and replay must see updated values in the strided buffer.
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        captured = triton_one_pass_rms_norm(x, w, EPS)
+    qkv.copy_(torch.randn_like(qkv))
+    w.copy_(torch.randn_like(w))
+    graph.replay()
+    torch.cuda.synchronize()
+    assert torch.equal(captured, triton_one_pass_rms_norm(x.contiguous(), w, EPS))
 
 
 def _no_jit(self, *args, **kwargs):
