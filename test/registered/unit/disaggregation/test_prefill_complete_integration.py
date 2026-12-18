@@ -3,6 +3,7 @@
 import threading
 import time
 import unittest
+import weakref
 from collections import defaultdict, deque
 from concurrent.futures import ThreadPoolExecutor, TimeoutError
 from types import MethodType, SimpleNamespace
@@ -305,6 +306,22 @@ class TestAllocationIntegration(CustomTestCase):
         self.assertEqual(receiver.poll(), KVPoll.Failed)
         sender.clear()
         self.assertIsNone(self.prefill.deferred_bootstrap.rooms[1].owner)
+
+    def test_aborted_sender_does_not_hold_copied_indices_for_metrics(self):
+        """An aborted request can outlive its worker without ever reading metrics."""
+        sender = self.sender()
+        sender.init(4)
+        self.prefill.kv_shard_size = 2
+        self.prefill.disaggregation_mode = DisaggregationMode.PREFILL
+        self.prefill.update_status(1, KVPoll.WaitingForInput)
+        self.prefill.transfer_infos[1] = {}
+        self.prefill._queue_transfer_chunk = lambda chunk: None
+        pages = torch.arange(3, dtype=torch.int32)
+        ref = weakref.ref(pages)
+        sender.send(pages, indices_event=Mock())
+        del pages
+        sender.abort()
+        self.assertIsNone(ref())
 
     def test_fake_warmup_sender_never_registers_deferred_bootstrap(self):
         sender = FakeKVSender(self.prefill, "fake:0", 0)

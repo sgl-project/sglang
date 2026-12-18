@@ -110,6 +110,7 @@ from sglang.srt.disaggregation.utils import (
     build_transfer_entry_pairs,
     compute_mamba_state_slice_byte_blocks,
     draft_kv_ring_row_pairs,
+    filter_kv_indices_for_shard_rank,
     is_elided_entry,
     resolve_dcp_dst_entry_indices,
     should_send_replicated_state,
@@ -3519,6 +3520,19 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
                 if kv_chunk.indices_event is not None:
                     kv_chunk.indices_event.synchronize()
                     kv_chunk.indices_event = None
+                    if self.kv_shard_size > 1:
+                        # Count owned pages before the worker can publish success.
+                        kv_chunk.prefill_kv_indices, kv_chunk.index_slice = (
+                            filter_kv_indices_for_shard_rank(
+                                kv_indices=kv_chunk.prefill_kv_indices,
+                                index_slice=kv_chunk.index_slice,
+                                shard_rank=self.kv_shard_rank,
+                                shard_size=self.kv_shard_size,
+                            )
+                        )
+                        kv_chunk.send_record.filtered_kv_pages += len(
+                            kv_chunk.prefill_kv_indices
+                        )
                 if isinstance(kv_chunk.prefill_kv_indices, torch.Tensor):
                     kv_chunk.prefill_kv_indices = kv_chunk.prefill_kv_indices.numpy()
 
@@ -4498,6 +4512,7 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
 
 class MooncakeKVSender(CommonKVSender):
     supports_host_tensor_indices = True
+    filters_shard_indices_after_copy = True
 
     @mooncake_trace_func(MooncakeRequestStage.MOONCAKE_SEND)
     def send(

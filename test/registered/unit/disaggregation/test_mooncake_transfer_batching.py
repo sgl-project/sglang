@@ -12,6 +12,7 @@ import numpy as np
 import torch
 
 from sglang.srt.disaggregation.base.conn import KVPoll, StateType
+from sglang.srt.disaggregation.common.conn import SendRecord
 from sglang.srt.disaggregation.common.utils import (
     TransferKVChunk,
     contiguous_units,
@@ -938,7 +939,7 @@ class TestMooncakeEarlySend(CustomTestCase):
         for last in (False, True):
             with self.subTest(last=last):
                 ready = MagicMock()
-                manager = MagicMock()
+                manager = MagicMock(kv_shard_size=1)
                 sender = object.__new__(MooncakeKVSender)
                 vars(sender).update(
                     kv_mgr=manager,
@@ -948,7 +949,7 @@ class TestMooncakeEarlySend(CustomTestCase):
                     conclude_state=None,
                     _transfer_start_time=None,
                     _next_send_wait_event=ready,
-                    _prepare_send_indices=lambda ids, state: (
+                    _prepare_send_indices=lambda ids, state, filter_after_copy: (
                         ids,
                         slice(0, 1),
                         last,
@@ -1040,26 +1041,40 @@ class TestMooncakeEarlySend(CustomTestCase):
         manager.send_kvcache.assert_called_once()
 
     def test_worker_sends_indices_after_copy_completes(self):
-        manager, queue = self._worker(None)
-        chunk = queue.get_nowait()
-        host_indices = torch.full((1,), -1, dtype=torch.int32)
-        chunk.prefill_kv_indices = host_indices
-        chunk.indices_event = MagicMock()
-        chunk.indices_event.synchronize.side_effect = lambda: host_indices.fill_(7)
-        queue.get_nowait()  # Replace the stop sentinel after the updated chunk.
-        queue.put(chunk)
-        queue.put(None)
-        sent_indices = []
+        """Only copied page IDs determine shard ownership and peer offsets."""
+        for sharded, local_pages, destinations in (
+            (False, [3, 6, 9], [12, 13, 14]),
+            (True, [1, 4], [12, 14]),
+        ):
+            with self.subTest(sharded=sharded):
+                manager, queue = self._worker(None)
+                manager.kv_shard_rank = 1 if sharded else 0
+                manager.kv_shard_size = 2 if sharded else 1
+                manager.transfer_infos[1]["peer"].dst_kv_indices = np.arange(10, 15)
+                chunk = queue.get_nowait()
+                chunk.index_slice = slice(2, 5)
+                chunk.send_record = SendRecord()
+                pages = torch.full((3,), -1, dtype=torch.int32)
+                chunk.prefill_kv_indices = pages
+                chunk.indices_event = MagicMock()
+                chunk.indices_event.synchronize.side_effect = lambda: pages.copy_(
+                    torch.tensor([3, 6, 9])
+                )
+                queue.get_nowait()  # Replace the stop sentinel after the updated chunk.
+                queue.put(chunk)
+                queue.put(None)
 
-        def transfer(session, indices, *args, **kwargs):
-            self.assertIsInstance(indices, np.ndarray)
-            sent_indices.extend(indices.tolist())
-            return 0
+                MooncakeKVManager.transfer_worker(manager, queue, MagicMock())
 
-        manager.send_kvcache.side_effect = transfer
-        MooncakeKVManager.transfer_worker(manager, queue, MagicMock())
-
-        self.assertEqual(sent_indices, [7])
+                manager.send_kvcache.assert_called_once()
+                _, src, _, dst, *_ = manager.send_kvcache.call_args.args
+                self.assertIsInstance(src, np.ndarray)
+                np.testing.assert_array_equal(src, local_pages)
+                np.testing.assert_array_equal(dst, destinations)
+                self.assertEqual(
+                    chunk.send_record.filtered_kv_pages,
+                    len(local_pages) if sharded else 0,
+                )
 
     def test_abort_during_wait_prevents_transfer_and_releases_ack(self):
         ready = MagicMock()
