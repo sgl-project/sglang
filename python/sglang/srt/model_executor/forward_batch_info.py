@@ -66,6 +66,7 @@ from sglang.srt.model_executor.forward_batch_deepseek_mha_mixin import (
     ForwardBatchDeepSeekMHAMixin,
 )
 from sglang.srt.model_executor.forward_mode import CaptureHiddenMode, ForwardMode
+from sglang.srt.platforms import current_platform
 from sglang.srt.runtime_context import (
     get_disagg,
     get_exec,
@@ -1867,6 +1868,16 @@ class ForwardBatch(ForwardBatchDeepSeekMHAMixin):
         return positions.to(torch.int64).unsqueeze(0).repeat(3, 1)
 
     def _pad_tensor_to_size(self, tensor: torch.Tensor, size: int, *, value: int = 0):
+        padded = current_platform.get_padded_forward_input(
+            self, tensor, size, value=value
+        )
+        if padded is not None:
+            assert padded.shape[0] == size and padded.shape[1:] == tensor.shape[1:], (
+                f"{type(current_platform).__name__}.get_padded_forward_input "
+                f"returned shape {tuple(padded.shape)} for {size} rows of "
+                f"{tuple(tensor.shape)}"
+            )
+            return padded
         if value == 0:
             return torch.cat(
                 [tensor, tensor.new_zeros(size - tensor.shape[0], *tensor.shape[1:])],

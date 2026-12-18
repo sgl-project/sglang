@@ -25,6 +25,7 @@ if TYPE_CHECKING:
     from sglang.srt.layers.moe.expert_executor import MoeExpertExecutorContext
     from sglang.srt.layers.quantization.base_config import QuantizationConfig
     from sglang.srt.managers.io_struct import ProfileReq
+    from sglang.srt.model_executor.forward_batch_info import ForwardBatch
     from sglang.srt.model_executor.runner_backend.base_breakable_graph_backend import (
         BaseBreakableGraphBackend,
     )
@@ -262,6 +263,24 @@ class SRTPlatform(DeviceMixin):
         self,
     ) -> Optional[Callable[..., torch.Tensor]]:
         """Return a platform implementation for speculative KV-cache locations."""
+        return None
+
+    def get_padded_forward_input(
+        self,
+        forward_batch: ForwardBatch,
+        tensor: torch.Tensor,
+        size: int,
+        *,
+        value: int,
+    ) -> Optional[torch.Tensor]:
+        """Return ``tensor`` padded to ``size`` rows, or None for the default copy.
+
+        DP-attention padding pads each batch input to a row count shared by the
+        DP ranks. A platform that already holds the padded rows, filled with
+        ``value`` (for example in buffers its decode-input preparation writes),
+        can return them instead of letting core allocate and copy a padded
+        tensor.
+        """
         return None
 
     def get_speculative_worker_cls(self, algorithm: str) -> Optional[type]:
