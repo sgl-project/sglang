@@ -320,6 +320,9 @@ jobs:
           fi
 
           # Keep broker and worker output outside the checkout and public artifacts.
+          if [[ -n "${PPU_CI_PRIVATE_RESULTS_ROOT:-}" && "$PPU_CI_PRIVATE_RESULTS_ROOT" != *[[:cntrl:]]* ]]; then
+            printf '::add-mask::%s\n' "$PPU_CI_PRIVATE_RESULTS_ROOT"
+          fi
           log_dir=$(mktemp -d "$RUNNER_TEMP/ppu-cluster.XXXXXX")
           printf '::add-mask::%s\n' "$log_dir"
           printf 'log_dir=%s\n' "$log_dir" >> "$GITHUB_OUTPUT"
@@ -346,6 +349,7 @@ jobs:
         if: always() && steps.runtime.outputs.log_dir != ''
         env:
           LOG_DIR: ${{ steps.runtime.outputs.log_dir }}
+          PPU_CI_BOARD: ${{ matrix.board }}
         run: |
           # Only expose the source SHA and numeric counts, never raw cluster logs.
           out="$RUNNER_TEMP/ppu-artifacts"
@@ -356,6 +360,75 @@ jobs:
             sed -nE 's/^\[worker-0\] Test Summary: ([0-9]+\/[0-9]+) passed$/\1/p' "$log" \
               | sort -u | tee "$out/summary-counts.txt"
           done
+
+          # Optionally copy raw cluster logs to the runner-configured private results store.
+          if [[ -n "${PPU_CI_PRIVATE_RESULTS_ROOT:-}" ]]; then
+            if [[ "$PPU_CI_PRIVATE_RESULTS_ROOT" != *[[:cntrl:]]* ]]; then
+              printf '::add-mask::%s\n' "$PPU_CI_PRIVATE_RESULTS_ROOT"
+            fi
+            (
+              set -euo pipefail
+              umask 077
+              shopt -s nullglob
+              root="$PPU_CI_PRIVATE_RESULTS_ROOT"
+              case "$root" in
+                /*) ;;
+                *) exit 1 ;;
+              esac
+              case "$root" in
+                *[[:cntrl:]]*|*/.|*/..|*/./*|*/../*) exit 1 ;;
+              esac
+              while [[ "$root" == */ && "$root" != "/" ]]; do
+                root="${root%/}"
+              done
+              [[ "$root" != "/" && -d "$root" && ! -L "$root" && -d "$LOG_DIR" && ! -L "$LOG_DIR" ]] || exit 1
+              root_real=$(cd "$root" && pwd -P)
+              [[ "$root_real" != "/" ]] || exit 1
+              [[ -n "${RUNNER_TEMP:-}" && -d "$RUNNER_TEMP" && -n "${GITHUB_WORKSPACE:-}" && -d "$GITHUB_WORKSPACE" ]] || exit 1
+              for ephemeral in "$RUNNER_TEMP" "$GITHUB_WORKSPACE"; do
+                eph_real=$(cd "$ephemeral" && pwd -P)
+                case "$root_real" in
+                  "$eph_real"|"$eph_real"/*) exit 1 ;;
+                esac
+                case "$eph_real" in
+                  "$root_real"/*) exit 1 ;;
+                esac
+              done
+              [[ "${GITHUB_RUN_ID:-}" =~ ^[0-9]+$ && "${GITHUB_RUN_ATTEMPT:-}" =~ ^[0-9]+$ ]] || exit 1
+              [[ "${PPU_CI_BOARD:-}" =~ ^[A-Za-z0-9._-]+$ && "$PPU_CI_BOARD" != "." && "$PPU_CI_BOARD" != ".." ]] || exit 1
+              cur="$root_real"
+              for seg in sglang logs sglang "${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}" "$PPU_CI_BOARD"; do
+                cur="$cur/$seg"
+                [[ ! -L "$cur" ]] || exit 1
+                mkdir -m 0700 -- "$cur" 2>/dev/null || true
+                [[ -d "$cur" && ! -L "$cur" ]] || exit 1
+              done
+              for meta in source-sha.txt summary-counts.txt; do
+                [[ -f "$out/$meta" && ! -L "$out/$meta" ]] || continue
+                dst="$cur/$meta"
+                [[ ! -L "$dst" && ( ! -e "$dst" || -f "$dst" ) ]] || exit 1
+                cp -- "$out/$meta" "$dst"
+                chmod 0600 "$dst"
+              done
+              for sub in "$LOG_DIR"/*; do
+                [[ -d "$sub" && ! -L "$sub" ]] || continue
+                sub_name=$(basename -- "$sub")
+                [[ "$sub_name" =~ ^[A-Za-z0-9._-]+$ && "$sub_name" != "." && "$sub_name" != ".." ]] || continue
+                dst_sub="$cur/$sub_name"
+                [[ ! -L "$dst_sub" ]] || exit 1
+                mkdir -m 0700 -- "$dst_sub" 2>/dev/null || true
+                [[ -d "$dst_sub" && ! -L "$dst_sub" ]] || exit 1
+                for f in "$sub"/*.log; do
+                  [[ -f "$f" && ! -L "$f" ]] || continue
+                  base=$(basename -- "$f")
+                  dst="$dst_sub/$base"
+                  [[ ! -L "$dst" && ( ! -e "$dst" || -f "$dst" ) ]] || exit 1
+                  cp -- "$f" "$dst"
+                  chmod 0600 "$dst"
+                done
+              done
+            ) >/dev/null 2>&1 || echo '::warning::Private cluster log archival skipped or failed'
+          fi
 
       - name: Upload runtime diagnostics
         if: always()

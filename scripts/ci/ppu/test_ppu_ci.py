@@ -387,6 +387,165 @@ class TestPPUShellScripts(unittest.TestCase):
         )
         self.assertNotIn("PPU_CI_JIT_CACHE_CONTAINER_DIR", workflow)
         self.assertNotIn("/wl_nas/", workflow)
+        self.assertIn(
+            "printf '::add-mask::%s\\n' \"$PPU_CI_PRIVATE_RESULTS_ROOT\"", workflow
+        )
+        self.assertNotRegex(workflow, r"PPU_CI_PRIVATE_RESULTS_ROOT=.*GITHUB_ENV")
+
+    def test_collect_public_summary_and_private_log_archival(self):
+        workflow = (REPO / ".github/workflows/pr-test-ppu.yml").read_text()
+        step = workflow.split("      - name: Collect public test summary\n", 1)[1]
+        script = step.split("        run: |\n", 1)[1].split("\n      - name:", 1)[0]
+        sha = "b" * 40
+
+        def run_step(base: Path, extra_env: dict[str, str], setup_fn=None):
+            runner_temp = base / "runner-temp"
+            workspace = base / "workspace"
+            log_dir = runner_temp / "ppu-cluster.123456"
+            job_dir = log_dir / "ppu-job-1"
+            setup_dir = log_dir / "_setup"
+            for d in (workspace, job_dir, setup_dir):
+                d.mkdir(parents=True)
+            (setup_dir / "setup-123-1.log").write_text("private-setup-token\n")
+            (job_dir / "stage.log").write_text("private-stage-path\n")
+            (job_dir / "monitor.log").write_text(
+                "private-worker-ip-10.0.0.1\n[worker-0] Test Summary: 15/15 passed\n"
+            )
+            outside_secret = base / "outside-secret.log"
+            outside_secret.write_text("must-not-copy\n")
+            (job_dir / "linked.log").symlink_to(outside_secret)
+            if setup_fn is not None:
+                setup_fn(base, runner_temp, workspace, log_dir)
+            env = {
+                "PATH": os.environ.get("PATH", "/usr/bin:/bin"),
+                "RUNNER_TEMP": str(runner_temp),
+                "GITHUB_WORKSPACE": str(workspace),
+                "GITHUB_RUN_ID": "123",
+                "GITHUB_RUN_ATTEMPT": "1",
+                "PPU_CI_SOURCE_SHA": sha,
+                "PPU_CI_BOARD": "ZW-M890P",
+                "LOG_DIR": str(log_dir),
+                **extra_env,
+            }
+            res = subprocess.run(
+                ["bash", "-euo", "pipefail", "-c", script],
+                env=env,
+                capture_output=True,
+                text=True,
+                check=True,
+            )
+            pub_dir = runner_temp / "ppu-artifacts"
+            self.assertEqual(
+                sorted(p.name for p in pub_dir.iterdir()),
+                ["source-sha.txt", "summary-counts.txt"],
+            )
+            self.assertEqual((pub_dir / "source-sha.txt").read_text(), sha + "\n")
+            self.assertEqual((pub_dir / "summary-counts.txt").read_text(), "15/15\n")
+            return res
+
+        with tempfile.TemporaryDirectory() as tmp:
+            # 1) Unset private root: clean quiet success, public summary only.
+            res = run_step(Path(tmp) / "unset", {})
+            self.assertEqual(res.stdout, "15/15\n")
+            self.assertEqual(res.stderr, "")
+
+            # 2) Valid private root: masks path, archives logs with 0700/0600, skips symlinks.
+            valid_base = Path(tmp) / "valid"
+            private_root = valid_base / "private-results"
+            private_root.mkdir(parents=True)
+            res = run_step(
+                valid_base, {"PPU_CI_PRIVATE_RESULTS_ROOT": str(private_root)}
+            )
+            self.assertIn(f"::add-mask::{private_root}\n", res.stdout)
+            unmasked = res.stdout.replace(f"::add-mask::{private_root}\n", "")
+            self.assertEqual(unmasked, "15/15\n")
+            self.assertEqual(res.stderr, "")
+            for secret in (str(private_root), "private-worker-ip", "private-setup"):
+                self.assertNotIn(secret, unmasked + res.stderr)
+            archived = private_root / "sglang/logs/sglang/123-1/ZW-M890P"
+            self.assertEqual((archived / "source-sha.txt").read_text(), sha + "\n")
+            self.assertEqual((archived / "summary-counts.txt").read_text(), "15/15\n")
+            self.assertIn(
+                "private-worker-ip-10.0.0.1",
+                (archived / "ppu-job-1/monitor.log").read_text(),
+            )
+            self.assertIn(
+                "private-setup-token",
+                (archived / "_setup/setup-123-1.log").read_text(),
+            )
+            self.assertFalse((archived / "ppu-job-1/linked.log").exists())
+            self.assertEqual(archived.stat().st_mode & 0o777, 0o700)
+            self.assertEqual(
+                (archived / "ppu-job-1/monitor.log").stat().st_mode & 0o777, 0o600
+            )
+
+            # 3) Adversarial / invalid roots warn generically without failing or leaking.
+            for case in (
+                "relative",
+                "dotdot",
+                "symlink_root",
+                "symlink_root_trailing_slash",
+                "control_char",
+                "inside_runner_temp",
+                "inside_workspace",
+                "symlink_subdir",
+                "bad_board_dotdot",
+            ):
+                with self.subTest(case=case):
+                    cbase = Path(tmp) / f"bad-{case}"
+                    target = cbase / "escape-target"
+                    target.mkdir(parents=True)
+                    extra_case_env = {}
+                    if case == "relative":
+                        bad_root = "relative/results"
+                    elif case == "dotdot":
+                        bad_root = str(cbase / "a/../escape-target")
+                    elif case in ("symlink_root", "symlink_root_trailing_slash"):
+                        link = cbase / "linked-root"
+                        link.symlink_to(target, target_is_directory=True)
+                        bad_root = (
+                            f"{link}/"
+                            if case == "symlink_root_trailing_slash"
+                            else str(link)
+                        )
+                    elif case == "control_char":
+                        bad_root = f"{target}\n::error::injected"
+                    elif case == "inside_runner_temp":
+                        bad_root = str(cbase / "runner-temp/nested")
+                    elif case == "inside_workspace":
+                        bad_root = str(cbase / "workspace/nested")
+                    elif case == "bad_board_dotdot":
+                        real_root = cbase / "real-root"
+                        real_root.mkdir(parents=True)
+                        bad_root = str(real_root)
+                        extra_case_env["PPU_CI_BOARD"] = ".."
+                    else:
+                        real_root = cbase / "real-root"
+                        real_root.mkdir(parents=True)
+                        (real_root / "sglang").symlink_to(
+                            target, target_is_directory=True
+                        )
+                        bad_root = str(real_root)
+
+                    def prep(_b, rt, ws, _ld, _case=case):
+                        if _case == "inside_runner_temp":
+                            (rt / "nested").mkdir(parents=True)
+                        elif _case == "inside_workspace":
+                            (ws / "nested").mkdir(parents=True)
+
+                    res = run_step(
+                        cbase,
+                        {"PPU_CI_PRIVATE_RESULTS_ROOT": bad_root, **extra_case_env},
+                        setup_fn=prep,
+                    )
+                    unmasked = res.stdout.replace(f"::add-mask::{bad_root}\n", "")
+                    self.assertIn(
+                        "::warning::Private cluster log archival skipped or failed",
+                        unmasked,
+                    )
+                    self.assertNotIn(bad_root, unmasked + res.stderr)
+                    self.assertNotIn("::error::injected", res.stdout + res.stderr)
+                    self.assertEqual(list(target.iterdir()), [])
 
     def test_platform_regex(self):
         source = Path(__file__).with_name("build_and_test.sh").read_text()
@@ -410,10 +569,13 @@ class TestPPUShellScripts(unittest.TestCase):
             ': "${PPU_CI_HF_HUB_DIR:?}" "${PPU_CI_EVAL_CACHE:?}"',
             'export HF_HUB_CACHE="$PPU_CI_HF_HUB_DIR"',
             "--no-deps --no-build-isolation",
+            "'meteorjson>=3.13.0,<4'",
             '--wheel-dir "$wheel_dir" pytest',
             'python3 -m pip install --no-index --no-deps --force-reinstall "${wheels[@]}"',
             '"$artifacts/pip-freeze-after.txt"',
             'cat "$artifacts/platform-pins-after.txt"',
+            "import meteorjson",
+            "from sglang.srt.utils import is_sail",
             "import pytest",
         ):
             self.assertIn(snippet, build_script)
