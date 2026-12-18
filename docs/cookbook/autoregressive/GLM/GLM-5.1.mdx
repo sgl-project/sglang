@@ -30,11 +30,11 @@ This section provides deployment configurations optimized for different hardware
 
 **Interactive Command Generator**: Use the configuration selector below to automatically generate the appropriate deployment command for your hardware platform, quantization method, and capabilities. SGLang supports serving GLM-5.1 on NVIDIA H100, H200, B300, GB300, and AMD MI300X/MI325X/MI355X GPUs. For Ascend Atlas 800I A3 NPUs, see [Ascend NPU Deployment](#ascend-npu-deployment) below.
 
-import { GLM51Deployment } from '/src/snippets/autoregressive/glm-51-deployment.jsx'
+import { config as glm51Config } from "/src/snippets/configs/zai-org/glm-51.jsx";
 import { Deployment } from '/src/snippets/_deployment.jsx'
 import { config as ascendConfig } from '/src/snippets/configs/zai-org/glm-5.1-ascend.jsx'
 
-<GLM51Deployment />
+<Deployment config={glm51Config} />
 
 <Warning>
   All recipes here run the DSA indexer top-k on the default `--dsa-topk-backend sgl-kernel`. Other top-k backend choices have not been fully validated on GLM-5.1.
