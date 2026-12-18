@@ -3,6 +3,7 @@ routing, MXFP8 CuTe-DSL expert gates, SDSA backend gates, Mistral 5 sparse MQA
 rows, kernels and gates, and launch defaults."""
 
 import os
+import sys
 import unittest
 from types import SimpleNamespace
 from unittest.mock import patch
@@ -289,11 +290,32 @@ class TestSparseMqaRows(CustomTestCase):
 class TestSparseMqaKernels(CustomTestCase):
     def test_flashmla_when_installed_else_triton(self):
         for installed, kernels in ((True, "flashmla"), (False, "triton")):
-            with patch(
-                "sglang.kernels.ops.attention.flash_mla_interface.has_sparse_mqa",
-                return_value=installed,
+            with (
+                patch.object(torch.version, "hip", None),
+                patch.dict(
+                    sys.modules,
+                    {
+                        "sglang.kernels.ops.attention.flash_mla_interface": (
+                            SimpleNamespace(has_sparse_mqa=lambda: installed)
+                        ),
+                    },
+                ),
             ):
-                self.assertEqual(sparse_mqa_backend._select_kernels(), kernels)
+                self.assertEqual(
+                    sparse_mqa_backend._select_kernels(torch.device("cuda")), kernels
+                )
+
+    def test_rocm_selects_gfx950_only(self):
+        device = torch.device("cuda")
+        with (
+            patch.object(torch.version, "hip", "1.0"),
+            patch.object(torch.cuda, "get_device_properties") as props,
+        ):
+            props.return_value.gcnArchName = "gfx950:sramecc+:xnack-"
+            self.assertEqual(sparse_mqa_backend._select_kernels(device), "gfx950")
+            props.return_value.gcnArchName = "gfx942"
+            with self.assertRaisesRegex(NotImplementedError, "requires gfx950"):
+                sparse_mqa_backend._select_kernels(device)
 
 
 class TestCreateSparseMqaBackend(CustomTestCase):
