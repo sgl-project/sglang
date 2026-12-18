@@ -1023,7 +1023,7 @@ def _reduces_over_tp_group(layer) -> bool:
     _, tp_size = get_group_rank_size(layer.tp_group)
     if not (layer.reduce_results and tp_size > 1):
         return False
-    # Both of these reduce over the attn-TP group instead.
+    # These can select an attention subgroup for the reduction.
     if layer.use_decode_attn_tp or layer.use_dp_attention_reduce:
         return False
     # Equal size would do while attn_tp is a subgroup of tp, but comparing the
