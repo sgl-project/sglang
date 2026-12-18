@@ -168,6 +168,7 @@ pub fn select_chat_formatter(
                     formatter,
                     thinking: ThinkingTemplates::always(),
                     developer_errors: DeveloperErrors::default(),
+                    jinja: None,
                     compat_flatten_text_parts: false,
                     compat_flatten_tool_content: false,
                     response_template_parser: response_template,
@@ -377,6 +378,7 @@ fn deepseek_v32_compat(response_template: bool) -> ChatFormatter {
         formatter: PromptFormatter::OAI(Arc::new(DeepSeekV32Formatter::new_chat())),
         thinking: ThinkingTemplates::native(false, false),
         developer_errors: DeveloperErrors::default(),
+        jinja: None,
         compat_flatten_text_parts: false,
         compat_flatten_tool_content: false,
         response_template_parser: response_template,
@@ -399,6 +401,7 @@ fn native_fallback(
         // their thinking mode enabled.
         thinking: ThinkingTemplates::native(true, false),
         developer_errors: DeveloperErrors::default(),
+        jinja: None,
         compat_flatten_text_parts: false,
         compat_flatten_tool_content: false,
         response_template_parser: response_template,
@@ -648,14 +651,17 @@ mod tests {
         };
         assert!(matches!(
             select_chat_formatter(&options).0,
-            Some(ChatFormatter::HuggingFace { .. })
+            Some(ChatFormatter::HuggingFace { jinja: Some(_), .. })
         ));
 
         // On a non-Kimi checkpoint with its own HF Jinja template, `kimi_k3`
-        // downgrades to the checkpoint's HuggingFace compatibility formatter.
+        // declines strict rendering instead of emitting Kimi wire tags.
         options.tool_call_parser = Some("kimi_k3".into());
         let kimi_on_jinja = select_chat_formatter(&options).0.unwrap();
-        assert!(matches!(kimi_on_jinja, ChatFormatter::HuggingFace { .. }));
+        assert!(matches!(
+            kimi_on_jinja,
+            ChatFormatter::HuggingFace { jinja: None, .. }
+        ));
         let request = serde_json::json!({"messages": [{"role": "user", "content": "red"}]});
         assert!(matches!(
             kimi_on_jinja.render_request(request.clone(), &Default::default()),
@@ -680,7 +686,10 @@ mod tests {
 
         options.tool_call_parser = Some("deepseekv32".into());
         let formatter = select_chat_formatter(&options).0.unwrap();
-        assert!(matches!(formatter, ChatFormatter::HuggingFace { .. }));
+        assert!(matches!(
+            formatter,
+            ChatFormatter::HuggingFace { jinja: None, .. }
+        ));
         let ds_v32_prompt = formatter.render(&self::request()).unwrap();
         assert_ne!(
             ds_v32_prompt, "system:Be concise.user:Hello",
@@ -730,6 +739,10 @@ mod tests {
             .0
             .unwrap();
             std::fs::remove_dir_all(&dir).unwrap();
+            assert!(
+                matches!(formatter, ChatFormatter::HuggingFace { jinja: None, .. }),
+                "expected downgraded HuggingFace compat formatter for {model_type}"
+            );
             let body = serde_json::json!({
                 "model": "m",
                 "messages": [
@@ -776,7 +789,10 @@ mod tests {
         .0
         .unwrap();
         std::fs::remove_dir_all(&dir).unwrap();
-        assert!(matches!(inkling, ChatFormatter::HuggingFace { .. }));
+        assert!(matches!(
+            inkling,
+            ChatFormatter::HuggingFace { jinja: None, .. }
+        ));
         let inkling_prompt = inkling.render(&request()).unwrap();
         assert_ne!(
             inkling_prompt, "Be concise.Hello",
@@ -823,6 +839,10 @@ mod tests {
             })
             .0
             .unwrap();
+            assert!(
+                matches!(formatter, ChatFormatter::HuggingFace { jinja: Some(_), .. }),
+                "expected Jinja formatter for {parser}"
+            );
             let args = crate::TemplateArgs::new(&body, &none);
             match formatter.render_template(&typed, &args) {
                 Err(TemplateError::NeedsRenderFallback { ref message })
@@ -1962,7 +1982,7 @@ mod tests {
             assert!(error.is_none(), "{parser}: {error:?}");
             let formatter = formatter.unwrap();
             assert!(
-                matches!(formatter, ChatFormatter::HuggingFace { .. }),
+                matches!(formatter, ChatFormatter::HuggingFace { jinja: None, .. }),
                 "{parser}: expected downgraded HuggingFace compat formatter"
             );
             assert!(

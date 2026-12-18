@@ -16,8 +16,8 @@ use super::legacy::{
 };
 use super::thinking::ThinkingTemplates;
 use super::{
-    ChatFormatter, TemplateError, is_beam, is_glm53, is_minimax_m3, is_qwen38, is_step3p5,
-    preserve_messages, prints_arguments_as_xml, takes_content_parts,
+    ChatFormatter, JinjaTemplate, TemplateError, is_beam, is_glm53, is_minimax_m3, is_qwen38,
+    is_step3p5, preserve_messages, prints_arguments_as_xml, takes_content_parts,
 };
 use crate::model_files::CheckpointChatTemplates;
 
@@ -447,7 +447,7 @@ impl ChatFormatter {
         let glm53 = chat_template.is_some_and(is_glm53);
         let minimax_m3 = model_type.map_or_else(
             || chat_template.is_some_and(is_minimax_m3),
-            |model_type| model_type == "minimax_m3_vl",
+            |model_type| model_type.eq_ignore_ascii_case("minimax_m3_vl"),
         );
         let qwen38 = chat_template.is_some_and(is_qwen38);
         let step3p5 = chat_template.is_some_and(is_step3p5);
@@ -460,6 +460,8 @@ impl ChatFormatter {
         };
         let qwen38_content_parts = qwen38 && chat_template.is_some_and(takes_content_parts);
         let thinking = ThinkingTemplates::from_config(&config);
+        let unported_jinja =
+            chat_template.is_some_and(super::thinking::needs_unported_jinja_normalizer);
         let message_context = if !preserve_model_context {
             String::new()
         } else if glm53 {
@@ -470,8 +472,10 @@ impl ChatFormatter {
             preserve_messages(&mut config, "__sglang_step3p5_messages")
         } else if !qwen38 && beam {
             preserve_messages(&mut config, "__sglang_beam_messages")
-        } else {
+        } else if qwen38 || unported_jinja {
             String::new()
+        } else {
+            super::models::preserve_jinja_context(&mut config)
         };
         let template = ChatTemplate::deserialize(&config)
             .map_err(|source| TemplateError::Config { source })?;
@@ -487,21 +491,23 @@ impl ChatFormatter {
             message: error.to_string(),
         })?;
         let formatter = PromptFormatter::OAI(Arc::new(WholePrompt(formatter)));
-        let make_hf = || {
+        let make_hf = |jinja: Option<JinjaTemplate>| {
             let developer_errors = DeveloperErrors::probe(&config, &formatter);
             let hooks = super::models::ModelReasoningHooks::from_model_type(model_type);
+            let is_compat = jinja.is_none();
             Self::HuggingFace {
                 formatter: formatter.clone(),
                 thinking,
                 developer_errors,
-                compat_flatten_text_parts: content_parts == Some(false),
-                compat_flatten_tool_content: hooks.flattens_tool_content(),
+                jinja,
+                compat_flatten_text_parts: is_compat && content_parts == Some(false),
+                compat_flatten_tool_content: is_compat && hooks.flattens_tool_content(),
                 response_template_parser: false,
                 model_hooks: hooks,
             }
         };
         Ok(if !preserve_model_context {
-            make_hf()
+            make_hf(None)
         } else if glm53 {
             Self::Glm53 {
                 formatter,
@@ -539,7 +545,9 @@ impl ChatFormatter {
                 response_template_parser: false,
             }
         } else {
-            make_hf()
+            let jinja = (!unported_jinja)
+                .then(|| JinjaTemplate::new(&config, message_context, content_parts, model_type));
+            make_hf(jinja)
         })
     }
 }

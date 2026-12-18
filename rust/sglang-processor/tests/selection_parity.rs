@@ -43,16 +43,17 @@ fn encode_rendered(
     defaults: &HashMap<String, Value>,
     tokenizer: &DynamoTokenizer,
 ) -> Vec<i32> {
-    let (prompt, continuation) = if matches!(formatter, ChatFormatter::HuggingFace { .. }) {
-        formatter
-            .render_template(
-                &typed_request(request),
-                &TemplateArgs::new(request, defaults),
-            )
-            .unwrap()
-    } else {
-        formatter.render_request(request.clone(), defaults).unwrap()
-    };
+    let (prompt, continuation) =
+        if matches!(formatter, ChatFormatter::HuggingFace { jinja: None, .. }) {
+            formatter
+                .render_template(
+                    &typed_request(request),
+                    &TemplateArgs::new(request, defaults),
+                )
+                .unwrap()
+        } else {
+            formatter.render_request(request.clone(), defaults).unwrap()
+        };
     let segments = prompt
         .encode_segments()
         .unwrap_or_else(|| vec![EncodeSegment::new(prompt.as_str(), true)]);

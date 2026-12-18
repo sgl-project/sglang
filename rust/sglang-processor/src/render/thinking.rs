@@ -142,6 +142,17 @@ fn is_qwen4_template(template: &str) -> bool {
         && template.contains("<parameter=")
 }
 
+/// Templates whose effort/kwargs normalization is owned by Python-side rules
+/// that generic `JinjaTemplate` does not yet replicate; decline to fallback.
+pub(super) fn needs_unported_jinja_normalizer(template: &str) -> bool {
+    is_qwen4_template(template)
+        || (template.contains("reasoning_effort") && template.contains("[THINK]"))
+        || (template.contains("reasoning_effort")
+            && template.contains("reasoning_mode_token")
+            && template.contains("no_think"))
+        || (template.contains("low_effort") && template.contains("truncate_history_thinking"))
+}
+
 /// Evaluate `parser/template_detection.py::REASONING_MODE_RULES` in exact rule order.
 fn detect_reasoning_mode(template: &str) -> ThinkingPolicy {
     if let Some(policy) = fixed_checkpoint_policy(template) {

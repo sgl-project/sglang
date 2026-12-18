@@ -142,7 +142,7 @@ fn check_case(
         (formatter.render_request_with_media(request.clone(), &defaults))
             .map(|rendered| (rendered.prompt, rendered.prefix, Some(rendered.media)))
             .map_err(classify)
-    } else if matches!(formatter, ChatFormatter::HuggingFace { .. }) {
+    } else if matches!(formatter, ChatFormatter::HuggingFace { jinja: None, .. }) {
         typed_fallback()
     } else {
         match formatter.render_request(request.clone(), &defaults) {
