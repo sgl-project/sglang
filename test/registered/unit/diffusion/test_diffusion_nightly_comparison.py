@@ -1,13 +1,18 @@
 import importlib.util
 import io
 import json
+import sys
 from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
 from PIL import Image
 
-REPO_ROOT = Path(__file__).resolve().parents[5]
+from sglang.test.ci.ci_register import register_cpu_ci
+
+register_cpu_ci(est_time=5, suite="base-a-test-cpu")
+
+REPO_ROOT = Path(__file__).resolve().parents[4]
 
 
 def _load_script(name: str, relative_path: str):
@@ -612,3 +617,7 @@ def test_bench_helper_denoise_stage_aggregation_excludes_setup_stages(tmp_path):
         encoding="utf-8",
     )
     assert bench_helper._parse_perf_dump(setup_only_dump)["denoise_latency_s"] is None
+
+
+if __name__ == "__main__":
+    sys.exit(pytest.main([__file__]))
