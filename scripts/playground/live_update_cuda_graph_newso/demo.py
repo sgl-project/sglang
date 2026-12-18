@@ -65,6 +65,13 @@ def main():
         disable_flashinfer_autotune=True,
         **json.loads(args.engine_kwargs),
     )
+    try:
+        run_demo(llm, args, shapes, prebuild_s)
+    finally:
+        llm.shutdown()
+
+
+def run_demo(llm, args, shapes, prebuild_s):
     log, step = {}, [0]
 
     def rpc(name, **kw):
@@ -101,6 +108,10 @@ def main():
         )
 
     def gen():
+        # Match the cold baseline even after a repeated call or a failed update.
+        result = llm.flush_cache()
+        if not result.success:
+            raise RuntimeError(result.message or "Cache flush failed before generation")
         return [
             o["text"]
             for o in llm.generate(PROMPTS, {"temperature": 0, "max_new_tokens": 32})
@@ -183,7 +194,6 @@ def main():
         r["released"] and r["result"]["mapped_after"] == []
     )
     checks["final equals base"] = same(base, gen())
-    llm.shutdown()
 
     log["checks"], log["timeline"] = checks, timeline
     with open(os.path.join(args.out_dir, "summary.json"), "w") as f:

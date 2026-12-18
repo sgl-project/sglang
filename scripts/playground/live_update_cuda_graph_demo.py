@@ -60,6 +60,10 @@ def run_demo(llm, args):
     log = {}
 
     def generate():
+        # Match the cold baseline even after a repeated call or a failed update.
+        result = llm.flush_cache()
+        if not result.success:
+            raise RuntimeError(result.message or "Cache flush failed before generation")
         return [
             o["text"]
             for o in llm.generate(PROMPTS, {"temperature": 0, "max_new_tokens": 32})
