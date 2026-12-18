@@ -82,6 +82,20 @@ def resolve_cp_tp_group_sharing(server_args: Any, model: Any) -> None:
             raise ValueError(
                 "CP/TP group sharing only supports DFLASH or native MTP with top-k 1."
             )
+    aux_capture = getattr(cfg, "aux_hidden_state_capture", None)
+    if aux_capture is not None:
+        if (
+            arch
+            not in (
+                "KimiK31ForConditionalGeneration",
+                "Glm5NextForConditionalGeneration",
+            )
+            or aux_capture.upper() != "DFLASH"
+        ):
+            raise ValueError(
+                "--enable-return-aux-hidden-states with CP-TP group sharing "
+                "only supports Kimi-K3.1 and GLM-5.3-Flash DFLASH."
+            )
 
     unsupported = {
         "enable-dsa-cache-layer-split": cfg.enable_dsa_cache_layer_split
