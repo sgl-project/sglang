@@ -91,6 +91,26 @@ def test_dequantize(
         torch.testing.assert_close(output, ref_output, atol=1e-2, rtol=4e-2)
 
 
+@pytest.mark.parametrize(
+    "quant_type,nbytes,ncols",
+    [
+        (GGMLQuantizationType.F32, 64, 16),
+        (GGMLQuantizationType.F16, 32, 16),
+        (GGMLQuantizationType.BF16, 32, 16),
+        (GGMLQuantizationType.Q8_1, 40, 32),
+    ],
+)
+@torch.inference_mode()
+def test_dequantize_unsupported_type_raises(
+    quant_type: GGMLQuantizationType, nbytes: int, ncols: int
+):
+    # Regression test for #57676: ggml_get_to_cuda returns nullptr for
+    # these types, so ggml_dequantize must raise instead of segfaulting.
+    weight = torch.zeros((8, nbytes), dtype=torch.uint8, device="cuda")
+    with pytest.raises(RuntimeError, match="Unsupported GGUF quantization type"):
+        ggml_dequantize(weight, quant_type, 8, ncols, torch.float16)
+
+
 @pytest.mark.parametrize("hidden_size", HIDDEN_SIZES)
 @pytest.mark.parametrize("dtype", DTYPES)
 @pytest.mark.parametrize("quant_type", QUANT_TYPES)
