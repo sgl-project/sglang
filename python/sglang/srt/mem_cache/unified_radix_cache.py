@@ -80,6 +80,7 @@ from sglang.srt.mem_cache.hybrid_cache.hybrid_cache_controller import (
     HybridCacheController,
     PPPrefetchDecision,
     PrefetchOperation,
+    prefetch_hit_vector,
 )
 from sglang.srt.mem_cache.kv.alloc.demand import KVDemand
 from sglang.srt.mem_cache.kv.alloc.id_space import IdSpaceKind
@@ -3303,23 +3304,94 @@ class UnifiedRadixCache(BasePrefixCache):
         if len(prefetch_key) < self.prefetch_threshold:
             return 0
 
+        # Decode can skip the next lookup with assume_stored. Require every
+        # state pool and sidecar the subsequent read will actually request.
+        _, aux_xfers = self._build_prefetch_transfers(
+            last_host_node_id,
+            prefetch_key,
+            last_hash,
+            matched_prefix_tokens=matched_prefix_tokens,
+            media_identity=media_identity,
+        )
         operation = PrefetchOperation(
             CacheRequestHandle("__storage_hit_query__", 0),
             prefetch_key,
             last_hash,
             prefix_keys,
+            pool_transfers=aux_xfers or None,
             storage_read_metadata=self._storage_read_metadata(
                 kv_hints, prefetch_key, matched_prefix_tokens, last_hash, media_identity
             ),
         )
         _, storage_hit_count = self.cache_controller._storage_hit_query(operation)
-        storage_hit_count_tensor = torch.tensor(storage_hit_count, dtype=torch.int)
-        self._all_reduce_attn_groups(
-            storage_hit_count_tensor, torch.distributed.ReduceOp.MIN
+        hits = prefetch_hit_vector(operation, storage_hit_count, self.page_size)
+        reduced = torch.tensor(hits, dtype=torch.int)
+        self._all_reduce_attn_groups(reduced, torch.distributed.ReduceOp.MIN)
+        if len(hits) > 1:
+            pages = max(i for i, present in enumerate(reduced.tolist()) if present)
+            self.cache_controller._lease_agreed_prefix(operation=operation, pages=pages)
+            return pages * self.page_size
+        return reduced.item() // self.page_size * self.page_size
+
+    def _build_prefetch_transfers(
+        self,
+        last_host_node_id: NodeId,
+        prefetch_key: RadixKey,
+        last_hash: Optional[str],
+        *,
+        matched_prefix_tokens: Optional[list[int]],
+        media_identity: MediaPrefixIdentity,
+    ) -> tuple[dict[ComponentType, list[PoolTransfer]], list[PoolTransfer]]:
+        """Describe storage dependencies without reserving host pages."""
+        comp_xfers: dict[ComponentType, list[PoolTransfer]] = {}
+        for ct in self.tree_components:
+            if ct == BASE_COMPONENT_TYPE:
+                continue
+            # Size the component's staging now; it is allocated at hit time,
+            # next to the KV staging, so the query holds no host memory.
+            prep = self.components[ct].prepare_prefetch(
+                last_host_node_id, prefetch_tokens=len(prefetch_key)
+            )
+            if prep.staging_tokens == 0:
+                continue
+            transfers = self.tree_core.build_hicache_transfers(
+                ct,
+                last_host_node_id,
+                CacheTransferPhase.PREFETCH,
+                token_ids=prefetch_key.token_ids,
+                prefetch_tokens=len(prefetch_key),
+                staging_tokens=prep.staging_tokens,
+                last_hash=last_hash,
+            )
+            if transfers:
+                comp_xfers[ct] = transfers
+        if (
+            self.host_memory_mode == "buffer_only"
+            and self.slot_id(TREE_TOKEN) is not None
+        ):
+            transfers = self.component_of(TREE_TOKEN).build_hicache_transfers(
+                None,
+                CacheTransferPhase.PREFETCH,
+                prefix_key=RadixKey(
+                    array("q", matched_prefix_tokens or ()),
+                    extra_key=prefetch_key.extra_key,
+                    is_bigram=self.tree_core.is_eagle,
+                    cache_salt=prefetch_key.cache_salt,
+                    media_identity=media_identity.slice(
+                        0, len(matched_prefix_tokens or ())
+                    ),
+                ),
+            )
+            if transfers:
+                comp_xfers[self.slot_id(TREE_TOKEN)] = transfers
+        kv_xfer = PoolTransfer(name=PoolName.KV, host_indices=None)
+        sidecar_xfers = self._build_sidecar_transfers(
+            CacheTransferPhase.PREFETCH, kv_xfer, comp_xfers
         )
-        storage_hit_count = storage_hit_count_tensor.item()
-        storage_hit_count -= storage_hit_count % self.page_size
-        return storage_hit_count
+
+        aux_xfers = [x for xfers in comp_xfers.values() for x in xfers]
+        aux_xfers.extend(sidecar_xfers)
+        return comp_xfers, aux_xfers
 
     @rank_consensus(same_params=["request.rid", "len(new_input_tokens)"])
     def prefetch_from_storage(
@@ -3419,49 +3491,13 @@ class UnifiedRadixCache(BasePrefixCache):
             if buffer_mode
             else self.inc_host_lock_ref(last_host_node_id).to_dec_params()
         )
-        comp_xfers: dict[ComponentType, list[PoolTransfer]] = {}
-        for ct in self.tree_components:
-            if ct == BASE_COMPONENT_TYPE:
-                continue
-            # Size the component's staging now; it is allocated at hit time,
-            # next to the KV staging, so the query holds no host memory.
-            prep = self.components[ct].prepare_prefetch(
-                last_host_node_id, prefetch_tokens=len(prefetch_key)
-            )
-            if prep.staging_tokens == 0:
-                continue
-            transfers = self.tree_core.build_hicache_transfers(
-                ct,
-                last_host_node_id,
-                CacheTransferPhase.PREFETCH,
-                token_ids=prefetch_key.token_ids,
-                prefetch_tokens=len(prefetch_key),
-                staging_tokens=prep.staging_tokens,
-                last_hash=last_hash,
-            )
-            if transfers:
-                comp_xfers[ct] = transfers
-        if buffer_mode and self.slot_id(TREE_TOKEN) is not None:
-            transfers = self.component_of(TREE_TOKEN).build_hicache_transfers(
-                None,
-                CacheTransferPhase.PREFETCH,
-                prefix_key=RadixKey(
-                    array("q", matched_prefix_tokens or ()),
-                    extra_key=extra_key,
-                    is_bigram=self.tree_core.is_eagle,
-                    cache_salt=cache_salt,
-                    media_identity=media_identity.slice(0, storage_start),
-                ),
-            )
-            if transfers:
-                comp_xfers[self.slot_id(TREE_TOKEN)] = transfers
-        kv_xfer = PoolTransfer(name=PoolName.KV, host_indices=None)
-        sidecar_xfers = self._build_sidecar_transfers(
-            CacheTransferPhase.PREFETCH, kv_xfer, comp_xfers
+        comp_xfers, aux_xfers = self._build_prefetch_transfers(
+            last_host_node_id,
+            prefetch_key,
+            last_hash,
+            matched_prefix_tokens=matched_prefix_tokens,
+            media_identity=media_identity,
         )
-
-        aux_xfers = [x for xfers in comp_xfers.values() for x in xfers]
-        aux_xfers.extend(sidecar_xfers)
         # Built after the hit query, from its hit page keys; passed only when
         # this shard publishes, keeping every other call shape.
         event_kwargs = {}
