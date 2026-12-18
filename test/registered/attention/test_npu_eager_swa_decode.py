@@ -1,4 +1,4 @@
-"""Numerical regression for A3 eager sliding-window decode with paged KV."""
+"""Numerical regression for Ascend eager sliding-window decode with paged KV."""
 
 import unittest
 from types import SimpleNamespace
@@ -9,15 +9,11 @@ from sglang.test.ci.ci_register import register_npu_ci
 from sglang.test.test_utils import CustomTestCase
 
 register_npu_ci(est_time=30, suite="nightly-test-1-npu-a3", nightly=True)
+register_npu_ci(est_time=30, suite="nightly-acc-test-4-npu-a5", nightly=True)
 
 
 class TestEagerSwaDecode(CustomTestCase):
     def test_paged_window_boundaries(self):
-        from sglang.srt.hardware_backend.npu.utils import is_npu_arch22
-
-        if not is_npu_arch22():
-            self.skipTest("This regression targets Ascend A2/A3")
-
         for lengths in ([127, 512], [513], [511, 513, 2049]):
             with self.subTest(lengths=lengths):
                 self._check_decode(lengths)

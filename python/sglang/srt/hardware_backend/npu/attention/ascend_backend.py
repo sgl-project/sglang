@@ -53,7 +53,7 @@ from sglang.srt.hardware_backend.npu.sparsity_driven_kv_offload.config import (
     get_sparse_kv_offload_mode,
     get_sparsity_driven_kv_offload_sparse_context_len,
 )
-from sglang.srt.hardware_backend.npu.utils import is_npu_arch22, is_npu_arch35
+from sglang.srt.hardware_backend.npu.utils import is_npu_arch35
 from sglang.srt.layers.attention.base_attn_backend import AttentionBackend
 from sglang.srt.layers.attention.dsa.dsa_token_shard import (
     dsa_token_shard_cumulative_key_lens,
@@ -4771,22 +4771,23 @@ class AscendAttnBackend(AttentionBackend):
                     block_size = self.page_size
 
                     pre_tokens = layer.sliding_window_size
-                    # A model window getter may already exclude the query token.
-                    if sinks is None and (
-                        pre_tokens != self.sliding_window_size
-                        or pre_tokens + 1 != self.configured_sliding_window_size
-                    ):
-                        pre_tokens -= 1
+                    if sinks is None:
+                        # A model window getter may already exclude the query token.
+                        if (
+                            pre_tokens != self.sliding_window_size
+                            or pre_tokens + 1 != self.configured_sliding_window_size
+                        ):
+                            pre_tokens -= 1
 
-                    use_swa_mask = layer.sliding_window_size != -1
-                    use_tnd = False
-                    if sinks is None and is_npu_arch22():
-                        # Single-query BSND reads the compressed band mask as
-                        # dense. Keep BSND only when all pages fit the window.
+                        # Single-query BSND can read the band mask as dense.
+                        # Skip masking when all pages fit inside the window.
                         use_swa_mask = (
                             block_tables.shape[1] * block_size > pre_tokens + 1
                         )
                         use_tnd = use_swa_mask
+                    else:
+                        use_swa_mask = pre_tokens != -1
+                        use_tnd = False
 
                     batch_size = len(self.forward_metadata.seq_lens)
                     if use_tnd:
