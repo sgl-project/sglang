@@ -88,6 +88,32 @@ def test_block_attention_residual(tokens, n, nq, split):
         )
 
 
+def test_block_attention_residual_batch_invariant(monkeypatch):
+    """Under deterministic inference the kernel and chunk width no longer follow the
+    batch size: a row is bitwise the same alone and among 299 others."""
+    from sglang.kernels.ops.layernorm import inkling2_norm_hip as norm_hip
+
+    monkeypatch.setattr(norm_hip, "is_batch_invariant_mode_enabled", lambda: True)
+    torch.manual_seed(0)
+    srcs = [
+        torch.randn(300, 4608, device="cuda", dtype=torch.bfloat16) * (i + 1)
+        for i in range(5)
+    ]
+    q = torch.randn(1, 4608, device="cuda") * 4608**-0.5 * 3
+
+    def run(tokens):
+        out = norm_hip.attn_res(
+            [s[:tokens].contiguous() for s in srcs],
+            None,
+            q,
+            normalize_values=True,
+            split=True,
+        )
+        return [y[:1].clone() for y in out]
+
+    assert all(torch.equal(a, b) for a, b in zip(run(1), run(300)))
+
+
 def test_split_attention_residual_graph_replay_is_deterministic():
     """The split kernel's row counters persist across launches and graph replays. A
     graph mixing rows, sources, chunk widths and one or two barriers per launch
