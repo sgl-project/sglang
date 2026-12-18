@@ -314,20 +314,28 @@ def main():
                 f"(max logprob delta: {prefill_delta:.6f})"
             )
             if not args.eager:
-                # The final generated token is never an input to a scored step.
-                assert [ids[:-1] for ids in changed_ids] == [
-                    ids[:-1] for ids in eager_ids
-                ], f"{transport}: zero-weight decode prefixes differ from eager"
+                # Compare scores on matching prefixes before checking for token
+                # divergence, which can itself be caused by stale graph weights.
+                same_tokens = torch.tensor(changed_ids) == torch.tensor(eager_ids)
+                same_prefix = same_tokens[:, :-1].cummin(dim=1).values
+                assert same_prefix[:, 0].all(), (
+                    f"{transport}: first token differs from the zero-weight eager reference"
+                )
+                graph_scores = changed[:, 1:][same_prefix]
+                eager_scores = eager_zero[:, 1:][same_prefix]
                 torch.testing.assert_close(
-                    changed[:, 1:],
-                    eager_zero[:, 1:],
+                    graph_scores,
+                    eager_scores,
                     atol=args.atol,
                     rtol=0,
                     msg=lambda msg: f"{transport}: zero-weight graph decode differs from eager: {msg}",
                 )
+                assert same_prefix.all(), (
+                    f"{transport}: zero-weight decode prefixes differ from eager"
+                )
                 print(
                     f"{transport}: zero-weight decode max logprob delta vs eager: "
-                    f"{(changed[:, 1:] - eager_zero[:, 1:]).abs().max().item():.6f}",
+                    f"{(graph_scores - eager_scores).abs().max().item():.6f}",
                     flush=True,
                 )
             refit(url, transport, weights, args.tp)

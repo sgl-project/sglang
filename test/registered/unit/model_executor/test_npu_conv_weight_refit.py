@@ -2,6 +2,7 @@
 
 import sys
 import unittest
+from dataclasses import replace
 from types import SimpleNamespace
 from unittest.mock import MagicMock, Mock, patch
 
@@ -80,24 +81,27 @@ class TestNpuConvWeightRefit(unittest.TestCase):
         self._check_new_weights()
 
     def test_disk_rollback_refreshes_sharded_conv_cache(self):
-        """A failed disk load rolled back to the original shards must not leave stale conv weights."""
+        # The server started from sharded checkpoint A, then hot-refitted to B.
         original = self.model.conv1d.weight.data.clone()
-        failed_state = self.replacement.clone()
-        self.model.conv1d.weight.data = failed_state
-        self.model.attn.conv_weights = self.model.conv1d.weight.view(4, 3)
-        self.captured.copy_(failed_state[:, 0, :].T)
-
-        updater = weight_updater.WeightUpdater(
-            tp_rank=0,
-            device="npu",
-            gpu_id=0,
+        updater = replace(
+            self.updater,
             model_config=SimpleNamespace(model_path="ckpt-a", dtype=torch.float32),
-            custom_weight_loaders={},
-            get_model=lambda: self.model,
-            update_model_fields=Mock(),
-            recapture_cuda_graph=Mock(),
-            get_model_runner=lambda: SimpleNamespace(load_config=LoadConfig()),
+            get_model_runner=lambda: SimpleNamespace(
+                load_config=LoadConfig(load_format="sharded_state"),
+            ),
         )
+        self._replace_storage()
+        with (
+            patch.object(
+                weight_updater,
+                "torch",
+                SimpleNamespace(device=lambda _: torch.device("cpu")),
+            ),
+            patch.object(weight_updater.DefaultModelLoader, "postprocess_weights"),
+        ):
+            self.assertIsNone(updater.end_weight_update(run_post_load=False))
+        self._check_new_weights()
+
         failed_attempt = MagicMock(spec=weight_updater.DefaultModelLoader)
         failed_attempt._get_weights_iterator.return_value = iter(())
         failed_attempt.load_weights_and_postprocess.side_effect = RuntimeError(
@@ -106,11 +110,17 @@ class TestNpuConvWeightRefit(unittest.TestCase):
         rollback = MagicMock(spec=weight_updater.ShardedStateLoader)
 
         def reload_weights(model, model_config):
+            self.assertEqual(model_config.model_path, "ckpt-a")
             model.conv1d.weight.data = original.clone()
 
         rollback.reload_weights.side_effect = reload_weights
 
         with (
+            patch.object(
+                weight_updater,
+                "torch",
+                SimpleNamespace(device=lambda _: torch.device("cpu")),
+            ),
             patch.object(weight_updater, "assert_weight_cache_inactive"),
             patch.object(
                 weight_updater,
@@ -129,13 +139,15 @@ class TestNpuConvWeightRefit(unittest.TestCase):
                 weight_updater.DefaultModelLoader, "restore_weights_before_loading"
             ),
         ):
-            success, message = updater.update_weights_from_disk("ckpt-b", "auto")
+            success, message = updater.update_weights_from_disk("ckpt-c", "auto")
 
         self.assertFalse(success)
         self.assertIn("Rolled back", message)
         self.assertIs(self.model.attn._conv_weights_t, self.captured)
         torch.testing.assert_close(self.captured, original[:, 0, :].T)
-        torch.testing.assert_close(self.model.attn.conv_weights, original[:, 0, :])
+        self.assertEqual(
+            self.model.attn.conv_weights.data_ptr(), self.model.conv1d.weight.data_ptr()
+        )
         self.assertIsNone(self.model._weights_invalid_error)
 
     def test_ipc_refreshes_before_reporting_success(self):
