@@ -562,6 +562,9 @@ class PrefillCudaGraphRunner(BaseCudaGraphRunner):
         # `config.hidden_size`, so let it declare that width.
         input_embeds_hidden_size = self._input_embeds_hidden_size()
         input_embeds_dtype = self._input_embeds_dtype()
+        need_input_embeds = (
+            self.is_multimodal and self.model_runner.pp_group.is_first_rank
+        ) or self._use_draft_input_embeds
         self.buffers: PrefillInputBuffers = PrefillInputBuffers.create(
             device=self.device,
             max_bs=self.max_bs,
@@ -572,7 +575,7 @@ class PrefillCudaGraphRunner(BaseCudaGraphRunner):
             dtype=self.model_runner.dtype,
             enable_mamba_track=self.mamba_track_enabled,
             deepstack_replay_width=deepstack_replay_width,
-            enable_input_embeds=(self.is_multimodal or self._use_draft_input_embeds),
+            enable_input_embeds=need_input_embeds,
             pp_size=self.pp_size,
             is_first_pp_rank=self.model_runner.pp_group.is_first_rank,
             hc_hidden_size=getattr(
@@ -586,6 +589,8 @@ class PrefillCudaGraphRunner(BaseCudaGraphRunner):
                 self.model_runner.get_pp_proxy_dspark_hidden_size()
             ),
             input_embeds_dtype=input_embeds_dtype,
+            max_proxy_tokens=self._max_pp_proxy_tokens(),
+            pp_proxy_include_hidden_states=self._pp_proxy_include_hidden_states(),
         )
         self.buffers.share_buffers()
         # Token-axis FB-shared slot registry adopting PrefillInputBuffers
@@ -609,7 +614,7 @@ class PrefillCudaGraphRunner(BaseCudaGraphRunner):
             require_gathered_buffer=require_gathered_buffer(),
             enable_prefill_cp=(is_dsa_enable_prefill_cp() or is_mla_cp_enabled()),
             attn_tp_sharded_fn=self.model_runner.attn_tp_sequence_sharded,
-            register_input_embeds=(self.is_multimodal or self._use_draft_input_embeds),
+            register_input_embeds=need_input_embeds,
             source=self.buffers,
         )
 
@@ -979,6 +984,16 @@ class PrefillCudaGraphRunner(BaseCudaGraphRunner):
             if local_tokens is not None:
                 return local_tokens
         return num_tokens
+
+    def _max_pp_proxy_tokens(self) -> int:
+        """Largest per-rank incoming PP proxy row count across captured buckets."""
+        if not self.capture_num_tokens:
+            return self.max_num_tokens
+        return max(self._pp_proxy_rows(n) for n in self.capture_num_tokens)
+
+    def _pp_proxy_include_hidden_states(self) -> bool:
+        """Whether incoming PP proxy buffers include the flat ``hidden_states`` slot."""
+        return True
 
     def _zero_padded_tail(self) -> bool:
         # The padded attention tail is uninitialized graph-pool memory. Skipping
