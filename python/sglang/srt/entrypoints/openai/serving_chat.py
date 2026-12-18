@@ -925,13 +925,13 @@ class OpenAIServingChat(OpenAIServingBase):
             # Every turn answers the one public request, so cancelling it by
             # the id the caller holds reaches whichever turn is generating.
             "rid": rid,
+            # The floor is on the whole answer: a turn cannot be asked for more
+            # than its ceiling, which SamplingParams.verify rejects outright.
+            "min_tokens": tokens.remaining_min_tokens,
         }
         if tokens.remaining_tokens is not None:
             updates["max_completion_tokens"] = tokens.remaining_tokens
             updates["max_tokens"] = None
-            # The floor is on the whole answer: a turn cannot be asked for more
-            # than its ceiling, which SamplingParams.verify rejects outright.
-            updates["min_tokens"] = tokens.remaining_min_tokens
         turn_request = request.model_copy(update=updates)
         if not allow_builtins:
             # With no caller tools, tool_choice="none" already renders no tool
