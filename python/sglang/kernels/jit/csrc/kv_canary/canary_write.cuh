@@ -16,6 +16,20 @@ namespace sglang {
 
 namespace canary {
 
+// Host only. Use the same mixing function as the stamp, but take the
+// independent token sequence and absolute positions from the scheduler.
+inline int64_t extend_prefix_host(tvm::ffi::TensorView tokens, int64_t prior, int64_t start) {
+  using namespace host;
+  SymbolicSize count = {"count"};
+  TensorMatcher({count}).with_dtype<int64_t>().with_device<kDLCPU>().verify(tokens);
+  const auto* ids = static_cast<const int64_t*>(tokens.data_ptr());
+  uint64_t h = static_cast<uint64_t>(prior);
+  for (int64_t i = 0; i < count.unwrap(); ++i) {
+    h = splitmix64_mix3(h, static_cast<uint64_t>(ids[i]), static_cast<uint64_t>(start) + i);
+  }
+  return static_cast<int64_t>(h);
+}
+
 // One block per request. The chain advances serially, so the block walks the request's rows a tile at a
 // time. After the parallel load, thread 0 walks the chain while the block folds any KV fingerprints.
 constexpr uint32_t kWriteBlockSize = 128;
@@ -27,6 +41,8 @@ struct WriteKernelParams {
   const int64_t* write_offsets;
   const int64_t* write_seed_slot_indices;
   const int32_t* write_num_valid_reqs;
+  int64_t* observations;
+  const int64_t* prefix_lens;
 
   // Forward inputs, and each entry's label row as the plan resolved it: kUnboundRow when it has
   // none (the head reports it), -1 for an entry to skip.
@@ -99,8 +115,7 @@ SGL_DEVICE void load_tile_row(const WriteKernelParams& p, WriteTile& tile, uint3
 
 // The tail's half of a new row's label: a row no longer carrying the identity the
 // head stamped was overwritten in between (another chain's head, a stray copy).
-SGL_DEVICE void check_seal(const WriteKernelParams& p, const WriteTile& tile, uint32_t i, int64_t expected_chain_hash) {
-  const int64_t slot = tile.slot[i];
+SGL_DEVICE FailReason seal_fail_bits(const WriteTile& tile, uint32_t i, int64_t expected_chain_hash) {
   const int64_t token = tile.token[i];
   const int64_t position = tile.position[i];
   const int64_t stored_token = tile.stored_token[i];
@@ -116,15 +131,20 @@ SGL_DEVICE void check_seal(const WriteKernelParams& p, const WriteTile& tile, ui
   if (stored_chain_hash != expected_chain_hash) {
     fail_reason_bits |= FailReason::kVerifyChainHashMismatch;
   }
+  return fail_reason_bits;
+}
+
+SGL_DEVICE void check_seal(const WriteKernelParams& p, const WriteTile& tile, uint32_t i, int64_t expected_chain_hash) {
+  const FailReason fail_reason_bits = seal_fail_bits(tile, i, expected_chain_hash);
   if (fail_reason_bits != FailReason{}) {
     record_violation(
         p.violation_sink,
         ViolationRow{
-            /* slot_idx = */ slot,
-            /* position = */ stored_position,
-            /* stored_token = */ stored_token,
-            /* expected_token = */ token,
-            /* stored_chain_hash = */ stored_chain_hash,
+            /* slot_idx = */ tile.slot[i],
+            /* position = */ tile.stored_position[i],
+            /* stored_token = */ tile.stored_token[i],
+            /* expected_token = */ tile.token[i],
+            /* stored_chain_hash = */ tile.stored_chain_hash[i],
             /* expected_aux = */ expected_chain_hash,
             /* fail_reason_bits = */ static_cast<int64_t>(fail_reason_bits),
         });
@@ -231,7 +251,8 @@ __global__ void canary_write_kernel(const WriteKernelParams __grid_constant__ p)
   const int64_t entry_start = p.write_offsets[r];
   const int64_t entry_end = p.write_offsets[r + 1];
   const int64_t entry_count = entry_end - entry_start;
-  if (entry_count <= 0) {
+  int64_t* result = p.observations ? p.observations + 2 * r : nullptr;
+  if (entry_count <= 0 && !result) {
     return;
   }
 
@@ -241,8 +262,20 @@ __global__ void canary_write_kernel(const WriteKernelParams __grid_constant__ p)
     // An unbound seed chains the new rows from the anchor, as compute_slot_hash does for any
     // negative row; the next forward skips their first chain link with it.
     chain.prefix_hash = compute_slot_hash<PAGED>(p.labels, seed_slot_idx);
+    // The offsets pass owns initialization. Do not let a skipped producer,
+    // an unavailable boundary or a changed seed turn into a final result.
+    if (result && result[0] != -1) {
+      if (seed_slot_idx == kUnboundRow || p.prefix_lens[r] < 0) {
+        result[0] = -3;
+      } else if constexpr (SEAL) {
+        if (result[0] == -4 && static_cast<uint64_t>(result[1]) != chain.prefix_hash) result[0] = -3;
+      } else if (result[0] == -2) {
+        result[1] = static_cast<int64_t>(chain.prefix_hash);
+        result[0] = -4;
+      }
+    }
     if constexpr (!SEAL) {
-      if (seed_slot_idx == kUnboundRow) {
+      if (seed_slot_idx == kUnboundRow && entry_count > 0) {
         report_unbound_row(p, p.positions[entry_start] - 1, -1, chain.prefix_hash);
       }
     }
@@ -262,7 +295,32 @@ __global__ void canary_write_kernel(const WriteKernelParams __grid_constant__ p)
     }
     __syncthreads();
 
-    if (t == 0) {
+    // A linked tile can be checked in parallel. Its first row must match the
+    // incoming hash; each other row must match the hash of its predecessor.
+    // Together these are exactly the serial chain. If any link or identity
+    // fails, walk from the original seed to report the same rows in order.
+    bool sealed_tile = false;
+    if constexpr (SEAL) {
+      if (tile_len >= 32) {
+        bool needs_walk = false;
+        if (t < tile_len) {
+          needs_walk = tile.slot[t] < 0 || (t > 0 && tile.slot[t - 1] < 0);
+          if (!needs_walk) {
+            const uint64_t expected =
+                t == 0 ? chain.prefix_hash
+                       : splitmix64_mix3(tile.stored_chain_hash[t - 1], tile.token[t - 1], tile.position[t - 1]);
+            needs_walk = seal_fail_bits(tile, t, static_cast<int64_t>(expected)) != FailReason{};
+          }
+        }
+        sealed_tile = !__syncthreads_or(needs_walk);
+        if (sealed_tile && t == 0) {
+          const uint32_t last = tile_len - 1;
+          chain.prefix_hash = splitmix64_mix3(tile.stored_chain_hash[last], tile.token[last], tile.position[last]);
+          chain.entries_written += tile_len;
+        }
+      }
+    }
+    if (t == 0 && !sealed_tile) {
       for (uint32_t i = 0; i < tile_len; ++i) {
         if (tile.slot[i] < 0) {
           if constexpr (!SEAL) {
@@ -295,6 +353,18 @@ __global__ void canary_write_kernel(const WriteKernelParams __grid_constant__ p)
     __syncthreads();
   }
 
+  if (t == 0 && result && result[0] == -4) {
+    if (chain.entries_written != entry_count) {
+      result[0] = -3;
+    } else if constexpr (SEAL) {
+      // Read the sealed identity. Rehashing the input would hide a bad stamp.
+      if (entry_count > 0) {
+        result[1] = static_cast<int64_t>(compute_slot_hash<PAGED>(p.labels, p.out_cache_loc[entry_end - 1]));
+      }
+      result[0] = p.prefix_lens[r] + entry_count;
+    }
+  }
+
   // Each block contributes its non-skipped entry count to slot_run_counter once at exit.
   if (t == 0) {
     atomicAdd(
@@ -310,6 +380,8 @@ void canary_write_step_cuda(
     tvm::ffi::TensorView write_offsets,
     tvm::ffi::TensorView write_seed_slot_indices,
     tvm::ffi::TensorView write_num_valid_reqs,
+    const tvm::ffi::Optional<tvm::ffi::TensorView> observations,
+    const tvm::ffi::Optional<tvm::ffi::TensorView> prefix_lens,
     tvm::ffi::TensorView input_ids,
     tvm::ffi::TensorView positions,
     tvm::ffi::TensorView out_cache_loc,
@@ -391,6 +463,13 @@ void canary_write_step_cuda(
       write_offsets.size(0));
 
   WriteKernelParams p{};
+  RuntimeCheck(observations.has_value() == prefix_lens.has_value(), "missing prefix observation inputs");
+  if (observations.has_value()) {
+    TensorMatcher({N_write_reqs, 2}).with_dtype<int64_t>().with_device<kDLGPU>(device_).verify(observations.value());
+    TensorMatcher({N_write_reqs}).with_dtype<int64_t>().with_device<kDLGPU>(device_).verify(prefix_lens.value());
+    p.observations = static_cast<int64_t*>(observations.value().data_ptr());
+    p.prefix_lens = static_cast<const int64_t*>(prefix_lens.value().data_ptr());
+  }
   p.labels = labels;
   p.write_offsets = static_cast<const int64_t*>(write_offsets.data_ptr());
   p.write_seed_slot_indices = static_cast<const int64_t*>(write_seed_slot_indices.data_ptr());

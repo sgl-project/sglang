@@ -1228,9 +1228,9 @@ class TestMisc:
 
         assert len(module.calls) == 1
         call = module.calls[0]
-        assert call[8] == 0
-        assert call[9] is None
-        assert call[10] is None
+        assert call[10] == 0
+        assert call[11] is None
+        assert call[12] is None
 
 
 class TestBoundarySweep:
@@ -1356,6 +1356,29 @@ class TestSealPass:
         one_pass = _make_default_buf_pair()
         self._write(one_pass, sources=sources)
         assert torch.equal(two_passes[0], one_pass[0])
+
+    def test_seal_reports_the_original_rows_across_long_tiles(self) -> None:
+        # A broken link is reported at the modified row, even when its
+        # successor is the first row of the next tile. The serial reference
+        # also checks that skipped rows leave the running hash unchanged.
+        count = 300
+        buf_pair = make_canary_buf_pair(num_slots=count + 1, device=_DEVICE)
+        rows = list(range(1, count + 1))
+        rows[90] = -1
+        inputs = dict(
+            buf_pair=buf_pair,
+            input_ids=list(range(17, 17 + count)),
+            positions=list(range(count)),
+            out_cache_loc=rows,
+        )
+        _run_write(**inputs)
+        for buf in buf_pair:
+            fields = buf.view(torch.int64)
+            for slot in (128, 174):
+                fields[slot, consts.CANARY_FIELD_PREFIX_HASH] ^= 1
+        cuda_log, _ = _run_write(**inputs, seal=True)
+        assert int(cuda_log.write_index.item()) == 2
+        assert cuda_log.ring[:2, consts.VIOLATION_FIELD_SLOT_IDX].tolist() == [128, 174]
 
     def test_a_seal_reports_a_row_overwritten_since_its_stamp(self) -> None:
         """Another chain's head landing on a stamped row between the passes."""

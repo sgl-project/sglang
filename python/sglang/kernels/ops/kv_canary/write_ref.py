@@ -69,7 +69,7 @@ def launch_canary_write_kernel_torch_reference(
     )
 
     total_entries = int(write_offsets_host[active_reqs].item())
-    if total_entries <= 0:
+    if total_entries <= 0 and plan.observations is None:
         return
 
     buf_i64 = label_rows_on_host(canary_buf)
@@ -112,12 +112,25 @@ def launch_canary_write_kernel_torch_reference(
         entry_start = int(write_offsets_host[r].item())
         entry_end = int(write_offsets_host[r + 1].item())
         entry_count = entry_end - entry_start
-        if entry_count <= 0:
+        if entry_count <= 0 and plan.observations is None:
             continue
 
         seed_slot = int(seed_slot_indices_host[r].item())
         running_prefix_hash = compute_slot_hash(buf_i64, seed_slot)
-        if not seal and seed_slot == consts.UNBOUND_ROW:
+        row = None if plan.observations is None else plan.observations[r]
+        before = total_slots_written
+        if row is not None and int(row[0]) != -1:
+            if seed_slot == consts.UNBOUND_ROW or int(plan.prefix_lens[r]) < 0:
+                row[0] = -3
+            elif seal:
+                if int(row[0]) == -4 and int(row[1]) != to_signed_int64(
+                    running_prefix_hash
+                ):
+                    row[0] = -3
+            elif int(row[0]) == -2:
+                row[1] = to_signed_int64(running_prefix_hash)
+                row[0] = -4
+        if not seal and seed_slot == consts.UNBOUND_ROW and entry_count > 0:
             violation_rows.append(
                 _unbound_row(
                     kernel_kind=int(kernel_kind),
@@ -237,6 +250,17 @@ def launch_canary_write_kernel_torch_reference(
 
             total_slots_written += 1
 
+        if row is not None and int(row[0]) == -4:
+            if total_slots_written - before != entry_count:
+                row[0] = -3
+            elif seal:
+                if entry_count:
+                    row[1] = to_signed_int64(
+                        compute_slot_hash(
+                            buf_i64, int(out_cache_loc_host[entry_end - 1])
+                        )
+                    )
+                row[0] = int(plan.prefix_lens[r]) + entry_count
     store_label_rows_from_host(canary_buf, buf_i64)
 
     slot_run_counter.add_(total_slots_written)

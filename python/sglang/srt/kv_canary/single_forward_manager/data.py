@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 import math
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 
 import msgspec
 import torch
@@ -20,6 +20,7 @@ class ForwardWorkspace(msgspec.Struct, frozen=True, kw_only=True):
 
     verify_plans: tuple[VerifyPlan, ...]
     write_plans: tuple[WritePlan, ...]
+    observations: torch.Tensor
     # Per band, the label row of each new token, as the plan resolves it before
     # the forward; the head and the tail both write these rows.
     write_rows: tuple[torch.Tensor, ...]
@@ -42,6 +43,9 @@ class ForwardWorkspace(msgspec.Struct, frozen=True, kw_only=True):
         device: torch.device,
     ) -> ForwardWorkspace:
         plan_input = PlanInput.allocate(bs_capacity=write_req_capacity, device=device)
+        observations = torch.empty(
+            (num_bands, write_req_capacity, 2), dtype=torch.int64, device=device
+        )
         if history is None:
             history = torch.empty(0, dtype=torch.int64, device=device)
         return cls(
@@ -55,9 +59,20 @@ class ForwardWorkspace(msgspec.Struct, frozen=True, kw_only=True):
                 )
                 for i in range(num_bands)
             ),
+            observations=observations,
             write_plans=tuple(
-                WritePlan.allocate(write_req_capacity=write_req_capacity, device=device)
-                for _ in range(num_bands)
+                replace(
+                    WritePlan.allocate(
+                        write_req_capacity=write_req_capacity, device=device
+                    ),
+                    observations=observations[i]
+                    if not token_shifts or not token_shifts[i]
+                    else None,
+                    prefix_lens=plan_input.prefix_lens
+                    if not token_shifts or not token_shifts[i]
+                    else None,
+                )
+                for i in range(num_bands)
             ),
             write_rows=tuple(
                 torch.empty(write_entry_capacity, dtype=torch.int64, device=device)
@@ -79,7 +94,8 @@ class ForwardWorkspace(msgspec.Struct, frozen=True, kw_only=True):
         """What ``allocate`` takes beside the verify plans: the parts sized by
         the batch, not by the pool."""
         return (
-            num_bands * WritePlan.allocation_bytes(write_req_capacity)
+            num_bands
+            * (WritePlan.allocation_bytes(write_req_capacity) + 16 * write_req_capacity)
             + num_bands * write_entry_capacity * torch.int64.itemsize
             + write_req_capacity * torch.int64.itemsize
             + ExpectedInputs.allocation_bytes(write_entry_capacity)

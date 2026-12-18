@@ -47,6 +47,8 @@ def launch_plan_offsets_kernel(
     out_write_num_valid_reqs: torch.Tensor,
     swa_window_size: int,
     verify_capacity: int,
+    observations: Optional[torch.Tensor] = None,
+    num_tokens: int = 2**31 - 1,
 ) -> None:
     bs = int(req_pool_indices.shape[0])
     table_tensor, table_len, has_id_table = _resolve_id_table(
@@ -79,6 +81,16 @@ def launch_plan_offsets_kernel(
         verify_capacity=verify_capacity,
     )
 
+    if observations is not None:
+        if (
+            observations.shape != (write_req_capacity, 2)
+            or observations.dtype != torch.int64
+            or not observations.is_contiguous()
+            or observations.device != req_pool_indices.device
+        ):
+            raise ValueError(
+                "kv-canary: expected contiguous int64 observations [lanes, 2] on the plan device"
+            )
     _plan_offsets_kernel[(1,)](
         req_pool_indices,
         prefix_lens,
@@ -91,6 +103,10 @@ def launch_plan_offsets_kernel(
         out_verify_num_valid,
         out_verify_enable,
         out_write_num_valid_reqs,
+        observations,
+        int(req_to_token.shape[0]),
+        int(req_to_token.shape[1]),
+        num_tokens,
         bs,
         req_to_token_stride0,
         table_len,
@@ -257,6 +273,10 @@ def _plan_offsets_kernel(
     out_verify_num_valid_ptr,
     out_verify_enable_ptr,
     out_write_num_valid_reqs_ptr,
+    observations,
+    num_reqs,
+    row_width,
+    num_tokens,
     # Runtime sizes.
     bs,
     req_to_token_stride0,
@@ -289,6 +309,18 @@ def _plan_offsets_kernel(
     )  # [BS_BLOCK]
 
     is_active = (rpi != REQ_POOL_IDX_PADDING) & bs_mask  # [BS_BLOCK] bool
+    # Neither pass may index an invalid request or read past the input.
+    # Do the range check before the scans, even on corrupt int64 metadata.
+    malformed = is_active & (
+        (rpi < 0)
+        | (rpi >= num_reqs)
+        | (prefix_lens < 0)
+        | (prefix_lens > row_width)
+        | (extend_lens < 0)
+        | (extend_lens > num_tokens)
+    )
+    prefix_lens = tl.where(malformed, 0, prefix_lens)
+    extend_lens = tl.where(malformed, 0, extend_lens)
     has_prefix = is_active & (prefix_lens > 0)  # [BS_BLOCK] bool
 
     window_starts = _compute_window_start(prefix_lens, SWA_WINDOW)  # [BS_BLOCK]
@@ -302,6 +334,10 @@ def _plan_offsets_kernel(
     write_lens = tl.where(is_active, write_lens, 0)
     write_exclusive, total_write = _exclusive_offsets_and_total(write_lens)
 
+    invalid = (tl.sum(malformed.to(tl.int32), 0) > 0) | (total_write > num_tokens)
+    # A malformed lane can shift all later writes. Do not stamp a partial plan.
+    total_write = tl.where(invalid, 0, total_write)
+    write_exclusive = tl.where(invalid, 0, write_exclusive)
     _plan_verify_offsets(
         verify_exclusive,
         total_verify,
@@ -313,10 +349,18 @@ def _plan_offsets_kernel(
         bs,
         VERIFY_CAPACITY,
     )
+    if observations is not None:
+        # Fresh on every replay, even if HEAD or TAIL never runs. A plan
+        # overflow disables the cached checks, so it cannot certify a lane.
+        state = tl.where(invalid | (total_verify > VERIFY_CAPACITY), -3, -2)
+        tl.store(
+            observations + 2 * bs_offs, tl.where(is_active, state, -1), mask=bs_mask
+        )
+        tl.store(observations + 2 * bs_offs + 1, 0, mask=bs_mask)
     _plan_write_offsets(
         rpi,
         prefix_lens,
-        write_lens,
+        has_prefix & (write_lens > 0) if observations is None else has_prefix,
         write_exclusive,
         total_write,
         has_prefix,
@@ -380,7 +424,7 @@ def _plan_verify_offsets(
 def _plan_write_offsets(
     rpi,
     prefix_lens,
-    write_lens,
+    needs_seed,
     write_exclusive,
     total_write,
     has_prefix,
@@ -403,11 +447,10 @@ def _plan_write_offsets(
     TOKEN_TO_KV_SLOT_PADDING: tl.constexpr,
     UNBOUND_ROW: tl.constexpr,
 ):
-    has_write_contribution = has_prefix & (write_lens > 0)  # [BS_BLOCK] bool
 
     # Seed row per req: the label row of the last prefix token, UNBOUND_ROW when it resolves to none.
     # prefix_lens == 0 means no prefix → -1 sentinel. Padding row → no write contribution
-    # → -1 sentinel either way; we also mask write_lens onto seed below to match the ref's "no write → -1".
+    # → -1 sentinel either way.
     safe_prefix_pos = tl.where(prefix_lens > 0, prefix_lens - 1, 0)  # [BS_BLOCK]
     stride_i64 = req_to_token_stride0  # scalar
     seed_full = tl.load(  # [BS_BLOCK]
@@ -427,11 +470,9 @@ def _plan_write_offsets(
         UNBOUND_ROW,
     )
 
-    # Reqs with no write contribution should expose seed = -1 (ref's _seed_slot is masked by write_lens > 0).
+    # A read-only lane still needs its cached boundary for the result.
     minus_one = tl.full((BS_BLOCK,), -1, dtype=seed_translated.dtype)  # [BS_BLOCK]
-    seed_slot = tl.where(
-        has_write_contribution, seed_translated, minus_one
-    )  # [BS_BLOCK]
+    seed_slot = tl.where(needs_seed, seed_translated, minus_one)  # [BS_BLOCK]
 
     write_offsets_mask = bs_offs < WRITE_OFFSETS_LEN  # [BS_BLOCK] bool
     tl.store(

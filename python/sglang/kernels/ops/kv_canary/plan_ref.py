@@ -54,6 +54,22 @@ def launch_canary_plan_kernels_torch_reference(
     )
     req_to_token_host = req_to_token.detach().to(device=work_device, dtype=torch.int64)
 
+    active = req_pool_indices_host != REQ_POOL_IDX_PADDING
+    bad = active & (
+        (req_pool_indices_host < 0)
+        | (req_pool_indices_host >= req_to_token.shape[0])
+        | (prefix_lens_host < 0)
+        | (prefix_lens_host > req_to_token.shape[1])
+        | (extend_seq_lens_host < 0)
+        | (extend_seq_lens_host > out_cache_loc.numel())
+    )
+    invalid = (
+        bool(bad.any())
+        or int(extend_seq_lens_host[active].sum()) > out_cache_loc.numel()
+    )
+    if invalid:
+        prefix_lens_host = prefix_lens_host.masked_fill(bad, 0)
+        extend_seq_lens_host = torch.zeros_like(extend_seq_lens_host)
     table: Optional[torch.Tensor] = None
     if id_table is not None:
         table = id_table.detach().to(device=work_device, dtype=torch.int64)
@@ -115,6 +131,13 @@ def launch_canary_plan_kernels_torch_reference(
         requested=total_verify,
         verify_capacity=verify_capacity,
     )
+
+    if write_plan_out.observations is not None and (
+        invalid or total_verify > verify_capacity
+    ):
+        write_plan_out.observations[:bs, 0].masked_fill_(
+            active.to(write_plan_out.observations.device), -3
+        )
 
     total_write = int(write_plan_out.write_offsets[min(bs, write_req_capacity)].item())
     num_write_rows = min(total_write, int(out_cache_loc.shape[0]))
@@ -326,7 +349,14 @@ def _materialize_write_metadata(
         prefix_len = int(prefix_lens_host[r].item())
         extend_len = int(extend_seq_lens_host[r].item())
 
-        if rpi == REQ_POOL_IDX_PADDING or extend_len <= 0:
+        if write_plan_out.observations is not None:
+            write_plan_out.observations[r, 0] = (
+                -1 if rpi == REQ_POOL_IDX_PADDING else -2
+            )
+            write_plan_out.observations[r, 1] = 0
+        if rpi == REQ_POOL_IDX_PADDING or (
+            extend_len <= 0 and write_plan_out.observations is None
+        ):
             seed_slots_list.append(-1)
             continue
 

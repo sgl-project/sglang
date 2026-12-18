@@ -1070,6 +1070,132 @@ def test_padded_lane_and_evicted_window_predecessor_stay_quiet() -> None:
     assert band.label_position(22) == 6
 
 
+def test_prefix_freshness_on_replay() -> None:
+    """Reuse a two-band bucket, skipping producers after it has been full."""
+    from sglang.srt.kv_canary.single_forward_manager.data import ForwardWorkspace
+
+    n = 128
+    workspace = ForwardWorkspace.allocate(
+        num_bands=2,
+        verify_capacity=n,
+        write_req_capacity=n,
+        write_entry_capacity=n,
+        device=_DEVICE,
+    )
+    plan = workspace.plan_input
+    active = torch.arange(1, n + 1, device=_DEVICE, dtype=torch.int64)
+    table = torch.arange(n + 1, device=_DEVICE, dtype=torch.int32).reshape(-1, 1)
+    plan.req_pool_indices.copy_(active)
+    plan.extend_seq_lens.fill_(1)
+    labels = [
+        torch.zeros((n + 1, 32), dtype=torch.uint8, device=_DEVICE) for _ in range(2)
+    ]
+    positions = torch.zeros_like(active)
+    log = FakeViolationLog.allocate(device=_DEVICE)
+
+    def run(*, repair=False):
+        for i, write in enumerate(workspace.write_plans):
+            rows = workspace.write_rows[i]
+            launch_canary_plan_kernels(
+                verify_plan_out=workspace.verify_plans[i],
+                write_plan_out=write,
+                req_pool_indices=plan.req_pool_indices,
+                prefix_lens=plan.prefix_lens,
+                extend_seq_lens=plan.extend_seq_lens,
+                req_to_token=table,
+                out_cache_loc=active,
+                write_rows_out=rows,
+                swa_window_size=0,
+                id_table=None,
+                id_table_unit=1,
+                num_label_rows=n + 1,
+                verify_capacity=n,
+                req_to_verify_expected_tokens=None,
+                req_to_verify_expected_tokens_valid_lens=None,
+                kv_token_id_vs_position_offset=0,
+            )
+            for seal in (False, True):
+                if seal and repair:
+                    # Restore the seed after HEAD but before the final check.
+                    labels[i][1].copy_(originals[i])
+                # Suppress both writes for lane 57, then just TAIL for 56.
+                write.write_num_valid_reqs.fill_(56 if seal else 57)
+                context = VerifyOrWriteContext(
+                    canary_buf=labels[i],
+                    kernel_kind=CanaryLaunchTag.TAIL_FULL
+                    if seal
+                    else CanaryLaunchTag.HEAD_FULL,
+                    violation_ring=log.ring,
+                    violation_write_index=log.write_index,
+                    slot_run_counter=log.slot_run_counter,
+                    kernel_run_counter=log.kernel_run_counter,
+                    enable_chain_position_assert=log.enable_chain_position_assert,
+                    real_kv_sources=(),
+                    real_kv_hash_mode=consts.RealKvHashMode.NONE,
+                )
+                launch_canary_write_kernel(
+                    context=context,
+                    plan=write,
+                    input_ids=active,
+                    positions=positions,
+                    out_cache_loc=rows,
+                    enable_write_input_assert=False,
+                    expected_input_tokens=None,
+                    expected_input_positions=None,
+                    seal=seal,
+                )
+
+    stream = torch.cuda.Stream()
+    stream.wait_stream(torch.cuda.current_stream())
+    with torch.cuda.stream(stream):
+        run()
+    torch.cuda.current_stream().wait_stream(stream)
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph, stream=stream):
+        run()
+    for count in (128, 40, 128, 0):
+        workspace.observations.fill_(444)
+        plan.req_pool_indices.zero_()
+        plan.req_pool_indices[:count].copy_(active[:count])
+        graph.replay()
+        for band in workspace.observations.tolist():
+            for i, (end, digest) in enumerate(band):
+                if i >= count:
+                    assert [end, digest] == [-1, 0]
+                elif i >= 57:
+                    assert [end, digest] == [-2, 0]
+                elif i == 56:
+                    assert end == -4
+                else:
+                    assert end == 1
+                    assert digest & consts.U64_MASK == consts.canary_chain_extend_hash(
+                        consts.canary_chain_initial_hash(), i + 1, 0
+                    )
+
+    # Keep an owned copy on the launch stream. A delayed consumer of it
+    # must not see scratch from the next replay.
+    plan.req_pool_indices[0] = 1
+    graph.replay()
+    snapshot = workspace.observations[:, :1].clone()
+    originals = [buf[1].clone() for buf in labels]
+    plan.extend_seq_lens.zero_()
+    graph.replay()
+    anchor = consts.canary_chain_initial_hash()
+    for band in workspace.observations.tolist():
+        assert band[0] == [0, consts.to_signed_int64(anchor)]
+    plan.prefix_lens[0] = 1
+    graph.replay()
+    assert workspace.observations[:, :1].tolist() == snapshot.tolist()
+    assert snapshot[0, 0, 0].item() == 1
+    # Only the first band sees the tamper. No newly written row can
+    # expose the change on this read-only step.
+    labels[0][1, 0].bitwise_xor_(1)
+    run(repair=True)
+    assert workspace.observations[0, 0, 0].item() == -3
+    assert workspace.observations[1, 0].tolist() == snapshot[1, 0].tolist()
+    assert torch.equal(labels[0][1], originals[0])
+
+
 if __name__ == "__main__":
     import sys
 
