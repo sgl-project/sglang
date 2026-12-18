@@ -1,0 +1,148 @@
+---
+title: Muse Glimmer 1.5
+description: "Deploy Muse Glimmer 1.5 with SGLang — launch recipes for the 30B BF16, NVFP4, and GGUF checkpoints with DFlash-2 speculative decoding on B200, H200, RTX PRO 6000, RTX 5090, DGX Spark, and Xeon."
+tag: NEW
+modalities: [text]
+capabilities: [vlm, mllm, vqa, video-understanding, reasoning, tool-calling]
+---
+
+<div className="not-prose sgc-recipe-tags"><a href="/cookbook/browse/by-modality#text">Text</a><a href="/cookbook/browse/by-modality?tag=vlm">VLM</a><a href="/cookbook/browse/by-modality?tag=mllm">MLLM</a><a href="/cookbook/browse/by-modality?tag=vqa">VQA</a><a href="/cookbook/browse/by-modality?tag=video-understanding">Video Understanding</a><a href="/cookbook/browse/by-modality?tag=reasoning">Reasoning</a><a href="/cookbook/browse/by-modality?tag=tool-calling">Tool Calling</a></div>
+
+## Deployment
+
+<a id="install" />
+
+<Accordion title="Install SGLang">
+
+Muse Glimmer 1.5 support is not in a release or a published Docker image yet. Build SGLang from [sglang#59492](https://github.com/sgl-project/sglang/pull/59492):
+
+```bash Command
+pip install --upgrade pip
+pip install uv
+git clone https://github.com/sgl-project/sglang.git
+cd sglang
+git fetch origin pull/59492/head:muse-glimmer-1.5
+git checkout muse-glimmer-1.5
+uv pip install --prerelease=allow -e "python[all]"
+```
+
+Run the output of the command panel below in that environment. For other platforms, see the [official SGLang installation guide](../../../docs/get-started/install).
+
+</Accordion>
+
+<Note>
+Every recipe on this page is in final verification against that pull request. Image and video input, the NVFP4 checkpoint, and the 4-bit KV cache do not work on a build without it.
+</Note>
+
+Select a checkpoint format. Select whether to use speculative decoding:
+
+- **Standard**: Use normal autoregressive decoding.
+- **DFlash-2**: Use speculative decoding with the DFlash-2 draft model published for that precision. The draft serves as published, with no conversion step. See [§2](#2-configuration-tips).
+
+import { Deployment } from "/src/snippets/_deployment.jsx";
+import { config }     from "/src/snippets/configs/meta-models/muse-glimmer-1.5.jsx";
+import { benchmarks } from "/src/snippets/configs/meta-models/muse-glimmer-1.5-benchmarks.jsx";
+
+<Deployment config={config} benchmarks={benchmarks} />
+
+## Playground
+
+Use the Playground to test SGLang features that are not in the verified matrix. The Playground lets you add more options to the command from the Deploy panel.
+
+import { Playground } from "/src/snippets/_playground.jsx";
+
+<Playground config={config} />
+
+## 1. Model Introduction
+
+**Muse Glimmer 1.5** is a 30B multimodal reasoning model from Meta Superintelligence Labs, released in December 2026 under Apache 2.0. It keeps the [Muse Glimmer](/cookbook/autoregressive/Meta/MuseGlimmer) architecture and ships new weights aimed at agentic and coding work.
+
+- **Architecture**: a dense 52-layer decoder (about 29.6B parameters including a 1.8B perception encoder). Attention repeats three sliding-window layers (window 2048) and one global layer.
+- **Context**: 1M+ tokens, up from 131K on Muse Glimmer.
+- **Input**: text, image, and video. Audio is not supported.
+- **Reasoning**: always on, controlled by `reasoning_effort` (`low`, `medium`, `high`, `xhigh`; default `xhigh`).
+
+<table style={{width: "100%", borderCollapse: "collapse", tableLayout: "fixed"}}>
+  <thead>
+    <tr style={{borderBottom: "2px solid #d55816"}}>
+      <th style={{textAlign: "left", padding: "10px 12px", fontWeight: 700}}>Form</th>
+      <th style={{textAlign: "left", padding: "10px 12px", fontWeight: 700}}>Checkpoint</th>
+      <th style={{textAlign: "left", padding: "10px 12px", fontWeight: 700}}>DFlash-2 draft</th>
+      <th style={{textAlign: "left", padding: "10px 12px", fontWeight: 700}}>Notes</th>
+    </tr>
+  </thead>
+  <tbody>
+    <tr>
+      <td style={{padding: "9px 12px"}}><strong>BF16</strong></td>
+      <td style={{padding: "9px 12px"}}><code>meta-models/Muse-Glimmer-1.5-30B</code></td>
+      <td style={{padding: "9px 12px"}}><code>meta-models/Muse-Glimmer-1.5-30B-assistant</code></td>
+      <td style={{padding: "9px 12px"}}>59.6 GB. Supports image and video input.</td>
+    </tr>
+    <tr>
+      <td style={{padding: "9px 12px"}}><strong>NVFP4</strong></td>
+      <td style={{padding: "9px 12px"}}><code>meta-models/Muse-Glimmer-1.5-30B-NVFP4</code></td>
+      <td style={{padding: "9px 12px"}}><code>meta-models/Muse-Glimmer-1.5-30B-NVFP4-assistant</code></td>
+      <td style={{padding: "9px 12px"}}>17.4 GB. Blackwell GPUs. Ready to serve, no conversion needed.</td>
+    </tr>
+    <tr>
+      <td style={{padding: "9px 12px"}}><strong>GGUF Q4_K</strong></td>
+      <td style={{padding: "9px 12px"}}><code>meta-models/Muse-Glimmer-1.5-30B-GGUF</code></td>
+      <td style={{padding: "9px 12px"}}><code>meta-models/Muse-Glimmer-1.5-30B-assistant</code></td>
+      <td style={{padding: "9px 12px"}}>Text only in SGLang.</td>
+    </tr>
+  </tbody>
+</table>
+
+The collection also holds a packed INT4 checkpoint and an ExecuTorch export. Those are source formats for other runtimes and are not served by SGLang.
+
+**Recommended generation:** `temperature=1.0`, `top_p=0.95`, `top_k=64`.
+
+**Resources:** [Muse Glimmer 1.5 collection](https://huggingface.co/collections/meta-models/muse-glimmer-15) · [Muse-Glimmer-1.5-30B (BF16)](https://huggingface.co/meta-models/Muse-Glimmer-1.5-30B) · [NVFP4](https://huggingface.co/meta-models/Muse-Glimmer-1.5-30B-NVFP4) · [GGUF](https://huggingface.co/meta-models/Muse-Glimmer-1.5-30B-GGUF) · [Getting started guide](https://huggingface.co/meta-models/Muse-Glimmer-1.5-30B/blob/main/GETTING_STARTED.md).
+
+## 2. Configuration Tips
+
+**Use the draft that matches the target precision.** Each DFlash-2 draft is published per precision. The NVFP4 draft needs `--speculative-draft-model-quantization modelopt_fp4`; the command panel adds it.
+
+**The NVFP4 checkpoint has two KV cache settings.** Select **KV cache** in the command panel. **BF16** is the default. **NVFP4 (4-bit)** stores the global-attention layers in NVFP4 and keeps the sliding-window layers in BF16; it needs a Blackwell GPU and `flashinfer-cubin`.
+
+**DFlash-2 with a GGUF target model** needs `--speculative-draft-load-format auto`. Without this flag, the draft model uses the `gguf` load format from the target model. The loader then rejects the draft directory.
+
+**The GGUF format is text only.** SGLang has no `mmproj` path. Use the BF16 checkpoint for image or video input.
+
+**DGX Spark shares memory with the host.** The `--mem-fraction-static` values in its recipes are lower than on a discrete GPU for that reason. Do not raise them to the discrete-GPU values.
+
+## 3. Advanced Usage
+
+### 3.1 Reasoning
+
+Muse Glimmer 1.5 uses the `muse` reasoning parser. This parser separates the reasoning text from the final answer. Reasoning cannot be turned off; set `reasoning_effort` to trade depth for speed.
+
+<Accordion title="Reasoning Example (Python)">
+
+```python Example
+from openai import OpenAI
+
+client = OpenAI(base_url="http://localhost:30000/v1", api_key="EMPTY")
+resp = client.chat.completions.create(
+    model="meta-models/Muse-Glimmer-1.5-30B",
+    messages=[{"role": "user", "content": "What is 15% of 240?"}],
+    extra_body={"chat_template_kwargs": {"reasoning_effort": "low"}},
+)
+msg = resp.choices[0].message
+print("Reasoning:", getattr(msg, "reasoning_content", None))
+print("Answer:", msg.content)
+```
+
+</Accordion>
+
+### 3.2 Tool Calling
+
+Muse Glimmer 1.5 uses the `muse` tool-call parser. This parser sends structured tool calls in `message.tool_calls`. The model emits one tool call per assistant message.
+
+### 3.3 Multimodal
+
+The BF16 checkpoint supports image and video input. It defaults to text only. To switch, select **Modality** in the command panel above.
+
+**Text only** adds `--language-model-only`. This flag turns off the vision tower. SGLang does not build or load the vision weights. This frees memory for the KV cache. SGLang rejects image and video requests in this mode.
+
+The Modality option does not appear for GGUF; NVFP4 only offers **Text only**.
