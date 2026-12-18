@@ -50,6 +50,7 @@ _HARDWARE = (
     ("H800", ("h800",)),
     ("A100", ("a100",)),
     ("L20", ("l20",)),
+    ("NVIDIA A40", ("a40",)),
     ("MI355X", ("mi355x",)),
     ("MI350X", ("mi350x",)),
     ("MI325X", ("mi325x",)),
@@ -283,6 +284,9 @@ def _hardware_ids(device_name: str | None) -> tuple[str, ...]:
     for name, hardware in _HARDWARE:
         if name == "A100":
             if _A100_80GB_RE.search(upper) and not _MIG_RE.search(upper):
+                return hardware
+        elif name == "NVIDIA A40":
+            if upper == name:
                 return hardware
         elif name in upper:
             return hardware
