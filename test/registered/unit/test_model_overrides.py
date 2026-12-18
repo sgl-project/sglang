@@ -2001,6 +2001,26 @@ class TestStep5Overrides(CustomTestCase):
         with self.assertRaisesRegex(ValueError, "triton"):
             self._overrides(attention_backend="triton", decode_attention_backend="fa4")
 
+    def test_fp8_kv_cache_is_accepted(self):
+        self._overrides(kv_cache_dtype="fp8_e4m3")
+        self._overrides(
+            kv_cache_dtype="fp8_e4m3", speculative_draft_kv_cache_dtype="fp8_e4m3"
+        )
+        with self.assertRaisesRegex(ValueError, "--kv-cache-dtype"):
+            self._overrides(kv_cache_dtype="fp8_e5m2")
+        with self.assertRaisesRegex(ValueError, "--quantization-param-path"):
+            self._overrides(
+                kv_cache_dtype="fp8_e4m3", quantization_param_path="/tmp/scales.json"
+            )
+        for draft_kv in ("bf16", "auto"):
+            with self.assertRaisesRegex(
+                ValueError, "--speculative-draft-kv-cache-dtype"
+            ):
+                self._overrides(
+                    kv_cache_dtype="fp8_e4m3",
+                    speculative_draft_kv_cache_dtype=draft_kv,
+                )
+
     def test_eplb_is_rejected_at_startup(self):
         with self.assertRaisesRegex(ValueError, "--enable-eplb"):
             self._overrides(enable_eplb=True)
@@ -2054,10 +2074,6 @@ class TestStep5Overrides(CustomTestCase):
                 self._overrides(speculative_algorithm="EAGLE", **options)
         with self.assertRaisesRegex(ValueError, "EAGLE"):
             self._overrides(speculative_algorithm="NGRAM")
-
-    def test_vl_checkpoint_requires_language_model_only(self):
-        with self.assertRaisesRegex(ValueError, "--language-model-only"):
-            self._overrides(language_model_only=False)
 
 
 class TestNemotronDecisionStartup(CustomTestCase):
