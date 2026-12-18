@@ -5,6 +5,7 @@ CPU only: the tree (both cores), the controller, its storage threads and the
 file backend are real; the D2H copy engine is faked (no device streams)."""
 
 import contextlib
+import ctypes
 import dataclasses
 import json
 import logging
@@ -20,6 +21,7 @@ from unittest import mock
 
 import torch
 
+import sglang.srt.mem_cache.storage.victim_l3.store as victim_l3_store
 import sglang.test.kits.unified_radix_cache.fixtures as _fixtures
 from sglang.kernels.ops.attention.fla.chunk_delta_h import CHUNK_SIZE as FLA_CHUNK_SIZE
 from sglang.srt.environ import envs
@@ -38,6 +40,13 @@ from sglang.srt.mem_cache.hicache_storage import (
 )
 from sglang.srt.mem_cache.l2_transfer import TransferCompletion
 from sglang.srt.mem_cache.radix_cache import RadixKey
+from sglang.srt.mem_cache.storage.victim_l3.index import BLOCK_BYTES
+from sglang.srt.mem_cache.storage.victim_l3.registry import (
+    LenderInfo,
+    atomic_write_json,
+    lender_path,
+)
+from sglang.srt.mem_cache.storage.victim_l3.transport import VictimTransport
 from sglang.srt.mem_cache.unified_cache.component_type import ComponentType
 from sglang.srt.mem_cache.unified_radix_cache import UnifiedRadixCache
 from sglang.srt.runtime_context import get_parallel
@@ -47,6 +56,7 @@ from sglang.test.kits.unified_radix_cache.config import CacheConfig
 from sglang.test.kits.unified_radix_cache.fixtures import (
     build_fixture,
     drop_hicache_atexit_pin,
+    node_host_value,
 )
 from sglang.test.test_utils import CustomTestCase
 
@@ -199,11 +209,13 @@ def _build_cache(
     watermark: float = 0.05,
     max_inflight_tokens: int = 1 << 20,
     storage_backend: str | None = "file",
+    storage_extra_config: dict | None = None,
 ):
-    """A FULL-only cache on ``tree_core_backend`` with the file L3 backend in
-    ``storage_dir`` (unless ``storage_backend`` is None), a staged L2 engine,
-    mocked metrics and spied storage writes. Returns the cache, its device
-    allocator and the write spy."""
+    """A FULL-only cache on ``tree_core_backend`` with the ``storage_backend``
+    L3 (the file backend in ``storage_dir`` by default; none if it is None),
+    a staged L2 engine, mocked metrics and spied storage writes.
+    ``storage_extra_config`` is merged into the backend's extra config.
+    Returns the cache, its device allocator and the write spy."""
     import sglang.srt.mem_cache.hybrid_cache.hybrid_pool_assembler as assembler
 
     with mock.patch.object(_fixtures, "get_device", return_value="cpu"):
@@ -242,7 +254,9 @@ def _build_cache(
         hicache_mem_layout="page_first_direct",
         hicache_write_policy=write_policy,
         hicache_storage_backend=storage_backend,
-        hicache_storage_backend_extra_config=json.dumps({"prefetch_threshold": _PAGE}),
+        hicache_storage_backend_extra_config=json.dumps(
+            {"prefetch_threshold": _PAGE, **(storage_extra_config or {})}
+        ),
         hicache_storage_prefetch_policy="wait_complete",
         hicache_host_memory_mode="cache",
         enable_hicache_exclusive_l3=exclusive,
@@ -805,6 +819,156 @@ class TestExclusiveL3PythonCore(_ExclusiveL3Suite, CustomTestCase):
 
 class TestExclusiveL3RustCore(_ExclusiveL3Suite, CustomTestCase):
     tree_core_backend = "rust"
+
+
+_LENDER_RESERVED = 4096
+
+
+class _InProcessLender(VictimTransport):
+    """A victim_l3 lender whose memory is a CPU tensor, published in
+    ``registry`` and reached through this in-process transport in place of
+    the RDMA engine."""
+
+    name = "local"
+    device = "local0"
+
+    def __init__(self, registry: str, n_blocks: int):
+        self.memory = torch.zeros(
+            _LENDER_RESERVED + n_blocks * BLOCK_BYTES, dtype=torch.uint8
+        )
+        info = LenderInfo(
+            host="h",
+            ip="127.0.0.1",
+            socket=0,
+            base=self.memory.data_ptr(),
+            size=self.memory.numel(),
+            reserved=_LENDER_RESERVED,
+            engines={self.device: "s0"},
+        )
+        atomic_write_json(lender_path(registry, "h", 0), info)
+
+    def register(self, ptr, size):
+        return None
+
+    def _io(self, local_ptrs, remote_ptrs, sizes, *, write):
+        base = self.memory.data_ptr()
+        end = base + self.memory.numel()
+        for lp, rp, n in zip(local_ptrs, remote_ptrs, sizes):
+            if rp < base or rp + n > end:
+                return -3
+            if write:
+                ctypes.memmove(rp, lp, n)
+            else:
+                ctypes.memmove(lp, rp, n)
+        return 0
+
+    def write(self, session, local_ptrs, remote_ptrs, sizes):
+        return self._io(local_ptrs, remote_ptrs, sizes, write=True)
+
+    def read(self, session, local_ptrs, remote_ptrs, sizes):
+        return self._io(local_ptrs, remote_ptrs, sizes, write=False)
+
+
+def _host_page_bytes(host_pool, indices) -> bytes:
+    ptrs, sizes = host_pool.get_page_buffer_meta(indices)
+    return b"".join(ctypes.string_at(int(p), int(n)) for p, n in zip(ptrs, sizes))
+
+
+def _fill_host_pages(host_pool, indices, *, seed: int | None):
+    """Random bytes, or zeros with ``seed`` None, into the host pages of
+    ``indices``: the staged D2H copy models no bytes."""
+    ptrs, sizes = host_pool.get_page_buffer_meta(indices)
+    gen = None if seed is None else torch.Generator().manual_seed(seed)
+    for p, n in zip(ptrs, sizes):
+        if gen is None:
+            ctypes.memset(int(p), 0, int(n))
+            continue
+        data = torch.randint(0, 256, (int(n),), dtype=torch.uint8, generator=gen)
+        ctypes.memmove(int(p), data.data_ptr(), int(n))
+
+
+class TestExclusiveL3OnVictimL3(CustomTestCase):
+    """The victim_l3 backend under exclusive L3, written and read by HiCache's
+    own storage threads, with the lender's memory in process."""
+
+    def _build(self, *, n_blocks: int):
+        cleanup = contextlib.ExitStack()
+        self.addCleanup(cleanup.close)
+        registry = tempfile.mkdtemp(prefix="victim-l3-registry-")
+        self.addCleanup(shutil.rmtree, registry, ignore_errors=True)
+        lender = _InProcessLender(registry, n_blocks)
+        cleanup.enter_context(
+            mock.patch.object(
+                victim_l3_store,
+                "MooncakeVictimTransport",
+                lambda local_ip, device: lender,
+            )
+        )
+        section = {
+            "registry": registry,
+            "rank_devices": [lender.device],
+            "local_ip": "127.0.0.1",
+            "pd_devices": ["pd0"],
+            "put_staging_mib": 1,
+            "get_staging_mib": 1,
+            "copy_threads": 1,
+            "put_mbps_cap": 0,
+        }
+        self.cache, self.allocator, _ = _build_cache(
+            cleanup,
+            tree_core_backend="python",
+            storage_dir=registry,
+            storage_backend="victim_l3",
+            storage_extra_config={"victim_l3": section},
+        )
+        self.cc = self.cache.cache_controller
+        self.backend = self.cc.storage_backend
+        self.assertTrue(self.backend.enabled)
+        self.host_pool = self.cc.storage_host_pool
+        nodes = [
+            _insert(self.cache, self.allocator, _seq(i))
+            for i in range(_DEVICE_SEQS + 2)
+        ]
+        # The two oldest nodes are on host only; the first tick writes them.
+        return nodes[:2]
+
+    def _host_indices(self, node):
+        return node_host_value(self.cache, node, ComponentType.FULL)
+
+    def _prefetch_from_root(self, tokens):
+        handle = CacheRequestHandle(f"prefetch-{tokens[0]}", 0)
+        self.cache.prefetch_from_storage(
+            handle, self.cache.root_node_handle(), array("q", tokens), None, None
+        )
+        _tick_until(self.cache, lambda: self.cache.check_prefetch_progress(handle))
+
+    def _write_and_evict_host(self, host_nodes) -> bytes:
+        """Fill both host nodes with random bytes, let the exclusive L3 write
+        them, evict them from host and zero the freed pages; returns sequence
+        0's bytes as written."""
+        for seed, node in enumerate(host_nodes):
+            _fill_host_pages(self.host_pool, self._host_indices(node), seed=seed)
+        want = _host_page_bytes(self.host_pool, self._host_indices(host_nodes[0]))
+        freed = [self._host_indices(node) for node in host_nodes]
+        _tick_until(self.cache, lambda: not self.cache.ongoing_backup)
+        self.cache.evict_host(2 * _SEQ)
+        self.assertEqual(_match(self.cache, _seq(0)).host_hit_length, 0)
+        for indices in freed:
+            _fill_host_pages(self.host_pool, indices, seed=None)
+        return want
+
+    def test_a_page_written_ahead_of_host_eviction_reads_back_bit_for_bit(self):
+        """The oldest host node goes to lender memory through the exclusive
+        L3 write, and after host eviction a root lookup loads it back equal
+        to the evicted pages. Catches victim_l3 missing from HiCache's
+        zero-copy backends (every write refused) and page offset or staging
+        errors on a real host pool."""
+        want = self._write_and_evict_host(self._build(n_blocks=4))
+        self._prefetch_from_root(_seq(0))
+        node = _match(self.cache, _seq(0)).last_host_node
+        self.assertEqual(
+            _host_page_bytes(self.host_pool, self._host_indices(node)), want
+        )
 
 
 class TestExclusiveL3TrackerPageStates(CustomTestCase):
