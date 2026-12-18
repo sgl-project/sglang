@@ -1,6 +1,7 @@
 """Deferred-fold GDN ReplaySSM target verify on FlashInfer's u-cache kernels.
 
-Every GDN layer keeps, per mamba slot, an fp16 checkpoint ``S0`` plus a 32-entry
+Every GDN layer keeps, per mamba slot, a 16-bit checkpoint ``S0`` (the
+--mamba-ssm-dtype: fp16, or bf16 on the vendored SM103 / SM107 kernel) plus a 32-entry
 ring of ``(k_hat, u, g)`` records; a slot's live window is the ``hist_len`` records
 starting at ``cache_base``. One FlashInfer launch per layer and verify:
 
@@ -617,10 +618,10 @@ def reset_gdn_ucache_request_rows(
     )
 
 
-def _load_prefix_materialize() -> Callable:
+def _load_prefix_materialize(state_dtype: torch.dtype) -> Callable:
     # FlashInfer fixes PM's dtypes when flashinfer.gdn_kernels is first imported
-    # (GDN_UCACHE_STATE_DTYPE, set by the server-args hook); the pool is fp16 state
-    # with bf16 rings.
+    # (GDN_UCACHE_STATE_DTYPE, set by the server-args hook to the pool's state dtype);
+    # the rings are bf16.
     try:
         from flashinfer.gdn_kernels.gdn_prefix_materialize import (
             gdn_prefix_materialize,
@@ -632,12 +633,12 @@ def _load_prefix_materialize() -> Callable:
             "--enable-gdn-replayssm-ucache with radix decode inserts needs "
             "FlashInfer >= 0.7.3 (flashinfer.gdn_kernels.gdn_prefix_materialize)."
         ) from e
-    if (state_ty_torch(), ring_ty_torch()) != (torch.float16, torch.bfloat16):
+    if (state_ty_torch(), ring_ty_torch()) != (state_dtype, torch.bfloat16):
         raise RuntimeError(
             "gdn_prefix_materialize resolved state/ring dtypes "
-            f"{state_ty_torch()}/{ring_ty_torch()}, need float16/bfloat16: set "
-            "GDN_UCACHE_STATE_DTYPE=fp16 (and leave GDN_UCACHE_RING_DTYPE unset) "
-            "before flashinfer.gdn_kernels is first imported."
+            f"{state_ty_torch()}/{ring_ty_torch()}, need {state_dtype}/bfloat16: set "
+            "GDN_UCACHE_STATE_DTYPE to the state dtype (and leave GDN_UCACHE_RING_DTYPE "
+            "unset) before flashinfer.gdn_kernels is first imported."
         )
     return gdn_prefix_materialize
 
@@ -669,7 +670,7 @@ class GdnUcacheTrackMaterializer:
     def __init__(self, *, state: torch.Tensor, buffers: GdnUcacheBuffers):
         # One slot id addresses the state and the rings (no request-row rings).
         assert not buffers.by_request_row
-        self._materialize = _load_prefix_materialize()
+        self._materialize = _load_prefix_materialize(state.dtype)
         self._buffers = buffers
         self._num_layers, self._num_slots = state.shape[:2]
         pools = (state, buffers.k_ring, buffers.u_ring, buffers.g_ring)
@@ -864,6 +865,12 @@ class GdnUcacheVerifier:
         global _engaged_logged
         from sglang.srt.runtime_context import get_exec
 
+        if get_exec().mamba.mamba_ssm_dtype == "bfloat16" and not _vendored_flush(device):
+            capability = torch.cuda.get_device_capability(device)
+            raise ValueError(
+                "--enable-gdn-replayssm-ucache with --mamba-ssm-dtype bfloat16 needs the "
+                f"vendored SM103 / SM107 u-cache kernel, got SM{capability[0]}{capability[1]}"
+            )
         self._flush_kernel = _load_flush_kernel(device)
         self._options = gdn_ucache_flush_options(device)
         # SGLANG_ENABLE_GDN_UCACHE_FUSED_CONV / _NORM: the vendored kernel's conv prologue and

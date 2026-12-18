@@ -559,16 +559,21 @@ def _check_gdn_replayssm_ucache(server_args: Any) -> None:
         declare_resolution(
             server_args, "_handle_linear_attn_backend", mamba_ssm_dtype="float16"
         )
-    elif cfg.mamba_ssm_dtype != "float16":
+    elif cfg.mamba_ssm_dtype not in _GDN_UCACHE_STATE_DTYPES:
         raise ValueError(
-            f"{flag} requires --mamba-ssm-dtype float16 (the UMMA kernels keep an "
-            f"fp16 state pool); got {cfg.mamba_ssm_dtype!r}."
+            f"{flag} requires --mamba-ssm-dtype float16 or bfloat16 (the UMMA kernels "
+            f"keep a 16-bit state pool); got {cfg.mamba_ssm_dtype!r}."
         )
 
 
+# --mamba-ssm-dtype values the u-cache verify takes -> FlashInfer's GDN_UCACHE_STATE_DTYPE.
+_GDN_UCACHE_STATE_DTYPES = {"float16": "fp16", "bfloat16": "bf16"}
+
+
 def _pin_gdn_ucache_state_dtype_env(cfg: Any, *, flag: str) -> None:
-    """Sets GDN_UCACHE_STATE_DTYPE=fp16, refusing another value, when decode-time
-    radix inserts load FlashInfer's gdn_prefix_materialize."""
+    """Sets GDN_UCACHE_STATE_DTYPE to the state pool's dtype (fp16 / bf16), refusing
+    another value, when decode-time radix inserts load FlashInfer's
+    gdn_prefix_materialize."""
     # PM fixes its state dtype when flashinfer.gdn_kernels is first imported;
     # scheduler processes inherit this. The UMMA verify kernels take their dtypes
     # from the tensors, so the other configs leave the variable alone. After
@@ -580,11 +585,13 @@ def _pin_gdn_ucache_state_dtype_env(cfg: Any, *, flag: str) -> None:
         or not gdn_ucache_track_rings_supported()
     ):
         return
-    value = os.environ.setdefault("GDN_UCACHE_STATE_DTYPE", "fp16")
-    if value.strip().lower() != "fp16":
+    # None resolves to float16 (_check_gdn_replayssm_ucache)
+    want = _GDN_UCACHE_STATE_DTYPES.get(cfg.mamba_ssm_dtype, "fp16")
+    value = os.environ.setdefault("GDN_UCACHE_STATE_DTYPE", want)
+    if value.strip().lower() != want:
         raise ValueError(
-            f"{flag} needs GDN_UCACHE_STATE_DTYPE=fp16 (an fp16 state pool for "
-            f"gdn_prefix_materialize); got {value!r}."
+            f"{flag} needs GDN_UCACHE_STATE_DTYPE={want} (the {cfg.mamba_ssm_dtype} "
+            f"state pool for gdn_prefix_materialize); got {value!r}."
         )
 
 
@@ -717,23 +724,25 @@ def _check_gdn_replayssm_ucache_megakernel(cfg: Any, *, flag: str) -> None:
 
 
 def _is_gdn_ucache_pd_prefill(cfg: Any) -> bool:
-    """A PD prefill feeding u-cache decoders: it ships the fp16 GDN state they keep, and
+    """A PD prefill feeding u-cache decoders: it ships the 16-bit GDN state they keep, and
     runs no decode or verify kernel, so the bf16-state FlashInfer checks do not apply."""
     if (
         not envs.SGLANG_ENABLE_GDN_UCACHE_PD.get()
         or cfg.disaggregation_mode != "prefill"
     ):
         return False
-    # The transfer copies state bytes as is; a bf16 prefill would feed fp16 decoders
-    # reinterpreted bits (the PD handshake also checks it, see gdn_ucache_pd_dtype_tag).
-    if cfg.mamba_ssm_dtype != "float16":
+    # The transfer copies state bytes as is, so the prefill keeps its decoders' state
+    # dtype (the PD handshake checks they match, see gdn_ucache_pd_dtype_tag).
+    if cfg.mamba_ssm_dtype not in _GDN_UCACHE_STATE_DTYPES:
         raise ValueError(
             "SGLANG_ENABLE_GDN_UCACHE_PD=1 on a PD prefill requires --mamba-ssm-dtype "
-            f"float16, the GDN state of its u-cache decoders; got {cfg.mamba_ssm_dtype!r}."
+            "float16 or bfloat16, the GDN state of its u-cache decoders; got "
+            f"{cfg.mamba_ssm_dtype!r}."
         )
     logger.info(
-        "SGLANG_ENABLE_GDN_UCACHE_PD: PD prefill keeps an fp16 GDN state for "
-        "u-cache decoders."
+        "SGLANG_ENABLE_GDN_UCACHE_PD: PD prefill keeps a %s GDN state for "
+        "u-cache decoders.",
+        cfg.mamba_ssm_dtype,
     )
     return True
 

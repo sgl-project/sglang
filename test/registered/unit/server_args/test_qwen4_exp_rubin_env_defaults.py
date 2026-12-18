@@ -1,8 +1,9 @@
 import os
 import unittest
 from types import SimpleNamespace
-from unittest.mock import patch
+from unittest.mock import ANY, patch
 
+from sglang.srt.arg_groups import attention_hook
 from sglang.srt.arg_groups import qwen4_exp_gb300_hook as hook
 from sglang.srt.environ import envs
 from sglang.test.ci.ci_register import register_cpu_ci
@@ -40,7 +41,56 @@ def _rubin_defaults(cfg):
         return dict(os.environ)
 
 
+def _ucache_state_dtype_check(mamba_ssm_dtype):
+    """_check_gdn_replayssm_ucache's state dtype gate alone (model / spec / cache checks stubbed)."""
+    cfg = SimpleNamespace(mamba_ssm_dtype=mamba_ssm_dtype)
+    with (
+        patch.object(attention_hook, "resolving_view", return_value=cfg),
+        patch.object(attention_hook, "_check_gdn_replayssm_ucache_model"),
+        patch.object(attention_hook, "_check_gdn_replayssm_ucache_spec"),
+        patch.object(attention_hook, "_check_gdn_replayssm_ucache_cache"),
+        patch.object(attention_hook, "_check_gdn_replayssm_ucache_megakernel"),
+        patch.object(attention_hook, "declare_resolution") as declare,
+    ):
+        attention_hook._check_gdn_replayssm_ucache(SimpleNamespace())
+    return declare
+
+
+def _ucache_pinned_state_dtype(mamba_ssm_dtype, env):
+    cfg = SimpleNamespace(
+        mamba_ssm_dtype=mamba_ssm_dtype,
+        disable_radix_cache=False,
+        radix_cache_skip_decode_insert=False,
+    )
+    with (
+        patch.dict(os.environ, env, clear=True),
+        patch.object(
+            attention_hook, "gdn_ucache_track_rings_supported", return_value=True
+        ),
+    ):
+        attention_hook._pin_gdn_ucache_state_dtype_env(cfg, flag="--u")
+        return os.environ["GDN_UCACHE_STATE_DTYPE"]
+
+
 class TestQwen4ExpRubinEnvDefaults(CustomTestCase):
+    def test_ucache_takes_an_fp16_or_bf16_state_pool(self):
+        # The Rubin T point serves the u-cache verify on the precedented bf16 state as well.
+        for dtype in ("float16", "bfloat16"):
+            with self.subTest(dtype=dtype):
+                _ucache_state_dtype_check(dtype).assert_not_called()
+        _ucache_state_dtype_check(None).assert_called_once_with(
+            ANY, "_handle_linear_attn_backend", mamba_ssm_dtype="float16"
+        )
+        with self.assertRaisesRegex(ValueError, "float16 or bfloat16"):
+            _ucache_state_dtype_check("float32")
+
+    def test_ucache_pins_the_materialize_state_dtype_to_the_pool(self):
+        self.assertEqual(_ucache_pinned_state_dtype("float16", {}), "fp16")
+        self.assertEqual(_ucache_pinned_state_dtype(None, {}), "fp16")
+        self.assertEqual(_ucache_pinned_state_dtype("bfloat16", {}), "bf16")
+        with self.assertRaisesRegex(ValueError, "GDN_UCACHE_STATE_DTYPE=bf16"):
+            _ucache_pinned_state_dtype("bfloat16", {"GDN_UCACHE_STATE_DTYPE": "fp16"})
+
     def test_every_rubin_layout_keeps_fused_routing_above_16_rows(self):
         # FlashInfer reads the same name (unset = auto), so every Rubin layout sets it explicitly.
         layouts = set()
