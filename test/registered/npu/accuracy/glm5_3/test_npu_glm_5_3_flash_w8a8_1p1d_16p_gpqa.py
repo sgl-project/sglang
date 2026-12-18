@@ -164,6 +164,10 @@ GLM_5_3_FLASH_PD_SEP_PREFILL_ARGS = [
     "mooncake",
     "--enable-cache-report",
     *GLM_5_3_FLASH_PD_SEP_SPECULATIVE_ARGS,
+    "--reasoning-parser",
+    "glm45",
+    "--tool-call-parser",
+    "glm47",
 ]
 
 GLM_5_3_FLASH_PD_SEP_DECODE_ARGS = [
@@ -218,6 +222,10 @@ GLM_5_3_FLASH_PD_SEP_DECODE_ARGS = [
     "--mamba-track-interval",
     512,
     *GLM_5_3_FLASH_PD_SEP_SPECULATIVE_ARGS,
+    "--reasoning-parser",
+    "glm45",
+    "--tool-call-parser",
+    "glm47",
 ]
 
 
@@ -293,8 +301,6 @@ class TestNPUGLM5_3_FLASH_W8A8_1P1D_16P_GPQA(TestNpuAccuracyMultiNodePdSepTestCa
                 **mooncake_envs,
             },
             "router_args": [
-                "--policy",
-                "round_robin",
                 "--request-timeout-secs",
                 7200,
                 "--disable-circuit-breaker",

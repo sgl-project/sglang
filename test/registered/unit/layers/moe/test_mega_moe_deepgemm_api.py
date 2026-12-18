@@ -641,6 +641,103 @@ class TestDeepGemmMegaMoeApi(CustomTestCase):
         )
         return experts
 
+    def _make_nvfp4_mega_fixture(self):
+        self.deep_gemm.mega_moe_pre_dispatch = MagicMock()
+        self.deep_gemm.fp8_fp4_mega_moe = MagicMock()
+        buf = SimpleNamespace(
+            group=SimpleNamespace(size=lambda: 1),
+            num_experts=4,
+            num_max_tokens_per_rank=64,
+            num_topk=2,
+            mma_type="nvfp4xnvfp4",
+            x=None,
+            x_sf=None,
+            x_scales=None,
+            topk_idx=None,
+            topk_weights=None,
+        )
+        experts = SimpleNamespace(
+            num_experts=4,
+            _mega_moe_nvfp4=True,
+            _mega_moe_w4a4=False,
+            _mega_moe_trtllm_layout=False,
+            mega_l1_weights=(None, None),
+            mega_l2_weights=(None, None),
+            mega_l1_alphas=None,
+            mega_l2_alphas=None,
+            mega_l2_act_scales=None,
+        )
+        return buf, experts
+
+    def test_run_mega_routed_experts_combine_epilogue_and_zero_tokens(self):
+        buf, experts = self._make_nvfp4_mega_fixture()
+        epilogue_mxfp8 = SimpleNamespace(
+            y_sf=torch.zeros((1, 1, 32, 4), dtype=torch.int32)
+        )
+        epilogue_bf16 = SimpleNamespace(y_sf=None)
+        with (
+            patch.dict(sys.modules, {"deep_gemm": self.deep_gemm}),
+            patch.object(mega_moe, "_device_sm", 100),
+            patch.object(mega_moe, "_mega_moe_global_tokens_hint", return_value=None),
+        ):
+            y = mega_moe.run_mega_routed_experts(
+                experts,
+                torch.zeros((4, 128), dtype=torch.bfloat16),
+                torch.zeros((4, 2), dtype=torch.int32),
+                torch.ones((4, 2), dtype=torch.float32),
+                hidden_size=128,
+                intermediate_size=256,
+                top_k=2,
+                num_tokens=4,
+                buf=buf,
+                combine_epilogue=epilogue_mxfp8,
+            )
+            self.assertEqual((y.shape, y.dtype), ((4, 128), torch.float8_e4m3fn))
+            self.assertIs(
+                self.deep_gemm.fp8_fp4_mega_moe.call_args.kwargs.get(
+                    "combine_epilogue"
+                ),
+                epilogue_mxfp8,
+            )
+
+            y_bf16 = mega_moe.run_mega_routed_experts(
+                experts,
+                torch.zeros((4, 128), dtype=torch.bfloat16),
+                torch.zeros((4, 2), dtype=torch.int32),
+                torch.ones((4, 2), dtype=torch.float32),
+                hidden_size=128,
+                intermediate_size=256,
+                top_k=2,
+                num_tokens=4,
+                buf=buf,
+                combine_epilogue=epilogue_bf16,
+            )
+            self.assertEqual((y_bf16.shape, y_bf16.dtype), ((4, 128), torch.bfloat16))
+
+            y_empty = mega_moe.run_mega_routed_experts(
+                experts,
+                torch.zeros((0, 128), dtype=torch.bfloat16),
+                None,
+                None,
+                hidden_size=128,
+                intermediate_size=256,
+                top_k=2,
+                num_tokens=0,
+                buf=buf,
+                combine_epilogue=epilogue_mxfp8,
+            )
+            self.assertEqual((y_empty.shape, y_empty.dtype), ((0, 128), torch.bfloat16))
+            self.assertNotIn(
+                "combine_epilogue", self.deep_gemm.fp8_fp4_mega_moe.call_args.kwargs
+            )
+
+    def test_mega_moe_uses_fp8_combine_env_parsing(self):
+        for val, expected in (("0", False), ("", False), ("1", True)):
+            mega_moe.mega_moe_uses_fp8_combine.cache_clear()
+            with patch.dict("os.environ", {"DG_USE_FP8_COMBINE": val}):
+                self.assertEqual(mega_moe.mega_moe_uses_fp8_combine(), expected)
+        mega_moe.mega_moe_uses_fp8_combine.cache_clear()
+
     def _get_test_buffer(self, group):
         with patch.dict(sys.modules, {"deep_gemm": self.deep_gemm}):
             return mega_moe._get_mega_moe_symm_buffer(

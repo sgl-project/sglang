@@ -165,6 +165,9 @@ class _LoaderHarness(nn.Module):
     """The slice of Qwen4ExpForConditionalGeneration that load_weights touches."""
 
     load_weights = Qwen4ExpForConditionalGeneration.load_weights
+    is_unused_checkpoint_weight = staticmethod(
+        Qwen4ExpForConditionalGeneration.is_unused_checkpoint_weight
+    )
 
     def __init__(self, embedding, num_sync_shards):
         super().__init__()
