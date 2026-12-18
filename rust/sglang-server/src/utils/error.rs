@@ -31,6 +31,13 @@ pub enum Error {
     #[error("to_scheduler channel full")]
     QueueFull(QueueStage),
 
+    /// MM family admission turned the request away: its media is new and the
+    /// MM queue is at or above its high-water mark (`FamilyAdmission`).
+    /// Surfaced as 429, not a full queue's 503, so a router does not count it
+    /// toward ejecting the engine.
+    #[error("mm queue above its high-water mark: new media refused")]
+    MmFamilyShed,
+
     /// Client went away mid-stream. Drives `Aborted`, not `Failed`.
     #[error("client disconnected")]
     Disconnected,
@@ -53,7 +60,7 @@ impl Error {
                 | Error::Detokenize(_)
                 | Error::Codec(_)
                 | Error::Internal(_)
-        )
+        ) || matches!(self, Error::Encode(MediaError::Status(abort)) if abort.http_status().is_server_error())
     }
 
     /// Why the client's request is at fault, as the client reads it, or `None`
@@ -64,6 +71,9 @@ impl Error {
             Error::Validation(message) | Error::Encode(MediaError::Client(message)) => {
                 Some(message)
             }
+            Error::Encode(MediaError::Status(abort)) if abort.http_status().is_client_error() => {
+                Some(abort.client_message())
+            }
             _ => None,
         }
     }
@@ -71,23 +81,27 @@ impl Error {
 
 /// The stage queue a request found full: the `stage` label of
 /// `sglang:frontend_queue_full_total`. Intake has none: a request waits for
-/// room in its inbox rather than being refused.
+/// room in its inbox rather than being refused. `MmFamily` is the MM queue
+/// turning new media away above its high-water mark (`Error::MmFamilyShed`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum QueueStage {
     Tokenizer,
     Mm,
     Scheduler,
+    MmFamily,
 }
 
 impl QueueStage {
-    pub const ALL: [QueueStage; 3] = [Self::Tokenizer, Self::Mm, Self::Scheduler];
+    pub const ALL: [QueueStage; 4] = [Self::Tokenizer, Self::Mm, Self::Scheduler, Self::MmFamily];
 
-    /// The `stage` label, as `sglang:frontend_queue_depth` names the queue.
+    /// The `stage` label, as `sglang:frontend_queue_depth` names the queue
+    /// (`mm_family` has no depth of its own: it is the `mm` queue's).
     pub fn label(self) -> &'static str {
         match self {
             Self::Tokenizer => "tokenizer",
             Self::Mm => "mm",
             Self::Scheduler => "scheduler",
+            Self::MmFamily => "mm_family",
         }
     }
 }

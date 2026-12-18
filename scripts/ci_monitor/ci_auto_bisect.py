@@ -19,12 +19,15 @@ Usage:
 """
 
 import argparse
+import hashlib
+import io
 import json
 import os
 import re
 import subprocess
 import sys
 import time
+import zipfile
 from dataclasses import asdict, dataclass, field
 from datetime import datetime
 from typing import Dict, List, Optional, Tuple
@@ -52,6 +55,50 @@ EXCLUDED_JOBS = [
 
 # Number of recent scheduled runs to analyze
 SCHEDULED_RUN_LIMIT = 6
+# XPU runs every 3h, so 6 runs is only 18h; 16 runs keeps ~2 days of history
+SCHEDULED_RUN_LIMITS = {"pr-test-xpu.yml": 16}
+
+# Verdict memory: earlier bisect runs' results artifacts are read back, so a failure
+# that keeps failing with the same error keeps its first verdict after its last pass
+# leaves the window.
+BISECT_WORKFLOW_FILE = "ci-auto-bisect.yml"
+BISECT_ARTIFACT_FILE = "bisect_results.json"
+MEMORY_LOOKBACK_RUNS = 10
+
+# git resolves pathspecs against the cwd and the workflow runs this script from
+# scripts/ci_monitor, so every git call runs from the repo root.
+REPO_ROOT = os.path.abspath(
+    os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "..")
+)
+
+# A failure in a job step matching this, with no test step failing, is infrastructure
+# (dependency install, container, checkout), not a code regression.
+_INFRA_STEP_RE = re.compile(
+    r"install|set ?up|checkout|pull|docker|container|cache|download|login|clean",
+    re.IGNORECASE,
+)
+_RUNNER_LOST_RE = re.compile(
+    r"The runner has received a shutdown signal|lost communication with the server"
+    r"|No space left on device"
+)
+_STEP_TIMEOUT_RE = re.compile(r"The action '([^']+)' has timed out after (\d+) minutes")
+# Network/registry errors; a plain install error can be a broken dependency in the PR
+_NETWORK_ERROR_RE = re.compile(
+    r"Could not resolve host|Temporary failure in name resolution|Connection reset by peer"
+    r"|Connection timed out|Read timed out|TLS handshake timeout|toomanyrequests"
+    r"|HTTP (?:status )?(?:429|50[234])|50[234] (?:Bad Gateway|Service Unavailable|Gateway Time-?out)",
+    re.IGNORECASE,
+)
+
+# Identifiers named in a Python error; `git log -S` finds the commit that changed them.
+_ERROR_IDENT_RES = [
+    re.compile(r"has no attribute '(\w+)'"),
+    re.compile(r"cannot import name '(\w+)'"),
+    re.compile(r"unexpected keyword argument '(\w+)'"),
+    re.compile(r"required (?:positional|keyword-only) arguments?: '(\w+)'"),
+    re.compile(r"name '(\w+)' is not defined"),
+    re.compile(r"No module named '([\w.]+)'"),
+]
 
 # Default scheduled workflow and the hardware label passed to Claude
 DEFAULT_WORKFLOW_FILE = "pr-test.yml"
@@ -96,6 +143,10 @@ class FailureTarget:
     test_total_failures: int = 0
     # pytest node ID ("file.py::Class::test[param]"); empty for file-level failures
     test_id: str = ""
+    # Newest passing run before the streak; the regression landed after it
+    last_pass_sha: str = ""
+    # Steps that failed in the most recent failing job
+    failed_steps: List[str] = field(default_factory=list)
 
     @property
     def test_label(self) -> str:
@@ -111,6 +162,8 @@ class BisectionContext:
     error_signature: str = ""
     runner_correlation: Dict = field(default_factory=dict)
     candidate_commits: List[str] = field(default_factory=list)
+    # identifier from the error -> commits in range that added or removed it
+    pickaxe_commits: Dict[str, List[str]] = field(default_factory=dict)
 
 
 @dataclass
@@ -126,6 +179,8 @@ class BisectionResult:
     recommended_fix: str = ""
     raw_response: str = ""
     tokens_used: int = 0
+    # Set when the verdict came from an earlier bisect run with the same error
+    reused_from: str = ""
 
 
 # ---------------------------------------------------------------------------
@@ -198,9 +253,10 @@ def fetch_scheduled_runs(
     token: str, workflow_file: str = DEFAULT_WORKFLOW_FILE
 ) -> List[dict]:
     """Fetch recent scheduled runs of workflow_file on main. ~1 API call."""
-    print(f"Fetching {SCHEDULED_RUN_LIMIT} recent scheduled {workflow_file} runs...")
+    limit = SCHEDULED_RUN_LIMITS.get(workflow_file, SCHEDULED_RUN_LIMIT)
+    print(f"Fetching {limit} recent scheduled {workflow_file} runs...")
     url = f"{GITHUB_API}/repos/{REPO}/actions/workflows/{workflow_file}/runs"
-    data = _gh_get(url, token, {"event": "schedule", "per_page": SCHEDULED_RUN_LIMIT})
+    data = _gh_get(url, token, {"event": "schedule", "per_page": limit})
     if not data:
         return []
     runs = data.get("workflow_runs", [])
@@ -370,7 +426,7 @@ def _find_last_running_test(logs: str) -> Optional[Dict]:
 def analyze_scheduled_failures(
     token: str,
     min_streak: int = 1,
-    max_failures: int = 10,
+    max_failures: Optional[int] = 10,
     workflow_file: str = DEFAULT_WORKFLOW_FILE,
     hardware: str = DEFAULT_HARDWARE,
 ) -> Tuple[List[FailureTarget], Dict[int, str]]:
@@ -398,6 +454,7 @@ def analyze_scheduled_failures(
     job_first_fail: Dict[str, dict] = {}
     job_last_fail: Dict[str, dict] = {}
     job_recent: Dict[str, List[str]] = {}
+    job_last_pass: Dict[str, str] = {}
 
     print(f"\nAnalyzing {len(sorted_runs)} runs for job failure streaks...")
     api_calls = 1  # The initial list-runs call
@@ -419,7 +476,9 @@ def analyze_scheduled_failures(
 
         for job in jobs:
             name = job.get("name", "")
-            if any(name.startswith(ex) for ex in EXCLUDED_JOBS):
+            if any(name.startswith(ex) for ex in EXCLUDED_JOBS) or _is_aggregator_job(
+                name
+            ):
                 continue
 
             conclusion = job.get("conclusion")
@@ -438,16 +497,23 @@ def analyze_scheduled_failures(
                         "created_at": created_at,
                         "job_url": job_url,
                         "job_id": job_id,
+                        "last_pass_sha": job_last_pass.get(name, ""),
                     }
                 job_last_fail[name] = {
                     "head_sha": head_sha,
                     "created_at": created_at,
                     "job_url": job_url,
                     "job_id": job_id,
+                    "failed_steps": [
+                        s.get("name", "")
+                        for s in job.get("steps") or []
+                        if s.get("conclusion") == "failure"
+                    ],
                 }
                 job_recent[name].append("❌")
             elif conclusion == "success":
                 job_streak[name] = 0
+                job_last_pass[name] = head_sha
                 job_first_fail.pop(name, None)
                 job_last_fail.pop(name, None)
                 job_recent[name].append("✅")
@@ -510,6 +576,8 @@ def analyze_scheduled_failures(
                 recent_run_statuses=data["recent"],
                 test_streak=data["streak"],
                 test_total_failures=data["streak"],
+                last_pass_sha=first_fail.get("last_pass_sha", ""),
+                failed_steps=last_fail.get("failed_steps", []),
             )
 
         if test_failures:
@@ -547,17 +615,36 @@ def analyze_scheduled_failures(
 # ---------------------------------------------------------------------------
 
 
+def _git(args: List[str], timeout: int = 30) -> subprocess.CompletedProcess:
+    return subprocess.run(
+        ["git", *args], cwd=REPO_ROOT, capture_output=True, text=True, timeout=timeout
+    )
+
+
+def _range_specs(first_sha: str, last_sha: str, last_pass_sha: str = "") -> List[str]:
+    """Revision ranges to try, best first.
+
+    The regression landed after the last passing run, so last_pass..last_failure is
+    the real range. Without a pass in the window, fall back to first_failure~1.
+    """
+    full_last = resolve_sha(last_sha)
+    if last_pass_sha:
+        return [f"{resolve_sha(last_pass_sha)}..{full_last}"]
+    full_first = resolve_sha(first_sha)
+    return [f"{full_first}~1..{full_last}", f"{full_first}..{full_last}"]
+
+
+def _is_aggregator_job(name: str) -> bool:
+    """finish / pr-test-extra-finish only mirror the real jobs' results."""
+    return name.rsplit(" / ", 1)[-1].endswith("finish")
+
+
 def resolve_sha(short_sha: str) -> str:
     """Resolve a short SHA to a full SHA using git rev-parse."""
     if not short_sha:
         return ""
     try:
-        result = subprocess.run(
-            ["git", "rev-parse", short_sha],
-            capture_output=True,
-            text=True,
-            timeout=10,
-        )
+        result = _git(["rev-parse", short_sha], timeout=10)
         if result.returncode == 0:
             return result.stdout.strip()
     except (subprocess.TimeoutExpired, FileNotFoundError):
@@ -565,44 +652,19 @@ def resolve_sha(short_sha: str) -> str:
     return short_sha
 
 
-def get_commits_between(first_sha: str, last_sha: str) -> List[str]:
-    """Get commit list between two SHAs using git log.
-
-    Uses first_sha~1..last_sha to include the first failure commit itself,
-    since that commit may be the one that introduced the regression.
-    """
+def get_commits_between(
+    first_sha: str, last_sha: str, last_pass_sha: str = ""
+) -> List[str]:
+    """Get the commits that can contain the regression (see _range_specs)."""
     if not first_sha or not last_sha:
         return []
 
-    full_first = resolve_sha(first_sha)
-    full_last = resolve_sha(last_sha)
-
-    # Try first_sha~1 to include the first failure commit itself
     try:
-        result = subprocess.run(
-            ["git", "log", "--oneline", f"{full_first}~1..{full_last}"],
-            capture_output=True,
-            text=True,
-            timeout=30,
-        )
-        if result.returncode == 0:
-            lines = [l for l in result.stdout.strip().split("\n") if l]
-            if len(lines) > 50:
-                return (
-                    lines[:25]
-                    + [f"... ({len(lines) - 50} commits omitted) ..."]
-                    + lines[-25:]
-                )
-            return lines
-        # Fallback: ~1 may fail on root commit or missing SHA
-        print(f"    Note: first_sha~1 failed, falling back to exclusive range")
-        result = subprocess.run(
-            ["git", "log", "--oneline", f"{full_first}..{full_last}"],
-            capture_output=True,
-            text=True,
-            timeout=30,
-        )
-        if result.returncode == 0:
+        for spec in _range_specs(first_sha, last_sha, last_pass_sha):
+            result = _git(["log", "--oneline", spec])
+            if result.returncode != 0:
+                print(f"    Note: git log {spec} failed, trying the next range")
+                continue
             lines = [l for l in result.stdout.strip().split("\n") if l]
             if len(lines) > 50:
                 return (
@@ -616,33 +678,88 @@ def get_commits_between(first_sha: str, last_sha: str) -> List[str]:
     return []
 
 
-def get_candidate_commits(first_sha: str, last_sha: str, test_file: str) -> List[str]:
+def get_candidate_commits(
+    first_sha: str, last_sha: str, test_file: str, last_pass_sha: str = ""
+) -> List[str]:
     """Get commits that touch files related to the failing test."""
     if not first_sha or not last_sha or test_file == "<job-level>":
         return []
-
-    full_first = resolve_sha(first_sha)
-    full_last = resolve_sha(last_sha)
 
     related_paths = _infer_related_paths(test_file)
     if not related_paths:
         return []
 
     try:
-        # Use first_sha~1 to include the first failure commit itself
-        result = subprocess.run(
-            ["git", "log", "--oneline", f"{full_first}~1..{full_last}", "--"]
-            + related_paths,
-            capture_output=True,
-            text=True,
-            timeout=30,
-        )
-        if result.returncode == 0:
-            lines = [l for l in result.stdout.strip().split("\n") if l]
-            return lines[:15]
+        for spec in _range_specs(first_sha, last_sha, last_pass_sha):
+            result = _git(["log", "--oneline", spec, "--"] + related_paths)
+            if result.returncode == 0:
+                lines = [l for l in result.stdout.strip().split("\n") if l]
+                return lines[:15]
     except (subprocess.TimeoutExpired, FileNotFoundError):
         pass
     return []
+
+
+def extract_error_identifiers(error_signature: str, limit: int = 3) -> List[str]:
+    """Identifiers the error names, e.g. 'x' in "has no attribute 'x'"."""
+    found: List[str] = []
+    for pattern in _ERROR_IDENT_RES:
+        for ident in pattern.findall(error_signature or ""):
+            if len(ident) >= 4 and ident not in found:
+                found.append(ident)
+    return found[:limit]
+
+
+def get_pickaxe_commits(
+    first_sha: str, last_sha: str, identifiers: List[str], last_pass_sha: str = ""
+) -> Dict[str, List[str]]:
+    """Commits in range that add or remove each identifier (git log -S)."""
+    if not first_sha or not last_sha or not identifiers:
+        return {}
+    spec = _range_specs(first_sha, last_sha, last_pass_sha)[0]
+    hits: Dict[str, List[str]] = {}
+    for ident in identifiers:
+        try:
+            result = _git(["log", "--oneline", f"-S{ident}", spec], timeout=120)
+        except subprocess.TimeoutExpired:
+            continue
+        lines = [l for l in result.stdout.strip().split("\n") if l]
+        if result.returncode == 0 and lines:
+            hits[ident] = lines[:5]
+    return hits
+
+
+def classify_infra_failure(
+    target: "FailureTarget", logs: str
+) -> Optional[Tuple[str, str]]:
+    """(classification, reason) when a job failed before any test could fail.
+
+    Only for job-level targets: when tests ran, the parser yields test targets.
+    """
+    if target.test_file != "<job-level>":
+        return None
+    logs = _ANSI_ESCAPE_RE.sub("", logs or "")
+    if _RUNNER_LOST_RE.search(logs):
+        return "hardware_issue", "The runner was lost or out of disk during the job."
+    steps = target.failed_steps
+    if steps and not any("test" in step.lower() for step in steps):
+        infra_steps = [step for step in steps if _INFRA_STEP_RE.search(step)]
+        timeouts = {
+            m.group(1): m.group(2)
+            for m in _STEP_TIMEOUT_RE.finditer(logs)
+            if m.group(1) in infra_steps
+        }
+        network = _NETWORK_ERROR_RE.search(logs)
+        if timeouts:
+            step, minutes = next(iter(timeouts.items()))
+            reason = f"Non-test step '{step}' timed out after {minutes} minutes"
+        elif infra_steps and network:
+            reason = f"Non-test step '{infra_steps[0]}' hit '{network.group(0)}'"
+        else:
+            # e.g. a broken dependency pin: let Claude read the error
+            return None
+        return "infra", reason + "; no test ran, so no commit is implicated."
+    return None
 
 
 def _infer_related_paths(test_file: str) -> List[str]:
@@ -826,11 +943,16 @@ def gather_bisection_context(
     """
     print(f"  Gathering context for {target.test_label} in {target.job_name}...")
 
-    commits = get_commits_between(target.first_failure_sha, target.last_failure_sha)
+    commits = get_commits_between(
+        target.first_failure_sha, target.last_failure_sha, target.last_pass_sha
+    )
     print(f"    Found {len(commits)} commits in range")
 
     candidates = get_candidate_commits(
-        target.first_failure_sha, target.last_failure_sha, target.test_file
+        target.first_failure_sha,
+        target.last_failure_sha,
+        target.test_file,
+        target.last_pass_sha,
     )
     print(f"    Found {len(candidates)} candidate commits")
 
@@ -850,11 +972,21 @@ def gather_bisection_context(
         else:
             print("    Warning: No logs retrieved")
 
+    pickaxe = get_pickaxe_commits(
+        target.first_failure_sha,
+        target.last_failure_sha,
+        extract_error_identifiers(error_sig),
+        target.last_pass_sha,
+    )
+    for ident, hits in pickaxe.items():
+        print(f"    git log -S{ident}: {len(hits)} commit(s)")
+
     return BisectionContext(
         target=target,
         commits_between=commits,
         error_signature=error_sig,
         candidate_commits=candidates,
+        pickaxe_commits=pickaxe,
     )
 
 
@@ -930,6 +1062,132 @@ def load_bisect_skill() -> str:
 
 
 # ---------------------------------------------------------------------------
+# Verdict memory
+# ---------------------------------------------------------------------------
+
+_EXCEPTION_LINE_RE = re.compile(r"\b\w*(?:Error|Exception|Exit|Interrupt)\b:?.*")
+# unittest "FAIL: test_x (mod.Class.test_x)" and the innermost traceback frame
+_UNITTEST_CASE_RE = re.compile(r"^(?:FAIL|ERROR): (\w+ \([\w.]+\))", re.MULTILINE)
+_FRAME_RE = re.compile(r'File "(?:[^"]*/)?([^"/]+)", line \d+, in (\w+)')
+_NOISE_RES = [
+    (re.compile(r"0x[0-9a-fA-F]+"), "0x"),
+    (re.compile(r"/tmp/\S+"), "/tmp/"),
+    (re.compile(r"\d+(?:\.\d+)?"), "N"),
+]
+
+
+def error_fingerprint(error_signature: str) -> str:
+    """Stable hash of an error: its exception lines with numbers, addresses and
+    temp paths masked, so the same failure on a later run hashes the same."""
+    text = _LOG_TIMESTAMP_RE.sub("", _ANSI_ESCAPE_RE.sub("", error_signature or ""))
+    lines = [m.group(0).strip() for m in _EXCEPTION_LINE_RE.finditer(text)]
+    if not lines:
+        lines = [l.strip() for l in text.splitlines() if l.strip()][-5:]
+    where = _UNITTEST_CASE_RE.findall(text)[-1:] or [
+        ":".join(f) for f in _FRAME_RE.findall(text)[-1:]
+    ]
+    # A bare "AssertionError" with no test or frame matches any failure in the file
+    if not where and all(re.fullmatch(r"\w+:?", l) for l in lines):
+        return ""
+    core = "\n".join(where + lines[-3:])
+    for pattern, repl in _NOISE_RES:
+        core = pattern.sub(repl, core)
+    return hashlib.sha1(core.encode()).hexdigest()[:12] if core else ""
+
+
+def failure_key(target: "FailureTarget", error_signature: str) -> str:
+    fp = error_fingerprint(error_signature)
+    return f"{target.job_name}|{target.test_label}|{fp}" if fp else ""
+
+
+def is_reusable(record: dict) -> bool:
+    """Only a confident regression with a culprit is carried forward."""
+    return (
+        record.get("classification") == "code_regression"
+        and bool(record.get("suspected_commit"))
+        and record.get("confidence") in ("high", "medium")
+    )
+
+
+def same_streak(record: dict, target: "FailureTarget") -> bool:
+    """False if the job passed after the record's streak started.
+
+    With the last pass visible, the current streak's first failure is known exactly,
+    so a record from an earlier streak has a different first_failure_sha.
+    """
+    if not target.last_pass_sha:
+        return True
+    return record.get("first_failure_sha") == target.first_failure_sha
+
+
+def select_memory(outputs: List[dict], workflow_file: str) -> Dict[str, dict]:
+    """Memory from the newest earlier output for the same scheduled workflow."""
+    for output in outputs:
+        if output.get("workflow_file") == workflow_file:
+            return dict(output.get("memory") or {})
+    return {}
+
+
+def load_previous_memory(token: str, workflow_file: str) -> Dict[str, dict]:
+    """Read back earlier bisect runs' artifacts (newest first). ~2 API calls per run."""
+    url = f"{GITHUB_API}/repos/{REPO}/actions/workflows/{BISECT_WORKFLOW_FILE}/runs"
+    data = _gh_get(url, token, {"status": "success", "per_page": MEMORY_LOOKBACK_RUNS})
+    outputs: List[dict] = []
+    for run in (data or {}).get("workflow_runs", []):
+        if str(run.get("id")) == os.environ.get("GITHUB_RUN_ID"):
+            continue
+        arts = _gh_get(
+            f"{GITHUB_API}/repos/{REPO}/actions/runs/{run['id']}/artifacts", token
+        )
+        for art in (arts or {}).get("artifacts", []):
+            if art.get("expired") or not art.get("name", "").startswith(
+                "ci-auto-bisect"
+            ):
+                continue
+            try:
+                resp = requests.get(
+                    art["archive_download_url"], headers=_gh_headers(token), timeout=60
+                )
+                if resp.status_code != 200:
+                    continue
+                with zipfile.ZipFile(io.BytesIO(resp.content)) as z:
+                    outputs.append(json.loads(z.read(BISECT_ARTIFACT_FILE)))
+            except (
+                requests.RequestException,
+                KeyError,
+                ValueError,
+                zipfile.BadZipFile,
+            ):
+                continue
+        memory = select_memory(outputs, workflow_file)
+        if memory or any(o.get("workflow_file") == workflow_file for o in outputs):
+            print(f"Loaded {len(memory)} remembered verdict(s) from run {run['id']}")
+            return memory
+    print("No earlier verdicts found for this workflow")
+    return {}
+
+
+def memory_record(result: "BisectionResult", previous: Optional[dict] = None) -> dict:
+    t = result.target
+    record = {
+        "classification": result.classification,
+        "confidence": result.confidence,
+        "suspected_commit": result.suspected_commit,
+        "suspected_pr": result.suspected_pr,
+        "evidence_summary": result.evidence_summary,
+        "recommended_fix": result.recommended_fix,
+        "last_pass_sha": t.last_pass_sha,
+        "first_failure_sha": t.first_failure_sha,
+        "first_seen": t.first_failure_date,
+    }
+    if previous:
+        # Keep the original range and date: they came from when the pass was visible
+        for k in ("last_pass_sha", "first_failure_sha", "first_seen"):
+            record[k] = previous.get(k) or record[k]
+    return record
+
+
+# ---------------------------------------------------------------------------
 # Claude API integration
 # ---------------------------------------------------------------------------
 
@@ -966,6 +1224,15 @@ def build_prompt(context: BisectionContext, skill_content: str = "") -> str:
         runner_str = "\n".join(runner_lines)
 
     error_str = context.error_signature or "No error logs available"
+    pickaxe_str = (
+        "\n".join(
+            f"{ident}: " + "; ".join(hits)
+            for ident, hits in context.pickaxe_commits.items()
+        )
+        if context.pickaxe_commits
+        else "No identifier from the error was added or removed in range"
+    )
+    range_start = t.last_pass_sha if t.last_pass_sha else f"{t.first_failure_sha}~1"
 
     methodology = f"""## Analysis Methodology (from bisect skill definition)
 
@@ -976,7 +1243,9 @@ Classify as exactly ONE of: code_regression, flaky_test, hardware_issue, environ
 - If recent run pattern shows alternating pass/fail -> likely flaky
 - If recent run pattern shows solid block of failures -> likely regression or environment
 - If commit range is empty (same SHA) -> the failure predates this range, check if flaky
-- If candidate commits are empty but failures are consistent -> environment change or hardware"""
+- If candidate commits are empty but failures are consistent -> environment change or hardware
+- A commit under "git log -S" changed the exact identifier named in the error: prefer it as
+  suspected_commit unless the error or the commit message contradicts it"""
 
     return f"""You are an expert CI regression analyst for the SGLang project (a high-performance LLM serving framework).
 
@@ -994,13 +1263,14 @@ Analyze this CI test failure and classify its root cause. Be precise and evidenc
 - **Last failure**: {t.last_failure_date} (SHA: {t.last_failure_sha})
   URL: {t.last_failure_job_url}
 - **Recent run pattern** (oldest to newest): {statuses_str}
+- **Last pass before the streak**: {t.last_pass_sha or "none in the analyzed window"}
 
 ## Error Signature (from most recent failure)
 ```
 {error_str}
 ```
 
-## All Commits in Range ({t.first_failure_sha}..{t.last_failure_sha})
+## All Commits in Range ({range_start}..{t.last_failure_sha})
 ```
 {commits_str}
 ```
@@ -1008,6 +1278,11 @@ Analyze this CI test failure and classify its root cause. Be precise and evidenc
 ## Commits Touching Related Files
 ```
 {candidates_str}
+```
+
+## Commits Adding or Removing Identifiers From the Error (git log -S)
+```
+{pickaxe_str}
 ```
 
 ## Runner Correlation
@@ -1128,6 +1403,7 @@ def generate_github_summary(results: List[BisectionResult]) -> None:
         ("code_regression", "🔴"),
         ("hardware_issue", "🟠"),
         ("environment_change", "🟡"),
+        ("infra", "🟣"),
         ("flaky_test", "🔵"),
         ("unknown", "⚪"),
     ]
@@ -1191,6 +1467,7 @@ VALID_CLASSIFICATIONS = {
     "flaky_test",
     "hardware_issue",
     "environment_change",
+    "infra",
 }
 
 
@@ -1215,9 +1492,11 @@ def run_bisection_analysis(
     print(f"Loaded bisect skill ({len(skill_content)} chars)")
 
     # Fetch and analyze failures directly (no external report file needed)
-    targets, logs_cache = analyze_scheduled_failures(
-        github_token, min_streak, max_failures, workflow_file, hardware
+    # Uncapped, so memory for failures past the limit is still kept
+    all_targets, logs_cache = analyze_scheduled_failures(
+        github_token, min_streak, None, workflow_file, hardware
     )
+    targets = all_targets[:max_failures]
     print(f"\n{len(targets)} failure targets to analyze")
 
     if not targets:
@@ -1227,11 +1506,14 @@ def run_bisection_analysis(
             "total_failures_analyzed": 0,
             "total_tokens_used": 0,
             "results": [],
+            "workflow_file": workflow_file,
+            "memory": {},
             "summary": {
                 "code_regressions": 0,
                 "flaky_tests": 0,
                 "hardware_issues": 0,
                 "environment_changes": 0,
+                "infra": 0,
                 "unknown": 0,
             },
         }
@@ -1244,6 +1526,13 @@ def run_bisection_analysis(
     for i, t in enumerate(targets, 1):
         print(f"  [{i}] {t.test_label} in {t.job_name} (streak: {t.current_streak})")
 
+    try:
+        previous_memory = load_previous_memory(github_token, workflow_file)
+    except (requests.RequestException, RuntimeError) as e:
+        print(f"Warning: could not load earlier verdicts, continuing without: {e}")
+        previous_memory = {}
+    memory: Dict[str, dict] = {}
+
     # Process each target
     results: List[BisectionResult] = []
     total_tokens = 0
@@ -1255,7 +1544,47 @@ def run_bisection_analysis(
         print(f"  Streak: {target.current_streak} (test-level: {target.test_streak})")
         print(f"  SHA range: {target.first_failure_sha}..{target.last_failure_sha}")
 
+        infra = classify_infra_failure(
+            target, logs_cache.get(target.last_failure_job_id, "")
+        )
+        if infra:
+            result = BisectionResult(
+                target=target,
+                classification=infra[0],
+                confidence="high",
+                evidence_summary=infra[1],
+                recommended_fix="Rerun the job; fix the runner or mirror if it recurs.",
+            )
+            results.append(result)
+            print(f"  Classification: {result.classification} (no Claude call)")
+            print(f"  Evidence: {result.evidence_summary}")
+            continue
+
         context = gather_bisection_context(target, github_token, logs_cache)
+        key = failure_key(target, context.error_signature)
+        remembered = previous_memory.get(key) if key else None
+        if remembered and is_reusable(remembered) and same_streak(remembered, target):
+            result = BisectionResult(
+                target=target,
+                classification=remembered["classification"],
+                confidence=remembered["confidence"],
+                suspected_commit=remembered.get("suspected_commit"),
+                suspected_pr=remembered.get("suspected_pr"),
+                evidence_summary=(
+                    f"Same error since {remembered.get('first_seen') or 'an earlier run'}"
+                    f" (range from last pass {remembered.get('last_pass_sha') or 'n/a'})."
+                    f" {remembered.get('evidence_summary', '')}"
+                ),
+                recommended_fix=remembered.get("recommended_fix", ""),
+                reused_from=remembered.get("first_seen", ""),
+            )
+            results.append(result)
+            memory[key] = memory_record(result, remembered)
+            print(
+                f"  Reused earlier verdict: {result.classification}, "
+                f"suspect {result.suspected_commit} (no Claude call)"
+            )
+            continue
 
         if dry_run:
             prompt = build_prompt(context, skill_content)
@@ -1294,6 +1623,8 @@ def run_bisection_analysis(
             tokens_used=tokens,
         )
         results.append(result)
+        if key and is_reusable(memory_record(result)):
+            memory[key] = memory_record(result)
 
         print(f"  Classification: {result.classification} ({result.confidence})")
         if result.suspected_commit:
@@ -1302,6 +1633,19 @@ def run_bisection_analysis(
 
         if i < len(targets):
             time.sleep(1)
+
+    # A job that failed before its tests ran (e.g. infra) says nothing about its
+    # earlier test failures: keep their records for the next run.
+    # Likewise for failures past --max-failures, which were not analyzed this run.
+    untested_jobs = {t.job_name for t in targets if t.test_file == "<job-level>"}
+    unanalyzed = {(t.job_name, t.test_label): t for t in all_targets[len(targets) :]}
+    for key, record in previous_memory.items():
+        job, _, rest = key.partition("|")
+        skipped = unanalyzed.get((job, rest.rpartition("|")[0]))
+        if key not in memory and (
+            job in untested_jobs or (skipped and same_streak(record, skipped))
+        ):
+            memory[key] = record
 
     # Aggregate
     summary = {
@@ -1315,6 +1659,7 @@ def run_bisection_analysis(
         "environment_changes": sum(
             1 for r in results if r.classification == "environment_change"
         ),
+        "infra": sum(1 for r in results if r.classification == "infra"),
         "unknown": sum(1 for r in results if r.classification == "unknown"),
     }
 
@@ -1332,10 +1677,14 @@ def run_bisection_analysis(
                 "evidence_summary": r.evidence_summary,
                 "recommended_fix": r.recommended_fix,
                 "tokens_used": r.tokens_used,
+                "reused_from": r.reused_from,
             }
             for r in results
         ],
         "summary": summary,
+        # Read back by the next run; failures that stopped failing drop out
+        "workflow_file": workflow_file,
+        "memory": memory,
     }
 
     if output_file:

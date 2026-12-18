@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import sys
+from contextlib import contextmanager
 from types import SimpleNamespace
 from unittest import mock
 
@@ -85,6 +86,38 @@ def test_sm120_torch_fp8_max_n_by_arch_and_cuda(
             assert gemm_ops._sm120_torch_fp8_max_n(torch.device("cuda:0")) == expected
     finally:
         gemm_ops._sm120_torch_fp8_max_n.cache_clear()
+
+
+@contextmanager
+def _sm120_platform(*, max_n: int, tuned_cfg: dict | None = None):
+    with (
+        mock.patch.object(gemm_ops, "_platform", return_value=_SM120_PLATFORM),
+        mock.patch.object(fused_op, "_platform", return_value=_SM120_PLATFORM),
+        mock.patch.object(gemm_ops, "_sm120_torch_fp8_max_n", return_value=max_n),
+        mock.patch.object(
+            fp8_utils, "get_w8a8_channelwise_fp8_config", return_value=tuned_cfg
+        ),
+    ):
+        yield
+
+
+@contextmanager
+def _record_mm_calls(m: int, n: int):
+    called: list[str] = []
+
+    def fake_torch_scaled_mm(*args, **kwargs):
+        called.append("torch")
+        return torch.zeros((m, n), dtype=torch.bfloat16, device="cuda")
+
+    def fake_aot(*args, **kwargs):
+        called.append("aot")
+        return torch.zeros((m, n), dtype=torch.bfloat16, device="cuda")
+
+    with (
+        mock.patch.object(torch, "_scaled_mm", side_effect=fake_torch_scaled_mm),
+        mock.patch.object(gemm_ops._FP8_SCALED_MM, "forward_aot", side_effect=fake_aot),
+    ):
+        yield called
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
@@ -173,12 +206,7 @@ def test_apply_fp8_linear_sm120_dispatch_and_fallbacks(
         with (
             mock.patch.object(fp8_utils, "_is_cuda", True),
             mock.patch.object(fp8_utils, "use_triton_w8a8_fp8_kernel", False),
-            mock.patch.object(gemm_ops, "_platform", return_value=_SM120_PLATFORM),
-            mock.patch.object(fused_op, "_platform", return_value=_SM120_PLATFORM),
-            mock.patch.object(gemm_ops, "_sm120_torch_fp8_max_n", return_value=max_n),
-            mock.patch.object(
-                fp8_utils, "get_w8a8_channelwise_fp8_config", return_value=tuned_cfg
-            ),
+            _sm120_platform(max_n=max_n, tuned_cfg=tuned_cfg),
             mock.patch.object(
                 fp8_utils, "sglang_per_token_quant_fp8", side_effect=fake_quant
             ),
@@ -217,16 +245,6 @@ def test_force_fused_op_backend_aot_overrides_sm120_torch_route():
     x, weight, weight_scale, _ = _make_rowwise_inputs(m, k, n, dtype=torch.bfloat16)
     qx = torch.empty((m, k), dtype=torch.float8_e4m3fn, device="cuda")
     x_scale = torch.full((m, 1), 0.05, dtype=torch.float32, device="cuda")
-    called: list[str] = []
-
-    def fake_torch_scaled_mm(*args, **kwargs):
-        called.append("torch")
-        return torch.zeros((m, n), dtype=torch.bfloat16, device="cuda")
-
-    def fake_aot(*args, **kwargs):
-        called.append("aot")
-        return torch.zeros((m, n), dtype=torch.bfloat16, device="cuda")
-
     prev_backend = fused_op.get_fused_op_backend()
     fused_op.clear_fused_op_trace()
     fused_op.enable_fused_op_trace()
@@ -235,19 +253,11 @@ def test_force_fused_op_backend_aot_overrides_sm120_torch_route():
         with (
             mock.patch.object(fp8_utils, "_is_cuda", True),
             mock.patch.object(fp8_utils, "use_triton_w8a8_fp8_kernel", False),
-            mock.patch.object(gemm_ops, "_platform", return_value=_SM120_PLATFORM),
-            mock.patch.object(fused_op, "_platform", return_value=_SM120_PLATFORM),
-            mock.patch.object(gemm_ops, "_sm120_torch_fp8_max_n", return_value=7936),
-            mock.patch.object(
-                fp8_utils, "get_w8a8_channelwise_fp8_config", return_value=None
-            ),
+            _sm120_platform(max_n=7936),
             mock.patch.object(
                 fp8_utils, "sglang_per_token_quant_fp8", return_value=(qx, x_scale)
             ),
-            mock.patch.object(torch, "_scaled_mm", side_effect=fake_torch_scaled_mm),
-            mock.patch.object(
-                gemm_ops._FP8_SCALED_MM, "forward_aot", side_effect=fake_aot
-            ),
+            _record_mm_calls(m, n) as called,
         ):
             fp8_utils.apply_fp8_linear(
                 x, weight, weight_scale, cutlass_fp8_supported=True
@@ -282,16 +292,6 @@ def test_deterministic_and_batch_invariant_modes_fall_back_to_cutlass(
     x, weight, weight_scale, _ = _make_rowwise_inputs(m, k, n, dtype=torch.bfloat16)
     qx = torch.empty((m, k), dtype=torch.float8_e4m3fn, device="cuda")
     x_scale = torch.full((m, 1), 0.05, dtype=torch.float32, device="cuda")
-    called: list[str] = []
-
-    def fake_torch_scaled_mm(*args, **kwargs):
-        called.append("torch")
-        return torch.zeros((m, n), dtype=torch.bfloat16, device="cuda")
-
-    def fake_aot(*args, **kwargs):
-        called.append("aot")
-        return torch.zeros((m, n), dtype=torch.bfloat16, device="cuda")
-
     fake_exec = SimpleNamespace(
         deterministic=SimpleNamespace(
             enable_deterministic_inference=det,
@@ -301,12 +301,7 @@ def test_deterministic_and_batch_invariant_modes_fall_back_to_cutlass(
     with (
         mock.patch.object(fp8_utils, "_is_cuda", True),
         mock.patch.object(fp8_utils, "use_triton_w8a8_fp8_kernel", False),
-        mock.patch.object(gemm_ops, "_platform", return_value=_SM120_PLATFORM),
-        mock.patch.object(fused_op, "_platform", return_value=_SM120_PLATFORM),
-        mock.patch.object(gemm_ops, "_sm120_torch_fp8_max_n", return_value=6656),
-        mock.patch.object(
-            fp8_utils, "get_w8a8_channelwise_fp8_config", return_value=None
-        ),
+        _sm120_platform(max_n=6656),
         mock.patch.object(
             fp8_utils, "sglang_per_token_quant_fp8", return_value=(qx, x_scale)
         ),
@@ -314,8 +309,7 @@ def test_deterministic_and_batch_invariant_modes_fall_back_to_cutlass(
             batch_invariant_ops, "is_batch_invariant_mode_enabled", return_value=bi
         ),
         mock.patch.object(runtime_context, "get_exec", return_value=fake_exec),
-        mock.patch.object(torch, "_scaled_mm", side_effect=fake_torch_scaled_mm),
-        mock.patch.object(gemm_ops._FP8_SCALED_MM, "forward_aot", side_effect=fake_aot),
+        _record_mm_calls(m, n) as called,
     ):
         fp8_utils.apply_fp8_linear(
             x,
@@ -333,29 +327,13 @@ def test_static_scalar_input_scale_falls_back_to_cutlass():
     _, weight, weight_scale, _ = _make_rowwise_inputs(m, k, n, dtype=torch.bfloat16)
     qx = torch.empty((m, k), dtype=torch.float8_e4m3fn, device="cuda")
     scalar_scale = torch.tensor(0.05, dtype=torch.float32, device="cuda")
-    called: list[str] = []
-
-    def fake_torch_scaled_mm(*args, **kwargs):
-        called.append("torch")
-        return torch.zeros((m, n), dtype=torch.bfloat16, device="cuda")
-
-    def fake_aot(*args, **kwargs):
-        called.append("aot")
-        return torch.zeros((m, n), dtype=torch.bfloat16, device="cuda")
-
     fake_platform = SimpleNamespace(is_sm90=False, is_sm100=False, is_sm120=True)
     with (
         mock.patch.object(fp8_utils, "_is_cuda", True),
         mock.patch.object(fp8_utils, "use_triton_w8a8_fp8_kernel", False),
         mock.patch.object(fp8_utils, "get_platform", return_value=fake_platform),
-        mock.patch.object(gemm_ops, "_platform", return_value=_SM120_PLATFORM),
-        mock.patch.object(fused_op, "_platform", return_value=_SM120_PLATFORM),
-        mock.patch.object(gemm_ops, "_sm120_torch_fp8_max_n", return_value=6656),
-        mock.patch.object(
-            fp8_utils, "get_w8a8_channelwise_fp8_config", return_value=None
-        ),
-        mock.patch.object(torch, "_scaled_mm", side_effect=fake_torch_scaled_mm),
-        mock.patch.object(gemm_ops._FP8_SCALED_MM, "forward_aot", side_effect=fake_aot),
+        _sm120_platform(max_n=6656),
+        _record_mm_calls(m, n) as called,
     ):
         fp8_utils.apply_fp8_linear(
             qx,

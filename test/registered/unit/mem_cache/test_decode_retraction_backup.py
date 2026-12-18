@@ -329,7 +329,8 @@ class TestDecodeRetractionBackup(CustomTestCase):
         # The declined backup must not leak host slots.
         self.assertEqual(env.cache.host_pool_group.available_size(), host_free_before)
 
-        # This is the signal release_req propagates so retract_decode aborts.
+        # This is the signal RequestRetirer.retract propagates so retract_decode
+        # aborts.
         self.assertFalse(
             backup_kv_cache(
                 req,
@@ -982,7 +983,9 @@ class TestDecodeRetractionBackup(CustomTestCase):
                 ),
                 tp_worker=SimpleNamespace(
                     is_hybrid_swa=hybrid_swa,
-                    model_runner=SimpleNamespace(kv_cache_dtype_str="bfloat16"),
+                    model_runner=SimpleNamespace(
+                        kv_cache_dtype_str="bfloat16", watermark=None
+                    ),
                 ),
             ),
         )

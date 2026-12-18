@@ -1,6 +1,6 @@
 """prefill admission for retained Unlimited-OCR v2 document windows"""
 
-from sglang.srt.managers.schedule_policy import PrefillAdder
+from sglang.srt.managers.scheduler_components.prefill_admission import PrefillAdder
 
 
 class UocrPrefillAdder(PrefillAdder):
@@ -12,7 +12,7 @@ class UocrPrefillAdder(PrefillAdder):
         return self.tree_cache.uocr_doc_reuse.defer_new_document(
             req=req,
             adder=self,
-            nothing_running=self.running_batch.is_empty() and not self.can_run_list,
+            nothing_running=self.running_batch.is_empty() and not self.counted_reqs,
         )
 
     def batch_is_full_after_rejection(self, req) -> bool:

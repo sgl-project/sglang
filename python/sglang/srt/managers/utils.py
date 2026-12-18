@@ -112,6 +112,15 @@ def _async_d2h_rows(rows: List[Any]) -> List[Any]:
     return [next(host_rows) if torch.is_tensor(row) else row for row in rows]
 
 
+class PrefillDraftHostRows(msgspec.Struct, frozen=True, kw_only=True):
+    """Host copies of a PD prefill result's EAGLE draft rows, one row per request."""
+
+    hidden_states: torch.Tensor
+    topk_p: torch.Tensor
+    topk_index: torch.Tensor
+    dsa_topk_indices: Optional[torch.Tensor]
+
+
 @dataclasses.dataclass
 class GenerationBatchResult:
     logits_output: Optional[LogitsProcessorOutput] = None
@@ -227,6 +236,9 @@ class GenerationBatchResult:
     # ForwardObserver output, copied together with the sampling observer's.
     forward_auxiliary_output: Optional[DeviceAuxiliaryOutput] = None
     auxiliary_host_output: Optional[HostAuxiliaryOutput] = None
+    # PD prefill under PP: host copies of the draft rows, taken with the result's
+    # host copies (`copy_pp_prefill_result_to_host`).
+    prefill_draft_host: Optional[PrefillDraftHostRows] = None
 
     @property
     def has_sampled_token_ids(self) -> bool:
@@ -234,6 +246,11 @@ class GenerationBatchResult:
         False when none were produced this rank/split (a non-last PP rank or a
         non-final prefill split)."""
         return isinstance(self.next_token_ids, torch.Tensor)
+
+    @property
+    def has_draft_proposals(self) -> bool:
+        """Whether to record this verification in speculative acceptance statistics."""
+        return True
 
     def get_num_generated_tokens(self, batch_size: int) -> int:
         return self.num_correct_drafts + batch_size * self.num_non_draft_tokens_per_req
@@ -349,14 +366,25 @@ def get_request_length_limits(
     *,
     dllm_block_size: int,
     num_reserved_tokens: int,
+    single_token_read: bool = False,
+    kv_page_overhead: int = 1,
 ) -> tuple[int, int]:
     """(max_req_len, max_req_input_len): prompt + output cap, and the longest prompt (inclusive).
 
-    The prompt leaves room for 1 first output token, 5 (no recorded purpose),
-    a dLLM block, and the reserved tokens.
+    The prompt leaves room for the first output token, a dLLM block, and
+    reserved tokens. General generation keeps its existing five-token margin,
+    while single-token reads reserve one KV alignment page on the pool side so
+    an idle fixed-pool scheduler can admit the advertised maximum.
     """
     max_req_len = min(context_len, kv_capacity)
-    max_req_input_len = max_req_len - 1 - 5 - dllm_block_size - num_reserved_tokens
+    if single_token_read:
+        aligned_capacity = kv_capacity // kv_page_overhead * kv_page_overhead
+        kv_input_limit = aligned_capacity - kv_page_overhead - 1
+        max_req_input_len = (
+            min(context_len - 1, kv_input_limit) - dllm_block_size - num_reserved_tokens
+        )
+    else:
+        max_req_input_len = max_req_len - 1 - 5 - dllm_block_size - num_reserved_tokens
     return max_req_len, max_req_input_len
 
 
@@ -500,6 +528,27 @@ def pp_output_rows_to_host(tensor_dict: dict) -> bool:
             tensor_dict[key] = _async_d2h_rows(rows)
             copied = True
     return copied
+
+
+def copy_pp_prefill_result_to_host(result: GenerationBatchResult) -> None:
+    """Start host copies of a PD prefill result's sampled ids and EAGLE draft rows
+    on the current stream; an event recorded after them on that stream retires them."""
+    from sglang.srt.speculative.eagle_info import EagleDraftInput
+
+    result.next_token_ids = _async_d2h(result.next_token_ids)
+    draft_input = result.next_draft_input
+    if not isinstance(draft_input, EagleDraftInput):
+        return
+    result.prefill_draft_host = PrefillDraftHostRows(
+        hidden_states=_async_d2h(draft_input.hidden_states),
+        topk_p=_async_d2h(draft_input.topk_p),
+        topk_index=_async_d2h(draft_input.topk_index),
+        dsa_topk_indices=(
+            None
+            if draft_input.dsa_topk_indices is None
+            else _async_d2h(draft_input.dsa_topk_indices)
+        ),
+    )
 
 
 def pp_output_rows_to_lists(tensor_dict: dict, rows_ready: torch.Event) -> None:
