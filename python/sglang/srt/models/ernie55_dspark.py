@@ -30,10 +30,15 @@ from torch import nn
 
 from sglang.kernels.ops.activation.multimax import multimax
 from sglang.kernels.ops.attention.dsv4 import fused_rope_inplace
+from sglang.kernels.ops.communication.nvlink_comm import all_gather_push
 from sglang.kernels.ops.elementwise.elementwise import fused_sigmoid_mul
 from sglang.kernels.ops.speculative.dspark.dspark_draft_model import CommitKvProj
 from sglang.srt.configs.draft_parallel import DraftParallelSpec, DraftTPExecution
 from sglang.srt.configs.ernie55 import Ernie5_5_MoeConfig
+from sglang.srt.distributed.device_communicators.custom_all_reduce_v2 import (
+    CustomAllReduceV2,
+)
+from sglang.srt.distributed.parallel_state import get_tp_group
 from sglang.srt.environ import envs
 from sglang.srt.eplb.expert_distribution import get_global_expert_distribution_recorder
 from sglang.srt.kernel_plugins.nvidia.binding import megakernel_enabled
@@ -42,14 +47,23 @@ from sglang.srt.kernel_plugins.nvidia.ernie55_low_latency_binding import (
     has_low_latency_gemm_plan,
 )
 from sglang.srt.layers.attention.dsv4.unified_kv_gate import is_unified_kv_triton
+from sglang.srt.layers.dp_attention import attn_tp_all_gather_into_tensor
 from sglang.srt.layers.layernorm import RMSNorm, exact_rms_norm
 from sglang.srt.layers.linear import ReplicatedLinear
-from sglang.srt.layers.logits_processor import LogitsProcessorOutput
+from sglang.srt.layers.logits_processor import (
+    LogitsProcessorOutput,
+    should_apply_lm_head_quant_method,
+)
 from sglang.srt.layers.quantization.base_config import QuantizationConfig
+from sglang.srt.layers.quantization.ernie55_low_latency_gemm import (
+    Ernie5_5LowLatencyGemm,
+)
+from sglang.srt.layers.quantization.halops_mxfp8 import HALOPS_MODE
 from sglang.srt.layers.utils.common import add_prefix
 from sglang.srt.mem_cache.deepseek_v4_memory_pool import DeepSeekV4TokenToKVPool
 from sglang.srt.model_executor.forward_batch_info import ForwardBatch
 from sglang.srt.model_executor.forward_context import get_attn_backend
+from sglang.srt.model_executor.runner_utils.capture_mode import get_is_capture_mode
 from sglang.srt.models.deepseek_v4 import _apply_wo_a_bf16_matmul
 from sglang.srt.models.deepseek_v4_dspark import (
     _PAD_NUM_HEADS,
@@ -68,7 +82,8 @@ from sglang.srt.models.ernie55 import (
     VhaPostMix,
     check_supported_deployment,
 )
-from sglang.srt.runtime_context import get_platform
+from sglang.srt.models.ernie55_low_latency_mhc import Ernie5_5LowLatencyMhcChain
+from sglang.srt.runtime_context import get_parallel, get_platform
 from sglang.srt.speculative.dspark_components.dspark_config import (
     get_dspark_sample_from_anchor,
     parse_dspark_draft_config,
@@ -95,9 +110,80 @@ class Ernie5_5DSparkAttention(Ernie5_5GatedQMixin, DSparkAttention):
         # trained; not the HCA layers' compressed YaRN rope.
         self._init_gated_wq_b(quant_config, prefix)
         self.postmix = VhaPostMix(self.n_local_heads, self.n_heads)
+        self._rank_mix: Optional[torch.Tensor] = None
+        self._max_postmix_push_tokens: int = 0
+
+    def prepare_low_latency_postmix(self) -> None:
+        self._rank_mix = None
+        self._max_postmix_push_tokens = 0
+        if not (
+            envs.SGLANG_ERNIE55_LOW_LATENCY_DECODE.get()
+            and self.postmix.sharded
+            and get_platform().is_sm100
+        ):
+            return
+        par = get_parallel()
+        group = get_tp_group()
+        comm = group.ca_comm
+        if not (
+            par.attn_tp_size == group.world_size > 1
+            and isinstance(comm, CustomAllReduceV2)
+            and not comm.disabled
+            and getattr(comm, "_lease", None) is not None
+        ):
+            return
+        max_push = comm._max_push_size // (
+            self.n_local_heads * self.head_dim * torch.bfloat16.itemsize
+        )
+        max_tokens = min(Ernie5_5LowLatencyGemm.max_tokens(), max_push)
+        if max_tokens <= 0:
+            return
+        u_local = self.postmix.vha_postmix_U.data
+        v_local = self.postmix.vha_postmix_V.data
+        u_all = u_local.new_empty((par.attn_tp_size, *u_local.shape))
+        attn_tp_all_gather_into_tensor(u_all, u_local.contiguous())
+        u_full = u_all.reshape(self.n_heads, -1).float()
+        eye_slice = torch.zeros(
+            (self.n_local_heads, self.n_heads),
+            dtype=torch.float32,
+            device=u_full.device,
+        )
+        start = par.attn_tp_rank * self.n_local_heads
+        eye_slice[:, start : start + self.n_local_heads].fill_diagonal_(1.0)
+        self._rank_mix = (
+            torch.addmm(eye_slice, v_local.float(), u_full.t())
+            .to(torch.bfloat16)
+            .contiguous()
+        )
+        self._max_postmix_push_tokens = max_tokens
+
+    @staticmethod
+    def _ll_active(num_tokens: int) -> bool:
+        return (
+            envs.SGLANG_ERNIE55_LOW_LATENCY_DECODE.get()
+            and get_is_capture_mode()
+            and 1 <= num_tokens <= Ernie5_5LowLatencyGemm.max_tokens()
+        )
 
     def _compute_q(self, x, positions, q_out=None):
         q, _ = self.wq_a(x)
+        num_tokens = int(q.shape[0])
+        if self._ll_active(num_tokens) and hasattr(
+            self.wq_b, Ernie5_5LowLatencyGemm.PLAN_ATTR
+        ):
+            from halops import rms_norm_quant
+
+            q_swz = (
+                Ernie5_5LowLatencyGemm.tc_swizzle_ready(num_tokens, self.wq_b)
+                or num_tokens > Ernie5_5LowLatencyGemm.HALOPS_LL_MAX_TOKENS
+            )
+            q_q, q_sf = rms_norm_quant(
+                q,
+                self.q_norm.weight,
+                self.q_norm.variance_epsilon,
+                use_swizzle=q_swz,
+            )
+            return self._gated_q_norm_rope((q_q, q_sf), positions, q_out)
         return self._gated_q_norm_rope(self.q_norm(q), positions, q_out)
 
     def forward(
@@ -115,11 +201,31 @@ class Ernie5_5DSparkAttention(Ernie5_5GatedQMixin, DSparkAttention):
             return AttnOutput(zero) if defer_all_reduce else zero
         pool = _resolve_dspark_pool()
         attn_backend = get_attn_backend()
-        x_kv = (
-            x_quant
-            if x_quant is not None and has_low_latency_gemm_plan(self.wkv)
-            else x
+        num_tokens = int(x.shape[0])
+        ll_quant = (
+            x_quant is None
+            and self._ll_active(num_tokens)
+            and hasattr(self.wkv, Ernie5_5LowLatencyGemm.PLAN_ATTR)
+            and hasattr(self.wq_a, Ernie5_5LowLatencyGemm.PLAN_ATTR)
         )
+        if ll_quant:
+            from halops import group_wise_quant
+
+            x_swz = all(
+                Ernie5_5LowLatencyGemm.tc_swizzle_ready(num_tokens, proj)
+                or num_tokens > Ernie5_5LowLatencyGemm.HALOPS_LL_MAX_TOKENS
+                for proj in (self.wkv, self.wq_a)
+            )
+            x_q, x_sf = group_wise_quant(x, mode=HALOPS_MODE, use_swizzle=x_swz)
+            x_linear = (x_q, x_sf)
+            x_kv = x_linear
+        else:
+            x_linear = x if x_quant is None else x_quant
+            x_kv = (
+                x_quant
+                if x_quant is not None and has_low_latency_gemm_plan(self.wkv)
+                else x
+            )
         kv = self.kv_proj_only(x_kv)
         self._store_block_kv(
             kv=kv,
@@ -132,11 +238,14 @@ class Ernie5_5DSparkAttention(Ernie5_5GatedQMixin, DSparkAttention):
         if self.n_local_heads < _PAD_NUM_HEADS:
             q_padded = x.new_empty(x.shape[0], _PAD_NUM_HEADS, self.head_dim)
             q_out = q_padded[:, : self.n_local_heads]
-        x_q = (
-            x_quant
-            if x_quant is not None and has_low_latency_gemm_plan(self.wq_a)
-            else x
-        )
+        if ll_quant:
+            x_q = x_linear
+        else:
+            x_q = (
+                x_quant
+                if x_quant is not None and has_low_latency_gemm_plan(self.wq_a)
+                else x
+            )
         q = self._compute_q(x_q, positions, q_out=q_out)
         o = attn_backend.forward(
             q=q if q_padded is None else q_padded,
@@ -156,17 +265,54 @@ class Ernie5_5DSparkAttention(Ernie5_5GatedQMixin, DSparkAttention):
             positions=positions,
             inverse=True,
         )
-        o = self.postmix(o).reshape(o.shape[0], self.n_local_groups, -1)
+        comm = get_tp_group().ca_comm
+        if (
+            self._rank_mix is not None
+            and self._ll_active(num_tokens)
+            and num_tokens <= self._max_postmix_push_tokens
+            and isinstance(comm, CustomAllReduceV2)
+            and not comm.disabled
+            and getattr(comm, "_lease", None) is not None
+        ):
+            o_local = o.transpose(0, 1).contiguous()
+            o_full = o_local.new_empty((self.n_heads, num_tokens, self.head_dim))
+            all_gather_push(
+                comm.obj,
+                o_local.view(-1, self.head_dim),
+                o_full.view(-1, self.head_dim),
+            )
+            o = torch.matmul(self._rank_mix, o_full.transpose(0, 1)).reshape(
+                num_tokens, self.n_local_groups, -1
+            )
+        else:
+            o = self.postmix(o).reshape(o.shape[0], self.n_local_groups, -1)
         o = _apply_wo_a_bf16_matmul(
             o,
             self.wo_a.weight.view(self.n_local_groups, self.o_lora_rank, -1),
             is_decode=forward_batch.forward_mode.is_decode(),
             is_target_verify=forward_batch.forward_mode.is_target_verify(),
         )
-        o = fused_sigmoid_mul(
-            o.reshape(o.shape[0], -1), self._take_gate(), round_sigmoid=True
-        )
-        out, _ = self.wo_b(o, skip_all_reduce=defer_all_reduce)
+        o_flat = o.reshape(num_tokens, -1)
+        gate = self._take_gate()
+        if self._ll_active(num_tokens) and hasattr(
+            self.wo_b, Ernie5_5LowLatencyGemm.PLAN_ATTR
+        ):
+            from halops import sigmoid_gate_mul_group_quant
+
+            o_swz = (
+                Ernie5_5LowLatencyGemm.tc_swizzle_ready(num_tokens, self.wo_b)
+                or num_tokens > Ernie5_5LowLatencyGemm.HALOPS_LL_MAX_TOKENS
+            )
+            try:
+                o_q, o_sf = sigmoid_gate_mul_group_quant(
+                    o_flat, gate, use_swizzle=o_swz
+                )
+            except TypeError:
+                o_q, o_sf = sigmoid_gate_mul_group_quant(o_flat, gate)
+            out, _ = self.wo_b((o_q, o_sf), skip_all_reduce=defer_all_reduce)
+        else:
+            o = fused_sigmoid_mul(o_flat, gate, round_sigmoid=True)
+            out, _ = self.wo_b(o, skip_all_reduce=defer_all_reduce)
         return AttnOutput(out) if defer_all_reduce else out
 
 
@@ -252,11 +398,18 @@ class Ernie5_5_MoeForCausalLMDSpark(nn.Module):
                 for stage_id in range(self.num_stages)
             ]
         )
-        self.mhc_chain = (
-            bind_low_latency_mhc(self.stages, range(self.num_stages), draft=True)
-            if megakernel_enabled()
-            else None
-        )
+        self.mhc_chain = None
+        if megakernel_enabled():
+            self.mhc_chain = bind_low_latency_mhc(
+                self.stages, range(self.num_stages), draft=True
+            )
+        elif (
+            envs.SGLANG_ERNIE55_LOW_LATENCY_DECODE.get()
+            and Ernie5_5LowLatencyMhcChain.supported()
+        ):
+            self.mhc_chain = Ernie5_5LowLatencyMhcChain(
+                self.stages, range(self.num_stages), draft=True
+            )
         self.hc_head = Ernie5_5HcHead(config)
         self.norm = RMSNorm(config.hidden_size, eps=config.rms_norm_eps)
         self.markov_head = DSparkV4MarkovHead(
@@ -273,6 +426,7 @@ class Ernie5_5_MoeForCausalLMDSpark(nn.Module):
         self.markov_head.step_logits_activation = self._multimax
         self.embed_tokens: Optional[nn.Module] = None
         self.lm_head: Optional[nn.Module] = None
+        self._ll_lm_head_plan: Optional[Ernie5_5LowLatencyGemm] = None
         self._use_fp32_lm_head = envs.SGLANG_DSPARK_FP32_LM_HEAD.get()
         self._opt_markov_w2_tp_shard = envs.SGLANG_DSPARK_OPT_MARKOV_W2_TP_SHARD.get()
 
@@ -285,7 +439,9 @@ class Ernie5_5_MoeForCausalLMDSpark(nn.Module):
     ) -> None:
         self.embed_tokens = embed_tokens
         self.lm_head = lm_head
+        self._ll_lm_head_plan = None
         self.markov_head.configure_tp_shard(lm_head=lm_head)
+        self._ensure_ll_lm_head_plan()
 
     def project_target_hidden(self, main_hidden: torch.Tensor) -> torch.Tensor:
         stage0 = self.stages[0]
@@ -380,14 +536,67 @@ class Ernie5_5_MoeForCausalLMDSpark(nn.Module):
                 x = stage(positions, x, forward_batch, None)
         return LogitsProcessorOutput(next_token_logits=None, hidden_states=x)
 
+    def _ensure_ll_lm_head_plan(self) -> Optional[Ernie5_5LowLatencyGemm]:
+        if self._ll_lm_head_plan is not None:
+            return self._ll_lm_head_plan
+        if (
+            self.lm_head is None
+            or not envs.SGLANG_ERNIE55_LOW_LATENCY_DECODE.get()
+            or self._use_fp32_lm_head
+            or torch.cuda.is_current_stream_capturing()
+            or should_apply_lm_head_quant_method(
+                self.lm_head, getattr(self.lm_head, "quant_method", None)
+            )
+        ):
+            return None
+        weight = self.lm_head.weight
+        if (
+            not weight.is_cuda
+            or weight.dtype != torch.bfloat16
+            or weight.ndim != 2
+            or weight.shape[0] % 128 != 0
+            or weight.shape[1] % 128 != 0
+        ):
+            return None
+        from halops import group_wise_quant
+
+        w_q, w_sf = group_wise_quant(
+            weight.contiguous(), mode=HALOPS_MODE, use_swizzle=True
+        )
+        self._ll_lm_head_plan = Ernie5_5LowLatencyGemm(w_q, w_sf, w_sf)
+        return self._ll_lm_head_plan
+
     def compute_base_logits(self, x: torch.Tensor) -> Tuple[torch.Tensor, torch.Tensor]:
         x_post_hc = self.hc_head(x)
-        x_normed = exact_rms_norm(x_post_hc, self.norm)
-        weight = self.lm_head.weight
-        if self._use_fp32_lm_head and weight.is_floating_point():
-            local_logits = torch.nn.functional.linear(x_normed.float(), weight.float())
+        num_tokens = int(x_post_hc.shape[0])
+        plan = self._ensure_ll_lm_head_plan()
+        if (
+            plan is not None
+            and get_is_capture_mode()
+            and 1 <= num_tokens <= Ernie5_5LowLatencyGemm.max_tokens()
+            and (
+                Ernie5_5LowLatencyGemm.tc_swizzle_ready(num_tokens, plan)
+                or num_tokens > Ernie5_5LowLatencyGemm.HALOPS_LL_MAX_TOKENS
+            )
+        ):
+            from halops import rms_norm_quant
+
+            x_q, x_sf = rms_norm_quant(
+                x_post_hc,
+                self.norm.weight,
+                self.norm.variance_epsilon,
+                use_swizzle=True,
+            )
+            local_logits = plan.run((x_q, x_sf))
         else:
-            local_logits = project_through_lm_head(x_normed, self.lm_head)
+            x_normed = exact_rms_norm(x_post_hc, self.norm)
+            weight = self.lm_head.weight
+            if self._use_fp32_lm_head and weight.is_floating_point():
+                local_logits = torch.nn.functional.linear(
+                    x_normed.float(), weight.float()
+                )
+            else:
+                local_logits = project_through_lm_head(x_normed, self.lm_head)
         if not self._opt_markov_w2_tp_shard:
             local_logits = gather_and_crop_vocab(local_logits, self.lm_head)
         return local_logits, x_post_hc
@@ -416,6 +625,7 @@ class Ernie5_5_MoeForCausalLMDSpark(nn.Module):
     def post_load_weights(self) -> None:
         for stage in self.stages:
             stage.self_attn.postmix.fold()
+            stage.self_attn.prepare_low_latency_postmix()
 
 
 class _Ernie5_5DSparkWeightLoader(Ernie5_5WeightLoader):
