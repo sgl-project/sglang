@@ -579,7 +579,7 @@ class TestMegaMoEFastPrepare(CustomTestCase):
 
         if arch35:
             layer = SimpleNamespace(
-                w2_kernel=object.__new__(NPUMXFP8MoEMethod),
+                w2_kernel=MagicMock(spec=NPUMXFP8MoEMethod),
                 w13_weight=torch.zeros(hidden, 2 * inter, dtype=torch.bfloat16),
                 w13_weight_scale=torch.zeros(1, 1, 1, 2, dtype=torch.uint8),
                 w2_weight=torch.zeros(inter, hidden, dtype=torch.bfloat16),
@@ -587,7 +587,7 @@ class TestMegaMoEFastPrepare(CustomTestCase):
             )
         elif quantized:
             layer = SimpleNamespace(
-                w2_kernel=object.__new__(NPUW8A8Int8MoEMethod),
+                w2_kernel=MagicMock(spec=NPUW8A8Int8MoEMethod),
                 _mega_moe_w13_weights=[
                     torch.zeros(hidden, 2 * inter, dtype=torch.int8)
                     for _ in range(local_experts)
@@ -603,7 +603,7 @@ class TestMegaMoEFastPrepare(CustomTestCase):
             )
         else:
             layer = SimpleNamespace(
-                w2_kernel=object.__new__(NPUUnquantMoEMethod),
+                w2_kernel=MagicMock(spec=NPUUnquantMoEMethod),
                 _mega_moe_w13_weights=[
                     torch.zeros(hidden, 2 * inter, dtype=torch.bfloat16)
                     for _ in range(local_experts)
