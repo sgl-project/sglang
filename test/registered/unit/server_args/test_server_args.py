@@ -5951,6 +5951,25 @@ class TestPrefillWeightVersionCompatibility(CustomTestCase):
                 handle_cache_compatibility(args)
 
 
+class TestHiCacheStateCapturerGate(unittest.TestCase):
+    def test_rejects_hicache_with_l1_indexed_state_capturers(self) -> None:
+        for overrides, match in [
+            ({"enable_return_routed_experts": True}, "enable-return-routed-experts"),
+            ({"enable_return_indexer_topk": True}, "enable-return-indexer-topk"),
+        ]:
+            with self.subTest(overrides=overrides):
+                args = ServerArgs(
+                    model_path="dummy", enable_hierarchical_cache=True, **overrides
+                )
+                with self.assertRaisesRegex(ValueError, match):
+                    handle_cache_compatibility(args)
+
+    def test_accepts_hicache_without_state_capturers(self) -> None:
+        handle_cache_compatibility(
+            ServerArgs(model_path="dummy", enable_hierarchical_cache=True)
+        )
+
+
 class TestPagedExpertsNumResident(unittest.TestCase):
     def test_takes_auto_or_a_positive_count(self):
         from sglang.srt.arg_groups.fields.exec_ import _paged_experts_num_resident

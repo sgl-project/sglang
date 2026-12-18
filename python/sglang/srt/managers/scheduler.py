@@ -6330,11 +6330,37 @@ class Scheduler(
 
         return DetachHiCacheStorageReqOutput(success=False, message=msg)
 
+    def _drain_paused_async_cache_events(self) -> None:
+        """Retire completed async HiCache / decode-offload DMA ops while paused.
+
+        Paused scheduler loops skip the normal per-step event polling hooks, so
+        pending write-through / load-back / offload acks would otherwise keep
+        ``is_fully_idle()`` permanently false across ``flush_cache()`` retries.
+        Must only be invoked from a rank-synchronized entry point.
+        """
+        if not self.pause_state.paused:
+            return
+        drains_tree_hicache = (
+            self.enable_hierarchical_cache or self.enable_unified_cache_external_linker
+        )
+        drains_decode_offload = (
+            self.disaggregation_mode == DisaggregationMode.DECODE
+            and self.decode_offload_manager is not None
+        )
+        if not (drains_tree_hicache or drains_decode_offload):
+            return
+        current_platform.synchronize()
+        if drains_tree_hicache:
+            self.tree_cache.check_hicache_events()
+        if drains_decode_offload:
+            self.decode_offload_manager.check_offload_progress()
+
     def flush_cache(self, empty_cache: bool = True):
         """Flush memory pools (e.g., KV cache, Mamba cache) and optionally empty device allocator cache."""
         if GPU_MEMORY_TYPE_KV_CACHE in self.weight_updater.offload_tags:
             logger.info("Cache flush skipped: KV cache memory is released.")
             return True
+        self._drain_paused_async_cache_events()
         if self.is_fully_idle(ignore_waiting=self.pause_state.paused):
             self.cur_batch_for_debug = None
             self.last_batch = None

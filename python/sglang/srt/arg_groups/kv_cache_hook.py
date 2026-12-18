@@ -477,6 +477,22 @@ def handle_cache_compatibility(server_args: Any) -> None:
             "and cannot be used at the same time. Please use only one of them."
         )
 
+    if cfg.enable_hierarchical_cache:
+        if cfg.enable_return_routed_experts:
+            raise ValueError(
+                "The argument enable-return-routed-experts cannot be combined with "
+                "enable-hierarchical-cache: RoutedExpertsCapturer indexes rows by "
+                "L1 device KV slots without backing them up to HiCache L2/L3, so "
+                "L2/L3 load-back silently returns stale or zero expert IDs."
+            )
+        if cfg.enable_return_indexer_topk:
+            raise ValueError(
+                "The argument enable-return-indexer-topk cannot be combined with "
+                "enable-hierarchical-cache: IndexerTopkCapturer indexes rows by "
+                "L1 device KV slots without backing them up to HiCache L2/L3, so "
+                "L2/L3 load-back silently returns stale or zero indexer indices."
+            )
+
     if cfg.enable_prefill_weight_versions:
         if cfg.enable_unified_memory:
             raise ValueError(
