@@ -48,6 +48,7 @@ from sglang.srt.mem_cache.base_prefix_cache import (
     InsertParams,
     MatchResult,
 )
+from sglang.srt.mem_cache.common import storage_prefetch_end
 from sglang.srt.mem_cache.hicache_storage import (
     PoolHitPolicy,
     PoolName,
@@ -786,7 +787,13 @@ class UnifiedCacheLinkerWrapper:
             req,
             req.full_untruncated_fill_ids,
             is_bigram=self.cache.tree_core.is_eagle,
-            limit=req._compute_max_prefix_len(len(req.full_untruncated_fill_ids)),
+            # Keep the restored window at the boundary admission can match.
+            # The tail reserved for SWA replay is not a queue-time eviction.
+            limit=storage_prefetch_end(
+                self.cache,
+                req,
+                req._compute_max_prefix_len(len(req.full_untruncated_fill_ids)),
+            ),
         ).page_aligned(page)
         start = req.prefix_len
         last_hash = self.cache.get_last_hash_value(req.last_node)
