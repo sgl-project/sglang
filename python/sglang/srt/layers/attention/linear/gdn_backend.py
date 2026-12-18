@@ -655,6 +655,125 @@ class GDNKernelDispatcher:
         )
 
 
+class GDNStateStochasticRounding:
+    """--enable-mamba-cache-stochastic-rounding for GDN state pools.
+
+    Covered: the Triton packed decode store, the Triton target-verify
+    per-draft-token state store (linear chain and tree) and, with the Triton
+    extend kernel, the eager extend/chunked-prefill final-state store (also
+    under breakable prefill-graph replay, which then keeps the GDN extend out
+    of the graph). Those stores raise if a batch has no request keys. Rounding
+    to nearest by design, as logged: the full prefill-graph extend (captured
+    launch arguments), multi-item-scoring
+    segments and prefix-cache checkpoints taken from the chunk-boundary states
+    during extend. Checkpoints copied from the pool state are bit copies.
+    """
+
+    def __init__(
+        self,
+        *,
+        ssm_dtype: torch.dtype,
+        backends,
+        kernel_dispatcher: GDNKernelDispatcher,
+        spec_algorithm,
+    ):
+        mamba = get_exec().mamba
+        self.enabled = False
+        self.extend = False
+        if not mamba.enable_mamba_cache_stochastic_rounding:
+            return
+        if ssm_dtype not in (torch.bfloat16, torch.float16):
+            raise ValueError(
+                "Stochastic rounding of the GDN state needs --mamba-ssm-dtype "
+                f"bfloat16 or float16, got {ssm_dtype}. Set one of them or disable "
+                "--enable-mamba-cache-stochastic-rounding."
+            )
+        if not backends.decode.is_triton():
+            raise ValueError(
+                "Stochastic rounding of the GDN state is implemented only in the "
+                "Triton GDN kernels. Use --linear-attn-decode-backend triton or "
+                "disable --enable-mamba-cache-stochastic-rounding."
+            )
+        if not kernel_dispatcher.supports_packed_decode:
+            raise ValueError(
+                "Stochastic rounding of the GDN state needs the Triton packed "
+                "decode kernel, which is unavailable on this platform."
+            )
+        if not spec_algorithm.is_none() and not isinstance(
+            kernel_dispatcher.verify_kernel, TritonGDNKernel
+        ):
+            raise ValueError(
+                "Stochastic rounding of the GDN state with speculative decoding "
+                "needs the Triton GDN target-verify kernel. Use "
+                "--linear-attn-verify-backend triton or disable "
+                "--enable-mamba-cache-stochastic-rounding."
+            )
+        if mamba.enable_linear_replayssm or mamba.enable_int8_mamba_checkpoint:
+            raise ValueError(
+                "Stochastic rounding of the GDN state is not supported with "
+                "--enable-linear-replayssm or --enable-int8-mamba-checkpoint. "
+                "Disable one of them."
+            )
+        # The server seed: --random-seed, or the value resolved at launch when
+        # it is unset.
+        seed = get_device().random_seed or 0
+        self.rounds = mamba.mamba_cache_philox_rounds or 10
+        self.enabled = True
+        self._kwargs_base = dict(
+            sr_seed=int(seed) & 0xFFFFFFFF,
+            sr_rounds=self.rounds,
+        )
+        # GDN layers split their value heads contiguously over
+        # linear_attn_parallel_group(), so rank * local heads is the global index
+        # of this rank's first head (hv_offset in kwargs()).
+        self._tp_rank = linear_attn_tp_rank()
+        self.extend = isinstance(kernel_dispatcher.extend_kernel, TritonGDNKernel)
+        prefill = (
+            "and the eager chunked-prefill final state"
+            if self.extend
+            else "kernels (the non-Triton prefill final state rounds to nearest)"
+        )
+        rank0_log(
+            f"GDN state: {ssm_dtype}, stochastic rounding (Philox-{self.rounds}, "
+            f"position-keyed) in the Triton packed decode, target-verify {prefill}. "
+            "Round to nearest by design: full prefill-graph extend, multi-item "
+            "scoring, and prefix-cache checkpoints taken from chunk-boundary states."
+        )
+
+    def extend_kwargs(self, forward_batch: ForwardBatch, layer) -> Optional[dict]:
+        """SR kwargs for the eager extend final-state store, or None where that store
+        rounds to nearest by design (both cases are in the startup log)."""
+        if not self.extend:
+            # A non-Triton extend kernel has no SR store.
+            return None
+        if forward_batch.full_prefill_cuda_graph_capture:
+            # A full prefill CUDA graph captures this launch with its arguments, and
+            # its replay does not refresh request keys, so it keeps the RN store.
+            return None
+        return self.kwargs(forward_batch, layer)
+
+    def kwargs(self, forward_batch: ForwardBatch, layer) -> Optional[dict]:
+        if not self.enabled:
+            return None
+        if forward_batch.mamba_sr_keys is None:
+            # No silent round-to-nearest fallback: every forward path that stores
+            # GDN state with stochastic rounding on must carry the request keys.
+            raise RuntimeError(
+                "--enable-mamba-cache-stochastic-rounding: the GDN state store of "
+                f"layer {layer.layer_id} ({forward_batch.forward_mode.name}, "
+                f"batch size {forward_batch.batch_size}) has no per-request keys "
+                "(forward_batch.mamba_sr_keys is None); this forward path must set "
+                "them."
+            )
+        return dict(
+            self._kwargs_base,
+            sr_key=forward_batch.mamba_sr_keys,
+            positions=forward_batch.positions,
+            layer_id=layer.layer_id,
+            hv_offset=self._tp_rank * layer.num_v_heads,
+        )
+
+
 class GDNAttnBackend(MambaAttnBackendBase):
     """Attention backend for GDN (Gated Delta Network) linear attention."""
 
@@ -780,117 +899,11 @@ class GDNAttnBackend(MambaAttnBackendBase):
         self.prefill_graph_max_seqs = min(
             self.req_to_token_pool.size, envs.SGLANG_GDN_PREFILL_GRAPH_MAX_SEQS.get()
         )
-        self._init_stochastic_rounding(model_runner, backends)
-
-    def _init_stochastic_rounding(self, model_runner: ModelRunner, backends) -> None:
-        """--enable-mamba-cache-stochastic-rounding for GDN state pools.
-
-        Covered: the Triton packed decode store, the Triton target-verify
-        per-draft-token state store (linear chain and tree) and, with the Triton
-        extend kernel, the eager extend/chunked-prefill final-state store (also
-        under breakable prefill-graph replay, which then keeps the GDN extend out
-        of the graph). Those stores raise if a batch has no request keys. Rounding
-        to nearest by design, as logged: the full prefill-graph extend (captured
-        launch arguments), multi-item-scoring
-        segments and prefix-cache checkpoints taken from the chunk-boundary states
-        during extend. Checkpoints copied from the pool state are bit copies.
-        """
-        mamba = get_exec().mamba
-        self._sr_kwargs_base = None
-        self._sr_extend = False
-        if not mamba.enable_mamba_cache_stochastic_rounding:
-            return
-        ssm_dtype = self.state_pool.mamba_cache.temporal.dtype
-        if ssm_dtype not in (torch.bfloat16, torch.float16):
-            raise ValueError(
-                "Stochastic rounding of the GDN state needs --mamba-ssm-dtype "
-                f"bfloat16 or float16, got {ssm_dtype}. Set one of them or disable "
-                "--enable-mamba-cache-stochastic-rounding."
-            )
-        if not backends.decode.is_triton():
-            raise ValueError(
-                "Stochastic rounding of the GDN state is implemented only in the "
-                "Triton GDN kernels. Use --linear-attn-decode-backend triton or "
-                "disable --enable-mamba-cache-stochastic-rounding."
-            )
-        if not self.kernel_dispatcher.supports_packed_decode:
-            raise ValueError(
-                "Stochastic rounding of the GDN state needs the Triton packed "
-                "decode kernel, which is unavailable on this platform."
-            )
-        if not model_runner.spec_algorithm.is_none() and not isinstance(
-            self.kernel_dispatcher.verify_kernel, TritonGDNKernel
-        ):
-            raise ValueError(
-                "Stochastic rounding of the GDN state with speculative decoding "
-                "needs the Triton GDN target-verify kernel. Use "
-                "--linear-attn-verify-backend triton or disable "
-                "--enable-mamba-cache-stochastic-rounding."
-            )
-        if mamba.enable_linear_replayssm or mamba.enable_int8_mamba_checkpoint:
-            raise ValueError(
-                "Stochastic rounding of the GDN state is not supported with "
-                "--enable-linear-replayssm or --enable-int8-mamba-checkpoint. "
-                "Disable one of them."
-            )
-        # The server seed: --random-seed, or the value resolved at launch when
-        # it is unset.
-        seed = get_device().random_seed or 0
-        self._sr_rounds = mamba.mamba_cache_philox_rounds or 10
-        self._sr_kwargs_base = dict(
-            sr_seed=int(seed) & 0xFFFFFFFF,
-            sr_rounds=self._sr_rounds,
-        )
-        # GDN layers split their value heads contiguously over
-        # linear_attn_parallel_group(), so rank * local heads is the global index
-        # of this rank's first head (hv_offset in _sr_kwargs).
-        self._sr_tp_rank = linear_attn_tp_rank()
-        self._sr_extend = isinstance(
-            self.kernel_dispatcher.extend_kernel, TritonGDNKernel
-        )
-        prefill = (
-            "and the eager chunked-prefill final state"
-            if self._sr_extend
-            else "kernels (the non-Triton prefill final state rounds to nearest)"
-        )
-        rank0_log(
-            f"GDN state: {ssm_dtype}, stochastic rounding (Philox-{self._sr_rounds}, "
-            f"position-keyed) in the Triton packed decode, target-verify {prefill}. "
-            "Round to nearest by design: full prefill-graph extend, multi-item "
-            "scoring, and prefix-cache checkpoints taken from chunk-boundary states."
-        )
-
-    def _sr_extend_kwargs(self, forward_batch: ForwardBatch, layer) -> Optional[dict]:
-        """SR kwargs for the eager extend final-state store, or None where that store
-        rounds to nearest by design (both cases are in the startup log)."""
-        if not self._sr_extend:
-            # A non-Triton extend kernel has no SR store.
-            return None
-        if forward_batch.full_prefill_cuda_graph_capture:
-            # A full prefill CUDA graph captures this launch with its arguments, and
-            # its replay does not refresh request keys, so it keeps the RN store.
-            return None
-        return self._sr_kwargs(forward_batch, layer)
-
-    def _sr_kwargs(self, forward_batch: ForwardBatch, layer) -> Optional[dict]:
-        if self._sr_kwargs_base is None:
-            return None
-        if forward_batch.mamba_sr_keys is None:
-            # No silent round-to-nearest fallback: every forward path that stores
-            # GDN state with stochastic rounding on must carry the request keys.
-            raise RuntimeError(
-                "--enable-mamba-cache-stochastic-rounding: the GDN state store of "
-                f"layer {layer.layer_id} ({forward_batch.forward_mode.name}, "
-                f"batch size {forward_batch.batch_size}) has no per-request keys "
-                "(forward_batch.mamba_sr_keys is None); this forward path must set "
-                "them."
-            )
-        return dict(
-            self._sr_kwargs_base,
-            sr_key=forward_batch.mamba_sr_keys,
-            positions=forward_batch.positions,
-            layer_id=layer.layer_id,
-            hv_offset=self._sr_tp_rank * layer.num_v_heads,
+        self._sr = GDNStateStochasticRounding(
+            ssm_dtype=self.state_pool.mamba_cache.temporal.dtype,
+            backends=backends,
+            kernel_dispatcher=self.kernel_dispatcher,
+            spec_algorithm=model_runner.spec_algorithm,
         )
 
     def _assert_lossless_verify_kernel(self):
@@ -962,7 +975,7 @@ class GDNAttnBackend(MambaAttnBackendBase):
             and not self.is_draft_worker
             # A captured extend cannot take live request keys: with stochastic
             # rounding the extend stays eager so its final-state store is SR.
-            and not getattr(self, "_sr_extend", False)
+            and not (getattr(self, "_sr", None) is not None and self._sr.extend)
             and self._prefill_graph_extend_supported()
         )
 
@@ -1468,7 +1481,7 @@ class GDNAttnBackend(MambaAttnBackendBase):
                 replayssm_g=replayssm_g,
                 replayssm_write_pos=replayssm_write_pos,
                 replayssm_force_flush=replayssm_force_flush,
-                sr=self._sr_kwargs(forward_batch, layer),
+                sr=self._sr.kwargs(forward_batch, layer),
             )
             self.track_mamba_state_decode(
                 forward_batch, conv_states, ssm_states, cache_indices, layer.layer_id
@@ -1595,7 +1608,7 @@ class GDNAttnBackend(MambaAttnBackendBase):
         batch belong to no sequence; chunk_fwd_o leaves them zero."""
         if not isinstance(self.kernel_dispatcher.extend_kernel, TritonGDNKernel):
             raise RuntimeError("only an external prefill body captures this extend")
-        if self._sr_extend:
+        if self._sr.extend:
             # supports_prefill_graph_extend() is off with stochastic rounding.
             raise RuntimeError(
                 "GDN stochastic rounding: the captured prefill-graph extend is "
@@ -1833,9 +1846,7 @@ class GDNAttnBackend(MambaAttnBackendBase):
             value = value.view(1, actual_seq_len, layer.num_v_heads, layer.head_v_dim)
 
         if is_target_verify:
-            if self._sr_kwargs_base is not None and (
-                use_replayssm_fold or use_replayssm_spec
-            ):
+            if self._sr.enabled and (use_replayssm_fold or use_replayssm_spec):
                 raise RuntimeError(
                     "GDN stochastic rounding is not implemented for the ReplaySSM "
                     "target-verify paths."
@@ -1924,7 +1935,7 @@ class GDNAttnBackend(MambaAttnBackendBase):
                     u_states_buffer=u_tuple_cache,
                     k_states_buffer=k_tuple_cache,
                     g_states_buffer=g_tuple_cache,
-                    sr=self._sr_kwargs(forward_batch, layer),
+                    sr=self._sr.kwargs(forward_batch, layer),
                 )
         else:
             if self.kernel_dispatcher.extend_kernel.defers_prefill_gates:
@@ -1980,7 +1991,7 @@ class GDNAttnBackend(MambaAttnBackendBase):
                     else None
                 ),
                 # Final-state SR: per-sequence key, position of the last token.
-                sr=self._sr_extend_kwargs(forward_batch, layer),
+                sr=self._sr.extend_kwargs(forward_batch, layer),
             )
 
             if is_npu() and last_recurrent_state is not None:

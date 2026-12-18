@@ -12,7 +12,7 @@ from unittest.mock import patch
 import torch
 
 from sglang.srt.layers.attention.linear import gdn_backend
-from sglang.srt.layers.attention.linear.gdn_backend import GDNAttnBackend
+from sglang.srt.layers.attention.linear.gdn_backend import GDNStateStochasticRounding
 from sglang.srt.layers.linear import resolve_linear_parallel_group
 from sglang.srt.runtime_context import get_parallel, linear_attn_parallel_group
 from sglang.test.ci.ci_register import register_cpu_ci
@@ -23,16 +23,11 @@ register_cpu_ci(est_time=2, suite="base-a-test-cpu")
 TOTAL_V_HEADS = 32
 
 
-def _init_sr_backend():
-    backend = object.__new__(GDNAttnBackend)
-    backend.state_pool = SimpleNamespace(
-        mamba_cache=SimpleNamespace(temporal=torch.empty(0, dtype=torch.bfloat16))
-    )
-    backend.kernel_dispatcher = SimpleNamespace(
+def _init_sr():
+    kernel_dispatcher = SimpleNamespace(
         supports_packed_decode=True, verify_kernel=None, extend_kernel=None
     )
     backends = SimpleNamespace(decode=SimpleNamespace(is_triton=lambda: True))
-    model_runner = SimpleNamespace(spec_algorithm=SimpleNamespace(is_none=lambda: True))
     mamba = SimpleNamespace(
         enable_mamba_cache_stochastic_rounding=True,
         enable_linear_replayssm=False,
@@ -48,8 +43,12 @@ def _init_sr_backend():
         ),
         patch.object(gdn_backend, "rank0_log"),
     ):
-        backend._init_stochastic_rounding(model_runner, backends)
-    return backend
+        return GDNStateStochasticRounding(
+            ssm_dtype=torch.bfloat16,
+            backends=backends,
+            kernel_dispatcher=kernel_dispatcher,
+            spec_algorithm=SimpleNamespace(is_none=lambda: True),
+        )
 
 
 class TestGDNStochasticRoundingTP(CustomTestCase):
@@ -57,12 +56,12 @@ class TestGDNStochasticRoundingTP(CustomTestCase):
         with get_parallel().override(**parallel):
             # The rank and width the GDN layers split their heads with.
             rank, size = resolve_linear_parallel_group(linear_attn_parallel_group())
-            backend = _init_sr_backend()
+            sr = _init_sr()
         layer = SimpleNamespace(layer_id=3, num_v_heads=TOTAL_V_HEADS // size)
         forward_batch = SimpleNamespace(
             mamba_sr_keys=torch.tensor([7, 9]), positions=torch.tensor([0, 1])
         )
-        kwargs = backend._sr_kwargs(forward_batch, layer)
+        kwargs = sr.kwargs(forward_batch, layer)
         self.assertEqual((rank, size), (1, 2))
         self.assertNotEqual(kwargs["hv_offset"], 0)
         self.assertEqual(kwargs["hv_offset"], rank * layer.num_v_heads)

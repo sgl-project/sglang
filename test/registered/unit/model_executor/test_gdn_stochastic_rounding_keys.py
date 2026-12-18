@@ -8,11 +8,13 @@ IDs and the oracle still sees its request-ID hash.
 
 import unittest
 from types import SimpleNamespace
+from unittest.mock import patch
 
 import torch
 
 from sglang.srt.environ import envs
-from sglang.srt.layers.attention.linear.gdn_backend import GDNAttnBackend
+from sglang.srt.layers.attention.linear import gdn_backend
+from sglang.srt.layers.attention.linear.gdn_backend import GDNStateStochasticRounding
 from sglang.srt.managers.schedule_batch import ScheduleBatch
 from sglang.srt.model_executor import input_buffers
 from sglang.srt.model_executor.cuda_graph_buffer_registry import (
@@ -183,9 +185,32 @@ class TestGDNStochasticRoundingKeys(CustomTestCase):
         self.assertEqual(src.mamba_sr_keys.tolist(), [31, 32, 0, 0])
 
     def test_sr_kwargs_reads_mamba_sr_keys(self):
-        backend = object.__new__(GDNAttnBackend)
-        backend._sr_kwargs_base = dict(sr_seed=1, sr_rounds=10)
-        backend._sr_tp_rank = 0
+        mamba = SimpleNamespace(
+            enable_mamba_cache_stochastic_rounding=True,
+            enable_linear_replayssm=False,
+            enable_int8_mamba_checkpoint=False,
+            mamba_cache_philox_rounds=10,
+        )
+        with (
+            patch.object(
+                gdn_backend, "get_exec", return_value=SimpleNamespace(mamba=mamba)
+            ),
+            patch.object(
+                gdn_backend, "get_device", return_value=SimpleNamespace(random_seed=1)
+            ),
+            patch.object(gdn_backend, "linear_attn_tp_rank", return_value=0),
+            patch.object(gdn_backend, "rank0_log"),
+        ):
+            sr = GDNStateStochasticRounding(
+                ssm_dtype=torch.bfloat16,
+                backends=SimpleNamespace(
+                    decode=SimpleNamespace(is_triton=lambda: True)
+                ),
+                kernel_dispatcher=SimpleNamespace(
+                    supports_packed_decode=True, verify_kernel=None, extend_kernel=None
+                ),
+                spec_algorithm=SimpleNamespace(is_none=lambda: True),
+            )
         layer = SimpleNamespace(layer_id=0, num_v_heads=4)
         keys = torch.tensor([5, 6], dtype=torch.int64)
         fb = SimpleNamespace(
@@ -193,7 +218,7 @@ class TestGDNStochasticRoundingKeys(CustomTestCase):
             rids_int=torch.tensor([7, 8], dtype=torch.int64),
             positions=torch.tensor([0, 1]),
         )
-        self.assertIs(backend._sr_kwargs(fb, layer)["sr_key"], keys)
+        self.assertIs(sr.kwargs(fb, layer)["sr_key"], keys)
         fb = SimpleNamespace(
             mamba_sr_keys=None,
             rids_int=torch.tensor([7, 8], dtype=torch.int64),
@@ -202,7 +227,7 @@ class TestGDNStochasticRoundingKeys(CustomTestCase):
             batch_size=2,
         )
         with self.assertRaisesRegex(RuntimeError, "mamba_sr_keys is None"):
-            backend._sr_kwargs(fb, layer)
+            sr.kwargs(fb, layer)
 
 
 if __name__ == "__main__":

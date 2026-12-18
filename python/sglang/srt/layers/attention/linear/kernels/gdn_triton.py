@@ -60,7 +60,7 @@ def _gdn_packed_decode(
     hv_offset: int = 0,
 ) -> None:
     # The sr_* arguments select the stochastic-rounding state store (see
-    # GDNAttnBackend._sr_kwargs); sr_key=None keeps round-to-nearest.
+    # GDNStateStochasticRounding.kwargs); sr_key=None keeps round-to-nearest.
     fused_recurrent_gated_delta_rule_packed_decode(
         mixed_qkv=mixed_qkv,
         a=a,
@@ -274,7 +274,7 @@ class TritonGDNKernel(LinearAttnKernelBase):
                 "track_state": kwargs.get("track_state"),
                 "track_chunk_idx": kwargs.get("track_chunk_idx"),
             }
-        # Stochastic rounding of the final-state store (GDN backend _sr_kwargs).
+        # Stochastic rounding of the final-state store (GDNStateStochasticRounding).
         sr_args = {"sr": kwargs["sr"]} if kwargs.get("sr") is not None else {}
         if sr_args and (is_cpu() or is_npu() or not inplace_update):
             raise NotImplementedError(
