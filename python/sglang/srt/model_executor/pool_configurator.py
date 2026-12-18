@@ -22,6 +22,7 @@ from sglang.srt.arg_groups.model_overrides.deepseek_v4 import (
 from sglang.srt.configs.hybrid_arch import mambaish_config
 from sglang.srt.configs.model_config import (
     AttentionArch,
+    ModelConfig,
     dsa_layer_skips_topk,
     get_dsa_index_head_dim,
     get_dsa_index_kpool,
@@ -36,9 +37,17 @@ from sglang.srt.configs.model_config import (
     uses_compressed_kv_attention,
     uses_minimax_m3_packed_nvfp4_kv,
 )
+from sglang.srt.configs.step5 import (
+    Step5AttentionProfile,
+    Step5Config,
+    parse_step5_attention_profile,
+)
 from sglang.srt.environ import envs
 from sglang.srt.layers.dcp.layout import dsa_shards_index_k
-from sglang.srt.mem_cache.allocation_sizing import get_max_decode_ahead
+from sglang.srt.mem_cache.allocation_sizing import (
+    get_max_decode_ahead,
+    get_spec_decode_headroom,
+)
 from sglang.srt.mem_cache.deepseek_v4_memory_pool import (
     collect_sources_by_ratio,
     get_compress_state_write_pad,
@@ -47,6 +56,10 @@ from sglang.srt.mem_cache.deepseek_v4_memory_pool import (
     get_swa_ring_size,
     resolve_compress_state_ring_size,
     uses_draft_swa_ring,
+)
+from sglang.srt.mem_cache.kv.alloc.demand import (
+    window_retire_interval,
+    window_retirement,
 )
 from sglang.srt.mem_cache.kv_cache_dtype import mxfp8_kv_via_bf16
 from sglang.srt.mem_cache.memory_pool import (
@@ -233,6 +246,29 @@ def _get_dsa_cache_layer_ids(kvc: KVCacheConfigurator, num_layers: int) -> list[
     if len(layer_ids) != num_layers:
         return list(range(num_layers))
     return layer_ids
+
+
+def _step5_profile(model_config: ModelConfig) -> Step5AttentionProfile | None:
+    text_config = model_config.hf_config.get_text_config()
+    if not isinstance(text_config, Step5Config):
+        return None
+    return parse_step5_attention_profile(text_config)
+
+
+def _step5_index_key_bytes_per_token(model_config: ModelConfig) -> int:
+    profile = _step5_profile(model_config)
+    if profile is None:
+        return 0
+    return profile.index_head_dim // profile.region_size
+
+
+def _step5_request_slot_bytes_per_layer(model_config: ModelConfig) -> int:
+    profile = _step5_profile(model_config)
+    if profile is None:
+        return 0
+    ring_bytes = profile.region_size * profile.index_head_dim * torch.bfloat16.itemsize
+    tag_bytes = profile.region_size * torch.int64.itemsize
+    return 2 * ring_bytes + tag_bytes
 
 
 def _get_dsv4_compress_state_dtype_sizes() -> tuple[int, int]:
@@ -466,10 +502,12 @@ class DefaultPoolConfigurator(MemoryPoolConfigurator):
         # (e.g. MLA target, per-head K/V draft), so size from the draft config.
         if _charges_dflash_draft_kv_per_token(kvc):
             from sglang.srt.speculative.dflash_utils import (
+                is_dmtp_draft_config,
                 scale_kv_cell_size_per_token_for_dflash,
             )
 
             draft_num_layers = kvc.spec_aux_config.dflash_draft_num_layers
+            target_layer_cell_size = self._cell_size // max(int(num_layers), 1)
             fused_full_entry = kvc.fused_entry_bytes("full")
             if fused_full_entry is not None:
                 self._cell_size = int(fused_full_entry)
@@ -485,6 +523,13 @@ class DefaultPoolConfigurator(MemoryPoolConfigurator):
                     * kvc.dflash_draft_loc_space_scale,
                     draft_cell_size_per_token=_dflash_draft_cell_size(kvc) or None,
                 )
+            draft_model_config = kvc.spec_aux_config.draft_model_config
+            if (
+                kvc.spec_algorithm.is_dflash()
+                and draft_model_config is not None
+                and is_dmtp_draft_config(draft_model_config.hf_config)
+            ):
+                self._cell_size += target_layer_cell_size
 
     def _compute_cell_size(
         self,
@@ -730,7 +775,22 @@ class DefaultPoolConfigurator(MemoryPoolConfigurator):
             num_layers=num_layers,
             kv_shard_size=kvc.kv_shard_size,
         )
+        cell_size += self._compute_sdsa_cell_size(
+            hf_config=model_config.hf_config, num_layers=num_layers
+        )
         return cell_size
+
+    @staticmethod
+    def _compute_sdsa_cell_size(*, hf_config, num_layers: int) -> int:
+        from sglang.srt.configs.nemotron_shortcut import sdsa_index_head_dim
+        from sglang.srt.mem_cache.sdsa_kv_pool import SdsaTokenToKVPool
+
+        index_head_dim = sdsa_index_head_dim(hf_config)
+        if index_head_dim is None or num_layers == 0:
+            return 0
+        return SdsaTokenToKVPool.sdsa_bytes_per_token(
+            index_head_dim=index_head_dim, num_layers=num_layers
+        )
 
     @staticmethod
     def _compute_qsa_cell_size(
@@ -964,6 +1024,10 @@ class HybridSWAPoolConfigurator(MemoryPoolConfigurator):
 
         self._full_layers_num = len(kvc.layer_info.full_attention_layer_ids)
         self._swa_layers_num = len(kvc.layer_info.swa_attention_layer_ids)
+        self._request_slot_bytes = (
+            _step5_request_slot_bytes_per_layer(model_config) * self._full_layers_num
+        )
+        self._resolve_max_num_reqs = kvc.resolve_max_num_reqs
         assert self._swa_layers_num > 0, (
             "Hybrid SWA model must have at least one SWA layer"
         )
@@ -1014,6 +1078,7 @@ class HybridSWAPoolConfigurator(MemoryPoolConfigurator):
                 * (model_config.swa_head_dim + model_config.swa_v_head_dim)
                 * kv_size
             )
+            self._full_per_token += _step5_index_key_bytes_per_token(model_config)
 
         if self.kv_cache_dtype_str == "mxfp8":
             scale_block_size = 32
@@ -1239,9 +1304,27 @@ class HybridSWAPoolConfigurator(MemoryPoolConfigurator):
             dflash_draft_follows_swa=self._draft_follows_swa,
         )
 
+    def _request_slot_state_bytes(self, token_capacity: int) -> int:
+        if self._request_slot_bytes == 0:
+            return 0
+        num_req_slots = self._resolve_max_num_reqs(token_capacity) + 1
+        return num_req_slots * self._request_slot_bytes
+
+    def _budget_after_request_slots(self, available_bytes: int) -> float:
+        if self._request_slot_bytes == 0:
+            return available_bytes
+
+        def total_bytes(tokens: int) -> float:
+            return tokens * self._cell_size + self._request_slot_state_bytes(tokens)
+
+        max_tokens = int(available_bytes // self._cell_size)
+        tokens = bisect_right(range(max_tokens + 1), available_bytes, key=total_bytes)
+        return max(tokens - 1, 0) * self._cell_size
+
     def calculate_pool_sizes(
         self, available_bytes: int, page_size: int
     ) -> MemoryPoolConfig:
+        available_bytes = self._budget_after_request_slots(available_bytes)
         if self._enable_unified_memory and self._full_layers_num > 0:
             max_total_num_tokens = self._max_unified_full_tokens(
                 available_bytes, page_size
@@ -1264,18 +1347,31 @@ def compute_swa_request_cap(
     max_running_requests: int | None = None,
 ) -> int:
     """Worst-case SWA slots the scheduler holds live at max_running_requests."""
-    draft_tokens = get_spec().speculative_num_draft_tokens or 1
-    eviction_interval = max(1, envs.SGLANG_SWA_EVICTION_INTERVAL.get())
+    decode_node = get_disagg().disaggregation_mode == "decode"
+    if decode_node:
+        # Rows a decode keeps past the window between two retirements, as the
+        # demand prices them (`window_retirement`): the interval in rows, or where
+        # windows retire every interval forwards, every row those forwards commit;
+        # and the pages a step may take past its need.
+        retention = window_retirement(shares_prefixes=False).eviction_interval
+        headroom = get_spec_decode_headroom(page_size)
+    else:
+        # A draft step per interval row. A request between its last prefill chunk
+        # and its second decode step still holds up to two chunks; the in-flight
+        # term below covers one batch of them, the others borrow these rows.
+        draft_tokens = get_spec().speculative_num_draft_tokens or 1
+        retention = window_retire_interval() * draft_tokens
+        headroom = 0
 
-    # __________[padding][eviction_interval][window]
+    # __________[padding][retention][window]
     # Padding to make sure eviction point is page-aligned.
-    trailing_tokens = window + eviction_interval * draft_tokens + page_size
-    per_request = trailing_tokens + get_max_decode_ahead(page_size)
+    trailing_tokens = window + retention + page_size
+    per_request = trailing_tokens + get_max_decode_ahead(page_size) + headroom
 
     if max_running_requests is None:
         max_running_requests = get_schedule().max_running_requests
     num_reqs = max(1, max_running_requests // attn_dp_size)
-    if get_disagg().disaggregation_mode == "decode":
+    if decode_node:
         return (
             per_request * num_reqs
             + (window + page_size) * get_disagg().disaggregation_decode_extra_slots
@@ -1326,6 +1422,9 @@ class SWARequestCapPoolConfigurator(HybridSWAPoolConfigurator):
     def calculate_pool_sizes(
         self, available_bytes: int, page_size: int
     ) -> MemoryPoolConfig:
+        available_bytes -= self._request_slot_state_bytes(
+            int(available_bytes // self._cell_size)
+        )
         # SWA pool sized tightly from the cap; the rest of the budget goes to full.
         swa_tokens = ceil_align(self._swa_cap, page_size)
         fixed_swa_bytes = swa_tokens * self._swa_cell_bytes()
