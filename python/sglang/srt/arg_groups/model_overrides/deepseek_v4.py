@@ -16,7 +16,8 @@ from sglang.srt.utils import is_flashinfer_available
 logger = logging.getLogger(__name__)
 
 register_dspark_dp_a2a_backends(
-    "DeepseekV4ForCausalLM", ("none", "megamoe", "mori", "deepep")
+    "DeepseekV4ForCausalLM",
+    ("none", "megamoe", "flashinfer_megamoe", "mori", "deepep"),
 )
 
 # The compressed-KV pool's page; its C128 sub-pool hardcodes 256-token pages.
