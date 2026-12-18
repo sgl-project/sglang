@@ -632,6 +632,7 @@ class TestAllocationIntegration(CustomTestCase):
             pending_bootstrap=True,
             prefill_attempt_count=1,
             skip_radix_cache_insert=False,
+            kv=SimpleNamespace(),
         )
         scheduler = self.inflight_scheduler([req])
         scheduler.req_to_token_pool = SimpleNamespace(available_size=lambda: 0)
