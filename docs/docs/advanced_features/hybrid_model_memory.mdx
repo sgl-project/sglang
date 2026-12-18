@@ -48,7 +48,7 @@ In this trace, the gap between peak and typical concurrency left space for idle-
 4. If you have safe memory headroom, consider raising `--mem-fraction-static`. Recheck both pool sizes; an explicitly pinned state-slot count stays fixed.
 5. Verify on your traffic, including sessions far above concurrency: prefix reuse (`--enable-cache-report`, or `sglang:cached_tokens_total` with `--enable-metrics`), both pools' occupancy, and whether startup caps `max_running_requests`. Low active-state usage does not mean the state pool has room for more cached sessions.
 
-For idle sessions, about one checkpoint per session is a starting estimate with `--mamba-max-states-per-path 1`, not a strict upper bound. This is a soft limit: tail, fork, locked, and device-leaf states can be preserved. Allow margin and measure retained checkpoints. Account separately for usable host backups and device space for restoring them.
+For idle sessions, about two checkpoints per session is a starting estimate under the default level-2 soft cap of 2 (or about one checkpoint per session with `--mamba-max-states-per-path 1`), not a strict upper bound. This is a soft limit: tail, fork, locked, and device-leaf states can be preserved. Allow margin and measure retained checkpoints. Account separately for usable host backups and device space for restoring them.
 
 The right ratio depends on the model and the deployment: it scales with the size of one state slot relative to one KV token, with the context per session and with the concurrency. Tuned values range from `0.1` to above `1`. Do not copy a ratio between models.
 
