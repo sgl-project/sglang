@@ -31,6 +31,7 @@ class FakeKVManager(BaseKVManager):
     ):
         super().__init__(args, disaggregation_mode, server_args, is_mla_backend)
         self.kv_args = args
+        self.deferred_bootstrap = None
         self.req_to_decode_prefix_len = {}
 
     def register_to_bootstrap(self):

@@ -20,7 +20,7 @@ from sglang.srt.disaggregation.decode_hicache_mixin import (
     HiCacheRestoreGatedKVReceiver,
     HiCacheRestoreResult,
 )
-from sglang.srt.disaggregation.utils import ReqToMetadataIdxAllocator
+from sglang.srt.disaggregation.utils import ReqToMetadataIdxAllocator, TransferBackend
 from sglang.srt.environ import envs
 from sglang.srt.managers.req import ReqKvInfo
 from sglang.srt.managers.scheduler_components.request_list import (
@@ -52,6 +52,41 @@ class TestDecodeQueueCleanup(CustomTestCase):
         reset_context()
         self.addCleanup(reset_context)
         publish(ServerArgs(model_path="dummy"), role="tokenizer")
+
+    def test_staging_binds_only_to_the_restored_manager(self):
+        warmup, restored = object(), object()
+        self.enterContext(envs.SGLANG_DISAGG_STAGING_BUFFER.override(True))
+        self.enterContext(patch("sglang.srt.disaggregation.decode.get_parallel"))
+        self.enterContext(
+            patch.object(
+                DecodePreallocQueue, "_init_kv_manager", side_effect=[warmup, restored]
+            )
+        )
+        scheduler = MagicMock()
+        scheduler.tp_worker.is_hybrid_swa = False
+        queue = DecodePreallocQueue(
+            req_to_token_pool=MagicMock(),
+            token_to_kv_pool_allocator=MagicMock(),
+            draft_token_to_kv_pool=None,
+            req_to_metadata_buffer_idx_allocator=MagicMock(),
+            metadata_buffers=MagicMock(),
+            scheduler=scheduler,
+            request_retirer=MagicMock(),
+            transfer_queue=MagicMock(enable_staging=True),
+            tree_cache=MagicMock(),
+            gpu_id=0,
+            bootstrap_port=1234,
+            max_total_num_tokens=1024,
+            num_reserved_decode_tokens=16,
+            transfer_backend=TransferBackend.FAKE,
+            draft_kv_ring=None,
+        )
+        self.assertIs(queue.kv_manager, warmup)
+        queue.transfer_queue._init_staging_handler.assert_not_called()
+        queue.start_kv_transport(TransferBackend.NIXL)
+        self.assertIs(queue.kv_manager, restored)
+        self.assertEqual(queue.transfer_backend, TransferBackend.NIXL)
+        queue.transfer_queue._init_staging_handler.assert_called_once_with(restored)
 
     def test_each_request_stops_waiting_on_its_own_15th_try(self):
         """A dead prefill fails a waiting request on that request's 15th try, a

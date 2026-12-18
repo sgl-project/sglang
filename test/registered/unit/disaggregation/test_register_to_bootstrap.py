@@ -138,6 +138,24 @@ class TestRegisterToBootstrap(CustomTestCase):
         self.assertNotIn("0.0.0.0", url_used)
         self.assertIn("127.0.0.1", url_used)
 
+    @patch("sglang.srt.disaggregation.common.conn.time.sleep")
+    @patch("sglang.srt.disaggregation.common.conn.requests.put")
+    def test_nixl_restore_fails_if_registration_exhausts_retries(self, put, sleep):
+        manager = self._make_manager()
+        manager.transfer_backend = "nixl"
+        put.return_value.status_code = 503
+        with get_context().override_server_args(checkpoint_prepare_on_startup=True):
+            with self.assertRaisesRegex(RuntimeError, "failed to register"):
+                manager.register_to_bootstrap()
+        self.assertGreater(put.call_count, 1)
+
+        # Ordinary startup keeps the existing log-only behavior.
+        with get_context().override_server_args(checkpoint_prepare_on_startup=False):
+            with self.assertLogs(
+                "sglang.srt.disaggregation.common.conn", level="ERROR"
+            ):
+                manager.register_to_bootstrap()
+
     def _make_manager(self, dist_init_addr=None):
         """Create a lightweight mock manager that has the attributes needed
         by register_to_bootstrap, without going through CommonKVManager.__init__

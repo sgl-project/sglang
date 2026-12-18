@@ -2349,9 +2349,17 @@ class CommonKVManager(BaseKVManager):
                 0.75 + 0.25 * (time.monotonic() % 1)
             )
             time.sleep(delay)
-        logger.error(
-            f"Prefill instance failed to register to bootstrap server after {max_retries} retries"
+        message = (
+            "Prefill instance failed to register to bootstrap server "
+            f"after {max_retries} retries"
         )
+        # A restored prefill must not report ready if decode cannot find it.
+        if (
+            self.transfer_backend == "nixl"
+            and get_serving().checkpoint_prepare_on_startup
+        ):
+            raise RuntimeError(message)
+        logger.error(message)
 
     def _connect(self, endpoint: str, is_ipv6: bool = False):
         with self._socket_lock:

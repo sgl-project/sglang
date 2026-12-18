@@ -115,6 +115,7 @@ from sglang.srt.disaggregation.decode_kvcache_offload_manager import (
 from sglang.srt.disaggregation.encoder.receiver import create_mm_receiver
 from sglang.srt.disaggregation.kv_events import uses_dynamo_format
 from sglang.srt.disaggregation.mode import (
+    FAKE_BOOTSTRAP_HOST,
     DisaggregationMode,
     current_disaggregation_mode,
 )
@@ -1831,6 +1832,15 @@ class Scheduler(
             get_disagg().disaggregation_transfer_backend
         )
 
+        # Warmup only needs fake transfers. A checkpoint must not capture a
+        # NIXL agent, its UCX routes or the KV manager's bound sockets.
+        queue_backend = self.transfer_backend
+        if (
+            queue_backend == TransferBackend.NIXL
+            and get_serving().checkpoint_prepare_on_startup
+        ):
+            queue_backend = TransferBackend.FAKE
+
         # In rust-server mode the KV bootstrap server is already up before the
         # PrefillBootstrapQueue's KVManager below registers to it (synchronously;
         # a failed registration only retries ~60s then logs, leaving every PD
@@ -1930,7 +1940,7 @@ class Scheduler(
                 bootstrap_port=get_disagg().disaggregation_bootstrap_port,
                 max_total_num_tokens=self.max_total_num_tokens,
                 num_reserved_decode_tokens=get_disagg().num_reserved_decode_tokens,
-                transfer_backend=self.transfer_backend,
+                transfer_backend=queue_backend,
                 draft_kv_ring=draft_kv_ring,
                 corrector_context=corrector_context,
                 corrector_on_wire=corrector_on_wire,
@@ -1964,7 +1974,7 @@ class Scheduler(
                 scheduler=self,
                 request_retirer=self.request_retirer,
                 scheduler_stage_metrics=self.scheduler_stage_metrics,
-                transfer_backend=self.transfer_backend,
+                transfer_backend=queue_backend,
                 draft_kv_ring=draft_kv_ring,
                 corrector_context=corrector_context,
                 corrector_on_wire=corrector_on_wire,
@@ -2959,6 +2969,11 @@ class Scheduler(
             all_gather_object=control_request_all_gather_object,
             send_output=self.send_control_output,
             pp_rank=get_parallel().pp_rank if get_parallel().pp_size > 1 else None,
+            nixl_queue=(
+                self.disagg_prefill_bootstrap_queue or self.disagg_decode_prealloc_queue
+                if self.transfer_backend == TransferBackend.NIXL
+                else None
+            ),
         )
 
     def maybe_init_kv_release_gate(self) -> None:
@@ -4013,6 +4028,22 @@ class Scheduler(
             req.set_finish_with_abort(error_msg)
             self.init_req_max_new_tokens(req)
             self._add_request_to_queue(req)
+            return
+
+        # Both session and ordinary requests can reach the HTTP listener
+        # during warmup. Only fake transfers may use the warmup manager.
+        if (
+            self.disaggregation_mode != DisaggregationMode.NULL
+            and self.transfer_backend == TransferBackend.NIXL
+            and self.checkpoint_manager.nixl_pending
+            and req.bootstrap_host != FAKE_BOOTSTRAP_HOST
+        ):
+            prepare_abort(
+                req,
+                "NIXL transport is waiting for checkpoint restore",
+                status_code=HTTPStatus.SERVICE_UNAVAILABLE,
+            )
+            self.request_retirer.retire_unadmitted(req)
             return
 
         if recv_req.pp_prefetch_ticketed is True:

@@ -8,7 +8,8 @@ times, or ends in failed. Repeated calls are no-ops.
 The tokenizer pauses generation as /pause_generation does before preparing,
 and continues it after restoring, so clients see a paused server in between.
 Prepare waits for the paused scheduler to go idle, then releases the KV cache.
-Weights stay on the GPU. Restore brings the KV cache back.
+Weights stay on the GPU. Restore brings the KV cache back. NIXL workers
+can be captured only at startup, before restore starts the transport.
 
 With pipeline parallelism, only the first stage runs the lifecycle and answers.
 It sends each release or resume down the request relay as a probe, and every
@@ -16,10 +17,13 @@ stage takes that step together at the end of the iteration, so the first
 stage's state is the whole pipeline's.
 """
 
+from __future__ import annotations
+
 import logging
-from typing import Any, Callable, List, Optional, Set
+from typing import TYPE_CHECKING, Any, Callable, List, Optional, Set
 
 from sglang.srt.constants import GPU_MEMORY_TYPE_KV_CACHE
+from sglang.srt.disaggregation.utils import TransferBackend
 from sglang.srt.managers.io_struct import (
     CheckpointReqInput,
     CheckpointReqOutput,
@@ -29,6 +33,10 @@ from sglang.srt.managers.io_struct import (
     ReleaseMemoryOccupationReqOutput,
     ResumeMemoryOccupationReqInput,
 )
+
+if TYPE_CHECKING:
+    from sglang.srt.disaggregation.decode import DecodePreallocQueue
+    from sglang.srt.disaggregation.prefill import PrefillBootstrapQueue
 
 logger = logging.getLogger(__name__)
 
@@ -48,6 +56,7 @@ class SchedulerCheckpointManager:
         all_gather_object: Callable[[Any], List[Any]],
         send_output: Callable[[CheckpointReqOutput, CheckpointReqInput], None],
         pp_rank: Optional[int] = None,
+        nixl_queue: PrefillBootstrapQueue | DecodePreallocQueue | None = None,
     ) -> None:
         self._enable_memory_saver = enable_memory_saver
         # Live view of the memory regions released through the admin API.
@@ -61,6 +70,11 @@ class SchedulerCheckpointManager:
         # Answers the restores deferred to a pipeline step.
         self._send_output = send_output
         self._pp_rank = pp_rank
+        self._nixl_queue = nixl_queue
+        self.nixl_pending = (
+            nixl_queue is not None
+            and nixl_queue.transfer_backend == TransferBackend.FAKE
+        )
         # Orchestrators redeliver restore, so several can wait for one step.
         self._pp_restore_reqs: List[CheckpointReqInput] = []
         self.state = CheckpointState.RUNNING
@@ -91,6 +105,12 @@ class SchedulerCheckpointManager:
             elif self._offload_tags:
                 success = False
                 message = f"Memory is already released: {sorted(self._offload_tags)}"
+            elif self._nixl_queue is not None and not self.nixl_pending:
+                success = False
+                message = (
+                    "Cannot checkpoint a running NIXL transport. Use "
+                    "--checkpoint-prepare-on-startup and capture before the first restore"
+                )
             elif self._is_engine_paused() and not self._is_drained():
                 # A paused scheduler no longer advances its grammar, KV transfer
                 # or HiCache queues, so a retract pause not idle now never is.
@@ -116,7 +136,10 @@ class SchedulerCheckpointManager:
             return
         # The release runs collectives, so every rank enters it or none does.
         if all(self._all_gather_object(self._is_drained())):
-            self._finish(CheckpointReqType.PREPARE, self._release())
+            # A failed release must keep every NIXL rank out of the restore
+            # collectives, even if the orchestrator sends restore anyway.
+            error = self._sync_error(self._release(), all_stages=None)
+            self._finish(CheckpointReqType.PREPARE, error)
 
     def pp_step(self, all_ranks: Callable[[bool], bool]) -> Optional[CheckpointReqType]:
         """On the first stage, the step to send down the pipeline this iteration.
@@ -137,11 +160,9 @@ class SchedulerCheckpointManager:
             # A stage may still be busy; the first stage sends the step again.
             if not all_stages(self._is_drained()):
                 return
-            error = self._release()
+            error = self._sync_error(self._release(), all_stages)
         else:
-            error = self._resume()
-        if not all_stages(error is None) and error is None:
-            error = "Failed on another scheduler rank"
+            error = self._resume(all_stages)
         if self._pp_rank != 0:
             return
         self._finish(step, error)
@@ -165,16 +186,44 @@ class SchedulerCheckpointManager:
             return str(e)
         return None
 
-    def _resume(self) -> Optional[str]:
+    def _sync_error(
+        self, error: Optional[str], all_stages: Optional[Callable[[bool], bool]]
+    ) -> Optional[str]:
+        if all_stages is not None:
+            if not all_stages(error is None) and error is None:
+                return "Failed on another scheduler rank"
+            return error
+        if self._nixl_queue is None:
+            return error
+        errors = self._all_gather_object(error)
+        return next((e for e in errors if e is not None), None)
+
+    def _resume(
+        self, all_stages: Optional[Callable[[bool], bool]] = None
+    ) -> Optional[str]:
         logger.info("Restoring from a process checkpoint")
+        error = None
         try:
             self._resume_memory_occupation(
                 ResumeMemoryOccupationReqInput(tags=[GPU_MEMORY_TYPE_KV_CACHE])
             )
         except Exception as e:
             logger.exception("Failed to resume the KV cache")
-            return str(e)
-        return None
+            error = str(e)
+
+        # Start NIXL only once every rank has resumed the buffers it will register.
+        error = self._sync_error(error, all_stages)
+        if error is not None or self._nixl_queue is None:
+            return error
+
+        try:
+            self._nixl_queue.start_kv_transport(TransferBackend.NIXL)
+        except Exception as e:
+            logger.exception("Failed to start the NIXL transport")
+            error = str(e)
+        error = self._sync_error(error, all_stages)
+        self.nixl_pending = error is not None
+        return error
 
     def _finish(self, step: CheckpointReqType, error: Optional[str]) -> None:
         if error is not None:

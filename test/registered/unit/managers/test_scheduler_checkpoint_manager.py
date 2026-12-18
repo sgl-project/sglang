@@ -5,6 +5,7 @@ from concurrent.futures import ThreadPoolExecutor
 from types import SimpleNamespace
 from unittest.mock import MagicMock
 
+from sglang.srt.disaggregation.utils import TransferBackend
 from sglang.srt.managers.io_struct import (
     CheckpointReqInput,
     CheckpointReqType,
@@ -69,7 +70,7 @@ def _manager(*, idle=True, release_error=None, engine_paused=None, calls, **kwar
     )
 
 
-def _server(*drained, tp_size=1, release_error=None):
+def _server(*drained, tp_size=1, release_error=None, nixl_queue=None):
     """A tokenizer over real scheduler checkpoint managers, `tp_size` per DP
     rank. `drained` says whether each DP rank goes idle, and the last TP rank
     of each fails its KV cache release with `release_error`. Pause, continue
@@ -98,6 +99,7 @@ def _server(*drained, tp_size=1, release_error=None):
                     calls=calls,
                     all_gather_object=group.all_gather_object(tp_rank),
                     send_output=None,
+                    nixl_queue=nixl_queue,
                 )
                 for tp_rank in range(tp_size)
             ]
@@ -238,6 +240,70 @@ class TestCheckpointManager(unittest.TestCase):
         self.assertEqual(calls, ["resume_kv", "resume_kv", "continue"])
         self.assertEqual(_restore(tokenizer).state, CheckpointState.RUNNING)
         self.assertEqual(calls, ["resume_kv", "resume_kv", "continue"])
+
+    def test_nixl_starts_once_between_kv_resume_and_continue(self):
+        queue = SimpleNamespace(transfer_backend=TransferBackend.FAKE)
+        tokenizer, _, calls = _server(True, nixl_queue=queue)
+
+        def start(backend):
+            calls.append(backend)
+            queue.transfer_backend = backend
+
+        queue.start_kv_transport = start
+        self.assertEqual(_prepare(tokenizer).state, CheckpointState.PREPARED)
+        self.assertEqual(calls, ["pause", "release"])
+        self.assertEqual(_restore(tokenizer).state, CheckpointState.RUNNING)
+        self.assertEqual(_restore(tokenizer).state, CheckpointState.RUNNING)
+
+        # A running agent cannot be captured. Refuse before pausing generation.
+        out = _prepare(tokenizer)
+        self.assertFalse(out.success)
+        self.assertIn("--checkpoint-prepare-on-startup", out.message)
+        self.assertEqual(
+            calls, ["pause", "release", "resume_kv", TransferBackend.NIXL, "continue"]
+        )
+
+    def test_nixl_release_failure_keeps_all_ranks_out_of_restore(self):
+        queue = MagicMock(transfer_backend=TransferBackend.FAKE)
+        tokenizer, ranks, calls = _server(
+            True, tp_size=2, release_error=RuntimeError("oom"), nixl_queue=queue
+        )
+
+        self.assertEqual(_prepare(tokenizer).state, CheckpointState.FAILED)
+        self.assertEqual(_restore(tokenizer).state, CheckpointState.FAILED)
+        self.assertEqual([r.state for r in ranks], [CheckpointState.FAILED] * 2)
+        self.assertEqual(calls, ["pause", "release"])
+        queue.start_kv_transport.assert_not_called()
+
+    def test_nixl_waits_for_every_rank_to_resume_kv(self):
+        queue = MagicMock(transfer_backend=TransferBackend.FAKE)
+        tokenizer, ranks, calls = _server(True, tp_size=2, nixl_queue=queue)
+        ranks[1]._resume_memory_occupation = MagicMock(side_effect=RuntimeError("oom"))
+
+        self.assertEqual(_prepare(tokenizer).state, CheckpointState.PREPARED)
+        out = _restore(tokenizer)
+        self.assertEqual(out.state, CheckpointState.FAILED)
+        self.assertIn("oom", out.message)
+        self.assertNotIn("continue", calls)
+        queue.start_kv_transport.assert_not_called()
+
+    def test_nixl_failure_on_a_later_pipeline_stage_fails_restore(self):
+        queue = MagicMock(transfer_backend=TransferBackend.FAKE)
+        queue.start_kv_transport.side_effect = RuntimeError("registration failed")
+        managers, request, iterate, _, replies = _pipeline(
+            {"nixl_queue": MagicMock(transfer_backend=TransferBackend.FAKE)},
+            {"nixl_queue": queue},
+        )
+        request(CheckpointReqType.PREPARE)
+        iterate()
+        request(CheckpointReqType.RESTORE)
+        iterate()
+        self.assertEqual(replies[0].state, CheckpointState.FAILED)
+        self.assertEqual(
+            request(CheckpointReqType.RESTORE).state, CheckpointState.FAILED
+        )
+        queue.start_kv_transport.assert_called_once_with(TransferBackend.NIXL)
+        self.assertTrue(all(m.nixl_pending for m in managers))
 
     def test_failed_release_latches(self):
         """Restoring a half-released server would serve without a KV cache, so a
