@@ -278,27 +278,75 @@ class TestDSparkCaptureStreamFromDraftConfig(CustomTestCase):
         }
         self.assertEqual(self._stream(markerless), "prefix")
 
-    def test_nvidia_verify_megakernel_bypasses_prefix_stream(self):
-        """A prefix target leaves the K3.1 verify megakernel uninstalled, and ranks
-        that disagree on the stream must fail together instead of diverging."""
+    def test_nvidia_verify_megakernel_installs_only_for_attn_res(self):
+        """A prefix target must not build or install the K3.1 verify megakernel nor
+        register capture hooks; an attn_res target must reach the build."""
+
+        class _Built(Exception):
+            pass
+
+        def build(*_args):
+            raise _Built
+
+        spec = SimpleNamespace(
+            name="k31-sparse-verify",
+            binding="default",
+            max_rows=16,
+            tensor_verify_binding_kind=31,
+            tensor_verify_build=build,
+        )
+        for stream in ("prefix", "attn_res"):
+            wrapper = SimpleNamespace(
+                language_model=SimpleNamespace(
+                    model=SimpleNamespace(dspark_aux_hidden_stream=stream)
+                )
+            )
+            hooks = []
+            install = lambda: nvidia_binding._install_spec(
+                model=wrapper,
+                spec=spec,
+                hf_config=SimpleNamespace(architectures=["DSparkTarget"]),
+                capture_tail_hooks=hooks,
+                is_draft=False,
+                tokens=8,
+                tensor_verify=True,
+            )
+            with (
+                self.subTest(stream=stream),
+                get_context().override_server_args(
+                    model_path="dummy", context_length=4096
+                ),
+                patch.object(nvidia_binding, "_gather_tp", return_value=[stream]),
+                patch.object(
+                    nvidia_binding.torch.cuda, "mem_get_info", return_value=(0, 0)
+                ),
+                patch.object(K31SparseVerifyHostBinding, "weights_view"),
+            ):
+                if stream == "prefix":
+                    install()
+                    self.assertEqual(hooks, [])
+                    self.assertNotIn("_megakernel", wrapper.__dict__)
+                else:
+                    with self.assertRaises(_Built):
+                        install()
+
+    def test_ranks_disagreeing_on_the_aux_stream_fail_together(self):
+        """Ranks holding different streams would run different code; all must raise."""
         wrapper = SimpleNamespace(
             language_model=SimpleNamespace(
                 model=SimpleNamespace(dspark_aux_hidden_stream="prefix")
             )
         )
         entry = K31SparseVerifyHostBinding(SimpleNamespace(model=wrapper))
-        serves = nvidia_binding._tensor_verify_serves_aux_stream
-        with patch.object(
-            nvidia_binding, "_gather_tp", return_value=["prefix", "prefix"]
-        ):
-            self.assertFalse(serves(entry, spec_name="k31-sparse-verify"))
         with (
             patch.object(
                 nvidia_binding, "_gather_tp", return_value=["prefix", "attn_res"]
             ),
             self.assertRaisesRegex(RuntimeError, "DSPARK aux hidden stream"),
         ):
-            serves(entry, spec_name="k31-sparse-verify")
+            nvidia_binding._tensor_verify_serves_aux_stream(
+                entry, spec_name="k31-sparse-verify"
+            )
 
     def test_explicit_attn_res_overrides_the_speculators_default(self):
         """An explicit dflash_config.aux_hidden_stream wins over the speculators default."""
