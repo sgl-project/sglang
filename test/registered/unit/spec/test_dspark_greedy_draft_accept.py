@@ -41,7 +41,7 @@ class TestDraftSamplerBuffers(CustomTestCase):
             sharded_accept=False,
         )
 
-        def build(candidate):
+        def build(candidate, walker=None):
             return DsparkDraftSampler(
                 model=model,
                 gamma=GAMMA,
@@ -52,6 +52,7 @@ class TestDraftSamplerBuffers(CustomTestCase):
                 greedy_draft=False,
                 sampling_params_table=None,
                 buffers=candidate,
+                markov_walker=walker,
             )
 
         logits = buffers.step_logits
@@ -63,6 +64,12 @@ class TestDraftSamplerBuffers(CustomTestCase):
             sampler = build(buffers)
             self.assertIs(sampler.params, buffers.params)
             self.assertIs(sampler.step_logits, logits)
+
+            walker = SimpleNamespace(gamma=GAMMA, vocab=VOCAB)
+            self.assertIs(build(buffers, walker).step_logits, logits)
+            with self.assertRaisesRegex(ValueError, "INT8 Markov"):
+                build(buffers, SimpleNamespace(gamma=GAMMA, vocab=VOCAB + 1))
+
             for candidate, error in (
                 (replace(buffers, greedy_draft=True), "mode mismatch"),
                 (

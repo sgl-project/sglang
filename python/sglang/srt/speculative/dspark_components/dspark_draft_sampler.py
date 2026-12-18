@@ -187,11 +187,17 @@ class DsparkDraftSampler:
         if not self.greedy_draft:
             # The kernel writes bf16 logits and leaves temperature-0 rows' unwritten; a
             # mixed accept still reads them.
-            self.step_logits = torch.zeros(
-                (self.max_bs, self.gamma, walker.vocab),
-                dtype=torch.bfloat16,
-                device=self.out.device,
-            )
+            shape = (self.max_bs, self.gamma, walker.vocab)
+            if self.step_logits is None:
+                self.step_logits = torch.zeros(
+                    shape, dtype=torch.bfloat16, device=self.out.device
+                )
+            elif (
+                self.step_logits.shape != shape
+                or self.step_logits.dtype != torch.bfloat16
+            ):
+                # The verify graph may already have captured the adopted storage.
+                raise ValueError("Incompatible step logits for INT8 Markov walk")
         self.markov_head._derived_weight_cache_error = (
             "Online weight updates are not supported with "
             "SGLANG_DSPARK_OPT_INT8_MARKOV_WALK: the draft walks an int8 copy of the "
