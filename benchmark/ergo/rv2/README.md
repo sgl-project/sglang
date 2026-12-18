@@ -1,0 +1,85 @@
+# Ergo AgentX on VR: release rv2
+
+`ergo-rel-rv2` is the code for the second VR release. Every rv2 release point below runs from this branch's
+image and `agg-variants.yaml` in this directory, with no overlays or mounts.
+
+## What the branch holds
+
+| Part | Content |
+|---|---|
+| Base | `nvidia/ergo-optimization` b8d2b216b9 = the PR #2019 image source: ergo-rel-vy 182cf847d8, a license-only commit, and the image build (DeepGEMM d66c3ad + patches 0001-0004 in `/dg`) |
+| Decode-step commits | 182cf847d8..0a842dbf0b of `vramd-kern-wf` (19 commits). Each one adds a knob and every knob is default off. The CC 24 and CC 48 points turn on the S3G set. Python tree = that branch tip + the license commit's comment/header changes, nothing else |
+| DeepGEMM 0005 | `docker/ergo/deepgemm/dg-0.2.9/0005-mega-moe-small-m-gc-evict-ld0.patch`: small-M bits 9, 6, 13 (evict-first weights), 12 (`comm_ld0`), plus `DG_MEGA_MOE_EVICT_FIRST_MAX_TOKENS` and `DG_MEGA_MOE_SMALL_M_BLOCK_M`, all default off. Same code as the measured DeepGEMM fb9733a; only comments differ (internal names removed). Also on GitLab `liqiangl/DeepGEMM` branch `ergo-rv2-0005` |
+| Host-KV NUMA hook | `docker/ergo/l1_interleave/sitecustomize.py`, installed at `/opt/ergo/l1_interleave` and first on the image's default `PYTHONPATH`. It does nothing unless `HOSTMEM_L1_INTERLEAVE` is set. Its code is byte-identical to the hook the CC 64 / 96 / 160 points ran with |
+
+## Points
+
+M tok/$ = tok/s/GPU x 3600 / $3.61 per GPU-hour / 1e6. x = P90 interactivity (tok/s/user). All points use the official
+Ergo precision policy (BF16 Q, FP8 global KV, BF16 SWA and draft KV).
+
+| CC | Override | x | tok/s/GPU | M tok/$ | TTFT p90 (s) | E2E p90 (s) | Measured on | Code used | Gate |
+|---|---|---|---|---|---|---|---|---|---|
+| 2 | `override_tep4_c2` | 607.7 | 7,710 | 7.69 | 0.73 | 8.42 | Rhea 311943 | vy afeb23c7a7 (no rv2-only code) | gated |
+| 24 | `override_tp8_hicache_c24` | 450.6 | 24,663 | 24.59 | 0.31 | 4.97 | Hecate 1659213 | S3G (sglang 182cf847d8..d1bc61c645) + C1 (DeepGEMM 0005) | NOT gated yet (gate_kc pending) |
+| 48 | `override_tp8_hicache_c48` | 343.8 | 47,200 | 47.07 | 0.44 | 6.55 | Hecate 1659214 | S3G (sglang 182cf847d8..d1bc61c645) + C1 (DeepGEMM 0005) | NOT gated yet (gate_kc pending) |
+| 64 | `override_tp8_hicache_c64` | 230.3 | 62,620 | 62.45 | 0.49 | 8.73 | Hecate 1653746 | vy 182cf847d8 + l1_interleave | gated |
+| 96 | `override_tp8_hicache_c96` | 168.2 | 80,247 | 80.03 | 1.19 | 12.34 | Hecate 1656004 | vy 182cf847d8 + l1_interleave | gated |
+| 160 | `override_tp8_hicache_c160` | 102.5 | 111,361 | 111.05 | 3.28 | 21.54 | Hecate 342016 (jhinkle-1) | vy 182cf847d8 + l1_interleave | gated |
+
+How each override was made: the point's srt-slurm lock (what ran), minus keys that only describe the cluster or the
+harness, laid over PR #2019's current base. The removed keys are cache directories, `PYTHONPATH`, sbatch
+deadline/exclude, node guard setup scripts, served model name, draft path, and `SGLANG_SIMULATE_ACC_*`. A check merges
+base + override and compares the result with each lock: env and args are equal for all six points. The CC 2
+override sets `stream-interval: 1` because the current base sets 20 and the measured CC 2 server used SGLang's default.
+
+## Running a point
+
+1. Build the image from `docker/Dockerfile`. Then pin its digest in the InferenceMAX entry; it replaces the PR #2019
+   image `lmsysorg/sglang:ergo-optimization-b8d2b21`.
+2. Copy the overrides into `ergo/sglang/vr200-fp4/agentx/agg-variants.yaml`. Its base is the same as this file's.
+3. Add search-space entries:
+
+```yaml
+      - spec-decoding: draft_model
+        kv-offloading: none
+        conc-list: [2]
+        srt-recipe: agg-variants.yaml:override_tep4_c2
+        worker: { num-worker: 1, gpus-per-worker: 4, tp: 4, ep: 4, dp-attn: false }
+      - spec-decoding: draft_model
+        kv-offloading: dram
+        conc-list: [24]
+        srt-recipe: agg-variants.yaml:override_tp8_hicache_c24
+        worker: { num-worker: 1, gpus-per-worker: 8, tp: 8, ep: 8, dp-attn: false }
+      - spec-decoding: draft_model
+        kv-offloading: dram
+        conc-list: [48]
+        srt-recipe: agg-variants.yaml:override_tp8_hicache_c48
+        worker: { num-worker: 1, gpus-per-worker: 8, tp: 8, ep: 8, dp-attn: false }
+      - spec-decoding: draft_model
+        kv-offloading: dram
+        conc-list: [64]
+        srt-recipe: agg-variants.yaml:override_tp8_hicache_c64
+        worker: { num-worker: 1, gpus-per-worker: 8, tp: 8, ep: 8, dp-attn: false }
+      - spec-decoding: draft_model
+        kv-offloading: dram
+        conc-list: [96]
+        srt-recipe: agg-variants.yaml:override_tp8_hicache_c96
+        worker: { num-worker: 1, gpus-per-worker: 8, tp: 8, ep: 8, dp-attn: false }
+      - spec-decoding: draft_model
+        kv-offloading: dram
+        conc-list: [160]
+        srt-recipe: agg-variants.yaml:override_tp8_hicache_c160
+        worker: { num-worker: 1, gpus-per-worker: 8, tp: 8, ep: 8, dp-attn: false }
+```
+
+The InferenceX synthetic-acceptance wrapper sets the forced acceptance length. Most points were measured at golden AL
+4.07; CC 160 was measured at 3.96.
+
+## Status
+
+- CC 24 and CC 48 have not been gated yet. The S3G set alone passed its gate (GSM8K 1282/1319, real AL 4.133). The
+  DeepGEMM 0005 bits (C1) need their own GSM8K + real AL gate before upload.
+- No point has run on an rv2-built image yet. Re-run each point and its gate on the rv2 image before it replaces a
+  PR #2019 point.
+- PR #2019's own points (CC 1, 24, 36, 52, 112, 176) set only vy knobs. Every knob rv2 adds is default off, so those
+  points should run unchanged. Confirm on the rv2 image.
