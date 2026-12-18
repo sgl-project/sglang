@@ -130,8 +130,8 @@ def _verify_gqa_window_prefix_stage1_hip(
     R: tl.constexpr = BLOCK_H * L_EXT
 
     cur_batch_kv_start_idx = tl.load(kv_indptr + cur_batch_i64).to(tl.int64)
-    # Workaround: Triton 3.7.0 num_stages=2 miscompiles int64-IV loops on gfx950; test_int64_*
-    # pass uncast on Triton 3.9.0, so drop this int32 cast once the minimum Triton is >= 3.9.
+    # Workaround: Triton 3.7.0 num_stages=2 miscompiles int64-IV loops on gfx950;
+    # test_int64_* pass uncast on Triton 3.9.0, so drop once Triton >= 3.9 is required.
     seqlen_i64 = tl.maximum(
         0, tl.load(kv_indptr + cur_batch_i64 + 1).to(tl.int64) - cur_batch_kv_start_idx
     )
@@ -1159,7 +1159,7 @@ def can_handle(
     bf16_dot: bool = False,
 ) -> bool:
     """Static shape/dtype/scalar gate (no D2H sync; safe inside HIP graph capture)."""
-    # Contract: scalars are host Python values from TritonAttnBackend.forward_extend.
+    # Contract: scalar arguments are host Python values, never device tensors.
     return (
         is_hip()
         and _scalars_supported(

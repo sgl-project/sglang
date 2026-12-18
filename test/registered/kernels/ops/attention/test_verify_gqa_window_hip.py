@@ -145,8 +145,8 @@ class TestVerifyGqaWindowHip(CustomTestCase):
                         )
 
     def test_int64_rails_eager_parity_across_split_counts(self):
-        """int64 index rails must match extend_attention_fwd across every multi-tile
-        split count reached by bs 1..70."""
+        """int64 index rails must match extend_attention_fwd at bs 1, 16, 24, 32, 40, 48,
+        56, 64 and 70, which reach distinct multi-tile split counts."""
         cache = {}
         cases = ((1, 7), (16, 7), (24, 7), (32, 7), (40, 5), (48, 4), (56, 4))
         cases += ((64, 4), (70, 4))
@@ -167,7 +167,7 @@ class TestVerifyGqaWindowHip(CustomTestCase):
                         (out.float() - ref.float()).abs().max().item(), 5e-3
                     )
 
-    def _check_int64_graph_replay(self, bs, rows, cache_dtype, replay_prefix_lens):
+    def _check_int64_graph_replay(self, bs, rows, cache_dtype, replay_prefix_sets):
         build_kw = dict(
             l_ext=rows,
             cache_dtype=cache_dtype,
@@ -180,18 +180,20 @@ class TestVerifyGqaWindowHip(CustomTestCase):
         self._run_on(stream, pairs, l_ext=rows, runner_cache=cache)
         torch.cuda.synchronize()
         graph = self._capture(stream, pairs, l_ext=rows, runner_cache=cache)
-        refs = [
-            _refresh_inputs(
-                layer,
-                out,
-                _kimi_inputs(replay_prefix_lens, seed=100 + i, **build_kw),
-                l_ext=rows,
-            )
-            for i, (layer, out) in enumerate(pairs)
-        ]
-        graph.replay()
-        torch.cuda.synchronize()
-        self._assert_outputs_match([out for _, out in pairs], refs)
+        # Consecutive replays of one graph: each must use only its own partials.
+        for step, prefix_lens in enumerate(replay_prefix_sets):
+            refs = [
+                _refresh_inputs(
+                    layer,
+                    out,
+                    _kimi_inputs(prefix_lens, seed=100 * (step + 1) + i, **build_kw),
+                    l_ext=rows,
+                )
+                for i, (layer, out) in enumerate(pairs)
+            ]
+            graph.replay()
+            torch.cuda.synchronize()
+            self._assert_outputs_match([out for _, out in pairs], refs)
 
     _INT64_GRAPH_CASES = ((48, 4, _FP8), (70, 4, _FP8), (48, 4, torch.bfloat16))
 
@@ -200,16 +202,19 @@ class TestVerifyGqaWindowHip(CustomTestCase):
         each layer's own fresh reference, not the captured inputs."""
         for bs, rows, cache_dtype in self._INT64_GRAPH_CASES:
             with self.subTest(bs=bs, rows=rows, cache_dtype=cache_dtype):
-                self._check_int64_graph_replay(bs, rows, cache_dtype, [_SWA] * bs)
+                self._check_int64_graph_replay(bs, rows, cache_dtype, [[_SWA] * bs])
 
     def test_int64_graph_replay_tracks_in_place_kv_indptr_updates(self):
-        """Rewriting the captured int64 kv_indptr to mixed empty, sub-tile, exact-tile,
-        multi-tile, and full-window prefixes must be honored on replay."""
+        """Replaying one graph with full-window prefixes, then with kv_indptr rewritten to
+        mixed empty, sub-tile, exact-tile, multi-tile and full-window prefixes,
+        must not reuse the first replay's partials."""
         mixed_cycle = (0, 63, 64, 65, _SWA)
         for bs, rows, cache_dtype in self._INT64_GRAPH_CASES:
             with self.subTest(bs=bs, rows=rows, cache_dtype=cache_dtype):
                 mixed = [mixed_cycle[i % len(mixed_cycle)] for i in range(bs)]
-                self._check_int64_graph_replay(bs, rows, cache_dtype, mixed)
+                self._check_int64_graph_replay(
+                    bs, rows, cache_dtype, [[_SWA] * bs, mixed]
+                )
 
     def test_back_to_back_captures_replay_concurrently_without_aliasing(self):
         """Two graphs captured back to back on one stream own distinct scratch, so
@@ -447,6 +452,14 @@ class TestVerifyGqaWindowHip(CustomTestCase):
                 layer,
                 dict(sm_scale=1.0 + 5 * 2**-26, k_scale=3.402823212855202e38),
             ),
+            "v_heads_differ_from_k_heads": ((q, k, v[:, :1], kb, vb, qo, kvp, kvi), {}),
+            "untiled_head_dim": (
+                tuple(t[..., :48].contiguous() for t in layer[:5]) + layer[5:],
+                {},
+            ),
+            "extend_len_above_max": (_kimi_inputs([64], 65), dict(l_ext=65)),
+            "nan_k_scale": (layer, dict(k_scale=float("nan"))),
+            "inf_sm_scale": (layer, dict(sm_scale=float("inf"))),
             # A device scale would be read once and baked into a captured graph.
             "device_tensor_k_scale": (
                 layer,
@@ -455,7 +468,7 @@ class TestVerifyGqaWindowHip(CustomTestCase):
         }
         for name, (case_layer, kwargs) in cases.items():
             with self.subTest(name):
-                ran, _ = _verify(case_layer, l_ext=rows, **kwargs)
+                ran, _ = _verify(case_layer, **{"l_ext": rows, **kwargs})
                 self.assertFalse(ran)
 
     def test_kimi_k31_dspark_windowed_padded_six_head_tile_large_bs(self):
