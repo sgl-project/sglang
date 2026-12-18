@@ -3739,11 +3739,16 @@ class Fp8MoEMethod(FusedMoEMethodBase):
                     "--moe-runner-backend flashinfer_batch_invariant cannot serve "
                     f"this FP8 MoE layer: {reason}"
                 )
+            fallback = (
+                MoeRunnerBackend.FLASHINFER_TRTLLM
+                if (self.use_mxfp8 and not _is_hip)
+                else MoeRunnerBackend.TRITON
+            )
             logger.warning_once(
                 "FlashInfer batch-invariant MoE does not support this FP8 layer "
-                f"({reason}); falling back to the triton MoE runner."
+                f"({reason}); falling back to the {fallback.value} MoE runner."
             )
-            moe_runner_backend = MoeRunnerBackend.TRITON
+            moe_runner_backend = fallback
 
         if (
             moe_runner_backend.is_deep_gemm()

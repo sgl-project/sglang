@@ -1835,6 +1835,10 @@ class TestGoldenModelOverrides(_IsolatedPublish):
                 return_value=True,
             ),
             patch(
+                "sglang.srt.batch_invariant_ops.flashinfer_support.has_flashinfer_bi_moe_quant",
+                return_value=True,
+            ),
+            patch(
                 "sglang.srt.batch_invariant_ops.flashinfer_support.flashinfer_bi_moe_bf16_sm_supported",
                 side_effect=lambda sm: sm in (100, 103, 107),
             ),
@@ -1980,6 +1984,20 @@ class TestGoldenModelOverrides(_IsolatedPublish):
                     self._resolved(q_det, "moe_runner_backend"),
                     "flashinfer_batch_invariant",
                     quant_name,
+                )
+            with patch(
+                "sglang.srt.batch_invariant_ops.flashinfer_support.has_flashinfer_bi_moe_quant",
+                return_value=False,
+            ):
+                fp8_077 = self._construct(
+                    "Qwen3MoeForCausalLM",
+                    "qwen3_moe",
+                    config_extra=moe_extra,
+                    quantization="fp8",
+                    enable_deterministic_inference=True,
+                )
+                self.assertEqual(
+                    self._resolved(fp8_077, "moe_runner_backend"), "flashinfer_trtllm"
                 )
             ct_fp8_extra = {**moe_extra, "quantization_config": self._FP8_QUANT}
             with self.assertRaisesRegex(ValueError, "supports quantization in"):

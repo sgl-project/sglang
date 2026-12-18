@@ -225,7 +225,15 @@ def handle_moe_kernel_config(server_args: Any):
                 "--moe-runner-backend flashinfer_batch_invariant requires "
                 "--enable-deterministic-inference."
             )
-        platform_reason = _flashinfer_bi_moe_platform_reason()
+        effective_quant = _effective_moe_quantization(view)
+        if effective_quant not in _SUPPORTED_BI_MOE_QUANTIZATIONS:
+            raise ValueError(
+                "--moe-runner-backend flashinfer_batch_invariant supports "
+                "quantization in "
+                f"{list(_SUPPORTED_BI_MOE_QUANTIZATIONS)}, "
+                f"got quantization={effective_quant!r}."
+            )
+        platform_reason = _flashinfer_bi_moe_platform_reason(effective_quant)
         if platform_reason is not None:
             raise ValueError(
                 f"--moe-runner-backend flashinfer_batch_invariant {platform_reason}."
@@ -235,14 +243,6 @@ def handle_moe_kernel_config(server_args: Any):
             raise ValueError(
                 "--moe-runner-backend flashinfer_batch_invariant does not support "
                 f"architecture {unsupported_arch!r}."
-            )
-        effective_quant = _effective_moe_quantization(view)
-        if effective_quant not in _SUPPORTED_BI_MOE_QUANTIZATIONS:
-            raise ValueError(
-                "--moe-runner-backend flashinfer_batch_invariant supports "
-                "quantization in "
-                f"{list(_SUPPORTED_BI_MOE_QUANTIZATIONS)}, "
-                f"got quantization={effective_quant!r}."
             )
         if view.moe_a2a_backend != "none":
             raise ValueError(

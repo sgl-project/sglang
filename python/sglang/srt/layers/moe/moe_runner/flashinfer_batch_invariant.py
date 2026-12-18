@@ -450,6 +450,7 @@ class FlashInferBiLayerState:
     def __init__(self, mode: str) -> None:
         self.mode = mode
         self._interleaved = False
+        self._pending_post_load = False
         self._lock = threading.Lock()
 
     def prepare_after_loading(
@@ -462,7 +463,6 @@ class FlashInferBiLayerState:
         from flashinfer.batch_invariant.quantization.layout import swizzle_sf
         from flashinfer.fused_moe import (
             BatchInvariantFp4Config,
-            BatchInvariantFp8PerTensorConfig,
             ReLU2,
             SwiGLU,
         )
@@ -473,6 +473,7 @@ class FlashInferBiLayerState:
         act_stub = SwiGLU() if gated else ReLU2()
 
         with self._lock:
+            self._pending_post_load = False
             if self.mode == "bf16":
                 if gated and not self._interleaved:
                     interleave_w13_gate_up_inplace(layer.w13_weight.data)
@@ -489,84 +490,63 @@ class FlashInferBiLayerState:
                     w2_s = w2_s.expand(num_experts)
                 sx = layer.w13_input_scale.data.max().to(torch.float32).reshape(1)
                 si = layer.w2_input_scale.data.max().to(torch.float32).reshape(1)
-                if not self._interleaved:
-                    if gated:
-                        layer.w13_weight.data.view(torch.uint8).copy_(
-                            _swap_halves(layer.w13_weight.data.view(torch.uint8))
-                        )
-                    view = BatchInvariantFp8PerTensorConfig.prepare_quantized_weights(
-                        layer.w13_weight.data,
-                        w13_s.contiguous(),
-                        layer.w2_weight.data,
-                        w2_s.contiguous(),
-                        w1_input_scale=sx.contiguous(),
-                        w2_input_scale=si.contiguous(),
-                        activation=act_stub,
-                        inplace=True,
-                    )
-                    self._interleaved = gated
-                    _upsert_nonpersistent_buffer(layer, "_fi_bi_s_w1", view["s_w1"])
-                    _upsert_nonpersistent_buffer(layer, "_fi_bi_s_w2", view["s_w2"])
-                    _upsert_nonpersistent_buffer(layer, "_fi_bi_s_x", view["s_x"])
-                    _upsert_nonpersistent_buffer(
-                        layer, "_fi_bi_s_inter", view["s_inter"]
-                    )
-                    _upsert_nonpersistent_buffer(layer, "_fi_bi_m_x", view["m_x"])
-                    _upsert_nonpersistent_buffer(
-                        layer, "_fi_bi_m_inter", view["m_inter"]
-                    )
+                if not self._interleaved and gated:
+                    interleave_w13_gate_up_inplace(layer.w13_weight.data)
+                    self._interleaved = True
+                _upsert_nonpersistent_buffer(layer, "_fi_bi_s_w1", w13_s.contiguous())
+                _upsert_nonpersistent_buffer(layer, "_fi_bi_s_w2", w2_s.contiguous())
+                _upsert_nonpersistent_buffer(layer, "_fi_bi_s_x", sx.contiguous())
+                _upsert_nonpersistent_buffer(layer, "_fi_bi_s_inter", si.contiguous())
+                _upsert_nonpersistent_buffer(
+                    layer, "_fi_bi_m_x", torch.reciprocal(sx).contiguous()
+                )
+                _upsert_nonpersistent_buffer(
+                    layer, "_fi_bi_m_inter", torch.reciprocal(si).contiguous()
+                )
                 return
 
             if self.mode == "deepseek_fp8":
-                if not self._interleaved:
-                    if gated:
-                        interleave_w13_gate_up_inplace(layer.w13_weight.data)
-                        s1 = _swap_halves(
-                            layer.w13_weight_scale_inv.data.to(torch.float32)
-                        )
-                    else:
-                        s1 = layer.w13_weight_scale_inv.data.to(
-                            torch.float32
-                        ).contiguous()
-                    s2 = layer.w2_weight_scale_inv.data.to(torch.float32).contiguous()
-                    self._interleaved = gated
-                    _upsert_nonpersistent_buffer(layer, "_fi_bi_w13_sf", s1)
-                    _upsert_nonpersistent_buffer(layer, "_fi_bi_w2_sf", s2)
+                if not self._interleaved and gated:
+                    interleave_w13_gate_up_inplace(layer.w13_weight.data)
+                    self._interleaved = True
+                s1 = (
+                    _swap_halves(layer.w13_weight_scale_inv.data.to(torch.float32))
+                    if gated
+                    else layer.w13_weight_scale_inv.data.to(torch.float32).contiguous()
+                )
+                s2 = layer.w2_weight_scale_inv.data.to(torch.float32).contiguous()
+                _upsert_nonpersistent_buffer(layer, "_fi_bi_w13_sf", s1)
+                _upsert_nonpersistent_buffer(layer, "_fi_bi_w2_sf", s2)
                 return
 
             if self.mode == "mxfp8":
-                if not self._interleaved:
-                    num_experts, n1, h = layer.w13_weight.shape
-                    inter = layer.w2_weight.shape[2]
-                    if gated:
-                        interleave_w13_gate_up_inplace(layer.w13_weight.data)
-                        s1_lin = interleave_fc1(
-                            _swap_halves(
-                                layer.w13_weight_scale_inv.data.view(torch.uint8)
-                            )
-                        )
-                    else:
-                        s1_lin = layer.w13_weight_scale_inv.data.view(
-                            torch.uint8
-                        ).contiguous()
-                    s2_lin = layer.w2_weight_scale_inv.data.view(
-                        torch.uint8
-                    ).contiguous()
-                    w1_sf = torch.stack(
-                        [
-                            swizzle_sf(s1_lin[e], n1, h, 32, "128x4")
-                            for e in range(num_experts)
-                        ]
-                    ).contiguous()
-                    w2_sf = torch.stack(
-                        [
-                            swizzle_sf(s2_lin[e], h, inter, 32, "128x4")
-                            for e in range(num_experts)
-                        ]
-                    ).contiguous()
-                    self._interleaved = gated
-                    _upsert_nonpersistent_buffer(layer, "_fi_bi_w13_sf", w1_sf)
-                    _upsert_nonpersistent_buffer(layer, "_fi_bi_w2_sf", w2_sf)
+                num_experts, n1, h = layer.w13_weight.shape
+                inter = layer.w2_weight.shape[2]
+                if not self._interleaved and gated:
+                    interleave_w13_gate_up_inplace(layer.w13_weight.data)
+                    self._interleaved = True
+                s1_lin = (
+                    interleave_fc1(
+                        _swap_halves(layer.w13_weight_scale_inv.data.view(torch.uint8))
+                    )
+                    if gated
+                    else layer.w13_weight_scale_inv.data.view(torch.uint8).contiguous()
+                )
+                s2_lin = layer.w2_weight_scale_inv.data.view(torch.uint8).contiguous()
+                w1_sf = torch.stack(
+                    [
+                        swizzle_sf(s1_lin[e], n1, h, 32, "128x4")
+                        for e in range(num_experts)
+                    ]
+                ).contiguous()
+                w2_sf = torch.stack(
+                    [
+                        swizzle_sf(s2_lin[e], h, inter, 32, "128x4")
+                        for e in range(num_experts)
+                    ]
+                ).contiguous()
+                _upsert_nonpersistent_buffer(layer, "_fi_bi_w13_sf", w1_sf)
+                _upsert_nonpersistent_buffer(layer, "_fi_bi_w2_sf", w2_sf)
                 return
 
             if self.mode in ("nvfp4_static", "nvfp4_per_token"):
@@ -678,6 +658,7 @@ class FlashInferBiLayerState:
     ) -> None:
         gated = runner_config.is_gated
         with self._lock:
+            self._pending_post_load = True
             if not self._interleaved:
                 return
             if gated:
@@ -711,6 +692,11 @@ class FlashInferBiLayerState:
     def build_quant_info(
         self, layer: torch.nn.Module
     ) -> FlashInferBatchInvariantMoeQuantInfo:
+        if self._pending_post_load:
+            raise RuntimeError(
+                "FlashInfer batch-invariant MoE weights were modified without "
+                "calling process_weights_after_loading()"
+            )
         bufs = layer._buffers
         return FlashInferBatchInvariantMoeQuantInfo(
             w13_weight=layer.w13_weight,

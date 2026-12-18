@@ -1402,10 +1402,13 @@ def _flashinfer_bi_moe_unsupported_arch(view: Any) -> Optional[str]:
     return None
 
 
-def _flashinfer_bi_moe_platform_reason() -> Optional[str]:
+def _flashinfer_bi_moe_platform_reason(
+    effective_quant: Optional[str] = None,
+) -> Optional[str]:
     from sglang.srt.batch_invariant_ops.flashinfer_support import (
         flashinfer_bi_moe_bf16_sm_supported,
         has_flashinfer_bi_moe_bf16,
+        has_flashinfer_bi_moe_quant,
     )
 
     platform = get_platform()
@@ -1413,6 +1416,8 @@ def _flashinfer_bi_moe_platform_reason() -> Optional[str]:
         return "requires an SM100 / SM103 / SM107 CUDA device"
     if not platform.has_flashinfer or not has_flashinfer_bi_moe_bf16():
         return "FlashInfer batch-invariant BF16 MoE is unavailable"
+    if effective_quant is not None and not has_flashinfer_bi_moe_quant():
+        return "FlashInfer quantized batch-invariant MoE (>= 0.7.8) is unavailable"
     device_sm = platform.device_sm
     if 100 <= device_sm < 110 and not flashinfer_bi_moe_bf16_sm_supported(device_sm):
         return f"compute capability sm{device_sm} is not supported by BatchInvariantBf16Config"
@@ -1496,7 +1501,7 @@ def _deterministic_moe_runner_backend(view: Any) -> dict:
         and view.moe_a2a_backend == "none"
         and view.ep_size == 1
         and not view.enable_eplb
-        and _flashinfer_bi_moe_platform_reason() is None
+        and _flashinfer_bi_moe_platform_reason(effective_quant) is None
         and _flashinfer_bi_moe_unsupported_arch(view) is None
         and not _lora_targets_moe_experts(view)
         and _is_bi_moe_candidate_model(view)
