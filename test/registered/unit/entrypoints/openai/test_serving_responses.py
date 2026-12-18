@@ -3,7 +3,7 @@ import sys
 from contextlib import asynccontextmanager
 from pathlib import Path
 from types import SimpleNamespace
-from unittest.mock import Mock, patch
+from unittest.mock import AsyncMock, Mock, patch
 
 import meteorjson
 import pytest
@@ -47,7 +47,12 @@ from sglang.srt.entrypoints.openai.serving_responses import (
     OpenAIServingResponses,
     _MediaInputValidationError,
 )
+from sglang.srt.entrypoints.search.web_tools import (
+    WebToolConfig,
+    extract_responses_web_tool_config,
+)
 from sglang.srt.entrypoints.tool import Tool
+from sglang.srt.environ import envs
 from sglang.srt.parser.jinja_template_utils import (
     detect_jinja_template_content_format,
     process_content_for_template_format,
@@ -1879,6 +1884,91 @@ def test_web_search_filters_are_rejected_instead_of_dropped():
     error = meteorjson.loads(response.body)["error"]
     assert error["param"] == "tools"
     assert "filters" in error["message"]
+
+
+def _web_tool_serving(*calls, backend, tool_call_parser="beam"):
+    """A beam stack whose turns each make the next of ``calls``."""
+    serving = make_serving(model_type="beam")
+    serving.web_search_backend = backend
+    serving.reasoning_parser, serving.tool_call_parser = "beam", tool_call_parser
+    rendered, remaining = [], list(calls)
+
+    def process_messages(chat_request, is_multimodal, output_constrained=False):
+        rendered.append(str(chat_request.messages[-1]))
+        return MessageProcessingResult("", [1, 2, 3], None, None, None, [], [])
+
+    async def generate(adapted_request, raw_request=None):
+        to, name, value = remaining.pop(0)
+        yield engine_chunk(
+            f"<|start|>assistant to={to}<|channel|>analysis <|constrain|>xml<|message|>"
+            f'<rfl:parameter name="{name}">\n{value}\n</rfl:parameter><|call|>',
+            finish=True,
+        )
+
+    serving._process_messages = process_messages
+    serving.tokenizer_manager.generate_request = Mock(side_effect=generate)
+    return serving, rendered
+
+
+def test_web_tool_config_keeps_per_tool_policy_under_the_operator_cap():
+    """Each declared web tool keeps its own allowlist, and a request's
+    max_tool_calls can only lower SGLANG_WEB_SEARCH_MAX_CALLS, never raise it."""
+    search = {"type": "web_search", "filters": {"allowed_domains": ["a.com"]}}
+    fetch = {"type": "web_fetch", "filters": {"allowed_domains": ["b.com"]}}
+    tools = _browse_request(tools=[search, fetch]).tools
+    config = extract_responses_web_tool_config(tools, set())
+    assert config.allowed_domains_for("search") == ["a.com"]
+    assert config.allowed_domains_for("fetch") == ["b.com"]
+    assert extract_responses_web_tool_config(tools[1:], set()).search_tool_name is None
+    with envs.SGLANG_WEB_SEARCH_MAX_CALLS.override(1):
+        caps = [WebToolConfig(max_tool_calls=n).max_calls for n in (2, 0, None)]
+    assert caps == [1, 0, 1]
+
+
+@pytest.mark.parametrize("stream", [False, True])
+def test_web_tools_run_on_the_server_but_namespaced_calls_go_to_the_client(stream):
+    """search -> fetch runs server-side and surfaces only as web_search_call items;
+    a namespace member sharing the bare name web_search goes back to the caller."""
+    backend = Mock()
+    found = {"results": [{"url": "https://a.io", "summary": "Hit", "text": "Body"}]}
+    backend.search = backend.contents = AsyncMock(return_value=found)
+    serving, rendered = _web_tool_serving(
+        ("web_search", "query", "sglang"),
+        ("web_fetch", "url", "https://a.io"),
+        ("local__web_search", "query", "mine"),
+        backend=backend,
+    )
+    local = {"type": "function", "name": "web_search", "parameters": {"type": "object"}}
+    namespace = {"type": "namespace", "name": "local", "tools": [local]}
+    # ``model`` is omitted: a stream must not die building a body that needs one.
+    request = ResponsesRequest(
+        input="q", stream=stream, tools=[namespace, {"type": "web_search"}]
+    )
+
+    response = asyncio.run(create_response_result(serving, request))
+
+    assert [(item.type, item.status) for item in response.output] == [
+        ("web_search_call", "completed"),
+        ("web_search_call", "completed"),
+        ("function_call", "completed"),
+    ]
+    search, fetch, call = response.output
+    assert (search.action.query, fetch.action.url) == ("sglang", "https://a.io")
+    assert (call.name, call.model_extra["namespace"]) == ("web_search", "local")
+    # Each tool result reaches the turn after it.
+    assert "Hit" in rendered[1] and "Body" in rendered[2]
+
+
+def test_unservable_web_tool_requests_fail_before_any_turn():
+    for backend, parser, hint in (
+        (None, "beam", "SGLANG_WEB_SEARCH_PROVIDER"),
+        (Mock(), None, "--tool-call-parser"),
+    ):
+        serving, _ = _web_tool_serving(backend=backend, tool_call_parser=parser)
+        response = asyncio.run(serving.create_responses(_browse_request()))
+        assert response.status_code == 400, hint
+        assert hint in meteorjson.loads(response.body)["error"]["message"]
+        serving.tokenizer_manager.generate_request.assert_not_called()
 
 
 if __name__ == "__main__":
