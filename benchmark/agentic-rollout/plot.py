@@ -71,7 +71,17 @@ def export_csv(path, rows):
 
 def analyze(directory, window):
     manifest = json.loads((directory / "manifest.json").read_text())
-    all_rows = list(read_rows(directory / "requests.jsonl"))
+    requests = directory / "requests.jsonl"
+    if manifest["status"] == "failed" and not requests.exists():
+        summary = {
+            "status": "failed",
+            "failed_requests": 0,
+            **summarize([]),
+            "output_tokens_s": None,
+        }
+        (directory / "summary.json").write_text(json.dumps(summary, indent=2) + "\n")
+        return manifest, [], []
+    all_rows = list(read_rows(requests))
     rows = [r for r in all_rows if "error" not in r]
     start, finish = manifest["started_at"], manifest["finished_at"]
     windows, turns, rates = defaultdict(list), defaultdict(list), defaultdict(int)
@@ -132,6 +142,7 @@ def plot(directories, output, window):
         1, 2, figsize=(13, 5), constrained_layout=True
     )
     configs = {}
+    unrecorded = []
     common = Path(os.path.commonpath([p.resolve().parent for p in directories]))
     colors = plt.rcParams["axes.prop_cycle"].by_key()["color"]
     for run_index, directory in enumerate(directories):
@@ -140,6 +151,13 @@ def plot(directories, output, window):
         label = str(directory.resolve().relative_to(common)) + (
             " [FAILED]" if manifest["status"] != "completed" else ""
         )
+        if manifest["status"] == "failed" and not by_time:
+            unrecorded.append(label)
+            configs[label] = {
+                "arguments": manifest["arguments"],
+                "server_info": manifest.get("server_info"),
+            }
+            continue
         configs[label] = {
             "arguments": manifest["arguments"],
             "server_info": manifest["server_info"],
@@ -236,6 +254,10 @@ def plot(directories, output, window):
                     marker=".",
                     label=f"{label} exporter {urls[url]} {name.removeprefix('sglang:')}",
                 )
+    if unrecorded:
+        note = "No measurements: " + ", ".join(unrecorded)
+        figure.suptitle(note)
+        turn_figure.suptitle(note)
     for axis, title in zip(axes, titles):
         axis.set(title=title, xlabel="Elapsed seconds")
         axis.grid(alpha=0.2)
