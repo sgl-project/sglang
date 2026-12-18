@@ -10,6 +10,7 @@ import torch
 import torch.nn.functional as F
 from torch import nn
 
+from sglang.kernels.arch import current_arch
 from sglang.kernels.ops.activation.activation import relu2
 from sglang.kernels.ops.gemm.bf16_fp32 import linear_bf16_fp32
 from sglang.kernels.ops.layernorm.ergo_norm_residual import (
@@ -49,6 +50,15 @@ from sglang.srt.layers.moe.ergo_mega_moe import (
     forward_ergo_mega_moe,
     use_ergo_mega_moe,
 )
+from sglang.srt.layers.moe.ergo_persistent_experts import (
+    DEFAULT_WINDOWS,
+    ErgoPersistentExpertsWeights,
+    forward_ergo_persistent_experts,
+    init_ergo_persistent_experts_runtime,
+    is_deterministic_inference_enabled,
+    resolve_ergo_persistent_experts_enabled,
+    resolve_ergo_persistent_experts_runtime,
+)
 from sglang.srt.layers.moe.fused_moe_triton import FusedMoE
 from sglang.srt.layers.moe.host_backed_experts import (
     is_ergo_host_backed_layer,
@@ -72,6 +82,10 @@ from sglang.srt.layers.quantization.mxfp4 import (
     Mxfp4Config,
     Mxfp4MoEMethod,
     Mxfp4OnlineMoEMethod,
+)
+from sglang.srt.layers.quantization.unquant import (
+    precompile_splitk_tactics,
+    register_sm107_bf16_splitk_tactics,
 )
 from sglang.srt.layers.radix_attention import RadixAttention
 from sglang.srt.layers.rotary_embedding import RotaryEmbedding, get_rope
@@ -204,6 +218,13 @@ class ErgoModel(nn.Module):
                     plan.per_layer_weight_bytes / (1 << 30),
                     plan.reserved_gpu_bytes / (1 << 30),
                 )
+        enable_persistent_experts = resolve_ergo_persistent_experts_enabled(
+            config=c,
+            quant_config=qcfg,
+            compute_dtype=self.compute_dtype,
+            plan=plan,
+            windows=DEFAULT_WINDOWS,
+        )
         dp, pfx = is_dp_attention_enabled(), add_prefix("tok_embeddings", prefix)
         kw = {"params_dtype": torch.float32, "use_attn_tp_group": dp, "prefix": pfx}
         self.tok_embeddings = _vpe.VocabParallelEmbedding(
@@ -218,6 +239,7 @@ class ErgoModel(nn.Module):
                 host_backed_experts=is_ergo_host_backed_layer(
                     c, i, self.gpu_expert_layers
                 ),
+                enable_persistent_experts=enable_persistent_experts,
             )
             for i in range(c.num_hidden_layers)
         )
@@ -278,6 +300,16 @@ class ErgoForCausalLM(nn.Module):
         o_kw = {"prefix": pfx, "use_attn_tp_group": dp_lm}
         self.output = _vpe.ParallelLMHead(config.vocab_size, config.hidden_size, **o_kw)
         self.logits_processor, self._weights_loaded = LogitsProcessor(config), False
+        self.vr_gemm_table = _register_vr_gemm_table()
+
+    def precompile_kernels_after_loading(self) -> None:
+        if self.vr_gemm_table and precompile_splitk_tactics(
+            keys={**_VR_SPLITK_CLUSTER, **_VR_SPLITK_WARP}
+        ):
+            logger.info(
+                "Ergo SM107 BF16 GEMM table on: %d split-K tactics precompiled",
+                len(_VR_SPLITK_CLUSTER) + len(_VR_SPLITK_WARP),
+            )
 
     @torch.no_grad()
     def forward(self, input_ids, positions, forward_batch, input_embeds=None):
@@ -307,6 +339,13 @@ class ErgoForCausalLM(nn.Module):
                     raise ValueError(
                         f"Duplicate Ergo experts {name}: {sorted(dup)[:8]}"
                     )
+                pe = getattr(mod, "persistent_experts", None)
+                if pe is not None:
+                    pe.load_slab(
+                        leaf_name=leaf,
+                        experts=weight,
+                        first_expert_id=first_id,
+                    )
                 seen.update(_load_experts(mod, leaf, weight, first_id))
             else:
                 _load_checkpoint_weight(mod, leaf, weight)
@@ -325,9 +364,39 @@ class ErgoForCausalLM(nn.Module):
         self.post_load_weights()
 
     def post_load_weights(self) -> None:
+        persistent_layers = []
         for module in self.modules():
             if isinstance(module, ErgoResidual):
                 module.refresh_coefficients()
+            elif isinstance(module, ErgoMoEFeedForward):
+                if getattr(module, "persistent_experts", None) is not None:
+                    persistent_layers.append(module)
+        if persistent_layers:
+            if not any(
+                module.persistent_experts.has_loaded_slabs()
+                for module in persistent_layers
+            ):
+                if get_parallel().tp_rank == 0:
+                    logger.warning(
+                        "Disabling Ergo persistent experts: weights were loaded without "
+                        "checkpoint slabs; falling back to standard all-reduce EP."
+                    )
+                for module in persistent_layers:
+                    module.persistent_experts = None
+            else:
+                for module in persistent_layers:
+                    module.persistent_experts.finalize(
+                        output_norm_scale=module.expert_output_norm.scale.data
+                    )
+                if (
+                    init_ergo_persistent_experts_runtime(
+                        group=get_parallel().attn_tp_group,
+                        ep_rank=get_parallel().moe_ep_rank,
+                    )
+                    is None
+                ):
+                    for module in persistent_layers:
+                        module.persistent_experts = None
         self._weights_loaded = True
 
     get_input_embeddings = lambda self: self.model.tok_embeddings
@@ -351,6 +420,7 @@ class ErgoBlock(nn.Module):
         prefix: str,
         *,
         host_backed_experts: bool = False,
+        enable_persistent_experts: bool = False,
     ) -> None:
         super().__init__()
         h, eps = c.hidden_size, c.rms_norm_eps
@@ -363,7 +433,12 @@ class ErgoBlock(nn.Module):
             self.feed_forward = ErgoDenseFeedForward(c, not c.num_experts, pfx)
         else:
             self.feed_forward = ErgoMoEFeedForward(
-                c, lid, qcfg, pfx, host_backed_weights=host_backed_experts
+                c,
+                lid,
+                qcfg,
+                pfx,
+                host_backed_weights=host_backed_experts,
+                enable_persistent_experts=enable_persistent_experts,
             )
         self.post_ffn_norm = ErgoRMSNorm(h, eps)
         self.post_ffn_residual = ErgoResidual(h)
@@ -625,6 +700,7 @@ class ErgoMoEFeedForward(nn.Module):
         prefix: str,
         *,
         host_backed_weights: bool = False,
+        enable_persistent_experts: bool = False,
     ) -> None:
         super().__init__()
         p = get_parallel()
@@ -728,6 +804,15 @@ class ErgoMoEFeedForward(nn.Module):
         self.shard_shared_expert = sh_tp
         si = c.shared_intermediate_size
         s_kw = {"bias": False, "parallel_group": "attn_tp" if sh_tp else "replicated"}
+        self.routed_scaling_factor = c.moe_routed_scaling_factor
+        self.persistent_experts: ErgoPersistentExpertsWeights | None = (
+            ErgoPersistentExpertsWeights(
+                rank=p.moe_ep_rank,
+                windows=DEFAULT_WINDOWS,
+            )
+            if enable_persistent_experts and not host_backed_weights
+            else None
+        )
         self.shared_up_proj = _lin.ColumnParallelLinear(
             h, si, prefix=pf("shared_up_proj"), **s_kw
         )
@@ -812,10 +897,25 @@ class ErgoMoEFeedForward(nn.Module):
         elif self.dp_allreduce_ep:
             routed = self._forward_dp_allreduce_ep(hidden_states, forward_batch)
         elif self.allreduce_ep:
-            routed = self._routed_experts(hidden_states)
-            shared, routed = self._reduce_allreduce_ep(
-                shared, routed, combine_shared=combine_shared
-            )
+            rt = self._persistent_experts_runtime(hidden_states, forward_batch)
+            if rt is not None:
+                routed, shared_sum = forward_ergo_persistent_experts(
+                    weights=self.persistent_experts,
+                    hidden_states=hidden_states,
+                    router_logits=self.compute_router_logits(hidden_states),
+                    router_bias=self.router_bias,
+                    shared_partial=shared if combine_shared else None,
+                    routed_scaling_factor=self.routed_scaling_factor,
+                    eps=self.rms_norm_eps,
+                    runtime=rt,
+                )
+                if combine_shared:
+                    shared = shared_sum
+            else:
+                routed = self._routed_experts(hidden_states)
+                shared, routed = self._reduce_allreduce_ep(
+                    shared, routed, combine_shared=combine_shared
+                )
         elif self.attn_tp_size == 1:
             routed = self._routed_experts(hidden_states)
         else:
@@ -934,6 +1034,19 @@ class ErgoMoEFeedForward(nn.Module):
         if combine_shared:
             return self._allreduce_packed_shared_routed(group, shared, routed, 0)
         return shared, group.all_reduce(routed)
+
+    def _persistent_experts_runtime(
+        self, hidden_states: torch.Tensor, forward_batch: ForwardBatch
+    ):
+        weights = getattr(self, "persistent_experts", None)
+        if weights is None:
+            return None
+        return resolve_ergo_persistent_experts_runtime(
+            weights=weights,
+            hidden_states=hidden_states,
+            forward_batch=forward_batch,
+            topk_config=self.topk_router.topk_config,
+        )
 
     def _gather_routed_slices(
         self,
@@ -1142,6 +1255,37 @@ class ErgoResidual(nn.Module):
         hi = sig * torch.sqrt(2.0 * torch.exp(-s) + torch.exp(-2.0 * s))
         rc = torch.where(s < 1.0, torch.sqrt(1.0 - sig * sig), hi)
         self.residual_coefficient.copy_(rc)
+
+
+_VR_SPLITK_CLUSTER = {
+    **{
+        (m, 1024, 8192): t
+        for m, t in [(5, (64, 8, 8, 10)), (10, (64, 8, 4, 11))]
+        + [(m, (64, 16, 4, 10)) for m in (15, 20, 25, 30)]
+    },
+    **{
+        (m, 1280, 8192): t
+        for m, t in [(4, (64, 8, 8, 10)), (5, (64, 8, 8, 10)), (8, (64, 8, 8, 10))]
+        + [(m, (64, 16, 8, 12)) for m in (10, 12)]
+        + [(m, (64, 16, 4, 10)) for m in (15, 16, 20, 24, 25, 28, 30, 32)]
+    },
+    **{
+        (m, 4096, 8192): t
+        for m, t in [(5, (128, 8, 4, 9)), (10, (128, 16, 4, 8))]
+        + [(m, (64, 32, 2, 13)) for m in (15, 20, 25, 30)]
+    },
+}
+_VR_SPLITK_WARP = {
+    (5, 8192, 4096): (16, 8, 128, 8, 1),
+    (10, 8192, 4096): (16, 16, 128, 6, 1),
+}
+
+
+def _register_vr_gemm_table() -> bool:
+    if not current_arch().is_sm(10, 7) or is_deterministic_inference_enabled():
+        return False
+    register_sm107_bf16_splitk_tactics(cluster=_VR_SPLITK_CLUSTER, warp=_VR_SPLITK_WARP)
+    return True
 
 
 _SHARED_EXPERT_WEIGHT_SUFFIXES = (".shared_up_proj.weight", ".shared_down_proj.weight")
