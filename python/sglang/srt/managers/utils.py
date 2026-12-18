@@ -247,6 +247,11 @@ class GenerationBatchResult:
         non-final prefill split)."""
         return isinstance(self.next_token_ids, torch.Tensor)
 
+    @property
+    def has_draft_proposals(self) -> bool:
+        """Whether to record this verification in speculative acceptance statistics."""
+        return True
+
     def get_num_generated_tokens(self, batch_size: int) -> int:
         return self.num_correct_drafts + batch_size * self.num_non_draft_tokens_per_req
 

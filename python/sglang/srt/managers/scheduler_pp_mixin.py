@@ -276,11 +276,8 @@ class SchedulerPPMixin:
                 next_pp_outputs = None
                 next_batch_result = None
                 d2h_event = None
-                exchange_outputs_before_forward = _pp_exchange_outputs_before_forward(
-                    cur_batch=cur_batch,
-                    spec_relay=self._pp_spec_relay,
-                    is_last_rank=self.pp_group.is_last_rank,
-                    async_batch_depth=get_parallel().pp_async_batch_depth,
+                exchange_outputs_before_forward = (
+                    self._pp_should_exchange_outputs_before_forward(cur_batch)
                 )
                 if exchange_outputs_before_forward:
                     next_pp_outputs, next_batch_result, d2h_event = (
@@ -1489,6 +1486,20 @@ class SchedulerPPMixin:
         d2h_event = self._pp_result_done_event(mb_metadata, side_stream=True)
         return None, batch_result, d2h_event
 
+    def _pp_should_exchange_outputs_before_forward(
+        self: Scheduler,
+        cur_batch: Optional[ScheduleBatch],
+    ) -> bool:
+        return _pp_exchange_outputs_before_forward(
+            cur_batch=cur_batch,
+            spec_relay=self._pp_spec_relay,
+            is_last_rank=self.pp_group.is_last_rank,
+            async_batch_depth=get_parallel().pp_async_batch_depth,
+        )
+
+    def _pp_output_copy_waits_schedule_stream(self: Scheduler) -> bool:
+        return True
+
     def _pp_result_done_event(
         self: Scheduler,
         mb_metadata: Optional[PPBatchMetadata],
@@ -2091,7 +2102,8 @@ class SchedulerPPMixin:
                 tensor_dict, output_recv_event = self._pp_recv_dict_from_prev_stage()
                 next_pp_outputs = PPProxyTensors(tensor_dict)
             with self.copy_stream_ctx:
-                self.copy_stream.wait_stream(self.schedule_stream)
+                if self._pp_output_copy_waits_schedule_stream():
+                    self.copy_stream.wait_stream(self.schedule_stream)
                 if output_recv_event is not None:
                     self.copy_stream.wait_event(output_recv_event)
                 batch_result = self._pp_prep_batch_result(
