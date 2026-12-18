@@ -112,7 +112,19 @@ def _mtp_quant_config(quant_config):
     return quant_config
 
 
+_EMBEDDING_WEIGHT_NAMES = (
+    "model.embed_tokens.weight",
+    "model.language_model.embed_tokens.weight",
+)
+
+
 class Qwen3_5ForCausalLMMTP(nn.Module):
+    @staticmethod
+    def is_unused_checkpoint_weight(name: str) -> bool:
+        if name in _EMBEDDING_WEIGHT_NAMES:
+            return False
+        return "rotary_emb.inv_freq" in name or "mtp" not in name
+
     # The loader reads this off the model class and hands it to the quant
     # config, which needs it to expand fused module names (qkv_proj ->
     # q/k/v_proj) before matching them against an exclude list. Without it an
@@ -357,20 +369,13 @@ class Qwen3_5ForCausalLMMTP(nn.Module):
             params_dict: dict,
             loaded_weight: torch.Tensor,
             shard_id: str,
-            num_experts: int,
         ):
-            param = params_dict[name]
-            weight_loader = param.weight_loader
-            # Let EP MoE layer handle expert_ids that do not belong to local moe rank
-            for expert_id in range(num_experts):
-                curr_expert_weight = loaded_weight[expert_id]
-                weight_loader(
-                    param,
-                    curr_expert_weight,
-                    name,
-                    shard_id,
-                    expert_id,
-                )
+            FusedMoE.load_stacked_expert_weights(
+                param=params_dict[name],
+                loaded_weight=loaded_weight,
+                weight_name=name,
+                shard_id=shard_id,
+            )
             return True
 
         params_dict = dict(self.named_parameters())
@@ -380,10 +385,7 @@ class Qwen3_5ForCausalLMMTP(nn.Module):
             # The last-stage MTP draft cannot share the target embedding on PP0.
             # Load the checkpoint embedding into its retained local copy instead
             # of leaving the torch.empty() allocation uninitialized.
-            if name in (
-                "model.embed_tokens.weight",
-                "model.language_model.embed_tokens.weight",
-            ):
+            if name in _EMBEDDING_WEIGHT_NAMES:
                 param_name = "model.embed_tokens.weight"
                 if param_name in params_dict:
                     param = params_dict[param_name]
@@ -394,11 +396,7 @@ class Qwen3_5ForCausalLMMTP(nn.Module):
                     loaded_params.add(param_name)
                 continue
 
-            if "rotary_emb.inv_freq" in name:
-                continue
-
-            # Only process MTP branch weights
-            if "mtp" not in name:
+            if self.is_unused_checkpoint_weight(name):
                 continue
 
             if name.startswith("mtp."):
@@ -480,14 +478,12 @@ class Qwen3_5ForCausalLMMTP(nn.Module):
                                 params_dict,
                                 loaded_w1,
                                 "w1",
-                                num_experts,
                             )
                             load_fused_expert_weights(
                                 name_mapped,
                                 params_dict,
                                 loaded_w3,
                                 "w3",
-                                num_experts,
                             )
                         else:
                             # down_proj fused: distribute entire weight
@@ -496,7 +492,6 @@ class Qwen3_5ForCausalLMMTP(nn.Module):
                                 params_dict,
                                 loaded_weight,
                                 shard_id,
-                                num_experts,
                             )
                     else:
                         # Non-fused expert, load by expert_id/shard
