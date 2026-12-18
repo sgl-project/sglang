@@ -71,7 +71,9 @@ const gpuCount = (flags) => {
 
 const exportConfig = async ({ name, url }) => {
   const { config } = await load(name);
-  if (!config || typeof config.resolveCommand === "function" || !Array.isArray(config.cells)) return [];
+  if (!config || typeof config.resolveCommand === "function" || !Array.isArray(config.cells)) {
+    return { recipes: [], defaults: null };
+  }
   const engine = createEngine(config);
   const isModeDim = (spec) => (spec.options || []).some((option) => MODES.includes(option.id));
   const modeDim = [...engine.matchDimSpecs, ...engine.overlayDimSpecs].find(isModeDim);
@@ -144,9 +146,11 @@ const exportConfig = async ({ name, url }) => {
       order.unshift(pageDefault);
     }
     defaults = { order };
+    const seen = new Set();
     for (const recipe of exported) {
       const machine = `${recipe.gpus}x ${recipe.hw}`;
-      if (machine in defaults) continue;
+      if (seen.has(machine)) continue;
+      seen.add(machine);
       const hwModel = engine.resolveModelName(
         engine.validateSelection(config.cells, { ...initSel, hw: recipe.hw }),
       );

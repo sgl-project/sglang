@@ -5,23 +5,21 @@ import difflib
 import json
 import re
 from collections import defaultdict
+from dataclasses import dataclass
 from importlib import resources
 from urllib.parse import parse_qsl
 
-import msgspec
-
-QUANTS = frozenset(
-    ("bf16", "fp16", "fp8", "fp4", "nvfp4", "mxfp4", "mxfp8", "int4", "int8")
-)
 LIST_FOOTER = (
     'Launch one with "sglang serve NAME": a series, a checkpoint, '
     'or either with a quantization such as ":fp8".'
 )
 
 
-class Model(msgspec.Struct, frozen=True):
+@dataclass(frozen=True)
+class Model:
     path: str
     page: str
+    variant: str | None
     quant: str | None
     recipes: list[dict]
     defaults: dict | None = None
@@ -34,20 +32,14 @@ class Model(msgspec.Struct, frozen=True):
     def series(self) -> str:
         return self.page.rsplit("/", 1)[1].replace("_", ".")
 
-    @property
-    def label(self) -> str:
-        return self.path if self.quant is None else f"{self.path} ({self.quant})"
+    def has_recipe(self, hardware: tuple[str, ...], gpus: int) -> bool:
+        return any(r["hw"] in hardware and r["gpus"] == gpus for r in self.recipes)
 
-    @property
-    def quants(self) -> set[str]:
+    def effective_quant(self, known_quants: set[str]) -> str | None:
+        if self.quant is not None:
+            return self.quant
         words = _words(self.name)
-        tail = words[-1] if words else None
-        return {q for q in (self.quant, tail) if q in QUANTS}
-
-    @property
-    def rank(self) -> int:
-        order = self.defaults["order"] if self.defaults else ()
-        return order.index(self.path) if self.path in order else len(order)
+        return words[-1] if words and words[-1] in known_quants else None
 
     def is_default(self, hardware: tuple[str, ...], gpus: int) -> bool:
         if self.defaults is None:
@@ -71,11 +63,13 @@ def load_models() -> list[Model]:
             continue
         recipes = json.loads(path.read_text())
         page, _, selection = recipes[0]["url"].partition("#")
-        quant = dict(parse_qsl(selection)).get("quant", "default").split("-")[0]
+        params = dict(parse_qsl(selection))
+        quant = params.get("quant", "default").split("-")[0]
         models.append(
             Model(
                 path=path.name.removesuffix(".json").replace("--", "/"),
                 page=page,
+                variant=params.get("variant"),
                 quant=None if quant == "default" else quant,
                 recipes=recipes,
                 defaults=defaults.get(page),
@@ -84,47 +78,90 @@ def load_models() -> list[Model]:
     return sorted(models, key=lambda m: (m.series.lower(), m.name.lower(), m.path))
 
 
-def find(name: str, models: list[Model]) -> tuple[list[Model], str | None]:
-    key, quant = _split_name(name)
-    exact = [m for m in models if quant and m.name.lower() == name.lower()]
-    spelled = [m for m in models if _spells(key=key, words=_words(m.name))]
-    return exact or spelled, quant
+def known_quants(models: list[Model]) -> set[str]:
+    return {m.quant for m in models if m.quant}
+
+
+def find(
+    name: str, models: list[Model], quants: set[str] | None = None
+) -> tuple[list[Model], str | None, str]:
+    raw = name.strip()
+    quants = known_quants(models) if quants is None else quants
+    if ":" in raw:
+        if raw.count(":") > 1:
+            return [], None, raw
+        base_raw, _, tag_raw = raw.partition(":")
+        base_raw = base_raw.strip()
+        tag_words = _words(tag_raw)
+        if not _words(base_raw) or not tag_words:
+            return [], None, raw
+        if len(tag_words) == 1 and tag_words[0] in quants:
+            base_name, quant = base_raw, tag_words[0]
+        elif len(tag_words) > 1 and tag_words[-1] in quants:
+            base_name = f"{base_raw}-{'-'.join(tag_words[:-1])}"
+            quant = tag_words[-1]
+        else:
+            combined_name = f"{base_raw}-{'-'.join(tag_words)}"
+            combined = _match_base(combined_name, models, quants)
+            if combined:
+                return combined, None, combined_name
+            if len(tag_words) == 1:
+                base_name, quant = base_raw, tag_words[0]
+            else:
+                return [], None, raw
+        return _match_base(base_name, models, quants), quant, base_name
+
+    words = _words(raw)
+    if not words:
+        return [], None, raw
+    key = "".join(words)
+    exact = [m for m in models if "".join(_words(m.name)) == key]
+    if exact:
+        return _scope_exact(exact, words, models, quants), None, raw
+    if len(words) > 1 and words[-1] in quants:
+        base_name = re.sub(
+            rf"[-_\s]+{re.escape(words[-1])}$", "", raw, flags=re.IGNORECASE
+        )
+        return _match_base(base_name, models, quants), words[-1], base_name
+    return _match_base(raw, models, quants), None, raw
 
 
 def pick(
-    name: str, models: list[Model], hardware: tuple[str, ...], gpus: int
+    base_name: str, models: list[Model], hardware: tuple[str, ...], gpus: int
 ) -> list[Model]:
-    key, _ = _split_name(name)
-    runnable = [
-        m
-        for m in models
-        if any(r["hw"] in hardware and r["gpus"] == gpus for r in m.recipes)
-    ]
+    key = "".join(_words(base_name))
+    runnable = [m for m in models if m.has_recipe(hardware, gpus)]
     candidates = runnable or models
     return sorted(
         candidates,
         key=lambda m: (
-            _squash(m.series) != key,
+            "".join(_words(m.series)) != key,
             not m.is_default(hardware if runnable else (), gpus if runnable else 0),
-            m.rank,
+            _rank(m),
         ),
     )
 
 
 def suggest(name: str, models: list[Model]) -> list[str]:
+    query = name.strip().lower()
+    if not _words(query):
+        return []
     series = sorted({m.series.lower() for m in models})
     candidates = {s: s for s in series}
     for s in series:
         candidates.setdefault(s.split("-", 1)[0], s)
-    matches = difflib.get_close_matches(name.lower(), sorted(candidates))
+    matches = difflib.get_close_matches(query, sorted(candidates))
     return list(dict.fromkeys(candidates[m] for m in matches))
 
 
 def list_models(keyword: str | None) -> None:
-    key = _squash(keyword or "")
+    key = "".join(_words(keyword or ""))
+    if keyword and keyword.strip() and not key:
+        print(f"No Cookbook model matches {keyword}.")
+        return
     by_page = defaultdict(list)
     for model in load_models():
-        if key in _squash(model.path + model.series):
+        if key in "".join(_words(model.path)) or key in "".join(_words(model.series)):
             by_page[model.page].append(model)
     if not by_page:
         print(f"No Cookbook model matches {keyword}.")
@@ -138,18 +175,47 @@ def list_models(keyword: str | None) -> None:
     print(LIST_FOOTER)
 
 
-def _split_name(name: str) -> tuple[str, str | None]:
-    words = _words(name)
-    quant = words.pop() if len(words) > 1 and words[-1] in QUANTS else None
-    return "".join(words), quant
+def _match_base(base_name: str, models: list[Model], quants: set[str]) -> list[Model]:
+    words = _words(base_name)
+    if not words:
+        return []
+    key = "".join(words)
+    exact = [m for m in models if "".join(_words(m.name)) == key]
+    if exact:
+        return _scope_exact(exact, words, models, quants)
+    if len(words) == 1 and words[0] in quants:
+        return []
+    return [m for m in models if _spells(key=key, words=_words(m.name))]
 
 
-def _squash(text: str) -> str:
-    return re.sub(r"[^a-z0-9]", "", text.lower())
+def _scope_exact(
+    exact: list[Model],
+    words: list[str],
+    models: list[Model],
+    quants: set[str],
+) -> list[Model]:
+    key = "".join(words)
+    series_pages = {m.page for m in exact if "".join(_words(m.series)) == key}
+    if series_pages:
+        return [m for m in models if m.page in series_pages]
+    if any(w in quants for w in words):
+        return exact
+    variants = {(m.page, m.variant) for m in exact}
+    return [m for m in models if (m.page, m.variant) in variants]
+
+
+def _rank(model: Model) -> int:
+    order = model.defaults["order"] if model.defaults else ()
+    return order.index(model.path) if model.path in order else len(order)
 
 
 def _words(name: str) -> list[str]:
-    return [w for w in map(_squash, re.split(r"[-_:\s]", name)) if w]
+    words = []
+    for part in re.split(r"[-_:\s]+", name.lower()):
+        cleaned = re.sub(r"[^a-z0-9.]", "", part).strip(".")
+        if cleaned:
+            words.append(cleaned)
+    return words
 
 
 def _spells(key: str, words: list[str]) -> bool:

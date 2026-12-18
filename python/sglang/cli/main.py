@@ -62,6 +62,8 @@ def main():
     elif args.subcommand == "version":
         version(args, extra_argv)
     elif args.subcommand == "list":
+        if extra_argv:
+            list_parser.error(f"unrecognized arguments: {' '.join(extra_argv)}")
         from sglang.cli.catalog import list_models
 
         list_models(args.keyword)
