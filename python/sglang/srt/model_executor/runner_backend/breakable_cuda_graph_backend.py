@@ -52,6 +52,7 @@ from sglang.srt.model_executor.runner_utils.pool import (
     graph_pool_capture_scope,
     graph_pool_replay_scope,
     release_global_graph_memory_pool,
+    sync_graph_pool_reader_events,
 )
 from sglang.srt.runtime_context import get_parallel, get_resources
 from sglang.srt.utils import is_cuda, is_cuda_alike, is_npu, is_xpu
@@ -329,6 +330,7 @@ class BreakableCudaGraphBackend(DedupedCudaGraphMixin, BaseBreakableGraphBackend
         return self._outputs[shape_key]
 
     def cleanup(self) -> None:
+        sync_graph_pool_reader_events()
         self.close()
         if self._graphs and is_cuda_alike():
             # Unverified on other devices, whose graphs are left to the GC.
