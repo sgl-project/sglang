@@ -49,15 +49,23 @@ class TestConvWindowScatterWideBlocks(CustomTestCase):
         )
         expected = dst.clone()
         fused_conv_window_scatter_with_mask(expected, src, dst_idx, steps, src_idx)
-        actual = dst.clone()
-        fused_conv_window_scatter_with_mask(
-            actual, src, dst_idx, steps, src_idx, wide_blocks=True
-        )
-        self.assertTrue(torch.equal(actual, expected))
+        for raw_indices in (False, True):
+            with self.subTest(raw_indices=raw_indices):
+                actual = dst.clone()
+                fused_conv_window_scatter_with_mask(
+                    actual,
+                    src,
+                    dst_idx,
+                    steps,
+                    src_idx,
+                    raw_indices=raw_indices,
+                    wide_blocks=True,
+                )
+                self.assertTrue(torch.equal(actual, expected))
         rows = steps >= 0
         source = torch.arange(requests, device="cuda") if src_idx is None else src_idx
         ref = src[:, source[rows], steps[rows]]
-        self.assertTrue(torch.equal(actual[:, dst_idx[rows]], ref))
+        self.assertTrue(torch.equal(expected[:, dst_idx[rows]], ref))
 
     def test_serving_dim(self):
         self._run(104, 10240, 0.0, True)
