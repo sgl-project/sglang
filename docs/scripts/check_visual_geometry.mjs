@@ -1274,9 +1274,18 @@ const run = async () => {
       await gotoPage(page, "/", false, "#content-area");
       const homeR4 = await page.evaluate(() => {
         const copyBtn = document.querySelector("#page-context-menu > #page-context-menu-button");
-        const moreBtn = document.querySelector('#page-context-menu > button[aria-label="More actions"]');
+        const moreBtn = document.querySelector('#page-context-menu > button:not(#page-context-menu-button)');
         const cr = copyBtn && copyBtn.getBoundingClientRect();
         const mr = moreBtn && moreBtn.getBoundingClientRect();
+        const ccs = copyBtn && getComputedStyle(copyBtn);
+        const mcs = moreBtn && getComputedStyle(moreBtn);
+        const copySvg = copyBtn && copyBtn.querySelector("svg");
+        const moreSvg = moreBtn && moreBtn.querySelector("svg");
+        const mid = (el) => {
+          const r = el.getBoundingClientRect();
+          return r.top + r.height / 2;
+        };
+        const iconMidDelta = copySvg && moreSvg ? +Math.abs(mid(copySvg) - mid(moreSvg)).toFixed(2) : 99;
         const ghBtns = [...document.querySelectorAll(".sg-home-gh-btn")];
         const ghSvgs = ghBtns.map((b) => {
           const svg = b.querySelector("svg");
@@ -1290,15 +1299,20 @@ const run = async () => {
         return {
           copyH: cr ? +cr.height.toFixed(1) : 0,
           moreH: mr ? +mr.height.toFixed(1) : 0,
+          copyRadius: ccs ? ccs.borderTopLeftRadius : null,
+          moreRadius: mcs ? mcs.borderTopRightRadius : null,
+          iconMidDelta,
           ghBtns: ghBtns.length,
           ghSvgs,
           hasCarouselRegion: Boolean(popCarousel),
         };
       });
       record(
-        "Home & Global Chrome (Round-4): Copy page split height parity, V5 GitHub buttons, carousel region",
+        "Home & Global Chrome (Round-4): Copy page split height/radius/midline parity, V5 GitHub buttons, carousel region",
         homeErrors.length === 0 &&
           Math.abs(homeR4.copyH - homeR4.moreH) <= 0.5 &&
+          homeR4.copyRadius === homeR4.moreRadius &&
+          homeR4.iconMidDelta <= 0.5 &&
           homeR4.ghBtns === 2 &&
           homeR4.ghSvgs.every((s) => s.sw === "1.15" && s.hasPath) &&
           homeR4.hasCarouselRegion,
@@ -1378,6 +1392,49 @@ const run = async () => {
         "msprobe Debugging Guide (Round-4): L0 and L1 dump.json Accordion blocks render",
         msprobeR4.hasL0 && msprobeR4.hasL1,
         JSON.stringify(msprobeR4),
+      );
+
+      // Deployment Agentic Long-Context link: single continuous underline across space, descender clearance, zero orphan arrow
+      await page.setViewportSize({ width: 1440, height: 900 });
+      await gotoPage(page, "/cookbook/autoregressive/GLM/GLM-5.3-Flash", true, "#deployment-configurator");
+      const underlineR4 = await page.evaluate(() => {
+        const btn = [...document.querySelectorAll("button")].find((el) =>
+          (el.textContent || "").includes("Jump to the Agentic Long-Context"),
+        );
+        if (!btn) return { found: false };
+        const outer = btn.children[0];
+        const nowrap = outer && outer.querySelector("span");
+        const svg = btn.querySelector("svg");
+        const csOuter = getComputedStyle(outer);
+        const underlinedSpanCount = [...btn.querySelectorAll("span")].filter(
+          (sp) => getComputedStyle(sp).textDecorationLine.includes("underline"),
+        ).length;
+        const row = btn.closest("div");
+        const origW = row.style.width;
+        let orphanCount = 0;
+        for (let w = 320; w >= 180; w -= 4) {
+          row.style.width = `${w}px`;
+          if (nowrap && svg && svg.getBoundingClientRect().top > nowrap.getBoundingClientRect().bottom - 2) {
+            orphanCount += 1;
+          }
+        }
+        row.style.width = origW;
+        return {
+          found: true,
+          offsetPx: parseFloat(csOuter.textUnderlineOffset),
+          skipInk: csOuter.textDecorationSkipInk,
+          underlinedSpanCount,
+          orphanCount,
+        };
+      });
+      record(
+        "Deployment Footer Link (Round-4): single unbroken underline, descender clearance, zero orphan arrow",
+        underlineR4.found &&
+          underlineR4.offsetPx >= 3.5 &&
+          underlineR4.skipInk === "none" &&
+          underlineR4.underlinedSpanCount === 1 &&
+          underlineR4.orphanCount === 0,
+        JSON.stringify(underlineR4),
       );
 
       // Mobile 320px zero horizontal page overflow across previously overflowing docs pages

@@ -526,6 +526,9 @@ html.dark .sgc-dir-options,
 
 .sgc-dir-link:hover {
   text-decoration: underline;
+  text-underline-offset: 0.34em;
+  text-decoration-thickness: 1px;
+  text-decoration-skip-ink: none;
 }
 
 .sgc-dir-section {
@@ -570,6 +573,9 @@ html.dark .sgc-dir-options,
 .sgc-dir-blurb a {
   color: #b5452d;
   text-decoration: underline;
+  text-underline-offset: 0.34em;
+  text-decoration-thickness: 1px;
+  text-decoration-skip-ink: none;
 }
 
 .sgc-dir-expand {
@@ -4456,7 +4462,9 @@ html.dark .sgd-builder-output-index,
 .sgd-builder-docs-tip a {
   color: #b5452d;
   text-decoration: underline;
-  text-underline-offset: 2px;
+  text-underline-offset: 0.34em;
+  text-decoration-thickness: 1px;
+  text-decoration-skip-ink: none;
 }
 
 html.dark .sgd-builder-docs-tip a,
@@ -4915,10 +4923,24 @@ body:has(#chat-assistant-sheet[aria-hidden="false"]) #navbar .nav-tabs {
   }
 }
 
-/* Keep Mintlify's Copy page split button opaque on hover and matched in height to its adjacent menu trigger. */
+/* Keep Mintlify's Copy page split button opaque on hover and matched in height, radius, and vertical centering. */
 #page-context-menu > #page-context-menu-button {
-  min-height: 34px;
-  box-sizing: border-box;
+  display: inline-flex !important;
+  align-items: center !important;
+  height: 34px !important;
+  min-height: 34px !important;
+  padding-block: 0 !important;
+  box-sizing: border-box !important;
+  border-top-left-radius: 12px !important;
+  border-bottom-left-radius: 12px !important;
+}
+
+#page-context-menu > button:not(#page-context-menu-button) {
+  height: 34px !important;
+  min-height: 34px !important;
+  box-sizing: border-box !important;
+  border-top-right-radius: 12px !important;
+  border-bottom-right-radius: 12px !important;
 }
 
 #page-context-menu > button:hover {

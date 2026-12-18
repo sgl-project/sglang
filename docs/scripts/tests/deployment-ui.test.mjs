@@ -559,7 +559,7 @@ test("custom.css enforces tonal hover, single-ring search, full-width popover co
   assert.match(cssSource, /\.sg-command-visualizer \.sg-pg-field \.sg-command-select\s*\{[^}]*min-height:\s*40px;/);
   assert.match(cssSource, /:is\(html\.dark, \[data-theme="dark"\]\) \.sg-command-visualizer \.sg-command-select\[aria-expanded="true"\],\s*:is\(html\.dark, \[data-theme="dark"\]\) \.sg-command-visualizer \.sg-command-select:focus-visible\s*\{[^}]*border-color:\s*#E06D53 !important;/);
   assert.match(cssSource, /html\.dark \.sg-command-visualizer \.sg-command-select-menu,\s*\[data-theme="dark"\] \.sg-command-visualizer \.sg-command-select-menu\s*\{[^}]*background-color:\s*#2c2c2f;/);
-  assert.match(cssSource, /#page-context-menu > #page-context-menu-button\s*\{[^}]*min-height:\s*34px;/);
+  assert.match(cssSource, /#page-context-menu > #page-context-menu-button\s*\{[^}]*min-height:\s*34px\s*!important;/);
   assert.match(cssSource, /#page-context-menu > button:hover\s*\{[^}]*background-color:\s*#f3f3f3 !important;/);
   assert.doesNotMatch(cssSource, /#page-context-menu-button\.text-gray-600/);
   assert.match(cssSource, /@keyframes sg-feedback-confetti-dots\s*\{[\s\S]*@keyframes sg-feedback-confetti-ribbons\s*\{/);
@@ -1207,4 +1207,11 @@ test("Cross-component universal visual regression gate enforces container querie
   assert.match(communitySrc, /width="14" height="14" viewBox="0 0 24 24" fill="currentColor"/);
   const specBundleSupported = readFileSync(new URL("cookbook/specbundle/supported_models.mdx", root), "utf8");
   assert.doesNotMatch(specBundleSupported, /\u{1F917}/u);
+  assert.doesNotMatch(deploymentSource, /textUnderlineOffset:\s*"2px"/);
+  assert.doesNotMatch(playgroundSource, /textUnderlineOffset:\s*"2px"/);
+  assert.doesNotMatch(agentxSrc, /textUnderlineOffset:\s*"2px"/);
+  assert.doesNotMatch(cssSource, /text-underline-offset:\s*2px/);
+  assert.match(deploymentSource, /Jump to the Agentic Long-Context\{" "\}\s*<span style=\{\{ whiteSpace: "nowrap" \}\}>\s*section/);
+  assert.match(cssSource, /#page-context-menu > #page-context-menu-button\s*\{[^}]*display:\s*inline-flex !important;[^}]*align-items:\s*center !important;[^}]*height:\s*34px !important;[^}]*border-top-left-radius:\s*12px !important;/);
+  assert.match(cssSource, /#page-context-menu > button:not\(#page-context-menu-button\)\s*\{[^}]*height:\s*34px !important;[^}]*border-top-right-radius:\s*12px !important;/);
 });

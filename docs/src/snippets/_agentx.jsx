@@ -765,7 +765,7 @@ export const AgentX = ({ data: input }) => {
       boxDecorationBreak: "clone", WebkitBoxDecorationBreak: "clone",
       overflowWrap: "anywhere",
     },
-    a: { color: isDark ? "#f08a73" : "#c2410c", textDecoration: "underline", textUnderlineOffset: "2px" },
+    a: { color: isDark ? "#f08a73" : "#c2410c", textDecoration: "underline", textUnderlineOffset: "0.34em", textDecorationThickness: "1px", textDecorationSkipInk: "none" },
   };
 
   const T = (data.hardwareText || {})[hw] || data.source.text || {};

@@ -2610,7 +2610,9 @@ export const Deployment = ({ config, benchmarks, agenticLink }) => {
       color: isDark ? "#FDBA74" : "#C2410C",
       fontWeight: 600,
       textDecoration: "underline",
-      textUnderlineOffset: "2px",
+      textUnderlineOffset: "0.34em",
+      textDecorationThickness: "1px",
+      textDecorationSkipInk: "none",
     };
     let last = 0;
     for (let m; (m = re.exec(text)); last = m.index + m[0].length) {
@@ -4413,7 +4415,9 @@ export const Deployment = ({ config, benchmarks, agenticLink }) => {
               color: isDark ? "#FDBA74" : "#C2410C",
               fontWeight: 600,
               textDecoration: "underline",
-              textUnderlineOffset: "2px",
+              textUnderlineOffset: "0.34em",
+              textDecorationThickness: "1px",
+              textDecorationSkipInk: "none",
               textDecorationColor: "currentColor",
             }}>
               {note.label}
@@ -4460,7 +4464,7 @@ export const Deployment = ({ config, benchmarks, agenticLink }) => {
               gap: "4px",
             }}
           >
-            <span style={{ textDecoration: "underline", textUnderlineOffset: "2px" }}>Open the Playground</span>
+            <span style={{ textDecoration: "underline", textUnderlineOffset: "0.34em", textDecorationThickness: "1px", textDecorationSkipInk: "none" }}>Open the Playground</span>
             {renderUiIcon("arrow-right", 12)}
           </button>
         </div>
@@ -4494,15 +4498,33 @@ export const Deployment = ({ config, benchmarks, agenticLink }) => {
               cursor: "pointer",
               fontSize: "12px",
               fontWeight: 600,
-              lineHeight: "1.45",
+              lineHeight: "1.55",
               textAlign: "left",
               display: "inline",
             }}
           >
-            <span style={{ textDecoration: "underline", textUnderlineOffset: "2px" }}>Jump to the Agentic Long-Context</span>{" "}
-            <span style={{ display: "inline-flex", alignItems: "center", gap: "4px", whiteSpace: "nowrap", verticalAlign: "baseline" }}>
-              <span style={{ textDecoration: "underline", textUnderlineOffset: "2px" }}>section</span>
-              {renderUiIcon("arrow-right", 12)}
+            <span
+              style={{
+                textDecoration: "underline",
+                textUnderlineOffset: "0.34em",
+                textDecorationThickness: "1px",
+                textDecorationSkipInk: "none",
+              }}
+            >
+              Jump to the Agentic Long-Context{" "}
+              <span style={{ whiteSpace: "nowrap" }}>
+                section
+                <span
+                  style={{
+                    display: "inline-flex",
+                    alignItems: "center",
+                    verticalAlign: "-0.15em",
+                    marginLeft: "4px",
+                  }}
+                >
+                  {renderUiIcon("arrow-right", 12)}
+                </span>
+              </span>
             </span>
           </button>
         </div>

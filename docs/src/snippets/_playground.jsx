@@ -3786,7 +3786,9 @@ export const Playground = ({ config }) => {
             font: "inherit",
             fontWeight: 600,
             textDecoration: "underline",
-            textUnderlineOffset: "2px",
+            textUnderlineOffset: "0.34em",
+            textDecorationThickness: "1px",
+            textDecorationSkipInk: "none",
           }}
         >
           {m[1]}
