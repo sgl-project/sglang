@@ -12,7 +12,6 @@ from typing import Any
 import torch
 import torch.nn.functional as F
 from torch import nn
-from transformers.activations import ACT2FN
 
 from sglang.kernels.ops.attention.fused_qk_rmsnorm_rope_gate import (
     fused_qk_gemma_rmsnorm_rope_gate,
@@ -69,8 +68,8 @@ from sglang.srt.model_executor.runner_backend_utils.breakable_cuda_graph import 
 from sglang.srt.model_executor.runner_utils.forward_batch import get_forward_batch
 from sglang.srt.model_loader.weight_utils import default_weight_loader
 from sglang.srt.models.step3_vl import embed_step3_image_items
-from sglang.srt.models.step3_vl_10b import PerceptionEncoder
 from sglang.srt.models.step3p7 import (
+    build_step_vision_modules,
     is_step3p7_vision_weight,
     step3p7_vision_weight_name,
 )
@@ -957,19 +956,8 @@ class Step5ForConditionalGeneration(nn.Module):
         self.vision_model = None
         self.vit_large_projector = None
         if not config.language_model_only:
-            self.vision_model = PerceptionEncoder(
-                config.vision_config,
-                ACT2FN[config.vision_config.hidden_act],
-                quant_config=None,
-                prefix=add_prefix("vision_model", prefix),
-            )
-            self.vit_large_projector = ColumnParallelLinear(
-                config.vision_config.width * 4,
-                config.text_config.hidden_size,
-                bias=config.projector_bias,
-                gather_output=True,
-                quant_config=None,
-                prefix=add_prefix("vit_large_projector", prefix),
+            self.vision_model, self.vit_large_projector = build_step_vision_modules(
+                config, prefix=prefix
             )
 
     @property

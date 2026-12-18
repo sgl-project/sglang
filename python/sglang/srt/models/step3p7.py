@@ -23,6 +23,26 @@ from sglang.srt.models.step3p5 import Step3p5ForCausalLM
 from sglang.srt.multimodal.modality import Modality
 
 
+def build_step_vision_modules(
+    config: Step3p7Config, prefix: str = ""
+) -> Tuple[PerceptionEncoder, ColumnParallelLinear]:
+    vision_model = PerceptionEncoder(
+        config.vision_config,
+        ACT2FN[config.vision_config.hidden_act],
+        quant_config=None,
+        prefix=add_prefix("vision_model", prefix),
+    )
+    vit_large_projector = ColumnParallelLinear(
+        config.vision_config.width * 4,
+        config.text_config.hidden_size,
+        bias=config.projector_bias,
+        gather_output=True,
+        quant_config=None,
+        prefix=add_prefix("vit_large_projector", prefix),
+    )
+    return vision_model, vit_large_projector
+
+
 def is_step3p7_vision_weight(name: str) -> bool:
     return "vision_model" in name or "vit_large_projector" in name
 
@@ -67,19 +87,8 @@ class Step3p7ForConditionalGeneration(nn.Module):
         super().__init__()
         self.config = config
 
-        self.vision_model = PerceptionEncoder(
-            config.vision_config,
-            ACT2FN[config.vision_config.hidden_act],
-            quant_config=None,  # Vision weights are not quantized
-            prefix=add_prefix("vision_model", prefix),
-        )
-        self.vit_large_projector = ColumnParallelLinear(
-            config.vision_config.width * 4,
-            config.text_config.hidden_size,
-            bias=config.projector_bias,
-            gather_output=True,
-            quant_config=None,  # Projector weights are bf16
-            prefix=add_prefix("vit_large_projector", prefix),
+        self.vision_model, self.vit_large_projector = build_step_vision_modules(
+            config, prefix=prefix
         )
         self.language_model = Step3p5ForCausalLM(
             config=config.text_config,
