@@ -1300,8 +1300,17 @@ class TestDeclaredParts(CustomTestCase):
                     state_ids.ids(track),
                     runner.runner_ids.request_ids().ids(batch.req_pool_indices),
                 )
+                from sglang.kernels.ops.attention.linear.gdn_replayssm_spec_decode import (
+                    GDNReplaySSMDispatcher,
+                )
+                from sglang.srt.layers.attention.linear.kda_backend import (
+                    KDAAttnBackend,
+                )
+
                 runner.attn_backend = SimpleNamespace(
-                    forward_state_slots=lambda n, track_ids: forward_slots
+                    forward_state_slots=lambda n, track_ids: forward_slots,
+                    replayssm_dispatcher=GDNReplaySSMDispatcher,
+                    commit_replayssm_after_verify=KDAAttnBackend.commit_replayssm_after_verify,
                 )
                 # The row's ring unit is neither its row nor its state slot; after
                 # the forward resolved it, the row is rebound to another unit,

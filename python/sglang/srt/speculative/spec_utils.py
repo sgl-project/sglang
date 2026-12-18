@@ -1160,8 +1160,13 @@ def commit_mamba_states_after_verify(
         mamba_pool.replayssm_spec_fold or mamba_pool.replayssm_cache_base is not None
     ):
         from sglang.srt.layers.attention.hybrid_linear_attn_backend import (
+            HybridLinearAttnBackend,
             commit_ple_states_after_verify,
         )
+
+        linear_backend = model_runner.attn_backend
+        if isinstance(linear_backend, HybridLinearAttnBackend):
+            linear_backend = linear_backend.linear_attn_backend
 
         # Persistent destinations are state slots; a request-scoped ring is
         # indexed by the request units the forward resolved.
@@ -1239,10 +1244,6 @@ def commit_mamba_states_after_verify(
         and mamba_pool.replayssm_cache_base is not None
         and not mamba_pool.replayssm_is_kda
     ):
-        from sglang.kernels.ops.attention.linear.gdn_replayssm_spec_decode import (
-            commit_gdn_replayssm_after_verify,
-        )
-
         spec_state = mamba_pool.get_speculative_mamba2_params_all_layers()
         assert state_slots.request_units is not None, (
             "the GDN ring is indexed per request"
@@ -1250,7 +1251,7 @@ def commit_mamba_states_after_verify(
         replay_indices = state_slots.request_units[:bs]
         # Advance the request cursors by the accepted count (incl. the bonus
         # token), fold capacity rows into `temporal`, and roll back conv.
-        commit_gdn_replayssm_after_verify(
+        linear_backend.replayssm_dispatcher.commit_after_verify(
             spec_state=spec_state,
             write_pos=mamba_pool.replayssm_spec_write_pos,
             cache_base=mamba_pool.replayssm_cache_base,
@@ -1287,10 +1288,6 @@ def commit_mamba_states_after_verify(
         and mamba_pool.replayssm_spec_fold
         and mamba_pool.replayssm_is_kda
     ):
-        from sglang.kernels.ops.attention.linear.kda_replayssm_spec_decode import (
-            commit_kda_replayssm_after_verify,
-        )
-
         spec_state = mamba_pool.get_speculative_mamba2_params_all_layers()
         ring_indices = None
         if mamba_pool.replayssm_request_ring:
@@ -1299,7 +1296,7 @@ def commit_mamba_states_after_verify(
                 "request-scoped ring without rows"
             )
             ring_indices = state_slots.request_units[: replay_state_indices.shape[0]]
-        commit_kda_replayssm_after_verify(
+        linear_backend.commit_replayssm_after_verify(
             spec_state=spec_state,
             state_batch_indices=replay_state_indices,
             accept_lens=accept_lens,  # incl. bonus token
