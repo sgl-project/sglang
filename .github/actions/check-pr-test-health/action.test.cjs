@@ -1,21 +1,31 @@
 const assert = require('node:assert/strict');
 const fs = require('node:fs');
 const path = require('node:path');
-const { test } = require('node:test');
+const { mock, test } = require('node:test');
+const { checkPrTestHealth } = require('../../scripts/check-pr-test-health.cjs');
 
 const yaml = fs.readFileSync(path.join(__dirname, 'action.yml'), 'utf8');
-const script = yaml.split('        script: |\n')[1]
-  .split('\n').map(line => line.replace(/^          /, '')).join('\n');
 // `require` and GITHUB_WORKSPACE mirror what actions/github-script injects.
 const WORKSPACE = path.join(__dirname, '..', '..', '..');
-const run = new (Object.getPrototypeOf(async function () {}).constructor)(
-  'github', 'context', 'core', 'process', 'require', script,
-);
+const stageYaml = fs.readFileSync(path.join(WORKSPACE, '.github/workflows/_pr-test-stage.yml'), 'utf8');
+const nvidiaStep = stageYaml.split('      - name: Check PR test health (NVIDIA)\n')[1]
+  .split(/\n      - /, 1)[0];
+
+function githubScript(source, indent) {
+  const script = source.split(`${indent}script: |\n`)[1]
+    .split('\n').map(line => line.slice(indent.length + 2)).join('\n');
+  const execute = new (Object.getPrototypeOf(async function () {}).constructor)(
+    'github', 'context', 'core', 'process', 'require', script,
+  );
+  return ({ github, context, core }) => execute(github, context, core, process, require);
+}
 
 async function check({
   snapshot = [], live = [], lint = 'success', event = 'pull_request',
   failedJobNames = ['model-test'], jobs, independentTestJobPrefix = '',
   lintErrors = [], jobErrors = [], quotaWait = () => assert.fail('unexpected quota wait'),
+  maxQuotaWaitMinutes = '2', pageSizes = [], warnings = [],
+  skipPrTestHealthCheck = '', nvidiaGb300Pilot = '', run = checkPrTestHealth,
 } = {}) {
   const failures = [];
   let labelReads = 0;
@@ -40,7 +50,9 @@ async function check({
       } },
       actions: { listJobsForWorkflowRun: () => {} },
     },
-    paginate: async () => {
+    paginate: async (endpoint, params) => {
+      assert.equal(endpoint, github.rest.actions.listJobsForWorkflowRun);
+      pageSizes.push(params.per_page);
       jobReads++;
       if (jobErrors.length) throw jobErrors.shift();
       return jobs || failedJobNames.map(name => ({
@@ -49,14 +61,107 @@ async function check({
       }));
     },
   };
-  await run(github, {
+  const context = {
     eventName: event, repo: { owner: 'owner', repo: 'repo' }, sha: 'head', runId: 1,
     payload: event === 'pull_request'
       ? { pull_request: { number: 42, head: { sha: 'head' }, labels: labels(snapshot) } }
       : {},
-  }, { info: () => {}, setFailed: message => failures.push(message) },
-     { env: { GITHUB_WORKSPACE: WORKSPACE, INDEPENDENT_TEST_JOB_PREFIX: independentTestJobPrefix } }, name => name === 'node:timers/promises' ? { setTimeout: quotaWait } : require(name));
+  };
+  const core = { info: () => {}, warning: message => warnings.push(message),
+    setFailed: message => failures.push(message) };
+  const env = {
+    GITHUB_WORKSPACE: WORKSPACE, INDEPENDENT_TEST_JOB_PREFIX: independentTestJobPrefix,
+    MAX_QUOTA_WAIT_MINUTES: maxQuotaWaitMinutes, SKIP_PR_TEST_HEALTH_CHECK: skipPrTestHealthCheck,
+    NVIDIA_GB300_PILOT: nvidiaGb300Pilot,
+  };
+  const previousEnv = Object.fromEntries(Object.keys(env).map(key => [key, process.env[key]]));
+  const timer = mock.method(require('node:timers/promises'), 'setTimeout', quotaWait);
+  Object.assign(process.env, env);
+  try {
+    await run({ github, context, core });
+  } finally {
+    timer.mock.restore();
+    for (const [key, value] of Object.entries(previousEnv)) {
+      if (value === undefined) delete process.env[key];
+      else process.env[key] = value;
+    }
+  }
   return { failures, labelReads, jobReads };
+}
+
+for (const [name, run] of [
+  ['shared module', checkPrTestHealth],
+  ['composite action', githubScript(yaml, '        ')],
+  ['NVIDIA workflow step', githubScript(nvidiaStep, '          ')],
+]) {
+  const failedJobNames = ['base-c-test-2-gpu-gb300 / test (0)'];
+  const pilotName = 'NVIDIA base-c-test-4-gpu-gb300';
+  const pilotJobs = [
+    { name: pilotName, steps: [] },
+    { name: `${pilotName} / nvidia-checks`,
+      steps: [{ name: 'Validate the NVIDIA execution profile', conclusion: 'failure' }] },
+    ...['Initialize containers', 'Download native ARM64 Rust extensions',
+      'Install rootless NVIDIA dependencies', 'Run test'].map(step => ({
+      name: `${pilotName} / NVIDIA base-c-test-4-gpu-gb300 (0)`,
+      steps: [{ name: step, conclusion: 'failure' }],
+    })),
+    { name: `${pilotName} / NVIDIA base-c-test-4-gpu-gb300 (1)`,
+      steps: [{ name: 'Run test', status: 'in_progress', conclusion: null }] },
+  ].map(job => ({ ...job, status: 'completed', conclusion: 'failure' }));
+
+  test(`${name}: NVIDIA pilot setup and test failures do not stop ordinary jobs`, async () => {
+    for (const nvidiaGb300Pilot of ['', 'false']) {
+      assert.deepEqual(await check({ run, jobs: pilotJobs, nvidiaGb300Pilot }),
+        { failures: [], labelReads: 1, jobReads: 1 });
+    }
+  });
+
+  test(`${name}: NVIDIA shards retain fail-fast within the pilot`, async () => {
+    assert.deepEqual((await check({ run, jobs: pilotJobs, nvidiaGb300Pilot: 'true' })).failures,
+      [`Fail-fast: skipping — root cause job(s): ${pilotJobs.map(job => job.name).join(', ')}`]);
+    assert.deepEqual(await check({ run, jobs: pilotJobs, nvidiaGb300Pilot: 'true',
+      skipPrTestHealthCheck: 'true',
+    }), { failures: [], labelReads: 0, jobReads: 0 });
+  });
+
+  test(`${name}: pilot isolation preserves other lanes, shared builds and lint failures`, async () => {
+    const requiredNames = [
+      `${pilotName}-extra / test (0)`,
+      'NVIDIA base-c-test-4-gpu-gb3000 / test (0)',
+      'base-c-test-4-gpu-gb300 / test (0)',
+      'rust-ext-build-aarch64',
+      'sgl-router-build-aarch64',
+    ];
+    const requiredJobs = requiredNames.map(name => ({
+      name, status: 'completed', conclusion: 'failure',
+      steps: [{ name: 'Run test', conclusion: 'failure' }],
+    }));
+    assert.deepEqual((await check({ run, jobs: [...pilotJobs, ...requiredJobs] })).failures,
+      [`Fail-fast: skipping — root cause job(s): ${requiredNames.join(', ')}`]);
+    assert.deepEqual(await check({ run, jobs: pilotJobs, lint: 'failure' }),
+      { failures: ['Fail-fast: lint check failed'], labelReads: 0, jobReads: 0 });
+  });
+
+  test(`${name}: a completed earlier shard stops the next normal shard`, async () => {
+    const result = await check({ run, failedJobNames });
+    assert.deepEqual(result.failures,
+      ['Fail-fast: skipping — root cause job(s): base-c-test-2-gpu-gb300 / test (0)']);
+  });
+
+  test(`${name}: run_all_tests bypasses the health check through the environment`, async () => {
+    assert.deepEqual(await check({ run, failedJobNames,
+      skipPrTestHealthCheck: 'true', lint: 'failure',
+    }), { failures: [], labelReads: 0, jobReads: 0 });
+  });
+
+  test(`${name}: bypass labels collect sibling failures while still enforcing lint`, async () => {
+    for (const label of ['bypass-fail-fast', 'highest-priority']) {
+      assert.deepEqual(await check({ run, failedJobNames, live: [label] }),
+        { failures: [], labelReads: 1, jobReads: 0 });
+      assert.deepEqual(await check({ run, failedJobNames, live: [label], lint: 'failure' }),
+        { failures: ['Fail-fast: lint check failed'], labelReads: 0, jobReads: 0 });
+    }
+  });
 }
 
 test('a label added after the event bypasses sibling failures on rerun', async () => {
@@ -221,11 +326,63 @@ test('a jobs read retries once and still blocks on a failed job', async () => {
   assert.deepEqual(result.failures, ['Fail-fast: skipping — root cause job(s): model-test']);
 });
 
-test('another quota failure, a long reset or a permission error still fails the check', async () => {
-  const repeated = quotaError();
-  await assert.rejects(check({ lintErrors: [quotaError()], jobErrors: [repeated],
-    quotaWait: () => {} }), err => err === repeated);
-  for (const error of [quotaError(600), quotaError(100, '24'), quotaError(NaN)]) {
-    await assert.rejects(check({ lintErrors: [error] }), err => err === error);
+test('a gateway error retries the full jobs listing with smaller pages', async () => {
+  const pageSizes = [];
+  const result = await check({ jobErrors: [{ status: 502 }], pageSizes });
+  assert.deepEqual(pageSizes, [100, 30]);
+  assert.deepEqual(result.failures, ['Fail-fast: skipping — root cause job(s): model-test']);
+});
+
+test('a second gateway error fails the check', async () => {
+  const error = Object.assign(new Error('Gateway timeout'), { status: 504 });
+  const pageSizes = [];
+  await assert.rejects(check({ jobErrors: [error, error], pageSizes }), err => err === error);
+  assert.deepEqual(pageSizes, [100, 30]);
+});
+
+test('diffusion can wait for a ten-minute reset and still enforces lint', async () => {
+  const waits = [];
+  const result = await check({ lintErrors: [quotaError(603)], lint: 'failure',
+    maxQuotaWaitMinutes: '12', quotaWait: ms => waits.push(ms) });
+  assert.equal(waits.length, 1);
+  assert.ok(waits[0] >= 602_000 && waits[0] <= 604_000);
+  assert.deepEqual(result.failures, ['Fail-fast: lint check failed']);
+});
+
+const quotaSkip = /installation quota exhausted/;
+
+test('an exhausted quota past the one short wait skips the check instead of failing', async () => {
+  for (const options of [
+    { lintErrors: [quotaError(600)] },
+    { lintErrors: [quotaError(730)], maxQuotaWaitMinutes: '12' },
+    { lintErrors: [quotaError(NaN)] },
+    { lintErrors: [quotaError()], jobErrors: [quotaError()], quotaWait: () => {} },
+    { lintErrors: [Object.assign(quotaError(600), { status: 429 })] },
+  ]) {
+    const warnings = [];
+    const result = await check({ ...options, warnings });
+    assert.deepEqual(result.failures, []);
+    assert.equal(warnings.length, 1);
+    assert.match(warnings[0], quotaSkip);
+  }
+});
+
+test('a lint failure read before the quota ran out still fails', async () => {
+  const warnings = [];
+  const result = await check({ lint: 'failure', jobErrors: [quotaError(600)], warnings });
+  assert.deepEqual(result.failures, ['Fail-fast: lint check failed']);
+  assert.deepEqual(warnings, []);
+});
+
+test('a permission error or other API failure still fails the check', async () => {
+  const errors = [
+    quotaError(100, '24'),
+    Object.assign(new Error('Not found'), { status: 404 }),
+    Object.assign(new Error('Server error'), { status: 500 }),
+  ];
+  for (const error of errors) {
+    const warnings = [];
+    await assert.rejects(check({ lintErrors: [error], warnings }), err => err === error);
+    assert.deepEqual(warnings, []);
   }
 });

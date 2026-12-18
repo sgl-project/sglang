@@ -34,10 +34,7 @@ from sglang.kernels.ops.diffusion import (
 from sglang.multimodal_gen import envs
 from sglang.multimodal_gen.configs.models.dits.qwenimage import QwenImageDitConfig
 from sglang.multimodal_gen.configs.models.fsdp import is_transformer_block
-from sglang.multimodal_gen.runtime.distributed import (
-    get_local_torch_device,
-    get_tp_world_size,
-)
+from sglang.multimodal_gen.runtime.distributed import get_tp_world_size
 from sglang.multimodal_gen.runtime.distributed.communication_op import (
     tensor_model_parallel_all_gather,
 )
@@ -946,6 +943,7 @@ class QwenImageCrossAttention(nn.Module):
         # self-attention: Q/K/V are concatenated before the kernel call.
         self.attn = USPAttention(
             num_heads=self.local_num_heads,
+            global_num_heads=self.num_heads,
             head_size=self.head_dim,
             dropout_rate=0,
             softmax_scale=None,
@@ -1536,7 +1534,13 @@ class QwenImageTransformerBlock(nn.Module):
             not nunchaku_enabled
             and dim == 3072
             and capability is not None
-            and capability.major == 10
+            and (
+                capability.major == 10
+                or (
+                    current_platform.is_cuda()
+                    and (capability.major, capability.minor) == (12, 0)
+                )
+            )
         ):
             img_fc1 = self.img_mlp.net[0].proj
             txt_fc1 = self.txt_mlp.net[0].proj
@@ -1687,6 +1691,12 @@ class QwenImageTransformerBlock(nn.Module):
 
         shift, scale, gate = mod_params.chunk(3, dim=-1)
         fc1 = mlp.net[0].proj
+        if x_bias is None and (
+            type(fc1) not in (ColumnParallelLinear, ReplicatedLinear)
+            or not isinstance(fc1.quant_method, ModelOptFp4LinearMethod)
+            or fc1.quant_method.quant_config.dynamic_input_scale
+        ):
+            return None
         result = try_fused_scale_residual_norm_scale_shift_nvfp4(
             residual,
             x,
@@ -2338,10 +2348,6 @@ class QwenImageTransformer2DModel(CachableDiT, LayerwiseOffloadableModuleMixin):
             prefix="proj_out",
         )
 
-        self.timestep_zero = torch.zeros(
-            (1,), dtype=torch.int, device=get_local_torch_device()
-        )
-
         self.layer_names = ["transformer_blocks"]
 
     def post_load_weights(self) -> None:
@@ -2450,7 +2456,7 @@ class QwenImageTransformer2DModel(CachableDiT, LayerwiseOffloadableModuleMixin):
         timestep = (timestep / 1000).to(hidden_states.dtype)
 
         if self.zero_cond_t:
-            timestep = torch.cat([timestep, self.timestep_zero], dim=0)
+            timestep = torch.cat([timestep, torch.zeros_like(timestep)], dim=0)
             device = timestep.device
             modulate_index = self.build_modulate_index(to_hashable(img_shapes), device)
         else:

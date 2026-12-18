@@ -35,7 +35,7 @@ from sglang.test.unified_allocator_fixtures import setup_allocator_context
 # keep it to this module's tests so later tests in the process see none.
 _kit._parallel_override.__exit__(None, None, None)
 
-register_cuda_ci(est_time=20, stage="base-b", runner_config="4-gpu-b200")
+register_cuda_ci(est_time=16, stage="base-b", runner_config="4-gpu-b200")
 
 _HEADS, _KV_HEADS, _HEAD_DIM = 4, 2, 64
 _DTYPE = torch.bfloat16
@@ -66,6 +66,7 @@ def _storage():
             state_slots=0,
             max_running_requests=4,
             context_len=_CONTEXT,
+            req_to_token_row_width=_CONTEXT,
             alignment=_PAGE,
         ),
     )
@@ -76,7 +77,6 @@ def _storage():
         enable_memory_saver=False,
         need_sort=False,
         max_num_reqs=4,
-        model_context_len=_CONTEXT,
         lazy_compaction=True,
     )
     return build_kv_storage(plan, sized, ctx)
