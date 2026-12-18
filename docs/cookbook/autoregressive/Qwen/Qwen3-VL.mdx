@@ -41,9 +41,10 @@ The Qwen3-VL series offers models in various sizes and architectures, optimized 
 
 **Interactive Command Generator**: Use the configuration selector below to automatically generate the appropriate deployment command for your hardware platform, model size, quantization method, and thinking capabilities.
 
-import { Qwen3VLDeployment } from "/src/snippets/autoregressive/qwen3-vl-deployment.jsx";
+import { Deployment } from "/src/snippets/_deployment.jsx";
+import { config } from "/src/snippets/configs/Qwen/qwen3-vl.jsx";
 
-<Qwen3VLDeployment />
+<Deployment config={config} />
 
 ### 3.2 Configuration Tips
 
