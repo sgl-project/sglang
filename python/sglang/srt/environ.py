@@ -1480,6 +1480,13 @@ class Envs:
     # DCP extend on NPU: above this many new tokens the prefix KV is gathered
     # whatever the bytes say, as the query path's fp32 merge grows with them.
     SGLANG_NPU_DCP_EXTEND_QUERY_GATHER_MAX_TOKENS = EnvInt(4096)
+    # Largest aggregate output of one NPU attention-TP AllGather. Larger tensors
+    # are gathered in row chunks. <= 0 disables the bound.
+    SGLANG_NPU_ATTN_TP_ALLGATHER_MAX_BYTES = EnvInt(192 * 1024 * 1024)
+    # Largest aggregate input of one NPU TP ReduceScatter (the MLP boundary and
+    # attention-TP combines). Larger tensors are reduced in row chunks. <= 0
+    # disables the bound.
+    SGLANG_NPU_TP_REDUCESCATTER_MAX_BYTES = EnvInt(192 * 1024 * 1024)
     # Enable int4x2 weights loading
     SGLANG_NPU_W4A4_NEW_PACKING = EnvBool(False)
     SGLANG_NPU_A5_MEGAMOE_WORKSPACE_GIB = EnvInt(0)
