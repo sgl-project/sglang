@@ -1060,18 +1060,17 @@ def get_instance_memory_status(cgroup_file: str) -> Optional[int]:
 
 
 def get_free_cpu_memory() -> int:
-    free_cpu_memory = psutil.virtual_memory().available
-    instance_max_cpu_memory = get_instance_memory_status("/sys/fs/cgroup/memory.max")
-    instance_current_cpu_memory = get_instance_memory_status(
-        "/sys/fs/cgroup/memory.current"
-    )
-    if instance_max_cpu_memory is not None and instance_current_cpu_memory is not None:
-        instance_free_cpu_memory = max(
-            0, instance_max_cpu_memory - instance_current_cpu_memory
-        )
-        free_cpu_memory = min(free_cpu_memory, instance_free_cpu_memory)
+    from sglang.srt.mem_cache.host_memory import host_memory_headroom_bytes
 
-    return free_cpu_memory
+    try:
+        return host_memory_headroom_bytes()
+    except (OSError, RuntimeError, ValueError) as exc:
+        logger.debug(
+            "Cannot determine cgroup memory headroom (%s); falling back to "
+            "host available memory.",
+            exc,
+        )
+        return psutil.virtual_memory().available
 
 
 def get_mlu_memory_capacity():
@@ -1089,9 +1088,19 @@ def get_cpu_memory_capacity():
             "You need to set proper --max-total-tokens to avoid the out-of-memory error."
         )
         return None
+    from sglang.srt.mem_cache.host_memory import cgroup_memory_limit_bytes
+
     n_node = len(get_cpu_ids_by_node()) or 1
     total_cpu_memory = psutil.virtual_memory().total
-    instance_max_cpu_memory = get_instance_memory_status("/sys/fs/cgroup/memory.max")
+    try:
+        instance_max_cpu_memory = cgroup_memory_limit_bytes()
+    except (OSError, RuntimeError, ValueError) as exc:
+        logger.debug(
+            "Cannot determine cgroup memory limit (%s); falling back to "
+            "host total memory.",
+            exc,
+        )
+        instance_max_cpu_memory = None
     if instance_max_cpu_memory is not None:
         total_cpu_memory = min(total_cpu_memory, instance_max_cpu_memory)
     per_node_mem = total_cpu_memory / n_node
