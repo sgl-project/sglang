@@ -110,3 +110,8 @@ class CudaSRTPlatform(CudaDeviceMixin, SRTPlatform):
         hicache_device_kernels=True,
         supports_pynccl=True,
     )
+
+    def get_weight_update_handlers(self):
+        from sglang.srt.weight_sync.nccl_m2n import receive_nccl_m2n
+
+        return {"nccl_m2n": receive_nccl_m2n}
