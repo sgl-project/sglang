@@ -107,7 +107,8 @@ def _has_forward_hooks(*modules):
 
 class RoutedOutput(NamedTuple):
     """Expert rows in routing order, all-reduced; combined by the consumer.
-    top_k 0: rows are already combined per token (src2dst None)."""
+    top_k 0: rows are already combined per token (src2dst None). The AITER path's
+    PendingRows (inkling2_moe_aiter) are not yet all-reduced: the consumer runs it."""
 
     rows: torch.Tensor
     src2dst: torch.Tensor | None

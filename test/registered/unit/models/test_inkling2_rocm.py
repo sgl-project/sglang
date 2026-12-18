@@ -745,7 +745,9 @@ def test_aiter_ep_reduce_keeps_the_fake_quantized_paths_dtypes(monkeypatch, toke
 
     assert BF16_COMBINE_MIN_TOKENS == 512
     seen = []
-    group = SimpleNamespace(all_reduce=lambda t: seen.append(t.dtype) or t)
+    group = SimpleNamespace(
+        ca_comm=None, all_reduce=lambda t: seen.append(t.dtype) or t
+    )
     monkeypatch.setattr(
         inkling2_moe_aiter, "get_parallel", lambda: SimpleNamespace(moe_ep_group=group)
     )

@@ -10,7 +10,10 @@ decode batches, by the fused front (inkling2_aiter_front), so the numerics diffe
 inkling2_moe_hip. Every EP rank runs all tokens on its own experts (expert_mask, or ids shifted to them on AITER's
 EMSORT stack kernel) and the outputs are all-reduced over EP in the dtypes of that path, FP32 up to
 BF16_COMBINE_MIN_TOKENS tokens and bf16 above; AITER's stage 2 already writes bf16, so the FP32 sum only avoids
-rounding between ranks' partial sums.
+rounding between ranks' partial sums. Where AITER's custom all-reduce sums bf16 rows into FP32 itself
+(custom_all_reduce(..., out_dtype=torch.float32)), the FP32 path skips the cast; decode batches of SCONV_AR_ROWS rows
+leave the all-reduce to the layer's routed epilogue, which runs it and the short convolution in one launch where
+AITER has that op (sconv_all_reduce); the layer loads that op's module at load (_load_fused_op).
 
 The experts take this path wherever it applies (applies()); the checkpoint then loads in its natural layout (no MFMA
 reorder), since the requantization reads it. A reload stages every expert tensor in checkpoint layout and
@@ -299,6 +302,7 @@ def prepare(experts):
     )  # fmt: skip
     front = _front_state(experts, layout)
     stk = _stk_state(experts, layout)
+    _load_fused_op(experts)
     for name, (weight, scales) in converted.items():
         getattr(experts, name + "_weight").data.copy_(weight)
         scale = getattr(experts, name + "_scale")
@@ -492,15 +496,216 @@ def uses_fused_front(experts, gate, x) -> bool:
     )
 
 
+@functools.cache
+def _sums_into_fp32(ca_type) -> bool:
+    """Whether the custom all-reduce class sums bf16 inputs into FP32 (custom_all_reduce's out_dtype)."""
+    return _takes(ca_type.custom_all_reduce, ("out_dtype",))
+
+
+def _fp32_comm(group, rows):
+    """The custom all-reduce that group.all_reduce(rows.float()) reaches, where it takes the bf16 rows into FP32
+    itself; else None. The group's own choice of backend decides, on FP32 rows of the same shape. Its FP32 sums add
+    the ranks' rows in rank order, as its kernels do for the cast rows, so the result has the same bits. Under
+    torch.compile, today's path stays; it is checked before the cached call, which Dynamo would trace."""
+    if rows.dtype != torch.bfloat16 or torch.compiler.is_compiling():
+        return None
+    ca = group.ca_comm
+    if ca is None or not _sums_into_fp32(type(ca)):
+        return None
+    sums = torch.empty(rows.shape, dtype=torch.float32, device="meta")
+    if (
+        group._can_use_flashinfer_allreduce(sums)
+        or group._resolve_outplace_all_reduce_method(sums) != "ca"
+    ):
+        return None
+    return ca
+
+
+def _all_reduce_fp32(group, rows):
+    """group.all_reduce(rows.float()), in one launch where the custom all-reduce takes bf16 rows into FP32."""
+    ca = _fp32_comm(group, rows)
+    sums = None if ca is None else ca.custom_all_reduce(rows, out_dtype=torch.float32)
+    return sums if sums is not None else group.all_reduce(rows.float())
+
+
+# Decode batches of these row counts leave the EP all-reduce to the layer's routed epilogue
+# (inkling2_sconv.ShortConvolution.routed_decode_epilogue), which runs it and the short convolution in one launch
+# where AITER has that op (sconv_all_reduce): the row counts that op was timed at, at EP 8.
+SCONV_AR_ROWS = (33, 64)
+
+
+@functools.cache
+def _fused_ar_short_conv():
+    """AITER's fused all-reduce and short-convolution decode step, or None."""
+    try:
+        from aiter.ops.custom_all_reduce import launch_fused_allreduce_short_conv
+    except ImportError:
+        return None
+    return launch_fused_allreduce_short_conv
+
+
+def _fused_comm(group, rows):
+    """The custom all-reduce of _fp32_comm where AITER's fused op also takes rows: [rows, dim] bf16 in whole packs of
+    4 elements, an equal number of packs per rank, 2, 4 or 8 ranks; else None. The op leaves the size window to its
+    caller: _fp32_comm checks it."""
+    ca = _fp32_comm(group, rows)
+    if ca is None or _fused_ar_short_conv() is None:
+        return None
+    if (
+        rows.dim() != 2
+        or not rows.is_contiguous()
+        or rows.shape[1] % 4
+        or ca.world_size not in (2, 4, 8)
+        or (rows.numel() // 4) % ca.world_size
+    ):
+        return None
+    return ca
+
+
+def _load_fused_op(experts):
+    """Where AITER's fused op applies to the layer's decode batches (_fused_comm at a row count of SCONV_AR_ROWS),
+    builds or imports its module now: sconv_all_reduce does not launch in the warm-up before a CUDA graph capture, so
+    its first call would load the module inside the capture. A call with no rows loads the module and checks the
+    operands, then returns before any launch or exchange with the other ranks."""
+    if experts.ep_size == 1:
+        return
+    group = get_parallel().moe_ep_group
+    hidden, device = experts.w2_weight.shape[1], experts.w2_weight.device
+    for tokens in range(SCONV_AR_ROWS[0], SCONV_AR_ROWS[1] + 1):
+        rows = torch.empty(tokens, hidden, dtype=torch.bfloat16, device="meta")
+        ca = _fused_comm(group, rows)
+        if ca is not None:
+            break
+    else:
+        return
+
+    def empty(*shape, dtype=torch.bfloat16):
+        return torch.empty(*shape, dtype=dtype, device=device)
+
+    _fused_ar_short_conv()(
+        ca._ptr, empty(0, hidden), empty(0, hidden), empty(hidden, 4), empty(1, 3, hidden),
+        empty(0, dtype=torch.int64), empty(0, dtype=torch.bool), 1.0,
+    )  # fmt: skip
+
+
+class PendingRows(RoutedOutput):
+    """Combined bf16 rows (top_k 0) whose EP all-reduce _reduce left to the routed decode epilogue."""
+
+    __slots__ = ()
+    pending_reduce = True
+
+
 def _reduce(experts, out, tokens, combine, dtype):
     if experts.ep_size > 1:
+        group = get_parallel().moe_ep_group
         # The fake-quantized path's dtypes: FP32 sums for small batches, bf16 above (stage 2 writes bf16)
         if tokens <= BF16_COMBINE_MIN_TOKENS:
-            out = out.float()
-        out = get_parallel().moe_ep_group.all_reduce(out)
+            if (
+                not combine
+                and SCONV_AR_ROWS[0] <= tokens <= SCONV_AR_ROWS[1]
+                and _fused_comm(group, out) is not None
+            ):
+                return PendingRows(out, None, 0)
+            out = _all_reduce_fp32(group, out)
+        else:
+            out = group.all_reduce(out)
     if not combine:
         return RoutedOutput(out, None, 0)
     return out.to(dtype)
+
+
+def reduce_pending(rows):
+    """The EP all-reduce _reduce left to the epilogue for PendingRows rows: the combined FP32 rows it would have
+    returned."""
+    return RoutedOutput(
+        _all_reduce_fp32(get_parallel().moe_ep_group, rows.rows), None, 0
+    )
+
+
+def _fused_operands(
+    x, weight, cache, metadata, attention, partial, track_mask, track_indices
+) -> bool:
+    """Whether AITER's fused op takes these operands (it raises on others): attention and partial [rows, dim] of one
+    dtype, bf16 or FP32, contiguous and 16 B aligned; the taps [dim, 4], contiguous, and the cache [slots, 3, dim],
+    bf16 or FP32, 16 B aligned, the cache with unit column stride and its other strides multiples of 4; an int64 slot
+    and a bool flag per row, and the same for tracked rows."""
+    rows, dim = x.shape
+    io = attention.dtype
+    floats = (torch.bfloat16, torch.float32)
+
+    def block(t):
+        return (
+            t.dtype == io
+            and t.shape == x.shape
+            and t.is_contiguous()
+            and t.data_ptr() % 16 == 0
+        )
+
+    def per_row(t, dtype):
+        return t.dtype == dtype and t.is_contiguous() and t.numel() >= rows
+
+    return (
+        io in floats
+        and block(attention)
+        and (partial is None or block(partial))
+        and weight.dtype in floats
+        and weight.shape == (dim, 4)
+        and weight.is_contiguous()
+        and weight.data_ptr() % 16 == 0
+        and cache.dtype in floats
+        and cache.shape[1:] == (3, dim)
+        and cache.stride(2) == 1
+        and cache.stride(0) % 4 == 0
+        and cache.stride(1) % 4 == 0
+        and cache.data_ptr() % 16 == 0
+        and per_row(metadata["safe_idx"], torch.int64)
+        and per_row(metadata["cache_mask"], torch.bool)
+        and (track_mask is None) == (track_indices is None)
+        and (
+            track_mask is None
+            or (per_row(track_mask, torch.bool) and per_row(track_indices, torch.int64))
+        )
+    )
+
+
+@functools.cache
+def _note(msg):
+    logger.info(msg)
+
+
+def sconv_all_reduce(
+    rows, weight, cache, metadata, attention, partial, track_mask, track_indices
+):
+    """routed_sconv_epilogue on reduce_pending(rows) in one launch of AITER's fused all-reduce and short-convolution
+    decode step: the same output and conv-cache update, bit for bit. None where it does not apply, and in the warm-up
+    before a CUDA graph capture, where AITER's 1- and 2-stage all-reduce does not launch either; the caller then runs
+    the FP32 sums and the epilogue apart."""
+    x = rows.rows
+    ca = _fused_comm(get_parallel().moe_ep_group, x)
+    if ca is None:
+        return None
+    if not _fused_operands(
+        x, weight, cache, metadata, attention, partial, track_mask, track_indices
+    ):
+        _note(
+            "Inkling2 MoE: the fused all-reduce and short convolution declined the operands; they run apart"
+        )
+        return None
+    if ca._IS_CAPTURING:
+        if not torch.cuda.is_current_stream_capturing():
+            return None
+        registered = ca._capture_registered(x)
+    else:
+        registered = False
+    pool = ca._pool["input"]
+    _note(
+        "Inkling2 MoE: the EP all-reduce of decode batches runs the short convolution in the same launch"
+    )
+    return _fused_ar_short_conv()(
+        ca._ptr, x, attention, weight, cache, metadata["safe_idx"], metadata["cache_mask"],
+        (weight.shape[1] + 1) ** -0.5, partial=partial, track_mask=track_mask, track_indices=track_indices,
+        reg_ptr=0 if registered else pool.data_ptr, reg_bytes=0 if registered else pool.max_size,
+    )  # fmt: skip
 
 
 def _forward_flydsl_decode(experts, gate, x, combine):
@@ -628,7 +833,8 @@ def _stk_state(experts, layout):
 
 
 def forward(experts, x, weights, ids, combine, *, quantized=None, reduce=True):
-    """All tokens' expert output, reduced over EP; combine=False wraps it as combined rows (top_k 0).
+    """All tokens' expert output, reduced over EP; combine=False wraps it as combined rows (top_k 0), or as
+    PendingRows, whose EP all-reduce the routed decode epilogue runs (_reduce).
     quantized=(q, scale) from quantize_input replaces x (then None): q (T, H / 2) fp4x2 or (T, H) fp8, scale
     (T, H / 32) e8m0, rows unsorted; AITER then only sorts the scales. reduce=False returns this rank's bf16
     partial sums unreduced, for a caller that reduce-scatters them. Rows of STK_TOKENS tokens run AITER's EMSORT

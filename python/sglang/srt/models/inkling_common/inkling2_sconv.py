@@ -190,6 +190,27 @@ class ShortConvolution(InklingShortConvolution):
         assert not self.is_dynamic
         meta = self._conv_state(forward_batch)
         verify = forward_batch.forward_mode.is_target_verify()
+        track_mask = None if verify else forward_batch.mamba_track_mask
+        track_indices = None if verify else meta.track_cache_indices
+        if getattr(routed, "pending_reduce", False):
+            # The EP all-reduce has not run (inkling2_moe_aiter._reduce): in decode, run it and the convolution in
+            # one launch where AITER's fused op applies, else apart.
+            from sglang.srt.models.inkling_common import inkling2_moe_aiter
+
+            if not verify:
+                out = inkling2_moe_aiter.sconv_all_reduce(
+                    routed,
+                    self._weight_2d(),
+                    self._sconv_cache(),
+                    meta.precomputed,
+                    attention,
+                    partial,
+                    track_mask,
+                    track_indices,
+                )
+                if out is not None:
+                    return out
+            routed = inkling2_moe_aiter.reduce_pending(routed)
         return routed_sconv_epilogue(
             routed.rows,
             routed.src2dst,
@@ -199,8 +220,8 @@ class ShortConvolution(InklingShortConvolution):
             meta.precomputed,
             attention,
             partial,
-            track_mask=None if verify else forward_batch.mamba_track_mask,
-            track_indices=None if verify else meta.track_cache_indices,
+            track_mask=track_mask,
+            track_indices=track_indices,
             window=self._intermediate_window() if verify else None,
             window_rows=self.verify_scratch_rows(forward_batch) if verify else None,
             round_bf16=routed.rows.dtype == torch.float32,
