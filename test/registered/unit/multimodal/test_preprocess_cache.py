@@ -492,6 +492,62 @@ class TestMultimodalPreprocessCache(unittest.TestCase):
         cache.complete_miss(miss, "full")
         self.assertEqual(cache.get("k"), "full")
 
+    def test_note_seen_and_lookup_ignore_stale_generation_after_clear(self):
+        cache = MultimodalPreprocessCache[str, str](
+            max_size_bytes=1024, admission="reuse"
+        )
+        (first,) = cache.lookup_or_claim_many(["a"], record_seen=True)
+        self.assertFalse(first.seen_before)
+        self.assertEqual(cache.stats()["seen"], 1)
+
+        cache.clear()
+        self.assertEqual(cache.stats()["seen"], 0)
+        # Stale generation must neither write _seen nor report seen_before.
+        self.assertFalse(cache.note_seen("a", generation=first.generation))
+        self.assertEqual(cache.stats()["seen"], 0)
+
+        (after_clear,) = cache.lookup_or_claim_many(["a"], record_seen=True)
+        self.assertFalse(after_clear.seen_before)
+        self.assertEqual(cache.stats()["seen"], 1)
+
+    def test_put_drops_evicted_and_replaced_entries_before_heap_trim(self):
+        import weakref
+
+        class _Payload:
+            pass
+
+        chunk = 160 * 1024 * 1024
+        cache = MultimodalPreprocessCache[str, _Payload](
+            max_size_bytes=chunk, max_entries=4
+        )
+        evicted_obj = _Payload()
+        evicted_ref = weakref.ref(evicted_obj)
+        self.assertTrue(cache.put("a", evicted_obj, size_bytes=chunk))
+        del evicted_obj
+
+        dead_at_trim = []
+
+        def check_dead(*, blocking):
+            dead_at_trim.append((blocking, evicted_ref() is None))
+
+        with patch.object(cache_module, "_trim_host_heap", side_effect=check_dead):
+            replacement_obj = _Payload()
+            self.assertTrue(cache.put("b", replacement_obj, size_bytes=chunk))
+            self.assertEqual(dead_at_trim, [(False, True)])
+
+            replaced_ref = weakref.ref(replacement_obj)
+            del replacement_obj
+            dead_at_trim.clear()
+            with patch.object(
+                cache_module,
+                "_trim_host_heap",
+                side_effect=lambda *, blocking: dead_at_trim.append(
+                    (blocking, replaced_ref() is None)
+                ),
+            ):
+                self.assertTrue(cache.put("b", _Payload(), size_bytes=chunk))
+                self.assertEqual(dead_at_trim, [(False, True)])
+
 
 if __name__ == "__main__":
     unittest.main()

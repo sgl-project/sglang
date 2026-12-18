@@ -283,9 +283,7 @@ class DeepseekV41ImageProcessor(MediaArtifactCacheMixin, BaseMultimodalProcessor
         self.validate_mm_data(image_data)
         artifacts = await self.prepare_media_artifacts(
             image_data,
-            content_hashes=(
-                None if request_obj is None else request_obj.mm_content_hashes
-            ),
+            content_hashes=getattr(request_obj, "mm_content_hashes", None),
         )
         artifact_iter = iter(artifacts)
         tokens, items = [], []

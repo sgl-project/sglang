@@ -392,6 +392,33 @@ class TestDeepseekV41ImageProcessor(CustomTestCase):
         self.assertEqual(len(seen_patches), 2)
         self.assertTrue(torch.equal(seen_patches[0], seen_patches[1]))
 
+    def test_cached_processing_accepts_embedding_request_without_mm_content_hashes(
+        self,
+    ):
+        from sglang.srt.managers.io_struct import EmbeddingReqInput
+
+        args = ServerArgs(
+            model_path="dummy",
+            image_processor_backend="pil",
+            mm_process_config={},
+            mm_preprocess_cache_size_mb=64,
+            mm_preprocess_cache_admission="all",
+        )
+        publish(args, role="tokenizer")
+        values = dict(vars(self.config))
+        config = SimpleNamespace(**values, to_dict=lambda: values)
+        cached = DeepseekV41ImageProcessor(config, args, self.tokenizer, "default")
+        self.addCleanup(cached.shutdown)
+
+        ids, images = self._prompt([_image("wide")])
+        embedding_req = EmbeddingReqInput(input_ids=ids, image_data=images)
+        self.assertFalse(hasattr(embedding_req, "mm_content_hashes"))
+        output = asyncio.run(
+            cached.process_mm_data_async(images, ids, request_obj=embedding_req)
+        )
+        self.assertEqual(len(output.mm_items), 1)
+        self.assertEqual(output.mm_items[0].feature.dtype, torch.uint8)
+
     def test_empty_tokenized_prompt_rejects_images_before_loading(self):
         images = [ImageData(url=_png("wide"))]
         with self.assertRaisesRegex(

@@ -579,20 +579,21 @@ class MediaArtifactCacheMixin:
         probes took, so requests waiting on them claim the inputs again.
         """
         claims = _RequestClaims(self.mm_preprocess_cache)
-        futures = {
-            index: self.io_executor.submit(
-                self._probe_media,
-                index=index,
-                source=media_data[index],
-                modality=modality,
-                caller_hash=content_hashes[index],
-                allow_featureless=featureless_hit_mask[index],
-                claims=claims,
-            )
-            for index in indices
-        }
-        group = list(futures.values())
+        futures: dict[int, Future[_MediaProbe]] = {}
+        group: list[Future[_MediaProbe]] = []
         try:
+            for index in indices:
+                future = self.io_executor.submit(
+                    self._probe_media,
+                    index=index,
+                    source=media_data[index],
+                    modality=modality,
+                    caller_hash=content_hashes[index],
+                    allow_featureless=featureless_hit_mask[index],
+                    claims=claims,
+                )
+                futures[index] = future
+                group.append(future)
             await wait_for_all(group)
             for future in group:
                 if future.done() and not future.cancelled() and future.exception():
@@ -635,8 +636,9 @@ class MediaArtifactCacheMixin:
                 and value.content_digest == snapshot.content_digest
             )
 
-        # look up, validate usability, evict an unusable entry, and claim a miss
-        # under one lock so a concurrent insert cannot be dropped by a stale pop
+        # look up, validate usability, evict an unusable entry, record admission
+        # history, and claim a miss under one lock so concurrent inserts and
+        # flushes cannot race with stale pops or stale seen-key updates
         cache = self.mm_preprocess_cache
         (result,) = cache.lookup_or_claim_many(
             [key],
@@ -644,6 +646,7 @@ class MediaArtifactCacheMixin:
                 _matches_identity(artifact)
                 and self.artifact_usable(artifact, allow_featureless=allow_featureless)
             ),
+            record_seen=True,
         )
         if isinstance(result, CacheLookup):
             self.validate_artifact(
@@ -660,7 +663,7 @@ class MediaArtifactCacheMixin:
             else None
         )
         # a featureless entry was admitted before, so its full form stays too
-        seen_before = cache.note_seen(key) or previous is not None
+        seen_before = result.seen_before or previous is not None
         media = None
         if registered:
             try:
@@ -697,10 +700,8 @@ class MediaArtifactCacheMixin:
             for probe in probes.values()
             if not probe.hit and not probe.owns_claim
         }
-        pending_keys, abandoned_generation = await self._wait_for_claims(
-            joined, resolved_by_key
-        )
-        if not pending_keys:
+        pending_generations = await self._wait_for_claims(joined, resolved_by_key)
+        if not pending_generations:
             return
         probes_by_key = {probe.key: probe for probe in probes.values()}
         # A full artifact serves every repeat of a key; a featureless one only
@@ -711,11 +712,10 @@ class MediaArtifactCacheMixin:
                 probe.key, True
             ) and bool(featureless_hit_mask[index])
         for attempt in range(1, _MISS_CLAIM_ATTEMPTS + 1):
-            if not pending_keys:
+            if not pending_generations:
                 break
-            pending_keys, abandoned_generation = await self._claim_and_resolve_misses(
-                pending_keys,
-                abandoned_generation=abandoned_generation,
+            pending_generations = await self._claim_and_resolve_misses(
+                pending_generations,
                 join=attempt < _MISS_CLAIM_ATTEMPTS,
                 probes_by_key=probes_by_key,
                 featureless_by_key=featureless_by_key,
@@ -727,64 +727,68 @@ class MediaArtifactCacheMixin:
         self,
         claims: Mapping[str, CacheMiss[str, MediaArtifact]],
         resolved_by_key: dict[str, MediaArtifact],
-    ) -> tuple[list[str], Optional[int]]:
+    ) -> dict[str, int]:
         """Wait for claims other requests own.
 
-        Returns the keys whose owner gave up because another input failed, and
-        the cache generation of their claims.
+        Returns each abandoned key mapped to the cache generation of its claim.
         """
-        abandoned_keys: list[str] = []
-        abandoned_generation: Optional[int] = None
+        abandoned_generations: dict[str, int] = {}
         for key, miss in claims.items():
             try:
                 resolved_by_key[key] = await self.mm_preprocess_cache.wait_for_miss(
                     miss
                 )
             except MissAbandoned:
-                abandoned_keys.append(key)
-                abandoned_generation = miss.generation
-        return abandoned_keys, abandoned_generation
+                abandoned_generations[key] = miss.generation
+        return abandoned_generations
 
     async def _claim_and_resolve_misses(
         self,
-        keys: Sequence[str],
+        abandoned_generations: Mapping[str, int],
         *,
-        abandoned_generation: Optional[int],
         join: bool,
         probes_by_key: Mapping[str, _MediaProbe],
         featureless_by_key: Mapping[str, bool],
         resolved_by_key: dict[str, MediaArtifact],
         modality: Modality,
-    ) -> tuple[list[str], Optional[int]]:
+    ) -> dict[str, int]:
         """Claim again the misses another request abandoned, and resolve them.
 
-        With ``join=False`` this request computes every miss itself, so it
-        waits on no other request.
+        Keys are grouped by their abandoned generation so a flush between two
+        joined claims still blocks only the pre-flush key from repopulating the
+        cache. With ``join=False`` this request computes every miss itself.
         """
         cache = self.mm_preprocess_cache
-        cache_results = cache.lookup_or_claim_many(
-            list(keys),
-            predicate=lambda key, artifact: self.artifact_usable(
-                artifact, allow_featureless=featureless_by_key[key]
-            ),
-            abandoned_generation=abandoned_generation,
-            join=join,
-        )
+        keys_by_generation: dict[int, list[str]] = {}
+        for key, generation in abandoned_generations.items():
+            keys_by_generation.setdefault(generation, []).append(key)
+
         claimed = []
         joined = {}
-        for key, result in zip(keys, cache_results):
-            if isinstance(result, CacheLookup):
-                resolved_by_key[key] = result.value
-            elif result.should_compute:
-                claimed.append(
-                    _ClaimedMiss(
-                        miss=result,
-                        snapshot=probes_by_key[key].snapshot,
-                        retain=cache.admits(seen_before=True, request_seen_any=True),
+        for generation, gen_keys in keys_by_generation.items():
+            cache_results = cache.lookup_or_claim_many(
+                gen_keys,
+                predicate=lambda key, artifact: self.artifact_usable(
+                    artifact, allow_featureless=featureless_by_key[key]
+                ),
+                abandoned_generation=generation,
+                join=join,
+            )
+            for key, result in zip(gen_keys, cache_results):
+                if isinstance(result, CacheLookup):
+                    resolved_by_key[key] = result.value
+                elif result.should_compute:
+                    claimed.append(
+                        _ClaimedMiss(
+                            miss=result,
+                            snapshot=probes_by_key[key].snapshot,
+                            retain=cache.admits(
+                                seen_before=True, request_seen_any=True
+                            ),
+                        )
                     )
-                )
-            else:
-                joined[key] = result
+                else:
+                    joined[key] = result
         if claimed:
             await self._compute_shared_misses(claimed, resolved_by_key, modality)
         return await self._wait_for_claims(joined, resolved_by_key)
@@ -814,19 +818,25 @@ class MediaArtifactCacheMixin:
             content_hashes, len(media_data), modality
         )
 
-        load_futures = [
-            self.io_executor.submit(
-                self._snapshot_and_decode,
-                index=index,
-                source=source,
-                modality=modality,
-                caller_hash=caller_hash,
-            )
+        load_futures: list[Future] = []
+        try:
             for index, (source, caller_hash) in enumerate(
                 zip(media_data, content_hashes)
-            )
-        ]
-        await wait_for_all(load_futures)
+            ):
+                load_futures.append(
+                    self.io_executor.submit(
+                        self._snapshot_and_decode,
+                        index=index,
+                        source=source,
+                        modality=modality,
+                        caller_hash=caller_hash,
+                    )
+                )
+            await wait_for_all(load_futures)
+        except BaseException:
+            for future in load_futures:
+                future.cancel()
+            raise
         entries = []
         for source, future in zip(media_data, load_futures):
             snapshot, media = await worker_result(future, load_futures)
