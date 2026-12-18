@@ -4,9 +4,12 @@ Selects the same top-k block set as fast_topk.
 
 On Rubin TEP, rows <= 12 take qsa_topk_fast instead, one launch with two cluster barriers and no token output;
 the same ids in the same columns (ties to the higher block, -1 padded)."""
+import logging
+
 import torch
 
 from sglang.kernels.ops.trtllm_cute import qsa_topk_expand_cluster as _kernel
+from sglang.srt.environ import envs
 from sglang.srt.layers.dp_attention import is_sm107_tep
 
 # Rows of at most this many blocks take a launch compiled for a view this wide; longer rows the
@@ -14,6 +17,10 @@ from sglang.srt.layers.dp_attention import is_sm107_tep
 _SPLIT_WIDTH = 32768
 #: qsa_topk_fast build bits: 2 = bulk cluster exchange, 4 = one-warp narrows.
 _TOPK1_OPT = 2
+#: SGLANG_SBI1R (Rubin TEP default): the SBI kernel with the one-round selection (qsa_topk_sbi1r); same ids.
+_SBI1R = envs.SGLANG_SBI1R.get()
+_SBI1R_LOGGED: set = set()
+logger = logging.getLogger(__name__)
 
 
 def _topk1(logits, lens, k):
@@ -23,7 +30,17 @@ def _topk1(logits, lens, k):
         return None
     n = lens if lens.dtype == torch.int32 else lens.to(torch.int32)
     out = torch.empty(logits.shape[0], k, dtype=torch.int32, device=logits.device)
-    _fast.launch(logits, n, out, opt=_TOPK1_OPT)
+    if _SBI1R:
+        from sglang.kernels.ops.trtllm_cute import qsa_topk_sbi1r
+
+        qsa_topk_sbi1r.launch(logits, n, out)
+        tag = (logits.shape, torch.cuda.is_current_stream_capturing())
+        if tag not in _SBI1R_LOGGED:
+            _SBI1R_LOGGED.add(tag)
+            logger.info("SGLANG_SBI1R_ENGAGED rows=%d width=%d k=%d capturing=%d", logits.shape[0], logits.shape[1], k,
+                        int(tag[1]))
+    else:
+        _fast.launch(logits, n, out, opt=_TOPK1_OPT)
     return out
 
 
