@@ -1169,6 +1169,11 @@ class FusedMoEWithLoRA(BaseLayerWithLoRA):
                 base_layer, runner_backend
             )
 
+    def reserve_lora_stage_slab(self, **kwargs) -> None:
+        """MoeLoraRunner.reserve_stage_slab; other runners keep no stage slab."""
+        if self._lora_runner_backend.is_lora():
+            self._moe_lora_runner.reserve_stage_slab(**kwargs)
+
     def set_lora_info(
         self,
         gate_up_lora_a_weights: torch.Tensor,
@@ -1259,7 +1264,7 @@ class FusedMoEWithLoRA(BaseLayerWithLoRA):
         return self._moe_lora_runner.run_base_only(
             dispatch_output,
             is_prefill=batch_info is not None and batch_info.is_prefill,
-            use_cuda_graph=batch_info is not None and batch_info.use_cuda_graph,
+            use_cuda_graph=batch_info is not None and batch_info.use_graph_workspace,
         )
 
     def _run_moe_core_with_lora(self, dispatch_output):
@@ -1280,7 +1285,7 @@ class FusedMoEWithLoRA(BaseLayerWithLoRA):
                 down_lora_a=self.down_lora_a_weights,
                 down_lora_b=self.down_lora_b_weights,
                 token_lora_mapping=batch_info.token_slots[: batch_info.num_tokens],
-                use_cuda_graph=batch_info.use_cuda_graph,
+                use_cuda_graph=batch_info.use_graph_workspace,
                 is_prefill=batch_info.is_prefill,
             ),
         )
