@@ -193,11 +193,52 @@ def collect_existing_tool_names(request: ChatCompletionRequest) -> set[str]:
     return names
 
 
-def _filter_allowed_domains(filters: Any) -> list[str]:
-    """``filters.allowed_domains`` from a Responses tool declaration."""
-    if not isinstance(filters, dict):
+def _filter_domains(filters: Any, key: str) -> list[str]:
+    """``filters.allowed_domains`` / ``filters.blocked_domains`` from a Responses
+    tool declaration. A malformed list is rejected rather than quietly emptied:
+    dropping it would search or fetch the domains the client ruled out."""
+    if filters is None:
         return []
-    return [d for d in (filters.get("allowed_domains") or []) if isinstance(d, str)]
+    if not isinstance(filters, dict):
+        raise ValueError("web tool 'filters' must be an object")
+    domains = filters.get(key)
+    if domains is None:
+        return []
+    if not isinstance(domains, list) or not all(
+        isinstance(domain, str) and domain.strip() for domain in domains
+    ):
+        raise ValueError(f"web tool '{key}' must be a list of non-empty strings")
+    return domains
+
+
+def _validated_num_results(search_context_size: Any) -> int | None:
+    if search_context_size is None:
+        return None
+    num_results = (
+        _CONTEXT_SIZE_TO_NUM_RESULTS.get(search_context_size)
+        if isinstance(search_context_size, str)
+        else None
+    )
+    if num_results is None:
+        raise ValueError(
+            "web tool 'search_context_size' must be one of "
+            f"{sorted(_CONTEXT_SIZE_TO_NUM_RESULTS)}"
+        )
+    return num_results
+
+
+def _check_external_web_access(external_web_access: Any) -> None:
+    """The backend always reaches the live web, so a cached-only request is
+    refused instead of being served live."""
+    if external_web_access is None:
+        return
+    if not isinstance(external_web_access, bool):
+        raise ValueError("web tool 'external_web_access' must be a boolean")
+    if not external_web_access:
+        raise ValueError(
+            "web tool 'external_web_access': false is not supported; this "
+            "server's web tools always query the live web"
+        )
 
 
 def extract_responses_web_tool_config(
@@ -208,11 +249,13 @@ def extract_responses_web_tool_config(
 ) -> WebToolConfig | None:
     """Build a WebToolConfig from Responses API ``tools``, or None if it declares
     neither web tool. ``web_search`` also offers ``web_fetch``, so the model can
-    open the pages it found; a declared ``web_fetch`` keeps its own allowlist."""
+    open the pages it found; a declared ``web_fetch`` keeps its own allowlist.
+    Raises ValueError on an option this server cannot honor."""
     wants_search = False
     fetch_declared = False
     search_domains: list[str] = []
     fetch_domains: list[str] = []
+    blocked_domains: list[str] = []
     location: str | dict[str, Any] | None = None
     num_results: int | None = None
 
@@ -220,7 +263,11 @@ def extract_responses_web_tool_config(
         if tool.type not in RESPONSES_WEB_TOOL_TYPES:
             continue
         extra = tool.model_extra or {}
-        domains = _filter_allowed_domains(extra.get("filters"))
+        _check_external_web_access(extra.get("external_web_access"))
+        filters = extra.get("filters")
+        domains = _filter_domains(filters, "allowed_domains")
+        blocked = _filter_domains(filters, "blocked_domains")
+        blocked_domains += [d for d in blocked if d not in blocked_domains]
         if tool.type == "web_fetch":
             fetch_declared = True
             fetch_domains += [d for d in domains if d not in fetch_domains]
@@ -230,9 +277,7 @@ def extract_responses_web_tool_config(
         if location is None:
             location = extra.get("user_location")
         if num_results is None:
-            num_results = _CONTEXT_SIZE_TO_NUM_RESULTS.get(
-                extra.get("search_context_size")
-            )
+            num_results = _validated_num_results(extra.get("search_context_size"))
 
     if not (wants_search or fetch_declared):
         return None
@@ -247,6 +292,7 @@ def extract_responses_web_tool_config(
         fetch_tool_name=_pick_non_colliding_name(BUILTIN_WEB_FETCH_NAME, taken),
         allowed_domains=search_domains or None,
         fetch_allowed_domains=fetch_domains or None,
+        blocked_domains=blocked_domains or None,
         location=location,
         num_results=num_results,
         max_tool_calls=max_tool_calls,
