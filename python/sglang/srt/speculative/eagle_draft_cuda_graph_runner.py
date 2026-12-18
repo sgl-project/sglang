@@ -320,6 +320,15 @@ class EAGLEDraftCudaGraphRunner(DecodeCudaGraphRunner):
             batch_sizes=self.specialized_batches,
         )
         self.attention_variant_sizes = self.specialized_batches
+        if self.attention_graph_variants is None and hasattr(
+            self.draft_attn_backend, "get_decode_graph_variants"
+        ):
+            backend_variants = self.draft_attn_backend.get_decode_graph_variants(
+                ForwardMode.DECODE, self.captured_req_width
+            )
+            if backend_variants is not None:
+                self.attention_graph_variants = backend_variants
+                self.attention_variant_sizes = None
         self.make_draft_step_fold = megakernel_entry(
             model_runner.model, "draft_step_fold"
         )
