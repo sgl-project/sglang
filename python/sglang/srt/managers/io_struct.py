@@ -50,7 +50,14 @@ import numpy as np
 import torch
 import zmq
 import zmq.asyncio
-from pydantic import Discriminator, PlainValidator, StrictInt, Tag
+from pydantic import (
+    Discriminator,
+    PlainValidator,
+    StrictBool,
+    StrictFloat,
+    StrictInt,
+    Tag,
+)
 
 from sglang.srt.beam_search.types import BeamSearchSequence
 from sglang.srt.environ import envs
@@ -2810,9 +2817,12 @@ class GetInternalStateReqOutput(BaseReq, kw_only=True):
 
 
 class SetInternalStateReq(BaseReq, kw_only=True):
-    # Only numeric scheduler knobs are accepted (see Scheduler.set_internal_state);
-    # None resets a knob that takes it, such as max_running_requests_cap.
-    server_args: Dict[str, Optional[Union[int, float]]]
+    # Values keep their JSON type: in lax mode pydantic would turn `true` into
+    # 1 and "8" into 8 before a validator saw them. A numeric key refuses a
+    # bool (see SchedulerInternalStateController); dspark_clear_info_records
+    # takes one. None resets a knob that takes it, such as
+    # max_running_requests_cap.
+    server_args: Dict[str, Optional[Union[StrictBool, StrictInt, StrictFloat]]]
 
 
 class SetInternalStateReqOutput(BaseReq, kw_only=True):

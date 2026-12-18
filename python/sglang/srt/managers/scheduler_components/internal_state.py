@@ -7,8 +7,10 @@ time; it only reads it.
 from __future__ import annotations
 
 import logging
+import math
 from typing import TYPE_CHECKING, Any, Callable, Dict, Optional
 
+from sglang.srt.disaggregation.mode import DisaggregationMode
 from sglang.srt.environ import envs, exportable_env_vars
 from sglang.srt.managers.io_struct import (
     GetInternalStateReq,
@@ -17,7 +19,13 @@ from sglang.srt.managers.io_struct import (
     SetInternalStateReqOutput,
 )
 from sglang.srt.managers.scheduler_components.memory_usage import build_memory_usage
-from sglang.srt.runtime_context import get_context, get_exec, get_lora, get_parallel
+from sglang.srt.runtime_context import (
+    get_context,
+    get_exec,
+    get_lora,
+    get_parallel,
+    get_schedule,
+)
 from sglang.srt.server_args import compute_world_size, redact_server_args_secrets
 from sglang.srt.utils.msgspec_utils import msgspec_to_builtins
 
@@ -78,6 +86,8 @@ class SchedulerInternalStateController:
         )
         state["startup_time"] = scheduler.startup_time
         state["effective_max_running_requests_per_dp"] = scheduler.max_running_requests
+        # The config keeps the launch value, which buffers were sized from.
+        state["effective_max_prefill_tokens"] = scheduler.max_prefill_tokens
         state["last_gen_throughput"] = scheduler.metrics_reporter.last_gen_throughput
 
     def _add_memory_usage(self, state: Dict[str, Any]) -> None:
@@ -195,6 +205,13 @@ class SchedulerInternalStateController:
                 # take down the scheduler loop.
                 if value is None and not handler.accepts_none:
                     raise UpdateRejected(f"Updating {key} to null is not supported.")
+                # Checked here, not per validator: a bool is an int in Python,
+                # and a string would raise inside a validator's comparison.
+                if value is not None and handler.numeric and not _is_number(value):
+                    raise UpdateRejected(
+                        f"Updating {key} to {value!r} is rejected: it must be a "
+                        "finite number, not a bool or a string."
+                    )
                 handler.validate(key, value)
         except UpdateRejected as rejection:
             logger.warning(str(rejection))
@@ -216,6 +233,14 @@ class SchedulerInternalStateController:
 
     def _update_handlers(self) -> Dict[str, _UpdateHandler]:
         return {
+            "max_queued_requests": _UpdateHandler(
+                self._validate_max_queued_requests,
+                self._apply_max_queued_requests,
+                accepts_none=True,
+            ),
+            "max_prefill_tokens": _UpdateHandler(
+                self._validate_max_prefill_tokens, self._apply_max_prefill_tokens
+            ),
             "pp_max_micro_batch_size": _UpdateHandler(
                 self._validate_pp_micro_batch_size, _override
             ),
@@ -234,9 +259,60 @@ class SchedulerInternalStateController:
                 accepts_none=True,
             ),
             "dspark_clear_info_records": _UpdateHandler(
-                self._validate_dspark_clear_records, self._apply_dspark_clear_records
+                self._validate_dspark_clear_records,
+                self._apply_dspark_clear_records,
+                numeric=False,
             ),
         }
+
+    def _validate_max_queued_requests(self, key: str, value: Any) -> None:
+        # None lifts the limit, as at launch.
+        if value is None:
+            return
+        if not isinstance(value, int) or value < 0:
+            raise UpdateRejected(
+                f"Updating {key} to {value} is rejected: it must be a "
+                "non-negative integer or null."
+            )
+        if self.scheduler.disaggregation_mode != DisaggregationMode.NULL:
+            raise UpdateRejected(
+                f"Updating {key} is rejected because disaggregation mode does "
+                "not use the queue limit."
+            )
+        if value == 0 and self.scheduler.enable_priority_scheduling:
+            # Priority eviction picks a victim from the waiting queue, which a
+            # zero limit keeps empty.
+            raise UpdateRejected(
+                f"Updating {key} to 0 is rejected under priority scheduling."
+            )
+
+    def _apply_max_queued_requests(self, key: str, value: Any) -> Dict[str, Any]:
+        # Requests already queued stay; the limit applies to the next arrival.
+        self.scheduler.max_queued_requests = value
+        return {key: value}
+
+    def _validate_max_prefill_tokens(self, key: str, value: Any) -> None:
+        scheduler = self.scheduler
+        launch = get_schedule().max_prefill_tokens
+        chunk = scheduler.chunked_prefill_size
+        lower = chunk if chunk is not None and chunk > 0 else 1
+        if not isinstance(value, int) or not lower <= value <= launch:
+            raise UpdateRejected(
+                f"Updating {key} to {value} is rejected because it is out of "
+                f"the valid range [{lower}, {launch}]: buffers were sized from "
+                "the launch value, and a budget below the chunked prefill size "
+                "could not hold one chunk."
+            )
+        if scheduler.dynamic_chunk_sizer is not None:
+            raise UpdateRejected(
+                f"Updating {key} is rejected because dynamic chunking sized its "
+                "chunks from the launch value."
+            )
+
+    def _apply_max_prefill_tokens(self, key: str, value: Any) -> None:
+        # The scheduler's per-batch budget only: readers of the config size
+        # buffers from it, so it keeps the launch value.
+        self.scheduler.max_prefill_tokens = value
 
     def _validate_pp_micro_batch_size(self, key: str, value: Any) -> None:
         upper = self.scheduler.max_running_requests // get_parallel().pp_size
@@ -362,11 +438,21 @@ class _UpdateHandler:
         validate: Callable[[str, Any], None],
         apply: Callable[[str, Any], Optional[Dict[str, Any]]],
         accepts_none: bool = False,
+        numeric: bool = True,
     ) -> None:
         self.validate = validate
         self.apply = apply
         self.accepts_none = accepts_none
+        # A numeric key refuses bools, strings and non-finite floats before
+        # its validator runs.
+        self.numeric = numeric
 
 
 def _override(key: str, value: Any) -> Dict[str, Any]:
     return {key: value}
+
+
+def _is_number(value: Any) -> bool:
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return False
+    return math.isfinite(value)
