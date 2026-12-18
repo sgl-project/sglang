@@ -246,6 +246,7 @@ class TestModelOverridableWhitelist(CustomTestCase):
                     "dsa_prefill_backend",
                     "dsa_decode_backend",
                     "dsv4_attn_backend",
+                    "dsv41_lora_can_fuse_wqa_wkv",
                     "enable_decoder_swa_bounded_replay",
                     "dsa_topk_backend",
                     "enable_dsa_fused_indexer",
@@ -2018,17 +2019,7 @@ class TestStep5Overrides(CustomTestCase):
             )
 
     def test_eagle_turns_on_multi_layer_mtp(self):
-        overrides = self._overrides(
-            speculative_algorithm="EAGLE",
-            speculative_eagle_topk=1,
-            speculative_num_steps=3,
-            speculative_num_draft_tokens=4,
-        )
-        self.assertTrue(overrides["enable_multi_layer_eagle"])
-        self.assertNotIn("enable_multi_layer_eagle", self._overrides())
-
-    def test_lowercase_algorithm_names_are_accepted(self):
-        for algorithm in ("eagle", "nextn"):
+        for algorithm in ("EAGLE", "eagle", "nextn"):
             with self.subTest(algorithm=algorithm):
                 overrides = self._overrides(
                     speculative_algorithm=algorithm,
@@ -2037,12 +2028,27 @@ class TestStep5Overrides(CustomTestCase):
                     speculative_num_draft_tokens=4,
                 )
                 self.assertTrue(overrides["enable_multi_layer_eagle"])
+        self.assertNotIn("enable_multi_layer_eagle", self._overrides())
 
     def test_mtp_rejects_unsupported_draft_shapes(self):
         for options in (
-            dict(speculative_eagle_topk=2),
-            dict(speculative_num_steps=4, speculative_num_draft_tokens=5),
-            dict(speculative_num_steps=3, speculative_num_draft_tokens=8),
+            dict(speculative_num_steps=2),
+            dict(speculative_eagle_topk=1),
+            dict(
+                speculative_eagle_topk=2,
+                speculative_num_steps=3,
+                speculative_num_draft_tokens=4,
+            ),
+            dict(
+                speculative_eagle_topk=1,
+                speculative_num_steps=4,
+                speculative_num_draft_tokens=5,
+            ),
+            dict(
+                speculative_eagle_topk=1,
+                speculative_num_steps=3,
+                speculative_num_draft_tokens=8,
+            ),
         ):
             with self.subTest(**options), self.assertRaises(ValueError):
                 self._overrides(speculative_algorithm="EAGLE", **options)
