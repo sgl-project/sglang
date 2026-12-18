@@ -1445,6 +1445,34 @@ if _PREFILL_CONV_V2 not in ("0", "", "1", "l2"):
     raise ValueError(f"SGLANG_GDN_PREFILL_CONV_V2 must be 0, 1 or l2, got {_PREFILL_CONV_V2!r}")
 
 
+def _parse_prefill_conv_v3(value: str) -> Optional[tuple]:
+    """SGLANG_GDN_PREFILL_CONV_V3: "" / "0" off, "1" the default tile, or "threads,tokens,ring,min_blocks,async,unroll"."""
+    value = value.strip()
+    if value in ("", "0"):
+        return None
+    from sglang.kernels.ops.mamba import gdn_prefill_conv_strip_v3 as strip3
+
+    if value == "1":
+        return strip3.DEFAULT_CFG
+    parts = tuple(int(v) for v in value.split(","))
+    th, tok, ring, mb, use_async, un = parts if len(parts) == 6 else (0,) * 6
+    ok = th in (64, 128, 256) and ring >= 5 and mb >= 1
+    if use_async:
+        ok = ok and un % 4 == 0 and tok % un == 0 and (un % ring == 0 or ring % un == 0) and ring * th * 16 <= 49152
+    else:
+        ok = ok and tok % ring == 0
+    if not ok:
+        raise ValueError(
+            "SGLANG_GDN_PREFILL_CONV_V3 must be 0, 1 or 'threads,tokens,ring,min_blocks,async,unroll', " f"got {value!r}"
+        )
+    return parts
+
+
+# SGLANG_GDN_PREFILL_CONV_V3 (default off; acts with SGLANG_GDN_PREFILL_CONV_V2=l2): the v3 strip kernel, bit-identical
+# to v2 + fused l2 at fewer instructions and a cp.async row ring (gdn_prefill_conv_strip_v3).
+_PREFILL_CONV_V3 = _parse_prefill_conv_v3(os.environ.get("SGLANG_GDN_PREFILL_CONV_V3", ""))
+
+
 def _log_prefill_conv_retile_once(key: str, message: str, *args) -> None:
     if key in _prefill_conv_retile_logged:
         return
@@ -1464,6 +1492,9 @@ def warmup_prefill_conv_strip() -> None:
         if _PREFILL_CONV_V2 in ("1", "l2"):
             from sglang.kernels.ops.mamba import gdn_prefill_conv_strip_v2 as strip
             strip.warmup(cfg.threads, cfg.tokens, cfg.unroll, l2=_PREFILL_CONV_V2 == "l2")
+            if _PREFILL_CONV_V2 == "l2" and _PREFILL_CONV_V3 is not None:
+                from sglang.kernels.ops.mamba import gdn_prefill_conv_strip_v3 as strip3
+                strip3.warmup(*_PREFILL_CONV_V3, l2=True)
             return
         strip.warmup(cfg.threads, cfg.tokens, cfg.unroll)
     except Exception as e:
@@ -1524,11 +1555,21 @@ def _prefill_conv_strip(
         _log_prefill_conv_retile_once(
             "v2", "SGLANG_GDN_PREFILL_CONV_V2 on: v2 strip conv%s", " + fused q/k l2norm" if l2 else ""
         )
-        out = strip2.conv_split_qkv(
-            x, weight, bias, conv_states, query_start_loc, max(seq_lens_cpu), q_dim, k_dim,
-            cache_indices, has_initial_state, activation is not None, kwargs.get("pad_slot_id", PAD_SLOT_ID),
-            cfg.threads, cfg.tokens, cfg.unroll, l2_eps=(strip2.L2_EPS if l2 else None),
-        )
+        if l2 and _PREFILL_CONV_V3 is not None:
+            from sglang.kernels.ops.mamba import gdn_prefill_conv_strip_v3 as strip3
+
+            _log_prefill_conv_retile_once("v3", "SGLANG_GDN_PREFILL_CONV_V3 on: v3 strip conv %s", _PREFILL_CONV_V3)
+            out = strip3.conv_split_qkv(
+                x, weight, bias, conv_states, query_start_loc, max(seq_lens_cpu), q_dim, k_dim,
+                cache_indices, has_initial_state, activation is not None, kwargs.get("pad_slot_id", PAD_SLOT_ID),
+                *_PREFILL_CONV_V3, l2_eps=strip2.L2_EPS,
+            )
+        else:
+            out = strip2.conv_split_qkv(
+                x, weight, bias, conv_states, query_start_loc, max(seq_lens_cpu), q_dim, k_dim,
+                cache_indices, has_initial_state, activation is not None, kwargs.get("pad_slot_id", PAD_SLOT_ID),
+                cfg.threads, cfg.tokens, cfg.unroll, l2_eps=(strip2.L2_EPS if l2 else None),
+            )
         if l2:
             strip2.mark_l2_fused(out, total, q_dim)
         return out
