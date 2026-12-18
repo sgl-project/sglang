@@ -431,6 +431,9 @@ _RUBIN_TP_DEFAULTS = {
     "SGLANG_BF16_GEMM_PIN_FILE": "qwen38next_bf16_vr200_gemm_pins.json.py",
     # Greedy-draft fast paths stay off: rejection sampling needs the draft probabilities.
     "SGLANG_GREEDY_DRAFT_FASTPATH": "0",
+    # The draft fast paths that also serve rejection sampling: sharded draft sampler (SDS), extend top-1 graph,
+    # merged extend + draft graph, G3 fold, RS-mode graph coverage. Same draft tokens as the stock path when RS is off.
+    "SGLANG_Q10_SDS": "1",
     "SGLANG_SPEC_ROW_ARGMAX": "0",
     "SGLANG_ENABLE_GDN_PREFILL_SPARSE_CHECKPOINTS": "0",
     "SGLANG_Q38_DRAFT_EXTEND_LAST_ROW": "1",
