@@ -160,6 +160,14 @@ def _resolve_speculative_algorithm_alias(
 
 def handle_speculative_decoding(server_args: ServerArgs) -> None:
     cfg = resolving_view(server_args)
+    # Reject a negative draft-token count here, during argument validation,
+    # instead of letting it reach tensor allocation at Engine startup.
+    num_draft_tokens = getattr(cfg, "speculative_num_draft_tokens", None)
+    if num_draft_tokens is not None and int(num_draft_tokens) < 0:
+        raise ValueError(
+            "--speculative-num-draft-tokens must be non-negative, "
+            f"got speculative_num_draft_tokens={num_draft_tokens}."
+        )
     if (
         cfg.speculative_draft_model_path is not None
         and cfg.speculative_draft_model_revision is None

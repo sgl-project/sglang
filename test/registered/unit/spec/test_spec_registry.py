@@ -134,6 +134,12 @@ class TestServerArgsHook(_RegistryIsolated):
         self.assertEqual(server_args.custom_spec_handle_seen, "MY_HANDLE_ARGS")
         self.assertEqual(server_args.speculative_num_draft_tokens, 7)
 
+    def test_negative_num_draft_tokens_rejected(self):
+        server_args = SimpleNamespace(speculative_num_draft_tokens=-2)
+
+        with self.assertRaisesRegex(ValueError, r"speculative_num_draft_tokens=-2"):
+            handle_speculative_decoding(server_args)
+
 
 class TestDecodeRadixCacheOptIn(_RegistryIsolated):
     """A registered algorithm reaches the PD decode radix cache only by declaring
