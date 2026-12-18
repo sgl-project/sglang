@@ -54,6 +54,8 @@ _SHARDED_VERIFY_TARGET_MODEL_CLASSES = frozenset(
         "Qwen3_5MoeForCausalLM",
         "Qwen3_5ForConditionalGeneration",
         "Qwen3_5MoeForConditionalGeneration",
+        # 2026-12-16: Qwen3.5-derived; greedy verify keeps logits as vocab shards.
+        "Qwen4ExpForConditionalGeneration",
     }
 )
 
