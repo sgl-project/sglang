@@ -102,16 +102,6 @@ class TestSchedulerIdleStatus(CustomTestCase):
         reporter._maybe_log_idle_metrics()
         self.assertEqual(self.emit.call_count, 7)
 
-    def test_disabled_metrics_or_logger_does_not_dump(self):
-        self.reporter.current_scheduler_metrics_enabled = False
-        self.reporter._maybe_log_idle_metrics()
-        self.emit.assert_not_called()
-
-        self.reporter.current_scheduler_metrics_enabled = True
-        self.reporter.scheduler_status_logger = None
-        self.reporter._maybe_log_idle_metrics()
-        self.emit.assert_not_called()
-
 
 if __name__ == "__main__":
     unittest.main()

@@ -212,6 +212,7 @@ def test_qsa_decode_rows_per_request(mode, graph, expected):
     metadata = SimpleNamespace(
         is_cuda_graph=graph,
         defer_block_expansion=False,
+        prefill_tp_layout=None,
         token_to_kv_pool=None,
         decode_logical_positions=torch.arange(rows),
         pending_ring_slots=torch.zeros(rows, dtype=torch.int64),
