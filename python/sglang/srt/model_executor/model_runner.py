@@ -1444,9 +1444,12 @@ class ModelRunner:
         from sglang.srt.layers.quantization.unquant import UnquantizedLinearMethod
 
         dcp_group = get_parallel().dcp_group
-        if dcp_group.world_size <= 1 or (_is_npu and self.is_draft_worker):
+        if dcp_group.world_size <= 1:
             return
         if _is_npu:
+            if self.is_draft_worker:
+                return
+
             from sglang.srt.hardware_backend.npu.attention import dcp as npu_dcp
             from sglang.srt.hardware_backend.npu.attention.mla_preprocess import (
                 NPUFusedMLAPreprocess,
