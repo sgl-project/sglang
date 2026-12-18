@@ -2356,6 +2356,7 @@ ALL_DECODER_LAYER_TYPES = {
 class Qwen4ExpModel(Qwen3_5ForCausalLM):
     decoder_layer_types = ALL_DECODER_LAYER_TYPES
     capture_final_mix = False
+    supported_dflash_capture_sources = ("layer_output_mean", "post_next_hc_mix")
 
     def set_dflash_layers_to_capture(self, layers_to_capture: list[int]):
         num_layers = self.config.num_hidden_layers
@@ -2364,6 +2365,25 @@ class Qwen4ExpModel(Qwen3_5ForCausalLM):
             [layer_id for layer_id in layers_to_capture if layer_id != num_layers]
         )
         self.layers_to_capture = layers_to_capture
+
+    def set_dflash_capture(
+        self, layer_ids: list[int], *, source: str = "post_next_hc_mix"
+    ) -> None:
+        if source not in self.supported_dflash_capture_sources:
+            raise ValueError(
+                "Qwen4Exp DFlash aux hidden source must be "
+                f"'layer_output_mean' or 'post_next_hc_mix', got {source!r}."
+            )
+        self.capture_final_mix = False
+        for layer in self.layers:
+            layer._is_layer_to_capture = False
+            layer._capture_layer_output_mean = False
+        if source == "layer_output_mean":
+            self.layers_to_capture = list(layer_ids)
+            for layer_id in self.layers_to_capture:
+                self.layers[layer_id]._capture_layer_output_mean = True
+        else:
+            self.set_dflash_layers_to_capture([val + 1 for val in layer_ids])
 
     def _build_embed_tokens(self, config: Qwen4ExpTextConfig) -> nn.Module:
         if not self.pp_group.is_first_rank:
@@ -2509,6 +2529,13 @@ class Qwen4ExpModel(Qwen3_5ForCausalLM):
                     )
 
                 prepared_norm = norms.output
+                if getattr(layer, "_capture_layer_output_mean", False):
+                    aux_hidden_states.capture(
+                        hidden_states.unflatten(
+                            -1, (self.hc_count, self.hidden_size)
+                        ).mean(dim=-2),
+                        owned=True,
+                    )
         except Exception:
             # Callers may catch a failed forward and reuse the model.
             for i in range(self.start_layer, self.end_layer):
@@ -2647,6 +2674,7 @@ class Qwen4ExpForConditionalGeneration(Qwen3VLForConditionalGeneration):
     packed_modules_mapping = Qwen3_5ForCausalLM.packed_modules_mapping
     hf_to_sglang_mapper = None
     capture_hc_with_aux = False
+    supported_dflash_capture_sources = Qwen4ExpModel.supported_dflash_capture_sources
 
     def should_apply_lora(self, module_name: str) -> bool:
         return module_name.startswith("model.layers.")
@@ -2691,6 +2719,14 @@ class Qwen4ExpForConditionalGeneration(Qwen3VLForConditionalGeneration):
         self.deepstack_visual_indexes = (
             self.visual.deepstack_visual_indexes if self.visual is not None else []
         )
+
+    def set_dflash_layers_to_capture(
+        self, layer_ids: list[int], *, source: str = "post_next_hc_mix"
+    ) -> None:
+        if not self.pp_group.is_last_rank:
+            return
+        self.capture_aux_hidden_states = True
+        self.model.set_dflash_capture(layer_ids, source=source)
 
     def get_embed_and_head(self):
         embed = self.model.embed_tokens.weight if self.pp_group.is_first_rank else None

@@ -1200,13 +1200,31 @@ def handle_aux_hidden_state_capture(server_args: Any):
                 "--return-aux-hidden-state-layer-ids requires "
                 "--enable-return-aux-hidden-states."
             )
+        if cfg.return_aux_hidden_state_source is not None:
+            raise ValueError(
+                "--return-aux-hidden-state-source requires "
+                "--enable-return-aux-hidden-states."
+            )
         return
+    if cfg.return_aux_hidden_state_source is not None and (
+        cfg.return_aux_hidden_state_source
+        not in ("layer_output_mean", "post_next_hc_mix")
+    ):
+        raise ValueError(
+            "--return-aux-hidden-state-source must be 'layer_output_mean' or "
+            f"'post_next_hc_mix', got {cfg.return_aux_hidden_state_source!r}."
+        )
     method = (cfg.speculative_algorithm or "").upper()
     if method not in _AUX_HIDDEN_STATE_CAPTURE_METHODS:
         raise ValueError(
             "--enable-return-aux-hidden-states needs --speculative-algorithm "
             "EAGLE3, DFLASH or DSPARK to name the capture convention, got "
             f"{cfg.speculative_algorithm!r}."
+        )
+    if cfg.return_aux_hidden_state_source is not None and method != "DFLASH":
+        raise ValueError(
+            "--return-aux-hidden-state-source is only supported with DFLASH "
+            f"auxiliary hidden state capture, got {method}."
         )
     if cfg.speculative_draft_model_path is not None:
         raise ValueError(

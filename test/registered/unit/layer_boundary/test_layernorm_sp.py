@@ -186,6 +186,55 @@ class TestLayerNormSPValidation(CustomTestCase):
         with self.assertRaisesRegex(ValueError, "speculative"):
             validate_layernorm_sp(**{**self.VALID, "speculative_algorithm": "EAGLE3"})
 
+    def test_rejects_aux_hidden_state_capture_without_sp_gather(self):
+        with self.assertRaisesRegex(ValueError, "--enable-return-aux-hidden-states"):
+            validate_layernorm_sp(
+                **{
+                    **self.VALID,
+                    "architecture": "Qwen4ExpForConditionalGeneration",
+                    "aux_hidden_state_capture": "dflash",
+                }
+            )
+
+    def test_allows_aux_hidden_state_capture_on_kimi_k3(self):
+        validate_layernorm_sp(
+            **{
+                **self.VALID,
+                "architecture": "KimiK3ForConditionalGeneration",
+                "aux_hidden_state_capture": "dflash",
+            }
+        )
+
+    def test_pipeline_rejects_aux_capture_after_spec_algo_reset(self):
+        from unittest.mock import patch
+
+        from sglang.srt.arg_groups import layernorm_sp_hook
+        from sglang.srt.arg_groups.validation_hook import (
+            handle_aux_hidden_state_capture,
+        )
+        from sglang.srt.server_args import ServerArgs
+
+        args = ServerArgs(
+            model_path="dummy",
+            tp_size=4,
+            ep_size=4,
+            enable_layernorm_sp=True,
+            enable_return_aux_hidden_states=True,
+            speculative_algorithm="DFLASH",
+            return_aux_hidden_state_layer_ids=[0, 2],
+        )
+        handle_aux_hidden_state_capture(args)
+        fake_mc = SimpleNamespace(
+            hf_config=SimpleNamespace(
+                architectures=["Qwen4ExpForConditionalGeneration"]
+            )
+        )
+        with (
+            patch.object(layernorm_sp_hook, "model_config_of", return_value=fake_mc),
+            self.assertRaisesRegex(ValueError, "--enable-return-aux-hidden-states"),
+        ):
+            layernorm_sp_hook.handle_layernorm_sp(args)
+
     def test_rejects_pipeline_parallelism(self):
         with self.assertRaisesRegex(ValueError, "pipeline"):
             validate_layernorm_sp(**{**self.VALID, "pp_size": 2})

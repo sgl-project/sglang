@@ -43,6 +43,7 @@ def handle_layernorm_sp(server_args: ServerArgs) -> None:
         moe_runner_backend=cfg.moe_runner_backend,
         attn_dp_enabled=attn_dp_enabled_of(cfg),
         speculative_algorithm=cfg.speculative_algorithm,
+        aux_hidden_state_capture=cfg.aux_hidden_state_capture,
         enable_megamoe_for_layernorm_sp=use_megamoe,
         enable_attn_tp_input_scattered=cfg.enable_attn_tp_input_scattered,
     )
@@ -155,6 +156,7 @@ def validate_layernorm_sp(
     tp_size: int,
     attn_dp_enabled: bool,
     speculative_algorithm: Optional[str],
+    aux_hidden_state_capture: Optional[str] = None,
     pp_size: int = 1,
     ep_size: int = 1,
     attn_cp_size: int = 1,
@@ -243,18 +245,29 @@ def validate_layernorm_sp(
             "SP shards the sequence across the full TP group, which under DP "
             "attention spans data-parallel groups holding different sequences."
         )
-    gathers_aux_hidden_states = (
-        is_muse_spark_architecture(architecture) and speculative_algorithm == "DFLASH"
-    ) or (
-        architecture in KIMI_K3_SP_ARCHITECTURES
-        and speculative_algorithm in ("DFLASH", "DSPARK")
-    )
-    if speculative_algorithm is not None and not gathers_aux_hidden_states:
+
+    def _gathers_sp_aux_hidden_states(algo: str) -> bool:
+        return (is_muse_spark_architecture(architecture) and algo == "DFLASH") or (
+            architecture in KIMI_K3_SP_ARCHITECTURES and algo in ("DFLASH", "DSPARK")
+        )
+
+    if speculative_algorithm is not None and not _gathers_sp_aux_hidden_states(
+        speculative_algorithm
+    ):
         raise ValueError(
             "--enable-layernorm-sp supports speculative decoding only with "
             "Muse Spark DFLASH and Kimi-K3 DFLASH / DSPARK: other "
             "models/algorithms do not gather the sequence-sharded auxiliary "
             "hidden states."
+        )
+    if aux_hidden_state_capture is not None and not _gathers_sp_aux_hidden_states(
+        aux_hidden_state_capture.upper()
+    ):
+        raise ValueError(
+            "--enable-layernorm-sp supports --enable-return-aux-hidden-states "
+            "only with Muse Spark DFLASH and Kimi-K3 DFLASH / DSPARK: other "
+            "models/capture methods do not gather the sequence-sharded "
+            "auxiliary hidden states."
         )
     if pp_size > 1:
         raise ValueError(
