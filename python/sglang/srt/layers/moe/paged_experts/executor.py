@@ -25,6 +25,10 @@ from sglang.srt.layers.moe.paged_experts.store import HostExpertStore
 from sglang.srt.model_executor.runner_backend_utils.breakable_cuda_graph.context import (
     is_in_breakable_cuda_graph,
 )
+from sglang.srt.utils.device import (
+    is_device_stream_capturing,
+    is_pin_memory_available,
+)
 
 
 class EagerExecutor:
@@ -53,7 +57,9 @@ class EagerExecutor:
         if r is not None:
             join(r)  # a pre-copy into this layer finishes before it reads the residency
             maybe_log()  # pre-copy counters, also from breakable-graph breaks (prefill)
-        if r is not None and torch.cuda.is_current_stream_capturing():
+        if r is not None and is_device_stream_capturing(
+            dispatch_output.topk_output.topk_ids.device
+        ):
             raise RuntimeError(
                 "Paged experts: a captured decode batch routes more entries than the K "
                 "resident slots; capture batch sizes must stay at or below K // top_k"
@@ -101,7 +107,7 @@ class EagerExecutor:
         to_slot = torch.full((len(waves), self.num_experts + 1), -1, dtype=torch.int32)
         for w, wave in enumerate(waves):
             to_slot[w, wave.experts] = torch.tensor(wave.slots, dtype=torch.int32)
-        if topk_ids.is_cuda:
+        if is_pin_memory_available(topk_ids.device):
             to_slot = to_slot.pin_memory()
         to_slot = to_slot.to(topk_ids.device, non_blocking=True)
         for w, wave in enumerate(waves):
@@ -183,7 +189,7 @@ class DeviceExecutor:
             run_w.view(-1),
         )
         self.store.gather(src=r.src, dst=r.dst, count=r.count)
-        if not torch.cuda.is_current_stream_capturing():
+        if not is_device_stream_capturing(topk_ids.device):
             # Not a graph replay: page in what the gather left on disk before the GEMM.
             self.store.resolve_pending()
         pre = self.precopy_next

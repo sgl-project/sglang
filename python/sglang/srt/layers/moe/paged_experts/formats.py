@@ -149,13 +149,33 @@ class PostLoad:
                 f"Paged experts: {type(self.base_method).__name__} leaves no per-expert "
                 "tensors after loading"
             )
+        return self.repacked_rows(names, len(experts), out)
+
+    def repacked_rows(self, names, count, out):
+        """Return the first ``count`` expert rows after repacking.
+
+        Update ``self.rows_like`` to describe the returned row layout.
+        If ``out`` is provided, fill its buffers and return it.
+
+        Override this method when the host store must preserve a physical
+        layout that ordinary tensor slicing and copying would change.
+        """
+        layer = self.layer
         self.rows_like = rows_like(layer, names)
-        given = {name: getattr(layer, name).data[: len(experts)] for name in names}
+        given = {name: getattr(layer, name).data[:count] for name in names}
         if out is None:
             return given
         for name, rows_ in out.items():
             rows_.copy_(given[name])
         return out
+
+    def create_store(self):
+        """Allocate a host store for all experts using the row layout in ``self.rows_like``.
+
+        Override this method when the backend needs its own host memory pool
+        or the store needs extra metadata to copy packed rows into device slots.
+        """
+        return HostExpertStore(self.rows_like, self.loads.num_experts)
 
     def mixing_experts(self) -> List[int]:
         """The experts ``check_mixing`` runs again: 1..K, for a repack of more than K."""
@@ -255,7 +275,7 @@ def build_store(
                 continue
             first = step.run(experts)  # also gives the paged layout
             if store is None:
-                store = HostExpertStore(step.rows_like, num_experts)
+                store = step.create_store()
             for name, rows in first.items():
                 store.host[name][: len(experts)].copy_(rows)
             first = rows = None  # the next chunk's run builds another K-slot table
@@ -442,6 +462,45 @@ class CompressedTensorsNvfp4Format(ExpertFormat):
         return type(scheme) is CompressedTensorsW4A16Nvfp4MoE
 
 
+class NpuMoEFormat(ExpertFormat):
+    """Layer methods and per-projection schemes that run through the Ascend MoE runner."""
+
+    label = "Ascend NPU MoE"
+
+    @classmethod
+    def supports(cls, base_method, scheme) -> bool:
+        from sglang.srt.utils import is_npu
+
+        if not is_npu():
+            return False
+
+        from sglang.srt.layers.quantization.modelslim.modelslim import (
+            ModelSlimFusedMoEMethod,
+        )
+        from sglang.srt.layers.quantization.modelslim.schemes import (
+            ModelSlimMXFP8MoEScheme,
+            ModelSlimW4A4Int4MoE,
+            ModelSlimW4A4MXFP4MoE,
+            ModelSlimW4A8Int8MoE,
+            ModelSlimW4A8MXFP4MoE,
+            ModelSlimW8A8Int8MoE,
+        )
+
+        if isinstance(base_method, ModelSlimFusedMoEMethod):
+            supported = (
+                ModelSlimW4A4Int4MoE,
+                ModelSlimW4A8Int8MoE,
+                ModelSlimW8A8Int8MoE,
+                ModelSlimW4A4MXFP4MoE,
+                ModelSlimW4A8MXFP4MoE,
+                ModelSlimMXFP8MoEScheme,
+            )
+            schemes = scheme if isinstance(scheme, tuple) else (scheme,)
+            return bool(schemes) and all(isinstance(s, supported) for s in schemes)
+
+        return False
+
+
 class _ThroughMarlinRunner:
     """Applies a method through its scheme's Marlin runner, which honors ``runner_config``; the
     scheme's own ``apply`` calls the kernel directly and sums the top-k outputs."""
@@ -468,11 +527,16 @@ FORMATS = (
     ModelOptNvfp4Format,
     CompressedTensorsWNA16Format,
     CompressedTensorsNvfp4Format,
+    NpuMoEFormat,
 )
 
 
 def format_for(layer, base_method) -> Optional[ExpertFormat]:
     scheme = getattr(layer, "scheme", None)
+    if scheme is None and (
+        hasattr(layer, "w13_scheme") or hasattr(layer, "w2_scheme")
+    ):
+        scheme = (getattr(layer, "w13_scheme", None), getattr(layer, "w2_scheme", None))
     for fmt in FORMATS:
         if fmt.supports(base_method, scheme):
             return fmt()
