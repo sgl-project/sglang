@@ -120,6 +120,13 @@ def _load_adaptive_config(
                 f"BS {key}: candidate_steps must be a list of non-negative ints, "
                 f"got {steps!r}"
             )
+        # A slot can override the global interval used after verify warmup.
+        if "update_interval" in entry or "update_interval" in cfg:
+            interval = entry.get("update_interval", cfg.get("update_interval"))
+            if type(interval) is not int or interval <= 0:
+                raise ValueError(
+                    f"BS {key}: update_interval must be a positive integer, got {interval!r}"
+                )
         bs_entries[int(key)] = entry
 
     if not bs_entries:

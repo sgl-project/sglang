@@ -279,6 +279,34 @@ class TestResolveCandidateSteps(CustomTestCase):
             steps = resolve_candidate_steps_from_config(cfg_path=f.name)
         self.assertEqual(steps, [2, 4])
 
+    def test_invalid_update_interval_rejected_before_warmup(self):
+        for interval in (0, -1, True, 1.5, "5", None):
+            with self.subTest(interval=interval), tempfile.NamedTemporaryFile("w") as f:
+                json.dump(
+                    {
+                        "1": {"candidate_steps": [1]},
+                        "8": {"candidate_steps": [1, 3], "update_interval": interval},
+                    },
+                    f,
+                )
+                f.flush()
+                with self.assertRaisesRegex(ValueError, "BS 8: update_interval"):
+                    resolve_candidate_steps_from_config(f.name)
+
+    def test_update_interval_uses_slot_override(self):
+        with tempfile.NamedTemporaryFile("w") as f:
+            json.dump(
+                {
+                    "update_interval": 0,
+                    "1": {"candidate_steps": [1], "update_interval": 1},
+                    "8": {"candidate_steps": [1, 3]},
+                },
+                f,
+            )
+            f.flush()
+            with self.assertRaisesRegex(ValueError, "BS 8: update_interval"):
+                resolve_candidate_steps_from_config(f.name)
+
     def test_unions_and_dedups_across_slots(self):
         with tempfile.NamedTemporaryFile("w", suffix=".json") as f:
             json.dump(
