@@ -43,19 +43,25 @@ fn prefill_load_key(load: &EngineReportedSchedulingLoad) -> (u64, u64, u64) {
     )
 }
 
+/// Queue time to rank by. With no estimate, nothing waiting is a zero queue
+/// and waiting work is unknown, ranked after every engine the Router can model.
+fn prefill_queue_ms(load: &EngineReportedSchedulingLoad) -> f64 {
+    match load.estimated_prefill_queue_ms {
+        Some(ms) => ms,
+        None if load.num_waiting_uncached_tokens == 0 => 0.0,
+        None => f64::INFINITY,
+    }
+}
+
+/// Lower queue time first, then the V3 load tuple.
+/// Must stay a total order: `slice::sort_by` panics on a comparator that is not.
 fn compare_prefill_load(
     left: &EngineReportedSchedulingLoad,
     right: &EngineReportedSchedulingLoad,
 ) -> Ordering {
-    match (
-        left.estimated_prefill_queue_ms,
-        right.estimated_prefill_queue_ms,
-    ) {
-        (Some(left_ms), Some(right_ms)) => left_ms
-            .total_cmp(&right_ms)
-            .then_with(|| prefill_load_key(left).cmp(&prefill_load_key(right))),
-        _ => prefill_load_key(left).cmp(&prefill_load_key(right)),
-    }
+    prefill_queue_ms(left)
+        .total_cmp(&prefill_queue_ms(right))
+        .then_with(|| prefill_load_key(left).cmp(&prefill_load_key(right)))
 }
 
 /// Ranks decode engines by LoadStat without treating unknown capacity as zero.
@@ -215,11 +221,12 @@ impl<'a> CandidateLoads<'a> {
     }
 
     pub(crate) fn prefill_pressure_source(&self) -> &'static str {
+        // Queue time when every candidate has one and an estimate set any of
+        // them; a set without a single estimate ties at zero and ranks on tokens.
+        let loads = || self.by_worker_id.values();
         if self.compare_engine
-            && self
-                .by_worker_id
-                .values()
-                .all(|load| load.estimated_prefill_queue_ms.is_some())
+            && loads().all(|load| prefill_queue_ms(load).is_finite())
+            && loads().any(|load| load.estimated_prefill_queue_ms.is_some())
         {
             "estimated_prefill_queue_ms"
         } else if self.compare_engine {
@@ -343,6 +350,86 @@ mod tests {
     fn decode_ranking_tie_is_not_broken_by_worker_id() {
         let (a, z) = (worker("a"), worker("z"));
         assert_eq!(compare_decode_engines(&a, &z, None), Ordering::Equal);
+    }
+
+    /// `waiting` doubles as uncached tokens; `queue_ms` is the estimate, if any.
+    fn queue_load(waiting: u64, queue_ms: Option<f64>) -> EngineReportedSchedulingLoad {
+        EngineReportedSchedulingLoad {
+            num_running_reqs: 0,
+            num_waiting_reqs: waiting,
+            num_waiting_uncached_tokens: waiting,
+            num_used_tokens: 0,
+            num_total_tokens: 0,
+            max_total_num_tokens: 100,
+            max_running_requests: 64,
+            prefill_throughput_tokens_per_s: queue_ms.map(|_| 1.0),
+            estimated_prefill_queue_ms: queue_ms,
+            captured_at: Instant::now(),
+        }
+    }
+
+    /// `slice::sort_by` panics on a set of 21 or more unless the comparator is
+    /// a total order, so the set mixes engines with and without an estimate.
+    #[test]
+    fn mixed_queue_time_presence_is_a_total_order() {
+        let loads: Vec<_> = [
+            queue_load(0, None),
+            queue_load(5, None),
+            queue_load(10, None),
+            queue_load(0, Some(100.0)),
+            queue_load(10, Some(10.0)),
+            queue_load(5, Some(50.0)),
+            queue_load(1, Some(f64::NAN)),
+        ]
+        .into_iter()
+        .cycle()
+        .take(40)
+        .collect();
+        for a in &loads {
+            assert_eq!(compare_prefill_load(a, a), Ordering::Equal);
+            for b in &loads {
+                assert_eq!(
+                    compare_prefill_load(a, b),
+                    compare_prefill_load(b, a).reverse()
+                );
+                for c in &loads {
+                    if compare_prefill_load(a, b).is_le() && compare_prefill_load(b, c).is_le() {
+                        assert!(compare_prefill_load(a, c).is_le());
+                    }
+                }
+            }
+        }
+        let mut sorted = loads.clone();
+        sorted.sort_by(compare_prefill_load);
+        // `total_cmp` puts the NaN estimate after +inf, so unknown engines are
+        // only asserted to follow every finite queue time.
+        let rank: Vec<f64> = sorted.iter().map(prefill_queue_ms).collect();
+        assert!(rank.windows(2).all(|w| w[0].total_cmp(&w[1]).is_le()));
+        assert_eq!(rank[0], 0.0);
+        assert!(sorted[0].estimated_prefill_queue_ms.is_none());
+        let last_finite = rank.iter().rposition(|r| r.is_finite()).unwrap();
+        let first_unknown = rank.iter().position(|r| *r == f64::INFINITY).unwrap();
+        assert!(last_finite < first_unknown);
+        assert!(sorted[first_unknown].estimated_prefill_queue_ms.is_none());
+    }
+
+    #[test]
+    fn pressure_source_is_queue_time_when_every_candidate_has_one() {
+        let (busy, idle, unknown) = (worker("busy"), worker("idle"), worker("unknown"));
+        let snapshot = EngineReportedLoadSnapshot::from_native_cache_workers(
+            1,
+            HashMap::from([
+                (busy.url.clone(), queue_load(5, Some(50.0))),
+                (idle.url.clone(), queue_load(0, None)),
+                (unknown.url.clone(), queue_load(5, None)),
+            ]),
+        );
+        let source = |workers: &[&Arc<Worker>]| {
+            CandidateLoads::new(Some(&snapshot), workers.iter().copied()).prefill_pressure_source()
+        };
+        assert_eq!(source(&[&busy, &idle]), "estimated_prefill_queue_ms");
+        assert_eq!(source(&[&idle]), "native_queue_tokens");
+        assert_eq!(source(&[&busy, &idle, &unknown]), "native_queue_tokens");
     }
 
     #[test]
