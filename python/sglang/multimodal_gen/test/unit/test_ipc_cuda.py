@@ -16,6 +16,7 @@ from sglang.multimodal_gen.runtime.distributed.ipc_cuda import (
     attach_cuda_tensors,
     detach_cuda_tensors,
     materialize_cuda_refs,
+    release_retained_producer_tensors,
     spill_cuda_tensors,
 )
 from sglang.multimodal_gen.runtime.distributed.rank_wire import (
@@ -40,6 +41,18 @@ def test_ipc_handle_message_is_much_smaller_than_tensor() -> None:
     assert rebuilt.shape == tensor.shape
     assert rebuilt.dtype == tensor.dtype
     assert torch.equal(rebuilt, tensor)
+
+
+def test_local_views_share_storage_but_have_independent_ipc_exports():
+    _require_cuda()
+    tensor = torch.arange(32, device="cuda")
+    first, second = tensor[:8], tensor[8:]
+    refs = [CudaIpcRef.from_tensor(view) for view in (first, second)]
+    decoded = decode_message(encode_message(refs), local_types())
+    for ref, view in zip(decoded, (first, second)):
+        rebuilt = ref.materialize()
+        assert torch.equal(rebuilt, view)
+        assert rebuilt.data_ptr() != view.data_ptr()
 
 
 def test_spill_does_not_mutate_caller_req_tensors() -> None:
@@ -141,6 +154,7 @@ def test_cross_process_ipc_roundtrip() -> None:
         if proc.is_alive():
             proc.kill()
             proc.join()
+        release_retained_producer_tensors()
     assert proc.exitcode == 0
     assert shape == (4, 16)
     assert dtype == "torch.float32"
