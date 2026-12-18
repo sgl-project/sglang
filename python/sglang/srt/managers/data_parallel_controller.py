@@ -13,6 +13,7 @@
 # ==============================================================================
 """A controller that dispatches requests to multiple data parallel workers."""
 
+import contextlib
 import faulthandler
 import logging
 import multiprocessing as mp
@@ -1081,14 +1082,37 @@ class DataParallelController:
                     self._abort_undispatchable(recv_req, str(exc))
 
 
-def send_scheduler_inits(scheduler_inits):
+def _send_scheduler_init(
+    pipe: Connection,
+    payload: tuple,
+    *,
+    ignore_broken_pipe: bool = False,
+) -> None:
+    if ignore_broken_pipe:
+        # A rank that died before reading is reported by the ready wait.
+        with contextlib.suppress(BrokenPipeError):
+            pipe.send(payload)
+    else:
+        pipe.send(payload)
+
+
+def send_scheduler_inits(scheduler_inits, *, ignore_broken_pipe: bool = False):
     if len(scheduler_inits) == 1:
         pipe, scheduler_args, display_ranks = scheduler_inits[0]
-        pipe.send((scheduler_args, display_ranks))
+        _send_scheduler_init(
+            pipe,
+            (scheduler_args, display_ranks),
+            ignore_broken_pipe=ignore_broken_pipe,
+        )
     elif scheduler_inits:
         with ThreadPoolExecutor(max_workers=len(scheduler_inits)) as pool:
             sends = [
-                pool.submit(pipe.send, (scheduler_args, display_ranks))
+                pool.submit(
+                    _send_scheduler_init,
+                    pipe,
+                    (scheduler_args, display_ranks),
+                    ignore_broken_pipe=ignore_broken_pipe,
+                )
                 for pipe, scheduler_args, display_ranks in scheduler_inits
             ]
             for send in sends:
