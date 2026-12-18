@@ -68,6 +68,13 @@ class Spec(msgspec.Struct):
         Optional[int],
         "The number of tokens sampled from the draft model in Speculative Decoding.",
     ] = None
+    speculative_draft_depth: A[
+        Optional[int],
+        "DEPTH only. Number of recurrence iterations the drafter runs on a "
+        "recurrent-depth (looped) target. Must be smaller than the target's full "
+        "recurrence depth; the target still verifies at full depth, so the output "
+        "distribution is unchanged.",
+    ] = None
     speculative_dflash_block_size: A[
         Optional[int],
         "DFLASH only. Block size (verify window length). Alias of --speculative-num-draft-tokens for DFLASH.",
