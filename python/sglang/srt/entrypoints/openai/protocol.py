@@ -1314,7 +1314,10 @@ class ChatCompletionRequest(PDRoutingFields):
     @classmethod
     def set_json_schema(cls, values):
         response_format = values.get("response_format")
-        if not response_format:
+        # The Responses API passes an already-validated ResponseFormat
+        # instance (see ResponsesRequest.chat_response_format), not a dict;
+        # it needs no legacy-schema conversion.
+        if not response_format or isinstance(response_format, ResponseFormat):
             return values
 
         if response_format.get("type") != "json_schema":
