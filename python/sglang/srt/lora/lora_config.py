@@ -12,12 +12,14 @@
 # limitations under the License.
 # ==============================================================================
 
+import glob
 import json
 import logging
 import os
-from typing import Dict, Iterable, Optional, Union
+from typing import Dict, Iterable, Optional, Set, Union
 
 from huggingface_hub import snapshot_download
+from safetensors import safe_open
 
 logger = logging.getLogger(__name__)
 
@@ -83,6 +85,19 @@ class LoRAConfig:
         if dummy:
             raise NotImplementedError()
         return load_adapter_config(self.path)
+
+    def local_weight_names(self) -> Optional[Set[str]]:
+        """Tensor names in a local safetensors adapter, or None if unknown."""
+        if self.path is None or not os.path.isdir(self.path):
+            return None
+        files = glob.glob(os.path.join(self.path, "*.safetensors"))
+        if not files:
+            return None
+        names = set()
+        for file in files:
+            with safe_open(file, framework="pt") as f:
+                names.update(f.keys())
+        return names
 
     def get_added_tokens_config(self):
         """Load added tokens from the LoRA adapter if the file exists."""
