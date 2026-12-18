@@ -31,6 +31,10 @@ from sglang.multimodal_gen.runtime.entrypoints.http_server import (
     liveness,
 )
 from sglang.multimodal_gen.runtime.scheduler_client import AsyncSchedulerClient
+from sglang.multimodal_gen.runtime.utils.vision import load_image
+from sglang.multimodal_gen.test.server.test_server_common import (
+    _case_warmup_sampling_params,
+)
 from sglang.multimodal_gen.test.server.test_server_utils import ServerManager
 from sglang.test.test_utils import CustomTestCase
 
@@ -54,6 +58,7 @@ class TestHealthWarmupGate(unittest.IsolatedAsyncioTestCase, CustomTestCase):
                 client = AsyncSchedulerClient()
                 args = SimpleNamespace(
                     pipeline_config=SimpleNamespace(task_type=ModelTaskType.T2V),
+                    performance_mode="manual",
                     warmup_mode="server",
                     warmup_resolutions=None,
                     scheduler_endpoints=["unused"],
@@ -278,6 +283,52 @@ class TestHealthWarmupGate(unittest.IsolatedAsyncioTestCase, CustomTestCase):
                 self.assertEqual(
                     (await http.get("/completed")).json(), {"result": "saved"}
                 )
+
+    async def test_recovered_oom_requires_a_full_warmup_before_ready(self):
+        for final_error in (None, RuntimeError("still out of memory")):
+            with self.subTest(final_error=final_error):
+                client = AsyncSchedulerClient()
+                done = asyncio.Event()
+                args = SimpleNamespace(warmup_resolutions=None)
+                app = SimpleNamespace(
+                    state=SimpleNamespace(server_args=args, server_warmup_done=done)
+                )
+                warm = mock.AsyncMock(
+                    side_effect=[
+                        http_server.AutoResidencyProbeOOM("CUDA out of memory"),
+                        final_error,
+                    ]
+                )
+                with (
+                    mock.patch.object(http_server, "async_scheduler_client", client),
+                    mock.patch.object(
+                        http_server, "_backend_failure", return_value=None
+                    ),
+                    mock.patch.object(
+                        http_server,
+                        "should_run_synthetic_server_warmup",
+                        return_value=True,
+                    ),
+                    mock.patch.object(
+                        http_server,
+                        "_wait_until_http_live",
+                        new_callable=mock.AsyncMock,
+                    ),
+                    mock.patch.object(http_server, "run_async_client_warmup", warm),
+                    mock.patch.object(
+                        http_server,
+                        "maybe_apply_auto_residency",
+                        new_callable=mock.AsyncMock,
+                    ) as adjust,
+                    mock.patch.object(http_server.os, "kill") as kill,
+                ):
+                    await http_server._run_server_warmup_after_http_live(app)
+                adjust.assert_awaited_once_with(args, client.forward)
+                self.assertEqual(warm.await_count, 2)
+                self.assertTrue(warm.await_args.kwargs["rewarm"])
+                self.assertEqual(kill.called, final_error is not None)
+                self.assertEqual(client.failure_reason is None, final_error is None)
+                self.assertTrue(done.is_set())
 
     async def test_failed_warmup_reports_the_error_and_refuses_held_posts(self):
         client = AsyncSchedulerClient()
@@ -511,6 +562,93 @@ class _RunningProcess:
 
 
 class TestServerManagerReadiness(unittest.TestCase):
+    def test_image_case_warmup_uses_one_frame_for_omni_model(self):
+        case = SimpleNamespace(
+            server_args=SimpleNamespace(modality="image"),
+            sampling_params=SimpleNamespace(
+                output_size="832x480",
+                num_frames=None,
+                fps=None,
+                seconds=1,
+                num_outputs_per_prompt=1,
+                image_path=None,
+                extras={"num_inference_steps": 35},
+            ),
+        )
+
+        with mock.patch(
+            "sglang.multimodal_gen.test.server.test_server_common."
+            "get_sampling_param_field_names_for_server_args",
+            return_value=frozenset({"num_inference_steps"}),
+        ):
+            self.assertEqual(
+                _case_warmup_sampling_params(case),
+                {
+                    "width": 832,
+                    "height": 480,
+                    "num_frames": 1,
+                    "num_inference_steps": 35,
+                },
+            )
+
+    def test_image_case_warmup_keeps_explicit_frames_and_inputs(self):
+        case = SimpleNamespace(
+            server_args=SimpleNamespace(modality="image"),
+            sampling_params=SimpleNamespace(
+                output_size="1024x1024",
+                num_frames=4,
+                fps=None,
+                seconds=1,
+                num_outputs_per_prompt=2,
+                image_path=["first.png", "second.png"],
+                extras={"enable_upscaling": True, "test_only": "ignored"},
+            ),
+        )
+
+        with mock.patch(
+            "sglang.multimodal_gen.test.server.test_server_common."
+            "get_sampling_param_field_names_for_server_args",
+            return_value=frozenset({"enable_upscaling"}),
+        ):
+            params = _case_warmup_sampling_params(case)
+            self.assertEqual(
+                params,
+                {
+                    "width": 1024,
+                    "height": 1024,
+                    "num_frames": 4,
+                    "num_outputs_per_prompt": 2,
+                    "image_path": [server_warmup.MINIMUM_PICTURE_BASE64_FOR_WARMUP] * 2,
+                    "enable_upscaling": True,
+                },
+            )
+        for source in params["image_path"]:
+            self.assertEqual(load_image(source).size, (64, 64))
+
+    def test_video_case_warmup_matches_endpoint_default_fps(self):
+        case = SimpleNamespace(
+            server_args=SimpleNamespace(modality="video"),
+            sampling_params=SimpleNamespace(
+                output_size="",
+                num_frames=None,
+                fps=None,
+                seconds=2,
+                num_outputs_per_prompt=1,
+                image_path=None,
+                extras={},
+            ),
+        )
+
+        with mock.patch(
+            "sglang.multimodal_gen.test.server.test_server_common."
+            "get_sampling_param_field_names_for_server_args",
+            return_value=frozenset(),
+        ):
+            self.assertEqual(
+                _case_warmup_sampling_params(case),
+                {"num_frames": 48},
+            )
+
     def test_waits_for_health_after_http_startup(self):
         manager = ServerManager("test-model", port=11000, wait_deadline=1)
         with tempfile.TemporaryDirectory() as temp_dir:
@@ -533,8 +671,14 @@ class TestServerManagerReadiness(unittest.TestCase):
             ["http://127.0.0.1:11000/health"] * 2,
         )
 
-    def test_start_cleans_up_process_when_readiness_fails(self):
-        manager = ServerManager("test-model", port=11000, wait_deadline=1)
+    def test_start_preserves_quoted_args_and_cleans_up_on_readiness_failure(self):
+        warmup = '{"height":720,"width":1280}'
+        manager = ServerManager(
+            "test-model",
+            port=11000,
+            wait_deadline=1,
+            extra_args=f"--warmup-sampling-params '{warmup}'",
+        )
         process = SimpleNamespace(pid=123, stdout=None)
 
         with tempfile.TemporaryDirectory() as temp_dir:
@@ -547,7 +691,7 @@ class TestServerManagerReadiness(unittest.TestCase):
                 mock.patch(
                     "sglang.multimodal_gen.test.server.test_server_utils.subprocess.Popen",
                     return_value=process,
-                ),
+                ) as subprocess_popen,
                 mock.patch.object(
                     manager,
                     "_wait_for_ready",
@@ -564,6 +708,8 @@ class TestServerManagerReadiness(unittest.TestCase):
                     manager.start()
 
         kill_process.assert_called_once_with(123)
+        command = subprocess_popen.call_args.args[0]
+        self.assertEqual(command[command.index("--warmup-sampling-params") + 1], warmup)
 
 
 if __name__ == "__main__":

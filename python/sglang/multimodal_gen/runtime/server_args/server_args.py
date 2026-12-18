@@ -459,12 +459,18 @@ class ServerArgs(DisaggServerArgsMixin):
     pin_cpu_memory: bool = True
     ltx2_two_stage_device_mode: str | None = None
     _explicit_arg_names: set[str] = field(default_factory=set, repr=False)
-    # component name -> feature that requires it resident; the first owner wins
+    _automatic_component_attention_backend_keys: set[str] = field(
+        default_factory=set, init=False, repr=False
+    )
+    # component name -> owning feature; the first (loader-time) owner wins so
+    # a runtime feature's rollback can never release a loader hard requirement
     _required_resident_components: dict[str, str] = field(
         default_factory=dict, init=False, repr=False
     )
-    # runtime placement chosen by auto residency, kept apart from the
-    # configured placement so it can be undone without touching CLI choices
+    # Warmup-calibrated serving placement. This is deliberately separate from
+    # configured CLI placement and loader hard requirements: calibration can
+    # move among all three runtime modes, while a loader-owned resident
+    # requirement must remain authoritative.
     _auto_residency_modes: dict[str, str] = field(
         default_factory=dict, init=False, repr=False
     )
@@ -2136,6 +2142,17 @@ class ServerArgs(DisaggServerArgsMixin):
                 f"got {configured_mode!r} from an explicit residency option"
             )
         self._required_resident_components.setdefault(component_name, feature_name)
+
+    def release_required_component_residency(
+        self, component_name: str, *, feature_name: str
+    ) -> None:
+        """Undo ``require_component_resident`` for the same owning feature.
+
+        A release with a different owner is a no-op: an auto-residency
+        rollback must not clear a loader's hard residency requirement.
+        """
+        if self._required_resident_components.get(component_name) == feature_name:
+            del self._required_resident_components[component_name]
 
     def should_use_fsdp_for_component(self, component_name: str) -> bool:
         return bool(

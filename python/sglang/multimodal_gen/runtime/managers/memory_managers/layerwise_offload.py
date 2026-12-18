@@ -14,15 +14,7 @@ import weakref
 from collections.abc import Iterable, Iterator, Mapping, Sequence
 from contextlib import ExitStack, contextmanager, nullcontext
 from time import perf_counter
-from typing import (
-    Any,
-    Callable,
-    Dict,
-    List,
-    Optional,
-    Set,
-    Tuple,
-)
+from typing import Any, Callable, Dict, List, Optional, Set, Tuple
 
 import torch
 from torch.distributed.tensor import DTensor
@@ -66,13 +58,80 @@ from sglang.multimodal_gen.runtime.utils.logging_utils import init_logger
 logger = init_logger(__name__)
 
 
+def _align_numel_offset(
+    offset: int, dtype: torch.dtype, alignment_bytes: int = 32
+) -> int:
+    element_size = torch.empty((), dtype=dtype).element_size()
+    alignment_numel = max(1, alignment_bytes // element_size)
+    remainder = offset % alignment_numel
+    return offset if remainder == 0 else offset + alignment_numel - remainder
+
+
+def estimate_layer_weight_bytes(
+    layers: torch.nn.ModuleList | torch.nn.Sequential,
+) -> dict[int, int]:
+    """Physical per-layer store sizes using the real manager's packing rules."""
+    grouped: dict[int, dict[torch.dtype, list[torch.Tensor]]] = {}
+    for name, tensor in layers.named_parameters():
+        layer_index_text, separator, _ = name.partition(".")
+        if not separator or not layer_index_text.isdigit():
+            continue
+        layer_index = int(layer_index_text)
+        local_tensor = tensor.to_local() if isinstance(tensor, DTensor) else tensor
+        grouped.setdefault(layer_index, {}).setdefault(local_tensor.dtype, []).append(
+            local_tensor
+        )
+
+    totals = {layer_index: 0 for layer_index in range(len(layers))}
+    for layer_index, dtype_to_tensors in grouped.items():
+        for dtype, tensors in dtype_to_tensors.items():
+            contiguous_numel = 0
+            for tensor in tensors:
+                if tensor.is_contiguous():
+                    contiguous_numel = _align_numel_offset(contiguous_numel, dtype)
+                    contiguous_numel += tensor.numel()
+                    continue
+                storage_numel = (
+                    0
+                    if tensor.numel() == 0
+                    else 1
+                    + sum(
+                        (size - 1) * abs(stride)
+                        for size, stride in zip(tensor.shape, tensor.stride())
+                    )
+                )
+                totals[layer_index] += storage_numel * tensor.element_size()
+            totals[layer_index] += (
+                contiguous_numel * torch.empty((), dtype=dtype).element_size()
+            )
+    return totals
+
+
+HOST_PIN_RELEASE_MIN_BYTES = 1 << 30
+
+
+def release_unused_pinned_memory() -> None:
+    """Return unreferenced cached HostPin blocks to the CUDA driver.
+
+    ``torch.cuda.empty_cache()`` only covers device allocations. PyTorch's
+    host caching allocator currently exposes its corresponding operation via
+    this internal binding; keeping the call isolated makes the compatibility
+    boundary explicit until a public API is available.
+    """
+    if not current_platform.is_cuda():
+        return
+    gc.collect()
+    torch._C._host_emptyCache()
+
+
 def compute_streamed_layers(
     *, num_layers: int, resident_layers: int, policy: str
 ) -> tuple[int, ...]:
     """Which layer indices are streamed rather than held on the GPU.
 
-    Both policies stream the same *count* of layers, so they cost the same
-    memory and move the same bytes. They differ only in when those bytes move:
+    Both policies stream the same *count* of layers. Their byte footprints are
+    usually close, but can differ when layer sizes are nonuniform. Their main
+    difference is when those bytes move:
 
     ``leading``  keeps layers ``0..r-1`` and streams the tail. Every streamed
                  layer sits next to another streamed layer, so the transfers
@@ -80,8 +139,8 @@ def compute_streamed_layers(
                  step, and each has exactly one layer of compute to hide behind.
 
     ``strided``  spreads the streamed layers evenly across the whole step, so
-                 the same bytes move over ``n`` layers instead of ``n-r`` and
-                 the peak concurrent traffic drops by ``n/(n-r)``.
+                 traffic moves over ``n`` layers instead of ``n-r`` and the
+                 peak concurrent traffic drops by ``n/(n-r)``.
 
     What that buys is contention, not bandwidth and not stalls. Profiling the
     two policies on an 8-GPU run shows the same HtoD volume to within 0.1%, the
@@ -213,19 +272,22 @@ def restore_host_resident_tables(
 def _install_host_gather_hooks(
     module: torch.nn.Module, device: torch.device | str
 ) -> None:
-    """Run this module's gather on the host, move only the result."""
+    """Run this module's gather beside its current weight, move only the result."""
 
-    def _inputs_to_host(_module, args, kwargs):
+    def _inputs_to_table(_module, args, kwargs):
         if not args or not torch.is_tensor(args[0]):
             return None
-        return (args[0].to("cpu"),) + args[1:], kwargs
+        # A runtime residency promotion can later materialize this table on
+        # the device.  Keep the gather input colocated with its current
+        # weight instead of unconditionally moving it back to the host.
+        return (args[0].to(_module.weight.device),) + args[1:], kwargs
 
     def _output_to_device(_module, _args, output):
         if not torch.is_tensor(output):
             return output
         return output.to(device, non_blocking=True)
 
-    module.register_forward_pre_hook(_inputs_to_host, with_kwargs=True)
+    module.register_forward_pre_hook(_inputs_to_table, with_kwargs=True)
     module.register_forward_hook(_output_to_device)
 
 
@@ -1228,21 +1290,6 @@ class LayerwiseOffloadManager:
     ) -> torch.Tensor:
         return self._wrap_for_target(target, self._get_shared_empty_tensor(dtype))
 
-    @staticmethod
-    def _get_alignment_numel(dtype: torch.dtype, alignment_bytes: int = 32) -> int:
-        element_size = torch.empty((), dtype=dtype).element_size()
-        return max(1, alignment_bytes // element_size)
-
-    @classmethod
-    def _align_numel_offset(
-        cls, offset: int, dtype: torch.dtype, alignment_bytes: int = 32
-    ) -> int:
-        alignment_numel = cls._get_alignment_numel(dtype, alignment_bytes)
-        remainder = offset % alignment_numel
-        if remainder == 0:
-            return offset
-        return offset + alignment_numel - remainder
-
     @torch.compiler.disable
     def _initialize(self) -> None:
         if not self.enabled:
@@ -1269,39 +1316,42 @@ class LayerwiseOffloadManager:
     def _layer_byte_totals(
         self, layer_groups: Dict
     ) -> Tuple[Dict[int, int], Dict[int, int]]:
-        """Per layer: (host allocation bytes, checkpoint-view bytes)."""
+        """Per layer: (planned host-store bytes, checkpoint-view bytes)."""
         totals: Dict[int, int] = {}
         mapped: Dict[int, int] = {}
         for layer_idx, dtype_to_params in layer_groups.items():
             total = 0
             from_mapping = 0
             for dtype, weights in dtype_to_params.items():
-                offset = 0
+                contiguous_numel = 0
+                anonymous_numel = 0
                 for _, weight in weights:
                     tensor = self._to_local_tensor(weight)
                     if tensor.is_contiguous():
-                        offset = (
-                            self._align_numel_offset(offset, dtype) + tensor.numel()
-                        )
-                        tensor_bytes = tensor.numel() * dtype.itemsize
-                    else:
-                        # match empty_strided's allocation, including view holes
-                        tensor_bytes = (
-                            torch.empty_strided(
-                                tensor.shape,
-                                tensor.stride(),
-                                dtype=dtype,
-                                device="meta",
+                        contiguous_numel = _align_numel_offset(contiguous_numel, dtype)
+                        contiguous_numel += tensor.numel()
+                        if not self._mapped_regions.holds(tensor):
+                            anonymous_numel = _align_numel_offset(
+                                anonymous_numel, dtype
                             )
-                            .untyped_storage()
-                            .nbytes()
+                            anonymous_numel += tensor.numel()
+                        continue
+                    # match empty_strided's allocation, including view holes
+                    storage_bytes = (
+                        torch.empty_strided(
+                            tensor.shape,
+                            tensor.stride(),
+                            dtype=dtype,
+                            device="meta",
                         )
-                        total += tensor_bytes
-                    # Not the storage size: views split from one fused checkpoint
-                    # tensor share its storage, which would be counted per view.
+                        .untyped_storage()
+                        .nbytes()
+                    )
+                    total += storage_bytes
                     if self._mapped_regions.holds(tensor):
-                        from_mapping += tensor_bytes
-                total += offset * dtype.itemsize
+                        from_mapping += storage_bytes
+                total += contiguous_numel * dtype.itemsize
+                from_mapping += (contiguous_numel - anonymous_numel) * dtype.itemsize
             totals[layer_idx] = total
             mapped[layer_idx] = from_mapping
         return totals, mapped
@@ -1351,7 +1401,7 @@ class LayerwiseOffloadManager:
         pinned_bytes = 0
         hosting: Dict[int, str] = {}
         pin_order: List[int] = []
-        spendable = self._pin_budget.spendable_bytes if self._pin_budget else 0
+        spendable = self._pin_budget.spendable_bytes
         streamed = [idx for idx in self._streamed_order if idx in totals]
         resident = [idx for idx in sorted(totals) if idx not in set(streamed)]
         for layer_idx in streamed + resident:
@@ -1403,7 +1453,7 @@ class LayerwiseOffloadManager:
                     anonymous_new_bytes() / 1024**3,
                     host_memory_available_bytes() / 1024**3,
                 )
-        if pinned_bytes and self._pin_budget is not None:
+        if pinned_bytes:
             self._pin_budget.request(
                 component_name=self._pin_component_name, weight_bytes=pinned_bytes
             )
@@ -1614,7 +1664,7 @@ class LayerwiseOffloadManager:
                     # satisfy a 32-byte alignment contract. Reusing one flat buffer
                     # is still fine, but each logical tensor slice must start on an
                     # aligned offset inside that buffer.
-                    current_offset = self._align_numel_offset(current_offset, dtype)
+                    current_offset = _align_numel_offset(current_offset, dtype)
                     aligned_offsets[name] = current_offset
                     current_offset += local_weight.numel()
 
@@ -2967,6 +3017,11 @@ class LayerwiseOffloadManager:
         self._residency_active = False
         return previous
 
+    def set_resident_layers(self, resident_layers: int) -> int:
+        """Change only the stage-scoped resident-layer count."""
+        previous, _ = self.set_residency_layout(resident_layers, self.residency_policy)
+        return previous
+
     def has_cpu_weight(self, name: str) -> bool:
         """True if ``name`` is stored in this manager's CPU buffers."""
         if not self.enabled:
@@ -3017,67 +3072,74 @@ class LayerwiseOffloadManager:
                 cpu_buffer = self._consolidated_cpu_weights[layer_idx][dtype]
                 yield name, cpu_buffer[offset : offset + numel].reshape(shape)
 
+    def prepare_layer_for_forward(self, layer_idx: int) -> None:
+        """Materialize one managed layer and schedule its successors.
+
+        Forward hooks normally own this lifecycle. Model-specific forwards that
+        intentionally call a block's internals instead of ``block(...)`` must
+        invoke this method explicitly, because PyTorch cannot run that block's
+        hooks when its ``__call__`` is bypassed.
+        """
+        if layer_idx == 0:
+            self._activate_residency()
+            self.prepare_for_next_req(non_blocking=False)
+        elif (
+            self._last_forwarded_layer is not None
+            and layer_idx > self._last_forwarded_layer + 1
+        ):
+            self._release_skip_gap(
+                last_ran=self._last_forwarded_layer, next_ran=layer_idx
+            )
+        if layer_idx not in self._gpu_layers:
+            # LTX audio VAE traverses decoder.up in reverse order.
+            self.prefetch_layer(layer_idx, non_blocking=False)
+        if self.copy_stream is not None:
+            compute_stream = torch.get_device_module().current_stream()
+            if self._graph_capture_keepalive is not None:
+                # join the capture stream in this segment, not across graph breaks
+                compute_stream.wait_stream(self.copy_stream)
+            elif layer_idx in self._prefetch_events:
+                compute_stream.wait_event(self._prefetch_events[layer_idx])
+
+        if self.residency_policy == RESIDENCY_POLICY_STRIDED:
+            # Top up the stream at every layer rather than in bursts of
+            # prefetch_size. Under `strided` the next streamed layer can be
+            # several layers away, so index-based bursts would issue it late.
+            for layer_to_prefetch in self._next_streamed(
+                after=layer_idx, count=self.prefetch_size
+            ):
+                self.prefetch_layer(layer_to_prefetch, non_blocking=True)
+        elif self.prefetch_size and layer_idx % self.prefetch_size == 0:
+            for index in range(
+                layer_idx + self.prefetch_size,
+                layer_idx + 2 * self.prefetch_size,
+            ):
+                self.prefetch_layer(index % self.num_layers, non_blocking=True)
+
+        successor = getattr(self.model, "layerwise_prefetch_successor", None)
+        if successor is not None:
+            successor(self, layer_idx)
+
+    def finish_layer_forward(self, layer_idx: int) -> None:
+        """Release a streamed layer after its forward completes."""
+        self._last_forwarded_layer = layer_idx
+        self.release_layer(layer_idx)
+
     def register_forward_hooks(self) -> None:
         if not self.enabled:
             return
 
         layers = dict(self.model.named_modules())[self.layers_attr_str]
 
-        def make_pre_hook(i):
+        def make_pre_hook(layer_idx):
             def hook(module, input):
-                if i == 0:
-                    self._activate_residency()
-                    self.prepare_for_next_req(non_blocking=False)
-                elif (
-                    self._last_forwarded_layer is not None
-                    and i > self._last_forwarded_layer + 1
-                ):
-                    self._release_skip_gap(
-                        last_ran=self._last_forwarded_layer, next_ran=i
-                    )
-                if i not in self._gpu_layers:
-                    # LTX audio VAE traverses decoder.up in reverse order
-                    self.prefetch_layer(i, non_blocking=False)
-                if self.copy_stream is not None:
-                    compute_stream = torch.get_device_module().current_stream()
-                    if self._graph_capture_keepalive is not None:
-                        # Copies use the capture stream; join at the consumer in
-                        # this segment instead of carrying an event across breaks.
-                        compute_stream.wait_stream(self.copy_stream)
-                    elif i in self._prefetch_events:
-                        compute_stream.wait_event(self._prefetch_events[i])
-
-                if self.residency_policy == RESIDENCY_POLICY_STRIDED:
-                    # Top up the stream at every layer rather than in bursts of
-                    # prefetch_size. Under `strided` the next streamed layer can
-                    # be several layers away, so a burst schedule keyed on index
-                    # arithmetic would either skip it or issue it late; asking
-                    # for "the next N streamed layers" is the same request every
-                    # layer and prefetch_layer is idempotent, so the repeats are
-                    # free. This is what buys the wider hiding window: the
-                    # transfer is issued as soon as the previous streamed layer
-                    # is done with, not one layer before it is needed.
-                    for layer_to_prefetch in self._next_streamed(
-                        after=i, count=self.prefetch_size
-                    ):
-                        self.prefetch_layer(layer_to_prefetch, non_blocking=True)
-                # trigger batch prefetch (i + prefetch_size ~ i + 2 * prefetch_size) if needed
-                elif self.prefetch_size and i % self.prefetch_size == 0:
-                    for j in range(i + self.prefetch_size, i + 2 * self.prefetch_size):
-                        layer_to_prefetch = j % self.num_layers
-                        self.prefetch_layer(layer_to_prefetch, non_blocking=True)
-                successor = getattr(self.model, "layerwise_prefetch_successor", None)
-                if successor is not None:
-                    successor(self, i)
+                self.prepare_layer_for_forward(layer_idx)
 
             return hook
 
-        def make_post_hook(i):
+        def make_post_hook(layer_idx):
             def hook(module, input, output):
-                # previous, we wait here, until the copy stream for next layer is finished,
-                # now with any prefetch_size, only wait for the copy stream, when the copy stream is for the next layer
-                self._last_forwarded_layer = i
-                self.release_layer(i)
+                self.finish_layer_forward(layer_idx)
 
             return hook
 
@@ -3543,6 +3605,24 @@ class LayerwiseOffloadableModuleMixin:
                 continue
             manager.prepare_for_next_req(non_blocking=True)
 
+    def set_layerwise_resident_layers(self, resident_layers: int) -> tuple[int, ...]:
+        """Apply one CLI-compatible resident-layer value to every layer group."""
+        targets = tuple(
+            min(max(0, int(resident_layers)), manager.num_layers)
+            for manager in self.layerwise_offload_managers
+        )
+        return self.set_layerwise_resident_layer_counts(targets)
+
+    def set_layerwise_resident_layer_counts(
+        self, resident_layers: Sequence[int]
+    ) -> tuple[int, ...]:
+        """Apply an exact resident-layer count to every managed layer group."""
+        previous, _ = self.set_layerwise_residency_layout(
+            resident_layers,
+            self.layerwise_residency_policies(),
+        )
+        return previous
+
     def layerwise_residency_policies(self) -> tuple[str, ...]:
         return tuple(
             manager.residency_policy for manager in self.layerwise_offload_managers
@@ -3652,6 +3732,19 @@ class LayerwiseOffloadableModuleMixin:
     ) -> None:
         self.set_layerwise_pinned_layers(pinned_layers)
 
+    def layerwise_pinned_host_bytes(self) -> int:
+        return sum(
+            manager.pinned_host_weight_bytes()
+            for manager in self.layerwise_offload_managers
+            if manager.enabled
+        )
+
+    def restore_layerwise_resident_layers(self, resident_layers: Sequence[int]) -> None:
+        """Restore exact per-group counts captured before an automatic change."""
+        if len(resident_layers) != len(self.layerwise_offload_managers):
+            raise ValueError("layerwise resident-layer group count changed")
+        self.set_layerwise_resident_layer_counts(resident_layers)
+
     def prefetch_layerwise_attr(
         self, layers_attr: str, layer_idx: int, *, non_blocking: bool = True
     ) -> None:
@@ -3704,11 +3797,201 @@ class LayerwiseOffloadableModuleMixin:
         if self.layerwise_offload_managers is None:
             return
         for manager in self.layerwise_offload_managers:
+            if manager.enabled:
+                # already armed; re-registering would double the forward hooks
+                continue
             if manager._configured:
                 manager.enabled = True
                 manager.sync_all_layers_to_cpu()
                 manager.release_all()
                 manager.register_forward_hooks()
+
+    def remove_layerwise_offload(self, *, to_cpu: bool = False) -> None:
+        """Restore an ordinary component-managed module.
+
+        HostPin allowances are returned first. Resident targets materialize
+        every real layer on the device. Component-offload targets instead bind
+        the manager's existing host tensors directly, avoiding a transient full
+        device copy that can OOM while undoing a lazily configured placement.
+        """
+        managers = list(self.layerwise_offload_managers or ())
+        if not managers:
+            return
+        for manager in managers:
+            manager.set_pinned_layers(())
+        if to_cpu:
+            parameters = dict(self.named_parameters())
+            with torch.inference_mode(False), torch.no_grad():
+                for manager in managers:
+                    if manager.enabled:
+                        # Inference weights are immutable, but preserve any
+                        # materialized update before releasing device tensors.
+                        manager.sync_all_layers_to_cpu()
+                        manager.release_all()
+                        manager.remove_forward_hooks()
+                        manager.enabled = False
+                    for name, host_tensor in manager.iter_cpu_weights():
+                        parameter = parameters.get(name)
+                        if parameter is None:
+                            raise RuntimeError(
+                                f"layerwise parameter {name!r} disappeared"
+                            )
+                        local_tensor = host_tensor.detach()
+                        parameter.data = (
+                            manager._wrap_for_target(parameter, local_tensor)
+                            if isinstance(parameter, DTensor)
+                            else local_tensor
+                        )
+                for name, host_tensor in self._parked_non_layer_weights.items():
+                    parameter = parameters.get(name)
+                    if parameter is not None:
+                        parameter.data = host_tensor
+            if current_platform.is_mps():
+                self.restore_mps_cpu_non_layer_weights()
+            self.to("cpu")
+        else:
+            self.restore_non_layer_weights()
+            self.disable_offload()
+        self.layerwise_offload_managers = []
+        self._parked_non_layer_weights.clear()
+        self._park_placeholders.clear()
+
+    def finalize_resident_layerwise_placement(self) -> None:
+        """Discard offload stores once a resident placement has passed validation."""
+        managers = list(self.layerwise_offload_managers or ())
+        if not managers:
+            return
+        if any(manager.enabled for manager in managers):
+            raise RuntimeError(
+                "cannot finalize a resident placement while offload is enabled"
+            )
+        released_pinned_bytes = sum(
+            manager.pinned_host_weight_bytes() for manager in managers
+        )
+        for manager in managers:
+            manager.release_host_stores()
+        self.layerwise_offload_managers = []
+        self._parked_non_layer_weights.clear()
+        self._park_placeholders.clear()
+        # Emptying the host cache also drops the pinned blocks component-offload
+        # modules recycle for their per-request D2H copies (re-pinning 14 GiB
+        # costs ~5 s), so only a sizeable release is worth that.
+        if released_pinned_bytes >= HOST_PIN_RELEASE_MIN_BYTES:
+            release_unused_pinned_memory()
+
+
+class LayerwiseUsageTracker:
+    """Temporary per-layer call counters for one calibration request.
+
+    Managers cannot provide this information when layerwise offload has not
+    been configured yet or was disabled by a resident placement. Observe the
+    declared layer groups directly and remove every hook before returning, so
+    ordinary serving requests pay no counter or hook-dispatch cost.
+
+    One module-global hook dispatches by layer identity instead of a hook per
+    layer: models choose fast paths that require hook-free blocks, and a
+    calibration warmup must run, and so compile and verify, the path serving
+    takes.
+    """
+
+    def __init__(
+        self,
+        modules: Mapping[str, object],
+        *,
+        stage_name_provider: Callable[[], str | None] | None = None,
+    ) -> None:
+        self._handles: list[Any] = []
+        self._recorders: dict[int, Callable[..., None]] = {}
+        self._counts: dict[str, dict[str, list[int]]] = {}
+        self._counts_by_stage: dict[str, dict[str, dict[str, list[int]]]] = {}
+        self._stage_name_provider = stage_name_provider
+        for component_name, module in modules.items():
+            if not isinstance(module, LayerwiseOffloadableModuleMixin):
+                continue
+            named_modules = dict(module.named_modules())
+            component_counts: dict[str, list[int]] = {}
+            for layer_name in module.layer_names:
+                layers = named_modules.get(layer_name)
+                if not isinstance(layers, (torch.nn.ModuleList, torch.nn.Sequential)):
+                    continue
+                counts = [0] * len(layers)
+                if not counts:
+                    continue
+                component_counts[layer_name] = counts
+                for layer_index, layer in enumerate(layers):
+
+                    def record_use(
+                        _module,
+                        _inputs,
+                        *,
+                        target_counts=counts,
+                        target_index=layer_index,
+                        target_component_name=component_name,
+                        target_layer_name=layer_name,
+                        target_layer_count=len(layers),
+                    ) -> None:
+                        target_counts[target_index] += 1
+                        if self._stage_name_provider is None:
+                            return
+                        stage_name = self._stage_name_provider()
+                        if stage_name is None:
+                            return
+                        stage_counts = self._counts_by_stage.setdefault(stage_name, {})
+                        component_stage_counts = stage_counts.setdefault(
+                            target_component_name, {}
+                        )
+                        layer_stage_counts = component_stage_counts.setdefault(
+                            target_layer_name, [0] * target_layer_count
+                        )
+                        layer_stage_counts[target_index] += 1
+
+                    self._recorders[id(layer)] = record_use
+            if component_counts:
+                self._counts[component_name] = component_counts
+        if self._recorders:
+            recorders = self._recorders
+
+            def dispatch(module, inputs) -> None:
+                record_use = recorders.get(id(module))
+                if record_use is not None:
+                    record_use(module, inputs)
+
+            self._handles.append(
+                torch.nn.modules.module.register_module_forward_pre_hook(dispatch)
+            )
+
+    def finish(self) -> dict[str, dict[str, tuple[int, ...]]]:
+        counts, _ = self.finish_with_stages()
+        return counts
+
+    def finish_with_stages(
+        self,
+    ) -> tuple[
+        dict[str, dict[str, tuple[int, ...]]],
+        dict[str, dict[str, dict[str, tuple[int, ...]]]],
+    ]:
+        for handle in self._handles:
+            handle.remove()
+        self._handles.clear()
+        self._recorders.clear()
+        counts = {
+            component_name: {
+                layer_name: tuple(counts)
+                for layer_name, counts in component_counts.items()
+            }
+            for component_name, component_counts in self._counts.items()
+        }
+        counts_by_stage = {
+            stage_name: {
+                component_name: {
+                    layer_name: tuple(counts)
+                    for layer_name, counts in component_counts.items()
+                }
+                for component_name, component_counts in stage_counts.items()
+            }
+            for stage_name, stage_counts in self._counts_by_stage.items()
+        }
+        return counts, counts_by_stage
 
 
 @contextmanager
@@ -4181,7 +4464,7 @@ def configure_layerwise_offload_modules(
             # back to 1 here turns the benefit ranking into a bare-bytes
             # ranking, and a once-per-request encoder can then outrank the
             # stepped DiT for the pin budget.
-            model_path = getattr(server_args, "model_path", None)
+            model_path = server_args.model_path
             if model_path:
                 model_info = get_model_info(
                     model_path,
@@ -4193,7 +4476,7 @@ def configure_layerwise_offload_modules(
                     sampling_cls = model_info.sampling_param_cls
         if sampling_cls is None:
             return 1
-        steps = getattr(sampling_cls(), "num_inference_steps", None)
+        steps = sampling_cls().num_inference_steps
         if not steps:
             return 1
         return max(1, int(steps))
@@ -4229,7 +4512,13 @@ def configure_layerwise_offload_modules(
     )
     if pin_budget is None:
         pin_budget = server_args.host_pin_budget()
-    logger.info("Layerwise offload host memory: %s", describe_host_memory())
+    logger.info(
+        "Layerwise offload host memory: %s; this worker may pin %.2f GiB "
+        "after splitting the node allowance across %d local workers",
+        describe_host_memory(),
+        pin_budget.spendable_bytes / 1024**3,
+        server_args.node_local_gpu_worker_count,
+    )
 
     for component_name in selected_pipeline_component_names:
         module = modules[component_name]
@@ -4274,162 +4563,3 @@ def configure_layerwise_offload_modules(
     elif warn_missing:
         logger.debug("No selected pipeline component enabled layerwise offload")
     return configured_component_names
-
-
-def _align_numel_offset(
-    offset: int, dtype: torch.dtype, alignment_bytes: int = 32
-) -> int:
-    element_size = torch.empty((), dtype=dtype).element_size()
-    alignment_numel = max(1, alignment_bytes // element_size)
-    remainder = offset % alignment_numel
-    return offset if remainder == 0 else offset + alignment_numel - remainder
-
-
-def estimate_layer_weight_bytes(
-    layers: torch.nn.ModuleList | torch.nn.Sequential,
-) -> dict[int, int]:
-    """Physical per-layer store sizes using the real manager's packing rules."""
-    grouped: dict[int, dict[torch.dtype, list[torch.Tensor]]] = {}
-    for name, tensor in layers.named_parameters():
-        layer_index_text, separator, _ = name.partition(".")
-        if not separator or not layer_index_text.isdigit():
-            continue
-        layer_index = int(layer_index_text)
-        local_tensor = tensor.to_local() if isinstance(tensor, DTensor) else tensor
-        grouped.setdefault(layer_index, {}).setdefault(local_tensor.dtype, []).append(
-            local_tensor
-        )
-
-    totals = {layer_index: 0 for layer_index in range(len(layers))}
-    for layer_index, dtype_to_tensors in grouped.items():
-        for dtype, tensors in dtype_to_tensors.items():
-            contiguous_numel = 0
-            for tensor in tensors:
-                if tensor.is_contiguous():
-                    contiguous_numel = _align_numel_offset(contiguous_numel, dtype)
-                    contiguous_numel += tensor.numel()
-                    continue
-                storage_numel = (
-                    0
-                    if tensor.numel() == 0
-                    else 1
-                    + sum(
-                        (size - 1) * abs(stride)
-                        for size, stride in zip(tensor.shape, tensor.stride())
-                    )
-                )
-                totals[layer_index] += storage_numel * tensor.element_size()
-            totals[layer_index] += (
-                contiguous_numel * torch.empty((), dtype=dtype).element_size()
-            )
-    return totals
-
-
-def release_unused_pinned_memory() -> None:
-    """Return unreferenced cached HostPin blocks to the CUDA driver.
-
-    ``torch.cuda.empty_cache()`` only covers device allocations. PyTorch's
-    host caching allocator currently exposes its corresponding operation via
-    this internal binding; keeping the call isolated makes the compatibility
-    boundary explicit until a public API is available.
-    """
-    if not current_platform.is_cuda():
-        return
-    gc.collect()
-    torch._C._host_emptyCache()
-
-
-class LayerwiseUsageTracker:
-    """Temporary per-layer call counters for one calibration request.
-
-    Managers cannot provide this information when layerwise offload has not
-    been configured yet or was disabled by a resident placement. Observe the
-    declared layer groups directly and remove every hook before returning, so
-    ordinary serving requests pay no counter or hook-dispatch cost.
-    """
-
-    def __init__(
-        self,
-        modules: Mapping[str, object],
-        *,
-        stage_name_provider: Callable[[], str | None] | None = None,
-    ) -> None:
-        self._handles: list[Any] = []
-        self._counts: dict[str, dict[str, list[int]]] = {}
-        self._counts_by_stage: dict[str, dict[str, dict[str, list[int]]]] = {}
-        self._stage_name_provider = stage_name_provider
-        for component_name, module in modules.items():
-            if not isinstance(module, LayerwiseOffloadableModuleMixin):
-                continue
-            named_modules = dict(module.named_modules())
-            component_counts: dict[str, list[int]] = {}
-            for layer_name in module.layer_names:
-                layers = named_modules.get(layer_name)
-                if not isinstance(layers, (torch.nn.ModuleList, torch.nn.Sequential)):
-                    continue
-                counts = [0] * len(layers)
-                if not counts:
-                    continue
-                component_counts[layer_name] = counts
-                for layer_index, layer in enumerate(layers):
-
-                    def record_use(
-                        _module,
-                        _inputs,
-                        *,
-                        target_counts=counts,
-                        target_index=layer_index,
-                        target_component_name=component_name,
-                        target_layer_name=layer_name,
-                        target_layer_count=len(layers),
-                    ) -> None:
-                        target_counts[target_index] += 1
-                        if self._stage_name_provider is None:
-                            return
-                        stage_name = self._stage_name_provider()
-                        if stage_name is None:
-                            return
-                        stage_counts = self._counts_by_stage.setdefault(stage_name, {})
-                        component_stage_counts = stage_counts.setdefault(
-                            target_component_name, {}
-                        )
-                        layer_stage_counts = component_stage_counts.setdefault(
-                            target_layer_name, [0] * target_layer_count
-                        )
-                        layer_stage_counts[target_index] += 1
-
-                    self._handles.append(layer.register_forward_pre_hook(record_use))
-            if component_counts:
-                self._counts[component_name] = component_counts
-
-    def finish(self) -> dict[str, dict[str, tuple[int, ...]]]:
-        counts, _ = self.finish_with_stages()
-        return counts
-
-    def finish_with_stages(
-        self,
-    ) -> tuple[
-        dict[str, dict[str, tuple[int, ...]]],
-        dict[str, dict[str, dict[str, tuple[int, ...]]]],
-    ]:
-        for handle in self._handles:
-            handle.remove()
-        self._handles.clear()
-        counts = {
-            component_name: {
-                layer_name: tuple(counts)
-                for layer_name, counts in component_counts.items()
-            }
-            for component_name, component_counts in self._counts.items()
-        }
-        counts_by_stage = {
-            stage_name: {
-                component_name: {
-                    layer_name: tuple(counts)
-                    for layer_name, counts in component_counts.items()
-                }
-                for component_name, component_counts in stage_counts.items()
-            }
-            for stage_name, stage_counts in self._counts_by_stage.items()
-        }
-        return counts, counts_by_stage

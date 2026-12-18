@@ -15,7 +15,9 @@ from sglang.multimodal_gen.configs.pipeline_configs.diffusers_generic import (
 from sglang.multimodal_gen.configs.pipeline_configs.model_deployment_config import (
     ModelDeploymentConfig,
 )
-from sglang.multimodal_gen.configs.quantization.nunchaku import NunchakuSVDQuantArgs
+from sglang.multimodal_gen.configs.quantization.nunchaku import (
+    NunchakuSVDQuantArgs,
+)
 from sglang.multimodal_gen.runtime.disaggregation.roles import RoleType
 from sglang.multimodal_gen.runtime.entrypoints.openai.realtime.registry import (
     has_realtime_model_adapter,
@@ -52,6 +54,19 @@ if TYPE_CHECKING:
 
 logger = init_logger(__name__)
 
+PERFORMANCE_MODES = ("manual", "auto", "speed", "memory")
+
+DEFAULT_LAYERWISE_COMPONENT_ARG_NAMES = (
+    (LAYERWISE_OFFLOAD_TEXT_ENCODER_GROUP, "text_encoder_cpu_offload"),
+    (LAYERWISE_OFFLOAD_IMAGE_ENCODER_GROUP, "image_encoder_cpu_offload"),
+    (LAYERWISE_OFFLOAD_VAE_GROUP, "vae_cpu_offload"),
+)
+
+# task-type defaults for keep_resident_min_available_gb when a model does not pin
+# one: image vae is tiny so any datacenter gpu keeps it resident, video vae is
+# larger so it only stays resident on very-high-memory gpus
+IMAGE_GEN_KEEP_RESIDENT_MIN_AVAILABLE_GB = 45.0
+DEFAULT_KEEP_RESIDENT_MIN_AVAILABLE_GB = 120.0
 
 # Picked, not measured; what stays free holds activations and the other components.
 AUTO_DIT_MAX_DEVICE_FRACTION = 0.8
@@ -120,8 +135,7 @@ def auto_residency_args_skip_reason(server_args: ServerArgs) -> str | None:
         return "dynamic batching enabled"
     if not current_platform.is_cuda():
         return "requires CUDA"
-    # nothing applies calibrated placements yet, so warmup skips the probe and step floor
-    return "residency planner not available"
+    return None
 
 
 def fixed_loading_residency_components(
@@ -152,19 +166,6 @@ def fixed_loading_residency_components(
     return fixed
 
 
-PERFORMANCE_MODES = ("manual", "auto", "speed", "memory")
-
-DEFAULT_LAYERWISE_COMPONENT_ARG_NAMES = (
-    (LAYERWISE_OFFLOAD_TEXT_ENCODER_GROUP, "text_encoder_cpu_offload"),
-    (LAYERWISE_OFFLOAD_IMAGE_ENCODER_GROUP, "image_encoder_cpu_offload"),
-    (LAYERWISE_OFFLOAD_VAE_GROUP, "vae_cpu_offload"),
-)
-
-# task-type defaults for keep_resident_min_available_gb when a model does not pin
-# one: image vae is tiny so any datacenter gpu keeps it resident, video vae is
-# larger so it only stays resident on very-high-memory gpus
-IMAGE_GEN_KEEP_RESIDENT_MIN_AVAILABLE_GB = 45.0
-DEFAULT_KEEP_RESIDENT_MIN_AVAILABLE_GB = 120.0
 ALL_OFFLOAD_COMPONENTS = (
     LAYERWISE_OFFLOAD_DIT_GROUP,
     LAYERWISE_OFFLOAD_TEXT_ENCODER_GROUP,
@@ -323,7 +324,6 @@ class ServerArgsAutoTuner:
         args = self.server_args
         if self._placement_mode() != "auto" or current_platform.is_cpu():
             return
-
         # Explicit placement is component-scoped; unmatched components still
         # receive automatic defaults.
 

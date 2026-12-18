@@ -1,7 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 """Unit tests for warmup-calibrated auto residency adjustment."""
 
-import itertools
 from types import SimpleNamespace
 
 import pytest
@@ -10,16 +9,19 @@ import torch.nn as nn
 
 from sglang.multimodal_gen.configs.pipeline_configs.longlive2 import LongLive2T2VConfig
 from sglang.multimodal_gen.configs.quantization.nunchaku import NunchakuSVDQuantArgs
-from sglang.multimodal_gen.configs.sample.sampling_params import SamplingParams
 from sglang.multimodal_gen.configs.task_type import ModelTaskType
 from sglang.multimodal_gen.runtime.managers.memory_managers.auto_residency import (
     ACTIVATION_EXTRAPOLATION_MARGIN,
     GIB_BYTES,
+    MAX_LAYERWISE_COMPONENT_TARGETS,
+    MAX_LAYERWISE_PIN_TARGETS,
     MAX_LAYERWISE_POLICY_TARGETS,
     MAX_LAYERWISE_RESIDENT_TARGETS,
     MIN_VRAM_RESERVE_BYTES,
     PAGEABLE_H2D_COST_MULTIPLIER,
+    AppliedResidencyChange,
     AutoResidencyPlan,
+    AutoResidencyRollbackError,
     DefaultWorkload,
     RankResidencyReport,
     ResidencyTarget,
@@ -27,7 +29,9 @@ from sglang.multimodal_gen.runtime.managers.memory_managers.auto_residency impor
     _layerwise_pin_targets,
     _layerwise_policy_targets,
     _layerwise_resident_targets,
+    apply_residency_changes,
     collect_residency_targets,
+    commit_residency_changes,
     component_resident_size_bytes,
     component_runtime_weight_bytes,
     current_placement_reserve_shortfall_bytes,
@@ -37,21 +41,25 @@ from sglang.multimodal_gen.runtime.managers.memory_managers.auto_residency impor
     estimate_default_workload_timing,
     estimate_layerwise_layer_uses,
     estimate_workload_phase_peaks,
+    format_applied_changes,
     measured_failed_workload_phase_peaks,
     plan_auto_residency,
     rank_candidates_by_h2d_savings,
     resolve_measured_default_workload,
+    rollback_residency_changes,
 )
 from sglang.multimodal_gen.runtime.managers.memory_managers.component_residency import (
     COMPONENT_OFFLOAD,
     LAYERWISE_OFFLOAD,
     RESIDENT,
 )
+from sglang.multimodal_gen.runtime.managers.memory_managers.host_memory_budget import (
+    HostPinBudget,
+)
 from sglang.multimodal_gen.runtime.managers.memory_managers.layerwise_offload import (
     LayerwiseOffloadableModuleMixin,
 )
 from sglang.multimodal_gen.runtime.managers.memory_managers.layerwise_offload_components import (
-    RESIDENCY_LIFETIME_STAGE,
     RESIDENCY_POLICY_LEADING,
     RESIDENCY_POLICY_STRIDED,
 )
@@ -59,13 +67,9 @@ from sglang.multimodal_gen.runtime.platforms import current_platform
 from sglang.multimodal_gen.runtime.server_args import ServerArgs
 from sglang.multimodal_gen.runtime.warmup_request_builder import (
     SERVER_WARMUP_MAX_VIDEO_FRAMES,
-    SERVER_WARMUP_VIDEO_STEPS,
     _resolve_auto_residency_warmup_shape,
     _resolve_warmup_num_frames,
-    build_warmup_reqs,
 )
-
-PLANNER_UNAVAILABLE = "residency planner not available"
 
 
 def _record(
@@ -114,37 +118,25 @@ def _record(
 
 
 class TestEstimateDefaultWorkloadTiming:
-    @staticmethod
-    def _timing(record, steps):
-        return estimate_default_workload_timing(
-            records=[record],
-            target_units=record.workload_units(),
-            target_num_inference_steps=steps,
-        )
-
-    @staticmethod
-    def _savings(candidates, *, request_ns, stage_ns, component_stages, **kwargs):
-        savings = estimate_candidate_latency_savings_ns(
-            candidates=candidates,
-            request_duration_ns=request_ns,
-            stage_duration_ns=stage_ns,
-            component_stages=component_stages,
-            **kwargs,
-        )
-        return [savings[candidate.option_key()] for candidate in candidates]
-
     def test_scales_only_denoising_with_target_steps(self):
         record = _record(
             num_inference_steps=2,
             total_duration_ms=1_200,
-            stage_duration_ms={"TextEncodingStage": 100, "DenoisingStage": 1_000},
+            stage_duration_ms={
+                "TextEncodingStage": 100,
+                "DenoisingStage": 1_000,
+            },
             phase_active_components={
                 "0:TextEncodingStage:use:text_encoder": ("text_encoder",),
                 "1:DenoisingStage:use:transformer": ("transformer",),
             },
         )
 
-        request_ns, stage_ns, component_stages = self._timing(record, 40)
+        request_ns, stage_ns, component_stages = estimate_default_workload_timing(
+            records=[record],
+            target_units=record.workload_units(),
+            target_num_inference_steps=40,
+        )
 
         assert stage_ns == {
             "TextEncodingStage": 100_000_000,
@@ -160,7 +152,10 @@ class TestEstimateDefaultWorkloadTiming:
         record = _record(
             num_inference_steps=2,
             total_duration_ms=720,
-            stage_duration_ms={"TextEncodingStage": 100, "DenoisingStage": 620},
+            stage_duration_ms={
+                "TextEncodingStage": 100,
+                "DenoisingStage": 620,
+            },
             step_duration_ms=(500, 100),
             phase_active_components={
                 "0:TextEncodingStage:use:text_encoder": ("text_encoder",),
@@ -168,7 +163,11 @@ class TestEstimateDefaultWorkloadTiming:
             },
         )
 
-        request_ns, stage_ns, _ = self._timing(record, 10)
+        request_ns, stage_ns, _ = estimate_default_workload_timing(
+            records=[record],
+            target_units=record.workload_units(),
+            target_num_inference_steps=10,
+        )
 
         assert stage_ns["DenoisingStage"] == 1_020_000_000
         assert request_ns == 1_120_000_000
@@ -189,7 +188,11 @@ class TestEstimateDefaultWorkloadTiming:
             },
         )
 
-        request_ns, stage_ns, _ = self._timing(record, 10)
+        request_ns, stage_ns, _ = estimate_default_workload_timing(
+            records=[record],
+            target_units=record.workload_units(),
+            target_num_inference_steps=10,
+        )
 
         assert stage_ns == {
             "TextEncodingStage": 100_000_000,
@@ -202,22 +205,130 @@ class TestEstimateDefaultWorkloadTiming:
         record = _record(
             num_inference_steps=4,
             total_duration_ms=1_100,
-            stage_duration_ms={"ShapeDenoisingStage": 500, "PaintStage": 600},
-            step_duration_ms_by_stage={"ShapeDenoisingStage": (200, 100, 100, 100)},
-            stage_iterations={"ShapeDenoisingStage": (4, 50), "PaintStage": (4, 30)},
+            stage_duration_ms={
+                "ShapeDenoisingStage": 500,
+                "PaintStage": 600,
+            },
+            step_duration_ms_by_stage={
+                "ShapeDenoisingStage": (200, 100, 100, 100),
+            },
+            stage_iterations={
+                "ShapeDenoisingStage": (4, 50),
+                "PaintStage": (4, 30),
+            },
             phase_active_components={
                 "0:ShapeDenoisingStage:use:hy3dshape_model": ("hy3dshape_model",),
                 "1:PaintStage:use:paint_transformer": ("paint_transformer",),
             },
         )
 
-        request_ns, stage_ns, _ = self._timing(record, 50)
+        request_ns, stage_ns, _ = estimate_default_workload_timing(
+            records=[record],
+            target_units=record.workload_units(),
+            target_num_inference_steps=50,
+        )
 
         assert stage_ns == {
             "ShapeDenoisingStage": 5_000_000_000,
             "PaintStage": 4_500_000_000,
         }
         assert request_ns == 9_500_000_000
+
+    def test_async_stage_time_does_not_cap_repeated_dit_transfers(self):
+        partial = ResidencyTarget(
+            component_name="transformer",
+            residency_mode=LAYERWISE_OFFLOAD,
+            target_resident_weight_bytes=10 * GIB_BYTES,
+            h2d_bytes_per_request=5 * GIB_BYTES,
+            target_layerwise_resident_layers=(5,),
+            target_layerwise_pinned_layers=((),),
+        )
+        resident = ResidencyTarget(
+            component_name="transformer",
+            residency_mode=LAYERWISE_OFFLOAD,
+            target_resident_weight_bytes=20 * GIB_BYTES,
+            h2d_bytes_per_request=10 * GIB_BYTES,
+            target_layerwise_resident_layers=(10,),
+            target_layerwise_pinned_layers=((),),
+        )
+
+        savings = estimate_candidate_latency_savings_ns(
+            candidates=[partial, resident],
+            request_duration_ns=10_000_000_000,
+            stage_duration_ns={"denoise": 100_000_000},
+            component_stages={"transformer": ("denoise",)},
+        )
+
+        assert savings[partial.option_key()] > 100_000_000
+        assert savings[resident.option_key()] > savings[partial.option_key()]
+
+    def test_dit_request_cap_does_not_compress_marginal_transfer_savings(self):
+        partial = ResidencyTarget(
+            component_name="transformer",
+            residency_mode=LAYERWISE_OFFLOAD,
+            target_resident_weight_bytes=95 * GIB_BYTES,
+            h2d_bytes_per_request=95 * GIB_BYTES,
+            target_layerwise_resident_layers=(95,),
+            target_layerwise_pinned_layers=((),),
+        )
+        resident = ResidencyTarget(
+            component_name="transformer",
+            residency_mode=LAYERWISE_OFFLOAD,
+            target_resident_weight_bytes=100 * GIB_BYTES,
+            h2d_bytes_per_request=100 * GIB_BYTES,
+            target_layerwise_resident_layers=(100,),
+            target_layerwise_pinned_layers=((),),
+        )
+
+        savings = estimate_candidate_latency_savings_ns(
+            candidates=[partial, resident],
+            request_duration_ns=1_000_000_000,
+            stage_duration_ns={"denoise": 100_000_000},
+            component_stages={"transformer": ("denoise",)},
+        )
+
+        assert savings[resident.option_key()] == 1_000_000_000
+        assert (
+            savings[resident.option_key()] - savings[partial.option_key()] > 200_000_000
+        )
+
+    def test_measured_placement_keeps_the_full_cost_of_a_slower_dit_target(self):
+        coarse = ResidencyTarget(
+            component_name="transformer",
+            residency_mode=COMPONENT_OFFLOAD,
+            target_residency_mode=COMPONENT_OFFLOAD,
+            target_resident_weight_bytes=0,
+            h2d_bytes_per_request=140 * GIB_BYTES,
+            current_placement=True,
+        )
+        virtual_layerwise = ResidencyTarget(
+            component_name="transformer",
+            residency_mode=COMPONENT_OFFLOAD,
+            target_residency_mode=LAYERWISE_OFFLOAD,
+            target_resident_weight_bytes=10 * GIB_BYTES,
+            h2d_bytes_per_request=20 * GIB_BYTES,
+            target_layerwise_resident_layers=(10,),
+            target_layerwise_pinned_layers=((),),
+        )
+        resident = ResidencyTarget(
+            component_name="transformer",
+            residency_mode=COMPONENT_OFFLOAD,
+            target_residency_mode=RESIDENT,
+            target_resident_weight_bytes=60 * GIB_BYTES,
+            h2d_bytes_per_request=150 * GIB_BYTES,
+            permanent_residency=True,
+        )
+
+        savings = estimate_candidate_latency_savings_ns(
+            candidates=[coarse, virtual_layerwise, resident],
+            request_duration_ns=1_000_000_000,
+            stage_duration_ns={"denoise": 1_000_000_000},
+            component_stages={"transformer": ("denoise",)},
+        )
+
+        assert savings[coarse.option_key()] == 0
+        assert savings[resident.option_key()] == 416_666_666
+        assert savings[virtual_layerwise.option_key()] == -5_000_000_000
 
     def test_prefetch_phase_does_not_claim_stage_latency(self):
         record = _record(
@@ -230,132 +341,114 @@ class TestEstimateDefaultWorkloadTiming:
             },
         )
 
-        _, _, component_stages = self._timing(record, 2)
+        _, _, component_stages = estimate_default_workload_timing(
+            records=[record],
+            target_units=record.workload_units(),
+            target_num_inference_steps=2,
+        )
 
         assert component_stages == {"transformer": ("denoise",)}
 
-    @pytest.mark.parametrize(
-        "name, repeated_components",
-        [("transformer", ()), ("custom_refiner", {"custom_refiner"})],
-        ids=["dit", "explicitly-repeated"],
-    )
-    def test_repeated_transfers_are_capped_by_request_not_stage_time(
-        self, name, repeated_components
-    ):
-        partial = _target(name, resident_gib=10, h2d_gib=5, layers=(5,))
-        resident = _target(name, resident_gib=20, h2d_gib=10, layers=(10,))
-
-        partial_ns, resident_ns = self._savings(
-            [partial, resident],
-            request_ns=10_000_000_000,
-            stage_ns={"denoise": 100_000_000},
-            component_stages={name: ("denoise",)},
-            repeated_components=repeated_components,
+    def test_repeated_nonstandard_component_uses_request_latency_cap(self):
+        partial = ResidencyTarget(
+            component_name="custom_refiner",
+            residency_mode=LAYERWISE_OFFLOAD,
+            target_resident_weight_bytes=10 * GIB_BYTES,
+            h2d_bytes_per_request=5 * GIB_BYTES,
+            target_layerwise_resident_layers=(5,),
+            target_layerwise_pinned_layers=((),),
+        )
+        resident = ResidencyTarget(
+            component_name="custom_refiner",
+            residency_mode=LAYERWISE_OFFLOAD,
+            target_resident_weight_bytes=20 * GIB_BYTES,
+            h2d_bytes_per_request=10 * GIB_BYTES,
+            target_layerwise_resident_layers=(10,),
+            target_layerwise_pinned_layers=((),),
         )
 
-        assert partial_ns > 100_000_000
-        assert resident_ns > partial_ns
-
-    def test_dit_request_cap_does_not_compress_marginal_transfer_savings(self):
-        partial_ns, resident_ns = self._savings(
-            [
-                _target(resident_gib=95, h2d_gib=95, layers=(95,)),
-                _target(resident_gib=100, h2d_gib=100, layers=(100,)),
-            ],
-            request_ns=1_000_000_000,
-            stage_ns={"denoise": 100_000_000},
-            component_stages={"transformer": ("denoise",)},
+        savings = estimate_candidate_latency_savings_ns(
+            candidates=[partial, resident],
+            request_duration_ns=10_000_000_000,
+            stage_duration_ns={"denoise": 100_000_000},
+            component_stages={"custom_refiner": ("denoise",)},
+            repeated_components={"custom_refiner"},
         )
 
-        assert resident_ns == 1_000_000_000
-        assert resident_ns - partial_ns > 200_000_000
-
-    def test_measured_placement_keeps_the_full_cost_of_a_slower_dit_target(self):
-        coarse_ns, layerwise_ns, resident_ns = self._savings(
-            [
-                _target(
-                    mode=COMPONENT_OFFLOAD,
-                    target=COMPONENT_OFFLOAD,
-                    h2d_gib=140,
-                    current_placement=True,
-                ),
-                _target(
-                    mode=COMPONENT_OFFLOAD,
-                    target=LAYERWISE_OFFLOAD,
-                    resident_gib=10,
-                    h2d_gib=20,
-                    layers=(10,),
-                ),
-                _target(
-                    mode=COMPONENT_OFFLOAD,
-                    target=RESIDENT,
-                    resident_gib=60,
-                    h2d_gib=150,
-                    permanent_residency=True,
-                ),
-            ],
-            request_ns=1_000_000_000,
-            stage_ns={"denoise": 1_000_000_000},
-            component_stages={"transformer": ("denoise",)},
-        )
-
-        assert coarse_ns == 0
-        assert resident_ns == 416_666_666
-        assert layerwise_ns == -5_000_000_000
+        assert savings[partial.option_key()] > 100_000_000
+        assert savings[resident.option_key()] > savings[partial.option_key()]
 
     def test_stage_cap_preserves_order_inside_one_shot_component_frontier(self):
-        partial_ns, resident_ns = self._savings(
-            [
-                _target("text_encoder", resident_gib=10, h2d_gib=5, layers=(5,)),
-                _target("text_encoder", resident_gib=20, h2d_gib=10, layers=(10,)),
-            ],
-            request_ns=10_000_000_000,
-            stage_ns={"encode": 100_000_000},
+        partial = ResidencyTarget(
+            component_name="text_encoder",
+            residency_mode=LAYERWISE_OFFLOAD,
+            target_resident_weight_bytes=10 * GIB_BYTES,
+            h2d_bytes_per_request=5 * GIB_BYTES,
+            target_layerwise_resident_layers=(5,),
+            target_layerwise_pinned_layers=((),),
+        )
+        resident = ResidencyTarget(
+            component_name="text_encoder",
+            residency_mode=LAYERWISE_OFFLOAD,
+            target_resident_weight_bytes=20 * GIB_BYTES,
+            h2d_bytes_per_request=10 * GIB_BYTES,
+            target_layerwise_resident_layers=(10,),
+            target_layerwise_pinned_layers=((),),
+        )
+
+        savings = estimate_candidate_latency_savings_ns(
+            candidates=[partial, resident],
+            request_duration_ns=10_000_000_000,
+            stage_duration_ns={"encode": 100_000_000},
             component_stages={"text_encoder": ("encode",)},
         )
 
-        assert partial_ns == 50_000_000
-        assert resident_ns == 100_000_000
+        assert savings[partial.option_key()] == 50_000_000
+        assert savings[resident.option_key()] == 100_000_000
 
     def test_transfer_savings_uses_component_stage_as_cross_component_cap(self):
-        encoder_ns, transformer_ns, cold_ns = self._savings(
-            [
-                _candidate("text_encoder", weight_gib=10, h2d_gib=10),
-                _candidate("transformer", weight_gib=10, h2d_gib=10),
-                _candidate("cold_encoder", weight_gib=10, h2d_gib=-1),
-            ],
-            request_ns=10_000_000_000,
-            stage_ns={"encode": 100_000_000, "denoise": 4_000_000_000},
+        candidates = [
+            _candidate("text_encoder", weight_gib=10, h2d_gib=10),
+            _candidate("transformer", weight_gib=10, h2d_gib=10),
+            _candidate("cold_encoder", weight_gib=10, h2d_gib=-1),
+        ]
+
+        savings = estimate_candidate_latency_savings_ns(
+            candidates=candidates,
+            request_duration_ns=10_000_000_000,
+            stage_duration_ns={"encode": 100_000_000, "denoise": 4_000_000_000},
             component_stages={
                 "text_encoder": ("encode",),
                 "transformer": ("denoise",),
             },
         )
 
-        assert encoder_ns == 100_000_000
-        assert transformer_ns > 400_000_000
-        assert cold_ns < 0
+        assert savings[candidates[0].option_key()] == 100_000_000
+        assert savings[candidates[1].option_key()] > 400_000_000
+        assert savings[candidates[2].option_key()] < 0
 
 
 class TestEstimateLayerwiseLayerUses:
-    @staticmethod
-    def _uses(record, steps):
-        return estimate_layerwise_layer_uses(
-            records=[record],
-            target_units=record.workload_units(),
-            target_num_inference_steps=steps,
-        )
-
     def test_scales_repeated_groups_but_not_one_shot_groups(self):
         record = _record(
             num_inference_steps=2,
             layerwise_layer_uses={
-                "transformer": {"token_refiner.blocks": (1, 1), "blocks": (2, 2, 2)},
-                "vae": {"encoder.down_blocks": (0, 0), "decoder.up_blocks": (1, 1)},
+                "transformer": {
+                    "token_refiner.blocks": (1, 1),
+                    "blocks": (2, 2, 2),
+                },
+                "vae": {
+                    "encoder.down_blocks": (0, 0),
+                    "decoder.up_blocks": (1, 1),
+                },
             },
         )
 
-        uses = self._uses(record, 10)
+        uses = estimate_layerwise_layer_uses(
+            records=[record],
+            target_units=record.workload_units(),
+            target_num_inference_steps=10,
+        )
 
         assert uses["transformer"] == {
             "token_refiner.blocks": (1, 1),
@@ -379,30 +472,40 @@ class TestEstimateLayerwiseLayerUses:
             },
         )
 
-        uses = self._uses(record, 10)
+        uses = estimate_layerwise_layer_uses(
+            records=[record],
+            target_units=record.workload_units(),
+            target_num_inference_steps=10,
+        )
 
         assert uses["custom_encoder"]["layers"] == (2, 2)
         assert uses["custom_refiner"]["blocks"] == (10, 10)
 
     def test_scales_each_stage_calls_with_its_own_iteration_target(self):
-        per_stage = {"transformer": {"blocks": (4, 4), "one_shot": (1, 1)}}
         record = _record(
             num_inference_steps=4,
             phase_used_components={
                 "0:ShapeStage:use:transformer": ("transformer",),
                 "1:PaintStage:use:transformer": ("transformer",),
             },
-            stage_iterations={"ShapeStage": (4, 50), "PaintStage": (4, 30)},
+            stage_iterations={
+                "ShapeStage": (4, 50),
+                "PaintStage": (4, 30),
+            },
             layerwise_layer_uses={
                 "transformer": {"blocks": (9, 9), "one_shot": (2, 2)}
             },
             layerwise_layer_uses_by_stage={
-                "ShapeStage": per_stage,
-                "PaintStage": per_stage,
+                "ShapeStage": {"transformer": {"blocks": (4, 4), "one_shot": (1, 1)}},
+                "PaintStage": {"transformer": {"blocks": (4, 4), "one_shot": (1, 1)}},
             },
         )
 
-        uses = self._uses(record, 50)
+        uses = estimate_layerwise_layer_uses(
+            records=[record],
+            target_units=record.workload_units(),
+            target_num_inference_steps=50,
+        )
 
         # one untracked one-shot call + 50 shape calls + 30 paint calls
         assert uses["transformer"]["blocks"] == (81, 81)
@@ -716,26 +819,32 @@ class TestEstimateDefaultWorkloadPeak:
         assert used == active
 
     def test_failed_probe_preserves_phase_layouts_for_recovery(self):
-        records = [
-            WarmupMemoryRecord(
-                width=512,
-                height=512,
-                num_frames=1,
-                baseline_allocated_bytes=20 * GIB_BYTES,
-                peak_allocated_bytes=peak_gib * GIB_BYTES,
-                succeeded=False,
-                phase_peak_allocated_bytes={"denoise": phase_gib * GIB_BYTES},
-                phase_active_components={"denoise": (name,)},
-                phase_used_components={"denoise": (name,)},
-            )
-            for name, peak_gib, phase_gib in (
-                ("transformer", 30, 29),
-                ("transformer_2", 31, 31),
-            )
-        ]
+        first = WarmupMemoryRecord(
+            width=512,
+            height=512,
+            num_frames=1,
+            baseline_allocated_bytes=20 * GIB_BYTES,
+            peak_allocated_bytes=30 * GIB_BYTES,
+            succeeded=False,
+            phase_peak_allocated_bytes={"denoise": 29 * GIB_BYTES},
+            phase_active_components={"denoise": ("transformer",)},
+            phase_used_components={"denoise": ("transformer",)},
+        )
+        second = WarmupMemoryRecord(
+            width=512,
+            height=512,
+            num_frames=1,
+            baseline_allocated_bytes=20 * GIB_BYTES,
+            peak_allocated_bytes=31 * GIB_BYTES,
+            succeeded=False,
+            phase_peak_allocated_bytes={"denoise": 31 * GIB_BYTES},
+            phase_active_components={"denoise": ("transformer_2",)},
+            phase_used_components={"denoise": ("transformer_2",)},
+        )
 
         peak, phases, active, used, _, _ = measured_failed_workload_phase_peaks(
-            records=records, target_units=records[0].workload_units()
+            records=[first, second],
+            target_units=first.workload_units(),
         )
 
         assert peak == 31 * GIB_BYTES
@@ -747,27 +856,35 @@ class TestEstimateDefaultWorkloadPeak:
         assert used == active
 
     def test_phase_estimation_keeps_distinct_prefetch_layouts_separate(self):
-        records = [
-            WarmupMemoryRecord(
-                width=768,
-                height=512,
-                num_frames=25,
-                baseline_allocated_bytes=2 * GIB_BYTES,
-                peak_allocated_bytes=peak_gib * GIB_BYTES,
-                succeeded=True,
-                phase_peak_allocated_bytes={"encode": peak_gib * GIB_BYTES},
-                phase_active_components={"encode": ("text_encoder", *prefetched)},
-                phase_used_components={"encode": ("text_encoder",)},
-                phase_prefetched_components={"encode": prefetched}
-                if prefetched
-                else {},
-            )
-            for peak_gib, prefetched in ((20, ()), (30, ("transformer",)))
-        ]
+        without_prefetch = WarmupMemoryRecord(
+            width=768,
+            height=512,
+            num_frames=25,
+            baseline_allocated_bytes=2 * GIB_BYTES,
+            peak_allocated_bytes=20 * GIB_BYTES,
+            succeeded=True,
+            phase_peak_allocated_bytes={"encode": 20 * GIB_BYTES},
+            phase_active_components={"encode": ("text_encoder",)},
+            phase_used_components={"encode": ("text_encoder",)},
+        )
+        with_prefetch = WarmupMemoryRecord(
+            width=768,
+            height=512,
+            num_frames=25,
+            baseline_allocated_bytes=2 * GIB_BYTES,
+            peak_allocated_bytes=30 * GIB_BYTES,
+            succeeded=True,
+            phase_peak_allocated_bytes={"encode": 30 * GIB_BYTES},
+            phase_active_components={
+                "encode": ("text_encoder", "transformer"),
+            },
+            phase_used_components={"encode": ("text_encoder",)},
+            phase_prefetched_components={"encode": ("transformer",)},
+        )
 
         peaks, active, used, prefetched, _ = estimate_workload_phase_peaks(
-            records=records,
-            target_units=records[0].workload_units(),
+            records=[without_prefetch, with_prefetch],
+            target_units=without_prefetch.workload_units(),
             component_weight_bytes={
                 "transformer": 10 * GIB_BYTES,
                 "text_encoder": 8 * GIB_BYTES,
@@ -815,6 +932,8 @@ def _report(
     estimated_gib: float | None = 50,
     planning_headroom_correction_gib: int = 0,
     observed_reserved_gib: float = 0,
+    peak_allocation_limit_gib: float | None = None,
+    phase_allocation_limits_gib: dict[str, float] | None = None,
     candidates: list[ResidencyTarget] | None = None,
     skip_reason: str | None = None,
     phase_peaks_gib: dict[str, float] | None = None,
@@ -847,6 +966,15 @@ def _report(
         ),
         target_workload_measured=target_workload_measured,
         observed_reserved_bytes=observed_reserved_gib * GIB_BYTES,
+        peak_allocation_limit_bytes=(
+            None
+            if peak_allocation_limit_gib is None
+            else int(peak_allocation_limit_gib * GIB_BYTES)
+        ),
+        phase_allocation_limit_bytes={
+            name: int(value * GIB_BYTES)
+            for name, value in (phase_allocation_limits_gib or {}).items()
+        },
         estimated_peak_bytes_by_phase={
             name: int(value * GIB_BYTES)
             for name, value in (phase_peaks_gib or {}).items()
@@ -882,49 +1010,6 @@ def _report(
         require_feasible_placement=require_feasible_placement,
         skip_reason=skip_reason,
     )
-
-
-def _target(
-    name: str = "transformer",
-    *,
-    mode: str = LAYERWISE_OFFLOAD,
-    target: str | None = None,
-    resident_gib: float = 0,
-    h2d_gib: float = 0,
-    device_gib: float = 0,
-    layers: tuple[int, ...] | None = None,
-    pinned: tuple[tuple[int, ...], ...] | None = None,
-    **fields,
-) -> ResidencyTarget:
-    """A complete target state; other ``<field>_gib`` keywords set ``<field>_bytes``."""
-    for key in [key for key in fields if key.endswith("_gib")]:
-        fields[key.removesuffix("_gib") + "_bytes"] = int(fields.pop(key) * GIB_BYTES)
-    if layers is not None and pinned is None:
-        pinned = ((),) * len(layers)
-    return ResidencyTarget(
-        component_name=name,
-        residency_mode=mode,
-        target_residency_mode=target,
-        target_resident_weight_bytes=int(resident_gib * GIB_BYTES),
-        h2d_bytes_per_request=int(h2d_gib * GIB_BYTES),
-        target_device_weight_bytes=int(device_gib * GIB_BYTES),
-        target_layerwise_resident_layers=layers,
-        target_layerwise_pinned_layers=pinned,
-        **fields,
-    )
-
-
-def _targets_of(candidates, mode: str, layers=None) -> list[ResidencyTarget]:
-    return [
-        candidate
-        for candidate in candidates
-        if candidate.target_mode() == mode
-        and (layers is None or candidate.target_layerwise_resident_layers == layers)
-    ]
-
-
-def _plan(**report) -> AutoResidencyPlan:
-    return plan_auto_residency(reports=[_report(**report)])
 
 
 class TestResolveMeasuredDefaultWorkload:
@@ -982,6 +1067,131 @@ class TestResolveMeasuredDefaultWorkload:
 
 
 class TestPlanAutoResidency:
+    def test_smaller_phase_with_tighter_frozen_limit_remains_binding(self):
+        plan = plan_auto_residency(
+            reports=[
+                _report(
+                    budget_gib=180,
+                    estimated_gib=50,
+                    peak_allocation_limit_gib=50,
+                    phase_allocation_limits_gib={"encode": 50, "wide": 30, "tight": 20},
+                    phase_peaks_gib={"encode": 50, "wide": 29, "tight": 20},
+                    phase_components={
+                        "encode": ("encoder",),
+                        "wide": ("transformer",),
+                        "tight": ("transformer",),
+                    },
+                    candidates=[_candidate("encoder", weight_gib=1)],
+                )
+            ]
+        )
+        assert not plan.changes
+        assert plan.resource_budget_bytes["gpu:rank0:tight"] == 0
+
+    @pytest.mark.parametrize("suffix", ["", ":layout:0"])
+    def test_encoding_headroom_cannot_increase_a_cached_denoising_request(self, suffix):
+        plan = plan_auto_residency(
+            reports=[
+                _report(
+                    budget_gib=180,
+                    estimated_gib=30,
+                    peak_allocation_limit_gib=30,
+                    phase_allocation_limits_gib={"denoise": 20, "encode": 30},
+                    phase_peaks_gib={f"denoise{suffix}": 20, "encode": 30},
+                    phase_components={
+                        f"denoise{suffix}": ("transformer",),
+                        "encode": ("encoder",),
+                    },
+                    candidates=[_candidate("encoder", weight_gib=5)],
+                )
+            ]
+        )
+        assert not plan.changes
+
+    @pytest.mark.parametrize("suffix", ["", ":layout:0"])
+    def test_validation_enforces_phase_limits_below_the_global_peak(self, suffix):
+        report = _report(
+            budget_gib=180,
+            estimated_gib=30,
+            peak_allocation_limit_gib=30,
+            phase_allocation_limits_gib={"denoise": 20},
+            phase_peaks_gib={f"denoise{suffix}": 25},
+        )
+        assert current_placement_reserve_shortfall_bytes([report]) == 5 * GIB_BYTES
+
+    @pytest.mark.parametrize(
+        "peak_gib,limit_gib,expected", [(30, 30, False), (20, 30, True)]
+    )
+    def test_allocated_peak_budget_limits_resident_promotions(
+        self, peak_gib, limit_gib, expected
+    ):
+        plan = plan_auto_residency(
+            reports=[
+                _report(
+                    budget_gib=180,
+                    estimated_gib=limit_gib,
+                    peak_allocation_limit_gib=limit_gib,
+                    phase_peaks_gib={"denoise": peak_gib, "encode": limit_gib},
+                    phase_components={
+                        "denoise": ("transformer",),
+                        "encode": ("encoder",),
+                    },
+                    candidates=[_candidate("encoder", weight_gib=5)],
+                )
+            ]
+        )
+        assert bool(plan.changes) is expected
+
+    def test_allocated_peak_budget_must_fit_every_rank(self):
+        plan = plan_auto_residency(
+            reports=[
+                _report(
+                    rank=rank,
+                    budget_gib=180,
+                    estimated_gib=peak,
+                    peak_allocation_limit_gib=30,
+                    candidates=[_candidate("encoder", weight_gib=5)],
+                )
+                for rank, peak in [(0, 10), (1, 30)]
+            ]
+        )
+        assert not plan.changes
+
+    def test_allocated_peak_budget_also_limits_materialization(self):
+        candidate = ResidencyTarget(
+            component_name="encoder",
+            residency_mode=COMPONENT_OFFLOAD,
+            target_residency_mode=RESIDENT,
+            target_resident_weight_bytes=5 * GIB_BYTES,
+            h2d_bytes_per_request=5 * GIB_BYTES,
+            device_transition_delta_bytes=5 * GIB_BYTES,
+        )
+        plan = plan_auto_residency(
+            reports=[
+                _report(
+                    budget_gib=180,
+                    estimated_gib=10,
+                    peak_allocation_limit_gib=20,
+                    device_transition_allocated_gib=19,
+                    candidates=[candidate],
+                )
+            ]
+        )
+        assert not plan.changes
+
+    @pytest.mark.parametrize("allocated_gib,expected", [(20, 0), (21, GIB_BYTES)])
+    def test_validation_checks_allocated_budget_separately_from_reserved_pool(
+        self, allocated_gib, expected
+    ):
+        report = _report(
+            budget_gib=180,
+            estimated_gib=allocated_gib,
+            peak_allocation_limit_gib=20,
+            observed_reserved_gib=30,
+            target_workload_measured=True,
+        )
+        assert current_placement_reserve_shortfall_bytes([report]) == expected
+
     def test_rank_skip_reason_propagates(self):
         plan = plan_auto_residency(
             reports=[_report(), _report(rank=1, skip_reason="no measurements")]
@@ -1902,98 +2112,138 @@ class TestPlanAutoResidency:
         }
 
     def test_component_offload_can_release_an_overlapped_layerwise_prefetch(self):
-        layerwise = _target(
-            target=LAYERWISE_OFFLOAD, h2d_gib=10, layers=(0,), current_placement=True
+        layerwise = ResidencyTarget(
+            component_name="transformer",
+            residency_mode=LAYERWISE_OFFLOAD,
+            target_residency_mode=LAYERWISE_OFFLOAD,
+            target_resident_weight_bytes=0,
+            h2d_bytes_per_request=10 * GIB_BYTES,
+            target_layerwise_resident_layers=(0,),
+            target_layerwise_pinned_layers=((),),
+            current_placement=True,
         )
-        offload = _target(
-            target=COMPONENT_OFFLOAD,
-            layers=(0,),
-            concurrent_prefetch_device_delta_gib=-10,
-        )
-
-        plan = _plan(
-            budget_gib=18,
-            estimated_gib=18,
-            warmup_oom=True,
-            candidates=[layerwise, offload],
-            phase_peaks_gib={"encode_prefetch": 18},
-            phase_components={"encode_prefetch": ("text_encoder",)},
-            phase_present_components={
-                "encode_prefetch": ("text_encoder", "transformer")
-            },
-            phase_prefetched_components={"encode_prefetch": ("transformer",)},
-            component_active_weight_gib={"text_encoder": 8, "transformer": 10},
+        component_offload = ResidencyTarget(
+            component_name="transformer",
+            residency_mode=LAYERWISE_OFFLOAD,
+            target_residency_mode=COMPONENT_OFFLOAD,
+            target_resident_weight_bytes=0,
+            h2d_bytes_per_request=0,
+            target_layerwise_resident_layers=(0,),
+            target_layerwise_pinned_layers=((),),
+            concurrent_prefetch_device_delta_bytes=-10 * GIB_BYTES,
         )
 
-        assert plan.skip_reason is None
-        assert [change.target_mode() for change in plan.changes] == [COMPONENT_OFFLOAD]
-
-    @pytest.mark.parametrize(
-        "node_ranks, pin_gib, node_budgets_gib, rank_quotas_gib",
-        [
-            ((0, 0), (10, 10), {"hostpin:node0": 40}, {0: 10, 1: 10}),
-            ((0, 0), (30, 5), {"hostpin:node0": 40}, {0: 30, 1: 5}),
-            ((0, 1), (30, 30), {"hostpin:node0": 20, "hostpin:node1": 20}, None),
-        ],
-        ids=["one-node", "asymmetric-ranks", "per-node-capacity"],
-    )
-    def test_hostpin_uses_one_budget_per_node_and_assigns_rank_quotas(
-        self, node_ranks, pin_gib, node_budgets_gib, rank_quotas_gib
-    ):
         plan = plan_auto_residency(
             reports=[
                 _report(
-                    rank=rank,
-                    node_rank=node_rank,
-                    host_pin_capacity_gib=20,
-                    candidates=[
-                        _target(
-                            h2d_gib=100,
-                            layers=(0,),
-                            pinned=((0,),),
-                            pinned_host_delta_gib=gib,
-                        )
-                    ],
+                    budget_gib=18,
+                    estimated_gib=18,
+                    warmup_oom=True,
+                    candidates=[layerwise, component_offload],
+                    phase_peaks_gib={"encode_prefetch": 18},
+                    phase_components={"encode_prefetch": ("text_encoder",)},
+                    phase_present_components={
+                        "encode_prefetch": ("text_encoder", "transformer"),
+                    },
+                    phase_prefetched_components={
+                        "encode_prefetch": ("transformer",),
+                    },
+                    component_active_weight_gib={
+                        "text_encoder": 8,
+                        "transformer": 10,
+                    },
                 )
-                for rank, (node_rank, gib) in enumerate(zip(node_ranks, pin_gib))
             ]
         )
 
-        for resource, gib in node_budgets_gib.items():
-            assert plan.resource_budget_bytes[resource] == gib * GIB_BYTES
-        if rank_quotas_gib is None:
-            assert plan.changes == []
-        else:
-            assert [change.component_name for change in plan.changes] == ["transformer"]
-            assert plan.host_pin_target_bytes_by_rank == {
-                rank: gib * GIB_BYTES for rank, gib in rank_quotas_gib.items()
-            }
+        assert plan.skip_reason is None
+        assert [candidate.target_mode() for candidate in plan.changes] == [
+            COMPONENT_OFFLOAD
+        ]
+
+    def test_dynamic_hostpin_uses_one_node_budget_and_assigns_rank_quotas(self):
+        pin_more = ResidencyTarget(
+            component_name="transformer",
+            residency_mode=LAYERWISE_OFFLOAD,
+            target_resident_weight_bytes=0,
+            h2d_bytes_per_request=100 * GIB_BYTES,
+            target_layerwise_resident_layers=(0,),
+            target_layerwise_pinned_layers=((0,),),
+            pinned_host_delta_bytes=10 * GIB_BYTES,
+        )
+        plan = plan_auto_residency(
+            reports=[
+                _report(
+                    rank=0,
+                    host_pin_capacity_gib=20,
+                    candidates=[pin_more],
+                ),
+                _report(
+                    rank=1,
+                    host_pin_capacity_gib=20,
+                    candidates=[pin_more],
+                ),
+            ]
+        )
+
+        assert [candidate.component_name for candidate in plan.changes] == [
+            "transformer"
+        ]
+        assert plan.resource_budget_bytes["hostpin:node0"] == 40 * GIB_BYTES
+        assert plan.host_pin_target_bytes_by_rank == {
+            0: 10 * GIB_BYTES,
+            1: 10 * GIB_BYTES,
+        }
 
     def test_equal_latency_plan_avoids_strategy_repacking(self):
-        current = _target(
-            "vae", target=LAYERWISE_OFFLOAD, layers=(0,), current_placement=True
+        current = ResidencyTarget(
+            component_name="vae",
+            residency_mode=LAYERWISE_OFFLOAD,
+            target_residency_mode=LAYERWISE_OFFLOAD,
+            target_resident_weight_bytes=0,
+            h2d_bytes_per_request=0,
+            target_layerwise_resident_layers=(0,),
+            target_layerwise_pinned_layers=((),),
+            current_placement=True,
         )
-        offload = _target("vae", target=COMPONENT_OFFLOAD, h2d_gib=1, layers=(0,))
+        component_offload = ResidencyTarget(
+            component_name="vae",
+            residency_mode=LAYERWISE_OFFLOAD,
+            target_residency_mode=COMPONENT_OFFLOAD,
+            target_resident_weight_bytes=0,
+            h2d_bytes_per_request=GIB_BYTES,
+            target_layerwise_resident_layers=(0,),
+            target_layerwise_pinned_layers=((),),
+        )
 
-        plan = _plan(
-            candidates=[current, offload],
-            estimated_request_duration_ns=1_000_000_000,
-            candidate_latency_savings_ns={
-                current.option_key(): 0,
-                offload.option_key(): 0,
-            },
+        plan = plan_auto_residency(
+            reports=[
+                _report(
+                    candidates=[current, component_offload],
+                    estimated_request_duration_ns=1_000_000_000,
+                    candidate_latency_savings_ns={
+                        current.option_key(): 0,
+                        component_offload.option_key(): 0,
+                    },
+                )
+            ]
         )
 
         assert plan.changes == []
 
     def test_failed_candidate_margin_only_constrains_future_growth(self):
-        plan = _plan(
-            budget_gib=40,
-            estimated_gib=30,
-            planning_headroom_correction_gib=3,
-            target_workload_measured=True,
-            candidates=[_candidate("transformer", weight_gib=5, h2d_gib=5)],
-            phase_peaks_gib={"denoise": 30},
+        candidate = _candidate("transformer", weight_gib=5, h2d_gib=5)
+        plan = plan_auto_residency(
+            reports=[
+                _report(
+                    budget_gib=40,
+                    estimated_gib=30,
+                    planning_headroom_correction_gib=3,
+                    target_workload_measured=True,
+                    candidates=[candidate],
+                    phase_peaks_gib={"denoise": 30},
+                )
+            ]
         )
 
         assert plan.current_placement_reserve_shortfall_bytes == 0
@@ -2001,258 +2251,449 @@ class TestPlanAutoResidency:
         assert plan.changes == []
 
     def test_free_host_pin_gain_is_selected(self):
-        common = dict(
-            target=LAYERWISE_OFFLOAD, resident_gib=5, device_gib=5, layers=(5,)
+        pageable = ResidencyTarget(
+            component_name="transformer",
+            residency_mode=LAYERWISE_OFFLOAD,
+            target_residency_mode=LAYERWISE_OFFLOAD,
+            target_resident_weight_bytes=5 * GIB_BYTES,
+            h2d_bytes_per_request=10 * GIB_BYTES,
+            target_layerwise_resident_layers=(5,),
+            target_layerwise_pinned_layers=((),),
+            target_device_weight_bytes=5 * GIB_BYTES,
+            current_placement=True,
         )
-        pageable = _target(**common, h2d_gib=10, current_placement=True)
-        pinned = _target(
-            **common,
-            h2d_gib=11,
-            pinned=((0,),),
-            pinned_host_delta_gib=1,
-            target_pinned_host_gib=1,
+        pinned = ResidencyTarget(
+            component_name="transformer",
+            residency_mode=LAYERWISE_OFFLOAD,
+            target_residency_mode=LAYERWISE_OFFLOAD,
+            target_resident_weight_bytes=5 * GIB_BYTES,
+            h2d_bytes_per_request=11 * GIB_BYTES,
+            target_layerwise_resident_layers=(5,),
+            target_layerwise_pinned_layers=((0,),),
+            pinned_host_delta_bytes=GIB_BYTES,
+            target_device_weight_bytes=5 * GIB_BYTES,
+            target_pinned_host_bytes=GIB_BYTES,
         )
 
-        plan = _plan(
-            estimated_gib=30,
-            candidates=[pageable, pinned],
-            host_pin_capacity_gib=10,
-            estimated_request_duration_ns=1_000_000_000,
-            candidate_latency_savings_ns={
-                pageable.option_key(): 100_000_000,
-                pinned.option_key(): 110_000_000,
-            },
+        plan = plan_auto_residency(
+            reports=[
+                _report(
+                    budget_gib=100,
+                    estimated_gib=30,
+                    candidates=[pageable, pinned],
+                    host_pin_capacity_gib=10,
+                    estimated_request_duration_ns=1_000_000_000,
+                    candidate_latency_savings_ns={
+                        pageable.option_key(): 100_000_000,
+                        pinned.option_key(): 110_000_000,
+                    },
+                )
+            ]
         )
 
         assert plan.changes == [pinned]
 
+    def test_hostpin_capacity_is_scoped_per_node(self):
+        pin_more = ResidencyTarget(
+            component_name="transformer",
+            residency_mode=LAYERWISE_OFFLOAD,
+            target_resident_weight_bytes=0,
+            h2d_bytes_per_request=100 * GIB_BYTES,
+            target_layerwise_resident_layers=(0,),
+            target_layerwise_pinned_layers=((0,),),
+            pinned_host_delta_bytes=30 * GIB_BYTES,
+        )
+
+        plan = plan_auto_residency(
+            reports=[
+                _report(
+                    rank=0,
+                    node_rank=0,
+                    host_pin_capacity_gib=20,
+                    candidates=[pin_more],
+                ),
+                _report(
+                    rank=1,
+                    node_rank=1,
+                    host_pin_capacity_gib=20,
+                    candidates=[pin_more],
+                ),
+            ]
+        )
+
+        assert plan.changes == []
+        assert plan.resource_budget_bytes["hostpin:node0"] == 20 * GIB_BYTES
+        assert plan.resource_budget_bytes["hostpin:node1"] == 20 * GIB_BYTES
+
     def test_latency_equivalent_partial_dit_prefers_strided_schedule(self):
         common = dict(
-            target=LAYERWISE_OFFLOAD,
-            resident_gib=4,
-            h2d_gib=10,
-            device_gib=4,
-            layers=(8,),
+            component_name="transformer",
+            residency_mode=LAYERWISE_OFFLOAD,
+            target_residency_mode=LAYERWISE_OFFLOAD,
+            target_resident_weight_bytes=4 * GIB_BYTES,
+            h2d_bytes_per_request=10 * GIB_BYTES,
+            target_layerwise_resident_layers=(8,),
+            target_layerwise_pinned_layers=((),),
+            target_device_weight_bytes=4 * GIB_BYTES,
         )
-        leading = _target(
+        leading = ResidencyTarget(
             **common,
             target_layerwise_residency_policies=(RESIDENCY_POLICY_LEADING,),
             current_placement=True,
         )
-        strided = _target(
-            **common, target_layerwise_residency_policies=(RESIDENCY_POLICY_STRIDED,)
+        strided = ResidencyTarget(
+            **common,
+            target_layerwise_residency_policies=(RESIDENCY_POLICY_STRIDED,),
         )
 
-        plan = _plan(
-            estimated_gib=30,
-            candidates=[leading, strided],
-            target_workload_measured=True,
+        plan = plan_auto_residency(
+            reports=[
+                _report(
+                    estimated_gib=30,
+                    candidates=[leading, strided],
+                    target_workload_measured=True,
+                )
+            ]
         )
 
-        assert [
-            change.target_layerwise_residency_policies for change in plan.changes
-        ] == [(RESIDENCY_POLICY_STRIDED,)]
+        assert len(plan.changes) == 1
+        assert plan.changes[0].target_layerwise_residency_policies == (
+            RESIDENCY_POLICY_STRIDED,
+        )
 
     def test_long_request_uses_available_vram_for_encoder_gain(self):
         transformer = _candidate(
-            "transformer", mode=LAYERWISE_OFFLOAD, weight_gib=40, h2d_gib=40 * 40
+            "transformer",
+            mode=LAYERWISE_OFFLOAD,
+            weight_gib=40,
+            h2d_gib=40 * 40,
         )
         text_encoder = _candidate("text_encoder", weight_gib=8, h2d_gib=8)
-
-        plan = _plan(
-            budget_gib=80,
-            estimated_gib=20,
-            candidates=[transformer, text_encoder],
-            estimated_request_duration_ns=66_000_000_000,
-            candidate_latency_savings_ns={
-                transformer.option_key(): 10_000_000_000,
-                text_encoder.option_key(): 83_000_000,
-            },
+        candidates = [transformer, text_encoder]
+        plan = plan_auto_residency(
+            reports=[
+                _report(
+                    budget_gib=80,
+                    estimated_gib=20,
+                    candidates=candidates,
+                    estimated_request_duration_ns=66_000_000_000,
+                    candidate_latency_savings_ns={
+                        transformer.option_key(): 10_000_000_000,
+                        text_encoder.option_key(): 83_000_000,
+                    },
+                )
+            ]
         )
 
-        assert [change.component_name for change in plan.changes] == [
+        assert [candidate.component_name for candidate in plan.changes] == [
             "transformer",
             "text_encoder",
         ]
 
-    @pytest.mark.parametrize(
-        "resident_ns, offloaded_ns, replaces",
-        [(500_000_000, 475_000_000, False), (460_000_000, 500_000_000, True)],
-        ids=["lower-utility-keeps-measured", "material-gain-replaces-measured"],
-    )
-    def test_measured_placement_is_replaced_only_by_a_material_latency_gain(
-        self, resident_ns, offloaded_ns, replaces
-    ):
-        resident = _target(
-            mode=RESIDENT,
-            target=RESIDENT,
-            resident_gib=20,
-            h2d_gib=20,
-            device_gib=20,
+    def test_lower_latency_utility_keeps_the_measured_placement(self):
+        resident = ResidencyTarget(
+            component_name="transformer",
+            residency_mode=RESIDENT,
+            target_residency_mode=RESIDENT,
+            target_resident_weight_bytes=20 * GIB_BYTES,
+            h2d_bytes_per_request=20 * GIB_BYTES,
             permanent_residency=True,
+            target_device_weight_bytes=20 * GIB_BYTES,
             current_placement=True,
         )
-        offloaded = _target(
-            mode=RESIDENT,
-            target=COMPONENT_OFFLOAD,
-            h2d_gib=19,
-            device_transition_delta_gib=-20,
-            inactive_device_delta_gib=-20,
-            present_device_delta_gib=-20,
+        offloaded = ResidencyTarget(
+            component_name="transformer",
+            residency_mode=RESIDENT,
+            target_residency_mode=COMPONENT_OFFLOAD,
+            target_resident_weight_bytes=0,
+            h2d_bytes_per_request=19 * GIB_BYTES,
+            device_transition_delta_bytes=-20 * GIB_BYTES,
+            inactive_device_delta_bytes=-20 * GIB_BYTES,
+            present_device_delta_bytes=-20 * GIB_BYTES,
         )
 
-        plan = _plan(
-            estimated_gib=30,
-            candidates=[resident, offloaded],
-            estimated_request_duration_ns=1_000_000_000,
-            candidate_latency_savings_ns={
-                resident.option_key(): resident_ns,
-                offloaded.option_key(): offloaded_ns,
-            },
+        plan = plan_auto_residency(
+            reports=[
+                _report(
+                    budget_gib=100,
+                    estimated_gib=30,
+                    candidates=[resident, offloaded],
+                    estimated_request_duration_ns=1_000_000_000,
+                    candidate_latency_savings_ns={
+                        resident.option_key(): 500_000_000,
+                        offloaded.option_key(): 475_000_000,
+                    },
+                )
+            ]
         )
 
-        assert plan.changes == ([offloaded] if replaces else [])
+        assert plan.changes == []
 
-    @pytest.mark.parametrize(
-        "estimated_gib, measured, reserve_bytes",
-        [(10, True, int(1.2 * GIB_BYTES)), (5, False, 3 * GIB_BYTES)],
-        ids=["measured-drops-to-ten-percent", "uncalibrated-keeps-three-gib-floor"],
-    )
-    def test_small_card_reserve(self, estimated_gib, measured, reserve_bytes):
-        plan = _plan(
-            budget_gib=12,
-            estimated_gib=estimated_gib,
-            target_workload_measured=measured,
+    def test_material_latency_gain_can_replace_the_measured_placement(self):
+        resident = ResidencyTarget(
+            component_name="transformer",
+            residency_mode=RESIDENT,
+            target_residency_mode=RESIDENT,
+            target_resident_weight_bytes=20 * GIB_BYTES,
+            h2d_bytes_per_request=20 * GIB_BYTES,
+            permanent_residency=True,
+            target_device_weight_bytes=20 * GIB_BYTES,
+            current_placement=True,
+        )
+        offloaded = ResidencyTarget(
+            component_name="transformer",
+            residency_mode=RESIDENT,
+            target_residency_mode=COMPONENT_OFFLOAD,
+            target_resident_weight_bytes=0,
+            h2d_bytes_per_request=19 * GIB_BYTES,
+            device_transition_delta_bytes=-20 * GIB_BYTES,
+            inactive_device_delta_bytes=-20 * GIB_BYTES,
+            present_device_delta_bytes=-20 * GIB_BYTES,
         )
 
-        assert plan.reserve_bytes == reserve_bytes
+        plan = plan_auto_residency(
+            reports=[
+                _report(
+                    budget_gib=100,
+                    estimated_gib=30,
+                    candidates=[resident, offloaded],
+                    estimated_request_duration_ns=1_000_000_000,
+                    candidate_latency_savings_ns={
+                        resident.option_key(): 460_000_000,
+                        offloaded.option_key(): 500_000_000,
+                    },
+                )
+            ]
+        )
+
+        assert plan.changes == [offloaded]
+
+    def test_measured_small_card_reserve_drops_to_ten_percent(self):
+        plan = plan_auto_residency(
+            reports=[
+                _report(
+                    budget_gib=12,
+                    estimated_gib=10,
+                    target_workload_measured=True,
+                )
+            ]
+        )
+        assert plan.reserve_bytes == int(1.2 * GIB_BYTES)
+
+    def test_node_hostpin_can_assign_asymmetric_rank_quotas(self):
+        rank0 = ResidencyTarget(
+            component_name="transformer",
+            residency_mode=LAYERWISE_OFFLOAD,
+            target_resident_weight_bytes=0,
+            h2d_bytes_per_request=100 * GIB_BYTES,
+            target_layerwise_resident_layers=(0,),
+            target_layerwise_pinned_layers=((0,),),
+            pinned_host_delta_bytes=30 * GIB_BYTES,
+        )
+        rank1 = ResidencyTarget(
+            component_name="transformer",
+            residency_mode=LAYERWISE_OFFLOAD,
+            target_resident_weight_bytes=0,
+            h2d_bytes_per_request=100 * GIB_BYTES,
+            target_layerwise_resident_layers=(0,),
+            target_layerwise_pinned_layers=((0,),),
+            pinned_host_delta_bytes=5 * GIB_BYTES,
+        )
+
+        plan = plan_auto_residency(
+            reports=[
+                _report(
+                    rank=0,
+                    host_pin_capacity_gib=20,
+                    candidates=[rank0],
+                ),
+                _report(
+                    rank=1,
+                    host_pin_capacity_gib=20,
+                    candidates=[rank1],
+                ),
+            ]
+        )
+
+        assert [candidate.component_name for candidate in plan.changes] == [
+            "transformer"
+        ]
+        assert plan.host_pin_target_bytes_by_rank == {
+            0: 30 * GIB_BYTES,
+            1: 5 * GIB_BYTES,
+        }
 
     def test_oom_phase_forces_a_lower_memory_complete_target(self):
-        resident = _target(
-            mode=COMPONENT_OFFLOAD,
-            target=RESIDENT,
-            resident_gib=20,
-            h2d_gib=20,
-            device_gib=20,
+        resident = ResidencyTarget(
+            component_name="transformer",
+            residency_mode=COMPONENT_OFFLOAD,
+            target_residency_mode=RESIDENT,
+            target_resident_weight_bytes=20 * GIB_BYTES,
+            h2d_bytes_per_request=20 * GIB_BYTES,
             permanent_residency=True,
+            target_device_weight_bytes=20 * GIB_BYTES,
             current_placement=True,
         )
-        layerwise = _target(
-            mode=COMPONENT_OFFLOAD,
-            target=LAYERWISE_OFFLOAD,
-            resident_gib=2,
-            h2d_gib=10,
-            device_gib=2,
-            layers=(2,),
-            device_transition_delta_gib=-15,
-            active_device_delta_gib=-15,
-            present_device_delta_gib=-15,
-            inactive_device_delta_gib=-20,
+        layerwise = ResidencyTarget(
+            component_name="transformer",
+            residency_mode=COMPONENT_OFFLOAD,
+            target_residency_mode=LAYERWISE_OFFLOAD,
+            target_resident_weight_bytes=2 * GIB_BYTES,
+            h2d_bytes_per_request=10 * GIB_BYTES,
+            target_layerwise_resident_layers=(2,),
+            target_layerwise_pinned_layers=((),),
+            device_transition_delta_bytes=-15 * GIB_BYTES,
+            active_device_delta_bytes=-15 * GIB_BYTES,
+            present_device_delta_bytes=-15 * GIB_BYTES,
+            inactive_device_delta_bytes=-20 * GIB_BYTES,
+            target_device_weight_bytes=2 * GIB_BYTES,
         )
 
-        plan = _plan(
-            budget_gib=30,
-            estimated_gib=29,
-            warmup_oom=True,
-            phase_peaks_gib={"denoise": 29},
-            phase_components={"denoise": ("transformer",)},
-            phase_present_components={"denoise": ("transformer",)},
-            component_weight_gib={"transformer": 20},
-            candidates=[resident, layerwise],
+        plan = plan_auto_residency(
+            reports=[
+                _report(
+                    budget_gib=30,
+                    estimated_gib=29,
+                    warmup_oom=True,
+                    phase_peaks_gib={"denoise": 29},
+                    phase_components={"denoise": ("transformer",)},
+                    phase_present_components={"denoise": ("transformer",)},
+                    component_weight_gib={"transformer": 20},
+                    candidates=[resident, layerwise],
+                )
+            ]
         )
 
         assert plan.recovering_from_oom
         assert plan.resource_budget_bytes["gpu:rank0:denoise"] == -3 * GIB_BYTES
-        assert [change.option_key() for change in plan.changes] == [
+        assert [candidate.option_key() for candidate in plan.changes] == [
             layerwise.option_key()
         ]
 
     def test_oom_recovery_state_survives_an_infeasible_plan(self):
-        plan = _plan(
-            budget_gib=30,
-            estimated_gib=29,
-            warmup_oom=True,
-            phase_peaks_gib={"denoise": 29},
-            candidates=[_candidate("vae")],
+        plan = plan_auto_residency(
+            reports=[
+                _report(
+                    budget_gib=30,
+                    estimated_gib=29,
+                    warmup_oom=True,
+                    phase_peaks_gib={"denoise": 29},
+                    candidates=[_candidate("vae")],
+                )
+            ]
         )
 
         assert plan.recovering_from_oom
         assert plan.skip_reason == "no placement satisfies all resource budgets"
         assert not plan.changes
 
-    def test_unobserved_phase_excludes_another_components_transient_weights(self):
-        candidates = [
-            _target(
-                mode=COMPONENT_OFFLOAD, target=COMPONENT_OFFLOAD, current_placement=True
-            ),
-            _target(
-                mode=COMPONENT_OFFLOAD,
-                target=LAYERWISE_OFFLOAD,
-                h2d_gib=10,
-                layers=(0,),
-                active_device_delta_gib=-10,
-                inactive_device_delta_gib=1,
-            ),
-            _target(
-                "vae",
-                mode=RESIDENT,
-                target=RESIDENT,
-                resident_gib=1,
-                h2d_gib=1,
-                device_gib=1,
-                current_placement=True,
-                permanent_residency=True,
-            ),
-        ]
+    def test_uncalibrated_small_card_reserve_has_three_gib_floor(self):
+        plan = plan_auto_residency(reports=[_report(budget_gib=12, estimated_gib=5)])
+        assert plan.reserve_bytes == 3 * GIB_BYTES
 
-        plan = _plan(
-            budget_gib=12,
-            estimated_gib=11.75,
-            warmup_oom=True,
-            candidates=candidates,
-            phase_peaks_gib={"setup": 5, "prefetch:transformer": 11.75},
-            phase_components={"prefetch:transformer": ()},
-            phase_present_components={
-                "setup": ("vae",),
-                "prefetch:transformer": ("transformer", "vae"),
-            },
-            phase_prefetched_components={"prefetch:transformer": ("transformer",)},
-            component_weight_gib={"vae": 1},
-            component_active_weight_gib={"transformer": 11, "vae": 1},
+    def test_unobserved_phase_excludes_another_components_transient_weights(self):
+        transformer_component = ResidencyTarget(
+            component_name="transformer",
+            residency_mode=COMPONENT_OFFLOAD,
+            target_residency_mode=COMPONENT_OFFLOAD,
+            target_resident_weight_bytes=0,
+            h2d_bytes_per_request=0,
+            current_placement=True,
+        )
+        transformer_layerwise = ResidencyTarget(
+            component_name="transformer",
+            residency_mode=COMPONENT_OFFLOAD,
+            target_residency_mode=LAYERWISE_OFFLOAD,
+            target_resident_weight_bytes=0,
+            h2d_bytes_per_request=10 * GIB_BYTES,
+            target_layerwise_resident_layers=(0,),
+            target_layerwise_pinned_layers=((),),
+            active_device_delta_bytes=-10 * GIB_BYTES,
+            inactive_device_delta_bytes=GIB_BYTES,
+        )
+        vae = ResidencyTarget(
+            component_name="vae",
+            residency_mode=RESIDENT,
+            target_residency_mode=RESIDENT,
+            target_resident_weight_bytes=GIB_BYTES,
+            h2d_bytes_per_request=GIB_BYTES,
+            current_placement=True,
+            permanent_residency=True,
+            target_device_weight_bytes=GIB_BYTES,
+        )
+
+        plan = plan_auto_residency(
+            reports=[
+                _report(
+                    budget_gib=12,
+                    estimated_gib=11.75,
+                    warmup_oom=True,
+                    candidates=[transformer_component, transformer_layerwise, vae],
+                    phase_peaks_gib={
+                        "setup": 5,
+                        "prefetch:transformer": 11.75,
+                    },
+                    phase_components={
+                        "prefetch:transformer": (),
+                    },
+                    phase_present_components={
+                        "setup": ("vae",),
+                        "prefetch:transformer": ("transformer", "vae"),
+                    },
+                    phase_prefetched_components={
+                        "prefetch:transformer": ("transformer",),
+                    },
+                    component_weight_gib={"vae": 1},
+                    component_active_weight_gib={"transformer": 11, "vae": 1},
+                )
+            ]
         )
 
         assert plan.skip_reason is None
-        assert [change.target_mode() for change in plan.changes] == [LAYERWISE_OFFLOAD]
+        assert [candidate.target_mode() for candidate in plan.changes] == [
+            LAYERWISE_OFFLOAD
+        ]
         assert plan.resource_budget_bytes["gpu:rank0:unobserved:vae"] == (
             12 * GIB_BYTES - 5 * GIB_BYTES - plan.reserve_bytes
         )
 
     def test_untracked_oom_peak_constrains_synthetic_component_phase(self):
-        candidates = [
-            _target(
-                mode=COMPONENT_OFFLOAD, target=COMPONENT_OFFLOAD, current_placement=True
-            ),
-            _target(
-                mode=COMPONENT_OFFLOAD,
-                target=LAYERWISE_OFFLOAD,
-                resident_gib=1,
-                h2d_gib=10,
-                layers=(0,),
-                active_device_delta_gib=-10,
-                inactive_device_delta_gib=1,
-            ),
-        ]
-
-        plan = _plan(
-            budget_gib=12,
-            estimated_gib=11.75,
-            phase_peaks_gib={"request:untracked": 11.75},
-            phase_present_components={"request:untracked": ("vae",)},
-            candidates=candidates,
-            warmup_oom=True,
+        component_offload = ResidencyTarget(
+            component_name="transformer",
+            residency_mode=COMPONENT_OFFLOAD,
+            target_residency_mode=COMPONENT_OFFLOAD,
+            target_resident_weight_bytes=0,
+            h2d_bytes_per_request=0,
+            current_placement=True,
+        )
+        layerwise = ResidencyTarget(
+            component_name="transformer",
+            residency_mode=COMPONENT_OFFLOAD,
+            target_residency_mode=LAYERWISE_OFFLOAD,
+            target_resident_weight_bytes=GIB_BYTES,
+            h2d_bytes_per_request=10 * GIB_BYTES,
+            target_layerwise_resident_layers=(0,),
+            target_layerwise_pinned_layers=((),),
+            active_device_delta_bytes=-10 * GIB_BYTES,
+            inactive_device_delta_bytes=GIB_BYTES,
         )
 
-        assert [change.target_mode() for change in plan.changes] == [LAYERWISE_OFFLOAD]
+        plan = plan_auto_residency(
+            reports=[
+                _report(
+                    budget_gib=12,
+                    estimated_gib=11.75,
+                    phase_peaks_gib={"request:untracked": 11.75},
+                    phase_present_components={"request:untracked": ("vae",)},
+                    candidates=[component_offload, layerwise],
+                    warmup_oom=True,
+                )
+            ]
+        )
+
+        assert [candidate.target_mode() for candidate in plan.changes] == [
+            LAYERWISE_OFFLOAD
+        ]
 
     def test_validation_keeps_conservative_reserve_after_warmup_oom(self):
         report = _report(
@@ -2284,6 +2725,12 @@ class _FakeLayerwiseManager:
         self.resident_layers = resident_layers
         self.residency_policy = "leading"
         self.pin_cpu_memory = True
+        self.pin_budget = HostPinBudget(
+            available_bytes=sum(
+                tensor.numel() * tensor.element_size() for tensor in tensors.values()
+            ),
+            reserve_bytes=0,
+        )
         self._pinned_layers: tuple[int, ...] = ()
         self._event_log = event_log
         self._event_name = event_name
@@ -2344,7 +2791,16 @@ class _FakeLayerwiseManager:
     def pinned_layer_indices(self):
         return self._pinned_layers
 
+    def _validated_pin_target(self, pinned_layers):
+        target = set(pinned_layers)
+        if not target.issubset(self.pinnable_layer_indices()):
+            raise ValueError("non-pinnable layer")
+        return target
+
     def set_pinned_layers(self, pinned_layers):
+        return self._apply_pin_target(self._validated_pin_target(pinned_layers))
+
+    def _apply_pin_target(self, pinned_layers):
         previous = self._pinned_layers
         target = tuple(sorted(pinned_layers))
         if target != previous and self._event_log is not None:
@@ -2424,24 +2880,47 @@ class _FakeLazyLayerwiseDit(LayerwiseOffloadableModuleMixin, nn.Module):
         self.layerwise_offload_managers = [_FakeLayerwiseManager(tensors)]
 
 
-def _manager(num_layers: int, prefix: str = "layers", **kwargs):
-    return _FakeLayerwiseManager(
-        {f"{prefix}.{index}.w": torch.zeros(16) for index in range(num_layers)},
-        **kwargs,
+class _UnevenLazyLayerwiseDit(_FakeLazyLayerwiseDit):
+    """Lazy layerwise component whose layers differ in size."""
+
+    def __init__(self, num_layers: int = 14):
+        nn.Module.__init__(self)
+        self.layers = nn.ModuleList(
+            nn.Linear(4, 4 + index) for index in range(num_layers)
+        )
+        self.layerwise_offload_managers = []
+
+
+class _StubResidencyArgs:
+    """Duck-typed stand-in for the two ServerArgs hooks adjustments use."""
+
+    def __init__(self, host_pin_budget=None):
+        self.auto_modes: dict[str, str] = {}
+        self._host_pin_budget = host_pin_budget
+
+    def auto_residency_mode(self, component_name):
+        return self.auto_modes.get(component_name)
+
+    def residency_mode(self, component_name):
+        return self.auto_modes.get(component_name, COMPONENT_OFFLOAD)
+
+    def set_auto_residency_mode(self, component_name, mode):
+        self.auto_modes[component_name] = mode
+
+    def clear_auto_residency_mode(self, component_name):
+        self.auto_modes.pop(component_name, None)
+
+    def host_pin_budget(self):
+        return self._host_pin_budget
+
+
+def _plan_for(candidates: list[ResidencyTarget]) -> AutoResidencyPlan:
+    return AutoResidencyPlan(
+        estimated_peak_bytes=GIB_BYTES,
+        reserve_bytes=MIN_VRAM_RESERVE_BYTES,
+        budget_bytes=100 * GIB_BYTES,
+        changes=candidates,
     )
-
-
-def _tuning(prefetch: float):
-    """A layerwise_tuning_of hook: prefetch, resident layers, policy, lifetime."""
-    return lambda _name, _dit_group: (
-        prefetch,
-        0.0,
-        RESIDENCY_POLICY_LEADING,
-        RESIDENCY_LIFETIME_STAGE,
-    )
-
-
-_ALL_MODES = {COMPONENT_OFFLOAD, LAYERWISE_OFFLOAD, RESIDENT}
 
 
 class TestSizeAccounting:
@@ -2479,21 +2958,6 @@ class TestSizeAccounting:
 
 
 class TestCollectResidencyTargets:
-    def _modes(self, mapping):
-        return lambda name: mapping.get(name, RESIDENT)
-
-    def _collect(self, name, module, mode, *, baseline=None, **kwargs):
-        return collect_residency_targets(
-            modules={name: module},
-            residency_mode_of=self._modes({name: mode}),
-            baseline_residency_mode_of=(
-                None if baseline is None else self._modes({name: baseline})
-            ),
-            explicit_residency_mode_of=lambda _name: None,
-            custom_strategy_names=(),
-            **{"num_inference_steps": 10, **kwargs},
-        )
-
     @pytest.mark.parametrize("lifetime", ["forward", "permanent"])
     @pytest.mark.parametrize("policy", ["leading", "strided"])
     def test_lazy_frontier_uses_real_server_args_tuning(self, lifetime, policy):
@@ -2506,19 +2970,24 @@ class TestCollectResidencyTargets:
         args.dit_layerwise_resident_layers = 0.0
         args.dit_layerwise_residency_policy = "leading"
         args.dit_layerwise_residency_lifetime = "forward"
+        module = _FakeLazyLayerwiseDit()
 
-        candidates = self._collect(
-            "transformer",
-            _FakeLazyLayerwiseDit(),
-            COMPONENT_OFFLOAD,
+        candidates = collect_residency_targets(
+            modules={"transformer": module},
+            residency_mode_of=lambda _name: COMPONENT_OFFLOAD,
+            explicit_residency_mode_of=lambda _name: None,
+            custom_strategy_names=(),
             num_inference_steps=4,
             layerwise_tuning_of=lambda name, dit_group: args.layerwise_tuning_for(
                 name, dit_group=dit_group
             ),
             layerwise_policy_is_explicit=lambda _name, _dit_group: True,
         )
-
-        layerwise = _targets_of(candidates, LAYERWISE_OFFLOAD)
+        layerwise = [
+            candidate
+            for candidate in candidates
+            if candidate.target_mode() == LAYERWISE_OFFLOAD
+        ]
         assert layerwise
         assert all(
             candidate.target_layerwise_residency_policies is None
@@ -2530,6 +2999,9 @@ class TestCollectResidencyTargets:
             policy,
             "stage" if lifetime == "forward" else lifetime,
         )
+
+    def _modes(self, mapping):
+        return lambda name: mapping.get(name, RESIDENT)
 
     def test_resident_frontier_includes_absolute_and_ratio_cli_states(self):
         managers = [
@@ -2938,6 +3410,53 @@ class TestCollectResidencyTargets:
             candidate.target_layerwise_pinned_layers[0] == () for candidate in layerwise
         )
 
+    def test_lazy_layerwise_frontier_stays_bounded_for_uneven_layers(self):
+        """Layers of unequal size each form their own HostPin group.
+
+        The frontier multiplies by one factor per group and its dominance
+        prune is quadratic in it, so without the same budget the configured
+        frontier uses this never returns: LTX-2 on two GPUs sat in this call
+        until the 20-minute startup deadline, so reaching the assertions at
+        all is most of what this checks.
+        """
+        module = _UnevenLazyLayerwiseDit(num_layers=14)
+
+        candidates = collect_residency_targets(
+            modules={"transformer": module},
+            residency_mode_of=self._modes({"transformer": COMPONENT_OFFLOAD}),
+            explicit_residency_mode_of=lambda _name: None,
+            custom_strategy_names=(),
+            num_inference_steps=10,
+            layerwise_tuning_of=lambda _name, _dit_group: (
+                0.0,
+                0.0,
+                "leading",
+                "forward",
+            ),
+        )
+
+        assert any(
+            candidate.target_mode() == LAYERWISE_OFFLOAD for candidate in candidates
+        )
+        assert len(candidates) <= MAX_LAYERWISE_COMPONENT_TARGETS
+        # The frontier is per layout, so the pin states of any single layout
+        # stay within their own budget even though the union is larger.
+        by_layout: dict[tuple, set] = {}
+        for candidate in candidates:
+            if candidate.target_mode() != LAYERWISE_OFFLOAD:
+                continue
+            key = (
+                candidate.target_layerwise_resident_layers,
+                candidate.target_layerwise_residency_policies,
+            )
+            by_layout.setdefault(key, set()).add(
+                candidate.target_layerwise_pinned_layers
+            )
+        assert by_layout
+        assert max(len(states) for states in by_layout.values()) <= (
+            MAX_LAYERWISE_PIN_TARGETS
+        )
+
     def test_component_offload_frontier_can_expand_layerwise_lazily(self):
         module = _FakeLazyLayerwiseDit(num_layers=4)
 
@@ -2947,7 +3466,12 @@ class TestCollectResidencyTargets:
             explicit_residency_mode_of=lambda _name: None,
             custom_strategy_names=(),
             num_inference_steps=10,
-            layerwise_tuning_of=_tuning(0.0),
+            layerwise_tuning_of=lambda _name, _dit_group: (
+                0.0,
+                0.0,
+                "leading",
+                "forward",
+            ),
         )
 
         component = next(
@@ -2991,7 +3515,12 @@ class TestCollectResidencyTargets:
             explicit_residency_mode_of=lambda _name: None,
             custom_strategy_names=(),
             num_inference_steps=4,
-            layerwise_tuning_of=_tuning(1.0),
+            layerwise_tuning_of=lambda _name, _dit_group: (
+                1.0,
+                0.0,
+                "leading",
+                "forward",
+            ),
         )
 
         streamed = next(
@@ -3016,7 +3545,12 @@ class TestCollectResidencyTargets:
             explicit_residency_mode_of=lambda _name: None,
             custom_strategy_names=(),
             num_inference_steps=10,
-            layerwise_tuning_of=_tuning(0.0),
+            layerwise_tuning_of=lambda _name, _dit_group: (
+                0.0,
+                0.0,
+                "leading",
+                "forward",
+            ),
         )
 
         full_stage = next(
@@ -3044,14 +3578,29 @@ class TestCollectResidencyTargets:
         }
 
     def test_layerwise_frontier_accounts_for_immediate_materialization(self):
-        manager = _manager(2)
+        manager = _FakeLayerwiseManager(
+            {
+                "layers.0.w": torch.zeros(16),
+                "layers.1.w": torch.zeros(16),
+            }
+        )
         module = _FakeLayerwiseDit([manager])
 
-        candidates = self._collect("transformer", module, LAYERWISE_OFFLOAD)
+        candidates = collect_residency_targets(
+            modules={"transformer": module},
+            residency_mode_of=self._modes({"transformer": LAYERWISE_OFFLOAD}),
+            explicit_residency_mode_of=lambda _name: None,
+            custom_strategy_names=(),
+            num_inference_steps=10,
+        )
         resident = next(
             candidate for candidate in candidates if candidate.permanent_residency
         )
-        component = _targets_of(candidates, COMPONENT_OFFLOAD)[0]
+        component = next(
+            candidate
+            for candidate in candidates
+            if candidate.target_mode() == COMPONENT_OFFLOAD
+        )
         assert (
             component.concurrent_prefetch_delta() == component.active_device_delta_bytes
         )
@@ -3059,85 +3608,123 @@ class TestCollectResidencyTargets:
             resident.device_transition_delta_bytes
             == resident.target_device_weight_bytes
         )
-
         module.disable_offload()
         module.register_parameter(
             "materialized",
             nn.Parameter(torch.zeros(manager.offloaded_weight_bytes() // 4)),
         )
-        candidates = self._collect(
-            "transformer", module, RESIDENT, baseline=LAYERWISE_OFFLOAD
+        candidates = collect_residency_targets(
+            modules={"transformer": module},
+            residency_mode_of=self._modes({"transformer": RESIDENT}),
+            baseline_residency_mode_of=self._modes({"transformer": LAYERWISE_OFFLOAD}),
+            explicit_residency_mode_of=lambda _name: None,
+            custom_strategy_names=(),
+            num_inference_steps=10,
         )
-        streamed = _targets_of(candidates, LAYERWISE_OFFLOAD)[0]
-        component = _targets_of(candidates, COMPONENT_OFFLOAD)[0]
+        streamed = next(
+            candidate
+            for candidate in candidates
+            if candidate.target_mode() == LAYERWISE_OFFLOAD
+        )
         assert (
             streamed.device_transition_delta_bytes == -manager.offloaded_weight_bytes()
+        )
+        component = next(
+            candidate
+            for candidate in candidates
+            if candidate.target_mode() == COMPONENT_OFFLOAD
         )
         assert (
             component.device_transition_delta_bytes
             == -resident.target_device_weight_bytes
         )
 
-    @pytest.mark.parametrize(
-        "name, num_groups, layer_uses",
-        [
-            ("transformer", 1, None),
-            ("transformer", 2, None),
-            ("custom_refiner", 1, {"custom_refiner": {"layers": (4, 4, 4, 4)}}),
-        ],
-        ids=["dit", "dit-each-layer-group", "repeated-non-dit"],
-    )
-    def test_auto_frontier_tunes_each_layer_group_policy(
-        self, name, num_groups, layer_uses
-    ):
-        module = _FakeLayerwiseDit(
-            [_manager(4, resident_layers=2) for _ in range(num_groups)]
-        )
+    def test_auto_dit_frontier_tunes_each_layer_group_policy(self):
+        managers = [
+            _FakeLayerwiseManager(
+                {f"layers.{index}.w": torch.zeros(16) for index in range(4)},
+                resident_layers=2,
+            )
+            for _ in range(2)
+        ]
+        module = _FakeLayerwiseDit(managers)
 
-        candidates = self._collect(
-            name,
-            module,
-            LAYERWISE_OFFLOAD,
+        candidates = collect_residency_targets(
+            modules={"transformer": module},
+            residency_mode_of=self._modes({"transformer": LAYERWISE_OFFLOAD}),
+            explicit_residency_mode_of=lambda _name: None,
+            custom_strategy_names=(),
+            num_inference_steps=10,
             layerwise_policy_is_explicit=lambda _name, _dit_group: False,
-            layerwise_layer_uses=layer_uses,
         )
 
         policies = {
             candidate.target_layerwise_residency_policies
-            for candidate in _targets_of(
-                candidates, LAYERWISE_OFFLOAD, layers=(2,) * num_groups
-            )
-            if candidate.target_layerwise_pinned_layers == ((),) * num_groups
+            for candidate in candidates
+            if candidate.target_mode() == LAYERWISE_OFFLOAD
+            and candidate.target_layerwise_resident_layers == (2, 2)
+            and candidate.target_layerwise_pinned_layers == ((), ())
         }
-        assert policies == set(
-            itertools.product(
-                (RESIDENCY_POLICY_LEADING, RESIDENCY_POLICY_STRIDED), repeat=num_groups
-            )
+        assert policies == {
+            (RESIDENCY_POLICY_LEADING, RESIDENCY_POLICY_LEADING),
+            (RESIDENCY_POLICY_LEADING, RESIDENCY_POLICY_STRIDED),
+            (RESIDENCY_POLICY_STRIDED, RESIDENCY_POLICY_LEADING),
+            (RESIDENCY_POLICY_STRIDED, RESIDENCY_POLICY_STRIDED),
+        }
+
+    def test_auto_dit_frontier_tunes_policy_unless_explicit(self):
+        manager = _FakeLayerwiseManager(
+            {f"layers.{index}.w": torch.zeros(16) for index in range(4)},
+            resident_layers=2,
+        )
+        module = _FakeLayerwiseDit([manager])
+        common = dict(
+            modules={"transformer": module},
+            residency_mode_of=self._modes({"transformer": LAYERWISE_OFFLOAD}),
+            explicit_residency_mode_of=lambda _name: None,
+            custom_strategy_names=(),
+            num_inference_steps=10,
         )
 
-    def test_explicit_layerwise_policy_is_not_tuned(self):
-        candidates = self._collect(
-            "transformer",
-            _FakeLayerwiseDit([_manager(4, resident_layers=2)]),
-            LAYERWISE_OFFLOAD,
+        candidates = collect_residency_targets(
+            **common,
+            layerwise_policy_is_explicit=lambda _name, _dit_group: False,
+        )
+        policies = {
+            candidate.target_layerwise_residency_policies
+            for candidate in candidates
+            if candidate.target_mode() == LAYERWISE_OFFLOAD
+            and candidate.target_layerwise_resident_layers == (2,)
+            and candidate.target_layerwise_pinned_layers == ((),)
+        }
+        assert policies == {
+            (RESIDENCY_POLICY_LEADING,),
+            (RESIDENCY_POLICY_STRIDED,),
+        }
+
+        explicit_candidates = collect_residency_targets(
+            **common,
             layerwise_policy_is_explicit=lambda _name, _dit_group: True,
         )
-
         assert all(
             candidate.target_layerwise_residency_policies is None
-            for candidate in candidates
+            for candidate in explicit_candidates
         )
 
     def test_component_latency_cap_keeps_the_full_pin_frontier(self):
-        manager = _manager(3)
+        manager = _FakeLayerwiseManager(
+            {f"layers.{index}.w": torch.zeros(16) for index in range(3)}
+        )
         layer_bytes = {index: GIB_BYTES for index in range(3)}
         manager.layer_weight_bytes = lambda: layer_bytes
         manager.layer_host_store_bytes = lambda: layer_bytes
+        module = _FakeLayerwiseDit([manager])
 
-        candidates = self._collect(
-            "transformer",
-            _FakeLayerwiseDit([manager]),
-            LAYERWISE_OFFLOAD,
+        candidates = collect_residency_targets(
+            modules={"transformer": module},
+            residency_mode_of=lambda _name: LAYERWISE_OFFLOAD,
+            explicit_residency_mode_of=lambda _name: None,
+            custom_strategy_names=(),
             num_inference_steps=3,
             used_components={"transformer"},
             layerwise_layer_uses={"transformer": {"layers": (3, 3, 3)}},
@@ -3150,8 +3737,13 @@ class TestCollectResidencyTargets:
         assert len(candidates) > 8
 
     def test_default_resident_component_keeps_offload_as_a_target(self):
-        candidates = self._collect(
-            "text_encoder", nn.Linear(4, 4), RESIDENT, num_inference_steps=1
+        module = nn.Linear(4, 4)
+        candidates = collect_residency_targets(
+            modules={"text_encoder": module},
+            residency_mode_of=self._modes({"text_encoder": RESIDENT}),
+            explicit_residency_mode_of=lambda _name: None,
+            custom_strategy_names=(),
+            num_inference_steps=1,
         )
 
         by_mode = {candidate.target_mode(): candidate for candidate in candidates}
@@ -3162,23 +3754,43 @@ class TestCollectResidencyTargets:
         assert by_mode[COMPONENT_OFFLOAD].host_materialize_scratch_bytes > 0
 
     def test_default_resident_dit_exposes_complete_layerwise_frontier(self):
-        candidates = self._collect(
-            "transformer_2",
-            _FakeLazyLayerwiseDit(num_layers=3),
-            RESIDENT,
+        module = _FakeLazyLayerwiseDit(num_layers=3)
+        candidates = collect_residency_targets(
+            modules={"transformer_2": module},
+            residency_mode_of=self._modes({"transformer_2": RESIDENT}),
+            explicit_residency_mode_of=lambda _name: None,
+            custom_strategy_names=(),
             num_inference_steps=4,
-            layerwise_tuning_of=_tuning(1.0),
+            layerwise_tuning_of=lambda _name, _dit_group: (
+                1.0,
+                0.0,
+                "leading",
+                "forward",
+            ),
         )
 
-        layerwise = _targets_of(candidates, LAYERWISE_OFFLOAD)
-        resident = _targets_of(candidates, RESIDENT)[0]
-        assert {candidate.target_mode() for candidate in candidates} == _ALL_MODES
+        assert {candidate.target_mode() for candidate in candidates} == {
+            COMPONENT_OFFLOAD,
+            LAYERWISE_OFFLOAD,
+            RESIDENT,
+        }
         assert {
-            candidate.target_layerwise_resident_layers for candidate in layerwise
+            candidate.target_layerwise_resident_layers
+            for candidate in candidates
+            if candidate.target_mode() == LAYERWISE_OFFLOAD
         } == {(0,), (1,), (2,), (3,)}
-        assert all(candidate.residency_mode == RESIDENT for candidate in layerwise)
+        assert all(
+            candidate.residency_mode == RESIDENT
+            for candidate in candidates
+            if candidate.target_mode() == LAYERWISE_OFFLOAD
+        )
+        resident = next(
+            candidate for candidate in candidates if candidate.target_mode() == RESIDENT
+        )
         assert {
-            candidate.host_materialize_scratch_bytes for candidate in layerwise
+            candidate.host_materialize_scratch_bytes
+            for candidate in candidates
+            if candidate.target_mode() == LAYERWISE_OFFLOAD
         } == {resident.target_device_weight_bytes}
 
     @pytest.mark.parametrize(
@@ -3210,21 +3822,41 @@ class TestCollectResidencyTargets:
         self, component_name, startup_mode
     ):
         module = (
-            _FakeLayerwiseDit([_manager(4)])
+            _FakeLayerwiseDit(
+                [
+                    _FakeLayerwiseManager(
+                        {f"layers.{index}.w": torch.zeros(16) for index in range(4)}
+                    )
+                ]
+            )
             if startup_mode == LAYERWISE_OFFLOAD
             else _FakeLazyLayerwiseDit(num_layers=4)
         )
 
-        candidates = self._collect(
-            component_name,
-            module,
-            startup_mode,
+        candidates = collect_residency_targets(
+            modules={component_name: module},
+            residency_mode_of=self._modes({component_name: startup_mode}),
+            explicit_residency_mode_of=lambda _name: None,
+            custom_strategy_names=(),
             num_inference_steps=8,
-            layerwise_tuning_of=_tuning(0.0),
+            layerwise_tuning_of=lambda _name, _dit_group: (
+                0.0,
+                0.0,
+                "leading",
+                "forward",
+            ),
         )
 
-        assert {candidate.target_mode() for candidate in candidates} == _ALL_MODES
-        assert _targets_of(candidates, LAYERWISE_OFFLOAD, layers=(2,))
+        assert {candidate.target_mode() for candidate in candidates} == {
+            COMPONENT_OFFLOAD,
+            LAYERWISE_OFFLOAD,
+            RESIDENT,
+        }
+        assert any(
+            candidate.target_mode() == LAYERWISE_OFFLOAD
+            and candidate.target_layerwise_resident_layers == (2,)
+            for candidate in candidates
+        )
 
     def test_large_host_pin_frontier_is_bounded_and_keeps_extremes(self):
         layer_bytes = {index: 1 << index for index in range(24)}
@@ -3250,15 +3882,27 @@ class TestCollectResidencyTargets:
         assert (tuple(layer_bytes),) in targets
 
     def test_large_measured_resident_frontier_is_bounded_and_keeps_anchors(self):
+        managers = [
+            _FakeLayerwiseManager(
+                {f"first.{index}.w": torch.zeros(16) for index in range(70)}
+            ),
+            _FakeLayerwiseManager(
+                {f"second.{index}.w": torch.zeros(16) for index in range(70)}
+            ),
+        ]
+
         targets = _layerwise_resident_targets(
-            [_manager(70, prefix="first"), _manager(70, prefix="second")],
-            layer_uses=((8,) * 70, (8,) * 70),
+            managers,
+            layer_uses=(tuple([8] * 70), tuple([8] * 70)),
             current_resident_layers=(13, 17),
         )
 
         assert len(targets) <= MAX_LAYERWISE_RESIDENT_TARGETS
-        for anchor in ((0, 0), (70, 70), (70, 0), (0, 70), (13, 17)):
-            assert anchor in targets
+        assert (0, 0) in targets
+        assert (70, 70) in targets
+        assert (70, 0) in targets
+        assert (0, 70) in targets
+        assert (13, 17) in targets
 
     def test_large_policy_frontier_is_bounded_and_keeps_extremes(self):
         managers = [
@@ -3268,17 +3912,26 @@ class TestCollectResidencyTargets:
 
         targets = _layerwise_policy_targets(
             managers=managers,
-            resident_layers=(2,) * len(managers),
+            resident_layers=tuple(2 for _ in managers),
             tune_policy=True,
         )
 
         assert len(targets) == MAX_LAYERWISE_POLICY_TARGETS
-        assert (RESIDENCY_POLICY_LEADING,) * len(managers) in targets
-        assert (RESIDENCY_POLICY_STRIDED,) * len(managers) in targets
+        assert tuple(RESIDENCY_POLICY_LEADING for _ in managers) in targets
+        assert tuple(RESIDENCY_POLICY_STRIDED for _ in managers) in targets
 
     def test_measured_resident_frontier_keeps_current_one_shot_layout(self):
+        managers = [
+            _FakeLayerwiseManager(
+                {f"encoder.{index}.w": torch.zeros(16) for index in range(3)}
+            ),
+            _FakeLayerwiseManager(
+                {f"decoder.{index}.w": torch.zeros(16) for index in range(2)}
+            ),
+        ]
+
         targets = _layerwise_resident_targets(
-            [_manager(3, prefix="encoder"), _manager(2, prefix="decoder")],
+            managers,
             layer_uses=((0, 0, 0), (1, 1)),
             current_resident_layers=(2, 1),
         )
@@ -3286,12 +3939,21 @@ class TestCollectResidencyTargets:
         assert targets == [(0, 0), (2, 1)]
 
     def test_mixed_dtype_coarse_component_does_not_add_virtual_layerwise(self):
-        candidates = self._collect(
-            "vae",
-            _FakeLazyLayerwiseDit(),
-            COMPONENT_OFFLOAD,
+        module = _FakeLazyLayerwiseDit()
+
+        candidates = collect_residency_targets(
+            modules={"vae": module},
+            residency_mode_of=self._modes({"vae": COMPONENT_OFFLOAD}),
+            explicit_residency_mode_of=lambda _name: None,
+            custom_strategy_names=(),
+            num_inference_steps=10,
             mixed_dtype_components={"vae"},
-            layerwise_tuning_of=_tuning(1.0),
+            layerwise_tuning_of=lambda _name, _dit_group: (
+                1.0,
+                0.0,
+                "leading",
+                "forward",
+            ),
         )
 
         assert {candidate.target_mode() for candidate in candidates} == {
@@ -3299,11 +3961,41 @@ class TestCollectResidencyTargets:
             RESIDENT,
         }
 
+    def test_repeated_non_dit_group_can_tune_policy(self):
+        manager = _FakeLayerwiseManager(
+            {f"layers.{index}.w": torch.zeros(16) for index in range(4)},
+            resident_layers=2,
+        )
+        module = _FakeLayerwiseDit([manager])
+
+        candidates = collect_residency_targets(
+            modules={"custom_refiner": module},
+            residency_mode_of=self._modes({"custom_refiner": LAYERWISE_OFFLOAD}),
+            explicit_residency_mode_of=lambda _name: None,
+            custom_strategy_names=(),
+            num_inference_steps=10,
+            layerwise_policy_is_explicit=lambda _name, _dit_group: False,
+            layerwise_layer_uses={"custom_refiner": {"layers": (4, 4, 4, 4)}},
+        )
+
+        policies = {
+            candidate.target_layerwise_residency_policies
+            for candidate in candidates
+            if candidate.target_mode() == LAYERWISE_OFFLOAD
+            and candidate.target_layerwise_resident_layers == (2,)
+            and candidate.target_layerwise_pinned_layers == ((),)
+        }
+        assert policies == {
+            (RESIDENCY_POLICY_LEADING,),
+            (RESIDENCY_POLICY_STRIDED,),
+        }
+
     def test_required_resident_component_has_no_tunable_frontier(self):
-        candidates = self._collect(
-            "transformer_2",
-            nn.Linear(4, 4),
-            RESIDENT,
+        candidates = collect_residency_targets(
+            modules={"transformer_2": nn.Linear(4, 4)},
+            residency_mode_of=self._modes({"transformer_2": RESIDENT}),
+            explicit_residency_mode_of=lambda _name: None,
+            custom_strategy_names=(),
             num_inference_steps=1,
             required_resident_components={"transformer_2"},
         )
@@ -3311,48 +4003,786 @@ class TestCollectResidencyTargets:
         assert candidates == []
 
     def test_resident_seed_preserves_unconfigured_layerwise_frontier(self):
-        candidates = self._collect(
-            "text_encoder",
-            _FakeLazyLayerwiseDit(num_layers=3),
-            RESIDENT,
-            baseline=LAYERWISE_OFFLOAD,
+        module = _FakeLazyLayerwiseDit(num_layers=3)
+        candidates = collect_residency_targets(
+            modules={"text_encoder": module},
+            residency_mode_of=self._modes({"text_encoder": RESIDENT}),
+            baseline_residency_mode_of=self._modes({"text_encoder": LAYERWISE_OFFLOAD}),
+            explicit_residency_mode_of=lambda _name: None,
+            custom_strategy_names=(),
             num_inference_steps=1,
-            layerwise_tuning_of=_tuning(1.0),
+            layerwise_tuning_of=lambda _name, _dit_group: (
+                1.0,
+                0.0,
+                "leading",
+                "forward",
+            ),
         )
 
-        assert {candidate.target_mode() for candidate in candidates} == _ALL_MODES
-        assert all(candidate.residency_mode == RESIDENT for candidate in candidates)
-        assert _targets_of(candidates, RESIDENT)[0].current_placement
-
-    def test_virtual_layerwise_frontier_pins_prefixes_and_reuses_host_weights(self):
-        candidates = self._collect(
-            "transformer",
-            _FakeLazyLayerwiseDit(num_layers=3),
+        assert {candidate.target_mode() for candidate in candidates} == {
             COMPONENT_OFFLOAD,
+            LAYERWISE_OFFLOAD,
+            RESIDENT,
+        }
+        assert all(candidate.residency_mode == RESIDENT for candidate in candidates)
+        assert next(
+            candidate for candidate in candidates if candidate.target_mode() == RESIDENT
+        ).current_placement
+
+    def test_virtual_layerwise_frontier_includes_host_pin_prefixes(self):
+        module = _FakeLazyLayerwiseDit(num_layers=3)
+        candidates = collect_residency_targets(
+            modules={"transformer": module},
+            residency_mode_of=self._modes({"transformer": COMPONENT_OFFLOAD}),
+            explicit_residency_mode_of=lambda _name: None,
+            custom_strategy_names=(),
             num_inference_steps=4,
-            layerwise_tuning_of=_tuning(1.0),
+            layerwise_tuning_of=lambda _name, _dit_group: (
+                1.0,
+                0.0,
+                "leading",
+                "forward",
+            ),
         )
 
-        streamed = _targets_of(candidates, LAYERWISE_OFFLOAD, layers=(0,))
-        by_pins = {
-            candidate.target_layerwise_pinned_layers: candidate
-            for candidate in streamed
+        streamed = [
+            candidate
+            for candidate in candidates
+            if candidate.target_mode() == LAYERWISE_OFFLOAD
+            and candidate.target_layerwise_resident_layers == (0,)
+        ]
+        assert {candidate.target_layerwise_pinned_layers for candidate in streamed} == {
+            ((),),
+            ((0,),),
+            ((0, 1),),
+            ((0, 1, 2),),
         }
-        assert set(by_pins) == {((),), ((0,),), ((0, 1),), ((0, 1, 2),)}
-        fully_pinned = by_pins[((0, 1, 2),)]
+        fully_pinned = next(
+            candidate
+            for candidate in streamed
+            if candidate.target_layerwise_pinned_layers == ((0, 1, 2),)
+        )
         assert fully_pinned.pinned_host_delta_bytes > 0
         assert (
             fully_pinned.host_pin_scratch_bytes == fully_pinned.pinned_host_delta_bytes
         )
-        # Streaming reuses the host weights component offload already holds.
-        assert streamed[0].device_transition_delta_bytes == 0
-        assert streamed[0].active_device_delta_bytes < 0
-        resident = _targets_of(candidates, RESIDENT)[0]
+
+    def test_virtual_layerwise_reuses_component_offload_host_weights(self):
+        module = _FakeLazyLayerwiseDit(num_layers=3)
+        candidates = collect_residency_targets(
+            modules={"transformer": module},
+            residency_mode_of=self._modes({"transformer": COMPONENT_OFFLOAD}),
+            explicit_residency_mode_of=lambda _name: None,
+            custom_strategy_names=(),
+            num_inference_steps=4,
+            layerwise_tuning_of=lambda _name, _dit_group: (
+                1.0,
+                0.0,
+                "leading",
+                "forward",
+            ),
+        )
+
+        streamed = next(
+            candidate
+            for candidate in candidates
+            if candidate.target_mode() == LAYERWISE_OFFLOAD
+            and candidate.target_layerwise_resident_layers == (0,)
+        )
+        assert streamed.device_transition_delta_bytes == 0
+        assert streamed.active_device_delta_bytes < 0
+        resident = next(
+            candidate for candidate in candidates if candidate.target_mode() == RESIDENT
+        )
         assert (
             0
-            < streamed[0].host_materialize_scratch_bytes
+            < streamed.host_materialize_scratch_bytes
             < resident.target_device_weight_bytes
         )
+
+
+class TestApplyAndRollback:
+    def test_lazy_layerwise_configuration_rolls_back_to_component_offload(self):
+        module = _FakeLazyLayerwiseDit(num_layers=4)
+        args = _StubResidencyArgs()
+        candidates = collect_residency_targets(
+            modules={"transformer": module},
+            residency_mode_of=lambda _name: COMPONENT_OFFLOAD,
+            explicit_residency_mode_of=lambda _name: None,
+            custom_strategy_names=(),
+            num_inference_steps=10,
+            layerwise_tuning_of=lambda _name, _dit_group: (
+                0.0,
+                0.0,
+                "leading",
+                "forward",
+            ),
+        )
+        target = next(
+            candidate
+            for candidate in candidates
+            if candidate.target_mode() == LAYERWISE_OFFLOAD
+            and candidate.target_layerwise_resident_layers == (2,)
+            and candidate.target_layerwise_pinned_layers == ((0, 1, 2, 3),)
+        )
+
+        applied = apply_residency_changes(
+            plan=_plan_for([target]),
+            modules={"transformer": module},
+            server_args=args,
+        )
+
+        assert len(module.layerwise_offload_managers) == 1
+        assert module.layerwise_offload_managers[0].resident_layers == 2
+        assert module.layerwise_offload_managers[0].pinned_layer_indices() == (
+            0,
+            1,
+            2,
+            3,
+        )
+        assert args.auto_modes == {"transformer": LAYERWISE_OFFLOAD}
+        manager = module.layerwise_offload_managers[0]
+
+        rollback_residency_changes(
+            applied=applied,
+            modules={"transformer": module},
+            server_args=args,
+        )
+        assert module.layerwise_offload_managers == []
+        assert args.auto_modes == {}
+        assert module.layers[0].weight.device.type == "cpu"
+        assert manager.load_all_layers_calls == 0
+
+    def test_layerwise_can_become_component_offload_and_rollback(self):
+        module = _FakeLazyLayerwiseDit(num_layers=4)
+        args = _StubResidencyArgs()
+        module.configure_layerwise_offload(args)
+        manager = module.layerwise_offload_managers[0]
+        manager.set_pinned_layers((0,))
+        args.auto_modes["text_encoder"] = LAYERWISE_OFFLOAD
+        candidates = collect_residency_targets(
+            modules={"text_encoder": module},
+            residency_mode_of=lambda _name: LAYERWISE_OFFLOAD,
+            explicit_residency_mode_of=lambda _name: None,
+            custom_strategy_names=(),
+            num_inference_steps=1,
+        )
+        target = next(
+            candidate
+            for candidate in candidates
+            if candidate.target_mode() == COMPONENT_OFFLOAD
+        )
+
+        applied = apply_residency_changes(
+            plan=_plan_for([target]),
+            modules={"text_encoder": module},
+            server_args=args,
+        )
+
+        assert module.layerwise_offload_managers == []
+        assert args.auto_modes == {"text_encoder": COMPONENT_OFFLOAD}
+        assert module.layers[0].weight.device.type == "cpu"
+        assert target.target_resident_weight_bytes == 0
+        assert manager.load_all_layers_calls == 0
+
+        rollback_residency_changes(
+            applied=applied,
+            # Lazy stage-owned components can disappear from the manager's
+            # per-request name index before validation rollback.
+            modules={},
+            server_args=args,
+        )
+        assert len(module.layerwise_offload_managers) == 1
+        assert args.auto_modes == {"text_encoder": LAYERWISE_OFFLOAD}
+        assert module.layerwise_offload_managers[0].pinned_layer_indices() == (0,)
+
+    def test_component_offload_promotion_materializes_before_validation(self):
+        class RecordingLinear(nn.Linear):
+            def __init__(self):
+                super().__init__(4, 4)
+                self.to_targets = []
+
+            def to(self, *args, **kwargs):
+                self.to_targets.append(args[0])
+                return super().to(*args, **kwargs)
+
+        module = RecordingLinear()
+        args = _StubResidencyArgs()
+        applied = apply_residency_changes(
+            plan=_plan_for([_candidate("text_encoder", weight_gib=1)]),
+            modules={"text_encoder": module},
+            server_args=args,
+        )
+        assert args.auto_modes == {"text_encoder": RESIDENT}
+        assert module.to_targets == [current_platform.get_local_torch_device()]
+        assert [p.component_name for p in applied] == ["text_encoder"]
+
+        rollback_residency_changes(
+            applied=applied, modules={"text_encoder": module}, server_args=args
+        )
+        assert args.auto_modes == {}
+        assert module.to_targets[-1] == "cpu"
+
+    def test_component_resident_can_be_demoted_and_rollback_restores_it(self):
+        module = nn.Linear(4, 4)
+        args = _StubResidencyArgs()
+        args.auto_modes["text_encoder"] = RESIDENT
+        candidate = ResidencyTarget(
+            component_name="text_encoder",
+            residency_mode=COMPONENT_OFFLOAD,
+            target_residency_mode=COMPONENT_OFFLOAD,
+            target_resident_weight_bytes=0,
+            h2d_bytes_per_request=0,
+            inactive_device_delta_bytes=-GIB_BYTES,
+        )
+
+        applied = apply_residency_changes(
+            plan=_plan_for([candidate]),
+            modules={"text_encoder": module},
+            server_args=args,
+        )
+        assert args.auto_modes == {"text_encoder": COMPONENT_OFFLOAD}
+
+        rollback_residency_changes(
+            applied=applied,
+            modules={"text_encoder": module},
+            server_args=args,
+        )
+        assert args.auto_modes == {"text_encoder": RESIDENT}
+
+    def test_layerwise_promotion_loads_all_layers_and_rollback_rearms(self):
+        manager = _FakeLayerwiseManager({"layers.0.w": torch.zeros(16)})
+        manager.set_use_dtype(torch.float16)
+        module = _FakeLayerwiseDit([manager])
+        args = _StubResidencyArgs()
+        candidate = _candidate("transformer", mode=LAYERWISE_OFFLOAD, weight_gib=1)
+
+        applied = apply_residency_changes(
+            plan=_plan_for([candidate]),
+            modules={"transformer": module},
+            server_args=args,
+        )
+        assert manager.use_dtype is None
+        assert manager.load_all_layers_calls == 1
+        assert manager.remove_hooks_calls == 1
+        assert manager.enabled is False
+
+        rollback_residency_changes(
+            applied=applied, modules={"transformer": module}, server_args=args
+        )
+        assert manager.enabled is True
+        assert manager.register_hooks_calls == 1
+        assert args.auto_modes == {}
+
+    def test_resident_only_promotion_keeps_pins_until_validation_commit(self):
+        manager = _FakeLayerwiseManager({"layers.0.w": torch.zeros(16)})
+        manager._pinned_layers = (0,)
+        module = _FakeLayerwiseDit([manager])
+        args = _StubResidencyArgs()
+        candidate = _candidate("text_encoder", mode=LAYERWISE_OFFLOAD, weight_gib=1)
+
+        applied = apply_residency_changes(
+            plan=_plan_for([candidate]),
+            modules={"text_encoder": module},
+            server_args=args,
+        )
+
+        assert manager.enabled is False
+        assert manager.pinned_layer_indices() == (0,)
+        assert manager.release_host_stores_calls == 0
+
+        commit_residency_changes(
+            applied=applied,
+            modules={"text_encoder": module},
+            server_args=args,
+        )
+
+        assert manager.release_host_stores_calls == 1
+        assert module.layerwise_offload_managers == []
+
+    def test_partial_layerwise_promotion_restores_exact_group_counts(self):
+        managers = [
+            _FakeLayerwiseManager(
+                {
+                    "layers.0.w": torch.zeros(16),
+                    "layers.1.w": torch.zeros(16),
+                    "layers.2.w": torch.zeros(16),
+                },
+                resident_layers=1,
+            ),
+            _FakeLayerwiseManager(
+                {
+                    "layers.0.w": torch.zeros(16),
+                    "layers.1.w": torch.zeros(16),
+                }
+            ),
+        ]
+        module = _FakeLayerwiseDit(managers)
+        args = _StubResidencyArgs()
+        candidate = ResidencyTarget(
+            component_name="transformer",
+            residency_mode=LAYERWISE_OFFLOAD,
+            target_resident_weight_bytes=GIB_BYTES,
+            h2d_bytes_per_request=10 * GIB_BYTES,
+            target_layerwise_resident_layers=(2, 2),
+            target_layerwise_pinned_layers=((), ()),
+        )
+
+        applied = apply_residency_changes(
+            plan=_plan_for([candidate]),
+            modules={"transformer": module},
+            server_args=args,
+        )
+
+        assert [manager.resident_layers for manager in managers] == [2, 2]
+        assert args.auto_modes == {"transformer": LAYERWISE_OFFLOAD}
+        rollback_residency_changes(
+            applied=applied,
+            modules={"transformer": module},
+            server_args=args,
+        )
+        assert [manager.resident_layers for manager in managers] == [1, 0]
+
+    def test_permanent_layerwise_can_be_demoted_and_rollback_restores_it(self):
+        manager = _FakeLayerwiseManager(
+            {
+                "layers.0.w": torch.zeros(16),
+                "layers.1.w": torch.zeros(16),
+            },
+            resident_layers=2,
+        )
+        module = _FakeLayerwiseDit([manager])
+        module.disable_offload()
+        args = _StubResidencyArgs()
+        args.auto_modes["transformer"] = RESIDENT
+        candidate = ResidencyTarget(
+            component_name="transformer",
+            residency_mode=LAYERWISE_OFFLOAD,
+            target_residency_mode=LAYERWISE_OFFLOAD,
+            target_resident_weight_bytes=0,
+            h2d_bytes_per_request=0,
+            target_layerwise_resident_layers=(1,),
+            target_layerwise_pinned_layers=((),),
+        )
+
+        applied = apply_residency_changes(
+            plan=_plan_for([candidate]),
+            modules={"transformer": module},
+            server_args=args,
+        )
+
+        assert manager.enabled is True
+        assert manager.resident_layers == 1
+        assert args.auto_modes == {"transformer": LAYERWISE_OFFLOAD}
+
+        rollback_residency_changes(
+            applied=applied,
+            modules={"transformer": module},
+            server_args=args,
+        )
+        assert manager.enabled is False
+        assert manager.resident_layers == 2
+        assert args.auto_modes == {"transformer": RESIDENT}
+
+    def test_mid_failure_rolls_back_already_applied_promotions(self):
+        manager = _FakeLayerwiseManager({"layers.0.w": torch.zeros(16)})
+        module = _FakeLayerwiseDit([manager])
+        args = _StubResidencyArgs()
+        candidates = [
+            _candidate("transformer", mode=LAYERWISE_OFFLOAD, weight_gib=1),
+            _candidate("missing_component", weight_gib=1),
+        ]
+        with pytest.raises(RuntimeError, match="missing_component"):
+            apply_residency_changes(
+                plan=_plan_for(candidates),
+                modules={"transformer": module},
+                server_args=args,
+            )
+        assert args.auto_modes == {}
+        assert manager.enabled is True
+        # Validation finishes before any placement is touched.
+        assert manager.register_hooks_calls == 0
+
+    def test_hostpin_handoff_releases_all_components_before_acquiring(
+        self, monkeypatch
+    ):
+        events: list[str] = []
+        source_manager = _FakeLayerwiseManager(
+            {"layers.0.w": torch.zeros(16)},
+            event_log=events,
+            event_name="source",
+        )
+        source_manager._pinned_layers = (0,)
+        target_manager = _FakeLayerwiseManager(
+            {"layers.0.w": torch.zeros(16)},
+            event_log=events,
+            event_name="target",
+        )
+        modules = {
+            "source": _FakeLayerwiseDit([source_manager]),
+            "target": _FakeLayerwiseDit([target_manager]),
+        }
+        candidates = [
+            ResidencyTarget(
+                component_name="source",
+                residency_mode=LAYERWISE_OFFLOAD,
+                target_resident_weight_bytes=0,
+                h2d_bytes_per_request=-1,
+                target_layerwise_resident_layers=(0,),
+                target_layerwise_pinned_layers=((),),
+                pinned_host_delta_bytes=-source_manager.offloaded_weight_bytes(),
+            ),
+            ResidencyTarget(
+                component_name="target",
+                residency_mode=LAYERWISE_OFFLOAD,
+                target_resident_weight_bytes=0,
+                h2d_bytes_per_request=10,
+                target_layerwise_resident_layers=(0,),
+                target_layerwise_pinned_layers=((0,),),
+                pinned_host_delta_bytes=target_manager.offloaded_weight_bytes(),
+            ),
+        ]
+        monkeypatch.setattr(
+            "sglang.multimodal_gen.runtime.managers.memory_managers."
+            "auto_residency.release_unused_pinned_memory",
+            lambda: events.append("flush"),
+        )
+
+        applied = apply_residency_changes(
+            plan=_plan_for(candidates),
+            modules=modules,
+            server_args=_StubResidencyArgs(),
+        )
+
+        assert events == ["source:unpin", "flush", "target:pin"]
+        assert all(adjustment.pinned_host_changed for adjustment in applied)
+
+    def test_vram_handoff_releases_before_materializing(self):
+        events: list[str] = []
+        source_manager = _FakeLayerwiseManager(
+            {"layers.0.w": torch.zeros(16)},
+            event_log=events,
+            event_name="source",
+        )
+        target_manager = _FakeLayerwiseManager(
+            {"layers.0.w": torch.zeros(16)},
+            event_log=events,
+            event_name="target",
+        )
+        source = _FakeLayerwiseDit([source_manager])
+        target = _FakeLayerwiseDit([target_manager])
+        source.disable_offload()
+        events.clear()
+        candidates = [
+            ResidencyTarget(
+                component_name="source",
+                residency_mode=LAYERWISE_OFFLOAD,
+                target_residency_mode=LAYERWISE_OFFLOAD,
+                target_resident_weight_bytes=0,
+                h2d_bytes_per_request=-1,
+                target_layerwise_resident_layers=(0,),
+                target_layerwise_pinned_layers=((),),
+                device_transition_delta_bytes=-source_manager.offloaded_weight_bytes(),
+                active_device_delta_bytes=100,
+            ),
+            ResidencyTarget(
+                component_name="target",
+                residency_mode=LAYERWISE_OFFLOAD,
+                target_residency_mode=RESIDENT,
+                target_resident_weight_bytes=target_manager.offloaded_weight_bytes(),
+                h2d_bytes_per_request=10,
+                target_layerwise_resident_layers=(1,),
+                target_layerwise_pinned_layers=((),),
+                device_transition_delta_bytes=target_manager.offloaded_weight_bytes(),
+                active_device_delta_bytes=-100,
+            ),
+        ]
+
+        apply_residency_changes(
+            plan=_plan_for(candidates),
+            modules={"source": source, "target": target},
+            server_args=_StubResidencyArgs(),
+        )
+
+        assert events == ["source:sync", "target:load"]
+
+    def test_vram_rollback_releases_before_restoring_resident_layers(self):
+        events: list[str] = []
+
+        class _TrackedModule(nn.Module):
+            def to(self, *args, **kwargs):
+                events.append("text_encoder:release")
+                return self
+
+        manager = _FakeLayerwiseManager(
+            {"layers.0.w": torch.zeros(16)},
+            event_log=events,
+            event_name="transformer",
+        )
+        transformer = _FakeLayerwiseDit([manager])
+        applied = [
+            AppliedResidencyChange(
+                component_name="text_encoder",
+                residency_mode=COMPONENT_OFFLOAD,
+                applied_device_delta_bytes=10,
+            ),
+            AppliedResidencyChange(
+                component_name="transformer",
+                residency_mode=LAYERWISE_OFFLOAD,
+                previous_layerwise_resident_layers=(1,),
+                previous_layerwise_pinned_layers=((),),
+                previous_layerwise_offload_enabled=False,
+                applied_device_delta_bytes=-10,
+            ),
+        ]
+
+        rollback_residency_changes(
+            applied=applied,
+            modules={
+                "text_encoder": _TrackedModule(),
+                "transformer": transformer,
+            },
+            server_args=_StubResidencyArgs(),
+        )
+
+        assert events == ["text_encoder:release", "transformer:load"]
+
+    def test_hostpin_rollback_releases_new_owner_before_restoring_old_owner(
+        self, monkeypatch
+    ):
+        events: list[str] = []
+        source_manager = _FakeLayerwiseManager(
+            {"layers.0.w": torch.zeros(16)},
+            event_log=events,
+            event_name="source",
+        )
+        target_manager = _FakeLayerwiseManager(
+            {"layers.0.w": torch.zeros(16)},
+            event_log=events,
+            event_name="target",
+        )
+        target_manager._pinned_layers = (0,)
+        modules = {
+            "source": _FakeLayerwiseDit([source_manager]),
+            "target": _FakeLayerwiseDit([target_manager]),
+        }
+        applied = [
+            AppliedResidencyChange(
+                component_name="source",
+                residency_mode=LAYERWISE_OFFLOAD,
+                previous_layerwise_resident_layers=(0,),
+                previous_layerwise_pinned_layers=((0,),),
+                pinned_host_changed=True,
+            ),
+            AppliedResidencyChange(
+                component_name="target",
+                residency_mode=LAYERWISE_OFFLOAD,
+                previous_layerwise_resident_layers=(0,),
+                previous_layerwise_pinned_layers=((),),
+                pinned_host_changed=True,
+            ),
+        ]
+        monkeypatch.setattr(
+            "sglang.multimodal_gen.runtime.managers.memory_managers."
+            "auto_residency.release_unused_pinned_memory",
+            lambda: events.append("flush"),
+        )
+
+        rollback_residency_changes(
+            applied=applied,
+            modules=modules,
+            server_args=_StubResidencyArgs(),
+        )
+
+        assert events == ["target:unpin", "flush", "source:pin"]
+
+    def test_enable_offload_does_not_double_register_hooks(self):
+        manager = _FakeLayerwiseManager({"layers.0.w": torch.zeros(16)})
+        module = _FakeLayerwiseDit([manager])
+        # never disabled: re-enabling must not stack a second set of hooks
+        module.enable_offload()
+        assert manager.register_hooks_calls == 0
+
+    def test_disable_offload_failure_rearms_the_manager(self):
+        # load_all_layers is the step most likely to OOM; a failed disable
+        # must leave the manager streaming (hooks re-registered), not in a
+        # hook-less enabled=True state serving (1,) placeholders.
+        manager = _FakeLayerwiseManager({"layers.0.w": torch.zeros(16)})
+        manager.fail_load = True
+        module = _FakeLayerwiseDit([manager])
+        with pytest.raises(RuntimeError, match="out of memory"):
+            module.disable_offload()
+        assert manager.enabled is True
+        assert manager.register_hooks_calls == 1
+        assert manager.release_all_calls == 1
+
+    def test_disable_offload_failure_rearms_earlier_layer_groups(self):
+        first = _FakeLayerwiseManager({"layers.0.w": torch.zeros(16)})
+        failing = _FakeLayerwiseManager({"layers.1.w": torch.zeros(16)})
+        failing.fail_load = True
+        module = _FakeLayerwiseDit([first, failing])
+
+        with pytest.raises(RuntimeError, match="out of memory"):
+            module.disable_offload()
+
+        assert first.enabled is True
+        assert first.register_hooks_calls == 1
+        assert first.release_all_calls == 1
+        assert failing.enabled is True
+        assert failing.register_hooks_calls == 1
+        assert failing.release_all_calls == 1
+
+    def test_failed_rollback_raises_rollback_error_with_visible_cause(self):
+        class _BrokenArgs(_StubResidencyArgs):
+            def clear_auto_residency_mode(self, component_name):
+                # str(AssertionError()) is "" -- describe_error must keep it
+                # visible so no truthiness filter can drop it
+                raise AssertionError()
+
+        args = _BrokenArgs()
+        failing_manager = _FakeLayerwiseManager({"layers.0.w": torch.zeros(16)})
+        failing_manager.fail_load = True
+        candidates = [
+            _candidate("text_encoder", weight_gib=1),
+            _candidate("transformer", mode=LAYERWISE_OFFLOAD, weight_gib=1),
+        ]
+        with pytest.raises(AutoResidencyRollbackError) as exc_info:
+            apply_residency_changes(
+                plan=_plan_for(candidates),
+                modules={
+                    "text_encoder": nn.Linear(2, 2),
+                    "transformer": _FakeLayerwiseDit([failing_manager]),
+                },
+                server_args=args,
+            )
+        assert "AssertionError" in str(exc_info.value)
+        assert "CUDA out of memory" in str(exc_info.value)
+
+    def test_rollback_keeps_going_past_a_broken_component(self):
+        released: list[str] = []
+
+        class _PartialArgs(_StubResidencyArgs):
+            def clear_auto_residency_mode(self, component_name):
+                if component_name == "vae":
+                    raise RuntimeError("boom")
+                released.append(component_name)
+
+        args = _PartialArgs()
+        applied = [
+            AppliedResidencyChange(
+                component_name="text_encoder", residency_mode=COMPONENT_OFFLOAD
+            ),
+            AppliedResidencyChange(
+                component_name="vae", residency_mode=COMPONENT_OFFLOAD
+            ),
+        ]
+        with pytest.raises(RuntimeError, match="vae"):
+            rollback_residency_changes(
+                applied=applied,
+                modules={},
+                server_args=args,
+            )
+        # the earlier-applied adjustment was still undone
+        assert released == ["text_encoder"]
+
+    def test_apply_and_rollback_restore_rank_hostpin_quota(self):
+        budget = HostPinBudget(
+            available_bytes=40 * GIB_BYTES,
+            reserve_bytes=2 * GIB_BYTES,
+        )
+        args = _StubResidencyArgs(host_pin_budget=budget)
+        target = ResidencyTarget(
+            component_name="text_encoder",
+            residency_mode=COMPONENT_OFFLOAD,
+            target_residency_mode=RESIDENT,
+            target_resident_weight_bytes=GIB_BYTES,
+            h2d_bytes_per_request=GIB_BYTES,
+        )
+        plan = AutoResidencyPlan(
+            host_pin_target_bytes_by_rank={0: 12 * GIB_BYTES},
+            changes=[target],
+        )
+
+        applied = apply_residency_changes(
+            plan=plan,
+            modules={"text_encoder": nn.Linear(2, 2)},
+            server_args=args,
+            rank=0,
+        )
+        assert budget.available_bytes == 12 * GIB_BYTES
+        assert budget.reserve_bytes == 0
+
+        rollback_residency_changes(
+            applied=applied,
+            modules={"text_encoder": nn.Linear(2, 2)},
+            server_args=args,
+        )
+        assert budget.available_bytes == 40 * GIB_BYTES
+        assert budget.reserve_bytes == 2 * GIB_BYTES
+        assert budget.planning_capacity_bytes == 38 * GIB_BYTES
+
+    def test_apply_failure_restores_rank_hostpin_quota(self):
+        budget = HostPinBudget(
+            available_bytes=40 * GIB_BYTES,
+            reserve_bytes=2 * GIB_BYTES,
+        )
+        args = _StubResidencyArgs(host_pin_budget=budget)
+        plan = AutoResidencyPlan(
+            host_pin_target_bytes_by_rank={0: 12 * GIB_BYTES},
+            changes=[
+                ResidencyTarget(
+                    component_name="missing",
+                    residency_mode=COMPONENT_OFFLOAD,
+                    target_residency_mode=RESIDENT,
+                    target_resident_weight_bytes=GIB_BYTES,
+                    h2d_bytes_per_request=GIB_BYTES,
+                )
+            ],
+        )
+
+        with pytest.raises(RuntimeError, match="is missing"):
+            apply_residency_changes(
+                plan=plan,
+                modules={},
+                server_args=args,
+                rank=0,
+            )
+
+        assert budget.available_bytes == 40 * GIB_BYTES
+        assert budget.reserve_bytes == 2 * GIB_BYTES
+        assert budget.planning_capacity_bytes == 38 * GIB_BYTES
+
+    def test_partial_layerwise_policy_change_rolls_back_exact_layout(self):
+        manager = _FakeLayerwiseManager(
+            {f"layers.{index}.w": torch.zeros(16) for index in range(4)},
+            resident_layers=2,
+        )
+        module = _FakeLayerwiseDit([manager])
+        args = _StubResidencyArgs()
+        candidate = ResidencyTarget(
+            component_name="transformer",
+            residency_mode=LAYERWISE_OFFLOAD,
+            target_resident_weight_bytes=manager.resident_weight_bytes(2),
+            h2d_bytes_per_request=GIB_BYTES,
+            target_layerwise_resident_layers=(2,),
+            target_layerwise_residency_policies=(RESIDENCY_POLICY_STRIDED,),
+            target_layerwise_pinned_layers=((),),
+        )
+
+        applied = apply_residency_changes(
+            plan=_plan_for([candidate]),
+            modules={"transformer": module},
+            server_args=args,
+        )
+        assert manager.residency_policy == RESIDENCY_POLICY_STRIDED
+
+        rollback_residency_changes(
+            applied=applied,
+            modules={"transformer": module},
+            server_args=args,
+        )
+        assert manager.resident_layers == 2
+        assert manager.residency_policy == RESIDENCY_POLICY_LEADING
 
 
 class TestCandidateRanking:
@@ -3378,6 +4808,24 @@ class TestCandidateRanking:
         assert [candidate.component_name for candidate in plan.changes] == [
             candidate.component_name for candidate in ranked
         ]
+
+
+class TestAppliedChangesLog:
+    pass
+
+    def test_reports_runtime_transition_and_kill_switch(self):
+        plan = _plan_for(
+            [
+                _candidate("text_encoder", mode=LAYERWISE_OFFLOAD, weight_gib=7),
+                _candidate("vae", weight_gib=1),
+            ]
+        )
+        message = format_applied_changes(plan=plan)
+        assert "text_encoder: layerwise-offload -> resident" in message
+        assert "vae: component-offload -> resident" in message
+        assert "Startup flags may use a different load path" in message
+        assert "--component-residency" not in message
+        assert "SGLANG_DIFFUSION_DISABLE_AUTO_RESIDENCY=1" in message
 
 
 class TestWarmupFrameAdjustment:
@@ -3639,7 +5087,7 @@ class TestAutoResidencySkipReason:
         monkeypatch.delenv("SGLANG_CACHE_DIT_ENABLED", raising=False)
         monkeypatch.setattr(current_platform, "is_cuda", lambda: True)
         reason = self._skip_reason(self._base_args(**overrides))
-        assert reason == PLANNER_UNAVAILABLE
+        assert reason is None
 
     @pytest.mark.parametrize(
         "overrides, fixed",
@@ -3685,57 +5133,37 @@ class TestAutoResidencySkipReason:
         monkeypatch.delenv("SGLANG_CACHE_DIT_ENABLED", raising=False)
         monkeypatch.setattr(current_platform, "is_cuda", lambda: True)
         reason = self._skip_reason(self._base_args(**overrides))
-        assert reason == PLANNER_UNAVAILABLE
+        assert reason is None
 
     def test_eligible_path_reaches_planner_gate(self, monkeypatch):
         monkeypatch.delenv("SGLANG_DIFFUSION_DISABLE_AUTO_RESIDENCY", raising=False)
         monkeypatch.delenv("SGLANG_CACHE_DIT_ENABLED", raising=False)
         monkeypatch.setattr(current_platform, "is_cuda", lambda: True)
         reason = self._skip_reason(self._base_args())
-        assert reason == PLANNER_UNAVAILABLE
+        # on a CUDA host everything passes; CPU CI stops at the platform gate
+        assert reason is None or reason == "requires CUDA"
 
-    def test_eligible_server_warmup_runs_no_probe_or_step_floor(self, monkeypatch):
-        # no calibration consumer yet: one bounded warmup, not probe + 4-step floor
+    def test_transformer_weight_override_reaches_platform_gate(self, monkeypatch):
         monkeypatch.delenv("SGLANG_DIFFUSION_DISABLE_AUTO_RESIDENCY", raising=False)
         monkeypatch.delenv("SGLANG_CACHE_DIT_ENABLED", raising=False)
-        monkeypatch.setattr(current_platform, "is_cuda", lambda: True)
-        args = self._base_args(
-            warmup_steps=1,
-            enable_cfg_parallel=False,
-            num_gpus=1,
-            pipeline_config=SimpleNamespace(
-                task_type=ModelTaskType.T2V,
-                supports_auto_residency=True,
-                adjust_num_frames=lambda value: value,
-                vae_stride=None,
-                vae_scale_factor=None,
-                vae_config=SimpleNamespace(arch_config=None),
-            ),
-            is_arg_explicitly_set=lambda _name: False,
+        reason = self._skip_reason(
+            self._base_args(transformer_weights_path="/x.safetensors")
         )
-        monkeypatch.setattr(
-            "sglang.multimodal_gen.runtime.warmup_request_builder.get_model_sampling_defaults",
-            lambda _args: SamplingParams(
-                width=1280,
-                height=720,
-                num_frames=81,
-                num_inference_steps=35,
-                adjust_frames=False,
-                supported_resolutions=[(1280, 720), (832, 480)],
-            ),
-        )
-        reqs = build_warmup_reqs(
-            args, warmup_resolutions=None, server_based_warmup=True
-        )
-        assert len(reqs) == 1
-        assert not reqs[0].extra.get("auto_residency_full_shape_probe")
-        assert reqs[0].num_inference_steps == SERVER_WARMUP_VIDEO_STEPS
+        assert reason is None or reason == "requires CUDA"
 
 
 class TestEstimateAllocatorHeadroom:
     def test_uses_covering_workload_allocator_gap(self):
-        small = _record(num_frames=9, peak_gib=10, peak_reserved_gib=11)
-        target = _record(num_frames=17, peak_gib=20, peak_reserved_gib=26)
+        small = _record(
+            num_frames=9,
+            peak_gib=10,
+            peak_reserved_gib=11,
+        )
+        target = _record(
+            num_frames=17,
+            peak_gib=20,
+            peak_reserved_gib=26,
+        )
 
         assert (
             estimate_allocator_headroom_bytes(
