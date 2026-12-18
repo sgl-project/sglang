@@ -49,6 +49,7 @@ try:
         remap_dcp_sparse_indices,
     )
     from sglang.srt.layers.dcp.metadata import DecodeContextParallelMetadata
+    from sglang.srt.model_executor import model_runner as mr
     from sglang.srt.model_executor.forward_context import (
         ForwardContext,
         forward_context,
@@ -171,8 +172,6 @@ class TestNpuDcpReplicatedQ(CustomTestCase):
         self.model = SimpleNamespace(modules=MagicMock(return_value=[self.layer]))
 
     def _prepare(self, draft=False, mlapo=False):
-        from sglang.srt.model_executor import model_runner as mr
-
         runner = SimpleNamespace(
             model=self.model,
             model_config=SimpleNamespace(hf_config=self.hf_config),
