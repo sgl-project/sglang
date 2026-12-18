@@ -223,10 +223,10 @@ def classify_ep_slots(
         if rank >= recover_boundary:
             appendable.append(rank)
             continue
-        is_active = (
-            bool(active_mask[rank])
-            if active_mask is not None
-            else rank < effective_ep_size
+        # Clamp to effective_ep_size: a wider active_mask can arrive during
+        # warming_up or after fail_scale() before/without widening the committed width.
+        is_active = rank < effective_ep_size and (
+            bool(active_mask[rank]) if active_mask is not None else True
         )
         if is_active:
             active.append(rank)

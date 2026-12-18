@@ -166,6 +166,28 @@ class TestElasticEPScaleMappingAndSlots(CustomTestCase):
         self.assertEqual(faulted.recoverable_inactive_ranks, (2, 5))
         self.assertEqual(faulted.appendable_ranks, (6, 7))
 
+        # Wider active_mask (e.g. during warming_up or after fail_scale()) is clamped to
+        # effective_ep_size so uncommitted ranks >= effective_ep_size never appear active.
+        clamped = classify_ep_slots(
+            effective_ep_size=2,
+            initial_ep_size=4,
+            max_ep_size=8,
+            active_mask=[1, 1, 1, 1, 0, 0, 0, 0],
+        )
+        self.assertEqual(clamped.active_ranks, (0, 1))
+        self.assertEqual(clamped.recoverable_inactive_ranks, (2, 3))
+        self.assertEqual(clamped.appendable_ranks, (4, 5, 6, 7))
+
+        clamped_with_fault = classify_ep_slots(
+            effective_ep_size=2,
+            initial_ep_size=4,
+            max_ep_size=8,
+            active_mask=[1, 0, 1, 1, 0, 0, 0, 0],
+        )
+        self.assertEqual(clamped_with_fault.active_ranks, (0,))
+        self.assertEqual(clamped_with_fault.recoverable_inactive_ranks, (1, 2, 3))
+        self.assertEqual(clamped_with_fault.appendable_ranks, (4, 5, 6, 7))
+
         # Invalid bounds rejected.
         with self.assertRaises(ValueError):
             classify_ep_slots(effective_ep_size=10, initial_ep_size=4, max_ep_size=8)
@@ -720,6 +742,301 @@ class TestElasticEPCapabilitiesContract(CustomTestCase):
             resp_200 = asyncio.run(ep_routes.elastic_ep_capabilities(None))
         self.assertEqual(resp_200.status_code, HTTPStatus.OK)
         self.assertEqual(json.loads(resp_200.body), payload)
+
+    def test_tokenizer_manager_propagates_active_mask_to_capabilities(self):
+        from sglang.srt.managers.io_struct import ActiveRanksOutput
+        from sglang.srt.managers.tokenizer_manager import TokenizerManager
+
+        dispatched = []
+        fake_mgr = SimpleNamespace(
+            elastic_instance_id="inst-mask",
+            _elastic_ep_size=4,
+            attn_replica_size=1,
+            elastic_active_mask=None,
+            _elastic_launch_ep=lambda: 4,
+            _dispatch_to_scheduler=dispatched.append,
+        )
+        parallel = SimpleNamespace(
+            max_world_size=8,
+            max_ep_size=8,
+            elastic_ep_initial_size=4,
+            tp_size=4,
+            attn_tp_size=1,
+            attn_cp_size=1,
+            pp_size=1,
+            load_balance_method="round_robin",
+            attn_dp_enabled=True,
+        )
+        moe_cfg = SimpleNamespace(
+            elastic_ep_backend="mooncake",
+            moe_a2a_backend="nixl",
+            elastic_ep_retiree_lifecycle="exit",
+            elastic_ep_reuse_cuda_graph=False,
+        )
+        modules = {
+            "mooncake": SimpleNamespace(),
+            "mooncake.pg": SimpleNamespace(deactivate_ranks=lambda *args: None),
+        }
+        ranks = ActiveRanksOutput(
+            status=[True, False, True, True, False, False, False, False],
+            physical_status=[True, False, True, True, False, False, False, False],
+        )
+        with (
+            patch.dict(sys.modules, modules),
+            patch(
+                "sglang.srt.managers.tokenizer_manager.get_parallel",
+                return_value=parallel,
+            ),
+            patch(
+                "sglang.srt.managers.tokenizer_manager.get_exec",
+                return_value=SimpleNamespace(moe=moe_cfg),
+            ),
+            patch(
+                "sglang.srt.managers.tokenizer_manager.get_disagg",
+                return_value=SimpleNamespace(disaggregation_mode="null"),
+            ),
+            patch(
+                "sglang.srt.managers.tokenizer_manager.get_serving",
+                return_value=SimpleNamespace(tokenizer_worker_num=1),
+            ),
+        ):
+            TokenizerManager.update_active_ranks(fake_mgr, ranks)
+            payload = TokenizerManager.get_elastic_ep_capabilities(fake_mgr)
+
+            # Mismatched length update is safely ignored without blocking dispatch.
+            short_ranks = ActiveRanksOutput(
+                status=[True, True],
+                physical_status=[True, True],
+            )
+            TokenizerManager.update_active_ranks(fake_mgr, short_ranks)
+
+        self.assertEqual(dispatched, [ranks, short_ranks])
+        self.assertEqual(fake_mgr.elastic_active_mask, [1, 0, 1, 1, 0, 0, 0, 0])
+        self.assertEqual(payload["active_ranks"], [0, 2, 3])
+        self.assertEqual(payload["recoverable_inactive_ranks"], [1])
+        self.assertEqual(payload["appendable_ranks"], [4, 5, 6, 7])
+
+    def test_tokenizer_manager_active_mask_attn_tp2_physical_and_fallback(self):
+        from sglang.srt.managers.io_struct import ActiveRanksOutput
+        from sglang.srt.managers.tokenizer_manager import TokenizerManager
+
+        dispatched = []
+        fake_mgr = SimpleNamespace(
+            elastic_instance_id="inst-tp2",
+            _elastic_ep_size=4,
+            attn_replica_size=2,
+            elastic_active_mask=None,
+            _elastic_launch_ep=lambda: 4,
+            _dispatch_to_scheduler=dispatched.append,
+        )
+        parallel = SimpleNamespace(
+            max_world_size=8,
+            max_ep_size=8,
+            elastic_ep_initial_size=4,
+            tp_size=4,
+            attn_tp_size=2,
+            attn_cp_size=1,
+            pp_size=1,
+            load_balance_method="round_robin",
+            attn_dp_enabled=True,
+        )
+        moe_cfg = SimpleNamespace(
+            elastic_ep_backend="mooncake",
+            moe_a2a_backend="nixl",
+            elastic_ep_retiree_lifecycle="exit",
+            elastic_ep_reuse_cuda_graph=False,
+        )
+        modules = {
+            "mooncake": SimpleNamespace(),
+            "mooncake.pg": SimpleNamespace(deactivate_ranks=lambda *args: None),
+        }
+        physical_msg = ActiveRanksOutput(
+            status=[False, True, False, False],
+            physical_status=[True, False, True, True, False, False, False, False],
+        )
+        fallback_msg = ActiveRanksOutput(
+            status=[False, True, False, False],
+        )
+        with (
+            patch.dict(sys.modules, modules),
+            patch(
+                "sglang.srt.managers.tokenizer_manager.get_parallel",
+                return_value=parallel,
+            ),
+            patch(
+                "sglang.srt.managers.tokenizer_manager.get_exec",
+                return_value=SimpleNamespace(moe=moe_cfg),
+            ),
+            patch(
+                "sglang.srt.managers.tokenizer_manager.get_disagg",
+                return_value=SimpleNamespace(disaggregation_mode="null"),
+            ),
+            patch(
+                "sglang.srt.managers.tokenizer_manager.get_serving",
+                return_value=SimpleNamespace(tokenizer_worker_num=1),
+            ),
+        ):
+            # With physical_status, only the faulted rank 1 is inactive; sibling rank 0 stays active.
+            TokenizerManager.update_active_ranks(fake_mgr, physical_msg)
+            physical_payload = TokenizerManager.get_elastic_ep_capabilities(fake_mgr)
+
+            # Without physical_status, DP-level status expands cleanly by attn_replica_size.
+            TokenizerManager.update_active_ranks(fake_mgr, fallback_msg)
+            fallback_payload = TokenizerManager.get_elastic_ep_capabilities(fake_mgr)
+
+        self.assertEqual(dispatched, [physical_msg, fallback_msg])
+        self.assertEqual(physical_payload["active_ranks"], [0, 2, 3])
+        self.assertEqual(physical_payload["recoverable_inactive_ranks"], [1])
+        self.assertEqual(physical_payload["appendable_ranks"], [4, 5, 6, 7])
+
+        self.assertEqual(fake_mgr.elastic_active_mask, [0, 0, 1, 1, 0, 0, 0, 0])
+        self.assertEqual(fallback_payload["active_ranks"], [2, 3])
+        self.assertEqual(fallback_payload["recoverable_inactive_ranks"], [0, 1])
+        self.assertEqual(fallback_payload["appendable_ranks"], [4, 5, 6, 7])
+
+    def test_forward_elastic_scale_update_maintains_active_mask(self):
+        from sglang.srt.managers.io_struct import ElasticScaleUpdateReq
+        from sglang.srt.managers.tokenizer_manager import TokenizerManager
+
+        class _ScaleManager:
+            forward_elastic_scale_update = TokenizerManager.forward_elastic_scale_update
+            _elastic_ep_size = TokenizerManager._elastic_ep_size
+            _clear_staged_scale = TokenizerManager._clear_staged_scale
+
+            def __init__(self, *, worker_count: int, replica_size: int, mask):
+                self.elastic_worker_count = worker_count
+                self.attn_replica_size = replica_size
+                self.elastic_active_mask = list(mask)
+                self.elastic_pending_ep_size = 6
+                self.elastic_scale_phase = "waiting_for_cohort"
+                self.elastic_last_error = None
+                self.elastic_retired_ranks = []
+                self.elastic_pending_stages = []
+                self.elastic_staged_from = None
+                self.dispatched = []
+                self.fan_outs = []
+
+            def _dispatch_to_scheduler(self, obj):
+                self.dispatched.append(obj)
+
+            def _clear_elastic_draining(self):
+                pass
+
+            def _open_elastic_shrink_gate(self):
+                pass
+
+            def update_control_communicator_fan_out(self, count):
+                self.fan_outs.append(count)
+
+        # Grow (attn_replica_size=1): marks only newly admitted slots [4, 5] as 1,
+        # preserving existing fault bit 0 on rank 1.
+        grow_mgr = _ScaleManager(
+            worker_count=4, replica_size=1, mask=[1, 0, 1, 1, 0, 0, 0, 0]
+        )
+        grow_mgr.forward_elastic_scale_update(
+            ElasticScaleUpdateReq(
+                success=True,
+                effective_ep_size=6,
+                slot_offset=4,
+                slot_count=2,
+                direction="grow",
+            )
+        )
+        self.assertEqual(grow_mgr.elastic_active_mask, [1, 0, 1, 1, 1, 1, 0, 0])
+
+        # Grow (attn_replica_size=2): converts logical DP slot_offset/slot_count into
+        # physical rank range [4, 6), preserving rank 1's fault bit.
+        grow_tp2_mgr = _ScaleManager(
+            worker_count=2, replica_size=2, mask=[1, 0, 1, 1, 0, 0, 0, 0]
+        )
+        grow_tp2_mgr.forward_elastic_scale_update(
+            ElasticScaleUpdateReq(
+                success=True,
+                effective_ep_size=6,
+                slot_offset=2,
+                slot_count=1,
+                direction="grow",
+            )
+        )
+        self.assertEqual(grow_tp2_mgr.elastic_active_mask, [1, 0, 1, 1, 1, 1, 0, 0])
+
+        # Shrink: marks retired tail >= effective_ep_size as 0 while preserving
+        # surviving fault bit 0 on rank 1.
+        shrink_mgr = _ScaleManager(
+            worker_count=4, replica_size=1, mask=[1, 0, 1, 1, 0, 0, 0, 0]
+        )
+        shrink_mgr.forward_elastic_scale_update(
+            ElasticScaleUpdateReq(
+                success=True,
+                effective_ep_size=2,
+                slot_offset=2,
+                slot_count=2,
+                direction="shrink",
+            )
+        )
+        self.assertEqual(shrink_mgr.elastic_active_mask, [1, 0, 0, 0, 0, 0, 0, 0])
+
+        # Failed scale: preserves elastic_active_mask untouched.
+        fail_mgr = _ScaleManager(
+            worker_count=4, replica_size=1, mask=[1, 0, 1, 1, 0, 0, 0, 0]
+        )
+        fail_mgr.forward_elastic_scale_update(
+            ElasticScaleUpdateReq(
+                success=False,
+                effective_ep_size=4,
+                error="simulated failure",
+            )
+        )
+        self.assertEqual(fail_mgr.elastic_active_mask, [1, 0, 1, 1, 0, 0, 0, 0])
+
+    def test_scheduler_maybe_report_active_ranks_emits_dp_and_physical_status(self):
+        import torch
+
+        from sglang.srt.elastic_ep.elastic_ep import ElasticEPStateManager
+        from sglang.srt.managers.io_struct import ActiveRanksOutput
+        from sglang.srt.managers.scheduler import Scheduler
+
+        sent = []
+        published = []
+        fake_runner = SimpleNamespace(_pending_elastic_scale_update=None)
+        fake_scheduler = SimpleNamespace(
+            attn_dp_enabled=True,
+            ipc_channels=SimpleNamespace(
+                send_to_tokenizer=SimpleNamespace(send_output=sent.append)
+            ),
+            tp_worker=SimpleNamespace(model_runner=fake_runner),
+            _publish_pending_elastic_scale=published.append,
+        )
+        fake_state = SimpleNamespace(
+            active_ranks_cpu=torch.tensor([1, 0, 1, 1, 0, 0, 0, 0], dtype=torch.int32)
+        )
+        parallel = SimpleNamespace(attn_tp_size=2, attn_cp_size=1)
+        moe_cfg = SimpleNamespace(elastic_ep_backend="mooncake")
+        with (
+            patch(
+                "sglang.srt.managers.scheduler.get_exec",
+                return_value=SimpleNamespace(moe=moe_cfg),
+            ),
+            patch(
+                "sglang.srt.elastic_ep.topology.get_parallel",
+                return_value=parallel,
+            ),
+            patch.object(
+                ElasticEPStateManager,
+                "instance",
+                return_value=fake_state,
+            ),
+        ):
+            Scheduler._maybe_report_active_ranks(fake_scheduler)
+
+        self.assertEqual(len(sent), 1)
+        self.assertIsInstance(sent[0], ActiveRanksOutput)
+        self.assertEqual(sent[0].status, [False, True, False, False])
+        self.assertEqual(
+            sent[0].physical_status,
+            [True, False, True, True, False, False, False, False],
+        )
+        self.assertEqual(published, [fake_runner])
 
 
 if __name__ == "__main__":
