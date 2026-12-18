@@ -274,8 +274,9 @@ class TestHelionKDADispatcher(unittest.TestCase):
             override_platform(is_npu=True, is_sm100=False, is_cuda=False),
         ):
             handle_linear_attn_backend(ok_args)
+        self.assertEqual(resolution_result(ok_args, "mamba_ssm_dtype"), "bfloat16")
 
-        # Explicit float32 on Ascend 950 (arch35): succeeds
+        # Explicit float32 on Ascend 950 (arch35): succeeds without overwriting
         arch35_args = ServerArgs(model_path="dummy", mamba_ssm_dtype="float32")
         with (
             patch(
@@ -289,6 +290,7 @@ class TestHelionKDADispatcher(unittest.TestCase):
             override_platform(is_npu=True, is_sm100=False, is_cuda=False),
         ):
             handle_linear_attn_backend(arch35_args)
+        self.assertEqual(resolution_result(arch35_args, "mamba_ssm_dtype"), "float32")
 
 
 if __name__ == "__main__":
