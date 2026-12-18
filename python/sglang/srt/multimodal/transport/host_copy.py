@@ -109,15 +109,18 @@ def _pinned_staging() -> Optional[torch.Tensor]:
     return _staging.buffer
 
 
-def track_shm_mapping(*, tensor: torch.Tensor, mapping: mmap.mmap) -> None:
+def track_shm_mapping(*, tensor: torch.Tensor, mapping: mmap.mmap) -> bool:
     """Record that ``tensor`` views the whole of ``mapping``, fresh and untouched.
 
-    Callers track only mappings of at least ``MIN_STAGED_H2D_BYTES``.
+    Callers track only mappings of at least ``MIN_STAGED_H2D_BYTES``. Returns
+    whether the mapping is tracked, and so read on the staging threads.
     """
     # Measured on x86_64 hosts with NVIDIA GPUs only. Elsewhere, such as on Grace
     # hosts or ROCm builds, untracked sources keep copy_ and skip the bookkeeping.
-    if _STAGES_H2D_ON_HOST and torch.version.cuda is not None:
-        _shm_mappings[tensor.data_ptr()] = mapping
+    if not (_STAGES_H2D_ON_HOST and torch.version.cuda is not None):
+        return False
+    _shm_mappings[tensor.data_ptr()] = mapping
+    return True
 
 
 # Read faults on shared memory map the pages around them, 64 KiB at a time.
@@ -134,6 +137,9 @@ def map_pages(mapping: mmap.mmap) -> None:
     page mapped. Measured on 9.4 MiB of feature: 0.36 ms here against 0.45 ms
     added to the copy, and a receiver that goes on to read the whole feature,
     to hash it, pays nothing for having mapped it first.
+
+    A mapping read on the staging threads instead needs none of this: those
+    reads are not on the forward's critical path.
     """
     numpy.frombuffer(mapping, dtype=numpy.uint8)[::_FAULT_AROUND_BYTES].sum()
 

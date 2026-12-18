@@ -667,24 +667,23 @@ def test_descriptor_exhaustion_cleanup_preserves_opened_receiver():
 
 
 @pytest.mark.skipif(sys.platform != "linux", reason="requires POSIX shared memory")
-@pytest.mark.parametrize("staged", [False, True])
-def test_receiver_maps_its_pages_outside_the_device_copy(staged):
+@pytest.mark.parametrize(
+    "big, tracks, maps", [(False, True, True), (True, True, False), (True, False, True)]
+)
+def test_receiver_maps_its_pages_unless_staging_reads_them(big, tracks, maps):
     """The copy that feeds the forward must not be the first reader of a mapping."""
-    nbytes = MIN_STAGED_H2D_BYTES if staged else 1 << 20
-    source = torch.ones(nbytes, dtype=torch.uint8)
+    source = torch.ones(MIN_STAGED_H2D_BYTES if big else 1 << 20, dtype=torch.uint8)
     pointer = ShmPointerMMData(source)
     receiver = pickle.loads(pickle.dumps(pointer))
-    mapped, tracked = [], []
+    mapped = []
     try:
         with (
             patch.object(mm_utils, "map_pages", mapped.append),
-            patch.object(
-                mm_utils, "track_shm_mapping", lambda **kw: tracked.append(kw)
-            ),
+            patch.object(mm_utils, "track_shm_mapping", lambda **kw: tracks),
         ):
             actual = receiver.materialize()
         assert torch.equal(actual, source)
-        assert (len(mapped), len(tracked)) == ((0, 1) if staged else (1, 0))
+        assert bool(mapped) is maps
     finally:
         pointer.close_and_unlink()
         receiver.close_and_unlink()

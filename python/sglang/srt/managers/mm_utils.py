@@ -1499,9 +1499,10 @@ class ShmPointerMMData:
                 except BaseException:
                     owned.close()
                     raise
-                if nbytes >= MIN_STAGED_H2D_BYTES:
-                    track_shm_mapping(tensor=tensor, mapping=owned)
-                else:
+                staged = nbytes >= MIN_STAGED_H2D_BYTES and track_shm_mapping(
+                    tensor=tensor, mapping=owned
+                )
+                if not staged:
                     map_pages(owned)
                 return tensor
             return self.tensor.clone()
