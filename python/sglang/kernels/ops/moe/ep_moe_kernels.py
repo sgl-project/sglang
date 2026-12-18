@@ -3068,6 +3068,7 @@ def _silu_and_mul_post_per_tensor_quant_kernel(
     stride_output_token,
     stride_output_dim,
     scale_ptr,
+    scale_stride_expert,
     masked_m_ptr,
     inner_dim,
     fp8_max,
@@ -3090,7 +3091,7 @@ def _silu_and_mul_post_per_tensor_quant_kernel(
 
     token_num_cur_expert = tl.load(masked_m_ptr + expert_id)
 
-    scale = 1.0 / tl.load(scale_ptr).to(tl.float32)
+    scale = 1.0 / tl.load(scale_ptr + expert_id * scale_stride_expert).to(tl.float32)
 
     stride_input_expert = tl.cast(stride_input_expert, tl.int32)
     stride_output_expert = tl.cast(stride_output_expert, tl.int32)
@@ -3163,12 +3164,14 @@ def silu_and_mul_masked_post_per_tensor_quant_fwd(
     fp8_max = finfo.max
     fp8_min = -fp8_max
 
+    scale_stride_expert = 0 if scale.numel() == 1 else scale.stride(0)
     _silu_and_mul_post_per_tensor_quant_kernel[grid](
         input,
         *input.stride(),
         output,
         *output.stride(),
         scale,
+        scale_stride_expert,
         masked_m,
         inner_dim,
         fp8_max,
