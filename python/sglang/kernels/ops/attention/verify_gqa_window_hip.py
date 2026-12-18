@@ -131,12 +131,8 @@ def _verify_gqa_window_prefix_stage1_hip(
     R: tl.constexpr = BLOCK_H * L_EXT
 
     cur_batch_kv_start_idx = tl.load(kv_indptr + cur_batch_i64).to(tl.int64)
-    # Workaround for Triton 3.7.0 / ROCm 7.2 on gfx950: num_stages=2 software
-    # pipelining miscompiles (or asserts in LLVM) loops with int64 IVs once
-    # tiles_per_split >= 4 (repro: test_int64_kv_indptr_large_batch_parity_and_graph_replay).
-    # can_handle enforces kv_indices.numel() <= INT32_MAX so valid per-request
-    # lengths fit in non-negative int32; drop this cast once Triton > 3.7.0 passes
-    # that test with int64 seqlen.
+    # Workaround: num_stages=2 miscompiles int64-IV loops on gfx950 (Triton 3.7 to 3.9);
+    # drop once test_int64_kv_indptr_large_batch_parity_and_graph_replay passes uncast.
     seqlen_i64 = tl.maximum(
         0, tl.load(kv_indptr + cur_batch_i64 + 1).to(tl.int64) - cur_batch_kv_start_idx
     )
@@ -579,11 +575,8 @@ class GqaWindowVerifyHip:
         kv_group_num: int | None = None,
         l_ext: int = 1,
     ):
-        # For bs >= 2 on a 6-head GQA group (Kimi-K3.1 DSpark, head_dim 64),
-        # one padded 8-head tile per KV group avoids visiting each KV head 3x
-        # while staying within MI355X's 160 KiB LDS (l_ext <= 32 keeps R <= 256);
-        # cold-L2 MI355X FP8 vs extend_attention_fwd: 80.6 vs 318.6 us at bs=32,
-        # 128.5 vs 488.5 us at bs=64 (2047-token window, l_ext=7).
+        # One padded 8-head tile per 6-head KV group avoids visiting each KV head 3x;
+        # l_ext <= 32 keeps R <= 256 within gfx950's 160 KiB LDS.
         if head_dim == 64 and kv_group_num == 6 and bs >= 2 and l_ext <= 32:
             return (8, 64, 4)
         return _BLOCK_CONFIG.get(
@@ -612,7 +605,6 @@ class GqaWindowVerifyHip:
         block_n: int = DEFAULT_BLOCK_N,
         num_warps: int = DEFAULT_NUM_WARPS,
         kv_group_num: int | None = None,
-        att_out_dtype: torch.dtype = torch.float64,
     ):
         self.h_q = h_q
         self.kv_group_num = h_q if kv_group_num is None else kv_group_num
@@ -639,7 +631,6 @@ class GqaWindowVerifyHip:
             if self.tiles_per_group > 0
             else triton.cdiv(h_q, block_h)
         )
-        self.att_out_dtype = att_out_dtype
         # Serializes eager prefix+combine enqueue pairs (and buffer growth) per
         # runner so concurrent host threads sharing one HIP stream cannot
         # interleave their partial writes before stage 2 consumes them.
@@ -670,7 +661,7 @@ class GqaWindowVerifyHip:
         stat_numel = pairs * self.h_q * self.l_pad
         att_out = torch.empty(
             stat_numel * self.v_head_dim,
-            dtype=self.att_out_dtype,
+            dtype=torch.float64,
             device=self.device,
         )
         att_max = torch.empty(stat_numel, dtype=torch.float32, device=self.device)
@@ -703,7 +694,7 @@ class GqaWindowVerifyHip:
             stat_shape = (bs, self.h_q, num_splits, self.l_pad)
             att_out = torch.empty(
                 (*stat_shape, self.v_head_dim),
-                dtype=self.att_out_dtype,
+                dtype=torch.float64,
                 device=self.device,
             )
             att_max = torch.empty(stat_shape, dtype=torch.float32, device=self.device)
@@ -930,9 +921,8 @@ def _get_runner(
     device,
     kv_group_num: int | None = None,
     bs: int = 1,
-    att_out_dtype: torch.dtype = torch.float64,
     runner_cache: dict[tuple, GqaWindowVerifyHip] | None = None,
-) -> GqaWindowVerifyHip | None:
+) -> GqaWindowVerifyHip:
     block_h, block_n, num_warps = GqaWindowVerifyHip.select_block_config(
         head_dim, bs=bs, kv_group_num=kv_group_num, l_ext=l_ext
     )
@@ -961,7 +951,6 @@ def _get_runner(
             block_n=block_n,
             num_warps=num_warps,
             kv_group_num=kv_group_num,
-            att_out_dtype=att_out_dtype,
         )
     if runner_cache is None:
         return GqaWindowVerifyHip(
@@ -975,7 +964,6 @@ def _get_runner(
             block_n=block_n,
             num_warps=num_warps,
             kv_group_num=kv_group_num,
-            att_out_dtype=att_out_dtype,
         )
     stream_id = torch.cuda.current_stream(device).cuda_stream
     key = (
@@ -987,7 +975,6 @@ def _get_runner(
         stream_id,
         kv_group_num,
         block_h,
-        att_out_dtype,
     )
     runner = runner_cache.get(key)
     if runner is None:
@@ -1007,28 +994,11 @@ def _get_runner(
                 block_n=block_n,
                 num_warps=num_warps,
                 kv_group_num=kv_group_num,
-                att_out_dtype=att_out_dtype,
             ),
         )
     if alloc_bs > runner.max_bs:
         runner.grow_buffers(alloc_bs)
     return runner
-
-
-def _parse_host_bool(value) -> bool | None:
-    if isinstance(value, bool):
-        return value
-    return None
-
-
-def _parse_host_int(value, *, default: int | None = None) -> int | None:
-    if value is None:
-        return default
-    if isinstance(value, bool) or isinstance(value, torch.Tensor):
-        return None
-    if isinstance(value, int):
-        return value
-    return None
 
 
 def _round_fp32(value: float) -> float | None:
@@ -1039,91 +1009,52 @@ def _round_fp32(value: float) -> float | None:
 
 
 def _parse_host_finite_float(value, *, default: float | None = None) -> float | None:
+    """A host scale as a finite FP32-range float; None for device tensors, which
+    would need a D2H sync under graph capture."""
     if value is None:
         return default
-    if isinstance(value, bool) or isinstance(value, torch.Tensor):
+    if isinstance(value, torch.Tensor):
         return None
-    if isinstance(value, (int, float)):
-        try:
-            out = float(value)
-        except OverflowError:
-            return None
-        return out if (math.isfinite(out) and abs(out) <= _FP32_MAX) else None
-    return None
+    try:
+        out = float(value)
+    except OverflowError:
+        return None
+    return out if (math.isfinite(out) and abs(out) <= _FP32_MAX) else None
 
 
-def can_handle(
-    q_extend: torch.Tensor,
-    k_extend: torch.Tensor,
-    v_extend: torch.Tensor,
-    o_extend: torch.Tensor,
-    k_buffer: torch.Tensor,
-    v_buffer: torch.Tensor,
-    qo_indptr: torch.Tensor,
-    kv_indptr: torch.Tensor,
-    kv_indices: torch.Tensor,
+def _effective_sm_scale(sm_scale, head_dim: int) -> float | None:
+    """extend_attention_fwd's ``sm_scale or 1.0 / sqrt(D)``; None if not a finite host float."""
+    if sm_scale is None:
+        return 1.0 / (head_dim**0.5)
+    sm_scale_f = _parse_host_finite_float(sm_scale)
+    if sm_scale_f is None:
+        return None
+    return sm_scale_f if sm_scale_f != 0.0 else 1.0 / (head_dim**0.5)
+
+
+def _scalars_supported(
+    *,
     custom_mask,
-    is_causal: bool,
-    mask_indptr,
-    max_len_extend,
-    k_scale=1.0,
-    v_scale=1.0,
-    sm_scale=None,
-    sliding_window_size: int = -1,
-    sinks=None,
-    logit_cap: float = 0.0,
-    xai_temperature_len: int = -1,
-    max_bs: int | None = None,
-    allow_sliding_window: bool = False,
-    bf16_dot: bool = False,
+    sinks,
+    sliding_window_size: int,
+    allow_sliding_window: bool,
+    logit_cap: float,
+    xai_temperature_len: int,
 ) -> bool:
-    """Static shape/dtype/scalar gate (no D2H sync; safe inside HIP graph capture)."""
-    del mask_indptr
-    if not is_hip():
-        return False
     if sinks is not None or custom_mask is not None:
         return False
-    is_causal_b = _parse_host_bool(is_causal)
-    allow_swa_b = _parse_host_bool(allow_sliding_window)
-    bf16_dot_b = _parse_host_bool(bf16_dot)
-    if is_causal_b is None or allow_swa_b is None or bf16_dot_b is None:
+    if sliding_window_size > _INT32_MAX:
         return False
-    swa_i = _parse_host_int(sliding_window_size, default=-1)
-    xai_i = _parse_host_int(xai_temperature_len, default=-1)
-    max_bs_i = None if max_bs is None else _parse_host_int(max_bs)
-    if swa_i is None or xai_i is None or (max_bs is not None and max_bs_i is None):
+    if sliding_window_size > 0 and not allow_sliding_window:
         return False
-    logit_cap_f = _parse_host_finite_float(logit_cap, default=0.0)
-    k_scale_f = _parse_host_finite_float(k_scale, default=1.0)
-    v_scale_f = _parse_host_finite_float(v_scale, default=1.0)
-    sm_scale_f = None if sm_scale is None else _parse_host_finite_float(sm_scale)
-    if (
-        logit_cap_f is None
-        or k_scale_f is None
-        or v_scale_f is None
-        or (sm_scale is not None and sm_scale_f is None)
-    ):
-        return False
-    if swa_i > _INT32_MAX or xai_i > _INT32_MAX:
-        return False
-    if max_bs_i is not None and (max_bs_i < 1 or max_bs_i > _INT32_MAX):
-        return False
-    has_window = swa_i > 0
-    if has_window and not allow_swa_b:
-        return False
-    if logit_cap_f > 0.0 or xai_i > 0:
-        return False
-    if (
-        q_extend.dim() != 3
-        or k_extend.dim() != 3
-        or v_extend.dim() != 3
-        or o_extend.dim() != 3
-        or k_buffer.dim() != 3
-        or v_buffer.dim() != 3
-        or qo_indptr.dim() != 1
-        or kv_indptr.dim() != 1
-        or kv_indices.dim() != 1
-    ):
+    return not (logit_cap > 0.0 or xai_temperature_len > 0)
+
+
+def _devices_and_dtypes_supported(
+    q_extend, k_extend, v_extend, o_extend, k_buffer, v_buffer, metadata, *, bf16_dot
+) -> bool:
+    tensors = (q_extend, k_extend, v_extend, o_extend, k_buffer, v_buffer)
+    if any(t.dim() != 3 for t in tensors) or any(t.dim() != 1 for t in metadata):
         return False
     device = q_extend.device
     if device.type != "cuda":
@@ -1131,68 +1062,47 @@ def can_handle(
     device_index = torch.cuda.current_device() if device.index is None else device.index
     if not _is_gfx950_device(device_index):
         return False
-    if any(
-        t.device != device
-        for t in (
-            k_extend,
-            v_extend,
-            o_extend,
-            k_buffer,
-            v_buffer,
-            qo_indptr,
-            kv_indptr,
-            kv_indices,
-        )
-    ):
+    if any(t.device != device for t in (*tensors, *metadata)):
         return False
     if q_extend.dtype not in (torch.bfloat16, torch.float16):
         return False
-    if (
-        k_extend.dtype != q_extend.dtype
-        or v_extend.dtype != q_extend.dtype
-        or o_extend.dtype != q_extend.dtype
-    ):
+    if any(t.dtype != q_extend.dtype for t in (k_extend, v_extend, o_extend)):
         return False
     if (
         k_buffer.dtype not in (q_extend.dtype, torch.float8_e4m3fn)
         or v_buffer.dtype != k_buffer.dtype
     ):
         return False
-    if k_buffer.dtype == torch.float8_e4m3fn and not bf16_dot_b:
+    if k_buffer.dtype == torch.float8_e4m3fn and not bf16_dot:
+        return False
+    if any(t.dtype not in (torch.int32, torch.int64) for t in metadata):
+        return False
+    return all(t.stride(-1) == 1 for t in (q_extend, o_extend, k_buffer, v_buffer))
+
+
+def _scales_supported(*, k_buffer, k_scale, v_scale, sm_scale, head_dim) -> bool:
+    k_scale_f = _parse_host_finite_float(k_scale, default=1.0)
+    v_scale_f = _parse_host_finite_float(v_scale, default=1.0)
+    sm_scale_f = _effective_sm_scale(sm_scale, head_dim)
+    if k_scale_f is None or v_scale_f is None or sm_scale_f is None:
         return False
     if k_buffer.dtype != torch.float8_e4m3fn and v_scale_f != 1.0:
         return False
-    if (
-        qo_indptr.dtype not in (torch.int32, torch.int64)
-        or kv_indptr.dtype not in (torch.int32, torch.int64)
-        or kv_indices.dtype not in (torch.int32, torch.int64)
-    ):
-        return False
-    if (
-        q_extend.stride(-1) != 1
-        or o_extend.stride(-1) != 1
-        or k_buffer.stride(-1) != 1
-        or v_buffer.stride(-1) != 1
-    ):
-        return False
-    h_q = q_extend.shape[1]
-    h_kv = k_extend.shape[1]
-    head_dim = q_extend.shape[2]
-    v_head_dim = v_extend.shape[2]
-    # Restrict to validated gfx950 tile configs whose shared memory fits in 160 KB LDS.
-    if h_q <= 0 or h_kv <= 0 or head_dim != v_head_dim or head_dim not in _BLOCK_CONFIG:
-        return False
-    eff_sm_scale = (
-        1.0 / (head_dim**0.5)
-        if (sm_scale_f is None or sm_scale_f == 0.0)
-        else sm_scale_f
-    )
-    sm_f32 = _round_fp32(eff_sm_scale)
+    sm_f32 = _round_fp32(sm_scale_f)
     ks_f32 = _round_fp32(k_scale_f)
     if sm_f32 is None or ks_f32 is None:
         return False
     prod_f32 = _round_fp32(sm_f32 * ks_f32)
-    if prod_f32 is None or not math.isfinite(prod_f32):
+    return prod_f32 is not None and math.isfinite(prod_f32)
+
+
+def _shapes_supported(
+    q_extend, k_extend, v_extend, o_extend, k_buffer, v_buffer
+) -> bool:
+    h_q, head_dim = q_extend.shape[1], q_extend.shape[2]
+    h_kv, v_head_dim = k_extend.shape[1], v_extend.shape[2]
+    # Restrict to validated gfx950 tile configs whose shared memory fits in 160 KB LDS.
+    if h_q <= 0 or h_kv <= 0 or head_dim != v_head_dim or head_dim not in _BLOCK_CONFIG:
         return False
     if h_q % h_kv != 0 or v_extend.shape[1] != h_kv:
         return False
@@ -1207,21 +1117,88 @@ def can_handle(
         return False
     if k_extend.shape[2] != head_dim or k_buffer.shape[2] != head_dim:
         return False
-    if v_buffer.shape[2] != v_head_dim or head_dim < v_head_dim:
+    if v_buffer.shape[2] != v_head_dim:
         return False
-    if o_extend.shape != (q_extend.shape[0], h_q, v_head_dim):
-        return False
+    return o_extend.shape == (q_extend.shape[0], h_q, v_head_dim)
+
+
+def _batch_supported(
+    q_extend, qo_indptr, kv_indptr, kv_indices, *, max_len_extend, sliding_window_size
+) -> bool:
     bs = qo_indptr.shape[0] - 1
     if bs < 1 or kv_indptr.shape[0] != bs + 1:
         return False
     if kv_indices.numel() == 0 or kv_indices.numel() > _INT32_MAX:
         return False
-    mle = _parse_host_int(max_len_extend)
-    if mle is None or mle < 1 or mle > MAX_EXTEND_LEN or q_extend.shape[0] != bs * mle:
+    if not 1 <= max_len_extend <= MAX_EXTEND_LEN:
         return False
-    if has_window and swa_i < mle:
+    if q_extend.shape[0] != bs * max_len_extend:
         return False
-    return True
+    return not 0 < sliding_window_size < max_len_extend
+
+
+def can_handle(
+    q_extend: torch.Tensor,
+    k_extend: torch.Tensor,
+    v_extend: torch.Tensor,
+    o_extend: torch.Tensor,
+    k_buffer: torch.Tensor,
+    v_buffer: torch.Tensor,
+    qo_indptr: torch.Tensor,
+    kv_indptr: torch.Tensor,
+    kv_indices: torch.Tensor,
+    custom_mask,
+    max_len_extend: int,
+    k_scale=1.0,
+    v_scale=1.0,
+    sm_scale=None,
+    sliding_window_size: int = -1,
+    sinks=None,
+    logit_cap: float = 0.0,
+    xai_temperature_len: int = -1,
+    allow_sliding_window: bool = False,
+    bf16_dot: bool = False,
+) -> bool:
+    """Static shape/dtype/scalar gate (no D2H sync; safe inside HIP graph capture)."""
+    return (
+        is_hip()
+        and _scalars_supported(
+            custom_mask=custom_mask,
+            sinks=sinks,
+            sliding_window_size=sliding_window_size,
+            allow_sliding_window=allow_sliding_window,
+            logit_cap=logit_cap,
+            xai_temperature_len=xai_temperature_len,
+        )
+        and _devices_and_dtypes_supported(
+            q_extend,
+            k_extend,
+            v_extend,
+            o_extend,
+            k_buffer,
+            v_buffer,
+            (qo_indptr, kv_indptr, kv_indices),
+            bf16_dot=bf16_dot,
+        )
+        and _shapes_supported(
+            q_extend, k_extend, v_extend, o_extend, k_buffer, v_buffer
+        )
+        and _scales_supported(
+            k_buffer=k_buffer,
+            k_scale=k_scale,
+            v_scale=v_scale,
+            sm_scale=sm_scale,
+            head_dim=q_extend.shape[2],
+        )
+        and _batch_supported(
+            q_extend,
+            qo_indptr,
+            kv_indptr,
+            kv_indices,
+            max_len_extend=max_len_extend,
+            sliding_window_size=sliding_window_size,
+        )
+    )
 
 
 def _unit_stride_last(tensor: torch.Tensor) -> torch.Tensor:
@@ -1257,7 +1234,9 @@ def verify_gqa_window_hip_fwd(
     runner_cache: dict[tuple, GqaWindowVerifyHip] | None = None,
 ) -> bool:
     """Drop-in grouped-head split-KV verify for ROCm gfx950 GQA DSpark drafts."""
-    del skip_prefix_custom_mask, window_kv_offsets
+    # max_bs (pool capacity) is accepted for the verify_fwd call contract only;
+    # scratch is sized from the live batch size instead.
+    del skip_prefix_custom_mask, window_kv_offsets, mask_indptr, max_bs
     if not can_handle(
         q_extend,
         k_extend,
@@ -1269,8 +1248,6 @@ def verify_gqa_window_hip_fwd(
         kv_indptr,
         kv_indices,
         custom_mask,
-        is_causal,
-        mask_indptr,
         max_len_extend,
         k_scale=k_scale,
         v_scale=v_scale,
@@ -1279,7 +1256,6 @@ def verify_gqa_window_hip_fwd(
         sinks=sinks,
         logit_cap=logit_cap,
         xai_temperature_len=xai_temperature_len,
-        max_bs=max_bs,
         allow_sliding_window=allow_sliding_window,
         bf16_dot=bf16_dot,
     ):
@@ -1287,42 +1263,21 @@ def verify_gqa_window_hip_fwd(
 
     bs = qo_indptr.shape[0] - 1
     h_q = q_extend.shape[1]
-    h_kv = k_extend.shape[1]
     head_dim = q_extend.shape[2]
-    v_head_dim = v_extend.shape[2]
-    l_ext = _parse_host_int(max_len_extend)
-    assert l_ext is not None
-    kv_group_num = h_q // h_kv
-
-    k_scale_f = _parse_host_finite_float(k_scale, default=1.0)
-    v_scale_f = _parse_host_finite_float(v_scale, default=1.0)
-    sm_scale_f = None if sm_scale is None else _parse_host_finite_float(sm_scale)
-    assert k_scale_f is not None and v_scale_f is not None
-    # Match extend_attention_fwd (`sm_scale = sm_scale or 1.0 / sqrt(D)`).
-    if sm_scale_f is None or sm_scale_f == 0.0:
-        sm_scale_f = 1.0 / (head_dim**0.5)
-
-    swa_i = _parse_host_int(sliding_window_size, default=-1)
-    assert swa_i is not None
-    windowed = swa_i > 0
+    windowed = sliding_window_size > 0
 
     with torch.cuda.device(q_extend.device):
-        # Size eager scratch from observed live batch size rather than pool
-        # capacity (max_bs), growing on demand as larger batches arrive.
         runner = _get_runner(
             bs,
             h_q,
             head_dim,
-            v_head_dim,
-            l_ext,
+            v_extend.shape[2],
+            max_len_extend,
             q_extend.device,
-            kv_group_num,
+            h_q // k_extend.shape[1],
             bs=bs,
-            att_out_dtype=(torch.float64),
             runner_cache=runner_cache,
         )
-        if runner is None:
-            return False
         runner(
             q_extend,
             _unit_stride_last(k_extend),
@@ -1332,12 +1287,12 @@ def verify_gqa_window_hip_fwd(
             _unit_stride_last(qo_indptr),
             _unit_stride_last(kv_indptr),
             _unit_stride_last(kv_indices),
-            sm_scale_f,
+            _effective_sm_scale(sm_scale, head_dim),
             o_out=o_extend,
-            k_scale=k_scale_f,
-            v_scale=v_scale_f,
+            k_scale=_parse_host_finite_float(k_scale, default=1.0),
+            v_scale=_parse_host_finite_float(v_scale, default=1.0),
             is_causal=is_causal,
-            sliding_window_size=swa_i if windowed else -1,
+            sliding_window_size=sliding_window_size if windowed else -1,
             bf16_dot=bf16_dot,
         )
     return True

@@ -75,10 +75,15 @@ def stores_kv_as_given(backend, k: torch.Tensor) -> bool:
     )
 
 
-def should_skip_proposal_kv_save(forward_batch) -> bool:
-    """Skip dead speculative proposal KV writes on gfx950 direct-KV GQA DSpark drafts."""
-    return forward_batch.forward_mode.is_target_verify() and not (
-        forward_batch.mha_one_shot and not forward_batch.attn_attend_prefix_cache
+def skips_proposal_kv_save(backend, forward_batch) -> bool:
+    """Whether forward_extend drops a gfx950 direct-KV GQA DSpark draft's dead
+    speculative proposal KV write; see triton_draft_hip._init_dspark_gqa_fastpath."""
+    return (
+        backend.skip_proposal_kv_save
+        and forward_batch.forward_mode.is_target_verify()
+        and not (
+            forward_batch.mha_one_shot and not forward_batch.attn_attend_prefix_cache
+        )
     )
 
 

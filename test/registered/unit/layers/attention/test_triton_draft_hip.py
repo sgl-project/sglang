@@ -7,6 +7,7 @@ from unittest.mock import patch
 import torch
 
 from sglang.srt.layers.attention.triton_backend import ForwardMetadata
+from sglang.srt.layers.attention.triton_backend_hip import skips_proposal_kv_save
 from sglang.srt.layers.radix_attention import AttentionType
 from sglang.srt.mem_cache.kv.alloc.id_space import IdSpaceKind
 from sglang.srt.model_executor.forward_mode import ForwardMode
@@ -114,8 +115,8 @@ class TestDsparkGqaDraftFastpath(CustomTestCase):
         return backend, layer, k_cache, v_cache, write_calls
 
     def test_binding_routes_non_m31_gqa_draft_and_gates_proposal_skip(self):
-        import sglang.kernels.ops.attention.verify_gqa_window_hip as verify_hip_mod
         import sglang.kernels.ops.attention.verify_mla as verify_mla_mod
+        import sglang.srt.layers.attention.triton_draft_hip as draft_hip_mod
         from sglang.srt.layers.attention.triton_backend_hip import init_m31_draft
         from sglang.srt.layers.attention.triton_draft_hip import init_draft_backend
 
@@ -129,8 +130,14 @@ class TestDsparkGqaDraftFastpath(CustomTestCase):
                 use_verify_shared_kv=True,
                 topk=1,
                 dcp_size=1,
-                forward_extend=lambda *args, **kwargs: None,
+                skip_proposal_kv_save=False,
             )
+
+        bf16_buf = torch.empty((1, 2, 4), dtype=torch.bfloat16)
+        fp8_buf = torch.empty((1, 2, 4), dtype=torch.float8_e4m3fn)
+
+        def _verify(backend, k_buffer):
+            return backend.verify_shared_kv_fwd(None, None, None, None, k_buffer)
 
         with (
             get_context().override_server_args(
@@ -146,7 +153,7 @@ class TestDsparkGqaDraftFastpath(CustomTestCase):
                 return_value=True,
             ),
             patch.object(
-                verify_hip_mod,
+                draft_hip_mod,
                 "verify_gqa_window_hip_fwd",
                 side_effect=lambda *args, **kwargs: (hip_calls.append(kwargs), True)[1],
             ),
@@ -161,14 +168,13 @@ class TestDsparkGqaDraftFastpath(CustomTestCase):
             init_m31_draft(k31_backend, k31_runner.model_config.hf_config)
             init_draft_backend(k31_backend, k31_runner)
             # Non-windowed non-FP8 shapes stay on base_verify_fwd when it accepts.
-            self.assertTrue(k31_backend.verify_shared_kv_fwd())
+            self.assertTrue(_verify(k31_backend, bf16_buf))
             self.assertEqual(len(mla_calls), 1)
             self.assertFalse(mla_calls[-1]["allow_sliding_window"])
             self.assertEqual(len(hip_calls), 0)
 
             # FP8 caches with draft_bf16_dot route straight to verify_gqa_window_hip_fwd.
-            fp8_buf = torch.empty((1, 2, 4), dtype=torch.float8_e4m3fn)
-            self.assertTrue(k31_backend.verify_shared_kv_fwd(k_buffer=fp8_buf))
+            self.assertTrue(_verify(k31_backend, fp8_buf))
             self.assertEqual(len(hip_calls), 1)
             self.assertTrue(hip_calls[-1]["allow_sliding_window"])
             self.assertTrue(hip_calls[-1]["bf16_dot"])
@@ -184,14 +190,14 @@ class TestDsparkGqaDraftFastpath(CustomTestCase):
                 win_backend = _make_stub_backend(2047)
                 init_m31_draft(win_backend, k31_runner.model_config.hf_config)
                 init_draft_backend(win_backend, k31_runner)
-                self.assertTrue(win_backend.verify_shared_kv_fwd())
+                self.assertTrue(_verify(win_backend, bf16_buf))
                 self.assertEqual(len(hip_calls), 2)
 
             m31_backend = _make_stub_backend(4095)
             m31_runner = self._make_runner("DSparkMiniMaxDraftModel")
             init_m31_draft(m31_backend, m31_runner.model_config.hf_config)
             init_draft_backend(m31_backend, m31_runner)
-            self.assertTrue(m31_backend.verify_shared_kv_fwd())
+            self.assertTrue(_verify(m31_backend, bf16_buf))
             self.assertEqual(len(mla_calls), 2)
             self.assertTrue(mla_calls[-1]["allow_sliding_window"])
             self.assertNotIn("bf16_dot", mla_calls[-1])
@@ -212,8 +218,8 @@ class TestDsparkGqaDraftFastpath(CustomTestCase):
                 self.assertFalse(det_backend.skip_proposal_kv_save)
 
     def test_proposal_skip_and_commit_into_skipped_slot_reads_committed_kv(self):
-        import sglang.kernels.ops.attention.verify_gqa_window_hip as verify_hip_mod
         import sglang.srt.layers.attention.triton_backend as triton_backend_mod
+        import sglang.srt.layers.attention.triton_draft_hip as draft_hip_mod
         from sglang.srt.layers.attention.triton_draft_hip import init_draft_backend
 
         backend, layer, k_cache, v_cache, write_calls = self._build_backend_fixture()
@@ -230,6 +236,7 @@ class TestDsparkGqaDraftFastpath(CustomTestCase):
         backend._forward_extend_kernel = _fake_extend_kernel
         hip_stub = SimpleNamespace(
             check_extend=lambda *_args, **_kwargs: None,
+            skips_proposal_kv_save=skips_proposal_kv_save,
             takes_rel_extend=lambda *_args, **_kwargs: False,
             takes_draft_block=lambda *_args, **_kwargs: False,
         )
@@ -248,7 +255,7 @@ class TestDsparkGqaDraftFastpath(CustomTestCase):
                 "sglang.srt.layers.attention.triton_draft_hip._is_gfx950_device",
                 return_value=True,
             ),
-            patch.object(verify_hip_mod, "verify_gqa_window_hip_fwd", _fake_verify_fwd),
+            patch.object(draft_hip_mod, "verify_gqa_window_hip_fwd", _fake_verify_fwd),
         ):
             init_draft_backend(backend, self._make_runner("DSparkDraftModel"))
 
@@ -306,9 +313,11 @@ class TestDsparkGqaDraftFastpath(CustomTestCase):
             self.assertTrue(torch.equal(k_cache[2:4], torch.full((2, 2, 4), 3.0)))
             self.assertTrue(torch.equal(v_cache[2:4], torch.full((2, 2, 4), 4.0)))
 
-    def test_return_lse_bypasses_verify_fwd_for_keyword_and_positional_calls(self):
-        import sglang.kernels.ops.attention.verify_gqa_window_hip as verify_hip_mod
+    def test_return_lse_target_verify_falls_back_to_extend_kernel(self):
+        """Target-verify with return_lse must return the extend kernel's lse; the verify
+        fast paths write o only."""
         import sglang.srt.layers.attention.triton_backend as triton_backend_mod
+        import sglang.srt.layers.attention.triton_draft_hip as draft_hip_mod
         from sglang.srt.layers.attention.triton_draft_hip import init_draft_backend
 
         backend, layer, _k_cache, _v_cache, _write_calls = self._build_backend_fixture()
@@ -334,6 +343,7 @@ class TestDsparkGqaDraftFastpath(CustomTestCase):
         backend._forward_extend_kernel = _fake_extend_kernel
         hip_stub = SimpleNamespace(
             check_extend=lambda *_args, **_kwargs: None,
+            skips_proposal_kv_save=skips_proposal_kv_save,
             takes_rel_extend=lambda *_args, **_kwargs: False,
             takes_draft_block=lambda *_args, **_kwargs: False,
         )
@@ -351,35 +361,17 @@ class TestDsparkGqaDraftFastpath(CustomTestCase):
                 "sglang.srt.layers.attention.triton_draft_hip._is_gfx950_device",
                 return_value=True,
             ),
-            patch.object(verify_hip_mod, "verify_gqa_window_hip_fwd", _fake_verify_fwd),
+            patch.object(draft_hip_mod, "verify_gqa_window_hip_fwd", _fake_verify_fwd),
         ):
             init_draft_backend(backend, self._make_runner("DSparkDraftModel"))
 
-            out_kw, lse_kw = backend.forward_extend(
+            out, lse = backend.forward_extend(
                 q, k_prop, v_prop, layer, batch, save_kv_cache=True, return_lse=True
             )
             self.assertEqual(len(verify_calls), 0)
             self.assertEqual(len(base_verify_calls), 0)
-            self.assertTrue(torch.equal(out_kw, torch.full_like(out_kw, 2.0)))
-            self.assertTrue(torch.equal(lse_kw, torch.full_like(lse_kw, 4.25)))
-
-            out_pos, lse_pos = backend.forward_extend(
-                q,
-                k_prop,
-                v_prop,
-                layer,
-                batch,
-                True,
-                None,
-                None,
-                None,
-                None,
-                True,
-            )
-            self.assertEqual(len(verify_calls), 0)
-            self.assertEqual(len(base_verify_calls), 0)
-            self.assertTrue(torch.equal(out_pos, torch.full_like(out_pos, 2.0)))
-            self.assertTrue(torch.equal(lse_pos, torch.full_like(lse_pos, 4.25)))
+            self.assertTrue(torch.equal(out, torch.full_like(out, 2.0)))
+            self.assertTrue(torch.equal(lse, torch.full_like(lse, 4.25)))
 
             out_fast = backend.forward_extend(
                 q, k_prop, v_prop, layer, batch, save_kv_cache=True, return_lse=False

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import torch
 
+from sglang.kernels.ops.attention.extend_attention import extend_attention_fwd
 from sglang.kernels.ops.attention.verify_gqa_window_hip import verify_gqa_window_hip_fwd
 
 BF16_ATOL = 2e-2
@@ -83,7 +84,7 @@ def build_verify_gqa_inputs(
     return q, k, v, k_buffer, v_buffer, qo_indptr, kv_indptr, kv_indices
 
 
-def run_verify_gqa_window_hip(
+def run_extend_attention_reference(
     q,
     k,
     v,
@@ -97,10 +98,58 @@ def run_verify_gqa_window_hip(
     sm_scale: float,
     v_scale: float = 1.0,
     swa: int = -1,
-    max_bs: int | None = None,
-    runner_cache: dict | None = None,
+    is_causal: bool = True,
+    bf16_dot: bool = True,
 ):
-    out = torch.full_like(q, float("nan"))
+    ref = torch.empty_like(q)
+    extend_attention_fwd(
+        q,
+        k,
+        v,
+        ref,
+        kb,
+        vb,
+        qo,
+        kvp,
+        kvi,
+        None,
+        is_causal,
+        None,
+        l_ext,
+        1.0,
+        v_scale,
+        sm_scale=sm_scale,
+        sliding_window_size=swa,
+        bf16_dot=bf16_dot,
+    )
+    return ref
+
+
+def run_verify_gqa_window_hip(
+    q,
+    k,
+    v,
+    kb,
+    vb,
+    qo,
+    kvp,
+    kvi,
+    *,
+    l_ext: int,
+    sm_scale: float,
+    k_scale=1.0,
+    v_scale=1.0,
+    swa: int = -1,
+    is_causal: bool = True,
+    custom_mask=None,
+    bf16_dot: bool = True,
+    out: torch.Tensor | None = None,
+    runner_cache: dict | None = None,
+    **kwargs,
+):
+    """Returns (ran, out); out defaults to a NaN-poisoned tensor shaped like q."""
+    if out is None:
+        out = torch.full_like(q, float("nan"))
     ran = verify_gqa_window_hip_fwd(
         q,
         k,
@@ -111,17 +160,17 @@ def run_verify_gqa_window_hip(
         qo,
         kvp,
         kvi,
-        None,
-        True,
+        custom_mask,
+        is_causal,
         None,
         l_ext,
-        1.0,
+        k_scale,
         v_scale,
         sm_scale=sm_scale,
         sliding_window_size=swa,
-        max_bs=max_bs,
         allow_sliding_window=swa > 0,
-        bf16_dot=True,
+        bf16_dot=bf16_dot,
         runner_cache=runner_cache,
+        **kwargs,
     )
     return ran, out
