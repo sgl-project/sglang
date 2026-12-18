@@ -324,6 +324,7 @@ class Hunyuan3DShapeDenoisingStage(DenoisingStage):
             is_warmup=batch.is_warmup,
         )
 
+    @torch.inference_mode()
     def _predict_noise(
         self,
         current_model,
