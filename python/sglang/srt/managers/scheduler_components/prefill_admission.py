@@ -17,8 +17,9 @@ from sglang.srt.runtime_context import (
     get_schedule,
     mamba_cache_chunk_size,
     mamba_checkpoint_grid,
+    process_model_config,
 )
-from sglang.srt.utils import is_gfx95_supported, is_hip
+from sglang.srt.utils import is_gfx95_supported, is_gfx1250_supported, is_hip
 
 logger = logging.getLogger(__name__)
 
@@ -86,16 +87,43 @@ if TYPE_CHECKING:
 CLIP_MAX_NEW_TOKENS = envs.SGLANG_CLIP_MAX_NEW_TOKENS_ESTIMATION.get()
 
 
+def _is_muse_spark_model() -> bool:
+    """Whether this process serves Muse Spark (``layernorm_sp.is_muse_spark_architecture``);
+    False, with a warning, when the model config cannot be read (the gfx1250
+    default then stays off, which SGLANG_EXACT_CHUNK_FILL=1 overrides)."""
+    from sglang.srt.layers.layernorm_sp import is_muse_spark_architecture
+
+    try:
+        architectures = process_model_config().hf_config.architectures
+    except Exception as e:
+        logger.warning(
+            "exact chunk fill: cannot read the model config to tell Muse Spark "
+            "apart (%s); the gfx1250 default stays off",
+            e,
+        )
+        return False
+    return is_muse_spark_architecture(architectures[0] if architectures else None)
+
+
 @lru_cache(maxsize=1)
 def _use_exact_chunk_fill() -> bool:
-    """Whether to charge the chunked-prefill compute budget in tokens (gfx95 only).
+    """Whether to charge the chunked-prefill compute budget in tokens.
 
-    Gated on gfx95 because that is where the win is: the aiter absorb bmm picks
+    On by default on gfx95 (every model) and on gfx1250 for Muse Spark, where
+    the win was measured; SGLANG_EXACT_CHUNK_FILL forces it on or off anywhere
+    (other gfx1250 models opt in with =1). On gfx95 the aiter absorb bmm picks
     its EVEN_MN specialization from M % BLOCK_SIZE_M, so a short batch costs 2x
     on that kernel, against 1% for the hipBLASLt GEMMs that just run one extra
-    partial tile.
+    partial tile. On gfx1250 Muse Spark a page-rounded budget leaves a tail
+    forward behind: 3 x 5461 tokens become 16298 + 85, and the 85-token forward
+    is host-bound (tens of ms); exact fill runs them as one 16383-token forward.
     """
-    return is_gfx95_supported()
+    forced = envs.SGLANG_EXACT_CHUNK_FILL.get()
+    if forced is not None:
+        return forced
+    if is_gfx95_supported():
+        return True
+    return is_gfx1250_supported() and _is_muse_spark_model()
 
 
 IGNORE_EOS_RESERVE_TOKENS = 1

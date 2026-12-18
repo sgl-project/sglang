@@ -783,6 +783,11 @@ class Envs:
     # "legacy" (rectangular grid, max_extend_len-shaped).
     # Internal/testing only - users should not need to change this.
     SGLANG_PREFILL_TILE_BUDGET_MODE = EnvStr("compact")
+    # Charge the chunked-prefill compute budget in raw tokens rather than
+    # page-rounded ones, so a batch that fits the chunk exactly runs as one
+    # forward (_use_exact_chunk_fill). Unset: on for gfx95 and for Muse Spark on
+    # gfx1250, off elsewhere; 1 / 0 forces it either way.
+    SGLANG_EXACT_CHUNK_FILL = EnvBool(None)
     SGLANG_PREFILL_DELAYER_MAX_PREFILL_BS_WINDOW_SIZE = EnvInt(16)
     # UniBoost: estimated prefill cost per uncached prompt token, in microseconds.
     SGLANG_UNIBOOST_ALPHA_US_PER_TOKEN = EnvFloat(64.0)
@@ -2813,6 +2818,9 @@ class Envs:
     # gfx1250: every Quark MXFP4 expert batch on aiter's A8W4 TDM fused MoE (FP8 activations).
     SGLANG_ROCM_MUSE_GFX1250_A8W4 = EnvBool(True)
     SGLANG_ROCM_MUSE_PREFILL_SP = EnvBool(True)
+    # Token cutoff of a sequence-parallel EXTEND forward; a shorter batch runs replicated under TP. The eager TP path
+    # is 20-25 ms slower than SP at 1024 tokens on gfx1250, so a recipe may lower this to 1024.
+    SGLANG_ROCM_MUSE_SP_MIN_TOKENS = EnvInt(2048)
     SGLANG_ROCM_MUSE_PREFILL_ULYSSES = EnvBool(True)
     # Ulysses keeps the attention output gate on the token shard: the QKV all-to-all carries only q|k|v and the
     # per-head norm-gate runs after the output all-to-all (same kernel, same values); =0 sends the gate along.
