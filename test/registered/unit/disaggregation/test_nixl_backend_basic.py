@@ -52,6 +52,7 @@ from sglang.srt.disaggregation.nixl.transport import (
 from sglang.srt.disaggregation.nixl.wire import legacy as nixl_legacy
 from sglang.srt.disaggregation.nixl.wire.legacy import GUARD
 from sglang.srt.disaggregation.transport.base import Copy, Status
+from sglang.srt.environ import envs
 from sglang.srt.runtime_context import get_context
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.nixl_utils import (
@@ -141,19 +142,50 @@ class TestNixlEmptyStateTransfer(CustomTestCase):
                 ctypes.memmove(dst_ptr, src_ptr, size)
             return "DONE"
 
-        mgr = object.__new__(NixlKVManager)
-        mgr._state_layout_rejections = {}
-        mgr._prepared_state_plans = {}
-        mgr.kv_args = SimpleNamespace(
+        args = SimpleNamespace(
             gpu_id=0,
+            pp_rank=0,
+            system_dp_rank=0,
+            kv_cache_dtype_str="auto",
+            kv_layout=None,
             kv_data_ptrs=[],
+            kv_item_lens=[],
+            aux_data_ptrs=[],
+            kv_packable=False,
             state_types=[StateType.CACHE_ORIGIN],
+            state_sub_pools=[None],
             state_data_ptrs=[[src.ctypes.data]],
             state_item_lens=[[src.strides[0]]],
             state_layer_ids=[[]],
         )
-        mgr.is_mla_backend = False
-        mgr.attn_tp_size = mgr.pp_size = 1
+        # Exercise the real transfer path without starting sockets or workers.
+        with (
+            get_context().override_server_args(
+                disaggregation_transfer_backend="nixl"
+            ) as server_args,
+            get_context().parallel.override(
+                attn_tp_rank=0,
+                attn_cp_rank=0,
+                attn_dcp_rank=0,
+                attn_dp_rank=0,
+                pp_group=None,
+            ),
+            envs.SGLANG_DISAGGREGATION_QUEUE_SIZE.override(0),
+            patch(
+                "sglang.srt.disaggregation.common.conn.get_local_ip_auto",
+                return_value="127.0.0.1",
+            ),
+            patch(
+                "sglang.srt.disaggregation.common.conn.get_zmq_socket_on_host",
+                return_value=(0, None),
+            ),
+            patch.object(NixlKVManager, "register_to_bootstrap"),
+            patch.object(NixlKVManager, "init_engine"),
+            patch.object(NixlKVManager, "register_buffer_to_engine"),
+            patch.object(NixlKVManager, "_start_bootstrap_thread"),
+        ):
+            mgr = NixlKVManager(args, DisaggregationMode.PREFILL, server_args)
+        self.addCleanup(mgr._zmq_ctx.term)
         agent = SimpleNamespace(
             register_memory=lambda addrs, mem_type: addrs,
             add_remote_agent=lambda metadata: metadata.decode("ascii"),
@@ -170,16 +202,15 @@ class TestNixlEmptyStateTransfer(CustomTestCase):
             state=[[src.ctypes.data]],
             peers=("decode",),
             peer_state=[[dst.ctypes.data]],
+            peer_layout=nixl_peer_layout(state_item_lens=[[dst.strides[0]]]),
         )
         kwargs = dict(
-            peer_name="decode",
+            peer=mgr._peers["decode"],
             prefill_state_indices=[[1, 2, 4]],
-            dst_state_data_ptrs=[[dst.ctypes.data]],
             dst_state_indices=[[3, 4, 1]],
-            decode_tp_size=1,
-            dst_state_item_lens=[[dst.strides[0]]],
         )
-        self.assertEqual(len(list(mgr.maybe_send_extra(**kwargs))), 1)
+        mgr.maybe_send_extra(**kwargs)
+        agent.transfer.assert_called_once()
         expected = np.full_like(src, -1)
         expected[[3, 4, 1]] = src[[1, 2, 4]]
         np.testing.assert_array_equal(dst, expected)
@@ -191,7 +222,7 @@ class TestNixlEmptyStateTransfer(CustomTestCase):
                 with self.assertRaisesRegex(
                     RuntimeError, "State index length mismatch"
                 ):
-                    list(mgr.maybe_send_extra(**kwargs))
+                    mgr.maybe_send_extra(**kwargs)
                 agent.transfer.assert_not_called()
                 np.testing.assert_array_equal(dst, np.full_like(src, -1))
 

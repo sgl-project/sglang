@@ -376,7 +376,7 @@ class TestMiniMaxStateTransfer(CustomTestCase):
                         peer_state=[[dst.ctypes.data]],
                         sessions=("cpu",),
                         layout=peer_layout(
-                            state_item_lens=[[dst.itemsize]],
+                            state_item_lens=[[dst.strides[0]]],
                             state_dim_per_tensor=[[]],
                             state_layer_ids=[[]],
                         ),
@@ -387,13 +387,6 @@ class TestMiniMaxStateTransfer(CustomTestCase):
                     manager.state_strides_validated = set()
                     manager.max_transfer_batch_indices = 0
                     manager.request_status = {"test": KVPoll.Transferring}
-                    peer = SimpleNamespace(
-                        dst_state_data_ptrs=[[dst.ctypes.data]],
-                        dst_state_item_lens=[[dst.strides[0]]],
-                        dst_state_dim_per_tensor=[[]],
-                        dst_state_layer_ids=[[]],
-                        dst_attn_tp_size=1,
-                    )
                     kwargs = dict(
                         req=SimpleNamespace(
                             mooncake_session_id="cpu",
