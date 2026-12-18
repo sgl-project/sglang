@@ -75,6 +75,7 @@ def test_a_packaged_object_serves_a_cache_miss(tmp_path, loads):
     assert jit[KEY] == "from package"
     assert loads == [obj]
     assert _tree(package) == before  # no lock file, no copy, nothing written
+    assert list(jit.cache_path.iterdir()) == []  # nor a lock file in the cache dir
 
 
 def test_the_cache_directory_is_searched_before_the_package(tmp_path, loads):
@@ -94,12 +95,16 @@ def test_a_packaged_object_that_fails_to_load_is_kept_and_skipped(tmp_path, load
     assert bad.read_text() == "broken"
 
 
-def test_a_miss_everywhere_is_a_miss(tmp_path, loads):
+def test_a_miss_everywhere_is_a_miss(tmp_path, loads, monkeypatch):
     package = tmp_path / "pkg"
     package.mkdir()
     jit = _cache(tmp_path, package)
+    looked = []
+    real = jit._try_load_from_packages
+    monkeypatch.setattr(jit, "_try_load_from_packages", lambda *a: looked.append(a) or real(*a))
     assert KEY not in jit
     assert loads == []
+    assert len(looked) == 1  # the packages are searched once per miss
 
 
 def test_a_compile_is_stored_in_the_cache_directory_only(tmp_path, loads):

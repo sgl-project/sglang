@@ -357,6 +357,14 @@ class JITPersistentCache(JITCache):
         """
         sha256_hex = self._key_to_hash(key)
         obj_path = self.cache_path / f"{sha256_hex}.o"
+        # A packaged object serves a key the cache directory does not hold without
+        # taking its lock, which would leave a lock file per key there. A writer
+        # racing this check publishes the same object (same fingerprint and key).
+        packages_tried = False
+        if self.packaged_paths and not obj_path.exists():
+            if self._try_load_from_packages(key, sha256_hex):
+                return True
+            packages_tried = True
         invalid_inode = None
         with FileLock(
             self._lock_path(sha256_hex),
@@ -383,6 +391,8 @@ class JITPersistentCache(JITCache):
                 logger.debug("Cache miss on disk for key hash %s", sha256_hex)
         if invalid_inode is not None:
             self._discard_invalid_object(sha256_hex, obj_path, invalid_inode)
+        elif packages_tried:
+            return False
         return self._try_load_from_packages(key, sha256_hex)
 
     def _try_load_from_packages(self, key: CompileKeyType, sha256_hex: str) -> bool:
