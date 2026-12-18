@@ -189,7 +189,7 @@ struct tinygemm_kernel_nn<at::BFloat16, at::Float8_e4m3fn, float, has_bias, BLOC
     constexpr int ROWS = BLOCK_M;
     constexpr int COLS = BLOCK_N / 16;
 
-    const int64_t KB = div_up(K, (int64_t)BLOCK_K);
+    const int64_t KB = div_up(K, block_size_K);
 
     // prefetch distance
     constexpr int PREFETCH_SIZE_K = 64;
@@ -243,10 +243,10 @@ struct tinygemm_kernel_nn<at::BFloat16, at::Float8_e4m3fn, float, has_bias, BLOC
       vsum[i] = _mm512_dpbf16_ps(vsum[i], va, vb[col]);
     };
 
-    constexpr int64_t BLOCK_K2 = BLOCK_K >> 1;
+    const int64_t block_k2 = block_size_K >> 1;
     for (int64_t kb = 0; kb < KB; ++kb) {
-      int64_t kb_start = kb * BLOCK_K2;
-      int64_t kb_end = std::min(K >> 1, kb_start + BLOCK_K2);
+      int64_t kb_start = kb * block_k2;
+      int64_t kb_end = std::min(K >> 1, kb_start + block_k2);
       // 1. load scale vector
       vscale = _mm512_set1_ps(scale[kb]);
       vscale = _mm512_mul_ps(vscale, vexp);
@@ -412,6 +412,7 @@ struct brgemm {
       int lda,
       int ldb,
       int ldc,
+      int block_size_K,
       bool do_unpack = true) {
     TORCH_CHECK(false, "struct brgemm: primary template not implemented!");
   }
@@ -454,6 +455,7 @@ struct brgemm<at::BFloat16, at::Float8_e4m3fn, float, has_bias> {
       int lda,
       int ldb,
       int ldc,
+      int block_size_K,
       bool do_unpack = true) {
     constexpr int BLOCK_N = block_size_n();
 
@@ -461,10 +463,8 @@ struct brgemm<at::BFloat16, at::Float8_e4m3fn, float, has_bias> {
     const int ldb_tmp = BLOCK_N;
 
     if (do_unpack) {
-      for (int k = 0; k < K; k += BLOCK_K) {
-        int kb_size = std::min(BLOCK_K, K - k);
-
-        int idx = k >> 7;  // k / BLOCK_K where BLOCK_K = 128
+      for (int k = 0, idx = 0; k < K; k += block_size_K, ++idx) {
+        int kb_size = std::min(block_size_K, K - k);
         unpack_B(Btmp + k * ldb_tmp, B + k * ldb, N, kb_size, ldb, ldb_tmp, scale[idx]);
       }
     }
@@ -544,7 +544,7 @@ void tinygemm_kernel(
     bool do_unpack = true) {
   if (brg) {
     brgemm<scalar_t, packed_t, param_t, has_bias>::apply(
-        A, B, C, Btmp, Ctmp, bias, scale, M, N, K, lda, ldb, ldc, do_unpack);
+        A, B, C, Btmp, Ctmp, bias, scale, M, N, K, lda, ldb, ldc, block_size_K, do_unpack);
     return;
   }
 
@@ -938,7 +938,9 @@ at::Tensor fp8_scaled_mm_cpu(
 
   constexpr int64_t BLOCK_N = block_size_n();
   TORCH_CHECK(block_size_N % BLOCK_N == 0, "fp8_scaled_mm_cpu: expect block_size_N to be multiples of BLOCK_N");
-  TORCH_CHECK(block_size_K == BLOCK_K, "fp8_scaled_mm_cpu: expect block_size_K equals to BLOCK_K");
+  TORCH_CHECK(
+      block_size_K > 0 && block_size_K % 32 == 0,
+      "fp8_scaled_mm_cpu: expect block_size_K to be a positive multiple of 32");
   CHECK_EQ(scales2.size(0), div_up(N, block_size_N));
   CHECK_EQ(scales2.size(1), div_up(K, block_size_K));
 

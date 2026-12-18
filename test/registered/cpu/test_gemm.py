@@ -445,6 +445,76 @@ class TestGemm(CustomTestCase):
         atol = rtol = precision[reference.dtype]
         torch.testing.assert_close(actual, reference, atol=atol, rtol=rtol)
 
+    def test_fp8_scaled_mm_32x32(self):
+        torch.manual_seed(0)
+        N, K = 128, 256
+        bn, bk = 32, 32
+        for M in [1, 3, 33]:
+            with self.subTest(M=M):
+                x = torch.randn(M, K, dtype=torch.bfloat16)
+                w_fp32 = torch.randn(N, K) * 0.5
+                w_blk = w_fp32.view(N // bn, bn, K // bk, bk)
+                scales = (
+                    (w_blk.abs().amax(dim=(1, 3)).clamp_min(1e-6) / 448.0)
+                    .float()
+                    .contiguous()
+                )
+                w_q = (
+                    (w_blk / scales[:, None, :, None])
+                    .clamp(-448.0, 448.0)
+                    .to(torch.float8_e4m3fn)
+                    .view(N, K)
+                    .contiguous()
+                )
+                w_deq = (
+                    w_q.float().view(N // bn, bn, K // bk, bk)
+                    * scales[:, None, :, None]
+                ).view(N, K).bfloat16()
+                ref = torch.matmul(x.float(), w_deq.float().t()).bfloat16()
+                packed_w = torch.ops.sgl_kernel.convert_weight_packed(w_q)
+                out = torch.ops.sgl_kernel.fp8_scaled_mm_cpu(
+                    x, packed_w, scales, [bn, bk], None, torch.bfloat16, True
+                )
+                self.assertTrue(torch.allclose(out, ref, atol=1.5e-1, rtol=2e-2))
+
+    def test_fp8_scaled_bmm(self):
+        torch.manual_seed(0)
+        G, N, K = 2, 128, 256
+        bn, bk = 32, 32
+        for M in [1, 3, 33]:
+            with self.subTest(M=M):
+                x = torch.randn(M, G, K, dtype=torch.bfloat16)
+                w_fp32 = torch.randn(G, N, K) * 0.5
+                w_blk = w_fp32.view(G, N // bn, bn, K // bk, bk)
+                scales = (
+                    (w_blk.abs().amax(dim=(2, 4)).clamp_min(1e-6) / 448.0)
+                    .float()
+                    .contiguous()
+                )
+                w_q = (
+                    (w_blk / scales[:, :, None, :, None])
+                    .clamp(-448.0, 448.0)
+                    .to(torch.float8_e4m3fn)
+                    .view(G, N, K)
+                    .contiguous()
+                )
+                w_deq = (
+                    w_q.float().view(G, N // bn, bn, K // bk, bk)
+                    * scales[:, :, None, :, None]
+                ).view(G, N, K).bfloat16()
+                ref = torch.einsum("mgk,gnk->mgn", x.float(), w_deq.float()).bfloat16()
+                packed_w = torch.ops.sgl_kernel.convert_weight_packed(
+                    w_q.view(G * N, K)
+                ).view(G, N, K)
+                out = torch.ops.sgl_kernel.fp8_scaled_bmm_cpu(
+                    x, packed_w, scales, [bn, bk], torch.bfloat16, True
+                )
+                out_unpacked = torch.ops.sgl_kernel.fp8_scaled_bmm_cpu(
+                    x, w_q, scales, [bn, bk], torch.bfloat16, False
+                )
+                self.assertTrue(torch.allclose(out, ref, atol=1.5e-1, rtol=2e-2))
+                self.assertTrue(torch.equal(out, out_unpacked))
+
 
 if __name__ == "__main__":
     unittest.main()
