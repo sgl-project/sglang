@@ -25,6 +25,10 @@ GEMM = os.environ.get("SGLANG_Q38_FP8D_GEMM", "prims")
 # split: GDN in_proj as two GEMMs (qkvz, ba) into contiguous outputs, as the BF16 path does above 1024 rows;
 # fused: one N = 16480 GEMM, returned as row-strided views (the layout of the BF16 path at <= 1024 rows).
 INPROJ = os.environ.get("SGLANG_Q38_FP8D_INPROJ", "split")
+# FP8G: PrimsTS hands out CLC tiles M-fastest, so each N column of clusters re-streams A (ncu: 3x the DRAM bytes of
+# cuBLASLt). > 0 compiles a copy of its kernel.py that walks groups of this many M-clusters with N fastest; the per-tile
+# math is unchanged (bit-exact). 0 keeps the image's kernel.
+GROUP_M = int(os.environ.get("SGLANG_Q38_FP8G_GROUP_M", "0"))
 
 _FP8 = torch.float8_e4m3fn
 _FP8_MAX = 448.0
@@ -91,10 +95,86 @@ def quant_act(x: torch.Tensor) -> Tuple[torch.Tensor, torch.Tensor]:
     return q, s.view(-1)
 
 
+_PK_TILE_IDX = """
+pk_group_m = {group_m}  # sglang q38_fp8d SGLANG_Q38_FP8G_GROUP_M
+
+
+@cute.jit
+def _pk_tile_idx(tile_idx):
+    bx, by, bz = tile_idx
+    if cutlass.const_expr(use_clc_dynamic_scheduler and pk_group_m > 0):
+        csm = cluster_shape_mnk[0]
+        csn = cluster_shape_mnk[1]
+        gx, gy, _ = cute.arch.grid_dim()
+        ncm = gx // csm
+        ncn = gy // csn
+        lin = bx // csm + (by // csn) * ncm
+        grp = lin // (ncn * pk_group_m)
+        idx = lin - grp * (ncn * pk_group_m)
+        gsz = ncm - grp * pk_group_m
+        if gsz > pk_group_m:
+            gsz = cutlass.Int32(pk_group_m)
+        cm = grp * pk_group_m + idx % gsz
+        cn = idx // gsz
+        bx = cm * csm + bx % csm
+        by = cn * csn + by % csn
+    return bx, by, bz
+
+
+"""
+_GROUP_RASTER_ON = False
+
+
+def _prims_group_raster() -> None:
+    """Point PrimsTS's per-config kernel loader at a copy of kernel.py whose tile index (read by the load and the
+    epilogue coordinates) is remapped to the grouped raster. Configs compiled before this call keep the image order."""
+    global _GROUP_RASTER_ON
+    import importlib.util
+    import tempfile
+    import types
+    from pathlib import Path
+
+    from flashinfer.prims_ts.gemm import api
+
+    src = Path(api.__file__).with_name("kernel.py")
+    text = src.read_text()
+    tile_idx = "stage_info.work_tile.tile_idx"
+    sites = ("self.bx, self.by, self.bz = " + tile_idx, "        bx, by, bz = " + tile_idx + "\n")
+    anchor = "########################################################\n# Host runners and CLI"
+    assert all(text.count(x) == 1 for x in sites + (anchor,)), "PrimsTS kernel.py no longer matches FP8G"
+    for x in sites:
+        text = text.replace(x, x.replace(tile_idx, f"_pk_tile_idx({tile_idx})"))
+    text = text.replace(anchor, _PK_TILE_IDX.format(group_m=GROUP_M) + anchor)
+    base = Path(os.environ.get("FLASHINFER_WORKSPACE_BASE") or tempfile.gettempdir())
+    dst = base / f"q38_fp8g_g{GROUP_M}" / "kernel.py"
+    if not dst.exists() or dst.read_text() != text:
+        dst.parent.mkdir(parents=True, exist_ok=True)
+        tmp = dst.with_suffix(f".{os.getpid()}.tmp")
+        tmp.write_text(text)
+        os.replace(tmp, dst)
+    real = importlib.util
+
+    def spec_from_file_location(name, location=None, *args, **kwargs):
+        if location is not None and Path(location) == src:
+            location = dst
+        return real.spec_from_file_location(name, location, *args, **kwargs)
+
+    api.importlib = types.SimpleNamespace(
+        util=types.SimpleNamespace(
+            spec_from_file_location=spec_from_file_location, module_from_spec=real.module_from_spec
+        )
+    )
+    _GROUP_RASTER_ON = True
+    logger.info("Q38_FP8G PrimsTS grouped raster: %d M-clusters per group (%s)", GROUP_M, dst)
+
+
 def gemm_q(xq, xs, wq, ws, out: Optional[torch.Tensor] = None) -> torch.Tensor:
     """bf16 [M, N] = (xq * xs[:, None]) @ (wq * ws[:, None]).T, FP32 accumulation."""
     if GEMM == "prims":
         from flashinfer.gemm import fp8_linear
+
+        if GROUP_M > 0 and not _GROUP_RASTER_ON:
+            _prims_group_raster()
 
         return fp8_linear(xq, wq, xs, ws, out_dtype=torch.bfloat16, out=out)
     y = torch._scaled_mm(
