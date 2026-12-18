@@ -595,12 +595,16 @@ def _add_sampling_mask_to_meta_info(
             state.output_token_sampling_mask.extend(masks)
             state.output_token_sampling_logprobs.extend(logprobs)
     if not flat:
-        meta_info["output_token_sampling_mask"] = state.output_token_sampling_mask
-        meta_info["output_token_sampling_logprobs"] = (
+        # Copy the outer lists so later cumulative appends cannot mutate a
+        # response frame that has already been selected for streaming.
+        meta_info["output_token_sampling_mask"] = list(
+            state.output_token_sampling_mask
+        )
+        meta_info["output_token_sampling_logprobs"] = list(
             state.output_token_sampling_logprobs
         )
         meta_info["output_token_sampling_mask_length"] = len(
-            state.output_token_sampling_mask
+            meta_info["output_token_sampling_mask"]
         )
     # Built once on the finished response; streaming is rejected.
     elif finished:

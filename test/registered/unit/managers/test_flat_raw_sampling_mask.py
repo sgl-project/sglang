@@ -80,6 +80,30 @@ class TestFlatRawSamplingMaskValidation(CustomTestCase):
                     req.normalize_batch_and_arguments()
 
 
+class TestNestedSamplingMask(CustomTestCase):
+    def test_selected_frame_is_stable_after_later_appends(self):
+        for mode in ("selected", "support"):
+            with self.subTest(mode=mode):
+                state = _make_state(sampling_logprobs_mode=mode)
+                first = _meta_info(
+                    state, [_chunk(_ROWS[0], mode == "support")], finished=False
+                )
+                first_masks = [list(row) for row in first["output_token_sampling_mask"]]
+                first_logprobs = list(first["output_token_sampling_logprobs"])
+
+                _meta_info(
+                    state, [_chunk(_ROWS[1], mode == "support")], finished=False
+                )
+
+                self.assertEqual(first["output_token_sampling_mask"], first_masks)
+                self.assertEqual(
+                    first["output_token_sampling_logprobs"], first_logprobs
+                )
+                self.assertEqual(
+                    first["output_token_sampling_mask_length"], len(first_masks)
+                )
+
+
 class TestFlatRawSamplingMask(CustomTestCase):
     def test_flat_matches_nested_rows(self):
         for mode in ("selected", "support"):
