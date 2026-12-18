@@ -339,7 +339,9 @@ class QSAMTPSharedSparseIndices:
     def __init__(
         self, *, layer_ids, num_requests, token_topk, tail_width, device
     ) -> None:
-        self.layer_slots = {int(l): i for i, l in enumerate(sorted(layer_ids))}
+        self.layer_slots = {
+            int(layer_id): i for i, layer_id in enumerate(sorted(layer_ids))
+        }
         self.tail_width = tail_width
         self.trash_row = num_requests
         # Logical index 0 keeps never-captured rows (graph warmup dummies)
@@ -493,7 +495,7 @@ class QwenSparseAttnBackend(AttentionBackend):
         # (layer_id, k_full, v_full) of the prefill-CP K/V gather prefetch_cp_kv
         # started; that layer's _forward_extend_cp joins it.
         self._cp_kv_pending: Optional[Tuple[int, torch.Tensor, torch.Tensor]] = None
-        self.hisparse_buffer = getattr(runner, "hisparse_global_lru_buffer", None)
+        self.hisparse_buffer = None
 
     def attach_hisparse_buffer(self, hisparse_buffer) -> None:
         self.hisparse_buffer = hisparse_buffer

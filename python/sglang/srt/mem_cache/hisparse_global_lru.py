@@ -8,6 +8,8 @@ import torch
 import triton
 import triton.language as tl
 
+from sglang.srt.mem_cache.qsa_kv_pool import QSATokenToKVPool
+
 _WAYS = 8
 _KEY_HOST_BITS = 32
 _KEY_LAYER_BITS = 10
@@ -622,7 +624,7 @@ class HiSparseGlobalLRUBuffer:
         if self.guard_epochs < 0:
             raise ValueError(f"guard_epochs must be non-negative, got {guard_epochs}")
 
-        self.is_qsa = hasattr(token_to_kv_pool, "qsa_compressed_k_buffer_pool")
+        self.is_qsa = isinstance(token_to_kv_pool, QSATokenToKVPool)
         self.unified_cross_layer_pool = None
         self.unified_k_pool: Optional[torch.Tensor] = None
         self.unified_v_pool: Optional[torch.Tensor] = None
@@ -636,6 +638,15 @@ class HiSparseGlobalLRUBuffer:
                         "QSA unified_cross_layer_pool must be a (unified_k, unified_v) tuple"
                     )
                 self.unified_k_pool, self.unified_v_pool = unified_cross_layer_pool
+                full_pool = self.pool.full_kv_pool
+                if self.unified_k_pool.dtype != self.unified_v_pool.dtype or (
+                    self.unified_k_pool.dtype
+                    not in (full_pool.dtype, full_pool.store_dtype)
+                ):
+                    raise ValueError(
+                        "QSA unified K and V must share the KV pool dtype "
+                        f"({full_pool.dtype}) or its storage dtype ({full_pool.store_dtype})"
+                    )
                 if (
                     not self.unified_k_pool.is_contiguous()
                     or not self.unified_v_pool.is_contiguous()
@@ -773,12 +784,25 @@ class HiSparseGlobalLRUBuffer:
         if not self.is_qsa:
             raise RuntimeError("decode_kv_buffers is only supported for QSA pools")
         if self.unified_k_pool is not None and self.unified_v_pool is not None:
-            return self.unified_k_pool, self.unified_v_pool
-        local_layer = self._local_layer_id(layer_id)
-        return self.k_buffers[local_layer], self.v_buffers[local_layer]
+            k, v = self.unified_k_pool, self.unified_v_pool
+        else:
+            local_layer = self._local_layer_id(layer_id)
+            k, v = self.k_buffers[local_layer], self.v_buffers[local_layer]
+        # FP8 pools use uint8 storage. Attention consumes the logical KV dtype.
+        dtype = self.pool.full_kv_pool.dtype
+        return k.view(dtype), v.view(dtype)
 
     def attach_host_pool(self, host_pool, *, layer_offset: int = 0) -> None:
         if self.is_qsa:
+            if host_pool.layout not in (
+                "layer_first",
+                "page_first",
+                "page_first_direct",
+            ):
+                raise ValueError(
+                    f"Unsupported QSA HiSparse host layout {host_pool.layout!r}. "
+                    "Expected layer_first, page_first, or page_first_direct."
+                )
             k_refs = host_pool.k_data_refs[layer_offset : layer_offset + self.layer_num]
             v_refs = host_pool.v_data_refs[layer_offset : layer_offset + self.layer_num]
             if len(k_refs) != self.layer_num or len(v_refs) != self.layer_num:
@@ -857,7 +881,9 @@ class HiSparseGlobalLRUBuffer:
             src_rows = (source[:, None] * cps + offsets[None, :]).reshape(-1)
             dst_rows = (destination[:, None] * cps + offsets[None, :]).reshape(-1)
             for buffer in self.index_buffers:
-                buffer[dst_rows] = buffer[src_rows]
+                # FP8 advanced indexing is unavailable on some backends.
+                rows = buffer.view(torch.uint8)
+                rows[dst_rows] = rows[src_rows]
             return
         for buffer in self.index_buffers:
             buffer[destination] = buffer[source]

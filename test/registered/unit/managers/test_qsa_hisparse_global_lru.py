@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import unittest
+from itertools import product
 from types import SimpleNamespace
 
 import torch
@@ -90,9 +91,11 @@ def _make_backend(
         device="cuda",
         is_draft_worker=False,
         model_config=SimpleNamespace(hf_text_config=hf_config, hf_config=hf_config),
-        hisparse_global_lru_buffer=hisparse_buffer,
     )
-    return QwenSparseAttnBackend(runner)
+    backend = QwenSparseAttnBackend(runner)
+    if hisparse_buffer is not None:
+        backend.attach_hisparse_buffer(hisparse_buffer)
+    return backend
 
 
 def _make_decode_batch(
@@ -161,7 +164,7 @@ class TestQSAHiSparseGlobalLRU(CustomTestCase):
             vals = torch.randn((rows.numel(), 1, 128), device="cuda", generator=gen).to(
                 buf.dtype
             )
-            buf[rows] = vals
+            buf.view(torch.uint8)[rows] = vals.view(torch.uint8)
             expected_idx.append(vals)
 
         # Demote pages 0..2 to host pages [5, 8, 12]; keep page 3 resident on GPU.
@@ -273,12 +276,14 @@ class TestQSAHiSparseGlobalLRU(CustomTestCase):
                             self.assertEqual(int(cache.miss_count.item()), 64)
                             self.assertTrue(torch.equal(locs[0], locs[1]))
                             k_buf, v_buf = cache.decode_kv_buffers(layer_id)
+                            self.assertEqual(k_buf.dtype, dtype)
+                            self.assertEqual(v_buf.dtype, dtype)
                             torch.testing.assert_close(
-                                k_buf[locs[0].long()].view(torch.uint8),
+                                k_buf.view(torch.uint8)[locs[0].long()],
                                 exp_k[l_idx][:64].view(torch.uint8),
                             )
                             torch.testing.assert_close(
-                                v_buf[locs[0].long()].view(torch.uint8),
+                                v_buf.view(torch.uint8)[locs[0].long()],
                                 exp_v[l_idx][:64].view(torch.uint8),
                             )
                             # Repeat selection hits with 0 misses.
@@ -299,11 +304,14 @@ class TestQSAHiSparseGlobalLRU(CustomTestCase):
         topk = 64
         ctx_len = 256
 
-        for unified in (False, True):
-            with self.subTest(unified=unified):
+        for unified, dtype in product(
+            (False, True), (torch.bfloat16, torch.float8_e4m3fn)
+        ):
+            with self.subTest(unified=unified, dtype=dtype):
                 # Reference all-resident QSA backend vs demoted-host HiSparse backend.
                 ref_pool = _make_qsa_pool(
                     layers=layers,
+                    dtype=dtype,
                     head_num=head_num,
                     head_dim=head_dim,
                     qsa_token_topk=topk,
@@ -315,6 +323,7 @@ class TestQSAHiSparseGlobalLRU(CustomTestCase):
 
                 hi_pool = _make_qsa_pool(
                     layers=layers,
+                    dtype=dtype,
                     head_num=head_num,
                     head_dim=head_dim,
                     qsa_token_topk=topk,
@@ -327,14 +336,10 @@ class TestQSAHiSparseGlobalLRU(CustomTestCase):
                     if unified:
                         unified_k = torch.zeros(
                             (256, head_num, head_dim),
-                            dtype=torch.bfloat16,
+                            dtype=hi_pool.full_kv_pool.store_dtype,
                             device="cuda",
                         )
-                        unified_v = torch.zeros(
-                            (256, head_num, head_dim),
-                            dtype=torch.bfloat16,
-                            device="cuda",
-                        )
+                        unified_v = torch.zeros_like(unified_k)
                         pool_slots = torch.arange(256, dtype=torch.int32, device="cuda")
                         unified_pair = (unified_k, unified_v)
                     else:
@@ -364,17 +369,15 @@ class TestQSAHiSparseGlobalLRU(CustomTestCase):
                         2 * _PAGE, 2 * _PAGE + ctx_len, dtype=torch.int64, device="cuda"
                     )
                     for l_idx in range(len(layers)):
-                        k_hist = torch.randn(
-                            (ctx_len, head_num, head_dim),
-                            dtype=torch.bfloat16,
-                            device="cuda",
-                            generator=gen,
-                        )
-                        v_hist = torch.randn(
-                            (ctx_len, head_num, head_dim),
-                            dtype=torch.bfloat16,
-                            device="cuda",
-                            generator=gen,
+                        k_hist, v_hist = (
+                            torch.randn(
+                                (2, ctx_len, head_num, head_dim),
+                                dtype=torch.bfloat16,
+                                device="cuda",
+                                generator=gen,
+                            )
+                            .to(dtype)
+                            .view(ref_pool.full_kv_pool.store_dtype)
                         )
                         ref_pool.full_kv_pool.k_buffer[l_idx][dev_slots.long()] = k_hist
                         ref_pool.full_kv_pool.v_buffer[l_idx][dev_slots.long()] = v_hist
@@ -473,6 +476,9 @@ class TestQSAHiSparseGlobalLRU(CustomTestCase):
                             topk_indices=sel,
                         )
                         torch.cuda.synchronize()
+                        k_buf, v_buf = cache.decode_kv_buffers(layer_id)
+                        self.assertEqual(k_buf.dtype, dtype)
+                        self.assertEqual(v_buf.dtype, dtype)
                         torch.testing.assert_close(
                             out_hi, out_ref, atol=1e-3, rtol=1e-3
                         )
@@ -673,7 +679,20 @@ class TestQSAHiSparseGlobalLRU(CustomTestCase):
                 unified_cross_layer_pool=torch.zeros((128, 2, 256), device="cuda"),
             )
 
-        # Non-pinned host refs must be rejected.
+        with self.assertRaisesRegex(ValueError, "dtype"):
+            HiSparseGlobalLRUBuffer(
+                req_to_token_pool=req_pool,
+                token_to_kv_pool=pool,
+                top_k=64,
+                pool_slots=pool_slots,
+                max_host_slots=1024,
+                device="cuda",
+                unified_cross_layer_pool=(
+                    torch.empty((128, 2, 256), dtype=pool.dtype, device="cuda"),
+                    torch.empty((128, 2, 256), dtype=torch.uint8, device="cuda"),
+                ),
+            )
+
         cache = HiSparseGlobalLRUBuffer(
             req_to_token_pool=req_pool,
             token_to_kv_pool=pool,
@@ -682,7 +701,11 @@ class TestQSAHiSparseGlobalLRU(CustomTestCase):
             max_host_slots=1024,
             device="cuda",
         )
+        with self.assertRaisesRegex(ValueError, "page_head"):
+            cache.attach_host_pool(SimpleNamespace(layout="page_head"))
+
         unpinned = SimpleNamespace(
+            layout="layer_first",
             k_data_refs=[
                 torch.zeros((1024, 2, 256), dtype=torch.bfloat16) for _ in range(2)
             ],
@@ -690,7 +713,7 @@ class TestQSAHiSparseGlobalLRU(CustomTestCase):
                 torch.zeros((1024, 2, 256), dtype=torch.bfloat16) for _ in range(2)
             ],
         )
-        with self.assertRaises(ValueError):
+        with self.assertRaisesRegex(ValueError, "pinned"):
             cache.attach_host_pool(unpinned)
 
 
