@@ -354,8 +354,7 @@ _TOOL_ADAPTERS = {
 
 
 class _WebToolState(msgspec.Struct):
-    """What the built-in web tool loop carries across its turns, which the
-    response it ends with is built from."""
+    """Usage and outcome accumulated across the web tool loop's turns."""
 
     created_time: int
     prompt_tokens: int = 0
@@ -800,7 +799,6 @@ class OpenAIServingResponses(OpenAIServingChat):
                 request,
                 prev_response,
                 raw_request,
-                self.tokenizer_manager.tokenizer,
                 config=web_tool_config,
                 tool_adapter=tool_adapter,
             )
@@ -4193,7 +4191,6 @@ class OpenAIServingResponses(OpenAIServingChat):
         request: ResponsesRequest,
         prev_response: Optional[ResponsesResponse],
         raw_request: Optional[Request],
-        tokenizer: Any,
         *,
         config: WebToolConfig,
         tool_adapter,
@@ -4218,7 +4215,6 @@ class OpenAIServingResponses(OpenAIServingChat):
         turns = self._web_tool_turns(
             request,
             raw_request,
-            tokenizer,
             messages=messages,
             config=config,
             state=state,
@@ -4243,7 +4239,6 @@ class OpenAIServingResponses(OpenAIServingChat):
         self,
         request: ResponsesRequest,
         raw_request: Optional[Request],
-        tokenizer: Any,
         *,
         messages: list,
         config: WebToolConfig,
@@ -4278,7 +4273,6 @@ class OpenAIServingResponses(OpenAIServingChat):
             items, turn_tokens = await self._run_web_tool_turn(
                 turn_request,
                 raw_request,
-                tokenizer,
                 messages=messages,
                 # A wrap-up turn hides the built-ins from the prompt but still
                 # parses their calls, which would otherwise leak as raw markup.
@@ -4324,8 +4318,7 @@ class OpenAIServingResponses(OpenAIServingChat):
                 _web_search_item(self._web_search_action(config, call), "in_progress")
                 for call in web_calls
             ]
-            # Only the calls that fit the budget run, so only those are reported
-            # as running; execute_web_tool_calls refuses the rest.
+            # execute_web_tool_calls refuses the rest, so they are never announced.
             headroom = config.max_calls - budget.total_used
             for item in pending[:headroom]:
                 yield item
@@ -4373,7 +4366,6 @@ class OpenAIServingResponses(OpenAIServingChat):
         self,
         turn_request: ResponsesRequest,
         raw_request: Optional[Request],
-        tokenizer: Any,
         *,
         messages: list,
         hidden_tool_names: Optional[set[str]],
@@ -4381,6 +4373,7 @@ class OpenAIServingResponses(OpenAIServingChat):
         state: _WebToolState,
     ) -> tuple[list, int]:
         """Generate one turn, returning its output items and the tokens it took."""
+        tokenizer = self.tokenizer_manager.tokenizer
         _, _, engine_prompts, processed_messages = await self._make_request(
             turn_request,
             None,

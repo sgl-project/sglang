@@ -10,7 +10,7 @@ import asyncio
 import json
 import logging
 import uuid
-from typing import TYPE_CHECKING, Any, AsyncGenerator, Optional, Union
+from typing import Any, AsyncGenerator, Optional, Union
 
 import msgspec
 from fastapi import HTTPException, Request
@@ -65,7 +65,11 @@ from sglang.srt.entrypoints.openai.protocol import (
     ToolChoice,
     ToolChoiceFuncName,
 )
-from sglang.srt.entrypoints.openai.sse_utils import ClosingStreamingResponse
+from sglang.srt.entrypoints.openai.serving_chat import (
+    OpenAIServingChat,
+    _ClosingStreamingResponse,
+    _WebTokenBudget,
+)
 from sglang.srt.entrypoints.search.web_tools import (
     WebToolBudget,
     WebToolConfig,
@@ -76,12 +80,8 @@ from sglang.srt.entrypoints.search.web_tools import (
     execute_web_tool_calls,
     extract_anthropic_web_tool_config,
     split_web_tool_calls,
-    web_turn_asked_for_tools,
 )
 from sglang.srt.observability.req_time_stats import monotonic_time
-
-if TYPE_CHECKING:
-    from sglang.srt.entrypoints.openai.serving_chat import OpenAIServingChat
 
 logger = logging.getLogger(__name__)
 
@@ -386,7 +386,7 @@ def _native_blocks(blocks: list[dict[str, Any]]) -> list[dict[str, Any]]:
 
 def _native_block(block: dict[str, Any]) -> Optional[dict[str, Any]]:
     """`block` with SGLang's accepted aliases spelled as deepseek-recipe reads them;
-    None for a search result without text."""
+    None for a search result without text or the server's own web tool work."""
     kind = block["type"]
     if kind in _SERVER_WEB_TOOL_BLOCKS:
         return None
@@ -493,16 +493,13 @@ def _scrub_error_message(message: str, status_code: int) -> str:
 
 
 class _WebToolState(msgspec.Struct):
-    """What the built-in web tool loop carries across the turns it takes."""
+    """Usage and stop reason summed over the turns a web tool request takes."""
 
     model: str
     input_tokens: int = 0
     output_tokens: int = 0
     cache_read_tokens: int = 0
     stop_reason: str = "end_turn"
-    rid: str | None = None
-    # An error response a turn returned instead of a completion.
-    error_response: Any = None
 
     def add_turn(self, response: ChatCompletionResponse) -> None:
         self.model = response.model
@@ -521,13 +518,12 @@ class _WebToolState(msgspec.Struct):
         )
 
 
-class _EarlyStreamError(Exception):
-    """A failure with no SSE frame sent yet, so the caller still gets HTTP."""
+class _WebTurnError(Exception):
+    """An error response a turn returned in place of a completion."""
 
-    def __init__(self, status_code: int, error: AnthropicError):
-        super().__init__(error.message)
-        self.status_code = status_code
-        self.error = error
+    def __init__(self, response):
+        self.status_code, self.error = _anthropic_error_parts(response)
+        super().__init__(self.error.message)
 
 
 def _web_tool_config(request: AnthropicMessagesRequest) -> Optional[WebToolConfig]:
@@ -543,16 +539,15 @@ def _web_tool_config(request: AnthropicMessagesRequest) -> Optional[WebToolConfi
 def _tool_input(
     name: Optional[str], raw_arguments: Optional[str], *, rid: Optional[str]
 ) -> dict[str, Any]:
-    """A tool call's ``input``; arguments that are not a JSON object report empty
-    so a broken call is never indistinguishable from one that took none."""
+    """A tool call's ``input``, or ``{}`` (logged) when its arguments are not a
+    JSON object."""
     try:
         parsed = json.loads(raw_arguments)
     except (json.JSONDecodeError, TypeError):
         parsed = None
     if isinstance(parsed, dict):
         return parsed
-    # The arguments stay out of the log: a web_fetch URL carries a query, and
-    # a signed one carries its token.
+    # arguments stay out of the log: a signed web_fetch URL carries its token
     logger.warning(
         "Tool %r emitted arguments that are not a JSON object, rid=%s - "
         "defaulting to empty input",
@@ -582,8 +577,7 @@ def _web_result_block(
                     "type": "web_search_result",
                     "url": result.get("url") or "",
                     "title": result.get("title") or "",
-                    # The model read the page text from the prompt; the field
-                    # Anthropic encrypts for replay has nothing to carry here.
+                    # the model read the page text from the prompt already
                     "encrypted_content": "",
                 }
                 for result in execution.results
@@ -619,38 +613,33 @@ def _web_result_block(
     )
 
 
-def _web_tool_failure(exc: Exception) -> tuple[int, AnthropicError]:
-    """The status and error one failed web tool request reports.
+def _web_tool_failure(
+    exc: Exception, *, rid: Optional[str]
+) -> tuple[int, AnthropicError]:
+    """The status and error a failed web tool request reports, logged without
+    the call arguments, which carry URLs.
 
-    An HTTPException carries the engine's own status (a full queue is 503, not
-    an internal error), so it keeps it instead of collapsing to 500.
+    An HTTPException keeps the engine's own status: a full queue is 503.
     """
+    if isinstance(exc, _WebTurnError):
+        return exc.status_code, exc.error
     if isinstance(exc, HTTPException):
         status_code, detail = exc.status_code, str(exc.detail)
     elif isinstance(exc, ValueError):
         status_code, detail = 400, str(exc)
     else:
-        status_code, detail = 500, str(exc)
+        logger.exception("Anthropic web tool request failed, rid=%s", rid)
+        return 500, AnthropicError(type="api_error", message="Internal server error")
+    logger.warning(
+        "Anthropic web tool request rejected, rid=%s: %s %s",
+        rid,
+        status_code,
+        type(exc).__name__,
+    )
     return status_code, AnthropicError(
         type=ERROR_TYPE_MAP.get(status_code, "api_error"),
         message=_scrub_error_message(detail, status_code),
     )
-
-
-def _log_web_tool_failure(
-    what: str, status_code: int, rid: Optional[str], exc: Exception
-) -> None:
-    """Log a failed web tool turn without its arguments, which carry URLs."""
-    if status_code >= 500 and not isinstance(exc, HTTPException):
-        logger.exception("Anthropic web tool %s failed, rid=%s", what, rid)
-    else:
-        logger.warning(
-            "Anthropic web tool %s rejected, rid=%s: %s %s",
-            what,
-            rid,
-            status_code,
-            type(exc).__name__,
-        )
 
 
 def _web_tool_stop_reason(
@@ -658,9 +647,9 @@ def _web_tool_stop_reason(
 ) -> str:
     """The stop reason a finished web tool turn reports.
 
-    Only a call the caller must answer is ``tool_use``: a turn whose every
-    call the server ran itself carries no ``tool_use`` block, so the engine's
-    ``tool_calls`` must not become a ``tool_use`` the caller waits on.
+    A turn whose every call the server ran itself carries no ``tool_use``
+    block, so its ``tool_calls`` must not become a ``tool_use`` the caller
+    waits on.
     """
     if client_calls:
         return "tool_use"
@@ -697,6 +686,61 @@ def _block_events(
     return events
 
 
+def _sse_frame(event: AnthropicStreamEvent) -> str:
+    return _wrap_sse_event(event.model_dump_json(exclude_none=True), event.type)
+
+
+async def _web_tool_sse(
+    blocks: AsyncGenerator[AnthropicContentBlock, None],
+    *,
+    state: _WebToolState,
+    rid: Optional[str],
+) -> AsyncGenerator[str, None]:
+    """Stream the web tool loop's blocks as Anthropic SSE events.
+
+    message_start waits for the first turn, so a failure before it propagates
+    and the caller still gets an HTTP error.
+    """
+
+    def message_start() -> str:
+        return _sse_frame(
+            MessageStartEvent(
+                message=AnthropicMessagesResponse(
+                    content=[],
+                    model=state.model,
+                    usage=state.usage(include_input=True),
+                )
+            )
+        )
+
+    index = 0
+    try:
+        async for block in blocks:
+            if index == 0:
+                yield message_start()
+            for event in _block_events(index, block):
+                yield _sse_frame(event)
+            index += 1
+    except Exception as e:
+        if index == 0:
+            raise
+        _, error = _web_tool_failure(e, rid=rid)
+        yield _sse_frame(ErrorEvent(error=error))
+        yield _sse_frame(MessageStopEvent())
+        return
+
+    if index == 0:
+        yield message_start()
+    yield _sse_frame(
+        MessageDeltaEvent(
+            delta=AnthropicMessageEndDelta(stop_reason=state.stop_reason),
+            # message_start already reported the input tokens.
+            usage=state.usage(include_input=False),
+        )
+    )
+    yield _sse_frame(MessageStopEvent())
+
+
 class AnthropicServing:
     """Handler for Anthropic Messages API requests.
 
@@ -727,7 +771,7 @@ class AnthropicServing:
             )
 
         if chat_request._web_tools is not None:
-            rejection = self._reject_web_tool_request(chat_request)
+            rejection = self._reject_web_tool_request(chat_request, raw_request)
             if rejection is not None:
                 return rejection
             if request.stream:
@@ -744,13 +788,10 @@ class AnthropicServing:
             return await self._handle_non_streaming(chat_request, request, raw_request)
 
     def _reject_web_tool_request(
-        self, chat_request: ChatCompletionRequest
+        self, chat_request: ChatCompletionRequest, raw_request: Request
     ) -> Optional[JSONResponse]:
-        """The error for a request the built-in web tools cannot serve, else None.
-
-        The policy is the one /v1/chat/completions and /v1/responses enforce;
-        only the error shape is Anthropic's.
-        """
+        """The error for a request the built-in web tools cannot serve, else None;
+        the policy is /v1/chat/completions', only the error shape is Anthropic's."""
         error_msg = self.openai_serving_chat._validate_request(chat_request)
         if error_msg:
             return self._error_response(
@@ -758,14 +799,15 @@ class AnthropicServing:
                 error_type="invalid_request_error",
                 message=error_msg,
             )
-        rejection = self.openai_serving_chat._reject_web_search_request(chat_request)
+        rejection = self.openai_serving_chat._reject_web_search_request(
+            chat_request, raw_request
+        )
         if rejection is None:
             return None
         return self._convert_openai_error_response(rejection)
 
     def _convert_to_chat_completion_request(
-        self,
-        anthropic_request: AnthropicMessagesRequest,
+        self, anthropic_request: AnthropicMessagesRequest
     ) -> ChatCompletionRequest:
         """Convert an Anthropic Messages request to an OpenAI ChatCompletion request."""
         anthropic_request = _declare_inline_tools(
@@ -1290,6 +1332,7 @@ class AnthropicServing:
                     config=web_tool_config,
                     user_tools=converted_tools,
                     builtin_tools=builtin_tools,
+                    client_tool_names={tool.function.name for tool in converted_tools},
                     # The loop sums the usage of every turn itself.
                     client_include_usage=False,
                 )
@@ -1298,6 +1341,8 @@ class AnthropicServing:
                 # built from the content blocks the loop yields.
                 chat_request.stream = False
                 chat_request.stream_options = None
+                # Every turn and its log lines run under this one rid.
+                chat_request.rid = uuid.uuid4().hex
 
             if converted_tools:
                 chat_request.tools = converted_tools
@@ -1478,40 +1523,38 @@ class AnthropicServing:
         budget = WebToolBudget()
         max_turns = config.max_calls
         messages = list(chat_request.messages)
-        remaining_tokens = chat_request.effective_max_tokens
+        tokens = _WebTokenBudget(
+            remaining_tokens=chat_request.effective_max_tokens,
+            remaining_min_tokens=chat_request.min_tokens,
+        )
+        received_time = monotonic_time()
+        adapted_request, _ = await asyncio.get_running_loop().run_in_executor(
+            None, chat._convert_to_internal_request, chat_request, raw_request
+        )
+        adapted_request.received_time = received_time
 
         for turn in range(max_turns + 1):
             if await raw_request.is_disconnected():
                 return
             allow_builtins = turn < max_turns and not budget.exhausted(config)
-            # Turn 0 keeps the request as converted, including a forced
-            # tool_choice; re-forcing it later would make a wrap-up turn call
-            # a tool again instead of answering.
-            turn_request = (
-                chat_request
-                if turn == 0
-                else chat._web_turn_request(
-                    chat_request,
-                    messages=messages,
-                    allow_builtins=allow_builtins,
-                    remaining_tokens=remaining_tokens,
-                )
+            turn_adapted, turn_request = await chat._web_turn(
+                chat_request,
+                raw_request,
+                turn=turn,
+                adapted_request=adapted_request,
+                messages=messages,
+                allow_builtins=allow_builtins,
+                tokens=tokens,
             )
-            adapted_request, processed_request = await chat._convert_web_turn(
-                turn_request, raw_request
-            )
-            state.rid = adapted_request.rid
             response = await chat._chat_completion_response(
-                adapted_request, processed_request, raw_request
+                turn_adapted, turn_request, raw_request
             )
             if not isinstance(response, ChatCompletionResponse):
-                state.error_response = response
-                return
+                raise _WebTurnError(response)
 
             state.add_turn(response)
-            if response.usage is not None and remaining_tokens is not None:
-                remaining_tokens -= response.usage.completion_tokens or 0
-            out_of_tokens = remaining_tokens is not None and remaining_tokens <= 0
+            if response.usage is not None:
+                tokens.debit(response.usage.completion_tokens or 0)
             if not response.choices:
                 return
 
@@ -1524,11 +1567,12 @@ class AnthropicServing:
             builtin_calls, client_calls = split_web_tool_calls(
                 config, list(choice.message.tool_calls or [])
             )
+            # Only the parser's own verdict runs a call, as on /v1/chat/completions.
             if (
-                builtin_calls
-                and allow_builtins
-                and web_turn_asked_for_tools(choice.finish_reason)
-                and not out_of_tokens
+                allow_builtins
+                and builtin_calls
+                and choice.finish_reason == "tool_calls"
+                and not tokens.exhausted
                 and not client_calls
             ):
                 calls = [
@@ -1542,11 +1586,11 @@ class AnthropicServing:
                     calls, executions
                 ):
                     kind = config.kind_for_name(tool_name)
-                    arguments = _tool_input(tool_name, raw_arguments, rid=state.rid)
+                    arguments = _tool_input(
+                        tool_name, raw_arguments, rid=chat_request.rid
+                    )
                     yield ServerToolUseBlock(
-                        id=call_id,
-                        name="web_search" if kind == "search" else "web_fetch",
-                        input=arguments,
+                        id=call_id, name=f"web_{kind}", input=arguments
                     )
                     yield _web_result_block(kind, execution, arguments)
                 append_web_tool_turn(
@@ -1564,13 +1608,15 @@ class AnthropicServing:
                     id=call.id,
                     name=call.function.name,
                     input=_tool_input(
-                        call.function.name, call.function.arguments, rid=state.rid
+                        call.function.name,
+                        call.function.arguments,
+                        rid=chat_request.rid,
                     ),
                 )
             state.stop_reason = _web_tool_stop_reason(
                 choice.finish_reason,
                 client_calls=bool(client_calls),
-                out_of_tokens=out_of_tokens,
+                out_of_tokens=tokens.exhausted,
             )
             return
 
@@ -1581,24 +1627,11 @@ class AnthropicServing:
         raw_request: Request,
     ) -> JSONResponse:
         state = _WebToolState(model=anthropic_request.model)
-        content: list[AnthropicContentBlock] = []
+        blocks = self._web_tool_blocks(chat_request, raw_request, state=state)
         try:
-            async for block in self._web_tool_blocks(
-                chat_request, raw_request, state=state
-            ):
-                content.append(block)
+            content = [block async for block in blocks]
         except Exception as e:
-            status_code, error = _web_tool_failure(e)
-            _log_web_tool_failure("request", status_code, state.rid, e)
-            return self._error_response(
-                status_code=status_code,
-                error_type=error.type,
-                message=error.message,
-                exception_name=type(e).__name__,
-            )
-
-        if state.error_response is not None:
-            return self._convert_openai_error_response(state.error_response)
+            return self._web_tool_error_response(e, rid=chat_request.rid)
 
         anthropic_response = AnthropicMessagesResponse(
             # Anthropic requires one block, which an empty completion has not.
@@ -1616,98 +1649,33 @@ class AnthropicServing:
         raw_request: Request,
     ) -> Union[StreamingResponse, JSONResponse]:
         state = _WebToolState(model=anthropic_request.model)
-        stream = self._web_tool_sse(chat_request, raw_request, state=state)
+        frames = _web_tool_sse(
+            self._web_tool_blocks(chat_request, raw_request, state=state),
+            state=state,
+            rid=chat_request.rid,
+        )
         try:
-            # message_start waits for the first turn, so a failure before it
-            # is still an HTTP error rather than an SSE error body.
-            first_frame = await stream.__anext__()
-        except _EarlyStreamError as e:
-            await stream.aclose()
-            return self._error_response(
-                status_code=e.status_code,
-                error_type=e.error.type,
-                message=e.error.message,
-            )
+            first_frame = await frames.__anext__()
+        except Exception as e:
+            return self._web_tool_error_response(e, rid=chat_request.rid)
 
-        async def frames() -> AsyncGenerator[str, None]:
+        async def stream() -> AsyncGenerator[str, None]:
             try:
                 yield first_frame
-                async for frame in stream:
+                async for frame in frames:
                     yield frame
             finally:
-                await stream.aclose()
+                await frames.aclose()
 
-        return ClosingStreamingResponse(frames(), media_type="text/event-stream")
+        return _ClosingStreamingResponse(stream(), media_type="text/event-stream")
 
-    async def _web_tool_sse(
-        self,
-        chat_request: ChatCompletionRequest,
-        raw_request: Request,
-        *,
-        state: _WebToolState,
-    ) -> AsyncGenerator[str, None]:
-        """Stream the web tool loop's blocks as Anthropic SSE events."""
-        message_id = f"msg_{uuid.uuid4().hex}"
-        block_index = 0
-        started = False
-
-        def emit(event: AnthropicStreamEvent) -> str:
-            return _wrap_sse_event(event.model_dump_json(exclude_none=True), event.type)
-
-        def message_start_frames() -> list[str]:
-            nonlocal started
-            if started:
-                return []
-            started = True
-            return [
-                emit(
-                    MessageStartEvent(
-                        message=AnthropicMessagesResponse(
-                            id=message_id,
-                            content=[],
-                            model=state.model,
-                            usage=state.usage(include_input=True),
-                        )
-                    )
-                )
-            ]
-
-        try:
-            async for block in self._web_tool_blocks(
-                chat_request, raw_request, state=state
-            ):
-                for frame in message_start_frames():
-                    yield frame
-                for event in _block_events(block_index, block):
-                    yield emit(event)
-                block_index += 1
-        except Exception as e:
-            status_code, error = _web_tool_failure(e)
-            _log_web_tool_failure("stream", status_code, state.rid, e)
-            if not started:
-                raise _EarlyStreamError(status_code, error) from e
-            yield emit(ErrorEvent(error=error))
-            yield emit(MessageStopEvent())
-            return
-
-        if state.error_response is not None:
-            status_code, error = _anthropic_error_parts(state.error_response)
-            if not started:
-                raise _EarlyStreamError(status_code, error)
-            yield emit(ErrorEvent(error=error))
-            yield emit(MessageStopEvent())
-            return
-
-        for frame in message_start_frames():
-            yield frame
-        yield emit(
-            MessageDeltaEvent(
-                delta=AnthropicMessageEndDelta(stop_reason=state.stop_reason),
-                # message_start already reported the input tokens.
-                usage=state.usage(include_input=False),
-            )
+    def _web_tool_error_response(
+        self, exc: Exception, *, rid: Optional[str]
+    ) -> JSONResponse:
+        status_code, error = _web_tool_failure(exc, rid=rid)
+        return self._error_response(
+            status_code=status_code, error_type=error.type, message=error.message
         )
-        yield emit(MessageStopEvent())
 
     async def _handle_streaming(
         self,

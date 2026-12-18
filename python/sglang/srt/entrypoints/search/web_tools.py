@@ -6,8 +6,9 @@ from __future__ import annotations
 import asyncio
 import ipaddress
 import logging
+import re
 import uuid
-from typing import TYPE_CHECKING, Any, Literal
+from typing import TYPE_CHECKING, Any, Callable, Literal
 from urllib.parse import urlparse
 
 import meteorjson
@@ -70,13 +71,11 @@ class WebToolConfig(msgspec.Struct, frozen=True, kw_only=True):
     # Responses ``max_tool_calls``; None takes the server-wide cap, and 0
     # allows no built-in call at all.
     max_tool_calls: int | None = None
-    # Anthropic caps each tool on its own; None leaves that tool bounded only
-    # by the per-request cap above.
+    # Anthropic ``max_uses``: one cap per tool, under the request's cap.
     max_search_uses: int | None = None
     max_fetch_uses: int | None = None
-    # Anthropic ``max_content_tokens``, already converted to characters: a
-    # fetched page is truncated before the model reads it, never tokenized.
-    max_fetch_chars: int | None = None
+    # Anthropic ``max_content_tokens`` may only lower this page-text cap.
+    max_fetch_chars: int = MAX_FETCH_CHARS
 
     @property
     def max_calls(self) -> int:
@@ -86,22 +85,12 @@ class WebToolConfig(msgspec.Struct, frozen=True, kw_only=True):
             return server_cap
         return min(max(0, self.max_tool_calls), server_cap)
 
-    @property
-    def fetch_char_limit(self) -> int:
-        """Likewise for page text: the server's ceiling is the hard bound."""
-        if self.max_fetch_chars is None:
-            return MAX_FETCH_CHARS
-        return max(1, min(self.max_fetch_chars, MAX_FETCH_CHARS))
-
     def allowed_domains_for(self, kind: Literal["search", "fetch"]) -> list[str] | None:
         """A fetch takes its own allowlist only when the request set one; a
         config that names just ``allowed_domains`` still restricts both tools."""
         if kind == "fetch" and self.fetch_allowed_domains is not None:
             return self.fetch_allowed_domains
         return self.allowed_domains
-
-    def max_uses_for(self, kind: Literal["search", "fetch"]) -> int | None:
-        return self.max_search_uses if kind == "search" else self.max_fetch_uses
 
     @property
     def enabled_kinds(self) -> tuple[Literal["search", "fetch"], ...]:
@@ -130,17 +119,17 @@ class WebToolBudget(msgspec.Struct):
     search_used: int = 0
     fetch_used: int = 0
 
-    def used(self, kind: Literal["search", "fetch"]) -> int:
-        return self.search_used if kind == "search" else self.fetch_used
-
     def limit_error(
         self, config: WebToolConfig, kind: Literal["search", "fetch"]
     ) -> str | None:
         """Why this call cannot run: the request's cap, then the tool's own."""
         if self.total_used >= config.max_calls:
             return f"Maximum web tool call limit ({config.max_calls}) exceeded."
-        limit = config.max_uses_for(kind)
-        if limit is not None and self.used(kind) >= limit:
+        if kind == "search":
+            limit, used = config.max_search_uses, self.search_used
+        else:
+            limit, used = config.max_fetch_uses, self.fetch_used
+        if limit is not None and used >= limit:
             return f"Maximum web_{kind} call limit ({limit}) exceeded."
         return None
 
@@ -165,8 +154,7 @@ class WebToolExecution(msgspec.Struct, frozen=True, kw_only=True):
     formatted_output: str
     results: list[dict[str, Any]] = []
     error: str | None = None
-    # Anthropic's web tool result blocks report a code, not a message; a
-    # fetch-only code is only ever set on a fetch.
+    # Anthropic's result blocks report a code, not a message.
     error_code: str | None = None
 
 
@@ -176,13 +164,12 @@ class WebToolSession(msgspec.Struct, frozen=True, kw_only=True):
     config: WebToolConfig
     user_tools: list[Tool]
     builtin_tools: list[Tool]
+    # Every tool the caller can answer, message-scoped ones included, while
+    # ``user_tools`` holds only the top-level ones the prompt renders itself.
+    client_tool_names: set[str]
     # internal turns always ask for usage; the caller may not have
     client_include_usage: bool
     continuous_usage_stats: bool = False
-
-    @property
-    def client_tool_names(self) -> set[str]:
-        return {tool.function.name for tool in self.user_tools}
 
 
 def _pick_non_colliding_name(preferred: str, taken_names: set[str]) -> str:
@@ -341,8 +328,7 @@ def extract_anthropic_web_tool_config(
     existing_names: set[str],
 ) -> WebToolConfig | None:
     """Build a WebToolConfig from Anthropic Messages ``tools``, or None if it
-    declares neither web tool. Each tool is enabled only where the request
-    declares it: ``web_search`` alone leaves page fetching undeclared."""
+    declares neither web tool; ``web_search`` alone never fetches a page."""
     search: AnthropicWebSearchTool | None = None
     fetch: AnthropicWebFetchTool | None = None
     for tool in tools:
@@ -354,8 +340,7 @@ def extract_anthropic_web_tool_config(
         return None
 
     declared = [tool for tool in (search, fetch) if tool is not None]
-    # Each tool's own cap is enforced per tool; together they also cap the
-    # request, and a tool without one leaves that to the server's cap.
+    # an uncapped tool leaves the request to the server's cap
     max_uses = [tool.max_uses for tool in declared]
     blocked = [
         domain for tool in declared for domain in (tool.blocked_domains or []) if domain
@@ -371,19 +356,18 @@ def extract_anthropic_web_tool_config(
         search_tool_name=search_name,
         fetch_tool_name=fetch_name,
         allowed_domains=(search.allowed_domains if search else None) or None,
-        # A fetch declared without an allowlist of its own stays inside the
-        # one the search tool set, never wider than the request asked for.
+        # a fetch without its own allowlist stays inside the search one
         fetch_allowed_domains=(fetch.allowed_domains if fetch else None) or None,
         blocked_domains=list(dict.fromkeys(blocked)) or None,
         location=search.user_location if search else None,
         max_tool_calls=None if None in max_uses else sum(max_uses),
         max_search_uses=search.max_uses if search else None,
         max_fetch_uses=fetch.max_uses if fetch else None,
-        # Anthropic counts tokens, the fetch truncates characters: ~4 each.
+        # the fetch truncates characters, ~4 per Anthropic token
         max_fetch_chars=(
-            fetch.max_content_tokens * 4
+            min(fetch.max_content_tokens * 4, MAX_FETCH_CHARS)
             if fetch is not None and fetch.max_content_tokens is not None
-            else None
+            else MAX_FETCH_CHARS
         ),
     )
 
@@ -432,15 +416,6 @@ def build_builtin_chat_tools(config: WebToolConfig) -> list[Tool]:
     return tools
 
 
-def web_turn_asked_for_tools(finish_reason: str | None) -> bool:
-    """Whether a turn ended by asking for the tool calls it emitted.
-
-    An aborted or truncated turn can carry a complete-looking call the model
-    never committed to, so its built-in calls are suppressed instead of run.
-    """
-    return finish_reason in ("tool_calls", "stop")
-
-
 def split_web_tool_calls(
     config: WebToolConfig,
     tool_calls: list[ToolCall],
@@ -463,18 +438,44 @@ class WebToolCallStreamFilter:
     accumulates can no longer grow into a built-in one. Frames are released in
     source order, and the caller's own calls are renumbered from 0 over the
     built-in ones removed between them.
+
+    ``visible_call_id(position, name)`` renames a released call whose id counts
+    the hidden ones, as the Kimi-K2 ``functions.<name>:<idx>`` ids do.
     """
 
-    def __init__(self, config: WebToolConfig, client_tool_names: set[str]):
+    def __init__(
+        self,
+        config: WebToolConfig,
+        client_tool_names: set[str],
+        *,
+        visible_call_id: Callable[[int, str], str] | None = None,
+    ):
         self._config = config
         self._client_tool_names = client_tool_names
+        self._visible_call_id = visible_call_id
         self._calls: dict[int, dict[str, Any]] = {}
         self._held_frames: dict[int, list[dict[str, Any]]] = {}
+        self._held_internal: dict[int, list[dict[str, Any]]] = {}
         self._is_builtin: dict[int, bool] = {}
         self._client_indices: dict[int, int] = {}
 
-    def feed(self, tool_call_deltas: list[dict[str, Any]]) -> list[dict[str, Any]]:
-        """Accumulate one chunk's deltas, returning the client-visible frames."""
+    def feed(
+        self,
+        tool_call_deltas: list[dict[str, Any]],
+        *,
+        internal_content: list[dict[str, Any]] | None = None,
+    ) -> tuple[list[dict[str, Any]], list[dict[str, Any]] | None]:
+        """Accumulate one chunk's deltas, returning the client-visible frames.
+
+        ``internal_content`` is the chunk's token provenance, which travels
+        with the deltas it describes: a held-back opening carries it until the
+        call it opened is released, and a hidden call takes it out of sight.
+        """
+        if internal_content and tool_call_deltas:
+            # One chunk opens at most one call, so its tokens belong to the
+            # first delta it carries.
+            first_index = tool_call_deltas[0].get("index", 0)
+            self._held_internal.setdefault(first_index, []).extend(internal_content)
         for delta in tool_call_deltas:
             index = delta.get("index", 0)
             call = self._calls.setdefault(
@@ -498,7 +499,7 @@ class WebToolCallStreamFilter:
                 )
         return self._release()
 
-    def flush(self) -> list[dict[str, Any]]:
+    def flush(self) -> tuple[list[dict[str, Any]], list[dict[str, Any]] | None]:
         """Release calls no argument delta ever closed.
 
         An undeclared name that is still a prefix of a built-in one is an
@@ -532,20 +533,43 @@ class WebToolCallStreamFilter:
     def has_client_calls(self) -> bool:
         return any(not builtin for builtin in self._is_builtin.values())
 
-    def _release(self) -> list[dict[str, Any]]:
+    def _release(self) -> tuple[list[dict[str, Any]], list[dict[str, Any]] | None]:
         visible: list[dict[str, Any]] = []
+        internal: list[dict[str, Any]] = []
         for index in sorted(self._calls):
             if index not in self._is_builtin:
                 break
             held = self._held_frames.pop(index, [])
+            held_internal = self._held_internal.pop(index, [])
             if not self._is_builtin[index]:
                 visible.extend(self._renumber(index, delta) for delta in held)
-        return visible
+                internal.extend(held_internal)
+        return visible, internal or None
 
     def _renumber(self, index: int, delta: dict[str, Any]) -> dict[str, Any]:
         if index not in self._client_indices:
             self._client_indices[index] = len(self._client_indices)
-        return {**delta, "index": self._client_indices[index]}
+        position = self._client_indices[index]
+        renumbered = {**delta, "index": position}
+        if delta.get("id") and self._visible_call_id is not None:
+            renumbered["id"] = self._visible_call_id(
+                position, self._calls[index]["name"]
+            )
+        return renumbered
+
+
+def _replayable_arguments(raw_arguments: str) -> str:
+    """``raw_arguments`` if a chat template can render it, else an empty object.
+
+    A model may emit arguments that are not a JSON object, and the template
+    renderers reject those; replaying them would fail the next turn instead of
+    letting the model recover from the tool error it is about to read.
+    """
+    try:
+        parse_tool_arguments(raw_arguments)
+    except Exception:
+        return "{}"
+    return raw_arguments or "{}"
 
 
 def append_web_tool_turn(
@@ -556,17 +580,24 @@ def append_web_tool_turn(
     builtin_calls: list[tuple[str, str, str]],
     executions: list[WebToolExecution],
 ) -> None:
-    """Append the assistant + tool messages the next turn renders."""
+    """Append the assistant + tool messages the next turn renders.
+
+    ``reasoning_content`` is replayed as given: an empty string is what a
+    preserved-reasoning template (Kimi-K2) requires, and None is what every
+    other parser reports.
+    """
     messages.append(
         ChatCompletionMessageGenericParam(
             role="assistant",
             content=content or None,
-            reasoning_content=reasoning_content or None,
+            reasoning_content=reasoning_content,
             tool_calls=[
                 ToolCall(
                     id=call_id,
                     type="function",
-                    function=FunctionResponse(name=name, arguments=arguments),
+                    function=FunctionResponse(
+                        name=name, arguments=_replayable_arguments(arguments)
+                    ),
                 )
                 for call_id, name, arguments in builtin_calls
             ],
@@ -752,7 +783,7 @@ async def _execute_fetch(
             "url_not_accessible",
         )
     if page.get("text"):
-        page["text"] = _truncate(str(page["text"]), config.fetch_char_limit)
+        page["text"] = _truncate(str(page["text"]), config.max_fetch_chars)
     return WebToolExecution(
         call_id=call_id,
         formatted_output=_format_fetch_output(url, page),
@@ -814,22 +845,54 @@ async def execute_web_tool_calls(
     return [execution for execution in results if execution is not None]
 
 
-def build_url_citations(executions: list[WebToolExecution]) -> list[dict[str, Any]]:
-    """Build OpenAI Chat Completions ``url_citation`` annotations from executions."""
-    seen: set[str] = set()
-    citations: list[dict[str, Any]] = []
+def build_url_citations(
+    executions: list[WebToolExecution], answer: str
+) -> list[dict[str, Any]]:
+    """``url_citation`` annotations for the sources ``answer`` quotes by URL.
+
+    An annotation names the span of the answer it belongs to, so a source the
+    answer never spells out cannot become one: every result a search returned
+    would otherwise be reported as a citation of text that never cites it.
+    """
+    titles: dict[str, str] = {}
     for execution in executions:
         if execution.error:
             continue
         for item in execution.results:
             url = item.get("final_url") or item.get("url")
-            if not url or url in seen:
-                continue
-            seen.add(url)
-            citations.append(
-                {
-                    "type": "url_citation",
-                    "url_citation": {"url": url, "title": item.get("title") or url},
-                }
-            )
-    return citations
+            if url and url not in titles:
+                titles[url] = item.get("title") or url
+    spans = _answer_url_spans(answer)
+    citations = [
+        {
+            "type": "url_citation",
+            "url_citation": {
+                "url": url,
+                "title": title,
+                "start_index": span[0],
+                "end_index": span[1],
+            },
+        }
+        for url, title in titles.items()
+        if (span := spans.get(url)) is not None
+    ]
+    return sorted(citations, key=lambda c: c["url_citation"]["start_index"])
+
+
+# A URL as an answer writes one: markdown brackets, quotes and the parentheses
+# around a link end it, while a pair balanced inside the URL stays part of it
+# (``/report(2)``, Wikipedia's ``(disambiguation)``), so a result is cited by
+# its whole URL and not as the prefix of a deeper page the answer links instead.
+_URL_CHAR = r"[^\s<>\"'`\[\]()\\{}]"
+_ANSWER_URL = re.compile(rf"https?://(?:{_URL_CHAR}|\({_URL_CHAR}*\))+")
+_URL_SENTENCE_PUNCTUATION = ".,;:!?"
+
+
+def _answer_url_spans(answer: str) -> dict[str, tuple[int, int]]:
+    """Where ``answer`` first spells out each complete URL it names."""
+    spans: dict[str, tuple[int, int]] = {}
+    for match in _ANSWER_URL.finditer(answer):
+        url = match.group().rstrip(_URL_SENTENCE_PUNCTUATION)
+        if url and url not in spans:
+            spans[url] = (match.start(), match.start() + len(url))
+    return spans
