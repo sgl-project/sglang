@@ -22,6 +22,7 @@ from sglang.srt.hardware_backend.npu.quantization.linear_utils import (
     create_unquantized_linear_weight,
     get_linear_bias_fp32,
     prepare_w8a8_int8_linear_weights,
+    process_npu_arch35_mxfp8_linear_weights,
 )
 from sglang.srt.utils.device import is_npu
 
@@ -337,6 +338,45 @@ class NPUMXFP8LinearMethod(_NPULinearMethodBase):
         # Restore original shape (replace last dim with output features)
         output_shape = list(input_shape[:-1]) + [output.shape[-1]]
         return output.reshape(output_shape)
+
+
+class NPUSerializedMXFP8LinearMethod(NPUMXFP8LinearMethod):
+    """Load E4M3 weights with UE8M0 scales stored as uint8 on arch35."""
+
+    def create_weights(
+        self,
+        layer: torch.nn.Module,
+        input_size_per_partition: int,
+        output_partition_sizes: List[int],
+        input_size: int,
+        output_size: int,
+        params_dtype: torch.dtype,
+        skip_block_quant_check: bool = False,
+        **extra_weight_attrs,
+    ):
+        from sglang.srt.layers.quantization.fp8 import Fp8LinearMethod
+
+        Fp8LinearMethod.create_fp8_weight_(
+            layer,
+            block_quant=True,
+            quant_config=self.quant_config,
+            use_mxfp8=True,
+            output_size_per_partition=sum(output_partition_sizes),
+            input_size_per_partition=input_size_per_partition,
+            output_partition_sizes=output_partition_sizes,
+            input_size=input_size,
+            output_size=output_size,
+            params_dtype=params_dtype,
+            weight_loader=extra_weight_attrs.get("weight_loader"),
+            is_checkpoint_fp8_serialized=True,
+            skip_block_quant_check=skip_block_quant_check,
+        )
+
+    def process_weights_after_loading(self, layer: torch.nn.Module) -> None:
+        process_npu_arch35_mxfp8_linear_weights(
+            layer, self.quant_config.weight_block_size, scale_fmt="ue8m0"
+        )
+        cache_linear_bias_fp32(layer)
 
 
 def npu_w8a8_mxfp8_linear(
