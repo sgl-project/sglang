@@ -2764,7 +2764,7 @@ class TestErgoServingBundle(CustomTestCase):
         cases = [(True, None, None, True), (False, None, None, False)]
         cases += [(True, "none", None, False), (True, "outlines", None, False)]
         cases += [(True, "none", True, True), (True, None, False, False)]
-        target = "sglang.srt.arg_groups.model_overrides.ergo.get_tokenizer"
+        target = "sglang.srt.hf_transformers.tokenizer.get_tokenizer"
         ks = "reasoning_parser tool_call_parser default_chat_template_kwargs "
         ks += "grammar_backend enable_strict_thinking moe_runner_backend "
         ks += "moe_a2a_backend speculative_draft_kv_cache_dtype"
@@ -2797,7 +2797,7 @@ class TestErgoRocmGuards(CustomTestCase):
         hf_config = SimpleNamespace(
             quantization_config={"quant_method": ckpt_quant}, torch_dtype=ckpt_dtype
         )
-        target = "sglang.srt.arg_groups.model_overrides.ergo.get_tokenizer"
+        target = "sglang.srt.hf_transformers.tokenizer.get_tokenizer"
         with patch(target, return_value=SimpleNamespace(control_protocol=None)):
             sa = ServerArgs(model_path="dummy", **server_args)
             sa.resolve_once()

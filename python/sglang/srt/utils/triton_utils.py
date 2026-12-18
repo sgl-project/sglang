@@ -21,8 +21,8 @@ import logging
 
 import triton
 
+from sglang.srt import platforms
 from sglang.srt.environ import envs
-from sglang.srt.platforms import current_platform
 from sglang.srt.utils.device import is_cuda
 
 logger = logging.getLogger(__name__)
@@ -36,7 +36,7 @@ __all__ = [
 
 
 def support_triton(backend: str) -> bool:
-    return current_platform.capabilities.supports_triton and backend not in [
+    return platforms.current_platform.capabilities.supports_triton and backend not in [
         "torch_native",
         "intel_amx",
     ]
