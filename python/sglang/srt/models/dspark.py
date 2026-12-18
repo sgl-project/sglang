@@ -1253,8 +1253,8 @@ class DSparkDraftMixin:
 class DSparkDraftModel(DSparkDraftMixin, DFlashDraftModel):
     @property
     def supports_vocab_parallel_draft_logits(self) -> bool:
-        # ROCm TP parity was run on DSparkDraftModel checkpoints only;
-        # a subclass opts in after its own TP parity run.
+        # DSparkDraftModel is the only architecture evaluated end-to-end with the
+        # ROCm shard; a subclass opts in after its own evaluation.
         return is_hip() and type(self) is DSparkDraftModel
 
     def prune_to_ctx_kv_injection(self) -> None:
