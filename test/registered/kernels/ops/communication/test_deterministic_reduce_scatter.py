@@ -10,8 +10,8 @@ import pytest
 import torch
 import torch.distributed as dist
 
+from sglang.srt.arg_groups.attention_hook import deterministic_nccl_nchannels
 from sglang.srt.distributed import parallel_state as ps
-from sglang.srt.environ import envs
 from sglang.test.ci.ci_register import register_cuda_ci
 from sglang.test.kernels.utils import multigpu_pytest_main
 from sglang.test.test_utils import publish_build_topology
@@ -27,7 +27,7 @@ def group():
     # Match --enable-deterministic-inference's CUDA collective settings.
     os.environ["SGLANG_ENABLE_DETERMINISTIC_INFERENCE"] = "1"
     os.environ["NCCL_ALGO"] = "allreduce:tree"
-    nchannels = str(envs.SGLANG_DETERMINISTIC_NCCL_NCHANNELS.get())
+    nchannels = str(deterministic_nccl_nchannels(world_size))
     os.environ["NCCL_MIN_NCHANNELS"] = nchannels
     os.environ["NCCL_MAX_NCHANNELS"] = nchannels
     torch.cuda.set_device(local_rank)

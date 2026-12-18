@@ -715,8 +715,9 @@ def deterministic_nccl_nchannels(tp_size: int) -> int:
     addition order and different bits. One channel keeps the tree fixed for every
     size, which is what deterministic inference promises. Two ranks cannot show
     the difference (a sum of two values is the same in either order), so they keep
-    the multi-channel default and its throughput. An explicit
-    SGLANG_DETERMINISTIC_NCCL_NCHANNELS always wins.
+    the multi-channel default and its throughput; tp_size is the largest reduce
+    group the server forms, so it also covers the smaller attention and expert
+    groups. An explicit SGLANG_DETERMINISTIC_NCCL_NCHANNELS always wins.
     """
     field = envs.SGLANG_DETERMINISTIC_NCCL_NCHANNELS
     if field.is_set():

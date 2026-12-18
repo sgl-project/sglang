@@ -71,7 +71,7 @@ The following table shows feature compatibility for deterministic inference on t
 
 ### Tensor parallelism
 
-At TP=2 the tensor-parallel all-reduce is a single pairwise sum, so the reduction order does not change the result and no extra setting is needed. At TP>2 the all-reduce is a tree, and NCCL splits the buffer across channels: with more than one channel, a token's addition order follows the message size and the row's offset in the buffer, so two batches that place the same token at different positions can return different bits.
+At TP=2 the tensor-parallel all-reduce is a single pairwise sum, so the reduction order does not change the result and no extra setting is needed. At TP>2 the all-reduce runs over NCCL tree channels, and with more than one channel a token's addition order follows the message size and the row's offset in the buffer, so two batches that place the same token at different positions can return different bits.
 
 Deterministic inference pins the channel count to one when TP>2 and keeps the multi-channel default at TP=2. One channel costs all-reduce throughput; set `SGLANG_DETERMINISTIC_NCCL_NCHANNELS` to override the pinned count. A value above 1 restores throughput, but results are then reproducible for a fixed batch shape only, not batch-invariant.
 
