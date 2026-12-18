@@ -55,9 +55,14 @@ def maybe_enable_silu_fp4_quant_fusion(mlp: torch.nn.Module) -> None:
     if mlp.down_proj.input_size_per_partition % 64 != 0:
         return
     try:
-        from flashinfer import silu_and_mul_scaled_nvfp4_experts_quantize  # noqa: F401
+        from flashinfer.quantization import silu_and_mul_nvfp4_quantize  # noqa: F401
     except ImportError:
-        return
+        try:
+            from flashinfer import (  # noqa: F401
+                silu_and_mul_scaled_nvfp4_experts_quantize,
+            )
+        except ImportError:
+            return
     mlp._enable_silu_fp4_quant_fusion = True
     mlp.down_proj._accepts_prequantized_fp4 = True
     print_info_once("Enabled fused SiLU+mul+FP4-quant for dense MLP down_proj input.")
@@ -80,8 +85,6 @@ def can_run_silu_fp4_quant_fusion(
 def silu_and_mul_fp4_quant(
     mlp: torch.nn.Module, gate_up: torch.Tensor
 ) -> Tuple[torch.Tensor, torch.Tensor]:
-    from flashinfer import silu_and_mul_scaled_nvfp4_experts_quantize
-
     from sglang.srt.layers.quantization.compressed_tensors.schemes import (
         CompressedTensorsW4A4Fp4,
     )
@@ -94,6 +97,14 @@ def silu_and_mul_fp4_quant(
         else:
             scale = down.input_scale_inv
         mlp._down_input_scale_inv_1d = scale.reshape(1)
+    try:
+        from flashinfer.quantization import silu_and_mul_nvfp4_quantize
+    except ImportError:
+        silu_and_mul_nvfp4_quantize = None
+    if silu_and_mul_nvfp4_quantize is not None:
+        return silu_and_mul_nvfp4_quantize(gate_up, mlp._down_input_scale_inv_1d)
+    from flashinfer import silu_and_mul_scaled_nvfp4_experts_quantize
+
     num_tokens = gate_up.shape[0]
     masked_m = mlp._masked_m_cache.get(num_tokens)
     if masked_m is None:
