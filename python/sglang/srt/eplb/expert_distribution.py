@@ -155,10 +155,6 @@ class ExpertDistributionRecorder(ABC):
         yield
 
     @contextmanager
-    def with_debug_name(self, debug_name):
-        yield
-
-    @contextmanager
     def disable_this_region(self):
         yield
 
@@ -189,6 +185,9 @@ class ExpertDistributionRecorder(ABC):
     def on_deepep_dispatch_low_latency(
         self, local_physical_count_of_layer: torch.Tensor
     ):
+        pass
+
+    def adopt_single_pass_gatherers(self, previous: ExpertDistributionRecorder):
         pass
 
     def start_record(self):
@@ -241,11 +240,21 @@ class _ExpertDistributionRecorderReal(ExpertDistributionRecorder):
             )
             self.start_record()
 
+    def adopt_single_pass_gatherers(self, previous: ExpertDistributionRecorder):
+        """Take over ``previous``'s gatherers, which a kept decode graph writes.
+        Shrink only: a grow recaptures and needs gatherers at its own width."""
+        if not isinstance(previous, _ExpertDistributionRecorderReal):
+            return
+        kept = previous._single_pass_gatherers
+        assert kept.keys() == self._single_pass_gatherers.keys(), (
+            f"{sorted(kept)} != {sorted(self._single_pass_gatherers)}"
+        )
+        for gatherer in kept.values():
+            gatherer.reset()
+        self._single_pass_gatherers = kept
+
     def with_current_layer(self, layer_idx):
         return self._current_layer_idx.with_value(layer_idx)
-
-    def with_debug_name(self, debug_name):
-        return self._current_debug_name.with_value(debug_name)
 
     @contextmanager
     def with_forward_pass(self, forward_pass_id: int, forward_batch: ForwardBatch):
@@ -627,7 +636,10 @@ class _LayerBasedGpuSinglePassGatherer(_SinglePassGatherer):
 
     def collect(self) -> Dict:
         if self._enable_global_physical_experts:
-            global_physical_count = self._data
+            # Wider than the live width after a shrink that kept these gatherers.
+            global_physical_count = self._data[
+                :, : self._expert_location_metadata.num_physical_experts
+            ]
         else:
             # Can optimize if bottleneck
             global_physical_count = _convert_local_to_global_physical_count(
