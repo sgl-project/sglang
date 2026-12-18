@@ -60,23 +60,6 @@ def _indices(p, device):
     return indices.split((len(p.src), len(p.dst), len(p.incoming)))
 
 
-def _run_layer(tensors, old, new, rank, ppn):
-    from sglang.kernels.ops.moe.eplb_copy_rows import eplb_copy_rows
-
-    capacity = tensors[0].size(0)
-    p = plan(old, new, rank, capacity, ppn)
-    rows = _storage_rows(tensors)
-    width = sum(t.shape[1] for t in rows)
-    device = tensors[0].device
-    send = torch.empty((len(p.src), width), dtype=torch.int32, device=device)
-    recv = torch.empty((sum(p.recv_counts), width), dtype=torch.int32, device=device)
-    src, dst, back = _indices(p, device)
-    eplb_copy_rows(rows, send, src, src, install=False)
-    for request in _exchange(p, rank, send, recv):
-        request.wait()
-    eplb_copy_rows(rows, recv, dst, back, install=True)
-
-
 def _exchange(p, rank, send, recv):
     ops = []
     a = b = 0
@@ -96,44 +79,38 @@ def _exchange(p, rank, send, recv):
     return dist.batch_isend_irecv(ops) if ops else []
 
 
-def _run_two_node(weights, old, new, layer_ids, rank, capacity, device):
-    """Pipeline peer-packed EP16 layers over the NCCL world communicator.
-
-    Each packed row contains all weights and scales. NCCL routes intra-node
-    segments over NVLink and can use GPUDirect RDMA for the remote segments.
-    Two buffer pairs let the next pack overlap the previous exchange.
-    """
+def _run_chunk(weights, old, new, layer_ids, rank, ppn, ready):
+    """Reserve staging for the entire chunk before installing any layer."""
     from sglang.kernels.ops.moe.eplb_copy_rows import eplb_copy_rows
 
     layers = [i for i in layer_ids if not torch.equal(old[i], new[i])]
     if not layers:
         return True
 
-    # One owner per expert bounds both directions by the local capacity.
-    # A replica may fan out to many destinations, so in that case retain
-    # the original exact-sized per-layer buffers.
     def permutation(layout):
         ordered = layout[layers].sort(dim=1).values
         return bool((ordered == torch.arange(layout.size(1))).all())
 
-    if not (permutation(old) and permutation(new)):
-        for i in layers:
-            _run_layer(weights[i], old[i].tolist(), new[i].tolist(), rank, 8)
-        return True
-
+    capacity = weights[layers[0]][0].size(0)
+    world = old.size(1) // capacity
+    # Only pipeline EP16 permutations. Replica fan-out can require more
+    # send rows than local slots, so size staging from the actual plans.
+    pipeline = world == 16 and len(layers) > 1 and permutation(old) and permutation(new)
+    depth = 2 if pipeline else 1
+    plans = [
+        plan(old[i].tolist(), new[i].tolist(), rank, capacity, ppn) for i in layers
+    ]
+    max_rows = max(len(p.src) + sum(p.recv_counts) for p in plans)
     width = sum(t.size(1) for t in _storage_rows(weights[layers[0]]))
-    depth = min(2, len(layers))
-    # Allocate before touching live weights. A rank with insufficient headroom
-    # must take the same fallback as its peers, even if its local shape differs.
-    failed = torch.zeros(1, dtype=torch.int32, device=device)
     try:
         workspace = torch.empty(
-            (depth, 2 * capacity, width), dtype=torch.int32, device=device
+            (depth, max_rows, width), dtype=torch.int32, device=ready.device
         )
+        indices = [_indices(p, ready.device) for p in plans]
     except torch.cuda.OutOfMemoryError:
-        failed.fill_(1)
-    dist.all_reduce(failed, op=dist.ReduceOp.MAX)
-    if failed.item():
+        ready.zero_()
+    dist.all_reduce(ready, op=dist.ReduceOp.MIN)
+    if not ready.item():
         return False
 
     def install(requests, rows, recv, dst, back):
@@ -143,20 +120,23 @@ def _run_two_node(weights, old, new, layer_ids, rank, capacity, device):
 
     pending = None
     for idx, layer in enumerate(layers):
-        p = plan(old[layer].tolist(), new[layer].tolist(), rank, capacity, 8)
+        p = plans[idx]
         rows = _storage_rows(weights[layer])
         buf = workspace[idx % depth]
         send = buf[: len(p.src)]
-        recv = buf[capacity : capacity + sum(p.recv_counts)]
-        src, dst, back = _indices(p, device)
+        recv = buf[len(p.src) : len(p.src) + sum(p.recv_counts)]
+        src, dst, back = indices[idx]
         eplb_copy_rows(rows, send, src, src, install=False)
         work = _exchange(p, rank, send, recv)
-        # Waiting on the current stream before slot reuse orders both the
-        # install and the next pack without a host synchronization per layer.
+        if not pipeline:
+            install(work, rows, recv, dst, back)
+            continue
+        # The second buffer lets the next pack overlap the previous exchange.
         if pending is not None:
             install(*pending)
         pending = work, rows, recv, dst, back
-    install(*pending)
+    if pending is not None:
+        install(*pending)
     return True
 
 
@@ -214,20 +194,12 @@ def try_fused_transfer(
         raise RuntimeError("Ranks disagree on the expert migration layout")
     if not all(active and signature == wire for active, _, signature in rows):
         return False
-    if world == 16:
-        if not _run_two_node(weights, old, new, layer_ids, rank, capacity, device):
-            return False
-    else:
-        for layer in layer_ids:
-            _run_layer(
-                weights[layer],
-                old[layer].tolist(),
-                new[layer].tolist(),
-                rank,
-                world // nnodes,
-            )
+    # Reuse the eligibility bit so neither vote needs a fresh CUDA allocation.
+    ready = local[:1]
+    if not _run_chunk(weights, old, new, layer_ids, rank, world // nnodes, ready):
+        return False
     if rank == 0:
         logger.info("EPLB fused transfer for %d layers", len(layer_ids))
     # Order the caller's metadata update after all ranks installed the weights.
-    dist.all_reduce(torch.ones(1, device=device))
+    dist.all_reduce(ready)
     return True

@@ -116,7 +116,9 @@ class TestFusedTransfer(CustomTestCase):
             patch("sglang.kernels.ops.moe.eplb_copy_rows.eplb_copy_rows", copy),
         ):
             self.assertTrue(
-                fused_transfer._run_two_node(weights, old, new, range(5), 0, 2, "cpu")
+                fused_transfer._run_chunk(
+                    weights, old, new, range(5), 0, 8, torch.ones(1)
+                )
             )
         self.assertEqual(
             events,
@@ -132,16 +134,58 @@ class TestFusedTransfer(CustomTestCase):
             patch.object(
                 fused_transfer.dist,
                 "all_reduce",
-                side_effect=lambda flag, op: flag.fill_(1),
+                side_effect=lambda ready, op: ready.zero_(),
             ),
+            patch.object(fused_transfer, "_indices", return_value=(None,) * 3),
             patch.object(fused_transfer, "_exchange") as exchange,
         ):
             self.assertFalse(
-                fused_transfer._run_two_node(
-                    weights, old, old.flip(1), [0], 0, 2, "cpu"
+                fused_transfer._run_chunk(
+                    weights, old, old.flip(1), [0], 0, 8, torch.ones(1)
                 )
             )
             exchange.assert_not_called()
+
+    def test_larger_second_layer_oom_precedes_first_install(self):
+        # The first local swap needs two rows in each direction, the next four.
+        empty = torch.empty
+
+        def limited_empty(shape, **kwargs):
+            if shape[-2] >= 4:
+                raise torch.cuda.OutOfMemoryError
+            return empty(shape, **kwargs)
+
+        for world in (8, 16):
+            old = torch.arange(world * 4).repeat(2, 1)
+            if world == 16:
+                old[:, -1] = 0  # Exercise EP16 with replicas.
+            new = old.clone()
+            new[0, :2] = old[0, :2].flip(0)
+            new[1, :4] = old[1, :4].flip(0)
+            before = SimpleNamespace(
+                ep_size=world,
+                num_local_physical_experts=4,
+                physical_to_logical_map_cpu=old,
+            )
+            after = SimpleNamespace(ep_size=world, physical_to_logical_map_cpu=new)
+            weights = {i: [torch.zeros(4, 1024, dtype=torch.int32)] for i in range(2)}
+            with (
+                self.subTest(world=world),
+                _mock_nccl(world, lambda out, local: out.copy_(local.repeat(world))),
+                patch.object(torch, "empty", side_effect=limited_empty),
+                patch.object(fused_transfer, "_indices", return_value=(None,) * 3),
+                patch.object(fused_transfer.dist, "all_reduce") as vote,
+                patch.object(fused_transfer, "_exchange") as exchange,
+                patch("sglang.kernels.ops.moe.eplb_copy_rows.eplb_copy_rows") as copy,
+            ):
+                self.assertFalse(
+                    fused_transfer.try_fused_transfer(
+                        weights, before, after, [0, 1], world // 8, 0
+                    )
+                )
+                vote.assert_called_once()
+                exchange.assert_not_called()
+                copy.assert_not_called()
 
     def test_dense_layout_and_fallback(self):
         matrix = torch.zeros((4, 32, 32), dtype=torch.int32)
@@ -204,7 +248,7 @@ class TestFusedTransfer(CustomTestCase):
 
         with (
             _mock_nccl(2, gather),
-            patch.object(fused_transfer, "_run_layer") as move,
+            patch.object(fused_transfer, "_run_chunk") as move,
         ):
             tensors = {0: [torch.zeros((4, 32, 32), dtype=torch.int32)]}
             for field in (0, 2):
