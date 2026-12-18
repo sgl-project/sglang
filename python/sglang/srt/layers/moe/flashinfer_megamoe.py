@@ -133,6 +133,23 @@ class FlashInferMegaMoeQuantInfo(MoeQuantInfo):
             self.mega_forward = forward_megamoe
 
 
+def _forward_megamoe_bucketed(mega: Any, tensors: Any) -> torch.Tensor:
+    # The row bucket must match on every EP rank; the DP token counts are global,
+    # so no per-call routing exchange (host sync) is needed and graphs can capture it.
+    from sglang.srt.layers.dp_attention import get_dp_global_num_tokens
+
+    counts = get_dp_global_num_tokens()
+    if counts is None:
+        raise RuntimeError(
+            "FlashInfer SM120 MegaMOE requires the DP-attention token counts "
+            "of the current step."
+        )
+    # The cake kernel takes int64 expert ids; -1 marks a padded row.
+    tensors.topk_ids = tensors.topk_ids.to(torch.int64)
+    mega.stage_inputs(tensors, compile_tokens_per_rank=max(counts, default=0))
+    return mega.compute_staged(output=None)
+
+
 def _resolve_max_tokens_per_rank() -> int:
     """Per-rank symmetric-buffer sizing for the mega kernel.
 
@@ -245,6 +262,8 @@ def _init_flashinfer_megamoe_layer_state(layer: FusedMoE) -> None:
     layer._flashinfer_megamoe_layer = None
     layer._flashinfer_megamoe_forward = None
     layer._flashinfer_megamoe_input_norm_const = None
+    layer._flashinfer_megamoe_cake_weights = None
+    layer._flashinfer_megamoe_mxfp4_weights = None
 
 
 def _get_or_init_flashinfer_megamoe_layer_state(layer: FusedMoE) -> Any:
@@ -257,9 +276,11 @@ def _ensure_flashinfer_megamoe_layer(
     layer: FusedMoE,
     *,
     megakernel_config: Any,
-    w13_scale: torch.Tensor,
-    w2_scale: torch.Tensor,
+    w13_scale: torch.Tensor | None = None,
+    w2_scale: torch.Tensor | None = None,
     with_decode_workspace: bool = False,
+    transformed_weights: Any = None,
+    bucketed_forward: bool = False,
 ) -> Any:
     mega = _get_or_init_flashinfer_megamoe_layer_state(layer)
     if mega is not None:
@@ -272,10 +293,11 @@ def _ensure_flashinfer_megamoe_layer(
         MoEEpMegaLayer,
     )
 
-    transformed_weights = (
-        (layer.w13_weight.data, w13_scale.data),
-        (layer.w2_weight.data, w2_scale.data),
-    )
+    if transformed_weights is None:
+        transformed_weights = (
+            (layer.w13_weight.data, w13_scale.data),
+            (layer.w2_weight.data, w2_scale.data),
+        )
     world_size, rank = _layer_ep_world_rank(layer)
 
     max_tokens_per_rank = _resolve_max_tokens_per_rank()
@@ -320,7 +342,11 @@ def _ensure_flashinfer_megamoe_layer(
         backend=backend,
     )
     layer._flashinfer_megamoe_layer = mega
-    if hasattr(megakernel_config, "knobs"):
+    if bucketed_forward:
+        # One workspace serves every bucket; startup tuning would build one
+        # compiled kernel and NCCL window set per profiled capacity.
+        layer._flashinfer_megamoe_forward = _forward_megamoe_bucketed
+    elif hasattr(megakernel_config, "knobs"):
         layer._flashinfer_megamoe_forward = MegaMoeTunedForward(
             bootstrap,
             fleet_params,
@@ -340,6 +366,29 @@ def ensure_fp4_moe_layer_for_flashinfer_megamoe(layer: FusedMoE) -> Any:
     mega = _get_or_init_flashinfer_megamoe_layer_state(layer)
     if mega is not None:
         return mega
+
+    if _uses_sm120_cake():
+        return _ensure_flashinfer_megamoe_layer(
+            layer,
+            megakernel_config=_sm120_cake_megamoe_config(layer),
+            transformed_weights=layer._flashinfer_megamoe_cake_weights,
+            bucketed_forward=True,
+        )
+
+    if layer._mega_moe_w4a4:
+        from flashinfer.moe_ep import Sm107_Mxfp4_Mxfp4_Bf16_Cutedsl_MegaMoeConfig
+
+        return _ensure_flashinfer_megamoe_layer(
+            layer,
+            megakernel_config=Sm107_Mxfp4_Mxfp4_Bf16_Cutedsl_MegaMoeConfig(
+                intermediate_size=layer.intermediate_size_per_partition,
+                top_k=layer.top_k,
+                gate_up_clamp=layer.moe_runner_config.swiglu_limit,
+            ),
+            # FlashInfer's own tensors; the layer's parameters are byte views
+            # of them (see _prepare_mxfp4_w4a4_weights).
+            transformed_weights=layer._flashinfer_megamoe_mxfp4_weights,
+        )
 
     from flashinfer.moe_ep import DeepGemmMegaMoeConfig
 
@@ -447,6 +496,72 @@ def ensure_mxfp8_moe_layer_for_flashinfer_megamoe(layer: FusedMoE) -> Any:
     )
 
 
+def _uses_sm120_cake() -> bool:
+    from sglang.srt.runtime_context import get_platform
+
+    return get_platform().is_sm120
+
+
+def _cake_swiglu_limit(swiglu_limit: float | None) -> int:
+    # The cake kernel compiles the clamp in as an integer; 0 = off.
+    if swiglu_limit is None:
+        return 0
+    if swiglu_limit != int(swiglu_limit):
+        raise ValueError(
+            "FlashInfer SM120 MegaMOE supports only an integral swiglu_limit, "
+            f"got {swiglu_limit}."
+        )
+    return int(swiglu_limit)
+
+
+def _sm120_cake_megamoe_config(layer: FusedMoE) -> Any:
+    from flashinfer.moe_ep import Sm120_Mxfp4_Mxfp8_Bf16_Cake_MegaMoeConfig
+
+    return Sm120_Mxfp4_Mxfp8_Bf16_Cake_MegaMoeConfig(
+        intermediate_size=layer.intermediate_size_per_partition,
+        top_k=layer.top_k,
+        swiglu_limit=_cake_swiglu_limit(layer.moe_runner_config.swiglu_limit),
+        transport_table=envs.SGLANG_FLASHINFER_MEGAMOE_SM120_TRANSPORT_TABLE.get(),
+    )
+
+
+def _prepare_sm120_cake_weights(layer: FusedMoE) -> None:
+    import dataclasses
+
+    from flashinfer.moe_ep import (
+        MoEWeightPack,
+        preprocess_sm120_mxfp4_mxfp8_cake_mega_weights,
+    )
+
+    from sglang.srt.layers.utils.common import copy_or_rebind_param
+
+    w13 = layer.w13_weight.data.view(torch.uint8)
+    w2 = layer.w2_weight.data.view(torch.uint8)
+    transformed = preprocess_sm120_mxfp4_mxfp8_cake_mega_weights(
+        MoEWeightPack(
+            w13=w13,
+            w2=w2,
+            # Checkpoint block scales are UE8M0 widened to float32: exact cast.
+            w13_scale=layer.w13_weight_scale_inv.data.to(torch.float8_e8m0fnu).view(
+                torch.uint8
+            ),
+            w2_scale=layer.w2_weight_scale_inv.data.to(torch.float8_e8m0fnu).view(
+                torch.uint8
+            ),
+        ),
+        hidden_size=layer.hidden_size,
+        intermediate_size=layer.intermediate_size_per_partition,
+    )
+    # FC1 is a gate/up row permutation of w13 and FC2 is w2 itself: write FC1
+    # back into w13 so the experts stay resident only once.
+    w13.copy_(transformed.w1_fp4)
+    copy_or_rebind_param(layer, "w13_weight_scale_inv", transformed.w1_sfb)
+    copy_or_rebind_param(layer, "w2_weight_scale_inv", transformed.w2_sfb)
+    layer._flashinfer_megamoe_cake_weights = dataclasses.replace(
+        transformed, w1_fp4=w13
+    )
+
+
 def prepare_fp4_moe_weights_for_flashinfer_megamoe(
     layer: FusedMoE,
 ) -> None:
@@ -454,7 +569,9 @@ def prepare_fp4_moe_weights_for_flashinfer_megamoe(
 
     SGLang loads FP4-packed expert weights plus raw block scales. FlashInfer's
     current moe_ep API owns backend-specific weight preprocessing, including
-    DeepGEMM scale layout transforms.
+    DeepGEMM scale layout transforms. With --enable-w4a4-mxfp4-megamoe the
+    layer runs FlashInfer's SM107 MXFP4 x MXFP4 kernel instead of DeepGEMM's
+    FP8 x FP4 one.
     """
     if (
         not layer.moe_runner_config.is_gated
@@ -462,6 +579,12 @@ def prepare_fp4_moe_weights_for_flashinfer_megamoe(
     ):
         raise ValueError("FlashInfer DeepGEMM MegaMOE only supports gated SiLU.")
     _init_flashinfer_megamoe_layer_state(layer)
+    if _uses_sm120_cake():
+        _prepare_sm120_cake_weights(layer)
+        return
+    if layer._mega_moe_w4a4:
+        _prepare_mxfp4_w4a4_weights(layer)
+        return
 
     from flashinfer.moe_ep import (
         MoEWeightPack,
@@ -485,6 +608,35 @@ def prepare_fp4_moe_weights_for_flashinfer_megamoe(
         w13_scale_name="w13_weight_scale_inv",
         w2_scale_name="w2_weight_scale_inv",
     )
+
+
+def _prepare_mxfp4_w4a4_weights(layer: FusedMoE) -> None:
+    from flashinfer.moe_ep import (
+        PrequantizedMoEWeights,
+        preprocess_sm107_mxfp4_mega_weights,
+    )
+
+    transformed = preprocess_sm107_mxfp4_mega_weights(
+        PrequantizedMoEWeights(
+            layer.w13_weight.data.view(torch.uint8),
+            layer.w2_weight.data.view(torch.uint8),
+            layer.w13_weight_scale_inv.data.to(torch.float8_e8m0fnu),
+            layer.w2_weight_scale_inv.data.to(torch.float8_e8m0fnu),
+        ),
+        intermediate_size=layer.intermediate_size_per_partition,
+        hidden_size=layer.hidden_size,
+    )
+    layer._flashinfer_megamoe_mxfp4_weights = transformed
+    # Undo FlashInfer's logical weight transpose for EPLB. Scales are already
+    # flat per expert. All four views share storage with the kernel.
+    (w13, s13), (w2, s2) = transformed
+    num_local = w13.shape[0]
+    layer.w13_weight.data = w13.transpose(1, 2).view(torch.uint8).view(num_local, -1)
+    layer.w2_weight.data = w2.transpose(1, 2).view(torch.uint8).view(num_local, -1)
+    layer.w13_weight_scale_inv.data = s13.view(torch.uint8)
+    layer.w2_weight_scale_inv.data = s2.view(torch.uint8)
+    if torch.cuda.is_available():
+        torch.cuda.empty_cache()
 
 
 def make_nvfp4_megamoe_weight_loader(
@@ -683,7 +835,7 @@ def run_flashinfer_megamoe(
     t = MoEEpTensors(
         hidden_states=x.to(torch.bfloat16),
         # FlashInfer's fused staging accepts the int32 router output and widens
-        # directly into its final int64 workspace buffer. Keep this path copy-free.
+        # directly into its final int64 workspace buffer (SM100). Keep this path copy-free.
         topk_ids=topk_ids,
         topk_weights=topk_weights.to(torch.float32),
         # Stage per-layer scales on every call so FlashInfer can share its

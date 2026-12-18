@@ -19,7 +19,7 @@ second table locks that MoE input x layout x CP decision.
 
 from sglang.test.ci.ci_register import register_cpu_ci
 
-register_cpu_ci(est_time=10, suite="base-a-test-cpu")
+register_cpu_ci(est_time=3, suite="base-a-test-cpu")
 
 import unittest
 from contextlib import contextmanager, nullcontext
@@ -81,6 +81,8 @@ class TestNumTokenNonPaddedLayoutTable(CustomTestCase):
         # dp0/dp2 get 10 tokens, dp1/dp3 get 20; all padded to 32.
         ("DP4.EP4", 1, False, 32, [10, 20, 10, 20], [[10], [20], [10], [20]]),
         ("TP2.DP2.SP2.EP2", 2, True, 32, [10, 20], [[10, 0], [16, 4]]),
+        # An uneven eager tail: tensor_split gives the first ranks a row more.
+        ("TP4.SP4.uneven", 4, True, 10, [9], [[3, 3, 2, 1]]),
     ]
 
     def test_layouts_match_expected_per_rank(self):
@@ -272,7 +274,9 @@ class TestRowBucketMoeBound(CustomTestCase):
                         self.assertFalse(has_forward_context())
                     return inputs
 
-                def record(body, rows, count, batch, start, free_before):
+                def record(
+                    body, rows, count, batch, start, free_before, output_key=None
+                ):
                     body()
                     return SimpleNamespace(
                         batch=(),
@@ -351,7 +355,9 @@ class TestRowBucketMoeBound(CustomTestCase):
                     )
                     return [(torch.arange(inputs[0].shape[0]) < bound).reshape(-1, 1)]
 
-                def record(body, rows, count, batch, start, free_before):
+                def record(
+                    body, rows, count, batch, start, free_before, output_key=None
+                ):
                     outputs = body()
 
                     def replay():
