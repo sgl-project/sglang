@@ -128,9 +128,29 @@ class Schedule(msgspec.Struct):
                 "hrrn",
                 "shortest-prefill-first",
                 "uniboost",
+                "liftoff",
             ],
         ),
     ] = "fcfs"
+    liftoff_profiled_prefill_tps: A[
+        float,
+        "Measured prefill tokens per second for estimating Liftoff group service times.",
+    ] = 45000.0
+    liftoff_group_order: A[
+        str,
+        Arg(
+            help="Order requests by uncached work or arrival before forming Liftoff groups.",
+            choices=["spf", "fcfs"],
+        ),
+    ] = "spf"
+    prefill_hard_max_wait_steps: A[
+        Optional[int],
+        "Promote a waiting Liftoff request after this many scheduler forward steps.",
+    ] = None
+    prefill_hard_max_wait_seconds: A[
+        Optional[float],
+        "Promote a waiting Liftoff request after this many seconds. Either wait threshold triggers promotion.",
+    ] = None
     shortest_prefill_aging_factor: A[
         float,
         "With --schedule-policy shortest-prefill-first, each prefill token processed while a request waits lowers its rank by this many tokens, bounding its wait to about its uncached length divided by the factor, in processed tokens. 0 disables aging.",

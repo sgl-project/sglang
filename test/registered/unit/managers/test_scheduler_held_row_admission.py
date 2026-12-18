@@ -151,6 +151,48 @@ class TestHeldRowAdmission(CustomTestCase):
         s.prefill_launched_reqs = KeyedReqList(ListKind.PREFILL_LAUNCHED)
         return s
 
+    def test_liftoff_rejection_keeps_slot_cleanup_and_full_batch_handling(self):
+        for reason in (AddReqResult.NO_TOKEN, AddReqResult.OTHER):
+            with self.subTest(reason=reason):
+                req = _Req(False, rid="selected", input_len=3)
+                req.session = None
+                req.kv.holds_mamba = True
+                req.kv.mamba_cow_src_index = 1
+                req.kv.mamba_needs_clear = True
+                adder = _Adder()
+                adder.add_one_req = Mock(return_value=reason)
+                adder.batch_is_full_after_rejection = Mock(return_value=True)
+                scheduler = self._scheduler([], req, [], lambda *args, **kwargs: adder)
+                move([req], scheduler.waiting_queue)
+                scheduler.dp_tp_group = None
+                scheduler.forward_ct = 10
+                scheduler.log_schedule_decisions = False
+                scheduler.is_mixed_chunk = True
+                scheduler.chunked_prefill_size = 4
+
+                def select(waiting, *args, liftoff_pass, **kwargs):
+                    self.assertEqual(liftoff_pass.token_budget, 2)
+                    liftoff_pass.selected = liftoff_pass.eligible = 1
+                    return list(waiting)
+
+                scheduler.schedule_planner.calc_priority = select
+                running = ScheduleBatch(reqs=[_Req(True, "r1"), _Req(True, "r2")])
+                with (
+                    get_context().override_server_args(
+                        schedule_policy="liftoff", pp_max_micro_batch_size=NUM_ROWS
+                    ),
+                    patch("sglang.srt.managers.scheduler.kv_storage_of") as storage,
+                ):
+                    batch, _ = scheduler._get_new_batch_prefill_raw(None, running)
+                self.assertIsNone(batch)
+                adder.add_one_req.assert_called_once_with(
+                    req, has_chunked_req=False, truncation_align_size=None
+                )
+                storage.return_value.release_state_slot.assert_called_once_with(req)
+                self.assertIsNone(req.kv.mamba_cow_src_index)
+                self.assertFalse(req.kv.mamba_needs_clear)
+                self.assertEqual(running.batch_is_full, reason == AddReqResult.NO_TOKEN)
+
     def test_bidir_and_input_embeds_requests_stay_in_separate_prefill_batches(self):
         for first_embeds in (True, False):
             with self.subTest(first_embeds=first_embeds):

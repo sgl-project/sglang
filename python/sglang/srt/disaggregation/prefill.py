@@ -820,6 +820,8 @@ class PrefillBootstrapQueue:
                     req.prefill_attempt_count += 1
                     bootstrapped_reqs.append(req)
                     req.time_stats.set_wait_queue_entry_time()
+                    if get_schedule().schedule_policy == "liftoff":
+                        req.prefill_queue_arrival_step = self.scheduler.forward_ct
                     req.arrival_processed_tokens = (
                         self.scheduler.processed_tokens_counter
                     )
@@ -833,6 +835,8 @@ class PrefillBootstrapQueue:
                 bootstrapped_reqs.append(req)
                 req.time_stats.set_wait_queue_entry_time()
                 req.arrival_processed_tokens = self.scheduler.processed_tokens_counter
+                if get_schedule().schedule_policy == "liftoff":
+                    req.prefill_queue_arrival_step = self.scheduler.forward_ct
             else:
                 # A sender past the handshake while its request still waits here
                 # (a racing n>1 fan-out) fails that request, not the scheduler.
@@ -2652,4 +2656,6 @@ class SchedulerDisaggregationPrefillMixin:
                 self.metrics_collector.increment_prefill_retries(1)
             req.time_stats.set_wait_queue_entry_time()
             req.arrival_processed_tokens = self.processed_tokens_counter
+            if get_schedule().schedule_policy == "liftoff":
+                req.prefill_queue_arrival_step = self.forward_ct
             move([req], self.waiting_queue, at=0)

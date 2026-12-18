@@ -541,9 +541,33 @@ Please consult the documentation below and [server_args.py](https://github.com/s
       <td style={{padding: "9px 12px", fontWeight: 500, backgroundColor: "rgba(255,255,255,0.02)"}}>`--schedule-policy`</td>
       <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}>The scheduling policy of the requests.</td>
       <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.02)"}}>`fcfs`</td>
-      <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}><code>lpm</code>, <code>random</code>, <code>fcfs</code>, <code>dfs-weight</code>, <code>lof</code>, <code>routing-key</code>, <code>hrrn</code>, <code>shortest-prefill-first</code>, <code>uniboost</code></td>
+      <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}><code>lpm</code>, <code>random</code>, <code>fcfs</code>, <code>dfs-weight</code>, <code>lof</code>, <code>routing-key</code>, <code>hrrn</code>, <code>shortest-prefill-first</code>, <code>uniboost</code>, <code>liftoff</code></td>
     </tr>
         <tr>
+      <td style={{padding: "9px 12px", fontWeight: 500, backgroundColor: "rgba(255,255,255,0.02)"}}>`--liftoff-profiled-prefill-tps`</td>
+      <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}>Profiled prefill throughput in tokens per second used by Liftoff to estimate group service time.</td>
+      <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.02)"}}>`45000.0`</td>
+      <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}>Type: float</td>
+    </tr>
+    <tr>
+      <td style={{padding: "9px 12px", fontWeight: 500, backgroundColor: "rgba(255,255,255,0.02)"}}>`--liftoff-group-order`</td>
+      <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}>Base request order used to construct per-round Liftoff groups.</td>
+      <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.02)"}}>`spf`</td>
+      <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}><code>spf</code>, <code>fcfs</code></td>
+    </tr>
+    <tr>
+      <td style={{padding: "9px 12px", fontWeight: 500, backgroundColor: "rgba(255,255,255,0.02)"}}>`--prefill-hard-max-wait-steps`</td>
+      <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}>Promote a waiting Liftoff request after this many scheduler forward steps.</td>
+      <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.02)"}}>`None`</td>
+      <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}>Type: int</td>
+    </tr>
+    <tr>
+      <td style={{padding: "9px 12px", fontWeight: 500, backgroundColor: "rgba(255,255,255,0.02)"}}>`--prefill-hard-max-wait-seconds`</td>
+      <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}>Promote a waiting Liftoff request after this many seconds. Either wait threshold triggers promotion.</td>
+      <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.02)"}}>`None`</td>
+      <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}>Type: float</td>
+    </tr>
+    <tr>
       <td style={{padding: "9px 12px", fontWeight: 500, backgroundColor: "rgba(255,255,255,0.02)"}}>`--uniboost-gamma`</td>
       <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}>Boost decay rate gamma (1/s) for `--schedule-policy uniboost`. Larger values behave more like fcfs, smaller values more like shortest-job-first. With `--enable-uniboost-gamma-ada` this is the starting value. Must be &gt; 0.</td>
       <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.02)"}}>`10.0`</td>
@@ -719,6 +743,20 @@ Please consult the documentation below and [server_args.py](https://github.com/s
     </tr>
 </tbody>
 </table>
+
+### Liftoff prefill scheduling
+
+Use `--schedule-policy liftoff` with prefix caching and a positive prefill token budget.
+Liftoff supports autoregressive prefill with one pipeline stage. It does not support decode-only servers, diffusion LLMs, or combining DP attention with attention context parallelism.
+
+Each pass groups eligible requests by uncached work (`spf`) or arrival time (`fcfs`), subject to the token and request budgets.
+An oversized request forms its own group. Liftoff chooses the group that minimizes
+`N * group_tokens / profiled_prefill_tps - group_wait_seconds`, where `N` is the eligible request count and the wait term sums the group members' queue times.
+Set `--liftoff-profiled-prefill-tps` to your measured prefill throughput in tokens per second.
+
+A round starting with an unfinished chunk completes that request before backfilling with whole requests only.
+For single-token generation on compatible hybrid models, a whole request can save the shared Mamba branch checkpoint in place of the prompt tail. This can improve reuse across branches at the cost of less reuse for a continuation of the same prompt.
+Either optional wait threshold promotes the oldest eligible request that reached a threshold. Admission still depends on available resources, so promotion does not guarantee a latency bound.
 
 ## Runtime options
 <table style={{width: "100%", borderCollapse: "collapse", tableLayout: "fixed"}}>

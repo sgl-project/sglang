@@ -276,6 +276,7 @@ from sglang.srt.managers.schedule_batch import (
 )
 from sglang.srt.managers.schedule_policies.planner import SchedulePlanner
 from sglang.srt.managers.schedule_policies.rankers.base import prefill_work
+from sglang.srt.managers.schedule_policies.rankers.liftoff import LiftoffPass
 from sglang.srt.managers.scheduler_components.batch_result_processor import (
     get_batch_result_processor_class,
 )
@@ -1714,6 +1715,10 @@ class Scheduler(
             self.schedule_low_priority_values_first,
             shortest_prefill_aging_factor=get_schedule().shortest_prefill_aging_factor,
             bounded_lpm_enabled=self.dllm_config is None,
+            liftoff_profiled_prefill_tps=get_schedule().liftoff_profiled_prefill_tps,
+            liftoff_group_order=get_schedule().liftoff_group_order,
+            prefill_hard_max_wait_steps=get_schedule().prefill_hard_max_wait_steps,
+            prefill_hard_max_wait_seconds=get_schedule().prefill_hard_max_wait_seconds,
             uniboost_gamma=get_schedule().uniboost_gamma,
             enable_uniboost_gamma_ada=get_schedule().enable_uniboost_gamma_ada,
             # Every rank of a TP or PP group must admit the same batch.
@@ -4588,6 +4593,8 @@ class Scheduler(
                 return
             req.time_stats.set_wait_queue_entry_time()
             req.arrival_processed_tokens = self.processed_tokens_counter
+            if get_schedule().schedule_policy == "liftoff":
+                req.prefill_queue_arrival_step = self.forward_ct
         elif self.disaggregation_mode == DisaggregationMode.PREFILL:
             self._prefetch_kvcache(req)
             self.disagg_prefill_bootstrap_queue.add(
@@ -5394,11 +5401,28 @@ class Scheduler(
         self._ack_waiting_health_checks()
         # Get priority queue
         self.schedule_planner.poll_storage_prefetches(self.waiting_queue)
+        liftoff_pass = None
+        if get_schedule().schedule_policy == "liftoff":
+            tokens = self.max_prefill_tokens
+            if self.chunked_prefill_size is not None and self.chunked_prefill_size > 0:
+                tokens = min(tokens, self.chunked_prefill_size)
+            slots = get_schedule().prefill_max_requests
+            liftoff_pass = LiftoffPass(
+                step=self.forward_ct,
+                token_budget=tokens - (running_bs if self.is_mixed_chunk else 0),
+                request_limit=min(num_allocatable_reqs, slots)
+                if slots is not None
+                else num_allocatable_reqs,
+                page_size=self.page_size,
+                continuation_rid=chunked_req.rid if chunked_req is not None else None,
+                group=self.dp_tp_group,
+            )
         self.waiting_queue.reorder(
             self.schedule_planner.calc_priority(
                 self.waiting_queue,
                 running_batch.reqs,
                 processed_tokens=self.processed_tokens_counter,
+                liftoff_pass=liftoff_pass,
                 bootstrap_queue=(
                     self.disagg_prefill_bootstrap_queue.queue
                     if self.disagg_prefill_bootstrap_queue is not None
@@ -5533,6 +5557,14 @@ class Scheduler(
             if bounded_active
             else self.waiting_queue
         )
+        if liftoff_pass is not None:
+            # An unfinished continuation owns the entire pass. Its final
+            # chunk may be followed by whole requests only.
+            candidates = (
+                ()
+                if self.chunked_req is not None
+                else liftoff_pass.candidates(self.waiting_queue, adder.can_run_list)
+            )
         batch_has_bidir = any(r.bidir_prefix_len >= 0 for r in adder.can_run_list)
         batch_has_embeds = any(r.input_embeds is not None for r in adder.can_run_list)
         for req in candidates:
@@ -5636,12 +5668,17 @@ class Scheduler(
                         self.schedule_planner.mark_admission_skipped(req)
                     continue
             prev_can_run_len = len(adder.can_run_list)
+            whole_only = liftoff_pass is not None and not liftoff_pass.can_chunk(
+                prev_can_run_len
+            )
             res = adder.add_one_req(
                 req,
-                has_chunked_req=(self.chunked_req is not None),
+                has_chunked_req=self.chunked_req is not None or whole_only,
                 truncation_align_size=self.truncation_align_size,
             )
             if len(adder.can_run_list) > prev_can_run_len:
+                if liftoff_pass is not None:
+                    req.prefer_mamba_branch_checkpoint = whole_only
                 if req.bidir_prefix_len >= 0:
                     batch_has_bidir = True
                 if req.input_embeds is not None:
@@ -5689,6 +5726,8 @@ class Scheduler(
 
         # Update waiting queue
         can_run_list: List[Req] = adder.can_run_list
+        if liftoff_pass is not None:
+            liftoff_pass.validate_admission(can_run_list)
         if len(can_run_list) == 0:
             # Preemption already released these requests; requeue them even
             # though the request they made room for was not admitted.

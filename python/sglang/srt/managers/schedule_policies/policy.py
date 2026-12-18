@@ -8,6 +8,7 @@ class SchedulePolicy(Enum):
     DFS_WEIGHT = "dfs-weight"  # depth-first search weighting
     HRRN = "hrrn"  # highest response ratio next, token-based aging
     SHORTEST_PREFILL_FIRST = "shortest-prefill-first"
+    LIFTOFF = "liftoff"
     UNIBOOST = "uniboost"  # tail-aware admission boosting (UniBoost)
     FCFS = "fcfs"  # first come first serve
     LOF = "lof"  # longest output first

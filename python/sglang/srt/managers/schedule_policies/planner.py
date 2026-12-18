@@ -25,6 +25,10 @@ from sglang.srt.managers.schedule_policies.rankers.cache_agnostic import (
 )
 from sglang.srt.managers.schedule_policies.rankers.dfs_weight import DfsWeightRanker
 from sglang.srt.managers.schedule_policies.rankers.hrrn import HrrnRanker
+from sglang.srt.managers.schedule_policies.rankers.liftoff import (
+    LiftoffPass,
+    LiftoffRanker,
+)
 from sglang.srt.managers.schedule_policies.rankers.lpm import LpmRanker
 from sglang.srt.managers.schedule_policies.rankers.shortest_prefill import (
     ShortestPrefillFirstRanker,
@@ -83,6 +87,10 @@ class SchedulePlanner:
         shortest_prefill_aging_factor: float = 0.0,
         bounded_lpm_enabled: bool = True,
         *,
+        liftoff_profiled_prefill_tps: float = 45000.0,
+        liftoff_group_order: str = "spf",
+        prefill_hard_max_wait_steps: Optional[int] = None,
+        prefill_hard_max_wait_seconds: Optional[float] = None,
         uniboost_gamma: float = 10.0,
         enable_uniboost_gamma_ada: bool = False,
         uniboost_rank_invariant: bool = False,
@@ -151,6 +159,14 @@ class SchedulePlanner:
                 return ShortestPrefillFirstRanker(
                     tree_cache, shortest_prefill_aging_factor, priority_sign
                 )
+            elif p == SchedulePolicy.LIFTOFF:
+                return LiftoffRanker(
+                    tree_cache,
+                    liftoff_profiled_prefill_tps,
+                    liftoff_group_order,
+                    prefill_hard_max_wait_steps,
+                    prefill_hard_max_wait_seconds,
+                )
             elif p == SchedulePolicy.UNIBOOST:
                 return UniBoostRanker(
                     tree_cache,
@@ -200,6 +216,8 @@ class SchedulePlanner:
         running_reqs: Optional[List[Req]] = None,
         processed_tokens: int = 0,
         bootstrap_queue: Iterable[Req] = (),
+        *,
+        liftoff_pass: Optional[LiftoffPass] = None,
     ) -> List[Req]:
         """The waiting requests in the order the policy admits them."""
         waiting_queue = list(waiting)
@@ -249,12 +267,17 @@ class SchedulePlanner:
             temporary_deprioritized = self._compute_prefix_matches(
                 waiting_queue, plan.leader_key
             )
-            ranker.sort(
-                waiting_queue,
-                temporary_deprioritized,
-                processed_tokens=processed_tokens,
-                running_reqs=running_reqs,
-            )
+            if isinstance(ranker, LiftoffRanker):
+                ranker.sort(
+                    waiting_queue, temporary_deprioritized, current=liftoff_pass
+                )
+            else:
+                ranker.sort(
+                    waiting_queue,
+                    temporary_deprioritized,
+                    processed_tokens=processed_tokens,
+                    running_reqs=running_reqs,
+                )
         else:
             self._match_head_window(
                 waiting_queue, ranker, processed_tokens, running_reqs
@@ -491,7 +514,10 @@ class SchedulePlanner:
         otherwise observed only when admission reaches a request, which a
         request still ranked by its unloaded prefix may never do."""
         if (
-            not self.ranker.ranks_by_prefill_work
+            not (
+                self.ranker.ranks_by_prefill_work
+                or isinstance(self.ranker, LiftoffRanker)
+            )
             or not self.tree_cache.can_poll_prefetch_progress()
         ):
             return

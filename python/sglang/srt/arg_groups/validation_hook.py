@@ -524,6 +524,15 @@ def check_server_args(server_args: Any):
     validate_buckets_rule("--generation-tokens-buckets", cfg.generation_tokens_buckets)
 
     # Check scheduling policy
+    if cfg.schedule_policy == "liftoff":
+        if cfg.disable_radix_cache:
+            raise ValueError("Liftoff requires prefix caching")
+        if max(cfg.chunked_prefill_size or 0, cfg.max_prefill_tokens or 0) <= 0:
+            raise ValueError("Liftoff requires a positive prefill token limit")
+        if cfg.pp_size > 1 or (attn_dp_enabled_of(cfg) and cfg.attn_cp_size > 1):
+            raise ValueError("Liftoff requires a single TP group per request queue")
+        if cfg.dllm_algorithm is not None or cfg.disaggregation_mode == "decode":
+            raise ValueError("Liftoff requires the autoregressive prefill scheduler")
     # A PP stage whose transfer poll lags releases requests later, so its gamma diverges.
     assert not (
         cfg.enable_uniboost_gamma_ada

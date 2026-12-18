@@ -6,6 +6,7 @@ from sglang.srt.runtime_context import (
     get_parallel,
     get_platform,
     get_schedule,
+    get_spec,
     mamba_cache_chunk_size,
     mamba_checkpoint_grid,
     mamba_track_grid,
@@ -1338,12 +1339,26 @@ class ScheduleBatch(ScheduleBatchDisaggregationDecodeMixin):
                 # so we need to add 1 to the seqlen to retrieve the correct mamba state from h.
                 mamba_track_seqlen = _force_track_h(mamba_track_seqlen_aligned)
 
-            # Admission splits at the branch when alignment permits. Otherwise
-            # keep the tail snapshot if no later chunk can take another one.
+            # Normally a later chunk must be able to take the tail snapshot.
+            # Liftoff can forbid the split. For single-token generation the
+            # shared branch can then serve later requests without a new chunk.
             branch = None
-            if (
-                req.mamba_branching_seqlen is not None
-                and len(req.full_untruncated_fill_ids) - seq_end >= checkpoint_grid
+            if req.mamba_branching_seqlen is not None and (
+                len(req.full_untruncated_fill_ids) - seq_end >= checkpoint_grid
+                or (
+                    req.prefer_mamba_branch_checkpoint
+                    and seq_end == len(req.full_untruncated_fill_ids)
+                    and seq_end - req.mamba_branching_seqlen >= checkpoint_grid
+                    and req.sampling_params.max_new_tokens == 1
+                    and req.bidir_prefix_len < 0
+                    and not req.shares_history
+                    and not get_parallel().dcp_enabled
+                    and get_disagg().disaggregation_mode == "null"
+                    and get_spec().speculative_algorithm is None
+                    and self.tree_cache.page_size == 1
+                    and not self.tree_cache.supports_swa()
+                    and cache_chunk_size == state_chunk_size == checkpoint_grid
+                )
             ):
                 branch = branch_checkpoint(
                     req.prefix_len,

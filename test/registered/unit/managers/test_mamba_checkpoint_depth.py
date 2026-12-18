@@ -51,6 +51,10 @@ def _prepare_extend(
     dcp_enabled: bool = False,
     next_idx: int = 0,
     share_history: bool = False,
+    branch: int | None = None,
+    prefer_branch: bool = False,
+    swa: bool = False,
+    output: int = 1,
 ) -> tuple[_MambaRadixCacheV2TrackEntry, Req]:
     """Run one extend through the tracker; return its track entry and the request."""
     server_args = ServerArgs(model_path="dummy", page_size=CHUNK)
@@ -58,7 +62,7 @@ def _prepare_extend(
     server_args._mamba_cache_chunk_size = CHUNK
     set_global_server_args_for_scheduler(server_args)
 
-    sampling_params = SamplingParams(max_new_tokens=1)
+    sampling_params = SamplingParams(max_new_tokens=output)
     sampling_params.normalize(None)
     req = Req(
         rid="req",
@@ -70,7 +74,9 @@ def _prepare_extend(
     req.prefix_len = prefix_len
     req.extend_end = prefix_len + extend_len
     req.kv.mamba_next_track_idx = next_idx
-    req.mamba_branching_seqlen = None
+    req.refresh_fill_ids()
+    req.mamba_branching_seqlen = branch
+    req.prefer_mamba_branch_checkpoint = prefer_branch
     req.shares_history = share_history
 
     batch = ScheduleBatch(reqs=[req])
@@ -78,7 +84,7 @@ def _prepare_extend(
     batch.model_config = SimpleNamespace(
         hf_text_config=SimpleNamespace(mamba_chunk_size=CHUNK)
     )
-    batch.tree_cache = SimpleNamespace(page_size=tree_page)
+    batch.tree_cache = SimpleNamespace(page_size=tree_page, supports_swa=lambda: swa)
     batch.req_to_token_pool = MagicMock()
     batch.req_to_token_pool.get_mamba_ping_pong_other_idx.return_value = 1 - next_idx
 
@@ -100,6 +106,27 @@ def _track_seqlen(**kwargs) -> int | None:
 
 
 class TestMambaCheckpointDepth(unittest.TestCase):
+    def test_whole_prefill_donates_shared_branch_without_cutting(self):
+        for extra, depth in (
+            ({}, 10240),
+            ({"prefer_branch": False}, 11200),
+            ({"branch": None}, 11200),
+            ({"branch": 10241}, 11200),
+            ({"branch": 11200}, 11200),
+            ({"swa": True}, 11200),
+            ({"share_history": True}, 11200),
+            ({"dcp_enabled": True}, 11200),
+            ({"output": 2}, 11200),
+        ):
+            with self.subTest(extra=extra):
+                args = dict(tree_page=1, prefix_len=8192, extend_len=3061)
+                args.update(branch=10240, prefer_branch=True)
+                args.update(extra)
+                entry, req = _prepare_extend(**args)
+                self.assertEqual(req.extend_end, 11253)
+                self.assertEqual(req.kv.mamba_last_track_seqlen, depth)
+                self.assertEqual(entry.track_seqlen, 10241 if depth == 10240 else 11253)
+
     def test_widened_tree_page_moves_the_donated_depth_onto_it(self):
         # 4066 tokens past a 16384 prefix: the chunk grid would stop at 20416,
         # which a 256-token page cannot name.
