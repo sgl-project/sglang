@@ -219,6 +219,7 @@ from sglang.srt.models.deepseek_v4_replay_tail import (
     DecoderReplayTail,
     bcg_tail_kv_store,
     in_replay_tail_graph,
+    tail_lora_slots,
 )
 from sglang.srt.models.deepseek_v41_vit import Aligner, ViT
 from sglang.srt.multimodal.deepseek_v41_image_processing import (
@@ -4209,11 +4210,11 @@ class DeepseekV4Model(nn.Module):
             and config.vision_n_layers > 0
             and not getattr(config, "language_model_only", False)
         )
-        # The standalone tail graph has no replay buffer for adapter slots.
         self.lora_bounded_replay = (
             self.late_layer_start is not None and get_lora().enable_lora
         )
-        if not self.lora_bounded_replay:
+        # Attention DP needs separate local and gathered LoRA slot mappings.
+        if not self.lora_bounded_replay or not get_parallel().attn_dp_enabled:
             self.decoder_replay_tail = DecoderReplayTail.maybe_create(self)
 
     def get_input_embeddings(self) -> nn.Module:
@@ -4501,16 +4502,12 @@ class DeepseekV4Model(nn.Module):
                         return residual, pre, tail
                 else:
                     saved_full = attn_backend.enter_late_layer_tail(forward_batch)
-                if lora_scope is not None:
-                    # Keep source KV on the full mapping. Graph padding gathers
-                    # row zero but scatters past the current bucket.
-                    padding_mask = None
-                    if tail.scatter_indices is not None:
-                        padding_mask = tail.scatter_indices >= input_ids.shape[0]
+                if lora_scope is not None and not use_tail_graph:
                     backend = attn_backend.model_runner.lora_manager.lora_backend
-                    lora_scope.enter_context(
-                        backend.use_token_rows(tail.rows, padding_mask=padding_mask)
+                    slots = tail_lora_slots(
+                        tail, backend.batch_info.token_slots, input_ids.shape[0]
                     )
+                    lora_scope.enter_context(backend.use_prefill_tail_slots(slots))
                 state = state.take_rows(tail.rows)
                 if _is_cuda:
                     hidden_states = residual_batch.set_written(state, forward_batch)
@@ -4523,19 +4520,21 @@ class DeepseekV4Model(nn.Module):
                 if hash_ids is not None:
                     hash_ids = tail.rows(hash_ids)
                 if use_tail_graph:
-                    residual, pre, aux = self.decoder_replay_tail.run(
-                        state=state,
-                        positions=positions,
-                        input_ids=input_ids,
-                        input_ids_global=input_ids_global,
-                        forward_batch=forward_batch,
-                        capture_dspark=capture_dspark,
-                        dp_rows=tail_graph_dp_rows,
-                    )
-                    if capture_dspark:
-                        dspark_aux_hidden_states.extend(aux)
-                    residual_batch.clear(forward_batch)
-                    attn_backend.exit_late_layer_tail(saved_full, forward_batch)
+                    try:
+                        residual, pre, aux = self.decoder_replay_tail.run(
+                            state=state,
+                            positions=positions,
+                            input_ids=input_ids,
+                            input_ids_global=input_ids_global,
+                            forward_batch=forward_batch,
+                            capture_dspark=capture_dspark,
+                            dp_rows=tail_graph_dp_rows,
+                        )
+                        if capture_dspark:
+                            dspark_aux_hidden_states.extend(aux)
+                    finally:
+                        residual_batch.clear(forward_batch)
+                        attn_backend.exit_late_layer_tail(saved_full, forward_batch)
                     return residual, pre, tail
             if use_tail_graph and tail is None and i == self.late_layer_start:
                 residual, pre, aux = self.decoder_replay_tail.run_idle(
