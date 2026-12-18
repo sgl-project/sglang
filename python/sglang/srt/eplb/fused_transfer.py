@@ -160,7 +160,9 @@ def _run_two_node(weights, old, new, layer_ids, rank, capacity, device):
     return True
 
 
-def try_fused_transfer(weights, before, after, layer_ids, nnodes, rank):
+def try_fused_transfer(
+    weights, before, after, layer_ids, nnodes, rank, *, log_metrics=False
+):
     """Return False only before transfers start, with all ranks taking the same path."""
     world = dist.get_world_size()
     if (
@@ -179,8 +181,10 @@ def try_fused_transfer(weights, before, after, layer_ids, nnodes, rank):
     new = after.physical_to_logical_map_cpu
     capacity = before.num_local_physical_experts
     fmt = _wire_format(weights[layer_ids[0]], capacity, device)
+    # Metrics can be enabled on just one rank. It must still join the vote.
     supported = (
-        rank == dist.get_rank()
+        not log_metrics
+        and rank == dist.get_rank()
         and before.ep_size == after.ep_size == world
         and old.shape == new.shape
         and old.shape[1] == world * capacity

@@ -167,7 +167,6 @@ def _update_expert_weights_raw(
     if (
         envs.SGLANG_EPLB_FUSED_TRANSFER.get()
         and ElasticEPStateManager.instance() is None
-        and not log_metrics
     ):
         from sglang.srt.eplb.fused_transfer import try_fused_transfer
 
@@ -178,6 +177,7 @@ def _update_expert_weights_raw(
             update_layer_ids,
             nnodes,
             rank,
+            log_metrics=log_metrics,
         ):
             return {}
 

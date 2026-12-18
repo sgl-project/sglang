@@ -1,18 +1,35 @@
 """Validate replica selection and staging independently of the CUDA kernel."""
 
+import os
 import random
 import unittest
+from contextlib import contextmanager
 from types import SimpleNamespace
 from unittest.mock import patch
 
 import torch
 
-from sglang.srt.eplb import fused_transfer
+from sglang.srt.environ import envs
+from sglang.srt.eplb import expert_location_updater, fused_transfer
 from sglang.srt.eplb.fused_transfer_plan import plan
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase
 
 register_cpu_ci(est_time=5, suite="base-a-test-cpu")
+
+
+@contextmanager
+def _mock_nccl(world, gather):
+    with (
+        patch.object(fused_transfer.dist, "get_world_size", return_value=world),
+        patch.object(fused_transfer.dist, "get_backend", return_value="nccl"),
+        patch.object(fused_transfer.dist, "get_rank", return_value=0),
+        patch.object(fused_transfer.dist, "all_gather_into_tensor", side_effect=gather),
+        patch.object(torch.cuda, "current_device", return_value=0),
+        patch.object(torch, "device", return_value=torch.device("cpu")),
+        patch.object(torch.version, "hip", None),
+    ):
+        yield
 
 
 class TestFusedTransfer(CustomTestCase):
@@ -139,6 +156,41 @@ class TestFusedTransfer(CustomTestCase):
         self.assertIsNone(fmt(matrix[:, :1].expand_as(matrix)))
         self.assertIsNone(fmt(torch.empty(4, 11)))
 
+    def test_metrics_on_one_rank_selects_stock_on_both(self):
+        meta = SimpleNamespace(
+            ep_size=2,
+            num_local_physical_experts=4,
+            physical_to_logical_map_cpu=torch.arange(8).view(1, 8),
+        )
+        votes = []
+
+        def gather(out, local):
+            votes.append(local[0].item())
+            out.copy_(local.repeat(2))
+            out[3] = int(log_here)
+
+        with (
+            envs.SGLANG_EPLB_FUSED_TRANSFER.override(True),
+            _mock_nccl(2, gather),
+            patch.object(
+                expert_location_updater, "update_expert_weights_single_layer"
+            ) as stock,
+            patch.object(fused_transfer, "_exchange") as exchange,
+        ):
+            tensors = {0: [torch.zeros((4, 32, 32), dtype=torch.int32)]}
+            for log_here in (True, False):
+                with patch.dict(
+                    os.environ,
+                    {"SGLANG_EXPERT_LOCATION_UPDATER_LOG_METRICS": str(log_here)},
+                ):
+                    expert_location_updater._update_expert_weights_raw(
+                        tensors, meta, meta, [0], 1, 0
+                    )
+                self.assertEqual(stock.call_args.kwargs["log_metrics"], log_here)
+            self.assertEqual(votes, [0, 1])
+            self.assertEqual(stock.call_count, 2)
+            exchange.assert_not_called()
+
     def test_rank_mismatch_precedes_peer_traffic(self):
         meta = SimpleNamespace(
             ep_size=2,
@@ -151,15 +203,7 @@ class TestFusedTransfer(CustomTestCase):
             out[3 + field] ^= 1
 
         with (
-            patch.object(fused_transfer.dist, "get_world_size", return_value=2),
-            patch.object(fused_transfer.dist, "get_backend", return_value="nccl"),
-            patch.object(fused_transfer.dist, "get_rank", return_value=0),
-            patch.object(
-                fused_transfer.dist, "all_gather_into_tensor", side_effect=gather
-            ),
-            patch.object(torch.cuda, "current_device", return_value=0),
-            patch.object(torch, "device", return_value="cpu"),
-            patch.object(torch.version, "hip", None),
+            _mock_nccl(2, gather),
             patch.object(fused_transfer, "_run_layer") as move,
         ):
             tensors = {0: [torch.zeros((4, 32, 32), dtype=torch.int32)]}
