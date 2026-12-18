@@ -1,11 +1,16 @@
 from __future__ import annotations
 
+import json
 import logging
 import time
 from collections.abc import AsyncGenerator
 from http import HTTPStatus
 from typing import TYPE_CHECKING, Any
 
+try:
+    import orjson
+except ImportError:
+    orjson = None
 from fastapi import Request
 from fastapi.responses import StreamingResponse
 
@@ -372,16 +377,52 @@ class OpenAIServingCompletion(OpenAIServingBase):
                     yield f"data: {error}\n\n"
                     break
 
+                matched_stop = (
+                    finish_reason["matched"]
+                    if finish_reason and "matched" in finish_reason
+                    else None
+                )
+                if (
+                    not continuous_usage_stats
+                    and logprobs is None
+                    and finish_reason_type is None
+                    and matched_stop is None
+                    and chunk_token_ids is None
+                    and chunk_prompt_token_ids is None
+                ):
+                    payload = {
+                        "id": content["meta_info"]["id"],
+                        "object": "text_completion",
+                        "created": created,
+                        "model": request.model,
+                        "choices": [
+                            {
+                                "index": index,
+                                "text": delta,
+                                "logprobs": None,
+                                "finish_reason": None,
+                                "matched_stop": None,
+                            }
+                        ],
+                        "usage": None,
+                    }
+                    chunk_json = (
+                        orjson.dumps(payload).decode("utf-8")
+                        if orjson is not None
+                        else json.dumps(
+                            payload, separators=(",", ":"), ensure_ascii=False
+                        )
+                    )
+                    yield f"data: {chunk_json}\n\n"
+                    stream_started = True
+                    continue
+
                 choice_data = CompletionResponseStreamChoice(
                     index=index,
                     text=delta,
                     logprobs=logprobs,
                     finish_reason=finish_reason_type,
-                    matched_stop=(
-                        finish_reason["matched"]
-                        if finish_reason and "matched" in finish_reason
-                        else None
-                    ),
+                    matched_stop=matched_stop,
                     token_ids=chunk_token_ids,
                     prompt_token_ids=chunk_prompt_token_ids,
                 )

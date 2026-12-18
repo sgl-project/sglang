@@ -544,3 +544,92 @@ def topk_sum_all_reduce_sandwich_norm(
         cluster_size,
         float(routed_scale),
     )
+
+
+# Mistral 5 wide-residual epilogue
+
+
+def all_reduce_wide_residual(
+    comm: Communicator,
+    partial: torch.Tensor,
+    streams: torch.Tensor,
+    write_scale: torch.Tensor,
+    retention: torch.Tensor,
+    read_weight1: torch.Tensor,
+    norm_weight1: torch.Tensor,
+    eps1: float,
+    *,
+    cluster_size: int,
+    two_shot: bool,
+    extra_update: Optional[torch.Tensor] = None,
+    read_weight2: Optional[torch.Tensor] = None,
+    norm_weight2: Optional[torch.Tensor] = None,
+    eps2: float = 1e-6,
+    store_normed1: bool = True,
+    quantize1: bool = False,
+    inplace: bool = True,
+) -> tuple[
+    torch.Tensor,
+    Optional[torch.Tensor],
+    Optional[torch.Tensor],
+    Optional[torch.Tensor],
+    Optional[torch.Tensor],
+]:
+    """Fused TP push all-reduce + Mistral 5 wide-residual write/read + RMSNorm (+ optional MXFP8).
+
+    :returns: ``(out_streams, out1, q1, sf1, out2)``.
+    """
+    num_tokens, hidden_size = partial.shape
+    num_streams = read_weight1.shape[0]
+    read2 = read_weight2 is not None
+    out_streams = streams if inplace else torch.empty_like(streams)
+    out1 = torch.empty_like(partial) if store_normed1 else None
+    q1: Optional[torch.Tensor] = None
+    sf1: Optional[torch.Tensor] = None
+    if quantize1:
+        num_m_tiles = (num_tokens + 127) // 128
+        q1 = torch.empty(
+            (num_tokens, hidden_size),
+            dtype=torch.float8_e4m3fn,
+            device=partial.device,
+        )
+        sf1 = torch.empty(
+            (num_m_tiles * (hidden_size // 32) * 128,),
+            dtype=torch.uint8,
+            device=partial.device,
+        )
+    out2 = torch.empty_like(partial) if read2 else None
+    if num_tokens == 0:
+        return out_streams, out1, q1, sf1, out2
+    _module(
+        "wide_residual",
+        "all_reduce_wide_residual",
+        comm.world_size,
+        hidden_size,
+        cluster_size,
+        two_shot,
+        num_streams,
+        extra_update is not None,
+        read2,
+        store_normed1,
+        quantize1,
+    ).run(
+        comm,
+        partial,
+        streams,
+        out_streams,
+        extra_update,
+        write_scale,
+        retention,
+        read_weight1,
+        norm_weight1,
+        float(eps1),
+        out1,
+        q1,
+        sf1,
+        read_weight2,
+        norm_weight2,
+        float(eps2),
+        out2,
+    )
+    return out_streams, out1, q1, sf1, out2

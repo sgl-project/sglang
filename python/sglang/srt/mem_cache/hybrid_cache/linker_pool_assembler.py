@@ -754,23 +754,39 @@ def _build_mamba_device_pool_group(
     from sglang.srt.mem_cache.memory_pool import (
         DSATokenToKVPool,
         HybridLinearKVPool,
+        MHATokenToKVPool,
         MLATokenToKVPool,
     )
+    from sglang.srt.mem_cache.mistral5_dsa_kv_pool import Mistral5DsaTokenToKVPool
 
     full_kv_pool = kvcache.full_kv_pool
-    if type(kvcache) is not HybridLinearKVPool or type(full_kv_pool) not in (
+    is_mha_hybrid = (
+        type(kvcache) in (HybridLinearKVPool, Mistral5DsaTokenToKVPool)
+        and type(full_kv_pool) is MHATokenToKVPool
+    )
+    is_mla_hybrid = type(kvcache) is HybridLinearKVPool and type(full_kv_pool) in (
         MLATokenToKVPool,
         DSATokenToKVPool,
-    ):
+    )
+    if not (is_mha_hybrid or is_mla_hybrid):
         raise ValueError(
             "The direct external linker supports FULL + MAMBA models only with a "
-            "plain MLA or DSA pool."
+            "plain MHA, MLA, or DSA pool."
         )
     draft_pools = [
         draft.layer_router.wrapped_view() or draft
         for draft in params.mtp_draft_device_pools
     ]
-    if any(
+    if is_mha_hybrid:
+        if any(
+            type(draft) is not MHATokenToKVPool
+            or draft.page_size != full_kv_pool.page_size
+            for draft in draft_pools
+        ):
+            raise ValueError(
+                "Packed draft KV must follow the target's MHA page layout."
+            )
+    elif any(
         type(draft) not in (MLATokenToKVPool, DSATokenToKVPool)
         or draft.page_size != full_kv_pool.page_size
         or (
@@ -785,6 +801,10 @@ def _build_mamba_device_pool_group(
     parallel = get_parallel()
     dcp_size = parallel.attn_dcp_size
     dcp_sharded = dcp_size > 1
+    if is_mha_hybrid and dcp_sharded:
+        raise ValueError(
+            "The direct external linker does not support DCP with MHA hybrid models."
+        )
     # A tree page counts widened ids; this rank keeps 1/dcp_size of it as one
     # physical page of page_size // dcp_size rows.
     dcp_mapper = (
@@ -798,79 +818,124 @@ def _build_mamba_device_pool_group(
     full_mapping = _stage_local_layer_mapping(
         kvcache.full_attention_layer_id_mapping, kvcache.start_layer
     )
-    full_buffers = full_kv_pool.kv_buffer
-    draft_buffers = [buffer for draft in draft_pools for buffer in draft.kv_buffer]
-    entries = [
-        DevicePoolEntry(
-            name=PoolName.KV,
-            indices_from_pool=PoolName.KV,
-            device_pool=full_kv_pool,
-            components=[[*full_buffers, *draft_buffers]],
-            layer_mapping=_with_draft_buffers(
+    if is_mha_hybrid:
+        entries = [
+            _mha_device_pool_entry(
+                PoolName.KV,
+                full_kv_pool,
                 full_mapping,
-                range(len(full_buffers), len(full_buffers) + len(draft_buffers)),
+                page_size,
+                draft_pools=draft_pools,
             ),
-            page_size=page_size // dcp_size,
-            rows_are_pages=False,
-            tp_replicated=True,
-            dcp_sharded=dcp_sharded,
-            index_mapper=dcp_mapper,
-        ),
-        _mamba_device_pool_entry(
-            params.token_to_kv_pool_allocator.state,
-            kvcache.start_layer,
-            params.mtp_draft_mamba_pools,
-        ),
-    ]
-    if type(full_kv_pool) is DSATokenToKVPool:
-        # One indexer row per KV page; shared-topk layers keep zero-row
-        # placeholders, so only the owning layers are transferred.
-        buffers = full_kv_pool.index_k_with_scale_buffer
-        active = {
-            layer: i
-            for i, layer in enumerate(
-                layer for layer, buffer in enumerate(buffers) if buffer.numel()
-            )
-        }
-        draft_indexer_buffers = [
-            buffer
-            for draft in draft_pools
-            if type(draft) is DSATokenToKVPool
-            for buffer in draft.index_k_with_scale_buffer
-            if buffer.numel()
+            _mamba_device_pool_entry(
+                params.token_to_kv_pool_allocator.state,
+                kvcache.start_layer,
+                params.mtp_draft_mamba_pools,
+            ),
         ]
-        if active or draft_indexer_buffers:
-            if dcp_sharded and not dsa_shards_index_k():
-                raise ValueError(
-                    "The direct external linker requires sharded DSA index-K "
-                    "when attention DCP is enabled."
+        if isinstance(kvcache, Mistral5DsaTokenToKVPool):
+            if kvcache.index_k_buffer_pool:
+                entries.append(
+                    DevicePoolEntry(
+                        name=PoolName.INDEXER,
+                        indices_from_pool=PoolName.KV,
+                        device_pool=kvcache,
+                        components=[list(kvcache.index_k_buffer_pool)],
+                        layer_mapping=full_mapping,
+                        page_size=page_size,
+                        rows_are_pages=True,
+                        tp_replicated=True,
+                    )
                 )
-            indexer_mapping = {
-                layer: active[index]
-                for layer, index in full_mapping.items()
-                if index in active
+            if kvcache.kv_scales_page_pool:
+                entries.append(
+                    DevicePoolEntry(
+                        name=PoolName.KV_SCALE,
+                        indices_from_pool=PoolName.KV,
+                        device_pool=kvcache,
+                        components=[list(kvcache.kv_scales_page_pool)],
+                        layer_mapping=full_mapping,
+                        page_size=page_size,
+                        rows_are_pages=True,
+                        tp_replicated=True,
+                    )
+                )
+    else:
+        full_buffers = full_kv_pool.kv_buffer
+        draft_buffers = [buffer for draft in draft_pools for buffer in draft.kv_buffer]
+        entries = [
+            DevicePoolEntry(
+                name=PoolName.KV,
+                indices_from_pool=PoolName.KV,
+                device_pool=full_kv_pool,
+                components=[[*full_buffers, *draft_buffers]],
+                layer_mapping=_with_draft_buffers(
+                    full_mapping,
+                    range(len(full_buffers), len(full_buffers) + len(draft_buffers)),
+                ),
+                page_size=page_size // dcp_size,
+                rows_are_pages=False,
+                tp_replicated=True,
+                dcp_sharded=dcp_sharded,
+                index_mapper=dcp_mapper,
+            ),
+            _mamba_device_pool_entry(
+                params.token_to_kv_pool_allocator.state,
+                kvcache.start_layer,
+                params.mtp_draft_mamba_pools,
+            ),
+        ]
+        if type(full_kv_pool) is DSATokenToKVPool:
+            # One indexer row per KV page; shared-topk layers keep zero-row
+            # placeholders, so only the owning layers are transferred.
+            buffers = full_kv_pool.index_k_with_scale_buffer
+            active = {
+                layer: i
+                for i, layer in enumerate(
+                    layer for layer, buffer in enumerate(buffers) if buffer.numel()
+                )
             }
-            draft_rows = range(len(active), len(active) + len(draft_indexer_buffers))
-            if indexer_mapping:
-                indexer_mapping = _with_draft_buffers(indexer_mapping, draft_rows)
-            else:
-                indexer_mapping = {max(full_mapping): tuple(draft_rows)}
-            entries.append(
-                DevicePoolEntry(
-                    name=PoolName.INDEXER,
-                    indices_from_pool=PoolName.KV,
-                    device_pool=full_kv_pool,
-                    components=[
-                        [buffers[layer] for layer in active] + draft_indexer_buffers
-                    ],
-                    layer_mapping=indexer_mapping,
-                    page_size=page_size // dcp_size,
-                    rows_are_pages=True,
-                    tp_replicated=True,
-                    dcp_sharded=dcp_sharded,
-                    index_mapper=dcp_mapper,
+            draft_indexer_buffers = [
+                buffer
+                for draft in draft_pools
+                if type(draft) is DSATokenToKVPool
+                for buffer in draft.index_k_with_scale_buffer
+                if buffer.numel()
+            ]
+            if active or draft_indexer_buffers:
+                if dcp_sharded and not dsa_shards_index_k():
+                    raise ValueError(
+                        "The direct external linker requires sharded DSA index-K "
+                        "when attention DCP is enabled."
+                    )
+                indexer_mapping = {
+                    layer: active[index]
+                    for layer, index in full_mapping.items()
+                    if index in active
+                }
+                draft_rows = range(
+                    len(active), len(active) + len(draft_indexer_buffers)
                 )
-            )
+                if indexer_mapping:
+                    indexer_mapping = _with_draft_buffers(indexer_mapping, draft_rows)
+                else:
+                    indexer_mapping = {max(full_mapping): tuple(draft_rows)}
+                entries.append(
+                    DevicePoolEntry(
+                        name=PoolName.INDEXER,
+                        indices_from_pool=PoolName.KV,
+                        device_pool=full_kv_pool,
+                        components=[
+                            [buffers[layer] for layer in active] + draft_indexer_buffers
+                        ],
+                        layer_mapping=indexer_mapping,
+                        page_size=page_size // dcp_size,
+                        rows_are_pages=True,
+                        tp_replicated=True,
+                        dcp_sharded=dcp_sharded,
+                        index_mapper=dcp_mapper,
+                    )
+                )
     num_layers = 1 + max(layer for entry in entries for layer in entry.layer_mapping)
     num_layers = max(
         [num_layers, *(pool.layer_num for pool in params.sidecar_draft_device_pools)]

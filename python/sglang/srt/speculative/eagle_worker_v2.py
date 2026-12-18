@@ -1619,6 +1619,18 @@ class EagleDraftWorker(EagleDraftWorkerBase):
 
 
 class EAGLEWorkerV2(BaseSpecWorker):
+    supports_early_prefill_copy: bool = True
+
+    def __init_subclass__(cls, **kwargs):
+        super().__init_subclass__(**kwargs)
+        # Subclasses that override forward_batch_generation must opt in
+        # explicitly after wiring on_target_result.
+        if (
+            "supports_early_prefill_copy" not in cls.__dict__
+            and "forward_batch_generation" in cls.__dict__
+        ):
+            cls.supports_early_prefill_copy = False
+
     # Initialized with the post-verify graphs; class defaults let unit-test
     # harnesses construct workers without __init__.
     _post_verify_graphs: Optional[EaglePostVerifyGraphs] = None
@@ -1774,13 +1786,19 @@ class EAGLEWorkerV2(BaseSpecWorker):
         batch: ScheduleBatch,
         on_publish=None,
         pp_proxy_tensors: Optional[PPProxyTensors] = None,
+        on_target_result=None,
     ):
         self._wait_for_fused_hicache_load(batch)
         if batch.forward_mode.is_extend() or batch.is_extend_in_batch:
             if not (
                 batch.is_extend_in_batch and self.enable_dp_spec_prefill_coordination
             ):
-                return self._forward_prefill_batch(batch, on_publish, pp_proxy_tensors)
+                return self._forward_prefill_batch(
+                    batch,
+                    on_publish,
+                    pp_proxy_tensors,
+                    on_target_result=on_target_result,
+                )
             else:
                 if batch.dp_spec_prefill_coordination_metadata is None:
                     raise RuntimeError("Missing DP spec/prefill coordination metadata")
@@ -1791,7 +1809,10 @@ class EAGLEWorkerV2(BaseSpecWorker):
                 )
                 if not plan.heterogeneous:
                     return self._forward_prefill_batch(
-                        batch, on_publish, pp_proxy_tensors
+                        batch,
+                        on_publish,
+                        pp_proxy_tensors,
+                        on_target_result=on_target_result,
                     )
                 else:
                     return self._forward_dp_spec_prefill_coordination(
@@ -1898,7 +1919,12 @@ class EAGLEWorkerV2(BaseSpecWorker):
             return batch_output
 
     def _forward_prefill_batch(
-        self, batch, on_publish=None, pp_proxy_tensors=None, coordination_plan=None
+        self,
+        batch,
+        on_publish=None,
+        pp_proxy_tensors=None,
+        coordination_plan=None,
+        on_target_result=None,
     ):
         # Target prefill
         target_capture_mode = (
@@ -1926,6 +1952,15 @@ class EAGLEWorkerV2(BaseSpecWorker):
         if self._draft_worker is None:
             return batch_output
 
+        # Snapshot GPU tensor refs before optional early D2H copy overlaps
+        # target token readback with draft_extend (copy_to_cpu replaces
+        # batch_output.next_token_ids with a pinned host tensor).
+        target_hidden_states = batch_output.logits_output.hidden_states
+        target_next_token_ids = batch_output.next_token_ids
+        target_mm_input_embeds = batch_output.logits_output.mm_input_embeds
+        if on_target_result is not None:
+            on_target_result(batch_output)
+
         if coordination_plan is not None:
             coordination_plan.apply(
                 batch,
@@ -1945,9 +1980,9 @@ class EAGLEWorkerV2(BaseSpecWorker):
         ):
             batch_output.next_draft_input = self.draft_worker._draft_extend_for_prefill(
                 batch,
-                batch_output.logits_output.hidden_states,
-                batch_output.next_token_ids,
-                batch_output.logits_output.mm_input_embeds,
+                target_hidden_states,
+                target_next_token_ids,
+                target_mm_input_embeds,
                 iteration_ids=iteration_ids,
             )
             return batch_output

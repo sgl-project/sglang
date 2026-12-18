@@ -125,16 +125,18 @@ class DeepEPMoE(FusedMoE):
             backend is not None
             and backend.is_flashinfer_cutedsl()
             and quant_config is not None
-            and quant_config.get_name()
-            in ("modelopt_fp4", "modelopt_mixed", "minimax_m3_nvfp4")
+            and (
+                quant_config.get_name()
+                in ("modelopt_fp4", "modelopt_mixed", "minimax_m3_nvfp4")
+                or isinstance(quant_config, Mxfp4Config)
+            )
         ):
             self.deprecate_flag = True
         elif (
             deep_gemm_wrapper.ENABLE_JIT_DEEPGEMM
             and backend is not None
             and backend.is_deep_gemm()
-            and quant_config is not None
-            and quant_config.get_name() == "mxfp4"
+            and isinstance(quant_config, Mxfp4Config)
         ):
             # MXFP4 experts (e.g. Kimi K3) on the DeepGEMM fp8_fp4 W4A8 path:
             # route through the modern FusedMoE runner (Mxfp4MoEMethod.apply).

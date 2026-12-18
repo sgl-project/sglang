@@ -1030,6 +1030,7 @@ def _static_state_entries(
         MHATokenToKVPoolMXFP8,
         MiniMaxSparseKVPool,
     )
+    from sglang.srt.mem_cache.mistral5_dsa_kv_pool import Mistral5DsaTokenToKVPool
     from sglang.srt.mem_cache.qsa_kv_pool import QSATokenToKVPool
 
     entries: List[Tuple[Any, Region, Any]] = []
@@ -1249,6 +1250,33 @@ def _static_state_entries(
                     add(StateType.DSA, dsa_ptrs, dsa_lens, dsa_item_lens)
                     if tail_ptrs:
                         add(StateType.DSA_TAIL, tail_ptrs, tail_lens, tail_item_lens)
+            elif isinstance(token_to_kv_pool, Mistral5DsaTokenToKVPool):
+                # Mistral 5 stores its paged FP8+FP32 index-K cache and optional
+                # block-128 FP8 KV scales on the hybrid pool beside an MHA (MQA)
+                # full-attention KV pool.
+                full_layer_ids = token_to_kv_pool.get_index_k_state_layer_ids()
+                dsa_ptrs, dsa_lens, dsa_item_lens = (
+                    token_to_kv_pool.get_index_k_state_buf_infos()
+                )
+                if dsa_ptrs:
+                    add(
+                        StateType.DSA,
+                        dsa_ptrs,
+                        dsa_lens,
+                        dsa_item_lens,
+                        layer_ids=full_layer_ids,
+                    )
+                scale_ptrs, scale_lens, scale_item_lens = (
+                    token_to_kv_pool.get_kv_scale_state_buf_infos()
+                )
+                if scale_ptrs:
+                    add(
+                        StateType.BLOCK_SCALE,
+                        scale_ptrs,
+                        scale_lens,
+                        scale_item_lens,
+                        layer_ids=full_layer_ids,
+                    )
             if isinstance(token_to_kv_pool, QSATokenToKVPool):
                 qsa_ptrs, qsa_lens, qsa_item_lens = (
                     token_to_kv_pool.get_qsa_pending_state_buf_infos()
