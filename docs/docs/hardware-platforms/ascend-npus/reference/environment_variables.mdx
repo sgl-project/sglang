@@ -63,6 +63,26 @@ This document provides a list of commonly used environment variables and aims to
       <td><code>128</code></td>
     </tr>
     <tr>
+      <td><code>SGLANG_NPU_ATTN_TP_ALLGATHER_MAX_BYTES</code></td>
+      <td>Largest aggregate output of one attention-TP AllGather on NPU. <br/> Larger tensors are gathered in row chunks. <br/> <code>&lt;= 0</code> disables the bound.</td>
+      <td><code>201326592</code> (192 MiB)</td>
+    </tr>
+    <tr>
+      <td><code>SGLANG_NPU_REDUCESCATTER_ALLREDUCE_FALLBACK</code></td>
+      <td>Runs every NPU ReduceScatter as an AllReduce plus this rank's slice. <br/> Use it to get past <code>Communication_Error_Get_Socket</code> (EI0006); <br/> every rank then receives the full tensor.</td>
+      <td><code>false</code></td>
+    </tr>
+    <tr>
+      <td><code>SGLANG_NPU_A5_MEGAMOE_WORKSPACE_GIB</code></td>
+      <td>On Arch35 with W4A4 MegaMoE, withholds this many GiB from the KV cache <br/> for the MegaMoE workspace and creates the EP buffer at the first forward. <br/> Unset creates the buffer before the KV cache is sized.</td>
+      <td><code>0</code></td>
+    </tr>
+    <tr>
+      <td><code>SGLANG_NPU_TRACE_MEGAMOE_WORKSPACE</code></td>
+      <td>Logs the rows, capacities, EP buffer size and allocator peak of <br/> each new MegaMoE shape once, for workspace sizing on the device.</td>
+      <td><code>false</code></td>
+    </tr>
+    <tr>
       <td><code>SGLANG_SCHEDULER_SKIP_ALL_GATHER</code></td>
       <td>Skips the scheduler's cross-DP-rank metadata all-gather on every step. <br/> Safe only when every DP rank sees the same forward mode and token <br/> counts (balanced DP load); there is no startup guard for uneven load.</td>
       <td><code>false</code></td>
