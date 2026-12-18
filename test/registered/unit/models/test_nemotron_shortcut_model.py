@@ -334,6 +334,7 @@ class TestDecayClamp(CustomTestCase):
             g_clamp_value=clamp,
             A_log=torch.tensor([-2.0, 0.0, 1.0, 2.7]),
             dt_bias=torch.tensor([-3.0, 0.5, 0.0, 1.0]),
+            _a_upper_cached=None,
         )
         a = torch.linspace(-30, 30, 241).repeat(4, 1).T.contiguous()
 

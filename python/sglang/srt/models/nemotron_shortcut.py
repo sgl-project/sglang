@@ -24,7 +24,7 @@ import functools
 import logging
 from array import array
 from collections.abc import Iterable
-from typing import List, Optional
+from typing import List, Optional, Union
 
 import torch
 import torch.nn.functional as F
@@ -64,6 +64,7 @@ from sglang.srt.layers.moe.utils import (
     get_moe_runner_backend,
 )
 from sglang.srt.layers.quantization import QuantizationConfig
+from sglang.srt.layers.quantization.modelopt_quant import ModelOptFp8LinearMethod
 from sglang.srt.layers.radix_attention import RadixAttention
 from sglang.srt.layers.radix_linear_attention import RadixLinearAttention
 from sglang.srt.layers.utils.common import add_prefix
@@ -80,6 +81,12 @@ from sglang.srt.model_executor.cuda_graph_config import (
 )
 from sglang.srt.model_executor.forward_batch_info import ForwardBatch
 from sglang.srt.model_loader.weight_utils import default_weight_loader
+from sglang.srt.models.nemotron_shortcut_residual import (
+    ReadOutput,
+    WideResidualRead,
+    WideResidualWrite,
+    wide_residual_boundary,
+)
 from sglang.srt.models.nemotron_shortcut_vision import (
     NemotronShortcutMultiModalProjector,
     nemotron_shortcut_image_features,
@@ -117,6 +124,18 @@ class NemotronShortcutWideResidualRead(nn.Module):
         self.logit = nn.Parameter(torch.empty(self.num_streams, dtype=torch.float32))
         # Branches run in the model dtype also when the streams are FP32.
         self.out_dtype = torch.get_default_dtype()
+        self._factors: Optional[torch.Tensor] = None
+
+    def finalize(self) -> None:
+        self._factors = torch.sigmoid(self.logit.detach()).float().contiguous()
+
+    def fused_read(self, norm: RMSNorm) -> WideResidualRead:
+        return WideResidualRead(
+            factors=self._factors,
+            norm_weight=norm.weight,
+            eps=norm.variance_epsilon,
+            out_dtype=self.out_dtype,
+        )
 
     def forward(self, streams: torch.Tensor) -> torch.Tensor:
         factors = torch.sigmoid(self.logit).to(streams.dtype)
@@ -136,6 +155,36 @@ class NemotronShortcutWideResidualConnection(nn.Module):
         self.write_logit = nn.Parameter(torch.empty(shape, dtype=torch.float32))
         self.retention_logit = nn.Parameter(torch.empty(shape, dtype=torch.float32))
         self.out_dtype = torch.get_default_dtype()
+        self._read: Optional[torch.Tensor] = None
+        self._write: Optional[torch.Tensor] = None
+        self._retention: Optional[torch.Tensor] = None
+
+    def finalize(self) -> None:
+        self._read = torch.sigmoid(self.read_logit.detach()).float().contiguous()
+        self._write = (
+            (2.0 * torch.sigmoid(self.write_logit.detach())).float().contiguous()
+        )
+        self._retention = (
+            (1.0 - self.max_forget * torch.sigmoid(-self.retention_logit.detach()))
+            .float()
+            .contiguous()
+        )
+
+    def fused_read(
+        self, norm: RMSNorm, fp8_linears: tuple[nn.Module, ...] = ()
+    ) -> WideResidualRead:
+        return WideResidualRead(
+            factors=self._read,
+            norm_weight=norm.weight,
+            eps=norm.variance_epsilon,
+            out_dtype=self.out_dtype,
+            fp8_linears=fp8_linears,
+        )
+
+    def fused_write(self, update: torch.Tensor) -> WideResidualWrite:
+        return WideResidualWrite(
+            update=update, retention=self._retention, gain=self._write
+        )
 
     def read(self, streams: torch.Tensor) -> torch.Tensor:
         factors = torch.sigmoid(self.read_logit).to(streams.dtype)
@@ -151,6 +200,25 @@ class NemotronShortcutWideResidualConnection(nn.Module):
             split, update.to(streams.dtype).unsqueeze(1), write.view(1, -1, 1)
         )
         return out.view(streams.shape)
+
+
+def finalize_wide_residual(model: nn.Module) -> None:
+    """Precompute the parameter-only coefficients of every wide-residual read/write
+    and GDP decay bound, once the weights are in place."""
+    for module in model.modules():
+        if isinstance(
+            module,
+            (
+                NemotronShortcutWideResidualRead,
+                NemotronShortcutWideResidualConnection,
+                NemotronShortcutGDPMixer,
+            ),
+        ):
+            module.finalize()
+    # Second pass: the block-boundary reads need every coefficient above.
+    for module in model.modules():
+        if isinstance(module, NemotronShortcutTextModel):
+            module.finalize_reads()
 
 
 # ---------------------------------------------------------------------------
@@ -239,6 +307,8 @@ class NemotronShortcutGDPMixer(nn.Module):
         # FP32 so FlashInfer's decode kernel reads them in place.
         self.A_log = nn.Parameter(torch.empty(self.num_heads, dtype=torch.float32))
         self.dt_bias = nn.Parameter(torch.empty(self.num_heads, dtype=torch.float32))
+        # Set by finalize() once the weights are loaded.
+        self._a_upper_cached: Optional[torch.Tensor] = None
         self.norm = RMSNormGated(
             self.value_dim,
             eps=config.gdp_norm_eps,
@@ -282,13 +352,36 @@ class NemotronShortcutGDPMixer(nn.Module):
         out, _ = self.out_proj(core)
         return out
 
+    def finalize(self) -> None:
+        with torch.no_grad():
+            self._a_upper_cached = (
+                _decay_input_upper(
+                    g_clamp_value=self.g_clamp_value,
+                    A_log=self.A_log,
+                    dt_bias=self.dt_bias,
+                )
+                .float()
+                .contiguous()
+            )
+
     def _clamp_decay_input(self, a: torch.Tensor) -> torch.Tensor:
         """g.clamp_min(-c) applied through a: the kernels form
         g = -exp(A_log) * softplus(a + dt_bias), so g >= -c is exactly
         a <= log(expm1(c * exp(-A_log))) - dt_bias."""
-        bound = torch.expm1(self.g_clamp_value * torch.exp(-self.A_log))
-        upper = torch.log(bound.clamp_min(torch.finfo(torch.float32).tiny))
-        return torch.minimum(a.float(), upper - self.dt_bias).to(a.dtype)
+        upper = self._a_upper_cached
+        if upper is None:
+            upper = _decay_input_upper(
+                g_clamp_value=self.g_clamp_value, A_log=self.A_log, dt_bias=self.dt_bias
+            )
+        return torch.minimum(a.float(), upper).to(a.dtype)
+
+
+def _decay_input_upper(
+    *, g_clamp_value: float, A_log: torch.Tensor, dt_bias: torch.Tensor
+) -> torch.Tensor:
+    bound = torch.expm1(g_clamp_value * torch.exp(-A_log))
+    upper = torch.log(bound.clamp_min(torch.finfo(torch.float32).tiny))
+    return upper - dt_bias
 
 
 def gdp_in_proj_blocks(config: PretrainedConfig) -> list[tuple[int, int]]:
@@ -379,21 +472,52 @@ class NemotronShortcutAttention(nn.Module):
             prefix=add_prefix("attn", prefix),
         )
 
+    def fp8_input_linears(self) -> tuple[nn.Module, ...]:
+        """The linears that read the attention input, in the order forward takes
+        pre-quantized inputs; empty unless each takes static-scale FP8 input."""
+        if self.indexer is None:
+            return ()
+        linears = (self.qkv_proj, self.indexer.q_proj, self.indexer.k_proj)
+        if all(_takes_static_fp8_input(linear) for linear in linears):
+            return linears
+        return ()
+
     def forward(
-        self, hidden_states: torch.Tensor, forward_batch: ForwardBatch
+        self,
+        hidden_states: Union[torch.Tensor, tuple[torch.Tensor, ...]],
+        forward_batch: ForwardBatch,
     ) -> torch.Tensor:
-        qkv, _ = self.qkv_proj(hidden_states)
+        # A tuple holds the FP8 inputs of fp8_input_linears(), each quantized at
+        # its linear's static input scale.
+        if isinstance(hidden_states, tuple):
+            qkv_input, index_q_input, index_k_input = hidden_states
+        else:
+            qkv_input = index_q_input = index_k_input = hidden_states
+        qkv, _ = self.qkv_proj(qkv_input)
         q, k, v = qkv.split([self.q_size, self.kv_size, self.kv_size], dim=-1)
         if self.indexer is None:
             out = self.attn(q, k, v, forward_batch)
         else:
-            index_q, _ = self.indexer.q_proj(hidden_states)
-            index_k, _ = self.indexer.k_proj(hidden_states)
+            index_q, _ = self.indexer.q_proj(index_q_input)
+            index_k, _ = self.indexer.k_proj(index_k_input)
             out = self.attn(
                 q, k, v, forward_batch, sdsa_index_q=index_q, sdsa_index_k=index_k
             )
         out, _ = self.o_proj(out)
         return out
+
+
+def _takes_static_fp8_input(linear: nn.Module) -> bool:
+    """Whether ``linear`` runs a per-tensor static FP8 GEMM that takes an FP8
+    activation quantized at ``linear.input_scale`` as is."""
+    method = linear.quant_method
+    return (
+        isinstance(method, ModelOptFp8LinearMethod)
+        and method.quant_config.is_checkpoint_fp8_serialized
+        and not method.use_marlin
+        and not method.use_sm120_fp8
+        and linear.bias is None
+    )
 
 
 class NemotronShortcutIndexer(nn.Module):
@@ -625,11 +749,43 @@ class NemotronShortcutSingleBranchLayer(nn.Module):
         if forward_batch.forward_mode.is_idle():
             return streams
         branch_input = self.input_layernorm(self.residual_connection.read(streams))
+        return self.residual_connection.write(
+            streams, self._branch(branch_input, forward_batch)
+        )
+
+    def _branch(
+        self, branch_input: torch.Tensor, forward_batch: ForwardBatch
+    ) -> torch.Tensor:
         if self.is_mlp:
-            update = self.mlp(branch_input)
-        else:
-            update = self.mixer(branch_input, forward_batch)
-        return self.residual_connection.write(streams, update)
+            return self.mlp(branch_input)
+        return self.mixer(branch_input, forward_batch)
+
+    def fused_reads(self) -> tuple[WideResidualRead, ...]:
+        """The normed reads this block takes from the previous boundary."""
+        return (self.residual_connection.fused_read(self.input_layernorm),)
+
+    def forward_fused(
+        self,
+        streams: torch.Tensor,
+        inputs: tuple[ReadOutput, ...],
+        *,
+        next_reads: tuple[WideResidualRead, ...],
+        store: bool,
+        forward_batch: ForwardBatch,
+    ) -> tuple[Optional[torch.Tensor], tuple[ReadOutput, ...]]:
+        """forward, with this block's write and the next block's reads in one
+        boundary kernel; ``inputs`` are the outputs of fused_reads()."""
+        writes = ()
+        if not forward_batch.forward_mode.is_idle():
+            update = self._branch(inputs[0], forward_batch)
+            writes = (self.residual_connection.fused_write(update),)
+        return wide_residual_boundary(
+            streams,
+            num_streams=self.residual_connection.num_streams,
+            writes=writes,
+            reads=next_reads,
+            store=store,
+        )
 
 
 class ShortcutMoELayer(nn.Module):
@@ -654,8 +810,10 @@ class ShortcutMoELayer(nn.Module):
         mixer = _build_mixer(config, layer_type, layer_id, quant_config, prefix)
         if self.uses_gdp:
             self.mixer = mixer
+            self.mixer_fp8_linears = ()
         else:
             self.self_attn = mixer
+            self.mixer_fp8_linears = mixer.fp8_input_linears()
 
     def forward(
         self, streams: torch.Tensor, forward_batch: ForwardBatch
@@ -673,6 +831,51 @@ class ShortcutMoELayer(nn.Module):
         )
         update = self.moe(routed_input, shared_input, forward_batch)
         return self.moe_residual_connection.write(streams, update)
+
+    def fused_reads(self) -> tuple[WideResidualRead, ...]:
+        """The routed read, then the mixer read; the latter is FP8 when the
+        attention's input linears take static-scale FP8."""
+        return (
+            self.shortcut_read.fused_read(self.shortcut_input_layernorm),
+            self.mixer_residual_connection.fused_read(
+                self.input_layernorm, fp8_linears=self.mixer_fp8_linears
+            ),
+        )
+
+    def forward_fused(
+        self,
+        streams: torch.Tensor,
+        inputs: tuple[ReadOutput, ...],
+        *,
+        next_reads: tuple[WideResidualRead, ...],
+        store: bool,
+        forward_batch: ForwardBatch,
+    ) -> tuple[Optional[torch.Tensor], tuple[ReadOutput, ...]]:
+        """forward in two boundary kernels: the mixer write with the MoE read,
+        whose streams are not stored, then both writes again from the block
+        input with the next block's reads."""
+        routed_input, mixer_input = inputs
+        num_streams = self.mixer_residual_connection.num_streams
+        writes = ()
+        if not forward_batch.forward_mode.is_idle():
+            mixer = self.mixer if self.uses_gdp else self.self_attn
+            mixer_out = mixer(mixer_input, forward_batch)
+            writes = (self.mixer_residual_connection.fused_write(mixer_out),)
+        _, (shared_input,) = wide_residual_boundary(
+            streams,
+            num_streams=num_streams,
+            writes=writes,
+            reads=(self.moe_residual_connection.fused_read(self.pre_moe_layernorm),),
+            store=False,
+        )
+        update = self.moe(routed_input, shared_input, forward_batch)
+        return wide_residual_boundary(
+            streams,
+            num_streams=num_streams,
+            writes=writes + (self.moe_residual_connection.fused_write(update),),
+            reads=next_reads,
+            store=store,
+        )
 
 
 class NemotronShortcutMoEAttentionLayer(nn.Module):
@@ -740,6 +943,14 @@ class NemotronShortcutTextModel(nn.Module):
         self.layers = nn.ModuleList(layers)
         self.residual_readout = NemotronShortcutWideResidualRead(config)
         self.norm = RMSNorm(config.hidden_size, eps=config.rms_norm_eps)
+        # Per block: the reads it takes from the boundary before it, then the
+        # final readout; None until finalize_reads (the eager path).
+        self._boundary_reads: Optional[tuple[tuple[WideResidualRead, ...], ...]] = None
+
+    def finalize_reads(self) -> None:
+        self._boundary_reads = tuple(layer.fused_reads() for layer in self.layers) + (
+            (self.residual_readout.fused_read(self.norm),),
+        )
 
     def get_input_embeddings(self) -> VocabParallelEmbedding:
         return self.embed_tokens
@@ -752,11 +963,38 @@ class NemotronShortcutTextModel(nn.Module):
     ) -> torch.Tensor:
         if input_embeds is None:
             input_embeds = self.embed_tokens(input_ids)
+        if self._boundary_reads is not None:
+            return self._forward_fused(input_embeds, forward_batch)
         # The wide residual streams are carried in FP32.
         streams = input_embeds.repeat(1, self.num_streams).float()
         for layer in self.layers:
             streams = layer(streams, forward_batch)
         return self.norm(self.residual_readout(streams))
+
+    def _forward_fused(
+        self, input_embeds: torch.Tensor, forward_batch: ForwardBatch
+    ) -> torch.Tensor:
+        """One boundary kernel between consecutive blocks: the block's writes,
+        the stream store and the next block's normed reads."""
+        reads = self._boundary_reads
+        streams, inputs = wide_residual_boundary(
+            input_embeds,
+            num_streams=self.num_streams,
+            writes=(),
+            reads=reads[0],
+            store=True,
+            broadcast=True,
+        )
+        last = len(self.layers) - 1
+        for i, layer in enumerate(self.layers):
+            streams, inputs = layer.forward_fused(
+                streams,
+                inputs,
+                next_reads=reads[i + 1],
+                store=i < last,
+                forward_batch=forward_batch,
+            )
+        return inputs[0]
 
 
 def _prefill_graph_enabled() -> bool:
@@ -948,6 +1186,7 @@ class NemotronShortcutForConditionalGeneration(nn.Module):
                 name for name in params_dict if name.startswith("model.vision_tower.")
             )
         warn_unloaded_params(params_dict, loaded)
+        finalize_wide_residual(self)
 
 
 _STACKED_QKV = (
