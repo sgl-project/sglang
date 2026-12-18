@@ -183,7 +183,7 @@ class TestBiasedGroupedTopK(CustomTestCase):
                             (34, 256),
                             (34, 384),
                         ]:
-                            for topk in [6, 8]:
+                            for topk in [6, 8, 22]:
                                 self._run_single_test(
                                     M,
                                     E_num,

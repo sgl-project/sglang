@@ -926,7 +926,9 @@ at::Tensor causal_conv1d_update_cpu(
           batch,
           dim,
           seqlen,
-          width);
+          width,
+          conv_states.size(0),
+          pad_slot_id);
     });
     return out;
   }
