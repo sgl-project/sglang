@@ -1091,6 +1091,18 @@ inline at::vec::Vectorized<float> softplus(const at::vec::Vectorized<float>& x, 
   return Vec::blendv(Vec::blendv(log1pex, expx, mask_lo), x, mask_hi);
 }
 
+// Write the updated state back while DRAM is idle; left dirty, it is evicted inside the next GEMM's weight stream.
+#if defined(CPU_CAPABILITY_AVX512)
+__attribute__((target("clwb"))) inline void write_back_lines(float* p, int64_t numel) {
+  char* c = reinterpret_cast<char*>(p);
+  for (int64_t off = 0; off < numel * int64_t(sizeof(float)); off += 64) {
+    _mm_clwb(c + off);
+  }
+}
+#else
+inline void write_back_lines(float*, int64_t) {}
+#endif
+
 template <typename scalar_t, typename param_t>
 void fused_sigmoid_gating_delta_rule_update_kernel_impl(
     const scalar_t* __restrict__ q_ptr,
@@ -1285,6 +1297,7 @@ void fused_sigmoid_gating_delta_rule_update_kernel_impl(
         }
         o_ptr[o_offset + dvi] = o_val;
       }
+      write_back_lines(state_ptr + state_offset, head_dim * v_head_dim);
       data_index_step(bi, batch_size, si, seq_len, ni, v_num_heads);
     }
   });
