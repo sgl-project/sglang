@@ -1568,13 +1568,13 @@ class Engine(EngineScoreMixin, EngineBase):
         stay on the parent's schedulers. Use it to spread the per-request Python
         work of one engine over several processes (what ``sglang serve`` does with
         uvicorn workers). ``parent_pid`` defaults to the multiprocessing parent, so
-        children spawned by the parent can omit it. Weight updates and other RPCs
-        must go through the parent Engine.
+        children spawned by the parent can omit it. The attaching process must
+        inherit the parent's environment, which carries the secret that names
+        and authenticates the launch-args segment. Weight updates and other
+        RPCs must go through the parent Engine.
         """
         parent_pid = get_main_process_id() if parent_pid is None else parent_pid
-        port_args, server_args, scheduler_info = read_from_shared_memory(
-            f"multi_tokenizer_args_{parent_pid}"
-        )
+        port_args, server_args, scheduler_info = read_from_shared_memory(parent_pid)
         publish(server_args, role="tokenizer")
         self = cls.__new__(cls)
         self._attached = True

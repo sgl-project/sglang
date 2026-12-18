@@ -289,9 +289,7 @@ async def init_multi_tokenizer() -> ServerArgs:
 
     # Read configuration from shared memory
     main_pid = get_main_process_id()
-    port_args, server_args, scheduler_info = read_from_shared_memory(
-        f"multi_tokenizer_args_{main_pid}"
-    )
+    port_args, server_args, scheduler_info = read_from_shared_memory(main_pid)
     server_args: ServerArgs
     port_args: PortArgs
 

@@ -18,7 +18,9 @@ from __future__ import annotations
 import binascii
 import io
 import pickle
+import re
 from multiprocessing.reduction import ForkingPickler
+from multiprocessing.resource_sharer import DupFd
 from typing import List, Union
 
 import pybase64
@@ -65,20 +67,17 @@ class MultiprocessingSerializer:
 
     @staticmethod
     def deserialize(data):
-        """
-        Deserialize a previously serialized object.
+        """Deserialize a ForkingPickler payload from a trusted local peer.
 
-        Args:
-            data (bytes or str): The serialized data, optionally base64-encoded.
-
-        Returns:
-            The deserialized Python object.
+        Unlike ``safe_pickle_loads``, this accepts the tensor IPC handles
+        that weight updates exist to receive, so callers must not expose it
+        to unauthenticated network input.
         """
         if isinstance(data, str):
             # Decode base64 string to bytes
             data = pybase64.b64decode(data, validate=True)
 
-        return SafeUnpickler(io.BytesIO(data)).load()
+        return _TensorIpcUnpickler(io.BytesIO(data)).load()
 
 
 SerializedTensorPayload = Union[str, bytes, bytearray, memoryview]
@@ -123,7 +122,156 @@ def _safe_load_torch_storage(data: bytes):
     return storage
 
 
+# torch::NewProcessWideShmHandle: /torch_<pid>_<random>_<counter>, managed
+# through the torch_shm_manager socket libshm creates beside it.
+_TORCH_SHM_HANDLE = re.compile(rb"/torch_[0-9]+_[0-9]+_[0-9]+")
+_TORCH_SHM_MANAGER = re.compile(
+    rb"(/[^\x00\r\n]*)?/torch-shm-dir-[^/\x00\r\n]+/manager\.sock"
+)
+# Matches torch::CUDA_IPC_REF_COUNTER_FILE_SIZE in torch/csrc/CudaIPCTypes.h.
+_CUDA_IPC_REF_COUNTER_FILE_SIZE = 10000
+
+
+def _check_storage_cls(cls):
+    if not isinstance(cls, type) or (
+        cls not in torch._storage_classes
+        and cls not in (torch.UntypedStorage, torch.storage.TypedStorage)
+    ):
+        raise pickle.UnpicklingError("Expected a Torch storage class")
+
+
+def _check_torch_shm_handle(handle):
+    if not isinstance(handle, bytes) or not _TORCH_SHM_HANDLE.fullmatch(handle):
+        raise pickle.UnpicklingError(
+            "Shared-memory handle was not created for a Torch tensor"
+        )
+
+
+def _check_torch_shm_manager(manager):
+    if (
+        not isinstance(manager, bytes)
+        or not _TORCH_SHM_MANAGER.fullmatch(manager)
+        or b".." in manager.split(b"/")
+    ):
+        raise pickle.UnpicklingError("Shared-memory manager is not a Torch manager")
+
+
+def _rebuild_torch_storage_filename(cls, manager, handle, size, dtype=None):
+    # Torch's helper maps any named POSIX segment read-write, including
+    # segments that hold something other than tensor bytes. A trainer using
+    # the file_system sharing strategy only ever sends handles Torch minted
+    # for its own storage, so refuse everything else instead of copying the
+    # storage out, which would double host memory on a CPU weight update.
+    _check_storage_cls(cls)
+    _check_torch_shm_handle(handle)
+    _check_torch_shm_manager(manager)
+    _check_storage_size(size)
+    from torch.multiprocessing.reductions import rebuild_storage_filename
+
+    return rebuild_storage_filename(cls, manager, handle, size, dtype)
+
+
+def _check_storage_size(size):
+    if not isinstance(size, int) or isinstance(size, bool) or size < 0:
+        raise pickle.UnpicklingError("Invalid shared-memory storage size")
+
+
+class _ReceivedDupFd(DupFd):
+    """A DupFd as a producer pickles it: an empty object carrying `_id`.
+
+    Calling the real constructor from a payload would dup a descriptor
+    number in this process and register it with this process's own resource
+    sharer, which skips the authkey check that receiving a descriptor from
+    the producer normally goes through. NEWOBJ doesn't run __init__, so a
+    legitimate payload is unaffected.
+    """
+
+    def __init__(self, *args, **kwargs):
+        raise pickle.UnpicklingError(
+            "DupFd must come from a producer's resource sharer"
+        )
+
+
+def _rebuild_torch_storage_fd(cls, df, size):
+    _check_storage_cls(cls)
+    _check_storage_size(size)
+    if type(df) is not _ReceivedDupFd or set(vars(df)) != {"_id"}:
+        raise pickle.UnpicklingError(
+            "File descriptor did not come from a resource sharer"
+        )
+    ident = df._id
+    if not (
+        isinstance(ident, tuple)
+        and len(ident) == 2
+        and isinstance(ident[0], str)
+        and "\x00" not in ident[0]
+        and ident[0].rsplit("/", 1)[-1].startswith("listener-")
+        and isinstance(ident[1], int)
+        and not isinstance(ident[1], bool)
+        and ident[1] > 0
+    ):
+        raise pickle.UnpicklingError(
+            "File descriptor did not come from a resource sharer"
+        )
+    from torch.multiprocessing.reductions import rebuild_storage_fd
+
+    # Pass a fresh DupFd so a payload cannot shadow `detach` via BUILD.
+    clean_df = DupFd.__new__(DupFd)
+    clean_df._id = ident
+    return rebuild_storage_fd(cls, clean_df, size)
+
+
+def _check_cuda_ipc_args(
+    tensor_cls,
+    tensor_size,
+    tensor_stride,
+    tensor_offset,
+    storage_cls,
+    dtype,
+    storage_device,
+    storage_handle,
+    storage_size_bytes,
+    storage_offset_bytes,
+    requires_grad,
+    ref_counter_handle,
+    ref_counter_offset,
+    event_handle,
+    event_sync_required,
+):
+    _check_storage_cls(storage_cls)
+    _check_storage_size(storage_size_bytes)
+    if storage_handle is not None and storage_size_bytes != 0:
+        _check_torch_shm_handle(ref_counter_handle)
+        if (
+            not isinstance(ref_counter_offset, int)
+            or isinstance(ref_counter_offset, bool)
+            or not (0 <= ref_counter_offset < _CUDA_IPC_REF_COUNTER_FILE_SIZE)
+        ):
+            raise pickle.UnpicklingError("Invalid CUDA IPC ref-counter offset")
+
+
+def _rebuild_torch_cuda_tensor(*args):
+    _check_cuda_ipc_args(*args)
+    from torch.multiprocessing.reductions import rebuild_cuda_tensor
+
+    return rebuild_cuda_tensor(*args)
+
+
+def _rebuild_torch_cuda_tensor_modified(*args):
+    _check_cuda_ipc_args(*args)
+    from sglang.srt.utils.patch_torch import _rebuild_cuda_tensor_modified
+
+    return _rebuild_cuda_tensor_modified(*args)
+
+
 class SafeUnpickler(pickle.Unpickler):
+    """Unpickler for payloads that carry their data inline.
+
+    Nothing here opens a file, socket, shared-memory segment, or device
+    allocation named by the payload. Tensor IPC handles live in
+    ``_TensorIpcUnpickler``, behind ``MultiprocessingSerializer``.
+    """
+
     # Standard-library modules expose powerful callables alongside harmless data
     # types. Keep these globals exact so a newly added callable is denied by
     # default instead of silently expanding the unpickling attack surface.
@@ -152,9 +300,6 @@ class SafeUnpickler(pickle.Unpickler):
         ("functools", "partial"),
         ("itertools", "chain"),
         ("itertools", "repeat"),
-        ("multiprocessing.reduction", "_rebuild_partial"),
-        ("multiprocessing.reduction", "_rebuild_socket"),
-        ("multiprocessing.resource_sharer", "DupFd"),
         ("types", "SimpleNamespace"),
         ("_codecs", "encode"),
         # --- PyTorch data containers & rebuild functions ---
@@ -306,22 +451,6 @@ class SafeUnpickler(pickle.Unpickler):
         ("torch.cuda", "IntStorage"),
         ("torch.cuda", "LongStorage"),
         ("torch.cuda", "ShortStorage"),
-        ("torch.multiprocessing.reductions", "rebuild_tensor"),
-        ("torch.multiprocessing.reductions", "rebuild_meta_tensor"),
-        ("torch.multiprocessing.reductions", "rebuild_cuda_tensor"),
-        ("sglang.srt.utils.patch_torch", "_rebuild_cuda_tensor_modified"),
-        ("torch_npu.multiprocessing.reductions", "rebuild_npu_tensor"),
-        ("sglang.srt.utils.patch_torch", "_rebuild_npu_tensor_modified"),
-        ("torch_mlu.mlu.reductions", "rebuild_mlu_tensor"),
-        ("sglang.srt.utils.patch_torch", "_rebuild_mlu_tensor_modified"),
-        ("torch.multiprocessing.reductions", "rebuild_nested_tensor"),
-        ("torch.multiprocessing.reductions", "rebuild_sparse_coo_tensor"),
-        ("torch.multiprocessing.reductions", "rebuild_sparse_compressed_tensor"),
-        ("torch.multiprocessing.reductions", "rebuild_storage_fd"),
-        ("torch.multiprocessing.reductions", "rebuild_storage_filename"),
-        ("torch.multiprocessing.reductions", "rebuild_storage_empty"),
-        ("torch.multiprocessing.reductions", "rebuild_typed_storage"),
-        ("torch.multiprocessing.reductions", "rebuild_typed_storage_child"),
         ("torch", "per_tensor_affine"),
         ("torch", "per_tensor_symmetric"),
         ("torch", "per_channel_affine"),
@@ -342,16 +471,66 @@ class SafeUnpickler(pickle.Unpickler):
         ("sglang.srt.model_executor.model_runner", "LocalSerializedTensor"),
     }
 
+    # Globals whose real implementation does more than the payload needs.
+    # Torch's _load_from_bytes, for one, calls an unrestricted nested
+    # torch.load.
+    REPLACED_GLOBALS = {
+        ("torch.storage", "_load_from_bytes"): _safe_load_torch_storage,
+    }
+
     def find_class(self, module, name):
-        if (module, name) == ("torch.storage", "_load_from_bytes"):
-            # Torch's helper calls an unrestricted nested torch.load.
-            return _safe_load_torch_storage
+        replacement = self.REPLACED_GLOBALS.get((module, name))
+        if replacement is not None:
+            return replacement
         if (module, name) in self.ALLOWED_GLOBALS:
             return super().find_class(module, name)
 
         raise RuntimeError(
             f"Blocked unsafe global ({module}.{name}) during pickle deserialization"
         )
+
+
+class _TensorIpcUnpickler(SafeUnpickler):
+    # ForkingPickler doesn't inline tensors; it sends handles to shared
+    # memory, file descriptors, and device allocations, and these helpers
+    # open them. That's the point of a weight update from a local trainer,
+    # but it also means a payload can name resources this process didn't
+    # create, so SafeUnpickler itself stays inline-only and only
+    # MultiprocessingSerializer reaches this class.
+    ALLOWED_GLOBALS = SafeUnpickler.ALLOWED_GLOBALS | {
+        ("multiprocessing.reduction", "_rebuild_partial"),
+        ("torch.multiprocessing.reductions", "rebuild_tensor"),
+        ("torch.multiprocessing.reductions", "rebuild_meta_tensor"),
+        ("torch_npu.multiprocessing.reductions", "rebuild_npu_tensor"),
+        ("sglang.srt.utils.patch_torch", "_rebuild_npu_tensor_modified"),
+        ("torch_mlu.mlu.reductions", "rebuild_mlu_tensor"),
+        ("sglang.srt.utils.patch_torch", "_rebuild_mlu_tensor_modified"),
+        ("torch.multiprocessing.reductions", "rebuild_nested_tensor"),
+        ("torch.multiprocessing.reductions", "rebuild_sparse_coo_tensor"),
+        ("torch.multiprocessing.reductions", "rebuild_sparse_compressed_tensor"),
+        ("torch.multiprocessing.reductions", "rebuild_storage_empty"),
+        ("torch.multiprocessing.reductions", "rebuild_typed_storage"),
+        ("torch.multiprocessing.reductions", "rebuild_typed_storage_child"),
+    }
+    REPLACED_GLOBALS = {
+        **SafeUnpickler.REPLACED_GLOBALS,
+        (
+            "torch.multiprocessing.reductions",
+            "rebuild_cuda_tensor",
+        ): _rebuild_torch_cuda_tensor,
+        (
+            "sglang.srt.utils.patch_torch",
+            "_rebuild_cuda_tensor_modified",
+        ): _rebuild_torch_cuda_tensor_modified,
+        (
+            "torch.multiprocessing.reductions",
+            "rebuild_storage_filename",
+        ): _rebuild_torch_storage_filename,
+        ("torch.multiprocessing.reductions", "rebuild_storage_fd"): (
+            _rebuild_torch_storage_fd
+        ),
+        ("multiprocessing.resource_sharer", "DupFd"): _ReceivedDupFd,
+    }
 
 
 def safe_pickle_load(fp):
