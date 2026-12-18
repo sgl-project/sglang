@@ -60,7 +60,7 @@ def _rms_norm_gate_fwd_kernel(
     HAS_GATE: tl.constexpr,
 ):
     # BLOCK_M (token, head) rows per program; fp32 RMS reduction over head_dim.
-    pid = tl.program_id(0)
+    pid = tl.program_id(0).to(tl.int64)
     rows = pid * BLOCK_M + tl.arange(0, BLOCK_M)
     row_mask = rows < N
     cols = tl.arange(0, BD)
