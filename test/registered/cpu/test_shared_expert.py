@@ -292,13 +292,12 @@ class TestSharedExpert(CustomTestCase):
                 .to(torch.float8_e4m3fn)
             )
             w1s = (
-                torch.randn(1, 2 * n_fp8 // BLOCK_N, k_fp8 // BLOCK_K)
-                * factor_for_scale
-            )
+                torch.rand(1, 2 * n_fp8 // BLOCK_N, k_fp8 // BLOCK_K) + 0.5
+            ) * factor_for_scale
             w2s = (
-                torch.randn(1, k_fp8 // BLOCK_N, n_fp8 // BLOCK_K)
+                torch.rand(1, k_fp8 // BLOCK_N, n_fp8 // BLOCK_K)
                 * factor_for_scale
-                * 0.05
+                * (0.05 / math.sqrt(n_fp8))
             )
             w1_scaled = scaled_weight(w1_fp8, w1s).view(2 * n_fp8, k_fp8)
             w2_scaled = scaled_weight(w2_fp8, w2s).view(k_fp8, n_fp8)
