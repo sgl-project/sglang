@@ -176,6 +176,22 @@ def test_sharded_component_accuracy_launches_all_ranks(monkeypatch, num_gpus):
     ]
 
 
+def test_two_gpu_qwen_graph_runs_only_parallel_variants(monkeypatch):
+    target_dir = Path(__file__).resolve().parents[1] / "server"
+    rel = "../unit/test_qwen3_encoder_graph_cuda.py"
+    targets = []
+
+    def record(files, **kwargs):
+        targets.extend(files)
+        return 0, [], {}
+
+    monkeypatch.setattr(run_suite, "run_pytest", record)
+    run_suite._run_standalone_file("2-gpu", rel, target_dir)
+    assert targets == [
+        f"{target_dir / rel}::test_tensor_parallel_encoder_replays_bitwise_like_eager"
+    ]
+
+
 def test_failing_cases_do_not_skip_the_shards_standalone_files(monkeypatch, tmp_path):
     """Standalone files used to own a shard, so cases could not block them."""
     standalone_rel = "../single_test_file/test_disagg_server.py"

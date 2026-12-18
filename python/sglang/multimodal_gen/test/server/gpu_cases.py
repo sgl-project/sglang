@@ -1859,6 +1859,9 @@ TWO_GPU_UNIT_NODES = {
     "../unit/test_async_output_save.py": [
         "test_finalize_materializes_pixels_on_nonzero_worker_device"
     ],
+    "../unit/test_qwen3_encoder_graph_cuda.py": [
+        "test_tensor_parallel_encoder_replays_bitwise_like_eager"
+    ],
     "../unit/test_text_encoding_cache.py": [
         "test_fsdp_group_reuse_agrees_across_shards_and_expires"
     ],
