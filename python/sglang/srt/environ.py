@@ -2022,7 +2022,6 @@ class Envs:
     SGLANG_TSEL4_K1SLIM = EnvStr("")
     # TSEL2 S0: stage the post-verify graph inputs on a side stream during the verify forward
     SGLANG_TSEL2_PRESTAGE = EnvBool(False)
-    SGLANG_TSEL2_PRESTAGE_CHECK = EnvBool(False)
     SGLANG_TSEL5_PDL = EnvBool(False)
     # Qwen3.8 Rubin TEP HC up' gate tail (hcpf_splitk GSH): bits 4 (x4 TMEM load) and 128 (speculative fast-form store,
     # served redo only in a warp with an out-of-range sigmoid denominator); 0 = the served tail. Same bits either way.

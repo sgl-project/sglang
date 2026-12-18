@@ -42,8 +42,6 @@ _STAGED_SEQ_LENS = envs.SGLANG_PERFLL_STEP5A_SEQ_LENS.get()
 # TSEL2 S0 (SGLANG_TSEL2_PRESTAGE, Rubin TEP default): a replayable round's staging copy is enqueued before the
 # verify forward on a staging stream, so it runs during the verify instead of between the verify and post-verify graphs
 _PRESTAGE = envs.SGLANG_TSEL2_PRESTAGE.get()
-# SGLANG_TSEL2_PRESTAGE_CHECK: device compare of the staged copies against their sources at run() (TSEL2_PRESTAGE_CHECK log)
-_PRESTAGE_CHECK = envs.SGLANG_TSEL2_PRESTAGE_CHECK.get()
 
 
 def simulated_acc_len_generator(seed: int) -> torch.Generator:
@@ -603,8 +601,7 @@ class _PostVerifyGraphs:
         self._pre = (key, undo, slot, done, inputs)
         if ("pre", key) not in self._pre_logged:
             self._pre_logged.add(("pre", key))
-            print(f"TSEL2_PRESTAGE ENGAGED key={key} turn={turn} sim={int(sim_len is not None)} "
-                  f"check={int(_PRESTAGE_CHECK)}", flush=True)
+            print(f"TSEL2_PRESTAGE ENGAGED key={key} turn={turn} sim={int(sim_len is not None)}", flush=True)
 
     def _drop_pre(self, why: str) -> Optional[tuple]:
         """Order the current stream after a pending prestage's copy and clear it; returns it."""
@@ -680,19 +677,6 @@ class _PostVerifyGraphs:
             host_trace.mark(host_trace.PVA)
             host_trace.mark(host_trace.PVB)
             host_trace.mark(host_trace.PVC)
-        if _PRESTAGE_CHECK:
-            if not hasattr(self, "_pre_chk"):
-                self._pre_chk = torch.zeros(2, dtype=torch.int64, device=slot.staged["seq_lens"].device)
-                self._pre_n = 0
-            bad = None
-            for name, src in inputs.items():
-                b = (slot.staged[name] != src).any()
-                bad = b if bad is None else bad | b
-            self._pre_chk[0] += 1
-            self._pre_chk[1] += bad.to(torch.int64)
-            self._pre_n += 1
-            if self._pre_n % 256 == 1:
-                logger.info("TSEL2_PRESTAGE_CHECK replays=%d staged=%s", self._pre_n, self._pre_chk.tolist())
         self.last_slot = slot
         return self._replay(slot, g5)
 
