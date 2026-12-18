@@ -1483,10 +1483,10 @@ class Envs:
     # Largest aggregate output of one NPU attention-TP AllGather. Larger tensors
     # are gathered in row chunks. <= 0 disables the bound.
     SGLANG_NPU_ATTN_TP_ALLGATHER_MAX_BYTES = EnvInt(192 * 1024 * 1024)
-    # Largest aggregate input of one NPU TP ReduceScatter (the MLP boundary and
-    # attention-TP combines). Larger tensors are reduced in row chunks. <= 0
-    # disables the bound.
-    SGLANG_NPU_TP_REDUCESCATTER_MAX_BYTES = EnvInt(192 * 1024 * 1024)
+    # Diagnostic fallback: run every NPU ReduceScatter as AllReduce + the
+    # rank's slice (same sum, padding and row order, more communication). It
+    # tells a ReduceScatter fault (EI0006) from the surrounding collectives.
+    SGLANG_NPU_REDUCESCATTER_ALLREDUCE_FALLBACK = EnvBool(False)
     # Enable int4x2 weights loading
     SGLANG_NPU_W4A4_NEW_PACKING = EnvBool(False)
     SGLANG_NPU_A5_MEGAMOE_WORKSPACE_GIB = EnvInt(0)

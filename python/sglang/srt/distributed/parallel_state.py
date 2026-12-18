@@ -82,6 +82,7 @@ from sglang.srt.utils import (
     is_npu,
     is_shm_available,
     is_xpu,
+    print_info_once,
 )
 from sglang.srt.utils.custom_op import register_custom_op
 from sglang.srt.utils.network import get_local_ip_auto
@@ -309,6 +310,43 @@ def reg_all_gather_into_tensor(
     if group is None:
         raise ValueError(f"Group {group_name} is destroyed.")
     group._all_gather_into_tensor(output, input)
+
+
+def npu_reduce_scatter_as_all_reduce(
+    group: "GroupCoordinator",
+    output: torch.Tensor,
+    input: torch.Tensor,
+    sizes: Optional[List[int]] = None,
+) -> bool:
+    """Run one NPU ReduceScatter as AllReduce + this rank's slice.
+
+    Diagnostic fallback for the Ascend ReduceScatter fault
+    (``Communication_Error_Get_Socket``, EI0006): the result keeps the SUM,
+    padding and row order of the collective, at the cost of the full tensor on
+    every rank. Returns False when the fallback is off or the shapes do not
+    split, so the caller runs the ordinary collective.
+    """
+    if not _is_npu or not envs.SGLANG_NPU_REDUCESCATTER_ALLREDUCE_FALLBACK.get():
+        return False
+
+    rows = output.shape[0] if output.ndim else 0
+    if sizes is not None:
+        offset = sum(sizes[: group.rank_in_group])
+    else:
+        if group.world_size <= 1 or input.shape[0] != rows * group.world_size:
+            return False
+        offset = rows * group.rank_in_group
+    if offset + rows > input.shape[0]:
+        return False
+
+    print_info_once(
+        "NPU ReduceScatter runs as AllReduce + slice "
+        "(SGLANG_NPU_REDUCESCATTER_ALLREDUCE_FALLBACK)"
+    )
+    # all_reduce sums in place; the caller still owns ``input``.
+    reduced = group.all_reduce(input.contiguous().clone())
+    output.copy_(reduced.narrow(0, offset, rows))
+    return True
 
 
 @register_custom_op(mutates_args=["output"])
@@ -1245,6 +1283,8 @@ class GroupCoordinator:
         output: torch.Tensor,
         input: torch.Tensor,
     ) -> torch.Tensor:
+        if npu_reduce_scatter_as_all_reduce(self, output, input):
+            return output
         pynccl_comm = self.get_available_pynccl_comm()
         if pynccl_comm is not None and (
             not pynccl_comm.disabled or self.is_symmetric_memory_enabled()
@@ -1388,7 +1428,10 @@ class GroupCoordinator:
         group = self.device_group
         if self.world_size == 1:
             output.copy_(input)
-        elif sizes is not None:
+            return
+        if npu_reduce_scatter_as_all_reduce(self, output, input, sizes):
+            return
+        if sizes is not None:
             input_list = []
             offset = 0
             for size in sizes:
