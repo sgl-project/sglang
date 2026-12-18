@@ -184,9 +184,7 @@ def _launch(
         activation="relu2",
         fast_math=True,
         post_expert_norm=True,
-        post_expert_norm_weight=module.expert_output_norm.scale[
-            module.first_local_expert_id : module.end_local_expert_id
-        ],
+        post_expert_norm_weight=module.expert_output_norm.scale,
         post_expert_norm_eps=module.rms_norm_eps,
         broadcast_y=True,
     )
