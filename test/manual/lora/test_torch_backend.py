@@ -33,7 +33,7 @@ class TestTorchNativeLoRABackend(CustomTestCase):
 
     @classmethod
     def setUpClass(cls):
-        cls.backend = TorchNativeLoRABackend(max_loras_per_batch=2, device=cls.device)
+        cls.backend = TorchNativeLoRABackend(max_device_loras=2, device=cls.device)
         cls.backend.prepare_lora_batch(
             forward_batch=cls.forward_batch,
             weight_indices=cls.weight_indices,

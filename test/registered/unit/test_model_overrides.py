@@ -138,6 +138,7 @@ class TestV4BoundaryReduction(CustomTestCase):
             speculative_draft_model_revision=None,
             json_model_override_args="{}",
             boundary_reduction="auto",
+            _allow_legacy_dspine=False,
         )
         for fixed_rs in (False, True):
             v4_default = "rs+rsv" if fixed_rs else "rsv"
@@ -245,6 +246,7 @@ class TestModelOverridableWhitelist(CustomTestCase):
                     "dsa_prefill_backend",
                     "dsa_decode_backend",
                     "dsv4_attn_backend",
+                    "dsv41_lora_can_fuse_wqa_wkv",
                     "enable_decoder_swa_bounded_replay",
                     "dsa_topk_backend",
                     "enable_dsa_fused_indexer",
@@ -268,6 +270,7 @@ class TestModelOverridableWhitelist(CustomTestCase):
                     "speculative_draft_model_quantization",
                     "speculative_dspark_lm_head_dtype",
                     "speculative_dflash_draft_kv_ring",
+                    "_allow_legacy_dspine",
                     "aux_hidden_state_capture",
                     "watermark_context_window",
                     "watermark_default_enabled",
@@ -1956,6 +1959,9 @@ class TestStep5Overrides(CustomTestCase):
             **{
                 "kv_cache_dtype": "auto",
                 "speculative_algorithm": None,
+                "speculative_eagle_topk": None,
+                "speculative_num_steps": None,
+                "speculative_num_draft_tokens": None,
                 "enable_hierarchical_cache": False,
                 "disaggregation_mode": "null",
                 "pp_size": 1,
@@ -1977,7 +1983,11 @@ class TestStep5Overrides(CustomTestCase):
                 **options,
             }
         )
-        hf_config = SimpleNamespace(architectures=["Step5ForConditionalGeneration"])
+        text_config = SimpleNamespace(num_nextn_predict_layers=3)
+        hf_config = SimpleNamespace(
+            architectures=["Step5ForConditionalGeneration"],
+            get_text_config=lambda: text_config,
+        )
         with override_platform(is_cuda=True, device_sm=100, is_sm100=True):
             return _step5_overrides(args, hf_config)
 
@@ -2007,6 +2017,43 @@ class TestStep5Overrides(CustomTestCase):
                     prefill=SimpleNamespace(backend="full")
                 )
             )
+
+    def test_eagle_turns_on_multi_layer_mtp(self):
+        for algorithm in ("EAGLE", "eagle", "nextn"):
+            with self.subTest(algorithm=algorithm):
+                overrides = self._overrides(
+                    speculative_algorithm=algorithm,
+                    speculative_eagle_topk=1,
+                    speculative_num_steps=3,
+                    speculative_num_draft_tokens=4,
+                )
+                self.assertTrue(overrides["enable_multi_layer_eagle"])
+        self.assertNotIn("enable_multi_layer_eagle", self._overrides())
+
+    def test_mtp_rejects_unsupported_draft_shapes(self):
+        for options in (
+            dict(speculative_num_steps=2),
+            dict(speculative_eagle_topk=1),
+            dict(
+                speculative_eagle_topk=2,
+                speculative_num_steps=3,
+                speculative_num_draft_tokens=4,
+            ),
+            dict(
+                speculative_eagle_topk=1,
+                speculative_num_steps=4,
+                speculative_num_draft_tokens=5,
+            ),
+            dict(
+                speculative_eagle_topk=1,
+                speculative_num_steps=3,
+                speculative_num_draft_tokens=8,
+            ),
+        ):
+            with self.subTest(**options), self.assertRaises(ValueError):
+                self._overrides(speculative_algorithm="EAGLE", **options)
+        with self.assertRaisesRegex(ValueError, "EAGLE"):
+            self._overrides(speculative_algorithm="NGRAM")
 
     def test_vl_checkpoint_requires_language_model_only(self):
         with self.assertRaisesRegex(ValueError, "--language-model-only"):
@@ -2724,6 +2771,46 @@ class TestErgoServingBundle(CustomTestCase):
                 vals = ["ergo", "ergo", {"thinking": True}, gb or "xgrammar"]
                 vals += [expected_strict, "deep_gemm", "deepep_v2", dkv or "bf16"]
                 self.assertEqual([resolution_result(sa, k) for k in ks.split()], vals)
+
+
+class TestErgoRocmGuards(CustomTestCase):
+    """Unsupported Ergo configs on ROCm must fail while the arguments resolve, before any weight loads."""
+
+    @staticmethod
+    def _declare(ckpt_quant="mxfp4", ckpt_dtype="bfloat16", gfx95=True, **server_args):
+        hf_config = SimpleNamespace(
+            quantization_config={"quant_method": ckpt_quant}, torch_dtype=ckpt_dtype
+        )
+        target = "sglang.srt.arg_groups.model_overrides.ergo.get_tokenizer"
+        with patch(target, return_value=SimpleNamespace(control_protocol=None)):
+            sa = ServerArgs(model_path="dummy", **server_args)
+            sa.resolve_once()
+            with override_platform(is_hip=True, is_gfx95=gfx95):
+                decls = collect_model_override_declarations(
+                    "ErgoForCausalLM", sa, hf_config
+                )
+        sa._resolved_overrides.extend(decls)
+        return sa
+
+    def test_bfloat16_mxfp4_runs_on_aiter(self):
+        for dtype in ("auto", "bfloat16"):
+            with self.subTest(dtype=dtype):
+                sa = self._declare(dtype=dtype)
+                self.assertEqual(resolution_result(sa, "moe_runner_backend"), "aiter")
+
+    def test_other_dtypes_are_rejected(self):
+        # --dtype float16, and --dtype auto on a float16 checkpoint.
+        for kw in ({"dtype": "float16"}, {"ckpt_dtype": "float16"}):
+            with self.subTest(**kw), self.assertRaisesRegex(ValueError, "bfloat16"):
+                self._declare(**kw)
+
+    def test_only_the_mxfp4_checkpoint_on_gfx950(self):
+        cases = [{"ckpt_quant": "fp8"}, {"ckpt_quant": "fp8", "quantization": "mxfp4"}]
+        for kw in cases:
+            with self.subTest(**kw), self.assertRaisesRegex(ValueError, "MXFP4"):
+                self._declare(**kw)
+        with self.assertRaisesRegex(ValueError, "gfx950"):
+            self._declare(gfx95=False)
 
 
 if __name__ == "__main__":
