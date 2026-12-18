@@ -7,8 +7,13 @@ a fake tokenizer; pure CPU. Each test guards a distinct branch of
 
 import unittest
 from array import array
+from types import SimpleNamespace
 
 from sglang.srt.managers.req import Req
+from sglang.srt.managers.req_types import InitialReasoningState
+from sglang.srt.managers.scheduler_components.batch_result_processor import (
+    update_req_reasoning_tokens,
+)
 from sglang.srt.sampling.sampling_params import SamplingParams
 from sglang.test.ci.ci_register import register_cpu_ci
 
@@ -18,9 +23,19 @@ register_cpu_ci(est_time=1, suite="base-a-test-cpu")
 # accidental cross-matches (10-39 are lowercase letters).
 STOP_ID = 1
 EOS_ID = 2
+THINK_START_ID = 3
+THINK_END_ID = 4
+TOOL_CALL_ID = 5
+REGEX_PAT_ID = 6
+REGEX_HIT_ID = 7
 ID_TO_TEXT = {
     STOP_ID: "STOP",
     EOS_ID: "",
+    THINK_START_ID: "<mm:think>",
+    THINK_END_ID: "</think>",
+    TOOL_CALL_ID: "<tool_call>",
+    REGEX_PAT_ID: "^E[0-9]",
+    REGEX_HIT_ID: "E7",
     **{i: chr(ord("a") + i % 26) for i in range(10, 40)},
     60: "a",
     61: ".",
@@ -50,8 +65,22 @@ class _MockTokenizerForNormalize:
         return list(range(len(s)))  # One "token" per character
 
 
-def _make_req(output_ids, stop=None, stop_regex=None, eos_token_ids=frozenset()):
-    sp = SamplingParams(max_new_tokens=1000, stop=stop, stop_regex=stop_regex)
+def _make_req(
+    output_ids,
+    stop=None,
+    stop_regex=None,
+    eos_token_ids=frozenset(),
+    *,
+    ignore_stop_in_reasoning=False,
+    require_reasoning=False,
+    initial_reasoning_state=None,
+):
+    sp = SamplingParams(
+        max_new_tokens=1000,
+        stop=stop,
+        stop_regex=stop_regex,
+        ignore_stop_in_reasoning=ignore_stop_in_reasoning,
+    )
     sp.normalize(tokenizer=_MockTokenizerForNormalize())  # char-based stop_str_max_len
     req = Req(
         rid="t",
@@ -59,11 +88,30 @@ def _make_req(output_ids, stop=None, stop_regex=None, eos_token_ids=frozenset())
         origin_input_ids=array("q", [0]),
         sampling_params=sp,
         eos_token_ids=eos_token_ids,
+        require_reasoning=require_reasoning,
+        initial_reasoning_state=initial_reasoning_state,
         vocab_size=10_000,
     )
     req.tokenizer = _FakeTokenizer()
     req.output_ids = array("q", output_ids)
     return req
+
+
+def _make_model_config(
+    *,
+    think_end_ids=None,
+    self_opened_think_start_ids=None,
+    think_start_ids=None,
+    think_implicit_end_ids=None,
+):
+    return SimpleNamespace(
+        think_end_ids=think_end_ids,
+        think_end_lookahead_id=None,
+        self_opened_think_start_ids=self_opened_think_start_ids,
+        think_start_ids=think_start_ids,
+        think_implicit_end_ids=think_implicit_end_ids,
+        request_selectable_think_end_id_sequences=None,
+    )
 
 
 class TestStopStrSpeculative(unittest.TestCase):
@@ -139,6 +187,123 @@ class TestStopStrSpeculative(unittest.TestCase):
         self.assertTrue(req.finished())
         self.assertEqual(req.finished_reason.matched, r"[.!?]\s*$")
         self.assertEqual(req.finished_len, 2)
+
+    # --- ignore_stop_in_reasoning ---
+    def test_ignore_stop_in_reasoning_default_off_vs_opt_in_spec_crossing(self):
+        # Default (False) keeps full-stream matching (stop=["</think>"] still stops).
+        cfg = _make_model_config(think_end_ids=[THINK_END_ID])
+        req_default = _make_req(
+            [10, THINK_END_ID],
+            stop=["</think>"],
+            require_reasoning=True,
+            initial_reasoning_state=InitialReasoningState.OPEN,
+        )
+        update_req_reasoning_tokens(req_default, [10, THINK_END_ID], cfg)
+        req_default.update_finish_state(new_accepted_len=2)
+        self.assertTrue(req_default.finished())
+        self.assertEqual(req_default.finished_reason.matched, "</think>")
+
+        # Opt-in (True): skips quoted STOP inside reasoning (no streaming hold-back),
+        # then fires on the answer STOP when a spec step crosses </think>.
+        req = _make_req(
+            [],
+            stop=["STOP"],
+            ignore_stop_in_reasoning=True,
+            require_reasoning=True,
+            initial_reasoning_state=InitialReasoningState.OPEN,
+        )
+        for t in [10, STOP_ID]:
+            req.output_ids.append(t)
+            update_req_reasoning_tokens(req, t, cfg)
+            req.update_finish_state(1)
+            self.assertFalse(req.finished())
+            self.assertFalse(req.check_match_stop_str_prefix())
+        spec = [THINK_END_ID, 11, STOP_ID, 12]
+        req.output_ids.extend(spec)
+        update_req_reasoning_tokens(req, spec, cfg)
+        req.update_finish_state(new_accepted_len=len(spec))
+        self.assertTrue(req.finished())
+        self.assertEqual(req.finished_len, 5)
+        self.assertEqual(req.reasoning_tokens, 3)
+
+    def test_prefilled_open_state_not_misclassified_as_skipped_on_self_opened_model(
+        self,
+    ):
+        # Guards MiniMax M3 thinking_mode=enabled (template prefills opener):
+        # OPEN state must NOT check think_start_ids at token 0.
+        cfg = _make_model_config(
+            think_end_ids=[THINK_END_ID],
+            self_opened_think_start_ids=[THINK_START_ID],
+            think_start_ids=[THINK_START_ID],
+        )
+        req = _make_req(
+            [],
+            stop=["STOP"],
+            ignore_stop_in_reasoning=True,
+            require_reasoning=True,
+            initial_reasoning_state=InitialReasoningState.OPEN,
+        )
+        for t in [10, STOP_ID]:
+            req.output_ids.append(t)
+            update_req_reasoning_tokens(req, t, cfg)
+            req.update_finish_state(1)
+            self.assertFalse(req.finished())
+        self.assertEqual(req.reasoning_tokens, 2)
+
+    def test_implicit_tool_call_exit_and_missing_think_end_ids_fail_open(self):
+        # Implicit exit (<tool_call> without </think>) re-enables user stops.
+        cfg = _make_model_config(
+            think_end_ids=[THINK_END_ID], think_implicit_end_ids=[TOOL_CALL_ID]
+        )
+        req = _make_req(
+            [],
+            stop=["STOP"],
+            ignore_stop_in_reasoning=True,
+            require_reasoning=True,
+            initial_reasoning_state=InitialReasoningState.OPEN,
+        )
+        for t in [10, STOP_ID]:
+            req.output_ids.append(t)
+            update_req_reasoning_tokens(req, t, cfg)
+            req.update_finish_state(1)
+            self.assertFalse(req.finished())
+        for t in [TOOL_CALL_ID, 11, STOP_ID]:
+            req.output_ids.append(t)
+            update_req_reasoning_tokens(req, t, cfg)
+            req.update_finish_state(1)
+        self.assertTrue(req.finished())
+        self.assertEqual(req.reasoning_tokens, 2)
+
+        # Missing think_end_ids fails OPEN instead of disabling stops permanently.
+        cfg_none = _make_model_config(think_end_ids=None)
+        req_open = _make_req(
+            [STOP_ID],
+            stop=["STOP"],
+            ignore_stop_in_reasoning=True,
+            require_reasoning=True,
+            initial_reasoning_state=InitialReasoningState.OPEN,
+        )
+        update_req_reasoning_tokens(req_open, STOP_ID, cfg_none)
+        req_open.update_finish_state(1)
+        self.assertTrue(req_open.finished())
+
+    def test_stop_regex_records_actual_matched_text_while_keeping_pattern(self):
+        cfg = _make_model_config(think_end_ids=[THINK_END_ID])
+        req = _make_req(
+            [],
+            stop_regex=[r"^E[0-9]"],
+            ignore_stop_in_reasoning=True,
+            require_reasoning=True,
+            initial_reasoning_state=InitialReasoningState.OPEN,
+        )
+        for t in [REGEX_PAT_ID, REGEX_HIT_ID, THINK_END_ID, REGEX_HIT_ID]:
+            req.output_ids.append(t)
+            update_req_reasoning_tokens(req, t, cfg)
+            req.update_finish_state(1)
+        self.assertTrue(req.finished())
+        self.assertEqual(req.finished_reason.matched, r"^E[0-9]")
+        self.assertEqual(req.finished_reason.matched_text, "E7")
+        self.assertEqual(req.finished_reason.trim_suffix_len, 0)
 
 
 if __name__ == "__main__":

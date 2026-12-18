@@ -118,9 +118,19 @@ class BaseReasoningFormatDetector:
             self.previous_content = ""
             self.previous_count = 0
 
-        if self.think_start_token in self.previous_content:
+        last_start = (
+            self.previous_content.rfind(self.think_start_token)
+            if self.think_start_token
+            else -1
+        )
+        last_end = (
+            self.previous_content.rfind(self.think_end_token)
+            if self.think_end_token
+            else -1
+        )
+        if last_start != -1 and last_start > last_end:
             self._in_reasoning = True
-        if self.think_end_token in self.previous_content:
+        elif last_end != -1:
             self._in_reasoning = False
 
     @property

@@ -17,6 +17,19 @@ pub enum Matched {
     Tokens(Vec<i64>),
 }
 
+/// The `FINISH_MATCHED_*` payload. `trim_str`/`trim_suffix_len` are internal
+/// scheduler-to-detokenizer anchors (exact regex match text and trailing char
+/// count inside the final token) and are never echoed in `meta_info.finish_reason`.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct StopReason {
+    #[serde(default)]
+    pub matched: Option<Matched>,
+    #[serde(default, rename = "_trim_str", skip_serializing)]
+    pub trim_str: Option<String>,
+    #[serde(default, rename = "_trim_suffix_len", skip_serializing)]
+    pub trim_suffix_len: Option<usize>,
+}
+
 /// The finish reasons this build knows, keyed by the `type` tag Python writes.
 /// Every field is optional so a reason missing one still classifies (and keeps its
 /// tag) instead of falling through to [`FinishReason::Unknown`].
@@ -24,11 +37,9 @@ pub enum Matched {
 #[serde(tag = "type", rename_all = "lowercase")]
 pub enum FinishKind {
     /// `FINISH_MATCHED_TOKEN` / `FINISH_MATCHED_STR` / `FINISHED_MATCHED_REGEX` —
-    /// all three report `type: "stop"`, to match the OpenAI API's value.
-    Stop {
-        #[serde(default)]
-        matched: Option<Matched>,
-    },
+    /// all three report `type: "stop"`, to match the OpenAI API's value. Boxed so
+    /// internal trim-anchor fields never grow [`ChunkEvent`].
+    Stop(Box<StopReason>),
     /// `FINISH_LENGTH` — hit `max_new_tokens` (or the context limit).
     Length {
         #[serde(default)]
@@ -125,6 +136,16 @@ pub enum FinishReason {
     Unknown(Box<serde_json::Map<String, serde_json::Value>>),
 }
 
+#[cfg(test)]
+impl FinishKind {
+    pub fn stop(matched: Option<Matched>) -> Self {
+        FinishKind::Stop(Box::new(StopReason {
+            matched,
+            ..Default::default()
+        }))
+    }
+}
+
 impl From<FinishKind> for FinishReason {
     fn from(kind: FinishKind) -> Self {
         FinishReason::Known(kind)
@@ -135,7 +156,7 @@ impl FinishReason {
     /// Returns the wire type without reserializing the finish reason.
     pub fn kind_name(&self) -> Option<&str> {
         match self {
-            FinishReason::Known(FinishKind::Stop { .. }) => Some("stop"),
+            FinishReason::Known(FinishKind::Stop(_)) => Some("stop"),
             FinishReason::Known(FinishKind::Length { .. }) => Some("length"),
             FinishReason::Known(FinishKind::Abort(_)) => Some("abort"),
             FinishReason::Unknown(fields) => fields.get("type").and_then(|value| value.as_str()),
@@ -146,7 +167,22 @@ impl FinishReason {
     /// length/abort and for an unknown type.
     pub fn matched(&self) -> Option<&Matched> {
         match self {
-            FinishReason::Known(FinishKind::Stop { matched }) => matched.as_ref(),
+            FinishReason::Known(FinishKind::Stop(stop)) => stop.matched.as_ref(),
+            _ => None,
+        }
+    }
+
+    /// The exact text and optional tail-character offset to trim from the final
+    /// decoded chunk when a string or regex stop matched.
+    pub fn stop_trim(&self) -> Option<(&str, Option<usize>)> {
+        match self {
+            FinishReason::Known(FinishKind::Stop(stop)) => {
+                let text = stop.trim_str.as_deref().or(match &stop.matched {
+                    Some(Matched::Str(s)) => Some(s.as_str()),
+                    _ => None,
+                })?;
+                Some((text, stop.trim_suffix_len))
+            }
             _ => None,
         }
     }
@@ -335,5 +371,19 @@ mod tests {
         // Unknown reasons classify as neither an abort nor a matched stop.
         assert!(parsed.abort_status().is_none());
         assert!(parsed.matched().is_none());
+    }
+
+    /// Internal `_trim_str` / `_trim_suffix_len` anchors ride msgpack into the
+    /// detokenizer (`stop_trim()`) but are never echoed into `meta_info.finish_reason`.
+    #[test]
+    fn stop_trim_anchors_deserialize_without_leaking_to_json() {
+        let echoed = serde_json::json!({"type": "stop", "matched": "^E[0-9]"});
+        let mut wire = echoed.clone();
+        wire["_trim_str"] = serde_json::json!("E7");
+        wire["_trim_suffix_len"] = serde_json::json!(0);
+        let packed = rmp_serde::to_vec_named(&wire).unwrap();
+        let parsed: FinishReason = rmp_serde::from_slice(&packed).unwrap();
+        assert_eq!(parsed.stop_trim(), Some(("E7", Some(0))));
+        assert_eq!(serde_json::to_value(&parsed).unwrap(), echoed);
     }
 }

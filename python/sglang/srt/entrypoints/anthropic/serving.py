@@ -863,6 +863,17 @@ class AnthropicServing:
         if joined_fn is not None:
             chat_request._joined_assistant_indices = joined_fn(openai_messages)
 
+        # Anthropic Extended Thinking: stop_sequences apply only to visible text
+        # blocks, never to thinking blocks. Keep enabled unless thinking is
+        # explicitly disabled (when reasoning is inactive/closed, the scheduler
+        # treats it as a no-op).
+        thinking_disabled = (
+            anthropic_request.thinking is not None
+            and anthropic_request.thinking.type == "disabled"
+        )
+        if not thinking_disabled:
+            chat_request.ignore_stop_in_reasoning = True
+
         if anthropic_request.thinking is not None:
             if anthropic_request.thinking.budget_tokens is not None:
                 logger.warning(
@@ -1122,7 +1133,9 @@ class AnthropicServing:
             return self._convert_openai_error_response(response)
 
         # Convert to Anthropic response
-        anthropic_response = self._convert_response(response)
+        anthropic_response = self._convert_response(
+            response, stop_sequences=anthropic_request.stop_sequences
+        )
         return JSONResponse(content=anthropic_response.model_dump(exclude_none=True))
 
     async def _handle_streaming(
@@ -1197,6 +1210,7 @@ class AnthropicServing:
         content_block_type: Optional[str] = None
         captured_thinking_signature: str = ""
         finish_reason: Optional[str] = None
+        matched_stop: Optional[Union[int, str]] = None
         final_usage: Optional[AnthropicUsage] = None
         message_started = False
         had_content_delta = False
@@ -1412,15 +1426,17 @@ class AnthropicServing:
 
                 # Emit message_delta with stop_reason and usage
                 effective_finish = finish_reason or "stop"
-                if effective_finish not in STOP_REASON_MAP:
-                    logger.warning(
-                        "Unmapped streaming finish_reason %r; defaulting to end_turn",
-                        effective_finish,
-                    )
-                stop_reason = STOP_REASON_MAP.get(effective_finish, "end_turn")
+                stop_reason, stop_sequence = self._resolve_stop_reason(
+                    effective_finish,
+                    matched_stop=matched_stop,
+                    stop_sequences=anthropic_request.stop_sequences,
+                )
                 yield _emit(
                     MessageDeltaEvent(
-                        delta=AnthropicMessageEndDelta(stop_reason=stop_reason),
+                        delta=AnthropicMessageEndDelta(
+                            stop_reason=stop_reason,
+                            stop_sequence=stop_sequence,
+                        ),
                         usage=final_usage or AnthropicUsage(output_tokens=0),
                     )
                 )
@@ -1485,6 +1501,8 @@ class AnthropicServing:
             # one-token reply. Fall through to the delta handlers below.
             if choice.finish_reason is not None:
                 finish_reason = choice.finish_reason
+            if choice.matched_stop is not None:
+                matched_stop = choice.matched_stop
 
             delta = choice.delta
 
@@ -1598,8 +1616,32 @@ class AnthropicServing:
                 )
                 had_content_delta = True
 
+    @staticmethod
+    def _resolve_stop_reason(
+        finish_reason: str,
+        *,
+        matched_stop: Optional[Union[int, str]],
+        stop_sequences: Optional[list[str]],
+    ) -> tuple[str, Optional[str]]:
+        if (
+            finish_reason == "stop"
+            and isinstance(matched_stop, str)
+            and stop_sequences
+            and matched_stop in stop_sequences
+        ):
+            return "stop_sequence", matched_stop
+        if finish_reason not in STOP_REASON_MAP:
+            logger.warning(
+                "Unmapped OpenAI finish_reason %r; defaulting to end_turn",
+                finish_reason,
+            )
+        return STOP_REASON_MAP.get(finish_reason, "end_turn"), None
+
     def _convert_response(
-        self, response: ChatCompletionResponse
+        self,
+        response: ChatCompletionResponse,
+        *,
+        stop_sequences: Optional[list[str]] = None,
     ) -> AnthropicMessagesResponse:
         """Convert an OpenAI ChatCompletionResponse to an Anthropic Messages response."""
         if not response.choices:
@@ -1651,12 +1693,11 @@ class AnthropicServing:
 
         # Map stop reason
         finish_reason = choice.finish_reason or "stop"
-        if finish_reason not in STOP_REASON_MAP:
-            logger.warning(
-                "Unmapped OpenAI finish_reason %r; defaulting to end_turn",
-                finish_reason,
-            )
-        stop_reason = STOP_REASON_MAP.get(finish_reason, "end_turn")
+        stop_reason, stop_sequence = self._resolve_stop_reason(
+            finish_reason,
+            matched_stop=choice.matched_stop,
+            stop_sequences=stop_sequences,
+        )
 
         # Anthropic requires ``content`` to contain at least one block.
         # Empty string completions (max_tokens=1 stop, content filter, etc.)
@@ -1669,6 +1710,7 @@ class AnthropicServing:
             content=content,
             model=response.model,
             stop_reason=stop_reason,
+            stop_sequence=stop_sequence,
             usage=_anthropic_usage_from_openai(
                 response.usage,
                 include_input=True,

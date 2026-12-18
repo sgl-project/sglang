@@ -347,6 +347,8 @@ struct ChatRequest {
     #[serde(default)]
     no_stop_trim: bool,
     #[serde(default)]
+    ignore_stop_in_reasoning: bool,
+    #[serde(default)]
     ignore_eos: bool,
     #[serde(default)]
     continue_final_message: bool,
@@ -1029,6 +1031,7 @@ fn generate_body(
         ebnf: request.ebnf.clone(),
         n: Some(request.n),
         no_stop_trim: Some(request.no_stop_trim),
+        ignore_stop_in_reasoning: request.ignore_stop_in_reasoning.then_some(true),
         ignore_eos: Some(request.ignore_eos),
         skip_special_tokens: Some(request.skip_special_tokens),
         logit_bias: request.logit_bias.clone().unwrap_or_default(),

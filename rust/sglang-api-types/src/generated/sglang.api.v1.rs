@@ -1168,6 +1168,11 @@ pub struct SamplingParams {
     /// max_new_tokens wins.
     #[prost(bool, optional, tag = "29")]
     pub use_remaining_context: ::core::option::Option<bool>,
+    /// Exempt reasoning tokens from string/regex stop matching; stops only apply
+    /// once reasoning closes (default false for OpenAI parity; enabled on Anthropic
+    /// /v1/messages when thinking is active).
+    #[prost(bool, optional, tag = "30")]
+    pub ignore_stop_in_reasoning: ::core::option::Option<bool>,
 }
 #[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
 pub struct WatermarkRequestConfig {

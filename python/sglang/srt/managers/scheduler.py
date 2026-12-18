@@ -436,7 +436,10 @@ from sglang.srt.observability.scheduler_stage_metrics import (
 )
 from sglang.srt.observability.startup_time import build_scheduler_startup_time
 from sglang.srt.observability.trace import process_tracing_init, trace_set_thread_info
-from sglang.srt.parser.reasoning_parser import ReasoningParser
+from sglang.srt.parser.reasoning_parser import (
+    BaseReasoningFormatDetector,
+    ReasoningParser,
+)
 from sglang.srt.platforms import current_platform
 from sglang.srt.plugins import load_plugins
 from sglang.srt.rust_server.server import (
@@ -1091,15 +1094,29 @@ class Scheduler(
                 self.tokenizer
             )
             if think_end_ids:
+                detector = reasoning_parser.detector
                 self.model_config.think_end_ids = think_end_ids
                 self.model_config.think_end_lookahead_id = (
-                    reasoning_parser.detector.get_think_end_lookahead_id(self.tokenizer)
+                    detector.get_think_end_lookahead_id(self.tokenizer)
                 )
                 self.model_config.self_opened_think_start_ids = (
-                    reasoning_parser.detector.get_self_opened_think_start_token_ids(
-                        self.tokenizer
-                    )
+                    detector.get_self_opened_think_start_token_ids(self.tokenizer)
                 )
+                optional_start_id = (
+                    detector.get_optional_think_start_token_id(self.tokenizer)
+                    if isinstance(detector, BaseReasoningFormatDetector)
+                    else None
+                )
+                self.model_config.think_start_ids = (
+                    self.model_config.self_opened_think_start_ids
+                    or ([optional_start_id] if optional_start_id is not None else None)
+                )
+                if detector.tool_start_token:
+                    implicit_end_ids = self.tokenizer.encode(
+                        detector.tool_start_token, add_special_tokens=False
+                    )
+                    if implicit_end_ids:
+                        self.model_config.think_implicit_end_ids = implicit_end_ids
             else:
                 logger.warning(
                     "Reasoning parser think_end_token %r (tool_start_token %r) has "
@@ -3899,6 +3916,7 @@ class Scheduler(
                 custom_logit_processor=recv_req.custom_logit_processor,
                 bidir_prefix_len=recv_req.bidir_prefix_len,
                 require_reasoning=recv_req.require_reasoning,
+                initial_reasoning_state=recv_req.initial_reasoning_state,
                 return_hidden_states=recv_req.return_hidden_states,
                 return_routed_experts=recv_req.return_routed_experts,
                 routed_experts_start_len=recv_req.routed_experts_start_len,

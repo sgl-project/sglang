@@ -70,6 +70,8 @@ pub(super) struct ChatRequest {
     /// Python's `skip_special_tokens` request extension; absent keeps the
     /// sampling default (drop them).
     skip_special_tokens: Option<bool>,
+    /// Python's `ignore_stop_in_reasoning` request extension; default false.
+    ignore_stop_in_reasoning: Option<bool>,
     #[serde(flatten)]
     routing: PDRoutingFields,
 }
@@ -107,6 +109,7 @@ async fn chat_completions(
             ChatRequest {
                 request,
                 skip_special_tokens,
+                ignore_stop_in_reasoning,
                 routing,
                 ..
             },
@@ -261,6 +264,9 @@ async fn chat_completions(
     };
     if let Some(skip_special_tokens) = skip_special_tokens {
         sampling.skip_special_tokens = skip_special_tokens;
+    }
+    if let Some(ignore_stop_in_reasoning) = ignore_stop_in_reasoning {
+        sampling.ignore_stop_in_reasoning = ignore_stop_in_reasoning;
     }
 
     if chat_model.keeps_special_tokens(reasoning_parser.as_deref()) {
@@ -1147,10 +1153,10 @@ fn deepseek_choices(
 /// `stop` and `length` ends the parse without a backend finish.
 fn deepseek_finish(reason: Option<&FinishReason>) -> DeepSeekFinish<'_> {
     match reason {
-        Some(FinishReason::Known(FinishKind::Stop { matched })) => {
-            DeepSeekFinish::Stop(match matched {
+        Some(FinishReason::Known(FinishKind::Stop(stop))) => {
+            DeepSeekFinish::Stop(match &stop.matched {
                 Some(Matched::Token(id)) => Some(DeepSeekStopMatch::Token(*id)),
-                Some(Matched::Str(stop)) => Some(DeepSeekStopMatch::Text(stop)),
+                Some(Matched::Str(s)) => Some(DeepSeekStopMatch::Text(s)),
                 _ => None,
             })
         }
@@ -1164,7 +1170,7 @@ fn deepseek_finish(reason: Option<&FinishReason>) -> DeepSeekFinish<'_> {
 fn stopped(output: &CoreOutput) -> bool {
     matches!(
         output.finish_reason,
-        Some(FinishReason::Known(FinishKind::Stop { .. }))
+        Some(FinishReason::Known(FinishKind::Stop(_)))
     )
 }
 
