@@ -130,6 +130,9 @@ class TestMistralLarge5(unittest.TestCase):
         self.assertEqual(tc.indexer_type, "dsa")
         self.assertEqual(tc.index_topk, 2048)
         self.assertIsNone(tc.gdp_g_clamp_value)
+        self.assertEqual(tc.moe_shared_expert_intermediate_size, 4096)
+        self.assertEqual(cfg.image_token_id, 10)
+        self.assertEqual(cfg.spatial_merge_size, 2)
         self.assertTrue(cfg.quantization_config["packed_mxfp4_routed_experts"])
 
     def test_route_score_space_parity(self):
@@ -220,6 +223,145 @@ class TestMistralLarge5(unittest.TestCase):
                 "model.language_model.layers.5.self_attn.indexer.wq_b"
             )
         )
+
+    def test_mm_processor_registration(self):
+        from sglang.srt.multimodal.processors.nemotron_shortcut import (
+            NemotronShortcutMMProcessor,
+        )
+
+        self.assertIn(
+            MistralLarge5ForConditionalGeneration,
+            NemotronShortcutMMProcessor.models,
+        )
+
+    def test_mxfp4_non_gated_moe_method_dispatch_and_apply(self):
+        from types import SimpleNamespace
+
+        from sglang.srt.layers.moe.fused_moe_triton.layer import FusedMoE
+        from sglang.srt.layers.quantization.modelopt_quant import (
+            ModelOptMixedPrecisionConfig,
+            Mxfp4NonGatedMoEMethod,
+        )
+        from sglang.srt.models.nemotron_shortcut import clamped_relu2
+
+        _, cfg = adapt_config_dict(
+            copy.deepcopy(_SAMPLE_PARAMS_JSON),
+            model="NemoChonk-Nano-95B-A7B-Preview",
+        )
+        qcfg = ModelOptMixedPrecisionConfig.from_config(cfg.quantization_config)
+
+        # Lightweight FusedMoE instance without distributed init
+        layer = object.__new__(FusedMoE)
+        torch.nn.Module.__init__(layer)
+        layer.moe_runner_config = SimpleNamespace(
+            is_gated=False,
+            gemm1_clamp_limit=16.0,
+            routed_scaling_factor=2.0,
+        )
+        layer.should_fuse_routed_scaling_factor_in_topk = False
+
+        method = qcfg.get_quant_method(
+            layer, "model.language_model.layers.5.moe.experts"
+        )
+        self.assertIsInstance(method, Mxfp4NonGatedMoEMethod)
+        method.create_weights(
+            layer=layer,
+            num_experts=2,
+            hidden_size=32,
+            intermediate_size_per_partition=32,
+            params_dtype=torch.bfloat16,
+        )
+        self.assertEqual(layer.w13_weight.shape, (2, 32, 16))
+        self.assertEqual(layer.w13_weight_scale_inv.shape, (2, 32, 1))
+        self.assertEqual(layer.w2_weight.shape, (2, 32, 16))
+        self.assertEqual(layer.w2_weight_scale_inv.shape, (2, 32, 1))
+        self.assertEqual(
+            getattr(layer.w13_weight_scale_inv, "quant_method", None), "block"
+        )
+        self.assertEqual(
+            getattr(layer.w2_weight_scale_inv, "quant_method", None), "block"
+        )
+
+        # Fill packed FP4 weights with nibble 0x22 -> (1.0, 1.0), scale 127 -> 2^0 = 1.0
+        with torch.no_grad():
+            layer.w13_weight.fill_(0x22)
+            layer.w13_weight_scale_inv.fill_(127)
+            layer.w2_weight.fill_(0x11)  # (0.5, 0.5)
+            layer.w2_weight_scale_inv.fill_(127)
+
+        x = torch.full((2, 32), 0.25, dtype=torch.bfloat16)
+        topk_output = SimpleNamespace(
+            topk_weights=torch.tensor([[0.6], [0.4]], dtype=torch.float32),
+            topk_ids=torch.tensor([[0], [1]], dtype=torch.int32),
+        )
+        dispatch_output = SimpleNamespace(hidden_states=x, topk_output=topk_output)
+        out = method.apply(layer, dispatch_output).hidden_states
+
+        # Independent FP32 reference:
+        # w13 = ones(32, 32), w2 = 0.5 * ones(32, 32), x = 0.25 -> h_raw = 8.0
+        h_raw = torch.full((2, 32), 8.0, dtype=torch.bfloat16)
+        h_act = clamped_relu2(h_raw, 16.0).float()
+        y_ref = h_act @ torch.full((32, 32), 0.5, dtype=torch.float32)
+        ref = (y_ref * topk_output.topk_weights * 2.0).to(torch.bfloat16)
+        self.assertLess((out.float() - ref.float()).abs().max().item(), 1e-2)
+
+    def test_gdp_torch_fallback_prefill_matches_decode(self):
+        from types import SimpleNamespace
+
+        import torch.nn.functional as F
+
+        from sglang.srt.layers.attention.linear.gdp_backend import (
+            gdp_decode_torch,
+            gdp_prefill_torch,
+        )
+
+        torch.manual_seed(123)
+        seq_len, n_hh, n_heads, hk, hv = 5, 3, 4, 8, 8
+        q = torch.randn(seq_len, n_heads, hk, dtype=torch.bfloat16)
+        k = torch.randn(seq_len, n_hh, n_heads, hk, dtype=torch.bfloat16)
+        v = torch.randn(seq_len, n_hh, n_heads, hv, dtype=torch.bfloat16)
+        a = torch.randn(seq_len, n_heads, dtype=torch.float32)
+        b = torch.randn(seq_len, n_hh, n_heads, dtype=torch.float32)
+        layer = SimpleNamespace(
+            A_log=torch.zeros(n_heads, dtype=torch.float32),
+            dt_bias=torch.zeros(n_heads, dtype=torch.float32),
+        )
+
+        alpha = -torch.exp(layer.A_log) * F.softplus(a + layer.dt_bias)
+        beta = torch.sigmoid(b).reshape(seq_len * n_hh, n_heads)
+
+        state_prefill = torch.zeros((2, n_heads, hv, hk), dtype=torch.float32)
+        out_prefill = gdp_prefill_torch(
+            query=q,
+            key=k,
+            value=v,
+            alpha=alpha,
+            beta=beta,
+            ssm_states=state_prefill,
+            cache_indices=torch.tensor([1], dtype=torch.int32),
+            query_start_loc=torch.tensor([0, seq_len], dtype=torch.int32),
+        )
+
+        state_decode = torch.zeros((2, n_heads, hv, hk), dtype=torch.float32)
+        outs = []
+        for t in range(seq_len):
+            o_t = gdp_decode_torch(
+                layer=layer,
+                query=q[t : t + 1],
+                key=k[t : t + 1],
+                value=v[t : t + 1],
+                a=a[t : t + 1],
+                b=b[t : t + 1],
+                ssm_states=state_decode,
+                cache_indices=torch.tensor([1], dtype=torch.int32),
+            )
+            outs.append(o_t)
+        out_decode = torch.cat(outs, dim=0)
+
+        self.assertLess(
+            (out_prefill.float() - out_decode.float()).abs().max().item(), 1e-4
+        )
+        self.assertLess((state_prefill - state_decode).abs().max().item(), 1e-4)
 
 
 if __name__ == "__main__":

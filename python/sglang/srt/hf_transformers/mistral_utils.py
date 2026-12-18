@@ -168,6 +168,13 @@ def adapt_config_dict(
             vc = config_dict["vision_config"]
             if "image_token_id" in vc:
                 config_dict["image_token_index"] = vc["image_token_id"]
+                config_dict["image_token_id"] = vc["image_token_id"]
+            if "spatial_merge_size" in vc:
+                config_dict["spatial_merge_size"] = vc["spatial_merge_size"]
+            config_dict.setdefault("projector_norm_eps", 1e-5)
+            config_dict.setdefault(
+                "multimodal_projector_bias", bool(vc.get("adapter_bias", False))
+            )
             if isinstance(config_dict.get("text_config"), dict):
                 config_dict["text_config"] = PretrainedConfig.from_dict(
                     config_dict["text_config"]
@@ -451,7 +458,9 @@ def _remap_mistral_large_5_args(config: dict) -> dict:
     config["num_experts_per_tok"] = int(moe["num_experts_per_tok"])
     config["moe_intermediate_size"] = int(moe["expert_hidden_dim"])
     config["moe_latent_size"] = int(moe["expert_latent_dim"])
-    config["moe_shared_expert_intermediate_size"] = int(config["intermediate_size"])
+    config["moe_shared_expert_intermediate_size"] = int(moe["expert_hidden_dim"]) * int(
+        moe.get("num_shared_experts", 1)
+    )
     config["n_shared_experts"] = int(moe.get("num_shared_experts", 1))
     config["routed_scaling_factor"] = float(moe.get("routed_scale", 1.0))
     config["moe_router_bias_space"] = moe.get("router_bias_space", "score")
@@ -976,7 +985,9 @@ def load_mistral_config(
     """
     local_path = download_from_hf(model_path, revision=revision)
     parser = MistralConfigParser()
-    config_dict, _ = parser.parse(local_path)
+    config_dict, config = parser.parse(local_path)
+    if config_dict.get("architectures") == ["MistralLarge5ForConditionalGeneration"]:
+        return config
 
     with tempfile.NamedTemporaryFile(mode="w+", suffix=".json") as f:
         json.dump(config_dict, f)

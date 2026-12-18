@@ -874,7 +874,10 @@ class NemotronShortcutForConditionalGeneration(nn.Module):
         self.config = config
         self.text_config = text_config
         self.quant_config = quant_config
-        self.has_vision = not config.language_model_only
+        self.has_vision = (
+            not getattr(config, "language_model_only", False)
+            and getattr(config, "vision_config", None) is not None
+        )
         self.model = NemotronShortcutModel(
             text_config,
             quant_config,
@@ -1261,6 +1264,8 @@ def map_ml5_weight_to_nemotron_shortcut(
             )
         if rest.startswith("experts."):
             _, exp_id, exp_rest = rest.split(".", 2)
+            if exp_rest.endswith(".weight_scale"):
+                exp_rest = exp_rest + "_inv"
             if exp_rest.startswith("w1."):
                 return (
                     f"{prefix}.moe.experts.{exp_id}.up_proj."
@@ -1345,6 +1350,13 @@ class MistralLarge5ForConditionalGeneration(NemotronShortcutForConditionalGenera
 
         def _is_fp8_target(layer_prefix: str) -> bool:
             p = params_dict.get(f"{layer_prefix}.weight")
+            if p is None and ".self_attn." in layer_prefix:
+                for qkv_name in ("q_proj", "k_proj", "v_proj"):
+                    if layer_prefix.endswith(f".{qkv_name}"):
+                        p = params_dict.get(
+                            layer_prefix[: -len(qkv_name)] + "qkv_proj.weight"
+                        )
+                        break
             return p is not None and p.dtype == torch.float8_e4m3fn
 
         def _adapted_weights() -> Iterable[tuple[str, torch.Tensor]]:
@@ -1405,6 +1417,23 @@ class MistralLarge5ForConditionalGeneration(NemotronShortcutForConditionalGenera
                         pending_bf16[layer_prefix] = tensor
                     continue
 
+                if (
+                    ".moe.experts." in mapped
+                    and mapped.endswith(".weight_scale_inv")
+                    and tensor.dtype == torch.uint8
+                ):
+                    moe_prefix = mapped.split(".moe.experts.", 1)[0] + ".moe.experts"
+                    target_name = (
+                        f"{moe_prefix}.w13_weight_scale_inv"
+                        if ".up_proj." in mapped
+                        else f"{moe_prefix}.w2_weight_scale_inv"
+                    )
+                    target_param = params_dict.get(target_name)
+                    if (
+                        target_param is not None
+                        and target_param.dtype == torch.float8_e8m0fnu
+                    ):
+                        tensor = tensor.view(torch.float8_e8m0fnu)
                 yield mapped, tensor
 
             if pending_in_proj or pending_conv:

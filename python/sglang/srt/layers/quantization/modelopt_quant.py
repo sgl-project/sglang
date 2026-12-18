@@ -80,6 +80,7 @@ if TYPE_CHECKING:
     from sglang.srt.layers.moe.fused_moe_triton.layer import FusedMoE
     from sglang.srt.layers.moe.token_dispatcher import (
         CombineInput,
+        StandardCombineInput,
         StandardDispatchOutput,
     )
     from sglang.srt.model_loader.auto_loader import WeightsMapper
@@ -855,6 +856,175 @@ class ModelOptNvFp4EmbeddingMethod(QuantizeMethodBase):
 _BLOCK_FP8_ALGOS = ("FP8_PB_WO", "FP8_BLOCK_SCALES")
 
 
+class Mxfp4NonGatedMoEMethod(FusedMoEMethodBase):
+    """Exact non-gated MXFP4 MoE method (e.g. Mistral Large 5 / NemoChonk
+    clamped squared-ReLU experts) that keeps packed FP4 + UE8M0 weights in
+    VRAM and dequantizes only the active routed experts per forward."""
+
+    _FP4_LUT_VALUES = (
+        0.0,
+        0.5,
+        1.0,
+        1.5,
+        2.0,
+        3.0,
+        4.0,
+        6.0,
+        -0.0,
+        -0.5,
+        -1.0,
+        -1.5,
+        -2.0,
+        -3.0,
+        -4.0,
+        -6.0,
+    )
+
+    def __init__(self, quant_config: QuantizationConfig):
+        super().__init__()
+        self.quant_config = quant_config
+        self.runner = None
+        self.moe_runner_config = None
+        self._lut_cache: dict[torch.device, torch.Tensor] = {}
+
+    def create_moe_runner(self, layer, moe_runner_config):
+        self.moe_runner_config = moe_runner_config
+        self.runner = None
+
+    def get_moe_runner_backend(self, layer):
+        return MoeRunnerBackend.TRITON
+
+    def get_moe_routing_method_type(self, layer, requested_method):
+        return requested_method
+
+    def create_weights(
+        self,
+        layer: torch.nn.Module,
+        num_experts: int,
+        hidden_size: int,
+        intermediate_size_per_partition: int,
+        params_dtype: torch.dtype,
+        **extra_weight_attrs,
+    ):
+        assert hidden_size % 32 == 0 and intermediate_size_per_partition % 32 == 0
+        w13_weight = torch.nn.Parameter(
+            torch.empty(
+                num_experts,
+                intermediate_size_per_partition,
+                hidden_size // 2,
+                dtype=torch.uint8,
+            ),
+            requires_grad=False,
+        )
+        w13_scale = torch.nn.Parameter(
+            torch.empty(
+                num_experts,
+                intermediate_size_per_partition,
+                hidden_size // 32,
+                dtype=torch.uint8,
+            ),
+            requires_grad=False,
+        )
+        w2_weight = torch.nn.Parameter(
+            torch.empty(
+                num_experts,
+                hidden_size,
+                intermediate_size_per_partition // 2,
+                dtype=torch.uint8,
+            ),
+            requires_grad=False,
+        )
+        w2_scale = torch.nn.Parameter(
+            torch.empty(
+                num_experts,
+                hidden_size,
+                intermediate_size_per_partition // 32,
+                dtype=torch.uint8,
+            ),
+            requires_grad=False,
+        )
+        layer.register_parameter("w13_weight", w13_weight)
+        layer.register_parameter("w13_weight_scale_inv", w13_scale)
+        layer.register_parameter("w2_weight", w2_weight)
+        layer.register_parameter("w2_weight_scale_inv", w2_scale)
+        scale_attrs = {**extra_weight_attrs, "quant_method": "block"}
+        set_weight_attrs(w13_weight, extra_weight_attrs)
+        set_weight_attrs(w13_scale, scale_attrs)
+        set_weight_attrs(w2_weight, extra_weight_attrs)
+        set_weight_attrs(w2_scale, scale_attrs)
+
+    def _dequant_mxfp4(
+        self, u8_w: torch.Tensor, u8_s: torch.Tensor, out_dtype: torch.dtype
+    ) -> torch.Tensor:
+        dev = u8_w.device
+        lut = self._lut_cache.get(dev)
+        if lut is None:
+            lut = torch.tensor(self._FP4_LUT_VALUES, dtype=torch.float32, device=dev)
+            self._lut_cache[dev] = lut
+        lo = lut[(u8_w & 0x0F).long()]
+        hi = lut[((u8_w >> 4) & 0x0F).long()]
+        vals = torch.stack((lo, hi), dim=-1).reshape(u8_w.shape[0], u8_w.shape[1] * 2)
+        sc = (u8_s.to(torch.int32) << 23).view(torch.float32)
+        return (
+            (vals.view(u8_w.shape[0], u8_s.shape[1], 32) * sc.unsqueeze(-1))
+            .reshape(u8_w.shape[0], -1)
+            .to(out_dtype)
+        )
+
+    def apply(
+        self,
+        layer: torch.nn.Module,
+        dispatch_output: StandardDispatchOutput,
+    ) -> StandardCombineInput:
+        from sglang.srt.layers.moe.token_dispatcher import StandardCombineInput
+
+        x = dispatch_output.hidden_states
+        topk_output = dispatch_output.topk_output
+        topk_weights = topk_output.topk_weights
+        topk_ids = topk_output.topk_ids
+        out = torch.zeros(x.shape, dtype=torch.float32, device=x.device)
+        clamp_val = getattr(layer, "gemm1_clamp_limit", None)
+        if clamp_val is None:
+            clamp_val = getattr(
+                getattr(layer, "moe_runner_config", None), "gemm1_clamp_limit", None
+            )
+        routed_scale = getattr(
+            getattr(layer, "moe_runner_config", None), "routed_scaling_factor", 1.0
+        )
+        apply_scale = not getattr(
+            layer, "should_fuse_routed_scaling_factor_in_topk", True
+        )
+        scale_mul = (
+            float(routed_scale) if (apply_scale and routed_scale is not None) else 1.0
+        )
+
+        uniq = topk_ids.unique()
+        for eid_t in uniq:
+            eid = int(eid_t.item())
+            if eid < 0 or eid >= layer.w13_weight.shape[0]:
+                continue
+            mask = topk_ids == eid
+            tok_idx, k_idx = mask.nonzero(as_tuple=True)
+            if tok_idx.numel() == 0:
+                continue
+            ew1 = self._dequant_mxfp4(
+                layer.w13_weight[eid], layer.w13_weight_scale_inv[eid], x.dtype
+            )
+            ew2 = self._dequant_mxfp4(
+                layer.w2_weight[eid], layer.w2_weight_scale_inv[eid], x.dtype
+            )
+            h = torch.matmul(x[tok_idx], ew1.t())
+            if clamp_val is not None:
+                c = float(clamp_val)
+                h = torch.relu(c * torch.tanh(h.float() / c)).square().to(x.dtype)
+            else:
+                h = torch.relu(h.float()).square().to(x.dtype)
+            y = torch.matmul(h, ew2.t()).float()
+            w = topk_weights[tok_idx, k_idx].float().unsqueeze(-1) * scale_mul
+            out.index_add_(0, tok_idx, y * w)
+        return StandardCombineInput(hidden_states=out.to(x.dtype))
+
+
 class ModelOptMixedPrecisionConfig(ModelOptQuantConfig):
     """Configuration for ModelOpt MIXED_PRECISION checkpoints."""
 
@@ -1241,6 +1411,12 @@ class ModelOptMixedPrecisionConfig(ModelOptQuantConfig):
             if quant_algo == "MXFP8":
                 return Fp8MoEMethod(self.mxfp8_config)
             if quant_algo == "MXFP4":
+                moe_cfg = getattr(layer, "moe_runner_config", None)
+                if moe_cfg is not None and not getattr(moe_cfg, "is_gated", True):
+                    return Mxfp4NonGatedMoEMethod(self)
+                mxfp4_cfg = copy.copy(self.mxfp8_config)
+                mxfp4_cfg.is_fp4_experts = True
+                mxfp4_cfg.use_mxfp8 = False
                 capability = _worker_device_capability() if is_cuda() else (0, 0)
                 if capability[0] in (9, 12) or not is_cuda():
                     from sglang.srt.layers.quantization.mxfp4_flashinfer_cutlass_moe import (
@@ -1255,17 +1431,17 @@ class ModelOptMixedPrecisionConfig(ModelOptQuantConfig):
                         width = round_up(width, 128)
                     if width % 128 != 0 or get_moe_runner_backend().is_marlin():
                         return Mxfp4MarlinMoEMethod(
-                            Fp8MoEMethod(self.mxfp8_config), prefix=prefix
+                            Fp8MoEMethod(mxfp4_cfg), prefix=prefix
                         )
                     return Mxfp4FlashinferCutlassMoEMethod(
-                        Fp8MoEMethod(self.mxfp8_config), prefix=prefix
+                        Fp8MoEMethod(mxfp4_cfg), prefix=prefix
                     )
                 from sglang.srt.layers.quantization.mxfp4_flashinfer_trtllm_moe import (
                     Mxfp4FlashinferTrtllmMoEMethod,
                 )
 
                 return Mxfp4FlashinferTrtllmMoEMethod(
-                    Fp8MoEMethod(self.mxfp8_config), prefix=prefix
+                    Fp8MoEMethod(mxfp4_cfg), prefix=prefix
                 )
             if quant_algo in _BLOCK_FP8_ALGOS:
                 if self.block_fp8_moe_online_config is not None:

@@ -95,6 +95,17 @@ def gdp_prefill_flashinfer(
     query_start_loc: torch.Tensor,
     backend: str,
 ) -> torch.Tensor:
+    if backend == "torch":
+        return gdp_prefill_torch(
+            query=query,
+            key=key,
+            value=value,
+            alpha=alpha,
+            beta=beta,
+            ssm_states=ssm_states,
+            cache_indices=cache_indices,
+            query_start_loc=query_start_loc,
+        )
     """FlashInfer ``chunk_gated_delta_product``; reads and writes the pool
     slots in place."""
     from flashinfer import chunk_gated_delta_product
@@ -195,17 +206,123 @@ def gdp_verify_flashinfer(
     return out.view(num_tokens, num_heads, head_v_dim)
 
 
+def _gdp_step_torch(
+    S: torch.Tensor,
+    q_n: torch.Tensor,
+    k_n: torch.Tensor,
+    v_f: torch.Tensor,
+    g_f: torch.Tensor,
+    beta_f: torch.Tensor,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """One Gated DeltaProduct token update in FP32.
+    S: [B, H, V, K], q_n: [B, H, K], k_n: [B, n, H, K], v_f: [B, n, H, V],
+    g_f: [B, H], beta_f: [B, n, H].
+    """
+    S = S * torch.exp(g_f).unsqueeze(-1).unsqueeze(-1)
+    n = k_n.shape[1]
+    for j in range(n):
+        kj = k_n[:, j]  # [B, H, K]
+        vj = v_f[:, j]  # [B, H, V]
+        bj = beta_f[:, j].unsqueeze(-1)  # [B, H, 1]
+        kv_mem = torch.einsum("bhvk,bhk->bhv", S, kj)
+        delta = (vj - kv_mem) * bj
+        S = S + delta.unsqueeze(-1) * kj.unsqueeze(-2)
+    out = torch.einsum("bhvk,bhk->bhv", S, q_n)
+    return S, out
+
+
+def gdp_decode_torch(
+    *,
+    layer: RadixLinearAttention,
+    query: torch.Tensor,
+    key: torch.Tensor,
+    value: torch.Tensor,
+    a: torch.Tensor,
+    b: torch.Tensor,
+    ssm_states: torch.Tensor,
+    cache_indices: torch.Tensor,
+) -> torch.Tensor:
+    """Pure PyTorch fallback for GDP decode on GPUs without FlashInfer Cake GDP (e.g. SM120)."""
+    import torch.nn.functional as F
+
+    bsz, num_heads, head_k_dim = query.shape
+    head_v_dim = value.shape[-1]
+    out = torch.zeros(
+        (bsz, num_heads, head_v_dim), dtype=query.dtype, device=query.device
+    )
+    valid = cache_indices >= 0
+    if not valid.any():
+        return out
+    idx = cache_indices[valid].long()
+    S = ssm_states[idx].float()
+    q_n = F.normalize(query[valid].float(), p=2, dim=-1) * (head_k_dim**-0.5)
+    k_n = F.normalize(key[valid].float(), p=2, dim=-1)
+    v_f = value[valid].float()
+    g_f = -torch.exp(layer.A_log.float()) * F.softplus(
+        a[valid].float() + layer.dt_bias.float()
+    )
+    beta_f = torch.sigmoid(b[valid].float().view(-1, key.shape[1], num_heads))
+    S_new, o_f = _gdp_step_torch(S, q_n, k_n, v_f, g_f, beta_f)
+    ssm_states[idx] = S_new.to(ssm_states.dtype)
+    out[valid] = o_f.to(query.dtype)
+    return out
+
+
+def gdp_prefill_torch(
+    *,
+    query: torch.Tensor,
+    key: torch.Tensor,
+    value: torch.Tensor,
+    alpha: torch.Tensor,
+    beta: torch.Tensor,
+    ssm_states: torch.Tensor,
+    cache_indices: torch.Tensor,
+    query_start_loc: torch.Tensor,
+) -> torch.Tensor:
+    """Pure PyTorch fallback for GDP prefill on GPUs without FlashInfer Cake/cuDNN GDP."""
+    import torch.nn.functional as F
+
+    num_tokens, num_heads, head_k_dim = query.shape
+    head_v_dim = value.shape[-1]
+    out = torch.zeros(
+        (num_tokens, num_heads, head_v_dim), dtype=query.dtype, device=query.device
+    )
+    q_all = F.normalize(query.float(), p=2, dim=-1) * (head_k_dim**-0.5)
+    k_all = F.normalize(key.float(), p=2, dim=-1)
+    v_all = value.float()
+    g_all = alpha.float().view(num_tokens, num_heads)
+    b_all = beta.float().view(num_tokens, key.shape[1], num_heads)
+    cu = query_start_loc.tolist()
+    slots = cache_indices.tolist()
+    for req_i in range(len(cu) - 1):
+        s0, s1 = cu[req_i], cu[req_i + 1]
+        slot = slots[req_i]
+        if s1 <= s0 or slot < 0:
+            continue
+        S = ssm_states[slot : slot + 1].float()
+        for t in range(s0, s1):
+            S, o_t = _gdp_step_torch(
+                S,
+                q_all[t : t + 1],
+                k_all[t : t + 1],
+                v_all[t : t + 1],
+                g_all[t : t + 1],
+                b_all[t : t + 1],
+            )
+            out[t] = o_t[0].to(query.dtype)
+        ssm_states[slot : slot + 1] = S.to(ssm_states.dtype)
+    return out
+
+
 def _gdp_prefill_backend(device: torch.device) -> str:
     """FlashInfer's GDP prefill engine for this GPU: cuDNN on SM100-family
-    parts, Cake on SM90; the Cake decode kernel covers both."""
+    parts, Cake on SM90, and a PyTorch reference fallback on other GPUs (e.g. SM120)."""
     major, _ = torch.cuda.get_device_capability(device)
     if major == 10:
         return "cudnn"
     if major == 9:
         return "cake"
-    raise NotImplementedError(
-        f"Nemotron Shortcut GDP needs an SM90 or SM100-family GPU, got SM{major}x."
-    )
+    return "torch"
 
 
 class GDPTrackPlan(msgspec.Struct, frozen=True):
@@ -384,16 +501,28 @@ class GDPAttnBackend(MambaAttnBackendBase):
             conv_state_indices=cache_indices,
         )
         query, key, value = gdp_split_conv_output(mixed, **self._layer_dims(layer))
-        out = gdp_decode_flashinfer(
-            layer=layer,
-            query=query,
-            key=key,
-            value=value,
-            a=a,
-            b=b,
-            ssm_states=ssm_states,
-            cache_indices=cache_indices,
-        )
+        if self.prefill_backend == "torch":
+            out = gdp_decode_torch(
+                layer=layer,
+                query=query,
+                key=key,
+                value=value,
+                a=a,
+                b=b,
+                ssm_states=ssm_states,
+                cache_indices=cache_indices,
+            )
+        else:
+            out = gdp_decode_flashinfer(
+                layer=layer,
+                query=query,
+                key=key,
+                value=value,
+                a=a,
+                b=b,
+                ssm_states=ssm_states,
+                cache_indices=cache_indices,
+            )
         self.track_mamba_state_decode(
             forward_batch, conv_states, ssm_states, cache_indices, layer.layer_id
         )
