@@ -182,11 +182,13 @@ def _lm_head_route(
 
 def lm_head_logits_dtype(
     lm_head: nn.Module, *, hidden_dtype: torch.dtype, hidden_device: torch.device
-) -> torch.dtype:
-    """The dtype project_through_lm_head returns for non-empty hidden rows."""
+) -> Optional[torch.dtype]:
+    """The dtype project_through_lm_head returns for non-empty hidden rows;
+    None for a quant method's apply, whose output dtype is not established."""
     route = _lm_head_route(lm_head, hidden_device=hidden_device, has_rows=True)
-    # Quant methods' apply and the fp8/mxfp8 matmuls emit the activation dtype;
-    # only the dense matmul runs in the weight's dtype.
+    if route is _LmHeadRoute.QUANT:
+        return None
+    # _fp8_lm_head_matmul and _mxfp8_lm_head_matmul cast back to the hidden dtype.
     return lm_head.weight.dtype if route is _LmHeadRoute.DENSE else hidden_dtype
 
 
@@ -346,6 +348,10 @@ class VanillaMarkov(BaseDSparkMarkovHead):
         self.vocab_shard = VocabShard(
             start=0 if start == end else start, width=end - start, gather=gather
         )
+
+    def clear_tp_shard(self) -> None:
+        self._w2_rows = None
+        self.vocab_shard = None
 
     def get_prev_embeddings(self, token_ids: torch.Tensor) -> torch.Tensor:
         return self.markov_w1(token_ids.long())
@@ -635,6 +641,9 @@ class DSparkDraftMixin:
         super().__init__(config=config, quant_config=quant_config, prefix=prefix)
         self._fused_kv_write_cache = None
         self._base_logits_gatherer: Optional[MultimemAllGatherer] = None
+        # The loader builds the draft under the model dtype, which the backbone's
+        # residual stream, and so the hidden fed to lm_head, runs in.
+        self.hidden_states_dtype = torch.get_default_dtype()
         self.logits_mup_width_multiplier = None
         dspark_config = parse_dspark_draft_config(draft_hf_config=config)
         if not dspark_config.require_markov():
@@ -709,6 +718,10 @@ class DSparkDraftMixin:
         if hasattr(self, "configure_embed_dtype"):
             self.configure_embed_dtype(self.embed_tokens)
         self.lm_head = lm_head
+        # Drop the layout a previous lm_head selected.
+        self._base_logits_gatherer = None
+        if isinstance(self.markov_head, VanillaMarkov):
+            self.markov_head.clear_tp_shard()
         if (
             not self.supports_vocab_parallel_draft_logits
             or int(getattr(lm_head, "tp_size", 1)) <= 1
@@ -717,11 +730,7 @@ class DSparkDraftMixin:
         if self._should_shard_markov_w2(lm_head):
             self.markov_head.configure_tp_shard(
                 lm_head=lm_head,
-                base_logits_dtype=lm_head_logits_dtype(
-                    lm_head,
-                    hidden_dtype=self.markov_head.markov_w1.weight.dtype,
-                    hidden_device=self.markov_head.markov_w1.weight.device,
-                ),
+                base_logits_dtype=self._lm_head_logits_dtype(lm_head),
                 prefer_nvlink=envs.SGLANG_DSPARK_NVLINK_VOCAB_GATHER.get(),
             )
         elif (
@@ -748,6 +757,8 @@ class DSparkDraftMixin:
             )
         elif not _markov_w2_shard_layout_fits(lm_head.shard_indices):
             reason = "added vocab rows or a non-4-aligned vocab shard"
+        elif self._lm_head_logits_dtype(lm_head) is None:
+            reason = "a quantized lm_head whose logits dtype is not established"
         else:
             return True
         log_info_on_rank0(
@@ -755,6 +766,13 @@ class DSparkDraftMixin:
             f"DSpark markov_w2 TP-shard falls back to gathered base logits: {reason}.",
         )
         return False
+
+    def _lm_head_logits_dtype(self, lm_head: nn.Module) -> Optional[torch.dtype]:
+        return lm_head_logits_dtype(
+            lm_head,
+            hidden_dtype=self.hidden_states_dtype,
+            hidden_device=self.markov_head.markov_w1.weight.device,
+        )
 
     def forward_embed(self, input_ids: torch.Tensor) -> torch.Tensor:
         # Embeds with the shared target embedding INSIDE the draft graph

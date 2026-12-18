@@ -17,7 +17,6 @@ from sglang.srt.models.dspark import (
     RNNHead,
     VanillaMarkov,
     gather_and_crop_vocab,
-    lm_head_logits_dtype,
     project_through_lm_head,
 )
 from sglang.srt.sampling import sampling_params_pool as sp_pool
@@ -338,9 +337,18 @@ def _shard_indices(
 
 
 class TestDSparkDraftModelVocabParallelHip(CustomTestCase):
-    def _make_stub_draft(self, *, vocab_size, draft_cls=DSparkDraftModel):
+    def _make_stub_draft(
+        self,
+        *,
+        vocab_size,
+        draft_cls=DSparkDraftModel,
+        hidden_size=4,
+        markov_dtype=None,
+    ):
+        """markov_dtype None casts the whole draft to bf16; otherwise only the
+        Markov head moves, and the backbone keeps the default (fp32) dtype."""
         config = Qwen3Config(
-            hidden_size=4,
+            hidden_size=hidden_size,
             num_hidden_layers=1,
             vocab_size=vocab_size,
             markov_rank=4,
@@ -350,7 +358,11 @@ class TestDSparkDraftModelVocabParallelHip(CustomTestCase):
         with patch.object(draft_cls, "decoder_layer_cls") as layer_cls:
             layer_cls.return_value = torch.nn.Module()
             layer_cls.return_value.self_attn = torch.nn.Identity()
-            return draft_cls(config).to(torch.bfloat16)
+            draft = draft_cls(config)
+        if markov_dtype is None:
+            return draft.to(torch.bfloat16)
+        draft.markov_head.to(markov_dtype)
+        return draft
 
     def _make_stub_lm_head(
         self,
@@ -362,6 +374,7 @@ class TestDSparkDraftModelVocabParallelHip(CustomTestCase):
         added_per_rank=0,
         weight_dtype=torch.bfloat16,
         quant_method=None,
+        hidden_size=4,
     ):
         per_partition = org_per_rank + added_per_rank
         return SimpleNamespace(
@@ -377,7 +390,7 @@ class TestDSparkDraftModelVocabParallelHip(CustomTestCase):
                 org_per_rank=org_per_rank,
                 added_per_rank=added_per_rank,
             ),
-            weight=torch.ones((per_partition, 4)).to(weight_dtype),
+            weight=torch.ones((per_partition, hidden_size)).to(weight_dtype),
             weight_scale=torch.tensor(0.5),
         )
 
@@ -388,6 +401,7 @@ class TestDSparkDraftModelVocabParallelHip(CustomTestCase):
         *,
         hip=True,
         shard_flag=True,
+        spec=_DENSE_LM_HEAD_SPEC,
     ):
         """Attach on a stub TP group; returns the dtypes the vocab gathers were built with."""
         gather_dtypes = []
@@ -407,9 +421,7 @@ class TestDSparkDraftModelVocabParallelHip(CustomTestCase):
                 return_value=SimpleNamespace(tp_group=tp_group),
             ),
             patch("sglang.srt.models.dspark.make_vocab_gather", make_gather),
-            patch(
-                "sglang.srt.models.dspark.get_spec", return_value=_DENSE_LM_HEAD_SPEC
-            ),
+            patch("sglang.srt.models.dspark.get_spec", return_value=spec),
             patch(
                 "sglang.srt.models.dspark.MultimemAllGatherer", return_value=_MULTIMEM
             ),
@@ -467,8 +479,8 @@ class TestDSparkDraftModelVocabParallelHip(CustomTestCase):
         self._attach(draft, lm_head)
         self.assertIsNone(draft.markov_head.vocab_shard)
 
-    def test_tp_shard_gather_dtype_follows_lm_head_logits(self):
-        """A quantized (FP8) head's storage dtype says nothing about its logits."""
+    def test_quantized_lm_head_falls_back_to_multimem_gather(self):
+        """A quant method's apply has no established output dtype for the W2 gather."""
         draft = self._make_stub_draft(vocab_size=64)
         lm_head = self._make_stub_lm_head(
             rank=3,
@@ -478,39 +490,68 @@ class TestDSparkDraftModelVocabParallelHip(CustomTestCase):
             weight_dtype=torch.float8_e4m3fn,
             quant_method=_DequantLinearMethod(),
         )
-        gather_dtypes = self._attach(draft, lm_head)
-        self.assertEqual(draft.markov_head.vocab_shard.width, 8)
-        self.assertEqual(gather_dtypes, [torch.bfloat16])
+        self.assertEqual(self._attach(draft, lm_head), [])
+        self.assertIsNone(draft.markov_head.vocab_shard)
+        self.assertIs(draft._base_logits_gatherer, _MULTIMEM)
 
-    def test_lm_head_logits_dtype_matches_real_projection(self):
-        """The dtype contract must track project_through_lm_head's dispatch: a
-        quantized head emits the hidden dtype, a dense head its weight dtype."""
-        hidden = torch.ones((2, 4), dtype=torch.float32)
-        heads = {
-            "quant": self._make_stub_lm_head(
-                rank=0,
-                tp_size=2,
-                org_vocab_size=16,
-                org_per_rank=8,
-                weight_dtype=torch.float8_e4m3fn,
-                quant_method=_DequantLinearMethod(),
+    def test_tp_shard_gather_dtype_matches_real_step_logits(self):
+        """The W2 gather carries base_logits + bias, so its dtype must be the
+        promotion of the real projection and bias dtypes, with the backbone's
+        hidden dtype (fp32) differing from the Markov weights' (bf16)."""
+        cases = {
+            # fp8 lm_head matmul: logits come out in the hidden dtype.
+            "fp8": (
+                SimpleNamespace(speculative_dspark_lm_head_dtype="fp8"),
+                torch.bfloat16,
             ),
-            "dense": self._make_stub_lm_head(
-                rank=0, tp_size=2, org_vocab_size=16, org_per_rank=8
-            ),
+            # Dense matmul: logits come out in the weight dtype.
+            "dense": (_DENSE_LM_HEAD_SPEC, torch.float16),
         }
-        expected = {"quant": torch.float32, "dense": torch.bfloat16}
-        with patch(
-            "sglang.srt.models.dspark.get_spec", return_value=_DENSE_LM_HEAD_SPEC
-        ):
-            for name, lm_head in heads.items():
-                with self.subTest(name):
-                    logits = project_through_lm_head(hidden, lm_head)
-                    contract = lm_head_logits_dtype(
-                        lm_head, hidden_dtype=hidden.dtype, hidden_device=hidden.device
-                    )
-                    self.assertEqual(logits.dtype, expected[name])
-                    self.assertEqual(contract, logits.dtype)
+        for name, (spec, weight_dtype) in cases.items():
+            with self.subTest(name):
+                draft = self._make_stub_draft(
+                    vocab_size=16, hidden_size=16, markov_dtype=torch.bfloat16
+                )
+                lm_head = self._make_stub_lm_head(
+                    rank=1,
+                    tp_size=2,
+                    org_vocab_size=16,
+                    org_per_rank=8,
+                    weight_dtype=weight_dtype,
+                    hidden_size=16,
+                )
+                gather_dtypes = self._attach(draft, lm_head, spec=spec)
+
+                # CPU _scaled_mm takes per-tensor scales only, so project one vocab row.
+                one_row_head = SimpleNamespace(
+                    quant_method=None, weight=lm_head.weight[:1]
+                )
+                hidden = torch.ones((1, 16), dtype=draft.hidden_states_dtype)
+                with patch("sglang.srt.models.dspark.get_spec", return_value=spec):
+                    logits = project_through_lm_head(hidden, one_row_head)
+                bias, _ = draft.markov_head.step_bias(
+                    torch.tensor([1]), hidden_states=None, state=None
+                )
+                self.assertEqual(
+                    gather_dtypes, [torch.promote_types(logits.dtype, bias.dtype)]
+                )
+
+    def test_reattach_drops_previous_layout(self):
+        draft = self._make_stub_draft(vocab_size=12)
+        self._attach(
+            draft,
+            self._make_stub_lm_head(
+                rank=1, tp_size=2, org_vocab_size=12, org_per_rank=6
+            ),
+        )
+        self.assertIs(draft._base_logits_gatherer, _MULTIMEM)
+        self._attach(
+            draft,
+            self._make_stub_lm_head(
+                rank=1, tp_size=2, org_vocab_size=12, org_per_rank=8, added_per_rank=4
+            ),
+        )
+        self.assertIsNone(draft._base_logits_gatherer)
 
     def test_empty_padded_tail_shard_keeps_aligned_start(self):
         # vocab=51 padded to 64 at TP=8: rank 7 owns rows [51, 51), clamped start 51.
