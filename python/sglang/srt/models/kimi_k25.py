@@ -43,7 +43,7 @@ from sglang.srt.models.kimi_vl_moonvit import MLP2, tpool_patch_merger
 from sglang.srt.multimodal.mm_utils import (
     concat_or_single,
     materialize_multimodal_features,
-    run_dp_sharded_mrope_vision_model,
+    run_dp_sharded_vision_model_on_items,
 )
 from sglang.srt.multimodal.modality import Modality
 from sglang.srt.runtime_context import (
@@ -739,8 +739,8 @@ class KimiK25ForConditionalGeneration(nn.Module):
 
             CUDA IPC features are intentionally reconstructed after the image
             assignment.  Each image therefore crosses the tokenizer/scheduler
-            boundary once instead of once per TP rank. Unused ranks keep their
-            lease until request cleanup so cache eviction can re-run the encoder.
+            boundary once instead of once per TP rank. The other ranks release
+            their lease once it is encoded; a re-run of the encoder stays on its rank.
             """
             device_index = device.index
             if device.type == "cuda" and device_index is None:
@@ -763,9 +763,9 @@ class KimiK25ForConditionalGeneration(nn.Module):
             )
 
         if self.use_data_parallel:
-            image_embeds = run_dp_sharded_mrope_vision_model(
+            image_embeds = run_dp_sharded_vision_model_on_items(
+                items,
                 self.vision_tower,
-                None,
                 grid_thws.tolist(),
                 # MoonViT3d uses 2D RoPE and returns packed patch embeddings.
                 # Its grid metadata is a positional argument, unlike Kimi-VL.

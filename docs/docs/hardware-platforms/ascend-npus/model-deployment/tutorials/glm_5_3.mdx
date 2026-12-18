@@ -66,14 +66,14 @@ For multi-node deployment, download the weights to a shared directory accessible
 identical checkpoint to the same local path on every node.
 
 - [GLM-5.3-BF16](https://www.modelscope.cn/models/ZhipuAI/GLM-5.3-BF16) (BF16, approximately 1.51 TB).
-- [GLM-5.3-w8a8](https://www.modelscope.cn/models/Eco-Tech/GLM-5.3-w8a8) (W8A8 ModelSlim-quantized checkpoint, 764.24GB, used in the configuration below).
+- [GLM-5.3-w8a8](https://www.modelscope.cn/models/Eco-Tech/GLM-5.3-w8a8) (W8A8 ModelSlim-quantized checkpoint, 764.24 GB, used in the configuration below).
 
 <Info>
 The deployment example below uses a W8A8 checkpoint with `--quantization modelslim`. Make sure that the checkpoint
 contains the required MTP weights before enabling NEXTN speculative decoding.
 </Info>
 
-For hardware specifications (memory per device and devices per node),
+For the hardware specifications (memory per die and dies per card),
 see [Ascend NPU Reference — Hardware](/docs/hardware-platforms/ascend-npus/reference/glossary#hardware).
 
 ## Installation
@@ -93,7 +93,7 @@ The command requires
 [Ascend Docker Runtime](/docs/hardware-platforms/ascend-npus/getting-started/installation#install-ascend-docker-runtime)
 on the host; it selects all NPUs of the node with `ASCEND_VISIBLE_DEVICES`.
 
-```bash Command
+```shell
 # ============================================================
 # Before running, update the following variables or use default values:
 #   NAME: container name
@@ -163,8 +163,9 @@ python3 -m sglang.launch_server \
 ## Functional verification
 
 The launch command runs the server in the foreground. Loading the weights and capturing graphs takes a few minutes.
-Once the logs print `The server is fired up and ready to roll!`, open another terminal (or another
-`docker exec -it ${NAME} bash` session) and invoke the model:
+Once the logs print `The server is fired up and ready to roll!`, open another terminal on the host (or run
+`docker exec -it sglang-glm-5-3 bash` to enter another container session; replace the container name if you
+changed `NAME` during installation) and invoke the model:
 
 ```shell
 curl http://127.0.0.1:6688/v1/chat/completions \
@@ -206,7 +207,7 @@ For accuracy evaluation methods and datasets, see [Accuracy Evaluation on Ascend
 A quick performance benchmark with random input/output lengths:
 
 ```shell
-python -m sglang.benchmark.serving \
+python -m sglang.benchmark.server_traffic \
     --dataset-name random \
     --backend sglang \
     --host 127.0.0.1 \

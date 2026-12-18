@@ -126,6 +126,7 @@ class TestManagedAutotuneCache(_PublishedConfig):
         self.tuner._managed_cache = None
         self.tuner._managed_stores.clear()
         get_resources().flashinfer_autotune_root = None
+        get_resources().flashinfer_autotune_run_id = None
 
     def _choose(self, op=OP):
         inputs = [torch.zeros(8, 16)]
@@ -150,7 +151,10 @@ class TestManagedAutotuneCache(_PublishedConfig):
         return sorted(self._root().glob("v2/*/entries/*.json"))
 
     def _entry_for(self, op):
-        (path,) = [p for p in self._entries() if op in json.loads(p.read_text())["key"]]
+        # The key holds the op's repr; the quotes keep OP from matching OTHER_OP.
+        (path,) = [
+            p for p in self._entries() if repr(op) in json.loads(p.read_text())["key"]
+        ]
         return path
 
     def test_cold_start_publishes_and_serving_reads_the_store(self):
@@ -190,6 +194,26 @@ class TestManagedAutotuneCache(_PublishedConfig):
         self._restart()
         self.assertEqual(self._tune(), [2])
         self.assertEqual(json.loads(self._entry_for(OP).read_text())["tactic"], 2)
+
+    def test_reuse_off_tunes_a_fresh_store_and_leaves_the_canonical_one(self):
+        self._tune()
+        (canonical,) = self._entries()
+        published = canonical.read_bytes()
+        self.times = dict(SHIFTED_TIMES)
+        with autotune.envs.SGLANG_FLASHINFER_AUTOTUNE_CACHE.override(False):
+            self._restart()
+            fresh_root = self._root()
+            self.assertEqual(fresh_root.parent.name, "runs")
+            # Every tactic is profiled again, and the new winner kept apart.
+            self.assertEqual(self._tune(), [2])
+            self.assertEqual(sorted(self.profiled), [-1, 0, 1, 2])
+            (fresh,) = fresh_root.glob("v2/*/entries/*.json")
+            self.assertEqual(json.loads(fresh.read_text())["tactic"], 2)
+        self.assertEqual(canonical.read_bytes(), published)
+        # Reuse back on serves the canonical winner without profiling.
+        self._restart()
+        self.assertEqual(self._tune(), [1])
+        self.assertEqual(self.profiled, [])
 
     def test_unwritable_root_still_serves_what_it_tuned(self):
         blocker = self.cache_dir / "not_a_directory"
@@ -279,17 +303,35 @@ class TestManagedAutotuneCache(_PublishedConfig):
             self.assertEqual(self._entries(), [self._entry_for(OTHER_OP)])
 
     def test_a_draft_follows_a_target_that_keeps_the_json_cache(self):
-        # Stage 0 of two pipeline stages, a layout that keeps the JSON cache.
-        with get_parallel().override(max_world_size=2, pp_size=2, pp_rank=0):
+        # Elastic EP capacity, a layout that keeps the JSON cache.
+        with get_parallel().override(max_world_size=2, max_ep_size=4):
             autotune.attach_flashinfer_managed_autotune_cache(self.target)
-            # What draft_pp_context installs: the draft sees one pipeline stage,
-            # a layout the managed store covers.
-            with get_parallel().override(pp_size=1, pp_rank=0):
+            # Stands in for a draft whose narrower layout the managed store covers.
+            with get_parallel().override(max_ep_size=None):
                 self.assertTrue(autotune.uses_flashinfer_managed_autotune_cache())
                 autotune.attach_flashinfer_managed_autotune_cache(self.draft)
                 self.assertEqual(self._tune(OTHER_OP, runner=self.draft), [1])
                 self.assertEqual(self._entries(), [])
         self.assertIsNone(self.tuner._managed_cache)
+
+    def test_a_draft_on_the_last_pipeline_stage_tunes_into_that_stages_store(self):
+        # The last of two pipeline stages, where an EAGLE draft runs.
+        with get_parallel().override(max_world_size=2, pp_size=2, pp_rank=1):
+            stage_root = self._root()
+            self.assertEqual(stage_root.name, "rank_tp0_pp1_dp0")
+            autotune.attach_flashinfer_managed_autotune_cache(self.target)
+            self.assertEqual(self._tune(OP), [1])
+            # What draft_pp_context installs: one pipeline stage, which names
+            # another store.
+            with get_parallel().override(pp_size=1, pp_rank=0):
+                draft_root = self._root()
+                self.assertNotEqual(draft_root, stage_root)
+                autotune.attach_flashinfer_managed_autotune_cache(self.draft)
+                self.assertEqual(self._tune(OTHER_OP, runner=self.draft), [1])
+            self.assertEqual(
+                sorted(self._entries()), sorted(map(self._entry_for, (OP, OTHER_OP)))
+            )
+            self.assertEqual(list(draft_root.glob("v2/*/entries/*.json")), [])
 
     def test_a_rebuilt_engine_draft_does_not_reuse_the_earlier_store(self):
         autotune.attach_flashinfer_managed_autotune_cache(self.target)
@@ -426,8 +468,8 @@ class TestManagedAutotuneCacheEligibility(_PublishedConfig):
         self.assertEqual(autotune.uses_flashinfer_managed_autotune_cache(), expected)
 
     def test_fixed_multi_rank_layouts(self):
-        # Tensor and expert parallelism, and data-parallel replicas of them, on one
-        # node or across several.
+        # Tensor and expert parallelism, data-parallel replicas of them, and
+        # pipeline stages, on one node or across several.
         for nnodes in (1, 2):
             with self.subTest(nnodes=nnodes):
                 with get_parallel().override(max_world_size=8, nnodes=nnodes):
@@ -436,10 +478,22 @@ class TestManagedAutotuneCacheEligibility(_PublishedConfig):
                     max_world_size=8, nnodes=nnodes, attn_dp_enabled=True
                 ):
                     self.assert_managed(True)
+                with get_parallel().override(
+                    max_world_size=8, nnodes=nnodes, pp_size=2
+                ):
+                    self.assert_managed(True)
+
+    def test_reuse_off_takes_the_same_path(self):
+        # Reuse off tunes into a fresh managed store, not the JSON cache.
+        with autotune.envs.SGLANG_FLASHINFER_AUTOTUNE_CACHE.override(False):
+            self.assert_managed(True)
+            with get_parallel().override(max_world_size=8, pp_size=2):
+                self.assert_managed(True)
+            with get_parallel().override(max_world_size=2, max_ep_size=4):
+                self.assert_managed(False)
 
     def test_multi_rank_layouts_not_yet_validated_keep_the_per_rank_cache(self):
         for name, fields in (
-            ("pipeline stages", dict(pp_size=2)),
             ("elastic EP capacity", dict(max_ep_size=4)),
             ("elastic EP joiner", dict(ep_join_rank_offset=2)),
         ):
