@@ -12,12 +12,23 @@ import triton.language as tl
 from packaging import version
 
 from sglang.kernels.jit.utils import is_arch_support_pdl
+from sglang.srt.utils import is_npu
 
 PAD_SLOT_ID = -1
 
 TRITON3 = version.parse(triton.__version__) >= version.parse("3.0.0")
 
-if TRITON3:
+def _safe_is_npu() -> bool:
+    try:
+        return is_npu()
+    except RuntimeError:
+        return False
+
+
+_is_npu = _safe_is_npu()
+
+# Ascend triton has no tl.math.log1p; always use the log(exp(x) + 1) form there.
+if TRITON3 or _is_npu:
 
     @triton.jit
     def softplus(dt):
@@ -405,6 +416,9 @@ def selective_state_update(
             "Stochastic rounding for the Mamba SSM cache requires state dtype "
             f"torch.float16, got {state.dtype}."
         )
+    if enable_stochastic_rounding and _is_npu:
+        # convert_rs_fp16x2 uses CUDA inline PTX (tl.inline_asm_elementwise).
+        raise ValueError("Stochastic rounding is not supported on NPU.")
 
     if state.dim() == 3:
         state = state.unsqueeze(1)
@@ -477,11 +491,13 @@ def selective_state_update(
             else ((8, 4) if dstate <= 64 else ((8, 1) if dstate <= 128 else ((4, 8))))
         )
     )
+    if _is_npu and num_warps > 4:
+        num_warps = 4
     tie_hdim = (
         A.stride(-1) == 0
         and A.stride(-2) == 0
         and dt.stride(-1) == 0
-        and dt_bias.stride(-1) == 0
+        and (dt_bias is None or dt_bias.stride(-1) == 0)
     )
 
     retrieve_parent_token_strides = (
@@ -536,7 +552,7 @@ def selective_state_update(
             dt.stride(1),
             dt.stride(2),
             dt.stride(3),
-            *(dt_bias.stride(0), dt_bias.stride(1)) if dt_bias is not None else 0,
+            *((dt_bias.stride(0), dt_bias.stride(1)) if dt_bias is not None else (0, 0)),
             A.stride(0),
             A.stride(1),
             A.stride(2),
@@ -548,7 +564,7 @@ def selective_state_update(
             C.stride(1),
             C.stride(2),
             C.stride(3),
-            *(D.stride(0), D.stride(1)) if D is not None else 0,
+            *((D.stride(0), D.stride(1)) if D is not None else (0, 0)),
             z_strides[0],
             z_strides[1],
             z_strides[2],

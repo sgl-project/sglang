@@ -7,7 +7,7 @@ from torch import nn
 from sglang.srt.configs.granitemoehybrid import GraniteMoeHybridConfig
 from sglang.srt.layers.attention.hybrid_linear_attn_backend import (
     HybridLinearAttnBackend,
-    Mamba2AttnBackend,
+    Mamba2AttnBackendMixin,
 )
 from sglang.srt.layers.attention.mamba.mamba import MambaMixer2
 from sglang.srt.layers.aux_hidden_states import AuxHiddenStateList
@@ -153,7 +153,7 @@ class GraniteMoeHybridMambaDecoderLayer(nn.Module):
         output = torch.empty_like(hidden_states)
         attn_backend = get_attn_backend()
         assert isinstance(attn_backend, HybridLinearAttnBackend)
-        assert isinstance(attn_backend.linear_attn_backend, Mamba2AttnBackend)
+        assert isinstance(attn_backend.linear_attn_backend, Mamba2AttnBackendMixin)
         attn_backend.linear_attn_backend.forward(
             mixer=self.mamba,
             layer_id=self.layer_idx,

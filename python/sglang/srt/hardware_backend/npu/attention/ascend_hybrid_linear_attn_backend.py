@@ -8,16 +8,24 @@ from sgl_kernel_npu.operators.mamba import (
     move_intermediate_cache,
 )
 
+from sglang.kernels.ops.mamba.mamba_state_scatter_triton import (
+    track_mamba_states_if_needed,
+)
 from sglang.srt.layers.attention.base_attn_backend import AttentionBackend
 from sglang.srt.layers.attention.hybrid_linear_attn_backend import (
     HybridLinearAttnBackend,
+    Mamba2AttnBackendMixin,
     MambaAttnBackendBase,
 )
+from sglang.srt.layers.attention.mamba.mamba import MambaMixer2
 from sglang.srt.layers.attention.mamba.mamba2_metadata import (
     ForwardMetadata,
+    Mamba2Metadata,
 )
+from sglang.srt.model_executor.forward_batch_info import ForwardBatch
 from sglang.srt.model_executor.forward_mode import ForwardMode
 from sglang.srt.model_executor.model_runner import ModelRunner
+from sglang.srt.runtime_context import get_exec, get_memory
 from sglang.srt.speculative.eagle_info import EagleDraftInput, EagleVerifyInput
 from sglang.srt.speculative.spec_info import SpecInput
 
@@ -61,11 +69,18 @@ class AscendMambaAttnBackendBase(MambaAttnBackendBase):
         assert max_num_tokens % max_bs == 0, (
             f"max_num_tokens={max_num_tokens} must be divisible by max_bs={max_bs}"
         )
+        if isinstance(self, Mamba2AttnBackendMixin):
+            self.mamba_track_indices_buf = torch.zeros(
+                (max_bs,), dtype=torch.int64, device=self.device
+            )
+            self.mamba_track_mask_buf = torch.zeros(
+                (max_bs,), dtype=torch.bool, device=self.device
+            )
         draft_token_num = max_num_tokens // max_bs
         for i in range(max_bs):
             self.state_indices_list.append(
                 torch.full(
-                    (i + 1,), self.pad_slot_id, dtype=torch.int32, device=self.device
+                    (i + 1,), 0, dtype=torch.int32, device=self.device
                 )
             )
             self.state_indices_list_gdn.append(
@@ -113,6 +128,7 @@ class AscendMambaAttnBackendBase(MambaAttnBackendBase):
         spec_info: Optional[Union[EagleDraftInput, EagleVerifyInput]],
     ):
         mamba_indices = self.req_to_token_pool.get_mamba_indices(req_pool_indices)
+        mamba_indices[req_pool_indices == 0] = 0
         self.state_indices_list[bs - 1][: len(mamba_indices)].copy_(mamba_indices)
         if forward_mode.is_decode_or_idle():
             self.query_start_loc_list[bs - 1].copy_(
@@ -133,6 +149,19 @@ class AscendMambaAttnBackendBase(MambaAttnBackendBase):
         else:
             raise ValueError(f"Invalid forward mode: {forward_mode=}")
 
+        track_indices_buf = getattr(self, "mamba_track_indices_buf", None)
+        track_mask_buf = getattr(self, "mamba_track_mask_buf", None)
+        track_metadata = {}
+        if isinstance(self, Mamba2AttnBackendMixin) and track_indices_buf is not None:
+            track_indices = track_indices_buf[:bs]
+            track_mask = track_mask_buf[:bs]
+            track_indices.zero_()
+            track_mask.fill_(False)
+            track_metadata = {
+                "mamba_track_indices": track_indices,
+                "mamba_track_mask": track_mask,
+            }
+
         # If topk > 1, we need to use retrieve_next_token and retrieve_next_sibling to handle the eagle tree custom attention mask
         if forward_mode.is_target_verify() and spec_info.topk > 1:
             # They are None during cuda graph capture so skip the copy_...
@@ -144,12 +173,14 @@ class AscendMambaAttnBackendBase(MambaAttnBackendBase):
                 retrieve_next_token=self.retrieve_next_token_list[bs - 1],
                 retrieve_next_sibling=self.retrieve_next_sibling_list[bs - 1],
                 retrieve_parent_token=self.retrieve_parent_token_list[bs - 1],
+                **track_metadata,
             )
         else:
             return ForwardMetadata(
                 query_start_loc=self.query_start_loc_list[bs - 1],
                 mamba_cache_indices=self.state_indices_list[bs - 1],
                 mamba_cache_indices_gdn=self.state_indices_list_gdn[bs - 1],
+                **track_metadata,
             )
 
     def _replay_metadata(
@@ -162,6 +193,7 @@ class AscendMambaAttnBackendBase(MambaAttnBackendBase):
         num_padding: Optional[int] = None,
         in_capture: bool = False,
         mamba_track_indices: Optional[torch.Tensor] = None,
+        mamba_track_mask: Optional[torch.Tensor] = None,
         ragged_verify_layout=None,
         *args,
         **kwargs,
@@ -180,11 +212,35 @@ class AscendMambaAttnBackendBase(MambaAttnBackendBase):
         # Make sure forward metadata is correctly handled for padding reqs
         req_pool_indices[bs - num_padding :] = 0
         mamba_indices = self.req_to_token_pool.get_mamba_indices(req_pool_indices)
-        mamba_indices[bs - num_padding :] = 0
+        mamba_indices[req_pool_indices == 0] = 0
         self.state_indices_list[bs - 1][: len(mamba_indices)].copy_(mamba_indices)
-        track_buf = None
-        if mamba_track_indices is not None:
-            track_buf = mamba_track_indices
+        track_indices_buf = getattr(self, "mamba_track_indices_buf", None)
+        track_mask_buf = getattr(self, "mamba_track_mask_buf", None)
+        track_buf = None if in_capture else mamba_track_indices
+        track_mask = None
+        if isinstance(self, Mamba2AttnBackendMixin) and track_indices_buf is not None:
+            if in_capture:
+                track_indices_buf[:bs].zero_()
+                track_mask_buf[:bs].fill_(False)
+                track_buf = track_indices_buf[:bs]
+                track_mask = track_mask_buf[:bs]
+            else:
+                num_actual = bs - (num_padding or 0)
+                track_indices_buf[:bs].zero_()
+                track_mask_buf[:bs].fill_(False)
+                if mamba_track_indices is not None:
+                    track_indices_buf[:num_actual].copy_(
+                        mamba_track_indices[:num_actual]
+                    )
+                    if mamba_track_mask is not None:
+                        track_mask_buf[:num_actual].copy_(
+                            mamba_track_mask[:num_actual]
+                        )
+                    zero_mask = req_pool_indices[:num_actual] == 0
+                    track_indices_buf[:num_actual][zero_mask] = 0
+                    track_mask_buf[:num_actual][zero_mask] = False
+                track_buf = track_indices_buf[:bs]
+                track_mask = track_mask_buf[:bs]
         if forward_mode.is_decode_or_idle():
             if num_padding == 0:
                 self.query_start_loc_list[bs - 1].copy_(
@@ -231,6 +287,7 @@ class AscendMambaAttnBackendBase(MambaAttnBackendBase):
                 query_start_loc=self.query_start_loc_list[bs - 1],
                 mamba_cache_indices=self.state_indices_list[bs - 1],
                 mamba_track_indices=track_buf,
+                mamba_track_mask=track_mask,
                 retrieve_next_token=self.retrieve_next_token_list[bs - 1],
                 retrieve_next_sibling=self.retrieve_next_sibling_list[bs - 1],
                 retrieve_parent_token=self.retrieve_parent_token_list[bs - 1],
@@ -241,14 +298,134 @@ class AscendMambaAttnBackendBase(MambaAttnBackendBase):
                 mamba_cache_indices=self.state_indices_list[bs - 1],
                 mamba_cache_indices_gdn=self.state_indices_list_gdn[bs - 1],
                 mamba_track_indices=track_buf,
+                mamba_track_mask=track_mask,
             )
 
     def get_cuda_graph_seq_len_fill_value(self):
         return 0  # Mamba attn does not use seq lens to index kv cache
 
 
-class AscendMamba2AttnBackend(AscendMambaAttnBackendBase):
-    pass
+class AscendMamba2AttnBackend(AscendMambaAttnBackendBase, Mamba2AttnBackendMixin):
+    """Attention backend wrapper for Mamba2Mixer kernels."""
+
+    needs_cpu_seq_lens: bool = False
+
+    def __init__(self, model_runner: ModelRunner):
+        self.mamba_track_indices_buf = None
+        self.mamba_track_mask_buf = None
+        super().__init__(model_runner)
+        self.conv_states_shape = self.state_pool.mamba_cache.conv[0].shape
+
+        if get_exec().mamba.enable_mamba_extra_buffer:
+            assert self.conv_states_shape[-1] < self.mamba_chunk_size, (
+                f"{self.conv_states_shape[-1]=} should be less than {self.mamba_chunk_size}"
+            )
+            assert get_exec().mamba.mamba_track_interval >= self.mamba_chunk_size, (
+                f"mamba_track_interval ({get_exec().mamba.mamba_track_interval}) must be >= mamba_chunk_size ({self.mamba_chunk_size})"
+            )
+
+    def init_forward_metadata_out_graph(
+        self,
+        forward_batch: ForwardBatch,
+        in_capture: bool = False,
+    ):
+        metadata = self._replay_metadata(
+            forward_batch.batch_size,
+            forward_batch.req_pool_indices,
+            forward_batch.forward_mode,
+            forward_batch.spec_info,
+            forward_batch.seq_lens_cpu if not in_capture else None,
+            num_padding=(
+                0 if in_capture else getattr(forward_batch, "num_padding", None)
+            ),
+            in_capture=in_capture,
+            mamba_track_indices=getattr(forward_batch, "mamba_track_indices", None),
+            mamba_track_mask=getattr(forward_batch, "mamba_track_mask", None),
+            ragged_verify_layout=forward_batch.ragged_verify_layout,
+        )
+        spec_info = forward_batch.spec_info
+        draft_token_num = spec_info.draft_token_num if spec_info is not None else 1
+        self.forward_metadata = Mamba2Metadata.prepare_decode(
+            metadata,
+            forward_batch.seq_lens,
+            is_target_verify=forward_batch.forward_mode.is_target_verify(),
+            draft_token_num=draft_token_num,
+        )
+        assert self.forward_metadata.num_decodes == forward_batch.batch_size, (
+            f"{self.forward_metadata.num_decodes=} != {forward_batch.batch_size=}"
+        )
+
+    def init_forward_metadata(self, forward_batch: ForwardBatch):
+        metadata = self._forward_metadata(forward_batch)
+        self.forward_metadata = Mamba2Metadata.prepare_mixed(
+            metadata,
+            self.mamba_chunk_size,
+            forward_batch,
+        )
+
+    def forward(
+        self,
+        mixer: MambaMixer2,
+        hidden_states: torch.Tensor,
+        output: Optional[torch.Tensor],
+        layer_id: int,
+        forward_batch: ForwardBatch,
+        mup_vector: Optional[torch.Tensor] = None,
+        use_triton_causal_conv: bool = False,
+    ):
+        assert isinstance(self.forward_metadata, Mamba2Metadata)
+        use_triton_causal_conv = (
+            use_triton_causal_conv or get_memory().enable_page_major_kv_layout
+        )
+        layer_cache = self.state_layer_cache(layer_id)
+        mixer_out, intermediate_states, track_states = mixer.forward(
+            hidden_states=hidden_states,
+            output=output,
+            layer_cache=layer_cache,
+            metadata=self.forward_metadata,
+            mup_vector=mup_vector,
+            use_triton_causal_conv=use_triton_causal_conv,
+        )
+
+        track_mask = getattr(self.forward_metadata, "mamba_track_mask", None)
+        if track_mask is None:
+            track_mask = forward_batch.mamba_track_mask
+        if track_mask is not None:
+            if intermediate_states is not None:
+                self._track_mamba_state_extend(
+                    forward_batch,
+                    intermediate_states,
+                    layer_cache.temporal,
+                    self.forward_metadata,
+                    track_states=track_states,
+                )
+
+            if (
+                self.forward_metadata.num_decodes > 0
+                and self.forward_metadata.mamba_track_indices is not None
+            ):
+                num_decodes = self.forward_metadata.num_decodes
+                track_mamba_states_if_needed(
+                    layer_cache.conv[0],
+                    layer_cache.temporal,
+                    self.forward_metadata.mamba_cache_indices[-num_decodes:],
+                    track_mask[-num_decodes:],
+                    self.forward_metadata.mamba_track_indices[-num_decodes:],
+                    num_decodes,
+                    check_freed_slots=self.enable_unified_memory,
+                )
+
+        return mixer_out
+
+    def forward_decode(self, *args, **kwargs):
+        raise NotImplementedError(
+            "AscendMamba2AttnBackend's forward is called directly instead of through HybridLinearAttnBackend, as it supports mixed prefill and decode"
+        )
+
+    def forward_extend(self, *args, **kwargs):
+        raise NotImplementedError(
+            "AscendMamba2AttnBackend's forward is called directly instead of through HybridLinearAttnBackend, as it supports mixed prefill and decode"
+        )
 
 
 class AscendHybridLinearAttnBackend(HybridLinearAttnBackend):
