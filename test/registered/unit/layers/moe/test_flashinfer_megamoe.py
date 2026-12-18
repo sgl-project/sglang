@@ -402,6 +402,19 @@ def test_routed_scale_excludes_fused_shared_expert(monkeypatch, shared_expert_fu
     assert torch.equal(result.hidden_states, output * output_scale)
 
 
+def _packed_block_fp8_linear(rows, columns, scale_bytes):
+    # 128-wide blocks in DeepGEMM's packed layout: one byte per row and block.
+    packed = torch.zeros((rows, 4), dtype=torch.uint8)
+    packed[:, : len(scale_bytes)] = torch.tensor(scale_bytes, dtype=torch.uint8)
+    return types.SimpleNamespace(
+        weight=torch.zeros((rows, columns), dtype=torch.float8_e4m3fn),
+        weight_scale_inv=packed.view(torch.int32),
+        quant_method=types.SimpleNamespace(
+            quant_config=types.SimpleNamespace(weight_block_size=[128, 128])
+        ),
+    )
+
+
 def test_fused_shared_expert_reaches_lazily_initialized_kernel(monkeypatch):
     """A block that fuses its shared expert stops running the shared MLP, so the
     prepared weights must survive the layer state an NVFP4 layer creates on
@@ -442,18 +455,6 @@ def test_fused_shared_expert_reaches_lazily_initialized_kernel(monkeypatch):
         setattr(fake_moe_ep, name, types.SimpleNamespace)
     monkeypatch.setitem(sys.modules, "flashinfer.moe_ep", fake_moe_ep)
 
-    def block_fp8_linear(rows, columns, scale_bytes):
-        # 128-wide blocks in DeepGEMM's packed layout: one byte per row and block.
-        packed = torch.zeros((rows, 4), dtype=torch.uint8)
-        packed[:, : len(scale_bytes)] = torch.tensor(scale_bytes, dtype=torch.uint8)
-        return types.SimpleNamespace(
-            weight=torch.zeros((rows, columns), dtype=torch.float8_e4m3fn),
-            weight_scale_inv=packed.view(torch.int32),
-            quant_method=types.SimpleNamespace(
-                quant_config=types.SimpleNamespace(weight_block_size=[128, 128])
-            ),
-        )
-
     routed_weight, routed_scale = torch.zeros(1), torch.ones(1)
     layer = types.SimpleNamespace(
         layer_id=0,
@@ -467,8 +468,8 @@ def test_fused_shared_expert_reaches_lazily_initialized_kernel(monkeypatch):
     moe = types.SimpleNamespace(
         experts=layer,
         shared_experts=types.SimpleNamespace(
-            gate_up_proj=block_fp8_linear(256, 256, [120, 130]),
-            down_proj=block_fp8_linear(256, 128, [125]),
+            gate_up_proj=_packed_block_fp8_linear(256, 256, [120, 130]),
+            down_proj=_packed_block_fp8_linear(256, 128, [125]),
         ),
     )
 
@@ -496,6 +497,51 @@ def test_fused_shared_expert_reaches_lazily_initialized_kernel(monkeypatch):
         assert scale.dtype == torch.float8_e8m0fnu
         expected = torch.tensor(scale_bytes, dtype=torch.uint8).expand(1, 256, -1)
         assert torch.equal(scale.view(torch.uint8), expected)
+
+
+@pytest.mark.parametrize("w4a4", [False, True])
+def test_w4a4_layer_keeps_separate_shared_mlp(monkeypatch, w4a4):
+    """FP4 experts take the shared expert into the SM107 kernel only on the FP8
+    activation path. A W4A4 layer builds a different kernel config, so it keeps
+    running the shared MLP when every other fusion condition holds."""
+    adapter = _load_megamoe_module(monkeypatch)
+    monkeypatch.setattr(adapter, "get_device_sm", lambda: 107)
+
+    class Fp8MoEMethod:
+        is_fp4_expert = True
+        use_mxfp8 = False
+
+    fp8 = types.ModuleType("sglang.srt.layers.quantization.fp8")
+    fp8.Fp8MoEMethod = Fp8MoEMethod
+    # Imported next to Fp8MoEMethod; packed scales never reach it.
+    fp8.Fp8Config = None
+    modelopt_quant = types.ModuleType("sglang.srt.layers.quantization.modelopt_quant")
+    # Imported next to Fp8MoEMethod; an FP8 method returns before it is used.
+    modelopt_quant.ModelOptNvFp4FusedMoEMethod = None
+    monkeypatch.setitem(sys.modules, fp8.__name__, fp8)
+    monkeypatch.setitem(sys.modules, modelopt_quant.__name__, modelopt_quant)
+
+    megamoe = types.SimpleNamespace(is_flashinfer_megamoe=lambda: True)
+    moe = types.SimpleNamespace(
+        moe_a2a_backend=megamoe,
+        shared_experts_is_fp8=True,
+        shared_experts_weight_block_size=[128, 128],
+        experts=types.SimpleNamespace(
+            runner_backend=megamoe,
+            quant_method=Fp8MoEMethod(),
+            _mega_moe_w4a4=w4a4,
+            moe_runner_config=types.SimpleNamespace(
+                activation="silu", swiglu_limit=10.0
+            ),
+        ),
+        shared_experts=types.SimpleNamespace(
+            swiglu_limit=10.0,
+            gate_up_proj=_packed_block_fp8_linear(256, 256, [120, 130]),
+            down_proj=_packed_block_fp8_linear(256, 128, [125]),
+        ),
+    )
+
+    assert adapter.should_fuse_flashinfer_megamoe_shared_experts(moe) is (not w4a4)
 
 
 @pytest.mark.parametrize(
