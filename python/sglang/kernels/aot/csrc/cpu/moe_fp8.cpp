@@ -341,7 +341,8 @@ void shared_expert_fp8_kernel_impl(
           at::native::cpublas::brgemm_release();
         }
       },
-      /*n_scale=*/2);
+      /*m_scale=*/0,
+      /*n_scale=*/use_brgemm ? 2 : 0);
 
   // stage 2: output = ic @ w2
   //   w2 : [K, N] as [OC, IC]

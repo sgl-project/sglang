@@ -306,12 +306,14 @@ inline void parallel_for(int n, const func_t& f) {
 }
 
 // Adaptive 2D/1D partition over [0, m) x [0, n) using the full OpenMP team
-// (never resizes the team via num_threads()). Picks the most balanced 2D grid
-// (tm * tn <= T, breaking ties by squareness with n_scale), and falls back to a
-// flat 1D split (<= 3 contiguous rectangles per thread) when 2D rounding inflates
-// max per-thread tiles by >10%.
+// (never resizes the team via num_threads()). Minimizes per-thread tile work
+// (mb_t * nb_t + m_scale * mb_t + n_scale * nb_t, where m_scale/n_scale model
+// extra per-M/per-N overhead such as runtime B unpacking, breaking ties by
+// aspect ratio), and falls back to a flat 1D split (<= 3 contiguous rectangles
+// per thread) when 2D rounding inflates max per-thread tiles by >10% and
+// n_scale <= m_scale (no extra B-panel unpack reuse along M).
 template <typename func_t>
-inline void parallel_2d(int m, int n, const func_t& f, int n_scale = 1) {
+inline void parallel_2d(int m, int n, const func_t& f, int m_scale = 0, int n_scale = 0) {
   if (m <= 0 || n <= 0) {
     return;
   }
@@ -332,26 +334,34 @@ inline void parallel_2d(int m, int n, const func_t& f, int n_scale = 1) {
   int nth_n = std::min(n, nth);
 
   if (!use_flat_1d) {
-    int best_max = m * div_up(n, nth_n);
+    const int nb_init = div_up(n, nth_n);
+    int best_cost = m * nb_init + m_scale * m + n_scale * nb_init;
+    int best_max = m * nb_init;
     float best_aspect = 1e30f;
     const int max_tm = std::min(m, nth);
+    const int m_w = std::max(1, m_scale);
+    const int n_w = std::max(1, n_scale);
     for (int tm = 1; tm <= max_tm; ++tm) {
       int tn = std::min(n, nth / tm);
       if (tn <= 0) {
         continue;
       }
-      int mx = div_up(m, tm) * div_up(n, tn);
-      float tile_m = static_cast<float>(m) / tm;
-      float tile_n = static_cast<float>(n * n_scale) / tn;
+      int mb_t = div_up(m, tm);
+      int nb_t = div_up(n, tn);
+      int mx = mb_t * nb_t;
+      int cost = mx + m_scale * mb_t + n_scale * nb_t;
+      float tile_m = static_cast<float>(m * m_w) / tm;
+      float tile_n = static_cast<float>(n * n_w) / tn;
       float aspect = tile_m > tile_n ? (tile_m / tile_n) : (tile_n / tile_m);
-      if (mx < best_max || (mx == best_max && aspect < best_aspect)) {
+      if (cost < best_cost || (cost == best_cost && aspect < best_aspect)) {
+        best_cost = cost;
         best_max = mx;
         nth_m = tm;
         nth_n = tn;
         best_aspect = aspect;
       }
     }
-    if (best_max * 10 > max_1d * 11) {
+    if (n_scale <= m_scale && best_max * 10 > max_1d * 11) {
       use_flat_1d = true;
     }
   }

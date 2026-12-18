@@ -121,6 +121,10 @@ constexpr bool operator==(int64_t a, CPUQuantAlgo b) {
   return a == static_cast<int64_t>(b);
 }
 
+// Minimum M * K elements before parallelizing activation quantization (avoids OpenMP barrier overhead on small-M
+// decode).
+constexpr int64_t kActQuantParallelThreshold = 65536;
+
 // K-block group size for MXFP4 W4A8 asymmetric uint8 activation quantization.
 // Multiple of 64 (AMX INT8 tile K) and 32 (MXFP4 weight group size).
 constexpr int64_t kMxfp4W4A8ActGroupSize = 512;

@@ -11,8 +11,8 @@ namespace cpu {
 // 64B cacheline alignment for AVX-512 / AMX loads and stores.
 constexpr size_t kWorkspaceAlign = 64;
 constexpr size_t kHugePageSize = 2ULL * 1024 * 1024;
-// Cap resident thread-local workspace to bound per-rank RSS; larger requests fall back to temporary allocations.
-constexpr size_t kMaxCachedWorkspaceBytes = 256ULL * 1024 * 1024;
+// Cap resident thread-local workspace to bound per-rank RSS; larger requests fall back to heap allocations.
+constexpr size_t kMaxCachedWorkspaceBytes = 1024ULL * 1024 * 1024;
 
 inline size_t align_up_bytes(size_t n, size_t align) {
   TORCH_CHECK(align > 0 && (align & (align - 1)) == 0, "align must be a power of two");
@@ -42,8 +42,9 @@ class WorkspacePool;
  *        placement and TLB/cache locality.
  *   3. Backing memory & lifecycle:
  *      - Shared per calling thread; grows by 1.5x (2 MB aligned, MADV_HUGEPAGE)
- *        up to kMaxCachedWorkspaceBytes (256 MB). Larger requests use a temporary
- *        allocation released when the Workspace instance goes out of scope.
+ *        up to kMaxCachedWorkspaceBytes (1 GB). Larger or re-entrant requests
+ *        fall back to posix_memalign/free (matching at::empty) released when
+ *        the Workspace instance goes out of scope.
  *      - Do not memset on the main thread; let OpenMP workers first-touch their
  *        own slices. Call cpu::reset_workspace() after changing NUMA membind.
  *

@@ -347,45 +347,50 @@ void mxfp4_scaled_mm_kernel_impl(
 
   // parallel on [MB, NB]
   AT_DISPATCH_BOOL(bias != nullptr, has_bias, [&] {
-    parallel_2d(MB, NB, [&](int64_t mb0, int64_t mb1, int64_t nb0, int64_t nb1) {
-      int tid = get_thread_num();
-      scalar_t* __restrict__ Btmp = buffer + tid * buffer_size_per_thread;
-      alignas(64) float Ctmp[BLOCK_M * BLOCK_N];
+    parallel_2d(
+        MB,
+        NB,
+        [&](int64_t mb0, int64_t mb1, int64_t nb0, int64_t nb1) {
+          int tid = get_thread_num();
+          scalar_t* __restrict__ Btmp = buffer + tid * buffer_size_per_thread;
+          alignas(64) float Ctmp[BLOCK_M * BLOCK_N];
 
-      loop_2d<uint8_t>(mb0, mb1, nb0, nb1, BLOCK_N * K, [&](int64_t mb, int64_t nb, int64_t nb_offset) {
-        const uint8_t* scale_ptr = scales2 + nb * s_strideN;
+          loop_2d<uint8_t>(mb0, mb1, nb0, nb1, BLOCK_N * K, [&](int64_t mb, int64_t nb, int64_t nb_offset) {
+            const uint8_t* scale_ptr = scales2 + nb * s_strideN;
 
-        int64_t mb_start = mb * BLOCK_M;
-        int64_t mb_size = std::min(M - mb_start, BLOCK_M);
-        int64_t nb_start = nb * BLOCK_N;
-        int64_t nb_size = std::min(N - nb_start, BLOCK_N);
+            int64_t mb_start = mb * BLOCK_M;
+            int64_t mb_size = std::min(M - mb_start, BLOCK_M);
+            int64_t nb_start = nb * BLOCK_N;
+            int64_t nb_size = std::min(N - nb_start, BLOCK_N);
 
-        // only do unpacking for the first row
-        bool do_unpack = (mb == mb0);
+            // only do unpacking for the first row
+            bool do_unpack = (mb == mb0);
 
-        tinygemm_kernel_impl<scalar_t, has_bias>(
-            /*   A            */ mat1 + mb_start * mat1_strideM,
-            /*   B            */ mat2 + nb_start * packed_K,
-            /*   C            */ out + mb_start * out_strideM + nb_start,
-            /*   Btmp         */ Btmp + nb_offset * BLOCK_N * K,
-            /*   Ctmp         */ Ctmp,
-            /*   scale        */ scale_ptr,
-            /*   bias         */ bias + nb_start,
-            /*   M            */ mb_size,
-            /*   N            */ nb_size,
-            /*   K            */ K,
-            /*   lda          */ mat1_strideM,
-            /*   ldb          */ nb_size,
-            /*   ldc          */ out_strideM,
-            /*   brg          */ use_brgemm,
-            /*   block_size_K */ block_size_K,
-            /*   do_unpack    */ do_unpack);
-      });
+            tinygemm_kernel_impl<scalar_t, has_bias>(
+                /*   A            */ mat1 + mb_start * mat1_strideM,
+                /*   B            */ mat2 + nb_start * packed_K,
+                /*   C            */ out + mb_start * out_strideM + nb_start,
+                /*   Btmp         */ Btmp + nb_offset * BLOCK_N * K,
+                /*   Ctmp         */ Ctmp,
+                /*   scale        */ scale_ptr,
+                /*   bias         */ bias + nb_start,
+                /*   M            */ mb_size,
+                /*   N            */ nb_size,
+                /*   K            */ K,
+                /*   lda          */ mat1_strideM,
+                /*   ldb          */ nb_size,
+                /*   ldc          */ out_strideM,
+                /*   brg          */ use_brgemm,
+                /*   block_size_K */ block_size_K,
+                /*   do_unpack    */ do_unpack);
+          });
 
-      if (use_brgemm) {
-        at::native::cpublas::brgemm_release();
-      }
-    });
+          if (use_brgemm) {
+            at::native::cpublas::brgemm_release();
+          }
+        },
+        /*m_scale=*/0,
+        /*n_scale=*/use_brgemm ? 2 : 0);
   });
 }
 
@@ -1156,15 +1161,13 @@ at::Tensor mxfp4_w4a8_scaled_mm_cpu(
 
   AT_DISPATCH_REDUCED_FLOATING_TYPES(st, "mxfp4_w4a8_scaled_mm_cpu", [&] {
     AT_DISPATCH_BOOL(bias_ptr != nullptr, has_bias, [&] {
-      at::parallel_for(0, M, 0, [&](int64_t begin, int64_t end) {
+      const scalar_t* __restrict__ mat1_ptr = mat1.data_ptr<scalar_t>();
+      // Force serial execution when M * K <= kActQuantParallelThreshold to avoid OpenMP barrier overhead on small-M
+      // decode.
+      at::parallel_for(0, M, div_up<int64_t>(kActQuantParallelThreshold, K), [&](int64_t begin, int64_t end) {
         for (int64_t m = begin; m < end; ++m) {
           quantize_row_uint8_asym_grouped<scalar_t>(
-              aq_ptr + m * K,
-              as_ptr + m * KB,
-              azp_ptr + m * KB,
-              mat1.data_ptr<scalar_t>() + m * K,
-              K,
-              kMxfp4W4A8ActGroupSize);
+              aq_ptr + m * K, as_ptr + m * KB, azp_ptr + m * KB, mat1_ptr + m * K, K, kMxfp4W4A8ActGroupSize);
         }
       });
 
@@ -1172,41 +1175,46 @@ at::Tensor mxfp4_w4a8_scaled_mm_cpu(
       const int64_t NB = N / BLOCK_N;
       const int64_t G = K >> 5;
 
-      parallel_2d(MB, NB, [&](int64_t mb0, int64_t mb1, int64_t nb0, int64_t nb1) {
-        int tid = get_thread_num();
-        int8_t* Btmp = use_brgemm ? btmp_base + tid * btmp_per_thread : nullptr;
-        alignas(64) int32_t Ctmp[BLOCK_M * BLOCK_N];
+      parallel_2d(
+          MB,
+          NB,
+          [&](int64_t mb0, int64_t mb1, int64_t nb0, int64_t nb1) {
+            int tid = get_thread_num();
+            int8_t* Btmp = use_brgemm ? btmp_base + tid * btmp_per_thread : nullptr;
+            alignas(64) int32_t Ctmp[BLOCK_M * BLOCK_N];
 
-        loop_2d<int8_t>(mb0, mb1, nb0, nb1, BLOCK_N * K, [&](int64_t mb, int64_t nb, int64_t nb_offset) {
-          int64_t mb_start = mb * BLOCK_M;
-          int64_t mb_size = std::min(M - mb_start, BLOCK_M);
-          int64_t nb_start = nb * BLOCK_N;
-          bool do_unpack = (mb == mb0);
+            loop_2d<int8_t>(mb0, mb1, nb0, nb1, BLOCK_N * K, [&](int64_t mb, int64_t nb, int64_t nb_offset) {
+              int64_t mb_start = mb * BLOCK_M;
+              int64_t mb_size = std::min(M - mb_start, BLOCK_M);
+              int64_t nb_start = nb * BLOCK_N;
+              bool do_unpack = (mb == mb0);
 
-          tinygemm_kernel_mxfp4_w4a8<scalar_t, has_bias>(
-              aq_ptr + mb_start * K,
-              mat2.data_ptr<uint8_t>() + nb * BLOCK_N * packed_K,
-              out.data_ptr<scalar_t>() + mb_start * out.stride(0) + nb_start,
-              use_brgemm ? Btmp + nb_offset * BLOCK_N * K : nullptr,
-              Ctmp,
-              as_ptr + mb_start * KB,
-              azp_ptr + mb_start * KB,
-              scales2.data_ptr<float>() + nb_start,
-              shifts2.data_ptr<uint8_t>() + nb * G * BLOCK_N,
-              has_bias ? bias_ptr + nb_start : nullptr,
-              mb_size,
-              BLOCK_N,
-              K,
-              K,
-              out.stride(0),
-              use_brgemm,
-              do_unpack);
-        });
+              tinygemm_kernel_mxfp4_w4a8<scalar_t, has_bias>(
+                  aq_ptr + mb_start * K,
+                  mat2.data_ptr<uint8_t>() + nb * BLOCK_N * packed_K,
+                  out.data_ptr<scalar_t>() + mb_start * out.stride(0) + nb_start,
+                  use_brgemm ? Btmp + nb_offset * BLOCK_N * K : nullptr,
+                  Ctmp,
+                  as_ptr + mb_start * KB,
+                  azp_ptr + mb_start * KB,
+                  scales2.data_ptr<float>() + nb_start,
+                  shifts2.data_ptr<uint8_t>() + nb * G * BLOCK_N,
+                  has_bias ? bias_ptr + nb_start : nullptr,
+                  mb_size,
+                  BLOCK_N,
+                  K,
+                  K,
+                  out.stride(0),
+                  use_brgemm,
+                  do_unpack);
+            });
 
-        if (use_brgemm) {
-          at::native::cpublas::brgemm_release();
-        }
-      });
+            if (use_brgemm) {
+              at::native::cpublas::brgemm_release();
+            }
+          },
+          /*m_scale=*/0,
+          /*n_scale=*/use_brgemm ? 1 : 0);
     });
   });
 

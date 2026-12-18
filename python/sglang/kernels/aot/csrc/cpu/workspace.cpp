@@ -29,6 +29,17 @@ void free_raw(void* ptr, size_t size, bool is_mmap) noexcept {
   }
 }
 
+RawAlloc alloc_heap(size_t nbytes) {
+  if (nbytes == 0) {
+    return {};
+  }
+  const size_t aligned_len = align_up_bytes(nbytes, kWorkspaceAlign);
+  void* ptr = nullptr;
+  const int rc = posix_memalign(&ptr, kWorkspaceAlign, aligned_len);
+  TORCH_CHECK(rc == 0 && ptr != nullptr, "Failed to allocate CPU workspace of ", aligned_len, " bytes");
+  return {ptr, aligned_len, false};
+}
+
 RawAlloc alloc_raw(size_t nbytes) {
   if (nbytes == 0) {
     return {};
@@ -60,11 +71,7 @@ RawAlloc alloc_raw(size_t nbytes) {
     }
   }
 
-  const size_t aligned_len = align_up_bytes(nbytes, kWorkspaceAlign);
-  void* ptr = nullptr;
-  const int rc = posix_memalign(&ptr, kWorkspaceAlign, aligned_len);
-  TORCH_CHECK(rc == 0 && ptr != nullptr, "Failed to allocate CPU workspace of ", aligned_len, " bytes");
-  return {ptr, aligned_len, false};
+  return alloc_heap(nbytes);
 }
 
 std::atomic<uint64_t> g_fork_epoch{0};
@@ -169,8 +176,10 @@ class WorkspacePool {
   }
 
  private:
+  // Use process heap (posix_memalign/free) for temporary fallbacks so tcmalloc/jemalloc
+  // can reuse pages without per-call mmap + MADV_HUGEPAGE compaction or TLB shootdowns.
   static Lease allocate_fallback(size_t nbytes, size_t aligned_size) {
-    RawAlloc raw = alloc_raw(aligned_size);
+    RawAlloc raw = alloc_heap(aligned_size);
     return {nullptr, raw.ptr, nbytes, raw.size, 0, true, raw.is_mmap};
   }
 

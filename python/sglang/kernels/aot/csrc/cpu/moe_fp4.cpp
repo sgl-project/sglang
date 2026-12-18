@@ -281,7 +281,8 @@ void fused_experts_fp4_w4a8_int8_kernel_impl(
   const int64_t KB1 = mxfp4_w4a8_num_act_groups(K);
 
   // stage 0: quantize input to uint8, [M, K]
-  at::parallel_for(0, M, 0, [&](int64_t begin, int64_t end) {
+  // Force serial execution when M * K <= kActQuantParallelThreshold to avoid OpenMP barrier overhead on small-M decode.
+  at::parallel_for(0, M, div_up<int64_t>(kActQuantParallelThreshold, K), [&](int64_t begin, int64_t end) {
     for (int64_t m = begin; m < end; ++m) {
       quantize_row_uint8_asym_grouped<scalar_t>(
           Aq_tmp + m * K, As_tmp + m * KB1, Azp_tmp + m * KB1, input + m * K, K, kMxfp4W4A8ActGroupSize);
