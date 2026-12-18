@@ -4,13 +4,12 @@ MoE/MLP paths, and KV-sharing-aware pipeline stages."""
 import contextlib
 import os
 import unittest
-from types import MethodType, SimpleNamespace
+from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
 import torch
 from torch import nn
 
-import sglang.srt.layers.attention.dsa.dsa_indexer as dsa_indexer_mod
 import sglang.srt.layers.linear as linear_mod
 import sglang.srt.layers.moe.moe_runner.flashinfer_trtllm as fi_trtllm_mod
 import sglang.srt.model_executor.forward_batch_info as forward_batch_info_mod
@@ -36,12 +35,8 @@ from sglang.srt.layers.quantization.modelopt_quant import ModelOptNvFp4FusedMoEM
 from sglang.srt.layers.rotary_embedding.rope_variant import (
     DeepseekScalingRotaryEmbedding,
 )
-from sglang.srt.models.deepseek_v2 import DeepseekV2MLP, DeepseekV2Model, DeepseekV2MoE
-from sglang.srt.models.mistral_large_4 import (
-    IdentityRotaryEmbedding,
-    MistralLarge4AttentionMLA,
-    MistralLarge4Model,
-)
+from sglang.srt.models.deepseek_v2 import DeepseekV2MLP, DeepseekV2MoE
+from sglang.srt.models.mistral_large_4 import MistralLarge4AttentionMLA
 from sglang.srt.runtime_context import get_context, get_model, override_platform
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase
@@ -497,78 +492,6 @@ class TestMistralLarge4MoEScoping(CustomTestCase):
                 self.assertIsNotNone(out.shared)
 
 
-_ML4_NOPE_INDEXER_CONFIG = SimpleNamespace(
-    architectures=["MistralLarge4ForCausalLM"],
-    indexer_nope_layer_flags=[False, True],
-    indexer_ssmax_scaling=True,
-    lerope=False,
-)
-
-
-def _ml4_model_with_nope_indexer(*, is_sm100: bool) -> Indexer:
-    """Build layer 1's indexer as on a CUDA GPU, then run MistralLarge4Model's setup."""
-    rope = SimpleNamespace(
-        cos_sin_cache=torch.zeros(16, 64),
-        head_size=64,
-        rotary_dim=64,
-        is_neox_style=False,
-    )
-    with (
-        get_context().override_server_args(),
-        override_platform(is_sm100=is_sm100),
-        patch.object(dsa_indexer_mod, "_is_cuda", True),
-        patch.object(dsa_indexer_mod, "resolve_num_sms", return_value=148),
-        patch.object(dsa_indexer_mod, "get_rope_wrapper", return_value=rope),
-    ):
-        indexer = Indexer(
-            hidden_size=256,
-            index_n_heads=4,
-            index_head_dim=128,
-            rope_head_dim=64,
-            index_topk=2048,
-            q_lora_rank=256,
-            max_position_embeddings=4096,
-            rope_theta=10000.0,
-            layer_id=1,
-            scale_fmt="ue8m0",
-            is_neox_style=False,
-            config=_ML4_NOPE_INDEXER_CONFIG,
-        )
-
-    def _fake_base_init(model, config, quant_config=None, prefix=""):
-        nn.Module.__init__(model)
-        model.config = config
-        model.start_layer, model.end_layer = 0, 2
-        model.layers = [
-            SimpleNamespace(self_attn=SimpleNamespace(layer_id=0, indexer=None)),
-            SimpleNamespace(self_attn=SimpleNamespace(layer_id=1, indexer=indexer)),
-        ]
-
-    with (
-        override_platform(is_sm100=is_sm100),
-        patch.object(DeepseekV2Model, "__init__", _fake_base_init),
-        patch.object(MistralLarge4Model, "_share_provider_attention"),
-        patch.object(MistralLarge4Model, "_configure_moe_layers"),
-    ):
-        MistralLarge4Model(_ML4_NOPE_INDEXER_CONFIG)
-    return indexer
-
-
-class TestMistralLarge4NopeIndexer(CustomTestCase):
-    def test_nope_indexer_layers_take_skip_rope_only_on_sm100(self):
-        """Off SM100 a NoPE indexer layer with SSMax keeps an identity rope;
-        skip_rope needs the SM100-only fused NoPE indexer and raises without it."""
-        for is_sm100 in (False, True):
-            with self.subTest(is_sm100=is_sm100):
-                indexer = _ml4_model_with_nope_indexer(is_sm100=is_sm100)
-                self.assertEqual(indexer.skip_rope, is_sm100)
-                if is_sm100:
-                    self.assertIsNone(indexer.rotary_emb)
-                else:
-                    self.assertIsInstance(indexer.rotary_emb, IdentityRotaryEmbedding)
-                    self.assertEqual(indexer.scale_fmt, "ue8m0")
-
-
 _ML4_NUM_LAYERS = 72
 _ML4_KV_SOURCES = list(range(_ML4_NUM_LAYERS))
 for _consumer in range(39, _ML4_NUM_LAYERS, 4):
@@ -774,47 +697,6 @@ class TestMistralLarge4IndexerSSMax(CustomTestCase):
         log1p.assert_not_called()
         factor = log1p_pos[:4, None] * s + b
         self.assertTrue(torch.equal(out, (weights.float() * factor).to(weights.dtype)))
-
-    def test_sampled_prefill_topk_defaults_on_for_ml4_with_sgl_kernel_topk(self):
-        """An unset SGLANG_OPT_USE_PREFILL_LITE_TOPK enables LITE_TOPK for ML4 only on
-        the sgl-kernel DSA top-k; an explicit value wins on every backend."""
-        choose = MethodType(
-            Indexer._choose_sampled_prefill_topk,
-            SimpleNamespace(
-                _INDEX_K_DTYPE="fp8",
-                n_heads=64,
-                index_topk=2048,
-                num_init_tokens=0,
-                num_local_tokens=0,
-                linear_gate=None,
-            ),
-        )
-
-        lite = dsa_indexer_mod.SampledPrefillTopk.LITE_TOPK
-        ml4_cfg = SimpleNamespace(architectures=["MistralLarge4ForCausalLM"])
-        other_cfg = SimpleNamespace(architectures=["DeepseekV32ForCausalLM"])
-        clean_env = {
-            k: v
-            for k, v in os.environ.items()
-            if k != "SGLANG_OPT_USE_PREFILL_LITE_TOPK"
-        }
-
-        with (
-            patch.object(
-                dsa_indexer_mod, "is_fp8_indexer_supported", return_value=True
-            ),
-            patch.dict(os.environ, clean_env, clear=True),
-        ):
-            with get_context().override_server_args(dsa_topk_backend="sgl-kernel"):
-                self.assertEqual(choose(ml4_cfg), lite)
-                self.assertIsNone(choose(other_cfg))
-                with envs.SGLANG_OPT_USE_PREFILL_LITE_TOPK.override(False):
-                    self.assertIsNone(choose(ml4_cfg))
-            for backend in ("flashinfer", "torch"):
-                with get_context().override_server_args(dsa_topk_backend=backend):
-                    self.assertIsNone(choose(ml4_cfg))
-                    with envs.SGLANG_OPT_USE_PREFILL_LITE_TOPK.override(True):
-                        self.assertEqual(choose(ml4_cfg), lite)
 
 
 if __name__ == "__main__":

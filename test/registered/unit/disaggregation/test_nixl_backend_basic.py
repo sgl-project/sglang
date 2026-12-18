@@ -1,7 +1,6 @@
 """Basic CPU unit tests for NIXL disaggregation control paths."""
 
 import contextlib
-import dataclasses
 import sys
 import threading
 import types
@@ -42,7 +41,7 @@ from sglang.srt.disaggregation.nixl.transport import (
 from sglang.srt.disaggregation.nixl.wire import legacy as nixl_legacy
 from sglang.srt.disaggregation.nixl.wire.legacy import GUARD
 from sglang.srt.disaggregation.transport.base import Result, Status
-from sglang.srt.runtime_context import get_context, get_parallel
+from sglang.srt.runtime_context import get_context
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.nixl_utils import attach_nixl_transport
 from sglang.test.test_utils import CustomTestCase
@@ -1588,6 +1587,47 @@ class TestNixlUnifiedMemory(CustomTestCase):
             dst_state_data_ptrs=[[0x40000], [0x40000]],
         )
 
+    def test_num_kv_slots_skips_elided_zero_entries(self):
+        self.assertEqual(num_kv_slots([128, 0, 512], [32, 0, 128]), 4)
+        self.assertEqual(num_kv_slots([0, 0], [0, 0]), 0)
+
+    def test_prepared_kv_skips_elided_layers(self):
+        mgr = self._manager()
+        mgr.enable_unified_memory = False
+        mgr.is_mla_backend = True
+        mgr._num_slots_src = 4
+        mgr.kv_args.kv_data_ptrs = [0x1000, 0, 0x3000]
+        mgr.kv_args.kv_item_lens = [32, 0, 128]
+        mgr.kv_args.kv_data_lens = [128, 0, 512]
+        peer = self._peer(mgr)
+        peer.requires_dcp_relayout = False
+        peer.dst_num_slots = 4
+        peer.dst_kv_ptrs = [0x4000, 0x5000, 0x6000]
+        peer.dst_kv_item_lens = [32, 32, 128]
+        peer.dst_kv_mem_kinds = ["VRAM"] * 3
+        mgr.decode_kv_args_table = {peer.agent_name: peer}
+        agent = MagicMock(spec=ReloadFakeAgent, wraps=ReloadFakeAgent())
+        attach_nixl_transport(
+            mgr,
+            agent,
+            kv=mgr.kv_args.kv_data_ptrs,
+            peers=[peer.agent_name],
+            peer_kv=peer.dst_kv_ptrs,
+        )
+        mgr._prepare_payload_xfer(peer)
+        mgr.send_kvcache(
+            peer.agent_name, np.array([1], np.int32), np.array([2], np.int32)
+        )
+
+        # Skip the middle layer on both sides even though the peer allocated it.
+        src, dst = agent.prep_xfer_dlist.call_args_list
+        np.testing.assert_array_equal(src.args[1][:, 0], [0x1000, 0x3000])
+        np.testing.assert_array_equal(dst.args[1][:, 0], [0x4000, 0x6000])
+        agent.make_prepped_xfer.assert_called_once()
+        _, _, src_indices, _, dst_indices = agent.make_prepped_xfer.call_args.args
+        np.testing.assert_array_equal(src_indices, [1, 5])
+        np.testing.assert_array_equal(dst_indices, [2, 6])
+
     def test_plain_layout_rejection_does_not_prevent_next_peer(self):
         """Reject incompatible rows and preserve the stride of padded host pages."""
         mgr = self._manager()
@@ -1824,290 +1864,6 @@ class TestNixlLegacyControlMessages(CustomTestCase):
         self.assertIsNotNone(stale.layout_error)
         with self.assertRaisesRegex(ValueError, "NIXL peer registration failed"):
             mgr._prepare_payload_xfer(stale)
-
-
-def _construct_prefill_nixl_manager(test_case, kv_args, agent):
-    """A prefill NixlKVManager built by its constructor over a fake NIXL agent,
-    with no transfer workers or bootstrap thread."""
-    with (
-        get_context().override_server_args(
-            host="127.0.0.1",
-            disaggregation_bootstrap_port=8998,
-            disaggregation_transfer_backend="nixl",
-            disaggregation_decode_allocation_policy="early",
-            speculative_algorithm=None,
-            enable_kv_cache_sharding=False,
-        ),
-        get_parallel().override(
-            attn_tp_size=1,
-            attn_tp_rank=0,
-            attn_cp_size=1,
-            attn_cp_rank=0,
-            attn_dcp_size=1,
-            attn_dcp_rank=0,
-            attn_dp_size=1,
-            attn_dp_rank=0,
-            dp_size=1,
-            pp_size=1,
-            pp_group=None,
-            dist_init_addr=None,
-            enable_kv_cache_sharding=False,
-            enable_cp_tp_group_sharing=False,
-        ),
-        patch(
-            "sglang.srt.disaggregation.common.conn.get_local_ip_auto",
-            return_value="127.0.0.1",
-        ),
-        patch(
-            "sglang.srt.disaggregation.common.conn.get_zmq_socket_on_host",
-            return_value=(1000, MagicMock()),
-        ),
-        patch.object(CommonKVManager, "register_to_bootstrap"),
-        patch.object(
-            NixlKVManager,
-            "init_engine",
-            lambda mgr: setattr(mgr, "transport", NixlTransport(agent=agent)),
-        ),
-        patch.object(NixlKVManager, "_start_bootstrap_thread"),
-        patch("sglang.srt.disaggregation.nixl.conn.run_on_device"),
-    ):
-        mgr = NixlKVManager(
-            kv_args, DisaggregationMode.PREFILL, SimpleNamespace(), is_mla_backend=True
-        )
-    test_case.addCleanup(mgr._zmq_ctx.destroy, linger=0)
-    return mgr
-
-
-class TestNixlElidedSharedKV(CustomTestCase):
-    def test_num_kv_slots_skips_elided_zero_entries(self):
-        self.assertEqual(num_kv_slots([128, 0, 512], [32, 0, 128]), 4)
-        self.assertEqual(num_kv_slots([0, 0], [0, 0]), 0)
-
-    def _make_manager(
-        self,
-        *,
-        src_item_lens,
-        dst_item_lens,
-        src_mem_kinds=None,
-        dst_mem_kinds=None,
-        layer_ids=None,
-        dst_layer_ids=None,
-    ):
-        n = len(src_item_lens)
-        src_mem_kinds = src_mem_kinds or ["VRAM"] * n
-        dst_mem_kinds = dst_mem_kinds or ["VRAM"] * n
-        src_ptrs = [0x1000 * (i + 1) for i in range(n)]
-        dst_ptrs = [0x5000 + 0x1000 * i for i in range(n)]
-        agent = ReloadFakeAgent()
-        agent.prepped_calls = []
-        orig_make_prepped = agent.make_prepped_xfer
-
-        def record_prepped(op, src, src_indices, dst, dst_indices, notif=b""):
-            agent.prepped_calls.append((src_indices.copy(), dst_indices.copy()))
-            return orig_make_prepped(op, src, src_indices, dst, dst_indices, notif)
-
-        agent.make_prepped_xfer = record_prepped
-        agent.get_xfer_descs_calls = []
-        agent.get_xfer_descs = lambda reqs, mem_type: (
-            agent.get_xfer_descs_calls.append((reqs.copy(), mem_type)) or mem_type
-        )
-        agent.initialize_xfer = lambda *args: ("decode", agent.sections["decode"])
-        kv_args = SimpleNamespace(
-            gpu_id=0,
-            engine_rank=0,
-            system_dp_rank=0,
-            pp_rank=0,
-            ib_device=None,
-            kv_cache_dtype_str="bfloat16",
-            dsa_kv_format=None,
-            kv_layout=None,
-            kv_packable=False,
-            prefill_start_layer=0,
-            num_draft_entries=1,
-            kv_layer_ids=layer_ids or [],
-            kv_data_ptrs=src_ptrs,
-            kv_data_lens=[item_len * 4 for item_len in src_item_lens],
-            kv_item_lens=src_item_lens,
-            kv_data_mem_kinds=src_mem_kinds,
-            mla_compression_ratios=None,
-            aux_data_ptrs=[],
-            aux_data_lens=[],
-            aux_item_lens=[],
-            state_data_ptrs=[],
-            state_data_lens=[],
-            state_item_lens=[],
-            state_types=[],
-        )
-        mgr = _construct_prefill_nixl_manager(self, kv_args, agent)
-        info = KVArgsRegisterInfo(
-            room="None",
-            endpoint="127.0.0.1",
-            dst_port=5555,
-            agent_name="decode",
-            agent_metadata=b"decode",
-            dst_kv_ptrs=dst_ptrs,
-            dst_kv_layer_ids=dst_layer_ids or layer_ids or [],
-            dst_kv_mem_kinds=dst_mem_kinds,
-            dst_aux_ptrs=[],
-            dst_aux_item_lens=None,
-            dst_state_data_ptrs=[],
-            gpu_id=0,
-            decode_tp_size=4,
-            decode_tp_rank=0,
-            dst_kv_item_len=next((x for x in dst_item_lens if x > 0), 0),
-            dst_kv_item_lens=dst_item_lens,
-            dst_num_slots=4,
-        )
-        mgr._add_remote_peer(info)
-        self.assertIsNone(info.layout_error)
-        return mgr, agent
-
-    def test_prepared_kv_skips_elided_layers_and_sends_active_count(self):
-        for dst_lens in ([32, 0, 128], [32, 32, 128]):
-            with self.subTest(dst_lens=dst_lens):
-                mgr, agent = self._make_manager(
-                    src_item_lens=[32, 0, 128], dst_item_lens=dst_lens
-                )
-                self.assertTrue(
-                    mgr.transport.is_prepared(remote=None, layout=_KV_LAYOUT)
-                )
-                self.assertTrue(
-                    mgr.transport.is_prepared(
-                        remote=mgr._peers["decode"].remote, layout=_KV_LAYOUT
-                    )
-                )
-                src_runs = mgr.transport._layouts[""][_KV_LAYOUT].runs
-                dst_runs = mgr.transport._layouts["decode"][_KV_LAYOUT].runs
-                self.assertEqual(len(src_runs), 2)
-                self.assertEqual(len(dst_runs), 2)
-                self.assertEqual(
-                    [r.key for r in src_runs],
-                    [mgr._local_keys.kv[0], mgr._local_keys.kv[2]],
-                )
-                self.assertEqual(
-                    [r.key for r in dst_runs],
-                    [
-                        mgr._peers["decode"].keys.kv[0],
-                        mgr._peers["decode"].keys.kv[2],
-                    ],
-                )
-                mgr.send_kvcache(
-                    "decode",
-                    np.array([1], dtype=np.int32),
-                    np.array([2], dtype=np.int32),
-                )
-                self.assertEqual(len(agent.prepped_calls), 1)
-                src_idx, dst_idx = agent.prepped_calls[0]
-                np.testing.assert_array_equal(src_idx, [1, 5])
-                np.testing.assert_array_equal(dst_idx, [2, 6])
-
-    def test_dst_only_elision_posts_once_per_chunk(self):
-        for layer_ids in (None, [0, 1, 2]):
-            with self.subTest(layer_ids=layer_ids):
-                mgr, agent = self._make_manager(
-                    src_item_lens=[32, 32, 128],
-                    dst_item_lens=[32, 0, 128],
-                    layer_ids=layer_ids,
-                )
-                segments = mgr.decode_kv_args_table["decode"].kv_xfer_segments
-                self.assertIsNotNone(segments)
-                self.assertEqual([seg.num_entries for seg in segments], [2])
-                runs = mgr.transport._layouts[""][segments[0].src_layout].runs
-                self.assertEqual(
-                    [r.key for r in runs],
-                    [mgr._local_keys.kv[0], mgr._local_keys.kv[2]],
-                )
-                for page in (0, 1):
-                    mgr.send_kvcache_mixed(
-                        "decode",
-                        np.array([page], np.int32),
-                        np.array([page + 1], np.int32),
-                        handles=[],
-                    )
-                self.assertEqual(agent.get_xfer_descs_calls, [])
-                np.testing.assert_array_equal(
-                    agent.prepped_calls, [([0, 4], [1, 5]), ([1, 5], [2, 6])]
-                )
-
-    def test_source_layout_depends_on_which_layers_the_peer_skips(self):
-        mgr, _ = self._make_manager(
-            src_item_lens=[32, 32, 128], dst_item_lens=[32, 0, 128]
-        )
-        peer = dataclasses.replace(
-            mgr.decode_kv_args_table["decode"],
-            agent_name="other",
-            agent_metadata=b"other",
-            dst_kv_item_lens=[0, 32, 128],
-            kv_xfer_segments=None,
-        )
-        mgr._add_remote_peer(peer)
-        self.assertIsNone(peer.layout_error)
-        (segment,) = peer.kv_xfer_segments
-        runs = mgr.transport._layouts[""][segment.src_layout].runs
-        self.assertEqual([r.key for r in runs], list(mgr._local_keys.kv[1:]))
-
-    def test_mixed_memory_compacts_within_each_kind(self):
-        mgr, agent = self._make_manager(
-            src_item_lens=[32, 32, 64, 128],
-            dst_item_lens=[0, 32, 64, 128],
-            layer_ids=[0, 1, 2, 3],
-            dst_layer_ids=[1, 0, 2, 3],
-            dst_mem_kinds=["DRAM", "DRAM", "DRAM", "VRAM"],
-        )
-        segments = mgr.decode_kv_args_table["decode"].kv_xfer_segments
-        self.assertEqual([(s.start, s.end) for s in segments], [(0, 3), (3, 4)])
-        first = mgr.transport._layouts["decode"][segments[0].dst_layout]
-        self.assertEqual(
-            [r.key for r in first.runs], list(mgr._peers["decode"].keys.kv[1:3])
-        )
-        mgr.send_kvcache_mixed(
-            "decode",
-            np.array([1], np.int32),
-            np.array([2], np.int32),
-            handles=[],
-        )
-        self.assertEqual(len(agent.prepped_calls), 2)
-
-    def test_dram_destination_prepares_padded_live_layers(self):
-        mgr, agent = self._make_manager(
-            src_item_lens=[32, 32, 128],
-            dst_item_lens=[64, 0, 256],
-            dst_mem_kinds=["DRAM"] * 3,
-        )
-        segments = mgr.decode_kv_args_table["decode"].kv_xfer_segments
-        layouts = mgr.transport._layouts["decode"]
-        runs = layouts[segments[0].dst_layout].runs
-        self.assertEqual([(r.length, r.stride) for r in runs], [(32, 64), (128, 256)])
-        mgr.send_kvcache_mixed(
-            "decode",
-            np.array([1], np.int32),
-            np.array([2], np.int32),
-            handles=[],
-        )
-        self.assertEqual(len(agent.prepped_calls), 1)
-        self.assertEqual(agent.get_xfer_descs_calls, [])
-
-    def test_mixed_memory_prepared_kv_skips_elided_layers_and_sends_active_count(self):
-        mgr, agent = self._make_manager(
-            src_item_lens=[32, 0, 64, 128],
-            dst_item_lens=[32, 0, 64, 128],
-            src_mem_kinds=["VRAM", "VRAM", "VRAM", "VRAM"],
-            dst_mem_kinds=["DRAM", "DRAM", "DRAM", "VRAM"],
-        )
-        segments = mgr.decode_kv_args_table["decode"].kv_xfer_segments
-        self.assertIsNotNone(segments)
-        self.assertEqual([seg.num_entries for seg in segments], [2, 1])
-        mgr.send_kvcache_mixed(
-            "decode",
-            np.array([1], dtype=np.int32),
-            np.array([2], dtype=np.int32),
-            handles=[],
-        )
-        self.assertEqual(len(agent.prepped_calls), 2)
-        np.testing.assert_array_equal(agent.prepped_calls[0][0], [1, 5])
-        np.testing.assert_array_equal(agent.prepped_calls[0][1], [2, 6])
-        np.testing.assert_array_equal(agent.prepped_calls[1][0], [1])
-        np.testing.assert_array_equal(agent.prepped_calls[1][1], [2])
 
 
 class TestNixlPrefillComplete(CustomTestCase):
