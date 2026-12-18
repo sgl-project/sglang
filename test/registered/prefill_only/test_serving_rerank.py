@@ -402,6 +402,65 @@ class TestOpenAIServingRerankUnit(unittest.TestCase):
         self.assertEqual(res[1].document, "doc2")
         self.assertAlmostEqual(res[1].score, 0.3)  # 0.3 / (0.3+0.7) = 0.3
 
+    def test_handle_non_streaming_request_dict_chat_template_uses_cross_encoder(self):
+        class _TM(_DummyTokenizerManager):
+            def __init__(self):
+                self.server_args = object()
+                self.model_config = _DummyModelConfig()
+                self.model_config.model_path = "BAAI/bge-reranker-v2-m3"
+                self.tokenizer = Mock()
+                self.tokenizer.chat_template = {
+                    "default": "{% for m in messages %}{{ m.content }}{% endfor %}"
+                }
+
+            async def generate_request(self, _req, _raw):
+                yield [{"embedding": 0.25}, {"embedding": 0.85}]
+
+        handler = OpenAIServingRerank(_TM())
+        req = V1RerankReqInput(
+            query="q", documents=["doc1", "doc2"], return_documents=True
+        )
+        adapted, _ = handler._convert_to_internal_request(req)
+        res = asyncio.run(handler._handle_non_streaming_request(adapted, req, Mock()))
+        self.assertEqual([r.document for r in res], ["doc2", "doc1"])
+        self.assertAlmostEqual(res[0].score, 0.85)
+        self.assertAlmostEqual(res[1].score, 0.25)
+
+    def test_build_rerank_response_rejects_missing_or_bool_embedding_score(self):
+        req = V1RerankReqInput(query="q", documents=["doc1"])
+        for bad_item in (
+            {"meta_info": {"id": "a"}},
+            {"embedding": None},
+            {"embedding": True},
+            {"embedding": [False]},
+            {"embedding": []},
+        ):
+            with (
+                self.subTest(bad_item=bad_item),
+                self.assertRaises(ValueError),
+            ):
+                self.handler._build_rerank_response([bad_item], req)
+
+    def test_handle_non_streaming_request_invalid_score_returns_error_response(self):
+        class _TM(_DummyTokenizerManager):
+            def __init__(self):
+                self.server_args = object()
+                self.model_config = _DummyModelConfig()
+                self.model_config.model_path = "BAAI/bge-reranker-v2-m3"
+                self.tokenizer = Mock()
+                self.tokenizer.chat_template = ""
+
+            async def generate_request(self, _req, _raw):
+                yield [{"meta_info": {"id": "a"}}]
+
+        handler = OpenAIServingRerank(_TM())
+        req = V1RerankReqInput(query="q", documents=["doc1"])
+        adapted, _ = handler._convert_to_internal_request(req)
+        res = asyncio.run(handler._handle_non_streaming_request(adapted, req, Mock()))
+        # create_error_response returns an ORJSONResponse (HTTP 400) or ErrorResponse
+        status_code = getattr(res, "status_code", getattr(res, "code", None))
+        self.assertEqual(status_code, 400)
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)
