@@ -20,7 +20,7 @@ from sglang.srt.runtime_context import get_flags
 class SailTritonGDNKernel(TritonGDNKernel):
     """Triton GDN kernel slots served by PLA."""
 
-    def __init__(self, *, round_beta_to_input_dtype: bool = False):
+    def __init__(self, round_beta_to_input_dtype: bool = False):
         super().__init__(round_beta_to_input_dtype=round_beta_to_input_dtype)
         self._triton_capture_signatures = OrderedDict()
 
@@ -86,7 +86,6 @@ class SailTritonGDNKernel(TritonGDNKernel):
         packed_qkv,
         a,
         b,
-        *,
         A_log,
         dt_bias,
         num_qk_heads,
@@ -94,7 +93,8 @@ class SailTritonGDNKernel(TritonGDNKernel):
         ssm_states,
         cache_indices,
         query_start_loc,
-        seq_lens_cpu,
+        seq_lens_cpu=None,
+        prefill_metadata=None,
         inplace_update=True,
         use_qk_l2norm_in_kernel=True,
         **kwargs,
@@ -125,13 +125,12 @@ class SailTritonGDNKernel(TritonGDNKernel):
         ):
             return None
         from sglang.srt.hardware_backend.sail.kernels.gdn import (
+            PLAGDNPrefillMetadata,
             pla_gdn_prefill,
             pla_gdn_prefill_supported,
-            pla_host_offsets,
         )
 
-        offsets = pla_host_offsets(seq_lens_cpu, query_start_loc, packed_qkv.shape[0])
-        if offsets is None or not pla_gdn_prefill_supported(
+        if not pla_gdn_prefill_supported(
             packed_qkv,
             a,
             b,
@@ -140,6 +139,17 @@ class SailTritonGDNKernel(TritonGDNKernel):
             ssm_states,
             num_qk_heads=num_qk_heads,
             num_v_heads=num_v_heads,
+        ):
+            return None
+        if prefill_metadata is None:
+            prefill_metadata = PLAGDNPrefillMetadata(
+                seq_lens_cpu=seq_lens_cpu,
+                query_start_loc=query_start_loc,
+                num_tokens=packed_qkv.shape[0],
+            )
+        if (
+            prefill_metadata.num_tokens != packed_qkv.shape[0]
+            or prefill_metadata.offsets is None
         ):
             return None
         if get_flags().dp.capturing_prefill_graph:
@@ -164,8 +174,7 @@ class SailTritonGDNKernel(TritonGDNKernel):
             num_v_heads=num_v_heads,
             ssm_states=ssm_states,
             cache_indices=cache_indices,
-            query_start_loc=query_start_loc,
-            raw_cu_seqlens=offsets,
+            metadata=prefill_metadata,
         )
 
     def packed_decode(
@@ -173,7 +182,6 @@ class SailTritonGDNKernel(TritonGDNKernel):
         mixed_qkv: torch.Tensor,
         a: torch.Tensor,
         b: torch.Tensor,
-        *,
         A_log: torch.Tensor,
         dt_bias: torch.Tensor,
         scale: float,
@@ -225,7 +233,6 @@ class SailTritonGDNKernel(TritonGDNKernel):
         v: torch.Tensor,
         a: torch.Tensor,
         b: torch.Tensor,
-        *,
         A_log: torch.Tensor,
         dt_bias: torch.Tensor,
         ssm_states: torch.Tensor,
@@ -275,7 +282,6 @@ class SailTritonGDNKernel(TritonGDNKernel):
         v: torch.Tensor,
         a: torch.Tensor,
         b: torch.Tensor,
-        *,
         ssm_states: torch.Tensor,
         cache_indices: torch.Tensor,
         query_start_loc: torch.Tensor,

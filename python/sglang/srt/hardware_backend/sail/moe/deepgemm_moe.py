@@ -58,7 +58,6 @@ def sail_deepgemm_moe_unsupported_reason(
 
 def select_unquantized_deepgemm_routes(
     config: MoeRunnerConfig,
-    *,
     with_bias: bool,
     explicit_deepgemm: bool,
     runner_backend,

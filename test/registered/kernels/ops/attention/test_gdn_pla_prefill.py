@@ -99,7 +99,8 @@ class TestPLAPrefillNumerics(CustomTestCase):
         slots = torch.tensor([1, 3], device="cuda", dtype=torch.int32)
         for param_dtype in (torch.float32, torch.bfloat16):
             with self.subTest(param_dtype=param_dtype):
-                a_log = torch.full((heads,), 0.12345, device="cuda", dtype=param_dtype)
+                # Rounding this FP32 weight to BF16 changes the measured decay.
+                a_log = torch.full((heads,), -1.0038, device="cuda", dtype=param_dtype)
                 dt_bias = torch.full_like(a_log, 0.12345)
                 originals = (a_log.clone(), dt_bias.clone())
                 state = torch.ones(5, heads, dim, dim, device="cuda")
@@ -108,7 +109,7 @@ class TestPLAPrefillNumerics(CustomTestCase):
                     qkv, a, a, a_log, dt_bias, 0.25, state, out, slots
                 )
                 gate = torch.exp(
-                    -torch.exp(a_log.to(qkv.dtype).float())
+                    -torch.exp(a_log.float())
                     * torch.nn.functional.softplus(dt_bias.to(qkv.dtype).float())
                 )
                 expected = torch.ones_like(state)

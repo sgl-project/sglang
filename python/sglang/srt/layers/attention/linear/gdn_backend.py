@@ -520,12 +520,6 @@ class GDNKernelDispatcher:
     def extend_honors_slot_pitch(self) -> bool:
         return self.extend_kernel.extend_honors_slot_pitch
 
-    @property
-    def packed_prefill(self):
-        """Resolve the selected kernel's callable once, before collecting arguments."""
-        packed = getattr(self.extend_kernel, "packed_prefill", None)
-        return packed if callable(packed) else None
-
     def packed_decode(
         self,
         mixed_qkv: torch.Tensor,
@@ -735,14 +729,13 @@ class GDNAttnBackend(MambaAttnBackendBase):
                 False,
             )
         )
-        dispatcher = self._kernel_dispatcher_cls(
+        return self._kernel_dispatcher_cls(
             backends.decode,
             backends.prefill,
             backends.verify,
             round_beta_to_input_dtype=self._round_beta_to_input_dtype,
             ssm_state_dtype=self.state_pool.mamba_cache.temporal.dtype,
         )
-        return dispatcher
 
     def __init__(self, model_runner: ModelRunner):
         backends = bound_linear_attn_backends()
@@ -1453,10 +1446,13 @@ class GDNAttnBackend(MambaAttnBackendBase):
 
     @staticmethod
     def _split_prefill_qkv(
-        layer: RadixLinearAttention, mixed_qkv: torch.Tensor
+        layer: RadixLinearAttention, mixed_qkv: torch.Tensor, use_fused: bool = True
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-        """forward_extend's q / k / v split for a plain extend on CUDA."""
-        if layer.q_dim + layer.k_dim + layer.v_dim <= MAX_FUSED_QKV_SPLIT_DIM:
+        """CUDA graph prefill always allows the fused split for supported widths."""
+        if (
+            use_fused
+            and layer.q_dim + layer.k_dim + layer.v_dim <= MAX_FUSED_QKV_SPLIT_DIM
+        ):
             return fused_qkv_split_gdn_prefill(
                 mixed_qkv,
                 layer.num_q_heads,
@@ -1561,30 +1557,12 @@ class GDNAttnBackend(MambaAttnBackendBase):
             )
         return core_attn_out
 
-    def _split_prefill_qkv(self, layer, mixed_qkv):
-        seq_len = mixed_qkv.shape[0]
-        qkv_dim = layer.q_dim + layer.k_dim + layer.v_dim
-        if (
-            (is_cuda() or is_hip() or is_xpu())
-            and qkv_dim <= MAX_FUSED_QKV_SPLIT_DIM
-            and not self._use_strided_target_verify_qkv
-        ):
-            return fused_qkv_split_gdn_prefill(
-                mixed_qkv,
-                layer.num_q_heads,
-                layer.num_k_heads,
-                layer.num_v_heads,
-                layer.head_q_dim,
-                layer.head_k_dim,
-                layer.head_v_dim,
-            )
-        query, key, value = torch.split(
-            mixed_qkv, [layer.q_dim, layer.k_dim, layer.v_dim], dim=-1
-        )
-        return (
-            query.view(1, seq_len, layer.num_q_heads, layer.head_q_dim),
-            key.view(1, seq_len, layer.num_k_heads, layer.head_k_dim),
-            value.view(1, seq_len, layer.num_v_heads, layer.head_v_dim),
+    def _split_eager_qkv(self, layer, mixed_qkv):
+        return self._split_prefill_qkv(
+            layer,
+            mixed_qkv,
+            use_fused=(is_cuda() or is_hip() or is_xpu())
+            and not self._use_strided_target_verify_qkv,
         )
 
     def _forward_prefill(
@@ -1601,7 +1579,7 @@ class GDNAttnBackend(MambaAttnBackendBase):
     ):
         """Run non-verify prefill; platform subclasses may override this path."""
         forward_metadata = self.forward_metadata
-        query, key, value = self._split_prefill_qkv(layer, mixed_qkv)
+        query, key, value = self._split_eager_qkv(layer, mixed_qkv)
         if self.kernel_dispatcher.extend_kernel.defers_prefill_gates:
             g = beta = None
         else:
@@ -1630,8 +1608,6 @@ class GDNAttnBackend(MambaAttnBackendBase):
             ssm_states=ssm_states,
             cache_indices=cache_indices,
             query_start_loc=query_start_loc,
-            seq_lens_cpu=getattr(forward_batch, "extend_seq_lens_cpu", None),
-            requires_intermediate_states=bool(needs_track_state),
             state_checkpoint_cu_starts=forward_metadata.state_checkpoint_cu_starts,
             num_state_checkpoints=forward_metadata.num_state_checkpoints,
             state_checkpoint_every_n_tokens=forward_metadata.state_checkpoint_every_n_tokens,
@@ -1785,9 +1761,7 @@ class GDNAttnBackend(MambaAttnBackendBase):
             )
 
         if is_target_verify:
-            query, key, value = self._split_prefill_qkv(layer, mixed_qkv)
-
-        if is_target_verify:
+            query, key, value = self._split_eager_qkv(layer, mixed_qkv)
             # ReplaySSM verify protocols: fold-every-commit (ring-write during
             # verify, fold on commit), circular ring, or the snapshotting
             # fallback when neither ring is allocated.

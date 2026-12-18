@@ -1873,14 +1873,6 @@ class HybridLinearAttnBackend(AttentionBackend):
             and not mode.is_draft_extend_v2()
         )
 
-    @staticmethod
-    def _is_rewritten_idle(forward_batch: ForwardBatch) -> bool:
-        """Whether DP sync rewrote a logical IDLE batch for SSM verification."""
-        return (
-            getattr(forward_batch, "_original_forward_mode", None) == ForwardMode.IDLE
-            and not forward_batch.forward_mode.is_idle()
-        )
-
     def linear_extend_in_graph(self) -> bool:
         """Whether the linear layers of the prefill being captured run inside
         the graph (no eager break)."""
@@ -1937,12 +1929,8 @@ class HybridLinearAttnBackend(AttentionBackend):
             # linear/mamba metadata (it requires query_start_loc).
             self.full_attn_backend.init_forward_metadata(forward_batch)
             return
-        if self._is_rewritten_idle(forward_batch):
-            # Hybrid speculative DP rewrites IDLE to TARGET_VERIFY so linear
-            # ReplaySSM can participate in synchronization. The empty rank has no
-            # full-attention metadata, so FlashMLA/other MHA backends must be skipped.
-            self.linear_attn_backend.init_forward_metadata(forward_batch)
-            return
+        # Indexers such as DSA KPool read full-attention metadata before forward,
+        # even on an IDLE rank padded to TARGET_VERIFY.
         for attn_backend in self.attn_backend_list:
             attn_backend.init_forward_metadata(forward_batch)
 
@@ -2084,7 +2072,10 @@ class HybridLinearAttnBackend(AttentionBackend):
                     mixed_qkv.shape[0], layer.num_v_heads, layer.head_v_dim
                 )
             return q.new_zeros(q.shape[0], layer.tp_q_head_num * layer.v_head_dim)
-        elif self._is_rewritten_idle(forward_batch) and not is_linear_attn:
+        elif (
+            not is_linear_attn
+            and forward_batch._original_forward_mode == ForwardMode.IDLE
+        ):
             # Rewritten idle batches can carry physical DP-padding rows. Their
             # attention contribution must be zero; uninitialized rows would flow
             # through o_proj/residual and poison the rank-synchronous MLP result.
@@ -2199,7 +2190,7 @@ class HybridLinearAttnBackend(AttentionBackend):
                     "request-scoped ring without rows"
                 )
                 ring_indices = state_slots.request_units[:request_number]
-            commit_kwargs = dict(
+            self.linear_attn_backend.commit_replayssm_after_verify(
                 spec_state=mamba_caches,
                 state_batch_indices=state_indices_tensor,
                 accept_lens=last_correct_step_indices + 1,
@@ -2210,7 +2201,6 @@ class HybridLinearAttnBackend(AttentionBackend):
                 null_block_id=-1,
                 ring_indices=ring_indices,
             )
-            self.linear_attn_backend.commit_replayssm_after_verify(**commit_kwargs)
             return
 
         # ReplaySSM-GDN (the request cursors exist only there): the verify

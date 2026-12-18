@@ -14,7 +14,6 @@ def try_channelwise_fp8_linear(
     input_rows,
     output_shape,
     output_dtype,
-    *,
     gemm,
 ):
     """Return None when row scales, padding or bias need the community path."""

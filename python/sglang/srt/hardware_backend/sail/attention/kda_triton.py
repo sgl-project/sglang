@@ -18,39 +18,6 @@ class SailTritonKDAKernel(TritonKDAKernel):
     bound. Unsupported recurrent state and ReplaySSM rings also keep Triton.
     """
 
-    def packed_decode(
-        self,
-        mixed_qkv: torch.Tensor,
-        a: torch.Tensor,
-        b: torch.Tensor,
-        *,
-        A_log: torch.Tensor,
-        dt_bias: torch.Tensor,
-        scale: float,
-        ssm_states: torch.Tensor,
-        cache_indices: torch.Tensor,
-        num_v_heads: int,
-        head_v_dim: int,
-        lower_bound: Optional[float] = None,
-        **kwargs,
-    ) -> torch.Tensor:
-        # PLA's packed operator lacks lower_bound; never substitute the GDN
-        # gate for KDA, including batches rejected by fused decode.
-        return super().packed_decode(
-            mixed_qkv,
-            a,
-            b,
-            A_log=A_log,
-            dt_bias=dt_bias,
-            scale=scale,
-            ssm_states=ssm_states,
-            cache_indices=cache_indices,
-            num_v_heads=num_v_heads,
-            head_v_dim=head_v_dim,
-            lower_bound=lower_bound,
-            **kwargs,
-        )
-
     def decode(
         self,
         q: torch.Tensor,
@@ -58,7 +25,6 @@ class SailTritonKDAKernel(TritonKDAKernel):
         v: torch.Tensor,
         a: torch.Tensor,
         b: torch.Tensor,
-        *,
         A_log: torch.Tensor,
         dt_bias: torch.Tensor,
         ssm_states: torch.Tensor,
@@ -109,7 +75,6 @@ class SailTritonKDAKernel(TritonKDAKernel):
         v: torch.Tensor,
         a: torch.Tensor,
         b: torch.Tensor,
-        *,
         ssm_states: torch.Tensor,
         cache_indices: torch.Tensor,
         query_start_loc: torch.Tensor,

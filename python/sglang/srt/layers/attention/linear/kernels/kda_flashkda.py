@@ -126,6 +126,7 @@ class FlashKDAKernel(LinearAttnKernelBase):
         is_spec_decode: bool = False,
         beta_is_raw: bool = False,
         return_intermediate_states: bool = False,
+        query_start_loc_i64: Optional[torch.Tensor] = None,
         **kwargs,
     ) -> torch.Tensor:
         # The fused kernel cannot expose per-chunk states (h), which the mamba
@@ -164,6 +165,7 @@ class FlashKDAKernel(LinearAttnKernelBase):
             ssm_states=ssm_states,
             cache_indices=cache_indices,
             query_start_loc=query_start_loc,
+            query_start_loc_i64=query_start_loc_i64,
             A_log=A_log,
             dt_bias=dt_bias,
             lower_bound=lower_bound,
@@ -221,6 +223,7 @@ class FlashKDAKernel(LinearAttnKernelBase):
         dt_bias: Optional[torch.Tensor] = None,
         lower_bound: Optional[float] = None,
         beta_is_raw: bool = False,
+        query_start_loc_i64: Optional[torch.Tensor] = None,
     ) -> torch.Tensor:
         # Input shapes (varlen, B == 1, matching chunk_kda's contract):
         #   q, k = [1, packed_seq, H, K]   v = [1, packed_seq, HV, V]
@@ -244,7 +247,11 @@ class FlashKDAKernel(LinearAttnKernelBase):
             dt_bias = dt_bias.reshape(num_heads, -1).float()
 
         # cu_seqlens must be int64 for flash_kda (FLA casts to long).
-        cu_seqlens = query_start_loc.to(torch.int64)
+        cu_seqlens = (
+            query_start_loc.to(torch.int64)
+            if query_start_loc_i64 is None
+            else query_start_loc_i64
+        )
 
         # flash_kda varlen state is [N, H, V, K] -- the SAME layout as sglang's
         # KDA pool, so no transpose is needed. Advanced indexing copies, so the
@@ -295,8 +302,8 @@ class FlashKDAKernel(LinearAttnKernelBase):
         cu_seqlens: torch.Tensor,
     ) -> None:
         """Run the fused extend kernel into ``out_buf``/``final_state``."""
-        # External FlashKDA requires contiguous inputs; platform overrides may
-        # consume the existing views (PLA with t-head/pla#49 supports strides).
+        # External FlashKDA requires contiguous inputs. Other kernels may
+        # consume strided views directly.
         q = q.contiguous()
         k = k.contiguous()
         v = v.contiguous()

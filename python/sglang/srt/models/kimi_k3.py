@@ -3600,7 +3600,7 @@ class KimiK3DecoderLayer(nn.Module):
         # (matching the idle skip in other DP-attention models). Hybrid
         # speculative sync temporarily rewrites IDLE to TARGET_VERIFY, so use
         # the saved logical mode as well as the physical routing mode.
-        original_mode = getattr(forward_batch, "_original_forward_mode", None)
+        original_mode = forward_batch._original_forward_mode
         if forward_batch.forward_mode.is_idle() or (
             original_mode is not None and original_mode.is_idle()
         ):

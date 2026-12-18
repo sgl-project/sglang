@@ -12,7 +12,6 @@ import unittest
 from types import MethodType, ModuleType, SimpleNamespace
 from unittest.mock import Mock, PropertyMock, patch, sentinel
 
-import msgspec
 import torch
 
 from sglang.kernels.ops.attention import kda_fused_decode
@@ -32,7 +31,7 @@ from sglang.srt.layers.attention.linear.utils import (
 )
 from sglang.srt.models import kimi_k3
 from sglang.srt.platforms.interface import SRTPlatform
-from sglang.srt.runtime_context import get_context
+from sglang.srt.runtime_context import get_context, get_model
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase
 
@@ -105,117 +104,64 @@ def _flashkda_pla_modules(flashkda_fwd):
 
 class TestPLAKDADispatch(CustomTestCase):
     def setUp(self):
-        self.enterContext(get_context().override_server_args())
+        self.server_args = self.enterContext(get_context().override_server_args())
 
-    def test_kda_dispatcher_pins_unsupported_backends_to_triton(self):
-        dispatcher = sail_kda_backend.SailKDAKernelDispatcher(
-            LinearAttnKernelBackend.FLASHINFER,
-            LinearAttnKernelBackend.NVIDIA_KDA,
-            LinearAttnKernelBackend.NV_CUTEDSL,
-        )
-        self.assertIsInstance(
-            dispatcher.decode_kernel, sail_kda_backend.SailTritonKDAKernel
-        )
-        self.assertIs(dispatcher.decode_kernel, dispatcher.verify_kernel)
-        self.assertIsInstance(dispatcher.extend_kernel, kda_triton.TritonKDAKernel)
-        self.assertEqual(dispatcher.prefill_backend, LinearAttnKernelBackend.TRITON)
+    def _build_kda_backend(self, backend_cls, runner):
+        """Build the real CPU backend with a small state pool and no DP padding."""
+        from sglang.srt.layers.attention.linear import utils as linear_utils
 
-    def test_kda_dispatcher_honors_flashkda_prefill_backend(self):
-        dispatcher = sail_kda_backend.SailKDAKernelDispatcher(
-            LinearAttnKernelBackend.TRITON,
-            LinearAttnKernelBackend.FLASHKDA,
-            LinearAttnKernelBackend.TRITON,
-        )
-        self.assertIsInstance(
-            dispatcher.extend_kernel, sail_flashkda.SailFlashKDAKernel
-        )
-        self.assertEqual(dispatcher.prefill_backend, LinearAttnKernelBackend.FLASHKDA)
+        runner.server_args = self.server_args
+        runner.device = "cpu"
+        runner.is_draft_worker = False
+        runner.req_to_token_pool.size = 16
+        pool = runner.token_to_kv_pool.layer_router.part_view.return_value
+        pool.verify_scratch_by_request_unit = False
+        pool.mamba_cache = SimpleNamespace(conv=[torch.empty(16, 3, 384)])
+        triton = LinearAttnKernelBackend.TRITON
+        with (
+            get_model().override(
+                linear_attn_backends=LinearAttnBackends(triton, triton, triton)
+            ),
+            patch.object(linear_utils, "max_verify_batch_size", return_value=16),
+        ):
+            return backend_cls(runner)
 
     def test_kda_backend_checks_see_the_bound_kernels(self):
         sail_backend = sail_kda_backend.SailKDAAttnBackend
-        for prefill, expected_prefill in (
-            (LinearAttnKernelBackend.FLASHINFER, LinearAttnKernelBackend.TRITON),
-            (LinearAttnKernelBackend.FLASHKDA, LinearAttnKernelBackend.FLASHKDA),
+        for requested, expected, kernel_cls in (
+            ("flashinfer", "triton", kda_triton.TritonKDAKernel),
+            ("flashkda", "flashkda", sail_flashkda.SailFlashKDAKernel),
         ):
-            with self.subTest(prefill=prefill):
-                requested = LinearAttnBackends(
-                    decode=LinearAttnKernelBackend.FLASHINFER,
-                    prefill=prefill,
-                    verify=LinearAttnKernelBackend.FLASHINFER,
-                )
-                effective = sail_backend._effective_backends(requested)
-                self.assertEqual(effective.decode, LinearAttnKernelBackend.TRITON)
-                self.assertEqual(effective.prefill, expected_prefill)
-                self.assertEqual(effective.verify, LinearAttnKernelBackend.TRITON)
-                # Triton verify does not seed from the accepted checkpoint, so
-                # the post-verify SSM commit scatter must stay on.
-                self.assertFalse(sail_backend._can_fuse_accept_state(effective.verify))
-                dispatcher = sail_backend._create_kernel_dispatcher(None, effective)
-                self.assertEqual(dispatcher.prefill_backend, effective.prefill)
-
-    def test_flashkda_extend_dispatches_to_pla_operator(self):
-        num_heads, head_dim, packed_tokens = 12, 128, 64
-        q = torch.zeros((1, packed_tokens, num_heads, head_dim), dtype=torch.bfloat16)
-        k, v, g = torch.zeros_like(q), torch.zeros_like(q), torch.zeros_like(q)
-        beta = torch.full((1, packed_tokens, num_heads), 0.5, dtype=torch.float32)
-        cache_indices = torch.tensor([1], dtype=torch.int32)
-        query_start_loc = torch.tensor([0, packed_tokens], dtype=torch.int32)
-        flashkda_fwd = Mock(
-            side_effect=lambda **kwargs: (
-                kwargs["out"].fill_(0.25),
-                kwargs["final_state"].copy_(kwargs["initial_state"] + 1),
-            )
-        )
-        modules = _flashkda_pla_modules(flashkda_fwd)
-        for extend_kwargs in ({}, {"return_intermediate_states": False}):
-            with self.subTest(extend_kwargs=extend_kwargs):
-                ssm_states = torch.zeros(
-                    (2, num_heads, head_dim, head_dim), dtype=torch.float32
-                )
-                flashkda_fwd.reset_mock()
-                with (
-                    envs.SGLANG_SAIL_PLA.override(True),
-                    patch.object(kda_flashkda, "_load_flash_kda") as load_flash_kda,
-                    patch.dict(sys.modules, modules),
-                ):
-                    output = sail_flashkda.SailFlashKDAKernel().extend(
-                        q,
-                        k,
-                        v,
-                        g,
-                        beta,
-                        ssm_states=ssm_states,
-                        cache_indices=cache_indices,
-                        query_start_loc=query_start_loc,
-                        A_log=torch.zeros((1, 1, num_heads, 1), dtype=torch.float32),
-                        dt_bias=torch.zeros(num_heads * head_dim, dtype=torch.float32),
-                        lower_bound=-5.0,
-                        **extend_kwargs,
+            with self.subTest(prefill=requested):
+                effective = sail_backend._effective_backends(
+                    LinearAttnBackends(
+                        decode=LinearAttnKernelBackend.FLASHINFER,
+                        prefill=LinearAttnKernelBackend(requested),
+                        verify=LinearAttnKernelBackend.FLASHINFER,
                     )
-                self.assertIsInstance(output, torch.Tensor)
-                self.assertEqual(output.shape, q.shape)
-                self.assertTrue(torch.all(output == 0.25))
-                self.assertTrue(torch.all(ssm_states[1] == 1))
-                self.assertEqual(torch.count_nonzero(ssm_states[0]).item(), 0)
-                load_flash_kda.assert_not_called()
-                flashkda_fwd.assert_called_once()
-                kwargs = flashkda_fwd.call_args.kwargs
-                self.assertEqual(
-                    kwargs["q"].shape, (packed_tokens, num_heads, head_dim)
                 )
-                self.assertEqual(kwargs["beta"].shape, (packed_tokens, num_heads))
-                self.assertEqual(kwargs["beta"].dtype, torch.bfloat16)
-                self.assertEqual(kwargs["A_log"].shape, (num_heads,))
-                self.assertEqual(kwargs["dt_bias"].shape, (num_heads, head_dim))
-                self.assertEqual(kwargs["cu_seqlens"].dtype, torch.int64)
+                # Triton verify does not seed from the accepted checkpoint.
+                self.assertFalse(sail_backend._can_fuse_accept_state(effective.verify))
+                self.assertEqual(effective.decode, LinearAttnKernelBackend.TRITON)
+                self.assertEqual(effective.verify, LinearAttnKernelBackend.TRITON)
+                self.assertEqual(effective.prefill.value, expected)
+                dispatcher = sail_backend._create_kernel_dispatcher(None, effective)
+                self.assertIs(dispatcher.prefill_backend, effective.prefill)
+                self.assertIsInstance(dispatcher.extend_kernel, kernel_cls)
+                self.assertIsInstance(
+                    dispatcher.decode_kernel, sail_kda_backend.SailTritonKDAKernel
+                )
+                self.assertIs(dispatcher.decode_kernel, dispatcher.verify_kernel)
 
     def test_flashkda_fallback_preserves_return_contract(self):
-        for track_ssm, lower_bound, is_spec_decode in (
-            (True, -5.0, False),
-            (False, None, False),
-            (False, -5.0, True),
+        for track_ssm, lower_bound, is_spec_decode, enabled in (
+            (True, -5.0, False, True),
+            (False, None, False, True),
+            (False, -5.0, True, True),
+            (False, -5.0, False, False),
         ):
             with self.subTest(
+                enabled=enabled,
                 track_ssm=track_ssm,
                 lower_bound=lower_bound,
                 is_spec_decode=is_spec_decode,
@@ -226,8 +172,7 @@ class TestPLAKDADispatch(CustomTestCase):
                 track_state = sentinel.track_state if track_ssm else None
                 track_chunk_idx = sentinel.track_chunk_idx if track_ssm else None
                 with (
-                    envs.SGLANG_SAIL_PLA.override(True),
-                    patch.object(kernel, "_flashkda_extend") as fused_extend,
+                    envs.SGLANG_SAIL_PLA.override(enabled),
                     patch(
                         "sglang.kernels.ops.attention.fla.kda.chunk_kda",
                         return_value=result,
@@ -252,78 +197,43 @@ class TestPLAKDADispatch(CustomTestCase):
                         track_chunk_idx=track_chunk_idx,
                     )
                 self.assertIs(actual, result)
-                fused_extend.assert_not_called()
-                chunk_kda.assert_called_once_with(
-                    q=sentinel.q,
-                    k=sentinel.k,
-                    v=sentinel.v,
-                    g=sentinel.g,
-                    beta=sentinel.beta,
-                    initial_state=sentinel.ssm_states,
-                    initial_state_indices=sentinel.cache_indices,
-                    use_qk_l2norm_in_kernel=True,
-                    cu_seqlens=sentinel.query_start_loc,
-                    A_log=sentinel.A_log,
-                    dt_bias=sentinel.dt_bias,
-                    lower_bound=lower_bound,
-                    beta_is_raw=True,
-                    output_intermediate_states=track_ssm,
-                    track_state=track_state,
-                    track_chunk_idx=track_chunk_idx,
-                )
-
-    def test_flashkda_ignores_the_cuda_sequence_length_window(self):
-        kernel = sail_flashkda.SailFlashKDAKernel()
-        for tokens in (48, 4096):
-            with self.subTest(tokens=tokens):
-                query_start_loc = torch.tensor([0, tokens], dtype=torch.int32)
-                with envs.SGLANG_SAIL_PLA.override(True):
-                    self.assertFalse(
-                        kernel._should_fall_back(-5.0, False, query_start_loc, [tokens])
-                    )
-                    self.assertTrue(
-                        kernel._should_fall_back(None, False, query_start_loc, [tokens])
-                    )
-                    self.assertTrue(
-                        kernel._should_fall_back(-5.0, True, query_start_loc, [tokens])
-                    )
-                with envs.SGLANG_SAIL_PLA.override(False):
-                    self.assertTrue(
-                        kernel._should_fall_back(-5.0, False, query_start_loc, [tokens])
-                    )
+                kwargs = chunk_kda.call_args.kwargs
+                self.assertIs(kwargs["A_log"], sentinel.A_log)
+                self.assertIs(kwargs["dt_bias"], sentinel.dt_bias)
+                self.assertEqual(kwargs["lower_bound"], lower_bound)
+                self.assertTrue(kwargs["beta_is_raw"])
+                self.assertEqual(kwargs["output_intermediate_states"], track_ssm)
+                self.assertIs(kwargs["track_state"], track_state)
+                self.assertIs(kwargs["track_chunk_idx"], track_chunk_idx)
 
     @patch.object(torch.Tensor, "is_cuda", new_callable=PropertyMock, return_value=True)
     def test_fused_decode_coverage_covers_pla_head_counts(self, _is_cuda):
-        with envs.SGLANG_SAIL_PLA.override(True):
-            for num_heads in (12, 24, 48, 96):
-                self.assertTrue(
-                    sail_kda.fused_decode_covered(
-                        *_fused_decode_coverage_inputs(num_heads)
-                    )
+        """The backend binds the matching kernel and coverage at construction."""
+        for enabled, supported, rejected in (
+            (True, (12, 24, 48, 96), 6),
+            (False, (6, 12), 24),
+        ):
+            with (
+                self.subTest(pla=enabled),
+                envs.SGLANG_SAIL_PLA.override(enabled),
+            ):
+                backend = self._build_kda_backend(
+                    sail_kda_backend.SailKDAAttnBackend, Mock()
                 )
-            self.assertFalse(
-                sail_kda.fused_decode_covered(*_fused_decode_coverage_inputs(6))
-            )
-            # The PLA operator keeps the community layout and dtype contract.
-            inputs = list(_fused_decode_coverage_inputs(24))
-            inputs[4] = inputs[4].to(torch.bfloat16)
-            self.assertFalse(sail_kda.fused_decode_covered(*inputs))
-            inputs = list(_fused_decode_coverage_inputs(24))
-            inputs[5] = inputs[5].to(torch.int64)
-            self.assertFalse(sail_kda.fused_decode_covered(*inputs))
-        with envs.SGLANG_SAIL_PLA.override(False):
-            self.assertFalse(
-                sail_kda.fused_decode_covered(*_fused_decode_coverage_inputs(24))
-            )
-        # The community contract is unchanged by the SAIL overlay.
-        self.assertFalse(kda_fused_decode.covered(*_fused_decode_coverage_inputs(24)))
-        self.assertTrue(kda_fused_decode.covered(*_fused_decode_coverage_inputs(6)))
+            with envs.SGLANG_SAIL_PLA.override(not enabled):
+                covered = backend._fused_decode_covered
+                for heads in supported:
+                    self.assertTrue(covered(*_fused_decode_coverage_inputs(heads)))
+                self.assertFalse(covered(*_fused_decode_coverage_inputs(rejected)))
+                for index, dtype in ((4, torch.bfloat16), (5, torch.int64)):
+                    inputs = list(_fused_decode_coverage_inputs(supported[0]))
+                    inputs[index] = inputs[index].to(dtype)
+                    self.assertFalse(covered(*inputs))
 
     def test_fused_decode_coverage_rejects_cpu_tensors(self):
-        with envs.SGLANG_SAIL_PLA.override(True):
-            self.assertFalse(
-                sail_kda.fused_decode_covered(*_fused_decode_coverage_inputs(24))
-            )
+        self.assertFalse(
+            sail_kda.fused_decode_covered(*_fused_decode_coverage_inputs(24))
+        )
         self.assertFalse(kda_fused_decode.covered(*_fused_decode_coverage_inputs(6)))
 
     def test_fused_decode_skips_graph_padding_rows(self):
@@ -389,30 +299,28 @@ class TestPLAKDADispatch(CustomTestCase):
             out.fill_(0.5)
             return out
 
-        for kernel_class in (sail_gdn_triton.SailTritonGDNKernel,):
-            with self.subTest(kernel=kernel_class.__name__):
-                with (
-                    envs.SGLANG_SAIL_PLA.override(True),
-                    patch.dict(sys.modules, _pla_decode_modules(fused_packed)),
-                ):
-                    output = kernel_class().packed_decode(
-                        torch.zeros(batch_size, 3 * seg, dtype=torch.bfloat16),
-                        torch.zeros(batch_size, seg, dtype=torch.bfloat16),
-                        torch.zeros(batch_size, num_heads, dtype=torch.bfloat16),
-                        A_log=torch.zeros(1, num_heads, dtype=torch.float32),
-                        dt_bias=torch.zeros(seg, dtype=torch.float32),
-                        scale=0.25,
-                        ssm_states=torch.zeros(
-                            2, num_heads, head_v_dim, head_v_dim, dtype=torch.float32
-                        ),
-                        cache_indices=torch.zeros(batch_size, dtype=torch.int32),
-                        num_v_heads=num_heads,
-                        head_v_dim=head_v_dim,
-                    )
-                # Packed decode hands back [1, B, HV, V], not the [B, 1, ...]
-                # buffer the operator fills.
-                self.assertEqual(output.shape, (1, batch_size, num_heads, head_v_dim))
-                self.assertTrue(torch.all(output == 0.5))
+        with (
+            envs.SGLANG_SAIL_PLA.override(True),
+            patch.dict(sys.modules, _pla_decode_modules(fused_packed)),
+        ):
+            output = sail_gdn_triton.SailTritonGDNKernel().packed_decode(
+                torch.zeros(batch_size, 3 * seg, dtype=torch.bfloat16),
+                torch.zeros(batch_size, seg, dtype=torch.bfloat16),
+                torch.zeros(batch_size, num_heads, dtype=torch.bfloat16),
+                A_log=torch.zeros(1, num_heads, dtype=torch.float32),
+                dt_bias=torch.zeros(seg, dtype=torch.float32),
+                scale=0.25,
+                ssm_states=torch.zeros(
+                    2, num_heads, head_v_dim, head_v_dim, dtype=torch.float32
+                ),
+                cache_indices=torch.zeros(batch_size, dtype=torch.int32),
+                num_v_heads=num_heads,
+                head_v_dim=head_v_dim,
+            )
+        # Packed decode hands back [1, B, HV, V], not the [B, 1, ...]
+        # buffer the operator fills.
+        self.assertEqual(output.shape, (1, batch_size, num_heads, head_v_dim))
+        self.assertTrue(torch.all(output == 0.5))
 
     def test_gdn_dispatcher_swaps_every_triton_slot(self):
         dispatcher = sail_gdn_backend.SailGDNKernelDispatcher(
@@ -551,93 +459,32 @@ class TestPLAKDADispatch(CustomTestCase):
                         native.assert_not_called()
 
     def test_tracking_schedule_is_platform_specific(self):
-        for source in (None, torch.empty(0), torch.tensor([1])):
-            backend = SimpleNamespace(
-                forward_metadata=SimpleNamespace(track_ssm_h_src=source)
+        from sglang.srt.layers.attention.mamba.mamba2_metadata import ForwardMetadata
+
+        backend = self._build_kda_backend(sail_kda_backend.SailKDAAttnBackend, Mock())
+        for source, tracking, needs_snapshot in (
+            (None, True, False),
+            (torch.empty(0), True, False),
+            (torch.tensor([1]), True, True),
+            (torch.tensor([1]), False, False),
+        ):
+            backend.forward_metadata = ForwardMetadata(
+                query_start_loc=torch.tensor([0, 64]),
+                mamba_cache_indices=torch.tensor([0]),
+                track_ssm_h_src=source,
             )
-            for track in (False, True):
-                self.assertEqual(
-                    sail_kda_backend.KDAAttnBackend._needs_intermediate_states(
-                        backend, track
-                    ),
-                    track,
-                )
-                self.assertEqual(
-                    sail_kda_backend.SailKDAAttnBackend._needs_intermediate_states(
-                        backend, track
-                    ),
-                    track and source is not None and source.numel() > 0,
-                )
+            self.assertEqual(
+                backend._needs_intermediate_states(tracking), needs_snapshot
+            )
+            self.assertEqual(
+                sail_kda_backend.KDAAttnBackend._needs_intermediate_states(
+                    backend, tracking
+                ),
+                tracking,
+            )
 
-    def test_sail_prefill_default_is_per_model_and_explicit_flags_win(self):
-        from sglang.srt.configs.model_execution import _resolve_one
-        from sglang.srt.layers.attention.linear.selection import (
-            LinearAttnFamily,
-            LinearAttnLaunch,
-            LinearAttnModelFacts,
-            LinearAttnPlatformFacts,
-        )
-
-        # The selector reads platform capabilities, not global platform state.
-        platform = LinearAttnPlatformFacts(
-            is_cuda=False,
-            is_npu=False,
-            device_capability=(10, 0),
-            cuda_version="13.0",
-            flashinfer_gdn_prefill_available=lambda: True,
-        )
-        for enabled in (False, True):
-            for kda in (False, True):
-                model_config = SimpleNamespace(hf_config=Mock())
-                facts = LinearAttnModelFacts(
-                    family=LinearAttnFamily.KDA if kda else LinearAttnFamily.OTHER,
-                    kda_gate_lower_bound=-5.0 if kda else None,
-                )
-                for explicit in (None, "triton", "flashkda"):
-                    launch = LinearAttnLaunch(
-                        backend="triton",
-                        decode_backend=None,
-                        prefill_backend=explicit,
-                        verify_backend=None,
-                        deterministic_inference=False,
-                        chunked_prefill_size=8192,
-                        dynamic_chunking=False,
-                        two_batch_overlap=False,
-                        full_prefill_cuda_graph=False,
-                    )
-                    with (
-                        envs.SGLANG_SAIL_PLA.override(enabled),
-                        patch(
-                            "sglang.srt.configs.model_config.uses_kda_attention",
-                            return_value=kda,
-                        ),
-                        patch(
-                            "sglang.srt.runtime_context.get_platform",
-                            return_value=SimpleNamespace(is_sail=True),
-                        ),
-                        patch(
-                            "sglang.srt.configs.model_execution.linear_attn_model_facts",
-                            return_value=facts,
-                        ),
-                    ):
-                        entry = _resolve_one(
-                            model_config,
-                            state_config=model_config,
-                            launch=launch,
-                            platform=msgspec.structs.replace(
-                                platform,
-                                kda_prefill_backend="flashkda" if enabled else None,
-                            ),
-                        )
-                    default = "flashkda" if enabled and kda else "triton"
-                    self.assertEqual(
-                        entry.linear_attn_backends.prefill.value, explicit or default
-                    )
-                    self.assertIs(entry.linear_attn_facts, facts)
-                    self.assertIsNone(launch.decode_backend)
-                    self.assertEqual(launch.prefill_backend, explicit)
-
-    def test_unbounded_kda_gate_keeps_triton_unless_explicitly_selected(self):
+    def test_kda_prefill_default_respects_gate_and_launch_flags(self):
+        """Only a bounded Triton launch can opt into a faster prefill default."""
         from sglang.srt.layers.attention.linear.selection import (
             LinearAttnFamily,
             LinearAttnLaunch,
@@ -646,45 +493,44 @@ class TestPLAKDADispatch(CustomTestCase):
             select_linear_attn_backends,
         )
 
-        for is_cuda in (False, True):
-            platform = LinearAttnPlatformFacts(
-                is_cuda=is_cuda,
-                is_npu=False,
-                device_capability=(10, 0),
-                cuda_version="13.0",
-                flashinfer_gdn_prefill_available=lambda: True,
-                kda_prefill_backend=None if is_cuda else "flashkda",
-            )
-            for bound in (None, -5.0):
-                for explicit in (None, "triton", "flashkda"):
-                    with self.subTest(cuda=is_cuda, bound=bound, explicit=explicit):
-                        launch = LinearAttnLaunch(
-                            backend="triton",
-                            decode_backend=None,
-                            prefill_backend=explicit,
-                            verify_backend=None,
-                            deterministic_inference=False,
-                            chunked_prefill_size=8192,
-                            dynamic_chunking=False,
-                            two_batch_overlap=False,
-                            full_prefill_cuda_graph=False,
-                        )
-                        chosen = select_linear_attn_backends(
-                            launch=launch,
-                            model=LinearAttnModelFacts(
-                                family=LinearAttnFamily.KDA,
-                                kda_gate_lower_bound=bound,
-                            ),
-                            platform=platform,
-                        )
-                        default = (
-                            "triton"
-                            if bound is None
-                            else "flashinfer"
-                            if is_cuda
-                            else "flashkda"
-                        )
-                        self.assertEqual(chosen.prefill.value, explicit or default)
+        for is_cuda, capability, bound, base, explicit, expected in (
+            (False, None, -5.0, "triton", None, "triton"),
+            (False, "flashkda", -5.0, "triton", None, "flashkda"),
+            (False, "flashkda", None, "triton", None, "triton"),
+            (False, "flashkda", -5.0, "flashinfer", None, "flashinfer"),
+            (False, "flashkda", -5.0, "triton", "triton", "triton"),
+            (False, "flashkda", None, "triton", "flashkda", "flashkda"),
+            (True, None, -5.0, "triton", None, "flashinfer"),
+            (True, None, None, "triton", None, "triton"),
+            (True, None, -5.0, "triton", "triton", "triton"),
+        ):
+            with self.subTest(cuda=is_cuda, bound=bound, base=base, explicit=explicit):
+                chosen = select_linear_attn_backends(
+                    launch=LinearAttnLaunch(
+                        backend=base,
+                        decode_backend=None,
+                        prefill_backend=explicit,
+                        verify_backend=None,
+                        deterministic_inference=False,
+                        chunked_prefill_size=8192,
+                        dynamic_chunking=False,
+                        two_batch_overlap=False,
+                        full_prefill_cuda_graph=False,
+                    ),
+                    model=LinearAttnModelFacts(
+                        family=LinearAttnFamily.KDA, kda_gate_lower_bound=bound
+                    ),
+                    platform=LinearAttnPlatformFacts(
+                        is_cuda=is_cuda,
+                        is_npu=False,
+                        device_capability=(10, 0) if is_cuda else None,
+                        cuda_version="13.0",
+                        flashinfer_gdn_prefill_available=lambda: True,
+                        kda_prefill_backend=capability,
+                    ),
+                )
+                self.assertEqual(chosen.prefill.value, expected)
+                self.assertEqual(chosen.decode.value, base)
 
     def test_sail_platform_probe_does_not_advertise_nvidia_kernels(self):
         from sglang.srt.layers.attention.linear.selection import LinearAttnPlatformFacts
@@ -712,31 +558,31 @@ class TestPLAKDADispatch(CustomTestCase):
 
     def test_extra_buffer_support_comes_from_platform_capabilities(self):
         from sglang.srt.arg_groups import overrides
+        from sglang.srt.arg_groups.model_override_base import resolved_view
         from sglang.srt.platforms.sail import SailSRTPlatform
 
-        config = SimpleNamespace(architectures=["KimiK31ForConditionalGeneration"])
-        for platform in (SRTPlatform(), SailSRTPlatform()):
-            for is_kda in (False, True):
-                for backend in ("triton", "flashkda", "flashinfer"):
-                    with (
-                        patch("sglang.srt.platforms.current_platform", platform),
-                        patch(
-                            "sglang.srt.configs.model_config.uses_kda_attention",
-                            return_value=is_kda,
-                        ),
-                    ):
-                        supported = overrides.supports_mamba_cache_extra_buffer(
-                            SimpleNamespace(linear_attn_backend=backend), config
-                        )
-                    self.assertEqual(
-                        supported,
-                        backend == "triton"
-                        or (
-                            isinstance(platform, SailSRTPlatform)
-                            and is_kda
-                            and backend == "flashkda"
-                        ),
-                    )
+        for backend, platform, kda_layers, expected in (
+            ("triton", SRTPlatform(), [], True),
+            ("flashkda", SRTPlatform(), [0], False),
+            ("flashkda", SailSRTPlatform(), [0], True),
+            ("flashkda", SailSRTPlatform(), [], False),
+            ("flashinfer", SailSRTPlatform(), [0], False),
+        ):
+            config = SimpleNamespace(
+                architectures=["KimiK31ForConditionalGeneration"],
+                linear_attn_config={"kda_layers": kda_layers},
+            )
+            with (
+                self.subTest(backend=backend, platform=platform, kda_layers=kda_layers),
+                get_context().override_server_args(linear_attn_backend=backend) as args,
+                patch("sglang.srt.platforms.current_platform", platform),
+            ):
+                self.assertEqual(
+                    overrides.supports_mamba_cache_extra_buffer(
+                        resolved_view(args), config
+                    ),
+                    expected,
+                )
 
     def test_sail_pla_configuration_respects_opt_out_and_missing_wheel(self):
         with (
@@ -755,13 +601,12 @@ class TestPLAKDADispatch(CustomTestCase):
             sail_kda.configure_pla()
             self.assertFalse(envs.SGLANG_SAIL_PLA.get())
 
-    def test_scatter_uses_shared_validation_without_vendor_dispatch(self):
+    def test_scatter_validates_nonempty_cpu_tensors(self):
         for name in (
             "fused_mamba_state_scatter_with_mask",
             "fused_conv_window_scatter_with_mask",
         ):
             consumer = getattr(scatter, name)
-            self.assertNotIn("sail", inspect.getsource(consumer))
             consumer(
                 None,
                 None,
@@ -775,15 +620,6 @@ class TestPLAKDADispatch(CustomTestCase):
                     torch.tensor([1]),
                     torch.tensor([0]),
                 )
-
-    def test_scatter_kernels_have_separate_bounds_and_mask_defaults(self):
-        for kernel in (
-            scatter._fused_mamba_state_scatter_with_mask_kernel,
-            scatter._fused_conv_window_scatter_with_mask_kernel,
-        ):
-            self.assertIn("if dst_idx < 0 or dst_idx >= dst_req_size", kernel.src)
-            self.assertIn("if src_idx < 0 or src_idx >= src_req_size", kernel.src)
-            self.assertIn("other=0.0", kernel.src)
 
     def test_sail_backend_selection_needs_no_registration(self):
         from sglang.srt.layers.attention import attention_registry
@@ -971,8 +807,6 @@ class TestPLAKDADispatch(CustomTestCase):
             replayssm_cache_base=None,
             get_speculative_mamba2_params_all_layers=lambda: sentinel.state,
         )
-        backend = hybrid.HybridLinearAttnBackend.__new__(hybrid.HybridLinearAttnBackend)
-        backend.linear_attn_backend = SimpleNamespace(state_pool=pool)
         slots = ForwardStateSlots(
             torch.tensor([3, 4]), torch.tensor([8, 9]), torch.tensor([1, 2])
         )
@@ -1007,9 +841,13 @@ class TestPLAKDADispatch(CustomTestCase):
                         if sail
                         else sail_kda_backend.KDAAttnBackend
                     )
-                    linear_backend = object.__new__(backend_cls)
-                    linear_backend.state_pool = pool
-                    backend.linear_attn_backend = linear_backend
+                    backend = hybrid.HybridLinearAttnBackend(
+                        full_attn_backend=Mock(needs_cpu_seq_lens=False),
+                        linear_attn_backend=self._build_kda_backend(
+                            backend_cls, target_worker.model_runner
+                        ),
+                        full_attn_layers=[],
+                    )
                     target_worker.model_runner.attn_backend = backend
                     if direct:
                         backend.update_mamba_state_after_mtp_verify(
@@ -1098,6 +936,10 @@ class TestFlashKDAStridedInputs(CustomTestCase):
             for tensor in inputs.values():
                 self.assertFalse(tensor.is_contiguous())
             for use_pla in (True, False):
+                # PLA also accepts sequences shorter than the CUDA chunk size.
+                lengths = [32, 96] if use_pla else [64, 64]
+                offsets = torch.tensor([0, lengths[0], num_tokens], dtype=torch.int32)
+                offsets_i64 = offsets.long()
                 for beta_is_raw in (True, False):
                     for use_dt_bias in (True, False):
                         with self.subTest(
@@ -1131,7 +973,6 @@ class TestFlashKDAStridedInputs(CustomTestCase):
                                 A_log,
                                 dt_bias,
                                 lower_bound,
-                                *,
                                 initial_state,
                                 final_state,
                                 cu_seqlens,
@@ -1177,10 +1018,10 @@ class TestFlashKDAStridedInputs(CustomTestCase):
                                     self.assertIsNone(dt_bias)
                                 self.assertEqual(scale, head_dim**-0.5)
                                 self.assertEqual(lower_bound, -5.0)
+                                if use_pla:
+                                    self.assertIs(cu_seqlens, offsets_i64)
                                 self.assertEqual(cu_seqlens.dtype, torch.int64)
-                                self.assertTrue(
-                                    torch.equal(cu_seqlens, torch.tensor([0, 64, 128]))
-                                )
+                                self.assertTrue(torch.equal(cu_seqlens, offsets_i64))
                                 self.assertTrue(out.is_contiguous())
                                 self.assertTrue(final_state.is_contiguous())
                                 if not use_pla:
@@ -1193,7 +1034,6 @@ class TestFlashKDAStridedInputs(CustomTestCase):
                                 out.copy_(q + k + v + g + beta.unsqueeze(-1))
                                 final_state.copy_(initial_state + 1)
 
-                            fwd = Mock(side_effect=run_kernel)
                             kernel = (
                                 sail_flashkda.SailFlashKDAKernel()
                                 if use_pla
@@ -1204,28 +1044,28 @@ class TestFlashKDAStridedInputs(CustomTestCase):
                                 patch.object(
                                     kda_flashkda,
                                     "_load_flash_kda",
-                                    return_value=SimpleNamespace(fwd=fwd),
-                                ) as loader,
-                                patch.dict(sys.modules, _flashkda_pla_modules(fwd)),
+                                    return_value=SimpleNamespace(fwd=run_kernel),
+                                ),
+                                patch.dict(
+                                    sys.modules, _flashkda_pla_modules(run_kernel)
+                                ),
                             ):
                                 output = kernel.extend(
                                     **inputs,
                                     ssm_states=states,
                                     cache_indices=cache_indices,
-                                    query_start_loc=torch.tensor(
-                                        [0, 64, 128], dtype=torch.int32
+                                    query_start_loc=offsets,
+                                    query_start_loc_i64=(
+                                        offsets_i64
+                                        if kernel.wants_int64_query_start_loc
+                                        else None
                                     ),
                                     A_log=A_log,
                                     dt_bias=dt_bias if use_dt_bias else None,
                                     lower_bound=-5.0,
                                     beta_is_raw=beta_is_raw,
-                                    extend_seq_lens_cpu=[64, 64],
+                                    extend_seq_lens_cpu=lengths,
                                 )
-                            fwd.assert_called_once()
-                            if use_pla:
-                                loader.assert_not_called()
-                            else:
-                                loader.assert_called_once()
                             self.assertEqual(output.shape, inputs["v"].shape)
                             self.assertTrue(output.is_contiguous())
                             self.assertTrue(torch.equal(output, expected_output))

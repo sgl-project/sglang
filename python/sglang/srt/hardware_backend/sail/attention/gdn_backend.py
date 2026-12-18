@@ -13,6 +13,7 @@ from typing import Optional
 import torch
 
 from sglang.srt.hardware_backend.sail.attention.gdn_triton import SailTritonGDNKernel
+from sglang.srt.hardware_backend.sail.kernels.gdn import PLAGDNPrefillMetadata
 from sglang.srt.hardware_backend.sail.kernels.gdn_replayssm import (
     SailGDNReplaySSMDispatcher,
 )
@@ -32,7 +33,6 @@ class SailGDNKernelDispatcher(GDNKernelDispatcher):
         decode_backend: LinearAttnKernelBackend,
         prefill_backend: LinearAttnKernelBackend,
         verify_backend: Optional[LinearAttnKernelBackend] = None,
-        *,
         round_beta_to_input_dtype: bool = False,
         ssm_state_dtype: Optional[torch.dtype] = None,
     ):
@@ -55,16 +55,20 @@ class SailGDNKernelDispatcher(GDNKernelDispatcher):
             if isinstance(getattr(self, slot), TritonGDNKernel):
                 setattr(self, slot, sail_triton)
 
+        self.packed_prefill = (
+            sail_triton.packed_prefill if self.extend_kernel is sail_triton else None
+        )
+
 
 class SailGDNAttnBackend(GDNAttnBackend):
     """GDNAttnBackend whose Triton kernel slots run on the PLA operators."""
 
     _kernel_dispatcher_cls = SailGDNKernelDispatcher
-    replayssm_dispatcher = SailGDNReplaySSMDispatcher
     _packed_prefill = None
 
     def _create_kernel_dispatcher(self, backends):
         dispatcher = super()._create_kernel_dispatcher(backends)
+        self.replayssm_dispatcher = SailGDNReplaySSMDispatcher.create()
         self._packed_prefill = dispatcher.packed_prefill
         return dispatcher
 
@@ -87,6 +91,13 @@ class SailGDNAttnBackend(GDNAttnBackend):
             and layer.num_q_heads == layer.num_k_heads
             and layer.head_q_dim == layer.head_k_dim == layer.head_v_dim == 128
         ):
+            # The shared backend resets kernel_prefill_metadata every forward.
+            if self.kernel_prefill_metadata is None:
+                self.kernel_prefill_metadata = PLAGDNPrefillMetadata(
+                    seq_lens_cpu=forward_batch.extend_seq_lens_cpu,
+                    query_start_loc=query_start_loc,
+                    num_tokens=mixed_qkv.shape[0],
+                )
             result = packed_prefill(
                 mixed_qkv,
                 a,
@@ -98,18 +109,14 @@ class SailGDNAttnBackend(GDNAttnBackend):
                 ssm_states=ssm_states,
                 cache_indices=cache_indices,
                 query_start_loc=query_start_loc,
-                seq_lens_cpu=forward_batch.extend_seq_lens_cpu,
+                prefill_metadata=self.kernel_prefill_metadata,
                 num_state_checkpoints=metadata.num_state_checkpoints,
                 needs_track_state=(
                     metadata.has_mamba_track_mask
                     and metadata.track_ssm_h_src is not None
                     and metadata.track_ssm_h_src.numel() > 0
                 ),
-                **(
-                    {"out": kwargs["linear_attn_output"]}
-                    if kwargs.get("linear_attn_output") is not None
-                    else {}
-                ),
+                out=kwargs.get("linear_attn_output"),
             )
             if result is not None:
                 return (*result, None)

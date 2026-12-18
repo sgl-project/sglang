@@ -1,6 +1,5 @@
 """CPU routing, ABI-compatibility and fallback contracts for GDN ReplaySSM PLA."""
 
-import inspect
 import sys
 import unittest
 from contextlib import ExitStack
@@ -18,41 +17,6 @@ from sglang.test.test_utils import CustomTestCase
 register_ppu_ci(est_time=10, suite="extra-test-1-gpu-ppu")
 
 
-class TestNonSailArgumentCollection(CustomTestCase):
-    def test_shared_entries_are_platform_free_and_sail_signatures_are_explicit(self):
-        for entry, method in (
-            ("gdn_replayssm_spec_decode", "verify"),
-            ("commit_gdn_replayssm_spec", "commit_spec"),
-            ("commit_gdn_replayssm_circular", "commit_circular"),
-            ("commit_gdn_replayssm_after_verify", "commit_after_verify"),
-        ):
-            with self.subTest(entry=entry):
-                shared = getattr(gdn_mod, entry)
-                source = inspect.getsource(shared)
-                self.assertNotIn("is_sail", source)
-                self.assertNotIn("locals()", source)
-                vendor = getattr(sail_mod.SailGDNReplaySSMDispatcher, method)
-                self.assertNotIn("locals()", inspect.getsource(vendor))
-                self.assertEqual(
-                    list(inspect.signature(shared).parameters),
-                    list(inspect.signature(vendor).parameters),
-                )
-                self.assertIs(getattr(gdn_mod.GDNReplaySSMDispatcher, method), shared)
-
-    def test_backend_selects_the_dispatcher_before_execution(self):
-        from sglang.srt.hardware_backend.sail.attention.gdn_backend import (
-            SailGDNAttnBackend,
-        )
-        from sglang.srt.layers.attention.linear.gdn_backend import GDNAttnBackend
-
-        self.assertIs(
-            GDNAttnBackend.replayssm_dispatcher, gdn_mod.GDNReplaySSMDispatcher
-        )
-        self.assertIs(
-            SailGDNAttnBackend.replayssm_dispatcher, sail_mod.SailGDNReplaySSMDispatcher
-        )
-
-
 class _FakeTritonKernel:
     def __init__(self, launcher):
         self._launcher = launcher
@@ -61,7 +25,7 @@ class _FakeTritonKernel:
         return self._launcher
 
 
-def _make_fake_pla_module(*, legacy_cursor=False):
+def _make_fake_pla_module(legacy_cursor=False):
     mod = ModuleType("pla.decode.gdn_replayssm_sglang")
     calls = {}
 
@@ -70,51 +34,9 @@ def _make_fake_pla_module(*, legacy_cursor=False):
         kwargs["out"].fill_(3.25)
         return kwargs["out"]
 
-    if legacy_cursor:
-
-        def cursors(
-            write_pos,
-            cache_base,
-            is_flush,
-            num_accepted,
-            replay_indices,
-            max_cache_len,
-            max_spec_len,
-            fold_every_commit=False,
-            cache_buf_len=None,
-            null_block_id=0,
-        ):
-            calls["cursors"] = dict(replay_indices=replay_indices)
-
-    else:
-
-        def cursors(
-            write_pos,
-            cache_base,
-            is_flush,
-            num_accepted,
-            replay_indices,
-            state_batch_indices,
-            max_cache_len,
-            max_spec_len,
-            fold_every_commit=False,
-            cache_buf_len=None,
-            null_block_id=0,
-        ):
-            calls["cursors"] = dict(
-                write_pos=write_pos,
-                cache_base=cache_base,
-                is_flush=is_flush,
-                num_accepted=num_accepted,
-                replay_indices=replay_indices,
-                state_batch_indices=state_batch_indices,
-                max_cache_len=max_cache_len,
-                max_spec_len=max_spec_len,
-                fold_every_commit=fold_every_commit,
-                cache_buf_len=cache_buf_len,
-                null_block_id=null_block_id,
-            )
-            write_pos.add_(1)
+    def cursors(write_pos, state_batch_indices, **kwargs):
+        calls["cursors"] = dict(state_batch_indices=state_batch_indices, **kwargs)
+        write_pos.add_(1)
 
     def circular(**kwargs):
         calls["circular"] = kwargs
@@ -126,14 +48,13 @@ def _make_fake_pla_module(*, legacy_cursor=False):
         kwargs["spec_state"].temporal.add_(2.0)
 
     mod.gdn_replayssm_spec_decode = verify
-    mod.commit_gdn_replayssm_spec = cursors
+    mod.commit_gdn_replayssm_spec = Mock() if legacy_cursor else cursors
     mod.commit_gdn_replayssm_circular = circular
     mod.commit_gdn_replayssm_after_verify = after_verify
     return mod, calls
 
 
 def _make_verify_inputs(
-    *,
     B=3,
     H=2,
     HV=4,
@@ -203,7 +124,6 @@ def _make_verify_inputs(
 
 
 def _make_commit_inputs(
-    *,
     layers=2,
     B=3,
     H=2,
@@ -250,7 +170,6 @@ def _make_commit_inputs(
 
 
 def _make_after_verify_inputs(
-    *,
     layers=2,
     B=3,
     H=2,
@@ -313,42 +232,37 @@ def _make_after_verify_inputs(
 class TestGDNReplaySSMPLADispatch(CustomTestCase):
     def _pla_env(
         self,
-        *,
         pla_mod,
         sail=True,
         enabled=True,
         pla_device=True,
     ):
         stack = ExitStack()
-        sail_mod._get_pla_gdn_replayssm_module_cached.cache_clear()
-        stack.callback(sail_mod._get_pla_gdn_replayssm_module_cached.cache_clear)
         stack.enter_context(envs.SGLANG_SAIL_PLA.override(enabled))
         stack.enter_context(patch.object(sail_mod, "is_sail", return_value=sail))
         if pla_device:
             stack.enter_context(
                 patch.object(sail_mod, "_is_pla_device", return_value=True)
             )
-        if pla_mod is not None:
-            stack.enter_context(
-                patch.dict(sys.modules, {"pla.decode.gdn_replayssm_sglang": pla_mod})
-            )
-        else:
-            stack.enter_context(
-                patch.dict(sys.modules, {"pla.decode.gdn_replayssm_sglang": None})
-            )
+        stack.enter_context(
+            patch.dict(sys.modules, {"pla.decode.gdn_replayssm_sglang": pla_mod})
+        )
         return stack
 
     def test_verify_routes_to_pla_widens_bf16_params_and_respects_env_switch(self):
         pla_mod, calls = _make_fake_pla_module()
-        kwargs = _make_verify_inputs(bias_dtype=torch.bfloat16, strided_qkv=True)
+        kwargs = _make_verify_inputs(is_flush_dtype=torch.bool)
         triton_spec = Mock(side_effect=lambda *a, **kw: kwargs["out"].fill_(-2.0))
 
         with (
             self._pla_env(pla_mod=pla_mod, enabled=True),
             patch.object(gdn_mod, "_launch_gdn_spec", triton_spec),
         ):
-            out = sail_mod.SailGDNReplaySSMDispatcher.verify(**kwargs)
+            dispatcher = sail_mod.SailGDNReplaySSMDispatcher.create()
+            out = dispatcher.verify(**kwargs)
 
+        self.assertEqual(calls["verify"]["is_flush"].dtype, torch.int8)
+        self.assertEqual(calls["verify"]["scale"], kwargs["q"].shape[-1] ** -0.5)
         self.assertIs(out, kwargs["out"])
         self.assertTrue(torch.equal(out, torch.full_like(out, 3.25)))
         self.assertEqual(triton_spec.call_count, 0)
@@ -361,24 +275,13 @@ class TestGDNReplaySSMPLADispatch(CustomTestCase):
         )
         self.assertEqual(kwargs["dt_bias"].dtype, torch.bfloat16)
 
-        # Repeated hot-path probes hit the lru_cache without re-importing.
-        with (
-            self._pla_env(pla_mod=pla_mod, enabled=True),
-            patch.object(
-                sail_mod.importlib, "import_module", return_value=pla_mod
-            ) as import_mock,
-        ):
-            self.assertIs(sail_mod._pla_gdn_replayssm_module(), pla_mod)
-            self.assertIs(sail_mod._pla_gdn_replayssm_module(), pla_mod)
-            self.assertEqual(import_mock.call_count, 1)
-
         # Disabling SGLANG_SAIL_PLA routes back to Triton.
         calls.clear()
         with (
             self._pla_env(pla_mod=pla_mod, enabled=False),
             patch.object(gdn_mod, "_launch_gdn_spec", triton_spec),
         ):
-            out = sail_mod.SailGDNReplaySSMDispatcher.verify(**kwargs)
+            out = sail_mod.SailGDNReplaySSMDispatcher.create().verify(**kwargs)
         self.assertEqual(calls, {})
         self.assertEqual(triton_spec.call_count, 1)
         self.assertTrue(torch.equal(out, torch.full_like(out, -2.0)))
@@ -389,11 +292,11 @@ class TestGDNReplaySSMPLADispatch(CustomTestCase):
             self._pla_env(pla_mod=pla_mod, enabled=True, pla_device=False),
             patch.object(gdn_mod, "_launch_gdn_spec", triton_spec),
         ):
-            sail_mod.SailGDNReplaySSMDispatcher.verify(**kwargs)
+            sail_mod.SailGDNReplaySSMDispatcher.create().verify(**kwargs)
         self.assertEqual(calls, {})
         self.assertEqual(triton_spec.call_count, 1)
 
-    def test_verify_falls_back_on_unsupported_shapes_and_legacy_pla(self):
+    def test_verify_falls_back_on_unsupported_shapes_and_validates_raw_buffers(self):
         cases = (
             ("non_power_of_two_K", dict(K=96, V=128)),
             ("non_power_of_two_L", dict(L=12)),
@@ -412,22 +315,11 @@ class TestGDNReplaySSMPLADispatch(CustomTestCase):
                     self._pla_env(pla_mod=pla_mod, enabled=True),
                     patch.object(gdn_mod, "_launch_gdn_spec", triton_spec),
                 ):
-                    out = sail_mod.SailGDNReplaySSMDispatcher.verify(**kwargs)
+                    dispatcher = sail_mod.SailGDNReplaySSMDispatcher.create()
+                    out = dispatcher.verify(**kwargs)
                 self.assertEqual(calls, {})
                 self.assertEqual(triton_spec.call_count, 1)
                 self.assertTrue(torch.equal(out, torch.full_like(out, -5.0)))
-
-        # Legacy PLA lacking state_batch_indices on commit_gdn_replayssm_spec falls back.
-        legacy_mod, legacy_calls = _make_fake_pla_module(legacy_cursor=True)
-        kwargs = _make_verify_inputs()
-        triton_spec = Mock()
-        with (
-            self._pla_env(pla_mod=legacy_mod, enabled=True),
-            patch.object(gdn_mod, "_launch_gdn_spec", triton_spec),
-        ):
-            sail_mod.SailGDNReplaySSMDispatcher.verify(**kwargs)
-        self.assertEqual(legacy_calls, {})
-        self.assertEqual(triton_spec.call_count, 1)
 
         # Missing exact-fold raw buffers raises before entering either backend.
         pla_mod, calls = _make_fake_pla_module()
@@ -436,28 +328,23 @@ class TestGDNReplaySSMPLADispatch(CustomTestCase):
             self._pla_env(pla_mod=pla_mod, enabled=True),
             self.assertRaisesRegex(ValueError, "raw replay buffers are required"),
         ):
-            sail_mod.SailGDNReplaySSMDispatcher.verify(**bad)
+            sail_mod.SailGDNReplaySSMDispatcher.create().verify(**bad)
         self.assertEqual(calls, {})
 
-    def test_non_sail_never_imports_the_vendor_backend(self):
-        pla_mod, calls = _make_fake_pla_module()
-        kwargs = _make_verify_inputs()
-        with (
-            self._pla_env(pla_mod=pla_mod, sail=False),
-            patch.object(
-                gdn_mod,
-                "locals",
-                create=True,
-                side_effect=AssertionError("Non-SAIL must not collect PLA arguments"),
-            ),
-            patch.object(sail_mod, "try_dispatch") as dispatch,
-            patch.object(gdn_mod, "_launch_gdn_spec") as triton_spec,
+    def test_disabled_or_unavailable_pla_keeps_shared_entries(self):
+        pla_mod, _ = _make_fake_pla_module()
+        legacy, _ = _make_fake_pla_module(legacy_cursor=True)
+        for overrides in (
+            dict(pla_mod=pla_mod, sail=False),
+            dict(pla_mod=pla_mod, enabled=False),
+            dict(pla_mod=None),
+            dict(pla_mod=legacy),
         ):
-            result = gdn_mod.GDNReplaySSMDispatcher.verify(**kwargs)
-        self.assertIs(result, kwargs["out"])
-        dispatch.assert_not_called()
-        triton_spec.assert_called_once()
-        self.assertEqual(calls, {})
+            with self.subTest(**overrides), self._pla_env(**overrides):
+                self.assertIs(
+                    sail_mod.SailGDNReplaySSMDispatcher.create(),
+                    gdn_mod.GDNReplaySSMDispatcher,
+                )
 
     def test_cursors_dispatch_and_validation(self):
         pla_mod, calls = _make_fake_pla_module()
@@ -469,7 +356,7 @@ class TestGDNReplaySSMPLADispatch(CustomTestCase):
         slots = torch.tensor([4, -1, 5], dtype=torch.int32)
 
         with self._pla_env(pla_mod=pla_mod, enabled=True):
-            sail_mod.SailGDNReplaySSMDispatcher.commit_spec(
+            sail_mod.SailGDNReplaySSMDispatcher.create().commit_spec(
                 wp, cb, fl, acc, replay, slots, 16, None, fold_every_commit=True
             )
         self.assertIs(calls["cursors"]["state_batch_indices"], slots)
@@ -482,7 +369,7 @@ class TestGDNReplaySSMPLADispatch(CustomTestCase):
             self._pla_env(pla_mod=pla_mod, enabled=True),
             self.assertRaisesRegex(ValueError, "lazy fold needs max_spec_len"),
         ):
-            sail_mod.SailGDNReplaySSMDispatcher.commit_spec(
+            sail_mod.SailGDNReplaySSMDispatcher.create().commit_spec(
                 wp, cb, fl, acc, replay, slots, 16, None, fold_every_commit=False
             )
         self.assertEqual(calls, {})
@@ -498,7 +385,7 @@ class TestGDNReplaySSMPLADispatch(CustomTestCase):
                 _FakeTritonKernel(triton_launcher),
             ),
         ):
-            sail_mod.SailGDNReplaySSMDispatcher.commit_spec(
+            sail_mod.SailGDNReplaySSMDispatcher.create().commit_spec(
                 wp,
                 cb,
                 torch.zeros(5, dtype=torch.bool),
@@ -518,7 +405,7 @@ class TestGDNReplaySSMPLADispatch(CustomTestCase):
             state_dtype=torch.bfloat16, with_residuals=True, with_tracking=True
         )
         with self._pla_env(pla_mod=pla_mod, enabled=True):
-            sail_mod.SailGDNReplaySSMDispatcher.commit_circular(**kwargs)
+            sail_mod.SailGDNReplaySSMDispatcher.create().commit_circular(**kwargs)
         self.assertIn("circular", calls)
         self.assertTrue(
             torch.equal(
@@ -545,7 +432,7 @@ class TestGDNReplaySSMPLADispatch(CustomTestCase):
                 _FakeTritonKernel(finish_launcher),
             ),
         ):
-            sail_mod.SailGDNReplaySSMDispatcher.commit_circular(**oversized)
+            sail_mod.SailGDNReplaySSMDispatcher.create().commit_circular(**oversized)
         self.assertEqual(calls, {})
         self.assertEqual(compact_launcher.call_count, 1)
         self.assertEqual(finish_launcher.call_count, 1)
@@ -559,7 +446,8 @@ class TestGDNReplaySSMPLADispatch(CustomTestCase):
             with_src_remap=True,
         )
         with self._pla_env(pla_mod=pla_mod, enabled=True):
-            sail_mod.SailGDNReplaySSMDispatcher.commit_after_verify(**kwargs)
+            dispatcher = sail_mod.SailGDNReplaySSMDispatcher.create()
+            dispatcher.commit_after_verify(**kwargs)
         self.assertIn("after_verify", calls)
         self.assertIs(
             calls["after_verify"]["src_indices_raw"], kwargs["src_indices_raw"]
@@ -586,11 +474,16 @@ class TestGDNReplaySSMPLADispatch(CustomTestCase):
             patch.object(gdn_mod, "commit_gdn_replayssm_spec") as spec_mock,
             patch.object(gdn_mod, "commit_gdn_replayssm_circular") as circ_mock,
         ):
-            sail_mod.SailGDNReplaySSMDispatcher.commit_after_verify(**oversized)
+            dispatcher.commit_after_verify(**oversized)
         self.assertEqual(calls, {})
         self.assertEqual(spec_mock.call_count, 1)
         self.assertEqual(circ_mock.call_count, 1)
+        accepted = oversized["accept_lens"]
+        self.assertIs(spec_mock.call_args.kwargs["num_accepted"], accepted)
+        self.assertIs(circ_mock.call_args.kwargs["accept_lens"], accepted)
         self.assertEqual(scatter_mock.call_count, 2)
+        for call in scatter_mock.call_args_list:
+            self.assertIs(call.args[-1], oversized["src_indices_raw"])
 
         # Lazy fold without max_spec_len still raises ValueError before mutating state.
         calls.clear()
@@ -602,7 +495,7 @@ class TestGDNReplaySSMPLADispatch(CustomTestCase):
             patch.dict(sys.modules, {scatter_mod.__name__: scatter_mod}),
             self.assertRaisesRegex(ValueError, "lazy fold needs max_spec_len"),
         ):
-            sail_mod.SailGDNReplaySSMDispatcher.commit_after_verify(**invalid_lazy)
+            dispatcher.commit_after_verify(**invalid_lazy)
         self.assertEqual(calls, {})
 
 

@@ -74,8 +74,6 @@ def fused_decode_covered(
     PLA shares the community kernel's layout and dtype contract (fp32 state
     pool, bf16 inputs, int32 indices); only the head instantiations differ.
     """
-    if not pla_enabled():
-        return False
     return kda_fused_decode.covered(
         mixed_qkv,
         a,
@@ -252,11 +250,13 @@ def packed_decode(
     """Packed GDN decode on PLA; returns ``(out, final_state)``."""
     _, fused_packed = _load_decode()
 
+    # PLA dispatches on A_log's own dtype. Use the live FP32 weight so reloads
+    # are visible without a per-token cast or a separate graph buffer.
     out = fused_packed(
         mixed_qkv,
         a,
         b,
-        A_log.to(mixed_qkv.dtype),
+        A_log.contiguous(),
         dt_bias.to(mixed_qkv.dtype),
         PLA_SOFT_BETA,
         PLA_SOFT_THRESHOLD,
@@ -313,7 +313,6 @@ def prefill(
 
 
 def decode_mtp(
-    *,
     layer,
     mixed_qkv: torch.Tensor,
     a: torch.Tensor,
@@ -417,7 +416,6 @@ def bind_fused_decode_weight(layer) -> None:
 
 
 def commit_after_verify(
-    *,
     spec_state,  # MambaPool.SpeculativeState (all layers)
     state_batch_indices: torch.Tensor,
     accept_lens: torch.Tensor,

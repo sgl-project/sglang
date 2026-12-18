@@ -570,7 +570,6 @@ class KDAAttnBackend(MambaAttnBackendBase):
 
     @staticmethod
     def commit_replayssm_after_verify(
-        *,
         spec_state,
         state_batch_indices,
         accept_lens,
@@ -1338,7 +1337,6 @@ class KDAAttnBackend(MambaAttnBackendBase):
 
     def _run_fused_decode(
         self,
-        *,
         mixed_qkv: torch.Tensor,
         a: torch.Tensor,
         b: torch.Tensor,

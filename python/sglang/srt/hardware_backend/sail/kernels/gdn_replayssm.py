@@ -34,7 +34,6 @@ def _is_power_of_two(value: int) -> bool:
     return value > 0 and (value & (value - 1)) == 0
 
 
-@functools.lru_cache(maxsize=16)
 def _cursor_accepts_state_batch_indices(fn) -> bool:
     try:
         return "state_batch_indices" in inspect.signature(fn).parameters
@@ -42,9 +41,8 @@ def _cursor_accepts_state_batch_indices(fn) -> bool:
         return False
 
 
-@functools.lru_cache(maxsize=4)
-def _get_pla_gdn_replayssm_module_cached(is_sail_device: bool, use_pla: bool):
-    if not (is_sail_device and use_pla):
+def _pla_gdn_replayssm_module():
+    if not (is_sail() and envs.SGLANG_SAIL_PLA.get()):
         return None
     try:
         mod = importlib.import_module("pla.decode.gdn_replayssm_sglang")
@@ -63,10 +61,6 @@ def _get_pla_gdn_replayssm_module_cached(is_sail_device: bool, use_pla: bool):
         )
         return None
     return mod
-
-
-def _pla_gdn_replayssm_module():
-    return _get_pla_gdn_replayssm_module_cached(is_sail(), envs.SGLANG_SAIL_PLA.get())
 
 
 def _verify_supported(args: dict) -> bool:
@@ -118,7 +112,7 @@ def _cursor_supported(args: dict) -> bool:
     )
 
 
-def _commit_supported(args: dict, *, after_verify: bool) -> bool:
+def _commit_supported(args: dict, after_verify: bool) -> bool:
     if after_verify:
         state = args["spec_state"].temporal
         ring = args["spec_state"].replayssm_d
@@ -150,239 +144,72 @@ def _commit_supported(args: dict, *, after_verify: bool) -> bool:
     return supported
 
 
-def try_dispatch(entry: str, args: dict) -> bool:
-    """Execute an eligible PLA entry, else leave its inputs for Triton.
+def _bind_entry(shared_fn, pla_fn, supported):
+    """Use the shared signature, including defaults, as the vendor ABI."""
+    signature = inspect.signature(shared_fn)
+    entry = shared_fn.__name__
+    verify = shared_fn is shared.gdn_replayssm_spec_decode
 
-    The backend dispatcher supplies an explicit mapping of the public parameters.
-    A handled commit returns True even though the vendor function returns None.
-    """
-    mod = _pla_gdn_replayssm_module()
-    if mod is None:
-        return False
-    if entry == "gdn_replayssm_spec_decode":
-        supported = _verify_supported(args)
-    elif entry == "commit_gdn_replayssm_spec":
-        supported = _cursor_supported(args)
-    elif entry == "commit_gdn_replayssm_circular":
-        supported = _commit_supported(args, after_verify=False)
-    elif entry == "commit_gdn_replayssm_after_verify":
-        supported = _commit_supported(args, after_verify=True)
-    else:
-        raise ValueError(f"Unknown GDN ReplaySSM PLA entry: {entry}")
-    if not supported:
-        print_info_once(
-            f"PPU PLA does not support this {entry} config; using the Triton kernel."
-        )
-        return False
-    if entry == "gdn_replayssm_spec_decode":
-        # Widen at the C++ ABI boundary without changing stored model weights.
-        for name in ("A_log", "dt_bias"):
-            if args[name].dtype != torch.float32:
-                args[name] = args[name].to(torch.float32)
-    print_info_once(f"USE PPU SAIL CUDA PLA kernel: {entry}")
-    getattr(mod, entry)(**args)
-    return True
+    @functools.wraps(shared_fn)
+    def dispatch(*args, **kwargs):
+        bound = signature.bind(*args, **kwargs)
+        bound.apply_defaults()
+        params = bound.arguments
+        if not supported(params):
+            print_info_once(
+                f"Unsupported PPU PLA {entry} config, using the Triton kernel."
+            )
+            return shared_fn(*args, **kwargs)
+
+        if verify:
+            # Shape fallbacks above retain the shared kernel's own normalization.
+            params["scale"], params["is_flush"] = shared.prepare_gdn_replayssm_verify(
+                scale=params["scale"],
+                checkpoint_state=params["checkpoint_state"],
+                is_flush=params["is_flush"],
+                launch_mode=params["launch_mode"],
+                rawv_cache=params["rawv_cache"],
+                rawk_cache=params["rawk_cache"],
+                beta_cache=params["beta_cache"],
+            )
+            for name in ("A_log", "dt_bias"):
+                params[name] = params[name].float()
+        print_info_once(f"USE PPU SAIL CUDA PLA kernel: {entry}")
+        pla_fn(**params)
+        if verify:
+            return params["out"]
+
+    return dispatch
 
 
 class SailGDNReplaySSMDispatcher(shared.GDNReplaySSMDispatcher):
-    """Explicit PLA calls and shared fallbacks selected by the SAIL backend."""
+    """Bind PLA entries once, with shape-dependent fallback to shared kernels."""
 
-    @staticmethod
-    def verify(
-        q,
-        k,
-        v,
-        a,
-        b,
-        A_log,
-        dt_bias,
-        checkpoint_state,
-        d_cache,
-        k_cache,
-        g_cache,
-        rawv_cache,
-        rawk_cache,
-        beta_cache,
-        out,
-        query_start_loc,
-        ssm_state_indices,
-        replay_indices,
-        write_pos,
-        cache_base,
-        is_flush,
-        max_cache_len,
-        max_spec_len,
-        scale=None,
-        use_qk_l2norm_in_kernel=True,
-        null_block_id=0,
-        block_v=64,
-        num_warps=1,
-        num_stages=2,
-        nk=2,
-        bs_min=4,
-        block_v_flush=64,
-        num_warps_flush=1,
-        num_stages_flush=2,
-        nk_flush=2,
-        launch_mode="both",
-        dot_precision="tf32" if shared.is_tf32_supported else "ieee",
-    ):
-        scale, is_flush = shared.prepare_gdn_replayssm_verify(
-            scale,
-            checkpoint_state,
-            is_flush,
-            launch_mode,
-            rawv_cache,
-            rawk_cache,
-            beta_cache,
-        )
-        args = dict(
-            q=q,
-            k=k,
-            v=v,
-            a=a,
-            b=b,
-            A_log=A_log,
-            dt_bias=dt_bias,
-            checkpoint_state=checkpoint_state,
-            d_cache=d_cache,
-            k_cache=k_cache,
-            g_cache=g_cache,
-            rawv_cache=rawv_cache,
-            rawk_cache=rawk_cache,
-            beta_cache=beta_cache,
-            out=out,
-            query_start_loc=query_start_loc,
-            ssm_state_indices=ssm_state_indices,
-            replay_indices=replay_indices,
-            write_pos=write_pos,
-            cache_base=cache_base,
-            is_flush=is_flush,
-            max_cache_len=max_cache_len,
-            max_spec_len=max_spec_len,
-            scale=scale,
-            use_qk_l2norm_in_kernel=use_qk_l2norm_in_kernel,
-            null_block_id=null_block_id,
-            block_v=block_v,
-            num_warps=num_warps,
-            num_stages=num_stages,
-            nk=nk,
-            bs_min=bs_min,
-            block_v_flush=block_v_flush,
-            num_warps_flush=num_warps_flush,
-            num_stages_flush=num_stages_flush,
-            nk_flush=nk_flush,
-            launch_mode=launch_mode,
-            dot_precision=dot_precision,
-        )
-        if try_dispatch("gdn_replayssm_spec_decode", args):
-            return out
-        return shared.gdn_replayssm_spec_decode(**args)
+    @classmethod
+    def create(cls):
+        mod = _pla_gdn_replayssm_module()
+        if mod is None:
+            return shared.GDNReplaySSMDispatcher
+        return cls(mod)
 
-    @staticmethod
-    def commit_spec(
-        write_pos,
-        cache_base,
-        is_flush,
-        num_accepted,
-        replay_indices,
-        state_batch_indices,
-        max_cache_len,
-        max_spec_len,
-        fold_every_commit=False,
-        cache_buf_len=None,
-        null_block_id=0,
-    ):
-        if max_spec_len is None and not fold_every_commit:
-            raise ValueError("the lazy fold needs max_spec_len for its early flush")
-        args = dict(
-            write_pos=write_pos,
-            cache_base=cache_base,
-            is_flush=is_flush,
-            num_accepted=num_accepted,
-            replay_indices=replay_indices,
-            state_batch_indices=state_batch_indices,
-            max_cache_len=max_cache_len,
-            max_spec_len=max_spec_len,
-            fold_every_commit=fold_every_commit,
-            cache_buf_len=cache_buf_len,
-            null_block_id=null_block_id,
+    def __init__(self, mod):
+        self.verify = _bind_entry(
+            shared.gdn_replayssm_spec_decode,
+            mod.gdn_replayssm_spec_decode,
+            _verify_supported,
         )
-        if not try_dispatch("commit_gdn_replayssm_spec", args):
-            shared.commit_gdn_replayssm_spec(**args)
-
-    @staticmethod
-    def commit_circular(
-        *,
-        checkpoint_state,
-        d_cache,
-        k_cache,
-        g_cache,
-        d_residual_cache,
-        k_residual_cache,
-        state_batch_indices,
-        replay_indices,
-        write_pos,
-        cache_base,
-        is_flush,
-        accept_lens,
-        mamba_track_indices=None,
-        mamba_steps_to_track=None,
-        null_block_id=-1,
-    ):
-        args = dict(
-            checkpoint_state=checkpoint_state,
-            d_cache=d_cache,
-            k_cache=k_cache,
-            g_cache=g_cache,
-            d_residual_cache=d_residual_cache,
-            k_residual_cache=k_residual_cache,
-            state_batch_indices=state_batch_indices,
-            replay_indices=replay_indices,
-            write_pos=write_pos,
-            cache_base=cache_base,
-            is_flush=is_flush,
-            accept_lens=accept_lens,
-            mamba_track_indices=mamba_track_indices,
-            mamba_steps_to_track=mamba_steps_to_track,
-            null_block_id=null_block_id,
+        self.commit_spec = _bind_entry(
+            shared.commit_gdn_replayssm_spec,
+            mod.commit_gdn_replayssm_spec,
+            _cursor_supported,
         )
-        if not try_dispatch("commit_gdn_replayssm_circular", args):
-            shared.commit_gdn_replayssm_circular(**args)
-
-    @staticmethod
-    def commit_after_verify(
-        *,
-        spec_state,
-        write_pos,
-        cache_base,
-        is_flush,
-        state_batch_indices,
-        replay_indices,
-        accept_lens,
-        last_correct_step_indices,
-        fold_every_commit,
-        max_spec_len=None,
-        mamba_track_indices=None,
-        mamba_steps_to_track=None,
-        src_indices_raw=None,
-        null_block_id=-1,
-    ):
-        args = dict(
-            spec_state=spec_state,
-            write_pos=write_pos,
-            cache_base=cache_base,
-            is_flush=is_flush,
-            state_batch_indices=state_batch_indices,
-            replay_indices=replay_indices,
-            accept_lens=accept_lens,
-            last_correct_step_indices=last_correct_step_indices,
-            fold_every_commit=fold_every_commit,
-            max_spec_len=max_spec_len,
-            mamba_track_indices=mamba_track_indices,
-            mamba_steps_to_track=mamba_steps_to_track,
-            src_indices_raw=src_indices_raw,
-            null_block_id=null_block_id,
+        self.commit_circular = _bind_entry(
+            shared.commit_gdn_replayssm_circular,
+            mod.commit_gdn_replayssm_circular,
+            functools.partial(_commit_supported, after_verify=False),
         )
-        if not try_dispatch("commit_gdn_replayssm_after_verify", args):
-            shared.commit_gdn_replayssm_after_verify(**args)
+        self.commit_after_verify = _bind_entry(
+            shared.commit_gdn_replayssm_after_verify,
+            mod.commit_gdn_replayssm_after_verify,
+            functools.partial(_commit_supported, after_verify=True),
+        )

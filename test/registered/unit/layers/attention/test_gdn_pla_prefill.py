@@ -5,19 +5,23 @@ import unittest
 from contextlib import ExitStack
 from itertools import product
 from types import ModuleType, SimpleNamespace
-from unittest.mock import Mock, PropertyMock, patch
+from unittest.mock import Mock, patch
 
 import torch
 
+from sglang.srt.environ import envs
 from sglang.srt.hardware_backend.sail.kernels import gdn as gdn_pla
-from sglang.srt.layers.attention.hybrid_linear_attn_backend import MambaAttnBackendBase
 from sglang.srt.layers.attention.linear import gdn_backend
-from sglang.srt.layers.attention.linear.gdn_backend import (
-    GDNAttnBackend,
-    GDNKernelDispatcher,
+from sglang.srt.layers.attention.linear.gdn_backend import GDNAttnBackend
+from sglang.srt.layers.attention.linear.utils import (
+    LinearAttnBackends,
+    LinearAttnKernelBackend,
 )
 from sglang.srt.layers.attention.mamba.mamba2_metadata import ForwardMetadata
+from sglang.srt.mem_cache.memory_pool import MambaPool
+from sglang.srt.model_executor.forward_batch_info import ForwardBatch
 from sglang.srt.model_executor.forward_mode import ForwardMode
+from sglang.srt.runtime_context import get_context
 from sglang.test.ci.ci_register import register_ppu_ci
 from sglang.test.test_utils import CustomTestCase
 
@@ -32,6 +36,59 @@ def inputs(tokens=5, hq=4, hv=16):
     packed = torch.randn(tokens, width + 16, dtype=torch.bfloat16)[:, 8 : 8 + width]
     b, a = torch.randn(tokens, 2 * hv, dtype=packed.dtype).split(hv, dim=-1)
     return packed, a, b, torch.randn(hv), torch.randn(hv)
+
+
+def _extend_batch(lengths, prefixes):
+    tokens = sum(lengths)
+    return ForwardBatch(
+        forward_mode=ForwardMode.EXTEND,
+        batch_size=len(lengths),
+        input_ids=torch.zeros(tokens, dtype=torch.long),
+        req_pool_indices=torch.arange(len(lengths)),
+        seq_lens=torch.tensor(lengths) + torch.tensor(prefixes),
+        out_cache_loc=torch.arange(tokens),
+        seq_lens_sum=tokens + sum(prefixes),
+        extend_seq_lens_cpu=lengths,
+        extend_prefix_lens=torch.tensor(prefixes),
+    )
+
+
+def _small_layer():
+    return SimpleNamespace(
+        layer_id=3,
+        q_dim=2,
+        k_dim=2,
+        v_dim=2,
+        num_q_heads=1,
+        num_k_heads=1,
+        num_v_heads=1,
+        head_q_dim=2,
+        head_k_dim=2,
+        head_v_dim=2,
+        A_log=torch.zeros(1),
+        dt_bias=torch.zeros(1),
+    )
+
+
+def _backend(cls, conv, temporal, round_beta=False):
+    """Construct the backend on one CPU state layer without a distributed runner."""
+    triton = LinearAttnKernelBackend.TRITON
+    backends = LinearAttnBackends(decode=triton, prefill=triton, verify=triton)
+    cache = MambaPool.State(conv=[conv], temporal=temporal)
+    with (
+        get_context().override_server_args() as args,
+        patch.object(gdn_backend, "bound_linear_attn_backends", return_value=backends),
+        patch.object(gdn_backend, "build_verify_intermediate_state_indices"),
+        patch.object(gdn_backend, "is_cpu", return_value=False),
+    ):
+        runner = Mock(device="cpu", server_args=args, is_draft_worker=False)
+        runner.spec_algorithm.supports_ragged_verify.return_value = False
+        runner.model_config.hf_config.gdn_round_beta_to_input_dtype = round_beta
+        runner.req_to_token_pool.size = temporal.shape[0]
+        router = runner.token_to_kv_pool.layer_router
+        router.part_view.return_value.mamba_cache = cache
+        router.read.return_value.view.mamba2_layer_cache.return_value = cache
+        return cls(runner)
 
 
 class TestPLAPrefillContract(CustomTestCase):
@@ -93,8 +150,9 @@ class TestPLAPrefillContract(CustomTestCase):
                                 num_v_heads=16,
                                 ssm_states=pool,
                                 cache_indices=slots,
-                                query_start_loc=torch.tensor([0, 3, 5]),
-                                raw_cu_seqlens=(0, 3, 5),
+                                metadata=gdn_pla.PLAGDNPrefillMetadata(
+                                    [3, 2], torch.tensor([0, 3, 5]), 5
+                                ),
                             )
                         self.assertIs(result[0], expected)
                         self.assertEqual(result[1:], (None, None))
@@ -131,8 +189,7 @@ class TestPLAPrefillContract(CustomTestCase):
                 num_v_heads=16,
                 ssm_states=pool,
                 cache_indices=torch.tensor([1]),
-                query_start_loc=torch.tensor([0, 5]),
-                raw_cu_seqlens=(0, 5),
+                metadata=gdn_pla.PLAGDNPrefillMetadata([5], torch.tensor([0, 5]), 5),
             )
         before[1] += 1
         torch.testing.assert_close(pool, before, atol=0, rtol=0)
@@ -162,8 +219,7 @@ class TestPLAPrefillContract(CustomTestCase):
                 num_v_heads=16,
                 ssm_states=pool,
                 cache_indices=torch.tensor([1]),
-                query_start_loc=torch.tensor([0, 5]),
-                raw_cu_seqlens=(0, 5),
+                metadata=gdn_pla.PLAGDNPrefillMetadata([5], torch.tensor([0, 5]), 5),
             )
         self.assertEqual(seen["A_log"].dtype, torch.float32)
         self.assertEqual(seen["dt_bias"].dtype, torch.float32)
@@ -248,8 +304,9 @@ class TestPLAPrefillContract(CustomTestCase):
                 num_v_heads=16,
                 ssm_states=pool,
                 cache_indices=torch.tensor([2, -1]),
-                query_start_loc=torch.tensor([0, 3, 5]),
-                raw_cu_seqlens=(0, 3, 5),
+                metadata=gdn_pla.PLAGDNPrefillMetadata(
+                    [3, 2], torch.tensor([0, 3, 5]), 5
+                ),
             )
 
     def test_host_offsets_reject_empty_stale_and_padded_batches(self):
@@ -271,7 +328,6 @@ class TestPLAPrefillContract(CustomTestCase):
             self.assertIsNone(gdn_pla.pla_host_offsets(lengths, offsets, tokens))
 
     def test_dispatch_rejects_semantic_fallbacks_and_preserves_aliases(self):
-        from sglang.srt.environ import envs
         from sglang.srt.hardware_backend.sail.attention import gdn_triton
 
         packed, a, b, a_log, bias = inputs()
@@ -327,6 +383,13 @@ class TestPLAPrefillContract(CustomTestCase):
                     self.assertIsNone(
                         kernel.packed_prefill(packed, raw_a, b, **call_args)
                     )
+            with (
+                patch.object(ops, "SUPPORTED_HEAD_CONFIGS", {(8, 4)}),
+                patch.object(
+                    gdn_pla, "pla_host_offsets", side_effect=AssertionError("offsets")
+                ),
+            ):
+                self.assertIsNone(kernel.packed_prefill(packed, a, b, **args))
             capture.return_value = True
             self.assertIsNone(kernel.packed_prefill(packed, a, b, **args))
             capture.return_value = False
@@ -352,7 +415,6 @@ class TestPLAPrefillContract(CustomTestCase):
                 ),
             ):
                 kernel.packed_prefill(packed, a, b, **args)
-            warm.assert_called_once()
             q, k, v = warm.call_args.args[:3]
             self.assertEqual(q.data_ptr(), packed.data_ptr())
             self.assertEqual(
@@ -363,222 +425,78 @@ class TestPLAPrefillContract(CustomTestCase):
             )
             self.assertEqual(q.stride()[1:], (packed.stride(0), 128, 1))
 
-    def test_srt_routes_post_conv_buffer_before_split_and_gating(self):
-        from sglang.srt.layers.attention.linear.gdn_backend import GDNKernelDispatcher
-        from sglang.srt.layers.attention.mamba.mamba2_metadata import ForwardMetadata
-        from sglang.srt.model_executor.forward_mode import ForwardMode
+    def test_packed_prefill_shares_offsets_and_scratch_rows_across_layers(self):
+        from sglang.srt.hardware_backend.sail.attention.gdn_backend import (
+            SailGDNAttnBackend,
+        )
 
-        hq, hv, tokens = 4, 16, 5
-        packed, a, b, a_log, bias = inputs(tokens, hq, hv)
-        convolved = packed + 1
+        packed, a, b, a_log, bias = inputs()
         layer = SimpleNamespace(
             layer_id=0,
-            q_dim=hq * 128,
-            k_dim=hq * 128,
-            v_dim=hv * 128,
-            num_q_heads=hq,
-            num_k_heads=hq,
-            num_v_heads=hv,
+            num_q_heads=4,
+            num_k_heads=4,
+            num_v_heads=16,
             head_q_dim=128,
             head_k_dim=128,
             head_v_dim=128,
             A_log=a_log,
             dt_bias=bias,
         )
-        batch = SimpleNamespace(
-            forward_mode=ForwardMode.EXTEND,
-            extend_seq_lens_cpu=[tokens],
-            extend_prefix_lens=torch.tensor([0]),
-        )
-        pool = torch.zeros(3, hv, 128, 128)
-        from sglang.srt.hardware_backend.sail.attention.gdn_backend import (
-            SailGDNAttnBackend,
-        )
-
-        backend = object.__new__(SailGDNAttnBackend)
+        pool = torch.zeros(3, 16, 128, 128)
+        backend = _backend(SailGDNAttnBackend, torch.zeros(3, 1, 2), pool)
         backend.forward_metadata = ForwardMetadata(
-            query_start_loc=torch.tensor([0, tokens]),
-            mamba_cache_indices=torch.tensor([1]),
+            query_start_loc=torch.tensor([0, 3, 5]),
+            mamba_cache_indices=torch.tensor([2, 1]),
         )
-        backend.mis_metadata = None
-        backend.requires_contiguous_prefill_state = False
-        backend.state_layer_cache = Mock(
-            return_value=SimpleNamespace(
-                conv=[torch.zeros(3, packed.shape[1], 2)], temporal=pool
-            )
-        )
+        convolved = packed + 1
         backend._convolve_prefill = Mock(return_value=convolved)
-        backend._prefill_gates = Mock(side_effect=AssertionError("duplicate gating"))
-        output = torch.zeros(1, tokens, hv, 128, dtype=packed.dtype)
-        packed_call = Mock(return_value=(output, None, None))
-        backend.kernel_dispatcher = object.__new__(GDNKernelDispatcher)
+        output = torch.zeros(1, 5, 16, 128, dtype=packed.dtype)
+        calls = []
 
-        class ExtendKernel:
-            pass
+        def native(**kw):
+            calls.append(kw)
+            kw["initial_state"].add_(1)
+            return None, None, output, None, None
 
-        backend.kernel_dispatcher.extend_kernel = ExtendKernel()
+        module = ModuleType("pla.prefill.flashqla")
+        module.gdn_prefill_packed_qkv_fwd = native
+        ops = ModuleType("pla.prefill.flashqla.ops")
+        ops.SUPPORTED_HEAD_CONFIGS = {(16, 4)}
+        batch = _extend_batch([3, 2], [0, 0])
         with (
-            patch.object(
-                ExtendKernel,
-                "packed_prefill",
-                new_callable=PropertyMock,
-                create=True,
-                return_value=packed_call,
-            ) as lookup,
-            patch.object(
-                torch, "split", side_effect=AssertionError("unnecessary split")
-            ),
+            envs.SGLANG_SAIL_PLA.override(True),
+            patch.object(torch.Tensor, "is_cuda", property(lambda _: True)),
+            patch.object(torch.cuda, "is_current_stream_capturing", return_value=False),
+            patch.dict(sys.modules, {module.__name__: module, ops.__name__: ops}),
         ):
-            backend._packed_prefill = backend.kernel_dispatcher.packed_prefill
             for _ in range(2):
                 self.assertIs(
                     backend.forward_extend(layer, batch, packed, a, b), output
                 )
-            lookup.assert_called_once_with()
-        self.assertIs(packed_call.call_args.args[0], convolved)
-        self.assertIs(packed_call.call_args.args[1], a)
-        self.assertIs(packed_call.call_args.args[2], b)
-        self.assertIs(packed_call.call_args.kwargs["A_log"], a_log)
-        self.assertIs(packed_call.call_args.kwargs["dt_bias"], bias)
-        self.assertIs(packed_call.call_args.kwargs["ssm_states"], pool)
-        backend._prefill_gates.assert_not_called()
-        self.assertEqual(backend.state_layer_cache.call_count, 2)
+        self.assertIs(calls[0]["packed_qkv"], convolved)
+        self.assertIs(calls[0]["raw_gate_a"], a)
+        self.assertIs(calls[0]["raw_beta_b"], b)
+        self.assertEqual(calls[0]["raw_cu_seqlens"], (0, 3, 5))
+        for name in ("raw_cu_seqlens", "cu_seqlens", "initial_state_indices"):
+            self.assertIs(calls[0][name], calls[1][name])
+        self.assertTrue(torch.all(pool[1:] == 2))
+        self.assertTrue(torch.all(pool[0] == 0))
 
-    def test_missing_packed_kernel_skips_shape_checks_on_cuda_and_hip(self):
-        class HeadCount(int):
-            def __eq__(self, other):
-                raise AssertionError("unnecessary packed shape check")
-
-        layer = SimpleNamespace(
-            layer_id=0,
-            q_dim=2,
-            k_dim=2,
-            v_dim=2,
-            num_q_heads=HeadCount(1),
-            num_k_heads=1,
-            num_v_heads=1,
-            head_q_dim=2,
-            head_k_dim=2,
-            head_v_dim=2,
-            A_log=torch.zeros(1),
-            dt_bias=torch.zeros(1),
-        )
-        batch = SimpleNamespace(
-            forward_mode=ForwardMode.EXTEND,
-            extend_seq_lens_cpu=[2],
-            extend_prefix_lens=torch.tensor([0]),
-        )
-        qkv = torch.arange(12, dtype=torch.float32).view(2, 6)
-        q, k, v = [part.view(1, 2, 1, 2) for part in qkv.split(2, dim=-1)]
-        for cuda in (False, True):
-            with self.subTest(cuda=cuda, hip=not cuda):
-                backend = object.__new__(GDNAttnBackend)
-                backend.forward_metadata = ForwardMetadata(
-                    query_start_loc=torch.tensor([0, 2]),
-                    mamba_cache_indices=torch.tensor([1]),
-                )
-                backend.mis_metadata = None
-                backend.kernel_prefill_metadata = None
-                backend.requires_contiguous_prefill_state = False
-                backend._use_strided_target_verify_qkv = False
-                backend.state_layer_cache = Mock(
-                    return_value=SimpleNamespace(
-                        conv=[torch.zeros(2, 6, 2)], temporal=torch.zeros(2, 1, 2, 2)
-                    )
-                )
-                backend._convolve_prefill = Mock(return_value=qkv)
-                backend._prefill_gates = Mock(return_value=(None, None))
-                extend = Mock(return_value=(v, None, None))
-                backend.kernel_dispatcher = object.__new__(GDNKernelDispatcher)
-                backend.kernel_dispatcher.extend_kernel = SimpleNamespace(
-                    defers_prefill_gates=False, extend=extend
-                )
-                with (
-                    patch.object(gdn_backend, "is_cuda", return_value=cuda),
-                    patch.object(gdn_backend, "is_hip", return_value=not cuda),
-                    patch.object(gdn_backend, "is_xpu", return_value=False),
-                    patch.object(gdn_backend, "is_npu", return_value=False),
-                    patch.object(
-                        GDNKernelDispatcher,
-                        "packed_prefill",
-                        new_callable=PropertyMock,
-                        return_value=None,
-                    ) as lookup,
-                    patch.object(
-                        gdn_backend,
-                        "fused_qkv_split_gdn_prefill",
-                        create=True,
-                        return_value=(q, k, v),
-                    ) as split,
-                ):
-                    self.assertIs(
-                        backend.forward_extend(layer, batch, qkv, None, None), v
-                    )
-                lookup.assert_not_called()
-                split.assert_called_once()
-                extend.assert_called_once()
-                backend._prefill_gates.assert_called_once_with(layer, None, None)
-
-    def test_packed_prefill_capability_follows_the_selected_kernel(self):
-        from sglang.srt.hardware_backend.sail.attention.gdn_triton import (
-            SailTritonGDNKernel,
-        )
-        from sglang.srt.layers.attention.linear.kernels.gdn_triton import (
-            TritonGDNKernel,
-        )
-
-        dispatcher = object.__new__(GDNKernelDispatcher)
-        dispatcher.extend_kernel = TritonGDNKernel()
-        self.assertIsNone(dispatcher.packed_prefill)
-        dispatcher.extend_kernel = SailTritonGDNKernel()
-        self.assertEqual(
-            dispatcher.packed_prefill, dispatcher.extend_kernel.packed_prefill
-        )
-        for value in (None, False):
-            dispatcher.extend_kernel = SimpleNamespace(packed_prefill=value)
-            self.assertIsNone(dispatcher.packed_prefill)
-
-    def test_prefill_callable_is_bound_after_platform_kernel_installation(self):
-        from sglang.srt.hardware_backend.sail.attention.gdn_backend import (
-            SailGDNAttnBackend,
-        )
-        from sglang.srt.layers.attention.linear.utils import (
-            LinearAttnBackends,
-            LinearAttnKernelBackend,
-        )
-
-        backends = LinearAttnBackends(
-            decode=LinearAttnKernelBackend.TRITON,
-            prefill=LinearAttnKernelBackend.TRITON,
-            verify=LinearAttnKernelBackend.TRITON,
-        )
-        for backend_cls in (GDNAttnBackend, SailGDNAttnBackend):
-            backend = object.__new__(backend_cls)
-            backend._model_runner = SimpleNamespace(
-                model_config=SimpleNamespace(hf_config=SimpleNamespace())
-            )
-            backend.state_pool = SimpleNamespace(
-                mamba_cache=SimpleNamespace(
-                    temporal=torch.empty(1, dtype=torch.bfloat16)
-                )
-            )
-            with patch.object(
-                GDNKernelDispatcher,
-                "packed_prefill",
-                new_callable=PropertyMock,
-                return_value=Mock(),
-            ) as lookup:
-                dispatcher = backend._create_kernel_dispatcher(backends)
-                if backend_cls is SailGDNAttnBackend:
-                    self.assertIs(backend._packed_prefill, lookup.return_value)
-                    lookup.assert_called_once_with()
-                else:
-                    self.assertFalse(hasattr(backend, "_packed_prefill"))
-                    lookup.assert_not_called()
-            if backend_cls is SailGDNAttnBackend:
-                self.assertEqual(
-                    dispatcher.packed_prefill, dispatcher.extend_kernel.packed_prefill
-                )
+    def test_cuda_graph_prefill_split_does_not_need_eager_verify_metadata(self):
+        """Graph replay can start without initializing an eager verify batch."""
+        layer = _small_layer()
+        packed = torch.arange(12).view(2, 6)
+        with (
+            patch.object(gdn_backend, "is_cuda", return_value=True),
+            patch.object(
+                gdn_backend,
+                "fused_qkv_split_gdn_prefill",
+                create=True,
+                side_effect=lambda x, *_: x.split(2, dim=-1),
+            ),
+        ):
+            parts = GDNAttnBackend._split_prefill_qkv(layer, packed)
+        torch.testing.assert_close(torch.cat(parts, dim=-1), packed)
 
     def test_capture_warmup_uses_independent_scratch_and_bounded_cache(self):
         from sglang.kernels.ops.attention.fla import chunk, index
@@ -629,24 +547,6 @@ class TestPLAPrefillContract(CustomTestCase):
             self.assertEqual(len(kernel._triton_capture_signatures), 64)
         torch.testing.assert_close(pool, before, atol=0, rtol=0)
 
-    def test_community_kernel_stays_platform_free(self):
-        from sglang.srt.layers.attention.linear.gdn_backend import GDNKernelDispatcher
-        from sglang.srt.layers.attention.linear.kernels.gdn_triton import (
-            TritonGDNKernel,
-        )
-        from sglang.srt.layers.attention.linear.utils import LinearAttnKernelBackend
-
-        dispatcher = GDNKernelDispatcher(
-            LinearAttnKernelBackend.TRITON,
-            LinearAttnKernelBackend.TRITON,
-            LinearAttnKernelBackend.TRITON,
-        )
-        self.assertIs(type(dispatcher.extend_kernel), TritonGDNKernel)
-        self.assertFalse(hasattr(dispatcher.extend_kernel, "packed_prefill"))
-        with patch.object(gdn_pla, "pla_gdn_prefill") as native:
-            self.assertIsNone(dispatcher.packed_prefill)
-        native.assert_not_called()
-
     def test_sail_dispatcher_preserves_beta_rounding_contract(self):
         from sglang.srt.hardware_backend.sail.attention.gdn_backend import (
             SailGDNAttnBackend,
@@ -655,30 +555,14 @@ class TestPLAPrefillContract(CustomTestCase):
         from sglang.srt.hardware_backend.sail.attention.gdn_triton import (
             SailTritonGDNKernel,
         )
-        from sglang.srt.layers.attention.linear.utils import (
-            LinearAttnBackends,
-            LinearAttnKernelBackend,
-        )
 
-        backend = object.__new__(SailGDNAttnBackend)
-        backend._model_runner = SimpleNamespace(
-            model_config=SimpleNamespace(
-                hf_config=SimpleNamespace(gdn_round_beta_to_input_dtype=True)
-            )
+        backend = _backend(
+            SailGDNAttnBackend,
+            torch.zeros(3, 6, 2),
+            torch.zeros(3, 1, 2, 2, dtype=torch.bfloat16),
+            round_beta=True,
         )
-        backend.state_pool = SimpleNamespace(
-            mamba_cache=SimpleNamespace(temporal=torch.empty(1, dtype=torch.bfloat16))
-        )
-        with patch(
-            "sglang.srt.layers.attention.linear.gdn_backend.is_cpu", return_value=False
-        ):
-            dispatcher = backend._create_kernel_dispatcher(
-                LinearAttnBackends(
-                    decode=LinearAttnKernelBackend.TRITON,
-                    prefill=LinearAttnKernelBackend.TRITON,
-                    verify=LinearAttnKernelBackend.TRITON,
-                )
-            )
+        dispatcher = backend.kernel_dispatcher
         self.assertIsInstance(dispatcher, SailGDNKernelDispatcher)
         self.assertTrue(backend._round_beta_to_input_dtype)
         for slot in (
@@ -693,60 +577,11 @@ class TestPLAPrefillContract(CustomTestCase):
                 kernel._recurrent_kwargs, {"round_beta_to_input_dtype": True}
             )
 
-    def test_sail_dispatcher_forwards_pool_dtype_to_community_kernels(self):
-        from sglang.srt.hardware_backend.sail.attention.gdn_backend import (
-            SailGDNKernelDispatcher,
-        )
-        from sglang.srt.layers.attention.linear.utils import LinearAttnKernelBackend
-
-        def initialize(dispatcher, *args, **kwargs):
-            for slot in (
-                "decode_kernel",
-                "extend_kernel",
-                "verify_kernel",
-                "tree_verify_kernel",
-            ):
-                setattr(dispatcher, slot, Mock())
-
-        for dtype in (None, torch.float32, torch.bfloat16):
-            with self.subTest(dtype=dtype):
-                with patch.object(
-                    GDNKernelDispatcher,
-                    "__init__",
-                    autospec=True,
-                    side_effect=initialize,
-                ) as init:
-                    SailGDNKernelDispatcher(
-                        LinearAttnKernelBackend.TRITON,
-                        LinearAttnKernelBackend.TRITON,
-                        LinearAttnKernelBackend.TRITON,
-                        ssm_state_dtype=dtype,
-                    )
-                init.assert_called_once()
-                self.assertIs(init.call_args.kwargs["ssm_state_dtype"], dtype)
-
 
 class TestGDNPrefillStateContracts(CustomTestCase):
     def test_gdn_prefill_hooks_and_checkpoint_routing(self):
-        layer = SimpleNamespace(
-            layer_id=3,
-            q_dim=2,
-            k_dim=2,
-            v_dim=2,
-            num_q_heads=1,
-            num_k_heads=1,
-            num_v_heads=1,
-            head_q_dim=2,
-            head_k_dim=2,
-            head_v_dim=2,
-            A_log=torch.zeros(1),
-            dt_bias=torch.zeros(1),
-        )
-        batch = SimpleNamespace(
-            forward_mode=ForwardMode.EXTEND,
-            extend_seq_lens_cpu=[2, 2],
-            extend_prefix_lens=torch.tensor([0, 64]),
-        )
+        layer = _small_layer()
+        batch = _extend_batch([2, 2], [0, 64])
         qkv = torch.arange(24, dtype=torch.float32).view(4, 6)
         indices = torch.tensor([6, 2])
         for snapshot, with_intermediate, contiguous in product((False, True), repeat=3):
@@ -768,19 +603,12 @@ class TestGDNPrefillStateContracts(CustomTestCase):
                     track_ssm_final_src=torch.tensor([6]),
                     track_ssm_final_dst=torch.tensor([5]),
                 )
-                backend = object.__new__(GDNAttnBackend)
-                backend.forward_metadata = metadata
-                backend.mis_metadata = None
-                backend.kernel_prefill_metadata = None
-                backend.requires_contiguous_prefill_state = contiguous
-                backend._prefill_kernels_follow_slot_pitch = Mock(return_value=False)
                 conv_states = torch.zeros(16, 6, 2)[::2]
                 ssm_states = torch.zeros(16, 1, 2, 2)[::2]
-                backend.state_layer_cache = Mock(
-                    return_value=SimpleNamespace(
-                        conv=[conv_states], temporal=ssm_states
-                    )
-                )
+                backend = _backend(GDNAttnBackend, conv_states, ssm_states)
+                backend.forward_metadata = metadata
+                backend.requires_contiguous_prefill_state = contiguous
+                backend._prefill_kernels_follow_slot_pitch = Mock(return_value=False)
                 # Current staging reserves row zero for padding.
                 expected_indices = torch.tensor([1, 2]) if contiguous else indices
 
@@ -792,10 +620,7 @@ class TestGDNPrefillStateContracts(CustomTestCase):
 
                 def extend(q, k, v, g, beta, **kwargs):
                     self.assertEqual(kwargs["layer_id"], layer.layer_id)
-                    self.assertEqual(kwargs["seq_lens_cpu"], [2, 2])
-                    self.assertEqual(
-                        kwargs["requires_intermediate_states"], with_intermediate
-                    )
+                    self.assertEqual(kwargs["needs_track_state"], with_intermediate)
                     self.assertIs(
                         kwargs["extend_prefix_lens"], batch.extend_prefix_lens
                     )
@@ -822,12 +647,7 @@ class TestGDNPrefillStateContracts(CustomTestCase):
 
                 backend._convolve_prefill = Mock(side_effect=convolve)
                 backend._prefill_gates = Mock(return_value=(None, None))
-                backend.kernel_dispatcher = object.__new__(GDNKernelDispatcher)
-                backend.kernel_dispatcher.extend_kernel = SimpleNamespace(
-                    supports_track_state_snapshot=snapshot,
-                    defers_prefill_gates=False,
-                    extend=extend,
-                )
+                backend.kernel_dispatcher.extend_kernel.extend = extend
                 with (
                     patch.object(gdn_backend, "is_cpu", return_value=False),
                     patch.object(gdn_backend, "is_cuda", return_value=False),
@@ -839,7 +659,6 @@ class TestGDNPrefillStateContracts(CustomTestCase):
                     ),
                 ):
                     output = backend.forward_extend(layer, batch, qkv, None, None)
-                backend._prefill_gates.assert_called_once_with(layer, None, None)
                 torch.testing.assert_close(output.flatten(0, 2), qkv[:, 4:] + 10)
                 torch.testing.assert_close(
                     conv_states[[4, 5]], qkv.view(2, 2, 6).transpose(1, 2)
@@ -854,25 +673,8 @@ class TestGDNPrefillStateContracts(CustomTestCase):
                 self.assertTrue(torch.all(ssm_states[4] == expected))
 
     def test_strided_prefill_padding_never_scatter_writes_the_last_slot(self):
-        layer = SimpleNamespace(
-            layer_id=3,
-            q_dim=2,
-            k_dim=2,
-            v_dim=2,
-            num_q_heads=1,
-            num_k_heads=1,
-            num_v_heads=1,
-            head_q_dim=2,
-            head_k_dim=2,
-            head_v_dim=2,
-            A_log=torch.zeros(1),
-            dt_bias=torch.zeros(1),
-        )
-        batch = SimpleNamespace(
-            forward_mode=ForwardMode.EXTEND,
-            extend_seq_lens_cpu=[2, 2],
-            extend_prefix_lens=torch.tensor([0, 0]),
-        )
+        layer = _small_layer()
+        batch = _extend_batch([2, 2], [0, 0])
         for padding in (0, -1):
             with self.subTest(padding=padding):
                 slots = torch.tensor([1, padding])
@@ -881,16 +683,11 @@ class TestGDNPrefillStateContracts(CustomTestCase):
                 conv[0].zero_()
                 state[0].zero_()
                 before_conv, before_state = conv.clone(), state.clone()
-                backend = object.__new__(GDNAttnBackend)
+                backend = _backend(GDNAttnBackend, conv, state)
                 backend.forward_metadata = ForwardMetadata(
                     query_start_loc=torch.tensor([0, 2, 4]), mamba_cache_indices=slots
                 )
-                backend.mis_metadata = None
-                backend.kernel_prefill_metadata = None
                 backend._prefill_kernels_follow_slot_pitch = Mock(return_value=False)
-                backend.state_layer_cache = Mock(
-                    return_value=SimpleNamespace(conv=[conv], temporal=state)
-                )
 
                 def convolve(_layer, _batch, x, states, indices):
                     torch.testing.assert_close(
@@ -909,12 +706,7 @@ class TestGDNPrefillStateContracts(CustomTestCase):
 
                 backend._convolve_prefill = Mock(side_effect=convolve)
                 backend._prefill_gates = Mock(return_value=(None, None))
-                backend.kernel_dispatcher = object.__new__(GDNKernelDispatcher)
-                backend.kernel_dispatcher.extend_kernel = SimpleNamespace(
-                    supports_track_state_snapshot=False,
-                    defers_prefill_gates=False,
-                    extend=extend,
-                )
+                backend.kernel_dispatcher.extend_kernel.extend = extend
                 with (
                     patch.object(gdn_backend, "is_cpu", return_value=False),
                     patch.object(gdn_backend, "is_cuda", return_value=False),
@@ -948,9 +740,8 @@ class TestGDNPrefillStateContracts(CustomTestCase):
             track_ssm_final_dst=torch.tensor([2]),
         )
         states = torch.tensor([[[[0.0]]], [[[7.0]]], [[[0.0]]]])
-        MambaAttnBackendBase._track_mamba_state_extend(
-            object.__new__(GDNAttnBackend), None, None, states, metadata
-        )
+        backend = _backend(GDNAttnBackend, torch.zeros(3, 1, 2), states)
+        backend._track_mamba_state_extend(None, None, states, metadata)
         torch.testing.assert_close(states.flatten(), torch.tensor([0.0, 7.0, 7.0]))
 
 

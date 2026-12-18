@@ -304,13 +304,12 @@ def _kda_prefill_default(
     platform: LinearAttnPlatformFacts,
 ) -> Optional[str]:
     """Platform prefill capability, else FlashInfer on validated CUDA devices."""
-    if model.kda_gate_lower_bound is None:
+    if launch.backend != "triton" or model.kda_gate_lower_bound is None:
         return None
     if platform.kda_prefill_backend is not None:
         return platform.kda_prefill_backend
     if (
-        launch.backend == "triton"
-        and not launch.deterministic_inference
+        not launch.deterministic_inference
         and not launch.two_batch_overlap
         and not launch.full_prefill_cuda_graph
         and platform.is_cuda

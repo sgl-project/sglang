@@ -3,7 +3,7 @@
 CUDA_VISIBLE_DEVICES=0 SGLANG_SAIL_PLA=1 \
     python3 test/registered/kernels/ops/attention/test_gdn_pla_replayssm.py
 
-Requires a PPU PLA build containing pla.decode.gdn_replayssm_sglang (PR #88).
+Requires a PPU PLA build containing pla.decode.gdn_replayssm_sglang.
 """
 
 import copy
@@ -20,11 +20,6 @@ from sglang.test.ci.ci_register import register_ppu_ci
 from sglang.test.test_utils import CustomTestCase
 
 register_ppu_ci(est_time=60, suite="extra-test-1-gpu-ppu")
-
-gdn_replayssm_spec_decode = sail_mod.SailGDNReplaySSMDispatcher.verify
-commit_gdn_replayssm_after_verify = (
-    sail_mod.SailGDNReplaySSMDispatcher.commit_after_verify
-)
 
 
 @contextmanager
@@ -372,11 +367,12 @@ def _refresh_round_inputs(ref_bundle, pla_bundle, *, round_idx: int):
 
 
 def _run_step(bundle):
+    dispatcher = sail_mod.SailGDNReplaySSMDispatcher.create()
     spec_state = bundle["spec_state"]
     outputs = []
     for layer_idx in range(bundle["layers"]):
         out = torch.empty_like(bundle["v"])
-        gdn_replayssm_spec_decode(
+        dispatcher.verify(
             q=bundle["q"],
             k=bundle["k"],
             v=bundle["v"],
@@ -412,7 +408,7 @@ def _run_step(bundle):
             launch_mode="verify",
         )
         outputs.append(out)
-    commit_gdn_replayssm_after_verify(
+    dispatcher.commit_after_verify(
         spec_state=spec_state,
         write_pos=bundle["write_pos"],
         cache_base=bundle["cache_base"],
@@ -436,10 +432,9 @@ def _run_step(bundle):
 class TestGDNPLAReplaySSM(CustomTestCase):
     def _require_pla_module(self):
         with envs.SGLANG_SAIL_PLA.override(True):
-            sail_mod._get_pla_gdn_replayssm_module_cached.cache_clear()
             mod = sail_mod._pla_gdn_replayssm_module()
         if mod is None:
-            self.skipTest("PLA build lacks pla.decode.gdn_replayssm_sglang (PR #88)")
+            self.skipTest("PLA build lacks pla.decode.gdn_replayssm_sglang")
         return mod
 
     def _assert_round_parity(
@@ -624,7 +619,7 @@ class TestGDNPLAReplaySSM(CustomTestCase):
             out.fill_(17.0)
 
         def launch():
-            gdn_replayssm_spec_decode(
+            dispatcher.verify(
                 q=bundle["q"],
                 k=bundle["k"],
                 v=bundle["v"],
@@ -651,7 +646,7 @@ class TestGDNPLAReplaySSM(CustomTestCase):
                 null_block_id=-1,
                 launch_mode="verify",
             )
-            commit_gdn_replayssm_after_verify(
+            dispatcher.commit_after_verify(
                 spec_state=spec_state,
                 write_pos=bundle["write_pos"],
                 cache_base=bundle["cache_base"],
@@ -669,6 +664,7 @@ class TestGDNPLAReplaySSM(CustomTestCase):
             )
 
         with envs.SGLANG_SAIL_PLA.override(True), _spy_pla_calls(pla_mod) as spy:
+            dispatcher = sail_mod.SailGDNReplaySSMDispatcher.create()
             reset()
             launch()
             torch.cuda.synchronize()

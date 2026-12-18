@@ -172,7 +172,7 @@ def _breakable_qsa_indexer(layer, hidden_states, positions, output):
     allocates a new bridge when ``output`` is None."""
     # Read the live batch on every replay of this eager break.
     forward_batch = get_tc_piecewise_forward_context().forward_batch
-    if getattr(forward_batch, "global_num_token_non_padded_cpu", None) == 0:
+    if forward_batch.global_num_token_non_padded_cpu == 0:
         # Idle DP ranks replay a dummy EXTEND graph for collective participation.
         # Their skipped metadata init can leave the preceding request mapping.
         assert output is not None, "qsa top-k bridge not allocated before replay"
@@ -2255,20 +2255,17 @@ class Qwen4ExpAttentionDecoderLayer(
         hidden_states: torch.Tensor,
         forward_batch: ForwardBatch,
     ) -> torch.Tensor:
-        # Hybrid attention ignores sparse indices for logical IDLE, even when DP
-        # rewrites it to TARGET_VERIFY with physical padding rows.
-        run_qsa_indexer = (
-            self.is_qsa and not _get_ple_forward_mode(forward_batch).is_idle()
-        )
+        idle_qsa = self.is_qsa and _get_ple_forward_mode(forward_batch).is_idle()
         overlap_indexer = (
-            run_qsa_indexer
+            self.is_qsa
+            and not idle_qsa
             and self.alt_stream is not None
             and get_is_capture_mode()
             # Graph breaks must stay off the decode overlap stream.
             and not is_in_breakable_cuda_graph()
             and hidden_states.shape[0] < _QSA_INDEXER_OVERLAP_TOKEN_THRESHOLD
         )
-        attention_kwargs = {"qsa_is_idle": not run_qsa_indexer} if self.is_qsa else {}
+        attention_kwargs = {}
         if overlap_indexer:
             # Safe to overlap: the indexer reads only hidden_states/positions,
             # and writes QSA-private pool buffers.
@@ -2280,6 +2277,11 @@ class Qwen4ExpAttentionDecoderLayer(
             hidden_states=hidden_states,
             forward_batch=forward_batch,
         )
+        if idle_qsa:
+            # Padded draft ranks still participate in the projections, but have
+            # no live sparse indices or output gate to apply.
+            output, _ = self.o_proj(q.new_zeros(q.shape[0], self.q_size))
+            return output
         if self.kv_fp4_quant:
             k = _kv_fp4_round_trip(k, self.head_dim)
             v = _kv_fp4_round_trip(v, self.head_dim)
@@ -2294,7 +2296,7 @@ class Qwen4ExpAttentionDecoderLayer(
             # stream; tell the caching allocator before alt_stream is reused.
             topk_indices.record_stream(current_stream)
             attention_kwargs["topk_indices"] = topk_indices
-        elif run_qsa_indexer:
+        elif self.is_qsa:
             if _shards_rows_over_cp(forward_batch) and not get_is_capture_mode():
                 # Every CP rank issues the K/V gather before the index-key
                 # gather, overlapping it with the indexer's local computation.

@@ -136,7 +136,9 @@ class TestPPReplaySSMVerifySourceRows(CustomTestCase):
         from sglang.srt.speculative.spec_utils import commit_mamba_states_after_verify
 
         target_worker = MagicMock()
-        target_worker.model_runner.attn_backend.linear_attn_backend.replayssm_dispatcher = GDNReplaySSMDispatcher
+        target_worker.model_runner.attn_backend.replayssm_dispatcher = (
+            GDNReplaySSMDispatcher
+        )
         target_worker.model_runner.attn_backend.forward_state_slots.return_value = (
             ForwardStateSlots(
                 torch.tensor([5, 7], dtype=torch.int32),

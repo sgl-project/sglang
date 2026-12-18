@@ -1,5 +1,6 @@
 """Adapt PLA FlashQLA packed prefill to SGLang's indexed state pool."""
 
+from functools import cached_property
 from numbers import Integral
 
 import torch
@@ -94,7 +95,7 @@ def scatter_pool_states(states, indices, live, updates):
 
 
 def pla_gdn_prefill_supported(
-    packed_qkv, a, b, A_log, dt_bias, ssm_states, *, num_qk_heads, num_v_heads
+    packed_qkv, a, b, A_log, dt_bias, ssm_states, num_qk_heads, num_v_heads
 ):
     """Admit the packed Q|K|V and raw-gating ABI without materializing inputs."""
     if (
@@ -155,19 +156,44 @@ def pla_host_offsets(seq_lens_cpu, query_start_loc, num_tokens):
     return tuple(offsets) if offsets[-1] == num_tokens else None
 
 
+class PLAGDNPrefillMetadata:
+    """Prepare host offsets and device indices lazily for one forward."""
+
+    def __init__(self, seq_lens_cpu, query_start_loc, num_tokens):
+        self.seq_lens_cpu = seq_lens_cpu
+        self.query_start_loc = query_start_loc
+        self.num_tokens = num_tokens
+
+    @cached_property
+    def offsets(self):
+        return pla_host_offsets(
+            self.seq_lens_cpu, self.query_start_loc, self.num_tokens
+        )
+
+    @cached_property
+    def cu_seqlens(self):
+        return self.query_start_loc.to(dtype=torch.int32).contiguous()
+
+    @cached_property
+    def state_indices(self):
+        return torch.arange(
+            self.query_start_loc.numel() - 1,
+            dtype=torch.int32,
+            device=self.query_start_loc.device,
+        )
+
+
 def pla_gdn_prefill(
     packed_qkv,
     a,
     b,
-    *,
     A_log,
     dt_bias,
     num_qk_heads,
     num_v_heads,
     ssm_states,
     cache_indices,
-    query_start_loc,
-    raw_cu_seqlens,
+    metadata: PLAGDNPrefillMetadata,
 ):
     # This entry consumes post-convolution Q|K|V and UNACTIVATED a/b. PLA
     # applies -exp(A_log)*softplus(a+dt_bias), sigmoid(b), and Q/K L2 norm.
@@ -179,9 +205,6 @@ def pla_gdn_prefill(
     # and never commit padding to the original (possibly strided) pool.
     pool_rows, live_rows, state = gather_pool_states(ssm_states, cache_indices)
     state = state.contiguous()
-    indices = torch.arange(
-        cache_indices.numel(), dtype=torch.int32, device=cache_indices.device
-    )
     _, _, output, _, _ = gdn_prefill_packed_qkv_fwd(
         packed_qkv=packed_qkv,
         raw_gate_a=a,
@@ -193,9 +216,9 @@ def pla_gdn_prefill(
         num_qk_heads=num_qk_heads,
         num_v_heads=num_v_heads,
         initial_state=state,
-        initial_state_indices=indices,
-        cu_seqlens=query_start_loc.to(dtype=torch.int32).contiguous(),
-        raw_cu_seqlens=raw_cu_seqlens,
+        initial_state_indices=metadata.state_indices,
+        cu_seqlens=metadata.cu_seqlens,
+        raw_cu_seqlens=metadata.offsets,
         output_final_state=False,
         final_state_dtype=ssm_states.dtype,
     )

@@ -82,6 +82,12 @@ class SailKDAKernelDispatcher(KDAKernelDispatcher):
 class SailKDAAttnBackend(KDAAttnBackend):
     """KDAAttnBackend whose fused slots run on the PLA operators."""
 
+    def __init__(self, model_runner):
+        super().__init__(model_runner)
+        if sail_kda.pla_enabled():
+            self._fused_decode_covered = sail_kda.fused_decode_covered
+            self._run_fused_decode = self._run_pla_fused_decode
+
     @staticmethod
     def fused_decode_supported_heads():
         return sail_kda.supported_fused_decode_heads(
@@ -94,7 +100,6 @@ class SailKDAAttnBackend(KDAAttnBackend):
 
     @staticmethod
     def commit_replayssm_after_verify(
-        *,
         spec_state,
         state_batch_indices,
         accept_lens,
@@ -143,27 +148,8 @@ class SailKDAAttnBackend(KDAAttnBackend):
         source = self.forward_metadata.track_ssm_h_src
         return bool(track_ssm and source is not None and source.numel() > 0)
 
-    def _fused_decode_covered(
-        self,
-        mixed_qkv: torch.Tensor,
-        a: torch.Tensor,
-        b: torch.Tensor,
-        conv_states: torch.Tensor,
-        ssm_states: torch.Tensor,
-        cache_indices: torch.Tensor,
-        onorm_gate: torch.Tensor,
-    ) -> bool:
-        if not sail_kda.pla_enabled():
-            return super()._fused_decode_covered(
-                mixed_qkv, a, b, conv_states, ssm_states, cache_indices, onorm_gate
-            )
-        return sail_kda.fused_decode_covered(
-            mixed_qkv, a, b, conv_states, ssm_states, cache_indices, onorm_gate
-        )
-
-    def _run_fused_decode(
-        self,
-        *,
+    @staticmethod
+    def _run_pla_fused_decode(
         mixed_qkv: torch.Tensor,
         a: torch.Tensor,
         b: torch.Tensor,
@@ -175,19 +161,6 @@ class SailKDAAttnBackend(KDAAttnBackend):
         ssm_states: torch.Tensor,
         cache_indices: torch.Tensor,
     ) -> torch.Tensor:
-        if not sail_kda.pla_enabled():
-            return super()._run_fused_decode(
-                mixed_qkv=mixed_qkv,
-                a=a,
-                b=b,
-                conv_states=conv_states,
-                fused_static=fused_static,
-                layer=layer,
-                forward_batch=forward_batch,
-                onorm_gate=onorm_gate,
-                ssm_states=ssm_states,
-                cache_indices=cache_indices,
-            )
         _, _, _, conv_bias, a_log, onorm_w, onorm_eps = fused_static
         return sail_kda.fused_decode(
             mixed_qkv=mixed_qkv,
@@ -202,8 +175,8 @@ class SailKDAAttnBackend(KDAAttnBackend):
             ssm_states=ssm_states,
             cache_indices=cache_indices,
             onorm_eps=onorm_eps,
-            fused_weight=getattr(layer, "_k3_fused_decode_weight", None),
-            actual_batch_size=getattr(forward_batch, "_original_batch_size", None),
+            fused_weight=layer._k3_fused_decode_weight,
+            actual_batch_size=forward_batch._original_batch_size,
             lower_bound=layer.lower_bound,
         )
 
@@ -250,32 +223,26 @@ class SailKDAAttnBackend(KDAAttnBackend):
         # specialized per block size and capped at 8 by shared-memory growth.
         if not 2 <= draft_token_num <= 8:
             return False
-        if layer.bias is not None or layer.lower_bound is None:
+        if intermediate_state_cache is not None or replayssm_rawv is None:
             return False
-        if (
-            layer.head_q_dim != 128
-            or layer.head_k_dim != 128
-            or layer.head_v_dim != 128
-        ):
+        if not _pla_mtp_inputs_supported(layer=layer, mixed_qkv=mixed_qkv, a=a, b=b):
             return False
-        if (
-            layer.num_q_heads != layer.num_k_heads
-            or layer.num_k_heads != layer.num_v_heads
-        ):
-            return False
-        if (
-            mixed_qkv.dtype != torch.bfloat16
-            or a.dtype != torch.bfloat16
-            or b.dtype != torch.bfloat16
-        ):
-            return False
-        if layer.conv_weights is None or tuple(layer.conv_weights.shape) != (
-            layer.q_dim + layer.k_dim + layer.v_dim,
-            4,
-        ):
-            return False
-        if layer.conv_weights.dtype != torch.float32:
-            return False
+        return self._pla_mtp_state_supported(
+            layer=layer,
+            conv_states=conv_states,
+            ssm_states=ssm_states,
+            intermediate_conv_window_cache=intermediate_conv_window_cache,
+            replayssm_rawv=replayssm_rawv,
+        )
+
+    def _pla_mtp_state_supported(
+        self,
+        layer,
+        conv_states,
+        ssm_states,
+        intermediate_conv_window_cache,
+        replayssm_rawv,
+    ) -> bool:
         if (
             ssm_states.dtype != torch.float32
             or tuple(ssm_states.shape[-3:])
@@ -294,8 +261,6 @@ class SailKDAAttnBackend(KDAAttnBackend):
             return False
         # PLA verify writes raw-input rings, not per-token SSM snapshots.
         # Unsupported serving layouts keep the Triton path.
-        if intermediate_state_cache is not None or replayssm_rawv is None:
-            return False
         cache = self.state_layer_cache(layer.layer_id)
         rings = (
             replayssm_rawv,
@@ -306,28 +271,9 @@ class SailKDAAttnBackend(KDAAttnBackend):
         dtypes = (torch.bfloat16, torch.bfloat16, torch.float32, torch.float32)
         if any(t is None or t.dtype != dtype for t, dtype in zip(rings, dtypes)):
             return False
-        if layer.A_log.dtype != torch.float32 or layer.dt_bias.dtype != torch.float32:
-            return False
         if (
             conv_states.dtype != torch.bfloat16
             or intermediate_conv_window_cache.dtype != torch.bfloat16
-        ):
-            return False
-        seq_len, dim = mixed_qkv.shape[0], layer.num_v_heads * 128
-        if (
-            mixed_qkv.shape[1] != 3 * dim
-            or mixed_qkv.stride(-1) != 1
-            or a.shape
-            not in (
-                (seq_len, dim),
-                (1, seq_len, dim),
-                (1, seq_len, layer.num_v_heads, 128),
-            )
-            or b.shape
-            not in ((seq_len, layer.num_v_heads), (1, seq_len, layer.num_v_heads))
-            or a.stride(-1) != 1
-            or b.stride(-1) != 1
-            or (a.ndim == 4 and a.stride(-2) != 128)
         ):
             return False
         # PLA reads/writes conv windows by stride; commit accepts either dense
@@ -396,3 +342,32 @@ class SailKDAAttnBackend(KDAAttnBackend):
             replayssm_g=replayssm_g,
             replayssm_beta=replayssm_beta,
         )
+
+
+def _pla_mtp_inputs_supported(layer, mixed_qkv, a, b) -> bool:
+    if layer.bias is not None or layer.lower_bound is None:
+        return False
+    if not (layer.head_q_dim == layer.head_k_dim == layer.head_v_dim == 128):
+        return False
+    if not (layer.num_q_heads == layer.num_k_heads == layer.num_v_heads):
+        return False
+    if layer.conv_weights is None or layer.conv_weights.shape != (
+        layer.q_dim + layer.k_dim + layer.v_dim,
+        4,
+    ):
+        return False
+    if any(
+        t.dtype != torch.float32
+        for t in (layer.conv_weights, layer.A_log, layer.dt_bias)
+    ):
+        return False
+    if any(t.dtype != torch.bfloat16 or t.stride(-1) != 1 for t in (mixed_qkv, a, b)):
+        return False
+    seq_len, heads = mixed_qkv.shape[0], layer.num_v_heads
+    dim = heads * 128
+    return (
+        mixed_qkv.shape[1] == 3 * dim
+        and a.shape in ((seq_len, dim), (1, seq_len, dim), (1, seq_len, heads, 128))
+        and b.shape in ((seq_len, heads), (1, seq_len, heads))
+        and (a.ndim != 4 or a.stride(-2) == 128)
+    )

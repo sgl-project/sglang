@@ -19,6 +19,8 @@ class SailFlashKDAKernel(FlashKDAKernel):
     whole range.
     """
 
+    wants_int64_query_start_loc = True
+
     @staticmethod
     def _should_fall_back(
         lower_bound: Optional[float],
