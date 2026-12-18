@@ -328,9 +328,7 @@ class TestFillReqPrefillWeightVersions(CustomTestCase):
 
         with self.assertRaisesRegex(ValueError, "enable-hierarchical-cache"):
             handle_cache_compatibility(
-                _make_args(
-                    disaggregation_mode="decode", enable_hierarchical_cache=True
-                )
+                _make_args(disaggregation_mode="decode", enable_hierarchical_cache=True)
             )
 
         with self.assertRaisesRegex(
