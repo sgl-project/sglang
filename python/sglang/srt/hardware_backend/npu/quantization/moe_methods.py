@@ -458,7 +458,9 @@ class NPUW4A4MXFP4MoEMethod(_NPUMoEMethodBase):
                     "in both phases because its W2 layout differs from ordinary GMM"
                 )
             if type(layer.w13_kernel) is not type(layer.w2_kernel):
-                raise ValueError("Arch35 W4A4 MegaMoE requires homogeneous W13/W2 formats")
+                raise ValueError(
+                    "Arch35 W4A4 MegaMoE requires homogeneous W13/W2 formats"
+                )
             if any(
                 getattr(layer, f"{weight_prefix}_{suffix}", None) is not None
                 for suffix in (
