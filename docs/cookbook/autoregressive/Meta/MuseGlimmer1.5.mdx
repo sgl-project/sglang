@@ -52,10 +52,10 @@ See [Install → Method 3: Using Docker](../../../docs/get-started/install#metho
 Every recipe on this page is in final verification against that pull request. Image and video input, the NVFP4 checkpoint, and the 4-bit KV cache do not work on a build without it.
 </Note>
 
-Select a checkpoint format. Select whether to use speculative decoding:
+Choose a checkpoint format and a decoding strategy.
 
-- **Standard**: Use normal autoregressive decoding.
-- **DFlash-2**: Use speculative decoding with the DFlash-2 draft model published for that precision. The draft serves as published, with no conversion step. See [§2](#2-configuration-tips).
+- **Standard** runs the target model alone.
+- **DFlash-2** uses the matching BF16 or NVFP4 assistant for speculative decoding. See [Configuration Tips](#2-configuration-tips).
 
 import { Deployment } from "/src/snippets/_deployment.jsx";
 import { config }     from "/src/snippets/configs/meta-models/muse-glimmer-1.5.jsx";
@@ -105,7 +105,7 @@ import { Playground } from "/src/snippets/_playground.jsx";
     <tr>
       <td style={{padding: "9px 12px"}}><strong>GGUF Q4_K</strong></td>
       <td style={{padding: "9px 12px"}}><code>meta-models/Muse-Glimmer-1.5-30B-GGUF</code></td>
-      <td style={{padding: "9px 12px"}}><code>meta-models/Muse-Glimmer-1.5-30B-assistant</code></td>
+      <td style={{padding: "9px 12px"}}>Unavailable in SGLang</td>
       <td style={{padding: "9px 12px"}}>Text only in SGLang.</td>
     </tr>
   </tbody>
@@ -119,15 +119,19 @@ The collection also holds a packed INT4 checkpoint and an ExecuTorch export. Tho
 
 ## 2. Configuration Tips
 
-**Use the draft that matches the target precision.** Each DFlash-2 draft is published per precision. The NVFP4 draft needs `--speculative-draft-model-quantization modelopt_fp4`; the command panel adds it.
+**DFlash-2 assistants.** Use the [BF16 assistant](https://huggingface.co/meta-models/Muse-Glimmer-1.5-30B-assistant) for the BF16 target. For NVFP4, use the [NVFP4 assistant](https://huggingface.co/meta-models/Muse-Glimmer-1.5-30B-NVFP4-assistant) with `--speculative-draft-model-quantization modelopt_fp4` and a BF16 draft KV cache. The panel selects the assistant and flags for you.
 
-**The NVFP4 checkpoint has two KV cache settings.** Select **KV cache** in the command panel. **BF16** is the default. **NVFP4 (4-bit)** stores the global-attention layers in NVFP4 and keeps the sliding-window layers in BF16; it needs a Blackwell GPU and `flashinfer-cubin`.
+**Request limits.** The RTX 5090 recipes limit concurrency to 16 requests. DFlash-2 uses `--context-length 65536` on both RTX cards and for BF16 on DGX Spark to leave room for CUDA graph capture.
 
-**DFlash-2 with a GGUF target model** needs `--speculative-draft-load-format auto`. Without this flag, the draft model uses the `gguf` load format from the target model. The loader then rejects the draft directory.
+**NVFP4 weights and KV cache.** The NVFP4 recipes use BF16 KV by default. Only the B200 recipes offer the experimental **NVFP4 (4-bit)** cache option. It requires native NVFP4 prefill and `flashinfer-cubin`. Quantizing the target cache saves memory and can affect accuracy. The DFlash-2 assistant keeps its own BF16 KV cache.
+
+**GGUF uses Standard decoding.** DFlash-2 cannot rank candidates with the Q4_K target’s quantized output head. The separate [packed INT4 assistant](https://huggingface.co/meta-models/Muse-Glimmer-1.5-30B-INT4-assistant) uses `fractional_q4`, which this SGLang build cannot load.
+
+**GGUF tokenizer.** Keep `--tokenizer-path` to load the Hugging Face tokenizer and chat template. SGLang does not recognize the Q4_K file’s `inkling2` pre-tokenizer. The BF16 and NVFP4 repositories provide the same tokenizer and template.
 
 **The GGUF format is text only.** SGLang has no `mmproj` path. Use the BF16 checkpoint for image or video input.
 
-**DGX Spark shares memory with the host.** The `--mem-fraction-static` values in its recipes are lower than on a discrete GPU for that reason. Do not raise them to the discrete-GPU values.
+**DGX Spark shares memory with the host.** The GGUF recipe sets `--mem-fraction-static 0.65`, caps concurrency at 16 requests and limits context to 65,536 tokens. It disables prefill graph capture to reduce startup time and memory use.
 
 ## 3. Advanced Usage
 

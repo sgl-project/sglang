@@ -1,7 +1,6 @@
 // Muse Glimmer 1.5 — same architecture as Muse Glimmer 1.0 (MuseGlimmerForConditionalGeneration),
-// new weights. The matrix mirrors the 1.0 page (configs/meta-models/muse-glimmer.jsx); every
-// cell is "in-progress" until it is re-run on the 1.5 checkpoints. What differs from 1.0:
-//   - the drafter is a DFlash-2 export (DFlash2DraftModel), one per target precision;
+// new weights. The recipes are specific to the 1.5 checkpoints:
+//   - DFlash-2 uses the matching BF16 or NVFP4 assistant. GGUF is Standard only.
 //   - NVFP4 is the vendor's ModelOpt repo, served with the vendor's flags
 //     (GETTING_STARTED.md in meta-models/Muse-Glimmer-1.5-30B);
 //   - no MLX artifact is published, so there is no Apple Silicon row.
@@ -48,12 +47,11 @@ export const config = {
       ],
     },
     {
-      // The vendor's two KV settings for the NVFP4 checkpoint. "nvfp4" stores the
-      // global-attention layers in NVFP4 and keeps the sliding-window layers in BF16.
+      // Only SM100 has native NVFP4 prefill. The DFlash-2 draft keeps BF16 KV.
       id: "kv",
       title: "KV cache",
       default: "bf16",
-      showWhen: (s) => s.quant === "nvfp4",
+      showWhen: (s) => s.hw === "b200" && s.quant === "nvfp4",
       options: [
         { id: "bf16",  label: "BF16",        flags: ["--kv-cache-dtype bf16"] },
         { id: "nvfp4", label: "NVFP4 (4-bit)", flags: ["--kv-cache-dtype nvfp4"] },
@@ -118,6 +116,7 @@ export const config = {
   },
 
   cells: [
+    // DFlash-2 candidate selection cannot project through the Q4_K target head.
     // RTX 5090 (32GB): the 4-bit artifacts only; BF16 (59.6GB) does not fit.
     {
       match: { hw: "rtx5090", variant: "default", quant: "gguf", strategy: "standard", nodes: "single" },
@@ -125,28 +124,13 @@ export const config = {
       env: [],
       flags: [
         "--model-path {{MODEL_NAME}}",
+        "--tokenizer-path meta-models/Muse-Glimmer-1.5-30B-NVFP4",
+        "--load-format gguf",
+        "--quantization gguf",
         "--reasoning-parser muse",
         "--tool-call-parser muse",
         "--mem-fraction-static 0.85",
-        "--host {{HOST_IP}}",
-        "--port {{PORT}}",
-      ],
-    },
-
-    // --speculative-draft-load-format auto: without it the draft inherits the
-    // target's gguf load format and the loader rejects the draft directory.
-    {
-      match: { hw: "rtx5090", variant: "default", quant: "gguf", strategy: "dflash", nodes: "single" },
-      verificationStatus: "in-progress",
-      env: [],
-      flags: [
-        "--model-path {{MODEL_NAME}}",
-        "--reasoning-parser muse",
-        "--tool-call-parser muse",
-        "--speculative-algorithm DFLASH",
-        "--speculative-draft-model-path {{DRAFT_PATH}}",
-        "--speculative-draft-load-format auto",
-        "--mem-fraction-static 0.85",
+        "--max-running-requests 16",
         "--host {{HOST_IP}}",
         "--port {{PORT}}",
       ],
@@ -161,6 +145,8 @@ export const config = {
         "--reasoning-parser muse",
         "--tool-call-parser muse",
         "--mem-fraction-static 0.9",
+        "--max-running-requests 16",
+        "--kv-cache-dtype bf16",
         "--host {{HOST_IP}}",
         "--port {{PORT}}",
       ],
@@ -180,6 +166,26 @@ export const config = {
         "--speculative-draft-kv-cache-dtype bf16",
         "--speculative-num-draft-tokens 16",
         "--mem-fraction-static 0.9",
+        "--context-length 65536",
+        "--max-running-requests 16",
+        "--kv-cache-dtype bf16",
+        "--host {{HOST_IP}}",
+        "--port {{PORT}}",
+      ],
+    },
+
+    {
+      match: { hw: "rtxpro6000", variant: "default", quant: "gguf", strategy: "standard", nodes: "single" },
+      verificationStatus: "in-progress",
+      env: [],
+      flags: [
+        "--model-path {{MODEL_NAME}}",
+        "--tokenizer-path meta-models/Muse-Glimmer-1.5-30B",
+        "--load-format gguf",
+        "--quantization gguf",
+        "--reasoning-parser muse",
+        "--tool-call-parser muse",
+        "--mem-fraction-static 0.80",
         "--host {{HOST_IP}}",
         "--port {{PORT}}",
       ],
@@ -210,6 +216,7 @@ export const config = {
         "--speculative-algorithm DFLASH",
         "--speculative-draft-model-path {{DRAFT_PATH}}",
         "--mem-fraction-static 0.85",
+        "--context-length 65536",
         "--host {{HOST_IP}}",
         "--port {{PORT}}",
       ],
@@ -224,6 +231,7 @@ export const config = {
         "--reasoning-parser muse",
         "--tool-call-parser muse",
         "--mem-fraction-static 0.85",
+        "--kv-cache-dtype bf16",
         "--host {{HOST_IP}}",
         "--port {{PORT}}",
       ],
@@ -243,13 +251,34 @@ export const config = {
         "--speculative-draft-kv-cache-dtype bf16",
         "--speculative-num-draft-tokens 16",
         "--mem-fraction-static 0.85",
+        "--context-length 65536",
+        "--kv-cache-dtype bf16",
         "--host {{HOST_IP}}",
         "--port {{PORT}}",
       ],
     },
 
-    // GB10: 128GB unified CPU/GPU memory, so the fractions are lower than on a
-    // discrete GPU (the OS and client share the pool).
+    // GB10 shares memory with the host.
+    {
+      match: { hw: "dgx-spark", variant: "default", quant: "gguf", strategy: "standard", nodes: "single" },
+      verificationStatus: "in-progress",
+      env: [],
+      flags: [
+        "--model-path {{MODEL_NAME}}",
+        "--tokenizer-path meta-models/Muse-Glimmer-1.5-30B",
+        "--load-format gguf",
+        "--quantization gguf",
+        "--reasoning-parser muse",
+        "--tool-call-parser muse",
+        "--mem-fraction-static 0.65",
+        "--max-running-requests 16",
+        "--context-length 65536",
+        "--disable-prefill-cuda-graph",
+        "--host {{HOST_IP}}",
+        "--port {{PORT}}",
+      ],
+    },
+
     {
       match: { hw: "dgx-spark", variant: "default", quant: "bf16", strategy: "standard", nodes: "single" },
       verificationStatus: "in-progress",
@@ -275,6 +304,7 @@ export const config = {
         "--speculative-algorithm DFLASH",
         "--speculative-draft-model-path {{DRAFT_PATH}}",
         "--mem-fraction-static 0.65",
+        "--context-length 65536",
         "--host {{HOST_IP}}",
         "--port {{PORT}}",
       ],
@@ -289,6 +319,7 @@ export const config = {
         "--reasoning-parser muse",
         "--tool-call-parser muse",
         "--mem-fraction-static 0.40",
+        "--kv-cache-dtype bf16",
         "--host {{HOST_IP}}",
         "--port {{PORT}}",
       ],
@@ -308,6 +339,7 @@ export const config = {
         "--speculative-draft-kv-cache-dtype bf16",
         "--speculative-num-draft-tokens 16",
         "--mem-fraction-static 0.38",
+        "--kv-cache-dtype bf16",
         "--host {{HOST_IP}}",
         "--port {{PORT}}",
       ],
