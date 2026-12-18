@@ -55,8 +55,14 @@ class TestDeviceMixin(CustomTestCase):
             self.assertEqual(NPUDeviceMixin().get_device_name(0), "Ascend-910")
 
     def test_device_uuid(self):
-        with patch.object(torch, "npu", _npu_ns(), create=True):
+        with (
+            patch.object(torch, "npu", _npu_ns(), create=True),
+            patch(
+                "sglang.srt.platforms.npu._get_npu_phy_id", side_effect=[None, 2]
+            ),
+        ):
             self.assertEqual(NPUDeviceMixin().get_device_uuid(0), "uuid-0")
+            self.assertEqual(NPUDeviceMixin().get_device_uuid(0), "uuid-0-phy2")
 
     def test_empty_cache(self):
         ns = _npu_ns()
