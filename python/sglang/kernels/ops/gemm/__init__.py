@@ -539,6 +539,35 @@ for _op in (
 ):
     register_op(_op, KernelBackend.JIT, _CONVROT_INT8, module="convrot_int8")
 del _op
+# Mirrors SUPPORTED_CAPABILITIES in ops.gemm.convrot_fp8 (pinned by a test).
+_CONVROT_FP8 = frozenset(
+    CapabilityRequirement.cuda(min_sm=sm, max_sm=sm) for sm in ((10, 0), (10, 3))
+)
+for _op in (
+    "gemm.convrot_fp8_rotate_quantize_activation",
+    "gemm.convrot_fp8_fused_linear",
+    "gemm.convrot_fp8_linear_prequant",
+    "gemm.convrot_fp8_gemm_cutlass",
+):
+    register_op(_op, KernelBackend.JIT, _CONVROT_FP8, module="convrot_fp8")
+del _op
+# Built for CC 10.3 only (convrot_fp8_targets_cc103 in ops.gemm.convrot_fp8).
+_CONVROT_FP8_CC103 = frozenset(
+    {CapabilityRequirement.cuda(min_sm=(10, 3), max_sm=(10, 3))}
+)
+for _op in (
+    "gemm.convrot_fp8_zimage_qk_norm_rope_prequant",
+    "gemm.convrot_fp8_zimage_qkv_norm_rope_prequant",
+    "gemm.convrot_fp8_rotate_quantize_gated",
+    "gemm.convrot_fp8_rotate_quantize_layernorm_scale",
+    "gemm.convrot_fp8_rotate_quantize_rmsnorm_scale",
+    "gemm.convrot_fp8_fused_linear_gated",
+    "gemm.convrot_fp8_gemm_cutlass_residual",
+    "gemm.convrot_fp8_fused_linear_residual",
+    "gemm.convrot_fp8_fused_linear_gated_residual",
+):
+    register_op(_op, KernelBackend.JIT, _CONVROT_FP8_CC103, module="convrot_fp8")
+del _op
 register_op("gemm.sm120_fp8_gemv", KernelBackend.JIT, spec.CUDA_SM12X)
 register_op(
     "gemm.nvfp4_moe_mtp_mma", KernelBackend.JIT, _SM120, module="sm120_nvfp4_moe"
