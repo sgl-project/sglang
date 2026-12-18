@@ -150,5 +150,78 @@ class TestMiniMaxSparseSubpackageDispatch(CustomTestCase):
         self.assertEqual(batch.seq_lens.tolist(), [10, 20])
 
 
+class TestRocmBackendGfx942Gates(CustomTestCase):
+    """``rocm_backend``'s gfx950-measured gates now also cover gfx942."""
+
+    def _spec(self, speculative_algorithm=None, score_type="max"):
+        return SimpleNamespace(speculative_algorithm=speculative_algorithm), score_type
+
+    def _patched(self, gfx95, gfx942):
+        from sglang.srt.layers.attention.minimax_sparse import rocm_backend
+
+        return (
+            rocm_backend,
+            patch.object(rocm_backend, "is_gfx95_supported", return_value=gfx95),
+            patch.object(rocm_backend, "is_gfx942_supported", return_value=gfx942),
+        )
+
+    def _backend(self, score_type):
+        return SimpleNamespace(score_type=score_type, kv_pool=None)
+
+    def test_grouped_verify_indexer_enabled_on_gfx942(self):
+        rocm_backend, p95, p942 = self._patched(gfx95=False, gfx942=True)
+        spec, score_type = self._spec(speculative_algorithm="EAGLE")
+        backend = self._backend(score_type)
+        with p95, p942:
+            rocm_backend.init_sparse_backend(backend, spec)
+        self.assertTrue(backend._use_grouped_verify_indexer)
+
+    def test_grouped_verify_indexer_disabled_off_gfx95_and_gfx942(self):
+        rocm_backend, p95, p942 = self._patched(gfx95=False, gfx942=False)
+        spec, score_type = self._spec(speculative_algorithm="EAGLE")
+        backend = self._backend(score_type)
+        with p95, p942:
+            rocm_backend.init_sparse_backend(backend, spec)
+        self.assertFalse(backend._use_grouped_verify_indexer)
+
+    def test_grouped_verify_indexer_requires_speculative_and_max_score(self):
+        rocm_backend, p95, p942 = self._patched(gfx95=False, gfx942=True)
+        with p95, p942:
+            spec, score_type = self._spec(speculative_algorithm=None)
+            backend = self._backend(score_type)
+            rocm_backend.init_sparse_backend(backend, spec)
+            self.assertFalse(backend._use_grouped_verify_indexer)
+
+            spec, score_type = self._spec(
+                speculative_algorithm="EAGLE", score_type="sum"
+            )
+            backend = self._backend(score_type)
+            rocm_backend.init_sparse_backend(backend, spec)
+            self.assertFalse(backend._use_grouped_verify_indexer)
+
+    def test_dense_metadata_unused_on_gfx942_with_no_dense_layers(self):
+        rocm_backend, p95, p942 = self._patched(gfx95=False, gfx942=True)
+        with p95, p942:
+            self.assertTrue(
+                rocm_backend.dense_metadata_unused(
+                    SimpleNamespace(dense_layer_ids=[])
+                )
+            )
+            self.assertFalse(
+                rocm_backend.dense_metadata_unused(
+                    SimpleNamespace(dense_layer_ids=[0])
+                )
+            )
+
+    def test_dense_metadata_used_off_gfx95_and_gfx942(self):
+        rocm_backend, p95, p942 = self._patched(gfx95=False, gfx942=False)
+        with p95, p942:
+            self.assertFalse(
+                rocm_backend.dense_metadata_unused(
+                    SimpleNamespace(dense_layer_ids=[])
+                )
+            )
+
+
 if __name__ == "__main__":
     unittest.main()
