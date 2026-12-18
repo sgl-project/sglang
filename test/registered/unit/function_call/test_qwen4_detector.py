@@ -1235,6 +1235,29 @@ def test_strict_grammar_enforces_the_schema(case):
     assert (len(calls), dropped) == ((1, None) if accepted else (0, MALFORMED))
 
 
+def test_tool_parameters_use_properties_from_root_reference():
+    """A referenced object supplies the grammar and keeps numeric-looking strings."""
+    tools = _strict_tool(
+        {},
+        **{
+            "$ref": "#/$defs/Args",
+            "$defs": {
+                "Args": {
+                    "type": "object",
+                    "properties": {"code": {"type": "string"}},
+                    "required": ["code"],
+                    "additionalProperties": False,
+                },
+            },
+        },
+    )
+    wire = _call("f", code="123")
+    for result in _each_chunking(wire, tools):
+        assert result == ("", [("f", {"code": "123"})], None)
+    _, tag = FunctionCallParser(tools, "qwen4").get_structure_constraint("required")
+    assert _is_grammar_accept_string(Grammar.from_structural_tag(tag), wire)
+
+
 def _each_chunking(text: str, tools: list[Tool]):
     yield _non_stream(text, tools)
     for size in (1, 2, 3, 7):
