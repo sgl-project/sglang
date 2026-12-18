@@ -1,4 +1,4 @@
-"""Tiled GDN ReplaySSM commit: 2 warps (the late-joined side commit) give the bits of the served 1 warp.
+"""Tiled GDN ReplaySSM commit: 2 warps (the late-joined side commit) and 4 warps (Rubin TEP) give the bits of 1 warp.
 
 The commit updates the checkpoint in place, so outputs are compared across warp counts and against the untouched
 slots' initial values instead of being NaN-poisoned.
@@ -78,7 +78,7 @@ def _commit(gdn, state, caches, rows, cursors, *, warps=None):
     with (
         gdn.tiled_commit_warps(warps)
         if warps
-        else mock.patch.object(gdn, "_TILED_COMMIT_WARPS_OVERRIDE", None)
+        else mock.patch.object(gdn, "_TILED_COMMIT_WARPS_OVERRIDE", 1)
     ):
         gdn.commit_gdn_replayssm_circular(
             checkpoint_state=out,
@@ -95,7 +95,8 @@ def _commit(gdn, state, caches, rows, cursors, *, warps=None):
 @pytest.mark.parametrize("seed", [0, 1, 2])
 @pytest.mark.parametrize("residual", [True, False])
 @pytest.mark.parametrize("track", [True, False])
-def test_two_warps_equal_one(seed, residual, track):
+@pytest.mark.parametrize("warps", [2, 4])
+def test_more_warps_equal_one(seed, residual, track, warps):
     from sglang.kernels.ops.attention.linear import gdn_replayssm_spec_decode as gdn
 
     state, caches, rows, cursors = _case(seed, residual=residual, track=track)
@@ -104,7 +105,7 @@ def test_two_warps_equal_one(seed, residual, track):
             caches["d_cache"], caches["k_cache"], H, HV, D, D
         )  # the tiled kernel runs
         served, served_cur = _commit(gdn, state, caches, rows, cursors)
-        side, side_cur = _commit(gdn, state, caches, rows, cursors, warps=2)
+        side, side_cur = _commit(gdn, state, caches, rows, cursors, warps=warps)
         assert torch.equal(served.view(torch.int16), side.view(torch.int16))
         for name in served_cur:
             assert torch.equal(served_cur[name], side_cur[name]), name
@@ -117,5 +118,5 @@ def test_two_warps_equal_one(seed, residual, track):
 
         # Control: the same commit over a doubled value ring must change the folded checkpoints.
         doubled = dict(caches, d_cache=caches["d_cache"] * 2)
-        other, _ = _commit(gdn, state, doubled, rows, cursors, warps=2)
+        other, _ = _commit(gdn, state, doubled, rows, cursors, warps=warps)
         assert not torch.equal(other.view(torch.int16), side.view(torch.int16))
