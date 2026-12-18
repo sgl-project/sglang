@@ -12,9 +12,10 @@
 // Rows of up to 12288 candidates re-stream their third stage once per pass, and T = -inf rows
 // (short rows that keep every key) use the row minimum as T, both on a fallback path.
 //
-// NaN scores are excluded by construction (the indexer emits finite logits >= T). Rows with
-// `count <= k` emit every index. A pivot bin wider than the tie buffer (never seen on real rows)
-// ranks its first 256 elements; the part of the quota beyond them is emitted as -1.
+// Rows with `count <= k` emit every index (unless flagged as candidate underflow). A pivot bin
+// wider than the 256-slot tie buffer is resolved exactly via `radix_ties_large` (4-round 8-bit CTA
+// radix select over the row's fp32 scores). Non-finite scores/thresholds, candidate underflow, or
+// slab overflow are flagged in `bad_rows` / `any_bad` for the graph-safe exact on-GPU fallback.
 #pragma once
 
 #include <sgl_kernel/tensor.h>
@@ -62,6 +63,11 @@ struct TopKCandidatesFP32Params {
   const float* __restrict__ thr;
   const int32_t* __restrict__ out_offsets;  // nullable: added to every emitted index
   int32_t* __restrict__ out;
+  const int32_t* __restrict__ ks;        // nullable: per-row start key for exact underflow check
+  const int32_t* __restrict__ ke;        // nullable: per-row end key for exact underflow check
+  const int32_t* __restrict__ overflow;  // nullable: per-row candidate overflow flag from indexer
+  uint8_t* __restrict__ bad_rows;  // nullable: per-row flag set to 1 on overflow/underflow/non-finite anomaly
+  int32_t* __restrict__ any_bad;   // nullable: device scalar OR-ed with 1 if any row sets bad_rows
   int64_t scores_stride;
   int64_t indices_stride;
   int64_t out_stride;
@@ -104,6 +110,7 @@ struct TopKCandidatesFP32Impl {
     uint32_t pivot_bin;
     uint32_t count_above;
     uint32_t emit_counter;  // packed (ties << 16 | above-pivot)
+    uint32_t bad_row;       // nonzero if non-finite threshold/score or delta observed
     float row_min;
     alignas(8) uint64_t full_bar[kNumStages];
     union alignas(128) {
@@ -130,12 +137,13 @@ struct TopKCandidatesFP32Impl {
 
   // ---- per-element helpers -----------------------------------------------------------------
 
-  // Packed fp16 codes of (score - T) for four scores: lo half = element 0 / 2, hi half = 1 / 3.
+  // Packed fp16 codes of max(score - T, 0) for four scores: lo half = element 0 / 2, hi half = 1 / 3.
   SGL_DEVICE void codes_of(const device::AlignedVector<float, 4>& v, uint32_t& c01, uint32_t& c23) const {
-    // y >= 0 is the slab contract (every candidate is >= T), so round-toward-zero is
-    // round-toward-minus-infinity here; a -0 code is masked by the users
-    c01 = device::ptx::cvt_rz_f16x2(v[1] - thr, v[0] - thr);
-    c23 = device::ptx::cvt_rz_f16x2(v[3] - thr, v[2] - thr);
+    // Clamp y = max(score - T, 0) so minor threshold rounding above the row minimum stays
+    // monotonic in bin 0 (where exact fp32 tie-breaking still orders every score) and
+    // round-toward-zero matches round-toward-minus-infinity.
+    c01 = device::ptx::cvt_rz_f16x2(fmaxf(v[1] - thr, 0.0f), fmaxf(v[0] - thr, 0.0f));
+    c23 = device::ptx::cvt_rz_f16x2(fmaxf(v[3] - thr, 0.0f), fmaxf(v[2] - thr, 0.0f));
   }
 
   // One hit bit per element of a 4-group from the two per-half masks of `set_ge_f16x2`.
@@ -168,6 +176,7 @@ struct TopKCandidatesFP32Impl {
   // Pass 1 over stage `s` resident in buffer `buf`: count it into the histogram.
   SGL_DEVICE void hist_stage(uint32_t buf, uint32_t s) {
     const uint32_t n_s = stage_len(s);
+    bool local_bad = false;
 #pragma unroll
     for (uint32_t g = 0; g < kGroups; ++g) {
       const uint32_t pos = 4 * (g * kBlockSize + tx);
@@ -181,9 +190,16 @@ struct TopKCandidatesFP32Impl {
       const uint32_t nv = valid_in_group(n_s, pos);
 #pragma unroll
       for (uint32_t i = 0; i < 4; ++i) {
-        if (i < nv) atomicAdd(smem.hist + (bin[i] >> 1), (bin[i] & 1u) ? 0x10000u : 1u);
+        if (i < nv) {
+          if (!isfinite(v[i]) || !isfinite(v[i] - thr)) {
+            local_bad = true;
+          } else {
+            atomicAdd(smem.hist + (bin[i] >> 1), (bin[i] & 1u) ? 0x10000u : 1u);
+          }
+        }
       }
     }
+    if (local_bad) smem.bad_row = 1u;
   }
 
   // Pass 2 over stage `s` resident in buffer `buf`: one 16-bit hit mask per thread per class
@@ -374,6 +390,86 @@ struct TopKCandidatesFP32Impl {
     }
   }
 
+  // Exact 4-round 8-bit CTA radix select for wide pivot bins (> kTieCap, up to kMaxCands).
+  // Re-scans global `row` (warm in L2) into smem.radix so neither large tie bins nor mixed
+  // distinct fp32 scores inside the same 12-bit fp16 bin ever truncate or mis-select.
+  SGL_DEVICE void radix_ties_large(int32_t* ids, uint32_t quota, uint32_t pivot, uint32_t pivot_total) {
+    auto& r = smem.radix;
+    uint32_t prefix_val = 0, prefix_mask = 0;
+    uint32_t remain = quota;
+    uint32_t total = pivot_total;
+    if (tx < 256) r.hist[0][tx] = 0;
+    if (tx == 0) r.counter = 0, r.eq_counter = 0;
+    __syncthreads();
+#pragma unroll
+    for (uint32_t round = 0; round < 4; ++round) {
+      const uint32_t shift = 24 - 8 * round;
+      uint32_t* hist = r.hist[round % 2];
+      for (uint32_t i = tx; i < n; i += kBlockSize) {
+        const float val = __ldg(row + i);
+        const uint32_t c = device::ptx::cvt_rz_f16x2(0.0f, fmaxf(val - thr, 0.0f));
+        if (((c >> 3) & 0xFFFu) == pivot) {
+          const uint32_t bits = __float_as_uint(val);
+          const uint32_t key = bits ^ (static_cast<uint32_t>(static_cast<int32_t>(bits) >> 31) | 0x80000000u);
+          if ((key & prefix_mask) == prefix_val) {
+            atomicAdd(&hist[(key >> shift) & 0xFFu], 1u);
+          }
+        }
+      }
+      if (tx < 256) r.hist[(round + 1) % 2][tx] = 0;
+      __syncthreads();
+      const uint32_t cnt = tx < 256 ? hist[tx] : 0;
+      const uint32_t inc = device::warp::inclusive_sum(cnt, lane_id);
+      if (lane_id == device::kWarpThreads - 1) smem.warp_sums[warp_id] = inc;
+      __syncthreads();
+      if (tx < 256) {
+        uint32_t prefix = inc;
+        for (uint32_t w = 0; w < warp_id; ++w) {
+          prefix += smem.warp_sums[w];
+        }
+        const uint32_t above = total - prefix;
+        if (above < remain && above + cnt >= remain) r.match[0] = tx, r.match[1] = above, r.match[2] = cnt;
+      }
+      __syncthreads();
+      const uint32_t bin = r.match[0];
+      const uint32_t above_bin = r.match[1];
+      const uint32_t bin_cnt = r.match[2];
+      if (above_bin > 0) {
+        for (uint32_t i = tx; i < n; i += kBlockSize) {
+          const float val = __ldg(row + i);
+          const uint32_t c = device::ptx::cvt_rz_f16x2(0.0f, fmaxf(val - thr, 0.0f));
+          if (((c >> 3) & 0xFFFu) == pivot) {
+            const uint32_t bits = __float_as_uint(val);
+            const uint32_t key = bits ^ (static_cast<uint32_t>(static_cast<int32_t>(bits) >> 31) | 0x80000000u);
+            if ((key & prefix_mask) == prefix_val && ((key >> shift) & 0xFFu) > bin) {
+              const uint32_t dst = atomicAdd(&r.counter, 1u);
+              if (dst < quota) ids[dst] = static_cast<int32_t>(i);
+            }
+          }
+        }
+      }
+      remain -= above_bin;
+      total = bin_cnt;
+      prefix_val |= bin << shift;
+      prefix_mask |= 0xFFu << shift;
+      __syncthreads();
+      if (remain == 0) return;
+    }
+    // Survivors share the exact k-th fp32 score: take the first `remain` elements.
+    for (uint32_t i = tx; i < n; i += kBlockSize) {
+      const float val = __ldg(row + i);
+      const uint32_t c = device::ptx::cvt_rz_f16x2(0.0f, fmaxf(val - thr, 0.0f));
+      if (((c >> 3) & 0xFFFu) == pivot) {
+        const uint32_t bits = __float_as_uint(val);
+        const uint32_t key = bits ^ (static_cast<uint32_t>(static_cast<int32_t>(bits) >> 31) | 0x80000000u);
+        if (key == prefix_val) {
+          const uint32_t slot = atomicAdd(&r.eq_counter, 1u);
+          if (slot < remain) ids[quota - remain + slot] = static_cast<int32_t>(i);
+        }
+      }
+    }
+  }
+
   // ---- the kernel body ---------------------------------------------------------------------
 
   SGL_DEVICE void run(const TopKCandidatesFP32Params& params) {
@@ -396,7 +492,12 @@ struct TopKCandidatesFP32Impl {
         ptx::cp_async_bulk_g2s(smem.data[0], row, kStageBytes, &smem.full_bar[0]);
       }
     } else if (warp_id == 1) {
-      if (lane_id == 0) smem.emit_counter = 0;
+      if (lane_id == 0) {
+        smem.emit_counter = 0;
+        smem.bad_row = 0;
+        smem.pivot_bin = 0;
+        smem.count_above = 0;
+      }
     } else if (warp_id >= 4) {
       // 8-byte stores: STS.128 does not reach the full shared-memory store bandwidth
       AlignedVector<uint32_t, 2> zeros;
@@ -405,21 +506,43 @@ struct TopKCandidatesFP32Impl {
     }
     // every thread loads the per-row scalars itself; the loads overlap the barrier below
     PDLWaitPrimary<true>();
-    n = min(static_cast<uint32_t>(params.count[bx]), params.cap);
+    const int32_t raw_count = params.count[bx];
+    n = min(static_cast<uint32_t>(raw_count), params.cap);
     thr = params.thr[bx];
     const int32_t off = params.out_offsets != nullptr ? params.out_offsets[bx] : 0;
+    const bool has_range = (params.ks != nullptr && params.ke != nullptr);
+    const int32_t row_len = has_range ? max(params.ke[bx] - params.ks[bx], 0) : static_cast<int32_t>(kTopK);
+    const int32_t need_k = min(row_len, static_cast<int32_t>(kTopK));
+    const bool early_ovf = (params.overflow != nullptr) && (params.overflow[bx] != 0);
+    const bool early_under = has_range && (raw_count < need_k);
+    const bool early_bad_thr = (row_len > 0) && (thr != -INFINITY) && !isfinite(thr);
+    const bool early_bad = early_ovf || early_under || early_bad_thr;
     __syncthreads();
 
     const auto indices_row = params.indices + bx * params.indices_stride;
     const auto out = params.out + bx * params.out_stride;
+    if (early_bad && params.bad_rows != nullptr) {
+      if (tx == 0) {
+        params.bad_rows[bx] = 1u;
+        if (params.any_bad != nullptr) atomicOr(params.any_bad, 1);
+        ptx::mbar_wait_parity(&smem.full_bar[0], 0);  // no CTA exits with a copy in flight
+      }
+      return PDLTriggerSecondary<true>();
+    }
     if (n <= kTopK) {  // every candidate is selected, -1 past the row
       static_loop<kTopK, kBlockSize>(tx, [&](uint32_t t) {
         out[t] = t < n ? indices_row[t] + off : -1;  //
       });
       if (tx == 0) {
+        if (params.bad_rows != nullptr) {
+          params.bad_rows[bx] = 0u;
+        }
         ptx::mbar_wait_parity(&smem.full_bar[0], 0);  // no CTA exits with a copy in flight
       }
       return PDLTriggerSecondary<true>();
+    }
+    if (tx == 0 && thr != -INFINITY && !isfinite(thr)) {
+      smem.bad_row = 1u;
     }
     const auto num_stages = div_ceil(n, kStageElems);
     __builtin_assume(num_stages == 1 || num_stages == 2 || num_stages == 3);
@@ -479,6 +602,14 @@ struct TopKCandidatesFP32Impl {
       }
     }
     __syncthreads();
+    if (smem.bad_row != 0) {
+      if (tx == 0 && params.bad_rows != nullptr) {
+        params.bad_rows[bx] = 1u;
+        if (params.any_bad != nullptr) atomicOr(params.any_bad, 1);
+      }
+      static_loop<kTopK, kBlockSize>(tx, [&](uint32_t t) { out[t] = -1; });
+      return PDLTriggerSecondary<true>();
+    }
 
     find_pivot();
     const uint32_t pivot = smem.pivot_bin;
@@ -512,16 +643,24 @@ struct TopKCandidatesFP32Impl {
     __syncthreads();
 
     // ---- rank the tie buffer by exact score ----
-    // the pivot bin's population, clamped to the tie buffer (a wider bin keeps its first kTieCap)
-    const uint32_t num_ties = min(smem.emit_counter >> 16, kTieCap);
-    const uint32_t taken = min(quota, num_ties);
-    // == kTopK unless the pivot bin overflowed: the slots past it gather a placeholder and store -1
+    // Handle both fast small pivot bins (<= kTieCap) and wide pivot bins (> kTieCap, exact radix)
+    const uint32_t pivot_total = smem.emit_counter >> 16;
+    const bool wide_pivot = pivot_total > kTieCap;
+    const uint32_t num_ties = min(pivot_total, kTieCap);
+    const uint32_t taken = wide_pivot ? min(quota, pivot_total) : min(quota, num_ties);
     const uint32_t first_hole = count_above + taken;
+    if (tx == 0 && params.bad_rows != nullptr) {
+      const bool row_bad = (smem.bad_row != 0) || (first_hole < kTopK);
+      params.bad_rows[bx] = row_bad ? 1u : 0u;
+      if (row_bad && params.any_bad != nullptr) atomicOr(params.any_bad, 1);
+    }
     int32_t* const tie_ids = smem.sel.ids + count_above;
     for (uint32_t i = taken + tx; i < quota; i += kBlockSize) {
       tie_ids[i] = 0;
     }
-    if (num_ties == taken) {  // every tie is taken
+    if (wide_pivot) {
+      radix_ties_large(tie_ids, taken, pivot, pivot_total);
+    } else if (num_ties == taken) {  // every tie is taken
       if (tx < num_ties) tie_ids[tx] = static_cast<int32_t>(~static_cast<uint32_t>(smem.sel.tie_key[tx]));
     } else if (num_ties <= kWarpThreads) {
       rank_ties<1>(tie_ids, num_ties, taken);
@@ -594,7 +733,12 @@ struct TopKCandidatesFP32Kernel {
       const tvm::ffi::TensorView count,
       const tvm::ffi::TensorView thr,
       const tvm::ffi::Optional<tvm::ffi::TensorView> out_offsets,
-      const tvm::ffi::TensorView out) {
+      const tvm::ffi::TensorView out,
+      const tvm::ffi::Optional<tvm::ffi::TensorView> ks,
+      const tvm::ffi::Optional<tvm::ffi::TensorView> ke,
+      const tvm::ffi::Optional<tvm::ffi::TensorView> overflow,
+      const tvm::ffi::Optional<tvm::ffi::TensorView> bad_rows,
+      const tvm::ffi::Optional<tvm::ffi::TensorView> any_bad) {
     using namespace host;
     auto R = SymbolicSize{"rows"};
     auto L = SymbolicSize{"cap"};
@@ -636,6 +780,11 @@ struct TopKCandidatesFP32Kernel {
         .thr = static_cast<const float*>(thr.data_ptr()),
         .out_offsets = nullptr,
         .out = static_cast<int32_t*>(out.data_ptr()),
+        .ks = nullptr,
+        .ke = nullptr,
+        .overflow = nullptr,
+        .bad_rows = nullptr,
+        .any_bad = nullptr,
         .scores_stride = S.unwrap(),
         .indices_stride = SI.unwrap(),
         .out_stride = O.unwrap(),
@@ -647,6 +796,32 @@ struct TopKCandidatesFP32Kernel {
           .with_device(device_)
           .verify(out_offsets.value());
       params.out_offsets = static_cast<const int32_t*>(out_offsets.value().data_ptr());
+    }
+    if (ks.has_value()) {
+      TensorMatcher({R}).with_dtype<int32_t>().with_device(device_).verify(ks.value());
+      params.ks = static_cast<const int32_t*>(ks.value().data_ptr());
+    }
+    if (ke.has_value()) {
+      TensorMatcher({R}).with_dtype<int32_t>().with_device(device_).verify(ke.value());
+      params.ke = static_cast<const int32_t*>(ke.value().data_ptr());
+    }
+    if (overflow.has_value()) {
+      TensorMatcher({R}).with_dtype<int32_t>().with_device(device_).verify(overflow.value());
+      params.overflow = static_cast<const int32_t*>(overflow.value().data_ptr());
+    }
+    if (bad_rows.has_value()) {
+      TensorMatcher({R})  // bad_rows
+          .with_dtype<uint8_t>()
+          .with_device(device_)
+          .verify(bad_rows.value());
+      params.bad_rows = static_cast<uint8_t*>(bad_rows.value().data_ptr());
+    }
+    if (any_bad.has_value()) {
+      TensorMatcher({1})  // any_bad
+          .with_dtype<int32_t>()
+          .with_device(device_)
+          .verify(any_bad.value());
+      params.any_bad = static_cast<int32_t*>(any_bad.value().data_ptr());
     }
     const auto device = device_.unwrap();
     runtime::set_max_dynamic_smem_per_device<kernel>(device, C::kSmemBytes);

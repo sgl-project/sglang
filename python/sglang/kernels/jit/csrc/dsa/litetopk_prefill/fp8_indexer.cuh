@@ -12,14 +12,11 @@
 //
 // Layout (vLLM #60618): each math warpgroup owns half of the rows (128 row x
 // head columns) and scans both halves of every tile, so one KV tile serves all
-// the CTA's rows.
-// Linear-term trick (vLLM #60618): relu(s) w = (|s| w + s w) / 2; the s w half
-// comes from the tensor core as 16 extra B rows per warpgroup (N = 144), so
-// the scores are not bitwise DeepGEMM's.
+// the CTA's rows. Scores are reduced directly via per-head ReLU (`max(s, 0) * w`),
+// matching DeepGEMM `fp8_mqa_logits` without linear-term cancellation error.
 //
 // Roles (384 threads): warps 0-7 math (two warpgroups), warp 8 TMA producer,
-// warp 9 UMMA issuer, warps 10-11 candidate drains (warp 10 also allocates
-// TMEM, warp 11 writes the linear-term rows the math warps did not).
+// warp 9 UMMA issuer, warps 10-11 candidate drains (warp 10 also allocates TMEM).
 #pragma once
 
 #include <sgl_kernel/once.h>
@@ -198,29 +195,26 @@ struct WeightsSmem {  // broadcast loads from shared memory (the sample tiles)
 };
 
 // Partial reduction over the 16 head columns [j0, j0 + 16) of one row (`acc`
-// holds them), accumulating the two chains of reduce_heads_lin in its order: a
-// 16-column part of the row can reduce while the next part lands.
+// holds them), computing exact per-head ReLU `max(s_h, 0) * w_h`.
 template <typename Weights>
-SGL_DEVICE void reduce_part_lin(const float* acc, const Weights& w, uint32_t j0, float2& sum_0, float2& sum_1) {
+SGL_DEVICE void reduce_part_relu(const float* acc, const Weights& w, uint32_t j0, float2& sum_0, float2& sum_1) {
 #pragma unroll
   for (uint32_t j = 0; j < 16; j += 4) {
-    const auto a_0 = make_float2(fabsf(acc[j]), fabsf(acc[j + 1]));
-    const auto a_1 = make_float2(fabsf(acc[j + 2]), fabsf(acc[j + 3]));
+    const auto a_0 = make_float2(fmaxf(acc[j], 0.0f), fmaxf(acc[j + 1], 0.0f));
+    const auto a_1 = make_float2(fmaxf(acc[j + 2], 0.0f), fmaxf(acc[j + 3], 0.0f));
     sum_0 = math::fma_f32x2(a_0, w.pair(j0 + j), sum_0);
     sum_1 = math::fma_f32x2(a_1, w.pair(j0 + j + 2), sum_1);
   }
 }
-// Linear-term reduction: (sum_h |s_h| w'_h + L0 + L1 + 2^-8 (L2 + L3)) * scale,
-// with w' = w / (2 s_r) and L_t = term_t(q') . k from the extra B rows; the
-// caller multiplies by s_r.
+// Exact per-head ReLU reduction: (sum_h max(s_h, 0) * w_h) * scale.
 template <uint32_t kNumHeads, typename Weights>
-SGL_DEVICE float reduce_heads_lin(const float* acc, const float* lin, const Weights& w, float scale) {
-  float2 sum_0 = make_float2(lin[0], lin[1]);
-  float2 sum_1 = math::mul_f32x2(make_float2(lin[2], lin[3]), make_float2(0x1p-8f, 0x1p-8f));
+SGL_DEVICE float reduce_heads_relu(const float* acc, const Weights& w, float scale) {
+  float2 sum_0 = make_float2(0.0f, 0.0f);
+  float2 sum_1 = make_float2(0.0f, 0.0f);
 #pragma unroll
   for (uint32_t j = 0; j < kNumHeads; j += 4) {
-    sum_0 = math::fma_f32x2(make_float2(fabsf(acc[j]), fabsf(acc[j + 1])), w.pair(j), sum_0);
-    sum_1 = math::fma_f32x2(make_float2(fabsf(acc[j + 2]), fabsf(acc[j + 3])), w.pair(j + 2), sum_1);
+    sum_0 = math::fma_f32x2(make_float2(fmaxf(acc[j], 0.0f), fmaxf(acc[j + 1], 0.0f)), w.pair(j), sum_0);
+    sum_1 = math::fma_f32x2(make_float2(fmaxf(acc[j + 2], 0.0f), fmaxf(acc[j + 3], 0.0f)), w.pair(j + 2), sum_1);
   }
   const auto sum = math::add_f32x2(sum_0, sum_1);
   return (sum.x + sum.y) * scale;
@@ -241,13 +235,9 @@ struct Fp8IndexerImpl {
   static constexpr uint32_t kSplitKV = 256;
   static constexpr uint32_t kUmmaM = 128;
   static constexpr uint32_t kUmmaK = 32;
-  static constexpr uint32_t kLinTerms = 4;  // e4m3 terms of q' per row
-  // Linear-term B rows per warpgroup, padded to 16 (an M = 128 UMMA takes N in steps of 16); the padding rows are
-  // never written and their TMEM columns never read.
-  static constexpr uint32_t kLinRows = div_ceil(kRowsPerWG * kLinTerms, 16u) * 16u;
   static constexpr uint32_t kHeadCols = kRowsPerWG * kNumHeads;  // per warpgroup
-  static constexpr uint32_t kUmmaN = kHeadCols + kLinRows;
-  static constexpr uint32_t kNumTmemStages = 3;
+  static constexpr uint32_t kUmmaN = kHeadCols;
+  static constexpr uint32_t kNumTmemStages = 4;
   static constexpr uint32_t kNumTmemCols = 512;
   static constexpr uint32_t kSlotsPerTile = 4;  // MMAs (TMEM slots) per KV tile
   // Threshold samples are single keys on an odd stride: 65 up to 512K keys of span, 129 up to 1M, 257 above (at most
@@ -256,11 +246,10 @@ struct Fp8IndexerImpl {
   static constexpr uint32_t sample_stride(uint32_t m) {
     return m == 0 ? 65u : m == 1 ? 129u : 257u;
   }
-  // Q stage: [lin WG0 16 | Q 256 | lin WG1 16] (each warpgroup's B is kUmmaN contiguous rows), 128 B swizzled rows.
+  // Q stage: 256 swizzled rows (128 per warpgroup).
   static constexpr uint32_t kQTmaRows = kBlockQ * kNumHeads;
   static constexpr uint32_t kQTmaBytes = kQTmaRows * kHeadDim;
-  static constexpr uint32_t kQTmaRowOffset = kLinRows;
-  static constexpr uint32_t kQRows = kQTmaRows + 2 * kLinRows;
+  static constexpr uint32_t kQRows = kQTmaRows;
   static constexpr uint32_t kQBytes = kQRows * kHeadDim;
   static constexpr uint32_t kKVBytes = kSplitKV * kHeadDim;  // 32 KB
   static constexpr uint32_t kWBytes = kBlockQ * kNumHeads * 4;
@@ -281,24 +270,13 @@ struct Fp8IndexerImpl {
   static constexpr uint32_t kMathRegs = 224, kSpecRegs = 56;
   static_assert(kNumTmemStages * kUmmaN <= kNumTmemCols);
   static_assert(kHeadCols == kUmmaM && kUmmaN % 16 == 0 && kUmmaN <= 256, "UMMA shape");
-  static_assert(kQBytes % 1024 == 0 && kQTmaRowOffset * kHeadDim % 1024 == 0, "swizzle atoms");
+  static_assert(kQBytes % 1024 == 0, "swizzle atoms");
   using tcgen05 = ptx::TCGen05<1>;
   enum Barrier { BAR_MATH = 1 };
 
   // B operand base row of warpgroup `wg` within the Q stage.
   SGL_DEVICE static constexpr uint32_t b_row_base(uint32_t wg) {
     return wg * kUmmaN;
-  }
-  // TMEM column of row i's heads / linear terms within a slot, for warpgroup `wg`.
-  SGL_DEVICE static constexpr uint32_t slot_heads_col(uint32_t wg) {
-    return wg == 0 ? kLinRows : 0;
-  }
-  SGL_DEVICE static constexpr uint32_t slot_lin_col(uint32_t wg) {
-    return wg == 0 ? 0 : kHeadCols;
-  }
-  // Byte offset of the linear-term rows of warpgroup `wg` in the Q stage.
-  SGL_DEVICE static constexpr uint32_t lin_bytes(uint32_t wg) {
-    return wg == 0 ? 0 : (kLinRows + kQTmaRows) * kHeadDim;
   }
 
   struct Smem {
@@ -315,10 +293,6 @@ struct Fp8IndexerImpl {
     uint64_t h_full[2][2];   // [bank][warpgroup]: arrived by the warpgroup's 128 threads
     uint64_t h_empty[2][2];  // [bank][warpgroup]: arrived by its drain warp
     uint64_t drain_done;
-    // Linear term: per Q stage the row scales s_r and the weights as w / (2 s_r).
-    float lin_scale[kNumQStages][kBlockQ];
-    alignas(16) float wscaled[kNumQStages][kBlockQ * kNumHeads];
-    uint64_t full_lin[kNumQStages];
     float thr[kBlockQ];
     uint32_t cnt[kBlockQ];  // candidates of a whole block's rows
     uint32_t sel_bin[kBlockQ];
@@ -478,83 +452,6 @@ struct Fp8IndexerImpl {
     return u;
   }
 
-  // One warp: the linear-term rows [r_begin, r_end) of Q stage `qs`. q'_r = sum_h (w_rh / 2) q_rh (lane l owns dims
-  // 4l..4l+3) is split into four e4m3 terms: terms 0, 1 at the power-of-two row scale s_r, terms 2, 3 at s_r 2^-8
-  // (the residual after two terms is <= 0.5 ulp, so x256 does not saturate). Term t of row r is B row 4 (r % 4) + t
-  // of its warpgroup's linear rows, swizzled like Q. Also writes w / (2 s_r) and s_r, and fences the stores for the
-  // UMMA.
-  SGL_DEVICE static void write_lin_rows(Smem& smem, uint32_t qs, uint32_t lane_id, uint32_t r_begin, uint32_t r_end) {
-    uint8_t* const qstage = smem.q[qs];
-    const uint8_t* q = qstage + kQTmaRowOffset * kHeadDim;
-    const float* const weights = smem.weights[qs];
-#pragma unroll 1
-    for (uint32_t r = r_begin; r < r_end; ++r) {
-      float acc[4] = {0.f, 0.f, 0.f, 0.f};
-#pragma unroll
-      for (uint32_t h = 0; h < kNumHeads; ++h) {
-        const uint32_t row = r * kNumHeads + h;
-        const uint32_t packed =
-            *reinterpret_cast<const uint32_t*>(q + sw128_off(row, lane_id >> 2) + (lane_id & 3u) * 4u);
-        const float wv = weights[r * kNumHeads + h] * 0.5f;
-        const __half2_raw lo =
-            __nv_cvt_fp8x2_to_halfraw2(static_cast<__nv_fp8x2_storage_t>(packed & 0xffffu), __NV_E4M3);
-        const __half2_raw hi = __nv_cvt_fp8x2_to_halfraw2(static_cast<__nv_fp8x2_storage_t>(packed >> 16), __NV_E4M3);
-        const float2 f0 = __half22float2(*reinterpret_cast<const __half2*>(&lo));
-        const float2 f1 = __half22float2(*reinterpret_cast<const __half2*>(&hi));
-        acc[0] = fmaf(wv, f0.x, acc[0]);
-        acc[1] = fmaf(wv, f0.y, acc[1]);
-        acc[2] = fmaf(wv, f1.x, acc[2]);
-        acc[3] = fmaf(wv, f1.y, acc[3]);
-      }
-      float m = fmaxf(fmaxf(fabsf(acc[0]), fabsf(acc[1])), fmaxf(fabsf(acc[2]), fabsf(acc[3])));
-      m = warp::reduce_max(m);
-      // s >= m / 448 keeps term 0 finite; clamped so 1 / s stays finite too.
-      int e = -120;
-      if (m > 0.f && isfinite(m)) {
-        frexpf(m * (1.0f / 448.0f), &e);
-        e = max(e, -120);
-      }
-      const float sr = ldexpf(1.0f, e), inv_s = ldexpf(1.0f, -e);
-      float res[4];
-#pragma unroll
-      for (uint32_t d = 0; d < 4; ++d) {
-        res[d] = acc[d] * inv_s;
-      }
-      uint8_t* lin_rows = qstage + lin_bytes(r / kRowsPerWG);
-#pragma unroll
-      for (uint32_t t = 0; t < kLinTerms; ++t) {
-        const __nv_fp8x2_storage_t c01 =
-            __nv_cvt_float2_to_fp8x2(make_float2(res[0], res[1]), __NV_SATFINITE, __NV_E4M3);
-        const __nv_fp8x2_storage_t c23 =
-            __nv_cvt_float2_to_fp8x2(make_float2(res[2], res[3]), __NV_SATFINITE, __NV_E4M3);
-        const __half2_raw d01 = __nv_cvt_fp8x2_to_halfraw2(c01, __NV_E4M3);
-        const __half2_raw d23 = __nv_cvt_fp8x2_to_halfraw2(c23, __NV_E4M3);
-        const float2 g01 = __half22float2(*reinterpret_cast<const __half2*>(&d01));
-        const float2 g23 = __half22float2(*reinterpret_cast<const __half2*>(&d23));
-        res[0] -= g01.x;
-        res[1] -= g01.y;
-        res[2] -= g23.x;
-        res[3] -= g23.y;
-        if (t == 1) {
-#pragma unroll
-          for (uint32_t d = 0; d < 4; ++d) {
-            res[d] *= 256.0f;
-          }
-        }
-        const uint32_t n = (r % kRowsPerWG) * kLinTerms + t;
-        *reinterpret_cast<uint32_t*>(lin_rows + sw128_off(n, lane_id >> 2) + (lane_id & 3u) * 4u) =
-            static_cast<uint32_t>(c01) | (static_cast<uint32_t>(c23) << 16);
-      }
-#pragma unroll
-      for (uint32_t h = 0; h < kNumHeads; h += 32) {
-        smem.wscaled[qs][r * kNumHeads + h + lane_id] = weights[r * kNumHeads + h + lane_id] * 0.5f * inv_s;
-      }
-      if (lane_id == 0) smem.lin_scale[qs][r] = sr;
-    }
-    ptx::fence_proxy_async_shared();  // generic smem writes before the UMMA reads them
-    __syncwarp();
-  }
-
   // The TMA warp: per unit its block's Q and weights, then a whole or sample unit's sample tiles, then the scan
   // tiles.
   SGL_DEVICE static void
@@ -572,7 +469,7 @@ struct Fp8IndexerImpl {
         ptx::mbar_wait_parity(&smem.empty_q[qs], qph ^ 1);
         ptx::mbar_arrive_expect_tx(&smem.full_q[qs], kQTmaBytes + kWBytes);
         ptx::cp_async_bulk_tensor_2d(
-            ptx::to_shared(smem.q[qs] + kQTmaRowOffset * kHeadDim),
+            ptx::to_shared(smem.q[qs]),
             &tmaps.q,
             0,
             static_cast<int32_t>(b.blk * kQTmaRows),
@@ -650,7 +547,6 @@ struct Fp8IndexerImpl {
       const BlockInfo& b = u.b;
       const auto [qs, qph] = q_pipe.advance();
       ptx::mbar_wait_parity(&smem.full_q[qs], qph);
-      ptx::mbar_wait_parity(&smem.full_lin[qs], qph);
       tcgen05::fence_after_thread_sync();
       const auto b_desc = q_desc0.advance_bytes(qs * kQBytes);
       const uint32_t total = u.sample_tiles + u.t1 - u.t0;
@@ -787,8 +683,6 @@ struct Fp8IndexerImpl {
     const uint32_t tid_wg = threadIdx.x % 128;
     // TMEM lane quadrant of this warp.
     const uint32_t taddr = tmem_base + ((warp_id % 4) * 32u << 16);
-    const uint32_t heads_col = slot_heads_col(wg);
-    const uint32_t lin_col = slot_lin_col(wg);
     const uint32_t row0 = wg * kRowsPerWG;  // this warpgroup's first row of the block
     // Whether this lane writes the block's per-row outputs of row row0 + lane_id.
     const bool row_owner = warp_id % 4 == 0 && lane_id < kRowsPerWG;
@@ -838,13 +732,7 @@ struct Fp8IndexerImpl {
       }
       if (row_owner) smem.cnt[row0 + lane_id] = 0;
       ptx::mbar_wait_parity(&smem.full_q[qs], qph);
-      ptx::mbar_wait_parity(&smem.full_lin[qs], qph);
-      float row_s[kRowsPerWG];
-#pragma unroll
-      for (uint32_t i = 0; i < kRowsPerWG; ++i) {
-        row_s[i] = smem.lin_scale[qs][row0 + i];
-      }
-      const float* const w_src = smem.wscaled[qs] + row0 * kNumHeads;
+      const float* const w_src = smem.weights[qs] + row0 * kNumHeads;
       // The sample tiles read the weights from shared memory; the registers are loaded right before the scan (not
       // live across the sample code).
       const auto row_weights_s = [&](uint32_t i) { return WeightsSmem{&w_src[i * kNumHeads]}; };
@@ -879,15 +767,13 @@ struct Fp8IndexerImpl {
 #pragma unroll
           for (uint32_t i = 0; i < kRowsPerWG; ++i) {
             float acc[kNumHeads];
-            float lin[kLinTerms];
-            tcgen05::ld_32x32b<kNumHeads>(taddr + ts * kUmmaN + heads_col + i * kNumHeads, acc);
-            tcgen05::ld_32x32b<kLinTerms>(taddr + ts * kUmmaN + lin_col + i * kLinTerms, lin);
+            tcgen05::ld_32x32b<kNumHeads>(taddr + ts * kUmmaN + i * kNumHeads, acc);
             tcgen05::wait_ld();
             if (i == kRowsPerWG - 1) {
               tcgen05::fence_before_thread_sync();
               ptx::mbar_arrive(&smem.empty_tmem[ts]);
             }
-            const float score = reduce_heads_lin<kNumHeads>(acc, lin, row_weights_s(i), scale) * row_s[i];
+            const float score = reduce_heads_relu<kNumHeads>(acc, row_weights_s(i), scale);
             const bool valid = ((need_t >> i) & 1u) && (key - ks[i]) < len[i] && key < slimit;
             code[i] = valid ? f16_code(ptx::cvt_rm_f16_f32(score)) : 0u;  // 0: not a sample (no real code is 0)
             if (valid) hist_add(smem.hist[row0 + i], code[i] >> 8);
@@ -957,13 +843,12 @@ struct Fp8IndexerImpl {
       // ---- main scan ----
       // One tile; `edge`: the per-key range check is needed (some row does not see the whole tile). TMEM is read in
       // 16-column parts into two landing buffers: a part lands while the previous one reduces, also across rows and
-      // slots (36 registers next to the register weights, no spills).
-      float acc_a[16], lin_a[kLinTerms];
-      float acc_b[16], lin_b[kLinTerms];
-      // Part of a row: columns [c0, c0 + 16) of row r (the linear columns with the first part).
-      const auto load_half = [&](uint32_t ts, uint32_t r, uint32_t c0, float* acc, float* lin) {
-        tcgen05::ld_32x32b<16>(taddr + ts * kUmmaN + heads_col + r * kNumHeads + c0, acc);
-        if (c0 == 0) tcgen05::ld_32x32b<kLinTerms>(taddr + ts * kUmmaN + lin_col + r * kLinTerms, lin);
+      // slots (32 registers next to the register weights, no spills).
+      float acc_a[16];
+      float acc_b[16];
+      // Part of a row: columns [c0, c0 + 16) of row r.
+      const auto load_half = [&](uint32_t ts, uint32_t r, uint32_t c0, float* acc) {
+        tcgen05::ld_32x32b<16>(taddr + ts * kUmmaN + r * kNumHeads + c0, acc);
       };
       const auto scan_tile = [&](uint32_t t, auto edge) {
         const uint32_t bank = emit_epoch & 1;
@@ -977,7 +862,7 @@ struct Fp8IndexerImpl {
         auto [ts, tph] = tmem_pipe.advance(2);
         ptx::mbar_wait_parity(&smem.full_tmem[ts], tph);
         tcgen05::fence_after_thread_sync();
-        load_half(ts, 0, 0, acc_a, lin_a);
+        load_half(ts, 0, 0, acc_a);
         ptx::mbar_wait_parity(&smem.full_kv[s], ph);
 #pragma unroll
         for (uint32_t h = 0; h < kKeysPerThread; ++h) {
@@ -1010,29 +895,29 @@ struct Fp8IndexerImpl {
           // its register scoreboard; `wait::ld` is only needed before the slot release.
 #pragma unroll
           for (uint32_t r = 0; r < kRowsPerWG; ++r) {
-            float2 s0 = make_float2(lin_a[0], lin_a[1]);
-            float2 s1 = math::mul_f32x2(make_float2(lin_a[2], lin_a[3]), make_float2(0x1p-8f, 0x1p-8f));
+            float2 s0 = make_float2(0.0f, 0.0f);
+            float2 s1 = make_float2(0.0f, 0.0f);
             bool more = true;
 #pragma unroll
             for (uint32_t c = 0; c < kNumHeads; c += 32) {
-              load_half(ts, r, c + 16, acc_b, lin_b);
-              reduce_part_lin(acc_a, row_weights(r), c, s0, s1);
+              load_half(ts, r, c + 16, acc_b);
+              reduce_part_relu(acc_a, row_weights(r), c, s0, s1);
               if (c + 32 < kNumHeads) {
-                load_half(ts, r, c + 32, acc_a, lin_a);
+                load_half(ts, r, c + 32, acc_a);
               } else if (r + 1 < kRowsPerWG) {
-                load_half(ts, r + 1, 0, acc_a, lin_a);
+                load_half(ts, r + 1, 0, acc_a);
               } else {
                 tcgen05::wait_ld();  // every load of the slot landed: the slot is free
                 more = next_slot();
               }
-              reduce_part_lin(acc_b, row_weights(r), c + 16, s0, s1);
+              reduce_part_relu(acc_b, row_weights(r), c + 16, s0, s1);
             }
             const auto sum = math::add_f32x2(s0, s1);
-            score[r] = ((sum.x + sum.y) * scale) * row_s[r];
+            score[r] = (sum.x + sum.y) * scale;
             pass[r] = score[r] >= thr[r];
             if constexpr (decltype(edge)::value) pass[r] = pass[r] && (key - ks[r]) < len[r];
             any |= pass[r];
-            if (r + 1 == kRowsPerWG && more) load_half(ts, 0, 0, acc_a, lin_a);
+            if (r + 1 == kRowsPerWG && more) load_half(ts, 0, 0, acc_a);
           }
           // Emission: one any-vote, then the row ballots back to back and predicated slot stores (fixed slot
           // [tile in interval][half][lane] per row, exact fp32); the votes stay off the reduce chain.
@@ -1091,16 +976,6 @@ struct Fp8IndexerImpl {
         for (; t < t1; ++t) {
           scan_tile(t, std::true_type{});
         }
-      }
-      // The next block's linear-term rows, one row per math warp, while the drains finish (its Q landed long ago:
-      // the stage was free since the block before this one ended).
-      if (warp_id < kBlockQ && unit_at(params, ui + 1).live()) {
-        Ring<kNumQStages> peek = q_pipe;
-        const auto nxt = peek.advance();
-        ptx::mbar_wait_parity(&smem.full_q[nxt.idx], nxt.phase);
-        write_lin_rows(smem, nxt.idx, lane_id, warp_id, warp_id + 1);
-        // kBlockQ warps x (32 / kBlockQ) lanes = the barrier's 32 arrivals.
-        if (lane_id < 32 / kBlockQ) ptx::mbar_arrive(&smem.full_lin[nxt.idx]);
       }
       if (kind == UnitKind::WHOLE) {
         ptx::mbar_wait_parity(&smem.drain_done, drain_phase);
@@ -1199,27 +1074,16 @@ struct Fp8IndexerImpl {
     }
   }
 
-  // Drain warp `g` (warp 10 + g): the slots of warpgroup g's rows; drain 1 also
-  // writes the linear-term rows of the blocks the math warps did not (the CTA's first block, one after an empty
-  // block).
+  // Drain warp `g` (warp 10 + g): the slots of warpgroup g's rows.
   SGL_DEVICE static void drain_warp(const Fp8IndexerParams& params, Smem& smem, uint32_t g, uint32_t lane_id) {
     // setmaxnreg is warpgroup-collective: these warps take part too.
     ptx::setmaxnreg_dec<kSpecRegs>();
-    Ring<kNumQStages> q_pipe;
     uint32_t epoch = 0;
     for (uint32_t ui = 0;; ++ui) {
       const Unit u = unit_at(params, ui);
       if (!u.valid) break;
       if (!u.live()) continue;
       const BlockInfo& b = u.b;
-      if (g == 1) {
-        const auto [qs, qph] = q_pipe.advance();
-        if (ui == 0 || !unit_at(params, ui - 1).live()) {
-          ptx::mbar_wait_parity(&smem.full_q[qs], qph);
-          write_lin_rows(smem, qs, lane_id, 0, kBlockQ);
-          ptx::mbar_arrive(&smem.full_lin[qs]);
-        }
-      }
       const uint32_t rb = g * kRowsPerWG + (lane_id >> 3);
       const uint32_t ks_r = select_at(b.ks, rb);
       for (uint32_t base = u.t0; base < u.t1; base += kInterval, ++epoch) {
@@ -1267,7 +1131,6 @@ struct Fp8IndexerImpl {
       for (uint32_t i = 0; i < kNumQStages; ++i) {
         ptx::mbar_init(&smem.full_q[i], 1);
         ptx::mbar_init(&smem.empty_q[i], kNumMathThreads + 1);
-        ptx::mbar_init(&smem.full_lin[i], 32);
       }
 #pragma unroll
       for (uint32_t i = 0; i < kNumKVStages; ++i) {

@@ -3,9 +3,12 @@
 One CTA per row selects the ``k`` largest of at most 12288 candidates (all
 ``>= thr[row]``) and writes their key indices, unordered, ``-1`` past
 ``min(k, count[row])``; which copies of the k-th value are taken is
-unspecified, and a rank-k bin wider than 256 elements (rare) leaves the
-part of the quota beyond them at ``-1``. fp32 and bf16 slabs run separate kernels with the same
-interface:
+unspecified. On fp32 slabs, rank-k bins wider than 256 elements are resolved
+exactly via a CTA radix select, and optional anomaly flags (``bad_rows`` /
+``any_bad``) report underflow, overflow, or non-finite scores/thresholds for a
+graph-safe exact fallback; on bf16 slabs, a rank-k bin wider than 256 elements
+(rare) leaves the part of the quota beyond them at ``-1``. fp32 and bf16 slabs
+run separate kernels with the same interface:
 ``kernels/jit/csrc/dsa/litetopk_prefill/topk_candidates_{fp32,bf16}.cuh``.
 """
 
@@ -52,6 +55,11 @@ def topk_candidates(
     out: torch.Tensor,
     *,
     out_offsets: Optional[torch.Tensor] = None,
+    ks: Optional[torch.Tensor] = None,
+    ke: Optional[torch.Tensor] = None,
+    overflow: Optional[torch.Tensor] = None,
+    bad_rows: Optional[torch.Tensor] = None,
+    any_bad: Optional[torch.Tensor] = None,
 ) -> None:
     """``scores`` fp32 or bf16 ``[rows, cap]`` and ``indices`` int32
     ``[rows, cap]`` (only the first ``min(count[row], cap)`` entries are read: an overflowing row is clipped), ``thr``
@@ -62,4 +70,19 @@ def topk_candidates(
     ``out_offsets[row]`` is added to every emitted index. bf16 slabs need
     ``cap`` in [4096, 12288], a multiple of 8."""
     module = _jit_topk_candidates_module(out.shape[1], scores.dtype)
-    module.run(scores, indices, count, thr, out_offsets, out)
+    if scores.dtype == torch.float32:
+        module.run(
+            scores,
+            indices,
+            count,
+            thr,
+            out_offsets,
+            out,
+            ks,
+            ke,
+            overflow,
+            bad_rows,
+            any_bad,
+        )
+    else:
+        module.run(scores, indices, count, thr, out_offsets, out)
