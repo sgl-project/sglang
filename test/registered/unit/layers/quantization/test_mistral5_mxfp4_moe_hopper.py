@@ -122,10 +122,12 @@ class TestMistral5Mxfp4MoEHopper(CustomTestCase):
                     torch.int32
                 )
                 weights = torch.softmax(torch.randn(tokens, TOPK), dim=-1)
+                # Under sequence parallelism Mistral 5 gathers the top-k ids and
+                # weights but keeps this rank's router logits (TP4: a quarter).
                 topk_output = StandardTopKOutput(
                     topk_weights=weights,
                     topk_ids=ids,
-                    router_logits=torch.zeros(tokens, E),
+                    router_logits=torch.zeros((tokens + 3) // 4, E),
                 )
                 out = model.experts.forward(x.clone(), topk_output).float()
                 ref = _reference(x, self.w1_ref, self.w2_ref, weights, ids)
@@ -139,7 +141,9 @@ class TestMistral5Mxfp4MoEHopper(CustomTestCase):
 
     def test_marlin_w4a16_soft_clamped_relu2(self):
         """Without the soft clamp Marlin squares the raw GEMM1 output: inputs
-        that push it past c = 16 then blow up instead of saturating at c^2."""
+        that push it past c = 16 then blow up instead of saturating at c^2.
+        Marlin must also route by the top-k ids when the router logits hold
+        only this rank's rows (it asserted on them and failed graph capture)."""
         self._check(MoeRunnerBackend.MARLIN, "marlin", tolerance=2e-2)
 
 

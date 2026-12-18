@@ -423,7 +423,9 @@ def fused_marlin_moe(
     """
     from sglang.srt.layers.moe.fused_moe_triton import moe_align_block_size
 
-    assert hidden_states.shape[0] == gating_output.shape[0], "Number of tokens mismatch"
+    # Routing comes from topk_ids; gating_output may hold only this rank's rows
+    # (Mistral 5 gathers top-k ids and weights, not logits, under SP).
+    assert hidden_states.shape[0] == topk_ids.shape[0], "Number of tokens mismatch"
     assert not (apply_router_weight_on_input and w1_bias is not None), (
         "Marlin adds the w1 bias before it multiplies GEMM1's rows by the router "
         "weight, so a router weight on the input would also scale the bias"
