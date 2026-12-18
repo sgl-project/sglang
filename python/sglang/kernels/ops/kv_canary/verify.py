@@ -357,9 +357,9 @@ def launch_canary_verify_kernel(
             the request's: a draft step whose rows can hold its own guesses labels them so. Off, an
             unknown stored token against a known expected one is a token mismatch.
 
-    Token-to-KV slot 0 is unconditionally skipped by the verify kernel: SGLang's TokenToKVPoolAllocator
-    reserves it for padded-token dummy writes, and zero-initialized req_to_token entries therefore point to
-    a non-real KV slot. Canary-attached pools mirror that contract by reserving canary slot 0.
+    Label row 0, which SGLang's TokenToKVPoolAllocator reserves for padded-token dummy writes, is checked
+    like any row: a plan resolves an id without a label row to ``UNBOUND_ROW``, never to 0, so a 0 here
+    means a plan went wrong.
 
     Implementation:
         - CUDA __global__ `canary_verify_kernel`: fixed 1-D grid `(kPersistentBlocks=64, 1, 1)` blocks ×

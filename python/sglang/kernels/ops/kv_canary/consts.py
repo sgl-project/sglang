@@ -11,8 +11,7 @@ CANARY_CHAIN_ANCHOR: Final[int] = 0xC0FFEE1234567890
 REQ_POOL_IDX_PADDING: Final[int] = 0
 
 # Mirrors SGLang's TokenToKVPoolAllocator contract: token-to-KV slot 0 is reserved for padded-token dummy
-# writes. Since req_to_token stores token-to-KV slot ids and is zero-initialized, canary slot 0 is skipped
-# instead of treating unfilled entries as real KV slots.
+# writes. No id resolves to it; as a predecessor row it marks a chain link left unchecked.
 TOKEN_TO_KV_SLOT_PADDING: Final[int] = 0
 
 # An ID with no valid label row in this band. Never use it as a tensor index.

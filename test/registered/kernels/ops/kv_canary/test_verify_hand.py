@@ -1292,45 +1292,16 @@ class TestLayoutAndScheduling:
         assert int(cuda_log.slot_run_counter[0].item()) == 0
         assert int(cuda_log.kernel_run_counter[0].item()) == 1
 
-    def test_slot_zero_plan_entry_is_skipped(self) -> None:
-        """slot 0 is reserved padding: verify skips loads/violations but still counts the submitted entry."""
-        canary_buf = make_canary_buf(num_slots=16, slot_stride_bytes=32, device=_DEVICE)
-        write_slot_fields(
-            canary_buf=canary_buf,
-            slot_idx=0,
-            token=999,
-            position=123,
-            prefix_hash=to_signed_int64(0xDEADBEEF),
-            real_kv_hash=0,
-        )
-        plan = make_verify_plan(
-            slot_indices=[0],
-            positions=[0],
-            prev_slot_indices=[-1],
-            device=_DEVICE,
-        )
-        log = FakeViolationLog.allocate(capacity=8, device=_DEVICE)
+    def test_row_zero_is_checked_like_any_row(self) -> None:
+        """No plan resolves an id to the padding row 0, so a 0 in a plan is a
+        broken plan: its row is checked and reported, never skipped."""
+        buf_pair = _buf_pair()
+        _stamp_head(buf_pair, slot_idx=0, token=999, position=123)
+        plan_pair = _plan_pair_single(slot_idx=0, position=0)
+        cuda_log, _ = run_verify_diff(buf_pair=buf_pair, plan_pair=plan_pair)
 
-        launch_canary_verify_kernel(
-            context=VerifyOrWriteContext(
-                canary_buf=canary_buf,
-                kernel_kind=CanaryLaunchTag.HEAD_FULL,
-                violation_ring=log.ring,
-                violation_write_index=log.write_index,
-                slot_run_counter=log.slot_run_counter,
-                kernel_run_counter=log.kernel_run_counter,
-                enable_chain_position_assert=log.enable_chain_position_assert,
-                real_kv_sources=(),
-                real_kv_hash_mode=consts.RealKvHashMode.NONE,
-            ),
-            plan=plan,
-            check_verify_expected_token=True,
-        )
-        torch.cuda.synchronize()
-
-        assert _n_violations(log) == 0
-        assert int(log.slot_run_counter[0].item()) == 1
-        assert int(log.kernel_run_counter[0].item()) == 1
+        assert _n_violations(cuda_log) == 1
+        assert _fail_bits(cuda_log) == int(consts.FailReason.VERIFY_POSITION_MISMATCH)
 
     @pytest.mark.parametrize(
         "runner",

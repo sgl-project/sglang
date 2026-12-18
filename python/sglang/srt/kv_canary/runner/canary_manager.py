@@ -154,7 +154,8 @@ class CanaryManager:
             device_state=self._device_state,
             bands=self._bands,
             endpoints=self._endpoints,
-            swa_window_size=self._swa_window_size,
+            chunk_rows=launch_capacities.sweep_chunk_rows,
+            device=device,
             outer_step_counter_getter=self._get_outer_step_counter,
         )
         self._perturb_manager = PerturbManager(
@@ -343,6 +344,14 @@ class CanaryManager:
         self._perturb_manager.perturb(
             maybe_inaccurate_forward_batch=maybe_inaccurate_forward_batch
         )
+        # These read the request and window tables: before any read-done event
+        # the forward's runner publishes.
+        self._sweep_orchestrator.maybe_run_sweep()
+        if self._swa_divergence_report is not None:
+            self._swa_divergence_report.step(
+                outer_step_counter=self._outer_step_counter,
+                maybe_inaccurate_forward_batch=maybe_inaccurate_forward_batch,
+            )
 
     def _post_ops_outside_graph(
         self,
@@ -355,7 +364,6 @@ class CanaryManager:
         self._perturb_manager.perturb_post_forward(
             maybe_inaccurate_forward_batch=maybe_inaccurate_forward_batch
         )
-        self._sweep_orchestrator.maybe_run_sweep()
         self._candidate_width = (
             int(maybe_inaccurate_forward_batch.spec_info.draft_token_num)
             if maybe_inaccurate_forward_batch.forward_mode.is_target_verify()
@@ -365,11 +373,6 @@ class CanaryManager:
         self._violation_manager.step()
         self._health_checker.step()
         self._stats_logger.step()
-        if self._swa_divergence_report is not None:
-            self._swa_divergence_report.step(
-                outer_step_counter=self._outer_step_counter,
-                maybe_inaccurate_forward_batch=maybe_inaccurate_forward_batch,
-            )
 
     @property
     def _canary_info_enabled(self) -> bool:

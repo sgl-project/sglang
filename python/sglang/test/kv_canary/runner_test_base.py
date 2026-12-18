@@ -73,6 +73,7 @@ def make_manager(
     group: CanaryBand | None = None,
     req_pool: SimpleNamespace | None = None,
     per_forward_verify_capacity: int = 16,
+    sweep_chunk_rows: int = 16,
     speculative_num_steps: int = 1,
     is_eagle_draft_decode: bool = False,
 ) -> CanaryManager:
@@ -94,6 +95,7 @@ def make_manager(
             per_forward_verify_capacity=per_forward_verify_capacity,
             per_forward_write_req_capacity=2,
             per_forward_write_entry_capacity=8,
+            sweep_chunk_rows=sweep_chunk_rows,
         ),
         speculative_num_steps=speculative_num_steps,
         is_eagle_draft_decode=is_eagle_draft_decode,

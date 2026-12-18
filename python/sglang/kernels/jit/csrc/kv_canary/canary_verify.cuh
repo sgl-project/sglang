@@ -107,11 +107,8 @@ __global__ void canary_verify_kernel(const VerifyKernelParams __grid_constant__ 
       }
     }
 
-    // A sweep entry whose window row was evicted.
-    if (slot_idx == kTokenToKvSlotPadding) {
-      continue;
-    }
     // A required row the plan could not resolve: nothing to read, so report it.
+    // Every other row, the padding row 0 included, is checked.
     if (slot_idx == kUnboundRow) {
       record_violation(
           p.violation_sink,

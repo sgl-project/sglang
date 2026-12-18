@@ -99,26 +99,10 @@ def launch_canary_verify_kernel_torch_reference(
 
     slot_run_counter.add_(active)
 
-    kept_slots: list[int] = []
-    kept_expected_positions: list[int] = []
-    kept_expected_input_ids: list[int] = []
-    kept_prev_slots: list[int] = []
-    for k in range(active):
-        s = int(slot_indices_host[k].item())
-        # Skip SGLang's padded-token dummy KV slot so unfilled req_to_token entries (zero-initialized) do not
-        # produce spurious chain_hash / position violations.
-        if s != consts.TOKEN_TO_KV_SLOT_PADDING:
-            kept_slots.append(s)
-            kept_expected_positions.append(int(expected_positions_host[k].item()))
-            kept_expected_input_ids.append(int(expected_input_ids_host[k].item()))
-            kept_prev_slots.append(int(prev_slot_indices_host[k].item()))
-    active = len(kept_slots)
-    if active <= 0:
-        return
-    slot_indices_list: list[int] = kept_slots
-    expected_positions_list: list[int] = kept_expected_positions
-    expected_input_ids_list: list[int] = kept_expected_input_ids
-    prev_slot_indices_list: list[int] = kept_prev_slots
+    slot_indices_list: list[int] = slot_indices_host.tolist()
+    expected_positions_list: list[int] = expected_positions_host.tolist()
+    expected_input_ids_list: list[int] = expected_input_ids_host.tolist()
+    prev_slot_indices_list: list[int] = prev_slot_indices_host.tolist()
 
     buf_i64 = label_rows_on_host(canary_buf)
 
