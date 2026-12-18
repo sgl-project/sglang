@@ -1463,11 +1463,11 @@ class ModelRunner:
             # Per-tensor fp8 absorb weights (GLM kv_b_proj on gfx95) carry a
             # rank-local scale, so they are dequantized before the gather.
             if w.dtype in (torch.bfloat16, torch.float16):
-                return w
+                return w.contiguous()
             if w.dtype in fp8_dtypes and (
                 isinstance(w_scale, (int, float)) or w_scale.numel() == 1
             ):
-                return w.to(torch.bfloat16) * w_scale
+                return (w.to(torch.bfloat16) * w_scale).contiguous()
             return None
 
         n_prepared = 0
@@ -1483,12 +1483,14 @@ class ModelRunner:
             ):
                 continue
 
-            w_kc = absorb_weight_16bit(m.w_kc, m.w_scale)
-            if w_kc is None:
-                logger.warning("dcp_replicate_q_proj: skipping unsupported w_kc")
-                continue
-
             qp = m.q_b_proj if m.has_q_b_proj else m.q_proj
+            if not _is_npu:
+                # q-replicate needs a 16-bit or per-tensor fp8 absorb weight;
+                # anything else keeps the per-layer Q all-gather.
+                w_kc = absorb_weight_16bit(m.w_kc, m.w_scale)
+                if w_kc is None:
+                    logger.warning("dcp_replicate_q_proj: skipping unsupported w_kc")
+                    continue
             if isinstance(qp.quant_method, UnquantizedLinearMethod):
                 local = qp.weight.data
                 m.q_b_proj_qrep_weight = dcp_group.all_gather(local.contiguous(), dim=0)
@@ -1508,11 +1510,13 @@ class ModelRunner:
             else:
                 logger.warning("dcp_replicate_q_proj: skipping unsupported q-proj")
                 continue
-            m.w_kc_qrep = dcp_group.all_gather(w_kc.contiguous(), dim=0)
-            if not _is_npu:
+            if _is_npu:
+                m.w_kc_qrep = dcp_group.all_gather(m.w_kc.contiguous(), dim=0)
+            else:
+                m.w_kc_qrep = dcp_group.all_gather(w_kc, dim=0)
                 w_vc = absorb_weight_16bit(m.w_vc, m.w_scale)
                 if w_vc is not None:
-                    m.w_vc_qrep = dcp_group.all_gather(w_vc.contiguous(), dim=0)
+                    m.w_vc_qrep = dcp_group.all_gather(w_vc, dim=0)
             n_prepared += 1
         logger.info(
             "dcp_replicate_q_proj: prepared full-head Q weights for %d MLA layers",
