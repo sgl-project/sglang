@@ -749,8 +749,7 @@ class OpenAIServingChat(OpenAIServingBase):
     async def handle_request(self, request, raw_request):
         if (
             isinstance(request, ChatCompletionRequest)
-            and request.web_search_options is not None
-            and request.tool_choice != "none"
+            and request.requests_builtin_web_tools
         ):
             rejection = self._reject_web_search_request(request, raw_request)
             if rejection is not None:
@@ -832,12 +831,12 @@ class OpenAIServingChat(OpenAIServingBase):
         return next((name for name, wanted in asked.items() if wanted), None)
 
     def _merge_builtin_web_tools(
-        self, request: ChatCompletionRequest
+        self, request: ChatCompletionRequest, *, prompt_only: bool = False
     ) -> ChatCompletionRequest:
-        """Return the request the base handler runs, with the web tools merged in.
+        """Merge the web tools before validation for both chat and tokenization.
 
-        Merging before the base validates keeps tool_choice="required" (or a
-        named web_search choice) valid when the caller declared no tools.
+        This keeps tool_choice="required" (or a named web_search choice) valid
+        when the caller declared no tools. Only chat needs a web tool session.
         """
         client_tool_names = collect_existing_tool_names(request)
         config = extract_chat_web_tool_config(
@@ -845,14 +844,20 @@ class OpenAIServingChat(OpenAIServingBase):
         )
         user_tools = list(request.tools or [])
         builtin_tools = build_builtin_chat_tools(config)
+        prompt_updates = {
+            "tools": user_tools + builtin_tools,
+            "web_search_options": None,
+        }
+        if prompt_only:
+            return request.model_copy(update=prompt_updates)
+
         client_include_usage, continuous_usage_stats = should_include_usage(
             request.stream_options,
             get_serving().stream_response_default_include_usage,
         )
         web_request = request.model_copy(
             update={
-                "tools": user_tools + builtin_tools,
-                "web_search_options": None,
+                **prompt_updates,
                 # Set before the first turn, which the stream id is read from:
                 # every turn runs under it, so /abort_request reaches each.
                 "rid": request.rid or uuid.uuid4().hex,
