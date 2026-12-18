@@ -238,7 +238,7 @@ export const config = (() => {
           '--disable-decode-cuda-graph --disable-prefill-cuda-graph',
           '--moe-dense-tp-size 1',
           '--enable-dsa-prefill-context-parallel',
-          '--dsa-prefill-cp-mode round-robin-split',
+          '--dsa-prefill-cp-mode in-seq-split',
           '--attn-cp-size 16',
           '--speculative-algorithm NEXTN',
           '--speculative-num-steps 1',
@@ -420,40 +420,6 @@ export const config = (() => {
     return cmd;
   };
 
-  const [values, setValues] = useState(getInitialState);
-  const [isDark, setIsDark] = useState(false);
-
-  useEffect(() => {
-    const checkDarkMode = () => {
-      const html = document.documentElement;
-      const isDarkMode = html.classList.contains('dark') ||
-                         html.getAttribute('data-theme') === 'dark' ||
-                         html.style.colorScheme === 'dark';
-      setIsDark(isDarkMode);
-    };
-    checkDarkMode();
-    const observer = new MutationObserver(checkDarkMode);
-    observer.observe(document.documentElement, { attributes: true, attributeFilter: ['class', 'data-theme', 'style'] });
-    return () => observer.disconnect();
-  }, []);
-
-  const handleRadioChange = (optionName, value) => {
-    setValues(prev => getUpdatedValues(prev, optionName, value));
-  };
-
-  const handleCheckboxChange = (optionName, itemId, isChecked) => {
-    setValues(prev => {
-      const currentValues = prev[optionName] || [];
-      if (isChecked) {
-        return { ...prev, [optionName]: [...currentValues, itemId] };
-      } else {
-        return { ...prev, [optionName]: currentValues.filter(id => id !== itemId) };
-      }
-    });
-  };
-
-  // Styles
-
   const HW_CATALOG = {"b300":{"vendor":"blackwell","label":"B300","vram":"288GB"},"gb300":{"vendor":"blackwell","label":"GB300","vram":"288GB"},"b200":{"vendor":"blackwell","label":"B200","vram":"192GB"},"gb200":{"vendor":"blackwell","label":"GB200","vram":"192GB"},"b200_b300":{"vendor":"blackwell","label":"B200/B300","vram":"192-288GB"},"gb200_gb300":{"vendor":"blackwell","label":"GB200/GB300","vram":"192-288GB"},"rtx-spark":{"vendor":"blackwell","label":"RTX Spark","vram":"128GB"},"h200":{"vendor":"hopper","label":"H200","vram":"141GB"},"h100":{"vendor":"hopper","label":"H100","vram":"80GB"},"h20":{"vendor":"hopper","label":"H20-3e","vram":"141GB"},"hopper":{"vendor":"hopper","label":"Hopper","vram":"H100/H200"},"l40s":{"vendor":"ada","label":"L40S","vram":"48GB"},"a100":{"vendor":"ampere","label":"A100","vram":"80GB"},"mi300x":{"vendor":"amd","label":"MI300X","vram":"192GB"},"mi325x":{"vendor":"amd","label":"MI325X","vram":"256GB"},"mi350x":{"vendor":"amd","label":"MI350X","vram":"288GB"},"mi355x":{"vendor":"amd","label":"MI355X","vram":"288GB"},"a2":{"vendor":"npu","label":"Ascend A2","vram":"32GB"},"a3":{"vendor":"npu","label":"Ascend A3","vram":"64GB/die"},"ascend-a3":{"vendor":"npu","label":"Ascend A3","vram":"64GB/die"},"ascend_a3":{"vendor":"npu","label":"A3 Series","vram":"64GB/die"},"ascend-a5":{"vendor":"npu","label":"Ascend A5","vram":"128GB"},"arc_b":{"vendor":"intel","label":"BMG","vram":"GPU"},"xeon":{"vendor":"intel","label":"Xeon","vram":"CPU"},"tpu-v6e":{"vendor":"tpu","label":"TPU v6e","vram":"32GB"},"tpu-v7x":{"vendor":"tpu","label":"TPU v7x","vram":"192GB"}};
   const normalizeHwEntry = (item) => {
     const base = HW_CATALOG[item.id] || { vendor: "nvidia", label: item.label || item.id, vram: "" };
@@ -578,12 +544,11 @@ export const config = (() => {
     matchDims,
     cells: [],
 
-    normalizeSelection: (next, dimId, nextVal, prev) => {
-      const prevLegacy = toLegacy(prev || next);
+    normalizeSelection: (next, dimId) => {
       let vals = toLegacy(next);
+      if (dimId === "hw") vals = getUpdatedValues(vals, "hardware", vals.hardware);
 
-
-      // Reset hidden-row picks that fell out of condition (e.g. kimi-k26 / kimi-k27-code).
+      // Reset selections for dimensions that are hidden on the current hardware.
       for (const [k, opt] of Object.entries(rawOptions)) {
         if (k === "hardware" || opt.type === "checkbox" || opt.type === "text") continue;
         if (typeof opt.condition === "function" && !opt.condition(vals)) {
@@ -597,63 +562,3 @@ export const config = (() => {
     resolveCommand: (sel) => generateCommand(toLegacy(sel)),
   };
 })();
-  return (
-    <div style={containerStyle} className="not-prose">
-      {Object.entries(options).map(([key, option]) => {
-        if (typeof option.condition === 'function' && !option.condition(values)) return null;
-        const items = resolveItems(option, values);
-        return (
-          <div key={key} style={cardStyle}>
-            <div style={titleStyle}>{option.title}</div>
-            <div style={itemsStyle}>
-              {option.type === 'checkbox' ? (
-                items.map(item => {
-                  const isChecked = (values[option.name] || []).includes(item.id);
-                  const isDisabled = item.required || !!item.disabled;
-                  return (
-                    <label
-                      key={item.id}
-                      style={{ ...labelBaseStyle, ...(isChecked ? checkedStyle : {}), ...(isDisabled ? { ...disabledStyle, ...(item.required ? {} : {}) } : {}) }}
-                      title={item.disabledReason || ''}
-                    >
-                      <input type="checkbox" checked={isChecked} disabled={isDisabled} onChange={(e) => handleCheckboxChange(option.name, item.id, e.target.checked)} style={{ display: 'none' }} />
-                      {item.label}
-                      {item.subtitle && <small style={{ ...subtitleStyle, color: isChecked ? 'rgba(255,255,255,0.85)' : 'inherit' }}>{item.subtitle}</small>}
-                    </label>
-                  );
-                })
-              ) : (
-                items.map(item => {
-                  const isChecked = values[option.name] === item.id;
-                  const isDisabled = !!item.disabled;
-                  return (
-                    <label
-                      key={item.id}
-                      style={{ ...labelBaseStyle, ...(isChecked ? checkedStyle : {}), ...(isDisabled ? disabledStyle : {}) }}
-                      title={item.disabledReason || ''}
-                    >
-                      <input
-                        type="radio"
-                        name={option.name}
-                        value={item.id}
-                        checked={isChecked}
-                        disabled={isDisabled}
-                        onChange={() => !isDisabled && handleRadioChange(option.name, item.id)}
-                        style={{ display: 'none' }}
-                      />
-                      {item.label}
-                      {item.subtitle && <small style={{ ...subtitleStyle, color: isChecked ? 'rgba(255,255,255,0.85)' : 'inherit' }}>{item.subtitle}</small>}
-                    </label>
-                  );
-                })
-              )}
-            </div>
-          </div>
-        );
-      })}
-      <div style={cardStyle}>
-        <div style={titleStyle}>Run this Command:</div>
-        <pre style={commandDisplayStyle}>{generateCommand(values)}</pre>
-      </div>
-    </div>
-  );

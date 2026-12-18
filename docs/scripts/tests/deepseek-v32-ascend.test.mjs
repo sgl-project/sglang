@@ -5,26 +5,24 @@ import { spawnSync } from 'node:child_process';
 import { test } from 'node:test';
 
 const read = (path) => readFileSync(new URL(path, import.meta.url), 'utf8').replace(/\r\n/g, '\n');
-const source = read('../../src/snippets/autoregressive/deepseek-v32-deployment.jsx');
-const hooks = source.indexOf('  const [values, setValues]');
-assert.ok(hooks > 0);
-const setup = source.slice(0, hooks).replace(/^export /, '');
-const { options, generateCommand, getInitialState, getUpdatedValues } = new Function(
-  `${setup}\nreturn { options, generateCommand, getInitialState, getUpdatedValues };\n};\nreturn DeepSeekV32Deployment();`
-)();
-const defaults = getInitialState();
-const ascend = getUpdatedValues(defaults, 'hardware', 'a3');
-const build = (selection = {}) => generateCommand({ ...ascend, ...selection });
+const source = read('../../src/snippets/configs/deepseek-ai/deepseek-v32.jsx');
+const { config } = await import('data:text/javascript,' + encodeURIComponent(source));
+const findDim = (id) => config.matchDims.find((dim) => dim.id === id);
+const defaults = config.defaultSelection;
+const update = (prev, dimId, value) => config.normalizeSelection({ ...prev, [dimId]: value }, dimId, value, prev);
+const ascend = update(defaults, 'hw', 'a3');
+const build = (selection = {}) => config.resolveCommand({ ...ascend, ...selection });
 const node = (npuRole, npuInstance = '0') => build({ npuRole, npuInstance });
 const servers = [['prefill', '0'], ['prefill', '1'], ['decode', '0'], ['decode', '1']];
 const allCommands = () => [...servers.map(([role, rank]) => node(role, rank)), node('router')];
 
 // Use the upstream two-node-per-instance recipe as a baseline, not as 2P2D validation.
 const bestPractice = read('../../docs/hardware-platforms/ascend-npus/model-deployment/best-practices/deepseek_v3_2.mdx');
-const recipeStart = bestPractice.indexOf('### DeepSeek-V3.2 W8A8 1P1D 32P IN128K OUT1K 26ms');
-assert.ok(recipeStart > 0);
+const recipeStart = bestPractice.search(/^### DeepSeek-V3\.2 W8A8 1P1D 32(?:P|Cards) IN128K OUT1K 26ms$/m);
+assert.ok(recipeStart >= 0, 'Missing Ascend 1P1D reference recipe');
 const recipe = bestPractice.slice(recipeStart, bestPractice.indexOf('\n### ', recipeStart + 1));
-const [deployScript] = [...recipe.matchAll(/```bash Command\n([\s\S]*?)```/g)].map((m) => m[1]);
+const deployScript = recipe.match(/```bash Command\n([\s\S]*?)```/)?.[1];
+assert.ok(deployScript, 'Missing Ascend 1P1D reference deployment script');
 const commonScript = deployScript.slice(0, deployScript.indexOf('# prefill'));
 const prefillScript = deployScript.slice(deployScript.indexOf('# prefill'), deployScript.indexOf('# decode'));
 const decodeScript = deployScript.slice(deployScript.indexOf('# decode'));
@@ -50,12 +48,12 @@ const localize = (script, rank, role) => script
   .replaceAll('${D_IP[$i]}', `<decode-node${rank}-ip>`)
   .replaceAll('--node-rank $i', '--node-rank 0')
   .replaceAll('--nnodes 2', '--nnodes 1')
-  .replaceAll('--tp 32', role === 'prefill' ? '--tp 16 \\\n        --ep 16' : '--tp 16')
+  .replace(/--tp(?:-size)? 32\b/g, role === 'prefill' ? '--tp 16 \\\n        --ep 16' : '--tp 16')
   .replaceAll('--ep 32', '--ep 16')
   .replaceAll('--enable-dp-attention --dp-size 8', '--enable-dp-attention --dp-size 16')
   .replaceAll('--attn-cp-size 32', '--attn-cp-size 16')
   .replaceAll('--enable-prefill-cp', '--enable-dsa-prefill-context-parallel')
-  .replaceAll('--cp-strategy zigzag', '--dsa-prefill-cp-mode round-robin-split')
+  .replaceAll('--cp-strategy zigzag', '--dsa-prefill-cp-mode in-seq-split')
   .replaceAll('<your prefill ip1>', '<prefill-node0-ip>')
   .replaceAll('<your prefill ip>', '<prefill-node0-ip>')
   .replaceAll('<your decode ip1>', '<decode-node0-ip>')
@@ -64,14 +62,15 @@ const localize = (script, rank, role) => script
 test('switching hardware selects DeepSeek-V3.2 on A3 and restores a GPU recipe', () => {
   assert.equal(ascend.modelname, 'v32');
   for (const [hardware, modelname] of [['b200', 'v32nvfp4'], ['mi355x', 'v32mxfp4'], ['h200', 'v32exp']]) {
-    const picked = getUpdatedValues(getUpdatedValues(defaults, 'hardware', hardware), 'modelname', modelname);
-    assert.equal(getUpdatedValues(picked, 'hardware', 'a3').modelname, 'v32', modelname);
+    const picked = update(update(defaults, 'hw', hardware), 'modelname', modelname);
+    assert.equal(update(picked, 'hw', 'a3').modelname, 'v32', modelname);
   }
-  for (const name of ['npuDeployment', 'npuRole', 'npuInstance']) assert.equal(options[name].condition(ascend), true, name);
-  for (const name of ['strategy', 'reasoningParser', 'toolcall']) assert.equal(options[name].condition(ascend), false, name);
-  assert.equal(options.npuInstance.condition({ ...ascend, npuRole: 'router' }), false);
-  assert.equal(options.npuInstance.title, 'Instance ID');
-  const gpu = generateCommand(getUpdatedValues(ascend, 'hardware', 'h200'));
+  for (const name of ['npuDeployment', 'npuRole', 'npuInstance']) assert.equal(findDim(name).showWhen(ascend), true, name);
+  for (const name of ['strategy', 'reasoningParser', 'toolcall']) assert.equal(findDim(name).showWhen(ascend), false, name);
+  const instance = findDim('npuInstance');
+  assert.equal(instance.showWhen(update(ascend, 'npuRole', 'router')), false);
+  assert.equal(instance.title, 'Instance ID');
+  const gpu = config.resolveCommand(update(ascend, 'hw', 'h200'));
   assert.match(gpu, /^sglang serve/);
   assert.match(gpu, /--model-path deepseek-ai\/DeepSeek-V3\.2(?:\s|$)/);
   assert.doesNotMatch(gpu, /modelslim|HCCL|--device npu|--disaggregation-mode/);
@@ -123,7 +122,7 @@ test('each instance owns 16 dies and its own rendezvous while sharing the MemFab
     if (role === 'prefill') {
       assert.match(command, /--attn-cp-size 16\b/);
       assert.match(command, /--enable-dsa-prefill-context-parallel\b/);
-      assert.match(command, /--dsa-prefill-cp-mode round-robin-split\b/);
+      assert.match(command, /--dsa-prefill-cp-mode in-seq-split\b/);
       assert.doesNotMatch(command, /--enable-dp-attention|--dp-size/);
       assert.ok(router.includes(`--prefill http://<prefill-node${rank}-ip>:30000 ${bootstrap}`));
     } else {
