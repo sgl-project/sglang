@@ -18,6 +18,14 @@ from sglang.test.test_utils import CustomTestCase
 _USP = "sglang.multimodal_gen.runtime.layers.usp"
 
 
+# The FlashInfer Ulysses check runs first and only needs a group handle. Built
+# once: the compiled test calls this inside the traced code.
+_NO_SP_GROUP = SimpleNamespace(ulysses_group=None)
+
+
+def _no_sp_group():
+    return _NO_SP_GROUP
+
 @unittest.skipIf(
     not (torch.cuda.is_available() or torch.xpu.is_available()),
     "requires CUDA or XPU",
@@ -103,6 +111,7 @@ class TestA2AStagingBuffer(CustomTestCase):
                 torch.no_grad(),
                 patch(f"{_USP}._usp_all_to_all_single", staging_a2a),
                 patch(f"{_USP}.get_ulysses_parallel_world_size", return_value=world),
+                patch(f"{_USP}.get_sp_group", _no_sp_group),
             ):
                 k_out = usp_mod._usp_input_all_to_all(k, head_dim=head_dim)
                 k_before = k_out.clone()
@@ -182,6 +191,7 @@ class TestPackedQKVInputA2A(CustomTestCase):
         with (
             patch(f"{_USP}._usp_all_to_all_single", fake_a2a),
             patch(f"{_USP}.get_ulysses_parallel_world_size", return_value=world),
+            patch(f"{_USP}.get_sp_group", _no_sp_group),
         ):
             for r in range(world):
                 fn(r)
@@ -243,21 +253,13 @@ class TestPackedQKVInputA2A(CustomTestCase):
             torch.no_grad(),
             patch(f"{_USP}._usp_all_to_all_single", counting_a2a),
             patch(f"{_USP}.get_ulysses_parallel_world_size", return_value=world),
+            patch(f"{_USP}.get_sp_group", _no_sp_group),
         ):
             self.assertTrue(usp_mod._can_use_packed_qkv_a2a_4d(*shard, world))
             usp_mod._usp_input_all_to_all_qkv(*shard)
 
         self.assertEqual(collectives, 1)
 
-
-
-# The FlashInfer Ulysses check runs first and only needs a group handle. Built
-# once: the compiled test calls this inside the traced code.
-_NO_SP_GROUP = SimpleNamespace(ulysses_group=None)
-
-
-def _no_sp_group():
-    return _NO_SP_GROUP
 
 
 @unittest.skipIf(
