@@ -7,7 +7,7 @@ metatags:
 <Note>
 This page focuses on optimal configuration and benchmark results for MiMo-V2-Flash on the Ascend NPU. For environment setup, model weight download, feature configuration, and deployment instructions, etc., see the [MiMo-V2-Flash Model Tutorial](/docs/hardware-platforms/ascend-npus/model-deployment/tutorials/mimo_v2_flash).
 
-On the A3 Series, each card has 2 dies, so `--tp-size` is twice the card count; see [Ascend NPU Reference](/docs/hardware-platforms/ascend-npus/reference/glossary#hardware) for details.
+On the A3 Series, each card has 2 dies, so `--tp-size` is twice the card count within one deployment instance; in PD disaggregation, each role (prefill or decode) has its own `--tp-size`, and the Cards column sums both roles; see [Cards, dies, and parallelism](/docs/hardware-platforms/ascend-npus/reference/glossary#cards-dies-and-parallelism) for details.
 </Note>
 
 <Warning>
@@ -19,21 +19,21 @@ The optimal configurations on this page are validated with the image `quay.io/as
 
 | Model | Hardware | Cards | Deploy Mode | Dataset | TPOT | TTFT | Quantization | Configuration |
 | --- | --- | --- | --- | --- | --- | --- | --- | --- |
-| MiMo-V2-Flash | A3 Series Products | 16 | PD Disaggregation | 16k+1k | 20ms | - | W8A8 INT8 | [Optimal Configuration](#mimo-v2-flash-1p1d-16p-in16k-out1k-tpot-20ms) |
-| MiMo-V2-Flash | A3 Series Products | 16 | PD Disaggregation | 32k+1k | 20ms | - | W8A8 INT8 | [Optimal Configuration](#mimo-v2-flash-1p1d-16p-in32k-out1k-tpot-20ms) |
+| MiMo-V2-Flash | A3 Series Products | 16 | PD Disaggregation | 16k+1k | 20ms | - | W8A8 INT8 | [Optimal Configuration](#mimo-v2-flash-1p1d-16cards-in16k-out1k-tpot-20ms) |
+| MiMo-V2-Flash | A3 Series Products | 16 | PD Disaggregation | 32k+1k | 20ms | - | W8A8 INT8 | [Optimal Configuration](#mimo-v2-flash-1p1d-16cards-in32k-out1k-tpot-20ms) |
 
 ### High Throughput
 
 | Model | Hardware | Cards | Deploy Mode | Dataset | TPOT | TTFT | Quantization | Configuration |
 | --- | --- | --- | --- | --- | --- | --- | --- | --- |
-| MiMo-V2-Flash | A3 Series Products | 16 | PD Disaggregation | 16k+1 | - | 5s | W8A8 INT8 | [Optimal Configuration](#mimo-v2-flash-1p1d-16p-in16k-out1-ttft-5s) |
-| MiMo-V2-Flash | A3 Series Products | 16 | PD Disaggregation | 32k+1 | - | 5s | W8A8 INT8 | [Optimal Configuration](#mimo-v2-flash-1p1d-16p-in32k-out1-ttft-5s) |
+| MiMo-V2-Flash | A3 Series Products | 16 | PD Disaggregation | 16k+1 | - | 5s | W8A8 INT8 | [Optimal Configuration](#mimo-v2-flash-1p1d-16cards-in16k-out1-ttft-5s) |
+| MiMo-V2-Flash | A3 Series Products | 16 | PD Disaggregation | 32k+1 | - | 5s | W8A8 INT8 | [Optimal Configuration](#mimo-v2-flash-1p1d-16cards-in32k-out1-ttft-5s) |
 
 ## Optimal Configuration
 
 <a id="pd-disaggregation" title="Referenced by external docs. Verify before removing."></a>
 
-### MiMo-V2-Flash 1P1D 16P IN16K OUT1 TTFT 5s
+### MiMo-V2-Flash 1P1D 16Cards IN16K OUT1 TTFT 5s
 
 **Model**: MiMo-V2-Flash
 
@@ -215,7 +215,7 @@ python -m sglang.benchmark.server_traffic \
     --seed 1
 ```
 
-### MiMo-V2-Flash 1P1D 16P IN16K OUT1K TPOT 20ms
+### MiMo-V2-Flash 1P1D 16Cards IN16K OUT1K TPOT 20ms
 
 **Model**: MiMo-V2-Flash
 
@@ -397,7 +397,7 @@ python -m sglang.benchmark.server_traffic \
     --seed 1
 ```
 
-### MiMo-V2-Flash 1P1D 16P IN32K OUT1 TTFT 5s
+### MiMo-V2-Flash 1P1D 16Cards IN32K OUT1 TTFT 5s
 
 **Model**: MiMo-V2-Flash
 
@@ -579,7 +579,7 @@ python -m sglang.benchmark.server_traffic \
     --seed 1
 ```
 
-### MiMo-V2-Flash 1P1D 16P IN32K OUT1K TPOT 20ms
+### MiMo-V2-Flash 1P1D 16Cards IN32K OUT1K TPOT 20ms
 
 **Model**: MiMo-V2-Flash
 
