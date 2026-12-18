@@ -355,7 +355,7 @@ fused shared expert slot.
 
 **FP4 Indexer (Experimental)**
 
-DeepSeek-V4 uses the default indexer path unless `--enable-deepseek-v4-fp4-indexer` is set. Enable this flag to use the experimental FP4 C4 indexer. This path is intended for decode-heavy long-context workloads where reducing indexer cache bandwidth is beneficial.
+DeepSeek-V4 uses the default indexer path unless `--enable-deepseek-v4-fp4-indexer` is set. Enable this flag to use the experimental FP4 C4 indexer. This path is intended for decode-heavy long-context workloads where reducing indexer cache bandwidth is beneficial. The FP4 index-K rows take 68 B per compressed token instead of 132 B (FP8), and the KV pool budget prices them accordingly, so `max_total_num_tokens` grows accordingly at fixed memory. In PD disaggregation, both sides must pass the same indexer flag, and a persisted HiCache written under the other indexer layout must be cleared before switching.
 
 On **NVIDIA (SM100 / SM120)**, pair the flag with DeepGEMM FP4 indexer support and the FlashInfer MXFP4 MoE runner:
 
