@@ -592,13 +592,15 @@ and decode server with `--enable-memory-saver --checkpoint-prepare-on-startup` a
 set `SGLANG_ADMIN_API_KEY`. The Python HTTP server warms up with fake transfers.
 Each prefill worker must run on one node without pipeline parallelism
 (`--nnodes 1 --pp-size 1`). Prefill and decode can run on different hosts.
+Send `Authorization: Bearer $SGLANG_ADMIN_API_KEY` with every `/checkpoint/*` request,
+including status checks.
 
 1. Wait for `GET /checkpoint/status` to return HTTP 200 and `state=prepared` on each server.
 2. Use your external checkpoint tool to capture the prepared processes.
-3. After restoring the processes, send `POST /checkpoint/restore` to each server with
-   `Authorization: Bearer $SGLANG_ADMIN_API_KEY`. SGLang resumes the KV cache, starts
-   NIXL, and registers the buffers before continuing generation. Wait for both
-   servers to return `state=running` before routing requests.
+3. After restoring the processes, send `POST /checkpoint/restore` to each server.
+   SGLang resumes the KV cache, starts NIXL, and registers the buffers before
+   continuing generation. Wait for both servers to return `state=running` before
+   routing requests.
 
 You can repeat the restore request safely. Once NIXL is running,
 `POST /checkpoint/prepare` returns HTTP 400. Start a fresh worker to capture a new checkpoint.
