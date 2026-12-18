@@ -1436,9 +1436,13 @@ class SchedulerDisaggregationPrefillMixin:
         leave it on different passes; attention CP peers sit outside the shard.
         """
         parallel = get_parallel()
+        allow_spec_prefill = (
+            os.environ.get("SGLANG_OPT_PREFILL_DSPARK_POLLING", "0") == "1"
+            and self.disaggregation_mode == DisaggregationMode.PREFILL
+        )
         return (
             parallel.attn_cp_size == 1
-            and self.spec_algorithm.is_none()
+            and (self.spec_algorithm.is_none() or allow_spec_prefill)
             and self.is_generation
             and self.dllm_config is None
         )
