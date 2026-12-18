@@ -139,6 +139,39 @@ class TestReceiverConnectionPool(CustomTestCase):
         self.assertEqual(receiver._check_waiting_timeout(), KVPoll.Failed)
         self.assertEqual(receiver.kv_mgr.connection_pool, {})
 
+    def test_replacement_rank_lookup_validates_watermark_policy(self):
+        prefill_info = object()
+        prefill_info_table = {"prefill:8998": prefill_info}
+        receiver = _receiver({}, {})
+        receiver.bootstrap_addr = "prefill:8998"
+        receiver.prefill_info = prefill_info
+        receiver.kv_mgr.prefill_info_table = prefill_info_table
+        receiver.invalidate_cached_bootstrap_infos()
+        self.assertIs(prefill_info_table["prefill:8998"], prefill_info)
+
+        for local_policy, remote_policy, expected_ok in (
+            (None, None, True),
+            ("wm-a", "wm-a", True),
+            ("wm-a", "wm-b", False),
+            ("wm-a", None, False),
+            (None, "wm-a", False),
+        ):
+            receiver.kv_mgr.kv_args = SimpleNamespace(watermark_policy=local_policy)
+            payload = {"rank_ip": "10.0.0.2", "rank_port": 2002}
+            if remote_policy is not None:
+                payload["watermark_policy"] = remote_policy
+            resp = SimpleNamespace(status_code=200, json=lambda p=payload: dict(p))
+            session = SimpleNamespace(get=lambda *args, **kwargs: resp)
+            with patch(
+                "sglang.srt.disaggregation.common.conn._get_bootstrap_session",
+                return_value=session,
+            ):
+                got = receiver._get_bootstrap_info_from_server(0, 0, 0, 0)
+            if expected_ok:
+                self.assertEqual(got["rank_port"], 2002)
+            else:
+                self.assertIsNone(got)
+
 
 class TestReceiverControlMessages(CustomTestCase):
     @classmethod
