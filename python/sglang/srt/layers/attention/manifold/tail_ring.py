@@ -29,6 +29,7 @@ from sglang.srt.layers.attention.manifold.format import (
     dc_subblock_size,
     get_lloyd_max_5b_pos,
     get_lloyd_max_codebook,
+    get_s4d_shapes_f32,
     subblock_layout,
 )
 from sglang.srt.layers.attention.manifold.triton_store import (
@@ -250,6 +251,7 @@ if HAVE_TRITON:
     from sglang.srt.layers.attention.manifold.triton_store import (
         _bsearch_4b,
         _pack_sc_gate_i16,
+        _s4d_quant_4,
     )
 
     @triton.jit
@@ -333,6 +335,7 @@ if HAVE_TRITON:
         TOKS_PER_BLK: tl.constexpr = 1,
         STRIDE_TBT: tl.constexpr = 8,
         HK_CONST: tl.constexpr = 1,
+        IS_S4D: tl.constexpr = False,
     ):
         """Graph-safe 1-token append into 64-token exact BF16 tail (BlockPool or
         PagedTailPool).
@@ -455,6 +458,7 @@ if HAVE_TRITON:
         TOKS_PER_BLK: tl.constexpr = 1,
         STRIDE_TBT: tl.constexpr = 8,
         HK_CONST: tl.constexpr = 1,
+        IS_S4D: tl.constexpr = False,
     ):
         """Graph-safe online DC-centered 2-bit flush (full 64-tok or partial)."""
         pid_b = tl.program_id(0)
@@ -616,13 +620,14 @@ if HAVE_TRITON:
         vm2 = vm2_f16.to(tl.float32)
         vm3 = vm3_f16.to(tl.float32)
 
-        c0 = tl.load(cb_ptr + 0)
-        c1 = tl.load(cb_ptr + 1)
-        c2 = tl.load(cb_ptr + 2)
-        c3 = tl.load(cb_ptr + 3)
-        t0 = tl.load(thr_ptr + 0)
-        t1 = tl.load(thr_ptr + 1)
-        t2 = tl.load(thr_ptr + 2)
+        if not IS_S4D:
+            c0 = tl.load(cb_ptr + 0)
+            c1 = tl.load(cb_ptr + 1)
+            c2 = tl.load(cb_ptr + 2)
+            c3 = tl.load(cb_ptr + 3)
+            t0 = tl.load(thr_ptr + 0)
+            t1 = tl.load(thr_ptr + 1)
+            t2 = tl.load(thr_ptr + 2)
 
         # Pass 2: sign-bit gated DC residual + exact s_t* + 2-bit planar pack
         for t in range(0, 64):
@@ -660,42 +665,48 @@ if HAVE_TRITON:
                 x3 = tl.where(gk != 0, dk3, xk3)
                 x_sq = tl.where(gk != 0, res_sq, raw_sq)
                 inv_rms = 1.0 / tl.sqrt(x_sq / HEAD_DIM + 1e-12)
-                z0 = x0 * inv_rms
-                z1 = x1 * inv_rms
-                z2 = x2 * inv_rms
-                z3 = x3 * inv_rms
-                q0 = (
-                    (z0 >= t0).to(tl.uint32)
-                    + (z0 >= t1).to(tl.uint32)
-                    + (z0 >= t2).to(tl.uint32)
-                )
-                q1 = (
-                    (z1 >= t0).to(tl.uint32)
-                    + (z1 >= t1).to(tl.uint32)
-                    + (z1 >= t2).to(tl.uint32)
-                )
-                q2 = (
-                    (z2 >= t0).to(tl.uint32)
-                    + (z2 >= t1).to(tl.uint32)
-                    + (z2 >= t2).to(tl.uint32)
-                )
-                q3 = (
-                    (z3 >= t0).to(tl.uint32)
-                    + (z3 >= t1).to(tl.uint32)
-                    + (z3 >= t2).to(tl.uint32)
-                )
-                qv0 = tl.where(
-                    q0 == 0, c0, tl.where(q0 == 1, c1, tl.where(q0 == 2, c2, c3))
-                )
-                qv1 = tl.where(
-                    q1 == 0, c0, tl.where(q1 == 1, c1, tl.where(q1 == 2, c2, c3))
-                )
-                qv2 = tl.where(
-                    q2 == 0, c0, tl.where(q2 == 1, c1, tl.where(q2 == 2, c2, c3))
-                )
-                qv3 = tl.where(
-                    q3 == 0, c0, tl.where(q3 == 1, c1, tl.where(q3 == 2, c2, c3))
-                )
+                if IS_S4D:
+                    packed_k, qv0, qv1, qv2, qv3 = _s4d_quant_4(
+                        x0, x1, x2, x3, inv_rms, cb_ptr
+                    )
+                else:
+                    z0 = x0 * inv_rms
+                    z1 = x1 * inv_rms
+                    z2 = x2 * inv_rms
+                    z3 = x3 * inv_rms
+                    q0 = (
+                        (z0 >= t0).to(tl.uint32)
+                        + (z0 >= t1).to(tl.uint32)
+                        + (z0 >= t2).to(tl.uint32)
+                    )
+                    q1 = (
+                        (z1 >= t0).to(tl.uint32)
+                        + (z1 >= t1).to(tl.uint32)
+                        + (z1 >= t2).to(tl.uint32)
+                    )
+                    q2 = (
+                        (z2 >= t0).to(tl.uint32)
+                        + (z2 >= t1).to(tl.uint32)
+                        + (z2 >= t2).to(tl.uint32)
+                    )
+                    q3 = (
+                        (z3 >= t0).to(tl.uint32)
+                        + (z3 >= t1).to(tl.uint32)
+                        + (z3 >= t2).to(tl.uint32)
+                    )
+                    qv0 = tl.where(
+                        q0 == 0, c0, tl.where(q0 == 1, c1, tl.where(q0 == 2, c2, c3))
+                    )
+                    qv1 = tl.where(
+                        q1 == 0, c0, tl.where(q1 == 1, c1, tl.where(q1 == 2, c2, c3))
+                    )
+                    qv2 = tl.where(
+                        q2 == 0, c0, tl.where(q2 == 1, c1, tl.where(q2 == 2, c2, c3))
+                    )
+                    qv3 = tl.where(
+                        q3 == 0, c0, tl.where(q3 == 1, c1, tl.where(q3 == 2, c2, c3))
+                    )
+                    packed_k = (q0 | (q1 << 2) | (q2 << 4) | (q3 << 6)).to(tl.uint8)
                 k_num = tl.sum(x0 * qv0 + x1 * qv1 + x2 * qv2 + x3 * qv3, axis=0)
                 if USE_PROJ_EXACT:
                     k_sc = tl.where(k_num > 1e-12, x_sq / (k_num + 1e-12), 0.0)
@@ -705,10 +716,7 @@ if HAVE_TRITON:
                         + 1e-12
                     )
                     k_sc = (k_num / k_den) * INV_ONE_MINUS_DELTA_K
-                tl.store(
-                    sub_base + K_OFF + t * PACK_D + offs_p,
-                    (q0 | (q1 << 2) | (q2 << 4) | (q3 << 6)).to(tl.uint8),
-                )
+                tl.store(sub_base + K_OFF + t * PACK_D + offs_p, packed_k)
                 tl.store(
                     (sub_base + KSC_OFF + t * 2).to(tl.pointer_type(tl.int16)),
                     _pack_sc_gate_i16(k_sc, gk),
@@ -732,42 +740,48 @@ if HAVE_TRITON:
                 y3 = tl.where(gv != 0, dv3, yv3)
                 y_sq = tl.where(gv != 0, vres_sq, vraw_sq)
                 inv_vrms = 1.0 / tl.sqrt(y_sq / HEAD_DIM + 1e-12)
-                vz0 = y0 * inv_vrms
-                vz1 = y1 * inv_vrms
-                vz2 = y2 * inv_vrms
-                vz3 = y3 * inv_vrms
-                vq0 = (
-                    (vz0 >= t0).to(tl.uint32)
-                    + (vz0 >= t1).to(tl.uint32)
-                    + (vz0 >= t2).to(tl.uint32)
-                )
-                vq1 = (
-                    (vz1 >= t0).to(tl.uint32)
-                    + (vz1 >= t1).to(tl.uint32)
-                    + (vz1 >= t2).to(tl.uint32)
-                )
-                vq2 = (
-                    (vz2 >= t0).to(tl.uint32)
-                    + (vz2 >= t1).to(tl.uint32)
-                    + (vz2 >= t2).to(tl.uint32)
-                )
-                vq3 = (
-                    (vz3 >= t0).to(tl.uint32)
-                    + (vz3 >= t1).to(tl.uint32)
-                    + (vz3 >= t2).to(tl.uint32)
-                )
-                vv0 = tl.where(
-                    vq0 == 0, c0, tl.where(vq0 == 1, c1, tl.where(vq0 == 2, c2, c3))
-                )
-                vv1 = tl.where(
-                    vq1 == 0, c0, tl.where(vq1 == 1, c1, tl.where(vq1 == 2, c2, c3))
-                )
-                vv2 = tl.where(
-                    vq2 == 0, c0, tl.where(vq2 == 1, c1, tl.where(vq2 == 2, c2, c3))
-                )
-                vv3 = tl.where(
-                    vq3 == 0, c0, tl.where(vq3 == 1, c1, tl.where(vq3 == 2, c2, c3))
-                )
+                if IS_S4D:
+                    packed_v, vv0, vv1, vv2, vv3 = _s4d_quant_4(
+                        y0, y1, y2, y3, inv_vrms, cb_ptr
+                    )
+                else:
+                    vz0 = y0 * inv_vrms
+                    vz1 = y1 * inv_vrms
+                    vz2 = y2 * inv_vrms
+                    vz3 = y3 * inv_vrms
+                    vq0 = (
+                        (vz0 >= t0).to(tl.uint32)
+                        + (vz0 >= t1).to(tl.uint32)
+                        + (vz0 >= t2).to(tl.uint32)
+                    )
+                    vq1 = (
+                        (vz1 >= t0).to(tl.uint32)
+                        + (vz1 >= t1).to(tl.uint32)
+                        + (vz1 >= t2).to(tl.uint32)
+                    )
+                    vq2 = (
+                        (vz2 >= t0).to(tl.uint32)
+                        + (vz2 >= t1).to(tl.uint32)
+                        + (vz2 >= t2).to(tl.uint32)
+                    )
+                    vq3 = (
+                        (vz3 >= t0).to(tl.uint32)
+                        + (vz3 >= t1).to(tl.uint32)
+                        + (vz3 >= t2).to(tl.uint32)
+                    )
+                    vv0 = tl.where(
+                        vq0 == 0, c0, tl.where(vq0 == 1, c1, tl.where(vq0 == 2, c2, c3))
+                    )
+                    vv1 = tl.where(
+                        vq1 == 0, c0, tl.where(vq1 == 1, c1, tl.where(vq1 == 2, c2, c3))
+                    )
+                    vv2 = tl.where(
+                        vq2 == 0, c0, tl.where(vq2 == 1, c1, tl.where(vq2 == 2, c2, c3))
+                    )
+                    vv3 = tl.where(
+                        vq3 == 0, c0, tl.where(vq3 == 1, c1, tl.where(vq3 == 2, c2, c3))
+                    )
+                    packed_v = (vq0 | (vq1 << 2) | (vq2 << 4) | (vq3 << 6)).to(tl.uint8)
                 v_num = tl.sum(y0 * vv0 + y1 * vv1 + y2 * vv2 + y3 * vv3, axis=0)
                 if V_USE_PROJ_EXACT:
                     v_sc = tl.where(v_num > 1e-12, y_sq / (v_num + 1e-12), 0.0)
@@ -777,10 +791,7 @@ if HAVE_TRITON:
                         + 1e-12
                     )
                     v_sc = (v_num / v_den) * INV_ONE_MINUS_DELTA_V
-                tl.store(
-                    sub_base + V_OFF + t * PACK_D + offs_p,
-                    (vq0 | (vq1 << 2) | (vq2 << 4) | (vq3 << 6)).to(tl.uint8),
-                )
+                tl.store(sub_base + V_OFF + t * PACK_D + offs_p, packed_v)
                 tl.store(
                     (sub_base + VSC_OFF + t * 2).to(tl.pointer_type(tl.int16)),
                     _pack_sc_gate_i16(v_sc, gv),
@@ -825,6 +836,7 @@ if HAVE_TRITON:
         TOKS_PER_BLK: tl.constexpr = 1,
         STRIDE_TBT: tl.constexpr = 8,
         HK_CONST: tl.constexpr = 1,
+        IS_S4D: tl.constexpr = False,
     ):
         """Graph-safe online DC-centered 4-bit flush (full 64-tok or partial)."""
         pid_b = tl.program_id(0)
@@ -1072,6 +1084,7 @@ if HAVE_TRITON:
         TOKS_PER_BLK: tl.constexpr = 1,
         STRIDE_TBT: tl.constexpr = 8,
         HK_CONST: tl.constexpr = 1,
+        IS_S4D: tl.constexpr = False,
     ):
         """Graph-safe online DC-centered 4+1 5-bit flush (full 64-tok or partial
         eviction)."""
@@ -1731,12 +1744,17 @@ def manifold_tail_update_and_flush(
         TOKS_PER_BLK=toks_per_blk,
         STRIDE_TBT=stride_tbt,
         HK_CONST=Hk,
+        **({"IS_S4D": preset.use_s4d} if preset.k_bits == 2 else {}),
     )
 
     kv_sub4d = as_planar_subblocks(kv_cache, TAIL_SUB_BLK)
     layout = subblock_layout(D, preset, sub_blk=TAIL_SUB_BLK)
     if preset.k_bits == 2:
-        cb, thr = get_lloyd_max_codebook(2, key.device)
+        if preset.use_s4d:
+            cb = get_s4d_shapes_f32(key.device)
+            thr = cb
+        else:
+            cb, thr = get_lloyd_max_codebook(2, key.device)
         f_kern = _manifold_tail_flush_2b_kernel
     elif preset.k_bits == 4:
         cb, thr = get_lloyd_max_codebook(4, key.device)
@@ -1786,6 +1804,7 @@ def manifold_tail_update_and_flush(
         TOKS_PER_BLK=toks_per_blk,
         STRIDE_TBT=stride_tbt,
         HK_CONST=Hk,
+        **({"IS_S4D": preset.use_s4d} if preset.k_bits == 2 else {}),
     )
 
 
@@ -1841,7 +1860,11 @@ def manifold_tail_flush_subblock(
     kv_sub4d = as_planar_subblocks(kv_cache, TAIL_SUB_BLK)
     layout = subblock_layout(D, preset, sub_blk=TAIL_SUB_BLK)
     if preset.k_bits == 2:
-        cb, thr = get_lloyd_max_codebook(2, kv_cache.device)
+        if preset.use_s4d:
+            cb = get_s4d_shapes_f32(kv_cache.device)
+            thr = cb
+        else:
+            cb, thr = get_lloyd_max_codebook(2, kv_cache.device)
         f_kern = _manifold_tail_flush_2b_kernel
     elif preset.k_bits == 4:
         cb, thr = get_lloyd_max_codebook(4, kv_cache.device)
@@ -1922,6 +1945,7 @@ def manifold_tail_flush_subblock(
         TOKS_PER_BLK=toks_per_blk,
         STRIDE_TBT=stride_tbt,
         HK_CONST=Hk,
+        **({"IS_S4D": preset.use_s4d} if preset.k_bits == 2 else {}),
     )
 
 
@@ -1963,7 +1987,11 @@ def manifold_tail_flush_evicted(
     kv_sub4d = as_planar_subblocks(kv_cache, TAIL_SUB_BLK)
     layout = subblock_layout(D, preset, sub_blk=TAIL_SUB_BLK)
     if preset.k_bits == 2:
-        cb, thr = get_lloyd_max_codebook(2, kv_cache.device)
+        if preset.use_s4d:
+            cb = get_s4d_shapes_f32(kv_cache.device)
+            thr = cb
+        else:
+            cb, thr = get_lloyd_max_codebook(2, kv_cache.device)
         f_kern = _manifold_tail_flush_2b_kernel
     elif preset.k_bits == 4:
         cb, thr = get_lloyd_max_codebook(4, kv_cache.device)
@@ -2013,4 +2041,5 @@ def manifold_tail_flush_evicted(
         HAS_SLOT_IDS=True,
         IS_PARTIAL=True,
         HAS_PAGED_TAIL=has_paged_tail,
+        **({"IS_S4D": preset.use_s4d} if preset.k_bits == 2 else {}),
     )

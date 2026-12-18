@@ -113,6 +113,23 @@ _SYMMETRIC_CB_5: tuple[float, ...] = (
 )
 
 _LM_CACHE: dict[tuple[int, str], tuple[torch.Tensor, torch.Tensor]] = {}
+_S4D_SHAPES_CACHE: dict[str, torch.Tensor] = {}
+_S4D_LUT_F32_CACHE: dict[str, torch.Tensor] = {}
+_S4D_LUT_FP16_CACHE: dict[str, torch.Tensor] = {}
+_S4D_LUT_FP8_CACHE: dict[str, torch.Tensor] = {}
+
+# Signed-4D 16-Shape (S4D-2b) positive-orthant 4D codebook (exact 2.00 bpw):
+#   byte = (sign_bits << 4) | shape_idx, bit (4+j)=1 iff coord j < 0.
+_S4D_PARAMS: tuple[float, ...] = (
+    0.3606643,  # a0: orbit 0 (1)
+    0.4364638,  # b0: orbit 1 low
+    1.1860672,  # b1: orbit 1 spike (4)
+    0.5284678,  # c0: orbit 2 low
+    1.4812199,  # c1: orbit 2 double spike (6)
+    0.5920911,  # d0: orbit 3 low
+    2.3034594,  # d1: orbit 3 tall spike (4)
+    1.4932555,  # e0: orbit 4 outer shell (1)
+)
 
 NUM_EXACT_SINKS = 4
 
@@ -128,6 +145,7 @@ class ManifoldPreset:
     use_proj_exact: bool = True
     v_use_proj_exact: bool = False
     use_dc_gate: bool = True
+    use_s4d: bool = False
 
     @property
     def scale_bytes(self) -> int:
@@ -140,6 +158,9 @@ class ManifoldPreset:
 
 MANIFOLD_PRESETS: dict[str, ManifoldPreset] = {
     "manifold_2b2b": ManifoldPreset("manifold_2b2b", k_bits=2, v_bits=2),
+    "manifold_s4d_2b2b": ManifoldPreset(
+        "manifold_s4d_2b2b", k_bits=2, v_bits=2, use_s4d=True
+    ),
     "manifold_4b4b": ManifoldPreset("manifold_4b4b", k_bits=4, v_bits=4),
     "manifold_5b5b_fp16": ManifoldPreset("manifold_5b5b_fp16", k_bits=5, v_bits=5),
 }
@@ -383,6 +404,97 @@ def get_lloyd_max_5b_pos(
     cb_pos = cb[16:].contiguous()
     thr_pos = (0.5 * (cb_pos[:-1] + cb_pos[1:])).contiguous()
     return cb_pos, thr_pos
+
+
+def get_s4d_shapes_f32(device: torch.device | str) -> torch.Tensor:
+    dev = torch.device(device)
+    key = str(dev)
+    t = _S4D_SHAPES_CACHE.get(key)
+    if t is None:
+        a0, b0, b1, c0, c1, d0, d1, e0 = _S4D_PARAMS
+        t = torch.tensor(
+            [
+                [a0, a0, a0, a0],
+                [b1, b0, b0, b0],
+                [b0, b1, b0, b0],
+                [b0, b0, b1, b0],
+                [b0, b0, b0, b1],
+                [c1, c1, c0, c0],
+                [c1, c0, c1, c0],
+                [c1, c0, c0, c1],
+                [c0, c1, c1, c0],
+                [c0, c1, c0, c1],
+                [c0, c0, c1, c1],
+                [d1, d0, d0, d0],
+                [d0, d1, d0, d0],
+                [d0, d0, d1, d0],
+                [d0, d0, d0, d1],
+                [e0, e0, e0, e0],
+            ],
+            device=dev,
+            dtype=torch.float32,
+        ).contiguous()
+        _S4D_SHAPES_CACHE[key] = t
+    return t
+
+
+def get_s4d_lut_f32(device: torch.device | str) -> torch.Tensor:
+    dev = torch.device(device)
+    key = str(dev)
+    t = _S4D_LUT_F32_CACHE.get(key)
+    if t is None:
+        shapes = get_s4d_shapes_f32(dev)
+        b = torch.arange(256, device=dev, dtype=torch.int64)
+        shape_idx = b & 15
+        sgn = torch.stack(
+            [torch.where(((b >> (4 + j)) & 1) == 1, -1.0, 1.0) for j in range(4)],
+            dim=-1,
+        )
+        t = (sgn * shapes[shape_idx]).contiguous()
+        _S4D_LUT_F32_CACHE[key] = t
+    return t
+
+
+def get_s4d_lut_fp16(device: torch.device | str) -> torch.Tensor:
+    dev = torch.device(device)
+    key = str(dev)
+    t = _S4D_LUT_FP16_CACHE.get(key)
+    if t is None:
+        t = get_s4d_lut_f32(dev).to(torch.float16).contiguous()
+        _S4D_LUT_FP16_CACHE[key] = t
+    return t
+
+
+def get_s4d_lut_fp8(device: torch.device | str) -> torch.Tensor:
+    dev = torch.device(device)
+    key = str(dev)
+    t = _S4D_LUT_FP8_CACHE.get(key)
+    if t is None:
+        t = get_s4d_lut_f32(dev).to(torch.float8_e4m3fn).contiguous()
+        _S4D_LUT_FP8_CACHE[key] = t
+    return t
+
+
+def s4d_encode_4d(x_norm: torch.Tensor) -> torch.Tensor:
+    """Encode `(..., D)` unit-RMS tensor into `(..., D // 4)` uint8 S4D-2b codes."""
+    *lead, D = x_norm.shape
+    xf = x_norm.float().reshape(*lead, D // 4, 4)
+    shapes = get_s4d_shapes_f32(xf.device)
+    shapes_sq = shapes.square().sum(dim=-1)
+    dist = shapes_sq - 2.0 * torch.matmul(xf.abs(), shapes.T)
+    shape_idx = dist.argmin(dim=-1)
+    neg = (xf < 0.0).to(torch.int64)
+    sign_bits = (
+        neg[..., 0] | (neg[..., 1] << 1) | (neg[..., 2] << 2) | (neg[..., 3] << 3)
+    )
+    return ((sign_bits << 4) | shape_idx).to(torch.uint8).contiguous()
+
+
+def s4d_decode_4d(packed: torch.Tensor) -> torch.Tensor:
+    """Decode `(..., D // 4)` uint8 S4D-2b codes into `(..., D)` float32."""
+    lut = get_s4d_lut_f32(packed.device)
+    vals = lut[packed.to(torch.int64)]
+    return vals.reshape(*packed.shape[:-1], packed.shape[-1] * 4)
 
 
 def pack_bits(codes: torch.Tensor, bits: int) -> torch.Tensor:

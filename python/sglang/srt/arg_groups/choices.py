@@ -86,6 +86,7 @@ BUILT_IN_KV_CACHE_DTYPES = (
     "fp4_mx_block16",
     "fp4_e4m3_block16",
     "manifold_2b2b",
+    "manifold_s4d_2b2b",
     "manifold_4b4b",
     "manifold_5b5b_fp16",
 )
