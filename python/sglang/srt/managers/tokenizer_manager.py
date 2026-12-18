@@ -3769,7 +3769,7 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
         request_states: Dict[str, ReqState],
     ):
         batch_size = obj.batch_size
-        is_stream = hasattr(obj, "stream") and obj.stream
+        is_stream = getattr(obj, "stream", False)
 
         generators = []
         rids = []
