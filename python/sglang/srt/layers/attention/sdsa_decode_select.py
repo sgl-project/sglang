@@ -51,6 +51,16 @@ TOPK_CHUNK_ROWS = 96
 NUM_CLUSTERS = 4
 # The grouped scorer and the key layout are specialised for 1..8 rows per request.
 MAX_ROWS_PER_REQUEST = 8
+# Routing (select-only microbenchmark, GB300, CUDA-graph timed, us per layer, 489 points).
+# With a wide page table (the real server, ~1M) the fused path wins at every row count >= 8
+# except 4 of 273 points (worst 1.11x). Below 8 rows it wins at short live context but loses at
+# >= 400k (up to 1.6x at 1 request x 1 row, 1M context), so small graphs use the default
+# path. With a short page table the fused path wins below 128 rows and loses from 128
+# (1.3-1.95x at width 4k, 1.13-1.45x at 8k). Both facts are static: graph replay takes the
+# capture's path.
+FUSED_MIN_ROWS = 8
+SHORT_WIDTH_MAX = 8192
+SHORT_WIDTH_MIN_ROWS = 128
 
 
 @triton.jit
@@ -104,10 +114,11 @@ class SdsaDecodeSelect:
         num_rows: int,
         batch: int,
     ) -> bool:
-        """Pure function of static facts (rows per request, dtypes, index dim, pool
-        config): eager warmup, graph capture and every replay take the same path. Runtime
-        values (sequence lengths) are deliberately not consulted: the fused path is valid
-        for any length because ``prep`` clamps device-side and the Top-K pads with -1."""
+        """Pure function of static facts (rows per request, rows, dtypes, index dim,
+        page-table width, pool config): eager warmup, graph capture and every replay take
+        the same path. Runtime values (sequence lengths) are deliberately not consulted:
+        the fused path is valid for any length because ``prep`` clamps device-side and
+        the Top-K pads with -1."""
         if not self.ok or batch <= 0 or num_rows % batch:
             return False
         if not index_q.is_contiguous() or index_q.shape[0] != num_rows:
@@ -120,7 +131,11 @@ class SdsaDecodeSelect:
             and index_q.shape[-1] == 128
         ):
             return False
-        return True
+        if num_rows < FUSED_MIN_ROWS:
+            return False
+        return not (
+            self.row_width <= SHORT_WIDTH_MAX and num_rows >= SHORT_WIDTH_MIN_ROWS
+        )
 
     def prep(self, req_pool_indices: torch.Tensor, context_lens: torch.Tensor, r: int):
         """Per-forward tables shared by all layers."""
