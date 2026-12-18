@@ -207,6 +207,10 @@ class GraphSlot:
                          -> None`` hook run after the grouped copy. Used for
                          compute-then-write slots (local-num-token-non-padded
                          transform, global-num-tokens fill).
+        post_fill_fb_only — the ``post_fill`` reads only ForwardBatch /
+                         FillContext values, never a buffer an eager2 region
+                         defers a write to, so it runs inside the region
+                         without flushing it.
         slice_fn       — optional ``(buffer, padded_n) -> Tensor``
                          override for slots with non-trivial slicing
                          (e.g. ``mrope_positions`` shape ``[3, T]`` is
@@ -236,6 +240,7 @@ class GraphSlot:
     post_fill: Optional[Callable[[torch.Tensor, ForwardBatch, FillContext], None]] = (
         None
     )
+    post_fill_fb_only: bool = False
     slice_fn: Optional[Callable[[torch.Tensor, int], torch.Tensor]] = None
     source_fn: Optional[
         Callable[[ForwardBatch, FillContext], Optional[torch.Tensor]]
@@ -562,7 +567,7 @@ class CudaGraphBufferRegistry:
         # Phase 3: post-fill hooks (compute-then-write slots).
         if _eager2.active() and any(
             s.enabled and s.buffer is not None and s.post_fill is not None and s.name not in skip_slots
-            and s.name not in paired
+            and s.name not in paired and not s.post_fill_fb_only
             for s in self._slots.values()
         ):
             _eager2.flush()  # eager2 region R3: a hook may read what the region deferred
@@ -664,7 +669,7 @@ class CudaGraphBufferRegistry:
             _grouped_foreach_copy_(gpu_dsts, gpu_srcs)
         for dst, src in cpu_pairs:
             dst.copy_(src)
-        if _eager2.active() and any(slot.name not in paired for slot in post_fills):
+        if _eager2.active() and any(slot.name not in paired and not slot.post_fill_fb_only for slot in post_fills):
             _eager2.flush()  # eager2 region R3: a hook may read what the region deferred
         for slot in post_fills:
             if slot.name not in paired:
@@ -901,6 +906,7 @@ def build_decode_registry(
                 axis="none",
                 copy_from_fb=False,
                 post_fill=_num_token_non_padded_post_fill,
+                post_fill_fb_only=True,
                 l44_pair=_num_token_non_padded_pair,
             )
         )
@@ -937,6 +943,7 @@ def build_decode_registry(
                     axis="none",
                     copy_from_fb=False,
                     post_fill=_global_num_tokens_post_fill,
+                    post_fill_fb_only=True,
                     l44_pair=_global_num_tokens_pair,
                 )
             )
