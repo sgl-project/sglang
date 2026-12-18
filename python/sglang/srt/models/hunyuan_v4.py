@@ -50,6 +50,26 @@ def _hpc_ihc_available(op_name: str, hc_mult: int, hidden_size: int) -> bool:
     return _hpc_ihc_op(op_name, hc_mult, hidden_size) is not None
 
 
+def resolve_hyv4_rope_max_position(
+    rope_parameters, max_position_embeddings: int
+) -> int:
+    """Bounded RoPE table length for HY4 / HY4-Flash.
+
+    Bounding the 4 per-layer tables to the served context instead of the
+    declared 1M maximum reclaims ~900 MiB/GPU at ``--context-length 32K..128K``.
+
+    YaRN / DeepSeek / Llama3 scaling treat ``max_position_embeddings`` as
+    ``original_max_position_embeddings``, so scaled RoPE MUST keep it untouched.
+    """
+    if rope_parameters.get("rope_type", "default") != "default":
+        return int(max_position_embeddings)
+    from sglang.srt.model_executor.model_runner_components.load_model_utils import (
+        resolve_rope_cache_reserve_length,
+    )
+
+    return resolve_rope_cache_reserve_length(max_position_embeddings)
+
+
 def permute_hyv4_indexer_weight(name, loaded_weight, config):
     if ".self_attn.indexer.wq_b." in name:
         group_count = config.index_n_heads
@@ -348,7 +368,9 @@ class HYV4Attention(DeepseekV2AttentionMLA):
                 if rope_parameters.get("rope_type") == "default"
                 else rope_parameters
             ),
-            max_position_embeddings=config.max_position_embeddings,
+            max_position_embeddings=resolve_hyv4_rope_max_position(
+                rope_parameters, config.max_position_embeddings
+            ),
             quant_config=quant_config,
             # The FFN input boundary completes this stage's sum.
             reduce_results=False,
