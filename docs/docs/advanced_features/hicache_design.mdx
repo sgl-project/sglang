@@ -90,10 +90,13 @@ Since the process only requires traversing the local HiRadixTree and does not in
 
 ### Prefetch from L3
 
-Data prefetching is one of HiCache’s core optimization techniques, designed to proactively load KV caches from L3 storage into local L2 memory, thereby reducing access latency during subsequent operations.
+When a request enters the waiting queue, HiCache checks L1 and L2 and queries L3 for the remaining prefix. By default, eligible reads can start as soon as the lookup completes.
 
-**Prefetch Trigger Conditions**:
-After local matching, for the parts not found in L1 or L2, the system queries L3 to retrieve metadata for the next continuous matching KV caches. If the length of hit cache in L3 exceeds a threshold (default: 256 tokens, configurable), a prefetch operation is triggered.
+Set `--enable-l3-prefetch-window` at startup to defer reads until the scheduler considers the request for prefill. The window follows the scheduler's candidate order and checks the prefill token budget, GPU KV capacity after reserving space for running decodes, and host capacity for HiCache. It rechecks the prefix before each read and protects the result until admission. Queued lookups alone hold no KV slots.
+
+The scheduler reevaluates the window on each prefill pass. Its per-batch request limit and `--prefill-max-requests` (if set) bound both the number of candidates examined and the number of active prefetches. Reads in flight and results awaiting admission both count toward the limit.
+
+The window supports both HiCache host memory modes and direct linker `prefetch` with PP=1 and standard autoregressive scheduling. Layer-wise linker loads are unchanged.
 
 **Prefetch Strategies**: HiCache provides three different prefetch termination strategies to address different scenario needs:
 - **best_effort**: Terminates immediately when GPU can execute prefill computation, with no waiting time, suitable for scenarios extremely sensitive to latency.
@@ -112,6 +115,8 @@ The timeout is computed as:
 ```python Example
 timeout = prefetch_timeout_base + prefetch_timeout_per_ki_token * num_token_to_fetch / 1024
 ```
+
+By default, the timeout starts when prefill admission first waits for the request. With `--enable-l3-prefetch-window`, the lookup and the read have separate timeouts. The read gets the full timeout when the backend queues it, regardless of how long the request waited for a window slot or a write acknowledgement.
 
 ### Data Write-back
 

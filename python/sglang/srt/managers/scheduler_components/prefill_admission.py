@@ -404,8 +404,12 @@ class PrefillAdder:
         )
 
     def _get_running_request_total_token_offset(self, req: Req) -> int:
+        return self.running_decode_reserve(req, self.new_token_ratio)
+
+    @staticmethod
+    def running_decode_reserve(req: Req, new_token_ratio: float) -> int:
         # Fixed-length requests cannot benefit from the early-EOS estimate.
-        ratio = 1.0 if req.sampling_params.ignore_eos else self.new_token_ratio
+        ratio = 1.0 if req.sampling_params.ignore_eos else new_token_ratio
         return beam_decode_budget(
             req,
             min(

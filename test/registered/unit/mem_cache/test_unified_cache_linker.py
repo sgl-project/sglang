@@ -15,6 +15,7 @@ import torch
 
 from sglang.srt.managers.req import Req, ReqKvInfo
 from sglang.srt.managers.scheduler import Scheduler
+from sglang.srt.managers.scheduler_components.prefetch_window import PrefetchWindow
 from sglang.srt.mem_cache.base_prefix_cache import (
     CacheRequestHandle,
     EvictParams,
@@ -219,6 +220,7 @@ def _cache_for_wrapper(**kwargs):
         "tree_core": SimpleNamespace(enable_external_cache_linker=False),
         "tree_components": (ComponentType.FULL,),
         "write_through_threshold": 256,
+        "prefetch_window": None,
         "pp_size": 1,
         "pp_group": None,
         "metrics_collector": None,
@@ -696,6 +698,280 @@ class TestLinkerDevicePrefetch(CustomTestCase):
         cache.linker.check_prefetch_events()
 
         assert self._match(cache, req).device_prefix_len == 6
+
+    @staticmethod
+    def _insert_device_prefix(cache: UnifiedRadixCache, req: Req) -> None:
+        cache.write_through_threshold = sys.maxsize
+        key = RadixKey(req.origin_input_ids[:2])
+        slots = cache.token_to_kv_pool_allocator.alloc(len(key))
+        cache.insert(InsertParams(key=key, value=slots, inserted_len=len(key)))
+
+    @staticmethod
+    def _start_offered_read(window: MagicMock, req: Req) -> None:
+        handle, hit_end, start = window.offer.call_args.args
+        assert handle == req.cache_request_handle and hit_end == 6
+        start(req)
+
+    def test_window_defers_device_lock_and_load_until_selected(self):
+        for async_lookup in (False, True):
+            with self.subTest(async_lookup=async_lookup):
+                cache, backend, req, allocator = self._fixture(
+                    async_lookup=async_lookup
+                )
+                self._insert_device_prefix(cache, req)
+                window = cache.prefetch_window = MagicMock()
+                handle = req.cache_request_handle
+                backend.restorable = [1, 2]
+                self._enqueue(cache, req, complete_lookup=False)
+                assert cache.full_protected_size() == 0
+                if async_lookup:
+                    backend.lookup_futures[0].set_result(backend.restorable)
+                cache.linker.check_prefetch_events()
+                cache.linker.check_prefetch_events()
+                assert not cache.check_prefetch_progress(handle)
+                assert not backend.prefetch.called and cache.full_protected_size() == 0
+                assert allocator.available_size() == 30
+                req.init_next_round_input(cache, cow_mamba=False)
+                self._start_offered_read(window, req)
+                assert allocator.available_size() == 26
+                assert cache.full_protected_size() == 6
+                held = []
+
+                def protect(
+                    request, node, cache=cache, anchor=req.last_node, held=held
+                ):
+                    assert node_device_lock_ref(cache, anchor, ComponentType.FULL)
+                    held.append(cache.lock(node))
+
+                window.protect_device.side_effect = protect
+                backend.prefetch_futures[0].set_result(True)
+                cache.linker.check_prefetch_events()
+                assert cache.check_prefetch_progress(handle)
+                matched = self._match(cache, req)
+                assert matched.device_prefix_len == 6
+                window.protect_device.assert_called_once_with(
+                    handle, matched.last_device_node
+                )
+                assert cache.full_protected_size() == 6
+                window.release.assert_not_called()
+                cache.unlock(held.pop())
+                assert cache.full_protected_size() == 0
+                self._assert_balanced(cache, allocator)
+
+    def test_window_requires_every_rank_to_lease_the_common_prefix(self):
+        """A failed re-lookup must not leave only the peer holding GPU pages."""
+        for hits, relookup, local_ok, peer_ok in (
+            ([1, 2], None, True, False),
+            ([1, 2, 3], [], False, True),
+            ([1, 2, 3], RuntimeError("lookup failed"), False, True),
+            ([1, 2, 3], [1, 2], True, True),
+        ):
+            with self.subTest(hits=hits, relookup=relookup):
+                cache, backend, req, allocator = self._fixture(async_lookup=False)
+                window = cache.prefetch_window = PrefetchWindow(
+                    cache, [req], cache.linker.prefetch
+                )
+                backend.lookup.side_effect = [hits, relookup]
+                votes = []
+
+                def reduce(value, op, peer_ok=peer_ok, votes=votes):
+                    if value.ndim:
+                        # Both ranks can restore two pages, only one can restore three.
+                        value[3] = 0
+                        value[-1] = 0
+                    else:
+                        votes.append(value.item())
+                        if not peer_ok:
+                            value.zero_()
+
+                with patch.object(cache, "_all_reduce_attn_groups", reduce):
+                    self._enqueue(cache, req)
+                assert votes == [int(local_ok)]
+                accepted = local_ok and peer_ok
+                assert (req.cache_request_handle in window.pending) == accepted
+                if accepted:
+                    window.advance([req], limit=1, tokens=32, running=[], ratio=1.0)
+                    backend.prefetch_futures[0].set_result(True)
+                    cache.linker.check_prefetch_events()
+                    window.release(req.cache_request_handle)
+                assert self._match(cache, req).device_prefix_len == (
+                    4 if accepted else 0
+                )
+                assert not cache.linker.prefetches
+                assert not window.pending and not window.active
+                self._assert_balanced(cache, allocator)
+
+    def test_window_rolls_back_peer_allocation_failure_before_submission(self):
+        """A peer without slots must stop the read before a local writer starts."""
+        cache, backend, req, allocator = self._fixture()
+        self._insert_device_prefix(cache, req)
+        backend.restorable = [1, 2]
+        window = cache.prefetch_window = PrefetchWindow(
+            cache, [req], cache.linker.prefetch
+        )
+        self._enqueue(cache, req)
+
+        def reject_allocation(ready, op):
+            # Both ranks pass the budget check. Only this rank gets slots.
+            if allocator.available_size() == 26:
+                ready.zero_()
+
+        with patch.object(cache, "_all_reduce_attn_groups", reject_allocation):
+            window.advance([req], limit=1, tokens=32, running=[], ratio=1.0)
+        assert not backend.prefetch_futures
+        assert not window.active and not cache.linker.prefetches
+        assert cache.full_protected_size() == 0
+        assert allocator.available_size() == 30
+        self._assert_balanced(cache, allocator)
+
+    def test_window_submission_rejection_waits_for_peer_writer(self):
+        """A rejected read keeps its pages until the last peer stops writing."""
+        cache, backend, req, allocator = self._fixture(async_lookup=False)
+        window = cache.prefetch_window = PrefetchWindow(
+            cache, [req], cache.linker.prefetch
+        )
+        self._enqueue(cache, req)
+        with patch.object(backend, "prefetch", return_value=None):
+            window.advance([req], limit=1, tokens=32, running=[], ratio=1.0)
+        handle = req.cache_request_handle
+        assert allocator.available_size() == 26
+
+        def peer_writing(progress, op):
+            progress[0, 0] = 0
+
+        with patch.object(cache, "_all_reduce_attn_groups", peer_writing):
+            cache.linker.check_prefetch_events()
+        assert cache.check_prefetch_progress(handle)
+        assert allocator.available_size() == 26
+        cache.linker.check_prefetch_events()
+        assert not window.active and not cache.linker.prefetches
+        assert allocator.available_size() == 32
+        assert self._match(cache, req).device_prefix_len == 0
+        self._assert_balanced(cache, allocator)
+
+    def test_withdrawn_writer_cannot_release_the_next_window_attempt(self):
+        cache, backend, req, allocator = self._fixture(async_lookup=False)
+        head = self._request("head", start=101)
+        waiting = [head, req]
+        window = cache.prefetch_window = PrefetchWindow(
+            cache, waiting, cache.linker.prefetch
+        )
+
+        def advance():
+            window.advance(waiting, limit=2, tokens=32, running=[], ratio=1.0)
+
+        self._enqueue(cache, req)
+        advance()
+        writer = backend.prefetch_futures[0]
+        assert writer.set_running_or_notify_cancel()
+        old = req.cache_request_handle
+        assert window.yield_capacity(blocked=head)
+        assert old != req.cache_request_handle
+        assert cache.has_ongoing_prefetch(old)
+        assert allocator.available_size() == 26
+        assert backend.lookup.call_count == 1
+
+        # Both requests are still waiting. Only the window drives the retry.
+        backend.restorable = [1, 2]
+        advance()
+        assert backend.lookup.call_count == 2
+        assert req.cache_request_handle in window.active
+        assert allocator.available_size() == 22
+        writer.set_result(True)
+        cache.linker.check_prefetch_events()
+        assert not cache.has_ongoing_prefetch(old)
+        assert req.cache_request_handle in window.active
+        assert self._match(cache, req).device_prefix_len == 0
+        assert allocator.available_size() == 28
+        backend.prefetch_futures[1].set_result(True)
+        cache.linker.check_prefetch_events()
+        assert self._match(cache, req).device_prefix_len == 4
+        window.release(req.cache_request_handle)
+        self._assert_balanced(cache, allocator)
+
+    @patch("sglang.srt.mem_cache.unified_cache.unified_cache_linker.time")
+    def test_window_separates_lookup_and_read_timeouts(self, clock):
+        """A slow lookup or a long wait for a window slot must not shorten the read."""
+        for lookup in ("stalled", "hit", "hit_at_deadline"):
+            with self.subTest(lookup=lookup):
+                cache, backend, req, allocator = self._fixture(policy="timeout")
+                window = cache.prefetch_window = PrefetchWindow(
+                    cache, [req], cache.linker.prefetch
+                )
+                scheduler = SimpleNamespace(tree_cache=cache, prefetch_window=window)
+                clock.perf_counter.return_value = 0.0
+                self._enqueue(cache, req, complete_lookup=False)
+                future = backend.lookup_futures[0]
+                clock.perf_counter.return_value = 10.0
+                assert not Scheduler._storage_prefetch_ready(scheduler, req)
+
+                if lookup != "stalled":
+                    clock.perf_counter.return_value = 13.0
+                    future.set_result(backend.restorable)
+                    if lookup == "hit":
+                        cache.linker.check_prefetch_events()
+                    else:
+                        # The timeout poll itself can discover the completed lookup.
+                        clock.perf_counter.return_value = 14.1
+                        assert not Scheduler._storage_prefetch_ready(scheduler, req)
+                    # Wait longer than the four-second budget before issuing the read.
+                    clock.perf_counter.return_value = 20.0
+                    assert not Scheduler._storage_prefetch_ready(scheduler, req)
+                    assert not backend.prefetch_futures
+                    window.advance([req], limit=1, tokens=32, running=[], ratio=1.0)
+                    future = backend.prefetch_futures[0]
+                    clock.perf_counter.return_value = 23.0
+                    assert not Scheduler._storage_prefetch_ready(scheduler, req)
+
+                # The read's deadline runs from submission, before its first poll.
+                clock.perf_counter.return_value = 14.1 if lookup == "stalled" else 24.1
+                assert Scheduler._storage_prefetch_ready(scheduler, req)
+                assert future.cancelled()
+                cache.linker.check_prefetch_events()
+                assert not cache.linker.prefetches and not window.active
+                self._assert_balanced(cache, allocator)
+
+    def test_window_rechecks_changed_prefix_with_a_fresh_timeout(self):
+        cache, backend, req, allocator = self._fixture(
+            async_lookup=False, policy="timeout"
+        )
+        window = cache.prefetch_window = MagicMock()
+        handle = req.cache_request_handle
+        self._enqueue(cache, req)
+        assert not cache.check_prefetch_progress(handle)
+        assert cache.linker.prefetches[handle].wait_started is not None
+        self._insert_device_prefix(cache, req)
+        req.init_next_round_input(cache, cow_mamba=False)
+        backend.restorable = [1, 2]
+        self._start_offered_read(window, req)
+        assert cache.linker.prefetches[handle].wait_started is None
+        assert backend.lookup.call_count == 2 and window.offer.call_count == 2
+        assert not backend.prefetch.called and cache.full_protected_size() == 0
+        cache.linker.release_request(handle)
+        assert not cache.linker.prefetches
+        self._assert_balanced(cache, allocator)
+
+    def test_window_cancellation_releases_lookup_or_deferred_hit(self):
+        for phase in ("lookup", "deferred", "loading"):
+            with self.subTest(phase=phase):
+                cache, backend, req, allocator = self._fixture()
+                window = cache.prefetch_window = MagicMock()
+                handle = req.cache_request_handle
+                self._enqueue(cache, req, complete_lookup=phase != "lookup")
+                if phase == "loading":
+                    self._start_offered_read(window, req)
+                    future = backend.prefetch_futures[0]
+                    assert future.set_running_or_notify_cancel()
+                cache.linker.release_request(handle)
+                if phase == "loading":
+                    assert allocator.available_size() == 26
+                    future.set_result(True)
+                cache.linker.check_prefetch_events()
+                window.release.assert_called_once_with(handle)
+                window.protect_device.assert_not_called()
+                assert not cache.linker.prefetches
+                assert allocator.available_size() == 32
+                self._assert_balanced(cache, allocator)
 
     def test_publication_owns_swa_and_mamba_slots_and_frees_racing_duplicates(self):
         for mamba in (False, True):

@@ -1474,7 +1474,7 @@ class BufferModePipeline:
         invalidate the splice, finding it by re-matching the live tree
         (carried node ids go stale via splits and eviction; the walk is
         O(request hit span)). Returns "locked", "no_anchor" (nothing to pin),
-        "cap_skip" (bigger than the whole cap; launches unlocked), "cap_busy"
+        "cap_skip" (bigger than the whole cap), "cap_busy"
         (fits, but the budget is taken; the caller parks), "anchor_lost"
         (splice base gone -- the caller re-plans), or "unservable" (resident
         prefix is unreadable -- the caller recomputes)."""
@@ -1524,7 +1524,7 @@ class BufferModePipeline:
                     self.anchor_locked_tokens_,
                     anchor_tokens,
                     self.anchor_lock_cap_tokens,
-                    "launching unlocked" if over_cap else "parking",
+                    "cannot pin anchor" if over_cap else "deferring read",
                 )
             return ("cap_skip" if over_cap else "cap_busy"), matched_full
         cache.tree_core.inc_full_pin(anchor_node)
@@ -1851,6 +1851,8 @@ class BufferModePipeline:
         )
         if staged is None:
             # Nothing usable fetched: recompute.
+            if cache.prefetch_window is not None:
+                cache.prefetch_window.release(request)
             cache.discard_storage_prefetch_accounting(request)
             self.release_anchor_lock(request)
             cc.append_host_mem_release(
@@ -2273,6 +2275,8 @@ class BufferModePipeline:
         staged = self.staged_prefetches.pop(request, None)
         if staged is None:
             return False
+        if self._cache.prefetch_window is not None:
+            self._cache.prefetch_window.release(request)
         self._cache._finish_storage_prefetch(request, fulfilled_tokens=0, reason=reason)
         self._free_staging_now(staged.host_indices, staged.aux_xfers)
         self._cache.cache_controller.prefetch_tokens_occupied -= staged.occupied_tokens
