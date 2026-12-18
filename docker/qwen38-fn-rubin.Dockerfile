@@ -9,7 +9,8 @@ FROM ${BASE_IMAGE} AS tree
 ARG SGL_BASE=c2f1df56ee2b7c775d2d6bbe463eab9f7a7f24cd
 WORKDIR /sgl-workspace/sglang
 # The tracked files at HEAD over the base checkout, minus what the branch deleted since SGL_BASE; .git becomes a
-# depth-1 repository at HEAD. Untracked build outputs of the base stay.
+# depth-1 repository at HEAD. Untracked build outputs of the base stay. upload-pack gets its own safe.directory:
+# git drops -c config for local transports, so a .git not owned by the RUN user would fail the fetch.
 # hadolint ignore=SC2086
 RUN --mount=type=bind,source=.git,target=/tmp/src.git \
     set -euf; \
@@ -18,7 +19,8 @@ RUN --mount=type=bind,source=.git,target=/tmp/src.git \
     rm -rf .git; \
     git init -q; \
     git remote add origin https://github.com/sgl-project/sglang; \
-    git -c safe.directory='*' fetch -q --depth 1 file:///tmp/src.git HEAD; \
+    git -c safe.directory='*' fetch -q --depth 1 --upload-pack="git -c safe.directory='*' upload-pack" \
+        file:///tmp/src.git HEAD; \
     git reset -q --hard FETCH_HEAD; \
     rm -f ${deleted}
 
@@ -28,6 +30,9 @@ ENV PATH="/root/.cargo/bin:${PATH}"
 RUN curl --proto '=https' --tlsv1.2 --retry 3 --retry-delay 2 -sSf https://sh.rustup.rs -o /tmp/rustup-init.sh \
     && sh /tmp/rustup-init.sh -y --no-modify-path --profile minimal --default-toolchain "${RUST_TOOLCHAIN}"
 # Same build as Dockerfile.cu134's framework stage, then the crate's unit tests against the same torch.
+# RUSTUP_TOOLCHAIN overrides rust/rust-toolchain.toml (channel "1.92"); without it cargo test, run from the crate
+# dir, needs rustup to auto-install that channel as a second toolchain.
+ENV RUSTUP_TOOLCHAIN=${RUST_TOOLCHAIN}
 WORKDIR /sgl-workspace/sglang/python
 RUN SGLANG_BUILD_RUST_EXTS=mem_cache python3 setup.py build_rust --inplace \
     && python3 -c 'import runpy, subprocess, sys; from pathlib import Path; \
