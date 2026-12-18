@@ -338,3 +338,7 @@ docker exec "$CI_CONTAINER_NAME" mkdir -p \
 # root.  Git >= 2.35.2 rejects cross-user repos; mark the mount as safe so
 # setuptools-scm / vcs_versioning can resolve the package version.
 docker exec "$CI_CONTAINER_NAME" git config --global --add safe.directory /sglang-checkout
+
+# test-only: show the cache mount options (expect hard after the 12-18 change)
+echo "CACHE MOUNT runner: $(grep -E ' /home/runner/sglang-data ' /proc/mounts || echo none)"
+echo "CACHE MOUNT container: $(docker exec "$CI_CONTAINER_NAME" grep -E ' /sgl-data ' /proc/mounts || echo none)"
