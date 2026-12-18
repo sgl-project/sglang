@@ -263,6 +263,18 @@ class TestCheckpointManager(unittest.TestCase):
             calls, ["pause", "release", "resume_kv", TransferBackend.NIXL, "continue"]
         )
 
+    def test_nixl_release_failure_keeps_all_ranks_out_of_restore(self):
+        queue = MagicMock(transfer_backend=TransferBackend.FAKE)
+        tokenizer, ranks, calls = _server(
+            True, tp_size=2, release_error=RuntimeError("oom"), nixl_queue=queue
+        )
+
+        self.assertEqual(_prepare(tokenizer).state, CheckpointState.FAILED)
+        self.assertEqual(_restore(tokenizer).state, CheckpointState.FAILED)
+        self.assertEqual([r.state for r in ranks], [CheckpointState.FAILED] * 2)
+        self.assertEqual(calls, ["pause", "release"])
+        queue.start_kv_transport.assert_not_called()
+
     def test_nixl_waits_for_every_rank_to_resume_kv(self):
         queue = MagicMock(transfer_backend=TransferBackend.FAKE)
         tokenizer, ranks, calls = _server(True, tp_size=2, nixl_queue=queue)

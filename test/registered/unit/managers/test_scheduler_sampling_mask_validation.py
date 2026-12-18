@@ -125,10 +125,14 @@ class TestSchedulerSamplingMaskValidation(CustomTestCase):
     def test_rejected_streaming_turn_leaves_session_idle(self):
         """A turn rejected after `create_req` must not wedge its streaming session."""
         enter_scope(self, published_topology())
-        for name in ("sampling_mask", "dllm"):
+        for name in ("sampling_mask", "dllm", "nixl_warmup"):
             with self.subTest(rejection=name):
                 scheduler = Scheduler.__new__(Scheduler)
                 scheduler.enable_session_radix_cache = False
+                nixl_warmup = name == "nixl_warmup"
+                if nixl_warmup:
+                    scheduler.transfer_backend = TransferBackend.NIXL
+                    scheduler.checkpoint_manager = SimpleNamespace(nixl_pending=True)
                 scheduler.model_config = SimpleNamespace(
                     hf_eos_token_id={1}, vocab_size=128, token_id_vocab_size=128
                 )
@@ -186,9 +190,14 @@ class TestSchedulerSamplingMaskValidation(CustomTestCase):
                     return_logprob=False,
                     return_hidden_states=False,
                     pp_prefetch_ticketed=False,
+                    bootstrap_host="127.0.0.1",
                     bootstrap_port=1,
+                    bootstrap_room=9,
                 )
                 with (
+                    get_disagg().override(
+                        disaggregation_mode="decode" if nixl_warmup else "null"
+                    ),
                     patch(
                         "sglang.srt.managers.scheduler.BeamCoordinator.request_beam_width",
                         return_value=1,
@@ -199,6 +208,11 @@ class TestSchedulerSamplingMaskValidation(CustomTestCase):
                 ):
                     scheduler.handle_generate_request(recv_req)
                 self.assertFalse(session._inflight)
+                if nixl_warmup:
+                    req = scheduler.output_streamer.stream_output.call_args.args[0][0]
+                    self.assertEqual(
+                        req.finished_reason.status_code, HTTPStatus.SERVICE_UNAVAILABLE
+                    )
 
 
 if __name__ == "__main__":

@@ -168,6 +168,18 @@ def handle_pd_disaggregation(server_args: ServerArgs) -> None:
             )
 
     elif cfg.disaggregation_mode == "prefill":
+        # Prefill broadcasts the bootstrap port across nodes and opens a
+        # PP consensus store. A rank that fails to bind during restore would
+        # leave its peers waiting in those collectives.
+        if (
+            cfg.disaggregation_transfer_backend == "nixl"
+            and cfg.checkpoint_prepare_on_startup
+            and (cfg.nnodes > 1 or cfg.pp_size > 1)
+        ):
+            raise ValueError(
+                "--checkpoint-prepare-on-startup with NIXL prefill requires "
+                "--nnodes 1 and --pp-size 1"
+            )
         if cfg.disaggregation_transfer_backend == "fake":
             if cfg.enable_pd_role_switch:
                 raise ValueError("Fake prefill does not support PD role switching.")

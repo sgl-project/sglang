@@ -3960,20 +3960,6 @@ class Scheduler(
                     return
 
             if self.disaggregation_mode != DisaggregationMode.NULL:
-                # The HTTP listener is already up during warmup. Never let a
-                # client send a real transfer through the warmup manager.
-                if (
-                    self.transfer_backend == TransferBackend.NIXL
-                    and self.checkpoint_manager.nixl_pending
-                    and recv_req.bootstrap_host != FAKE_BOOTSTRAP_HOST
-                ):
-                    prepare_abort(
-                        req,
-                        "NIXL transport is waiting for checkpoint restore",
-                        status_code=HTTPStatus.SERVICE_UNAVAILABLE,
-                    )
-                    self.request_retirer.retire_unadmitted(req)
-                    return
                 # Invalid request for disaggregated mode
                 if (
                     recv_req.bootstrap_room is None
@@ -4042,6 +4028,22 @@ class Scheduler(
             req.set_finish_with_abort(error_msg)
             self.init_req_max_new_tokens(req)
             self._add_request_to_queue(req)
+            return
+
+        # Both session and ordinary requests can reach the HTTP listener
+        # during warmup. Only fake transfers may use the warmup manager.
+        if (
+            self.disaggregation_mode != DisaggregationMode.NULL
+            and self.transfer_backend == TransferBackend.NIXL
+            and self.checkpoint_manager.nixl_pending
+            and req.bootstrap_host != FAKE_BOOTSTRAP_HOST
+        ):
+            prepare_abort(
+                req,
+                "NIXL transport is waiting for checkpoint restore",
+                status_code=HTTPStatus.SERVICE_UNAVAILABLE,
+            )
+            self.request_retirer.retire_unadmitted(req)
             return
 
         if recv_req.pp_prefetch_ticketed is True:

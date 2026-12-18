@@ -136,7 +136,10 @@ class SchedulerCheckpointManager:
             return
         # The release runs collectives, so every rank enters it or none does.
         if all(self._all_gather_object(self._is_drained())):
-            self._finish(CheckpointReqType.PREPARE, self._release())
+            # A failed release must keep every NIXL rank out of the restore
+            # collectives, even if the orchestrator sends restore anyway.
+            error = self._sync_error(self._release(), all_stages=None)
+            self._finish(CheckpointReqType.PREPARE, error)
 
     def pp_step(self, all_ranks: Callable[[bool], bool]) -> Optional[CheckpointReqType]:
         """On the first stage, the step to send down the pipeline this iteration.
@@ -190,6 +193,8 @@ class SchedulerCheckpointManager:
             if not all_stages(error is None) and error is None:
                 return "Failed on another scheduler rank"
             return error
+        if self._nixl_queue is None:
+            return error
         errors = self._all_gather_object(error)
         return next((e for e in errors if e is not None), None)
 
@@ -206,10 +211,8 @@ class SchedulerCheckpointManager:
             logger.exception("Failed to resume the KV cache")
             error = str(e)
 
-        # Prefill runs collectives during transport setup. Enter them only
-        # once every rank has resumed the buffers the agent will register.
-        if all_stages is not None or self._nixl_queue is not None:
-            error = self._sync_error(error, all_stages)
+        # Start NIXL only once every rank has resumed the buffers it will register.
+        error = self._sync_error(error, all_stages)
         if error is not None or self._nixl_queue is None:
             return error
 

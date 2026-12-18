@@ -32,5 +32,18 @@ def test_fake_prefill_is_admitted_without_starting_a_bootstrap_server(monkeypatc
     assert disagg_service.start_disagg_service_for_rust_server() is None
 
 
+@pytest.mark.parametrize("topology", [{"pp_size": 2}, {"nnodes": 2, "tp_size": 2}])
+def test_nixl_checkpoint_prefill_rejects_distributed_bootstrap(topology):
+    args = ServerArgs(
+        model_path="dummy",
+        disaggregation_mode="prefill",
+        disaggregation_transfer_backend="nixl",
+        checkpoint_prepare_on_startup=True,
+        **topology,
+    )
+    with pytest.raises(ValueError, match="--nnodes 1 and --pp-size 1"):
+        pd_disaggregation_hook.handle_pd_disaggregation(args)
+
+
 if __name__ == "__main__":
     sys.exit(pytest.main([__file__, "-v"]))

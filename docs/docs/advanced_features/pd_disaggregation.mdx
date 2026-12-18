@@ -590,6 +590,8 @@ python -m sglang.launch_server \
 To capture a NIXL worker before it opens transport connections, start each prefill
 and decode server with `--enable-memory-saver --checkpoint-prepare-on-startup` and
 set `SGLANG_ADMIN_API_KEY`. The Python HTTP server warms up with fake transfers.
+Each prefill worker must run on one node without pipeline parallelism
+(`--nnodes 1 --pp-size 1`). Prefill and decode can run on different hosts.
 
 1. Wait for `GET /checkpoint/status` to return HTTP 200 and `state=prepared` on each server.
 2. Use your external checkpoint tool to capture the prepared processes.
