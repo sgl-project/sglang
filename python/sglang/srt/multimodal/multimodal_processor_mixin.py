@@ -333,8 +333,7 @@ class MultimodalProcessorMixin:
         return (
             device is not None
             and torch.device(device).type == "cuda"
-            and not self.keep_mm_features_on_device
-            and not self.precompute_hash_before_cpu_transfer
+            and self._features_go_to_host
         )
 
     async def _run_mm_processor(self, function, **kwargs):
@@ -342,6 +341,14 @@ class MultimodalProcessorMixin:
         if self.mm_processor_executor is None:
             return function(processor=self._processor, **kwargs)
         return await self.mm_processor_executor.run(function, **kwargs)
+
+    @property
+    def _features_go_to_host(self) -> bool:
+        """Whether preprocessed features move to the host as soon as they are made."""
+        return (
+            not self.keep_mm_features_on_device
+            and not self.precompute_hash_before_cpu_transfer
+        )
 
     @contextmanager
     def _temporary_fast_processor_cuda_pool(self, device: Optional[str]):
@@ -369,10 +376,7 @@ class MultimodalProcessorMixin:
                 result[key] = self._cast_pixel_values(result[key])
         # Deferred: the hash is computed on the GPU tensor first, and
         # _precompute_hashes_before_cpu_transfer moves it down afterwards.
-        if (
-            not self.keep_mm_features_on_device
-            and not self.precompute_hash_before_cpu_transfer
-        ):
+        if self._features_go_to_host:
             # move feature tensors to cpu
             for feature_name in self.FEATURE_NAMES:
                 if feature_name in result and isinstance(

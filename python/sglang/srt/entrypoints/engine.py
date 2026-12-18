@@ -179,11 +179,8 @@ from sglang.srt.utils.network import (
 from sglang.srt.utils.torch_memory_saver_adapter import TorchMemorySaverAdapter
 from sglang.srt.utils.watchdog import SubprocessWatchdog
 from sglang.srt.weight_cache.daemon import spawn_weight_cache_daemon
-from sglang.srt.weight_cache.protocol import (
-    cleanup_stale_daemon_files,
-    compute_local_gpu_id,
-    get_ready_path,
-)
+from sglang.srt.weight_cache.protocol import compute_local_gpu_id, get_ready_path
+from sglang.srt.weight_cache.utils import cleanup_stale_daemon_files
 from sglang.version import __version__
 
 logger = logging.getLogger(__name__)
