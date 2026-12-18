@@ -72,6 +72,8 @@ python benchmark/kernels/fused_moe_triton/tuning_fused_moe_triton.py \
 
 #### Separate Kernel Tuning with `tuning_fused_moe_triton_sep.py`
 
+With `--dtype int8_w8a8`, the separate tuner automatically uses per-channel quantization when the model has no weight block shape. Both output filenames then include `per_channel_quant=True`.
+
 This tool requires pre-generated topk_ids files and supports both TP and EP modes:
 
 Edit the code file (such as srt/models/deepseek_v2.py) in the Python site package and add the logic for saving topk_ids:
