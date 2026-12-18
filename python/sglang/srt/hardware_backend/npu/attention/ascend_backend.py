@@ -78,12 +78,12 @@ from sglang.srt.layers.dcp.layout import (
     get_dcp_lens,
 )
 from sglang.srt.layers.radix_attention import AttentionType
-from sglang.srt.mem_cache.memory_pool import KVWriteLoc, window_write_locs
 from sglang.srt.mem_cache.kv_cache_dtype import (
     QUANT_MODE_MXFP4,
     QUANT_MODE_MXFP8,
     QUANT_MODE_TOKEN_FP8,
 )
+from sglang.srt.mem_cache.memory_pool import KVWriteLoc, window_write_locs
 from sglang.srt.mem_cache.swa_memory_pool import SWAKVPool
 from sglang.srt.model_executor.cuda_graph_config import Backend
 from sglang.srt.model_executor.forward_batch_info import ForwardBatch
@@ -493,9 +493,7 @@ class AscendAttnBackend(AttentionBackend):
             self.use_mla
             and getattr(model_runner.token_to_kv_pool, "index_k_scale_buffer", None)
             is not None
-            and getattr(
-                model_runner.token_to_kv_pool, "indexer_quant_mode", None
-            )
+            and getattr(model_runner.token_to_kv_pool, "indexer_quant_mode", None)
             in (QUANT_MODE_TOKEN_FP8, QUANT_MODE_MXFP8, QUANT_MODE_MXFP4)
         )
         if self.quant_indexer_enabled:

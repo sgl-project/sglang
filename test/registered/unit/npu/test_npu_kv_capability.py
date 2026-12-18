@@ -1256,9 +1256,7 @@ class TestInt8MainKvIndexer(_MockedNpuOpsTestCase):
                     # token-wise recipe (no trailing k_n dim), block-32 E8M0
                     # for the MX recipes.
                     if indexer_mode == QUANT_MODE_TOKEN_FP8:
-                        self.assertEqual(
-                            args["query_scale"].dtype, torch.float32
-                        )
+                        self.assertEqual(args["query_scale"].dtype, torch.float32)
                         self.assertEqual(args["query_scale"].shape, (2, 4))
                         self.assertEqual(args["key_scale"].dtype, torch.float32)
                     else:
@@ -1266,9 +1264,7 @@ class TestInt8MainKvIndexer(_MockedNpuOpsTestCase):
                             args["query_scale"].dtype, torch.float8_e8m0fnu
                         )
                         self.assertEqual(args["query_scale"].shape, (2, 4, 2, 2))
-                        self.assertEqual(
-                            args["key_scale"].dtype, torch.float8_e8m0fnu
-                        )
+                        self.assertEqual(args["key_scale"].dtype, torch.float8_e8m0fnu)
 
     def test_indexer_writes_and_reads_bf16_without_quantization(self):
         """A BF16 main KV without an indexer recipe uses the BF16 indexer."""
