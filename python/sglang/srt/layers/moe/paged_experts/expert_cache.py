@@ -456,6 +456,12 @@ class ExpertCache:
         self._building = None
         mapped.flush()
         os.fsync(fd)
+        # Linux skips mapped folios in POSIX_FADV_DONTNEED; zap PTEs first so the clean
+        # pages can be evicted while caller views stay valid and fault back on demand.
+        if hasattr(mapped, "madvise") and hasattr(mmap, "MADV_DONTNEED"):
+            with contextlib.suppress(OSError):
+                mapped.madvise(mmap.MADV_DONTNEED)
+        _drop_page_cache(fd)
         os.close(fd)
         os.replace(staging, self.path)
         self._written(os.path.getsize(self.path))
@@ -647,19 +653,31 @@ class ExpertReader:
     def __init__(self, cache: ExpertCache, host: Dict[str, torch.Tensor]):
         self.path = cache.path
         self.layout = ObjectLayout.of_host(host)
-        self.fd, _, _ = _open_direct(self.path, os.O_RDONLY, _read_header)
+        self.fd, self.direct, _ = _open_direct(self.path, os.O_RDONLY, _read_header)
         self._staging = None  # page-aligned, for rows a read cannot place directly
         self._staging_address = 0
 
+    def close(self) -> None:
+        """Close the open file descriptor and release any staging mapping."""
+        fd = getattr(self, "fd", None)
+        if fd is not None:
+            self.fd = None
+            with contextlib.suppress(OSError):
+                os.close(fd)
+        self.drop_staging()
+
     def __del__(self):
-        if getattr(self, "fd", None) is not None:
-            os.close(self.fd)
+        self.close()
 
     def drop_staging(self) -> None:
         """Give back the staging buffer, which is as large as the largest read so far; the
         next read that needs one maps one of its own size."""
+        staging = getattr(self, "_staging", None)
         self._staging = None
         self._staging_address = 0
+        if staging is not None:
+            with contextlib.suppress(BufferError, OSError):
+                staging.close()
 
     def jobs(self, requests: List[Tuple[int, Dict[str, int]]]):
         """For ``(expert, {tensor: destination address})``: one read per expert, ``(reader,
@@ -667,6 +685,7 @@ class ExpertReader:
         others into staging; and the copies out of staging ``(dest, src, bytes)``."""
         need = len(requests) * self.layout.object_bytes
         if need and (self._staging is None or len(self._staging) < need):
+            self.drop_staging()
             self._staging = mmap.mmap(-1, need)
             self._staging_address = ctypes.addressof(
                 (ctypes.c_char * need).from_buffer(self._staging)
@@ -699,6 +718,8 @@ class ExpertReader:
         expected = sum(n for _, n in segments)
         if os.preadv(self.fd, buffers, offset) != expected:
             raise OSError(f"Paged experts: short read at {offset} of {self.path}")
+        if not self.direct:
+            _drop_page_cache(self.fd, offset, expected)
 
 
 _reads: Optional[concurrent.futures.ThreadPoolExecutor] = None
@@ -1058,9 +1079,10 @@ def _aligned(data: bytes) -> mmap.mmap:
     return buf
 
 
-def _drop_page_cache(fd: int) -> None:
-    if hasattr(os, "posix_fadvise"):
-        os.posix_fadvise(fd, 0, 0, os.POSIX_FADV_DONTNEED)
+def _drop_page_cache(fd: int, offset: int = 0, length: int = 0) -> None:
+    if hasattr(os, "posix_fadvise") and hasattr(os, "POSIX_FADV_DONTNEED"):
+        with contextlib.suppress(OSError):
+            os.posix_fadvise(fd, offset, length, os.POSIX_FADV_DONTNEED)
 
 
 def _fsync_dir(directory: str) -> None:

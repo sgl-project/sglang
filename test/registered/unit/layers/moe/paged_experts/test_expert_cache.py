@@ -2,9 +2,11 @@
 directories for the cache. The loading helpers are test_paged_experts.py's."""
 
 import contextlib
+import ctypes
 import errno
 import gc
 import itertools
+import mmap
 import os
 import subprocess
 import sys
@@ -513,6 +515,240 @@ class TestFailures(_CacheCase):
         self.assertTrue(
             expert_cache._staging_prefix().startswith(f".staging-{mine}-{os.getpid()}-")
         )
+
+
+class TestPageCacheEviction(_CacheCase):
+    """Buffered disk-tier reads and mmap-built cache files drop their page cache so
+    cached disk copies do not crowd out pinned host rows."""
+
+    def _write_sample(self, folder):
+        host = {
+            "w13_weight": torch.randn(E, 1024),
+            "w13_scale": torch.randn(E, 4).bfloat16(),
+        }
+        cache = ExpertCache(os.path.join(folder, "layer-0.experts"), {"key": "k"})
+        cache.write(host)
+        return cache, host
+
+    @unittest.skipUnless(
+        hasattr(os, "posix_fadvise") and hasattr(os, "POSIX_FADV_DONTNEED"),
+        "requires posix_fadvise(POSIX_FADV_DONTNEED)",
+    )
+    def test_buffered_expert_reader_drops_read_range_only_without_direct_io(self):
+        real_open = os.open
+
+        def refuse_direct(path, flags, *args):
+            if expert_cache._O_DIRECT and (flags & expert_cache._O_DIRECT):
+                raise OSError(errno.EINVAL, "Invalid argument")
+            return real_open(path, flags, *args)
+
+        with tempfile.TemporaryDirectory() as folder:
+            cache, host = self._write_sample(folder)
+            layout = expert_cache.ObjectLayout.of_host(host)
+            dests = {k: torch.zeros_like(v[:2]) for k, v in host.items()}
+            experts = (3, 11)
+            requests = [
+                (e, {n: d[i].data_ptr() for n, d in dests.items()})
+                for i, e in enumerate(experts)
+            ]
+
+            with (
+                patch.object(expert_cache.os, "open", side_effect=refuse_direct),
+                patch.object(expert_cache.os, "posix_fadvise", create=True) as fadvise,
+            ):
+                reader = expert_cache.ExpertReader(cache, host)
+                try:
+                    self.assertFalse(reader.direct)
+                    expert_cache.read_many([(reader, requests)])
+                    advised = sorted(call.args for call in fadvise.call_args_list)
+                    expected_calls = sorted(
+                        (
+                            reader.fd,
+                            expert_cache._HEADER_BYTES + e * layout.object_bytes,
+                            layout.object_bytes,
+                            os.POSIX_FADV_DONTNEED,
+                        )
+                        for e in experts
+                    )
+                    self.assertEqual(advised, expected_calls)
+                finally:
+                    reader.close()
+
+            for name in host:
+                self.assertTrue(_same(dests[name], host[name][list(experts)]))
+
+            # Control: when O_DIRECT is active, preadv does not call posix_fadvise.
+            with patch.object(expert_cache.os, "posix_fadvise", create=True) as fadvise:
+                reader = expert_cache.ExpertReader(cache, host)
+                try:
+                    reader.direct = True
+                    expert_cache.read_many([(reader, requests)])
+                    fadvise.assert_not_called()
+                finally:
+                    reader.close()
+
+    @unittest.skipUnless(
+        hasattr(os, "posix_fadvise") and hasattr(os, "POSIX_FADV_DONTNEED"),
+        "requires posix_fadvise(POSIX_FADV_DONTNEED)",
+    )
+    def test_publish_drops_page_cache_after_fsync(self):
+        rows = {"w13_weight": ((16,), torch.float32)}
+        expected = torch.randn(E, 16)
+        events = []
+        real_fsync = os.fsync
+        real_close = os.close
+        real_replace = os.replace
+
+        def track_fsync(fd):
+            events.append(("fsync", fd))
+            return real_fsync(fd)
+
+        def track_fadvise(fd, offset, length, advice):
+            events.append(("fadvise", fd, offset, length, advice))
+
+        def track_close(fd):
+            events.append(("close", fd))
+            return real_close(fd)
+
+        def track_replace(src, dst):
+            events.append(("replace",))
+            return real_replace(src, dst)
+
+        with tempfile.TemporaryDirectory() as folder:
+            cache = ExpertCache(os.path.join(folder, "layer-0.experts"), {"key": "k"})
+            views = cache.create(rows, E)
+            views["w13_weight"].copy_(expected)
+            staging_path, staging_fd, mapped = cache._building
+
+            class _TrackedMmap:
+                def flush(self):
+                    return mapped.flush()
+
+                def madvise(self, option):
+                    events.append(("madvise", option))
+                    return mapped.madvise(option)
+
+            cache._building = (staging_path, staging_fd, _TrackedMmap())
+            with (
+                patch.object(expert_cache.os, "fsync", side_effect=track_fsync),
+                patch.object(
+                    expert_cache.os,
+                    "posix_fadvise",
+                    side_effect=track_fadvise,
+                    create=True,
+                ),
+                patch.object(expert_cache.os, "close", side_effect=track_close),
+                patch.object(expert_cache.os, "replace", side_effect=track_replace),
+            ):
+                cache.publish()
+            # Live views stay valid and read back bit-exact after MADV_DONTNEED.
+            self.assertTrue(_same(views["w13_weight"], expected))
+            del views
+
+        before_replace = events[: events.index(("replace",))]
+        expected_events = [("fsync", staging_fd)]
+        if hasattr(mapped, "madvise") and hasattr(mmap, "MADV_DONTNEED"):
+            expected_events.append(("madvise", mmap.MADV_DONTNEED))
+        expected_events.extend(
+            [
+                ("fadvise", staging_fd, 0, 0, os.POSIX_FADV_DONTNEED),
+                ("close", staging_fd),
+            ]
+        )
+        self.assertEqual(before_replace, expected_events)
+
+    @staticmethod
+    def _mount_fstype(path: str) -> str:
+        resolved = os.path.realpath(path)
+        best_len, best_fs = -1, ""
+        try:
+            with open("/proc/self/mountinfo") as f:
+                for line in f:
+                    before, _, after = line.partition(" - ")
+                    mount_point = before.split()[4]
+                    fstype = after.split()[0]
+                    if (
+                        resolved == mount_point
+                        or mount_point == "/"
+                        or resolved.startswith(mount_point.rstrip("/") + "/")
+                    ) and len(mount_point) > best_len:
+                        best_len, best_fs = len(mount_point), fstype
+        except OSError:
+            return ""
+        return best_fs
+
+    @staticmethod
+    def _resident_pages(path: str) -> tuple[int, int]:
+        libc = ctypes.CDLL(None, use_errno=True)
+        libc.mincore.argtypes = (ctypes.c_void_p, ctypes.c_size_t, ctypes.c_char_p)
+        libc.mincore.restype = ctypes.c_int
+        page = mmap.PAGESIZE
+        with open(path, "r+b") as f:
+            size = os.fstat(f.fileno()).st_size
+            pages = (size + page - 1) // page
+            with mmap.mmap(f.fileno(), size, access=mmap.ACCESS_WRITE) as m:
+                buf = (ctypes.c_char * size).from_buffer(m)
+                vec = ctypes.create_string_buffer(pages)
+                rc = libc.mincore(ctypes.addressof(buf), size, vec)
+                del buf
+                if rc != 0:
+                    err = ctypes.get_errno()
+                    raise OSError(err, os.strerror(err))
+                return sum(b & 1 for b in vec.raw), pages
+
+    @unittest.skipUnless(
+        sys.platform == "linux"
+        and hasattr(os, "posix_fadvise")
+        and hasattr(os, "POSIX_FADV_DONTNEED")
+        and hasattr(mmap, "MADV_DONTNEED"),
+        "requires Linux mincore + MADV_DONTNEED + POSIX_FADV_DONTNEED",
+    )
+    def test_publish_evicts_real_page_cache_while_views_stay_readable(self):
+        with tempfile.TemporaryDirectory() as folder:
+            if self._mount_fstype(folder) in ("tmpfs", "ramfs"):
+                self.skipTest("tmpfs/ramfs keeps file pages in memory")
+            # 16 experts x 256 KiB = 4 MiB (1024 x 4 KiB pages) plus header.
+            rows = {"w13_weight": ((65536,), torch.float32)}
+            expected = torch.randn(E, 65536)
+            cache = ExpertCache(os.path.join(folder, "layer-0.experts"), {"key": "k"})
+            views = cache.create(rows, E)
+            views["w13_weight"].copy_(expected)
+            staging_path = cache._building[0]
+
+            before_resident, total_pages = self._resident_pages(staging_path)
+            self.assertEqual(before_resident, total_pages)
+
+            cache.publish()
+
+            after_resident, _ = self._resident_pages(cache.path)
+            self.assertEqual(after_resident, 0)
+            # Live views fault pages back cleanly and match byte-for-byte.
+            self.assertTrue(_same(views["w13_weight"], expected))
+            del views
+
+    def test_drop_page_cache_suppresses_oserror_and_reader_close_is_idempotent(self):
+        with tempfile.TemporaryDirectory() as folder:
+            cache, host = self._write_sample(folder)
+            dests = {k: torch.zeros_like(v[:1]) for k, v in host.items()}
+            requests = [(5, {n: d[0].data_ptr() for n, d in dests.items()})]
+
+            with patch.object(
+                expert_cache.os,
+                "posix_fadvise",
+                side_effect=OSError(errno.EINVAL, "not supported"),
+                create=True,
+            ):
+                reader = expert_cache.ExpertReader(cache, host)
+                reader.direct = False
+                expert_cache.read_many([(reader, requests)])
+                self.assertIsNotNone(reader._staging)
+                reader.close()
+                reader.close()  # idempotent
+                self.assertIsNone(reader.fd)
+                self.assertIsNone(reader._staging)
+
+            for name in host:
+                self.assertTrue(_same(dests[name][0], host[name][5]))
 
 
 class TestFlag(CustomTestCase):
