@@ -397,5 +397,57 @@ def test_official_static_shift_schedule():
     )
 
 
+@pytest.mark.parametrize(
+    "policy,hidden,measured,expected_mode",
+    [
+        ("replicate", 2048, True, None),
+        ("auto", 2048, True, None),
+        ("auto", 4096, True, "world"),
+        ("auto", 4096, False, None),
+        ("fold", 2048, False, "world"),
+    ],
+)
+def test_encoder_loader_resolves_parallel_policy(
+    policy, hidden, measured, expected_mode, monkeypatch
+):
+    from sglang.multimodal_gen.configs.models.encoders.ming_image import (
+        MingImageEncoderConfig,
+    )
+    from sglang.multimodal_gen.runtime.loader.component_loaders import ming_image
+    from sglang.multimodal_gen.runtime.models.encoders import base
+
+    config = MingImageEncoderConfig(parallel_folding_mode="world")
+    config.arch_config.hidden_size = hidden
+    components = {
+        "mllm": {"llm_config": {"hidden_size": 2048}, "vision_config": {}},
+        "connector": {"num_attention_heads": 12},
+        "mlp": {"diffusion_inner_dim": 3840},
+    }
+    monkeypatch.setattr(
+        ming_image,
+        "get_diffusers_component_config",
+        lambda *, component_path: components[component_path.rsplit("/", 1)[-1]],
+    )
+    monkeypatch.setattr(base, "get_world_group", lambda: SimpleNamespace(world_size=2))
+    monkeypatch.setattr(base, "group_has_measured_topology", lambda group: measured)
+    args = SimpleNamespace(
+        pipeline_config=SimpleNamespace(
+            text_encoder_configs=(config,), text_encoder_precisions=("bf16",)
+        ),
+        encoder_parallel=policy,
+        model_paths={},
+    )
+    loader = MingImageEncoderLoader()
+    seen = {}
+
+    def construct(model_path, model_config, server_args, *, dtype, component_name):
+        seen["mode"] = model_config.parallel_folding_mode
+        return object()
+
+    monkeypatch.setattr(loader, "load_model", construct)
+    loader.load_customized("/models/Ming-Image-0.2-Design", args, "text_encoder")
+    assert seen["mode"] == expected_mode
+
+
 if __name__ == "__main__":
     sys.exit(pytest.main([__file__, *sys.argv[1:]]))

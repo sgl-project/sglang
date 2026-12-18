@@ -12,6 +12,9 @@ from sglang.multimodal_gen.runtime.loader.component_loaders.text_encoder_loader 
 from sglang.multimodal_gen.runtime.loader.weight_utils import (
     checkpoint_weights_iterator,
 )
+from sglang.multimodal_gen.runtime.models.encoders.base import (
+    finalize_encoder_folding,
+)
 from sglang.multimodal_gen.runtime.utils.hf_diffusers_utils import (
     get_diffusers_component_config,
 )
@@ -32,6 +35,9 @@ class MingImageEncoderLoader(TextEncoderLoader):
         config.arch_config.projection_config = get_diffusers_component_config(
             component_path=str(root / "mlp")
         )
+        # The generic loader resolves the proposed folding group here; without it
+        # an explicit replicate policy still shards the connector.
+        finalize_encoder_folding(config, server_args.encoder_parallel)
         server_args.model_paths[component_name] = component_model_path
         return self.load_model(
             component_model_path,
