@@ -332,6 +332,7 @@ def _cuts_at(token, added_tokens):
 class _SegmentEncoder:
     def __init__(self, plan, native=None):
         self.native = native
+        self.native_vocab_size = native.vocab_size if native is not None else None
         (
             self.backend,
             self.specials_added,
@@ -442,11 +443,23 @@ class _SegmentEncoder:
 
 def _segment_encoder_for(tokenizer):
     try:
-        return _segment_encoders[tokenizer]
+        encoder = _segment_encoders[tokenizer]
     except KeyError:
         pass
     except TypeError:
         return None
+    else:
+        if encoder is None or encoder.native is None:
+            return encoder
+        # Added tokens can invalidate both cached ids and segment boundaries.
+        # Compare the live tokenizer and its size without scanning the vocabulary.
+        if (
+            encoder.backend is getattr(tokenizer, "_tokenizer", None)
+            and encoder.native is getattr(encoder.backend, "_fast", None)
+            and encoder.native_vocab_size == encoder.native.vocab_size
+        ):
+            return encoder
+        _plans.pop(tokenizer, None)
     # Reuse the live Fastokens tokenizer, including its regex limits and
     # added vocabulary. The compatibility shim does not expose encode_segments
     # directly. Fall back to the usual plan if its backing object changes.

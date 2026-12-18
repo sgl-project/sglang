@@ -471,6 +471,25 @@ class TestPromptSegments(_EncodeCase):
         )
 
     @unittest.skipIf(_TokenizerShim is None, "fastokens package not installed")
+    def test_fastokens_vocabulary_growth_invalidates_cached_runs_and_cuts(self):
+        """A new token can replace cached text or span a former cut point."""
+        tokenizer = _fastokens_tokenizer()
+        kwargs = {"add_special_tokens": False}
+        segments = ["<|user|>", "fresh_token", "<|assistant|>", "x", "<think>"]
+        before = ppe.encode_prompt_segments(tokenizer, segments, kwargs)
+        tokenizer._tokenizer.add_special_tokens(["fresh_token", "x<think>"])
+        expected = tokenizer.encode("".join(segments), **kwargs)
+        self.assertNotEqual(before, expected)
+        self._assert_segments_match_encode(tokenizer, segments, (kwargs,))
+
+        # A replacement backend can have the same size with different ids.
+        replacement = _fastokens_tokenizer()._tokenizer
+        replacement.add_special_tokens(["x<think>", "fresh_token"])
+        tokenizer._tokenizer = replacement
+        self.assertNotEqual(expected, tokenizer.encode("".join(segments), **kwargs))
+        self._assert_segments_match_encode(tokenizer, segments, (kwargs,))
+
+    @unittest.skipIf(_TokenizerShim is None, "fastokens package not installed")
     def test_fastokens_segments_respect_live_backend_settings(self):
         tokenizer = _fastokens_tokenizer()
         backend = tokenizer._tokenizer
