@@ -8,6 +8,7 @@ NVFP4 experts; anything else (eager calls before the first compile, other rows o
 from __future__ import annotations
 
 import logging
+import os
 
 import torch
 
@@ -40,6 +41,9 @@ _VP = True
 # FC1 -> FC2 line poll (q38fce_tep opt pg): warps 5-6 start polling after this CTA's own first FC1 accumulator (poll
 # timing only, bitwise).
 _PG = True
+# RB (q38_rb, read per call): rows-4 tk + pub calls run this rank's count-cut of the routed union on the 512-expert
+# copies placed at boot (SGLANG_Q38_MOE_RB=1). Every rank takes the same decision per call.
+_RB = os.environ.get("SGLANG_Q38_MOE_RB", "0") == "1"
 _arm = None  # (wgu, wd, norm) for the next decode_front.run
 _out = None  # the engine's shared partial for the call that armed it
 _R: dict = {}
@@ -88,23 +92,23 @@ def disarm():
     return out
 
 
-def _opts(ll, pub=False, tk=False, vp=False):
+def _opts(ll, pub=False, tk=False, vp=False, rb=False):
     return (ENGINE_OPTS + (("ll",) if ll else ()) + (("pub",) if pub else ()) + (TK_OPTS if tk else ())
-            + (("vp", "vs") if pub and vp else ()) + (("pg",) if _PG else ()))
+            + (("vp", "vs") if pub and vp else ()) + (("pg",) if _PG else ()) + (("rb",) if rb else ()))
 
 
-def _key(idx, rows, maxt, ll, pub, tk=False):
+def _key(idx, rows, maxt, ll, pub, tk=False, rb=False):
     return ((idx, rows, maxt, ll, pub) + (("tk",) if tk else ()) + (("vp",) if pub and _VP else ())
-            + (("pg",) if _PG else ()))
+            + (("pg",) if _PG else ()) + (("rb",) if rb else ()))
 
 
-def _runner(dev, rows, maxt, ll, pub=False, tk=False):
-    key = _key(dev.index, rows, maxt, ll, pub, tk)
+def _runner(dev, rows, maxt, ll, pub=False, tk=False, rb=False):
+    key = _key(dev.index, rows, maxt, ll, pub, tk, rb)
     if key not in _R:
         from sglang.kernels.ops.moe.q38fce_front import FceFrontRunner
 
-        _R[key] = FceFrontRunner(dev, rows, maxt, opts=_opts(ll, pub, tk, "vp" in key))
-        logger.info("FC engine runner: rows=%d ll=%d pub=%d tk=%d opts=%s", rows, ll, pub, tk,
+        _R[key] = FceFrontRunner(dev, rows, maxt, opts=_opts(ll, pub, tk, "vp" in key, rb))
+        logger.info("FC engine runner: rows=%d ll=%d pub=%d tk=%d rb=%d opts=%s", rows, ll, pub, tk, rb,
                     ",".join(sorted(_R[key].k.opts)))
     return _R[key]
 
@@ -150,7 +154,17 @@ def prepare(*, rows, tile, maxt, quant_info, moe_kwargs, hidden_states):
     if (rs is None or not rs.ready(quant_info.w13_weight)) and capturing:
         _miss(rows, ll, tk)
         return None  # the selected runner too: never built or compiled inside a capture
-    return _runner(x.device, rows, maxt, ll, pub, tk), a, ll, pub, tk
+    rep = None
+    if _RB and pub and tk:
+        from sglang.srt.layers.moe.moe_runner import q38_rb
+
+        rep = q38_rb.get(quant_info.w13_weight)
+        if rep is not None and not capturing:
+            _runner(x.device, rows, maxt, ll, True, True, True).precompile(rep[0], rep[2], x.stride(0))
+        rr = _R.get(_key(x.device.index, rows, maxt, ll, True, True, True)) if rep is not None else None
+        if rr is None or not rr.ready(rep[0]):
+            rep = None  # EP engine for this call
+    return _runner(x.device, rows, maxt, ll, pub, tk, rep is not None), a, ll, pub, tk, rep
 
 
 def _miss(rows, ll, tk):
@@ -180,13 +194,16 @@ def run(plan, *, rows, tile, maxt, p2t, cte, ctl, nct, quant_info, moe_kwargs, h
     """Called by decode_front.run right after the front launch: the engine's g2 (FC2 rows at the front's e2p; under
     pub nothing is written there: the finalize takes q38_fin_f's rings)."""
     global _out
-    r, (wgu, wd, norm), ll, pub, tk = plan
+    r, (wgu, wd, norm), ll, pub, tk, rep = plan
     xq, xsf = moe_kwargs["hidden_states"], moe_kwargs["hidden_states_scale"]
     kw = {"pub": q38_fin_f.table(quant_info.w13_weight, tids)} if pub else {}
-    if tk:
-        kw.update(stage=stage, local_start=local_start)
-    g2, sh = r(quant_info.w13_weight, quant_info.w13_weight_scale, quant_info.w2_weight, quant_info.w2_weight_scale,
-               quant_info.g1_alphas, quant_info.g2_alphas, norm, hidden_states, wgu, wd, p2t, cte, ctl, nct, xq, xsf,
-               **kw)
+    if tk:  # rb: the engine's local_start slot carries this rank's index (its union cut)
+        kw.update(stage=stage, local_start=local_start // 128 if rep is not None else local_start)
+    w = rep if rep is not None else (quant_info.w13_weight, quant_info.w13_weight_scale, quant_info.w2_weight,
+                                     quant_info.w2_weight_scale, quant_info.g1_alphas, quant_info.g2_alphas)
+    g2, sh = r(*w, norm, hidden_states, wgu, wd, p2t, cte, ctl, nct, xq, xsf, **kw)
     _out = sh
+    if rep is not None and ("rb", rows) not in _seen and torch.cuda.is_current_stream_capturing():
+        _seen.add(("rb", rows))
+        logger.info("Q38_MOE_RB_ENGAGED rank=%d rows=%d opts=%s", local_start // 128, rows, ",".join(sorted(r.k.opts)))
     return g2

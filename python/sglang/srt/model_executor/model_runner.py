@@ -1364,6 +1364,10 @@ class ModelRunner:
         self.loader = loaded.loader
         self.model = loaded.model
         current_platform.post_load_model(self.model)
+        if not self.is_draft_worker:  # RB (SGLANG_Q38_MOE_RB=1): every expert on every EP rank; no-op when off
+            from sglang.srt.layers.moe.moe_runner import q38_rb
+
+            q38_rb.replicate(self.model)
         self.startup_weight_load = loaded.startup_weight_load
         if loaded.remote_instance_weight_info is not None:
             self.remote_instance_weight_transporter.weight_info = (
