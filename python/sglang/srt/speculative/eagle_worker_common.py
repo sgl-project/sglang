@@ -817,22 +817,34 @@ def run_eagle_verify(
     )
     fused_commit_outputs = predict.is_cuda and not batch.forward_mode.is_idle()
     prepared_commit_steps = prepared_draft_inputs = None
+    # SGLANG_Q38_MG_TAIL: eagle_sample's launch already wrote the commit outputs
+    mg_commit = getattr(verify_input, "_q38_mg_commit", None)
+    verify_input._q38_mg_commit = None
     if fused_commit_outputs and topk == 1:
         track_interval = (
             mamba_track_grid(batch.tree_cache.page_size)
             if batch.mamba_track_indices is not None
             else 0
         )
-        new_seq_lens, bonus_tokens, prepared_commit_steps, prepared_draft_inputs = (
-            prepare_verify_commit_outputs(
-                predict,
-                accept_index,
-                accept_lens,
-                batch.seq_lens,
-                num_draft_tokens=num_draft_tokens,
-                mamba_track_interval=track_interval,
+        if (
+            mg_commit is not None
+            and not track_interval
+            and num_draft_tokens == verify_input.draft_token_num
+        ):
+            new_seq_lens, bonus_tokens, prepared_commit_steps, prepared_draft_inputs = (
+                mg_commit
             )
-        )
+        else:
+            new_seq_lens, bonus_tokens, prepared_commit_steps, prepared_draft_inputs = (
+                prepare_verify_commit_outputs(
+                    predict,
+                    accept_index,
+                    accept_lens,
+                    batch.seq_lens,
+                    num_draft_tokens=num_draft_tokens,
+                    mamba_track_interval=track_interval,
+                )
+            )
     elif fused_commit_outputs:
         new_seq_lens, bonus_tokens = prepare_verify_commit_outputs(
             predict, accept_index, accept_lens, batch.seq_lens

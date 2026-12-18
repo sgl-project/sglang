@@ -68,6 +68,12 @@ _is_cpu = is_cpu()
 _COMPACT_VERIFY_SAMPLING = envs.SGLANG_Q35MF_EDGE_SPARSE_VERIFY_SAMPLING.get()
 _PACKED_VERIFY_BCAST = envs.SGLANG_Q35MF_EDGE_PACKED_VERIFY_BCAST.get()
 _FUSED_ACCEPT = envs.SGLANG_Q35MF_FUSED_ACCEPT.get()
+# SGLANG_Q38_MG_TAIL (MGRAPH1, default off): on the compact top-k branch of a topk-1 chain, one CuTe DSL launch does
+# fast_sample's tail, VerifyTreeGreedy, the injected acceptance and the commit outputs (q38_pv_tail.py)
+_MG_TAIL = os.environ.get("SGLANG_Q38_MG_TAIL") == "1"
+# SGLANG_Q38_MG_TAIL_CHECK: also run the served ops on the same draws and log differences (Q38_MG_TAIL_CHECK)
+_MG_TAIL_CHECK = os.environ.get("SGLANG_Q38_MG_TAIL_CHECK") == "1"
+_MG_STATS = [0, 0, 0]  # engaged rounds, checked rounds, rounds with a difference
 _SHARDED_VERIFY = envs.SGLANG_Q35MF_SHARDED_VERIFY.get()
 
 logger = logging.getLogger(__name__)
@@ -937,6 +943,31 @@ def eagle_sample(
         and sampling_info.has_watermark_candidates,
     )
     fused_verify = chain and (greedy or sparse or vocab_shard is not None)
+    if (
+        _MG_TAIL
+        and s1_outs is None
+        and sparse
+        and not fused_verify
+        and _mg_tail_applies(
+            verify_input=verify_input,
+            batch=batch,
+            logits=next_token_logits,
+            topk_ids=topk_ids,
+            vocab_shard=vocab_shard,
+            race_target=race_target,
+            watermark=watermark_state is not None
+            and sampling_info.has_watermark_candidates,
+            sparse_bonus_argmax=sparse_bonus_argmax,
+        )
+    ):
+        return _mg_tail(
+            verify_input=verify_input,
+            batch=batch,
+            logits=next_token_logits,
+            max_top_k=uno_target_max_top_k,
+            simulated_acc_len=simulated_acc_len,
+            simulated_acc_len_rng=simulated_acc_len_rng,
+        )
     if s1_outs is not None:
         assert fused_verify and race_target is not None
         predict, accept_index, num_correct_drafts, verify_out = s1_outs
@@ -1368,6 +1399,216 @@ def eagle_sample(
             accept_lens,
         )
     return predict, accept_lens, accept_index
+
+
+def _mg_tail_applies(
+    *,
+    verify_input: EagleVerifyInput,
+    batch: ScheduleBatch,
+    logits: torch.Tensor,
+    topk_ids: Optional[torch.Tensor],
+    vocab_shard,
+    race_target,
+    watermark: bool,
+    sparse_bonus_argmax: bool,
+) -> bool:
+    """SGLANG_Q38_MG_TAIL: a CUDA topk-1 chain (width = depth, a divisor of 32) on the unseeded compact top-k branch,
+    full local logits, no broadcast (attention TP 1), and an injected acceptance (if any) with real draft tokens
+    and the argmax bonus."""
+    from sglang.srt.layers.dp_attention import is_dp_attention_enabled
+    from sglang.srt.runtime_context import get_parallel
+    from sglang.srt.speculative.spec_utils import (
+        SIMULATE_ACC_LEN,
+        SIMULATE_ACC_TOKEN_MODE,
+    )
+
+    width = verify_input.draft_token_num
+    if not logits.is_cuda or _is_hip or watermark or _PACKED_VERIFY_BCAST:
+        return False
+    if topk_ids is not None or vocab_shard is not None or race_target is not None:
+        return False
+    if batch.sampling_info.sampling_seed is not None:
+        return False
+    if not envs.SGLANG_OPT_USE_GUMBEL_SAMPLE.get():
+        return False
+    if verify_input.tree_topk != 1 or verify_input.max_tree_depth != width or 32 % width:
+        return False
+    if SIMULATE_ACC_LEN > 0 and (
+        SIMULATE_ACC_TOKEN_MODE != "real-draft-token" or not sparse_bonus_argmax
+    ):
+        return False
+    parallel = get_parallel()
+    group = parallel.attn_tp_group if is_dp_attention_enabled() else parallel.tp_group
+    return group.world_size == 1
+
+
+def _mg_tail(
+    *,
+    verify_input: EagleVerifyInput,
+    batch: ScheduleBatch,
+    logits: torch.Tensor,
+    max_top_k: int,
+    simulated_acc_len: Optional[torch.Tensor],
+    simulated_acc_len_rng: Optional[torch.Generator],
+):
+    """The served sparse branch's ops in their order (support, fast_sample's exponential draw, bonus argmax, host
+    length draw), then one q38_pv_tail launch. Its commit outputs go to the caller in verify_input._q38_mg_commit."""
+    from sglang.kernels.ops.speculative.q38_pv_tail import pv_tail
+    from sglang.srt.speculative import uno_utils
+    from sglang.srt.speculative.spec_utils import (
+        SIMULATE_ACC_LEN,
+        SIMULATE_ACC_METHOD,
+        sample_simulated_acc_len,
+    )
+
+    bs = len(batch.seq_lens)
+    width = verify_input.draft_token_num
+    rng_state = torch.cuda.get_rng_state() if _MG_TAIL_CHECK else None
+    support_ids, support_probs = uno_utils._build_sparse_target_support(
+        next_token_logits=logits,
+        sampling_info=batch.sampling_info,
+        batch_size=bs,
+        forward_width=width,
+        max_top_k=max_top_k,
+    )
+    ids = support_ids.flatten(0, 1)
+    probs = support_probs.flatten(0, 1)
+    q = torch.empty_like(probs, dtype=torch.float32).exponential_(1.0)
+    candidates = verify_input.draft_token.reshape(bs, width)
+    sim = SIMULATE_ACC_LEN > 0
+    bonus_target = candidates.reshape(-1)  # read by an injected acceptance only
+    acc_len = 0
+    if sim:
+        canonical = (
+            ids
+            if uno_utils._LOGIT_BONUS_COL0
+            and uno_utils.logit_topk_applies(logits, max_top_k)
+            else None
+        )
+        bonus_target = _target_argmax(logits, None, canonical)
+        acc_len = (
+            simulated_acc_len
+            if simulated_acc_len is not None
+            else int(
+                sample_simulated_acc_len(
+                    SIMULATE_ACC_LEN,
+                    SIMULATE_ACC_METHOD,
+                    width,
+                    generator=simulated_acc_len_rng,
+                )
+            )
+        )
+    out = pv_tail(
+        probs,
+        q,
+        ids,
+        candidates,
+        verify_input.retrieve_index,
+        verify_input.retrieve_next_token,
+        verify_input.retrieve_next_sibling,
+        bonus_target,
+        acc_len,
+        batch.seq_lens,
+        sim=sim,
+        real_tokens=True,
+    )
+    verify_input._q38_mg_commit = (out[3], out[4], (out[5], None), out[6:9])
+    if not _MG_STATS[0]:
+        logger.info(
+            "Q38_MG_TAIL_ENGAGED bs=%d width=%d k=%d sim=%s host_len=%s ids=%s",
+            bs, width, probs.shape[1], sim, isinstance(acc_len, int), ids.dtype,
+        )
+    _MG_STATS[0] += 1
+    if rng_state is not None:
+        _mg_tail_check(
+            out,
+            rng_state,
+            verify_input=verify_input,
+            batch=batch,
+            logits=logits,
+            max_top_k=max_top_k,
+            bonus_target=bonus_target,
+            acc_len=acc_len if sim else None,
+        )
+    return out[0], out[2], out[1]
+
+
+def _mg_tail_check(out, rng_state, *, verify_input, batch, logits, max_top_k, bonus_target, acc_len):
+    """SGLANG_Q38_MG_TAIL_CHECK: the served ops from the same CUDA RNG state and drawn length, compared bitwise."""
+    from sglang.kernels.ops.speculative.eagle import prepare_verify_commit_outputs
+    from sglang.kernels.ops.speculative.simulated_accept import simulated_accept
+    from sglang.srt.speculative.spec_utils import (
+        generate_simulated_accept_index_device,
+    )
+    from sglang.srt.speculative.uno_utils import sample_uno_tree_target_tokens
+
+    after = torch.cuda.get_rng_state()
+    torch.cuda.set_rng_state(rng_state)
+    bs = len(batch.seq_lens)
+    width = verify_input.draft_token_num
+    predict, accept_index, num_correct, _ = _verify_outputs(
+        rows=bs * width, bs=bs, depth=width, device=logits.device, packed=False, init=True
+    )
+    target = sample_uno_tree_target_tokens(
+        next_token_logits=logits,
+        sampling_info=batch.sampling_info,
+        batch_size=bs,
+        verify_width=width,
+        max_top_k=max_top_k,
+    )
+    candidates = verify_input.draft_token.reshape(bs, width)
+    predict, accept_index, num_correct = verify_tree_greedy_func(
+        predicts=predict,
+        accept_index=accept_index,
+        accept_token_num=num_correct,
+        candidates=candidates,
+        retrieve_index=verify_input.retrieve_index,
+        retrieve_next_token=verify_input.retrieve_next_token,
+        retrieve_next_sibling=verify_input.retrieve_next_sibling,
+        target_predict=target,
+        topk=verify_input.tree_topk,
+    )
+    if isinstance(acc_len, int):
+        accept_index = simulated_accept(
+            accept_indices=accept_index,
+            predict_tokens=predict,
+            num_correct_drafts=num_correct,
+            candidate_tokens=candidates,
+            target_tokens=bonus_target.reshape(bs, width),
+            width=width,
+            num_accept_tokens=acc_len,
+            real_tokens=True,
+        )
+    elif acc_len is not None:
+        accept_index = generate_simulated_accept_index_device(
+            accept_index=accept_index,
+            predict=predict,
+            num_correct_drafts=num_correct,
+            candidates=candidates,
+            target_predict=bonus_target.reshape(bs, width),
+            bs=bs,
+            spec_steps=width - 1,
+            simulate_acc_len=acc_len,
+            simulate_acc_token_mode="real-draft-token",
+        )
+    accept_lens = num_correct + 1
+    new_seq_lens, bonus, steps, draft = prepare_verify_commit_outputs(
+        predict, accept_index, accept_lens, batch.seq_lens, num_draft_tokens=width
+    )
+    ref = (predict, accept_index, accept_lens, new_seq_lens, bonus, steps[0]) + tuple(draft[:3])
+    names = ("predict", "accept_index", "accept_lens", "new_seq_lens", "bonus", "last_steps", "correct", "select", "ids")
+    bad = [
+        f"{n}:{a.dtype}{tuple(a.shape)}/{b.dtype}{tuple(b.shape)}"
+        for n, a, b in zip(names, out, ref)
+        if a.dtype != b.dtype or a.shape != b.shape or not torch.equal(a, b)
+    ]
+    torch.cuda.set_rng_state(after)
+    _MG_STATS[1] += 1
+    _MG_STATS[2] += bool(bad)
+    if bad:
+        logger.warning("Q38_MG_TAIL_CHECK diff round=%d bs=%d %s", _MG_STATS[1], bs, bad)
+    if bad or _MG_STATS[1] % 256 == 1:
+        logger.info("Q38_MG_TAIL_CHECK rounds=%d bad=%d", _MG_STATS[1], _MG_STATS[2])
 
 
 def _chain_accept_applies(

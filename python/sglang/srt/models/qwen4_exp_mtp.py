@@ -20,7 +20,8 @@ from sglang.srt.layers.logits_processor import (
     g3_select_rows,
 )
 from sglang.srt.layers.quantization.base_config import QuantizationConfig
-from sglang.srt.layers.vocab_parallel_embedding import ParallelLMHead
+from sglang.srt.layers.quantization.unquant import UnquantizedEmbeddingMethod
+from sglang.srt.layers.vocab_parallel_embedding import ParallelLMHead, VocabParallelEmbedding
 from sglang.srt.model_executor.forward_batch_info import ForwardBatch
 from sglang.srt.models.qwen3_5_mtp import Qwen3_5ForCausalLMMTP, _mtp_quant_config
 from sglang.srt.models.qwen4_exp import Qwen4ExpModel
@@ -51,6 +52,19 @@ def _mtp_fc(linear: nn.Linear, x: torch.Tensor) -> torch.Tensor:
         if out is not None:
             return out
     return linear(x)
+
+
+# SGLANG_Q38_DRAFT_ENTRY_CAT (default 0): the input fusion as entry_prep + one GEMM on [W_e | W_h] (MOED2 2b);
+# 1 = cuBLAS, mm = mid_rows MidMm KS 8 up to 96 GEMM rows (cuBLAS above; moed2-ecat1: MidMm -8.3 / -6.7 us vs stock
+# at 64 / 96 rows, cuBLAS better from 192). Q2: one bf16 rounding instead of three.
+_ENTRY_CAT = os.environ.get("SGLANG_Q38_DRAFT_ENTRY_CAT", "0")
+assert _ENTRY_CAT == "0" or not (_L44_ELFOLD or _HEAD_GEMM_FOLD), "SGLANG_Q38_DRAFT_ENTRY_CAT replaces the folded add"
+_ENTRY_KS = int(os.environ.get("SGLANG_Q38_DRAFT_ENTRY_KS", "8"))  # MidMm K split; 0 = default_plan
+_ENTRY_MM_MAX = int(os.environ.get("SGLANG_Q38_DRAFT_ENTRY_MM_MAX_ROWS", "96"))
+# SGLANG_Q38_DRAFT_ENTRY_GATHER (default off; DRAFT1 F2): with DRAFT_ENTRY_CAT on, the
+# entry prep reads embed_tokens rows by token id itself instead of after a separate gather kernel (Q1: same rows).
+_ENTRY_GATHER = os.environ.get("SGLANG_Q38_DRAFT_ENTRY_GATHER", "0") == "1"
+_ENTRY_LOGGED = set()
 
 
 class Qwen4ExpForCausalLMMTP(Qwen3_5ForCausalLMMTP):
@@ -139,6 +153,51 @@ class Qwen4ExpForCausalLMMTP(Qwen3_5ForCausalLMMTP):
         self._init_pre_fc_norms(config)
         return self._fuse_residual_linear_shared
 
+    def _entry_cat(self, input_embeds: torch.Tensor, hidden_states: torch.Tensor, ids: Optional[torch.Tensor] = None):
+        """[R, G*H] = fc_embedding(norm_e(e)) + fc_hidden(norm_h(h)) per stream, or None to take the stock path.
+        With ids, input_embeds is the embedding table and e = input_embeds[ids]."""
+        rows = input_embeds.shape[0] if ids is None else ids.numel()
+        if not (
+            input_embeds.dim() == 2
+            and hidden_states.dim() == 2
+            and hidden_states.shape == (rows, self.hc_count * self.hidden_size)
+            and input_embeds.dtype == hidden_states.dtype == torch.bfloat16
+            and input_embeds.stride(1) == 1
+            and hidden_states.stride(1) == 1
+        ):
+            return None
+        from sglang.kernels.ops.layernorm import q38_draft_entry as qde
+
+        w = getattr(self, "_entry_w", None)
+        if w is None:
+            if torch.cuda.is_current_stream_capturing():
+                return None
+            w = self._entry_w = qde.cat_weight(self.fc_embedding.weight.data, self.fc_hidden.weight.data)
+        a = qde.entry_prep(
+            input_embeds, hidden_states,
+            self.pre_fc_norm_embedding.weight.data, self.pre_fc_norm_embedding.variance_epsilon,
+            self.pre_fc_norm_hidden.weight.data, self.pre_fc_norm_hidden.variance_epsilon,
+            self.hc_count, ids=ids,
+        )
+        m = a.shape[0]
+        mm = _ENTRY_CAT == "mm" and 0 < m <= min(_ENTRY_MM_MAX, 256)
+        if mm:
+            from sglang.kernels.ops.gemm.mid_rows.mid_rows_mm import Plan, default_plan, mid_mm_raw, mma_rows
+
+            if _ENTRY_KS:
+                st = max(2, min(10, (200 << 10) // ((128 + mma_rows(m)) * 128)))
+                plan = Plan(_ENTRY_KS, 4, st, 1)
+            else:
+                plan = default_plan(w.shape[0], w.shape[1], m, False)
+            out = mid_mm_raw(a, w, plan, pdl=True)
+        else:
+            out = torch.mm(a, w.T)
+        if (m, mm, ids is not None) not in _ENTRY_LOGGED:
+            _ENTRY_LOGGED.add((m, mm, ids is not None))
+            logger.info("Q38_DRAFT_ENTRY_CAT_ENGAGED rows=%d gemm_rows=%d gemm=%s gather=%d", rows, m,
+                        "midmm" if mm else "cublas", ids is not None)
+        return out.view(rows, self.hc_count * self.hidden_size)
+
     def _fuse_residual_linear_shared(
         self, input_embeds: torch.Tensor, hidden_states: torch.Tensor
     ) -> torch.Tensor:
@@ -152,6 +211,10 @@ class Qwen4ExpForCausalLMMTP(Qwen3_5ForCausalLMMTP):
                     self.pre_fc_norm_embedding.weight.data, self.pre_fc_norm_hidden.weight.data, *ws,
                     self.pre_fc_norm_embedding.variance_epsilon, self.pre_fc_norm_hidden.variance_epsilon,
                 )
+        if _ENTRY_CAT != "0":
+            fused = self._entry_cat(input_embeds, hidden_states)
+            if fused is not None:
+                return fused
         input_embeds = _mtp_fc(self.fc_embedding, self.pre_fc_norm_embedding(input_embeds))
         orig_shape = hidden_states.shape
         hidden_states = self.pre_fc_norm_hidden(hidden_states)
@@ -232,6 +295,37 @@ class Qwen4ExpForCausalLMMTP(Qwen3_5ForCausalLMMTP):
             )
         return exit_stack
 
+    def _entry_gather_table(self, input_ids: torch.Tensor, forward_batch: ForwardBatch, input_embeds):
+        """DRAFT_ENTRY_GATHER: the embedding table when the stock _prepare_input_embeds would only gather rows of it
+        (tp 1, unquantized, no folded / first / multimodal embeddings), else None."""
+        if not (_ENTRY_GATHER and _ENTRY_CAT != "0" and self.hc_count > 1 and input_embeds is None) or (
+            forward_batch.forward_mode.is_idle()
+        ):
+            return None
+        if (
+            getattr(forward_batch, "_q38_step_fold_embedding", None) is not None
+            or getattr(forward_batch, "_q38_full_first_embedding", None) is not None
+            or forward_batch.mm_input_embeds is not None
+        ):
+            return None
+        emb = self.model.embed_tokens
+        w = getattr(emb, "weight", None)
+        if not (
+            isinstance(emb, VocabParallelEmbedding)
+            and emb.tp_size == 1
+            and isinstance(emb.quant_method, UnquantizedEmbeddingMethod)
+            and emb.output_dtype is None
+            and w is not None
+            and w.dim() == 2
+            and w.shape[1] == self.hidden_size
+            and input_ids.dim() == 1
+            and input_ids.is_cuda
+            and input_ids.is_contiguous()
+            and input_ids.dtype in (torch.int32, torch.int64)
+        ):
+            return None
+        return w
+
     def _prepare_input_embeds(
         self,
         input_ids: torch.Tensor,
@@ -307,12 +401,17 @@ class Qwen4ExpForCausalLMMTP(Qwen3_5ForCausalLMMTP):
         **kwargs,
     ):
         with self._npu_quant_context():
-            input_embeds = self._prepare_input_embeds(
-                input_ids, forward_batch, input_embeds
-            )
             hidden_states = forward_batch.spec_info.hidden_states
-            if not forward_batch.forward_mode.is_idle():
-                hidden_states = self._mtp_input_fusion(input_embeds, hidden_states)
+            table = self._entry_gather_table(input_ids, forward_batch, input_embeds)
+            fused = None if table is None else self._entry_cat(table, hidden_states, ids=input_ids)
+            if fused is not None:
+                hidden_states = fused
+            else:
+                input_embeds = self._prepare_input_embeds(
+                    input_ids, forward_batch, input_embeds
+                )
+                if not forward_batch.forward_mode.is_idle():
+                    hidden_states = self._mtp_input_fusion(input_embeds, hidden_states)
 
             forward_batch._k14_pruned = False
             forward_batch._k14_attn_selected = False
@@ -345,3 +444,22 @@ class Qwen4ExpForCausalLMMTP(Qwen3_5ForCausalLMMTP):
 
 
 EntryClass = [Qwen4ExpForCausalLMMTP]
+
+# DRAFT1 F6 (SGLANG_Q38_MTP_LAMPORT_REGION, default off): one LamportSteps region per MTP forward, one advance per
+# workspace per draft pass instead of one per launch (the net slot move is the same).
+_MTP_REGION = os.environ.get("SGLANG_Q38_MTP_LAMPORT_REGION", "0") == "1"
+if os.environ.get("SGLANG_Q38_DP_LAMPORT", "0") == "1":
+    from sglang.srt.layers.q38_dp import lamport as _dp_lamport
+
+    if _dp_lamport._STEPS is not None:
+        _mtp_forward = Qwen4ExpForCausalLMMTP.forward
+
+        def _mtp_region_forward(self, *a, **k):
+            if not _MTP_REGION:
+                return _mtp_forward(self, *a, **k)
+            with _dp_lamport._STEPS.region():
+                out = _mtp_forward(self, *a, **k)
+                _dp_lamport.flush()
+                return out
+
+        Qwen4ExpForCausalLMMTP.forward = _mtp_region_forward
