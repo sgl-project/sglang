@@ -2222,6 +2222,109 @@ def test_warmup_tracks_next_request_prefetch_before_idle_snapshot(
         assert peaks["idle"] == WarmupPhasePeak((), 2, reserved_bytes=3)
 
 
+def test_ordinary_request_skips_warmup_layout_construction(monkeypatch):
+    _patch_cuda_warmup_platform(monkeypatch)
+    first = ComponentUse("denoise", "transformer", phase="cond")
+    second = ComponentUse("denoise", "transformer_2", phase="uncond")
+    upcoming = ComponentUse("decode", "vae", memory_intensive=True)
+    denoise_stage = _Stage(first, second)
+    decode_stage = _Stage(upcoming)
+    pipeline = SimpleNamespace(
+        modules={
+            "transformer": torch.nn.Linear(2, 2),
+            "transformer_2": torch.nn.Linear(2, 2),
+            "vae": torch.nn.Linear(2, 2),
+        },
+        _stage_name_mapping={"denoise": denoise_stage, "decode": decode_stage},
+        component_residency_strategies={},
+    )
+    server_args = _server_args()
+    manager = ComponentResidencyManager(pipeline, server_args)
+    strategy = Mock()
+    strategy.prefetch_for_use.return_value = True
+    strategy.finish_request.return_value = False
+    manager.strategy_for = Mock(return_value=strategy)
+    manager.refresh_pipeline(pipeline)
+    batch = SimpleNamespace(is_warmup=False)
+    manager.begin_request([denoise_stage, decode_stage], batch, server_args)
+    assert manager._track_warmup_memory is False
+
+    stage_used_uses = Mock(
+        side_effect=AssertionError("ordinary requests must not build warmup layouts")
+    )
+    begin_warmup_phase = Mock(
+        side_effect=AssertionError("ordinary requests must not enter warmup phases")
+    )
+    monkeypatch.setattr(manager, "_stage_used_uses", stage_used_uses)
+    monkeypatch.setattr(manager, "_begin_warmup_phase", begin_warmup_phase)
+
+    manager.before_stage(denoise_stage, 0, batch, server_args)
+    manager.begin_use(first)
+    manager.begin_use(second)
+    manager.end_use(second)
+    manager.end_stage()
+    manager.finish_request()
+
+    stage_used_uses.assert_not_called()
+    begin_warmup_phase.assert_not_called()
+
+
+def test_warmup_tail_prefetch_oom_preserves_completed_phases(monkeypatch):
+    stats = {"alloc": 4, "res": 5, "live_alloc": 2, "live_res": 3}
+
+    def reset_peak_memory_stats():
+        stats["alloc"] = stats["live_alloc"]
+        stats["res"] = stats["live_res"]
+
+    _patch_cuda_warmup_platform(
+        monkeypatch,
+        max_memory_allocated=lambda: stats["alloc"],
+        max_memory_reserved=lambda: stats["res"],
+        memory_allocated=lambda: stats["live_alloc"],
+        memory_reserved=lambda: stats["live_res"],
+        reset_peak_memory_stats=reset_peak_memory_stats,
+    )
+    use = ComponentUse(
+        "denoise",
+        "transformer",
+        phase="denoise",
+        memory_intensive=True,
+        prefetch_after_request=True,
+    )
+    stage = _Stage(use)
+    transformer = torch.nn.Linear(2, 2)
+    strategy = Mock()
+    strategy.finish_request.return_value = False
+    strategy.prefetch_for_use.side_effect = torch.OutOfMemoryError("CUDA out of memory")
+    pipeline = SimpleNamespace(
+        modules={"transformer": transformer},
+        _stage_name_mapping={"denoise": stage},
+        component_residency_strategies={},
+    )
+    server_args = _server_args()
+    manager = ComponentResidencyManager(pipeline, server_args)
+    manager.strategy_for = Mock(return_value=strategy)
+    manager.refresh_pipeline(pipeline)
+    batch = SimpleNamespace(is_warmup=True)
+    manager.begin_request([stage], batch, server_args)
+    manager.before_stage(stage, 0, batch, server_args)
+    manager.begin_stage()
+    stats["alloc"] = 20
+    stats["res"] = 24
+    manager.end_stage()
+
+    with pytest.raises(torch.OutOfMemoryError, match="CUDA out of memory"):
+        manager.finish_request()
+
+    assert manager._track_warmup_memory is False
+    peaks = manager.take_warmup_phase_peaks()
+    assert peaks["0:denoise:use:denoise"] == WarmupPhasePeak(
+        ("transformer",), 20, used_components=("transformer",), reserved_bytes=24
+    )
+    assert "request:cleanup:transformer" in peaks
+    assert "idle" not in peaks
+
+
 def _manager_for_stage(stage, modules):
     pipeline = SimpleNamespace(
         modules=modules,

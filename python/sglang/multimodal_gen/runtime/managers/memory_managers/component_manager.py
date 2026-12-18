@@ -897,8 +897,9 @@ class ComponentResidencyManager:
                     int(device_module.memory_allocated()),
                     reserved_bytes=int(device_module.memory_reserved()),
                 )
-                self._completed_warmup_phase_peaks = dict(self._warmup_phase_peaks)
         finally:
+            if self._track_warmup_memory:
+                self._completed_warmup_phase_peaks = dict(self._warmup_phase_peaks)
             self._track_warmup_memory = False
 
     def _prefetch_next_request(self) -> None:
@@ -982,6 +983,8 @@ class ComponentResidencyManager:
         )
 
     def _begin_warmup_use(self, use: ComponentUse) -> None:
+        if not self._track_warmup_memory:
+            return
         phase = use.phase or use.component_name
         self._begin_warmup_phase(
             f"{self.state.stage_index}:{self.state.stage_name}:use:{phase}",
@@ -989,6 +992,8 @@ class ComponentResidencyManager:
         )
 
     def _begin_warmup_between_uses(self) -> None:
+        if not self._track_warmup_memory:
+            return
         self._begin_warmup_phase(
             f"{self.state.stage_index}:{self.state.stage_name}:between",
             used_uses=self._stage_used_uses(),
@@ -997,6 +1002,8 @@ class ComponentResidencyManager:
     def _begin_warmup_prefetch(
         self, use: ComponentUse, *, request_tail: bool = False
     ) -> None:
+        if not self._track_warmup_memory:
+            return
         phase = use.phase or use.component_name
         key = (
             f"request:prefetch:{phase}"
