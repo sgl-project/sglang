@@ -20,12 +20,23 @@ from contextlib import contextmanager
 import torch
 
 from sglang.kernels.fused_op import BaseFusedOp
+from sglang.srt.batch_invariant_ops import is_batch_invariant_mode_enabled
 from sglang.srt.distributed.parallel_state import GroupCoordinator
 from sglang.srt.environ import envs
 from sglang.srt.utils import is_hip
 from sglang.srt.utils.patch_torch import monkey_patch_torch_compile
 
 _is_hip = is_hip()
+
+
+def compile_mode_kwargs(mode: str) -> dict:
+    # coordinate_descent_tuning (set by max-autotune) makes inductor turn an M==1 mm into mul+sum,
+    # bypassing the batch-invariant mm, so a bs=1 graph differs from every other batch size.
+    if not is_batch_invariant_mode_enabled():
+        return {"mode": mode}
+    opts = dict(torch._inductor.list_mode_options(mode))
+    opts["coordinate_descent_tuning"] = False
+    return {"options": opts}
 
 
 def _to_torch(model: torch.nn.Module, reverse: bool, num_tokens: int) -> None:
@@ -55,7 +66,7 @@ def patch_model(
             backup_ca_comm = tp_group.ca_comm
             yield torch.compile(
                 torch.no_grad()(model.forward),
-                mode=envs.SGLANG_TORCH_COMPILE_MODE.get(),
+                **compile_mode_kwargs(envs.SGLANG_TORCH_COMPILE_MODE.get()),
                 dynamic=_is_hip and envs.SGLANG_TORCH_DYNAMIC_SHAPE.get(),
             )
         else:

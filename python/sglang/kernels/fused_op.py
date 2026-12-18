@@ -638,6 +638,12 @@ class BaseFusedOp(nn.Module, ABC):
         """
         if self.is_torch_compile:
             return
+        # Deterministic inference: inductor's fusion of forward_native rounds differently from the
+        # batch-invariant eager kernels, so keep the eager dispatch (forward_cuda) inside the graph.
+        from sglang.srt.batch_invariant_ops import is_batch_invariant_mode_enabled
+
+        if is_batch_invariant_mode_enabled():
+            return
         # Warm the lazy globals now (still eager) so a compiled trace of
         # forward() only reads plain module globals / instance attributes and
         # never graph-breaks on an import inside get_fused_op_backend() or

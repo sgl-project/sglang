@@ -13,6 +13,7 @@ from sglang.srt.environ import envs
 from sglang.srt.layers.deep_gemm_wrapper.configurer import ENABLE_JIT_DEEPGEMM
 from sglang.srt.utils import is_gfx95_supported, is_npu
 from sglang.srt.utils.common import calc_diff
+from sglang.srt.utils.custom_op import register_custom_op
 from sglang.srt.utils.device import (
     get_device_core_count,
     get_dispatch_device_backend,
@@ -1187,7 +1188,7 @@ def _rms_norm_kernel(
         tl.store(output_row_start_ptr + col_idx, output, mask=mask)
 
 
-def rms_norm(
+def _rms_norm_impl(
     input: torch.Tensor, weight: torch.Tensor, eps: float = 1e-6
 ) -> torch.Tensor:
     """
@@ -1232,6 +1233,16 @@ def rms_norm(
         BLOCK_SIZE=BLOCK_SIZE,
     )
     return output.reshape(original_shape)
+
+
+# Opaque custom op: a triton kernel lowered by inductor rounds differently (1 ulp, data dependent) from
+# the same kernel launched eagerly, so compiled and eager decode would disagree.
+rms_norm = register_custom_op(
+    _rms_norm_impl,
+    op_name="batch_invariant_rms_norm",
+    mutates_args=[],
+    fake_impl=lambda input, weight, eps=1e-6: input.new_empty(input.shape),
+)
 
 
 def rms_norm_batch_invariant(
@@ -1328,7 +1339,7 @@ def _fused_add_rms_norm_kernel(
         )
 
 
-def fused_add_rms_norm_batch_invariant(
+def _fused_add_rms_norm_impl(
     input: torch.Tensor,
     residual: torch.Tensor,
     weight: torch.Tensor,
@@ -1395,6 +1406,42 @@ def fused_add_rms_norm_batch_invariant(
         BLOCK_SIZE=BLOCK_SIZE,
     )
     return output.reshape(original_shape), residual_out.reshape(original_shape)
+
+
+def _fused_add_rms_norm_fake(
+    input, residual, weight, eps, addend, out_dtype, residual_dtype
+):
+    return input.new_empty(input.shape, dtype=out_dtype), input.new_empty(
+        input.shape, dtype=residual_dtype
+    )
+
+
+_fused_add_rms_norm_op = register_custom_op(
+    _fused_add_rms_norm_impl,
+    op_name="batch_invariant_fused_add_rms_norm",
+    mutates_args=[],
+    fake_impl=_fused_add_rms_norm_fake,
+)
+
+
+def fused_add_rms_norm_batch_invariant(
+    input: torch.Tensor,
+    residual: torch.Tensor,
+    weight: torch.Tensor,
+    eps: float = 1e-6,
+    addend: Optional[torch.Tensor] = None,
+    out_dtype: Optional[torch.dtype] = None,
+    residual_dtype: Optional[torch.dtype] = None,
+) -> Tuple[torch.Tensor, torch.Tensor]:
+    return _fused_add_rms_norm_op(
+        input,
+        residual,
+        weight,
+        eps,
+        addend,
+        out_dtype or input.dtype,
+        residual_dtype or input.dtype,
+    )
 
 
 _ONES_CACHE: dict[Tuple, torch.Tensor] = {}
