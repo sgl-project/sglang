@@ -80,6 +80,7 @@ class TestSdsaSparseAttention(CustomTestCase):
         backend.index_topk = TOPK
         backend.req_to_token = self.req_to_token
         backend.score_width = width
+        backend.extend_rows = backend.extend_select = None
         backend.workspace_buffer = torch.zeros(
             256 << 20, dtype=torch.uint8, device="cuda"
         )
@@ -180,7 +181,9 @@ class TestSdsaSparseAttention(CustomTestCase):
         )
         self.index_k_dequant = _dequant_e2m1(keys, scales)
 
-    def _check(self, requests, context_lens, tol=2e-2, spans=None):
+    def _check(self, requests, context_lens, tol=2e-2, spans=None, fused=False):
+        from sglang.srt.layers.attention import sdsa_backend
+
         rows = len(requests)
         q = torch.randn(rows, HEADS * HEAD_DIM, device="cuda", dtype=torch.bfloat16)
         index_q = torch.randn(rows, INDEX_DIM, device="cuda", dtype=torch.bfloat16)
@@ -191,7 +194,22 @@ class TestSdsaSparseAttention(CustomTestCase):
         batch = types.SimpleNamespace(
             req_pool_indices=torch.tensor(self.pool_rows, device="cuda")
         )
-        union = None if spans is None else self.backend._union_plan(spans=spans)
+        union = None
+        if spans is not None:
+            chunk_rows = self.backend._score_chunk_rows(rows, self.backend.score_width)
+            if fused:
+                # The fused selector takes the batch's extend rows in one chunk.
+                self.backend.extend_rows = sdsa_rows
+                self.backend.extend_select = sdsa_backend._SelectPlan.build(
+                    seq_lens=[k + n - 1 for _, n, k in spans],
+                    extend_lens=[n for _, n, _ in spans],
+                    top_k=TOPK,
+                    index_head_dim=INDEX_DIM,
+                    generator=torch.Generator("cuda").manual_seed(0),
+                    device=torch.device("cuda"),
+                )
+                chunk_rows = rows
+            union = self.backend._union_plan(spans=spans, chunk_rows=chunk_rows)
         out = self.backend._sparse_attention(
             q, self.layer, batch, index_q, sdsa_rows, union=union
         )
@@ -244,11 +262,162 @@ class TestSdsaSparseAttention(CustomTestCase):
         ):
             self._check(requests, context_lens, tol=8e-2, spans=spans)
 
+    def test_nvfp4_fused_extend_select(self):
+        # NVFP4 index keys and KV: extend rows take the fused selector; rows of
+        # requests below, at and above index_topk keys, in tiles of one request.
+        from flashinfer.topk_varlen.kernels.gvr2_topk_host import workspace_bytes
+
+        self._use_nvfp4_index()
+        self._use_nvfp4_cache(launch_rows=2)
+        self.backend.select_topk_workspace = torch.zeros(
+            workspace_bytes() // 4, dtype=torch.int32, device="cuda"
+        )
+        spans = [(0, 1, 1), (1, 2, 99), (3, 3, 2046), (6, 2, 2048), (8, 3, 2998)]
+        requests = [r for r, (_, n, _) in enumerate(spans) for _ in range(n)]
+        context_lens = [k + j for _, n, k in spans for j in range(n)]
+        self._check(requests, context_lens, tol=8e-2, spans=spans, fused=True)
+
     def test_nvfp4_index_keys(self):
         self._use_nvfp4_index()
         self._check(list(range(len(self.lens))), self.lens)
         self._use_nvfp4_cache(launch_rows=32)
         self._check(list(range(len(self.lens))), self.lens, tol=8e-2)
+
+
+@unittest.skipUnless(_has_sdsa(), "needs SM100 and FlashInfer >= 0.7.4 (sdsa)")
+class TestSdsaFusedExtendSelect(CustomTestCase):
+    """The fused extend selector picks each row's exact top-k keys, up to keys
+    tied at the top-k-th score, by the indexer's own scores."""
+
+    def setUp(self):
+        from flashinfer.topk_varlen.kernels.gvr2_topk_host import workspace_bytes
+
+        torch.manual_seed(0)
+        # (cached keys, new rows): rows under top-k keys, rows crossing it, a
+        # long context past a tile of rows, and a single row.
+        self.spans = [(0, 5), (2040, 20), (30000, 130), (9000, 1)]
+        self.seq_lens = [p + n for p, n in self.spans]
+        pages = [-(-n // PAGE) for n in self.seq_lens]
+        # Shuffled pages, page 0 unused; requests at rows 0.. of the page table.
+        order = (torch.randperm(sum(pages)) + 1).to(torch.int32)
+        self.page_table = torch.zeros(len(pages), max(pages), dtype=torch.int32)
+        for r, n in enumerate(pages):
+            self.page_table[r, :n], order = order[:n], order[n:]
+        self.page_table = self.page_table.cuda()
+        num_pages = sum(pages) + 1
+        self.keys = torch.zeros(
+            num_pages, PAGE, INDEX_DIM // 2, dtype=torch.uint8, device="cuda"
+        )
+        self.scales = torch.zeros(
+            num_pages, PAGE, INDEX_DIM // 16, dtype=torch.float8_e4m3fn, device="cuda"
+        )
+        rows = sum(n for _, n in self.spans)
+        self.index_q = torch.randn(rows, INDEX_DIM, device="cuda", dtype=torch.bfloat16)
+        # The keys, and the queries in plain rows for the dense reference.
+        self.query = torch.empty(rows, INDEX_DIM // 2, dtype=torch.uint8, device="cuda")
+        self.query_scales = torch.empty(
+            rows, INDEX_DIM // 16, dtype=torch.float8_e4m3fn, device="cuda"
+        )
+        self._quantize(
+            torch.randn(
+                num_pages * PAGE, INDEX_DIM, device="cuda", dtype=torch.bfloat16
+            ),
+            self.index_q,
+            torch.arange(rows, device="cuda"),
+            self.query,
+            self.query_scales,
+        )
+        self.workspace = torch.zeros(
+            workspace_bytes() // 4, dtype=torch.int32, device="cuda"
+        )
+
+    def _quantize(self, keys, queries, query_rows, packed, query_scales):
+        from flashinfer.sdsa import quantize_write_index_qk_nvfp4
+
+        quantize_write_index_qk_nvfp4(
+            keys,
+            torch.arange(keys.shape[0], device="cuda"),
+            queries,
+            query_rows,
+            key_cache=self.keys,
+            key_scales=self.scales,
+            packed_query=packed,
+            query_scales=query_scales,
+        )
+
+    def _select(self) -> torch.Tensor:
+        from sglang.srt.layers.attention.sdsa_backend import _SelectPlan
+
+        plan = _SelectPlan.build(
+            seq_lens=self.seq_lens,
+            extend_lens=[n for _, n in self.spans],
+            top_k=TOPK,
+            index_head_dim=INDEX_DIM,
+            generator=torch.Generator("cuda").manual_seed(0),
+            device=torch.device("cuda"),
+        )
+        no_keys = self.index_q[:0]
+        self._quantize(
+            no_keys, self.index_q, plan.token_rows, plan.query, plan.query_scales
+        )
+        return plan.select(
+            key_cache=self.keys,
+            key_scales=self.scales,
+            page_table=self.page_table,
+            topk_workspace=self.workspace,
+        )
+
+    def _check(self, positions):
+        from flashinfer.sdsa import indexer_scores
+
+        row = 0
+        for request, (cached, new) in enumerate(self.spans):
+            for i in range(new):
+                context = cached + i + 1
+                scores = torch.empty(1, -(-context // PAGE) * PAGE, device="cuda")
+                indexer_scores(
+                    self.query[row : row + 1],
+                    self.keys,
+                    self.page_table,
+                    torch.tensor([context], dtype=torch.int32, device="cuda"),
+                    requests=torch.tensor([request], dtype=torch.int32, device="cuda"),
+                    scores=scores,
+                    query_scales=self.query_scales[row : row + 1],
+                    key_scales=self.scales,
+                )
+                scores = scores[0, :context]
+                picked = positions[row]
+                n = min(TOPK, context)
+                kth = scores.topk(n).values[-1]
+                keys_picked = picked[:n].long()
+                msg = f"row {row} (request {request}, {context} keys)"
+                # n distinct keys of the row, -1 after them.
+                self.assertTrue((picked[n:] == -1).all(), msg)
+                self.assertEqual(keys_picked.unique().numel(), n, msg)
+                self.assertTrue((keys_picked < context).all(), msg)
+                # Each at least the k-th score, and every key above it picked.
+                self.assertTrue((scores[keys_picked] >= kth).all(), msg)
+                self.assertEqual(
+                    (scores[keys_picked] > kth).sum(), (scores > kth).sum(), msg
+                )
+                row += 1
+
+    def test_matches_dense_top_k(self):
+        self._check(self._select())
+
+    def test_rows_that_miss_are_swept_again(self):
+        # A threshold at the largest sample leaves rows short of top-k; one at
+        # the 400th overflows a capacity of top-k - 1 candidates. Either way the
+        # select sweeps the row again at its own top-k-th score.
+        for rank in (1, 400):
+            with (
+                self.subTest(rank=rank),
+                patch(
+                    "sglang.srt.layers.attention.sdsa_backend._RANK_AND_CAPACITY",
+                    {TOPK: (rank, TOPK - 1)},
+                ),
+            ):
+                self._check(self._select())
 
 
 if __name__ == "__main__":

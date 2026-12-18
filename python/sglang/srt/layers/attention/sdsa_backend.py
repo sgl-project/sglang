@@ -31,13 +31,24 @@ core attends to them:
 With at most ``index_topk`` causal keys every key is kept, so this is exact for
 short contexts too. Decode always takes the sparse path (one graph-safe
 program); extend runs the dense TRT-LLM path unless some row sees more keys.
+
+With NVFP4 index keys and KV, extend rows skip steps 1-2 for a fused selector
+that never writes a row's full scores. Rows sit in 128-row tiles of one
+request. SAMPLES keys of every PAGES 64-key pages are scored, each at a random
+offset drawn once per step; a row's RANK-th largest sampled score is its
+threshold. One sweep (``flashinfer.sdsa.indexer_threshold_select``) keeps the
+keys above it and up to top-k keys equal to it, and sweeps a row again inside
+the same launch, at most at its top-k-th score, when that leaves it short of
+top-k or over capacity; ``top_k_from_candidates`` then takes the exact top-k.
 """
 
 from __future__ import annotations
 
+import os
 from typing import TYPE_CHECKING, Optional
 
 import msgspec
+import numpy as np
 import torch
 
 from sglang.srt.layers.attention.trtllm_mha_backend import (
@@ -48,7 +59,7 @@ from sglang.srt.mem_cache.memory_pool import KVWriteLoc, window_write_locs
 from sglang.srt.mem_cache.sdsa_kv_pool import SDSA_INDEX_PAGE, SdsaTokenToKVPool
 from sglang.srt.model_executor.forward_batch_info import ForwardBatch
 from sglang.srt.runtime_context import get_disagg, get_memory, get_parallel
-from sglang.srt.utils.device import async_h2d
+from sglang.srt.utils.device import async_h2d, async_h2d_tensor
 
 if TYPE_CHECKING:
     from sglang.srt.layers.radix_attention import RadixAttention
@@ -67,6 +78,20 @@ _NVFP4_GATHER_TOKENS_PER_PROGRAM = 16
 _NVFP4_GATHER_WARPS = 4
 # The gathered FP8 values are NVFP4 values over E2M1's max, 6 (see the gather).
 _NVFP4_GATHER_DESCALE = 6.0
+# The fused extend selector's tiles: FlashInfer's threshold select takes 128
+# query rows of one request, and its scorer 8 rows per job (the MMA's N).
+_SELECT_TILE = 128
+_SELECT_GROUP = 8
+# Threshold samples: SAMPLES keys at independent random offsets into each run of
+# PAGES index pages (1.5 per page).
+_SAMPLES, _SAMPLE_PAGES = 3, 2
+# Per top-k: the threshold's rank among a row's samples, and the candidate slots
+# after the top-k tie slots. Per row, a sweep comes up short of top-k about once
+# in 10^9 rows and overflows far less often (Poisson / Chernoff bound); a row
+# that misses is swept again in the same launch, so the result stays exact.
+_RANK_AND_CAPACITY = {2048: (96, 9216), 512: (39, 4608)}
+# Bound on one select panel's per-row scratch; arbitrary, like _SCORE_CHUNK_BYTES.
+_SELECT_PANEL_BYTES = 1 << 30
 
 
 class SdsaRows(msgspec.Struct, frozen=True):
@@ -156,6 +181,22 @@ class SdsaAttnBackend(TRTLLMHAAttnBackend):
         self.extend_is_sparse = False
         self.extend_score_width = self.score_width
         self.extend_union: Optional[_UnionPlan] = None
+        # The fused extend selector serves NVFP4 index keys feeding NVFP4 attention.
+        self.extend_select_enabled = self.kv_is_nvfp4 and self.index_is_nvfp4
+        self.extend_select: Optional[_SelectPlan] = None
+        if self.extend_select_enabled:
+            from flashinfer.topk_varlen.kernels.gvr2_topk_host import workspace_bytes
+
+            # The sample offsets come from an OS entropy seed, so no input can
+            # anticipate them. The Top-RANK scratch is zeroed once; every call
+            # leaves it zeroed.
+            self.sample_generator = torch.Generator(model_runner.device).manual_seed(
+                int.from_bytes(os.urandom(8), "little")
+            )
+            self.select_topk_workspace = torch.zeros(
+                workspace_bytes() // 4, dtype=torch.int32, device=model_runner.device
+            )
+            self.index_head_dim = pool.sdsa_index_head_dim
 
     # ------------------------------------------------------------------
     # Metadata
@@ -166,6 +207,7 @@ class SdsaAttnBackend(TRTLLMHAAttnBackend):
         self.extend_rows = None
         self.extend_is_sparse = False
         self.extend_union = None
+        self.extend_select = None
         self.extend_score_width = self.score_width
         if not mode.is_extend() or mode.is_target_verify():
             return
@@ -182,11 +224,28 @@ class SdsaAttnBackend(TRTLLMHAAttnBackend):
             -(-max_seq_len // SDSA_INDEX_PAGE) * SDSA_INDEX_PAGE,
         )
         self.extend_rows = self._extend_rows(forward_batch)
-        # GPU-only batches carry no host lengths; they convert per row.
+        # GPU-only batches carry no host lengths; they convert per row and
+        # take the dense selector.
         extend_lens = forward_batch.extend_seq_lens_cpu
         if self.kv_is_nvfp4 and extend_lens is not None:
+            num_rows = sum(extend_lens)
+            if self.extend_select_enabled:
+                self.extend_select = _SelectPlan.build(
+                    seq_lens=seq_lens,
+                    extend_lens=extend_lens,
+                    top_k=self.index_topk,
+                    index_head_dim=self.index_head_dim,
+                    generator=self.sample_generator,
+                    device=forward_batch.seq_lens.device,
+                )
             self.extend_union = self._union_plan(
-                spans=_extend_spans(seq_lens=seq_lens, extend_lens=extend_lens)
+                spans=_extend_spans(seq_lens=seq_lens, extend_lens=extend_lens),
+                # The fused selector writes no scores, so all rows are one chunk.
+                chunk_rows=(
+                    num_rows
+                    if self.extend_select is not None
+                    else self._score_chunk_rows(num_rows, self.extend_score_width)
+                ),
             )
 
     @staticmethod
@@ -340,9 +399,13 @@ class SdsaAttnBackend(TRTLLMHAAttnBackend):
         )
 
     def _index_queries(
-        self, layer, index_q: torch.Tensor
+        self,
+        layer,
+        index_q: torch.Tensor,
+        out: Optional[tuple[torch.Tensor, torch.Tensor, torch.Tensor]] = None,
     ) -> tuple[torch.Tensor, Optional[torch.Tensor]]:
-        """The indexer's query rows in the keys' format, and their NVFP4 scales."""
+        """The indexer's query rows in the keys' format, and their NVFP4 scales.
+        ``out`` = (rows, packed, scales) writes query i to row rows[i] of them."""
         if not self.index_is_nvfp4:
             return index_q, None
         from flashinfer.sdsa import quantize_write_index_qk_nvfp4
@@ -350,15 +413,19 @@ class SdsaAttnBackend(TRTLLMHAAttnBackend):
         # The kernel takes the key pages for their shapes; no key is written.
         keys, scales = self._nvfp4_index_pages(layer)
         rows, device = index_q.shape[0], index_q.device
-        packed = torch.empty(rows, keys.shape[-1], dtype=torch.uint8, device=device)
-        query_scales = torch.empty(
-            rows, scales.shape[-1], dtype=torch.float8_e4m3fn, device=device
-        )
+        if out is None:
+            query_rows = torch.arange(rows, dtype=torch.int64, device=device)
+            packed = torch.empty(rows, keys.shape[-1], dtype=torch.uint8, device=device)
+            query_scales = torch.empty(
+                rows, scales.shape[-1], dtype=torch.float8_e4m3fn, device=device
+            )
+        else:
+            query_rows, packed, query_scales = out
         quantize_write_index_qk_nvfp4(
             index_q[:0],
             torch.empty(0, dtype=torch.int64, device=device),
             index_q.contiguous(),
-            torch.arange(rows, dtype=torch.int64, device=device),
+            query_rows,
             key_cache=keys,
             key_scales=scales,
             packed_query=packed,
@@ -375,6 +442,7 @@ class SdsaAttnBackend(TRTLLMHAAttnBackend):
         rows: SdsaRows,
         union: Optional[_UnionPlan] = None,
     ) -> torch.Tensor:
+        from flashinfer import top_k_page_table_transform
         from flashinfer.sdsa import indexer_scores
 
         num_rows = q.shape[0]
@@ -384,6 +452,24 @@ class SdsaAttnBackend(TRTLLMHAAttnBackend):
         if self.data_type == torch.float8_e4m3fn or self.kv_is_nvfp4:
             # trtllm-gen takes an FP8 query for FP8 or NVFP4 KV.
             q = q.to(torch.float8_e4m3fn)
+        # Only the page column is gathered per layer; top-k maps positions through
+        # the pool's req_to_token rows in place.
+        page_table = (
+            self.req_to_token[:, ::SDSA_INDEX_PAGE][forward_batch.req_pool_indices]
+            // SDSA_INDEX_PAGE
+        )
+        if rows is self.extend_rows and self.extend_select is not None:
+            positions = self._select_extend(layer, index_q, page_table)
+            out = self._nvfp4_attention(
+                q,
+                layer,
+                launches=union.chunks[0],
+                positions=positions,
+                rows=rows,
+                page_table=page_table,
+                out_dtype=out_dtype,
+            )
+            return out.reshape(num_rows, -1)
         index_q, index_q_scales = self._index_queries(layer, index_q)
         if self.index_is_nvfp4:
             index_keys, index_key_scales = self._nvfp4_index_pages(layer)
@@ -392,12 +478,6 @@ class SdsaAttnBackend(TRTLLMHAAttnBackend):
                 -1, SDSA_INDEX_PAGE, index_q.shape[-1]
             )
             index_key_scales = None
-        # Only the page column is gathered per layer; top-k maps positions through
-        # the pool's req_to_token rows in place.
-        page_table = (
-            self.req_to_token[:, ::SDSA_INDEX_PAGE][forward_batch.req_pool_indices]
-            // SDSA_INDEX_PAGE
-        )
         out = torch.empty(
             num_rows, num_heads * head_dim, dtype=out_dtype, device=q.device
         )
@@ -428,38 +508,71 @@ class SdsaAttnBackend(TRTLLMHAAttnBackend):
                 ),
                 key_scales=index_key_scales,
             )
-            selection = dict(
-                scores=scores,
-                rows=chunk_rows,
-                batch_rows=forward_batch.req_pool_indices[chunk_rows.requests].to(
-                    torch.int32
-                ),
-                page_table=page_table,
-                out_dtype=out_dtype,
+            batch_rows = forward_batch.req_pool_indices[chunk_rows.requests].to(
+                torch.int32
             )
             if self.kv_is_nvfp4:
+                positions = torch.empty(
+                    end - start, self.index_topk, dtype=torch.int32, device=q.device
+                )
+                top_k_page_table_transform(
+                    scores,
+                    self.req_to_token,
+                    chunk_rows.context_lens,
+                    self.index_topk,
+                    row_to_batch=batch_rows,
+                    dsa_graph_safe=True,
+                    out_raw_indices=positions,
+                )
                 o = self._nvfp4_attention(
                     q[start:end],
                     layer,
                     launches=None if union is None else union.chunks[start // chunk],
-                    **selection,
+                    positions=positions,
+                    rows=chunk_rows,
+                    page_table=page_table,
+                    out_dtype=out_dtype,
                 )
             else:
-                o = self._attention(q[start:end], layer, **selection)
+                o = self._attention(
+                    q[start:end],
+                    layer,
+                    scores=scores,
+                    rows=chunk_rows,
+                    batch_rows=batch_rows,
+                    out_dtype=out_dtype,
+                )
             out[start:end] = o.reshape(end - start, -1)
         return out
+
+    def _select_extend(self, layer, index_q, page_table) -> torch.Tensor:
+        """Each extend row's top-k key positions (-1 padded), in token order, by
+        the fused selector (module docstring)."""
+        plan = self.extend_select
+        key_cache, key_scales = self._nvfp4_index_pages(layer)
+        self._index_queries(
+            layer, index_q, out=(plan.token_rows, plan.query, plan.query_scales)
+        )
+        return plan.select(
+            key_cache=key_cache,
+            key_scales=key_scales,
+            page_table=page_table,
+            topk_workspace=self.select_topk_workspace,
+        )
 
     def _score_chunk_rows(self, num_rows: int, score_width: int) -> int:
         return max(1, min(num_rows, _SCORE_CHUNK_BYTES // (4 * score_width)))
 
-    def _union_plan(self, *, spans: list[tuple[int, int, int]]) -> _UnionPlan:
+    def _union_plan(
+        self, *, spans: list[tuple[int, int, int]], chunk_rows: int
+    ) -> _UnionPlan:
         """Groups of extend rows whose top-k unions are converted once, packed
-        into launches that fit the attention rows and the FP8 workspace."""
+        into launches that fit the attention rows and the FP8 workspace; per
+        chunk of ``chunk_rows`` rows."""
         workspace = self.nvfp4_workspace
-        num_rows = sum(rows for _, rows, _ in spans)
         return _UnionPlan.build(
             spans=spans,
-            chunk_rows=self._score_chunk_rows(num_rows, self.extend_score_width),
+            chunk_rows=chunk_rows,
             max_rows=workspace.attention_rows,
             top_k=self.index_topk,
             capacity=workspace.capacity,
@@ -467,7 +580,7 @@ class SdsaAttnBackend(TRTLLMHAAttnBackend):
         )
 
     def _attention(
-        self, q, layer, *, scores, rows, batch_rows, page_table, out_dtype
+        self, q, layer, *, scores, rows, batch_rows, out_dtype
     ) -> torch.Tensor:
         """Token-sparse attention over the BF16 or FP8 cache's top-k slots."""
         from flashinfer import top_k_page_table_transform
@@ -511,30 +624,19 @@ class SdsaAttnBackend(TRTLLMHAAttnBackend):
         layer,
         *,
         launches: Optional[tuple[_UnionLaunch, ...]],
-        scores,
+        positions,
         rows,
-        batch_rows,
         page_table,
         out_dtype,
     ) -> torch.Tensor:
-        """Token-sparse attention over the NVFP4 cache: each launch of rows has
-        its top-k K/V converted into FP8 one-token pages, then attends to them.
-        ``launches`` groups extend rows by request to convert each key once;
-        None converts every row's top-k."""
-        from flashinfer import top_k_page_table_transform
+        """Token-sparse attention over the NVFP4 cache to each row's top-k key
+        ``positions`` (-1 padded): each launch of rows has its top-k K/V
+        converted into FP8 one-token pages, then attends to them. ``launches``
+        groups extend rows by request to convert each key once; None converts
+        every row's top-k."""
         from flashinfer.decode import trtllm_batch_decode_with_kv_cache
 
         num_rows, topk = q.shape[0], self.index_topk
-        positions = torch.empty(num_rows, topk, dtype=torch.int32, device=q.device)
-        top_k_page_table_transform(
-            scores,
-            self.req_to_token,
-            rows.context_lens,
-            topk,
-            row_to_batch=batch_rows,
-            dsa_graph_safe=True,
-            out_raw_indices=positions,
-        )
         k_fp4, v_fp4, k_sf, v_sf = _trtllm_native_nvfp4_kv_buffer(
             self.token_to_kv_pool, layer.layer_id
         )
@@ -581,6 +683,271 @@ class SdsaAttnBackend(TRTLLMHAAttnBackend):
                 sparse_top_k=topk,
             )
         return out
+
+
+class _SelectLayout(msgspec.Struct, frozen=True):
+    """The fused selector's host plan: extend rows in 128-row tiles of one
+    request, each tile's rows in token order, padding rows last."""
+
+    tile_requests: np.ndarray  # [tiles], rows of the batch
+    row_ends: np.ndarray  # [tiles * 128]: causal keys of each row, 0 if padding
+    token_rows: np.ndarray  # [rows]: tiled row of each extend row
+    sample_ends: np.ndarray  # [requests]: samples gathered per request
+    sample_row_ends: np.ndarray  # [tiles * 128]: samples wholly before each row's end
+    group_sample_ends: np.ndarray  # [tiles * 16]: an 8-row group's largest
+    group_requests: np.ndarray  # [tiles * 16]
+    sample_capacity: int  # sample slots per request, whole 128-key tiles
+    max_context: int
+    panels: tuple[tuple[int, int], ...]  # tile ranges run in one scratch
+
+
+def _select_layout(
+    *, seq_lens: list[int], extend_lens: list[int], top_k: int
+) -> _SelectLayout:
+    tile_rows, run = _SELECT_TILE, SDSA_INDEX_PAGE * _SAMPLE_PAGES
+    seq = np.asarray(seq_lens, dtype=np.int64)
+    ext = np.asarray(extend_lens, dtype=np.int64)
+    tiles = -(-ext // tile_rows)
+    tile_requests = np.repeat(np.arange(len(ext)), tiles)
+    first_row = tile_rows * (
+        np.arange(len(tile_requests)) - np.repeat(np.cumsum(tiles) - tiles, tiles)
+    )
+    row = np.arange(tile_rows)
+    is_row = row < (ext[tile_requests] - first_row)[:, None]
+    first_end = (seq - ext)[tile_requests] + first_row + 1
+    row_ends = np.where(is_row, first_end[:, None] + row, 0).ravel()
+    max_context = int(seq.max())
+    # A sample slot per SAMPLES of every run of PAGES pages, in whole tiles.
+    sample_capacity = tile_rows * -(-max_context * _SAMPLES // (tile_rows * run))
+    sample_row_ends = row_ends // run * _SAMPLES
+    rank, capacity = _RANK_AND_CAPACITY[top_k]
+    # Sample scores and Top-RANK, threshold, counters, ranges, candidates.
+    row_bytes = 4 * (sample_capacity + rank + 1 + 2 + 2 + 2 * (top_k + capacity))
+    panel_tiles = max(1, _SELECT_PANEL_BYTES // (tile_rows * row_bytes))
+    return _SelectLayout(
+        tile_requests=tile_requests,
+        row_ends=row_ends,
+        # Tiles run in request order, so real rows are in token order.
+        token_rows=np.flatnonzero(is_row),
+        sample_ends=seq // run * _SAMPLES,
+        sample_row_ends=sample_row_ends,
+        group_sample_ends=sample_row_ends.reshape(-1, _SELECT_GROUP).max(1),
+        group_requests=np.repeat(tile_requests, tile_rows // _SELECT_GROUP),
+        sample_capacity=sample_capacity,
+        max_context=max_context,
+        panels=tuple(
+            (b, min(b + panel_tiles, len(tile_requests)))
+            for b in range(0, len(tile_requests), panel_tiles)
+        ),
+    )
+
+
+class _SelectPlan(msgspec.Struct, frozen=True):
+    """A step's _SelectLayout on the device, its sample offsets, and the buffers
+    every layer of the step rewrites."""
+
+    tile_requests: torch.Tensor  # int32
+    row_ends: torch.Tensor  # int32
+    token_rows: torch.Tensor  # int64
+    sample_ends: torch.Tensor  # int32
+    sample_row_ends: torch.Tensor  # int32
+    group_sample_ends: torch.Tensor  # int32
+    group_requests: torch.Tensor  # int32
+    sample_table: torch.Tensor  # int32 [requests, sample pages]
+    sample_offsets: torch.Tensor  # uint8 [sample_capacity]
+    arrivals: torch.Tensor  # int32, zeroed; every select leaves it zeroed
+    # NVFP4 query rows and scales; padding rows stay zero, so they score 0.
+    query: torch.Tensor  # uint8 [tiled rows, index_head_dim / 2]
+    query_scales: torch.Tensor  # E4M3 [tiled rows, index_head_dim / 16]
+    sample_keys: torch.Tensor  # uint8 [requests, sample_capacity, index_head_dim / 2]
+    sample_scales: torch.Tensor  # E4M3 [requests, sample_capacity, index_head_dim / 16]
+    top_k: int
+    sample_capacity: int
+    max_context: int
+    panels: tuple[tuple[int, int], ...]
+
+    @property
+    def num_tiled_rows(self) -> int:
+        return self.row_ends.shape[0]
+
+    @classmethod
+    def build(
+        cls,
+        *,
+        seq_lens: list[int],
+        extend_lens: list[int],
+        top_k: int,
+        index_head_dim: int,
+        generator: torch.Generator,
+        device,
+    ) -> _SelectPlan:
+        layout = _select_layout(seq_lens=seq_lens, extend_lens=extend_lens, top_k=top_k)
+        # One host-to-device copy for the int32 fields.
+        fields = (
+            layout.tile_requests,
+            layout.row_ends,
+            layout.sample_ends,
+            layout.sample_row_ends,
+            layout.group_sample_ends,
+            layout.group_requests,
+        )
+        packed = async_h2d_tensor(
+            torch.from_numpy(np.concatenate(fields).astype(np.int32)), device
+        )
+        (
+            tile_requests,
+            row_ends,
+            sample_ends,
+            sample_row_ends,
+            group_sample_ends,
+            group_requests,
+        ) = torch.split(packed, [len(f) for f in fields])
+        capacity, requests = layout.sample_capacity, len(seq_lens)
+        tiled_rows, key_bytes = len(layout.row_ends), index_head_dim // 2
+        scales = index_head_dim // 16
+        return cls(
+            tile_requests=tile_requests,
+            row_ends=row_ends,
+            token_rows=async_h2d_tensor(torch.from_numpy(layout.token_rows), device),
+            sample_ends=sample_ends,
+            sample_row_ends=sample_row_ends,
+            group_sample_ends=group_sample_ends,
+            group_requests=group_requests,
+            sample_table=torch.arange(
+                requests * capacity // SDSA_INDEX_PAGE, dtype=torch.int32, device=device
+            ).view(requests, -1),
+            sample_offsets=torch.randint(
+                SDSA_INDEX_PAGE * _SAMPLE_PAGES,
+                (capacity,),
+                generator=generator,
+                dtype=torch.uint8,
+                device=device,
+            ),
+            arrivals=torch.zeros(
+                max(end - begin for begin, end in layout.panels),
+                dtype=torch.int32,
+                device=device,
+            ),
+            query=torch.zeros(tiled_rows, key_bytes, dtype=torch.uint8, device=device),
+            query_scales=torch.zeros(
+                tiled_rows, scales, dtype=torch.float8_e4m3fn, device=device
+            ),
+            sample_keys=torch.empty(
+                requests, capacity, key_bytes, dtype=torch.uint8, device=device
+            ),
+            sample_scales=torch.empty(
+                requests, capacity, scales, dtype=torch.float8_e4m3fn, device=device
+            ),
+            top_k=top_k,
+            sample_capacity=capacity,
+            max_context=layout.max_context,
+            panels=layout.panels,
+        )
+
+    def select(
+        self, *, key_cache, key_scales, page_table, topk_workspace
+    ) -> torch.Tensor:
+        """Each row's top-k key positions (-1 padded), in token order, for the
+        NVFP4 query rows written to ``query`` and ``query_scales``.
+        ``page_table`` holds the requests' index pages, and ``topk_workspace``
+        is gvr_2's Top-K scratch: zeroed once, left zeroed by every call."""
+        from flashinfer.sdsa import (
+            indexer_scores,
+            indexer_threshold_select,
+            thresholds_from_sample,
+            top_k_from_candidates,
+        )
+        from flashinfer.topk_varlen.kernels.gvr2_topk_host import run_varlen
+
+        top_k = self.top_k
+        rank, capacity = _RANK_AND_CAPACITY[top_k]
+        query, query_scales = self.query, self.query_scales
+        sample_keys, sample_scales = self._gather_sample(
+            key_cache=key_cache, key_scales=key_scales, page_table=page_table
+        )
+        device = query.device
+        positions = torch.empty(
+            self.num_tiled_rows, top_k, dtype=torch.int32, device=device
+        )
+        for begin, end in self.panels:
+            rows = slice(_SELECT_TILE * begin, _SELECT_TILE * end)
+            groups = slice(rows.start // _SELECT_GROUP, rows.stop // _SELECT_GROUP)
+            n = rows.stop - rows.start
+            # The threshold: the least of each row's Top-RANK sampled scores.
+            sample_scores = torch.empty(
+                n, self.sample_capacity, dtype=torch.float32, device=device
+            )
+            indexer_scores(
+                query[rows],
+                sample_keys,
+                self.sample_table,
+                self.group_sample_ends[groups],
+                requests=self.group_requests[groups],
+                scores=sample_scores,
+                query_scales=query_scales[rows],
+                key_scales=sample_scales,
+            )
+            sample_top = torch.empty(n, rank, dtype=torch.int32, device=device)
+            run_varlen(
+                sample_scores,
+                None,
+                self.sample_row_ends[rows],
+                sample_top,
+                max_seq_len=self.sample_capacity,
+                workspace=topk_workspace,
+                top_k=rank,
+            )
+            thresholds = torch.empty(n, dtype=torch.float32, device=device)
+            counters = torch.empty(n, 2, dtype=torch.int32, device=device)
+            thresholds_from_sample(
+                sample_scores, sample_top, thresholds=thresholds, counters=counters
+            )
+            candidates = torch.empty(
+                n, top_k + capacity, 2, dtype=torch.int32, device=device
+            )
+            ranges = torch.empty(2, n, dtype=torch.int32, device=device)
+            indexer_threshold_select(
+                query[rows],
+                key_cache,
+                self.row_ends[rows],
+                self.tile_requests[begin:end],
+                page_table,
+                thresholds=thresholds,
+                counters=counters,
+                candidates=candidates,
+                max_context=self.max_context,
+                top_k=top_k,
+                query_scales=query_scales[rows],
+                key_scales=key_scales,
+                arrivals=self.arrivals[: end - begin],
+                ranges=ranges,
+            )
+            top_k_from_candidates(candidates, ranges, top_keys=positions[rows])
+        return positions[self.token_rows]
+
+    def _gather_sample(
+        self, *, key_cache, key_scales, page_table
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        """Every request's sampled index keys and their scales, as 64-key pages
+        of ``sample_table``; ``page_table`` holds the requests' index pages."""
+        from flashinfer.sdsa import gather_key_sample
+
+        sample_keys, sample_scales = self.sample_keys, self.sample_scales
+        gather_key_sample(
+            key_cache,
+            page_table,
+            self.sample_offsets,
+            self.sample_ends,
+            sample_keys=sample_keys,
+            samples_per_run=_SAMPLES,
+            pages_per_run=_SAMPLE_PAGES,
+            key_scales=key_scales,
+            sample_scales=sample_scales,
+        )
+        return (
+            sample_keys.view(-1, SDSA_INDEX_PAGE, key_cache.shape[-1]),
+            sample_scales.view(-1, SDSA_INDEX_PAGE, key_scales.shape[-1]),
+        )
 
 
 def _extend_spans(
