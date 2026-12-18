@@ -1146,6 +1146,51 @@ def late_layer_num_tokens(forward_batch: ForwardBatch, *, dspark: bool) -> int:
     )
 
 
+def _enter_late_layer_tail_lora(
+    model_runner, forward_batch: ForwardBatch, tail: LateLayerTail
+):
+    """Re-prepare LoRA batch metadata for the truncated tail rows so SGMV kernels
+    do not read past the end of hidden_states when SWA bounded replay is active."""
+    lora_manager = getattr(model_runner, "lora_manager", None)
+    if lora_manager is None or forward_batch.lora_ids is None:
+        return None
+    saved = (
+        forward_batch.extend_seq_lens,
+        forward_batch.extend_seq_lens_cpu,
+        forward_batch.extend_num_tokens,
+        forward_batch.extend_logprob_start_lens_cpu,
+    )
+    forward_batch.extend_seq_lens = tail.extend_seq_lens
+    forward_batch.extend_seq_lens_cpu = tail.extend_seq_lens_cpu
+    forward_batch.extend_num_tokens = sum(tail.extend_seq_lens_cpu)
+    if forward_batch.extend_logprob_start_lens_cpu is not None:
+        forward_batch.extend_logprob_start_lens_cpu = [
+            min(start, n)
+            for start, n in zip(
+                forward_batch.extend_logprob_start_lens_cpu,
+                tail.extend_seq_lens_cpu,
+            )
+        ]
+    lora_manager.prepare_lora_batch(forward_batch)
+    return saved
+
+
+def _exit_late_layer_tail_lora(
+    model_runner, forward_batch: ForwardBatch, lora_saved
+) -> None:
+    if lora_saved is None:
+        return
+    (
+        forward_batch.extend_seq_lens,
+        forward_batch.extend_seq_lens_cpu,
+        forward_batch.extend_num_tokens,
+        forward_batch.extend_logprob_start_lens_cpu,
+    ) = lora_saved
+    lora_manager = getattr(model_runner, "lora_manager", None)
+    if lora_manager is not None:
+        lora_manager.prepare_lora_batch(forward_batch)
+
+
 def _pad_rows(t: torch.Tensor, *, num_rows: int) -> torch.Tensor:
     assert t.shape[0] <= num_rows, (t.shape[0], num_rows)
     if t.shape[0] == num_rows:
@@ -2282,7 +2327,8 @@ class DeepseekV4AttnBackend(
         if tail.cp_metadata is not None:
             forward_batch.attn_cp_metadata = tail.cp_metadata
             set_local_dp_buffer_len(sum(tail.cp_metadata.per_rank_actual_token))
-        return saved
+        lora_saved = _enter_late_layer_tail_lora(self.model_runner, forward_batch, tail)
+        return saved + (lora_saved,)
 
     def exit_late_layer_tail(self, saved: tuple, forward_batch: ForwardBatch) -> None:
         (
@@ -2292,12 +2338,14 @@ class DeepseekV4AttnBackend(
             non_padded,
             non_padded_gpu,
             local_non_padded,
+            lora_saved,
         ) = saved
         set_local_dp_buffer_len(local_dp_buffer_len)
         forward_batch.global_num_token_non_padded_cpu = non_padded
         forward_batch.global_num_token_non_padded = non_padded_gpu
         forward_batch.num_token_non_padded = local_non_padded
         self.tail_source_kv_layer_id = None
+        _exit_late_layer_tail_lora(self.model_runner, forward_batch, lora_saved)
 
     # The prefill CUDA graph runs the tail switch as eager breaks: these two run
     # at capture and again at every replay (see deepseek_v4.bcg_enter/exit).

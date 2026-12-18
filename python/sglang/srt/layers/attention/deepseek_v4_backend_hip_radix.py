@@ -2515,7 +2515,12 @@ class DeepseekV4HipRadixBackend(
         window = self.token_to_kv_pool.request_window
         if window is not None:
             window.activate(tail_metadata.core_attn_metadata.request_window_layout)
-        return saved
+        from sglang.srt.layers.attention.deepseek_v4_backend import (
+            _enter_late_layer_tail_lora,
+        )
+
+        lora_saved = _enter_late_layer_tail_lora(self.model_runner, forward_batch, tail)
+        return saved + (lora_saved,)
 
     def exit_late_layer_tail(self, saved: tuple, forward_batch: ForwardBatch) -> None:
         (
@@ -2524,6 +2529,7 @@ class DeepseekV4HipRadixBackend(
             forward_batch.global_num_token_non_padded_cpu,
             forward_batch.global_num_token_non_padded,
             forward_batch.num_token_non_padded,
+            lora_saved,
         ) = saved
         self.tail_source_kv_layer_id = None
         window = self.token_to_kv_pool.request_window
@@ -2531,6 +2537,11 @@ class DeepseekV4HipRadixBackend(
             window.activate(
                 self.forward_metadata.core_attn_metadata.request_window_layout
             )
+        from sglang.srt.layers.attention.deepseek_v4_backend import (
+            _exit_late_layer_tail_lora,
+        )
+
+        _exit_late_layer_tail_lora(self.model_runner, forward_batch, lora_saved)
 
     # The prefill CUDA graph runs the tail switch as eager breaks: these two run
     # at capture and again at every replay (see deepseek_v4.bcg_enter/exit).
