@@ -161,6 +161,7 @@ class TestHybridDsaDraftDisaggStateKvArgs(CustomTestCase):
             if empty_draft
             else SimpleNamespace(
                 paged=paged,
+                pool=SimpleNamespace(head_num=4) if paged else None,
                 rows_per_req=rows_per_req,
                 window_left=window_left,
                 ring_buf_infos=lambda: (["ring"], [64], [8]),
