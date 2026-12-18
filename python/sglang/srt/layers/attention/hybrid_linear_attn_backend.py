@@ -643,9 +643,11 @@ class MambaAttnBackendBase(AttentionBackend):
     def _build_prefill_conv_block_table(
         self, forward_batch: ForwardBatch, *, min_grid_blocks: int = 0
     ) -> Optional[torch.Tensor]:
+        # DP padding can label decode rows as extend; they still run forward_decode.
         if (
             not is_cuda()
-            or forward_batch.forward_mode not in (ForwardMode.EXTEND, ForwardMode.MIXED)
+            or forward_batch.logical_forward_mode
+            not in (ForwardMode.EXTEND, ForwardMode.MIXED)
             or forward_batch.tbo_parent_token_range is not None
         ):
             return None
