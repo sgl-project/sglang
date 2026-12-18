@@ -692,7 +692,7 @@ class WanTransformerBlock(nn.Module):
         self.qkv_fusable = all(
             type(layer) is ColumnParallelLinear
             and isinstance(layer.quant_method, UnquantizedLinearMethod)
-            and not isinstance(layer.weight, DTensor)
+            and not (current_platform.is_musa() and isinstance(layer.weight, DTensor))
             and layer.bias is not None
             and not layer.skip_bias_add
             and not layer.gather_output
