@@ -18,7 +18,7 @@ from sglang.srt.layers.quantization.quark.schemes import QuarkW8A8Fp8
 from sglang.srt.layers.utils.common import set_weight_attrs
 from sglang.srt.models.inkling_common.inkling2_moe import Inkling2Experts, RoutedOutput
 from sglang.srt.runtime_context import get_exec, get_parallel
-from sglang.srt.utils import is_gfx95_supported
+from sglang.srt.utils import assert_pkg_version, is_gfx95_supported
 
 logger = logging.getLogger(__name__)
 
@@ -99,19 +99,25 @@ class Inkling2QuarkLayout(Inkling2QuantConfig):
                 "not supported)"
             )
         # the kernels fix the activation side: aiter runs MXFP4 (1x32, E8M0) activations,
-        # the UINT4 GEMM takes BF16 ones
-        if dtype == "fp4" and not quark_config._is_mx_fp4(weight, activation):
+        # or MXFP8 E4M3 ones in the same blocks (W4A8); the UINT4 GEMM takes BF16 ones
+        a8 = dtype == "fp4" and _is_mx(
+            quark_config, weight, activation, ("fp4", "fp8_e4m3")
+        )
+        if dtype == "fp4" and not (a8 or quark_config._is_mx_fp4(weight, activation)):
             raise ValueError(
-                "Inkling2 fp4 experts are served as W4A4 MXFP4 (fp4 per_group 32 E8M0 "
-                "weights, dynamic fp4 per_group 32 E8M0 activations); the export has "
-                f"weight={weight!r}, input_tensors={activation!r}"
+                "Inkling2 fp4 experts are served as W4A4 MXFP4 or W4A8 MXFP4-MXFP8 (fp4 "
+                "per_group 32 E8M0 weights, dynamic fp4 or fp8_e4m3 per_group 32 E8M0 "
+                f"activations); the export has weight={weight!r}, "
+                f"input_tensors={activation!r}"
             )
         if dtype == "uint4" and activation is not None:
             raise ValueError(
                 "Inkling2 uint4 experts are served as W4A16 (no activation "
                 f"quantization); the export has input_tensors={activation!r}"
             )
-        self.expert_format = "uint4_awq" if dtype == "uint4" else "mxfp4"
+        self.expert_format = (
+            "uint4_awq" if dtype == "uint4" else "mxfp4_a8" if a8 else "mxfp4"
+        )
         # all five FP8 attention linears carry the same spec
         self.attention_fp8 = config["layer_quant_config"].get(
             "model.llm.layers.*.attn.wq_du"
@@ -141,7 +147,10 @@ class Inkling2QuarkLayout(Inkling2QuantConfig):
         logger.info(
             "Inkling2 Quark experts: format=%s kernel=%s attention=%s",
             self.expert_format,
-            "aiter.fused_moe" if dtype == "fp4" else experts_hip.__name__,
+            {
+                "mxfp4": "aiter.fused_moe",
+                "mxfp4_a8": "aiter.fused_moe(quant_dtype_a=fp8,gate_mode=interleave)",
+            }.get(self.expert_format, experts_hip.__name__),
             "fp8" if self.attention_fp8 else "bf16",
         )
         if mxfp8_layers:
@@ -199,7 +208,7 @@ class Inkling2QuarkExperts(nn.Module):
                 "--tp 1"
             )
         if (
-            quant_config.expert_format == "mxfp4"
+            quant_config.expert_format != "uint4_awq"
             and get_exec().deterministic.enable_deterministic_inference
         ):
             # aiter's fused_moe accumulates the expert outputs with atomic adds, so the
@@ -220,7 +229,7 @@ class Inkling2QuarkExperts(nn.Module):
         )
         # name -> (shape, dtype) in checkpoint layout; zero points keep their checkpoint
         # names, load_weights renames only *_weight_scale
-        if self.expert_format == "mxfp4":
+        if self.expert_format != "uint4_awq":
             specs = {
                 "w13_weight": ((e, 2 * i, h // 2), torch.uint8),
                 "w13_scale": ((e, 2 * i, h // 32), torch.uint8),
@@ -256,15 +265,28 @@ class Inkling2QuarkExperts(nn.Module):
     def finalize_load(self) -> None:
         """MXFP4: checkpoint layout -> aiter's A4W4 layout, in place: gate/up
         de-interleaved (the export has even rows = gate, odd = up), E8M0 scales and
-        weights shuffled. CPU/meta weights, used by tests, are left alone."""
-        if self.expert_format != "mxfp4" or not self.w13_weight.is_cuda:
+        weights shuffled. CPU/meta weights, used by tests, are left alone. W4A8: the
+        layout of aiter's A8W4 kernels, gate and up interleaved again in tiles."""
+        if self.expert_format == "uint4_awq" or not self.w13_weight.is_cuda:
             return
         if not is_gfx95_supported():
             raise ValueError(
                 "Inkling2 MXFP4 experts need the FP4 matrix instructions of gfx950 "
                 "(MI350X/MI355X); on this GPU serve the UINT4-AWQ export"
             )
-        from aiter.ops.shuffle import shuffle_weight
+        if self.expert_format == "mxfp4_a8":
+            assert_pkg_version(
+                "amd-aiter",
+                "0.1.31",
+                "MXFP4-MXFP8 (W4A8) Inkling-2 experts need it: in older aiter the first "
+                "GEMM of the FP8 x FP4 MoE corrupts some rows at 256-1024 tokens "
+                "(ROCm/aiter#8550)",
+            )
+        from aiter.ops.shuffle import (
+            shuffle_scale_a16w4,
+            shuffle_weight,
+            shuffle_weight_a16w4,
+        )
         from aiter.utility.fp4_utils import e8m0_shuffle
 
         rows = torch.arange(self.w13_weight.shape[1], device=self.w13_weight.device)
@@ -274,6 +296,16 @@ class Inkling2QuarkExperts(nn.Module):
             ("w2", self.w2_weight.data, self.w2_scale.data),
         ):
             experts_count, n, k = scale.shape
+            if self.expert_format == "mxfp4_a8":
+                # aiter's FP8 x FP4 MoE kernels read w13 with gate and up interleaved
+                scale = shuffle_scale_a16w4(
+                    scale.reshape(experts_count * n, k), experts_count, name == "w13"
+                )
+                getattr(self, f"{name}_scale").data = scale.view(experts_count, n, -1)
+                getattr(self, f"{name}_weight").data = shuffle_weight_a16w4(
+                    weight, 16, name == "w13"
+                )
+                continue
             scale = e8m0_shuffle(scale.reshape(experts_count * n, k).contiguous())
             getattr(self, f"{name}_scale").data = scale.view(experts_count, n, -1)
             getattr(self, f"{name}_weight").data = shuffle_weight(
@@ -305,15 +337,20 @@ class Inkling2QuarkExperts(nn.Module):
 
     def forward(self, x, weights, ids, combine=True):
         """``weights, ids`` were routed from the unquantized ``x`` by ``Inkling2MoE``."""
-        if self.expert_format == "mxfp4":
+        if self.expert_format != "uint4_awq":
             return self._forward_mxfp4(x, weights, ids, combine)
         return self._forward_uint4(x, weights, ids, combine)
 
     def _forward_mxfp4(self, x, weights, ids, combine):
         """aiter's fused_moe: SiTU v2 with the Inkling softcaps, MXFP4 activations (per
-        1x32, E8M0) for both GEMMs, route weights applied after w2, as in Quark's order."""
+        1x32, E8M0) for both GEMMs, route weights applied after w2, as in Quark's order.
+        W4A8: MXFP8 E4M3 activations in the same blocks, on the gate/up-interleaved
+        layout."""
         from aiter import ActivationType, QuantType, dtypes
         from aiter.fused_moe import fused_moe
+        from aiter.ops.flydsl.moe_common import GateMode
+
+        a8 = self.expert_format == "mxfp4_a8"
 
         # the shuffle flag selects aiter's preshuffled kernel family; .view drops attributes
         w13 = self.w13_weight.view(dtypes.fp4x2)
@@ -333,7 +370,8 @@ class Inkling2QuarkExperts(nn.Module):
             dtype=x.dtype,
             beta=self.gate_cap,
             linear_beta=self.up_cap,
-            quant_dtype_a=dtypes.fp4x2,
+            quant_dtype_a=dtypes.fp8 if a8 else dtypes.fp4x2,
+            gate_mode=(GateMode.INTERLEAVE if a8 else GateMode.SEPARATED).value,
         )
         return self.finish_forward(out.float(), combine, x.dtype)
 

@@ -30,6 +30,7 @@ register_cpu_ci(est_time=30, suite="base-a-test-cpu")
 
 VARIANTS = ("UINT4-AWQ", "MXFP4-RTN", "UINT4-AWQ-AttnFP8", "MXFP4-RTN-AttnFP8")
 EXPERT_FORMAT = {v: "uint4_awq" if v.startswith("UINT4") else "mxfp4" for v in VARIANTS}
+EXPERT_FORMAT["MXFP4-MXFP8"] = "mxfp4_a8"  # W4A8: MXFP4 weights, MXFP8 activations
 # the native release's MXFP8 experts, which an export may keep (with_mxfp8_layers)
 MXFP8_LAYERS = (20, 21, 22, 23)
 HIP_EXPERTS = "sglang.kernels.ops.moe.inkling2_experts_hip"
@@ -53,6 +54,9 @@ def quantization_config(variant: str) -> dict:
     plus the exclude list."""
     uint4 = variant.startswith("UINT4")
     mxfp4 = _weight_spec("fp4", 32, scale_format="e8m0", is_dynamic=False)
+    activations = dict(mxfp4, is_dynamic=True)
+    if EXPERT_FORMAT[variant] == "mxfp4_a8":
+        activations["dtype"] = "fp8_e4m3"
     fp8 = dict(
         weight=dict(dtype="fp8_e4m3", qscheme="per_channel", ch_axis=0, symmetric=True),
         input_tensors=dict(
@@ -75,7 +79,7 @@ def quantization_config(variant: str) -> dict:
             kv_cache_group=[], pack_method="reorder", weight_format="real_quantized"
         ),
         global_quant_config=dict(
-            input_tensors=None if uint4 else dict(mxfp4, is_dynamic=True),
+            input_tensors=None if uint4 else activations,
             weight=_weight_spec("uint4", 128, symmetric=False) if uint4 else mxfp4,
         ),
         layer_quant_config=(
@@ -251,6 +255,11 @@ FP8_ACTIVATIONS = dict(dtype="fp8_e4m3", qscheme="per_tensor", is_dynamic=True)
         ("MXFP4-RTN", _set("global_quant_config", "input_tensors", FP8_ACTIVATIONS), "W4A4 MXFP4"),
         ("MXFP4-RTN", _set("global_quant_config", "input_tensors", None), "W4A4 MXFP4"),
         ("UINT4-AWQ", _set("global_quant_config", "input_tensors", FP8_ACTIVATIONS), "W4A16"),
+        ("MXFP4-MXFP8", _set("global_quant_config", "input_tensors", "is_dynamic", False), "W4A8 MXFP4-MXFP8"),
+        ("MXFP4-MXFP8", _set("global_quant_config", "input_tensors", "group_size", 16), "W4A8 MXFP4-MXFP8"),
+        ("MXFP4-MXFP8", _set("global_quant_config", "input_tensors", "scale_format", None), "W4A8 MXFP4-MXFP8"),
+        ("MXFP4-MXFP8", _set("global_quant_config", "input_tensors", "dtype", "fp8_e5m2"), "W4A8 MXFP4-MXFP8"),
+        ("MXFP4-MXFP8", _set("global_quant_config", "input_tensors", "dtype", "fp6_e2m3"), "W4A8 MXFP4-MXFP8"),
     ],
 )  # fmt: skip
 def test_unsupported_activation_schemes_are_refused(variant, edit, error):
@@ -260,7 +269,7 @@ def test_unsupported_activation_schemes_are_refused(variant, edit, error):
         _layout(config)
 
 
-@pytest.mark.parametrize("variant", ("UINT4-AWQ", "MXFP4-RTN"))
+@pytest.mark.parametrize("variant", ("UINT4-AWQ", "MXFP4-RTN", "MXFP4-MXFP8"))
 def test_supported_activation_schemes_are_accepted(variant):
     assert _layout_of(variant).expert_format == EXPERT_FORMAT[variant]
 
@@ -275,6 +284,8 @@ def test_deterministic_inference_is_refused_for_mxfp4_only(monkeypatch):
     )
     with pytest.raises(ValueError, match="enable-deterministic-inference"):
         _experts(monkeypatch, "MXFP4-RTN")
+    with pytest.raises(ValueError, match="enable-deterministic-inference"):
+        _experts(monkeypatch, "MXFP4-MXFP8")
     assert _experts(monkeypatch, "UINT4-AWQ").expert_format == "uint4_awq"
 
 
@@ -287,8 +298,12 @@ def test_deterministic_inference_is_refused_for_mxfp4_only(monkeypatch):
             "format=mxfp4 kernel=aiter.fused_moe attention=bf16",
             f"format=mxfp8 layers=20,21,22,23 kernel={HIP_EXPERTS}",
         ]),
+        (with_mxfp8_layers(quantization_config("MXFP4-MXFP8")), [
+            "format=mxfp4_a8 kernel=aiter.fused_moe(quant_dtype_a=fp8,gate_mode=interleave) attention=bf16",
+            f"format=mxfp8 layers=20,21,22,23 kernel={HIP_EXPERTS}",
+        ]),
     ],
-    ids=["uint4-attnfp8", "mxfp4", "mxfp4-mxfp8-layers"],
+    ids=["uint4-attnfp8", "mxfp4", "mxfp4-mxfp8-layers", "w4a8-mxfp8-layers"],
 )  # fmt: skip
 def test_the_log_names_each_expert_format_and_its_kernel(caplog, config, lines):
     with caplog.at_level(logging.INFO):
@@ -508,7 +523,7 @@ def _export(variant, scale_dtype=BF16):
     """The expert tensors of one layer of a tiny export: random packed bytes, with the
     names, shapes and dtypes of the checkpoint."""
     h, i, e = HIDDEN, INTERMEDIATE, EXPERTS
-    if EXPERT_FORMAT[variant] == "mxfp4":
+    if EXPERT_FORMAT[variant] != "uint4_awq":
         shapes = {
             "w13_weight": ((e, 2 * i, h // 2), U8),
             "w13_weight_scale": ((e, 2 * i, h // 32), U8),
@@ -540,8 +555,13 @@ def _leaf(checkpoint_name):
 @pytest.mark.parametrize("ep_size", [1, 2])
 @pytest.mark.parametrize(
     "variant,scale_dtype",
-    [("MXFP4-RTN", BF16), ("UINT4-AWQ", BF16), ("UINT4-AWQ", F32)],
-    ids=["mxfp4", "uint4-bf16-scales", "uint4-f32-scales"],
+    [
+        ("MXFP4-RTN", BF16),
+        ("MXFP4-MXFP8", BF16),
+        ("UINT4-AWQ", BF16),
+        ("UINT4-AWQ", F32),
+    ],
+    ids=["mxfp4", "w4a8", "uint4-bf16-scales", "uint4-f32-scales"],
 )
 def test_packed_experts_load_bitwise_without_dequantizing(
     monkeypatch, variant, scale_dtype, ep_size
@@ -635,7 +655,7 @@ def _mxfp8_export(prefix):
     return tensors
 
 
-@pytest.mark.parametrize("variant", ("MXFP4-RTN",))
+@pytest.mark.parametrize("variant", ("MXFP4-RTN", "MXFP4-MXFP8"))
 def test_mxfp8_layers_load_bitwise_next_to_quark_experts(monkeypatch, variant):
     """Layer 0 holds Quark experts and layer 1 the native MXFP8 ones, built as
     Inkling2MoE builds them; each tensor lands bitwise in its layer, and 4-bit tensors
@@ -673,7 +693,10 @@ def test_mxfp8_layers_load_bitwise_next_to_quark_experts(monkeypatch, variant):
 @pytest.mark.parametrize(
     "variant,mxfp8_layers",
     [pytest.param(v, (), id=v) for v in VARIANTS]
-    + [pytest.param(v, MXFP8_LAYERS, id=f"{v}+MXFP8") for v in ("MXFP4-RTN",)],
+    + [
+        pytest.param(v, MXFP8_LAYERS, id=f"{v}+MXFP8")
+        for v in ("MXFP4-RTN", "MXFP4-MXFP8")
+    ],
 )
 def test_config_json_to_layout_to_the_real_model(tmp_path, variant, mxfp8_layers):
     """config.json of an export -> generic Quark config -> layout -> the model on the
@@ -713,7 +736,7 @@ def test_config_json_to_layout_to_the_real_model(tmp_path, variant, mxfp8_layers
         assert isinstance(layer.mlp.experts, quark.Inkling2QuarkExperts)
         assert (w13.shape, w13.dtype) == (
             ((128, 2304, 1152), U8)
-            if EXPERT_FORMAT[variant] == "mxfp4"
+            if EXPERT_FORMAT[variant] != "uint4_awq"
             else ((128, 2304, 288), I32)
         )
         if has_fp8_attention(variant):

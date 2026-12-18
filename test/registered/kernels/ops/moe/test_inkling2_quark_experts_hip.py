@@ -16,7 +16,7 @@ from sglang.srt.models.inkling_common.inkling2_quark import (
     Inkling2QuarkExperts,
 )
 from sglang.srt.runtime_context import get_parallel
-from sglang.srt.utils import is_gfx95_supported, is_hip
+from sglang.srt.utils import check_pkg_version_at_least, is_gfx95_supported, is_hip
 from sglang.test.ci.ci_register import register_amd_ci
 from sglang.test.kernels.gluon_moe_reference import (
     dequantize_weight,
@@ -43,6 +43,8 @@ CONFIG = SimpleNamespace(
 )
 UINT4 = SimpleNamespace(expert_format="uint4_awq")
 MXFP4 = SimpleNamespace(expert_format="mxfp4")
+MXFP4_A8 = SimpleNamespace(expert_format="mxfp4_a8")
+MXFP4_LAYOUTS = {"mxfp4": MXFP4, "mxfp4_a8": MXFP4_A8}
 # UINT4: 16 experts (top-8 routing needs 8); the real 128 experts for the allocation check
 E = 16
 # relative L2 of the BF16 output / the FP32 sums; RDNA's WMMA sums in another order than
@@ -55,6 +57,17 @@ UINT4_TOL, UINT4_TOL_SUMS = 1e-3, 5e-4 if CDNA else 1e-3
 # Quark's rule only to 0.125-0.158; a layout error (gate/up order, shuffle) gives about 1.
 CEIL_TOL, QUARK_TOL, BF16_ACT_MIN = 0.05, 0.2, 0.1  # BF16 activations are 0.21 away
 REPEAT_TOL = 0.01  # two runs differ by BF16 rounding of aiter's output (2**-9)
+# W4A8: aiter quantizes the activations to MXFP8 E4M3 with the E8M0 scale
+# ceil(log2(amax / 448)), rounded to nearest even; its BF16 atomic sum of the 8 routes
+# leaves 0.43-0.46 % from that oracle (worst row 1.1 %), while MXFP4 and BF16
+# activations are 23-32 % and 5-6 % away
+A8_TOL, A8_FAR = 0.01, 0.03
+# older aiter corrupts rows of this path at 256-1024 tokens; the load refuses it
+A8_AITER = check_pkg_version_at_least("amd-aiter", "0.1.31")
+a8_only = pytest.mark.skipif(
+    not GFX95 or not A8_AITER,
+    reason="W4A8 experts need an AMD gfx95x GPU and amd-aiter >= 0.1.31",
+)
 
 
 # --- references and synthetic packed experts ---------------------------------------
@@ -112,6 +125,15 @@ def synth_mxfp4(experts, n, k, seed):
     # E2M1 times a power of two: exact in BF16
     expected = dequantize_weight(weight, scale).bfloat16()
     return {"weight": weight, "scale": scale, "expected": expected}
+
+
+def quantize_dequantize_mxfp8(value):
+    """MXFP8 E4M3 values in blocks of 32 with the scale 2**ceil(log2(amax / 448)),
+    rounded to the nearest even."""
+    groups = value.float().unflatten(-1, (-1, 32))
+    peak = groups.abs().amax(dim=-1, keepdim=True)
+    scale = torch.exp2(torch.ceil(torch.log2(peak / 448)).clamp(-127, 127))
+    return ((groups / scale).to(torch.float8_e4m3fn).float() * scale).flatten(-2)
 
 
 def make_inputs(tokens, num_experts, seed, x_scale=1.0, outliers=False):
@@ -341,7 +363,8 @@ def mxfp4():
 
 def mxfp4_oracle_sums(x, ids, gammas, mxfp4, *, rule="ceil", local=None):
     """FP32 sums [tokens, H] of the Quark recipe with the activation rule `rule` ("quark",
-    "ceil" as aiter, "bf16" unquantized) over the experts `local` = (start, count)."""
+    "ceil" as aiter, "bf16" unquantized, "mxfp8" as aiter's W4A8) over the experts
+    `local` = (start, count)."""
     w13, w2 = (data["expected"] for data in mxfp4)
     local_ids = ids.long()
     if local is not None:
@@ -353,6 +376,8 @@ def mxfp4_oracle_sums(x, ids, gammas, mxfp4, *, rule="ceil", local=None):
     def quantize(value):
         if rule == "bf16":
             return value
+        if rule == "mxfp8":
+            return quantize_dequantize_mxfp8(value).to(value.dtype)
         return quantize_dequantize(value, shared=rule == "quark").to(value.dtype)
 
     xq = quantize(x)
@@ -361,9 +386,11 @@ def mxfp4_oracle_sums(x, ids, gammas, mxfp4, *, rule="ceil", local=None):
         if expert < 0:
             continue
         token, k = (local_ids == expert).nonzero(as_tuple=True)
-        gate_up = (xq[token].double() @ w13[expert].double().T).float().bfloat16()
+        gate_up = (xq[token].double() @ w13[expert].double().T).float()
+        if rule != "mxfp8":  # aiter's W4A8 applies SiTU to the FP32 accumulators
+            gate_up = gate_up.bfloat16()
         ones = torch.ones_like(gammas[token, k])  # the route weight comes after w2
-        hidden = moe._capped_swiglu(gate_up, ones, GATE_CAP, UP_CAP)
+        hidden = moe._capped_swiglu(gate_up, ones, GATE_CAP, UP_CAP).bfloat16()
         out = quantize(hidden).double() @ w2[expert].double().T
         down[token, k] = out.float().bfloat16().float()
     sums = torch.zeros(x.shape[0], H, dtype=torch.float32, device="cuda")
@@ -409,21 +436,25 @@ def test_mxfp4_both_gemms_run_on_mxfp4_activations(mxfp4, tokens):
     )
 
 
-@gfx95_only
+@pytest.mark.parametrize(
+    "fmt",
+    (pytest.param("mxfp4", marks=gfx95_only), pytest.param("mxfp4_a8", marks=a8_only)),
+)
 @pytest.mark.parametrize("tokens", (1, 64, 513))
-def test_mxfp4_expert_parallel_ranks_add_up_to_the_full_result(mxfp4, tokens):
+def test_mxfp4_expert_parallel_ranks_add_up_to_the_full_result(mxfp4, tokens, fmt):
+    rule, tol = ("mxfp8", A8_TOL) if fmt == "mxfp4_a8" else ("ceil", CEIL_TOL)
     x, gammas, ids = make_inputs(tokens, 128, tokens)
     partial = []
     for rank in range(2):
         with ep_group(2, rank):
-            experts = build_experts(MXFP4, 128, *mxfp4)
+            experts = build_experts(MXFP4_LAYOUTS[fmt], 128, *mxfp4)
             partial.append(experts(x, gammas, ids, combine=False).rows)
-        expected = mxfp4_oracle_sums(x, ids, gammas, mxfp4, local=(rank * 64, 64))
-        assert rel_l2(partial[rank], expected) < CEIL_TOL
-    assert (
-        rel_l2(partial[0] + partial[1], mxfp4_oracle_sums(x, ids, gammas, mxfp4))
-        < CEIL_TOL
-    )
+        expected = mxfp4_oracle_sums(
+            x, ids, gammas, mxfp4, rule=rule, local=(rank * 64, 64)
+        )
+        assert rel_l2(partial[rank], expected) < tol
+    full = mxfp4_oracle_sums(x, ids, gammas, mxfp4, rule=rule)
+    assert rel_l2(partial[0] + partial[1], full) < tol
 
 
 @pytest.mark.skipif(GFX95, reason="gfx95x runs MXFP4")
@@ -435,8 +466,57 @@ def test_mxfp4_is_refused_with_one_clear_error_off_gfx950(mxfp4):
         build_experts(MXFP4, 128, *mxfp4)
 
 
+# --- W4A8 experts: MXFP4 weights, MXFP8 activations ---------------------------------
+@a8_only
+@pytest.mark.parametrize("tokens", (1, 8, 64, 300, 513, 1024, 4096))
+def test_mxfp4_a8_forward_equals_the_torch_pipeline(mxfp4, tokens):
+    """Near the oracle with MXFP8 activations in every row, far from the MXFP4 and BF16
+    ones: both GEMMs run on MXFP8 activations, on the layout the kernels read."""
+    with ep_group():
+        experts = build_experts(MXFP4_A8, 128, *mxfp4)
+        for seed, outliers in ((0, False), (1, True)):
+            x, gammas, ids = make_inputs(
+                tokens, 128, 1000 * seed + tokens, outliers=outliers
+            )
+            x_before = x.clone()
+            sums = experts(x, gammas, ids, combine=False).rows
+            assert torch.equal(x, x_before)
+            assert sums.dtype == torch.float32 and torch.isfinite(sums).all()
+            expected = mxfp4_oracle_sums(x, ids, gammas, mxfp4, rule="mxfp8")
+            assert rel_l2(sums, expected) < A8_TOL
+            rows = (sums - expected).norm(dim=1) / expected.norm(dim=1)
+            assert rows.max() < 2 * A8_TOL  # no corrupted rows
+            for rule in ("ceil", "bf16"):
+                other = mxfp4_oracle_sums(x, ids, gammas, mxfp4, rule=rule)
+                assert rel_l2(sums, other) > A8_FAR, rule
+            again = experts(x, gammas, ids, combine=False).rows
+            assert rel_l2(sums, again) < REPEAT_TOL
+            combined = experts(x, gammas, ids)  # combine=True: the sums in BF16
+            assert combined.dtype == torch.bfloat16
+            assert rel_l2(combined, sums) < REPEAT_TOL
+
+
+@gfx95_only
+def test_mxfp4_a8_refuses_aiter_older_than_0_1_31(mxfp4, monkeypatch):
+    """Older aiter corrupts rows of the W4A8 path: the load stops with the requirement."""
+    old = "0.1.30.dev314+g09497204a"  # a build without ROCm/aiter#8550
+    monkeypatch.setattr("sglang.srt.utils.common.version", lambda pkg: old)
+    with (
+        ep_group(),
+        pytest.raises(Exception, match="minimum required version 0.1.31. MXFP4-MXFP8"),
+    ):
+        build_experts(MXFP4_A8, 128, *mxfp4)
+
+
 # --- checks for both formats ------------------------------------------------------
-@pytest.mark.parametrize("fmt", ("uint4", pytest.param("mxfp4", marks=gfx95_only)))
+@pytest.mark.parametrize(
+    "fmt",
+    (
+        "uint4",
+        pytest.param("mxfp4", marks=gfx95_only),
+        pytest.param("mxfp4_a8", marks=a8_only),
+    ),
+)
 def test_decode_forward_allocates_no_weight_sized_scratch(fmt, mxfp4):
     """No dequantized copy of the real 128 experts: the UINT4 scratch is at most 5.6 %
     of the packed bytes (a BF16 copy of w2 alone would be 15.6 %); one MXFP4 layer's
@@ -445,7 +525,7 @@ def test_decode_forward_allocates_no_weight_sized_scratch(fmt, mxfp4):
         layout, share = UINT4, 0.10
         data = synth_uint4(128, 2 * I, H, 1), synth_uint4(128, H, I, 2)
     else:
-        layout, data, share = MXFP4, mxfp4, 0.05
+        layout, data, share = MXFP4_LAYOUTS[fmt], mxfp4, 0.05
     with ep_group():
         experts = build_experts(layout, 128, *data)
         for tokens in (1, 8, 64):
@@ -460,13 +540,20 @@ def test_decode_forward_allocates_no_weight_sized_scratch(fmt, mxfp4):
             )
 
 
-@pytest.mark.parametrize("fmt", ("uint4", pytest.param("mxfp4", marks=gfx95_only)))
+@pytest.mark.parametrize(
+    "fmt",
+    (
+        "uint4",
+        pytest.param("mxfp4", marks=gfx95_only),
+        pytest.param("mxfp4_a8", marks=a8_only),
+    ),
+)
 @pytest.mark.parametrize("tokens", (1, 64))
 def test_cuda_graph_replay_follows_new_inputs_and_nothing_syncs(
     fmt, tokens, uint4, mxfp4
 ):
     layout, data, num_experts = (
-        (UINT4, uint4, E) if fmt == "uint4" else (MXFP4, mxfp4, 128)
+        (UINT4, uint4, E) if fmt == "uint4" else (MXFP4_LAYOUTS[fmt], mxfp4, 128)
     )
     static = [t.clone() for t in make_inputs(tokens, num_experts, 1, x_scale=0.25)]
     with ep_group():
