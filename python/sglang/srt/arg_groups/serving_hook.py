@@ -519,10 +519,17 @@ def handle_other_validations(server_args: Any):
                 and cfg.hicache_host_memory_mode == "buffer_only"
                 and cfg.hicache_write_policy == "write_through"
             )
+            # A yield checkpoints into the tree as with L2 write-back; the
+            # storage retry baseline then looks an evicted prefix up in L3.
+            or (
+                cfg.hicache_storage_backend is not None
+                and cfg.hicache_host_memory_mode == "cache"
+                and cfg.hicache_write_policy == "write_back"
+            )
         ):
             logger.warning(
-                "Optimistic prefill supports L2 write-back/write-through or "
-                "L3 buffer-only write-through hierarchical cache"
+                "Optimistic prefill supports L2 write-back/write-through, "
+                "L3 buffer-only write-through or L3 write-back hierarchical cache"
             )
             declare_resolution(
                 server_args,

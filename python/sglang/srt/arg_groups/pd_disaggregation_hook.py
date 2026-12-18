@@ -221,15 +221,14 @@ def _validate_prefill_complete(server_args: ServerArgs) -> None:
         cfg.disaggregation_decode_enable_radix_cache or cfg.enable_hierarchical_cache
     ):
         unsupported.append("decode radix cache or decode HiCache")
+    # A storage tier only changes where evicted pages go; requests keep the
+    # write-back checkpoint path, and the optimistic-prefill rule judges storage.
     if (
         cfg.disaggregation_mode == "prefill"
         and cfg.enable_hierarchical_cache
-        and (
-            cfg.hicache_storage_backend is not None
-            or cfg.hicache_write_policy != "write_back"
-        )
+        and cfg.hicache_write_policy != "write_back"
     ):
-        unsupported.append("prefill HiCache other than L2 write_back")
+        unsupported.append("prefill HiCache write policies other than write_back")
     if envs.SGLANG_DISAGG_STAGING_BUFFER.get():
         unsupported.append("staging buffers")
     if envs.SGLANG_RUST_SERVER.get():

@@ -2616,6 +2616,14 @@ class TestHiCacheArgs(CustomTestCase):
                 {
                     "hicache_storage_backend": "file",
                     "hicache_host_memory_mode": "cache",
+                    "hicache_write_policy": "write_back",
+                },
+                3,
+            ),
+            (
+                {
+                    "hicache_storage_backend": "file",
+                    "hicache_host_memory_mode": "cache",
                     "hicache_write_policy": "write_through",
                 },
                 0,

@@ -7,6 +7,8 @@ from concurrent.futures import ThreadPoolExecutor, TimeoutError
 from types import MethodType, SimpleNamespace
 from unittest.mock import MagicMock, Mock, patch
 
+from sglang.srt.arg_groups import serving_hook
+from sglang.srt.arg_groups.overrides import resolution_result
 from sglang.srt.arg_groups.pd_disaggregation_hook import handle_pd_disaggregation
 from sglang.srt.disaggregation.base import KVPoll
 from sglang.srt.disaggregation.common.bootstrap import DeferredBootstrap
@@ -72,6 +74,19 @@ class TestAllocationConfiguration(CustomTestCase):
                 values.update(changed)
                 with self.assertRaisesRegex(ValueError, "prefill_complete"):
                     handle_pd_disaggregation(ServerArgs(**values))
+
+    def test_prefill_l3_write_back_keeps_optimistic_prefill(self):
+        args = ServerArgs(
+            model_path="dummy",
+            disaggregation_mode="prefill",
+            disaggregation_decode_allocation_policy="prefill_complete",
+            enable_hierarchical_cache=True,
+            hicache_storage_backend="file",
+            hicache_write_policy="write_back",
+        )
+        handle_pd_disaggregation(args)
+        serving_hook.handle_other_validations(args)
+        self.assertEqual(resolution_result(args, "optimistic_prefill_attempts"), 1)
 
 
 class TestAllocationIntegration(CustomTestCase):
