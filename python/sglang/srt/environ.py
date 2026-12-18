@@ -993,6 +993,7 @@ class Envs:
     # (not renamed to SGLANG_*) and are secret so they are never exported.
     SGLANG_WEB_SEARCH_PROVIDER = EnvStr(None)
     SGLANG_WEB_SEARCH_NUM_RESULTS = EnvInt(10)
+    SGLANG_WEB_SEARCH_MAX_CALLS = EnvInt(8)
     EPOCHAL_API_KEY = EnvStr(None, secret=True)
     EXA_API_KEY = EnvStr(None, secret=True)
     # The Exa knobs tune that provider only; the result count falls back to the
